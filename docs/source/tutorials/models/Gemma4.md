@@ -31,6 +31,18 @@ Download the Gemma4 model weight to a local or shared directory, such as `/root/
 
 Both MXFP4 checkpoints contain a `quant_model_description.json` file and require `--quantization ascend` when served. For information about preparing quantized weights, refer to the [Quantization Guide](../../user_guide/feature_guide/quantization.md).
 
+### 3.2 Tool Calling Chat Template
+
+Gemma4 tool calling requires the Gemma4 tool chat template from vLLM. Download it to an absolute path inside the serving environment so the launch commands work from any working directory, including wheel installations. Run the following command inside the serving environment after entering the container in Section 4.1 or, for a native installation from Section 4.2, as the user that starts the service; the command creates the cache directory if needed. In the container, `${HOME}` is `/root`, and the prebuilt image mounts the host user cache at `/root/.cache` as described in the [installation guide](../../getting_started/installation.md):
+
+```shell
+mkdir -p "${HOME}/.cache"
+curl -fsSL -o "${HOME}/.cache/tool_chat_template_gemma4.jinja" \
+  https://raw.githubusercontent.com/vllm-project/vllm/{{ vllm_version }}/examples/tool_chat_template_gemma4.jinja
+```
+
+If you prepare the template on the host instead, place it in the host directory mounted to `/root/.cache` or mount the directory that contains it, and replace `${HOME}/.cache/tool_chat_template_gemma4.jinja` in the launch commands with the in-container absolute path.
+
 ## 4 Installation
 
 ### 4.1 Docker Image Installation
@@ -90,6 +102,9 @@ export MODEL_PATH=/root/.cache/path/to/gemma4
 vllm serve ${MODEL_PATH} \
   --served-model-name gemma4 \
   --trust-remote-code \
+  --enable-auto-tool-choice \
+  --tool-call-parser gemma4 \
+  --chat-template "${HOME}/.cache/tool_chat_template_gemma4.jinja" \
   --tensor-parallel-size 4 \
   --max-model-len 32768 \
   --enforce-eager
@@ -106,6 +121,9 @@ export MODEL_PATH=/root/.cache/path/to/gemma4
 vllm serve ${MODEL_PATH} \
   --served-model-name gemma4 \
   --trust-remote-code \
+  --enable-auto-tool-choice \
+  --tool-call-parser gemma4 \
+  --chat-template "${HOME}/.cache/tool_chat_template_gemma4.jinja" \
   --tensor-parallel-size 4 \
   --max-model-len 32768 \
   --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}'
@@ -125,6 +143,9 @@ The following commands use TP4DP2 across all 8 NPUs on one 950DT Products node. 
     vllm serve ${MODEL_PATH} \
       --served-model-name gemma4 \
       --trust-remote-code \
+      --enable-auto-tool-choice \
+      --tool-call-parser gemma4 \
+      --chat-template "${HOME}/.cache/tool_chat_template_gemma4.jinja" \
       --tensor-parallel-size 4 \
       --data-parallel-size 2 \
       --quantization ascend \
@@ -142,6 +163,9 @@ The following commands use TP4DP2 across all 8 NPUs on one 950DT Products node. 
     vllm serve ${MODEL_PATH} \
       --served-model-name gemma4 \
       --trust-remote-code \
+      --enable-auto-tool-choice \
+      --tool-call-parser gemma4 \
+      --chat-template "${HOME}/.cache/tool_chat_template_gemma4.jinja" \
       --tensor-parallel-size 4 \
       --data-parallel-size 2 \
       --enable-expert-parallel \
@@ -162,6 +186,7 @@ Common Issues Tip: If the service fails to start, HBM is insufficient, or reques
 - `--enforce-eager`: enables eager execution for baseline verification.
 - `--compilation-config`: configures graph execution. `FULL_DECODE_ONLY` can reduce decode-phase dispatch overhead, and `PIECEWISE` is also supported.
 - `--trust-remote-code`: allows vLLM to load model-specific code when required by the model repository.
+- `--enable-auto-tool-choice`, `--tool-call-parser gemma4`, and `--chat-template "${HOME}/.cache/tool_chat_template_gemma4.jinja"`: enable function calling for Gemma4's native tool-call protocol. `--chat-template` takes the actual path of the downloaded Gemma4 tool chat template inside the serving environment, as described in Section 3.2; `${HOME}/.cache/tool_chat_template_gemma4.jinja` is the example path and can be replaced by the path or in-container mount path where you placed the template. Omit these flags if requests do not use `tools`.
 
 #### Service Verification
 
