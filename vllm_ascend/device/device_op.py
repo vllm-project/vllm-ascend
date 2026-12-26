@@ -879,7 +879,7 @@ class BaseDeviceAdaptor:
         return q, q_scale, kv_out, kv_scale_out
 
     @staticmethod
-    def indexer_quant_scatter_part1(kv, indexer_k_cache, indexer_full_cache, slot_mapping):
+    def indexer_quant_scatter_part1(kv, indexer_k_cache, indexer_scale_cache, slot_mapping):
         """Part1 of multi-stream indexer scatter.
         Non-A5: quantize kv + scatter k_cache.
         Returns (kv_quant, kv_scale) for use in Part3, or (None, None) if kv is None."""
@@ -1787,57 +1787,39 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
 
     @staticmethod
     def indexer_quant_scatter(q, kv, indexer_k_cache, indexer_scale_cache, indexer_full_cache, slot_mapping):
-        """Quantize q (fp8) and scatter kv via fused indexer_compress_epilog_v2.
-        On A5, the fused op handles kv quantization, k_cache scatter, and
-        scale_cache scatter internally. q is quantized separately for use
-        by lightning_indexer."""
-        q, q_scale = torch_npu.npu_dynamic_quant(q, dst_type=torch.float8_e4m3fn)
-
-        kv_out = kv
-        kv_scale_out = None
-        if kv is not None:
-            torch.ops._C_ascend.indexer_compress_epilog_v2(
-                indexer_compress_cache=indexer_full_cache.view(torch.uint8),
-                x=kv,
-                slot_mapping=slot_mapping,
-                layout=2,
-            )
-
-        return q, q_scale, kv_out, kv_scale_out
+        """Quantize query and update the FP8 key and scale caches."""
+        q, q_scale = A5DeviceAdaptor.indexer_quantize_query(q)
+        A5DeviceAdaptor.indexer_quant_scatter_part1(kv, indexer_k_cache, indexer_scale_cache, slot_mapping)
+        return q, q_scale, kv, None
 
     @staticmethod
-    def indexer_quant_scatter_part1(kv, indexer_k_cache, indexer_full_cache, slot_mapping):
-        """Part1 of multi-stream indexer scatter.
-        A5: fused indexer_compress_epilog_v2 handles both k_cache and scale_cache.
-        Returns (kv, None) to signal Part3 is a no-op."""
+    def indexer_quant_scatter_part1(kv, indexer_k_cache, indexer_scale_cache, slot_mapping):
+        """Update both typed views of the packed cache before Part3."""
         if kv is None:
             return None, None
-        torch.ops._C_ascend.indexer_compress_epilog_v2(
-            indexer_compress_cache=indexer_full_cache.view(torch.uint8),
-            x=kv,
-            slot_mapping=slot_mapping,
-            layout=2,
+        from cann_ops_transformer.ops import indexer_quant_cache
+
+        indexer_quant_cache(
+            indexer_k_cache,
+            indexer_scale_cache,
+            kv.reshape(-1, kv.shape[-1]),
+            slot_mapping.reshape(-1),
+            quant_mode="fp8",
+            round_scale=False,
         )
         return kv, None
 
     @staticmethod
     def dsa_indexer_scatter_scale_part3(kv_scale, indexer_scale_cache, slot_mapping):
-        """Part3 of multi-stream indexer scatter.
-        A5: no-op — fused op in Part1 already handled scale_cache."""
+        """Both A5 cache views are updated in Part1."""
         pass
 
     @staticmethod
     def warmup_indexer_quant_scatter(hidden_states, slot_mapping):
-        """Warmup profiling for indexer quant+scatter.
-        A5: fused indexer_compress_epilog_v2 with dummy cache tensor."""
-        dummy_cache_shape = (1, 1, 1, hidden_states.shape[-1])
-        indexer_full_cache_dummy = torch.zeros(dummy_cache_shape, dtype=torch.uint8, device=hidden_states.device)
-        torch.ops._C_ascend.indexer_compress_epilog_v2(
-            indexer_compress_cache=indexer_full_cache_dummy,
-            x=hidden_states,
-            slot_mapping=slot_mapping,
-            layout=2,
-        )
+        """Warm up the official FP8 indexer cache writer."""
+        key = hidden_states.new_zeros((1, 1, 1, hidden_states.shape[-1]), dtype=torch.float8_e4m3fn)
+        scale = hidden_states.new_zeros((1, 1, 1, 1), dtype=torch.float32)
+        A5DeviceAdaptor.indexer_quant_scatter_part1(hidden_states, key, scale, torch.full_like(slot_mapping, -1))
 
     # ===== Lightning Indexer Dtype Prep =====
 

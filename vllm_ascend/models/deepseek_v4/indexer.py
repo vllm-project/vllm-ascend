@@ -98,7 +98,7 @@ def _is_mxfp8_dynamic(linear) -> bool:
 
 
 # The indexer K cache dtype each Ascend part implements. A5 quantizes to fp8
-# inside ``indexer_compress_epilog_v2``; A3's scatter
+# inside ``indexer_quant_cache``; A3's scatter
 # (``npu_scatter_nd_update_sk``) only takes int8 updates. Same shape as
 # ``DSA_INDEXER_KV_DTYPES`` in ``vllm/v1/attention/backends/mla/indexer.py``.
 _A5_INDEXER_KV_DTYPES = ("fp8",)
@@ -208,13 +208,13 @@ class AscendIndexerOps:
         self,
         key: torch.Tensor,
         key_cache: torch.Tensor,
-        full_cache: torch.Tensor | None,
+        scale_cache: torch.Tensor,
         slot_mapping: torch.Tensor,
     ):
         return self.device_operator.indexer_quant_scatter_part1(
             key,
             key_cache,
-            full_cache,
+            scale_cache,
             slot_mapping,
         )
 
@@ -383,7 +383,7 @@ class DeepseekV4Indexer(nn.Module):
         if hidden_states.shape[0] == 0:
             return
 
-        state_cache, key_cache, scale_cache, full_cache = self.ops.unpack_dsa_indexer_kv_cache(kv_cache)
+        state_cache, key_cache, scale_cache, _ = self.ops.unpack_dsa_indexer_kv_cache(kv_cache)
         _, hadamard = self._get_indexer_cache_metadata(metadata)
         compressor = self.compressor
         assert compressor is not None
@@ -399,7 +399,7 @@ class DeepseekV4Indexer(nn.Module):
         _, key_scale = self.ops.quantize_key_and_update_cache(
             key,
             key_cache,
-            full_cache,
+            scale_cache,
             slot_mapping,
         )
         if key_scale is not None:
@@ -513,9 +513,7 @@ class DeepseekV4Indexer(nn.Module):
         - Part2: Main rope[V] (serial)
         - Part3: Main q_hadamard[C] ∥ Aux scatter_scale_cache[AIV]
         """
-        (indexer_state_cache, indexer_k_cache, indexer_scale_cache, indexer_full_cache) = (
-            self.ops.unpack_dsa_indexer_kv_cache(kv_cache)
-        )
+        (indexer_state_cache, indexer_k_cache, indexer_scale_cache, _) = self.ops.unpack_dsa_indexer_kv_cache(kv_cache)
         _, hadamard = self._get_indexer_cache_metadata(metadata)
         main_stream = torch.npu.current_stream()
         compressor = self.compressor
@@ -551,7 +549,7 @@ class DeepseekV4Indexer(nn.Module):
                 kv, kv_scale = self.ops.quantize_key_and_update_cache(
                     kv,
                     indexer_k_cache,
-                    indexer_full_cache,
+                    indexer_scale_cache,
                     slot_mapping_indexer,
                 )
 
@@ -589,7 +587,7 @@ class DeepseekV4Indexer(nn.Module):
         e_rope_done = main_stream.record_event()
 
         # ===== Part3: q_hadamard[C] ∥ scatter_scale_cache[AIV] =====
-        # Note: On A5, indexer_compress_epilog_v2 in Part1 handles both k_cache
+        # Note: On A5, indexer_quant_cache in Part1 handles both k_cache
         # and scale_cache in one fused operation, so Part3 is skipped
         # (kv_scale is None on A5 from indexer_quant_scatter_part1).
         if kv is not None and kv_scale is not None:

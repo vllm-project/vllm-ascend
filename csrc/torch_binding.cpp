@@ -2073,17 +2073,6 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_swiglu_group_quant_npu(
     return std::tuple<at::Tensor, at::Tensor, at::Tensor>(y, scale, y_origin);
 }
 
-void indexer_compress_epilog_v2_npu(
-    at::Tensor& indexer_compress_cache,
-    const at::Tensor& x,
-    const at::Tensor& slot_mapping,
-    int64_t layout = 2)
-{
-    int64_t indexer_compress_cache_stride = indexer_compress_cache.stride(0);
-    EXEC_NPU_CMD(aclnnIndexerCompressEpilogV2, indexer_compress_cache, x, slot_mapping, layout,
-                 indexer_compress_cache_stride);
-}
-
 std::tuple<at::Tensor, at::Tensor> npu_dequant_swiglu_quant(
     const at::Tensor& x,
     const c10::optional<at::Tensor>& weight_scale,
@@ -3662,17 +3651,6 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "                       float clamp_value=0.0) "
         "-> (Tensor y, Tensor scale, Tensor y_origin)");
     ops.impl("npu_swiglu_group_quant", torch::kPrivateUse1, &vllm_ascend::npu_swiglu_group_quant_npu);
-
-    ops.def(
-        "indexer_compress_epilog_v2("
-            "Tensor(a!) indexer_compress_cache, "
-            "Tensor x, "
-            "Tensor slot_mapping, "
-            "int layout=2"
-        ") -> ()"
-    );
-    ops.impl("indexer_compress_epilog_v2", torch::kPrivateUse1,
-             &vllm_ascend::indexer_compress_epilog_v2_npu);
 
     ops.def(
         "npu_dequant_swiglu_quant("
