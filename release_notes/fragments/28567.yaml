@@ -1,0 +1,11 @@
+pr: 28567
+entries:
+  - category: config
+    model: DeepSeek-V4-Flash
+    hardware: [A2, A3]
+    text: >-
+      The DeepSeek-V4-Flash Ascend recipe's rendered Serve commands now pass
+      `--served-model-name dsv4-flash`, giving a stable model id that no longer
+      depends on the checkpoint string (a local weights path or the ModelSlim
+      repo id). Clients must send `dsv4-flash` in the `model` field instead of
+      the checkpoint string.
