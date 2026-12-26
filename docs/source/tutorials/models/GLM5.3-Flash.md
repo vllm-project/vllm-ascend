@@ -1445,6 +1445,14 @@ For DP>1, the launcher executes the role script without filtering.
 
 ### 5.4 Prefill-Decode Disaggregation with KV Cache Pool
 
+!!! warning "PCP-only pooling keeps a full KV-cache replica per rank"
+    Running this recipe with `--decode-context-parallel-size 1` (PCP without DCP) keeps a full
+    KV-cache replica on every PCP rank. The pool then sees roughly `pcp_size` times the
+    lookup/get/put traffic, and the "keep less KV locally, reuse from the pool" benefit is
+    cancelled out. PCP+DCP is not supported for the KDA + SFA/KPool path in the
+    [DCP support matrix](../../user_guide/feature_guide/context_parallel.md#decode-context-parallel);
+    keep `--decode-context-parallel-size 1` for this recipe.
+
 This section uses Memcache as the AscendStoreConnector backend for KV Cache Pooling.
 On A2 series, MooncakeConnectorV2 remains the Prefill-to-Decode KV transfer connector.
 Memcache provides the shared pool. Select the platform subsection that matches the

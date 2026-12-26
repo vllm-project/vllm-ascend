@@ -1469,6 +1469,13 @@ Common Issues Tip: If you encounter issues with PD separation deployment, please
 
 ### 5.3 KV Cache Pool Deployment
 
+!!! warning "PCP-only pooling keeps a full KV-cache replica per rank"
+    Running this recipe with `--decode-context-parallel-size 1` (PCP without DCP) keeps a full
+    KV-cache replica on every PCP rank. The pool then sees roughly `pcp_size` times the
+    lookup/get/put traffic, and the "keep less KV locally, reuse from the pool" benefit is
+    cancelled out. The [DCP support matrix](../../user_guide/feature_guide/context_parallel.md#decode-context-parallel)
+    does not list the DeepSeek-V4 DSA backend; keep `--decode-context-parallel-size 1` here.
+
 This section provides PD separation deployments that add a KV Cache Pool for
 cross-engine KV reuse. Each hardware series uses the pool backend that suits its
 interconnect: the A3 series and 950DT products use the Memcache backend, and the

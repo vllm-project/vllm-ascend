@@ -1901,6 +1901,19 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
 
 ### 5.4 1P1D Deployment with a KV Cache Pool {: #54-1p1d-deployment-with-memcache-kv-cache-pool }
 
+!!! note "DCP for DeepSeek-V4.1-Flash is limited to the A5 Prefill producer"
+    Running a PCP recipe with `--decode-context-parallel-size 1` (PCP without DCP) keeps a full
+    KV-cache replica on every PCP rank. The pool then sees roughly `pcp_size` times the
+    lookup/get/put traffic, and the "keep less KV locally, reuse from the pool" benefit is
+    cancelled out. DCP is supported only for a pure KV producer with PCP > 1 on Ascend 950
+    (A5): it also requires MooncakeConnectorV2 P-to-D transfer, layerwise AscendStore pooling,
+    PP=1, the A5 packed cache layout and a non-FlashMLA backend. Producer DCP sizes are
+    `PCP_SIZE` or `PCP_SIZE * TP_SIZE`; speculative decoding is limited to fixed-length DSpark.
+    Decode consumers and A2/A3 must keep `--decode-context-parallel-size 1` (A3 producer DCP
+    fails startup). The experimental PCP8 example below uses non-layerwise pooling, so switch
+    to layerwise pooling and verify these constraints before enabling DCP. See
+    [Combining PCP and DCP](../../user_guide/feature_guide/context_parallel.md#combining-pcp-and-dcp).
+
 Select the tab for the target hardware.
 
 === "950DT&950PR products"
