@@ -86,13 +86,22 @@ class DeepseekV41VisionBlock(nn.Module):
     def forward(
         self,
         x: torch.Tensor,
+        residual: torch.Tensor | None,
         cos: torch.Tensor,
         sin: torch.Tensor,
         cu_seqlens: torch.Tensor | None = None,
         max_seqlen: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        residual = x + self.attn(self.norm1(x), cos, sin, cu_seqlens, max_seqlen)
-        return residual + self.mlp(self.norm2(residual))
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if residual is None:
+            residual = x
+            x = self.norm1(x)
+        else:
+            x, residual = self.norm1(x, residual)
+
+        x = self.attn(x, cos, sin, cu_seqlens, max_seqlen)
+        x, residual = self.norm2(x, residual)
+        # Fuse the MLP residual addition with the next block's norm1 or the final norm.
+        return self.mlp(x), residual
 
 
 class DeepseekV41ViT(DeepseekV4ViT):
@@ -108,13 +117,25 @@ class DeepseekV41ViT(DeepseekV4ViT):
         self.norm = RMSNorm(config.vision_dim, eps=1e-6, dtype=torch.float32)
 
     def forward(self, patches: torch.Tensor, n_vit_h: int, n_vit_w: int) -> torch.Tensor:
-        x = self.patch_embed(patches)
         cos, sin = get_vision_cos_sin(n_vit_h, n_vit_w, self.rope_dim, self.rope_theta)
-        cos = cos.to(device=x.device)
-        sin = sin.to(device=x.device)
+        return self.forward_packed(patches, cos.to(patches.device), sin.to(patches.device))
+
+    def forward_packed(
+        self,
+        patches: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        cu_seqlens: torch.Tensor | None = None,
+        max_seqlen: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        x = self.patch_embed(patches)
+        residual = None
         for block in self.blocks:
-            x = block(x, cos, sin)
-        return self.norm(x)
+            x, residual = block(x, residual, cos, sin, cu_seqlens, max_seqlen)
+        if residual is None:
+            return self.norm(x)
+        x, _ = self.norm(x, residual)
+        return x
 
 
 class DeepseekV41Aligner(nn.Module):
