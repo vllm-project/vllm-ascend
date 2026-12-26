@@ -101,7 +101,26 @@ if TYPE_CHECKING:
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext, AscendPCPManager
 
 
-class AscendModelState(DefaultModelState):
+class AscendKVCacheBindingMixin:
+    """Bind Ascend KV cache component views during upstream ModelState init."""
+
+    def initialize_kv_cache(self, kv_cache_config: KVCacheConfig, block_tables: BlockTables) -> None:
+        # Upstream runs this hook after filtering raw tensors by cache.device
+        # and before creating the KV connector. Keep upstream init first, then
+        # bind split component views and record explicit block-copy views.
+        super().initialize_kv_cache(kv_cache_config, block_tables)  # type: ignore[misc]
+        layers = self.vllm_config.compilation_config.static_forward_context  # type: ignore[attr-defined]
+        self._block_copy_views: dict[int, tuple[torch.Tensor, ...]] = {}
+        bind_ascend_kv_caches(
+            {},
+            layers,
+            kv_cache_config,
+            vllm_config=self.vllm_config,  # type: ignore[attr-defined]
+            record_copy_views=self._block_copy_views,
+        )
+
+
+class AscendModelState(AscendKVCacheBindingMixin, DefaultModelState):
     """Model state for Ascend NPUs."""
 
     pcp_manager: "AscendPCPManager | None" = None
@@ -120,20 +139,6 @@ class AscendModelState(DefaultModelState):
     attn_metadata: dict[str, Any]
     block_tables: tuple[torch.Tensor, ...]
     slot_mappings: torch.Tensor
-
-    def initialize_kv_cache(self, kv_cache_config: KVCacheConfig, block_tables: BlockTables) -> None:
-        # Upstream runs this hook after filtering raw tensors by cache.device
-        # and before creating the KV connector. Bind split component views and
-        # record explicit block-copy views here instead of wrapping init_kv_cache.
-        layers = self.vllm_config.compilation_config.static_forward_context
-        self._block_copy_views: dict[int, tuple[torch.Tensor, ...]] = {}
-        bind_ascend_kv_caches(
-            {},
-            layers,
-            kv_cache_config,
-            vllm_config=self.vllm_config,
-            record_copy_views=self._block_copy_views,
-        )
 
     def runner_plan_launch_d2h(self, **kwargs) -> None:
         """Runner-assigned hook: plan and launch the delayed D2H batch."""

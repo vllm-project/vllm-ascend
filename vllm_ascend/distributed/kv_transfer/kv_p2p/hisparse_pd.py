@@ -20,7 +20,6 @@ from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, Mam
 from vllm.v1.hisparse.binding import _largest_exact_kernel_block_size
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheSpec, MambaSpec, MLAAttentionSpec
 
-from vllm_ascend.attention.kv_cache_compat import CircularBufferSpec, get_group_layer_layouts
 from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakePullConnector, MooncakePushConnector
@@ -750,6 +749,14 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
         super()._register_transfer_buffers(list(regions), list(regions.values()))
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor | list[torch.Tensor]]) -> None:
+        from vllm_ascend.attention.kv_cache_interface import resolve_connector_kv_caches
+
+        forward_context = getattr(
+            getattr(getattr(self, "vllm_config", None), "compilation_config", None),
+            "static_forward_context",
+            None,
+        )
+        kv_caches = resolve_connector_kv_caches(kv_caches, forward_context)
         config = self.kv_cache_config
         transfer_group_ids = set(config.transfer_group_ids)
         if config.hisparse_shared_host_pool and self.tp_rank != 0:
@@ -948,7 +955,7 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
                 raise ValueError("HiSparse Push requires one Host Source and one or two P components")
             # Separate GQA K/V planes use the same component contract as MLA;
             # the component descriptor retains the head stride for Host rows.
-            if isinstance(spec, AttentionSpec) and not isinstance(spec, MLAAttentionSpec) and len(local_bases) != 2:
+            if not isinstance(spec, MLAAttentionSpec) and len(local_bases) != 2:
                 raise ValueError("HiSparse Push requires separate K and V planes for full attention")
             row_bytes, components = _mla_components(
                 kernel_block_size,
