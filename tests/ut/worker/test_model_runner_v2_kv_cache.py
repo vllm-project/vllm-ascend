@@ -486,7 +486,9 @@ def test_initialize_builds_aux_output_connector_when_enabled():
     # Newer runners delegate connector creation to attach_aux_output_connector.
     factory_module = upstream
     if not hasattr(upstream, "get_aux_output_connector"):
-        from vllm.distributed.aux_output_connector import worker as factory_module
+        from vllm.distributed.aux_output_connector import worker as aux_worker
+
+        factory_module = aux_worker
 
     with (
         patch.object(upstream, "init_attn_backend", return_value=([], MagicMock(), [])),
