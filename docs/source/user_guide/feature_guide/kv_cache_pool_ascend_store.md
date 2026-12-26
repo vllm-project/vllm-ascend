@@ -93,7 +93,7 @@ Keep `"protocol": "ascend"` in the Mooncake Store configuration. HIXL can discov
 | Hardware and network | HIXL setting | When to use it |
 | --- | --- | --- |
 | A2 or A3 with device RoCE | `roce:device` | Set `HCCL_INTRA_ROCE_ENABLE=1` on all participating nodes. |
-| A3 within a SuperPoD | `ASCEND_ENABLE_USE_FABRIC_MEM=1` | Use FabricMem for pooled host DRAM over HCCS. The `hccs:device` descriptor alone does not enable FabricMem. |
+| A3 within a SuperPoD | `ASCEND_ENABLE_USE_FABRIC_MEM=1` | Use FabricMem for pooled host DRAM over HCCS. The `hccs:device` descriptor alone does not enable FabricMem. This path also has a Linux kernel restriction; see [A3 SDMA kernel and HDK pairing](#a3-sdma-kernel-and-hdk-pairing). |
 | A5 (950PR/950DT) with UB | `ub_ctp:device` | For native device and host UB endpoints, specify both `ub_ctp:device` and `ub_ctp:host`. |
 | A5 (950PR/950DT) with UBoE | `uboe:device` | Use the device bond IP on a UBoE network. |
 | A5 (950PR/950DT) with UB-RTP | `ub_rtp:device` | Requires CANN 9.2.0 or later and HDK 25.6.rc1 or later. |
@@ -740,7 +740,7 @@ Set `ock.mmc.local_service.protocol` in `mmc.conf` (or a custom `mmc-local.conf`
 | Hardware and network | Memcache protocol | Requirements |
 | --- | --- | --- |
 | A2 with RoCE | `device_rdma` | Use the device RoCE network. |
-| A3 with HCCS | `device_sdma` | Use LingQu Computing Network 1.5.0 or later. Stay within one SuperPoD or one directly connected Atlas 800I A3 server pair. |
+| A3 with HCCS | `device_sdma` | Use LingQu Computing Network 1.5.0 or later. Stay within one SuperPoD or one directly connected Atlas 800I A3 server pair. This path also has a Linux kernel restriction; see [A3 SDMA kernel and HDK pairing](#a3-sdma-kernel-and-hdk-pairing). |
 | A3 with RoCE | `device_rdma` | All participating NPUs need RoCE connectivity. |
 | A5 with UB, including Atlas 950 SuperPoD | `device_urma` | Verify UB connectivity within the SuperPoD. |
 | A5 with UBoE on Atlas 850(E) or 650(E) | `device_uboe` or `device_urma` | In the MemFabric 1.3 series, use `device_uboe` starting with 1.3.1. For 1.5.0 or later, use `device_urma` and export `MF_DEVICE_URMA_ENABLE_UBOE=1` before starting each LocalService. |
@@ -1709,6 +1709,17 @@ Existing configurations must replace `consumer_is_to_load` with `enable_lookup` 
 | 950PR&950DT Products | >= 25.6 (with Mooncake >= v0.3.11) | >= 9.1.0 | Requires UBoE/UB device and config mounts |
 | 800I/800T A3 | >= 26.0 or >= 25.5 (with Mooncake >= v0.3.11) | >= 9.1.0 | LingQu Computing Network >= 1.5 (required for both Mooncake FabricMem and Memcache `device_sdma`); recommended `ASCEND_ENABLE_USE_FABRIC_MEM=1` |
 | 800I/800T A2 | >= 25.5 recommended | >= 9.1.0 | `HCCL_INTRA_ROCE_ENABLE=1` direct transfer |
+
+#### A3 SDMA kernel and HDK pairing {: #a3-sdma-kernel-and-hdk-pairing }
+
+The Linux kernel restriction below applies only to the A3 SDMA path over LingQu/HCCS, that is, Memcache `device_sdma` and Mooncake FabricMem (HIXL). A3 RoCE (`device_rdma`) and A2 deployments are not subject to it.
+
+| Kernel version | HDK requirement |
+| :--- | :--- |
+| `5.10.0 <= kernel < 6.6.0-114.0.0` | Baseline HDK. HIXL's FabricMem documentation lists HDK 25.5 or later; with Mooncake, HDK 26.0 or later, or HDK 25.5 together with Mooncake >= 0.3.11. With Memcache as the backend, the MemCache compatibility table lists HDK >= 25.5.1. |
+| `kernel >= 6.6.0-114.0.0` | HDK >= 26.3.0, the HDK version that supports the 6.6 kernel. The same requirement applies in principle to Mooncake FabricMem on the SDMA path. |
+
+Note that HDK >= 25.5.1 for Memcache is not specific to A3 SDMA: the MemCache/MemFabric hardware tables list it as the baseline for all A2/A3 DRAM pooling transports (A2 `device_rdma`, A3 `device_sdma`, A3 `device_rdma`), and it is separate from the kernel-dependent HDK floor above.
 
 ### QoS Configuration
 
