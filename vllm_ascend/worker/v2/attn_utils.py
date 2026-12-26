@@ -389,6 +389,11 @@ def build_attn_metadata(
                 dsa_builder.tq_group_block_sizes = block_sizes
             plan = get_dsa_attn_kv_plan(dsa_builder.vllm_config, dsa_builder.compressor_ratio)
             formatted_slot_mappings = plan.format_dsa_slot_mapping(slot_mappings[:, :num_input_tokens], block_sizes)
+    # Scheduler buffers can be overwritten in place between steps. Only share
+    # permutations within this build, and keep graph buffers builder-local.
+    recurrent_pcp_permutations = (
+        {} if pcp_context is not None and not full_graph_mode and not for_cudagraph_capture else None
+    )
     for i, kv_cache_spec in enumerate(kv_cache_groups):
         # Resident/hot storage groups have no Attention metadata consumer.
         if not attn_groups[i]:
@@ -440,6 +445,7 @@ def build_attn_metadata(
             dcp_local_seq_lens=dcp_local_seq_lens,
             dcp_local_seq_lens_cpu=dcp_local_seq_lens_cpu,
             pcp_context=pcp_context,
+            recurrent_pcp_permutations=recurrent_pcp_permutations,
             pcp_cache_group_idx=i if pcp_context is not None else None,
             **common_attn_metadata_extra_kwargs,
         )

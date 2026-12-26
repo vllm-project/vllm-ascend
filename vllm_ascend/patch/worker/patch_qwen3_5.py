@@ -45,6 +45,7 @@ from vllm_ascend.models.qwen_gdn_recoverssm import (
     _uses_gdn_recoverssm,
     gdn_mamba_state_dtype_from_config,
     gdn_mamba_state_shape_from_config,
+    uses_head_sharded_gdn,
 )
 from vllm_ascend.ops.gdn_checkpoint import initialize_gdn_checkpoints
 
@@ -267,8 +268,17 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
             else:
                 hidden_states = hidden_states * (self.attn_layer_scale.to(hidden_states.dtype) + 1)
 
+        # A joint PCP x TP reduce-scatter already returns the SP shard.
+        # The fallback path retains all local rows and still needs TP RS.
         if use_sp:
-            hidden_states = sp_reduce_scatter(hidden_states)
+            already_sharded = (
+                is_gdn
+                and getattr(getattr(self.linear_attn, "out_proj", None), "head_parallel_group", None) is not None
+                and hidden_states.shape[0] < full_num_tokens
+                and hidden_states.shape[0] == residual.shape[0]
+            )
+            if not already_sharded:
+                hidden_states = sp_reduce_scatter(hidden_states)
 
         # Fully Connected
         if use_sp or isinstance(self.mlp, Qwen3NextSparseMoeBlock):
@@ -314,6 +324,34 @@ def _qwen3_5_decoder_layer_init_with_dense_sp(
     prefix: str = "",
 ) -> None:
     _QWEN3_5_LAYER_ORIGINAL_INIT(self, vllm_config, layer_type, prefix=prefix)
+    parallel = vllm_config.parallel_config
+    if layer_type == "linear_attention" and uses_head_sharded_gdn(vllm_config):
+        from vllm_ascend.attention.gdn import shard_gdn_heads_over_pcp
+        from vllm_ascend.ops.head_parallel import create_head_parallel_group, get_head_parallel_size
+
+        # Reuse a single group for all recurrent layers in this parallel configuration.
+        heads = vllm_config.model_config.hf_text_config
+        size = get_head_parallel_size(parallel)
+        if heads.linear_num_key_heads % size or heads.linear_num_value_heads % size:
+            raise ValueError("Qwen3.5 GDN key and value head counts must be divisible by PCP x TP")
+        group = getattr(parallel, "_qwen35_head_group", None)
+        if group is None:
+            group = create_head_parallel_group()
+            parallel._qwen35_head_group = group
+        attn = self.linear_attn
+        # Only the non-interleaved QKVZ + BA pair can feed the packed core.
+        # Decide before replacing the projections, which changes their layout.
+        packed = (
+            not attn.gqa_interleaved_layout
+            and not getattr(attn, "disable_tp_for_ba_proj", False)
+            and not hasattr(attn, "in_proj_qkv")
+            and getattr(attn, "in_proj_qkvz", None) is not None
+            and getattr(attn, "in_proj_ba", None) is not None
+        )
+        shard_gdn_heads_over_pcp(attn, parallel, head_parallel_group=group)
+        attn.use_packed_gdn = packed
+        # Pipeline stages without SP need all rank-local rows after the joint reduction.
+        attn.gather_pcp_output = attn.out_proj.reduce_results
     if not enable_dense_sp(vllm_config) or self.use_attn_reduce_scatter_for_moe:
         return
     # Dense FlashComm SP reuses the upstream SP-MoE layer contract: the flag

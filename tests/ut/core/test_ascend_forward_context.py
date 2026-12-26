@@ -879,3 +879,17 @@ def test_prefill_mc2_capacity_keeps_per_rank_operator_limit(monkeypatch, fused, 
     config.speculative_config = None
     afc.set_mc2_tokens_capacity(config, 500, 1)
     assert afc.get_mc2_tokens_capacity() == expected
+
+
+def test_megamoe_pp_warmup_covers_unsplit_pcp_batch(monkeypatch):
+    monkeypatch.setattr(
+        afc,
+        "get_ascend_config",
+        lambda: SimpleNamespace(enable_prefill_mc2=False, enable_fused_mc2=2, megamoe_shared_expert_fusion=False),
+    )
+    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: True)
+    config = _make_vllm_config(pipeline_parallel_size=4, tensor_parallel_size=2, max_num_batched_tokens=16384)
+    config.parallel_config.prefill_context_parallel_size = 2
+    config.speculative_config = None
+    afc.set_mc2_tokens_capacity(config, 64, 1)
+    assert afc.get_mc2_tokens_capacity() == 16384

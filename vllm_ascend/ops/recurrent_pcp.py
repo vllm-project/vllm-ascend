@@ -10,7 +10,7 @@ from vllm.distributed import get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.utils.torch_utils import direct_register_custom_op
 
-from vllm_ascend.ops.triton.recurrent_pcp import pcp_index_mask
+from vllm_ascend.ops.triton.recurrent_pcp import invert_pcp_permutation, pcp_index_mask
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -56,7 +56,7 @@ class PCPRecurrentMetadataBuilderMixin(_RecurrentMetadataBuilder):
         self._pcp_scatter_mask = torch.zeros(scatter_capacity, dtype=torch.bool, device=device)
         self._pcp_logical_idx = torch.arange(capacity * self.pcp_size, dtype=torch.long, device=device)
 
-    def _attach_pcp(self, metadata, context):
+    def _attach_pcp(self, metadata, context, cache=None):
         if context is None:
             return metadata
         local_tokens = context.local_num_tokens
@@ -73,6 +73,30 @@ class PCPRecurrentMetadataBuilderMixin(_RecurrentMetadataBuilder):
             or restore.numel() > global_tokens
         ):
             raise ValueError("Recurrent PCP token permutation exceeds the input capacity")
+        # Block tables and state slots are group-specific. These six views
+        # depend only on token order and the rank's padded layout.
+        if cache is not None:
+            key = (
+                self.pcp_rank,
+                self.pcp_size,
+                self.head_parallel_size,
+                local_tokens,
+                context.global_batch.num_tokens,
+                id(context.hidden_restore_idx),
+                id(context.local_token_indices),
+                self._pcp_restore_idx.device,
+            )
+            cached = cache.get(key)
+            if cached is not None:
+                (
+                    metadata.pcp_restore_idx,
+                    metadata.pcp_restore_mask,
+                    metadata.pcp_local_idx,
+                    metadata.pcp_local_mask,
+                    metadata.pcp_scatter_idx,
+                    metadata.pcp_scatter_mask,
+                ) = cached
+                return metadata
         restore_idx = self._pcp_restore_idx[:global_tokens]
         restore_mask = self._pcp_restore_mask[:global_tokens]
         restore_idx.zero_()
@@ -89,9 +113,12 @@ class PCPRecurrentMetadataBuilderMixin(_RecurrentMetadataBuilder):
         scatter_mask = self._pcp_scatter_mask[:scatter_tokens]
         scatter_idx.zero_()
         scatter_mask.zero_()
-        logical_idx = self._pcp_logical_idx[: restore.numel()]
-        scatter_idx.scatter_(0, restore, logical_idx)
-        scatter_mask.scatter_(0, restore, torch.ones_like(restore, dtype=torch.bool))
+        if cache is not None and restore.device.type == "npu":
+            invert_pcp_permutation(restore, scatter_idx, scatter_mask)
+        else:
+            logical_idx = self._pcp_logical_idx[: restore.numel()]
+            scatter_idx.scatter_(0, restore, logical_idx)
+            scatter_mask.scatter_(0, restore, torch.ones_like(restore, dtype=torch.bool))
         local_idx = self._pcp_local_idx[:local_tokens]
         local_mask = self._pcp_local_mask[:local_tokens]
         local_idx.zero_()
@@ -104,6 +131,8 @@ class PCPRecurrentMetadataBuilderMixin(_RecurrentMetadataBuilder):
             indices = torch.arange(start, start + local_tokens, device=local_idx.device)
         local_idx[: indices.numel()].copy_(indices)
         local_mask[: indices.numel()].fill_(True)
+        if cache is not None:
+            cache[key] = (restore_idx, restore_mask, local_idx, local_mask, scatter_idx, scatter_mask)
         metadata.pcp_restore_idx = restore_idx
         metadata.pcp_restore_mask = restore_mask
         metadata.pcp_local_idx = local_idx
@@ -114,7 +143,11 @@ class PCPRecurrentMetadataBuilderMixin(_RecurrentMetadataBuilder):
 
     def build(self, common_prefix_len, common_attn_metadata, *args, **kwargs):
         metadata = super().build(common_prefix_len, common_attn_metadata, *args, **kwargs)
-        return self._attach_pcp(metadata, getattr(common_attn_metadata, "pcp_context", None))
+        return self._attach_pcp(
+            metadata,
+            getattr(common_attn_metadata, "pcp_context", None),
+            getattr(common_attn_metadata, "recurrent_pcp_permutations", None),
+        )
 
 
 def pcp_gather_tokens(hidden_states: torch.Tensor, pcp_size: int, layer_name: str) -> torch.Tensor:

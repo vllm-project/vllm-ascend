@@ -392,3 +392,17 @@ def test_internal_qwen4_mtp_config_has_private_non_recovery_cache(monkeypatch):
     assert draft_cfg.cache_config is not cache
     assert not draft_cfg.cache_config.use_replayssm and not draft_cfg.cache_config.use_kda_recoverssm
     assert target_cfg.cache_config is cache and cache.use_replayssm and cache.use_kda_recoverssm
+
+
+@pytest.mark.parametrize("pcp,tp", [(4, 1), (2, 2), (4, 2), (2, 4), (2, 8)])
+def test_qwen35_pcp_uses_joint_head_shards(pcp, tp):
+    config = make_config()
+    config.speculative_config = None
+    config.cache_config.use_replayssm = False
+    config.parallel_config.tensor_parallel_size = tp
+    config.parallel_config.prefill_context_parallel_size = pcp
+    reference = make_config()
+    reference.speculative_config = None
+    reference.cache_config.use_replayssm = False
+    reference.parallel_config.tensor_parallel_size = pcp * tp
+    assert helpers["gdn_mamba_state_shape_from_config"](config) == base_shapes(reference)
