@@ -629,6 +629,29 @@ vllm serve Qwen/Qwen3-8B \
   }'
 ```
 
+#### Draw-informed sampling (DICE)
+
+DICE requires a vLLM build with [DICE support](https://github.com/vllm-project/vllm/pull/77536).
+For single-chain DSpark or DFlash, add these fields to the speculative configuration.
+
+```json
+{
+  "draft_sample_method": "dice",
+  "rejection_sample_method": "standard",
+  "draft_temperature_scale": 0.5
+}
+```
+
+The draft and target share Gumbel noise for the same request, position and
+target token ID. The verifier emits matching tokens and the target correction
+or bonus token. It does not cache draft logits. The optional scale above
+sets the draft temperature to 0.4 when the target temperature is 0.8.
+Omit the scale to use the target temperature. Greedy requests still use argmax.
+
+Use FP32 noise and keep entropy verification, watermarking and local argmax
+reduction disabled. DICE uses a different sampling algorithm from ordinary
+Ascend categorical sampling, so identical seeds can produce different tokens.
+
 #### Block Verification
 
 Add this to `speculative_config` to verify draft tokens as a block.

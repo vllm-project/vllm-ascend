@@ -10,6 +10,7 @@ from vllm.v1.worker.gpu.sample.gumbel import spec_step_seed
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
+from vllm_ascend.worker.v2.sample.gumbel import gumbel_sample
 
 # Hierarchical sampling: prepare 8K coarse-block masses once, then sample
 # from one 1K fine block. The two granularities are tuned independently.
@@ -770,6 +771,7 @@ def _categorical_sample_main(
     logits_cache_source: torch.Tensor | None = None,
     logits_cache_row_mapping: torch.Tensor | None = None,
     bias: torch.Tensor | None = None,
+    noise_token_ids: torch.Tensor | None = None,
 ) -> torch.Tensor:
     # Upstream may shard the logits cache across TP ranks and expose the
     # per-row mapping. The NPU kernels index the cache by request state and
@@ -783,6 +785,21 @@ def _categorical_sample_main(
         # the upstream logits-dtype rounding before temperature, sampling and
         # draft-cache writes; keep the caller's logits unchanged.
         logits = (logits.float() + bias.float()).to(logits.dtype)
+    if noise_token_ids is not None:
+        # Inverse-CDF sampling cannot key individual draws by vocabulary ID.
+        return gumbel_sample(
+            logits,
+            expanded_idx_mapping,
+            temperature,
+            seed,
+            pos,
+            apply_temperature,
+            is_drafting,
+            logits_cache=logits_cache,
+            logits_cache_col=logits_cache_col,
+            use_fp64=use_fp64,
+            noise_token_ids=noise_token_ids,
+        )
     return _categorical_sample(
         logits,
         expanded_idx_mapping,
