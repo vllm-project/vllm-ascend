@@ -33,8 +33,8 @@ Model Runner V2: configure `"method": "dflash"` and use a matching
 the [speculative decoding guide](../../user_guide/feature_guide/speculative_decoding.md)
 for details.
 
-A3 PD deployments use TP1/PCP16 on Prefill.
-PD deployments on 950DT&950PR products and A2 series use TP1/PCP8 on Prefill. Decode uses PCP1.
+In the PD examples, Prefill uses TP1/PCP16 on A3 and TP1/PCP8 on
+950DT&950PR products and A2 series. Decode uses PCP1.
 
 The [A3 series PD example](#glm53-flash-5-3-a3) uses Prefill Context
 Parallelism (PCP) and BF16 SSM state (`--mamba-ssm-cache-dtype bfloat16`).
@@ -42,6 +42,11 @@ Parallelism (PCP) and BF16 SSM state (`--mamba-ssm-cache-dtype bfloat16`).
 With native KDA, enabling PCP shards the KDA attention heads and recurrent
 state across the product of tensor parallel size and prefill context parallel
 size. The KDA head count must be divisible by that product.
+
+To use [RecoverSSM](../../user_guide/feature_guide/speculative_decoding.md#recoverssm)
+with speculative decoding, add `--use-replayssm` and keep PP=1 and DCP=1.
+For colocated PCP, you can omit `--kv-transfer-config`. If you use a KV
+connector, follow its PCP requirements for each role.
 
 ### INT8 KPool indexer cache on A3
 
@@ -349,33 +354,6 @@ Only the key parameters specific to this model/scenario are described below. `ma
   [A3 ordinary PD](#glm53-flash-5-3-a3) uses `'{"image":7,"video":0}'` for up to seven images and no video.
   The [A3 pool example](#glm53-flash-5-4-a3) uses `'{"image":1}'`.
 - `--speculative-config`: Enables Multi-Token Prediction (MTP) speculative decoding with the DeepSeek-style MTP draft head of GLM-5.3-Flash. The single-node examples use five speculative tokens. GLM-5.3-Flash supports MTP draft graph execution.
-
-#### Colocated PCP with RecoverSSM on A3 {: #glm53-flash-colocated-pcp-recoverssm }
-
-GLM-5.3-Flash requires PP=1 and DCP=1 with
-[RecoverSSM](../../user_guide/feature_guide/speculative_decoding.md#recoverssm).
-To use PCP > 1 with Prefill and Decode in the same engine, set TP=1 and omit
-`--kv-transfer-config`. With a KV connector, only the Prefill producer
-(`kv_producer`) can use PCP > 1.
-
-The following W8A8 example serves text requests on eight A3 NPUs with
-TP1/PCP8/EP8 and MTP. Keep stochastic rounding disabled. The KDA head count
-must be divisible by the PCP size. PCP distributes Decode requests across
-ranks. During MTP verification, each KDA layer gathers the inputs for the
-full batch and updates its local heads for the accepted tokens.
-
-```shell
-vllm serve Eco-Tech/GLM-5.3-Flash-w8a8 \
-  --language-model-only --trust-remote-code --quantization ascend \
-  --tensor-parallel-size 1 --prefill-context-parallel-size 8 --enable-expert-parallel \
-  --distributed-executor-backend mp \
-  --max-model-len 139264 --max-num-seqs 8 --max-num-batched-tokens 8192 \
-  --gpu-memory-utilization 0.90 --kv-cache-dtype int8 --mamba-ssm-cache-dtype bfloat16 \
-  --enable-prefix-caching --enable-chunked-prefill --use-replayssm \
-  --speculative-config '{"method":"mtp","num_speculative_tokens":5,"enforce_eager":false}' \
-  --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8,6,12,24,48]}' \
-  --additional-config '{"enable_cpu_binding":false,"enable_flashcomm1":false,"enable_fused_mc2":0}'
-```
 
 ### 5.2 Multi-Node Colocated Deployment
 

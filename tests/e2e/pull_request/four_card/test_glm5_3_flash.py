@@ -6,7 +6,7 @@ Keep the first nine Flash layers and production widths/experts. No checkpoint,
 tokenizer download, C8, multimodal input or runtime patch is installed here.
 Use the production multimodal model wrapper even for text-only requests: its
 vision tower initializes before the language model, as in full-model serving.
-Parallel coverage is TP4+EP and TP1/PCP4+EP, both with DCP=1.
+Parallel coverage includes TP4, TP1/PCP4 and TP2/PCP2, all with EP and DCP=1.
 """
 
 import hashlib
@@ -165,7 +165,7 @@ class FlashWorker:
 
     model_runner: Any  # Supplied by the worker extension host at runtime.
 
-    def check_flash_paths(self, pcp_size=1, use_replayssm=False):
+    def check_flash_paths(self, tp_size=TP_SIZE, pcp_size=1, use_replayssm=False):
         modules = list(self.model_runner.model.modules())
         names = [type(module).__name__ for module in modules]
         assert names.count("Glm5NextDecoderLayer") == NUM_LAYERS
@@ -187,7 +187,7 @@ class FlashWorker:
             assert self.model_runner.pcp_manager.shard_decode_requests
             for layer in kda_layers:
                 assert layer.pcp_size == pcp_size
-                assert layer.local_num_heads * pcp_size == layer.num_heads
+                assert layer.local_num_heads * tp_size * pcp_size == layer.num_heads
                 assert layer.recoverssm_records.correction.shape[1] == layer.local_num_heads
         else:
             assert all(
@@ -199,8 +199,8 @@ class FlashWorker:
 @pytest.mark.parametrize("enforce_eager", [True, False], ids=["eager", "graph"])
 @pytest.mark.parametrize(
     "use_replayssm,tp_size,pcp_size",
-    [(False, TP_SIZE, 1), (True, TP_SIZE, 1), (True, 1, PCP_SIZE)],
-    ids=["no_recover", "recover", "pcp_recover"],
+    [(False, TP_SIZE, 1), (True, TP_SIZE, 1), (True, 1, PCP_SIZE), (True, 2, 2)],
+    ids=["no_recover", "recover", "pcp_recover", "tp2_pcp2_recover"],
 )
 @pytest.mark.parametrize("prefix_caching", [False, True], ids=["no_prefix", "prefix"])
 def test_glm53flash_four_card(tmp_path, monkeypatch, enforce_eager, use_replayssm, tp_size, pcp_size, prefix_caching):
@@ -251,7 +251,7 @@ def test_glm53flash_four_card(tmp_path, monkeypatch, enforce_eager, use_replayss
             "cudagraph_capture_sizes": [6, 12, 24],
         }
     with VllmRunner(str(model), **settings) as runner:
-        results = runner.model.collective_rpc("check_flash_paths", args=(pcp_size, use_replayssm))
+        results = runner.model.collective_rpc("check_flash_paths", args=(tp_size, pcp_size, use_replayssm))
         assert results == [True] * (tp_size * pcp_size)
         params = SamplingParams(temperature=0, max_tokens=OUTPUT_TOKENS, ignore_eos=True, detokenize=False)
         # A second mixed batch reuses slots after the first request finishes.
