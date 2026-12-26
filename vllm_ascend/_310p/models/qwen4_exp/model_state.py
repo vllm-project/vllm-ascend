@@ -9,7 +9,7 @@ from vllm_ascend._310p.worker.v2.model_state import Ascend310PMambaHybridModelSt
 from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
 
 from .ple_history import PLEHistory
-from .qsa import use_native_qsa_decode
+from .qsa import use_native_qsa, use_native_qsa_decode
 from .qsa_state import QSAPageState
 
 
@@ -23,6 +23,7 @@ class AscendQwen4Exp310ModelState(QSAPageState, PLEHistory, AscendQwen4ExpModelS
             self.rope_state.position_limit = min(
                 module.rotary_emb.cos_sin_cache.shape[0] for layer in layers for module in (layer, layer.indexer)
             )
+        self._allow_native_qsa = use_native_qsa(vllm_config)
         self._decode_graph = not vllm_config.model_config.enforce_eager
         if not self._decode_graph:
             return
@@ -54,6 +55,7 @@ class AscendQwen4Exp310ModelState(QSAPageState, PLEHistory, AscendQwen4ExpModelS
                 embedding.init_310p_graph_rows(capacity, layer.ngram_heads, device)
                 self._graph_ple_layers.append(layer)
 
+    _allow_native_qsa = False
     _graph_ple_layers = ()
     _use_native_qsa_decode = False
     _qsa_rows = None
@@ -167,6 +169,7 @@ class AscendQwen4Exp310ModelState(QSAPageState, PLEHistory, AscendQwen4ExpModelS
                 main.qsa_310_is_prefilling = phases
                 # Draft passes can change boundaries in place.
                 main.qsa_310_allow_prefill = not self.vllm_config.num_speculative_tokens and not layer.is_mtp_qsa
+                main.qsa_310_allow_native_decode = self._allow_native_qsa
                 if main.qsa_310_allow_prefill:
                     raw = metadata[layer.indexer.raw_key_cache.prefix]
                     raw.qsa_310_host_layout = None

@@ -14,6 +14,7 @@ from .native_decode_schedule import (
     INDEXER_HEAD_DIM,
     INDEXER_Q_HEADS,
     MAIN_HEAD_DIM,
+    MAIN_SOFTMAX_SCALE,
     MAX_NATIVE_CONTEXT,
     TOPK,
 )
@@ -221,21 +222,31 @@ def _native_suffix(
         )
 
 
-def _prefill_mode(query, cache, index_query, indexer, budget, logical, start, stop):
-    cfg = get_ascend_config()
-    mode = getattr(cfg, "native_sparse_prefill", "off")
-    if (
-        mode in ("standard", "union")
-        and cfg.enable_native_sparse_attention
-        and budget == TOPK * GROUP_SIZE
-        and indexer.compress_ratio == GROUP_SIZE
-        and query.dtype == index_query.dtype == cache[0].dtype == cache[1].dtype == torch.float16
+def supports_native_selection(budget: int, ratio: int) -> bool:
+    # Native LI selects a fixed number of groups in both eager and graph mode.
+    return budget == TOPK * GROUP_SIZE and ratio == GROUP_SIZE
+
+
+def _supports_native_layout(query, cache, index_query):
+    return (
+        query.dtype == index_query.dtype == cache[0].dtype == cache[1].dtype == torch.float16
         and query.shape[-1] == MAIN_HEAD_DIM
         and index_query.shape[1:] == (INDEXER_Q_HEADS, INDEXER_HEAD_DIM)
         and cache[0].shape[-1] == MAIN_HEAD_DIM
         and 0 < cache[0].shape[2] <= query.shape[1] <= 16 * cache[0].shape[2]
         and query.shape[1] % cache[0].shape[2] == 0
         and _supports_direct_main_pages(cache, GBSA_PAGE)
+    )
+
+
+def _prefill_mode(query, cache, index_query, indexer, budget, logical, start, stop):
+    cfg = get_ascend_config()
+    mode = getattr(cfg, "native_sparse_prefill", "off")
+    if (
+        mode in ("standard", "union")
+        and cfg.enable_native_sparse_attention
+        and supports_native_selection(budget, indexer.compress_ratio)
+        and _supports_native_layout(query, cache, index_query)
         and logical[stop - 1] < MAX_NATIVE_CONTEXT
         and logical[start:stop] == list(range(logical[start], logical[start] + stop - start))
     ):
@@ -272,17 +283,18 @@ def eager_paged_qsa(indexer, hidden, positions, query, key, value, cache, output
             continue
         last_dense = stop if compressed is None else min(stop, first + max(0, budget - logical[first]))
         mode = None
-        if compressed is not None and phases is not None and req < len(phases):
+        if compressed is not None and phases is not None and req < len(phases) and scale == MAIN_SOFTMAX_SCALE:
             if phases[req] and last_dense < stop and getattr(main, "qsa_310_allow_prefill", False):
                 mode = _prefill_mode(query, cache, index_query, indexer, budget, logical, last_dense, stop)
             elif (
                 not phases[req]
                 and stop == first + 1
                 and req < getattr(raw, "num_decodes", 0)
-                and query.dtype == torch.float16
-                and logical[first] >= GROUP_SIZE - 1
+                and getattr(main, "qsa_310_allow_native_decode", False)
+                and _supports_native_layout(query, cache, index_query)
+                and supports_native_selection(budget, indexer.compress_ratio)
+                and GROUP_SIZE - 1 <= logical[first] < MAX_NATIVE_CONTEXT
                 and get_ascend_config().enable_native_sparse_attention
-                and _supports_direct_main_pages(cache, GBSA_PAGE)
             ):
                 mode = "standard"
                 last_dense = first
@@ -408,6 +420,8 @@ def _graph_sparse_chunk(indexer, hidden, positions, query, key, value, cache, ou
     ratio = indexer.compress_ratio
     if schedule is not None and ratio != GROUP_SIZE:
         raise ValueError("310P native QSA requires four tokens per compressed group")
+    if schedule is not None and budget != TOPK * GROUP_SIZE:
+        raise ValueError("310P native QSA requires a 2048-token indexer budget")
     raw = _page_major_index_cache(indexer.raw_key_cache.key_cache)
     groups = _page_major_index_cache(indexer.compressed_key_cache.kv_cache)
     if inputs.group_page_size is not None and inputs.group_page_size != groups.shape[1]:

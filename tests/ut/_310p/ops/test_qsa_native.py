@@ -128,18 +128,21 @@ def test_native_eager_decode_and_prefill_tail(monkeypatch, dtype, page, phases, 
         num_actual_tokens=n, num_decodes=1, logical_positions=positions, query_start_loc=torch.tensor([0, 1, n])
     )
     main = SimpleNamespace(
-        slot_mapping=torch.arange(n), block_table=torch.tensor([[2], [5]]), qsa_310_is_prefilling=phases
+        qsa_310_allow_native_decode=True,
+        slot_mapping=torch.arange(n),
+        block_table=torch.tensor([[2], [5]]),
+        qsa_310_is_prefilling=phases,
     )
     compressed = SimpleNamespace(block_table=torch.tensor([[3], [9]]))
-    x = torch.zeros(n, 1, 1, dtype=dtype)
-    cache = x.new_zeros((6, page, 1, 1))
+    x = torch.zeros(n, 1, 256, dtype=dtype)
+    cache = x.new_zeros((6, page, 1, 256))
     monkeypatch.setattr(qsa_sparse, "_dense_request", lambda *args: None)
     monkeypatch.setattr(
         qsa_sparse,
         "_selected_tokens",
         lambda q, *args: (torch.zeros(len(q), 1, dtype=torch.long), torch.ones(len(q), 1, dtype=torch.bool)),
     )
-    monkeypatch.setattr(qsa_sparse, "_update_indexer", lambda *args: (x, x))
+    monkeypatch.setattr(qsa_sparse, "_update_indexer", lambda *args: (x.new_zeros(n, 4, 128), x))
     monkeypatch.setattr(qsa_sparse, "_write_slots", lambda *args: None)
     calls = []
 
@@ -169,21 +172,25 @@ def test_native_eager_decode_and_prefill_tail(monkeypatch, dtype, page, phases, 
         2048,
     )
     assert calls == ([(1, 3, 4097, 4097)] if native else [])
-    assert output.flatten().tolist() == [2 if native else 0, 0, 0]
+    assert output[:, 0, 0].tolist() == [2 if native else 0, 0, 0]
 
 
-def test_short_native_eager_decode_uses_li_but_prefill_stays_dense(monkeypatch):
+@pytest.mark.parametrize("budget,ratio", [(2048, 4), (1024, 4), (4096, 4), (2048, 2)])
+def test_short_native_eager_decode_uses_li_but_prefill_stays_dense(monkeypatch, budget, ratio):
     monkeypatch.setattr(qsa_sparse, "get_ascend_config", lambda: SimpleNamespace(enable_native_sparse_attention=True))
     positions = torch.tensor([127, 127])
     raw = SimpleNamespace(
         num_actual_tokens=2, num_decodes=1, logical_positions=positions, query_start_loc=torch.tensor([0, 1, 2])
     )
     main = SimpleNamespace(
-        qsa_310_is_prefilling=[False, True], slot_mapping=torch.tensor([127, 255]), block_table=torch.tensor([[0], [1]])
+        qsa_310_allow_native_decode=True,
+        qsa_310_is_prefilling=[False, True],
+        slot_mapping=torch.tensor([127, 255]),
+        block_table=torch.tensor([[0], [1]]),
     )
-    x = torch.zeros(2, 1, 1, dtype=torch.float16)
-    cache = x.new_zeros((2, 128, 1, 1))
-    monkeypatch.setattr(qsa_sparse, "_update_indexer", lambda *args: (x, cache))
+    x = torch.zeros(2, 1, 256, dtype=torch.float16)
+    cache = x.new_zeros((2, 128, 1, 256))
+    monkeypatch.setattr(qsa_sparse, "_update_indexer", lambda *args: (x.new_zeros(2, 4, 128), cache))
     select = Mock(return_value=torch.zeros(1, 1, dtype=torch.int32))
     attention = Mock(return_value=torch.ones_like(x[:1]))
     monkeypatch.setitem(
@@ -193,8 +200,25 @@ def test_short_native_eager_decode_uses_li_but_prefill_stays_dense(monkeypatch):
     )
     output = torch.empty_like(x)
     qsa_sparse.eager_paged_qsa(
-        SimpleNamespace(compress_ratio=4), x, positions, x, x, x, (cache, cache), output, main, raw, main, 1 / 16, 2048
+        SimpleNamespace(compress_ratio=ratio),
+        x,
+        positions,
+        x,
+        x,
+        x,
+        (cache, cache),
+        output,
+        main,
+        raw,
+        main,
+        1 / 16,
+        budget,
     )
+    if (budget, ratio) != (2048, 4):
+        select.assert_not_called()
+        attention.assert_not_called()
+        assert not output.any()
+        return
     select.assert_called_once()
     attention.assert_called_once()
     assert select.call_args.args[-1] == 128
@@ -609,8 +633,8 @@ def test_ple_constants_follow_weight_reload():
         layer.register_buffer(name, torch.tensor([1]))
     original = layer.hash_constants_cpu
     assert original is layer.hash_constants_cpu
-    layer.load_weights([("layer_multipliers", torch.tensor([2]))])
-    assert original[0].item() == 1 and layer.hash_constants_cpu[0].item() == 2
+    layer.load_weights([("layer_multipliers", torch.tensor([5]))])
+    assert original[0].item() == 1 and layer.hash_constants_cpu[0].item() == 5
     layer.load_state_dict({"layer_multipliers": torch.tensor([3])}, strict=False)
     assert layer.hash_constants_cpu[0].item() == 3
 
@@ -739,3 +763,96 @@ def test_native_tile_repacking_and_causal_prefix(monkeypatch, rows):
         assert call.kwargs["seqused_k"].item() == end // 4
         assert call.kwargs["cmp_residual_k"].item() == end % 4
         assert call.kwargs["block_table"].numel() == (end // 4 + 127) // 128
+
+
+@pytest.mark.parametrize(
+    "budget,ratio,expected", [(2048, 4, True), (1024, 4, False), (4096, 4, False), (2048, 2, False)]
+)
+def test_native_decode_budget(monkeypatch, budget, ratio, expected):
+    from vllm.config.compilation import CUDAGraphMode
+
+    from vllm_ascend._310p.models.qwen4_exp.qsa import use_native_qsa_decode
+
+    monkeypatch.setattr(
+        "vllm_ascend.ascend_config.get_ascend_config", lambda: SimpleNamespace(enable_native_sparse_attention=True)
+    )
+    cfg = SimpleNamespace(
+        model_config=SimpleNamespace(
+            dtype=torch.float16,
+            hf_text_config=SimpleNamespace(indexer_budget=budget, indexer_compress_ratio=ratio),
+            max_model_len=8192,
+            enforce_eager=False,
+        ),
+        speculative_config=None,
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY),
+    )
+    assert use_native_qsa_decode(cfg) is expected
+    cfg.model_config.hf_text_config.indexer_n_heads = 8
+    assert not use_native_qsa_decode(cfg)
+
+
+@pytest.mark.parametrize("name", ["layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32, torch.bool])
+def test_ple_rejects_corrupt_constants(name, dtype):
+    from vllm_ascend._310p.models.qwen4_exp.ple import Ascend310PNGramEmbedding
+
+    layer = Ascend310PNGramEmbedding.__new__(Ascend310PNGramEmbedding)
+    torch.nn.Module.__init__(layer)
+    layer.ngram_embedding = SimpleNamespace(embedding_method=None)
+    for key in layer._hash_buffers:
+        layer.register_buffer(key, torch.tensor([65537]))
+    bad = torch.tensor([65537], dtype=dtype)
+    with pytest.raises(ValueError, match=name):
+        layer.load_weights(iter([(name, bad)]))
+    parent = torch.nn.Module()
+    parent.add_module("ple", layer)
+    with pytest.raises(ValueError, match=name):
+        parent.load_state_dict({"ple." + name: bad}, strict=False)
+    assert getattr(layer, name).item() == 65537
+    valid = 0 if name == "ngram_heads_offsets" else 65539
+    layer.load_weights(iter([(name, torch.tensor([valid], dtype=torch.int32))]))
+    assert getattr(layer, name).item() == valid
+
+
+@pytest.mark.parametrize(
+    "name,values",
+    [
+        ("layer_multipliers", [23703573157769, 20109073645365, 8052911324071]),
+        ("ngram_heads_vocab_sizes", [1, 0]),
+        ("ngram_heads_offsets", [0, 9, 9]),
+    ],
+)
+def test_ple_rejects_invalid_integer_metadata(name, values):
+    from vllm_ascend._310p.models.qwen4_exp.ple import Ascend310PNGramEmbedding
+
+    value = torch.tensor(values).bfloat16().long()
+    with pytest.raises(ValueError, match=name):
+        Ascend310PNGramEmbedding._validate_hash_buffer(name, value)
+
+
+@pytest.mark.parametrize("state_dict", [False, True])
+def test_streamed_hash_layout_and_reload(state_dict):
+    from vllm_ascend._310p.models.qwen4_exp.ple import Ascend310PNGramEmbedding
+
+    layer = Ascend310PNGramEmbedding.__new__(Ascend310PNGramEmbedding)
+    torch.nn.Module.__init__(layer)
+    layer.ngram_embedding = SimpleNamespace(embedding_method=None, _cpu_checkpoint=SimpleNamespace(rows=12))
+    layer.heads_per_ngram = 2
+    for name in layer._hash_buffers:
+        layer.register_buffer(name, torch.zeros(2, dtype=torch.long))
+
+    def load(name, values):
+        weights = {name: torch.tensor(values)}
+        if state_dict:
+            layer.load_state_dict(weights, strict=False)
+        else:
+            layer.load_weights(weights.items())
+
+    load("ngram_heads_vocab_sizes", [5, 7])
+    load("layer_multipliers", [3, 7])
+    with pytest.raises(ValueError, match="interval"):
+        load("ngram_heads_offsets", [0, 4])
+    load("ngram_heads_offsets", [0, 5])
+    assert layer.hash_constants_cpu[2].tolist() == [0, 5]
+    with pytest.raises(ValueError, match="interval"):
+        load("ngram_heads_vocab_sizes", [5, 8])

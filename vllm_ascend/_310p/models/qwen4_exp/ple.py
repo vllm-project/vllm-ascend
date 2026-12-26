@@ -5,6 +5,7 @@
 
 import math
 from functools import cached_property
+from itertools import pairwise
 
 import numpy as np
 import torch
@@ -282,19 +283,78 @@ class Ascend310PPLEBackend(PleShortConvAttentionBackend):
 class Ascend310PNGramEmbedding(Qwen4ExpNGramEmbedding):
     @cached_property
     def hash_constants_cpu(self):
-        return tuple(
+        constants = tuple(
             value.to("cpu", copy=True)
             for value in (self.layer_multipliers, self.ngram_heads_vocab_sizes, self.ngram_heads_offsets)
         )
 
-    def load_weights(self, *args, **kwargs):
-        # The upstream loader updates the registered buffers in place.
-        self.__dict__.pop("hash_constants_cpu", None)
-        return super().load_weights(*args, **kwargs)
+        # Validate together after streaming load, before the first host
+        # lookup. Individual checkpoint keys can arrive in any order.
+        factors, sizes, offsets = constants
+        checkpoint = getattr(self.ngram_embedding, "_cpu_checkpoint", None)
+        if checkpoint is not None and not torch.compiler.is_compiling():
+            self._validate_layout(factors, sizes, offsets, self.heads_per_ngram, checkpoint.rows)
+        return constants
 
-    def _load_from_state_dict(self, *args, **kwargs):
+    @staticmethod
+    def _validate_layout(factors, sizes, offsets, heads_per_ngram, rows):
+        heads = (factors.numel() - 1) * heads_per_ngram
+        if heads <= 0 or sizes.numel() != heads or offsets.numel() != heads:
+            raise ValueError("PLE hash constants do not match the n-gram head count")
+        # Python integers avoid wrapping corrupt int64 offsets.
+        end = 0
+        for head, (size, start) in enumerate(zip(sizes.tolist(), offsets.tolist(), strict=True)):
+            if size <= 0 or start != end or start + size > rows:
+                raise ValueError(f"PLE invalid vocabulary interval at head {head} for {rows} checkpoint rows")
+            end = start + size
+
+    _hash_buffers = ("layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets")
+
+    @classmethod
+    def _validate_hash_buffer(cls, name, tensor):
+        # Casting rounded BF16 constants back to long cannot restore the low bits.
+        if name not in cls._hash_buffers:
+            return
+        if tensor.dtype not in (torch.int64, torch.int32):
+            raise ValueError(f"PLE {name} requires an integer checkpoint tensor (int64 or int32), got {tensor.dtype}")
+
+        # Qwen4 generates positive odd multipliers. A lossy checkpoint may
+        # already have been cast back to integers before reaching this loader.
+        if tensor.ndim != 1 or not tensor.numel():
+            raise ValueError(f"PLE {name} must be a non-empty vector")
+        values = tensor.detach().cpu().tolist()
+        if name == "layer_multipliers" and any(v <= 0 or v % 2 == 0 for v in values):
+            raise ValueError(f"PLE {name} must contain positive odd integers")
+        if name == "ngram_heads_vocab_sizes" and min(values) <= 0:
+            raise ValueError(f"PLE {name} must contain positive sizes")
+        if name == "ngram_heads_offsets" and (values[0] != 0 or any(a >= b for a, b in pairwise(values))):
+            raise ValueError(f"PLE {name} must start at zero and increase strictly")
+
+    def _record_hash_keys(self, keys):
+        seen = self.__dict__.setdefault("_loaded_hash_keys", set())
+        seen.update(set(self._hash_buffers).intersection(keys))
+        if len(seen) == len(self._hash_buffers):
+            _ = self.hash_constants_cpu
+
+    def load_weights(self, weights):
+        def checked_weights():
+            for name, value in weights:
+                self._validate_hash_buffer(name, value)
+                yield name, value
+
         self.__dict__.pop("hash_constants_cpu", None)
-        return super()._load_from_state_dict(*args, **kwargs)
+        loaded = super().load_weights(checked_weights())
+        self._record_hash_keys(loaded)
+        return loaded
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        for name in self._hash_buffers:
+            if prefix + name in state_dict:
+                self._validate_hash_buffer(name, state_dict[prefix + name])
+        self.__dict__.pop("hash_constants_cpu", None)
+        result = super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+        self._record_hash_keys(name for name in self._hash_buffers if prefix + name in state_dict)
+        return result
 
     def forward(self, input_ids, query_start_loc, ngram_context):
         embedding = self.ngram_embedding

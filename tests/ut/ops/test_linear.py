@@ -71,6 +71,39 @@ class BaseLinearTest(unittest.TestCase):
 
 
 class TestAscendUnquantizedLinearMethod(TestBase):
+    def test_310p_shared_gate_accumulates_in_float(self):
+        weight = torch.tensor([[1.0, 1.0, -1.0, 0.5]], dtype=torch.float16)
+        layer = SimpleNamespace(prefix="model.layers.0.mlp.shared_expert_gate", weight=weight)
+        x = torch.tensor([[65504.0, 1.0, 65504.0, 0.5]], dtype=torch.float16)
+        with (
+            patch.object(linear, "_should_keep_nd_for_compatibility_weight", return_value=True),
+            patch("torch.ops.vllm.unquantized_gemm", create=True) as gemm,
+        ):
+            out = self.method.apply(layer, x)
+            expected = torch.nn.functional.linear(x.double(), weight.double()).half()
+            torch.testing.assert_close(out, expected, rtol=0, atol=0)
+            gemm.assert_not_called()
+            prefill = x.expand(4, -1)
+            self.method.apply(layer, prefill)
+            gemm.assert_called_once_with(prefill, weight, None)
+
+    def test_shared_gate_preserves_other_linear_paths(self):
+        for compat, prefix, dtype, bias, width in (
+            (False, "mlp.shared_expert_gate", torch.float16, None, 1),
+            (True, "mlp.gate", torch.float16, None, 1),
+            (True, "mlp.shared_expert_gate", torch.bfloat16, None, 1),
+            (True, "mlp.shared_expert_gate", torch.float16, torch.ones(1, dtype=torch.float16), 1),
+            (True, "mlp.shared_expert_gate", torch.float16, None, 2),
+        ):
+            x = torch.ones(1, 4, dtype=dtype)
+            layer = SimpleNamespace(prefix=prefix, weight=torch.ones(width, 4, dtype=dtype))
+            with (
+                patch.object(linear, "_should_keep_nd_for_compatibility_weight", return_value=compat),
+                patch("torch.ops.vllm.unquantized_gemm", create=True) as gemm,
+            ):
+                self.method.apply(layer, x, bias)
+                gemm.assert_called_once_with(x, layer.weight, bias)
+
     def setUp(self):
         self.method = AscendUnquantizedLinearMethod()
         self.layer = mock.MagicMock()
