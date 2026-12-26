@@ -184,6 +184,14 @@ separate images.
       "$IMAGE" bash
     ```
 
+    !!! note
+
+        On systems with **28 Cube cores per NPU** (`cube_core_num`), use the
+        openEuler preview image instead of the standard A5 image above:
+
+        - **ARM64**: `swr.cn-north-12.myhuaweicloud.com/atlas_inference/vllm-ascend:dsv4.1-650e-p2-w4a4-aot-a5-openeuler-arm64`
+        - **x86_64**: `swr.cn-north-12.myhuaweicloud.com/atlas_inference/vllm-ascend:dsv4.1-650e-p2-w4a4-aot-a5-openeuler-amd64`
+
     Inside the container, run `npu-smi info` and confirm that all eight NPUs
     are visible. Run `vllm --version` to check the installed vLLM version.
 
@@ -250,7 +258,11 @@ products in [Section 5.3](#53-1p1d-pd-disaggregated-deployment) and
 [Section 5.4.1](#541-memcache-kv-cache-pool). The core count refers to the
 number of Cube cores per NPU (`cube_core_num`).
 
-**NPUs with 28 Cube cores do not support these configurations.**
+!!! note
+
+    On systems with **28 Cube cores per NPU**, use the openEuler preview image
+    listed in [Section 4.1](#41-docker-image-installation) instead of the
+    standard `v0.35.0rc1-a5` image.
 
 On systems with **36 Cube cores per NPU**, open a shell in the running `v0.35.0rc1-a5`
 container on each of the Prefill and Decode nodes. Run the following command
@@ -3649,6 +3661,13 @@ For common environment, installation, and parameter issues, refer to the
 ### 10.3 Container Start Fails with a glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
+
+### 10.4 Why does `vllm serve` reject `--swa-bounded-replay` or `--no-swa-bounded-replay`?
+
+An `unrecognized arguments` error can occur when the installed vLLM version
+predates these flags. Run `vllm serve --help=all` in the same environment.
+If neither flag is listed, use the launch commands from the documentation
+for your vLLM Ascend release. For example, the v0.30.0 commands omit both flags.
 
 ## 11 Limitations
 

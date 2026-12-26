@@ -185,6 +185,16 @@ def test_metadata_builder_uses_phase_flags_for_prefill(builder):
     assert meta.qsa_request_plan.requests == (attention_dispatch.QSARequest(0, 0, 4096, True),)
 
 
+def test_only_pure_eager_prefill_exposes_mtp_tail_count(builder):
+    common = _common([4, 19], prefill=True)
+    assert builder.build(0, common).mtp_prefill_reqs == 2
+    with qsa.qsa_metadata_build_scope(full_graph=True):
+        assert not hasattr(builder.build(0, common), "mtp_prefill_reqs")
+    assert not hasattr(builder.build_for_cudagraph_capture(common), "mtp_prefill_reqs")
+    common.is_prefilling[0] = False
+    assert not hasattr(builder.build(0, common), "mtp_prefill_reqs")
+
+
 @pytest.mark.parametrize(
     ("spec", "dtype", "shape", "layout"),
     [

@@ -137,13 +137,10 @@ def test_dcp_kv_transfer_resolves_default_interleave_before_cache_initialization
     ]
     groups = layouts
     local_groups = [groups[1]]
-    with (
-        patch.object(DefaultKVCacheConfigBuilder, "get_kv_cache_groups", side_effect=[groups, local_groups]),
-        patch.object(worker_module, "get_kv_cache_config_builder", return_value=builder),
-    ):
+    with patch.object(DefaultKVCacheConfigBuilder, "get_kv_cache_groups", side_effect=[groups, local_groups]):
         assert builder.get_kv_cache_groups(config, {}) is groups
         # A single rank can see a different block size from EngineCore.
-        assert worker_module.get_kv_cache_groups(worker.vllm_config, {}) is local_groups
+        assert builder.get_kv_cache_groups(worker.vllm_config, {}, resolve_dcp_interleave=False) is local_groups
         assert worker.vllm_config.parallel_config.cp_kv_cache_interleave_size == 1
 
     VllmConfig.adjust_dcp_kv_cache_interleave_size(config, groups)
@@ -1163,8 +1160,9 @@ def test_platform_startup_log_directory(tmp_path, monkeypatch, use_custom_path):
     config.model_config = None  # The platform logs a startup warning before full config initialization.
 
     monkeypatch.setattr(ascend_config, "_ASCEND_CONFIG", None)
+    monkeypatch.setattr(ascend_config, "_DEFAULT_ASCEND_LOG_PATH", str(default_dir))
     monkeypatch.setattr(ascend_logger, "_LOG_DIR", str(default_dir))
-    monkeypatch.setattr(ascend_logger, "_file_logging_configured", False)
+    monkeypatch.setattr(ascend_logger, "_file_logging_dir", "")
     monkeypatch.setattr(ascend_logger, "_file_handler", None)
     for name in ("vllm", "vllm_ascend"):
         monkeypatch.setattr(logging.getLogger(name), "handlers", [])

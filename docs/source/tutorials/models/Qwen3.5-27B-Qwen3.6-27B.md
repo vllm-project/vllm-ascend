@@ -113,8 +113,8 @@ The `-v /root/.cache:/root/.cache` mount maps the host model cache into the cont
         -e ASCEND_VISIBLE_DEVICES=0-7 \
         --name vllm-ascend \
         --shm-size=1g \
+        --net=host \
         -v /root/.cache:/root/.cache \
-        -p 8000:8000 \
         -it $IMAGE bash
     ```
 

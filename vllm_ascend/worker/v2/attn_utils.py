@@ -115,8 +115,6 @@ from vllm_ascend.worker.utils import (
 )
 
 if TYPE_CHECKING:
-    from vllm.v1.kv_cache_interface import KVCacheGroup
-
     from vllm_ascend.models.deepseek_v41.flashmla_kv.batch_swa import SWAGroup
     from vllm_ascend.ops.triton.packed_cache_slot_mapping import PackedSlotGroup
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
@@ -838,7 +836,7 @@ def can_share_full_and_sliding_kv_cache(vllm_config: VllmConfig, specs: Iterable
     """
     model_config = getattr(vllm_config, "model_config", None)
     text_config = getattr(model_config, "hf_text_config", None)
-    if getattr(text_config, "model_type", None) != "gemma4_text":
+    if getattr(text_config, "model_type", None) != "gemma4_text" or enable_sfa(vllm_config):
         return False
     if vllm_config.cache_config.cache_dtype not in ("auto", "float16", "bfloat16"):
         return False
@@ -942,8 +940,8 @@ def _allocate_kv_cache(
 
     attn_layers: dict[str, AttentionLayerBase] | None = None
     # Gemma 4 full/sliding groups share one pool while retaining contiguous
-    # K/V views. The worker keeps the full budget only for this V2 path.
-    if not enable_sfa(vllm_config) and can_share_full_and_sliding_kv_cache(vllm_config, layer_kv_cache_spec.values()):
+    # K/V views. The builder keeps shared-pool pricing only for this V2 path.
+    if can_share_full_and_sliding_kv_cache(vllm_config, layer_kv_cache_spec.values()):
         return allocate_shared_attention_kv_cache(
             kv_cache_config,
             lambda size: _allocate_int8_cache_tensor(size, alignment, device),
@@ -1331,6 +1329,7 @@ def _supports_kv_cache_runtime_views(backend: Any, layer_spec: KVCacheSpec) -> b
 def _has_contiguous_cache_in_cross_group_slot(
     kv_cache_config: KVCacheConfig,
     attn_groups: Sequence[AttentionGroup],
+    layout: KVCacheLayout,
 ) -> bool:
     if len(kv_cache_config.kv_cache_groups) <= 1:
         return False
@@ -1347,12 +1346,21 @@ def _has_contiguous_cache_in_cross_group_slot(
         if len({group_by_layer.get(name) for name in names} - {None}) > 1
         for name in names
     }
-    return bool(shared_layers) and any(
-        name in shared_layers
-        and _uses_contiguous_cache_components(group.backend, _get_layer_kv_cache_spec(group.kv_cache_spec, name))
-        for group in attn_groups
-        for name in group.layer_names
-    )
+    if not shared_layers:
+        return False
+    for group in attn_groups:
+        get_shapes = getattr(group.backend, "get_runtime_shapes_and_dtypes", None)
+        for name in group.layer_names:
+            if name not in shared_layers:
+                continue
+            layer_spec = _get_layer_kv_cache_spec(group.kv_cache_spec, name)
+            if not _uses_contiguous_cache_components(group.backend, layer_spec):
+                continue
+            # Single-component contiguous caches keep each block at i * block_stride,
+            # so only multi-component plane layouts collide across overlaid groups.
+            if get_shapes is None or len(get_shapes(layer_spec, 1, layout)[0]) > 1:
+                return True
+    return False
 
 
 def create_kv_cache_runtime_views(
@@ -1406,11 +1414,7 @@ def create_kv_cache_runtime_views(
                 cache_shapes = tuple((num_blocks, *shape) for shape in layer_spec.shapes)
                 dtypes = layer_spec.dtypes
                 uses_contiguous = False
-            elif (
-                isinstance(layer_spec, CircularBufferSpec)
-                or is_hidden_state_cache_spec(layer_spec)
-                or getattr(backend, "uses_upstream_cache_view", False)
-            ):
+            elif isinstance(layer_spec, CircularBufferSpec) or is_hidden_state_cache_spec(layer_spec):
                 # Upstream single-tensor specs without an Ascend hook (e.g.
                 # extract_hidden_states and generic circular buffers) use
                 # upstream's views directly. Narrow descriptor to this layer
@@ -1575,6 +1579,12 @@ _UNIFIED_KV_CACHE_MODEL_TYPES = (
     "glm5_next_mtp",
     "glm5_next_text",
     "glm_moe_dsa",
+    "hy_v4_flash",
+    "hy_v4_flash_vl",
+    "inkling2",
+    "inkling2_dspark",
+    "inkling2_loop",
+    "inkling2_model",
     "kimi_linear",
     "qwen3_5_text",
     "qwen3_5_moe_text",
@@ -1582,48 +1592,6 @@ _UNIFIED_KV_CACHE_MODEL_TYPES = (
     "qwen4_exp_text",
     "qwen4_exp_mtp",
 )
-
-
-def _has_compatible_unified_cache_layout(
-    kv_cache_groups: Sequence["KVCacheGroup"],
-    layout: KVCacheLayout,
-) -> bool:
-    if not (layout.is_layer_compact and layout.is_block_compact):
-        return False
-    return not any(
-        getattr(spec, "store_on_host", False)
-        for group in kv_cache_groups
-        for spec in get_group_layer_layouts(group).values()
-    )
-
-
-def can_use_unified_kv_cache(
-    vllm_config: VllmConfig,
-    kv_cache_groups: Sequence["KVCacheGroup"],
-    *,
-    layout: KVCacheLayout | None = None,
-    attn_groups: Sequence[AttentionGroup] | None = None,
-) -> bool:
-    """Return whether cache owners declare unified KV backing compatibility."""
-    names = [name for group in kv_cache_groups for name in group.layer_names]
-    if not names:
-        return False
-    resolved_layout = layout if layout is not None else vllm_config.cache_config.get_resolved_kv_cache_layout()
-    if not _has_compatible_unified_cache_layout(kv_cache_groups, resolved_layout):
-        return False
-    if attn_groups is not None:
-        return bool(attn_groups) and all(
-            getattr(group.backend, "supports_unified_kv_cache", False) is True for group in attn_groups
-        )
-    # Without registered owners there is no backend declaration to trust.
-    if getattr(vllm_config, "compilation_config", None) is None:
-        return False
-    attn_layers = get_layers_from_vllm_config(vllm_config, AttentionLayerBase)
-    return all(
-        (layer := attn_layers.get(name)) is not None
-        and getattr(layer.get_attn_backend(), "supports_unified_kv_cache", False) is True
-        for name in names
-    )
 
 
 def _can_use_unified_kv_cache(
@@ -1635,21 +1603,22 @@ def _can_use_unified_kv_cache(
     """Return whether ``allocate_kv_cache_main`` should route through ``unified_allocate_kv_cache``."""
     model_type = getattr(getattr(vllm_config.model_config, "hf_text_config", None), "model_type", None)
     if model_type not in _UNIFIED_KV_CACHE_MODEL_TYPES and get_kvpp_allocation_plan(kv_cache_config) is None:
-        return can_use_unified_kv_cache(
-            vllm_config,
-            kv_cache_config.kv_cache_groups,
-            layout=layout,
-            attn_groups=attn_groups,
+        return False
+    return (
+        layout.is_layer_compact
+        and layout.is_block_compact
+        and not any(
+            getattr(spec, "store_on_host", False)
+            for group in kv_cache_config.kv_cache_groups
+            for spec in get_group_layer_layouts(group).values()
         )
-    if not _has_compatible_unified_cache_layout(kv_cache_config.kv_cache_groups, layout):
-        return False
-    if not all(
-        _supports_kv_cache_runtime_views(group.backend, _get_layer_kv_cache_spec(group.kv_cache_spec, name))
-        for group in attn_groups
-        for name in group.layer_names
-    ):
-        return False
-    return not _has_contiguous_cache_in_cross_group_slot(kv_cache_config, attn_groups)
+        and all(
+            _supports_kv_cache_runtime_views(group.backend, _get_layer_kv_cache_spec(group.kv_cache_spec, name))
+            for group in attn_groups
+            for name in group.layer_names
+        )
+        and not _has_contiguous_cache_in_cross_group_slot(kv_cache_config, attn_groups, layout)
+    )
 
 
 def allocate_kv_cache_main(
