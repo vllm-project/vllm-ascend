@@ -1370,6 +1370,30 @@ For disk config, eviction watermarks, and other UBS IO parameters, see the [DRAM
 
     Expected output: Returns a JSON response in OpenAI Completions API format.
 
+### Distributing replicated MLA writes
+
+For shared-pool PD with `LayerwisePoolConnector` and MemCache, add either or both
+options to the producer's existing `kv_connector_extra_config`. Both default to
+`false`. Use the same settings on every producer TP rank.
+
+```json
+{
+  "use_layerwise": true,
+  "balance_replica_writes": true,
+  "prefer_local_allocation": true
+}
+```
+
+- With eager layerwise prefill and TP greater than one, `balance_replica_writes`
+  selects one writer per replicated MLA object by hashing its existing key.
+  A single rank writes all layers of that object and protects it during handoff.
+  Small batches can still be uneven. Other cache layouts and decode reads are unchanged.
+- `prefer_local_allocation` asks MemCache to allocate on the writer's local service
+  first. This requires a client with `get_local_service_id` and
+  `ReplicateConfig.preferredLocalServiceIDs`. Explicit session placement takes
+  precedence. Only failed allocations (zero addresses) retry with default placement.
+  Measure decode latency too, as local writes can lead to more remote reads.
+
 ### Tuning
 
 #### Memcache UBS IO Memory Pool Tuning

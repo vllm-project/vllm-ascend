@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from collections import Counter
 from types import SimpleNamespace
 
 import pytest
@@ -11,9 +12,12 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import Ke
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import MemcacheStoreLayoutIO
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import SharedPoolLayout
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import (
+    SharedPoolTransfer,
     shared_draft_names,
     target_group_specs,
 )
+from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import PoolPDRequest
+from vllm_ascend.distributed.kv_transfer.pd_pool.worker import PoolPDWorker
 
 from .test_shared_io import MemoryBackend
 from .test_shared_layout import attention, copy_modes
@@ -101,6 +105,56 @@ def mla(tp, rank, source, *, group_id=0):
     )
     layout.register(caches, 3)
     return layout, caches
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_mla_prefix_tail_and_handoff_share_one_writer(enabled):
+    extra = {"use_layerwise": True, "balance_replica_writes": enabled}
+    config = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(kv_connector_extra_config=extra, kv_role="kv_producer"),
+        model_config=SimpleNamespace(enforce_eager=True),
+    )
+    req = PoolPDRequest("r", 6, "prompt", [[1, 2]], [b"h2", b"h4", b"h6"])
+    prefix = SimpleNamespace(
+        load_spec=None,
+        store_tp=None,
+        save_start_token=0,
+        save_end_token=4,
+        published_prompt_end=0,
+        block_ids_by_group=req.block_ids,
+        block_hashes=req.block_hashes,
+    )
+    writers = []
+    written = []
+    owners = Counter()
+    for rank in range(8):
+        pool = SimpleNamespace(vllm_config=config, tp_size=8, tp_rank=rank, m_store=MemoryBackend())
+        transfer = pool.shared_pool = SharedPoolTransfer(pool)
+        layout, _caches = mla(8, rank, True)
+        transfer.layouts[0] = layout
+        if enabled:
+            owners.update(i for i in range(64) if transfer.owns_mla_digest(layout, str(i)))
+            assert any(transfer.owns_mla_digest(layout, str(i)) for i in range(64))
+        worker = PoolPDWorker(pool)
+        worker.handoff_store_tp = 8
+        full = transfer._plans(prefix, writing=True)
+        tail = worker._plans(req, tail_only=True, writing=True)
+        keys = [plan.key for plan in full + tail]
+        pins = worker._plans(req, tail_only=False, writing=True, keys_only=True)
+        assert Counter(pins) == Counter(keys * 8)
+        assert keys == [p.key for p in worker._plans(req, tail_only=False, writing=True)]
+        writers.extend([rank] * len(keys))
+        written.extend(keys)
+        reads = [p.key for p in worker._plans(req, tail_only=False, writing=False)]
+        assert len(reads) == 2
+        if rank == 0:
+            expected = reads
+        assert reads == expected
+    assert sorted(written) == sorted(expected)
+    if not enabled:
+        assert writers == [0, 0]
+    else:
+        assert owners == Counter(range(64))
 
 
 @pytest.mark.parametrize("writer_tp,reader_tp", [(1, 8), (8, 1), (4, 8)])
