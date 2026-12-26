@@ -1,0 +1,9 @@
+pr: 27283
+entries:
+  - category: bugfix
+    text: >-
+      Users serving MoE models with ModelSlim W4A8, static W8A8, biased W8A8,
+      or decode-phase W8A8 PD-mix shared-expert linear layers no longer hit
+      runtime errors or incorrect outputs from the fused INT8 shared-expert
+      path, while mixed checkpoints with W4A8 routed experts and dynamic W8A8
+      shared experts retain the fused path.

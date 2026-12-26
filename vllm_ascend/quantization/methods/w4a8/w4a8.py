@@ -643,6 +643,7 @@ class AscendW4A8DynamicLinearMethod(AscendLinearScheme):
     existing Linear adapter shards these partial sums before post-loading.
     """
 
+    quant_type: QuantType = QuantType.W4A8
     act_quant_type: torch.dtype = torch.int8
 
     def __init__(self):

@@ -123,7 +123,7 @@ def validate_shared_gate_add_shard_layout(
 class SharedExpertMLPPath(Enum):
     """Shared MLP implementation selected for a quantization scenario."""
 
-    A8_INT_FUSED = auto()  # W8A8/W4A8: explicit A8 quant + fused activation quant.
+    A8_INT_FUSED = auto()  # Dynamic W8A8 INT8 linears: explicit INT8 quant and fused activation quant.
     A8_MXFP_FUSED = auto()  # W4A8MXFP: explicit MXFP8 activation pipeline.
     W8A8_MXFP_LINEAR = auto()  # Preserve linears; fuse activation quant when supported.
     LINEAR_WRAPPER = auto()  # Dense, other quant schemes, or any active LoRA.
@@ -1171,7 +1171,7 @@ class AscendSharedExperts:
         with npu_stream_switch(shared_experts_calculation_stream(), enabled=self.multistream_overlap):
             self._wait_for_milestone(router_output_ready, "router_output_ready")
             if path is SharedExpertMLPPath.A8_INT_FUSED:
-                # W8A8/W4A8: INT8 activations with INT8 or INT4 weights.
+                # Dynamic W8A8 INT8 shared linears: INT8 activations with 2D INT8 weights.
                 assert isinstance(prepared_execution.gate_up_input, tuple)
                 quantized_x, gate_up_input_scale = prepared_execution.gate_up_input
                 gate_up = torch_npu.npu_quant_matmul(
@@ -1204,12 +1204,13 @@ class AscendSharedExperts:
         submitted_gate_up: SubmittedSharedExpertGateUp,
         milestones: RoutedMoEMilestones,
     ) -> torch.Tensor:
-        """Finish the fused W8A8/W4A8 INT-activation shared MLP.
+        """Finish the fused dynamic W8A8 INT8 shared MLP.
 
-        Both quantization modes use INT8 activations. W8A8 supplies INT8
-        weights, while W4A8 supplies INT4 weights. Gate-Up has already been
-        submitted before routed TopK/dispatch; this stage performs fused
-        activation/requantization and the Down projection.
+        Both shared projections supply 2D INT8 weights and consume dynamic INT8
+        activations (including mixed checkpoints whose routed experts are W4A8).
+        Gate-Up has already been submitted before routed TopK and dispatch; this
+        stage performs fused dequantization, activation, requantization, and the
+        Down projection.
         """
         pertoken_scale = submitted_gate_up.gate_up_input_scale
         assert pertoken_scale is not None
@@ -1483,41 +1484,49 @@ class AscendSharedExperts:
         """Select a path without changing the quantization scheme's math.
 
         Only schemes with a proven split activation-quant pipeline bypass the
-        registered linear wrappers. W8A8/W4A8 non-SiTU falls back when the
-        local gate_up width does not satisfy dequant_swiglu_quant requirements.
-        W8A8MXFP and opted-in block FP8 keep both linears and check
-        activation-fusion compatibility after Gate-Up. Other schemes use
-        the generic wrapper path. Active LoRA uses the wrapper path to
-        preserve its adapters.
+        registered linear wrappers. Dynamic W8A8 INT8 shared linears opt into
+        A8_INT_FUSED (including mixed checkpoints with W4A8 routed experts) and
+        fall back to LINEAR_WRAPPER when non-SiTU local gate_up width does not
+        satisfy dequant_swiglu_quant requirements. W8A8MXFP and opted-in block
+        FP8 keep both linears and select a path that checks activation-fusion
+        compatibility after Gate-Up. ModelSlim W4A8, static W8A8, decode-phase
+        W8A8 PDMix, non-opted-in W8A8FP, W4A4MXFP, and other schemes use the
+        generic wrapper path. Active LoRA always uses the generic wrapper path
+        to preserve its adapters.
         """
-        has_quantized_shared_without_lora = (
-            not has_lora(self.lora_context)
-            and hasattr(self.layer.gate_up_proj, "weight_scale")
-            and hasattr(self.layer.down_proj, "weight_scale")
+        linears = (self.layer.gate_up_proj, self.layer.down_proj)
+        has_quantized_shared_without_lora = not has_lora(self.lora_context) and all(
+            hasattr(linear, "weight_scale") for linear in linears
         )
         # self.quant_type belongs to routed experts and also gates MegaMoe.
         # HY4 checkpoints can use W4A8MXFP/W4A4MXFP routed experts but W8A8MXFP
         # shared linears, so dispatch the shared MLP using its own recipe.
-        # Legacy schemes without a declaration retain the routed type.
+        # Undeclared shared schemes resolve to QuantType.NONE so they stay on
+        # LINEAR_WRAPPER instead of inheriting the routed experts' quant_type.
         # Keep self.quant_type unchanged for routed/MegaMoe dispatch; only the
         # shared MLP branches below use this locally resolved quantization type.
         shared_types = []
-        for linear in (self.layer.gate_up_proj, self.layer.down_proj):
+        linear_schemes = []
+        for linear in linears:
             method = getattr(linear, "quant_method", None)
             scheme = getattr(method, "quant_method", method)
+            linear_schemes.append((linear, scheme))
             declared = getattr(scheme, "quant_type", None)
-            shared_types.append(declared if isinstance(declared, QuantType) else self.quant_type)
+            shared_types.append(declared if isinstance(declared, QuantType) else QuantType.NONE)
         # A fused pipeline requires matching Gate-Up and Down recipes. If they
         # differ, keep each registered linear's own quantization via its wrapper.
         quant_type = shared_types[0] if shared_types[0] == shared_types[1] else QuantType.NONE
-        # W8A8 and W4A8 share an INT8-activation implementation; A8 names
-        # the activation width and does not imply that weights are INT8.
-        if (
-            has_quantized_shared_without_lora
-            and quant_type in (QuantType.W8A8, QuantType.W4A8)
-            and self._supports_a8_int_fused_activation()
-        ):
-            return SharedExpertMLPPath.A8_INT_FUSED
+        # Only dynamic W8A8 INT8 shared linears opt into A8_INT_FUSED. Mixed
+        # checkpoints with W4A8 routed experts and dynamic W8A8 shared linears
+        # resolve quant_type to W8A8 here, while W4A8 shared linears stay on
+        # LINEAR_WRAPPER so their scale_bias and grouped-matmul path run.
+        if has_quantized_shared_without_lora and quant_type == QuantType.W8A8:
+            for linear, scheme in linear_schemes:
+                supports_fusion = getattr(scheme, "supports_shared_expert_a8_int_fusion", None)
+                if not callable(supports_fusion) or not supports_fusion(linear):
+                    return SharedExpertMLPPath.LINEAR_WRAPPER
+            if self._supports_a8_int_fused_activation():
+                return SharedExpertMLPPath.A8_INT_FUSED
         # This MXFP path currently represents W4A8MXFP only (MXFP4 weights
         # with MXFP8 activations).
         if has_quantized_shared_without_lora and quant_type == QuantType.W4A8MXFP:

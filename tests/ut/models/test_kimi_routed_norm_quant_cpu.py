@@ -70,6 +70,7 @@ def runtime(monkeypatch):
         get_current_vllm_config=lambda: config,
         get_current_hardware_profile=lambda: profile,
         HardwareCapability=SimpleNamespace(DYNAMIC_MX_QUANT_FUSION=object(), RMS_NORM_DYNAMIC_QUANT=object()),
+        QuantType=SimpleNamespace(W8A8=object()),
         AscendLinearScheme=object,
         WeightSwitchGatherSpec=lambda *a, **kw: None,
         register_scheme=lambda *a: lambda cls: cls,
