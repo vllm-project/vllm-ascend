@@ -178,7 +178,7 @@ def _quantize_mxfp8(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         dst_type=torch.float8_e4m3fn,
         scale_alg=0,
     )
-    scale = scale.reshape(matrix.shape[0], -1).view(torch.float8_e8m0fnu)
+    scale = scale.reshape(matrix.shape[0], -1).contiguous().view(torch.float8_e8m0fnu)
     return (
         quantized.reshape(original_shape).contiguous(),
         scale.reshape((*original_shape[:-1], scale.shape[-1])).contiguous(),
