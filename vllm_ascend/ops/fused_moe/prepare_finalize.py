@@ -570,6 +570,7 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         Returns:
             MoEPrepareOutput with global tensors.
         """
+        local_num_tokens = hidden_states.shape[0]
         # With TP=1, DP and PCP together partition the EP group. Gather in
         # EP rank order and reduce-scatter in that same order, avoiding two
         # serial collectives. IDs and masks must use this layout as well.
@@ -577,18 +578,32 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         # LoRA owns metadata aligned with the hierarchical layout.
         # Preserve PCP pre-gather quantization for the existing 8-bit paths.
         self.flat_ep = self.can_use_flat_ep() and quant_type not in (QuantType.W8A8, QuantType.W8A8MXFP)
+        # Align per-token LoRA slots with DP and PCP gathers while keeping
+        # padding rows inactive (-1).
+        lora_indices = None
+        if self.lora_context is not None and (
+            self.moe_config.dp_size > 1 or (self.moe_config.pcp_size > 1 and not self.flat_ep)
+        ):
+            lora_indices = self.lora_context.punica_wrapper.token_lora_indices[:local_num_tokens]
+            if lora_indices.numel() < local_num_tokens:
+                lora_indices = nn.functional.pad(lora_indices, (0, local_num_tokens - lora_indices.numel()), value=-1)
+
         if self.moe_config.dp_size > 1:
             max_tokens_across_dp = _EXTRA_CTX.max_tokens_across_dp
 
-            self.num_tokens = hidden_states.shape[0]
+            self.num_tokens = local_num_tokens
             pad_size = max_tokens_across_dp - self.num_tokens
             if pad_size > 0:
                 hidden_states = nn.functional.pad(hidden_states, (0, 0, 0, pad_size))
                 router_logits = nn.functional.pad(router_logits, (0, 0, 0, pad_size))
+                if lora_indices is not None:
+                    lora_indices = nn.functional.pad(lora_indices, (0, pad_size), value=-1)
 
             group = get_ep_group() if self.flat_ep else self.moe_config.dp_group
             hidden_states = group.all_gather(hidden_states, 0)
             router_logits = group.all_gather(router_logits, 0)
+            if lora_indices is not None:
+                lora_indices = group.all_gather(lora_indices, 0)
 
         pertoken_scale = None
         if self.moe_config.pcp_size > 1 and not self.flat_ep:
@@ -599,6 +614,8 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
             if pad_size > 0:
                 hidden_states = nn.functional.pad(hidden_states, (0, 0, 0, pad_size))
                 router_logits = nn.functional.pad(router_logits, (0, 0, 0, pad_size))
+                if lora_indices is not None:
+                    lora_indices = nn.functional.pad(lora_indices, (0, pad_size), value=-1)
 
             # Quantize each token on its owner before replicating it across
             # PCP. Dispatch reuses the INT8 per-token or MXFP8 block scales.
@@ -622,6 +639,11 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
             )
             if pertoken_scale is not None:
                 pertoken_scale = get_pcp_group().all_gather(pertoken_scale, dim=0)
+            if lora_indices is not None:
+                lora_indices = get_pcp_group().all_gather(lora_indices, dim=0)
+
+        if self.lora_context is not None:
+            self.lora_context.gathered_lora_indices = lora_indices
 
         return MoEPrepareOutput(
             hidden_states=hidden_states,

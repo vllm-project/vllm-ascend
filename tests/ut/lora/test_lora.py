@@ -26,6 +26,7 @@ from vllm_ascend.lora.fused_moe import (
     _recover_moe_lora_routing_all2all,
     _recover_moe_lora_routing_allgather,
     all2all_lora_indices,
+    has_active_or_distributed_lora,
     has_lora,
     moe_lora_apply_w2,
     moe_lora_apply_w13,
@@ -114,14 +115,16 @@ def test_set_mapping_publishes_context_on_base_layer() -> None:
     base_layer.set_lora_context.assert_called_once_with(context)
 
 
-def test_build_lora_context_propagates_ep_flag() -> None:
+@pytest.mark.parametrize("dp_size,pcp_size,is_distributed", [(1, 1, False), (2, 1, True), (1, 2, True)])
+def test_build_lora_context_propagates_ep_flag(dp_size, pcp_size, is_distributed) -> None:
     with (
         patch("vllm_ascend.lora.fused_moe._assert_ascend_moe_lora_supported"),
         patch("vllm_ascend.lora.fused_moe._get_lora_device", return_value=torch.device("cpu")),
     ):
         layer = _make_base_layer(use_ep=True)
         layer.moe_config.moe_parallel_config.ep_rank = 3
-        layer.moe_config.moe_parallel_config.dp_size = 2
+        layer.moe_config.moe_parallel_config.dp_size = dp_size
+        layer.moe_config.moe_parallel_config.pcp_size = pcp_size
         wrapper = AscendFusedMoEWithLoRA(layer)
     context = MoELoRAContext(**{field.name: Mock() for field in fields(MoELoRAContext) if field.init})
     with patch.object(FusedMoEWithLoRA, "_build_lora_context", return_value=context):
@@ -129,7 +132,8 @@ def test_build_lora_context_propagates_ep_flag() -> None:
     assert isinstance(out, MoELoRAContext)
     assert all(getattr(out, field.name) is getattr(context, field.name) for field in fields(MoELoRAContext))
     assert out.use_ep is True
-    assert (out.ep_rank, out.dp_size) == (3, 2)
+    assert out.is_distributed is is_distributed
+    assert (out.ep_rank, out.dp_size) == (3, dp_size)
 
 
 @pytest.mark.parametrize("wrapper_cls", [AscendFusedMoEWithLoRA, AscendFusedMoE3DWithLoRA])
@@ -193,6 +197,7 @@ def test_moe_lora_apply_uses_adapter_enabled() -> None:
         split_lora_indices=torch.tensor([0]),
         permuted_lora_indices=torch.tensor([0]),
         exchanged_lora_indices=torch.tensor([0]),
+        gathered_lora_indices=torch.tensor([0]),
     )
     routing = (torch.tensor([0]), torch.tensor([0]))
 
@@ -215,6 +220,7 @@ def test_moe_lora_apply_uses_adapter_enabled() -> None:
     assert not hasattr(context, "split_lora_indices")
     assert not hasattr(context, "permuted_lora_indices")
     assert not hasattr(context, "exchanged_lora_indices")
+    assert not hasattr(context, "gathered_lora_indices")
 
 
 def test_moe_lora_apply_skips_empty_ep_rank() -> None:
@@ -228,19 +234,37 @@ def test_moe_lora_apply_skips_empty_ep_rank() -> None:
     punica_wrapper.add_lora_fused_moe.assert_not_called()
 
 
-def test_allgather_routing_preserves_multi_adapter_and_base_mapping() -> None:
+@pytest.mark.parametrize(
+    "local,distributed,gathered,expected",
+    [
+        ([0, -1, 1], False, None, [0, -1, 0, -1, 1, 1]),
+        ([0], True, [0, -1, 1], [0, -1, 0, -1, 1, 1]),
+        ([1], False, None, [1, -1, 1, -1, -1, -1]),
+        ([0], True, None, "gathered_lora_indices"),
+        ([0], True, [0, -1], "expected 3 tokens, but gathered 2"),
+    ],
+)
+def test_allgather_routing_preserves_multi_adapter_and_base_mapping(local, distributed, gathered, expected) -> None:
     context = SimpleNamespace(
         top_k=2,
-        punica_wrapper=SimpleNamespace(token_lora_indices=torch.tensor([0, -1, 1])),
+        punica_wrapper=SimpleNamespace(token_lora_indices=torch.tensor(local)),
+        is_distributed=distributed,
+        gathered_lora_indices=None if gathered is None else torch.tensor(gathered),
     )
     topk_ids = torch.tensor([[1, 0], [0, 1], [1, 1]])
     # Original flat rows [0..5] land at these expert-sorted positions.
     expanded_row_idx = torch.tensor([2, 0, 1, 3, 4, 5])
 
+    if isinstance(expected, str):
+        with pytest.raises(AssertionError, match=expected):
+            _recover_moe_lora_routing_allgather(context, expanded_row_idx, topk_ids)
+        return
+    if distributed:
+        expanded_row_idx = expanded_row_idx.view_as(topk_ids)
     expert_ids, lora_slots = _recover_moe_lora_routing_allgather(context, expanded_row_idx, topk_ids)
 
     assert torch.equal(expert_ids, torch.tensor([0, 0, 1, 1, 1, 1]))
-    assert torch.equal(lora_slots, torch.tensor([0, -1, 0, -1, 1, 1]))
+    assert torch.equal(lora_slots, torch.tensor(expected))
 
 
 def test_allgather_ep_replay_masks_stale_slots() -> None:
@@ -336,9 +360,19 @@ def test_all2all_routing_rejects_misaligned_metadata() -> None:
 
 
 def test_has_lora_follows_batch_metadata() -> None:
+    base = SimpleNamespace(punica_wrapper=SimpleNamespace(no_lora=True))
+    active = SimpleNamespace(punica_wrapper=SimpleNamespace(no_lora=False))
+    dist_base = SimpleNamespace(is_distributed=True, punica_wrapper=SimpleNamespace(no_lora=True))
+    dist_active = SimpleNamespace(is_distributed=True, punica_wrapper=SimpleNamespace(no_lora=False))
     assert not has_lora(None)
-    assert not has_lora(SimpleNamespace(punica_wrapper=SimpleNamespace(no_lora=True)))
-    assert has_lora(SimpleNamespace(punica_wrapper=SimpleNamespace(no_lora=False)))
+    assert not has_lora(base)
+    assert not has_lora(dist_base)
+    assert has_lora(active)
+    assert not has_active_or_distributed_lora(None)
+    assert not has_active_or_distributed_lora(base)
+    assert has_active_or_distributed_lora(active)
+    assert has_active_or_distributed_lora(dist_base)
+    assert has_active_or_distributed_lora(dist_active)
 
 
 def test_reset_lora_indices_drops_only_present_fields() -> None:

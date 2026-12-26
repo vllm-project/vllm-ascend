@@ -511,33 +511,36 @@ class TestApplyMoeMlp(unittest.TestCase):
         self.assertEqual(calls, ["act_quant", "record_event", "gmm2"])
 
     def test_lora_branch_dispatches_quantized_lora_backend(self):
-        quant_method = self._quant_method(fused=False)
-        mlp_compute_input = _mlp_compute_input(
-            quant=MoEQuantParams(quant_type=QuantType.W8A8),
-            lora_context=SimpleNamespace(),
-        )
-        with (
-            patch("vllm_ascend.lora.fused_moe.has_lora", return_value=True),
-            patch(
-                "vllm_ascend.lora.quant_moe.quant_apply_mlp_with_moe_lora",
-                return_value=("lora_out", "lora_evt"),
-            ) as mock_lora,
+        for context in (
+            SimpleNamespace(punica_wrapper=SimpleNamespace(no_lora=False)),
+            SimpleNamespace(is_distributed=True, punica_wrapper=SimpleNamespace(no_lora=True)),
+            SimpleNamespace(is_distributed=True, punica_wrapper=SimpleNamespace(no_lora=False)),
         ):
-            out, evt = apply_moe_mlp(mlp_compute_input, quant_method)
-
-        self.assertEqual((out, evt), ("lora_out", "lora_evt"))
-        mock_lora.assert_called_once_with(mlp_compute_input=mlp_compute_input, quant_method=quant_method)
-        quant_method.apply_gmm1_act_quant.assert_not_called()
-        quant_method.apply_gmm1.assert_not_called()
+            with (
+                self.subTest(context=context),
+                patch(
+                    "vllm_ascend.lora.quant_moe.quant_apply_mlp_with_moe_lora",
+                    return_value=("lora_out", "lora_evt"),
+                ) as mock_lora,
+            ):
+                quant_method = self._quant_method(fused=False)
+                mlp_compute_input = _mlp_compute_input(
+                    quant=MoEQuantParams(quant_type=QuantType.W8A8),
+                    lora_context=context,
+                )
+                out, evt = apply_moe_mlp(mlp_compute_input, quant_method)
+                self.assertEqual((out, evt), ("lora_out", "lora_evt"))
+                mock_lora.assert_called_once_with(mlp_compute_input=mlp_compute_input, quant_method=quant_method)
+                quant_method.apply_gmm1_act_quant.assert_not_called()
+                quant_method.apply_gmm1.assert_not_called()
 
     def test_lora_branch_skips_quantized_mlp_without_active_lora(self):
         quant_method = self._quant_method(fused=True)
         mlp_compute_input = _mlp_compute_input(
             quant=MoEQuantParams(quant_type=QuantType.W8A8),
-            lora_context=SimpleNamespace(),
+            lora_context=SimpleNamespace(is_distributed=False, punica_wrapper=SimpleNamespace(no_lora=True)),
         )
         with (
-            patch("vllm_ascend.lora.fused_moe.has_lora", return_value=False),
             patch("vllm_ascend.lora.quant_moe.quant_apply_mlp_with_moe_lora") as mock_lora,
             patch(f"{MOE_MLP}.torch.npu.current_stream", MagicMock()),
         ):
@@ -551,7 +554,6 @@ class TestApplyMoeMlp(unittest.TestCase):
         quant_method = self._quant_method(fused=False)
         mlp_compute_input = _mlp_compute_input(lora_context=SimpleNamespace())
         with (
-            patch("vllm_ascend.lora.fused_moe.has_lora", return_value=True),
             patch("vllm_ascend.lora.quant_moe.quant_apply_mlp_with_moe_lora") as mock_lora,
             patch(f"{MOE_MLP}.torch.npu.current_stream", MagicMock()),
             patch(f"{MOE_MLP}.torch_npu.npu_swiglu", return_value="silu_out", create=True),
