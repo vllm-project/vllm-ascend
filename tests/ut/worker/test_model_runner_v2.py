@@ -2984,17 +2984,16 @@ def test_glm_dflash2_device_lengths_do_not_require_attention_groups(model_type):
     [
         ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", True, None, True),
         ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", False, None, False),
-        ("Qwen3_5MoeForConditionalGeneration", "DFlash2DraftModel", True, None, False),
-        ("Qwen3_5ForConditionalGeneration", "Qwen3DFlashForCausalLM", True, None, False),
-        ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", True, SimpleNamespace(), False),
+        ("Qwen3_5MoeForConditionalGeneration", "DFlash2DraftModel", True, None, True),
+        ("Qwen3_5ForConditionalGeneration", "Qwen3DFlashForCausalLM", True, None, True),
+        ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", True, SimpleNamespace(), True),
     ],
 )
 def test_qwen_dflash2_cpu_length_sync(target_arch, draft_arch, draft_uses_fa3, kv_transfer, expected):
     from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
 
-    fa3 = SimpleNamespace(
-        full_cls_name=lambda: ("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend")
-    )
+    fa3 = Mock()
+    fa3.full_cls_name.return_value = ("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend")
     runner, _, _ = _device_length_runner("qwen3_5_text")
     runner.model_config.architecture = target_arch
     runner.model_state = AscendMambaHybridModelState.__new__(AscendMambaHybridModelState)
@@ -3005,6 +3004,34 @@ def test_qwen_dflash2_cpu_length_sync(target_arch, draft_arch, draft_uses_fa3, k
     runner.initialize_spec_cpu_length_sync()
     for target_backend in (AscendAttentionBackend, fa3):
         runner.attn_groups = [[SimpleNamespace(backend=target_backend)]]
+        assert runner._can_skip_spec_cpu_length_sync() is expected
+
+
+@pytest.mark.parametrize(
+    "model_type,architecture,pcp",
+    [("qwen3_5_text", "Qwen3_5ForConditionalGeneration", 1), ("qwen3", "Qwen3ForCausalLM", 2)],
+)
+def test_qwen_dspark_cann_cpu_length_sync(model_type, architecture, pcp):
+    runner, _, _ = _device_length_runner(model_type)
+    runner.model_config.architecture = architecture
+    runner.model_config.hf_config.architectures = [architecture]
+    runner.vllm_config.parallel_config.prefill_context_parallel_size = pcp
+    runner.model_config.model_arch_config = SimpleNamespace(total_num_attention_heads=24)
+    runner.model_config.get_total_num_kv_heads = lambda: 4
+    runner.speculative_config.method = "dspark"
+    runner.speculative_config.draft_model_config.architectures = ["Qwen3DSparkModel"]
+    runner.speculative_config.enable_adaptive_verification = False
+    runner.vllm_config.model_config = runner.model_config
+    runner.vllm_config.speculative_config = runner.speculative_config
+    runner.vllm_config.quant_config = None
+    runner.vllm_config.parallel_config.pipeline_parallel_size = 1
+    draft = SimpleNamespace(backend=AscendFlashAttentionBackend, layer_names=["draft"])
+    runner.speculator = SimpleNamespace(attn_groups=[[draft]], draft_attn_layer_names={"draft"})
+    target = SimpleNamespace(backend=AscendFlashAttentionBackend, layer_names=["draft", "target"])
+    fia = SimpleNamespace(backend=AscendAttentionBackend, layer_names=["other"])
+    for groups, expected in (([draft], False), ([target, draft], True), ([target, draft, fia], False)):
+        runner.attn_groups = [groups]
+        runner.initialize_spec_cpu_length_sync()
         assert runner._can_skip_spec_cpu_length_sync() is expected
 
 

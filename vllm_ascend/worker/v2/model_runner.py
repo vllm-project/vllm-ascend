@@ -74,9 +74,10 @@ from vllm_ascend.ascend_forward_context import (
     set_mc2_tokens_capacity,
 )
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
-from vllm_ascend.attention.backend_selector import QWEN_FA3_TARGETS
+from vllm_ascend.attention.backend_selector import supports_qwen_cann_flash_attn
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
+from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.attention.mxfp_v_scale import MXFPScalePages
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
@@ -112,6 +113,7 @@ from vllm_ascend.hisparse.pcp import adapt_pcp_hisparse_connector
 from vllm_ascend.model_executor.offloader import create_offloader
 from vllm_ascend.models.deepseek_v41.cache_config import uses_a5_packed_cache
 from vllm_ascend.models.host_offload import track_host_offload_owners
+from vllm_ascend.models.qwen4_exp.recoverssm_config import QWEN4_GDN_ARCHITECTURES
 from vllm_ascend.observability.runtime_guard.hooks import (
     runtime_guard_sample_tokens,
     runtime_guard_step,
@@ -1508,13 +1510,29 @@ class NPUModelRunner(GPUModelRunner):
         if callable(initialize_cpu_lengths):
             initialize_cpu_lengths(self)
 
-        draft_backends = [group.backend for groups in getattr(self.speculator, "attn_groups", []) for group in groups]
-        # FA3 consumes corrected device lengths. The full class name distinguishes
-        # it from fa_v1 without importing the optional FA3 package.
-        self._skip_fa3_cpu_length_sync = bool(draft_backends) and all(
-            backend.full_cls_name() == ("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend")
-            for backend in draft_backends
-        )
+        self._skip_flash_attn_cpu_length_sync = False
+        draft_backends = {group.backend for groups in getattr(self.speculator, "attn_groups", []) for group in groups}
+        # Qwen4 QSA owns its length policy even when the draft uses FA3.
+        if len(draft_backends) != 1 or getattr(self.model_config, "architecture", None) in QWEN4_GDN_ARCHITECTURES:
+            return
+
+        (draft_backend,) = draft_backends
+        # Match FA3 without importing the optional package.
+        if draft_backend.full_cls_name() == ("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend"):
+            self._skip_flash_attn_cpu_length_sync = True
+        elif draft_backend is AscendFlashAttentionBackend and supports_qwen_cann_flash_attn(
+            self.vllm_config, "backbone"
+        ):
+            # Exclude draft-only groups and GDN, which has its own length metadata.
+            draft_names = self.speculator.draft_attn_layer_names
+            targets = {
+                group.backend
+                for groups in self.attn_groups
+                for group in groups
+                if not issubclass(group.backend, AscendGDNAttentionBackend)
+                and any(name not in draft_names for name in group.layer_names)
+            }
+            self._skip_flash_attn_cpu_length_sync = targets == {AscendFlashAttentionBackend}
 
     def _can_skip_spec_cpu_length_sync(self) -> bool:
         """Allow device lengths for supported speculative-decoding paths."""
@@ -1572,19 +1590,7 @@ class NPUModelRunner(GPUModelRunner):
                 for backend in backends
             )
 
-        if getattr(self, "_skip_fa3_cpu_length_sync", False):
-            architecture = getattr(self.model_config, "architecture", None)
-            if architecture in QWEN_FA3_TARGETS:
-                # Only this Qwen hybrid has been validated without the runner's CPU length snapshot.
-                return (
-                    architecture == "Qwen3_5ForConditionalGeneration"
-                    and spec is not None
-                    and spec.method == "dflash"
-                    and spec.draft_model_config is not None
-                    and "DFlash2DraftModel" in (spec.draft_model_config.architectures or ())
-                    and isinstance(getattr(self, "model_state", None), MambaHybridModelState)
-                    and self.vllm_config.kv_transfer_config is None
-                )
+        if getattr(self, "_skip_flash_attn_cpu_length_sync", False):
             return True
 
         if spec is None or self.speculator is None or spec.method != "dspark" or spec.draft_model_config is None:

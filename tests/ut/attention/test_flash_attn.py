@@ -349,34 +349,45 @@ FIA = "vllm_ascend.attention.attention_v1.AscendAttentionBackend"
 
 
 @pytest.mark.parametrize(
-    "target,draft,tag,expected",
+    "method,target,draft,tag,expected",
     [
-        ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "backbone", FA3),
-        ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "dflash_head", FA3),
-        ("Qwen4ExpForCausalLM", "DFlash2DraftModel", "dflash_head", FA3),
-        ("Qwen3_5ForConditionalGeneration", "Qwen3DFlashForCausalLM", "backbone", FIA),
-        ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "eagle_head", FIA),
+        ("dflash", "Qwen2ForCausalLM", "DFlashDraftModel", "backbone", FA3),
+        ("dflash", "Qwen3NextForCausalLM", "DFlashDraftModel", "dflash_head", FA3),
+        ("dspark", "Qwen3OmniMoeThinkerForConditionalGeneration", "Qwen3OmniDSparkModel", "dspark_head", FA3),
+        ("dflash", "Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "backbone", FA3),
+        ("dflash", "Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "dflash_head", FA3),
+        ("dflash", "Qwen4ExpForCausalLM", "DFlash2DraftModel", "dflash_head", FA3),
+        ("dflash", "Qwen3_5ForConditionalGeneration", "Qwen3DFlashForCausalLM", "backbone", FIA),
+        ("dflash", "Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "eagle_head", FIA),
+        ("dspark", "Qwen3_5ForConditionalGeneration", "Qwen3DSparkModel", "backbone", FA3),
+        ("dspark", "Qwen3_5ForConditionalGeneration", "Qwen3DSparkModel", "dspark_head", FA3),
     ],
 )
-def test_qwen_dflash2_fa3_routing(monkeypatch, dflash2_config, target, draft, tag, expected):
+def test_qwen_spec_attention_routing(monkeypatch, dflash2_config, method, target, draft, tag, expected):
     from vllm_ascend.attention import backend_selector
     from vllm_ascend.device.hardware import AscendDeviceType
     from vllm_ascend.device.hardware_profile import get_hardware_profile
 
     config = dflash2_config
+    config.speculative_config.method = method
     config.model_config.hf_config.architectures = [target]
-    config.model_config.hf_text_config = SimpleNamespace(model_type="qwen3_5_text")
+    config.model_config.model_arch_config = SimpleNamespace(total_num_attention_heads=24)
+    config.model_config.get_total_num_kv_heads = lambda: 4
+    if target == "Qwen4ExpForCausalLM":
+        config.model_config.hf_text_config = SimpleNamespace(model_type="qwen4_exp_text")
     config.speculative_config.target_model_config = config.model_config
     config.speculative_config.draft_model_config.architectures = [draft]
     monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: config)
     monkeypatch.setattr("vllm.compilation.backends.model_tag", tag)
-    monkeypatch.setattr(
-        backend_selector, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3)
-    )
     monkeypatch.setattr(backend_selector, "_validate_fa3_backend", lambda *_: False)
     monkeypatch.setattr(backend_selector, "util", SimpleNamespace(find_spec=lambda _: object()))
     selector = AttentionSelectorConfig(head_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto", block_size=128)
-    assert _select_attn_backend_cls(selector) == expected
+    cann = "vllm_ascend.attention.fa_v1.AscendFlashAttentionBackend"
+    for device in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5):
+        profile = get_hardware_profile(device)
+        monkeypatch.setattr(backend_selector, "get_current_hardware_profile", lambda profile=profile: profile)
+        backend = cann if device == AscendDeviceType.A5 and expected == FA3 else expected
+        assert _select_attn_backend_cls(selector) == backend, device
 
 
 @pytest.mark.parametrize(

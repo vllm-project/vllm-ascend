@@ -94,9 +94,10 @@ def runner_cls(mamba_state_cls):
 
     namespace = {
         "Parent": Parent,
+        "QWEN4_GDN_ARCHITECTURES": {"Qwen4ExpForCausalLM"},
+        "AscendFlashAttentionBackend": type("Flash", (), {}),
         "MambaHybridModelState": mamba_state_cls,
         "get_mamba_cache_mode": get_mamba_cache_mode,
-        "QWEN_FA3_TARGETS": {"Qwen3_5ForConditionalGeneration"},
         "contextmanager": contextmanager,
         "np": np,
     }
@@ -331,7 +332,7 @@ def fa3_runner(runner_cls):
 
 
 @pytest.mark.parametrize(
-    "case", ["fa3", "empty", "empty_group", "missing", "cann", "mixed", "no_speculator", "sync_pp"]
+    "case", ["fa3", "empty", "empty_group", "missing", "cann", "mixed", "no_speculator", "sync_pp", "qwen4"]
 )
 def test_fa3_draft_cpu_sync_policy(fa3_runner, case):
     runner = fa3_runner
@@ -357,7 +358,9 @@ def test_fa3_draft_cpu_sync_policy(fa3_runner, case):
         runner.speculator = None
     elif case == "sync_pp":
         runner.sync_spec_pp_cpu_counts = True
-    # No target groups or model-specific draft config: only draft backends matter.
+    elif case == "qwen4":
+        runner.model_config.architecture = "Qwen4ExpForCausalLM"
+        runner.model_state.can_skip_spec_cpu_length_sync = lambda: False
     assert not runner._can_skip_spec_cpu_length_sync()
     runner.initialize_spec_cpu_length_sync()
     runner.model_state.initialize_spec_cpu_length_sync.assert_called_once_with(runner)

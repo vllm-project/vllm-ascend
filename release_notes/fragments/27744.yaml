@@ -1,0 +1,8 @@
+pr: 27744
+entries:
+  - category: feature
+    text: >-
+      Eligible Qwen GQA models using DSpark, DFlash or DFlash2 automatically use FA3 on A2/A3
+      and CANN FlashAttn on A5 for both target and draft attention.
+      When both models use device-side sequence lengths, speculative decoding can skip the
+      per-step copy of token counts to the CPU and the associated wait.
