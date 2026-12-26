@@ -26,6 +26,9 @@ from examples.disaggregated_prefill_v1.load_balance_proxy_layerwise_server_examp
     get_api_request_ids,
 )
 from vllm_ascend.distributed.kv_transfer import register_connector  # noqa: E402
+from vllm_ascend.distributed.kv_transfer.kv_p2p.metaserver_utils import (  # noqa: E402
+    InvalidMetaserverURLError,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.connector import (  # noqa: E402
     SfaRemoteD2HConnector,
 )
@@ -1087,7 +1090,25 @@ def test_metaserver_treats_legacy_http_error_as_delivered():
         "http://metaserver",
         json={"request_id": "req-0"},
     )
-    assert client_cls.call_args.kwargs["timeout"] is None
+    timeout = client_cls.call_args.kwargs["timeout"]
+    assert isinstance(timeout, httpx.Timeout)
+    assert timeout.connect is not None
+    assert timeout.read is not None
+    assert timeout.write is not None
+    assert timeout.pool is not None
+
+
+@pytest.mark.parametrize(
+    "bad_url", [None, "", "file:///etc/passwd", "ftp://example.com/hook", "/relative/path", "http://[::1"]
+)
+def test_metaserver_rejects_invalid_url(bad_url):
+    scheduler = SFAPDRD2HScheduler.__new__(SFAPDRD2HScheduler)
+    with (
+        patch("vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.scheduler.httpx.Client") as client_cls,
+        pytest.raises(InvalidMetaserverURLError),
+    ):
+        scheduler._access_metaserver(bad_url, {"request_id": "req-0"})
+    client_cls.assert_not_called()
 
 
 def test_metaserver_retries_transport_errors():
@@ -1131,6 +1152,128 @@ def test_metaserver_callback_retries_without_changing_request_state():
     assert "req-0" not in scheduler._metaserver_futures
     assert scheduler._metaserver_retry_timers["req-0"] is retry_timer
     retry_timer.start.assert_called_once_with()
+
+
+def test_metaserver_callback_does_not_retry_invalid_url():
+    scheduler = SFAPDRD2HScheduler.__new__(SFAPDRD2HScheduler)
+    scheduler._metaserver_lock = threading.Lock()
+    scheduler._shutdown_event = threading.Event()
+    scheduler._request_trackers = {"req-0": ([1], [2])}
+    scheduler._reqs_need_recv = {"req-0"}
+    scheduler._dspark_pending_recv = set()
+    scheduler._deferred_finished_req_ids = set()
+    scheduler._metaserver_retry_timers = {}
+    scheduler._cancelled_metaserver_requests = set()
+    failed_future: Future[None] = Future()
+    scheduler._metaserver_futures = {"req-0": failed_future}
+    failed_future.set_exception(InvalidMetaserverURLError("Metaserver requires an absolute HTTP(S) URL"))
+
+    with patch("vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.scheduler.threading.Timer") as timer_cls:
+        scheduler._on_metaserver_done(
+            failed_future,
+            request_id="req-0",
+            url="http://[::1",
+            message={"request_id": "req-0"},
+        )
+
+    assert "req-0" not in scheduler._request_trackers
+    assert "req-0" not in scheduler._reqs_need_recv
+    assert "req-0" not in scheduler._metaserver_futures
+    assert "req-0" not in scheduler._metaserver_retry_timers
+    timer_cls.assert_not_called()
+
+
+def test_metaserver_callback_retries_unrelated_value_error():
+    scheduler = SFAPDRD2HScheduler.__new__(SFAPDRD2HScheduler)
+    scheduler._metaserver_lock = threading.Lock()
+    scheduler._shutdown_event = threading.Event()
+    scheduler._metaserver_retry_timers = {}
+    scheduler._cancelled_metaserver_requests = set()
+    failed_future: Future[None] = Future()
+    scheduler._metaserver_futures = {"req-0": failed_future}
+    failed_future.set_exception(ValueError("unexpected payload encoding error"))
+
+    retry_timer = MagicMock()
+    with patch(
+        "vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.scheduler.threading.Timer",
+        return_value=retry_timer,
+    ):
+        scheduler._on_metaserver_done(
+            failed_future,
+            request_id="req-0",
+            url="http://metaserver",
+            message={"request_id": "req-0"},
+        )
+
+    assert "req-0" not in scheduler._metaserver_futures
+    assert scheduler._metaserver_retry_timers["req-0"] is retry_timer
+    retry_timer.start.assert_called_once_with()
+
+
+@pytest.mark.parametrize("bad_url", ["", "/relative/path", "file:///etc/passwd", "http://[::1"])
+def test_get_num_new_matched_tokens_rejects_invalid_metaserver_url(bad_url):
+    scheduler = SFAPDRD2HScheduler.__new__(SFAPDRD2HScheduler)
+    scheduler.main_group_idx = 0
+    scheduler.indexer_group_idx = 1
+    scheduler.block_size = [16, 16]
+    scheduler._request_trackers = {}
+    scheduler._reqs_need_recv = set()
+    scheduler._metaserver_futures = {}
+    scheduler._metaserver_retry_timers = {}
+    scheduler._cancelled_metaserver_requests = set()
+    scheduler._metaserver_lock = threading.Lock()
+    scheduler._submit_metaserver_request = MagicMock()  # type: ignore[method-assign]
+    params = {"do_remote_prefill": True, "metaserver": bad_url}
+    request = SimpleNamespace(
+        request_id="req-0",
+        prompt_token_ids=list(range(16)),
+        kv_transfer_params=params,
+        num_computed_tokens=0,
+    )
+    blocks = MagicMock()
+    blocks.get_block_ids.return_value = ([1], [2])
+
+    assert scheduler.get_num_new_matched_tokens(request, num_computed_tokens=0) == (0, False)
+    assert params["do_remote_prefill"] is False
+    assert scheduler.get_loaded_kv_cache_group_ids(request) == ()
+
+    scheduler.update_state_after_alloc(request, blocks, num_external_tokens=0)
+    assert scheduler._request_trackers == {}
+    assert scheduler._reqs_need_recv == set()
+    assert scheduler._metaserver_futures == {}
+    assert scheduler._metaserver_retry_timers == {}
+    scheduler._submit_metaserver_request.assert_not_called()
+
+
+def test_update_state_after_alloc_rejects_invalid_metaserver_url_before_registering():
+    scheduler = SFAPDRD2HScheduler.__new__(SFAPDRD2HScheduler)
+    scheduler.main_group_idx = 0
+    scheduler.indexer_group_idx = 1
+    scheduler.block_size = [16, 16]
+    scheduler._request_trackers = {}
+    scheduler._reqs_need_recv = set()
+    scheduler._metaserver_futures = {}
+    scheduler._metaserver_retry_timers = {}
+    scheduler._cancelled_metaserver_requests = set()
+    scheduler._metaserver_lock = threading.Lock()
+    scheduler._submit_metaserver_request = MagicMock()  # type: ignore[method-assign]
+    params = {"do_remote_prefill": True, "metaserver": "/relative/path"}
+    request = SimpleNamespace(
+        request_id="req-0",
+        kv_transfer_params=params,
+        num_computed_tokens=0,
+    )
+    blocks = MagicMock()
+    blocks.get_block_ids.return_value = ([1], [2])
+
+    scheduler.update_state_after_alloc(request, blocks, num_external_tokens=0)
+
+    assert params["do_remote_prefill"] is False
+    assert "req-0" not in scheduler._request_trackers
+    assert "req-0" not in scheduler._reqs_need_recv
+    assert scheduler._metaserver_futures == {}
+    assert scheduler._metaserver_retry_timers == {}
+    scheduler._submit_metaserver_request.assert_not_called()
 
 
 def test_metaserver_callback_clears_completed_future():

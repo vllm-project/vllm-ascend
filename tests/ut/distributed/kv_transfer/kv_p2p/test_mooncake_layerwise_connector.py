@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import httpx
 import torch
 import zmq
 
@@ -51,6 +52,10 @@ for _m in _to_remove:
 
 
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec  # noqa: E402
+from vllm_ascend.distributed.kv_transfer.kv_p2p.metaserver_utils import (  # noqa: E402
+    InvalidMetaserverURLError,
+    build_metaserver_timeout,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_layerwise_connector import (  # noqa: E402
     KVCacheRecvingLayerThread,
     KVCacheSendingLayerThread,
@@ -969,6 +974,66 @@ class TestMooncakeLayerwiseConnectorSchedulerMatchedTokens(unittest.TestCase):
 
         _, kwargs = self.scheduler.executor.submit.call_args
         self.assertEqual(kwargs["message"]["remote_block_ids"], ([4],))
+
+    def test_metaserver_client_uses_bounded_timeout(self):
+        expected_timeout = build_metaserver_timeout()
+        timeout = self.scheduler.metaserver_client.timeout
+        self.assertIsInstance(timeout, httpx.Timeout)
+        self.assertIsNotNone(timeout.connect)
+        self.assertIsNotNone(timeout.read)
+        self.assertIsNotNone(timeout.write)
+        self.assertIsNotNone(timeout.pool)
+        self.assertEqual(timeout, expected_timeout)
+
+    def test_access_metaserver_rejects_invalid_url_without_post(self):
+        self.scheduler.metaserver_client = MagicMock()
+        for bad_url in (None, "", "file:///etc/passwd", "ftp://example.com/hook", "/relative/path", "http://[::1"):
+            with self.subTest(bad_url=bad_url), self.assertRaises(InvalidMetaserverURLError):
+                self.scheduler._access_metaserver(bad_url, {"request_id": "req-0"})
+        self.scheduler.metaserver_client.post.assert_not_called()
+
+    def test_access_metaserver_logs_http_error_as_warning(self):
+        response = MagicMock(is_error=True, status_code=503)
+        self.scheduler.metaserver_client = MagicMock()
+        self.scheduler.metaserver_client.post.return_value = response
+
+        self.scheduler._access_metaserver("http://metaserver/v1/metaserver", {"request_id": "req-1"})
+
+        self.scheduler.metaserver_client.post.assert_called_once_with(
+            "http://metaserver/v1/metaserver",
+            json={"request_id": "req-1"},
+        )
+
+    def test_get_num_new_matched_tokens_rejects_invalid_metaserver_url(self):
+        self.scheduler.executor.submit = MagicMock()
+        blocks = _MockBlocks(unhashed=[], block_ids_tuple=([4, 5],))
+        for bad_url in ("", "/relative/path", "file:///etc/passwd", "http://[::1"):
+            with self.subTest(bad_url=bad_url):
+                request = MockRequest(
+                    "req1",
+                    prompt_token_ids=list(range(16)),
+                    kv_transfer_params={"do_remote_prefill": True, "metaserver": bad_url},
+                )
+                self.assertEqual(self.scheduler.get_num_new_matched_tokens(request, 0), (0, False))
+                self.assertFalse(request.kv_transfer_params["do_remote_prefill"])
+                self.scheduler.update_state_after_alloc(request, blocks, num_external_tokens=16)
+                self.assertNotIn("req1", self.scheduler._reqs_need_recv)
+        self.scheduler.executor.submit.assert_not_called()
+
+    def test_update_state_after_alloc_rejects_invalid_metaserver_url_before_registering(self):
+        self.scheduler.executor.submit = MagicMock()
+        request = MockRequest(
+            "req1",
+            prompt_token_ids=list(range(16)),
+            kv_transfer_params={"do_remote_prefill": True, "metaserver": "/relative/path"},
+        )
+        blocks = _MockBlocks(unhashed=[], block_ids_tuple=([4, 5],))
+
+        self.scheduler.update_state_after_alloc(request, blocks, num_external_tokens=16)
+
+        self.assertFalse(request.kv_transfer_params["do_remote_prefill"])
+        self.assertNotIn("req1", self.scheduler._reqs_need_recv)
+        self.scheduler.executor.submit.assert_not_called()
 
 
 class _MockBlocks:
