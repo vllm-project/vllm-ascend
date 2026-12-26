@@ -220,11 +220,12 @@ def test_qwen_policy_selects_shared_buffer_backends(backend, model_type):
         } <= layout.reused_cache_names
 
 
-@pytest.mark.parametrize("unsupported", [{"mamba_cache_mode": "all"}, {"num_prefill_checkpoint_blocks": 1}])
+@pytest.mark.parametrize("unsupported", [{"enable_prefix_caching": False}, {"num_prefill_checkpoint_blocks": 1}])
 def test_common_planner_rejects_unsupported_qwen_state(unsupported):
     groups = _groups()
     runtime = _runtime()
-    groups[2] = make_cache_group(groups[2].layer_names, replace(first_layout(groups[2]), **unsupported))
+    spec = first_layout(groups[2])
+    groups[2] = make_cache_group(groups[2].layer_names, replace(spec, params=replace(spec.params, **unsupported)))
     config = get_qwen4_exp_kv_cache_config(runtime, groups, num_blocks=3)
     with pytest.raises(NotImplementedError, match="unsupported state semantics"):
         plan_layerwise_cache_reuse(config, runtime)
@@ -283,7 +284,7 @@ def test_qwen4_layerwise_reuse_allocates_through_unified_path(monkeypatch):
     worker_config.kv_cache_tensors = expand_layerwise_aliases(worker_config)
 
     block_sizes = [
-        128 if any(isinstance(s, AttentionSpec) for s in g.kv_cache_specs.values()) else g.block_size
+        min(128, g.block_size) if any(isinstance(s, AttentionSpec) for s in g.kv_cache_specs.values()) else g.block_size
         for g in worker_config.kv_cache_groups
     ]
     caches = cache_storage.allocate_cache(
@@ -303,7 +304,7 @@ def test_qwen4_layerwise_reuse_allocates_through_unified_path(monkeypatch):
 
     # Rotated layers sharing a zero-stride slot must alias the exact same byte window.
     shared_slot = next(
-        tensor for tensor in worker_config.kv_cache_tensors if len(tensor.layers) >= 2 and tensor.layer_stride == 0
+        tensor for tensor in layout.kv_cache_tensors if len(tensor.layers) >= 2 and tensor.layer_stride == 0
     )
     first_t = _first_tensor(caches[shared_slot.layers[0]])
     second_t = _first_tensor(caches[shared_slot.layers[1]])

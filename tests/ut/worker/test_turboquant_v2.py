@@ -136,7 +136,7 @@ def test_unified_dsv4_rejects_undersized_block_stride(monkeypatch):
     )
     monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: runtime)
     monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_args: layers)
-    with pytest.raises(ValueError, match="exceeds its backing allocation"):
+    with pytest.raises(ValueError, match="Cache components do not fit in a physical slot"):
         allocate_cache(config, torch.device("cpu"), KVCacheLayout.LBNHC, [128])
 
 
@@ -254,15 +254,12 @@ def test_unified_dsv4_allocates_aligned_views_and_aliases(monkeypatch, turboquan
     )
     monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: runtime)
     monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_args: layers)
+    allocate_core = worker_utils._allocate_kv_cache_buffer
     original_allocate = transfer_utils.allocate_transfer_buffer
     allocated = []
 
     def allocate(size, alignment, device):
-        buf = (
-            original_allocate(size, alignment, device)
-            if kv_transfer
-            else worker_utils._allocate_kv_cache_buffer(size, device)
-        )
+        buf = original_allocate(size, alignment, device) if kv_transfer else allocate_core(size, device)
         allocated.append(buf)
         return buf
 

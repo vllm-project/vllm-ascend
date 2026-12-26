@@ -42,7 +42,6 @@ from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
 from vllm_ascend.distributed.kv_transfer.utils import utils as transfer_utils
 from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
-from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.fixture(autouse=True)
@@ -386,7 +385,9 @@ def test_glm_mla_draft_with_split_blocks_and_replicated_indexer(replicas, flashm
     draft_spec = draft._get_ascend_cache_layout(runtime, replace(main, is_draft=True), is_draft=True)
     specs = {"main.0": main, "indexer.0": indexer, "draft.0": draft_spec}
     config = _build_glm_plan(runtime, specs, num_blocks=3)
-    raw, caches = _allocate_unified(config, runtime, extra_layers={"draft.0": draft})
+    raw, caches = _allocate_unified(
+        config, runtime, extra_layers={"draft.0": draft}, kernel_block_sizes=[128] * len(config.kv_cache_groups)
+    )
 
     nope, rope = caches["main.0"]
     assert nope.shape == (6, 128, 1, 512)
@@ -565,7 +566,7 @@ def test_glm_with_flash_attention_draft_uses_unified_pool(
         "multi_group_layerwise",
     ],
 )
-def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypatch, scenario):
+def test_specialized_layouts_use_core_allocation(monkeypatch, scenario):
     layout = (
         KVCacheLayout.BLHNC
         if scenario == "blhnc_non_dense_main"
@@ -631,27 +632,34 @@ def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypat
         for name, spec in specs.items()
     }
     runtime.compilation_config.static_forward_context = layers
-    legacy = MagicMock(return_value={})
+    if scenario == "store_on_host":
+        from vllm_ascend.attention import sfa_v1
+
+        monkeypatch.setattr(sfa_v1, "get_tp_group", lambda: SimpleNamespace(rank_in_group=1))
+        monkeypatch.setattr(sfa_v1, "get_current_vllm_config", lambda: runtime)
+        monkeypatch.setattr(sfa_v1, "get_ascend_config", lambda: SimpleNamespace(sparse_kv_offload_config=None))
+        monkeypatch.setattr(sfa_v1, "allocate_kv_offload_topk_buffer_pair", lambda *_: (None, None))
     monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: runtime)
     monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: layers)
 
     sizes = [group.block_size for group in config.kv_cache_groups]
     caches = allocate_cache(config, torch.device("cpu"), layout, sizes)
-    if vllm_version_is("0.35.0"):
-        assert caches is legacy.return_value
-    else:
-        from vllm.v1.kv_cache_interface import KVCacheViews
+    from vllm.v1.kv_cache_interface import KVCacheViews
 
-        assert isinstance(caches, KVCacheViews)
-        assert caches == legacy.return_value
-        assert caches.kernel_block_sizes == tuple(sizes)
-        with pytest.raises(NotImplementedError, match="unified Ascend KV cache"):
-            _ = caches.memory
-        caches["layer"] = torch.empty(1)
-        caches.clear()
-        assert not caches
-        caches.clear()
-    legacy.assert_called_once()
+    assert isinstance(caches, KVCacheViews)
+    assert set(caches) == set(specs)
+    assert caches.kernel_block_sizes == tuple(sizes)
+    assert caches.memory.segments
+    for name in specs:
+        if scenario == "store_on_host":
+            # Host buffers stay private to the layer. Connectors retain the device page.
+            assert isinstance(caches[name], torch.Tensor)
+            assert caches[name].shape[0] == config.num_blocks
+        else:
+            assert caches[name][0].shape[0] == config.num_blocks
+    caches.clear()
+    assert not caches
+    caches.clear()
 
 
 @pytest.mark.parametrize("model_type", ["deepseek_v41", "glm_moe_dsa", "glm5_next_text"])
@@ -678,7 +686,7 @@ def test_unified_models_fail_fast_on_mismatched_descriptor_sizes(monkeypatch, mo
     )
     monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: runtime)
     monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: layers)
-    with pytest.raises(ValueError, match="share one backing allocation"):
+    with pytest.raises(AssertionError, match="share one backing allocation"):
         allocate_cache(bad_config, torch.device("cpu"), KVCacheLayout.LBNHC, [4])
 
 

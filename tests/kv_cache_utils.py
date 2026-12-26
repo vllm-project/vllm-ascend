@@ -92,6 +92,11 @@ def allocate_cache(
     allocate=None,
     layer_overrides=None,
 ):
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
+        get_layerwise_reuse_layout,
+    )
+    from vllm_ascend.worker.kv_cache_placement import expand_layerwise_aliases
+
     runtime = copy(get_current_vllm_config()) if allocate is None else SimpleNamespace(kv_transfer_config=None)
     if shared_layers is None:
         shared_layers = (
@@ -103,16 +108,23 @@ def allocate_cache(
         layers = get_layers_from_vllm_config(runtime, AttentionLayerBase)
         attn_groups = cache_groups(config, layers, shared_layers)
     runtime.cache_config = copy(getattr(runtime, "cache_config", None)) or SimpleNamespace()
+    # Mirror the final layout assignment in Core planning for hand-built plans.
+    config = copy(config)
+    config.kv_cache_layout = layout
+    if get_layerwise_reuse_layout(config) is not None:
+        config.kv_cache_tensors = expand_layerwise_aliases(config)
     runtime.cache_config.get_resolved_kv_cache_layout = lambda: layout
     runtime.attention_config = SimpleNamespace(hisparse_config=None)
     if context is None:
         context = {}
-        for group in config.kv_cache_groups:
-            for name in group.layer_names:
-                layer = SimpleNamespace(get_attn_backend=lambda: None)
-                layer.bind_kv_cache = AttentionLayerBase.bind_kv_cache.__get__(layer)
-                layer.kv_sharing_target_layer_name = shared_layers.get(name)
-                context[name] = layer
+        # Shared readers have no cache descriptor of their own.
+        names = dict.fromkeys(name for group in config.kv_cache_groups for name in group.layer_names)
+        names.update(dict.fromkeys(shared_layers))
+        for name in names:
+            layer = SimpleNamespace(get_attn_backend=lambda: None)
+            layer.bind_kv_cache = AttentionLayerBase.bind_kv_cache.__get__(layer)
+            layer.kv_sharing_target_layer_name = shared_layers.get(name)
+            context[name] = layer
     if layer_overrides:
         context.update(layer_overrides)
     groups = list(_selected_groups(attn_groups, kernel_block_sizes))

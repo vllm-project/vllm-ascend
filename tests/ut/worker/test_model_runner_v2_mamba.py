@@ -926,16 +926,17 @@ def test_mamba_cache_reshape_uses_page_strided_state_tensors(mock_config, kv_tra
     spec = _mamba_spec()
     kv_cache_config = _kv_cache_config(spec)
 
-    raw_cache = allocate_cache(
+    caches = allocate_cache(
         kv_cache_config,
         torch.device("cpu"),
         KVCacheLayout.LBNHC,
         [spec.block_size],
         attn_groups=[_group(spec)],
         shared_layers={},
-    )["linear_attn"]
-    assert raw_cache.untyped_storage().nbytes() == raw_cache.nbytes
-    state_tensors = spec.split_states(raw_cache)
+    )
+    raw_cache = caches.memory.base_tensors[0]
+    assert raw_cache.nbytes == 3 * spec.page_size_bytes
+    state_tensors = caches["linear_attn"]
     assert isinstance(state_tensors, tuple)
     assert len(state_tensors) == len(spec.shapes)
 
@@ -1046,7 +1047,7 @@ def test_hybrid_cache_exposes_attention_views_and_mamba_states(_mock_config):
 
     key_cache, value_cache = caches["full_attn"]
     mtp_key_cache, mtp_value_cache = caches["mtp_attn"]
-    mamba_states = mamba_spec.split_states(caches["linear_attn"])
+    mamba_states = caches["linear_attn"]
     assert isinstance(mamba_states, tuple)
     conv_state, ssm_state = mamba_states
     assert conv_state.shape == (2, 2)
@@ -1121,12 +1122,10 @@ def test_attention_cache_reshape_uses_virtual_kernel_block_count(
     num_kernel_blocks = num_blocks * spec.block_size // 4
     assert key_cache.shape == (num_kernel_blocks, 4, 1, 4)
     assert value_cache.shape == key_cache.shape
-    # A bare MLA raw cache represents a hybrid shared pool. Each manager
-    # page holds interleaved kernel slots of [K | V | padding].
-    assert key_cache.stride() == (32, 4, 4, 1)
-    assert value_cache.stride() == (32, 4, 4, 1)
-    assert value_cache.storage_offset() - key_cache.storage_offset() == 16
-    assert backend.get_kv_cache_shape.call_args.args[0] == num_kernel_blocks
+    # This allocation is exclusive and unpadded, so MLA uses dense planes.
+    assert key_cache.stride() == value_cache.stride() == (16, 4, 4, 1)
+    assert key_cache.data_ptr() == raw_cache.data_ptr()
+    assert value_cache.storage_offset() - key_cache.storage_offset() == num_kernel_blocks * 16
 
 
 @patch("tests.kv_cache_utils.get_layers_from_vllm_config")
@@ -1252,7 +1251,7 @@ def test_hybrid_dflash_writes_preserve_other_request_blocks(
         kv_cache_config,
         torch.device("cpu"),
         KVCacheLayout.LBNHC,
-        [128] * len(groups),
+        [spec.block_size if isinstance(spec, MambaSpec) else 128 for spec in specs.values()],
         attn_groups=groups,
         shared_layers={},
     )
@@ -1262,7 +1261,6 @@ def test_hybrid_dflash_writes_preserve_other_request_blocks(
         splits = cache.shape[0] // num_blocks
         return cache.unflatten(0, (num_blocks, splits))
 
-    caches["target.gdn"] = specs["target.gdn"].split_states(caches["target.gdn"])
     # Group virtual kernel blocks back into scheduler blocks. The groups alias
     # one backing by design, but only the SAME scheduler block ID may overlap.
     target_caches = [
