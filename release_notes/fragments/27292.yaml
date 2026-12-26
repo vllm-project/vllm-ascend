@@ -1,0 +1,9 @@
+pr: 27292
+entries:
+  - category: performance
+    text: >-
+      Faster short-sequence GDN prefill on Ascend 910B4: chunk_scaled_dot_kkt
+      now uses a chunk-parallel path for single-sequence inputs with T <= 2048,
+      giving about 2.04x at T=1024 and 1.26x at T=2048 (about 2.9 ms lower
+      end-to-end at T=1024). Longer sequences and multi-sequence inputs keep the
+      previous kernel; no configuration change is required.

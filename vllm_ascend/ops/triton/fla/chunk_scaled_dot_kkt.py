@@ -89,6 +89,55 @@ def chunk_scaled_dot_kkt_fwd_kernel(
         tl.store(p_A, b_A.to(p_A.dtype.element_ty), boundary_check=(0, 1))
 
 
+@triton.jit(do_not_specialize=["T"])
+def chunk_scaled_dot_kkt_fwd_kernel_par(
+    k,
+    beta,  # [B, T, H] (B == 1), T-major, head stride H
+    g_cumsum,  # [B, T, H] (B == 1), T-major
+    A,
+    T,
+    H: tl.constexpr,
+    Hg: tl.constexpr,
+    K: tl.constexpr,
+    BT: tl.constexpr,
+    G: tl.constexpr,
+):
+    """Chunk-parallel variant of chunk_scaled_dot_kkt_fwd_kernel.
+
+    The stock kernel runs as a persistent loop over ``num_core`` programs
+    (grid ``(num_core,)``), so at short T the per-task fixed cost dominates.
+    This variant launches one program per (chunk, head-group) pair -- grid
+    ``(T // BT, H // G)`` -- which removes that fixed cost (measured ~2.0x at
+    T = 1024 and ~1.26x at T = 2048 on 910B4; neutral or slightly slower at
+    T >= 4096, where the A write becomes bandwidth-bound, hence the
+    short-sequence-only gate in the wrapper).
+
+    The wrapper only dispatches here when: B == 1, T % BT == 0, T <= 2048,
+    single sequence, Hg == H (k is indexed per v-head), H % G == 0,
+    K <= 128, and k / beta / g_cumsum are T-major contiguous. Otherwise it
+    falls back to the stock kernel unchanged.
+    Bit-exact with the stock kernel (verified: diff == 0 at T = 1024 and
+    T = 8192).
+    """
+    i_t = tl.program_id(0)
+    i_hg = tl.program_id(1)
+    o_t = tl.arange(0, BT)
+    for gi in range(G):
+        i_h = i_hg * G + gi
+        p_k = tl.make_block_ptr(k + i_h * K, (T, K), (Hg * K, 1), (i_t * BT, 0), (BT, K), (1, 0))
+        b_k = tl.load(p_k, boundary_check=(0, 1))
+        b_A = tl.dot(b_k, tl.trans(b_k))
+        p_g = tl.make_block_ptr(g_cumsum + i_h, (T,), (H,), (i_t * BT,), (BT,), (0,))
+        b_g = tl.load(p_g, boundary_check=(0,))
+        b_A = b_A * safe_exp(b_g[:, None] - b_g[None, :])
+        p_beta = tl.make_block_ptr(beta + i_h, (T,), (H,), (i_t * BT,), (BT,), (0,))
+        b_beta = tl.load(p_beta, boundary_check=(0,))
+        b_A = b_A * b_beta[:, None]
+        b_A = tl.where(o_t[:, None] > o_t[None, :], b_A, 0.0)
+        p_A = tl.make_block_ptr(A + i_h * BT, (T, BT), (H * BT, 1), (i_t * BT, 0), (BT, BT), (1, 0))
+        tl.store(p_A, b_A.to(p_A.dtype.element_ty), boundary_check=(0, 1))
+
+
 def chunk_scaled_dot_kkt_fwd(
     k: torch.Tensor,
     beta: torch.Tensor,
@@ -129,6 +178,43 @@ def chunk_scaled_dot_kkt_fwd(
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
     A = torch.empty(B, T, H, BT, device=k.device, dtype=output_dtype)
+
+    # Chunk-parallel fast path for single-sequence short T (see kernel
+    # docstring). G == 16 at T <= 1024, G == 8 at 1024 < T <= 2048 (tuned on
+    # 910B4). beta / g_cumsum are consumed in their native T-major layout, so
+    # this path also skips the two per-call permute+contiguous the stock path
+    # needs.
+    _G = 16 if T <= 1024 else 8
+    if (
+        B == 1
+        and T % BT == 0
+        and T <= 2048
+        and Hg == H
+        and H % _G == 0
+        and K <= 128
+        and k.is_contiguous()
+        and beta.shape == (B, T, H)
+        and beta.is_contiguous()
+        and g_cumsum is not None
+        and g_cumsum.shape == (B, T, H)
+        and g_cumsum.is_contiguous()
+        and (cu_seqlens is None or cu_seqlens.numel() == 2)
+    ):
+        chunk_scaled_dot_kkt_fwd_kernel_par[(T // BT, H // _G)](
+            k,
+            beta,
+            g_cumsum,
+            A,
+            T,
+            H=H,
+            Hg=Hg,
+            K=K,
+            BT=BT,
+            G=_G,
+            num_warps=4,
+            num_stages=2,
+        )
+        return A
 
     num_core = get_aicore_num()
     bh_step = B * H
