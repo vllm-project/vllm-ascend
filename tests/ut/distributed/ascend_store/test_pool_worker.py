@@ -5729,33 +5729,136 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
 
 
 class TestKVPoolWorkerResetStore(unittest.TestCase):
-    def test_joins_send_queue_before_remove_all(self):
+    def _make_worker(self):
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
 
         worker = KVPoolWorker.__new__(KVPoolWorker)
-        order: list[str] = []
-        send_queue = MagicMock()
-        send_queue.join.side_effect = lambda: order.append("join")
-        send_thread = MagicMock()
-        send_thread.request_queue = send_queue
-        worker.kv_send_thread = send_thread
+        worker.shared_pool = None
         worker.m_store = MagicMock()
-        worker.m_store.remove_all.side_effect = lambda: order.append("remove_all")
+        return worker
 
-        worker.reset_store()
+    def _make_send_thread(self):
+        return KVCacheStoreSendingThread(
+            m_store=MagicMock(),
+            token_database=MagicMock(),
+            block_size=16,
+            tp_rank=0,
+        )
 
-        self.assertEqual(order, ["join", "remove_all"])
-
-    def test_remove_all_without_send_thread(self):
-        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
-
-        worker = KVPoolWorker.__new__(KVPoolWorker)
-        worker.kv_send_thread = None
-        worker.m_store = MagicMock()
+    def test_waits_for_send_queue_then_removes_all(self):
+        worker = self._make_worker()
+        worker.kv_send_thread = self._make_send_thread()
 
         worker.reset_store()
 
         worker.m_store.remove_all.assert_called_once_with()
+
+    def test_propagates_acknowledged_queue_failure_without_remove_all(self):
+        worker = self._make_worker()
+        send_thread = self._make_send_thread()
+        cause = RuntimeError("put failed")
+        send_thread._fatal_error = cause
+        worker.kv_send_thread = send_thread
+
+        with self.assertRaisesRegex(RuntimeError, "failed during asynchronous transfer") as ctx:
+            worker.reset_store()
+
+        self.assertIs(ctx.exception.__cause__, cause)
+        worker.m_store.remove_all.assert_not_called()
+
+    def test_join_send_queue_raises_when_live_sender_stays_blocked(self):
+        worker = self._make_worker()
+        token_database = MagicMock()
+        token_database.group_block_len = [[1]]
+        send_thread = KVCacheStoreSendingThread(
+            m_store=MagicMock(),
+            token_database=token_database,
+            block_size=16,
+            tp_rank=0,
+        )
+        started = threading.Event()
+        release = threading.Event()
+
+        def blocked_put(_req_meta):
+            started.set()
+            release.wait()
+            send_thread.request_queue.task_done()
+
+        send_thread._handle_request = blocked_put
+        worker.kv_send_thread = send_thread
+        send_thread.start()
+        try:
+            send_thread.request_queue.put("batch")
+            self.assertTrue(started.wait(2))
+            with self.assertRaisesRegex(RuntimeError, "still blocked"):
+                worker._join_send_queue_safely(timeout=0.2)
+            self.assertEqual(send_thread.request_queue.unfinished_tasks, 1)
+        finally:
+            release.set()
+            send_thread.request_queue.put(None)
+            send_thread.join(2)
+        self.assertFalse(send_thread.is_alive())
+        worker.m_store.remove_all.assert_not_called()
+
+    def test_remove_all_without_send_thread(self):
+        worker = self._make_worker()
+        worker.kv_send_thread = None
+
+        worker.reset_store()
+
+        worker.m_store.remove_all.assert_called_once_with()
+
+
+class TestWaitForPreviousSave(unittest.TestCase):
+    def test_raises_when_send_thread_exited_before_fence(self):
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
+
+        worker = KVPoolWorker.__new__(KVPoolWorker)
+        worker.tp_rank = 0
+        worker._previous_save_batch = SimpleNamespace(done=threading.Event())
+        send_thread = MagicMock(spec=KVCacheStoreSendingThread)
+        send_thread.name = "KVCacheSendingThread"
+        send_thread.is_alive.return_value = False
+        worker.kv_send_thread = send_thread
+        module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker"
+        with (
+            patch(f"{module}.SAVE_BATCH_FAILURE_POLL_INTERVAL_S", 0.01),
+            self.assertRaisesRegex(RuntimeError, "exited before completing"),
+        ):
+            worker.wait_for_previous_save()
+
+    def test_raises_when_fence_completed_after_fatal_error(self):
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
+
+        worker = KVPoolWorker.__new__(KVPoolWorker)
+        worker.tp_rank = 0
+        done = threading.Event()
+        done.set()
+        worker._previous_save_batch = SimpleNamespace(done=done)
+        cause = RuntimeError("put failed")
+        send_thread = MagicMock(spec=KVCacheStoreSendingThread)
+        send_thread.name = "KVCacheSendingThread"
+        send_thread.is_alive.return_value = True
+        # _handle_request_exception() records _fatal_error first and then sets
+        # the queued batch fences, so done.wait() can return True on a failure.
+        failed = []
+
+        def raise_if_failed():
+            if failed:
+                raise RuntimeError("KVCacheSendingThread failed during asynchronous transfer") from cause
+            failed.append(True)
+
+        send_thread.raise_if_failed.side_effect = raise_if_failed
+        worker.kv_send_thread = send_thread
+        module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker"
+        with (
+            patch(f"{module}.SAVE_BATCH_FAILURE_POLL_INTERVAL_S", 0.01),
+            self.assertRaisesRegex(RuntimeError, "failed during asynchronous transfer") as ctx,
+        ):
+            worker.wait_for_previous_save()
+        self.assertIs(ctx.exception.__cause__, cause)
+        self.assertIsNotNone(worker._previous_save_batch)
+        self.assertEqual(send_thread.raise_if_failed.call_count, 2)
 
 
 class TestLazyInitGate(unittest.TestCase):

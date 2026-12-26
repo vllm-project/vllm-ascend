@@ -947,6 +947,11 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
             send_thread.raise_if_failed()
             if save_batch.done.wait(timeout=SAVE_BATCH_FAILURE_POLL_INTERVAL_S):
                 break
+            if not send_thread.is_alive():
+                raise RuntimeError(f"{send_thread.name} exited before completing the previous KV save batch")
+        # The sender records _fatal_error before completing failed batch fences,
+        # so a completed fence alone does not prove the save succeeded.
+        send_thread.raise_if_failed()
         elapsed = time.perf_counter() - wait_start
         logger.debug(
             "Previous KV save batch completed after waiting %.3f ms tp_rank=%d",
@@ -1015,6 +1020,43 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         if ensure_initialized is not None:
             ensure_initialized()
 
+    def _join_send_queue_safely(self, timeout: float = DRAIN_QUEUED_SAVES_TIMEOUT_S) -> None:
+        """Wait for the send thread queue without deadlocking on a dead thread.
+
+        ``Queue.join()`` blocks forever when the send thread exited with an
+        error while items were still queued (they never call ``task_done``).
+        Mirror the drain pattern from ``drain_queued_saves``: raise the stored
+        failure if any, stop waiting once the thread is no longer alive, and
+        bound the total wait with a monotonic deadline so a stalled live sender
+        cannot block the caller forever.
+        """
+        send_thread = self.kv_send_thread
+        if send_thread is None:
+            return
+        queue = send_thread.request_queue
+        deadline = time.monotonic() + timeout
+        with queue.all_tasks_done:
+            while queue.unfinished_tasks:
+                send_thread.raise_if_failed()
+                if not send_thread.is_alive():
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                queue.all_tasks_done.wait(timeout=min(DRAIN_QUEUED_SAVES_POLL_INTERVAL_S, remaining))
+        send_thread.raise_if_failed()
+        if queue.unfinished_tasks:
+            if send_thread.is_alive():
+                raise RuntimeError(
+                    f"{send_thread.name} still blocked with {queue.unfinished_tasks} unfinished saves "
+                    f"after {timeout:g}s"
+                )
+            # The thread died without recording a failure (e.g. SystemExit);
+            # surface it instead of silently dropping queued saves.
+            raise RuntimeError(
+                f"{send_thread.name} exited with {queue.unfinished_tasks} unfinished saves and no recorded error"
+            )
+
     def reset_store(self) -> None:
         """Drain queued puts, then wipe the backend.
 
@@ -1023,8 +1065,7 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         """
         if self.shared_pool is not None:
             raise RuntimeError("Shared pool reset requires a new cache_prefix; global deletion is not allowed")
-        if self.kv_send_thread is not None:
-            self.kv_send_thread.request_queue.join()
+        self._join_send_queue_safely()
         self.m_store.remove_all()
 
     def lookup(
@@ -1796,7 +1837,7 @@ class KVPoolWorker(BaseKVPoolWorker):
             self._previous_save_batch = send_thread.add_save_batch(requests)
             if send_thread.host_memory_group_ids:
                 # Device block references do not reserve HiSparse's host mirror pages.
-                send_thread.request_queue.join()
+                self._join_send_queue_safely()
         send_thread.raise_if_failed()
 
     def drain_queued_saves(self, timeout: float = DRAIN_QUEUED_SAVES_TIMEOUT_S) -> None:
