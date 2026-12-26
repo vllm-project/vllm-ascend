@@ -32,6 +32,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.npu import NP
 from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.offloading_connector import (
     AscendOffloadingConnector,
     AscendOffloadingConnectorWorker,
+    _attention_block_view,
     _canonicalize_split_cache,
 )
 from vllm_ascend.utils import vllm_version_is
@@ -379,3 +380,225 @@ def test_ascend_offloading_connector_layout_requirement() -> None:
     hisparse_cfg = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config=object()))
     assert AscendOffloadingConnector.get_required_kvcache_layout(standard_cfg) is None  # type: ignore[arg-type]
     assert AscendOffloadingConnector.get_required_kvcache_layout(hisparse_cfg) == "BLHNC"  # type: ignore[arg-type]
+
+
+def test_ascend_connector_worker_registers_packed_kernel_page_view(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A single-tensor cache whose dim 0 counts kernel pages must register the
+    unpadded manager page and the manager-block stride.
+
+    Qwen4 QSA keeps its compressed keys in one tensor whose dim 0 counts
+    *kernel* pages: one manager block spans ``kernel_pages`` adjacent kernel
+    pages, and the spec's ``page_size_bytes`` is padded up to the shared hybrid
+    page while the tensor only holds ``unpadded_page_size_bytes`` per block.
+    Registering ``stride(0)`` as the manager stride, or the padded page as the
+    row width, makes manager block b address bytes ``b * kernel_page_bytes``
+    while it physically lives at ``b * kernel_pages * kernel_page_bytes``, so
+    every offloaded block past the first round-trips through the wrong bytes.
+
+    A tuple cache is registered alongside it here. The gate also recognizes
+    packed single-tensor caches on their own so they cannot fall through to
+    vLLM's generic registration.
+    """
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+    main_layer = "model.layers.0.self_attn.attn"
+    comp_layer = "model.layers.0.self_attn.attn_compressed"
+    num_blocks, kernel_pages, kernel_page_bytes = 3, 13, 8192
+    unpadded_page_bytes = kernel_pages * kernel_page_bytes
+    # The hybrid pool pads every attention page up to the shared page.
+    padded_page_bytes = 2 * unpadded_page_bytes
+
+    comp_spec = MLAAttentionSpec(
+        block_size=1664,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.bfloat16,
+        tokens_per_state=4,
+    )
+    assert comp_spec.unpadded_page_size_bytes == unpadded_page_bytes
+    object.__setattr__(comp_spec, "page_size_padded", padded_page_bytes)
+    assert comp_spec.page_size_bytes == padded_page_bytes
+
+    main_spec = FullAttentionSpec(block_size=4, num_kv_heads=1, head_size=1, dtype=torch.uint8)
+    main_page_bytes = main_spec.page_size_bytes
+    assert main_page_bytes % 2 == 0
+    main_part_bytes = main_page_bytes // 2
+
+    kv_cache_config = SimpleNamespace(
+        num_blocks=num_blocks,
+        kv_cache_groups=[
+            KVCacheGroupSpec([main_layer], main_spec),
+            KVCacheGroupSpec([comp_layer], comp_spec),
+        ],
+        kv_cache_tensors=[
+            # The compressed tensor is packed: its declared block stride is the
+            # unpadded manager page, which is what makes the connector trust stride(0).
+            SimpleNamespace(layers=[comp_layer], block_stride=unpadded_page_bytes),
+        ],
+        prefix_cacheable_group_ids=(0, 1),
+        hisparse_host_num_blocks=None,
+    )
+    worker = AscendOffloadingConnectorWorker.__new__(AscendOffloadingConnectorWorker)
+    worker.kv_cache_config = kv_cache_config
+    worker.vllm_config = object()
+    worker.spec = SimpleNamespace(
+        config=SimpleNamespace(worker_kv_bytes_per_block=unpadded_page_bytes + main_page_bytes)
+    )
+    captured: list[CanonicalKVCaches] = []
+    worker._init_worker = captured.append
+    monkeypatch.setattr(connector_mod, "derive_canonical_mappings", lambda *args: {})
+
+    main_raw = torch.zeros(num_blocks * main_page_bytes, dtype=torch.int8)
+    main_k = main_raw.as_strided((num_blocks, main_part_bytes), (main_page_bytes, 1), 0)
+    main_v = main_raw.as_strided((num_blocks, main_part_bytes), (main_page_bytes, 1), main_part_bytes)
+
+    # Flat slab where kernel page p owns bytes [p * kernel_page_bytes, +kernel_page_bytes).
+    comp_raw = (torch.arange(num_blocks * unpadded_page_bytes, dtype=torch.int32) % 251).to(torch.int8)
+    comp_cache = comp_raw.as_strided(
+        (num_blocks * kernel_pages, kernel_page_bytes),
+        (kernel_page_bytes, 1),
+    )
+
+    worker.register_kv_caches({main_layer: (main_k, main_v), comp_layer: comp_cache})
+
+    assert len(captured) == 1
+    canonical = captured[0]
+    comp_views = [
+        canonical.tensors[ref.tensor_idx].tensor
+        for refs in canonical.group_data_refs
+        for ref in refs
+        if canonical.tensors[ref.tensor_idx].tensor.shape[1] == unpadded_page_bytes
+    ]
+    assert len(comp_views) == 1, "compressed view must keep the unpadded page width"
+    view = comp_views[0]
+    assert view.shape == (num_blocks, unpadded_page_bytes)
+    assert view.stride(0) == unpadded_page_bytes, "manager-block stride must span every kernel page"
+    for block in range(num_blocks):
+        expected = comp_raw[block * unpadded_page_bytes : (block + 1) * unpadded_page_bytes]
+        assert torch.equal(view[block], expected), f"manager block {block} addresses the wrong bytes"
+
+
+def test_ascend_connector_worker_adapts_packed_single_tensor_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+    layer = "model.layers.0.self_attn.attn_compressed"
+    num_blocks, kernel_pages, kernel_page_bytes = 2, 13, 8192
+    unpadded_page_bytes = kernel_pages * kernel_page_bytes
+    comp_spec = MLAAttentionSpec(
+        block_size=1664,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.bfloat16,
+        tokens_per_state=4,
+    )
+    assert comp_spec.unpadded_page_size_bytes == unpadded_page_bytes
+    object.__setattr__(comp_spec, "page_size_padded", 2 * unpadded_page_bytes)
+
+    kv_cache_config = SimpleNamespace(
+        num_blocks=num_blocks,
+        kv_cache_groups=[KVCacheGroupSpec([layer], comp_spec)],
+        kv_cache_tensors=[SimpleNamespace(layers=[layer], block_stride=unpadded_page_bytes)],
+        prefix_cacheable_group_ids=(0,),
+        hisparse_host_num_blocks=None,
+    )
+    worker = AscendOffloadingConnectorWorker.__new__(AscendOffloadingConnectorWorker)
+    worker.kv_cache_config = kv_cache_config
+    worker.vllm_config = object()
+    worker.spec = SimpleNamespace(config=SimpleNamespace(worker_kv_bytes_per_block=unpadded_page_bytes))
+    captured: list[CanonicalKVCaches] = []
+    worker._init_worker = captured.append
+    monkeypatch.setattr(connector_mod, "derive_canonical_mappings", lambda *args: {})
+    monkeypatch.setattr(
+        connector_mod.OffloadingConnectorWorker,
+        "register_kv_caches",
+        lambda *args, **kwargs: pytest.fail("packed attention cache must not delegate to upstream"),
+    )
+
+    raw = (torch.arange(num_blocks * unpadded_page_bytes, dtype=torch.int32) % 251).to(torch.int8)
+    cache = raw.as_strided((num_blocks * kernel_pages, kernel_page_bytes), (kernel_page_bytes, 1))
+
+    worker.register_kv_caches({layer: cache})
+
+    assert len(captured) == 1
+    view = captured[0].tensors[0].tensor
+    assert view.shape == (num_blocks, unpadded_page_bytes)
+    for block in range(num_blocks):
+        expected = raw[block * unpadded_page_bytes : (block + 1) * unpadded_page_bytes]
+        assert torch.equal(view[block], expected)
+
+
+def test_attention_block_view_packed_kernel_pages_match_source_bytes() -> None:
+    num_blocks, kernel_pages, kernel_page_bytes = 2, 13, 8192
+    unpadded = kernel_pages * kernel_page_bytes
+    assert unpadded == 106496
+    raw = (torch.arange(num_blocks * unpadded, dtype=torch.int32) % 251).to(torch.int8)
+    cache = raw.as_strided((num_blocks * kernel_pages, kernel_page_bytes), (kernel_page_bytes, 1))
+
+    view = _attention_block_view(cache, num_blocks, unpadded)
+
+    assert view.shape == (num_blocks, unpadded)
+    assert view.stride() == (unpadded, 1)
+    for block in range(num_blocks):
+        assert torch.equal(view[block], raw[block * unpadded : (block + 1) * unpadded])
+
+
+def test_attention_block_view_rejects_gapped_packed_kernel_pages() -> None:
+    num_blocks, kernel_pages, kernel_page_bytes, kernel_stride_bytes = 2, 4, 8, 16
+    raw = torch.empty(num_blocks * kernel_pages * kernel_stride_bytes, dtype=torch.int8)
+    cache = raw.as_strided(
+        (num_blocks * kernel_pages, kernel_page_bytes),
+        (kernel_stride_bytes, 1),
+    )
+
+    with pytest.raises(ValueError, match="packed kernel pages are non-contiguous"):
+        _attention_block_view(cache, num_blocks, kernel_pages * kernel_page_bytes)
+
+
+def test_attention_block_view_padded_nonpacked_tensor_uses_real_stride() -> None:
+    num_blocks, page_bytes, padded_stride = 3, 64, 96
+    raw = (torch.arange(num_blocks * padded_stride, dtype=torch.int32) % 251).to(torch.int8)
+    cache = raw.as_strided((num_blocks, page_bytes), (padded_stride, 1))
+
+    view = _attention_block_view(cache, num_blocks, page_bytes)
+
+    assert view.shape == (num_blocks, page_bytes)
+    assert view.stride() == (padded_stride, 1)
+    for block in range(num_blocks):
+        assert torch.equal(view[block], raw[block * padded_stride : block * padded_stride + page_bytes])
+
+
+def test_attention_block_view_rejects_non_tiling_shape() -> None:
+    raw = torch.empty(10 * 8, dtype=torch.int8)
+    cache = raw.as_strided((5, 8), (8, 1))
+
+    with pytest.raises(ValueError, match="does not tile manager blocks"):
+        _attention_block_view(cache, num_blocks=2, unpadded_page_size_bytes=8 * 5)
+
+
+def test_attention_block_view_rejects_overlapping_manager_stride() -> None:
+    raw = torch.empty(4 * 8, dtype=torch.int8)
+    cache = raw.as_strided((4, 8), (8, 1))
+
+    with pytest.raises(ValueError, match="manager blocks overlap"):
+        _attention_block_view(cache, num_blocks=2, unpadded_page_size_bytes=24)
+
+
+def test_attention_block_view_rejects_noncontiguous_payload() -> None:
+    raw = torch.empty(4 * 8, dtype=torch.int8)
+    cache = raw.as_strided((4, 2, 4), (8, 1, 2))
+
+    with pytest.raises(ValueError, match="block payload is non-contiguous"):
+        _attention_block_view(cache, num_blocks=2, unpadded_page_size_bytes=8)
+
+
+def test_attention_block_view_rejects_storage_out_of_bounds() -> None:
+    raw = torch.empty(8 * 8, dtype=torch.int8)
+    cache = raw.as_strided((4, 8), (8, 1))
+    raw.untyped_storage().resize_(24)
+
+    with pytest.raises(ValueError, match="exceeds its backing storage"):
+        _attention_block_view(cache, num_blocks=4, unpadded_page_size_bytes=8)
