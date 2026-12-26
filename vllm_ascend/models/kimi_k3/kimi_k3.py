@@ -1101,6 +1101,21 @@ def _needs_target_embedding(vllm_config: VllmConfig) -> bool:
     return get_pp_group().is_first_rank or spec_decode_needs_target_embed(vllm_config)
 
 
+def _collect_derived_conv1d_params(
+    params_dict: dict[str, nn.Parameter],
+    loaded_params: set[str],
+) -> set[str]:
+    """Return derived packed conv1d parameters whose source conv1d.weight was loaded."""
+    suffix = ".ascend_conv1d_weight"
+    derived: set[str] = set()
+    for pname in params_dict:
+        if pname.endswith(suffix):
+            source_name = pname[: -len(suffix)] + ".conv1d.weight"
+            if source_name in loaded_params:
+                derived.add(pname)
+    return derived
+
+
 class AscendKimiLinearModel(UpstreamKimiLinearModel):
     """Kimi text model assembled from the Ascend decoder layer."""
 
@@ -1340,7 +1355,9 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
         loaded_params = super().load_weights(
             load_eplb_expert_weights(self, remap_mixed_gate_weights(), self.n_redundant_experts)
         )
-        return loaded_params | standalone_gate_params
+        loaded_params |= standalone_gate_params
+        loaded_params |= _collect_derived_conv1d_params(params_dict, loaded_params)
+        return loaded_params
 
     def forward(
         self,
