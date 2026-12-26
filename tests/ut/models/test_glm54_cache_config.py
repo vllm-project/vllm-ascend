@@ -20,34 +20,17 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 from vllm.v1.kv_cache_interface import KVCacheGroup
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from tests.ut.core.test_kv_cache_config_builder import builder_inputs
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
 )
 from vllm_ascend.models.glm54.attention import Glm54SFAImpl
-from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
+from vllm_ascend.models.glm54.cache_config import Glm54WindowLayerConfig
 from vllm_ascend.models.glm54.config import GlmLoopTextConfig
 from vllm_ascend.models.glm54.loop import LoopKVCache
 from vllm_ascend.platform import NPUPlatform
 from vllm_ascend.worker.v2 import attn_utils
-
-
-@pytest.mark.parametrize("packed", [False, True])
-def test_window_cache_merge_preserves_packed_layout(packed):
-    spec = Glm54WindowCacheSpec(
-        kv_lora_rank=512,
-        qk_rope_head_dim=64,
-        block_size=128,
-        num_kv_heads=1,
-        head_size=656 if packed else 576,
-        dtype=torch.float8_e4m3fn if packed else torch.bfloat16,
-        sliding_window=128,
-        uses_packed_sfa_main_cache=packed,
-    )
-    merged = Glm54WindowCacheSpec.merge([spec, replace(spec, source_layer_name="model.layers.1.attn")])
-    assert merged.uses_packed_sfa_main_cache is packed
 
 
 def make_specs(layers=6, index_stride=2, loop_layers=(2, 3)):
@@ -62,16 +45,22 @@ def make_specs(layers=6, index_stride=2, loop_layers=(2, 3)):
                 block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
             )
         if index in loop_layers:
-            specs[name + ".loop_kv"] = Glm54WindowCacheSpec(
-                kv_lora_rank=512,
-                qk_rope_head_dim=64,
-                block_size=128,
-                num_kv_heads=1,
-                head_size=576,
-                dtype=torch.bfloat16,
-                sliding_window=128,
-            )
+            specs[name + ".loop_kv"] = specs[name + ".attn"]
     return specs
+
+
+def make_layer_configs(specs):
+    layers = {}
+    for name, spec in specs.items():
+        if name.endswith(".loop_kv"):
+            layers[name] = Glm54WindowLayerConfig(
+                manager_config=SlidingWindowManager.config(sliding_window=128),
+                spec=spec,
+                source_layer_name=name.removesuffix(".loop_kv") + ".attn",
+            )
+        else:
+            layers[name] = replace(FullAttentionManager.layer_config(spec), is_draft=spec.is_draft)
+    return layers
 
 
 def make_config():
@@ -91,7 +80,7 @@ def make_builder(config):
 
 
 def make_groups(config, specs):
-    return make_builder(config).get_kv_cache_groups(config, builder_inputs(specs))
+    return make_builder(config).get_kv_cache_groups(config, make_layer_configs(specs))
 
 
 @pytest.mark.skipif(
@@ -101,8 +90,7 @@ def make_groups(config, specs):
 @pytest.mark.parametrize(
     "requested,expected", [(None, KVCacheLayout.LBNHC), ("LBHNC", KVCacheLayout.LBHNC), ("BLHNC", None)]
 )
-@pytest.mark.parametrize("dcp_size", [1, 4])
-def test_init_cache_with_replicated_window(monkeypatch, requested, expected, dcp_size):
+def test_init_cache_with_source_layout(monkeypatch, requested, expected):
     config = make_config()
     assert type(make_builder(config)) is AscendKVCacheConfigBuilder
     config.kv_transfer_config = None
@@ -112,15 +100,13 @@ def test_init_cache_with_replicated_window(monkeypatch, requested, expected, dcp
     config.max_in_flight_tokens = 256
     config.model_config.original_max_model_len = config.model_config.max_model_len
     config.parallel_config.pipeline_parallel_size = 1
-    config.parallel_config.tensor_parallel_size = config.parallel_config.decode_context_parallel_size = dcp_size
+    config.parallel_config.tensor_parallel_size = 1
     monkeypatch.setattr(
         current_platform, "get_kv_cache_config_builder_cls", NPUPlatform.get_kv_cache_config_builder_cls
     )
     monkeypatch.setattr(vllm_envs, "VLLM_KV_CACHE_LAYOUT", requested)
 
     specs = make_specs(layers=1, loop_layers=())
-    indexer = "model.layers.0.indexer"
-    specs[indexer] = replace(specs[indexer], sfa_dcp_replicated_indexer_size=dcp_size)
     main = specs["model.layers.0.attn"]
     source = SimpleNamespace(
         layer_name="model.layers.0.attn",
@@ -130,8 +116,9 @@ def test_init_cache_with_replicated_window(monkeypatch, requested, expected, dcp
         get_kv_cache_spec=lambda _: main,
     )
     window = LoopKVCache(source, "model.layers.1.attn", 128, config)
-    layers = builder_inputs(specs)
+    layers = make_layer_configs(specs)
     layers[window.layer_name] = window.get_kv_cache_config(config)
+    assert layers[window.layer_name].spec is main
     backends = config.model_config.hf_text_config.get_ascend_mla_backends()
     layouts = [[layout.name for layout in get_supported_kv_cache_layouts(backends)]]
     if expected is None:
@@ -144,8 +131,9 @@ def test_init_cache_with_replicated_window(monkeypatch, requested, expected, dcp
     cost = sum(spec.page_size_bytes for spec in specs.values())
     _, (plan,) = kv_cache_planning.plan_kv_cache(config, [layers], [16 * cost], groups)
     full, sliding = plan.kv_cache_groups
-    assert full.dcp_sharded and not sliding.dcp_sharded
+    assert full.dcp_sharded == sliding.dcp_sharded == main.dcp_sharded
     assert sliding.manager_cls is SlidingWindowManager
+    assert sliding.source_layers == {window.layer_name: source.layer_name}
     assert plan.kv_cache_layout == expected.name
     assert plan.num_blocks == 16
     assert plan.kv_cache_tensors[0].layers == [source.layer_name, window.layer_name]
@@ -159,7 +147,7 @@ def test_replicated_draft_keeps_default_layout_restrictions():
     config = make_config()
     specs = make_specs(layers=1, loop_layers=())
     specs["model.layers.1.attn"] = replace(specs["model.layers.0.attn"], dcp_sharded=False, is_draft=True)
-    layers = tuple(builder_inputs(specs).values())
+    layers = tuple(make_layer_configs(specs).values())
     with pytest.raises(ValueError, match="block-outer"):
         make_builder(config).filter_kv_cache_layouts(config, [KVCacheLayout.LBNHC], layers)
 
@@ -182,32 +170,30 @@ def test_native_pages_and_indexer_ownership_survive_grouping():
 
 
 def test_expanded_window_slots_alias_only_their_first_cycle_owners():
-    original = make_specs()
-    specs = {}
-    for name, spec in original.items():
+    layers = {}
+    for name, layer in make_layer_configs(make_specs()).items():
         index = int(name.split(".")[2])
-        if isinstance(spec, Glm54WindowCacheSpec):
+        if layer.manager_cls is SlidingWindowManager:
             name = f"model.layers.{index + 2}.attn"
-            spec = replace(spec, source_layer_index=index)
         elif index >= 4:
             name = name.replace(f"layers.{index}.", f"layers.{index + 2}.")
-        specs[name] = spec
+        layers[name] = layer
     config = make_config()
-    groups = make_groups(config, specs)
+    builder = make_builder(config)
+    groups = builder.get_kv_cache_groups(config, layers)
     assert set(groups[1].layer_names) == {"model.layers.4.attn", "model.layers.5.attn"}
-    plan = make_builder(config).get_kv_cache_config_from_groups(config, groups, 8)
+    plan = builder.get_kv_cache_config_from_groups(config, groups, 8)
     owners = {name: index for index, tensor in enumerate(plan.kv_cache_tensors) for name in tensor.layers}
     assert owners["model.layers.4.attn"] == owners["model.layers.2.attn"]
     assert owners["model.layers.5.attn"] == owners["model.layers.3.attn"]
     assert len({owners[name] for name in groups[0].layer_names}) == len(groups[0].layer_names)
     # An exact read dependency must not silently fall back to a matching numeric index.
-    first_window = specs["model.layers.4.attn"]
-    for invalid in (
-        replace(first_window, source_layer_index=99),
-        replace(first_window, source_layer_name="other.layers.2.attn"),
-    ):
+    first_window = layers["model.layers.4.attn"]
+    for invalid in ("model.layers.99.attn", "other.layers.2.attn", "model.layers.5.attn"):
         with pytest.raises(ValueError, match="no physical attention owner"):
-            make_groups(config, {**specs, "model.layers.4.attn": invalid})
+            builder.get_kv_cache_groups(
+                config, {**layers, "model.layers.4.attn": replace(first_window, source_layer_name=invalid)}
+            )
 
 
 def test_full_checkpoint_uses_two_retention_groups_with_native_page_sizes():
@@ -245,8 +231,8 @@ def test_projected_groups_reuse_the_selected_layout_policy(monkeypatch):
         for group in groups
     ]
 
-    # A fresh builder must use the grouped plan without reselecting from specs.
-    monkeypatch.delattr(Glm54WindowCacheSpec, "ascend_layout_policy")
+    # A fresh builder must use the grouped plan without reselecting from layers.
+    monkeypatch.delattr(Glm54WindowLayerConfig, "ascend_layout_policy")
     cost = _pool_bytes_per_block_from_builder(make_builder(config), config, groups)
     plan = make_builder(config).get_kv_cache_config_from_groups(config, groups, 8)
     assert cost == specs[owner].page_size_bytes
@@ -256,18 +242,18 @@ def test_projected_groups_reuse_the_selected_layout_policy(monkeypatch):
 
 
 def test_later_cycles_in_one_group_do_not_share_an_allocation():
-    specs = make_specs(layers=3, loop_layers=(2,))
-    window_spec = specs.pop("model.layers.2.loop_kv")
+    layers = make_layer_configs(make_specs(layers=3, loop_layers=(2,)))
+    window = layers.pop("model.layers.2.loop_kv")
     source = "model.layers.2.attn"
     windows = ("model.layers.3.attn", "model.layers.4.attn")
     for name in windows:
-        specs[name] = replace(window_spec, source_layer_name=source)
+        layers[name] = window
     config = make_config()
-    groups = make_groups(config, specs)
+    builder = make_builder(config)
+    groups = builder.get_kv_cache_groups(config, layers)
     assert groups[1].source_layers == dict.fromkeys(windows, source)
     assert groups[1].backing_layers == {windows[0]: source}
-    builder = make_builder(config)
-    cost = sum(spec.page_size_bytes for spec in specs.values()) - window_spec.page_size_bytes
+    cost = sum(layer.spec.page_size_bytes for layer in layers.values()) - window.spec.page_size_bytes
     assert _pool_bytes_per_block_from_builder(builder, config, groups) == cost
     plan = builder.get_kv_cache_config_from_groups(config, groups, 8)
     assert {tensor.size for tensor in plan.kv_cache_tensors} == {8 * cost}
@@ -304,11 +290,13 @@ def test_every_group_has_distinct_slots_and_uses_core_block_count(layers, index_
 
 
 def test_grouping_depends_on_retention_and_not_registration_order():
-    specs = make_specs()
-    specs["model.layers.3.loop_kv"] = replace(specs["model.layers.3.loop_kv"], sliding_window=256)
-    groups = make_groups(make_config(), dict(reversed(list(specs.items()))))
+    config = make_config()
+    layers = make_layer_configs(make_specs())
+    name = "model.layers.3.loop_kv"
+    layers[name] = replace(layers[name], manager_config=SlidingWindowManager.config(sliding_window=256))
+    groups = make_builder(config).get_kv_cache_groups(config, dict(reversed(list(layers.items()))))
     assert len(groups) == 3
-    assert [next(iter(group.kv_cache_specs.values())).sliding_window for group in groups[1:]] == [128, 256]
+    assert [group.manager_config.params.sliding_window for group in groups[1:]] == [128, 256]
     assert set(groups[1].layer_names) == {"model.layers.2.loop_kv"}
     assert set(groups[2].layer_names) == {"model.layers.3.loop_kv"}
 
@@ -317,7 +305,7 @@ def allocate_worker_cache(monkeypatch, specs, num_blocks, layout=KVCacheLayout.L
     config = make_config()
     config.kv_transfer_config = None
     builder = make_builder(config)
-    groups = builder.get_kv_cache_groups(config, builder_inputs(specs))
+    groups = builder.get_kv_cache_groups(config, make_layer_configs(specs))
     plan = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=num_blocks)
     layers = {}
     sfa_backend, indexer_backend = config.model_config.hf_text_config.get_ascend_mla_backends()
@@ -353,17 +341,15 @@ def test_shared_backings_preserve_live_first_pass_pages(monkeypatch, layout):
 
 
 def test_window_admission_keeps_the_entire_prefill_chunk():
-    spec = make_specs()["model.layers.2.loop_kv"]
-    assert spec.num_retained_tokens == 127
-    config = SlidingWindowManager.config(sliding_window=spec.sliding_window)
-    assert SlidingWindowManager.max_admission_blocks(config, spec.block_size, 32, 1024) == 3
-    assert SlidingWindowManager.max_admission_blocks(config, spec.block_size, 256, 4096) == 4
+    layer = make_layer_configs(make_specs())["model.layers.2.loop_kv"]
+    assert SlidingWindowManager.max_admission_blocks(layer.manager_config, layer.spec.block_size, 32, 1024) == 3
+    assert SlidingWindowManager.max_admission_blocks(layer.manager_config, layer.spec.block_size, 256, 4096) == 4
 
 
 def test_window_manager_recycles_pages_without_reusing_live_full_ids():
     specs = make_specs()
     pool = BlockPool(num_gpu_blocks=64, enable_caching=False, hash_block_size=128)
-    inputs = builder_inputs(specs)
+    inputs = make_layer_configs(specs)
     full_input = KVCacheGroup.from_layers({"model.layers.2.attn": inputs["model.layers.2.attn"]})
     window_input = KVCacheGroup.from_layers({"model.layers.2.loop_kv": inputs["model.layers.2.loop_kv"]})
     full = FullAttentionManager(
@@ -427,8 +413,6 @@ def test_c8_cache_preserves_native_page_sizes_and_window_aliases(monkeypatch, ca
                 scale_dtype=torch.float32,
                 sfa_dcp_replicated_indexer_size=indexer_replicas,
             )
-        elif isinstance(spec, Glm54WindowCacheSpec):
-            specs[name] = replace(spec, head_size=656, dtype=dtype, uses_packed_sfa_main_cache=True)
         else:
             specs[name] = replace(spec, head_size=656, dtype=dtype, cache_sparse_sfa_c8=True)
     assert {spec.page_size_bytes for spec in specs.values()} == {128 * 656, 128 * 132 * indexer_replicas}
@@ -450,7 +434,7 @@ def test_builder_uses_the_same_native_cost_for_planning_and_materialization(over
     specs = make_specs()
     config = make_config()
     builder = make_builder(config)
-    groups = builder.get_kv_cache_groups(config, builder_inputs(specs))
+    groups = builder.get_kv_cache_groups(config, make_layer_configs(specs))
     config.attention_config = SimpleNamespace(hisparse_config=None)
     config.kv_transfer_config = None
     assert _pool_bytes_per_block_from_builder(builder, config, groups) == 983040
@@ -472,7 +456,7 @@ def test_planner_charges_shared_backing_once(monkeypatch):
     monkeypatch.setattr(
         current_platform, "get_kv_cache_config_builder_cls", NPUPlatform.get_kv_cache_config_builder_cls
     )
-    layers = builder_inputs(make_specs())
+    layers = make_layer_configs(make_specs())
     groups = make_builder(config).get_kv_cache_groups(config, layers.copy())
     budget = 128 * 1024 * 1024
     if hasattr(kv_cache_planning, "plan_kv_cache"):

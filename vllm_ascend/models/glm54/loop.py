@@ -8,14 +8,13 @@ from torch import nn
 from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
-from vllm.model_executor.models.utils import extract_layer_index
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
 from vllm_ascend.attention.indexer import AscendSFAIndexerMetadata
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadata
 from vllm_ascend.models.glm54.attention import LoopAttentionImpl
-from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
+from vllm_ascend.models.glm54.cache_config import Glm54WindowLayerConfig
 
 
 class DampGate(nn.Module):
@@ -125,27 +124,17 @@ class LoopKVCache(nn.Module, AttentionLayerBase):
     def get_attn_backend(self):
         return self.impl.source.get_attn_backend()
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> Glm54WindowCacheSpec:
-        source = self.impl.source
-        spec = source.get_kv_cache_spec(vllm_config)
-        return Glm54WindowCacheSpec(
-            block_size=spec.block_size,
-            num_kv_heads=spec.num_kv_heads,
-            head_size=spec.head_size,
-            dtype=spec.dtype,
-            cache_dtype_str=spec.cache_dtype_str,
-            kv_lora_rank=self.kv_lora_rank,
-            qk_rope_head_dim=self.qk_rope_head_dim,
-            sliding_window=self.impl.window,
-            uses_packed_sfa_main_cache=spec.uses_packed_sfa_main_cache,
-            dcp_sharded=False,
-            source_layer_name=source.layer_name,
-            source_layer_index=extract_layer_index(source.layer_name),
-        )
+    def get_kv_cache_spec(self, vllm_config: VllmConfig):
+        return self.impl.source.get_kv_cache_spec(vllm_config)
 
-    def get_kv_cache_config(self, vllm_config: VllmConfig):
-        spec = self.get_kv_cache_spec(vllm_config)
-        return SlidingWindowManager.layer_config(spec, sliding_window=spec.sliding_window)
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> Glm54WindowLayerConfig:
+        config = SlidingWindowManager.layer_config(self.get_kv_cache_spec(vllm_config), sliding_window=self.impl.window)
+        return Glm54WindowLayerConfig(
+            spec=config.spec,
+            manager_config=config.manager_config,
+            is_draft=config.is_draft,
+            source_layer_name=self.impl.source.layer_name,
+        )
 
 
 class LoopAttention(nn.Module):
