@@ -58,6 +58,8 @@ and resolves per-device kernels without storing them in the context.
 | [candidate_block_max.py](candidate_block_max.py) | DeepSeek V4.1 C1 indexer | [Candidate block scores](docs/candidate_block_max.md) |
 | [candidate_compact_lengths.py](candidate_compact_lengths.py) | DeepSeek V4.1 C1 indexer | [Visible token counts](docs/candidate_compact_lengths.md) |
 | [restore_candidate_indices.py](restore_candidate_indices.py) | DeepSeek V4.1 C1 indexer | [Logical token indices](docs/restore_candidate_indices.md) |
+| [top_k_top_p.py](top_k_top_p.py) | `vllm_ascend.worker.v2.sample.apply_top_k_top_p` (V2 sampling top-k / top-p mask) | [Top-k / top-p filter](docs/top_k_top_p.md) |
+| [top_k_top_p_sampler.py](top_k_top_p_sampler.py) | `vllm_ascend.worker.v2.sample.apply_top_k_top_p` (JIT owner and dispatch) | [docs/top_k_top_p.md](docs/top_k_top_p.md) |
 | [gdn_recoverssm/_jit.py](gdn_recoverssm/_jit.py) | `vllm_ascend.ops.tilelang.gdn_recoverssm` (shared `AscendTileLangJitKernel` adapter) | [docs/gdn_recoverssm.md](docs/gdn_recoverssm.md) |
 | [gdn_recoverssm/verify.py](gdn_recoverssm/verify.py) | `vllm_ascend.ops.tilelang.gdn_recoverssm_adapter` (A5 GDN RecoverSSM verify) | [docs/gdn_recoverssm.md](docs/gdn_recoverssm.md) |
 | [gdn_recoverssm/commit.py](gdn_recoverssm/commit.py) | `vllm_ascend.ops.tilelang.gdn_recoverssm_adapter` (A5 GDN RecoverSSM commit) | [docs/gdn_recoverssm.md](docs/gdn_recoverssm.md) |
