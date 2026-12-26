@@ -1,0 +1,2 @@
+category: performance
+summary: Port arch22 off-mode QLIV2FastKernel into csrc quant_lightning_indexer_v2 for Ascend A2/A3 paged int8 indexing.
