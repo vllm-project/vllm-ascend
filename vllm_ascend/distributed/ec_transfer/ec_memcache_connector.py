@@ -866,21 +866,47 @@ class ECMemcacheConnector(ECConnectorBase):
     def shutdown(self) -> None:
         # Flush before DP0 closes the server owned by its matcher. This is a
         # snapshot, not a barrier waiting for every scheduler to shut down.
+        first_error: BaseException | None = None
         if getattr(self, "_statistics_index", None) is not None:
-            self._report_cache_statistics(final=True)
+            try:
+                self._report_cache_statistics(final=True)
+            except BaseException as exc:
+                first_error = exc
         matcher = getattr(self, "_cache_matcher", None)
         if matcher is not None:
-            matcher.shutdown()
+            self._cache_matcher = None
+            try:
+                matcher.shutdown()
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
 
         executor = getattr(self, "_put_executor", None)
         if executor is not None:
-            executor.shutdown(wait=True)
+            self._put_executor = None
+            try:
+                executor.shutdown(wait=True)
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
 
-        self._wait_recv_buffer_reusable()
+        try:
+            self._wait_recv_buffer_reusable()
+        except BaseException as exc:
+            if first_error is None:
+                first_error = exc
+
         recv_buffer = getattr(self, "_recv_buffer", None)
-        if recv_buffer is None:
-            return
-        if self._recv_buffer_registered:
-            self._backend.unregister_buffer([recv_buffer.data_ptr()], [recv_buffer.nbytes])
-            self._recv_buffer_registered = False
-        self._recv_buffer = None
+        if recv_buffer is not None:
+            try:
+                if self._recv_buffer_registered:
+                    self._backend.unregister_buffer([recv_buffer.data_ptr()], [recv_buffer.nbytes])
+                    self._recv_buffer_registered = False
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
+            finally:
+                self._recv_buffer = None
+
+        if first_error is not None:
+            raise first_error
