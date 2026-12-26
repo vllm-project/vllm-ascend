@@ -11,7 +11,7 @@ from vllm.v1.worker.gpu.sample.gumbel import _log1p_neg_stable
 from vllm.v1.worker.gpu.spec_decode.dflash2 import speculator as dflash2_speculator
 
 import vllm_ascend.patch.worker.patch_dflash_speculator  # noqa: F401
-from vllm_ascend.worker.v2.sample.gumbel import _gumbel_sample
+from vllm_ascend.ops.triton.sample.categorical_sample import categorical_sample
 from vllm_ascend.worker.v2.spec_decode.rejection_sampler_utils import rejection_sample
 
 
@@ -192,7 +192,7 @@ def test_probabilistic_candidate_walk_matches_proposal_distribution(temperature)
     torch.testing.assert_close(frequencies, expected, atol=0.025, rtol=0.0)
     torch.testing.assert_close(logits.cpu(), unary.expand(num_reqs, steps, topk))
 
-    target_tokens = _gumbel_sample(
+    target_tokens = categorical_sample(
         unary.expand(num_reqs, topk).contiguous().to(device),
         torch.arange(num_reqs, dtype=torch.int32, device=device),
         torch.full((num_reqs,), temperature, device=device),

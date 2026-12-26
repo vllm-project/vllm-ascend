@@ -1,5 +1,7 @@
 # V2 penalty bincount
 
+Source: [sample/penalties.py](../sample/penalties.py) (host wrapper: `bincount`).
+
 The V2 sampler builds a packed prompt-presence bitmap and output-token counts
 when penalty-using requests are admitted. This implementation continues
 [PR #15270](https://github.com/vllm-project/vllm-ascend/pull/15270) by
