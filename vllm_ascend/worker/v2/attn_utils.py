@@ -790,6 +790,24 @@ def _allocate_sparse_c8_indexer_tensors(
     return dsa_k_tensor, dsa_k_scale_tensor
 
 
+def _split_cache_page_bytes(vllm_config: VllmConfig, spec: AttentionSpec) -> int:
+    # Only private FIA planes can omit the manager's alignment padding. The
+    # legacy writer needs contiguous NoPE and RoPE across all kernel blocks.
+    # Fused and shared views use the physical page stride instead.
+    if (
+        isinstance(spec, AscendMLAAttentionSpec)
+        and spec.page_size_padded is not None
+        and spec.mla_cache_layout == "component_major"
+        and spec.contiguous_cache_components
+        and spec.supports_single_raw_backing
+        and vllm_config.kv_transfer_config is None
+        and not enable_fa_quant(vllm_config)
+        and not enable_sfa(vllm_config)
+    ):
+        return spec.unpadded_page_size_bytes
+    return spec.page_size_bytes
+
+
 def _uses_single_raw_mla_cache(
     vllm_config: VllmConfig,
     layer_name: str,
@@ -812,6 +830,9 @@ def _uses_single_raw_mla_cache(
     if getattr(attn_module, "indexer", None) is not None:
         return False
     impl = getattr(attn_module, "impl", None)
+    if getattr(impl, "use_pcp_flashmla", False) is True:
+        # The target writer gathers complete rows into one [NoPE | RoPE] page.
+        return True
     if getattr(impl, "use_pcp", False) or getattr(impl, "is_pcp_decode_sharded", False):
         # PCP gathers and sharded-decode writes still use the legacy
         # preprocessing contract. Keep their allocation compatible with it.
@@ -1169,6 +1190,7 @@ def _allocate_kv_cache(
                 v_tensor = _allocate_int8_cache_tensor(v_size, alignment, device)
                 kv_cache_raw_tensors[layer_name] = (k_tensor, v_tensor)
         else:
+            kv_cache_tensor_size = kv_cache_config.num_blocks * _split_cache_page_bytes(vllm_config, example_spec)
             k_dim, v_dim = _get_attention_kv_cache_dims(example_layer_name, example_spec)
             if enable_fa_quant(vllm_config):
                 k_factor, v_factor = vllm_config.quant_config.get_kv_quant_split_factor(
@@ -1897,7 +1919,7 @@ def _reshape_kv_cache_v2(
                 fused_dim = nope_dim + rope_dim
 
                 attn_impl = vllm_config.compilation_config.static_forward_context[layer_name].impl
-                if attn_impl.use_flashmla:
+                if attn_impl.use_flashmla or getattr(attn_impl, "use_pcp_flashmla", False) is True:
                     # FlashMLA consumes one token-fused tensor with
                     # [nope | rope] in the trailing 576 lanes of every token.
                     fused_cache = make_page_strided_cache_view(
@@ -1946,7 +1968,7 @@ def _reshape_kv_cache_v2(
             if isinstance(raw_cache, tuple):
                 raw_k_tensor, raw_v_tensor = raw_cache
                 total_bytes = raw_k_tensor.numel() + raw_v_tensor.numel()
-                page_stride_bytes = kv_cache_spec.page_size_bytes
+                page_stride_bytes = _split_cache_page_bytes(vllm_config, kv_cache_spec)
             else:
                 # Attention and Mamba use independent logical views over one
                 # physical padded-page geometry.

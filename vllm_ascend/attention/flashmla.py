@@ -535,6 +535,7 @@ class FlashMLADecode:
     current: FlashMLACurrent | None = None
     draft_window: FlashMLADraftWindow | None = None
     output_mask: torch.Tensor | None = None
+    pcp_padding_mask: torch.Tensor | None = None
 
 
 class FlashMLAMetadataBuilder:
@@ -547,7 +548,10 @@ class FlashMLAMetadataBuilder:
         adapter: Any | None = None,
         *,
         max_query_len: int | None = None,
+        pcp_size: int = 1,
     ):
+        # Logical PCP only. Replicated drafts can have a physical PCP group.
+        self.pcp_size = pcp_size
         self.dcp_size = getattr(impl, "dcp_size", 1)
         self.dcp_rank = getattr(impl, "dcp_rank", 0)
         # Materialize once: an integer rank would trigger a blocking H2D copy
@@ -664,6 +668,10 @@ class FlashMLAMetadataBuilder:
     def _allocate_schedule(self, adapter, tokens, columns, lengths, cu, used):
         if isinstance(adapter, A3MLAAdapter):
             return adapter.for_capacity(columns, tokens), None
+        if self.pcp_size > 1:
+            # The first device result can be retained directly. Avoid probing
+            # the metadata op and copying its result on every eager prefill.
+            return adapter, None
         schedule_meta = adapter.build_metadata(
             torch.empty_like(lengths, device="meta"),
             torch.empty_like(cu, device="meta"),
@@ -675,7 +683,7 @@ class FlashMLAMetadataBuilder:
     def _refresh_schedule(self, batch, lengths, cu, used):
         schedule = batch.adapter.build_metadata(lengths, cu, used, **self._metadata_bounds())
         if batch.schedule is None:
-            # The first real A3 schedule provides the buffer retained by graph capture.
+            # PCP and A3 retain the first device result for graph replay.
             batch.schedule = schedule
         else:
             batch.schedule.copy_(schedule)
@@ -715,7 +723,7 @@ class FlashMLAMetadataBuilder:
             used_q=used,
             cache_lens=lengths,
             block_table=torch.zeros((rows, columns), **ints),
-            slots=torch.full((tokens,), -1, dtype=torch.int64, device=self.device),
+            slots=torch.full((tokens * self.pcp_size,), -1, dtype=torch.int64, device=self.device),
             positions=torch.zeros(tokens, dtype=torch.int64, device=self.device),
             token_live=torch.zeros(tokens, dtype=torch.bool, device=self.device) if use_boundaries else None,
             live_boundaries=torch.zeros(tokens + 1, **ints) if use_boundaries else None,
@@ -724,6 +732,7 @@ class FlashMLAMetadataBuilder:
             sin=torch.empty(rope_shape, dtype=self.rope_dtype, device=self.device) if self.use_rope else None,
             draft_window=draft_window,
             output_mask=torch.empty(tokens, dtype=torch.bool, device=self.device) if a3 else None,
+            pcp_padding_mask=torch.empty(tokens, dtype=torch.bool, device=self.device) if self.pcp_size > 1 else None,
         )
         if self.dcp_size > 1 and causal and self.use_spec_decode:
             # As in split DCP attention, each rank retains every current row.
@@ -759,9 +768,30 @@ class FlashMLAMetadataBuilder:
             )
         return flash
 
+    def build_pcp(self, common, *, has_prefill: bool, retain_for_graph: bool = False) -> FlashMLADecode:
+        """Pack *all* local PCP fragments, including prefill, into one causal batch.
+
+        The runner repeats a request's page table for its head and tail. Each
+        virtual row already ends at its own last visible KV. Right-aligned
+        causality starts the row at cache_lens[i] - used_q[i], even across a gap.
+        Only the cache writes use the expanded, rank-major layout.
+        """
+        if not common.pcp_partitioned or not common.causal:
+            raise ValueError("PCP FlashMLA requires causal, sharded PCP-only inputs")
+        tokens = common.num_input_tokens
+        if not 0 <= common.num_actual_tokens <= tokens or not tokens:
+            raise ValueError("PCP FlashMLA requires a positive padded local token capacity")
+        if common.slot_mapping.shape != (tokens * self.pcp_size,):
+            raise ValueError("PCP FlashMLA requires one slot per gathered KV row")
+        return self.build(
+            common, common.num_reqs, common.num_actual_tokens, has_prefill, retain_for_graph=retain_for_graph
+        )
+
     def build(
         self, common, num_decodes: int, num_decode_tokens: int, has_prefill: bool, *, retain_for_graph: bool = False
     ) -> FlashMLADecode:
+        # For PCP these counts include every local query row. The phase flag
+        # only controls graph retention, never the causal attention boundary.
         max_query_len = self.quant_max_query_len
         if max_query_len is not None:
             # Use only decode rows: a mixed batch's global max_query_len may
@@ -777,7 +807,11 @@ class FlashMLAMetadataBuilder:
         # shape. Retain only explicitly captured decode capacities: retaining
         # every eager token count grows total query storage quadratically.
         # Replay (and eager with that capacity) reuses the captured addresses.
-        tokens = num_decode_tokens if has_prefill else max(common.num_actual_tokens, common.num_input_tokens)
+        tokens = (
+            num_decode_tokens
+            if has_prefill and self.pcp_size == 1
+            else max(common.num_actual_tokens, common.num_input_tokens)
+        )
         rows = num_decodes + 1 if has_prefill else max(num_decodes, min(tokens, self.max_num_reqs)) + 1
         padding_tokens = tokens - num_decode_tokens
         padding_rows = ceil(padding_tokens / max_query_len) if max_query_len is not None else 0
@@ -841,9 +875,6 @@ class FlashMLAMetadataBuilder:
             flash.cache_lens.masked_fill_(flash.used_q == 0, 0)
             flash.block_table.zero_()
             flash.block_table[real_rows].copy_(common.block_table_tensor[:num_decodes])
-            flash.slots.fill_(-1)
-            slots = common.slot_mapping[:num_decode_tokens]
-            flash.slots[: slots.numel()].copy_(slots)
             current = flash.current
             if current is not None and current.output_mask is not None:
                 indices = torch.arange(tokens, device=self.device, dtype=torch.int32)
@@ -859,8 +890,17 @@ class FlashMLAMetadataBuilder:
                 flash.live_boundaries.scatter_add_(0, flash.cu[:-1].long(), live)
                 flash.live_boundaries.scatter_add_(0, (flash.cu[:-1] + flash.used_q).long(), -live)
                 flash.token_live.copy_(flash.live_boundaries.cumsum(0)[:tokens] > 0)
-                padding = ~flash.token_live
-            flash.slots.masked_fill_(padding, -1)
+                # PCP layers share this mask at the address retained by graph capture.
+                padding = torch.bitwise_not(flash.token_live, out=flash.pcp_padding_mask)
+            if self.pcp_size > 1:
+                # Every rank writes all peers' live KV, even if its own Q is
+                # entirely padding. The PCP manager already masks invalid slots.
+                flash.slots.copy_(common.slot_mapping)
+            else:
+                flash.slots.fill_(-1)
+                slots = common.slot_mapping[:num_decode_tokens]
+                flash.slots[: slots.numel()].copy_(slots)
+                flash.slots.masked_fill_(padding, -1)
             flash.positions.zero_()
             positions = common.positions[:num_decode_tokens]
             flash.positions[: positions.numel()].copy_(positions)

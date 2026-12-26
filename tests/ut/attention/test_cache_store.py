@@ -229,8 +229,7 @@ def test_native_main_c8_cache_packs_all_rows_and_preserves_padding(monkeypatch, 
 
     fast = Mock(side_effect=try_fast)
     generic = Mock(side_effect=write)
-    monkeypatch.setattr("vllm_ascend.attention.sfa_v1.DeviceOperator", device_op.BaseDeviceAdaptor)
-    monkeypatch.setattr(device_op.BaseDeviceAdaptor, "_scatter_cache", fast)
+    monkeypatch.setattr(device_op.DeviceOperator, "_scatter_cache", fast)
     monkeypatch.setattr(torch_npu, "npu_scatter_nd_update_", generic, raising=False)
     impl._store_packed_kv_cache(k_pe, k_nope, scale, (cache,), slots, SimpleNamespace())
     reference = torch.full_like(cache, -7)
