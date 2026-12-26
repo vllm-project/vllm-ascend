@@ -820,6 +820,34 @@ class TestLayerwiseSessionTracker(unittest.TestCase):
 
         self.assertEqual(tracker.prepare_load_entries("r1", []), [])
 
+    def test_terminal_batch_preserves_live_put_owners_after_late_commit(self):
+        tracker = LayerwiseSessionTracker()
+        tracker.register_put_keys("done", [("private", 0), ("shared", 1), ("popular", 2)])
+        tracker.register_put_keys("other", [("popular", 0)])
+        tracker.register_put_keys("live", [("shared", 3), ("popular", 4)])
+
+        tracker.release_terminal({"done", "other", "unused"})
+        self.assertNotIn("private", tracker._pending_put_owners)
+        tracker.commit_put_keys(["private", "shared", "popular"])
+
+        self.assertEqual(tracker.prepare_load_entries("done", []), [])
+        self.assertEqual(tracker.prepare_load_entries("other", []), [])
+        self.assertEqual(tracker.prepare_load_entries("live", []), [("shared", 3), ("popular", 4)])
+
+    def test_sparse_put_cleanup_does_not_rescan_terminal_batch_per_key(self):
+        class CountingSet(set):
+            scans = 0
+
+            def __iter__(self):
+                self.scans += 1
+                return super().__iter__()
+
+        tracker = LayerwiseSessionTracker()
+        tracker.register_put_keys("live", [(f"k{i}", i) for i in range(8)])
+        finished = CountingSet({"done-1", "done-2"})
+        tracker.release_terminal(finished)
+        self.assertLessEqual(finished.scans, 2)
+
     def test_chunk_commit_retry_and_terminal_cleanup(self):
         tracker = LayerwiseSessionTracker()
         tracker.register_put_keys("r1", [("k0", 0)])
