@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Request handoff, separate from pool object keys and physical addresses."""
 
+from array import array
 from dataclasses import dataclass, field
 from hashlib import sha256
 
@@ -20,7 +21,28 @@ POOL_PD_MTP_PROTOCOL = "ascend_shared_mtp_softpin_v2"
 
 def _encode_prompt_tokens(tokens: list[int]) -> bytes:
     """Encode a flat uint32 token sequence with the canonical CBOR integer widths."""
-    values = np.asarray(tokens, dtype=np.uint32)
+    # array checks the unsigned range while packing. Keep a view and avoid
+    # two Python scans plus NumPy's per-item list conversion on both hosts.
+    packed = array("I", tokens)
+    values = np.frombuffer(packed, dtype=np.uint32) if packed.itemsize == 4 else np.asarray(tokens, dtype=np.uint32)
+    # A fixed integer width needs neither a per-element mask nor a
+    # variable-width gather. Mixed widths still use the canonical encoder.
+    if values.size:
+        low, high = int(values.min()), int(values.max())
+        if high < 24:
+            return values.astype(np.uint8).tobytes()
+        layout = None
+        for lower, upper, tag, nbytes in ((24, 256, 24, 1), (256, 65536, 25, 2), (65536, 1 << 32, 26, 4)):
+            if lower <= low and high < upper:
+                layout = tag, nbytes
+                break
+        if layout is not None:
+            tag, nbytes = layout
+            fixed = np.empty((values.size, 1 + nbytes), dtype=np.uint8)
+            fixed[:, 0] = tag
+            for offset in range(nbytes):
+                fixed[:, nbytes - offset] = values >> (8 * offset)
+            return fixed.tobytes()
     small, byte, short = values < 24, values < 256, values < 65536
     widths = np.select((small, byte, short), (1, 2, 3), default=5)
     encoded: npt.NDArray[np.uint8] = np.empty((len(values), 5), dtype=np.uint8)
@@ -42,14 +64,18 @@ def prompt_digest(request) -> str:
     if tokens is None:
         raise ValueError("Pool PD requires prompt token IDs")
     extras, _ = generate_block_hash_extra_keys(request, 0, len(tokens), 0)
-    if len(tokens) < 65536 or len(tokens) >= 1 << 32 or min(tokens) < 0 or max(tokens) >= 1 << 32:
+    if len(tokens) < 65536 or len(tokens) >= 1 << 32:
+        return sha256_cbor((POOL_PD_PROTOCOL, tuple(tokens), extras)).hex()
+    try:
+        body = _encode_prompt_tokens(tokens)
+    except (TypeError, OverflowError):
         return sha256_cbor((POOL_PD_PROTOCOL, tuple(tokens), extras)).hex()
 
     # Three-element array, protocol, definite-length token array, and extras.
     # Keep the digest and every handoff object key wire-compatible.
     digest = sha256(b"\x83" + cbor2.dumps(POOL_PD_PROTOCOL, canonical=True))
     digest.update(b"\x9a" + len(tokens).to_bytes(4, "big"))
-    digest.update(_encode_prompt_tokens(tokens))
+    digest.update(body)
     digest.update(cbor2.dumps(extras, canonical=True))
     return digest.hexdigest()
 

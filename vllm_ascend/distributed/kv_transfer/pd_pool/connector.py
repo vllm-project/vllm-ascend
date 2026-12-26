@@ -26,6 +26,8 @@ from vllm_ascend.distributed.kv_transfer.pd_pool.worker import PoolPDWorker
 class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
     """Layerwise or bulk P writes and prefix-aware D reads in one shared pool."""
 
+    _poll_pd_receive = False
+
     def __init__(self, vllm_config, role, kv_cache_config):
         super().__init__(vllm_config, role, kv_cache_config)
         # The local pool can start before a producer is selected. PD receives
@@ -72,9 +74,18 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
             pool = KVPoolWorker(vllm_config, False, kv_cache_config)
             extra = vllm_config.kv_transfer_config.kv_connector_extra_config
             self.worker = PoolPDWorker(
-                pool, background_receive=pool.kv_role == "kv_consumer" and extra.get("background_pd_receive", True)
+                pool,
+                extra_config=extra,
+                background_receive=pool.kv_role == "kv_consumer" and extra.get("background_pd_receive", True),
             )
             self.worker.handoff_store_tp = extra["store_tp_size"]
+            self._poll_pd_receive = (
+                extra.get("poll_pd_receive", False) is True
+                and self.worker.receiver is not None
+                and pool.kv_role == "kv_consumer"
+                and not pool.save_decode_cache
+                and not layerwise
+            )
             if vllm_config.parallel_config.rank == 0:
                 self.lookup_server = LookupKeyServer(pool, vllm_config)
 
@@ -180,8 +191,20 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
         if worker.transfer.layerwise:
             worker.save_layer(layer_name)
 
+    def prepare_prefix_block_reuse(self, scheduler_output):
+        self._get_worker().before_block_reuse(scheduler_output)
+
+    def bind_prefix_output(self, output):
+        self._get_worker().bind_prefix_output(output)
+
     def wait_for_save(self):
         self._get_worker().finish()
+
+    @property
+    def supports_transfer_polling(self) -> bool:
+        # Poll on the model thread only. take_results() reports a successful
+        # or failed receive exactly once and only after the copy has returned.
+        return self._poll_pd_receive
 
     def get_transfer_results(self, finished_req_ids):
         return self._get_worker().take_results(finished_req_ids)

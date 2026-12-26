@@ -739,6 +739,8 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
             try:
                 request.ready.synchronize()
                 request.io.copy_save_layer(request.sessions, request.owners, self._send_layer_vectors)
+                if (consumed := getattr(request, "consumed", None)) is not None:
+                    consumed.set()
             except Exception as error:
                 # Publish failure before task_done wakes a draining caller.
                 self._fatal_error = error

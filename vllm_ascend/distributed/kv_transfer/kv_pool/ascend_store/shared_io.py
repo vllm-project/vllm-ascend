@@ -61,6 +61,44 @@ class MemcacheStoreLayoutIO:
         self._read_bases: tuple[int, ...] = ()
         self._read_ends: tuple[int, ...] = ()
 
+        self._write_bases = ()
+        self._write_ends = ()
+        self._write_batches = self._write_logical = self._write_submitted = 0
+
+    def set_coalesced_write_regions(self, regions, rank):
+        spans = sorted((base, base + size) for base, size in regions.items() if base > 0 and size > 0)
+        self._write_bases = tuple(x for x, _ in spans)
+        self._write_ends = tuple(y for _, y in spans)
+        self._write_rank = rank
+
+    def _write_vectors(self, batch):
+        # Never cross a lease, allocation, owner or registered source region.
+        gvas, addresses, sizes = [], [], []
+        previous = None
+        previous_index = previous_owner = None
+        address_end = offset_end = region_end = 0
+        for session, i, _, part in batch:
+            address = part.address_at(session.plans[i].block_id)
+            end = address + part.size
+            if (
+                session is previous
+                and i == previous_index
+                and part.owner == previous_owner
+                and part.offset == offset_end
+                and address == address_end
+                and end <= region_end
+            ):
+                sizes[-1] += part.size
+            else:
+                region = bisect_right(self._write_bases, address) - 1
+                region_end = self._write_ends[region] if region >= 0 else 0
+                gvas.append(session.gvas[i] + part.offset)
+                addresses.append(address)
+                sizes.append(part.size)
+            previous, previous_index, previous_owner = session, i, part.owner
+            address_end, offset_end = end, part.offset + part.size
+        return np.asarray(gvas, np.uint64), np.asarray(addresses, np.uint64), np.asarray(sizes, np.int64)
+
     def set_coalesced_read_regions(self, regions):
         spans = sorted((base, base + size) for base, size in regions.items() if base > 0 and size > 0)
         self._read_bases = tuple(base for base, _ in spans)
@@ -230,17 +268,34 @@ class MemcacheStoreLayoutIO:
             entries.extend((session, i, j, part) for i, j, part in self._pending_ranges(session, owners))
         for start in range(0, len(entries), self.max_segments):
             batch = entries[start : start + self.max_segments]
-            result = send(
-                np.fromiter(
-                    (session.gvas[i] + part.offset for session, i, _, part in batch), dtype=np.uint64, count=len(batch)
-                ),
-                np.fromiter(
-                    (part.address_at(session.plans[i].block_id) for session, i, _, part in batch),
-                    dtype=np.uint64,
-                    count=len(batch),
-                ),
-                np.fromiter((part.size for _, _, _, part in batch), dtype=np.int64, count=len(batch)),
-            )
+            if self._write_bases:
+                vectors = self._write_vectors(batch)
+                result = send(*vectors)
+                self._write_batches += 1
+                self._write_logical += len(batch)
+                self._write_submitted += len(vectors[0])
+                if self._write_batches == 1 or self._write_batches % 512 == 0:
+                    logger.info(
+                        "Shared PUT vectors rank=%d batches=%d logical=%d submitted=%d",
+                        self._write_rank,
+                        self._write_batches,
+                        self._write_logical,
+                        self._write_submitted,
+                    )
+            else:
+                result = send(
+                    np.fromiter(
+                        (session.gvas[i] + part.offset for session, i, _, part in batch),
+                        dtype=np.uint64,
+                        count=len(batch),
+                    ),
+                    np.fromiter(
+                        (part.address_at(session.plans[i].block_id) for session, i, _, part in batch),
+                        dtype=np.uint64,
+                        count=len(batch),
+                    ),
+                    np.fromiter((part.size for _, _, _, part in batch), dtype=np.int64, count=len(batch)),
+                )
             if result != 0:
                 raise RuntimeError(f"MemCache copy failed: result={result}")
             for session, i, j, _ in batch:
