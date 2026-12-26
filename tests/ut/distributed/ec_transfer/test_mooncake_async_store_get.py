@@ -280,3 +280,32 @@ def test_rank_outcomes_persist_across_steps_until_all_terminal_and_acknowledged(
             assert before == (report.store_get_hits, report.store_get_misses, report.store_get_failures)
         assert not scheduler.has_pending_push_work()
         assert scheduler._store_get_bytes == 0
+
+
+def test_poll_drains_failed_batch_without_replaying_earlier_or_failed_futures():
+    executor = AsyncStoreGetExecutor(enabled=False, device=None)
+    ok_tensor = torch.ones((2, 2))
+    later_tensor = torch.zeros((2, 2))
+
+    ok_future: Future[_StoreGetResult] = Future()
+    ok_future.set_result(_StoreGetResult({"k1": ok_tensor}, set()))
+    failed_future: Future[_StoreGetResult] = Future()
+    failed_future.set_exception(RuntimeError("fatal native store error"))
+    later_future: Future[_StoreGetResult] = Future()
+    later_future.set_result(_StoreGetResult({"k3": later_tensor}, set()))
+
+    executor._pending = [
+        _PendingStoreGet({"k1"}, ok_future),
+        _PendingStoreGet({"k2"}, failed_future),
+        _PendingStoreGet({"k3"}, later_future),
+    ]
+
+    with pytest.raises(RuntimeError, match="fatal native store error"):
+        executor.poll()
+
+    assert "k1" in executor._hits
+    assert [batch.identifiers for batch in executor._pending] == [{"k3"}]
+
+    executor.poll()
+    assert "k3" in executor._hits
+    assert executor._pending == []
