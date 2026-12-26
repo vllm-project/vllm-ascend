@@ -711,7 +711,7 @@ def test_a5_part1_defaults_to_fp8_writer():
         )
     assert out_kv is kv
     assert out_scale is None
-    writer.assert_called_once_with(torch.float8_e4m3fn, kv, slot, key_cache, scale_cache)
+    writer.assert_called_once_with("fp8", kv, slot, key_cache, scale_cache)
 
 
 def test_a5_warmup_writes_fp8_dummy_cache():
@@ -719,8 +719,8 @@ def test_a5_warmup_writes_fp8_dummy_cache():
     slot = torch.zeros((2,), dtype=torch.int32)
     with mock.patch.object(dop, "_write_index_key") as writer:
         A5DeviceAdaptor.warmup_indexer_quant_scatter(hidden, slot)
-    dst_dtype, key, written_slot, data_cache, scale_cache = writer.call_args.args
-    assert dst_dtype == torch.float8_e4m3fn
+    quant_mode, key, written_slot, data_cache, scale_cache = writer.call_args.args
+    assert quant_mode == "fp8"
     assert key is hidden
     torch.testing.assert_close(written_slot, torch.full_like(slot, -1))
     assert data_cache.shape == (1, 1, 1, 128)
@@ -743,8 +743,8 @@ def test_write_index_key_routes_both_formats_to_the_packaged_writer():
     mx_scale = torch.zeros((1, 1, 1, 4), dtype=torch.uint8)
 
     with mock.patch.dict(sys.modules, {"cann_ops_transformer": top_mod, "cann_ops_transformer.ops": ops_mod}):
-        dop._write_index_key(torch.float8_e4m3fn, key, slot, fp8_data, fp8_scale)
-        dop._write_index_key(torch.uint8, key, slot, mx_data, mx_scale)
+        dop._write_index_key("fp8", key, slot, fp8_data, fp8_scale)
+        dop._write_index_key("mxfp4", key, slot, mx_data, mx_scale)
 
     fp8_call, mx_call = raw.call_args_list
     assert fp8_call.args[0] is fp8_data

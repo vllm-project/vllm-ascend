@@ -12,6 +12,7 @@ from vllm_ascend.device.device_op import A5DeviceAdaptor, DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability
 from vllm_ascend.models.deepseek_v4.compressor import AscendCompressorMetadata
 from vllm_ascend.models.deepseek_v4.indexer import (
+    AscendDeepseekV4IndexerCache,
     AscendIndexerMetadata,
     AscendIndexerOps,
     DeepseekV4Indexer,
@@ -619,6 +620,72 @@ class TestGetIndexerKDtype:
                 "vllm_ascend.models.deepseek_v4.indexer.get_current_hardware_profile",
                 return_value=SimpleNamespace(supports=lambda capability: capability in _A5_INDEXER_CAPABILITIES),
             ),
-            patch("vllm.utils.torch_utils.kv_cache_dtype_str_to_dtype", return_value=torch.uint8),
+            patch(
+                "vllm_ascend.models.deepseek_v4.indexer.kv_cache_dtype_str_to_dtype",
+                return_value=torch.uint8,
+                create=True,
+            ) as legacy_dtype_resolver,
         ):
             assert get_indexer_k_dtype(vllm_config) == torch.float8_e4m3fn
+
+        legacy_dtype_resolver.assert_not_called()
+
+
+@pytest.mark.parametrize("block_size", [32, 64, 128])
+def test_mxfp4_indexer_cache_spec_uses_packed_rows_and_keeps_c4_page_bucket(block_size):
+    from vllm_ascend.attention.dsa_v1 import AscendDSAIndexerBackend
+    from vllm_ascend.attention.utils import combine_cache_components
+    from vllm_ascend.models.layer.attention import layer as layer_module
+    from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
+
+    a5_profile = SimpleNamespace(supports=lambda capability: capability in _A5_INDEXER_CAPABILITIES)
+    cache_config = SimpleNamespace(block_size=block_size, cache_dtype="auto")
+    vllm_config = _make_vllm_config_for_k_dtype("mxfp4")
+    vllm_config.cache_config = cache_config
+
+    with patch.object(layer_module, "get_current_hardware_profile", return_value=a5_profile):
+        a5_block_sizes = layer_module.get_dsv4_block_sizes()
+        with (
+            patch.object(layer_module, "DSV4_BLOCK_SIZES", a5_block_sizes),
+            patch(
+                "vllm_ascend.models.deepseek_v4.indexer.get_current_hardware_profile",
+                return_value=a5_profile,
+            ),
+        ):
+            cache = AscendDeepseekV4IndexerCache.__new__(AscendDeepseekV4IndexerCache)
+            cache.compress_ratio = 4
+            cache.cache_config = cache_config
+            spec = cache.get_kv_cache_spec(vllm_config)
+
+    assert spec.num_states == block_size
+    assert spec.block_size == block_size * 4
+    assert spec.tokens_per_state == 4
+    assert (spec.head_size, spec.scale_dim, spec.scale_dtype) == (64, 4, torch.uint8)
+    assert spec.dtype == torch.uint8
+    assert spec.real_page_size_bytes == block_size * 68
+    assert spec.unpadded_page_size_bytes == block_size * 68
+    assert spec.page_size_padded == block_size * 132
+    assert spec.page_size_bytes == spec.page_size_padded
+
+    num_blocks = 2
+    pitch = spec.page_size_padded
+    backing = torch.zeros(num_blocks * pitch, dtype=torch.uint8)
+    shapes, dtypes = AscendDSAIndexerBackend.get_runtime_shapes_and_dtypes(spec, num_blocks)
+    data, scales = create_cache_component_views(backing, shapes, dtypes, pitch)
+    assert shapes == (
+        (num_blocks, block_size, 1, 64),
+        (num_blocks, block_size, 1, 4),
+    )
+    assert dtypes == (torch.uint8, torch.uint8)
+    assert data.stride(0) == scales.stride(0) == pitch
+    assert scales.data_ptr() - data.data_ptr() == block_size * 64
+    packed = combine_cache_components(data, scales)
+    assert packed.shape == (num_blocks, block_size, 1, 68)
+    assert packed.stride(0) == pitch
+
+    data[1, 0, 0, 0] = 3
+    scales[1, -1, 0, -1] = 5
+    second_page = backing[pitch : 2 * pitch]
+    assert second_page[0].item() == 3
+    assert second_page[block_size * 68 - 1].item() == 5
+    assert torch.count_nonzero(second_page[block_size * 68 :]) == 0
