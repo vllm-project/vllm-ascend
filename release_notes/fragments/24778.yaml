@@ -1,0 +1,7 @@
+pr: 24778
+entries:
+  - category: performance
+    text: >-
+      Qwen3.8-Flash-Next (Qwen4Exp) now compiles its HyperConnection Triton
+      kernels during engine startup instead of on the first request, so the
+      first request no longer pays the JIT compilation of those kernels.
