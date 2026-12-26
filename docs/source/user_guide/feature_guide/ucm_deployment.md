@@ -297,7 +297,7 @@ python3 launch_online_dp.py --template ./run_dp_template.sh \
     --vllm-start-port 8000
 ```
 
-5. Once all Prefill and Decode endpoints are healthy, start the load-balancing proxy:
+5. On a separate host other than the Prefill and Decode nodes (their API ports `8000`-`8007` are already in use), once all Prefill and Decode endpoints are healthy, start the load-balancing proxy:
 
 ```bash
 P0_IP="<P0_IP>"
