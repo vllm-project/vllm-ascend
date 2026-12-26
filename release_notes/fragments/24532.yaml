@@ -1,0 +1,4 @@
+pr: 24532
+entries:
+  - category: bugfix
+    text: Fixed incorrect first tokens and reduced throughput on external prefix hits when serving DeepSeek-V4.1 Flash with layerwise MemCache KV pooling.
