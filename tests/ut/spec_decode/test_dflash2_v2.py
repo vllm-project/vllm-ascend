@@ -187,7 +187,7 @@ def test_v2_loader_selects_flash_attn_and_restores_target_context(
         select.cache_clear()
 
 
-if not vllm_version_is("0.35.0"):
+if not vllm_version_is("0.36.0"):
 
     @pytest.mark.parametrize(
         "source,layers,expected",
@@ -461,7 +461,7 @@ def test_registered_dflash2_model_resolves_dflash2_speculator_config_and_routes(
         architectures=["DFlash2DraftModel"],
     )
     assert type(speculative.speculator_config) is DFlash2SpeculatorConfig
-    if vllm_version_is("0.35.0"):
+    if vllm_version_is("0.36.0"):
         assert speculative.speculator_config.supports_watermarking is False
     else:
         assert speculative.speculator_config.supports_watermarking is True

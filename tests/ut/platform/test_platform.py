@@ -482,7 +482,7 @@ def test_diffusion_gemma_restrictions_skip_other_models():
     validate_model_config(config, TestNPUPlatform.mock_vllm_ascend_config())
 
 
-@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Host-pinned KV cache was introduced in vLLM #60843")
+@pytest.mark.skipif(vllm_version_is("0.36.0"), reason="Host-pinned KV cache was introduced in vLLM #60843")
 def test_platform_rejects_host_pinned_kv_cache():
     config = TestNPUPlatform.mock_vllm_config()
     config.cache_config.kv_cache_host_pinned = True
@@ -514,7 +514,7 @@ def test_speculative_watermarking_preserves_other_configs(draft_method, watermar
     _validate_speculative_watermarking(config)
 
 
-@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Draft early exit was introduced in vLLM #63030")
+@pytest.mark.skipif(vllm_version_is("0.36.0"), reason="Draft early exit was introduced in vLLM #63030")
 def test_validate_draft_early_exit_rejects_enabled():
     config = SimpleNamespace(speculative_config=SimpleNamespace(draft_early_exit=True))
     with pytest.raises(ValueError, match="draft_early_exit"):
@@ -1443,14 +1443,11 @@ class TestNPUPlatform(TestBase):
         vllm_config.parallel_config.eplb_config = MagicMock(use_async=True, communicator=None, rebalance=False)
         dynamic_config = MagicMock(eplb_config=EplbConfig())
 
-        if vllm_version_is("0.35.0"):
+        with self.assertRaisesRegex(ValueError, "rebalance=True"):
             _fix_upstream_eplb_config(vllm_config, dynamic_config)
-        else:
-            with self.assertRaisesRegex(ValueError, "rebalance=True"):
-                _fix_upstream_eplb_config(vllm_config, dynamic_config)
 
-            vllm_config.parallel_config.eplb_config.rebalance = True
-            _fix_upstream_eplb_config(vllm_config, dynamic_config)
+        vllm_config.parallel_config.eplb_config.rebalance = True
+        _fix_upstream_eplb_config(vllm_config, dynamic_config)
 
         # Static EPLB keeps a fixed placement, so rebalance is not required there.
         static_config = MagicMock(eplb_config=EplbConfig(mode="static", expert_placement_path="deployment.json"))

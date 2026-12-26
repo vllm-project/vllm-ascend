@@ -95,12 +95,9 @@ def test_runner_binds_materialized_kv_cache(monkeypatch) -> None:
 
     NPUModelRunner310V2.initialize_kv_cache(runner, kv_cache_config)
 
-    if model_runner_module.vllm_version_is("0.35.0"):
-        connector_factory.assert_called_once_with(runner.vllm_config, caches)
-    else:
-        connector_factory.assert_called_once_with(
-            runner.vllm_config, runner.kv_cache_config, caches, runner.output_copy_stream
-        )
+    connector_factory.assert_called_once_with(
+        runner.vllm_config, runner.kv_cache_config, caches, runner.output_copy_stream
+    )
     assert runner.kv_caches == [attn_cache, mamba_cache]
     assert runner.kv_caches[0] is attn_cache
     assert runner.kv_caches[1] is mamba_cache
@@ -670,13 +667,10 @@ def test_config_rejects_non_tp_parallelism(setting: str) -> None:
 
 @pytest.mark.parametrize("scale", [None, 0.0])
 def test_config_accepts_greedy_mtp(scale):
-    spec = SimpleNamespace(method="mtp")
-    if not model_runner_module.vllm_version_is("0.35.0"):
-        spec.draft_temperature_scale = scale
+    spec = SimpleNamespace(method="mtp", draft_temperature_scale=scale)
     NPUModelRunner310V2._validate_config(_make_vllm_config(speculative_config=spec))
 
 
-@pytest.mark.skipif(model_runner_module.vllm_version_is("0.35.0"), reason="release has no draft_temperature_scale")
 @pytest.mark.parametrize("scale", [0.5, 1.0])
 def test_runner_rejects_positive_mtp_draft_temperature_scale(scale):
     spec = SimpleNamespace(method="mtp", draft_temperature_scale=scale, draft_sample_method="probabilistic")

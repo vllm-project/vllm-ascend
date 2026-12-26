@@ -55,7 +55,6 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant import (
     TURBOQUANT_CACHE_DTYPE,
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
-from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.fixture(autouse=True)
@@ -193,13 +192,7 @@ def test_hybrid_hisparse_uses_native_indexer_page_and_separate_recurrent_groups(
     indexer = get_group_layer_layouts(pooled_indexer)["indexer"]
     assert indexer.block_size == 128
     assert (indexer.block_table_block_size or indexer.block_size) == 128
-    from vllm.v1.core.single_type_kv_cache_manager import HiSparseHotManager
-
-    if vllm_version_is("0.35.0"):
-        from vllm.v1.core.single_type_kv_cache_manager import HiSparseResidentManager as HiSparseDeviceManager
-        from vllm.v1.core.single_type_kv_cache_manager import HiSparseSourceManager as HiSparseHostManager
-    else:
-        from vllm.v1.core.single_type_kv_cache_manager import HiSparseDeviceManager, HiSparseHostManager
+    from vllm.v1.core.single_type_kv_cache_manager import HiSparseDeviceManager, HiSparseHostManager, HiSparseHotManager
 
     assert (host.manager_cls, resident.manager_cls, hot.manager_cls) == (
         HiSparseHostManager,
@@ -389,7 +382,7 @@ def test_hybrid_hisparse_packs_whole_index_units_into_the_device_stride(
 
     assert _get_kv_cache_bytes_per_block(groups[1:], layout) == stride_kib * 1024
     assert len(pages) == 2 * len(expected_sizes)
-    device_suffix = "resident" if vllm_version_is("0.35.0") else "device"
+    device_suffix = "device"
     for suffix, role_groups in ((device_suffix, pages[: len(expected_sizes)]), ("hot", pages[len(expected_sizes) :])):
         assert [len(group.layer_names) for group in role_groups] == expected_sizes
         assert [name for group in role_groups for name in group.layer_names] == [
@@ -668,14 +661,11 @@ def test_core_applies_capacity_and_converges_worker_layouts(monkeypatch, overrid
     if hasattr(kv_cache_planning, "get_kv_cache_config_builder"):
         monkeypatch.setattr(kv_cache_planning, "get_kv_cache_config_builder", lambda _: builder)
     p = builder._get_pool_bytes_per_block(config, groups)
-    if vllm_version_is("0.35.0"):
-        results = kv_cache_planning.get_kv_cache_configs(config, [specs, specs], [100 * p, 80 * p], groups)
-    else:
-        config.cache_config.kv_cache_layout = KVCacheLayout.LBNHC
-        scheduler, results = kv_cache_planning.plan_kv_cache(config, [specs, specs], [100 * p, 80 * p], groups)
-        assert not scheduler.kv_cache_tensors
-        assert scheduler.kv_cache_groups == groups
-        assert scheduler.num_blocks == results[0].num_blocks
+    config.cache_config.kv_cache_layout = KVCacheLayout.LBNHC
+    scheduler, results = kv_cache_planning.plan_kv_cache(config, [specs, specs], [100 * p, 80 * p], groups)
+    assert not scheduler.kv_cache_tensors
+    assert scheduler.kv_cache_groups == groups
+    assert scheduler.num_blocks == results[0].num_blocks
     expected_n = override if override is not None else 80
     expected = builder.get_kv_cache_config_from_groups(config, groups, expected_n)
     assert [result.num_blocks for result in results] == [expected_n, expected_n]

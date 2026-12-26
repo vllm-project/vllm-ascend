@@ -30,7 +30,6 @@ import pytest
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 from vllm.distributed.kv_events import BlockStored
 from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
     LayerBatchReqMeta,
     LayerBlockRange,
@@ -2138,12 +2137,8 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
         coordinator = HiSparseCoordinator.__new__(HiSparseCoordinator)
         pending_imports = {"r1": 16}
         # This test checks completion notification. No real pages need to be restored.
-        if vllm_version_is("0.35.0"):
-            coordinator._pending_imports = pending_imports
-            coordinator.resident_managers = ()
-        else:
-            coordinator._pending_import_tokens = pending_imports
-            coordinator.device_managers = ()
+        coordinator._pending_import_tokens = pending_imports
+        coordinator.device_managers = ()
         hisparse = HiSparseConnector.__new__(HiSparseConnector)
         hisparse.connector_scheduler = HiSparseConnectorScheduler.__new__(HiSparseConnectorScheduler)
         hisparse.connector_scheduler.coordinator = coordinator

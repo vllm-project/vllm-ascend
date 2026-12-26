@@ -232,7 +232,7 @@ def test_kimi_mla_runtime_views_and_binding(monkeypatch, cache_dtype, fused, ker
     )
     runtime = SimpleNamespace(
         additional_config={},
-        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="kimi_linear")),
+        model_config=SimpleNamespace(use_mla=True, hf_text_config=SimpleNamespace(model_type="kimi_linear")),
     )
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: {name: layer})

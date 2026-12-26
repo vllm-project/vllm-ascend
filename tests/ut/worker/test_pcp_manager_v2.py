@@ -1038,7 +1038,7 @@ class TestReplicatedSpeculativeDecode(TestCase):
                     self.assertFalse(local.is_prefilling_np.any())
                     self.assertEqual(batch.num_draft_tokens, 3)
                     np.testing.assert_array_equal(batch.num_draft_tokens_per_req, drafts)
-                    if vllm_version_is("0.35.0"):
+                    if vllm_version_is("0.36.0"):
                         self.assertEqual(local.num_draft_tokens, 0)
                         self.assertIsNone(local.num_draft_tokens_per_req)
                     else:
