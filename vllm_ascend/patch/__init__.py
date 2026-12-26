@@ -1208,6 +1208,21 @@
 #       Remove the override when upstream Kimi respects platform support
 #       for quantization, attention and cache defaults.
 #
+# ** File: platform/patch_glm54_config.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `transformers.AutoConfig`, `vllm.transformers_utils.config`,
+#      `vllm.transformers_utils.model_arch_config_convertor`,
+#      `vllm.model_executor.models.config`
+#    Why:
+#       The pinned vLLM revision does not register GLM Loop checkpoint configs.
+#    How:
+#       Register config types, MLA architecture metadata and model validation.
+#    Related PR:
+#       https://github.com/vllm-project/vllm/pull/77220
+#    Future Plan:
+#       Reuse native GLM Loop config registration once supported vLLM versions
+#       provide it and the Ascend attention, cache and quantization hooks are preserved.
+#
 # ** File: worker/patch_dummy_weight.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   Targets:
