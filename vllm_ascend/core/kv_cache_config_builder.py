@@ -142,7 +142,7 @@ def _select_layout_policy(configs: dict[str, KVCacheLayerConfig]):
 
 
 def _group_layout_policy(groups: list[KVCacheGroup]):
-    # Policy-owned groups all carry the same policy, including after rank projection.
+    # The first group carries the selected policy through rank projection.
     return getattr(type(groups[0]), "ascend_layout_policy", None) if groups else None
 
 
@@ -429,9 +429,6 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         """Return the pool cost used to build the native descriptors."""
         if _is_hisparse_enabled(vllm_config):
             return super()._get_pool_bytes_per_block(vllm_config, kv_cache_groups)
-        policy = _group_layout_policy(kv_cache_groups)
-        if policy is not None:
-            return policy.pool_bytes_per_block(vllm_config, kv_cache_groups)
         if get_shared_backing_layers(kv_cache_groups):
             return _upstream_pool_bytes_per_block(vllm_config, kv_cache_groups[:1])
         native_groups = kv_cache_groups

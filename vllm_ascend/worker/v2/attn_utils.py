@@ -48,6 +48,7 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
     KVCacheSpec,
+    KVCacheTensor,
     KVQuantMode,
     MambaSpec,
     MLAAttentionSpec,
@@ -97,7 +98,6 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     reshape_kv_cache_tensors_for_sparse_kv_offload,
 )
 from vllm_ascend.distributed.kv_transfer.utils.utils import align_memory
-from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheGroup
 from vllm_ascend.quantization.methods.kv_cache.turboquant.cache import uses_turboquant_groups
 from vllm_ascend.quantization.utils import enable_fa_quant
 from vllm_ascend.utils import (
@@ -1331,46 +1331,45 @@ def _has_contiguous_cache_in_cross_group_slot(
     kv_cache_config: KVCacheConfig,
     attn_groups: Sequence[AttentionGroup],
     layout: KVCacheLayout,
+    kernel_block_sizes: Sequence[int] = (),
 ) -> bool:
+    """Reject cross-group slots with incompatible contiguous component planes."""
     if len(kv_cache_config.kv_cache_groups) <= 1:
         return False
-    group_by_layer = {
-        name: group_id for group_id, group in enumerate(kv_cache_config.kv_cache_groups) for name in group.layer_names
-    }
-    # The GLM loop planner verifies matching component layouts before assigning
-    # a window to its physical owner. Count that exact alias only once per slot.
-    loop_owners = {
-        window: owner
-        for group in kv_cache_config.kv_cache_groups
-        if isinstance(group, Glm54WindowCacheGroup)
-        for window, owner in group.backing_layers.items()
-    }
-    layers_by_slot: dict[int, list[str]] = {}
-    for d in kv_cache_config.kv_cache_tensors:
-        for idx, name in enumerate(d.layers):
-            if idx and d.layer_stride == 0 and loop_owners.get(name) == d.layers[0]:
+    group_ids = {name: i for i, group in enumerate(kv_cache_config.kv_cache_groups) for name in group.layer_names}
+    group_by_layer = {name: group for group in attn_groups for name in group.layer_names}
+    slots: dict[int, list[tuple[str, KVCacheTensor]]] = {}
+    for tensor in kv_cache_config.kv_cache_tensors:
+        for idx, name in enumerate(tensor.layers):
+            offset = tensor.offset + idx * tensor.layer_stride
+            slots.setdefault(offset, []).append((name, tensor))
+
+    for layers in slots.values():
+        if len({group_ids.get(name) for name, _ in layers} - {None}) <= 1:
+            continue
+        # Single-component and block-local layouts keep block i at i * block_stride.
+        # A multi-component plane spans all blocks, so every layer sharing that
+        # slot must put each plane (and each block within it) at the same address.
+        planes = []
+        for name, tensor in layers:
+            group = group_by_layer.get(name)
+            if group is None:
                 continue
-            layers_by_slot.setdefault(d.offset + idx * d.layer_stride, []).append(name)
-    shared_layers = {
-        name
-        for names in layers_by_slot.values()
-        if len({group_by_layer.get(name) for name in names} - {None}) > 1
-        for name in names
-    }
-    if not shared_layers:
-        return False
-    for group in attn_groups:
-        get_shapes = getattr(group.backend, "get_runtime_shapes_and_dtypes", None)
-        for name in group.layer_names:
-            if name not in shared_layers:
+            spec = _get_layer_kv_cache_spec(group.kv_cache_spec, name)
+            if not _uses_contiguous_cache_components(group.backend, spec):
                 continue
-            layer_spec = _get_layer_kv_cache_spec(group.kv_cache_spec, name)
-            if not _uses_contiguous_cache_components(group.backend, layer_spec):
-                continue
-            # Single-component contiguous caches keep each block at i * block_stride,
-            # so only multi-component plane layouts collide across overlaid groups.
-            if get_shapes is None or len(get_shapes(layer_spec, 1, layout)[0]) > 1:
+            get_shapes = getattr(group.backend, "get_runtime_shapes_and_dtypes", None)
+            if get_shapes is None:
                 return True
+            num_blocks = kv_cache_config.num_blocks_of(tensor)
+            kernel_size = group.kernel_block_size
+            if kernel_size is None and group.kv_cache_group_id < len(kernel_block_sizes):
+                kernel_size = kernel_block_sizes[group.kv_cache_group_id]
+            shapes, dtypes = get_shapes(spec, num_blocks, layout=layout, kernel_block_size=kernel_size)
+            if len(shapes) > 1:
+                planes.append((num_blocks, tensor.block_stride, shapes, dtypes))
+        if planes and (len(planes) != len(layers) or any(plane != planes[0] for plane in planes[1:])):
+            return True
     return False
 
 
@@ -1611,6 +1610,7 @@ def _can_use_unified_kv_cache(
     kv_cache_config: KVCacheConfig,
     layout: KVCacheLayout,
     attn_groups: Sequence[AttentionGroup],
+    kernel_block_sizes: Sequence[int] = (),
 ) -> bool:
     """Return whether ``allocate_kv_cache_main`` should route through ``unified_allocate_kv_cache``."""
     model_type = getattr(getattr(vllm_config.model_config, "hf_text_config", None), "model_type", None)
@@ -1629,7 +1629,7 @@ def _can_use_unified_kv_cache(
             for group in attn_groups
             for name in group.layer_names
         )
-        and not _has_contiguous_cache_in_cross_group_slot(kv_cache_config, attn_groups, layout)
+        and not _has_contiguous_cache_in_cross_group_slot(kv_cache_config, attn_groups, layout, kernel_block_sizes)
     )
 
 
@@ -1652,7 +1652,7 @@ def allocate_kv_cache_main(
         raise NotImplementedError("Extensible KV cache allocation is not supported on Ascend.")
     vllm_config = get_current_vllm_config()
     _, shared_layers, attn_groups = _resolve_cache_attention_groups(vllm_config, kv_cache_config, kernel_block_sizes)
-    if _can_use_unified_kv_cache(vllm_config, kv_cache_config, layout, attn_groups):
+    if _can_use_unified_kv_cache(vllm_config, kv_cache_config, layout, attn_groups, kernel_block_sizes):
         return unified_allocate_kv_cache(
             kv_cache_config,
             device,

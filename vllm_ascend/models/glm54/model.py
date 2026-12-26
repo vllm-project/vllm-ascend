@@ -10,6 +10,7 @@ from vllm.model_executor.models.interfaces import SupportsMRoPE
 from vllm.model_executor.models.utils import extract_layer_index
 
 from vllm_ascend.models.deepseek_mtp import AscendGlmMoeDsaForCausalLM
+from vllm_ascend.models.glm54.attention import use_loop_indices
 from vllm_ascend.models.glm54.config import validate_glm54_config
 from vllm_ascend.models.glm54.layout import expand_glm54_config, normalize_glm54_weight_name, remap_glm54_weight_name
 from vllm_ascend.models.glm54.loop import DampGate, LoopAttention, register_mrope, use_model_rope
@@ -129,15 +130,8 @@ class Glm54Model(DeepseekV2Model):
         register_mrope(self, self.config, self.device)
 
     def _run_layers(self, positions, hidden_states, residual, start, end):
-        single_token = positions.shape[0] == 1
         for idx in range(start, end):
-            layer = self.layers[idx]
-            hidden_states, residual = layer(positions, hidden_states, residual, None)
-            if single_token and layer.use_sequence_parallel_moe:
-                # A one-row shard looks like the full input to the next decoder layer.
-                states = torch.cat((hidden_states, residual), dim=-1)
-                states = tensor_model_parallel_all_gather(states, 0)[:1]
-                hidden_states, residual = states.chunk(2, dim=-1)
+            hidden_states, residual = self.layers[idx](positions, hidden_states, residual, None)
         return hidden_states, residual
 
     @staticmethod
@@ -154,7 +148,10 @@ class Glm54Model(DeepseekV2Model):
         hidden_states = self.embed_input_ids(input_ids) if inputs_embeds is None else inputs_embeds
         layout = self.loop_layout
         start, end = layout.start, layout.first_loop_end
-        with use_model_rope(positions, self.rope_frequency, self.rope_axes, hidden_states.dtype, self.rope_layer_names):
+        with (
+            use_model_rope(positions, self.rope_frequency, self.rope_axes, hidden_states.dtype, self.rope_layer_names),
+            use_loop_indices(),
+        ):
             positions = positions[0] if positions.ndim == 2 else positions
             num_tokens = positions.shape[0]
             hidden_states, residual = self._run_layers(positions, hidden_states, None, 0, start)

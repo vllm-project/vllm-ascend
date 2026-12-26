@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+
 import torch
 import torch.nn.functional as F
 from vllm.forward_context import get_forward_context
-from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend, AscendSFAIndexerMetadataBuilder
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention
@@ -50,6 +52,45 @@ def _sfa_indices(indices: torch.Tensor) -> torch.Tensor:
     return indices.unsqueeze(1)
 
 
+class _LoopIndices:
+    """Keep only the current anchor's selection and the common window for one forward."""
+
+    def __init__(self):
+        self.key = None
+        self.anchor = None
+        self.selected = None
+
+    def get(self, impl: "Glm54SFAImpl", metadata: AscendSFAMetadata, window_size: int):
+        assert metadata.positions is not None
+        count = metadata.num_actual_tokens
+        key = (id(metadata.positions), count, window_size)
+        if self.key != key:
+            self.positions = positions = metadata.positions[:count].to(torch.int32)
+            start = (positions + 1 - window_size).clamp_min(0)
+            local = start[:, None] + torch.arange(window_size, device=positions.device, dtype=torch.int32)
+            self.local = _sfa_indices(local.masked_fill(local > positions[:, None], -1))
+            self.key = key
+            self.selected = None
+        # Layers between two full indexers share the same retained Top-K buffer.
+        if self.selected is None or self.anchor is not impl.topk_indices_buffer:
+            self.selected = _sfa_indices(impl.get_loop_topk(self.positions))
+            self.anchor = impl.topk_indices_buffer
+        return self.selected, self.local
+
+
+_loop_indices: ContextVar[_LoopIndices | None] = ContextVar("glm54_loop_indices", default=None)
+
+
+@contextmanager
+def use_loop_indices():
+    step = _LoopIndices()
+    token = _loop_indices.set(step)
+    try:
+        yield step
+    finally:
+        _loop_indices.reset(token)
+
+
 def _uses_model_rope(vllm_config):
     return "mrope_section" in (vllm_config.model_config.hf_text_config.rope_parameters or {})
 
@@ -61,8 +102,6 @@ class Glm54IndexerMetadataBuilder(AscendSFAIndexerMetadataBuilder):
 
 
 class Glm54IndexerBackend(AscendSFAIndexerBackend):
-    supports_unified_kv_cache = True
-
     def __init__(self, vllm_indexer, qk_rope_head_dim):
         super().__init__(vllm_indexer, qk_rope_head_dim)
         self.is_rope_neox_style = False
@@ -84,12 +123,6 @@ class Glm54SFAMetadataBuilder(AscendSFAMetadataBuilder):
 
 
 class Glm54SFABackend(AscendSFABackend):
-    supports_unified_kv_cache = True
-
-    @classmethod
-    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
-        return (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
-
     @classmethod
     def is_mla(cls) -> bool:
         return True
@@ -128,7 +161,7 @@ class Glm54SFAImpl(AscendSFAImpl):
         slots = metadata.slot_mapping[:count]
         if self.preprocess_type == PreprocessType.PROLOG_V3:
             _, q_latent, q_rope, _ = self._sfa_preprocess_prolog_v3(
-                hidden_states, cache, cos, sin, slots, attn_metadata=metadata
+                hidden_states, cache, cos, sin, slots, attn_metadata=metadata, use_indexer=False
             )
             return q_latent, q_rope
 
@@ -162,12 +195,8 @@ class Glm54SFAImpl(AscendSFAImpl):
         count = window_metadata.num_actual_tokens
         q_latent, q_rope = self._preprocess_window(hidden_states[:count], window_cache, window_metadata)
         self._prefetch_o_proj_in_preprocess()
-        assert window_metadata.positions is not None
-        positions = window_metadata.positions[:count].to(torch.int32)
-        selected = self.get_loop_topk(positions)
-        start = (positions + 1 - window_size).clamp_min(0)
-        local = start[:, None] + torch.arange(window_size, device=positions.device, dtype=torch.int32)
-        local = local.masked_fill(local > positions[:, None], -1)
+        indices = _loop_indices.get() or _LoopIndices()
+        selected, local = indices.get(self, window_metadata, window_size)
         packed_query = torch.cat((q_latent, q_rope), dim=-1) if self.uses_packed_sfa_main_cache else None
 
         def attend_bank(cache, indices, metadata):
@@ -185,8 +214,8 @@ class Glm54SFAImpl(AscendSFAImpl):
                 packed_query=packed_query,
             )
 
-        first = attend_bank(main_cache, _sfa_indices(selected), main_metadata)
-        window = attend_bank(window_cache, _sfa_indices(local), window_metadata)
+        first = attend_bank(main_cache, selected, main_metadata)
+        window = attend_bank(window_cache, local, window_metadata)
         latent = _merge_banks(first, window, window_metadata.cum_query_lens)
         self._finalize_o_proj(self._v_up_proj(latent), output[:count])
         output[count:].zero_()
