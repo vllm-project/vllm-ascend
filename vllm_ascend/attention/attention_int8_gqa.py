@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING
 
 import torch
 import torch_npu
+from vllm.distributed import get_pcp_group
 from vllm.logger import logger
 from vllm.v1.attention.backend import AttentionType  # type: ignore[import-not-found]
 
@@ -35,6 +36,7 @@ from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackendImpl,
     AscendMetadata,
 )
+from vllm_ascend.attention.context_parallel.common_cp import get_pcp_num_replicated_tokens
 from vllm_ascend.attention.utils import (
     KVCacheRuntimeShapes,
     is_pcp_enabled,
@@ -45,6 +47,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence im
     attention_transfer_window,
 )
 from vllm_ascend.ops.triton.qfa_kv_scatter import _is_pow2
+from vllm_ascend.ops.triton.qfa_pcp import quantize_pcp_kv, scatter_pcp_kv
 from vllm_ascend.worker.utils import make_page_strided_cache_view
 
 if TYPE_CHECKING:
@@ -175,6 +178,8 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
       quantization (``npu_dynamic_quant``), V static per-head
       (layer.v_cache_scale, the fa_v.scale calibration channel), scattered
       into the packet views by the triton kernels in ``qfa_kv_scatter``.
+      For PCP, quantize into a rank packet before one AllGather and
+      scatter the received packets directly into the same cache views.
     - Read path: one QFA call per step for the whole batch (decode and
       prefill alike).
 
@@ -206,11 +211,12 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         failure later in the serve path.
         """
         if is_pcp_enabled(self.vllm_config):
-            raise NotImplementedError(
-                "A3 QFA INT8 does not support prefill context parallelism: the "
-                "packed write path scatters only the local rank's K/V, while the "
-                "regular GQA path gathers the other ranks' K/V first."
-            )
+            # PCP exchanges rows within the same TP shard. The backend and
+            # packet planner already validate the local GQA and NZ geometry.
+            if self.vllm_config.parallel_config.decode_context_parallel_size != 1:
+                raise NotImplementedError("QFA INT8 prefill context parallelism requires DCP=1.")
+            if self.head_size > 256:
+                raise NotImplementedError("INT8 QFA supports head dimensions up to 256.")
         if self.vllm_config.cache_config.kv_cache_dtype_skip_layers:
             raise NotImplementedError(
                 "A3 QFA INT8 does not support --kv-cache-dtype-skip-layers: cache "
@@ -341,6 +347,26 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
     # ------------------------------------------------------------------
     # write path
     # ------------------------------------------------------------------
+    def _write_pcp_cache(self, key, value, kv_cache, metadata, v_scale) -> bool:
+        """Write exchanged rows. Fully replicated decode uses the local writer."""
+        rows = metadata.pcp_local_num_input_tokens
+        pcp_size = self.vllm_config.parallel_config.prefill_context_parallel_size
+        slots = metadata.slot_mapping
+        if rows is None or slots is None or slots.ndim != 1 or slots.numel() != pcp_size * rows:
+            raise ValueError("PCP QFA requires one expanded slot per padded row and rank")
+        if key.shape[0] < rows or value.shape[0] < rows or not 0 <= metadata.num_actual_tokens <= rows:
+            raise ValueError("PCP QFA requires padded K/V inputs on each rank")
+        prefix = get_pcp_num_replicated_tokens(metadata.num_decode_tokens, self.is_pcp_decode_sharded)
+        if prefix == rows:
+            return False
+        # Even an all-padding rank must enter the same collective. The local
+        # replicated prefix never goes on the wire or needs concatenation.
+        send, local = quantize_pcp_kv(key[:rows], value[:rows], v_scale, prefix)
+        received = get_pcp_group().all_gather(send, dim=0)
+        scatter_pcp_kv(received, local, slots, kv_cache, rows, prefix)
+        notify_kv_cache_written()
+        return True
+
     def reshape_and_cache(  # type: ignore[override]
         self,
         query: torch.Tensor,
@@ -441,12 +467,15 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
                 f"A3 QFA INT8 requires a (k, k_descale, v) packet cache tuple, got length {len(kv_cache)}."
             )
 
+        write_cache = key is not None and value is not None and self.kv_sharing_target_layer_name is None
         num_tokens = attn_metadata.num_actual_tokens
         if num_tokens <= 0:
             # The window contract holds on an idle step too: a layer that
             # returns without recording its load gate leaves the layerwise
             # pool waiting for it. attention_v1.forward_impl() enters the
             # window before its own zero-token return for the same reason.
+            if write_cache and getattr(attn_metadata, "pcp_partitioned", False):
+                self._write_pcp_cache(key, value, kv_cache, attn_metadata, self._layer_v_scale(layer))
             with attention_transfer_window():
                 return output
 
@@ -461,7 +490,9 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
 
         # KV-sharing consumer layers reuse another layer's cache; writing
         # their (dummy) K/V would corrupt the shared slots.
-        if key is not None and value is not None and self.kv_sharing_target_layer_name is None:
+        if write_cache and getattr(attn_metadata, "pcp_partitioned", False):
+            write_cache = not self._write_pcp_cache(key, value, kv_cache, attn_metadata, v_scale)
+        if write_cache:
             self.reshape_and_cache(query, key, value, kv_cache, attn_metadata, output, v_scale=v_scale)
 
         # Attention on the quantized cache.
