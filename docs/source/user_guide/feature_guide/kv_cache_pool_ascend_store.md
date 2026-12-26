@@ -18,6 +18,29 @@ KV Cache supports the following three external storage backends, choose the stor
 | Memcache | Memcache is built on MemFabric and deeply integrated with the Ascend ecosystem. Choose it when you need the high-speed HCCS interconnect on Ascend A3 to reduce KV cache transfer latency. |
 | Yuanrong | Yuanrong is based on openYuanrong Datasystem. Choose it when multi-node deployment, Remote H2D transfer, or integration with the openEuler ecosystem is needed. |
 
+### MTP prefix hashes
+
+With automatic prefix caching, a draft model can require tokens after a block to
+identify its KV. If the model needs one such token, two prompts that first differ
+immediately after a block cannot reuse that block. The same rule applies to
+local prefix caching and to Store keys, including layerwise transfers. On an HBM
+miss, the pool can restore the remaining matching prefix. When KV events
+are enabled, layerwise transfers publish CPU storage events after the
+required writes complete. Events include the lookahead token IDs used for each hash.
+
+Use the same model, drafter, hash settings and hash seed on the prefill and
+decode instances. Upgrade both instances together and allow the pool to warm
+up again. Entries written with legacy MTP hashes will miss. The drafter determines
+the hash lookahead length, which can differ from the number of speculative
+tokens requested per step. If any child of a MultiConnector lacks lookahead
+support, vLLM warns that speculative acceptance may drop. The lookahead
+length stays unchanged.
+
+For a stateful model, prefill can leave the last prompt token for decode. When
+the producer's sample cannot prove a reusable draft page, decode replays from
+its verified prefix. An incomplete page transferred without a matching proof
+stays private even if generation later fills it.
+
 ### Constraints and Limitations
 
 **Common**
@@ -83,8 +106,6 @@ To migrate an intended interval of `4096`, pass `--prefix-cache-retention-interv
 on the same instances that previously exported the environment variable.
 
 ## Scenario 1: Mooncake Backend
-
-With whole-block Mooncake pooling (`use_layerwise: false`), MTP can reuse HBM blocks whose cache hashes include the draft model's lookahead tokens. The pool can restore the remaining prefix on an HBM miss. In PD deployments, use matching hash and drafter settings on both sides. Existing pool entries written with legacy MTP hashes miss and are repopulated as requests run.
 
 ### Choose a transport for Mooncake
 
@@ -730,8 +751,6 @@ A: MR registration pressure scales with the number of pages, not bytes. A 25GB s
 For MooncakeStore with `ASCEND_BUFFER_POOL` enabled, perform a warm-up phase before running actual performance benchmarks. Since HCCS one-sided communication connections are created lazily after instance launch, full-mesh connections incur a one-time overhead (4MB device memory per connection). Warm-up recommendation: input sequence length 8k, output sequence length 1, total requests 2-3x number of devices.
 
 ## Scenario 2: Memcache Backend {: #scenario-2-memcache-backend }
-
-With whole-block Memcache pooling (`use_layerwise: false`), MTP can reuse HBM blocks whose cache hashes include the draft model's lookahead tokens. The pool can restore the remaining prefix on an HBM miss. In PD deployments, use matching hash and drafter settings on both sides. Existing pool entries written with legacy MTP hashes miss and are repopulated as requests run.
 
 ### Choose a transport for Memcache
 

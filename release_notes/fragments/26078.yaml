@@ -1,0 +1,8 @@
+pr: 26078
+entries:
+  - category: bugfix
+    text: >-
+      With MTP and prefix caching enabled, Mooncake prefill/decode transfers
+      now prevent reuse of draft KV when the tokens following a page differ.
+      Use matching drafter and hash settings on both instances. Entries stored
+      with older hashes can miss while the cache warms up.

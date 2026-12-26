@@ -15,6 +15,7 @@ from vllm.distributed import (
     get_pcp_group,
     get_tp_group,
 )
+from vllm.distributed.kv_events import BlockStored
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import logger
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
@@ -51,6 +52,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.dspark_prefix_cach
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import (
     KVTransferThread,
+    build_cpu_stored_event,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
     KVCacheStoreLayerRecvingThread,
@@ -1188,6 +1190,29 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         unique_keys = list(dict.fromkeys(keys))
         return set(self._probe_pool_missing_keys(unique_keys, self.m_store.batch_is_exist, "Pool"))
 
+    def _layer_store_events(self, task: LayerTransferTask, shared: SharedBlockData) -> dict[str, BlockStored]:
+        """Match public, full blocks to the actual keys selected for this writer."""
+        keys = set((shared.block_keys or []) if task.use_key_major_ranges else shared.save_keys)
+        if not keys:
+            return {}
+        group = task.group_id
+        size = get_group_block_size(self.grouped_block_size, group)
+        events = {}
+        for span in task.block_ranges:
+            request = span.request
+            hashes = get_block_hashes(request.block_hashes, size, self.hash_block_size)
+            for index in range(span.start_block, min(span.end_block, len(hashes))):
+                key = self._make_layerwise_full_key(group, block_hash_to_str(hashes[index]))
+                if key not in keys or key in events:
+                    continue
+                start = index * size
+                length = size + self.num_hash_lookahead_tokens
+                tokens = request.get_event_token_ids(start, start + length)
+                if tokens is None or len(tokens) != length:
+                    continue
+                events[key] = build_cpu_stored_event(group, size, hashes, index, tokens)
+        return events
+
     def _build_shared_save_data(self) -> None:
         """Build shared block data once and attach to all layer save tasks.
 
@@ -1202,6 +1227,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 task.block_ranges = [br for br in task.block_ranges if br.request.can_save is not False]
         if isinstance(self.kv_send_thread, KVCacheStoreLayerSendingThread):
             all_save_keys: list[str] = []
+            finish_events: dict[str, BlockStored] = {}
             for group_id in range(self.num_kv_cache_groups):
                 first_task = None
                 for layer_id in range(self.num_layers):
@@ -1216,10 +1242,19 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 shared = self.kv_send_thread.build_shared_data(first_task)
                 if shared is not None:
                     all_save_keys.extend(shared.save_keys)
+                    last_group_task = first_task
                     for layer_id in range(self.num_layers):
                         for task in self.layer_save_tasks[layer_id]:
                             if task.group_id == group_id:
                                 task.shared_block_data = shared
+                                last_group_task = task
+                    if self.enable_kv_events:
+                        events = self._layer_store_events(first_task, shared)
+                        if first_task.use_key_major_ranges:
+                            last_group_task.store_events = events
+                        else:
+                            # GVA publishes all groups together at the last actual copy.
+                            finish_events.update(events)
             last_task = None
             for tasks in self.layer_save_tasks:
                 for task in tasks:
@@ -1228,6 +1263,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                         last_task = task
             if last_task is not None:
                 last_task.write_finish_keys.extend(dict.fromkeys(all_save_keys))
+                if finish_events:
+                    last_task.store_events = finish_events
 
     def _get_continuation_window_pages(
         self, request: ReqMeta, end: int

@@ -246,14 +246,22 @@ def test_pd_tail_and_full_block_copy_and_retention(monkeypatch, layerwise, lengt
 
 @pytest.mark.parametrize("layerwise", [False, True])
 @pytest.mark.parametrize("cache_end", [4, 5, 7, 8])
-def test_mtp_handoff_transfers_draft_history_without_changing_target_keys(monkeypatch, layerwise, cache_end):
+@pytest.mark.parametrize("lookahead", [0, 1, 2])
+def test_mtp_handoff_transfers_draft_history_without_changing_target_keys(monkeypatch, layerwise, cache_end, lookahead):
     monkeypatch.setattr(torch, "npu", SimpleNamespace(Event=MagicMock), raising=False)
     backend = MemoryBackend()
-    hashes = [b"h2", b"h4", b"h6", b"h8"][: cache_end // 2]
+    hashes = [b"h2", b"h4", b"h6", b"h8"][: (cache_end - lookahead) // 2]
     prompt_tokens = cache_end + 1
-    suffixes = draft_key_suffixes(request(list(range(prompt_tokens))), 2, 1, cache_end)
+    suffixes = draft_key_suffixes(request(list(range(prompt_tokens))), 2, max(1, lookahead), cache_end)
     source = PoolPDRequest(
-        "p", prompt_tokens, "prompt", [[1, 2]], hashes, cache_tokens=cache_end, draft_key_suffixes=suffixes
+        "p",
+        prompt_tokens,
+        "prompt",
+        [[1, 2]],
+        hashes,
+        cache_tokens=cache_end,
+        draft_key_suffixes=suffixes,
+        hash_lookahead=lookahead,
     )
     full = ReqMeta(
         "p",
@@ -261,7 +269,7 @@ def test_mtp_handoff_transfers_draft_history_without_changing_target_keys(monkey
         block_hashes=hashes,
         draft_key_suffixes=suffixes,
         can_save=True,
-        save_end_token=cache_end // 4 * 4,
+        save_end_token=(cache_end - lookahead) // 4 * 4,
     )
     for rank in range(2):
         common, caches = transfer(backend, 2, rank, layerwise, True, mtp=True)
@@ -278,7 +286,14 @@ def test_mtp_handoff_transfers_draft_history_without_changing_target_keys(monkey
     common, actual = transfer(backend, 2, 0, False, False, mtp=True)
     _, expected = transfer(MemoryBackend(), 2, 0, False, True, mtp=True)
     receive = PoolPDRequest(
-        "d", prompt_tokens, "prompt", [[1, 2]], hashes, cache_tokens=cache_end, draft_key_suffixes=suffixes
+        "d",
+        prompt_tokens,
+        "prompt",
+        [[1, 2]],
+        hashes,
+        cache_tokens=cache_end,
+        draft_key_suffixes=suffixes,
+        hash_lookahead=lookahead,
     )
     consumer = PoolPDWorker(SimpleNamespace(shared_pool=common, tp_rank=0))
     consumer.start_load(PoolPDMetadata(step(), receives=[receive]))
@@ -290,10 +305,61 @@ def test_mtp_handoff_transfers_draft_history_without_changing_target_keys(monkey
             torch.testing.assert_close(flattened[:, :cache_end], wanted[:, :cache_end], rtol=0, atol=0)
             assert (flattened[:, cache_end:] == -99).all()
     # Only the first successor is consumed. The rest of its block can diverge.
-    assert common.lookup(4, [b"h2", b"h4", b"different"], [2, 4]) == (4 if cache_end >= 5 else 0)
+    assert common.lookup(4, [b"h2", b"h4", b"different"], suffixes) == (4 if cache_end >= 4 + max(1, lookahead) else 0)
     assert common.lookup(4, hashes, [2, 99]) == 0
     assert common.lookup(4, hashes, [2]) == 0
     assert not backend.leases
+
+
+@pytest.mark.parametrize("schema", ["tp4", "incompatible"])
+def test_pool_handoff_uses_producer_hash_window_and_rejects_mixed_modes(schema):
+    pool = SimpleNamespace(hash_block_size=2, shared_mtp_lookahead=1)
+    scheduler = PoolPDScheduler(
+        pool,
+        need_truncate=True,
+        hash_lookahead=1,
+        request_hash_block_size=2,
+        transfer_mtp=True,
+        mtp_tokens=1,
+        local_tp=2,
+        store_tp=4,
+        handoff_schema="tp4",
+    )
+    req = request(
+        list(range(5)),
+        kv_transfer_params=dict(
+            do_remote_prefill=True,
+            pool_pd_protocol=scheduler.handoff_protocol,
+            remote_num_prompt_tokens=5,
+            pool_pd_mtp_tokens=1,
+            pool_pd_hash_lookahead=0,
+            last_token_id=4,
+            pool_pd_store_tp=4,
+            pool_pd_schema=schema,
+        ),
+    )
+    with pytest.raises(ValueError, match="hash lookahead"):
+        scheduler.get_num_new_matched_tokens(req, 0)
+    req.kv_transfer_params["pool_pd_hash_lookahead"] = 1
+    assert scheduler.get_num_new_matched_tokens(req, 0) == (4, True)
+    pool.update_state_after_alloc = lambda *args: None
+    blocks = SimpleNamespace(get_block_ids=lambda: [[1]], get_unhashed_block_ids_all_groups=lambda: [[1]])
+    scheduler.published_prompt_ends[req.request_id] = 2
+    scheduler.update_state_after_alloc(req, blocks, 4)
+    receive = scheduler.receives.pop(req.request_id)
+    assert (receive.store_tp, receive.handoff_schema, receive.hash_lookahead) == (4, schema, 1)
+    assert receive.block_hashes == [b"h2"]
+    assert bool(receive.load_error) == (schema != "tp4")
+    assert scheduler.published_prompt_ends == ({req.request_id: 4} if schema == "tp4" else {})
+
+    req.kv_transfer_params["do_remote_prefill"] = True
+    req.kv_transfer_params["last_token_id"] = 99
+    assert scheduler.get_num_new_matched_tokens(req, 0) == (0, False)
+    assert req.kv_transfer_params["_ascend_defer_mtp_tail_cache"]
+    scheduler.update_state_after_alloc(req, blocks, 0)
+    assert bool(scheduler.releases[req.request_id].load_error) == (schema != "tp4")
+    assert req.request_id not in scheduler.pd_load_requests
+    assert req.request_id not in scheduler.published_prompt_ends
 
 
 def test_mtp_suffixes_cover_actual_lookahead_and_side_inputs():

@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 from ucm.integration.vllm.ucm_connector import UCMConnector
-from vllm.config import VllmConfig
+from vllm.config import KVTransferConfig, VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     CopyBlocksOp,
     KVConnectorBase_V1,
@@ -35,6 +35,12 @@ if TYPE_CHECKING:
 
 
 class UCMConnectorV1(KVConnectorBase_V1, SupportsHMA):
+    @classmethod
+    def supports_lookahead_block_hashes(cls, kv_transfer_config: KVTransferConfig) -> bool:
+        # The installed UCM implementation owns the key format.
+        supports = getattr(UCMConnector, "supports_lookahead_block_hashes", None)
+        return supports is not None and supports(kv_transfer_config) is True
+
     def __init__(
         self,
         vllm_config: "VllmConfig",

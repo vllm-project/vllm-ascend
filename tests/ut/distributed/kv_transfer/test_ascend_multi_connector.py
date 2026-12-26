@@ -934,3 +934,33 @@ def test_mamba_state_copy_skipped_without_deferral():
     connector.wait_for_layer_load("model.layers.7.linear_attn")
 
     first.wait_for_layer_load.assert_called_once_with("model.layers.7.linear_attn")
+
+
+@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
+@pytest.mark.parametrize("layerwise", [True, False])
+def test_lookahead_requires_every_child(role, layerwise):
+    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakePullConnector
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
+
+    transfer = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role=role,
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": "MooncakeConnectorV2", "kv_role": role},
+                {
+                    "kv_connector": "AscendStoreConnector",
+                    "kv_role": role,
+                    "kv_connector_extra_config": {"backend": "memcache", "use_layerwise": layerwise},
+                },
+            ]
+        },
+    )
+    with patch.object(
+        KVConnectorFactory, "get_connector_class", side_effect=[MooncakePullConnector, AscendStoreConnector] * 2
+    ):
+        assert AscendMultiConnector.supports_lookahead_block_hashes(transfer)
+        transfer.kv_connector_extra_config["connectors"][1]["kv_connector_extra_config"]["backend"] = "unknown"
+        assert not AscendMultiConnector.supports_lookahead_block_hashes(transfer)

@@ -4005,6 +4005,7 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
 
     def test_small_swa_pages_preserve_producer_geometry_in_handoff(self):
         producer = MooncakeConnectorScheduler.__new__(MooncakeConnectorScheduler)
+        producer.vllm_config = types.SimpleNamespace(num_hash_lookahead_tokens=0)
         producer.block_size = 128
         producer.group_transfer_info = [
             GroupTransferInfo(128, 0, False),

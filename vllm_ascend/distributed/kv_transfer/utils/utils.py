@@ -26,6 +26,63 @@ QOS_MAX = 7
 QOS_WARNING_THRESHOLD = 4
 
 
+def remote_prefix_tokens(
+    request: "Request",
+    prefill_tokens: int,
+    local_tokens: int,
+    hash_block_size: int | None,
+    lookahead: int,
+) -> int:
+    """Only import a draft page when its proof agrees with the Decode prompt."""
+    count = max(0, prefill_tokens - local_tokens)
+    if not count:
+        return 0
+
+    params = request.kv_transfer_params
+    if params is None:
+        return 0
+    # Older peers do not advertise the window. For them the proof check
+    # below still applies. Never import a known incompatible draft.
+    remote = params.get("remote_hash_lookahead", lookahead)
+    if type(remote) is not int or remote != lookahead:
+        params["_ascend_defer_mtp_tail_cache"] = True
+        return 0
+    if not lookahead:
+        return count
+    # P may have left the final prompt token for D. In that case the last
+    # draft position used P's sample, not necessarily D's actual token.
+    tokens = request.prompt_token_ids
+    prompt_len = len(tokens) if tokens is not None else request.num_prompt_tokens
+    if prefill_tokens == prompt_len and lookahead == 1:
+        return count  # D will overwrite the final position itself.
+    if not hash_block_size:
+        params["_ascend_defer_mtp_tail_cache"] = True
+        return 0
+    end = min(prefill_tokens, prompt_len - 1)
+    boundary = end // hash_block_size * hash_block_size
+    if (
+        lookahead == 1
+        and tokens is not None
+        and prefill_tokens < prompt_len
+        and request.prompt_embeds is None
+        and not getattr(request, "mm_features", None)
+        and params.get("last_token_id") == tokens[prefill_tokens]
+    ):
+        return count
+
+    if boundary <= local_tokens or boundary + lookahead <= prefill_tokens:
+        # No current hash covers the unproven draft. D may complete this
+        # page during generation, but the imported draft stays private.
+        proven = max(0, prefill_tokens - lookahead)
+        params["_ascend_mtp_cache_limit"] = max(local_tokens, proven // hash_block_size * hash_block_size)
+        return count
+
+    # The final recurrent state cannot rewind to an earlier checkpoint.
+    # Let D replay from its verified local prefix (or a matching pool hit).
+    params["_ascend_defer_mtp_tail_cache"] = True
+    return 0
+
+
 def truncate_block_hashes_fallback(request: "Request", hash_block_size: int, num_hash_lookahead_tokens: int) -> None:
     """Discard hashes invalidated by P-side truncation on vLLM versions earlier than 0.34."""
     num_valid_hashes = max(0, request.num_tokens - num_hash_lookahead_tokens) // hash_block_size

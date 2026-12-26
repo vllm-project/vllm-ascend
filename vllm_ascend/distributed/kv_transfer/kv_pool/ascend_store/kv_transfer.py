@@ -4,7 +4,7 @@ import ctypes
 import queue
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from enum import Enum
 from typing import Any
 
@@ -12,7 +12,7 @@ import numpy as np
 from vllm.distributed.kv_events import BlockStored
 from vllm.logger import logger
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
-from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
+from vllm.v1.core.kv_cache_utils import BlockHash, maybe_convert_block_hash
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import AttentionLoadGate
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
@@ -32,6 +32,27 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.token_database imp
 
 _TRANSFER_SHUTDOWN_POLL_S = 0.1
 _MEMCACHE_GET_DATA_FOR_LAYER_WISE = 1
+
+
+def build_cpu_stored_event(
+    group_id: int,
+    block_size: int,
+    hashes: Sequence[BlockHash | str],
+    index: int,
+    tokens: list[int] | None,
+) -> BlockStored:
+    """Describe one public store block and its parent on the global hash chain."""
+    return BlockStored(
+        block_hashes=[maybe_convert_block_hash(hashes[index])],
+        parent_block_hash=maybe_convert_block_hash(hashes[index - 1]) if index else None,
+        token_ids=tokens[:block_size] if tokens is not None else None,
+        block_size=block_size,
+        lora_id=None,
+        medium="cpu",
+        lora_name=None,
+        group_idx=group_id,
+        lookahead_token_ids=[tokens[block_size:]] if tokens and len(tokens) > block_size else None,
+    )
 
 
 def get_bulk_by_memory_location(
@@ -980,8 +1001,7 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             )
         except AssertionError:
             return []
-        all_hashes = [maybe_convert_block_hash(block_hash) for block_hash in grouped_hashes]
-        num_blocks = min(token_len // group_block_size, len(all_hashes))
+        num_blocks = min(token_len // group_block_size, len(grouped_hashes))
         stored_blocks = {
             block_idx
             for start, end in stored_ranges
@@ -997,17 +1017,7 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             tokens = self.get_event_token_ids(req_meta, start, end + self.num_hash_lookahead_tokens)
             if self.num_hash_lookahead_tokens and not tokens:
                 continue
-            stored_event = BlockStored(
-                block_hashes=[all_hashes[block_idx]],
-                parent_block_hash=all_hashes[block_idx - 1] if block_idx > 0 else None,
-                token_ids=tokens[:group_block_size] if tokens is not None else None,
-                block_size=group_block_size,
-                lora_id=None,
-                medium="cpu",
-                lora_name=None,
-                group_idx=group_id,
-                lookahead_token_ids=[tokens[group_block_size:]] if self.num_hash_lookahead_tokens and tokens else None,
-            )
+            stored_event = build_cpu_stored_event(group_id, group_block_size, grouped_hashes, block_idx, tokens)
             stored_events.append(stored_event)
             logger.debug("Built kv cache event '%s'", stored_event)
         return stored_events

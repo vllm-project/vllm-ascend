@@ -17,6 +17,7 @@ from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import (
     PoolPDRequest,
     prompt_digest,
 )
+from vllm_ascend.distributed.kv_transfer.utils.utils import remote_prefix_tokens
 
 
 class PoolPDScheduler:
@@ -78,13 +79,31 @@ class PoolPDScheduler:
         remote_mtp = params.get("pool_pd_mtp_tokens", 0)
         if type(remote_mtp) is not int or remote_mtp != self.mtp_tokens:
             raise ValueError("Pool PD requires matching P/D speculative token counts")
+        remote_lookahead = params.get("pool_pd_hash_lookahead", 0)
+        if type(remote_lookahead) is not int or remote_lookahead != self.hash_lookahead:
+            raise ValueError("Pool PD requires matching P/D hash lookahead")
         length = len(request.prompt_token_ids or ())
         if params.get("remote_num_prompt_tokens") != length:
             raise ValueError("Pool PD handoff prompt length differs from the decode request")
         # Keep the CPD last-token recomputation on D.
         count = max(0, length - 1 - num_computed_tokens)
+        if count and self.transfer_mtp and self.hash_lookahead:
+            # The complete prompt belongs to D. P's stateful draft may have
+            # consumed its first sample instead of the final prompt token.
+            count = min(
+                count,
+                remote_prefix_tokens(
+                    request,
+                    self._cache_tokens(length),
+                    num_computed_tokens,
+                    self.request_hash_block_size,
+                    self.hash_lookahead,
+                ),
+            )
         if count:
             self.pd_load_requests.add(request.request_id)
+        else:
+            self.pd_load_requests.discard(request.request_id)
         self.matches[request.request_id] = num_computed_tokens
         return count, count > 0
 
@@ -130,7 +149,9 @@ class PoolPDScheduler:
             self.releases[request.request_id] = receive
         # The validated handoff covers P's computed prompt, including locally
         # matched blocks. A failed restore clears this hint before recompute.
-        if not receive.load_error:
+        if receive.load_error or request.kv_transfer_params.get("_ascend_defer_mtp_tail_cache"):
+            self.published_prompt_ends.pop(request.request_id, None)
+        else:
             self.published_prompt_ends[request.request_id] = self._cache_tokens(len(request.prompt_token_ids))
         self.pool.update_state_after_alloc(request, blocks, 0)
         request.kv_transfer_params["do_remote_prefill"] = False
@@ -149,15 +170,22 @@ class PoolPDScheduler:
             identity = (len(request.prompt_token_ids), prompt_digest(request))
         length, digest = identity
         cache_end = self._cache_tokens(length)
+        # Use only hashes P could build before sampling. A complete physical
+        # page at the handoff boundary may still be missing its proof on P.
+        hashes = request.block_hashes
+        if self.hash_lookahead:
+            assert self.request_hash_block_size
+            hashes = hashes[: max(0, cache_end - self.hash_lookahead) // self.request_hash_block_size]
         return PoolPDRequest(
             request.request_id,
             length,
             digest,
             [list(group) for group in blocks],
-            list(request.block_hashes),
+            list(hashes),
             local,
             cache_end,
             self.handoff_ttl_s if (request.kv_transfer_params or {}).get("do_remote_decode") else 0,
+            hash_lookahead=self.hash_lookahead,
             draft_key_suffixes=(
                 draft_key_suffixes(request, self.pool.hash_block_size, self.pool.shared_mtp_lookahead, cache_end)
                 if self.transfer_mtp
@@ -244,6 +272,10 @@ class PoolPDScheduler:
                 handoff["pool_pd_handoff_id"] = self.handoff_ids[request.request_id]
             if self.handoff_schema is not None:
                 handoff["pool_pd_schema"] = self.handoff_schema
+            if self.hash_lookahead:
+                handoff["pool_pd_hash_lookahead"] = self.hash_lookahead
+                if self.transfer_mtp and self.need_truncate and request.output_token_ids:
+                    handoff["last_token_id"] = request.output_token_ids[-1]
             if self.need_truncate or self.mtp_tokens:
                 handoff["pool_pd_mtp_tokens"] = self.mtp_tokens
             logger.info(

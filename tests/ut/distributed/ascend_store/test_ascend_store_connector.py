@@ -1213,3 +1213,11 @@ class TestAscendStoreResetCache(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestLookaheadCapability(unittest.TestCase):
+    def test_bulk_and_layerwise_use_core_hashes(self):
+        for backend in ("memcache", "mooncake", "yuanrong", "unknown"):
+            for layerwise in (True, False):
+                config = MagicMock(kv_connector_extra_config={"backend": backend, "use_layerwise": layerwise})
+                self.assertEqual(AscendStoreConnector.supports_lookahead_block_hashes(config), backend != "unknown")

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import vllm.v1.core.kv_cache_coordinator as upstream
 from vllm import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
@@ -23,6 +24,8 @@ from vllm.v1.request import Request
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, LegacyMambaSpec
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
     AscendHybridKVCacheCoordinator,
+    _verified_prefix,
+    get_kv_cache_coordinator,
 )
 from vllm_ascend.utils import vllm_version_is
 
@@ -160,10 +163,86 @@ def _kv_transfer_config(*, is_kv_producer: bool, is_kv_consumer: bool):
     )
 
 
-@pytest.mark.parametrize("num_pages", [1, 5])
-def test_lookahead_hash_preserves_hybrid_mtp_hit(num_pages):
+@pytest.mark.parametrize(("lookahead", "pages"), [(1, 2), (2, 1)])
+def test_full_prompt_import_does_not_publish_unproven_draft_after_decode(lookahead, pages):
+    from vllm_ascend.distributed.kv_transfer.utils.utils import remote_prefix_tokens
+
     init_none_hash(sha256)
-    config = _hybrid_config(retention_interval=0)
+    config = _hybrid_config()
+    config.kv_cache_groups = config.kv_cache_groups[:1]
+    coordinator = get_kv_cache_coordinator(
+        config,
+        max_model_len=1024,
+        max_in_flight_tokens=1024,
+        enable_caching=True,
+        enable_kv_cache_events=False,
+        dcp_world_size=1,
+        scheduler_block_size=HASH_BLOCK_SIZE,
+        hash_block_size=HASH_BLOCK_SIZE,
+        num_hash_lookahead_tokens=lookahead,
+    )
+    length = 2 * HASH_BLOCK_SIZE
+    request = Request(
+        request_id="full-prompt",
+        prompt_token_ids=list(range(length)),
+        sampling_params=SamplingParams(max_tokens=4),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(HASH_BLOCK_SIZE, sha256, lookahead),
+    )
+    request.kv_transfer_params = {"do_remote_prefill": True}
+    assert remote_prefix_tokens(request, length, 0, HASH_BLOCK_SIZE, lookahead) == length
+    # D overwrites only the last draft position. With two-token lookahead,
+    # the penultimate imported position also depended on the producer sample.
+    request.append_output_token_ids([1001, 1002])
+    request.num_computed_tokens = length
+    coordinator.allocate_new_blocks(request.request_id, length, length)
+    coordinator.cache_blocks(request, length)
+    assert coordinator.find_longest_cache_hit(request.block_hashes, length)[1] == pages * HASH_BLOCK_SIZE
+
+
+def test_missing_handoff_metadata_cannot_authorize_a_draft_import():
+    from vllm_ascend.distributed.kv_transfer.utils.utils import remote_prefix_tokens
+
+    request = SimpleNamespace(kv_transfer_params=None, prompt_token_ids=list(range(129)))
+    assert remote_prefix_tokens(request, 128, 0, 128, 1) == 0
+    request.kv_transfer_params = {"_ascend_mtp_cache_limit": None}
+    assert _verified_prefix(request, 128, 1, 128) == 128
+    assert remote_prefix_tokens(request, 128, 0, None, 1) == 0
+    assert request.kv_transfer_params["_ascend_defer_mtp_tail_cache"]
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_hash_limit_is_not_a_partial_state_checkpoint(replay):
+    # T = B - 1, H < B. An imported draft with an unverified final
+    # position must not publish B even as decode crosses the page.
+    page = 9 * HASH_BLOCK_SIZE
+    limit = page - HASH_BLOCK_SIZE
+    request = Request(
+        request_id="late-proof",
+        prompt_token_ids=list(range(page)),
+        sampling_params=SamplingParams(max_tokens=16),
+        pooling_params=None,
+    )
+    request.kv_transfer_params = (
+        {"_ascend_defer_mtp_tail_cache": True} if replay else {"_ascend_mtp_cache_limit": limit}
+    )
+    request.num_computed_tokens = limit + 1
+    # Preserve an actual scheduled partial checkpoint, never synthesize
+    # one from the publication limit on a later decode step.
+    assert _verified_prefix(request, limit, 1, page) == limit
+    assert _verified_prefix(request, page - 1, 1, page) == 0
+    for step in range(1, 17):
+        request.num_computed_tokens = page + step
+        assert _verified_prefix(request, page + step, 1, page) == (page if replay else 0)
+
+
+@pytest.mark.parametrize(
+    ("num_pages", "tail", "lookahead"),
+    [(1, "verified", 1), (5, "verified", 1), (1, "replay", 1), (1, "replay", 2), (2, "private", 1)],
+)
+def test_lookahead_hash_preserves_hybrid_mtp_hit(num_pages, tail, lookahead):
+    init_none_hash(sha256)
+    config = _hybrid_config(retention_interval=None if tail == "private" else 0)
     config.num_blocks = 16
     config.kv_transfer_config = _kv_transfer_config(is_kv_producer=True, is_kv_consumer=True)
     coordinator = AscendHybridKVCacheCoordinator(
@@ -175,7 +254,7 @@ def test_lookahead_hash_preserves_hybrid_mtp_hit(num_pages):
         dcp_world_size=1,
         scheduler_block_size=HASH_BLOCK_SIZE,
         hash_block_size=HASH_BLOCK_SIZE,
-        num_hash_lookahead_tokens=1,
+        num_hash_lookahead_tokens=lookahead,
     )
     prefix_len = num_pages * HASH_BLOCK_SIZE
     request = Request(
@@ -183,17 +262,36 @@ def test_lookahead_hash_preserves_hybrid_mtp_hit(num_pages):
         prompt_token_ids=list(range(prefix_len + 2)),
         sampling_params=SamplingParams(max_tokens=1),
         pooling_params=None,
-        block_hasher=get_request_block_hasher(HASH_BLOCK_SIZE, sha256, 1),
+        block_hasher=get_request_block_hasher(HASH_BLOCK_SIZE, sha256, lookahead),
     )
+    if tail == "private":
+        # An aligned Mamba allocation only keeps the last state. Finish a
+        # first chunk before allocating the second to create a real checkpoint.
+        coordinator.allocate_new_blocks(request.request_id, HASH_BLOCK_SIZE, HASH_BLOCK_SIZE)
+        coordinator.cache_blocks(request, HASH_BLOCK_SIZE)
     coordinator.allocate_new_blocks(request.request_id, prefix_len, prefix_len)
+    if tail == "private":
+        # The imported final draft position has no matching proof, even
+        # after generation completes the second page.
+        request.kv_transfer_params = {"_ascend_mtp_cache_limit": HASH_BLOCK_SIZE}
+        request.num_computed_tokens = prefix_len + 1
+    elif tail == "replay":
+        request.kv_transfer_params = {"_ascend_defer_mtp_tail_cache": True}
+        request.num_computed_tokens = prefix_len + lookahead
+        request.num_in_flight_tokens = 1
+        coordinator.cache_blocks(request, prefix_len)
+        assert coordinator.find_longest_cache_hit(request.block_hashes, prefix_len)[1] == 0
+        request.num_in_flight_tokens = 0
     coordinator.cache_blocks(request, prefix_len)
     coordinator.free(request)
 
-    # Sparse Mamba retention leaves the replay checkpoint at the last full page.
+    # Dense retention lets us distinguish the earlier verified checkpoint
+    # from the later private page. Sparse runs retain the last full page.
+    expected = HASH_BLOCK_SIZE if tail == "private" else prefix_len
     max_hit = request.num_prompt_tokens - 1
-    assert coordinator.find_longest_cache_hit(request.block_hashes, max_hit)[1] == prefix_len
+    assert coordinator.find_longest_cache_hit(request.block_hashes, max_hit)[1] == expected
     _, group_hits = coordinator.find_longest_cache_hit_per_group(request.block_hashes, max_hit)
-    assert group_hits == (prefix_len, prefix_len)
+    assert group_hits == (expected, expected)
 
 
 def test_coordinator_reads_producer_tag():
@@ -590,3 +688,62 @@ def test_hybrid_coordinator_truncates_every_full_attention_group() -> None:
 
     assert hit_length == 6
     assert [len(blocks) for blocks in hit_blocks] == [2, 1, 2]
+
+
+@pytest.mark.parametrize(("retention", "sample"), [(None, 888), (0, 888), (0, 253)])
+@pytest.mark.parametrize("release_method", ["free", "pop_blocks_for_free"])
+@pytest.mark.parametrize("hybrid", [True, False])
+def test_private_decode_release(retention, sample, release_method, hybrid):
+    from vllm_ascend.distributed.kv_transfer.utils.utils import remote_prefix_tokens
+
+    init_none_hash(sha256)
+    config = _hybrid_config(retention_interval=retention)
+    if not hybrid:
+        config.kv_cache_groups = config.kv_cache_groups[1:]
+    config.kv_transfer_config = _kv_transfer_config(is_kv_producer=True, is_kv_consumer=True)
+    coordinator = get_kv_cache_coordinator(
+        config,
+        max_model_len=1024,
+        max_in_flight_tokens=1024,
+        enable_caching=True,
+        enable_kv_cache_events=False,
+        dcp_world_size=1,
+        scheduler_block_size=HASH_BLOCK_SIZE,
+        hash_block_size=HASH_BLOCK_SIZE,
+        num_hash_lookahead_tokens=1,
+    )
+    request = Request(
+        request_id="probe",
+        prompt_token_ids=list(range(254)),
+        sampling_params=SamplingParams(max_tokens=8),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(128, sha256, 1),
+    )
+    request.kv_transfer_params = {"do_remote_prefill": True, "last_token_id": sample, "remote_hash_lookahead": 1}
+    assert remote_prefix_tokens(request, 253, 0, 128, 1) == 253
+    verified = sample == request.prompt_token_ids[253]
+    assert request.kv_transfer_params.get("_ascend_mtp_cache_limit") == (None if verified else 128)
+    coordinator.allocate_new_blocks(request.request_id, 253, 253)
+    request.num_computed_tokens = 253
+    coordinator.cache_blocks(request, 253)
+    for n in (254, 255, 256):
+        coordinator.allocate_new_blocks(request.request_id, n, n)
+        coordinator.cache_blocks(request, n)
+        request.num_computed_tokens = n
+        request.append_output_token_ids(n)
+
+    def query():
+        return [
+            coordinator.block_pool.get_cached_block(request.block_hashes[1], [i]) is not None
+            for i in range(len(config.kv_cache_groups))
+        ]
+
+    if not verified:
+        assert not any(query())
+    # Newer Core publishes retained states before a connector stores them.
+    if hasattr(upstream.KVCacheCoordinator, "cache_retained_blocks"):
+        coordinator.cache_retained_blocks(request)
+        assert query() == ([False, verified] if hybrid else [verified])
+    getattr(coordinator, release_method)(request)
+    assert len(request.block_hashes) == 2
+    assert query() == ([False, verified] if hybrid else [verified])

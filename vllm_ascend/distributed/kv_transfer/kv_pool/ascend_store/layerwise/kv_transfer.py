@@ -637,7 +637,7 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
             if self._session_tracker is not None:
                 self._session_tracker.revoke_put_keys(keys)
 
-    def _handle_range_request(self, req_meta: LayerRangeReqMeta, final_group_layer: bool | None = None) -> None:
+    def _handle_range_request(self, req_meta: LayerRangeReqMeta, final_group_layer: bool | None = None) -> list[str]:
         layer_id = req_meta.layer_id
         if self._active_put_keys is None or layer_id == 0:
             self._active_put_keys = set(req_meta.keys)
@@ -670,7 +670,8 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
                 self._active_put_keys.difference_update(failed_keys)
 
         if not (layer_id == self.final_layer_id if final_group_layer is None else final_group_layer):
-            return
+            return []
+        committed_keys: list[str] = []
         active_keys = [key for key in req_meta.keys if key in self._active_put_keys]
         if active_keys:
             malformed = False
@@ -696,6 +697,7 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
                 self._session_tracker.commit_put_keys(committed_keys)
             self._remove_started_keys(active_keys)
         self._active_put_keys = None
+        return committed_keys
 
     def _handle_range_layer_tasks(self, transfer_tasks: list[LayerTransferTask]) -> None:
         layer_id = transfer_tasks[0].layer_id
@@ -711,7 +713,11 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
                 req_meta.layer_id = layer_id
                 self._active_put_keys = self._group_put_keys.get(task.group_id)
                 try:
-                    self._handle_range_request(req_meta, task.final_group_layer or layer_id == self.final_layer_id)
+                    committed = self._handle_range_request(
+                        req_meta, task.final_group_layer or layer_id == self.final_layer_id
+                    )
+                    if task.store_events and committed:
+                        self.update_kv_event([task.store_events[key] for key in committed if key in task.store_events])
                 finally:
                     self._group_put_keys[task.group_id] = self._active_put_keys
                 for req_id in req_meta.req_ids:
@@ -837,6 +843,16 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
                 for task in transfer_tasks:
                     task.write_finish_keys.clear()
                 finish_results = self.m_store.batch_write_finish(finish_keys, [0] * len(finish_keys))
+                if finish_results is not None and len(finish_results) == len(finish_keys):
+                    for task in transfer_tasks:
+                        if task.store_events:
+                            self.update_kv_event(
+                                [
+                                    task.store_events[key]
+                                    for key, status in zip(finish_keys, finish_results, strict=True)
+                                    if status == 0 and key in task.store_events
+                                ]
+                            )
                 if (
                     finish_results is None
                     or len(finish_results) != len(finish_keys)

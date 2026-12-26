@@ -69,6 +69,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_trans
     KVCacheStoreLayerSendingThread,
     LayerBatchBuilder,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker import LayerwiseKVPoolWorker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
 
 
@@ -398,6 +399,121 @@ class TestKVTransferThread(unittest.TestCase):
         self.assertEqual(t.request_queue.qsize(), 1)
         with self.assertRaisesRegex(RuntimeError, "asynchronous transfer"):
             t.raise_if_failed()
+
+
+class TestLayerStoreEvents(unittest.TestCase):
+    def _setup_save(self, use_ranges, *, enabled=True, proof=True):
+        worker = object.__new__(LayerwiseKVPoolWorker)
+        worker.num_layers = 2
+        worker.num_kv_cache_groups = 1
+        worker.grouped_block_size = [4]
+        worker.hash_block_size = 2
+        worker.num_hash_lookahead_tokens = 1
+        worker.enable_kv_events = enabled
+        worker._make_layerwise_full_key = lambda group, digest: digest
+        store = MagicMock()
+        builder = MagicMock()
+        sender = KVCacheStoreLayerSendingThread(
+            store,
+            FakeTokenDatabase(),
+            4,
+            0,
+            1,
+            16,
+            threading.Event(),
+            2,
+            [threading.Event(), threading.Event()],
+            [MagicMock(), MagicMock()],
+            group_builders=[builder],
+            raise_on_transfer_failure=False,
+        )
+        worker.kv_send_thread = sender
+        req = ReqMeta(
+            "test",
+            block_ids=[1, 2, 3],
+            block_hashes=[bytes([i]) for i in range(6)],
+            can_save=True,
+            save_end_token=12,
+            token_ids=list(range(13 if proof else 12)),
+        )
+        # The first block already exists. Only the second and third are new.
+        keys = ["03", "05"]
+        builder.build_shared.return_value = SharedBlockData(
+            block_ids_arr=np.asarray([2, 3]),
+            block_gvas_arr=None,
+            req_ids=[],
+            is_last_chunks=[],
+            block_keys=keys if use_ranges else None,
+            save_keys=[] if use_ranges else keys,
+        )
+        if use_ranges:
+            builder.build_addrs.return_value = LayerRangeReqMeta(
+                [], 0, [2, 3], keys, [[1], [2]], [[16], [16]], [[0], [0]]
+            )
+            store.batch_copy_put.return_value = [16, 16]
+            store.batch_commit.return_value = [0, 0]
+            store.batch_revoke.return_value = [0]
+        else:
+            builder.build_addrs.return_value = LayerBatchReqMeta(
+                req_ids=[],
+                layer_id=0,
+                addr_array=np.asarray([1, 2]),
+                size_array=np.asarray([16, 16]),
+                gvas_array=np.asarray([10, 20]),
+            )
+            sender._batch_copy = MagicMock(return_value=0)
+            store.batch_write_finish.return_value = [0, 0]
+        worker.layer_save_tasks = [
+            [
+                LayerTransferTask(
+                    i, [LayerBlockRange(req, 0, 3)], use_key_major_ranges=use_ranges, final_group_layer=i == 1
+                )
+            ]
+            for i in range(2)
+        ]
+        worker._build_shared_save_data()
+        for tasks in worker.layer_save_tasks:
+            sender.request_queue.put(tasks)
+        return sender, store, worker.layer_save_tasks
+
+    def test_only_publish_new_blocks_after_last_layer(self):
+        for ranges in (False, True):
+            with self.subTest(ranges=ranges):
+                sender, store, tasks = self._setup_save(ranges)
+                sender._handle_request(tasks[0])
+                self.assertEqual(sender.get_kv_events(), [])
+                sender._handle_request(tasks[1])
+                events = sender.get_kv_events()
+                self.assertEqual(len(events), 2)
+                self.assertEqual(sender.get_kv_events(), [])
+                for event, start in zip(events, [4, 8], strict=True):
+                    self.assertEqual(event.medium, "cpu")
+                    self.assertEqual(event.group_idx, 0)
+                    self.assertEqual(event.block_size, 4)
+                    self.assertEqual(event.token_ids, list(range(start, start + 4)))
+                    self.assertEqual(event.lookahead_token_ids, [[start + 4]])
+                    self.assertEqual(event.block_hashes, [maybe_convert_block_hash(bytes([start // 2 + 1]))])
+                    self.assertEqual(event.parent_block_hash, maybe_convert_block_hash(bytes([start // 2 - 1])))
+
+    def test_filter_unpublished_or_incomplete_blocks(self):
+        for ranges in (False, True):
+            for case in ("disabled", "missing_proof", "reject", "copy_failure"):
+                with self.subTest(ranges=ranges, case=case):
+                    sender, store, tasks = self._setup_save(
+                        ranges, enabled=case != "disabled", proof=case != "missing_proof"
+                    )
+                    if case == "reject":
+                        (store.batch_commit if ranges else store.batch_write_finish).return_value = [0, -1]
+                    if case == "copy_failure":
+                        if ranges:
+                            store.batch_copy_put.return_value = [-1, -1]
+                            store.batch_revoke.return_value = [0, 0]
+                        else:
+                            sender._batch_copy.return_value = -1
+                    for layer in tasks:
+                        sender._handle_request(layer)
+                    expected = [[4, 5, 6, 7]] if case in ("missing_proof", "reject") else []
+                    self.assertEqual([event.token_ids for event in sender.get_kv_events()], expected)
 
 
 class TestLayerStoreRequestTracking(unittest.TestCase):

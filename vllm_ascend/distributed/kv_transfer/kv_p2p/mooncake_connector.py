@@ -24,7 +24,7 @@ import torch_npu
 import zmq
 from mooncake.engine import TransferEngine  # type: ignore
 from vllm import envs
-from vllm.config import VllmConfig
+from vllm.config import KVTransferConfig, VllmConfig
 from vllm.distributed import get_dcp_group, get_pcp_group
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -81,6 +81,7 @@ from vllm_ascend.distributed.kv_transfer.utils.utils import (
     collect_storage_merged_register_regions,
     get_transfer_timeout_value,
     inject_qos,
+    remote_prefix_tokens,
     tensor_storage_key,
     truncate_block_hashes_fallback,
     validate_register_region_count,
@@ -1648,6 +1649,10 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
 
 
 class MooncakeConnector(MooncakeKVCacheMixin, KVConnectorBase_V1, SupportsHMA):
+    @classmethod
+    def supports_lookahead_block_hashes(cls, kv_transfer_config: KVTransferConfig) -> bool:
+        return True
+
     @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
         return True
@@ -1983,12 +1988,16 @@ class MooncakeConnectorScheduler:
 
         if params is not None and params.get("do_remote_prefill"):
             # Remote prefill: get all prompt blocks from remote.
-            token_ids = request.prompt_token_ids or []
-            actual = self._state_prefill_token_count(len(token_ids))
+            actual = self._state_prefill_token_count(len(request.prompt_token_ids or []))
             params["num_computed_tokens"] = num_computed_tokens
-            count = max(actual - num_computed_tokens, 0)
-            if count > 0:
-                return count, True
+            count = remote_prefix_tokens(
+                request,
+                actual,
+                num_computed_tokens,
+                self.kv_cache_config.hash_block_size,
+                self.vllm_config.num_hash_lookahead_tokens,
+            )
+            return count, count > 0
 
         # No remote prefill for this request.
         return 0, False
@@ -2117,6 +2126,7 @@ class MooncakeConnectorScheduler:
             remote_dcp_size=self.dcp_size,
             remote_ptp_size=self.tp_size,
             last_token_id=request.output_token_ids[-1],
+            remote_hash_lookahead=self.vllm_config.num_hash_lookahead_tokens,
             remote_multi_nodes_meta_mapping=self.multi_nodes_meta_mapping,
             num_prompt_blocks=num_prompt_blocks,
             remote_block_size=self.block_size,
@@ -2360,6 +2370,9 @@ class MooncakeConnectorWorker:
         if kv_cache_group_id is not None:
             serialized["kv_cache_group_id"] = kv_cache_group_id
         if isinstance(kv_cache_spec, MambaSpec):
+            # Consumers dispatch by wire type. LegacyMambaSpec also carries
+            # a final state, not a dense table indexed by prompt position.
+            serialized["kv_cache_spec_type"] = "MambaSpec"
             serialized["shapes"] = [list(shape) for shape in kv_cache_spec.shapes]
             serialized["dtype_sizes"] = [
                 torch.tensor([], dtype=dtype).element_size()
