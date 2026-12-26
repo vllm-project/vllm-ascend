@@ -516,10 +516,7 @@ class MooncakeBaseConnectorScheduler:
                 # RecoverSSM stores its whole verify window in one state page,
                 # so draft tokens do not imply extra checkpoint blocks.
                 num_speculative_blocks = params.num_speculative_blocks
-                if (
-                    params.enable_prefix_caching
-                    and params.num_prefill_checkpoint_blocks > 0
-                ):
+                if params.enable_prefix_caching and params.num_prefill_checkpoint_blocks > 0:
                     # Keep only the terminal state page. Prefix hits can leave
                     # earlier columns local or detached. The decoder consumes
                     # the final published page for each Mamba state group.
