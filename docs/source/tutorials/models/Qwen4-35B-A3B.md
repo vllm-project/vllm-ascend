@@ -1643,3 +1643,21 @@ For common environment, installation, and parameter issues, refer to the [Public
 ### Container Start Fails with a glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
+
+### Generic Ascend Images Cannot Load the `qwen4_moe` Checkpoint {: #qwen4-image-gate-faq }
+
+If loading the checkpoint fails at config time with an error such as:
+
+```text
+ValidationError: The checkpoint you are trying to load has model type qwen4_moe but Transformers does not recognize this architecture
+```
+
+or `KeyError: 'qwen4_moe'`, the image does not include the Qwen4 model code. This was observed with a generic Ascend verl image (`quay.io/ascend/verl:v0.9.1-cann9.1.0-torch_npu2.10.0.post4-910b-ubuntu22.04-py3.12-vllm`) on Atlas A2 (910B3), and independently with generic Ascend images on 950DT.
+
+Upgrading `transformers` alone is not a reliable fix: the checkpoint also needs the matching vLLM / vLLM-Ascend model code. Use a Qwen4-capable image from [Section 4.1](#41-docker-image-installation) that matches the checkpoint: for the refreshed W4A8C8 / updated W4A8 checkpoints, use the current `{{ vllm_ascend_version }}` image for your hardware; for the legacy 0-day W4A8 checkpoints, use the corresponding 0-day image below.
+
+| Hardware | Dedicated Qwen4 0-day image |
+| --- | --- |
+| A2 series | `quay.io/ascend/vllm-ascend:qwen4-35b-a3b` |
+| A3 series | `quay.io/ascend/vllm-ascend:qwen4-35b-a3b-a3` |
+| 950DT products | `quay.io/ascend/vllm-ascend:qwen4-35b-a3b-a5` |
