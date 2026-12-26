@@ -3,6 +3,7 @@ from dataclasses import dataclass, fields, replace
 from typing import Any, ClassVar, NamedTuple, TypeVar
 
 import numpy as np
+import regex as re
 import torch
 import torch.nn.functional as F
 import torch_npu
@@ -1238,6 +1239,7 @@ class AscendMLAImpl(MLAAttentionImpl):
     W_UV: torch.Tensor
     W_UK_T: torch.Tensor
     _dcp_current_kv_buffers: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
+    _bnsd_nbsd_unsupported = False
 
     def __init__(
         self,
@@ -3531,7 +3533,7 @@ class AscendMLAImpl(MLAAttentionImpl):
             )
             register_task(torch_npu.npu_fused_infer_attention_score_v2.out, operation_kwargs, provider)
         else:
-            attn_output, _ = torch_npu.npu_fused_infer_attention_score_v2(q_nope, k_nope, k_nope, **common_kwargs)
+            attn_output, _ = _exec_fia_v2_decode_with_bnsd_fallback(self, q_nope, k_nope, common_kwargs)
 
         if fp8_token_major_output:
             return self._v_up_proj_fp8_batch_major(attn_output)
@@ -4202,6 +4204,40 @@ class AscendMLAImpl(MLAAttentionImpl):
         del o_proj_input
         maybe_save_kv_layer_to_connector(layer_name, list(kv_cache))
         return output_padded
+
+
+_BNSD_NBSD_UNSUPPORTED = re.compile(
+    r"""\bbnsd_nbsd[\]"']*(?:\s+layout)?\s+(?:is\s+)?(?:not supported|unsupported)\b"""
+    r"""|\b(?:unsupported|does not support|not support)\s+(?:input[_ ]?layout\s*[:=]?\s*)?[\["']*bnsd_nbsd\b""",
+    re.IGNORECASE,
+)
+
+
+def _is_bnsd_nbsd_unsupported_error(exc: RuntimeError) -> bool:
+    return _BNSD_NBSD_UNSUPPORTED.search(str(exc)) is not None
+
+
+def _exec_fia_v2_decode_with_bnsd_fallback(
+    impl: AscendMLAImpl,
+    q_nope: torch.Tensor,
+    k_nope: torch.Tensor,
+    common_kwargs: dict[str, Any],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Call FIA v2 in eager decode with cached BNSD fallback when BNSD_NBSD is unsupported."""
+    if common_kwargs["input_layout"] != "BNSD_NBSD":
+        return torch_npu.npu_fused_infer_attention_score_v2(q_nope, k_nope, k_nope, **common_kwargs)
+
+    if not impl._bnsd_nbsd_unsupported:
+        try:
+            return torch_npu.npu_fused_infer_attention_score_v2(q_nope, k_nope, k_nope, **common_kwargs)
+        except RuntimeError as exc:
+            if not _is_bnsd_nbsd_unsupported_error(exc):
+                raise
+
+    fallback_kwargs = common_kwargs | {"input_layout": "BNSD"}
+    attn_output, softmax_lse = torch_npu.npu_fused_infer_attention_score_v2(q_nope, k_nope, k_nope, **fallback_kwargs)
+    impl._bnsd_nbsd_unsupported = True
+    return attn_output.transpose(0, 1).contiguous(), softmax_lse
 
 
 # mla_nope_zero_rope_cache: the paged key_rope operand is cache-sized

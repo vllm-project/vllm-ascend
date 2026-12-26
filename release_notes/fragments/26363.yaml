@@ -1,0 +1,7 @@
+pr: 26363
+entries:
+  - category: bugfix
+    text: >-
+      Fixed runtime failures in MLA eager decode on Ascend 910B/CANN builds that do
+      not support the FIA v2 `BNSD_NBSD` layout when `enable_kv_nz=False`. The
+      fallback is applied automatically and requires no configuration change.
