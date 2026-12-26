@@ -43,8 +43,7 @@ class NanoSparseBackend(AscendAttentionBackend):
         layer.bind_kv_cache(cls.get_kv_cache_view(spec, page, config=config))
 
     @classmethod
-    def get_kv_cache_view(cls, spec, page, *, layout=None, config=None, size=None, transfer=False, name=None):
-        del transfer
+    def get_kv_cache_view(cls, spec, page, *, layout=None, config=None, size=None, name=None):
         _, num_blocks, kernel_block_size, planes = cls._resolve_page_grid(
             spec, page, layout=layout, config=config, size=size, name=name, cls=cls
         )

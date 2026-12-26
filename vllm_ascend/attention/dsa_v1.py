@@ -325,9 +325,8 @@ class AscendDSABackend(KVCacheViewMixin, AttentionBackend):
         return (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
 
     @classmethod
-    def get_kv_cache_view(cls, spec, page, *, layout=None, config=None, size=None, transfer=False, name=None):
+    def get_kv_cache_view(cls, spec, page, *, layout=None, config=None, size=None, name=None):
         """Return physical [B, N, H, C] data and optional scale views."""
-        del transfer
         _, num_blocks, kernel_block_size, planes = cls._resolve_page_grid(
             spec, page, layout=layout, config=config, size=size, name=name, cls=cls
         )

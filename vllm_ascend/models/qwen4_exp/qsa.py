@@ -1885,9 +1885,8 @@ class AscendQSABackend(KVCacheViewMixin, UpstreamQSABackend):  # type: ignore[va
         return AscendQSAMetadataBuilder
 
     @classmethod
-    def get_kv_cache_view(cls, spec, page, *, layout=None, config=None, size=None, transfer=False, name=None):
+    def get_kv_cache_view(cls, spec, page, *, layout=None, config=None, size=None, name=None):
         """Slice the physical K/V (and optional MXFP8/INT8 scale) views used by GBSA."""
-        del transfer
         layout, num_blocks, kernel_block_size, planes = cls._resolve_page_grid(
             spec, page, layout=layout, config=config, size=size, name=name, cls=cls
         )
@@ -2045,8 +2044,7 @@ class AscendQSAIndexerBackend(KVCacheViewMixin, QSAIndexerBackend):
         return [GBSA_PAGE_SIZE]
 
     @classmethod
-    def get_kv_cache_view(cls, spec, page, *, layout=None, config=None, size=None, transfer=False, name=None):
-        del transfer
+    def get_kv_cache_view(cls, spec, page, *, layout=None, config=None, size=None, name=None):
         _, num_blocks, kernel_block_size, planes = cls._resolve_page_grid(
             spec, page, layout=layout, config=config, size=size, name=name, cls=cls
         )
