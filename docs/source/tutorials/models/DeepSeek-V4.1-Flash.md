@@ -142,8 +142,9 @@ separate images.
 
     !!! note
 
-        On systems with **28 Cube cores per NPU** (`cube_core_num`), use the
-        openEuler preview image instead of the standard A5 image above:
+        For systems with **28 Cube cores per NPU** (`cube_core_num`), set `IMAGE`
+        to the openEuler preview image for your host architecture before running
+        `docker pull`:
 
         - **ARM64**: `swr.cn-north-12.myhuaweicloud.com/atlas_inference/vllm-ascend:dsv4.1-650e-p2-w4a4-aot-a5-openeuler-arm64`
         - **x86_64**: `swr.cn-north-12.myhuaweicloud.com/atlas_inference/vllm-ascend:dsv4.1-650e-p2-w4a4-aot-a5-openeuler-amd64`
@@ -261,9 +262,8 @@ number of Cube cores per NPU (`cube_core_num`).
 
 !!! note
 
-    On systems with **28 Cube cores per NPU**, use the openEuler preview image
-    listed in [Section 4.1](#41-docker-image-installation) instead of the
-    standard `v0.35.0rc1-a5` image.
+    For systems with **28 Cube cores per NPU**, select the
+    [openEuler preview image](#41-docker-image-installation) for your host architecture.
 
 On systems with **36 Cube cores per NPU**, open a shell in the running `v0.35.0rc1-a5`
 container on each of the Prefill and Decode nodes. Run the following command
@@ -427,7 +427,7 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
 <style>
 .md-typeset details.dsv41-setup {
   background: none;
-  border: none;
+  border: 1px solid #808080;
   box-shadow: none;
   color: inherit;
   font-size: inherit;
