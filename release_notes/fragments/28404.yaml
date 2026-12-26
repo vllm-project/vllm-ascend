@@ -1,0 +1,7 @@
+pr: 28404
+entries:
+  - category: bugfix
+    text: >-
+      Fixed an ERR01007 startup failure on Ascend 950 when using
+      CPU prefetch for W4A8 MXFP4 or W8A8 MXFP8 expert weights
+      in eager mode.
