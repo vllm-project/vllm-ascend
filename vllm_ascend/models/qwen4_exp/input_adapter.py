@@ -22,7 +22,7 @@ from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import qli_padded_query_
 
 from .c8_formats import QSAIndexerFormat, QSAKVCacheFormat, layer_kv_format
 from .gbsa import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE, resolve_qsa_kv_layout
-from .lightning_indexer import can_pair_mxfp4_indexer_pages, request_batched_decode_width
+from .lightning_indexer import can_pair_mxfp4_indexer_pages, prefill_candidates, request_batched_decode_width
 from .qsa_quantization import INDEXER_HEAD_DIM, INDEXER_METADATA_FIELDS, indexer_quant_mode
 
 _QLI_READ64_MANAGER_TOKENS = 1792
@@ -372,6 +372,7 @@ class Qwen4ExpPreparedInputAdapter:
         max_seqlen_k = int(block_table.shape[1] * states)
         num_heads_q = qli_padded_query_heads(int(layer.indexer.index_n_heads))
         block_topk = int(layer.indexer.token_topk // layer.indexer.compress_ratio)
+        block_topk = prefill_candidates(metadata, block_topk, num_heads_q, layer.indexer.compress_ratio)
         requests = int(metadata.seq_lens.shape[0])
         lengths = metadata.seq_lens[:requests]
         query_start_loc = metadata.query_start_loc[: requests + 1]

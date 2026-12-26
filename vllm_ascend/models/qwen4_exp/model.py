@@ -172,11 +172,28 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         with share_target_topk_buffers(self._share_qsa_topk_buffers):
             super().__init__(vllm_config=vllm_config, prefix=prefix)
         self._head_parallel_group = head_parallel_group
+        from vllm_ascend.ops.triton.qwen4_exp.shared_gate import install_shared_gate
+
+        from .prefill_projection import install_prefill_projection
+
+        transfer = getattr(vllm_config, "kv_transfer_config", None)
+        stabilize_prefill = (
+            transfer is not None
+            and transfer.is_kv_producer
+            and not transfer.is_kv_consumer
+            and not use_pcp
+            and parallel.tensor_parallel_size == 1
+            and get_ascend_device_type() == AscendDeviceType.A3
+        )
         model_layers = self.layers[self.start_layer : self.end_layer]
         # The host metadata builder can prepare the first block-table column
         # once per step.  Opt every Qwen4Exp GDN layer into that shared vector
         # instead of slicing/copying it again in every CausalConv1d call.
         for layer in model_layers:
+            install_shared_gate(getattr(getattr(layer, "mlp", None), "shared_expert_gate", None))
+            if stabilize_prefill:
+                install_prefill_projection(getattr(getattr(layer, "linear_attn", None), "out_proj", None))
+                install_prefill_projection(getattr(getattr(layer, "ple", None), "kv_proj", None), ple=True)
             if hasattr(layer, "linear_attn"):
                 layer.linear_attn.use_contiguous_conv_indices = True
                 layer.linear_attn.use_packed_gdn = True

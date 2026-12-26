@@ -254,3 +254,20 @@ def test_recovery_only_skips_cpu_lengths_for_audited_builders(runner, consumer):
     assert policy.can_skip_qwen_cpu_length_sync(runner)
     group.get_metadata_builder = lambda _: object.__new__(type("Unaudited", (builder,), {}))
     assert not policy.can_skip_qwen_cpu_length_sync(runner)
+
+
+@pytest.mark.parametrize("owner", ["target", "draft"])
+def test_compressed_qli_cpu_bound_does_not_require_exact_lengths(runner, owner):
+    from vllm_ascend.models.qwen4_exp.qsa import (
+        AscendQSACompressedKeyBackend,
+        AscendQSACompressedKeyMetadataBuilder,
+    )
+
+    backend = AscendQSACompressedKeyBackend
+    assert backend.get_builder_cls() is AscendQSACompressedKeyMetadataBuilder
+    group = NS(backend=backend, get_metadata_builder=lambda _: object.__new__(backend.get_builder_cls()))
+    consumer = runner if owner == "target" else runner.speculator
+    consumer.attn_groups = [*consumer.attn_groups, [group]]
+    assert policy.can_skip_qwen_cpu_length_sync(runner)
+    group.get_metadata_builder = lambda _: object.__new__(type("Unknown", (backend.get_builder_cls(),), {}))
+    assert not policy.can_skip_qwen_cpu_length_sync(runner)

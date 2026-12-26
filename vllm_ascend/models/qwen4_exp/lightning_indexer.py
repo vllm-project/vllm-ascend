@@ -130,6 +130,28 @@ class QSAIndexerMetadataProtocol(Protocol):
     seq_lens: torch.Tensor
 
 
+def _long_prefill(metadata) -> bool:
+    bound = getattr(metadata, "qsa_qli_seq_bound", None)
+    if bound is None:
+        bound = getattr(metadata, "max_seq_len", 0)
+    return (getattr(metadata, "num_prefills", 0) or 0) > 0 and (bound or 0) > 16384
+
+
+def prefill_candidates(metadata, topk: int, heads: int, ratio: int) -> int:
+    """Use the same score boundary on both sides of a prefill chunk split."""
+    if (
+        topk == 512
+        and ratio == 4
+        and heads == 4
+        and _long_prefill(metadata)
+        and getattr(metadata, "pcp_context", None) is None
+    ):
+        from vllm_ascend.ops.triton.qwen4_exp.qli_boundary import BOUNDARY_MARGIN
+
+        return topk + BOUNDARY_MARGIN
+    return topk
+
+
 def request_batched_decode_width(metadata: QSAIndexerMetadataProtocol, rows: int) -> int:
     """Return max_seqlen_q for A2/A3 request-batched INT8 QLI (mask_mode=3), or 0 for per-row TND."""
     profile = get_current_hardware_profile()
@@ -172,7 +194,17 @@ def _select_paged_tokens_int8_per_row(
     token_to_req = attn_metadata.token_to_req[:rows]
     key, key_scales = qsa_int8_c8_indexer_cache_views(compressed_key_cache)
     query_codes, query_scales, weights = prepare_qli_query(query)
+    from vllm_ascend.ops.triton.qwen4_exp.qli_boundary import BOUNDARY_MARGIN, rerank_boundary
+
     block_topk = token_topk // compress_ratio
+    refine = (
+        _long_prefill(attn_metadata)
+        and block_topk == 512
+        and compress_ratio == 4
+        and query_codes.shape[1:] == (4, 128)
+        and getattr(attn_metadata, "pcp_context", None) is None
+    )
+    candidates = block_topk + BOUNDARY_MARGIN if refine else block_topk
     max_seqlen_k = request_table.shape[1] * key.shape[1]
     ops = torch.ops.cann_ops_transformer
     cache_key = (
@@ -181,7 +213,7 @@ def _select_paged_tokens_int8_per_row(
         _tensor_storage_signature(positions),
         _tensor_storage_signature(lengths),
         int(query_codes.shape[1]),
-        block_topk,
+        candidates,
         max_seqlen_k,
     )
     context = get_forward_context() if is_forward_context_available() else None
@@ -210,7 +242,7 @@ def _select_paged_tokens_int8_per_row(
             query_codes.shape[1],
             1,
             _HEAD_DIM,
-            block_topk,
+            candidates,
             batch_size=page_table.shape[0],
             quant_mode=2,
             max_seqlen_q=1,
@@ -225,7 +257,7 @@ def _select_paged_tokens_int8_per_row(
         weights,
         query_scales,
         key_scales,
-        block_topk,
+        candidates,
         quant_mode=2,
         max_seqlen_q=1,
         block_table=page_table,
@@ -233,8 +265,12 @@ def _select_paged_tokens_int8_per_row(
         return_value=0,
         **common,
     )
+    if refine:
+        rerank_boundary(
+            groups, query_codes, query_scales, weights, key, key_scales, page_table, common["seqused_k"], positions
+        )
     pack_qsa_group_indices_npu(
-        groups.squeeze(1),
+        groups.squeeze(1)[:, :block_topk],
         positions,
         lengths,
         token_to_req,
@@ -436,6 +472,9 @@ def qsa_select_paged_tokens_lightning_v2(
         decode_width=decode_width,
     )
     block_topk = token_topk // compress_ratio
+    candidates = (
+        prefill_candidates(attn_metadata, block_topk, q_in.shape[1], compress_ratio) if int8_quantized else block_topk
+    )
     ops = torch.ops.cann_ops_transformer
     metadata_op = ops.quant_lightning_indexer_metadata if quant_mode else ops.lightning_indexer_metadata
     indexer_op = ops.quant_lightning_indexer if quant_mode else ops.lightning_indexer
@@ -447,21 +486,36 @@ def qsa_select_paged_tokens_lightning_v2(
         else int(getattr(attn_metadata, "qsa_num_live_tokens", attn_metadata.num_actual_tokens))
     )
     if metadata is None or rows != prepared_rows:
-        metadata = metadata_op(q_in.shape[1], 1, _HEAD_DIM, block_topk, batch_size=requests, **meta_kwargs, **common)
+        metadata = metadata_op(q_in.shape[1], 1, _HEAD_DIM, candidates, batch_size=requests, **meta_kwargs, **common)
     groups, _ = indexer_op(
         q_in,
         k_in,
         weights,
         *quant_args,
-        block_topk,
+        candidates,
         **quant_kwargs,
         block_table=block_table[:requests],
         metadata=metadata,
         return_value=0,
         **common,
     )
+    if candidates != block_topk:
+        from vllm_ascend.ops.triton.qwen4_exp.qli_boundary import rerank_boundary
+
+        rerank_boundary(
+            groups,
+            q_in,
+            quant_args[0],
+            weights,
+            k_in,
+            quant_args[1],
+            block_table[:requests],
+            common["seqused_k"],
+            attn_metadata.logical_positions[:rows].contiguous(),
+            attn_metadata.token_to_req[:rows].contiguous(),
+        )
     pack_args = (
-        groups.squeeze(1),
+        groups.squeeze(1)[:, :block_topk] if candidates != block_topk else groups.squeeze(1),
         attn_metadata.logical_positions[:rows],
         lengths,
         attn_metadata.token_to_req[:rows],
