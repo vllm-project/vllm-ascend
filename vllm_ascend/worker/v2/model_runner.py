@@ -303,7 +303,7 @@ class NPUModelRunner(GPUModelRunner):
 
         self.speculator: Any
         if self.speculator is not None:
-            if tree_shape is not None or not can_reuse_speculator(self.vllm_config):
+            if not can_reuse_speculator(self.vllm_config):
                 del self.speculator
                 self.speculator = init_speculator(self.vllm_config, self.device, self.req_states)
             # Share the update stream between the target and draft graph managers.

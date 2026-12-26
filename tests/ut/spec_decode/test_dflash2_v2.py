@@ -41,7 +41,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.tree_attention.common_tree import ensure_tree_capture_sizes
 from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
 from vllm_ascend.utils import vllm_version_is
-from vllm_ascend.worker.v2.spec_decode import init_speculator, pcp_utils
+from vllm_ascend.worker.v2.spec_decode import can_reuse_speculator, init_speculator, pcp_utils
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import (
     AscendDFlashSpeculator,
 )
@@ -525,6 +525,7 @@ def test_registered_dflash2_model_resolves_dflash2_speculator_config_and_routes(
 
     cfg.watermark_config = None
     _validate_speculative_watermarking(cfg)
+    assert not can_reuse_speculator(cfg)
     with (
         patch("vllm_ascend.worker.v2.spec_decode.dflash2.speculator.AscendDFlash2Speculator") as d2,
         patch("vllm_ascend.worker.v2.spec_decode.dflash.speculator.AscendDFlashSpeculator") as d1,
@@ -544,6 +545,7 @@ def test_dflash2_tree_speculator_routing():
             ),
         ),
     )
+    assert not can_reuse_speculator(config)
     with patch("vllm_ascend.worker.v2.spec_decode.tree.speculator.AscendDFlash2TreeSpeculator") as factory:
         assert init_speculator(config, torch.device("cpu")) is factory.return_value
 
