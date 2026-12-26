@@ -32,7 +32,7 @@ class TestHixlTool(unittest.TestCase):
         detector.start()
         self.addCleanup(detector.stop)
         self.output = Path(tmp.name) / "tables"
-        config = Path(__file__).parents[2] / "SIT/cases/models/configs/DeepSeek/DeepSeek_V4_Flash_A5.yaml"
+        config = Path(__file__).parents[2] / "SIT/cases/models/configs/DeepSeek/DeepSeek_V4_Flash_A5_PD.yaml"
         (case,) = yaml.safe_load(config.read_text())["test_cases"]
         self.commands = case["pd_server_cmds"]
         self.env = {**case["envs"], "PATH": tmp.name}
