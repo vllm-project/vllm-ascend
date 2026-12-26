@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import torch
 import vllm.envs as envs_vllm
 
 from vllm_ascend.attention.context_parallel.generic_dcp import (
@@ -45,6 +46,43 @@ def _validate_kv_load_failure_policy(vllm_config: VllmConfig) -> None:
     if getattr(kv_transfer_config, "kv_load_failure_policy", "fail") == "recompute":
         if getattr(vllm_config.model_config, "is_hybrid", False):
             raise AssertionError("Hybrid models do not support recompute mode kv load failure policy now.")
+
+
+def _validate_hybrid_kv_connector(vllm_config: VllmConfig) -> None:
+    """Fail fast when a custom KV connector is combined with hybrid HMA."""
+    kv_transfer_config = vllm_config.kv_transfer_config
+    model_config = vllm_config.model_config
+    if kv_transfer_config is None or model_config is None:
+        return
+    if not getattr(model_config, "is_hybrid", False):
+        return
+    connector = getattr(kv_transfer_config, "kv_connector", None)
+    if connector in (None, "", "None"):
+        return
+    if getattr(vllm_config.scheduler_config, "disable_hybrid_kv_cache_manager", False):
+        return
+    raise ValueError(
+        f"Hybrid models cannot combine custom KV connector '{connector}' with the hybrid KV cache manager (HMA). "
+        "Keep HMA by not injecting a custom KV connector for hybrid models, or set "
+        "scheduler_config.disable_hybrid_kv_cache_manager=True if the model's KV cache spec is uniform."
+    )
+
+
+def _validate_gdn_bf16_dtype(vllm_config: VllmConfig) -> None:
+    """GDN kernels (fla_npu) only support bfloat16; fail at config time."""
+    model_config = vllm_config.model_config
+    if model_config is None or not getattr(model_config, "is_hybrid", False):
+        return
+    hf_config = getattr(model_config, "hf_config", None)
+    model_type = str(getattr(hf_config, "model_type", "") or "").lower()
+    if "qwen3_5" not in model_type and "qwen3_next" not in model_type:
+        return
+    dtype = getattr(model_config, "dtype", None)
+    if dtype is not None and dtype != torch.bfloat16:
+        raise ValueError(
+            f"GDN kernels (fla_npu) on Ascend only support bfloat16, but model dtype is {dtype}. "
+            "Initialize the model with dtype=bfloat16."
+        )
 
 
 def _validate_mooncake_connector_v1_role(vllm_config: VllmConfig) -> None:
@@ -281,6 +319,8 @@ def validate_features(vllm_config: VllmConfig, ascend_config: AscendConfig) -> N
     _validate_eplb_config(vllm_config)
     _validate_direct_reload_config(vllm_config, ascend_config)
     _validate_kv_load_failure_policy(vllm_config)
+    _validate_hybrid_kv_connector(vllm_config)
+    _validate_gdn_bf16_dtype(vllm_config)
     _validate_mooncake_connector_v1_role(vllm_config)
     _validate_sparse_kv_offload_config(vllm_config, ascend_config)
     _validate_finegrained_tp_config(vllm_config, ascend_config)
