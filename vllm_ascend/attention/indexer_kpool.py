@@ -57,7 +57,7 @@ from vllm_ascend.core.kv_cache_interface import (
 )
 from vllm_ascend.device.hardware_profile import AttentionBackendFamily, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
-from vllm_ascend.hisparse.utils import is_hisparse_enabled
+from vllm_ascend.hisparse.utils import CANN_KPOOL_MAX_POOLED_ROWS, is_hisparse_enabled
 from vllm_ascend.utils import is_pd_decode_recompute_scheduler_enabled
 
 # Below this many query rows per rank, keep every rank scoring the whole
@@ -391,9 +391,11 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
                 f"ratio: kernel={self.kernel_block_size}, ratio={self.compress_ratio}."
             )
         self.kernel_row_block_size = self.kernel_block_size // self.compress_ratio
-        if use_hisparse and (not 0 < self.kernel_row_block_size <= 2048 or self.kernel_row_block_size % 16):
+        if use_hisparse and (
+            self.kernel_row_block_size > CANN_KPOOL_MAX_POOLED_ROWS or self.kernel_row_block_size % 16
+        ):
             raise ValueError(
-                "HiSparse KPool needs 16-2048 pooled rows per page in multiples of 16, "
+                f"HiSparse KPool needs 16-{CANN_KPOOL_MAX_POOLED_ROWS} pooled rows per page in multiples of 16, "
                 f"got {self.kernel_row_block_size}."
             )
         # MTP tables count expanded kernel pages.

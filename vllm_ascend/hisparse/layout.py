@@ -33,7 +33,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.hisparse.c8 import restore_c8_indexer_pages
 from vllm_ascend.hisparse.dspark import select_hisparse_groups_for_dspark
-from vllm_ascend.hisparse.utils import is_pooled_hisparse_indexer
+from vllm_ascend.hisparse.utils import CANN_KPOOL_MAX_POOLED_ROWS, is_pooled_hisparse_indexer
 from vllm_ascend.utils import vllm_version_is
 
 if vllm_version_is("0.35.0"):
@@ -45,6 +45,14 @@ else:
 HISPARSE_PAGE_TYPES = (HiSparsePageSpec,)
 
 _HISPARSE_PAGE_SUFFIXES = (HISPARSE_DEVICE_SUFFIX, HISPARSE_HOT_SUFFIX)
+
+
+def _split_recurrent_bucket(names: Sequence[str], page_bytes: int, target_bytes: int) -> Iterator[list[str]]:
+    max_layers = max(1, target_bytes // page_bytes)
+    num_groups = cdiv(len(names), max_layers)
+    # Balance layer counts across groups to keep the largest group small.
+    for idx in range(num_groups):
+        yield list(names[idx::num_groups])
 
 
 class HiSparseLayout:
@@ -204,12 +212,11 @@ class HybridSFAHiSparseLayout(HiSparseLayout):
         assert sparse_groups is not None
 
         def make_recurrent_groups(block_stride: int):
-            grouped_names: list[list[str]] = []
-            for (page_bytes, _), names in recurrent_buckets.items():
-                max_layers_per_group = max(1, block_stride // page_bytes)
-                num_groups = cdiv(len(names), max_layers_per_group)
-                # Balance layer counts across groups to keep the largest group small.
-                grouped_names.extend(names[index::num_groups] for index in range(num_groups))
+            grouped_names = [
+                chunk
+                for (page_bytes, _), names in recurrent_buckets.items()
+                for chunk in _split_recurrent_bucket(names, page_bytes, block_stride)
+            ]
             return [KVCacheGroup.from_layers({name: layers[name] for name in names}) for names in grouped_names]
 
         if vllm_config.cache_config.kv_cache_layout is None:
@@ -255,9 +262,6 @@ class HybridSFAHiSparseLayout(HiSparseLayout):
                 scoring_builder, vllm_config, groups
             ),
         )
-
-
-_CANN_KPOOL_MAX_POOLED_ROWS = 2048
 
 
 class PooledSFAHiSparseLayout(HiSparseLayout):
@@ -311,11 +315,8 @@ class PooledSFAHiSparseLayout(HiSparseLayout):
         for bucket in kv_cache_planning._bucket_layers(mamba_layers):
             names = list(bucket)
             layer_bytes = next(iter(bucket.values())).spec.page_size_bytes
-            max_layers = max(1, target_bytes // layer_bytes)
-            num_groups = cdiv(len(names), max_layers)
-            for idx in range(num_groups):
-                chunk = {name: bucket[name] for name in names[idx::num_groups]}
-                regular_groups.append(KVCacheGroup.from_layers(chunk))
+            for chunk in _split_recurrent_bucket(names, layer_bytes, target_bytes):
+                regular_groups.append(KVCacheGroup.from_layers({name: bucket[name] for name in chunk}))
 
         block_bytes = max(target_bytes, max((g.page_size_bytes for g in regular_groups), default=0))
         groups = _fill_hisparse_groups(
@@ -327,14 +328,12 @@ class PooledSFAHiSparseLayout(HiSparseLayout):
         )
 
         # Bound pooled Indexer pages to CANN PoolKeyIndexer's 2048-row ceiling.
-        indexer_groups = [g for g in groups if g.role is KVCacheGroupRole.HISPARSE_INDEXER]
-        if len(indexer_groups) != 1:
-            raise ValueError(f"Pooled HiSparse expects one indexer group, got {len(indexer_groups)}.")
+        (indexer_group,) = [g for g in groups if g.role is KVCacheGroupRole.HISPARSE_INDEXER]
         sample_base = next(iter(indexer_specs.values()))
         max_tokens = (
-            _CANN_KPOOL_MAX_POOLED_ROWS * sample_base.tokens_per_state // sample_base.block_size
+            CANN_KPOOL_MAX_POOLED_ROWS * sample_base.tokens_per_state // sample_base.block_size
         ) * sample_base.block_size
-        indexer_block_size = min(indexer_groups[0].block_size, max_tokens)
+        indexer_block_size = min(indexer_group.block_size, max_tokens)
 
         result: list[KVCacheGroup] = []
         for group in groups:

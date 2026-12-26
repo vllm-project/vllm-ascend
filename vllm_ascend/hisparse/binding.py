@@ -213,8 +213,7 @@ def _get_indexer_view_specs(kv_cache_config: KVCacheConfig) -> dict[str, KVCache
         name: spec
         for group in kv_cache_config.kv_cache_groups
         for name, spec in group.kv_cache_specs.items()
-        if isinstance(spec, (AscendSFAIndexerCacheSpec, AscendIndexerKPoolTailSpec))
-        or is_pooled_hisparse_indexer(spec)
+        if isinstance(spec, (AscendSFAIndexerCacheSpec, AscendIndexerKPoolTailSpec)) or is_pooled_hisparse_indexer(spec)
     }
 
 

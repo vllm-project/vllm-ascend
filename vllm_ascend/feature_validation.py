@@ -255,8 +255,8 @@ def _validate_hisparse_config(vllm_config: VllmConfig, ascend_config: AscendConf
         (DeviceAdaptorFamily.STANDARD, "int8"): "int8",
     }
     family = get_current_hardware_profile().device_adaptor_family
-    cache_dtype = getattr(getattr(vllm_config, "cache_config", None), "cache_dtype", None)
-    indexer_dtype = getattr(getattr(vllm_config, "attention_config", None), "indexer_kv_dtype", None)
+    cache_dtype = vllm_config.cache_config.cache_dtype
+    indexer_dtype = vllm_config.attention_config.indexer_kv_dtype
     expected_dtype = expected_indexer_dtype.get((family, cache_dtype))
     if (
         expected_dtype is None

@@ -7,6 +7,8 @@ from vllm.v1.kv_cache_interface import KVCacheSpec, SparseCacheRole
 
 from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolSpec, get_kv_cache_compression_ratio
 
+CANN_KPOOL_MAX_POOLED_ROWS = 2048
+
 
 def is_hisparse_enabled(vllm_config: VllmConfig | None) -> bool:
     """Whether Core HiSparse is configured on ``vllm_config``."""

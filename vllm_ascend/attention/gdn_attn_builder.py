@@ -1405,9 +1405,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
 
     _finalizer_cls = partial
 
-    def _finalize_updated_metadata(
-        self, metadata: GDNAttentionMetadata, *args, **kwargs
-    ) -> GDNAttentionMetadata:
+    def _finalize_updated_metadata(self, metadata: GDNAttentionMetadata, *args, **kwargs) -> GDNAttentionMetadata:
         if self._requires_post_update_finalize(metadata):
             return self._finalize_metadata(metadata, *args, **kwargs)
         return metadata
