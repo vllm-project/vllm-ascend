@@ -20,13 +20,24 @@ import sys
 import tempfile
 import types
 import unittest
+from contextlib import contextmanager
 from unittest.mock import patch
+
+import regex as re
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     memcache_backend as memcache_module,
 )
+
+
+@contextmanager
+def _without_env(*keys):
+    with patch.dict(os.environ):
+        for key in keys:
+            os.environ.pop(key, None)
+        yield
 
 
 class _TempConfigMixin:
@@ -68,12 +79,12 @@ class TestMemcacheConfigHelpers(_TempConfigMixin, unittest.TestCase):
         self.assertEqual(settings[self.PROTOCOL_KEY], "host_tcp")
 
     def test_read_local_settings_requires_env_var(self):
-        with patch.dict(os.environ, {}, clear=True):
+        with _without_env("MMC_LOCAL_CONFIG_PATH"):
             with self.assertRaisesRegex(ValueError, "MMC_LOCAL_CONFIG_PATH"):
                 memcache_module.read_memcache_local_settings(self.PROTOCOL_KEY)
 
     def test_meta_prefetch_configuration(self):
-        with patch.dict(os.environ, {}, clear=True):
+        with _without_env("MMC_META_CONFIG_PATH"):
             self.assertFalse(memcache_module.memcache_meta_prefetch_configured())
         with patch.dict(os.environ, {"MMC_META_CONFIG_PATH": "/nonexistent/meta.conf"}):
             self.assertFalse(memcache_module.memcache_meta_prefetch_configured())
@@ -99,25 +110,36 @@ class TestMemcacheConfigHelpers(_TempConfigMixin, unittest.TestCase):
 
     def test_validate_standalone_worker_config_rejects_nonzero_or_missing_fields(self):
         cases = [
-            ("missing dram", self.HBM_KEY, "Missing required field", f"{self.HBM_KEY}=0"),
-            ("nonzero dram", "Set " + self.DRAM_KEY + "=0GB", "0GB", f"{self.DRAM_KEY}=1GB"),
-            ("nonzero hbm", "Set " + self.HBM_KEY + "=0GB", "0GB", f"{self.DRAM_KEY}=0\n{self.HBM_KEY}=1GB"),
+            (
+                "missing dram",
+                f"Missing required field {self.DRAM_KEY}",
+                f"{self.HBM_KEY}=0",
+            ),
+            (
+                "nonzero dram",
+                f"Set {self.DRAM_KEY}=0GB",
+                f"{self.DRAM_KEY}=1GB",
+            ),
+            (
+                "nonzero hbm",
+                f"Set {self.HBM_KEY}=0GB",
+                f"{self.DRAM_KEY}=0\n{self.HBM_KEY}=1GB",
+            ),
             (
                 "storage enabled",
-                "storage.enabled",
-                "false",
+                f"Set {self.STORAGE_KEY}=false",
                 f"{self.DRAM_KEY}=0\n{self.STORAGE_KEY}=true",
             ),
         ]
-        for name, message, regex, content in cases:
+        for name, expected_message, content in cases:
             with self.subTest(case=name):
                 path = self.write_config(content)
                 with patch.dict(os.environ, {"MMC_LOCAL_CONFIG_PATH": path}):
-                    with self.assertRaisesRegex(ValueError, regex):
+                    with self.assertRaisesRegex(ValueError, re.escape(expected_message)):
                         memcache_module.validate_standalone_memcache_worker_config()
 
     def test_validate_standalone_worker_config_wraps_config_read_errors(self):
-        with patch.dict(os.environ, {}, clear=True):
+        with _without_env("MMC_LOCAL_CONFIG_PATH"):
             with self.assertRaisesRegex(ValueError, "standalone MemCache"):
                 memcache_module.validate_standalone_memcache_worker_config()
 
@@ -138,8 +160,9 @@ class TestMemcacheConfigHelpers(_TempConfigMixin, unittest.TestCase):
 
     def test_validate_device_ub_qos(self):
         for value in (None, "", "  "):
-            env = {} if value is None else {"MF_DEVICE_UB_QOS": value}
-            with self.subTest(value=value), patch.dict(os.environ, env, clear=True):
+            with self.subTest(value=value), _without_env("MF_DEVICE_UB_QOS"):
+                if value is not None:
+                    os.environ["MF_DEVICE_UB_QOS"] = value
                 memcache_module._validate_device_ub_qos()
         for value in ("abc", "-1", "8"):
             with self.subTest(value=value), patch.dict(os.environ, {"MF_DEVICE_UB_QOS": value}):
