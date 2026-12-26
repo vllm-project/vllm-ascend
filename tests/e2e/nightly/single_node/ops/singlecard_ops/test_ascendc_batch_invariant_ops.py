@@ -11,6 +11,15 @@ from vllm_ascend import batch_invariant as bi
 from vllm_ascend.ops.triton.batch_invariant.softmax import softmax_batch_invariant
 
 
+def _require_ascendc_ops():
+    assert bi.HAS_ASCENDC_BATCH_INVARIANT, "The nightly image must provide batch_invariant_ops"
+
+
+def _assert_exact(actual: torch.Tensor, expected: torch.Tensor):
+    """Use zero tolerance for comparisons between runs of the same kernel."""
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 class _ReduceSumProbe(TorchDispatchMode):
     """Observe the registered op below the Python wrapper without replacing its kernel."""
 
@@ -25,62 +34,74 @@ class _ReduceSumProbe(TorchDispatchMode):
         return func(*args, **(kwargs or {}))
 
 
-def _check_ascendc_reductions(_rank):
-    assert bi.HAS_ASCENDC_BATCH_INVARIANT, "The nightly image must provide batch_invariant_ops"
-    bi.enable_batch_invariant_mode()
-    generator = torch.Generator().manual_seed(42)
-    for dtype in (torch.float16, torch.bfloat16, torch.float32):
-        for width in (4095, 4096, 4097):
-            # Positive inputs avoid cancellation when comparing different reduction orders.
-            values = torch.rand((32, width), generator=generator).to(dtype)
-            x = values.npu()
-            expected = bi.torch_sum(values.float(), dim=-1).to(dtype)
-            with _ReduceSumProbe() as probe:
-                batched = torch.sum(x, dim=-1)
-            assert probe.calls, f"torch.sum bypassed AscendC ReduceSum for {dtype}, {width=}"
-            batched = batched.cpu()
-            torch.testing.assert_close(batched, expected)
+def _check_reduction_case(dtype, width, generator):
+    def run(op, *args, **kwargs):
+        with _ReduceSumProbe() as probe:
+            result = op(*args, **kwargs)
+        assert probe.calls, f"{op.__name__} bypassed AscendC ReduceSum for {dtype}, {width=}, {kwargs}"
+        return result.cpu()
 
-            with _ReduceSumProbe() as probe:
-                kept = x.sum(dim=1, keepdim=True)
-            assert probe.calls, f"Tensor.sum bypassed AscendC ReduceSum for {dtype}, {width=}"
-            torch.testing.assert_close(kept.cpu(), expected.unsqueeze(1))
+    # Positive inputs avoid cancellation when comparing different reduction orders.
+    values = torch.rand((32, width), generator=generator).to(dtype)
+    x = values.npu()
+    expected = bi.torch_sum(values.float(), dim=-1).to(dtype)
 
-            with _ReduceSumProbe() as probe:
-                result = softmax_batch_invariant(x, dim=-1)
-            assert probe.calls, f"Softmax bypassed AscendC ReduceSum for {dtype}, {width=}"
-            torch.testing.assert_close(result.cpu(), torch.softmax(values.float(), dim=-1).to(dtype))
+    batched = run(torch.sum, x, dim=-1)
+    torch.testing.assert_close(batched, expected)
+    kept = run(x.sum, dim=1, keepdim=True)
+    torch.testing.assert_close(kept, expected.unsqueeze(1))
+    softmax = run(softmax_batch_invariant, x, dim=-1)
+    torch.testing.assert_close(softmax, torch.softmax(values.float(), dim=-1).to(dtype))
 
-            # Move the same rows between singleton, batched and permuted inputs.
-            for row in (0, 15, 31):
-                single = torch.sum(x[row : row + 1], dim=-1)
-                torch.testing.assert_close(single.cpu(), batched[row : row + 1], rtol=0, atol=0)
-            perm = torch.randperm(len(values), generator=generator)
-            reordered = torch.sum(values[perm].npu(), dim=-1)
-            torch.testing.assert_close(reordered.cpu(), batched[perm], rtol=0, atol=0)
+    for row in (0, 15, 31):
+        single = run(torch.sum, x[row : row + 1], dim=-1)
+        _assert_exact(single, batched[row : row + 1])
+    perm = torch.randperm(len(values), generator=generator)
+    _assert_exact(run(torch.sum, values[perm].npu(), dim=-1), batched[perm])
 
+
+def _check_reduction_fallback(generator):
     x = torch.rand((32, 128), generator=generator, dtype=torch.float16).npu()
     for kwargs in ({"dim": 0}, {"dim": -1, "dtype": torch.float32}):
         with _ReduceSumProbe() as probe:
             actual = torch.sum(x, **kwargs)
         assert not probe.calls, f"Expected native reduction for {kwargs}"
-        torch.testing.assert_close(actual.cpu(), bi.torch_sum(x, **kwargs).cpu(), rtol=0, atol=0)
+        _assert_exact(actual.cpu(), bi.torch_sum(x, **kwargs).cpu())
 
 
-def test_ascendc_batch_invariant_reductions():
-    # Registration changes process-wide torch functions and NPU dispatch tables.
-    torch.multiprocessing.spawn(_check_ascendc_reductions, nprocs=1)
+def _check_reductions(_rank):
+    _require_ascendc_ops()
+    bi.enable_batch_invariant_mode()
+    generator = torch.Generator().manual_seed(42)
+    for dtype in (torch.float16, torch.bfloat16, torch.float32):
+        for width in (4095, 4096, 4097):
+            _check_reduction_case(dtype, width, generator)
+    _check_reduction_fallback(generator)
 
 
-def _run_matmul(op, probe, rhs, lhs):
-    probe.reset_mock()
-    result = op(lhs.npu(), rhs).cpu()
-    probe.assert_called_once()
-    return result
+def _check_matmul_case(op, probe, shape, dtype, generator):
+    x = torch.randn(shape, generator=generator).to(dtype)
+    weight = torch.randn((shape[-1], 128), generator=generator).to(dtype)
+    expected = (x.float() @ weight.float()).to(dtype)
+    rhs = weight.npu()
+
+    def run(lhs):
+        probe.reset_mock()
+        result = op(lhs.npu(), rhs).cpu()
+        probe.assert_called_once()
+        return result
+
+    batched = run(x)
+    torch.testing.assert_close(
+        batched, expected, rtol=0.01, atol=0.001, msg=lambda msg: f"{op.__name__} {shape=} {dtype}: {msg}"
+    )
+    _assert_exact(run(x[:1]), batched[:1])
+    perm = torch.randperm(len(x), generator=generator)
+    _assert_exact(run(x[perm]), batched[perm])
 
 
-def _check_ascendc_matmuls(_rank):
-    assert bi.HAS_ASCENDC_BATCH_INVARIANT, "The nightly image must provide batch_invariant_ops"
+def _check_matmuls(_rank):
+    _require_ascendc_ops()
     ops = torch.ops.batch_invariant_ops
     # ATen captures these callables during registration. Forward every call to the real kernel.
     with (
@@ -91,67 +112,76 @@ def _check_ascendc_matmuls(_rank):
 
     generator = torch.Generator().manual_seed(42)
     for dtype in (torch.float16, torch.bfloat16):
-        for op, probe, shape in ((torch.mm, mm, (32, 256)), (torch.matmul, matmul, (8, 16, 256))):
-            x = torch.randn(shape, generator=generator).to(dtype)
-            weight = torch.randn((256, 128), generator=generator).to(dtype)
-            expected = (x.float() @ weight.float()).to(dtype)
-            rhs = weight.npu()
-
-            batched = _run_matmul(op, probe, rhs, x)
-            torch.testing.assert_close(batched, expected, rtol=0.01, atol=0.001)
-            torch.testing.assert_close(_run_matmul(op, probe, rhs, x[:1]), batched[:1], rtol=0, atol=0)
-            perm = torch.randperm(len(x), generator=generator)
-            torch.testing.assert_close(_run_matmul(op, probe, rhs, x[perm]), batched[perm], rtol=0, atol=0)
+        _check_matmul_case(torch.mm, mm, (32, 256), dtype, generator)
+        _check_matmul_case(torch.matmul, matmul, (8, 16, 256), dtype, generator)
 
 
-def test_ascendc_batch_invariant_matmuls():
-    torch.multiprocessing.spawn(_check_ascendc_matmuls, nprocs=1)
+def _fia_kwargs(inputs):
+    query, key, _ = inputs
+    batch, heads, query_len, head_dim = query.shape
+    return {
+        "input_layout": "BNSD",
+        "num_heads": heads,
+        "num_key_value_heads": key.shape[1],
+        "scale": head_dim**-0.5,
+        "actual_seq_lengths": [query_len] * batch,
+        "actual_seq_lengths_kv": [key.shape[2]] * batch,
+        "pre_tokens": 65535,
+        "next_tokens": 65535,
+    }
 
 
-def _check_ascendc_fia(_rank):
-    assert bi.HAS_ASCENDC_BATCH_INVARIANT, "The nightly image must provide batch_invariant_ops"
+def _run_fia_with_workspace(inputs, kwargs, result, lse):
+    # Exercise the same workspace query and out overload as full_graph_fia.
+    get_workspace = torch_npu._npu_fused_infer_attention_score_get_max_workspace
+    assert get_workspace is bi.batch_invariant_ops._npu_fused_infer_attention_score_batch_invariant_get_max_workspace
+    workspace = get_workspace(*inputs, **kwargs)
+    assert workspace is not None
+    out = torch.full_like(result, float("nan"))
+    torch_npu.npu_fused_infer_attention_score.out(
+        *inputs, **kwargs, workspace=workspace, out=[out, torch.empty_like(lse)]
+    )
+    return out.cpu()
+
+
+def _check_fia(_rank):
+    _require_ascendc_ops()
     bi.enable_batch_invariant_mode()
     fia = torch_npu.npu_fused_infer_attention_score
-    get_workspace = torch_npu._npu_fused_infer_attention_score_get_max_workspace
     assert fia is torch.ops.batch_invariant_ops.npu_fused_infer_attention_score_batch_invariant
-    assert get_workspace is bi.batch_invariant_ops._npu_fused_infer_attention_score_batch_invariant_get_max_workspace
 
     generator = torch.Generator().manual_seed(42)
-
-    def attention_args(query_len, batch):
-        return dict(
-            input_layout="BNSD",
-            num_heads=8,
-            num_key_value_heads=8,
-            scale=128**-0.5,
-            actual_seq_lengths=[query_len] * batch,
-            actual_seq_lengths_kv=[512] * batch,
-            pre_tokens=65535,
-            next_tokens=65535,
-        )
-
     for query_len in (1, 64):
         q, k, v = [torch.randn((2, 8, length, 128), generator=generator).half() for length in (query_len, 512, 512)]
         expected = torch.nn.functional.scaled_dot_product_attention(q.float(), k.float(), v.float())
-        kwargs = attention_args(query_len, 2)
         inputs = (q.npu(), k.npu(), v.npu())
+        kwargs = _fia_kwargs(inputs)
         result, lse = fia(*inputs, **kwargs)
         batched = result.cpu()
-        torch.testing.assert_close(batched.float(), expected, rtol=0.01, atol=0.001)
+        torch.testing.assert_close(
+            batched.float(),
+            expected,
+            rtol=0.01,
+            atol=0.001,
+            msg=lambda msg, length=query_len: f"FIA query_len={length}: {msg}",
+        )
+        _assert_exact(_run_fia_with_workspace(inputs, kwargs, result, lse), batched)
 
-        # Use the queried buffer for the same out overload used by full_graph_fia.
-        workspace = get_workspace(*inputs, **kwargs)
-        assert workspace is not None
-        out = torch.full_like(result, float("nan"))
-        fia.out(*inputs, **kwargs, workspace=workspace, out=[out, torch.empty_like(lse)])
-        torch.testing.assert_close(out.cpu(), batched, rtol=0, atol=0)
-
-        single, _ = fia(*(x[:1] for x in inputs), **attention_args(query_len, 1))
+        single_inputs = tuple(x[:1] for x in inputs)
+        single, _ = fia(*single_inputs, **_fia_kwargs(single_inputs))
         reordered, _ = fia(q.flip(0).npu(), k.flip(0).npu(), v.flip(0).npu(), **kwargs)
-        torch.testing.assert_close(single.cpu(), batched[:1], rtol=0, atol=0)
-        torch.testing.assert_close(reordered.cpu(), batched.flip(0), rtol=0, atol=0)
+        _assert_exact(single.cpu(), batched[:1])
+        _assert_exact(reordered.cpu(), batched.flip(0))
+
+
+# Registration changes process-wide torch functions and NPU dispatch tables.
+def test_ascendc_batch_invariant_reductions():
+    torch.multiprocessing.spawn(_check_reductions, nprocs=1)
+
+
+def test_ascendc_batch_invariant_matmuls():
+    torch.multiprocessing.spawn(_check_matmuls, nprocs=1)
 
 
 def test_ascendc_batch_invariant_fia():
-    # Keep process-wide torch_npu overrides out of unrelated tests.
-    torch.multiprocessing.spawn(_check_ascendc_fia, nprocs=1)
+    torch.multiprocessing.spawn(_check_fia, nprocs=1)
