@@ -136,6 +136,70 @@ def _reference_gdn_recurrent(q, k, v, g, beta, state, slots, lengths, accepted):
     return output
 
 
+@pytest.mark.parametrize(
+    "states", [4, (4, torch.float16), (4, torch.bfloat16)], indirect=True, ids=["fp32", "fp16", "bf16"]
+)
+@pytest.mark.parametrize("mode", ["decode", "split", "spec"])
+def test_fp16_recurrent_updates_packed_states(states, mode):
+    """Check accepted slots, padding and mixed decode/prefill boundaries against FP32."""
+    _, _, ssm, _, reference_state = states
+    before = ssm.clone()
+    device = ssm.device
+    lengths = [1, 3] if mode == "spec" else [1, 1]
+    accepted = [4, 2] if mode == "spec" else [1, 1]
+    tokens = sum(lengths)
+    slots = torch.tensor([[8, 3, 1, 2, 0], [5, 4, 7, 6, 0], [0, 0, 0, 0, 0]], dtype=torch.int32, device=device)
+    q = torch.nn.functional.normalize(torch.randn((1, tokens, 4, 128), device=device), dim=-1).half()
+    k = torch.nn.functional.normalize(torch.randn((1, tokens, 4, 128), device=device), dim=-1).half()
+    v = torch.randn((1, tokens, 12, 128), dtype=torch.float16, device=device)
+    g = -torch.rand((1, tokens, 12), device=device)
+    beta = torch.rand((1, tokens, 12), dtype=torch.float16, device=device)
+    wrong = None
+    if mode == "spec" and ssm.dtype == torch.float32:
+        wrong = _reference_gdn_recurrent(q, k, v, g, beta, before.clone(), slots, lengths, [1, 2])
+    expected = _reference_gdn_recurrent(q, k, v, g, beta, reference_state, slots, lengths, accepted)
+    if mode == "spec":
+        output, final = fused_recurrent_gated_delta_rule(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            initial_state=ssm,
+            cu_seqlens=torch.tensor([0, 1, 4, 4], dtype=torch.int32, device=device),
+            ssm_state_indices=slots[:, :4],
+            num_accepted_tokens=torch.tensor([4, 2, 1], dtype=torch.int32, device=device),
+        )
+        assert final.data_ptr() == ssm.data_ptr()
+        if wrong is not None:
+            assert not torch.allclose(expected.float(), wrong.float(), atol=1e-3, rtol=1e-2)
+    else:
+        split = mode == "split"
+        if split:
+            slots[2, 0] = 9
+            v = v.transpose(1, 2).contiguous().transpose(1, 2)
+            cu_seqlens = torch.tensor([0, 1, 2], dtype=torch.int32, device=device)
+        else:
+            cu_seqlens = torch.tensor([0, 1, 2, 2], dtype=torch.int32, device=device)
+        output, _ = fused_recurrent_gated_delta_rule(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            initial_state=ssm,
+            cu_seqlens=cu_seqlens,
+            ssm_state_indices=slots[:, 0],
+        )
+    torch.testing.assert_close(output, expected, rtol=1e-2, atol=1e-3)
+    updated = torch.cat([slots[row, :length] for row, length in enumerate(lengths)]).long()
+    untouched = torch.ones(ssm.shape[0], dtype=torch.bool, device=device)
+    untouched[updated] = False
+    rtol = 1e-2 if ssm.dtype == torch.bfloat16 else 1e-3
+    torch.testing.assert_close(ssm[updated], reference_state[updated], rtol=rtol, atol=1e-3)
+    assert torch.equal(ssm[untouched], before[untouched])
+
+
 @pytest.mark.parametrize("states", [4, (4, torch.bfloat16)], indirect=True)
 def test_native_recurrent_2d_slots_with_short_last_query(states):
     """Uniform capture replays short queries with full prior-state rows."""
