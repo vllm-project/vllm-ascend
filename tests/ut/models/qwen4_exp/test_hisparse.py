@@ -319,6 +319,9 @@ def test_mixed_batch_swaps_decode_and_stages_long_prefill(monkeypatch):
     _, _, _, compact, staged_table, requests, positions, lengths, _ = attend.call_args.args
     assert staged_table.shape == (1, pages)
     first_page = staged_table[0, 0]
+    # The staged plan carries the local offset so the global prefill request
+    # (index 1) is remapped to local request 0 after the decode row is sliced.
+    assert plan.first_request == 1
     assert requests.tolist() == [0, 0]
     assert plan.gpu_row_ids.view(-1, 128)[first_page].tolist() == list(range(256, 384))
     torch.testing.assert_close(compact, selection[1:])
