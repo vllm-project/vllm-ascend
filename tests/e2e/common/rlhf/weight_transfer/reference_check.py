@@ -438,6 +438,17 @@ class WeightUpdateTestWorkerExtension:
             manager.run_fullgraph, manager.capture = run, capture
         self._graph_methods.clear()
 
+    def snapshot_mxfp4_projection(self):
+        """Check that the graph still reads the original batched expert allocations."""
+        for name, layer in self.get_model().named_modules():
+            if "w13_weight" in getattr(layer, "_mxfp4_original_shapes", {}):
+                return {
+                    "name": name,
+                    "weights": [getattr(p, "_mxfp4_nz", p).data_ptr() for p in (layer.w13_weight, layer.w2_weight)],
+                    "scales": [layer.w13_weight_scale.data_ptr(), layer.w2_weight_scale.data_ptr()],
+                }
+        raise AssertionError("No batched MXFP4 experts found")
+
     def snapshot_mxfp8_projection(self):
         """Watch one live MXFP8 linear without copying or hashing the model."""
         for name, layer in self.get_model().named_modules():

@@ -21,6 +21,10 @@ class TestAscendW4A8MXFP4LinearMethod(TestBase):
         mx_profile.start().return_value.supports_weight_format.return_value = True
         self.addCleanup(mx_profile.stop)
         self.scheme = AscendW4A8MXFPDynamicLinearMethod()
+        self.nz_config = SimpleNamespace(weight_nz_mode=1)
+        config = patch("vllm_ascend.utils.get_ascend_config", return_value=self.nz_config)
+        config.start()
+        self.addCleanup(config.stop)
 
     def test_get_weight_various_input_sizes(self):
         for input_size in [64, 128, 256, 512]:
@@ -36,10 +40,10 @@ class TestAscendW4A8MXFP4LinearMethod(TestBase):
             self.assertEqual(result["weight_scale"].shape, (128, 256 // gs))
             self.assertEqual(result["weight_scale"].dtype, torch.uint8)
 
-    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.torch_npu")
-    def test_process_weights_after_loading_transposes(self, mock_npu):
+    @patch("torch_npu.npu_format_cast")
+    def test_process_weights_after_loading_transposes(self, mock_cast):
         # npu_format_cast returns the input tensor (mocked as identity)
-        mock_npu.npu_format_cast.side_effect = lambda x, *a, **kw: x
+        mock_cast.side_effect = lambda x, *a, **kw: x
         layer = nn.Module()
         layer.weight = nn.Parameter(torch.randint(0, 255, (128, 128), dtype=torch.uint8), requires_grad=False)
         layer.weight_scale = nn.Parameter(torch.randint(0, 255, (128, 8), dtype=torch.uint8), requires_grad=False)
@@ -54,22 +58,34 @@ class TestAscendW4A8MXFP4LinearMethod(TestBase):
         layer.weight_scale = nn.Parameter(torch.randint(0, 255, (128, 8), dtype=torch.uint8), requires_grad=False)
         return layer
 
-    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.torch_npu")
-    def test_process_records_original_shapes_and_marks_transformed(self, mock_npu):
-        mock_npu.npu_format_cast.side_effect = lambda x, *a, **kw: x
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.is_internal_npu_format", return_value=True)
+    @patch("torch_npu.npu_format_cast", side_effect=lambda tensor, *args, **kwargs: tensor)
+    def test_restore_casts_internal_weight_back_to_nd(self, mock_cast, mock_internal):
+        layer = self._make_linear_layer()
+        self.scheme.process_weights_after_loading(layer)
+        mock_cast.assert_called_once()
+        mock_cast.reset_mock()
+        self.scheme.restore_weights_for_rl_loading(layer)
+        mock_internal.assert_called_once()
+        mock_cast.assert_called_once()
+        self.assertEqual(mock_cast.call_args.args[1], 2)
+
+    @patch("torch_npu.npu_format_cast")
+    def test_process_records_original_shapes_and_marks_transformed(self, mock_cast):
+        mock_cast.side_effect = lambda x, *a, **kw: x
         layer = self._make_linear_layer()
         self.scheme.process_weights_after_loading(layer)
         self.assertTrue(hasattr(layer, "_mxfp4_original_shapes"))
         self.assertEqual(layer._mxfp4_original_shapes["weight"], (128, 128))
         self.assertEqual(layer._mxfp4_original_shapes["weight_scale"], (128, 8))
-        self.assertTrue(layer._mxfp4_transformed)
+        self.assertTrue(layer._already_called_process_weights_after_loading)
 
-    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.torch_npu")
-    def test_process_is_idempotent(self, mock_npu):
+    @patch("torch_npu.npu_format_cast")
+    def test_process_is_idempotent(self, mock_cast):
         # The transform is not idempotent (a second transpose/reshape corrupts
         # it), so a repeated call must be a no-op. veRL calls process again
         # after load_weights(), which is exactly this path.
-        mock_npu.npu_format_cast.side_effect = lambda x, *a, **kw: x
+        mock_cast.side_effect = lambda x, *a, **kw: x
         layer = self._make_linear_layer()
         self.scheme.process_weights_after_loading(layer)
         weight_shape = layer.weight.shape
@@ -80,18 +96,19 @@ class TestAscendW4A8MXFP4LinearMethod(TestBase):
         self.assertEqual(layer.weight_scale.shape, scale_shape)
         self.assertEqual(layer._mxfp4_original_shapes, recorded)
 
-    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.torch_npu")
-    def test_restore_after_process_returns_original_shape(self, mock_npu):
-        mock_npu.npu_format_cast.side_effect = lambda x, *a, **kw: x
+    @patch("torch_npu.npu_format_cast")
+    def test_restore_after_process_returns_original_shape(self, mock_cast):
+        self.nz_config.weight_nz_mode = 0
         layer = self._make_linear_layer()
         original_weight_shape = layer.weight.shape
         original_scale_shape = layer.weight_scale.shape
         self.scheme.process_weights_after_loading(layer)
         self.scheme.restore_weights_for_rl_loading(layer)
+        mock_cast.assert_not_called()
         self.assertEqual(layer.weight.shape, original_weight_shape)
         self.assertEqual(layer.weight_scale.shape, original_scale_shape)
         self.assertEqual(layer.weight.dtype, torch.uint8)
-        self.assertFalse(layer._mxfp4_transformed)
+        self.assertFalse(layer._already_called_process_weights_after_loading)
 
     def test_restore_without_process_is_noop(self):
         layer = self._make_linear_layer()
@@ -100,13 +117,13 @@ class TestAscendW4A8MXFP4LinearMethod(TestBase):
         self.scheme.restore_weights_for_rl_loading(layer)
         self.assertEqual(layer.weight.shape, original_weight_shape)
         self.assertEqual(layer.weight_scale.shape, original_scale_shape)
-        self.assertFalse(hasattr(layer, "_mxfp4_transformed"))
+        self.assertFalse(hasattr(layer, "_already_called_process_weights_after_loading"))
 
-    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.torch_npu")
-    def test_refit_cycle_restore_then_process_round_trips(self, mock_npu):
+    @patch("torch_npu.npu_format_cast")
+    def test_refit_cycle_restore_then_process_round_trips(self, mock_cast):
         # restore -> load_weights -> process must land back in the inference
         # layout, and the recorded shapes must survive the cycle.
-        mock_npu.npu_format_cast.side_effect = lambda x, *a, **kw: x
+        mock_cast.side_effect = lambda x, *a, **kw: x
         layer = self._make_linear_layer()
         self.scheme.process_weights_after_loading(layer)
         inference_weight_shape = layer.weight.shape
@@ -115,7 +132,23 @@ class TestAscendW4A8MXFP4LinearMethod(TestBase):
         self.scheme.process_weights_after_loading(layer)
         self.assertEqual(layer.weight.shape, inference_weight_shape)
         self.assertEqual(layer.weight_scale.shape, inference_scale_shape)
-        self.assertTrue(layer._mxfp4_transformed)
+        self.assertTrue(layer._already_called_process_weights_after_loading)
+
+    @patch("torch_npu.npu_format_cast", side_effect=lambda tensor, *args, **kwargs: tensor)
+    def test_reload_reprocesses_new_checkpoint_after_guard_reset(self, mock_cast):
+        layer = self._make_linear_layer()
+        self.scheme.process_weights_after_loading(layer)
+        self.scheme.process_weights_after_loading(layer)
+        self.assertEqual(mock_cast.call_count, 1)
+
+        # vLLM restores checkpoint parameters and removes its guard on reload.
+        fresh = self._make_linear_layer()
+        layer.weight, layer.weight_scale = fresh.weight, fresh.weight_scale
+        del layer._already_called_process_weights_after_loading
+        self.scheme.process_weights_after_loading(layer)
+        self.assertEqual(mock_cast.call_count, 2)
+        self.assertEqual(layer.weight_scale.shape, (4, 128, 2))
+        self.assertTrue(layer._already_called_process_weights_after_loading)
 
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.torch_npu")
     def test_apply_with_prequantized_input(self, mock_npu):
@@ -216,9 +249,12 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
             self.assertEqual(result["w2_weight_scale"].dtype, torch.uint8)
 
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.torch_npu")
-    def test_unfused_gmm1_uses_mxfp4_antiquant_scale(self, mock_npu):
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.get_current_vllm_config")
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.use_cann_megamoe", return_value=False)
+    def test_unfused_gmm1_uses_mxfp4_antiquant_scale(self, mock_use_cann_megamoe, mock_vllm, mock_npu):
         tokens = 4
         layer = self._make_moe_layer()
+        self.scheme.process_weights_after_loading(layer)
         inputs = SimpleNamespace(
             hidden_states=torch.empty(tokens, self.hidden_size, dtype=torch.float8_e4m3fn),
             dynamic_scale=torch.empty(tokens, 2, 2, dtype=torch.uint8),
@@ -244,7 +280,7 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.get_current_vllm_config")
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.use_cann_megamoe", return_value=False)
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.torch_npu")
-    def test_process_weights_transposes_weights(self, mock_npu, mock_use_cann_megamoe, mock_vllm):
+    def test_batched_nz_weights_stay_contiguous_for_reload(self, mock_npu, mock_use_cann_megamoe, mock_vllm):
         # npu_format_cast returns the input tensor (mocked as identity)
         mock_npu.npu_format_cast.side_effect = lambda x, *a, **kw: x
         layer = nn.Module()
@@ -255,8 +291,21 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
         )
         layer.w2_weight_scale = nn.Parameter(torch.randint(0, 255, (8, 128, 8), dtype=torch.uint8), requires_grad=False)
         self.scheme.process_weights_after_loading(layer)
-        self.assertEqual(layer.w13_weight.shape, (8, 64, 256))
+        self.assertEqual(layer.w13_weight.shape, (8, 256, 64))
         self.assertEqual(layer.w2_weight.shape, (8, 128, 128))
+        w1, _, w2, _ = self.scheme._get_mlp_weights(layer)
+        mc2 = self.scheme.get_fused_mc2_weights(layer)
+        eplb = self.scheme.get_eplb_weight_views(layer)
+        for registered, gmm, fused, expert in (
+            (layer.w13_weight, w1[0], mc2.w1, eplb[0]),
+            (layer.w2_weight, w2[0], mc2.w2, eplb[1]),
+        ):
+            self.assertTrue(registered.is_contiguous())
+            self.assertIs(expert, registered)
+            for view in (gmm, fused):
+                self.assertEqual(view.data_ptr(), registered.data_ptr())
+                self.assertEqual(view.stride(), registered.transpose(1, 2).stride())
+                torch.testing.assert_close(view, registered.transpose(1, 2))
         self.assertEqual(layer.w13_weight_scale.shape, (8, 2, 256, 2))
         self.assertEqual(layer.w2_weight_scale.shape, (8, 4, 128, 2))
 
@@ -289,6 +338,37 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
         self.scheme.restore_weights_for_rl_loading(layer)
         self.assertEqual(layer.w2_weight_scale.shape, (8, 128, 9))
         torch.testing.assert_close(layer.w2_weight_scale.data, original_scale)
+
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.get_current_vllm_config")
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.use_cann_megamoe", return_value=False)
+    def test_direct_reload_reuses_nz_and_gmm_views(self, mock_use_cann_megamoe, mock_vllm):
+        # Use a reversible transform so a skipped cast or a stale view is observable.
+        self.mock_nz_npu.npu_format_cast.side_effect = lambda x, *a, **kw: x.flip(-1)
+        layer = self._make_moe_layer()
+        params = (layer.w13_weight, layer.w2_weight)
+        for param in params:
+            param._ckpt = object()
+        self.scheme.process_weights_after_loading(layer)
+        w1, _, w2, _ = self.scheme._get_mlp_weights(layer)
+        views = (w1[0], w2[0])
+        for seed in (11, 12, 11):
+            expected = []
+            for param, view in zip(params, views):
+                self.assertEqual(param.data_ptr(), view.data_ptr())
+                self.assertEqual(param.data_ptr(), param._mxfp4_nz.data_ptr())
+                self.assertTrue(param._mxfp4_nz.is_contiguous())
+                payload = torch.arange(param.numel()).to(torch.uint8).reshape_as(param) + seed
+                for dst, src in zip(param.unbind(), payload.unbind()):
+                    dst.copy_(src)
+                expected.append(payload.flip(-1).transpose(1, 2))
+            for scale in (layer.w13_weight_scale, layer.w2_weight_scale):
+                scale.data = scale.data.transpose(1, 2).flatten(2)
+            del layer._already_called_process_weights_after_loading
+            self.scheme.process_weights_after_loading(layer)
+            mc2 = self.scheme.get_fused_mc2_weights(layer)
+            for original, current, target in zip(views, (mc2.w1, mc2.w2), expected):
+                self.assertIs(current, original)
+                torch.testing.assert_close(current, target)
 
     @staticmethod
     def _make_moe_layer():
@@ -538,7 +618,7 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
         self.assertEqual(layer._mxfp4_original_shapes["w13_weight_scale"], (8, 256, 4))
         self.assertEqual(layer._mxfp4_original_shapes["w2_weight"], (8, 128, 128))
         self.assertEqual(layer._mxfp4_original_shapes["w2_weight_scale"], (8, 128, 8))
-        self.assertTrue(layer._mxfp4_transformed)
+        self.assertTrue(layer._already_called_process_weights_after_loading)
 
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.get_current_vllm_config")
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.use_cann_megamoe", return_value=False)
@@ -570,21 +650,21 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
         original_scale_shapes = tuple(layer.w13_weight_scale.shape), tuple(layer.w2_weight_scale.shape)
         self.scheme.process_weights_after_loading(layer)
         # Sanity: process really did change the layout.
-        self.assertNotEqual(tuple(layer.w13_weight.shape), original_weight_shapes[0])
+        self.assertNotEqual(tuple(layer.w13_weight_scale.shape), original_scale_shapes[0])
         self.scheme.restore_weights_for_rl_loading(layer)
         self.assertEqual(tuple(layer.w13_weight.shape), original_weight_shapes[0])
         self.assertEqual(tuple(layer.w2_weight.shape), original_weight_shapes[1])
         self.assertEqual(tuple(layer.w13_weight_scale.shape), original_scale_shapes[0])
         self.assertEqual(tuple(layer.w2_weight_scale.shape), original_scale_shapes[1])
         self.assertEqual(layer.w13_weight.dtype, torch.uint8)
-        self.assertFalse(layer._mxfp4_transformed)
+        self.assertFalse(layer._already_called_process_weights_after_loading)
 
     def test_restore_without_process_is_noop(self):
         layer = self._make_moe_layer()
         original_shape = tuple(layer.w13_weight.shape)
         self.scheme.restore_weights_for_rl_loading(layer)
         self.assertEqual(tuple(layer.w13_weight.shape), original_shape)
-        self.assertFalse(hasattr(layer, "_mxfp4_transformed"))
+        self.assertFalse(hasattr(layer, "_already_called_process_weights_after_loading"))
 
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.get_current_vllm_config")
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.use_cann_megamoe", return_value=False)
@@ -603,7 +683,7 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
         self.scheme.process_weights_after_loading(layer)
         for k, shape in inference_shapes.items():
             self.assertEqual(tuple(getattr(layer, k).shape), shape)
-        self.assertTrue(layer._mxfp4_transformed)
+        self.assertTrue(layer._already_called_process_weights_after_loading)
 
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.torch_npu")
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4._EXTRA_CTX")

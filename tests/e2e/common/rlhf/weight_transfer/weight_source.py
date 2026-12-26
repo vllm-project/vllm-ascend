@@ -15,7 +15,7 @@ Synthetic model sources share the seeding scheme and tensor sampler:
     docstring and ``_dsv41_fetch_header``.
 
 ``MXFPWeightSource``
-    Exports selected random projections as ModelSlim W8A8-MXFP8 weights and
+    Exports selected random projections as ModelSlim MXFP4 or MXFP8 weights and
     E8M0 scales for the HCCL and IPC senders and the startup checkpoint.
 
 ``Step5WeightSource``
@@ -490,6 +490,13 @@ class Qwen38WeightSource(FixedRandomWeightSource):
 MX_GROUP_SIZE = 32
 
 
+def _mxfp4_dynamic_quant(tensor: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pack two E2M1 weights per byte along the input dimension, with an E8M0 scale per group."""
+    import torch_npu
+
+    return torch_npu.npu_dynamic_mx_quant(tensor, axis=-1, dst_type=torch_npu.float4_e2m1fn_x2)
+
+
 def _mxfp8_dynamic_quant(tensor: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize along the input dimension to FP8, one E8M0 scale per group."""
     import torch_npu
@@ -513,6 +520,13 @@ class MXQuantScheme:
     quantize: Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]]
     """Quantize one BF16 projection into ``(packed weight, E8M0 scales)``."""
 
+
+MXFP4_SCHEME = MXQuantScheme(
+    quant_type="W4A8_MXFP",
+    weight_dtype=torch.uint8,
+    weight_pack_factor=2,
+    quantize=_mxfp4_dynamic_quant,
+)
 
 MXFP8_SCHEME = MXQuantScheme(
     quant_type="W8A8_MXFP8",

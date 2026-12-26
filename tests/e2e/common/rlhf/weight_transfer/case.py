@@ -231,6 +231,12 @@ QWEN38_CASE = WeightUpdateModelCase(
 )
 
 
+def _mxfp4_weight_source(case: WeightUpdateModelCase, device: torch.device) -> WeightSource:
+    from tests.e2e.common.rlhf.weight_transfer.weight_source import MXFP4_SCHEME, MXFPWeightSource
+
+    return MXFPWeightSource(case, device, scheme=MXFP4_SCHEME)
+
+
 def _mxfp8_weight_source(case: WeightUpdateModelCase, device: torch.device) -> WeightSource:
     from tests.e2e.common.rlhf.weight_transfer.weight_source import MXFPWeightSource
 
@@ -262,6 +268,12 @@ QWEN35_W8A8_MXFP_CASE = replace(
     ),
 )
 
+
+QWEN35_W4A8_MXFP_CASE = replace(
+    QWEN35_W8A8_MXFP_CASE,
+    id="qwen35-quant-mxfp4",
+    weight_source_factory=_mxfp4_weight_source,
+)
 
 QWEN_QUANT_CASES = (QWEN35_W8A8_MXFP_CASE,)
 
@@ -767,13 +779,15 @@ def pytest_qwen_reload_cases(backend: str) -> list[Any]:
     return cases
 
 
-def pytest_qwen_mxfp_reload_cases(backend: str) -> list[Any]:
+def pytest_qwen_mxfp_reload_cases(
+    backend: str, *, model_cases: tuple[WeightUpdateModelCase, ...] = QWEN_QUANT_CASES
+) -> list[Any]:
     """Exercise direct reload for Qwen MXFP with the shared transfer marks."""
     import pytest
 
     return [
         pytest.param(*parameter.values, "direct", marks=parameter.marks, id=f"{parameter.id}-direct")
-        for parameter in pytest_model_cases(backend, model_cases=QWEN_QUANT_CASES)
+        for parameter in pytest_model_cases(backend, model_cases=model_cases)
     ]
 
 
