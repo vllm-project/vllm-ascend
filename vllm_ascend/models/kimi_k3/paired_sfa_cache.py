@@ -109,12 +109,6 @@ def paired_sfa_cache_groups(
         raise ValueError("Shared DSpark ownership requires uncompressed full-history token slots.")
     if not can_share_block_table(shared):
         raise ValueError("Target and DSpark must share full-attention semantics and logical block size.")
-    max_len = config.model_config.max_model_len
-    widths = {
-        KVCacheGroup.from_layers({name: lc}).max_num_blocks_per_req(config, max_len) for name, lc in shared.items()
-    }
-    if len(widths) != 1:
-        raise ValueError("Target and DSpark must have identical block-table coverage, including DCP sharding.")
     # Keep target first and preserve recurrent group IDs so one request owns
     # a single full-history block sequence instead of two.
     groups[0] = KVCacheGroup.from_layers(shared)

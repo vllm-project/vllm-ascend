@@ -7,7 +7,6 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-from vllm.v1 import kv_cache_interface as kvi
 from vllm.v1.core.kv_cache_utils import is_mamba_group
 from vllm.v1.core.single_type_kv_cache_manager import (
     DFlashSlidingWindowManager,
@@ -539,31 +538,3 @@ def test_window_and_full_history_drafts_follow_their_own_ownership(dcp_sharded):
     else:
         assert full_group.layer_names == [full_name]
         assert groups[0] == target_groups[0]
-
-
-@pytest.mark.parametrize("draft_kind", ["window", "separate_full", "shared_full"])
-def test_only_shared_drafts_require_matching_block_table_coverage(monkeypatch, draft_kind):
-    config, target, window = _window_case()
-    target_groups = paired_sfa_cache_groups(config, target)
-    name = "model.layers.93.attn"
-    draft = (
-        window
-        if draft_kind == "window"
-        else _draft_mla(
-            block_size=12288,
-            dcp_sharded=target_groups[0].dcp_sharded != (draft_kind == "separate_full"),
-        )
-    )
-    configs = target | {name: draft}
-    monkeypatch.setattr(
-        kvi.KVCacheGroup,
-        "max_num_blocks_per_req",
-        lambda self, *args, **kwargs: 999 if any("indexer" in key for key in self.kv_cache_specs) else 12,
-    )
-    if draft_kind == "shared_full":
-        with pytest.raises(ValueError, match="identical block-table coverage"):
-            paired_sfa_cache_groups(config, configs)
-    else:
-        groups = paired_sfa_cache_groups(config, configs)
-        assert groups[:-1] == target_groups
-        assert groups[-1].layer_names == [name]
