@@ -49,6 +49,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
 )
 from vllm.v1.request import RequestStatus
+from zmq.constants import Flag
 
 from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
@@ -81,6 +82,7 @@ if TYPE_CHECKING:
 
 GET_META_MSG = b"get_meta_msg"
 DONE_RECVING_MSG = b"done_recving_msg"
+ABANDON_PREFILL_MSG = b"abandon_hybrid_prefill"
 
 
 # A busy peer can otherwise keep a global executor worker forever when the
@@ -251,14 +253,28 @@ class KVCacheTaskTracker:
         # be force-freed.
         self.delayed_free_requests: OrderedDict[str, float] = OrderedDict()
         self.reqs_to_process: set[str] = set()
+        self.abandoned: set[str] = set()
 
     def add_req_to_process(self, request_id: str):
-        self.reqs_to_process.add(request_id)
+        with self.done_task_lock:
+            self.reqs_to_process.add(request_id)
 
     def add_not_transfer_request(self, request_id: str):
         with self.done_task_lock:
+            self.abandoned.discard(request_id)
             self.finished_requests.add(request_id)
             self.reqs_to_process.discard(request_id)
+
+    def abandon_prefill(self, request_id: str) -> None:
+        """The proxy discarded the P response before dispatching to D."""
+        with self.done_task_lock:
+            if request_id in self.delayed_free_requests:
+                del self.delayed_free_requests[request_id]
+                self.reqs_to_process.discard(request_id)
+                self.finished_requests.add(request_id)
+            elif request_id in self.reqs_to_process:
+                # The API response can beat the next worker metadata update.
+                self.abandoned.add(request_id)
 
     def update_done_task_count(self, request_id: str):
         with self.done_task_lock:
@@ -291,7 +307,11 @@ class KVCacheTaskTracker:
     def add_delayed_request(self, request_id: str, delay_start_time: float):
         """Add a delayed free request."""
         with self.done_task_lock:
-            if request_id in self.reqs_to_process:
+            if request_id in self.abandoned:
+                self.abandoned.remove(request_id)
+                self.reqs_to_process.discard(request_id)
+                self.finished_requests.add(request_id)
+            elif request_id in self.reqs_to_process:
                 self.delayed_free_requests[request_id] = delay_start_time
 
     def _retrieve_expired_requests(self):
@@ -434,6 +454,9 @@ class KVCacheSendingThread(threading.Thread):
                 msg = decoder.decode(payload[0])
                 if msg[0] == GET_META_MSG:
                     sock.send_multipart((identity, b"", encoder.encode(self.metadata)))
+                elif msg[0] == ABANDON_PREFILL_MSG:
+                    self.task_tracker.abandon_prefill(msg[1])
+                    sock.send_multipart((identity, b"", b"ACK"), flags=Flag.DONTWAIT)
                 elif msg[0] == DONE_RECVING_MSG:
                     logger.debug("Got DONE_RECVING_MSG for request %s", msg[1])
                     with self.recovery_lock:
@@ -463,7 +486,7 @@ class KVCacheSendingThread(threading.Thread):
                 else:
                     logger.error(
                         "Connection listener received unexpected message type. "
-                        "Expected: GET_META_MSG or DONE_RECVING_MSG. "
+                        "Expected: GET_META_MSG, ABANDON_PREFILL_MSG or DONE_RECVING_MSG. "
                         "Actual: %s. "
                         "Full message: %s. "
                         "Check: Verify message protocol implementation.",
@@ -1669,6 +1692,7 @@ class MooncakeConnectorScheduler:
         num_prompt_blocks = math.ceil(request.num_prompt_tokens / self.block_size)
 
         return delay_free_blocks, dict(
+            can_abandon_hybrid_prefill=delay_free_blocks,
             do_remote_prefill=True,
             do_remote_decode=False,
             remote_block_ids=computed_block_ids,

@@ -139,11 +139,14 @@ from pathlib import Path
 from typing import Any, NamedTuple, cast
 
 import httpx
+import msgspec
 import regex as re
 import uvicorn
+import zmq.asyncio
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from uvicorn.supervisors import Multiprocess
+from zmq.constants import SocketOption, SocketType
 
 SSE_FRAME_SEPARATOR = re.compile(rb"\r?\n\r?\n")
 
@@ -383,15 +386,17 @@ def server_key(host: str, port: int) -> str:
     return f"{normalize_host(host)}:{int(port)}"
 
 
-def build_server_url(host: str, port: int) -> str:
-    url = f"http://{host}:{port}"
+def _format_host(host: str) -> str:
+    """Bracket IPv6 literals for both HTTP and ZMQ without loading vLLM in the proxy."""
     try:
-        ip = ipaddress.ip_address(host)
-        if isinstance(ip, ipaddress.IPv6Address):
-            url = f"http://[{host}]:{port}"
-    except Exception:
-        pass
-    return url
+        ipaddress.IPv6Address(host)
+    except ValueError:
+        return host
+    return f"[{host}]"
+
+
+def build_server_url(host: str, port: int) -> str:
+    return f"http://{_format_host(host)}:{port}"
 
 
 def build_base_url(host: str, port: int) -> str:
@@ -1068,6 +1073,44 @@ async def stream_service_response(
         await asyncio.sleep(base_delay * (2 ** (attempt - 1)))
 
 
+async def _abandon_hybrid_prefill(params: dict[str, Any]) -> None:
+    """Best effort only before decoder dispatch. Missing ACKs fall back to P's timeout."""
+    if not isinstance(params, dict) or not params.get("can_abandon_hybrid_prefill"):
+        return
+
+    request_id = params.get("remote_request_id")
+    port = params.get("remote_port")
+    if not isinstance(request_id, str) or not request_id or not isinstance(port, int):
+        return
+    peers = params.get("remote_multi_nodes_meta_mapping")
+    if not peers:
+        size = params.get("remote_ptp_size")
+        if not isinstance(size, int) or not params.get("remote_host"):
+            return
+        peers = {rank: {"host": params["remote_host"]} for rank in range(size)}
+    if not isinstance(peers, dict):
+        return
+
+    payload = msgspec.msgpack.encode((b"abandon_hybrid_prefill", request_id))
+
+    async def notify(rank: str | int, peer: dict[str, Any]) -> None:
+        host = _format_host(peer["host"])
+        with zmq.asyncio.Context.instance().socket(SocketType.REQ) as sock:
+            sock.setsockopt(SocketOption.LINGER, 0)
+            sock.setsockopt(SocketOption.SNDTIMEO, 1000)
+            sock.setsockopt(SocketOption.RCVTIMEO, 1000)
+            if host.startswith("["):
+                sock.setsockopt(SocketOption.IPV6, 1)
+            sock.connect(f"tcp://{host}:{port + int(rank)}")
+            await sock.send(payload)
+            await sock.recv()
+
+    results = await asyncio.gather(*(notify(rank, peer) for rank, peer in peers.items()), return_exceptions=True)
+    for rank, result in zip(peers, results):
+        if isinstance(result, BaseException):
+            logger.warning("Could not abandon prefill %s on rank %s: %s", request_id, rank, result)
+
+
 async def _abort_prefill_selection(
     runtime: WorkerRuntime,
     prefiller_key: str,
@@ -1148,6 +1191,9 @@ async def assign_instances(
         await _abort_prefill_selection(runtime, prefiller_key, prefiller_score, is_initial_request=is_initial_request)
         if decoder_key is not None:
             await runtime.schedule("release_decoder", decoder_key, decoder_score)
+        # No decoder has received these block IDs. Never signal after a POST
+        # attempt, even if the connection fails before the first response.
+        await _abandon_hybrid_prefill(kv_transfer_params)
         raise
 
     logger.debug("Using %s %s", prefiller_client.base_url, decoder_client.base_url)

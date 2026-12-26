@@ -57,6 +57,26 @@ class MockRequest:
         self.output_token_ids = [101]
 
 
+class TestAbandonedPrefill(unittest.TestCase):
+    def test_abandon_completes_once_across_worker_metadata_update(self):
+        for early in (True, False):
+            with self.subTest(early=early):
+                tracker = KVCacheTaskTracker()
+                tracker.add_req_to_process("cancelled")
+                tracker.add_req_to_process("live")
+                tracker.add_delayed_request("live", time.time())
+                if early:
+                    tracker.abandon_prefill("cancelled")
+                    self.assertEqual(tracker.get_and_clear_finished_requests(), set())
+                tracker.add_delayed_request("cancelled", time.time())
+                if not early:
+                    tracker.abandon_prefill("cancelled")
+                self.assertEqual(tracker.get_and_clear_finished_requests(), {"cancelled"})
+                tracker.abandon_prefill("cancelled")
+                self.assertEqual(tracker.get_and_clear_finished_requests(), set())
+                self.assertEqual(set(tracker.delayed_free_requests), {"live"})
+
+
 class TestHybridKVCacheRecvingThreadDispatch(unittest.TestCase):
     def _make_thread(self):
         thread = object.__new__(KVCacheRecvingThread)
