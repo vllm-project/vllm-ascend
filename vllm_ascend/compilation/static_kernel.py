@@ -73,6 +73,7 @@ def prepare_static_kernels(forward_fn: Callable[[CUDAGraphMode], None], config: 
     options = {
         "force_eager": True,
         "static_kernel_compile": True,
+        "static_kernel_eager_dump": True,
         "super_kernel_optimize": config.enable_super_kernel,
         "disable_static_kernel_compile_cache": envs.VLLM_DISABLE_COMPILE_CACHE,
     }
