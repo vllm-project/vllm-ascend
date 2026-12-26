@@ -20,11 +20,14 @@ from vllm_ascend.models import quarot_utils, qwen3_dflash2
 from vllm_ascend.ops import vocab_parallel_embedding as ascend_vocab
 from vllm_ascend.patch.worker import patch_deepseek_v2
 from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import AscendDFlash2Speculator
 
 
 def _make_target(monkeypatch, pp_size, pp_rank, method, *, existing=False, quant_config=None):
     group = SimpleNamespace(world_size=pp_size, is_first_rank=pp_rank == 0, is_last_rank=pp_rank == pp_size - 1)
-    monkeypatch.setattr(parallel_state, "get_pp_group", lambda: group)
+    single_stage = SimpleNamespace(world_size=1, is_first_rank=True, is_last_rank=True) if pp_size > 1 else None
+    monkeypatch.setattr(parallel_state, "_PP", group)
+    monkeypatch.setattr(parallel_state, "_PP_SINGLE_STAGE", single_stage)
     if vllm_version_is("0.35.0"):
         monkeypatch.setattr(eagle_utils, "in_single_pp_stage", lambda: group.world_size > 1)
     else:
@@ -127,7 +130,8 @@ def test_pp_target_embedding_uses_normal_weight_loader_before_dflash_sharing(
     monkeypatch.setattr(quarot_utils, "lmhead_tp_enable", lambda: False)
     monkeypatch.setattr(ascend_vocab, "get_tp_group", lambda: SimpleNamespace(rank_in_group=tp_rank, world_size=2))
     target, _ = _make_target(monkeypatch, 2, 1, "dflash")
-    assert isinstance(target.embed_tokens, vocab_parallel_embedding.VocabParallelEmbedding)
+    target_embed = target.embed_tokens
+    assert isinstance(target_embed, vocab_parallel_embedding.VocabParallelEmbedding)
     checkpoint_weight = torch.arange(130, dtype=torch.float32).reshape(65, 2)
     loaded = target.load_weights([("embed_tokens.weight", checkpoint_weight)])
     assert "embed_tokens.weight" in loaded
@@ -160,7 +164,8 @@ def test_pp_target_embedding_uses_normal_weight_loader_before_dflash_sharing(
         {"model.embed_tokens.weight": checkpoint_weight, "lm_head.weight": head_weight}, tmp_path / "model.safetensors"
     )
     config = SimpleNamespace(
-        model_config=SimpleNamespace(model=str(tmp_path), hf_text_config=SimpleNamespace(vocab_size=65, hidden_size=2))
+        model_config=SimpleNamespace(model=str(tmp_path), hf_text_config=SimpleNamespace(vocab_size=65, hidden_size=2)),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=2),
     )
     monkeypatch.setattr(qwen3_dflash2, "get_rotation_path", lambda _: "/rotation" if rotated else None)
     monkeypatch.setattr(quarot_utils, "get_rotation_path", lambda _: "/rotation" if rotated else None)
@@ -171,10 +176,33 @@ def test_pp_target_embedding_uses_normal_weight_loader_before_dflash_sharing(
         vocab_parallel_embedding.UnquantizedEmbeddingMethod, "process_weights_after_loading", process_weights
     )
     draft.post_process(config)
-    torch.testing.assert_close(target.embed_tokens.weight, expected)
+    target_model = SimpleNamespace(model=target, lm_head=target_head)
+    physical_pp = parallel_state.get_pp_group()
+    single_pp = parallel_state._PP_SINGLE_STAGE
+    assert physical_pp.world_size == 2 and single_pp is not None and not parallel_state.in_single_pp_stage()
+    spec = AscendDFlash2Speculator.__new__(AscendDFlash2Speculator)
+    spec.model = draft
+    spec.context_kv_only = False
+    spec._target_pp_group = physical_pp
+    with parallel_state.single_pp_stage():
+        assert parallel_state.in_single_pp_stage()
+        assert parallel_state.get_pp_group() is single_pp
+        if rotated:
+            spec.vllm_config = SimpleNamespace(
+                model_config=SimpleNamespace(hf_text_config=SimpleNamespace(tie_word_embeddings=True)),
+                parallel_config=config.parallel_config,
+            )
+            spec.free_unused_weights(target_model)
+            assert target.embed_tokens is target_embed
+        spec.vllm_config = config
+        spec.free_unused_weights(target_model)
+    assert not parallel_state.in_single_pp_stage()
+    assert parallel_state.get_pp_group() is physical_pp
+    torch.testing.assert_close(target_embed.weight, expected)
     torch.testing.assert_close(target_head.weight, expected_head)
     if rotated:
-        assert draft.model.embed_tokens is not target.embed_tokens
+        assert isinstance(target.embed_tokens, PPMissingLayer)
+        assert draft.model.embed_tokens is not target_embed
         assert draft.lm_head is not target_head
         assert draft.has_own_embed_tokens and draft.has_own_lm_head
         torch.testing.assert_close(draft.model.embed_tokens.weight, expected @ rotation.T)
@@ -182,7 +210,7 @@ def test_pp_target_embedding_uses_normal_weight_loader_before_dflash_sharing(
         torch.testing.assert_close(draft.model.fc.weight, (original_fc.reshape(2, 2, 2) @ rotation).reshape(2, 4))
         assert process_weights.call_count == 2
     else:
-        assert draft.model.embed_tokens is target.embed_tokens
+        assert draft.model.embed_tokens is target.embed_tokens is target_embed
         assert draft.lm_head is target_head
         torch.testing.assert_close(draft.model.fc.weight, original_fc)
         process_weights.assert_not_called()
