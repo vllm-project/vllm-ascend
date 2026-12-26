@@ -349,8 +349,7 @@ def build_attn_metadata(
         slot_mapping_rows if slot_mapping_rows is not None else slot_mappings
     )
     kv_cache_groups = kv_cache_config.kv_cache_groups
-    global_groups = () if vllm_version_is("0.35.0") else kv_cache_config.global_kv_cache_groups
-    tq_groups = global_groups or kv_cache_groups
+    tq_groups = kv_cache_config.global_kv_cache_groups or kv_cache_groups
     batch_tq_slots = uses_turboquant_groups(tq_groups)
     formatted_slot_mappings = None
     if batch_tq_slots:
@@ -375,14 +374,7 @@ def build_attn_metadata(
                 # Group geometry is fixed for this builder. Keep one device tensor
                 # so metadata preparation does not add an H2D copy on every step.
                 block_sizes = torch.tensor(
-                    [
-                        (
-                            group.distinct_specs[0]
-                            if vllm_version_is("0.35.0")
-                            else next(iter(group.kv_cache_specs.values()))
-                        ).num_states
-                        for group in tq_groups
-                    ],
+                    [next(iter(group.kv_cache_specs.values())).num_states for group in tq_groups],
                     dtype=slot_mappings.dtype,
                     device=slot_mappings.device,
                 ).unsqueeze(1)
@@ -443,7 +435,7 @@ def build_attn_metadata(
             pcp_cache_group_idx=i if pcp_context is not None else None,
             **common_attn_metadata_extra_kwargs,
         )
-        if not vllm_version_is("0.35.0"):
+        if not vllm_version_is("0.36.0"):
             common_attn_metadata.pcp_partitioned = pcp_partitioned
         if common_metadata_callback is not None:
             common_metadata_callback(i, common_attn_metadata)
@@ -1483,7 +1475,7 @@ def _resolve_cache_attention_groups(
     return attn_layers, shared_layers, attn_groups
 
 
-if not vllm_version_is("0.35.0"):
+if not vllm_version_is("0.36.0"):
     from vllm.v1.kv_cache_interface import KVCacheMemory, KVCacheViews
     from vllm.v1.worker.utils import layer_kernel_block_size
 
@@ -1518,13 +1510,13 @@ def unified_allocate_kv_cache(
     Backends interpret each layer's page through their runtime view interface;
     allocation and component construction do not use the legacy reshape path.
     """
-    if not vllm_version_is("0.35.0"):
+    if not vllm_version_is("0.36.0"):
         group_sizes = tuple(
             layer_kernel_block_size(i, kernel_block_sizes) or group.block_size
             for i, group in enumerate(kv_cache_config.kv_cache_groups)
         )
     if not kv_cache_config.kv_cache_tensors:
-        if vllm_version_is("0.35.0"):
+        if vllm_version_is("0.36.0"):
             return {}
         return KVCacheViews({}, KVCacheMemory((), (), (), {}), group_sizes)
     sizes = {descriptor.size for descriptor in kv_cache_config.kv_cache_tensors}
@@ -1550,7 +1542,7 @@ def unified_allocate_kv_cache(
         shared_layers,
         layout,
     )
-    if vllm_version_is("0.35.0"):
+    if vllm_version_is("0.36.0"):
         return caches
     # Ascend uses zero layer stride for singleton and rotating slots.
     # Core requires a positive stride. Give each alias a singleton descriptor
@@ -1667,7 +1659,7 @@ def allocate_kv_cache_main(
         shared_kv_cache_layers=shared_layers,
         kv_cache_config=kv_cache_config,
     )
-    if vllm_version_is("0.35.0"):
+    if vllm_version_is("0.36.0"):
         return caches
     group_sizes = tuple(
         layer_kernel_block_size(i, kernel_block_sizes) or group.block_size
