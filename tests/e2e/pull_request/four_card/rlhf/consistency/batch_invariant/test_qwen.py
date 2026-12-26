@@ -10,8 +10,7 @@ from tests.e2e.conftest import ModelName
 DEFAULT_MODEL = ModelName.QWEN3_30B_A3B
 
 # Shrink Qwen3-30B-A3B so it fits in CI: only the first 2 of the 48 hidden
-# layers are instantiated. Limit the KV cache budget as well: with only two
-# layers, a large block count leaves too little room for the attention workspace.
+# layers are instantiated, keeping memory and runtime small.
 SMALL_QWEN3_OVERRIDES = {
     "num_hidden_layers": 2,
 }
@@ -19,8 +18,7 @@ SMALL_QWEN3_OVERRIDES = {
 # Qwen3.5-35B-A3B is a hybrid MoE: 30 gated-delta-net layers plus 10
 # full-attention layers, 256 experts top-8. It adds the GDN kernels and the
 # linear/full interleave to what the Qwen3 case covers; the real checkpoint is
-# already cached on the four-card runners. Reserve enough memory for the
-# fixture to evict Qwen3 while leaving headroom for graph capture on A5.
+# already cached on the four-card runners.
 QWEN35_MODEL = "Qwen/Qwen3.5-35B-A3B"
 
 
