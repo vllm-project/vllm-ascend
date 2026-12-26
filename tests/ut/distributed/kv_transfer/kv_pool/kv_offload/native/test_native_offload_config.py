@@ -11,7 +11,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import build
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 
-from vllm_ascend.utils import refresh_block_size, vllm_version_is
+from vllm_ascend.utils import refresh_block_size
 
 UPSTREAM_BLOCK_SIZE = 16
 NPU_BLOCK_SIZE = 128
@@ -58,12 +58,11 @@ def test_offloading_chunk_matches_effective_npu_block_size() -> None:
             KVCacheGroup.from_layers({"model.layers.0.self_attn": FullAttentionManager.layer_config(spec)})
         ],
     )
-    if not vllm_version_is("0.35.0"):
-        from vllm.v1.kv_cache_interface import KVCacheStage
+    from vllm.v1.kv_cache_interface import KVCacheStage
 
-        kv_cache_config.pipeline_stages = (
-            KVCacheStage(bytes_per_block=spec.page_size_bytes, layers=frozenset({"model.layers.0.self_attn"})),
-        )
+    kv_cache_config.pipeline_stages = (
+        KVCacheStage(bytes_per_block=spec.page_size_bytes, layers=frozenset({"model.layers.0.self_attn"})),
+    )
     with pytest.raises(ValueError, match=rf"must be a multiple.*\({NPU_BLOCK_SIZE} tokens\)"):
         build_offloading_config(vllm_config, kv_cache_config)
 
