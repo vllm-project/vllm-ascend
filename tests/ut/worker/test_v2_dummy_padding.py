@@ -27,8 +27,9 @@ def buffers():
 @pytest.fixture
 def runner(buffers):
     runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.kv_block_zeroer = None
     runner._target_uses_flashmla = False
-    runner.vllm_config = SimpleNamespace(kv_transfer_config=None)
+    runner.vllm_config = SimpleNamespace(kv_transfer_config=None, speculative_config=None)
     runner.input_buffers = buffers
     runner.debugger = None
     runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.PIECEWISE)
@@ -111,6 +112,16 @@ def test_piecewise_dummy_keeps_queries_and_pads_only_inputs(buffers, num_reqs, v
     assert buffers.dummy_batch_shape is None
 
 
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="PCP profile prefills were added in vLLM #73357")
+def test_partitioned_profile_dummy_is_a_fresh_prefill(buffers):
+    with patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"):
+        batch = AscendInputBatch.make_dummy(2, 8, buffers, is_padding=False, is_prefill=True)
+    assert batch.has_prefill and not batch.decode_graph_eligible
+    assert batch.is_prefilling_np.all()
+    np.testing.assert_array_equal(batch.prefill_len_np, batch.num_scheduled_tokens)
+    assert not batch.num_computed_tokens_np.any()
+
+
 def test_capture_without_dummy_scope_keeps_existing_layout(buffers):
     with patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"):
         batch = AscendInputBatch.make_dummy(1, 16, buffers)
@@ -119,13 +130,13 @@ def test_capture_without_dummy_scope_keeps_existing_layout(buffers):
 
 
 def test_dummy_batch_uses_upstream_active_rows_and_preserves_padding(buffers):
-    uniform_kwargs = {} if vllm_version_is("0.34.0") else {"uniform_token_count": 2}
+    uniform_kwargs = {} if vllm_version_is("0.35.0") else {"uniform_token_count": 2}
     with patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"):
         batch = AscendInputBatch.make_dummy(4, 7, buffers, **uniform_kwargs)
 
-    assert (batch.num_reqs, batch.num_tokens) == ((4, 7) if vllm_version_is("0.34.0") else (3, 6))
+    assert (batch.num_reqs, batch.num_tokens) == ((4, 7) if vllm_version_is("0.35.0") else (3, 6))
     assert (batch.num_reqs_after_padding, batch.num_tokens_after_padding) == (4, 7)
-    expected_seq_lens = [1, 2, 2, 2] if vllm_version_is("0.34.0") else [2, 2, 2, 0]
+    expected_seq_lens = [1, 2, 2, 2] if vllm_version_is("0.35.0") else [2, 2, 2, 0]
     np.testing.assert_array_equal(batch.seq_lens_np, expected_seq_lens)
     np.testing.assert_array_equal(batch.seq_lens.numpy(), expected_seq_lens)
     np.testing.assert_array_equal(batch.num_scheduled_tokens, expected_seq_lens[: batch.num_reqs])
@@ -172,9 +183,8 @@ def test_mixed_dp_dummy_keeps_graphs_and_reuses_sync(buffers, runner, draft_mode
         pass
 
     def check_dummy(num_reqs, num_tokens, input_buffers, **kwargs):
-        if not vllm_version_is("0.34.0"):
-            # The real upstream execute_model adds a row for the graph width.
-            assert num_reqs == 2
+        # Both pins add a request row for the graph width before creating the logical batch.
+        assert num_reqs == 2
         batch = make_dummy(num_reqs, num_tokens, input_buffers, **kwargs)
         assert batch.num_reqs == 1
         assert batch.num_scheduled_tokens.tolist() == [uniform]
@@ -332,7 +342,7 @@ def test_context_dummy_keeps_capture_and_tail_layouts(buffers, runner, num_token
             kernel_block_sizes=[16],
             blocks_per_kv_block=[1],
         )
-        num_kv_blocks = 64 if vllm_version_is("0.34.0") else [64]
+        num_kv_blocks = 64 if vllm_version_is("0.35.0") else [64]
         set_dummy_context(batch, blocks, kwargs["context_len"], num_kv_blocks, 128)
         expected_positions = context_len + np.tile(np.arange(num_tokens // num_reqs), num_reqs)
         np.testing.assert_array_equal(batch.positions.numpy(), expected_positions)
@@ -347,9 +357,8 @@ def test_context_dummy_keeps_capture_and_tail_layouts(buffers, runner, num_token
     assert buffers.dummy_batch_shape is None
 
 
-@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Padded dummy slot mappings require pinned vLLM main")
 @pytest.mark.parametrize("pcp_size", [1, 2, 4])
-def test_dummy_slot_mapping_uses_padded_persistent_buffer(runner, pcp_size):
+def test_dummy_slot_mapping_uses_persistent_buffer(runner, pcp_size):
     slots = torch.full((1, 32 * pcp_size), 99, dtype=torch.int64)
 
     def get_slots(num_tokens):
@@ -367,11 +376,13 @@ def test_dummy_slot_mapping_uses_padded_persistent_buffer(runner, pcp_size):
     batch = SimpleNamespace(num_reqs=1, num_reqs_after_padding=2, num_tokens=2, num_tokens_after_padding=16)
     block_tables, actual_slots = runner.prepare_dummy_attn(batch)
     assert block_tables == ()
-    assert actual_slots.shape == (1, 16 * pcp_size)
+    # v0.35 uses logical dimensions. Verified main requests padded rows and tokens.
+    expected_reqs, expected_tokens = (1, 2) if vllm_version_is("0.35.0") else (2, 16)
+    assert actual_slots.shape == (1, expected_tokens * pcp_size)
     assert actual_slots.data_ptr() == slots.data_ptr()
     assert torch.all(actual_slots == -1)
-    provider.get_dummy_block_tables.assert_called_once_with(2)
-    provider.get_dummy_slot_mappings.assert_called_once_with(16)
+    provider.get_dummy_block_tables.assert_called_once_with(expected_reqs)
+    provider.get_dummy_slot_mappings.assert_called_once_with(expected_tokens)
 
 
 @pytest.mark.parametrize("state_type", [AscendModelState, AscendMambaHybridModelState])
@@ -395,7 +406,7 @@ def test_attention_keeps_actual_queries_and_padded_dummy_inputs(
     state.vllm_config = SimpleNamespace(
         parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
         num_speculative_tokens=0,
-        num_spec_tokens_for_verification=0,
+        num_scheduled_spec_tokens=0,
     )
     # Since vLLM 0.31 (#58149), max_model_len is exposed as a read-only property backed by
     # model_config.

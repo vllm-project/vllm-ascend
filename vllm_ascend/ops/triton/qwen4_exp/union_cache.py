@@ -1,15 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 """Materialize only QSA pages needed by this step's BF16 Union attention."""
 
+import math
+from dataclasses import dataclass
+
 import torch
+from vllm.model_executor.warmup.jit_warmup_triton_helper import TritonWarmupTensor
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.device.hardware_profile import WeightFormat, get_current_hardware_profile
+from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
     GBSA_COMPRESS_RATIO,
     GBSA_PAGE_SIZE,
     GBSA_RESIDUAL_TOKENS,
-    MXFP8_GROUP_SIZE,
+    MX_GROUP_SIZE,
+    MX_SCALE_PACK_SIZE,
+    MXFP4_VALUES_PER_BYTE,
     resolve_qsa_kv_layout,
 )
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
@@ -28,6 +35,16 @@ _MARK_COLUMNS_PER_TILE = 64
 _COMPACT_PAGES_PER_TILE = 256
 # Split a page across programs to bound the live FP32 dequantization buffers.
 _RESTORE_ROWS_PER_TILE = 32
+
+# Paged K/V has a page axis and a token axis in NHD or HND order.
+# Current rows are [token, head, channel].
+_PAGED_KV_NDIM = 4
+_CURRENT_KV_NDIM = 3
+
+
+def _union_grid(tasks: int) -> tuple[int]:
+    # Large batches can exceed Ascend's 65,535-program launch limit.
+    return (min(tasks, _vector_core_count()),)
 
 
 def _vector_core_count() -> int:
@@ -58,7 +75,9 @@ def _mark_pages(
     requests,
     table,
     used,
+    num_rows,
     index_stride,
+    index_column_stride,
     table_stride,
     column_stride,
     num_requests,
@@ -69,30 +88,30 @@ def _mark_pages(
     GROUPS: tl.constexpr,
     TILE: tl.constexpr,
 ):
-    row = tl.program_id(0)
-    group_col = tl.arange(0, TILE)
-    req = tl.load(requests + row)
-    pos = tl.load(positions + row)
-    valid_req = (req >= 0) & (req < num_requests) & (pos >= 0)
-    safe_req = tl.minimum(tl.maximum(req, 0), num_requests - 1).to(tl.int64)
-    length = tl.load(lengths + safe_req, valid_req, other=0)
-    visible = tl.minimum(pos + 1, length)
-    group = tl.load(indices + row * index_stride + group_col, group_col < GROUPS, other=-1)
     GROUPS_PER_PAGE: tl.constexpr = PAGE_SIZE // COMPRESS_RATIO
-    page_col = group // GROUPS_PER_PAGE
-    valid_col = valid_req & (group >= 0) & (group < visible // COMPRESS_RATIO) & (page_col < table_cols)
-    safe_col = tl.minimum(tl.maximum(page_col, 0), table_cols - 1).to(tl.int64)
-    page = tl.load(table + safe_req * table_stride + safe_col * column_stride, valid_col, other=-1)
-    valid_page = valid_col & (page >= 0) & (page < num_pages)
-    safe_page = tl.minimum(tl.maximum(page, 0), num_pages - 1).to(tl.int64)
-    tl.store(used + safe_page, 1, valid_page)
-    tail_col = visible // PAGE_SIZE
-    valid_tail = valid_req & (visible > 0) & (visible % COMPRESS_RATIO != 0) & (tail_col < table_cols)
-    safe_tail_col = tl.minimum(tl.maximum(tail_col, 0), table_cols - 1).to(tl.int64)
-    tail_page = tl.load(table + safe_req * table_stride + safe_tail_col * column_stride, valid_tail, other=-1)
-    valid_tail_page = valid_tail & (tail_page >= 0) & (tail_page < num_pages)
-    safe_tail_page = tl.minimum(tl.maximum(tail_page, 0), num_pages - 1).to(tl.int64)
-    tl.store(used + safe_tail_page, 1, valid_tail_page)
+    for row in range(tl.program_id(0), num_rows, tl.num_programs(0)):
+        group_col = tl.arange(0, TILE)
+        req = tl.load(requests + row)
+        pos = tl.load(positions + row)
+        valid_req = (req >= 0) & (req < num_requests) & (pos >= 0)
+        safe_req = tl.minimum(tl.maximum(req, 0), num_requests - 1).to(tl.int64)
+        length = tl.load(lengths + safe_req, valid_req, other=0)
+        visible = tl.minimum(pos + 1, length)
+        group = tl.load(indices + row * index_stride + group_col * index_column_stride, group_col < GROUPS, other=-1)
+        page_col = group // GROUPS_PER_PAGE
+        valid_col = valid_req & (group >= 0) & (group < visible // COMPRESS_RATIO) & (page_col < table_cols)
+        safe_col = tl.minimum(tl.maximum(page_col, 0), table_cols - 1).to(tl.int64)
+        page = tl.load(table + safe_req * table_stride + safe_col * column_stride, valid_col, other=-1)
+        valid_page = valid_col & (page >= 0) & (page < num_pages)
+        safe_page = tl.minimum(tl.maximum(page, 0), num_pages - 1).to(tl.int64)
+        tl.store(used + safe_page, 1, valid_page)
+        tail_col = visible // PAGE_SIZE
+        valid_tail = valid_req & (visible > 0) & (visible % COMPRESS_RATIO != 0) & (tail_col < table_cols)
+        safe_tail_col = tl.minimum(tl.maximum(tail_col, 0), table_cols - 1).to(tl.int64)
+        tail_page = tl.load(table + safe_req * table_stride + safe_tail_col * column_stride, valid_tail, other=-1)
+        valid_tail_page = valid_tail & (tail_page >= 0) & (tail_page < num_pages)
+        safe_tail_page = tl.minimum(tl.maximum(tail_page, 0), num_pages - 1).to(tl.int64)
+        tl.store(used + safe_tail_page, 1, valid_tail_page)
 
 
 @triton.jit
@@ -123,7 +142,35 @@ def _decode_e8m0(byte):
 
 
 @triton.jit
-def _restore_mxfp8_pages(
+def _align_e2m1_to_fp16(packed, BIT_OFFSET: tl.constexpr):
+    # Align the sign and magnitude separately, retaining the encoded exponent.
+    E2M1_SIGN_BIT: tl.constexpr = 3
+    E2M1_MANTISSA_BITS: tl.constexpr = 1
+    FP16_SIGN_BIT: tl.constexpr = 15
+    FP16_MANTISSA_BITS: tl.constexpr = 10
+    SIGN_MASK: tl.constexpr = 1 << (BIT_OFFSET + E2M1_SIGN_BIT)
+    MAGNITUDE_MASK: tl.constexpr = ((1 << E2M1_SIGN_BIT) - 1) << BIT_OFFSET
+    SIGN_SHIFT: tl.constexpr = FP16_SIGN_BIT - E2M1_SIGN_BIT - BIT_OFFSET
+    MAGNITUDE_SHIFT: tl.constexpr = FP16_MANTISSA_BITS - E2M1_MANTISSA_BITS - BIT_OFFSET
+    bits = ((packed & MAGNITUDE_MASK) << MAGNITUDE_SHIFT) | ((packed & SIGN_MASK) << SIGN_SHIFT)
+    return bits.to(tl.uint16).to(tl.float16, bitcast=True)
+
+
+@triton.jit
+def _decode_e2m1(byte, ROWS: tl.constexpr, WIDTH: tl.constexpr):
+    # Apply the bias correction after the join. This also preserves signed zero and +/-0.5.
+    E2M1_BITS: tl.constexpr = 4
+    E2M1_EXPONENT_BIAS: tl.constexpr = 1
+    FP16_EXPONENT_BIAS: tl.constexpr = 15
+    BIAS_CORRECTION: tl.constexpr = 1 << (FP16_EXPONENT_BIAS - E2M1_EXPONENT_BIAS)
+    packed = byte.to(tl.uint16)
+    low = _align_e2m1_to_fp16(packed, 0)
+    high = _align_e2m1_to_fp16(packed, E2M1_BITS)
+    return tl.join(low, high).reshape(ROWS, WIDTH).to(tl.float32) * BIAS_CORRECTION
+
+
+@triton.jit(do_not_specialize=("source_pages", "output_pages", "num_tasks"))
+def _restore_pages(
     pages,
     restore_indices,
     k,
@@ -132,56 +179,151 @@ def _restore_mxfp8_pages(
     vs,
     out_k,
     out_v,
+    source_pages,
+    output_pages,
+    num_tasks,
     PAGE_SIZE: tl.constexpr,
     SCALE_GROUP_SIZE: tl.constexpr,
-    PAGE_STRIDE: tl.constexpr,
+    K_PAGE_STRIDE: tl.constexpr,
+    V_PAGE_STRIDE: tl.constexpr,
+    KS_PAGE_STRIDE: tl.constexpr,
+    VS_PAGE_STRIDE: tl.constexpr,
     HEADS: tl.constexpr,
     HND: tl.constexpr,
     DIM: tl.constexpr,
     WIDTH: tl.constexpr,
     ROWS: tl.constexpr,
+    CHANNELS_PER_BYTE: tl.constexpr,
+    V_COPIES_PER_CHANNEL: tl.constexpr,
 ):
     TILES_PER_PAGE: tl.constexpr = PAGE_SIZE // ROWS
-    head = tl.program_id(0) % HEADS
-    tile = tl.program_id(0) // HEADS
-    dst_page = tile // TILES_PER_PAGE
-    if restore_indices is not None:
-        dst_page = tl.load(restore_indices + dst_page)
-        if dst_page < 0:
-            return
-    src_page = tl.load(pages + dst_page).to(tl.int64)
-    row = tile % TILES_PER_PAGE * ROWS + tl.arange(0, ROWS)
-    col = tl.arange(0, WIDTH)
-    index = head * PAGE_SIZE + row if HND else row * HEADS + head
-    src_row = src_page * PAGE_SIZE * HEADS + index
-    src = src_page * PAGE_STRIDE + index[:, None] * DIM + col[None, :]
-    mask = col[None, :] < DIM
-    key = tl.load(k + src, mask, other=0).to(tl.float8e4nv, bitcast=True).to(tl.float32)
-    value = tl.load(v + src, mask, other=0).to(tl.float8e4nv, bitcast=True).to(tl.float32)
     E8M0_UNIT_SCALE: tl.constexpr = 127
     K_GROUPS: tl.constexpr = DIM // SCALE_GROUP_SIZE
     TILE_GROUPS: tl.constexpr = WIDTH // SCALE_GROUP_SIZE
-    group = tl.arange(0, TILE_GROUPS)
-    key_scale = _decode_e8m0(
-        tl.load(ks + src_row[:, None] * K_GROUPS + group[None, :], group[None, :] < K_GROUPS, other=E8M0_UNIT_SCALE)
-    )
-    key = (key.reshape(ROWS, TILE_GROUPS, SCALE_GROUP_SIZE) * key_scale[:, :, None]).reshape(ROWS, WIDTH)
-    # GBSA repeats the same static V scale in both half-pages and twice per channel.
-    # Read the first copy from the first half-page.
-    V_GROUPS_PER_PAGE: tl.constexpr = 2
-    V_COPIES_PER_CHANNEL: tl.constexpr = 2
-    V_PAGE_STRIDE: tl.constexpr = V_GROUPS_PER_PAGE * DIM * V_COPIES_PER_CHANNEL
-    v_head = head * V_GROUPS_PER_PAGE if HND else head
-    value_scale = _decode_e8m0(
-        tl.load(
-            vs + src_page * HEADS * V_PAGE_STRIDE + v_head * DIM * V_COPIES_PER_CHANNEL + col * V_COPIES_PER_CHANNEL,
-            col < DIM,
-            other=E8M0_UNIT_SCALE,
+    # K and V have equal scale-plane sizes. Each V group repeats its per-channel scale.
+    V_GROUPS_PER_PAGE: tl.constexpr = PAGE_SIZE // (SCALE_GROUP_SIZE * V_COPIES_PER_CHANNEL)
+    for task in range(tl.program_id(0), num_tasks, tl.num_programs(0)):
+        head = task % HEADS
+        tile = task // HEADS
+        dst_page = tile // TILES_PER_PAGE
+        if restore_indices is not None:
+            dst_page = tl.load(restore_indices + dst_page)
+        valid = (dst_page >= 0) & (dst_page < output_pages)
+        src_page = tl.load(pages + dst_page, valid, other=-1).to(tl.int64)
+        # A padded entry must not skip the rest of this program's tiles.
+        if (src_page >= 0) & (src_page < source_pages):
+            row = tile % TILES_PER_PAGE * ROWS + tl.arange(0, ROWS)
+            col = tl.arange(0, WIDTH)
+            index = head * PAGE_SIZE + row if HND else row * HEADS + head
+            # Read each payload byte once. MXFP4 carries two channels per byte.
+            byte_col = tl.arange(0, WIDTH // CHANNELS_PER_BYTE)
+            offset = index[:, None] * (DIM // CHANNELS_PER_BYTE) + byte_col[None, :]
+            byte_mask = byte_col[None, :] < DIM // CHANNELS_PER_BYTE
+            key_bytes = tl.load(k + src_page * K_PAGE_STRIDE + offset, byte_mask, other=0)
+            value_bytes = tl.load(v + src_page * V_PAGE_STRIDE + offset, byte_mask, other=0)
+            if CHANNELS_PER_BYTE > 1:
+                key = _decode_e2m1(key_bytes, ROWS, WIDTH)
+                value = _decode_e2m1(value_bytes, ROWS, WIDTH)
+            else:
+                key = key_bytes.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+                value = value_bytes.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+            group = tl.arange(0, TILE_GROUPS)
+            key_scale = _decode_e8m0(
+                tl.load(
+                    ks + src_page * KS_PAGE_STRIDE + index[:, None] * K_GROUPS + group[None, :],
+                    group[None, :] < K_GROUPS,
+                    other=E8M0_UNIT_SCALE,
+                )
+            )
+            key = (key.reshape(ROWS, TILE_GROUPS, SCALE_GROUP_SIZE) * key_scale[:, :, None]).reshape(ROWS, WIDTH)
+            # GBSA repeats the same static V scale in both half-pages and twice per channel.
+            # Read the first copy from the first half-page.
+            v_head = head * V_GROUPS_PER_PAGE if HND else head
+            scale_offset = src_page * VS_PAGE_STRIDE + v_head * DIM * V_COPIES_PER_CHANNEL
+            value_scale = _decode_e8m0(
+                tl.load(vs + scale_offset + col * V_COPIES_PER_CHANNEL, col < DIM, other=E8M0_UNIT_SCALE)
+            )
+            dst = (dst_page.to(tl.int64) * PAGE_SIZE * HEADS + index[:, None]) * DIM + col[None, :]
+            mask = col[None, :] < DIM
+            tl.store(out_k + dst, key, mask)
+            tl.store(out_v + dst, value * value_scale[None, :], mask)
+
+
+@dataclass(frozen=True)
+class _RestoreLayout:
+    heads: int
+    hnd: bool
+    dim: int
+    k_stride: int
+    v_stride: int
+    ks_stride: int
+    vs_stride: int
+    dtype: torch.dtype
+
+
+class _UnionRestore(AscendTritonJitKernel[_RestoreLayout]):
+    kernel = _restore_pages
+
+    def get_warmup_keys(self, layer, dtype: torch.dtype) -> list[_RestoreLayout]:
+        # The page pitch is known only after the runner binds the shared cache.
+        k, v = layer.kv_cache[:2]
+        heads, layout = resolve_qsa_kv_layout(k)
+        default_scale_stride = GBSA_PAGE_SIZE * heads * (layer.head_dim // MX_GROUP_SIZE)
+        ks_stride = layer.kv_cache[2].stride(0) if len(layer.kv_cache) > 2 else default_scale_stride
+        vs_stride = layer.kv_cache[3].stride(0) if len(layer.kv_cache) > 3 else default_scale_stride
+        return [
+            _RestoreLayout(
+                heads, layout == "PA_BNBD", layer.head_dim, k.stride(0), v.stride(0), ks_stride, vs_stride, dtype
+            )
+        ]
+
+    def warmup_inputs(self, key: _RestoreLayout) -> dict:
+        # C4 producer warmup has no historical rows. Compile the indexed signature
+        # without reading any KV data or allocating a second page pool.
+        out = TritonWarmupTensor(key.dtype)
+        return dict(
+            pages=TritonWarmupTensor(torch.int64),
+            indices=TritonWarmupTensor(torch.int32),
+            k=TritonWarmupTensor(torch.uint8, strides=(key.k_stride,)),
+            v=TritonWarmupTensor(torch.uint8, strides=(key.v_stride,)),
+            ks=TritonWarmupTensor(torch.uint8, strides=(key.ks_stride,)),
+            vs=TritonWarmupTensor(torch.uint8, strides=(key.vs_stride,)),
+            out_k=out,
+            out_v=out,
+            heads=key.heads,
+            hnd=key.hnd,
+            dim=key.dim,
+            fp4=True,
         )
-    )
-    dst = (dst_page.to(tl.int64) * PAGE_SIZE * HEADS + index[:, None]) * DIM + col[None, :]
-    tl.store(out_k + dst, key, mask)
-    tl.store(out_v + dst, value * value_scale[None, :], mask)
+
+    def __call__(self, pages, indices, k, v, ks, vs, out_k, out_v, heads, hnd, dim, fp4):
+        num_pages = math.prod(pages.shape)
+        count = num_pages if indices is None else math.prod(indices.shape)
+        tasks = count * (GBSA_PAGE_SIZE // _RESTORE_ROWS_PER_TILE) * heads
+        args = (pages, indices, k, v, ks, vs, out_k, out_v, k.shape[0], num_pages, tasks)
+        meta = dict(
+            PAGE_SIZE=GBSA_PAGE_SIZE,
+            SCALE_GROUP_SIZE=MX_GROUP_SIZE,
+            K_PAGE_STRIDE=k.stride(0),
+            V_PAGE_STRIDE=v.stride(0),
+            KS_PAGE_STRIDE=ks.stride(0),
+            VS_PAGE_STRIDE=vs.stride(0),
+            HEADS=heads,
+            HND=hnd,
+            DIM=dim,
+            WIDTH=triton.next_power_of_2(dim),
+            ROWS=_RESTORE_ROWS_PER_TILE,
+            CHANNELS_PER_BYTE=MXFP4_VALUES_PER_BYTE if fp4 else 1,
+            V_COPIES_PER_CHANNEL=MX_SCALE_PACK_SIZE,
+        )
+        grid = _union_grid(tasks)
+        if self._warming:
+            self.kernel.warmup(*args, grid=grid, **meta)
+        else:
+            self.kernel[grid](*args, **meta)
+
+
+union_restore = _UnionRestore()
 
 
 @triton.jit(
@@ -437,14 +579,16 @@ def prepare_union_pages(
                     num_pages,
                 )
             else:
-                _mark_pages[(indices.shape[0],)](
+                _mark_pages[_union_grid(indices.shape[0])](
                     indices,
                     positions.contiguous(),
                     lengths.contiguous(),
                     requests.contiguous(),
                     table,
                     used,
+                    indices.shape[0],
                     indices.stride(0),
+                    indices.stride(1),
                     table.stride(0),
                     table.stride(1),
                     table.shape[0],
@@ -489,7 +633,7 @@ def compact_current_destinations(num_pages, slots, page_map):
 
 
 def materialize_prepared_pages(cache, current_kv, pages, destinations, *, v_scale=None, restore_indices=None):
-    """Restore selected C8 pages (MXFP8 on A5; INT8 on A2/A3) to BF16 and overlay fresh rows."""
+    """Restore selected MXFP4, MXFP8 or INT8 pages to BF16 and overlay fresh rows."""
     if cache[0].dtype == torch.int8:
         return materialize_int8_union_pages(
             cache,
@@ -501,40 +645,60 @@ def materialize_prepared_pages(cache, current_kv, pages, destinations, *, v_scal
         )
     k, v, ks, vs = cache
     current_k, current_v = current_kv
+    if k.ndim != _PAGED_KV_NDIM or current_k.ndim != _CURRENT_KV_NDIM or current_v.ndim != _CURRENT_KV_NDIM:
+        raise ValueError("QSA Union requires paged K/V and token-major current rows")
+    if current_k.shape[0] < destinations.numel() or current_v.shape[0] < destinations.numel():
+        raise ValueError("QSA Union requires a current K/V row for every destination")
     n = pages.numel()
     heads, layout = resolve_qsa_kv_layout(k)
-    shape = (max(n, 1), *k.shape[1:])
+    is_hnd = layout == "PA_BNBD"
+    dim = current_k.shape[-1]
+    # A raw-byte MXFP8 page still has one byte per channel.
+    fp4 = k.dtype == torch.uint8 and k.shape[-1] * MXFP4_VALUES_PER_BYTE == dim
+    if (
+        not heads
+        or not dim
+        or dim % MX_GROUP_SIZE
+        or current_k.shape[-2] != heads
+        or current_v.shape[-2:] != (heads, dim)
+        or k.shape != v.shape
+        or (not fp4 and k.shape[-1] != dim)
+    ):
+        raise ValueError("QSA Union cache shape does not match current KV heads and dimension")
+    # K and V may have different page pitches. Within each page the restore
+    # kernel uses dense offsets. Scale planes may have flattened singleton axes.
+    if any(t.element_size() != 1 or not t[:1].is_contiguous() for t in (k, v)):
+        raise ValueError("QSA Union requires byte-sized K/V with contiguous page contents")
+    scale_bytes = k.shape[0] * GBSA_PAGE_SIZE * heads * (dim // MX_GROUP_SIZE)
+    if any(
+        t.dtype != torch.uint8 or t.shape[0] != k.shape[0] or t.numel() != scale_bytes or not t[:1].is_contiguous()
+        for t in (ks, vs)
+    ):
+        raise ValueError("QSA Union requires page-contiguous K/V scale bytes covering the physical pool")
+    shape = (max(n, 1), *k.shape[1:-1], dim)
     if n:
         out_k = current_k.new_empty(shape)
         out_v = current_v.new_empty(shape)
-        dim = k.shape[-1]
-        width = triton.next_power_of_2(dim)
-        restore_count = n if restore_indices is None else restore_indices.numel()
-        if restore_count:
-            tiles_per_page = GBSA_PAGE_SIZE // _RESTORE_ROWS_PER_TILE
-            _restore_mxfp8_pages[(restore_count * tiles_per_page * heads,)](
-                pages,
-                restore_indices,
+        if restore_indices is None or restore_indices.numel():
+            union_restore(
+                pages.contiguous(),
+                restore_indices.contiguous() if restore_indices is not None else None,
                 k.view(torch.uint8),
                 v.view(torch.uint8),
                 ks,
                 vs,
                 out_k,
                 out_v,
-                PAGE_SIZE=GBSA_PAGE_SIZE,
-                SCALE_GROUP_SIZE=MXFP8_GROUP_SIZE,
-                PAGE_STRIDE=k.stride(0),
-                HEADS=heads,
-                HND=layout == "PA_BNBD",
-                DIM=dim,
-                WIDTH=width,
-                ROWS=_RESTORE_ROWS_PER_TILE,
+                heads,
+                is_hnd,
+                dim,
+                fp4,
             )
-        rows = min(destinations.numel(), current_k.shape[0], current_v.shape[0])
+        rows = destinations.numel()
         if rows:
-            col_block = _pick_col_block(dim)
-            _scatter_current[(min(rows * heads, _vector_core_count()),)](
-                destinations,
+            width = triton.next_power_of_2(dim)
+            _scatter_current[_union_grid(rows * heads)](
+                destinations.contiguous(),
                 current_k,
                 current_v,
                 out_k,
@@ -548,11 +712,11 @@ def materialize_prepared_pages(cache, current_kv, pages, destinations, *, v_scal
                 rows,
                 n * GBSA_PAGE_SIZE,
                 HEADS=heads,
-                HND=layout == "PA_BNBD",
+                HND=is_hnd,
                 PAGE_SIZE=GBSA_PAGE_SIZE,
                 DIM=dim,
-                COL_BLOCK=col_block,
-                EVEN_DIM=dim % col_block == 0,
+                COL_BLOCK=width,
+                EVEN_DIM=dim == width,
             )
     else:
         out_k = current_k.new_zeros(shape)

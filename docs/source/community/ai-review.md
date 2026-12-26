@@ -7,7 +7,10 @@ The mechanism was proposed in [RFC #21451](https://github.com/vllm-project/vllm-
 ## How it works, end to end
 
 ```text
-user with triage+ applies "ai-review" label
+user with triage+ applies "ai-review" label (passive authorization, 0 runs)
+        │
+        ▼
+author or triage+ comments /review [focus]
         │
         ▼
 freeze PR, last published snapshot and pending discussion replies
@@ -20,14 +23,13 @@ first round: post summary → publish findings → fill in discussion links
 later rounds: publish findings and replies → update the existing summary
         │
         ▼
-new top-level /ai-review comment ──► next round
-new push ──► ai-review-passed revoked
+new top-level /review comment ──► next round
 ```
 
 ### Requesting a review
 
-- Users with Triage access or higher (triage+) can add the `ai-review` label to a PR. If the PR has no summary yet, the bot posts a usage guide and starts Round 1. If a summary already exists, reapplying `ai-review` only resets the round quota without running AI.
-- While the label is present, the PR author and users with triage+ can request reviews (`/ai-review`) and waive findings (`/ai-review-waive`). Only users with triage+ can restart a review (`/ai-review-restart`) or delete review comments (`/ai-review-clean`). Cleanup also works after the label is removed.
+- Users with Triage access or higher (triage+) add the `ai-review` label to authorize AI review on the PR. Adding or removing the label alone does **not** trigger a workflow run.
+- Once the `ai-review` label is present, the PR author and users with triage+ can request reviews (`/review [focus]` or `/review run [focus]`) and waive findings (`/review waive <ID|all> <reason>`). Users with triage+ can restart a review (`/review restart [focus]`), delete review comments (`/review clean`), or stop AI review (`/review stop`, which removes the `ai-review` and `ai-review-passed` labels). All `/review` commands require the `ai-review` label.
 - GitHub Actions shows progress while the agents work. The bot posts the round summary after the reporter finishes.
 
 ### Review rounds
@@ -63,28 +65,27 @@ Resolved findings, waivers and round history normally appear in expandable
 tables. Long summaries switch to a compact view with open blockers first.
 The review threads retain the details. Keep the bot's comments intact so
 the next round can restore its history. If a required comment is missing,
-a user with triage+ can start over with `/ai-review-restart`.
+a user with triage+ can start over with `/review restart`.
 During a run or after a failure, the board shows a status message
 and retains the last published review. The Actions artifact contains stage
 outputs. **Review passed** means no `MUST-FIX` remains open.
 
 | Event | Effect |
 |---|---|
-| PR author or user with triage+ comments `/ai-review [focus note]` | The preprocessor explains on the command what it will recheck or why it declined the request. The round also processes mandatory changes and pending replies. |
-| Author pushes a commit | Revoke `ai-review-passed`. The next `/ai-review` considers the changes since the last published review. |
-| PR author or user with triage+ comments `/ai-review-waive F003 reason` or `/ai-review-waive all reason` | Immediately waive one or all open finding IDs (reason required), resolve their threads and update the summary and gate without running AI. |
-| User with triage+ comments `/ai-review-restart [focus note]` | Ignore prior state, run a fresh full review from Round 1 and publish a new summary comment. |
-| User with triage+ comments `/ai-review-clean` | Remove all AI review comments and threads on this PR and clear `ai-review-passed`. |
-| Someone removes `ai-review` | Remove `ai-review-passed` and preserve the existing commit status and history. |
+| PR author or user with triage+ comments `/review [focus note]` (or `/review run [focus note]`) | The preprocessor explains on the command what it will recheck or why it declined the request. The round also processes mandatory changes and pending replies. Requires the `ai-review` label. |
+| PR author or user with triage+ comments `/review waive F003 reason` or `/review waive all reason` | Immediately waive one or all open finding IDs (reason required) and update the summary without running AI. Update the gate if the reviewed commit is still current. Requires the `ai-review` label. |
+| User with triage+ comments `/review restart [focus note]` | Ignore prior state, run a fresh full review from Round 1 and publish a new summary comment. Requires the `ai-review` label. |
+| User with triage+ comments `/review clean` | Remove all AI review comments and threads on this PR and clear `ai-review-passed`. Requires the `ai-review` label. |
+| User with triage+ comments `/review stop` | Stop AI review on this PR and remove `ai-review` and `ai-review-passed`. Requires the `ai-review` label. |
 | No `MUST-FIX` remains open | Apply `ai-review-passed` and set commit status to `success`. |
-| Round quota exhausted (15 rounds) | A user with triage+ can remove and reapply `ai-review` to reset the quota without running AI or losing existing findings. |
+| A contributor pushes a new commit | Clear the previous commit's `ai-review-passed` label. Comment `/review` to request a new round. |
 
-A plain `/ai-review` skips inference and preserves the quota when the source revisions and PR text are unchanged and there are no pending replies. Add a focus note to request another check.
+A plain `/review` skips inference and preserves the quota when the source revisions and PR text are unchanged and there are no pending replies. Add a focus note to request another check.
 
 To waive several open findings with different reasons, put the command on its own line. The bot validates all IDs and reasons before posting any replies.
 
 ```text
-/ai-review-waive
+/review waive
 F001 The caller already checks this condition.
 F004 This version is outside the supported range.
 ```
@@ -96,17 +97,19 @@ to see the original problem, evidence and suggested fix. Each finding's full
 thread conversation is supplied to the agents; any human replies posted after
 the bot's last reply are answered in the next round. New findings appear on a
 changed line or directly on a changed file. A missing companion change is
-discussed at the change that requires it. The bot replies with the evidence or
-waiver reason before resolving the affected thread. Previously closed threads
-that a person reopens are left available for discussion.
+discussed at the change that requires it. The bot posts the evidence or waiver
+reason and updates the summary. A separate job then closes the threads for
+newly fixed or waived findings. If GitHub refuses, the decision still stands
+and you can resolve the thread manually. Previously closed threads that a
+person reopens are left available for discussion.
 
 Each PR allows one running review job and one pending job. When another authorized request enters a full queue, it replaces the pending job.
 
 ## For PR authors
 
-1. Ask someone with triage+ access to apply the `ai-review` label to your PR. If you have triage+ access, you can apply it yourself.
-2. Follow a finding link in the summary to read its evidence and reply in that discussion.
-3. Push your fixes and submit a separate top-level `/ai-review` comment to request the next round.
+1. Ask someone with triage+ access to apply the `ai-review` label to your PR (passive authorization; does not start a run by itself).
+2. Comment `/review` (or `/review <focus>`) to start Round 1, then follow a finding link in the summary to read its evidence and reply in that discussion.
+3. Push your fixes and submit a separate top-level `/review` comment to request the next round.
 4. Everything is optional: without the label your PR flow is unchanged.
 
 ## Knowledge base maintenance
@@ -133,7 +136,7 @@ The review rules live in `.github/agent-review/` and follow the project's owners
 
 | Path | Role |
 |---|---|
-| `.github/workflows/ai_review.yml` | trigger orchestration (label / comment / push), gates, agent job on the self-hosted CPU pool |
+| `.github/workflows/ai_review.yml` | command authorization, pass label cleanup on push, review and thread resolution on the self-hosted CPU pool |
 | `.github/workflows/scripts/ai_review.py` | authorization, source collection, agent stages, publication and artifact files |
 | `.github/workflows/dockerfiles/Dockerfile.ai-review` | preinstalled agent image (Node + dsh CLI + uv/Serena/Pyright) |
 | `.github/workflows/_schedule_ai_review_image_build.yaml` | image build workflow (Dockerfile changes or manual dispatch) |

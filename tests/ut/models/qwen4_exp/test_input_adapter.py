@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-import ast
-import os
 import sys
-from pathlib import Path
+from functools import partial
 from types import ModuleType, SimpleNamespace
-from typing import TypedDict
+from typing import Any, TypedDict
 
 import pytest
 import torch
+
+from vllm_ascend.models.qwen4_exp import input_adapter, model_state
 
 
 class _MetadataCalls(TypedDict):
@@ -18,14 +18,7 @@ class _MetadataCalls(TypedDict):
     gbsa: list[str]
 
 
-def _load_adapter(monkeypatch, *, load_wrapper: bool = False):
-    from vllm_ascend.models.qwen4_exp.c8_formats import QSAIndexerFormat, QSAKVCacheFormat, layer_kv_format
-    from vllm_ascend.models.qwen4_exp.gbsa import resolve_qsa_kv_layout
-    from vllm_ascend.ops.gbsa import GBSAQuantMode
-
-    source = Path(__file__).resolve().parents[4] / "vllm_ascend/models/qwen4_exp/input_adapter.py"
-    module = ast.parse(source.read_text())
-    module.body = [node for node in module.body if not isinstance(node, (ast.Import, ast.ImportFrom))]
+def _load_adapter(monkeypatch):
     calls: _MetadataCalls = {"li": 0, "gbsa": []}
 
     def lightning_metadata(*args, **kwargs):
@@ -45,28 +38,14 @@ def _load_adapter(monkeypatch, *, load_wrapper: bool = False):
 
     monkeypatch.setitem(sys.modules, "cann_ops_transformer", ModuleType("cann_ops_transformer"))
     monkeypatch.setattr(torch.ops.cann_ops_transformer, "lightning_indexer_metadata", lightning_metadata, raising=False)
-    namespace = {
-        "torch": torch,
-        "os": os,
-        "Any": object,
-        "QSAIndexerFormat": QSAIndexerFormat,
-        "QSAKVCacheFormat": QSAKVCacheFormat,
-        "layer_kv_format": layer_kv_format,
-        "GBSAQuantMode": GBSAQuantMode,
-        "GBSA_COMPRESS_RATIO": 4,
-        "GBSA_PAGE_SIZE": 128,
-        "resolve_qsa_kv_layout": resolve_qsa_kv_layout,
-        "generic_block_sparse_attention_metadata": gbsa_metadata,
-    }
-    exec(compile(module, str(source), "exec"), namespace)
-    if load_wrapper:
-        return namespace["_Qwen4ExpPreparedRotaryEmbedding"], calls
-    return namespace["Qwen4ExpPreparedInputAdapter"], calls
+    monkeypatch.setattr(input_adapter, "generic_block_sparse_attention_metadata", gbsa_metadata)
+    return partial(input_adapter.Qwen4ExpPreparedInputAdapter, max_num_tokens=16), calls
 
 
 class AscendQwen4ExpQSAAttention:
     def __init__(self):
         self.layer_name = "model.layers.0.self_attn"
+        self.hisparse_cache = None
         # The adapter attaches this fixed-address buffer before model replay.
         # Keep the annotation uninitialized so the stub matches that lifecycle.
         self._qsa_prepared_cos_sin: torch.Tensor
@@ -104,10 +83,31 @@ class _RotaryDelegate(torch.nn.Module):
         return "fallback-q", "fallback-k"
 
 
+def test_qli_read64_refreshes_paired_pages_and_falls_back_for_strided_cache():
+    layer = AscendQwen4ExpQSAAttention()
+    adapter = input_adapter.Qwen4ExpPreparedInputAdapter([layer], max_num_tokens=4)
+    cache = layer.indexer.compressed_key_cache
+    cache.cache_config = SimpleNamespace(block_size=1792)
+    keys = torch.empty(56, 32, 1, 64, dtype=torch.uint8)
+    scales = torch.empty(56, 32, 1, 2, 2, dtype=torch.float8_e8m0fnu)
+    cache.kv_cache = keys[:28], scales[:28]
+    main = SimpleNamespace(qsa_qli_decode=True, max_query_len=4)
+    compressed = SimpleNamespace(block_table=torch.arange(28, dtype=torch.int32).view(2, 14))
+
+    paired = adapter._prepare_qli_read_table(layer, main, compressed, {})
+    expected = torch.arange(14, dtype=torch.int32).view(2, 7)
+    torch.testing.assert_close(paired, expected)
+    compressed.block_table.copy_(compressed.block_table.flip(0))
+    assert adapter._prepare_qli_read_table(layer, main, compressed, {}) is paired
+    torch.testing.assert_close(paired, expected.flip(0))
+
+    cache.kv_cache = keys[::2], scales[::2]
+    assert adapter._prepare_qli_read_table(layer, main, compressed, {}) is None
+
+
 def test_rotary_wrapper_consumes_prepared_rows_without_replacing_upstream_projection(monkeypatch):
-    wrapper_cls, _ = _load_adapter(monkeypatch, load_wrapper=True)
     delegate = _RotaryDelegate()
-    wrapper = wrapper_cls(delegate)
+    wrapper = input_adapter._Qwen4ExpPreparedRotaryEmbedding(delegate)
     positions = torch.arange(2)
     query = torch.zeros((2, 4))
     key = torch.zeros((2, 4))
@@ -123,9 +123,8 @@ def test_rotary_wrapper_consumes_prepared_rows_without_replacing_upstream_projec
 
 
 def test_rotary_wrapper_preserves_delegate_fallback(monkeypatch):
-    wrapper_cls, _ = _load_adapter(monkeypatch, load_wrapper=True)
     delegate = _RotaryDelegate()
-    wrapper = wrapper_cls(delegate)
+    wrapper = input_adapter._Qwen4ExpPreparedRotaryEmbedding(delegate)
     monkeypatch.setattr(wrapper, "_can_use_prepared", lambda *args: False)
 
     assert wrapper(
@@ -164,6 +163,60 @@ def test_one_dimensional_positions_keep_fixed_address(monkeypatch):
 
     assert layer._qsa_prepared_cos_sin.shape == (4, 8)
     assert layer._qsa_prepared_cos_sin.data_ptr() == pointer
+
+
+@pytest.mark.parametrize("axes", [1, 3])
+def test_rope_reuses_contiguous_storage_across_token_counts(axes):
+    first = AscendQwen4ExpQSAAttention()
+    second = AscendQwen4ExpQSAAttention()
+    second.rotary_emb = first.rotary_emb
+    cache = first.rotary_emb.cos_sin_cache
+    adapter = input_adapter.Qwen4ExpPreparedInputAdapter([first, second], max_num_tokens=16)
+    positions = torch.arange(axes * 16, dtype=torch.int32).view(axes, 16).squeeze(0)
+    positions[..., 0] = -10
+    positions[..., -1] = cache.shape[0]
+    pointers = set()
+    for tokens in (2, 16, 1, 0, 9, 2):
+        positions = positions + 1
+        adapter.prepare_positions(positions, tokens)
+        prepared = first._qsa_prepared_cos_sin
+        assert second._qsa_prepared_cos_sin is prepared
+        assert prepared.is_contiguous()
+        torch.testing.assert_close(prepared, cache[positions[..., :tokens].clamp(0, cache.shape[0] - 1)])
+        pointers.add(prepared.untyped_storage().data_ptr())
+
+    assert len(pointers) == len(adapter._rope_buffers) == 1
+    assert prepared.untyped_storage().nbytes() == axes * 16 * cache.shape[-1] * cache.element_size()
+    for tokens in (-1, 16):
+        with pytest.raises(ValueError, match="position length"):
+            adapter.prepare_positions(positions[..., :15], tokens)
+    assert first._qsa_prepared_cos_sin is prepared
+
+
+def test_rope_rejects_mismatched_gather_shape_before_out_resize():
+    layer = AscendQwen4ExpQSAAttention()
+    adapter = input_adapter.Qwen4ExpPreparedInputAdapter([layer], max_num_tokens=4)
+    adapter.prepare_positions(torch.arange(2), 2)
+    storage = next(iter(adapter._rope_buffers.values()))
+    # Simulate an undersized view. index_select(out=...) would resize it.
+    storage.resize_(2, 8)
+    with pytest.raises(RuntimeError, match="RoPE gather shape"):
+        adapter.prepare_positions(torch.arange(4), 4)
+
+
+def test_rope_buffers_are_separate_for_distinct_caches_dtypes_and_layouts():
+    first, second, third = (AscendQwen4ExpQSAAttention() for _ in range(3))
+    second.rotary_emb.cos_sin_cache.add_(1)
+    third.rotary_emb = first.rotary_emb
+    third.q_norm.weight = third.q_norm.weight.half()
+    layers = [first, second, third]
+    adapter = input_adapter.Qwen4ExpPreparedInputAdapter(layers, max_num_tokens=8)
+    for positions in (torch.arange(8), torch.arange(24).view(3, 8)):
+        adapter.prepare_positions(positions, 8)
+        for layer in layers:
+            expected = layer.rotary_emb.cos_sin_cache[positions].to(layer.q_norm.weight.dtype)
+            torch.testing.assert_close(layer._qsa_prepared_cos_sin, expected)
+    assert len({storage.data_ptr() for storage in adapter._rope_buffers.values()}) == 6
 
 
 def test_full_graph_metadata_uses_padded_geometry_and_fixed_address(monkeypatch):
@@ -362,69 +415,43 @@ def test_persistent_metadata_shape_error_names_operator_kind(monkeypatch):
         adapter._persistent_metadata(("gbsa", "signature"), torch.zeros(3, dtype=torch.int32))
 
 
-def _load_model_state_prepare_inputs(base_cls):
-    source = Path(__file__).resolve().parents[4] / "vllm_ascend/models/qwen4_exp/model_state.py"
-    module = ast.parse(source.read_text())
-    state = next(
-        node for node in module.body if isinstance(node, ast.ClassDef) and node.name == "AscendQwen4ExpModelState"
+@pytest.mark.parametrize("budget,capture,tp,capacity", [(7, None, 4, 8), (16, 4, 1, 16), (7, 9, 4, 12)])
+def test_model_state_prepares_padded_positions_within_rope_capacity(monkeypatch, budget, capture, tp, capacity):
+    def init_parent(state, *args):
+        state.uses_ngram_embedding = False
+        state.max_num_tokens = budget
+
+    layer = AscendQwen4ExpQSAAttention()
+    monkeypatch.setattr("vllm.config.get_layers_from_vllm_config", lambda *_: {layer.layer_name: layer})
+    parent = model_state.Qwen4ExpModelState
+    monkeypatch.setattr(parent, "__init__", init_parent)
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(max_cudagraph_capture_size=capture),
+        parallel_config=SimpleNamespace(tensor_parallel_size=tp),
     )
-    method = next(node for node in state.body if isinstance(node, ast.FunctionDef) and node.name == "prepare_inputs")
-    wrapper = ast.parse("class _TestState(_Base):\n    pass\n").body[0]
-    assert isinstance(wrapper, ast.ClassDef)
-    wrapper.body = [method]
-    namespace = {"_Base": base_cls, "Any": object}
-    compiled = ast.fix_missing_locations(ast.Module(body=[wrapper], type_ignores=[]))
-    exec(compile(compiled, str(source), "exec"), namespace)
-    return namespace["_TestState"]
+    state = model_state.AscendQwen4ExpModelState(config, torch.nn.Identity(), None, torch.device("cpu"))
+    batch = SimpleNamespace(positions=torch.arange(capacity + 1), num_tokens_after_padding=capacity)
+    model_inputs = {}
+    cache = layer.rotary_emb.cos_sin_cache
+    if capture is not None:
+        dummy = torch.zeros(3, capture, dtype=torch.long)
+        monkeypatch.setattr(parent, "prepare_dummy_inputs", lambda *_: {"positions": dummy})
+        state.prepare_dummy_inputs(1, capture)
+        captured = layer._qsa_prepared_cos_sin
+        torch.testing.assert_close(captured, cache[dummy])
+        model_inputs["positions"] = torch.arange(3 * (capacity + 1)).view(3, -1)
 
+    monkeypatch.setattr(parent, "prepare_inputs", lambda *_: model_inputs)
+    assert state.prepare_inputs(batch, None) is model_inputs
+    positions = model_inputs.get("positions", batch.positions)
+    prepared = layer._qsa_prepared_cos_sin
+    torch.testing.assert_close(prepared, cache[positions[..., :capacity]])
+    if capture is not None:
+        assert prepared.data_ptr() == captured.data_ptr()
 
-class _PreparedPositionRecorder:
-    def __init__(self):
-        self.call = None
-
-    def prepare_positions(self, positions, num_tokens):
-        self.call = (positions, num_tokens)
-
-
-def test_model_state_prepares_forward_mrope_positions():
-    model_positions = torch.arange(12).reshape(3, 4)
-
-    class _Base:
-        def prepare_inputs(self, input_batch, req_states):
-            del input_batch, req_states
-            return {"positions": model_positions}
-
-    state = _load_model_state_prepare_inputs(_Base)()
-    state.qsa_prepared_input_adapter = _PreparedPositionRecorder()
-    raw_positions = torch.arange(4)
-    input_batch = SimpleNamespace(positions=raw_positions, num_tokens_after_padding=2)
-
-    result = state.prepare_inputs(input_batch, object())
-
-    assert result["positions"] is model_positions
-    assert state.qsa_prepared_input_adapter.call == (
-        model_positions,
-        2,
-    )
-
-
-def test_model_state_falls_back_to_scheduler_positions():
-    class _Base:
-        def prepare_inputs(self, input_batch, req_states):
-            del input_batch, req_states
-            return {}
-
-    state = _load_model_state_prepare_inputs(_Base)()
-    state.qsa_prepared_input_adapter = _PreparedPositionRecorder()
-    raw_positions = torch.arange(4)
-    input_batch = SimpleNamespace(positions=raw_positions, num_tokens_after_padding=2)
-
-    state.prepare_inputs(input_batch, object())
-
-    assert state.qsa_prepared_input_adapter.call == (
-        raw_positions,
-        2,
-    )
+    batch.num_tokens_after_padding = capacity + 1
+    with pytest.raises(ValueError, match="exceed the token capacity"):
+        state.prepare_inputs(batch, None)
 
 
 @pytest.mark.parametrize("full_graph", [False, True])
@@ -451,9 +478,12 @@ def test_lightning_schedule_matches_trimmed_or_padded_query(monkeypatch, full_gr
 
 
 @pytest.mark.parametrize("tail", range(4))
-def test_gbsa_prepared_metadata_keeps_512_explicit_groups(monkeypatch, tail):
+@pytest.mark.parametrize("dtype,topk,width", [("auto", 2048, 512), ("mxfp4", 2048, 512), ("mxfp4", 32, 8)])
+def test_gbsa_prepared_metadata_keeps_complete_groups(monkeypatch, tail, dtype, topk, width):
     adapter_cls, _ = _load_adapter(monkeypatch)
     layer = AscendQwen4ExpQSAAttention()
+    layer.kv_cache_dtype = dtype
+    layer.indexer.token_topk = topk
     adapter = adapter_cls([layer])
     seen = []
 
@@ -462,7 +492,7 @@ def test_gbsa_prepared_metadata_keeps_512_explicit_groups(monkeypatch, tail):
         seen.append((indices.shape, counts.clone()))
         return torch.zeros(3, dtype=torch.int32)
 
-    adapter._prepare_gbsa.__globals__["generic_block_sparse_attention_metadata"] = metadata
+    monkeypatch.setattr(input_adapter, "generic_block_sparse_attention_metadata", metadata)
     raw = SimpleNamespace(
         token_to_req=torch.tensor([0], dtype=torch.int32),
         logical_positions=torch.tensor([2047 + tail], dtype=torch.int32),
@@ -470,8 +500,8 @@ def test_gbsa_prepared_metadata_keeps_512_explicit_groups(monkeypatch, tail):
     )
     main = SimpleNamespace(num_actual_tokens=1, block_table=torch.zeros((1, 17), dtype=torch.int32))
     adapter._prepare_gbsa(layer, main, raw, full_graph=False, prepared_this_step={})
-    assert seen[0][0] == (2, 1, 512)
-    assert seen[0][1].tolist() == [[512], [512]]
+    assert seen[0][0] == (2, 1, width)
+    assert seen[0][1].tolist() == [[width], [width]]
 
 
 @pytest.mark.parametrize("mixed_cache", [False, True])
@@ -570,9 +600,12 @@ def test_prepare_gbsa_skips_empty_local_rank(monkeypatch):
 
     assert calls["gbsa"] == []
     assert main.qsa_gbsa_metadata is None
+    assert main.qsa_mxfp8_gbsa_metadata is None
+    assert main.qsa_mxfp4_gbsa_metadata is None
+    assert main.qsa_c8_gbsa_metadata is None
 
 
-def test_lightning_metadata_does_not_alias_between_bf16_and_fp8(monkeypatch):
+def test_lightning_metadata_does_not_alias_between_cache_formats(monkeypatch):
     from vllm_ascend.models.qwen4_exp.c8_formats import QSAIndexerFormat
 
     adapter_cls, calls = _load_adapter(monkeypatch)
@@ -587,18 +620,29 @@ def test_lightning_metadata_does_not_alias_between_bf16_and_fp8(monkeypatch):
     )
     layer = AscendQwen4ExpQSAAttention()
     adapter = adapter_cls([layer])
-    metadata = SimpleNamespace(seq_lens=torch.tensor([9]), query_start_loc=torch.tensor([0, 2]), num_actual_tokens=2)
-    prepared: dict[tuple[object, ...], torch.Tensor] = {}
+    monkeypatch.setattr(input_adapter, "request_batched_decode_width", lambda metadata, rows: rows)
+    metadata = SimpleNamespace(
+        seq_lens=torch.tensor([9]),
+        query_start_loc=torch.tensor([0, 2]),
+        num_actual_tokens=2,
+        block_table=torch.zeros((1, 1), dtype=torch.int32),
+    )
+    prepared: dict[tuple[object, ...], Any] = {}
     adapter._prepare_lightning(layer, metadata, full_graph=False, prepared_this_step=prepared)
-    bf16 = metadata.qsa_lightning_v2_metadata
-    layer.indexer.qsa_indexer_format = QSAIndexerFormat.FP8_E4M3
-    adapter._prepare_lightning(layer, metadata, full_graph=False, prepared_this_step=prepared)
-    fp8 = metadata.qsa_quant_lightning_v2_metadata
-    adapter._prepare_lightning(layer, metadata, full_graph=False, prepared_this_step=prepared)
-    assert calls["li"] == 1 and len(quant_meta) == 1
-    assert quant_meta[0]["quant_mode"] == 1
-    assert bf16.data_ptr() != fp8.data_ptr()
-    assert metadata.qsa_quant_lightning_v2_metadata is fp8
+    buffers = [metadata.qsa_lightning_v2_metadata]
+    for fmt, field in (
+        (QSAIndexerFormat.FP8_E4M3, "qsa_quant_lightning_v2_metadata"),
+        (QSAIndexerFormat.MXFP4, "qsa_mxfp4_lightning_v2_metadata"),
+        (QSAIndexerFormat.INT8_DYNAMIC, "qsa_c8_lightning_v2_metadata"),
+    ):
+        layer.indexer.qsa_indexer_format = fmt
+        adapter._prepare_lightning(layer, metadata, full_graph=False, prepared_this_step=prepared)
+        buffers.append(getattr(metadata, field))
+        adapter._prepare_lightning(layer, metadata, full_graph=False, prepared_this_step=prepared)
+        assert getattr(metadata, field) is buffers[-1]
+    assert calls["li"] == 1
+    assert [kwargs["quant_mode"] for kwargs in quant_meta] == [1, 5, 2]
+    assert len({buffer.data_ptr() for buffer in buffers}) == len(buffers)
 
 
 def test_shared_lightning_schedule_cache_hit_skips_derived_tensor_ops(monkeypatch):

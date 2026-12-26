@@ -55,7 +55,7 @@ def _runner_connector(connector, multi):
         return connector
     combined = object.__new__(AscendMultiConnector)
     combined._connectors = [connector]
-    if not vllm_version_is("0.34.0"):
+    if not vllm_version_is("0.35.0"):
         combined._range_load = False
     combined._draft_host_mirror_save_hook = None
     combined._extra_async_saves = {}
@@ -79,7 +79,7 @@ def _make_active_connector():
         model_config=None,
         parallel_config=SimpleNamespace(pipeline_parallel_size=1),
     )
-    if vllm_version_is("0.34.0"):
+    if vllm_version_is("0.35.0"):
         return ActiveKVConnector(config, {})
     return ActiveKVConnector(config, MagicMock(), {}, MagicMock())
 

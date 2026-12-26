@@ -193,12 +193,9 @@ def _call_preprocess_chat(serving: Any, request: ChatCompletionRequest, default_
             OnlineRenderer.preprocess_chat(serving, request, request.messages, None, "auto", default_kwargs)
         )
     if default_kwargs is not None:
-        serving.renderer.chat_template_config = SimpleNamespace(
-            chat_template=None,
-            chat_template_content_format="auto",
-            default_chat_template_kwargs=default_kwargs,
-            resolve_reasoning_effort=lambda effort: effort,
-        )
+        from vllm.renderers.types import ChatTemplateConfig
+
+        serving.renderer.chat_template_config = ChatTemplateConfig(default_chat_template_kwargs=default_kwargs)
     return asyncio.run(OnlineRenderer.preprocess_chat(serving, request, request.messages))
 
 
@@ -226,6 +223,7 @@ def test_qwen4_online_validation_preserves_server_defaults_and_other_renderers()
         trust_request_mm_kwargs=False,
         reasoning_effort_map=None,
         enable_prompt_token_ids=False,
+        parser=None,
     )
     request = ChatCompletionRequest(
         messages=[{"role": "user", "content": "hi"}], chat_template_kwargs={"thinking": False}

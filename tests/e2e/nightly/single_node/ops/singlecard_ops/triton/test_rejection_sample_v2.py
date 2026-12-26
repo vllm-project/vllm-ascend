@@ -12,6 +12,7 @@ from vllm.v1.worker.gpu.spec_decode.rejection_sampler import unconditional_to_co
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.spec_decode.rejection_sampler_utils import rejection_sample
 
 VOCAB_SIZE = 4096
@@ -516,6 +517,56 @@ def test_block_verification_keeps_greedy_results(has_draft_logits):
     torch.testing.assert_close(sampled[valid], expected[valid])
 
 
+@pytest.mark.parametrize("has_draft_logits", [True, False])
+@torch.inference_mode()
+def test_block_entropy_uses_each_prefix_threshold(has_draft_logits):
+    # Both orders give h_2 = 0.5. Only the uniform row's threshold underflows.
+    certain = torch.tensor([0.0, -float("inf")], device="npu")
+    uniform = torch.zeros_like(certain)
+    inputs = _build_rejection_sample_inputs(certain, certain, 2, 1.0, num_trials=64)
+    if not has_draft_logits:
+        inputs["draft_logits_cache"] = None
+    rows = inputs["target_logits"].view(-1, 3, 2)
+    options = dict(num_speculative_steps=2, use_block_verification=True, posterior_threshold=1.0, posterior_alpha=200.0)
+
+    # h_1 = 0 must stay ineligible even when threshold * u rounds to zero.
+    rows[:, 0] = uniform
+    _, block_counts = rejection_sample(**inputs, **options, use_entropy_verify=False)
+    tokens, counts = rejection_sample(**inputs, **options, use_entropy_verify=True)
+    torch.testing.assert_close(counts, block_counts)
+    assert set(counts.tolist()) == {1, 3}
+    assert (tokens[counts == 1, 0] == 1).all()
+
+    # Move the high entropy to the last draft. The entire prefix now passes.
+    rows[:, 0] = certain
+    rows[:, 1] = uniform
+    tokens, counts = rejection_sample(**inputs, **options, use_entropy_verify=True)
+    assert (counts == 3).all()
+    assert (tokens[:, :2] == 0).all()
+
+
+@torch.inference_mode()
+def test_block_entropy_preserves_prefix_scaled_recovery():
+    draft = torch.tensor([1.0, 0.0, 0.0], device="npu").log()
+    target = torch.tensor([0.5, 0.5, 0.0], device="npu").log()
+    inputs = _build_rejection_sample_inputs(target, draft, 2, 1.0, num_trials=16)
+    inputs["target_logits"][1::3] = torch.tensor([0.0, 0.5, 0.5], device="npu").log()
+    inputs["draft_logits_cache"][:, 1] = torch.tensor([0.7, 0.3, 0.0], device="npu").log()
+    # h_1 = 1/3 exceeds the fixed threshold. At the rejected second token,
+    # only token 2 has positive mass in 0.5 * target - draft.
+    tokens, counts = rejection_sample(
+        **inputs,
+        num_speculative_steps=2,
+        use_block_verification=True,
+        use_entropy_verify=True,
+        posterior_threshold=0.25,
+        posterior_alpha=0.0,
+    )
+    assert (counts == 2).all()
+    assert (tokens[:, 0] == 0).all()
+    assert (tokens[:, 1] == 2).all()
+
+
 def _accepted_prefix(target_probs, draft_probs, draft_tokens, uniforms, *, thresholds=None):
     """Return accepted draft count, excluding the recovery/bonus token.
 
@@ -677,3 +728,72 @@ def test_entropy_verify_reduces_all_vocab_blocks(has_draft_logits):
     assert (sampled[counts == 2, 0] == 0).all()
     # Ensure these draws would expose a reduction that uses only the first block.
     assert np.any(expected != reference(_entropy_thresholds(p[:, :1], 1.0, 1.0)))
+
+
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="NaN draft-logit fallback is main-only")
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("use_block_verification", [False, True])
+@pytest.mark.parametrize("nan_mode", ["all", "all_neg_inf", "tail_tile", "from_step1"])
+@torch.inference_mode()
+def test_nan_draft_logits_rejected_and_resampled_from_target(use_block_verification, nan_mode):
+    """Unscorable draft logits are rejected and recovered from the target support."""
+    torch.manual_seed(0)
+    device = "npu"
+    num_steps = 5
+    num_trials = 64
+    # Exceed VOCAB_BLOCK_SIZE (8192) so the tail tile has valid tokens and padding.
+    vocab_size = 10000
+    tok_tile0, tok_tile1 = 7, 9000
+
+    # Non-degenerate target across both tiles with a large shift to catch scale mismatches.
+    target_logits_1d = torch.full((vocab_size,), -30.0, device=device)
+    target_logits_1d[tok_tile0] = 50.0
+    target_logits_1d[tok_tile1] = 50.0
+    valid_draft_logits_1d = torch.full((vocab_size,), -30.0, device=device)
+    valid_draft_logits_1d[tok_tile0] = 0.0
+    valid_draft_logits_1d[tok_tile1] = 0.0
+
+    inputs = _build_rejection_sample_inputs(
+        target_logits_1d=target_logits_1d,
+        draft_logits_1d=valid_draft_logits_1d,
+        num_speculative_steps=num_steps,
+        temperature=0.6,
+        num_trials=num_trials,
+    )
+    draft_tokens = inputs["draft_sampled"].view(num_trials, num_steps + 1)
+    if nan_mode == "all":
+        inputs["draft_logits_cache"].fill_(float("nan"))
+        draft_tokens[:, 1:] = 0
+    elif nan_mode == "all_neg_inf":
+        inputs["draft_logits_cache"].fill_(float("-inf"))
+        draft_tokens[:, 1:] = 0
+    elif nan_mode == "tail_tile":
+        inputs["draft_logits_cache"][:, :, 8192:].fill_(float("nan"))
+        draft_tokens[:, 1:] = tok_tile0
+    else:
+        inputs["draft_logits_cache"][:, 0, :].fill_(float("-inf"))
+        inputs["draft_logits_cache"][:, 0, tok_tile0] = 0.0
+        inputs["draft_logits_cache"][:, 1:, 8192:].fill_(float("nan"))
+        draft_tokens[:, 1] = tok_tile0
+        draft_tokens[:, 2:] = 0
+
+    sampled, num_sampled = rejection_sample(
+        **inputs,
+        num_speculative_steps=num_steps,
+        use_block_verification=use_block_verification,
+        use_entropy_verify=False,
+    )
+    if nan_mode == "from_step1":
+        assert ((num_sampled == 1) | (num_sampled == 2)).all()
+        accepted = num_sampled == 2
+        rejected = num_sampled == 1
+        assert accepted.any() and rejected.any()
+        assert (sampled[accepted, 0] == tok_tile0).all()
+        assert set(sampled[accepted, 1].tolist()) == {tok_tile0, tok_tile1}
+        assert (sampled[rejected, 0] == tok_tile1).all()
+    else:
+        assert num_sampled.tolist() == [1] * num_trials
+        assert set(sampled[:, 0].tolist()) == {tok_tile0, tok_tile1}

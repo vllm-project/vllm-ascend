@@ -24,8 +24,6 @@ test_cases:
       - "--mamba-ssm-cache-dtype"
       - "float16"
       - "--enable-prefix-caching"
-      - "--mamba-cache-mode"
-      - "align"
       - "--enable-chunked-prefill"
       - "--enable-prompt-tokens-details"
       - "--enable-auto-tool-choice"

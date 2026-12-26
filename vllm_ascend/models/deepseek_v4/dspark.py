@@ -16,7 +16,6 @@ import torch
 import torch.nn as nn
 import vllm.envs as envs
 from transformers import PretrainedConfig
-from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
@@ -42,7 +41,7 @@ from vllm.model_executor.models.qwen3_dspark import DSparkConfidenceHead, DSpark
 from vllm.model_executor.models.utils import PPMissingLayer, WeightsMapper, maybe_prefix, process_eagle_weight
 from vllm.platforms import current_platform
 
-from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
+from vllm_ascend.attention.dsa_v1 import OProjBufferPool
 from vllm_ascend.models.common.ops.sequence_parallel import sp_padding_mask, sp_shard
 from vllm_ascend.models.deepseek_v4.model import (
     AscendDeepseekV4ForCausalLM,
@@ -106,6 +105,34 @@ def _duplicate_context_wkv_weights(
         yield f"context_wkv_proj.{match.group(2)}", stacked_weight
 
 
+def _init_draft_attention(
+    layers: nn.ModuleDict, vllm_config: VllmConfig, rope_layer_names: list[str] | None = None
+) -> OProjBufferPool:
+    pool = OProjBufferPool()
+    if vllm_config.speculative_config.prefill_context_kv_only:
+        return pool
+
+    device = torch.device(current_platform.device_type)
+    for i, layer in enumerate(layers.values()):
+        wrapper = layer.self_attn.dsa_attn
+        attn = wrapper.dsa_attn
+        if rope_layer_names is not None:
+            # One writer even when draft layers span multiple cache groups.
+            if i == 0:
+                wrapper.rope_update_layer_names = rope_layer_names
+            attn.uses_dspark_rope = True
+        attn.impl._oproj_buffer_pool = pool
+        attn.impl.reserve_oproj_buffers(device, vllm_config.model_config.dtype)
+    return pool
+
+
+def _context_kv_layer_modules(layers: nn.ModuleDict) -> Iterable[nn.Module]:
+    for layer in layers.values():
+        attn = layer.self_attn
+        yield attn.kv_norm
+        yield attn.dsa_attn.dsa_attn
+
+
 class DeepseekV4DSparkModel(nn.Module):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
@@ -138,15 +165,9 @@ class DeepseekV4DSparkModel(nn.Module):
                 for idx in range(self.num_dspark_layers)
             }
         )
-        self._oproj_buffer_pool = OProjBufferPool()
-        for layer in self.layers.values():
-            impl = layer.self_attn.dsa_attn.dsa_attn.impl
-            if not isinstance(impl, AscendDSAImpl):
-                continue
-            impl._oproj_buffer_pool = self._oproj_buffer_pool
-            impl.reserve_oproj_buffers(torch.device(current_platform.device_type), vllm_config.model_config.dtype)
-
         first_layer = self.layers[str(self.mtp_start_layer_idx)]
+        self._rope_layers = [layer.self_attn.rotary_emb.layername for layer in self.layers.values()]
+        self._oproj_buffer_pool = _init_draft_attention(self.layers, vllm_config, rope_layer_names=self._rope_layers)
         self.use_sequence_parallel_moe = first_layer.use_sequence_parallel_moe
 
         # Stack the WKV projections from all DSpark layers into one linear.
@@ -235,6 +256,10 @@ class DeepseekV4DSparkModel(nn.Module):
     def combine_hidden_states(self, aux_hidden_states: torch.Tensor) -> torch.Tensor:
         return self.main_norm(self.main_proj(aux_hidden_states))
 
+    def context_kv_modules(self) -> list[nn.Module]:
+        """Return modules needed to compute and write context KV on prefill."""
+        return [self.main_proj, self.main_norm, self.context_wkv_proj, *_context_kv_layer_modules(self.layers)]
+
     def _project_shared_kv(
         self,
         kv: torch.Tensor,
@@ -312,10 +337,9 @@ class DeepseekV4DSparkModel(nn.Module):
         if context_slot_mapping is None:
             return
 
-        rope_layers = [layer.self_attn.rotary_emb.layername for layer in self.layers.values()]
         rope = get_cos_and_sin_dsa(
             context_positions,
-            layer_names=rope_layers,
+            layer_names=self._rope_layers,
         )
         for layer_idx, (layer, kv) in enumerate(zip(self.layers.values(), all_kv.unbind(1), strict=True)):
             layer_context_slot_mapping = context_slot_mapping[layer_idx]
@@ -400,7 +424,6 @@ class DeepseekV4DSparkModel(nn.Module):
         )
 
 
-@support_torch_compile
 class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, SupportsEagle3):
     draft_id_to_target_id = None
     # Extend the target's checkpoint mapping with the DSpark-specific rename,
@@ -497,6 +520,10 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, Support
 
     def combine_hidden_states(self, aux_hidden_states: torch.Tensor) -> torch.Tensor:
         return self.model.combine_hidden_states(aux_hidden_states)
+
+    def context_kv_modules(self) -> list[nn.Module]:
+        """Delegate context-KV module selection to the underlying DSpark model."""
+        return self.model.context_kv_modules()
 
     def precompute_and_store_context_kv(
         self,

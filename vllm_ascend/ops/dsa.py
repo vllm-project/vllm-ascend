@@ -20,18 +20,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from dataclasses import dataclass
+from weakref import ref
 
 import torch
 from torch import nn
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CacheConfig, get_current_vllm_config
 from vllm.forward_context import ForwardContext, get_forward_context
+from vllm.lora.layers import BaseLayerWithLoRA
 from vllm.model_executor.layers.mla import MultiHeadLatentAttentionWrapper
 from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backend import AttentionMetadata
 
 from vllm_ascend.models.layer.attention.layer import DSAAttention
+from vllm_ascend.ops.rope_dsv4 import DSPARK_ROPE_DRAFT_INDEX, get_cos_and_sin_dsa
 
 
 @dataclass
@@ -76,8 +78,14 @@ class AscendDeepseekSparseAttention(MultiHeadLatentAttentionWrapper):
         prefix: str = "",
         *,
         register_inner_attention: bool = True,
+        output_projection_owner: nn.Module | None = None,
     ) -> None:
         nn.Module.__init__(self)
+        # Keep the canonical owner outside the module tree: registering a
+        # parent here would create a cycle and duplicate projection names.
+        self._output_projection_owner_ref = (
+            ref(output_projection_owner) if output_projection_owner is not None else None
+        )
         self.dim = dim
         self.n_heads = n_heads
         self.scale = scale
@@ -106,6 +114,7 @@ class AscendDeepseekSparseAttention(MultiHeadLatentAttentionWrapper):
         self.compressor = dsa_modules.compressor
         self.indexer_rotary_emb = dsa_modules.indexer_rotary_emb
         self.prefix = prefix
+        self.rope_update_layer_names: list[str] | None = None
 
         self.swa_cache_layer = dsa_modules.swa_cache_layer
 
@@ -159,10 +168,14 @@ class AscendDeepseekSparseAttention(MultiHeadLatentAttentionWrapper):
 
         output = torch.empty(output_shape, dtype=hidden_states.dtype, device=hidden_states.device)
 
-        # All DSA forward paths (attention + o_proj, including OTP HCCL
-        # collectives) run inside the dsa_forward custom op, which is required
-        # for ACL graph capture (registered with dispatch_key="PrivateUse1").
-        torch.ops.vllm.dsa_forward(hidden_states, output, self.prefix)
+        if self.rope_update_layer_names is not None:
+            get_cos_and_sin_dsa(
+                positions.long(),
+                use_cache=True,
+                draft_index=DSPARK_ROPE_DRAFT_INDEX,
+                layer_names=self.rope_update_layer_names,
+            )
+        dsa_forward(hidden_states, output, self.prefix)
 
         output = output.view(-1, output_shape[-1])
         return output
@@ -178,6 +191,22 @@ def dsa_forward(
     self = forward_context.no_compile_layers[layer_name]
     attn_metadata = forward_context.attn_metadata
 
+    # A fully qualified LoRA target can replace only the model's canonical
+    # projection, leaving this wrapper's aliases unchanged. Resolve from that
+    # owner before both profiling and inference; legacy callers use this layer.
+    owner_ref = getattr(self, "_output_projection_owner_ref", None)
+    projection_owner = self if owner_ref is None else owner_ref()
+    if projection_owner is None:
+        raise RuntimeError("The DSA output projection owner has been released.")
+    for name in ("wo_a", "wo_b"):
+        projection = getattr(projection_owner, name)
+        local_projection = getattr(self, name)
+        # Explicit alias targets remain valid when only the local alias was
+        # wrapped. A wrapped canonical projection takes precedence otherwise.
+        if not isinstance(projection, BaseLayerWithLoRA) and isinstance(local_projection, BaseLayerWithLoRA):
+            projection = local_projection
+        setattr(self.dsa_attn.impl, name, projection)
+
     if attn_metadata is None:
         # Profiling run: forward() handles OTP by running _forward_o_proj on a
         # zero input so HCCL collectives are captured by the ACL graph.
@@ -188,23 +217,6 @@ def dsa_forward(
 
     self.dsa_attn.impl.forward(self.dsa_attn.layer_name, hidden_states, kv_cache, attn_metadata, output)
     return
-
-
-def dsa_forward_fake(
-    hidden_states: torch.Tensor,
-    output: torch.Tensor,
-    layer_name: str,
-) -> None:
-    return
-
-
-direct_register_custom_op(
-    op_name="dsa_forward",
-    op_func=dsa_forward,
-    mutates_args=["output"],
-    fake_impl=dsa_forward_fake,
-    dispatch_key="PrivateUse1",
-)
 
 
 def _build_kv_cache(self, forward_context):

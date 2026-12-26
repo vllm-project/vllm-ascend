@@ -42,7 +42,6 @@ from torch import nn
 # vLLM #61392 switched DeepseekV4Config to the upstream Transformers class.
 from transformers import DeepseekV2Config, DeepseekV3Config, DeepseekV4Config
 from vllm._aiter_ops import rocm_aiter_ops
-from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, ParallelConfig, VllmConfig
 from vllm.distributed import (
     get_ep_group,
@@ -87,11 +86,14 @@ from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.attention.backends.mla.sparse_swa import DeepseekV4SWACache as VllmDeepseekV4SWACache
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import KVCacheSpec
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
 from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec
+from vllm_ascend.lora.custom_layer import AscendCompressorLinearWithLoRA, AscendDeepseekV4GroupedWoAWithLoRA
+from vllm_ascend.lora.utils import register_lora_wrappers
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_padding_mask,
@@ -99,6 +101,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_shard,
 )
 from vllm_ascend.models.deepseek_v4.compressor import Compressor
+from vllm_ascend.models.deepseek_v4.grouped_wo_a import AscendDeepseekV4GroupedWoA
 from vllm_ascend.models.deepseek_v4.indexer import DeepseekV4Indexer
 from vllm_ascend.ops.dsa import AscendDeepseekSparseAttention, DSAModules
 from vllm_ascend.ops.rope_dsv4 import ComplexExpRotaryEmbedding
@@ -109,7 +112,6 @@ from vllm_ascend.utils import (
     extract_dsv4_layer_index,
     get_dsv4_compress_ratio,
     speculator_uses_target_hidden_states,
-    vllm_version_is,
 )
 from vllm_ascend.worker.v2.pp_transport import (
     PPTransportDataType,
@@ -119,9 +121,6 @@ from vllm_ascend.worker.v2.pp_transport import (
 from vllm_ascend.worker.v2.pp_transport import (
     make_empty_intermediate_tensors as make_pp_empty_intermediate_tensors,
 )
-
-if not vllm_version_is("0.34.0"):
-    from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
 sequence_parallel_chunk = sp_shard
 
@@ -142,11 +141,9 @@ class AscendDeepseekV4SWACache(VllmDeepseekV4SWACache):
 
         self.block_size = DSV4_BLOCK_SIZES[cache_config.block_size][0][1]
 
-    if not vllm_version_is("0.34.0"):
-
-        def get_kv_cache_config(self, vllm_config: VllmConfig):
-            spec = self.get_kv_cache_spec(vllm_config)
-            return SlidingWindowManager.layer_config(spec, sliding_window=spec.sliding_window)
+    def get_kv_cache_config(self, vllm_config: VllmConfig):
+        spec = self.get_kv_cache_spec(vllm_config)
+        return SlidingWindowManager.layer_config(spec, sliding_window=spec.sliding_window)
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         # FP8 SWA cache row: quantMode=1 layout = 608 B/token (rope 128 +
@@ -498,6 +495,8 @@ class DeepseekV4Attention(nn.Module):
         reduce_results: bool = True,
     ) -> None:
         super().__init__()
+        if vllm_config.lora_config is not None:
+            AscendDeepseekV4GroupedWoAWithLoRA.validate_parallel_config(vllm_config.parallel_config)
         layer_idx = int(prefix.split(sep=".")[-2])
         self.layer_idx = layer_idx
         config_layer_idx = extract_dsv4_layer_index(config, prefix)
@@ -546,7 +545,7 @@ class DeepseekV4Attention(nn.Module):
             return_bias=False,
         )
         self.kv_norm = RMSNorm(self.head_dim, self.norm_eps)
-        self.wo_a = ColumnParallelLinear(
+        self.wo_a = AscendDeepseekV4GroupedWoA(
             self.n_heads * self.head_dim // self.n_groups,
             self.n_groups * config.o_lora_rank,
             bias=False,
@@ -678,6 +677,7 @@ class DeepseekV4Attention(nn.Module):
             quant_config=quant_config,
             # prefix=f'{prefix}.attn',
             prefix=f"{prefix}",
+            output_projection_owner=self,
         )
 
     def forward(
@@ -789,7 +789,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         llama_4_scaling: torch.Tensor | None = None,
         input_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        residual = hidden_states.clone()
+        residual = hidden_states
         full_num_tokens = positions.shape[0]
         hidden_states, post, comb = self.hc_pre(hidden_states, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base)
         hidden_states = self.input_layernorm(hidden_states)
@@ -805,7 +805,7 @@ class DeepseekV4DecoderLayer(nn.Module):
 
         hidden_states = self.hc_post(hidden_states, residual, post, comb)
 
-        residual = hidden_states.clone()
+        residual = hidden_states
         hidden_states, post, comb = self.hc_pre(hidden_states, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base)
         hidden_states = self.post_attention_layernorm(hidden_states)
         hidden_states = self.mlp(hidden_states, input_ids=input_ids)
@@ -814,7 +814,6 @@ class DeepseekV4DecoderLayer(nn.Module):
         return hidden_states, residual
 
 
-@support_torch_compile
 class DeepseekV4Model(nn.Module, EagleModelMixin):
     fall_back_to_pt_during_load = False
     # vLLM #50514 validates and relays the model's existing PP aux payload.
@@ -917,10 +916,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         if (
             get_pp_group().is_last_rank
             and spec_config is not None
-            and (
-                speculator_uses_target_hidden_states(spec_config)
-                or (vllm_version_is("0.34.0") and spec_config.uses_draft_model())
-            )
+            and speculator_uses_target_hidden_states(spec_config)
         ):
             # Bind the buffer before compilation: lazy allocation in forward
             # can leave FULL graph replay writing a different tensor from the
@@ -937,10 +933,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
     def hc_head(self, x: torch.Tensor, hc_fn: torch.Tensor, hc_scale: torch.Tensor, hc_base: torch.Tensor):
         shape, dtype = x.size(), x.dtype
         x = x.flatten(1).float()
-        x_norm = self.hc_norm(x)
-        mixes = torch.nn.functional.linear(x_norm, hc_fn)
+        mixes = torch.nn.functional.linear(self.hc_norm(x), hc_fn)
         pre = torch.sigmoid(mixes * hc_scale + hc_base) + self.hc_eps
-        y = torch.sum(pre.unsqueeze(-1) * x.view(shape), dim=1)
+        x = pre.unsqueeze(-1) * x.view(shape)
+        y = torch.sum(x, dim=1)
         return y.to(dtype)
 
     def forward(
@@ -956,11 +952,9 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 hidden_states = inputs_embeds
             else:
                 hidden_states = self.embed_input_ids(input_ids)
-            residual = None
         else:
             assert intermediate_tensors is not None
             hidden_states = intermediate_tensors["hidden_states"]
-            residual = None
         aux_hidden_states = get_pp_transport_tensors(
             intermediate_tensors,
             PPTransportDataType.AUX_HIDDEN_STATES,
@@ -971,8 +965,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 forward_context = get_forward_context()
                 forward_context.is_padding = sp_padding_mask(forward_context.is_padding, hidden_states)
             hidden_states = sp_shard(hidden_states)
-            # Non-first PP ranks receive None input_ids (the embedding was
-            # done upstream); only shard on the rank that owns the tokens.
+            # Keep routing IDs aligned with hidden states on every PP rank.
             if input_ids is not None:
                 input_ids = sp_shard(input_ids)
 
@@ -991,13 +984,14 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         if pp_group.is_first_rank:
             hidden_states = hidden_states.unsqueeze(1).repeat(1, self.hc_mult, 1)  # (b, s, h) -> (b, s, c, h)
         for layer in islice(self.layers, self.start_layer, self.end_layer):
-            hidden_states, residual = layer(
+            # Each layer merges its own residual in hc_post and starts with a fresh one.
+            hidden_states = layer(
                 positions,
                 hidden_states,
-                residual,
+                None,
                 llama_4_scaling,
                 input_ids=input_ids,
-            )
+            )[0]
             if layer.layer_idx + 1 in self.aux_hidden_state_layers:
                 aux_hidden_state = hidden_states.mean(dim=1)
                 if self.use_sequence_parallel_moe:
@@ -1081,6 +1075,8 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
         "gate_up_proj": ["gate_proj", "up_proj"],
     }
     model_cls = DeepseekV4Model
+    # Hash-MoE routing needs token IDs on later PP stages.
+    requires_raw_input_tokens = True
 
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_regex={re.compile(r"^(?!model)"): "model."},
@@ -1124,6 +1120,8 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
         # Set MoE hyperparameters
         self.num_moe_layers = self.config.num_hidden_layers
         self.set_moe_parameters()
+        if vllm_config.lora_config is not None:
+            register_lora_wrappers(AscendCompressorLinearWithLoRA, AscendDeepseekV4GroupedWoAWithLoRA)
 
     def set_moe_parameters(self):
         self.expert_weights = []

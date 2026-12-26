@@ -15,11 +15,26 @@
 # This file is a part of the vllm-ascend project.
 #
 
-FROM swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261203200000-950-openeuler24.03-py3.12
+FROM swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261222201300-950-openeuler24.03-py3.12
 
 WORKDIR /workspace
 
 SHELL ["/bin/bash", "-c"]
+
+# Install CANN 950 (A5) ops-transformer package.
+ARG TARGETPLATFORM
+RUN ARCH=${TARGETPLATFORM:-$(uname -m)}; \
+    case "$ARCH" in \
+        "linux/arm64"|"aarch64") \
+            OPS_TRANSFORMER_URL="https://ascend-ci.obs.cn-north-4.myhuaweicloud.com/package/master/20261224/aarch64/cann-950-ops-transformer_9.3.0_linux-aarch64.run" ;; \
+        "linux/amd64"|"x86_64") \
+            OPS_TRANSFORMER_URL="https://ascend-ci.obs.cn-north-4.myhuaweicloud.com/package/master/20261224/x86_64/cann-950-ops-transformer_9.3.0_linux-x86_64.run" ;; \
+        *) echo "Skipping unsupported architecture: $ARCH" && exit 0 ;; \
+    esac && \
+    wget --quiet "$OPS_TRANSFORMER_URL" -O /tmp/cann-950-ops-transformer.run && \
+    chmod +x /tmp/cann-950-ops-transformer.run && \
+    /tmp/cann-950-ops-transformer.run --full --quiet --install-for-all && \
+    rm -f /tmp/cann-950-ops-transformer.run
 
 # Install clang (for triton-ascend)
 RUN yum update -y && \
@@ -32,7 +47,7 @@ RUN python3 -m pip install 'modelscope<1.38' 'ray>=2.47.1,<=2.48.0' 'protobuf>3.
 
 # Install vLLM
 ARG VLLM_REPO=https://github.com/vllm-project/vllm.git
-ARG VLLM_TAG=v0.34.0
+ARG VLLM_TAG=v0.35.0
 ARG VLLM_COMMIT=""
 ARG PYTORCH_INDEX_URL="https://download.pytorch.org/whl/cpu/"
 ARG CARGO_BUILD_JOBS
@@ -94,6 +109,7 @@ esac
 # ===== Install FLA =====
 ARG FLA_VERSION="26.11.0.dev20261210"
 ARG FLA_PACKAGE="flash-linear-attention-npu-a5"
+ARG FLASHINFER_ASCEND_VERSION="0.1.0.dev20261225+master"
 ARG FLASH_ATTN_NPU_VERSION="0.6.0.post2"
 RUN export PIP_EXTRA_INDEX_URL="${ASCEND_INDEX_URL}" && \
     source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
@@ -108,6 +124,7 @@ RUN export PIP_EXTRA_INDEX_URL="${ASCEND_INDEX_URL}" && \
     # buildkitd node.
     FLASH_ATTN_BUILD_JOBS=4 FLASH_ATTN_BUILD_NPU=950 python3 -m pip install --no-build-isolation --no-deps \
         "flash-attn-npu==${FLASH_ATTN_NPU_VERSION}" && \
+    python3 -m pip install "flashinfer-ascend-a5==${FLASHINFER_ASCEND_VERSION}" && \
     # Install mooncake-transfer-engine-npu from the Ascend nightly mirror
     python3 -m pip install "mooncake-transfer-engine-npu===0.3.14.post1" && \
     python3 -m pip cache purge
@@ -124,19 +141,21 @@ RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     python3 -m pip cache purge
 
 # ===== Install deep-build wheels & precompiled JIT cache (Ascend 950 aarch64) =====
-# Published by https://github.com/vllm-ascend/deep-build CI to the Ascend PyPI repo.
-ARG DEEP_GEMM_ASCEND_VERSION="0.1.6+gfd5d22d.cann9.3.0.20261203200000"
-ARG DEEP_EP_ASCEND_VERSION="1.1.0+ga161447.cann9.3.0.20261203200000"
-ARG DEEP_SELECT_ASCEND_VERSION="1.0.0+gbfa4507.cann9.3.0.20261203200000"
-ARG FLASH_MLA_ASCEND_VERSION="0.1.0+gbfba1fd.cann9.3.0.20261203200000"
-ARG TILE_KERNELS_VERSION="2.2.0+g370fc7f.cann9.3.0.20261203200000"
-ARG DEEP_JIT_CACHE_A5_VERSION="26.12.0+cann9.3.0.20261203200000.tl0115"
+# Install deep-build wheels and deep-gemm-pod from the Ascend PyPI repository.
+ARG DEEP_GEMM_ASCEND_VERSION="0.1.6+gfd5d22d.p3.cann9.3.0.20261222201300"
+ARG DEEP_GEMM_POD_VERSION="0.1.6+gb2b3853.p3.cann9.3.0.20261222201300"
+ARG DEEP_EP_ASCEND_VERSION="1.1.0+ga161447.p3.cann9.3.0.20261222201300"
+ARG DEEP_SELECT_ASCEND_VERSION="1.0.0+gbfa4507.p3.cann9.3.0.20261222201300"
+ARG FLASH_MLA_ASCEND_VERSION="0.1.0+gbfba1fd.p3.cann9.3.0.20261222201300"
+ARG TILE_KERNELS_VERSION="2.2.0+g370fc7f.p3.cann9.3.0.20261222201300"
+ARG DEEP_JIT_CACHE_A5_VERSION="26.12.0+p3.cann9.3.0.20261222201300.tl0115"
 RUN case "$(uname -m)" in \
   aarch64) \
     source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     PIP_EXTRA_INDEX_URL="${ASCEND_INDEX_URL}" \
-    python3 -m pip install --no-deps --force-reinstall --only-binary=:all: \
+    python3 -m pip install --no-cache-dir --no-deps --force-reinstall --only-binary=:all: \
       "deep-gemm-ascend===${DEEP_GEMM_ASCEND_VERSION}" \
+      "deep-gemm-pod===${DEEP_GEMM_POD_VERSION}" \
       "deep-ep-ascend===${DEEP_EP_ASCEND_VERSION}" \
       "deep-select-ascend===${DEEP_SELECT_ASCEND_VERSION}" \
       "flash-mla-ascend===${FLASH_MLA_ASCEND_VERSION}" \
@@ -145,7 +164,7 @@ RUN case "$(uname -m)" in \
     ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_DIR)')" /opt/deep-build-cache && \
     install -d -m 1777 /tmp/deep_gemm_jit /tmp/deep_ep_jit && \
     TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -c \
-      "import deep_gemm, deep_ep, deep_select, flash_mla_ascend, tile_kernels, deep_jit_cache_a5" && \
+      "import deep_gemm, deep_gemm_pod, deep_ep, deep_select, flash_mla_ascend, tile_kernels, deep_jit_cache_a5" && \
     python3 -m pip cache purge ;; \
   *) echo "Skipping deep-build on $(uname -m)" ;; \
 esac

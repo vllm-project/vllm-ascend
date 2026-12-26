@@ -163,6 +163,8 @@ def test_kv_zeroing_preserves_only_async_loaded_groups(scheduler_cls, loaded_gro
             for index, dtype in enumerate([torch.float16, torch.float32])
         ],
     )
+    if not vllm_version_is("0.35.0"):
+        kv_cache_config.needs_kv_cache_zeroing = kv_cache_config.has_mixed_precision_kv_cache
     scheduler = scheduler_cls(
         vllm_config=config,
         kv_cache_config=kv_cache_config,
@@ -172,7 +174,7 @@ def test_kv_zeroing_preserves_only_async_loaded_groups(scheduler_cls, loaded_gro
     assert scheduler.needs_kv_cache_zeroing
     connector = MagicMock(spec=KVConnectorBase_V1)
     connector.get_num_new_matched_tokens.return_value = (2 * block_size, async_load)
-    if vllm_version_is("0.34.0"):
+    if vllm_version_is("0.35.0"):
         connector.get_loaded_kv_cache_group_ids.return_value = loaded_groups
     else:
         connector.get_loaded_kv_cache_group_ids_for_prefix.return_value = loaded_groups
@@ -195,14 +197,14 @@ def test_kv_zeroing_preserves_only_async_loaded_groups(scheduler_cls, loaded_gro
         assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
         assert request in scheduler.kv_holding_waiting
         assert request.request_id not in output.num_scheduled_tokens
-        if vllm_version_is("0.34.0"):
+        if vllm_version_is("0.35.0"):
             connector.get_loaded_kv_cache_group_ids.assert_called_once_with(request)
         else:
             connector.get_loaded_kv_cache_group_ids_for_prefix.assert_called_once_with(request, 2 * block_size)
     else:
         assert request.request_id in output.num_scheduled_tokens
         connector.get_loaded_kv_cache_group_ids.assert_not_called()
-        if not vllm_version_is("0.34.0"):
+        if not vllm_version_is("0.35.0"):
             connector.get_loaded_kv_cache_group_ids_for_prefix.assert_not_called()
 
     # A later local allocation must still be zeroed, even for a transferred group.

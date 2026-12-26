@@ -236,6 +236,26 @@ def test_preempt_offload_connector_scheduler_aligns_sliding_window_blocks():
     assert scheduler._align_group_block_ids(0, [7, 8], 0) == []
 
 
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Core plans PP stages on main")
+@pytest.mark.parametrize(("capacity", "blocks"), [(512, 4), (None, 12)])
+def test_preempt_offload_scheduler_sizes_tensor_free_pipeline_plan(capacity, blocks):
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheStage
+
+    plan = KVCacheConfig(
+        num_blocks=8,
+        kv_cache_groups=[],
+        kv_cache_tensors=[],
+        pipeline_stages=(
+            KVCacheStage(bytes_per_block=64, layers=frozenset({"first"})),
+            KVCacheStage(bytes_per_block=128, layers=frozenset({"last"})),
+        ),
+    )
+    cpu = PreemptOffloadScheduler._derive_cpu_config(plan, capacity, offload_host_memory_ratio=1.5)
+    assert cpu.num_blocks == blocks
+    assert cpu.kv_cache_tensors == []
+    assert plan.num_blocks == 8
+
+
 def test_preempt_offload_connector_cpu_config_uses_single_layer_tensor_layout():
     gpu_tensor = SimpleNamespace(
         size=1024,
@@ -247,6 +267,7 @@ def test_preempt_offload_connector_cpu_config_uses_single_layer_tensor_layout():
     gpu_config = SimpleNamespace(
         num_blocks=8,
         kv_cache_tensors=[gpu_tensor],
+        max_stage_bytes_per_block=128,
         kv_cache_groups=["group"],
     )
 
@@ -291,6 +312,7 @@ def test_preempt_offload_connector_cpu_config_preserves_layer_stride():
     gpu_config = SimpleNamespace(
         num_blocks=8,
         kv_cache_tensors=[gpu_tensor],
+        max_stage_bytes_per_block=128,
         kv_cache_groups=["group"],
     )
 
@@ -334,6 +356,7 @@ def test_preempt_offload_connector_cpu_config_uses_host_memory_ratio():
     gpu_config = SimpleNamespace(
         num_blocks=8,
         kv_cache_tensors=[gpu_tensor],
+        max_stage_bytes_per_block=128,
         kv_cache_groups=["group"],
     )
 
@@ -1328,6 +1351,10 @@ def test_pcp_offload_local_round_trip_waits_for_all_workers(pcp, tp, pp, dcp, sh
             )
         ],
     )
+    if not vllm_version_is("0.35.0"):
+        from vllm.v1.kv_cache_interface import KVCacheStage
+
+        kv_config.pipeline_stages = (KVCacheStage(bytes_per_block=1536, layers=frozenset({"layer"})),)
     # Keep the real CPU coordinator and block pool; avoid host-capacity probing.
     with (
         patch.object(PreemptOffloadScheduler, "_derive_cpu_config", return_value=kv_config),
@@ -1338,10 +1365,7 @@ def test_pcp_offload_local_round_trip_waits_for_all_workers(pcp, tp, pp, dcp, sh
         scheduler = PreemptOffloadScheduler(
             config, kv_config, cpu_capacity_bytes=1, enable_offload_prefix_caching=False
         )
-    if vllm_version_is("0.34.0"):
-        assert coordinator.call_args.kwargs["pcp_world_size"] == 1
-    else:
-        assert "pcp_world_size" not in coordinator.call_args.kwargs
+    assert "pcp_world_size" not in coordinator.call_args.kwargs
     assert coordinator.call_args.kwargs["dcp_world_size"] == dcp
     assert scheduler._expected_worker_count == tp * pp * pcp
     scheduler._gpu_block_pool = SimpleNamespace(

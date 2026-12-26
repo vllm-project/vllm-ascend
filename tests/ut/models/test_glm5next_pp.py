@@ -52,6 +52,19 @@ def _pp_group(*, is_first_rank: bool, is_last_rank: bool):
     return lambda: SimpleNamespace(is_first_rank=is_first_rank, is_last_rank=is_last_rank, world_size=2)
 
 
+def test_pp_skips_nonlocal_fp8_indexer_weights():
+    model = _stub_model(mhc=False)
+    model.config.n_routed_experts = None
+    model.layers = nn.ModuleList([nn.Identity(), PPMissingLayer()])
+    prefix = "layers.1.self_attn.indexer.wk."
+    weights = [
+        (prefix + "weight", torch.zeros(128, 128, dtype=torch.float8_e4m3fn)),
+        (prefix + "weight_scale_inv", torch.ones(1, 1)),
+    ]
+
+    assert model.load_weights(weights) == set()
+
+
 class _DeferredStateLayer(nn.Module):
     """Emulates an mHC decoder layer.
 
@@ -88,8 +101,8 @@ def test_spec_decode_pp_embedding_is_loaded_by_target(monkeypatch, pp_rank, draf
     group = SimpleNamespace(is_first_rank=pp_rank == 0, is_last_rank=pp_rank == 2, world_size=3)
     monkeypatch.setattr(glm5next_model, "get_pp_group", lambda: group)
     monkeypatch.setattr(parallel_state, "get_pp_group", lambda: group)
-    if vllm_version_is("0.34.0"):
-        monkeypatch.setattr(eagle_utils, "get_pp_group", lambda: group)
+    if vllm_version_is("0.35.0"):
+        monkeypatch.setattr(eagle_utils, "in_single_pp_stage", lambda: group.world_size > 1)
     else:
         monkeypatch.setattr(model_loader_utils, "get_model_cls", lambda _: SimpleNamespace(has_own_embed_tokens=False))
     monkeypatch.setattr(glm5next_model, "get_tensor_model_parallel_world_size", lambda: 1)

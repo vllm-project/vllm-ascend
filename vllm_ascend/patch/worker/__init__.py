@@ -43,6 +43,7 @@ else:
 # the MRv1-only vllm_ascend.sample package, so there is no rejection sampler
 # left to rebind on Ascend.
 
+import vllm_ascend.patch.worker.patch_deepseek_mtp  # noqa
 import vllm_ascend.patch.worker.patch_deepseek_v2  # noqa
 
 import vllm_ascend.patch.worker.patch_fused_moe  # noqa
@@ -58,7 +59,5 @@ import vllm_ascend.patch.worker.patch_model_runner  # noqa
 import vllm_ascend.patch.worker.patch_eagle_speculator  # noqa
 import vllm_ascend.patch.worker.patch_dflash_speculator  # noqa
 import vllm_ascend.patch.worker.patch_dspark  # noqa
-
-import vllm_ascend.patch.worker.patch_v2_static_kernel  # noqa
 
 import vllm_ascend.patch.worker.patch_external_weight_filter  # noqa

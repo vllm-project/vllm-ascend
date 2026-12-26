@@ -8,20 +8,27 @@ import pytest
 import torch
 from vllm.config import ParallelConfig
 from vllm.config.compilation import CUDAGraphMode
-from vllm.v1.attention.backend import AttentionBackend
+from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport
 from vllm.v1.attention.ops import metadata as upstream_metadata_ops
-from vllm.v1.kv_cache_interface import MLAAttentionSpec
-from vllm.v1.worker import cp_utils
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, MLAAttentionSpec
 from vllm.v1.worker.utils import AttentionGroup
 
+from tests.ut.attention.utils import BatchSpec, create_common_attn_metadata
 from tests.ut.models.qwen4_exp.test_gbsa_preparation import load_cpu_preparation
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
-from vllm_ascend.models.qwen4_exp import gbsa, input_adapter, model, qsa
+from vllm_ascend.models.qwen4_exp import gbsa, input_adapter, model, model_state, qsa
 from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
-from vllm_ascend.worker.v2.input_batch import AscendInputBatch
+from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
+
+if vllm_version_is("0.35.0"):
+    from vllm.v1.worker import cp_utils  # type: ignore[import-not-found]
+else:
+    from vllm.v1.worker.gpu import cp_utils
 
 
 @pytest.fixture(autouse=True)
@@ -368,9 +375,18 @@ def test_pcp_row_map_keeps_full_graph_padding_slots_as_destinations(monkeypatch)
         torch.testing.assert_close(call.args[1][-2:], torch.tensor([-1, -1]))
 
 
-def test_fused_prepare_zeros_gate_without_runtime_metadata(monkeypatch) -> None:
+@pytest.fixture
+def non_dcp_config():
+    return SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=None),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+    )
+
+
+def test_fused_prepare_zeros_gate_without_runtime_metadata(monkeypatch, non_dcp_config) -> None:
     layer = qsa.AscendQwen4ExpQSAAttention.__new__(qsa.AscendQwen4ExpQSAAttention)
     torch.nn.Module.__init__(layer)
+    layer.vllm_config = non_dcp_config
     monkeypatch.setattr(
         qsa,
         "get_forward_context",
@@ -548,7 +564,7 @@ def test_pcp_indexer_replaces_registered_cache_owners() -> None:
         assert cache.get_attn_backend().get_builder_cls() is qsa.AscendPCPQSAIndexerMetadataBuilder
 
 
-def test_pcp_indexer_global_write_invalidates_the_local_layout(monkeypatch) -> None:
+def test_pcp_indexer_global_write_invalidates_the_local_layout(monkeypatch, non_dcp_config) -> None:
     local_starts = torch.tensor([0, 2], dtype=torch.int32)
     global_starts = torch.tensor([0, 5], dtype=torch.int32)
     table = torch.tensor([[0]], dtype=torch.int32)
@@ -584,6 +600,7 @@ def test_pcp_indexer_global_write_invalidates_the_local_layout(monkeypatch) -> N
     common._num_computed_tokens_cache = torch.tensor([0])
     monkeypatch.setattr(qsa.QSAIndexerMetadataBuilder, "build", lambda *_: SimpleNamespace())
     builder = qsa.AscendPCPQSAIndexerMetadataBuilder.__new__(qsa.AscendPCPQSAIndexerMetadataBuilder)
+    builder.vllm_config = non_dcp_config
     builder.write_builder = Mock()
 
     builder.build(0, common)
@@ -606,22 +623,150 @@ def cpu_token_to_req(monkeypatch):
     monkeypatch.setattr(upstream_metadata_ops, "compute_token_to_req_indices", token_to_req)
 
 
-def test_qwen_model_state_scopes_full_graph_to_parent_build(monkeypatch):
-    state = AscendQwen4ExpModelState.__new__(AscendQwen4ExpModelState)
-    adapter = Mock()
-    state.qsa_prepared_input_adapter = adapter
-    observed = []
+@pytest.mark.parametrize("prefill", [True, False])
+def test_dcp_builders_use_owner_slots_and_global_history(cpu_token_to_req, monkeypatch, prefill):
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(decode_context_parallel_size=2, cp_kv_cache_interleave_size=128),
+        model_config=SimpleNamespace(max_model_len=512),
+        attention_config=SimpleNamespace(sparse_mla_prefill_workspace_factor=5),
+        scheduler_config=SimpleNamespace(max_num_seqs=1, max_num_batched_tokens=4),
+        speculative_config=None,
+        compilation_config=SimpleNamespace(static_forward_context={}),
+        num_speculative_tokens=0,
+    )
+    spec = MLAAttentionSpec(block_size=512, num_kv_heads=1, head_size=128, dtype=torch.bfloat16, tokens_per_state=4)
+    device = torch.device("cpu")
+    main = qsa.AscendQSAMetadataBuilder(spec, ["main"], config, device)
+    assert main.get_cudagraph_support(config, spec) == AttentionCGSupport.NEVER
+    assert not main.supports_draft_decode_metadata_update
+    assert qsa.AscendPCPQSAIndexerBackend.supports_dcp()
+    indexer = qsa.AscendPCPQSAIndexerMetadataBuilder(spec, ["indexer"], config, device)
+    raw_cache = qsa.AscendPCPQSARawKeyCache(
+        head_size=128,
+        dtype=torch.bfloat16,
+        cache_config=SimpleNamespace(block_size=512),
+        prefix="raw",
+        vllm_config=config,
+        compress_ratio=4,
+    )
+    raw_spec = raw_cache.get_kv_cache_config(config).spec
+    assert not raw_spec.dcp_sharded
+    raw_builder = qsa.AscendPCPQSAIndexerMetadataBuilder(raw_spec, ["raw"], config, device)
+    # Rank 0 reads the head and tail separately. Compression sees all four rows across the owner boundary.
+    indices = torch.tensor([0, 3] if prefill else [0])
+    slots = torch.tensor([126, 127, -1, -1] if prefill else [-1])
+    batch = AscendInputBatch.make_dummy(1, len(slots), AscendInputBuffers(1, 4, device), is_padding=False)
+    batch.is_prefilling_np[:] = prefill
+    batch.seq_lens.fill_(130 if prefill else 132)
+    batch.seq_lens_cpu_upper_bound = batch.seq_lens
+    batch.positions = torch.arange(126, 130) if prefill else torch.tensor([131])
+    local = BatchSpec([127, 130], [1, 1]) if prefill else BatchSpec([132], [1])
+    common = create_common_attn_metadata(local, spec.block_size, device)
+    common.is_prefilling = torch.full((len(local.seq_lens),), prefill)
+    common.block_table_tensor.zero_()
+    common.slot_mapping = slots[indices]
+    common.pcp_cache_group_idx = 0
+    common.pcp_context = AscendPCPAttentionContext(
+        global_batch=batch,
+        global_block_tables=(common.block_table_tensor[:1],),
+        global_slot_mappings=slots[None],
+        local_token_indices=indices,
+        hidden_restore_idx=torch.tensor([0, 2, 3, 1] if prefill else [0]),
+        local_to_global_req_indices=(0, 0) if prefill else None,
+    )
+    slot_kernel = Mock()
+    monkeypatch.setattr(qsa, "get_compressed_slot_mapping", slot_kernel)
+    main_view = main.build(0, common)
+    read = indexer.build(0, common)
+    raw = raw_builder.build(0, common)
+    assert not hasattr(raw, "qsa_dcp_batches") and slot_kernel.call_count == 1
+    write = read.write_metadata if prefill else read
+    assert hasattr(read, "write_metadata") == prefill
+    args, kwargs = slot_kernel.call_args
+    assert args[0] == len(slots) and kwargs["out"] is write.slot_mapping
+    assert kwargs["dcp_world_size"] == 2 and kwargs["cp_interleave"] == 128
+    torch.testing.assert_close(args[1], slots)
+    torch.testing.assert_close(main_view.slot_mapping, slots if prefill else common.slot_mapping)
+    _, _, index_view = read.qsa_dcp_batches[0].views[0]
+    _, _, attention_view = main_view.qsa_dcp_batches[0].views[0]
+    for view in (index_view, attention_view):
+        torch.testing.assert_close(view.query_start_loc, common.query_start_loc, check_dtype=False)
+    layer = SimpleNamespace(
+        layer_name="main",
+        rotary_emb=SimpleNamespace(),
+        topk_indices_buffer=torch.empty((len(indices), 7), dtype=torch.int32),
+        indexer=SimpleNamespace(
+            raw_key_cache=raw_cache,
+            compressed_key_cache=SimpleNamespace(prefix="indexer"),
+            index_n_heads=2,
+            index_head_dim=128,
+            compress_ratio=4,
+            token_topk=16,
+        ),
+    )
+    step_metadata = {"main": main_view, "raw": raw, "indexer": read}
+    adapter = input_adapter.Qwen4ExpPreparedInputAdapter([layer], max_num_tokens=len(indices))
+    adapter.prepare_attention_metadata(step_metadata, full_graph=False)
+    assert not hasattr(read, "qsa_lightning_v2_metadata") and not hasattr(main_view, "qsa_gbsa_metadata")
+    monkeypatch.delattr("vllm_ascend.ops.triton.qwen4_exp.prepare_qsa_visible_lengths_triton.prepare_qsa_lengths")
+    config.compilation_config.static_forward_context["main"] = layer
+    main.prepare_step_metadata(step_metadata, ["main"], len(indices), set())
+    torch.testing.assert_close(index_view.qsa_cu_seqlens_q, common.query_start_loc)
+    torch.testing.assert_close(index_view.qsa_compressed_lengths, read.seq_lens // 4)
+    torch.testing.assert_close(index_view.qsa_residual_lengths, read.seq_lens % 4)
+    assert index_view.qsa_score_weights.shape == (len(indices), 2)
+    if prefill:
+        (prepared,) = attention_view.qsa_request_plan.prepared_union_batches
+        torch.testing.assert_close(prepared.block_table, attention_view.block_table)
+        assert prepared.sparse_counts.tolist() == [[4, 4]]
+        torch.testing.assert_close(prepared.seq_lens, read.seq_lens)
+    else:
+        assert not main_view.qsa_dcp_prefill_views
+
+
+@pytest.mark.parametrize("speculative_config", [None, SimpleNamespace(method="mtp")])
+def test_qwen_model_state_scopes_indexer_metadata_to_runtime_mode(monkeypatch, speculative_config):
+    def init_parent(state, *args):
+        state.uses_ngram_embedding = False
+        state.max_num_tokens = 4
+
+    monkeypatch.setattr(model_state.Qwen4ExpModelState, "__init__", init_parent)
+    layer = SimpleNamespace(layer_name="qsa", rotary_emb=None, hisparse_cache=object())
+    monkeypatch.setattr("vllm.config.get_layers_from_vllm_config", lambda *_: {"qsa": layer})
+    config = SimpleNamespace(
+        speculative_config=speculative_config,
+        compilation_config=SimpleNamespace(max_cudagraph_capture_size=4),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, data_parallel_size=1, tensor_parallel_size=1),
+    )
+    state = AscendQwen4ExpModelState(config, torch.nn.Identity(), None, torch.device("cpu"))
+    state.vllm_config = config
+    state.qsa_prepared_input_adapter = Mock()
 
     def build(*args, **kwargs):
-        observed.append(qsa._qsa_full_graph_replay.get())
-        return {}
+        return {"scope": qsa._qsa_metadata_options.get()}
 
     monkeypatch.setattr(AscendMambaHybridModelState, "prepare_attn", build)
-    state.prepare_attn(None, CUDAGraphMode.FULL)
-    assert not qsa._qsa_full_graph_replay.get()
-    state.prepare_attn(None, cudagraph_mode=CUDAGraphMode.NONE)
-    assert observed == [True, False]
-    assert [call.kwargs["full_graph"] for call in adapter.prepare_attention_metadata.call_args_list] == observed
+
+    def prepare(batch, mode, *args, **kwargs):
+        metadata = state.prepare_attn(batch, mode, (), torch.empty(0), [], KVCacheConfig(0, [], []), *args, **kwargs)
+        full_graph, use_triton = metadata["scope"]
+        assert full_graph == (mode == CUDAGraphMode.FULL)
+        state.qsa_prepared_input_adapter.prepare_attention_metadata.assert_called_with(metadata, full_graph=full_graph)
+        assert qsa._qsa_metadata_options.get() == (False, False)
+        return use_triton
+
+    batch = SimpleNamespace(is_dummy=False, num_tokens=2, num_tokens_after_padding=2)
+    padded = SimpleNamespace(is_dummy=False, num_tokens=3, num_tokens_after_padding=4)
+    idle = SimpleNamespace(is_dummy=True)
+    assert prepare(batch, CUDAGraphMode.NONE)
+    assert prepare(batch, CUDAGraphMode.FULL)
+    assert not prepare(padded, CUDAGraphMode.FULL)
+    assert not prepare(batch, CUDAGraphMode.FULL, for_capture=True)
+    assert not prepare(batch, CUDAGraphMode.FULL, True)
+    assert not prepare(idle, CUDAGraphMode.FULL)
+    config.parallel_config.data_parallel_size = 4
+    assert prepare(padded, CUDAGraphMode.FULL)
+    assert prepare(idle, CUDAGraphMode.FULL, for_capture=True)
 
 
 @pytest.mark.parametrize("full_graph", [True, False])
@@ -655,6 +800,7 @@ def test_qsa_decode_maps_only_live_rows(cpu_token_to_req, full_graph, live_reqs)
         )
     ]
     starts = torch.arange(0, 57, 4, dtype=torch.int32)
+    kv_group = KVCacheGroup.from_layers({"layer": FullAttentionManager.layer_config(spec)})
     with qsa.qsa_metadata_build_scope(full_graph=full_graph):
         metadata = build_attn_metadata(
             attn_groups=[groups],
@@ -670,7 +816,7 @@ def test_qsa_decode_maps_only_live_rows(cpu_token_to_req, full_graph, live_reqs)
             is_prefilling=torch.zeros(14, dtype=torch.bool),
             block_tables=(torch.zeros((14, 7), dtype=torch.int32),),
             slot_mappings=(torch.arange(56),),
-            kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]),
+            kv_cache_config=KVCacheConfig(1, [], [kv_group]),
             full_graph_mode=full_graph,
         )
     assert metadata["indexer"].num_actual_tokens == metadata["main"].num_actual_tokens == expected_rows
@@ -693,8 +839,6 @@ def test_pcp_qsa_full_graph_keeps_capture_and_replay_extents(monkeypatch, cpu_to
     global_table = torch.tensor([[3], [4], [0], [0]], dtype=torch.int32)
     global_slots = torch.full((1, 4), -1, dtype=torch.long)
     restore = torch.arange(4)
-    main_builder = object.__new__(qsa.AscendQSAMetadataBuilder)
-    main_builder.vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
     kv_cache_spec = MLAAttentionSpec(
         block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16, tokens_per_state=4
     )
@@ -702,11 +846,15 @@ def test_pcp_qsa_full_graph_keeps_capture_and_replay_extents(monkeypatch, cpu_to
         kv_cache_spec,
         ["indexer"],
         SimpleNamespace(
+            compilation_config=SimpleNamespace(static_forward_context={}),
             scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=4),
             speculative_config=None,
             parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         ),
         torch.device("cpu"),
+    )
+    main_builder = qsa.AscendQSAMetadataBuilder(
+        kv_cache_spec, ["main"], indexer_builder.vllm_config, torch.device("cpu")
     )
 
     monkeypatch.setattr(
@@ -729,7 +877,8 @@ def test_pcp_qsa_full_graph_keeps_capture_and_replay_extents(monkeypatch, cpu_to
             ("indexer", qsa.AscendPCPQSAIndexerBackend, indexer_builder),
         )
     ]
-    cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=None)])
+    kv_group = KVCacheGroup.from_layers({"layer": FullAttentionManager.layer_config(kv_cache_spec)})
+    cache_config = KVCacheConfig(1, [], [kv_group])
 
     for capture in (True, False):
         global_live_tokens = 4 if capture else max(local_live_tokens, 1)
@@ -864,22 +1013,25 @@ def test_qsa_kv_store_keeps_page_stride_with_multiple_heads(monkeypatch, is_hnd:
 
 
 @pytest.mark.parametrize(
-    "enable_dbo,ubatch_size,pcp_size,expected_sharing",
+    "enable_dbo,ubatch_size,pcp_size,dcp_size,expected_sharing",
     [
-        pytest.param(False, 0, 1, True, id="ordinary-decode"),
-        pytest.param(False, 2, 1, False, id="explicit-ubatching"),
-        pytest.param(True, 0, 1, False, id="dbo"),
-        pytest.param(False, 0, 2, False, id="pcp"),
+        pytest.param(False, 0, 1, 1, True, id="ordinary-decode"),
+        pytest.param(False, 2, 1, 1, False, id="explicit-ubatching"),
+        pytest.param(True, 0, 1, 1, False, id="dbo"),
+        pytest.param(False, 0, 2, 1, False, id="pcp"),
+        pytest.param(False, 0, 2, 2, False, id="pcp-axis-dcp"),
     ],
 )
-def test_target_topk_sharing_respects_parallel_modes(monkeypatch, enable_dbo, ubatch_size, pcp_size, expected_sharing):
+def test_target_topk_sharing_respects_parallel_modes(
+    monkeypatch, enable_dbo, ubatch_size, pcp_size, dcp_size, expected_sharing
+):
     # Bypass unrelated distributed config validation while retaining the real
     # upstream use_ubatching property used by the target constructor.
     parallel_config = object.__new__(ParallelConfig)
     parallel_config.enable_dbo = enable_dbo
     parallel_config.ubatch_size = ubatch_size
     parallel_config.prefill_context_parallel_size = pcp_size
-    parallel_config.decode_context_parallel_size = 1
+    parallel_config.decode_context_parallel_size = dcp_size
     parallel_config.tensor_parallel_size = 1
     config = SimpleNamespace(
         attention_config=SimpleNamespace(hisparse_config=None),
@@ -892,7 +1044,11 @@ def test_target_topk_sharing_respects_parallel_modes(monkeypatch, enable_dbo, ub
     def init_attention(self, *, vllm_config, **kwargs):
         torch.nn.Module.__init__(self)
         assert vllm_config.parallel_config.prefill_context_parallel_size == 1
-        self.indexer = SimpleNamespace(configure_pcp_cache_backends=Mock(), configure_cache_format=Mock())
+        assert vllm_config.parallel_config.decode_context_parallel_size == 1
+        self.attn_output_gate = True
+        self.indexer = SimpleNamespace(
+            configure_pcp_cache_backends=Mock(), configure_cache_format=Mock(), compress_ratio=4
+        )
         self.register_buffer("topk_indices_buffer", torch.empty(8, 4, dtype=torch.int32), persistent=False)
 
     def init_backbone(self, **kwargs):
@@ -908,7 +1064,9 @@ def test_target_topk_sharing_respects_parallel_modes(monkeypatch, enable_dbo, ub
     first = model.AscendQwen4ExpModel(vllm_config=config)
     buffers = [attention.topk_indices_buffer for attention in first.layers]
     assert config.parallel_config.prefill_context_parallel_size == pcp_size
+    assert config.parallel_config.decode_context_parallel_size == dcp_size
     for layer in first.layers:
+        assert layer.qsa_kv_format is qsa.QSAKVCacheFormat.BF16
         if pcp_size > 1:
             layer.indexer.configure_pcp_cache_backends.assert_called_once_with(config)
         else:
@@ -1006,7 +1164,7 @@ def test_main_fused_norm_rope_requires_contiguous_qkv(monkeypatch, layout, bundl
 
 
 @pytest.mark.parametrize("layout", ["PA_BBND", "PA_BNBD"])
-def test_packed_qsa_dispatch_consumes_prepared_request_metadata(monkeypatch, layout):
+def test_packed_qsa_dispatch_consumes_prepared_request_metadata(monkeypatch, layout, non_dcp_config):
     monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
     starts = torch.tensor([0, 3, 5], dtype=torch.int32)
     seq_lens = torch.tensor([6, 9], dtype=torch.int32)
@@ -1023,8 +1181,7 @@ def test_packed_qsa_dispatch_consumes_prepared_request_metadata(monkeypatch, lay
         slot_mapping=torch.arange(5),
         is_prefilling=torch.zeros(2, dtype=torch.bool),
     )
-    config = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config=None))
-    builder = qsa.AscendQSAMetadataBuilder(None, ["main"], config, torch.device("cpu"))
+    builder = qsa.AscendQSAMetadataBuilder(None, ["main"], non_dcp_config, torch.device("cpu"))
     main = builder.build(0, common)
     raw = SimpleNamespace(
         token_to_req=torch.tensor([0, 0, 0, 1, 1]),
@@ -1048,7 +1205,7 @@ def test_packed_qsa_dispatch_consumes_prepared_request_metadata(monkeypatch, lay
     monkeypatch.setattr(input_adapter, "generic_block_sparse_attention_metadata", generate)
     monkeypatch.setattr(gbsa, "generic_block_sparse_attention", attention)
     monkeypatch.setattr(gbsa, "prepare_qsa_gbsa_inputs", load_cpu_preparation())
-    adapter = input_adapter.Qwen4ExpPreparedInputAdapter([])
+    adapter = input_adapter.Qwen4ExpPreparedInputAdapter([], max_num_tokens=query.shape[0])
     adapter._prepare_gbsa(layer, main, raw, full_graph=False, prepared_this_step={})
     impl = qsa.AscendQSAImpl(2, 128, 128**-0.5, 1, "auto")
     impl._dispatch_qsa(

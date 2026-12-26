@@ -12,7 +12,7 @@ from vllm_ascend.utils import vllm_version_is
 
 
 def test_upstream_uva_helper_uses_npu_platform(monkeypatch) -> None:
-    if vllm_version_is("0.34.0"):
+    if vllm_version_is("0.35.0"):
         assert upstream_torch_utils.get_accelerator_view_from_cpu_tensor == (
             NPUPlatform.get_accelerator_view_from_cpu_tensor
         )

@@ -10,11 +10,15 @@ import pytest
 import torch
 from vllm.compilation import breakable_cudagraph
 from vllm.config.compilation import CUDAGraphMode
+from vllm.v1.worker.gpu import cudagraph_utils
+from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import TargetDependentARSpeculator
 
 from vllm_ascend import ascend_forward_context as afc
 from vllm_ascend.compilation import breakable_aclgraph
 from vllm_ascend.device.hardware_profile import MoECommPolicy
 from vllm_ascend.quantization.quant_type import QuantType
+from vllm_ascend.worker.v2 import aclgraph_utils
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph import (
     AutoRegressiveAclGraphManager,
     CudaGraphManager,
@@ -46,6 +50,84 @@ def _graph_config(pcp_size: int = 1) -> SimpleNamespace:
 
 def _query_shape(query_len):
     return {"decode_query_lens": {query_len: 8}}
+
+
+@pytest.mark.parametrize("case", ["shared", "no_pcp", "dflash", "no_graphs"])
+def test_target_capture_orders_pcp_input_reuse(case):
+    manager = aclgraph_utils.ModelAclGraphManager.__new__(aclgraph_utils.ModelAclGraphManager)
+    manager.capture_stream = None
+    capture_stream = object()
+    pcp_manager = None if case == "no_pcp" else object()
+    if case == "dflash":
+        speculator = MagicMock(spec=DFlashSpeculator)
+    else:
+        speculator = MagicMock(spec=TargetDependentARSpeculator)
+        speculator.prefill_cudagraph_manager = MagicMock(spec=SpeculatorCudaGraphManager)
+        speculator.prefill_cudagraph_manager.needs_capture.return_value = case != "no_graphs"
+    manager.model_runner = SimpleNamespace(speculator=speculator)
+
+    def capture(*args, **kwargs):
+        manager.capture_stream = capture_stream
+
+    with (
+        patch.object(aclgraph_utils.ModelCudaGraphManager, "capture", side_effect=capture),
+        patch.object(aclgraph_utils, "communicator_switch", return_value=nullcontext()),
+        patch.object(torch, "npu", create=True) as npu,
+    ):
+        manager.capture(torch.nn.Identity(), SimpleNamespace(), None, None, None, [], None, pcp_manager=pcp_manager)
+
+    wait_stream = npu.current_stream.return_value.wait_stream
+    if case == "shared":
+        wait_stream.assert_called_once_with(capture_stream)
+    else:
+        wait_stream.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("static_kernel", "npugraph_ex", "expect_prepare"),
+    [(True, False, True), (False, False, False), (True, True, False)],
+)
+def test_full_capture_static_kernel_warmup(static_kernel, npugraph_ex, expect_prepare):
+    desc = cudagraph_utils.BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=1, num_reqs=1)
+    manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
+    manager.device = torch.device("cpu")
+    manager._capture_descs = {CUDAGraphMode.FULL: [desc]}
+    manager._max_full_descs_to_capture = None
+    manager._capture_mem_samples = None
+    manager.ubatch_runner = None
+    manager.graphs = {}
+    manager.pool = None
+    manager.vllm_config = MagicMock()
+    manager.compilation_config = manager.vllm_config.compilation_config
+    manager.max_num_reqs = 1
+    config = SimpleNamespace(enable_static_kernel=static_kernel, enable_npugraph_ex=npugraph_ex)
+    warmup_forward, capture_forward = MagicMock(), MagicMock()
+    factory = MagicMock(side_effect=[warmup_forward, capture_forward])
+
+    with (
+        patch.object(
+            aclgraph_utils, "get_ascend_config", return_value=SimpleNamespace(ascend_compilation_config=config)
+        ),
+        patch.object(
+            aclgraph_utils, "prepare_static_kernels", side_effect=lambda forward, _: forward(CUDAGraphMode.NONE)
+        ) as prepare,
+        patch.object(cudagraph_utils, "graph_capture"),
+        patch.object(cudagraph_utils, "capture_pool"),
+        patch.object(cudagraph_utils, "current_stream"),
+        patch.object(cudagraph_utils, "get_offloader"),
+        patch.object(cudagraph_utils, "is_global_first_rank", return_value=False),
+        patch.object(cudagraph_utils, "compilation_counter"),
+        patch.object(torch.cuda, "graph"),
+        patch.object(torch.cuda, "CUDAGraph"),
+    ):
+        CudaGraphManager.capture(manager, factory)
+
+    if expect_prepare:
+        prepare.assert_called_once_with(warmup_forward, config)
+    else:
+        prepare.assert_not_called()
+    warmup_forward.assert_called_once_with(CUDAGraphMode.NONE)
+    capture_forward.assert_called_once_with(CUDAGraphMode.FULL)
 
 
 def _native_parent_init(self, config, device, mode, decode_query_lens, *, decode_request_sizes, **kwargs):
@@ -165,6 +247,7 @@ def test_init_draft_decode_graph():
     assert manager.is_draft_model_prefill is False
 
 
+@pytest.mark.parametrize("enable_lora", [False, True])
 @pytest.mark.parametrize(
     ("is_prefill", "query_len", "request_sizes", "draft_quant_type", "full_tokens"),
     [
@@ -176,9 +259,13 @@ def test_init_draft_decode_graph():
     ],
 )
 def test_a5_draft_full_graph_uses_descriptor_tokens(
-    monkeypatch, is_prefill, query_len, request_sizes, draft_quant_type, full_tokens
+    monkeypatch, is_prefill, query_len, request_sizes, draft_quant_type, full_tokens, enable_lora
 ):
     config = _graph_config()
+    if enable_lora:
+        config.lora_config = SimpleNamespace()
+        # All FULL descriptors can use AllGather, including mixed-quantization drafts.
+        full_tokens = {size * query_len for size in request_sizes}
     config.parallel_config.enable_expert_parallel = True
     config.parallel_config.tensor_parallel_size = 1
     config.parallel_config.world_size_across_dp = 8
@@ -224,6 +311,41 @@ def test_a5_draft_full_graph_uses_descriptor_tokens(
         desc = manager.dispatch(reqs, tokens, uniform_token_count=query_len, num_active_loras=0)
         assert desc.cg_mode == (CUDAGraphMode.FULL if tokens in full_tokens else CUDAGraphMode.NONE)
         assert (desc.num_reqs, desc.num_tokens) == (reqs, tokens)
+
+
+def test_fused_decode_capture_and_replay_delegate_to_upstream():
+    manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
+    manager.speculator = SimpleNamespace(
+        supports_decode_metadata_update=True,
+        speculative_config=SimpleNamespace(uses_dynamic_speculative_decoding=lambda: True),
+        build_draft_attn_metadatas=MagicMock(),
+    )
+    manager.is_draft_model_prefill = False
+    args = tuple(object() for _ in range(6))
+    with (
+        patch(
+            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.communicator_switch",
+            return_value=nullcontext(),
+        ),
+        patch(
+            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.model_capture_wrapper",
+            return_value=nullcontext(),
+        ),
+        patch.object(SpeculatorCudaGraphManager, "capture", autospec=True) as capture,
+    ):
+        manager.capture(*args)
+    capture.assert_called_once_with(
+        manager,
+        *args,
+        progress_bar_desc="Capturing CUDA graphs",
+        specialize_spec_tokens=True,
+    )
+    manager.update_stream = None
+    desc = MagicMock()
+    with patch.object(SpeculatorCudaGraphManager, "run_fullgraph", autospec=True, return_value="result") as replay:
+        assert manager.run_fullgraph(desc) == "result"
+    replay.assert_called_once_with(manager, desc)
+    manager.speculator.build_draft_attn_metadatas.assert_not_called()
 
 
 @pytest.mark.parametrize("warmup", [False, True])
@@ -297,7 +419,7 @@ def test_capture_draft_prefill_prepares_pcp_inputs_and_runs_forward(warmup, veri
 def test_capture_draft_decode_prepares_inputs_and_runs_forward():
     """Verify draft decode capture prepares inputs and invokes the forward path."""
     manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
-    manager.speculator = SimpleNamespace(num_speculative_steps=3)
+    manager.speculator = SimpleNamespace(num_speculative_steps=3, supports_decode_metadata_update=False)
     manager.is_draft_model_prefill = False
     manager.max_num_reqs = 3
     # vLLM #53934 turned `dp_size` into a read-only property backed by
