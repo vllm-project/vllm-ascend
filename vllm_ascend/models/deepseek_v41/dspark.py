@@ -680,9 +680,17 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
                 break
             else:
                 if "attn_sink" in name:
-                    narrow = loaded_weight[head_start:head_end]
-                    with torch.no_grad():
-                        params_dict[name].copy_(narrow)
+                    param = params_dict[name]
+                    if getattr(param, "_vllm_flashmla_padded_sink", False):
+                        # Native FlashMLA pads the draft sink to the fused
+                        # kernel head width; load the full global tensor via
+                        # the parameter's TP loader so padding slots stay -inf.
+                        weight_loader = getattr(param, "weight_loader", default_weight_loader)
+                        weight_loader(param, loaded_weight)
+                    else:
+                        narrow = loaded_weight[head_start:head_end]
+                        with torch.no_grad():
+                            param.copy_(narrow)
                     loaded_params.add(name)
                     continue
                 param = params_dict[name]

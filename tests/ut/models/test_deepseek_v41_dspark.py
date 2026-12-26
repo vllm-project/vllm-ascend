@@ -691,6 +691,46 @@ def test_context_wkv_weights_load_into_the_matching_merged_shard(monkeypatch, na
     assert packed == ([list(layers.values())] if native_flashmla else [])
 
 
+def test_dspark_padded_attn_sink_uses_padded_tp_loader(monkeypatch):
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+    from vllm_ascend.models.deepseek_v41 import input_projections
+
+    module = deepseek_v41_dspark_module
+    weights_module = deepseek_v41_module
+    monkeypatch.setattr(weights_module, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(weights_module, "get_tensor_model_parallel_rank", lambda: 1)
+    monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(module, "get_tensor_model_parallel_rank", lambda: 1)
+    monkeypatch.setattr(module, "process_eagle_weight", lambda *_: None)
+    monkeypatch.setattr(input_projections, "prepare_flashmla_input_projections", lambda collected: None)
+
+    sink = weights_module.make_flashmla_attention_sink(64)
+    params = {"model.layers.40.self_attn.attn_sink": sink}
+    layers = torch.nn.ModuleDict({"40": torch.nn.Module()})
+    backend = AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41
+    model = SimpleNamespace(
+        model=SimpleNamespace(
+            num_dspark_layers=1,
+            get_expert_mapping=lambda: [],
+            layers=layers,
+            vllm_config=SimpleNamespace(attention_config=SimpleNamespace(backend=backend)),
+        ),
+        config=SimpleNamespace(num_attention_heads=64),
+        rotation_path=None,
+        named_parameters=lambda: params.items(),
+    )
+    model._remap_dspark_name = lambda name: "model.layers.40.self_attn.attn_sink"
+
+    weight = torch.arange(64, dtype=torch.float32)
+    loaded_params = DSparkDeepseekV41ForCausalLM.load_weights(model, [("mtp.0.attn.attn_sink", weight)])
+
+    assert loaded_params == {"model.layers.40.self_attn.attn_sink"}
+    expected = torch.full((64,), -float("inf"))
+    expected[:32] = weight[32:64]
+    torch.testing.assert_close(sink.data, expected)
+
+
 @pytest.mark.parametrize("native_flashmla", [True, False])
 def test_context_kv_uses_one_stacked_wkv_projection(monkeypatch, native_flashmla):
     from vllm_ascend.models.deepseek_v41 import flashmla_kv

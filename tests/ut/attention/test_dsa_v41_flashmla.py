@@ -154,7 +154,7 @@ def test_flashmla_multistream_finishes_swa_before_compressed_cache(monkeypatch, 
     impl.multistream_dsv4_dsa_overlap = True
     impl.role = SimpleNamespace(is_index_source=False)
     hidden = torch.ones(1, 4)
-    q = torch.ones(1, 1, 4)
+    q = torch.ones(1, 64, 4)
     projected = (hidden, hidden) if path == "projected" else None
     swa = SimpleNamespace(num_actual_tokens=1, num_decodes=0, global_metadata=None, positions=None)
     metadata = SimpleNamespace(swa=swa, rope=lambda *_: (None, None))
@@ -168,7 +168,7 @@ def test_flashmla_multistream_finishes_swa_before_compressed_cache(monkeypatch, 
     monkeypatch.setattr(impl, "_prepare_compressed_cache", effects.compress)
     monkeypatch.setattr(impl, "_write_swa_cache", effects.write)
 
-    attn = SimpleNamespace(rotary_emb=SimpleNamespace(layername="test"))
+    attn = SimpleNamespace(rotary_emb=SimpleNamespace(layername="test"), n_local_heads=64)
     if projected is not None:
         stream = Mock()
         monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda: stream), raising=False)
@@ -802,3 +802,325 @@ def test_decode_replay_prefix_views_cache_multiple_buckets_and_evict():
     rebound = cache.get((replacement,), 4)
     assert rebound is not v4
     assert rebound[0].data_ptr() == replacement.data_ptr()
+
+
+def _flashmla_validation_inputs(
+    monkeypatch,
+    *,
+    tp=1,
+    block_size=128,
+    pp=1,
+    pcp=1,
+    dcp=1,
+    sp=False,
+    oproj_tp=1,
+    num_heads=64,
+    head_dim=512,
+    rope_dim=64,
+    o_groups=8,
+    packed=True,
+):
+    vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=tp,
+            pipeline_parallel_size=pp,
+            prefill_context_parallel_size=pcp,
+            decode_context_parallel_size=dcp,
+            use_sequence_parallel_moe=sp,
+        ),
+        cache_config=SimpleNamespace(block_size=block_size),
+        model_config=SimpleNamespace(max_model_len=1024),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=2048),
+        attention_config=SimpleNamespace(sparse_mla_prefill_workspace_factor=2),
+    )
+    config = SimpleNamespace(
+        num_attention_heads=num_heads,
+        head_dim=head_dim,
+        qk_rope_head_dim=rope_dim,
+        o_groups=o_groups,
+        sliding_window=128,
+        compress_ratios=(0, 1, 2),
+        num_hidden_layers=3,
+        index_topk=512,
+    )
+    ascend_config = SimpleNamespace(
+        finegrained_tp_config=SimpleNamespace(oproj_tensor_parallel_size=oproj_tp),
+    )
+    monkeypatch.setattr(dsa_v41_flashmla, "uses_a5_packed_cache", lambda: packed)
+    monkeypatch.setattr(dsa_v41_flashmla, "get_ascend_config", lambda: ascend_config)
+    return vllm_config, config
+
+
+@pytest.mark.parametrize("tp", [1, 2, 4, 8])
+def test_flashmla_validate_accepts_tensor_parallel_sizes(monkeypatch, tp):
+    vllm_config, config = _flashmla_validation_inputs(monkeypatch, tp=tp)
+    workspace = dsa_v41_flashmla.validate_flashmla_config(vllm_config, config)
+    assert workspace.kv_rows == 2048 and workspace.query_rows == 2048 and workspace.index_width == 640
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"tp": 16},
+        {"tp": 3},
+        {"block_size": 64},
+        {"pp": 2},
+        {"pcp": 2},
+        {"dcp": 2},
+        {"sp": True},
+        {"oproj_tp": 2},
+        {"num_heads": 32},
+        {"head_dim": 256},
+        {"rope_dim": 32},
+        {"o_groups": 4},
+        {"packed": False},
+    ],
+)
+def test_flashmla_validate_rejects_unsupported_parallel_or_model_config(monkeypatch, overrides):
+    vllm_config, config = _flashmla_validation_inputs(monkeypatch, **overrides)
+    with pytest.raises(ValueError, match="TP in"):
+        dsa_v41_flashmla.validate_flashmla_config(vllm_config, config)
+
+
+@pytest.mark.parametrize(
+    ("num_heads", "expected"),
+    [(8, 64), (16, 64), (32, 64), (64, 64), (65, 128), (128, 128)],
+)
+def test_flashmla_padded_q_head_width_matches_upstream_rule(num_heads, expected):
+    assert dsa_v41_flashmla.get_padded_num_q_heads(num_heads) == expected
+
+
+def test_flashmla_padded_q_head_width_rejects_too_many_heads():
+    with pytest.raises(ValueError, match="at most 128"):
+        dsa_v41_flashmla.get_padded_num_q_heads(129)
+
+
+@pytest.mark.parametrize("heads", [8, 16, 32, 64])
+def test_flashmla_pad_q_heads_zero_pads_tail(heads):
+    q = torch.randn(2, heads, 16)
+    padded = dsa_v41_flashmla.pad_q_heads(q, 64)
+    assert padded.shape == (2, 64, 16) and padded.is_contiguous()
+    torch.testing.assert_close(padded[:, :heads], q)
+    assert torch.count_nonzero(padded[:, heads:]) == 0
+    if heads == 64:
+        assert padded is q
+
+
+def test_flashmla_pad_q_heads_rejects_too_wide_q():
+    with pytest.raises(ValueError, match="Cannot pad"):
+        dsa_v41_flashmla.pad_q_heads(torch.zeros(1, 128, 16), 64)
+
+
+@pytest.mark.parametrize(
+    ("tp", "local_groups", "recompute", "fused"),
+    [
+        (1, 8, True, True),
+        (1, 8, False, False),
+        (2, 4, True, False),
+        (4, 2, True, False),
+        (8, 1, True, False),
+        (8, 1, False, False),
+    ],
+)
+def test_flashmla_configures_fused_wo_only_for_full_eight_groups(monkeypatch, tp, local_groups, recompute, fused):
+    monkeypatch.setattr(dsa_v41_flashmla, "is_pd_decode_recompute_scheduler_enabled", lambda _: recompute)
+    scheme = object.__new__(AscendW8A8MXFP8DSDynamicLinearMethod)
+    scheme.quant_method = None
+    scheme.block_size = 32
+    wo_a_method = AscendLinearMethod(scheme)
+    wo_b_method = AscendLinearMethod(scheme)
+    n_local_heads = 8 * local_groups
+    projector = SimpleNamespace(
+        support_fp8_attention=True,
+        wo_a=SimpleNamespace(weight_scale=object(), quant_method=wo_a_method),
+        wo_b=SimpleNamespace(quant_method=wo_b_method),
+        n_local_groups=local_groups,
+        n_local_heads=n_local_heads,
+        attn_sink=torch.zeros(dsa_v41_flashmla.get_padded_num_q_heads(n_local_heads)),
+    )
+    config = SimpleNamespace(parallel_config=SimpleNamespace(tensor_parallel_size=tp))
+    dsa_v41_flashmla.AscendDSAV41FlashMLAImpl.configure_output_projection(projector, config)
+    for layer, original in ((projector.wo_a, wo_a_method), (projector.wo_b, wo_b_method)):
+        assert getattr(layer, "_flashmla_fused_wo", False) is fused
+        assert (layer.quant_method is not original) is fused
+        if fused:
+            assert layer.quant_method.quant_method is original.quant_method
+
+
+@pytest.mark.parametrize("tp", [1, 2, 4, 8])
+def test_flashmla_configure_output_projection_accepts_padded_sink(monkeypatch, tp):
+    monkeypatch.setattr(dsa_v41_flashmla, "is_pd_decode_recompute_scheduler_enabled", lambda _: False)
+    local_groups = 8 // tp
+    projector = SimpleNamespace(
+        support_fp8_attention=True,
+        wo_a=SimpleNamespace(weight_scale=object(), quant_method=Mock()),
+        wo_b=SimpleNamespace(quant_method=Mock()),
+        n_local_groups=local_groups,
+        n_local_heads=64 // tp,
+        attn_sink=torch.zeros(64),
+    )
+    config = SimpleNamespace(parallel_config=SimpleNamespace(tensor_parallel_size=tp))
+    dsa_v41_flashmla.AscendDSAV41FlashMLAImpl.configure_output_projection(projector, config)
+
+
+@pytest.mark.parametrize(
+    ("tp", "local_groups", "n_local_heads", "sink_len", "support_fp8", "has_scale"),
+    [
+        (2, 8, 64, 64, True, True),
+        (2, 4, 32, 31, True, True),
+        (2, 4, 32, 32, True, True),
+        (4, 2, 16, 64, False, True),
+        (8, 1, 8, 64, True, False),
+        (1, 3, 24, 64, True, True),
+        (1, 8, 64, 63, True, True),
+    ],
+)
+def test_flashmla_configure_output_projection_rejects_bad_local_layout(
+    monkeypatch, tp, local_groups, n_local_heads, sink_len, support_fp8, has_scale
+):
+    monkeypatch.setattr(dsa_v41_flashmla, "is_pd_decode_recompute_scheduler_enabled", lambda _: False)
+    projector = SimpleNamespace(
+        support_fp8_attention=support_fp8,
+        wo_a=SimpleNamespace(
+            weight_scale=object() if has_scale else None,
+            quant_method=Mock(),
+        ),
+        wo_b=SimpleNamespace(quant_method=Mock()),
+        n_local_groups=local_groups,
+        n_local_heads=n_local_heads,
+        attn_sink=torch.zeros(sink_len),
+    )
+    config = SimpleNamespace(parallel_config=SimpleNamespace(tensor_parallel_size=tp))
+    with pytest.raises(ValueError, match="MXFP8 WoA|attn_sink"):
+        dsa_v41_flashmla.AscendDSAV41FlashMLAImpl.configure_output_projection(projector, config)
+
+
+@pytest.mark.parametrize(("tp", "local_heads", "local_groups"), [(1, 64, 8), (2, 32, 4), (4, 16, 2), (8, 8, 1)])
+def test_flashmla_call_fused_pads_q_pads_sink_and_slices_groups(tp, local_heads, local_groups):
+    impl = object.__new__(dsa_v41_flashmla.AscendDSAV41FlashMLAImpl)
+    captured = {}
+    padded_heads = dsa_v41_flashmla.get_padded_num_q_heads(local_heads)
+    padded_groups = padded_heads // 8
+
+    def kernel(**kwargs):
+        captured.update(kwargs)
+        q = kwargs["q"]
+        groups = kwargs["n_wv_group"]
+        raw = torch.zeros((q.shape[0], groups, 4096), dtype=torch.uint8)
+        for group in range(groups):
+            raw[:, group, :] = group + 1
+        scale = torch.arange(groups, dtype=torch.int16).view(1, groups, 1).expand(q.shape[0], groups, 64).clone()
+        return raw.view(torch.float8_e4m3fn), scale
+
+    sink = torch.arange(padded_heads, dtype=torch.float32)
+    attn = SimpleNamespace(
+        rope_head_dim=64,
+        rotary_emb=SimpleNamespace(flashmla_rope_table=torch.zeros(16, 64)),
+        n_local_heads=local_heads,
+        n_local_groups=local_groups,
+        softmax_scale=0.5,
+        attn_sink=sink,
+    )
+    q_local = torch.randn(3, local_heads, 512, dtype=torch.bfloat16)
+    q = torch.zeros(3, padded_heads, 512, dtype=torch.bfloat16)
+    q[:, :local_heads] = q_local
+    positions = torch.arange(3, dtype=torch.int32)
+    cache = SimpleNamespace()
+    values, scale = impl._call_fused(kernel, attn, q, positions, k_cache=cache)
+
+    assert captured["q"].shape == (3, padded_heads, 512)
+    assert torch.equal(captured["q"], q)
+    assert captured["n_wv_group"] == padded_groups == 8
+    assert captured["attn_sink"].shape == (padded_heads,)
+    assert torch.equal(captured["attn_sink"], sink)
+    assert captured["enable_q_norm"] is False and captured["rms_norm_eps"] == 0.0
+    assert captured["k_cache"] is cache
+    assert values.shape == (3, local_groups, 4096)
+    assert scale.shape == (3, local_groups, 64)
+    for group in range(local_groups):
+        assert torch.all(values.view(torch.uint8)[:, group] == group + 1)
+        assert torch.all(scale[:, group] == group)
+
+
+def test_flashmla_call_fused_rejects_unpadded_q():
+    impl = object.__new__(dsa_v41_flashmla.AscendDSAV41FlashMLAImpl)
+    attn = SimpleNamespace(
+        rope_head_dim=64,
+        rotary_emb=SimpleNamespace(flashmla_rope_table=torch.zeros(16, 64)),
+        n_local_heads=32,
+        n_local_groups=4,
+        softmax_scale=0.5,
+        attn_sink=torch.zeros(64),
+    )
+    with pytest.raises(ValueError, match="padded Q heads"):
+        impl._call_fused(lambda **_: None, attn, torch.zeros(1, 32, 512), torch.zeros(1, dtype=torch.int32))
+
+
+@pytest.mark.parametrize(("tp", "rank"), [(1, 0), (2, 0), (2, 1), (4, 3), (8, 7)])
+def test_flashmla_padded_sink_loader_splits_global_and_fills_neg_inf(monkeypatch, tp, rank):
+    monkeypatch.setattr(model, "get_tensor_model_parallel_world_size", lambda: tp)
+    monkeypatch.setattr(model, "get_tensor_model_parallel_rank", lambda: rank)
+    sink = model.make_flashmla_attention_sink(64)
+    assert sink.shape == (64,)
+    assert torch.all(torch.isneginf(sink.data))
+    assert getattr(sink, "_vllm_flashmla_padded_sink", False) is True
+
+    weight = torch.arange(64, dtype=torch.float32)
+    sink.weight_loader(sink, weight)
+
+    local_heads = 64 // tp
+    expected = torch.full((64,), -float("inf"))
+    expected[:local_heads] = weight[rank * local_heads : (rank + 1) * local_heads]
+    torch.testing.assert_close(sink.data, expected)
+
+
+@pytest.mark.parametrize(
+    ("tp", "use_flashmla", "expected_sink"),
+    [(1, True, 64), (2, True, 64), (4, True, 64), (8, True, 64), (2, False, 32), (1, False, 64)],
+)
+def test_init_attention_projections_builds_padded_sink_for_flashmla(monkeypatch, tp, use_flashmla, expected_sink):
+    monkeypatch.setattr(model, "get_tensor_model_parallel_world_size", lambda: tp)
+    for name in ("ReplicatedLinear", "ColumnParallelLinear", "RowParallelLinear"):
+        monkeypatch.setattr(model, name, lambda *args, **kwargs: torch.nn.Identity())
+    monkeypatch.setattr(model, "RMSNorm", lambda *args, **kwargs: torch.nn.Identity())
+    config = SimpleNamespace(
+        hidden_size=64,
+        num_attention_heads=64,
+        q_lora_rank=32,
+        o_lora_rank=16,
+        head_dim=512,
+        qk_rope_head_dim=64,
+        o_groups=8,
+        sliding_window=128,
+        rms_norm_eps=1e-6,
+    )
+    target = SimpleNamespace()
+    model.init_attention_projections(target, config, None, "model.layers.0.self_attn", True, use_flashmla=use_flashmla)
+    assert target.n_local_heads == 64 // tp
+    assert target.padded_heads == expected_sink
+    assert target.attn_sink.shape == (expected_sink,)
+    assert getattr(target.attn_sink, "_vllm_flashmla_padded_sink", False) is use_flashmla
+    if use_flashmla:
+        assert torch.all(torch.isneginf(target.attn_sink.data))
+
+
+@pytest.mark.parametrize("groups", [1, 2, 4, 8])
+def test_flashmla_wo_projection_supports_local_group_shards(monkeypatch, groups):
+    tokens, in_dim, out_dim = 2, 64, 8
+    values = torch.zeros((tokens, groups, in_dim), dtype=torch.uint8).view(torch.float8_e4m3fn)
+    packed_scale = torch.zeros((tokens, groups, 1), dtype=torch.int16)
+    weight = torch.empty((groups, in_dim, out_dim))
+    weight_scale = torch.tensor([[0x42, 0x43]], dtype=torch.uint8)
+    wo_a_output = torch.ones((tokens, groups, out_dim))
+    wo_a_matmul = Mock(return_value=wo_a_output)
+    wo_b = Mock(return_value=torch.ones((tokens, 4)))
+    projector = SimpleNamespace(
+        wo_a=SimpleNamespace(weight=weight, weight_scale=weight_scale),
+        wo_b=wo_b,
+    )
+    monkeypatch.setattr(dsa_v41_flashmla.torch_npu, "npu_transpose_quant_batchmatmul", wo_a_matmul, raising=False)
+    assert dsa_v41_flashmla.project_wo_from_fp8(projector, values, packed_scale) is wo_b.return_value
+    args, kwargs = wo_a_matmul.call_args
+    assert args[0] is values and args[1] is weight
+    assert kwargs["x1_scale"].shape == (tokens, groups, 1, 2)
+    torch.testing.assert_close(wo_b.call_args.args[0], wo_a_output.flatten(1))
