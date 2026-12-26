@@ -141,6 +141,7 @@ presets:
         host_prep: mkdir -p "${MEMCACHE_CONFIG_DIR}"
         reuse_host_prep: test -d "${MEMCACHE_CONFIG_DIR}"
         volumes:
+          - /etc/hccn.conf:/etc/hccn.conf:ro
           - ${MEMCACHE_CONFIG_DIR}:${MEMCACHE_CONFIG_DIR}
         passthrough_env: [MEMCACHE_CONFIG_DIR]
       pool_config:

@@ -48,6 +48,7 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:hy4.1-flash-a5
         docker_ipc: host
         docker_ub: true
+        docker_volumes: [/usr/local/Ascend/firmware, /etc/hccn.conf]
         docker_serve_command: vllm serve
         extra_env:
           HCCL_BUFFSIZE: '1024'
