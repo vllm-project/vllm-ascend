@@ -40,7 +40,7 @@ def _engram_gate_a3_kernel(
     HC: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    token = tl.program_id(0)
+    token = tl.program_id(0).to(tl.int64)
     branch = tl.program_id(1)
     h2 = tl.zeros((BLOCK,), tl.float32)
     k2 = tl.zeros((BLOCK,), tl.float32)
