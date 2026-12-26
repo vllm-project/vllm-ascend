@@ -227,6 +227,22 @@ def _plan_shared_backing(
     return groups
 
 
+# Supported multi-group models that still allocate separate per-layer KV buffers
+# instead of sharing one backing pool across groups.
+_PER_LAYER_MULTI_GROUP_MODEL_TYPES = (
+    "cohere_asr",
+    # Exercised by tests/e2e/models/configs/gemma-3-4b-it.yaml.
+    "gemma3_text",
+    "minimax_m3",
+    "minimax_m3_text",
+    "minimax_m3_vl_text",
+    "muse_glimmer",
+    "muse_glimmer_text",
+    # Still exercised by PR E2E tests/e2e/pull_request/one_card/test_vlm.py.
+    "whisper",
+)
+
+
 class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
     """Build Ascend cache layouts with vLLM's cross-worker planning flow."""
 
@@ -413,6 +429,29 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         hy4_bytes = get_hy4_kv_cache_bytes_per_block(vllm_config, native_groups)
         if hy4_bytes is not None:
             return hy4_bytes
+        device_groups = [group for group in native_groups if not getattr(group, "host_resident", False)]
+        if len(device_groups) > 1:
+            needs_per_layer_sum = False
+            if not get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PATCHES):
+                from vllm_ascend._310p.kv_cache_sharing import get_310p_shared_cache_slots
+
+                layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+                needs_per_layer_sum = not get_310p_shared_cache_slots(device_groups, layout)
+            else:
+                model_type = vllm_config.model_config.hf_text_config.model_type
+                if model_type in _PER_LAYER_MULTI_GROUP_MODEL_TYPES:
+                    needs_per_layer_sum = True
+                elif model_type == "gemma4_text":
+                    from vllm_ascend.worker.v2.attn_utils import can_share_full_and_sliding_kv_cache
+
+                    per_layer_specs = [
+                        spec for group in device_groups for spec in get_group_layer_layouts(group).values()
+                    ]
+                    needs_per_layer_sum = not can_share_full_and_sliding_kv_cache(vllm_config, per_layer_specs)
+            if needs_per_layer_sum:
+                return sum(
+                    spec.page_size_bytes for group in device_groups for spec in get_group_layer_layouts(group).values()
+                )
         return super()._get_pool_bytes_per_block(vllm_config, native_groups)
 
 
