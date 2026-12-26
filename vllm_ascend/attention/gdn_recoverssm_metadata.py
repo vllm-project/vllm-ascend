@@ -79,7 +79,6 @@ class MegaPrefillGraphBatch:
     uploaded: bool = False
 
 
-
 # TODO: Once the pinned vLLM revision includes #61309, might replace this class
 # with upstream GDNRecoverSSMCommitMetadata.
 # Keep supplying the Ascend convolution descriptors from the builder.
@@ -319,8 +318,9 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
                 torch.empty(request_capacity + 1, dtype=torch.int32, device=device),
                 torch.empty(request_capacity, dtype=torch.bool, device=device),
             )
-        meta.mega_prefill_graph[token_capacity] = MegaPrefillGraphBatch(self._mega_prefill_graph_buffers[key], max(slots))
-
+        meta.mega_prefill_graph[token_capacity] = MegaPrefillGraphBatch(
+            self._mega_prefill_graph_buffers[key], max(slots)
+        )
 
     @staticmethod
     def _attach_ascend_metadata(
