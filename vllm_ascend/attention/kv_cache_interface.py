@@ -933,8 +933,18 @@ def create_cache_component_views(
 
 
 @dataclass(frozen=True, kw_only=True)
-class AscendPackedAttentionSpec(FullAttentionSpec, AscendCacheComponents):
+class AscendPackedAttentionSpec(kvi.AttentionSpec, AscendCacheComponents):
     """Attention with multiple components in each kernel cache page."""
+
+    contiguous_cache_components: bool = False
+    sliding_window: int | None = None
+    attention_chunk_size: int | None = None
+    is_draft: bool = field(default=False, compare=False)
+    non_causal: bool = False
+    non_causal_multi_token_decode: bool = False
+
+    def max_num_blocks_per_req(self, vllm_config: VllmConfig, max_len: int) -> int:
+        return legacy_block_table_width(self, vllm_config, max_len)
 
     def split(
         self,
@@ -1149,7 +1159,7 @@ class AscendSlidingWindowMLASpec(SlidingWindowMLASpec):
 
 
 @dataclass(frozen=True, kw_only=True)
-class AscendIndexerKPoolTailSpec(SlidingWindowSpec, AscendCacheComponents):
+class AscendIndexerKPoolTailSpec(kvi.AttentionSpec, AscendCacheComponents):
     """One fixed FP32 ``[ring_capacity, 2 * head_size]`` page per request.
 
     ``block_size`` is the logical pool size (``compress_ratio``), while
@@ -1157,12 +1167,26 @@ class AscendIndexerKPoolTailSpec(SlidingWindowSpec, AscendCacheComponents):
     owns one complete ring per request and never slides or grows it.
     """
 
+    sliding_window: int
+    extra_retained_tokens: int = 0
+    bounded_replay: bool = False
+    is_draft: bool = field(default=False, compare=False)
     compress_ratio: int
     ring_capacity: int
     dcp_sharded: bool = False
     model_version: str = "glm5_next"
     cache_role: str = "indexer_tail"
     indexes_kv_by_block_stride: bool = True
+
+    @property
+    def num_retained_tokens(self) -> int:
+        return self.sliding_window - 1 + self.extra_retained_tokens
+
+    def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
+        return legacy_allocation_blocks(self, vllm_config) * self.page_size_bytes
+
+    def max_num_blocks_per_req(self, vllm_config: VllmConfig, max_len: int) -> int:
+        return legacy_block_table_width(self, vllm_config, max_len)
 
     @property
     def is_circular(self) -> bool:
