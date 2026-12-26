@@ -1836,6 +1836,233 @@ def test_hisparse_resolve_residency_resident_parallel_rows_preserve_output_neigh
             torch.testing.assert_close(order.cpu(), order_cpu)
 
 
+# ---------------------------------------------------------------------------
+# Resident fast-path vectorized prep (PublishResident) targeted tests.
+#
+# The scalar per-column prep walk was replaced by a kTile(256)-wide vector
+# block gated by an fp32-exact geometry window (vecOk). The torch oracle
+# reference() models the resident mapping but not the host guard band or the
+# int32-domain rejects, so the tests below pin those decisions explicitly and
+# keep oracle comparison for the pure-hit and mixed-publish outputs.
+# ---------------------------------------------------------------------------
+
+def _vec_prep_env(rows, topk, cols, hot, block=128, host_rows=None,
+                  attention_block_stride=256, attention_capacity=0):
+    """Build a minimal all-resident table set inside the vector prep window.
+
+    source/host rows map page p to host row p+1; resident maps page p to
+    131072 + p so device ids never collide with host ids.
+    """
+    if host_rows is None:
+        host_rows = (cols + 64) * block
+    source_cpu = torch.arange(1, cols + 1, dtype=torch.int32)[None, :]
+    resident_cpu = (131072 + torch.arange(cols, dtype=torch.int32))[None, :]
+    hot_table_cpu = torch.arange(1, hot // block + 1, dtype=torch.int32)[None, :]
+    logical_cpu = torch.arange(cols * block, dtype=torch.int32).repeat(rows, 1) % (cols * block)
+    states_cpu = torch.zeros(1, dtype=torch.int32)
+    requests_cpu = torch.zeros(rows, dtype=torch.int32)
+    return source_cpu, resident_cpu, hot_table_cpu, logical_cpu, requests_cpu, states_cpu
+
+
+def _run_vec_prep(source_cpu, resident_cpu, hot_table_cpu, logical_cpu, requests_cpu,
+                  states_cpu, *, topk, cols, hot, block=128, host_rows,
+                  attention_block_stride=256, attention_capacity=0, valid_rows=None,
+                  resident_override=None, logical_override=None):
+    device = torch.device("npu", torch.npu.current_device())
+    rows = logical_cpu.shape[0]
+    source, resident, hot_table = (t.npu() for t in (source_cpu, resident_cpu, hot_table_cpu))
+    if resident_override is not None:
+        resident = resident_override.npu()
+    if logical_override is not None:
+        logical = logical_override.npu()
+    else:
+        logical = logical_cpu.npu()
+    requests, states = requests_cpu.npu(), states_cpu.npu()
+    dgi = torch.full((1, hot), -1, dtype=torch.int32, device=device)
+    lru = torch.arange(hot, dtype=torch.int16)[None, :].npu()
+    out, resolved = torch.empty_like(logical), torch.empty_like(logical)
+    errors = torch.zeros((rows, 8), dtype=torch.int32, device=device)
+    counts = torch.empty(rows, dtype=torch.int32, device=device)
+    sc = torch.empty(rows, dtype=torch.int32, device=device)
+    sh, sd = torch.empty_like(logical), torch.empty_like(logical)
+    attention = torch.empty_like(logical)
+    stats = torch.zeros(2, dtype=torch.int64, device=device)
+    live = valid_rows.npu() if valid_rows is not None else None
+    _resolve_op()(
+        logical, hot_table, requests, states, source, resident, live, dgi, lru,
+        out, resolved, errors, attention, counts, sh, sd, sc, None, stats,
+        host_rows, block, block, block, 0, attention_block_stride,
+        min(hot, rows * topk), attention_capacity,
+    )
+    torch.npu.synchronize()
+    return {
+        "out": out.cpu(), "resolved": resolved.cpu(), "attention": attention.cpu(),
+        "counts": counts.cpu(), "sc": sc.cpu(), "sh": sh.cpu(), "sd": sd.cpu(),
+        "dgi": dgi.cpu(), "lru": lru.cpu(), "stats": stats.cpu(), "errors": errors.cpu(),
+    }
+
+
+def _expected_all_resident(logical_cpu, block=128, resident_base=131072, cols=None):
+    """Pure-hit golden: token t -> resident(t // block) * block + t % block."""
+    tokens = torch.where(logical_cpu >= 0, logical_cpu, torch.tensor(-1, dtype=torch.int32))
+    physical = torch.where(tokens >= 0, (resident_base + tokens // block) * block + tokens % block,
+                           torch.tensor(-1, dtype=torch.int32))
+    return physical
+
+
+def _expected_attention(physical, block=128, stride=256):
+    """Attention output remaps the physical id through attentionBlockStride."""
+    return torch.where(physical >= 0, physical // block * stride + physical % block,
+                       torch.tensor(-1, dtype=torch.int32))
+
+
+def _assert_fast_path_fingerprint(r):
+    """Pure-hit fast path must leave page management completely untouched."""
+    assert torch.all(r["sc"] == 0).item(), "swap_counts must stay zero on the fast path"
+    assert torch.all(r["dgi"] == -1).item(), "dgi must stay -1 on the fast path"
+    assert torch.all(r["stats"] == 0).item(), "stats must stay zero on the fast path"
+    assert torch.all(r["errors"] == 0).item(), "errors must stay zero on the fast path"
+
+
+def test_hisparse_resolve_residency_resident_vec_prep_full_tiles_pure_hit():
+    """cols = kTile(256) full-tile vector block, pure resident hits."""
+    rows, topk, cols, hot, block = 2, 512, 256, 4096, 128
+    src, res, hot_t, logical, req, st = _vec_prep_env(rows, topk, cols, hot, block)
+    r = _run_vec_prep(src, res, hot_t, logical, req, st, topk=topk, cols=cols,
+                      hot=hot, block=block, host_rows=(cols + 64) * block)
+    expected = _expected_all_resident(logical, block, cols=cols)
+    torch.testing.assert_close(r["out"], expected)
+    torch.testing.assert_close(r["resolved"], logical.clamp(min=-1))
+    torch.testing.assert_close(r["attention"], _expected_attention(expected, block))
+    torch.testing.assert_close(r["counts"], torch.full((rows,), topk, dtype=torch.int32))
+    _assert_fast_path_fingerprint(r)
+
+
+@_arch22_only
+@pytest.mark.parametrize("cols,tail_cols", [(256, 64), (320, 64), (512, 128), (2048, 128)])
+def test_hisparse_resolve_residency_resident_vec_prep_tail_scalar_parity(cols, tail_cols):
+    """Vector full tiles + scalar tail agree tile by tile with the pure-hit golden."""
+    rows, topk, hot, block = 2, 1024, 8192, 128
+    src, res, hot_t, logical, req, st = _vec_prep_env(rows, topk, cols, hot, block)
+    logical[:, tail_cols:] = -1  # valid prefix + padding exercises the tail loop
+    r = _run_vec_prep(src, res, hot_t, logical, req, st, topk=topk, cols=cols,
+                      hot=hot, block=block, host_rows=(cols + 64) * block)
+    expected = _expected_all_resident(logical, block, cols=cols)
+    torch.testing.assert_close(r["out"], expected)
+    torch.testing.assert_close(r["counts"], torch.full((rows,), tail_cols, dtype=torch.int32))
+    _assert_fast_path_fingerprint(r)
+
+
+def test_hisparse_resolve_residency_resident_vec_prep_compact_capacity_clamp():
+    """Compact mode: pages at/over attentionCapacity clamp to -1 in the output."""
+    rows, topk, cols, hot, block = 2, 512, 256, 4096, 128
+    src, res, hot_t, logical, req, st = _vec_prep_env(rows, topk, cols, hot, block)
+    # cap exactly at page 8: tokens from page 8 on clamp; guard band rejects,
+    # so cap pages must stay strictly inside the mapped domain.
+    cap = 8 * block
+    r = _run_vec_prep(src, res, hot_t, logical, req, st, topk=topk, cols=cols,
+                      hot=hot, block=block, host_rows=(cols + 64) * block,
+                      attention_capacity=cap)
+    mapped_page = torch.where(logical >= 0, logical // block, torch.tensor(-1, dtype=torch.int32))
+    expected = torch.where((mapped_page >= 0) & (mapped_page < 8),
+                           (131072 + mapped_page) * block + logical % block,
+                           torch.tensor(-1, dtype=torch.int32))
+    torch.testing.assert_close(r["attention"], expected)
+    torch.testing.assert_close(r["counts"], (expected >= 0).sum(dim=1).to(torch.int32))
+    _assert_fast_path_fingerprint(r)
+
+@_arch22_only
+@pytest.mark.parametrize("bad_cols,bad_hot", [(2049, 4096), (256, 3071)])
+def test_hisparse_resolve_residency_resident_vec_prep_gate_falls_back(bad_cols, bad_hot):
+    """cols > 2048 or hot < 3072 must leave the fast path and still resolve via the union."""
+    rows, topk, block = 2, 512, 128
+    cols, hot = bad_cols, bad_hot
+    src, res, hot_t, logical, req, st = _vec_prep_env(rows, topk, cols, hot, block)
+    r = _run_vec_prep(src, res, hot_t, logical, req, st, topk=topk, cols=cols,
+                      hot=hot, block=block, host_rows=(cols + 64) * block)
+    expected = reference(logical, req, st, src, res, hot_t,
+                         torch.full((1, hot), -1, dtype=torch.int32),
+                         torch.arange(hot, dtype=torch.int16)[None, :], block)
+    torch.testing.assert_close(r["out"], expected[0])
+    torch.testing.assert_close(r["resolved"], logical.clamp(min=-1))
+    _assert_fast_path_fingerprint(r)
+
+
+def test_hisparse_resolve_residency_resident_vec_prep_mixed_cold_pages_unreferenced():
+    """Cold pages never referenced by tokens publish in mixed mode without any Hot/LRU change."""
+    rows, topk, cols, hot, block = 2, 512, 256, 4096, 128
+    src, res, hot_t, logical, req, st = _vec_prep_env(rows, topk, cols, hot, block)
+    resident_cpu = res.clone()
+    resident_cpu[0, 8] = 0  # page 8 cold but no token maps to it
+    r = _run_vec_prep(src, resident_cpu, hot_t, logical, req, st, topk=topk, cols=cols,
+                      hot=hot, block=block, host_rows=(cols + 64) * block)
+    expected = _expected_all_resident(logical, block, cols=cols)
+    torch.testing.assert_close(r["out"], expected)
+    torch.testing.assert_close(r["attention"], expected)
+    _assert_fast_path_fingerprint(r)
+
+
+def test_hisparse_resolve_residency_resident_vec_prep_host_guard_rejects_to_union():
+    """A token in the host guard band must push the request into the union path."""
+    rows, topk, cols, hot, block = 1, 512, 256, 4096, 128
+    src, res, hot_t, logical, req, st = _vec_prep_env(rows, topk, cols, hot, block)
+    guard_page = (cols + 64) * block // block - 1  # last page of the guard band
+    logical_cpu = logical.clone()
+    logical_cpu[0, 0] = guard_page * block
+    r = _run_vec_prep(src, res, hot_t, logical_cpu, req, st, topk=topk, cols=cols,
+                      hot=hot, block=block, host_rows=(cols + 64) * block,
+                      logical_override=logical_cpu)
+    expected = reference(logical_cpu, req, st, src, res, hot_t,
+                         torch.full((1, hot), -1, dtype=torch.int32),
+                         torch.arange(hot, dtype=torch.int16)[None, :], block)
+    torch.testing.assert_close(r["out"], expected[0])
+    torch.testing.assert_close(r["stats"], expected[7])
+
+
+def test_hisparse_resolve_residency_resident_vec_prep_out_of_domain_stride_scalar_walk():
+    """attentionBlockStride outside the fp32 window keeps the exact scalar walk."""
+    rows, topk, cols, hot, block = 2, 512, 256, 4096, 128
+    src, res, hot_t, logical, req, st = _vec_prep_env(rows, topk, cols, hot, block)
+    big_stride = (1 << 24)  # out-of-int32-domain geometry for the vector block
+    r = _run_vec_prep(src, res, hot_t, logical, req, st, topk=topk, cols=cols,
+                      hot=hot, block=block, host_rows=(cols + 64) * block,
+                      attention_block_stride=big_stride)
+    expected = _expected_all_resident(logical, block, cols=cols)
+    expected = torch.where(expected >= 0, expected // block * big_stride + expected % block,
+                           expected)
+    torch.testing.assert_close(r["attention"], expected)
+    torch.testing.assert_close(r["out"], expected)
+    _assert_fast_path_fingerprint(r)
+
+
+def test_hisparse_resolve_residency_resident_vec_prep_valid_rows_boundary():
+    """valid_rows gating keeps padding rows untouched in the fast path."""
+    rows, topk, cols, hot, block = 4, 512, 256, 4096, 128
+    src, res, hot_t, logical, req, st = _vec_prep_env(rows, topk, cols, hot, block)
+    live = torch.tensor([2], dtype=torch.int32)
+    r = _run_vec_prep(src, res, hot_t, logical, req, st, topk=topk, cols=cols,
+                      hot=hot, block=block, host_rows=(cols + 64) * block,
+                      valid_rows=live)
+    expected = _expected_all_resident(logical, block, cols=cols)
+    expected[2:] = -1
+    torch.testing.assert_close(r["out"], expected)
+    torch.testing.assert_close(r["counts"], torch.tensor([topk, topk, 0, 0], dtype=torch.int32))
+    _assert_fast_path_fingerprint(r)
+
+
+@_arch22_only
+def test_hisparse_resolve_residency_resident_vec_prep_topk_boundary():
+    """topk = 256 (the vec gate minimum) still runs the vector block end to end."""
+    rows, topk, cols, hot, block = 2, 256, 256, 4096, 128
+    src, res, hot_t, logical, req, st = _vec_prep_env(rows, topk, cols, hot, block)
+    r = _run_vec_prep(src, res, hot_t, logical, req, st, topk=topk, cols=cols,
+                      hot=hot, block=block, host_rows=(cols + 64) * block)
+    expected = _expected_all_resident(logical, block, cols=cols)
+    torch.testing.assert_close(r["out"], expected)
+    torch.testing.assert_close(r["attention"], expected)
+    _assert_fast_path_fingerprint(r)
+
+
 @requires_npu_graph
 @_arch22_only
 @pytest.mark.parametrize("capture,compact", [(True, False)])
