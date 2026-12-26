@@ -1,0 +1,357 @@
+# yaml-language-server: $schema=https://recipes.vllm.ai/recipe.schema.json
+meta:
+  title: AutoTrust JEV-27B-v1.1 (Ascend)
+  slug: autotrust-decider-pro-vision-27b-v1-1
+  provider: AutoTrust
+  description: >-
+    Score text choices with a single generated token on Atlas A3.
+    Use two Ascend 910C devices for BF16 or one for a local dynamic W8A8 export.
+  date_added: "2026-10-17"
+  date_updated: "2026-12-16"
+  tasks: [text]
+  default_hardware: ascend_910c
+  hardware:
+    ascend_910c: verified
+
+model:
+  model_id: autotrust/AutoTrust-Decider-Pro-Vision-27B-v1.1
+  architecture: dense
+  parameter_count: 27B
+  context_length: 262144
+  min_vllm_version: "0.34.0"
+  install:
+    docker:
+      command: docker pull quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
+      note: Install the Ascend driver and firmware on the host first.
+    pip: false
+  base_args:
+    - --served-model-name
+    - AutoTrust-JEV-27B-v1.1
+    - --host
+    - 127.0.0.1
+    - --port
+    - "8090"
+    - --dtype
+    - bfloat16
+    - --gpu-memory-utilization
+    - "0.85"
+    - --max-model-len
+    - "2048"
+    - --max-num-batched-tokens
+    - "2048"
+    - --max-num-seqs
+    - "8"
+    - --limit-mm-per-prompt
+    - '{"image":0,"video":0}'
+    - --no-enable-prefix-caching
+    - --no-enable-chunked-prefill
+    - --generation-config
+    - vllm
+    - --logprobs-mode
+    - processed_logprobs
+    - --max-logprobs
+    - "255"
+    - --hf-overrides
+    - '{"is_causal":false,"text_config":{"is_causal":false}}'
+    - --cudagraph-metrics
+
+variants:
+  default:
+    label: BF16 (TP2)
+    precision: bf16
+    tp: 2
+    vram_minimum_gb: 65
+    supported_hardware: [ascend_910c]
+    description: Two 910C devices with three prefill graph sizes for short text decisions.
+    hardware_overrides:
+      ascend_910c:
+        docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
+        docker_serve_command: vllm serve
+        extra_args:
+          - --revision
+          - ae156900e9f338e423042b89e25d0fd8093064d4
+          - --compilation-config
+          - '{"mode":3,"cudagraph_mode":"PIECEWISE","prefill_cudagraph_capture_token_sizes":[128,192,256]}'
+  w8a8:
+    label: Dynamic W8A8 (TP1, local weights)
+    model_id: local/JEV-27B-v1.1-W8A8
+    precision: int8
+    tp: 1
+    vram_minimum_gb: 38
+    supported_hardware: [ascend_910c]
+    description: Replace the local placeholder with the path to the ModelSlim export inside the container.
+    hardware_overrides:
+      ascend_910c:
+        docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
+        docker_serve_command: vllm serve
+    extra_args:
+      - --quantization
+      - ascend
+      - --compilation-config
+      - '{"mode":3,"cudagraph_mode":"PIECEWISE","prefill_cudagraph_capture_token_sizes":[128,192,256,320,384,448,512,640,768,896,1024]}'
+
+compatible_strategies: [single_node_tp]
+
+guide: |
+  ## Score a text decision on Atlas A3
+
+  [JEV-27B-v1.1](https://huggingface.co/autotrust/AutoTrust-Decider-Pro-Vision-27B-v1.1)
+  assigns a score to each allowed answer in one forward pass. Use the checkpoint's
+  prompt template and decision token IDs. The full-attention layers read the
+  prompt bidirectionally while the gated delta layers keep their recurrent updates.
+  This configuration disables image and video input, prefix caching and chunked
+  prefill. It limits each request to 2,048 tokens including the answer.
+
+  ## Prerequisites
+
+  Use a Linux host with Docker and 64 GB Ascend 910C devices. Check device
+  availability with `npu-smi info`. The A3 Docker template lists all 16 devices.
+  Keep only the assigned numbered `/dev/davinciN` entries (two for BF16, one
+  for W8A8). Keep the management devices and driver mounts. The validation
+  hosts also exposed `--device /dev/devmm_svm`. Use one server at a time.
+  Run the client on the same host as the server.
+
+  ### Prepare the client and original checkpoint
+
+  Use Python 3.11 on the host. BF16 serving uses the Hugging Face cache.
+  The client reads the template and token mapping from the pinned revision
+  for both variants. Keep the server's Python environment separate.
+  Review the pinned checkpoint's `jev_format.py` before running it locally.
+
+  ```bash
+  python3 -m venv .venv-jev
+  source .venv-jev/bin/activate
+  python -m pip install 'transformers==5.2.0' 'huggingface_hub>=1.3,<2' Jinja2
+  export JEV_ID=autotrust/AutoTrust-Decider-Pro-Vision-27B-v1.1
+  export JEV_REV=ae156900e9f338e423042b89e25d0fd8093064d4
+  JEV_DIR="$(hf download "$JEV_ID" --revision "$JEV_REV")"
+  export JEV_DIR
+  test -s "$JEV_DIR/lm_head.safetensors"
+  ```
+
+  ### Check the decision scores
+
+  Start the server in another terminal. For W8A8, prepare and mount the export
+  described below first. Wait until `curl -fsS http://127.0.0.1:8090/v1/models`
+  lists `AutoTrust-JEV-27B-v1.1`. Run this four-choice check in the client shell.
+  Score all allowed options and choose the highest probability.
+
+  ```bash
+  python - <<'PY'
+  import json
+  import math
+  import os
+  import sys
+  from pathlib import Path
+  from urllib.request import Request, urlopen
+
+  from transformers import AutoTokenizer
+
+  root = Path(os.environ["JEV_DIR"])
+  sys.path.insert(0, str(root))
+  from jev_format import render, to_answer
+
+  tokenizer = AutoTokenizer.from_pretrained(root, local_files_only=True)
+  readout = json.loads((root / "vllm_readout.json").read_bytes())
+  choices = ["London", "Paris", "Rome", "Tokyo"]
+  question = {"type": "choice", "instructions": "Which city is the capital of France?",
+              "criteria": dict.fromkeys(choices)}
+  text = render(tokenizer, "", question, readout["codes"])
+  ids = readout["readout_token_ids"][:len(choices)]
+  if len(set(ids)) != len(choices):
+      raise ValueError("Missing or duplicate decision token IDs")
+  body = {
+      "model": "AutoTrust-JEV-27B-v1.1",
+      "prompt": tokenizer.encode(text, add_special_tokens=False),
+      "allowed_token_ids": ids, "logprobs": len(ids), "max_tokens": 1,
+      "return_tokens_as_token_ids": True, "add_special_tokens": False,
+      "temperature": 1.0, "top_k": 0, "top_p": 1.0, "seed": 0,
+  }
+  request = Request("http://127.0.0.1:8090/v1/completions", json.dumps(body).encode(),
+                    {"Content-Type": "application/json"})
+  with urlopen(request, timeout=120) as response:
+      scores = json.load(response)["choices"][0]["logprobs"]["top_logprobs"][0]
+  logprobs = [scores[f"token_id:{i}"] for i in ids]
+  if not all(map(math.isfinite, logprobs)) or abs(math.fsum(map(math.exp, logprobs)) - 1) > 0.02:
+      raise ValueError("Check the allowed token IDs and processed logprobs")
+  temperature = float(readout.get("temperature", 1.0))
+  weights = [math.exp((x - max(logprobs)) / temperature) for x in logprobs]
+  print(to_answer(question, weights))
+  PY
+  ```
+
+  The expected winner is Paris. Inspect all four probabilities as well.
+  The smoke check tests the score format and token mapping. It cannot measure
+  accuracy or prove that graphs were replayed.
+
+  ## Optional dynamic W8A8 export
+
+  Stop the server before quantizing. Use a separate Ascend ModelSlim 26.1.0
+  environment with Transformers 5.2.0 and access to the original `JEV_DIR`.
+  Use a fresh output directory. The checkpoint's model type is `qwen3_5`.
+  Save the following configuration as `jev_w8a8.yaml`. Activations use per-token
+  scales and weights use per-channel scales. Keep the original BF16 decision
+  head and the vision tower outside the quantized set.
+
+  ```yaml
+  apiversion: multimodal_vlm_modelslim_v1
+  metadata:
+    config_id: JEV_27B_dynamic_w8a8
+    label:
+      w_bit: 8
+      a_bit: 8
+      is_sparse: false
+      kv_cache: false
+
+  spec:
+    runner: layer_wise
+    dataset: calibImages
+    default_text: Describe this image in detail.
+    process:
+      - type: linear_quant
+        qconfig:
+          act: {scope: per_token, dtype: int8, symmetric: true, method: minmax}
+          weight: {scope: per_channel, dtype: int8, symmetric: true, method: minmax}
+        include:
+          - 'model.language_model.layers.*.mlp.gate_proj'
+          - 'model.language_model.layers.*.mlp.up_proj'
+          - 'model.language_model.layers.*.mlp.down_proj'
+          - 'model.language_model.layers.*.self_attn.q_proj'
+          - 'model.language_model.layers.*.self_attn.k_proj'
+          - 'model.language_model.layers.*.self_attn.v_proj'
+          - 'model.language_model.layers.*.linear_attn.in_proj_qkv'
+          - 'model.language_model.layers.*.linear_attn.in_proj_z'
+        exclude: ['*lm_head*', '*visual*']
+    save:
+      - type: ascendv1_saver
+        part_file_size: 4
+  ```
+
+  ```bash
+  python -m msmodelslim.cli quant --model_type Qwen3.5-27B \
+    --model_path "$JEV_DIR" --save_path "$HOME/JEV-27B-v1.1-W8A8" \
+    --config_path jev_w8a8.yaml --device npu --trust_remote_code False
+  ```
+
+  ModelSlim may omit JEV metadata or leave an index pointing to the original
+  shards. Run this step in the client environment to check the BF16 head,
+  restore the tokenizer and decision mapping, and index the exported tensors.
+
+  ```bash
+  python - <<'PY'
+  import hashlib
+  import json
+  import os
+  import shutil
+  from pathlib import Path
+
+  src = Path(os.environ["JEV_DIR"]).resolve()
+  out = (Path.home() / "JEV-27B-v1.1-W8A8").resolve()
+  if out == src or not (out / "quant_model_description.json").is_file():
+      raise ValueError("Expected a separate ModelSlim export")
+  if any(p.is_symlink() for p in out.iterdir()):
+      raise ValueError("Use a standalone output directory without symlinks")
+
+  def tensors(folder):
+      for path in folder.glob("*.safetensors"):
+          with path.open("rb") as f:
+              size = int.from_bytes(f.read(8), "little")
+              if not 0 < size <= 100_000_000:
+                  raise ValueError(f"Invalid header size in {path}")
+              header = json.loads(f.read(size))
+              payload = path.stat().st_size - 8 - size
+              for key, info in header.items():
+                  if key != "__metadata__":
+                      start, end = info["data_offsets"]
+                      if not 0 <= start <= end <= payload:
+                          raise ValueError(f"Invalid tensor offsets for {key}")
+                      yield key, (path, 8 + size + start, end - start, info["dtype"])
+
+  def head_digest(record):
+      path, offset, length, dtype = record
+      if dtype != "BF16":
+          raise ValueError("Expected a BF16 decision head")
+      digest = hashlib.sha256()
+      with path.open("rb") as f:
+          f.seek(offset)
+          while length:
+              block = f.read(min(length, 8 * 1024 * 1024))
+              if not block:
+                  raise ValueError(f"Truncated head in {path}")
+              digest.update(block)
+              length -= len(block)
+      return digest.digest()
+
+  exported = {}
+  for key, record in tensors(out):
+      if key in exported:
+          raise ValueError(f"Duplicate tensor {key}")
+      exported[key] = record
+  original = dict(tensors(src))
+  head = "lm_head.weight"
+  if original.keys() - exported.keys() or head_digest(original[head]) != head_digest(exported[head]):
+      raise ValueError("Missing weights or modified decision head")
+  ids = json.loads((src / "vllm_readout.json").read_bytes())["readout_token_ids"]
+  if len(ids) != 255 or len(set(ids)) != 255:
+      raise ValueError("Expected 255 distinct decision token IDs")
+  config = json.loads((out / "config.json").read_bytes())
+  config["jev_prompt_attention"] = "bidirectional"
+  (out / "config.json").write_text(json.dumps(config, indent=2))
+  index = {"metadata": {"total_size": sum(t[2] for t in exported.values())},
+           "weight_map": {key: t[0].name for key, t in exported.items()}}
+  (out / "model.safetensors.index.json").write_text(json.dumps(index, indent=2))
+  for name in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja",
+               "preprocessor_config.json", "video_preprocessor_config.json",
+               "generation_config.json", "vocab.json", "merges.txt", "jev_format.py",
+               "decision_config.json", "vllm_readout.json"):
+      if (src / name).is_file():
+          shutil.copyfile(src / name, out / name)
+  PY
+  ```
+
+  The W8A8 model ID `local/JEV-27B-v1.1-W8A8` is a local placeholder.
+  Add `-v "$HOME/JEV-27B-v1.1-W8A8:/models/jev:ro"` before the Docker image,
+  replace the placeholder with `/models/jev`, and repeat the decision check.
+
+  ## Graph capture and validation on A3
+
+  The capture sizes apply to the total tokens in a scheduled batch. BF16
+  uses 128, 192 and 256. W8A8 adds 320, 384, 448, 512, 640, 768, 896 and
+  1,024. A 143-token batch can use the 192-token graph. A 275-token batch
+  exceeds the BF16 grid and can use the 320-token graph under W8A8.
+  Check the server's graph metrics for actual PIECEWISE replay under load.
+
+  The runs used vLLM 0.34.0+empty, vLLM-Ascend 0.34.0rc1, torch 2.10.0+cpu,
+  torch-npu 2.10.0.post7 and Transformers 5.19.0 in the serving container.
+  Each run used the same 285 MMLU dev questions, with four candidate codes
+  and one output token. Latencies are client-side percentiles in milliseconds
+  for serial requests after 12 warmups. C1, C4 and C8 report the median
+  requests per second across five rounds of the first 64 questions at
+  concurrency 1, 4 and 8, respectively.
+
+  | Configuration | Correct | P50 | P95 | P99 | C1 | C4 | C8 |
+  | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+  | BF16 TP2, eager | 255 | 121.5 | 131.5 | 133.8 | 8.06 | 16.14 | 27.03 |
+  | BF16 TP2, 3 sizes | 255 | 76.1 | 137.2 | 142.4 | 13.37 | 18.71 | 32.39 |
+  | BF16 TP2, 11 sizes | 255 | 76.5 | 377.6 | 410.2 | 12.26 | 8.08 | 24.17 |
+  | W8A8 TP1, 3 sizes, device A | 252 | 68.17 | 116.74 | 125.83 | 14.61 | 22.12 | 31.94 |
+  | W8A8 TP1, 11 sizes, device A | 253 | 69.85 | 106.48 | 129.22 | 14.43 | 22.84 | 31.50 |
+  | W8A8 TP1, 3 sizes, device B | 252 | 68.38 | 118.28 | 129.24 | 14.67 | 22.72 | 31.84 |
+  | W8A8 TP1, 11 sizes, device B | 253 | 69.54 | 106.39 | 129.23 | 14.44 | 22.93 | 29.81 |
+
+  BF16 with three sizes matched all eager predictions and reduced P50 by
+  37.4%. P95 and P99 increased by 5.7 and 8.6 ms. On both W8A8 devices,
+  three sizes gave higher C8 throughput. The eleven-size W8A8 configuration
+  favors lower P95. Changing the W8A8 grid changed three predictions on
+  each device.
+
+  Dynamic W8A8 reduced weight files from 54.71 GB to 32.43 GB and used
+  one device. Accuracy fell from 89.47% to 88.77%. The comparison across
+  deployments includes changes in precision, graph sizes and TP. Recheck
+  latency and decision scores with your own prompt lengths and concurrency.
+
+  ## References
+
+  - [Checkpoint and decision format](https://huggingface.co/autotrust/AutoTrust-Decider-Pro-Vision-27B-v1.1/tree/ae156900e9f338e423042b89e25d0fd8093064d4)
+  - [vLLM Ascend graph modes](https://docs.vllm.ai/projects/ascend/en/main/user_guide/feature_guide/graph_mode.html)
+  - [ModelSlim Qwen3.5 adapter](https://gitcode.com/Ascend/msmodelslim/blob/26.1.0/example/Qwen3_5/README.md)

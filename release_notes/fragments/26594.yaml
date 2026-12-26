@@ -1,0 +1,7 @@
+pr: 26594
+entries:
+  - category: documentation
+    text: >-
+      The AutoTrust JEV-27B-v1.1 recipe shows how to score text decisions on
+      Atlas A3 with BF16 on two devices or dynamic W8A8 on one device.
+      It covers local weight export and prefill graph sizes for each setup.
