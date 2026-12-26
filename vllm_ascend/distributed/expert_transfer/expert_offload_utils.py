@@ -40,6 +40,17 @@ class PreparedExpertTensor:
     data: torch.Tensor
     expert_bytes: int
     extra_data: tuple[torch.Tensor, ...] = ()
+    first_local_expert: int = 0
+
+    @classmethod
+    def allocate_pinned(cls, count, expert_bytes, first_local_expert=0):
+        # Bound Torch pinned allocator rounding for large layers.
+        step = 32
+        chunks = tuple(
+            torch.empty((min(step, count - i), expert_bytes), dtype=torch.uint8, device="cpu", pin_memory=True)
+            for i in range(0, count, step)
+        )
+        return cls(chunks[0], expert_bytes, chunks[1:], first_local_expert)
 
     @property
     def num_experts(self) -> int:
@@ -48,7 +59,10 @@ class PreparedExpertTensor:
         return self.data.shape[0] * len(self.extra_data) + self.extra_data[-1].shape[0]
 
     def source_chunk(self, expert_id: int) -> tuple[torch.Tensor, int]:
-        chunk_id, row = divmod(expert_id, self.data.shape[0])
+        offset = expert_id - self.first_local_expert
+        if not 0 <= offset < self.num_experts:
+            raise IndexError(f"local expert {expert_id} is outside prepared host storage")
+        chunk_id, row = divmod(offset, self.data.shape[0])
         chunk = self.data if chunk_id == 0 else self.extra_data[chunk_id - 1]
         return chunk, row
 
@@ -67,9 +81,9 @@ class ExpertWeightView:
 
 @contextmanager
 def expert_offload_weights(layer, ascend_config):
-    """Keep native expert creation on CPU, then attach target-only offload."""
+    """Choose resident or host construction before allocating the checkpoint tensors."""
     expert_offload_config = getattr(ascend_config, "expert_offload_config", None)
-    if expert_offload_config is None or not expert_offload_config.enabled:
+    if expert_offload_config is None or expert_offload_config.enabled is not True:
         yield
         return
 
@@ -77,6 +91,13 @@ def expert_offload_weights(layer, ascend_config):
 
     if backends.model_tag != "backbone":
         yield
+        return
+
+    if expert_offload_config.residency_policy == "static":
+        from .static_policy import StaticExpertPolicy
+
+        with StaticExpertPolicy.for_current_load(ascend_config).resident_rows(layer):
+            yield
         return
 
     with torch.device("cpu"):
@@ -95,14 +116,14 @@ def get_manager(model: torch.nn.Module | None) -> ExpertOffloadManager | None:
 
 def validate_loading(runner: NPUModelRunner, load_dummy_weights: bool) -> None:
     expert_offload_config = getattr(getattr(runner, "ascend_config", None), "expert_offload_config", None)
-    if load_dummy_weights and expert_offload_config is not None and expert_offload_config.enabled:
+    if load_dummy_weights and expert_offload_config is not None and expert_offload_config.enabled is True:
         raise ValueError("expert offload requires checkpoint shard tracking; dummy checkpoint loading is unsupported")
 
 
 def initialize(runner: NPUModelRunner) -> None:
     """Initialize enabled offload after native warmup joins, before dumper setup."""
     expert_offload_config = getattr(getattr(runner, "ascend_config", None), "expert_offload_config", None)
-    if expert_offload_config is None or not expert_offload_config.enabled:
+    if expert_offload_config is None or expert_offload_config.enabled is not True:
         return
 
     from .expert_offload_manager import initialize_expert_offload

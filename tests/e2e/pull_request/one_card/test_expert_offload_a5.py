@@ -22,7 +22,9 @@ from vllm_ascend.distributed.expert_transfer.expert_offload_manager import (
     MXFPExpertAdapter,
 )
 from vllm_ascend.distributed.expert_transfer.expert_offload_utils import ExpertMapBuffer, get_manager
+from vllm_ascend.distributed.expert_transfer.expert_weight_transfer import TorchExpertTransfer
 from vllm_ascend.distributed.expert_transfer.lrc_policy import LRCExpertCachePolicy
+from vllm_ascend.distributed.expert_transfer.vmm import VMMExpertStorage
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
     AscendW4A8MXFPDSDynamicFusedMoEMethod,
     maybe_normalize_mxfp_scale_layout,
@@ -92,6 +94,39 @@ def _gemm(x, weight, scale, counts):
         weight_dtype=torch_npu.float4_e2m1fn_x2,
         output_dtype=torch.bfloat16,
     )[0]
+
+
+@torch.inference_mode()
+def test_static_dual_va_nz_gmm(expert_bundle):
+    """Alternate slots across layers and compare with ordinary, fully resident NZ weights."""
+    adapter, store = expert_bundle
+    device = torch.device("npu:0")
+    torch.npu.set_device(device)
+    # 64 x 64 KiB W13 spans two pages. The suffix starts inside the first page.
+    count = 64
+    x = torch.randn(count, HIDDEN_SIZE, generator=torch.Generator().manual_seed(7)).to(device, dtype=torch.bfloat16)
+    counts = list(range(1, count + 1))
+
+    def project(weights):
+        return _gemm(x, weights["w13_weight"], weights["w13_weight_scale"], counts)
+
+    groups = [[0, 1], [3, 4]]
+    expected = [project(adapter.load_experts(store, ids + [ids[-1] + 1] * (count - 2), device)) for ids in groups]
+    prefixes = [adapter.load_experts(store, ids, device) for ids in groups]
+    store.convert_to_native_layout(adapter, device)
+    torch.npu.current_stream().synchronize()
+    storage = VMMExpertStorage(device)
+    try:
+        views = [storage.bind(SimpleNamespace(**prefix), prefix, count) for prefix in prefixes]
+        for slots in ((0, 1), (1, 0)):
+            for i, slot in enumerate(slots):
+                loads = [(groups[i][-1] + 1, row) for row in range(2, count)]
+                TorchExpertTransfer.copy_experts(adapter, store, views[i][slot], loads, device)
+            for i, slot in enumerate(slots):
+                torch.testing.assert_close(project(views[i][slot]), expected[i], rtol=0, atol=0)
+    finally:
+        torch.npu.current_stream().synchronize()
+        storage.close()
 
 
 @torch.inference_mode()

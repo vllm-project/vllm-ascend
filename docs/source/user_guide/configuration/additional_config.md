@@ -77,7 +77,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `engram_config` | dict | `None` | Engram storage options with an optional `embedded_pool` or `standalone_pool`. Without either pool, preserve the existing local storage path. See <a href="#engram_config">engram_config</a>. |
 | `rl_config`                        | dict | `{}`    | One-click RL mode configuration. See <a href="#rl_config">rl_config</a> for all fields, the two deployment modes, usage examples, and the migration guide. |
 | `combine_quant_mode`                | int  | `0`     | Controls communication quantization for the MC2 combine operation. The default (`0`) lets the runtime select the mode. Set `2`, `3`, or `4` to override the `comm_quant_mode` argument to `torch_npu.npu_moe_distribute_combine_v2`. |
-| `expert_offload_config` | dict | `{}` | Single-device MoE expert offload and optional lossy DSpark expert-pool routing. See <a href="#expert_offload_config">expert_offload_config</a>. |
+| `expert_offload_config` | dict | `{}` | MoE expert offload with a dynamic cache or a fixed resident prefix, plus optional DSpark routing. See <a href="#expert_offload_config">expert_offload_config</a>. |
 | `npu_op_timeout_seconds`            | int  | `60`    | NPU operator execution timeout in seconds. Must be at least `1`. Derives `HCCL_EXEC_TIMEOUT=T` and `HCCL_EVENT_TIMEOUT=T+1`; only applies with `--enable-fault-tolerance`. See the [HCCL_EVENT_TIMEOUT reference](https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/ENV/docs/zh/api/environment_variable/collective_communication/HCCL_EVENT_TIMEOUT.md). |
 | `ascend_log_path`                   | str  | `"~/ascend/log/vllm_ascend"` | Deprecated: use `ascend_log_config` with `config_enabled: true` instead; this option will be removed in a future release. Directory for vLLM-Ascend service log files when `ascend_log_config.config_enabled` is `false` (the default). Files are named `vllm_ascend_{YYYYmmdd_HHMMSS}_{pid}.log`. Keep this path on local disk. See [Unified output directory](unified_output_directory.md#unified-output-directory) for the full logging layout and examples. |
 | `ascend_log_config`                 | dict | `{}`    | Ascend service file-log writer selection and settings. `config_enabled` selects the legacy writer or the configurable writer; the optional `file` object controls `enable`, `path`, `level`, `max_bytes`, and `backup_count`. See <a href="#ascend_log_config">ascend_log_config</a>. |
@@ -132,7 +132,14 @@ for a complete launch command, verification steps, and memory tuning.
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |
 | `enabled` | bool | `false` | Enable expert-weight offload. |
-| `num_device_experts` | int or null | `null` | Required when enabled. Resident expert slots per layer; must satisfy `top_k <= num_device_experts < num_experts`. |
+| `residency_policy` | str | `"dynamic"` | Use the single-device cache or `"static"` for fixed EP placement. DSpark routing requires `"dynamic"`. |
+| `host_allocator` | str | `"torch"` | Static host storage uses Torch pinned memory or `"memfabric"`. |
+| `transfer_backend` | str | `"acl"` | Use ACL with either allocator or `"memfabric"` AICPU with the memfabric allocator. |
+| `memfabric_pool_size_gb` | float or null | `null` | Required GiB per worker for memfabric, aligned to 2 MiB. |
+| `verify_split` | bool | `false` | Verify static host bytes during loading. Reserve an additional 16 MiB per worker. |
+| `prefetch_enabled` | bool | `true` | Overlap static transfers with computation. |
+| `wrap_prefetch` | bool | `false` | With prefetch and more than two layers, either policy can prefetch layers 0 then 1 across batches. Dynamic decode waits for outstanding copies. |
+| `num_device_experts` | int or null | `null` | Required when enabled. Per-layer, per-rank resident count `S`. Dynamic requires `top_k <= S < E`. Static requires `0 < S < E`. |
 | `protected_positions` | int or null | `null` | Leading protected verification positions, including the anchor. Range: `1` through `num_speculative_tokens + 1`. Set together with `suffix_experts` to enable expert-pool routing. |
 | `suffix_experts` | int or null | `null` | Candidates contributed by each restricted verification row, from `0` through the supported router's TopK. Each row still selects TopK experts from the shared pool. |
 
@@ -167,6 +174,13 @@ profiling, and incompatible routers use native routing.
 
 For the algorithm, input constraints, and tests, see the
 [expert-pool operator document](https://github.com/vllm-project/vllm-ascend/blob/159767fb7d15bdc21002737c459fe35d1fb4535c/vllm_ascend/ops/triton/docs/deepseek_expert_pool.md).
+
+**Static placement** requires ModelRunner V2, `--enforce-eager` and CANN VMM. Each rank keeps the first `S` of its `E` local experts on device and stores only the rest on the host.
+Two virtual views per layer share the resident prefix and map the two rotating slots. Disable EPLB, overlapping forwards, LoRA, sleep, weight reload and generic CPU offload.
+CANN MegaMoE requires the K31 streaming loader.
+
+Memfabric requires W4A8 MXFP weights with byte-compatible storage, the LOCAL/AICPU runtime, `MF_HYBM_ENABLE_4K_PAGE=0` and 2 MiB HugeTLB pages.
+Workers verify all allocations in `/proc/self/smaps` before loading with either transfer backend.
 
 <span id="engram_config"></span>**engram_config: local storage and shared pools**
 

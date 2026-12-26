@@ -207,3 +207,12 @@ def test_pool_validation_runs_during_config_derivation():
 def test_cache_tuning_is_not_public_config(field, value):
     with pytest.raises(ValueError, match=field):
         TypeAdapter(ExpertOffloadConfig).validate_python({field: value})
+
+
+def test_static_capacity_is_local_and_independent_of_top_k():
+    cfg = ExpertOffloadConfig(enabled=True, residency_policy="static", num_device_experts=1)
+    validate_expert_offload_layer(cfg, 112, 8)
+    with pytest.raises(ValueError):
+        validate_expert_offload_layer(cfg, 1, 8)
+    with pytest.raises(ValueError, match="host_allocator"):
+        ExpertOffloadConfig(residency_policy="static", transfer_backend="memfabric")

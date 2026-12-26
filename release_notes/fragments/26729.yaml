@@ -1,0 +1,7 @@
+pr: 26729
+entries:
+  - category: feature
+    text: >-
+      Model Runner V2 now supports static expert offload across EP ranks with
+      `residency_policy="static"` and `--enforce-eager`. Set `num_device_experts`
+      per rank. The two shared VMM slots support optional cross-batch prefetch.

@@ -4,7 +4,43 @@ from __future__ import annotations
 import torch
 
 ACL_MEMCPY_HOST_TO_DEVICE = 1
+ACL_MEMCPY_DEVICE_TO_HOST = 2
 ACL_MEMCPY_DEVICE_TO_DEVICE = 3
+
+
+def copy_physical(dst, src, nbytes: int, direction: int, *, src_offset=0) -> None:
+    """Synchronous loading only. The caller fences producers before reading native storage."""
+    import acl  # type: ignore[import-not-found]
+
+    for tensor, offset in ((src, src_offset), (dst, 0)):
+        storage = tensor.untyped_storage()
+        start = tensor.data_ptr() - storage.data_ptr() + offset
+        if offset < 0 or not 0 < nbytes <= storage.nbytes() - start:
+            raise ValueError("expert copy exceeds physical storage")
+    error = acl.rt.memcpy(dst.data_ptr(), nbytes, src.data_ptr() + src_offset, nbytes, direction)
+    if error:
+        raise RuntimeError(f"expert copy failed: ACL error {error}")
+
+
+def verify_physical(expected, target, offset, scratch):
+    """Compare the native bytes with a bounded, reusable D2H buffer at load time."""
+    for start in range(0, target.numel(), scratch.numel()):
+        count = min(scratch.numel(), target.numel() - start)
+        host = scratch[:count]
+        copy_physical(host, expected, count, ACL_MEMCPY_DEVICE_TO_HOST, src_offset=offset + start)
+        if not host.equal(target[start : start + count]):
+            raise RuntimeError(f"expert split failed byte verification at offset {offset + start}")
+
+
+def submit_acl(records, stream) -> None:
+    """Enqueue a coalesced native batch. The owning pool fences any partial failure."""
+    import acl  # type: ignore[import-not-found]
+
+    for dst, src, size, direction in records:
+        error = acl.rt.memcpy_async(dst, size, src, size, direction, stream.npu_stream)
+        if error:
+            kind = "host" if direction == ACL_MEMCPY_HOST_TO_DEVICE else "device"
+            raise RuntimeError(f"asynchronous expert {kind} copy failed: ACL error {error}")
 
 
 class TorchExpertTransfer:
@@ -28,22 +64,13 @@ class TorchExpertTransfer:
             raise ValueError("resident weights are required for device-to-device expert copies")
         is_npu = torch.device(device).type == "npu"
         if is_npu:
-            # Keep ACL optional for disabled offload and CPU-only tests.
-            import acl  # type: ignore[import-not-found]
-
             copy_parameters = TorchExpertTransfer._copy_parameters(
                 host_store, destination_weights, expert_loads, resident_weights, resident_loads
             )
             synchronize = stream is None
             stream = stream if stream is not None else torch.npu.current_stream(device)
             try:
-                for dst_ptr, src_ptr, expert_bytes, direction in copy_parameters:
-                    error = acl.rt.memcpy_async(
-                        dst_ptr, expert_bytes, src_ptr, expert_bytes, direction, stream.npu_stream
-                    )
-                    if error:
-                        kind = "host" if direction == ACL_MEMCPY_HOST_TO_DEVICE else "device"
-                        raise RuntimeError(f"asynchronous expert {kind} copy failed: ACL error {error}")
+                submit_acl(copy_parameters, stream)
             except BaseException:
                 # A failed partial batch must be drained before the pool can be reused.
                 stream.synchronize()
@@ -81,6 +108,8 @@ class TorchExpertTransfer:
                 )
             previous_source = None
             for slot, source, direction, allocation in copies:
+                if not 0 <= slot < destination_weights[name].shape[0]:
+                    raise ValueError(f"invalid destination row for {name}")
                 destination_ptr = destination + slot * expert_bytes
                 # Merge only adjacent slots within one source allocation and tensor.
                 if (
