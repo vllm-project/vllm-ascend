@@ -1,0 +1,21 @@
+pr: 26202
+entries:
+  - category: feature
+    text: >-
+      DeepSeek-V4.1-Flash on Ascend 950DT now supports full tensor-parallel
+      serving (`--tensor-parallel-size 8`, without `--enable-expert-parallel`)
+      with sharded attention heads and unpadded W4A8-MXFP4 MoE layers. Full-TP
+      unpadded MoE requires a `flashinfer-ascend-a5` build containing the
+      DeepSeek-V4.1 TP-MoE fused MLP operator and `cann_ops_transformer`
+      mode-4 sparse flash MLA support.
+    model: DeepSeek-V4.1-Flash
+    hardware: [A5]
+  - category: config
+    text: >-
+      For DeepSeek-V4.1 models with Engram running with `TP > 1`,
+      `multistream_engram_overlap` now defaults to `false` (previously `true`
+      on A5) to prevent cross-stream HCCL deadlocks under ACLGraph. Set
+      `multistream_engram_overlap` explicitly in `--additional-config` to
+      override.
+    model: DeepSeek-V4.1-Flash
+    hardware: [A5]

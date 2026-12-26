@@ -256,6 +256,18 @@ def qsmla(
     compressed_lengths=None,
 ):
     ori_indices, ori_lengths = _resolve_window_indices(q, metadata, window_size)
+    # The A5 packed-cache kernel reads its head count from q.shape[1] and uses
+    # a metadata plan built for that same count. Reject a q/sinks/plan head
+    # mismatch instead of letting the kernel use wrong FD ranges.
+    n_local_heads = q.shape[1]
+    expected_heads = getattr(metadata.swa, "a5_smla_num_heads", None)
+    if expected_heads is not None and n_local_heads != expected_heads:
+        raise RuntimeError(
+            f"A5 SMLA plan head count mismatch: runtime q has {n_local_heads} heads "
+            f"but the plan was built for {expected_heads}"
+        )
+    if sinks.shape[0] != n_local_heads:
+        raise ValueError(f"qsmla sinks shape {tuple(sinks.shape)} does not match q head count {n_local_heads}")
     has_cmp = cmp_kv is not None
     if has_cmp:
         cmp_indices = compressed_indices[:, None, :].to(torch.int32).contiguous()
@@ -284,7 +296,8 @@ def qsmla(
         cmp_topk_length=cmp_lengths if has_cmp else None,
         sinks=sinks.detach().float().contiguous(),
         metadata=task_metadata,
-        quant_mode=1,
+        # Packed mixed FP8/FP4 cache (544/320 bytes/token) uses quant_mode=4.
+        quant_mode=4,
         softmax_scale=softmax_scale,
         layout_q="TND",
         layout_kv="PA_BBND",

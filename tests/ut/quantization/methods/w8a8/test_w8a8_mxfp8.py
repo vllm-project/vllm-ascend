@@ -661,6 +661,30 @@ class TestAscendW8A8MXFP8DSLinearMethod(TestBase):
                 (input_size // scheme.group_size // 2, output_size, 2),
             )
 
+    def test_process_weights_pads_odd_k_dim_scale(self):
+        for output_size, input_size in ((64, 288), (64, 256)):
+            with self.subTest(output_size=output_size, input_size=input_size):
+                k_dim = input_size // self.scheme.group_size
+                weight = (torch.arange(output_size * input_size) % 256).to(torch.uint8).reshape(output_size, input_size)
+                weight = weight.to(torch.float8_e4m3fn)
+                scale = (torch.arange(output_size * k_dim) % 251 + 1).to(torch.uint8).reshape(output_size, k_dim)
+
+                layer = nn.Module()
+                layer.weight = nn.Parameter(weight.clone(), requires_grad=False)
+                layer.weight_scale = nn.Parameter(scale.clone(), requires_grad=False)
+                layer.prefix = "model.layers.0.mlp.shared_experts.down_proj"
+
+                self.scheme.process_weights_after_loading(layer)
+
+                expected_k_pairs = (k_dim + 1) // 2
+                self.assertEqual(layer.weight.shape, (input_size, output_size))
+                self.assertEqual(layer.weight_scale.shape, (expected_k_pairs, output_size, 2))
+                torch.testing.assert_close(layer.weight.float(), weight.transpose(0, 1).float(), rtol=0, atol=0)
+                unpacked = layer.weight_scale.transpose(0, 1).reshape(output_size, expected_k_pairs * 2)
+                torch.testing.assert_close(unpacked[:, :k_dim], scale)
+                if k_dim % 2 != 0:
+                    self.assertTrue(torch.all(unpacked[:, k_dim:] == 0))
+
 
 class TestAscendW8A8MXFP8MoEMethod(TestBase):
     num_experts = 8

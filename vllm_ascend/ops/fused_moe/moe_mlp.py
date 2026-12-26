@@ -23,6 +23,7 @@ from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.ops.activation import AscendSwigluOAIAndMul, AscendSwigluStepAndMul
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
+from vllm_ascend.ops.fused_moe.tp_moe_fused_mlp import run_tp_fused_mlp
 
 
 def maybe_record_event() -> torch.npu.Event | None:
@@ -66,6 +67,10 @@ def apply_moe_mlp(
                 mlp_compute_input=mlp_compute_input,
                 quant_method=quant_method,
             )
+
+    if getattr(getattr(mlp_compute_input, "layer", None), "_tp_fused_mlp_cfg", None) is not None:
+        hidden_states = run_tp_fused_mlp(mlp_compute_input)
+        return hidden_states, maybe_record_event()
 
     if quant_method.supports_fused_activation(mlp_compute_input.activation):
         hidden_states, act_out_scale = quant_method.apply_gmm1_act_quant(mlp_compute_input)

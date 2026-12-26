@@ -985,6 +985,37 @@ class AscendConfig:
             )
         return self
 
+    def _validate_dsv41_mqsmla_tp(self, vllm_config: VllmConfig) -> None:
+        # Lazy import: mqsmla_fast_path imports hardware_profile/utils outside config bootstrap.
+        from vllm_ascend.models.deepseek_v41.mqsmla_fast_path import (
+            ensure_dsv41_mqsmla_tp_config,
+        )
+
+        if ensure_dsv41_mqsmla_tp_config(vllm_config):
+            logger.info_once(
+                "DeepSeek-V4.1 A5 mqsmla attention TP=%d path enabled.",
+                vllm_config.parallel_config.tensor_parallel_size,
+            )
+
+    def _disable_dsv41_tp_engram_overlap(self, vllm_config: VllmConfig) -> None:
+        parallel_config = getattr(vllm_config, "parallel_config", None)
+        additional_config = getattr(vllm_config, "additional_config", None) or {}
+        if (
+            self.multistream_engram_overlap
+            and parallel_config is not None
+            and parallel_config.tensor_parallel_size > 1
+            and getattr(vllm_config, "model_config", None) is not None
+            and has_deepseek_v41_engram(vllm_config)
+            and "multistream_engram_overlap" not in additional_config
+        ):
+            logger.warning(
+                "Disabling multistream_engram_overlap for DeepSeek-V4.1 with TP=%d to avoid "
+                "cross-stream HCCL AllGather/AllReduce deadlock on the TP group under ACLGraph. "
+                "Set additional_config.multistream_engram_overlap explicitly to override.",
+                parallel_config.tensor_parallel_size,
+            )
+            self.multistream_engram_overlap = False
+
     # ---- derivations + cross-config downgrades/mutex ----
     # Business validation: invoked explicitly by init_ascend_config (NOT a
     # pydantic after-validator). Preserves the original __init__ ordering —
@@ -1062,6 +1093,8 @@ class AscendConfig:
             )
         self._derive_eplb_config(vc)
         self._check_mooncake_c8_kv_cache_quant(vc)
+        self._validate_dsv41_mqsmla_tp(vc)
+        self._disable_dsv41_tp_engram_overlap(vc)
 
         # enable_shared_expert_dp = val and ep and tp>1
         from vllm_ascend.utils import enable_sp
