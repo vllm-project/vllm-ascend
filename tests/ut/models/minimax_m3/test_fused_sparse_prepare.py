@@ -320,11 +320,16 @@ def test_compact_views_follow_layer_cache_lifetime(stacked):
     torch.nn.Module.__init__(layer)
 
     def bind():
-        cache = torch.empty((2, 1, 128, 1, 80), dtype=torch.float8_e4m3fn)
+        cache = torch.empty((2, 2, 128, 2, 80), dtype=torch.float8_e4m3fn)
         layer.kv_cache = cache if stacked else list(cache.unbind())
         views = minimax_m3.cached_compact_a8c4_cache_views(layer, layer.kv_cache)
         assert views is minimax_m3.cached_compact_a8c4_cache_views(layer, layer.kv_cache)
-        assert views[0][0].data_ptr() == cache.data_ptr()
+        # Each page stores both heads' codes followed by both heads' BF16 scales.
+        for plane, (codes, scales) in zip(cache, views, strict=True):
+            assert codes.data_ptr() == plane.data_ptr()
+            page = plane[1].data_ptr()
+            assert codes[1, 1, 0].data_ptr() == page + 128 * 64
+            assert scales[1, 1, 0].data_ptr() == page + 2 * 128 * 64 + 128 * 16
         return weakref.ref(cache.untyped_storage())
 
     first = bind()
