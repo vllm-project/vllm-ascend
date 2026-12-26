@@ -90,7 +90,6 @@ def causal_conv1d_update_varlen(
     return out
 
 
-
 def causal_conv1d_update_npu(
     x: torch.Tensor,
     conv_state: torch.Tensor,
@@ -232,6 +231,7 @@ def causal_conv1d_update_npu(
     if unsqueeze:
         result = result.squeeze(-1)
     return result if result.dtype == original_dtype else result.to(original_dtype)
+
 
 def extract_last_width(x, start_loc, width):
     end_loc = start_loc[1:]
