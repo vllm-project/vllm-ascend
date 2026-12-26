@@ -33,6 +33,7 @@ from unittest.mock import patch
 import torch
 import torch.distributed
 import torch_npu
+import vllm.envs as vllm_envs
 from torch_npu.op_plugin.atb._atb_ops import _register_atb_extensions
 from torch_npu.profiler import dynamic_profile as dp
 from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
@@ -64,6 +65,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheLayerConfig,
     KVCacheSpec,
 )
+from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 from vllm.v1.worker import gpu_worker
 from vllm.v1.worker.gpu.async_utils import AsyncOutput
@@ -87,6 +89,7 @@ from vllm_ascend.core.kv_cache_placement import (
     apply_kvpp_kv_cache_plan,
     create_kvpp_cache_allocation_plan,
     register_kvpp_draft_layers,
+    validate_kvpp_layout,
 )
 from vllm_ascend.cpu_binding import bind_cpus
 from vllm_ascend.device.device_config import is_950
@@ -1339,6 +1342,21 @@ class NPUWorker(GPUWorker):
             allocator = CaMemAllocator.get_instance()
             return allocator.use_memory_pool(tag=tag)
         return nullcontext()
+
+    def get_supported_kv_cache_layouts(self) -> list[str]:
+        """Report layouts compatible with KVPP's contiguous layer broadcasts."""
+        layouts = super().get_supported_kv_cache_layouts()
+        if KVPPConfig.from_vllm_config(self.vllm_config).size <= 1:
+            return layouts
+
+        # Match vLLM's precedence and explain explicit overrides before negotiation.
+        validate_kvpp_layout(self.vllm_config.cache_config.kv_cache_layout or vllm_envs.VLLM_KV_CACHE_LAYOUT)
+        compatible = [name for name in layouts if not KVCacheLayout[name].is_block_outermost]
+        if not compatible:
+            raise ValueError(
+                "KVPP requires a layer-outermost KV cache layout. Disable KVPP for block-outermost layouts."
+            )
+        return compatible
 
     def set_kv_cache_layout(self, kv_cache_layout: str, cp_kv_cache_interleave_size: int) -> None:
         """Apply the resolved interleave to draft configs before workspace profiling."""

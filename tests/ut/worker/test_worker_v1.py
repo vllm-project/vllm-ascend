@@ -1972,6 +1972,40 @@ class TestNPUWorkerWeightUpdate(TestBase):
 
 
 class TestKVPPWorkerBudget(TestBase):
+    @patch.object(worker_module.vllm_envs, "VLLM_KV_CACHE_LAYOUT", None)
+    def test_kvpp_filters_layouts_only_when_active(self):
+        worker = worker_module.NPUWorker.__new__(worker_module.NPUWorker)
+        worker.vllm_config = make_kvpp_config()
+        worker.vllm_config.cache_config.kv_cache_layout = None
+        block_first = ["BLHNC", "BLNHC", "BHLNC"]
+        layer_first = ["LBHNC", "LBNHC"]
+        candidates = block_first + layer_first
+        with patch.object(worker_module.GPUWorker, "get_supported_kv_cache_layouts", return_value=candidates):
+            self.assertEqual(worker.get_supported_kv_cache_layouts(), layer_first)
+            worker.vllm_config.additional_config["enable_kvpp"] = False
+            self.assertEqual(worker.get_supported_kv_cache_layouts(), candidates)
+            worker.vllm_config = make_kvpp_config(tp=1)
+            self.assertEqual(worker.get_supported_kv_cache_layouts(), candidates)
+
+    def test_kvpp_rejects_incompatible_layouts_before_negotiation(self):
+        worker = worker_module.NPUWorker.__new__(worker_module.NPUWorker)
+        worker.vllm_config = make_kvpp_config()
+        worker.vllm_config.cache_config.kv_cache_layout = None
+        with (
+            patch.object(worker_module.GPUWorker, "get_supported_kv_cache_layouts", return_value=["LBNHC", "BLHNC"]),
+            patch.object(worker_module.vllm_envs, "VLLM_KV_CACHE_LAYOUT", "BLHNC"),
+        ):
+            with self.assertRaisesRegex(ValueError, "KVPP does not support block-outermost KV cache layout BLHNC"):
+                worker.get_supported_kv_cache_layouts()
+            worker.vllm_config.cache_config.kv_cache_layout = "LBNHC"
+            self.assertEqual(worker.get_supported_kv_cache_layouts(), ["LBNHC"])
+
+        with (
+            patch.object(worker_module.GPUWorker, "get_supported_kv_cache_layouts", return_value=["BLNHC"]),
+            self.assertRaisesRegex(ValueError, "KVPP requires a layer-outermost"),
+        ):
+            worker.get_supported_kv_cache_layouts()
+
     def get_specs(self, config, specs, drafts, pcp_rank, tp_rank):
         # NPUWorker construction registers device operators. Start at its CPU
         # cache declaration boundary with the declarations a loaded runner returns.

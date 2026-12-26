@@ -22,6 +22,18 @@ from vllm_ascend.core import kv_cache_placement as placement
 
 
 class TestKVPPLayout(TestCase):
+    def test_kvpp_rejects_preselected_block_outermost_layouts(self):
+        specs = make_kvpp_specs()
+        plan = placement.create_kvpp_cache_allocation_plan(make_kvpp_config(), make_layer_cache_configs(specs), 0)
+        cache = make_cache_config(specs)
+        for layout in ("BLHNC", "BLNHC", "BHLNC"):
+            with self.subTest(layout=layout):
+                cache.kv_cache_layout = layout
+                with self.assertRaisesRegex(
+                    ValueError, f"KVPP does not support block-outermost KV cache layout {layout}"
+                ):
+                    placement.apply_kvpp_kv_cache_plan(cache, plan)
+
     def test_owner_order_is_stable_across_ranks_and_registration_order(self):
         for tp, pcp, owners in (
             (3, 1, [0, 0, 0, 1, 1, 1, 2, 2]),

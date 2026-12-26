@@ -1,0 +1,8 @@
+pr: 28699
+entries:
+  - category: bugfix
+    text: >-
+      KVPP now skips block-outermost KV cache layouts during automatic selection and
+      reports a clear startup error if you explicitly select one. Set
+      `VLLM_KV_CACHE_LAYOUT` to `LBNHC` or `LBHNC`, or disable `enable_kvpp` if your
+      model requires a block-outermost layout.
