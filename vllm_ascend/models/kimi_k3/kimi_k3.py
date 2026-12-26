@@ -951,6 +951,13 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
         if vllm_config.lora_config is not None:
             return False
         o_proj = self.self_attn.o_proj
+        # MegaRecurrentKda fuses o_proj inside the megakernel; keep the standard
+        # SP ReduceScatter path after self_attn rather than swapping o_proj.custom_op.
+        if (
+            isinstance(self.self_attn, AscendKimiK3DeltaAttention)
+            and get_ascend_config().kimi_kda_decode_backend == "mega"
+        ):
+            return False
         # PCP KDA owns combined TP/PCP head shards and its own reductions.
         if isinstance(o_proj, HeadParallelRowLinear):
             return False
@@ -1058,7 +1065,11 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
 
         if self.use_sequence_parallel:
             hidden_states = sp_all_gather(hidden_states)
-            hidden_states = hidden_states[: positions.shape[0]]
+            if not (
+                isinstance(self.self_attn, AscendKimiK3DeltaAttention)
+                and self.self_attn.accepts_sp_padded_input(hidden_states.shape[0], positions.shape[0])
+            ):
+                hidden_states = hidden_states[: positions.shape[0]]
         hidden_states = self.self_attn(
             hidden_states=hidden_states,
             positions=positions,
