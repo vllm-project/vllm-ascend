@@ -107,10 +107,10 @@ def _strip_jsonc(text: str) -> str:
                     j += 1
                 continue
             if text[j] == "/" and j + 1 < n and text[j + 1] == "*":
-                j += 2
-                while j < n and not (text[j] == "*" and j + 1 < n and text[j + 1] == "/"):
-                    j += 1
-                j += 2
+                end = text.find("*/", j + 2)
+                if end == -1:
+                    raise json.JSONDecodeError("Unterminated block comment", text, j)
+                j = end + 2
                 continue
             break
         return j
@@ -137,10 +137,12 @@ def _strip_jsonc(text: str) -> str:
                 i += 1
             continue
         if c == "/" and i + 1 < n and text[i + 1] == "*":
-            i += 2
-            while i < n and not (text[i] == "*" and i + 1 < n and text[i + 1] == "/"):
-                i += 1
-            i += 2
+            end = text.find("*/", i + 2)
+            if end == -1:
+                raise json.JSONDecodeError("Unterminated block comment", text, i)
+            newlines = text.count("\n", i + 2, end)
+            out.append("\n" * newlines if newlines else " ")
+            i = end + 2
             continue
         if c == ",":
             j = _skip_ws_and_comments(i + 1)
