@@ -148,6 +148,62 @@ def test_megamhc_reuses_loaded_flashmla_decode_projection(monkeypatch, has_weigh
     assert decoder._can_emit_packed_attention_input(x) is eligible
 
 
+@pytest.mark.parametrize("fused_indexer", [False, True])
+@pytest.mark.parametrize("fuse_norm", [False, True])
+def test_projected_prefill_overlaps_local_swa_writer(monkeypatch, fused_indexer, fuse_norm):
+    impl = object.__new__(dsa_v41_flashmla.AscendDSAV41FlashMLAImpl)
+    impl.role = SimpleNamespace(is_index_source=fused_indexer)
+    effects = Mock()
+    main, aux = effects.main, effects.aux
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda: main), raising=False)
+    monkeypatch.setattr(dsa_v41_flashmla, "dsv4_dsa_overlap_stream", lambda: aux)
+    switch = Mock(return_value=nullcontext())
+    monkeypatch.setattr(dsa_v41_flashmla, "npu_stream_switch", switch)
+    monkeypatch.setattr(impl, "_write_prefill_swa", effects.store)
+    monkeypatch.setattr(impl, "_write_swa_cache", effects.fallback_store)
+    q_a = torch.ones(1, 512, dtype=torch.bfloat16)
+    kv = torch.zeros_like(q_a)
+    inputs = (q_a, None)
+    effects.norm_quant.return_value = inputs if fuse_norm else None
+    monkeypatch.setattr(impl, "_fuse_prefill_q_norm", effects.norm_quant)
+    wq_b = SimpleNamespace(quantize=lambda qr: inputs, matmul=effects.project)
+    effects.project.return_value = q_a
+    attn = SimpleNamespace(
+        dsa_attn=SimpleNamespace(dsa_attn=SimpleNamespace(impl=SimpleNamespace(cv_wq_b=wq_b))),
+        packed_cache_ops=object(),
+        q_norm=torch.nn.Identity(),
+        kv_norm=torch.nn.Identity(),
+        indexer=SimpleNamespace(fused_prologue_qw=object() if fused_indexer else None),
+        wq_b=SimpleNamespace(bias=None),
+        head_dim=512,
+    )
+    swa = SimpleNamespace(
+        num_prefills=1,
+        num_decodes=0,
+        global_metadata=None,
+        positions=torch.tensor([7]),
+        flat_slot_mapping=torch.tensor([3, -1]),
+    )
+    actual, qr = impl._multistream_projected_qkv(attn, None, None, swa, (q_a, kv))
+    torch.testing.assert_close(actual, q_a.unsqueeze(1))
+    assert qr is (inputs if fused_indexer else None if fuse_norm else q_a)
+    effects.project.assert_called_once_with(*inputs, bias=None)
+    effects.store.assert_called_once()
+    assert effects.store.call_args.args[2] is kv
+    torch.testing.assert_close(effects.store.call_args.args[3], torch.tensor([3]))
+    switch.assert_called_once_with(aux)
+    assert [call[0] for call in effects.mock_calls] == [
+        "main.record_event",
+        "aux.wait_event",
+        "store",
+        "norm_quant",
+        "project",
+        "main.wait_stream",
+    ]
+    aux.wait_event.assert_called_once_with(main.record_event.return_value)
+    main.wait_stream.assert_called_once_with(aux)
+
+
 @pytest.mark.parametrize("path", ["parent", "parent_callback", "projected"])
 def test_flashmla_multistream_finishes_swa_before_compressed_cache(monkeypatch, path):
     impl = object.__new__(dsa_v41_flashmla.AscendDSAV41FlashMLAImpl)
