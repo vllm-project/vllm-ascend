@@ -10,6 +10,16 @@ meta:
     ascend_910b: verified
     ascend_910c: supported
     ascend_950dt: supported
+hardware_overrides:
+  ascend_910b:
+    remove_env: &ascend_remove_env
+    - VLLM_DEEP_GEMM_WARMUP
+    - VLLM_USE_DEEP_GEMM
+    - VLLM_SSM_CONV_STATE_LAYOUT
+  ascend_910c:
+    remove_env: *ascend_remove_env
+  ascend_950dt:
+    remove_env: *ascend_remove_env
 hardware_opt_in_features:
   ascend_910b:
   - tool_calling
@@ -473,9 +483,6 @@ variants:
           HCCL_NPU_SOCKET_PORT_RANGE: auto
           OMP_PROC_BIND: 'false'
           PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
-        remove_env:
-        - VLLM_DEEP_GEMM_WARMUP
-        - VLLM_USE_DEEP_GEMM
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
         docker_serve_command: vllm serve
         docker_shm_size: 64g
@@ -846,10 +853,6 @@ presets:
     - bfloat16
     roles:
       prefill:
-        remove_env:
-        - VLLM_DEEP_GEMM_WARMUP
-        - VLLM_USE_DEEP_GEMM
-        - VLLM_SSM_CONV_STATE_LAYOUT
         instances:
         - engine_id: '0'
         nodes: 1
@@ -889,10 +892,6 @@ presets:
               decode:
                 pp_size: null
       decode:
-        remove_env:
-        - VLLM_DEEP_GEMM_WARMUP
-        - VLLM_USE_DEEP_GEMM
-        - VLLM_SSM_CONV_STATE_LAYOUT
         instances:
         - engine_id: '2'
         nodes: 1
@@ -1742,10 +1741,6 @@ presets:
           python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
     roles:
       prefill:
-        remove_env:
-        - VLLM_DEEP_GEMM_WARMUP
-        - VLLM_USE_DEEP_GEMM
-        - VLLM_SSM_CONV_STATE_LAYOUT
         nodes: 1
         parallelism: tep
         tp: 8
@@ -1807,10 +1802,6 @@ presets:
           local_dp: 1
           http_port: 30060
       decode:
-        remove_env:
-        - VLLM_DEEP_GEMM_WARMUP
-        - VLLM_USE_DEEP_GEMM
-        - VLLM_SSM_CONV_STATE_LAYOUT
         nodes: 1
         parallelism: dep
         tp: 2
@@ -1912,7 +1903,6 @@ presets:
       - data
     roles:
       prefill:
-        remove_env: [VLLM_SSM_CONV_STATE_LAYOUT]
         nodes: 1
         parallelism: tep
         dp: 1
@@ -1960,7 +1950,6 @@ presets:
                 dp_size: 4
                 tp_size: 2
       decode:
-        remove_env: [VLLM_SSM_CONV_STATE_LAYOUT]
         nodes: 1
         parallelism: dep
         dp: 4
