@@ -222,9 +222,19 @@ def test_trainer_init_preserves_caller_pause(engine_cls, paused):
     assert client.method_calls == expected
 
 
-@pytest.mark.skipif(vllm_version_is("0.36.0"), reason="Trainer-managed pauses were added in vLLM #69034")
 @pytest.mark.parametrize("engine_cls", [HCCLTrainerWeightTransferEngine, SparseHCCLTrainerWeightTransferEngine])
-@pytest.mark.parametrize("failure", ["init_weight_transfer_engine", "resume_generation"])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "init_weight_transfer_engine",
+        pytest.param(
+            "resume_generation",
+            marks=pytest.mark.skipif(
+                vllm_version_is("0.36.0"), reason="Trainer-managed pauses were added in vLLM #69034"
+            ),
+        ),
+    ],
+)
 def test_trainer_init_closes_group_on_failure(engine_cls, failure):
     info = engine_cls.init_info_cls(rank=0, master_address="host", master_port=1234, world_size=2)
     source = MagicMock() if engine_cls is HCCLTrainerWeightTransferEngine else None
@@ -236,7 +246,10 @@ def test_trainer_init_closes_group_on_failure(engine_cls, failure):
         pytest.raises(RuntimeError, match=failure),
     ):
         engine_cls.trainer_init(info, client=client, source=source)
-    client.resume_generation.assert_called_once_with()
+    if vllm_version_is("0.36.0"):
+        client.resume_generation.assert_not_called()
+    else:
+        client.resume_generation.assert_called_once_with()
     init.return_value.close.assert_called_once_with()
 
 
