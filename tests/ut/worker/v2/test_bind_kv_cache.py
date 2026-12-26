@@ -6,7 +6,7 @@ import torch
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 
 from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheLayer
-from vllm_ascend.patch.worker import patch_bind_kv_cache
+from vllm_ascend.worker.v2 import attn_utils
 
 
 class _TestMambaLayer(MambaBase):
@@ -41,7 +41,7 @@ def test_bind_kv_cache_preserves_materialized_attention_tuple() -> None:
     value_cache = torch.zeros(2, 16, 1, 8)
     allocated = (key_cache, value_cache)
 
-    patch_bind_kv_cache.bind_kv_cache_to_layers(
+    attn_utils.bind_kv_cache_to_layers(
         {layer_name: allocated},
         {layer_name: layer},
     )
@@ -54,7 +54,7 @@ def test_layer_binding_takes_precedence_over_adapter() -> None:
     layer = SimpleNamespace(binds_materialized_kv_cache=True, bind_kv_cache=Mock(), kv_cache_adapter=Mock())
     cache = (torch.empty(0), torch.empty(0))
 
-    patch_bind_kv_cache.bind_kv_cache_to_layers({"attn": cache}, {"attn": layer})
+    attn_utils.bind_kv_cache_to_layers({"attn": cache}, {"attn": layer})
 
     layer.bind_kv_cache.assert_called_once_with(cache)
     layer.kv_cache_adapter.assert_not_called()
@@ -70,7 +70,7 @@ def test_bind_kv_cache_accepts_materialized_mamba_states(
     temporal_state = torch.zeros(5, 4, dtype=torch.float32)
     allocated = container_type((conv_state, temporal_state))
 
-    patch_bind_kv_cache.bind_kv_cache_to_layers(
+    attn_utils.bind_kv_cache_to_layers(
         {layer_name: allocated},
         {layer_name: layer},
     )
@@ -94,7 +94,7 @@ def test_bind_kv_cache_to_layers_dispatches_unpacking_layers(monkeypatch) -> Non
 
     unpacking_cache = (torch.zeros(2, 4), torch.zeros(2, 4))
     plain_cache = (torch.zeros(2, 4), torch.zeros(2, 4))
-    patch_bind_kv_cache.bind_kv_cache_to_layers(
+    attn_utils.bind_kv_cache_to_layers(
         {
             "model.layers.0.self_attn": unpacking_cache,
             "model.layers.1.self_attn": plain_cache,
@@ -117,16 +117,12 @@ def test_bind_kv_cache_to_layers_unpacks_hy4_attention() -> None:
     cache = torch.zeros(2, 1, 4, 8)
     layer_name = "model.layers.0.self_attn"
 
-    patch_bind_kv_cache.bind_kv_cache_to_layers(
+    attn_utils.bind_kv_cache_to_layers(
         {layer_name: (cache,)},
         {layer_name: layer},
     )
 
     assert layer.kv_cache is cache
-
-
-def test_patch_bind_kv_cache_does_not_expose_legacy_bind_kv_cache() -> None:
-    assert not hasattr(patch_bind_kv_cache, "bind_kv_cache")
 
 
 def test_npu_platform_bind_kv_cache_to_layers_uses_ascend_dispatcher() -> None:

@@ -734,14 +734,6 @@
 #    Future Plan:
 #       Remove the override when the shared MTP implementation supports 310P.
 #
-# ** 18. File: worker/patch_bind_kv_cache.py**
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   Shared `bind_kv_cache_to_layers` helper for Ascend materialized KV caches.
-#   `NPUPlatform.bind_kv_cache_to_layers` routes the upstream platform hook
-#   here, and the 310P V2 Model Runner imports it directly. Known unpackers
-#   and opted-in layers use their own hooks. Other layers use a registered
-#   `kv_cache_adapter` or receive the views by direct assignment.
-#
 # ** 17. File: worker/patch_qwen3vl.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.model_executor.models.qwen3_vl.Qwen3VLForConditionalGeneration._get_deepstack_input_embeds`

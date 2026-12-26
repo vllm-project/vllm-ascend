@@ -1086,7 +1086,7 @@ def _assert_qsa_compressed_page_boundary(cache, metadata, manager_table, manager
 
 def test_qsa_raw_cache_binds_keys_and_rope_positions(monkeypatch):
     from vllm_ascend.models.qwen4_exp import qsa
-    from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
+    from vllm_ascend.worker.v2.attn_utils import bind_kv_cache_to_layers
 
     runtime_config, config, kernel_sizes = _plan_qsa_runtime_cache(
         monkeypatch, "qwen4_exp_text", "qwen4_exp", 256, torch.bfloat16
@@ -1193,7 +1193,7 @@ def test_compressed_qsa_builder_and_cache_use_matching_pages(monkeypatch, manage
     _create_qsa_metadata_builders(group, config.kv_cache_groups[2], runtime_config, torch.device("cpu"), block_sizes[2])
     builder = group.get_metadata_builder(0)
     caches = attn_utils_v2.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBNHC, block_sizes)
-    from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
+    from vllm_ascend.worker.v2.attn_utils import bind_kv_cache_to_layers
 
     (compressed_tensor,) = caches[name]
     bind_kv_cache_to_layers({name: caches[name]}, {name: layer})

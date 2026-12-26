@@ -65,7 +65,7 @@ from vllm_ascend.attention.attention_int8_gqa import qfa_int8_cache_spec, qfa_in
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
-from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
+from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder, DeepseekV41CacheLayer
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
@@ -97,6 +97,8 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     reshape_kv_cache_tensors_for_sparse_kv_offload,
 )
 from vllm_ascend.distributed.kv_transfer.utils.utils import align_memory
+from vllm_ascend.models.hy_v4_flash.attention import AscendHYV4FlashAttention
+from vllm_ascend.models.step5.sparse_attention import AscendStep5CSATailRing, AscendStep5SparseSummaryCacheLayer
 from vllm_ascend.quantization.methods.kv_cache.turboquant.cache import uses_turboquant_groups
 from vllm_ascend.quantization.utils import enable_fa_quant
 from vllm_ascend.utils import (
@@ -1709,6 +1711,36 @@ def allocate_kv_cache_main(
     # Ascend connectors register the layer tensors directly. Never expose
     # offsets from a single-buffer plan as addresses into disjoint buffers.
     return _SplitKVCacheViews(caches, group_sizes)
+
+
+def bind_kv_cache_to_layers(
+    kv_caches: dict[str, Any],
+    forward_context: dict[str, Any],
+) -> None:
+    """Ascend KV cache layer binding for vLLM (#53781).
+
+    Upstream ``init_kv_cache`` routes binding through ``bind_kv_cache_to_layers``,
+    which calls each layer's ``bind_kv_cache`` with the standardized single-tensor
+    layout (vLLM #51718). Ascend materializes per-layer ``(k, v)`` tuples and
+    Mamba state lists/tuples directly. Known unpackers (including HY4 Flash
+    with its one-element tuple) and opted-in layers receive these views through
+    their hooks. A layer can register a ``kv_cache_adapter`` for extra setup
+    without replacing its upstream hook.
+    """
+    unpacking_layers: tuple[type[Any], ...] = (
+        DeepseekV41CacheLayer,
+        AscendStep5CSATailRing,
+        AscendStep5SparseSummaryCacheLayer,
+        AscendHYV4FlashAttention,
+    )
+    for layer_name, kv_cache in kv_caches.items():
+        layer = forward_context[layer_name]
+        if isinstance(layer, unpacking_layers) or getattr(layer, "binds_materialized_kv_cache", False) is True:
+            layer.bind_kv_cache(kv_cache)
+        elif (adapter := getattr(layer, "kv_cache_adapter", None)) is not None:
+            adapter(layer, kv_cache)
+        else:
+            layer.kv_cache = kv_cache
 
 
 def _reshape_mamba_kv_cache(

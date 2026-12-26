@@ -150,8 +150,8 @@ class NPUPlatform(Platform):
 
     @classmethod
     def bind_kv_cache_to_layers(cls, kv_caches: dict[str, Any], forward_context: dict[str, Any]) -> None:
-        # Import lazily: the helper imports attention and model layer modules.
-        from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
+        # Import lazily: worker attn_utils pulls in attention and model modules.
+        from vllm_ascend.worker.v2.attn_utils import bind_kv_cache_to_layers
 
         bind_kv_cache_to_layers(kv_caches, forward_context)
 
