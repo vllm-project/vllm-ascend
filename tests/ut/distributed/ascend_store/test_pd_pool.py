@@ -468,8 +468,10 @@ def test_digest_includes_prefix_salt_and_lora():
     reference = prompt_digest(base)
     assert prompt_digest(request([9, 2, 3])) != reference
     assert prompt_digest(request([1, 2, 3], cache_salt="tenant")) != reference
-    lora = SimpleNamespace(lora_name="a", lora_path="p", lora_version=None)
-    assert prompt_digest(request([1, 2, 3], lora_request=lora)) != reference
+    assert (
+        prompt_digest(request([1, 2, 3], lora_request=SimpleNamespace(lora_name="a", lora_path="p", lora_version=None)))
+        != reference
+    )
     assert prompt_digest(request([1, 2, 3], request_id="another")) == reference
 
 
