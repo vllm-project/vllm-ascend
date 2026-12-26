@@ -307,7 +307,8 @@ class AscendTextGatedResidual(GatedResidual):
         # Fused norm consumes a full row of block output for every residual row.
         # Graph padding can leave fewer live block rows; combine_final handles
         # that case with masked loads, followed by the existing mix path.
-        if self._can_mix_textgr_nz(hidden_states) and prev_block_output.shape[0] == hidden_states.shape[0]:
+        block = prev_block_output[0] if isinstance(prev_block_output, tuple) else prev_block_output
+        if self._can_mix_textgr_nz(hidden_states) and block.shape[0] == hidden_states.shape[0]:
             combine_args = (
                 hidden_states,
                 prev_block_output,

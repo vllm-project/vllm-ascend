@@ -1588,6 +1588,12 @@ class TestSubconfigPydanticTypeValidation(TestBase):
         self.assertFalse(AscendFusionConfig(fusion_ops_gmmswigluquant="false").fusion_ops_gmmswigluquant)
         self.assertTrue(AscendFusionConfig(fusion_ops_gmmswigluquant="true").fusion_ops_gmmswigluquant)
 
+    def test_moe_hc_fusion_is_opt_in(self):
+        self.assertFalse(AscendFusionConfig().fuse_moe_hc_add)
+        self.assertTrue(AscendFusionConfig(fuse_moe_hc_add=True).fuse_moe_hc_add)
+        with self.assertRaises(ValidationError):
+            AscendFusionConfig(fuse_moe_hc_add="invalid")
+
     def test_ascend_fusion_config_forbids_unknown_key(self):
         with self.assertRaises(ValueError):
             AscendFusionConfig(unknown_key=1)

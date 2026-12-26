@@ -22,6 +22,9 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 
 _HC_COMBINE_FINAL_BLOCK_SIZE = 1024
 
+# The MoE runner may leave the shared and routed outputs for HC to add.
+_BlockOutput = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
+
 
 @lru_cache(maxsize=1)
 def _textgr_decomposed_nz_supported() -> bool:
@@ -501,6 +504,30 @@ def _validate_combine_final_inputs(
     return rows, group_dim, int(block_output.shape[0])
 
 
+def _validate_routed_output(block: torch.Tensor, routed: torch.Tensor) -> None:
+    if routed.device != block.device or routed.dtype != block.dtype or routed.shape != block.shape:
+        raise ValueError("HC addends must have the same device, dtype, and shape")
+    if block.ndim != 2:
+        raise ValueError("HC addends must be [block_rows, hidden_size]")
+    if block.stride(1) != 1 or routed.stride(1) != 1:
+        raise ValueError("HC combine requires unit inner strides")
+
+
+def _materialize_block_output(block_output: _BlockOutput) -> torch.Tensor:
+    if isinstance(block_output, tuple):
+        shared, routed = block_output
+        _validate_routed_output(shared, routed)
+        return shared + routed
+    return block_output
+
+
+@triton.jit
+def _hc_add_routed(shared, routed_ptr, offsets, mask):
+    routed = tl.load(routed_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+    # Match the rounding of the original MoE output before applying the gate.
+    return (shared + routed).to(routed_ptr.dtype.element_ty).to(tl.float32)
+
+
 @triton.jit
 def _hc_combine_final_kernel(
     residual_ptr,
@@ -516,6 +543,8 @@ def _hc_combine_final_kernel(
     HC_COUNT: tl.constexpr,
     HAS_INJECTION: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    routed_ptr=None,
+    stride_routed_row=0,
 ) -> None:
     row = tl.program_id(0).to(tl.int64)
     stream = tl.program_id(1)
@@ -533,6 +562,10 @@ def _hc_combine_final_kernel(
         mask=mask & (row < block_rows),
         other=0.0,
     ).to(tl.float32)
+    if routed_ptr is not None:
+        block_output = _hc_add_routed(
+            block_output, routed_ptr, row * stride_routed_row + inner_offsets, mask & (row < block_rows)
+        )
     if HAS_INJECTION:
         injection = tl.load(injection_ptr + row * stride_injection_row + stream).to(tl.float32)
         block_output *= injection
@@ -554,10 +587,14 @@ def _hc_combine_final_row_segment(
     GROUP_DIM: tl.constexpr,
     HC_COUNT: tl.constexpr,
     HAS_INJECTION: tl.constexpr,
+    routed_ptr,
+    routed_offset,
 ) -> None:
     offsets = START + tl.arange(0, BLOCK_SIZE)
     active = offsets < GROUP_DIM
     block_output = tl.load(block_output_ptr + offsets, mask=active, other=0).to(tl.float32)
+    if routed_ptr is not None:
+        block_output = _hc_add_routed(block_output, routed_ptr, routed_offset + offsets, active)
     for channel in tl.static_range(HC_COUNT):
         group_offsets = channel * GROUP_DIM + offsets
         residual = tl.load(residual_ptr + group_offsets, mask=active, other=0).to(tl.float32)
@@ -585,6 +622,8 @@ def _hc_combine_final_rowpair_kernel(
     HAS_INJECTION: tl.constexpr,
     FULL_BLOCK: tl.constexpr,
     TAIL_BLOCK: tl.constexpr,
+    routed_ptr=None,
+    stride_routed_row=0,
 ) -> None:
     # Widen before stride multiplication: valid HC batches can span >2^31 elements.
     first = tl.program_id(0).to(tl.int64) * 2
@@ -596,7 +635,17 @@ def _hc_combine_final_rowpair_kernel(
             injection = injection_ptr + row * stride_injection_row
             output = output_ptr + row * stride_output_row
             _hc_combine_final_row_segment(
-                residual, block_output, injection, output, 0, FULL_BLOCK, GROUP_DIM, HC_COUNT, HAS_INJECTION
+                residual,
+                block_output,
+                injection,
+                output,
+                0,
+                FULL_BLOCK,
+                GROUP_DIM,
+                HC_COUNT,
+                HAS_INJECTION,
+                routed_ptr,
+                row * stride_routed_row,
             )
             if TAIL_BLOCK:
                 _hc_combine_final_row_segment(
@@ -609,6 +658,8 @@ def _hc_combine_final_rowpair_kernel(
                     GROUP_DIM,
                     HC_COUNT,
                     HAS_INJECTION,
+                    routed_ptr,
+                    row * stride_routed_row,
                 )
 
 
@@ -619,6 +670,7 @@ def _hc_combine_final_rowpair(
     hc_count: int,
     rows: int,
     group_dim: int,
+    routed: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Launch the row-pair path with metadata validated by the caller."""
     if group_dim == 0:
@@ -637,6 +689,8 @@ def _hc_combine_final_rowpair(
             block_output.stride(0),
             0 if injection is None else injection.stride(0),
             output.stride(0),
+            routed_ptr=routed,
+            stride_routed_row=0 if routed is None else routed.stride(0),
             GROUP_DIM=group_dim,
             HC_COUNT=hc_count,
             HAS_INJECTION=injection is not None,
@@ -660,11 +714,14 @@ def _hc_combine_final(
     block_output: torch.Tensor,
     injection: torch.Tensor | None,
     hc_count: int,
+    routed: torch.Tensor | None = None,
 ) -> torch.Tensor:
     hc_count = int(hc_count)
     if block_output.device != residual.device or (injection is not None and injection.device != residual.device):
         raise ValueError("HC combine inputs must be on the same NPU device")
     rows, group_dim, block_rows = _validate_combine_final_inputs(residual, block_output, injection, hc_count)
+    if routed is not None:
+        _validate_routed_output(block_output, routed)
     if (
         _textgr_decomposed_nz_supported()
         and rows >= _HC_ROWPAIR_MIN_ROWS
@@ -672,9 +729,9 @@ def _hc_combine_final(
         and hc_count <= _HC_ROWPAIR_MAX_CHANNELS
         and group_dim <= _HC_ROWPAIR_MAX_GROUP_DIM
     ):
-        return _hc_combine_final_rowpair(residual, block_output, injection, hc_count, rows, group_dim)
+        return _hc_combine_final_rowpair(residual, block_output, injection, hc_count, rows, group_dim, routed)
     output = residual.new_empty(residual.shape)
-    if rows:
+    if rows and group_dim:
         _hc_combine_final_kernel[(rows, hc_count, triton.cdiv(group_dim, _HC_COMBINE_FINAL_BLOCK_SIZE))](
             residual,
             block_output,
@@ -685,6 +742,8 @@ def _hc_combine_final(
             0 if injection is None else injection.stride(0),
             output.stride(0),
             block_rows,
+            routed_ptr=routed,
+            stride_routed_row=0 if routed is None else routed.stride(0),
             GROUP_DIM=group_dim,
             HC_COUNT=hc_count,
             HAS_INJECTION=injection is not None,
@@ -698,8 +757,9 @@ def _hc_combine_final_fake(
     block_output: torch.Tensor,
     injection: torch.Tensor | None,
     hc_count: int,
+    routed: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    del block_output, injection, hc_count
+    del block_output, injection, hc_count, routed
     return residual.new_empty(residual.shape)
 
 
@@ -718,7 +778,9 @@ def _fallback_hc_combine_final(
     injection: torch.Tensor | None,
     hc_count: int,
 ) -> torch.Tensor:
-    group_dim = residual.shape[-1] // hc_count
+    rows, group_dim, block_rows = _validate_combine_final_inputs(residual, block_output, injection, hc_count)
+    if block_rows < rows:
+        block_output = F.pad(block_output, (0, 0, 0, rows - block_rows))
     residual_grouped = residual.unflatten(-1, (hc_count, group_dim)).float()
     block = block_output.float().unsqueeze(-2)
     if injection is not None:
@@ -728,13 +790,16 @@ def _fallback_hc_combine_final(
 
 def combine_final(
     residual: torch.Tensor,
-    block_output: torch.Tensor,
+    block_output: _BlockOutput,
     injection: torch.Tensor | None,
     hc_count: int,
 ) -> torch.Tensor:
     """Write back final injection weights without applying another sigmoid."""
     if residual.device.type != "npu":
-        return _fallback_hc_combine_final(residual, block_output, injection, hc_count)
+        return _fallback_hc_combine_final(residual, _materialize_block_output(block_output), injection, hc_count)
+    if isinstance(block_output, tuple):
+        shared, routed = block_output
+        return torch.ops.vllm.qwen4_exp_ascend_hc_combine_final(residual, shared, injection, hc_count, routed)
     return torch.ops.vllm.qwen4_exp_ascend_hc_combine_final(residual, block_output, injection, hc_count)
 
 
@@ -845,6 +910,8 @@ def _hc_combine_norm_kernel(
     STREAMS_PER_PROGRAM: tl.constexpr,
     WIDE_OFFSETS: tl.constexpr,
     FINAL_INJECTION: tl.constexpr,
+    routed_ptr=None,
+    stride_routed_row=0,
 ) -> None:
     program = tl.program_id(0)
     stream_groups = HC_COUNT // STREAMS_PER_PROGRAM
@@ -860,6 +927,8 @@ def _hc_combine_norm_kernel(
         mask=mask,
         other=0.0,
     ).to(tl.float32)
+    if routed_ptr is not None:
+        block_output = _hc_add_routed(block_output, routed_ptr, row * stride_routed_row + inner_offsets, mask)
     for stream_offset in tl.static_range(STREAMS_PER_PROGRAM):
         stream = first_stream + stream_offset
         _hc_combine_norm_stream(
@@ -927,6 +996,8 @@ def _hc_combine_final_norm_segmented_kernel(
     STREAM_BLOCKS: tl.constexpr,
     EPS: tl.constexpr,
     WIDE_OFFSETS: tl.constexpr,
+    routed_ptr=None,
+    stride_routed_row=0,
 ) -> None:
     program = tl.program_id(0)
     row = program // STREAM_BLOCKS
@@ -939,10 +1010,14 @@ def _hc_combine_final_norm_segmented_kernel(
     block_output = block_output_ptr + row * stride_block_row
     inner = tl.arange(0, FULL_BLOCK)
     updates = tl.load(block_output + inner).to(tl.float32)
+    if routed_ptr is not None:
+        updates = _hc_add_routed(updates, routed_ptr, row * stride_routed_row + inner, inner < GROUP_DIM)
     if TAIL_BLOCK:
         tail_inner = FULL_BLOCK + tl.arange(0, TAIL_BLOCK)
         tail_mask = tail_inner < GROUP_DIM
         tail_updates = tl.load(block_output + tail_inner, mask=tail_mask, other=0.0).to(tl.float32)
+        if routed_ptr is not None:
+            tail_updates = _hc_add_routed(tail_updates, routed_ptr, row * stride_routed_row + tail_inner, tail_mask)
     if HAS_INJECTION:
         # Load a contiguous row once. Never read into the next row or its padding.
         gate_columns = tl.arange(0, 16)
@@ -987,7 +1062,7 @@ def _hc_combine_final_norm_segmented_kernel(
 
 def _hc_combine_norm_impl(
     residual: torch.Tensor,
-    block_output: torch.Tensor,
+    block_output: _BlockOutput,
     injection: torch.Tensor | None,
     norm_weight: torch.Tensor,
     eps: float,
@@ -996,6 +1071,12 @@ def _hc_combine_norm_impl(
     final_injection: bool,
     streams_per_program: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    """Validate HC inputs and choose the row-wise or segmented norm schedule."""
+    routed = None
+    if isinstance(block_output, tuple):
+        block_output, routed = block_output
+        _validate_routed_output(block_output, routed)
+    routed_stride = 0 if routed is None else routed.stride(0)
     hc_count = int(hc_count)
     eps = float(eps)
     if final_injection:
@@ -1021,7 +1102,7 @@ def _hc_combine_norm_impl(
         group_dim,
         hc_count,
         residual.stride(0),
-        block_output.stride(0),
+        max(block_output.stride(0), routed_stride),
         0 if injection is None else injection.stride(0),
         combined.stride(0),
         normalized.stride(0),
@@ -1043,6 +1124,8 @@ def _hc_combine_norm_impl(
             0 if injection is None else injection.stride(0),
             combined.stride(0),
             normalized.stride(0),
+            routed_ptr=routed,
+            stride_routed_row=routed_stride,
             GROUP_DIM=group_dim,
             HC_COUNT=hc_count,
             HAS_INJECTION=injection is not None,
@@ -1070,6 +1153,8 @@ def _hc_combine_norm_impl(
             0 if injection is None else injection.stride(0),
             combined.stride(0),
             normalized.stride(0),
+            routed_ptr=routed,
+            stride_routed_row=routed_stride,
             GROUP_DIM=group_dim,
             HC_COUNT=hc_count,
             HAS_INJECTION=injection is not None,
@@ -1099,7 +1184,7 @@ def _hc_combine_norm(
 
 def _hc_combine_final_norm(
     residual: torch.Tensor,
-    block_output: torch.Tensor,
+    block_output: _BlockOutput,
     injection: torch.Tensor | None,
     norm_weight: torch.Tensor,
     eps: float,
@@ -1111,7 +1196,7 @@ def _hc_combine_final_norm(
 
 def _hc_combine_final_norm_segmented(
     residual: torch.Tensor,
-    block_output: torch.Tensor,
+    block_output: _BlockOutput,
     injection: torch.Tensor | None,
     norm_weight: torch.Tensor,
     eps: float,
@@ -1283,10 +1368,11 @@ def hc_gate_mix(
 
 def hc_combine(
     residual: torch.Tensor,
-    block_output: torch.Tensor,
+    block_output: _BlockOutput,
     injection_logits: torch.Tensor | None,
     hc_count: int,
 ) -> torch.Tensor:
+    block_output = _materialize_block_output(block_output)
     if residual.device.type != "npu":
         return _fallback_hc_combine(residual, block_output, injection_logits, hc_count)
     return torch.ops.vllm.qwen4_exp_ascend_hc_combine(residual, block_output, injection_logits, hc_count)
@@ -1294,12 +1380,13 @@ def hc_combine(
 
 def hc_combine_norm(
     residual: torch.Tensor,
-    block_output: torch.Tensor,
+    block_output: _BlockOutput,
     injection_logits: torch.Tensor | None,
     norm_weight: torch.Tensor,
     eps: float,
     hc_count: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    block_output = _materialize_block_output(block_output)
     if residual.device.type != "npu":
         combined = _fallback_hc_combine(residual, block_output, injection_logits, hc_count)
         normalized = _fallback_grouped_gemma_rmsnorm(combined, norm_weight, eps, hc_count)

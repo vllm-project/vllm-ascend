@@ -30,7 +30,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_sh
 
 # Import the target wrapper first so the upstream decoder resolves Ascend QSA
 # and HyperConnection components before the MTP module is initialized.
-from .model import filter_skipped_qsa_scales
+from .model import configure_moe_hc_fusion, filter_skipped_qsa_scales
 from .recoverssm_config import QWEN4_MTP_ARCHITECTURES
 
 _MTP_LAYER_PREFIX = re.compile(r"^(?:model\.(?:language_model\.)?)?mtp\.layers\.(\d+)(?=\.)")
@@ -167,6 +167,10 @@ upstream_mtp._make_draft_vllm_config = _make_draft_vllm_config
 
 class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor):
     """Qwen4Exp predictor adapted to Ascend's local PP drafter layout."""
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        super().__init__(vllm_config=vllm_config, prefix=prefix)
+        configure_moe_hc_fusion(self.layers)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return super().load_weights(filter_skipped_qsa_scales(self.layers, weights))

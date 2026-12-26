@@ -244,6 +244,12 @@ def test_final_combine_dispatch(monkeypatch, rows, block_rows, enabled, strided,
     assert len(pair.launches) == int(expect_pair)
     assert len(masked.launches) == int(not expect_pair)
 
+    routed = torch.empty_like(block)
+    hc._hc_combine_final(residual, block, injection, 4, routed)
+    selected, other = (pair, masked) if expect_pair else (masked, pair)
+    assert len(selected.launches) == 2 and not other.launches
+    assert selected.launches[-1][2]["routed_ptr"] is routed
+
 
 def test_empty_final_combine_skips_launch(monkeypatch):
     kernel = _KernelRecorder()
@@ -270,3 +276,41 @@ def test_final_norm_validates_block_rows_before_launch(monkeypatch, wrapper, row
     combined, normalized = wrapper(residual, block, None, torch.ones(8), 1e-6, 4)
     assert combined.shape == normalized.shape == residual.shape
     assert len(kernel.launches) == int(rows > 0)
+
+
+def test_delayed_combine_preserves_padded_rows():
+    residual = torch.randn(3, 32, dtype=torch.bfloat16)
+    shared = torch.randn(1, 8, dtype=residual.dtype)
+    routed = torch.randn_like(shared)
+    expected = residual.clone()
+    expected[0].view(4, 8).add_(shared + routed)
+    actual = hc.combine_final(residual, (shared, routed), None, 4)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_delayed_combine_rejects_invalid_inputs_before_launch(monkeypatch):
+    kernel = _KernelRecorder()
+    monkeypatch.setattr(hc, "_hc_combine_final_kernel", kernel)
+    monkeypatch.setattr(hc, "_hc_combine_norm_kernel", kernel)
+    residual, shared = torch.empty(2, 32), torch.empty(2, 8)
+    routed = torch.empty_like(shared)
+    for gate in (torch.empty(1, 4), torch.empty(2, 8)[:, ::2]):
+        with pytest.raises(ValueError, match="injection|inner strides"):
+            hc._hc_combine_final(residual, shared, gate, 4, routed)
+    for invalid in (routed[:1], routed.half(), routed.to("meta"), torch.empty(2, 16)[:, ::2]):
+        with pytest.raises(ValueError, match="addends|inner strides"):
+            hc._hc_combine_final_norm(residual, (shared, invalid), None, torch.ones(8), 1e-6, 4)
+    assert not kernel.launches
+
+
+def test_delayed_norm_uses_routed_stride_for_wide_offsets(monkeypatch):
+    kernel = _KernelRecorder()
+    monkeypatch.setattr(hc, "_hc_combine_norm_kernel", kernel)
+    residual = torch.empty(2, 32, device="meta")
+    shared = torch.empty(2, 8, device="meta")
+    routed = torch.empty_strided((2, 8), (hc._INT32_MAX, 1), device="meta")
+    hc._hc_combine_final_norm(residual, (shared, routed), None, residual.new_ones(8), 1e-6, 4)
+    _, _, kwargs = kernel.launches[0]
+    assert kwargs["WIDE_OFFSETS"] is True
+    assert kwargs["routed_ptr"] is routed
+    assert kwargs["stride_routed_row"] == routed.stride(0)

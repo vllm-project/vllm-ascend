@@ -39,7 +39,7 @@ class Pointer:
 
 
 class CpuTile:
-    program: int = 0
+    program: int | tuple[int, int, int] = 0
     constexpr = int
     float32 = torch.float32
     int64 = torch.int64
@@ -51,6 +51,8 @@ class CpuTile:
     where = staticmethod(torch.where)
 
     def program_id(self, axis):
+        if isinstance(self.program, tuple):
+            return torch.tensor(self.program[axis], dtype=torch.int32)
         assert axis == 0
         return torch.tensor(self.program, dtype=torch.int32)
 
@@ -71,6 +73,43 @@ class CpuTile:
         storage[index[mask]] = values[mask].to(ptr.tensor.dtype)
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_delayed_add_masks_both_inputs_and_rounds_before_injection(dtype):
+    tile = CpuTile()
+    scope: dict[str, Any] = {"tl": tile}
+    _load_hc_functions({"_hc_combine_final_kernel", "_hc_add_routed"}, scope)
+    rng = torch.Generator().manual_seed(27951)
+    residual = torch.randn((4, 26), generator=rng, dtype=dtype)
+    shared = torch.randn((3, 13), generator=rng, dtype=dtype)
+    routed = torch.randn((3, 17), generator=rng, dtype=dtype)[:, :13]
+    injection = torch.randn((4, 2), generator=rng, dtype=dtype)
+    output = torch.empty_like(residual)
+    for row in range(4):
+        for stream in range(2):
+            for block in range(2):
+                tile.program = (row, stream, block)
+                scope["_hc_combine_final_kernel"](
+                    Pointer(residual),
+                    Pointer(shared),
+                    Pointer(injection),
+                    Pointer(output),
+                    residual.stride(0),
+                    shared.stride(0),
+                    injection.stride(0),
+                    output.stride(0),
+                    3,
+                    13,
+                    2,
+                    True,
+                    8,
+                    routed_ptr=Pointer(routed),
+                    stride_routed_row=routed.stride(0),
+                )
+    expected = residual.float().view(4, 2, 13)
+    expected[:3] += (shared + routed).float()[:, None] * injection[:3].float()[:, :, None]
+    torch.testing.assert_close(output, expected.flatten(1).to(dtype), atol=0, rtol=0)
+
+
 @pytest.mark.parametrize(
     "rows,width,channels,pad,has_injection",
     [
@@ -82,8 +121,9 @@ class CpuTile:
     ],
 )
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-def test_rowpair_matches_independent_reference(rows, width, channels, pad, has_injection, dtype):
-    names = {"_hc_combine_final_row_segment", "_hc_combine_final_rowpair_kernel"}
+@pytest.mark.parametrize("delayed", [False, True])
+def test_rowpair_matches_independent_reference(rows, width, channels, pad, has_injection, dtype, delayed):
+    names = {"_hc_add_routed", "_hc_combine_final_row_segment", "_hc_combine_final_rowpair_kernel"}
     tile = CpuTile()
     scope: dict[str, Any] = {"tl": tile}
     _load_hc_functions(names, scope)
@@ -98,7 +138,9 @@ def test_rowpair_matches_independent_reference(rows, width, channels, pad, has_i
     backing = torch.full((rows, hidden + 2 * pad), float("nan"), dtype=dtype)
     output = backing[:, pad : pad + hidden]
     multiplier = gates.float()[:, :, None] if has_injection else 1.0
-    expected = residual.float().reshape(rows, channels, width) + block.float()[:, None, :] * multiplier
+    routed = torch.randn((rows, width), generator=rng, dtype=dtype) if delayed else None
+    update = block + routed if routed is not None else block
+    expected = residual.float().reshape(rows, channels, width) + update.float()[:, None, :] * multiplier
     expected = expected.reshape(rows, hidden).to(dtype)
 
     full = 1 << (width.bit_length() - 1)
@@ -121,6 +163,8 @@ def test_rowpair_matches_independent_reference(rows, width, channels, pad, has_i
             has_injection,
             full,
             tail,
+            routed_ptr=Pointer(routed) if routed is not None else None,
+            stride_routed_row=routed.stride(0) if routed is not None else 0,
         )
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
     assert torch.isnan(backing[:, :pad]).all()
@@ -136,30 +180,19 @@ def test_rowpair_matches_independent_reference(rows, width, channels, pad, has_i
         (5, 127, 3, 7, False, True),
     ],
 )
-@pytest.mark.parametrize("final_injection", [False, True])
+@pytest.mark.parametrize("final_injection,delayed", [(False, False), (True, False), (True, True)])
 def test_final_combine_norm_materializes_residual_first(
-    rows, width, channels, pad, has_injection, shared_weight, final_injection
+    rows, width, channels, pad, has_injection, shared_weight, final_injection, delayed
 ):
-    path = Path(__file__).resolve().parents[3] / "vllm_ascend/ops/triton/qwen4_exp/hc.py"
-    node = next(
-        node
-        for node in ast.parse(path.read_text(encoding="utf-8")).body
-        if isinstance(node, ast.FunctionDef) and node.name == "_hc_combine_norm_kernel"
-    )
-    stream_node = next(
-        n
-        for n in ast.parse(path.read_text()).body
-        if isinstance(n, ast.FunctionDef) and n.name == "_hc_combine_norm_stream"
-    )
-    node.decorator_list.clear()
-    stream_node.decorator_list.clear()
     tile = CpuTile()
     scope: dict[str, Any] = {"tl": tile, "_HC_INJECTION_SIGMOID_SCALE": 2.0}
-    exec(compile(ast.Module(body=[stream_node, node], type_ignores=[]), str(path), "exec"), scope)
+    _load_hc_functions({"_hc_add_routed", "_hc_combine_norm_stream", "_hc_combine_norm_kernel"}, scope)
     shape = (rows, channels * width)
     rng = torch.Generator().manual_seed(911)
     residual = torch.randn((rows, shape[1] + pad), generator=rng, dtype=torch.bfloat16)[:, : shape[1]]
     block = torch.randn((rows, width + pad), generator=rng, dtype=torch.bfloat16)[:, :width]
+    routed = torch.randn((rows, width + 3), generator=rng, dtype=block.dtype)[:, :width] if delayed else None
+    update = block + routed if routed is not None else block
     gate = torch.randn((rows, channels + pad), generator=rng, dtype=torch.bfloat16)[:, :channels]
     gate[:, 0] = 0
     weights = torch.randn(width if shared_weight else shape[1], generator=rng, dtype=torch.float32)
@@ -167,7 +200,7 @@ def test_final_combine_norm_materializes_residual_first(
     normalized = torch.empty_like(combined)
     for program in range(rows * channels):
         tile.program = program
-        scope[node.name](
+        scope["_hc_combine_norm_kernel"](
             Pointer(residual),
             Pointer(block),
             Pointer(gate),
@@ -188,11 +221,13 @@ def test_final_combine_norm_materializes_residual_first(
             STREAMS_PER_PROGRAM=1,
             WIDE_OFFSETS=False,
             FINAL_INJECTION=final_injection,
+            routed_ptr=Pointer(routed) if routed is not None else None,
+            stride_routed_row=routed.stride(0) if routed is not None else 0,
         )
     injection = gate.to(torch.float64) if final_injection else 2 * torch.sigmoid(gate.to(torch.float64) / channels)
     scale = injection.unsqueeze(-1) if has_injection else 1.0
     combined_ref = (
-        residual.to(torch.float64).reshape(rows, channels, width) + block.to(torch.float64)[:, None] * scale
+        residual.to(torch.float64).reshape(rows, channels, width) + update.to(torch.float64)[:, None] * scale
     ).to(torch.bfloat16)
     row = combined_ref.to(torch.float64)
     norm_ref = row * torch.rsqrt(row.square().mean(dim=-1, keepdim=True) + 1e-6)
@@ -206,7 +241,7 @@ def test_final_combine_norm_materializes_residual_first(
     torch.testing.assert_close(normalized, norm_ref.reshape(shape).to(torch.bfloat16), atol=1e-6, rtol=8e-3)
 
 
-@pytest.mark.parametrize("streams", [2, 4])
+@pytest.mark.parametrize("streams,delayed", [(2, False), (4, False), (2, True)])
 @pytest.mark.parametrize(
     "rows,width,channels,pad,has_injection,shared_weight",
     [
@@ -220,9 +255,9 @@ def test_final_combine_norm_materializes_residual_first(
     ],
 )
 def test_segmented_norm_reuses_block_and_preserves_reference(
-    streams, rows, width, channels, pad, has_injection, shared_weight
+    streams, delayed, rows, width, channels, pad, has_injection, shared_weight
 ):
-    names = {"_hc_store_segmented_norm", "_hc_combine_final_norm_segmented_kernel"}
+    names = {"_hc_add_routed", "_hc_store_segmented_norm", "_hc_combine_final_norm_segmented_kernel"}
     tile = CpuTile()
     scope: dict[str, Any] = {"tl": tile}
     _load_hc_functions(names, scope)
@@ -230,6 +265,8 @@ def test_segmented_norm_reuses_block_and_preserves_reference(
     rng = torch.Generator().manual_seed(713)
     residual = torch.randn((rows, hidden + pad), generator=rng, dtype=torch.bfloat16)[:, :hidden]
     block = torch.randn((rows, width + pad), generator=rng, dtype=torch.bfloat16)[:, :width]
+    routed = torch.randn((rows, width + 3), generator=rng, dtype=block.dtype)[:, :width] if delayed else None
+    update = block + routed if routed is not None else block
     gate = torch.randn((rows, channels + pad), generator=rng, dtype=torch.bfloat16)[:, :channels]
     weights = torch.randn(width if shared_weight else hidden, generator=rng, dtype=torch.float32)
     combined_backing = torch.full((rows, hidden + pad), float("nan"), dtype=torch.bfloat16)
@@ -264,10 +301,12 @@ def test_segmented_norm_reuses_block_and_preserves_reference(
             stream_blocks,
             1e-6,
             WIDE_OFFSETS=False,
+            routed_ptr=Pointer(routed) if routed is not None else None,
+            stride_routed_row=routed.stride(0) if routed is not None else 0,
         )
     scale = gate.to(torch.float64).unsqueeze(-1) if has_injection else 1.0
     expected_combined = (
-        residual.to(torch.float64).reshape(rows, channels, width) + block.to(torch.float64)[:, None] * scale
+        residual.to(torch.float64).reshape(rows, channels, width) + update.to(torch.float64)[:, None] * scale
     ).to(torch.bfloat16)
     row = expected_combined.to(torch.float64)
     expected_normalized = row * torch.rsqrt(row.square().mean(dim=-1, keepdim=True) + 1e-6)

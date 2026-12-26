@@ -15,6 +15,7 @@
 """Ascend wrappers for the upstream Qwen4Exp model implementation."""
 
 from collections.abc import Callable, Iterable
+from functools import partial
 from itertools import islice
 from typing import TYPE_CHECKING
 
@@ -31,6 +32,7 @@ from vllm.models.qwen4_exp.amd import hyperconnection as upstream_hc
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.common.ops.sequence_parallel import (
@@ -43,6 +45,7 @@ from vllm_ascend.models.qwen3_5_vl import (
     _AscendProcessorMixin,
     _AscendVLPreprocessMixin,
 )
+from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
 from vllm_ascend.ops.triton.qwen4_exp.hc import (
     grouped_gemma_rmsnorm,
     hc_combine,
@@ -118,6 +121,42 @@ upstream_model.Qwen4ExpQSAAttention = AscendQwen4ExpQSAAttention
 upstream_model.GatedResidual = AscendTextGatedResidual
 
 
+def _moe_forward_for_hc(
+    mlp,
+    upstream_forward: Callable,
+    hidden_states: torch.Tensor,
+    already_sequence_parallel: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    # Only a local 2-D output can be consumed directly by HC. Leave chunking,
+    # all-gather and any other input ranks to the original block.
+    if hidden_states.ndim != 2 or (mlp.is_sequence_parallel and not already_sequence_parallel):
+        return upstream_forward(hidden_states, already_sequence_parallel=already_sequence_parallel)
+    inputs = hidden_states.view(-1, hidden_states.shape[-1])
+    output = mlp.experts(hidden_states=inputs, router_logits=inputs, can_defer_add=True)
+    # The runner may still need a final reduction or output transform.
+    return output if isinstance(output, tuple) else output.view(hidden_states.shape)
+
+
+def configure_moe_hc_fusion(layers) -> None:
+    """Opt in local decoder instances without changing the upstream MoE class."""
+    try:
+        config = get_ascend_config()
+    except RuntimeError:
+        # Standalone model construction without Ascend plugin initialization.
+        return
+    if not config.ascend_fusion_config.fuse_moe_hc_add:
+        return
+    for layer in layers:
+        # With HC-only SP the decoder must shard or reduce-scatter a tensor
+        # immediately after the MLP, before the next HC consumer can run.
+        if layer.use_hc_sequence_parallel and not layer.use_sequence_parallel:
+            continue
+        mlp = layer.mlp
+        if mlp.replicate_shared_expert or not isinstance(mlp.experts, AscendMoERunner):
+            continue
+        mlp.forward = partial(_moe_forward_for_hc, mlp, mlp.forward)
+
+
 # TODO(qwen4_exp): Remove this wrapper and the upstream_model.VocabParallelEmbedding
 # binding once all supported vLLM versions pass the embed_tokens prefix in Qwen4Exp.
 def _build_token_embedding(*args, **kwargs) -> VocabParallelEmbedding:
@@ -187,6 +226,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
             super().__init__(vllm_config=vllm_config, prefix=prefix)
         self._head_parallel_group = head_parallel_group
         model_layers = self.layers[self.start_layer : self.end_layer]
+        configure_moe_hc_fusion(model_layers)
         # The host metadata builder can prepare the first block-table column
         # once per step.  Opt every Qwen4Exp GDN layer into that shared vector
         # instead of slicing/copying it again in every CausalConv1d call.
