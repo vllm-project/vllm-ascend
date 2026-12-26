@@ -582,7 +582,9 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
             hidden_shape_before_permute,
         ) = self._dispatch_preprocess(hidden_states, topk_ids)
 
+        dynamic_scale = None
         dynamic_scale_after_all2all = None
+        permute2_ep_all_to_all_handle = None
         if with_quant:
             permutated_local_input_tokens, dynamic_scale = DeviceOperator.npu_dynamic_quant(
                 permutated_local_input_tokens, act_quant_type=dst_type, use_mxfp_quant=use_mxfp_quant
@@ -590,12 +592,16 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
             _, dynamic_scale_after_all2all, permute2_ep_all_to_all_handle = async_all_to_all(
                 dynamic_scale, output_splits, input_splits, self.ep_group
             )
-            permute2_ep_all_to_all_handle.wait()
-            dynamic_scale.untyped_storage().resize_(0)
 
+        # Launch the token AllToAllV before waiting on the scale AllToAllV so
+        # both collectives can pipeline instead of serializing on the first wait.
         _, global_input_tokens, permute1_ep_all_to_all_handle = async_all_to_all(
             permutated_local_input_tokens, output_splits, input_splits, self.ep_group
         )
+        if permute2_ep_all_to_all_handle is not None:
+            permute2_ep_all_to_all_handle.wait()
+            assert dynamic_scale is not None
+            dynamic_scale.untyped_storage().resize_(0)
         permute1_ep_all_to_all_handle.wait()
         permutated_local_input_tokens.untyped_storage().resize_(0)
 

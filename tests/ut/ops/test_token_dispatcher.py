@@ -1062,3 +1062,70 @@ class TestTokenDispatcherWithAll2AllV(TestBase):
         np.testing.assert_array_equal(input_splits, [4])
         np.testing.assert_array_equal(output_splits, [4])
         self.mock_repeat_interleave.assert_not_called()
+
+    def test_token_dispatch_quant_pipelines_scale_and_token_all2all(self):
+        hidden_states = torch.randn(8, 16, dtype=torch.bfloat16)
+        topk_weights = torch.rand(8, 2)
+        topk_ids = torch.randint(0, 4, (8, 2)).long()
+        expert_map = torch.tensor([0, 1, 2, 3])
+
+        quant_tokens = torch.randint(-127, 127, (16, 16), dtype=torch.int8)
+        quant_scale = torch.randn(16, dtype=torch.float32)
+        self.mock_npu_dynamic_quant.return_value = (quant_tokens, quant_scale)
+
+        events: list[str] = []
+        scale_handle = MagicMock()
+        scale_handle.wait.side_effect = lambda: events.append("wait_scale")
+        token_handle = MagicMock()
+        token_handle.wait.side_effect = lambda: events.append("wait_token")
+
+        def _fake_async_all_to_all(tensor, output_splits, input_splits, group):
+            if tensor is quant_scale:
+                events.append("launch_scale")
+                return None, torch.randn(16, dtype=torch.float32), scale_handle
+            assert tensor is quant_tokens
+            events.append("launch_token")
+            return None, torch.randint(-127, 127, (16, 16), dtype=torch.int8), token_handle
+
+        self.mock_async_all_to_all.side_effect = _fake_async_all_to_all
+
+        token_dispatch_input = build_token_dispatch_input_fixture(
+            hidden_states=hidden_states,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            expert_map=expert_map,
+            quant_type=QuantType.W8A8,
+        )
+
+        with self._mock_split_copy_state(self.dispatcher):
+            result = self.dispatcher.token_dispatch(token_dispatch_input=token_dispatch_input)
+
+        self.assertEqual(events, ["launch_scale", "launch_token", "wait_scale", "wait_token"])
+        self.assertEqual(quant_scale.untyped_storage().size(), 0)
+        self.assertEqual(quant_tokens.untyped_storage().size(), 0)
+        self.assertIsNotNone(result.dynamic_scale)
+
+    def test_token_dispatch_non_quant_issues_single_all2all(self):
+        hidden_states = torch.randn(8, 16, dtype=torch.bfloat16)
+        topk_weights = torch.rand(8, 2)
+        topk_ids = torch.randint(0, 4, (8, 2)).long()
+        expert_map = torch.tensor([0, 1, 2, 3])
+
+        token_handle = MagicMock()
+        self.mock_async_all_to_all.return_value = (None, torch.randn(16, 16), token_handle)
+
+        token_dispatch_input = build_token_dispatch_input_fixture(
+            hidden_states=hidden_states,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            expert_map=expert_map,
+            quant_type=QuantType.NONE,
+        )
+
+        with self._mock_split_copy_state(self.dispatcher):
+            result = self.dispatcher.token_dispatch(token_dispatch_input=token_dispatch_input)
+
+        self.mock_npu_dynamic_quant.assert_not_called()
+        self.mock_async_all_to_all.assert_called_once()
+        token_handle.wait.assert_called_once()
+        self.assertIsNone(result.dynamic_scale)
