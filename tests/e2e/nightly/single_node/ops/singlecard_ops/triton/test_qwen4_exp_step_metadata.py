@@ -6,7 +6,7 @@ import torch
 from vllm.models.qwen4_exp.common.qsa_indexer import _build_qsa_metadata_torch
 from vllm.triton_utils import HAS_TRITON
 
-from vllm_ascend.models.qwen4_exp import capabilities, qsa
+from vllm_ascend.models.qwen4_exp import qsa
 from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
 from vllm_ascend.ops.triton.qwen4_exp import qsa_metadata
 
@@ -17,8 +17,7 @@ pytestmark = pytest.mark.skipif(not HAS_TRITON, reason="Requires Ascend Triton")
     "ratio,circular,padded_width",
     [(1, 0, 0), (4, 0, 0), (1, 128, 0), (1, 2, 0), (4, 0, 5), (4, 0, 8)],
 )
-def test_qsa_step_metadata(monkeypatch, ratio, circular, padded_width):
-    monkeypatch.setattr(qsa, "use_fused_step_metadata", lambda: True)
+def test_qsa_step_metadata(ratio, circular, padded_width):
     starts = torch.tensor([0, padded_width] if padded_width else [0, 2, 2, 6], dtype=torch.int32)
     expected = _build_step("cpu", _build_qsa_metadata_torch, starts, ratio, circular, padded_width)
     actual = _build_step("npu", qsa.qsa_indexer.build_qsa_metadata, starts, ratio, circular, padded_width)
@@ -78,8 +77,7 @@ def test_qsa_work_lists_on_independent_streams():
         torch.testing.assert_close(work.cpu(), reference, rtol=0, atol=0)
 
 
-def test_ple_pcp_segments_share_request_history(monkeypatch):
-    monkeypatch.setattr(capabilities, "use_fused_step_metadata", lambda: True)
+def test_ple_pcp_segments_share_request_history():
     state = object.__new__(AscendQwen4ExpModelState)
     state.ngram_context = torch.full((4, 2), -1, dtype=torch.int32, device="npu")
     state.ngram_eos_token_id = 99

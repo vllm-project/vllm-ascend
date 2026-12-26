@@ -43,7 +43,6 @@ from vllm.model_executor.parameter import BlockQuantScaleParameter
 from vllm.models.qwen4_exp.amd import model as _upstream_model  # noqa: F401
 from vllm.models.qwen4_exp.amd import qsa as upstream_qsa
 from vllm.platforms import current_platform
-from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import (
     LayerNameType,
     _encode_layer_name,
@@ -118,7 +117,7 @@ from .c8_formats import (
     validate_qsa_format_hardware_support,
 )
 from .cache_config import is_qsa_hisparse_enabled
-from .capabilities import use_fused_step_metadata, use_qsa_hotpath
+from .capabilities import use_qsa_hotpath
 from .gbsa import (
     C8_PROBABILITY_QUANT_SCALE,
     GBSA_COMPRESS_RATIO,
@@ -1946,8 +1945,8 @@ def _build_qsa_indexer_metadata(common_attn_metadata: CommonAttentionMetadata, *
         not use_triton_indexer
         and owners is not None
         and owners.device.type == "npu"
-        and HAS_TRITON
-        and use_fused_step_metadata()
+        and qsa_metadata.HAS_TRITON
+        and common.query_start_loc.shape[0] > 1
     ):
         return qsa_metadata.build_qsa_metadata_ascend(common, *buffers, **kwargs)
     return qsa_indexer._build_qsa_metadata_torch(common, *buffers, **kwargs)

@@ -29,7 +29,6 @@ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.utils import AttentionGroup
 
-from vllm_ascend.models.qwen4_exp import capabilities
 from vllm_ascend.models.qwen4_exp.cache_config import is_qsa_hisparse_enabled
 from vllm_ascend.models.qwen4_exp.input_adapter import (
     Qwen4ExpPreparedInputAdapter,
@@ -197,7 +196,7 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         if use_pcp:
             context = context[: input_batch.num_reqs_after_padding]
 
-        if not is_dummy and context.device.type == "npu" and capabilities.use_fused_step_metadata():
+        if not is_dummy and context.device.type == "npu" and qsa_metadata.HAS_TRITON:
             return qsa_metadata.prepare_ple_ngram_context_ascend(
                 context,
                 input_batch.idx_mapping,

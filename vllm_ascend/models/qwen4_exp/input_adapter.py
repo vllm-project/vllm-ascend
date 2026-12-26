@@ -20,7 +20,6 @@ from vllm_ascend.ops.gbsa import generic_block_sparse_attention_metadata
 from vllm_ascend.ops.triton.qwen4_exp import qsa_metadata
 from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import qli_padded_query_heads
 
-from . import capabilities
 from .c8_formats import QSAIndexerFormat, QSAKVCacheFormat, layer_kv_format
 from .gbsa import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE, resolve_qsa_kv_layout
 from .lightning_indexer import can_pair_mxfp4_indexer_pages, request_batched_decode_width
@@ -645,7 +644,7 @@ class Qwen4ExpPreparedInputAdapter:
             return
         if graph_cu_q is not None and graph_offsets is not None and not fixed_width:
             graph_cu_q.copy_(graph_offsets)
-        if positions.device.type == "npu" and capabilities.use_fused_step_metadata():
+        if positions.device.type == "npu" and qsa_metadata.HAS_TRITON:
             visible, sparse_count, sparse_idx, scratch_cu_q = self._get_gbsa_scratch(
                 positions.device,
                 num_kv_heads,

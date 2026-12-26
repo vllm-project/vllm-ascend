@@ -9,18 +9,17 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from vllm_ascend.models.qwen4_exp import capabilities, qsa
+from vllm_ascend.models.qwen4_exp import qsa
 from vllm_ascend.models.qwen4_exp.input_adapter import Qwen4ExpPreparedInputAdapter
 from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
 from vllm_ascend.ops.triton.qwen4_exp import qsa_metadata
 
 
-def test_indexer_metadata_respects_hisparse_scope_and_fused_option(monkeypatch):
+def test_indexer_metadata_respects_hisparse_scope_and_device_support(monkeypatch):
     # A nonuniform batch in the HiSparse scope must still take the Torch fallback.
-    common = SimpleNamespace(num_actual_tokens=4, num_reqs=2, max_query_len=3)
+    common = SimpleNamespace(num_actual_tokens=4, num_reqs=2, max_query_len=3, query_start_loc=torch.tensor([0, 1, 4]))
     owners = SimpleNamespace(device=SimpleNamespace(type="npu"))
-    monkeypatch.setattr(qsa, "HAS_TRITON", True)
-    monkeypatch.setattr(qsa, "use_fused_step_metadata", lambda: True)
+    monkeypatch.setattr(qsa_metadata, "HAS_TRITON", True)
     monkeypatch.setattr(qsa.qsa_indexer, "_build_qsa_metadata_torch", lambda *a, **kw: None)
     monkeypatch.setattr(
         qsa_metadata, "build_qsa_metadata_ascend", lambda batch, token_to_req_buffer: token_to_req_buffer
@@ -31,7 +30,9 @@ def test_indexer_metadata_respects_hisparse_scope_and_fused_option(monkeypatch):
     assert build(common, token_to_req_buffer=owners) is owners
     assert build(common, owners) is owners
     assert build(common, torch.empty(4)) is None
-    monkeypatch.setattr(qsa, "use_fused_step_metadata", lambda: False)
+    empty = SimpleNamespace(num_actual_tokens=0, num_reqs=0, query_start_loc=torch.tensor([0]))
+    assert build(empty, owners) is None
+    monkeypatch.setattr(qsa_metadata, "HAS_TRITON", False)
     assert build(common, owners) is None
 
 
@@ -76,15 +77,14 @@ def test_qsa_launch_keeps_live_boundary_and_private_work_offsets(monkeypatch):
     assert offsets[0].data_ptr() != offsets[1].data_ptr()
 
 
-@pytest.mark.parametrize("is_dummy", [False, True])
-def test_ple_opt_out_and_dummy_keep_ascend_history_gather(monkeypatch, is_dummy):
+@pytest.mark.parametrize("is_dummy,has_triton", [(False, False), (True, True)])
+def test_ple_fallback_keeps_flat_history_gather(monkeypatch, is_dummy, has_triton):
     class NPUContext(torch.Tensor):
         @property
         def device(self):
             return SimpleNamespace(type="npu")
 
-    # A real batch opts out. A dummy batch must use the same fallback even when enabled.
-    monkeypatch.setattr(capabilities, "use_fused_step_metadata", lambda: is_dummy)
+    monkeypatch.setattr(qsa_metadata, "HAS_TRITON", has_triton)
     state = object.__new__(AscendQwen4ExpModelState)
     state.ngram_context = torch.empty((3, 2), dtype=torch.int32).as_subclass(NPUContext)
     state.ngram_context_offsets = torch.tensor([-2, -1])
