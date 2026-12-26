@@ -13,7 +13,13 @@ from vllm.model_executor.utils import set_weight_attrs
 
 def create_head_parallel_group() -> GroupCoordinator:
     """Create the model-owned PCP x TP group in the same order on every rank."""
-    size = get_tp_group().world_size * get_pcp_group().world_size
+    tp_size = get_tp_group().world_size
+    pcp_group = get_pcp_group()
+    if tp_size == 1:
+        # Global layout is ExternalDP x DP x PP x PCP x TP, so with TP=1 the
+        # PCP group already spans the exact combined head-parallel members.
+        return pcp_group
+    size = tp_size * pcp_group.world_size
     world = torch.distributed.get_world_size()
     if world % size:
         raise ValueError(f"World size {world} is not divisible by head-parallel size {size}")

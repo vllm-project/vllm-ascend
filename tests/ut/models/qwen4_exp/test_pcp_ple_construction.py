@@ -15,21 +15,26 @@ from vllm_ascend.ops import head_parallel
 
 @pytest.mark.parametrize("device_type", list(AscendDeviceType))
 @pytest.mark.parametrize(
-    ("tp", "pcp", "hc_sp", "moe_sp", "has_gdn", "local_gdn", "build_group"),
+    ("tp", "pcp", "hc_sp", "moe_sp", "has_gdn", "local_gdn", "build_group", "reuse_pcp_group"),
     [
-        (2, 2, True, False, True, True, True),
-        (2, 2, True, False, True, False, True),
-        (2, 2, False, True, True, False, True),
-        (2, 2, False, False, True, True, False),
-        (2, 2, True, False, False, False, False),
-        (2, 1, True, False, True, True, False),
-        (1, 2, True, False, True, True, False),
+        (2, 2, True, False, True, True, True, False),
+        (2, 2, True, False, True, False, True, False),
+        (2, 2, False, True, True, False, True, False),
+        (2, 2, False, False, True, True, False, False),
+        (2, 2, True, False, False, False, False, False),
+        (2, 1, True, False, True, True, False, False),
+        (1, 2, True, False, True, True, False, True),
+        (1, 2, False, False, True, True, False, True),
+        (1, 2, False, False, True, False, False, True),
+        (1, 2, False, False, False, False, False, False),
     ],
 )
 def test_head_parallel_group_uses_global_model_config(
-    tp, pcp, hc_sp, moe_sp, has_gdn, local_gdn, build_group, device_type, monkeypatch
+    tp, pcp, hc_sp, moe_sp, has_gdn, local_gdn, build_group, reuse_pcp_group, device_type, monkeypatch
 ):
-    build_group = build_group and device_type in (AscendDeviceType.A2, AscendDeviceType.A3)
+    supported_device = device_type in (AscendDeviceType.A2, AscendDeviceType.A3)
+    build_group = build_group and supported_device
+    reuse_pcp_group = reuse_pcp_group and supported_device
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(
             tensor_parallel_size=tp,
@@ -49,6 +54,7 @@ def test_head_parallel_group_uses_global_model_config(
     )
     stage_layer = SimpleNamespace(linear_attn=SimpleNamespace()) if local_gdn else SimpleNamespace()
     group = SimpleNamespace(world_size=tp * pcp)
+    pcp_group = SimpleNamespace(world_size=pcp)
     create_group = Mock(return_value=group)
     shard_layer = Mock()
 
@@ -60,7 +66,7 @@ def test_head_parallel_group_uses_global_model_config(
 
     monkeypatch.setattr(model, "get_ascend_device_type", lambda: device_type)
     monkeypatch.setattr(head_parallel, "get_tp_group", lambda: SimpleNamespace(world_size=tp))
-    monkeypatch.setattr(head_parallel, "get_pcp_group", lambda: SimpleNamespace(world_size=pcp))
+    monkeypatch.setattr(head_parallel, "get_pcp_group", lambda: pcp_group)
     monkeypatch.setattr(head_parallel, "get_world_group", lambda: SimpleNamespace(local_rank=0, backend="hccl"))
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda: tp * pcp * 2)
     monkeypatch.setattr(head_parallel, "init_model_parallel_group", create_group)
@@ -68,7 +74,7 @@ def test_head_parallel_group_uses_global_model_config(
     monkeypatch.setattr(model.AscendQwen4ExpModel.__bases__[0], "__init__", init_layers)
 
     backbone = model.AscendQwen4ExpModel(vllm_config=config)
-    expected_group = group if build_group else None
+    expected_group = group if build_group else (pcp_group if reuse_pcp_group else None)
     assert backbone._head_parallel_group is expected_group
     if local_gdn:
         assert stage_layer.linear_attn.use_contiguous_conv_indices is True

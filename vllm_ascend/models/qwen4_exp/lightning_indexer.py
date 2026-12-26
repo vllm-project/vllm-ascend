@@ -184,22 +184,27 @@ def request_batched_decode_width(metadata: QSAIndexerMetadataProtocol, rows: int
     """Return max_seqlen_q for A2/A3 request-batched INT8 QLI (mask_mode=3), or 0 for per-row TND."""
     profile = get_current_hardware_profile()
     # A2/A3 both expose the INT8 sparse-attention stack; A2 reaches the batched
-    # QLI kernel through the custom_transformer ops package.
-    if (
-        not (0 < rows <= metadata.num_actual_tokens)
-        or getattr(metadata, "pcp_context", None) is not None
-        or not (
-            profile.supports(HardwareCapability.NATIVE_INT8_SPARSE)
-            or profile.supports(HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION)
-        )
+    # QLI kernel through the custom_transformer ops package. PCP partitions each
+    # rank's local ZigZag chunks into contiguous suffix segments whose seq_lens
+    # equal segment_end + 1, preserving the mask_mode=3 suffix contract.
+    if not (0 < rows <= metadata.num_actual_tokens) or not (
+        profile.supports(HardwareCapability.NATIVE_INT8_SPARSE)
+        or profile.supports(HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION)
     ):
         return 0
     if getattr(metadata, "num_prefills", None) == 0:
         width = int(getattr(metadata, "decode_query_len", 0) or 0)
         if width >= 1:
-            return width
+            return min(width, rows)
     max_query_len = int(getattr(metadata, "max_query_len", 0) or 0)
-    return min(max_query_len, rows) if max_query_len >= 1 else 0
+    if max_query_len >= 1:
+        return min(max_query_len, rows)
+    if getattr(metadata, "pcp_full_graph", False):
+        seq_lens = getattr(metadata, "seq_lens", None)
+        requests = int(seq_lens.shape[0]) if isinstance(seq_lens, torch.Tensor) and seq_lens.ndim >= 1 else 0
+        if requests > 0 and rows % requests == 0:
+            return rows // requests
+    return 0
 
 
 def _select_paged_tokens_int8_per_row(

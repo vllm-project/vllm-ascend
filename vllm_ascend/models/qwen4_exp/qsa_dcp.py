@@ -267,6 +267,7 @@ def qsa_gather_batches(common, config, metadata, page: int, ratio: int = 1) -> l
                 view.seq_lens = metadata.seq_lens[first:end]
                 view.token_to_req = metadata.token_to_req[tokens] - first
                 view.logical_positions = metadata.logical_positions[tokens]
+                view.max_query_len = int((offsets[first + 1 : end + 1] - offsets[first:end]).max().item())
             else:
                 view.query_start_loc = view.query_start_loc.long()
             views.append((slice(first, end), tokens, view))
