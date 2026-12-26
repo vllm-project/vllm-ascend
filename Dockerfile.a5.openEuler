@@ -37,8 +37,11 @@ RUN ARCH=${TARGETPLATFORM:-$(uname -m)}; \
     rm -f /tmp/cann-950-ops-transformer.run
 
 # Install clang (for triton-ascend)
-RUN yum update -y && \
-    yum install -y git vim wget curl protobuf protobuf-devel protobuf-compiler net-tools gcc gcc-c++ make cmake numactl numactl-devel libibverbs-devel hiredis-devel clang patch && \
+# openEuler update repo metadata (filelists.xml.gz ~31MB) can download slowly
+# or stall mid-transfer from the cluster; yum's default 30s timeout then fails
+# the whole repo. Raise per-download timeout and retry count to ride it out.
+RUN yum update -y --setopt=timeout=120 --setopt=retries=10 && \
+    yum install -y --setopt=timeout=120 --setopt=retries=10 git vim wget curl protobuf protobuf-devel protobuf-compiler net-tools gcc gcc-c++ make cmake numactl numactl-devel libibverbs-devel hiredis-devel clang patch && \
     rm -rf /var/cache/yum/*
 
 # Install modelscope (for fast download) and ray (for multinode)
