@@ -178,7 +178,7 @@ class AscendStep5DSABackend(KVCacheViewMixin, AttentionBackend):
         return True
 
     # DSA uses the same page-local K and V planes as dense attention.
-    get_kv_cache_view = staticmethod(AscendAttentionBackend.get_kv_cache_view)
+    bind_kv_cache = staticmethod(AscendAttentionBackend.bind_kv_cache)
 
     @staticmethod
     def get_kv_cache_shape(

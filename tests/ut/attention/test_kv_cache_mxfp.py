@@ -70,9 +70,11 @@ def test_page_views_partition_payload_and_preserve_padding(ratio, heads, v_dim, 
 
     # Both paths must address the same bytes even for split pages with padding.
     if spec.page_size_bytes % spec.num_states == 0:
+        from tests.kv_cache_utils import bind_kv_cache_views
+
         row_bytes = spec.page_size_bytes // spec.num_states
         page_view = raw.view(num_pages, 1, spec.num_states, row_bytes)
-        unified = AscendC8MXFPAttentionBackend.get_kv_cache_view(spec, page_view, size=512)
+        unified = bind_kv_cache_views(AscendC8MXFPAttentionBackend, spec, page_view, size=512)
         for actual, expected in zip(unified, (k, ks, v, vs), strict=True):
             assert actual.data_ptr() == expected.data_ptr()
             assert actual.stride() == expected.stride()
@@ -102,9 +104,11 @@ def test_custom_spec_budgets_one_token_before_hybrid_alignment():
     spec = backend.customize_spec(replace(_spec(), block_size=1, page_size_padded=None))
     assert spec.page_size_bytes == 528
 
+    from tests.kv_cache_utils import bind_kv_cache_views
+
     page = torch.empty(1, 1, 1, spec.page_size_bytes, dtype=torch.int8)
     with pytest.raises(ValueError, match="block_size divisible"):
-        backend.get_kv_cache_view(spec, page)
+        bind_kv_cache_views(backend, spec, page)
 
 
 @pytest.mark.parametrize("ratio", [1, 2, 8])

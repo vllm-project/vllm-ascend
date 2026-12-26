@@ -512,9 +512,17 @@ def test_sfa_backend_adds_host_mirrors_only_for_offloaded_layers(monkeypatch):
         lambda sizes, alignment: [torch.empty(size, dtype=torch.int8) for size in sizes],
     )
     monkeypatch.setattr(sfa_v1, "allocate_kv_offload_topk_buffer_pair", lambda *_: (None, None))
-    target = sfa_v1.AscendSFABackend.get_kv_cache_view(spec, page, config=SimpleNamespace(num_blocks=3), size=128)
-    draft = sfa_v1.AscendSFABackend.get_kv_cache_view(
-        replace(spec, store_on_host=False), page.clone(), config=SimpleNamespace(num_blocks=3), size=128
+    from tests.kv_cache_utils import bind_kv_cache_views
+
+    target = bind_kv_cache_views(
+        sfa_v1.AscendSFABackend, spec, page, config=SimpleNamespace(num_blocks=3, kv_cache_groups=[]), size=128
+    )
+    draft = bind_kv_cache_views(
+        sfa_v1.AscendSFABackend,
+        replace(spec, store_on_host=False),
+        page.clone(),
+        config=SimpleNamespace(num_blocks=3, kv_cache_groups=[]),
+        size=128,
     )
     assert len(target) == 6 and len(draft) == 2
     for device, host, private in zip(target[:2], target[2:4], draft, strict=True):

@@ -146,14 +146,17 @@ class TestAscendAttentionBackend(TestBase):
                 AscendC8AttentionBackend.get_dense_kv_cache_layout(dense, attn_module.KVCacheLayout.LBNHC), "page"
             )
 
-    def test_get_kv_cache_view_rejects_subclasses(self):
+    def test_bind_kv_cache_rejects_subclasses(self):
+        from types import SimpleNamespace
+
         class DerivedAttentionBackend(AscendAttentionBackend):
             pass
 
         spec = AttentionSpec(block_size=4, num_kv_heads=2, head_size=8, dtype=torch.float16)
         page = torch.empty(3, 2, 4, 16, dtype=torch.float16)
+        layer = SimpleNamespace(layer_name="layer.0", kv_cache=page, bind_kv_cache=lambda v: None)
         with self.assertRaisesRegex(NotImplementedError, "does not implement unified runtime views"):
-            DerivedAttentionBackend.get_kv_cache_view(spec, page)
+            DerivedAttentionBackend.bind_kv_cache(layer, page, spec)
 
     def test_get_kv_cache_shape(self):
         with (

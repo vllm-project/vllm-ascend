@@ -39,13 +39,10 @@ class NanoSparseBackend(AscendAttentionBackend):
     """Store packed K|V and the index key in the same runner-owned page."""
 
     @classmethod
-    def bind_kv_cache(cls, layer, page, spec, config=None):
-        layer.bind_kv_cache(cls.get_kv_cache_view(spec, page, config=config))
-
-    @classmethod
-    def get_kv_cache_view(cls, spec, page, *, layout=None, config=None, size=None, name=None):
+    def bind_kv_cache(cls, layer, page, spec, config=None, *, size=None):
+        layer_name = getattr(layer, "layer_name", None) or getattr(layer, "prefix", None)
         _, num_blocks, kernel_block_size, planes = cls._resolve_page_grid(
-            spec, page, layout=layout, config=config, size=size, name=name, cls=cls
+            spec, page, config=config, size=size, name=layer_name, cls=cls
         )
         block = spec.block_size if kernel_block_size is None else kernel_block_size
         if (
@@ -59,7 +56,9 @@ class NanoSparseBackend(AscendAttentionBackend):
         blocks = num_blocks * (spec.block_size // block)
         shapes = ((blocks, block, _PAGE_WIDTH),)
         dtypes = (spec.dtype,)
-        return cls._slice_view_from_page(spec, page, shapes, dtypes, blocks=num_blocks, planes=planes, config=config)
+        layer.bind_kv_cache(
+            cls._slice_view_from_page(spec, page, shapes, dtypes, blocks=num_blocks, planes=planes, config=config)
+        )
 
 
 class NanoSparseAttention(Attention):

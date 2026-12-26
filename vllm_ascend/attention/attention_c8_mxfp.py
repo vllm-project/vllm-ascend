@@ -395,10 +395,6 @@ class AscendC8MXFPAttentionBackend(AscendAttentionBackend):
     """
 
     @classmethod
-    def bind_kv_cache(cls, layer, page, spec, config=None):
-        MXFPVScale.bind(layer, cls.get_kv_cache_view(spec, page, config=config))
-
-    @classmethod
     def customize_spec(cls, spec: "AttentionSpec") -> "AttentionSpec":
         packed = mxfp_cache_spec(spec)
         if type(packed) is not AttentionSpec:
@@ -406,12 +402,16 @@ class AscendC8MXFPAttentionBackend(AscendAttentionBackend):
         return AscendMXFP8CacheSpec(**{f.name: getattr(packed, f.name) for f in fields(packed) if f.init})
 
     @classmethod
-    def get_kv_cache_view(cls, spec, page, *, layout=None, config=None, size=None, name=None):
+    def bind_kv_cache(cls, layer, page, spec, config=None, *, size=None):
         # PA_NZ has its own physical axes under both compact pool layouts.
         if isinstance(spec, AscendMXFP8CacheSpec):
-            return super().get_kv_cache_view(spec, page, layout=layout, config=config, size=size, name=name)
+            holder = type("_ViewHolder", (), {"layer_name": getattr(layer, "layer_name", None), "kv_cache": page, "bind_kv_cache": lambda self, v: setattr(self, "kv_cache", v)})()
+            super().bind_kv_cache(holder, page, spec, config=config, size=size)
+            MXFPVScale.bind(layer, holder.kv_cache)
+            return
+        layer_name = getattr(layer, "layer_name", None) or getattr(layer, "prefix", None)
         _, num_blocks, block_size, planes = cls._resolve_page_grid(
-            spec, page, layout=layout, config=config, size=size, name=name, cls=cls
+            spec, page, config=config, size=size, name=layer_name, cls=cls
         )
         if block_size <= 0 or spec.block_size % block_size:
             raise ValueError("Attention kernel block size must divide the manager block size.")
@@ -419,7 +419,9 @@ class AscendC8MXFPAttentionBackend(AscendAttentionBackend):
         shapes, dtypes = mxfp_packet_shapes_and_dtypes(
             runtime_blocks, spec.num_kv_heads, spec.head_size, spec.head_size_v, block_size
         )
-        return cls._slice_view_from_page(spec, page, shapes, dtypes, blocks=num_blocks, planes=planes, config=config)
+        MXFPVScale.bind(
+            layer, cls._slice_view_from_page(spec, page, shapes, dtypes, blocks=num_blocks, planes=planes, config=config)
+        )
 
     @classmethod
     def supports_pcp(cls) -> bool:

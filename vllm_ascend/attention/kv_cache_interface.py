@@ -548,7 +548,7 @@ class KVCacheViewMixin:
     """Interpret bound Core pages without changing the manager tensors."""
 
     @classmethod
-    def bind_kv_cache(cls, layer, page, spec, config=None):
+    def bind_kv_cache(cls, layer, page, spec, config=None, *, size=None):
         layout = _resolve_page_layout(page, config)
         layer_name = getattr(layer, "layer_name", None) or getattr(layer, "prefix", None)
         if isinstance(spec, AscendGQASpec):
@@ -559,13 +559,35 @@ class KVCacheViewMixin:
                 and dense is not None
                 and dense(spec, layout) == "planes"
             ):
-                layer.bind_kv_cache(cls.get_kv_cache_view(spec, page, layout=layout, config=config, name=layer_name))
+                layout, blocks, kernel_size, planes = cls._resolve_page_grid(
+                    spec, page, layout=layout, config=config, size=size, name=layer_name, cls=cls
+                )
+                ratio, remainder = divmod(page.shape[0], blocks)
+                if remainder or not ratio:
+                    raise ValueError("Core views must contain whole manager pages.")
+                pitch = page.stride(0) * page.element_size() * ratio
+                pages = page.view(torch.int8).as_strided((blocks, spec.page_size_bytes), (pitch, 1))
+                if planes and pitch == spec.page_size_bytes and pages.is_contiguous():
+                    layer.bind_kv_cache(_split_contiguous_gqa_planes(pages, spec, layout, blocks, kernel_size))
+                else:
+                    layer.bind_kv_cache(_split_gqa_page_views(spec, page, layout))
             else:
                 layer.kv_cache = _split_gqa_page_views(spec, page, layout)
+        elif isinstance(spec, AscendCacheComponents):
+            layout, blocks, kernel_size, planes = cls._resolve_page_grid(
+                spec, page, layout=layout, config=config, size=size, name=layer_name, cls=cls
+            )
+            ratio, remainder = divmod(page.shape[0], blocks)
+            if remainder or not ratio:
+                raise ValueError("Core views must contain whole manager pages.")
+            pitch = page.stride(0) * page.element_size() * ratio
+            pages = page.view(torch.int8).as_strided((blocks, spec.page_size_bytes), (pitch, 1))
+            contiguous = planes and pitch == spec.page_size_bytes and pages.is_contiguous()
+            layer.bind_kv_cache(spec.split(pages, kernel_size, pitch, contiguous=contiguous, min_blocks=blocks))
         elif type(spec) in (kvi.AttentionSpec, SlidingWindowSpec) or isinstance(
-            spec, (AscendCacheComponents, AscendSlidingWindowMLASpec, FullAttentionSpec)
+            spec, (AscendSlidingWindowMLASpec, FullAttentionSpec)
         ):
-            layer.bind_kv_cache(cls.get_kv_cache_view(spec, page, layout=layout, config=config, name=layer_name))
+            raise NotImplementedError(f"{cls.__name__} does not implement bind_kv_cache for {type(spec).__name__}.")
 
     @staticmethod
     def _resolve_page_grid(spec, page, *, layout=None, config=None, size=None, name=None, cls=None):
@@ -606,30 +628,6 @@ class KVCacheViewMixin:
         if planes and len(shapes) > 1 and pitch == spec.page_size_bytes and pages.is_contiguous():
             return create_contiguous_cache_component_views(pages, shapes, dtypes, blocks * pitch)
         return create_cache_component_views(pages, shapes, dtypes)
-
-    @classmethod
-    def get_kv_cache_view(cls, spec, page, *, layout=None, config=None, size=None, name=None):
-        layout, blocks, size, planes = cls._resolve_page_grid(
-            spec, page, layout=layout, config=config, size=size, name=name, cls=cls
-        )
-        if isinstance(spec, AscendGQASpec):
-            ratio, remainder = divmod(page.shape[0], blocks)
-            if remainder or not ratio:
-                raise ValueError("Core views must contain whole manager pages.")
-            pitch = page.stride(0) * page.element_size() * ratio
-            pages = page.view(torch.int8).as_strided((blocks, spec.page_size_bytes), (pitch, 1))
-            if planes and pitch == spec.page_size_bytes and pages.is_contiguous():
-                return _split_contiguous_gqa_planes(pages, spec, layout, blocks, size)
-            return _split_gqa_page_views(spec, page, layout)
-        if isinstance(spec, AscendCacheComponents):
-            ratio, remainder = divmod(page.shape[0], blocks)
-            if remainder or not ratio:
-                raise ValueError("Core views must contain whole manager pages.")
-            pitch = page.stride(0) * page.element_size() * ratio
-            pages = page.view(torch.int8).as_strided((blocks, spec.page_size_bytes), (pitch, 1))
-            contiguous = planes and pitch == spec.page_size_bytes and pages.is_contiguous()
-            return spec.split(pages, size, pitch, contiguous=contiguous, min_blocks=blocks)
-        raise NotImplementedError(f"{cls.__name__} does not implement get_kv_cache_view for {type(spec).__name__}.")
 
 
 class SFACacheBackendMixin(KVCacheViewMixin):

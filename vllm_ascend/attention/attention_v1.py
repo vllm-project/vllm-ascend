@@ -111,14 +111,15 @@ class AscendAttentionBackend(KVCacheViewMixin, AttentionBackend):
     # heterogeneous DCP/DSpark drafts, Kimi K3.1 BLHNC caches, and Qwen4 QSA /
     # HiSparse block-outermost layouts.
     @classmethod
-    def get_kv_cache_view(cls, spec, page, *, layout=None, config=None, size=None, name=None):
-        """Describe dense K/V views for non-AscendGQASpec callers or delegate to spec.split()."""
+    def bind_kv_cache(cls, layer, page, spec, config=None, *, size=None):
+        """Bind dense K/V views for non-AscendGQASpec callers or delegate to spec.split()."""
         if isinstance(spec, (AscendGQASpec, AscendPackedAttentionSpec)):
-            return super().get_kv_cache_view(spec, page, layout=layout, config=config, size=size, name=name)
+            return super().bind_kv_cache(layer, page, spec, config=config, size=size)
         if cls not in (AscendAttentionBackend, AscendC8AttentionBackend):
             raise NotImplementedError(f"{cls.__name__} does not implement unified runtime views.")
+        layer_name = getattr(layer, "layer_name", None) or getattr(layer, "prefix", None)
         layout, num_blocks, block_size, planes = cls._resolve_page_grid(
-            spec, page, layout=layout, config=config, size=size, name=name, cls=cls
+            spec, page, config=config, size=size, name=layer_name, cls=cls
         )
         if block_size <= 0 or spec.block_size % block_size:
             raise ValueError("Attention kernel block size must divide the manager block size.")
@@ -138,7 +139,9 @@ class AscendAttentionBackend(KVCacheViewMixin, AttentionBackend):
             raise ValueError(f"{cls.get_name()} does not support KV cache layout {layout.name}.")
         shapes = ((*prefix, spec.head_size), (*prefix, spec.head_size_v))
         dtypes = (spec.dtype, spec.dtype)
-        return cls._slice_view_from_page(spec, page, shapes, dtypes, blocks=num_blocks, planes=planes, config=config)
+        layer.bind_kv_cache(
+            cls._slice_view_from_page(spec, page, shapes, dtypes, blocks=num_blocks, planes=planes, config=config)
+        )
 
     @staticmethod
     def get_name() -> str:

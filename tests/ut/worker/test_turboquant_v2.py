@@ -24,7 +24,9 @@ def _runtime_views(raw, spec, num_blocks, *, block_stride=None):
     pitch = spec.page_size_bytes if block_stride is None else block_stride
     row_bytes = spec.page_size_bytes // spec.num_states
     page = raw.view(torch.int8).as_strided((num_blocks, 1, spec.num_states, row_bytes), (pitch, spec.page_size_bytes, row_bytes, 1))
-    return AscendDSAC4Backend.get_kv_cache_view(spec, page)
+    from tests.kv_cache_utils import bind_kv_cache_views
+
+    return bind_kv_cache_views(AscendDSAC4Backend, spec, page)
 
 
 @pytest.mark.parametrize("num_tokens", [None, 0, 2])
@@ -309,10 +311,12 @@ def test_dsa_runtime_shapes_are_byte_shapes_from_storage_spec(monkeypatch, scale
         "get_kv_cache_shape",
         Mock(side_effect=AssertionError("Runtime shapes must derive from the spec")),
     )
+    from tests.kv_cache_utils import bind_kv_cache_views
+
     raw = torch.zeros(3 * spec.page_size_bytes, dtype=torch.int8)
     row_bytes = spec.page_size_bytes // spec.num_states
     check_page = raw.as_strided((3, 1, spec.num_states, row_bytes), (spec.page_size_bytes, spec.page_size_bytes, row_bytes, 1))
-    k_check, s_check = AscendDSAC4Backend.get_kv_cache_view(spec, check_page, size=128)
+    k_check, s_check = bind_kv_cache_views(AscendDSAC4Backend, spec, check_page, size=128)
     assert (k_check.shape, s_check.shape) == ((3, 32, 1, 128), (3, 32, 1, 1))
     assert (k_check.dtype, s_check.dtype) == (torch.int8, scale_dtype)
     components = _runtime_views(raw, spec, 3)
@@ -321,7 +325,7 @@ def test_dsa_runtime_shapes_are_byte_shapes_from_storage_spec(monkeypatch, scale
 
     # Core can split one compressed manager page into two padded kernel slots.
     pages = torch.zeros(6, 2, 16, 128 + scale_dtype.itemsize, dtype=spec.dtype)[:, 1:]
-    key, scale = AscendDSAC4Backend.get_kv_cache_view(spec, pages)
+    key, scale = bind_kv_cache_views(AscendDSAC4Backend, spec, pages)
     assert key.shape == (6, 16, 1, 128) and scale.shape == (6, 16, 1, 1)
     assert scale.data_ptr() == pages.data_ptr() + 16 * 128
     assert scale.stride(0) * scale.element_size() == pages.stride(0)
