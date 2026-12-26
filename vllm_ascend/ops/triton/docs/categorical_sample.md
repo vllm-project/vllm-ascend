@@ -34,8 +34,9 @@
 | `pos` | Input | Per-token RNG position, shape `[num_tokens]`; converted to int32 inside the Triton sampling kernel | int32 / int64 | ND |
 | `apply_temperature` | Attribute | If `True`, non-zero-temperature rows use `logits / temperature`; if `False`, logits are sampled as provided | bool | scalar |
 | `is_drafting` | Attribute | If `True`, adds a fixed RNG-position salt to keep the optional drafting stream separate | bool | scalar |
-| `logits_cache` | Input/Output | Optional cache buffer `[max_num_reqs, num_cols, cache_vocab_size]`; stores raw logits before temperature scaling | fp32 / bf16 | ND |
+| `logits_cache` | Input/Output | Optional cache buffer `[num_cache_rows, num_cols, cache_vocab_size]`; stores raw logits before temperature scaling | fp32 / bf16 | ND |
 | `logits_cache_col` | Input | Optional cache-column selector; either a scalar or shape `[num_tokens]` | int32 | scalar / ND |
+| `logits_cache_row_mapping` | Input | Optional request-state to local cache-row mapping, shape `[max_num_reqs]`; negative rows suppress writes | int32 / int64 | ND |
 | `use_fp64` | Attribute | Compatibility argument; must be `False` on this NPU implementation | bool | scalar |
 | `sampled_token_ids` | Output | Sampled token ID for each input row, shape `[num_tokens]` | int64 | ND |
 
@@ -71,3 +72,27 @@ The single-operator tests use the long-vocabulary inference shape `vocab_size=15
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_categorical_sample.py
 ```
+
+## Request-sharded draft cache writes
+
+`logits_cache_row_mapping`, when supplied, maps a request-state index to a
+local cache row. Negative mappings suppress cache writes. Request-state
+indices continue to select temperature and random seeds; the mapping affects
+cache writes only. The cache receives raw logits before temperature scaling.
+
+Both fused and two-kernel paths use this mapping for cache stores.
+Cache address calculation clamps a negative mapped row to zero while the
+original row-validity mask suppresses the store. Callers must supply valid
+nonnegative mappings within the cache row capacity and valid cache columns.
+
+Coverage is provided by
+`test_categorical_sample_mapped_cache_writes_preserve_rng_and_guards`, including
+fused and two-kernel dispatch, scalar/per-token cache columns, unmapped
+request states, padded requests, seeded output parity and untouched cache
+guard rows. Hardware validation is required; these cases are not established
+by CPU tests.
+
+The mapped and unmapped reference calls use the same fixed logits, request
+seeds, positions and cache columns. A cache column also selects the draft-step
+RNG salt, so both calls supply a cache and identical columns to isolate the
+effect of row mapping.

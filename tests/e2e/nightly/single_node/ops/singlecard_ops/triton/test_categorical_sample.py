@@ -1176,3 +1176,80 @@ def test_categorical_sample_near_one_uniform_stays_in_support(monkeypatch, path)
         assert set(sampled_cpu.tolist()).issubset(support), (
             f"out-of-support ids in {path} round {round_idx}: {set(sampled_cpu.tolist()) - support}"
         )
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("path", ["fused", "two-kernel"])
+@pytest.mark.parametrize("per_token_col", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_categorical_sample_mapped_cache_writes_preserve_rng_and_guards(monkeypatch, path, per_token_col, dtype):
+    """Mapped writes must not alter request RNG or write unmapped/padded rows."""
+    if path == "fused" and get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3):
+        pytest.skip("Fused categorical sampling requires Ascend A2/A3")
+    # Exercise both dispatch paths on A2/A3, without enabling fused on A5.
+    monkeypatch.setattr(categorical_sample_module, "_FUSED_MAX_NUM_BLOCKS", 64 if path == "fused" else 0)
+
+    # Check dispatch too: the fused case must not silently fall back when a
+    # row mapping is supplied, and the two-kernel case must not use fusion.
+    class _UnexpectedKernel:
+        def __getitem__(self, grid):
+            pytest.fail(f"Unexpected categorical sampling kernel for {path}")
+
+    monkeypatch.setattr(
+        categorical_sample_module,
+        "_categorical_prepare_mass_kernel" if path == "fused" else "_fused_sample_kernel",
+        _UnexpectedKernel(),
+    )
+
+    vocab_size = 8193  # Two coarse blocks, including a masked tail.
+    generator = torch.Generator().manual_seed(22341)
+    logits = torch.randn(4, vocab_size, dtype=dtype, generator=generator).to(DEVICE)
+    slots = torch.tensor([7, 2, 5, -1], dtype=torch.int32, device=DEVICE)
+    temperature = torch.linspace(0.5, 2.0, 8, dtype=torch.float32, device=DEVICE)
+    seeds, pos = _seed_and_pos(4, 8)
+    mapping = torch.full((8,), -1, dtype=torch.int32, device=DEVICE)
+    mapping[7], mapping[5] = 2, 0
+    cols = torch.tensor([1, 2, 2, 0] if per_token_col else 1, dtype=torch.int32, device=DEVICE)
+    # Give the compact view extra backing rows so an erroneous raw-slot
+    # store is caught by the guard assertion instead of accessing unallocated
+    # memory. The logical cache capacity remains four rows.
+    cache_storage = torch.full((8, 3, vocab_size), -12345.0, dtype=torch.float32, device=DEVICE)
+    cache = cache_storage[:4]
+    expected = cache_storage.clone()
+    expected[2, 1] = logits[0].float()
+    expected[0, 2 if per_token_col else 1] = logits[2].float()
+    # Cache columns also select the draft-step RNG salt. Keep the columns
+    # identical in both calls so only the cache-row mapping differs.
+    reference_cache = torch.full((8, 3, vocab_size), -12345.0, dtype=torch.float32, device=DEVICE)
+    reference = categorical_sample(
+        logits,
+        slots,
+        temperature,
+        seeds,
+        pos,
+        apply_temperature=True,
+        is_drafting=True,
+        logits_cache=reference_cache,
+        logits_cache_col=cols,
+    )
+    sampled = categorical_sample(
+        logits,
+        slots,
+        temperature,
+        seeds,
+        pos,
+        apply_temperature=True,
+        is_drafting=True,
+        logits_cache=cache,
+        logits_cache_col=cols,
+        logits_cache_row_mapping=mapping,
+    )
+    torch.npu.synchronize()
+    torch.testing.assert_close(sampled, reference, rtol=0, atol=0)
+    torch.testing.assert_close(cache_storage, expected, rtol=0, atol=0)
+    torch.testing.assert_close(cache[2, 1], reference_cache[7, 1], rtol=0, atol=0)
+    col = 2 if per_token_col else 1
+    torch.testing.assert_close(cache[0, col], reference_cache[5, col], rtol=0, atol=0)

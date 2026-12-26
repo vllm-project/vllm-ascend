@@ -1,0 +1,10 @@
+pr: 22341
+entries:
+  - category: feature
+    text: >-
+      Added experimental request-sharded DSpark draft sampling for DeepSeek V4.1
+      on Ascend with Model Runner V2 and TP > 1 (DP=PP=PCP=DCP=1).
+      It is disabled by default; enable it with both --enable-batch-sharded-sampling
+      and --additional-config '{"draft_sampling_config":{"batch_sharded":true}}'.
+      The vLLM 0.33.0 path supports greedy drafting only; probabilistic drafting
+      requires the newer Core API with a sharded draft-logits cache.
