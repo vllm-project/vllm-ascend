@@ -629,6 +629,65 @@ vllm serve Qwen/Qwen3-8B \
   }'
 ```
 
+#### Draft Temperature Scale
+
+For model-based speculative decoding, `draft_temperature_scale` controls the
+temperature used to propose draft tokens. It leaves the target sampling
+parameters unchanged. Use a vLLM revision that supports this option.
+
+Draft sampling defaults to `greedy`. To sample drafts at the request
+temperature, select `probabilistic` and omit `draft_temperature_scale`.
+For example, an MTP checkpoint that supports five draft tokens can use
+this `--speculative-config` value.
+
+```json
+{
+  "method": "mtp",
+  "num_speculative_tokens": 5,
+  "draft_sample_method": "probabilistic"
+}
+```
+
+To try another temperature, add `draft_temperature_scale` at the top level
+of the same configuration.
+
+- **Unset** leaves the draft sampling method unchanged. With probabilistic
+  drafting, the draft inherits the target temperature, as with scale `1.0`.
+- **Positive values** require probabilistic drafting. For a positive target
+  temperature, the draft temperature is `max(0.01, target_temperature * scale)`.
+  For example, scale `0.5` at target temperature `0.8` gives a draft
+  temperature of `0.4`.
+- **Zero** selects greedy drafting. A request with target temperature `0`
+  remains greedy regardless of the scale.
+
+**Recommendation for Ascend A3**
+
+For probabilistic drafting, leave `draft_temperature_scale` unset for the
+configurations below.
+In a sweep on 128 GSM8K prompts at concurrency 32 with fixed verification
+and target temperature `1.0`, scale `0.5` lowered draft acceptance for all
+three configurations. No other scale showed a reproducible improvement
+over the default.
+
+| Target and drafting method | K | Unset | Scale 0.5 |
+| --- | ---: | ---: | ---: |
+| GLM-5.3 W8A8C8 with MTP | 5 | 65.53% | 64.61% |
+| GLM-5.3 with DFlash2 | 8 | 55.28%, 56.50% | 51.18% |
+| DeepSeek-V4-Flash BF16 with DSpark BF16 | 5 | 57.75% | 55.19% |
+
+Acceptance is the fraction of drafted tokens accepted by the target.
+The two DFlash2 values are separate baseline runs. DFlash2 used a different
+software stack, so compare each row with its own baseline.
+The MTP and DSpark rates are provisional because the finish counters
+sum to 129 for 128 prompts.
+
+When tuning another workload, keep the target sampling parameters, prompts,
+draft length, verification mode and generation lengths fixed. Repeat the
+comparison and check output token throughput, time per output token and
+output distributions before adopting a different scale.
+See [the A3 calibration results](https://github.com/vllm-project/vllm-ascend/issues/26248#issuecomment-8059221153)
+for the full sweep.
+
 #### Block Verification
 
 Add this to `speculative_config` to verify draft tokens as a block.
@@ -1027,3 +1086,4 @@ See [vLLM's Prometheus metrics for speculative decoding](https://docs.vllm.ai/en
 | `model` | `str` | `None` | When separate draft or assistant weights cannot be resolved automatically | Local path or checkpoint ID for the draft or assistant model. |
 | `num_speculative_tokens` | `int` | `None` | When the draft length cannot be inferred | Positive number of draft tokens to generate per step (`K`). Some checkpoints supply it through `n_predict`. |
 | `draft_tensor_parallel_size` | `int` | `None` | No | Tensor parallel size of the draft model. Set to `1` or the target TP size, subject to the drafter's requirements. |
+| `draft_temperature_scale` | `float` or `None` | `None` | No | Finite, non-negative scale for model-based drafts. Positive values require probabilistic drafting. Zero selects greedy drafting. See [Draft Temperature Scale](#draft-temperature-scale). |
