@@ -28,6 +28,8 @@
 # consumer. Non-EC deployments and EC producer nodes fall through to the
 # original upstream implementation unchanged.
 
+from typing import TYPE_CHECKING
+
 try:
     from vllm.distributed.ec_transfer.ec_connector.example.connector import (
         ECExampleConnector,
@@ -36,10 +38,11 @@ try:
 except ModuleNotFoundError as exc:
     if exc.name != "vllm.distributed.ec_transfer.ec_connector.example":
         raise
-    from vllm.distributed.ec_transfer.ec_connector.example_connector import (
-        ECExampleConnector,
-        ECExampleConnectorMetadata,
-    )
+    if not TYPE_CHECKING:
+        from vllm.distributed.ec_transfer.ec_connector.example_connector import (
+            ECExampleConnector,
+            ECExampleConnectorMetadata,
+        )
 
 _original_start_load_caches = ECExampleConnector.start_load_caches
 
