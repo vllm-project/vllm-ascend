@@ -29,7 +29,9 @@ from vllm_ascend.ops.triton.qwen4_exp.hc import (
     _hc_silu,
     combine_final,
     grouped_gemma_rmsnorm,
+    hc_combine_norm,
     hc_gate_mix,
+    hc_gate_mix_quant,
     hc_silu,
 )
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
@@ -269,8 +271,29 @@ class AscendTextGatedResidual(GatedResidual):
         )
         return hidden_states, mixed, injection
 
+    def _mix_quant_from_xn(self, hidden_states: torch.Tensor, xn: torch.Tensor):
+        if self.use_combine:
+            split_sizes = [self.config.hc_lowrank, self.hc_count, self.pad_size]
+            down_and_injection = self.input_mix_weight_down_block_inject(xn)
+            lora, injection, _ = down_and_injection.split(split_sizes, dim=-1)
+        else:
+            lora = self.input_mix_weight_down(xn)
+            injection = None
+        lora = hc_silu(lora, self.hc_count)
+        gate = self.input_mix_weight_up(lora)
+        block_input = hc_gate_mix_quant(xn, gate, self.hc_count)
+        return hidden_states, block_input, injection
+
     def mix(self, hidden_states: torch.Tensor):
         if not getattr(self, "_textgr_enabled", True):
+            if getattr(self, "_quantize_block_input", False):
+                xn = grouped_gemma_rmsnorm(
+                    hidden_states,
+                    self.hc_norm.weight,
+                    self.config.rms_norm_eps,
+                    self.hc_count,
+                )
+                return self._mix_quant_from_xn(hidden_states, xn)
             return super().mix(hidden_states)
 
         if hidden_states.ndim != 2 or hidden_states.shape[-1] != self.hyper_hidden_size:
@@ -303,6 +326,16 @@ class AscendTextGatedResidual(GatedResidual):
 
     def combine_and_mix(self, hidden_states, prev_block_output, prev_injection):
         if not getattr(self, "_textgr_enabled", True):
+            if getattr(self, "_quantize_block_input", False):
+                hidden_states, xn = hc_combine_norm(
+                    hidden_states,
+                    prev_block_output,
+                    prev_injection,
+                    self.hc_norm.weight,
+                    self.config.rms_norm_eps,
+                    self.hc_count,
+                )
+                return self._mix_quant_from_xn(hidden_states, xn)
             return super().combine_and_mix(hidden_states, prev_block_output, prev_injection)
         # Fused norm consumes a full row of block output for every residual row.
         # Graph padding can leave fewer live block rows; combine_final handles

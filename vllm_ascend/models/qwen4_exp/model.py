@@ -43,6 +43,7 @@ from vllm_ascend.models.qwen3_5_vl import (
     _AscendProcessorMixin,
     _AscendVLPreprocessMixin,
 )
+from vllm_ascend.ops.linear import AscendColumnParallelLinear, AscendMergedColumnParallelLinear
 from vllm_ascend.ops.triton.qwen4_exp.hc import (
     grouped_gemma_rmsnorm,
     hc_combine,
@@ -50,6 +51,8 @@ from vllm_ascend.ops.triton.qwen4_exp.hc import (
     hc_gate_mix,
     hc_silu,
 )
+from vllm_ascend.quantization.method_adapters import AscendLinearMethod
+from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
 from vllm_ascend.utils import vllm_version_is
 
 from . import ple_embedding  # noqa: F401 - register the OOT host embedding before model construction
@@ -159,6 +162,48 @@ def filter_skipped_qsa_scales(
     return ((name, weight) for name, weight in weights if name not in skipped)
 
 
+def _can_quantize_gdn_block_input(layer: torch.nn.Module) -> bool:
+    if getattr(layer, "layer_type", None) != "linear_attention":
+        return False
+    hc = getattr(layer, "attn_hyper_connection", None)
+    if not isinstance(hc, AscendTextGatedResidual) or getattr(hc, "_textgr_enabled", False):
+        return False
+    if hc.hyper_hidden_size // hc.hc_count > 2048:
+        return False
+    linear_attn = getattr(layer, "linear_attn", None)
+    if linear_attn is None:
+        return False
+    attrs = (
+        ("in_proj_qkv", "in_proj_ba", "in_proj_z")
+        if hasattr(linear_attn, "in_proj_qkv")
+        else ("in_proj_qkvz", "in_proj_ba")
+    )
+
+    for attr in attrs:
+        proj = getattr(linear_attn, attr, None)
+        if (
+            type(proj) not in (AscendMergedColumnParallelLinear, AscendColumnParallelLinear)
+            or getattr(proj, "custom_op", None) is not None
+            or getattr(proj, "bias", None) is not None
+        ):
+            return False
+        adapter = getattr(proj, "quant_method", None)
+        if type(adapter) is not AscendLinearMethod:
+            return False
+        scheme = getattr(adapter, "quant_method", None)
+        if type(scheme) is not AscendW8A8DynamicLinearMethod or scheme.act_quant_type != torch.int8:
+            return False
+    return True
+
+
+def _enable_gdn_block_input_quant(root: torch.nn.Module) -> None:
+    for module in root.modules():
+        if isinstance(module, AscendQwen4ExpModel) and getattr(module, "_allow_gdn_block_input_quant", False):
+            for layer in module.layers[module.start_layer : module.end_layer]:
+                if hasattr(layer, "linear_attn") and _can_quantize_gdn_block_input(layer):
+                    layer.attn_hyper_connection._quantize_block_input = True
+
+
 class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
     """Qwen4Exp backbone with Ascend graph and DFlash2 auxiliary outputs."""
 
@@ -190,6 +235,9 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         # The host metadata builder can prepare the first block-table column
         # once per step.  Opt every Qwen4Exp GDN layer into that shared vector
         # instead of slicing/copying it again in every CausalConv1d call.
+        self._allow_gdn_block_input_quant = not use_pcp and not upstream_model.is_hc_sequence_parallel_enabled(
+            vllm_config
+        )
         for layer in model_layers:
             if hasattr(layer, "linear_attn"):
                 layer.linear_attn.use_contiguous_conv_indices = True
@@ -217,6 +265,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         if parent_hook is not None:
             parent_hook()
         prepare_model_textgr_weights(self)
+        _enable_gdn_block_input_quant(self)
 
     def _apply(self, fn: "Callable[[Tensor], Tensor]", recurse: bool = True) -> Self:
         if not recurse or not self._share_qsa_topk_buffers:
@@ -422,6 +471,7 @@ class AscendQwen4ExpForCausalLM(ExternalPLEWeightsMixin, upstream_model.Qwen4Exp
         if parent_hook is not None:
             parent_hook()
         prepare_model_textgr_weights(self)
+        _enable_gdn_block_input_quant(self)
 
     @classmethod
     def get_gdn_mamba_state_shape_from_config(cls, vllm_config: VllmConfig):
@@ -492,6 +542,7 @@ class AscendQwen4ExpForConditionalGeneration(
         if parent_hook is not None:
             parent_hook()
         prepare_model_textgr_weights(self)
+        _enable_gdn_block_input_quant(self)
 
     @classmethod
     def get_mamba_state_shape_from_config(cls, vllm_config: VllmConfig):

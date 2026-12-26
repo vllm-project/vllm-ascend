@@ -19,6 +19,7 @@ from vllm.utils.torch_utils import direct_register_custom_op
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 
 _HC_COMBINE_FINAL_BLOCK_SIZE = 1024
 
@@ -246,6 +247,50 @@ def _hc_gate_mix_kernel(
         accumulator,
         mask=mask,
     )
+
+
+@triton.jit
+def _hc_gate_mix_quant_kernel(
+    x_ptr,
+    gate_ptr,
+    quant_ptr,
+    scale_ptr,
+    stride_x_row,
+    stride_gate_row,
+    stride_quant_row,
+    GROUP_DIM: tl.constexpr,
+    HC_COUNT: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+) -> None:
+    row = tl.program_id(0).to(tl.int64)
+    inner_offsets = tl.arange(0, BLOCK_SIZE)
+    mask = inner_offsets < GROUP_DIM
+    accumulator = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
+    for stream in tl.static_range(HC_COUNT):
+        offsets = stream * GROUP_DIM + inner_offsets
+        gates = tl.load(
+            gate_ptr + row * stride_gate_row + offsets,
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
+        values = tl.load(
+            x_ptr + row * stride_x_row + offsets,
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
+        accumulator += tl.sigmoid(gates) * values
+    accumulator /= HC_COUNT
+    # Match two-step BF16/FP16 materialization before per-token INT8 quantization.
+    rounded_acc = accumulator.to(x_ptr.dtype.element_ty).to(tl.float32)
+    masked_acc = tl.where(mask, rounded_acc, 0.0)
+    amax = tl.max(tl.abs(masked_acc), axis=0)
+    scale = amax / 127.0
+    safe_scale = tl.where(amax > 0.0, scale, 1.0)
+    q_float = tl.div_rn(masked_acc, safe_scale)
+    q_rounded = tl.extra.cann.libdevice.nearbyint(q_float)
+    q_int8 = tl.minimum(tl.maximum(q_rounded, -127.0), 127.0).to(tl.int8)
+    tl.store(quant_ptr + row * stride_quant_row + inner_offsets, q_int8, mask=mask)
+    tl.store(scale_ptr + row, scale)
 
 
 _HC_GATE_MIX_BLOCK_SIZE = 512
@@ -1134,6 +1179,67 @@ def _hc_combine_final_norm_segmented(
     )
 
 
+_HC_GATE_MIX_QUANT_MAX_GROUP_DIM = 2048
+
+
+def _hc_gate_mix_quant(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    hc_count: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if x.ndim != 2 or gate.shape != x.shape:
+        raise ValueError("HC gate_mix_quant inputs must be 2D tensors with matching shapes")
+    if x.stride(1) != 1 or gate.stride(1) != 1:
+        raise ValueError("HC gate_mix_quant inputs must have unit inner stride")
+    rows = int(x.shape[0])
+    dim = int(x.shape[1])
+    if hc_count <= 0 or dim % hc_count != 0:
+        raise ValueError(f"HC dim {dim} must be divisible by hc_count={hc_count}")
+    group_dim = dim // hc_count
+    if group_dim > _HC_GATE_MIX_QUANT_MAX_GROUP_DIM:
+        raise ValueError(
+            f"HC gate_mix_quant group_dim={group_dim} exceeds single-block UB limit {_HC_GATE_MIX_QUANT_MAX_GROUP_DIM}"
+        )
+    quant = x.new_empty((rows, group_dim), dtype=torch.int8)
+    scale = x.new_empty((rows,), dtype=torch.float32)
+    if rows:
+        block_size = triton.next_power_of_2(group_dim)
+        _hc_gate_mix_quant_kernel[(rows,)](
+            x,
+            gate,
+            quant,
+            scale,
+            x.stride(0),
+            gate.stride(0),
+            quant.stride(0),
+            GROUP_DIM=group_dim,
+            HC_COUNT=hc_count,
+            BLOCK_SIZE=block_size,
+        )
+    return quant, scale
+
+
+def _hc_gate_mix_quant_fake(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    hc_count: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    del gate
+    return (
+        x.new_empty((x.shape[0], x.shape[1] // hc_count), dtype=torch.int8),
+        x.new_empty((x.shape[0],), dtype=torch.float32),
+    )
+
+
+direct_register_custom_op(
+    op_name="qwen4_exp_ascend_hc_gate_mix_quant",
+    op_func=_hc_gate_mix_quant,
+    fake_impl=_hc_gate_mix_quant_fake,
+    mutates_args=[],
+    dispatch_key="PrivateUse1",
+)
+
+
 def _same_shape_fake(x: torch.Tensor, *args) -> torch.Tensor:
     return x.new_empty(x.shape)
 
@@ -1281,6 +1387,23 @@ def hc_gate_mix(
     return torch.ops.vllm.qwen4_exp_ascend_hc_gate_mix(x, gate, hc_count)
 
 
+def hc_gate_mix_quant(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    hc_count: int,
+) -> PreparedLinearInput:
+    """Fuse HC gate_mix and per-token symmetric INT8 dynamic quantization."""
+    if x.device.type != "npu":
+        mixed = _fallback_hc_gate_mix(x, gate, hc_count)
+        amax = mixed.abs().float().amax(dim=-1)
+        scale = amax / 127.0
+        safe_scale = torch.where(amax > 0, scale, torch.ones_like(amax))
+        q = (mixed.float() / safe_scale.unsqueeze(-1)).round().clamp(-127, 127).to(torch.int8)
+        return PreparedLinearInput(q, scale, x.dtype)
+    q, scale = torch.ops.vllm.qwen4_exp_ascend_hc_gate_mix_quant(x, gate, hc_count)
+    return PreparedLinearInput(q, scale, x.dtype)
+
+
 def hc_combine(
     residual: torch.Tensor,
     block_output: torch.Tensor,
@@ -1320,5 +1443,6 @@ __all__ = [
     "combine_final",
     "hc_combine_norm",
     "hc_gate_mix",
+    "hc_gate_mix_quant",
     "hc_silu",
 ]

@@ -64,6 +64,7 @@ from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varl
 from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
 from vllm_ascend.ops.triton.qwen4_exp.fused_gdn_prepare import fused_gdn_prepare
 from vllm_ascend.ops.triton.qwen4_exp.gdn_layer_norm_scatter import gdn_layer_norm_scatter_npu
+from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.utils import npu_stream_switch
 
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
@@ -595,7 +596,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         )
         if pcp_group is not None:
             hidden_states = torch.ops.vllm.pcp_gather_tokens(hidden_states, pcp_group.world_size, self.prefix)
-        num_tokens = hidden_states.size(0)
+        is_prepared = isinstance(hidden_states, PreparedLinearInput)
+        input_dtype = hidden_states.output_dtype if is_prepared else hidden_states.dtype
+        input_device = hidden_states.quantized.device if is_prepared else hidden_states.device
+        num_tokens = hidden_states.quantized.size(0) if is_prepared else hidden_states.size(0)
         core_attn_out = None
         input_is_scatter_ordered = False
         packed_qkvz = None
@@ -619,7 +623,12 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     main_stream = torch.npu.current_stream()
                     ba_stream = _gdn_ba_stream()
                     hidden_ready = main_stream.record_event()
-                    hidden_states.record_stream(ba_stream)
+                    if is_prepared:
+                        hidden_states.quantized.record_stream(ba_stream)
+                        if hidden_states.scale is not None:
+                            hidden_states.scale.record_stream(ba_stream)
+                    else:
+                        hidden_states.record_stream(ba_stream)
                     with npu_stream_switch(ba_stream):
                         ba_stream.wait_event(hidden_ready)
                         packed_ba, _ = self.in_proj_ba(hidden_states)
@@ -638,7 +647,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 # A single token already provides contiguous QKV/B/A views.
                 if (
                     num_tokens > 1
-                    and mixed_qkvz.dtype == hidden_states.dtype
+                    and mixed_qkvz.dtype == input_dtype
                     and supports_gdn_prepare(mixed_qkvz, ba, qkv_size, local_v_heads, self.head_v_dim)
                 ):
                     mixed_qkv, z, b, a, core_attn_out = fla_fused_gdn_prepare(
@@ -674,8 +683,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             # deterministic without a separate zero-fill launch.
             core_attn_out = torch.empty(
                 (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
-                dtype=hidden_states.dtype,
-                device=hidden_states.device,
+                dtype=input_dtype,
+                device=input_device,
             )
             if use_combined_scatter:
                 assert metadata is not None
@@ -685,8 +694,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                         self.num_v_heads // self.tp_size,
                         self.head_v_dim,
                     ),
-                    dtype=hidden_states.dtype,
-                    device=hidden_states.device,
+                    dtype=input_dtype,
+                    device=input_device,
                 )
                 torch.ops.vllm.qwen_gdn_packed_attention_core_norm_scatter_with_output(
                     packed_qkvz,
@@ -712,8 +721,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             if core_attn_out is None:
                 core_attn_out = torch.zeros(
                     (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
-                    dtype=hidden_states.dtype,
-                    device=hidden_states.device,
+                    dtype=input_dtype,
+                    device=input_device,
                 )
             torch.ops.vllm.qwen_gdn_attention_core_norm_with_output(
                 mixed_qkv,
