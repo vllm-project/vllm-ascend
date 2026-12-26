@@ -57,15 +57,12 @@ from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import MemorySnapshot, format_gib, memory_profiling
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
 from vllm.v1.attention.backends.utils import record_kv_cache_layout
-from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
 from vllm.v1.core.kv_cache_planning import unify_hybrid_kv_cache_specs
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import (
-    AttentionSpec,
     KVCacheConfig,
     KVCacheLayerConfig,
     KVCacheSpec,
-    MambaSpec,
 )
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 from vllm.v1.worker import gpu_worker
@@ -85,11 +82,6 @@ from vllm_ascend.attention.mxfp_v_scale import refresh_mxfp_v_scales, restore_mx
 from vllm_ascend.batch_invariant import init_batch_invariance
 from vllm_ascend.compilation.static_kernel import initialize_static_kernel_runtime, release_static_kernels
 from vllm_ascend.core import kv_cache_dtype_handlers  # noqa: F401
-from vllm_ascend.core.kv_cache_compat import (
-    KVCacheGroupSpec,
-    get_group_layer_layouts,
-)
-from vllm_ascend.core.kv_cache_interface import get_shared_backing_layers
 from vllm_ascend.core.kv_cache_placement import (
     KVPPPhysicalCachePlan,
     apply_kvpp_kv_cache_plan,
@@ -150,20 +142,6 @@ if TYPE_CHECKING:
 
 _STATIC_KERNEL_SHUTDOWN_TIMEOUT = timedelta(seconds=3)
 _NPU_SMI_TIMEOUT_SECONDS = timedelta(seconds=10).total_seconds()
-
-
-# Both supported versions resolve grouping through the platform's builder.
-def get_kv_cache_groups(
-    vllm_config: VllmConfig,
-    kv_cache_spec: dict[str, KVCacheSpec],
-) -> list[KVCacheGroupSpec]:
-    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
-
-    builder = get_kv_cache_config_builder(vllm_config)
-    if isinstance(builder, AscendKVCacheConfigBuilder):
-        # Worker memory profiling groups local layers. Keep the global interleave.
-        return builder.get_kv_cache_groups(vllm_config, kv_cache_spec, resolve_dcp_interleave=False)
-    return builder.get_kv_cache_groups(vllm_config, kv_cache_spec)
 
 
 torch._dynamo.trace_rules.clear_lru_cache()  # noqa: E402
@@ -521,6 +499,13 @@ class NPUWorker(GPUWorker):
         self._refresh_after_weight_update()
 
     def shutdown(self) -> None:
+        from vllm_ascend.hisparse.urma_prefetch import has_active_resources
+
+        if has_active_resources():
+            from vllm_ascend.hisparse.urma_prefetch import shutdown
+
+            # Finish graph reads and descriptor work before KV transfer frees the pool.
+            shutdown()
         model = getattr(getattr(self, "model_runner", None), "model", None)
         close_engram = getattr(model, "close_shared_engram", None)
         engram_error = None
@@ -798,7 +783,9 @@ class NPUWorker(GPUWorker):
         if self.vllm_config.attention_config.hisparse_config is not None:
             from vllm_ascend.hisparse.backend import prepare_hisparse_workspaces
 
-            prepare_hisparse_workspaces(self.vllm_config.compilation_config.static_forward_context)
+            prepare_hisparse_workspaces(
+                self.vllm_config.compilation_config.static_forward_context, vllm_config=self.vllm_config
+            )
 
         randomize_inputs = self.randomize_dummy_inputs
 
@@ -819,10 +806,7 @@ class NPUWorker(GPUWorker):
                 GiB(self.init_snapshot.free_memory),
                 GiB(kv_cache_memory_bytes),
             )
-            # Explicit and startup-plan budgets are physical bytes too. Apply
-            # the same private multi-group allocation correction as profiling
-            # before the offload and KVPP budget conversions.
-            kv_cache_memory_bytes = self._scale_kv_cache_memory_for_multi_group(kv_cache_memory_bytes)
+            kv_cache_memory_bytes = self._reserve_hisparse_alignment_budget(kv_cache_memory_bytes)
             return self._apply_kvpp_memory_budget(
                 self._apply_kv_offload_decode_memory_constraints(kv_cache_memory_bytes)
             )
@@ -871,7 +855,7 @@ class NPUWorker(GPUWorker):
         )
         self._profiled_non_kv_memory = profile_result.non_kv_cache_memory
         self.available_kv_cache_memory_bytes = self.requested_memory - self._profiled_non_kv_memory
-        self.available_kv_cache_memory_bytes = self._scale_kv_cache_memory_for_multi_group(
+        self.available_kv_cache_memory_bytes = self._reserve_hisparse_alignment_budget(
             self.available_kv_cache_memory_bytes,
         )
 
@@ -884,98 +868,14 @@ class NPUWorker(GPUWorker):
         )
         return self._apply_kvpp_memory_budget(self.available_kv_cache_memory_bytes)
 
-    def _scale_kv_cache_memory_for_multi_group(self, available_memory: int) -> int:
-        """Scale the KV cache budget for vllm main's multi-group layout.
-
-        vLLM #51718 derives num_blocks from the largest KV cache group's
-        bytes-per-block, but some Ascend runners keep per-layer contiguous
-        buffers for every group. Per-layer sizing then totals
-        num_blocks * (sum of ALL groups' pages), which exceeds available
-        memory whenever more than one group is non-trivial. Scale the
-        advertised budget by bytes_per_block / sum(pages) so the engine
-        derives a num_blocks (and block pool) small enough for the per-layer
-        buffers to fit.
-        """
+    def _reserve_hisparse_alignment_budget(self, available_memory: int) -> int:
+        """Reserve slab alignment headroom when HiSparse uses AscendStore."""
         if self.vllm_config.attention_config.hisparse_config is not None:
             # The combined worker allocates one shared slab with alignment
             # headroom after Core plans the number of blocks.
             transfer = self.vllm_config.kv_transfer_config
             if transfer is not None and transfer.has_connector("AscendStoreConnector"):
                 return max(0, available_memory - (DEVICE_BUFFER_ALIGNMENT - 1))
-            return available_memory
-        configs = self.get_kv_cache_layer_configs()
-        if not configs:
-            return available_memory
-        kv_cache_groups = get_kv_cache_groups(self.vllm_config, configs)
-        if not kv_cache_groups or get_shared_backing_layers(kv_cache_groups):
-            return available_memory
-        # Ascend's DSV4/V4.1 and GLM-Next planners already account for shared
-        # physical storage across all groups. Their budgets must not take the
-        # generic per-layer scale, including when the runner uses sparse SFA.
-        for group in kv_cache_groups:
-            specs = get_group_layer_layouts(group).values()
-            if any(
-                getattr(spec, "model_version", None) in {"deepseek_v4", "deepseek_v41", "glm5_next"} for spec in specs
-            ):
-                return available_memory
-
-        # vLLM #51718 overlays KV cache groups in one standardized backing
-        # allocation. For block-compact layouts, Ascend can
-        # preserve that contract for attention/Mamba and eligible full/sliding
-        # attention models through supported cache views. Do not
-        # shrink the planner budget when the runner can consume that layout.
-        per_layer_specs = [spec for group in kv_cache_groups for spec in get_group_layer_layouts(group).values()]
-        has_attention = any(isinstance(spec, AttentionSpec) for spec in per_layer_specs)
-        has_mamba = any(isinstance(spec, MambaSpec) for spec in per_layer_specs)
-        model_runner = getattr(self, "model_runner", None)
-        layout = self.vllm_config.cache_config.get_resolved_kv_cache_layout()
-        shares_attention_pool = False
-        # V2 is the only model runner; its KV-cache helpers apply unconditionally.
-        from vllm_ascend.worker.v2.attn_utils import can_share_full_and_sliding_kv_cache, can_use_unified_kv_cache
-
-        shares_attention_pool = can_share_full_and_sliding_kv_cache(self.vllm_config, per_layer_specs)
-        # Use the allocator's backend declaration for overlaid group storage;
-        # model names alone do not establish that a shared pool is supported.
-        declared_shared_pool = can_use_unified_kv_cache(self.vllm_config, kv_cache_groups)
-        # TODO: The Step-3.5/3.7 models will be sunset in the future. Once they
-        # are, remove this is_step_model exemption: this line and the
-        # `or is_step_model` budget gate below.
-        is_step_model = self.model_config.hf_text_config.model_type in (
-            "step3p5",
-            "step3p7",
-            "step5",
-            "step5_vl",
-            "step5_mtp",
-        )
-        # A backend declaration does not bypass the common runner guards;
-        # sparse or compressed runners keep the existing per-layer budget calculation.
-        if (
-            has_attention
-            and (has_mamba or is_step_model or shares_attention_pool or declared_shared_pool)
-            and layout.is_block_compact
-            and getattr(model_runner, "supports_standardized_shared_kv_backing", False)
-            and not getattr(model_runner, "use_sparse", False)
-            and not getattr(model_runner, "use_compress", False)
-        ):
-            return available_memory
-
-        bytes_per_block = 0
-        sum_pages = 0
-        for group in kv_cache_groups:
-            group_pages = sum(spec.page_size_bytes for spec in get_group_layer_layouts(group).values())
-            sum_pages += group_pages
-            bytes_per_block = max(bytes_per_block, group_pages)
-        if bytes_per_block > 0 and sum_pages > bytes_per_block:
-            scale = bytes_per_block / sum_pages
-            logger.info(
-                "Ascend per-layer KV layout scales the multi-group budget by %.4f "
-                "(%d bytes/block over %d total page bytes) so per-layer "
-                "buffers fit within device memory.",
-                scale,
-                bytes_per_block,
-                sum_pages,
-            )
-            return int(available_memory * scale)
         return available_memory
 
     def log_memory_stats(self) -> None:
