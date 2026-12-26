@@ -19,12 +19,12 @@ from vllm_ascend.ops.triton.linearnorm.split_qkv_rmsnorm_mrope_mxfp8 import (
 )
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 
+pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Packed QFA on Ascend 950")
 
-@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Packed QFA on Ascend 950")
+
 @pytest.mark.parametrize(
     "hq,hk,n",
     [
-        (4, 1, 1024),
         (4, 1, 20480),
         (4, 1, 13312),
         (4, 1, 1025),
@@ -36,6 +36,18 @@ from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 )
 @pytest.mark.parametrize("fragmented", [False, True])
 def test_packed_prefill(hq, hk, n, fragmented):
+    _check_packed_prefill(hq, hk, n, fragmented, torch.int64, torch.int32, torch.bfloat16)
+
+
+@pytest.mark.parametrize("position_dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("slot_dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("scale_dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("fragmented", [False, True])
+def test_minimum_prefill_dtypes(position_dtype, slot_dtype, scale_dtype, fragmented):
+    _check_packed_prefill(4, 1, 1024, fragmented, position_dtype, slot_dtype, scale_dtype, skip_tail=True)
+
+
+def _check_packed_prefill(hq, hk, n, fragmented, position_dtype, slot_dtype, scale_dtype, *, skip_tail=False):
     init_device_properties_triton()
     x = torch.randn(n, (hq + hk) * 512, device="npu", dtype=torch.bfloat16)
     qw = torch.randn(256, device=x.device, dtype=x.dtype)
@@ -58,7 +70,7 @@ def test_packed_prefill(hq, hk, n, fragmented):
     # The native scatter reference only sees live slots. Leave the last
     # packet row untouched to check that a negative mapping skips every store.
     valid_rows = n
-    if n == 1024:
+    if skip_tail:
         valid_rows -= 1
         slots[-1] = -1
     live_slots = slots[:valid_rows]
@@ -72,10 +84,9 @@ def test_packed_prefill(hq, hk, n, fragmented):
 
     # Widen the original rounded scales so both paths use identical values.
     # Keep the reference on the native operators' original integer dtypes.
-    if n == 1024:
-        pos = pos.int()
-        slots = slots.long()
-        inv = inv.to(torch.float32 if fragmented else torch.float16)
+    pos = pos.to(position_dtype)
+    slots = slots.to(slot_dtype)
+    inv = inv.to(scale_dtype)
 
     def prepare(mapping, out=None):
         return triton_split_qkv_rmsnorm_mrope_mxfp8(
