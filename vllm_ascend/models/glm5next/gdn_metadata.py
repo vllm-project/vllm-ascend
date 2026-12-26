@@ -11,28 +11,12 @@ from vllm_ascend.models.glm5next.kda import Glm5NextPCPMetadataMixin, prepare_gl
 class Glm5NextGDNHostMetadataBuilder(Glm5NextPCPMetadataMixin, AscendGDNHostMetadataBuilder):
     @staticmethod
     def finalize_followers(followers: list) -> None:
-        """Bind GLM convolution views once state and MTP index writes have landed."""
+        """Finalize follower metadata and batch output-buffer zeroing."""
         outputs = []
         for builder, metadata in followers:
-            output = builder._conv_output_buffer
-            spec = metadata.spec_decode_metadata
-            decode = metadata.non_spec_decode_metadata
-            if output is not None:
-                outputs.append(output)
-                if spec is not None:
-                    spec.spec_causal_conv1d.output_buffer = output
-                if decode is not None:
-                    decode.causal_conv1d.output_buffer = output
-            if builder._spec_conv_indices is None:
-                continue
-            # Graph decode already has contiguous indices. Prefill and eager
-            # paths may still need to materialize the first column.
-            if metadata.num_prefills:
-                builder._prepare_conv_metadata_indices(metadata)
-            elif spec is not None or decode is not None:
-                conv = spec.spec_causal_conv1d if spec is not None else decode.causal_conv1d
-                if conv.cache_indices.ndim != 1 or not conv.cache_indices.is_contiguous():
-                    builder._prepare_conv_metadata_indices(metadata)
+            if builder._conv_output_buffer is not None:
+                outputs.append(builder._conv_output_buffer)
+            builder._finalize_metadata(metadata, zero_output_buffer=False)
 
         if len(outputs) == 1:
             outputs[0].zero_()

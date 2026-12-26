@@ -1396,7 +1396,13 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             self._decode_layout_metadata = template
         return self._finalize_metadata(attn_metadata)
 
-    def _finalize_metadata(self, metadata: GDNAttentionMetadata, fused: bool = False) -> GDNAttentionMetadata:
+    def _finalize_metadata(
+        self,
+        metadata: GDNAttentionMetadata,
+        fused: bool = False,
+        *,
+        zero_output_buffer: bool = True,
+    ) -> GDNAttentionMetadata:
         return metadata
 
     def _requires_post_update_finalize(self, metadata: GDNAttentionMetadata) -> bool:
@@ -1970,12 +1976,18 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             metadata, blk_table, slot_mapping, graph_state_updates, conv_index_updates, defer_finalize=defer_finalize
         )
 
-    def _finalize_metadata(self, metadata: GDNAttentionMetadata, fused: bool = False) -> GDNAttentionMetadata:
+    def _finalize_metadata(
+        self,
+        metadata: GDNAttentionMetadata,
+        fused: bool = False,
+        *,
+        zero_output_buffer: bool = True,
+    ) -> GDNAttentionMetadata:
         if self._conv_output_buffer is not None:
             # Layers in this group consume the same decode rows in sequence.
             # Clear once per step, including inactive captured branches: rows
             # that were active on the previous replay can now be padding.
-            if not fused:
+            if not fused and zero_output_buffer:
                 self._conv_output_buffer.zero_()
             if metadata.spec_decode_metadata is not None:
                 metadata.spec_decode_metadata.spec_causal_conv1d.output_buffer = self._conv_output_buffer
