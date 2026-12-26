@@ -740,12 +740,14 @@ def test_v41_producer_dcp_pool_identity_survives_worker_load(monkeypatch, dspark
     assert layerwise_cp_layout_digest(worker, kv_cache, [256]) != scheduler_digest
 
 
-def test_v41_producer_dcp_requires_packed_cache(monkeypatch):
+def test_v41_producer_dcp_accepts_non_a5_cache(monkeypatch):
     from vllm_ascend.models.deepseek_v41 import cache_config
 
     monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: False)
-    with pytest.raises(ValueError, match="A5 packed"):
-        cache_config.validate_producer_dcp_cache_layout(_dcp_kv_transfer_config("MooncakeConnectorV2"))
+    monkeypatch.setattr(envs_vllm, "VLLM_KV_CACHE_LAYOUT", None)
+    config = SimpleNamespace(attention_config=SimpleNamespace(backend=None), cache_config=CacheConfig())
+    cache_config.validate_producer_dcp_cache_layout(config)
+    assert config.cache_config.kv_cache_layout == "LBNHC"
 
 
 @pytest.mark.parametrize("interleave,valid", [(None, True), (1, False), (64, False), (128, True)])

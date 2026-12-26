@@ -817,8 +817,11 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if not is_kv_save_role(self.kv_role, self.save_decode_cache):
             return False
 
-        # With PCP, the block mask selects a writer among replicas that share keys.
         if self.pcp_size > 1 and not self._group_uses_dcp_keys(group_id):
+            # Replicated SWA shares one block key across DCP ranks. Only rank 0's leader writes it.
+            if self.use_block_key_layerwise and self.dcp_size > 1:
+                return self.dcp_rank == 0 and self._is_layerwise_save_leader()
+            # Other PCP replicas share the work through the per-key mask.
             return True
 
         # KVPP owners persist disjoint layer shards; every owner saves.
@@ -834,6 +837,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
     def _layerwise_save_mask(self, keys: Iterable[str], group_id: int = 0) -> list[bool] | None:
         if (
             self.pcp_size == 1
+            # Block-key DCP already elected a single writer, including for replicated SWA.
+            or (self.use_block_key_layerwise and self.dcp_size > 1)
             or self._group_uses_dcp_keys(group_id)
             or self.use_kvpp
             or group_id in self.sharded_mamba_group_ids

@@ -70,8 +70,6 @@ def validate_kv_interleave(model_config: ModelConfig, interleave: int) -> None:
 
 
 def validate_producer_dcp_cache_layout(config: VllmConfig) -> None:
-    if not uses_a5_packed_cache():
-        raise ValueError("V4.1 producer DCP requires the A5 packed cache layout.")
     if config.attention_config.backend is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41:
         raise ValueError("V4.1 producer DCP is incompatible with the FlashMLA backend.")
     # V4.1 producer DCP shards long-context/index pages while keeping SWA
