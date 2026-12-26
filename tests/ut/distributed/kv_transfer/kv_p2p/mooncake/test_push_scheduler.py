@@ -23,8 +23,11 @@ from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.helpers import (
     make_mamba_spec,
 )
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import utils
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import GET_META_MSG
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import push_bootstrap, utils
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import (
+    GET_META_MSG,
+    MooncakeBaseConnectorScheduler,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeTransferMetadata,
     MooncakeTransferMetadataGroups,
@@ -34,7 +37,12 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_scheduler import (
     DONE_RECVING_MSG,
     MooncakeSchedulerSendingThread,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_bootstrap import GET_PREFILL_WORKERS, PrefillDiscovery
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_scheduler import MooncakePushConnectorScheduler
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import (
+    MooncakePrefillListenerThread,
+    MooncakePushConnectorWorker,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import MooncakeMetaserverClient
 
 
@@ -77,6 +85,8 @@ def scheduler():
     obj.side_channel_host = "127.0.0.1"
     obj.side_channel_port = 0
     obj._metadata_thread = None
+    obj._publish_prefill = False
+    obj.prefill_discovery = None
     obj.metaserver_client = None
     obj._remote_worker_addresses = ()
     obj.group_block_size = [16, 16]
@@ -234,6 +244,197 @@ def producer_scheduler(scheduler):
     scheduler.kv_transfer_config.is_kv_producer = True
     scheduler.dcp_size = 1
     return scheduler
+
+
+@pytest.fixture
+def prefill_workers():
+    """Real, ephemeral loopback listeners for the existing PP/PCP/TP fixture."""
+    metadata = {}
+    listeners = {}
+    try:
+        for rank, worker in workers().items():
+            # Initialize only the control endpoint to keep the probe test CPU-only.
+            peer = MooncakePushConnectorWorker.__new__(MooncakePushConnectorWorker)
+            peer.engine_id = worker.engine_id
+            peer.pp_rank, peer.pcp_rank, peer.tp_rank = rank
+            peer.side_channel_host = "127.0.0.1"
+            peer.handshake_port = 0
+            peer._stop_event = threading.Event()
+            listener = MooncakePrefillListenerThread(peer)
+            listener.start()
+            listeners[rank] = listener
+            metadata[rank] = replace(
+                worker,
+                local_ip="127.0.0.1",
+                handshake_port=int(listener.address.rsplit(":", 1)[1]),
+                prefill_generation=listener.generation,
+            )
+        yield metadata, listeners
+    finally:
+        for listener in listeners.values():
+            listener.stop_event.set()
+        for listener in listeners.values():
+            listener.shutdown()
+
+
+def test_prefill_discovery_revalidates_after_restart_at_the_same_address(producer_scheduler, prefill_workers):
+    p = producer_scheduler
+    metadata, listeners = prefill_workers
+    p.set_xfer_handshake_metadata_from_workers(metadata)
+    before_publish = p._metadata_thread
+    assert before_publish is None
+    p._publish_prefill = True
+    p.set_xfer_handshake_metadata_from_workers(metadata)
+    registry = p._metadata_thread
+    discovery = PrefillDiscovery(registry.address)
+    try:
+        cold = discovery.discover().result(timeout=5)
+        assert (cold.engine_id, cold.dp_rank, cold.pp_size, cold.pcp_size, cold.tp_size) == ("d", 2, 2, 2, 2)
+        assert {w.rank: w.address for w in cold.workers} == {rank: w.address for rank, w in listeners.items()}
+        assert all(w.layer_names == (f"layer.{w.rank[0]}",) for w in cold.workers)
+        assert "error" in msgspec.msgpack.decode(query(registry, (GET_META_MSG, p.engine_id)))
+        p.set_xfer_handshake_metadata_from_workers(dict(reversed(list(metadata.items()))))
+        assert discovery.discover().result(timeout=5) is cold
+
+        # The P scheduler can restart with exactly the same logical ID, ranks and port.
+        p.side_channel_port = int(registry.address.rsplit(":", 1)[1])
+        p.shutdown()
+        p.set_xfer_handshake_metadata_from_workers(metadata)
+        refreshed = discovery.discover().result(timeout=5)
+        assert refreshed.generation != cold.generation
+        assert refreshed.workers == cold.workers
+        assert (
+            msgspec.msgpack.decode(query(p._metadata_thread, (GET_PREFILL_WORKERS, refreshed.generation)))
+            == refreshed.generation
+        )
+    finally:
+        discovery.shutdown()
+
+
+def test_prefill_discovery_withdraws_incomplete_and_stale_registrations(producer_scheduler, prefill_workers):
+    p = producer_scheduler
+    p._publish_prefill = True
+    metadata, listeners = prefill_workers
+    p.set_xfer_handshake_metadata_from_workers(metadata)
+    discovery = PrefillDiscovery(p._metadata_thread.address)
+    try:
+        original = discovery.discover().result(timeout=5)
+        rank = (1, 0, 1)
+        listeners[rank].generation = "new-worker"
+        # The worker may restart before its scheduler receives the replacement.
+        with pytest.raises(ValueError, match="mismatched"):
+            discovery.discover().result(timeout=5)
+        with pytest.raises(ValueError, match="incomplete"):
+            p.set_xfer_handshake_metadata_from_workers({rank: metadata[rank]})
+        with pytest.raises(msgspec.ValidationError):
+            discovery.discover().result(timeout=5)
+        p.set_xfer_handshake_metadata_from_workers(metadata)
+        with pytest.raises(ValueError, match="mismatched"):
+            discovery.discover().result(timeout=5)
+
+        metadata[rank] = replace(metadata[rank], prefill_generation=listeners[rank].generation)
+        p.set_xfer_handshake_metadata_from_workers(metadata)
+        replacement = discovery.discover().result(timeout=5)
+        assert replacement.generation != original.generation
+        assert next(w for w in replacement.workers if w.rank == rank).generation == "new-worker"
+    finally:
+        discovery.shutdown()
+
+
+def test_decode_prefill_discovery_coalesces_without_blocking_dispatch(monkeypatch, producer_scheduler, prefill_workers):
+    def init(scheduler, config, engine_id, kv_cache_config):
+        scheduler.engine_id = engine_id
+        scheduler.vllm_config = producer_scheduler.vllm_config
+        scheduler.ascend_config = producer_scheduler.ascend_config
+        scheduler.side_channel_host, scheduler.side_channel_port = "127.0.0.1", 0
+        scheduler.pp_size = scheduler.tp_size = scheduler.pcp_size = 2
+        scheduler.dcp_size = 1
+        scheduler.kv_transfer_config = SimpleNamespace(
+            is_kv_producer=config.producer, is_kv_consumer=not config.producer, get_from_extra_config=config.options.get
+        )
+
+    monkeypatch.setattr(MooncakeBaseConnectorScheduler, "__init__", init)
+    p_config = SimpleNamespace(producer=True, options={"use_layerwise_bootstrap": True})
+    p = MooncakePushConnectorScheduler(p_config, "d", None)
+    metadata, _ = prefill_workers
+    p.set_xfer_handshake_metadata_from_workers(metadata)
+    started, resume = threading.Event(), threading.Event()
+    registry = p._metadata_thread
+    assert registry is not None
+    handle = registry._handle_message
+
+    def delayed_query(message):
+        started.set()
+        assert resume.wait(5)
+        return handle(message)
+
+    monkeypatch.setattr(registry, "_handle_message", delayed_query)
+    d_config = SimpleNamespace(producer=False, options={"prefill_bootstrap_address": registry.address})
+    d = MooncakePushConnectorScheduler(d_config, "decode", None)
+    request = SimpleNamespace(kv_transfer_params={"do_remote_prefill": True})
+    monkeypatch.setattr(push_bootstrap, "_WARMUP_INTERVAL_SECONDS", 60)
+    try:
+        d.on_new_request(request)
+        assert started.wait(2)
+        assert d.prefill_discovery is not None
+        pending = d.prefill_discovery.discover()
+        assert not pending.done()
+        assert d.prefill_discovery.discover() is pending
+        assert request.kv_transfer_params == {"do_remote_prefill": True}
+        resume.set()
+        assert len(pending.result(timeout=5).workers) == len(metadata)
+        # Warming another request must not fan out to every rank again in the same burst.
+        d.on_new_request(request)
+        assert d.prefill_discovery._pending is pending
+    finally:
+        resume.set()
+        d.shutdown()
+        p.shutdown()
+
+
+def test_discovery_timeout_forgets_cached_generation_and_retry_is_cold(
+    producer_scheduler, prefill_workers, monkeypatch
+):
+    p = producer_scheduler
+    p._publish_prefill = True
+    metadata, _ = prefill_workers
+    p.set_xfer_handshake_metadata_from_workers(metadata)
+    registry = p._metadata_thread
+    discovery = PrefillDiscovery(registry.address)
+    try:
+        cached = discovery.discover().result(timeout=5)
+        messages = []
+        original = registry._handle_message
+
+        def drop_first(message):
+            messages.append(message)
+            return None if len(messages) == 1 else original(message)
+
+        monkeypatch.setattr(registry, "_handle_message", drop_first)
+        with monkeypatch.context() as patch:
+            patch.setattr(utils.envs, "VLLM_MOONCAKE_CONNECTOR_TIMEOUT", 0.25)
+            with pytest.raises(TimeoutError, match="discovering"):
+                discovery.discover().result(timeout=3)
+        assert discovery.discover().result(timeout=5) == cached
+        assert messages == [(GET_PREFILL_WORKERS, cached.generation), (GET_PREFILL_WORKERS, None)]
+    finally:
+        discovery.shutdown()
+
+
+def test_discovery_shutdown_cancels_pending_lookup():
+    with Context() as ctx, ctx.socket(SocketType.ROUTER) as registry:
+        registry.setsockopt(SocketOption.RCVTIMEO, 2000)
+        port = registry.bind_to_random_port("tcp://127.0.0.1")
+        discovery = PrefillDiscovery(f"tcp://127.0.0.1:{port}")
+        try:
+            pending = discovery.discover()
+            registry.recv_multipart()
+        finally:
+            discovery.shutdown()
+        with pytest.raises(RuntimeError, match="closed"):
+            pending.result(timeout=2)
+        with pytest.raises(RuntimeError, match="closed"):
+            discovery.discover()
 
 
 def prefill_request(request_id="p-request"):

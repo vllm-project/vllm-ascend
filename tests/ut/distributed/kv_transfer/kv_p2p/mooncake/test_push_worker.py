@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
-"""D completion integration with real sockets; NPU registration is mocked."""
+"""P discovery and D completion with real sockets and mocked NPU registration."""
 
 import time
 from types import SimpleNamespace
@@ -17,9 +17,19 @@ from zmq.sugar.context import Context
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import push_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import MooncakeConnectorMetadata
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
+    GET_PREFILL_WORKER_MSG,
+    MooncakeConnectorMetadata,
+)
 
-from .helpers import make_circular_spec, make_full_spec, make_group, make_metadata_groups, make_pp_metadata
+from .helpers import (
+    make_circular_spec,
+    make_full_spec,
+    make_group,
+    make_metadata_groups,
+    make_pp_metadata,
+    make_transfer_metadata,
+)
 
 
 @pytest.mark.parametrize("options,expected", [({}, 64), ({"transfer_max_workers": 32}, 32)])
@@ -49,6 +59,143 @@ def test_push_executor_uses_configured_max_workers(monkeypatch, options, expecte
         thread_name_prefix="MooncakePushSending",
     )
     assert worker._sender_executor is executor.return_value
+
+
+@pytest.fixture
+def producer(monkeypatch):
+    def create(enabled):
+        options = {"use_layerwise_bootstrap": enabled}
+        config = SimpleNamespace(
+            kv_transfer_config=SimpleNamespace(is_kv_producer=True, get_from_extra_config=options.get),
+            compilation_config=SimpleNamespace(static_forward_context={}),
+            model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="llama")),
+        )
+
+        def initialize(self, *args):
+            self.vllm_config = config
+            self.kv_transfer_config = config.kv_transfer_config
+            self.engine_id = "p"
+            self.pp_rank, self.pcp_rank, self.tp_rank = 1, 0, 2
+            self.side_channel_host = "127.0.0.1"
+            self.handshake_port = 0
+            self.xfer_handshake_metadata = None
+
+        monkeypatch.setattr(MooncakeBaseConnectorWorker, "__init__", initialize)
+        return push_worker.MooncakePushConnectorWorker(config, "p", None)
+
+    def register(self, *args):
+        self.transfer_metadata = make_transfer_metadata(
+            engine_id="p", local_ip=self.side_channel_host, handshake_port=self.handshake_port
+        )
+        self.xfer_handshake_metadata = self.transfer_metadata
+
+    monkeypatch.setattr(MooncakeBaseConnectorWorker, "register_kv_caches", register)
+    monkeypatch.setattr(push_worker.torch.npu, "current_device", lambda: 0)
+    return create
+
+
+def test_prefill_probe_returns_current_registration_without_accepting_done(producer):
+    worker = producer(True)
+    try:
+        worker.register_kv_caches({})
+        metadata = worker.get_handshake_metadata()
+        assert metadata.prefill_generation
+        assert metadata.handshake_port > 0
+        listener = worker._prefill_listener_thread
+        with Context() as ctx, ctx.socket(SocketType.REQ) as sock:
+            sock.setsockopt(SocketOption.LINGER, 0)
+            sock.setsockopt(SocketOption.RCVTIMEO, 2000)
+            sock.connect(f"tcp://{metadata.local_ip}:{metadata.handshake_port}")
+            for payload in (
+                b"\xc1",
+                msgspec.msgpack.encode((GET_PREFILL_WORKER_MSG, 123)),
+                msgspec.msgpack.encode((GET_PREFILL_WORKER_MSG, "other")),
+                msgspec.msgpack.encode(completion()),
+            ):
+                sock.send(payload)
+                assert msgspec.msgpack.decode(sock.recv())["kind"] == "error"
+
+            def query():
+                sock.send(msgspec.msgpack.encode((GET_PREFILL_WORKER_MSG, "p")))
+                return msgspec.msgpack.decode(sock.recv())
+
+            assert query() == {"engine_id": "p", "rank": [1, 0, 2], "generation": metadata.prefill_generation}
+            worker.register_kv_caches({})
+            updated = worker.get_handshake_metadata()
+            assert updated.handshake_port == metadata.handshake_port
+            assert updated.prefill_generation != metadata.prefill_generation
+            assert query()["generation"] == updated.prefill_generation
+            assert worker._result_queue.empty()
+    finally:
+        worker.shutdown()
+    assert not listener.is_alive()
+
+
+@pytest.mark.parametrize("stage", ["registration", "layer_setup"])
+def test_failed_prefill_reregistration_withdraws_old_worker(producer, monkeypatch, stage):
+    worker = producer(True)
+    try:
+        worker.register_kv_caches({})
+        previous = worker.get_handshake_metadata()
+        with Context() as ctx, ctx.socket(SocketType.REQ) as sock:
+            sock.setsockopt(SocketOption.LINGER, 0)
+            sock.setsockopt(SocketOption.RCVTIMEO, 2000)
+            sock.connect(worker._prefill_listener_thread.address)
+
+            def fail(*args):
+                assert worker.get_handshake_metadata() is None
+                sock.send(msgspec.msgpack.encode((GET_PREFILL_WORKER_MSG, "p")))
+                assert msgspec.msgpack.decode(sock.recv())["kind"] == "error"
+                raise RuntimeError("cannot replace KV")
+
+            with monkeypatch.context() as patch:
+                if stage == "registration":
+                    patch.setattr(MooncakeBaseConnectorWorker, "register_kv_caches", fail)
+                else:
+                    patch.setattr(worker, "_register_composite_layer_aliases", fail)
+                with pytest.raises(RuntimeError, match="cannot replace KV"):
+                    worker.register_kv_caches({})
+            assert worker.get_handshake_metadata() is None
+            sock.send(msgspec.msgpack.encode((GET_PREFILL_WORKER_MSG, "p")))
+            assert msgspec.msgpack.decode(sock.recv())["kind"] == "error"
+            worker.register_kv_caches({})
+            updated = worker.get_handshake_metadata()
+            assert updated.prefill_generation and updated.prefill_generation != previous.prefill_generation
+    finally:
+        worker.shutdown()
+
+
+def test_prefill_probe_is_opt_in_and_bind_failure_is_not_advertised(producer):
+    worker = producer(False)
+    try:
+        worker.register_kv_caches({})
+        assert worker._prefill_listener_thread is None
+        assert worker.get_handshake_metadata().prefill_generation == ""
+    finally:
+        worker.shutdown()
+
+    with Context() as ctx, ctx.socket(SocketType.ROUTER) as occupied:
+        worker = producer(True)
+        worker.handshake_port = occupied.bind_to_random_port("tcp://127.0.0.1")
+        with pytest.raises(RuntimeError, match="failed to start"):
+            worker.register_kv_caches({})
+        assert worker.get_handshake_metadata() is None
+        assert worker._sender_executor is None
+
+    # Retry after the port is free, then register again after a clean shutdown.
+    for _ in range(2):
+        try:
+            worker.register_kv_caches({})
+            metadata = worker.get_handshake_metadata()
+            with Context() as ctx, ctx.socket(SocketType.REQ) as sock:
+                sock.setsockopt(SocketOption.LINGER, 0)
+                sock.setsockopt(SocketOption.RCVTIMEO, 2000)
+                sock.connect(f"tcp://{metadata.local_ip}:{metadata.handshake_port}")
+                sock.send(msgspec.msgpack.encode((GET_PREFILL_WORKER_MSG, "p")))
+                assert msgspec.msgpack.decode(sock.recv())["generation"] == metadata.prefill_generation
+        finally:
+            worker.shutdown()
+        assert worker.get_handshake_metadata() is None
 
 
 @pytest.fixture(params=[1, 2])
@@ -284,7 +431,7 @@ def test_done_ack_send_error_reports_request_failure(worker):
     def fail_send(frames):
         raise Again()
 
-    worker._decode_listener_thread._handle_done_message(
+    worker._decode_listener_thread._handle_message(
         SimpleNamespace(send_multipart=fail_send), [b"producer", b"", msgspec.msgpack.encode(completion())]
     )
     result = finish(worker)

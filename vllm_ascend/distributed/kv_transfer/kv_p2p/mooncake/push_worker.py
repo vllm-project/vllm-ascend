@@ -8,9 +8,10 @@ import time
 from collections.abc import Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import wait as wait_futures
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 from typing import Any
+from uuid import uuid4
 
 import msgspec
 import numpy as np
@@ -37,6 +38,7 @@ from zmq.sugar.context import Context
 from vllm_ascend.core.kv_cache_compat import SlidingWindowMLASpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
+    GET_PREFILL_WORKER_MSG,
     MooncakeConnectorMetadata,
     MooncakeTransferMetadataGroups,
     PushSendReqMeta,
@@ -82,18 +84,17 @@ class _ReceiveState:
     failed: bool = False
 
 
-class MooncakeDecodeListenerThread(threading.Thread):
-    """Listen for P worker DONE messages on D; acknowledge and queue results."""
+class _PushListenerThread(threading.Thread):
+    """Bind a worker control socket and report startup failures to the caller."""
 
     def __init__(self, worker: "MooncakePushConnectorWorker") -> None:
-        super().__init__(daemon=True, name="MooncakeDecodeListenerThread")
+        super().__init__(daemon=True, name=type(self).__name__)
         self.stop_event = worker._stop_event
         self.ready_event = threading.Event()
         self.error: Exception | None = None
         self.engine_id = worker.engine_id
         self.rank = [worker.pp_rank, worker.pcp_rank, worker.tp_rank]
         self.address = make_zmq_path("tcp", worker.side_channel_host, worker.handshake_port)
-        self.result_queue = worker._result_queue
 
     def start(self) -> None:
         super().start()
@@ -123,14 +124,51 @@ class MooncakeDecodeListenerThread(threading.Thread):
                         continue
                     if self.stop_event.is_set():
                         return
-                    self._handle_done_message(sock, frames)
+                    self._handle_message(sock, frames)
         except Exception as exc:
             self.error = exc
             logger.exception("%s failed", self.name)
         finally:
             self.ready_event.set()
 
-    def _handle_done_message(self, sock: Any, frames: list[bytes]) -> None:
+    def _handle_message(self, sock: Any, frames: list[bytes]) -> None:
+        raise NotImplementedError
+
+
+class MooncakePrefillListenerThread(_PushListenerThread):
+    """Answer read-only probes for the current P worker registration."""
+
+    def __init__(self, worker: "MooncakePushConnectorWorker") -> None:
+        super().__init__(worker)
+        self.generation = uuid4().hex
+
+    def _handle_message(self, sock: Any, frames: list[bytes]) -> None:
+        identity, *payload = frames
+        delimiter = [b""] if payload and payload[0] == b"" else []
+        try:
+            if len(payload) != len(delimiter) + 1:
+                raise ValueError("Expected a single probe")
+            probe = msgspec.msgpack.decode(payload[-1], type=tuple[bytes, str])
+            generation = self.generation
+            if not generation or probe != (GET_PREFILL_WORKER_MSG, self.engine_id):
+                raise ValueError("Expected a registered prefill worker for this engine")
+            reply = {"engine_id": self.engine_id, "rank": self.rank, "generation": generation}
+        except (ValueError, msgspec.DecodeError, RecursionError):
+            reply = {"kind": "error", "error": "Invalid Mooncake prefill worker query"}
+        try:
+            sock.send_multipart([identity, *delimiter, msgspec.msgpack.encode(reply)])
+        except ZMQError:
+            logger.exception("Failed to answer Mooncake prefill worker query")
+
+
+class MooncakeDecodeListenerThread(_PushListenerThread):
+    """Listen for P worker DONE messages on D; acknowledge and queue results."""
+
+    def __init__(self, worker: "MooncakePushConnectorWorker") -> None:
+        super().__init__(worker)
+        self.result_queue = worker._result_queue
+
+    def _handle_message(self, sock: Any, frames: list[bytes]) -> None:
         identity, *payload = frames
         # Support REQ (empty delimiter) and DEALER callbacks.
         delimiter = [b""] if payload and payload[0] == b"" else []
@@ -300,6 +338,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         self._reqs_recv_state: dict[str, _ReceiveState] = {}
         self._finished_requests: SizedDict = SizedDict(max_size=16000)
         self._decode_listener_thread: MooncakeDecodeListenerThread | None = None
+        self._prefill_listener_thread: MooncakePrefillListenerThread | None = None
         self._pending_completions: SizedDict = SizedDict(max_size=16000)
         self._reqs_send_state: dict[str, SendReqInfo] = {}
         self._prefilling_request_ids: tuple[str, ...] = ()
@@ -326,7 +365,19 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         return bool(self._shared_layer_indices)
 
     def register_kv_caches(self, kv_caches: dict[str, "torch.Tensor | list[torch.Tensor]"]) -> None:
+        bootstrap = (
+            self.kv_transfer_config.is_kv_producer
+            and self.kv_transfer_config.get_from_extra_config("use_layerwise_bootstrap", False) is True
+        )
+        if bootstrap:
+            # KV re-registration can fail before the replacement layout is ready.
+            self.xfer_handshake_metadata = None
+            if self._prefill_listener_thread is not None:
+                self._prefill_listener_thread.generation = ""
         super().register_kv_caches(kv_caches)
+        if bootstrap:
+            # The base descriptor is not discoverable until the worker is ready.
+            self.xfer_handshake_metadata = None
         self._transfer_partition_cache.clear()
         self.__dict__.pop("_supports_write_arrays", None)
         if self.kv_transfer_config.is_kv_producer:
@@ -352,13 +403,21 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             # Shared Mamba address calculation uses the same registered descriptors as Pull.
             for name in ("layer_names", "kv_caches_base_addr", "block_shapes", "block_strides", "block_lens"):
                 setattr(self, name, getattr(self.transfer_metadata, name))
-            self._zmq_context = Context()
-            self._sender_executor = ThreadPoolExecutor(
-                max_workers=self._get_transfer_max_workers(self.vllm_config, default=64),
-                initializer=torch.npu.set_device,
-                initargs=(self._device,),
-                thread_name_prefix="MooncakePushSending",
-            )
+            if not bootstrap or self._sender_executor is None:
+                self._zmq_context = Context()
+                self._sender_executor = ThreadPoolExecutor(
+                    max_workers=self._get_transfer_max_workers(self.vllm_config, default=64),
+                    initializer=torch.npu.set_device,
+                    initargs=(self._device,),
+                    thread_name_prefix="MooncakePushSending",
+                )
+            if bootstrap:
+                try:
+                    self._register_prefill_listener()
+                except Exception:
+                    self.xfer_handshake_metadata = None
+                    self.shutdown()
+                    raise
             return
         self._decode_listener_thread = MooncakeDecodeListenerThread(self)
         try:
@@ -366,6 +425,26 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         except Exception:
             self.shutdown()
             raise
+
+    def _register_prefill_listener(self) -> None:
+        listener = self._prefill_listener_thread
+        if listener is None:
+            # A failed bind or shutdown leaves the previous listener's event set.
+            self._stop_event = threading.Event()
+            listener = MooncakePrefillListenerThread(self)
+            listener.start()
+            self._prefill_listener_thread = listener
+            generation = listener.generation
+        else:
+            self.maybe_raise_thread_error()
+            generation = uuid4().hex
+        self.transfer_metadata = replace(
+            self.transfer_metadata,
+            handshake_port=int(listener.address.rsplit(":", 1)[1]),
+            prefill_generation=generation,
+        )
+        listener.generation = generation
+        self.xfer_handshake_metadata = self.transfer_metadata
 
     def _register_composite_layer_aliases(self) -> None:
         """Map model-ready boundaries to this worker's registered cache owners."""
@@ -1340,6 +1419,9 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         self._prefilling_request_ids = ()
 
     def maybe_raise_thread_error(self) -> None:
+        prefill = self._prefill_listener_thread
+        if prefill is not None and prefill.error is not None:
+            raise RuntimeError("Push prefill listener failed") from prefill.error
         thread = self._decode_listener_thread
         if thread is not None and thread.error is not None:
             raise RuntimeError("Push completion listener failed") from thread.error
@@ -1428,9 +1510,12 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
 
     def shutdown(self) -> None:
         self._stop_event.set()
-        for thread in (self._decode_listener_thread,):
+        for thread in (self._decode_listener_thread, self._prefill_listener_thread):
             if thread is not None:
                 thread.shutdown()
+        if self._prefill_listener_thread is not None:
+            self._prefill_listener_thread = None
+            self.xfer_handshake_metadata = None
         if self._sender_executor is not None:
             self._sender_executor.shutdown(wait=True)
             self._sender_executor = None
