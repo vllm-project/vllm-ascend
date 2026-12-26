@@ -1,0 +1,6 @@
+pr: 25456
+entries:
+  - category: bugfix
+    text: >-
+      Fixed missing KV quantization scale errors for FP8 MLA drafts on Ascend
+      950 when using contiguous KV caches, including prefill context parallelism.
