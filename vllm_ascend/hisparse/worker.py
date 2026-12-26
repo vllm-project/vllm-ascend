@@ -85,7 +85,11 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
         # Each stream is ordered independently. A pending H2D must not pin a completed spill.
         if self._restore_executor is not None:
             while self._restore_futures and self._restore_futures[0].done():
-                event, ids = self._restore_futures[0].result()
+                try:
+                    event, ids = self._restore_futures[0].result()
+                except BaseException:
+                    self._restore_futures.popleft()
+                    raise
                 if not event.query():
                     break
                 self._restore_futures.popleft()
@@ -102,12 +106,18 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
             return self._pending_transfer_events.popleft()
 
     def shutdown(self) -> None:
-        if self._restore_executor is not None:
-            self._restore_executor.shutdown()
-            self._restore_stream.synchronize()
-            del self._restore_worker
-            self._restore_executor = None
-        super().shutdown()
+        try:
+            if self._restore_executor is not None:
+                try:
+                    self._restore_executor.shutdown()
+                    self._restore_stream.synchronize()
+                finally:
+                    self._restore_futures.clear()
+                    if hasattr(self, "_restore_worker"):
+                        del self._restore_worker
+                    self._restore_executor = None
+        finally:
+            super().shutdown()
 
     def _copy_pages(self, transfers):
         mapping = None
