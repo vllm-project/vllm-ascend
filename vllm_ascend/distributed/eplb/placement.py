@@ -524,6 +524,7 @@ def apply_static_rows_to_model(
     log_state: Any | None = None,
     model_config: Any | None = None,
     model_name: str | None = None,
+    cross_layer: bool = False,
 ) -> None:
     p2l_cpu = torch.tensor(rows, dtype=torch.long, device="cpu")
     l2p_cpu, rep_cpu = _upstream_eplb_state.compute_logical_maps(p2l_cpu, moe_model.num_logical_experts)
@@ -546,9 +547,13 @@ def apply_static_rows_to_model(
     start = ep_rank * slots_per_rank
     for idx, (layer, row) in enumerate(zip(moe_model.moe_layers, rows)):
         slot_slice = row[start : start + slots_per_rank]
-        getattr(layer, "routed_experts", layer)._static_logical_to_local_slot = {
-            eid: slot for slot, eid in enumerate(slot_slice)
-        }
+        routed = getattr(layer, "routed_experts", layer)
+        # An unused suffix is never a logical expert, including after rollback.
+        routed._static_logical_to_local_slot = {eid: slot for slot, eid in enumerate(slot_slice) if eid >= 0}
+        if cross_layer:
+            routed._cross_layer_padding = slot_slice.count(-1)
+        elif hasattr(routed, "_cross_layer_padding"):
+            del routed._cross_layer_padding
         layer.set_eplb_state(idx, load_buf, l2p, rep)
         if log_state is None and layer.eplb_state is not None:
             layer.eplb_state.should_record_tensor = record_off

@@ -1,0 +1,9 @@
+pr: 26667
+entries:
+  - category: feature
+    text: >-
+      Model Runner V2 supports opt-in cross-layer EPLB in eager and full decode graph modes. It shares a replica pool
+      across MoE layers and calibrates its size for the next startup. Set `additional_config.eplb_config.mode`
+      to `cross_layer` with STAIR load collection and the Gloo communicator.
+      Set `additional_config.eplb_config.allow_primary_migration` to `true` to calibrate primary placement
+      together with replica counts and allow asynchronous exchanges of primary experts between EP ranks.

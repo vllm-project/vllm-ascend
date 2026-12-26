@@ -190,6 +190,107 @@ Ascend extends the upstream `policy` field without adding a second selector.
 For example, use `--eplb-config.policy default` to run the upstream policy;
 omit it or set it to `stair` to run STAIR.
 
+### Online cross-layer placement
+
+For Model Runner V2, add these options to an expert-parallel deployment with
+checkpoint weights and compatible W4A8 or W8A8 operator lists.
+
+```bash
+--enforce-eager --enable-expert-parallel --enable-eplb \
+--eplb-config '{"policy":"stair","communicator":"torch_gloo"}' \
+--additional-config '{"eplb_config":{"mode":"cross_layer"}}'
+```
+
+For full decode graph replay, replace `--enforce-eager` with
+`--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'`.
+Before graph capture, each rank binds each layer to a fixed shared slot.
+With a restored joint plan, active replicas use distinct addresses on each
+rank. Other layers use their layer index modulo the live slot count. Only one layer may activate each slot on that
+rank. The planner accounts for this restriction when choosing the budget and
+the donor. Weight transfers update the captured tensors in place. In addition
+to the receive buffer, graph mode reserves a rollback buffer per rank.
+Eager and graph deployments keep separate calibration results.
+
+Do not specify a replica count or a placement file. This mode requires a single
+pipeline stage, fixed EP membership, and no speculative decoding or mixed
+placement. It leaves the default dynamic and static modes unchanged.
+
+On a cold start, each rank reserves one live replica slot across all MoE layers
+plus a staging buffer before KV profiling. Graph mode also reserves a
+rollback buffer. Each layer can use at most one
+extra slot on a given rank. Unused suffixes reference existing weights and
+receive no tokens. Primary partitions stay equal.
+
+To calibrate, send representative requests after startup. The first two
+nonempty global load windows provide the samples. By default, the planner scores placements
+from each window on the other, discards sizes that regress against one slot
+in either direction, and takes the smallest size within 1% of the best
+worst-case sum of layer peaks. This estimate assumes equal traffic across
+copies. It does not predict latency. The search considers one replica per
+distinct layer, bounded by the rounded-up layer count per EP rank.
+
+Rank zero writes a configuration fingerprint and slot count under
+`$VLLM_CACHE_ROOT/vllm_ascend/cross_layer/`. Keep the cache across restarts
+and separate cache roots for services with different traffic. The next
+matching startup broadcasts the count before KV profiling. Missing or invalid
+entries use one slot. If any rank runs out of memory allocating optional
+slots, all ranks revert to one. A running service keeps its pool size fixed
+and updates the assignment. Short runs with fewer than two nonempty windows
+do not update the cache.
+
+Each update uses STAIR's global load samples. The planner estimates the
+reduction in peak rank load assuming equal traffic across copies. It charges
+for retiring a replica and can replace a cold expert in the same layer.
+A move needs a net improvement above 1% of the target layer's peak.
+On the first useful update, ranks can fill empty slots in parallel. Each
+rank can send or receive once and each layer can gain at most one copy in
+that update. The group commits or rolls back the entire batch. By default, later
+intervals move at most one replica and keep primary experts in place.
+
+To allow online exchanges of primary experts, replace the additional
+configuration in the example with the following option.
+
+```bash
+--additional-config '{"eplb_config":{"mode":"cross_layer","allow_primary_migration":true}}'
+```
+
+Enabling primary migration also enables joint calibration. On the first run,
+rank zero uses STAIR time bins to test zero through EP-size extra copies per
+layer. It scores each candidate on the opposite window. Across all layers,
+it chooses the fewest copies within 1% of the minimum estimated peak-load
+sum, then spreads them across ranks. The planner reserves room for receivers
+before placing primaries. The calibration step takes additional CPU time
+and saves the complete assignment under a separate cache key.
+
+On the next matching startup, the checkpoint loader places the primaries.
+The controller installs the calibrated replicas before capture. If any rank
+cannot grow the pool, all ranks keep their loaded primaries and fall back
+to a single live slot per rank. A restored plan remains the startup layout
+until its cache entry is removed. Use a fresh cache root when changing the
+workload. Online changes affect only the running service.
+
+During serving, the planner compares replica moves with
+same-layer exchanges of primary experts. It ranks candidates by predicted
+peak reduction per transferred expert. An exchange costs two transfers.
+Ties favor a replica. Independent moves can share an interval when they
+use disjoint ranks and layers, including layers that give up a replica.
+Each rank still needs only one receive buffer.
+
+A smaller load window can favor a layout that hurts a recent large prefill.
+The planner keeps the large window as a reference and rejects changes
+that raise any affected layer's predicted peak by more than 1% against that
+reference. A comparable window (at least 99% of the reference volume) or
+enough cumulative routed tokens refreshes it. This uses the collected loads
+and requires no phase labels.
+
+Gloo transfers run on a background worker while inference continues with
+the previous mapping. Each rank polls for readiness between forwards,
+including dummy steps. The foreground still plans, votes and publishes.
+A rejected publication restores the previous weights and routes on every
+rank. A broken process group requires a restart. Eager execution with
+primary migration reserves an additional expert-sized rollback buffer
+per rank. Graph execution reuses the existing rollback buffer.
+
 ### Static Deployment Import
 
 `eplb_config.mode="static"` loads expert weights directly into the physical

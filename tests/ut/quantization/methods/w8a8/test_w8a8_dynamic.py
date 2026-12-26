@@ -261,6 +261,17 @@ class TestAscendW8A8FusedMoEMethod(TestBase):
         self.assertIs(weight_views[-2], layer.fused_w1_scale_list)
         self.assertIs(weight_views[-1], layer.fused_w2_scale_list)
 
+        compact = create_moe_layer(
+            num_experts=self.num_experts, hidden_size=self.hidden_size, intermediate_size=self.intermediate_size
+        )
+        compact._cross_layer_padding = 2
+        compact._static_logical_to_local_slot = {i: i for i in range(self.num_experts - 2)}
+        self.quant_method.process_weights_after_loading(compact)
+        for view, original in zip(self.quant_method.get_eplb_weight_views(compact), weight_views):
+            self.assertEqual(len(view), self.num_experts)
+            self.assertEqual(len({t.data_ptr() for t in view}), self.num_experts - 2)
+            self.assertEqual(view[0].dtype, original[0].dtype)
+
     @patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.use_cann_megamoe", return_value=True)
     @patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.get_current_vllm_config")
     @patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.get_ascend_config")

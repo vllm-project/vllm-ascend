@@ -213,6 +213,17 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
         self.assertIs(weight_views[0], list_layer.w13_weight_list)
         self.assertIs(weight_views[-1], list_layer.w2_scale_bias_list)
 
+        compact = self.build_layer()
+        compact.routed_experts = SimpleNamespace(
+            _cross_layer_padding=2,
+            _static_logical_to_local_slot={i: i for i in range(self.experts - 2)},
+        )
+        self.quant_method.process_weights_after_loading(compact)
+        for view, original in zip(self.quant_method.get_eplb_weight_views(compact), weight_views):
+            self.assertEqual(len(view), self.experts)
+            self.assertEqual(len({t.data_ptr() for t in view}), self.experts - 2)
+            self.assertEqual(view[0].dtype, original[0].dtype)
+
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_current_vllm_config", new=lambda: None)
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8.use_cann_megamoe", new=lambda _: False)
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8.torch_npu.npu_format_cast")

@@ -279,6 +279,7 @@ class AscendEplbState(_eplb_state.EplbState):
     cuda_device_index: int | None
     device_index: int | None
     async_worker: threading.Thread | None
+    _static_model_state_cls = _eplb_state.EplbModelState
 
     def __init__(
         self,
@@ -333,7 +334,7 @@ class AscendEplbState(_eplb_state.EplbState):
         if self.should_record_tensor is not None:
             self.should_record_tensor.fill_(False)
         self._should_record_value = False
-        self.model_states[hash_config_cached(model_config)] = _eplb_state.EplbModelState(
+        self.model_states[hash_config_cached(model_config)] = self._static_model_state_cls(
             physical_to_logical_map=p2l,
             physical_to_logical_map_buffer=p2l,
             logical_to_physical_map=l2p,

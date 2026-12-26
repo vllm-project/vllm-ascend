@@ -11,6 +11,7 @@ import torch.nn as nn
 import vllm.distributed.eplb.eplb_state as upstream_eplb_state
 
 from vllm_ascend.ascend_config import EplbConfig
+from vllm_ascend.distributed.eplb.cross_layer import CrossLayerEplbState
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbLayerState
 from vllm_ascend.distributed.eplb.placement import (
     ACTIVE_STATIC_CONTROLLER,
@@ -21,6 +22,7 @@ from vllm_ascend.distributed.eplb.placement import (
 from vllm_ascend.ops.fused_moe.eplb import record_expert_tokens
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
 from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
+from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.worker.v2.eplb import AscendEPLBController
 
 
@@ -85,7 +87,9 @@ def _payload(*, with_draft: bool = True) -> dict:
     return data
 
 
-def _make_controller(path: str, *, log_balancedness: bool = False) -> AscendEPLBController:
+def _make_controller(
+    path: str | None, *, log_balancedness: bool = False, mode="static", allow_primary_migration=False
+) -> AscendEPLBController:
     parallel_cfg = SimpleNamespace(
         enable_eplb=True,
         enable_elastic_ep=False,
@@ -103,7 +107,12 @@ def _make_controller(path: str, *, log_balancedness: bool = False) -> AscendEPLB
     ctrl = AscendEPLBController(
         parallel_cfg,
         torch.device("cpu"),
-        EplbConfig(mode="static", expert_placement_path=path, load_collection_phase="decode"),
+        EplbConfig(
+            mode=mode,
+            allow_primary_migration=allow_primary_migration,
+            expert_placement_path=path,
+            load_collection_phase="decode",
+        ),
     )
     assert not hasattr(parallel_cfg.eplb_config, "_vllm_ascend_eplb_auto_selected")
     return ctrl
@@ -125,6 +134,10 @@ def test_static_snapshot_and_routed_experts(tmp_path):
         assert not hasattr(model.moe_layers[0], "_static_logical_to_local_slot")
         assert len(model.moe_layers[0].eplb_state.num_unpadded_tokens_tensors) == 2
         routed = model.moe_layers[0].routed_experts
+        assert not hasattr(routed, "_cross_layer_padding")
+        routed._cross_layer_padding = 1
+        apply_static_rows_to_model(model, rows, 2, 1, torch.device("cpu"), num_ubatches=2)
+        assert not hasattr(routed, "_cross_layer_padding")
         assert [routed._map_global_expert_id_to_local_expert_id(i) for i in range(5)] == [0, 2, 1, -1, 99]
         for layer in model.moe_layers:
             layer.router._validate_eplb_state()
@@ -242,6 +255,8 @@ def test_static_controller_modes_pp_and_log_balancedness(tmp_path):
         t_log, d_log = _FakeMoEModel(2), _FakeMoEModel(1, num_logical=2, num_redundant=2)
         log_ctrl.bind_model_for_static_load(t_log, vllm_cfg, target_cfg)
         assert log_ctrl.state is not None and log_ctrl.state.static_mode is True
+        assert not hasattr(log_ctrl.state, "warmup_budget") and not hasattr(log_ctrl.state, "_online")
+        assert type(next(iter(log_ctrl.state.model_states.values()))) is upstream_eplb_state.EplbModelState
         log_ctrl.bind_model_for_static_load(d_log, vllm_cfg, draft_cfg)
         speculator = MagicMock()
         assert log_ctrl.maybe_register_speculator(speculator, spec_cfg, False) is True
@@ -292,3 +307,117 @@ def test_static_controller_modes_pp_and_log_balancedness(tmp_path):
         assert bool(log_ctrl.state.should_record_tensor.item()) is True
         log_ctrl.step(is_dummy=True, is_profile=True)
         assert log_ctrl.state.expert_rearrangement_step == 2
+
+
+@pytest.mark.parametrize("mobile", [False, True])
+def test_cross_layer_collects_on_primary_slots(mobile):
+    ep_group = SimpleNamespace(world_size=2, rank_in_group=0, cpu_group=_FakeCpuGroup(), device_group=_FakeCpuGroup())
+    target = SimpleNamespace(model="target", compile_factors=lambda: {"model": "target"})
+    with (
+        patch("vllm_ascend.worker.v2.eplb.get_ep_group", return_value=ep_group),
+        patch("vllm_ascend.distributed.eplb.eplb_state.get_ep_group", return_value=ep_group),
+        patch("vllm_ascend.distributed.eplb.eplb_state.get_eplb_group", return_value=ep_group),
+        patch("vllm_ascend.distributed.eplb.eplb_state.all_reduce"),
+        patch.object(upstream_eplb_state, "get_ep_group", return_value=ep_group),
+        patch.object(upstream_eplb_state, "CpuGpuEvent", MagicMock),
+        patch("torch.Event", side_effect=lambda *_, **__: SimpleNamespace(record=lambda *_: None, query=lambda: True)),
+        patch("vllm_ascend.worker.v2.eplb.get_mixture_of_experts_model", side_effect=lambda m: m),
+        patch("torch.distributed.get_global_rank", return_value=0),
+        patch("torch.distributed.broadcast_object_list"),
+        patch("vllm_ascend.distributed.eplb.cross_layer.get_ep_group", return_value=ep_group),
+        patch("vllm_ascend.distributed.eplb.cross_layer.get_eplb_group", return_value=ep_group),
+        patch("vllm_ascend.distributed.eplb.cross_layer.OnlineReplicas") as replicas,
+    ):
+        ctrl = _make_controller(None, mode="cross_layer", allow_primary_migration=mobile)
+        ctrl.parallel_config.eplb_config.window_size = 4
+        ctrl.parallel_config.eplb_config.step_interval = 4
+        cfg = SimpleNamespace(
+            parallel_config=ctrl.parallel_config, load_config=SimpleNamespace(load_format="safetensors")
+        )
+        ctrl.prepare_load()
+        assert ctrl.parallel_config.eplb_config.num_redundant_experts == 2
+        model = _FakeMoEModel(2)
+        model.num_moe_layers = 2
+        for layer in model.moe_layers:
+            layer.routed_experts.quant_method = SimpleNamespace(quant_method=SimpleNamespace(quant_type=QuantType.W4A8))
+        ctrl.bind_model_for_static_load(model, cfg, target)
+        assert ctrl.maybe_register_model(model, target)
+        ctrl.maybe_start_async_loop(True)
+        assert isinstance(ctrl.state, CrossLayerEplbState)
+        replicas.return_value.start_async.assert_called_once_with()
+        replicas.return_value.pending = None
+        assert not ctrl.state.is_async
+        primary = [0, 1, -1, 2, 3, -1]
+        expected = [primary, primary]
+        assert replicas.call_args.kwargs["allow_primary_migration"] is mobile
+        assert replicas.call_args.args[1] == expected
+        assert replicas.call_args.kwargs["warmup"] is ctrl.state.warmup_budget is not None
+        for layer in model.moe_layers:
+            assert layer.routed_experts._cross_layer_padding == 1
+            assert -1 not in layer.routed_experts._static_logical_to_local_slot
+        ctrl.step(is_dummy=True, is_profile=True)
+        assert ctrl.state.expert_rearrangement_step == 0
+        for _ in range(4):
+            ctrl.prepare_forward(target, 5)
+            for layer in model.moe_layers:
+                layer.eplb_state.expert_load_view.copy_(torch.tensor([1, 2, 0, 0, 0, 0]))
+            ctrl.step()
+        replicas.return_value.rebalance.assert_called_once()
+        counts = replicas.return_value.rebalance.call_args.args[0].sum(dim=0)
+        assert counts.tolist() == [[4, 8, 0, 0], [4, 8, 0, 0]]
+
+        # A missing target must not consume the load or use a different model's histogram.
+        key = next(iter(ctrl.state.model_states))
+        sample = SimpleNamespace(values=counts.unsqueeze(0), sample_counts=None)
+        other = SimpleNamespace(values=torch.zeros_like(sample.values))
+        replicas.return_value.rebalance.reset_mock()
+        ctrl.state._has_fresh_recorded_load = True
+        with patch.object(
+            ctrl.state, "collect_global_load_stats", side_effect=[{"other": other}, {"other": other, key: sample}]
+        ):
+            ctrl.state.rearrange()
+            replicas.return_value.rebalance.assert_not_called()
+            assert ctrl.state._has_fresh_recorded_load
+            # Retry without recording new load. A valid no-op consumes the sample.
+            ctrl.state.rearrange()
+            replicas.return_value.rebalance.assert_called_once_with(sample.values, sample.sample_counts)
+            assert not ctrl.state._has_fresh_recorded_load
+
+        # No eligible steps in the window. Wait for fresh load instead of polling an empty window.
+        ctrl.state._has_fresh_recorded_load = True
+        with patch.object(ctrl.state, "collect_global_load_stats", return_value=None) as collect:
+            ctrl.state.rearrange()
+            assert not ctrl.state._has_fresh_recorded_load
+            ctrl.state.rearrange()
+            collect.assert_called_once_with()
+        ctrl.state._has_fresh_recorded_load = True
+        replicas.return_value.pending = object()
+        replicas.return_value.poll.return_value = False
+        ctrl.step(is_dummy=True, is_profile=True)
+        replicas.return_value.poll.assert_not_called()
+        ctrl.step(is_dummy=True)
+        replicas.return_value.poll.assert_called_once_with(ep_group.cpu_group)
+        ctrl.state.rearrange()
+        replicas.return_value.rebalance.assert_called_once()
+
+
+def test_unsupported_cross_layer_model_releases_binding():
+    group = SimpleNamespace(world_size=2, rank_in_group=0)
+    model = _FakeMoEModel(2)
+    for layer in model.moe_layers:
+        layer.routed_experts.quant_method = SimpleNamespace(quant_method=None)
+    with (
+        patch("vllm_ascend.worker.v2.eplb.get_ep_group", return_value=group),
+        patch("vllm_ascend.worker.v2.eplb.get_mixture_of_experts_model", return_value=model),
+        patch("vllm_ascend.distributed.eplb.replica_budget.WarmupBudget.for_model") as warmup,
+    ):
+        ctrl = _make_controller(None, mode="cross_layer")
+        cfg = SimpleNamespace(
+            parallel_config=ctrl.parallel_config, load_config=SimpleNamespace(load_format="safetensors")
+        )
+        ctrl.prepare_load()
+        with pytest.raises(ValueError, match="W4A8 or W8A8"):
+            ctrl.bind_model_for_static_load(model, cfg, SimpleNamespace(model="unquantized"))
+        assert ACTIVE_STATIC_CONTROLLER.get() is None and ctrl.state is None
+        assert not hasattr(model.moe_layers[0].routed_experts, "_cross_layer_padding")
+        warmup.assert_not_called()

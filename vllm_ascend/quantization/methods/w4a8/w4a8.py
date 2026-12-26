@@ -41,7 +41,7 @@ from vllm_ascend.utils import (
     transpose_expert_weight_last_two_dims,
 )
 
-from ..base import AscendLinearScheme, AscendMoEScheme, PreparedLinearInput, QuantType
+from ..base import AscendLinearScheme, AscendMoEScheme, PreparedLinearInput, QuantType, clone_expert_weights
 from ..registry import register_scheme
 
 ACL_FORMAT_FRACTAL_NZ_C0_16 = 50
@@ -345,9 +345,8 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         if self.use_expert_weight_list:
             for tensor_name in tensor_names:
                 tensor = getattr(layer, tensor_name)
-                expert_list = [expert.clone() for expert in tensor.data.unbind(dim=0)]
-                if tensor_name in ("w13_scale_bias", "w2_scale_bias") and use_mega_moe:
-                    expert_list = [expert.to(torch.float32) for expert in expert_list]
+                fp32 = tensor_name in ("w13_scale_bias", "w2_scale_bias") and use_mega_moe
+                expert_list = clone_expert_weights(layer, tensor, fp32=fp32)
                 setattr(layer, f"{tensor_name}_list", expert_list)
                 delattr(layer, tensor_name)
         elif use_mega_moe:

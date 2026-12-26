@@ -83,6 +83,24 @@ class TestAscendEPLBController(unittest.TestCase):
             controller.eplb_policy,
         )
 
+    def test_non_cross_layer_modes_skip_pool_and_warmup(self):
+        for enabled in (False, True):
+            controller = self._make_controller(enable_eplb=enabled)
+            config = controller.parallel_config.eplb_config
+            config.num_redundant_experts = 4
+            with (
+                patch("vllm_ascend.worker.v2.eplb.AscendEplbState") as state,
+                patch("vllm_ascend.distributed.eplb.replica_budget.WarmupBudget.for_model") as budget,
+                patch("vllm_ascend.distributed.eplb.cross_layer.OnlineReplicas") as pool,
+            ):
+                controller.prepare_load()
+                controller.bind_model_for_static_load(None, None, None)
+                controller.maybe_start_async_loop(False)
+                self.assertEqual(config.num_redundant_experts, 4)
+                state.return_value.enable_online_replicas.assert_not_called()
+                budget.assert_not_called()
+                pool.assert_not_called()
+
     def test_set_batch_phase_updates_match(self):
         controller = self._make_controller()
         controller.load_collection_phase = "prefill"

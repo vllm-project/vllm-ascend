@@ -1281,11 +1281,13 @@ def _fix_upstream_eplb_config(vllm_config: VllmConfig, ascend_config: AscendConf
     if not vllm_config.parallel_config.enable_eplb:
         return
     upstream_eplb_config = vllm_config.parallel_config.eplb_config
-    if ascend_config.eplb_config.mode == "static":
+    if ascend_config.eplb_config.mode in ("static", "cross_layer"):
         upstream_eplb_config.__dict__.pop("_vllm_ascend_eplb_auto_selected", None)
         load_format = getattr(getattr(vllm_config, "load_config", None), "load_format", None)
         if load_format in ("sharded_state", "runai_streamer_sharded", "tensorizer", "ipc_cache", "bigtensorloader"):
-            raise ValueError(f"Static EPLB does not support load_format={load_format!r}.")
+            raise ValueError(
+                f"{ascend_config.eplb_config.mode.capitalize()} EPLB does not support load_format={load_format!r}."
+            )
         return
     if not vllm_version_is("0.35.0") and not upstream_eplb_config.rebalance:
         raise ValueError(

@@ -397,7 +397,9 @@ def validate_expert_placement_path(path: Any, field_name: str = "eplb_config.exp
 # Keys of additional_config.eplb_config (and of its stair_config) that the
 # Model Runner V2 EPLB supports. Any other key is warned about and left out of
 # the typed config.
-_V2_EPLB_CONFIG_FIELDS = frozenset({"load_collection_phase", "mode", "expert_placement_path", "stair_config"})
+_V2_EPLB_CONFIG_FIELDS = frozenset(
+    {"load_collection_phase", "mode", "expert_placement_path", "stair_config", "allow_primary_migration"}
+)
 _V2_STAIR_CONFIG_FIELDS = frozenset(StairConfig.__dataclass_fields__)
 
 
@@ -408,7 +410,8 @@ class EplbConfig:
     # Restricts which batch phase contributes to the upstream EPLB expert-load
     # window; any prefill request marks the batch as prefill.
     load_collection_phase: str = "all"
-    mode: Literal["dynamic", "static"] = "dynamic"
+    mode: Literal["dynamic", "static", "cross_layer"] = "dynamic"
+    allow_primary_migration: bool = False
     stair_config: StairConfig = dataclasses.field(default_factory=StairConfig)
     expert_placement_path: str | None = None
 
@@ -450,6 +453,8 @@ class EplbConfig:
 
     @model_validator(mode="after")
     def _validate_config(self):
+        if self.allow_primary_migration and self.mode != "cross_layer":
+            raise ValueError("allow_primary_migration requires cross_layer mode")
         if self.load_collection_phase not in ["all", "prefill", "decode"]:
             raise ValueError('load_collection_phase must be one of ["all", "prefill", "decode"]')
         if self.expert_placement_path is not None:
@@ -1380,6 +1385,23 @@ class AscendConfig:
         # configuration without --enable-eplb reports --enable-eplb and not the path.
         if self.eplb_config.mode == "static" and self.eplb_config.expert_placement_path is None:
             raise ValueError("Static EPLB requires additional_config.eplb_config.expert_placement_path.")
+        if self.eplb_config.mode == "cross_layer":
+            upstream = parallel_config.eplb_config
+            if not parallel_config.enable_eplb:
+                raise ValueError("Cross-layer EPLB requires --enable-eplb.")
+            if not vllm_config.model_config.enforce_eager:
+                from vllm.config.compilation import CUDAGraphMode
+
+                if vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY:
+                    raise ValueError("Cross-layer EPLB requires --enforce-eager or FULL_DECODE_ONLY.")
+            if self.eplb_config.expert_placement_path or upstream.num_redundant_experts:
+                raise ValueError("Cross-layer EPLB chooses its own placement and replica count.")
+            if self.mix_placement or parallel_config.pipeline_parallel_size != 1 or vllm_config.speculative_config:
+                raise ValueError("Cross-layer EPLB requires one pipeline stage without mix_placement or speculation.")
+            if vllm_config.load_config.load_format == "dummy":
+                raise ValueError("Cross-layer EPLB requires checkpoint weights.")
+            if upstream.policy != "stair" or upstream.communicator != "torch_gloo":
+                raise ValueError("Cross-layer EPLB requires stair statistics and the torch_gloo communicator.")
         # Phase-filtered load collection is not supported with data parallelism
         # yet: owner-counted MoE paths cannot tell which DP rank sent a token,
         # so a mixed-phase step is dropped and the other phase's windows starve.
