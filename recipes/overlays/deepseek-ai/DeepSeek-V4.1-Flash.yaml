@@ -1696,3 +1696,37 @@ guide_sections:
     - [A3 Memcache (§5.3.2)](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#532-memcache-kv-cache-pool) starts one capacity provider on each model host. Wait for both providers to log `Successfully initialized Memcache` before starting Prefill, then Decode. The engine clients contribute zero DRAM. For SSD reuse, check the provider's configuration on each host.
     - [A2 Memcache (§5.3.3)](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#533-memcache-kv-cache-pool) starts one MetaService on Prefill. Wait for ports 5000, 6000 and 8000, then start Prefill (DP2/PCP4) followed by Decode (DP8). The proxy on port 2999 routes to two Prefill and eight Decode endpoints.
     - [950DT Mooncake (§5.3.4, experimental)](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#deepseek-v41-950dt-mooncake-pool) uses the CPU memory pool. Start the Master, Decode, Prefill and proxy in order. The preset disables local prefix caching for the external-hit verification run. After verification, follow the tutorial to restore local prefix caching.
+
+  coordinator: |
+    ## MindIE-Motor Coordinator on Ascend
+
+    Follow the [DeepSeek-V4.1-Flash deployment guide](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/DeepSeek-V4.1-Flash.html) to start the workers. Once their HTTP endpoints are healthy, run the matching command in place of the Ascend Router. Set `P_IP` and `D_IP` to the Prefill and Decode host addresses.
+
+    ### 950DT with or without a KV cache pool
+
+    ```bash
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY
+    python3 -m coord --host 0.0.0.0 --port 1999 \
+        --prefill "${P_IP}:7100,7101,7102,7103,7104,7105,7106,7107" \
+        --decode "${D_IP}:7100,7101,7102,7103,7104,7105,7106,7107"
+    ```
+
+    ### A3 with or without a KV cache pool
+
+    Run on the Prefill host so the Coordinator can bind to `P_IP`.
+
+    ```bash
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY
+    python3 -m coord --host "$P_IP" --port 1999 \
+        --prefill "${P_IP}:7100,7101,7102,7103" \
+        --decode "${D_IP}:7100,7101,7102,7103,7104,7105,7106,7107,7108,7109,7110,7111,7112,7113,7114,7115"
+    ```
+
+    ### A2 without a KV cache pool
+
+    ```bash
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY
+    python3 -m coord --host 0.0.0.0 --port 2999 \
+        --prefill "${P_IP}:7100,7101" \
+        --decode "${D_IP}:7100,7101,7102,7103,7104,7105,7106,7107"
+    ```
