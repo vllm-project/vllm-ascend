@@ -344,10 +344,8 @@ class AscendGlooEplbCommunicator(_LayoutReceiveBuffers, TorchDistGlooStagedEplbC
             self._ops.clear()
 
         with gpu_sync_allowed():
-            if stream is not None:
-                stream.synchronize()
-            else:
-                torch.accelerator.current_stream().synchronize()
+            sync_stream = stream if stream is not None else torch.accelerator.current_stream()
+            sync_stream.record_event().synchronize()
 
         for request in batch_isend_irecv(p2p_ops):
             request.wait()
@@ -877,7 +875,7 @@ class AscendHixlEplbCommunicator(_LayoutReceiveBuffers, EplbCommunicator):
                 else:
                     # First layer and callers without a consumption event.
                     stream = self._stream if self._stream is not None else torch.accelerator.current_stream()
-                    stream.synchronize()
+                    stream.record_event().synchronize()
             session._start_transfers(self._pending_reads)
         except Exception as error:
             local_error = error

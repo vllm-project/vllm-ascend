@@ -303,19 +303,21 @@ def test_hixl_waits_for_buffer_consumption_before_private_stream_read(monkeypatc
         communicator.set_stream(stream)
     else:
         torch.accelerator.current_stream.return_value = stream
-    buffer = {"consumed": False}
-    stream.synchronize.side_effect = lambda: buffer.update(consumed=True)
+    event = MagicMock()
+    stream.record_event.return_value = event
     original_transfer = engine.transfer_async
 
     def transfer(*args):
-        assert buffer["consumed"], "HIXL reused the buffer before the EPLB stream finished consuming it"
+        event.synchronize.assert_called_once_with()
         return original_transfer(*args)
 
     engine.transfer_async = transfer
     communicator.set_transfer_context(np.arange(4), layer_idx=1)
     communicator.add_recv([_Tensor(2000, session._device, (4,), 16)], 1, 3)
     communicator.execute()
-    stream.synchronize.assert_called_once_with()
+    stream.record_event.assert_called_once_with()
+    event.synchronize.assert_called_once_with()
+    stream.synchronize.assert_not_called()
     assert len(engine.transfers) == 1
     session.close()
 
@@ -345,6 +347,7 @@ def test_hixl_waits_only_for_consumed_event_across_layer_batches(monkeypatch, ha
         communicator.execute()
 
     assert event.synchronize.call_count == 2
+    stream.record_event.assert_not_called()
     assert len(engine.transfers) == 2 * int(has_reads)
     assert session._confirm_all_ranks.call_count == 2
     stream.synchronize.assert_not_called()
@@ -352,14 +355,23 @@ def test_hixl_waits_only_for_consumed_event_across_layer_batches(monkeypatch, ha
     session.close()
 
 
-def test_hixl_consumed_event_failure_prevents_reads_and_retains_storage(monkeypatch):
+@pytest.mark.parametrize("dependency", ["consumed", "record", "synchronize"])
+def test_hixl_event_failure_prevents_reads_and_retains_storage(monkeypatch, dependency):
     session, models, engine = _shared_models(monkeypatch)
     session.initialize(models)
     communicator = models["main"]
     storage_refs = list(session._storage_refs)
     handles = list(session._registered_handles)
     failure = RuntimeError("buffer consumption failed")
-    communicator.set_consumed_event(MagicMock(synchronize=MagicMock(side_effect=failure)))
+    if dependency == "consumed":
+        communicator.set_consumed_event(MagicMock(synchronize=MagicMock(side_effect=failure)))
+    else:
+        stream = MagicMock()
+        communicator.set_stream(stream)
+        if dependency == "record":
+            stream.record_event.side_effect = failure
+        else:
+            stream.record_event.return_value.synchronize.side_effect = failure
     communicator.set_transfer_context(np.arange(4), layer_idx=1)
     communicator.add_recv([_Tensor(2000, session._device, (4,), 16)], 1, 3)
     session._confirm_all_ranks = MagicMock(wraps=session._confirm_all_ranks)

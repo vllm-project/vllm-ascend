@@ -606,11 +606,15 @@ def test_async_worker_stages_each_layer_into_the_buffer_of_its_layout(monkeypatc
     def original_worker(state, cuda_stream, is_profile=False):
         raise AssertionError("Ascend state must use the patched worker")
 
-    patch_eplb._wrap_async_worker(original_worker)(state=state, cuda_stream=MagicMock())
+    stream = MagicMock()
+    patch_eplb._wrap_async_worker(original_worker)(state=state, cuda_stream=stream)
 
     staged = patch_eplb._async_worker.transfer_layer.call_args_list
     assert [call.kwargs["expert_weights_buffer"] is shared for call in staged] == [True, False, True]
     assert staged[1].kwargs["expert_weights_buffer"] is packed
+    assert stream.record_event.call_count == len(layers)
+    assert stream.record_event.return_value.synchronize.call_count == len(layers)
+    stream.synchronize.assert_not_called()
 
 
 @pytest.mark.parametrize("rank", [0, 1])
@@ -792,21 +796,23 @@ def test_hixl_worker_consumption_events_are_scoped_to_model_cycle_and_layer(monk
         raise AssertionError("Ascend state must use the patched worker")
 
     worker = patch_eplb._wrap_async_worker(original_worker)
+    stream = MagicMock()
     if fail_transfer:
         with pytest.raises(RuntimeError, match="layer transfer failed") as error:
-            worker(state, MagicMock())
+            worker(state, stream)
         assert session._error is error.value is failure
         assert not session._usable
         assert transfers == [("draft", 0), ("draft", 1)]
     else:
-        worker(state, MagicMock())
+        worker(state, stream)
         assert transfers == [(name, layer) for _ in range(2) for name in communicators for layer in range(2)]
         session.close()
+    stream.synchronize.assert_not_called()
     assert all(communicator._consumed_event is None for communicator in communicators.values())
     assert all(model_state.pending_result is None for model_state in model_states.values())
 
 
-@pytest.mark.parametrize("failure_stage", ["context", "synchronize"])
+@pytest.mark.parametrize("failure_stage", ["context", "record", "synchronize"])
 def test_hixl_async_failure_outside_execute_exits_rpc_and_retains_shared_storage(monkeypatch, failure_stage):
     session, communicators, engine = _shared_models(monkeypatch)
     session.initialize(communicators)
@@ -817,7 +823,11 @@ def test_hixl_async_failure_outside_execute_exits_rpc_and_retains_shared_storage
         session._acl_context = object()
         monkeypatch.setattr(sys.modules["acl"].rt, "set_context", lambda _context: 1)
     else:
-        stream.synchronize.side_effect = RuntimeError("NPU synchronization failed")
+        if failure_stage == "record":
+            stream.record_event.side_effect = RuntimeError("NPU synchronization failed")
+        else:
+            stream.record_event.return_value.synchronize.side_effect = RuntimeError("NPU synchronization failed")
+        monkeypatch.setattr(patch_eplb._async_worker, "CpuGpuEvent", MagicMock(side_effect=AssertionError))
     old_mapping = torch.tensor([[0, 1], [0, 1]])
     new_mapping = torch.tensor([[1, 0], [0, 1]])
     model_state = SimpleNamespace(
@@ -854,7 +864,10 @@ def test_hixl_async_failure_outside_execute_exits_rpc_and_retains_shared_storage
     assert session._error is failure.value
     assert not session._usable
     assert model_state.pending_result is None
-    assert transfer.call_count == int(failure_stage == "synchronize")
+    assert transfer.call_count == int(failure_stage != "context")
+    if failure_stage != "context":
+        stream.record_event.assert_called_once_with()
+    stream.synchronize.assert_not_called()
     for communicator in communicators.values():
         with pytest.raises(RuntimeError, match="HIXL EPLB session is closed or failed"):
             communicator.set_stream(stream)
