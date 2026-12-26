@@ -398,15 +398,8 @@ class MemcacheBackend(Backend):
 
             logger.info("Initializing Memcache store. device_id=%d", self.device_id)
             self.store = self._setup_store()
-            pending = self._pending_buffers
-            try:
-                self._register_buffers_if_needed()
-            except Exception:
-                # Retry with a fresh store and the complete registration set.
-                self._pending_buffers = pending
-                self.close()
-                raise
             self._store_initialized = True
+            self._register_buffers_if_needed()
 
     def _setup_store(self):
         try:
@@ -478,9 +471,12 @@ class MemcacheBackend(Backend):
         )
 
     def init_store(self, init_bm: bool = True):
-        if not self._store_initialized:
-            self._init_bm = init_bm
-            self.ensure_initialized()
+        if self.store is not None:
+            return
+        self._init_bm = init_bm
+        self.store = self._setup_store()
+        self._store_initialized = True
+        self._register_buffers_if_needed()
 
     def set_device(self):
         torch.npu.set_device(self.device_id)
@@ -550,8 +546,9 @@ class MemcacheBackend(Backend):
                 del self._checked_buffer_sizes[ptr]
 
     def _register_buffers_if_needed(self):
-        if self._pending_buffers is None or self.store is None:
+        if self._pending_buffers is None or not self._store_initialized:
             return
+        assert self.store is not None
         ptrs, sizes, check_result = self._pending_buffers
         if not check_result:
             for ptr, size in zip(ptrs, sizes):
