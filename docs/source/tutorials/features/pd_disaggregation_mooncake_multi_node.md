@@ -444,6 +444,12 @@ completion is reported. If the entire D process stops running or the control
 network is disconnected, heartbeats stop and the lease expires. Heartbeats
 do not replace transport completion or cancellation synchronization.
 
+When a `MooncakeHybridConnector` request reaches the D scheduler but finishes
+before its KV receive is dispatched, D sends a completion notification through
+an empty receive so P can release the retained blocks. Requests cancelled
+before reaching the engine, or completion notifications that cannot reach P,
+still rely on `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT` for cleanup.
+
 #### 5.2.3 Mooncake V2 Transfer Configuration
 
 Set these options in `kv_connector_extra_config`. Pull uses the decoder's
@@ -453,13 +459,12 @@ transfer pool; Push uses the prefiller's sending pool.
 | --- | --- | --- |
 | `pull_transfer_mode` | `"request"` | Pull only: submit and complete each request independently. Use `"batch"` to aggregate READs and wait for the whole producer-engine batch. |
 | `transfer_max_workers` | `32` | Positive integer controlling the transfer pool size per worker: D-side READs for Pull, P-side sends for Push. Booleans and strings are rejected. |
-| `qos_priority` | Unset | Set the transfer initiator's QoS to an integer from 0 to 7. See [QoS Configuration](#qos-configuration). |
 
 ```json
 {"kv_connector_extra_config": {"pull_transfer_mode": "request", "transfer_max_workers": 32}}
 ```
 
-For Push, set `transfer_max_workers` on the producer. The peer requires no
+For Push, set only `transfer_max_workers` on the producer. The peer requires no
 matching setting. Both Pull modes prepare addresses and
 execute READs in the transfer pool, and wait for submitted READs to finish before
 reporting a failed receive. Request mode avoids the batch completion barrier but
