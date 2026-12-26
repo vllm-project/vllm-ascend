@@ -94,6 +94,7 @@ def runner_cls(mamba_state_cls):
 
     namespace = {
         "Parent": Parent,
+        "AscendFlashAttentionBackend": type("Flash", (), {}),
         "MambaHybridModelState": mamba_state_cls,
         "get_mamba_cache_mode": get_mamba_cache_mode,
         "contextmanager": contextmanager,
@@ -361,6 +362,33 @@ def test_fa3_draft_cpu_sync_policy(fa3_runner, case):
     runner.initialize_spec_cpu_length_sync()
     runner.model_state.initialize_spec_cpu_length_sync.assert_called_once_with(runner)
     assert runner._can_skip_spec_cpu_length_sync() is (case == "fa3")
+
+
+def test_qwen_cann_sync_requires_device_length_target_and_draft(fa3_runner, monkeypatch):
+    runner = fa3_runner
+    flash = type("Flash", (), {"full_cls_name": staticmethod(lambda: ("fa_v1", "Flash"))})
+    policy = runner.initialize_spec_cpu_length_sync.__globals__
+    monkeypatch.setitem(policy, "AscendFlashAttentionBackend", flash)
+    monkeypatch.setitem(policy, "AscendGDNAttentionBackend", type("GDN", (), {}))
+    monkeypatch.setitem(policy, "is_qwen_gqa_spec", lambda config, tag: True)
+    runner.model_config.architecture = "Qwen3_5ForConditionalGeneration"
+    runner.vllm_config = SimpleNamespace()
+    runner.speculative_config = SimpleNamespace(
+        method="dspark",
+        enable_adaptive_verification=False,
+        draft_model_config=SimpleNamespace(architectures=["Qwen3DSparkModel"]),
+    )
+    runner.parallel_config = SimpleNamespace(
+        pipeline_parallel_size=1, prefill_context_parallel_size=1, decode_context_parallel_size=1
+    )
+    runner.ascend_config = SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=False))
+    runner.speculator.attn_groups = [[SimpleNamespace(backend=flash)]]
+    runner.attn_groups = [[SimpleNamespace(backend=flash)]]
+    runner.initialize_spec_cpu_length_sync()
+    assert runner._can_skip_spec_cpu_length_sync()
+    runner.attn_groups[0].append(SimpleNamespace(backend=object))
+    runner.initialize_spec_cpu_length_sync()
+    assert not runner._can_skip_spec_cpu_length_sync()
 
 
 @pytest.mark.parametrize("method", ["mtp", "dspark", "dflash"])

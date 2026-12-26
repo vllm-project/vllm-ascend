@@ -28,21 +28,47 @@ _STEP3P5_ARCHITECTURES = frozenset(
     }
 )
 
-QWEN_FA3_TARGETS = frozenset(
+_QWEN_GQA_TARGETS = frozenset(
     {
+        "Qwen2ForCausalLM",
+        "Qwen2MoeForCausalLM",
+        "Qwen2VLForConditionalGeneration",
+        "Qwen2_5_VLForConditionalGeneration",
+        "Qwen3ForCausalLM",
+        "Qwen3MoeForCausalLM",
+        "Qwen3VLForConditionalGeneration",
+        "Qwen3VLMoeForConditionalGeneration",
+        "Qwen3OmniMoeThinkerForConditionalGeneration",
         "Qwen3NextForCausalLM",
         "Qwen3_5ForCausalLM",
         "Qwen3_5MoeForCausalLM",
         "Qwen3_5ForConditionalGeneration",
         "Qwen3_5MoeForConditionalGeneration",
-        "Qwen4ExpForCausalLM",
-        "Qwen4ExpForConditionalGeneration",
     }
 )
-_QWEN_FA3_ROUTES = {
-    "dflash": ("dflash_head", "DFlash2DraftModel", QWEN_FA3_TARGETS),
-    "dspark": ("dspark_head", "Qwen3DSparkModel", frozenset({"Qwen3_5ForConditionalGeneration"})),
+_QWEN_GQA_ROUTES = {
+    "dflash": ("dflash_head", {"DFlashDraftModel", "DFlash2DraftModel"}),
+    "dspark": ("dspark_head", {"Qwen3DSparkModel", "Qwen3OmniDSparkModel"}),
 }
+
+
+def is_qwen_gqa_spec(config: VllmConfig, model_tag: str | None) -> bool:
+    """Match GQA target and draft layers while the loader retains the target config."""
+    spec = config.speculative_config
+    if spec is None or spec.draft_model_config is None:
+        return False
+    route = _QWEN_GQA_ROUTES.get(spec.method)
+    if route is None:
+        return False
+    draft_tag, drafts = route
+    if model_tag not in ("backbone", draft_tag) or drafts.isdisjoint(spec.draft_model_config.architectures or ()):
+        return False
+    if _QWEN_GQA_TARGETS.isdisjoint(config.model_config.hf_config.architectures or ()):
+        return False
+    text = getattr(config.model_config, "hf_text_config", None)
+    heads = getattr(text, "num_attention_heads", None)
+    kv_heads = getattr(text, "num_key_value_heads", None)
+    return isinstance(heads, int) and isinstance(kv_heads, int) and 0 < kv_heads < heads and heads % kv_heads == 0
 
 
 def _is_supported_flash_attn_draft(spec: SpeculativeConfig, model_tag: str | None) -> bool:
@@ -94,8 +120,22 @@ def _validate_flash_attn_backend(backend_key, selector) -> bool:
         "DSparkMiniMaxDraftModel",
     }.intersection(spec.draft_model_config.architectures or ()):
         return _validate_minimax_dspark_flash_attn(config, selector)
-    if (
-        "Qwen3ForCausalLM" not in (config.model_config.hf_config.architectures or ())
+    architectures = config.model_config.hf_config.architectures or ()
+    if is_qwen_gqa_spec(config, model_tag):
+        from vllm.v1.attention.backend import AttentionType
+
+        if (
+            selector.attn_type != AttentionType.DECODER
+            or selector.use_pcp
+            or getattr(selector, "use_adaptive_verification", False)
+            or config.parallel_config.prefill_context_parallel_size != 1
+            or not _validate_flash_attn_global_constraints(config, allow_local_draft=False)
+            or config.cache_config.cache_dtype not in ("auto", "float16", "bfloat16")
+            or getattr(spec, "enable_adaptive_verification", False)
+        ):
+            return False
+    elif (
+        "Qwen3ForCausalLM" not in architectures
         and not _is_step3p5_architecture(config)
         and not _is_supported_flash_attn_draft(spec, model_tag)
     ):
@@ -184,7 +224,7 @@ def _validate_fa3_common_constraints(config, selector) -> bool:
     )
 
 
-def _validate_fa3_global_constraints(config, *, allow_local_draft: bool) -> bool:
+def _validate_flash_attn_global_constraints(config, *, allow_local_draft: bool) -> bool:
     """Validate target-global constraints unless a local draft explicitly owns FA3."""
     if allow_local_draft:
         return True
@@ -238,7 +278,7 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
     return (
         config.cache_config.cache_dtype in ("auto", "float16", "bfloat16")
         and _validate_fa3_common_constraints(config, selector)
-        and _validate_fa3_global_constraints(config, allow_local_draft=local_glm_dflash)
+        and _validate_flash_attn_global_constraints(config, allow_local_draft=local_glm_dflash)
     )
 
 
@@ -276,16 +316,16 @@ def _uses_qwen_fa3(config: VllmConfig, model_tag: str | None) -> bool:
     if FlashAttentionNpu3Model.QWEN3 in models and "Qwen3ForCausalLM" in architectures:
         return True
 
-    spec = config.speculative_config
-    route = _QWEN_FA3_ROUTES.get(spec.method)
-    if FlashAttentionNpu3Model.QWEN not in models or route is None:
+    if FlashAttentionNpu3Model.QWEN not in models:
         return False
-    draft_tag, draft_arch, targets = route
-    return (
-        model_tag in ("backbone", draft_tag)
-        and not targets.isdisjoint(architectures)
-        and draft_arch in (spec.draft_model_config.architectures or ())
-    )
+    if {"Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration"}.intersection(architectures):
+        spec = config.speculative_config
+        return (
+            spec.method == "dflash"
+            and model_tag in ("backbone", "dflash_head")
+            and "DFlash2DraftModel" in (spec.draft_model_config.architectures or ())
+        )
+    return is_qwen_gqa_spec(config, model_tag)
 
 
 def _validate_fa3_backend(key, _attn_selector_config):

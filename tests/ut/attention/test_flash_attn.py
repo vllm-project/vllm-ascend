@@ -351,6 +351,9 @@ FIA = "vllm_ascend.attention.attention_v1.AscendAttentionBackend"
 @pytest.mark.parametrize(
     "method,target,draft,tag,expected",
     [
+        ("dflash", "Qwen3_5MoeForConditionalGeneration", "DFlashDraftModel", "backbone", FA3),
+        ("dflash", "Qwen3NextForCausalLM", "DFlashDraftModel", "dflash_head", FA3),
+        ("dspark", "Qwen3_5MoeForCausalLM", "Qwen3OmniDSparkModel", "dspark_head", FA3),
         ("dflash", "Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "backbone", FA3),
         ("dflash", "Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "dflash_head", FA3),
         ("dflash", "Qwen4ExpForCausalLM", "DFlash2DraftModel", "dflash_head", FA3),
@@ -359,12 +362,13 @@ FIA = "vllm_ascend.attention.attention_v1.AscendAttentionBackend"
         ("dspark", "Qwen3_5ForConditionalGeneration", "Qwen3DSparkModel", "backbone", FA3),
         ("dspark", "Qwen3_5ForConditionalGeneration", "Qwen3DSparkModel", "dspark_head", FA3),
         ("dspark", "Qwen3_5ForConditionalGeneration", "Qwen3DSparkModel", "dflash_head", FIA),
+        ("dspark", "LlamaForCausalLM", "Qwen3DSparkModel", "backbone", FIA),
         ("dspark", "Qwen4ExpForCausalLM", "Qwen3DSparkModel", "backbone", FIA),
         ("dspark", "Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "backbone", FIA),
         ("dflash", "Qwen3_5ForConditionalGeneration", "Qwen3DSparkModel", "backbone", FIA),
     ],
 )
-def test_qwen_fa3_routing(monkeypatch, dflash2_config, method, target, draft, tag, expected):
+def test_qwen_spec_attention_routing(monkeypatch, dflash2_config, method, target, draft, tag, expected):
     from vllm_ascend.attention import backend_selector
     from vllm_ascend.device.hardware import AscendDeviceType
     from vllm_ascend.device.hardware_profile import get_hardware_profile
@@ -372,7 +376,9 @@ def test_qwen_fa3_routing(monkeypatch, dflash2_config, method, target, draft, ta
     config = dflash2_config
     config.speculative_config.method = method
     config.model_config.hf_config.architectures = [target]
-    config.model_config.hf_text_config = SimpleNamespace(model_type="qwen3_5_text")
+    config.model_config.hf_text_config = SimpleNamespace(
+        model_type="qwen3_5_text", num_attention_heads=24, num_key_value_heads=4
+    )
     config.speculative_config.target_model_config = config.model_config
     config.speculative_config.draft_model_config.architectures = [draft]
     monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: config)
@@ -384,6 +390,11 @@ def test_qwen_fa3_routing(monkeypatch, dflash2_config, method, target, draft, ta
     monkeypatch.setattr(backend_selector, "util", SimpleNamespace(find_spec=lambda _: object()))
     selector = AttentionSelectorConfig(head_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto", block_size=128)
     assert _select_attn_backend_cls(selector) == expected
+    monkeypatch.setattr(
+        backend_selector, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
+    )
+    cann = "vllm_ascend.attention.fa_v1.AscendFlashAttentionBackend"
+    assert _select_attn_backend_cls(selector) == (cann if expected == FA3 and not target.startswith("Qwen4") else FIA)
 
 
 @pytest.mark.parametrize(

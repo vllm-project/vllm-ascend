@@ -142,7 +142,7 @@ def selection(monkeypatch, profiles):
         "_MINIMAX_M3_ARCHITECTURES": frozenset(
             {"MiniMaxM3SparseForCausalLM", "MiniMaxM3SparseForConditionalGeneration"}
         ),
-        "_QWEN_FA3_ROUTES": {},
+        "_QWEN_GQA_ROUTES": {},
         "_validate_fa3_backend": lambda *args: False,
         "_validate_flash_attn_backend": lambda *args: False,
     }
@@ -152,10 +152,11 @@ def selection(monkeypatch, profiles):
         {
             "_validate_flash_attn_npu_3",
             "_validate_fa3_common_constraints",
-            "_validate_fa3_global_constraints",
+            "_validate_flash_attn_global_constraints",
             "_uses_minimax_fa3",
             "_uses_step5_fa3",
             "_uses_qwen_fa3",
+            "is_qwen_gqa_spec",
             "_is_supported_flash_attn_draft",
             "_select_attn_backend_cls",
         },

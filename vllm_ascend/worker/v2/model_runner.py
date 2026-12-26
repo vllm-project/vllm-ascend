@@ -74,8 +74,10 @@ from vllm_ascend.ascend_forward_context import (
     set_mc2_tokens_capacity,
 )
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+from vllm_ascend.attention.backend_selector import is_qwen_gqa_spec
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
+from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.attention.mxfp_v_scale import MXFPScalePages
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
@@ -1513,6 +1515,27 @@ class NPUModelRunner(GPUModelRunner):
             for backend in draft_backends
         )
 
+        # CANN FlashAttn also consumes device lengths. Do not skip for mixed dense backends.
+        self._skip_cann_cpu_length_sync = False
+        if (
+            draft_backends
+            and all(backend is AscendFlashAttentionBackend for backend in draft_backends)
+            and is_qwen_gqa_spec(self.vllm_config, "backbone")
+        ):
+            targets = {group.backend for groups in self.attn_groups for group in groups}
+            self._skip_cann_cpu_length_sync = (
+                AscendFlashAttentionBackend in targets
+                and all(
+                    backend is AscendFlashAttentionBackend or issubclass(backend, AscendGDNAttentionBackend)
+                    for backend in targets
+                )
+                and self.parallel_config.pipeline_parallel_size == 1
+                and self.parallel_config.prefill_context_parallel_size == 1
+                and self.parallel_config.decode_context_parallel_size == 1
+                and not self.ascend_config.sparse_kv_offload_config.enabled
+                and not self.speculative_config.enable_adaptive_verification
+            )
+
     def _can_skip_spec_cpu_length_sync(self) -> bool:
         """Allow device lengths for supported speculative-decoding paths."""
         if self.sync_spec_pp_cpu_counts:
@@ -1569,7 +1592,7 @@ class NPUModelRunner(GPUModelRunner):
                 for backend in backends
             )
 
-        if getattr(self, "_skip_fa3_cpu_length_sync", False):
+        if getattr(self, "_skip_fa3_cpu_length_sync", False) or getattr(self, "_skip_cann_cpu_length_sync", False):
             return True
 
         if spec is None or self.speculator is None or spec.method != "dspark" or spec.draft_model_config is None:

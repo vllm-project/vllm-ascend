@@ -1,4 +1,4 @@
 pr: 27744
 entries:
   - category: bugfix
-    text: Qwen3.5-based models such as Qwen3.8-27B now use native FA3 for both target and DSpark draft attention when supported. This avoids a startup failure with MooncakeConnectorV2 in disaggregated prefill and decode deployments.
+    text: Eligible Qwen GQA models with DSpark, DFlash or DFlash2 use FA3 on A2/A3 and CANN FlashAttn on A5 for target and draft attention. This avoids a MooncakeConnectorV2 startup failure with Qwen3.8-27B and DSpark.
