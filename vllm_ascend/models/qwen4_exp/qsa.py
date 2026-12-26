@@ -3069,10 +3069,8 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 projected_index_key=projected_index_key,
                 indexer_pcp_payload=indexer_pcp_payload,
             )[0]
-        union_blocks = None
-        if union_only and selected.shape == (out_rows, self.indexer.token_topk // GBSA_COMPRESS_RATIO):
-            union_blocks = selected
-        elif selected.shape != (out_rows, self.indexer.output_width):
+        expected_width = self.indexer.token_topk // GBSA_COMPRESS_RATIO if union_only else self.indexer.output_width
+        if selected.shape != (out_rows, expected_width):
             raise RuntimeError("QSA indexer returned an invalid selection shape")
         if rotated is not None:
             main_stream.wait_stream(aux_stream)
@@ -3112,7 +3110,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 seq_lens=side_metadata.seq_lens,
                 current_kv=(write_key, write_value),
                 dcp_topk=dcp_topk,
-                union_blocks=union_blocks,
+                union_blocks=selected if union_only else None,
             )
         restore_oscar_output_(self, output)
         if select_rows is not None:
