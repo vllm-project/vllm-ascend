@@ -1,8 +1,0 @@
-pr: 28461
-entries:
-  - category: performance
-    text: >-
-      Qwen4Exp dedicated prefill workers can read MXFP4 C4 and eligible MXFP8 or INT8 C8
-      cache pages directly with Union GBSA. This can reduce prefill latency for long
-      cached prefixes. Install a CANN operator package that supports the corresponding
-      Union GBSA quantization mode.
