@@ -559,8 +559,16 @@ def test_graph_fusion_pass_registration(monkeypatch, method, enabled):
     )
     configure = next(n for n in cls.body if getattr(n, "name", None) == "configure")
     flags = NS(fuse_norm_quant=False, fuse_qknorm_rope=enabled, fuse_muls_add=False)
+    # configure() imports both get_ascend_config and is_mega_moe_supported
+    # from this stubbed module; keep the fused MC2 gate inactive so the
+    # registration under test is unaffected by the MegaMoe check (#25581).
     monkeypatch.setitem(
-        sys.modules, "vllm_ascend.ascend_config", NS(get_ascend_config=lambda: NS(ascend_compilation_config=flags))
+        sys.modules,
+        "vllm_ascend.ascend_config",
+        NS(
+            get_ascend_config=lambda: NS(ascend_compilation_config=flags, enable_fused_mc2=0),
+            is_mega_moe_supported=lambda: False,
+        ),
     )
     fusion = Mock(return_value=object())
     monkeypatch.setitem(
