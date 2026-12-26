@@ -107,7 +107,6 @@ def test_schedule_refreshes_counts(monkeypatch, heads):
     ],
 )
 def test_native_eager_decode_and_prefill_tail(monkeypatch, dtype, page, phases, native):
-    monkeypatch.setattr(qsa_sparse, "get_ascend_config", lambda: SimpleNamespace(enable_native_sparse_attention=True))
     n = 3
     positions = torch.tensor([4096, 2047, 2048])
     raw = SimpleNamespace(
@@ -163,7 +162,6 @@ def test_native_eager_decode_and_prefill_tail(monkeypatch, dtype, page, phases, 
 
 @pytest.mark.parametrize("budget,ratio", [(2048, 4), (1024, 4), (4096, 4), (2048, 2)])
 def test_short_native_eager_decode_uses_li_but_prefill_stays_dense(monkeypatch, budget, ratio):
-    monkeypatch.setattr(qsa_sparse, "get_ascend_config", lambda: SimpleNamespace(enable_native_sparse_attention=True))
     positions = torch.tensor([127, 127])
     raw = SimpleNamespace(
         num_actual_tokens=2, num_decodes=1, logical_positions=positions, query_start_loc=torch.tensor([0, 1, 2])
@@ -535,11 +533,31 @@ def test_native_prefill_suffix_contract(monkeypatch, union, heads):
         convert.assert_not_called()
 
 
-def test_prefill_tiles_use_local_suffix_length(monkeypatch):
+def test_optional_bindings_use_registered_ops_or_fall_back(monkeypatch):
+    from vllm_ascend._310p.models.qwen4_exp import native_ops
+
+    ops = SimpleNamespace(text_gated_residual=Mock())
+    monkeypatch.setattr(torch.ops, "cann_ops_transformer", ops)
+    monkeypatch.delitem(sys.modules, "cann_ops_transformer_qwen4_transformer", raising=False)
+    load = Mock(return_value=None)
+    monkeypatch.setattr(native_ops, "_optional_binding", load)
+    probe = native_ops.transformer_ops.__wrapped__
+    assert probe(hc=True)
+    load.assert_not_called()
+    assert not probe()
+    ops.lightning_indexer = ops.generic_block_sparse_attention = Mock()
+    ops.lightning_indexer_metadata = Mock()
+    assert not probe()
+    ops.generic_block_sparse_attention_metadata = Mock()
+    assert probe()
+
+
+@pytest.mark.parametrize("union", [True, False])
+def test_prefill_tiles_use_local_suffix_length(monkeypatch, union):
     from vllm_ascend._310p.models.qwen4_exp import qsa_native
 
-    cfg = SimpleNamespace(enable_native_sparse_attention=True, native_sparse_prefill="union")
-    monkeypatch.setattr(qsa_sparse, "get_ascend_config", lambda: cfg)
+    monkeypatch.setattr(qsa_sparse, "transformer_ops", lambda: True)
+    monkeypatch.setattr(qsa_sparse, "union_op", lambda: torch.cat if union else None)
     x = torch.zeros(1026, 1, 256, dtype=torch.float16)
     cache = x.new_zeros(26, 128, 1, 256)
     iq = x.new_empty(1026, 4, 128)
@@ -566,7 +584,7 @@ def test_prefill_tiles_use_local_suffix_length(monkeypatch):
     assert select.call_args_list[0].args[1] is select.call_args_list[1].args[1]
     assert select.call_args_list[0].args[1].shape == (6, 128, 1, 128)
     assert [(len(call.args[0]), call.args[-1]) for call in select.call_args_list] == [(1024, 3072), (1, 3073)]
-    assert [call.kwargs.get("union", False) for call in attention.call_args_list] == [True, False]
+    assert [call.kwargs.get("union", False) for call in attention.call_args_list] == [union, False]
     assert not out[0].any() and out[1:].eq(1).all()
 
 
@@ -628,16 +646,21 @@ def test_mrope_requires_cached_axes():
 def test_native_packages_support_standard_and_experimental(monkeypatch):
     from vllm_ascend._310p.models.qwen4_exp import native_ops
 
-    def load(name):
-        if name == "cann_ops_nn_qwen4_nn":
-            raise ModuleNotFoundError(name=name)
-        return SimpleNamespace(union_sparse_gen=torch.cat)
-
-    monkeypatch.setattr(native_ops, "import_module", load)
-    assert native_ops.union_op.__wrapped__() is torch.cat
-    monkeypatch.setattr(native_ops, "import_module", Mock(side_effect=ModuleNotFoundError(name="missing_dependency")))
-    with pytest.raises(ModuleNotFoundError):
-        native_ops.union_op.__wrapped__()
+    standard = SimpleNamespace(union_sparse_gen=torch.cat)
+    load = native_ops._optional_binding.__wrapped__
+    monkeypatch.setitem(sys.modules, "cann_ops_nn", standard)
+    assert load("nn") is standard
+    monkeypatch.delitem(sys.modules, "cann_ops_nn")
+    monkeypatch.delenv("ASCEND_CUSTOM_OPP_PATH", raising=False)
+    install = Mock(return_value=standard)
+    monkeypatch.setattr(native_ops, "import_module", install)
+    assert load("nn") is None
+    install.assert_not_called()
+    monkeypatch.setenv("ASCEND_CUSTOM_OPP_PATH", "/test/vendors/qwen4_nn_nn/")
+    assert load("nn") is standard
+    install.assert_called_once_with("cann_ops_nn_qwen4_nn")
+    install.side_effect = ModuleNotFoundError(name="missing_dependency")
+    assert load("nn") is None
 
 
 def test_torch_batch_keeps_gqa_masks_per_request():
@@ -726,9 +749,7 @@ def test_native_decode_budget(monkeypatch, budget, ratio, expected):
 
     from vllm_ascend._310p.models.qwen4_exp.qsa import use_native_qsa_decode
 
-    monkeypatch.setattr(
-        "vllm_ascend.ascend_config.get_ascend_config", lambda: SimpleNamespace(enable_native_sparse_attention=True)
-    )
+    monkeypatch.setattr("vllm_ascend._310p.models.qwen4_exp.qsa.transformer_ops", lambda: True)
     cfg = SimpleNamespace(
         model_config=SimpleNamespace(
             dtype=torch.float16,
@@ -740,6 +761,9 @@ def test_native_decode_budget(monkeypatch, budget, ratio, expected):
         compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY),
     )
     assert use_native_qsa_decode(cfg) is expected
+    cfg.speculative_config = SimpleNamespace(method="mtp")
+    assert not use_native_qsa_decode(cfg)
+    cfg.speculative_config = None
     cfg.model_config.hf_text_config.indexer_n_heads = 8
     assert not use_native_qsa_decode(cfg)
 

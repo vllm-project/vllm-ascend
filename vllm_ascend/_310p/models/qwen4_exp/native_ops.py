@@ -1,21 +1,32 @@
 # SPDX-License-Identifier: Apache-2.0
 """Resolve optional 310P Qwen4 bindings only when the selected path uses them."""
 
+import os
+import sys
 from functools import lru_cache
 from importlib import import_module
 
 import torch
+from vllm.logger import logger
 
 
-def _bindings(standard, experimental):
-    # A system package may coexist with an explicitly installed Qwen4 OPP.
-    # Importing both can register conflicting schemas or compile unrelated kernels.
-    for name in (experimental, standard):
-        try:
-            yield import_module(name)
-        except ModuleNotFoundError as exc:
-            if exc.name != name:
-                raise
+@lru_cache
+def _optional_binding(kind):
+    standard = f"cann_ops_{kind}"
+    vendor = f"qwen4_{kind}_{kind}"
+    # Importing the entire system package can JIT unrelated kernels on 310P.
+    # Use registered standard bindings or the explicitly activated Qwen4 OPP.
+    if standard in sys.modules:
+        return sys.modules[standard]
+    if vendor not in {
+        os.path.basename(root.rstrip("/")) for root in os.getenv("ASCEND_CUSTOM_OPP_PATH", "").split(os.pathsep)
+    }:
+        return None
+    try:
+        return import_module(f"{standard}_qwen4_{kind}")
+    except (ImportError, OSError, RuntimeError) as exc:
+        logger.warning_once("310P Qwen4 %s unavailable, using fallback: %s", standard, exc)
+        return None
 
 
 @lru_cache
@@ -30,29 +41,15 @@ def transformer_ops(*, hc=False):
             "generic_block_sparse_attention_metadata",
         )
     )
-    if all(hasattr(torch.ops.cann_ops_transformer, name) for name in names):
-        return
-    for package in _bindings("cann_ops_transformer", "cann_ops_transformer_qwen4_transformer"):
-        if (
-            hc
-            and getattr(package, "__name__", None) == "cann_ops_transformer"
-            and not hasattr(torch.ops.cann_ops_transformer, names[0])
-        ):
-            try:
-                import_module("cann_ops_transformer.ops.mhc.text_gated_residual.text_gated_residual")
-            except ModuleNotFoundError as exc:
-                if not exc.name.startswith("cann_ops_transformer."):
-                    raise
-        if all(hasattr(torch.ops.cann_ops_transformer, name) for name in names):
-            # Resolve the namespace at use time, including after operator reloads.
-            return
-    raise ImportError(f"310P Qwen4 requires transformer bindings for {names}")
+    ops = torch.ops.cann_ops_transformer
+    if all(hasattr(ops, name) for name in names) and "cann_ops_transformer_qwen4_transformer" not in sys.modules:
+        return True
+    package = _optional_binding("transformer")
+    return package is not None and all(hasattr(ops, name) for name in names)
 
 
 @lru_cache
 def union_op():
-    for package in _bindings("cann_ops_nn", "cann_ops_nn_qwen4_nn"):
-        op = getattr(package, "union_sparse_gen", None)
-        if callable(op):
-            return op
-    raise ImportError("310P Qwen4 union prefill requires cann_ops_nn.union_sparse_gen")
+    package = _optional_binding("nn")
+    op = getattr(package, "union_sparse_gen", None)
+    return op if callable(op) else None

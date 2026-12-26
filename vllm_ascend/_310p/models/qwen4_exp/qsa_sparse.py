@@ -6,8 +6,6 @@ import math
 
 import torch
 
-from vllm_ascend.ascend_config import get_ascend_config
-
 from .native_decode_schedule import (
     GBSA_PAGE,
     GROUP_SIZE,
@@ -18,6 +16,7 @@ from .native_decode_schedule import (
     MAX_NATIVE_CONTEXT,
     TOPK,
 )
+from .native_ops import transformer_ops, union_op
 from .qsa_cache import (
     _live_slots,
     _page_major_index_cache,
@@ -240,17 +239,14 @@ def _supports_native_layout(query, cache, index_query):
 
 
 def _prefill_mode(query, cache, index_query, indexer, budget, logical, start, stop):
-    cfg = get_ascend_config()
-    mode = getattr(cfg, "native_sparse_prefill", "off")
     if (
-        mode in ("standard", "union")
-        and cfg.enable_native_sparse_attention
-        and supports_native_selection(budget, indexer.compress_ratio)
+        supports_native_selection(budget, indexer.compress_ratio)
         and _supports_native_layout(query, cache, index_query)
         and logical[stop - 1] < MAX_NATIVE_CONTEXT
+        and transformer_ops()
         and logical[start:stop] == list(range(logical[start], logical[start] + stop - start))
     ):
-        return mode
+        return "union" if stop - start > 1 and union_op() is not None else "standard"
     return None
 
 
@@ -294,7 +290,6 @@ def eager_paged_qsa(indexer, hidden, positions, query, key, value, cache, output
                 and _supports_native_layout(query, cache, index_query)
                 and supports_native_selection(budget, indexer.compress_ratio)
                 and GROUP_SIZE - 1 <= logical[first] < MAX_NATIVE_CONTEXT
-                and get_ascend_config().enable_native_sparse_attention
             ):
                 mode = "standard"
                 last_dense = first

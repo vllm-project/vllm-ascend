@@ -18,7 +18,6 @@ from vllm.logger import logger
 from vllm.model_executor.utils import refill_derived
 from vllm.models.qwen4_exp.amd.hyperconnection import GatedResidual
 
-from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.compilation.updatable_graph import _ACTIVE_GRAPH
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -111,10 +110,10 @@ class AscendTextGatedResidual(GatedResidual):
             config = replace(config, params_dtype=torch.float16)
         super().__init__(config, *args, **kwargs)
         self._textgr_enabled = bool(getattr(self.config, "hc_per_branch_norm", True))
-        if use_qwen4_compatibility_backend():
-            cfg = get_ascend_config()
-            override = getattr(cfg, "enable_native_gated_residual", None)
-            self._textgr_enabled &= cfg.enable_native_sparse_attention if override is None else override
+        if self._textgr_enabled and use_qwen4_compatibility_backend():
+            from vllm_ascend._310p.models.qwen4_exp.native_ops import transformer_ops
+
+            self._textgr_enabled = transformer_ops(hc=True)
         # Derived FP32 norm affine kept as a plain attribute so level-2 sleep
         # skips redundant buffer backups while refill_derived preserves its
         # ACLGraph address across weight reloads.
@@ -141,11 +140,7 @@ class AscendTextGatedResidual(GatedResidual):
         # Keep the upstream implementation available when the optional CANN
         # extension is absent.  The operator is registered by the import below.
         try:
-            if use_qwen4_compatibility_backend():
-                from vllm_ascend._310p.models.qwen4_exp.native_ops import transformer_ops
-
-                transformer_ops(hc=True)
-            else:
+            if not use_qwen4_compatibility_backend():
                 from cann_ops_transformer.ops.mhc.text_gated_residual.text_gated_residual import (
                     text_gated_residual_op_builder,  # noqa: F401
                 )

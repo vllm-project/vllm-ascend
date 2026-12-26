@@ -850,9 +850,6 @@ class AscendConfig:
         )
     )
     enable_prefill_mc2: bool = False
-    enable_native_sparse_attention: bool = False
-    native_sparse_prefill: Literal["off", "standard", "union"] = "off"
-    enable_native_gated_residual: bool | None = None
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
     kv_pool_range_debug: bool = False

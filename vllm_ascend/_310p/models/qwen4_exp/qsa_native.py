@@ -17,7 +17,7 @@ from .native_decode_schedule import (
     TOPK,
     split_page_table,
 )
-from .native_ops import transformer_ops, union_op
+from .native_ops import union_op
 from .qsa_cache import (
     _page_major_index_cache,
     _supports_direct_group_pages,
@@ -69,7 +69,6 @@ def select_groups(query, cache, table, visible, final_length):
         mask_mode=3,
         cmp_ratio=GROUP_SIZE,
     )
-    transformer_ops()
     ops = torch.ops.cann_ops_transformer
     cache, table = prepare_index_pages(cache, table, final_length)
     metadata = ops.lightning_indexer_metadata(
@@ -162,7 +161,6 @@ def native_attention(
         residual_block_mode=0 if union else 1,
         is_consistent_topk=False,
     )
-    transformer_ops()
     ops = torch.ops.cann_ops_transformer
     shape = [UNION_SIZE if union else 1, GROUP_SIZE]
     metadata = ops.generic_block_sparse_attention_metadata(

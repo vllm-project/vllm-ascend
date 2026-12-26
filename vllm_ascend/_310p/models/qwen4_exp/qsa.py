@@ -6,16 +6,14 @@
 import torch
 
 from .native_decode_schedule import MAX_NATIVE_CONTEXT
+from .native_ops import transformer_ops
 from .qsa_sparse import eager_paged_qsa, graph_paged_qsa, supports_native_selection
 
 
 def use_native_qsa(vllm_config):
-    from vllm_ascend.ascend_config import get_ascend_config
-
     cfg = getattr(vllm_config.model_config, "hf_text_config", None)
     return (
         cfg is not None
-        and get_ascend_config().enable_native_sparse_attention
         and vllm_config.model_config.dtype == torch.float16
         and vllm_config.speculative_config is None
         and getattr(cfg, "head_dim", 256) == 256
@@ -27,6 +25,7 @@ def use_native_qsa(vllm_config):
             vllm_config.model_config.hf_text_config.indexer_compress_ratio,
         )
         and vllm_config.model_config.max_model_len <= MAX_NATIVE_CONTEXT
+        and transformer_ops()
     )
 
 
