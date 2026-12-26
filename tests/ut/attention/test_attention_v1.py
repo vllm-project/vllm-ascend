@@ -782,9 +782,9 @@ class TestAscendAttentionBackendImpl(TestBase):
         with (
             patch("vllm_ascend.attention.attention_v1.DeviceOperator.reshape_and_cache") as reshape_and_cache,
             patch("vllm_ascend.attention.attention_v1.notify_kv_cache_written"),
+            self.assertRaisesRegex(ValueError, "cache writer ownership covers 3 tokens"),
         ):
-            with self.assertRaisesRegex(ValueError, "cache writer ownership covers 3 tokens"):
-                self.impl.reshape_and_cache(query, key, value, (key_cache, value_cache), metadata, output)
+            self.impl.reshape_and_cache(query, key, value, (key_cache, value_cache), metadata, output)
 
         reshape_and_cache.assert_not_called()
 
@@ -865,9 +865,9 @@ class TestAscendAttentionBackendImpl(TestBase):
         with (
             patch("torch_npu.npu_scatter_pa_kv_cache", create=True) as scatter,
             patch("vllm_ascend.attention.attention_v1.notify_kv_cache_written"),
+            self.assertRaisesRegex(ValueError, "cache writer ownership covers 3 tokens"),
         ):
-            with self.assertRaisesRegex(ValueError, "cache writer ownership covers 3 tokens"):
-                impl._reshape_and_cache(query, key, value, kv_cache, metadata, output)
+            impl._reshape_and_cache(query, key, value, kv_cache, metadata, output)
 
         scatter.assert_not_called()
 
