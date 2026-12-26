@@ -195,7 +195,7 @@ benchmarks:
     thinking: true
     temperature: 0
     top_p: 0.95
-    baseline: 67.0
+    baseline: 68.8
     threshold: 10
     num_prompts: 100
   acc_gsm8k_r02: *gsm8k_accuracy
