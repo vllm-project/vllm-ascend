@@ -1,0 +1,7 @@
+pr: 27290
+entries:
+  - category: bugfix
+    text: >-
+      The disaggregated prefill load-balancing proxy now accounts for in-progress
+      prefill compute when choosing a prefiller, so concurrent requests no longer
+      concentrate on the first prefiller while other prefiller instances remain idle.
