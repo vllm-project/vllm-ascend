@@ -1,0 +1,16 @@
+pr: 21913
+entries:
+  - category: bugfix
+    text: >-
+      Fixed an Ascend prefill crash for recurrent-attention models whose v-head count per
+      chunk exceeds 64 (for example 128 heads with a GDN head dimension of 32). The Triton
+      chunk-local cumsum kernel derived a block length smaller than the chunk size, which
+      collapsed the per-chunk reshape and raised an error on the first processed request;
+      the block length is now clamped to at least one chunk.
+  - category: bugfix
+    text: >-
+      Fixed wrong chunk-local cumsum values in the same kernel for sequences that do not end
+      on a chunk boundary: the reverse (suffix) scan folded undefined tail-lane padding into
+      the valid outputs of the last chunk. The padding is now explicit zeros, and a bf16 gate
+      with the default fp32 output keeps the fp32 accumulated value instead of rounding it
+      back to bf16.

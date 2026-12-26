@@ -113,3 +113,27 @@ def get_ub_size_bytes():
     global _UB_SIZE_BYTES
     assert _UB_SIZE_BYTES > 0, "Device properties not initialized. Please call init_device_properties_triton() first."
     return _UB_SIZE_BYTES
+
+
+# Element budget for a single ``chunk_local_cumsum`` tile. The kernel wrapper uses it to size
+# BLOCK_T, and the GDN metadata builder has to pre-build ``block_indices`` for the very same
+# tile length, so both sides share the value and the helper below.
+CUMSUM_TILE_ELEMENT_BUDGET = 2**18
+
+
+def chunk_local_cumsum_tile_size(num_heads: int, chunk_size: int) -> int:
+    """Tokens per program used by ``chunk_local_cumsum``.
+
+    The tile has to span at least one chunk: the scalar kernel reshapes each tile into
+    ``(N_CHUNKS, CHUNK_SIZE, H)`` with ``N_CHUNKS = BLOCK_T // CHUNK_SIZE``, so a smaller tile
+    makes ``N_CHUNKS`` zero and the reshape fails. For head counts whose raw heuristic value is
+    already at least ``chunk_size`` the historical tile is returned unchanged.
+
+    Anything that pre-builds this kernel's ``block_indices`` must use this exact value: the
+    indices are ``(seq_id, chunk_in_seq)`` pairs, so a producer working with a smaller tile
+    shifts every sequence's block offsets.
+    """
+    elements = max(CUMSUM_TILE_ELEMENT_BUDGET // (num_heads * chunk_size), 1)
+    # Same as triton.next_power_of_2 for positive input, without pulling triton into the caller.
+    power_of_two = 1 << (elements - 1).bit_length()
+    return max(power_of_two, chunk_size)

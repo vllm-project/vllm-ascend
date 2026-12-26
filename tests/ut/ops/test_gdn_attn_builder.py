@@ -1159,11 +1159,10 @@ def _assert_chunk_meta_matches_runtime(builder, chunk_meta, cu_seqlens: torch.Te
         )
     else:
         gdn_num_heads = builder.vllm_config.model_config.get_num_attention_heads(builder.vllm_config.parallel_config)
-    cumsum_chunks = max(
-        1,
-        ascend_gdn_attn_builder._GDN_CUMSUM_WORKING_SET // (gdn_num_heads * ascend_gdn_attn_builder._GDN_CHUNK_SIZE),
+    cumsum_chunk_size = ascend_gdn_attn_builder.chunk_local_cumsum_tile_size(
+        gdn_num_heads,
+        ascend_gdn_attn_builder._GDN_CHUNK_SIZE,
     )
-    cumsum_chunk_size = 1 if cumsum_chunks <= 1 else 1 << (cumsum_chunks - 1).bit_length()
 
     assert torch.equal(
         chunk_meta.chunk_indices_chunk64,
