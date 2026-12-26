@@ -1,0 +1,8 @@
+pr: 28519
+entries:
+  - category: performance
+    text: >-
+      Gemma 4 can use FA3 for 512-dimensional full attention on Atlas A2 and A3
+      when `flash_attn_npu_3` is installed. With a 16K-token prompt and a
+      1K-token response, Gemma 4 26B-A4B on four A3 devices (TP=4, batch size 1,
+      LBHNC) reduced time per output token from 13.45 ms to 11.93 ms.

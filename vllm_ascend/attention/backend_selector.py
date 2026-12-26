@@ -155,38 +155,36 @@ def _validate_minimax_dspark_flash_attn(config, selector) -> bool:
     )
 
 
-def _validate_fa3_common_constraints(config, selector) -> bool:
+def _validate_fa3_common_constraints(config, selector, *, allow_mm_prefix: bool = False) -> bool:
     """Validate the selected layer's attention properties and FA3 availability."""
     from vllm.v1.attention.backend import AttentionType
 
+    disallowed_flags = (
+        "has_sink",
+        "use_dcp",
+        *(("use_mm_prefix",) if not allow_mm_prefix else ()),
+        "use_per_head_quant_scales",
+        "use_batch_invariant",
+        "use_adaptive_verification",
+        "use_rswa",
+    )
     return (
         selector.attn_type == AttentionType.DECODER
         and selector.dtype in (torch.float16, torch.bfloat16)
         and selector.kv_cache_dtype in (None, "auto", "float16", "bfloat16")
-        and not any(
-            getattr(selector, flag, False)
-            for flag in (
-                "has_sink",
-                "use_dcp",
-                "use_mm_prefix",
-                "use_per_head_quant_scales",
-                "use_batch_invariant",
-                "use_adaptive_verification",
-                "use_rswa",
-            )
-        )
+        and not any(getattr(selector, flag, False) for flag in disallowed_flags)
         and not getattr(config.speculative_config, "enable_adaptive_verification", False)
         and util.find_spec("flash_attn_npu_3") is not None
     )
 
 
-def _validate_fa3_global_constraints(config, *, allow_local_draft: bool) -> bool:
+def _validate_fa3_global_constraints(config, *, allow_local_draft: bool, allow_pipeline_parallel: bool = False) -> bool:
     """Validate target-global constraints unless a local draft explicitly owns FA3."""
     if allow_local_draft:
         return True
     parallel = config.parallel_config
     return (
-        parallel.pipeline_parallel_size == 1
+        (allow_pipeline_parallel or parallel.pipeline_parallel_size == 1)
         and parallel.decode_context_parallel_size == 1
         and not getattr(config.quant_config, "enable_c8_quant", False)
     )
@@ -204,6 +202,19 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
     config = get_current_vllm_config_or_none()
     if config is None or config.model_config is None:
         return False
+    if _uses_gemma4_fa3(config, selector):
+        # Gemma 4 only uses bidirectional mm_prefix masks on SWA layers, not 512-dim full attention,
+        # even when older vLLM releases propagate is_mm_prefix_lm onto every Attention layer.
+        return (
+            config.cache_config.cache_dtype in ("auto", "float16", "bfloat16")
+            and getattr(getattr(config, "attention_config", None), "hisparse_config", None) is None
+            and _validate_fa3_common_constraints(config, selector, allow_mm_prefix=True)
+            and _validate_fa3_global_constraints(
+                config,
+                allow_local_draft=False,
+                allow_pipeline_parallel=config.speculative_config is None,
+            )
+        )
     spec = config.speculative_config
     if spec is None or spec.draft_model_config is None:
         return False
@@ -234,6 +245,25 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
         and _validate_fa3_common_constraints(config, selector)
         and _validate_fa3_global_constraints(config, allow_local_draft=local_glm_dflash)
     )
+
+
+def _uses_gemma4_fa3(config, selector) -> bool:
+    """Select FA3 for A2/A3 Gemma 4 512-dim global attention layers."""
+    if FlashAttentionNpu3Model.GEMMA4 not in get_current_hardware_profile().flash_attn_npu_3_models:
+        return False
+    # Matches device.utils.FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE without importing torch_npu.
+    if getattr(selector, "head_size", None) != 512:
+        return False
+    model_config = config.model_config
+    hf_config = getattr(model_config, "hf_config", None)
+    hf_text_config = getattr(model_config, "hf_text_config", None)
+    text_config = getattr(hf_config, "text_config", None)
+    model_types = (
+        getattr(hf_config, "model_type", None),
+        getattr(hf_text_config, "model_type", None),
+        getattr(text_config, "model_type", None),
+    )
+    return any(model_type in {"gemma4", "gemma4_text", "gemma4_mtp"} for model_type in model_types)
 
 
 def _uses_step5_fa3(config) -> bool:

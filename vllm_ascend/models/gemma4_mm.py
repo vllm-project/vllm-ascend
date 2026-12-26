@@ -104,7 +104,7 @@ class AscendGemma4ForConditionalGeneration(Gemma4ForConditionalGeneration):
                 quant_config,
                 prefix=maybe_prefix(prefix, "vision_tower"),
             )
-            linear_method = self.vision_tower.patch_embedder.input_proj.quant_method
+            linear_method = getattr(self.vision_tower.patch_embedder.input_proj, "quant_method", None)
             quant_method = getattr(linear_method, "quant_method", linear_method)
 
             if isinstance(

@@ -441,13 +441,19 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                 model_type = vllm_config.model_config.hf_text_config.model_type
                 if model_type in _PER_LAYER_MULTI_GROUP_MODEL_TYPES:
                     needs_per_layer_sum = True
-                elif model_type == "gemma4_text":
-                    from vllm_ascend.worker.v2.attn_utils import can_share_full_and_sliding_kv_cache
+                elif model_type in ("gemma4", "gemma4_mtp", "gemma4_text"):
+                    from vllm_ascend.worker.v2.attn_utils import (
+                        _can_use_gemma4_unified_kv_cache_for_groups,
+                        can_share_full_and_sliding_kv_cache,
+                    )
 
                     per_layer_specs = [
                         spec for group in device_groups for spec in get_group_layer_layouts(group).values()
                     ]
-                    needs_per_layer_sum = not can_share_full_and_sliding_kv_cache(vllm_config, per_layer_specs)
+                    needs_per_layer_sum = not (
+                        can_share_full_and_sliding_kv_cache(vllm_config, per_layer_specs)
+                        or _can_use_gemma4_unified_kv_cache_for_groups(vllm_config, device_groups)
+                    )
             if needs_per_layer_sum:
                 return sum(
                     spec.page_size_bytes for group in device_groups for spec in get_group_layer_layouts(group).values()
