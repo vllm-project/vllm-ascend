@@ -361,11 +361,10 @@ def test_mrv2_unified_pool_preserves_slot_layout(runtime, monkeypatch, block_siz
     monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: layers)
     allocations = []
     allocate = transfer_utils.allocate_transfer_buffer
+    allocate_local = worker_utils._allocate_kv_cache_buffer
 
     def record_allocation(size, alignment, device):
-        backing = (
-            allocate(size, alignment, device) if kv_transfer else worker_utils._allocate_kv_cache_buffer(size, device)
-        )
+        backing = allocate(size, alignment, device) if kv_transfer else allocate_local(size, device)
         allocations.append(backing)
         return backing
 

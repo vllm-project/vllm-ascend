@@ -13,7 +13,7 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.gpu import attn_utils as core_attn
 from vllm.v1.worker.utils import AttentionGroup
 
-from vllm_ascend.attention.kv_cache_interface import KVCacheViewMixin, bind_ascend_kv_caches
+from vllm_ascend.attention.kv_cache_interface import bind_ascend_kv_caches
 from vllm_ascend.distributed.kv_transfer.utils import utils as transfer_utils
 from vllm_ascend.worker.v2 import attn_metadata as metadata_ops
 
@@ -100,8 +100,9 @@ def allocate_cache(
         context = {}
         for group in config.kv_cache_groups:
             for name in group.layer_names:
-                layer = SimpleNamespace()
+                layer = SimpleNamespace(get_attn_backend=lambda: None)
                 layer.bind_kv_cache = AttentionLayerBase.bind_kv_cache.__get__(layer)
+                layer.kv_sharing_target_layer_name = shared_layers.get(name)
                 context[name] = layer
     groups = list(_selected_groups(attn_groups, kernel_block_sizes))
     # Supply the real backend hooks on the lightweight layer doubles.
@@ -117,7 +118,7 @@ def allocate_cache(
                 layer.get_state_shape = lambda spec=spec: spec.shapes
                 layer.get_state_dtype = lambda spec=spec: spec.dtypes
                 layer.bind_kv_cache = MambaBase.bind_kv_cache.__get__(layer)
-            elif isinstance(backend, type) and issubclass(backend, KVCacheViewMixin):
+            else:
                 layer.get_attn_backend = lambda backend=backend: backend
     if allocate is None and getattr(runtime, "kv_transfer_config", None) is not None:
         allocate = lambda size: transfer_utils.allocate_transfer_buffer(size, 2 * 1024 * 1024, device)
@@ -125,9 +126,17 @@ def allocate_cache(
         caches = core_attn.init_kv_cache(
             context, config, device, kernel_block_sizes, runtime, attn_groups=groups, allocate=allocate
         )
-    # Match NPUModelRunner._ascend_kv_cache_init: split once into both layers
-    # and the returned dict so tests catch any runner/connector mismatch.
-    return bind_ascend_kv_caches(caches, context, config, vllm_config=runtime)
+    # Keep the upstream allocation metadata alongside the views bound to layers.
+    bound = bind_ascend_kv_caches(caches, context, config, vllm_config=runtime)
+    caches.update(bound)
+    # MambaBase binds its states during Core initialization, before the
+    # Ascend pass that splits attention pages. Expose the same state views.
+    for group in groups:
+        if isinstance(group.kv_cache_spec, MambaSpec):
+            for name in group.layer_names:
+                if name in caches and name in context and isinstance(context[name].kv_cache, tuple):
+                    caches[name] = context[name].kv_cache
+    return caches
 
 
 def create_kv_cache_runtime_views(config, backing, groups, kernel_block_sizes, shared, layout=KVCacheLayout.LBNHC):
