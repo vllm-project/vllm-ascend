@@ -446,7 +446,7 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
     Save `~/dsv41-pd/launch_online_dp.py` on both nodes using the steps below.
     Each DP rank runs one vLLM API server.
 
-    ??? example "Set up the shared DP launcher and ports on both nodes"
+    ??? code "Set up the shared DP launcher and ports on both nodes"
 
         | Role | DP / TP / EP | API ports | DP RPC port | KV handshake ports |
         | ---- | ------------ | --------- | ----------- | ------------------ |
@@ -2155,7 +2155,7 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
     Prepare `~/dsv41-memcache` and the DP launcher on both nodes. For a new
     pool, also create `meta.conf` on the MetaService node.
 
-    ??? example "Prepare the working directories, transport and MetaService configuration"
+    ??? code "Prepare the working directories, transport and MetaService configuration"
 
         On both nodes, create a separate working directory for the pooled deployment:
 
