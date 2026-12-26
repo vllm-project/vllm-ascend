@@ -1743,6 +1743,13 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
     def _bind_entry_reads(self, requests: list[ReqMeta], saves_by_group: dict[int, SharedBlockData]) -> None:
         plane = cast(GvaDataPlane, self._data_plane)
         for group, sources in self._restore_sources_by_group.items():
+            # Report failures for the full read, including pages saved in this step.
+            block_size = self.grouped_block_size[group]
+            block_ranges = [
+                LayerBlockRange(request, 0, (request.target_token_len + block_size - 1) // block_size)
+                for request in requests
+                if request.target_token_len
+            ]
             temporary_save_data = None
             step_save_data = saves_by_group.get(group)
             # A peer's fresh public write cannot be leased until publication,
@@ -1778,10 +1785,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 transfers = []
                 if leased.block_ids_arr.size:
                     data = replace(leased, entry_span=offsets)
-                    transfers.append(LayerTransferTask(source_layer, [], data, group, layer_idx))
+                    transfers.append(LayerTransferTask(source_layer, block_ranges, data, group, layer_idx))
                 if written.block_ids_arr.size:
                     data = replace(written, entry_span=offsets, write_lease_deadline=self._write_lease_deadline)
-                    transfers.append(LayerTransferTask(source_layer, [], data, group, layer_idx))
+                    transfers.append(LayerTransferTask(source_layer, block_ranges, data, group, layer_idx))
                 for consumer in readers:
                     self.layer_load_tasks[consumer].extend(transfers)
 

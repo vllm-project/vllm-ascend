@@ -147,6 +147,7 @@ def test_bind_reuses_prefix_and_local_save_addresses(replica):
     own_load, history_load, current_load = w.layer_load_tasks[54]
     assert own_load is window
     assert history_load.layer_id == current_load.layer_id == 26
+    assert history_load.block_ranges == current_load.block_ranges == [LayerBlockRange(req, 0, 3)]
     committed, written = history_load.shared_block_data, current_load.shared_block_data
     assert committed.block_ids_arr.tolist() == [2] and committed.block_gvas_arr.tolist() == [1000]
     assert committed.write_lease_deadline is None

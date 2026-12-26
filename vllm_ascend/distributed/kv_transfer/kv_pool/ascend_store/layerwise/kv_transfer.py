@@ -1091,7 +1091,13 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         try:
             if not self._copy_gva_layers(data):
                 self.load_disabled.set()
-                self._mark_failed_requests([br.request for task in data.transfer_tasks for br in task.block_ranges])
+                failed_requests = {
+                    br.request.req_id: br.request for task in data.transfer_tasks for br in task.block_ranges
+                }
+                self._mark_failed_requests(list(failed_requests.values()))
+                # A shared slot may still hold another layer's KV after a failed restore.
+                if any(task.layer_id != data.layer_id for task in data.transfer_tasks):
+                    raise RuntimeError(f"Cross-layer KV restore failed for layer {data.layer_id}")
         except Exception as exc:
             self._fatal_error = exc
             raise
