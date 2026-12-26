@@ -1,0 +1,6 @@
+pr: 28658
+entries:
+  - category: feature
+    text: >-
+      HY4.1 Flash Decode now accepts up to seven DFly proposals with compatible
+      Fuse012 checkpoints. Set num_speculative_tokens to 7 to opt in.

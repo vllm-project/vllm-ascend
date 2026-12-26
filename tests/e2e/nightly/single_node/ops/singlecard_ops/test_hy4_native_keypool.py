@@ -61,7 +61,7 @@ def test_full_decode_pool_matches_eight_request_tiles(batch, queries, history):
 
 
 @pytest.mark.parametrize("block", [64, 512])
-@pytest.mark.parametrize("queries,history", [(1, 4099), (6, 4097)])
+@pytest.mark.parametrize("queries,history", [(1, 4099), (6, 4097), (8, 4097)])
 @torch.inference_mode()
 def test_pki_replay_refreshes_reassigned_fp8_history(block, queries, history):
     """Replay admission refresh, tail writes and PKI together after physical page reuse."""

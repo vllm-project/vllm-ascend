@@ -228,20 +228,27 @@ def test_draft_loading_preserves_target_projection_policy(monkeypatch, fusion, h
 
 @pytest.mark.parametrize(
     "slots,proposals,expected",
-    [(7, None, 5), (7, 1, 1), (7, 2, 2), (7, 3, 3), (7, 4, 4), (7, 5, 5), (3, None, 3), (3, 3, 3)],
+    [(7, None, 5), (7, 1, 1), (7, 2, 2), (7, 3, 3), (7, 4, 4), (7, 5, 5), (7, 6, 6), (7, 7, 7), (3, None, 3), (3, 3, 3)],
 )
-def test_fuse012_limits_verification_to_six_queries(slots, proposals, expected):
+def test_fuse012_supports_up_to_seven_proposals(slots, proposals, expected):
     target = SimpleNamespace(dfly_mtp_fusion="fuse012", dfly_block_size=7, dfly_logit_correction_num_slots=slots)
     spec = SimpleNamespace(num_speculative_tokens=proposals, target_model_config=SimpleNamespace(hf_config=target))
     AscendFlashDFlyConfig.resolve_num_speculative_tokens(spec)
     assert spec.num_speculative_tokens == expected
 
 
-@pytest.mark.parametrize("slots,proposals,limit", [(7, 6, 5), (3, 4, 3)])
+@pytest.mark.parametrize("slots,proposals,limit", [(7, 8, 7), (3, 4, 3)])
 def test_fuse012_rejects_proposals_above_checkpoint_or_target_limit(slots, proposals, limit):
     target = SimpleNamespace(dfly_mtp_fusion="fuse012", dfly_block_size=7, dfly_logit_correction_num_slots=slots)
     spec = SimpleNamespace(num_speculative_tokens=proposals, target_model_config=SimpleNamespace(hf_config=target))
     with pytest.raises(ValueError, match=f"at most {limit} proposals"):
+        AscendFlashDFlyConfig.resolve_num_speculative_tokens(spec)
+
+
+def test_fuse012_rejects_seven_proposals_with_short_block():
+    target = SimpleNamespace(dfly_mtp_fusion="fuse012", dfly_block_size=6, dfly_logit_correction_num_slots=7)
+    spec = SimpleNamespace(num_speculative_tokens=7, target_model_config=SimpleNamespace(hf_config=target))
+    with pytest.raises(ValueError, match="at most 6 proposals"):
         AscendFlashDFlyConfig.resolve_num_speculative_tokens(spec)
 
 

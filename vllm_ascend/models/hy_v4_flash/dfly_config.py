@@ -219,7 +219,8 @@ class AscendFlashDFlyConfig(HYV4FlashDFlySpeculatorConfig):
                 BATCH_VERIFY_MAX_QUERIES - 1,
             )
             if spec.num_speculative_tokens is None:
-                spec.num_speculative_tokens = limit
+                # Preserve the existing five-proposal default for implicit configurations.
+                spec.num_speculative_tokens = min(limit, 5)
             super().resolve_num_speculative_tokens(spec)
             if spec.num_speculative_tokens > limit:
                 raise ValueError(f"HY4.1 DFly supports at most {limit} proposals from the anchor")

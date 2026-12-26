@@ -61,7 +61,8 @@ static ge::graphStatus Tiling(gert::TilingContext* context) {
     const bool rawPaged = validTable && !lengths && k.GetDim(3) == qsfa_a5_bsnd::RawCacheBytes &&
                           sk >= qsfa_a5_bsnd::PageUnit && sk <= qsfa_a5_bsnd::MaxPageSize &&
                           sk % qsfa_a5_bsnd::PageUnit == 0 && k.GetDim(0) > 0 && k.GetDim(0) <= INT32_MAX / sk &&
-                          heads == 32 && width == 2048 && (sq == 1 || sq == 6) && batch > 0 && batch <= 768 / sq &&
+                          heads == 32 && width == 2048 && (sq == 1 || sq == 6 || sq == 8) &&
+                          batch > 0 && batch <= 768 / sq &&
                           table->GetStorageShape().GetDim(1) > 0 &&
                           table->GetStorageShape().GetDim(1) <= qsfa_a5_bsnd::MaxTablePages;
     const auto* kvDesc = context->GetInputDesc(1);

@@ -194,10 +194,11 @@ def test_indexpool_copy_keeps_padding_and_changed_table_graph(groups, dtype):
         assert torch.equal(cache.cpu(), cache_cpu)
 
 
-@pytest.mark.parametrize("batch,quantized", [(1, False), (1, True), (16, False), (16, True), (32, False), (32, True)])
+@pytest.mark.parametrize("batch", [1, 16, 32])
+@pytest.mark.parametrize("quantized,queries", [(False, 6), (True, 6), (True, 8)])
 @torch.inference_mode()
-def test_cann_indexpool_keeps_request_topk_and_partial_group(batch, quantized):
-    queries, heads, width, groups, page, budget, ratio = 6, 16, 128, 640, 16, 511, 4
+def test_cann_indexpool_keeps_request_topk_and_partial_group(batch, quantized, queries):
+    heads, width, groups, page, budget, ratio = 16, 128, 640, 16, 511, 4
     ranks = (torch.arange(groups)[None] + 17 * torch.arange(batch)[:, None]).remainder(groups)
     # Adjacent ranks remain distinct after BF16/FP8 rounding, avoiding a tie
     # oracle that would incorrectly require one particular valid TopK order.

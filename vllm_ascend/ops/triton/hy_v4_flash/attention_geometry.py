@@ -21,8 +21,12 @@ MAX_FUSED_C8_WRITE_TOKENS = 4096
 # 512 captured decode tokens with 16 index heads fit in this bound.
 MAX_FUSED_INDEXPOOL_ROWS = 8192
 
-# Equal-width CANN shapes verified on 950DT at TP8.
-BATCH_VERIFY_MAX_QUERIES = 6
+# One anchor plus up to seven proposals.
+BATCH_VERIFY_MAX_QUERIES = 8
+
+# Shared SWA reads retain the six-position layout. Compact C8 also handles DFly 7.
+BATCH_VERIFY_FIXED_QUERIES = 6
+BATCH_VERIFY_COMPACT_QUERIES = (BATCH_VERIFY_FIXED_QUERIES, 8)
 
 BATCH_VERIFY_SWA_SHAPE = (8, 512)
 
