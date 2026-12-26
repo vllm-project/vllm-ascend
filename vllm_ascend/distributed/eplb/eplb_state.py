@@ -288,6 +288,7 @@ class AscendEplbState(_eplb_state.EplbState):
     ) -> None:
         self._configured_policy = policy
         super().__init__(parallel_config, device)
+        self._ft_reset_epoch: int = getattr(self, "_ft_reset_epoch", 0)
         if policy is not None:
             self.policy = policy
         self.static_mode = False
@@ -310,6 +311,31 @@ class AscendEplbState(_eplb_state.EplbState):
         if self.device_index is None:
             with suppress(RuntimeError):
                 self.device_index = torch.accelerator.current_device_index()
+
+    @property
+    def ft_reset_epoch(self) -> int:
+        return getattr(self, "_ft_reset_epoch", 0)
+
+    @ft_reset_epoch.setter
+    def ft_reset_epoch(self, value: int) -> None:
+        previous = getattr(self, "_ft_reset_epoch", 0)
+        self._ft_reset_epoch = value
+        # Upstream FT recovery resets the load window by bumping this epoch,
+        # before resetting step counters, so clear all Ascend window/gate state.
+        if value != previous:
+            self._has_fresh_recorded_load = False
+            self._is_load_sampling_step = False
+            self._should_collect_local_load = False
+            should_record = getattr(self, "should_record_tensor", None)
+            if should_record is not None:
+                should_record.fill_(False)
+            self._should_record_value = False
+            allgather_record = getattr(self, "allgather_record_tensor", None)
+            if allgather_record is not None:
+                allgather_record.fill_(-1)
+            if hasattr(self, "_local_load_collection_mask"):
+                self._reset_load_sample_axis()
+            self._last_included_load_steps = None
 
     def register_static_log_model(
         self,
@@ -654,6 +680,13 @@ class AscendEplbState(_eplb_state.EplbState):
         self._rank_node_ids = rank_node_ids
         return rank_node_ids
 
+    def _reset_load_sample_axis(self) -> None:
+        self._local_load_collection_mask.zero_()
+        self._physical_load_sample_slots.fill_(-1)
+        self._num_recorded_load_steps = 0
+        self._load_stats_window_start_index = 0
+        self._load_stats_window_write_index = 0
+
     def _discard_samples_from_old_mapping(self) -> None:
         mapping_changed = any(
             state._load_mapping_generation != state._observed_load_mapping_generation
@@ -661,11 +694,7 @@ class AscendEplbState(_eplb_state.EplbState):
         )
         if not mapping_changed:
             return
-        self._local_load_collection_mask.zero_()
-        self._physical_load_sample_slots.fill_(-1)
-        self._num_recorded_load_steps = 0
-        self._load_stats_window_start_index = 0
-        self._load_stats_window_write_index = 0
+        self._reset_load_sample_axis()
         for state in self.model_states.values():
             state._observed_load_mapping_generation = state._load_mapping_generation
 
@@ -753,11 +782,15 @@ class AscendEplbState(_eplb_state.EplbState):
                         self._load_stats_window_start_index + 1
                     ) % self.expert_load_window_size
                 self._load_stats_window_write_index = (index + 1) % self.expert_load_window_size
+        was_rebalancing = bool(getattr(self, "is_async", False)) and self._async_rearrangement_in_progress()
         super().step(
             is_dummy=is_dummy,
             is_profile=is_profile,
             log_stats=log_stats,
         )
+        if was_rebalancing and not self._async_rearrangement_in_progress():
+            # Final async commit zeroes the load window and restarts the interval.
+            self._has_fresh_recorded_load = False
 
     def _sync_load_pass(self, *args: Any, **kwargs: Any) -> list[torch.Tensor]:
         """Observability hook point; upstream owns the behaviour.
@@ -996,6 +1029,7 @@ class AscendEplbState(_eplb_state.EplbState):
         # Ascend replica table in place so captured graphs use the new mapping.
         key = hash_config_cached(model_config)
         refresh_model_routing_tables(self.model_states[key])
+        self._has_fresh_recorded_load = False
 
     @classmethod
     def from_mapping(

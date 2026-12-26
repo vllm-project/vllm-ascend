@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
+import inspect
 import json
 import threading
 from pathlib import Path
@@ -11,6 +12,7 @@ import pytest
 import torch
 from vllm.config.utils import hash_config_cached
 from vllm.distributed.eplb import eplb_state as upstream_eplb_state
+from vllm.v1.worker.sentinel.eplb_redistribute import reset_eplb_async_state
 
 from vllm_ascend.ascend_config import StairConfig
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -22,6 +24,7 @@ from vllm_ascend.distributed.eplb.eplb_state import (
     AscendEplbState,
 )
 from vllm_ascend.distributed.eplb.policy.stair import StairEplbPolicy
+from vllm_ascend.worker.v2.eplb import AscendEPLBController
 
 
 def test_update_mapping_refreshes_ascend_routing_without_replacing_state():
@@ -813,6 +816,144 @@ def test_ratio_gated_export_lifecycle_and_rank0_only_write(monkeypatch, tmp_path
     state.rearrange()
     if ep_rank == 0:
         assert json.loads(path.read_text(encoding="utf-8")) == expected
+
+
+def _reset_eplb_state(state):
+    if "model_runner" in inspect.signature(reset_eplb_async_state).parameters:
+        reset_eplb_async_state(SimpleNamespace(eplb_state=state))
+    else:
+        reset_eplb_async_state(state)
+
+
+def test_ft_reset_clears_fresh_load_before_dummy_only_interval(monkeypatch):
+    parallel_config = SimpleNamespace(
+        enable_eplb=True,
+        enable_elastic_ep=False,
+        eplb_config=SimpleNamespace(
+            policy="default",
+            communicator="torch_gloo",
+            rebalance=True,
+            window_size=2,
+            log_balancedness=False,
+        ),
+    )
+    ep_group = SimpleNamespace(
+        device_group=SimpleNamespace(),
+        cpu_group=SimpleNamespace(size=lambda: 1),
+    )
+    upstream_rearrange = MagicMock()
+    monkeypatch.setattr(upstream_eplb_state, "CpuGpuEvent", MagicMock)
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    monkeypatch.setattr(
+        "vllm_ascend.worker.v2.eplb.get_current_hardware_profile",
+        lambda: get_hardware_profile(AscendDeviceType.A3),
+    )
+    monkeypatch.setattr(upstream_eplb_state, "get_ep_group", lambda: ep_group)
+    monkeypatch.setattr(eplb_state, "get_ep_group", lambda: ep_group)
+    monkeypatch.setattr(upstream_eplb_state.EplbState, "rearrange", upstream_rearrange)
+
+    controller = AscendEPLBController(parallel_config, torch.device("cpu"))
+    controller.prepare_load()
+    state = controller.state
+    assert state is not None
+    state.expert_rearrangement_step_interval = 4
+    state.expert_load_window_size = 2
+    state.expert_rearrangement_step = 2
+    state.should_record_tensor = torch.tensor(False)
+    model_config = MagicMock()
+    model_config.compute_hash.return_value = "model"
+    model_config.compile_factors.return_value = {"identity": "model"}
+    model_state = SimpleNamespace(
+        model=SimpleNamespace(moe_layers=[]),
+        expert_load_pass=torch.ones((1, 2), dtype=torch.int64),
+        expert_load_window=torch.zeros((2, 1, 2), dtype=torch.int64),
+        rebalanced=False,
+        pending_result=None,
+        num_unpadded_tokens_tensors=None,
+    )
+    state.model_states = {hash_config_cached(model_config): model_state}
+
+    controller.prepare_forward(model_config, 3)
+    state.step(is_dummy=False)
+    assert state.should_record_tensor.item() is True
+    assert state._should_record_value is True
+    assert state._has_fresh_recorded_load is True
+
+    state._is_load_sampling_step = True
+    state._should_collect_local_load = True
+    _reset_eplb_state(state)
+    assert state.ft_reset_epoch == 1
+    assert state.should_record_tensor.item() is False
+    assert state._should_record_value is False
+    assert state._has_fresh_recorded_load is False
+    assert state._is_load_sampling_step is False
+    assert state._should_collect_local_load is False
+    assert not model_state.expert_load_window.any()
+
+    for _ in range(state.expert_rearrangement_step_interval):
+        state.step(is_dummy=True)
+    assert state.expert_rearrangement_step == 0
+    upstream_rearrange.assert_not_called()
+
+    state.expert_rearrangement_step = 2
+    controller.prepare_forward(model_config, 3)
+    state.step(is_dummy=False)
+    state.step(is_dummy=True)
+    upstream_rearrange.assert_called_once()
+
+
+def test_ft_reset_clears_sample_axis_and_allgather_gate():
+    state = _dummy_batch_state(recording=True)
+    model_state = state.model_states["model"]
+    model_state.pending_result = None
+    model_state.expert_load_pass = torch.ones((1, 2))
+    model_state.expert_load_window = torch.ones((2, 1, 2))
+    state.allgather_record_tensor = torch.tensor(1)
+    state._local_load_collection_mask[0] = 1
+    state._physical_load_sample_slots[0] = 0
+    state._num_recorded_load_steps = 1
+    state._load_stats_window_start_index = 1
+    state._load_stats_window_write_index = 1
+    state._last_included_load_steps = torch.tensor([0])
+
+    _reset_eplb_state(state)
+
+    assert state.allgather_record_tensor.item() == -1
+    assert not state._local_load_collection_mask.any()
+    assert (state._physical_load_sample_slots == -1).all()
+    assert state._num_recorded_load_steps == 0
+    assert state._load_stats_window_start_index == 0
+    assert state._load_stats_window_write_index == 0
+    assert state._last_included_load_steps is None
+
+
+def test_async_commit_and_update_mapping_clear_fresh_load(monkeypatch):
+    state = _dummy_batch_state(recording=True)
+    state.is_async = True
+    state.policy = None
+    state._has_fresh_recorded_load = True
+    model_state = state.model_states["model"]
+    model_state.rebalanced = True
+    model_state.model.moe_layers = []
+
+    def finish_rearrangement(self, **kwargs):
+        model_state.rebalanced = False
+
+    upstream_rearrange = MagicMock()
+    monkeypatch.setattr(upstream_eplb_state.EplbState, "step", finish_rearrangement)
+    monkeypatch.setattr(upstream_eplb_state.EplbState, "rearrange", upstream_rearrange)
+    monkeypatch.setattr(eplb_state, "get_ep_group", lambda: SimpleNamespace(cpu_group=SimpleNamespace(size=lambda: 1)))
+
+    state.step()
+    assert state._has_fresh_recorded_load is False
+    state.rearrange()
+    upstream_rearrange.assert_not_called()
+
+    monkeypatch.setattr(upstream_eplb_state.EplbState, "update_mapping", MagicMock())
+    monkeypatch.setattr(eplb_state, "hash_config_cached", lambda _: "model")
+    state._has_fresh_recorded_load = True
+    state.update_mapping(SimpleNamespace(), torch.tensor([[1, 0]], dtype=torch.int32))
+    assert state._has_fresh_recorded_load is False
 
 
 def _dummy_batch_state(*, recording: bool | None):
