@@ -72,7 +72,7 @@ variants:
               cd ..
 
               pip uninstall -y triton triton-ascend
-              pip install --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi/nightly "triton-ascend==3.6.0+dev20261215"
+              pip install "triton-ascend==3.6.0.post3"
               pip install --no-deps --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi "flash-linear-attention-npu-a3==26.9.1"
               pip check
               python -c 'import torch, vllm, vllm_ascend; assert torch.npu.is_available(); print("vLLM Ascend environment: OK")'
@@ -107,7 +107,7 @@ variants:
               cd ..
 
               pip uninstall -y triton triton-ascend
-              pip install --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi/nightly "triton-ascend==3.6.0+dev20261215"
+              pip install "triton-ascend==3.6.0.post3"
               pip install --no-deps --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi "flash-linear-attention-npu-a5==26.9.1"
               pip check
               python -c 'import torch, vllm, vllm_ascend; assert torch.npu.is_available(); print("vLLM Ascend environment: OK")'
