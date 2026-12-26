@@ -129,6 +129,23 @@ def _is_hisparse_enabled(vllm_config: VllmConfig) -> bool:
     return getattr(attention, "hisparse_config", None) is not None
 
 
+def _select_layout_policy(configs: dict[str, KVCacheLayerConfig]):
+    """Select one policy for the whole plan, even if only some layers opt in."""
+    policies = {
+        policy
+        for layer_type in set(map(type, configs.values()))
+        if (policy := getattr(layer_type, "ascend_layout_policy", None)) is not None
+    }
+    if len(policies) > 1:
+        raise ValueError("Conflicting Ascend KV cache layout policies")
+    return next(iter(policies), None)
+
+
+def _group_layout_policy(groups: list[KVCacheGroup]):
+    # The first group carries the selected policy through rank projection.
+    return getattr(type(groups[0]), "ascend_layout_policy", None) if groups else None
+
+
 def _get_shared_backing_groups(
     config: VllmConfig, layer_configs: dict[str, KVCacheLayerConfig]
 ) -> list[KVCacheGroup] | None:
@@ -283,6 +300,9 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                         vllm_config, configs, hisparse_groups, builder=self
                     )
             return _apply_hisparse_ascendstore_admission(vllm_config, hisparse_groups)
+        policy = _select_layout_policy(configs)
+        if policy is not None:
+            return policy.group_layers(vllm_config, configs)
         specs = {name: config.spec for name, config in configs.items()}
         if is_deepseek_v41_cache(specs):
             return group_layer_configs(configs)
@@ -332,6 +352,10 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
 
             host_pool_plan = plan_shared_host_pool(vllm_config.kv_transfer_config)
         with host_pool_plan:
+            policy = _group_layout_policy(kv_cache_groups)
+            if policy is not None:
+                config = policy.materialize(vllm_config, kv_cache_groups, num_blocks)
+                return _attach_transfer_and_speculation_metadata(vllm_config, config)
             if get_shared_backing_layers(kv_cache_groups):
                 # Only materialize the target. The draft aliases its first BF16 descriptor.
                 target, draft = kv_cache_groups

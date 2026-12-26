@@ -1296,23 +1296,15 @@ class AscendConfig:
         self.enable_sparse_li_c8 = indexer_kv_dtype in ("fp8", "int8") and use_sparse
         self.enable_sparse_li_c4 = indexer_kv_dtype == "mxfp4" and use_sparse
         quant_config = getattr(vc, "quant_config", None)
+        c8_types, c4_types = self.get_sparse_li_quant_types(indexer_kv_dtype)
         (
             self._sparse_li_c8_layer_ids,
             self._sparse_li_c8_layer_names,
-        ) = self._parse_sparse_li_layers_from_quant_config(
-            quant_config,
-            # Some ModelSlim checkpoints describe only the INT8 projection,
-            # not indexer.quant_type. Treat it as C8 only when explicitly
-            # requested; W8A8 projection alone does not imply a C8 cache.
-            ("INT8_DYNAMIC", "W8A8_MXFP8", "W8A8_DYNAMIC")
-            if get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
-            and indexer_kv_dtype == "int8"
-            else ("INT8_DYNAMIC", "W8A8_MXFP8"),
-        )
+        ) = self._parse_sparse_li_layers_from_quant_config(quant_config, c8_types)
         (
             self._sparse_li_c4_layer_ids,
             self._sparse_li_c4_layer_names,
-        ) = self._parse_sparse_li_layers_from_quant_config(quant_config, ("W8A8_MXFP8",))
+        ) = self._parse_sparse_li_layers_from_quant_config(quant_config, c4_types)
         self._sparse_li_layer_filter_enabled = self._has_sparse_li_layer_config(quant_config)
 
         self._validate_mc2_comm_alg(vc)
@@ -1655,6 +1647,16 @@ class AscendConfig:
                 f"additional_config.dump_config_path must be a string, got {type(dump_config_path).__name__}."
             )
         return dump_config_path
+
+    @staticmethod
+    def get_sparse_li_quant_types(indexer_kv_dtype: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        c8_types: tuple[str, ...] = ("INT8_DYNAMIC", "W8A8_MXFP8")
+        # A W8A8 projection alone implies C8 only for an explicit native INT8 cache request.
+        if indexer_kv_dtype == "int8" and get_current_hardware_profile().supports(
+            HardwareCapability.NATIVE_INT8_SPARSE
+        ):
+            c8_types += ("W8A8_DYNAMIC",)
+        return c8_types, ("W8A8_MXFP8",)
 
     @staticmethod
     def _has_sparse_li_layer_config(quant_config: Any) -> bool:
