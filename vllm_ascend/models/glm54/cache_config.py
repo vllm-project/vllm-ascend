@@ -5,6 +5,7 @@ from dataclasses import dataclass, field, replace
 
 from vllm.config import VllmConfig
 from vllm.model_executor.models.utils import extract_layer_index
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
@@ -15,7 +16,6 @@ from vllm.v1.kv_cache_interface import (
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
-    AscendSlidingWindowMLASpec,
 )
 
 
@@ -37,31 +37,12 @@ class Glm54CacheLayoutPolicy:
         return get_glm54_kv_cache_config(vllm_config, groups, num_blocks)
 
 
-@dataclass(frozen=True, kw_only=True)
-class Glm54WindowCacheSpec(AscendSlidingWindowMLASpec):
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Glm54WindowLayerConfig(KVCacheLayerConfig):
+    """Keep the prefix read dependency separate from the shared MLA layout."""
+
     ascend_layout_policy = Glm54CacheLayoutPolicy
-    inherits_owner_layout = True
-
-    kv_lora_rank: int
-    qk_rope_head_dim: int
-    contiguous_cache_components: bool = True
-    max_tp_shards: int | None = 1
-    uses_packed_sfa_main_cache: bool = False
-    # The entry read by a window is independent of its storage layout.
-    source_layer_name: str | None = field(default=None, compare=False)
-    source_layer_index: int | None = field(default=None, compare=False)
-
-    def can_share_with(self, source: AscendMLAAttentionSpec) -> bool:
-        return (
-            self.page_size_bytes == source.page_size_bytes
-            and self.dtype == source.dtype
-            and self.num_kv_heads == source.num_kv_heads
-            and self.head_size == source.head_size
-            and self.kv_lora_rank == source.kv_lora_rank
-            and self.qk_rope_head_dim == source.qk_rope_head_dim
-            and self.uses_packed_sfa_main_cache == source.uses_packed_sfa_main_cache
-            and source.contiguous_cache_components
-        )
+    source_layer_name: str
 
 
 class Glm54CacheGroup(KVCacheGroup):
@@ -80,37 +61,36 @@ def get_glm54_kv_cache_groups(
     if vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
         raise ValueError("GLM-5.4 requires the hybrid KV cache manager")
     specs = {name: replace(layer.spec, page_size_padded=None) for name, layer in layer_configs.items()}
-    main = sorted(
-        (name for name, spec in specs.items() if isinstance(spec, AscendMLAAttentionSpec)), key=extract_layer_index
-    )
-    indexers = sorted(
-        (name for name, spec in specs.items() if isinstance(spec, AscendSFAIndexerCacheSpec)),
-        key=extract_layer_index,
-    )
-    window = sorted(
-        (name for name, spec in specs.items() if isinstance(spec, Glm54WindowCacheSpec)), key=extract_layer_index
-    )
-    if not main or not window or len(main) + len(indexers) + len(window) != len(specs):
+    main, indexers, window = [], [], []
+    for name in sorted(layer_configs, key=extract_layer_index):
+        layer = layer_configs[name]
+        if isinstance(layer.spec, AscendSFAIndexerCacheSpec):
+            indexers.append(name)
+        elif isinstance(layer.spec, AscendMLAAttentionSpec) and layer.manager_cls is FullAttentionManager:
+            main.append(name)
+        elif isinstance(layer.spec, AscendMLAAttentionSpec) and layer.manager_cls is SlidingWindowManager:
+            window.append(name)
+        else:
+            raise ValueError(f"Unexpected GLM-5.4 cache role: {name}")
+    if not main or not window:
         raise ValueError("Unexpected GLM-5.4 cache roles")
     if len({spec.block_size for spec in specs.values()}) != 1:
         raise ValueError("GLM-5.4 cache owners must share one logical block size")
-    owners = {extract_layer_index(name): name for name in main}
+    owners = {extract_layer_index(name) for name in main}
     for name in indexers:
         if extract_layer_index(name) not in owners:
             raise ValueError(f"Indexer has no physical attention owner: {name}")
     windows: dict[int, dict[str, str]] = defaultdict(dict)
     for name in window:
-        spec = specs[name]
-        owner = spec.source_layer_name
-        if owner is None:
-            # Some callers construct specs directly with only a layer index.
-            index = spec.source_layer_index if spec.source_layer_index is not None else extract_layer_index(name)
-            owner = owners.get(index)
-        if owner is None or not isinstance(specs.get(owner), AscendMLAAttentionSpec):
+        layer = layer_configs[name]
+        if not isinstance(layer, Glm54WindowLayerConfig) or layer.source_layer_name not in main:
             raise ValueError(f"Loop cache has no physical attention owner: {name}")
-        if not spec.can_share_with(specs[owner]):
+        owner = layer.source_layer_name
+        if specs[name] != specs[owner] or not specs[owner].contiguous_cache_components:
             raise ValueError("GLM-5.4 shared cache layers require matching component layouts")
-        windows[spec.sliding_window][name] = owner
+        params = layer.manager_config.params
+        assert isinstance(params, SlidingWindowManager.Params)
+        windows[params.sliding_window][name] = owner
 
     def members(names):
         return {name: replace(layer_configs[name], spec=specs[name]) for name in names}
