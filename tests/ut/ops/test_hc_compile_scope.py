@@ -34,7 +34,7 @@ def test_hc_combine_mix_dynamic_dispatch(monkeypatch):
     monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
     path = Path(__file__).resolve().parents[3] / "vllm_ascend/ops/triton/qwen4_exp/hc.py"
     names = {
-        "_valid_hc_residual_offset",
+        "_has_prefill_layout",
         "_can_prepare_hc_prefill_mix",
         "_try_hc_prefill",
         "_hc_combine_mix",

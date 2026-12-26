@@ -111,17 +111,8 @@ def test_hc_prefill_combine_with_and_without_norm(hidden):
     gamma = residual.float() / 16
     inputs = tuple(map(Pointer, (residual, block, weights)))
     standalone, combined, normalized = (torch.empty_like(residual) for _ in range(3))
-    combine(*inputs, Pointer(standalone), None, None, streams, hidden, 1e-6, WITH_NORM=False)
-    combine(
-        *inputs,
-        Pointer(combined),
-        Pointer(gamma),
-        Pointer(normalized),
-        streams,
-        hidden,
-        1e-6,
-        WITH_NORM=True,
-    )
+    combine(*inputs, Pointer(standalone), None, None, streams, hidden, 1e-6)
+    combine(*inputs, Pointer(combined), Pointer(gamma), Pointer(normalized), streams, hidden, 1e-6)
     expected = (residual.float() + weights.float()[:, None] * block.float()).bfloat16()
     inv_rms = torch.rsqrt(expected.float().square().mean(-1, keepdim=True) + 1e-6)
     assert torch.equal(standalone, expected)
@@ -163,7 +154,7 @@ def test_hc_prefill_matches_bf16_reference(recompute, gate_cols):
     down_ptrs = (*norm_ptrs, Pointer(down), Pointer(activated), Pointer(injection) if gate_cols else None)
     up_ptrs = (Pointer(activated), Pointer(up), *norm_ptrs, Pointer(mixed))
     for tile.program in range(rows):
-        scope["_hc_prefill_combine_kernel"](*combine_ptrs, streams, hidden, EPS=1e-6, WITH_NORM=True)
+        scope["_hc_prefill_combine_kernel"](*combine_ptrs, streams, hidden, EPS=1e-6)
     for tile.program in range((rows + block_m - 1) // block_m):
         scope["_hc_down_project_kernel"](*down_ptrs, rows, width, streams, rank, gate_cols, 2.0, block_m, block_k)
         for tile.column in range(hidden // block_n):
@@ -273,22 +264,9 @@ def test_rowpair_matches_independent_reference(rows, width, channels, pad, has_i
 def test_final_combine_norm_materializes_residual_first(
     rows, width, channels, pad, has_injection, shared_weight, final_injection
 ):
-    path = Path(__file__).resolve().parents[3] / "vllm_ascend/ops/triton/qwen4_exp/hc.py"
-    node = next(
-        node
-        for node in ast.parse(path.read_text(encoding="utf-8")).body
-        if isinstance(node, ast.FunctionDef) and node.name == "_hc_combine_norm_kernel"
-    )
-    stream_node = next(
-        n
-        for n in ast.parse(path.read_text()).body
-        if isinstance(n, ast.FunctionDef) and n.name == "_hc_combine_norm_stream"
-    )
-    node.decorator_list.clear()
-    stream_node.decorator_list.clear()
     tile = CpuTile()
     scope: dict[str, Any] = {"tl": tile, "_HC_INJECTION_SIGMOID_SCALE": 2.0}
-    exec(compile(ast.Module(body=[stream_node, node], type_ignores=[]), str(path), "exec"), scope)
+    _load_hc_functions({"_hc_combine_norm_stream", "_hc_combine_norm_kernel"}, scope)
     shape = (rows, channels * width)
     rng = torch.Generator().manual_seed(911)
     residual = torch.randn((rows, shape[1] + pad), generator=rng, dtype=torch.bfloat16)[:, : shape[1]]
@@ -300,7 +278,7 @@ def test_final_combine_norm_materializes_residual_first(
     normalized = torch.empty_like(combined)
     for program in range(rows * channels):
         tile.program = program
-        scope[node.name](
+        scope["_hc_combine_norm_kernel"](
             Pointer(residual),
             Pointer(block),
             Pointer(gate),
@@ -418,18 +396,11 @@ def test_segmented_norm_reuses_block_and_preserves_reference(
 )
 def test_rowpair_large_offsets_are_widened_before_multiplication(rows, strides):
     """Evaluate the real address expression without allocating a huge tensor."""
-    path = Path(__file__).resolve().parents[3] / "vllm_ascend/ops/triton/qwen4_exp/hc.py"
-    node = next(
-        n
-        for n in ast.parse(path.read_text(encoding="utf-8")).body
-        if isinstance(n, ast.FunctionDef) and n.name == "_hc_combine_final_rowpair_kernel"
-    )
-    node.decorator_list.clear()
     tile = CpuTile()
     tile.program = rows // 2 - 1
     addresses = []
     scope: dict[str, Any] = {"tl": tile, "_hc_combine_final_row_segment": lambda *args: addresses.append(args[:4])}
-    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), scope)
+    _load_hc_functions({"_hc_combine_final_rowpair_kernel"}, scope)
     scope["_hc_combine_final_rowpair_kernel"](0, 0, 0, 0, rows, *strides, 2560, 4, True, 2048, 0)
     assert len(addresses) == 2
     for lane, values in enumerate(addresses):

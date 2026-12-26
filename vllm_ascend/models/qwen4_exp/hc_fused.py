@@ -281,39 +281,27 @@ class AscendTextGatedResidual(GatedResidual):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         if not getattr(self, "_textgr_enabled", True):
             return super().combine_and_mix(hidden_states, prev_block_output, prev_injection)
-        # Fused norm consumes a full row of block output for every residual row.
-        # Graph padding can leave fewer live block rows; combine_final handles
-        # that case with masked loads, followed by the existing mix path.
-        if self._can_mix_textgr_nz(hidden_states):
-            if prev_block_output.shape[0] != hidden_states.shape[0]:
-                return self.mix(self.combine(hidden_states, prev_block_output, prev_injection))
-            combine_args = (
-                hidden_states,
-                prev_block_output,
-                prev_injection,
+        inputs = (hidden_states, prev_block_output, prev_injection)
+        if not self._can_mix_textgr_nz(hidden_states):
+            outputs = try_hc_combine_mix(
+                *inputs,
                 self._textgr_gamma,
+                self._merged_textgr_down(),
+                self.input_mix_weight_up.weight,
                 self.config.rms_norm_eps,
-                self.hc_count,
+                use_combine=self.use_combine,
             )
+            if outputs is not None:
+                return outputs
+        elif prev_block_output.shape[0] == hidden_states.shape[0]:
+            norm_inputs = (*inputs, self._textgr_gamma, self.config.rms_norm_eps, self.hc_count)
             if hidden_states.shape[0] >= _HC_SEGMENTED_NORM_MIN_ROWS:
-                combined, normalized = _hc_combine_final_norm_segmented(*combine_args)
+                combined, normalized = _hc_combine_final_norm_segmented(*norm_inputs)
             else:
-                combined, normalized = _hc_combine_final_norm(*combine_args)
+                combined, normalized = _hc_combine_final_norm(*norm_inputs)
             return self.mix_textgr_decomposed(combined, use_nz=True, normalized=normalized, fuse_down_activation=True)
-        outputs = try_hc_combine_mix(
-            hidden_states,
-            prev_block_output,
-            prev_injection,
-            self._textgr_gamma,
-            self._merged_textgr_down(),
-            self.input_mix_weight_up.weight,
-            self.config.rms_norm_eps,
-            use_combine=self.use_combine,
-        )
-        if outputs is not None:
-            return outputs
-        hidden_states = self.combine(hidden_states, prev_block_output, prev_injection)
-        return self.mix(hidden_states)
+        # Fused norm needs a full block row. The regular combine masks padding.
+        return self.mix(self.combine(*inputs))
 
     def combine(self, hidden_states, block_output, injection):
         if not getattr(self, "_textgr_enabled", True):

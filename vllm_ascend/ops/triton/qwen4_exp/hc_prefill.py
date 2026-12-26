@@ -21,8 +21,9 @@ _MAX_GATE_COLS = 64
 _INT32_MAX = torch.iinfo(torch.int32).max
 
 
-def _is_power_of_two(n: int) -> bool:
-    return n > 0 and (n & (n - 1)) == 0
+def _valid_tile_dim(n: int, minimum: int, maximum: int) -> bool:
+    # tl.arange requires power-of-two lengths. Cube dimensions also need alignment.
+    return minimum <= n <= maximum and (n & (n - 1)) == 0
 
 
 def _fits_int32_rows(rows: int, width: int) -> bool:
@@ -40,7 +41,6 @@ def _hc_prefill_combine_kernel(
     STREAMS: tl.constexpr,
     HIDDEN: tl.constexpr,
     EPS: tl.constexpr,
-    WITH_NORM: tl.constexpr,
 ) -> None:
     row = tl.program_id(0)
     cols = tl.arange(0, HIDDEN)
@@ -55,7 +55,7 @@ def _hc_prefill_combine_kernel(
         combined = (residual + weight * block).to(tl.bfloat16)
         tl.store(combined_ptr + indices, combined)
 
-        if WITH_NORM:
+        if norm_ptr is not None:
             values = combined.to(tl.float32)
             inv_rms = tl.rsqrt(tl.sum(values * values, axis=0) / HIDDEN + EPS)
             if gamma_ptr is None:
@@ -173,10 +173,14 @@ def supports_combine_shape(rows: int, streams: int, hidden: int) -> bool:
     return (
         rows >= profile.qwen4exp_hc_prefill_combine_min_rows
         and 0 < streams <= _MAX_STREAMS
-        and _is_power_of_two(hidden)
-        and hidden <= _MAX_HIDDEN
+        and _valid_tile_dim(hidden, 1, _MAX_HIDDEN)
         and _fits_int32_rows(rows, streams * hidden)
     )
+
+
+def _projection_tile(hidden: int, tile: tuple[int, int, int]) -> tuple[int, int, int]:
+    block_m, block_n, block_k = tile
+    return block_m, min(block_n, hidden), min(block_k, hidden)
 
 
 def supports_mix_columns(
@@ -191,21 +195,17 @@ def supports_mix_columns(
     down_cols, down_width = down_shape
     up_width, rank = up_shape
     gate_cols = down_cols - rank
-    _, block_n, block_k = get_current_hardware_profile().qwen4exp_hc_prefill_tile
-    eff_n = min(block_n, hidden)
-    eff_k = min(block_k, hidden)
+    _, block_n, block_k = _projection_tile(hidden, get_current_hardware_profile().qwen4exp_hc_prefill_tile)
     return (
         0 < streams <= _MAX_STREAMS
-        and _is_power_of_two(hidden)
-        and _CUBE_ALIGN <= hidden <= _MAX_HIDDEN
+        and _valid_tile_dim(hidden, _CUBE_ALIGN, _MAX_HIDDEN)
         and width == streams * hidden == gamma_width == down_width == up_width
-        and _is_power_of_two(rank)
-        and _CUBE_ALIGN <= rank <= _MAX_RANK
-        and (gate_cols == 0 or (_is_power_of_two(gate_cols) and _CUBE_ALIGN <= gate_cols <= _MAX_GATE_COLS))
-        and eff_n > 0
-        and eff_k > 0
-        and hidden % eff_n == 0
-        and hidden % eff_k == 0
+        and _valid_tile_dim(rank, _CUBE_ALIGN, _MAX_RANK)
+        and (gate_cols == 0 or _valid_tile_dim(gate_cols, _CUBE_ALIGN, _MAX_GATE_COLS))
+        and block_n > 0
+        and hidden % block_n == 0
+        and block_k > 0
+        and hidden % block_k == 0
     )
 
 
@@ -230,21 +230,17 @@ def _launch_combine(
     eps: float = 1e-6,
 ) -> torch.Tensor:
     """Launch per-row residual combine and optional grouped RMSNorm."""
-    rows = residual.shape[0]
-    streams = injection.shape[1]
-    hidden = block_output.shape[1]
     combined = residual.new_empty(residual.shape)
-    _hc_prefill_combine_kernel[(rows,)](
+    _hc_prefill_combine_kernel[(residual.shape[0],)](
         residual,
         block_output,
         injection,
         combined,
         gamma,
         norm,
-        STREAMS=streams,
-        HIDDEN=hidden,
+        STREAMS=injection.shape[1],
+        HIDDEN=block_output.shape[1],
         EPS=float(eps),
-        WITH_NORM=norm is not None,
         enable_fp_fusion=False,
     )
     return combined
@@ -270,31 +266,21 @@ def _launch_mix(
     recompute = profile.qwen4exp_hc_recompute_norm
     norm = gamma.new_empty((streams, rows)) if recompute else residual.new_empty(residual.shape)
     combined = _launch_combine(
-        residual,
-        block_output,
-        injection,
-        gamma=None if recompute else gamma,
-        norm=norm,
-        eps=eps,
+        residual, block_output, injection, gamma=None if recompute else gamma, norm=norm, eps=eps
     )
-    values = combined if recompute else norm
-    inv = norm if recompute else None
-    affine = gamma if recompute else None
+    # Both projections either reconstruct from (combined, inv_rms, gamma) or read normalized values.
+    norm_args = (combined, norm, gamma) if recompute else (norm, None, None)
 
     activated = residual.new_empty((rows, rank))
     # The graph op returns three tensors. A zero-column result has no backing data.
     next_injection = injection.new_empty((rows, streams if gate_cols else 0))
     mixed = block_output.new_empty(block_output.shape)
 
-    block_m, block_n, block_k = profile.qwen4exp_hc_prefill_tile
-    block_n = min(block_n, hidden)
-    block_k = min(block_k, hidden)
+    block_m, block_n, block_k = _projection_tile(hidden, profile.qwen4exp_hc_prefill_tile)
     row_tiles = triton.cdiv(rows, block_m)
 
     _hc_down_project_kernel[(row_tiles,)](
-        values,
-        inv,
-        affine,
+        *norm_args,
         down,
         activated,
         next_injection if gate_cols else None,
@@ -312,9 +298,7 @@ def _launch_mix(
     _hc_up_mix_kernel[(row_tiles, hidden // block_n)](
         activated,
         up,
-        values,
-        inv,
-        affine,
+        *norm_args,
         mixed,
         rows,
         STREAMS=streams,
