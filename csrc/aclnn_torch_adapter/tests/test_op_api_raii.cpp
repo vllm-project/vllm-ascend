@@ -19,8 +19,10 @@
 // Build & run on any host without CANN or PyTorch:
 //   zig c++ -std=c++17 -Wall -Wextra -Werror csrc/aclnn_torch_adapter/tests/test_op_api_raii.cpp -o /tmp/test_op_api_raii && /tmp/test_op_api_raii
 
+#include <array>
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -435,9 +437,11 @@ void RunSimulatedExecV2(FailPoint fp, Tracker &tr,
     slot_observers->emplace_back(task_slot);
   }
 
-  // Contract 2 & 3: verify ExecTaskCallback hits std::function SBO with zero
-  // heap allocations, and dismiss caller guards ONLY after both task_slot and
-  // acl_call succeed.
+  // Contract 2 & 3: verify ExecTaskCallback layout/noexcept properties and
+  // zero-allocation copy/move of ExecTaskCallback itself. std::function
+  // construction/copy may allocate on libstdc++ (where SBO requires
+  // std::is_trivially_copyable), so caller guards stay armed until acl_call
+  // construction succeeds.
   auto cb = vllm_ascend::op_api_detail::MakeExecTaskCallback(task_slot);
   using CbType = decltype(cb);
   static_assert(sizeof(CbType) == sizeof(std::shared_ptr<void>),
@@ -449,14 +453,21 @@ void RunSimulatedExecV2(FailPoint fp, Tracker &tr,
   static_assert(std::is_nothrow_move_constructible_v<CbType>,
                 "ExecTaskCallback must be nothrow move-constructible");
 
-  const int allocs_before_fn = g_alloc_count.load(std::memory_order_relaxed);
+  {
+    const int allocs_before_cb = g_alloc_count.load(std::memory_order_relaxed);
+    ScopedFailAlloc forbid_cb_alloc(true);
+    CbType cb_copy = cb;
+    CbType cb_moved = std::move(cb_copy);
+    (void)cb_moved;
+    const int allocs_after_cb = g_alloc_count.load(std::memory_order_relaxed);
+    TEST_CHECK(allocs_after_cb == allocs_before_cb);
+  }
+
   std::function<int()> acl_call(std::move(cb));
   if (temp_copy_before_submit) {
     std::function<int()> discarded = acl_call;
     (void)discarded;
   }
-  const int allocs_after_fn = g_alloc_count.load(std::memory_order_relaxed);
-  TEST_CHECK(allocs_after_fn == allocs_before_fn);
 
   task_slot->arm();
   executor_guard.dismiss();
@@ -465,7 +476,15 @@ void RunSimulatedExecV2(FailPoint fp, Tracker &tr,
   task_slot.reset();
 
   rt.RunOpApiV2(op_name_str, acl_call);
-  acl_call = nullptr;
+  {
+    const int allocs_before_clear =
+        g_alloc_count.load(std::memory_order_relaxed);
+    ScopedFailAlloc forbid_clear_alloc(true);
+    acl_call = nullptr;
+    const int allocs_after_clear =
+        g_alloc_count.load(std::memory_order_relaxed);
+    TEST_CHECK(allocs_after_clear == allocs_before_clear);
+  }
 }
 
 void ExpectSingleThrow(FailPoint fp, int expected_desc_created,
@@ -1029,6 +1048,412 @@ void TestCopyEnqueueAsyncSuccessAndError() {
   }
 }
 
+// Strictly asserts 0 heap allocations (portable across GCC 12.3.1 libstdc++ and
+// Clang libc++) for:
+//   (a) ExecTaskCallback copy/move itself
+//   (b) PROC_FUNC std::move into pre-allocated RunOpApiV2 async queue slot
+//   (c) discard / cancel / acl_call = nullptr
+//   (d) all noexcept cleanup (owner/slot/guards/warm pre-resolved symbols)
+void TestZeroAllocGuarantees() {
+  constexpr std::size_t kOps = 32;
+  Tracker tr;
+  g_active_tracker = &tr;
+
+  // Pre-allocate queue slots so container growth cannot allocate during move.
+  std::array<std::function<int()>, kOps> preallocated_queue{};
+  std::vector<std::weak_ptr<void>> observers;
+  observers.reserve(kOps);
+
+  // Warm the pre-resolved cleanup cache before measuring warm noexcept cleanup.
+  (void)cold_oom_sim::ColdPreResolveUnderOom();
+
+  for (std::size_t i = 0; i < kOps; ++i) {
+    ++tr.huge_mem_init;
+    FakeDesc *d0 = new FakeDesc{static_cast<int>(i)};
+    FakeDesc *d1 = new FakeDesc{static_cast<int>(i + 100)};
+    tr.desc_created += 2;
+    FakeExecutor *exec = new FakeExecutor{static_cast<int>(i)};
+    ++tr.exec_created;
+
+    auto owner = vllm_ascend::op_api_detail::MakeExecTaskResourceOwner(
+        std::make_tuple(d0, d1), exec, FakeWorkspace(&tr, 256),
+        [](auto &p) noexcept {
+          cold_oom_sim::ReleaseDescNoexcept(std::get<0>(p));
+          cold_oom_sim::ReleaseDescNoexcept(std::get<1>(p));
+        },
+        [](FakeExecutor *e) noexcept {
+          cold_oom_sim::DestroyExecutorNoexcept(e);
+        },
+        [&tr]() noexcept { ++tr.huge_mem_release; });
+
+    auto slot = vllm_ascend::op_api_detail::MakeTaskOwnerSlot(
+        std::move(owner), [](auto &) -> int { return 0; });
+    observers.emplace_back(slot);
+
+    auto cb = vllm_ascend::op_api_detail::MakeExecTaskCallback(std::move(slot));
+    using CbType = decltype(cb);
+
+    // (a) ExecTaskCallback copy/move itself: strictly 0 heap allocations.
+    {
+      const int before = g_alloc_count.load(std::memory_order_relaxed);
+      ScopedFailAlloc forbid_alloc(true);
+      CbType copy1(cb);
+      CbType copy2 = copy1;
+      CbType moved1(std::move(copy1));
+      copy2 = std::move(moved1);
+      (void)copy2;
+      TEST_CHECK(g_alloc_count.load(std::memory_order_relaxed) == before);
+    }
+
+    // PROC_FUNC construction is allowed to allocate on libstdc++.
+    std::function<int()> acl_call(std::move(cb));
+
+    // (b) PROC_FUNC std::move into RunOpApiV2 async queue + (c) acl_call=nullptr:
+    //     strictly 0 heap allocations.
+    {
+      const int before = g_alloc_count.load(std::memory_order_relaxed);
+      ScopedFailAlloc forbid_alloc(true);
+      preallocated_queue[i] = std::move(acl_call);
+      acl_call = nullptr;
+      ++tr.huge_mem_uninit;
+      TEST_CHECK(g_alloc_count.load(std::memory_order_relaxed) == before);
+    }
+  }
+
+  for (const auto &obs : observers) {
+    TEST_CHECK(obs.use_count() == 1);
+  }
+
+  // (c) Cancel / discard all 32 queued tasks + (d) all noexcept cleanup:
+  //     strictly 0 heap allocations under sustained std::bad_alloc.
+  {
+    const int before = g_alloc_count.load(std::memory_order_relaxed);
+    ScopedFailAlloc forbid_alloc(true);
+    for (std::size_t i = 0; i < kOps; ++i) {
+      preallocated_queue[i] = nullptr;
+    }
+    TEST_CHECK(g_alloc_count.load(std::memory_order_relaxed) == before);
+  }
+
+  tr.assert_clean(static_cast<int>(kOps), /*expected_consumed=*/0,
+                  /*expected_destroyed=*/static_cast<int>(kOps));
+  for (const auto &obs : observers) {
+    TEST_CHECK(obs.expired());
+  }
+}
+
+// Wrapper exceeding std::function SBO on BOTH libstdc++ (16B) and libc++ (24B)
+// so std::function construction and copy MUST call operator new on every STL.
+template <typename InnerCb>
+struct GuaranteedHeapFunctor {
+  std::array<std::uint64_t, 8> pad{};
+  InnerCb inner;
+
+  explicit GuaranteedHeapFunctor(InnerCb cb) noexcept
+      : inner(std::move(cb)) {}
+
+  int operator()() const { return inner(); }
+};
+
+// Failure-injection: PROC_FUNC (std::function<int()>) construction throws
+// std::bad_alloc BEFORE arm()/dismiss() -> 0 leaks, exact-once executor
+// destroy, 0 std::terminate (verified in both Debug and -DNDEBUG).
+void TestProcFuncConstructBadAllocBeforeDismiss() {
+  // Subtest 1: guaranteed non-SBO functor so std::function ctor ALWAYS throws
+  // std::bad_alloc on both libstdc++ and libc++.
+  {
+    Tracker tr;
+    g_active_tracker = &tr;
+    std::weak_ptr<void> obs;
+    bool caught_bad_alloc = false;
+    try {
+      ++tr.huge_mem_init;
+      auto huge_mem_uninit_guard = vllm_ascend::op_api_detail::MakeScopeGuard(
+          [&tr]() noexcept { ++tr.huge_mem_uninit; });
+      auto huge_mem_release_guard = vllm_ascend::op_api_detail::MakeScopeGuard(
+          [&tr]() noexcept { ++tr.huge_mem_release; });
+
+      FakeDesc *d0 = new FakeDesc{0};
+      FakeDesc *d1 = new FakeDesc{1};
+      tr.desc_created = 2;
+      auto converted_params = std::make_tuple(d0, d1);
+      auto params_guard = vllm_ascend::op_api_detail::MakeScopeGuard(
+          [&converted_params, &tr]() noexcept {
+            ReleaseTuple(converted_params, tr);
+          });
+
+      FakeExecutor *executor = new FakeExecutor{77};
+      tr.exec_created = 1;
+      auto executor_guard = vllm_ascend::op_api_detail::MakeScopeGuard(
+          [&executor]() noexcept {
+            if (executor != nullptr) {
+              FakeExecutor *e = executor;
+              executor = nullptr;
+              MockAclDestroyAclOpExecutor(e);
+            }
+          });
+
+      auto task_owner =
+          vllm_ascend::op_api_detail::MakeDeferredExecTaskResourceOwner(
+              converted_params, executor, FakeWorkspace(&tr, 1024),
+              [&tr](auto &p) noexcept { ReleaseTuple(p, tr); },
+              [](FakeExecutor *e) noexcept { MockAclDestroyAclOpExecutor(e); },
+              [&tr]() noexcept { ++tr.huge_mem_release; });
+
+      auto task_slot = vllm_ascend::op_api_detail::MakeTaskOwnerSlot(
+          std::move(task_owner), [](auto &) -> int { return 0; });
+      obs = task_slot;
+
+      auto cb = vllm_ascend::op_api_detail::MakeExecTaskCallback(task_slot);
+      GuaranteedHeapFunctor<decltype(cb)> heap_cb(std::move(cb));
+      static_assert(sizeof(heap_cb) >= 64,
+                    "Must exceed both libstdc++ and libc++ std::function SBO");
+
+      // Inject std::bad_alloc during PROC_FUNC construction before dismiss().
+      ScopedFailAlloc fail_alloc(true);
+      std::function<int()> acl_call(std::move(heap_cb));
+      (void)acl_call;
+
+      // Must not be reached.
+      task_slot->arm();
+      executor_guard.dismiss();
+      params_guard.dismiss();
+      huge_mem_release_guard.dismiss();
+      (void)huge_mem_uninit_guard;
+    } catch (const std::bad_alloc &) {
+      caught_bad_alloc = true;
+    }
+
+    TEST_CHECK(caught_bad_alloc);
+    tr.assert_clean(/*expected_ops=*/1, /*expected_consumed=*/0,
+                    /*expected_destroyed=*/1);
+    TEST_CHECK(obs.expired());
+  }
+
+  // Subtest 2: exact ExecTaskCallback inside std::function<int()> under
+  // ScopedFailAlloc(true) (throws std::bad_alloc on libstdc++; hits SBO with 0
+  // allocs on libc++ -> both paths clean up with 0 leaks, exact-once destroy).
+  {
+    Tracker tr;
+    g_active_tracker = &tr;
+    std::weak_ptr<void> obs;
+    bool threw_bad_alloc = false;
+    try {
+      ++tr.huge_mem_init;
+      auto huge_mem_uninit_guard = vllm_ascend::op_api_detail::MakeScopeGuard(
+          [&tr]() noexcept { ++tr.huge_mem_uninit; });
+      auto huge_mem_release_guard = vllm_ascend::op_api_detail::MakeScopeGuard(
+          [&tr]() noexcept { ++tr.huge_mem_release; });
+
+      FakeDesc *d0 = new FakeDesc{0};
+      tr.desc_created = 1;
+      auto converted_params = std::make_tuple(d0);
+      auto params_guard = vllm_ascend::op_api_detail::MakeScopeGuard(
+          [&converted_params, &tr]() noexcept {
+            ReleaseTuple(converted_params, tr);
+          });
+
+      FakeExecutor *executor = new FakeExecutor{78};
+      tr.exec_created = 1;
+      auto executor_guard = vllm_ascend::op_api_detail::MakeScopeGuard(
+          [&executor]() noexcept {
+            if (executor != nullptr) {
+              FakeExecutor *e = executor;
+              executor = nullptr;
+              MockAclDestroyAclOpExecutor(e);
+            }
+          });
+
+      auto task_owner =
+          vllm_ascend::op_api_detail::MakeDeferredExecTaskResourceOwner(
+              converted_params, executor, FakeWorkspace(&tr, 512),
+              [&tr](auto &p) noexcept { ReleaseTuple(p, tr); },
+              [](FakeExecutor *e) noexcept { MockAclDestroyAclOpExecutor(e); },
+              [&tr]() noexcept { ++tr.huge_mem_release; });
+
+      auto task_slot = vllm_ascend::op_api_detail::MakeTaskOwnerSlot(
+          std::move(task_owner), [](auto &) -> int { return 0; });
+      obs = task_slot;
+
+      auto cb = vllm_ascend::op_api_detail::MakeExecTaskCallback(task_slot);
+      ScopedFailAlloc fail_alloc(true);
+      std::function<int()> acl_call(std::move(cb));
+
+      // Reached only when STL stores ExecTaskCallback in SBO (e.g. libc++):
+      // arm, dismiss, and drop cleanly under sustained std::bad_alloc.
+      task_slot->arm();
+      executor_guard.dismiss();
+      params_guard.dismiss();
+      huge_mem_release_guard.dismiss();
+      task_slot.reset();
+      acl_call = nullptr;
+      (void)huge_mem_uninit_guard;
+    } catch (const std::bad_alloc &) {
+      threw_bad_alloc = true;
+    }
+    (void)threw_bad_alloc;
+    tr.assert_clean(/*expected_ops=*/1, /*expected_consumed=*/0,
+                    /*expected_destroyed=*/1);
+    TEST_CHECK(obs.expired());
+  }
+}
+
+// Failure-injection: std::function<int()> copy throws std::bad_alloc (both
+// pre-enqueue sole-owner copy and post-enqueue secondary copy) -> 0 leaks,
+// exact-once executor destroy / execution, 0 std::terminate.
+void TestStdFunctionCopyBadAlloc() {
+  // Subtest 1: sole-owner std::function copy throws std::bad_alloc (guaranteed
+  // non-SBO on both libstdc++ and libc++).
+  {
+    Tracker tr;
+    g_active_tracker = &tr;
+    std::weak_ptr<void> obs;
+    bool caught_bad_alloc = false;
+    try {
+      ++tr.huge_mem_init;
+      auto uninit_guard = vllm_ascend::op_api_detail::MakeScopeGuard(
+          [&tr]() noexcept { ++tr.huge_mem_uninit; });
+      (void)uninit_guard;
+
+      FakeDesc *d0 = new FakeDesc{0};
+      FakeDesc *d1 = new FakeDesc{1};
+      tr.desc_created = 2;
+      FakeExecutor *exec = new FakeExecutor{88};
+      tr.exec_created = 1;
+
+      auto owner = vllm_ascend::op_api_detail::MakeExecTaskResourceOwner(
+          std::make_tuple(d0, d1), exec, FakeWorkspace(&tr, 1024),
+          [&tr](auto &p) noexcept { ReleaseTuple(p, tr); },
+          [](FakeExecutor *e) noexcept { MockAclDestroyAclOpExecutor(e); },
+          [&tr]() noexcept { ++tr.huge_mem_release; });
+
+      auto slot = vllm_ascend::op_api_detail::MakeTaskOwnerSlot(
+          std::move(owner), [](auto &) -> int { return 0; });
+      obs = slot;
+      auto cb = vllm_ascend::op_api_detail::MakeExecTaskCallback(
+          std::move(slot));
+      std::function<int()> acl_call(
+          GuaranteedHeapFunctor<decltype(cb)>(std::move(cb)));
+
+      // Copy throws std::bad_alloc; acl_call unwinds under sustained OOM.
+      ScopedFailAlloc fail_alloc(true);
+      std::function<int()> copy_fail = acl_call;
+      (void)copy_fail;
+    } catch (const std::bad_alloc &) {
+      caught_bad_alloc = true;
+    }
+
+    TEST_CHECK(caught_bad_alloc);
+    tr.assert_clean(/*expected_ops=*/1, /*expected_consumed=*/0,
+                    /*expected_destroyed=*/1);
+    TEST_CHECK(obs.expired());
+  }
+
+  // Subtest 2: secondary std::function copy throws std::bad_alloc after an
+  // async queue already holds a valid copy -> queued consumer still runs once
+  // returning 0, with 0 leaks and 0 std::terminate.
+  {
+    Tracker tr;
+    g_active_tracker = &tr;
+    std::weak_ptr<void> obs;
+    std::function<int()> queued_copy;
+    bool caught_bad_alloc = false;
+    try {
+      ++tr.huge_mem_init;
+      auto uninit_guard = vllm_ascend::op_api_detail::MakeScopeGuard(
+          [&tr]() noexcept { ++tr.huge_mem_uninit; });
+      (void)uninit_guard;
+
+      FakeDesc *d0 = new FakeDesc{0};
+      tr.desc_created = 1;
+      FakeExecutor *exec = new FakeExecutor{89};
+      tr.exec_created = 1;
+
+      auto owner = vllm_ascend::op_api_detail::MakeExecTaskResourceOwner(
+          std::make_tuple(d0), exec, FakeWorkspace(&tr, 512),
+          [&tr](auto &p) noexcept { ReleaseTuple(p, tr); },
+          [](FakeExecutor *e) noexcept { MockAclDestroyAclOpExecutor(e); },
+          [&tr]() noexcept { ++tr.huge_mem_release; });
+
+      auto slot = vllm_ascend::op_api_detail::MakeTaskOwnerSlot(
+          std::move(owner), [&tr](auto &o) -> int {
+            TEST_CHECK(o.workspace.alive);
+            ++tr.ws_alive_during_exec;
+            ++tr.consumer_runs;
+            o.mark_executor_consumed();
+            delete o.executor;
+            o.executor = nullptr;
+            ++tr.exec_consumed;
+            o.release_post_exec();
+            return 0;
+          });
+      obs = slot;
+      auto cb = vllm_ascend::op_api_detail::MakeExecTaskCallback(
+          std::move(slot));
+      std::function<int()> acl_call(
+          GuaranteedHeapFunctor<decltype(cb)>(std::move(cb)));
+
+      // First copy succeeds into queue; second copy throws std::bad_alloc.
+      queued_copy = acl_call;
+      ScopedFailAlloc fail_alloc(true);
+      std::function<int()> second_copy_fail = acl_call;
+      (void)second_copy_fail;
+    } catch (const std::bad_alloc &) {
+      caught_bad_alloc = true;
+    }
+
+    TEST_CHECK(caught_bad_alloc);
+    TEST_CHECK(obs.use_count() == 1);
+    TEST_CHECK(queued_copy() == 0);
+    queued_copy = nullptr;
+    TEST_CHECK(tr.consumer_runs == 1);
+    TEST_CHECK(tr.ws_alive_during_exec == 1);
+    tr.assert_clean(/*expected_ops=*/1, /*expected_consumed=*/1,
+                    /*expected_destroyed=*/0);
+    TEST_CHECK(obs.expired());
+  }
+
+  // Subtest 3: exact ExecTaskCallback inside std::function<int()> copy under
+  // ScopedFailAlloc(true) (throws on libstdc++, zero-alloc SBO on libc++).
+  {
+    Tracker tr;
+    g_active_tracker = &tr;
+    std::weak_ptr<void> obs;
+    try {
+      ++tr.huge_mem_init;
+      auto uninit_guard = vllm_ascend::op_api_detail::MakeScopeGuard(
+          [&tr]() noexcept { ++tr.huge_mem_uninit; });
+      (void)uninit_guard;
+
+      FakeDesc *d0 = new FakeDesc{0};
+      tr.desc_created = 1;
+      FakeExecutor *exec = new FakeExecutor{90};
+      tr.exec_created = 1;
+
+      auto owner = vllm_ascend::op_api_detail::MakeExecTaskResourceOwner(
+          std::make_tuple(d0), exec, FakeWorkspace(&tr, 256),
+          [&tr](auto &p) noexcept { ReleaseTuple(p, tr); },
+          [](FakeExecutor *e) noexcept { MockAclDestroyAclOpExecutor(e); },
+          [&tr]() noexcept { ++tr.huge_mem_release; });
+
+      auto slot = vllm_ascend::op_api_detail::MakeTaskOwnerSlot(
+          std::move(owner), [](auto &) -> int { return 0; });
+      obs = slot;
+      std::function<int()> acl_call(
+          vllm_ascend::op_api_detail::MakeExecTaskCallback(std::move(slot)));
+
+      ScopedFailAlloc fail_alloc(true);
+      std::function<int()> maybe_oom_copy = acl_call;
+      maybe_oom_copy = nullptr;
+      acl_call = nullptr;
+    } catch (const std::bad_alloc &) {
+    }
+    tr.assert_clean(/*expected_ops=*/1, /*expected_consumed=*/0,
+                    /*expected_destroyed=*/1);
+    TEST_CHECK(obs.expired());
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1076,7 +1501,13 @@ int main() {
   TestSyncSuccessErrorAndRetry();
   TestCopyEnqueueAsyncSuccessAndError();
 
-  // 8. Candidate dlopen handle RAII: rejected close, accepted stays resident
+  // 8. Portable zero-allocation guarantees (a)-(d) + fallible PROC_FUNC
+  //    construction/copy std::bad_alloc failure-injection tests
+  TestZeroAllocGuarantees();
+  TestProcFuncConstructBadAllocBeforeDismiss();
+  TestStdFunctionCopyBadAlloc();
+
+  // 9. Candidate dlopen handle RAII: rejected close, accepted stays resident
   {
     int closed = 0;
     auto close_handle = [&closed](void *h) noexcept {
