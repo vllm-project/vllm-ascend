@@ -11,6 +11,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+from vllm.model_executor.models.utils import PPMissingLayer
 
 import vllm_ascend.models.step5.vl as step5_vl
 from vllm_ascend.models.step5.vl import AscendStep5ForConditionalGeneration
@@ -41,6 +42,23 @@ def _model_with_mapper(map_name):
     model = object.__new__(AscendStep5ForConditionalGeneration)
     model.hf_to_vllm_mapper = SimpleNamespace(_map_name=map_name)
     return model
+
+
+def test_embedding_span_reaches_language_model():
+    model = object.__new__(AscendStep5ForConditionalGeneration)
+    model.language_model = MagicMock()
+
+    model.set_embedding_num_tokens_padded(7)
+
+    model.language_model.set_embedding_num_tokens_padded.assert_called_once_with(7)
+
+
+def test_embedding_span_skips_missing_language_model():
+    model = object.__new__(AscendStep5ForConditionalGeneration)
+    torch.nn.Module.__init__(model)
+    model.language_model = PPMissingLayer()
+
+    model.set_embedding_num_tokens_padded(7)
 
 
 def test_load_weights_splits_language_stream_and_tower(loader_cls):
