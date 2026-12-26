@@ -27,12 +27,8 @@ int status(uint32_t rc, const char* operation) {
   if (rc) last_error = std::string(operation) + " rc=" + std::to_string(rc);
   return static_cast<int>(rc);
 }
-}  // namespace
-
-extern "C" {
-const char* engram_hixl_error() { return last_error.c_str(); }
-
-int engram_hixl_create_v2(const char* endpoint, int device, const char* port, const char* local_comm, void** result) {
+int create_engine(const char* endpoint, int device, const char* port, const char* local_comm,
+                  bool device_roce, void** result) {
   *result = nullptr;
   auto* state = new Engine{};
   state->device = device;
@@ -57,7 +53,14 @@ int engram_hixl_create_v2(const char* endpoint, int device, const char* port, co
         delete state;
         return -1;
       }
-      resource_config = "{\"comm_resource_config.listen_port\":" + std::to_string(value) + "}";
+      resource_config = "\"comm_resource_config.listen_port\":" + std::to_string(value);
+    }
+    if (device_roce) {
+      if (has_port) resource_config += ",";
+      resource_config += R"("comm_resource_config.protocol_desc":["roce:device"])";
+    }
+    if (!resource_config.empty()) {
+      resource_config = "{" + resource_config + "}";
       options[hixl::OPTION_GLOBAL_RESOURCE_CONFIG] = resource_config.c_str();
     }
     if (has_local_comm) {
@@ -112,6 +115,18 @@ int engram_hixl_create_v2(const char* endpoint, int device, const char* port, co
   if (rc) { delete state; return rc; }
   *result = state;
   return 0;
+}
+}  // namespace
+
+extern "C" {
+const char* engram_hixl_error() { return last_error.c_str(); }
+
+int engram_hixl_create_v2(const char* endpoint, int device, const char* port, const char* local_comm, void** result) {
+  return create_engine(endpoint, device, port, local_comm, false, result);
+}
+
+int engram_hixl_create_roce(const char* endpoint, int device, const char* port, void** result) {
+  return create_engine(endpoint, device, port, nullptr, true, result);
 }
 
 int engram_hixl_register(void* instance, uintptr_t address, size_t bytes, int host, void** handle) {
