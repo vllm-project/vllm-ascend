@@ -27,6 +27,7 @@ AscendRowParallelLinear and AscendColumnParallelLinear.
 
 import torch
 import torch.nn as nn
+import torch_npu
 from torch.nn.parameter import Parameter
 from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed import divide, get_tensor_model_parallel_rank
@@ -45,6 +46,7 @@ from vllm.model_executor.layers.quantization.base_config import QuantizationConf
 from vllm.model_executor.utils import replace_parameter, set_weight_attrs
 from vllm.utils.torch_utils import direct_register_custom_op
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.hardware_profile import HardwareCapability, WeightLayoutPolicy, get_current_hardware_profile
 from vllm_ascend.ops.linear_op import (
     apply_prequantized_column,
@@ -54,6 +56,7 @@ from vllm_ascend.ops.linear_op import (
 )
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.utils import (
+    ACL_FORMAT_FRACTAL_NZ,
     ASCEND_QUANTIZATION_METHOD,
     _should_trans_nz,
     is_internal_npu_format,
@@ -155,8 +158,18 @@ class AscendUnquantizedLinearMethod(WeightSwitchMixin, UnquantizedLinearMethod):
             # 310P torch_npu rejects FRACTAL_NZ matmul when the weight-side
             # matrix has n=1 or k=1. Keep scalar gates such as Qwen MoE's
             # shared_expert_gate in ND format, leaving non-310P policy intact.
-            if not keep_nd_weight:
-                layer.weight.data = maybe_trans_nz(layer.weight.data)
+            weight = layer.weight.data
+            if (
+                getattr(layer, "prefer_bf16_nz", False)
+                and not weight.is_meta
+                and weight.dtype == torch.bfloat16
+                and all(dim % 16 == 0 for dim in weight.shape)
+                and get_ascend_config().weight_nz_mode == 1
+            ):
+                # Aligned BF16 matrices need no padding in the 16x16 NZ tiles.
+                layer.weight.data = torch_npu.npu_format_cast(weight, ACL_FORMAT_FRACTAL_NZ)
+            elif not keep_nd_weight:
+                layer.weight.data = maybe_trans_nz(weight)
 
     def apply(
         self,

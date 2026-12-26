@@ -86,6 +86,20 @@ class TestAscendUnquantizedLinearMethod(TestBase):
         self.layer.precast_fp32_weight = False
         self.layer.skip_weight_nz_conversion = False
 
+    @patch("torch_npu.npu_format_cast")
+    def test_aligned_bf16_nz_preference(self, cast):
+        for mode, width, prefer in ((1, 32, True), (1, 31, True), (0, 32, True), (1, 32, False)):
+            self.layer.weight.data = torch.empty(64, width, dtype=torch.bfloat16)
+            self.layer.prefer_bf16_nz = prefer
+            config = SimpleNamespace(weight_nz_mode=mode)
+            with (
+                patch.object(linear, "get_ascend_config", return_value=config),
+                patch("vllm_ascend.utils.get_ascend_config", return_value=config),
+            ):
+                self.method.process_weights_after_loading(self.layer)
+            self.assertEqual(cast.called, (mode, width, prefer) == (1, 32, True))
+            cast.reset_mock()
+
     @patch("vllm_ascend.utils.get_ascend_config")
     @mock.patch("torch_npu.npu_format_cast")
     def test_process_weights_after_loading_with_nz_modes(self, mock_format_cast, mock_get_config):

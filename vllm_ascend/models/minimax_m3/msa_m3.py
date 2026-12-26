@@ -1775,6 +1775,11 @@ class AscendMiniMaxM3QKVParallelLinearWithIndexer(QKVParallelLinear):
         else:
             self.num_kv_heads = divide(self.total_num_kv_heads, tp_size)
             self.num_kv_head_replicas = 1
+        # Indexer CP replicates index Q in this projection. Keep the output
+        # projection and ordinary TP layers on their existing layout policy.
+        self.prefer_bf16_nz = replicate_index_query and get_current_hardware_profile().supports(
+            HardwareCapability.NATIVE_INT8_SPARSE
+        )
         self.num_index_heads = self.total_num_index_heads if replicate_index_query else self.num_kv_heads
         self.num_index_head_replicas = tp_size if replicate_index_query else self.num_kv_head_replicas
         # #63752: this class bypasses StackedColumnParallelLinear.__init__.
