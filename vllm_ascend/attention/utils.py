@@ -513,6 +513,9 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     # into its per-group tensors. ``None`` when the step is not PCP-partitioned.
     pcp_context: "AscendPCPAttentionContext | None" = None
     pcp_cache_group_idx: int | None = None
+    recurrent_pcp_permutations: dict[tuple, tuple[torch.Tensor, ...]] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     # Target verification and the initial draft pass both use index zero.
     draft_index: int = 0

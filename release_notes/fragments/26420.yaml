@@ -1,0 +1,8 @@
+pr: 26420
+entries:
+  - category: performance
+    text: >-
+      Reduced token reordering overhead during eager prefill for models such as
+      Qwen3.5-397B on A3 with prefill context parallelism. Recurrent cache
+      groups with the same token layout now build their indices and masks once
+      per step.
