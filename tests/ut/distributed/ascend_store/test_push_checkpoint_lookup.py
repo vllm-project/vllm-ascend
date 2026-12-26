@@ -73,7 +73,7 @@ def test_pool_lookup_bounds_hit_by_retained_window_start(
         request.kv_transfer_params = {"do_remote_decode": True, "prefix_cache_checkpoint_tokens": checkpoint}
         if window_start is not None:
             request.kv_transfer_params["retained_window_start"] = window_start
-        result = scheduler._lookup_external_hit_tokens_bounded(request, computed)
+        result = scheduler._lookup_external_hit_tokens(request, computed)
         if expected_limit is not None and computed >= expected_limit:
             assert result is None
             lookup.assert_not_called()
