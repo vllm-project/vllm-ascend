@@ -52,17 +52,10 @@ QWEN_FA3_TARGETS = frozenset(
 )
 
 
-def _is_qwen_gqa_spec(config: VllmConfig, model_tag: str | None) -> bool:
+def _is_qwen_gqa_spec(config: VllmConfig, model_tag: str | None, architectures: list[str]) -> bool:
     """Match GQA target and draft layers while the loader retains the target config."""
     spec = config.speculative_config
-    if spec is None or spec.draft_model_config is None:
-        return False
-    architectures = config.model_config.hf_config.architectures or ()
-    if (
-        QWEN_FA3_TARGETS.isdisjoint(architectures)
-        or not QWEN4_GDN_ARCHITECTURES.isdisjoint(architectures)
-        or not is_gqa_backend(config)
-    ):
+    if not QWEN4_GDN_ARCHITECTURES.isdisjoint(architectures) or not is_gqa_backend(config):
         return False
 
     drafts = spec.draft_model_config.architectures or ()
@@ -107,11 +100,16 @@ def _is_supported_flash_attn_draft(spec: SpeculativeConfig, model_tag: str | Non
 
 def supports_qwen_cann_flash_attn(config: VllmConfig, model_tag: str | None) -> bool:
     """Share A5 eligibility between layer selection and the runner's length policy."""
+    spec = config.speculative_config
+    if spec is None or spec.draft_model_config is None:
+        return False
+    architectures = config.model_config.hf_config.architectures or []
     return (
-        _is_qwen_gqa_spec(config, model_tag)
+        not QWEN_FA3_TARGETS.isdisjoint(architectures)
+        and _is_qwen_gqa_spec(config, model_tag, architectures)
         and _validate_fa3_global_constraints(config, allow_local_draft=False)
         and config.parallel_config.prefill_context_parallel_size == 1
-        and not getattr(config.speculative_config, "enable_adaptive_verification", False)
+        and not getattr(spec, "enable_adaptive_verification", False)
     )
 
 
@@ -281,7 +279,9 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
         and _is_supported_flash_attn_draft(spec, model_tag)
         and not getattr(selector, "use_pcp", False)
     )
-    if not (local_glm_dflash or _uses_minimax_fa3(config) or _uses_step5_fa3(config) or _uses_qwen_fa3(config)):
+    if not (
+        local_glm_dflash or _uses_minimax_fa3(config) or _uses_step5_fa3(config) or _uses_qwen_fa3(config, model_tag)
+    ):
         return False
     return (
         config.cache_config.cache_dtype in ("auto", "float16", "bfloat16")
@@ -318,10 +318,8 @@ def _uses_minimax_fa3(config) -> bool:
     )
 
 
-def _uses_qwen_fa3(config: VllmConfig) -> bool:
-    from vllm.compilation import backends
-
-    architectures = config.model_config.hf_config.architectures or ()
+def _uses_qwen_fa3(config: VllmConfig, model_tag: str | None) -> bool:
+    architectures = config.model_config.hf_config.architectures or []
     models = get_current_hardware_profile().flash_attn_npu_3_models
     if FlashAttentionNpu3Model.QWEN3 in models and "Qwen3ForCausalLM" in architectures:
         return True
@@ -329,8 +327,7 @@ def _uses_qwen_fa3(config: VllmConfig) -> bool:
     targets = QWEN_FA3_TARGETS.intersection(architectures)
     if FlashAttentionNpu3Model.QWEN not in models or not targets:
         return False
-    model_tag = getattr(backends, "model_tag", None)
-    if _is_qwen_gqa_spec(config, model_tag):
+    if _is_qwen_gqa_spec(config, model_tag, architectures):
         return True
 
     # Preserve existing DFlash2 support independently of GQA head metadata.
