@@ -9,7 +9,8 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor, MLAAttentionSpec
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, FullAttentionManager, MambaManager
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheTensor, MLAAttentionSpec
 
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
@@ -36,8 +37,10 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import (
 )
 
 from .mooncake.helpers import (
+    make_attention_spec,
     make_circular_spec,
     make_full_spec,
+    make_group,
     make_mamba_spec,
     make_metadata_groups,
     make_pp_metadata,
@@ -232,6 +235,7 @@ def test_hisparse_token_major_attention_bytes(heads, mode):
         worker.nhd_layers = ("attention",)
         worker.layer_name_to_spec_index = {"attention": 0}
         worker.kv_cache_specs = [spec]
+        worker.kv_cache_config = NS(kv_cache_groups=[make_group(spec)])
         worker.tp_size = worker.pcp_size = worker.dcp_size = 1
         worker.tp_rank = worker.pcp_rank = worker.dcp_rank = 0
         assert worker._compute_transfer_partition(
@@ -382,6 +386,7 @@ def test_qsa_push_maps_two_indexer_pages(indexer_layout):
     worker._layer_indices = worker.layer_name_to_spec_index = {"indexer": 0}
     worker.dcp_size = 1
     worker.kv_cache_specs = [_qsa_indexer_spec(512)]
+    worker.kv_cache_config = NS(kv_cache_groups=[make_group(worker.kv_cache_specs[0])])
     worker.transfer_metadata = make_transfer_metadata(layer_block_sizes=[512])
     pp = make_pp_metadata(
         layer_names=["indexer"],
@@ -688,8 +693,8 @@ def qsa_pd_cache():
     groups = [
         KVCacheGroupSpec(["source"], make_full_spec(), host_resident=True, role="hisparse_source"),
         KVCacheGroupSpec(["indexer"], make_sfa_indexer_spec(), role="hisparse_indexer"),
-        KVCacheGroupSpec(["ring"], make_circular_spec()),
-        KVCacheGroupSpec(["gdn"], make_mamba_spec()),
+        KVCacheGroup.from_layers({"ring": CircularBufferManager.layer_config(make_attention_spec())}),
+        KVCacheGroup.from_layers({"gdn": MambaManager.layer_config(make_mamba_spec())}),
     ]
     return NS(kv_cache_groups=groups, host_group_ids=(0,), hisparse_host_num_blocks=4, hisparse_shared_host_pool=False)
 
@@ -704,9 +709,17 @@ def test_qsa_pd_requires_all_state_owners(qsa_pd_cache, state, missing):
         groups.append(KVCacheGroupSpec(["unrelated"], make_full_spec()))
         error = "raw-key ring and GDN state"
     else:
-        groups.append(replace(owner, layer_names=["other"], enable_kv_transfer=False))
+        groups.append(replace(owner, kv_cache_specs={"other": owner.kv_cache_specs[state]}, enable_kv_transfer=False))
         error = "state transfer for layer 'other'"
     with pytest.raises(ValueError, match=error):
+        validate_hisparse_pd_config(NS(is_kv_consumer=True), qsa_pd_cache, qsa=True)
+
+
+def test_qsa_pd_requires_ring_policy_even_with_the_same_attention_layout(qsa_pd_cache):
+    ring = qsa_pd_cache.kv_cache_groups[2]
+    validate_hisparse_pd_config(NS(is_kv_consumer=True), qsa_pd_cache, qsa=True)
+    qsa_pd_cache.kv_cache_groups[2] = replace(ring, manager_config=FullAttentionManager.config())
+    with pytest.raises(ValueError, match="raw-key ring and GDN state"):
         validate_hisparse_pd_config(NS(is_kv_consumer=True), qsa_pd_cache, qsa=True)
 
 
@@ -900,10 +913,12 @@ def _push_addresses(layer, spec, requests, src, dst, sizes_p, sizes_d, strides_p
     worker._layer_indices = {layer: 0}
     worker.layer_name_to_spec_index = {layer: 0}
     worker.kv_cache_specs = [spec]
+    worker.kv_cache_config = NS(kv_cache_groups=[make_group(spec)])
     worker.vllm_config = NS(model_config=NS())
     worker.transfer_metadata = NS(
         layer_names=[layer],
         nhd_layers=(layer,) if nhd else (),
+        group_indices=[0],
         kv_caches_base_addr=[[ctypes.addressof(buf) for buf in src]],
         block_lens=[sizes_p],
         block_shapes=[[(spec.block_size, size // spec.block_size) for size in sizes_p]],
@@ -938,7 +953,7 @@ def _push_addresses(layer, spec, requests, src, dst, sizes_p, sizes_d, strides_p
 @pytest.mark.parametrize("nhd", [False, True])
 def test_qsa_push_interleaves_partial_kv_rows_in_host_page(heads, start, end, nhd):
     tokens, width, padding = 4, 2, 16
-    spec = replace(make_full_spec(block_size=tokens), num_kv_heads=heads, head_size=1, head_size_v=1)
+    spec = replace(make_attention_spec(block_size=tokens), num_kv_heads=heads, head_size=1, head_size_v=1)
     # Reference data is token-major [page, token, head, component, byte].
     rows = np.random.default_rng(42).integers(256, size=(2, tokens, heads, 2, width), dtype=np.uint8)
     planes = [rows[:, :, :, component] for component in range(2)]
@@ -962,6 +977,14 @@ def test_qsa_push_interleaves_partial_kv_rows_in_host_page(heads, start, end, nh
         offset = [2, 0][page] * d_stride + row * row_bytes
         expected[offset : offset + row_bytes] = rows[page, row].tobytes()
     assert dst.raw[: len(expected)] == expected
+
+
+def test_qsa_push_rejects_invalid_native_layout():
+    spec = replace(make_attention_spec(block_size=4), num_kv_heads=1, head_size=1, head_size_v=1)
+    src = [ctypes.create_string_buffer(16)]
+    dst = [ctypes.create_string_buffer(16)]
+    with pytest.raises(ValueError, match="separate K and V planes for full attention"):
+        _push_addresses("main", spec, [], src, dst, [16], [16], [16], [16])
 
 
 @pytest.mark.parametrize("packed", [False, True])

@@ -1353,8 +1353,6 @@ def test_packed_swa_uses_public_pd_tail_and_mapping(prompt_tokens):
         model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="hy_v4_flash"))
     )
     producer.kv_cache_groups = [group]
-    producer.group_unique_specs = [[spec]]
-    producer.group_block_size = [64]
     producer.dcp_size = 1
     producer.kv_cache_config = SimpleNamespace(hash_block_size=64)
     producer.vllm_config.num_hash_lookahead_tokens = 0
@@ -1384,6 +1382,7 @@ def test_packed_swa_uses_public_pd_tail_and_mapping(prompt_tokens):
     local_pages = (prompt_tokens + 63) // 64 + 1  # Include Decode lookahead allocation.
     local_full = list(range(100, 100 + local_pages))
     consumer = MooncakePullRecvingThread.__new__(MooncakePullRecvingThread)
+    consumer.kv_cache_config = SimpleNamespace(kv_cache_groups=[group])
     consumer.dcp_size = 1
     consumer.dcp_rank = 0
     starts = sorted({min(pages, max(first_required, cached_pages)) for cached_pages in (0, 1, 8)})

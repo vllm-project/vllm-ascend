@@ -22,6 +22,8 @@ import unittest
 from copy import copy
 from ctypes import addressof, c_ubyte, string_at
 from itertools import product
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock, call, mock_open, patch
 from uuid import uuid4
@@ -38,6 +40,7 @@ from vllm.config.model import ModelConfig
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncCalculator
 from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
@@ -266,6 +269,9 @@ def make_worker(
     hybrid_without_prefix=False,
 ):
     module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker"
+    # Worker behavior must not depend on the host's mounted driver. Backend
+    # compatibility tests exercise the version gate separately.
+    start_patch(test, f"{module}.open", mock_open(read_data="Version=26.1.0\n"), create=True)
     start_patch(test, f"{module}.get_tensor_model_parallel_rank", return_value=tp_rank)
     start_patch(test, f"{module}.get_tensor_model_parallel_world_size", return_value=tp_size)
     pp_group = SimpleNamespace(rank_in_group=pp_rank, cpu_group=object())
@@ -2673,9 +2679,15 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
             speculative_config=mtp,
             attention_config=SimpleNamespace(hisparse_config=SimpleNamespace(eager_host_mirror=True)),
         )
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        settings = Path(temp.name) / "worker.conf"
+        settings.write_text(
+            "ock.mmc.local_service.protocol=host_tcp\nock.mmc.local_service.dram.size=0GB\n", encoding="utf-8"
+        )
         with (
+            patch.dict("os.environ", {"MMC_LOCAL_CONFIG_PATH": str(settings)}),
             patch.object(HiSparseConnector, "__init__", initialize_hisparse),
-            patch.object(MemcacheBackend, "validate_hisparse_colocated_config"),
             patch.object(ascend_store_connector, "create_kv_pool_worker", return_value=worker),
             patch.object(ascend_store_connector, "create_kv_pool_scheduler"),
             patch("vllm.distributed.parallel_state.get_node_count", return_value=1),
@@ -4913,6 +4925,8 @@ class TestKVPoolWorkerTpMismatch(unittest.TestCase):
         *,
         tp_size=2,
         tp_rank=0,
+        pcp_rank=0,
+        pcp_size=1,
         kv_role="kv_consumer",
         extra_config=None,
         num_kv_heads=8,
@@ -4924,6 +4938,8 @@ class TestKVPoolWorkerTpMismatch(unittest.TestCase):
             self,
             tp_size=tp_size,
             tp_rank=tp_rank,
+            pcp_rank=pcp_rank,
+            pcp_size=pcp_size,
             kv_role=kv_role,
             extra_config=extra_config,
             num_kv_heads=num_kv_heads,
@@ -4934,9 +4950,11 @@ class TestKVPoolWorkerTpMismatch(unittest.TestCase):
             use_mla=use_mla,
         )
 
-    def _make_strided_worker(self, tp_rank=0):
+    def _make_strided_worker(self, tp_rank=0, *, pcp_rank=0, pcp_size=1):
         worker = self._make_worker(
             tp_rank=tp_rank,
+            pcp_rank=pcp_rank,
+            pcp_size=pcp_size,
             extra_config={"backend": "mooncake", "prefill_tp_size": 4},
         )
         worker.block_size = 4
@@ -5122,22 +5140,22 @@ class TestKVPoolWorkerTpMismatch(unittest.TestCase):
                 with self.subTest(pcp_size=pcp_size, tp_rank=tp_rank, saved_offset=saved_offset):
                     written = []
                     for pcp_rank in range(pcp_size):
-                        worker = self._make_strided_worker(tp_rank=tp_rank)
-                        worker.pcp_rank, worker.pcp_size = pcp_rank, pcp_size
+                        worker = self._make_strided_worker(tp_rank, pcp_rank=pcp_rank, pcp_size=pcp_size)
                         worker.enable_kv_events = True
-                        send_thread = MagicMock(spec=KVCacheStoreSendingThread)
-                        send_thread.is_live_store_job.return_value = True
-                        send_thread.get_saved_offset.return_value = saved_offset
-                        # Production resolves sharding via the sending thread;
-                        # mirror the non-DCP PCP rotation (put_step == 1) here.
-                        send_thread.block_write_sharding.return_value = (pcp_rank, pcp_size)
-                        send_thread.check_keys_exist.side_effect = lambda keys, req_id=None: [0] * len(keys)
-                        send_thread.get_event_token_ids.side_effect = lambda req, start, end: req.get_event_token_ids(
-                            start, end
+                        store = worker.m_store
+                        store.exists.side_effect = lambda keys: [0] * len(keys)
+                        store.put.side_effect = lambda keys, *_: [True] * len(keys)
+                        sender = KVCacheStoreSendingThread(
+                            store,
+                            worker.token_database,
+                            4,
+                            tp_rank=tp_rank,
+                            tp_size=2,
+                            pcp_rank=pcp_rank,
+                            pcp_size=pcp_size,
+                            enable_kv_event=True,
                         )
-                        worker.kv_send_thread = send_thread
-                        worker.m_store = MagicMock()
-                        worker.m_store.put.side_effect = lambda keys, addrs, sizes, session_ids=None: [True] * len(keys)
+                        worker.kv_send_thread = sender
                         req = ReqMeta(
                             req_id="r1",
                             token_len_chunk=8,
@@ -5147,16 +5165,18 @@ class TestKVPoolWorkerTpMismatch(unittest.TestCase):
                             save_start_token=saved_offset,
                             original_block_size=4,
                         )
-                        worker._store_kv_tp_mismatch(req)
+                        sender.add_stored_request(req)
+                        sender.record_saved_offset(req, saved_offset)
+                        self.assertTrue(worker._store_kv_tp_mismatch(req))
+                        events = sender.get_kv_events()
                         expected_blocks = [
                             i for i in range(2) if i % pcp_size == pcp_rank and (i + 1) * 4 > saved_offset
                         ]
                         if expected_blocks:
-                            keys = worker.m_store.put.call_args.args[0]
+                            keys = store.put.call_args.args[0]
                             self.assertEqual(len(keys), 2 * len(expected_blocks))
-                            self.assertEqual(worker.m_store.put.call_args.args[3], ["r1"] * len(keys))
+                            self.assertEqual(store.put.call_args.args[3], ["r1"] * len(keys))
                             written.extend(keys)
-                            events = worker.kv_send_thread.update_kv_event.call_args.args[0]
                             self.assertEqual(len(events), len(expected_blocks))
                             for event, block_idx in zip(events, expected_blocks, strict=True):
                                 self.assertEqual(
@@ -5168,9 +5188,9 @@ class TestKVPoolWorkerTpMismatch(unittest.TestCase):
                                 )
                                 self.assertEqual(event.token_ids, list(range(block_idx * 4, (block_idx + 1) * 4)))
                         else:
-                            worker.m_store.put.assert_not_called()
-                            worker.kv_send_thread.update_kv_event.assert_not_called()
-                        send_thread.finish_store_job.assert_not_called()
+                            store.put.assert_not_called()
+                            self.assertEqual(events, [])
+                        self.assertTrue(sender.is_live_store_job(req))
                     expected_key_count = 2 * (2 - saved_offset // 4)
                     self.assertEqual(len(written), expected_key_count)
                     self.assertEqual(len(set(written)), expected_key_count)
@@ -5769,7 +5789,11 @@ class TestLazyInitGate(unittest.TestCase):
         worker = KVPoolWorker.__new__(KVPoolWorker)
         worker.backend = "mooncake"
         worker.backend_name = worker.backend
-        worker.kv_cache_config = kv_cache_config
+        worker.kv_cache_config = (
+            kv_cache_config
+            if kv_cache_config is not None
+            else KVCacheConfig(num_blocks=1, kv_cache_tensors=[], kv_cache_groups=[])
+        )
         worker.kv_role = role
         worker.use_compress = use_compress
         worker.use_sparse = use_sparse
