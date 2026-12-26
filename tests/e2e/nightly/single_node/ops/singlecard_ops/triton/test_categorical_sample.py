@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import gc
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -10,6 +11,7 @@ import torch_npu  # noqa: F401
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.sample import categorical_sample as categorical_sample_module
 from vllm_ascend.ops.triton.sample.categorical_sample import categorical_sample
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
@@ -888,6 +890,85 @@ def test_categorical_sample_fused_matches_two_kernel_path(monkeypatch):
     torch.testing.assert_close(sampled_fused, sampled_two_kernel, rtol=0, atol=0)
 
 
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A2, reason="Requires Ascend A2")
+@pytest.mark.parametrize(
+    "dtype,cache_dtype",
+    [
+        (torch.float32, torch.float32),
+        (torch.float32, torch.bfloat16),
+        (torch.float16, torch.float16),
+        (torch.bfloat16, torch.bfloat16),
+    ],
+)
+def test_categorical_sample_skip_greedy_mass_replay(monkeypatch, dtype, cache_dtype):
+    """Greedy/random transitions must preserve sampled ids and raw draft-cache writes."""
+    torch.manual_seed(123)
+    vocab_size = 8193
+    logits = torch.randn(6, vocab_size, dtype=dtype, device=DEVICE)
+    logits[0].fill_(float("-inf"))
+    logits[0, 8191:] = 3
+    logits[1].fill_(float("-inf"))
+    logits[3].fill_(float("-inf"))
+    logits[3, 1024] = 4
+    logits[4, -1] = 10
+    logits[5, -1] = 10
+    mapping = torch.tensor([0, 1, 2, 3, -1, 4], dtype=torch.int32, device=DEVICE)
+    temperature = torch.tensor([0.0, 0.0, 0.85, 0.7, 0.0], dtype=torch.float32, device=DEVICE)
+    seed, pos = _seed_and_pos(6, 5)
+    columns = torch.tensor([0, 1, 0, 1, 1, 0], dtype=torch.int32, device=DEVICE)
+    cache = torch.full((5, 2, vocab_size + 7), -123.0, dtype=cache_dtype, device=DEVICE)
+    reference_cache = cache.clone()
+    profile = get_current_hardware_profile()
+    capability = HardwareCapability.FUSED_CATEGORICAL_SKIP_GREEDY_MASS
+    assert profile.supports(capability)
+    original_profile = replace(profile, capabilities=profile.capabilities - {capability})
+
+    def sample(cache_buffer):
+        return _sample(
+            logits,
+            mapping,
+            temperature,
+            seed,
+            pos,
+            apply_temperature=True,
+            is_drafting=True,
+            logits_cache=cache_buffer,
+            logits_cache_col=columns,
+        )
+
+    def check(actual):
+        with monkeypatch.context() as context:
+            context.setattr(categorical_sample_module, "get_current_hardware_profile", lambda: original_profile)
+            reference = sample(reference_cache)
+        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+        torch.testing.assert_close(cache, reference_cache, rtol=0, atol=0)
+        # Independently check greedy tie-breaking, padded rows and cache padding.
+        logits_cpu, mapping_cpu, temp_cpu = logits.cpu(), mapping.cpu(), temperature.cpu()
+        for row, req in enumerate(mapping_cpu.tolist()):
+            if req < 0 or temp_cpu[req] == 0:
+                assert actual[row].item() == logits_cpu[row].argmax().item()
+            if req >= 0:
+                torch.testing.assert_close(
+                    cache[req, columns[row].item(), :vocab_size], logits[row].to(cache_dtype), rtol=0, atol=0
+                )
+        assert torch.all(cache[:, :, vocab_size:] == -123).item()
+        assert torch.all(cache[4, 1] == -123).item()
+
+    actual = sample(cache)
+    check(actual)
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        captured = sample(cache)
+    # Switch a greedy row to random and a random row to greedy without recompilation.
+    temperature[0] = 0.75
+    temperature[2] = 0.0
+    logits[2, -1] = 20
+    pos.add_(1)
+    graph.replay()
+    check(captured)
+
+
 @pytest.mark.skipif(
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
     reason="Requires Ascend A2/A3",
@@ -1041,7 +1122,9 @@ def test_categorical_sample_fused_dispatch(monkeypatch, vocab_size, num_tokens, 
     )
     seed, pos = _seed_and_pos(num_tokens, num_tokens)
 
-    profile = SimpleNamespace(supports=lambda _: capability_enabled)
+    profile = SimpleNamespace(
+        supports=lambda capability: capability_enabled and capability == HardwareCapability.FUSED_CATEGORICAL_SAMPLING
+    )
     monkeypatch.setattr(categorical_sample_module, "get_current_hardware_profile", lambda: profile)
     # Four vector cores leave the 64-token case above the old batch threshold.
     monkeypatch.setattr(categorical_sample_module, "_get_vectorcore_num", lambda: 4)
