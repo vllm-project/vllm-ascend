@@ -38,7 +38,7 @@ def _make_runner(max_num_reqs=8, decode_query_len=2, vocab=6):
     runner.kv_block_zeroer = None
     runner.input_buffers = SimpleNamespace(dummy_num_tokens=None)
     runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE)
-    runner.vllm_config = MagicMock()
+    runner.vllm_config = MagicMock(speculative_config=None)
     runner.adaptive_verification = None
     runner.max_num_reqs = max_num_reqs
     runner.decode_query_len = decode_query_len
@@ -60,7 +60,6 @@ def _make_runner(max_num_reqs=8, decode_query_len=2, vocab=6):
         dummy_sampler_run=lambda *args, **kwargs: False,
     )
     runner.kvpp = MagicMock()
-    runner.ascend_config = SimpleNamespace(scheduler_config=SimpleNamespace())
     runner.model = MagicMock()
     runner.model.compute_logits.side_effect = lambda x: torch.zeros(x.shape[0], vocab)
     runner.sampler = create_autospec(Sampler, instance=True)
@@ -71,6 +70,7 @@ def _make_runner(max_num_reqs=8, decode_query_len=2, vocab=6):
     # The production initializer always defines this field; mirror that
     # contract in this bare CPU-only fixture.
     runner.batch_sharder = None
+    runner.draft_early_exit = None
     runner.structured_outputs_worker = create_autospec(StructuredOutputsWorker, instance=True)
     return runner
 

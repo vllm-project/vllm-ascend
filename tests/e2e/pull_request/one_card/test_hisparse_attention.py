@@ -172,6 +172,8 @@ def test_c8_attention_uses_existing_native_operator(strided, capture, index_mode
     impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
     impl.enable_sparse_sfa_c8 = True
     impl.kv_lora_rank = 512
+    impl.qk_rope_head_dim = 64
+    impl.sfa_qsfa_packed_kv_head_dim = 656
     impl.scale = 1 / math.sqrt(576)
     impl._c8_length_workspace = lambda: (query_end, key_length)
 
@@ -272,6 +274,7 @@ def test_preprocess_writes_hisparse_mapping_once(cache_dtype, capture, monkeypat
     impl.c8_cache_dtype = torch.float8_e4m3fn
     impl.sfa_qsfa_tile_size = 128
     impl.kv_lora_rank, impl.qk_rope_head_dim, impl.num_kv_heads = 512, 64, 1
+    impl.sfa_qsfa_packed_kv_head_dim = width
     impl._kv_staging_capacity = block
     impl._kv_workspace = lambda dtype: scratch
     impl.kv_a_layernorm = SimpleNamespace(weight=gamma, variance_epsilon=1e-5)
@@ -349,6 +352,7 @@ def test_c8_prolog_keeps_parent_outputs_and_hisparse_destination(rows, capture, 
     from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
     from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
     from vllm_ascend.quantization.methods import AscendW8A8MXFP8DynamicLinearMethod
+    from vllm_ascend.utils import vllm_version_is
 
     torch.manual_seed(71)
     device, block, width = "npu", 128, 656
@@ -358,6 +362,7 @@ def test_c8_prolog_keeps_parent_outputs_and_hisparse_destination(rows, capture, 
     impl.enable_sparse_sfa_c8 = True
     impl.c8_cache_dtype = torch.float8_e4m3fn
     impl.q_lora_rank, impl.kv_lora_rank, impl.qk_rope_head_dim = 2048, 512, 64
+    impl.sfa_qsfa_packed_kv_head_dim = width
     impl.local_num_heads, impl.has_indexer = 8, True
     impl.is_pcp_decode_sharded = False
     impl.is_kv_consumer, impl.rl_weight_update_enabled = False, False
@@ -399,8 +404,14 @@ def test_c8_prolog_keeps_parent_outputs_and_hisparse_destination(rows, capture, 
         block_table=torch.empty(0, dtype=torch.int32, device=device),
         slot_mapping=slots,
     )
-    cache.dummy_batch = True  # This component test has no Host-mirror connector.
-    cache.num_actual_tokens = rows
+    # This component test has no Host-mirror connector.
+    if vllm_version_is("0.35.0"):
+        cache.dummy_batch = True
+        cache.num_actual_tokens = rows
+    else:
+        from vllm.v1.hisparse.runtime import HiSparseForwardState
+
+        cache._forwards[None] = HiSparseForwardState(dummy_batch=True, num_actual_tokens=rows)
     impl.hisparse_cache = cache
     metadata = SimpleNamespace(
         pcp_partitioned=False,
@@ -447,7 +458,10 @@ def test_c8_prolog_keeps_parent_outputs_and_hisparse_destination(rows, capture, 
                 )
             )
             if not capture:
-                cache.num_actual_tokens = valid
+                if vllm_version_is("0.35.0"):
+                    cache.num_actual_tokens = valid
+                else:
+                    cache._forwards[None] = HiSparseForwardState(dummy_batch=True, num_actual_tokens=valid)
             raw.fill_(90)
             if graph is None:
                 actual = forward()

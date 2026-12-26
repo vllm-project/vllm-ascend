@@ -47,15 +47,6 @@ from vllm_ascend.worker.v2.spec_decode.target_dependent_ar import (
 
 
 @pytest.fixture(autouse=True)
-def _stub_pp_group(monkeypatch):
-    monkeypatch.setattr(
-        "vllm.v1.worker.gpu.spec_decode.utils.get_pp_group",
-        lambda: SimpleNamespace(world_size=1),
-        raising=False,
-    )
-
-
-@pytest.fixture(autouse=True)
 def _stub_ascend_config(monkeypatch):
     # Speculators built through the real __init__ read the global ascend
     # config during the lmhead TP construction-time validation; the stub
@@ -71,19 +62,6 @@ def _stub_ascend_config(monkeypatch):
             ascend_compilation_config=object(),
             eplb_config=object(),
         ),
-    )
-
-
-def _fake_config_replace(config, **changes):
-    values = vars(config).copy()
-    values.update(changes)
-    return SimpleNamespace(**values)
-
-
-def _config(additional_config, pp_size=2):
-    return SimpleNamespace(
-        parallel_config=SimpleNamespace(pipeline_parallel_size=pp_size),
-        additional_config=additional_config,
     )
 
 
@@ -272,8 +250,8 @@ def test_dspark_preserves_shared_engram_config(eplb_worker_config, pool):
     from vllm.v1.worker.gpu.spec_decode.dspark.utils import dspark_draft_supports_eplb
 
     from vllm_ascend.ascend_config import draft_config_context, normalize_engram_config
+    from vllm_ascend.models.config import _validate_engram_config
     from vllm_ascend.patch.platform.patch_eplb import _clear_auto_selected
-    from vllm_ascend.platform import _validate_engram_config
 
     config = eplb_worker_config
     config.model_config._architecture = "DeepseekV41ForCausalLM"

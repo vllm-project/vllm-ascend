@@ -34,9 +34,9 @@ permissions:
 jobs:
   cherry-pick:
     name: Cherry-pick PR to target branch
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     steps:
       - name: Check user authorization
         id: auth
@@ -122,6 +122,7 @@ jobs:
       - name: Checkout repo
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           token: ${{ secrets.PAT_TOKEN }}
           fetch-depth: 0
 

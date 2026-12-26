@@ -24,30 +24,11 @@ from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import MemorySnapshot, memory_profiling
 from vllm.utils.torch_utils import set_random_seed  # noqa: E402
 
-# KV-cache planning lives in kv_cache_planning on both supported versions.
-from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
-
-from vllm_ascend._310p.kv_cache_sharing import get_310p_shared_cache_slots
 from vllm_ascend.utils import is_rc_device
 from vllm_ascend.worker.worker import NPUWorker, init_workspace_manager
 
 
 class NPUWorker310(NPUWorker):
-    def _scale_kv_cache_memory_for_multi_group(self, available_memory: int) -> int:
-        layers = self.get_kv_cache_layer_configs()
-        layout_resolver = getattr(self.vllm_config.cache_config, "get_resolved_kv_cache_layout", None)
-        if isinstance(layers, dict) and callable(layout_resolver):
-            groups = get_kv_cache_groups(self.vllm_config, layers)
-            share_slots = get_310p_shared_cache_slots(groups, layout_resolver()) if groups else {}
-        else:
-            share_slots = {}
-        if share_slots:
-            # Both 310P runners alias compatible Mamba groups at each slot,
-            # matching the v0.28 shared_by allocation.
-            logger.info_once("310P reuses uniform KV cache group slots without extra budget scaling.", scope="local")
-            return available_memory
-        return super()._scale_kv_cache_memory_for_multi_group(available_memory)
-
     def _create_model_runner(self):
         from vllm_ascend._310p.worker.v2.model_runner import NPUModelRunner310V2
 
@@ -126,10 +107,6 @@ class NPUWorker310(NPUWorker):
             self.available_kv_cache_memory_bytes = (self.requested_memory - (vm.total - vm.available)) // 2
         else:
             self.available_kv_cache_memory_bytes = (self.requested_memory - profile_result.non_kv_cache_memory) // 2
-
-        self.available_kv_cache_memory_bytes = self._scale_kv_cache_memory_for_multi_group(
-            self.available_kv_cache_memory_bytes,
-        )
 
         logger.debug(profile_result)
         logger.info_once(

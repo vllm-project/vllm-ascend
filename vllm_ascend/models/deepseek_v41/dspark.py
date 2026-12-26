@@ -10,7 +10,6 @@ import torch
 import torch.nn as nn
 import vllm.envs as envs
 from transformers import PretrainedConfig
-from vllm.compilation.decorators import support_torch_compile
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
@@ -46,7 +45,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
 from vllm_ascend.models.deepseek_v4.dspark import (
     _context_kv_layer_modules,
     _duplicate_context_wkv_weights,
-    _init_draft_oproj_pool,
+    _init_draft_attention,
 )
 from vllm_ascend.models.deepseek_v41.model import (
     AscendDeepseekV41SWACache,
@@ -211,7 +210,7 @@ class DeepseekV41DSparkModel(torch.nn.Module):
                 for idx in range(self.num_dspark_layers)
             }
         )
-        self._oproj_buffer_pool = _init_draft_oproj_pool(self.layers, vllm_config)
+        self._oproj_buffer_pool = _init_draft_attention(self.layers, vllm_config)
 
         first_layer = self.layers[str(self.mtp_start_layer_idx)]
         self.use_sequence_parallel_moe = vllm_config.parallel_config.use_sequence_parallel_moe
@@ -455,7 +454,6 @@ class DeepseekV41DSparkModel(torch.nn.Module):
         )
 
 
-@support_torch_compile
 class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts, SupportsEagle3):
     draft_id_to_target_id = None
 

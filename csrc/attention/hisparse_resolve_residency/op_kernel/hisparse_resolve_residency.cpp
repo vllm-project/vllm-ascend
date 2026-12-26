@@ -99,6 +99,34 @@ extern "C" __global__ __aicore__ void hisparse_resolve_residency(
 
 #include "hisparse_resolver_kernel.h"
 
+template<bool kOverlap>
+__aicore__ inline void dispatch_resolve(
+    const HisparseResolveResidencyTilingData& tilingData,
+    __ubuf__ uint64_t* descriptor,
+    __ubuf__ int* scratch,
+    int block) {
+    const bool block128 = tilingData.sourceBlockSize == 128 &&
+                          tilingData.residentBlockSize == 128 &&
+                          tilingData.hotBlockSize == 128;
+    const uint32_t hs = static_cast<uint32_t>(tilingData.hashSize);
+    const bool pow2_hash = hs > 0U && (hs & (hs - 1U)) == 0U;
+    if (block128 && tilingData.topk == 2048) {
+        if (pow2_hash) {
+            if (tilingData.hotSlots == 10240) {
+                asc_vf_call<resolve_vf<true, 2048, 10240, true, kOverlap>>(dim3(kThreads), descriptor, scratch, block);
+            } else if (tilingData.hotSlots == 14336) {
+                asc_vf_call<resolve_vf<true, 2048, 14336, true, kOverlap>>(dim3(kThreads), descriptor, scratch, block);
+            } else {
+                asc_vf_call<resolve_vf<true, 2048, 0, true, kOverlap>>(dim3(kThreads), descriptor, scratch, block);
+            }
+        } else {
+            asc_vf_call<resolve_vf<true, 2048, 0, false, kOverlap>>(dim3(kThreads), descriptor, scratch, block);
+        }
+    } else {
+        asc_vf_call<resolve_vf<false, 0, 0, false, kOverlap>>(dim3(kThreads), descriptor, scratch, block);
+    }
+}
+
 extern "C" __global__ __aicore__ void hisparse_resolve_residency(
     GM_ADDR logical,
     GM_ADDR hot_table,
@@ -180,11 +208,11 @@ extern "C" __global__ __aicore__ void hisparse_resolve_residency(
     descriptor[55] = tilingData.attentionCapacity;
     descriptor[56] = tilingData.byteMissMask;
     const int block = AscendC::GetBlockIdx();
-    if (tilingData.topk == 2048 && tilingData.hotSlots == 10240 && tilingData.sourceBlockSize == 128 &&
-        tilingData.residentBlockSize == 128 && tilingData.hotBlockSize == 128 && tilingData.hashSize == 16384) {
-        asc_vf_call<resolve_vf<true>>(dim3(kThreads), descriptor, scratch, block);
-    } else {
-        asc_vf_call<resolve_vf<false>>(dim3(kThreads), descriptor, scratch, block);
+    // Compile separate tiling variants so ordinary lookups omit refill planning.
+    if (TILING_KEY_IS(2)) {
+        dispatch_resolve<true>(tilingData, descriptor, scratch, block);
+    } else if (TILING_KEY_IS(0)) {
+        dispatch_resolve<false>(tilingData, descriptor, scratch, block);
     }
 }
 

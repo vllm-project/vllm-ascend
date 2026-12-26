@@ -365,18 +365,17 @@
 #
 #   3. `vllm.model_executor.models.config.Qwen4ExpForConditionalGenerationConfig.verify_and_update_config`
 #    Why:
-#       Upstream rejects every Qwen4Exp speculative method except native MTP
+#       vLLM 0.35.0 rejects every Qwen4Exp speculative method except native MTP
 #       and n-gram, before the Ascend DFlash2 drafter can be initialized.
 #    How:
 #       Suppress only that exact rejection for a DFlash2DraftModel draft using
 #       the dflash method. Other drafts and all other validation errors retain
 #       upstream behavior.
 #    Related PR (if no, explain why):
-#       No upstream PR currently exposes a backend-specific speculative-method
-#       extension point for Qwen4Exp.
+#       https://github.com/vllm-project/vllm/pull/72364
 #    Future Plan:
-#       Remove this guard once upstream permits backend-registered DFlash2
-#       drafts for Qwen4Exp.
+#       Remove this wrapper when support for vLLM 0.35.0 ends. Upstream main
+#       already accepts DFlash on out-of-tree platforms.
 #
 # ** 22. File: platform/patch_torch_utils.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -397,6 +396,15 @@
 # * Worker Patch:
 # ========#
 # Entries are listed in alphabetical order by file name.
+#
+# ** File: worker/patch_deepseek_mtp.py**
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   Target: vllm.model_executor.models.deepseek_mtp.fused_moe_make_expert_params_mapping
+#   Why: The inherited MTP checkpoint loader omits the draft's redundant expert count.
+#   How: Supply the draft's count when its loader omits the argument.
+#   Related PR: https://github.com/vllm-project/vllm/pull/77156
+#   Future plan: Remove once all supported vLLM versions load local MTP replicas without this patch.
+#       Track removal in https://github.com/vllm-project/vllm-ascend/issues/28170
 #
 # ** 2. File: worker/patch_deepseek_v2.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1007,19 +1015,19 @@
 #       `weight_scale`/`scale_bias` params the checkpoint ships), failing with
 #       a KeyError.
 #    How：
-#       For same-checkpoint drafts (`draft_model_config.model ==
-#       model_config.model`), temporarily redirect `get_draft_quant_config` to
-#       the target quant config during `load_dspark_model`, then restore it.
-#       Self-contained drafts (e.g. Qwen3 DSpark speculators) keep their own
-#       quant config.
+#       For drafts that use the target's quantization scheme, temporarily
+#       redirect `get_draft_quant_config` to the target quant config during
+#       `load_dspark_model`, then restore it. Self-contained drafts (e.g. Qwen3
+#       DSpark speculators) and Mistral Large 4's same-checkpoint BF16 draft
+#       keep their own quant config.
 #       Mark draft reconstruction for platform validation (PR #20570).
 #       Disabled drafts may inherit the target collection phase; additional_config
 #       and the existing Ascend config initialization behavior remain unchanged.
 #    Related PR:
 #       https://github.com/vllm-project/vllm-ascend/pull/20570
 #    Future Plan:
-#       Remove this patch once upstream `load_dspark_model` inherits the target
-#       quant config for same-checkpoint drafts.
+#       Remove this patch once upstream `load_dspark_model` supports
+#       same-checkpoint drafts that require the target's quant config.
 #       Remove the draft scope when upstream exposes draft construction context
 #       to the platform validation hook.
 #
@@ -1188,16 +1196,17 @@
 #    Why:
 #       #66037 defaults Kimi DSA and MLA drafts to GPU cache/backend formats.
 #       In DSpark reconstruction its fp8 draft default fails A2/A3 validation.
+#       The Kimi model hook also rewrites packed MXFP4 checkpoints from
+#       compressed-tensors to mxfp4, which fails NPU quantization validation.
 #    How:
-#       On main register an Ascend verifier that retains native model-level
-#       quantization resolution and delegates generic config verification to
-#       the base hook; NPUPlatform and Ascend layers own attention selection.
-#       Release registration and explicit cache/backend settings are unchanged.
+#       Use the base verifier to preserve compressed-tensors metadata and
+#       leave attention and cache selection to Ascend.
 #    Related PR:
 #       https://github.com/vllm-project/vllm/pull/66037
+#       https://github.com/vllm-project/vllm-ascend/pull/22426
 #    Future Plan:
-#       Remove the verifier override once native Kimi defaults dispatch through
-#       the platform's attention/cache configuration interface.
+#       Remove the override when upstream Kimi respects platform support
+#       for quantization, attention and cache defaults.
 #
 # ** File: worker/patch_dummy_weight.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1298,6 +1307,29 @@
 #    Future Plan:
 #       Remove `patch_qwen4_parser.py` once all supported vLLM versions include
 #       PR #71659 natively.
+#
+# ** File: platform/patch_deepseek_v41_encoding.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.tokenizers.deepseek_v41_encoding.render_message`
+#    Why:
+#       Upstream `deepseek_v41_encoding.render_message` only appends the
+#       `<｜Assistant｜>` transition header for `system` messages at `index > 0`.
+#       As a result, system-only requests and leading `system` messages followed
+#       directly by an `assistant` turn omit `<｜Assistant｜></think>` (or
+#       `<think>`), causing DeepSeek-V4.1 models to continue raw system text and
+#       return garbled or empty output.
+#    How:
+#       Probe whether `render_message` omits `<｜Assistant｜></think>` for a
+#       single `system` message; when it does, wrap `render_message` to append
+#       the assistant transition header for `index == 0` `system` messages that
+#       are trailing (with `add_generation_prompt=True`) or precede an
+#       `assistant` turn, matching vLLM PR #77451 and the Rust renderer (#75493).
+#    Related PR:
+#       https://github.com/vllm-project/vllm/pull/77451
+#       https://github.com/vllm-project/vllm/issues/77450
+#    Future Plan:
+#       Remove `patch_deepseek_v41_encoding.py` once all supported vLLM versions
+#       include upstream PR #77451.
 #
 
 # platform/patch_engine_core.py selects the Ascend FT sentinel in EngineCoreProc

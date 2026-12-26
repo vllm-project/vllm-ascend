@@ -27,10 +27,13 @@ def make_transfer(*, ratio=1, hbm_blocks=1, pp_size=1, sliding=False, existing_h
     worker.log_full_block_map = False
     worker.remote_metadata_lock = threading.Lock()
     names = [f"layer.{rank}" for rank in range(pp_size)]
-    spec = {
+    spec: dict[str, object] = {
         "layer_names": names,
-        "kv_cache_spec_type": "AscendSlidingWindowMLASpec" if sliding else "AttentionSpec",
+        "kv_cache_spec_type": "AscendMLAAttentionSpec" if sliding else "AttentionSpec",
+        "manager_cls": "SlidingWindowManager" if sliding else "FullAttentionManager",
     }
+    if sliding:
+        spec["sliding_window"] = 128
     worker.kv_group2layeridx = {0: (spec, list(range(pp_size)))}
     worker.cpu_kv_caches_base_addr = [[1000 + rank * 1000] for rank in range(pp_size)]
     worker.cpu_block_len_per_addr = [[16] for _ in names]

@@ -213,7 +213,7 @@ def test_checkpoint_head_survives_quarot_alignment(draft, monkeypatch, lmhead_tp
     monkeypatch.setattr(quarot_utils, "get_rotation_path", lambda config: "rotation.safetensors")
     monkeypatch.setattr(quarot_utils, "get_rotation_matrix", lambda path: rotation)
     target_loader = MagicMock()
-    monkeypatch.setattr(quarot_utils, "load_quarot_target_layer", target_loader)
+    monkeypatch.setattr(quarot_utils, "load_target_vocab_shard", target_loader)
     config = SimpleNamespace(model_config=SimpleNamespace(hf_text_config=SimpleNamespace()))
 
     model.post_process(config)

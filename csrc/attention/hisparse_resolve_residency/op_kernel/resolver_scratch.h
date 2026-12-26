@@ -4,6 +4,21 @@
 #include <cstdint>
 
 namespace vllm_ascend::hisparse {
+// Extend the existing ACLNN miss-mask mode (0/1) without changing its ABI.
+// A refill plan and a separate miss mask are mutually exclusive.
+inline constexpr int64_t kRefillPlanMode = 2;
+
+// One bit per 32 compact attention positions. Two words cover TopK=2048;
+// eight words keep every plan row aligned for the attention kernel.
+inline constexpr int32_t kOverlapBitmapSuffix = 8;
+inline constexpr int32_t kOverlapBitmapRowsPerBit = 32;
+inline constexpr int32_t kOverlapBitmapMaxTopK = 64 * kOverlapBitmapRowsPerBit;
+
+constexpr bool is_overlap_bitmap_width(int64_t topk, int64_t width) {
+    return topk > 0 && topk <= kOverlapBitmapMaxTopK && topk % kOverlapBitmapSuffix == 0 &&
+           width == topk + kOverlapBitmapSuffix;
+}
+
 // SIMT kernels must reserve DCache space out of the UB capacity reported by
 // GetCoreMemSize before declaring local memory via SetLocalMemorySize (the
 // same pattern as scatter_nd_update_sk on this target).
@@ -49,6 +64,21 @@ inline constexpr uint64_t kResolverArch22MinResidentHot = 3072;
 inline constexpr uint64_t kResolverArch22MaxResidentColumns = 2048;
 inline constexpr uint64_t kResolverArch22OrderScratchWords = 10 * kResolverArch22Tile;
 
+// Shape conditions for the cooperative (tiling key 1) arch22 resolver. The host
+// tiling selects that path, the torch adapter that decides whether the stream
+// needs draining ahead of the launch, and the kernel all evaluate these same
+// predicates; keep them in one place so the three cannot drift apart.
+// top-k: the cooperative kernel walks 512-wide tiles and moves the partial last
+// tile as whole 32-byte (8 x int32) blocks.
+inline constexpr int64_t kResolverCoopMinTopK = 512;
+inline constexpr int64_t kResolverCoopTopKAlignment = 8;
+// hot table: the bitmask that replaces the SIMT DCache reservation stores 32
+// slots per word, so the hot width is a multiple of 512; the arch22 UB budget
+// holds at most 32766 slots.
+inline constexpr int64_t kResolverCoopMinHot = 512;
+inline constexpr int64_t kResolverCoopHotAlignment = 512;
+inline constexpr int64_t kResolverCoopMaxHot = 32766;
+
 inline constexpr uint64_t resolver_arch22_ub_budget(uint64_t platform_ub_bytes) {
     return platform_ub_bytes > kResolverArch22ReserveBytes ?
         platform_ub_bytes - kResolverArch22ReserveBytes : 0;
@@ -59,6 +89,14 @@ inline constexpr uint64_t resolver_arch22_ub_budget(uint64_t platform_ub_bytes) 
 #else
 #define HISPARSE_ARCH22_LAYOUT constexpr
 #endif
+
+HISPARSE_ARCH22_LAYOUT bool resolver_coop_topk(int64_t topk) {
+    return topk >= kResolverCoopMinTopK && topk % kResolverCoopTopKAlignment == 0;
+}
+
+HISPARSE_ARCH22_LAYOUT bool resolver_coop_hot(int64_t hot) {
+    return hot >= kResolverCoopMinHot && hot % kResolverCoopHotAlignment == 0 && hot <= kResolverCoopMaxHot;
+}
 
 HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_align(uint64_t bytes) {
     return (bytes + 31) / 32 * 32;

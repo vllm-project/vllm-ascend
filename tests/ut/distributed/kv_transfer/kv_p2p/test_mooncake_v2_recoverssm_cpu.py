@@ -7,10 +7,11 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.kv_cache_interface import KVCacheGroup, MambaSpec
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker as module
-from vllm_ascend.models.qwen4_exp.cache_config import make_slab_view
+from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
 
 
 def _spec(recover=False):
@@ -27,25 +28,20 @@ def _worker(monkeypatch, recover):
     num_blocks = 3  # Null, source and destination.
     block_stride = 1 << 20  # Padded 1 MiB pitch shared by both layouts.
     backing = torch.empty(num_blocks * block_stride, dtype=torch.int8)
-    views, offset = [], 0
-    for shape, dtype in zip(descriptor.shapes, descriptor.dtypes):
-        views.append(
-            make_slab_view(
-                backing,
-                dtype=dtype,
-                num_blocks=num_blocks,
-                item_shape=shape,
-                storage_offset=offset,
-                block_stride=block_stride,
-            )
+    views = list(
+        create_cache_component_views(
+            backing,
+            tuple((num_blocks, *shape) for shape in descriptor.shapes),
+            descriptor.dtypes,
+            block_stride,
         )
-        offset += views[-1][0].nbytes
+    )
     w = module.MooncakeBaseConnectorWorker.__new__(module.MooncakeBaseConnectorWorker)
     w.__dict__.update(
         kv_cache_config=NS(
             num_blocks=num_blocks,
             kv_cache_tensors=[NS(size=backing.numel(), layers=["gdn"])],
-            kv_cache_groups=[NS(layer_names=["gdn"], kv_cache_spec=descriptor)],
+            kv_cache_groups=[KVCacheGroup.from_layers({"gdn": MambaManager.layer_config(descriptor)})],
         ),
         vllm_config=NS(parallel_config=NS(cp_kv_cache_interleave_size=1), cache_config=NS(use_replayssm=recover)),
         ascend_config=NS(kvpp_config=NS(size=1)),

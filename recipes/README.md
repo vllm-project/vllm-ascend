@@ -75,6 +75,15 @@ Keep shared metadata in the base recipe and schema/command-builder changes
 in the renderer. Link to [model tutorials](../docs/source/tutorials/models)
 for deployment details and record actual hardware validation for new settings.
 
+Use `meta.supported_variants` to limit an exact hardware profile to the
+checkpoints it supports. List variant keys from the base recipe or overlay.
+A single entry becomes the default. For multiple entries, set
+`meta.default_variant` for that profile to one of the listed keys. Keep
+each preset's `variants` within the list. Baseline and presets without
+`variants` follow the same limits. Explicit links to excluded combinations
+return HTTP 422 in the dynamic JSON and Markdown APIs. Profiles without a
+list keep their existing selection rules.
+
 The `Recipes` PR check calls the renderer's reusable
 `validate-recipes.yml@main` workflow with `source: vllm-ascend` and
 `path: recipes`. It uses the workflow's default `renderer-ref: main`, so

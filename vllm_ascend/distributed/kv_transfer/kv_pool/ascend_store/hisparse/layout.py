@@ -16,7 +16,6 @@ import torch
 from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
 
-from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
 from vllm_ascend.core.kv_cache_interface import AlignedKVCacheTensor
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
     DEVICE_BUFFER_ALIGNMENT,
@@ -84,7 +83,7 @@ def _model_cache_identity(model: ModelConfig, load_config: LoadConfig) -> tuple[
 
 def build_pool_key_namespace(
     vllm_config: VllmConfig,
-    config: KVCacheConfig | None,
+    config: KVCacheConfig,
     dcp_size: int,
     granularity: int,
     *,
@@ -94,7 +93,7 @@ def build_pool_key_namespace(
     model = vllm_config.model_config
     if not has_hisparse_cache_layout(config):
         name = model.model.rstrip("/").split("/")[-1]
-        groups = config.kv_cache_groups if config is not None else None
+        groups = config.kv_cache_groups
         raw_sizes = infer_group_block_sizes(vllm_config.cache_config.block_size, groups)
         sizes = infer_group_block_sizes(vllm_config.cache_config.block_size, groups, dcp_size=dcp_size)
         if sizes != [size * dcp_size for size in raw_sizes]:
@@ -102,7 +101,6 @@ def build_pool_key_namespace(
             # token boundary. Layerwise backends bind their own namespace.
             return f"{name}@{_CP_SPAN_POOL_KEY_NAMESPACE}"
         return name
-    assert config is not None
     speculative = vllm_config.speculative_config
     draft = speculative.draft_model_config if speculative is not None else None
     identity: tuple[Any, ...] = (
@@ -227,7 +225,7 @@ def _hisparse_page_geometry(kv_cache_config: KVCacheConfig, dcp_size: int, trans
         if not group.enable_kv_transfer:
             continue
         group_layers = []
-        for name, spec in sorted(get_group_layer_layouts(group).items()):
+        for name, spec in sorted(group.kv_cache_specs.items()):
             group_layers.append(
                 (
                     name,

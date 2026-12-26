@@ -5,7 +5,9 @@
 Constants, environment diagnostics, the stall watchdog, the leg context
 manager, the three measurement phases and the gated A/B runner live here.
 The per-backend test files import :func:`run` and call it with their backend;
-``test_qwen38_mooncake_pool_ab_a2.py`` is the driver shipped in this PR, and
+one scenario per driver file, so CI schedules, times and watchdogs each one on
+its own. ``test_qwen38_mooncake_bulk_tier2_a2.py`` and
+``test_qwen38_mooncake_layerwise_tier3_a2.py`` are the mooncake drivers, and
 the memcache driver (``test_qwen38_memcache_pool_ab_a2.py``) lands once the
 loop-1 runner reserves the hugepages its local service needs. The memcache
 implementation below is therefore exercised only on demand
@@ -53,7 +55,7 @@ Environment knobs:
   ``HCCL_INTRA_ROCE_ENABLE=1``); ``0`` (default) leaves HIXL on the platform
   default;
 - ``QWEN38_POOL_STALL_TIMEOUT_SECONDS`` / ``QWEN38_POOL_TOTAL_TIMEOUT_SECONDS``:
-  watchdog ceilings (default ``900`` / ``5400``);
+  watchdog ceilings (default ``900`` / ``3000``);
 - ``QWEN38_POOL_PERF_CONCURRENCY`` / ``QWEN38_POOL_PERF_WAVES`` /
   ``QWEN38_POOL_PERF_HIT_FLOOR``: shape of the throughput measurement - one
   warmup wave then ``QWEN38_POOL_PERF_WAVES`` measured waves of
@@ -251,14 +253,15 @@ HCCL_IF_MIN_SCORE = int(os.environ.get("QWEN38_POOL_HCCL_IF_MIN_SCORE", "80"))
 # for STALL_TIMEOUT_SECONDS"; TOTAL_TIMEOUT_SECONDS bounds the whole file. That
 # keeps the original intent (do not burn the 120-minute job timeout on a hung
 # engine, e.g. run 43892339442) without killing healthy long runs. 0 disables
-# either bound.
+# either bound. The drivers run one scenario per file, so the ceiling only has
+# to cover a single scenario with the full PERF_ATTEMPTS re-measure chain.
 STALL_TIMEOUT_SECONDS = int(
     os.environ.get(
         "QWEN38_POOL_STALL_TIMEOUT_SECONDS",
         os.environ.get("QWEN38_POOL_CASE_TIMEOUT_SECONDS", "900"),
     )
 )
-TOTAL_TIMEOUT_SECONDS = int(os.environ.get("QWEN38_POOL_TOTAL_TIMEOUT_SECONDS", "5400"))
+TOTAL_TIMEOUT_SECONDS = int(os.environ.get("QWEN38_POOL_TOTAL_TIMEOUT_SECONDS", "3000"))
 # Measure the A/B pair once, and once more when the first pair misses the gate.
 # A shared a2-1 runner can slow the pooled leg for the whole 20-sample window
 # (observed A 442.8ms against the usual 313-340ms) while the control leg stays
@@ -790,8 +793,10 @@ def _assert_semantic_answer(runner: VllmRunner, token_ids: list[int], tag: str) 
         f"planted in the prefix ({POOL_SECRET}) but the model answered {answer!r} "
         f"(tokens={token_ids[:8]})"
     )
+    # The expected value is asserted above; keep it out of the log so the
+    # printed line carries no secret-looking data (CodeQL CWE-532).
     print(
-        f"[kv_pool_a2] {tag} semantic: answer={answer!r} expected={POOL_SECRET} ok=yes",
+        f"[kv_pool_a2] {tag} semantic: answer_len={len(answer)} ok=yes",
         flush=True,
     )
     return answer
@@ -1157,7 +1162,7 @@ def _allowed_cpus() -> set[int]:
     return set()
 
 
-def _card_numa_cpus() -> tuple[int | None, set[int]]:
+def _device_numa_cpus() -> tuple[int | None, set[int]]:
     """NUMA node and its core list for the NPU this process is confined to.
 
     Uses ``npu-smi info -t board`` for the PCI address (what vllm-ascend's own
@@ -1196,7 +1201,7 @@ def _apply_cpu_isolation(case: str) -> None:
     allowed = _allowed_cpus()
     numa: int | None = None
     if spec in ("1", "true", "yes", "auto"):
-        numa, cores = _card_numa_cpus()
+        numa, cores = _device_numa_cpus()
         note = "auto"
     else:
         cores = _parse_cpulist(spec)
@@ -1220,7 +1225,7 @@ def _apply_cpu_isolation(case: str) -> None:
 def _log_env_diagnostics(case: str) -> None:
     """V4: record the CPU/NUMA knobs that decide whether the pool path is isolated."""
     allowed = _allowed_cpus()
-    numa, numa_cores = _card_numa_cpus()
+    numa, numa_cores = _device_numa_cpus()
     migratepages = shutil.which("migratepages") or "missing"
     nice_ok = "unknown"
     try:
@@ -1230,7 +1235,7 @@ def _log_env_diagnostics(case: str) -> None:
         pass
     print(
         f"[kv_pool_a2] {case}: env cpus_allowed={_format_cpulist(allowed)} "
-        f"card_numa={numa} numa_cpus={_format_cpulist(numa_cores)} "
+        f"numa={numa} numa_cpus={_format_cpulist(numa_cores)} "
         f"migratepages={migratepages} nice_minus5={nice_ok} cpu_isolate={CPU_ISOLATE}",
         flush=True,
     )
@@ -1444,7 +1449,7 @@ def _start_stall_watchdog() -> None:
 
 
 def run(backend: str, use_layerwise: bool) -> None:
-    """Run one A/B scenario; see the per-backend test files for parametrize."""
+    """Run one A/B scenario; each per-backend driver file calls this once."""
 
     tier_ssd = use_layerwise
     mode = "layerwise" if use_layerwise else "bulk"

@@ -11,12 +11,13 @@ import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
     OffloadingConnectorWorker,
 )
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 
 import vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.cpu_npu as cpu_npu_mod
 import vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.npu as npu_mod
 import vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.offloading_connector as connector_mod
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.offloading_connector import (
     AscendOffloadingConnectorWorker,
 )
@@ -56,6 +57,8 @@ def test_npu_worker_releases_handlers_before_mmap() -> None:
             calls.append(self.name)
 
     class FakeRegion:
+        _created_for_peers = False
+
         def cleanup(self):
             calls.append("mmap")
 
@@ -81,6 +84,8 @@ def test_npu_worker_supports_shared_region_view_apis(
     captured_cpu_tensors = []
 
     class FakeRegion:
+        _created_for_peers = False
+
         def cleanup(self):
             pass
 
@@ -174,6 +179,7 @@ def test_npu_worker_marks_pinned_allocator_for_migration_skip(
 
 def test_npu_worker_cleans_shared_region_for_unsupported_view_api() -> None:
     class FakeRegion:
+        _created_for_peers = False
         cleaned = False
 
         def cleanup(self):
@@ -320,7 +326,7 @@ def test_upstream_compatible_layout_uses_upstream_canonicalization(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     layer_name = "model.layers.0.self_attn"
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=2,
         num_kv_heads=1,
         head_size=3,
@@ -329,7 +335,7 @@ def test_upstream_compatible_layout_uses_upstream_canonicalization(
     worker, _ = _make_layout_worker(
         SimpleNamespace(
             num_blocks=4,
-            kv_cache_groups=[SimpleNamespace(layer_names=[layer_name], kv_cache_spec=spec)],
+            kv_cache_groups=[KVCacheGroup.from_layers({layer_name: FullAttentionManager.layer_config(spec)})],
             kv_cache_tensors=[],
             # The connector offloads the groups vLLM selects, not all of them.
             prefix_cacheable_group_ids=(0,),
@@ -358,7 +364,7 @@ def test_split_attention_cache_is_zero_copy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     layer_name = "model.layers.0.self_attn"
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=2,
         num_kv_heads=1,
         head_size=3,
@@ -367,7 +373,7 @@ def test_split_attention_cache_is_zero_copy(
     worker, captured = _make_layout_worker(
         SimpleNamespace(
             num_blocks=4,
-            kv_cache_groups=[KVCacheGroupSpec([layer_name], spec)],
+            kv_cache_groups=[KVCacheGroup.from_layers({layer_name: FullAttentionManager.layer_config(spec)})],
             kv_cache_tensors=[],
             # The connector offloads the groups vLLM selects, not all of them.
             prefix_cacheable_group_ids=(0,),

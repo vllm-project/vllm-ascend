@@ -1,0 +1,7 @@
+pr: 27563
+entries:
+  - category: feature
+    text: >-
+      Added support on Ascend for the native MXFP4 weights from the Kimi K3
+      and K3.1 open-weight releases. For these compressed-tensors checkpoints,
+      omit `--quantization` to let vLLM detect the format automatically.

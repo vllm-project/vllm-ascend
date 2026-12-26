@@ -28,7 +28,10 @@ You cannot run an E2E test without an NPU. When you have no hardware, run the un
     TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut/config/test_ascend_config.py
     ```
 
-    When no NPU is present, `tests/ut/conftest.py` installs mocks for `torch_npu` and `triton.runtime`, so the same tests run on CPU.
+    When no NPU is present, `tests/ut/conftest.py` installs mocks for device APIs. If a test fails on CPU, check where it fails:
+
+    - **During collection**: Check the vLLM revision and install `requirements-dev.txt` from your checkout. If you started from a nightly image, [check the image and test dependencies](./setup.md#check-a-nightly-image-before-running-unit-tests).
+    - **During execution**: Rerun the failing test with its pytest node ID and the same `TORCH_DEVICE_BACKEND_AUTOLOAD=0` setting. If the traceback shows a call to a real NPU API, mock that call in the test. Keep hardware validation in [E2E tests](#end-to-end-tests).
 
 === "With NPUs"
 
@@ -115,9 +118,8 @@ Place the file in the directory for its hardware and name it `test_*.py`. CI pic
 Then register it in the CI metadata, in the same pull request:
 
 - **Every new file under `tests/e2e/pull_request/`** needs one line under `estimated_times:` in `.github/workflows/configs/estimated_times.yaml`. The value is the run time in seconds. A rough estimate is enough: CI divides the tests of each runner into balanced groups by this value, and a daily workflow replaces it with the measured time. A PR E2E test file without an entry fails the configuration check in the `select-tests` job.
-- **A test that runs only on A5 (Ascend 950)** needs two entries in `.github/workflows/configs/test_config.yaml`. The directory defaults route `one_card` to A2 and `two_card` and `four_card` to A3, so without these entries the test is scheduled on the wrong hardware:
-    - A `runner_mapping` rule for the file with `default: a5-4`, with a comment that says why the test needs A5.
-    - The file path appended to `curated_tests.a5`, so that it is part of the A5 suite.
+- **A test that runs only on A5 (Ascend 950)** needs one entry in `.github/workflows/configs/test_config.yaml`. The directory defaults route `one_card` to A2 and `two_card` and `four_card` to A3, so without this entry the test is scheduled on the wrong hardware:
+    - Set `default` in `runner_mapping` to the [A5 partition](./ci.md#which-runner-a-test-runs-on) matching the test’s card count. Include a comment explaining why the test needs A5.
 - Do not add entries for files under `tests/ut/`. They run on CPU and are not divided by time.
 - Leave the entries of other test files alone. The daily workflow owns their measured values.
 

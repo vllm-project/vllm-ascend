@@ -35,6 +35,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, ModelCu
 from vllm.v1.worker.gpu.input_batch import InputBuffers
 from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.pp_utils import PPHandler
+from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import TargetDependentARSpeculator
 from vllm.v1.worker.gpu.ubatch_utils import UBatchRunner
 from vllm.v1.worker.utils import AttentionGroup
 
@@ -72,6 +73,10 @@ class AscendGraphManagerMixin:
     breakable_cg_runner: BreakableACLGraphWrapper | None
 
     def _warmup_for_capture(self, forward_fn: Callable[[CUDAGraphMode], None]) -> None:
+        if self.vllm_config.attention_config.hisparse_config is not None:
+            from vllm_ascend.hisparse.backend import ensure_hisparse_prefetch_streams
+
+            ensure_hisparse_prefetch_streams(self.vllm_config.compilation_config.static_forward_context)
         config = get_ascend_config().ascend_compilation_config
         if not config.enable_static_kernel or config.enable_npugraph_ex:
             forward_fn(CUDAGraphMode.NONE)
@@ -169,6 +174,14 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         graph.update(self.update_stream, resolved_tasks)
         return ret
 
+    def _draft_prefill_reuses_pcp_inputs(self) -> bool:
+        speculator = self.model_runner.speculator
+        if not isinstance(speculator, TargetDependentARSpeculator):
+            return False
+        prefill = speculator.prefill_cudagraph_manager
+        assert prefill is not None
+        return prefill.needs_capture()
+
     def capture(
         self,
         model: nn.Module,
@@ -192,7 +205,7 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         capture_kwargs: dict[str, Any] = {} if vllm_version_is("0.35.0") else {"pp_handler": pp_handler}
         try:
             with communicator_switch():
-                return super().capture(
+                super().capture(
                     model,
                     model_state,
                     input_buffers,
@@ -206,6 +219,11 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                     progress_bar_desc=progress_bar_desc,
                     **capture_kwargs,
                 )
+                # Draft warmup can overwrite global and rank-local lengths still in use on the target stream.
+                # TODO(vLLM 0.37): Revisit this wait once target and draft use separate dummy buffers.
+                if pcp_manager is not None and self._draft_prefill_reuses_pcp_inputs():
+                    assert self.capture_stream is not None
+                    torch.npu.current_stream().wait_stream(self.capture_stream)
         finally:
             # Input preparation can fail before ModelWithContext.forward runs.
             if metadata is not None:

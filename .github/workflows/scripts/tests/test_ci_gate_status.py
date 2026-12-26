@@ -13,6 +13,10 @@ update these cases explicitly.
 
 from __future__ import annotations
 
+import json
+from dataclasses import replace
+from unittest.mock import Mock, call
+
 import ci_gate_status as cgs
 import pytest
 
@@ -67,19 +71,9 @@ class TestRequiredSuites:
     def test_missing_facts_are_conservative_and_require_e2e(self):
         assert cgs.required_suites(set(), None) == ["ci-basic", "ci-e2e"]
 
-    def test_ready_a5_widens_without_replacing_precise(self):
-        # Matches the old gate: ready-a5 alone never satisfies a source PR.
-        assert cgs.required_suites({"ready-a5"}, source_facts()) == ["ci-basic", "ci-e2e", "ci-e2e-a5"]
-        facts = source_facts(non_ut_src="false", src="false")
-        assert cgs.required_suites({"ready-a5"}, facts) == ["ci-basic", "ci-e2e-a5"]
-
     def test_main2main_supersedes_the_precise_suite(self):
         assert cgs.required_suites({"main2main"}, source_facts()) == ["ci-basic", "ci-e2e-main2main"]
-        assert cgs.required_suites({"main2main", "ready-a5"}, None) == [
-            "ci-basic",
-            "ci-e2e-main2main",
-            "ci-e2e-a5",
-        ]
+        assert cgs.required_suites({"main2main"}, None) == ["ci-basic", "ci-e2e-main2main"]
 
 
 class TestVerdicts:
@@ -140,17 +134,6 @@ class TestVerdicts:
         assert verdict.reasons == []
         assert verdict.description == "waiting for the required CI suites to finish"
 
-    def test_a5_pending_holds_the_gate_open(self):
-        suites = green({}, ["ci-basic", "ci-e2e"])
-        suites["ci-e2e-a5"] = suite("pending")
-        gate = cgs.GateInput(labels={"ready-precise", "ready-a5"}, suites=suites, context_facts=source_facts())
-        assert cgs.build_verdict(gate).state == "pending"
-
-    def test_incremental_a5_pass_keeps_the_gate_green(self):
-        suites = green({}, ["ci-basic", "ci-e2e", "ci-e2e-a5"])
-        gate = cgs.GateInput(labels={"ready-precise", "ready-a5"}, suites=suites, context_facts=source_facts())
-        assert cgs.build_verdict(gate).state == "success"
-
     def test_nightly_failure_blocks_a_green_run(self):
         gate = cgs.GateInput(
             labels={"ready-precise"},
@@ -173,13 +156,7 @@ class TestWaiverVerdicts:
     """skip_ci handling: verified waiver passes, ineligible label fails."""
 
     def waiver_gate(self, **kwargs) -> cgs.GateInput:
-        defaults = {
-            "labels": {"skip_ci"},
-            "suites": {},
-            "waiver_verified": True,
-        }
-        defaults.update(kwargs)
-        return cgs.GateInput(**defaults)
+        return replace(cgs.GateInput(labels={"skip_ci"}, suites={}, waiver_verified=True), **kwargs)
 
     def test_verified_waiver_passes_without_any_suite(self):
         verdict = cgs.build_verdict(self.waiver_gate())
@@ -224,6 +201,44 @@ class TestWaiverVerdicts:
         assert verdict.state == "failure"
         assert any("does not grant a waiver" in reason for reason in verdict.reasons)
         assert any("ci-basic has not run" in reason for reason in verdict.reasons)
+
+
+class TestTriageOutputs:
+    @pytest.mark.parametrize(
+        "labels,states,expected",
+        [
+            (set(), {"ci-basic": "success"}, ("basic", "passed")),
+            ({"ready-precise"}, {"ci-basic": "success", "ci-e2e": "success"}, ("precise", "passed")),
+            (
+                {"ready-precise", "main2main"},
+                {"ci-basic": "success", "ci-e2e": "failure", "ci-e2e-main2main": "success"},
+                ("main2main", "passed"),
+            ),
+            ({"ready-precise", "fast-track"}, {"ci-basic": "success", "ci-e2e": "failure"}, ("precise", "failed")),
+            ({"ready-precise", "fast-track"}, {"ci-basic": "error"}, ("precise", "failed")),
+            ({"ready-precise", "fast-track"}, {"ci-basic": "success", "ci-e2e": "pending"}, None),
+            ({"main2main"}, {"ci-basic": "success"}, None),
+            (set(), {"ci-basic": "failure"}, None),
+        ],
+    )
+    def test_label_scope_is_independent_of_merge_requirements(self, monkeypatch, tmp_path, labels, states, expected):
+        output = tmp_path / "output"
+        monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+        gate = cgs.GateInput(
+            labels=labels,
+            suites={ctx: suite(state) for ctx, state in states.items()},
+            context_facts=source_facts(),
+            codeowners_ok=False,
+            codeowners_reasons=["approval missing"],
+        )
+        verdict = cgs.build_verdict(gate)
+        assert verdict.state == "failure"
+        cgs.write_triage_outputs(gate, verdict)
+        if expected:
+            scope, result = expected
+            assert output.read_text() == f"test_scope={scope}\ntest_result={result}\n"
+        else:
+            assert not output.exists()
 
 
 class TestCodeownersVerdict:
@@ -448,7 +463,7 @@ class TestHasActiveSkipCommand:
 class TestSuiteResultsAttachment:
     """Reasons map by the artifact's status_context; the newest run with a
     context artifact holds the authoritative path facts (one workflow
-    file serves all four modes, runs arrive newest first)."""
+    file serves all three modes, runs arrive newest first)."""
 
     def _fake_reader(self, results: dict[int, dict], facts: dict[int, dict]):
         def fake_read(repo, run_id, name, token, *, exact=False):
@@ -495,9 +510,8 @@ class TestSuiteResultsAttachment:
         suites = {
             "ci-basic": cgs.SuiteInput(state="success", target_url="https://github.com/o/r/actions/runs/100"),
             "ci-e2e": cgs.SuiteInput(state="failure", target_url="https://github.com/o/r/actions/runs/205"),
-            "ci-e2e-a5": cgs.SuiteInput(state="success", target_url="https://github.com/o/r/actions/runs/310"),
         }
-        assert cgs.find_suite_runs("o/r", "deadbeef", "tok", suites=suites) == [310, 205, 100]
+        assert cgs.find_suite_runs("o/r", "deadbeef", "tok", suites=suites) == [205, 100]
 
     def test_combined_status_paginates_past_first_100_entries(self, monkeypatch):
         page1 = [{"context": f"other-{i}", "state": "success", "target_url": ""} for i in range(99)]
@@ -559,6 +573,165 @@ class TestSuiteResultsAttachment:
         assert rc == 1
         assert len(written) == 1
         assert written[0].state == "failure"
+
+
+class TestVllmMainLine:
+    pin = "a" * 40
+    line = "- vLLM main: https://github.com/vllm-project/vllm/commit/" + pin
+    old = "- vLLM main: https://github.com/vllm-project/vllm/commit/" + "b" * 40
+
+    @pytest.mark.parametrize(
+        ("body", "expected"),
+        [
+            ("", line),
+            ("Author text", "Author text\n\n" + line),
+            ("Body\r\n", f"Body\r\n\r\n{line}\r\n"),
+            ("Body\n\n\n", f"Body\n\n\n{line}\n"),
+            (old, line),
+            (f"Intro\r\n{old}  \nEnd\r\n", f"Intro\r\n{line}  \nEnd\r\n"),
+        ],
+    )
+    def test_add_or_replace_is_idempotent(self, body, expected):
+        assert cgs.update_vllm_main_line(body, self.pin) == expected
+        assert cgs.update_vllm_main_line(expected, self.pin) == expected
+
+    def test_preserves_author_bullets_comments_and_examples(self):
+        body = (
+            "- vLLM version: 0.15.0\r\n- vLLM main: custom build\n"
+            f"{self.old} (baseline)\n<!--\n{self.old}\n-->\r\n"
+            f"````md\n```\n{self.old}\n````\n~~~\n{self.old}\n~~~\n"
+            "same\nsame\n"
+        )
+        assert cgs.update_vllm_main_line(body + self.old, self.pin) == body + self.line
+
+    @pytest.mark.parametrize("body", ["<!-- unfinished", "```md\nexample"])
+    def test_does_not_append_inside_unfinished_markup(self, body):
+        assert cgs.update_vllm_main_line(body, self.pin) == body
+
+    @pytest.fixture
+    def pull(self):
+        return {
+            "number": 42,
+            "state": "open",
+            "base": {"ref": "main"},
+            "head": {"sha": "c" * 40, "repo": {"full_name": "fork/r"}},
+            "body": "Old draft",
+        }
+
+    def test_uses_tested_head_and_preserves_edits_during_evaluation(self, monkeypatch, pull):
+        fetch = Mock(return_value=self.pin)
+        monkeypatch.setattr(cgs.pr_ci_prepare, "fetch_repo_file_text", fetch)
+        api = Mock(side_effect=[{**pull, "body": f"New draft\r\n{self.old}"}, {}])
+        monkeypatch.setattr(cgs, "gh_request", api)
+        cgs.refresh_vllm_main_line("o/r", pull, "gh")
+        fetch.assert_called_once_with("fork/r", ".github/vllm-main-verified.commit", pull["head"]["sha"], "gh")
+        url = "https://api.github.com/repos/o/r/pulls/42"
+        assert api.call_args_list == [
+            call(url, "gh"),
+            call(url, "gh", {"body": f"New draft\r\n{self.line}"}, method="PATCH"),
+        ]
+
+    def test_fork_fallback_keeps_the_same_head_sha(self, monkeypatch, pull):
+        fetch = Mock(side_effect=[RuntimeError("fork 404"), self.pin])
+        monkeypatch.setattr(cgs.pr_ci_prepare, "fetch_repo_file_text", fetch)
+        api = Mock(return_value={**pull, "body": None})
+        monkeypatch.setattr(cgs, "gh_request", api)
+        cgs.refresh_vllm_main_line("o/r", pull, "gh")
+        assert fetch.call_args_list == [
+            call(repo, ".github/vllm-main-verified.commit", pull["head"]["sha"], "gh") for repo in ("fork/r", "o/r")
+        ]
+        api.assert_called_with("https://api.github.com/repos/o/r/pulls/42", "gh", {"body": self.line}, method="PATCH")
+
+    @pytest.mark.parametrize(
+        "change",
+        [{"state": "closed"}, {"head": {"sha": "d" * 40}}, {"base": {"ref": "releases/v1"}}, {"body": line + "\r\n"}],
+    )
+    def test_no_patch_for_stale_or_unchanged_pr(self, monkeypatch, pull, change):
+        monkeypatch.setattr(cgs.pr_ci_prepare, "fetch_repo_file_text", Mock(return_value=self.pin))
+        api = Mock(return_value={**pull, **change})
+        monkeypatch.setattr(cgs, "gh_request", api)
+        cgs.refresh_vllm_main_line("o/r", pull, "gh")
+        api.assert_called_once_with("https://api.github.com/repos/o/r/pulls/42", "gh")
+
+    def test_rejects_untrusted_pin_text(self, monkeypatch, pull):
+        monkeypatch.setattr(cgs.pr_ci_prepare, "fetch_repo_file_text", Mock(return_value="bad](https://example.org)"))
+        api = Mock()
+        monkeypatch.setattr(cgs, "gh_request", api)
+        with pytest.raises(ValueError, match="invalid vLLM main commit"):
+            cgs.refresh_vllm_main_line("o/r", pull, "gh")
+        api.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("event", "context", "state", "published"),
+        [
+            ({"workflow_run": {"html_url": "basic"}}, "ci-basic", "success", True),
+            ({"client_payload": {"target_url": "basic"}}, "ci-basic", "failure", True),
+            ({"client_payload": {"target_url": "e2e"}}, "ci-e2e", "success", True),
+            ({"client_payload": {"target_url": "dual"}}, "ci-e2e-main2main", "failure", True),
+            ({"client_payload": {"target_url": "e2e"}}, "ci-e2e", "pending", False),
+            ({"workflow_run": {"html_url": "review"}}, "ci-basic", "success", False),
+            ({"client_payload": {"target_url": "nightly"}}, "ci-basic", "success", False),
+            ({"client_payload": {}}, "ci-basic", "success", False),
+        ],
+    )
+    def test_only_the_run_that_published_a_result_matches(
+        self, monkeypatch, tmp_path, event, context, state, published
+    ):
+        path = tmp_path / "event.json"
+        path.write_text(json.dumps(event))
+        monkeypatch.setenv("GITHUB_EVENT_PATH", str(path))
+        urls = {"ci-basic": "basic", "ci-e2e": "e2e", "ci-e2e-main2main": "dual"}
+        suites = {"ci-basic": cgs.SuiteInput(state="success", target_url="basic")}
+        suites[context] = cgs.SuiteInput(state=state, target_url=urls[context])
+        assert cgs.published_suite_result(suites) is published
+
+    @pytest.mark.parametrize(
+        ("run", "state", "base", "waived", "refresh", "triage", "expected_rc"),
+        [
+            ("basic", "success", "main", False, True, "passed", 0),
+            ("basic", "failure", "main", False, True, "failed", 1),
+            ("basic", "pending", "main", False, True, None, 0),
+            ("basic", "success", "main", True, False, None, 0),
+            ("basic", "success", "releases/v1", False, False, "passed", 0),
+            ("review", "success", "main", False, False, None, 0),
+        ],
+    )
+    def test_post_ci_updates_share_publication_but_do_not_block_each_other_or_the_gate(
+        self, monkeypatch, tmp_path, pull, run, state, base, waived, refresh, triage, expected_rc
+    ):
+        pull["base"]["ref"] = base
+        pull["labels"] = [{"name": "ready-precise"}, {"name": "fast-track"}]
+        output = tmp_path / "output"
+        monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+        path = tmp_path / "event.json"
+        path.write_text(json.dumps({"workflow_run": {"html_url": run}}))
+        monkeypatch.setenv("GITHUB_EVENT_PATH", str(path))
+        suites = {"ci-basic": cgs.SuiteInput(state="success", target_url="basic"), "ci-e2e": suite(state)}
+        monkeypatch.setattr(cgs, "current_pull", Mock(return_value=pull))
+        monkeypatch.setattr(cgs, "get_commit_statuses", Mock(return_value=(suites, True)))
+        monkeypatch.setattr(cgs, "find_suite_runs", Mock(return_value=[]))
+        monkeypatch.setattr(cgs, "read_pr_path_facts", Mock(return_value=source_facts()))
+        monkeypatch.setattr(cgs, "read_nightly_label", Mock(return_value=(False, False)))
+        monkeypatch.setattr(cgs, "verify_waiver", Mock(return_value=(waived, "")))
+        monkeypatch.setattr(cgs, "run_codeowners_checks", Mock(return_value=(True, [], [])))
+        monkeypatch.setattr(cgs, "read_codeowner_notices", Mock(return_value=([], [])))
+        monkeypatch.setattr(cgs, "post_or_update_report", Mock(return_value=""))
+        write = Mock()
+        monkeypatch.setattr(cgs, "write_status", write)
+        update = Mock(side_effect=OSError("GitHub unavailable"))
+        monkeypatch.setattr(cgs, "refresh_vllm_main_line", update)
+
+        rc = cgs.gather_and_evaluate("o/r", 42, pull["head"]["sha"], "https://example/run", "pat", check_token="gh")
+        assert rc == expected_rc
+        assert write.call_count == 1
+        if triage:
+            assert output.read_text() == f"test_scope=precise\ntest_result={triage}\n"
+        else:
+            assert not output.exists()
+        if refresh:
+            update.assert_called_once_with("o/r", pull, "gh")
+        else:
+            update.assert_not_called()
 
 
 class TestReport:
@@ -900,18 +1073,24 @@ class TestWriteStatusCheckRun:
         ]
         assert all(b["conclusion"] == "failure" for m, _, b in calls if m == "PATCH")
 
-    def test_pending_verdict_creates_or_patches_in_progress_check_run(self, monkeypatch):
+    def test_pending_verdict_creates_or_patches_queued_check_run(self, monkeypatch):
         methods: list[str] = []
+        bodies: list[dict] = []
 
         def fake_gh(url, token, body=None, method="GET"):
             methods.append(method)
             if "/check-runs?" in url:
                 return {"check_runs": []}
+            if method == "POST" and isinstance(body, dict):
+                bodies.append(body)
             return {"id": 801}
 
         monkeypatch.setattr(cgs, "gh_request", fake_gh)
         cgs.write_status("o/r", "abc", self._verdict("pending", "running"), "https://example/run/4", "chk-tok")
         assert methods == ["GET", "POST"]
+        # Pending waits as "queued" (static badge), not "in_progress" (spinner).
+        assert bodies[-1]["status"] == "queued"
+        assert "conclusion" not in bodies[-1]
 
     def test_falls_back_to_post_when_patch_returns_422(self, monkeypatch):
         methods: list[str] = []

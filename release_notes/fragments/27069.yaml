@@ -1,0 +1,10 @@
+pr: 27069
+entries:
+  - category: bugfix
+    text: >-
+      Fixed an input unpacking error that could occur when restarting
+      vLLM with speculative decoding enabled. If `npugraph_ex` failed
+      to compile the target model, the draft model's compiled graph
+      could overwrite the target model's cache. If you have already
+      encountered this issue, set `VLLM_CACHE_ROOT` to a new directory
+      before restarting vLLM.

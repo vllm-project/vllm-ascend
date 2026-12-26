@@ -4,12 +4,11 @@ from dataclasses import replace
 from functools import partial
 from threading import Event, RLock
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 from unittest.mock import ANY, MagicMock, call, patch
 
 import pytest
 import torch
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import make_embedding_key
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.store_client import EmbeddingStoreError
 
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake import (
     worker as worker_module,
@@ -28,6 +27,14 @@ from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.worker import (
     AscendECMooncakeWorker,
     _resolve_ascend_config,
 )
+from vllm_ascend.utils import vllm_version_is
+
+if TYPE_CHECKING or not vllm_version_is("0.35.0"):
+    from vllm.distributed.ec_transfer.ec_connector.mooncake.store.data import make_embedding_key
+    from vllm.distributed.ec_transfer.ec_connector.mooncake.store.store_client import EmbeddingStoreError
+else:
+    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import make_embedding_key
+    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.store_client import EmbeddingStoreError
 
 
 def _make_push(transfer_id: str, nbytes: int = 10) -> MagicMock:

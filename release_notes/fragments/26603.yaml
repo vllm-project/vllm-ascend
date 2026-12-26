@@ -1,0 +1,7 @@
+pr: 26603
+entries:
+  - category: performance
+    text: >-
+      Qwen3.8-Flash-Next fuses attention and indexer projections for MXFP8 C8 inference without prefill context parallelism.
+      Across separate Ascend 950 groups (TP2, DP2, MTP3), mean time per output token was 6.3% lower at concurrency 2 (128K input, 98.4% cached, 1K output).
+      At 32 and 64 concurrent requests, it was essentially unchanged.

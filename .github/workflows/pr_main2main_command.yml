@@ -17,31 +17,51 @@
 
 name: Main2Main PR Maintenance
 
+run-name: >-
+  Main2Main · ${{
+    github.event_name == 'workflow_dispatch' &&
+      format('fix-retry PR #{0}', github.event.inputs.pr) ||
+    (github.event.action == 'main2main-patrol' &&
+      'patrol' ||
+      format('{0} PR #{1}',
+             github.event.client_payload.slash_command.args.all,
+             github.event.client_payload.pull_request.number))
+  }}
+
 # One entry point for the maintenance of the open main2main PRs:
 #
 #   repository_dispatch: main2main-patrol (external scheduler)
-#     The patrol: find the open main2main PRs that submitter-dev opened and
-#     that now conflict, and rebase each one onto latest main.  A PR that is
-#     only behind main but still mergeable is left alone; rebasing it would
-#     spend an E2E run for nothing.  Personal main2main PRs are never touched.
-#     The project's external scheduler pings the repository every two hours:
+#     The patrol inspects the newest open main2main PR that submitter-dev
+#     opened and comments at most one slash command (it never runs rebase/fix
+#     itself).  Busy PRs (pending CI/AI-review statuses, active PR CI or
+#     main2main command runs, recent pushes) are skipped; each command carries
+#     a hidden marker so the same head + action is not requested twice:
+#       open AI-review finding  -> /pr main2main --resolve-review
+#       conflict (dirty)        -> /pr main2main --rebase
+#       ci-e2e-main2main failed -> /ci rerun (infra only) or
+#                                  /pr main2main --fix (content) or
+#                                  /pr main2main --rebase (rebase/csrc)
+#       AI review cleared       -> /ci run
+#     Older open PRs are never considered.  Personal main2main PRs are never
+#     touched.  The project's external scheduler pings the repository every
+#     two hours:
 #
 #       POST https://api.github.com/repos/vllm-project/vllm-ascend/dispatches
 #       Authorization: Bearer <token with Contents read/write>
 #       {"event_type": "main2main-patrol"}
 #
 #     The client payload is ignored — PR selection happens server-side in the
-#     discover job — and, like a native cron, the dispatch only runs this
+#     patrol job — and, like a native cron, the dispatch only runs this
 #     workflow from the default branch.
 #
 #   repository_dispatch: main2main-command
-#     /main2main --rebase                     rebase that PR onto latest main
-#     /main2main --fix                        repair failing CI through a
-#                                            verified fix chain (scan -> apply
-#                                            -> targeted verify -> write-back;
-#                                            the PR head only moves after the
-#                                            targeted verification passes)
-#     /main2main --resolve-review [F001 ...]  address AI review findings / human threads
+#     /pr main2main --rebase                     rebase that PR onto latest main
+#     /pr main2main --fix                        repair failing CI through a
+#                                                verified fix chain (scan -> apply
+#                                                -> targeted verify -> write-back;
+#                                                the PR head only moves after the
+#                                                targeted verification passes)
+#     /pr main2main --resolve-review [F001 ...]  address AI review findings / human threads
 #
 #     The command only acts on the PR it is commented on, refuses personal
 #     main2main PRs authored by anyone else, and only a user listed in the
@@ -93,14 +113,15 @@ permissions:
   pull-requests: read
 
 jobs:
-  discover:
+  patrol:
     if: github.event_name == 'repository_dispatch' && github.event.action == 'main2main-patrol'
-    runs-on: linux-amd64-cpu-2-hk
-    timeout-minutes: 15
+    runs-on: linux-cpu-2
+    timeout-minutes: 30
+    concurrency:
+      group: main2main-patrol
+      cancel-in-progress: false
     container:
       image: quay.io/ascend-ci/vllm-ascend:ai-review
-    outputs:
-      prs: ${{ steps.discover.outputs.prs }}
     env:
       GH_TOKEN: ${{ secrets.PAT_TOKEN }}
     steps:
@@ -116,17 +137,14 @@ jobs:
       - name: Install main2main_flow
         run: bash .github/workflows/scripts/install_main2main_flow.sh
 
-      - name: Find conflicting submitter-dev main2main PRs
-        id: discover
+      - name: Triage the newest open main2main PR
         run: |
           set -euo pipefail
-          RESULT=$(python3 -m main2main_flow.pr_maintenance discover)
-          echo "prs=$(printf '%s' "$RESULT" | jq -c '.prs')" >> "$GITHUB_OUTPUT"
-          printf '%s\n' "$RESULT" | jq -r '.prs[] | "conflicting main2main PR #\(.number)"'
+          python3 -m main2main_flow.pr_maintenance patrol
 
   authorize:
     if: github.event_name == 'repository_dispatch' && github.event.action == 'main2main-command'
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     timeout-minutes: 10
     container:
       image: quay.io/ascend-ci/vllm-ascend:ai-review
@@ -244,26 +262,6 @@ jobs:
         if: steps.auth.outcome == 'success' && steps.auth.outputs.authorized != 'true'
         run: exit 1
 
-  rebase:
-    needs: discover
-    if: >-
-      ${{
-        github.event_name == 'repository_dispatch' &&
-        github.event.action == 'main2main-patrol' &&
-        needs.discover.outputs.prs != '[]' &&
-        needs.discover.outputs.prs != ''
-      }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(needs.discover.outputs.prs || '[]') }}
-    uses: ./.github/workflows/_main2main_pr_job.yaml
-    with:
-      pr: ${{ format('{0}', matrix.number) }}
-      mode: rebase
-      force: false
-    secrets: inherit
-
   run:
     needs: authorize
     if: >-
@@ -302,7 +300,7 @@ jobs:
         github.event.action == 'main2main-command' &&
         needs.authorize.outputs.authorized == 'true'
       }}
-    runs-on: linux-amd64-cpu-1-hk
+    runs-on: linux-cpu-1
     steps:
       - name: React to the triggering comment
         uses: peter-evans/create-or-update-comment@v5

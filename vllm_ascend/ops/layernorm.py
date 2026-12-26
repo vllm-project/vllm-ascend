@@ -22,7 +22,7 @@ from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm, RMSNormG
 
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.ops.triton.layernorm_gated import layer_norm_fwd_npu
-from vllm_ascend.utils import enable_custom_op
+from vllm_ascend.utils import enable_custom_op, vllm_version_is
 
 # Scanning quant_description is O(number of quantized tensors) and every
 # RMSNorm used to redo it. The answer is a property of the checkpoint, so
@@ -52,8 +52,12 @@ class AscendRMSNorm(RMSNorm):
         var_hidden_size: int | None = None,
         has_weight: bool = True,
         dtype: torch.dtype | None = None,
+        enforce_enable: bool = False,
     ) -> None:
-        super().__init__(hidden_size, eps, var_hidden_size, has_weight, dtype)
+        kwargs = {}
+        if not vllm_version_is("0.35.0"):
+            kwargs["enforce_enable"] = enforce_enable
+        super().__init__(hidden_size, eps, var_hidden_size, has_weight, dtype, **kwargs)
 
         # Register weight tensors that are neither parameters nor buffers as buffers
         if not has_weight:
@@ -65,9 +69,12 @@ class AscendRMSNorm(RMSNorm):
         self.bias = None
         self.bias_loaded = False
 
-        # quantization with anti_method m4 will generate none-zero norm bias
-        quant_description = getattr(getattr(vllm_config, "quant_config", None), "quant_description", None) or {}
-        if _quant_description_has_norm_bias(quant_description):
+        quant_config = getattr(vllm_config, "quant_config", None)
+        has_norm_bias = getattr(quant_config, "rms_norm_has_bias", None)
+        if not isinstance(has_norm_bias, bool):
+            quant_description = getattr(quant_config, "quant_description", None) or {}
+            has_norm_bias = _quant_description_has_norm_bias(quant_description)
+        if has_norm_bias:
             self.bias = torch.nn.Parameter(torch.zeros(hidden_size), requires_grad=False)
             self.bias.weight_loader = self._bias_weight_loader
 

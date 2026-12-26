@@ -61,7 +61,7 @@ def test_hisparse_invalidate_written_slots_hot_capacity_graph(hot_capacity):
 
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("hot_capacity", [1, 7, 2049, 10240])
-@pytest.mark.parametrize("write_repeats", [1, 8])
+@pytest.mark.parametrize("write_repeats", [1, 8, 12])
 def test_hisparse_invalidate_written_slots_batched_dynamic_graph(dtype, hot_capacity, write_repeats):
     """Duplicate writes and changing states must not race or pollute neighbors."""
     torch.manual_seed(71)
@@ -134,7 +134,7 @@ def test_hisparse_invalidate_written_slots_empty_inputs(empty, empty_view):
 
 @pytest.mark.parametrize("count", [64, 65])
 def test_hisparse_invalidate_written_slots_write_count(count):
-    """The shared Triton kernel has no native write-count ceiling."""
+    """Check batched invalidation on both sides of the former 64-write cutoff."""
     table = torch.arange(count, dtype=torch.int32, device="npu")[None]
     groups = torch.tensor([table.data_ptr()], dtype=torch.int64, device="npu")
     states = torch.zeros(1, dtype=torch.int32, device="npu")
@@ -145,7 +145,7 @@ def test_hisparse_invalidate_written_slots_write_count(count):
 
 
 @pytest.mark.parametrize("num_tokens", [4096, 8192])
-def test_hisparse_invalidate_written_slots_prefill_sorted_graph(num_tokens):
+def test_hisparse_invalidate_written_slots_prefill_batched_graph(num_tokens):
     """Large writes use the same request/slot semantics as the CPU oracle."""
     torch.manual_seed(42)
     groups, num_states, hot_capacity = 3, 5, 10240
@@ -184,7 +184,7 @@ def test_hisparse_invalidate_written_slots_prefill_sorted_graph(num_tokens):
         for _ in range(3):
             for group, table in enumerate(tables):
                 table.copy_(initial[group])
-            requests = (requests + 1) % 5 - 1
+            requests = (requests + 2) % 6 - 1
             device_requests.copy_(requests)
             graph.replay()
             torch.npu.synchronize()

@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from importlib import import_module
 from importlib.util import find_spec
+from inspect import Parameter, signature
 from math import prod
 from typing import TYPE_CHECKING, Any
 
@@ -11,6 +12,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 import torch_npu
+from torch._ops import OpOverload, OpOverloadPacket
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.speculative import SpeculativeConfig
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group, is_v1_kv_transfer_group
@@ -27,8 +29,6 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_ascend.core.kv_cache_compat import (
-    CrossAttentionSpec,
-    FullAttentionSpec,
     SlidingWindowMLASpec,
 )
 from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio, supports_component_major_mla_pd
@@ -41,6 +41,7 @@ from vllm_ascend.utils import (
     _is_glm_model,
     get_ascend_config,
     is_pd_decode_recompute_scheduler_enabled,
+    vllm_version_is,
 )
 
 if TYPE_CHECKING:
@@ -78,7 +79,7 @@ MLAPO_MAX_SUPPORTED_TOKENS = 1024
 # FlashMLA's A5 kernel accepts these per-rank query-head counts (N1). Other
 # MLA models keep the FIA-compatible component-major cache layout on A5.
 # N1 is the post-TP local head count, not the global model configuration.
-MLA_FLASH_SUPPORTED_Q_HEADS = frozenset((8, 12, 64, 96))
+MLA_FLASH_SUPPORTED_Q_HEADS = frozenset((8, 12, 16, 32, 64, 96))
 
 
 # Physical per-component shape in storage dtype elements (e.g. [B, N, H, D] or [B, H, N, D]).
@@ -127,11 +128,14 @@ def supports_strided_mla_cache(
     vllm_config: VllmConfig,
     attn_module: AttentionLayerBase | None,
     kv_cache_spec: KVCacheSpec,
+    *,
+    require_workspace: bool = True,
 ) -> bool:
     """Share the writer contract between post-load weights and cache allocation.
 
     Attention post-load hooks see upstream MLA specs before the runners add
     Ascend layout metadata, so inspect the geometry and layer markers directly.
+    LoRA admission checks omit DCP workspaces allocated after model loading.
     """
     if not isinstance(attn_module, MLAAttention) or not isinstance(
         kv_cache_spec, (MLAAttentionSpec, SlidingWindowMLASpec)
@@ -151,7 +155,7 @@ def supports_strided_mla_cache(
         return False
     if getattr(impl, "use_pcp", False) or getattr(impl, "is_pcp_decode_sharded", False):
         return False
-    if getattr(impl, "use_dcp", False):
+    if require_workspace and getattr(impl, "use_dcp", False):
         buffers_are_sufficient = getattr(impl, "_dcp_current_kv_buffers_are_sufficient", None)
         if buffers_are_sufficient is None or getattr(impl, "_dcp_current_kv_buffers", None) is None:
             return False
@@ -194,6 +198,32 @@ def get_flashmla_ops() -> tuple[Callable, Callable] | None:
     return None
 
 
+def flashmla_supports_band(ops: tuple[Callable, Callable]) -> bool:
+    """Check the window keyword contract of both FlashMLA APIs.
+
+    Pre-BAND wheels can export both APIs as well. The CANN PyTorch operator
+    packets have generic Python signatures, so use their registered schemas.
+    """
+    for op in ops:
+        if isinstance(op, OpOverloadPacket):
+            op = getattr(op, "default", op)
+        if isinstance(op, OpOverload):
+            keywords = {argument.name for argument in op._schema.arguments}
+        else:
+            try:
+                parameters = signature(op).parameters
+            except (TypeError, ValueError):
+                return False
+            keywords = {
+                name
+                for name, parameter in parameters.items()
+                if parameter.kind in (Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY)
+            }
+        if not {"win_left", "win_right"} <= keywords:
+            return False
+    return True
+
+
 def get_quant_flashmla_ops() -> tuple[Callable, Callable] | None:
     """Find the two full-quant FlashMLA APIs in ops-transformer.
 
@@ -222,6 +252,18 @@ def get_quant_flashmla_ops() -> tuple[Callable, Callable] | None:
 class PreprocessType(enum.Enum):
     NATIVE = "native"
     PROLOG_V3 = "prolog_v3"
+
+
+def mark_fused_preprocess_lora_unsupported(
+    impl: MLAAttentionImpl, path: str | None, *, indexer_wq_b: torch.nn.Module | None = None
+) -> None:
+    """Let LoRA dispatch reject selected projections whose base weights are read directly."""
+    for layer in (getattr(impl, "fused_qkv_a_proj", None), getattr(impl, "q_proj", None), indexer_wq_b):
+        if layer is not None:
+            if path is None:
+                layer.__dict__.pop("_fused_preprocess_lora_unsupported", None)
+            else:
+                layer._fused_preprocess_lora_unsupported = path
 
 
 def mark_fused_preprocess_weights(impl: MLAAttentionImpl) -> None:
@@ -357,7 +399,7 @@ def using_paged_attention(runtime_shape: int | None, vllm_config: VllmConfig, he
     return bool(pa_shape_list) if runtime_shape is None else runtime_shape in pa_shape_list
 
 
-def requires_contiguous_pa_kv_cache(layer, vllm_config: VllmConfig, spec: FullAttentionSpec) -> bool:
+def requires_contiguous_pa_kv_cache(layer, vllm_config: VllmConfig, spec: AttentionSpec) -> bool:
     """Require contiguous K/V only for unpadded ordinary Attention layers eligible for PA."""
     # Import lazily to avoid a circular dependency with attention_v1.
     from vllm_ascend.attention.attention_v1 import AscendAttentionBackendImpl
@@ -475,14 +517,24 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     # Target verification and the initial draft pass both use index zero.
     draft_index: int = 0
 
-    # TODO(vllm-project/vllm#65643): Remove this read-only property when
-    # CommonAttentionMetadata adds the writable pcp_partitioned field.
-    # Pass `input_batch.pcp is not None` through build_attn_metadata and
-    # preserve the flag in unpadded().
+    # Ascend attaches a context to target batches. Main also marks dummy
+    # batches that use partitioned slot mappings without a global context.
+    _pcp_partitioned: bool = field(default=False, init=False, repr=False)
+
     @property
     def pcp_partitioned(self) -> bool:
-        """Whether this forward uses PCP-partitioned tokens and slots."""
-        return self.pcp_context is not None
+        return self.pcp_context is not None or self._pcp_partitioned
+
+    @pcp_partitioned.setter
+    def pcp_partitioned(self, value: bool) -> None:
+        self._pcp_partitioned = value
+
+    def replace(self, **kwargs):
+        if not vllm_version_is("0.35.0"):
+            # dataclasses.replace would copy the derived True when switching
+            # from a target context to replicated draft attention.
+            kwargs.setdefault("pcp_partitioned", self._pcp_partitioned)
+        return super().replace(**kwargs)
 
     # TODO: Remove it when vLLM no longer uses this function.
     def unpadded(self, num_actual_tokens: int, num_actual_reqs: int) -> "AscendCommonAttentionMetadata":
@@ -501,6 +553,7 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
             num_actual_tokens=num_actual_tokens,
             max_query_len=self.max_query_len,
             pcp_context=self.pcp_context,
+            **({} if vllm_version_is("0.35.0") else {"pcp_partitioned": self._pcp_partitioned}),
             pcp_cache_group_idx=self.pcp_cache_group_idx,
             draft_index=self.draft_index,
             decode_token_per_req=self.decode_token_per_req,
@@ -805,7 +858,7 @@ def _select_seq_lens(
     else:
         seq_lens = common_attn_metadata.seq_lens[:num_reqs].to("cpu")
 
-    if isinstance(kv_cache_spec, CrossAttentionSpec):
+    if common_attn_metadata.encoder_seq_lens is not None:
         seq_lens = common_attn_metadata.seq_lens
     if speculative_config is not None:
         # vLLM #63373 moved this capability off the deprecated legacy field.

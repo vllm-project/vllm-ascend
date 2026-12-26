@@ -254,6 +254,7 @@ Run docker container to start the vLLM server on single-NPU. The commands below 
 Key Parameter Descriptions:
 
 - Add the `--max-model-len` option to avoid the ValueError that occurs when the Qwen3-VL-8B-Instruct model's max-seq-len (256k) exceeds the maximum number of tokens that can be stored in KV cache. This will differ with different NPU series based on the on-chip memory size. Please modify the value according to a suitable value for your NPU series.
+- The vLLM recipe for this vision-language model does not configure a tool-call parser, so the launch commands above do not set `--enable-auto-tool-choice` or `--tool-call-parser`. If your client sends `tools` with `tool_choice: "auto"`, add `--enable-auto-tool-choice` and a compatible `--tool-call-parser` to the serving command; otherwise vLLM rejects the request with HTTP 400.
 
 If your service starts successfully, you can see the info shown below:
 
@@ -366,6 +367,28 @@ vllm bench serve --model Qwen/Qwen3-VL-8B-Instruct --served-model-name qwen3vl -
 ```
 
 After several minutes, you can get the performance evaluation result.
+
+The `random` dataset generates text-only requests and does not exercise the vision encoder. To load-test the multimodal path, use `random-mm` with the chat backend and an image bucket. For example:
+
+```shell
+vllm bench serve \
+  --backend openai-chat \
+  --model Qwen/Qwen3-VL-8B-Instruct \
+  --served-model-name qwen3vl \
+  --dataset-name random-mm \
+  --random-input-len 200 \
+  --random-output-len 128 \
+  --random-mm-base-items-per-request 1 \
+  --random-mm-limit-mm-per-prompt '{"image": 1, "video": 0}' \
+  --random-mm-bucket-config '{(1080, 1920, 1): 1.0}' \
+  --enable-multimodal-chat \
+  --num-prompts 200 \
+  --request-rate inf \
+  --save-result \
+  --result-dir ./results
+```
+
+Use `--request-rate inf` to saturate the server. A finite rate such as `1` measures steady-state serving instead. Revisit the image size, prompt and output lengths, and concurrency together so that the benchmark reflects the target visual workload. Run the accuracy evaluation in Section 7 in addition to the serving benchmark to cover output quality.
 
 ## 9 Performance Tuning
 

@@ -10,8 +10,10 @@ import regex as re
 import torch
 from vllm.config import ParallelConfig
 from vllm.logger import logger
+from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
+    QOS_DEFAULT,
     QOS_VALUE_MAX,
     QOS_VALUE_MIN,
     QOS_WARNING_THRESHOLD,
@@ -43,7 +45,7 @@ _ZERO_SIZE = re.compile(r"(?:0+(?:\.0*)?|\.0+)\s*(?:b|[kmgt]b?)?", re.IGNORECASE
 _PCP_DCP_KEY_NAMESPACE = "memcache-cp-v2"
 
 
-def _cp_layout_namespace(vllm_config: Any, kv_cache_config: Any, block_sizes: list[int]) -> str:
+def _cp_layout_namespace(vllm_config: Any, kv_cache_config: KVCacheConfig, block_sizes: list[int]) -> str:
     digest = layerwise_cp_layout_digest(vllm_config, kv_cache_config, block_sizes)
     return f"{_PCP_DCP_KEY_NAMESPACE}:{digest}"
 
@@ -69,6 +71,20 @@ def read_memcache_local_settings(*keys: str, reject_duplicates: bool = True) -> 
             if not reject_duplicates and len(settings) == len(keys):
                 break
     return settings
+
+
+def memcache_meta_prefetch_configured() -> bool:
+    if not (path := os.getenv("MMC_META_CONFIG_PATH")):
+        return False
+    try:
+        with open(path, encoding="utf-8") as config:
+            for line in config:
+                key, _, value = line.partition("=")
+                if key.strip() == "ock.mmc.storage.prefetch.enabled":
+                    return value.split("#", 1)[0].strip().lower() == "true"
+    except OSError:
+        return False
+    return False
 
 
 def validate_standalone_memcache_worker_config() -> None:
@@ -217,16 +233,15 @@ def make_full_key(
 
 
 def _inject_device_ub_qos(extra_config: dict[str, Any] | None) -> None:
-    """Inject the QoS from kv_connector_extra_config into MF_DEVICE_UB_QOS.
-
-    The QoS is parsed from the connector's extra_config passed by the pool
-    worker; the call is a no-op when no QoS is configured. An explicit
-    extra-config value overrides a value already present in the environment.
-    """
-    qos = parse_qos_from_extra_config(extra_config)
-    if qos is None:
+    """Use the worker connector priority, then the environment, then the pool default."""
+    if extra_config is None:  # Scheduler client
         return
+    qos = parse_qos_from_extra_config(extra_config)
     current = os.getenv("MF_DEVICE_UB_QOS")
+    if qos is None:
+        if current and current.strip():
+            return
+        qos = QOS_DEFAULT
     if current is not None and current.strip() and current.strip() != str(qos):
         logger.warning(
             "Overriding MF_DEVICE_UB_QOS=%s with qos=%s from kv_connector_extra_config.",
@@ -234,7 +249,7 @@ def _inject_device_ub_qos(extra_config: dict[str, Any] | None) -> None:
             qos,
         )
     os.environ["MF_DEVICE_UB_QOS"] = str(qos)
-    logger.info("Injected MF_DEVICE_UB_QOS=%d from kv_connector_extra_config.", qos)
+    logger.info("Injected MF_DEVICE_UB_QOS=%d.", qos)
 
 
 def _make_session_replicate_config(session_ids: list[str]) -> Any:
@@ -303,13 +318,14 @@ def _call_with_session_placement(session_ids: list[str], func: Callable[..., Any
 
 class MemcacheBackend(Backend):
     layerwise_data_plane = "gva"
+    resident_only = False
 
     @classmethod
     def bind_layerwise_keys(
         cls,
         *,
         vllm_config: Any,
-        kv_cache_config: Any,
+        kv_cache_config: KVCacheConfig,
         model_name: str,
         use_hybrid: bool,
         grouped_block_size: list[int],
@@ -326,9 +342,9 @@ class MemcacheBackend(Backend):
         # of the shared-region layout used by standalone TP+DCP. Recurrent
         # states already have separate PCP head-shard keys, not DCP token shards.
         separate_dcp_shards = parallel.tensor_parallel_size == 1 and pcp_size == dcp_size and dcp_size > 1
-        groups = kv_cache_config.kv_cache_groups if kv_cache_config is not None else None
+        groups = kv_cache_config.kv_cache_groups
         raw_block_sizes = infer_group_block_sizes(1, groups)
-        corrected_state_spans = groups is not None and infer_group_block_sizes(1, groups, dcp_size=dcp_size) != [
+        corrected_state_spans = infer_group_block_sizes(1, groups, dcp_size=dcp_size) != [
             size * dcp_size for size in raw_block_sizes
         ]
         namespace = (
@@ -447,6 +463,21 @@ class MemcacheBackend(Backend):
             parallel_config,
             device_id=get_scheduler_device_id(parallel_config),
             init_bm=False,
+        )
+
+    @classmethod
+    def create_scheduler_data_client(cls, parallel_config: ParallelConfig):
+        """Create the single data-capable Memcache client in a scheduler.
+
+        Memcache initialization is process-global, so a metadata-only client
+        cannot be upgraded later by constructing a second backend object.
+        Callers that need scheduler-side data transfers must select this
+        factory before the process performs its first Memcache initialization.
+        """
+        return cls(
+            parallel_config,
+            device_id=get_scheduler_device_id(parallel_config),
+            init_bm=True,
         )
 
     def init_store(self, init_bm: bool = True):
@@ -575,7 +606,9 @@ class MemcacheBackend(Backend):
             )
             return []
         assert self.store is not None
-        # The default layerwise query waits for SSD-to-DRAM rewarm.
+        # Only the prefetch scheduler skips synchronous SSD rewarming.
+        if self.resident_only:
+            return self.store.batch_get_key_info(keys, 0)
         return self.store.batch_get_key_info(keys)
 
     def batch_get_into_buffers(

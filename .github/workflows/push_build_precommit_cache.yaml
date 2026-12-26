@@ -54,9 +54,9 @@ jobs:
           (needs.lint-image.result == 'success' && needs.lint-image.outputs.image != '')
         )
       }}
-    runs-on: linux-amd64-cpu-8-hk
+    runs-on: linux-cpu-8
     container:
-      image: ${{ needs.lint-image.outputs.image || 'swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lint-main' }}
+      image: ${{ needs.lint-image.outputs.image || format('{0}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lint-main', vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com') }}
     env:
       RUNS_ON_S3_BUCKET_CACHE: ascend-ci-cache-hk
       RUNS_ON_S3_BUCKET_ENDPOINT: https://obs.ap-southeast-1.myhuaweicloud.com
@@ -70,6 +70,7 @@ jobs:
       - name: Checkout vllm-project/vllm-ascend repo
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Get pre-commit config hash

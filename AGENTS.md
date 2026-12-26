@@ -19,11 +19,14 @@ Read linked documentation when it applies to the current task, using the relevan
 ## Table of Contents
 
 - [Domain-specific instructions](#domain-specific-instructions)
+- [Configuration](#configuration)
 - [Code Style](#code-style)
     - [Rules Enforced by Lint](#rules-enforced-by-lint)
     - [Python Conventions](#python-conventions)
     - [Naming Conventions](#naming-conventions)
+- [Architecture and Workarounds](#architecture-and-workarounds)
 - [Commit Messages and Pull Requests](#commit-messages-and-pull-requests)
+    - [Three-step PR reasoning](#three-step-pr-reasoning)
     - [Duplicate-work checks](#duplicate-work-checks)
     - [Commit Message Format](#commit-message-format)
     - [Pull Request Title Format](#pull-request-title-format)
@@ -59,6 +62,12 @@ Follow linked references as needed.
 
 ---
 
+## Configuration
+
+- **Prefer automatic derivation**: Before adding a field to `AscendConfig` or a new `additional_config` key, check whether the value can be inferred from the model, hardware profile, or existing configuration. Adding an external parameter is the last resort.
+- **Document user-visible keys**: A new user-visible configuration key must be documented in `docs/source/user_guide/configuration/additional_config.md` with key, type, default, valid range, and when it takes effect, plus migration notes when behavior changes.
+- **Validate at startup**: External parameters must be validated for unsupported hardware or combinations at startup: raise an error or explicitly reject in `platform.py` (`check_and_update_config` / `_validate_model_config`) or in `AscendConfig` validation, rather than failing at runtime.
+
 ## Code Style
 
 ### Rules Enforced by Lint
@@ -89,6 +98,14 @@ CI also runs mypy on Python 3.10, 3.11 and 3.12. `bash format.sh ci` does not ru
 
 - **Constants and Naming**: Follow the surrounding module. Introduce a named constant when a number's meaning is not clear at its use site, and use names that describe functionality rather than implementation details. No lint checks this.
 
+- **Explain complex conditions**: When a changed condition has many non-obvious terms or a nested `if` stack, add a concise comment for each non-obvious clause explaining why it is necessary. If a clause exists because of operator generality, an upstream limitation, or temporary compatibility, also add a TODO following **Workaround tracking** below. Simplifying the condition is optional once its reasoning is documented.
+
+- **English only**: Comments, documentation, and tests must be in English. Chinese comments in code, tests, or English documentation are not allowed. Official Chinese localization files (`README.zh.md`, `docs/source/locale/zh_CN/**`, and the paired `docs/source/_templates/*.zh.md` templates) are exempt.
+
+- **Explain why**: Workarounds, compatibility paths, and special branches need a comment explaining why they are needed; otherwise readers cannot judge whether the code can be removed.
+
+- **No silent `None` on failure**: Returning `None` as a valid optional, absent, or not-found result is fine. Returning `None` for an unsupported or failed operation is a problem when callers do not expect or handle it and would later raise an error or continue with invalid state; in that case provide a fallback or raise an explicit error.
+
 ### Naming Conventions
 
 - **Classes**: `PascalCase` (e.g., `NPUModelRunner`, `AclGraphManager`)
@@ -96,9 +113,46 @@ CI also runs mypy on Python 3.10, 3.11 and 3.12. `bash format.sh ci` does not ru
 - **Constants**: `ALL_UPPER_CASE`
 - **Variables**: `snake_case` (e.g., `token_ids`, `sequence_lengths`)
 
+## Architecture and Workarounds
+
+- **Workaround tracking**: Any workaround for an operator, upstream, or temporary compatibility limitation must have a TODO comment next to the code tracking it. The TODO must identify the root cause or limitation, describe the workaround, and say when or under what condition the code can be removed. Link the upstream issue or PR when one exists; an upstream identifier is not required when none exists. Keep the workaround in one place instead of scattering compatibility branches, and prefer fixing the upstream defect or operator limitation.
+
+- **Reuse upstream**: Do not duplicate or redefine an existing upstream implementation. Reuse the upstream class or function when possible; if it cannot be reused, explain why in a comment or the PR description.
+
+- **No model-specific branches in shared paths**: Model-specific branches or classes must not leak into shared paths. Abstract it; if a temporary exception is unavoidable, track it with a TODO under **Workaround tracking**.
+
+- **Upstream first for general optimizations**: A general optimization should be proposed upstream. If it stays local, add a TODO explaining when it can be removed.
+
+- **Measure performance**: An optimization must show a measurable benefit (comparison data and scenario). Do not add a special path without it.
+
 ---
 
 ## Commit Messages and Pull Requests
+
+### Three-step PR reasoning
+
+Before writing code and when filling in the PR description, reason through
+these three steps and present them in the PR description under
+**What this PR does / why we need it?**:
+
+1. **Purpose** — What problem does this PR solve, for whom, and what is the
+   expected benefit (correctness, performance, usability, maintainability)?
+   Is the need real, does an equivalent implementation already exist, and
+   should the change be solved upstream instead of in vllm-ascend?
+2. **Implementation** — Given that purpose, why is this the right approach?
+   Is it the smallest necessary change, does it reuse existing extension
+   points or upstream capabilities, and is there a simpler or more general
+   alternative?
+3. **Architecture** — If the purpose is important and the current
+   implementation is the only feasible one, which dependency forces it
+   (upstream vLLM, torch_npu, CANN/operators, another module)? Has the
+   dependency owner been asked to fix it (upstream issue/PR)? If the change is
+   a workaround, add a TODO next to it tracking the root cause and when or
+   under what condition it can be removed; link the upstream issue or PR if one
+   exists.
+
+Keep the three points short and concrete. If a step does not apply (for
+example, a pure documentation fix), say so in one line instead of omitting it.
 
 ### Duplicate-work checks
 
@@ -139,7 +193,7 @@ A title without one of them fails the check. A bracketed tag naming the module m
 
 When creating a PR, please follow the template in `.github/PULL_REQUEST_TEMPLATE.md` and ensure the following sections are completed:
 
-> **Note**: A bot rewrites the PR description on every push. It removes all HTML comments and every line starting with `- vLLM`, then appends the `- vLLM main:` line. If you update the description via API or CLI, keep that line.
+> When editing the PR description via API or CLI, preserve the `- vLLM main:` line if present. [CI Gate Status](docs/source/developer_guide/contribution/pull_requests.md#what-the-bots-do) maintains it after CI reports results for PRs targeting `main`.
 
 - **What this PR does / why we need it?** - Clearly describe the changes and their purpose
 - **Does this PR introduce _any_ user-facing change?** - Indicate if there are any user-visible changes

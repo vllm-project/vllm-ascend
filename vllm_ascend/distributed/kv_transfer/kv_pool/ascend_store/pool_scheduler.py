@@ -1,5 +1,5 @@
-import math
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
 from typing import Any
 
 from vllm.config import VllmConfig
@@ -9,27 +9,20 @@ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager, RSWAManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
-    MambaSpec,
+    KVCacheGroup,
     get_reusable_prefix_length,
 )
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
-from vllm_ascend.core.kv_cache_compat import (
-    RSWASpec,
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
-    get_group_layout,
-)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     resolve_backend,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
-    infer_cache_transfer_granularity,
-    infer_cacheable_group_ids,
-    infer_group_block_sizes,
+    PoolCachePolicy,
     infer_group_cache_families,
     infer_tp_mismatch_info,
     uses_hybrid_kv_cache,
@@ -61,7 +54,7 @@ def _new_req_prefill_tokens(request: NewRequestData) -> list[int]:
     return request.prompt_token_ids
 
 
-class BaseKVPoolScheduler(ABC):
+class BaseKVPoolScheduler(PoolCachePolicy, ABC):
     """Shared request tracking, metadata, and cache lifecycle for pool schedulers."""
 
     shared_pool_enabled = False
@@ -71,12 +64,12 @@ class BaseKVPoolScheduler(ABC):
         self,
         vllm_config: "VllmConfig",
         use_layerwise: bool,
-        kv_cache_config: KVCacheConfig | None = None,
+        kv_cache_config: KVCacheConfig,
     ):
         self.vllm_config = vllm_config
         if transfers_mtp_cache(vllm_config):
             self.shared_mtp_lookahead = vllm_config.num_prefill_lookahead_tokens
-        self.use_layerwise = use_layerwise
+        self._init_transfer_policy(vllm_config, use_layerwise)
         self.kv_cache_config = kv_cache_config
         extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
         self.shared_groups = None
@@ -92,65 +85,33 @@ class BaseKVPoolScheduler(ABC):
         self.compress_ratios = getattr(hf_text_config, "compress_ratios", None)
         if self.compress_ratios is None:
             self.compress_ratios = getattr(hf_config, "compress_ratios", None)
-        kv_cache_groups = kv_cache_config.kv_cache_groups if kv_cache_config is not None else None
+        kv_cache_groups = kv_cache_config.kv_cache_groups
         self.use_hybrid = self._use_hybrid(vllm_config, kv_cache_groups)
-        self.kv_cache_group_ids = (
-            list(range(len(kv_cache_config.kv_cache_groups)))
-            if kv_cache_config is not None and self.use_hybrid
-            else [0]
-        )
+        self.kv_cache_group_ids = list(range(len(kv_cache_groups))) if self.use_hybrid else [0]
         self.kv_cache_group_families = infer_group_cache_families(kv_cache_groups, self.compress_ratios, self.hf_config)
-        self.num_mamba_speculative_blocks_by_group = self._infer_mamba_groups()
-        self.kv_role = vllm_config.kv_transfer_config.kv_role
-        self.enable_lookup = extra_config.get("enable_lookup", self.kv_role != "kv_consumer")
-        self.load_async = vllm_config.kv_transfer_config.kv_connector_extra_config.get("load_async", False)
+        self.num_mamba_speculative_blocks_by_group = {} if self.capacity_only else self._infer_mamba_groups()
         kv_event_config = vllm_config.kv_events_config
         self.enable_kv_events = bool(kv_event_config and kv_event_config.enable_kv_cache_events)
         self.retention_interval = vllm_config.cache_config.prefix_cache_retention_interval
-        self.save_decode_cache = vllm_config.kv_transfer_config.kv_connector_extra_config.get(
-            "save_decode_cache", False
-        )
-        self.can_put = self.kv_role in ("kv_producer", "kv_both") or self.save_decode_cache
         # request_id -> (vllm cached tokes, kvpool cached tokens)
         self.load_specs: dict[str, LoadSpec] = {}
         self.pcp_size = getattr(vllm_config.parallel_config, "prefill_context_parallel_size", 1)
         self.dcp_size = getattr(vllm_config.parallel_config, "decode_context_parallel_size", 1)
 
-        self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
-        self.use_eagle = False
         self.use_eagle_block_drop = False
-        self.original_block_size = infer_group_block_sizes(vllm_config.cache_config.block_size, kv_cache_groups)
-        self.cacheable_group_ids = infer_cacheable_group_ids(kv_cache_groups)
-        if self.shared_groups is not None:
-            self.cacheable_group_ids = self.shared_groups["prefix_groups"]
-        self.swa_group_ids: set[int] = set()
-        if kv_cache_groups is not None:
-            for group_id in self.cacheable_group_ids:
-                layout = get_group_layout(kv_cache_groups[group_id])
-                specs = layout.kv_cache_specs.values() if isinstance(layout, UniformTypeKVCacheSpecs) else (layout,)
-                if any(isinstance(spec, (SlidingWindowSpec, RSWASpec)) for spec in specs):
-                    self.swa_group_ids.add(group_id)
-        self.grouped_block_size = infer_group_block_sizes(
-            vllm_config.cache_config.block_size, kv_cache_groups, dcp_size=self.dcp_size
+        self._init_cache_blocks(
+            kv_cache_config,
+            vllm_config.cache_config.block_size,
+            self.dcp_size,
+            hisparse=has_hisparse_cache_layout(kv_cache_config),
+            prefix_groups=self.shared_groups["prefix_groups"] if self.shared_groups is not None else None,
         )
-        assert kv_cache_config is not None, "AscendStore requires Core's resolved KV cache configuration"
-        self.hash_block_size = kv_cache_config.hash_block_size
-        for group_id in self.cacheable_group_ids:
-            group_block_size = self.grouped_block_size[group_id]
-            assert group_block_size % self.hash_block_size == 0, "block_size must be divisible by hash_block_size"
         self._block_size = self.grouped_block_size[0]
-        self.lcm_block_size = math.lcm(*(self.grouped_block_size[i] for i in self.cacheable_group_ids))
-        # Layerwise and HiSparse external transfers use complete pages.
-        self.enable_partial_hash_hits = (
-            not use_layerwise
-            and self.shared_groups is None
-            and not has_hisparse_cache_layout(kv_cache_config)
-            and kv_cache_config.cache_hit_alignment_tokens < self.lcm_block_size
-        )
-        self.cache_transfer_granularity = infer_cache_transfer_granularity(
-            self.grouped_block_size, self.lcm_block_size, self.cacheable_group_ids
-        )
-        self.cache_coordinator = self._build_cache_coordinator()
+        self.swa_group_ids: set[int] = set()
+        for group_id in self.cacheable_group_ids:
+            if issubclass(kv_cache_groups[group_id].manager_cls, (SlidingWindowManager, RSWAManager)):
+                self.swa_group_ids.add(group_id)
+        self.cache_coordinator = None if self.capacity_only else self._build_cache_coordinator()
         # request_id -> full_token_ids
         self._request_trackers: dict[str, RequestTracker] = {}
         self._finished_partial_tail_metas: dict[str, ReqMeta] = {}
@@ -212,7 +173,7 @@ class BaseKVPoolScheduler(ABC):
 
         self.client: LookupKeyClient | None = None
 
-    def _use_hybrid(self, vllm_config: VllmConfig, kv_cache_groups: list[Any] | None) -> bool:
+    def _use_hybrid(self, vllm_config: VllmConfig, kv_cache_groups: Sequence[KVCacheGroup]) -> bool:
         return uses_hybrid_kv_cache(vllm_config.scheduler_config, kv_cache_groups)
 
     def _get_or_create_request_tracker(self, req_id: str, session_id: str | None = None) -> RequestTracker:
@@ -229,7 +190,7 @@ class BaseKVPoolScheduler(ABC):
 
     def _build_cache_coordinator(self) -> AscendStoreCoordinator | None:
         """Build the hybrid cache-hit/mask coordinator (mirrors the worker)."""
-        if self.kv_cache_config is None or not self.use_hybrid:
+        if not self.use_hybrid:
             return None
         return AscendStoreCoordinator(
             self.kv_cache_config.kv_cache_groups,
@@ -261,22 +222,16 @@ class BaseKVPoolScheduler(ABC):
 
     def _infer_mamba_groups(self) -> dict[int, int]:
         """Validate Mamba cache modes and return hybrid group scratch counts."""
-        if self.kv_cache_config is None:
-            return {}
-
         num_mamba_speculative_blocks_by_group: dict[int, int] = {}
         for group_id, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups):
-            kv_cache_spec = get_group_layout(kv_cache_group)
-            if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
-                kv_cache_spec = next(iter(kv_cache_spec.kv_cache_specs.values()))
-            if not isinstance(kv_cache_spec, MambaSpec):
+            if not isinstance(params := kv_cache_group.manager_config.params, MambaManager.Params):
                 continue
-            if getattr(kv_cache_spec, "mamba_cache_mode", None) != "align":
+            if not params.enable_prefix_caching:
                 raise NotImplementedError(
                     "AscendStore requires prefix caching for Mamba layers. Start vLLM with --enable-prefix-caching."
                 )
             if self.use_hybrid:
-                num_mamba_speculative_blocks_by_group[group_id] = kv_cache_spec.num_speculative_blocks
+                num_mamba_speculative_blocks_by_group[group_id] = params.num_speculative_blocks
         return num_mamba_speculative_blocks_by_group
 
     def _lookup_reuse_limit(self, request: Request) -> int | None:
@@ -296,7 +251,7 @@ class BaseKVPoolScheduler(ABC):
         self,
         request: "Request",
         num_computed_tokens: int,
-    ) -> tuple[int, bool]:
+    ) -> tuple[int | None, bool]:
         """
         Check for external KV cache hit.
 
@@ -832,7 +787,7 @@ class BaseKVPoolScheduler(ABC):
                 BoundaryPut(group, block, boundary)
                 for group, block, boundary in entries
                 if group in coord.mamba_group_ids
-                and block > 0
+                and block != NULL_BLOCK_ID
                 and boundary <= (tracker.prefill_end_tokens or tracker.num_prompt_tokens or 0)
             ]
             if not accepted:
@@ -871,6 +826,9 @@ class BaseKVPoolScheduler(ABC):
         return None
 
     def has_pending_push_work(self) -> bool:
+        return False
+
+    def has_pending_block_frees(self) -> bool:
         return False
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
@@ -939,7 +897,7 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         self,
         vllm_config: VllmConfig,
         use_layerwise: bool,
-        kv_cache_config: KVCacheConfig | None = None,
+        kv_cache_config: KVCacheConfig,
     ) -> None:
         super().__init__(vllm_config, use_layerwise, kv_cache_config)
         self._failed_external_load_req_ids: set[str] = set()
@@ -966,6 +924,9 @@ class KVPoolScheduler(BaseKVPoolScheduler):
 
     def has_pending_push_work(self) -> bool:
         return self._in_flight_save_blocks.has_pending_work()
+
+    def has_pending_block_frees(self) -> bool:
+        return self._block_pool is not None and self._in_flight_save_blocks.has_pending_block_frees(self._block_pool)
 
     def reset_store(self) -> bool:
         tracker = self._in_flight_save_blocks

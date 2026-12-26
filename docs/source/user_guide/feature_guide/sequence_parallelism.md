@@ -56,8 +56,8 @@ Steps to follow to enable SP currently:
 - `enable_expert_parallel` is set (MoE models only).
 - `--additional-config '{"enable_flashcomm1": true}'` sets `flashcomm1`.
 
-> [!NOTE]
-> **Difference from upstream.** Upstream vLLM enables MoE sequence parallelism only when `data_parallel_size > 1`, together with a supported all2all backend, expert parallelism, and `tensor_parallel_size > 1`. On vLLM Ascend, `data_parallel_size > 1` is not part of the enablement condition. Ascend FlashComm also supports the TP/EP topology with `data_parallel_size = 1`, so SP MoE can be enabled when DP is 1 as long as the conditions above are met. `data_parallel_size > 1` remains supported.
+!!! note "Difference from upstream"
+    Upstream vLLM enables MoE sequence parallelism only when `data_parallel_size > 1`, together with a supported all2all backend, expert parallelism, and `tensor_parallel_size > 1`. On vLLM Ascend, `data_parallel_size > 1` is not part of the enablement condition. Ascend FlashComm also supports the TP/EP topology with `data_parallel_size = 1`, so SP MoE can be enabled when DP is 1 as long as the conditions above are met. `data_parallel_size > 1` remains supported.
 
 ### Dense models (Qwen3.5 dense family)
 
@@ -161,3 +161,6 @@ vllm serve <moe-model> \
   --enable-expert-parallel \
   --additional-config '{"enable_flashcomm1": true}'
 ```
+
+!!! note "Upgrading from FlashComm2 or FlashComm3"
+    [vLLM Ascend v0.26.0rc1](../release_notes.md#deprecation-and-breaking-changes) removed FlashComm2 and the FlashComm3 multistream overlap gate. Remove `enable_flashcomm2_parallel_size` and `multistream_overlap_gate` from `--additional-config` and unset `VLLM_ASCEND_FLASHCOMM2_PARALLEL_SIZE` if present. The `enable_flashcomm1` switch controls sequence parallelism and does not restore either optimization.

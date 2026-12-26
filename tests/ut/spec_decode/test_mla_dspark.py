@@ -43,6 +43,7 @@ def make_query_metadata(query_lengths):
 
 def make_speculator():
     spec = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
+    spec.model_state = SimpleNamespace(force_draft=False)
     spec.context_kv_only = False
     spec.dtype = torch.bfloat16
     spec.pcp_manager = None
@@ -55,7 +56,7 @@ def make_speculator():
     spec.vllm_config = SimpleNamespace(
         attention_config=AttentionConfig(),
         model_config=SimpleNamespace(dtype=spec.dtype),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1, pipeline_parallel_size=1),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
     )
     spec.draft_model_config = SimpleNamespace(
         hf_config=SimpleNamespace(target_layer_ids=[0, 2], target_hidden_size=4, num_target_layers=2)
@@ -104,13 +105,13 @@ def test_dspark_without_pcp_reuses_target_sync(monkeypatch):
     assert spec.propose(batch, *[None for _ in range(10)], **{dp_sync_kwarg: target_sync}) == "draft"
 
 
-def make_target():
+def make_target(materialized=False):
     return SimpleNamespace(
         model=SimpleNamespace(
             config=SimpleNamespace(num_hidden_layers=4, hidden_size=4),
             aux_hidden_state_layers=(1, 3),
+            dspark_aux_capture_materialized=materialized,
         ),
-        set_dspark_aux_capture_materialized=MagicMock(),
     )
 
 
@@ -245,40 +246,46 @@ def test_sparse_mla_metadata_bypasses_fia_update(monkeypatch, backend, metadata_
         assert spec.draft_graph_replay_metadata is None
 
 
-@pytest.mark.parametrize("wrapped", [False, True])
-def test_shared_loader_configures_mla_model(monkeypatch, wrapped):
-    spec, target = make_speculator(), make_target()
+@pytest.mark.parametrize("wrapped,materialized", [(False, False), (True, True)])
+def test_shared_loader_preserves_mla_capture(monkeypatch, wrapped, materialized):
+    spec, target = make_speculator(), make_target(materialized)
     config = spec.draft_model_config.hf_config
     draft = make_draft(config)
     draft.post_process = MagicMock()
-    monkeypatch.setattr(shared, "set_current_vllm_config", lambda _: nullcontext())
-
-    def load(*args):
-        return draft
-
-    monkeypatch.setattr(DSparkSpeculator, "load_draft_model", load)
+    monkeypatch.setattr(DSparkSpeculator, "load_draft_model", lambda *args: draft)
     outer = SimpleNamespace(get_language_model=lambda: target) if wrapped else target
     assert spec.load_draft_model(outer, set()) is draft
-    target.set_dspark_aux_capture_materialized.assert_called_once_with(False)
+    assert target.model.dspark_aux_capture_materialized is materialized
+
+
+def test_mla_rejects_target_without_aux_capture():
+    target = make_target()
+    del target.model.dspark_aux_capture_materialized
+    draft = make_draft(make_speculator().draft_model_config.hf_config)
+    with pytest.raises(ValueError, match="supporting DSpark auxiliary capture"):
+        draft.configure_target_aux_hidden_capture(target)
 
 
 @pytest.mark.parametrize(
-    "field,value,message",
+    "field,value",
     [
-        ("target_layer_ids", [], "incompatible"),
-        ("target_layer_ids", [0, 0], "incompatible"),
-        ("target_layer_ids", [-1, 2], "incompatible"),
-        ("target_layer_ids", [0, 9], "incompatible"),
-        ("target_layer_ids", [1, 2], "incompatible"),
-        ("target_hidden_size", 8, "incompatible"),
+        ("target_layer_ids", []),
+        ("target_layer_ids", [0, 0]),
+        ("target_layer_ids", [-1, 2]),
+        ("target_layer_ids", [0, 9]),
+        ("target_layer_ids", [1, 2]),
+        ("target_hidden_size", 8),
     ],
 )
-def test_rejects_invalid_raw_contract(field, value, message):
+def test_shared_loader_rejects_invalid_aux_contract(monkeypatch, field, value):
     spec = make_speculator()
-    setattr(spec.draft_model_config.hf_config, field, value)
-    draft = make_draft(spec.draft_model_config.hf_config)
-    with pytest.raises(ValueError, match=message):
-        draft.configure_target_aux_hidden_capture(make_target())
+    config = spec.draft_model_config.hf_config
+    setattr(config, field, value)
+    draft = make_draft(config)
+    draft.post_process = MagicMock()
+    monkeypatch.setattr(DSparkSpeculator, "load_draft_model", lambda *args: draft)
+    with pytest.raises(ValueError, match="incompatible"):
+        spec.load_draft_model(make_target(), set())
 
 
 @pytest.mark.parametrize("layer_idx", [1, 2, 3])
@@ -415,6 +422,7 @@ def test_replay_metadata_preserves_architecture_behavior(monkeypatch, architectu
     spec.arange_np = np.arange(3, dtype=np.int32)
     spec.attn_architecture = architecture
     spec.input_batch = SimpleNamespace(num_reqs=1, is_prefilling_np=np.array([True, True]))
+    spec._num_draft_reqs = 1
     spec._group_causal = {0: False}
     query_metadata = make_query_metadata([5, 5])
     metadata = {"draft": SimpleNamespace(decode=query_metadata) if architecture == "MLA" else query_metadata}
@@ -528,6 +536,7 @@ def test_query_builder_overrides_and_restores_target_context(monkeypatch, archit
         return module.build_attn_metadata(attn_state=None, is_prefilling=draft_flags)
 
     spec.input_batch = SimpleNamespace(num_reqs=1)
+    spec._num_draft_reqs = 1
     spec._group_causal = {}
     monkeypatch.setattr(attn_utils, "build_attn_metadata", build)
     monkeypatch.setattr(DSparkSpeculator, "_build_attn_metadata", parent)

@@ -171,7 +171,7 @@ def copy_prefill_pool_keys(cache, block_table, keys, first_group, block_size, ra
         and keys.shape[1] == INDEX_DIM
         and keys.dtype in (torch.bfloat16, torch.float32)
         and keys.device == cache.device
-        and supports_paged_cache_copy(cache, block_table, block_size, supported_block_sizes=(64, 128))
+        and supports_paged_cache_copy(cache, block_table, block_size, supported_block_sizes=(64, 128, 512))
     ):
         # The writer uses the actual page size, unlike the fixed-page gather.
         # Avoid PTA IndexCopy on overlaid storage with a nonzero byte offset.
@@ -343,26 +343,22 @@ def _assemble_index_pool_groups(
     TILE: tl.constexpr,
 ):
     tile = tl.program_id(0)
-    row = tile * TILE + tl.arange(0, TILE)
     channel = tl.arange(0, 128)
     if WITH_HISTORY and tile == 0:
-        is_history = row < Past
-        token = First + row
-        page = tl.load(BlockTable + token // PAGE_ROWS, is_history, other=0).to(tl.int64)
-        slot = page * PAGE_ROWS + token % PAGE_ROWS
-        history = tl.load(
-            CacheKeys + slot[:, None] * KEY_ROW + KEY_START + channel[None, :],
-            is_history[:, None],
-            other=0,
-        )
-        current = tl.load(
-            Keys + (Current + row[:, None] - Past) * 128 + channel[None, :],
-            ((row < Rows) & ~is_history)[:, None],
-            other=0,
-        )
-        key = tl.where(is_history[:, None], history, current)
+        # First is four-row aligned, so the partial group fits in one page.
         first_page = tl.load(BlockTable + First // PAGE_ROWS).to(tl.int64)
         first_slot = first_page * PAGE_ROWS + First % PAGE_ROWS
+        prev = tl.arange(0, 4)
+        history = tl.load(
+            CacheKeys + (first_slot + prev[:, None]) * KEY_ROW + KEY_START + channel[None, :],
+            prev[:, None] < Past,
+            other=0,
+        )
+        tl.store(
+            Raw + (Destination + prev[:, None]) * 128 + channel[None, :],
+            history.to(tl.float32),
+            prev[:, None] < Past,
+        )
         axis = tl.arange(0, 1 if AXES == 1 else 4)
         coordinate = tl.load(
             CachePositions + first_slot * POSITION_ROW + POSITION_START + axis,
@@ -370,13 +366,21 @@ def _assemble_index_pool_groups(
             other=0,
         )
         tl.store(HistoryPositions + HistoryIndex * AXES + axis, coordinate, axis < AXES)
+
+    # Start the first DMA at Current. A prefix mask lets Ascend shorten the
+    # transfer instead of loading before Keys and applying a mask afterwards.
+    lane = tl.arange(0, TILE)
+    if WITH_HISTORY:
+        begin = tl.maximum(tile * TILE, Past)
+        row = begin + lane
+        live = lane < tl.minimum((tile + 1) * TILE, Rows) - begin
+        source_row = Current + (begin - Past) + lane
     else:
-        key = tl.load(
-            Keys + (Current + row[:, None] - Past) * 128 + channel[None, :],
-            row[:, None] < Rows,
-            other=0,
-        )
-    tl.store(Raw + (Destination + row[:, None]) * 128 + channel[None, :], key.to(tl.float32), row[:, None] < Rows)
+        row = tile * TILE + lane
+        live = row < Rows
+        source_row = Current + row - Past
+    current = tl.load(Keys + source_row[:, None] * 128 + channel[None, :], live[:, None], other=0)
+    tl.store(Raw + (Destination + row[:, None]) * 128 + channel[None, :], current.to(tl.float32), live[:, None])
 
     group = tile * (TILE // 4) + tl.arange(0, TILE // 4)
     first_row = group * 4
@@ -429,6 +433,7 @@ def assemble_index_pool_groups(cache, block_table, block_size, key_offset, keys,
 def _seed_history(
     cache,
     pages,
+    scales,
     tables,
     lengths,
     flags,
@@ -437,28 +442,47 @@ def _seed_history(
     BLOCK: tl.constexpr,
     Q: tl.constexpr,
     R: tl.constexpr,
+    SPLITS: tl.constexpr,
+    QUANTIZED: tl.constexpr,
 ):
-    req = tl.program_id(0)
+    req = tl.program_id(0) // SPLITS
+    split = tl.program_id(0) % SPLITS
     length = tl.load(lengths + req)
     end = tl.where(tl.load(flags + req) != 0, tl.maximum(length - Q, 0) // R, 0)
     table = tables + req * STRIDE
     lane = tl.arange(0, 128)
-    for i in range(0, tl.cdiv(end, 16)):
+    for i in range(split, tl.cdiv(end, 16), SPLITS):
         group = i * 16 + tl.arange(0, 16)
         live = group < end
-        addr = pool_key_addresses(table, group, lane, live, ROW, BLOCK, R, 128 // R)
-        block = tl.load(table + group // (BLOCK // R), live, 0).to(tl.int64)
-        row = block * (BLOCK // R) + group % (BLOCK // R)
-        values = tl.load(cache + addr, live[:, None], 0)
-        tl.store(pages + row[:, None] * 128 + lane[None, :], values, live[:, None])
+        if R == 4 and BLOCK % 64 == 0:
+            # A tile lies within one physical page. Fetch its id once and
+            # load 64 consecutive token rows as a strided 2D copy.
+            page = tl.load(table + i // (BLOCK // 64)).to(tl.int64)
+            first = page * BLOCK + (i % (BLOCK // 64)) * 64
+            row = first // 4 + tl.arange(0, 16)
+            offsets = tl.arange(0, 64)[:, None] * ROW + tl.arange(0, 32)[None, :]
+            values = tl.reshape(tl.load(cache + first * ROW + (ROW - 32) + offsets), (16, 128))
+        else:
+            addr = pool_key_addresses(table, group, lane, live, ROW, BLOCK, R, 128 // R)
+            block = tl.load(table + group // (BLOCK // R), live, 0).to(tl.int64)
+            row = block * (BLOCK // R) + group % (BLOCK // R)
+            values = tl.load(cache + addr, live[:, None], 0)
+        if QUANTIZED:
+            _store_c8_rows(values, pages, scales, row, lane, live, 128)
+        else:
+            tl.store(pages + row[:, None] * 128 + lane[None, :], values, live[:, None])
 
 
-def seed_history(cache, pages, tables, lengths, flags, block_size, num_queries, ratio):
+def seed_history(cache, pages, tables, lengths, flags, block_size, num_queries, ratio, *, scales=None):
     """Seed only completed history. The regular decode update owns the tail."""
     cache = cache.view(torch.bfloat16)
-    _seed_history[(lengths.shape[0],)](
+    # Stripe disjoint 16-group tiles across cores even when only one request is new.
+    # Keep the launch shape independent of device-side lengths and refresh flags.
+    splits = min(64, max(1, triton.cdiv(tables.shape[1] * block_size, ratio * 16)))
+    _seed_history[(lengths.shape[0] * splits,)](
         cache,
         pages,
+        scales,
         tables,
         lengths,
         flags,
@@ -467,5 +491,75 @@ def seed_history(cache, pages, tables, lengths, flags, block_size, num_queries, 
         block_size,
         num_queries,
         ratio,
+        splits,
+        scales is not None,
+        num_warps=1,
+    )
+
+
+@triton.jit
+def _copy_pool_keys_batched(
+    cache,
+    tables,
+    keys,
+    pages,
+    scales,
+    first,
+    end,
+    BATCH: tl.constexpr,
+    GROUPS: tl.constexpr,
+    TILE: tl.constexpr,
+    TABLE_STRIDE: tl.constexpr,
+    ROW_WIDTH: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    RATIO: tl.constexpr,
+    WIDTH: tl.constexpr,
+):
+    writer = tl.program_id(0)
+    rows = tl.arange(0, TILE)
+    requests = rows // GROUPS
+    valid = requests < BATCH
+    first_group = tl.load(first + requests, valid, 0)
+    end_group = tl.load(end + requests, valid, 0)
+    group = first_group + rows % GROUPS
+    live = valid & (group < end_group)
+    groups_per_page = BLOCK_SIZE // RATIO
+    page = tl.load(tables + requests * TABLE_STRIDE + group // groups_per_page, live, 0)
+    destinations = tl.where(live, page.to(tl.int64) * groups_per_page + group % groups_per_page, -1)
+
+    # Different requests may reference the same physical group. The serial loop leaves
+    # the last live writer there, even if a later request in the tile is inactive.
+    target = tl.max(tl.where(rows == writer, destinations, -1), 0)
+    winner = tl.max(tl.where(destinations == target, rows, -1), 0)
+    write = (target >= 0) & (writer == winner)
+    lanes = tl.arange(0, WIDTH)
+    row = tl.arange(0, 1)
+    values = tl.load(keys + (writer + row[:, None]) * WIDTH + lanes[None, :])
+    lanes_per_slot = WIDTH // RATIO
+    slots = target * RATIO + lanes // lanes_per_slot
+    addresses = slots * ROW_WIDTH + ROW_WIDTH - lanes_per_slot + lanes % lanes_per_slot
+    tl.store(cache + row[:, None] + addresses[None, :], values, mask=write)
+    _store_c8_rows(values, pages, scales, target + row, lanes, (row == 0) & write, WIDTH)
+
+
+def copy_pool_keys_batched(cache, tables, keys, first, end, block_size, ratio, pages, scales):
+    cache = cache.view(torch.bfloat16)
+    batch, groups, width = keys.shape
+    _copy_pool_keys_batched[(batch * groups,)](
+        cache,
+        tables,
+        keys,
+        pages,
+        scales,
+        first,
+        end,
+        batch,
+        groups,
+        triton.next_power_of_2(batch * groups),
+        tables.stride(0),
+        cache.shape[-1],
+        block_size,
+        ratio,
+        width,
         num_warps=1,
     )

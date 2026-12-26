@@ -22,15 +22,17 @@ import regex as re
 import torch
 from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group
+from vllm.logger import logger
 from vllm.models.qwen4_exp.amd import mtp as upstream_mtp
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.config import iter_rope_parameters
 
-from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
+from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter, sp_shard
 
 # Import the target wrapper first so the upstream decoder resolves Ascend QSA
 # and HyperConnection components before the MTP module is initialized.
 from .model import filter_skipped_qsa_scales
+from .qsa import AscendQwen4ExpQSAAttention
 from .recoverssm_config import QWEN4_MTP_ARCHITECTURES
 
 _MTP_LAYER_PREFIX = re.compile(r"^(?:model\.(?:language_model\.)?)?mtp\.layers\.(\d+)(?=\.)")
@@ -168,6 +170,57 @@ upstream_mtp._make_draft_vllm_config = _make_draft_vllm_config
 class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor):
     """Qwen4Exp predictor adapted to Ascend's local PP drafter layout."""
 
+    _prefill_rows: torch.Tensor | None = None
+
+    def set_prefill_rows(self, rows: torch.Tensor) -> None:
+        """Bind the V2 speculator's device buffer, updated in place for each batch."""
+        if self.num_mtp_layers != 1 or not get_pp_group().is_last_rank:
+            return
+        layer = self.layers[0]
+        if layer.ple is not None or self.use_hc_sequence_parallel != layer.use_sequence_parallel:
+            return
+        # QSA's layer_type string differs between vLLM revisions.
+        attn = getattr(layer, "self_attn", None)
+        if isinstance(attn, AscendQwen4ExpQSAAttention) and attn.supports_mtp_prefill_rows():
+            self._prefill_rows = rows
+
+    def _forward_prefill_rows(
+        self, hidden_states: torch.Tensor, positions: torch.Tensor, rows: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Keep full cache inputs, then run the rest of the single draft layer on request tails."""
+        logger.info_once("Qwen4 MTP prefill is running QSA and MoE on request tails.", scope="process")
+        layer = self.layers[0]
+        sp = self.use_hc_sequence_parallel
+        local = sp_shard(hidden_states) if sp else hidden_states
+        _, block_input, injection = layer.attn_hyper_connection.mix(local)
+        if sp:
+            # QSA updates the cache for every token on each TP head shard.
+            block_input = sp_all_gather(block_input)[: hidden_states.shape[0]]
+            if injection is not None:
+                injection = sp_all_gather(injection.contiguous())
+        attn_out = layer.self_attn.forward_mtp_prefill(positions, block_input, rows)
+        residual = hidden_states.index_select(0, rows)
+        if injection is not None:
+            injection = injection.index_select(0, rows)
+        if sp:
+            # Reshard in request order, including TP padding for odd batches.
+            attn_out = sp_reduce_scatter(attn_out)
+            residual = sp_shard(residual)
+            if injection is not None:
+                injection = sp_shard(injection)
+        residual, block_input, injection = layer.mlp_hyper_connection.combine_and_mix(residual, attn_out, injection)
+        mlp_out = layer.mlp(block_input, already_sequence_parallel=True) if sp else layer.mlp(block_input)
+        multi, sample, _ = self.hyper_connection_mixer.combine_and_mix(residual, mlp_out, injection)
+        if sp:
+            packed = sp_all_gather(torch.cat((multi, sample), dim=-1))[: rows.shape[0]]
+            multi, sample = packed.split((multi.shape[-1], self.hidden_size), dim=-1)
+        # The speculator gathers these outputs with the original packed row indices.
+        n = hidden_states.shape[0]
+        return (
+            sample.new_zeros((n, self.hidden_size)).index_copy_(0, rows, sample),
+            multi.new_zeros(hidden_states.shape).index_copy_(0, rows, multi),
+        )
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return super().load_weights(filter_skipped_qsa_scales(self.layers, weights))
 
@@ -211,6 +264,15 @@ class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor
 
         current_step_idx = spec_step_idx % self.num_mtp_layers
         layer = self.layers[current_step_idx]
+        if (
+            not torch.compiler.is_compiling()
+            and self._prefill_rows is not None
+            and spec_step_idx == 0
+            and intermediate_tensors is None
+        ):
+            rows = layer.self_attn.mtp_prefill_rows(self._prefill_rows, hidden_states.shape[0])
+            if rows is not None:
+                return self._forward_prefill_rows(hidden_states, positions, rows)
         # Match the upstream transport contract: the drafter boundary is
         # full-token, and HC SP owns the local shard independently of MoE SP.
         if self.use_hc_sequence_parallel:

@@ -123,7 +123,7 @@ permissions:
 
 jobs:
   generate-matrix:
-    runs-on: linux-amd64-cpu-1-hk
+    runs-on: linux-cpu-1
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
       tag_suffix_ubuntu: ${{ steps.set-tag.outputs.tag_suffix_ubuntu }}
@@ -134,8 +134,19 @@ jobs:
       # Dockerfile of the branch that produced it.
       - uses: actions/checkout@v7
         with:
+          persist-credentials: false
           fetch-depth: 1
           ref: ${{ inputs.source_ref || inputs.base_image_branch || inputs.vllm_ascend_branch }}
+          sparse-checkout: |
+            Dockerfile
+            Dockerfile.openEuler
+            Dockerfile.a3
+            Dockerfile.a3.openEuler
+            Dockerfile.a5
+            Dockerfile.a5.openEuler
+            Dockerfile.310p
+            Dockerfile.310p.openEuler
+          sparse-checkout-cone-mode: false
 
       - id: set-matrix
         run: |
@@ -146,15 +157,15 @@ jobs:
             MATRIX_SHAPE="full"
           fi
           if [ "$MATRIX_SHAPE" = "full" ]; then
-            ALL='{"include":[{"arch_name":"amd64","arch_runner":"linux-amd64-cpu-4","arch_platform":"linux/amd64","os":"ubuntu"},{"arch_name":"amd64","arch_runner":"linux-amd64-cpu-4","arch_platform":"linux/amd64","os":"openeuler"},{"arch_name":"arm64","arch_runner":"linux-aarch64-cpu-4","arch_platform":"linux/arm64","os":"ubuntu"},{"arch_name":"arm64","arch_runner":"linux-aarch64-cpu-4","arch_platform":"linux/arm64","os":"openeuler"}]}'
+            ALL='{"include":[{"arch_name":"amd64","arch_runner":"linux-amd64-cpu-4","arch_platform":"linux/amd64","os":"ubuntu"},{"arch_name":"amd64","arch_runner":"linux-amd64-cpu-4","arch_platform":"linux/amd64","os":"openeuler"},{"arch_name":"arm64","arch_runner":"linux-arm64-cpu-4","arch_platform":"linux/arm64","os":"ubuntu"},{"arch_name":"arm64","arch_runner":"linux-arm64-cpu-4","arch_platform":"linux/arm64","os":"openeuler"}]}'
           elif [ "${{ inputs.os_filter }}" = "openeuler" ]; then
             # The non-'full' shape builds arm64 only and used to be ubuntu-only. An
             # explicit os_filter=openeuler narrows it to the openEuler variant, so
             # callers such as /presmoke can cover openEuler without switching to the
             # multi-arch 'full' matrix (which would also build amd64).
-            ALL='{"include":[{"arch_name":"arm64","arch_runner":"linux-aarch64-cpu-4","arch_platform":"linux/arm64","os":"openeuler"}]}'
+            ALL='{"include":[{"arch_name":"arm64","arch_runner":"linux-arm64-cpu-4","arch_platform":"linux/arm64","os":"openeuler"}]}'
           else
-            ALL='{"include":[{"arch_name":"arm64","arch_runner":"linux-aarch64-cpu-4","arch_platform":"linux/arm64","os":"ubuntu"}]}'
+            ALL='{"include":[{"arch_name":"arm64","arch_runner":"linux-arm64-cpu-4","arch_platform":"linux/arm64","os":"ubuntu"}]}'
           fi
           OS="${{ inputs.os_filter }}"
           if [ -z "$OS" ] || [ "$OS" = "all" ]; then
@@ -232,6 +243,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          persist-credentials: false
           fetch-depth: 0
           # The source tree (and the Dockerfile built below) comes from
           # source_ref when set ('pre-merge', e.g. /presmoke), else the branch.

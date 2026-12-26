@@ -11,6 +11,8 @@ import torch
 from vllm.compilation import breakable_cudagraph
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.gpu import cudagraph_utils
+from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import TargetDependentARSpeculator
 
 from vllm_ascend import ascend_forward_context as afc
 from vllm_ascend.compilation import breakable_aclgraph
@@ -48,6 +50,37 @@ def _graph_config(pcp_size: int = 1) -> SimpleNamespace:
 
 def _query_shape(query_len):
     return {"decode_query_lens": {query_len: 8}}
+
+
+@pytest.mark.parametrize("case", ["shared", "no_pcp", "dflash", "no_graphs"])
+def test_target_capture_orders_pcp_input_reuse(case):
+    manager = aclgraph_utils.ModelAclGraphManager.__new__(aclgraph_utils.ModelAclGraphManager)
+    manager.capture_stream = None
+    capture_stream = object()
+    pcp_manager = None if case == "no_pcp" else object()
+    if case == "dflash":
+        speculator = MagicMock(spec=DFlashSpeculator)
+    else:
+        speculator = MagicMock(spec=TargetDependentARSpeculator)
+        speculator.prefill_cudagraph_manager = MagicMock(spec=SpeculatorCudaGraphManager)
+        speculator.prefill_cudagraph_manager.needs_capture.return_value = case != "no_graphs"
+    manager.model_runner = SimpleNamespace(speculator=speculator)
+
+    def capture(*args, **kwargs):
+        manager.capture_stream = capture_stream
+
+    with (
+        patch.object(aclgraph_utils.ModelCudaGraphManager, "capture", side_effect=capture),
+        patch.object(aclgraph_utils, "communicator_switch", return_value=nullcontext()),
+        patch.object(torch, "npu", create=True) as npu,
+    ):
+        manager.capture(torch.nn.Identity(), SimpleNamespace(), None, None, None, [], None, pcp_manager=pcp_manager)
+
+    wait_stream = npu.current_stream.return_value.wait_stream
+    if case == "shared":
+        wait_stream.assert_called_once_with(capture_stream)
+    else:
+        wait_stream.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -214,6 +247,7 @@ def test_init_draft_decode_graph():
     assert manager.is_draft_model_prefill is False
 
 
+@pytest.mark.parametrize("enable_lora", [False, True])
 @pytest.mark.parametrize(
     ("is_prefill", "query_len", "request_sizes", "draft_quant_type", "full_tokens"),
     [
@@ -225,9 +259,13 @@ def test_init_draft_decode_graph():
     ],
 )
 def test_a5_draft_full_graph_uses_descriptor_tokens(
-    monkeypatch, is_prefill, query_len, request_sizes, draft_quant_type, full_tokens
+    monkeypatch, is_prefill, query_len, request_sizes, draft_quant_type, full_tokens, enable_lora
 ):
     config = _graph_config()
+    if enable_lora:
+        config.lora_config = SimpleNamespace()
+        # All FULL descriptors can use AllGather, including mixed-quantization drafts.
+        full_tokens = {size * query_len for size in request_sizes}
     config.parallel_config.enable_expert_parallel = True
     config.parallel_config.tensor_parallel_size = 1
     config.parallel_config.world_size_across_dp = 8
