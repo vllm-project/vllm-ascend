@@ -17,7 +17,6 @@ from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     HiddenStateCacheSpec,
-    AttentionSpec,
     KVCacheConfig,
     KVCacheSpec,
     KVCacheTensor,
