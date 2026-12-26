@@ -63,7 +63,9 @@ variants:
     label: W8A8C8 (Ascend)
     precision: int8
     vram_minimum_gb: 855
-    description: ModelSlim W8A8C8 checkpoint validated on Ascend 910B and 910C.
+    description: >-
+      ModelSlim W8A8C8 checkpoint with INT8 attention and indexer caches for 910B and 910C.
+      https://www.modelscope.cn/models/Eco-Tech/GLM-5.2-w8a8c8
     supported_hardware:
       - ascend_910b
       - ascend_910c
@@ -145,7 +147,9 @@ variants:
     label: W8A8C8 MXFP8 (Ascend)
     precision: mxfp8
     vram_minimum_gb: 944
-    description: 'ModelSlim mxfp8 W8A8C8 checkpoint measured on 4 nodes Ascend 950DT. Published on ModelScope at https://www.modelscope.cn/models/Eco-Tech/GLM-5.2-W8A8C8-mxfp8.'
+    description: >-
+      ModelSlim W8A8C8 MXFP8 checkpoint for 950DT with FP8 attention and indexer caches.
+      https://www.modelscope.cn/models/Eco-Tech/GLM-5.2-W8A8C8-mxfp8
     supported_hardware:
       - ascend_950dt
     supported_features:
@@ -182,7 +186,10 @@ variants:
           pip: false
 presets:
   ascend_a2_w8a8c8_pd:
-    label: W8A8C8 PD (1P + 1D)
+    label: 8 nodes PD 195K
+    description: >-
+      Prefill: 4 hosts, topo TP8 × PP4 × DP1; Decode: 4 hosts, topo DP16 × TP2 (four per host). 910B hosts (64GB × 8
+      NPUs each); int8 KV cache, MTP1 Prefill and MTP3 Decode.
     hardware: ascend_910b
     strategy: pd_cluster
     variants: [ascend_w8a8c8]
@@ -197,8 +204,18 @@ presets:
     image:
       vllm: quay.io/ascend/vllm-ascend:v0.30.0
     runbook: |
+      Measured on 8 x Atlas 800I A2 with `quay.io/ascend/vllm-ascend:v0.30.0`
+
+      ## Deployment
+
+      Eight 910B hosts: P0-P3 run one TP8 PP4 Prefill engine (`VLLM_PP_LAYER_PARTITION 20,20,20,18`) with P0 serving the API on port 8000 and P1-P3 headless (rank start 1, HTTP port unused); D0-D3 run four TP2 Decode ranks per host on ports 8000-8003. Wait for P0:8000 and the Decode endpoints, then run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` before starting the proxy on port 1999.
+
       Transcribed from a validated 8-node x 8 NPU (Ascend 910B) W8A8C8 PD deployment: 
       prefill pool 4 nodes DP1 x TP8 x PP4, decode pool 4 nodes DP16 x TP2.
+
+      ## Config rationale
+
+      Prefill: 4 hosts (P0-P3), topo TP8 × PP4 × DP1, one instance with expert parallelism and MTP1; Decode: 4 hosts (D0-D3), topo DP16 × TP2 (four ranks per host, 16 instances) with MTP3. KV moves over MooncakeConnectorV2 in Ascend Direct mode (`kv_offload` is off). `--max-model-len` is 200000 with `--kv-cache-dtype int8` and the int8 indexer cache.
     roles:
       prefill:
         nodes: 4
@@ -278,7 +295,10 @@ presets:
                 dp_size: 16
                 tp_size: 2
   ascend_a5_w8a8c8_mxfp8_pd:
-    label: W8A8C8 MXFP8 PD (1P + 1D)
+    label: 4 nodes PD 132K
+    description: >-
+      Prefill: 2 hosts, topo DP2 × PCP8 × TP1; Decode: 2 hosts, topo DP16 × TP1 (eight per host). 950DT hosts (96GB ×
+      8 NPUs each); fp8 KV cache, MTP1 Prefill and MTP5 Decode.
     hardware: ascend_950dt
     strategy: pd_cluster
     variants: [ascend_w8a8c8_mxfp8]
@@ -293,8 +313,18 @@ presets:
     image:
       vllm: quay.io/ascend/vllm-ascend:nightly-releases-v0.32.0rc-a5
     runbook: |
+      Measured on 4 x 950DT with `quay.io/ascend/vllm-ascend:nightly-releases-v0.32.0rc-a5`
+
+      ## Deployment
+
+      Four 950DT hosts: P0/P1 each run one PCP8 Prefill rank, and both Prefill hosts serve the API on port 8000; D0/D1 run eight TP1 Decode ranks per host on ports 8000-8007 (no headless instances). Wait for P0:8000 and the Decode endpoints, then run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` before starting the proxy on port 8000.
+
       Transcribed from a validated 4-node x 8 NPU (Ascend 950DT) W8A8C8_MXFP8 PD deployment: 
       prefill pool 2 nodes at PCP 8 x DP 2 and decode pool 2 nodes at DP16 x TP1.
+
+      ## Config rationale
+
+      Prefill: 2 hosts (P0/P1), topo DP2 × PCP8 × TP1 (one instance per host) with MTP1; Decode: 2 hosts (D0/D1), topo DP16 × TP1 (eight ranks per host, 16 instances) with MTP5. Both roles use `--kv-cache-dtype fp8` and the fp8 indexer cache, and KV moves over MooncakeConnectorV2 in Ascend Direct mode (`kv_offload` is off). `--max-model-len` is 135000.
     roles:
       prefill:
         nodes: 2
@@ -401,7 +431,10 @@ presets:
                 tp_size: 1
                 pp_size: 1
   ascend_a3_single:
-    label: A3 single-node TP16
+    label: 1 node Colocated 32K
+    description: >-
+      One 910C host (64GB × 16 NPUs) running one TP16 engine with expert parallelism; int8 KV cache and MTP3
+      speculative decoding.
     hardware: ascend_910c
     strategy: single_node_tp
     variants:
@@ -445,9 +478,22 @@ presets:
     env:
       HCCL_BUFFSIZE: '200'
     runbook: |
-      One A3 node (16 x 64 GB NPU), TP16 and DP1 with Eco-Tech/GLM-5.2-w8a8c8. Verified with HTTP inference and 32-question GSM8K-Lite (31/32, 96.875%).
+      Measured on Atlas 800I A3 with `quay.io/ascend/vllm-ascend:v0.30.0-a3-openeuler`
+
+      ## Deployment
+
+      Start one engine on the 910C host with `--tensor-parallel-size 16` and `--data-parallel-size 1`; the API listens on port 8000 (`--api-server-count 1`). Wait for the health endpoint before sending requests.
+
+      One 910C node (16 x 64 GB NPU), TP16 and DP1 with Eco-Tech/GLM-5.2-w8a8c8. Verified with HTTP inference and 32-question GSM8K-Lite (31/32, 96.875%).
+
+      ## Config rationale
+
+      One 910C host (64GB × 16 NPUs) runs one TP16 engine with expert parallelism; `--max-model-len` is 32768 with `--kv-cache-dtype int8` and the int8 indexer cache, and deepseek_mtp adds 3 speculative tokens.
   ascend_a3_two_nodes:
-    label: A3 two-node DP8 TP4
+    label: 2 nodes Colocated 198K
+    description: >-
+      Two 910C hosts (64GB × 16 NPUs), four TP4 ranks per host in a DP8 group with internal load balancing; int8 KV
+      cache and MTP3 speculative decoding.
     hardware: ascend_910c
     strategy: multi_node_dep
     variants:
@@ -511,9 +557,22 @@ presets:
       HCCL_BUFFSIZE: '400'
       VLLM_ASCEND_ENABLE_MLAPO: '1'
     runbook: |
-      Two A3 nodes with internal data-parallel load balancing (four TP4 ranks per host, global DP8). Set LOCAL_IP and IFACE_NAME on each host; HEAD_IP points to the first host, and the second host runs headless. Verified on 32-question GSM8K-Lite (31/32, 96.875%).
+      Measured on 2 x Atlas 800I A3 with `quay.io/ascend/vllm-ascend:v0.30.0-a3-openeuler`
+
+      ## Deployment
+
+      Start one engine per 910C host with `--tensor-parallel-size 4 --data-parallel-size-local 4`; node 0 holds the DP master (`--data-parallel-rpc-port 12980`) and serves the API on port 8000. Wait for node 0:8000 to answer before sending requests.
+
+      Two 910C nodes with internal data-parallel load balancing (four TP4 ranks per host, global DP8). Set LOCAL_IP and IFACE_NAME on each host; HEAD_IP points to the first host, and the second host runs headless. Verified on 32-question GSM8K-Lite (31/32, 96.875%).
+
+      ## Config rationale
+
+      Two 910C hosts (64GB × 16 NPUs each) form one DP8 × TP4 group with internal data-parallel load balancing and expert parallelism; `--max-model-len` is 202752 with `--kv-cache-dtype int8` and the int8 indexer cache, and deepseek_mtp adds 3 speculative tokens.
   ascend_a3_four_nodes_pd:
-    label: A3 four-node PD
+    label: 4 nodes PD 195K
+    description: >-
+      Prefill: 2 hosts, topo TP16 × PP2 × DP1; Decode: 2 hosts, topo DP16 × TP2 (eight per host). 910C hosts (64GB ×
+      16 NPUs each); int8 KV cache, MTP1 Prefill and MTP5 Decode.
     hardware: ascend_910c
     strategy: pd_cluster
     variants:
@@ -672,7 +731,13 @@ presets:
                   # Delete the inherited key; the connector never receives an explicit null.
                   pp_size: null
     runbook: |
-      Four A3 nodes: two Prefill hosts (TP16 x PP2, 42/36 layer partition) and two Decode hosts (DP16, eight TP2 engines per host), transferring KV over Ascend Direct via MooncakeConnectorV2 (`engine_id` 0 for Prefill, 2 for Decode). Decode enables `npugraph_ex` with `enable_static_kernel=false`.
+      Measured on 4 x Atlas 800I A3 with `quay.io/ascend/vllm-ascend:v0.30.0-a3-openeuler`
+
+      ## Deployment
+
+      Four 910C hosts: P0/P1 run one TP16 PP2 Prefill engine (`--master-port 7060`, `VLLM_PP_LAYER_PARTITION 42,36`) with P0 serving the API on port 8000 and P1 headless (rank start 1, HTTP port unused); D0/D1 run eight TP2 Decode ranks per host on ports 8000-8007. Wait for P0:8000 and the Decode endpoints, then run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` before starting the router on port 8090.
+
+      Four 910C nodes: two Prefill hosts (TP16 x PP2, 42/36 layer partition) and two Decode hosts (DP16, eight TP2 engines per host), transferring KV over Ascend Direct via MooncakeConnectorV2 (`engine_id` 0 for Prefill, 2 for Decode). Decode enables `npugraph_ex` with `enable_static_kernel=false`.
 
       Prefill serves on port 8000 (rendezvous port 7060); Decode serves on ports 8000-8007 per host (DP RPC port 16600); the router listens on 8090. Set IFACE_NAME to each host's communication NIC.
 
@@ -687,6 +752,10 @@ presets:
       Prefill enables `VLLM_USE_FASTOKENS=1`; install `fastokens` (`pip install fastokens`) in the Prefill container if not already present.
 
       Verified with cross-host KV transfer, HTTP inference, and 32-question GSM8K-Lite (31/32, 96.875%).
+
+      ## Config rationale
+
+      Prefill: 2 hosts (P0/P1), topo TP16 × PP2 × DP1, one instance with expert parallelism and MTP1; Decode: 2 hosts (D0/D1), topo DP16 × TP2 (eight ranks per host, 16 instances) with MTP5. KV moves over MooncakeConnectorV2 in Ascend Direct mode (`kv_offload` is off). `--max-model-len` is 200000 with `--kv-cache-dtype int8` and the int8 indexer cache.
 guide_sections:
   ascend_a3: |
     ## Ascend A3 validation
