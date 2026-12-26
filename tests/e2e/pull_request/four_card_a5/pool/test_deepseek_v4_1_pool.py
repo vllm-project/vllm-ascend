@@ -47,18 +47,21 @@ POOL_PERF_PROMPT_TOKENS = 2 * POOL_LCM_BLOCK_SIZE + 2 * POOL_LCM_BLOCK_SIZE // 9
 POOL_MAX_MODEL_LEN = max(POOL_PROMPT_TOKENS, POOL_PERF_PROMPT_TOKENS) + 128
 # Keep 4,096 chunked prefill on a5-8; DSpark still yields 16,384 reusable tokens.
 POOL_BATCHED_TOKENS = 4096
+# Gated throughput waves send this many requests, 32 per DP rank. At sixteen
+# the pool leg measured 0.73-0.83 of the control leg across CI runs: every
+# pooled request loads its prefix from host memory while the control reuses
+# blocks that are already on the device, and that cost weighs less when more
+# requests overlap. At 256 two CI runs measured 0.86-0.89, so the gate runs
+# here.
+POOL_PERF_CONCURRENCY = 256
 # Pool-leg input throughput must stay above this fraction of the local
-# prefix-cache leg. Three CI runs on the 8-die A5 runners measured 0.73-0.79:
-# every pooled request loads its prefix from host memory, while the control
-# reuses blocks that are already on the device, so the shared 0.85 default
-# does not hold for this DP8 single-prefix workload.
-POOL_THROUGHPUT_RATIO = 0.7
-# Diagnostic only: repeat the throughput waves above the gated concurrency
-# (eight is kept as a low reference). Levels are measured in this order and a
-# leg stops at the first level whose mean wave takes longer than the limit,
+# prefix-cache leg in the gated waves.
+POOL_THROUGHPUT_RATIO = 0.85
+# Diagnostic only: repeat the throughput waves at other levels, in this order.
+# A leg stops at the first level whose mean wave takes longer than the limit,
 # which bounds the wait of the last request in a wave. 512 is the ceiling:
 # each DP rank runs at most 64 sequences (max_num_seqs below).
-POOL_DIAGNOSTIC_CONCURRENCIES = (8, 32, 64, 128, 256, 384, 512)
+POOL_DIAGNOSTIC_CONCURRENCIES = (8, 16, 32, 64, 128, 384, 512)
 POOL_DIAGNOSTIC_MAX_WAVE_SECONDS = 10.0
 CASE_NAME = "dsv4_1_dp8_dspark_mooncake"
 
@@ -340,6 +343,7 @@ def test_deepseek_v4_1_flash_dp8_tp1_dspark_pool_watch() -> None:
         # batch over the eight ranks, so every rank stores and then loads the
         # prefix before the first timed wave.
         perf_warmup_requests=DATA_PARALLEL_SIZE,
+        perf_concurrency=POOL_PERF_CONCURRENCY,
         throughput_ratio=POOL_THROUGHPUT_RATIO,
         perf_extra_concurrencies=POOL_DIAGNOSTIC_CONCURRENCIES,
         perf_extra_concurrency_max_wave_seconds=POOL_DIAGNOSTIC_MAX_WAVE_SECONDS,
