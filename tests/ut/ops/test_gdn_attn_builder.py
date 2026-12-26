@@ -29,7 +29,6 @@ from vllm_ascend.attention.gdn_attn_builder import (
     AscendGDNFusedAttentionBackend,
     AscendGDNHostMetadataBackend,
     AscendGDNHostMetadataBuilder,
-    AscendGDNPCPMetadataBuilder,
 )
 from vllm_ascend.attention.gdn_recoverssm_metadata import AscendGDNRecoverSSMMetadataBuilder
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
@@ -3127,17 +3126,11 @@ def test_spec_padding_keeps_existing_token_limit() -> None:
     assert not builder._can_pad_spec_decode(4, 16)
 
 
-class _DerivedGDNHostMetadataBuilder(AscendGDNHostMetadataBuilder):
-    """A GDN subclass with no backend-specific overrides."""
-
-
 @pytest.mark.parametrize(
     "builder_cls",
     [
         AscendGDNAttentionMetadataBuilder,
         AscendGDNHostMetadataBuilder,
-        AscendGDNPCPMetadataBuilder,
-        _DerivedGDNHostMetadataBuilder,
     ],
 )
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])

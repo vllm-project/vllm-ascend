@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Compare GDN updates on dense and block-interleaved mutable states."""
 
-from types import SimpleNamespace
-
 import pytest
 import torch
 import torch_npu  # noqa: F401
@@ -10,7 +8,6 @@ from fla_npu.ops.ascendc import causal_conv1d_fn, causal_conv1d_update
 from fla_npu.ops.ascendc import recurrent_gated_delta_rule as native_recurrent_gated_delta_rule
 from vllm.third_party.flash_linear_attention.ops.fused_recurrent import fused_recurrent_gated_delta_rule
 
-from vllm_ascend.attention.gdn import _fp16_recurrent_decode
 from vllm_ascend.attention.gdn_attn_builder import _build_actual_seq_lengths
 from vllm_ascend.models.qwen4_exp.cache_config import make_slab_view
 from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varlen
@@ -167,9 +164,12 @@ def test_fp16_recurrent_updates_packed_states(states, mode):
     v = torch.randn((1, tokens, 12, 128), dtype=torch.float16, device=device)
     g = -torch.rand((1, tokens, 12), device=device)
     beta = torch.rand((1, tokens, 12), dtype=torch.float16, device=device)
+    wrong = None
+    if mode == "spec" and ssm.dtype == torch.float32:
+        wrong = _reference_gdn_recurrent(q, k, v, g, beta, before.clone(), slots, lengths, [1, 2])
     expected = _reference_gdn_recurrent(q, k, v, g, beta, reference_state, slots, lengths, accepted)
     if mode == "spec":
-        output, _ = fused_recurrent_gated_delta_rule(
+        output, final = fused_recurrent_gated_delta_rule(
             q,
             k,
             v,
@@ -180,19 +180,27 @@ def test_fp16_recurrent_updates_packed_states(states, mode):
             ssm_state_indices=slots[:, :4],
             num_accepted_tokens=torch.tensor([4, 2, 1], dtype=torch.int32, device=device),
         )
+        assert final.data_ptr() == ssm.data_ptr()
+        if wrong is not None:
+            assert not torch.allclose(expected.float(), wrong.float(), atol=1e-3, rtol=1e-2)
     else:
         split = mode == "split"
-        starts = torch.tensor([0, 1, 2, 5 if split else 2], dtype=torch.int32, device=device)
-        metadata = SimpleNamespace(
-            num_decodes=2,
-            num_prefills=int(split),
-            non_spec_state_indices_tensor=slots[:, 0],
-            non_spec_decode_metadata=SimpleNamespace(causal_conv1d=SimpleNamespace(query_start_loc=starts)),
-        )
         if split:
             slots[2, 0] = 9
             v = v.transpose(1, 2).contiguous().transpose(1, 2)
-        output = _fp16_recurrent_decode(q, k, v, g, beta, ssm, metadata)
+            cu_seqlens = torch.tensor([0, 1, 2], dtype=torch.int32, device=device)
+        else:
+            cu_seqlens = torch.tensor([0, 1, 2, 2], dtype=torch.int32, device=device)
+        output, _ = fused_recurrent_gated_delta_rule(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            initial_state=ssm,
+            cu_seqlens=cu_seqlens,
+            ssm_state_indices=slots[:, 0],
+        )
     torch.testing.assert_close(output, expected, rtol=1e-2, atol=1e-3)
     updated = torch.cat([slots[row, :length] for row, length in enumerate(lengths)]).long()
     untouched = torch.ones(ssm.shape[0], dtype=torch.bool, device=device)
@@ -515,38 +523,3 @@ def test_adaptive_recurrent_reads_full_state_row_after_nine_drafts():
     torch.testing.assert_close(state[1], torch.full_like(state[1], 10), rtol=0, atol=0)
     torch.testing.assert_close(state[11], torch.full_like(state[11], 20), rtol=0, atol=0)
     assert torch.count_nonzero(state[0]) == 0
-
-
-def test_fp16_interleaved_accepted_offset(states):
-    """Read the previous accepted state from slot 3 and write the two new states to slots 2 and 3."""
-    _, _, ssm, _, ref = states
-    before = ssm.clone()
-    device = ssm.device
-    indices = torch.tensor([0, 2], device=device)
-    row = torch.tensor([[2, 3, 4, 5]], dtype=torch.int32, device=device)
-    q, k = [
-        torch.nn.functional.normalize(torch.randn(1, 5, 4, 128, device=device), dim=-1).half().index_select(1, indices)
-        for _ in range(2)
-    ]
-    v = torch.randn(1, 5, 12, 128, device=device).half().index_select(1, indices)
-    g = -torch.rand(1, 5, 12, device=device).index_select(1, indices)
-    beta = torch.rand(1, 5, 12, device=device).half().index_select(1, indices)
-    expected = _reference_gdn_recurrent(q, k, v, g, beta, ref, row, [2], [2])
-    wrong = _reference_gdn_recurrent(q, k, v, g, beta, before.clone(), row, [2], [1])
-    assert not torch.allclose(expected.float(), wrong.float(), atol=1e-3, rtol=1e-2)
-    out, final = fused_recurrent_gated_delta_rule(
-        q,
-        k,
-        v,
-        g,
-        beta,
-        initial_state=ssm,
-        inplace_final_state=True,
-        cu_seqlens=torch.tensor([0, 2], dtype=torch.int32, device=device),
-        ssm_state_indices=row,
-        num_accepted_tokens=torch.tensor([2], dtype=torch.int32, device=device),
-    )
-    assert final.data_ptr() == ssm.data_ptr()
-    torch.testing.assert_close(out, expected, rtol=1e-2, atol=1e-3)
-    torch.testing.assert_close(ssm[2:4], ref[2:4], rtol=1e-3, atol=1e-3)
-    assert torch.equal(ssm[:2], before[:2]) and torch.equal(ssm[4:], before[4:])

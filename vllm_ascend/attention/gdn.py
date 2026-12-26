@@ -290,35 +290,6 @@ def _supports_fused_recurrent_gdn() -> bool:
         return False
 
 
-def _fp16_recurrent_decode(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    g: torch.Tensor,
-    beta: torch.Tensor,
-    ssm_state: torch.Tensor,
-    attn_metadata: GDNAttentionMetadata,
-) -> torch.Tensor:
-    """Run only the one-token decode rows through vLLM's strided state-table kernel."""
-    # Preserve zero-length graph padding rows, but exclude prefills in a split batch.
-    query_start_loc = attn_metadata.non_spec_decode_metadata.causal_conv1d.query_start_loc
-    if attn_metadata.num_prefills:
-        query_start_loc = query_start_loc[: attn_metadata.num_decodes + 1]
-    output, _ = fused_recurrent_gated_delta_rule(
-        q=query,
-        k=key,
-        v=value,
-        g=g,
-        beta=beta,
-        scale=key.shape[-1] ** -0.5,
-        initial_state=ssm_state,
-        inplace_final_state=True,
-        cu_seqlens=query_start_loc,
-        ssm_state_indices=attn_metadata.non_spec_state_indices_tensor,
-    )
-    return output
-
-
 def _flatten_recurrent_state_indices(
     state_indices: torch.Tensor,
     total_tokens: int,
@@ -1206,27 +1177,30 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 query_decode = query_non_spec[:, :num_decode_tokens]
                 key_decode = key_non_spec[:, :num_decode_tokens]
                 value_decode = value_non_spec[:, :num_decode_tokens]
-                if not fuse_recurrent:
-                    # Head-first convolution can leave strided views at the L2 norm boundary.
-                    query_decode = query_decode.contiguous()
-                    key_decode = key_decode.contiguous()
             else:
                 query_decode, key_decode, value_decode = query_non_spec, key_non_spec, value_non_spec
 
             g_decode = g_non_spec[:, :num_decode_tokens] if split_non_spec else g_non_spec
             beta_decode = beta_non_spec[:, :num_decode_tokens] if split_non_spec else beta_non_spec
             if not fuse_recurrent:
-                query_decode = l2norm_fwd(query_decode)
-                key_decode = l2norm_fwd(key_decode)
+                # Head-first convolution can leave strided views at the L2 norm boundary.
+                query_decode = l2norm_fwd(query_decode.contiguous())
+                key_decode = l2norm_fwd(key_decode.contiguous())
+            decode_metadata = attn_metadata.non_spec_decode_metadata
             if query_decode.dtype == torch.float16:
-                core_attn_out_decode = _fp16_recurrent_decode(
-                    query_decode,
-                    key_decode,
-                    value_decode,
-                    g_decode,
-                    beta_decode,
-                    ssm_state,
-                    attn_metadata,
+                query_start_loc = decode_metadata.causal_conv1d.query_start_loc
+                if split_non_spec:
+                    # Exclude prefills in a split batch; ordinary decode keeps graph padding rows.
+                    query_start_loc = query_start_loc[: attn_metadata.num_decodes + 1]
+                core_attn_out_decode, _ = fused_recurrent_gated_delta_rule(
+                    q=query_decode,
+                    k=key_decode,
+                    v=value_decode,
+                    g=g_decode,
+                    beta=beta_decode,
+                    initial_state=ssm_state,
+                    cu_seqlens=query_start_loc,
+                    ssm_state_indices=non_spec_state_indices_tensor,
                 )
             else:
                 core_attn_out_decode = recurrent_gated_delta_rule(
@@ -1237,7 +1211,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     g=g_decode.squeeze(0),
                     beta=beta_decode.squeeze(0),
                     scale=key_decode.shape[-1] ** -0.5,
-                    actual_seq_lengths=attn_metadata.non_spec_decode_metadata.actual_seq_lengths,
+                    actual_seq_lengths=decode_metadata.actual_seq_lengths,
                     ssm_state_indices=_flatten_recurrent_state_indices(
                         non_spec_state_indices_tensor,
                         num_decode_tokens,

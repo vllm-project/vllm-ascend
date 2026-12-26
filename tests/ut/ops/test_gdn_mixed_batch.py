@@ -13,7 +13,6 @@ from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
 from vllm_ascend.attention.gdn import (
     AscendGatedDeltaNetAttention,
-    _fp16_recurrent_decode,
     _get_fla_gdn_prefill_op,
     _pack_conv_weights,
     initialize_packed_conv_weight,
@@ -217,7 +216,6 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
         mocks["fused_recurrent_gated_delta_rule"].assert_called_once()
         decode = mocks["fused_recurrent_gated_delta_rule"].call_args.kwargs
         assert decode["initial_state"] is layer.kv_cache[1]
-        assert decode["inplace_final_state"]
         torch.testing.assert_close(decode["beta"][0], expected_beta[decode_tokens])
         torch.testing.assert_close(decode["g"][0], expected_g[decode_tokens])
         if batch_kind == "mixed":
@@ -292,24 +290,6 @@ def _make_mixed_metadata() -> GDNAttentionMetadata:
         actual_seq_lengths=torch.tensor([0, 1], dtype=torch.int32),
     )
     return metadata
-
-
-def test_fp16_recurrent_decode_passes_strided_views_to_upstream():
-    metadata = _make_mixed_metadata()
-    metadata.non_spec_state_indices_tensor = torch.tensor([2, 1], dtype=torch.int32)
-    state = torch.zeros(3, 2, 2, 2)
-    q, k, v = torch.arange(12, dtype=torch.float16).view(1, 1, 2, 6).chunk(3, dim=-1)
-    g = torch.zeros(1, 1, 4)[..., ::2]
-    beta = torch.ones(1, 1, 4, dtype=torch.float16)[..., 1::2]
-
-    with patch("vllm_ascend.attention.gdn.fused_recurrent_gated_delta_rule", return_value=(v, state)) as recurrent:
-        output = _fp16_recurrent_decode(q, k, v, g, beta, state, metadata)
-
-    assert output is v
-    inputs = recurrent.call_args.kwargs
-    for name, view in (("q", q), ("k", k), ("v", v), ("g", g), ("beta", beta)):
-        assert not view.is_contiguous()
-        assert inputs[name] is view
 
 
 def _make_layer(*, num_blocks: int = 2) -> SimpleNamespace:
@@ -523,16 +503,16 @@ def test_mixed_non_spec_splits_conv_per_slice(initial_state) -> None:
 
 
 @pytest.mark.parametrize(
-    "speculative,adaptive,dtype",
+    "speculative,adaptive,recover,dtype",
     [
-        (False, False, torch.float32),
-        (False, False, torch.float16),
-        (False, False, torch.bfloat16),
-        (True, False, torch.float32),
-        (True, True, torch.float32),
+        (False, False, False, torch.float16),
+        (False, False, False, torch.bfloat16),
+        (True, False, False, torch.float32),
+        (True, False, True, torch.float32),
+        (True, True, False, torch.float32),
+        (True, True, True, torch.float32),
     ],
 )
-@pytest.mark.parametrize("recover", [False, True])
 def test_decode_forward_does_not_reconcat_qkv(speculative, adaptive, recover, dtype):
     layer = _make_layer(num_blocks=9)
     layer.use_gdn_recoverssm = recover
@@ -581,6 +561,13 @@ def test_decode_forward_does_not_reconcat_qkv(speculative, adaptive, recover, dt
         attn_metadata={layer.prefix: metadata},
         slot_mapping={},
     )
+    gating_g = torch.zeros(1, 4, 1)
+    gating_beta = torch.ones(1, 4, 1)
+    normalized: list[torch.Tensor] = []
+
+    def l2norm(x):
+        normalized.append(x)
+        return x
 
     def recurrent(q, k, v, state, **kwargs):
         torch.testing.assert_close(q, packed[:, :2].reshape(4, 1, 2))
@@ -597,6 +584,10 @@ def test_decode_forward_does_not_reconcat_qkv(speculative, adaptive, recover, dt
         torch.testing.assert_close(q[0], packed[:, :2].reshape(4, 1, 2))
         torch.testing.assert_close(k[0], packed[:, 2:4].reshape(4, 1, 2))
         torch.testing.assert_close(v[0], packed[:, 4:].reshape(4, 1, 2))
+        assert q is normalized[-2]
+        assert k is normalized[-1]
+        assert kwargs["g"] is gating_g
+        assert kwargs["beta"] is gating_beta
         if speculative:
             assert kwargs["ssm_state_indices"] is metadata.spec_state_indices_tensor
             assert kwargs["cu_seqlens"] is conv_metadata.query_start_loc
@@ -646,9 +637,9 @@ def test_decode_forward_does_not_reconcat_qkv(speculative, adaptive, recover, dt
         patch("vllm_ascend.attention.gdn.get_pcp_group", return_value=SimpleNamespace(world_size=1)),
         patch(
             "vllm_ascend.attention.gdn.DeviceOperator.fused_gdn_gating",
-            return_value=(torch.zeros(1, 4, 1), torch.ones(1, 4, 1)),
+            return_value=(gating_g, gating_beta),
         ),
-        patch("vllm_ascend.attention.gdn.l2norm_fwd", side_effect=lambda x: x),
+        patch("vllm_ascend.attention.gdn.l2norm_fwd", side_effect=l2norm),
         patch("vllm_ascend.attention.gdn.causal_conv1d_update", side_effect=lambda x, *a, **k: x.clone()) as conv,
         patch(
             "vllm_ascend.attention.gdn.causal_conv1d_update_varlen", side_effect=lambda x, *a, **k: x.clone()
