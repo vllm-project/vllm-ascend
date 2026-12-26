@@ -317,6 +317,16 @@ def register_triton_kernels() -> None:
             # Triton-Ascend loads bool as i8; the upstream mask requires i1.
             "vllm.models.hy_v4.common.dfly_inputs._build_dfly_reuse_indices_kernel": build_dfly_reuse_indices_kernel,
         }
+    # The DFlash2 candidate walk was added in vLLM #68688.
+    from vllm.v1.worker.gpu.sample import watermark
+
+    if hasattr(watermark, "_philox_candidate_walk_kernel"):
+        from vllm_ascend.ops.triton.spec_decode.dflash2_watermark import _philox_candidate_walk_kernel
+
+        overrides = {
+            **overrides,
+            "vllm.v1.worker.gpu.sample.watermark._philox_candidate_walk_kernel": _philox_candidate_walk_kernel,
+        }
     register_kernels(overrides)
     logger.info(
         "Registered %d NPU Triton kernel overrides",
