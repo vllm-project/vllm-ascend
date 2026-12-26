@@ -15,7 +15,7 @@ from vllm.config.attention import HiSparseConfig
 from vllm.config.kv_transfer import KVTransferConfig
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.kv_cache_manager import KVCacheManager
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, HiSparseDeviceManager
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
@@ -31,16 +31,10 @@ from vllm_ascend.core.kv_cache_compat import get_group_layout, register_all_kvca
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import aligned_hisparse_allocation_config
 from vllm_ascend.hisparse.binding import prepare_hisparse_cache_views
-from vllm_ascend.utils import vllm_version_is
-
-if vllm_version_is("0.35.0"):
-    from vllm.v1.core.single_type_kv_cache_manager import HiSparseResidentManager as HiSparseDeviceManager
-else:
-    from vllm.v1.core.single_type_kv_cache_manager import HiSparseDeviceManager
 
 
 def _device_managers(coordinator):
-    return coordinator.resident_managers if vllm_version_is("0.35.0") else coordinator.device_managers
+    return coordinator.device_managers
 
 
 BLOCK_SIZE = 16
@@ -126,12 +120,7 @@ def _cache_configs(
 
 def _cache_manager(config, cache):
     block_size = get_group_layout(cache.kv_cache_groups[0]).block_size
-    if vllm_version_is("0.35.0"):
-        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
-
-        scheduler_config = generate_scheduler_kv_cache_config([cache])
-    else:
-        scheduler_config = replace(cache, kv_cache_tensors=[])
+    scheduler_config = replace(cache, kv_cache_tensors=[])
     return KVCacheManager(
         scheduler_config,
         max_model_len=config.model_config.max_model_len,
@@ -325,7 +314,7 @@ def test_failed_resident_import_releases_reservation_and_can_retry_with_another_
     (resident,) = _device_managers(coordinator)
     host = coordinator.host_manager
     assert host is not None
-    pending_imports = coordinator._pending_imports if vllm_version_is("0.35.0") else coordinator._pending_import_tokens
+    pending_imports = coordinator._pending_import_tokens
     device_free = manager.block_pool.get_num_free_blocks()
     host_free = host.block_pool.get_num_free_blocks()
     requests = [Request(req_id, list(range(4 * block)), SamplingParams(max_tokens=1), None) for req_id in ("a", "b")]

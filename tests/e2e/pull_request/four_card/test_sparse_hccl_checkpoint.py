@@ -133,9 +133,9 @@ class SparseCheckpointOracle:
         for name, parameter in self.get_model().named_parameters():
             raw = parameter.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes()
             hashes[name] = hashlib.sha256(raw).hexdigest()
-        if not vllm_version_is("0.35.0"):
+        if not vllm_version_is("0.36.0"):
             return hashes
-        # The v0.35.0 HTTP utility API broadcasts to all DP engines but returns
+        # The v0.36.0 HTTP utility API broadcasts to all DP engines but returns
         # only DP0's results. Gather matching TP ranks across DP to verify every owner.
         group = get_dp_group()
         gathered = [None] * group.world_size
@@ -167,7 +167,7 @@ def rpc(url, method, args=()):
     response = requests.post(f"{url}/collective_rpc", json={"method": method, "args": list(args)}, timeout=180)
     response.raise_for_status()
     results = response.json()["results"]
-    if not vllm_version_is("0.35.0"):
+    if not vllm_version_is("0.36.0"):
         return results
     return [hashes for tp_results in results for hashes in tp_results]
 

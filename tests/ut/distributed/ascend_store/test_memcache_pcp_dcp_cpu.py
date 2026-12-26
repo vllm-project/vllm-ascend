@@ -63,7 +63,7 @@ def _load_production():
         "resolve_dcp_kv_block_size": lambda group, dcp_world_size: (
             group.block_size * (dcp_world_size if group.dcp_sharded else 1)
         ),
-        "vllm_version_is": lambda version: version == "0.35.0",
+        "vllm_version_is": lambda version: version == "0.36.0",
         "hashlib": hashlib,
         "json": json,
         "copy": copy,

@@ -14,8 +14,6 @@ from vllm.v1.core.kv_cache_utils import resolve_dcp_kv_block_size
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, MambaSpec
 
-from vllm_ascend.utils import vllm_version_is
-
 
 def is_kv_save_role(kv_role: str, save_decode_cache: bool) -> bool:
     return kv_role in ("kv_producer", "kv_both") or save_decode_cache
@@ -208,7 +206,7 @@ def _get_layer_compress_ratio(
 
 def _get_group_spec_ratios(group: KVCacheGroup) -> set[int | None]:
     # Projected PP groups still need the whole group's physical layouts.
-    specs = group.distinct_specs if vllm_version_is("0.35.0") else group.kv_cache_specs.values()
+    specs = group.kv_cache_specs.values()
     return {getattr(spec, "compress_ratio", None) for spec in specs}
 
 
@@ -274,10 +272,7 @@ def get_sharded_mamba_group_ids(kv_cache_config: KVCacheConfig) -> set[int]:
     return {
         group_id
         for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
-        if any(
-            isinstance(spec, MambaSpec) and not spec.tp_replicated
-            for spec in (group.distinct_specs if vllm_version_is("0.35.0") else group.kv_cache_specs.values())
-        )
+        if any(isinstance(spec, MambaSpec) and not spec.tp_replicated for spec in group.kv_cache_specs.values())
     }
 
 

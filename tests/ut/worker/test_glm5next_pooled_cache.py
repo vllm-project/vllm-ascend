@@ -27,7 +27,7 @@ from vllm_ascend.models.glm5next.cache_config import (
     get_glm5_next_kv_cache_config,
     get_glm5_next_kv_cache_groups,
 )
-from vllm_ascend.utils import get_kv_cache_tensor_layers, vllm_version_is
+from vllm_ascend.utils import get_kv_cache_tensor_layers
 from vllm_ascend.worker.v2 import attn_utils
 
 MAIN = "model.layers.1.attn"
@@ -475,10 +475,7 @@ def test_glm53_hisparse_dspark_chooses_draft_groups(
     layers.update(dict.fromkeys(draft_names, draft))
 
     builder = AscendKVCacheConfigBuilder()
-    if vllm_version_is("0.35.0"):
-        from vllm.v1.hisparse.layout import get_hisparse_source_layers as get_hisparse_layers
-    else:
-        from vllm.v1.hisparse.layout import get_hisparse_layers
+    from vllm.v1.hisparse.layout import get_hisparse_layers
 
     on_layers = {**layers, **get_hisparse_page_layer_configs(config, get_hisparse_layers(layers))}
     baseline = restore_c8_indexer_pages(DefaultKVCacheConfigBuilder().get_kv_cache_groups(config, on_layers), on_layers)

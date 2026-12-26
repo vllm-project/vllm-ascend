@@ -1,11 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Preserve metadata missing from the scheduler's KV cache config.
+"""Carry Ascend annotations onto the scheduler KV cache config.
 
-On v0.35.0 capture PP ownership before the scheduler copies one worker.
-On main Mooncake reads the native stage plan, so only Ascend transfer and
-speculation metadata need to be propagated.
+v0.36.0 and vLLM main expose ``plan_kv_cache``, which returns
+``(scheduler_config, worker_configs)`` and builds the scheduler config from
+scratch. The scheduler config therefore loses the annotations the Ascend
+builder stamps on the worker configs (dspark group ids and the transfer
+config); re-apply them here so the scheduler side keeps the builder's
+contract. The builder records the fields it wants forwarded in its own
+``scheduler_metadata_fields`` attribute (an empty tuple disables forwarding,
+as on the QSA HiSparse path); the explicit list below is the fallback for
+configs built without it.
 """
 
 import functools
@@ -15,75 +21,56 @@ from typing import Any
 import vllm.v1.core.kv_cache_planning as _kv_cache_planning
 import vllm.v1.engine.core as _engine_core
 
-from vllm_ascend.utils import vllm_version_is
+# Both supported lanes build the scheduler config from scratch inside
+# plan_kv_cache, so the Ascend annotations stamped on the worker configs are
+# not carried over; re-apply them here. Ascend's builder sets
+# ``scheduler_metadata_fields`` on the config it returns; use it when present
+# and fall back to this list for configs that bypass the builder.
+_SCHEDULER_ANNOTATIONS = (
+    "kv_transfer_config",
+    "dspark_context_group_ids",
+    "dspark_draft_only_group_ids",
+)
 
 
-def collect_group_owner_stages(
-    kv_cache_configs: Sequence[Any],
-    parallel_config: Any,
-) -> dict[int, tuple[int, ...]]:
-    """Return the PP stages that own each projected KV cache group.
-
-    ``kv_cache_configs`` follows worker rank order. A cache group can be absent
-    on a stage because the model has a global-only layer (for example, a PLE
-    state or a draft-only cache), not only because the partition is invalid.
-    Capture ownership while all worker projections are available, before
-    the scheduler loses the per-stage layer information. A list may contain
-    repeated complete model worlds (for example, external DP), but a partial
-    PP cycle is rejected rather than wrapped onto the wrong stage.
-    """
-    pp_size = int(getattr(parallel_config, "pipeline_parallel_size", 1))
-    if pp_size <= 1 or not kv_cache_configs:
-        return {}
-    stage_size = int(getattr(parallel_config, "tensor_parallel_size", 1)) * int(
-        getattr(parallel_config, "prefill_context_parallel_size", 1)
-    )
-    cycle_size = pp_size * stage_size
-    if stage_size <= 0 or len(kv_cache_configs) % cycle_size:
-        return {}
-    num_groups = len(kv_cache_configs[0].kv_cache_groups)
-    if any(len(config.kv_cache_groups) != num_groups for config in kv_cache_configs):
-        return {}
-    owners: dict[int, list[int]] = {}
-    for index, config in enumerate(kv_cache_configs):
-        stage = (index // stage_size) % pp_size
-        for group_id, group in enumerate(config.kv_cache_groups):
-            if group.layer_names and stage not in owners.setdefault(group_id, []):
-                owners[group_id].append(stage)
-    return {group_id: tuple(stages) for group_id, stages in owners.items()}
-
-
-def attach_group_owner_stages(
-    kv_cache_configs: Sequence[Any],
-    parallel_config: Any,
+def _carry_scheduler_annotations(
+    scheduler_config: Any,
+    worker_configs: Sequence[Any],
 ) -> None:
-    """Attach the PP owner map to each v0.35.0 worker config."""
-    owner_stages = collect_group_owner_stages(kv_cache_configs, parallel_config)
-    for config in kv_cache_configs:
-        config.pp_group_owner_stages = owner_stages
+    """Copy Ascend-stamped annotations from the first worker to the scheduler.
+
+    Without this the Ascend scheduler loses the draft-only group ids, the
+    context group ids and the transfer config.
+    """
+    if not worker_configs:
+        return
+    source = worker_configs[0]
+    names = getattr(source, "scheduler_metadata_fields", _SCHEDULER_ANNOTATIONS)
+    missing = object()
+    for name in names:
+        value = getattr(source, name, missing)
+        if value is not missing:
+            setattr(scheduler_config, name, value)
 
 
-if vllm_version_is("0.35.0"):
-    _OriginalGetKVCacheConfigs = _kv_cache_planning.get_kv_cache_configs
+_OriginalPlanKVCache = _kv_cache_planning.plan_kv_cache
+_PATCHED = False
 
-    @functools.wraps(_OriginalGetKVCacheConfigs)
-    def _get_kv_cache_configs(vllm_config: Any, *args: Any, **kwargs: Any):
-        configs = _OriginalGetKVCacheConfigs(vllm_config, *args, **kwargs)
-        attach_group_owner_stages(configs, vllm_config.parallel_config)
-        return configs
 
-    _kv_cache_planning.get_kv_cache_configs = _get_kv_cache_configs
-    _engine_core.get_kv_cache_configs = _get_kv_cache_configs
-else:
+@functools.wraps(_OriginalPlanKVCache)
+def _plan_kv_cache(vllm_config: Any, *args: Any, **kwargs: Any):
+    scheduler_config, worker_configs = _OriginalPlanKVCache(vllm_config, *args, **kwargs)
+    _carry_scheduler_annotations(scheduler_config, worker_configs)
+    return scheduler_config, worker_configs
 
-    def _plan_kv_cache(vllm_config, layer_configs, available_memory, global_kv_cache_groups):
-        from vllm.v1.core.kv_cache_planning import plan_kv_cache
 
-        scheduler, workers = plan_kv_cache(vllm_config, layer_configs, available_memory, global_kv_cache_groups)
-        # Core builds a separate, tensor-free scheduler config.
-        worker = workers[0]
-        for field in worker.scheduler_metadata_fields:
-            setattr(scheduler, field, getattr(worker, field))
-        return scheduler, workers
-
+def _apply_patch() -> None:
+    global _PATCHED
+    if _PATCHED:
+        return
+    _PATCHED = True
+    _kv_cache_planning.plan_kv_cache = _plan_kv_cache
     _engine_core.plan_kv_cache = _plan_kv_cache
+
+
+_apply_patch()

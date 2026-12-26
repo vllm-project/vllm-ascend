@@ -55,7 +55,6 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant import (
     TURBOQUANT_CACHE_DTYPE,
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
-from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.fixture(autouse=True)
@@ -193,13 +192,7 @@ def test_hybrid_hisparse_uses_native_indexer_page_and_separate_recurrent_groups(
     indexer = get_group_layer_layouts(pooled_indexer)["indexer"]
     assert indexer.block_size == 128
     assert (indexer.block_table_block_size or indexer.block_size) == 128
-    from vllm.v1.core.single_type_kv_cache_manager import HiSparseHotManager
-
-    if vllm_version_is("0.35.0"):
-        from vllm.v1.core.single_type_kv_cache_manager import HiSparseResidentManager as HiSparseDeviceManager
-        from vllm.v1.core.single_type_kv_cache_manager import HiSparseSourceManager as HiSparseHostManager
-    else:
-        from vllm.v1.core.single_type_kv_cache_manager import HiSparseDeviceManager, HiSparseHostManager
+    from vllm.v1.core.single_type_kv_cache_manager import HiSparseDeviceManager, HiSparseHostManager, HiSparseHotManager
 
     assert (host.manager_cls, resident.manager_cls, hot.manager_cls) == (
         HiSparseHostManager,
@@ -389,7 +382,7 @@ def test_hybrid_hisparse_packs_whole_index_units_into_the_device_stride(
 
     assert _get_kv_cache_bytes_per_block(groups[1:], layout) == stride_kib * 1024
     assert len(pages) == 2 * len(expected_sizes)
-    device_suffix = "resident" if vllm_version_is("0.35.0") else "device"
+    device_suffix = "device"
     for suffix, role_groups in ((device_suffix, pages[: len(expected_sizes)]), ("hot", pages[len(expected_sizes) :])):
         assert [len(group.layer_names) for group in role_groups] == expected_sizes
         assert [name for group in role_groups for name in group.layer_names] == [
@@ -668,14 +661,11 @@ def test_core_applies_capacity_and_converges_worker_layouts(monkeypatch, overrid
     if hasattr(kv_cache_planning, "get_kv_cache_config_builder"):
         monkeypatch.setattr(kv_cache_planning, "get_kv_cache_config_builder", lambda _: builder)
     p = builder._get_pool_bytes_per_block(config, groups)
-    if vllm_version_is("0.35.0"):
-        results = kv_cache_planning.get_kv_cache_configs(config, [specs, specs], [100 * p, 80 * p], groups)
-    else:
-        config.cache_config.kv_cache_layout = KVCacheLayout.LBNHC
-        scheduler, results = kv_cache_planning.plan_kv_cache(config, [specs, specs], [100 * p, 80 * p], groups)
-        assert not scheduler.kv_cache_tensors
-        assert scheduler.kv_cache_groups == groups
-        assert scheduler.num_blocks == results[0].num_blocks
+    config.cache_config.kv_cache_layout = KVCacheLayout.LBNHC
+    scheduler, results = kv_cache_planning.plan_kv_cache(config, [specs, specs], [100 * p, 80 * p], groups)
+    assert not scheduler.kv_cache_tensors
+    assert scheduler.kv_cache_groups == groups
+    assert scheduler.num_blocks == results[0].num_blocks
     expected_n = override if override is not None else 80
     expected = builder.get_kv_cache_config_from_groups(config, groups, expected_n)
     assert [result.num_blocks for result in results] == [expected_n, expected_n]
@@ -685,6 +675,54 @@ def test_core_applies_capacity_and_converges_worker_layouts(monkeypatch, overrid
     replanned = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=3)
     assert replanned.num_blocks == 3
     assert {tensor.size for tensor in replanned.kv_cache_tensors} == {3 * p}
+
+
+def test_planner_sets_zeroing_when_one_pipeline_stage_needs_it(monkeypatch):
+    from vllm.v1.kv_cache_interface import KVCacheGroup
+
+    builder = AscendKVCacheConfigBuilder()
+    config = make_runtime()
+    config.cache_config = SimpleNamespace(
+        num_gpu_blocks_override=None,
+        prefix_cache_retention_interval=None,
+        enable_extensible_kv_cache=False,
+        kv_cache_layout=KVCacheLayout.LBNHC,
+        get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC,
+    )
+    config.model_config.original_max_model_len = config.model_config.max_model_len = 16
+    config.max_in_flight_tokens = config.model_config.max_model_len
+    config.parallel_config = SimpleNamespace(
+        tensor_parallel_size=1, decode_context_parallel_size=1, pipeline_parallel_size=2
+    )
+    attention = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=16, dtype=torch.float32)
+    mamba = MambaSpec(block_size=16, shapes=((2, 16),), dtypes=(torch.float32,))
+    first = make_layer_cache_configs({"attn": attention})
+    second = make_layer_cache_configs({"linear": mamba})
+    groups = [KVCacheGroup.from_layers(first), KVCacheGroup.from_layers(second)]
+    assert not any(isinstance(layer.spec, MambaSpec) for layer in first.values())
+    assert any(isinstance(layer.spec, MambaSpec) for layer in second.values())
+    monkeypatch.setattr(upstream_builder_module, "get_kv_cache_config_builder", lambda _: builder)
+    if hasattr(kv_cache_planning, "get_kv_cache_config_builder"):
+        monkeypatch.setattr(kv_cache_planning, "get_kv_cache_config_builder", lambda _: builder)
+    # Stub placement and memory accounting so the test only asserts the flag
+    # planning resolves from every stage's projected groups.
+    monkeypatch.setattr(builder, "_get_pool_bytes_per_block", lambda *args, **kwargs: 16)
+    monkeypatch.setattr(kv_cache_planning, "_max_memory_usage_bytes_from_groups", lambda *args, **kwargs: 0)
+
+    def stage_config(_vllm_config, stage_groups, num_blocks):
+        return KVCacheConfig(num_blocks=num_blocks, kv_cache_tensors=[], kv_cache_groups=list(stage_groups))
+
+    monkeypatch.setattr(builder, "get_kv_cache_config_from_groups", stage_config)
+    scheduler, workers = kv_cache_planning.plan_kv_cache(
+        config,
+        [first, second],
+        [64 * 16, 64 * 16],
+        groups,
+    )
+    # Only the second PP stage holds a Mamba layer; planning owns the flag.
+    assert scheduler.needs_kv_cache_zeroing
+    assert [worker.has_mamba_layers for worker in workers] == [False, True]
+    assert [worker.needs_kv_cache_zeroing for worker in workers] == [True, True]
 
 
 def test_multi_group_pool_bytes_follow_hardware_and_model_type(monkeypatch):

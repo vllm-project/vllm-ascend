@@ -133,7 +133,7 @@ def test_qwen36_27b_dspark_acceptance_tp2(
 
 
 def _count_verification_tokens(scheduled, drafts):
-    if vllm_version_is("0.35.0"):
+    if vllm_version_is("0.36.0"):
         return sum(scheduled.values()), sum(len(drafts.get(req_id, ())) for req_id in scheduled)
     return int(scheduled.sum()), int(drafts.sum())
 

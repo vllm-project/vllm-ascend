@@ -9,8 +9,6 @@ from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 
-from vllm_ascend.utils import vllm_version_is
-
 pytest.importorskip(
     "vllm.transformers_utils.configs.deepseek_v41",
     reason="DeepSeek V4.1 is unavailable on this vLLM release",
@@ -613,10 +611,7 @@ def test_upstream_entrypoint_and_admission_use_slot_reservation(runtime):
     assert _pool_bytes_per_block(runtime, groups) == page
     assert _max_memory_usage_bytes_from_groups(runtime, groups) == demand * page
     assert kv_cache_utils.get_max_concurrency_for_kv_cache_config(runtime, config) == 100 / demand
-    if vllm_version_is("0.35.0"):
-        scheduler_config = kv_cache_utils.generate_scheduler_kv_cache_config([config])
-    else:
-        scheduler_config = replace(config, kv_cache_tensors=[])
+    scheduler_config = replace(config, kv_cache_tensors=[])
     assert kv_cache_utils.get_max_concurrency_for_kv_cache_config(runtime, scheduler_config) == 100 / demand
 
 
@@ -1994,8 +1989,8 @@ def test_c2_calibration_history_and_ring_pages(runtime, monkeypatch, mode, histo
     config = KVCacheConfig(num_blocks=5, kv_cache_tensors=[], kv_cache_groups=groups)
     buffers = AscendInputBuffers(4, 8, torch.device("cpu"))
     full = mode == CUDAGraphMode.FULL
-    padded = full and tokens == 4 and not vllm_version_is("0.35.0")
-    if mode == CUDAGraphMode.PIECEWISE and not vllm_version_is("0.35.0"):
+    padded = full and tokens == 4
+    if mode == CUDAGraphMode.PIECEWISE:
         buffers.dummy_batch_shape = (2, tokens)
     with patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"):
         batch = AscendInputBatch.make_dummy(
@@ -2018,7 +2013,7 @@ def test_c2_calibration_history_and_ring_pages(runtime, monkeypatch, mode, histo
         batch,
         SimpleNamespace(block_sizes=[64, 64, 64, 32]),
         history,
-        5 if vllm_version_is("0.35.0") else [5] * 4,
+        [5] * 4,
         state.max_model_len,
         input_block_tables=tables,
     )

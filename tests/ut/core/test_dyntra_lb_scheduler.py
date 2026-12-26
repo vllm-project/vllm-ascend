@@ -231,12 +231,7 @@ def test_dyntra_lb_invalid_async_load_scans_kv_holding_waiting(monkeypatch):
         _capture_requests,
     )
 
-    from vllm_ascend.utils import vllm_version_is
-
-    if vllm_version_is("0.35.0"):
-        assert scheduler._handle_invalid_blocks({1}, {}) == set()
-    else:
-        assert scheduler._handle_invalid_blocks({1}) == set()
+    assert scheduler._handle_invalid_blocks({1}) == set()
     assert scanned_requests[0] == [request]
 
 
@@ -267,7 +262,7 @@ def test_dyntra_lb_prepare_moves_prefetched_request_to_kv_holding_waiting():
 def test_dyntra_lb_prefetch_rejects_full_sequence_exceeding_parked_reservations(monkeypatch):
     from vllm_ascend.utils import vllm_version_is
 
-    if vllm_version_is("0.35.0"):
+    if vllm_version_is("0.36.0"):
         pytest.skip("Async full-sequence admission gate is vLLM main only")
 
     block_size = 16
@@ -876,7 +871,7 @@ def test_dyntra_lb_prefetch_tracks_allocation_failure(monkeypatch):
 def test_dyntra_lb_failed_kv_load_recomputes_locally(monkeypatch, scheduler_cls):
     from vllm_ascend.utils import vllm_version_is
 
-    if vllm_version_is("0.35.0"):
+    if vllm_version_is("0.36.0"):
         pytest.skip("Failed-load external KV skip is vLLM main only")
 
     block_size = 16

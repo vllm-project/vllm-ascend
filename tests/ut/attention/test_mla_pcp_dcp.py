@@ -21,7 +21,7 @@ from vllm_ascend.attention.mla_v1 import AscendMLAImpl, AscendMLAMetadataBuilder
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
-if vllm_version_is("0.35.0"):
+if vllm_version_is("0.36.0"):
     from vllm.v1.worker import cp_utils  # type: ignore[import-not-found]
 else:
     from vllm.v1.worker.gpu import cp_utils

@@ -35,7 +35,7 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
-from vllm_ascend.utils import get_max_replicated_pcp_prefill
+from vllm_ascend.utils import get_max_replicated_pcp_prefill, vllm_version_is
 from vllm_ascend.worker.v2.attn_utils import build_attn_state
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 
@@ -406,6 +406,14 @@ class AscendPCPManager(PCPManager):
             )
         local_batch = super().partition_batch(partition_input, batch_desc)
         assert isinstance(local_batch, AscendInputBatch)
+        if vllm_version_is("0.36.0"):
+            # v0.36.0's upstream partition_batch resets the local draft metadata;
+            # main keeps the target verification width on every PCP rank.
+            local_batch = replace(  # type: ignore[call-arg]
+                local_batch,
+                num_draft_tokens=input_batch.num_draft_tokens,
+                num_draft_tokens_per_req=input_batch.num_draft_tokens_per_req,
+            )
         self._global_batch = input_batch
 
         if prefill_runs_as_decode is not None:

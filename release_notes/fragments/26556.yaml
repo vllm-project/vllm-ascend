@@ -1,0 +1,4 @@
+pr: 26556
+entries:
+  - category: dependency
+    text: Ascend Docker images now ship vLLM v0.36.0 in place of v0.35.0; pull the updated v0.36.0 image tag before upgrading.

@@ -13,7 +13,6 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import (
     AscendW8A8DynamicFusedMoEMethod,
     scale_from_float_to_int64,
 )
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.sentinel import npu_worker_sentinel as sentinel_module
 from vllm_ascend.worker.sentinel.eplb_redistribute import _reload_local_expert_slots
 from vllm_ascend.worker.sentinel.npu_worker_sentinel import WorkerSentinel
@@ -39,7 +38,6 @@ class FakeSymmBuffer:
         return self.ccl
 
 
-@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Core retires device groups on main only")
 @pytest.mark.parametrize("group, mega_moe", [("dp", False), ("ep", False), ("ep", True), ("eplb", False)])
 def test_scale_down_retires_collectives_but_preserves_ep_mask(group, mega_moe):
     communicator = object.__new__(NPUCommunicator)
