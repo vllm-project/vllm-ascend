@@ -30,12 +30,16 @@ def test_sorted_pack_exact_order_and_payload(rows, column_stride, dtype, id_case
     scores = torch.randint(-2, 3, ids.shape, generator=generator).to(dtype)
     boundary_id = {
         "zero": 0,
-        "digit_max": (1 << 13) - 1,
-        "digit_boundary": 1 << 13,
+        "digit_max": (1 << 19) - 1,
+        "digit_boundary": 1 << 19,
         "id_max_minus_one": (1 << 20) - 2,
         "id_max": (1 << 20) - 1,
     }[id_case]
-    # Same-score IDs exercise the radix digit boundary and supported ID limit.
+    # At K=2048 the first pass uses 19 ID bits and 11 position bits.
+    # Cross the boundary in reverse ID order with both scores tied.
+    ids[..., -3] = 1 << 19
+    ids[..., -2] = (1 << 19) - 1
+    scores[..., -3:-1] = 1.0
     ids[..., -1] = boundary_id
     scores[..., -1] = 1.0
     ids[0] = -1

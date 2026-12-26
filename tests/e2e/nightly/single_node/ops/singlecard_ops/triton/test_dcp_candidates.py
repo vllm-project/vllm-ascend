@@ -207,8 +207,8 @@ def test_bf16_candidates_pack_and_global_topk_match_reference():
     [
         (8, 7, (1,)),
         (16, 15, (1,)),
-        (24, 1, (0, 23)),  # Both ends of the 24-bit mask.
-        (25, 1, (0, 24)),  # Extending the FP32 mask would lose bit 0.
+        (24, 1, (0, 23)),
+        (25, 1, (0, 24)),  # Padded lanes alias the last peer but must not count it twice.
     ],
 )
 def test_owner_prefix_replay_uses_peer_activated_after_capture(world, owner, peers):
