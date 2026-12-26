@@ -63,6 +63,21 @@ Prefill node, and DP8/TP1 on the Decode node, with SWA bounded replay on
 Prefill, DSpark speculative decoding, and `FULL_DECODE_ONLY` ACL
 Graph on Decode. The two-node colocated configuration uses DP2/TP8/EP16.
 
+### 2.1 INT8 Long KV on Atlas A2 and A3
+
+For colocated deployments with Model Runner V2, set `--kv-cache-dtype int8_swa_bf16`
+to store long KV in INT8 with one FP32 scale per 64 channels. Sliding-window KV
+stays in BF16 for both the target model and the DSpark draft. The attention
+backend selects the kernel automatically based on the cache layout.
+
+This format supports worker-local TP and replicated PCP, including PCP4/TP2.
+It requires PP=1 and DCP=1 with KV transfer disabled.
+
+The default block size is 128 tokens. If either prefix caching or chunked
+prefill is enabled, vLLM Ascend overrides `--block-size` with 128 before
+validation. To use 32, 64 or 96 tokens per block, disable both features with
+`--no-enable-prefix-caching --no-enable-chunked-prefill`.
+
 ## 3 Prerequisites
 
 ### 3.1 Model Weight

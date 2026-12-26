@@ -58,6 +58,7 @@ from vllm_ascend.attention.dsa_v41 import (
 )
 from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, KVCacheGroupSpec, get_group_layer_layouts
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+from vllm_ascend.core.kv_cache_dtype_handlers import INT8_SWA_BF16
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
@@ -193,6 +194,87 @@ def collect_specs(runtime, prefix="model"):
     return build_v41_cache_specs(runtime.model_config.hf_text_config, runtime, prefix)
 
 
+@pytest.mark.parametrize("int8_long_kv, draft, num_groups", [(False, False, 10), (True, False, 20), (True, True, 2)])
+def test_swa_slots_keep_group_addresses_across_capture_and_replay(
+    runtime, monkeypatch, int8_long_kv, draft, num_groups
+):
+    from vllm_ascend.models.deepseek_v41 import cache_config
+    from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
+
+    monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: False)
+    runtime.cache_config.block_size = 128
+    runtime.cache_config.cache_dtype = INT8_SWA_BF16 if int8_long_kv else "auto"
+    config = make_cache_config(256, block_size=128, int8_long_kv=int8_long_kv, draft_layers=3 if draft else 0)
+    backend = dsa_v41.DeepseekV41CacheBackend if draft else dsa_v41.DeepseekV41SWABackend
+    builder_cls = backend.get_builder_cls()
+    groups = config.kv_cache_groups
+    attn_groups: list[list[SimpleNamespace]] = [[] for _ in groups]
+    swa_groups = []
+    for gid, group in enumerate(groups):
+        layers = get_group_layer_layouts(group)
+        names = list(layers)
+        spec = layers[names[0]]
+        if not isinstance(spec, AscendSlidingWindowMLASpec) or names[0].startswith("mtp.") != draft:
+            continue
+        if not draft:
+            assert len(names) == 40 // num_groups
+        swa_groups.append((gid, names))
+        builder = builder_cls(spec, names, runtime, torch.device("cpu"))
+        attn_groups[gid].append(
+            SimpleNamespace(
+                layer_names=names,
+                metadata_builders=[builder],
+                get_metadata_builder=lambda _, b=builder: b,
+                _with_kernel_block_table=lambda common: common,
+                build_metadata=builder.build,
+            )
+        )
+    assert len(swa_groups) == num_groups
+
+    def build(tokens, offset, capture=False):
+        slots = torch.arange(len(groups))[:, None] * 128 + torch.arange(12)[None, :] + offset
+        slots[:, tokens - 1] = -1
+        starts = torch.tensor([0, tokens], dtype=torch.int32)
+        tables = [torch.tensor([[i]], dtype=torch.int32) for i in range(len(groups))]
+        with patch.object(
+            builder_cls, "_batch_swa_slots", autospec=True, side_effect=builder_cls._batch_swa_slots
+        ) as batch:
+            result = build_attn_metadata(
+                attn_groups=attn_groups,
+                num_reqs=1,
+                num_tokens=tokens,
+                num_actual_tokens=tokens - 1,
+                query_start_loc_gpu=starts,
+                query_start_loc_cpu=starts,
+                max_query_len=tokens,
+                seq_lens=starts[1:],
+                max_seq_len=tokens,
+                block_tables=tables,
+                slot_mappings=slots[:, :tokens],
+                kv_cache_config=config,
+                for_cudagraph_capture=capture,
+                full_graph_mode=True,
+            )
+        assert batch.call_count == int(int8_long_kv and not draft)
+        addresses = []
+        for gid, names in swa_groups:
+            metadata = result[names[0]]
+            assert all(result[name] is metadata for name in names)
+            flat = slots[gid, :tokens]
+            expected = torch.stack((flat // 128, flat % 128), dim=-1).int()
+            expected[-1].fill_(-1)
+            torch.testing.assert_close(metadata.block_table, tables[gid])
+            torch.testing.assert_close(metadata.slot_mapping, expected)
+            torch.testing.assert_close(metadata.flat_slot_mapping, flat)
+            addresses.append((metadata.slot_mapping.data_ptr(), metadata.flat_slot_mapping.data_ptr()))
+        assert len(set(addresses)) == num_groups
+        return addresses
+
+    pointers = build(8, 126, capture=True)
+    assert build(3, 251) == pointers
+    assert build(8, 127) == pointers
+
+
 @pytest.mark.parametrize("packed", [False, True])
 def test_compressor_registers_state_cache_and_preserves_norm_weights(config, runtime, monkeypatch, packed):
     from vllm_ascend.core.kv_cache_interface import AscendCircularBufferSpec
@@ -306,6 +388,42 @@ def test_twelve_groups_share_four_layer_slots(config, runtime):
                 assert scale.data_ptr() - key.data_ptr() == num_states * spec.head_size
                 assert scale.shape == (blocks, num_states, 1, 1)
         slot_offset += blocks * page_size
+
+
+@pytest.mark.parametrize("block_size", [32, 64, 96, 128])
+@pytest.mark.parametrize("int8_long_kv", [False, True])
+def test_long_kv_page_allocation(config, runtime, monkeypatch, block_size, int8_long_kv):
+    from vllm_ascend.models.deepseek_v41 import cache_config
+
+    monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: False)
+    config.head_dim, config.index_head_dim = 512, 128
+    runtime.cache_config.block_size = block_size
+    specs = collect_specs(runtime)
+    for name, spec in list(specs.items()):
+        if name.endswith(".long_kv_cache"):
+            specs[name] = make_mla_cache_spec(
+                block_size=block_size,
+                head_size=512,
+                compress_ratio=spec.tokens_per_state,
+                int8_long_kv=int8_long_kv,
+            )
+    groups = cache_config.group_layer_configs(make_layer_cache_configs(specs))
+    cache = get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks=2)
+    _, views = allocate_cache_views(cache)
+    for name, tensor in views.items():
+        if name.endswith(".long_kv_cache"):
+            index_k, index_scale = views[name.removesuffix(".long_kv_cache") + ".indexer.k_cache"]
+            physical_rows = block_size // specs[name].tokens_per_state
+            assert specs[name].cache_dtype_str == ("dsv41_int8" if int8_long_kv else None)
+            assert tensor.shape == (2, physical_rows, 1, 544 if int8_long_kv else 512)
+            assert tensor.dtype == (torch.int8 if int8_long_kv else torch.bfloat16)
+            assert index_k.data_ptr() - tensor.data_ptr() == physical_rows * tensor.shape[-1] * tensor.element_size()
+            assert index_scale.dtype == torch.float16
+        elif name.endswith(".swa_cache"):
+            assert tensor.shape[-1] == 512 and tensor.dtype == torch.bfloat16
+        elif int8_long_kv and name.endswith(".compressor.state_cache"):
+            # Both local pooling and PCP tail writes use the dense C2 ring layout.
+            assert tensor.squeeze(-2).is_contiguous()
 
 
 def test_candidate_source_folded_index_cache_is_in_same_physical_slot(runtime):
@@ -1462,7 +1580,7 @@ def test_ring_source_reuses_prepared_store_coordinates(monkeypatch, num_tokens, 
     attn = SimpleNamespace(
         compressor=SimpleNamespace(wkv=lambda x: x, wgate=lambda x: x, pool_projected=pool),
         indexer=SimpleNamespace(update_keys=update_keys),
-        long_kv_cache=SimpleNamespace(kv_cache=torch.empty(0)),
+        long_kv_cache=SimpleNamespace(kv_cache=torch.empty(0), spec=SimpleNamespace(cache_dtype_str=None)),
         head_dim=8,
         nope_head_dim=6,
     )

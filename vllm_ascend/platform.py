@@ -38,6 +38,8 @@ from vllm_ascend.attention.context_parallel.generic_dcp import (
     _validate_initial_dcp_kv_interleave,
     prepare_producer_dcp_pool_identity,
 )
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import (
     DeviceAdaptorFamily,
     HardwareCapability,
@@ -66,6 +68,7 @@ from vllm_ascend.utils import (
     bootstrap_flashinfer_op_env,
     is_c8_mxfp_kv_quant,
     is_decoder_append_prefill_scheduler,
+    is_deepseek_v41,
     is_moe_model,
     model_uses_kpool_indexer,
     pad_num_tokens,
@@ -636,6 +639,7 @@ class NPUPlatform(Platform):
         ascend_config = init_ascend_config(vllm_config)
 
         # 3. Validate static feature and model constraints
+        _validate_int8_swa_bf16(vllm_config)
         validate_features(vllm_config, ascend_config)
         validate_model_constraints(vllm_config, ascend_config)
 
@@ -1158,10 +1162,32 @@ def _fix_incompatible_config(vllm_config: VllmConfig) -> None:
         )
 
 
+def _validate_int8_swa_bf16(vllm_config: VllmConfig) -> None:
+    from vllm_ascend.core.kv_cache_dtype_handlers import INT8_SWA_BF16
+
+    if vllm_config.cache_config.cache_dtype != INT8_SWA_BF16:
+        return
+
+    option = f"--kv-cache-dtype {INT8_SWA_BF16}"
+    if not is_deepseek_v41(vllm_config.model_config.hf_config):
+        raise ValueError(f"{option} requires a DeepSeek V4.1 model.")
+    if get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3):
+        raise ValueError(f"{option} requires an Ascend A2 or A3 device.")
+    parallel = vllm_config.parallel_config
+    if (
+        parallel.pipeline_parallel_size != 1
+        or parallel.decode_context_parallel_size != 1
+        or vllm_config.kv_transfer_config is not None
+    ):
+        raise ValueError(f"{option} requires worker-local KV without PP, DCP or KV transfer.")
+
+
 def _setup_worker_and_scheduler(
     vllm_config: VllmConfig,
     ascend_config,
 ) -> None:
+    from vllm_ascend.core.kv_cache_dtype_handlers import INT8_SWA_BF16
+
     # Select worker class and refresh block size.
     parallel_config = vllm_config.parallel_config
     if parallel_config and parallel_config.worker_cls == "auto":
@@ -1175,6 +1201,14 @@ def _setup_worker_and_scheduler(
             parallel_config.worker_cls = hardware_profile.default_worker_cls
 
     refresh_block_size(vllm_config)
+    cache_config = vllm_config.cache_config
+    if cache_config.cache_dtype == INT8_SWA_BF16 and cache_config.block_size not in (32, 64, 96, 128):
+        # C2 halves the rows per page. Sparse attention and QLI require 16-row alignment.
+        # Above 128 tokens, BF16 SWA pages exceed the 128 KiB C2 ring page.
+        raise ValueError(
+            f"--kv-cache-dtype {INT8_SWA_BF16} requires --block-size to be 32, 64, 96 or 128, "
+            f"got {cache_config.block_size}."
+        )
 
     # Select specialized scheduler class
     scheduler_config = ascend_config.scheduler_config

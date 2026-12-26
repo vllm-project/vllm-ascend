@@ -2609,6 +2609,8 @@ class _PrefillStateBuilder:
 
 
 class _CaptureStateBuilder(_PrefillStateBuilder):
+    batch_swa_slot_mapping = False
+
     def build_for_cudagraph_capture(self, common_attn_metadata, **kwargs):
         self.extra_kwargs = kwargs
         self.common_attn_metadata = common_attn_metadata
