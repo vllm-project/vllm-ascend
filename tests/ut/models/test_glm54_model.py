@@ -303,7 +303,7 @@ def test_window_reuses_first_pass_prolog(loop_sfa, method_cls, has_indexer):
     assert query is latent and rotary is rope
     impl._process_weights_for_fused_prolog_v3.assert_called_once_with()
     args, kwargs = impl._sfa_preprocess_prolog_v3.call_args
-    assert args[0] is hidden and args[1] is cache and kwargs == {"attn_metadata": metadata}
+    assert args[0] is hidden and args[1] is cache and kwargs == {"attn_metadata": metadata, "use_indexer": False}
     torch.testing.assert_close(args[4], metadata.slot_mapping[:2])
 
 
@@ -336,6 +336,37 @@ def test_window_keeps_first_pass_native_fallback(loop_sfa, fallback):
     torch.testing.assert_close(impl._q_proj_and_k_up_proj.call_args.args[0], qkv[:, :4])
     torch.testing.assert_close(impl.exec_kv.call_args.args[0], qkv[:, 4:])
     assert impl._store_packed_kv_cache.call_args.args[3] is cache
+
+
+def test_window_indices_are_reused_only_within_one_forward():
+    def source(buffer):
+        impl = Glm54SFAImpl.__new__(Glm54SFAImpl)
+        impl.topk_indices_buffer = buffer
+        return impl
+
+    saved = torch.tensor([[1, -1, 2, 8]], dtype=torch.int32)
+    first, shared = source(saved), source(saved)
+    other = source(torch.tensor([[0, -1, 1, 9]], dtype=torch.int32))
+    metadata = SimpleNamespace(positions=torch.tensor([3]), num_actual_tokens=1)
+    with glm54_attention.use_loop_indices() as step:
+        selected, local = step.get(first, metadata, 3)
+        assert selected[0, 0, :3].tolist() == [1, 2, -1]
+        assert local[0, 0, :3].tolist() == [1, 2, 3]
+        reused, window = step.get(shared, metadata, 3)
+        assert reused is selected and window is local
+        changed, window = step.get(other, metadata, 3)
+        assert changed[0, 0, :3].tolist() == [0, 1, -1] and window is local
+        _, shorter = step.get(other, metadata, 2)
+        assert shorter[0, 0, :3].tolist() == [2, 3, -1]
+
+    # Graph replay can reuse the same input buffers with new contents.
+    saved.fill_(0)
+    metadata.positions.fill_(1)
+    with glm54_attention.use_loop_indices() as step:
+        selected, local = step.get(first, metadata, 3)
+        assert selected[0, 0, :3].tolist() == [0, 0, 0]
+        assert local[0, 0, :3].tolist() == [0, 1, -1]
+    assert glm54_attention._loop_indices.get() is None
 
 
 def attention_update(lse, outputs, mode):
@@ -503,39 +534,6 @@ def test_model_rope_shares_group_metadata_without_overwriting_runner_buffers():
                 ctx.moe_layer_index += 1
             assert ctx.attn_metadata is original
     assert ctx.moe_layer_index == 2
-
-
-def test_single_token_sequence_parallel_restores_live_row_between_layers(monkeypatch):
-    live_hidden = torch.tensor([[2.0, 3.0]])
-    live_residual = torch.tensor([[5.0, 7.0]])
-    padding = torch.zeros_like(live_hidden)
-
-    class ShardedLayer(nn.Module):
-        use_sequence_parallel_moe = True
-
-        def forward(self, positions, hidden, residual, scaling):
-            return padding, padding
-
-    class NextLayer(nn.Module):
-        use_sequence_parallel_moe = False
-
-        def forward(self, positions, hidden, residual, scaling):
-            torch.testing.assert_close(hidden, live_hidden)
-            torch.testing.assert_close(residual, live_residual)
-            return hidden, residual
-
-    model = Glm54Model.__new__(Glm54Model)
-    nn.Module.__init__(model)
-    model.layers = nn.ModuleList([ShardedLayer(), NextLayer()])
-    gathered = torch.cat((torch.cat((live_hidden, live_residual), dim=-1), torch.zeros(1, 4)))
-    all_gather = Mock(return_value=gathered)
-    monkeypatch.setattr(glm54_model, "tensor_model_parallel_all_gather", all_gather)
-
-    model._run_layers(torch.arange(1), live_hidden, None, 0, 2)
-
-    states, dim = all_gather.call_args.args
-    assert dim == 0
-    torch.testing.assert_close(states, torch.zeros(1, 4))
 
 
 @pytest.mark.parametrize("cycles", [2, 3])

@@ -5,12 +5,12 @@ from dataclasses import dataclass, field, replace
 
 from vllm.config import VllmConfig
 from vllm.model_executor.models.utils import extract_layer_index
+from vllm.v1.core import kv_cache_planning
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
     KVCacheLayerConfig,
-    KVCacheTensor,
 )
 
 from vllm_ascend.core.kv_cache_interface import (
@@ -20,17 +20,11 @@ from vllm_ascend.core.kv_cache_interface import (
 
 
 class Glm54CacheLayoutPolicy:
-    """Use the same window ownership decisions for planning and allocation."""
+    """Pack independent window groups over the full group's MLA prefix."""
 
     @staticmethod
     def group_layers(vllm_config: VllmConfig, configs: dict[str, KVCacheLayerConfig]) -> list[KVCacheGroup]:
         return get_glm54_kv_cache_groups(vllm_config, configs)
-
-    @staticmethod
-    def pool_bytes_per_block(vllm_config: VllmConfig, groups: list[KVCacheGroup]) -> int | None:
-        # Ask Core to materialize one block. Later windows without an alias
-        # then contribute exactly the same pages as in the final allocation.
-        return None
 
     @staticmethod
     def materialize(vllm_config: VllmConfig, groups: list[KVCacheGroup], num_blocks: int) -> KVCacheConfig:
@@ -45,14 +39,12 @@ class Glm54WindowLayerConfig(KVCacheLayerConfig):
     source_layer_name: str
 
 
-class Glm54CacheGroup(KVCacheGroup):
-    ascend_layout_policy = Glm54CacheLayoutPolicy
-
-
 @dataclass
-class Glm54WindowCacheGroup(Glm54CacheGroup):
+class Glm54CacheGroup(KVCacheGroup):
+    """The full group records which prefix each window reads, independent of placement."""
+
+    ascend_layout_policy = Glm54CacheLayoutPolicy
     source_layers: dict[str, str] = field(default_factory=dict, compare=False)
-    backing_layers: dict[str, str] = field(default_factory=dict, compare=False)
 
 
 def get_glm54_kv_cache_groups(
@@ -80,7 +72,8 @@ def get_glm54_kv_cache_groups(
     for name in indexers:
         if extract_layer_index(name) not in owners:
             raise ValueError(f"Indexer has no physical attention owner: {name}")
-    windows: dict[int, dict[str, str]] = defaultdict(dict)
+    windows: dict[int, list[str]] = defaultdict(list)
+    sources = {}
     for name in window:
         layer = layer_configs[name]
         if not isinstance(layer, Glm54WindowLayerConfig) or layer.source_layer_name not in main:
@@ -90,56 +83,42 @@ def get_glm54_kv_cache_groups(
             raise ValueError("GLM-5.4 shared cache layers require matching component layouts")
         params = layer.manager_config.params
         assert isinstance(params, SlidingWindowManager.Params)
-        windows[params.sliding_window][name] = owner
+        windows[params.sliding_window].append(name)
+        sources[name] = owner
 
     def members(names):
         return {name: replace(layer_configs[name], spec=specs[name]) for name in names}
 
-    groups: list[KVCacheGroup] = [Glm54CacheGroup.from_layers(members(main + indexers))]
+    groups = [Glm54CacheGroup.from_layers(members(main + indexers), source_layers=sources)]
     for size in sorted(windows):
-        sources = windows[size]
-        group = Glm54WindowCacheGroup.from_layers(members(sources), source_layers=sources)
-        # Layers in one group use the same block IDs. Only the first window
-        # for each owner may reuse its storage within this group.
-        claimed = set()
-        for name, owner in sources.items():
-            if owner not in claimed:
-                group.backing_layers[name] = owner
-                claimed.add(owner)
-        groups.append(group)
+        # Within a group every layer uses the same block IDs. Start a new
+        # block table before the next window would overlap an indexer.
+        names = windows[size]
+        for start in range(0, len(names), len(main)):
+            groups.append(KVCacheGroup.from_layers(members(names[start : start + len(main)])))
     return groups
 
 
 def get_glm54_kv_cache_config(
     vllm_config: VllmConfig, kv_cache_groups: list[KVCacheGroup], num_blocks: int
 ) -> KVCacheConfig:
-    # Core projects specs onto each worker but preserves the global backing map.
-    aliases = {
-        name: owner
-        for group in kv_cache_groups
-        if isinstance(group, Glm54WindowCacheGroup)
-        for name, owner in group.backing_layers.items()
-        if name in group.kv_cache_specs
-    }
-    pages = {
-        name: spec.page_size_bytes
-        for group in kv_cache_groups
-        for name, spec in group.kv_cache_specs.items()
-        if name not in aliases
-    }
-    pool_size = num_blocks * sum(pages.values())
-    tensors = {}
-    offset = 0
-    for name, page_bytes in pages.items():
-        tensors[name] = KVCacheTensor(
-            size=pool_size, layers=[name], offset=offset, block_stride=page_bytes, layer_stride=0
-        )
-        offset += num_blocks * page_bytes
-    for name, owner in aliases.items():
-        tensors[owner].layers.append(name)
-    return KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_tensors=list(tensors.values()),
-        kv_cache_groups=kv_cache_groups,
-        prefix_cache_retention_interval=vllm_config.cache_config.prefix_cache_retention_interval,
-    )
+    # Check the actual slots after worker projection, independently of read dependencies.
+    full = list(kv_cache_groups[0].kv_cache_specs.values())
+    for group in kv_cache_groups[1:]:
+        if list(group.kv_cache_specs.values()) != full[: len(group.kv_cache_specs)]:
+            raise ValueError("GLM-5.4 overlaid cache slots require matching component layouts")
+
+    place = kv_cache_planning.get_kv_cache_config_from_groups
+    layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+    if not layout.is_layer_compact or hasattr(kv_cache_planning, "_overlaid_layers_match"):
+        return place(vllm_config, kv_cache_groups, num_blocks)
+
+    # TODO: Remove this fallback once main2main supports matching prefixes with
+    # mixed page sizes (past cd32c411e0). Let Core place each group at zero,
+    # then give the window descriptors the full group's backing size.
+    plan = place(vllm_config, kv_cache_groups[:1], num_blocks)
+    tensors = list(plan.kv_cache_tensors)
+    for group in kv_cache_groups[1:]:
+        windows = place(vllm_config, [group], num_blocks)
+        tensors.extend(replace(t, size=tensors[0].size) for t in windows.kv_cache_tensors)
+    return replace(plan, kv_cache_groups=kv_cache_groups, kv_cache_tensors=tensors)

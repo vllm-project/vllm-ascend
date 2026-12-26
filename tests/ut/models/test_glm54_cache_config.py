@@ -63,16 +63,28 @@ def make_layer_configs(specs):
     return layers
 
 
-def make_config():
+def make_config(layout=KVCacheLayout.LBNHC):
     text = GlmLoopTextConfig(architectures=["GlmLoopForCausalLM"])
     return SimpleNamespace(
         model_config=SimpleNamespace(hf_config=text, hf_text_config=text, max_model_len=1024),
         attention_config=SimpleNamespace(hisparse_config=None),
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
-        cache_config=SimpleNamespace(num_gpu_blocks_override=None, prefix_cache_retention_interval=None),
+        cache_config=SimpleNamespace(
+            num_gpu_blocks_override=None,
+            prefix_cache_retention_interval=None,
+            get_resolved_kv_cache_layout=lambda: layout,
+        ),
         compilation_config=SimpleNamespace(static_forward_context={}),
     )
+
+
+def layer_offsets(plan):
+    return {
+        name: tensor.offset + idx * tensor.layer_stride
+        for tensor in plan.kv_cache_tensors
+        for idx, name in enumerate(tensor.layers)
+    }
 
 
 def make_builder(config):
@@ -88,10 +100,10 @@ def make_groups(config, specs):
     reason="vLLM 0.35.0 resolves layouts before consulting the platform builder",
 )
 @pytest.mark.parametrize(
-    "requested,expected", [(None, KVCacheLayout.LBNHC), ("LBHNC", KVCacheLayout.LBHNC), ("BLHNC", None)]
+    "requested,expected", [(None, KVCacheLayout.LBNHC), ("LBHNC", KVCacheLayout.LBHNC), ("BLHNC", KVCacheLayout.BLHNC)]
 )
 def test_init_cache_with_source_layout(monkeypatch, requested, expected):
-    config = make_config()
+    config = make_config(expected)
     assert type(make_builder(config)) is AscendKVCacheConfigBuilder
     config.kv_transfer_config = None
     config.cache_config.kv_cache_layout = None
@@ -121,10 +133,7 @@ def test_init_cache_with_source_layout(monkeypatch, requested, expected):
     assert layers[window.layer_name].spec is main
     backends = config.model_config.hf_text_config.get_ascend_mla_backends()
     layouts = [[layout.name for layout in get_supported_kv_cache_layouts(backends)]]
-    if expected is None:
-        with pytest.raises(ValueError, match="BLHNC"):
-            resolve_kv_cache_layout(config, layouts, layers.values())
-        return
+    assert all(backend.supported_kv_cache_layouts() is None for backend in backends)
     assert resolve_kv_cache_layout(config, layouts, layers.values()) is expected
 
     groups = kv_cache_planning.get_global_kv_cache_groups(config, [layers])
@@ -133,10 +142,12 @@ def test_init_cache_with_source_layout(monkeypatch, requested, expected):
     full, sliding = plan.kv_cache_groups
     assert full.dcp_sharded == sliding.dcp_sharded == main.dcp_sharded
     assert sliding.manager_cls is SlidingWindowManager
-    assert sliding.source_layers == {window.layer_name: source.layer_name}
+    assert full.source_layers == {window.layer_name: source.layer_name}
     assert plan.kv_cache_layout == expected.name
     assert plan.num_blocks == 16
-    assert plan.kv_cache_tensors[0].layers == [source.layer_name, window.layer_name]
+    assert plan.kv_cache_tensors[0].layers == [source.layer_name]
+    assert plan.kv_cache_tensors[-1].layers == [window.layer_name]
+    assert plan.kv_cache_tensors[0].offset == plan.kv_cache_tensors[-1].offset == 0
 
 
 @pytest.mark.skipif(
@@ -169,7 +180,7 @@ def test_native_pages_and_indexer_ownership_survive_grouping():
     assert _pool_bytes_per_block_from_builder(make_builder(config), config, groups) == 983040
 
 
-def test_expanded_window_slots_alias_only_their_first_cycle_owners():
+def test_window_reads_its_source_independently_of_its_slot():
     layers = {}
     for name, layer in make_layer_configs(make_specs()).items():
         index = int(name.split(".")[2])
@@ -183,10 +194,13 @@ def test_expanded_window_slots_alias_only_their_first_cycle_owners():
     groups = builder.get_kv_cache_groups(config, layers)
     assert set(groups[1].layer_names) == {"model.layers.4.attn", "model.layers.5.attn"}
     plan = builder.get_kv_cache_config_from_groups(config, groups, 8)
-    owners = {name: index for index, tensor in enumerate(plan.kv_cache_tensors) for name in tensor.layers}
-    assert owners["model.layers.4.attn"] == owners["model.layers.2.attn"]
-    assert owners["model.layers.5.attn"] == owners["model.layers.3.attn"]
-    assert len({owners[name] for name in groups[0].layer_names}) == len(groups[0].layer_names)
+    assert groups[0].source_layers == {
+        "model.layers.4.attn": "model.layers.2.attn",
+        "model.layers.5.attn": "model.layers.3.attn",
+    }
+    offsets = layer_offsets(plan)
+    assert offsets["model.layers.4.attn"] == offsets["model.layers.0.attn"]
+    assert offsets["model.layers.5.attn"] == offsets["model.layers.1.attn"]
     # An exact read dependency must not silently fall back to a matching numeric index.
     first_window = layers["model.layers.4.attn"]
     for invalid in ("model.layers.99.attn", "other.layers.2.attn", "model.layers.5.attn"):
@@ -196,7 +210,8 @@ def test_expanded_window_slots_alias_only_their_first_cycle_owners():
             )
 
 
-def test_full_checkpoint_uses_two_retention_groups_with_native_page_sizes():
+@pytest.mark.parametrize("cycles, window_counts", [(2, [28]), (3, [56]), (4, [78, 6])])
+def test_full_checkpoint_packs_windows_before_indexer_pages(cycles, window_counts):
     specs = make_specs(layers=78, index_stride=4, loop_layers=tuple(range(26, 54)))
     for name in list(specs):
         if name.endswith(".indexer"):
@@ -206,14 +221,28 @@ def test_full_checkpoint_uses_two_retention_groups_with_native_page_sizes():
             specs[f"model.layers.{index}.indexer"] = AscendSFAIndexerCacheSpec(
                 block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
             )
+    layers = make_layer_configs(specs)
+    for cycle in range(2, cycles):
+        for index in range(26, 54):
+            layers[f"model.layers.{78 + (cycle - 2) * 28 + index - 26}.attn"] = layers[f"model.layers.{index}.loop_kv"]
     config = make_config()
-    groups = make_groups(config, specs)
-    assert [len(group.layer_names) for group in groups] == [99, 28]
-    assert {spec.page_size_bytes for spec in specs.values()} == {144 * 1024, 32 * 1024}
-    assert _pool_bytes_per_block_from_builder(make_builder(config), config, groups) == (78 * 144 + 21 * 32) * 1024
-    plan = make_builder(config).get_kv_cache_config_from_groups(config, groups, 8)
-    assert len(plan.kv_cache_tensors) == 99
-    assert sum(len(tensor.layers) == 2 for tensor in plan.kv_cache_tensors) == 28
+    builder = make_builder(config)
+    groups = builder.get_kv_cache_groups(config, layers)
+    assert [len(group.layer_names) for group in groups] == [99, *window_counts]
+    assert all(type(group) is KVCacheGroup and group.manager_cls is SlidingWindowManager for group in groups[1:])
+    assert len(groups[0].source_layers) == sum(window_counts)
+    cost = (78 * 144 + 21 * 32) * 1024
+    assert _pool_bytes_per_block_from_builder(builder, config, groups) == cost
+    plan = builder.get_kv_cache_config_from_groups(config, groups, 8)
+    main, indexers, *windows = plan.kv_cache_tensors
+    assert len(main.layers) == 78 and len(indexers.layers) == 21
+    assert main.offset == 0 and main.block_stride == 144 * 1024
+    assert indexers.offset == 78 * main.layer_stride and indexers.block_stride == 32 * 1024
+    assert [len(t.layers) for t in windows] == window_counts
+    assert all(t.offset == 0 and t.block_stride == main.block_stride for t in windows)
+    for tensor in plan.kv_cache_tensors:
+        assert tensor.size == 8 * cost
+        assert tensor.layer_stride == plan.num_blocks * tensor.block_stride > 0
 
 
 def test_projected_groups_reuse_the_selected_layout_policy(monkeypatch):
@@ -221,7 +250,7 @@ def test_projected_groups_reuse_the_selected_layout_policy(monkeypatch):
     specs = make_specs()
     groups = make_groups(config, specs)
     # Keep one owner and its window. Core projects the specs onto the worker
-    # while the group's backing map still describes the global model.
+    # while the full group keeps the global read dependencies.
     owner = "model.layers.2.attn"
     window = "model.layers.2.loop_kv"
     groups = [
@@ -236,9 +265,8 @@ def test_projected_groups_reuse_the_selected_layout_policy(monkeypatch):
     cost = _pool_bytes_per_block_from_builder(make_builder(config), config, groups)
     plan = make_builder(config).get_kv_cache_config_from_groups(config, groups, 8)
     assert cost == specs[owner].page_size_bytes
-    (tensor,) = plan.kv_cache_tensors
-    assert tensor.layers == [owner, window]
-    assert tensor.size == 8 * cost
+    assert layer_offsets(plan) == {owner: 0, window: 0}
+    assert {tensor.size for tensor in plan.kv_cache_tensors} == {8 * cost}
 
 
 def test_later_cycles_in_one_group_do_not_share_an_allocation():
@@ -251,16 +279,14 @@ def test_later_cycles_in_one_group_do_not_share_an_allocation():
     config = make_config()
     builder = make_builder(config)
     groups = builder.get_kv_cache_groups(config, layers)
-    assert groups[1].source_layers == dict.fromkeys(windows, source)
-    assert groups[1].backing_layers == {windows[0]: source}
-    cost = sum(layer.spec.page_size_bytes for layer in layers.values()) - window.spec.page_size_bytes
+    assert groups[0].source_layers == dict.fromkeys(windows, source)
+    cost = sum(layer.spec.page_size_bytes for name, layer in layers.items() if name not in windows)
     assert _pool_bytes_per_block_from_builder(builder, config, groups) == cost
     plan = builder.get_kv_cache_config_from_groups(config, groups, 8)
     assert {tensor.size for tensor in plan.kv_cache_tensors} == {8 * cost}
 
-    owners = {name: index for index, tensor in enumerate(plan.kv_cache_tensors) for name in tensor.layers}
-    assert owners[windows[0]] == owners[source]
-    assert owners[windows[1]] != owners[source]
+    offsets = layer_offsets(plan)
+    assert offsets[windows[0]] != offsets[windows[1]]
 
 
 @pytest.mark.parametrize(
@@ -278,15 +304,15 @@ def test_every_group_has_distinct_slots_and_uses_core_block_count(layers, index_
     plan = make_builder(config).get_kv_cache_config_from_groups(config, groups, 7)
     assert plan.num_blocks == 7
     assert {tensor.size for tensor in plan.kv_cache_tensors} == {7 * cost}
-    owners = {name: slot for slot, tensor in enumerate(plan.kv_cache_tensors) for name in tensor.layers}
-    assert owners.keys() == specs.keys()
+    offsets = layer_offsets(plan)
+    assert offsets.keys() == specs.keys()
     for group in groups:
-        assert len({owners[name] for name in group.layer_names}) == len(group.layer_names)
-    offset = 0
-    for tensor in plan.kv_cache_tensors:
-        assert tensor.offset == offset
-        offset += plan.num_blocks * tensor.block_stride
-    assert offset == 7 * cost
+        assert len({offsets[name] for name in group.layer_names}) == len(group.layer_names)
+    assert all(t.layer_stride == plan.num_blocks * t.block_stride > 0 for t in plan.kv_cache_tensors)
+    main, indexers, windows = plan.kv_cache_tensors
+    assert main.offset == windows.offset == 0
+    assert indexers.offset == len(main.layers) * main.layer_stride
+    assert indexers.offset + len(indexers.layers) * indexers.layer_stride == 7 * cost
 
 
 def test_grouping_depends_on_retention_and_not_registration_order():
@@ -302,7 +328,7 @@ def test_grouping_depends_on_retention_and_not_registration_order():
 
 
 def allocate_worker_cache(monkeypatch, specs, num_blocks, layout=KVCacheLayout.LBNHC):
-    config = make_config()
+    config = make_config(layout)
     config.kv_transfer_config = None
     builder = make_builder(config)
     groups = builder.get_kv_cache_groups(config, make_layer_configs(specs))
@@ -329,15 +355,18 @@ def test_shared_backings_preserve_live_first_pass_pages(monkeypatch, layout):
     monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", allocate)
     caches = allocate_worker_cache(monkeypatch, make_specs(), 8, layout)
     assert sizes == [983040 * 8]
-    first, _ = caches["model.layers.2.attn"]
-    second, _ = caches["model.layers.2.loop_kv"]
-    assert first.data_ptr() == second.data_ptr()
-    first[2].fill_(3)
-    saved = first[2].clone()
-    second[4].fill_(7)
-    torch.testing.assert_close(first[2], saved)
-    assert second[4, 0, 0, 0] == 7
-    assert first.is_contiguous() and second.is_contiguous()
+    main = caches["model.layers.0.attn"]
+    window = caches["model.layers.2.loop_kv"]
+    for first, second in zip(main, window, strict=True):
+        assert first.data_ptr() == second.data_ptr()
+        assert first.is_contiguous() and second.is_contiguous()
+    # Each group owns different block IDs in both the latent and RoPE planes.
+    for index, (first, second) in enumerate(zip(main, window, strict=True)):
+        first[2].fill_(3 + index)
+        second[4].fill_(7 + index)
+    for index, (first, second) in enumerate(zip(main, window, strict=True)):
+        assert torch.all(first[2] == 3 + index)
+        assert torch.all(second[4] == 7 + index)
 
 
 def test_window_admission_keeps_the_entire_prefill_chunk():
@@ -388,13 +417,13 @@ def test_worker_reshapes_window_pages_as_split_mla(monkeypatch):
         assert rope.shape == (8, 128, 1, 64)
         assert latent.is_contiguous() and rope.is_contiguous()
         assert rope.data_ptr() == latent.data_ptr() + latent.nbytes
-        main = caches[f"model.layers.{index}.attn"]
+        main = caches[f"model.layers.{index - 2}.attn"]
         assert main[0].data_ptr() == latent.data_ptr() and main[1].data_ptr() == rope.data_ptr()
 
 
-def test_shared_window_rejects_a_different_component_layout(monkeypatch):
+@pytest.mark.parametrize("name", ["model.layers.2.loop_kv", "model.layers.0.attn"])
+def test_shared_window_rejects_a_different_component_layout(monkeypatch, name):
     specs = make_specs()
-    name = "model.layers.2.loop_kv"
     specs[name] = replace(specs[name], kv_lora_rank=448, qk_rope_head_dim=128)
     with pytest.raises(ValueError, match="matching component layouts"):
         allocate_worker_cache(monkeypatch, specs, 4)
@@ -417,7 +446,7 @@ def test_c8_cache_preserves_native_page_sizes_and_window_aliases(monkeypatch, ca
             specs[name] = replace(spec, head_size=656, dtype=dtype, cache_sparse_sfa_c8=True)
     assert {spec.page_size_bytes for spec in specs.values()} == {128 * 656, 128 * 132 * indexer_replicas}
     caches = allocate_worker_cache(monkeypatch, specs, 4)
-    main, window = "model.layers.2.attn", "model.layers.2.loop_kv"
+    main, window = "model.layers.0.attn", "model.layers.2.loop_kv"
     indexer_name = "model.layers.2.indexer"
     key, scale = caches[indexer_name]
     assert key.shape == (4 * indexer_replicas, 128, 1, 128) and key.dtype == dtype
