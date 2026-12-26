@@ -274,6 +274,7 @@ nav:
             - tutorials/models/HY4-Flash.md
             - tutorials/models/HY4.1-Flash.md
         - Other Models:
+            - tutorials/models/Mistral-Large-4.md
             - tutorials/models/SigLIP2.md
             - tutorials/models/Step-5-Preview.md
             - tutorials/models/Gemma4.md
