@@ -161,7 +161,7 @@ class Qwen4ExpPreparedInputAdapter:
         self._max_num_tokens = max_num_tokens
         self._layers: tuple[Any, ...] = ()
         self._rope_buffers: dict[tuple[int, tuple[int, ...], torch.dtype, torch.device], torch.Tensor] = {}
-        self._graph_query_offsets: dict[tuple[torch.device, int, int], torch.Tensor] = {}
+        self._graph_query_offsets: dict[tuple[torch.device, int, int, int], torch.Tensor] = {}
         self._metadata_buffers: dict[tuple[object, ...], torch.Tensor] = {}
         self.register_layers(layers)
 
@@ -401,7 +401,13 @@ class Qwen4ExpPreparedInputAdapter:
 
         import cann_ops_transformer  # noqa: F401
 
+        av_bound = getattr(metadata, "qsa_av_query_bound", None)
+        if av_bound is not None and query_start_loc.numel() != requests + 1:
+            raise ValueError("Adaptive QLI requires one device boundary per request and a final offset")
         cu_q_clamped = query_start_loc.clamp_max(live_rows)
+        if av_bound is not None:
+            # Padded slots can still point at previously occupied sequence entries.
+            lengths = torch.where(cu_q_clamped.diff() > 0, lengths, 0)
         compressed_lengths = lengths.floor_divide(GBSA_COMPRESS_RATIO)
         residual_lengths = lengths.remainder(GBSA_COMPRESS_RATIO)
         generated = torch.ops.cann_ops_transformer.quant_lightning_indexer_metadata(
@@ -549,6 +555,7 @@ class Qwen4ExpPreparedInputAdapter:
         is_int8 = kv_format is QSAKVCacheFormat.INT8_C8
         is_quantized = kv_format is not QSAKVCacheFormat.BF16
         graph_offsets = getattr(main, "qsa_graph_query_offsets", None)
+        av_bound = getattr(main, "qsa_av_query_bound", 0)
         graph_cu_q: torch.Tensor | None = None
         fixed_width = 0
         if graph_offsets is not None:
@@ -562,8 +569,9 @@ class Qwen4ExpPreparedInputAdapter:
             # A uniform decode graph pads every request slot to its capture width.
             # Keep its boundaries immutable and separate from explicit offsets.
             width = int(main.max_query_len)
-            fixed_width = width if width > 0 and rows == requests * width else 0
-            key = (graph_offsets.device, requests, fixed_width)
+            # Even a uniform AV capture must refresh boundaries on every replay.
+            fixed_width = width if not av_bound and width > 0 and rows == requests * width else 0
+            key = (graph_offsets.device, requests, fixed_width, rows if av_bound else 0)
             graph_cu_q = self._graph_query_offsets.get(key)
             if graph_cu_q is None:
                 if fixed_width:
@@ -572,6 +580,8 @@ class Qwen4ExpPreparedInputAdapter:
                     graph_cu_q = torch.empty(requests + 1, dtype=torch.int64, device=graph_offsets.device)
                 self._graph_query_offsets[key] = graph_cu_q
             main.qsa_request_cu_q = graph_cu_q
+        elif av_bound:
+            raise ValueError("Adaptive QSA requires graph query offsets for every request slot")
         elif full_graph or graph_offsets is not None:
             main.qsa_request_cu_q = None
         cu_q: torch.Tensor | None = getattr(main, "qsa_request_cu_q", None)
@@ -582,7 +592,7 @@ class Qwen4ExpPreparedInputAdapter:
             if graph_cu_q is not None and graph_offsets is not None and not fixed_width:
                 graph_cu_q.copy_(graph_offsets)
             return
-        max_query_len = max(int(main.max_query_len), 1) if request_layout else 1
+        max_query_len = max(int(av_bound or main.max_query_len), 1) if request_layout else 1
         # Match dispatch even when target and draft bind different cache layouts.
         num_kv_heads, layout_kv = resolve_qsa_kv_layout(layer.kv_cache[0])
         signature = (

@@ -32,6 +32,11 @@ from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import AscendDFlash2Sp
 from vllm_ascend.worker.v2.spec_decode.dspark.speculator import AscendDSparkSpeculator
 from vllm_ascend.worker.v2.spec_decode.mtp.speculator import AscendMTPSpeculator
 
+if not vllm_version_is("0.35.0"):
+    from vllm.v1.worker.gpu.model_runner import BatchReqState
+
+    from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
+
 
 @pytest.mark.parametrize(
     "builder_cls",
@@ -477,7 +482,18 @@ def test_adaptive_verification_estimator_lifecycle(monkeypatch, speculator_cls, 
         assert feedback_args[2] is mapping
         assert feedback_args[3] is sampled
         assert feedback_args[4] is rejected
-        assert speculator.acceptance_estimator._steps_since_refit == 1
+        estimator = speculator.acceptance_estimator
+        assert estimator._steps_since_refit == 1
+        if not vllm_version_is("0.35.0"):
+            refit = Mock()
+            refit.__getitem__ = Mock(return_value=Mock())
+            monkeypatch.setattr(estimator_module, "_refit_kernel", refit)
+            estimator.REFIT_INTERVAL = 2
+            speculator.observe_verification(mapping, sampled, rejected)
+            assert estimator._steps_since_refit == 0 and estimator._refits == 1
+            args = refit.__getitem__.return_value.call_args.args
+            assert args[0] is estimator.slope and args[1] is estimator.intercepts
+            assert args[2] is estimator.info and args[4] is estimator.grad and args[6] is estimator.counts
 
 
 def test_adaptive_verification_budget(cpu_manager_resources, monkeypatch):
@@ -513,3 +529,139 @@ def test_adaptive_verification_budget(cpu_manager_resources, monkeypatch):
         descriptor = SimpleNamespace(cg_mode=CUDAGraphMode.FULL, num_tokens=5, max_query_len=4)
         assert manager.refill_draft_budget(descriptor, SimpleNamespace(), 2, decode_graph_eligible=True) == 5
         assert manager._batch_budget[2] == 3
+
+
+@pytest.mark.parametrize("support,bound", [(AttentionCGSupport.NEVER, 8), (AttentionCGSupport.UNIFORM_BATCH, 4)])
+def test_av_rejects_insufficient_target_graph_even_with_capable_draft(support, bound):
+    target = _attn_group(AscendDSABackend, Mock())
+    draft = _attn_group(AscendSFABackend, Mock())
+    target.metadata_builders[0].get_cudagraph_support.return_value = support
+    target.metadata_builders[0].get_varlen_cudagraph_max_query_len.return_value = bound
+    draft.metadata_builders[0].get_cudagraph_support.return_value = AttentionCGSupport.ALWAYS
+    kwargs = _adaptive_manager_kwargs([draft, target], steps=7)
+    with pytest.raises(ValueError, match="AscendDSABackend allows"):
+        adaptive.maybe_create_adaptive_verification_manager(**kwargs, target_layer_names=set(target.layer_names))
+    draft.metadata_builders[0].get_cudagraph_support.assert_not_called()
+
+
+def test_av_rejects_unbounded_additional_group():
+    target = _attn_group(AscendDSABackend, Mock())
+    target.metadata_builders[0].get_cudagraph_support.return_value = AttentionCGSupport.ALWAYS
+    with pytest.raises(ValueError, match="AuxiliaryAttention allows none"):
+        adaptive.maybe_create_adaptive_verification_manager(
+            **_adaptive_manager_kwargs([target], steps=7),
+            additional_attn_cg_support=(AttentionCGSupport.UNIFORM_BATCH, "AuxiliaryAttention"),
+        )
+
+
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="MRV2 main uses array-based budgets")
+@pytest.mark.parametrize("budget", [0, 1, 8, 14])
+def test_qwen4_av_mixed_budget_preserves_request_and_logit_boundaries(cpu_manager_resources, monkeypatch, budget):
+    # A chunk of exactly K+1 tokens sorts ahead of a one-row decode upstream.
+    scheduled = np.array([8, 8, 8, 1, 1], dtype=np.int32)
+    drafts = np.array([7, 7, 0, 0, 0], dtype=np.int32)
+    batch = BatchReqState(
+        req_ids=["a", "b", "chunk", "decode", "tail"],
+        num_scheduled_tokens=scheduled,
+        num_tokens=12 + budget,
+        num_draft_tokens_np=drafts,
+        idx_mapping_np=np.array([3, 1, 4, 0, 2]),
+        prefill_len_np=np.array([8, 9, 40, 11, 12]),
+        num_computed_prefill_tokens_np=np.array([8, 9, 16, 11, 11]),
+        is_prefilling_np=np.array([False, False, True, False, True]),
+        prefill_runs_as_decode_np=np.array([False, False, False, False, True]),
+        max_seq_len_np=None,
+        has_prefill=True,
+        decode_graph_eligible=False,
+    )
+    states = SimpleNamespace(
+        num_speculative_steps=7, max_num_reqs=5, max_num_batched_tokens=32, device=torch.device("cpu")
+    )
+    manager = adaptive.AdaptiveVerificationManager(states, torch.empty(7, dtype=torch.int32), 1, 32)
+    manager._batch_budget = (drafts, scheduled - drafts, budget)
+    ordered, uniform = AscendQwen4ExpModelState.prepare_adaptive_batch(batch, 8, manager)
+    assert uniform is None and not ordered.decode_graph_eligible
+    assert ordered.req_ids == ["a", "b", "decode", "tail", "chunk"]
+    assert ordered.idx_mapping_np.tolist() == [3, 1, 0, 2, 4]
+    assert ordered.prefill_len_np.tolist() == [8, 9, 11, 12, 40]
+    assert ordered.num_computed_prefill_tokens_np.tolist() == [8, 9, 11, 11, 16]
+    assert ordered.prefill_runs_as_decode_np.tolist() == [False, False, False, True, False]
+    logits = np.array([0, 8, 16, 17, 18, 19], dtype=np.int32)
+    host, _ = manager.compact_batch(ordered.num_draft_tokens_np, ordered.num_scheduled_tokens, logits)
+    assert host.sum() == ordered.num_tokens and host[-1] == 8
+    assert ordered.num_scheduled_tokens.tolist() == [8, 8, 1, 1, 8]
+
+    def assign(probs, mapping, capacities, count, scratch):
+        # Substitute only the device kernel. Slot 3 wins the first seven positions.
+        survival = probs[mapping.long()].cumprod(1)
+        valid = torch.arange(7) < capacities[:, None]
+        winners = survival.masked_fill(~valid, -1).flatten().topk(count).indices // 7
+        capacities.copy_(torch.bincount(winners, minlength=5))
+
+    manager._confidence_probs.fill_(0.1)
+    manager._confidence_probs[3].fill_(0.99)
+    group = Mock()
+    monkeypatch.setattr(adaptive, "get_tp_group", lambda: group)
+    monkeypatch.setattr(adaptive, "async_tensor_h2d", lambda values, out: out.copy_(torch.as_tensor(values)))
+    monkeypatch.setattr(adaptive, "assign_draft_token_budget", assign)
+    cu_logits, starts, admitted, _ = manager.reallocate_drafts(torch.from_numpy(ordered.idx_mapping_np))
+    assert admitted == budget
+    assert group.broadcast.call_count == int(0 < budget < 14)
+    assert starts.tolist() == [0, 1 + min(7, budget), 2 + budget, 3 + budget, 4 + budget, 12 + budget, 12 + budget]
+    assert cu_logits.tolist() == [0, 1 + min(7, budget), 2 + budget, 3 + budget, 4 + budget, 5 + budget]
+    assert manager._batch_budget is None
+    with pytest.raises(ValueError, match="prefill boundary"):
+        AscendQwen4ExpModelState.prepare_adaptive_batch(
+            batch._replace(is_prefilling_np=np.ones(5, dtype=bool)), 8, manager
+        )
+
+
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="main cost curve API")
+def test_qwen4_av_calibration_uses_graph_draft_times_and_eager_verify_tail(cpu_manager_resources, monkeypatch):
+    states = SimpleNamespace(
+        num_speculative_steps=7, max_num_reqs=4, max_num_batched_tokens=32, device=torch.device("cpu")
+    )
+    manager = adaptive.AdaptiveVerificationManager(states, torch.empty(6, dtype=torch.int32), 1, 32)
+    group = SimpleNamespace(broadcast_object=lambda value, src: value)
+    monkeypatch.setattr(adaptive, "get_tp_group", lambda: group)
+    sizes = [4, 8, 16]
+    batches = list(manager.batches_to_profile(sizes))
+    assert {b["num_tokens"] for b in batches} == {4, 8, 16, 24, 32}
+    samples = [
+        SimpleNamespace(
+            num_reqs=min(n // 4, 4),
+            num_target_tokens=n,
+            num_kv_tokens=kv,
+            full_cudagraph=n <= 16,
+            drafter_ms=n / 4 if n <= 16 else 100,
+            forward_ms=n / 2 + kv / 128,
+        )
+        for n in (4, 8, 16, 24, 32)
+        for kv in (128, 512)
+    ]
+    manager.set_initial_cost_curves(samples)
+    runner = SimpleNamespace(
+        adaptive_verification=manager,
+        use_fia=False,
+        max_num_reqs=4,
+        speculator=SimpleNamespace(acceptance_estimator=SimpleNamespace(num_speculative_steps=7)),
+        cudagraph_manager=SimpleNamespace(captured_token_counts=lambda: sizes),
+    )
+    AscendQwen4ExpModelState.validate_adaptive_calibration(runner)
+    runner.adaptive_verification = None
+    with pytest.raises(RuntimeError, match="manager was not initialized"):
+        AscendQwen4ExpModelState.validate_adaptive_calibration(runner)
+    runner.adaptive_verification = manager
+    runner.use_fia = True
+    with pytest.raises(RuntimeError, match="device query offsets"):
+        AscendQwen4ExpModelState.validate_adaptive_calibration(runner)
+    runner.use_fia = False
+    draft, verify = manager.cost_tables
+    assert manager.kv_cost_ms_per_token == 1 / 128
+    assert draft[4] == 4 and verify[5] == verify[8] == 4 and verify[28] == 14
+    verify[8] = np.nan
+    with pytest.raises(RuntimeError, match="invalid draft or target timings"):
+        AscendQwen4ExpModelState.validate_adaptive_calibration(runner)
+    runner.speculator.acceptance_estimator = None
+    with pytest.raises(RuntimeError, match="online estimator"):
+        AscendQwen4ExpModelState.validate_adaptive_calibration(runner)

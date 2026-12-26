@@ -1261,3 +1261,91 @@ def test_indexer_preprojected_rows_match_live_selection_capacity(live, padded, p
     torch.testing.assert_close(stored_positions, positions if pcp_active else positions[:, :live])
     assert selected_query.data_ptr() == query.data_ptr()
     assert stored_key.data_ptr() == key.data_ptr()
+
+
+@pytest.mark.parametrize("k", [3, 7])
+def test_adaptive_indexer_replays_device_boundaries(cpu_token_to_req, k):
+    config = SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=None),
+        scheduler_config=SimpleNamespace(max_num_seqs=6, max_num_batched_tokens=32),
+        speculative_config=SimpleNamespace(
+            method="dflash",
+            enable_adaptive_verification=True,
+            num_speculative_tokens=k,
+            parallel_drafting=False,
+            max_num_new_slots_for_drafting=0,
+        ),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+    )
+    device = torch.device("cpu")
+    spec = MLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16, tokens_per_state=4)
+    # Use the real registered cache owners so the unified layout and the
+    # adaptive builder are exercised together, including the large-page path.
+    config.compilation_config = SimpleNamespace(static_forward_context={})
+    config.cache_config = SimpleNamespace(block_size=2048)
+    cache_args = dict(vllm_config=config, cache_config=config.cache_config, head_size=128, dtype=torch.bfloat16)
+    raw_cache = qsa.AscendQSARawKeyCache(**cache_args, prefix="raw", cache_rope_positions=True)
+    compressed = qsa.AscendQSACompressedKeyCache(**cache_args, prefix="compressed", compress_ratio=4)
+    raw_backend = raw_cache.get_attn_backend()
+    compressed_backend = compressed.get_attn_backend()
+    assert issubclass(raw_backend, qsa.AscendQSAIndexerBackend)
+    assert issubclass(compressed_backend, qsa.AscendQSACompressedKeyBackend)
+    assert raw_backend.get_builder_cls() is compressed_backend.get_builder_cls()
+    assert raw_backend.get_builder_cls() is qsa.AscendAVQSAIndexerMetadataBuilder
+    key = torch.empty(1, 16, 1, raw_cache.head_size, dtype=torch.bfloat16)
+    raw_cache.bind_kv_cache((key,))
+    assert raw_cache.kv_cache is key
+    builder = raw_backend.get_builder_cls()(spec, ["indexer"], config, device)
+    assert qsa.AscendAVQSACompressedKeyBackend.get_builder_cls() is type(builder)
+    for cls in (type(builder), qsa.AscendQSAMetadataBuilder):
+        assert cls.get_varlen_cudagraph_max_query_len(config, spec) == k + 1
+    common = create_common_attn_metadata(BatchSpec([32] * 6, [2] * 6), 16, device)
+    common.is_prefilling = torch.zeros(6, dtype=torch.bool)
+    common.block_table_tensor = torch.arange(1, 13, dtype=torch.int32).reshape(6, 2)
+    common.slot_mapping = torch.arange(16)
+    common.num_actual_tokens = 16
+    common.query_start_loc_cpu = torch.tensor([0, 3, 6, 9, 12], dtype=torch.int32)
+    common.query_start_loc = torch.tensor([0, 3, 6, 9, 12, 12, 12], dtype=torch.int32)
+    raw_spec = SimpleNamespace(block_size=16, num_states=16)
+    raw_builder = type(builder)(raw_spec, ["raw"], config, device)
+    captured = builder.build_for_cudagraph_capture(common)
+    layout = [8, 1, 2, 1] if k == 7 else [4, 3, 4, 1]
+    for lengths in (layout, layout[::-1], layout):
+        common.query_start_loc.copy_(torch.tensor([0, *lengths, 0, 0]).cumsum(0))
+        meta = builder.build(0, common)
+        assert not meta.is_uniform_decode and meta.decode_query_len == k + 1
+        assert (meta.num_decodes, meta.num_decode_tokens, meta.num_prefills) == (4, 12, 0)
+        assert meta.logical_positions.data_ptr() == captured.logical_positions.data_ptr()
+        expected = [(i, pos) for i, length in enumerate(lengths) for pos in range(32 - length, 32)]
+        raw = raw_builder.build(0, common)
+        assert raw.slot_mapping.tolist() == [(2 * i + 1) * 16 + pos % 16 for i, pos in expected] + [-1] * 4
+        assert meta.token_to_req[:12].tolist() == [i for i, _ in expected]
+        assert meta.logical_positions.tolist() == [pos for _, pos in expected] + [-1] * 4
+        assert meta.visible_blocks.tolist() == [(pos + 1) // 4 for _, pos in expected] + [0] * 4
+        assert (
+            meta.slot_mapping.tolist()
+            == [(2 * i + 2) * 4 + (pos // 4) % 4 if pos % 4 == 3 else -1 for i, pos in expected] + [-1] * 4
+        )
+
+    for width in (1, k + 1):
+        rows = 4 * width
+        common.num_actual_tokens = rows
+        common.slot_mapping = torch.arange(rows)
+        common.query_start_loc_cpu = torch.arange(5, dtype=torch.int32) * width
+        common.query_start_loc.copy_(torch.tensor([0, width, 2 * width, 3 * width, rows, rows, rows]))
+        meta = builder.build(0, common)
+        assert meta.num_decode_tokens == rows
+        assert meta.logical_positions.tolist() == list(range(32 - width, 32)) * 4
+
+    common.num_actual_tokens = 12
+    common.slot_mapping = torch.arange(12)
+    common.query_start_loc_cpu = torch.tensor([0, 3, 6, 9, 12], dtype=torch.int32)
+    common.is_prefilling[3] = True
+    common.query_start_loc.copy_(torch.tensor([0, 4, 7, 9, 12, 12, 12]))
+    mixed = builder.build(0, common)
+    assert (mixed.num_decodes, mixed.num_prefills, mixed.num_decode_tokens, mixed.num_prefill_tokens) == (3, 1, 9, 3)
+    common.is_prefilling[1] = True
+    with pytest.raises(ValueError, match="contiguous decode prefix"):
+        builder.build(0, common)
+    config.parallel_config.decode_context_parallel_size = 2
+    assert builder.get_varlen_cudagraph_max_query_len(config, spec) is None

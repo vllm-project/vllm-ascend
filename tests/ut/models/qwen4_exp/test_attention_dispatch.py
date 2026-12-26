@@ -178,6 +178,24 @@ def test_metadata_builder_keeps_decode_capture_on_gbsa(builder, monkeypatch):
     assert not hasattr(captured, "qsa_request_cu_q")
 
 
+def test_adaptive_graph_uses_device_offsets_for_capture_and_padded_replay(builder):
+    builder.vllm_config.speculative_config = SimpleNamespace(
+        method="dflash", enable_adaptive_verification=True, num_speculative_tokens=7
+    )
+    common = _common([3, 3, 3, 3])
+    captured = builder.build_for_cudagraph_capture(common)
+    assert captured.qsa_av_query_bound == 8
+    assert captured.qsa_graph_query_offsets is common.query_start_loc
+
+    common.num_actual_tokens = 16
+    common.query_start_loc = torch.tensor([0, 8, 9, 11, 12], dtype=torch.int32)
+    with qsa.qsa_metadata_build_scope(full_graph=True):
+        replay = builder.build(0, common)
+    assert replay.qsa_av_query_bound == 8
+    assert replay.qsa_graph_query_offsets is common.query_start_loc
+    assert replay.qsa_request_plan is None
+
+
 def test_metadata_builder_uses_phase_flags_for_prefill(builder):
     common = _common([4096], prefill=True, pad_size=4096)
     meta = builder.build(0, common)

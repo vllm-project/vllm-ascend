@@ -3104,3 +3104,43 @@ def test_spec_padding_keeps_existing_token_limit() -> None:
     builder.decode_cudagraph_max_bs = 4
     assert builder._can_pad_spec_decode(4, 4)
     assert not builder._can_pad_spec_decode(4, 16)
+
+
+@pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
+@pytest.mark.parametrize("width", [4, 8])
+def test_adaptive_graph_reuses_host_layout_but_refreshes_rollback_slots(builder_cls, width):
+    device = torch.device("cpu")
+    builder = _make_builder(
+        device=device,
+        num_heads=32,
+        num_speculative_tokens=width - 1,
+        num_speculative_blocks=width - 1,
+        enable_adaptive_verification=True,
+        mamba_cache_mode="none",
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        builder_cls=builder_cls,
+    )
+    common = create_common_attn_metadata(BatchSpec([64, 64], [width // 2 + 1, width // 2]), 16, device)
+    common.is_prefilling = torch.zeros(2, dtype=torch.bool)
+    common.block_table_tensor = torch.arange(1, 33, dtype=torch.int32).view(2, 16)
+    scheduled = torch.full((2,), width - 1, dtype=torch.int32)
+    pointers = None
+    for first, counts in ((width, [1, 1]), (1, [width, 1]), (width, [1, width - 1])):
+        common.query_start_loc = torch.tensor([0, first, width + 1], dtype=torch.int32)
+        previous = torch.tensor(counts, dtype=torch.int32)
+        meta = builder.build(0, common, previous, scheduled, num_actual_reqs=2)
+        spec = meta.spec_decode_metadata
+        assert spec.use_upstream_conv and spec.use_upstream_recurrent
+        conv = spec.spec_causal_conv1d
+        current = (
+            conv.query_start_loc.data_ptr(),
+            conv.num_accepted_tokens.data_ptr(),
+            meta.spec_state_indices_tensor.data_ptr(),
+        )
+        if pointers is None:
+            pointers = current
+        assert current == pointers
+        assert conv.query_start_loc.tolist() == [0, first, width + 1]
+        assert conv.num_accepted_tokens.tolist() == counts
+        slots = meta.spec_state_indices_tensor[torch.arange(2), previous.long() - 1]
+        assert slots.tolist() == [counts[0], 16 + counts[1]]

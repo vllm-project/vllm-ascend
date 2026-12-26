@@ -10,7 +10,7 @@ from typing import Any, TypedDict
 import pytest
 import torch
 
-from vllm_ascend.models.qwen4_exp import input_adapter, model_state
+from vllm_ascend.models.qwen4_exp import input_adapter, lightning_indexer, model_state
 
 
 class _MetadataCalls(TypedDict):
@@ -663,3 +663,90 @@ def test_shared_lightning_schedule_cache_hit_skips_derived_tensor_ops(monkeypatc
     with NoDerivedLengths():
         adapter._prepare_lightning(layer, metadata, full_graph=False, prepared_this_step=prepared)
     assert calls["li"] == 1
+
+
+@pytest.mark.parametrize("padding", [0, 2])
+def test_adaptive_gbsa_refreshes_equal_shape_graph_offsets(monkeypatch, padding):
+    layer = AscendQwen4ExpQSAAttention()
+    adapter = input_adapter.Qwen4ExpPreparedInputAdapter([layer], max_num_tokens=32)
+    requests = 4 + padding
+    rows = 3 * requests
+    offsets = torch.empty(requests + 1, dtype=torch.int32)
+    main = SimpleNamespace(
+        num_actual_tokens=rows,
+        max_query_len=3,
+        block_table=torch.zeros((requests, 8), dtype=torch.int32),
+        qsa_graph_query_offsets=offsets,
+        qsa_av_query_bound=8,
+    )
+    raw = SimpleNamespace(
+        token_to_req=torch.full((rows,), -1, dtype=torch.int32),
+        logical_positions=torch.full((rows,), -1, dtype=torch.int32),
+        seq_lens=torch.tensor([32] * 4 + [0] * padding, dtype=torch.int32),
+    )
+
+    def metadata(*args, **kwargs):
+        assert kwargs["max_seqlen_q"] == 8
+        return kwargs["cu_seqlens_q"].clone()
+
+    monkeypatch.setattr(input_adapter, "generic_block_sparse_attention_metadata", metadata)
+    pointers = None
+    for lengths in ([3, 3, 3, 3], [8, 1, 2, 1], [1, 2, 1, 8], [8, 1, 2, 1]):
+        offsets.copy_(torch.tensor([0, *lengths, *([0] * padding)]).cumsum(0))
+        raw.token_to_req[:12] = torch.repeat_interleave(torch.arange(4), torch.tensor(lengths))
+        raw.logical_positions[:12] = torch.cat([torch.arange(32 - length, 32) for length in lengths])
+        adapter._prepare_gbsa(
+            layer, main, raw, full_graph=True, kv_format=input_adapter.QSAKVCacheFormat.INT8_C8, prepared_this_step={}
+        )
+        current = (
+            main.qsa_request_cu_q.data_ptr(),
+            main.qsa_c8_gbsa_metadata.data_ptr(),
+            main.qsa_c8_used_q.data_ptr(),
+        )
+        if pointers is None:
+            pointers = current
+        assert current == pointers
+        torch.testing.assert_close(main.qsa_c8_gbsa_metadata, offsets.long())
+        torch.testing.assert_close(main.qsa_c8_used_q, offsets.diff())
+        torch.testing.assert_close(main.qsa_c8_has_visible.flatten(), torch.arange(rows) < 12)
+
+    main.qsa_graph_query_offsets = offsets[:-1]
+    with pytest.raises(ValueError, match="every request slot"):
+        adapter._prepare_gbsa(
+            layer, main, raw, full_graph=True, kv_format=input_adapter.QSAKVCacheFormat.INT8_C8, prepared_this_step={}
+        )
+
+
+def test_adaptive_qli_replay_refreshes_lengths_and_offsets(monkeypatch):
+    adapter_cls, _ = _load_adapter(monkeypatch)
+    layer = AscendQwen4ExpQSAAttention()
+    adapter = adapter_cls([layer])
+    meta = SimpleNamespace(
+        seq_lens=torch.tensor([31, 32, 33, 34, 99], dtype=torch.int32),
+        query_start_loc=torch.zeros(6, dtype=torch.int32),
+        num_actual_tokens=16,
+        block_table=torch.ones((5, 2), dtype=torch.int32),
+        qsa_av_query_bound=8,
+        max_query_len=3,
+    )
+
+    def schedule(*args, **kwargs):
+        assert kwargs["max_seqlen_q"] == 8
+        return kwargs["cu_seqlens_q"].clone()
+
+    monkeypatch.setattr(torch.ops.cann_ops_transformer, "quant_lightning_indexer_metadata", schedule, raising=False)
+    monkeypatch.setattr(
+        lightning_indexer, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda cap: True)
+    )
+    pointers = None
+    for offsets in ([0, 8, 9, 11, 12, 12], [0, 1, 3, 4, 12, 12], [0, 8, 9, 11, 12, 12]):
+        meta.query_start_loc.copy_(torch.tensor(offsets))
+        adapter._prepare_int8_lightning(layer, meta, full_graph=True, prepared_this_step={})
+        cu_q, compressed, residual = meta.qsa_c8_qli_inputs
+        current = tuple(t.data_ptr() for t in (cu_q, compressed, residual, meta.qsa_c8_lightning_v2_metadata))
+        if pointers is None:
+            pointers = current
+        assert pointers == current
+        assert cu_q.tolist() == meta.qsa_c8_lightning_v2_metadata.tolist() == offsets
+        assert (compressed * 4 + residual).tolist() == [*meta.seq_lens[:4].tolist(), 0]
+        meta.seq_lens.add_(1)

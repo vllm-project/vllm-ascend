@@ -16,11 +16,10 @@
 
 from collections.abc import Callable, Iterable
 from itertools import islice
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Self
 
 import torch
-from typing_extensions import Self
-from vllm.config import VllmConfig
+from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed import get_pcp_group, get_pp_group, get_tp_group
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
@@ -54,7 +53,7 @@ from vllm_ascend.utils import vllm_version_is
 
 from . import ple_embedding  # noqa: F401 - register the OOT host embedding before model construction
 from .hc_fused import AscendTextGatedResidual, prepare_model_textgr_weights
-from .ple import AscendPCPPLELayer, AscendPLELayer, patch_upstream_ple_short_conv
+from .ple import AscendAdaptivePLELayer, AscendPCPPLELayer, AscendPLELayer, patch_upstream_ple_short_conv
 from .ple_embedding import ExternalPLEWeightsMixin, shared_ple_config
 from .topk_buffer import share_target_topk_buffers
 
@@ -80,7 +79,7 @@ from vllm.models.qwen4_exp.amd import model as upstream_model  # noqa: E402
 from vllm.models.qwen4_exp.amd import ple_layer as upstream_ple  # noqa: E402
 from vllm.models.qwen4_exp.amd.ple_layer import Qwen4ExpPLELayer  # noqa: E402
 
-from .qsa import AscendQwen4ExpQSAAttention  # noqa: E402
+from .qsa import AscendQwen4ExpQSAAttention, _adaptive_qsa_bound  # noqa: E402
 
 # vLLM owns Qwen4Exp PP, HC and SP control flow. Bind only the device-specific
 # collectives and operators used by that upstream implementation.
@@ -129,11 +128,28 @@ def _build_token_embedding(*args, **kwargs) -> VocabParallelEmbedding:
 upstream_model.VocabParallelEmbedding = _build_token_embedding
 
 
+def _uses_adaptive_ple(vllm_config: VllmConfig) -> bool:
+    if _adaptive_qsa_bound(vllm_config) not in (4, 8) or vllm_version_is("0.35.0"):
+        return False
+    draft = vllm_config.speculative_config.draft_model_config
+    if draft is None or "DFlash2DraftModel" not in (draft.architectures or ()):
+        return False
+    parallel = vllm_config.parallel_config
+    return (
+        get_ascend_device_type() == AscendDeviceType.A3
+        and parallel.tensor_parallel_size == 2
+        and parallel.data_parallel_size == 1
+        and vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+    )
+
+
 def _build_ascend_ple(config, vllm_config: VllmConfig, **kwargs) -> Qwen4ExpPLELayer:
     # Choose the backend before PLE allocates its host table and registers
     # the layer in the static forward context.
     if vllm_config.parallel_config.prefill_context_parallel_size > 1:
         return AscendPCPPLELayer(config, vllm_config=vllm_config, **kwargs)
+    if _uses_adaptive_ple(vllm_config):
+        return AscendAdaptivePLELayer(config, vllm_config=vllm_config, **kwargs)
     if getattr(getattr(vllm_config, "cache_config", None), "use_replayssm", False):
         return AscendPLELayer(config, vllm_config=vllm_config, **kwargs)
     return Qwen4ExpPLELayer(config, vllm_config=vllm_config, **kwargs)

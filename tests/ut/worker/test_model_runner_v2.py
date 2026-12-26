@@ -3549,6 +3549,13 @@ def test_adaptive_cost_diagnostics_reads_only_cpu_budget_inputs():
     args = log.debug.call_args.args
     assert args[1:5] == (1, 3, 5, 1.0)
     assert args[5] == [6.0, 7.0, 9.0]
+    if not vllm_version_is("0.35.0"):
+        manager.req_states.num_computed_tokens_np = np.array([10, 5])
+        manager.kv_cost_ms_per_token = 0.125
+        with patch("vllm_ascend.worker.v2.model_runner.logger") as log:
+            log.isEnabledFor.return_value = True
+            NPUModelRunner._log_adaptive_verification_costs(manager, np.array([1, 0]))
+        assert log.debug.call_args.args[5] == [8.5, 9.5, 11.5]
     np.testing.assert_allclose(args[6], [0.9, 2.12])
     np.testing.assert_allclose(args[7], [0.7, 0.8])
 

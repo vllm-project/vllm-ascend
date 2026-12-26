@@ -360,6 +360,31 @@ def _wrap_ple_short_conv(original: Callable[..., Any]) -> Callable[..., Any]:
 
 
 class AscendPLEMetadataBuilder(PleShortConvAttentionMetadataBuilder):
+    @classmethod
+    def get_varlen_cudagraph_max_query_len(cls, vllm_config, kv_cache_spec):
+        from vllm_ascend.models.qwen4_exp.qsa import _adaptive_qsa_bound
+
+        return _adaptive_qsa_bound(vllm_config, kv_cache_spec)
+
+    def build(self, common_prefix_len, common_attn_metadata, fast_build=False, **kwargs):
+        m = common_attn_metadata
+        metadata = super().build(common_prefix_len, m, fast_build, **kwargs)
+        if (
+            self.use_spec_decode
+            and self.use_full_cuda_graph
+            and getattr(getattr(self.vllm_config, "speculative_config", None), "enable_adaptive_verification", False)
+            and m.num_reqs
+            and metadata.num_spec_decodes == 0
+        ):
+            # No speculative rows means the upstream builder takes its non-spec
+            # branch. Clear the views retained by the last speculative capture.
+            n = m.num_reqs
+            self.spec_query_start_loc[: n + 1].zero_()
+            self.spec_state_indices_tensor[:n].fill_(NULL_BLOCK_ID)
+            self.spec_sequence_masks[:n].zero_()
+            self.num_accepted_tokens[:n].fill_(1)
+        return metadata
+
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         if vllm_config.cache_config.use_replayssm:
             # PLE keeps speculative convolution history inside its one state
@@ -382,6 +407,21 @@ class AscendPLEBackend(PleShortConvAttentionBackend):
 class AscendPLELayer(Qwen4ExpPLELayer):
     def get_attn_backend(self) -> type[AscendPLEBackend]:
         return AscendPLEBackend
+
+
+class AscendAdaptivePLEBackend(AscendPLEBackend):
+    """PLE for variable-length DFlash2 verification on the supported A3 layout."""
+
+    @classmethod
+    def supports_device_cpu_query_lens_mismatch(cls) -> bool:
+        # Speculative convolution consumes device starts. The CPU split only
+        # describes the invariant total of the contiguous verification prefix.
+        return True
+
+
+class AscendAdaptivePLELayer(AscendPLELayer):
+    def get_attn_backend(self) -> type[AscendAdaptivePLEBackend]:
+        return AscendAdaptivePLEBackend
 
 
 class AscendPCPPLEMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendPLEMetadataBuilder):
