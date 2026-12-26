@@ -210,6 +210,19 @@ class TestSharedActivationOverlap(unittest.TestCase):
             npu_swiglu_group_quant=Mock(return_value=(*quantized, None)),
         )
         self.namespace["torch"].ops = SimpleNamespace(_C_ascend=shared_ops)
+        self.namespace["DeviceOperator"] = SimpleNamespace(
+            has_swiglu_group_quant=lambda: hasattr(self.namespace["torch"].ops._C_ascend, "npu_swiglu_group_quant"),
+            swiglu_group_quant=lambda x, *, group_index=None, clamp_value=0.0, quant_mode=2, dst_type=None: (
+                self.namespace["torch"].ops._C_ascend.npu_swiglu_group_quant(
+                    x,
+                    topk_weight=None,
+                    group_index=group_index,
+                    dst_type=dst_type,
+                    quant_mode=quant_mode,
+                    clamp_value=clamp_value,
+                )
+            ),
+        )
         self.cann_situ_mx_quant = Mock(return_value=quantized)
         previous_cann_ops_nn = sys.modules.get("cann_ops_nn")
         sys.modules["cann_ops_nn"] = SimpleNamespace(  # type: ignore[assignment]

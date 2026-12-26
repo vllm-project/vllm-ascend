@@ -49,6 +49,32 @@ _SFA_MAX_GENERIC_QUERY_GROUP_SIZE = 64
 _SFA_PADDED_QUERY_GROUP_SIZE = 128
 
 
+# CANN ops-nn swiglu_group_quant enums: FLOAT8_E4M3FN=292, MX_QUANT_MODE=1.
+# TODO: remove once #26274 retires custom npu_swiglu_group_quant.
+_SWIGLU_MX_DST_TYPE_E4M3FN = 292
+_SWIGLU_MX_DELIVERED_QUANT_MODE = 1
+
+
+@lru_cache(maxsize=1)
+def cann_transformer_ops():
+    """Delivered CANN ops-transformer wrappers, imported lazily."""
+    return import_module("cann_ops_transformer.ops")
+
+
+def get_sparse_flash_attention_op():
+    """Return the delivered or in-tree sparse flash attention operator."""
+    if get_current_hardware_profile().supports(HardwareCapability.SPARSE_FLASH_ATTENTION_DELIVERED):
+        return cann_transformer_ops().sparse_flash_attention
+    return torch.ops._C_ascend.npu_sparse_flash_attention
+
+
+def get_kv_quant_sparse_flash_attention_op():
+    """Return the delivered or in-tree KV-quant sparse flash attention operator."""
+    if get_current_hardware_profile().supports(HardwareCapability.KV_QUANT_SPARSE_FLASH_ATTENTION_DELIVERED):
+        return cann_transformer_ops().kv_quant_sparse_flash_attention
+    return torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm
+
+
 if HAS_TRITON:
     from vllm_ascend.ops.triton.rms_norm import triton_q_rms  # noqa: F811
 else:
@@ -120,6 +146,48 @@ class BaseDeviceAdaptor:
     @staticmethod
     def get_indexer_metadata_op():
         raise NotImplementedError("This device does not use CANN V2 indexer metadata")
+
+    @staticmethod
+    def get_bf16_indexer_metadata_op():
+        """Return the delivered CANN BF16 lightning indexer metadata op."""
+        return cann_transformer_ops().lightning_indexer_metadata
+
+    @staticmethod
+    def has_swiglu_group_quant() -> bool:
+        """Return whether either delivered or custom SwiGLU+MXFP quant is available."""
+        # TODO: remove SWIGLU_GROUP_QUANT_DELIVERED branch once #26274 merges.
+        return get_current_hardware_profile().supports(HardwareCapability.SWIGLU_GROUP_QUANT_DELIVERED) or hasattr(
+            torch.ops._C_ascend, "npu_swiglu_group_quant"
+        )
+
+    @staticmethod
+    def swiglu_group_quant(
+        x: torch.Tensor,
+        *,
+        group_index: torch.Tensor | None = None,
+        clamp_value: float = 0.0,
+        quant_mode: int = 2,
+        dst_type: torch.dtype = torch.float8_e4m3fn,
+    ):
+        """Dispatch MX SwiGLU+quant to CANN delivered op or in-tree custom op."""
+        # TODO: remove SWIGLU_GROUP_QUANT_DELIVERED branch once #26274 merges.
+        if get_current_hardware_profile().supports(HardwareCapability.SWIGLU_GROUP_QUANT_DELIVERED):
+            return import_module("cann_ops_nn").swiglu_group_quant(
+                x,
+                group_index=group_index,
+                dst_type=_SWIGLU_MX_DST_TYPE_E4M3FN,
+                quant_mode=_SWIGLU_MX_DELIVERED_QUANT_MODE,
+                round_scale=True,
+                clamp_limit=clamp_value if clamp_value > 0 else -1.0,
+            )
+        return torch.ops._C_ascend.npu_swiglu_group_quant(
+            x,
+            topk_weight=None,
+            group_index=group_index,
+            dst_type=dst_type,
+            quant_mode=quant_mode,
+            clamp_value=clamp_value,
+        )
 
     @staticmethod
     def build_indexer_local_metadata(
@@ -748,7 +816,7 @@ class BaseDeviceAdaptor:
                 ql_nope = F.pad(ql_nope.unflatten(1, (num_kv_heads, query_group_size)), padding).flatten(1, 2)
                 if q_pe is not None:
                     q_pe = F.pad(q_pe.unflatten(1, (num_kv_heads, query_group_size)), padding).flatten(1, 2)
-            result = torch.ops._C_ascend.npu_sparse_flash_attention(
+            sparse_attn_kwargs = dict(
                 query=ql_nope,
                 key=kv,
                 value=kv,
@@ -766,6 +834,7 @@ class BaseDeviceAdaptor:
                 attention_mode=2,
                 return_softmax_lse=return_lse,
             )
+            result = get_sparse_flash_attention_op()(**sparse_attn_kwargs)
             if pad_query_groups:
                 output, softmax_max, softmax_sum = result
                 output = (
@@ -835,11 +904,12 @@ class BaseDeviceAdaptor:
         )
         use_kimi_path = sfa_impl.is_kimi_k31 or packed_query is not None
         use_glm_path = getattr(sfa_impl, "use_glm_int8_qsfa", False) is True
-        if use_kimi_path or return_lse or rope_head_dim == 0 or use_glm_path:
+        use_delivered_qsfa = get_current_hardware_profile().supports(
+            HardwareCapability.KV_QUANT_SPARSE_FLASH_ATTENTION_DELIVERED
+        )
+        if use_kimi_path or return_lse or rope_head_dim == 0 or use_glm_path or use_delivered_qsfa:
             # Kimi requires the LSE path to trim trailing invalid candidates.
-            return torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
-                **kwargs, return_softmax_lse=use_kimi_path or return_lse
-            )
+            return get_kv_quant_sparse_flash_attention_op()(**kwargs, return_softmax_lse=use_kimi_path or return_lse)
         return torch_npu.npu_kv_quant_sparse_flash_attention(**kwargs)
 
     # ===== SWA / Compressor KV Scatter =====
@@ -1368,13 +1438,21 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             return QLIMetadataConfig(
                 hf_config.index_n_heads, hf_config.index_head_dim, 5, topk=getattr(hf_config, "index_topk", 2048)
             )
-        if not getattr(cache_spec, "cache_sparse_li_c8", False):
-            return None
-        if cache_spec.dtype != torch.float8_e4m3fn:
-            return None
-        return QLIMetadataConfig(
-            hf_config.index_n_heads, hf_config.index_head_dim, 1, topk=getattr(hf_config, "index_topk", 2048)
-        )
+        if getattr(cache_spec, "cache_sparse_li_c8", False):
+            if cache_spec.dtype != torch.float8_e4m3fn:
+                return None
+            return QLIMetadataConfig(
+                hf_config.index_n_heads, hf_config.index_head_dim, 1, topk=getattr(hf_config, "index_topk", 2048)
+            )
+        if (
+            get_current_hardware_profile().supports(HardwareCapability.LIGHTNING_INDEXER_DELIVERED)
+            and hasattr(hf_config, "index_n_heads")
+            and hasattr(hf_config, "index_head_dim")
+        ):
+            return QLIMetadataConfig(
+                hf_config.index_n_heads, hf_config.index_head_dim, None, topk=getattr(hf_config, "index_topk", 2048)
+            )
+        return None
 
     @staticmethod
     def get_indexer_metadata_op():
@@ -1409,7 +1487,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     @staticmethod
     @lru_cache(maxsize=1)
     def _load_cann_quant_lightning_indexer_ops():
-        ops = import_module("cann_ops_transformer.ops")
+        ops = cann_transformer_ops()
         return ops.quant_lightning_indexer_metadata, ops.quant_lightning_indexer
 
     @staticmethod
@@ -2093,6 +2171,46 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     ) -> torch.Tensor:
         indexer_cache_idx = indexer_k_cache_idx
         indexer_scale_cache_idx = indexer_scale_cache_idx
+
+        if (
+            not enable_sparse_li_c4
+            and not enable_sparse_li_c8
+            and get_current_hardware_profile().supports(HardwareCapability.LIGHTNING_INDEXER_DELIVERED)
+        ):
+            # Profiles without PTA ``npu_lightning_indexer`` op-plugin
+            # configuration (EZ1009) route the BF16 indexer through the
+            # delivered CANN ops and reuse builder-prepared QLIMetadataBuffers
+            # across layers.
+            from vllm_ascend.attention.indexer import QLIMetadataConfig, get_qli_metadata
+
+            query = q_li if q_li_shape_ori is None else q_li.view(q_li_shape_ori)
+            key = kv_cache[indexer_cache_idx]
+            weights = weights.float()
+            ops = cann_transformer_ops()
+            inputs = get_qli_metadata(
+                getattr(attn_metadata, "qli_inputs", None),
+                QLIMetadataConfig(query.shape[1], query.shape[-1], None, topk=topk),
+                actual_seq_lengths_query.to(torch.int32),
+                actual_seq_lengths_key.to(torch.int32),
+                ops.lightning_indexer_metadata,
+            )
+            indices, _ = ops.lightning_indexer(
+                query,
+                key,
+                weights,
+                inputs.config.topk,
+                cu_seqlens_q=inputs.query_start_loc,
+                seqused_k=inputs.seq_lens,
+                block_table=attn_metadata.block_table,
+                metadata=inputs.metadata,
+                max_seqlen_q=-1,
+                layout_q="TND",
+                layout_k="PA_BBND",
+                mask_mode=3,
+                cmp_ratio=1,
+                return_value=0,
+            )
+            return indices
 
         if enable_sparse_li_c4:
             assert len(kv_cache) == 2

@@ -35,6 +35,7 @@ from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoEMethodB
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
+from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_shared_expert_tp_group
 from vllm_ascend.lora.fused_moe import has_lora
@@ -1302,9 +1303,8 @@ class AscendSharedExperts:
                 dst_type=SITU_MX_DST_TYPE_E4M3FN,
             )
         else:
-            quantized_x, swiglu_out_scale, _ = torch.ops._C_ascend.npu_swiglu_group_quant(
+            quantized_x, swiglu_out_scale, _ = DeviceOperator.swiglu_group_quant(
                 submitted_gate_up.gate_up,
-                topk_weight=None,
                 group_index=None,
                 dst_type=torch.float8_e4m3fn,
                 quant_mode=2,
@@ -1367,7 +1367,7 @@ class AscendSharedExperts:
             and gate_up.ndim == 2
             and gate_up.shape[-1] > 0
             and gate_up.shape[-1] % SWIGLU_MX_INPUT_ALIGNMENT == 0
-            and (block_mx is not None or hasattr(torch.ops._C_ascend, "npu_swiglu_group_quant"))
+            and (block_mx is not None or DeviceOperator.has_swiglu_group_quant())
         )
 
     def _prepare_w8a8_mxfp_down_input(self, gate_up: torch.Tensor) -> LinearInput:
@@ -1384,9 +1384,8 @@ class AscendSharedExperts:
                 )
                 logger.info_once("Block-FP8 shared expert SwiGLU MX fusion active")
                 return PreparedLinearInput(quantized_x, scale, gate_up.dtype)
-            quantized_x, scale, _ = torch.ops._C_ascend.npu_swiglu_group_quant(
+            quantized_x, scale, _ = DeviceOperator.swiglu_group_quant(
                 gate_up,
-                topk_weight=None,
                 group_index=None,
                 dst_type=torch.float8_e4m3fn,
                 quant_mode=SWIGLU_MX_QUANT_MODE,

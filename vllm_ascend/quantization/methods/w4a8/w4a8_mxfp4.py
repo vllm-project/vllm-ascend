@@ -544,9 +544,8 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             group_index = mlp_compute_input.group_list[-1:]
         else:
             group_index = cumsum_group_list(mlp_compute_input.group_list, mlp_compute_input.group_list_type, 1)
-        hidden_states, out_scale, _ = torch.ops._C_ascend.npu_swiglu_group_quant(
+        hidden_states, out_scale, _ = DeviceOperator.swiglu_group_quant(
             hidden_states,
-            topk_weight=None,
             group_index=group_index,
             dst_type=torch.float8_e4m3fn,
             quant_mode=2,
