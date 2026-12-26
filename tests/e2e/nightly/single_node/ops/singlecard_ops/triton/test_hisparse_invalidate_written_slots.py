@@ -3,11 +3,13 @@
 """HiSparse written-slot invalidation accuracy tests on the A2/A3 arch22 kernel."""
 
 from contextlib import contextmanager
+from unittest import mock
 
 import pytest
 import torch
 import torch_npu  # noqa: F401
 
+from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.cache_ops import HiSparseNPUOps
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
@@ -61,7 +63,10 @@ def test_hisparse_invalidate_written_slots_hot_capacity_graph(hot_capacity):
 
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("hot_capacity", [1, 7, 2049, 10240])
-@pytest.mark.parametrize("write_repeats", [1, 8])
+# The list holds 8 tokens, so these give 8, 64, 208 and 8192 writes: a small decode
+# step, a decode step of 16 requests with 3-token MTP, a step the size of a
+# prefix-cache hit and a full scheduling step with the default token budget.
+@pytest.mark.parametrize("write_repeats", [1, 8, 26, 1024])
 def test_hisparse_invalidate_written_slots_batched_dynamic_graph(dtype, hot_capacity, write_repeats):
     """Duplicate writes and changing states must not race or pollute neighbors."""
     torch.manual_seed(71)
@@ -132,7 +137,10 @@ def test_hisparse_invalidate_written_slots_empty_inputs(empty, empty_view):
         invalidate(groups.view(-1, 1), states, requests, written, state_count, region)
 
 
-@pytest.mark.parametrize("count", [64, 65])
+# A decode step of 16 requests with 3-token MTP, one write more, a full scheduling step with the
+# default token budget, and one write above what the sorted search's scratch buffers can hold
+# (32768 writes).
+@pytest.mark.parametrize("count", [64, 65, 8192, 32769])
 def test_hisparse_invalidate_written_slots_write_count(count):
     """The shared Triton kernel has no native write-count ceiling."""
     table = torch.arange(count, dtype=torch.int32, device="npu")[None]
@@ -142,6 +150,29 @@ def test_hisparse_invalidate_written_slots_write_count(count):
     written = torch.arange(count, dtype=torch.int32, device="npu")
     HiSparseNPUOps.hisparse_invalidate_written_slots(groups, states, requests, written, 1, count)
     assert torch.all(table.cpu() == -1)
+
+
+@pytest.mark.parametrize("count", [64, 65])
+def test_hisparse_invalidate_written_slots_uses_batched_kernel(count):
+    """On A2/A3 every step takes the batched kernel; the alternatives need milliseconds here."""
+    launched = []
+
+    class Recorder:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                launched.append(grid)
+
+            return launch
+
+    table = torch.arange(count, dtype=torch.int32, device="npu")[None]
+    groups = torch.tensor([table.data_ptr()], dtype=torch.int64, device="npu")
+    states = torch.zeros(1, dtype=torch.int32, device="npu")
+    requests = torch.zeros(count, dtype=torch.int32, device="npu")
+    written = torch.arange(count, dtype=torch.int32, device="npu")
+    with mock.patch.object(cache_ops, "invalidate_written_slots_batched", Recorder()):
+        HiSparseNPUOps.hisparse_invalidate_written_slots(groups, states, requests, written, 1, count)
+    assert len(launched) == 1
+    assert table.cpu()[0].tolist() == list(range(count))
 
 
 @pytest.mark.parametrize("num_tokens", [4096, 8192])
