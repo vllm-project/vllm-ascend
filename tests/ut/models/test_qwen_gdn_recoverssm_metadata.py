@@ -25,6 +25,13 @@ from vllm_ascend.attention.gdn_recoverssm_metadata import (
 from vllm_ascend.models.glm5next.recoverssm_metadata import AscendKDARecoverSSMMetadataBuilder
 
 
+@pytest.fixture(autouse=True)
+def disable_optional_mega_gdn(monkeypatch):
+    # These tests exercise the existing RecoverSSM builder without initializing
+    # process-global serving configuration or loading the optional Mega wheel.
+    monkeypatch.setattr(metadata_module, "get_ascend_config", lambda: SimpleNamespace(enable_mega_gdn=False))
+
+
 def test_gdn_builder_uses_gdn_base_without_kda_inheritance():
     assert AscendGDNRecoverSSMMetadataBuilder.__bases__ == (AscendGDNAttentionMetadataBuilder,)
     assert not issubclass(AscendGDNRecoverSSMMetadataBuilder, KimiK3KDAMetadataBuilder)
