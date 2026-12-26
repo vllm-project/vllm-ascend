@@ -126,6 +126,237 @@ class EngramOffloadConfig:
         return self
 
 
+def _ensure_statetier_vllm_main() -> None:
+    from vllm_ascend.utils import vllm_version_is
+
+    if vllm_version_is("0.35.0"):
+        raise NotImplementedError("StateTier requires vLLM main (> 0.35.0).")
+
+
+@config(config=ConfigDict(frozen=True, extra="forbid"))
+class StateTierConfig:
+    """Configuration for StateTier ("Run Exact, Rest Compressed") recurrent state caching."""
+
+    enabled: bool = False
+
+    @model_validator(mode="after")
+    def _validate_vllm_version(self) -> StateTierConfig:
+        if self.enabled:
+            _ensure_statetier_vllm_main()
+        return self
+
+
+def _resolve_vllm_cfg(vllm_config: Any) -> Any:
+    if vllm_config is not None:
+        return vllm_config
+    from vllm.config import get_current_vllm_config_or_none
+
+    return get_current_vllm_config_or_none() or _INIT_VLLM_CONFIG
+
+
+def is_statetier_enabled(vllm_config: VllmConfig | None = None) -> bool:
+    """Return whether StateTier is enabled (safe before and after ``init_ascend_config()``)."""
+    if vllm_config is None and _ASCEND_CONFIG is not None and _is_ascend_config_initialized(_ASCEND_CONFIG):
+        raw: Any = getattr(_ASCEND_CONFIG, "statetier_config", None)
+    else:
+        additional = getattr(_resolve_vllm_cfg(vllm_config), "additional_config", None)
+        raw = additional.get("statetier_config") if isinstance(additional, dict) else None
+    if raw is None or isinstance(raw, StateTierConfig):
+        enabled = bool(raw and raw.enabled)
+    elif isinstance(raw, dict):
+        enabled = StateTierConfig(**raw).enabled
+    else:
+        raise ValueError(f"additional_config.statetier_config must be a mapping, got {type(raw).__name__}.")
+    if enabled:
+        _ensure_statetier_vllm_main()
+    return enabled
+
+
+def set_statetier_active(cache_config: Any, active: bool) -> None:
+    """Record the authoritative layout-validated StateTier activation on ``cache_config``."""
+    if cache_config is not None:
+        cache_config._statetier_active = bool(active)
+
+
+def is_statetier_active(vllm_config: VllmConfig | None = None) -> bool:
+    """Return True only once StateTier is layout- and capacity-verified as active on ``cache_config``."""
+    vllm_config = _resolve_vllm_cfg(vllm_config)
+    cache_cfg = getattr(vllm_config, "cache_config", None) if vllm_config is not None else None
+    return bool(
+        vllm_config is not None
+        and is_statetier_enabled(vllm_config)
+        and getattr(cache_cfg, "enable_prefix_caching", False)
+        and getattr(cache_cfg, "_statetier_active", None) is True
+    )
+
+
+def has_statetier_unsupported_spec_blocks(vllm_config: Any, kv_cache_config: Any = None) -> bool:
+    """Return True when speculative state slots (``num_speculative_blocks > 0``) are requested."""
+    if kv_cache_config is not None:
+        from vllm.v1.kv_cache_interface import MambaSpec
+
+        from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
+
+        for group in getattr(kv_cache_config, "kv_cache_groups", ()) or ():
+            params = getattr(getattr(group, "manager_config", None), "params", None)
+            if int(getattr(params, "num_speculative_blocks", 0) or 0) > 0 or any(
+                isinstance(s, MambaSpec) and int(getattr(s, "num_speculative_blocks", 0) or 0) > 0
+                for s in get_group_layer_layouts(group).values()
+            ):
+                return True
+    if vllm_config is not None:
+        num_spec = getattr(vllm_config, "num_spec_tokens_for_verification", None)
+        if isinstance(num_spec, int) and not isinstance(num_spec, bool):
+            return num_spec > 0
+        spec_cfg = getattr(vllm_config, "speculative_config", None)
+        return spec_cfg is not None and int(getattr(spec_cfg, "num_speculative_tokens", 0) or 0) > 0
+    return False
+
+
+_STATETIER_SUPPORTED_SCHEDULERS = frozenset(
+    {
+        ("vllm.v1.core.sched.scheduler", "Scheduler"),
+        ("vllm.v1.core.sched.async_scheduler", "AsyncScheduler"),
+        ("vllm_ascend.patch.platform.patch_balance_schedule", "BalanceScheduler"),
+        ("vllm_ascend.core.batch_job_aware_scheduler", "BatchJobAwareScheduler"),
+        ("vllm_ascend.core.batch_job_aware_scheduler", "BatchJobAwareAsyncScheduler"),
+        ("vllm_ascend.core.decoder_append_prefill_scheduler", "DecoderAppendPrefillScheduler"),
+        ("vllm_ascend.core.decoder_append_prefill_scheduler", "AsyncDecoderAppendPrefillScheduler"),
+    }
+)
+
+
+def _is_statetier_hook(fn: Any) -> bool:
+    return fn is not None and fn is getattr(fn, "_statetier_hook_fn", None)
+
+
+def is_statetier_supported_scheduler_cls(sched_cls: Any) -> bool:
+    """Return True only for allowlisted built-in schedulers whose lifecycle hooks execute StateTier."""
+    if not isinstance(sched_cls, type):
+        return False
+    key = (getattr(sched_cls, "__module__", ""), getattr(sched_cls, "__qualname__", ""))
+    if key not in _STATETIER_SUPPORTED_SCHEDULERS:
+        return False
+    from vllm.utils.import_utils import resolve_obj_by_qualname
+
+    try:
+        if resolve_obj_by_qualname(f"{key[0]}.{key[1]}") is not sched_cls:
+            return False
+    except Exception:
+        return False
+    delegates = {"schedule": "BatchJobAwareScheduler", "update_from_output": "DecoderCacheAdmissionMixin"}
+    for attr in ("schedule", "update_from_output", "reset_prefix_cache"):
+        owners = [cls for cls in sched_cls.__mro__ if attr in cls.__dict__]
+        if not owners:
+            return False
+        owner = owners[0]
+        if _is_statetier_hook(owner.__dict__[attr]):
+            continue
+        if not (
+            owner.__module__.startswith("vllm_ascend.core.")
+            and owner.__name__ == delegates.get(attr)
+            and len(owners) > 1
+            and _is_statetier_hook(owners[1].__dict__[attr])
+        ):
+            return False
+    return True
+
+
+def has_statetier_unsupported_scheduler(vllm_config: Any) -> bool:
+    """Return True when a specialized or custom scheduler does not execute StateTier hooks."""
+    if vllm_config is None:
+        return False
+    if getattr(getattr(vllm_config, "cache_config", None), "_statetier_scheduler_unsupported", False):
+        return True
+    if (sched_cfg := getattr(vllm_config, "scheduler_config", None)) is not None:
+        if type(sched_cfg).__name__ == "RecomputeSchedulerConfig":
+            return True
+        sched_cls = getattr(sched_cfg, "scheduler_cls", None)
+        if sched_cls is None:
+            from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+            from vllm.v1.core.sched.scheduler import Scheduler
+
+            sched_cls = AsyncScheduler if getattr(sched_cfg, "async_scheduling", False) else Scheduler
+        elif isinstance(sched_cls, str) and sched_cls.startswith(("vllm.", "vllm_ascend.")):
+            from vllm.utils.import_utils import resolve_obj_by_qualname
+
+            try:
+                sched_cls = resolve_obj_by_qualname(sched_cls)
+            except Exception:
+                sched_cls = None
+        if not is_statetier_supported_scheduler_cls(sched_cls):
+            return True
+    add = getattr(vllm_config, "additional_config", None)
+    return isinstance(add, dict) and any(
+        isinstance(d, dict)
+        and (
+            d.get("recompute_scheduler_enable")
+            or (isinstance(lb := d.get("dyntra_lb_config"), dict) and lb.get("enabled"))
+        )
+        for d in (add.get("scheduler_config"), add)
+    )
+
+
+def has_statetier_unsupported_parallel(vllm_config: Any) -> bool:
+    """Return True when parallel topology (DCP/PCP/PP > 1) is outside StateTier's single-stage scope."""
+    pc = getattr(vllm_config, "parallel_config", None)
+    return pc is not None and any(
+        getattr(pc, f, 1) != 1
+        for f in ("decode_context_parallel_size", "prefill_context_parallel_size", "pipeline_parallel_size")
+    )
+
+
+def resolve_statetier_slab_capacity(
+    vllm_config: Any,
+    kv_cache_config: Any,
+    cache_config: Any = None,
+    *,
+    enable_caching: bool | None = None,
+    dcp_world_size: int = 1,
+) -> int | None:
+    """Resolve authoritative StateTier slab capacity (or None) and record activation on ``cache_config``."""
+    vllm_config = _resolve_vllm_cfg(vllm_config)
+    cfg_cache = getattr(vllm_config, "cache_config", None)
+    target_cache = cache_config if cache_config is not None else cfg_cache
+    if not is_statetier_enabled(vllm_config) or (target_cache is None and enable_caching is None):
+        return None
+    has_hisparse = getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None or (
+        getattr(kv_cache_config, "hisparse_host_num_blocks", None) is not None
+    )
+    has_kv_transfer = getattr(vllm_config, "kv_transfer_config", None) is not None or (
+        getattr(kv_cache_config, "kv_transfer_config", None) is not None
+    )
+    if has_hisparse or has_kv_transfer:
+        reason = "HiSparse attention (hisparse_config)" if has_hisparse else "kv_transfer_config"
+        logger.warning_once("StateTier is incompatible with %s; falling back to native Mamba prefix caching.", reason)
+    prefix_on = (bool(enable_caching) if enable_caching is not None else True) and (
+        target_cache is None or bool(getattr(target_cache, "enable_prefix_caching", False))
+    )
+    slab_cap: int | None = None
+    if (
+        prefix_on
+        and dcp_world_size == 1
+        and not getattr(target_cache, "use_replayssm", False)
+        and not (has_hisparse or has_kv_transfer)
+        and not has_statetier_unsupported_parallel(vllm_config)
+        and not has_statetier_unsupported_spec_blocks(vllm_config, kv_cache_config)
+        and not has_statetier_unsupported_scheduler(vllm_config)
+    ):
+        from vllm_ascend.ops.triton.mamba.statetier import compute_statetier_slab_capacity
+
+        if (cap := compute_statetier_slab_capacity(kv_cache_config)) is not None and cap >= 1:
+            slab_cap = cap
+    set_statetier_active(target_cache, slab_cap is not None)
+    if cfg_cache is not None and cfg_cache is not target_cache:
+        set_statetier_active(cfg_cache, slab_cap is not None)
+    return slab_cap
+
+
+def resolve_statetier_active(vllm_config: Any, kv_cache_config: Any, cache_config: Any = None) -> bool:
+    """Resolve and record authoritative StateTier activation from the final ``KVCacheConfig``."""
+    return resolve_statetier_slab_capacity(vllm_config, kv_cache_config, cache_config=cache_config) is not None
+
+
 def _get_requested_moe_backend(vllm_config: VllmConfig | None = None) -> str | None:
     if vllm_config is None:
         from vllm.config import get_current_vllm_config_or_none
@@ -978,6 +1209,7 @@ class AscendConfig:
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
     quantized_all_reduce_config: QuantizedAllReduceConfig = dataclasses.field(default_factory=QuantizedAllReduceConfig)
+    statetier_config: StateTierConfig = dataclasses.field(default_factory=StateTierConfig)
 
     # ---- sub-configs declared later in this module ----
     # Lambdas defer class lookup until construction, after module initialization.

@@ -1,0 +1,7 @@
+pr: 25397
+entries:
+  - category: feature
+    text: Users can now enable StateTier compressed recurrent-state prefix caching via `--additional-config '{"statetier_config":{"enabled":true}}'` (off by default) on eligible Qwen4 non-HiSparse hybrid deployments to expand prefix-cache checkpoint capacity without allocating extra KV HBM.
+    hardware: [A2, A5]
+  - category: config
+    text: Added `additional_config.statetier_config.enabled` (default `false`) to opt into StateTier recurrent-state prefix caching when `--enable-prefix-caching` is active on supported hybrid models.

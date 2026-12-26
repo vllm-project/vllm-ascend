@@ -18,6 +18,7 @@
 
 from collections import defaultdict
 from collections.abc import Callable
+from copy import copy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -143,8 +144,22 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         self._layerwise_mamba_copy: _LayerwiseMambaCopyState | None = None
         self._layer_state_ranges: dict[str, tuple[int, int]] | None = None
         self._pending_bulk_copy: tuple[MambaSpecDecodeGPUContext, int, torch.Tensor] | None = None
+        self._statetier_active: bool = False
 
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig, block_tables: BlockTables) -> None:
+        from vllm_ascend.ascend_config import resolve_statetier_active
+
+        vllm_cfg = getattr(self, "vllm_config", None)
+        cache_cfg = getattr(self, "cache_config", None)
+        self._statetier_active = resolve_statetier_active(vllm_cfg, kv_cache_config, cache_config=cache_cfg)
+        if self._statetier_active:
+            # StateTier keeps 1 exact FP32 running slot per active request
+            # (block_table[:, 0]); disable upstream align-mode pre/post-copy
+            # when KV layout validation actually activates StateTier.
+            self.prefix_caching = False
+            self._mamba_ctx = None
+            self._mamba_state_copy_funcs = None
+            self._mamba_num_accepted_tokens_batch = None
         if kv_cache_config.hisparse_host_num_blocks is not None:
             layer_names = (name for group in kv_cache_config.kv_cache_groups for name in group.layer_names)
             for layer in get_layers_from_vllm_config(self.vllm_config, MambaBase, layer_names).values():
@@ -152,6 +167,43 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
                 if isinstance(layer.kv_cache, torch.Tensor):
                     layer.bind_kv_cache(layer.kv_cache)
         super().initialize_kv_cache(kv_cache_config, block_tables)
+
+    @staticmethod
+    def _disable_mamba_builder_prefix_caching(attn_groups: list[list[AttentionGroup]]) -> None:
+        """Isolate Mamba/PLE metadata builders from global ``enable_prefix_caching``.
+
+        StateTier keeps ``cache_config.enable_prefix_caching=True`` for full-attention
+        groups (e.g. QSA) while shrinking Mamba/PLE block tables to width 1. Upstream
+        builders such as ``PleShortConvAttentionMetadataBuilder`` pass
+        ``self.vllm_config.cache_config.enable_prefix_caching`` into
+        ``mamba_get_block_table_tensor()``; clearing it on a builder-private shallow
+        copy keeps width-1 indexing in bounds without mutating shared config.
+        """
+        for groups in attn_groups:
+            for group in groups_with_metadata_builders(groups):
+                if not isinstance(group.kv_cache_spec, MambaSpec):
+                    continue
+                for builder in group.metadata_builders:
+                    builder_vllm_cfg = getattr(builder, "vllm_config", None)
+                    builder_cache_cfg = getattr(builder_vllm_cfg, "cache_config", None)
+                    if (
+                        builder_vllm_cfg is not None
+                        and builder_cache_cfg is not None
+                        and getattr(builder_cache_cfg, "enable_prefix_caching", False)
+                    ):
+                        isolated_vllm_cfg = copy(builder_vllm_cfg)
+                        isolated_cache_cfg = copy(builder_cache_cfg)
+                        isolated_cache_cfg.enable_prefix_caching = False
+                        isolated_vllm_cfg.cache_config = isolated_cache_cfg
+                        builder.vllm_config = isolated_vllm_cfg
+                        if getattr(builder, "checkpoint_alignment", None) is not None:
+                            builder.checkpoint_alignment = None
+                        if getattr(builder, "_ascend_gdn_checkpoints", False):
+                            builder._ascend_gdn_checkpoints = False
+                        ckpt_builder = getattr(builder, "checkpoint_builder", None)
+                        if ckpt_builder is not None:
+                            ckpt_builder.vllm_config = isolated_vllm_cfg
+                            ckpt_builder.checkpoint_alignment = None
 
     def _get_aligned_state_index_views(self, indices: torch.Tensor) -> tuple[torch.Tensor, ...]:
         # The gather refreshes values in fixed storage. Reuse only row views;
@@ -599,6 +651,8 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
                 index_views = self._get_aligned_state_index_views(indices)
                 for group_idx, builder in aligned_builders:
                     builder.mamba_aligned_state_indices = index_views[group_idx]
+        elif getattr(self, "_statetier_active", False):
+            self._disable_mamba_builder_prefix_caching(attn_groups)
 
         model_specific_metadata = MambaHybridAttnMetadata(
             is_prefilling=is_prefilling,
