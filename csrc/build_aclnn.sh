@@ -304,7 +304,7 @@ log_selected_ops
   log "running installer: ${installer_candidates[0]}"
   "${installer_candidates[0]}" --install-path="${custom_ops_install_dir}"
   if [[ "$SOC_ARG" == "ascend950" ]]; then
-    custom_vendor_package="$custom_ops_install_dir/vendors/custom_transformer_transformer"
+    custom_vendor_package="$custom_ops_install_dir/vendors/custom_transformer"
     custom_kernel_dir="$custom_vendor_package/op_impl/ai_core/tbe/kernel/$SOC_ARG"
     custom_kernel_config_dir="$custom_vendor_package/op_impl/ai_core/tbe/kernel/config/$SOC_ARG"
     test -d "$custom_kernel_dir" || { echo "ERROR: Ascend950 kernel package missing: $custom_kernel_dir" >&2; exit 1; }
