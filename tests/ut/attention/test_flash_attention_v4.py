@@ -90,12 +90,15 @@ def test_graph_buffers_are_cached_by_geometry(fa4):
     assert len(fa4._FA4_BUFFER_CACHE) == 2
 
 
-def test_graph_buffer_cache_is_bounded(fa4):
-    limit = fa4._FA4_BUFFER_CACHE_MAX
-    for capture_size in range(limit + 1):
+def test_graph_buffer_cache_retains_captured_geometries(fa4):
+    first = fa4.get_fa4_graph_buffers(**_geometry(capture_size=8))
+    for capture_size in range(16, 528, 8):
         fa4.get_fa4_graph_buffers(**_geometry(capture_size=capture_size))
 
-    assert len(fa4._FA4_BUFFER_CACHE) == limit
+    # More geometries than the old 64-entry LRU limit: captured graphs keep
+    # their buffer addresses, so every captured geometry must stay resolvable.
+    assert len(fa4._FA4_BUFFER_CACHE) == 65
+    assert fa4.lookup_fa4_graph_buffers(**_geometry(capture_size=8)) is first
 
 
 def test_clear_graph_buffer_cache(fa4):

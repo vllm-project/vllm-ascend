@@ -29,7 +29,6 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import sys
-from collections import OrderedDict
 from dataclasses import dataclass
 
 import torch
@@ -39,11 +38,10 @@ _FA4_MODULE_NAME = "flash_attn_npu_4"
 _FA4_MODULE = None
 _FA4_AVAILABLE: bool | None = None
 
-# Upper bound on the cached capture-time buffers. The key already encodes every
-# shape that changes the buffer contents, so this only guards against unbounded
-# growth when engines run many capture sizes back to back.
-_FA4_BUFFER_CACHE_MAX = 64
-_FA4_BUFFER_CACHE: OrderedDict[tuple, Fa4GraphBuffers] = OrderedDict()
+# One entry per captured geometry. Captured graphs freeze these tensors' device
+# addresses, so an entry must stay alive as long as its graph can replay;
+# ``clear_fa4_buffer_cache`` drops the whole cache before a new capture pass.
+_FA4_BUFFER_CACHE: dict[tuple, Fa4GraphBuffers] = {}
 
 
 @dataclass(frozen=True)
@@ -193,8 +191,11 @@ def get_fa4_graph_buffers(
     """Return the capture-time buffers for one large-head capture geometry.
 
     The cache is keyed by every argument that can change the buffer contents or
-    the captured kernel launch, and bounded by ``_FA4_BUFFER_CACHE_MAX``. The
-    FA4 call opts into device-side scheduler metadata generation
+    the captured kernel launch. Entries are never evicted while captured graphs
+    can replay them, because a captured launch holds their device addresses and
+    a later replay must refresh those exact buffers; ``clear_fa4_buffer_cache``
+    drops the whole cache at the start of a capture pass. The FA4 call opts into
+    device-side scheduler metadata generation
     (``disable_scheduler_metadata=False``), so the plan is derived inside the
     captured launch from the per-row ``seqused_k``/``cu_seqlens_q`` that the
     replay refreshes in place.
@@ -212,7 +213,6 @@ def get_fa4_graph_buffers(
     )
     buffers = _FA4_BUFFER_CACHE.get(key)
     if buffers is not None:
-        _FA4_BUFFER_CACHE.move_to_end(key)
         return buffers
     cu_seqlens_q = torch.arange(
         0,
@@ -230,13 +230,11 @@ def get_fa4_graph_buffers(
         max_seqlen_k=max_seqlen_k,
     )
     _FA4_BUFFER_CACHE[key] = buffers
-    if len(_FA4_BUFFER_CACHE) > _FA4_BUFFER_CACHE_MAX:
-        _FA4_BUFFER_CACHE.popitem(last=False)
     return buffers
 
 
 def clear_fa4_buffer_cache() -> None:
-    """Drop all capture-time buffers. Call when the capture shapes change."""
+    """Drop all capture-time buffers. Call before capturing a new graph set."""
     _FA4_BUFFER_CACHE.clear()
 
 
