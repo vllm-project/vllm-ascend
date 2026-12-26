@@ -108,7 +108,6 @@ def supports_qwen_cann_flash_attn(config: VllmConfig, model_tag: str | None) -> 
         not QWEN_FA3_TARGETS.isdisjoint(architectures)
         and _is_qwen_gqa_spec(config, model_tag, architectures)
         and _validate_fa3_global_constraints(config, allow_local_draft=False)
-        and config.parallel_config.prefill_context_parallel_size == 1
         and not getattr(spec, "enable_adaptive_verification", False)
     )
 
@@ -142,7 +141,9 @@ def _validate_flash_attn_backend(backend_key, selector) -> bool:
         or _is_step3p5_architecture(config)
         or _is_supported_flash_attn_draft(spec, model_tag)
         or (
+            # Only new routes require PCP=1. Qwen3 already supports CANN with PCP.
             supports_qwen_cann_flash_attn(config, model_tag)
+            and config.parallel_config.prefill_context_parallel_size == 1
             and selector.attn_type == AttentionType.DECODER
             and config.cache_config.cache_dtype in ("auto", "float16", "bfloat16")
         )

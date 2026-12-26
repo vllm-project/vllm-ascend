@@ -1508,22 +1508,20 @@ class NPUModelRunner(GPUModelRunner):
         if callable(initialize_cpu_lengths):
             initialize_cpu_lengths(self)
 
-        draft_backends = [group.backend for groups in getattr(self.speculator, "attn_groups", []) for group in groups]
         self._skip_flash_attn_cpu_length_sync = False
+        draft_backends = {group.backend for groups in getattr(self.speculator, "attn_groups", []) for group in groups}
         # Qwen4 QSA owns its length policy even when the draft uses FA3.
-        if not draft_backends or getattr(self.model_config, "architecture", None) in QWEN4_GDN_ARCHITECTURES:
+        if len(draft_backends) != 1 or getattr(self.model_config, "architecture", None) in QWEN4_GDN_ARCHITECTURES:
             return
 
+        (draft_backend,) = draft_backends
         # Match FA3 without importing the optional package.
-        if all(
-            backend.full_cls_name() == ("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend")
-            for backend in draft_backends
-        ):
+        if draft_backend.full_cls_name() == ("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend"):
             self._skip_flash_attn_cpu_length_sync = True
-        elif all(
-            backend is AscendFlashAttentionBackend for backend in draft_backends
-        ) and supports_qwen_cann_flash_attn(self.vllm_config, "backbone"):
-            # Only target attention layers count. Hybrid GDN has its own length metadata.
+        elif draft_backend is AscendFlashAttentionBackend and supports_qwen_cann_flash_attn(
+            self.vllm_config, "backbone"
+        ):
+            # Exclude draft-only groups and GDN, which has its own length metadata.
             draft_names = self.speculator.draft_attn_layer_names
             targets = {
                 group.backend
