@@ -94,6 +94,32 @@ class RecomputeScheduler(Scheduler):
 
     prefill_capacity_bound: bool
 
+    def _can_refetch_hybrid_tail(self, request: Request, local: int, common: int) -> bool:
+        """Probe a single fresh block when a full attention hit lacks its recurrent state."""
+        params = request.kv_transfer_params or {}
+        if (
+            common >= local
+            or local < self.block_size
+            or local % self.block_size
+            or local not in (request.num_prompt_tokens - 1, request.num_prompt_tokens)
+            or type(self.connector).__name__ != "MooncakePullConnector"
+            or not params.get("do_remote_prefill")
+            or params.get("do_virtual")
+            or not any(params.get("remote_block_ids") or ())
+            or any(
+                params.get(k) is None for k in ("remote_host", "remote_port", "remote_engine_id", "remote_request_id")
+            )
+        ):
+            return False
+
+        # The initial lookup recorded the full local hit. Restore it if the
+        # producer cannot supply exactly one complete block asynchronously.
+        count, async_load = self.connector.get_num_new_matched_tokens(request, local - self.block_size)
+        if async_load and count == self.block_size:
+            return True
+        params["num_computed_tokens"] = local
+        return False
+
     def _is_pending_decoder_cache_rejection(self, request: Request) -> bool:
         """Hook for requests awaiting decoder-local cache-rejection output."""
         return False
@@ -710,14 +736,20 @@ class RecomputeScheduler(Scheduler):
                             num_external_computed_tokens = ext_tokens
 
                         if hit_diverged and num_external_computed_tokens == 0:
-                            # No external tokens back the deeper local hit, so its
-                            # resume boundary would have no valid Mamba state.
-                            # Reconcile to the boundary every group agrees on.
-                            (
-                                new_computed_blocks,
-                                num_new_local_computed_tokens,
-                                request.shared_prefix_boundary,
-                            ) = self.kv_cache_manager.get_computed_blocks(request, max_cache_hit_length)
+                            common = self.kv_cache_manager.get_computed_blocks(request, max_cache_hit_length)
+                            if self._can_refetch_hybrid_tail(request, num_new_local_computed_tokens, common[1]):
+                                # Allocate a writable suffix instead of overwriting a shared block.
+                                num_new_local_computed_tokens -= self.block_size
+                                new_computed_blocks = self.kv_cache_manager.truncate_computed_blocks(
+                                    new_computed_blocks, num_new_local_computed_tokens
+                                )
+                                num_external_computed_tokens = self.block_size
+                                load_kv_async = True
+                            else:
+                                # Without a remote state, resume only at the common boundary.
+                                new_computed_blocks, num_new_local_computed_tokens, request.shared_prefix_boundary = (
+                                    common
+                                )
 
                         connector_prefix_cache_queries = request.num_tokens - num_new_local_computed_tokens
                         connector_prefix_cache_hits = num_external_computed_tokens
