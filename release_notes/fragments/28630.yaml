@@ -6,6 +6,5 @@ entries:
       (PCP) with tensor parallelism. Keep decode context parallelism at 1.
   - category: performance
     text: >-
-      Recurrent layers with the same token layout now share reordering
-      indices during eager PCP prefill. Eligible BF16 GDN prefills also
+      Eligible BF16 GDN prefills with PCP now
       reuse chunk descriptors when request boundaries match.

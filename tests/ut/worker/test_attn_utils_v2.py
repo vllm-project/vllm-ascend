@@ -2744,7 +2744,6 @@ def test_build_attn_metadata_propagates_prefill_and_pcp_context(for_cudagraph_ca
     assert builder.common_attn_metadata is not None
     assert builder.common_attn_metadata.pcp_context is pcp_context
     assert builder.common_attn_metadata.pcp_cache_group_idx == 0
-    assert builder.common_attn_metadata.recurrent_pcp_permutations == (None if for_cudagraph_capture else {})
     assert builder.common_attn_metadata.draft_index == 1
 
 

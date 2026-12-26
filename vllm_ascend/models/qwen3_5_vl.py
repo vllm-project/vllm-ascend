@@ -428,3 +428,26 @@ class AscendQwen3_5MoeForConditionalGeneration(_AscendVLPreprocessMixin, Qwen3_5
     @classmethod
     def get_mamba_state_dtype_from_config(cls, config):
         return gdn_mamba_state_dtype_from_config(config)
+
+    def get_model_state_cls(self):
+        # Match the 397B-A17B text backbone even for renamed or quantized checkpoints.
+        text = self.config.text_config
+        if (
+            getattr(text, "model_type", None) != "qwen3_5_moe_text"
+            or getattr(text, "hidden_size", None) != 4096
+            or getattr(text, "num_hidden_layers", None) != 60
+            or getattr(text, "num_experts", None) != 512
+        ):
+            return None
+
+        # Only an already configured GDN PCP backend needs global token maps.
+        # Resolve after loading so PP stages without GDN retain the default state.
+        from vllm_ascend.attention.gdn_attn_builder import AscendGDNPCPBackend
+
+        for layer in self.language_model.model.layers:
+            gdn = getattr(layer, "linear_attn", None)
+            if gdn is not None and gdn.get_attn_backend() is AscendGDNPCPBackend:
+                from vllm_ascend.models.qwen3_5_pcp import Qwen35Moe397BPCPModelState
+
+                return Qwen35Moe397BPCPModelState
+        return None

@@ -392,3 +392,62 @@ def test_internal_qwen4_mtp_config_has_private_non_recovery_cache(monkeypatch):
     assert draft_cfg.cache_config is not cache
     assert not draft_cfg.cache_config.use_replayssm and not draft_cfg.cache_config.use_kda_recoverssm
     assert target_cfg.cache_config is cache and cache.use_replayssm and cache.use_kda_recoverssm
+
+
+@pytest.mark.parametrize(
+    "override,pcp,selected",
+    [
+        ({}, True, True),
+        ({}, False, False),
+        ({"model_type": "qwen3_5_text"}, True, False),
+        ({"num_hidden_layers": 48}, True, False),
+        ({"hidden_size": 2048}, True, False),
+        ({"num_experts": 256}, True, False),
+    ],
+)
+def test_qwen35_397b_pcp_model_state_selection(override, pcp, selected):
+    from vllm_ascend.attention.gdn_attn_builder import AscendGDNFusedAttentionBackend, AscendGDNPCPBackend
+    from vllm_ascend.models.qwen3_5_pcp import Qwen35Moe397BPCPModelState
+    from vllm_ascend.models.qwen3_5_vl import AscendQwen3_5MoeForConditionalGeneration
+
+    text = NS(model_type="qwen3_5_moe_text", hidden_size=4096, num_hidden_layers=60, num_experts=512)
+    vars(text).update(override)
+    gdn = NS(get_attn_backend=lambda: AscendGDNPCPBackend if pcp else AscendGDNFusedAttentionBackend)
+    model = Mock()
+    model.config.text_config = text
+    model.language_model.model.layers = [NS(), NS(linear_attn=gdn)]
+    state = AscendQwen3_5MoeForConditionalGeneration.get_model_state_cls(model)
+    assert state is (Qwen35Moe397BPCPModelState if selected else None)
+
+
+def test_qwen35_397b_pcp_cache_lifetime(monkeypatch):
+    from vllm.config.compilation import CUDAGraphMode
+
+    from vllm_ascend.attention.gdn_attn_builder import AscendGDNPCPMetadataBuilder
+    from vllm_ascend.models.qwen3_5_pcp import Qwen35Moe397BPCPModelState
+    from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
+
+    state = object.__new__(Qwen35Moe397BPCPModelState)
+    first, second = (object.__new__(AscendGDNPCPMetadataBuilder) for _ in range(2))
+    other = NS()
+    groups = [[NS(metadata_builders=[b], get_metadata_builder=Mock(return_value=b))] for b in (first, second, other)]
+
+    def build(self, batch, mode, *args, **kwargs):
+        assert not hasattr(other, "pcp_permutation_cache")
+        assert first.pcp_permutation_cache is second.pcp_permutation_cache
+        if batch == "error":
+            raise ValueError("metadata build failed")
+        return first.pcp_permutation_cache
+
+    monkeypatch.setattr(AscendMambaHybridModelState, "prepare_attn", build)
+
+    def prepare(mode=CUDAGraphMode.NONE, capture=False, batch="ok"):
+        return state.prepare_attn(batch, mode, (), None, groups, None, for_capture=capture)
+
+    cache = prepare()
+    assert cache == {} and prepare() is not cache
+    assert prepare(CUDAGraphMode.FULL) is None
+    assert prepare(capture=True) is None
+    with pytest.raises(ValueError, match="metadata build failed"):
+        prepare(batch="error")
+    assert first.pcp_permutation_cache is None and second.pcp_permutation_cache is None

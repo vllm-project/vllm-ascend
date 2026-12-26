@@ -734,8 +734,8 @@ def test_connector_observes_updated_gdn_state_for_each_compiled_call():
 
 
 def test_recurrent_pcp_permutations_shared_only_for_same_layout_and_step():
-    def attach(context, cache, group):
-        builder = SimpleNamespace(
+    def make_builder():
+        return SimpleNamespace(
             pcp_size=2,
             pcp_rank=0,
             head_parallel_size=4,
@@ -747,8 +747,12 @@ def test_recurrent_pcp_permutations_shared_only_for_same_layout_and_step():
             _pcp_scatter_mask=torch.zeros(8, dtype=torch.bool),
             _pcp_logical_idx=torch.arange(8),
         )
+
+    def attach(context, cache, group, builder=None):
+        builder = builder or make_builder()
+        builder.pcp_permutation_cache = cache
         return recurrent_pcp.PCPRecurrentMetadataBuilderMixin._attach_pcp(
-            builder, SimpleNamespace(group=group), context, cache
+            builder, SimpleNamespace(group=group), context
         )
 
     restore = torch.tensor([0, 3, 1, 4, 2])
@@ -758,8 +762,9 @@ def test_recurrent_pcp_permutations_shared_only_for_same_layout_and_step():
         hidden_restore_idx=restore,
         local_token_indices=torch.tensor([0, 2, 4]),
     )
-    cache = {}
-    first = attach(context, cache, 0)
+    cache: dict[tuple, tuple[torch.Tensor, ...]] = {}
+    owner = make_builder()
+    first = attach(context, cache, 0, owner)
     for group in (1, 2):
         other = attach(context, cache, group)
         assert other.group == group
@@ -767,7 +772,8 @@ def test_recurrent_pcp_permutations_shared_only_for_same_layout_and_step():
             assert getattr(first, "pcp_" + name) is getattr(other, "pcp_" + name)
     assert first.pcp_scatter_mask.tolist() == [True] * 5 + [False] * 3
     context.local_token_indices = torch.tensor([1, 3])
-    distinct = attach(context, cache, 3)
+    distinct = attach(context, cache, 3, owner)
+    assert first.pcp_local_mask.tolist() == [True, True, True]
     assert distinct.pcp_local_mask.tolist() == [True, True, False]
     restore.copy_(torch.arange(5))
     refreshed = attach(context, {}, 0)
