@@ -241,6 +241,56 @@ class AscendSFAIndexerMetadata:
     qli_inputs: QLIMetadata | None = None
     # Temporary full-history read addresses; persistent cache writes stay sharded.
     kv_gather_block_ids: torch.Tensor | None = None
+    use_fp32_local_candidates: bool = False
+
+    def build_sharded_qli_metadata(
+        self,
+        query_start_loc: torch.Tensor,
+        seq_lens: torch.Tensor,
+        *,
+        num_heads_q: int,
+        head_dim: int,
+        topk: int,
+        **dcp_kwargs: Any,
+    ) -> torch.Tensor:
+        if not self.use_fp32_local_candidates:
+            return DeviceOperator.build_indexer_local_metadata(
+                query_start_loc, seq_lens, num_heads_q=num_heads_q, head_dim=head_dim, topk=topk, **dcp_kwargs
+            )
+        # Local candidates use per-query visible lengths for causality. The
+        # operator's metadata must use the same unmasked local layout.
+        return torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(
+            num_heads_q,
+            1,
+            head_dim,
+            topk,
+            2,
+            cu_seqlens_q=query_start_loc,
+            seqused_k=seq_lens,
+            batch_size=seq_lens.shape[0],
+            max_seqlen_q=-1,
+            max_seqlen_k=-1,
+            layout_q="TND",
+            layout_k="PA_BBND",
+            mask_mode=0,
+            cmp_ratio=1,
+        )
+
+
+def _use_kimi_fp32_candidates(config: VllmConfig) -> bool:
+    """On A3, avoid rounding per-owner scores to BF16 before global Top-K."""
+    text = config.model_config.hf_text_config
+    parallel = config.parallel_config
+    return (
+        parallel.prefill_context_parallel_size == 1
+        and parallel.decode_context_parallel_size == 16
+        and getattr(text, "model_type", None) in ("kimi_linear", "kimi_k31")
+        and getattr(text, "index_n_heads", getattr(text, "index_num_heads", None)) == 32
+        and getattr(text, "index_head_dim", None) == 128
+        and getattr(text, "index_topk", None) == 2048
+        and config.attention_config.indexer_kv_dtype == "int8"
+        and get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
+    )
 
 
 class AscendSFAIndexerCache(DeepseekV32IndexerCache):
@@ -907,7 +957,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                     cp_rank=group.rank_in_group,
                     cp_interleave=self._parallel_config.cp_kv_cache_interleave_size,
                 )
-            metadata = DeviceOperator.build_indexer_local_metadata(
+            metadata = indexer_metadata.build_sharded_qli_metadata(
                 cu_seqlens_q,
                 seqused_k,
                 num_heads_q=self.n_head,
@@ -1191,7 +1241,10 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                     initialize_outputs=pack_visible_lengths is None,
                     **indexer_metadata.qli_dcp_args,
                 )
-            elif get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE):
+            elif (
+                not indexer_metadata.use_fp32_local_candidates
+                and get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
+            ):
                 # With no usable row metadata, QLI prefills rows it may leave
                 # untouched; pack still rejects negative IDs/nonfinite scores.
                 indices, scores = DeviceOperator.indexer_select_dcp_candidates(
@@ -1212,7 +1265,13 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                     topk=self.topk_tokens,
                 )
             else:
-                assert indexer_metadata.local_visible_lengths is not None
+                local_visible = indexer_metadata.local_visible_lengths
+                if indexer_metadata.use_fp32_local_candidates:
+                    # Graph buffers can extend beyond this query bucket.
+                    local_visible = pack_visible_lengths
+                    if local_visible is None:
+                        raise ValueError("Kimi local QLI requires one visible length per query row")
+                assert local_visible is not None
                 indices, scores = DeviceOperator.indexer_select_local_candidates(
                     q_li.view(*q_li_shape_ori),
                     weights,
@@ -1222,7 +1281,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                     cu_seqlens_q,
                     seqused_k,
                     q_li_scale,
-                    indexer_metadata.local_visible_lengths,
+                    local_visible,
                     qli_metadata=qli_metadata,
                     topk=self.topk_tokens,
                 )
@@ -1346,6 +1405,13 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
 
         self.use_sharded_dcp = enable_sfa_dcp_sharded_indexer(vllm_config)
         self.use_native_dcp_qli = self.use_sharded_dcp and DeviceOperator.native_dcp_indexer
+        self._fp32_local_candidates = (
+            self.use_sharded_dcp and not self.use_native_dcp_qli and _use_kimi_fp32_candidates(vllm_config)
+        )
+        if self._fp32_local_candidates:
+            from vllm.logger import init_logger
+
+            init_logger(__name__).info_once("Kimi DCP indexer enabled local FP32 candidate scores")
         qli_config = (
             None
             if self.use_sharded_dcp
@@ -1642,7 +1708,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             # Keep the operator output itself: no extra copy into a persistent
             # output buffer. FULL capture retains this allocation and replays
             # the producer before its consumers; eager keeps it in metadata.
-            metadata.qli_metadata = DeviceOperator.build_indexer_local_metadata(
+            metadata.qli_metadata = metadata.build_sharded_qli_metadata(
                 metadata.query_start_loc,
                 metadata.actual_seq_lengths_key,
                 num_heads_q=num_heads_q,
@@ -1931,6 +1997,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             uses_pcp_sharded_layout=is_pcp_sharded,
             local_visible_lengths=local_visible,
             qli_dcp_args=qli_dcp_args,
+            use_fp32_local_candidates=self._fp32_local_candidates and local_visible is not None,
             query_start_loc=query_start_loc,
             kv_gather_block_ids=kv_gather_block_ids,
         )
