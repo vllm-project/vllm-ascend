@@ -398,10 +398,14 @@ def test_context_chunks_cover_each_request_without_exceeding_workspace(contexts)
         assert offset == context
 
 
-@pytest.mark.parametrize("dcp_size,interleave", [(2, 1), (4, 4), (4, 128)])
+@pytest.mark.parametrize("dcp_size,interleave", [(2, 1), (2, 128), (4, 4), (4, 128)])
 @pytest.mark.parametrize("use_pcp", [False, True])
 def test_packed_chunks_reorg_covers_each_history_once(dcp_size, interleave, use_pcp):
     global_lens = [1300, 0, 39, 900, 17]
+    if use_pcp and interleave == 128:
+        # Check empty shards and both sides of a virtual block against the original token positions.
+        block = dcp_size * interleave
+        global_lens.extend([23, block - 1, block, block + 1])
     mapping = [row for row in range(len(global_lens)) for _ in range(2)] if use_pcp else list(range(len(global_lens)))
     histories = [max(0, global_lens[row] - (index % 2) * 7) for index, row in enumerate(mapping)]
     if not use_pcp:

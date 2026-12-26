@@ -1127,6 +1127,7 @@ class TestPCPSampling(TestCase):
                     speculator.draft_attn_layer_names = {"draft.attn"}
                     manager.set_speculator(speculator)
                 batch = _make_policy_batch([1] * 6, [False] * 6)
+                request_ids = batch.req_ids.copy()
                 batch.is_dummy = False
                 if padded:
                     batch.num_tokens_after_padding = 8
@@ -1138,6 +1139,7 @@ class TestPCPSampling(TestCase):
                 if not strided:
                     hidden = hidden.contiguous()
                 self.assertEqual(local.num_tokens, len(hidden))
+                self.assertEqual(local.req_ids, request_ids[::2])
                 aux = [hidden + 1000] if method else None
 
                 def gather(value, dim, hidden=hidden):
@@ -1155,6 +1157,7 @@ class TestPCPSampling(TestCase):
                 if padded and not method:
                     expected = torch.cat([expected, hidden.new_zeros((2, 4))])
                 torch.testing.assert_close(restored, expected)
+                self.assertEqual(sampling.req_ids, request_ids)
                 self.assertEqual(sampling.num_tokens_after_padding, len(expected))
                 self.assertEqual(sampling.query_start_loc.tolist(), list(range(len(expected) + 1)))
                 self.assertEqual(sampling.query_start_loc_np.tolist(), sampling.query_start_loc.tolist())

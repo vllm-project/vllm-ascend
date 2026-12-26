@@ -21,11 +21,9 @@ from unittest.mock import patch
 import pytest
 from transformers import AutoTokenizer
 from vllm import SamplingParams
-from vllm.utils.network_utils import get_open_port
 from vllm.v1.metrics.reader import Counter, Vector
 
-from tests.e2e.common.kv_pool.config import MemcacheKVPoolConfig
-from tests.e2e.common.single_node.kv_pool_runtime import SingleNodeMemcacheManager
+from tests.e2e.common.cp_test_utils import start_cp_memcache_pool
 from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
 from tests.e2e.pull_request.kv_pool_watch import (
     POOL_SECRET,
@@ -71,35 +69,6 @@ EXPECTED_OUTPUT_PREFIXES = {
     "The future of AI is": "The future of AI is not just about technology;",
 }
 
-POOL_KV_TRANSFER_CONFIG = {
-    "kv_connector": "AscendStoreConnector",
-    "kv_role": "kv_both",
-    "kv_connector_extra_config": {
-        "backend": "memcache",
-        "lookup_rpc_port": "1",
-        "use_layerwise": False,
-    },
-}
-
-
-def _build_memcache_pool_config() -> MemcacheKVPoolConfig:
-    return MemcacheKVPoolConfig(
-        standalone_dram_size="20GB",  # TP2 x PCP2 x 5GB
-        meta_service_port=get_open_port(),
-        config_store_port=get_open_port(),
-        config={
-            "meta": {"ock.mmc.log_level": "error"},
-            "local": {
-                "ock.mmc.log_level": "error",
-                "ock.mmc.local_service.world_size": 256,
-                "ock.mmc.local_service.protocol": "device_sdma",
-                # Per-die DRAM: 5GB x 4 local services = 20GB total.
-                "ock.mmc.local_service.dram.size": "5GB",
-            },
-        },
-    )
-
-
 CASE_NAME = "dsv4_pcp2_mtp_pool_watch"
 
 
@@ -139,9 +108,7 @@ def _leg(use_pool: bool, case_name: str):
             },
         )
         if use_pool:
-            pool = stack.enter_context(SingleNodeMemcacheManager(_build_memcache_pool_config(), case_name))
-            stack.enter_context(patch.dict(os.environ, pool.server_envs))
-            kwargs["kv_transfer_config"] = POOL_KV_TRANSFER_CONFIG
+            kwargs["kv_transfer_config"] = start_cp_memcache_pool(stack, case_name)
         print(f"[kv_pool_leg] {case_name} pool={use_pool}", flush=True)
         yield stack.enter_context(VllmRunner(MODEL, **kwargs))
 
