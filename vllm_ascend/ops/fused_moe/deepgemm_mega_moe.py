@@ -107,7 +107,8 @@ class DeepGemmExperts:
             raise ValueError("DeepGEMM symmetric scratch does not support overlapping microbatches")
         if config.lora_config is not None:
             raise ValueError("DeepGEMM fused experts do not support MoE LoRA")
-        rl_config = get_ascend_config().rl_config
+        ascend_config = get_ascend_config()
+        rl_config = ascend_config.rl_config
         # Extra cleanup tears down HCCL, and MegaMoE wake-up does not rebuild the symmetric buffer.
         if rl_config.enabled and rl_config.sleep_mode_extra_cleanup:
             raise ValueError("DeepGEMM MegaMoE does not support RL sleep_mode_extra_cleanup. Disable extra cleanup.")
@@ -133,13 +134,22 @@ class DeepGemmExperts:
         self.topk = moe.experts_per_token
         self.activation_clamp = moe.swiglu_limit
         self.max_tokens = config.scheduler_config.max_num_batched_tokens
+        deep_gemm = load_deepgemm()
+        self.use_activation_4bit = is_optimized_deepgemm_mega_moe_requested(config)
+        moonep = ascend_config.enable_moonep
+        moe_runtime = deep_gemm
+        if moonep:
+            if not 2 <= group.world_size <= 16:
+                raise ValueError("MoonEP requires 2 to 16 EP ranks")
+            if not callable(getattr(deep_gemm._C, "get_mega_moe_balance_metrics", None)):
+                raise RuntimeError(
+                    f"MoonEP requires a patched DeepGEMM-Ascend wheel. Loaded {deep_gemm.__file__}. "
+                    "Check whether vllm_ascend_kernels.deep_gemm shadows the standalone wheel."
+                )
         transfer = config.kv_transfer_config
         # Select one mode for the EP group from its configured role and capacity.
         decode_only = transfer is not None and transfer.kv_role == "kv_consumer"
         self._mode_kwargs = {"low_latency": True} if decode_only and self.max_tokens < _LOW_LATENCY_TOKEN_LIMIT else {}
-        deep_gemm = load_deepgemm()
-        self.use_activation_4bit = is_optimized_deepgemm_mega_moe_requested(config)
-        moe_runtime = deep_gemm
         if self.use_activation_4bit:
             try:
                 import deep_gemm_pod  # type: ignore[import-not-found]
@@ -160,6 +170,9 @@ class DeepGemmExperts:
         # dependency's public base= API, which checks group and capacity.
         key = (self.num_experts, self.topk, self.hidden, self.intermediate, self.max_tokens, self.num_shared_experts)
         cache_name = "_pod_a4w4_buffers" if self.use_activation_4bit else "_deepgemm_mega_moe_buffers"
+        if moonep:
+            # The base allocation and all draft views must share the same workspace layout.
+            cache_name = "_deepgemm_moonep_buffers"
         buffers = getattr(group, cache_name, None)
         if buffers is None:
             buffers = {}
@@ -167,10 +180,13 @@ class DeepGemmExperts:
         new_buffer = key not in buffers
         if new_buffer:
             base = next(iter(buffers.values()), None)
+            options: dict[str, torch.dtype | bool] = {}
             if self.use_activation_4bit and base is None:
                 # Match the existing 32-block DeepGEMM launch grid.
                 moe_runtime.set_num_sms(32)
-            options = {"input_dtype": torch.int8} if self.use_activation_4bit and base is None else {}
+                options["input_dtype"] = torch.int8
+            if moonep:
+                options["load_balance"] = True
             buffer = moe_runtime.SymmBuffer(
                 group.device_group,
                 self.num_experts,
@@ -200,6 +216,12 @@ class DeepGemmExperts:
                 buffers[key].buffer.nbytes,
                 base is not None,
             )
+            if moonep:
+                logger.info_once(
+                    "DeepGEMM MegaMoE: load_balance=True EP=%d runtime=%s",
+                    group.world_size,
+                    deep_gemm.__file__,
+                )
             if self.use_activation_4bit:
                 logger.info("POD A4W4 URMA V0 buffer ready: experts=%d topk=%d", self.num_experts, self.topk)
         self.buffer = buffers[key]

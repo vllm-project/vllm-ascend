@@ -1,0 +1,18 @@
+pr: 28430
+entries:
+  - category: feature
+    text: >-
+      Users can now enable MoonEP dynamic expert load balancing for the
+      `deep_gemm_mega_moe` backend on A5 by setting `enable_moonep: true` in
+      `--additional-config` (disabled by default). Requires TP1,
+      `--enable-expert-parallel` with 2–16 EP ranks, and a MoonEP-enabled
+      `deep-gemm-ascend` wheel.
+    hardware: [A5]
+  - category: performance
+    text: >-
+      Enabling `enable_moonep: true` with `deep_gemm_mega_moe` on 8× Ascend
+      950DT (DP8 + EP8 + TP1, colocated, 16K-token prefill at concurrency 32)
+      improves DeepSeek-V4.1-Flash steady-state prompt throughput by ~11.6%
+      and reduces mean TTFT by ~10.2%.
+    model: DeepSeek-V4.1-Flash
+    hardware: [A5]
