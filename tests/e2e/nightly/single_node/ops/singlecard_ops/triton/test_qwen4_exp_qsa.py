@@ -62,6 +62,30 @@ requires_qsa_devices = pytest.mark.skipif(
 
 
 @requires_qsa_devices
+@torch.no_grad()
+def test_gbsa_preparation_dynamic_rows():
+    # Keep the request table fixed while changing the grid and the per-head stride.
+    table = torch.arange(32, dtype=torch.int32, device="npu").reshape(8, 4)
+    lengths = torch.full((8,), 128, dtype=torch.int32, device="npu")
+    for rows in (8, 1, 3):
+        compact = torch.full((rows, 35), -1, dtype=torch.int32, device="npu")
+        compact[:, :32] = torch.arange(32, dtype=torch.int32, device="npu")
+        requests = torch.arange(rows, dtype=torch.int32, device="npu")
+        positions = (requests + 1).long() * 4 - 1
+        sparse, counts, visible, cu_query, pages = prepare_qsa_gbsa_inputs(
+            compact, positions, lengths, requests, table, 2
+        )
+        expected_counts = torch.arange(1, rows + 1, dtype=torch.int32)
+        groups = torch.arange(32, dtype=torch.int32)
+        expected = torch.where(groups < expected_counts[:, None], groups, -1)
+        torch.testing.assert_close(sparse.cpu(), expected.expand(2, -1, -1))
+        torch.testing.assert_close(counts.cpu(), expected_counts.expand(2, -1))
+        torch.testing.assert_close(visible.cpu(), expected_counts * 4)
+        torch.testing.assert_close(cu_query.cpu(), torch.arange(rows + 1))
+        torch.testing.assert_close(pages.cpu(), table[:rows].cpu())
+
+
+@requires_qsa_devices
 @pytest.mark.parametrize("groups", [31, 128, 511, 512])
 @pytest.mark.parametrize("sort_complete_groups", [False, True])
 @torch.no_grad()

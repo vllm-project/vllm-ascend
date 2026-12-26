@@ -37,7 +37,6 @@ def _prepare_qsa_gbsa_rows_kernel(
     length_stride,
     request_stride,
     requests_count,
-    rows,
     table_columns,
     COMPRESS_RATIO: tl.constexpr,
     GROUPS: tl.constexpr,
@@ -50,6 +49,8 @@ def _prepare_qsa_gbsa_rows_kernel(
     WRITE_USED_Q: tl.constexpr,
 ):
     row = tl.program_id(0)
+    # The grid already has one program per row. Avoid specializing a scalar rows argument for rows == 1.
+    rows = tl.num_programs(0)
     columns = tl.arange(0, GROUP_BLOCK)
     request = tl.load(requests + row * request_stride).to(tl.int64)
     # Match torch indexing for negative request IDs. Callers must provide in-range IDs.
@@ -120,7 +121,7 @@ def _prepare_qsa_gbsa_rows_kernel(
     if not REQUEST_LAYOUT:
         tl.store(cu_query + row, row.to(tl.int64))
         if row == 0:
-            tl.store(cu_query + rows, rows)
+            tl.store(cu_query + rows, rows.to(tl.int64))
         page_columns = tl.arange(0, TABLE_BLOCK)
         stored_page = tl.load(
             table + request * table_row_stride + page_columns * table_column_stride,
@@ -220,7 +221,6 @@ def prepare_qsa_gbsa_inputs(
         seq_lens.stride(0),
         token_to_req.stride(0),
         block_table.shape[0],
-        rows,
         columns,
         COMPRESS_RATIO=GBSA_COMPRESS_RATIO,
         GROUPS=groups,
