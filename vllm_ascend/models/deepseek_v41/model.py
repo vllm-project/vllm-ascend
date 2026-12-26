@@ -1564,6 +1564,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         )
         self.engram_layout = EngramLayout.from_config(config) if self.has_engram else None
         self.engram_offload_pool = None
+        self._engram_cpu_gather_min_tokens = get_ascend_config().engram_cpu_gather_min_tokens
         shared_config = get_ascend_config().shared_engram
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None
         shared_config = shared_config if isinstance(shared_config, SharedEngramConfig) else None
@@ -1857,6 +1858,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         mask_ready_event=None,
         valid_token_count=None,
         direct_packed=False,
+        stage_shared_rows=False,
     ):
         """Hash on device with upstream NgramHashState, then look up head shards.
 
@@ -2047,17 +2049,30 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                 direct = output_buffers is not None and tables[0].dp_size == 1 and tables[0].tp_size == 1
                 if not direct:
                     batch_values = reader.lookup_layers(tables, gathered, cpu_hashes)
+            stage = (
+                stage_shared_rows
+                and reader is None
+                and output_buffers is not None
+                and self.engram_dp_shared_memory
+                and 0 < self._engram_cpu_gather_min_tokens <= gathered.shape[0]
+                and all(table.can_stage_shared_rows() for table in tables)
+            )
+            # One blocking D2H for all layers. Keep graphs and small steps on UVA.
+            staged_hashes = gathered.cpu() if stage else None
             for slot, (layer_id, table) in enumerate(zip(layer_ids, tables)):
                 lookup_options = {} if cpu_hashes is None else {"cpu_ids": cpu_hashes[:, slot]}
                 direct = output_buffers is not None and table.dp_size == 1 and table.tp_size == 1
                 if direct:
                     target = output_buffers[layer_id]
                     count = hashes.shape[0]
-                    table.lookup(
-                        gathered[:, slot].contiguous(),
-                        target[:count].view(count, table.n_hash_cols, table.dim),
-                        **lookup_options,
-                    )
+                    if staged_hashes is not None:
+                        table.stage_shared_rows(staged_hashes[:, slot], target[:count])
+                    else:
+                        table.lookup(
+                            gathered[:, slot].contiguous(),
+                            target[:count].view(count, table.n_hash_cols, table.dim),
+                            **lookup_options,
+                        )
                     target[count:output_tokens].zero_()
                     lookups[layer_id] = target
                 else:
@@ -2383,6 +2398,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
             output_tokens=output_tokens,
             mask_output_buffer=graph_inputs["engram_mask"],
             mask_ready_event=graph_inputs.get("engram_mask_ready_event"),
+            stage_shared_rows=cg_mode == CUDAGraphMode.NONE and not force_dummy and token_indices is None,
         )
         if not overlap:
             prepare()

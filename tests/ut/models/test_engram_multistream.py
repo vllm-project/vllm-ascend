@@ -199,8 +199,21 @@ def test_failed_graph_preparation_clears_unconsumed_events_after_join(runtime):
 
 
 @pytest.mark.parametrize("participates", [False, True])
-def test_shared_direct_lookup_writes_contiguous_ids_and_clears_padding(runtime, monkeypatch, participates):
+@pytest.mark.parametrize(
+    "mode,minimum,stage",
+    [
+        (None, 0, False),
+        (CUDAGraphMode.NONE, 0, False),
+        (CUDAGraphMode.NONE, 3, False),
+        (CUDAGraphMode.NONE, 2, True),
+        (CUDAGraphMode.FULL, 2, False),
+    ],
+)
+def test_shared_direct_lookup_writes_contiguous_ids_and_clears_padding(
+    runtime, monkeypatch, participates, mode, minimum, stage
+):
     model = make_model()
+    model._engram_cpu_gather_min_tokens = minimum
     model.engram_dp_shared_memory = True
     hashes = torch.arange(2 * 2 * 4).reshape(2, 2, 4)
     model.engram_hash = Mock()
@@ -217,6 +230,12 @@ def test_shared_direct_lookup_writes_contiguous_ids_and_clears_padding(runtime, 
             torch.testing.assert_close(ids, hashes[:, slot])
             output.copy_(ids[:, :, None].expand(-1, -1, 2))
 
+        def stage_rows(ids, output, slot=slot):
+            torch.testing.assert_close(ids, hashes[:, slot])
+            output.copy_(ids[:, :, None].expand(-1, -1, 2).flatten(1))
+
+        table.can_stage_shared_rows = lambda: True
+        table.stage_shared_rows = Mock(side_effect=stage_rows)
         table.lookup = Mock(side_effect=lookup)
     binding = model.prepare_engram_graph_inputs(4, prime=False)
     for tensor in binding["engram_lookups"].values():
@@ -225,11 +244,15 @@ def test_shared_direct_lookup_writes_contiguous_ids_and_clears_padding(runtime, 
         torch.tensor([1, 2]),
         torch.arange(2),
         4,
+        cg_mode=mode,
         query_start_loc=torch.tensor([0, 2] if participates else [0]),
         block_table=torch.zeros((1 if participates else 0, 1), dtype=torch.int32),
     )
     for slot, layer in enumerate((1, 2)):
         rows = result["engram_lookups"][layer]
+        table = model.layers[layer].engram.embed_tokens
+        assert table.stage_shared_rows.call_count == int(stage and participates)
+        assert table.lookup.call_count == int(not stage and participates)
         if participates:
             torch.testing.assert_close(rows[:2], hashes[:, slot, :, None].expand(-1, -1, 2).flatten(1).bfloat16())
         else:

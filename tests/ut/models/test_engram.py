@@ -26,6 +26,7 @@ pytest.importorskip(
 from vllm.model_executor.model_loader import weight_utils
 from vllm.models.deepseek_v41.common import engram as upstream_engram
 
+from vllm_ascend.ascend_config import AscendConfig
 from vllm_ascend.models.deepseek_v41.engram import embedding as embedding_mod
 from vllm_ascend.models.deepseek_v41.engram import npu
 from vllm_ascend.models.deepseek_v41.engram.common import engram_gate, load_engram_rotation_block
@@ -1140,3 +1141,84 @@ def test_update_payload_must_be_the_full_table(monkeypatch):
 
     with pytest.raises(ValueError, match="must be the full table"):
         table._weight_loader(table.weight, shard)
+
+
+def test_stage_shared_rows_masks_invalid_ids_and_uses_dense_offsets(monkeypatch):
+    codes = torch.arange(3 * 64, dtype=torch.uint8).view(3, 64)
+    scales = torch.arange(6, dtype=torch.uint8).view(3, 2)
+    table = SimpleNamespace(
+        storage_dtype=torch.float8_e4m3fn,
+        vocab_end_idx=3,
+        n_hash_cols=2,
+        dim=64,
+        _codes_uva=object.__new__(npu.SharedUvaBuffer),
+        _scales_uva=object.__new__(npu.SharedUvaBuffer),
+    )
+    table._codes_uva.tensor = codes.view(table.storage_dtype)
+    table._scales_uva.tensor = scales
+    ids = torch.tensor([[[2, -1], [1, 0]], [[3, 2], [0, 0]]])[:, 0]
+    original = ids.clone()
+    out = torch.empty((2, 128), dtype=torch.bfloat16)
+    gather = Mock()
+    monkeypatch.setattr(embedding_mod, "gather_dequantize_engram_int8", gather)
+    empty = torch.empty
+
+    def unpinned(shape, *, dtype, device, pin_memory):
+        assert pin_memory and device == "cpu"
+        return empty(shape, dtype=dtype)
+
+    monkeypatch.setattr(torch, "empty", unpinned)
+    embedding_mod.AscendParallelEngramEmbedding.stage_shared_rows(table, ids, out)
+    weight, groups, offsets, width = gather.call_args.args
+    assert torch.equal(ids, original)
+    assert torch.equal(weight.view(torch.uint8)[[0, 3]], codes[[2, 2]])
+    assert torch.count_nonzero(weight.view(torch.uint8)[1:3]) == 0
+    assert torch.equal(groups[[0, 3]], scales[[2, 2]])
+    assert torch.all(groups[1:3] == 127)
+    assert offsets.tolist() == [[0, 1], [2, 3]]
+    assert width == 64 and gather.call_args.kwargs["output"].data_ptr() == out.data_ptr()
+
+
+def test_shared_engram_optimization_defaults_and_validation():
+    kwargs = dict(sparse_kv_offload_config=SimpleNamespace(enabled=False))
+    cfg = AscendConfig(**kwargs)
+    assert cfg.engram_cpu_gather_min_tokens == 0
+    enabled = AscendConfig(engram_cpu_gather_min_tokens=1024, **kwargs)
+    assert enabled.engram_cpu_gather_min_tokens == 1024
+    with pytest.raises(ValueError, match="engram_cpu_gather_min_tokens"):
+        AscendConfig(engram_cpu_gather_min_tokens=-1, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"tp_size": 2},
+        {"dp_size": 2},
+        {"part_n_hash_cols": 1},
+        {"vocab_start_idx": 64},
+        {"block_size": 64},
+        {"storage_dtype": torch.int8},
+        {"_shared_group": None},
+        {"_shared_group": SimpleNamespace(world_size=1)},
+        {"_codes_uva": None},
+        {"_scales_uva": None},
+    ],
+)
+def test_cpu_gather_requires_complete_shared_mxfp8_tables(overrides):
+    table = SimpleNamespace(
+        tp_size=1,
+        dp_size=1,
+        head_start=0,
+        vocab_start_idx=0,
+        n_hash_cols=2,
+        part_n_hash_cols=2,
+        block_size=32,
+        storage_dtype=torch.float8_e4m3fn,
+        _shared_group=SimpleNamespace(world_size=2),
+        _codes_uva=object.__new__(npu.SharedUvaBuffer),
+        _scales_uva=object.__new__(npu.SharedUvaBuffer),
+    )
+    can_stage = embedding_mod.AscendParallelEngramEmbedding.can_stage_shared_rows
+    assert can_stage(table)
+    vars(table).update(overrides)
+    assert not can_stage(table)
