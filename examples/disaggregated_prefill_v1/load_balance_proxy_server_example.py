@@ -935,7 +935,12 @@ async def lifespan(_app: FastAPI):
     runtime = None
 
 
-app = FastAPI(lifespan=lifespan)
+app = FastAPI(
+    lifespan=lifespan,
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
+)
 
 
 def create_app():

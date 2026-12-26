@@ -621,7 +621,12 @@ def with_cancellation(handler_func):
     return wrapper
 
 
-app = FastAPI(lifespan=lifespan)
+app = FastAPI(
+    lifespan=lifespan,
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
+)
 
 
 async def send_request_to_service(
