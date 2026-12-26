@@ -45,7 +45,7 @@ def query_block_hits(backend: Backend, keys_by_block: list[list[str]], max_trans
     """Query a cache group's physical keys in batches, then require every shard of each block."""
     all_keys = [key for block_keys in keys_by_block for key in block_keys]
     if not all_keys:
-        return []
+        return [True] * len(keys_by_block)
 
     keys_per_block = max(len(block_keys) for block_keys in keys_by_block)
     batch_size = max_transfer_blocks * keys_per_block if max_transfer_blocks > 0 else len(all_keys)

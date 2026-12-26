@@ -42,11 +42,16 @@ class _FakeBackend:
 
 
 class TestQueryBlockHits(unittest.TestCase):
-    def test_empty_input_returns_empty_without_backend_call(self):
+    def test_empty_input_returns_one_result_per_block_without_backend_call(self):
         backend = _FakeBackend([])
         self.assertEqual(query_block_hits(backend, []), [])
-        self.assertEqual(query_block_hits(backend, [[], []]), [])
+        self.assertEqual(query_block_hits(backend, [[], []]), [True, True])
         self.assertEqual(backend.calls, [])
+
+    def test_empty_block_alongside_non_empty_block_counts_as_hit(self):
+        backend = _FakeBackend([[True]])
+        self.assertEqual(query_block_hits(backend, [[], ["a"]]), [True, True])
+        self.assertEqual(backend.calls, [["a"]])
 
     def test_all_shards_must_be_readable(self):
         backend = _FakeBackend([[True, True, False]])
@@ -91,6 +96,7 @@ class TestRequireAlignedBatchResults(unittest.TestCase):
             ("float", [1.5], ["a"], "non-integer batch results"),
             ("str", ["1"], ["a"], "non-integer batch results"),
             ("short", [1], ["a", "b"], "returned 1 results for 2 keys"),
+            ("long", [1, 2], ["a"], "returned 2 results for 1 keys"),
         ]
         for name, results, keys, message in cases:
             with self.subTest(case=name):
