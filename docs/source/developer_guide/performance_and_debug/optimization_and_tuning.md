@@ -152,7 +152,7 @@ export ATB_OPSRUNNER_KERNEL_CACHE_GLOBAL_COUNT=64
 
     - Increasing the number of slots improves the cache hit rate but reduces lookup efficiency, and decreasing the number of slots does the opposite. Tune this against your own workload instead of always maximizing it.
     - The upstream CANN documentation advises using the default values where possible, notes that changing them affects both performance and accuracy, and warns that these variables may be removed in later releases. Treat them as an escape hatch for shape-diverse workloads such as multimodal serving rather than a general-purpose setting.
-    - The on-disk kernel cache is not guaranteed to be reused across processes, so a freshly started process may still pay the first-launch cost for shapes that a previous process already compiled.
+    - The ATB ops-runner kernel cache is entirely in-memory and is not shared or reused across processes. A freshly started process always starts with an empty cache and must load or compile the kernels again, although the CANN on-disk compiler cache (when enabled) can reduce the first-launch compilation cost.
 
 ### 4. Kernel Optimization
 
