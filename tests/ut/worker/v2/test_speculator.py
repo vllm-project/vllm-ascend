@@ -34,7 +34,7 @@ from vllm_ascend.distributed.eplb.tensor_ops import make_allgather_mask
 from vllm_ascend.ops.fused_moe import routed_experts as experts
 from vllm_ascend.quantization.methods.w8a8 import w8a8_mxfp8 as mxfp8
 from vllm_ascend.quantization.quant_type import QuantType
-from vllm_ascend.utils import pad_num_tokens, vllm_version_is
+from vllm_ascend.utils import pad_num_tokens
 from vllm_ascend.worker.v2.input_batch import AscendInputBuffers
 from vllm_ascend.worker.v2.spec_decode.draft_metadata import draft_metadata_request_count
 from vllm_ascend.worker.v2.spec_decode.mtp.speculator import AscendMTPSpeculator
@@ -934,7 +934,7 @@ def test_capture_single_step_only_captures_prefill():
     speculator.decode_cudagraph_manager.capture.assert_not_called()
 
 
-@pytest.mark.parametrize("verification_width", [3] if vllm_version_is("0.35.0") else [3, 0])
+@pytest.mark.parametrize("verification_width", [3, 0])
 @pytest.mark.parametrize("supports_update", [False, True])
 def test_capture_multi_step_respects_target_verification(verification_width, supports_update):
     """A prefill producer can keep a multi-step drafter but verify no drafts."""

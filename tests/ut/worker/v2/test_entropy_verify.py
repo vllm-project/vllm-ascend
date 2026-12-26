@@ -7,7 +7,6 @@ import pytest
 import torch
 
 from vllm_ascend.ascend_config import RejectionSamplerConfig
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.spec_decode import rejection_sampler_utils as utils
 
 
@@ -152,7 +151,7 @@ def test_raw_draft_tensor_flows_to_kernels(inputs, launches):
     utils.rejection_sample(**inputs, use_entropy_verify=False)
     call = launches["_compute_block_stats_kernel"].call_args
     assert call.args[12] is draft
-    assert call.args[15 if vllm_version_is("0.35.0") else 16] is None
+    assert call.args[16] is None
     assert call.kwargs["HAS_DRAFT_LOGITS"] is True
 
 
@@ -169,7 +168,7 @@ def test_unsharded_draft_logits_cache_values_flow_to_kernels(inputs, launches):
     utils.rejection_sample(**inputs, use_entropy_verify=False)
     call = launches["_compute_block_stats_kernel"].call_args
     assert call.args[12] is draft
-    assert call.args[15 if vllm_version_is("0.35.0") else 16] is None
+    assert call.args[16] is None
 
 
 def test_narrower_draft_vocab_launches_match_upstream_lane(inputs, launches):
@@ -183,10 +182,7 @@ def test_narrower_draft_vocab_launches_match_upstream_lane(inputs, launches):
     ):
         launches[name].assert_called_once()
         args = launches[name].call_args.args
-        if vllm_version_is("0.35.0"):
-            assert args[draft_width_index] is None
-        else:
-            assert args[draft_width_index] == 2
-            assert args[draft_width_index + 1] is None
+        assert args[draft_width_index] == 2
+        assert args[draft_width_index + 1] is None
     stats_args = launches["_compute_block_stats_kernel"].call_args.args
-    assert stats_args[-2] == (2 if vllm_version_is("0.35.0") else 3)
+    assert stats_args[-2] == 3
