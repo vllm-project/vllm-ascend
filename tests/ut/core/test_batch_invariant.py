@@ -22,10 +22,41 @@ import torch
 
 # Now import the module under test
 import vllm_ascend.batch_invariant as batch_invariant
+from vllm_ascend.ops.triton.batch_invariant import matmul
 
 
 class TestBatchInvariant:
     """Complete test suite for batch_invariant.py"""
+
+    @pytest.mark.parametrize(
+        ("alpha", "beta", "values", "expect_fused"),
+        [
+            (1, 0, [torch.nan, torch.inf, -torch.inf], False),
+            (2.5, 0, [torch.nan, torch.inf, -torch.inf], False),
+            (1, 1, [3.0], False),
+            (2.5, 2.0, [torch.nan, 1.0, -2.0], False),
+            (1, 2.0, [1.0, -2.0, 0.5], True),
+        ],
+    )
+    def test_addmm_batch_invariant(self, alpha, beta, values, expect_fused):
+        input_ = torch.tensor(values, dtype=torch.float16)
+        a = torch.arange(4, dtype=input_.dtype).reshape(2, 2)
+        b = torch.arange(6, dtype=input_.dtype).reshape(2, 3)
+
+        def cpu_matmul(x, y, bias=None):
+            assert bias is None or (bias.dim() == 1 and bias.shape[0] == y.shape[1])
+            result = x.float() @ y.float()
+            return (result if bias is None else result + bias).to(x.dtype)
+
+        with patch.object(matmul, "matmul_persistent", side_effect=cpu_matmul) as mock_matmul:
+            actual = matmul.addmm_batch_invariant(input_, a, b, alpha=alpha, beta=beta)
+
+        torch.testing.assert_close(actual, torch.addmm(input_, a, b, alpha=alpha, beta=beta), equal_nan=True)
+        bias = mock_matmul.call_args.kwargs.get("bias")
+        if expect_fused:
+            torch.testing.assert_close(bias, input_.float() * beta)
+        else:
+            assert bias is None
 
     @patch("vllm_ascend.batch_invariant.HAS_TRITON", False)
     @patch("vllm_ascend.batch_invariant.HAS_ASCENDC_BATCH_INVARIANT", True)

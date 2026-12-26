@@ -29,7 +29,7 @@
 ## Constraints
 
 - `x` and `y` must be 2D with `x.shape[1] == y.shape[0]`; `bias` must be 1D with `bias.shape[0] == N` (asserted by the wrapper).
-- Only 2D × 2D is implemented in the kernel; batched/higher-rank cases are handled by the convenience wrappers (`bmm` loops over the batch dim, `matmul` reshapes 3D/4D combos, `addmm` falls back to `matmul + scale` unless `alpha == beta == 1` with a 1D `input`).
+- Only 2D × 2D is implemented in the kernel; batched/higher-rank cases are handled by the convenience wrappers (`bmm` loops over the batch dim, `matmul` reshapes 3D/4D combos, `addmm` fuses a width-`N` 1D `input` when `alpha == 1` and `beta != 0`, and otherwise scales the matrix product and skips `input` when `beta == 0`).
 - Tiling is fixed at compile time (`BLOCK_M/N/K = 128/128/64`); non-aligned shapes are masked, not padded.
 - Accumulation is always fp32 with `allow_tf32=False`; the output dtype equals the input dtype.
 - Only for inference on NPU with batch-invariant mode enabled.

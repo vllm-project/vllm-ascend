@@ -1,0 +1,8 @@
+pr: 27277
+entries:
+  - category: bugfix
+    text: >-
+      Users enabling batch-invariant mode (VLLM_BATCH_INVARIANT=1) no longer
+      receive NaN outputs from torch.addmm when beta=0 and the ignored input
+      tensor contains NaN or Inf, and broadcastable length-1 1D inputs with
+      alpha=1 and beta=1 no longer raise a bias dimension assertion error.

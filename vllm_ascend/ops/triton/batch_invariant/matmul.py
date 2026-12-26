@@ -371,12 +371,26 @@ def bmm_batch_invariant(a, b, *, out=None):
         raise ValueError(f"bmm_batch_invariant expects 3D tensors, got shapes {a.shape} and {b.shape}")
 
 
-def addmm_batch_invariant(input_, a, b, *, beta=1, alpha=1):
-    if alpha == 1 and beta == 1 and input_.dim() == 1:
-        return matmul_persistent(a, b, bias=input_)
+def _addmm_fused_bias(input_, beta, alpha, n):
+    # The kernel adds bias directly into its fp32 accumulator per output column,
+    # so it can only fuse a width-n 1D vector when alpha is 1 and beta is non-zero.
+    if beta == 0 or alpha != 1:
+        return None
+    if input_.dim() != 1 or input_.shape[0] != n:
+        return None
+    # Scale in fp32 so the bias matches the kernel's fp32 accumulation precision.
+    return input_ if beta == 1 else input_.float() * beta
 
-    output = matmul_persistent(a, b)
-    return output * alpha + input_ * beta
+
+def addmm_batch_invariant(input_, a, b, *, beta=1, alpha=1):
+    fused_bias = _addmm_fused_bias(input_, beta, alpha, b.shape[1])
+    result = matmul_persistent(a, b, bias=fused_bias)
+    if fused_bias is None:
+        if alpha != 1:
+            result = result * alpha
+        if beta != 0:
+            result = result + (input_ if beta == 1 else beta * input_)
+    return result
 
 
 def matmul_batch_invariant(a, b, *, out=None):
