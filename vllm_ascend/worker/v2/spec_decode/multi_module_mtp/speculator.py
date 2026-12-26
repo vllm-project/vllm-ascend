@@ -257,6 +257,8 @@ class AscendMultiModuleMTPSpeculator(MultiModuleMTPSpeculator):
     ):
         assert self.input_batch is not None
         assert isinstance(self.input_batch, AscendInputBatch)
+        # All modules share the input batch's step-0 query boundaries and
+        # need its real prefill flags, even when vLLM supplies draft zeros.
         is_prefilling = torch.from_numpy(self.input_batch.is_prefilling_np)
         if bool(is_prefilling[:num_reqs].any()):
             attn_state = AscendAttentionState.ChunkedPrefill
