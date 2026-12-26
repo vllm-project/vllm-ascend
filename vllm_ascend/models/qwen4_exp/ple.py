@@ -20,7 +20,7 @@ from collections.abc import Callable
 from copy import copy
 from dataclasses import replace
 from functools import wraps
-from typing import Any, Literal
+from typing import Any, Literal, TypeGuard
 
 import torch
 import torch.nn.functional as F
@@ -31,17 +31,21 @@ from vllm.models.qwen4_exp.amd.ple_layer import Qwen4ExpPLELayer
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.short_conv_attn import (
     PleShortConvAttentionBackend,
+    PleShortConvAttentionMetadata,
     PleShortConvAttentionMetadataBuilder,
 )
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
+import vllm_ascend.envs as envs
 from vllm_ascend.attention.utils import wait_for_kv_layer_from_connector
 from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin, pcp_gather_tokens, pcp_scatter_tokens
+from vllm_ascend.ops.triton.qwen4_exp.ple_metadata import prepare_ple_spec_decode_metadata_npu
 from vllm_ascend.ops.triton_ple import (
     ple_conv_decode,
     ple_conv_prefill,
     ple_conv_spec,
 )
+from vllm_ascend.utils import get_mamba_cache_mode
 
 
 def _ple_conv_ascend(*args: Any, mode: Literal["decode", "spec", "prefill"], **kwargs: Any) -> None:
@@ -483,6 +487,189 @@ class AscendPCPPLELayer(AscendPLELayer):
         return AscendPCPPLEBackend
 
 
+def _is_npu_tensor(tensor: Any) -> TypeGuard[torch.Tensor]:
+    return isinstance(tensor, torch.Tensor) and tensor.device.type == "npu"
+
+
+def _try_ple_spec_metadata_fast(
+    builder: Any,
+    common_attn_metadata: Any,
+    num_accepted_tokens: torch.Tensor | None,
+    num_decode_draft_tokens_cpu: torch.Tensor | None,
+) -> PleShortConvAttentionMetadata | None:
+    """Build uniform pure-spec PLE metadata with one Triton launch.
+
+    Returns None for any layout not owned by the steady-state MTP decode
+    graph so the upstream builder keeps its complete fallback path.
+    """
+    m = common_attn_metadata
+    if (
+        envs.VLLM_ASCEND_DISABLE_PLE_SPEC_METADATA_FAST
+        or not builder.use_full_cuda_graph
+        or not builder.use_spec_decode
+        or num_accepted_tokens is None
+        or num_decode_draft_tokens_cpu is None
+        or getattr(m, "pcp_context", None) is not None
+        or getattr(builder, "pcp_size", 1) > 1
+        or get_mamba_cache_mode(builder.vllm_config.cache_config) != "align"
+        or not _is_npu_tensor(num_accepted_tokens)
+        or not _is_npu_tensor(m.block_table_tensor)
+        or not _is_npu_tensor(m.seq_lens)
+        or not isinstance(num_decode_draft_tokens_cpu, torch.Tensor)
+        or num_decode_draft_tokens_cpu.device.type != "cpu"
+    ):
+        return None
+    batch_size = int(m.num_reqs)
+    spec_len = builder.num_spec + 1
+    if (
+        batch_size <= 0
+        or batch_size > builder.decode_cudagraph_max_bs
+        or batch_size * spec_len > builder.decode_cudagraph_max_tokens
+        or num_decode_draft_tokens_cpu.ndim != 1
+        or num_decode_draft_tokens_cpu.numel() < batch_size
+    ):
+        return None
+    drafts = num_decode_draft_tokens_cpu[:batch_size].tolist()
+    if any(int(value) < 0 for value in drafts):
+        return None
+    query_start_loc_cpu = m.query_start_loc_cpu
+    if not isinstance(query_start_loc_cpu, torch.Tensor) or query_start_loc_cpu.numel() < batch_size + 1:
+        return None
+    starts = query_start_loc_cpu[: batch_size + 1].tolist()
+    if (
+        len(starts) != batch_size + 1
+        or starts[0] != 0
+        or starts[-1] != int(m.num_actual_tokens)
+        or any(starts[index + 1] - starts[index] != spec_len for index in range(batch_size))
+    ):
+        return None
+
+    state_indices_buf = getattr(builder, "spec_state_indices_tensor", None)
+    masks_buf = getattr(builder, "spec_sequence_masks", None)
+    query_start_loc_buf = getattr(builder, "spec_query_start_loc", None)
+    accepted_buf = getattr(builder, "num_accepted_tokens", None)
+    if (
+        not _is_npu_tensor(state_indices_buf)
+        or not _is_npu_tensor(masks_buf)
+        or not _is_npu_tensor(query_start_loc_buf)
+        or not _is_npu_tensor(accepted_buf)
+    ):
+        return None
+    if (
+        state_indices_buf.ndim != 1
+        or masks_buf.ndim != 1
+        or query_start_loc_buf.ndim != 1
+        or accepted_buf.ndim != 1
+        or state_indices_buf.shape[0] < batch_size
+        or masks_buf.shape[0] < batch_size
+        or accepted_buf.shape[0] < batch_size
+        or query_start_loc_buf.shape[0] < batch_size + 1
+    ):
+        return None
+    kv_cache_spec = getattr(builder, "kv_cache_spec", None)
+    block_size = getattr(kv_cache_spec, "block_size", 0)
+    if not isinstance(block_size, int) or isinstance(block_size, bool) or block_size <= 0:
+        return None
+
+    if not prepare_ple_spec_decode_metadata_npu(
+        m.block_table_tensor,
+        m.seq_lens,
+        num_accepted_tokens,
+        state_indices_buf,
+        accepted_buf,
+        masks_buf,
+        batch_size,
+        block_size,
+    ):
+        return None
+
+    state = getattr(builder, "_ascend_ple_fast_state", None)
+    if state is None:
+        device = state_indices_buf.device
+        # The persistent query-start buffer is shared by every captured batch
+        # size; uniform single-query rows make its contents batch-invariant.
+        query_start_values = torch.arange(query_start_loc_buf.numel(), dtype=torch.int32, device=device) * spec_len
+        query_start_loc_buf.copy_(query_start_values)
+        state = {
+            "empty_state": state_indices_buf[:0],
+        }
+        builder._ascend_ple_fast_state = state
+
+    return PleShortConvAttentionMetadata(
+        num_prefills=0,
+        num_prefill_tokens=0,
+        num_decodes=0,
+        num_decode_tokens=0,
+        num_reqs=batch_size,
+        num_spec_decodes=batch_size,
+        num_spec_decode_tokens=batch_size * spec_len,
+        num_actual_tokens=int(m.num_actual_tokens),
+        spec_query_len=spec_len,
+        max_prefill_query_len=0,
+        query_start_loc=m.query_start_loc,
+        state_indices_tensor=state["empty_state"],
+        has_initial_states_p=None,
+        has_initial_states_d=None,
+        query_start_loc_p=None,
+        query_start_loc_d=None,
+        state_indices_tensor_p=None,
+        state_indices_tensor_d=None,
+        non_spec_query_start_loc=None,
+        spec_query_start_loc=query_start_loc_buf[: batch_size + 1],
+        spec_state_indices_tensor=state_indices_buf[:batch_size],
+        spec_sequence_masks=masks_buf[:batch_size],
+        spec_token_indx=None,
+        non_spec_token_indx=None,
+        num_accepted_tokens=accepted_buf[:batch_size],
+        num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
+        seq_lens=m.seq_lens,
+        checkpoint=None,
+    )
+
+
+def _patch_ple_spec_metadata_fast_path() -> None:
+    builder_cls = PleShortConvAttentionMetadataBuilder
+    if getattr(builder_cls, "_ascend_spec_fast_path_installed", False):
+        return
+    original_build = builder_cls.build
+
+    @wraps(original_build)
+    def _build(
+        self: Any,
+        common_prefix_len: int,
+        common_attn_metadata: Any,
+        fast_build: bool = False,
+        *,
+        num_accepted_tokens: torch.Tensor | None = None,
+        num_decode_draft_tokens_cpu: torch.Tensor | None = None,
+        **kwargs: Any,
+    ) -> PleShortConvAttentionMetadata:
+        if type(self) is builder_cls:
+            metadata = _try_ple_spec_metadata_fast(
+                self,
+                common_attn_metadata,
+                num_accepted_tokens,
+                num_decode_draft_tokens_cpu,
+            )
+            if metadata is not None:
+                return metadata
+            # Fallback may rewrite the persistent query-start buffer; refresh
+            # its cached initialization on the next fast-path call.
+            self.__dict__.pop("_ascend_ple_fast_state", None)
+        return original_build(
+            self,
+            common_prefix_len,
+            common_attn_metadata,
+            fast_build,
+            num_accepted_tokens=num_accepted_tokens,
+            num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
+            **kwargs,
+        )
+
+    builder_cls.build = _build
+    builder_cls._ascend_spec_fast_path_installed = True
+
+
 def _patch_legacy_prefill(ple_layer_cls: type[Any]) -> None:
     """Install the bounded legacy prefill path when upstream still exposes it.
 
@@ -518,6 +705,7 @@ def patch_upstream_ple_short_conv() -> None:
         Qwen4ExpPLELayer._short_conv = _wrap_ple_short_conv(original)
 
     patch_modelslim_ple()
+    _patch_ple_spec_metadata_fast_path()
 
     _patch_legacy_prefill(Qwen4ExpPLELayer)
 
