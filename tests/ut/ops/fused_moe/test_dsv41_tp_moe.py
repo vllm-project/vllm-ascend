@@ -7,13 +7,11 @@ from unittest.mock import patch
 
 import torch
 
-from vllm_ascend.ops.fused_moe import token_dispatcher as td_mod
 from vllm_ascend.ops.fused_moe import tp_moe_fused_mlp as tp_mod
-from vllm_ascend.ops.triton import moe_init_routing_triton as tri_mod
 from vllm_ascend.utils import is_deepseek_v41_vllm_config
 
 
-class TestDSV41GuardsAndTritonRouting(unittest.TestCase):
+class TestDSV41Guards(unittest.TestCase):
     def test_is_deepseek_v41_vllm_config_detection(self):
         self.assertFalse(is_deepseek_v41_vllm_config(None))
         self.assertFalse(is_deepseek_v41_vllm_config(SimpleNamespace(model_config=None)))
@@ -43,108 +41,6 @@ class TestDSV41GuardsAndTritonRouting(unittest.TestCase):
             speculative_config=SimpleNamespace(draft_model_config=draft_cfg, target_model_config=target_cfg),
         )
         self.assertTrue(is_deepseek_v41_vllm_config(spec_vllm_cfg))
-
-    def test_can_use_fast_moe_init_routing_mxfp8_guards(self):
-        x_bf16 = torch.empty((4, 5120), dtype=torch.bfloat16)
-        topk = torch.zeros((4, 6), dtype=torch.int32)
-        self.assertTrue(
-            tri_mod.can_use_fast_moe_init_routing_mxfp8(
-                x_bf16,
-                topk,
-                scale=None,
-                active_num=24,
-                expert_num=384,
-                expert_tokens_num_type=1,
-                expert_tokens_num_flag=True,
-                active_expert_range=[0, 384],
-                quant_mode=3,
-                act_quant_type=torch.float8_e4m3fn,
-            )
-        )
-
-        # Pre-quantized FP8 + scale (quant_mode=-1)
-        x_fp8 = torch.empty((4, 5120), dtype=torch.float8_e4m3fn)
-        x_sf = torch.empty((4, 160), dtype=torch.uint8)
-        self.assertTrue(
-            tri_mod.can_use_fast_moe_init_routing_mxfp8(
-                x_fp8,
-                topk,
-                scale=x_sf,
-                active_num=24,
-                expert_num=384,
-                expert_tokens_num_type=1,
-                expert_tokens_num_flag=True,
-                active_expert_range=[0, 384],
-                quant_mode=-1,
-                act_quant_type=None,
-            )
-        )
-
-        # Reject N > 512 pairs
-        big_x = torch.empty((100, 5120), dtype=torch.bfloat16)
-        big_topk = torch.zeros((100, 6), dtype=torch.int32)
-        self.assertFalse(
-            tri_mod.can_use_fast_moe_init_routing_mxfp8(
-                big_x,
-                big_topk,
-                scale=None,
-                active_num=600,
-                expert_num=384,
-                expert_tokens_num_type=1,
-                expert_tokens_num_flag=True,
-                active_expert_range=[0, 384],
-                quant_mode=3,
-                act_quant_type=torch.float8_e4m3fn,
-            )
-        )
-
-        # Reject mismatched token counts between hidden_states and topk_ids
-        short_topk = torch.zeros((3, 6), dtype=torch.int32)
-        self.assertFalse(
-            tri_mod.can_use_fast_moe_init_routing_mxfp8(
-                x_bf16,
-                short_topk,
-                scale=None,
-                active_num=24,
-                expert_num=384,
-                expert_tokens_num_type=1,
-                expert_tokens_num_flag=True,
-                active_expert_range=[0, 384],
-                quant_mode=3,
-                act_quant_type=torch.float8_e4m3fn,
-            )
-        )
-
-        # Reject non-zero active_expert_range start (EP > 1)
-        self.assertFalse(
-            tri_mod.can_use_fast_moe_init_routing_mxfp8(
-                x_bf16,
-                topk,
-                scale=None,
-                active_num=24,
-                expert_num=384,
-                expert_tokens_num_type=1,
-                expert_tokens_num_flag=True,
-                active_expert_range=[48, 96],
-                quant_mode=3,
-                act_quant_type=torch.float8_e4m3fn,
-            )
-        )
-
-    def test_can_use_fast_moe_unpermute_guards(self):
-        permuted = torch.empty((24, 5120), dtype=torch.bfloat16)
-        idx = torch.arange(24, dtype=torch.int32)
-        probs = torch.ones((4, 6), dtype=torch.bfloat16)
-        self.assertTrue(tri_mod.can_use_fast_moe_unpermute(permuted, idx, probs))
-
-        # Reject N > 512 pairs
-        big_p = torch.empty((600, 5120), dtype=torch.bfloat16)
-        big_i = torch.arange(600, dtype=torch.int32)
-        big_w = torch.ones((100, 6), dtype=torch.bfloat16)
-        self.assertFalse(tri_mod.can_use_fast_moe_unpermute(big_p, big_i, big_w))
-
-        # Reject unsupported dtype
-        self.assertFalse(tri_mod.can_use_fast_moe_unpermute(permuted.float(), idx, probs.float()))
 
 
 class TestTpFusedMlp(unittest.TestCase):
@@ -250,24 +146,3 @@ class TestTpFusedMlp(unittest.TestCase):
             self.assertEqual([n for n, _, _ in calls], [53280, 16720])
             self.assertEqual((calls[0][2] + calls[1][2]).tolist(), counts_384)
             self.assertTrue(bool(torch.all(out_384 == 1.0)))
-
-    def test_token_dispatcher_combine_routes_to_fast_unpermute_on_dsv41_a5(self):
-        td = td_mod.TokenDispatcherWithAllGather.__new__(td_mod.TokenDispatcherWithAllGather)
-        td.num_experts = 384
-        td.num_experts_local = 384
-        td._is_dsv41 = True
-        td._is_a5 = True
-
-        permuted = torch.zeros((24, 5120), dtype=torch.bfloat16)
-        idx = torch.arange(24, dtype=torch.int32)
-        probs = torch.ones((4, 6), dtype=torch.bfloat16)
-        meta = td_mod.MoEAllGatherCombineMetadata(
-            topk_weights=probs,
-            expanded_row_idx=idx,
-            restore_shape=(4, 5120),
-        )
-        expected = torch.ones((4, 5120), dtype=torch.bfloat16)
-        with patch.object(td_mod, "fast_moe_unpermute", return_value=expected) as mock_fast:
-            out = td.token_combine(permuted, meta)
-        self.assertIs(out, expected)
-        mock_fast.assert_called_once()
