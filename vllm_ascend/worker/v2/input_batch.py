@@ -102,6 +102,7 @@ class AscendInputBatch(InputBatch):
     # attn_state is used to build attention metadata.
     attn_state: AscendAttentionState | None = None
     is_dummy: bool = False
+    has_exact_decode_lengths: bool = False
 
     @classmethod
     def make_dummy(
