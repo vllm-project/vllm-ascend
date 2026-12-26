@@ -90,6 +90,9 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Disable the optimized MRV2 apply_penalties Triton kernel and fall back to
+    # the legacy implementation.
+    "VLLM_ASCEND_DISABLE_PENALTIES_OPT": lambda: _bool_env("VLLM_ASCEND_DISABLE_PENALTIES_OPT", False),
 }
 
 # end-env-vars-definition
