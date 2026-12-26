@@ -8,9 +8,9 @@ from unittest.mock import patch
 import pytest
 import torch
 import torch_npu  # noqa: F401
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
-from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.models.minimax_m3.msa_m3 import AscendMiniMaxM3SparseMetadataBuilder, _can_use_union_attention
 from vllm_ascend.models.minimax_m3.ops.msa_m3_npu import (

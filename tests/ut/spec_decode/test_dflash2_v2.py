@@ -295,7 +295,7 @@ def test_dflash2_bf16_draft_shares_fp16_target_head(monkeypatch):
 
 @pytest.mark.parametrize("causal", [False, True])
 def test_v2_flash_attn_uses_exact_lengths_after_rejection_and_reordering(monkeypatch, causal):
-    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
     from vllm_ascend.attention.fa_v1 import (
@@ -303,8 +303,6 @@ def test_v2_flash_attn_uses_exact_lengths_after_rejection_and_reordering(monkeyp
         AscendFlashAttentionImpl,
         AscendFlashAttentionMetadataBuilder,
     )
-    from vllm.v1.kv_cache_interface import AttentionSpec
-
     from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec
 
     num_query = 6

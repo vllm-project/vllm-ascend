@@ -8,8 +8,8 @@ from unittest.mock import patch
 from vllm.v1 import kv_cache_interface as kvi
 from vllm.v1.core import kv_cache_planning
 from vllm.v1.engine import core as engine_core
-
 from vllm.v1.kv_cache_interface import AttentionSpec
+
 from vllm_ascend.patch.platform import patch_kv_cache_owner_map
 
 

@@ -12,6 +12,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.attention.attention import Attention
 from vllm.v1.attention.backend import AttentionType
 from vllm.v1.attention.selector import AttentionSelectorConfig
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 from tests import kv_cache_utils as cache_storage
 from tests.kv_cache_utils import get_kv_cache_layer_configs, get_kv_cache_spec
@@ -23,7 +24,6 @@ from vllm_ascend.attention.fa_v1 import (
     AscendFlashAttentionImpl,
     AscendFlashAttentionMetadataBuilder,
 )
-from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm_ascend.models.minimax_m3 import msa_m3
 from vllm_ascend.utils import vllm_version_is
 

@@ -36,6 +36,8 @@ def get_dspark_backing_layout(layer_configs: dict[str, KVCacheLayerConfig]) -> K
         and not isinstance(s, (AscendMiniMaxM3Int8CacheSpec, AscendSFAIndexerCacheSpec))
     }
     windows = [name for name, cfg in layer_configs.items() if cfg.manager_cls is SlidingWindowManager]
-    if len(owners) < len(windows) or any(s.dtype != torch.bfloat16 or layer_configs[name].is_draft for name, s in owners.items()):
+    if len(owners) < len(windows) or any(
+        s.dtype != torch.bfloat16 or layer_configs[name].is_draft for name, s in owners.items()
+    ):
         return None
     return KVCacheBackingLayout(block_size=span, backing_layers=dict(zip(windows, owners)))
