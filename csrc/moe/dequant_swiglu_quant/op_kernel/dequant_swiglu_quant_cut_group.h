@@ -32,26 +32,52 @@ class DequantSwigluQuantGroup : public DequantSwigluQuantOps::DequantSwigluQuant
     this->pipe_ = pipe;
   };
   __aicore__ inline void Process();
+
+ private:
+  __aicore__ inline void ProcessGroupCounts();
 };
-// 公共函数实现
+
+TEMPLATE_DSQ_DECLARE
+__aicore__ inline void DequantSwigluQuantGroup<TEMPLATE_DSQ_ARGS>::ProcessGroupCounts() {
+  // Give each block one contiguous row range across the expert list.
+  // Only experts intersecting the range need their scales loaded.
+  const int64_t total = this->tl_->inDimx;
+  const int64_t blocks = this->tl_->maxCoreNum;
+  const int64_t span = (total + blocks - 1) / blocks;
+  int64_t begin = this->blockIdx_ * span;
+  const int64_t end = begin + span < total ? begin + span : total;
+  int64_t offset = 0;
+  for (int64_t group = 0; group < this->tl_->inGroupNum && begin < end; ++group) {
+    const int64_t rows = this->groupIndexGm_(group);
+    if (rows <= 0) {
+      continue;
+    }
+    offset += rows;
+    if (begin < offset) {
+      const int64_t stop = offset < end ? offset : end;
+      this->ProcessSingleGroupPerCore(group, stop - begin, begin);
+      begin = stop;
+    }
+  }
+}
 
 TEMPLATE_DSQ_DECLARE
 __aicore__ inline void DequantSwigluQuantGroup<TEMPLATE_DSQ_ARGS>::Process() {
   this->CreateOffsetLocalTensor(this->UbSingleOutSize_, this->tl_->swigluMode);
+  if (this->tl_->speGroupType == 0) {
+    ProcessGroupCounts();
+    return;
+  }
   this->groupOffset_ = 0;
   int64_t cuGroupIdx = this->blockIdx_;
   for (int32_t groupIdx = 0; groupIdx < this->tl_->inGroupNum; ++groupIdx) {
-    int64_t realGroupIdx = this->tl_->speGroupType == 0 ? static_cast<int64_t>(groupIdx) :
-                           static_cast<int64_t>(this->groupIndexGm_(groupIdx*GROUPINDEX_STRIDE));
-    this->realDimx_ = this->tl_->speGroupType == 0 ? static_cast<int64_t>(this->groupIndexGm_(groupIdx)) :
-                      static_cast<int64_t>(this->groupIndexGm_(groupIdx*GROUPINDEX_STRIDE + 1));
-    if (this->realDimx_ <= 0 && this->tl_->speGroupType) {
+    int64_t realGroupIdx = this->groupIndexGm_(groupIdx * GROUPINDEX_STRIDE);
+    this->realDimx_ = this->groupIndexGm_(groupIdx * GROUPINDEX_STRIDE + 1);
+    if (this->realDimx_ <= 0) {
       break;
     }
     if (groupIdx == cuGroupIdx) {
-      if (this->realDimx_ > 0) {
-        this->ProcessSingleGroupPerCore(realGroupIdx, this->realDimx_, this->groupOffset_);
-      }
+      this->ProcessSingleGroupPerCore(realGroupIdx, this->realDimx_, this->groupOffset_);
       cuGroupIdx += this->tl_->maxCoreNum;
     }
     this->groupOffset_ += this->realDimx_;

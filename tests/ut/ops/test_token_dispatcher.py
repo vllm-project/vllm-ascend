@@ -315,6 +315,22 @@ class TestTokenDispatcherWithMC2(TestBase):
             self.assertEqual(output.group_list_type, 0)  # group_list_type == 0
             self.assertIsInstance(output.combine_metadata, MoEMC2CombineMetadata)
 
+    def test_w8a8_dispatch_matches_gmm_swiglu_mode(self):
+        inputs = build_token_dispatch_input_fixture(
+            hidden_states=torch.randn(10, 128),
+            topk_weights=torch.ones(10, 1),
+            topk_ids=torch.zeros(10, 1, dtype=torch.int32),
+            expert_map=torch.arange(8),
+            quant_type=QuantType.W8A8,
+        )
+        for fusion, expected in ((True, EXPERT_TOKEN_NUMS_TYPE_CUMSUM), (False, EXPERT_TOKEN_NUMS_TYPE_COUNT)):
+            with (
+                self.subTest(fusion=fusion),
+                patch("vllm_ascend.ops.fused_moe.token_dispatcher.enable_fusion_gmmswigluquant", return_value=fusion),
+            ):
+                kwargs = self.dispatcher.get_dispatch_mc2_kwargs(inputs)
+                self.assertEqual(kwargs["expert_token_nums_type"], expected)
+
     def test_w4a8_per_channel_dispatch_uses_count_group_list(self):
         hidden_states = torch.randn(10, 128)
         topk_weights = torch.randn(10, 1)

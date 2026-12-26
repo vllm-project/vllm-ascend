@@ -47,7 +47,6 @@ constexpr uint64_t TILING_KEY_NO_GROUP = 200000000;
 // define cut by group
 constexpr uint64_t TILING_KEY_CUT_GROUP = 10000000;
 constexpr int64_t CUT_GROUP_LARGE_THAN_64 = 64;
-constexpr int64_t CUT_GROUP_LARGE_THAN_32 = 32;
 constexpr int64_t EACH_GROUP_TOKEN_LESS_THAN = 16;
 
 // quant_scale tiling offset
@@ -579,18 +578,18 @@ void DequantSwigluQuantDskTiling::CountTilingKey() {
   tilingKey_ += TILING_KEY_QS_DTYPE * tilingData_.get_quantScaleDtype();
   // add bias offset to tilingKey_
   tilingKey_ += TILING_KEY_BIAS_DTYPE * tilingData_.get_biasDtype();
-  // tiling based on groupnum, pre cut num by coreNum_ and total tokens
-  bool cond1 = speGroupType_ &&
-               (groupNum_ >= CUT_GROUP_LARGE_THAN_64) &&
-               (inDimx_ / groupNum_ <= EACH_GROUP_TOKEN_LESS_THAN);
-  bool cond2 = !speGroupType_ &&
-               (groupNum_ >= CUT_GROUP_LARGE_THAN_32) &&
-               (inDimx_ / groupNum_ <= EACH_GROUP_TOKEN_LESS_THAN) &&
-               !tilingData_.get_biasDtype() && !tilingData_.get_quantScaleDtype() &&
-               (xDtype == ge::DT_INT32);
-  if (cond1 || cond2) {
+  const bool splitGroups = speGroupType_ && groupNum_ >= CUT_GROUP_LARGE_THAN_64 &&
+                           inDimx_ / groupNum_ <= EACH_GROUP_TOKEN_LESS_THAN;
+  const bool splitRows = hasGroupIndex_ && !speGroupType_ && xDtype == ge::DT_INT32 &&
+                         !tilingData_.get_biasDtype() && !tilingData_.get_quantScaleDtype();
+  if (splitGroups || splitRows) {
     tilingKey_ += TILING_KEY_CUT_GROUP;
-    maxPreCore_ = std::min(static_cast<int64_t>(coreNum_), static_cast<int64_t>(inDimx_));
+    const auto available = std::min(static_cast<int64_t>(coreNum_), static_cast<int64_t>(inDimx_));
+    // Bound the UB-based estimate to balance parallelism against repeated group scans.
+    constexpr int64_t minRowBlocks = 8;
+    constexpr int64_t maxRowBlocks = 32;
+    const auto rowBlocks = std::min(maxRowBlocks, std::max(maxPreCore_, minRowBlocks));
+    maxPreCore_ = splitGroups ? available : std::min(available, rowBlocks);
   }
 }
 

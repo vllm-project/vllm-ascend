@@ -1,0 +1,10 @@
+pr: 27724
+entries:
+  - category: performance
+    text: >-
+      Reduced activation and quantization latency for W8A8 MoE workloads with
+      uneven expert loads when using MC2 with fusion_ops_gmmswigluquant disabled.
+      In a single-card Ascend A3 graph benchmark with 512 routed rows evenly
+      split across 4 of 32 local experts, median latency for this step fell
+      from 60.15 to 16.54 microseconds.
+    hardware: [A3]
