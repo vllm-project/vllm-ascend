@@ -6,23 +6,22 @@ from types import SimpleNamespace
 
 import torch
 from vllm.models.step5.common.csa_tail_ring import Step5CSATailRingBackend
+from vllm.v1.core import kv_cache_planning as planning
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.utils import AttentionGroup
 
 import tests.kv_cache_utils as cache_storage
 from tests.kv_cache_utils import allocate_cache
-from vllm.v1.kv_cache_interface import AttentionSpec
+from tests.ut.kvpp_utils import cache_block_bytes, make_layer_cache_configs
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.kv_cache_compat import (
     CircularBufferSpec,
-    KVCacheGroupSpec,
     SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
 )
 from vllm_ascend.models.step5.cache_config import (
     get_step5_kv_cache_config_from_groups,
     get_step5_kv_cache_groups,
-    get_step5_pool_bytes_per_block,
 )
 from vllm_ascend.models.step5.sparse_attention import AscendStep5DSABackend, AscendStep5SparseSummaryBackend
 
@@ -71,16 +70,13 @@ def _specs():
     }
 
 
-def _orig_groups(vllm_config, kv_cache_spec):
-    full = [name for name, spec in kv_cache_spec.items() if type(spec) is AttentionSpec]
-    sliding = [name for name, spec in kv_cache_spec.items() if isinstance(spec, SlidingWindowSpec)]
-    groups = [KVCacheGroupSpec(full, UniformTypeKVCacheSpecs.from_specs({n: kv_cache_spec[n] for n in full}))]
-    groups.append(KVCacheGroupSpec(sliding, UniformTypeKVCacheSpecs.from_specs({n: kv_cache_spec[n] for n in sliding})))
-    return groups
+def _orig_groups(vllm_config, layers):
+    return [KVCacheGroup.from_layers(bucket) for bucket in planning._bucket_layers(layers)]
 
 
 def _plan(num_blocks: int = 3):
     vllm_config = SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=None),
         model_config=SimpleNamespace(
             max_model_len=8192,
             hf_config=SimpleNamespace(model_type="step5"),
@@ -96,7 +92,7 @@ def _plan(num_blocks: int = 3):
         additional_config={},
         kv_transfer_config=None,
     )
-    groups = get_step5_kv_cache_groups(vllm_config, _specs(), _orig_groups)
+    groups = get_step5_kv_cache_groups(vllm_config, make_layer_cache_configs(_specs()), _orig_groups)
     config = get_step5_kv_cache_config_from_groups(
         SimpleNamespace(
             cache_config=SimpleNamespace(
@@ -141,7 +137,7 @@ def test_step5_allocation_uses_one_envelope_sized_backing(monkeypatch) -> None:
     tensors = [tensor for entry in caches.values() for tensor in (entry if isinstance(entry, tuple) else (entry,))]
     storages = {tensor.untyped_storage().data_ptr(): tensor.untyped_storage().nbytes() for tensor in tensors}
     assert len(storages) == 1
-    assert set(storages.values()) == {config.num_blocks * get_step5_pool_bytes_per_block(groups)}
+    assert set(storages.values()) == {config.num_blocks * cache_block_bytes(vllm_config, groups)}
     for descriptor in config.kv_cache_tensors:
         entry = caches[descriptor.layers[0]]
         first = entry[0] if isinstance(entry, tuple) else entry

@@ -14,6 +14,7 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from tests import kv_cache_utils as cache_storage
 from tests.kv_cache_utils import allocate_cache
+from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend, AscendIndexerKPoolTailBackend
 from vllm_ascend.attention.kv_cache_compat import (
     SlidingWindowSpec,
@@ -117,7 +118,7 @@ def _make_layers():
 def _make_plan(num_blocks=3, main_head_size=4, model_type: str | None = "glm5_next_text"):
     config = _make_config(model_type=model_type)
     specs = _make_specs(main_head_size)
-    groups = get_glm5_next_kv_cache_groups(config, specs)
+    groups = get_glm5_next_kv_cache_groups(config, make_layer_cache_configs(specs))
     plan = get_glm5_next_kv_cache_config(config, groups, num_blocks=num_blocks)
     return config, groups, plan
 
@@ -192,7 +193,7 @@ def test_glm_fp8_indexer_keys_and_scales_share_padded_pages_without_overlapping(
         scale_dtype=torch.float32,
         page_size_padded=640,
     )
-    groups = get_glm5_next_kv_cache_groups(config, specs)
+    groups = get_glm5_next_kv_cache_groups(config, make_layer_cache_configs(specs))
     plan = get_glm5_next_kv_cache_config(config, groups, num_blocks=3)
     layers = _make_layers()
     config.compilation_config.static_forward_context = layers
@@ -216,7 +217,7 @@ def test_glm_fp8_indexer_keys_and_scales_share_padded_pages_without_overlapping(
     assert torch.all(key[1].view(torch.uint8) == 23)
 
     # The group table holds manager IDs. Verify the dump against the bound scale view.
-    planned_indexer_spec = groups[0].kv_cache_spec.kv_cache_specs[INDEXER]
+    planned_indexer_spec = groups[0].kv_cache_specs[INDEXER]
     group = AttentionGroup(AscendIndexerKPoolBackend, [INDEXER], planned_indexer_spec, 0)
     runner = SimpleNamespace(
         kv_cache_config=plan,

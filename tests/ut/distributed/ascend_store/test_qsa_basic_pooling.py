@@ -14,9 +14,10 @@ import pytest
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 
 # isort: split
+from vllm.v1.kv_cache_interface import AttentionSpec
+
 from tests.ut.distributed.ascend_store import test_pool_scheduler as scheduler_tests
 from tests.ut.distributed.ascend_store.test_pool_worker import make_worker
-from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import MemcacheBackend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
@@ -249,8 +250,10 @@ def test_packed_qsa_gdn_pages_restore_disjoint_live_block_ids(backend_name, reco
     from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
     from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
+    from tests.ut.kvpp_utils import native_cache_groups
     from vllm_ascend.attention.kv_cache_compat import CircularBufferSpec, LegacyMambaSpec
-    from vllm_ascend.models.qwen4_exp.cache_config import build_qwen4_kv_cache_layout, make_slab_view
+    from vllm_ascend.attention.kv_cache_interface import create_cache_component_views
+    from vllm_ascend.models.qwen4_exp.cache_config import get_qwen4_exp_kv_cache_config
 
     main = AttentionSpec(block_size=128, num_kv_heads=1, head_size=8, head_size_v=8, dtype=torch.float16)
     raw = CircularBufferSpec(block_size=8, num_kv_heads=1, head_size=4, head_size_v=0, dtype=torch.float16)
@@ -275,7 +278,7 @@ def test_packed_qsa_gdn_pages_restore_disjoint_live_block_ids(backend_name, reco
     blocks = 5
     config = get_qwen4_exp_kv_cache_config(
         SimpleNamespace(cache_config=SimpleNamespace(prefix_cache_retention_interval=None)),
-        groups,
+        native_cache_groups(groups),
         num_blocks=blocks,
     )
     assert config is not None

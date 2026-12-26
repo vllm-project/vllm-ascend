@@ -100,16 +100,19 @@ class LayerwiseCachePlanner:
         manager_cls: type | None = None,
     ) -> bool:
         """Apply the rule for the concrete spec type, defaulting to false."""
-        if manager_cls is not None:
-            from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, SlidingWindowManager
-
-            if manager_cls in (SlidingWindowManager, CircularBufferManager):
-                return False
-        # Normalize compat LegacyMambaSpec / FullAttentionSpec until bridge_attention_layout is removed.
+        from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, SlidingWindowManager
         from vllm.v1.kv_cache_interface import AttentionSpec
 
-        from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec
+        from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec, SlidingWindowSpec
 
+        # A plain AttentionSpec can also represent a window. Only a dedicated
+        # window spec can opt in through its own rule (e.g. V4 SWA).
+        if manager_cls is CircularBufferManager or (
+            manager_cls is SlidingWindowManager and not isinstance(spec, SlidingWindowSpec)
+        ):
+            return False
+
+        # Normalize compat LegacyMambaSpec / FullAttentionSpec until bridge_attention_layout is removed.
         if isinstance(spec, MambaSpec):
             spec_type = MambaSpec
         elif type(spec) is FullAttentionSpec:

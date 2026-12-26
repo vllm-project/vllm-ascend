@@ -9,11 +9,12 @@ import torch
 from vllm.config import KVTransferConfig
 from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
+from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker import utils as worker_utils
 
 from tests import kv_cache_utils as cache_storage
-from vllm.v1.kv_cache_interface import AttentionSpec
+from tests.ut.kvpp_utils import cache_block_bytes
 from vllm_ascend.attention.kv_cache_compat import (
     SlidingWindowSpec,
     get_group_layer_layouts,
@@ -169,7 +170,7 @@ def test_minimax_m3_dspark_shares_bf16_pages(monkeypatch, direct_pull, layout):
     assert draft == replace(owner, layers=list(pairs))
     stride = indexer.block_stride if layout == KVCacheLayout.LBHNC else indexer.layer_stride
     assert stride == specs["indexer"].page_size_bytes
-    assert owner.size == 3 * builder._get_pool_bytes_per_block(runtime, groups) == 3 * groups[0].page_size_bytes
+    assert owner.size == 3 * cache_block_bytes(runtime, groups) == 3 * groups[0].page_size_bytes
 
     assert config.kv_transfer_config is runtime.kv_transfer_config
     monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: runtime)

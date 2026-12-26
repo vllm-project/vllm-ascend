@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 import torch
 
+from tests.ut.kvpp_utils import native_cache_groups
 from vllm_ascend.models.qwen4_exp import gbsa, gbsa_union
 from vllm_ascend.ops.triton.qwen4_exp import qsa as triton_qsa
 
@@ -21,15 +22,12 @@ from vllm_ascend.ops.triton.qwen4_exp import qsa as triton_qsa
     ],
 )
 def test_unified_qsa_runtime_views_respect_kv_layout(layout_name: str, expected_shape: tuple[int, ...]) -> None:
-    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheTensor
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
     from tests import kv_cache_utils as cache_storage
-    from vllm.v1.kv_cache_interface import AttentionSpec
-
     from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec
     from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend
-    from vllm_ascend.worker.v2 import attn_utils as attn_utils_v2
 
     dtype = torch.bfloat16
     dtype_size = 2
@@ -68,7 +66,7 @@ def test_unified_qsa_runtime_views_respect_kv_layout(layout_name: str, expected_
         )
     ]
 
-    caches = attn_utils_v2.create_kv_cache_runtime_views(
+    caches = cache_storage.create_kv_cache_runtime_views(
         kv_cache_config,
         backing,
         attn_groups,
@@ -210,6 +208,7 @@ def test_unified_allocate_kv_cache_uses_connector_resolved_hnd_without_env_overr
     from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionBackend
     from vllm_ascend.attention.kv_cache_compat import CircularBufferSpec, KVCacheGroupSpec
     from vllm_ascend.models.qwen4_exp.cache_config import get_qwen4_exp_kv_cache_config
+    from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend, AscendQSAIndexerBackend
 
     # Ensure no environment override requests HND.
     monkeypatch.setattr("vllm.envs.VLLM_KV_CACHE_LAYOUT", "NHD")
@@ -259,32 +258,27 @@ def test_unified_allocate_kv_cache_uses_connector_resolved_hnd_without_env_overr
         ),
         kv_transfer_config=SimpleNamespace(kv_connector="MooncakeConnectorV2"),
     )
-    kv_cache_config = get_qwen4_exp_kv_cache_config(vllm_config, kv_cache_groups, available_memory=1 << 30)
+    kv_cache_config = get_qwen4_exp_kv_cache_config(vllm_config, native_cache_groups(kv_cache_groups), num_blocks=3)
     assert kv_cache_config is not None
     # Simulate connector-selected HND resolved onto KVCacheConfig without env override.
     kv_cache_config.kv_cache_layout = KVCacheLayout.LBHNC
 
-    block_sizes = [
-        128 if any(name.endswith(".self_attn.attn") for name in group.layer_names) else group.kv_cache_spec.block_size
-        for group in kv_cache_config.kv_cache_groups
-    ]
-    backend = SimpleNamespace(
-        get_kv_cache_shape=lambda blocks, block, heads, size: (2, blocks, block, heads, size),
-    )
+    block_sizes = [128, raw_spec.block_size, 128, gdn_spec.block_size]
+    layers = {
+        qsa_layer: SimpleNamespace(get_attn_backend=lambda: AscendQSABackend),
+        raw_layer: SimpleNamespace(get_attn_backend=lambda: AscendQSAIndexerBackend),
+        compressed_layer: SimpleNamespace(get_attn_backend=lambda: AscendQSAIndexerBackend),
+        gdn_layer: SimpleNamespace(get_attn_backend=lambda: AscendGDNAttentionBackend),
+    }
     monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: vllm_config)
+    monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: layers)
 
-    groups = [
-        SimpleNamespace(
-            kernel_block_size=None,
-            kv_cache_group_id=i,
-            kv_cache_spec=group.kv_cache_spec,
-            layer_names=group.layer_names,
-            backend=backend,
-        )
-        for i, group in enumerate(kv_cache_config.kv_cache_groups)
-    ]
-    caches = allocate_cache(
-        kv_cache_config, torch.device("cpu"), KVCacheLayout.BLHNC, block_sizes, attn_groups=groups, shared_layers={}
+    caches = cache_storage.allocate_cache(
+        kv_cache_config,
+        torch.device("cpu"),
+        kv_cache_config.kv_cache_layout,
+        block_sizes,
+        shared_layers={},
     )
 
     key_cache, value_cache = caches[qsa_layer]

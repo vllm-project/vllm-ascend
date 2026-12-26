@@ -12,10 +12,9 @@ from vllm.v1.kv_cache_interface import KVCacheTensor, MambaSpec, MLAAttentionSpe
 from vllm.v1.worker.utils import AttentionGroup
 
 from tests.kv_cache_utils import create_kv_cache_runtime_views, get_kv_cache_layer_configs
-from tests.ut.kvpp_utils import make_layer_cache_configs
+from tests.ut.kvpp_utils import cache_block_bytes, make_layer_cache_configs, project_cache_groups
 from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend, AscendIndexerKPoolTailBackend
 from vllm_ascend.attention.kv_cache_compat import (
-    KVCacheGroupSpec,
     LegacyMambaSpec,
     SlidingWindowSpec,
 )
@@ -24,7 +23,6 @@ from vllm_ascend.models.glm5next.cache_config import (
     _get_glm5_next_cache_layout,
     get_glm5_next_kv_cache_config,
     get_glm5_next_kv_cache_groups,
-    get_glm5_next_pool_bytes_per_block,
 )
 from vllm_ascend.utils import get_kv_cache_tensor_layers
 
@@ -45,9 +43,9 @@ def test_platform_builder_accounts_for_both_glm_page_classes(pool, speculative_b
         name: replace(spec, num_speculative_blocks=speculative_blocks) if isinstance(spec, MambaSpec) else spec
         for name, spec in make_specs(pool).items()
     }
-    groups = get_glm5_next_kv_cache_groups(config, specs)
+    groups = get_glm5_next_kv_cache_groups(config, make_layer_cache_configs(specs))
     physical = get_glm5_next_kv_cache_config(config, groups, num_blocks=1)
-    expected = get_glm5_next_pool_bytes_per_block(groups)
+    expected = groups[0].page_size_bytes
     assert {tensor.size for tensor in physical.kv_cache_tensors} == {expected}
     assert len({tensor.block_stride for tensor in physical.kv_cache_tensors}) == 2
     assert all(
@@ -68,10 +66,12 @@ def test_platform_builder_accounts_for_both_glm_page_classes(pool, speculative_b
 
 def test_platform_builder_preserves_default_non_glm_accounting():
     pytest.importorskip("vllm.v1.core.kv_cache_planning")
+    from vllm.v1.kv_cache_interface import KVCacheGroup
+
     from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
-    groups = [KVCacheGroupSpec(layer_names=["attn"], kv_cache_spec=make_specs()["model.layers.3.attn"])]
-    groups[0].kv_cache_spec = replace(groups[0].kv_cache_spec, model_version=None)
+    spec = replace(make_specs()["model.layers.3.attn"], model_version=None)
+    groups = [KVCacheGroup.from_layers(make_layer_cache_configs({"attn": spec}))]
     assert AscendKVCacheConfigBuilder()._get_pool_bytes_per_block(make_config(), groups) is None
 
 
@@ -98,7 +98,7 @@ def make_config(*, retention_interval: int | None = 0):
 @pytest.mark.parametrize("retention_interval", [None, 0, 4096])
 def test_kv_cache_config_preserves_retention_interval(retention_interval):
     config = make_config(retention_interval=retention_interval)
-    groups = get_glm5_next_kv_cache_groups(config, make_specs())
+    groups = get_glm5_next_kv_cache_groups(config, make_layer_cache_configs(make_specs()))
     layout = _get_glm5_next_cache_layout(groups)
     assert layout is not None
     plan = get_glm5_next_kv_cache_config(config, groups, num_blocks=10)
@@ -151,7 +151,7 @@ def test_groups_share_block_ids_and_pack_two_page_classes(pool):
     config = make_config()
     config.attention_config = SimpleNamespace(hisparse_config=None)
     specs = make_specs(pool)
-    groups = get_glm5_next_kv_cache_groups(config, dict(reversed(list(specs.items()))))
+    groups = get_glm5_next_kv_cache_groups(config, make_layer_cache_configs(dict(reversed(list(specs.items())))))
     layout = _get_glm5_next_cache_layout(groups)
     assert layout is not None
     assert groups[0].layer_names == [
@@ -193,12 +193,8 @@ def test_groups_share_block_ids_and_pack_two_page_classes(pool):
     assert get_kv_cache_tensor_layers(state) == [layout.tail_names[0]]
 
     # Scheduler groups consume disjoint IDs from the shared global BlockPool.
-    required_blocks = sum(
-        (group.kv_cache_spec.max_memory_usage_bytes(config) + group.kv_cache_spec.page_size_bytes - 1)
-        // group.kv_cache_spec.page_size_bytes
-        for group in groups
-    )
-    assert get_glm5_next_pool_bytes_per_block(groups) == bytes_per_block
+    required_blocks = sum(group.max_allocated_blocks_per_request(config) for group in groups)
+    assert cache_block_bytes(config, groups) == bytes_per_block
     assert planning._max_memory_usage_bytes_from_groups(AscendKVCacheConfigBuilder(), config, groups) == (
         required_blocks * bytes_per_block
     )
@@ -206,7 +202,7 @@ def test_groups_share_block_ids_and_pack_two_page_classes(pool):
 
 def test_standalone_mtp_layout_has_no_mamba_groups():
     specs = {name: spec for name, spec in make_specs().items() if not isinstance(spec, MambaSpec)}
-    groups = get_glm5_next_kv_cache_groups(make_config(), specs)
+    groups = get_glm5_next_kv_cache_groups(make_config(), make_layer_cache_configs(specs))
     layout = _get_glm5_next_cache_layout(groups)
     assert len(groups) == 2
     assert layout is not None
@@ -229,11 +225,9 @@ def test_fp8_shared_pages_preserve_tail_rows_and_kernel_scale_alignment():
         tokens_per_state=4,
     )
     original_specs = dict(specs)
-    groups = get_glm5_next_kv_cache_groups(make_config(), specs)
+    groups = get_glm5_next_kv_cache_groups(make_config(), make_layer_cache_configs(specs))
     assert specs == original_specs
-    planned_specs = {
-        name: group.kv_cache_spec.kv_cache_specs[name] for group in groups[:2] for name in group.layer_names
-    }
+    planned_specs = {name: group.kv_cache_specs[name] for group in groups[:2] for name in group.layer_names}
     plan = get_glm5_next_kv_cache_config(make_config(), groups, num_blocks=3)
     descriptor = next(tensor for tensor in plan.kv_cache_tensors if indexer_name in get_kv_cache_tensor_layers(tensor))
     backing = torch.zeros(plan.kv_cache_tensors[0].size, dtype=torch.int8)
@@ -287,13 +281,11 @@ def test_fp8_cache_budget_accounts_for_scales_tail_and_padding(block_size, looka
         specs["model.layers.3.indexer.tail_cache"] = replace(
             specs["model.layers.3.indexer.tail_cache"], ring_capacity=4 + lookahead
         )
-        groups = get_glm5_next_kv_cache_groups(config, specs)
+        groups = get_glm5_next_kv_cache_groups(config, make_layer_cache_configs(specs))
         layout = _get_glm5_next_cache_layout(groups)
         assert layout is not None and layout.small_page_size == expected_page_bytes
-        plan = get_glm5_next_kv_cache_config(
-            config, groups, num_blocks=budget // get_glm5_next_pool_bytes_per_block(groups)
-        )
-        block_bytes = get_glm5_next_pool_bytes_per_block(groups)
+        plan = get_glm5_next_kv_cache_config(config, groups, num_blocks=budget // cache_block_bytes(config, groups))
+        block_bytes = cache_block_bytes(config, groups)
         assert {tensor.size for tensor in plan.kv_cache_tensors} == {plan.num_blocks * block_bytes}
         assert plan.num_blocks * block_bytes <= budget
         bytes_per_block.append(block_bytes)
@@ -308,15 +300,9 @@ def test_fp8_cache_budget_accounts_for_scales_tail_and_padding(block_size, looka
 
 def test_pipeline_projection_supports_a_mamba_only_worker():
     config = make_config()
-    groups = get_glm5_next_kv_cache_groups(config, make_specs())
+    groups = get_glm5_next_kv_cache_groups(config, make_layer_cache_configs(make_specs()))
     local_mamba_name = groups[2].layer_names[0]
-    projected_groups = [
-        KVCacheGroupSpec(
-            [local_mamba_name] if group is groups[2] else [],
-            group.kv_cache_spec,
-        )
-        for group in groups
-    ]
+    projected_groups = project_cache_groups(groups, [local_mamba_name])
 
     layout = _get_glm5_next_cache_layout(projected_groups)
     assert layout is not None
@@ -324,17 +310,35 @@ def test_pipeline_projection_supports_a_mamba_only_worker():
     assert layout.main_slot_count == 1
     assert layout.small_slot_count == 0
 
-    plan = get_glm5_next_kv_cache_config(config, projected_groups, num_blocks=10)
+    from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
+
+    plan = AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(config, projected_groups, num_blocks=10)
+    assert cache_block_bytes(config, projected_groups) == layout.main_page_size
     assert plan.num_blocks == 10
     assert len(plan.kv_cache_tensors) == 1
     assert get_kv_cache_tensor_layers(plan.kv_cache_tensors[0]) == [local_mamba_name]
+
+
+def test_pp_worker_preserves_empty_kda_groups_and_only_charges_local_slots():
+    from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
+
+    config = make_config()
+    builder = AscendKVCacheConfigBuilder()
+    groups = builder.get_kv_cache_groups(config, make_layer_cache_configs(make_specs()))
+    local = [name for group in groups[:3] for name in group.layer_names]
+    projected = project_cache_groups(groups, local)
+    plan = builder.get_kv_cache_config_from_groups(config, projected, 7)
+    assert [len(g.layer_names) for g in plan.kv_cache_groups] == [2, 1, 1, 0, 0]
+    assert sorted(n for tensor in plan.kv_cache_tensors for n in tensor.layers) == sorted(local)
+    assert {tensor.size for tensor in plan.kv_cache_tensors} == {7 * groups[0].page_size_bytes}
+    assert cache_block_bytes(config, projected) == groups[0].page_size_bytes
 
 
 def test_missing_paired_cache_is_rejected():
     specs = make_specs()
     del specs["model.layers.3.indexer.tail_cache"]
     with pytest.raises(ValueError, match="requires"):
-        get_glm5_next_kv_cache_groups(make_config(), specs)
+        get_glm5_next_kv_cache_groups(make_config(), make_layer_cache_configs(specs))
 
 
 def test_sliding_window_draft_caches_use_independent_physical_tensors():
@@ -352,17 +356,15 @@ def test_sliding_window_draft_caches_use_independent_physical_tensors():
             sliding_window=16,
         )
 
-    groups = get_glm5_next_kv_cache_groups(config, specs)
+    groups = get_glm5_next_kv_cache_groups(config, make_layer_cache_configs(specs))
     layout = _get_glm5_next_cache_layout(groups)
     assert layout is not None
     assert layout.draft_groups
     assert {name for group in layout.draft_groups for name in group.layer_names} == set(draft_names)
 
     budget = 1024 * 1024
-    plan = get_glm5_next_kv_cache_config(
-        config, groups, num_blocks=budget // get_glm5_next_pool_bytes_per_block(groups)
-    )
-    expected_backing = plan.num_blocks * get_glm5_next_pool_bytes_per_block(groups)
+    plan = get_glm5_next_kv_cache_config(config, groups, num_blocks=budget // cache_block_bytes(config, groups))
+    expected_backing = plan.num_blocks * cache_block_bytes(config, groups)
     assert {tensor.size for tensor in plan.kv_cache_tensors} == {expected_backing}
     assert all(tensor.layer_stride == plan.num_blocks * tensor.block_stride > 0 for tensor in plan.kv_cache_tensors)
     assert (
@@ -466,14 +468,13 @@ def test_misaligned_logical_block_is_rejected():
         15,
     )
     with pytest.raises(ValueError, match="divisible"):
-        get_glm5_next_kv_cache_groups(make_config(), specs)
+        get_glm5_next_kv_cache_groups(make_config(), make_layer_cache_configs(specs))
 
 
 @pytest.mark.parametrize("packed_main", [False, True])
 def test_worker_preserves_glm5_next_physical_pool_budget(packed_main):
     planning = pytest.importorskip("vllm.v1.core.kv_cache_planning")
     from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
-    from vllm_ascend.worker.worker import NPUWorker
 
     config = make_config()
     config.attention_config = SimpleNamespace(hisparse_config=None)
@@ -496,7 +497,7 @@ def test_worker_preserves_glm5_next_physical_pool_budget(packed_main):
     builder = AscendKVCacheConfigBuilder()
     groups = builder.get_kv_cache_groups(config, make_layer_cache_configs(specs))
     required = planning._max_memory_usage_bytes_from_groups(builder, config, groups)
-    pool_bytes = builder._get_pool_bytes_per_block(config, groups)
+    pool_bytes = cache_block_bytes(config, groups)
     plan = builder.get_kv_cache_config_from_groups(config, groups, required // pool_bytes)
     assert plan.num_blocks * pool_bytes == required
     assert {tensor.size for tensor in plan.kv_cache_tensors} == {required}
@@ -552,7 +553,7 @@ def test_glm53_flash_small_pool_does_not_pad_main_pool():
     main_page = raw_specs["model.layers.3.attn"].page_size_bytes
     assert small_page < main_page
 
-    groups = get_glm5_next_kv_cache_groups(config, raw_specs)
+    groups = get_glm5_next_kv_cache_groups(config, make_layer_cache_configs(raw_specs))
     layout = _get_glm5_next_cache_layout(groups)
     assert layout is not None
     assert layout.main_page_size == main_page
@@ -610,7 +611,7 @@ def test_packed_c8_main_page_aligns_to_operator_token_stride_over_larger_kda_pag
     )
     assert specs["model.layers.0.linear_attn"].page_size_bytes == 294912
 
-    groups = get_glm5_next_kv_cache_groups(config, specs)
+    groups = get_glm5_next_kv_cache_groups(config, make_layer_cache_configs(specs))
     layout = _get_glm5_next_cache_layout(groups)
     assert layout is not None
     assert layout.main_page_size == 295680
@@ -618,7 +619,7 @@ def test_packed_c8_main_page_aligns_to_operator_token_stride_over_larger_kda_pag
 
     plan = get_glm5_next_kv_cache_config(config, groups, num_blocks=2)
     backing = torch.zeros(plan.kv_cache_tensors[0].size, dtype=torch.int8)
-    main_spec = groups[0].kv_cache_spec.kv_cache_specs["model.layers.3.attn"]
+    main_spec = groups[0].kv_cache_specs["model.layers.3.attn"]
     assert main_spec.indexes_kv_by_block_stride
     assert not main_spec.contiguous_cache_components
     assert specs["model.layers.3.attn"].contiguous_cache_components
@@ -647,7 +648,7 @@ def test_multi_slot_positive_layer_stride_overlays_disjoint_groups():
         specs[f"model.layers.{attn_layer}.indexer.k_cache"] = base["model.layers.3.indexer.k_cache"]
         specs[f"model.layers.{attn_layer}.indexer.tail_cache"] = base["model.layers.3.indexer.tail_cache"]
 
-    groups = get_glm5_next_kv_cache_groups(config, specs)
+    groups = get_glm5_next_kv_cache_groups(config, make_layer_cache_configs(specs))
     layout = _get_glm5_next_cache_layout(groups)
     assert layout is not None
     assert layout.main_slot_count == 2

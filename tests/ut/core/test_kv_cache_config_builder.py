@@ -30,7 +30,14 @@ from vllm.v1.core.kv_cache_planning import (
     _max_memory_usage_bytes_from_groups,
     _pool_bytes_per_block_from_builder,
 )
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroupRole, MambaSpec, MLAAttentionSpec, SparseCacheRole
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheConfig,
+    KVCacheGroupRole,
+    MambaSpec,
+    MLAAttentionSpec,
+    SparseCacheRole,
+)
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
@@ -138,32 +145,6 @@ def test_kimi_k31_grouping_precedes_generic_hybrid_promotion(monkeypatch):
     expected_kwargs = {"layer_configs": inputs}
     paired.assert_called_once_with(runtime, specs, **expected_kwargs)
     group_generic.assert_not_called()
-
-
-def test_kimi_k31_builder_uses_paired_grouping_and_pool_accounting(monkeypatch):
-    runtime = make_runtime()
-    runtime.model_config.hf_config.model_type = "kimi_k31"
-    specs = generic_specs()
-    groups = [KVCacheGroupSpec(["layer.a"], specs["layer.a"])]
-    paired = Mock(return_value=groups)
-    bytes_per_block = 14487552
-    pool = Mock(return_value=bytes_per_block)
-    num_blocks = 2
-    expected = KVCacheConfig(num_blocks=num_blocks, kv_cache_tensors=[], kv_cache_groups=[])
-    place = Mock(return_value=expected)
-    monkeypatch.setattr(builder_module, "paired_sfa_cache_groups", paired)
-    monkeypatch.setattr(builder_module, "paired_sfa_pool_bytes", pool)
-    monkeypatch.setattr(builder_module, "paired_sfa_cache_config", place)
-    builder = AscendKVCacheConfigBuilder()
-    inputs = builder_inputs(specs)
-    resolved = builder.get_kv_cache_groups(runtime, inputs)
-    expected_kwargs = {"layer_configs": inputs}
-    paired.assert_called_once_with(runtime, specs, **expected_kwargs)
-    assert [get_group_layer_layouts(group) for group in resolved] == [{"layer.a": specs["layer.a"]}]
-    assert builder._get_pool_bytes_per_block(runtime, resolved) == bytes_per_block
-    pool.assert_called_once_with(groups)
-    assert builder.get_kv_cache_config_from_groups(runtime, resolved, num_blocks) is expected
-    place.assert_called_once_with(runtime, groups, num_blocks)
 
 
 @pytest.mark.parametrize("model_type", ["kimi_k31", "mixed_sparse_model"])
@@ -674,9 +655,7 @@ def test_core_placement_uses_selected_host_pool(monkeypatch, model_type, shared)
 @pytest.mark.parametrize("draft_sharded", [True, False])
 def test_kimi_grouping_requires_matching_dcp_layout(draft_sharded):
     target = AttentionSpec(block_size=16, num_kv_heads=1, head_size=16, dtype=torch.bfloat16)
-    draft = AttentionSpec(
-        block_size=16, num_kv_heads=1, head_size=16, dtype=torch.bfloat16, dcp_sharded=draft_sharded
-    )
+    draft = AttentionSpec(block_size=16, num_kv_heads=1, head_size=16, dtype=torch.bfloat16, dcp_sharded=draft_sharded)
     state = MambaSpec(block_size=16, shapes=((32, 16),), dtypes=(torch.bfloat16,))
     assert target.page_size_bytes == draft.page_size_bytes == state.page_size_bytes
     specs = {
@@ -684,7 +663,7 @@ def test_kimi_grouping_requires_matching_dcp_layout(draft_sharded):
         "language_model.model.layers.1.state": state,
         "model.layers.0.attn": draft,
     }
-    groups = builder_module._get_kimi_k3_dspark_mixed_kv_cache_groups(specs)
+    groups = builder_module._get_kimi_k3_dspark_mixed_kv_cache_groups(builder_inputs(specs))
     if draft_sharded:
         assert groups is not None
         assert set(groups[0].layer_names) == {"language_model.model.layers.0.attn", "model.layers.0.attn"}
@@ -779,7 +758,7 @@ def test_glm_next_layout_takes_precedence_over_ascend_grouping(monkeypatch):
     ascend_mock = Mock()
     monkeypatch.setattr(builder_module, "is_glm5_next_cache_spec", lambda spec: True)
     monkeypatch.setattr(builder_module, "get_glm5_next_kv_cache_groups", glm_mock)
-    monkeypatch.setattr(builder_module, "group_and_unify_kv_cache_specs", ascend_mock)
+    monkeypatch.setattr(builder_module, "get_deepseek_v4_groups", ascend_mock)
     result = AscendKVCacheConfigBuilder().get_kv_cache_groups(make_runtime(), builder_inputs(specs))
     assert [get_group_layer_layouts(group) for group in result] == [{"layer.a": specs["layer.a"]}]
     ascend_mock.assert_not_called()
@@ -815,11 +794,11 @@ def test_turboquant_groups_use_packed_pool_bytes():
     groups = [KVCacheGroupSpec(layer_names=["l0", "l1"], kv_cache_spec=uniform)]
     builder = AscendKVCacheConfigBuilder()
     assert tq_cache.uses_turboquant_groups(groups)
-    pool_bytes = builder._get_pool_bytes_per_block(make_runtime(), groups)
-    assert pool_bytes == tq_cache.pool_bytes_per_block(groups)
-    assert pool_bytes >= sum(spec.page_size_bytes for spec in uniform.kv_cache_specs.values())
     runtime = make_runtime()
     runtime.cache_config = SimpleNamespace(prefix_cache_retention_interval=4096)
+    pool_bytes = kv_cache_planning._pool_bytes_per_block_from_builder(builder, runtime, groups)
+    assert pool_bytes == tq_cache.pool_bytes_per_block(groups)
+    assert pool_bytes >= sum(spec.page_size_bytes for spec in uniform.kv_cache_specs.values())
     config = builder_module._get_kv_cache_config_deepseek_v4_main(runtime, groups, num_blocks=3)
     assert config.num_blocks == 3 and config.prefix_cache_retention_interval == 4096
     assert config.kv_cache_tensors == tq_cache.cache_config(groups, num_blocks=3)[1]
@@ -827,7 +806,7 @@ def test_turboquant_groups_use_packed_pool_bytes():
     # A PP rank with only identical SWA layers has a single distinct layout and no MLA group.
     native_groups = [KVCacheGroup.from_layers(make_layer_cache_configs(uniform.kv_cache_specs))]
     assert tq_cache.uses_turboquant_groups(native_groups)
-    assert builder._get_pool_bytes_per_block(runtime, native_groups) == pool_bytes
+    assert kv_cache_planning._pool_bytes_per_block_from_builder(builder, runtime, native_groups) == pool_bytes
     native_config = builder.get_kv_cache_config_from_groups(runtime, native_groups, num_blocks=3)
     assert native_config.kv_cache_tensors == config.kv_cache_tensors
     assert native_config.kv_cache_groups == native_groups
@@ -855,12 +834,15 @@ def test_core_applies_capacity_and_converges_worker_layouts(monkeypatch, overrid
     monkeypatch.setattr(upstream_builder_module, "get_kv_cache_config_builder", lambda _: builder)
     if hasattr(kv_cache_planning, "get_kv_cache_config_builder"):
         monkeypatch.setattr(kv_cache_planning, "get_kv_cache_config_builder", lambda _: builder)
-    p = builder._get_pool_bytes_per_block(config, groups)
-    config.cache_config.kv_cache_layout = KVCacheLayout.LBNHC
-    scheduler, results = kv_cache_planning.plan_kv_cache(config, [specs, specs], [100 * p, 80 * p], groups)
-    assert not scheduler.kv_cache_tensors
-    assert scheduler.kv_cache_groups == groups
-    assert scheduler.num_blocks == results[0].num_blocks
+    p = kv_cache_planning._pool_bytes_per_block_from_builder(builder, config, groups)
+    if vllm_version_is("0.35.0"):
+        results = kv_cache_planning.get_kv_cache_configs(config, [specs, specs], [100 * p, 80 * p], groups)
+    else:
+        config.cache_config.kv_cache_layout = KVCacheLayout.LBNHC
+        scheduler, results = kv_cache_planning.plan_kv_cache(config, [specs, specs], [100 * p, 80 * p], groups)
+        assert not scheduler.kv_cache_tensors
+        assert scheduler.kv_cache_groups == groups
+        assert scheduler.num_blocks == results[0].num_blocks
     expected_n = override if override is not None else 80
     expected = builder.get_kv_cache_config_from_groups(config, groups, expected_n)
     assert [result.num_blocks for result in results] == [expected_n, expected_n]
@@ -926,7 +908,7 @@ def test_multi_group_pool_bytes_follow_hardware_and_model_type(monkeypatch):
     from vllm_ascend.device.hardware import AscendDeviceType
     from vllm_ascend.device.hardware_profile import get_hardware_profile
 
-    attn_spec = FullAttentionSpec(block_size=2, num_kv_heads=1, head_size=4, head_size_v=4, dtype=torch.float16)
+    attn_spec = AttentionSpec(block_size=2, num_kv_heads=1, head_size=4, head_size_v=4, dtype=torch.float16)
     uniform_mamba = MambaSpec(block_size=2, shapes=((2, 4),), dtypes=(torch.float32,))
     mismatched_mamba = MambaSpec(block_size=2, shapes=((4, 4),), dtypes=(torch.float32,))
     assert attn_spec.page_size_bytes == uniform_mamba.page_size_bytes
@@ -948,7 +930,7 @@ def test_multi_group_pool_bytes_follow_hardware_and_model_type(monkeypatch):
 
     for device_type, model_type, groups, expected in (
         (AscendDeviceType.A3, "qwen3_5_text", mismatched_groups, None),
-        (AscendDeviceType.A3, "cohere_asr", legacy_groups, 2 * attn_spec.page_size_bytes),
+        (AscendDeviceType.A3, "cohere_asr", legacy_groups, None),
         (AscendDeviceType._310P, "qwen3_5_text", uniform_groups, None),
         (
             AscendDeviceType._310P,

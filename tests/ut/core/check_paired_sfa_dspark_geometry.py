@@ -143,7 +143,9 @@ def main():
                 "specs": summary,
                 "target_only_plan": "passed",
                 "target_only_group_count": len(groups),
-                "target_only_pool_bytes": paired_sfa_cache.paired_sfa_pool_bytes(groups),
+                "target_only_pool_bytes": paired_sfa_cache.paired_sfa_cache_config(config, groups, 1)
+                .kv_cache_tensors[0]
+                .size,
             },
             indent=2,
         )
