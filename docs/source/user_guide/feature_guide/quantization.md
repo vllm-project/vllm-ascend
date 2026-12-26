@@ -60,6 +60,29 @@ After quantization completes, the output directory will contain the quantized mo
 
 For more examples, refer to the [official examples](https://gitcode.com/Ascend/msmodelslim/tree/master/example).
 
+#### Experimental W2A8 Inference
+
+Experimental W2A8 inference supports DeepSeek-V4-Flash on Ascend 950 (A5) with BF16 model activations and dynamic MXFP8 expert activations. Use linear expert placement and disable expert parallel load balancing (EPLB).
+
+Install a FlashInfer Ascend 950 AOT package with the `mixed_quant_group_matmul_activation_quant_down` operator from [merged PR 32](https://gitcode.com/Ascend/flashinfer-ascend/pull/32).
+
+In the ModelSlim checkpoint's `quant_model_description.json`, set `model_quant_type` to `W2A8` and `group_size=128` for `W8A8_FP8` linear layers with 128 × 128 blocks. Each expert must use the same precision for gate (`w1`) and up (`w3`). Supported gate/up and down (`w2`) pairs are W2/W2, W2/MXFP4 and MXFP4/MXFP4. Omit permutation tensors.
+
+- Each `W2A8` projection requires `packed_indices` (uint8), `codebooks` (E4M3) and `out_dim_scale` (uint64).
+- Each `W4A8_MXFP` projection requires `weight` (packed uint8) and `scale` (E8M0).
+
+Before starting workers, put the FlashInfer OPP vendor directory first in `ASCEND_CUSTOM_OPP_PATH`. To avoid CANN error `EZ1009`, use an absolute path with **no dots in any component**. If needed, copy the entire vendor directory to a dot-free path. Adjust both paths below for a four-device run.
+
+```bash
+vendor=/opt/flashinfer_opp/vendors/flashinfer_mixed_quant_group_matmul_activation_quant_down
+export ASCEND_CUSTOM_OPP_PATH="${vendor}${ASCEND_CUSTOM_OPP_PATH:+:${ASCEND_CUSTOM_OPP_PATH}}"
+
+vllm serve /models/DeepSeek-V4-Flash-ModelSlim-W2A8 \
+    --quantization ascend --dtype bfloat16 --tokenizer-mode deepseek_v4 \
+    --tensor-parallel-size 4 --enable-expert-parallel \
+    --expert-placement-strategy linear --enforce-eager
+```
+
 ### 2. LLM-Compressor
 
 [LLM-Compressor](https://github.com/vllm-project/llm-compressor) is a unified compressed model library for faster vLLM inference.

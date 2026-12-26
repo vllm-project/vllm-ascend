@@ -1,0 +1,8 @@
+pr: 25518
+entries:
+  - category: feature
+    text: >-
+      DeepSeek-V4-Flash on Ascend 950 now supports experimental ModelSlim
+      W2A8 MoE inference with mixed W2/MXFP4 experts and W8A8_FP8 linear
+      layers with 128 × 128 blocks. Install the FlashInfer Ascend 950 AOT
+      package and use --quantization ascend.

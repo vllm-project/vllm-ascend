@@ -913,8 +913,8 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
 class AscendW8A8MXFP8DSDynamicLinearMethod(AscendW8A8MXFP8DynamicLinearMethod):
     """DeepSeek V4 MXFP8 linear method for official FP8 and ModelSlim checkpoints.
 
-    Official FP8 checkpoints store one float block scale per ``weight_block_size``
-    tile. Those scales are expanded to the per-output, per-32 layout consumed by
+    Official FP8 and ModelSlim ``W8A8_FP8`` checkpoints store FP32 and E8M0 block
+    scales respectively. They expand to the per-output, per-32 layout consumed by
     ``npu_quant_matmul``. ModelSlim ``W8A8_MXFP8`` checkpoints already store uint8
     per-group scales, so they keep the shared MXFP8 parameter layout. ``wo_a`` is
     additionally stored as grouped ND for DSA.
@@ -930,26 +930,38 @@ class AscendW8A8MXFP8DSDynamicLinearMethod(AscendW8A8MXFP8DynamicLinearMethod):
         WeightSwitchGatherSpec("weight_scale"),
     )
     supports_weight_switch = True
+    weight_block_size: list[int] | None = None
 
     def __init__(self, weight_block_size: list[int] | None = None):
         super().__init__()
         vllm_config = get_current_vllm_config()
         quant_config = getattr(vllm_config, "quant_config", None)
         self.quant_method = quant_config.get_name() if quant_config is not None else None
+        self.weight_block_size = weight_block_size
+        if weight_block_size is not None:
+            if len(weight_block_size) != 2 or weight_block_size[0] != weight_block_size[1]:
+                raise ValueError("DeepSeek FP8 weights require square quantization blocks.")
+            # ModelSlim group_size describes the checkpoint block, while the
+            # dynamic MXFP8 kernel always consumes one exponent per 32 values.
+            self.group_size = 32
         self.block_size = self.group_size if weight_block_size is None else weight_block_size[0]
         self.o_lora_rank = vllm_config.model_config.hf_config.o_lora_rank
+
+    def _uses_block_weight_scale(self) -> bool:
+        return self.weight_block_size is not None or self.quant_method != ASCEND_QUANTIZATION_METHOD
 
     def get_pergroup_param(
         self, input_size: int, output_size: int, params_dtype: torch.dtype, layer_type: str | None = None
     ) -> dict[str, Any]:
-        if self.quant_method == ASCEND_QUANTIZATION_METHOD:
+        if not self._uses_block_weight_scale():
             return super().get_pergroup_param(input_size, output_size, params_dtype, layer_type)
         params_dict = {}
         params_dict["weight_scale"] = torch.empty(
-            output_size // self.block_size, input_size // self.block_size, dtype=torch.float32
+            cdiv(output_size, self.block_size),
+            cdiv(input_size, self.block_size),
+            dtype=torch.float8_e8m0fnu if self.quant_method == ASCEND_QUANTIZATION_METHOD else torch.float32,
         )
-        params_dict["_packed_dim"] = 0
-        params_dict["_packed_factor"] = self.block_size
+        params_dict["_block_quant_scale"] = self.weight_block_size or [self.block_size, self.block_size]
         return params_dict
 
     def process_weights_after_loading(self, layer):
@@ -959,7 +971,7 @@ class AscendW8A8MXFP8DSDynamicLinearMethod(AscendW8A8MXFP8DynamicLinearMethod):
                 f"runtime group size, got block_size={self.block_size}, "
                 f"group_size={self.group_size}"
             )
-        if self.quant_method != ASCEND_QUANTIZATION_METHOD:
+        if self._uses_block_weight_scale():
             if layer.weight_scale.data.dtype == torch.float8_e8m0fnu:
                 layer.weight_scale.data = layer.weight_scale.data.view(torch.uint8)
             else:
@@ -969,8 +981,14 @@ class AscendW8A8MXFP8DSDynamicLinearMethod(AscendW8A8MXFP8DynamicLinearMethod):
             input_repeat = self.block_size // self.group_size
             layer.weight_scale.data = layer.weight_scale.data.repeat_interleave(input_repeat, dim=1)
             layer.weight_scale.data = layer.weight_scale.data.repeat_interleave(self.block_size, dim=0)
+            layer.weight_scale.data = layer.weight_scale.data[
+                : layer.weight.shape[0], : cdiv(layer.weight.shape[1], self.group_size)
+            ]
 
         n_dim, k_dim = layer.weight_scale.data.shape
+        if k_dim % 2 != 0:
+            layer.weight_scale.data = F.pad(layer.weight_scale.data, (0, 1), mode="constant", value=0)
+            k_dim += 1
         layer.weight_scale.data = layer.weight_scale.data.reshape(n_dim, k_dim // 2, 2)
         layer.weight.data = layer.weight.data.transpose(0, 1)
         layer.weight_scale.data = layer.weight_scale.data.transpose(0, 1)
@@ -993,3 +1011,14 @@ class AscendW8A8MXFP8DSDynamicLinearMethod(AscendW8A8MXFP8DynamicLinearMethod):
             # dimension, which requires contiguous HCCL inputs.
             layer.weight.data = layer.weight.data.contiguous()
             layer.weight_scale.data = layer.weight_scale.data.contiguous()
+
+
+@register_scheme("W8A8_FP8", "ds_linear")
+class AscendW8A8FP8BlockDSDynamicLinearMethod(AscendW8A8MXFP8DSDynamicLinearMethod):
+    def __init__(self):
+        vllm_config = get_current_vllm_config()
+        quant_description = getattr(vllm_config.quant_config, "quant_description", None) or {}
+        group_size = quant_description.get("group_size", 128)
+        if type(group_size) is not int or group_size != 128:
+            raise ValueError("DeepSeek W8A8_FP8 requires group_size=128.")
+        super().__init__([group_size, group_size])

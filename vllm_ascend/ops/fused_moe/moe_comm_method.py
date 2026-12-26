@@ -20,13 +20,19 @@ from dataclasses import dataclass
 from typing import cast
 
 import torch
+from vllm.config import get_current_vllm_config_or_none
 from vllm.distributed import get_ep_group
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
 
 from vllm_ascend.ascend_config import get_ascend_config, is_deepgemm_mega_moe_requested, is_mega_moe_supported
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
+from vllm_ascend.ascend_forward_context import (
+    _EXTRA_CTX,
+    MoECommType,
+    get_allowed_moe_comm_types,
+    get_mrv2_draft_routing_config,
+)
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
@@ -83,11 +89,30 @@ def setup_moe_comm_method(
         and deepgemm_device_supported(moe_config.ep_group)
     )
     if moe_config.ep_size > 1:
-        _MoECommMethods[_moe_config_key(MoECommType.ALLTOALL, moe_config)] = AlltoAllCommImpl(moe_config)
-        _MoECommMethods[_moe_config_key(MoECommType.ALLGATHER, moe_config)] = AllGatherCommImpl(moe_config)
-        _MoECommMethods[_moe_config_key(MoECommType.MC2, moe_config)] = MC2CommImpl(moe_config)
+        vllm_config = get_current_vllm_config_or_none()
+        draft_model_config = getattr(getattr(vllm_config, "speculative_config", None), "draft_model_config", None)
+        if (
+            vllm_config is None
+            or get_mrv2_draft_routing_config() is not None
+            or vllm_config.model_config is draft_model_config
+            or getattr(vllm_config, "lora_config", None) is not None
+        ):
+            allowed = None
+        else:
+            allowed = get_allowed_moe_comm_types(vllm_config)
         fused_mc2 = DeepGemmFusedMC2CommImpl if moe_config.deepgemm_mega_moe else FusedMC2CommImpl
-        _MoECommMethods[_moe_config_key(MoECommType.FUSED_MC2, moe_config)] = fused_mc2(moe_config)
+        for kind, impl in (
+            (MoECommType.ALLTOALL, AlltoAllCommImpl),
+            (MoECommType.ALLGATHER, AllGatherCommImpl),
+            (MoECommType.MC2, MC2CommImpl),
+            (MoECommType.FUSED_MC2, fused_mc2),
+        ):
+            key = _moe_config_key(kind, moe_config)
+            if allowed is None or kind in allowed:
+                _MoECommMethods[key] = impl(moe_config)
+            else:
+                # Drop stale entries when a layer reuses the same execution shape.
+                _MoECommMethods.pop(key, None)
     else:
         _MoECommMethods[_moe_config_key(MoECommType.ALLGATHER, moe_config)] = AllGatherCommImpl(moe_config)
 

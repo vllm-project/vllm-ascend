@@ -53,6 +53,18 @@ class MoEQuantParams:
         return self.quant_type in (QuantType.W8A8MXFP, QuantType.W4A4MXFP, QuantType.W4A8MXFP, QuantType.W4A16MXFP)
 
     @property
+    def uses_mxfp_act_dispatch(self) -> bool:
+        return self.is_mxfp or self.quant_type == QuantType.W2A8
+
+    @property
+    def mc2_uses_token_counts(self) -> bool:
+        return self.use_w4a8_per_channel_gmm_swiglu or self.quant_type == QuantType.W2A8
+
+    @property
+    def supports_mc2_combine_quant(self) -> bool:
+        return self.quant_type != QuantType.W2A8
+
+    @property
     def is_w4a4_mxfp(self) -> bool:
         return self.quant_type == QuantType.W4A4MXFP
 
@@ -71,6 +83,7 @@ class MoEQuantParams:
     @property
     def dispatch_with_quant(self) -> bool:
         return self.quant_type in (
+            QuantType.W2A8,
             QuantType.W8A8,
             QuantType.W4A8,
             QuantType.W8A8MXFP,
@@ -83,7 +96,7 @@ class MoEQuantParams:
     def get_dst_type(self):
         if self.is_w4a4_mxfp:
             return torch_npu.float4_e2m1fn_x2
-        elif self.is_mxfp or self.is_fp8:
+        elif self.uses_mxfp_act_dispatch or self.is_fp8:
             return torch.float8_e4m3fn
         elif self.dispatch_with_quant:
             return torch.int8
@@ -92,7 +105,7 @@ class MoEQuantParams:
 
     @property
     def get_scale_type(self):
-        if self.is_mxfp:
+        if self.uses_mxfp_act_dispatch:
             return torch.float8_e8m0fnu
         elif self.dispatch_with_quant:
             return torch.float32

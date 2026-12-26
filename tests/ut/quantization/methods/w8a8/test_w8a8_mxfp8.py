@@ -15,7 +15,10 @@ from tests.ut.quantization.conftest_quantization import (
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import build_mlp_compute_input
 from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import MoETokenDispatchOutput
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
+from vllm_ascend.quantization.configs import modelslim_config
+from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
+    AscendW8A8FP8BlockDSDynamicLinearMethod,
     AscendW8A8MXFP8DSDynamicLinearMethod,
     AscendW8A8MXFP8DynamicFusedMoEMethod,
     AscendW8A8MXFP8DynamicLinearMethod,
@@ -660,6 +663,68 @@ class TestAscendW8A8MXFP8DSLinearMethod(TestBase):
                 layer.weight_scale.shape,
                 (input_size // scheme.group_size // 2, output_size, 2),
             )
+
+
+class TestModelSlimFP8BlockLinear(TestBase):
+    @patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.get_current_vllm_config")
+    def test_block_scales_expand_and_crop_partial_tiles(self, current_config):
+        config = create_mock_vllm_config(quant_description={"group_size": 128})
+        config.quant_config.get_name.return_value = ASCEND_QUANTIZATION_METHOD
+        current_config.return_value = config
+        with allow_mx_weight_format():
+            scheme = AscendW8A8FP8BlockDSDynamicLinearMethod()
+        self.assertEqual(scheme.group_size, 32)
+        # 160 needs five K32 groups and a zero pad. 161 needs the sixth partial group.
+        for input_size in (160, 161):
+            with self.subTest(input_size=input_size):
+                params = scheme.get_pergroup_param(input_size, 131, torch.bfloat16)
+                self.assertEqual(params["_block_quant_scale"], [128, 128])
+                self.assertEqual(params["weight_scale"].dtype, torch.float8_e8m0fnu)
+                self.assertEqual(params["weight_scale"].shape, (2, 2))
+                raw = torch.tensor([[120, 121], [130, 131]], dtype=torch.uint8)
+                params["weight_scale"].view(torch.uint8).copy_(raw)
+                layer = nn.Module()
+                layer.prefix = "model.layers.0.self_attn.wq_a"
+                layer.weight = nn.Parameter(
+                    torch.empty(131, input_size, dtype=torch.float8_e4m3fn), requires_grad=False
+                )
+                layer.weight_scale = nn.Parameter(params["weight_scale"], requires_grad=False)
+                scheme.process_weights_after_loading(layer)
+                self.assertEqual(layer.weight.shape, (input_size, 131))
+                self.assertEqual(layer.weight_scale.shape, (3, 131, 2))
+                expected = raw[torch.arange(131)[:, None] // 128, torch.arange(6) // 4]
+                if input_size == 160:
+                    expected[:, -1] = 0
+                torch.testing.assert_close(layer.weight_scale.transpose(0, 1).reshape(131, 6), expected)
+
+    def test_deepseek_fp8_selects_block_linear_only_for_group_size_128(self):
+        prefix = "model.layers.0.self_attn.wq_a"
+        for model, key in (("deepseek_v4", prefix), ("deepseek_v41", "layers.0.attn.wq_a")):
+            quant = modelslim_config.AscendModelSlimConfig(
+                {"model_quant_type": "W2A8", f"{key}.weight": "W8A8_FP8", "group_size": 128}
+            )
+            cfg = create_mock_vllm_config()
+            cfg.model_config.hf_config.model_type = model
+            cfg.quant_config = quant
+            layer = Mock(spec=RowParallelLinear)
+            with (
+                self.subTest(model=model),
+                allow_mx_weight_format(),
+                patch.object(modelslim_config, "get_current_vllm_config", return_value=cfg),
+                patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.get_current_vllm_config", return_value=cfg),
+                patch.object(
+                    modelslim_config, "create_scheme_for_layer", wraps=modelslim_config.create_scheme_for_layer
+                ) as create,
+            ):
+                adapter = quant.get_quant_method(layer, prefix)
+                assert isinstance(adapter, AscendLinearMethod)
+                assert isinstance(adapter.quant_method, AscendW8A8FP8BlockDSDynamicLinearMethod)
+                self.assertEqual(adapter.quant_method.weight_block_size, [128, 128])
+                create.assert_called_once_with("W8A8_FP8", key, "ds_linear")
+                for invalid in (64, "128", 128.0):
+                    quant.quant_description["group_size"] = invalid
+                    with self.subTest(group_size=invalid), self.assertRaisesRegex(ValueError, "group_size=128"):
+                        quant.get_quant_method(layer, prefix)
 
 
 class TestAscendW8A8MXFP8MoEMethod(TestBase):
