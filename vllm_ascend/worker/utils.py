@@ -116,20 +116,6 @@ def _prepare_kv_cache_copy_pages(
     return views
 
 
-def get_single_raw_mla_backing(raw_cache: object) -> torch.Tensor | None:
-    """Extract one raw MLA backing from either allocator representation.
-
-    Pure MLA allocations use a one-element tuple so generic K/V unpacking does
-    not mistake the backing for a `(key, value)` pair. Hybrid/shared pools can
-    instead store a bare tensor slice for an MLA layer.
-    """
-    if isinstance(raw_cache, torch.Tensor):
-        return raw_cache
-    if isinstance(raw_cache, tuple) and len(raw_cache) == 1 and isinstance(raw_cache[0], torch.Tensor):
-        return raw_cache[0]
-    return None
-
-
 def row_major_strides(shape: Sequence[int]) -> tuple[int, ...]:
     """Return row-major strides for a shape without allocating tensor storage."""
     strides = [1] * len(shape)
