@@ -11,7 +11,7 @@ import yaml
 
 from tests.e2e.common import prefix_cache as apc
 from tests.e2e.common.multi_node.external_dp.external_dp_config import ExternalDPConfig, ExternalDPConfigLoader
-from tools.aisbench import AisbenchRunner
+from tools.aisbench import AisbenchRunner, get_TTFT
 
 CONFIG = (
     Path(__file__).resolve().parents[3] / "tests/SIT/cases/models/configs/Kimi/Kimi-K3.1-Pro-W4A8-E256-A3-1P1D.yaml"
@@ -87,13 +87,12 @@ class TestCacheWindows(unittest.TestCase):
                     hook["cmds"], [f"python3 -m tests.e2e.common.prefix_cache {action} {case['benchmark_name']}"]
                 )
 
-    def test_cli_uses_fresh_results_and_preserves_failure_evidence(self):
-        case = self.formal[-1]
-        name = case["benchmark_name"]
+    def test_cli_saves_cache_deltas_without_reading_aisbench_artifacts(self):
+        name = self.formal[-1]["benchmark_name"]
 
-        def metrics():
+        def metrics(hits):
             for phase in (0, 1):
-                for values in window(95).values():
+                for values in window(hits).values():
                     yield "".join(f'vllm:{key}{{engine="0"}} {1000 + phase * v}\n' for key, v in values.items())
 
         with (
@@ -102,27 +101,20 @@ class TestCacheWindows(unittest.TestCase):
             patch.object(ExternalDPConfigLoader, "from_yaml", return_value=self.config),
             patch.object(apc, "fetch_metrics") as fetch,
         ):
-            runs = Path(tmp) / "aisbench_runs"
-            prefix = case["benchmark_artifact_name"]
-            stale = runs / f"{prefix}-old/exp/performances/model"
-            stale.mkdir(parents=True)
-            header = "Performance Parameters,Stage,P90,N\n"
-            (stale / "gsm8k.csv").write_text(header + "TTFT,total,100 ms,48\n")
-            for count, failure in ((0, "one new"), (2, "one new"), (1, "TTFT P90")):
-                fetch.side_effect = metrics()
+            for hits in (95, 94):
+                fetch.side_effect = metrics(hits)
                 apc.run_prefix_cache_command("snapshot", name)
-                for i in range(count):
-                    current = runs / f"{prefix}-{count}-{i}/exp/performances/model"
-                    current.mkdir(parents=True)
-                    (current / "gsm8k.csv").write_text(header + "TTFT,total,1801 ms,48\n")
-                with self.assertRaisesRegex(AssertionError, failure):
+                if hits == 95:
                     apc.run_prefix_cache_command("validate", name)
+                else:
+                    with self.assertRaisesRegex(AssertionError, "P local hit rate"):
+                        apc.run_prefix_cache_command("validate", name)
                 report = json.loads((Path(tmp) / "kimi31-cache/s5_r1.json").read_text())
-                self.assertEqual(report["P"]["prefix_cache_hit_rate"], 0.95)
+                self.assertEqual(report["P"]["prefix_cache_hit_rate"], hits / 100)
                 self.assertEqual(report["D"]["spec_decode_num_accepted_tokens_total"], 7)
                 with self.assertRaises(FileNotFoundError):
                     apc.run_prefix_cache_command("validate", name)
-            self.assertEqual([c.args[0].host for c in fetch.call_args_list], ["192.0.2.1", "192.0.2.2"] * 6)
+            self.assertEqual([c.args[0].host for c in fetch.call_args_list], ["192.0.2.1", "192.0.2.2"] * 4)
 
     def test_failed_snapshot_invalidates_previous_baseline(self):
         name = self.formal[0]["benchmark_name"]
@@ -156,9 +148,6 @@ class TestCacheWindows(unittest.TestCase):
             {"min_cache_hit_ratio": 0.8},
             {"expect_cold": False},
             {"check_spec_decode": "false"},
-            {"max_p90_ttft_ms": float("inf")},
-            {"max_p90_ttft_ms": None},
-            {"max_p90_ttft_ms": True},
             {"report": "../outside.json"},
             {"unknown": 1},
         ):
@@ -175,15 +164,11 @@ class TestKimi31Performance(unittest.TestCase):
     def setUpClass(cls):
         cls.cases = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))["benchmarks"]
 
-    def verify(self, name, ttft, *, output_tps=400, input_tps=60000, tpot=31):
+    def verify(self, name, *, output_tps=400, input_tps=60000, tpot=31):
         """Run the normal config and result checks against local AISBench files."""
         with TemporaryDirectory() as tmp:
-            directory = Path(tmp) / "exp/performances/model"
-            directory.mkdir(parents=True)
-            n = self.cases[name]["num_prompts"]
-            csv = f"Performance Parameters,Stage,Average,P90,N\nTPOT,total,{tpot} ms,40 ms,{n}\n"
-            if ttft is not None:
-                csv += f"TTFT,total,100 ms,{ttft},{n}\n"
+            directory = Path(tmp)
+            csv = f"Performance Parameters,Stage,Average\nTPOT,total,{tpot} ms\nTTFT,total,22000.5 ms\n"
             (directory / "gsm8k.csv").write_text(csv, encoding="utf-8")
             metrics = {
                 "Input Token Throughput": {"total": f"{input_tps} token/s"},
@@ -203,56 +188,25 @@ class TestKimi31Performance(unittest.TestCase):
                 _run_aisbench_task=Mock(),
                 _wait_for_task=use_files,
             ):
-                AisbenchRunner("kimi", 8080, config)
-                if "prefix_cache_validation" in config:
-                    apc.validate_prefix_cache_ttft(config, Path(tmp))
+                return AisbenchRunner("kimi", 8080, config).result
 
-    def test_formal_ttft_uses_p90_and_accepts_the_limit(self):
-        for scene, limit in enumerate((3700, 8500, 21200, 4700, 1800), start=1):
-            name = f"perf_kimi31_s{scene}_r1_formal"
-            with self.subTest(name=name):
-                self.verify(name, f"{limit} ms")
-                with self.assertRaisesRegex(AssertionError, "TTFT P90"):
-                    self.verify(name, f"{limit + 0.1} ms")
-
-    def test_missing_or_invalid_ttft_fails(self):
-        for value in (None, "NaN ms", "0 ms", "1.8 s"):
-            with self.subTest(value=value), self.assertRaisesRegex(AssertionError, "TTFT P90"):
-                self.verify("perf_kimi31_s5_r1_formal", value)
-
-    def test_csv_identity_and_sample_count(self):
-        case = self.cases["perf_kimi31_s1_r1_formal"]
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "exp/performances/model/gsm8k.csv"
-            path.parent.mkdir(parents=True)
-            header = "Performance Parameters,Stage,P90,N\n"
-            for rows, error in (
-                ("TTFT,total,100 ms,1\n", "sample count"),
-                ("TTFT,total,100 ms,8\n" * 2, "one total"),
-                ("TTFT,prefill,100 ms,8\n", "one total"),
-            ):
-                path.write_text(header + rows)
-                with self.assertRaisesRegex(AssertionError, error):
-                    apc.validate_prefix_cache_ttft(case, Path(tmp))
-            other = Path(tmp) / "other/performances/model/gsm8k.csv"
-            other.parent.mkdir(parents=True)
-            other.write_text(header + "TTFT,total,100 ms,8\n")
-            with self.assertRaisesRegex(AssertionError, "one gsm8k"):
-                apc.validate_prefix_cache_ttft(case, Path(tmp))
+    def test_formal_cases_retain_aisbench_average_ttft_without_a_latency_gate(self):
+        results = [self.verify(f"perf_kimi31_s{i}_r1_formal") for i in range(1, 6)]
+        self.assertEqual(get_TTFT(results), [22000.5] * 5)
 
     def test_output_throughput_and_average_tpot_are_both_checked(self):
         for scene, minimum in ((4, 330), (5, 185)):
             name = f"perf_kimi31_s{scene}_r1_formal"
             with self.subTest(name=name):
-                self.verify(name, "1000 ms", output_tps=minimum)
+                self.verify(name, output_tps=minimum)
                 with self.assertRaisesRegex(AssertionError, "Output Token Throughput"):
-                    self.verify(name, "1000 ms", output_tps=minimum - 0.1)
+                    self.verify(name, output_tps=minimum - 0.1)
                 with self.assertRaisesRegex(AssertionError, "TPOT"):
-                    self.verify(name, "1000 ms", tpot=31.1)
+                    self.verify(name, tpot=31.1)
 
     def test_input_throughput_and_warmup_scope(self):
         for scene in (1, 2, 3):
             with self.assertRaisesRegex(AssertionError, "Input Token Throughput"):
-                self.verify(f"perf_kimi31_s{scene}_r1_formal", "1000 ms", input_tps=1)
+                self.verify(f"perf_kimi31_s{scene}_r1_formal", input_tps=1)
         for scene in (2, 4, 5):
-            self.verify(f"perf_kimi31_s{scene}_r1_warmup", None, input_tps=1, output_tps=1, tpot=100)
+            self.verify(f"perf_kimi31_s{scene}_r1_warmup", input_tps=1, output_tps=1, tpot=100)

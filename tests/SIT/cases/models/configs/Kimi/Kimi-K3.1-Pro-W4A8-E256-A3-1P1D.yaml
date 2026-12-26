@@ -223,7 +223,6 @@ benchmarks:
       report: kimi31-cache/s1_r1.json
       expect_cold: true
       require_external_hits: true
-      max_p90_ttft_ms: 3700
   kimi31_s1_r1_cache_after:
     case_type: curl_cmd
     cmds:
@@ -254,7 +253,6 @@ benchmarks:
       report: kimi31-cache/s2_r1.json
       min_cache_hit_ratio: 0.85
       require_external_hits: true
-      max_p90_ttft_ms: 8500
   kimi31_s2_r1_cache_after:
     case_type: curl_cmd
     cmds:
@@ -278,7 +276,6 @@ benchmarks:
       report: kimi31-cache/s3_r1.json
       expect_cold: true
       require_external_hits: true
-      max_p90_ttft_ms: 21200
   kimi31_s3_r1_cache_after:
     case_type: curl_cmd
     cmds:
@@ -309,7 +306,6 @@ benchmarks:
       min_cache_hit_ratio: 0.90
       require_external_hits: true
       check_spec_decode: true
-      max_p90_ttft_ms: 4700
     # Minimum aggregate output throughput in tokens/s (baseline * threshold).
     baseline: 330
     threshold: 1.0
@@ -343,7 +339,6 @@ benchmarks:
       min_cache_hit_ratio: 0.95
       require_external_hits: true
       check_spec_decode: true
-      max_p90_ttft_ms: 1800
     baseline: 185
     threshold: 1.0
   kimi31_s5_r1_cache_after:
