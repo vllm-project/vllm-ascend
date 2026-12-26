@@ -1369,7 +1369,7 @@ def _allocate_qsa_composite_cache(monkeypatch, groups, runtime_config, compresse
     attn_groups = cache_storage.cache_groups(config, layers, {})
     grouped: list[list[AttentionGroup]] = [[] for _ in config.kv_cache_groups]
     # Match Core's backend/spec/query-head grouping for the composite pool.
-    by_key = {}
+    by_key: dict[tuple[int, type, object, int], AttentionGroup] = {}
     for group in attn_groups:
         name = group.layer_names[0]
         key = (group.kv_cache_group_id, group.backend, group.kv_cache_spec, getattr(layers[name], "num_heads", 0))
