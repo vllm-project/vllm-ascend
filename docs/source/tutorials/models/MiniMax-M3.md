@@ -27,8 +27,8 @@ Refer to the [Feature Guide](../../user_guide/feature_guide/index.md) for featur
 | Weight Version | Hardware Requirements | Download Links | Notes |
 | --- | --- | --- | --- |
 | `MiniMax-M3` (BF16) | 2 Atlas 800I A3 nodes (64GB × 16 per node) | [Hugging Face](https://huggingface.co/MiniMaxAI/MiniMax-M3) \| [ModelScope](https://www.modelscope.cn/collections/MiniMax/MiniMax-M3) | / |
-| `MiniMax-M3-w8a8` (W8A8) | 1 Atlas 800I A3 node (64GB × 16) or 1 Atlas 800I A2 node (64GB × 8) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/MiniMax-M3-w8a8-0626) | / |
-| `MiniMax-M3-MXFP8` (MXFP8) | 1 950DT node (96GB × 8) | [ModelScope](https://www.modelscope.cn/models/MiniMax/MiniMax-M3-MXFP8) | Supports a W8A8C8 configuration: C8 is dynamic KV-cache quantization. Set `--kv-cache-dtype fp8` in the serving command to enable FP8 KV cache. |
+| `MiniMax-M3-w8a8` (W8A8) | 1 Atlas 800I A3 node (64GB × 16) or 1 Atlas 800I A2 node (64GB × 8) | [AtomGit](https://ai.atomgit.com/Eco-Tech/MiniMax-M3-w8a8-0626) / [ModelScope](https://www.modelscope.cn/models/Eco-Tech/MiniMax-M3-w8a8-0626) | / |
+| `MiniMax-M3-MXFP8` (MXFP8) | 1 950DT node (96GB × 8) | [AtomGit](https://ai.atomgit.com/MiniMax-AI/MiniMax-M3-MXFP8) / [ModelScope](https://www.modelscope.cn/models/MiniMax/MiniMax-M3-MXFP8) | Supports a W8A8C8 configuration: C8 is dynamic KV-cache quantization. Set `--kv-cache-dtype fp8` in the serving command to enable FP8 KV cache. |
 | `MiniMax-M3-DSpark` | / | [Hugging Face](https://huggingface.co/nvidia/MiniMax-M3-DSpark) | Standalone DSpark draft model for MiniMax-M3 (`Qwen3DSparkModel`). |
 
 > The W8A8 and MXFP8 weights above are Ascend-adapted releases published on ModelScope only; no Hugging Face mirror is provided for them.

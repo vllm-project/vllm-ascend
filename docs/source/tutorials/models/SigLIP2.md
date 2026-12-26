@@ -20,7 +20,7 @@ Refer to [Supported Models](../../user_guide/support_matrix/supported_models.md)
 
 | Weight Version | Hardware Requirements | Download Links |
 |----------------|-----------------------|----------------|
-| `siglip2-base-patch16-224` (FP16) | 1 Atlas 300I Duo node | [ModelScope](https://modelscope.cn/models/google/siglip2-base-patch16-224) \| [Hugging Face](https://huggingface.co/google/siglip2-base-patch16-224) |
+| `siglip2-base-patch16-224` (FP16) | 1 Atlas 300I Duo node | [AtomGit](https://ai.atomgit.com/hf_mirrors/google/siglip2-base-patch16-224) / [ModelScope](https://modelscope.cn/models/google/siglip2-base-patch16-224) \| [Hugging Face](https://huggingface.co/google/siglip2-base-patch16-224) |
 
 > **Path description:** Please download the model weights to a directory of your choice and record this path. For example: `/root/.cache/modelscope/hub/models/google/siglip2-base-patch16-224`. In subsequent commands, replace `<YOUR_MODEL_PATH>` with the path you recorded here (a local directory or a Hugging Face / ModelScope model id such as `google/siglip2-base-patch16-224`).
 

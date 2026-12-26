@@ -43,7 +43,7 @@ Prepare the Hy4-Flash FP8 checkpoint, including its tokenizer, model configurati
 
 | Weight Version | Deployment | Download Links |
 | --- | --- | --- |
-| Hy4-Flash FP8 | 950DT products | [ModelScope](https://modelscope.cn/models/Tencent-Hunyuan/Hy4-flash-FP8) |
+| Hy4-Flash FP8 | 950DT products | [AtomGit](https://ai.atomgit.com/tencent_hunyuan/Hy4-flash-FP8) / [ModelScope](https://modelscope.cn/models/Tencent-Hunyuan/Hy4-flash-FP8) |
 
 Download the complete checkpoint to a local directory on each deployment host. In Section 4.1, replace `<HY4_FLASH_FP8_PATH>` with that host directory. The container mounts it at `/models/Hy4-Flash-FP8`, which is the model path used by the serving and benchmark commands below.
 

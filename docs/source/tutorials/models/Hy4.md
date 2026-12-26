@@ -22,7 +22,7 @@ Refer to the [Supported Models](../../user_guide/support_matrix/supported_models
 
 ### 3.1 Model Weight
 
-Use the `tencent/Hy4-FP8` checkpoint from [Hugging Face](https://huggingface.co/tencent/Hy4-FP8) or [ModelScope](https://modelscope.cn/models/Tencent-Hunyuan/Hy4-FP8). Download the complete checkpoint, including its tokenizer, model configuration, multimodal processor files, and weights required by MTP. Make it accessible at `/path/to/Hy4-FP8` inside every serving container. Use the same checkpoint revision on every host.
+Use the `tencent/Hy4-FP8` checkpoint from [Hugging Face](https://huggingface.co/tencent/Hy4-FP8) or [AtomGit](https://ai.atomgit.com/tencent_hunyuan/Hy4-FP8) / [ModelScope](https://modelscope.cn/models/Tencent-Hunyuan/Hy4-FP8). Download the complete checkpoint, including its tokenizer, model configuration, multimodal processor files, and weights required by MTP. Make it accessible at `/path/to/Hy4-FP8` inside every serving container. Use the same checkpoint revision on every host.
 
 ### 3.2 Verify Multi-node Communication
 

@@ -30,12 +30,12 @@ Download the checkpoint from ModelScope for the hardware shown below. Checkpoint
 
 |  Weight Version          | Hardware Requirements                                             | Download Links |
 |--------------------------|-------------------------------------------------------------------|----------------|
-|  `GLM-5.2-w8a8c8`        | 2 A3 series (64GB × 16) nodes or 4 A2 series (64GB × 8) nodes | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/GLM-5.2-w8a8c8) |
-|  `GLM-5.2-W8A8C8-mxfp8` | 2 950DT products (96GB × 8) nodes for colocated deployment | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/GLM-5.2-W8A8C8-mxfp8) |
-|  `GLM-5.3-w8a8c8`        | 2 A3 series (64GB × 16) nodes or 4 A2 series (64GB × 8) nodes | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-w8a8c8) |
-|  `GLM-5.3-W8A8C8-mxfp8` | 2 950DT products (96GB × 8) nodes for colocated deployment. For [PD](#513-prefill-decode-disaggregation), use 950DT&950PR products. | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-W8A8C8-mxfp8) |
-|  `GLM-5.3-w4a4c8-mxfp4` | 1 950DT products (96GB × 8) node | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-w4a4c8-mxfp4) |
-|  `GLM-5.2-w4a4c8-mxfp4` | 1 950DT products (96GB × 8) node | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/GLM-5.2-w4a4c8-mxfp4) |
+|  `GLM-5.2-w8a8c8`        | 2 A3 series (64GB × 16) nodes or 4 A2 series (64GB × 8) nodes | [AtomGit](https://ai.atomgit.com/Eco-Tech/GLM-5.2-w8a8c8) / [ModelScope](https://www.modelscope.cn/models/Eco-Tech/GLM-5.2-w8a8c8) |
+|  `GLM-5.2-W8A8C8-mxfp8` | 2 950DT products (96GB × 8) nodes for colocated deployment | [AtomGit](https://ai.atomgit.com/Eco-Tech/GLM-5.2-W8A8C8-mxfp8) / [ModelScope](https://www.modelscope.cn/models/Eco-Tech/GLM-5.2-W8A8C8-mxfp8) |
+|  `GLM-5.3-w8a8c8`        | 2 A3 series (64GB × 16) nodes or 4 A2 series (64GB × 8) nodes | [AtomGit](https://ai.atomgit.com/Eco-Tech/GLM-5.3-w8a8c8) / [ModelScope](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-w8a8c8) |
+|  `GLM-5.3-W8A8C8-mxfp8` | 2 950DT products (96GB × 8) nodes for colocated deployment. For [PD](#513-prefill-decode-disaggregation), use 950DT&950PR products. | [AtomGit](https://ai.atomgit.com/Eco-Tech/GLM-5.3-W8A8C8-mxfp8) / [ModelScope](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-W8A8C8-mxfp8) |
+|  `GLM-5.3-w4a4c8-mxfp4` | 1 950DT products (96GB × 8) node | [AtomGit](https://ai.atomgit.com/Eco-Tech/GLM-5.3-w4a4c8-mxfp4) / [ModelScope](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-w4a4c8-mxfp4) |
+|  `GLM-5.2-w4a4c8-mxfp4` | 1 950DT products (96GB × 8) node | [AtomGit](https://ai.atomgit.com/Eco-Tech/GLM-5.2-w4a4c8-mxfp4) / [ModelScope](https://www.modelscope.cn/models/Eco-Tech/GLM-5.2-w4a4c8-mxfp4) |
 
 <a id="glm53-w4a4c8-accuracy-notice"></a>
 

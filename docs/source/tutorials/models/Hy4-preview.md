@@ -46,7 +46,7 @@ The features below are the ones enabled by the verified deployment commands in [
 | Model | Weight |
 | --- | --- |
 | Hy4-preview | [Hugging Face](https://huggingface.co/tencent/Hy4-preview) |
-| Hy4-preview-w8a8 | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Hy4-preview-w8a8) |
+| Hy4-preview-w8a8 | [AtomGit](https://ai.atomgit.com/Eco-Tech/Hy4-preview-w8a8) / [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Hy4-preview-w8a8) |
 
 This document uses the quantized [Hy4-preview-w8a8](https://www.modelscope.cn/models/Eco-Tech/Hy4-preview-w8a8) weights, which are about 762 GB. Download the weights to the local disk.
 

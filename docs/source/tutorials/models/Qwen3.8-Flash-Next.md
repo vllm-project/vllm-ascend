@@ -28,11 +28,11 @@ See [supported features](../../user_guide/support_matrix/supported_features.md) 
 
 | Weight Version | Hardware Requirements | Download Links |
 | --- | --- | --- |
-| `Qwen3.8-Flash-Next-w8a8-mtp` (quantized version) | A2 series / A3 series | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-Flash-Next-w8a8-mtp) |
-| `Qwen3.8-Flash-Next-w4a8` (quantized version) | A2 series / A3 series | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-Flash-Next-w4a8) |
-| `Qwen3.8-Flash-Next-w4a8-mxfp` (quantized version) | 950DT products | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp) |
-| `Qwen3.8-Flash-Next-w4a8c8` (quantized version) | A2 series / A3 series | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-Flash-Next-w4a8c8) |
-| `Qwen3.8-Flash-Next-w4a8c8-mxfp` (quantized version) | 950DT products | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-Flash-Next-w4a8c8-mxfp) |
+| `Qwen3.8-Flash-Next-w8a8-mtp` (quantized version) | A2 series / A3 series | [AtomGit](https://ai.atomgit.com/Eco-Tech/Qwen3.8-Flash-Next-w8a8-mtp) / [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-Flash-Next-w8a8-mtp) |
+| `Qwen3.8-Flash-Next-w4a8` (quantized version) | A2 series / A3 series | [AtomGit](https://ai.atomgit.com/Eco-Tech/Qwen3.8-Flash-Next-w4a8) / [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-Flash-Next-w4a8) |
+| `Qwen3.8-Flash-Next-w4a8-mxfp` (quantized version) | 950DT products | [AtomGit](https://ai.atomgit.com/Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp) / [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp) |
+| `Qwen3.8-Flash-Next-w4a8c8` (quantized version) | A2 series / A3 series | [AtomGit](https://ai.atomgit.com/Eco-Tech/Qwen3.8-Flash-Next-w4a8c8) / [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-Flash-Next-w4a8c8) |
+| `Qwen3.8-Flash-Next-w4a8c8-mxfp` (quantized version) | 950DT products | [AtomGit](https://ai.atomgit.com/Eco-Tech/Qwen3.8-Flash-Next-w4a8c8-mxfp) / [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-Flash-Next-w4a8c8-mxfp) |
 
 The examples use ModelScope model IDs with `VLLM_USE_MODELSCOPE=True`. Both PD roles must load the same checkpoint.
 

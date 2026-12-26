@@ -61,7 +61,7 @@ mount path, not as a download source.
 
 | Checkpoint | Hardware | Deployment | Download | Notes |
 | --- | --- | --- | --- | --- |
-| `Step-5-Preview-w8a8-mxfp8` | 950DT products (96GB × 8 per node) | 2 nodes for multi-node co-located deployment; 6 nodes for PD deployment; KV cache pool optional | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Step-5-Preview-w8a8-mxfp8) | Ascend-adapted W8A8-MXFP8 weights; required for all validated configurations. |
+| `Step-5-Preview-w8a8-mxfp8` | 950DT products (96GB × 8 per node) | 2 nodes for multi-node co-located deployment; 6 nodes for PD deployment; KV cache pool optional | [AtomGit](https://ai.atomgit.com/Eco-Tech/Step-5-Preview-w8a8-mxfp8) / [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Step-5-Preview-w8a8-mxfp8) | Ascend-adapted W8A8-MXFP8 weights; required for all validated configurations. |
 
 It is recommended to download the weights to a shared directory across nodes,
 such as `/root/.cache/`, so that every serving node loads the same path.
