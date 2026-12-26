@@ -365,14 +365,32 @@ class SharedPoolOwner:
                 if remaining <= 0:
                     raise TimeoutError("Shared Engram consumers have not released their mappings")
                 self._condition.wait(remaining)
-            _close_all(reversed(list(self.buffers.values())))
+            first_error = None
+            try:
+                _close_all(reversed(list(self.buffers.values())))
+            except Exception as exc:
+                first_error = exc
             if self.runtime is not None:
-                self.runtime.close()
-                self.runtime = None
+                runtime, self.runtime = self.runtime, None
+                try:
+                    runtime.close()
+                except Exception as exc:
+                    if first_error is None:
+                        first_error = exc
             self.manifest["state"] = "closed"
             self.closed = True
-        self._listener.close()
-        self._thread.join(timeout=1)
+        try:
+            self._listener.close()
+        except Exception as exc:
+            if first_error is None:
+                first_error = exc
+        try:
+            self._thread.join(timeout=1)
+        except Exception as exc:
+            if first_error is None:
+                first_error = exc
+        if first_error is not None:
+            raise first_error
 
 
 class SharedPoolClient:
@@ -450,14 +468,28 @@ class SharedPoolClient:
         if first_error is not None:
             raise first_error
         if self.runtime is not None:
-            self.runtime.close()
-            self.runtime = None
-        _send(self._wire, dict(op="release", generation=self.manifest["generation"]))
-        if _receive(self._wire) != {"released": True}:
-            raise RuntimeError("Shared Engram release was not acknowledged")
-        self._wire.close()
-        self._conn.close()
+            runtime, self.runtime = self.runtime, None
+            try:
+                runtime.close()
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+        try:
+            _send(self._wire, dict(op="release", generation=self.manifest["generation"]))
+            if _receive(self._wire) != {"released": True}:
+                raise RuntimeError("Shared Engram release was not acknowledged")
+        except Exception as exc:
+            if first_error is None:
+                first_error = exc
+        for handle in (self._wire, self._conn):
+            try:
+                handle.close()
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
         self.closed = True
+        if first_error is not None:
+            raise first_error
 
 
 class ShardedPoolSlice:
