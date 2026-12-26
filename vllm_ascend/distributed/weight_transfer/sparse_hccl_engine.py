@@ -117,6 +117,15 @@ class SparseHCCLWeightTransferEngine(SparseNCCLWeightTransferEngine):
 
     def init_transfer_engine(self, init_info: HCCLWeightTransferInitInfo) -> None:
         self._validate_model_support()
+        if (
+            isinstance(init_info.rank_offset, bool)
+            or not isinstance(init_info.rank_offset, int)
+            or init_info.rank_offset != 1
+        ):
+            raise ValueError(
+                "Sparse HCCL weight transfer only supports single-source broadcast "
+                f"(rank_offset=1), got rank_offset={init_info.rank_offset!r}"
+            )
         HCCLWeightTransferEngine.init_transfer_engine(self, init_info)
 
     def _validate_model_support(self) -> None:
