@@ -34,7 +34,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 
-from vllm_ascend.ascend_config import KVPPConfig
+from vllm_ascend.ascend_config import KVPPConfig, dflash_mxfp8_decode_enabled
 from vllm_ascend.attention.context_parallel.generic_dcp import adjust_dcp_kv_cache_interleave_size
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
@@ -273,6 +273,15 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         return groups
 
     def _get_native_groups(self, vllm_config, configs):
+        groups = self._get_unpacked_groups(vllm_config, configs)
+        if not dflash_mxfp8_decode_enabled(vllm_config):
+            return groups
+
+        from vllm_ascend.core.dflash_decode import compact_decode_groups
+
+        return compact_decode_groups(vllm_config, configs, groups)
+
+    def _get_unpacked_groups(self, vllm_config, configs):
         if _is_hisparse_enabled(vllm_config):
             hisparse_groups = get_hybrid_sfa_hisparse_groups(vllm_config, configs)
             if hisparse_groups is None:

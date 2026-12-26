@@ -27,7 +27,7 @@ from statistics import NormalDist
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 from urllib.parse import urlparse
 
-from pydantic import ConfigDict, Field, TypeAdapter, field_validator, model_validator
+from pydantic import ConfigDict, Field, PositiveInt, TypeAdapter, field_validator, model_validator
 from pydantic_core import ArgsKwargs
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
@@ -850,6 +850,9 @@ class AscendConfig:
         )
     )
     enable_prefill_mc2: bool = False
+    enable_dflash_mxfp8_decode: bool = Field(default=False, strict=True)
+    # Local Q heads, local KV heads, head dimension and verification rows.
+    dflash_mxfp8_qfa_shapes: tuple[tuple[PositiveInt, PositiveInt, PositiveInt, PositiveInt], ...] = ((16, 1, 256, 6),)
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
     kv_pool_range_debug: bool = False
@@ -2455,6 +2458,26 @@ def clear_ascend_config():
     from vllm_ascend.utils import clear_enable_sp
 
     clear_enable_sp()
+
+
+def dflash_mxfp8_decode_enabled(config: VllmConfig) -> bool:
+    """Use the same opt-in on the scheduler and workers, including during planning."""
+    options = getattr(config, "additional_config", None)
+    if not options or options.get("enable_dflash_mxfp8_decode") is not True:
+        return False
+    transfer = getattr(config, "kv_transfer_config", None)
+    cache = getattr(config, "cache_config", None)
+    speculative = getattr(config, "speculative_config", None)
+    return (
+        is_950()
+        and getattr(speculative, "method", None) == "dflash"
+        and getattr(cache, "cache_dtype", None) == "mxfp8"
+        and getattr(cache, "enable_prefix_caching", None) is False
+        and transfer is not None
+        and transfer.kv_connector == "MooncakeConnectorV2"
+        and transfer.is_kv_consumer
+        and not transfer.is_kv_producer
+    )
 
 
 def get_ascend_config():

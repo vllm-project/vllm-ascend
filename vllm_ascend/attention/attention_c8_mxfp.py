@@ -27,6 +27,7 @@ shared by the backend and the model runner.
 
 import math
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING
 
 import torch
@@ -38,12 +39,14 @@ from vllm.v1.attention.backend import (  # type: ignore
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from vllm_ascend.ascend_config import dflash_mxfp8_decode_enabled, get_ascend_config
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackend,
     AscendAttentionBackendImpl,
     AscendAttentionMetadataBuilder,
     AscendMetadata,
 )
+from vllm_ascend.attention.dflash_qfa import DFlashQFAMetadata, QFAShape, share_verify_plans, verification_shapes
 from vllm_ascend.attention.utils import (
     KVCacheRuntimeShapes,
     is_dcp_enabled,
@@ -445,6 +448,17 @@ class AscendC8MXFPMetadataBuilder(AscendAttentionMetadataBuilder):
       current step's lengths.
     """
 
+    def __init__(
+        self, kv_cache_spec: "AttentionSpec", layer_names: list[str], vllm_config: VllmConfig, device: torch.device
+    ):
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        if vllm_config.speculative_config is not None and dflash_mxfp8_decode_enabled(vllm_config):
+            self.metadata_cls = DFlashQFAMetadata
+            shapes = verification_shapes(
+                get_ascend_config().dflash_mxfp8_qfa_shapes, vllm_config.speculative_config.num_speculative_tokens or 0
+            )
+            self.prepare_step_metadata = partial(share_verify_plans, decode_shapes=shapes)
+
     @classmethod
     def get_cudagraph_support(
         cls,
@@ -533,6 +547,11 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             attn_metadata.qfa_metadata_cache = cache
         return cache
 
+    def _qfa_plan_cache(self, attn_metadata: AscendMetadata) -> dict:
+        if isinstance(attn_metadata, DFlashQFAMetadata):
+            return attn_metadata.verify_plans
+        return self._qfa_step_cache(attn_metadata)
+
     def _qfa_step_lengths(self, attn_metadata: AscendMetadata, num_tokens: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Return this step's (cu_seqlens_q, seqused_kv), derived once.
 
@@ -540,8 +559,8 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         consumes the recorded tensors, and each replay re-executes that one
         derivation against the refreshed buffers.
         """
-        cache = self._qfa_step_cache(attn_metadata)
-        lengths = cache.get("lengths")
+        cache = self._qfa_plan_cache(attn_metadata)
+        lengths = cache.get(("lengths", num_tokens))
         if lengths is None:
             # Clamp sanitizes the tail: unused query_start_loc slots carry -1
             # (FIA padding convention) and may hold stale entries from larger
@@ -552,7 +571,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
                 attn_metadata.query_start_loc_gpu.clamp(min=0, max=num_tokens).cummax(dim=0).values,
                 attn_metadata.seq_lens_gpu.clamp(min=1),
             )
-            cache["lengths"] = lengths
+            cache[("lengths", num_tokens)] = lengths
         return lengths
 
     def _qfa_k_scale_slot_index(
@@ -590,8 +609,10 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         ahead of every QFA call that reads its output, and the main operator
         treats ``metadata`` as a read-only input.
         """
-        cache = self._qfa_step_cache(attn_metadata)
+        cache = self._qfa_plan_cache(attn_metadata)
         plan_key = (
+            id(cu_seqlens_q),
+            id(seqused_kv),
             self.num_heads,
             self.num_kv_heads,
             self.head_size,
@@ -637,7 +658,9 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             return attn_metadata.attn_mask
         return attn_metadata.attn_mask.to(torch.int8)
 
-    def _qfa_query_scale_for_layout(self, query_scale: torch.Tensor, max_seqlen_q: int) -> tuple[torch.Tensor, str]:
+    def _qfa_query_scale_for_layout(
+        self, query_scale: torch.Tensor, max_seqlen_q: int, *, decode_shapes: frozenset[QFAShape] | None = None
+    ) -> tuple[torch.Tensor, str]:
         """Return the q scale in the layout that selects the right QFA kernel.
 
         TND ``(Q_T, Q_N, D/64, 2)`` compiles the prefill template; N2TGD
@@ -655,7 +678,9 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         if self.num_kv_heads == 0 or query_scale.shape[1] % self.num_kv_heads != 0:
             return query_scale, QFA_LAYOUT_TND
         group_size = query_scale.shape[1] // self.num_kv_heads
-        if group_size * max_seqlen_q > QFA_QSCALE_N2TGD_MAX_G_TIMES_QS:
+        if group_size * max_seqlen_q > QFA_QSCALE_N2TGD_MAX_G_TIMES_QS and not (
+            decode_shapes and (query_scale.shape[1], self.num_kv_heads, self.head_size, max_seqlen_q) in decode_shapes
+        ):
             return query_scale, QFA_LAYOUT_TND
         # Permute through a uint8 byte view: float8 transpose/contiguous fall
         # back to AICPU. _run_qfa bitcasts back to E8M0 at the call boundary.
@@ -795,7 +820,11 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
 
         # Both operators have to agree on the q scale layout: it is what
         # picks the kernel, and the metadata plan is computed for that kernel.
-        query_scale, layout_q_descale = self._qfa_query_scale_for_layout(query_scale, max_seqlen_q)
+        query_scale, layout_q_descale = self._qfa_query_scale_for_layout(
+            query_scale,
+            max_seqlen_q,
+            decode_shapes=attn_metadata.decode_shapes if isinstance(attn_metadata, DFlashQFAMetadata) else None,
+        )
 
         qfa_metadata = self._get_qfa_metadata(
             attn_metadata,
