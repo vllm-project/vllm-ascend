@@ -181,18 +181,6 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         self._gdn_tree_graph_groups = None
         self._gdn_tree_graph_pools: dict = {}
 
-    def custom_sampler(self, sampler):
-        from vllm_ascend.worker.v2.spec_decode.tree.rejection_sampler import TreeRejectionSampler
-
-        spec_config = self.vllm_config.speculative_config
-        assert spec_config is not None
-        return sampler, TreeRejectionSampler(
-            sampler,
-            spec_config,
-            self.device,
-            async_scheduling=self.vllm_config.scheduler_config.async_scheduling,
-        )
-
     def _select_gdn_tree_graph_inputs(
         self, attn_groups: list[list[AttentionGroup]], full_row: bool, tree_slots: int
     ) -> dict[int, "AscendGDNHostMetadataBuilder"]:
