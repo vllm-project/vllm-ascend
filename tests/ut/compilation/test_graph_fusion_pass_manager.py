@@ -83,6 +83,40 @@ class TestGraphFusionPassManagerConfig(TestBase):
         self.assertEqual(len(manager.passes), 1)
 
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_mmrs_opt_out_gates_gemm_comms_pass(self, mock_platform):
+        # enable_mmrs_fusion=false is the escape hatch for MC2-family KFC
+        # resource conflicts; the graph-side fusion pass must gate with the
+        # layer operator so captured graphs do not hit the same 507018.
+        vllm_config = VllmConfig()
+        vllm_config.model_config = MagicMock(dtype=torch.bfloat16)
+        vllm_config.additional_config = {
+            "enable_mmrs_fusion": False,
+            "ascend_compilation_config": {
+                "fuse_norm_quant": "false",
+                "fuse_qknorm_rope": "false",
+                "fuse_muls_add": "false",
+            },
+        }
+        init_ascend_config(vllm_config)
+
+        profile = MagicMock()
+        profile.supports.side_effect = lambda capability: capability.name == "GRAPH_MM_REDUCE_SCATTER_FUSION"
+        with (
+            patch(
+                "vllm_ascend.compilation.graph_fusion_pass_manager.get_current_hardware_profile",
+                return_value=profile,
+            ),
+            patch(
+                "vllm_ascend.compilation.graph_fusion_pass_manager.enable_sp",
+                return_value=True,
+            ),
+        ):
+            manager = GraphFusionPassManager()
+            manager.configure(vllm_config)
+
+        self.assertEqual(manager.passes, [])
+
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_cann_megamoe_routing_gates_gemm_comms_pass(self, mock_platform):
         # init_ascend_config() normalizes the mode and publishes the operator
         # package flag; use_cann_megamoe() then applies the runtime routing
