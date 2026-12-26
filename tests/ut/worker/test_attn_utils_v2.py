@@ -4502,3 +4502,32 @@ def test_create_kv_cache_runtime_views_padded_hybrid_and_sfa():
     assert rope.stride(0) == nope.stride(0)
     assert rope.data_ptr() == nope.data_ptr() + nope[0].nbytes
     _assert_runtime_views_isolated(sfa_backing, (nope, rope))
+
+
+def test_transfer_buffer_hisparse_offsets_start_at_aligned_base(monkeypatch):
+    from vllm.v1.hisparse.runtime import PagedCacheView
+
+    alignment = 4096
+    block_size, row_width = 128, 656
+    page = block_size * row_width
+    size = 4 * page
+    # Force a nonzero alignment gap regardless of the CPU allocator.
+    owner = torch.zeros(size + 2 * alignment, dtype=torch.int8)
+    start = (-owner.data_ptr()) % alignment + 1
+    monkeypatch.setattr(worker_utils, "_allocate_kv_cache_buffer", lambda n, device: owner[start : start + n])
+    raw = transfer_utils.allocate_transfer_buffer(size, alignment, torch.device("cpu"))
+    view = PagedCacheView.bind(
+        raw,
+        dtype=torch.int8,
+        row_width=row_width,
+        byte_offset=page,
+        block_stride=2 * page,
+        num_blocks=2,
+        block_size=block_size,
+    )
+    assert raw.data_ptr() % alignment == 0
+    assert raw.data_ptr() == owner.data_ptr() + start + alignment - 1
+    assert view.cache.data_ptr() == raw.data_ptr() + page
+    view.cache[1].fill_(7)
+    assert raw[3 * page :].eq(7).all()
+    assert not raw[: 3 * page].any()
