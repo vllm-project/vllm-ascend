@@ -145,10 +145,7 @@ def load_ple_quantized_weights(
     """Load scales with the same checkpoint-to-ETP row mapping as codes."""
     embedding = owner.ngram_embedding
     method = embedding.embedding_method
-    if not isinstance(method, AscendPLEQuantizedEmbeddingMethod) or getattr(
-        embedding, "uses_external_ple_scales", False
-    ):
-        # Local mmap readers validate both files and own the scale rows.
+    if not isinstance(method, AscendPLEQuantizedEmbeddingMethod):
         return original_load_weights(owner, weights)
     parts = owner.split_ngram_parts
     shard_size = (embedding.org_vocab_size + parts - 1) // parts
