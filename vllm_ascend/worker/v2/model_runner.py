@@ -1509,36 +1509,32 @@ class NPUModelRunner(GPUModelRunner):
             initialize_cpu_lengths(self)
 
         draft_backends = [group.backend for groups in getattr(self.speculator, "attn_groups", []) for group in groups]
-        # Qwen4 QSA requires its model-state checks even when the draft uses FA3.
-        is_qwen4 = getattr(self.model_config, "architecture", None) in QWEN4_GDN_ARCHITECTURES
-        # FA3 consumes corrected device lengths. The full class name distinguishes
-        # it from fa_v1 without importing the optional FA3 package.
-        self._skip_fa3_cpu_length_sync = (
-            not is_qwen4
-            and bool(draft_backends)
-            and all(
-                backend.full_cls_name() == ("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend")
-                for backend in draft_backends
-            )
-        )
+        self._skip_flash_attn_cpu_length_sync = False
+        # Qwen4 QSA owns its length policy even when the draft uses FA3.
+        if not draft_backends or getattr(self.model_config, "architecture", None) in QWEN4_GDN_ARCHITECTURES:
+            return
 
-        # CANN FlashAttn also consumes device lengths. Do not skip for mixed dense backends.
-        self._skip_cann_cpu_length_sync = False
-        if (
-            draft_backends
-            and all(backend is AscendFlashAttentionBackend for backend in draft_backends)
-            and is_qwen_gqa_spec(self.vllm_config, "backbone")
+        # Match FA3 without importing the optional package.
+        if all(
+            backend.full_cls_name() == ("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend")
+            for backend in draft_backends
         ):
+            self._skip_flash_attn_cpu_length_sync = True
+        elif all(backend is AscendFlashAttentionBackend for backend in draft_backends) and is_qwen_gqa_spec(
+            self.vllm_config, "backbone"
+        ):
+            # CANN FlashAttn needs device lengths on both sides. Hybrid GDN is allowed.
             targets = {group.backend for groups in self.attn_groups for group in groups}
-            self._skip_cann_cpu_length_sync = (
+            parallel = self.parallel_config
+            self._skip_flash_attn_cpu_length_sync = (
                 AscendFlashAttentionBackend in targets
                 and all(
                     backend is AscendFlashAttentionBackend or issubclass(backend, AscendGDNAttentionBackend)
                     for backend in targets
                 )
-                and self.parallel_config.pipeline_parallel_size == 1
-                and self.parallel_config.prefill_context_parallel_size == 1
-                and self.parallel_config.decode_context_parallel_size == 1
+                and parallel.pipeline_parallel_size == 1
+                and parallel.prefill_context_parallel_size == 1
+                and parallel.decode_context_parallel_size == 1
                 and not self.ascend_config.sparse_kv_offload_config.enabled
                 and not self.speculative_config.enable_adaptive_verification
             )
@@ -1599,7 +1595,7 @@ class NPUModelRunner(GPUModelRunner):
                 for backend in backends
             )
 
-        if getattr(self, "_skip_fa3_cpu_length_sync", False) or getattr(self, "_skip_cann_cpu_length_sync", False):
+        if getattr(self, "_skip_flash_attn_cpu_length_sync", False):
             return True
 
         if spec is None or self.speculator is None or spec.method != "dspark" or spec.draft_model_config is None:

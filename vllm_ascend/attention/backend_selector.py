@@ -18,6 +18,7 @@ from vllm_ascend.device.hardware_profile import (
 from vllm_ascend.models.config import _MINIMAX_M3_ARCHITECTURES
 from vllm_ascend.models.qwen4_exp.recoverssm_config import QWEN4_GDN_ARCHITECTURES
 from vllm_ascend.models.qwen_gdn_recoverssm import _GDN_ARCHITECTURES
+from vllm_ascend.utils import is_gqa_backend
 
 if TYPE_CHECKING:
     from vllm.config import SpeculativeConfig, VllmConfig
@@ -41,7 +42,6 @@ QWEN_FA3_TARGETS = frozenset(
         "Qwen4ExpForConditionalGeneration",
         "Qwen2ForCausalLM",
         "Qwen2MoeForCausalLM",
-        "Qwen2VLForConditionalGeneration",
         "Qwen2_5_VLForConditionalGeneration",
         "Qwen3ForCausalLM",
         "Qwen3MoeForCausalLM",
@@ -58,23 +58,24 @@ def is_qwen_gqa_spec(config: VllmConfig, model_tag: str | None) -> bool:
     if spec is None or spec.draft_model_config is None:
         return False
     architectures = config.model_config.hf_config.architectures or ()
-    if QWEN_FA3_TARGETS.isdisjoint(architectures) or not QWEN4_GDN_ARCHITECTURES.isdisjoint(architectures):
-        return False
-    text = getattr(config.model_config, "hf_text_config", None)
-    heads = getattr(text, "num_attention_heads", None)
-    kv_heads = getattr(text, "num_key_value_heads", None)
-    if not (isinstance(heads, int) and isinstance(kv_heads, int) and 0 < kv_heads < heads and heads % kv_heads == 0):
+    if (
+        QWEN_FA3_TARGETS.isdisjoint(architectures)
+        or not QWEN4_GDN_ARCHITECTURES.isdisjoint(architectures)
+        or not is_gqa_backend(config)
+    ):
         return False
 
     drafts = spec.draft_model_config.architectures or ()
     if spec.method == "dflash":
-        return model_tag in ("backbone", "dflash_head") and not {"DFlashDraftModel", "DFlash2DraftModel"}.isdisjoint(
-            drafts
-        )
+        return model_tag in ("backbone", "dflash_head") and not {
+            "DFlashDraftModel",
+            "DFlash2DraftModel",
+        }.isdisjoint(drafts)
     if spec.method == "dspark":
-        return model_tag in ("backbone", "dspark_head") and not {"Qwen3DSparkModel", "Qwen3OmniDSparkModel"}.isdisjoint(
-            drafts
-        )
+        return model_tag in ("backbone", "dspark_head") and not {
+            "Qwen3DSparkModel",
+            "Qwen3OmniDSparkModel",
+        }.isdisjoint(drafts)
     return False
 
 
@@ -137,8 +138,6 @@ def _validate_flash_attn_backend(backend_key, selector) -> bool:
         if (
             not is_qwen_gqa_spec(config, model_tag)
             or selector.attn_type != AttentionType.DECODER
-            or selector.use_pcp
-            or getattr(selector, "use_adaptive_verification", False)
             or config.parallel_config.prefill_context_parallel_size != 1
             or not _validate_fa3_global_constraints(config, allow_local_draft=False)
             or config.cache_config.cache_dtype not in ("auto", "float16", "bfloat16")

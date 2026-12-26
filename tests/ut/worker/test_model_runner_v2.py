@@ -3017,6 +3017,29 @@ def test_qwen_dflash2_cpu_length_sync(target_arch, draft_arch, draft_uses_fa3, k
         assert runner._can_skip_spec_cpu_length_sync() is expected
 
 
+def test_qwen_dspark_cann_cpu_length_sync():
+    runner, _, _ = _device_length_runner("qwen3_5_text")
+    runner.model_config.architecture = "Qwen3_5ForConditionalGeneration"
+    runner.model_config.hf_config.architectures = [runner.model_config.architecture]
+    runner.model_config.model_arch_config = SimpleNamespace(total_num_attention_heads=24)
+    runner.model_config.get_total_num_kv_heads = lambda: 4
+    runner.speculative_config.method = "dspark"
+    runner.speculative_config.draft_model_config.architectures = ["Qwen3DSparkModel"]
+    runner.speculative_config.enable_adaptive_verification = False
+    runner.vllm_config.model_config = runner.model_config
+    runner.vllm_config.speculative_config = runner.speculative_config
+    runner.parallel_config = runner.vllm_config.parallel_config
+    runner.parallel_config.pipeline_parallel_size = 1
+    flash = SimpleNamespace(backend=AscendFlashAttentionBackend)
+    runner.speculator = SimpleNamespace(attn_groups=[[flash]])
+    runner.attn_groups = [[flash]]
+    runner.initialize_spec_cpu_length_sync()
+    assert runner._can_skip_spec_cpu_length_sync()
+    runner.attn_groups[0].append(SimpleNamespace(backend=AscendAttentionBackend))
+    runner.initialize_spec_cpu_length_sync()
+    assert not runner._can_skip_spec_cpu_length_sync()
+
+
 @pytest.mark.parametrize(
     "unsupported",
     ["no_spec_config", "no_speculator", "method", "no_draft_config", "draft_arch", "target_arch"],

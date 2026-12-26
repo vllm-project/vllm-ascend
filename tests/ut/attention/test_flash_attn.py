@@ -337,7 +337,9 @@ def test_flash_attn_selection_is_independent_of_draft_sampling(select_flash_attn
 def test_qwen3_selects_cann_flash_attn_with_pcp(select_flash_attn, dflash2_config, tag):
     select, _ = select_flash_attn
     dflash2_config.model_config.hf_config.architectures = ["Qwen3ForCausalLM"]
-    dflash2_config.model_config.hf_text_config = SimpleNamespace(num_attention_heads=24, num_key_value_heads=4)
+    dflash2_config.parallel_config.prefill_context_parallel_size = 2
+    dflash2_config.model_config.model_arch_config = SimpleNamespace(total_num_attention_heads=32)
+    dflash2_config.model_config.get_total_num_kv_heads = lambda: 8
     selector = AttentionSelectorConfig(
         head_size=128, block_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto", use_pcp=True
     )
@@ -372,9 +374,10 @@ def test_qwen_spec_attention_routing(monkeypatch, dflash2_config, method, target
     config = dflash2_config
     config.speculative_config.method = method
     config.model_config.hf_config.architectures = [target]
-    config.model_config.hf_text_config = SimpleNamespace(
-        model_type="qwen3_5_text", num_attention_heads=24, num_key_value_heads=4
-    )
+    config.model_config.model_arch_config = SimpleNamespace(total_num_attention_heads=24)
+    config.model_config.get_total_num_kv_heads = lambda: 4
+    if target == "Qwen4ExpForCausalLM":
+        config.model_config.hf_text_config = SimpleNamespace(model_type="qwen4_exp_text")
     config.speculative_config.target_model_config = config.model_config
     config.speculative_config.draft_model_config.architectures = [draft]
     monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: config)
@@ -390,7 +393,7 @@ def test_qwen_spec_attention_routing(monkeypatch, dflash2_config, method, target
         backend_selector, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
     )
     cann = "vllm_ascend.attention.fa_v1.AscendFlashAttentionBackend"
-    assert _select_attn_backend_cls(selector) == (cann if expected == FA3 and target != "Qwen4ExpForCausalLM" else FIA)
+    assert _select_attn_backend_cls(selector) == (cann if expected == FA3 else FIA)
 
 
 @pytest.mark.parametrize(

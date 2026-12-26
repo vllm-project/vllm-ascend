@@ -332,7 +332,7 @@ def fa3_runner(runner_cls):
 
 
 @pytest.mark.parametrize(
-    "case", ["fa3", "empty", "empty_group", "missing", "cann", "mixed", "no_speculator", "sync_pp"]
+    "case", ["fa3", "empty", "empty_group", "missing", "cann", "mixed", "no_speculator", "sync_pp", "qwen4"]
 )
 def test_fa3_draft_cpu_sync_policy(fa3_runner, case):
     runner = fa3_runner
@@ -358,60 +358,17 @@ def test_fa3_draft_cpu_sync_policy(fa3_runner, case):
         runner.speculator = None
     elif case == "sync_pp":
         runner.sync_spec_pp_cpu_counts = True
-    # No target groups or model-specific draft config: only draft backends matter.
+    elif case == "qwen4":
+        runner.model_config.architecture = "Qwen4ExpForCausalLM"
+        runner.model_state.can_skip_spec_cpu_length_sync = lambda: False
     assert not runner._can_skip_spec_cpu_length_sync()
     runner.initialize_spec_cpu_length_sync()
     runner.model_state.initialize_spec_cpu_length_sync.assert_called_once_with(runner)
     assert runner._can_skip_spec_cpu_length_sync() is (case == "fa3")
 
 
-def test_qwen4_fa3_respects_model_sync_policy(fa3_runner):
-    fa3_runner.model_config.architecture = "Qwen4ExpForCausalLM"
-    fa3_runner.model_config.hf_text_config = SimpleNamespace(model_type="qwen4_exp")
-    fa3_runner.speculative_config.method = "dflash"
-    fa3_runner.model_state.can_skip_spec_cpu_length_sync = lambda: False
-    fa3_runner.initialize_spec_cpu_length_sync()
-    assert not fa3_runner._can_skip_spec_cpu_length_sync()
-
-
-def test_qwen_cann_sync_requires_device_length_target_and_draft(fa3_runner, monkeypatch):
+def test_fa3_skips_cpu_snapshot_and_wait(fa3_runner):
     runner = fa3_runner
-    flash = type("Flash", (), {"full_cls_name": staticmethod(lambda: ("fa_v1", "Flash"))})
-    policy = runner.initialize_spec_cpu_length_sync.__globals__
-    monkeypatch.setitem(policy, "AscendFlashAttentionBackend", flash)
-    monkeypatch.setitem(policy, "AscendGDNAttentionBackend", type("GDN", (), {}))
-    monkeypatch.setitem(policy, "is_qwen_gqa_spec", lambda config, tag: True)
-    runner.model_config.architecture = "Qwen3_5ForConditionalGeneration"
-    runner.vllm_config = SimpleNamespace()
-    runner.speculative_config = SimpleNamespace(
-        method="dspark",
-        enable_adaptive_verification=False,
-        draft_model_config=SimpleNamespace(architectures=["Qwen3DSparkModel"]),
-    )
-    runner.parallel_config = SimpleNamespace(
-        pipeline_parallel_size=1, prefill_context_parallel_size=1, decode_context_parallel_size=1
-    )
-    runner.ascend_config = SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=False))
-    runner.speculator.attn_groups = [[SimpleNamespace(backend=flash)]]
-    runner.attn_groups = [[SimpleNamespace(backend=flash)]]
-    runner.initialize_spec_cpu_length_sync()
-    assert runner._can_skip_spec_cpu_length_sync()
-    runner.attn_groups[0].append(SimpleNamespace(backend=object))
-    runner.initialize_spec_cpu_length_sync()
-    assert not runner._can_skip_spec_cpu_length_sync()
-
-
-@pytest.mark.parametrize("method", ["mtp", "dspark", "dflash"])
-def test_fa3_skips_cpu_snapshot_and_wait(fa3_runner, method):
-    runner = fa3_runner
-    if method != "mtp":
-        runner.model_config.architecture = "Qwen3_5ForConditionalGeneration"
-        runner.model_config.hf_text_config = SimpleNamespace(model_type="qwen3_5_text")
-        runner.vllm_config = SimpleNamespace(kv_transfer_config=object())
-        draft = "Qwen3DSparkModel" if method == "dspark" else "DFlash2DraftModel"
-        runner.speculative_config = SimpleNamespace(
-            method=method, draft_model_config=SimpleNamespace(architectures=[draft])
-        )
     runner.initialize_spec_cpu_length_sync()
     backend = runner.speculator.attn_groups[0][0].backend
     backend.full_cls_name.reset_mock()
