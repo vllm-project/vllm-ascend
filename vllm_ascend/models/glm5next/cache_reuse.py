@@ -6,8 +6,8 @@ from types import MappingProxyType
 
 from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec, MLAAttentionSpec
 
+from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
 from vllm_ascend.core.kv_cache_interface import (
-    AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
     get_kv_cache_compression_ratio,
@@ -26,7 +26,7 @@ GLM_CACHE_REUSE_POLICY = CacheReusePolicy(
             MLAAttentionSpec: _is_reusable_glm_mla_spec,
             AscendSFAIndexerCacheSpec: True,
             MambaSpec: True,
-            AscendIndexerKPoolTailSpec: False,
+            CircularBufferSpec: False,
         }
     ),
     supported_backends=("memcache", "mooncake"),

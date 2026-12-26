@@ -15,11 +15,11 @@ from vllm.v1.worker.utils import AttentionGroup
 from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend, AscendIndexerKPoolTailBackend
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.core.kv_cache_compat import (
+    CircularBufferSpec,
     SlidingWindowSpec,
     register_all_kvcache_specs,
 )
 from vllm_ascend.core.kv_cache_interface import (
-    AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
     requires_padded_page_layout,
 )
@@ -85,16 +85,13 @@ def _make_specs(main_head_size=4):
             indexes_kv_by_block_stride=True,
             tokens_per_state=2,
         ),
-        STATE: AscendIndexerKPoolTailSpec(
+        STATE: CircularBufferSpec(
             block_size=2,
-            ring_capacity=2,
-            sliding_window=2,
-            compress_ratio=2,
             num_kv_heads=1,
-            head_size=1,
+            head_size=2,
+            head_size_v=0,
             dtype=torch.float32,
-            model_version="glm5_next",
-            indexes_kv_by_block_stride=True,
+            dcp_sharded=False,
         ),
         MAMBA: MambaSpec(
             block_size=8,
@@ -158,7 +155,8 @@ def test_v2_glm_unified_shared_slots_share_one_aligned_backing(monkeypatch):
     (main_k,) = caches[MAIN]
     conv, ssm = caches[MAMBA]
     (idx_k,) = caches[INDEXER]
-    (tail,) = caches[STATE]
+    tail = caches[STATE]
+    assert isinstance(tail, torch.Tensor)
 
     storages = {t.untyped_storage().data_ptr() for t in (main_k, conv, ssm, idx_k, tail)}
     assert len(storages) == 1

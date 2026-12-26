@@ -50,7 +50,8 @@ from xlite._C import (
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
-from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec, get_kv_cache_compression_ratio
+from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
+from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio
 from vllm_ascend.ops.rotary_embedding import AscendRotaryEmbedding
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.xlite.utils import (
@@ -1421,10 +1422,7 @@ class Glm5NextXliteModel(HybridXliteBase, DeepseekV32XliteModel):
             specs = group.kv_cache_specs.values()
             if any(isinstance(spec, MambaSpec) for spec in specs):
                 mamba_gids.append(gid)
-            elif any(
-                isinstance(spec, AscendIndexerKPoolTailSpec) and getattr(spec, "model_version", None) == "glm5_next"
-                for spec in specs
-            ):
+            elif any(isinstance(spec, CircularBufferSpec) for spec in specs):
                 tail_gid = gid
             elif any(
                 isinstance(spec, MLAAttentionSpec)

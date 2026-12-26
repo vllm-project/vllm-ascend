@@ -6,13 +6,12 @@ import torch
 from torch import nn
 from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+from vllm.utils.math_utils import cdiv, next_power_of_2
 from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, FullAttentionManager
 from vllm.v1.kv_cache_interface import KVCacheSpec
 
-from vllm_ascend.core.kv_cache_interface import (
-    AscendIndexerKPoolSpec,
-    AscendIndexerKPoolTailSpec,
-)
+from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
+from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolSpec
 
 
 def is_glm5_next_cache_spec(spec: KVCacheSpec) -> bool:
@@ -27,13 +26,14 @@ def get_kpool_tail_ring_capacity(vllm_config: VllmConfig, compress_ratio: int) -
     remaining ``num_speculative_tokens`` rows are lookahead.  Retaining that
     lookahead in addition to one full pool prevents rejected rows from wrapping
     around and destroying committed history that a replayed boundary token
-    still needs.
+    still needs. Round to a power-of-two number of pools, as upstream does,
+    so the ring divides the model's attention block size.
     """
     speculative_config = getattr(vllm_config, "speculative_config", None)
     lookahead = int(getattr(speculative_config, "num_speculative_tokens", 0) or 0)
     if lookahead < 0:
         raise ValueError(f"num_speculative_tokens must be nonnegative, got {lookahead}.")
-    return compress_ratio + lookahead
+    return compress_ratio * next_power_of_2(cdiv(compress_ratio + lookahead, compress_ratio))
 
 
 def format_indexer_kpool_slot_mapping(
@@ -126,6 +126,9 @@ class Glm5NextIndexerCache(nn.Module, AttentionLayerBase):
 class Glm5NextTailCache(nn.Module, AttentionLayerBase):
     """Fixed per-request FP32 ring containing raw keys and gate scores."""
 
+    # Let the Ascend binder delegate container conversion to this layer.
+    binds_materialized_kv_cache = True
+
     def __init__(
         self,
         *,
@@ -156,18 +159,21 @@ class Glm5NextTailCache(nn.Module, AttentionLayerBase):
 
     def get_kv_cache_config(self, vllm_config: VllmConfig):
         spec = self.get_kv_cache_spec(vllm_config)
-        return KpoolTailManager.layer_config(spec)
+        return CircularBufferManager.layer_config(spec)
+
+    def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
+        """Keep the model's engine container separate from the registered view."""
+        self.kv_cache = [kv_cache]
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         del vllm_config
-        return AscendIndexerKPoolTailSpec(
-            block_size=self.compress_ratio,
-            ring_capacity=self.ring_capacity,
+        return CircularBufferSpec(
+            block_size=self.ring_capacity,
             num_kv_heads=1,
-            head_size=self.head_dim,
+            head_size=2 * self.head_dim,
+            head_size_v=0,
             dtype=self.dtype,
-            sliding_window=self.compress_ratio,
-            compress_ratio=self.compress_ratio,
+            dcp_sharded=False,
         )
 
     def get_attn_backend(self):
@@ -178,9 +184,3 @@ class Glm5NextTailCache(nn.Module, AttentionLayerBase):
         return AscendIndexerKPoolTailBackend
 
     def forward(self): ...
-
-
-class KpoolTailManager(CircularBufferManager):
-    """Reserve one zeroed ring block per request."""
-
-    zeroes_new_blocks = True

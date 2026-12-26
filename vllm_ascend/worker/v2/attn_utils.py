@@ -1454,7 +1454,10 @@ def create_kv_cache_runtime_views(
                         )
                     block_stride //= ratio
                 components = create_cache_component_views(raw, cache_shapes, dtypes, block_stride)
-            caches[name] = components
+            if getattr(backend, "register_as_single_tensor", False) is True:
+                (caches[name],) = components
+            else:
+                caches[name] = components
     for name, target in shared_layers.items():
         caches[name] = caches[target]
     return caches

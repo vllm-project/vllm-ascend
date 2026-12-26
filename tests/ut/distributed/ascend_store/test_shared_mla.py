@@ -4,8 +4,8 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.kv_cache_interface import KVCacheGroup, MLAAttentionSpec
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, MLAAttentionSpec
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import KeyMetadata
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import MemcacheStoreLayoutIO
@@ -171,19 +171,17 @@ def test_target_keys_preserve_cache_group_across_tp(group_id):
 
 
 def test_draft_indexer_inherits_exact_main_owner_without_runner_changes():
-    from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec, AscendSFAIndexerCacheSpec
-    from vllm_ascend.models.glm5next.kv_cache import KpoolTailManager
+    from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 
     main = MLAAttentionSpec(block_size=4, num_kv_heads=1, head_size=8, dtype=torch.float32)
     indexer = AscendSFAIndexerCacheSpec(block_size=4, num_kv_heads=1, head_size=7, dtype=torch.int8)
-    tail = AscendIndexerKPoolTailSpec(
+    tail = AttentionSpec(
         block_size=4,
         num_kv_heads=1,
-        head_size=7,
+        head_size=14,
+        head_size_v=0,
         dtype=torch.float32,
-        sliding_window=4,
-        compress_ratio=4,
-        ring_capacity=4,
+        dcp_sharded=False,
     )
     groups = [
         KVCacheGroup.from_layers({"draft.layers.0.self_attn.attn": FullAttentionManager.layer_config(main)}),
@@ -196,7 +194,7 @@ def test_draft_indexer_inherits_exact_main_owner_without_runner_changes():
         KVCacheGroup.from_layers(
             dict.fromkeys(
                 ("draft.layers.0.self_attn.indexer.tail_cache", "model.layers.0.self_attn.indexer.tail_cache"),
-                KpoolTailManager.layer_config(tail),
+                CircularBufferManager.layer_config(tail),
             )
         ),
     ]

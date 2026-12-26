@@ -8,18 +8,24 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm.config import AttentionConfig
-from vllm.v1.kv_cache_interface import KVCacheTensor, MambaSpec, MLAAttentionSpec
+from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
+from vllm.distributed.kv_transfer.kv_connector.v1.decode_bench_connector import DecodeBenchConnector
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor, MambaSpec, MLAAttentionSpec
 from vllm.v1.worker.utils import AttentionGroup
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend, AscendIndexerKPoolTailBackend
 from vllm_ascend.core.kv_cache_compat import (
+    CircularBufferSpec,
     KVCacheGroupSpec,
     LegacyMambaSpec,
     SlidingWindowSpec,
+    UniformTypeKVCacheSpecs,
+    legacy_manager_config,
     register_all_kvcache_specs,
 )
-from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec, AscendMLAAttentionSpec
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.models.glm5next.cache_config import (
     _get_glm5_next_cache_layout,
     get_glm5_next_kv_cache_config,
@@ -76,6 +82,14 @@ def test_platform_builder_preserves_default_non_glm_accounting():
     assert AscendKVCacheConfigBuilder()._get_pool_bytes_per_block(make_config(), groups) is None
 
 
+@pytest.mark.parametrize("uniform", [False, True])
+def test_generic_circular_buffer_is_not_a_glm_layout(uniform):
+    spec = CircularBufferSpec(block_size=16, num_kv_heads=1, head_size=128, head_size_v=0, dtype=torch.float32)
+    group_spec = UniformTypeKVCacheSpecs.from_specs({"tail": spec}) if uniform else spec
+    groups = [KVCacheGroupSpec(layer_names=["tail"], kv_cache_spec=group_spec)]
+    assert _get_glm5_next_cache_layout(groups) is None
+
+
 def make_config(*, retention_interval: int | None = 0):
     return SimpleNamespace(
         attention_config=AttentionConfig(),
@@ -123,16 +137,8 @@ def make_specs(pool: int = 16):
             model_version="glm5_next",
             tokens_per_state=pool,
         ),
-        "model.layers.3.indexer.tail_cache": AscendIndexerKPoolTailSpec(
-            block_size=pool,
-            ring_capacity=pool,
-            sliding_window=pool,
-            compress_ratio=pool,
-            num_kv_heads=1,
-            head_size=128,
-            dtype=torch.float32,
-            model_version="glm5_next",
-            indexes_kv_by_block_stride=True,
+        "model.layers.3.indexer.tail_cache": CircularBufferSpec(
+            dcp_sharded=False, block_size=pool, num_kv_heads=1, head_size=256, dtype=torch.float32, head_size_v=0
         ),
     }
     for layer_idx in range(3):
@@ -254,10 +260,8 @@ def test_fp8_shared_pages_preserve_tail_rows_and_kernel_scale_alignment():
         [128, 4],
         {},
     )
-    (tail,) = runtime_views[tail_name]
-    page_rows = planned_specs[tail_name].page_size_bytes // (
-        2 * planned_specs[tail_name].head_size * tail.element_size()
-    )
+    tail = runtime_views[tail_name]
+    page_rows = planned_specs[tail_name].page_size_bytes // (planned_specs[tail_name].head_size * tail.element_size())
     assert page_rows * tail.shape[-1] == tail.stride(0)
 
     keys, scales = runtime_views[indexer_name]
@@ -268,6 +272,65 @@ def test_fp8_shared_pages_preserve_tail_rows_and_kernel_scale_alignment():
     assert scales.data_ptr() - keys.data_ptr() == 32 * 128
     assert keys.data_ptr() == tail.data_ptr() == backing.data_ptr() + descriptor.offset
     assert page_bytes == 25600
+
+
+def test_tail_tensor_registration_uses_upstream_request_local_zero_fill():
+    """A 5999-token fake prefill initializes one ring, preserving other requests."""
+    spec = CircularBufferSpec(
+        dcp_sharded=False,
+        block_size=7,
+        num_kv_heads=1,
+        head_size=8,
+        dtype=torch.float32,
+        page_size_padded=256,
+        head_size_v=0,
+    )
+    register_all_kvcache_specs(None)
+    assert isinstance(spec, CircularBufferSpec)
+    assert not spec.uses_slot_mapping
+    assert legacy_manager_config(spec).manager_cls is CircularBufferManager
+    group_spec = UniformTypeKVCacheSpecs(block_size=spec.block_size, kv_cache_specs={"tail": spec})
+    cache = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=4 * spec.page_size_bytes,
+                layers=["tail"],
+                offset=0,
+                layer_stride=4 * spec.page_size_bytes,
+                block_stride=spec.page_size_bytes,
+            )
+        ],
+        kv_cache_groups=[KVCacheGroupSpec(layer_names=["tail"], kv_cache_spec=group_spec)],
+    )
+    extra = {"fill_mean": 0.015, "fill_std": 0.0}
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        cache_config=SimpleNamespace(cache_dtype="auto"),
+        kv_transfer_config=SimpleNamespace(get_from_extra_config=lambda name, default: extra.get(name, default)),
+    )
+    scheduler = DecodeBenchConnector(config, KVConnectorRole.SCHEDULER, cache)
+    worker = DecodeBenchConnector(config, KVConnectorRole.WORKER, cache)
+    raw = torch.full((cache.num_blocks * spec.page_size_bytes,), 42, dtype=torch.uint8)
+    tail = create_kv_cache_runtime_views(
+        cache, raw, [AttentionGroup(AscendIndexerKPoolTailBackend, ["tail"], spec, 0)], [spec.block_size], {}
+    )["tail"]
+    assert isinstance(tail, torch.Tensor)
+    worker.register_kv_caches({"tail": tail})
+    assert torch.equal(raw, torch.full_like(raw, 42))
+    for request_id, block_id in (("first", 1), ("second", 2)):
+        blocks = SimpleNamespace(blocks=([SimpleNamespace(block_id=block_id, is_null=False)],))
+        scheduler.update_state_after_alloc(SimpleNamespace(request_id=request_id, num_tokens=6000), blocks, 5999)
+        metadata = scheduler.build_connector_meta(None)
+        assert metadata.reqs_to_fill[request_id] == (([block_id],), 5999)
+        before = raw.clone()
+        worker.bind_connector_metadata(metadata)
+        worker.start_load_kv(None)
+        expected = before.clone()
+        start = block_id * spec.page_size_bytes
+        expected[start : start + spec.unpadded_page_size_bytes] = 0
+        assert torch.equal(raw, expected)
+        tail[block_id].fill_(1.0)
 
 
 @pytest.mark.parametrize(
@@ -292,7 +355,7 @@ def test_fp8_cache_budget_accounts_for_scales_tail_and_padding(block_size, looka
             tokens_per_state=4,
         )
         specs["model.layers.3.indexer.tail_cache"] = replace(
-            specs["model.layers.3.indexer.tail_cache"], ring_capacity=4 + lookahead
+            specs["model.layers.3.indexer.tail_cache"], block_size=4 + lookahead
         )
         groups = get_glm5_next_kv_cache_groups(config, specs)
         layout = _get_glm5_next_cache_layout(groups)

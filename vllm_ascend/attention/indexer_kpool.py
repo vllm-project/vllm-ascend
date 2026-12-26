@@ -3,6 +3,7 @@
 """Cache metadata and execution backends for the GLM-Next pooled indexer."""
 
 from collections.abc import Callable
+from copy import copy
 from dataclasses import dataclass
 from functools import partial
 from importlib import import_module
@@ -50,8 +51,8 @@ from vllm_ascend.attention.utils import (
     has_requests_to_run_as_prefill,
     split_decodes_and_prefills,
 )
+from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
 from vllm_ascend.core.kv_cache_interface import (
-    AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
     get_kv_cache_compression_ratio,
 )
@@ -878,26 +879,36 @@ class AscendIndexerKPoolTailMetadataBuilder(AttentionMetadataBuilder):
 
     def __init__(
         self,
-        kv_cache_spec: AscendIndexerKPoolTailSpec,
+        kv_cache_spec: CircularBufferSpec,
         layer_names: list[str],
         vllm_config: VllmConfig,
         device: torch.device,
     ) -> None:
-        if not isinstance(kv_cache_spec, AscendIndexerKPoolTailSpec):
+        if type(kv_cache_spec) is not CircularBufferSpec:
             raise TypeError(
-                "Ascend Indexer KPool tail backend requires "
-                f"AscendIndexerKPoolTailSpec, got {type(kv_cache_spec).__name__}."
+                f"Ascend Indexer KPool tail backend requires CircularBufferSpec, got {type(kv_cache_spec).__name__}."
             )
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        self.block_size = kv_cache_spec.ring_capacity
+        self.block_size = kv_cache_spec.block_size
         self.is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
         # Persistent rings are separate from temporary CANN state pages.
         self._max_num_metadata_reqs = max(
             vllm_config.scheduler_config.max_num_seqs, vllm_config.scheduler_config.max_num_batched_tokens
         )
+        self._max_num_write_tokens = (
+            vllm_config.scheduler_config.max_num_batched_tokens
+            * vllm_config.parallel_config.prefill_context_parallel_size
+        )
         self._tail_inputs: dict[int, dict[str, torch.Tensor]] = {}
-        self._pool_size = kv_cache_spec.compress_ratio
-        self._page_rows = kv_cache_spec.page_size_bytes // (2 * kv_cache_spec.head_size * 4)
+        layers = vllm_config.compilation_config.static_forward_context
+        ratios = {layers[name].compress_ratio for name in layer_names}
+        if len(ratios) != 1:
+            raise ValueError("GLM tail metadata groups require one compression ratio.")
+        self._pool_size = ratios.pop()
+        if self._pool_size <= 1 or self.block_size < self._pool_size:
+            raise ValueError("GLM tail capacity must cover its positive compression pool.")
+        self._page_rows = kv_cache_spec.page_size_bytes // (kv_cache_spec.head_size * 4)
+        self._slot_mapping_buffers: dict[int, torch.Tensor] = {}
         self._lookahead = self.block_size > self._pool_size
 
     def build(
@@ -925,7 +936,25 @@ class AscendIndexerKPoolTailMetadataBuilder(AttentionMetadataBuilder):
             write_common = _get_kpool_pcp_global_metadata(
                 common_attn_metadata, pcp_context, cache_group_idx, decode_sharded=self.is_pcp_decode_sharded
             )
-        from vllm_ascend.ops.triton.glm5_next_cann_keypool import build_tail_inputs  # type: ignore[import-untyped]
+        from vllm_ascend.ops.triton.glm5_next_cann_keypool import (  # type: ignore[import-untyped]
+            build_tail_inputs,
+            build_tail_slot_mapping,
+        )
+
+        def circular_slots(common):
+            step = common.slot_mapping.data_ptr()
+            if step not in self._slot_mapping_buffers:
+                self._slot_mapping_buffers[step] = torch.empty(
+                    self._max_num_write_tokens, dtype=torch.int64, device=self.device
+                )
+            return build_tail_slot_mapping(common, self.block_size, self._slot_mapping_buffers[step])
+
+        slot_mapping = circular_slots(common_attn_metadata)
+        mapped_common = copy(write_common)
+        mapped_common.slot_mapping = (
+            slot_mapping if write_common is common_attn_metadata else circular_slots(write_common)
+        )
+        write_common = mapped_common
 
         if key not in self._tail_inputs:
             n, width = self._max_num_metadata_reqs, self.block_size
@@ -985,6 +1014,9 @@ class AscendIndexerKPoolTailMetadataBuilder(AttentionMetadataBuilder):
 class AscendIndexerKPoolTailBackend(AttentionBackend):
     """Cache-only backend for the GLM-Next compressor tail."""
 
+    # DecodeBenchConnector fills tensor rows by block ID, but fills tuples in full.
+    register_as_single_tensor = True
+
     @staticmethod
     def get_impl_cls():
         return None
@@ -1005,8 +1037,7 @@ class AscendIndexerKPoolTailBackend(AttentionBackend):
 
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int | MultipleOf]:
-        # Kernel selection uses the logical pool size. The builder addresses
-        # the entire physical ring through spec.ring_capacity.
+        # The upstream spec block size is the physical circular ring capacity.
         return [MultipleOf(1)]
 
     @staticmethod
@@ -1019,7 +1050,7 @@ class AscendIndexerKPoolTailBackend(AttentionBackend):
 
     @staticmethod
     def get_runtime_shapes_and_dtypes(
-        spec: AscendIndexerKPoolTailSpec,
+        spec: CircularBufferSpec,
         num_blocks: int,
         layout: KVCacheLayout = KVCacheLayout.LBNHC,
         kernel_block_size: int | None = None,
@@ -1028,7 +1059,7 @@ class AscendIndexerKPoolTailBackend(AttentionBackend):
         del kernel_block_size
         if layout not in (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC):
             raise ValueError(f"Indexer KPool tail cache does not support KV cache layout {layout.name}.")
-        return ((num_blocks, spec.ring_capacity, 2 * spec.head_size),), (spec.dtype,)
+        return ((num_blocks, spec.block_size, spec.head_size),), (spec.dtype,)
 
     @staticmethod
     def get_kv_cache_shape(
@@ -1042,7 +1073,7 @@ class AscendIndexerKPoolTailBackend(AttentionBackend):
         del cache_type, cache_dtype_str
         if num_kv_heads != 1:
             raise ValueError(f"Indexer KPool tail cache requires one KV head, got {num_kv_heads}.")
-        return (num_blocks, block_size, 2 * head_size)
+        return (num_blocks, block_size, head_size)
 
 
 class Glm5NextKPoolIndexerBackend(nn.Module):

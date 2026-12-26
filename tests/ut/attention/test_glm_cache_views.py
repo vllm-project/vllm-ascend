@@ -27,6 +27,7 @@ from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend, Ascen
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention, AscendMLABackend
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.core.kv_cache_compat import (
+    CircularBufferSpec,
     FullAttentionSpec,
     SlidingWindowSpec,
     get_group_layer_layouts,
@@ -34,7 +35,6 @@ from vllm_ascend.core.kv_cache_compat import (
 )
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_interface import (
-    AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
 )
@@ -125,7 +125,7 @@ def _allocate_unified(
         for name, spec in get_group_layer_layouts(group).items():
             if isinstance(spec, AscendSFAIndexerCacheSpec):
                 backend = AscendSFAIndexerBackend
-            elif isinstance(spec, AscendIndexerKPoolTailSpec):
+            elif type(spec) is CircularBufferSpec:
                 backend = AscendIndexerKPoolTailBackend
             elif isinstance(spec, MambaSpec):
                 backend = GDNAttentionBackend
@@ -1037,16 +1037,13 @@ def _glm5_next_specs(
             indexes_kv_by_block_stride=True,
             tokens_per_state=pool,
         ),
-        "model.layers.1.self_attn.indexer.tail_cache": AscendIndexerKPoolTailSpec(
-            block_size=pool,
-            ring_capacity=ring_capacity,
-            sliding_window=pool,
-            compress_ratio=pool,
+        "model.layers.1.self_attn.indexer.tail_cache": CircularBufferSpec(
+            block_size=ring_capacity,
             num_kv_heads=1,
-            head_size=8 if block_size == 8 else 128,
+            head_size=16 if block_size == 8 else 256,
+            head_size_v=0,
             dtype=torch.float32,
-            model_version="glm5_next",
-            indexes_kv_by_block_stride=True,
+            dcp_sharded=False,
         ),
     }
 
@@ -1107,7 +1104,10 @@ def test_glm5_next_layerwise_buffer_reuse_routes_to_unified_allocator():
             ("indexer.k_cache", "model.layers.1.self_attn.indexer.k_cache"),
             ("indexer.tail_cache", "model.layers.1.self_attn.indexer.tail_cache"),
         ):
-            specs[f"model.layers.{layer_id}.self_attn.{suffix}"] = replace(base[key], is_draft=(layer_id == 5))
+            spec = base[key]
+            if not isinstance(spec, CircularBufferSpec):
+                spec = replace(spec, is_draft=(layer_id == 5))
+            specs[f"model.layers.{layer_id}.self_attn.{suffix}"] = spec
 
     config = _build_glm_plan(runtime, specs, num_blocks=3)  # type: ignore[arg-type]
     reuse_layout = plan_layerwise_cache_reuse(config, runtime)
@@ -1121,7 +1121,10 @@ def test_glm5_next_layerwise_buffer_reuse_routes_to_unified_allocator():
     rotated_ptrs = {caches[name][0].data_ptr() for name in reuse_layout.reused_cache_names}
     assert len(rotated_ptrs) == 1
     resident_names = set(specs) - reuse_layout.reused_cache_names
-    assert next(iter(rotated_ptrs)) not in {caches[name][0].data_ptr() for name in resident_names}
+    assert all(name in resident_names for name in specs if name.endswith(".tail_cache"))
+    assert next(iter(rotated_ptrs)) not in {
+        (caches[name] if name.endswith(".tail_cache") else caches[name][0]).data_ptr() for name in resident_names
+    }
 
 
 @pytest.mark.parametrize("c8_dtype", [torch.int8, torch.float8_e4m3fn])
@@ -1187,7 +1190,7 @@ def test_glm5_next_with_sliding_window_gqa_draft_allocates_unified_views(layout)
     assert caches["model.layers.1.self_attn.attn"][0].shape == (6, 4, 1, 16)
     key_view, scale_view = caches["model.layers.1.self_attn.indexer.k_cache"]
     assert key_view.shape == (6, 2, 1, 8) and scale_view.shape == (6, 2, 1, 1)
-    assert key_view.data_ptr() == caches["model.layers.1.self_attn.indexer.tail_cache"][0].data_ptr()
+    assert key_view.data_ptr() == caches["model.layers.1.self_attn.indexer.tail_cache"].data_ptr()
     draft_k, draft_v = caches["draft.layers.0.self_attn.attn"]
     expected = (6, 4, 2, 16) if layout is KVCacheLayout.LBNHC else (6, 2, 4, 16)
     assert draft_k.shape == expected and draft_v.shape == expected
