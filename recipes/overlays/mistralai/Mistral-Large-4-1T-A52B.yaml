@@ -41,7 +41,7 @@ features:
 variants:
   ascend_w8a8c8_mxfp8:
     # Inherit mistralai/Mistral-Large-4-1T-A52B as the native FP8 source.
-    label: W8A8C8 MXFP8 (Ascend, manual quantization)
+    label: W8A8C8 MXFP8 (Ascend)
     precision: mxfp8
     # Estimated from a converted checkpoint of 1,092.3 GB with 20% headroom.
     vram_minimum_gb: 1311
