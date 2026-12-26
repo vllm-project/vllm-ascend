@@ -28,6 +28,8 @@ from vllm_ascend.worker.v2.model_states.default import AscendModelState
         (True, None, None, 0, None),
         (True, "lmhead", True, 0, None),
         (False, "embedding", False, 0, None),
+        (False, "upstream", False, 0, None),
+        (False, "upstream", True, None, 0),
         (False, "lmhead", True, None, 0),
         (False, None, True, 3, 3),
         (False, "lmhead", None, 0, 0),
@@ -42,6 +44,9 @@ def test_dspark_vocab_tp_agrees_on_query_pass(monkeypatch, force, tp, skip_draft
     propose = Mock()
     monkeypatch.setattr(DSparkSpeculator, "propose", propose)
     sync = None if skip_drafts is None else SimpleNamespace(skip_drafts=skip_drafts)
+    if tp == "upstream":
+        spec.pcp_manager = object()
+        sync = SimpleNamespace(skip_drafts=skip_drafts, vocab_num_reqs=4)
     spec.propose(*([None] * 11), dp_sync_state=sync, dummy_run=local_k is None, num_speculative_tokens=local_k)
     assert propose.call_args.kwargs["num_speculative_tokens"] == expected
 

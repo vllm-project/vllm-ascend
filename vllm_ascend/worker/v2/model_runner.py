@@ -130,7 +130,7 @@ from vllm_ascend.utils import (
     lmhead_tp_max_num_logits,
     lmhead_tp_pad_rows,
     requires_collective_draft_step,
-    requires_lmhead_dp_sync,
+    requires_vocab_dp_sync,
     should_skip_allreduce_across_dp_group,
     vllm_version_is,
 )
@@ -173,7 +173,7 @@ def _should_skip_dp_metadata_sync(config: VllmConfig, collective_draft: bool) ->
             return False
     if not should_skip_allreduce_across_dp_group(config, require_fused_mc2_for_decode=collective_draft):
         return False
-    return not requires_lmhead_dp_sync(config)
+    return not requires_vocab_dp_sync(config)
 
 
 class NPUModelRunner(GPUModelRunner):
@@ -418,7 +418,7 @@ class NPUModelRunner(GPUModelRunner):
     @runtime_guard_sample_tokens
     def sample_tokens(self, grammar_output):
         if (
-            lmhead_tp_enable()
+            (lmhead_tp_enable() or not getattr(self.parallel_config, "supports_prompt_logprobs", True))
             and self.prompt_logprobs_worker is not None
             and (
                 self.prompt_logprobs_worker.uses_prompt_logprobs.any()
@@ -1075,7 +1075,7 @@ class NPUModelRunner(GPUModelRunner):
         """
         if getattr(self, "lora_config", None) is not None:
             return False
-        if lmhead_tp_enable():
+        if lmhead_tp_enable() or not getattr(self.parallel_config, "supports_prompt_logprobs", True):
             return False
         return not self._finegrained_tp_requires_graph
 

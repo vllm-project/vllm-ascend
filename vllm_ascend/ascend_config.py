@@ -1820,6 +1820,37 @@ class FinegrainedTPConfig:
                 raise ValueError(f"finegrained_tp_config.{field_name} must be non-negative, got {value}")
         return self
 
+    def sync_vocab_tp_to_upstream(self, pc: Any, *, is_draft: bool = False) -> None:
+        """Convert DP widths to vocabulary shard counts on vLLM with #77845."""
+        sizes = getattr(pc, "tensor_parallel_group_sizes", None)
+        if not isinstance(sizes, dict) or not hasattr(pc, "has_cross_dp_tp"):
+            return
+
+        overrides = {}
+        for group, width in (
+            ("embed_tokens", self.embedding_tensor_parallel_size),
+            ("lm_head", self.lmhead_tensor_parallel_size),
+        ):
+            if width <= 1 or is_draft:
+                continue
+            if pc.data_parallel_size % width:
+                raise ValueError(
+                    f"Legacy {group} DP width {width} must divide data_parallel_size={pc.data_parallel_size}."
+                )
+            size = pc.tensor_parallel_size * pc.prefill_context_parallel_size * width
+            if group in sizes and sizes[group] != size:
+                logger.warning_once("Ascend fine-grained TP overrides tp.%s from %d to %d.", group, sizes[group], size)
+            overrides[group] = size
+
+        if overrides:
+            pc.tensor_parallel_group_sizes = sizes | overrides
+        # Workers also parse additional_config. Disable only the local legacy
+        # groups and padding, leaving the original launch arguments intact.
+        if self.embedding_tensor_parallel_size > 1:
+            self.embedding_tensor_parallel_size = 1
+        if self.lmhead_tensor_parallel_size > 1:
+            self.lmhead_tensor_parallel_size = 1
+
     def _validate_preconditions(self, vllm_config: Any):
         # Local import to avoid a circular import during platform resolution.
         from vllm.config.compilation import CUDAGraphMode
@@ -2487,6 +2518,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     # vllm_config run here, explicitly, before the instance is usable. This is
     # the single legitimate entry point — bypassing the factory leaves derived
     # fields at their sentinel defaults.
+    new_config.finegrained_tp_config.sync_vocab_tp_to_upstream(vllm_config.parallel_config, is_draft=is_draft)
     new_config.derive_and_validate(vllm_config)
     new_config.quantized_all_reduce_config._validate_preconditions(vllm_config)
     new_config.rl_config.apply(new_config)

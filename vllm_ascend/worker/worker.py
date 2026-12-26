@@ -1499,6 +1499,11 @@ class NPUWorker(GPUWorker):
                 uniform_decode=True,
                 is_idle_dp=True,
                 num_active_loras=0,
+                **(
+                    {"join_dp_sampling": True}
+                    if getattr(self.vllm_config.parallel_config, "lm_head_dp_size", 1) > 1
+                    else {}
+                ),
                 **({} if vllm_version_is("0.35.0") else {"allow_skip_drafts": True}),
             )
 

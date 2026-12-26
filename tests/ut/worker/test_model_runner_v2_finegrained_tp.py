@@ -469,3 +469,16 @@ def test_idle_graph_contract_at_real_model_state_entry(
     state.is_runtime_idle_dp_run = runtime_idle
     with expected:
         state.prepare_attn(None, mode, (), None, [], None, ubatch_idx=1)
+
+
+def test_draft_vocab_graph_bucket_restores_step_capacity():
+    from vllm.model_executor.layers import logits_processor
+
+    from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import draft_vocab_capacity
+
+    if not hasattr(logits_processor, "get_lmhead_step_capacity"):
+        pytest.skip("Requires vLLM vocabulary groups")
+    with logits_processor.lmhead_step_capacity_context(3):
+        with draft_vocab_capacity(32, 8, graph=True):
+            assert logits_processor.get_lmhead_step_capacity() == 8
+        assert logits_processor.get_lmhead_step_capacity() == 3

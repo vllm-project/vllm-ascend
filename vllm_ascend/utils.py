@@ -1290,9 +1290,11 @@ def lmhead_tp_enable() -> bool:
     return get_ascend_config().finegrained_tp_config.lmhead_tensor_parallel_size > 1
 
 
-def requires_lmhead_dp_sync(vllm_config: VllmConfig) -> bool:
-    """V2 reduced LMHead padding requires real, synchronized DP token buckets."""
-    # TODO: Merge the requires_lmhead_dp_sync interface into
+def requires_vocab_dp_sync(vllm_config: VllmConfig) -> bool:
+    """Cross-DP vocabulary collectives need the same row counts on every peer."""
+    if getattr(vllm_config.parallel_config, "has_cross_dp_tp", False):
+        return True
+    # TODO: Merge the requires_vocab_dp_sync interface into
     # should_skip_allreduce_across_dp_group in a future refactor.
     return vllm_config.parallel_config.decode_context_parallel_size == 1 and lmhead_tp_enable()
 
@@ -1713,7 +1715,7 @@ def requires_collective_draft_step(vllm_config: VllmConfig) -> bool:
         return False
     if parallel.enable_expert_parallel and is_drafter_moe_model(vllm_config):
         return True
-    return spec.method == "dfly" and embedding_tp_enable()
+    return spec.method == "dfly" and (getattr(parallel, "has_cross_dp_tp", False) or embedding_tp_enable())
 
 
 def should_skip_allreduce_across_dp_group(

@@ -146,6 +146,7 @@ def test_dummy_batch_uses_upstream_active_rows_and_preserves_padding(buffers):
 @pytest.mark.parametrize("draft_mode", [CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL_AND_PIECEWISE])
 @pytest.mark.parametrize("capture_size,uniform", [(16, 1), (16, 2), (16, 4), (32, 2), (32, 4)])
 def test_mixed_dp_dummy_keeps_graphs_and_reuses_sync(buffers, runner, draft_mode, uniform, capture_size, is_hybrid):
+    runner._sync_vocab_counts = False
     runner.model_config.is_hybrid = is_hybrid
     runner.decode_query_len = uniform
     scheduler_output = SimpleNamespace(num_scheduled_tokens={"dummy": uniform}, total_num_scheduled_tokens=uniform)

@@ -97,6 +97,7 @@ class TestTokenDispatcherWithMC2(TestBase):
 
         mock_config.speculative_config = None
 
+        mock_config.parallel_config.has_cross_dp_tp = False
         mock_config.parallel_config.tensor_parallel_size = 1
         mock_config.parallel_config.enable_fault_tolerance = False
 
@@ -173,16 +174,17 @@ class TestTokenDispatcherWithMC2(TestBase):
         self.assertEqual(self.dispatcher.global_bs, 0)
 
     def test_lmhead_sync_keeps_dispatch_and_combine_masks_paired(self):
-        for lmhead in (False, True):
+        for lmhead, cross_dp in ((False, False), (True, False), (False, True)):
             for dcp in (1, 2):
                 for base_skip in (False, True):
-                    with self.subTest(lmhead=lmhead, dcp=dcp, base_skip=base_skip):
+                    with self.subTest(lmhead=lmhead, cross_dp=cross_dp, dcp=dcp, base_skip=base_skip):
                         config = self.mock_get_config.return_value
+                        config.parallel_config.has_cross_dp_tp = cross_dp
                         config.parallel_config.decode_context_parallel_size = dcp
                         self.mock_skip_allreduce.return_value = base_skip
                         with patch("vllm_ascend.utils.lmhead_tp_enable", return_value=lmhead):
                             dispatcher = TokenDispatcherWithMC2(with_quant=False, top_k=1, num_experts=8)
-                        uniform = not base_skip or (lmhead and dcp == 1)
+                        uniform = not base_skip or cross_dp or (lmhead and dcp == 1)
                         self.assertEqual(dispatcher.global_bs, 0 if uniform else 1024)
                         mask = torch.tensor([True, True, False, False])
                         dispatch_input = build_token_dispatch_input_fixture(

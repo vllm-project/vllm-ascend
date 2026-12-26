@@ -243,6 +243,23 @@ def test_canonicalization_rejects_distinct_keys_with_one_label(identity_module):
     }
 
 
+def test_vocab_shards_partition_weight_seeds(identity_module, monkeypatch):
+    config = _vllm_config(prefill_context_parallel_size=2)
+
+    def fingerprint():
+        return identity_module.build_compatibility_fingerprint(
+            config, _model_config(), model_url="model", model_deploy_strategy_name="strategy"
+        )
+
+    legacy = fingerprint()
+    group = SimpleNamespace(rank_in_group=0)
+    monkeypatch.setattr("vllm.distributed.get_pcp_group", lambda: group)
+    config.parallel_config.tensor_parallel_group_sizes = {"embed_tokens": 2}
+    first = fingerprint()
+    group.rank_in_group = 1
+    assert len({legacy, first, fingerprint()}) == 3
+
+
 def test_fingerprint_changes_when_seed_compatibility_changes(identity_module):
     assert _fingerprint(identity_module, revision="rev-b") != _fingerprint(identity_module)
 
