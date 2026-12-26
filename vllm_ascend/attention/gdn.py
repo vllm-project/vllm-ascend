@@ -94,11 +94,8 @@ def _can_prequant_pcp_gdn_projections(
         return False
 
     from vllm_ascend.ops.head_parallel import HeadParallelColumnLinear
+    from vllm_ascend.quantization import methods as qm
     from vllm_ascend.quantization.method_adapters import AscendLinearMethod
-    from vllm_ascend.quantization.methods.w4a8.w4a8 import AscendW4A8DynamicLinearMethod
-    from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import AscendW4A8MXFPDynamicLinearMethod
-    from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
-    from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
 
     layers = (in_proj_qkvz, in_proj_ba)
     if any(
@@ -116,11 +113,11 @@ def _can_prequant_pcp_gdn_projections(
         return False
 
     s0, s1 = adapter_qkvz.quant_method, adapter_ba.quant_method
-    int_schemes = (AscendW8A8DynamicLinearMethod, AscendW4A8DynamicLinearMethod)
+    int_schemes = (qm.AscendW8A8DynamicLinearMethod, qm.AscendW4A8DynamicLinearMethod)
     if type(s0) in int_schemes and type(s1) in int_schemes:
         return hidden_states.dtype in (torch.bfloat16, torch.float16) and s0.act_quant_type == s1.act_quant_type
 
-    mx_schemes = (AscendW8A8MXFP8DynamicLinearMethod, AscendW4A8MXFPDynamicLinearMethod)
+    mx_schemes = (qm.AscendW8A8MXFP8DynamicLinearMethod, qm.AscendW4A8MXFPDynamicLinearMethod)
     return (
         type(s0) in mx_schemes
         and type(s1) in mx_schemes
