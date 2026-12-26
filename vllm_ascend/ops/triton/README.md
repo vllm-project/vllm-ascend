@@ -137,7 +137,7 @@ calls shared normalization, activation and attention-gate operators directly.
 | [kda/chunked_verify.py](kda/chunked_verify.py) | GLM KDA RecoverSSM chunked verification. [Operator documentation](docs/kda_chunked_verify.md) |
 | [kda/conv_state.py](kda/conv_state.py) | KDA computation |
 | [kda/cumsum.py](kda/cumsum.py) | KDA computation |
-| [kda/fused_recurrent_kda.py](kda/fused_recurrent_kda.py) | KDA computation |
+| [kda/fused_recurrent_kda.py](kda/fused_recurrent_kda.py) | KDA recurrent decode/verification kernel; [operator documentation](docs/fused_recurrent_kda.md) |
 | [kda/gate.py](kda/gate.py) | KDA computation |
 | [kda/kda.py](kda/kda.py) | KDA computation |
 | [kda/l2norm.py](kda/l2norm.py) | KDA computation |
