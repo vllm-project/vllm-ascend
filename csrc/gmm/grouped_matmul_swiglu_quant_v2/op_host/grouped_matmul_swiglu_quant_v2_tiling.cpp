@@ -33,8 +33,8 @@ using namespace Ops::Transformer::OpTiling;
 
 namespace optiling {
 
-REGISTER_OPS_TILING_TEMPLATE(GroupedMatmulSwigluQuantV2, GroupedMatmulSwigluQuantV2FusionTiling, 0);
-REGISTER_OPS_TILING_TEMPLATE(GroupedMatmulSwigluQuantV2, GroupedMatmulSwigluQuantV2BaseTiling, 1);
+REGISTER_OPS_TILING_TEMPLATE(CustomGroupedMatmulSwigluQuantV2, GroupedMatmulSwigluQuantV2FusionTiling, 0);
+REGISTER_OPS_TILING_TEMPLATE(CustomGroupedMatmulSwigluQuantV2, GroupedMatmulSwigluQuantV2BaseTiling, 1);
 
 static ge::graphStatus GroupedMatmulSwigluQuantV2TilingFunc(gert::TilingContext *context)
 {
@@ -72,7 +72,7 @@ ASCENDC_EXTERN_C graphStatus TilingPrepareForGMMSwigluQuantV2(gert::TilingParseC
     return GRAPH_SUCCESS;
 }
 
-IMPL_OP_OPTILING(GroupedMatmulSwigluQuantV2)
+IMPL_OP_OPTILING(CustomGroupedMatmulSwigluQuantV2)
     .Tiling(GroupedMatmulSwigluQuantV2TilingFunc)
     .TilingParse<GMMSwigluV2CompileInfo>(TilingPrepareForGMMSwigluQuantV2);
 } // namespace optiling

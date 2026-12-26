@@ -8,6 +8,8 @@ from pathlib import Path
 import pytest
 import torch
 import torch_npu
+from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -34,6 +36,19 @@ def pack_int4(values):
     return ((values[..., ::2] & 15) | ((values[..., 1::2] & 15) << 4)).contiguous()
 
 
+def test_cann17_gmm1_meta():
+    op = torch.ops._C_ascend.grouped_matmul_swiglu_quant_weight_nz_v2_cann
+    env = ShapeEnv()
+    with FakeTensorMode(shape_env=env):
+        weight = [torch.empty(2, 16, 8, dtype=torch.int32)]
+        scale, assist = [torch.empty(2, 64, dtype=torch.int64)], [torch.empty(2, 64)]
+        for m in (0, 3, env.create_unbacked_symint()):
+            x, groups = torch.empty(m, 16, dtype=torch.int8), torch.empty(2, dtype=torch.int64)
+            codes, scales = op(x, weight, scale, assist, None, torch.empty(m), None, groups)
+            assert codes.shape == (m, 32) and codes.dtype == torch.int8
+            assert scales.shape == (m,) and scales.dtype == torch.float32
+
+
 def call_acl(x, weight, weight_scale, x_scale, groups, smooth, limit, key, width):
     # Use the operator's native NZ descriptor for INT8 and packed INT4, including the transposed layout.
     acl = ctypes.CDLL("libnnopbase.so")
@@ -41,11 +56,11 @@ def call_acl(x, weight, weight_scale, x_scale, groups, smooth, limit, key, width
     op = ctypes.CDLL(str(next(p for p in libs if p.is_file() and p.parents[2].name == "custom_transformer")))
     ptr, size, integer = ctypes.c_void_p, ctypes.c_uint64, ctypes.c_int64
     acl.aclCreateTensor.restype = acl.aclCreateTensorList.restype = ptr
-    query = op.aclnnGroupedMatmulSwigluQuantV2GetWorkspaceSize
+    query = op.aclnnCustomGroupedMatmulSwigluQuantV2GetWorkspaceSize
     query.argtypes = (
         [ptr] * 8 + [integer] * 4 + [ptr, ctypes.c_double, ptr, ptr, ctypes.POINTER(size), ctypes.POINTER(ptr)]
     )
-    execute = op.aclnnGroupedMatmulSwigluQuantV2
+    execute = op.aclnnCustomGroupedMatmulSwigluQuantV2
     execute.argtypes = [ptr, size, ptr, ptr]
     acl_int4, acl_int8, acl_float, acl_int64, acl_uint64 = 29, 2, 0, 9, 10
     tokens = x_scale.numel()

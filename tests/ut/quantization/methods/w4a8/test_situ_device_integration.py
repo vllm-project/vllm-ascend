@@ -130,6 +130,8 @@ def _check_w4a8_dispatch(as_list, group_type, case, k, n, *, fusion=True):
     scales = list(scale.unbind()) if as_list else [scale]
     assists = list(assist.unbind()) if as_list else [assist]
     method = AscendW4A8DynamicFusedMoEMethod.__new__(AscendW4A8DynamicFusedMoEMethod)
+    method.tp_size = 1
+    method._gmm1_fusion_enabled = fusion
     method.use_expert_weight_list = as_list
     method._quant_hidden_states = Mock(return_value=(x, x_scale))
     method._get_mlp_weights = Mock(return_value=(weights, scales, weights, scales))
@@ -153,7 +155,6 @@ def _check_w4a8_dispatch(as_list, group_type, case, k, n, *, fusion=True):
     projected = torch.linspace(-5, 5, 4 * n, dtype=torch.bfloat16).reshape(4, n)
     projected[-1].fill_(torch.nan)
     with (
-        patch(f"{METHOD_MODULE}.enable_fusion_gmmswigluquant", return_value=fusion) as fusion_enabled,
         patch(
             "vllm_ascend.ops.fused_moe.moe_mlp.torch_npu.npu_swiglu", return_value=projected[:, : n // 2], create=True
         ) as activation,
@@ -173,7 +174,6 @@ def _check_w4a8_dispatch(as_list, group_type, case, k, n, *, fusion=True):
     gmm2.assert_called_once_with(inputs, *expected)
     dispose.assert_called_once_with(x)
     if case == "silu":
-        fusion_enabled.assert_called_once_with()
         if not fusion:
             swiglu.assert_not_called()
             gmm.assert_called_once()
@@ -185,7 +185,6 @@ def _check_w4a8_dispatch(as_list, group_type, case, k, n, *, fusion=True):
         gmm.assert_not_called()
         act_quant.assert_not_called()
         return
-    fusion_enabled.assert_not_called()
     swiglu.assert_not_called()
     if case in ("a3", "no_assist"):
         fused.assert_called_once()

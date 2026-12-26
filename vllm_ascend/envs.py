@@ -90,6 +90,11 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Process-level override for the 17-argument CANN WeightNzV2 shared library.
+    # Default: None (unset; resolves libopapi_transformer.so from installed CANN).
+    # Valid range: absolute file path starting with "/" to a trusted 17-argument library.
+    # Sensitive: false (non-sensitive).
+    "VLLM_ASCEND_WEIGHT_NZ_V2_LIB": lambda: os.getenv("VLLM_ASCEND_WEIGHT_NZ_V2_LIB"),
 }
 
 # end-env-vars-definition

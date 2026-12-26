@@ -3197,6 +3197,22 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     );
     ops.impl("grouped_matmul_swiglu_quant_v2", torch::kPrivateUse1, &vllm_ascend::grouped_matmul_swiglu_quant_v2);
 
+    ops.def("is_cann17_weight_nz_v2_available() -> bool");
+    ops.impl("is_cann17_weight_nz_v2_available", c10::DispatchKey::CompositeExplicitAutograd,
+             &vllm_ascend::is_cann17_weight_nz_v2_available);
+
+    ops.def(
+        "grouped_matmul_swiglu_quant_weight_nz_v2_cann("
+        "Tensor x, Tensor[] weight, Tensor[] weight_scale, "
+        "Tensor[]? weight_assist_matrix, Tensor? bias, Tensor x_scale, "
+        "Tensor? smooth_scale, Tensor group_list, "
+        "int? dequant_mode=0, int? dequant_dtype=0, int? quant_mode=0, "
+        "int? quant_dtype=0, int group_list_type=1, "
+        "int[]? tuning_config=None) -> (Tensor, Tensor)"
+    );
+    ops.impl("grouped_matmul_swiglu_quant_weight_nz_v2_cann", torch::kPrivateUse1,
+             &vllm_ascend::grouped_matmul_swiglu_quant_weight_nz_v2_cann);
+
     // fused_quant_lightning_indexer_manage (nanovllm fused_li_manage_mtp port, quantized C8 variant)
     ops.def(
         "npu_fused_quant_lightning_indexer_manage(Tensor index_weights, Tensor query_dequant_scale, "

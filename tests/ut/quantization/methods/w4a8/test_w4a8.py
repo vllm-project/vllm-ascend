@@ -493,8 +493,8 @@ class TestAscendW4A8DynamicFusedMoEEpFalseDpTp(TestBase):
         from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
         with patch(
-            "vllm_ascend.quantization.methods.w4a8.w4a8.enable_fusion_gmmswigluquant",
-            return_value=True,
+            "vllm_ascend.quantization.methods.w4a8.w4a8.AscendFusionConfig.from_vllm_config",
+            return_value=Mock(fusion_ops_gmmswigluquant=True, gmm1_backend="auto"),
         ):
             ep_true = self._build_method(enable_expert_parallel=True, tp_size=2, dp_size=2)
             self.assertTrue(ep_true.supports_fused_activation(MoEActivation.SILU))

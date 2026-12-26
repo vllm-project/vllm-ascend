@@ -1,0 +1,16 @@
+/**
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ */
+
+// The generated AscendC compile script uses the renamed custom GE operator's
+// source file and kernel entry name to decouple from CANN's official
+// GroupedMatmulSwigluQuantV2.
+#define grouped_matmul_swiglu_quant_v2 custom_grouped_matmul_swiglu_quant_v2
+#include "grouped_matmul_swiglu_quant_v2.cpp"
+#undef grouped_matmul_swiglu_quant_v2

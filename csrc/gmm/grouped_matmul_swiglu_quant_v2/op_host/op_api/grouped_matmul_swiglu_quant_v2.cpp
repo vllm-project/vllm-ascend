@@ -19,11 +19,11 @@ using namespace op;
 using namespace gmm_dsq;
 
 namespace l0op {
-OP_TYPE_REGISTER(GroupedMatmulSwigluQuantV2);
+OP_TYPE_REGISTER(CustomGroupedMatmulSwigluQuantV2);
 
 constexpr int64_t SWIGLU_SPLIT_SIZE = 64L;
 
-const std::tuple<aclTensor *, aclTensor *> GroupedMatmulSwigluQuantV2(const aclTensor *x, const aclTensorList *weight,
+const std::tuple<aclTensor *, aclTensor *> CustomGroupedMatmulSwigluQuantV2(const aclTensor *x, const aclTensorList *weight,
                          const aclTensorList *weightScale,
                          const aclTensor *xScale, const aclTensorList *weightAssistanceMatrix,
                          const aclTensor *bias, const aclTensor *smoothScale,
@@ -31,7 +31,7 @@ const std::tuple<aclTensor *, aclTensor *> GroupedMatmulSwigluQuantV2(const aclT
                          int64_t quantMode, int64_t quantDtype, bool transposeWeight, int64_t groupListType,
                          const aclIntArray *tuningConfigOptional, double swigluLimit,aclOpExecutor *executor)
 {
-    L0_DFX(GroupedMatmulSwigluQuantV2, x, weight, weightScale, xScale, weightAssistanceMatrix, smoothScale,
+    L0_DFX(CustomGroupedMatmulSwigluQuantV2, x, weight, weightScale, xScale, weightAssistanceMatrix, smoothScale,
            groupList, dequantMode, dequantDtype, quantMode, quantDtype, transposeWeight, tuningConfigOptional, swigluLimit);
     if (x == nullptr) {
         OP_LOGE(ACLNN_ERR_PARAM_INVALID, "x is nullptr.");
@@ -62,7 +62,7 @@ const std::tuple<aclTensor *, aclTensor *> GroupedMatmulSwigluQuantV2(const aclT
         scaleOut = quantMode == 2 ? executor->AllocTensor(scaleOutShapeV2, DataType::DT_FLOAT8_E8M0, ge::FORMAT_ND) :
                                     executor->AllocTensor(scaleOutShapeV2, DataType::DT_FLOAT, ge::FORMAT_ND);
     }
-    auto ret = INFER_SHAPE(GroupedMatmulSwigluQuantV2,
+    auto ret = INFER_SHAPE(CustomGroupedMatmulSwigluQuantV2,
                     OP_INPUT(x, xScale, groupList, weight, weightScale, weightAssistanceMatrix, bias, smoothScale),
                     OP_OUTPUT(out, scaleOut), OP_ATTR(dequantMode, dequantDtype, quantMode, quantDtype, transposeWeight,
                     groupListType, tuningConfigOptional, swigluLimit));
@@ -72,7 +72,7 @@ const std::tuple<aclTensor *, aclTensor *> GroupedMatmulSwigluQuantV2(const aclT
     }
 
     ret = ADD_TO_LAUNCHER_LIST_AICORE(
-        GroupedMatmulSwigluQuantV2,
+        CustomGroupedMatmulSwigluQuantV2,
         OP_INPUT(x, xScale, groupList, weight, weightScale, weightAssistanceMatrix, bias, smoothScale),
         OP_OUTPUT(out, scaleOut), OP_ATTR(dequantMode, dequantDtype, quantMode, quantDtype, transposeWeight,
                         groupListType, tuningConfigOptional, swigluLimit));

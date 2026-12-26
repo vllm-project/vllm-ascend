@@ -23,7 +23,10 @@
 #include <c10/util/Exception.h>
 #include <dlfcn.h>
 #include <functional>
+#include <memory>
+#include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include <torch_npu/csrc/framework/utils/CalcuOpUtil.h>
@@ -66,6 +69,7 @@ typedef int (*_aclDestroyIntArray)(const aclIntArray *array);
 typedef int (*_aclDestroyFloatArray)(const aclFloatArray *array);
 typedef int (*_aclDestroyBoolArray)(const aclBoolArray *array);
 typedef int (*_aclDestroyTensorList)(const aclTensorList *array);
+typedef int (*_aclDestroyAclOpExecutor)(aclOpExecutor *executor);
 
 constexpr int kHashBufSize = 8192;
 constexpr int kHashBufMaxSize = kHashBufSize + 1024;
@@ -768,6 +772,97 @@ typedef void (*ReleaseHugeMem)(void *, bool);
     if (unInitMemFunc) {                                                      \
       unInitMemFunc(nullptr, false);                                          \
     }                                                                         \
+  } while (false)
+
+inline void DestroyAclOpExecutor(aclOpExecutor *executor) noexcept {
+  if (!executor) return;
+  static const auto fn = reinterpret_cast<_aclDestroyAclOpExecutor>(
+      GetOpApiFuncAddr("aclDestroyAclOpExecutor")
+          ? GetOpApiFuncAddr("aclDestroyAclOpExecutor")
+          : dlsym(RTLD_DEFAULT, "aclDestroyAclOpExecutor"));
+  if (fn) fn(executor);
+}
+
+namespace vllm_ascend::op_api_detail {
+template <typename Fn>
+struct ScopeGuard {
+  Fn fn;
+  bool active = true;
+  explicit ScopeGuard(Fn f) noexcept : fn(std::move(f)) {}
+  ScopeGuard(const ScopeGuard &) = delete;
+  ScopeGuard &operator=(const ScopeGuard &) = delete;
+  ~ScopeGuard() noexcept { if (active) fn(); }
+  void dismiss() noexcept { active = false; }
+};
+template <typename Fn>
+auto MakeScopeGuard(Fn &&fn) noexcept { return ScopeGuard<std::decay_t<Fn>>(std::forward<Fn>(fn)); }
+
+template <typename ParamsTuple>
+struct OpApiTask {
+  ParamsTuple params;
+  aclOpExecutor *executor;
+  at::Tensor workspace;
+  ReleaseHugeMem release_mem;
+  bool armed = false, consumed = false, released = false;
+  OpApiTask(ParamsTuple p, aclOpExecutor *e, at::Tensor ws, ReleaseHugeMem rm)
+      : params(std::move(p)), executor(e), workspace(std::move(ws)), release_mem(rm) {}
+  void release_post_exec() noexcept {
+    if (!armed || released) return;
+    released = true;
+    ReleaseConvertTypes(params);
+    if (release_mem) release_mem(nullptr, false);
+    workspace = at::Tensor();
+  }
+  ~OpApiTask() noexcept {
+    if (armed && !consumed && executor) { DestroyAclOpExecutor(executor); executor = nullptr; }
+    release_post_exec();
+  }
+};
+}  // namespace vllm_ascend::op_api_detail
+
+#define EXEC_NPU_CMD_WITH_API(api_name_str, get_ws_func, op_api_func, prepare_fn, ...)       \
+  do {                                                                                       \
+    const char *_api_name = (api_name_str);                                                  \
+    auto _get_ws_func = (get_ws_func); auto _op_api_func = (op_api_func);                    \
+    TORCH_CHECK(_get_ws_func && _op_api_func, _api_name, " API is null.");                   \
+    std::string _op_name_str(_api_name);                                                     \
+    static const auto initMem = reinterpret_cast<InitHugeMemThreadLocal>(GetOpApiFuncAddr("InitHugeMemThreadLocal"));       \
+    static const auto unInitMem = reinterpret_cast<UnInitHugeMemThreadLocal>(GetOpApiFuncAddr("UnInitHugeMemThreadLocal")); \
+    static const auto releaseMem = reinterpret_cast<ReleaseHugeMem>(GetOpApiFuncAddr("ReleaseHugeMem"));                    \
+    auto acl_stream = c10_npu::getCurrentNPUStream().stream(false);                          \
+    uint64_t ws_size = 0, *ws_size_addr = &ws_size;                                          \
+    aclOpExecutor *executor = nullptr, **executor_addr = &executor;                          \
+    if (initMem) initMem(nullptr, false);                                                    \
+    auto _u_g = vllm_ascend::op_api_detail::MakeScopeGuard([]() { if (unInitMem) unInitMem(nullptr, false); });     \
+    auto _r_g = vllm_ascend::op_api_detail::MakeScopeGuard([]() { if (releaseMem) releaseMem(nullptr, false); });   \
+    auto params = ConvertTypes(__VA_ARGS__, ws_size_addr, executor_addr);                    \
+    auto _p_g = vllm_ascend::op_api_detail::MakeScopeGuard([&params]() { ReleaseConvertTypes(params); });           \
+    auto _e_g = vllm_ascend::op_api_detail::MakeScopeGuard([&executor]() { DestroyAclOpExecutor(executor); });      \
+    (prepare_fn)(params);                                                                    \
+    TORCH_CHECK(call(_get_ws_func, params) == 0, "call ", _api_name, " failed, detail:", aclGetRecentErrMsg());     \
+    void *ws_addr = nullptr; at::Tensor ws_tensor;                                           \
+    if (ws_size != 0) {                                                                      \
+      ws_tensor = at::empty({static_cast<int64_t>(ws_size)},                                 \
+                            at::TensorOptions(torch_npu::utils::get_npu_device_type()).dtype(kByte));               \
+      ws_addr = const_cast<void *>(ws_tensor.storage().data());                              \
+    }                                                                                        \
+    auto _task = std::make_shared<vllm_ascend::op_api_detail::OpApiTask<decltype(params)>>(  \
+        params, executor, std::move(ws_tensor), releaseMem);                                 \
+    std::function<int()> acl_call = [_task, ws_addr, ws_size, acl_stream, _op_api_func, _api_name]() -> int {       \
+      if (_task->consumed) return -1;                                                        \
+      _task->consumed = true;                                                                \
+      auto ret = _op_api_func(ws_addr, ws_size, _task->executor, acl_stream);                \
+      if (ret != 0) {                                                                        \
+        const char *err = aclGetRecentErrMsg(); std::string msg = err ? err : "";            \
+        _task->release_post_exec();                                                          \
+        TORCH_CHECK(false, "call ", _api_name, " failed, detail:", msg);                     \
+      }                                                                                      \
+      _task->release_post_exec();                                                            \
+      return ret;                                                                            \
+    };                                                                                       \
+    _task->armed = true; _e_g.dismiss(); _p_g.dismiss(); _r_g.dismiss(); _task.reset();      \
+    at_npu::native::OpCommand::RunOpApiV2(_op_name_str, acl_call);                           \
+    acl_call = nullptr;                                                                      \
   } while (false)
 
 #endif

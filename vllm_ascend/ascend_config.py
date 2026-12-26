@@ -287,6 +287,20 @@ class AscendFusionConfig:
     """
 
     fusion_ops_gmmswigluquant: bool = True
+    gmm1_backend: Literal["auto", "cann17", "custom18"] = "auto"
+
+    def __post_init__(self) -> None:
+        if self.gmm1_backend not in ("auto", "cann17", "custom18"):
+            raise ValueError(f"Invalid gmm1_backend: {self.gmm1_backend!r}")
+
+    @classmethod
+    def from_vllm_config(cls, vllm_config: VllmConfig) -> AscendFusionConfig:
+        # Draft initialization deliberately does not replace the target's singleton.
+        if _INIT_VLLM_CONFIG is vllm_config and _ASCEND_CONFIG is not None:
+            return _ASCEND_CONFIG.ascend_fusion_config
+        additional = getattr(vllm_config, "additional_config", None)
+        fusion = additional.get("ascend_fusion_config", {}) if isinstance(additional, dict) else {}
+        return fusion if isinstance(fusion, cls) else cls(**fusion)
 
 
 @config(config=ConfigDict(frozen=True))

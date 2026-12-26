@@ -15,8 +15,8 @@
 #include "gmm_dsq_base.h"
 #include "grouped_matmul_swiglu_quant_v2_utils.h"
 #include "grouped_matmul_swiglu_quant_v2.h"
-#include "aclnn_grouped_matmul_swiglu_quant_weight_nz_v2.h"
-#include "aclnn_grouped_matmul_swiglu_quant_v2.h"
+#include "aclnn_custom_grouped_matmul_swiglu_quant_weight_nz_v2.h"
+#include "aclnn_custom_grouped_matmul_swiglu_quant_v2.h"
 
 using namespace op;
 using namespace gmm_dsq;
@@ -63,7 +63,7 @@ static aclnnStatus aclnnGroupedMatmulSwigluQuantGetWorkspaceSizeCommon(const cha
 extern "C" {
 #endif
 
-aclnnStatus aclnnGroupedMatmulSwigluQuantV2GetWorkspaceSize(const aclTensor *x,
+aclnnStatus aclnnCustomGroupedMatmulSwigluQuantV2GetWorkspaceSize(const aclTensor *x,
         const aclTensorList *weight, const aclTensorList *weightScale,
         const aclTensorList *weightAssistMatrix, const aclTensor *bias,
         const aclTensor *xScale, const aclTensor *smoothScale,
@@ -74,7 +74,7 @@ aclnnStatus aclnnGroupedMatmulSwigluQuantV2GetWorkspaceSize(const aclTensor *x,
         uint64_t *workspaceSize, aclOpExecutor **executor)
 {
     OP_CHECK_COMM_INPUT(workspaceSize, executor);
-    L2_DFX_PHASE_1(aclnnGroupedMatmulSwigluQuantV2,
+    L2_DFX_PHASE_1(aclnnCustomGroupedMatmulSwigluQuantV2,
                    DFX_IN(x, weight, weightScale, xScale, groupList),
                    DFX_OUT(output, outputScale));
     CHECK_COND((output != nullptr), ACLNN_ERR_PARAM_INVALID,
@@ -95,7 +95,7 @@ aclnnStatus aclnnGroupedMatmulSwigluQuantV2GetWorkspaceSize(const aclTensor *x,
     return aclnnGroupedMatmulSwigluQuantGetWorkspaceSizeCommon(__FUNCTION__, params, workspaceSize, executor);
 }
 
-aclnnStatus aclnnGroupedMatmulSwigluQuantWeightNzV2GetWorkspaceSize(const aclTensor *x,
+aclnnStatus aclnnCustomGroupedMatmulSwigluQuantWeightNzV2GetWorkspaceSize(const aclTensor *x,
         const aclTensorList *weight, const aclTensorList *weightScale,
         const aclTensorList *weightAssistMatrix, const aclTensor *bias,
         const aclTensor *xScale, const aclTensor *smoothScale,
@@ -106,7 +106,7 @@ aclnnStatus aclnnGroupedMatmulSwigluQuantWeightNzV2GetWorkspaceSize(const aclTen
         uint64_t *workspaceSize, aclOpExecutor **executor)
 {
     OP_CHECK_COMM_INPUT(workspaceSize, executor);
-    L2_DFX_PHASE_1(aclnnGroupedMatmulSwigluQuantWeightNzV2,
+    L2_DFX_PHASE_1(aclnnCustomGroupedMatmulSwigluQuantWeightNzV2,
                    DFX_IN(x, weight, weightScale, xScale, groupList),
                    DFX_OUT(output, outputScale));
     // weight在该场景下强制绑定StorageFormat 和 ViewFormat 为NZ
@@ -129,7 +129,7 @@ aclnnStatus aclnnGroupedMatmulSwigluQuantWeightNzV2GetWorkspaceSize(const aclTen
         storageShape = {expertNum, n / 64, k / 16, 16, 8};
         w->SetStorageShape(storageShape);
         CHECK_COND((storgeShape.GetDimNum() == WEIGHT_NZ_DIM_LIMIT), ACLNN_ERR_PARAM_INVALID,
-                   "aclnnGroupedMatmulSwigluQuantWeightNzV2, The dimnum of storageShape for second input (weight)"
+                   "aclnnCustomGroupedMatmulSwigluQuantWeightNzV2, The dimnum of storageShape for second input (weight)"
                  "must be 5. \n But StorageShape got %s , and dimNum is %lu.",
                    op::ToString(storgeShape).GetString(), storgeShape.GetDimNum());
         // weight的StorageFormat无条件视为NZ
@@ -158,7 +158,7 @@ aclnnStatus aclnnGroupedMatmulSwigluQuantWeightNzV2GetWorkspaceSize(const aclTen
             storageShape = {n / 64, k / 16, 16, 8};
             w->SetStorageShape(storageShape);
             CHECK_COND((storgeShape.GetDimNum() == MULTI_WEIGHT_NZ_DIM_LIMIT), ACLNN_ERR_PARAM_INVALID,
-                       "aclnnGroupedMatmulSwigluQuantWeightNzV2, The dimnum of storageShape for second input (weight)"
+                       "aclnnCustomGroupedMatmulSwigluQuantWeightNzV2, The dimnum of storageShape for second input (weight)"
                      "must be 4. \n But StorageShape got %s , and dimNum is %lu.",
                        op::ToString(storgeShape).GetString(), storgeShape.GetDimNum());
             // weight的StorageFormat无条件视为NZ
@@ -185,21 +185,21 @@ aclnnStatus aclnnGroupedMatmulSwigluQuantWeightNzV2GetWorkspaceSize(const aclTen
     return aclnnGroupedMatmulSwigluQuantGetWorkspaceSizeCommon(__FUNCTION__, params, workspaceSize, executor);
 }
 
-aclnnStatus aclnnGroupedMatmulSwigluQuantV2(void *workspace, uint64_t workspaceSize, aclOpExecutor *executor,
-                                            aclrtStream stream)
+aclnnStatus aclnnCustomGroupedMatmulSwigluQuantV2(void *workspace, uint64_t workspaceSize, aclOpExecutor *executor,
+                                                  aclrtStream stream)
 {
-    L2_DFX_PHASE_2(aclnnGroupedMatmulSwigluQuantV2);
+    L2_DFX_PHASE_2(aclnnCustomGroupedMatmulSwigluQuantV2);
     CHECK_COND(CommonOpExecutorRun(workspace, workspaceSize, executor, stream) == ACLNN_SUCCESS, ACLNN_ERR_INNER,
-               "This is an error in GroupedMatmulSwigluQuantV2 launch aicore");
+               "This is an error in CustomGroupedMatmulSwigluQuantV2 launch aicore");
     return ACLNN_SUCCESS;
 }
 
-aclnnStatus aclnnGroupedMatmulSwigluQuantWeightNzV2(void *workspace, uint64_t workspaceSize, aclOpExecutor *executor,
-                                                    aclrtStream stream)
+aclnnStatus aclnnCustomGroupedMatmulSwigluQuantWeightNzV2(void *workspace, uint64_t workspaceSize, aclOpExecutor *executor,
+                                                          aclrtStream stream)
 {
-    L2_DFX_PHASE_2(aclnnGroupedMatmulSwigluQuantWeightNzV2);
+    L2_DFX_PHASE_2(aclnnCustomGroupedMatmulSwigluQuantWeightNzV2);
     CHECK_COND(CommonOpExecutorRun(workspace, workspaceSize, executor, stream) == ACLNN_SUCCESS, ACLNN_ERR_INNER,
-               "This is an error in GroupedMatmulSwigluQuantWeightNzV2 launch aicore");
+               "This is an error in CustomGroupedMatmulSwigluQuantWeightNzV2 launch aicore");
     return ACLNN_SUCCESS;
 }
 

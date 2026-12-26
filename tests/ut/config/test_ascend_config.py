@@ -996,6 +996,17 @@ class TestAscendConfig(TestBase):
         self.assertFalse(ascend_config.quantized_all_reduce_config.enable)
         self.assertTrue(any("FlashComm1/SP" in str(call) for call in mock_warning.call_args_list))
 
+    def test_gmm1_backend(self):
+        self.assertEqual(AscendFusionConfig().gmm1_backend, "auto")
+        for value in ("auto", "custom18", "cann17", None, "", " ", "CANN17", "bad"):
+            with self.subTest(value=value):
+                cfg = SimpleNamespace(additional_config={"ascend_fusion_config": {"gmm1_backend": value}})
+                if value in ("auto", "custom18", "cann17"):
+                    self.assertEqual(AscendFusionConfig.from_vllm_config(cfg).gmm1_backend, value)
+                else:
+                    with self.assertRaisesRegex(ValueError, "gmm1_backend"):
+                        AscendFusionConfig.from_vllm_config(cfg)
+
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_init_ascend_config_without_additional_config(self, mock_fix_incompatible_config):
