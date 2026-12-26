@@ -1,0 +1,6 @@
+pr: 28780
+entries:
+  - category: performance
+    text: xlite now slices the RoPE frequency cache to the served max model length; serving
+      a shorter context against a long-position rope table (e.g. 32k context on GLM-5.3's
+      1M-position table) frees the excess cache (~250 MB per rank on TP16 GLM-5.3-w8a8c8).
