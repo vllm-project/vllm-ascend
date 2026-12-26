@@ -16,6 +16,7 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm.logger import logger
 from vllm.model_executor.utils import refill_derived
 from vllm.models.qwen4_exp.amd.hyperconnection import GatedResidual
+from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.compilation.updatable_graph import _ACTIVE_GRAPH
 from vllm_ascend.device.device_config import get_ascend_device_type
@@ -101,6 +102,152 @@ def _textgr_decomposed_mix(
         logits = down_output[:, lowrank : lowrank + hc_count]
         injection = (2.0 * torch.sigmoid(logits.float() / hc_count)).to(normalized.dtype)
     return mixed, injection
+
+
+def _run_stock_textgr_mix(
+    hidden_states: torch.Tensor,
+    gamma: torch.Tensor,
+    nd_down: torch.Tensor,
+    nd_up: torch.Tensor,
+    eps: float,
+    lowrank: int,
+    hc_count: int,
+    use_combine: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    w_down = nd_down[:lowrank] if use_combine else nd_down
+    w_gate = nd_down[lowrank : lowrank + hc_count] if use_combine else None
+    outputs = torch.ops.cann_ops_transformer.text_gated_residual(
+        hidden_states.unsqueeze(0),
+        w_down,
+        nd_up,
+        w_gate=w_gate,
+        channels=hc_count,
+        gamma=gamma,
+        eps=eps,
+        need_backward=False,
+    )
+    mixed = outputs[0].squeeze(0)
+    injection = outputs[1].squeeze(0) if use_combine else hidden_states.new_empty((0, hc_count))
+    return mixed, injection
+
+
+def _qwen4_exp_textgr_nz_mix_dispatch(
+    hidden_states: torch.Tensor,
+    gamma: torch.Tensor,
+    nz_down: torch.Tensor,
+    nz_up: torch.Tensor,
+    nd_down: torch.Tensor,
+    nd_up: torch.Tensor,
+    eps: float,
+    lowrank: int,
+    hc_count: int,
+    use_combine: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if (
+        0 < hidden_states.shape[0] <= _HC_DECOMPOSED_MAX_ROWS
+        and hidden_states.stride(-1) == 1
+        and _in_aclgraph_capture_or_warmup()
+    ):
+        norm = _grouped_gemma_rmsnorm(hidden_states, gamma, eps, hc_count)
+        mixed, inj = _textgr_decomposed_mix(
+            norm, nz_down, nz_up, lowrank, hc_count, use_combine, fuse_down_activation=True
+        )
+        return mixed, (inj if inj is not None else hidden_states.new_empty((0, hc_count)))
+    return _run_stock_textgr_mix(hidden_states, gamma, nd_down, nd_up, eps, lowrank, hc_count, use_combine)
+
+
+def _qwen4_exp_textgr_nz_mix_dispatch_fake(
+    hidden_states: torch.Tensor,
+    gamma: torch.Tensor,
+    nz_down: torch.Tensor,
+    nz_up: torch.Tensor,
+    nd_down: torch.Tensor,
+    nd_up: torch.Tensor,
+    eps: float,
+    lowrank: int,
+    hc_count: int,
+    use_combine: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    rows = hidden_states.shape[0]
+    return (
+        hidden_states.new_empty((rows, hidden_states.shape[1] // hc_count)),
+        hidden_states.new_empty((rows if use_combine else 0, hc_count)),
+    )
+
+
+def _qwen4_exp_textgr_nz_combine_mix_dispatch(
+    hidden_states: torch.Tensor,
+    prev_block_output: torch.Tensor,
+    prev_injection: torch.Tensor | None,
+    gamma: torch.Tensor,
+    nz_down: torch.Tensor,
+    nz_up: torch.Tensor,
+    nd_down: torch.Tensor,
+    nd_up: torch.Tensor,
+    eps: float,
+    lowrank: int,
+    hc_count: int,
+    use_combine: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    rows = hidden_states.shape[0]
+    if 0 < rows <= _HC_DECOMPOSED_MAX_ROWS and hidden_states.stride(-1) == 1 and _in_aclgraph_capture_or_warmup():
+        if prev_block_output.shape[0] == rows:
+            if rows >= _HC_SEGMENTED_NORM_MIN_ROWS:
+                combined, norm = _hc_combine_final_norm_segmented(
+                    hidden_states, prev_block_output, prev_injection, gamma, eps, hc_count
+                )
+            else:
+                combined, norm = _hc_combine_final_norm(
+                    hidden_states, prev_block_output, prev_injection, gamma, eps, hc_count
+                )
+        else:
+            combined = combine_final(hidden_states, prev_block_output, prev_injection, hc_count)
+            norm = _grouped_gemma_rmsnorm(combined, gamma, eps, hc_count)
+        mixed, inj = _textgr_decomposed_mix(
+            norm, nz_down, nz_up, lowrank, hc_count, use_combine, fuse_down_activation=True
+        )
+        return combined, mixed, (inj if inj is not None else hidden_states.new_empty((0, hc_count)))
+    combined = combine_final(hidden_states, prev_block_output, prev_injection, hc_count)
+    mixed, inj = _run_stock_textgr_mix(combined, gamma, nd_down, nd_up, eps, lowrank, hc_count, use_combine)
+    return combined, mixed, inj
+
+
+def _qwen4_exp_textgr_nz_combine_mix_dispatch_fake(
+    hidden_states: torch.Tensor,
+    prev_block_output: torch.Tensor,
+    prev_injection: torch.Tensor | None,
+    gamma: torch.Tensor,
+    nz_down: torch.Tensor,
+    nz_up: torch.Tensor,
+    nd_down: torch.Tensor,
+    nd_up: torch.Tensor,
+    eps: float,
+    lowrank: int,
+    hc_count: int,
+    use_combine: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    rows = hidden_states.shape[0]
+    return (
+        torch.empty_like(hidden_states),
+        hidden_states.new_empty((rows, hidden_states.shape[1] // hc_count)),
+        hidden_states.new_empty((rows if use_combine else 0, hc_count)),
+    )
+
+
+direct_register_custom_op(
+    op_name="qwen4_exp_textgr_nz_mix_dispatch",
+    op_func=_qwen4_exp_textgr_nz_mix_dispatch,
+    fake_impl=_qwen4_exp_textgr_nz_mix_dispatch_fake,
+    mutates_args=[],
+    dispatch_key="PrivateUse1",
+)
+direct_register_custom_op(
+    op_name="qwen4_exp_textgr_nz_combine_mix_dispatch",
+    op_func=_qwen4_exp_textgr_nz_combine_mix_dispatch,
+    fake_impl=_qwen4_exp_textgr_nz_combine_mix_dispatch_fake,
+    mutates_args=[],
+    dispatch_key="PrivateUse1",
+)
 
 
 class AscendTextGatedResidual(GatedResidual):
@@ -207,6 +354,18 @@ class AscendTextGatedResidual(GatedResidual):
         refill_derived(self, "_textgr_nz_up", nz_up)
         return True
 
+    def _can_use_textgr_nz_compiled(self, hidden_states: torch.Tensor) -> bool:
+        """Check shape-agnostic NZ preconditions so Dynamo does not fold M <= 256 at trace time."""
+        return (
+            self._textgr_gamma is not None
+            and self._textgr_nz_down is not None
+            and self._textgr_nz_up is not None
+            and hidden_states.device == self._textgr_gamma.device
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.ndim == 2
+            and hidden_states.shape[1] == self.hyper_hidden_size
+        )
+
     def _can_mix_textgr_nz(self, hidden_states: torch.Tensor) -> bool:
         return (
             self._textgr_gamma is not None
@@ -277,6 +436,20 @@ class AscendTextGatedResidual(GatedResidual):
             raise ValueError("TextGatedResidual model input must be [tokens, C*H]")
         if self._textgr_gamma is None:
             raise RuntimeError("Prepare HC weights after checkpoint loading, before requests")
+        if torch.compiler.is_compiling() and self._can_use_textgr_nz_compiled(hidden_states):
+            mixed, injection = torch.ops.vllm.qwen4_exp_textgr_nz_mix_dispatch(
+                hidden_states,
+                self._textgr_gamma,
+                self._textgr_nz_down,
+                self._textgr_nz_up,
+                self._merged_textgr_down(),
+                self.input_mix_weight_up.weight.detach(),
+                float(self.config.rms_norm_eps),
+                int(self.config.hc_lowrank),
+                int(self.hc_count),
+                bool(self.use_combine),
+            )
+            return hidden_states, mixed, (injection if self.use_combine else None)
         if self._can_mix_textgr_nz(hidden_states):
             return self.mix_textgr_decomposed(hidden_states, use_nz=True, fuse_down_activation=True)
         down = self.input_mix_weight_down_block_inject if self.use_combine else self.input_mix_weight_down
@@ -304,6 +477,22 @@ class AscendTextGatedResidual(GatedResidual):
     def combine_and_mix(self, hidden_states, prev_block_output, prev_injection):
         if not getattr(self, "_textgr_enabled", True):
             return super().combine_and_mix(hidden_states, prev_block_output, prev_injection)
+        if torch.compiler.is_compiling() and self._can_use_textgr_nz_compiled(hidden_states):
+            combined, mixed, injection = torch.ops.vllm.qwen4_exp_textgr_nz_combine_mix_dispatch(
+                hidden_states,
+                prev_block_output,
+                prev_injection,
+                self._textgr_gamma,
+                self._textgr_nz_down,
+                self._textgr_nz_up,
+                self._merged_textgr_down(),
+                self.input_mix_weight_up.weight.detach(),
+                float(self.config.rms_norm_eps),
+                int(self.config.hc_lowrank),
+                int(self.hc_count),
+                bool(self.use_combine),
+            )
+            return combined, mixed, (injection if self.use_combine else None)
         # Fused norm consumes a full row of block output for every residual row.
         # Graph padding can leave fewer live block rows; combine_final handles
         # that case with masked loads, followed by the existing mix path.

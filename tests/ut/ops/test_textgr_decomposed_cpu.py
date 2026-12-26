@@ -227,3 +227,93 @@ def test_prepare_model_textgr_requires_complete_successful_nz_pair(missing):
         assert down is not None and up is not None
         size = down.untyped_storage().nbytes() + up.untyped_storage().nbytes()
         assert logger.info.call_args.args[1:] == (1, size)
+
+
+@pytest.mark.parametrize(
+    ("rows", "capturing", "partial_block", "expected_path"),
+    [
+        (1, True, False, "nz_fused"),
+        (64, True, False, "nz_fused"),
+        (80, True, False, "nz_seg"),
+        (16, True, True, "nz_partial"),
+        (257, True, False, "stock"),
+        (16, False, False, "stock"),
+    ],
+)
+def test_compiled_textgr_nz_dispatch_routes_dynamically(rows, capturing, partial_block, expected_path):
+    """Ensure torch.compile at M=8192 does not fold away NZ dispatch for M<=256 ACLGraphs."""
+    path = Path(__file__).resolve().parents[3] / "vllm_ascend/models/qwen4_exp/hc_fused.py"
+    parsed = ast.parse(path.read_text(encoding="utf-8")).body
+    want = {
+        "_HC_DECOMPOSED_MAX_ROWS",
+        "_HC_SEGMENTED_NORM_MIN_ROWS",
+    }
+    assigns = [
+        n for n in parsed if isinstance(n, ast.Assign) and any(getattr(t, "id", None) in want for t in n.targets)
+    ]
+    fns = [
+        n
+        for n in parsed
+        if isinstance(n, ast.FunctionDef)
+        and n.name in {"_qwen4_exp_textgr_nz_combine_mix_dispatch", "_qwen4_exp_textgr_nz_mix_dispatch"}
+    ]
+    cls_node = next(n for n in parsed if isinstance(n, ast.ClassDef) and n.name == "AscendTextGatedResidual")
+    calls: list[str] = []
+
+    def fake_norm_fused(h, b, i, g, e, c):
+        calls.append("nz_fused")
+        return h, h
+
+    def fake_norm_seg(h, b, i, g, e, c):
+        calls.append("nz_seg")
+        return h, h
+
+    def fake_combine_final(h, b, i, c):
+        calls.append("combine_final")
+        return h
+
+    def fake_rmsnorm(h, g, e, c):
+        calls.append("nz_partial")
+        return h
+
+    def fake_decomposed_mix(norm, down, up, lowrank, hc_count, use_combine, *, fuse_down_activation=False):
+        inj = torch.zeros((norm.shape[0], hc_count), dtype=norm.dtype) if use_combine else None
+        return norm[:, : norm.shape[1] // hc_count], inj
+
+    def fake_stock_mix(x, g, d, u, e, layer_idx, c, uc):
+        calls.append("stock")
+        return x[:, : x.shape[1] // c], torch.zeros((x.shape[0] if uc else 0, c), dtype=x.dtype)
+
+    scope = {
+        "GatedResidual": object,
+        "torch": torch,
+        "_in_aclgraph_capture_or_warmup": lambda: capturing,
+        "_hc_combine_final_norm": fake_norm_fused,
+        "_hc_combine_final_norm_segmented": fake_norm_seg,
+        "combine_final": fake_combine_final,
+        "_grouped_gemma_rmsnorm": fake_rmsnorm,
+        "_textgr_decomposed_mix": fake_decomposed_mix,
+        "_run_stock_textgr_mix": fake_stock_mix,
+    }
+    exec(compile(ast.Module(body=assigns + fns + [cls_node], type_ignores=[]), str(path), "exec"), scope)
+
+    # 1. Shape-agnostic compile precondition must STILL accept M=8192 trace tensors.
+    gamma = torch.ones((128,), dtype=torch.float32)
+    mod = SimpleNamespace(
+        _textgr_gamma=gamma,
+        _textgr_nz_down=torch.ones((16, 128), dtype=torch.bfloat16),
+        _textgr_nz_up=torch.ones((128, 16), dtype=torch.bfloat16),
+        hyper_hidden_size=128,
+    )
+    compiled_ok = scope["AscendTextGatedResidual"]._can_use_textgr_nz_compiled(
+        mod, torch.ones((8192, 128), dtype=torch.bfloat16)
+    )
+    assert compiled_ok is True
+
+    # 2. Runtime custom_op dispatch selects NZ vs stock cleanly on concrete M and scope.
+    h = torch.ones((rows, 128), dtype=torch.bfloat16)
+    blk = torch.ones((rows - 1 if partial_block else rows, 32), dtype=torch.bfloat16)
+    inj = torch.ones((rows, 4), dtype=torch.bfloat16)
+    nz_d, nz_u = torch.ones((20, 128), dtype=torch.bfloat16), torch.ones((128, 16), dtype=torch.bfloat16)
+    scope["_qwen4_exp_textgr_nz_combine_mix_dispatch"](h, blk, inj, gamma, nz_d, nz_u, nz_d, nz_u, 1e-6, 16, 4, True)
+    assert expected_path in calls
