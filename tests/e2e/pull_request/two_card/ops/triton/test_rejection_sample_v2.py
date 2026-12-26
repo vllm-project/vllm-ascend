@@ -711,8 +711,22 @@ def _a5_residual_logits(seed, pos):
     )
     mass, threshold = out.cpu().numpy()
     matches = np.flatnonzero((mass == tiny) & (threshold == mass))
+    # Temporary A5 CI diagnostics for choosing a fixed pair of FP32 logits.
+    print(
+        f"A5_RESIDUAL_PROBE matches={matches.size} normal_min_hits={np.count_nonzero(mass == tiny)} "
+        f"zero_mass={np.count_nonzero(mass == 0)} zero_threshold={np.count_nonzero(threshold == 0)}",
+        flush=True,
+    )
+    for j in np.unique(np.r_[matches[:3], 383, 636, 758, 880, 889, 1011]):
+        print(
+            f"A5_RESIDUAL_PAIR gap={j + 1} target={float(target[j])!r} draft={float(draft[j])!r} "
+            f"mass={float(mass[j])!r} threshold={float(threshold[j])!r} "
+            f"eligible={bool(mass[j] == tiny and threshold[j] == mass[j])}",
+            flush=True,
+        )
     assert matches.size, "Expected a positive normal residual with an empty set of candidate blocks"
     i = matches[0]
+    print(f"A5_RESIDUAL_SELECTED gap={i + 1} target={float(target[i])!r} draft={float(draft[i])!r}", flush=True)
     return float(target[i]), float(draft[i])
 
 
