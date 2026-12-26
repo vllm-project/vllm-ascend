@@ -116,9 +116,7 @@ def test_attention_meta_outputs(return_lse):
 def test_attention_dispatches_to_cann_quant_mode4(monkeypatch, return_lse):
     calls = Mock()
     output = torch.empty((7, 64, 512), dtype=torch.bfloat16, device="meta")
-    lse = torch.empty(
-        (1, 7, 64) if return_lse else (0,), dtype=torch.float32, device="meta"
-    )
+    lse = torch.empty((1, 7, 64) if return_lse else (0,), dtype=torch.float32, device="meta")
     calls.return_value = (output, lse)
     monkeypatch.setattr(ops, "_get_cann_mqsmla_op", lambda: calls)
 
