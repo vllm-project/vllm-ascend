@@ -1,0 +1,7 @@
+pr: 28330
+entries:
+  - category: feature
+    text: >-
+      Kimi K3.1 Pro Prefill workers can now reuse indexer buffers across sparse
+      attention layers with Memcache. Set `use_layerwise` to `true` and specify
+      `layerwise_num_shared_buffers` in the AscendStoreConnector configuration.
