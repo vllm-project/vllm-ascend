@@ -461,11 +461,25 @@ class MooncakeBaseConnectorScheduler:
                 or extra.get("use_layerwise", False)
                 or self.num_speculative_tokens != 7
                 or vllm_config.speculative_config.method != expected
-                or self.tp_size != 1
+                or self.tp_size not in (1, 2)
                 or self.pcp_size != 1
                 or self.dcp_size != 1
             ):
-                raise ValueError(f"DSpine2 suffix replay requires Mooncake pull, three rows and {expected} with K=7")
+                raise ValueError(
+                    f"DSpine2 suffix replay requires Mooncake pull, three rows and {expected} with K=7, "
+                    "TP1 or TP2 and PCP=DCP=1"
+                )
+            if self.tp_size == 2:
+                if self.pp_size != 1 or vllm_config.parallel_config.data_parallel_size != 1:
+                    raise ValueError("DSpine2 TP2 replay requires PP1 and DP1")
+                for role in ("prefill", "decode"):
+                    topology = extra.get(role, {})
+                    if (
+                        topology.get("tp_size") != 2
+                        or topology.get("pp_size", 1) != 1
+                        or topology.get("dp_size", 1) != 1
+                    ):
+                        raise ValueError(f"DSpine2 TP2 replay requires {role} TP2/PP1/DP1")
             self.replay_tokens = 3
         self._logged_mamba_allocation = False
 
@@ -611,6 +625,13 @@ class MooncakeBaseConnectorScheduler:
             # A mismatched producer may have saved h(N-1) instead of h(N-3).
             # Decline the transfer so pull acknowledges it and D prefills locally.
             if self.replay_tokens > 1 and params.get("remote_num_prompt_tokens") != actual:
+                logger.debug(
+                    "DSpine2 local prefill request=%s prompt=%d expected=%d remote=%s",
+                    request.request_id,
+                    len(token_ids),
+                    actual,
+                    params.get("remote_num_prompt_tokens"),
+                )
                 return 0, False
             params["num_computed_tokens"] = num_computed_tokens
             count = max(actual - num_computed_tokens, 0)

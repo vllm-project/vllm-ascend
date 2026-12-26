@@ -380,12 +380,17 @@ def test_dspine2_replays_three_rows_before_prefix_lookup(length):
 
 
 @pytest.mark.parametrize("producer", [True, False])
-def test_dspine2_mooncake_pp2_to_dp2(monkeypatch, producer):
+@pytest.mark.parametrize("tp", [1, 2])
+def test_dspine2_mooncake_replay_topology(monkeypatch, producer, tp):
     cfg = make_scheduler_config(is_consumer=not producer, is_producer=producer)
-    cfg.parallel_config.tensor_parallel_size = cfg.parallel_config.decode_context_parallel_size = 1
-    cfg.parallel_config.pipeline_parallel_size = 2 if producer else 1
-    cfg.parallel_config.data_parallel_size = 1 if producer else 2
-    cfg.kv_transfer_config.kv_connector_extra_config = {"dspine2_replay_tokens": 3}
+    cfg.parallel_config.tensor_parallel_size = tp
+    cfg.parallel_config.decode_context_parallel_size = 1
+    cfg.parallel_config.pipeline_parallel_size = 2 if producer and tp == 1 else 1
+    cfg.parallel_config.data_parallel_size = 2 if not producer and tp == 1 else 1
+    extra = {"dspine2_replay_tokens": 3}
+    if tp == 2:
+        extra.update(prefill={"tp_size": 2}, decode={"tp_size": 2})
+    cfg.kv_transfer_config.kv_connector_extra_config = extra
     cfg.speculative_config = SimpleNamespace(num_speculative_tokens=7, method="ngram" if producer else "dflash")
     group = KVCacheGroupSpec(layer_names=["layer.34"], kv_cache_spec=make_mamba_spec())
     cache = SimpleNamespace(kv_cache_groups=[group])
@@ -396,6 +401,16 @@ def test_dspine2_mooncake_pp2_to_dp2(monkeypatch, producer):
     monkeypatch.setattr(base_scheduler, "get_ip", lambda: "127.0.0.1")
     scheduler = MooncakeBaseConnectorScheduler(cfg, "test", cache)
     assert scheduler.replay_tokens == 3
+    if tp == 2:
+        peer = "decode" if producer else "prefill"
+        extra[peer]["tp_size"] = 1
+        with pytest.raises(ValueError, match=peer):
+            MooncakeBaseConnectorScheduler(cfg, "test", cache)
+        extra[peer]["tp_size"] = 2
+        cfg.parallel_config.data_parallel_size = 2
+        with pytest.raises(ValueError, match="DP1"):
+            MooncakeBaseConnectorScheduler(cfg, "test", cache)
+        cfg.parallel_config.data_parallel_size = 1
     cfg.speculative_config.num_speculative_tokens = 3
     with pytest.raises(ValueError, match="K=7"):
         MooncakeBaseConnectorScheduler(cfg, "test", cache)
