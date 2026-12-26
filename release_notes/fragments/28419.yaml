@@ -1,0 +1,7 @@
+pr: 28419
+entries:
+  - category: performance
+    text: >-
+      On Ascend A3, INT8 grouped-query attention now quantizes queries, keys and
+      values and writes the paged KV cache in one operation. This avoids copying
+      intermediate quantized keys and values to device memory during prefill and decode.
