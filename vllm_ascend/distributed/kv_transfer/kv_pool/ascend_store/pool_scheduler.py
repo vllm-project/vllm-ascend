@@ -258,7 +258,7 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
         self,
         request: "Request",
         num_computed_tokens: int,
-    ) -> tuple[int, bool]:
+    ) -> tuple[int | None, bool]:
         """
         Check for external KV cache hit.
 
@@ -835,6 +835,9 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
     def has_pending_push_work(self) -> bool:
         return False
 
+    def has_pending_block_frees(self) -> bool:
+        return False
+
     def update_connector_output(self, connector_output: KVConnectorOutput):
         """Update requests whose external loads have finished."""
         if connector_output.finished_recving:
@@ -928,6 +931,9 @@ class KVPoolScheduler(BaseKVPoolScheduler):
 
     def has_pending_push_work(self) -> bool:
         return self._in_flight_save_blocks.has_pending_work()
+
+    def has_pending_block_frees(self) -> bool:
+        return self._block_pool is not None and self._in_flight_save_blocks.has_pending_block_frees(self._block_pool)
 
     def reset_store(self) -> bool:
         tracker = self._in_flight_save_blocks
