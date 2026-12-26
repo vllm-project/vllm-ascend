@@ -4,13 +4,13 @@
 import pytest
 import torch
 
-from vllm_ascend.device.device_config import is_950
+from vllm_ascend.device.device_config import get_ascend_device_type, is_950
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.fold_indexer_cache import fold_indexer_cache_rows
 from vllm_ascend.ops.triton.quantize_mxfp4_indexer import write_mxfp4_indexer_cache
 
-pytestmark = pytest.mark.skipif(not is_950(), reason="requires Ascend 950")
 
-
+@pytest.mark.skipif(not is_950(), reason="requires Ascend 950")
 @pytest.mark.parametrize("with_query", [False, True])
 def test_folded_writer_matches_two_pass_graph_replay(with_query):
     """Check cache writes and dense-query formatting across graph replays."""
@@ -70,3 +70,29 @@ def test_folded_writer_matches_two_pass_graph_replay(with_query):
             assert packed_sf.stride() == (1, tokens * heads)
             torch.testing.assert_close(packed_sf.cpu(), expected_sf, atol=0, rtol=0)
             torch.testing.assert_close(bf16_weights.cpu(), weights_host.to(torch.bfloat16), atol=0, rtol=0)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@torch.inference_mode()
+def test_write_mxfp4_indexer_cache_preserves_skipped_bytes_at_stride_two():
+    # RFC #27461 §2: encode 128 values into 64 data bytes and 4 scale bytes at stride 2.
+    sentinel = 0xA5
+    device = "npu"
+    x = torch.arange(1, 129, dtype=torch.bfloat16, device=device).view(1, 128) / 16.0
+    slots = torch.tensor([[0, 0]], dtype=torch.int32, device=device)
+
+    data_backing = torch.full((1, 8, 1, 128), sentinel, dtype=torch.uint8, device=device)
+    scale_backing = torch.full((1, 8, 1, 8), sentinel, dtype=torch.uint8, device=device)
+    data_packed = torch.zeros((1, 8, 1, 64), dtype=torch.uint8, device=device)
+    scale_packed = torch.zeros((1, 8, 1, 4), dtype=torch.uint8, device=device)
+
+    write_mxfp4_indexer_cache(x, slots, data_backing[..., ::2], scale_backing[..., ::2])
+    write_mxfp4_indexer_cache(x, slots, data_packed, scale_packed)
+
+    assert (data_backing[0, 0, 0, 1::2].cpu() == sentinel).all()
+    assert (scale_backing[0, 0, 0, 1::2].cpu() == sentinel).all()
+    assert torch.equal(data_backing[0, 0, 0, ::2].cpu(), data_packed[0, 0, 0].cpu())
+    assert torch.equal(scale_backing[0, 0, 0, ::2].cpu(), scale_packed[0, 0, 0].cpu())

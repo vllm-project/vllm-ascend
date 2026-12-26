@@ -1,0 +1,9 @@
+pr: 28226
+entries:
+  - category: bugfix
+    hardware: [A2, A3, A5]
+    text: >-
+      Fixed unintended overwrites of adjacent padding or interleaved elements
+      when writing Qwen3.8-Flash-Next INT8 C8 KV cache entries, DeepSeek V4.1
+      MXFP4 indexer cache planes, or BF16 PLE embeddings into strided or
+      row-padded output views.

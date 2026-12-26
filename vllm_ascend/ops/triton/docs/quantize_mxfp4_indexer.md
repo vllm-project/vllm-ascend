@@ -18,9 +18,10 @@ query scales and head weights in the same launch. [Packed cache caller](../../..
 
 ## Constraints
 
-The cache planes have unit byte stride along the last dimension. The kernel
-uses each plane's page and row or group strides. A folded destination
-requires `B` divisible by eight.
+The kernel honors the page, row, and last-dimension byte strides of
+`data_cache` and `scale_cache` (specializing unit last-dimension strides for
+contiguous vector stores). A folded destination requires `B` divisible by
+eight and unit last-dimension byte stride.
 
 When `dense_query` meets the layout requirements, the writer returns packed
 INT16 scales with shape `[T*32, 2]` and stride `(1, T*32)`, plus BF16
