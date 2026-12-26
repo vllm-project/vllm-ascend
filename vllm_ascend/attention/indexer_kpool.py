@@ -1045,15 +1045,14 @@ class AscendIndexerKPoolTailBackend(KVCacheViewMixin, AttentionBackend):
     @classmethod
     def get_kv_cache_view(cls, spec, page, *, layout=None, config=None, size=None, transfer=False, name=None):
         """Slice the per-request FP32 [k | gate] tail ring over shared small pages."""
-        del transfer
-        layout, num_blocks, _, planes = cls._resolve_page_grid(
+        resolved_layout, _, _, _ = cls._resolve_page_grid(
             spec, page, layout=layout, config=config, size=size, name=name, cls=cls
         )
-        if layout not in (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC):
-            raise ValueError(f"Indexer KPool tail cache does not support KV cache layout {layout.name}.")
-        shapes = ((num_blocks, spec.ring_capacity, 2 * spec.head_size),)
-        dtypes = (spec.dtype,)
-        return cls._slice_view_from_page(spec, page, shapes, dtypes, blocks=num_blocks, planes=planes, config=config)
+        if resolved_layout not in (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC):
+            raise ValueError(f"Indexer KPool tail cache does not support KV cache layout {resolved_layout.name}.")
+        return super().get_kv_cache_view(
+            spec, page, layout=resolved_layout, config=config, size=size, transfer=transfer, name=name
+        )
 
     @staticmethod
     def get_kv_cache_shape(

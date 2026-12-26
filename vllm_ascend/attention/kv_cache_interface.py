@@ -1123,7 +1123,7 @@ class AscendSlidingWindowMLASpec(SlidingWindowMLASpec):
 
 
 @dataclass(frozen=True, kw_only=True)
-class AscendIndexerKPoolTailSpec(SlidingWindowSpec):
+class AscendIndexerKPoolTailSpec(SlidingWindowSpec, AscendCacheComponents):
     """One fixed FP32 ``[ring_capacity, 2 * head_size]`` page per request.
 
     ``block_size`` is the logical pool size (``compress_ratio``), while
@@ -1149,6 +1149,22 @@ class AscendIndexerKPoolTailSpec(SlidingWindowSpec):
     def get_num_kernel_states(self, kernel_block_size: int) -> int:
         # One logical pool block owns the whole ring, including lookahead.
         return self.ring_capacity
+
+    def split(
+        self,
+        raw: torch.Tensor | tuple[torch.Tensor, ...],
+        kernel_block_size: int | None = None,
+        page_stride: int | None = None,
+        *,
+        contiguous: bool | None = None,
+        min_blocks: int = 1,
+    ) -> tuple[torch.Tensor, ...]:
+        """Slice the per-request FP32 [k | gate] tail ring over shared small pages."""
+        del kernel_block_size
+        num_blocks, pitch = self._resolve_raw_blocks(raw, page_stride, min_blocks)
+        shapes = ((num_blocks, self.ring_capacity, 2 * self.head_size),)
+        dtypes = (self.dtype,)
+        return self._slice_component_views(raw, shapes, dtypes, num_blocks, pitch, contiguous=contiguous)
 
     @property
     def unpadded_page_size_bytes(self) -> int:
