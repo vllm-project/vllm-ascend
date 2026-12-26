@@ -154,7 +154,9 @@ def test_chunk_gated_delta_rule_fwd_threads_prebuilt_chunk_offsets(
     non_pcp_calls: list[tuple[str, object]] = []
     pcp_calls: list[tuple[str, object]] = []
 
-    def run_case(world_size: int, calls: list[tuple[str, object]], *, head_sharded: bool = False, missing=None):
+    def run_case(
+        world_size: int, calls: list[tuple[str, object]], *, head_sharded: bool = False, missing=None, empty=False
+    ):
         group = type(
             "Group",
             (),
@@ -165,18 +167,31 @@ def test_chunk_gated_delta_rule_fwd_threads_prebuilt_chunk_offsets(
             },
         )()
 
+        lengths = (0, 4, 4, 7) if empty else (0, 4, 7)
+        prebuilt_meta.cu_seqlens_host = lengths
+        prebuilt_meta.cu_seqlens_kern = (0, 4, 7) if empty else None
+        prebuilt_meta.chunk_offsets_chunk64 = torch.tensor([0, 1, 1, 2]) if empty else chunk_offsets
+
+        def fake_cumsum(*args, **kwargs):
+            assert kwargs["cu_seqlens"].tolist() == [0, 4, 7]
+            return _DummyTensor("g_cumsum")
+
+        def fake_recurrence(*args, **kwargs):
+            assert tuple(kwargs["cu_seqlens"].tolist()) == lengths
+            return _DummyTensor("h"), _DummyTensor("v_new"), _DummyTensor("final_state")
+
         metadata = {"qsa": object()} if head_sharded else None
         prebuilt_meta.head_sharded_pcp = head_sharded
         monkeypatch.setattr(chunk, "get_forward_context", lambda: type("Ctx", (), {"attn_metadata": metadata})())
         monkeypatch.setattr(chunk, "get_pcp_group", lambda: group)
-        monkeypatch.setattr(chunk, "chunk_local_cumsum", lambda *args, **kwargs: _DummyTensor("g_cumsum"))
+        monkeypatch.setattr(chunk, "chunk_local_cumsum", fake_cumsum)
         monkeypatch.setattr(chunk, "chunk_scaled_dot_kkt_fwd", lambda *args, **kwargs: _DummyTensor("A"))
         monkeypatch.setattr(chunk, "solve_tril", lambda *args, **kwargs: _DummyTensor("A_solved"))
         monkeypatch.setattr(chunk, "recompute_w_u_fwd", lambda *args, **kwargs: (_DummyTensor("w"), _DummyTensor("u")))
         monkeypatch.setattr(
             chunk,
             "chunk_gated_delta_rule_fwd_h",
-            lambda *args, **kwargs: (_DummyTensor("h"), _DummyTensor("v_new"), _DummyTensor("final_state")),
+            fake_recurrence,
         )
         monkeypatch.setattr(
             chunk,
@@ -212,6 +227,7 @@ def test_chunk_gated_delta_rule_fwd_threads_prebuilt_chunk_offsets(
             monkeypatch.delattr(torch.ops._C_ascend, missing)
 
         def fake_chunk_fwd_o(*args, **kwargs):
+            assert tuple(kwargs["cu_seqlens"].tolist()) == lengths
             calls.append(("o", kwargs["chunk_offsets"]))
             return _DummyTensor("o")
 
@@ -232,7 +248,7 @@ def test_chunk_gated_delta_rule_fwd_threads_prebuilt_chunk_offsets(
             scale=1.0,
             initial_state=initial_state,
             output_final_state=False,
-            cu_seqlens=torch.tensor([0, 4, 7], dtype=torch.int32),
+            cu_seqlens=torch.tensor(lengths, dtype=torch.int32),
             prebuilt_meta=prebuilt_meta,
         )
 
@@ -243,6 +259,12 @@ def test_chunk_gated_delta_rule_fwd_threads_prebuilt_chunk_offsets(
         fallback_calls = []
         run_case(1, fallback_calls, missing=missing)
         assert fallback_calls == [("o", chunk_offsets)]
+
+    # Chunk indices omit the empty sequence, while recurrence and output
+    # must still address all three state rows.
+    empty_calls = []
+    run_case(1, empty_calls, missing="chunk_fwd_o_vllm", empty=True)
+    assert empty_calls == [("o", prebuilt_meta.chunk_offsets_chunk64)]
 
     run_case(2, pcp_calls)
     assert pcp_calls == [("o_update", chunk_offsets)]

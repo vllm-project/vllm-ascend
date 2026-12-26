@@ -57,10 +57,28 @@ def chunk_gated_delta_rule_fwd(
     update_chunk_offsets_chunk64 = None if prebuilt_meta is None else prebuilt_meta.update_chunk_offsets_chunk64
     final_chunk_indices_chunk64 = None if prebuilt_meta is None else prebuilt_meta.final_chunk_indices_chunk64
     chunk_indices_large_block = None if prebuilt_meta is None else prebuilt_meta.chunk_indices_large_block
+    # A wheel without the AscendC extension still has both Triton kernels.
+    # PCP chains state across ranks and requires the existing AscendC path.
+    triton_only = get_pcp_group().world_size == 1 and (
+        not hasattr(torch.ops._C_ascend, "chunk_gated_delta_rule_fwd_h_vllm")
+        or not hasattr(torch.ops._C_ascend, "chunk_fwd_o_vllm")
+    )
+
+    # prepare_chunk_indices numbers only nonempty sequences. Look up token
+    # ranges in that same compact order, but keep all rows for H/O and the
+    # final states, including the initial state of each empty sequence.
+    chunk_cu = cu_seqlens
+    if triton_only and cu_seqlens is not None:
+        if cu_seqlens_host is None:
+            cu_seqlens_host = tuple(cu_seqlens.tolist())
+        compact = tuple(dict.fromkeys(cu_seqlens_host))
+        if len(compact) != len(cu_seqlens_host):
+            chunk_cu = cu_seqlens.new_tensor(compact)
+
     g = chunk_local_cumsum(
         g,
         chunk_size=chunk_size,
-        cu_seqlens=cu_seqlens,
+        cu_seqlens=chunk_cu,
         block_indices=block_indices_cumsum,
     )
     # obtain WY representation. u is actually the new v.
@@ -68,13 +86,13 @@ def chunk_gated_delta_rule_fwd(
         k=k,
         beta=beta,
         g_cumsum=g,
-        cu_seqlens=cu_seqlens,
+        cu_seqlens=chunk_cu,
         chunk_indices=chunk_indices_chunk64,
         output_dtype=torch.float32,
     )
     A = solve_tril(
         A=A,
-        cu_seqlens=cu_seqlens,
+        cu_seqlens=chunk_cu,
         chunk_indices_large_block=chunk_indices_large_block,
         chunk_indices_bt=chunk_indices_chunk64,
         output_dtype=k.dtype,
@@ -86,24 +104,19 @@ def chunk_gated_delta_rule_fwd(
         beta=beta,
         A=A,
         g_cumsum=g_transpose,
-        cu_seqlens=cu_seqlens,
+        cu_seqlens=chunk_cu,
         chunk_indices=chunk_indices_chunk64,
     )
 
-    k_ascendc = k.to(torch.bfloat16).transpose(1, 2).contiguous()
-    q_ascendc = q.to(torch.bfloat16).transpose(1, 2).contiguous()
-
     cu_seqlens = None if cu_seqlens is None else cu_seqlens.to(torch.int64)
-    if cu_seqlens_host is None and cu_seqlens is not None:
-        cu_seqlens_host = tuple(cu_seqlens.tolist())
-    if chunk_indices_chunk64_host is None and chunk_indices_chunk64 is not None:
-        chunk_indices_chunk64_host = tuple(chunk_indices_chunk64.flatten().tolist())
-    # A wheel without the AscendC extension still has both Triton kernels.
-    # PCP chains state across ranks and requires the existing AscendC path.
-    triton_only = get_pcp_group().world_size == 1 and (
-        not hasattr(torch.ops._C_ascend, "chunk_gated_delta_rule_fwd_h_vllm")
-        or not hasattr(torch.ops._C_ascend, "chunk_fwd_o_vllm")
-    )
+    if not triton_only:
+        k_ascendc = k.to(torch.bfloat16).transpose(1, 2).contiguous()
+        q_ascendc = q.to(torch.bfloat16).transpose(1, 2).contiguous()
+
+        if cu_seqlens_host is None and cu_seqlens is not None:
+            cu_seqlens_host = tuple(cu_seqlens.tolist())
+        if chunk_indices_chunk64_host is None and chunk_indices_chunk64 is not None:
+            chunk_indices_chunk64_host = tuple(chunk_indices_chunk64.flatten().tolist())
     if checkpoint_output is not None or use_triton_recurrence or triton_only:
         if get_pcp_group().world_size != 1:
             raise ValueError("GDN internal checkpoints require PCP=1")
