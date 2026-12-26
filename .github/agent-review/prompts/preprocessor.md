@@ -77,7 +77,9 @@ once and both domain checklists. Keep these together when splitting other rules.
    subsystem). **Always peel those independent sub-tasks out into their own
    focused vertical group(s)** (implementation + directly related unit tests,
    `open_ended: true`, plus their applicable L0/L1/L2 rules) so a small
-   critical fix is never buried inside a huge main-feature group.
+   critical fix is never buried inside a huge main-feature group. Assign
+   `L1#pr-scope` once to the group reviewing the potentially unrelated
+   change. Splitting review work alone does not establish a scope issue.
 3. **Decouple docs/release-notes into two distinct concerns on substantial PRs:**
    - **Semantic & factual cross-check (belongs WITH the core code group):**
      Include related `docs/` and `release_notes/` paths inside the core code
@@ -107,7 +109,9 @@ once and both domain checklists. Keep these together when splitting other rules.
      `general#concurrency-order`, `general#silent-corruption`,
      **`general#claim-mismatch`**, NPU/arch L1 (`L1#no-item-sync`,
      `L1#no-cpu-transfer-hot-path`, `L1#patch-justified`,
-     `L1#model-runner-justified`, `L1#model-registry-pattern`), and core code
+     `L1#model-runner-justified`, `L1#model-registry-pattern`,
+     `L1#upstream-reuse`, `L1#shared-responsibility`, `L1#targeted-change`,
+     `L1#workaround`), and core code
      L2 checklists (`L2/model-execution/checklist.md`,
      `L2/speculative-decoding/checklist.md`).
    - *Heavy test quality & validity (`open_ended: false`, split out whenever

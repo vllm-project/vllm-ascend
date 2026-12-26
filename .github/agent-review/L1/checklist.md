@@ -50,6 +50,31 @@ IDs (`L1#slug`) so agent findings can cite them.
 
 ## Architecture
 
+- `L1#upstream-reuse` [Default: SHOULD-FIX]: When a change copies upstream
+  logic, identify the exact hook or helper in the target branch's pinned
+  vLLM revision. Show that it preserves the required inputs, call order,
+  device behavior and error handling. Keep adaptations needed for NPU
+  behavior or supported versions that lack the hook. For a temporary
+  backport, check the removal condition against the upstream PR or commit
+  and the supported versions. An implementation on upstream main alone
+  does not establish availability in a release.
+- `L1#shared-responsibility` [Default: SHOULD-FIX]: Trace callers of a new
+  helper across models and backends. Flag a shared operation that forces
+  an unrelated model to import another model's private adapter, or a
+  common interface that now requires model-specific state from all callers.
+  Identify the shared operation and its actual consumers. Similar names
+  or hypothetical future users alone do not justify a new abstraction.
+- `L1#targeted-change` [Default: SHOULD-FIX]: When a change for one parameter,
+  model or configuration introduces a broad scan or pattern match, trace
+  the selection against real inputs. Show an unintended match or repeated
+  work on a hot path where a direct lookup preserves all supported cases.
+  Allow enumeration needed for aliases, shards or dynamic registration.
+- `L1#workaround` [Default: SHOULD-FIX]: For a temporary fallback, identify
+  the failing operation, the affected configurations and how normal
+  behavior can be restored. Flag a bypass that also disables a working
+  path outside the affected range. Name a supported caller and the change
+  it experiences. Allow documented fallback for unsupported inputs.
+  Use `general#silent-corruption` for swallowed errors or incorrect results.
 - `L1#patch-justified` [Default: MUST-FIX]: New `vllm_ascend/patch/` entries must name the
   upstream component, stay minimal, and carry an upstream-contribution plan.
 - `L1#model-runner-justified` [Default: MUST-FIX]: New `model_runner` behavior must explain why
@@ -89,6 +114,11 @@ IDs (`L1#slug`) so agent findings can cite them.
 
 ## PR hygiene
 
+- `L1#pr-scope` [Default: SHOULD-FIX]: Compare the stated goal with the
+  changed behavior. Flag an independent fix, optimization or refactor
+  only when you can identify the separate change and explain why the
+  main change works without it. Keep linked changes to callers, tests
+  and documentation together, including prerequisites the change needs.
 - `L1#release-note` [Default: SHOULD-FIX]: User-facing changes ship a release note fragment in
   `release_notes/fragments/<PR>.yaml`. Internal refactors, tests, CI and
   doc typos do not. Performance entries need a scenario and a measured
@@ -122,8 +152,10 @@ IDs (`L1#slug`) so agent findings can cite them.
   (asserting a constant equals its literal, `isinstance(x, MagicMock)` on a
   mock attribute, `is not None` as the only check, or toggling a flag the
   module never reads);
-  (2) duplicate coverage already pinned in the same file or sibling tests
-  (add new inputs to an existing `subTest`/`parametrize` table instead);
+  (2) duplicate coverage in local tests or the pinned upstream suite.
+  Cite the existing case and show it exercises the same path and assertion.
+  Retain tests that cover Ascend dispatch, overrides or compatibility.
+  Add distinct inputs to an existing `subTest`/`parametrize` table when possible.
   (3) copy-pasted `@patch` stacks differing only in literals (merge into one
   `subTest`/`parametrize` table);
   (4) duplicated mock fixture boilerplate instead of reusing `tests/ut/conftest.py`
