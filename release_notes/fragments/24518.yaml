@@ -1,0 +1,6 @@
+pr: 24518
+entries:
+  - category: performance
+    text: On Atlas A2 devices with TP=1, the Qwen2-VL vision encoder now uses a fused QKV split + RoPE Triton kernel, reducing the QKV split + RoPE segment from 10.18 ms to 2.60 ms per vision forward (-74%, 362 to 32 kernels) on MinerU2.5-Pro-2605-1.2B with one 1024x1024 page per request. Device profiles without the capability and TP>1 deployments keep the upstream path; no user action is required.
+    model: mineru2.5-pro
+    hardware: [A2]
