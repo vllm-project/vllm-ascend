@@ -278,6 +278,7 @@ class HostListeningThread(threading.Thread):
                     )
                     with self.ready_lock:
                         self.all_requests.discard(request_id)
+                        self.ready_request.discard(request_id)
                         self.ready_count.pop(request_id, None)
                     while True:
                         try:
@@ -2161,7 +2162,11 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
             # START_PULL serializes a copy of params. Publish the D-local
             # prefix hit before that message is built and sent.
             params["num_computed_tokens"] = num_computed_tokens
-            if request.request_id not in self.all_requests:
+            with self.listeningthread.ready_lock:
+                should_start_pull = request.request_id not in self.all_requests
+                if should_start_pull:
+                    self.all_requests.add(request.request_id)
+            if should_start_pull:
                 block_hashes = request.block_hashes
                 first_hash = bytes(block_hashes[0]).hex()[:16] if block_hashes else "none"
                 probe_idx = min(len(block_hashes) - 1, int(len(block_hashes) * 0.90))
@@ -2175,29 +2180,36 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
                     probe_hash,
                 )
                 got_staging_full = False
-                decode_block_hashes = None
-                if self.host_cache_hash_source == "decode":
-                    decode_block_hashes = self._d2rh_get_decode_block_hashes(
-                        request,
-                        tuple(params.get("remote_block_ids") or ()),
-                    )
-                for decode_tp_rank in range(self._decode_tp_size):
-                    d2rh_port = get_d2rh_zmq_port(self.vllm_config, decode_tp_rank)
-                    pull_params = self._build_start_pull_params(request.request_id, params, decode_tp_rank)
-                    if decode_block_hashes is not None:
-                        pull_params["d2rh_block_hashes"] = decode_block_hashes
-                    resp = self._send_start_pull(request.request_id, pull_params, d2rh_port)
-                    if resp == STAGING_FULL:
-                        got_staging_full = True
-                        break
-                    if resp != b"ACK":
-                        raise RuntimeError(f"Failed to receive ACK, resp: {resp.decode('utf-8')}")
+                try:
+                    decode_block_hashes = None
+                    if self.host_cache_hash_source == "decode":
+                        decode_block_hashes = self._d2rh_get_decode_block_hashes(
+                            request,
+                            tuple(params.get("remote_block_ids") or ()),
+                        )
+                    for decode_tp_rank in range(self._decode_tp_size):
+                        d2rh_port = get_d2rh_zmq_port(self.vllm_config, decode_tp_rank)
+                        pull_params = self._build_start_pull_params(request.request_id, params, decode_tp_rank)
+                        if decode_block_hashes is not None:
+                            pull_params["d2rh_block_hashes"] = decode_block_hashes
+                        resp = self._send_start_pull(request.request_id, pull_params, d2rh_port)
+                        if resp == STAGING_FULL:
+                            got_staging_full = True
+                            break
+                        if resp != b"ACK":
+                            raise RuntimeError(f"Failed to receive ACK, resp: {resp.decode('utf-8')}")
+                except Exception:
+                    with self.listeningthread.ready_lock:
+                        self.all_requests.discard(request.request_id)
+                        self.listeningthread.ready_request.discard(request.request_id)
+                        self.listeningthread.ready_count.pop(request.request_id, None)
+                    raise
                 if got_staging_full:
                     with self.listeningthread.ready_lock:
                         self.all_requests.discard(request.request_id)
+                        self.listeningthread.ready_request.discard(request.request_id)
                         self.listeningthread.ready_count.pop(request.request_id, None)
                     return None, False  # type: ignore[return-value]
-                self.all_requests.add(request.request_id)
 
             with self.listeningthread.ready_lock:
                 if request.request_id not in self.listeningthread.ready_request:
