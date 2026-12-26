@@ -2,9 +2,13 @@
 # Copyright (c) 2026 vLLM Ascend contributors.
 # Licensed under the Apache License, Version 2.0.
 #
-"""Unit tests for the output-safety guard in select_tests.py."""
+"""Tests for runner selection and output safety in select_tests.py."""
 
 import json
+import os
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 import select_tests  # noqa: E402  (path set in conftest.py)
@@ -15,6 +19,28 @@ def _quiet_summary(monkeypatch):
     # The guard under test runs inside _write_output, before the human
     # summary; stub the summary so tests exercise only the guard + emit.
     monkeypatch.setattr(select_tests, "_print_summary", lambda *a, **k: None)
+
+
+def test_a5_suite_uses_smallest_registered_runners(tmp_path, monkeypatch):
+    output = tmp_path / "github_output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setattr(sys, "argv", ["select_tests.py", "--curated", "a5"])
+    monkeypatch.chdir(select_tests._CONFIG_PATH.parents[3])
+    select_tests.main()
+
+    written = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    routes = {
+        path: (group["runner"], group["npu_type"], group["num_npus"])
+        for group in json.loads(written["test_groups"])
+        for path in group["tests"].split()
+    }
+    assert "tests/e2e/pull_request/one_card/aclgraph/test_qsa_v_scale_reload_a5.py" in routes
+    pool = "tests/e2e/pull_request/four_card_a5/pool/test_qwen38_27b_w8a8_mxfp8_pool.py"
+    assert routes.pop(pool) == ("linux-a5-1", "a5", 1)
+    cards = {"one_card": 1, "two_card": 2, "four_card": 4, "four_card_a5": 4}
+    for path, runner in routes.items():
+        count = cards[path.removeprefix("tests/e2e/pull_request/").split("/", 1)[0]]
+        assert runner == (f"linux-a5-{count}", "a5", count), path
 
 
 class TestAssertOutputSafe:
@@ -66,3 +92,49 @@ class TestWriteOutput:
         assert json.loads(written["ut_test_groups"])
         assert written["has_tests"] == "true"
         assert written["has_ut"] == "true"
+
+
+def _selection_groups(args: list[str]) -> list[dict]:
+    script = Path(__file__).resolve().parents[1] / "select_tests.py"
+    repo = Path(__file__).resolve().parents[4]
+    env = os.environ.copy()
+    env.pop("GITHUB_OUTPUT", None)
+    proc = subprocess.run(
+        [sys.executable, str(script), *args],
+        cwd=repo,
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    written = dict(line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line)
+    return json.loads(written["test_groups"])
+
+
+def test_selected_ops_file_also_runs_on_a5_single_card():
+    groups = _selection_groups(["--explicit-e2e-tests", "tests/e2e/pull_request/two_card/ops/test_bgmv_expand.py"])
+    by_partition = {group["partition_name"]: group for group in groups}
+    assert "a3-2-ops" in by_partition
+    assert "a5-1" in by_partition
+    assert by_partition["a3-2-ops"]["runner"] == "linux-aarch64-a3-2"
+    assert by_partition["a5-1"]["runner"] == "linux-a5-1"
+    assert by_partition["a5-1"]["num_npus"] == 1
+    assert by_partition["a5-1"]["npu_type"] == "a5"
+    ops_target = "tests/e2e/pull_request/two_card/ops/test_bgmv_expand.py"
+    assert ops_target in by_partition["a3-2-ops"]["tests"].split()
+    assert ops_target in by_partition["a5-1"]["tests"].split()
+
+    other = _selection_groups(["--explicit-e2e-tests", "tests/e2e/pull_request/one_card/test_linear_quantization.py"])
+    assert all(group["partition_name"] != "a5-1" for group in other)
+
+    overridden = _selection_groups(
+        [
+            "--explicit-e2e-tests",
+            "tests/e2e/pull_request/two_card/ops/test_bgmv_expand.py",
+            "--runner-label-override",
+            "linux-a5-4",
+        ]
+    )
+    assert sum(group["tests"].split().count(ops_target) for group in overridden) == 1
+    assert len(overridden) == 1
+    assert overridden[0]["runner"] == "linux-a5-4"

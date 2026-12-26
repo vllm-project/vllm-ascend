@@ -12,15 +12,15 @@ test_cases:
     service_mode: "pd"
     envs:
       # RemotePDServer slices this list across the PD instances in order:
-      # instance 0 (prefill) -> NPU 2, instance 1 (decode) -> NPU 3.
-      ASCEND_RT_VISIBLE_DEVICES: "2,3"
+      # instance 0 (prefill) -> NPU 0, instance 1 (decode) -> NPU 1.
+      ASCEND_RT_VISIBLE_DEVICES: "0,1"
       PREFILL_PORT: "DEFAULT_PORT"
       DECODE_PORT: "DEFAULT_PORT"
       PROXY_PORT: "DEFAULT_PORT"
       VLLM_USE_MODELSCOPE: "true"
       VLLM_USE_V2_MODEL_RUNNER: "1"
       VLLM_SERVER_DEV_MODE: "1"
-      VLLM_KV_CACHE_LAYOUT: "BLHNC"
+      VLLM_KV_CACHE_LAYOUT: "LBHNC"
       ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
       PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
       OMP_NUM_THREADS: "1"
