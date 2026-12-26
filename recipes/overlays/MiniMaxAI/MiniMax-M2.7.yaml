@@ -6,7 +6,7 @@ meta:
 variants:
   ascend_w8a8:
     hub: modelscope
-    label: W8A8 (ASCEND)
+    label: W8A8 (Ascend)
     model_id: vllm-ascend/MiniMax-M2.7-w8a8-QuaRot
     precision: int8
     description: W8A8-QuaRot with EAGLE3 on Atlas 800I A3. The automatic Docker and Serve cards cover single-node short context. The MiniMax-M2 model family (M2.5 and M2.7) is outside upstream maintenance as of vLLM Ascend v0.30.0. See the historical tutorial for deployment details.

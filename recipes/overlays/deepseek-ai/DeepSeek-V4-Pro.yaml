@@ -2,8 +2,12 @@
 # Extracted with vllm-project/recipes@cb7c0e949bcb2bf580fcbd0d1d4e2e69ebf502ee.
 
 meta:
+  supported_variants:
+    ascend_910b: [ascend_w4a8]
+    ascend_910c: [ascend_w4a8_mtp, ascend_w4a8, ascend_w4a8_0813_a3]
   default_variant:
     ascend_910b: ascend_w4a8
+    ascend_910c: ascend_w4a8_mtp
   date_updated: "2026-12-23"
   hardware:
     # verified: the four-node DP4/TP8 pool came up completely, /health returned
@@ -115,12 +119,6 @@ strategy_min_gpus:
     pd_cluster: 48
 
 variants:
-  # Variants inherited from the base recipe (default / fp8 / dspark) are also
-  # visible on Ascend and must pin an Ascend installation explicitly on every
-  # Ascend profile. Leaving any Ascend hardware unpinned makes the
-  # renderer fall back to model.docker_image and the generic pip default,
-  # which the Ascend configuration check reports as ASC001 (NVIDIA image)
-  # and ASC002 (generic pip fallback).
   default:
     hardware_overrides:
       ascend_950dt: &pro_950dt_image
@@ -129,43 +127,16 @@ variants:
         docker_shm_size: "512g"
         docker_serve_command: "vllm serve"
         install: {pip: false}
-      ascend_910b:
-        docker_image: quay.io/ascend/vllm-ascend:v0.32.0rc1
-        install:
-          pip: false
-      ascend_910c:
-        docker_image: quay.io/ascend/vllm-ascend:v0.23.0.post1-a3
-        docker_serve_command: "vllm serve"
-        install:
-          pip: false
   fp8:
     hardware_overrides:
       ascend_950dt: *pro_950dt_image
-      ascend_910b:
-        docker_image: quay.io/ascend/vllm-ascend:v0.32.0rc1
-        install:
-          pip: false
-      ascend_910c:
-        docker_image: quay.io/ascend/vllm-ascend:v0.23.0.post1-a3
-        docker_serve_command: "vllm serve"
-        install:
-          pip: false
   dspark:
     hardware_overrides:
       ascend_950dt: *pro_950dt_image
-      ascend_910b:
-        docker_image: quay.io/ascend/vllm-ascend:v0.32.0rc1
-        install:
-          pip: false
-      ascend_910c:
-        docker_image: quay.io/ascend/vllm-ascend:v0.23.0.post1-a3
-        docker_serve_command: "vllm serve"
-        install:
-          pip: false
   ascend_w4a8:
     hub: modelscope
     model_id: Eco-Tech/DeepSeek-V4-Pro-0813-w4a8
-    label: W4A8 (ASCEND A2)
+    label: W4A8 (Ascend)
     precision: int4
     # Measured checkpoint footprint 811.48 GiB = 871 GB; with a 1.2x headroom,
     # 871 x 1.2 ~= 1045 GB. This is a capacity hint, not a hardware gate.
@@ -203,6 +174,8 @@ variants:
     extra_args:
       - '--quantization'
       - ascend
+      - '--kv-cache-dtype'
+      - auto
       # DSpark speculative decoding: the 0813 checkpoint ships its own draft
       # layer and drafts 7 tokens. Carried in extra_args rather than
       # features.spec_decoding because the base recipe's modes.mtp /
@@ -272,7 +245,7 @@ variants:
     hub: modelscope
     model_id: Eco-Tech/DeepSeek-V4-Pro-w4a8-mtp
     precision: int4
-    label: W4A8-MTP (ASCEND)
+    label: W4A8 MTP (Ascend)
     vram_minimum_gb: 790
     supported_hardware:
       - ascend_910c
@@ -358,6 +331,8 @@ variants:
     extra_args:
       - --quantization
       - ascend
+      - --kv-cache-dtype
+      - auto
       - --max-model-len
       - '150000'
       - --block-size
@@ -380,9 +355,7 @@ presets:
     hardware: ascend_910b
     strategy: multi_node_dep
     variants: [ascend_w4a8]
-    # default: true — this preset IS the verified deployment on this
-    # hardware; the bare multi_node_dep baseline (rust frontend, local DP 8,
-    # fp8 KV cache, hybrid LB) is not the validated topology.
+    # The verified pool uses local DP 1. Baseline uses local DP 8 and hybrid LB.
     default: true
     select:
       # Co-located multi-node pool, not PD disaggregation: the node count is
@@ -468,10 +441,7 @@ presets:
       - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
       - '--additional-config'
       - '{"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false},"enable_cpu_binding":true,"enable_shared_expert_dp":true,"enable_flashcomm1":true,"multistream_overlap_shared_expert":true}'
-    # The base recipe's base_args carry --kv-cache-dtype fp8 and the strategy
-    # adds --data-parallel-hybrid-lb; the validated W4A8 commands pass neither.
-    # Boolean flags like the hybrid-lb one can only be dropped, not negated by
-    # writing an opposite value.
+    # The verified W4A8 commands omit both flags.
     remove_args:
       - '--kv-cache-dtype'
       - '--data-parallel-hybrid-lb'
@@ -497,8 +467,7 @@ presets:
       # multi-node DEP pools and the tutorial PD commands do not carry it
       # (MooncakeHybridConnector here is the KV connector, unrelated).
       - '--data-parallel-hybrid-lb'
-      # The base_args carry --kv-cache-dtype fp8; the validated W4A8 PD
-      # commands pass no kv-cache-dtype flag.
+      # The validated W4A8 PD commands omit the KV cache dtype flag.
       - '--kv-cache-dtype'
     workload: 'Prefill/decode separation (4P+4D), 4+4 Atlas 800I A2 (64GB x 8) nodes, Mooncake'
     source:
@@ -1154,10 +1123,8 @@ notes:
   - title: "Ascend 910C: use W4A8-MTP for co-located serving"
     when: { hardware: [ascend_910c] }
     body: |
-      The `default` / `fp8` / `dspark` checkpoints are NVIDIA FP8/FP4 builds
-      that are not validated on Ascend 910C; the Ascend image and pip pins
-      only make the commands runnable. The first-party verified deployment on
-      2x Atlas 800 A3 is the **W4A8-MTP (ASCEND)** variant (DP2xTP16 + MTP).
+      The default **W4A8 MTP (Ascend)** variant uses two Atlas 800 A3
+      nodes with DP2×TP16 and MTP.
 
   - title: "Atlas 800 A2 (910B): use the A2 W4A8 preset"
     when: { hardware: [ascend_910b] }
@@ -1168,9 +1135,8 @@ notes:
       no `--api-server-count`: add `--api-server-count 1` on node 0 by hand
       (it belongs to the API master only) and the three follower nodes still
       need `--headless` plus their `--data-parallel-start-rank` appended by
-      hand (see the hardware note). The baseline without the preset carries
-      the base recipe's NVIDIA FP8 checkpoint with strategy defaults (local
-      DP 8, fp8 KV cache, hybrid LB) that are not the validated topology.
+      hand (see the hardware note). Baseline uses local DP 8 and hybrid
+      load balancing, which differ from the verified topology.
   - title: "Prefill/decode separation on Ascend"
     when: { hardware: [ascend_910b, ascend_910c] }
     body: |

@@ -69,7 +69,7 @@ variants:
     hub: modelscope
     model_id: Eco-Tech/Qwen3.6-27B-w8a8
     precision: int8
-    label: W8A8 (Ascend A2/A3)
+    label: W8A8 (Ascend)
     vram_minimum_gb: 33
     supported_hardware:
       - ascend_910c

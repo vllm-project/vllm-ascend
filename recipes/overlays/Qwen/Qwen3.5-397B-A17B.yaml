@@ -336,7 +336,7 @@ variants:
     hub: modelscope
     model_id: Eco-Tech/Qwen3.5-397B-A17B-w4a8-mtp
     precision: int4
-    label: W4A8 MTP (A2 and A3 PD)
+    label: W4A8 MTP (Ascend)
     vram_minimum_gb: 238
     supported_hardware:
     - ascend_910b
@@ -391,7 +391,7 @@ variants:
     hub: modelscope
     model_id: Eco-Tech/Qwen3.5-397B-A17B-w4a8c8
     precision: int4
-    label: W4A8C8 (A3 PD)
+    label: W4A8C8 (Ascend)
     vram_minimum_gb: 239
     supported_hardware:
     - ascend_910c
@@ -2187,6 +2187,8 @@ hardware_notes:
   ascend_910b:
     title: W4A8C8 prefill/decode disaggregation on Ascend 910B
     body: |-
+      Select the A2 W4A8C8 PD preset for the measured configuration below.
+      Verify that your checkpoint includes INT8 KV cache scales before serving.
       Pin quay.io/ascend/vllm-ascend:v0.34.0rc1 - the NVIDIA pip wheel cannot run on Ascend NPU.
       Validated on 2 nodes x 8 NPU (8x Ascend 910B, 64 GB HBM each; one Prefill host + one Decode host).
       PD roles = prefill + decode; TP/DP per role: prefill dp=1/tp=8, decode dp=4/tp=2; total NPUs = 16.
@@ -2195,6 +2197,9 @@ hardware_notes:
       Before declaring PD ready: every backend process healthy, requests via the router/proxy succeed, KV transfer completes.
       stop/cleanup: stop prefill/decode processes and the proxy on every node before restart.
       Set HCCL_BUFFSIZE=1024 before launch.
+    link:
+      label: Open the measured A2 W4A8C8 PD preset
+      href: '?hardware=ascend_910b&variant=ascend_w4a8c8&strategy=pd_cluster&preset=ascend_a2_w4a8c8_pd'
 strategy_min_gpus:
   ascend_910b:
     pd_cluster: 16

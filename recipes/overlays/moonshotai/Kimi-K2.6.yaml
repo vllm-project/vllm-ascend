@@ -14,8 +14,9 @@ hardware_notes:
   ascend_910c:
     title: W4A8 checkpoint required
     body: >-
-      The default A3 preset uses Eco-Tech/Kimi-K2.6-w4a8 with TP4 x DP4 and EP.
-      Select W4A8 (ASCEND) for the separate DFlash configuration and its PD presets.
+      The default A3 preset serves Eco-Tech/Kimi-K2.6-w4a8 with TP4 x DP4, EP
+      and a 15,000-token context. DFlash is optional. Select W4A8 (A3, DFlash / 2P1D)
+      for the 34,816-token single-node configuration with DFlash or the 2P1D presets.
   ascend_950dt:
     title: W4A8 checkpoint required
     body: Use the Eco-Tech/Kimi-K2.6-w4a8 checkpoint on 950DT.
@@ -29,7 +30,7 @@ variants:
     hub: modelscope
     model_id: Eco-Tech/Kimi-K2.6-w4a8
     precision: int4
-    label: W4A8 (Ascend)
+    label: W4A8 (A3 / 950DT)
     min_vllm_version: 0.30.0
     vram_minimum_gb: 714
     description: Ascend W4A8 checkpoint on ModelScope, documented and validated on Atlas 800 A3 (16 x 64 GB NPUs) in the vLLM-Ascend Kimi-K2.6 tutorial. The 714 GB VRAM requirement remains an estimate.
@@ -163,7 +164,7 @@ variants:
     hub: modelscope
     model_id: Eco-Tech/Kimi-K2.6-W4A8
     precision: int4
-    label: W4A8 (ASCEND)
+    label: W4A8 (A3, DFlash / 2P1D)
     vram_minimum_gb: 600
     supported_hardware:
     - ascend_910c
@@ -212,7 +213,7 @@ variants:
           docker: true
     description: 'ModelSlim W4A8 (weights on ModelScope: Eco-Tech/Kimi-K2.6-W4A8) — 1 Atlas 800 A3 (64G x 16), TP4xDP4 + DFlash; first-party verified 2026-10-28 on a nightly build (release-tag re-verify
       pending). System-level tuning (cpufreq governor, sysctl) from the companion Ascend recipe is host-side and skipped in unprivileged environments. Single-node values document the first-party verified
-      configuration from the merged companion recipe (vllm-ascend/vllm-ascend-recipes#100); the current tutorial §5.1 example differs (max-model-len 15000, no --async-scheduling).'
+      configuration from the merged companion recipe (vllm-ascend/vllm-ascend-recipes#100). The v0.30.0 tutorial §5.1 uses max-model-len 15000 and omits --async-scheduling.'
 strategy_hardware:
   pd_cluster:
     ascend_950dt: unsupported
@@ -236,10 +237,12 @@ strategy_hardware:
 guide_sections:
   ascend: "### Huawei Ascend 910C\n\nThe [official 910C example](https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/docs/source/tutorials/models/Kimi-K2.6.md#L157-L179)\nuses one Atlas 800 A3 node\
     \ (16 x 64 GB NPUs) with TP=4, DP=4 and EP.\nThe [default A3 preset](?hardware=ascend_910c) serves W4A8 directly on port 8000.\n\
-    \nFor local media, mount the host directory at `/data/media` and add `--allowed-local-media-path /data/media` as in the example below.\n\n- **Spec Decoding:** off by default. On 910C, enabling it selects DFlash;\n\
-    \  confirm draft compatibility first. On 950DT, the contributor tested Eagle3\n  with one speculative token. Replace the draft placeholder\n  `/path/to/kimi-k2.6-w4a8` with the actual Eagle3 draft directory.\n\
+    \nFor local media, mount the host directory at `/data/media` and add `--allowed-local-media-path /data/media` as in the example below.\n\n- The official A3 example enables DFlash with 15 speculative tokens.\n\
+    \  In the default A3 preset, enable **Spec Decoding** to use DFlash after confirming draft compatibility.\n  The 34,816-token A3 variant already includes DFlash for single-node serving.\n\
+    - On 950DT, **Spec Decoding** enables Eagle3 with one speculative token.\n  Replace `/path/to/kimi-k2.6-w4a8` with the actual Eagle3 draft directory.\n\
     \  The 950DT result does not validate 910C draft compatibility.\n- **Tuning:** CPU/sysctl tuning and profiling are Guide-only; host tuning\n  requires appropriate permissions. Generated commands were\
-    \ not rerun on NPUs\n  for this update.\n\nWhen using the shared Client Usage example, set `model` to\n`Eco-Tech/Kimi-K2.6-w4a8` to match this recipe's served model name.\n\n#### Launch command\n\n\
+    \ not rerun on NPUs\n  for this update.\n\nIn Client Usage, set `model` to the exact name returned by `/v1/models`.\nThe default A3 preset and 950DT use `Eco-Tech/Kimi-K2.6-w4a8`.\n\
+    The 34,816-token A3 configuration uses `Eco-Tech/Kimi-K2.6-W4A8`.\n\n#### Launch command\n\n\
     ```bash\n#!/bin/sh\nexport VLLM_USE_MODELSCOPE=True\nexport HCCL_OP_EXPANSION_MODE=\"AIV\"\nexport PYTORCH_NPU_ALLOC_CONF=expandable_segments:True\nexport OMP_PROC_BIND=false\nexport OMP_NUM_THREADS=1\n\
     export TASK_QUEUE_ENABLE=1\n\necho performance | tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor\nsysctl -w vm.swappiness=0\nsysctl -w kernel.numa_balancing=0\nsysctl -w kernel.sched_migration_cost_ns=50000\n\
     \nexport HCCL_BUFFSIZE=600\n\n# Ensure the model path matches the directory recorded during download\nvllm serve Eco-Tech/Kimi-K2.6-w4a8 \\\n    --quantization ascend \\\n    --enable-auto-tool-choice\
@@ -486,7 +489,7 @@ presets:
     workload: Prefill/decode separation (2P1D), 4 nodes x 16-die Atlas 800 A3, Mooncake
     source:
       label: Kimi-K2.6 tutorial, section 5.2
-      href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Kimi-K2.6.html
+      href: https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/docs/source/tutorials/models/Kimi-K2.6.md#L193-L212
       key: k26-a3-w4a8-pd-2p1d
       revision: '2026-11-26'
     image:
@@ -626,7 +629,7 @@ presets:
     workload: Prefill/decode separation (2P1D), 4 nodes x 16-die Atlas 800 A3, Mooncake
     source:
       label: Kimi-K2.6 tutorial, section 5.2
-      href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Kimi-K2.6.html
+      href: https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/docs/source/tutorials/models/Kimi-K2.6.md#L193-L212
       key: k26-a3-w4a8-pd-2p1d-dflash
       revision: '2026-11-27'
     image:
