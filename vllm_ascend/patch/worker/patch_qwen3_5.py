@@ -455,6 +455,10 @@ if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PA
         self.use_gdn_recoverssm = _uses_gdn_recoverssm(self.vllm_config)
         if self.use_gdn_recoverssm:
             self.use_replayssm = False
+        from vllm_ascend.ops.gdn_prepare import use_ascendc_prepare
+
+        enabled = (getattr(self.vllm_config, "additional_config", None) or {}).get("enable_gdn_ascendc_prepare")
+        self.use_ascendc_prepare = use_ascendc_prepare(self, enabled is True)
         initialize_packed_conv_weight(self)
         initialize_gdn_checkpoints(self)
 

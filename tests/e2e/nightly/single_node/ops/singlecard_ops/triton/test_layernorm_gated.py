@@ -117,6 +117,8 @@ def layer_norm_gated_ref(
         "use_out",
     ),
     [
+        pytest.param((3, 128), None, False, False, True, True, torch.bfloat16, False, id="rms-no-affine-bias"),
+        pytest.param((3072, 128), None, False, True, True, True, torch.bfloat16, False, id="gated-rms-bf16"),
         pytest.param((1, 128), None, True, False, True, False, torch.float32, False, id="layer-norm-bias"),
         pytest.param((67, 192), 96, False, True, True, True, torch.float16, True, id="group-rms-post-gate"),
         pytest.param((5, 256), 128, True, True, False, True, torch.bfloat16, False, id="group-rms-pre-gate"),

@@ -57,6 +57,12 @@
 #   Related PR: No upstream platform-specific ReplaySSM selector exists yet.
 #   Future plan: Remove when upstream supports the Ascend KDA configuration contract.
 # --------------------------------
+# * worker/patch_qwen3_5.py (GDN input preparation):
+#   Target: Qwen GDN layer initialization.
+#   Why: resolve device and layout support outside the forward path.
+#   How: load the optional operator once for supported layers.
+#   Related PR: Ascend 950 GDN input preparation.
+#   Future plan: move selection to an upstream GDN preparation hook when available.
 # * worker/patch_qwen3_5.py (RecoverSSM):
 #   Target: QwenGatedDeltaNetAttention descriptors/forward and Qwen3.5/Qwen3-Next text model descriptors.
 #   Why: Qwen GDN has scalar gates and grouped Q/K heads, unlike KDA.
