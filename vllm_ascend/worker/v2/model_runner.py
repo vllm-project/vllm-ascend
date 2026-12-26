@@ -203,11 +203,6 @@ class NPUModelRunner(GPUModelRunner):
     # The base runner initializes this using self.pcp_manager_cls.
     pcp_manager: AscendPCPManager | None
 
-    # vLLM #51718 overlays hybrid Attention/Mamba groups in one standardized
-    # backing allocation. Ascend MRV2 preserves that allocation and exposes
-    # backend-specific views; MLA may use a page-strided fused/component view.
-    supports_standardized_shared_kv_backing = True
-
     execute_model_state: ExecuteModelState | None
     attn_groups: list[list["AttentionGroup"]]
     kv_block_zeroer: KVBlockZeroer | None
