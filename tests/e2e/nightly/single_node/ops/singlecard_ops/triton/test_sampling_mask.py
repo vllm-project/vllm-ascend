@@ -7,9 +7,11 @@ from typing import TYPE_CHECKING
 import numpy as np
 import pytest
 import torch
+import torch_npu
 from vllm.config import VllmConfig
 from vllm.v1.worker.gpu.sample.output import SamplingMaskTensors
 
+import vllm_ascend.worker.v2.sample.apply_top_k_top_p as ascend_topk_topp
 from vllm_ascend.ascend_config import clear_ascend_config, init_ascend_config
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -303,3 +305,47 @@ def test_sampling_mask_non_contiguous_vocab_dimension():
     expected = [expected_ids, [], expected_ids, []]
 
     assert result == expected
+
+
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3, reason="A3 compact sampler")
+def test_compact_topk_topp_ordered_recovery(monkeypatch):
+    """Alternate compact and full filtering without synchronizing before the next consumer."""
+    if not hasattr(torch.ops._C_ascend, "topk_topp_recover_"):
+        pytest.skip("Build without ACLNN Top-K/Top-P recovery")
+    vc = VllmConfig()
+    vc.additional_config = {"enable_compact_topk_topp": True}
+    init_ascend_config(vc)
+    original_compact = ascend_topk_topp._compact_top_k_top_p
+    retries = []
+
+    def record_retry(*args):
+        out, retry = original_compact(*args)
+        retries.append(retry)
+        return out, retry
+
+    monkeypatch.setattr(ascend_topk_topp, "_compact_top_k_top_p", record_retry)
+    try:
+        generator = torch.Generator().manual_seed(7)
+        results = []
+        for case in ("random", "ties", "bf16", "mixed", "masked", "reuse"):
+            x = torch.randn(8, 248320, generator=generator)
+            k = torch.full((8,), 20, dtype=torch.int32)
+            p = torch.full((8,), 0.95)
+            if case == "ties":
+                x[0, ::32] = 10
+            elif case == "bf16":
+                x = x.bfloat16().float()
+            elif case == "mixed":
+                k[::2] = 75
+                p[::3] = 0.6
+            elif case == "masked":
+                x[0, :-6] = -torch.inf
+            x, k, p = x.npu(), k.npu(), p.npu()
+            result = ascend_topk_topp.apply_top_k_top_p(x, k, p).clone()
+            results.append((case, result, torch_npu.npu_top_k_top_p(x, k=k, p=p)))
+        assert len(retries) == len(results)
+        assert not retries[0] and retries[1] and retries[3] and retries[4] and not retries[-1]
+        for case, actual, expected in results:
+            assert torch.equal(actual, expected), case
+    finally:
+        clear_ascend_config()

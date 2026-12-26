@@ -2458,6 +2458,20 @@ class TestTopLevelSwitchTypeValidation(TestBase):
 
     @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_compact_topk_topp_requires_supported_hardware(self, mock_fix):
+        vc = VllmConfig()
+        with patch(
+            "vllm_ascend.ascend_config.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A2),
+        ):
+            self.assertFalse(init_ascend_config(vc).enable_compact_topk_topp)
+            clear_ascend_config()
+            vc.additional_config = {"enable_compact_topk_topp": True}
+            with self.assertRaisesRegex(ValueError, "enable_compact_topk_topp requires A3"):
+                init_ascend_config(vc)
+
+    @_clean_up
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     @patch.dict(os.environ, {"VLLM_ASCEND_KVPOOL_RANGE_DEBUG": "1"})
     def test_kv_pool_range_debug_defaults_off_without_env_fallback(self, mock_fix):
         vc = VllmConfig()
