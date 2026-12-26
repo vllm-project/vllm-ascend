@@ -392,24 +392,23 @@ class MemcacheBackend(Backend):
             self._store_initialized = True
 
     def close(self) -> None:
-        if self.store is not None:
-            self.store.close()
-            self.store = None
-            self._store_initialized = False
-            self._checked_buffer_sizes.clear()
+        with self._store_init_lock:
+            if self.store is not None:
+                self.store.close()
+                self.store = None
+                self._store_initialized = False
+                self._checked_buffer_sizes.clear()
 
     def ensure_initialized(self):
-        if self._store_initialized:
-            return
+        if not self._store_initialized:
+            self.init_store(self._init_bm)
 
-        with self._store_init_lock:
-            if self._store_initialized:
-                return
-
-            logger.info("Initializing Memcache store. device_id=%d", self.device_id)
-            self.store = self._setup_store()
-            self._store_initialized = True
-            self._register_buffers_if_needed()
+    def _store_ready_locked(self) -> bool:
+        # Under the init lock, an open but unready store means registration
+        # failed. Keep the handle for close() without reopening the process-wide SDK.
+        if self.store is not None and not self._store_initialized:
+            raise RuntimeError("MemCache buffer registration failed during initialization.")
+        return self._store_initialized
 
     def _setup_store(self):
         try:
@@ -481,12 +480,17 @@ class MemcacheBackend(Backend):
         )
 
     def init_store(self, init_bm: bool = True):
-        if self.store is not None:
-            return
-        self._init_bm = init_bm
-        self.store = self._setup_store()
-        self._store_initialized = True
-        self._register_buffers_if_needed()
+        with self._store_init_lock:
+            if self._store_ready_locked():
+                return
+
+            logger.info("Initializing Memcache store. device_id=%d", self.device_id)
+            self._init_bm = init_bm
+            self.store = self._setup_store()
+            pending, self._pending_buffers = self._pending_buffers, None
+            if pending is not None:
+                self._register_buffers(*pending)
+            self._store_initialized = True
 
     def set_device(self):
         torch.npu.set_device(self.device_id)
@@ -531,8 +535,13 @@ class MemcacheBackend(Backend):
 
     def register_buffer(self, buffers: list[BufferDescriptor]) -> None:
         ptrs, sizes = buffer_arrays(buffers)
-        self._pending_buffers = (ptrs, sizes, any(buffer.memory_location is MemoryLocation.HOST for buffer in buffers))
-        self._register_buffers_if_needed()
+        check_result = any(buffer.memory_location is MemoryLocation.HOST for buffer in buffers)
+        if not self._store_initialized:
+            with self._store_init_lock:
+                if not self._store_ready_locked():
+                    self._pending_buffers = (ptrs, sizes, check_result)
+                    return
+        self._register_buffers(ptrs, sizes, check_result)
 
     def unregister_buffer(self, ptrs: list[int], sizes: list[int]):
         if len(ptrs) != len(sizes):
@@ -545,15 +554,11 @@ class MemcacheBackend(Backend):
             if result == 0 and self._checked_buffer_sizes.get(ptr) == size:
                 del self._checked_buffer_sizes[ptr]
 
-    def _register_buffers_if_needed(self):
-        if self._pending_buffers is None or not self._store_initialized:
-            return
+    def _register_buffers(self, ptrs: list[int], sizes: list[int], check_result: bool) -> None:
         assert self.store is not None
-        ptrs, sizes, check_result = self._pending_buffers
         if not check_result:
             for ptr, size in zip(ptrs, sizes):
                 self.store.register_buffer(ptr, size)
-            self._pending_buffers = None
             return
 
         # An SDK success can mean the same range was already registered. Keep
@@ -584,8 +589,6 @@ class MemcacheBackend(Backend):
             raise
         else:
             self._checked_buffer_sizes.update(registered)
-        finally:
-            self._pending_buffers = None
 
     def exists(self, keys: list[str]) -> list[int]:
         if self._lazy_init and not self._store_initialized:
