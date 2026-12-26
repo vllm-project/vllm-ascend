@@ -51,6 +51,39 @@ def test_tree_conv_matches_causal_window(width, dim_first, monkeypatch):
     torch.testing.assert_close(state_columns[0, width - 1 :, :], x, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("width", [2, 3, 4, 5])
+@pytest.mark.parametrize("dim_first", [False, True])
+def test_tree_conv_root_only_continues_accepted_branch(width, dim_first, monkeypatch):
+    """A step without drafts has no saved path to advance its next window."""
+    monkeypatch.setattr(tree_conv, "is_conv_state_dim_first", lambda: dim_first)
+    channels = 128
+    # The preceding step accepted sibling 2. Ignore sibling 1's sentinel.
+    history = [1, 2, 3, 4][-(width - 1) :]
+    columns = torch.tensor(history + [5, 99, 6], dtype=torch.float32)
+    state = columns[:, None].repeat(1, channels).unsqueeze(0).npu()
+    if dim_first:
+        state = state.transpose(1, 2).contiguous()
+    prefix = [*range(width), width + 1][-(width - 1) :]
+    taps = torch.arange(1, width + 1, dtype=torch.float32)
+    for root in (7, 8):
+        out = tree_conv.tree_causal_conv1d_triton(
+            torch.full((1, channels), float(root), device="npu"),
+            taps.repeat(channels, 1).npu(),
+            state,
+            cache_indices=torch.zeros((1, 3), dtype=torch.int32, device="npu"),
+            query_start_loc=torch.tensor([0, 1], dtype=torch.int32, device="npu"),
+            window_rows=torch.arange(width, dtype=torch.int32, device="npu")[None, :],
+            prefix_src=torch.tensor([prefix], dtype=torch.int32, device="npu"),
+            bias=None,
+            activation=False,
+        )
+        window = torch.arange(root - width + 1, root + 1, dtype=torch.float32)
+        torch.testing.assert_close(out.cpu(), (window @ taps).expand_as(out), rtol=0, atol=0)
+        saved = state.transpose(1, 2) if dim_first else state
+        torch.testing.assert_close(saved[0, : width - 1, 0].cpu(), window[1:], rtol=0, atol=0)
+        prefix = list(range(width - 1))
+
+
 @pytest.mark.parametrize("budget", [1, 3, 16, 32, 128])
 def test_tree_conv_follows_each_nodes_ancestors(budget):
     width, conv_dim = 5, 128

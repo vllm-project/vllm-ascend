@@ -288,7 +288,6 @@ def build_attn_metadata(
     slot_mapping_rows: tuple[torch.Tensor, ...] | None = None,
     common_metadata_callback=None,
     pre_step_metadata_callback: Callable[[dict[str, Any]], None] | None = None,
-    tree_visibility: torch.Tensor | None = None,
     refresh_tree_group: Callable[[int, torch.Tensor], Any] | None = None,
 ) -> dict[str, Any]:
     """Build attention metadata for Ascend NPUs."""
@@ -456,7 +455,6 @@ def build_attn_metadata(
             dcp_local_seq_lens_cpu=dcp_local_seq_lens_cpu,
             pcp_context=pcp_context,
             pcp_cache_group_idx=i if pcp_context is not None else None,
-            tree_visibility=tree_visibility,
             for_cudagraph_capture=for_cudagraph_capture,
             **common_attn_metadata_extra_kwargs,
         )

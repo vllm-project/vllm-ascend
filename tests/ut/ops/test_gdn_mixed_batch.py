@@ -24,7 +24,7 @@ from vllm_ascend.attention.gdn_attn_builder import (
     GDNSpecCausalConv1dMetadata,
     GDNSpecDecodeMetadata,
 )
-from vllm_ascend.attention.tree_attention.gdn_tree import GdnTreeSpecDecodeMetadata
+from vllm_ascend.attention.tree_attention.gdn_tree import AscendTreeGatedDeltaNetAttention, GdnTreeSpecDecodeMetadata
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.ops.triton.mamba import causal_conv1d
@@ -97,7 +97,8 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
             )
             if is_tree:
                 tree = metadata.spec_decode_metadata
-                tree.init_state_indices = torch.tensor([[0, 0]], dtype=torch.int32)
+                layer._forward_spec = AscendTreeGatedDeltaNetAttention._forward_spec.__get__(layer)
+                tree.init_state_columns = torch.tensor([[0, 0]], dtype=torch.int32)
                 tree.conv_window_rows = torch.tensor([[0, 1], [1, 2]], dtype=torch.int32)
                 tree.conv_prefix_src = torch.tensor([[0]], dtype=torch.int32)
         metadata.prefill_query_start_loc = torch.tensor([0, 3], dtype=torch.int32)

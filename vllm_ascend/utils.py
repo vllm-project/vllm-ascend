@@ -1257,8 +1257,16 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
         )
     else:
         from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention
+        from vllm_ascend.attention.tree_attention.common_tree import tree_spec_enabled
 
         REGISTERED_ASCEND_OPS["GatedDeltaNetAttention"] = AscendGatedDeltaNetAttention
+        if vllm_config is not None and tree_spec_enabled(vllm_config):
+            # Qwen constructs its own PluggableLayer subclass by name.
+            from vllm.model_executor.custom_op import PluggableLayer
+
+            from vllm_ascend.attention.tree_attention.gdn_tree import AscendTreeGatedDeltaNetAttention
+
+            PluggableLayer.register_oot(name="QwenGatedDeltaNetAttention")(AscendTreeGatedDeltaNetAttention)
 
     for name, op_cls in REGISTERED_ASCEND_OPS.items():
         registered_cls = CustomOp.register_oot(_decorated_op_cls=op_cls, name=name)

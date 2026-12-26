@@ -2,23 +2,23 @@
 
 ## Description
 
-- **Function**: [`fused_tree_commit`](../spec_decode/tree/tree_commit.py) compacts accepted KV and query rows and advances tree history. Call [TreeCommitCoordinator.commit](../../../worker/v2/spec_decode/tree/commit.py) to launch `_fused_tree_commit_kernel`.
+- **Function**: [`fused_tree_commit`](../spec_decode/tree/tree_commit.py) compacts accepted KV and query rows and advances tree history. Call [AscendKeyValueCommit.commit](../../../worker/v2/spec_decode/tree/commit.py) to launch `_fused_tree_commit_kernel`.
 - **Formula**: For accepted child `path[j]`, copy logical KV position `prefix+path[j]` to `prefix+j+1`. Query rows use the request start in place of the prefix. Set the recurrent cursor to `last_accepted_node_id+1`.
 - **Algorithm flow**: Translate logical positions through the block table. Gather all accepted sources for each chunk before overwriting any destination. A separate program writes the cursor, accepted path and sampled count.
-- **Supported modes**: Ascend NPU, FULL target replay with fused query moves, eager or PIECEWISE execution with separate query moves, and deferred KV updates without a batch.
+- **Supported modes**: Ascend NPU, FULL target replay with fused query moves and eager or PIECEWISE execution with separate query moves.
 
 ## Parameters
 
-The coordinator accepts the following arguments. `R` counts requests, `D` is the draft depth, `T` the packed token count and `H` a hidden width.
+The commit helper uses the following inputs. `R` counts requests, `D` is the draft depth, `T` the packed token count and `H` a hidden width.
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
 | `idx_mapping` | Input | Batch to request slots | INT32 or INT64 | `[R]` |
-| `acceptance` | Input | Paths, counts, endpoints and live flags | `TreeAcceptance` | Path `[R,D]` and three `[R]` vectors |
-| `num_rejected` | Input | Rejected token counts for tree row detection | INT32 | `[R]` |
-| `input_batch` | Input/Output | Optional offsets, target graph descriptor and positions | `AscendInputBatch` | INT32 `[R+1]` offsets and INT64 `[T]` positions |
-| `hidden_states` | Input/Output | Optional eager query rows | BF16 or FP32 | `[T,H]` |
-| `aux_hidden_states` | Input/Output | Additional eager query tensors | List of tensors | `[T,H]` per tensor |
+| `spec_tree_path` | Input | Accepted node IDs excluding the root | INT64 | `[R,D]` |
+| `num_sampled` | Input | Accepted count including the bonus token | INT32 | `[R]` |
+| `cu_num_logits` | Input | Exclusive logit offsets identifying rows with drafts | INT32 | `[R+1]` |
+| `query_start_loc`, `positions` | Input/Output | Query offsets and mutable RoPE positions | INT32, INT64 | `[R+1]`, `[T]` |
+| `spec_tree_hidden_states` | Input/Output | Target hidden states and auxiliary outputs | BF16 or FP32 | `[T,H]` per tensor |
 | `KV caches`, `graph outputs` | Input/Output | Runner-owned pages and replay tensors | Shared element type for fused moves | Paged KV and dense token rows |
 | `State cursor`, `path history`, `sampled history` | Output | Model-owned request buffers | INT32 | Slot vectors and path matrix |
 
@@ -26,7 +26,7 @@ The coordinator accepts the following arguments. `R` counts requests, `D` is the
 
 - Use valid request slots, one-based children and `-1` for unused path entries. Requests must own disjoint writable pages and query intervals on one device.
 - The kernel block size must divide the logical block size. The kernel skips null blocks, invalid mappings and out-of-bounds moves.
-- Use stable replay tensors and a FULL descriptor to fold query moves into the launch.
+- Use stable replay tensors and the current step’s FULL mode to fold query moves into the launch.
 
 ## Origin and Differences
 

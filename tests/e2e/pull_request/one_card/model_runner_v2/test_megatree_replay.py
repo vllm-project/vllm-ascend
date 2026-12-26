@@ -31,27 +31,28 @@ class TreeReplayWorker:
             isinstance(getattr(layer, "impl", None), AscendTreeVerifyFA3AttentionImpl)
             for layer in self.model_runner.model.modules()
         ), "The target must use the mask-aware FA3 implementation"
-        committer = self.model_runner.tree_commit
-        commit = committer.commit_accepted
-        self.replay_siblings: list[torch.Tensor] = []
+        from vllm_ascend.attention.tree_attention.gdn_tree import AscendTreeGatedDeltaNetAttention
 
-        def observe(state, acceptance, num_rejected):
-            batch = state.input_batch
-            desc = batch.tree_target_graph_desc
-            if desc is not None and desc.cg_mode == CUDAGraphMode.FULL:
-                self.replay_siblings.append(batch.tree_layout.next_sibling[0].clone())
-            return commit(state, acceptance, num_rejected)
+        assert any(isinstance(layer, AscendTreeGatedDeltaNetAttention) for layer in self.model_runner.model.modules())
+        state = self.model_runner.model_state
+        commit = state.commit_tree_step
+        self.replay_parents: list[torch.Tensor] = []
 
-        committer.commit_accepted = observe
+        def observe(batch, num_sampled):
+            if state.tree_state.graph_mode == CUDAGraphMode.FULL:
+                self.replay_parents.append(batch.spec_tree_parents[0].clone())
+            return commit(batch, num_sampled)
+
+        state.commit_tree_step = observe
 
     def read_tree_replays(self) -> tuple[int, bool]:
         # Read the snapshots once per request, keeping the decode loop asynchronous.
-        snapshots = self.replay_siblings
-        self.replay_siblings = []
+        snapshots = self.replay_parents
+        self.replay_parents = []
         if len(snapshots) < 2:
             return len(snapshots), False
-        siblings = torch.stack(snapshots).cpu()
-        return len(snapshots), not torch.equal(siblings[1:], siblings[:-1])
+        parents = torch.stack(snapshots).cpu()
+        return len(snapshots), not torch.equal(parents[1:], parents[:-1])
 
 
 def _greedy_tree_outputs(eager: bool) -> list[list[int]]:
@@ -95,7 +96,7 @@ def _greedy_tree_outputs(eager: bool) -> list[list[int]]:
             assert len(result.outputs[0].token_ids) == params.max_tokens
             outputs.append(list(result.outputs[0].token_ids))
             [(replays, changed)] = model.collective_rpc("read_tree_replays")
-            print(f"{length=}, {eager=}, {replays=}, siblings_changed={changed}")
+            print(f"{length=}, {eager=}, {replays=}, parents_changed={changed}")
             if eager:
                 assert replays == 0
             else:

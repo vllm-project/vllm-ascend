@@ -6,9 +6,10 @@ For each token, decay the parent's state, compute
 ``delta[:, None] * key[None, :]``, and project it onto the scaled query.
 The computation uses fp32; state pages support fp32 or bf16 storage.
 
-``init_state_indices`` selects the parent page and ``ssm_state_indices``
-selects the output page. Nodes must follow their parents. A continuation can
-keep the state on chip.
+``ssm_state_indices`` maps each request's logical nodes to physical pages.
+The root resumes at the last accepted column. Each child reads its parent
+column from ``init_state_columns`` and writes its own page. A continuation
+can keep the state on chip.
 
 ``actual_seq_lengths`` stores a base followed by per-row token counts, not
 cumulative endpoints. Active rows precede zero-length graph padding. Each
@@ -31,7 +32,7 @@ def _validate_inputs(
     g,
     actual_seq_lengths,
     ssm_state_indices,
-    init_state_indices,
+    init_state_columns,
     token_indices=None,
     out_indices=None,
 ):
@@ -44,7 +45,10 @@ def _validate_inputs(
     )
     assert actual_seq_lengths.dtype == torch.int32
     assert ssm_state_indices.dtype == torch.int32
-    assert init_state_indices.dtype == torch.int32
+    assert init_state_columns.dtype in (torch.int32, torch.int64)
+    assert ssm_state_indices.ndim == 2 and init_state_columns.shape == ssm_state_indices.shape
+    assert ssm_state_indices.shape[0] == actual_seq_lengths.numel() - 1
+    assert ssm_state_indices.stride(1) == init_state_columns.stride(1) == 1
     assert state.dtype in (torch.float32, torch.bfloat16)
     if g is not None:
         assert g.dtype == torch.float32, "gate must be FP32"
@@ -61,7 +65,7 @@ def _validate_inputs(
     assert state.shape[1] == NV and state.shape[2] == DV and state.shape[3] == DK
     assert beta.shape[0] >= T and (g is None or g.shape[0] >= T)
     assert NV % NK == 0, "GQA requires NV to be an integer multiple of NK"
-    assert ssm_state_indices.numel() >= T and init_state_indices.numel() >= T
+    assert ssm_state_indices.numel() >= T
     if token_indices is not None:
         assert out_indices is not None, "token indirection needs the output table too"
         assert token_indices.dtype in (torch.int32, torch.int64), "the token table must be integer"
@@ -82,7 +86,9 @@ def recurrent_gated_delta_rule_tree_kernel(
     out_ptr,
     seq_len_metadata_ptr,
     ssm_ptr,
-    init_ptr,
+    init_columns_ptr,
+    page_row_stride,
+    column_row_stride,
     tok_ptr,
     out_tok_ptr,
     scale,
@@ -130,7 +136,9 @@ def recurrent_gated_delta_rule_tree_kernel(
 
     # Root token's initial state page
     if T > 0:
-        init0 = tl.load(init_ptr + seq_start)
+        pages = ssm_ptr + batch * page_row_stride
+        columns = init_columns_ptr + batch * column_row_stride
+        init0 = tl.load(pages + tl.load(columns))
         state = tl.load(
             state_ptr + init0.to(tl.int64) * PAGE_STRIDE + page_in,
             mask=(m_v[:, None] & m_k[None, :]),
@@ -138,13 +146,9 @@ def recurrent_gated_delta_rule_tree_kernel(
         ).to(tl.float32)
         m_vk = m_v[:, None] & m_k[None, :]
 
-        ssm_prev = tl.full((), -1, tl.int32)
-
         for t in range(0, T):
-            # Direct scalar reads (independent of the recurrence chain, pipelinable)
             tok_t = seq_start + t
-            ssm_t = tl.load(ssm_ptr + tok_t)
-            init_t = tl.load(init_ptr + tok_t)
+            ssm_t = tl.load(pages + t)
             if HAS_IDX:
                 # ``tok_t`` is a cell of the caller's padded grid. The tables
                 # carry the packed token this cell reads (q/k/v/g/beta stay
@@ -160,16 +164,17 @@ def recurrent_gated_delta_rule_tree_kernel(
             dst_t64 = dst_t.to(tl.int64)
             beta_t = tl.load(beta_ptr + src_t * NV + head).to(tl.float32)
 
-            # Tree branch: parent page != previous token's write page -> reload from parent
-            if (t > 0) & (init_t != ssm_prev):
+            # A child of the preceding node can reuse its state in registers.
+            parent = tl.load(columns + t)
+            if (t > 0) & (parent != t - 1):
                 if SYNC_RELOAD:
                     tl.debug_barrier()
+                init_t = tl.load(pages + parent)
                 state = tl.load(
                     state_ptr + init_t.to(tl.int64) * PAGE_STRIDE + page_in,
                     mask=m_vk,
                     other=0.0,
                 ).to(tl.float32)
-            ssm_prev = ssm_t
 
             # Current token's q/k/v vectors
             qk_base = src_t64 * (NK * DK) + khead * DK
@@ -213,7 +218,7 @@ def npu_recurrent_gated_delta_rule_tree_triton(
     scale: float,
     actual_seq_lengths: torch.Tensor,
     ssm_state_indices: torch.Tensor,
-    init_state_indices: torch.Tensor,
+    init_state_columns: torch.Tensor,
     g: torch.Tensor | None = None,
     token_indices: torch.Tensor | None = None,
     out_indices: torch.Tensor | None = None,
@@ -223,7 +228,7 @@ def npu_recurrent_gated_delta_rule_tree_triton(
     SYNC_RELOAD=True,
     metadata_row_stride=0,
 ) -> torch.Tensor:
-    """Run per-node GDN recurrence using explicit parent and output state pages.
+    """Run per-node GDN recurrence using request-local parent columns.
 
     ``actual_seq_lengths`` is [base, len_0, len_1, ...]. The kernel accumulates
     these counts for packed inputs. A fixed metadata stride gives it the row
@@ -234,8 +239,7 @@ def npu_recurrent_gated_delta_rule_tree_triton(
     address q/k/v/g/beta and the output through integer tables instead of
     pre-gathered copies: position ``p`` of this call reads ``token_indices[p]``
     of the caller's packed q/k/v/g/beta and writes output row ``out_indices[p]``,
-    while ``state``/``ssm_state_indices``/``init_state_indices`` stay in this
-    call's own token order. They let a caller run the op directly on a padded
+    while page tables stay in request order. The caller can run directly on a padded
     token grid -- the GDN tree verify plan's ``token_indices``/``out_indices`` --
     with no gather, no scatter and no intermediate buffer. ``out`` must then
     span every row ``out_indices`` names.
@@ -265,7 +269,7 @@ def npu_recurrent_gated_delta_rule_tree_triton(
         raise ValueError("metadata_row_stride must be a nonnegative integer")
     if metadata_row_stride:
         cells = B * metadata_row_stride
-        if ssm_state_indices.numel() < cells or init_state_indices.numel() < cells:
+        if ssm_state_indices.numel() < cells or init_state_columns.numel() < cells:
             raise ValueError("state index tables must cover every fixed-width metadata row")
 
     has_idx = token_indices is not None or out_indices is not None
@@ -300,7 +304,7 @@ def npu_recurrent_gated_delta_rule_tree_triton(
         g,
         actual_seq_lengths,
         ssm_state_indices,
-        init_state_indices,
+        init_state_columns,
         token_indices,
         out_indices,
     )
@@ -321,7 +325,9 @@ def npu_recurrent_gated_delta_rule_tree_triton(
         out,
         actual_seq_lengths,
         ssm_state_indices,
-        init_state_indices,
+        init_state_columns,
+        ssm_state_indices.stride(0),
+        init_state_columns.stride(0),
         token_indices if has_idx else beta,  # never dereferenced when HAS_IDX=0
         out_indices if has_idx else beta,  # ditto
         float(scale),

@@ -19,12 +19,13 @@ Only tree rows receive GdnTreeSpecDecodeMetadata. The tree builders retain
 the per-group graph buffers and refresh them for each new topology.
 """
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
 from vllm.config import VllmConfig
+from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention
 from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
@@ -42,14 +43,13 @@ from vllm_ascend.utils import get_mamba_cache_mode
 from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import GDNTreeStep
 
 if TYPE_CHECKING:
-    from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention
     from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import (
         SharedGDNTreeMetadata,
         TreeVerifyPlan,
         TreeVerifyPlanBuffers,
     )
 
-    _GraphInputLayout = tuple[torch.Tensor, torch.Tensor, torch.Tensor, TreeVerifyPlanBuffers]
+    _GraphInputLayout = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
 
 
 def _get_shared_spec_setup(
@@ -98,53 +98,19 @@ def _tree_conv_width(kv_cache_spec: AttentionSpec, mamba_type, state_columns: in
     return tree_conv_width(mamba_type, tuple(shapes[0]), state_columns)
 
 
-def _pack_tree_rows_to_tokens(
-    table: torch.Tensor,
-    row_widths: torch.Tensor,
-    slots: int,
-) -> torch.Tensor:
-    """Pack a ``[rows, slots]`` tree table into token-major order.
-
-    The recurrent kernel reads ``ssm_state_indices`` and ``init_state_indices``
-    by global token offset (``ssmStateIndicesGm_.GetValue(seq_i)`` in
-    ``csrc/attention/recurrent_gated_delta_rule``), while the tree tables are
-    indexed as ``[row, node]``. Every row normally verifies the full
-    ``1 + budget = slots`` tokens, but the scheduler truncates the draft of a
-    request near ``max_model_len`` and the tree search can run out of candidates,
-    so the rows have to be laid out back to back: token ``p`` of the step takes
-    node ``p - start(row)`` of its row. The result keeps the ``[rows, slots]``
-    shape because the op receives ``reshape(-1)``, and only the slots past the
-    packed tokens hold ``NULL_BLOCK_ID`` -- the kernel never reaches them.
-    """
-    rows = table.shape[0]
-    widths = row_widths.to(device=table.device, dtype=torch.long).reshape(-1)
-    if widths.numel() != rows:
-        raise ValueError(f"got {widths.numel()} row widths for {rows} tree rows.")
-    starts = torch.cumsum(widths, dim=0) - widths
-    ends = starts + widths
-    positions = torch.arange(rows * slots, device=table.device)
-    token_rows = (positions.unsqueeze(1) >= ends.unsqueeze(0)).sum(dim=1).clamp(max=rows - 1)
-    token_cols = (positions - starts[token_rows]).clamp(max=slots - 1)
-    packed = table.reshape(-1).index_select(0, token_rows * slots + token_cols)
-    packed = packed.masked_fill(positions >= ends[-1], NULL_BLOCK_ID)
-    return packed.view(rows, slots)
-
-
 @dataclass
 class GdnTreeSpecDecodeMetadata(GDNSpecDecodeMetadata):
     """Speculative rows whose recurrent states follow tree parents."""
 
-    # Draft-tree only: per-token state page the recurrent kernel loads its
-    # initial state from, see spec_decode/tree/state_rollback.py. ``None``
-    # keeps the linear-chain behaviour of the kernel.
-    init_state_indices: torch.Tensor | None = None
+    # Root resume column and child parent columns in request order.
+    init_state_columns: torch.Tensor | None = None
     # Draft-tree only: conv tap rows and committed-history source columns.
     conv_window_rows: torch.Tensor | None = None
     conv_prefix_src: torch.Tensor | None = None
     # Draft-tree only: indexed verification over fixed-width token rows.
     verify_plan: "TreeVerifyPlan | None" = None
 
-    def convolve(self, layer: "AscendGatedDeltaNetAttention", qkv: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+    def convolve(self, layer: QwenGatedDeltaNetAttention, qkv: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
         """Use the ancestor window and committed prefix for each node."""
         from vllm_ascend.ops.triton.spec_decode.tree.tree_conv import tree_causal_conv1d_triton
 
@@ -164,7 +130,7 @@ class GdnTreeSpecDecodeMetadata(GDNSpecDecodeMetadata):
 
     def verify(
         self,
-        layer: "AscendGatedDeltaNetAttention",
+        layer: QwenGatedDeltaNetAttention,
         qkv: torch.Tensor,
         g: torch.Tensor,
         beta: torch.Tensor,
@@ -172,8 +138,7 @@ class GdnTreeSpecDecodeMetadata(GDNSpecDecodeMetadata):
         num_actual_tokens: int,
     ) -> torch.Tensor:
         """Prepare tree Q/K once and verify the speculative rows in packed token order."""
-        # The common attention module imports this metadata type for dispatch.
-        from vllm_ascend.attention.gdn import _flatten_recurrent_state_indices, _rearrange_decode_qkv
+        from vllm_ascend.attention.gdn import _rearrange_decode_qkv
 
         state = layer.kv_cache[1]
         key_dim, value_dim = layer.key_dim // layer.tp_size, layer.value_dim // layer.tp_size
@@ -182,6 +147,7 @@ class GdnTreeSpecDecodeMetadata(GDNSpecDecodeMetadata):
         )
         query, key = l2norm_fwd(query), l2norm_fwd(key)
         scale = key.shape[-1] ** -0.5
+        assert self.init_state_columns is not None
         if self.verify_plan is not None:
             return _verify_gdn_tree_indexed(
                 query,
@@ -191,6 +157,7 @@ class GdnTreeSpecDecodeMetadata(GDNSpecDecodeMetadata):
                 beta,
                 state,
                 state_indices,
+                self.init_state_columns,
                 scale=scale,
                 plan=self.verify_plan,
                 num_actual_tokens=num_actual_tokens,
@@ -198,7 +165,7 @@ class GdnTreeSpecDecodeMetadata(GDNSpecDecodeMetadata):
 
         from vllm_ascend.ops.gdn_tree_triton import npu_recurrent_gated_delta_rule_tree_triton
 
-        assert self.init_state_indices is not None and self.actual_seq_lengths is not None
+        assert self.actual_seq_lengths is not None
         return npu_recurrent_gated_delta_rule_tree_triton(
             query=query.squeeze(0),
             key=key.squeeze(0),
@@ -208,12 +175,8 @@ class GdnTreeSpecDecodeMetadata(GDNSpecDecodeMetadata):
             beta=beta.squeeze(0),
             scale=scale,
             actual_seq_lengths=self.actual_seq_lengths,
-            ssm_state_indices=_flatten_recurrent_state_indices(
-                state_indices,
-                query.shape[1],
-                self.spec_causal_conv1d.query_start_loc,
-            ),
-            init_state_indices=self.init_state_indices.reshape(-1),
+            ssm_state_indices=state_indices,
+            init_state_columns=self.init_state_columns,
         )
 
 
@@ -225,13 +188,14 @@ def _verify_gdn_tree_indexed(
     beta: torch.Tensor,
     ssm_state: torch.Tensor,
     state_indices: torch.Tensor,
+    init_state_columns: torch.Tensor,
     scale: float,
     plan: "TreeVerifyPlan",
     num_actual_tokens: int,
 ) -> torch.Tensor:
     """Verify a draft tree through one whole-tree indexed Triton call.
 
-    The plan supplies node, parent-state and output mappings over fixed-width
+    The plan supplies token and output mappings over fixed-width
     rows. Zero-length graph padding is skipped via ``actual_seq_lengths``.
 
     The kernel indexes packed q/k/v/g/beta and outputs directly, without
@@ -241,8 +205,9 @@ def _verify_gdn_tree_indexed(
         query: ``[1, tokens, nk, dk]`` in the packed token order of the step (the
             same for ``key``), ``value`` ``[1, tokens, nv, dv]``, ``g``/``beta``
             ``[1, tokens, nv]``.
-        state_indices: ``[rows, slots]`` packed ssm state table of this step,
+        state_indices: ``[rows, slots]`` physical page table of this step,
             used to check that ``plan`` belongs to this step.
+        init_state_columns: logical parent columns in the same request order.
         num_actual_tokens: first scratch row in the output after the real tokens.
 
     Returns:
@@ -276,8 +241,8 @@ def _verify_gdn_tree_indexed(
         scale=scale,
         actual_seq_lengths=plan.actual_seq_lengths,
         metadata_row_stride=plan.slots,
-        ssm_state_indices=plan.state_indices,
-        init_state_indices=plan.init_state_indices,
+        ssm_state_indices=state_indices,
+        init_state_columns=init_state_columns,
         token_indices=plan.token_indices,
         out_indices=plan.out_indices,
         out=out,
@@ -304,7 +269,7 @@ class AscendGdnTreeMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         # Draft-tree state layout, filled in by _resize_spec_buffers_for_tree;
         # ``None`` means the linear MTP chain (default).
         self.spec_tree_slots: int | None = None
-        self.spec_init_state_indices: torch.Tensor | None = None
+        self.spec_init_state_columns: torch.Tensor | None = None
         self.spec_conv_width: int | None = None
         self.spec_conv_window_rows: torch.Tensor | None = None
         self.spec_conv_prefix_src: torch.Tensor | None = None
@@ -319,8 +284,8 @@ class AscendGdnTreeMetadataBuilder(AscendGDNAttentionMetadataBuilder):
 
     def _reset_spec_decode_graph_inputs(self, graph_batch_size: int) -> None:
         super()._reset_spec_decode_graph_inputs(graph_batch_size)
-        if self.spec_init_state_indices is not None:
-            self.spec_init_state_indices[:graph_batch_size].fill_(NULL_BLOCK_ID)
+        if self.spec_init_state_columns is not None:
+            self.spec_init_state_columns[:graph_batch_size].fill_(NULL_BLOCK_ID)
         if self.spec_verify_plan_buffers is not None:
             self.spec_verify_plan_buffers.zero_lengths()
 
@@ -346,7 +311,7 @@ class AscendGdnTreeMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         if mamba_type is not None:
             validate_tree_state_slots(slots, mamba_type)
         self.spec_tree_slots = slots
-        self.spec_init_state_indices = torch.empty(
+        self.spec_init_state_columns = torch.empty(
             (self.decode_cudagraph_max_bs, slots), dtype=torch.int32, device=device
         )
         # ``attn_utils.get_kv_cache_spec`` widens the conv-state shape from the
@@ -411,8 +376,6 @@ class AscendGdnTreeMetadataBuilder(AscendGDNAttentionMetadataBuilder):
     def _build_tree_verify_plan(
         self,
         row_widths: torch.Tensor,
-        state_indices: torch.Tensor,
-        init_state_indices: torch.Tensor | None,
         scratch_base: int,
         shared_gdn_tree: "SharedGDNTreeMetadata | None" = None,
     ) -> "TreeVerifyPlan | None":
@@ -426,23 +389,21 @@ class AscendGdnTreeMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         ``row_widths`` has one entry per op row, i.e. including the padded rows of
         a graph batch (they have length 0 and the kernel skips them).
 
-        Both tables have to be in the packed token-major order of the step
-        (``_pack_tree_rows_to_tokens``), where ``table.reshape(-1)[p]`` is token
-        ``p`` of the step; the caller only builds a plan when that packing ran.
+        Page lookup is independent of token packing.
         """
-        if init_state_indices is None or self.spec_tree_slots is None:
+        if self.spec_tree_slots is None:
             return None
         from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import (
             GDN_TREE_DIRECT_VERIFY_MAX_SLOTS,
             compute_tree_verify_plan,
         )
 
-        if state_indices.shape[1] <= GDN_TREE_DIRECT_VERIFY_MAX_SLOTS:
+        if self.spec_tree_slots <= GDN_TREE_DIRECT_VERIFY_MAX_SLOTS:
             return None
         plan = (
-            shared_gdn_tree.bind_plan(state_indices, init_state_indices)
+            shared_gdn_tree.bind_plan()
             if shared_gdn_tree is not None
-            else compute_tree_verify_plan(row_widths, state_indices, init_state_indices, scratch_base)
+            else compute_tree_verify_plan(row_widths, self.spec_tree_slots, scratch_base)
         )
         if not self.use_full_cuda_graph:
             return plan
@@ -456,36 +417,22 @@ class AscendGdnTreeMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         plan.copy_into(graph_plan)
         return graph_plan
 
-    def _build_tree_init_state_indices(
+    def _build_tree_init_state_columns(
         self,
-        state_indices: torch.Tensor | None,
         num_accepted_tokens: torch.Tensor,
-        query_lens_cpu: torch.Tensor,
-        spec_sequence_masks_cpu: torch.Tensor,
+        spec_query_lens_cpu: torch.Tensor,
         tree_parents: torch.Tensor | None,
         tree_num_nodes: torch.Tensor | None,
         spec_sequence_indices: torch.Tensor,
-    ) -> torch.Tensor | None:
-        """Per-token state page each draft-tree node starts from.
-
-        The result keeps the ``[rows, slots]`` shape but is packed token-major,
-        because the recurrent kernel indexes the table by global token offset.
-        Returns ``None`` for the linear MTP chain, where the recurrent kernel
-        carries the state of the previous token in registers.
-        """
-        if self.spec_tree_slots is None or state_indices is None:
-            return None
+    ) -> torch.Tensor:
+        """Keep parent columns in request order even for shortened draft rows."""
+        assert self.spec_tree_slots is not None
         if tree_parents is None or tree_num_nodes is None:
             raise RuntimeError(
                 "draft-tree GDN state rollback needs the tree layout; "
                 "tree_parents/tree_num_nodes were not passed to build()."
             )
         slots = self.spec_tree_slots
-        # A row may verify fewer than ``1 + budget`` tokens: the scheduler
-        # truncates the draft of a request near ``max_model_len`` and the tree
-        # search can run out of candidates. The tables are packed token-major
-        # below, so only the per-row bounds matter here.
-        spec_query_lens_cpu = query_lens_cpu[spec_sequence_masks_cpu]
         if bool(((spec_query_lens_cpu < 1) | (spec_query_lens_cpu > slots)).any()):
             raise ValueError(
                 "draft-tree GDN state rollback needs 1 <= verified tokens <= "
@@ -494,16 +441,14 @@ class AscendGdnTreeMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             )
         # Lazy import: the tree spec-decode package imports this module.
         from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import (
-            compute_tree_init_state_indices,
+            compute_tree_init_state_columns,
         )
 
-        init_state_indices = compute_tree_init_state_indices(
-            state_indices,
-            num_accepted_tokens,
+        return compute_tree_init_state_columns(
+            num_accepted_tokens[: spec_sequence_indices.numel()],
             torch.index_select(tree_parents, 0, spec_sequence_indices),
             torch.index_select(tree_num_nodes, 0, spec_sequence_indices),
         )
-        return _pack_tree_rows_to_tokens(init_state_indices, spec_query_lens_cpu, slots)
 
     def _build_tree_conv_rows(
         self,
@@ -515,6 +460,7 @@ class AscendGdnTreeMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         prev_num_sampled: torch.Tensor | None = None,
         row_widths: torch.Tensor | None = None,
         conv_op_rows: int | None = None,
+        tree_depths: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor] | tuple[None, None]:
         """Conv tap table of every draft-tree node and the committed history.
 
@@ -559,6 +505,7 @@ class AscendGdnTreeMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             # padding rows the kernel reserves history for.
             (conv_op_rows if conv_op_rows is not None else rows) * (self.spec_conv_width - 1),
             row_widths=row_widths,
+            tree_depths=torch.index_select(tree_depths, 0, spec_sequence_indices) if tree_depths is not None else None,
         )
         prefix_src = compute_tree_prefix_source(
             torch.index_select(prev_path_node_ids, 0, spec_sequence_indices),
@@ -642,7 +589,7 @@ class GdnTreeBatch:
     shared: "SharedGDNTreeMetadata | None"
     step: GDNTreeStep | None
     setup: dict = field(init=False)
-    init_state_indices: torch.Tensor = field(init=False)
+    init_state_columns: torch.Tensor = field(init=False)
     conv_window_rows: torch.Tensor | None = field(init=False)
     conv_prefix_src: torch.Tensor | None = field(init=False)
 
@@ -699,7 +646,6 @@ class GdnTreeBatch:
         assert slots is not None
         assert metadata.num_accepted_tokens is not None and metadata.spec_state_indices_tensor is not None
         accepted = metadata.num_accepted_tokens
-        pages = metadata.spec_state_indices_tensor
         rows = metadata.num_spec_decodes
         op_rows = graph_request_count if pad else rows
         query_lens_cpu = query_start_loc_cpu.diff()
@@ -716,12 +662,10 @@ class GdnTreeBatch:
                 or not (widths.numpy() == shared.slots).all()
             ):
                 raise ValueError("shared GDN tree metadata requires complete speculative tree rows")
-            init = shared.bind_init_state_indices(pages)
+            init = shared.init_state_columns
             windows, prefix = shared.conv_window_rows, shared.conv_prefix_src
         else:
-            init = builder._build_tree_init_state_indices(
-                pages, accepted, query_lens_cpu, mask_cpu, self.parents, self.num_nodes, spec_rows
-            )
+            init = builder._build_tree_init_state_columns(accepted, widths, self.parents, self.num_nodes, spec_rows)
             windows, prefix = builder._build_tree_conv_rows(
                 accepted,
                 self.parents,
@@ -731,16 +675,13 @@ class GdnTreeBatch:
                 self.prev_num_sampled,
                 row_widths=widths,
                 conv_op_rows=op_rows,
+                tree_depths=self.step.depths if self.step is not None else None,
             )
-            if windows is not None:
-                pages = _pack_tree_rows_to_tokens(pages, widths, pages.shape[1])
-        metadata.spec_state_indices_tensor = pages
-        assert init is not None
         if pad:
             # A captured graph reads the same addresses even if the topology changes.
-            assert builder.spec_init_state_indices is not None
-            builder.spec_init_state_indices[:rows].copy_(init, non_blocking=True)
-            init = builder.spec_init_state_indices[:op_rows]
+            assert builder.spec_init_state_columns is not None
+            builder.spec_init_state_columns[:rows].copy_(init, non_blocking=True)
+            init = builder.spec_init_state_columns[:op_rows]
             init[rows:].fill_(NULL_BLOCK_ID)
             if windows is not None:
                 assert prefix is not None
@@ -749,7 +690,7 @@ class GdnTreeBatch:
                 builder.spec_conv_prefix_src[: prefix.size(0)].copy_(prefix, non_blocking=True)
                 windows = builder.spec_conv_window_rows[: op_rows * slots]
                 prefix = builder.spec_conv_prefix_src[:op_rows]
-        self.init_state_indices = init
+        self.init_state_columns = init
         self.conv_window_rows, self.conv_prefix_src = windows, prefix
 
     def attach(self, attn_metadata: GDNAttentionMetadata) -> None:
@@ -775,8 +716,6 @@ class GdnTreeBatch:
         if self.conv_window_rows is not None:
             verify_plan = builder._build_tree_verify_plan(
                 lengths[1:],
-                attn_metadata.spec_state_indices_tensor[:rows],
-                self.init_state_indices[:rows],
                 attn_metadata.num_actual_tokens,
                 self.shared,
             )
@@ -786,7 +725,7 @@ class GdnTreeBatch:
             use_native_2d_state_indices=base.use_native_2d_state_indices,
             use_upstream_conv=base.use_upstream_conv,
             actual_seq_lengths=lengths,
-            init_state_indices=self.init_state_indices,
+            init_state_columns=self.init_state_columns,
             conv_window_rows=self.conv_window_rows,
             conv_prefix_src=self.conv_prefix_src,
             verify_plan=verify_plan,
@@ -853,36 +792,29 @@ class AscendGdnTreeHostMetadataBuilder(AscendGdnTreeMetadataBuilder, AscendGDNHo
                 self.num_accepted_tokens is None
                 or self.spec_conv_prefix_src is None
                 or self.spec_conv_window_rows is None
-                or self.spec_init_state_indices is None
+                or self.spec_init_state_columns is None
             ):
                 return
             original = (
                 self.num_accepted_tokens,
                 self.spec_conv_prefix_src,
                 self.spec_conv_window_rows,
-                self.spec_verify_plan_buffers,
+                self.spec_init_state_columns,
             )
             key = (
                 self.spec_tree_slots,
                 self.spec_conv_width,
-                tuple((t.shape, t.stride(), t.device, t.dtype) for t in original[:3]),
+                tuple((t.shape, t.stride(), t.device, t.dtype) for t in original),
             )
+            # Logical topology is shared. Each group retains its own page table.
             if key not in common_buffers:
-                common_buffers[key] = tuple(torch.empty_like(t) for t in original[:3])
-            # One complete row already has the plan's exact packed token order.
-            # Every group keeps its own two physical page tables.
-            plan = replace(
-                self.spec_verify_plan_buffers,
-                state_indices=self.spec_state_indices_tensor[0],
-                init_state_indices=self.spec_init_state_indices[0],
-            )
-            accepted, prefix, windows = common_buffers[key]
-            self._tree_input_layouts = original, (accepted, prefix, windows, plan)
+                common_buffers[key] = tuple(torch.empty_like(t) for t in original)
+            self._tree_input_layouts = original, common_buffers[key]
         (
             self.num_accepted_tokens,
             self.spec_conv_prefix_src,
             self.spec_conv_window_rows,
-            self.spec_verify_plan_buffers,
+            self.spec_init_state_columns,
         ) = self._tree_input_layouts[int(active)]
         self._using_full_tree_inputs = active
         self._spec_verify_plan_views = None
@@ -929,23 +861,11 @@ class AscendGdnTreeHostMetadataBuilder(AscendGdnTreeMetadataBuilder, AscendGDNHo
             metadata.num_accepted_tokens.copy_(accepted)
             spec.conv_window_rows.copy_(tree.conv_window_rows)
             spec.conv_prefix_src.copy_(tree.conv_prefix_src)
+            spec.init_state_columns.copy_(tree.init_state_columns)
             if self._using_full_tree_inputs:
                 tree._written_graph_inputs.add(pool)
         spec.spec_causal_conv1d.cache_indices = metadata.spec_state_indices_tensor
-        if (
-            self._using_full_tree_inputs
-            and tree.page_batch is not None
-            and tree.page_batch.add(tree.init_state_columns, table, self, metadata)
-        ):
-            return metadata
-        pages = table[: tree.rows, : tree.slots]
-        init_pages = tree.bind_init_state_indices(pages)
-        metadata.spec_state_indices_tensor.copy_(pages)
-        spec.init_state_indices.copy_(init_pages)
-        if not self._using_full_tree_inputs:
-            page_grid = spec.verify_plan.state_indices.view(tree.rows, tree.slots)
-            page_grid.copy_(pages)
-            spec.verify_plan.init_state_indices.copy_(init_pages.reshape(-1))
+        metadata.spec_state_indices_tensor.copy_(table[: tree.rows, : tree.slots])
         return self._finalize_metadata(metadata)
 
     def build(
@@ -1011,7 +931,7 @@ class AscendGdnTreeHostMetadataBuilder(AscendGdnTreeMetadataBuilder, AscendGDNHo
                 metadata.num_spec_decodes == reusable_tree.rows
                 and metadata.num_prefills == metadata.num_decodes == 0
                 and metadata.spec_state_indices_tensor.shape == (reusable_tree.rows, reusable_tree.slots)
-                and spec.init_state_indices is not None
+                and spec.init_state_columns is not None
                 and spec.conv_window_rows is not None
                 and spec.conv_prefix_src is not None
                 and plan is not None
@@ -1021,6 +941,21 @@ class AscendGdnTreeHostMetadataBuilder(AscendGdnTreeMetadataBuilder, AscendGDNHo
                 self._full_tree_metadata = metadata
                 self._full_tree_request_id = reusable_tree.request_id
         return metadata
+
+
+class AscendTreeGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
+    """Use the Ascend Qwen layer for ordinary rows and verify speculative rows as a tree."""
+
+    def get_attn_backend(self) -> type["AscendGdnTreeFusedAttentionBackend"]:
+        return AscendGdnTreeFusedAttentionBackend
+
+    def _forward_spec(self, metadata, qkv, weights, g, beta):
+        spec = metadata.spec_decode_metadata
+        assert isinstance(spec, GdnTreeSpecDecodeMetadata)
+        qkv = spec.convolve(self, qkv, weights)
+        return spec.verify(
+            self, qkv, g, beta, metadata.spec_state_indices_tensor, metadata.num_actual_tokens
+        ).unsqueeze(0)
 
 
 class AscendGdnTreeFusedAttentionBackend(AscendGDNFusedAttentionBackend):

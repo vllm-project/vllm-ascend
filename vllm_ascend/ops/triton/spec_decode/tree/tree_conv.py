@@ -9,16 +9,9 @@ stores the current activations for the next step.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
 import torch
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.triton_utils import tl, triton
-
-if TYPE_CHECKING:
-    from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
-
-    from vllm_ascend.attention.gdn_attn_builder import AscendGDNHostMetadataBuilder
 
 # Channel blocks per request. The fused kernel walks a request's nodes in one
 # program, so the parallel dimension is the channels.
@@ -87,7 +80,7 @@ def _supports_tensor_layout(
     rows = query_start_loc.numel() - 1
     if rows < 1 or prefix_src.shape[0] < rows:
         return False
-    if cache_indices.dim() != 2 or not cache_indices.is_contiguous() or cache_indices.shape[0] < rows:
+    if cache_indices.dim() != 2 or cache_indices.stride(1) != 1 or cache_indices.shape[0] < rows:
         return False
     # The reserved node columns must hold every token, else a row would lose
     # tokens to the loop bound instead of being reported.
@@ -117,7 +110,7 @@ def _tree_conv_kernel(
     stride_weight_dim: tl.int64,
     stride_weight_column: tl.int64,
     history_rows,
-    cache_last,
+    cache_row_stride,
     token_last,
     nodes,
     conv_dim: tl.constexpr,
@@ -143,9 +136,8 @@ def _tree_conv_kernel(
     end = tl.load(query_start_loc_ptr + row + 1).to(tl.int64)
     # A zero-length row is a full-graph padding request: it owns no page.
     live = channel & (end > start)
-    # ``cache_indices`` is packed token-major, so a request's page sits at its
-    # first token. Padding rows may carry a null page; clamp for the address.
-    page = tl.maximum(tl.load(cache_ptr + tl.minimum(start, cache_last)).to(tl.int64), 0)
+    # The convolution owns column zero of the same request table as GDN.
+    page = tl.maximum(tl.load(cache_ptr + row * cache_row_stride).to(tl.int64), 0)
     base = state_ptr + page * stride_page + lane.to(tl.int64) * stride_dim
 
     # Anchor: stage every committed column in registers, then store. Two columns
@@ -162,13 +154,16 @@ def _tree_conv_kernel(
     if width > 4:
         source_3 = tl.load(prefix + 3).to(tl.int64)
         anchor_3 = tl.load(base + source_3 * stride_column, mask=live, other=0.0)
-    tl.store(base, anchor_0, mask=live)
+    # A root-only decode has no draft path for the sampler to commit. Advance
+    # its history here, retaining the original anchors for this convolution.
+    shift = tl.where(end - start == 1, 1, 0)
+    tl.store(base, anchor_0, mask=live & (shift == 0))
     if width > 2:
-        tl.store(base + stride_column, anchor_1, mask=live)
+        tl.store(base + (1 - shift) * stride_column, anchor_1, mask=live)
     if width > 3:
-        tl.store(base + 2 * stride_column, anchor_2, mask=live)
+        tl.store(base + (2 - shift) * stride_column, anchor_2, mask=live)
     if width > 4:
-        tl.store(base + 3 * stride_column, anchor_3, mask=live)
+        tl.store(base + (3 - shift) * stride_column, anchor_3, mask=live)
 
     # One weight vector per tap, reused across the nodes of this request.
     weight_0 = tl.load(weight_ptr + lane.to(tl.int64) * stride_weight_dim, mask=channel, other=0.0).to(tl.float32)
@@ -255,15 +250,14 @@ def _tree_conv_kernel(
             acc.to(out_ptr.dtype.element_ty),
             mask=node_live,
         )
-        # Keep this node's activation at column ``width - 1 + node``: the next
-        # step's anchor reads it as the accepted node's history. Columns past a
-        # row's nodes keep the previous step's values and are never read.
+        # A lone root becomes the last history column. Otherwise keep every
+        # node after the history until the sampler picks a branch.
         own = tl.load(
             x_ptr + token * stride_x_row + lane.to(tl.int64) * stride_x_dim,
             mask=node_live,
             other=0.0,
         )
-        tl.store(base + (width - 1 + node) * stride_column, own, mask=node_live)
+        tl.store(base + (width - 1 + node - shift) * stride_column, own, mask=node_live)
 
 
 def tree_causal_conv1d_triton(
@@ -287,13 +281,12 @@ def tree_causal_conv1d_triton(
     rows = query_start_loc.numel() - 1
     dim_stride, column_stride, columns = _state_layout(conv_state)
     channels = _channels_per_program(conv_dim)
-    cache = cache_indices.reshape(-1)
     out = torch.empty((tokens, conv_dim), dtype=x.dtype, device=x.device)
     _tree_conv_kernel[(rows, triton.cdiv(conv_dim, channels))](
         x,
         out,
         conv_state,
-        cache,
+        cache_indices,
         query_start_loc,
         window_rows,
         prefix_src,
@@ -309,9 +302,7 @@ def tree_causal_conv1d_triton(
         weight.stride(0),
         weight.stride(1),
         rows * (width - 1),
-        # Last addressable entry of the packed page table and of the token
-        # tables: padding rows still evaluate an address but store nothing.
-        cache.numel() - 1,
+        cache_indices.stride(0),
         tokens - 1,
         # Reserved node columns, bounded by the token count (a row cannot hold
         # more tokens than the whole batch).
@@ -324,83 +315,6 @@ def tree_causal_conv1d_triton(
         num_warps=_num_warps(channels),
     )
     return out
-
-
-# Refresh the private recurrent-state pages of compatible GDN groups in one launch.
-@triton.jit
-def _refresh_gdn_tree_state_page_indices_kernel(pointers, columns, SLOTS: tl.constexpr, BLOCK: tl.constexpr):
-    # Each program owns both outputs of one group, including their partial tail.
-    row = pointers + 3 * tl.program_id(0)
-    src = tl.load(row).to(tl.pointer_type(tl.int32))
-    dst = tl.load(row + 1).to(tl.pointer_type(tl.int32))
-    init = tl.load(row + 2).to(tl.pointer_type(tl.int32))
-    i = tl.arange(0, BLOCK)
-    parent = tl.load(columns + i, mask=i < SLOTS, other=0).to(tl.int32)
-    tl.store(dst + i, tl.load(src + i, mask=i < SLOTS, other=0), mask=i < SLOTS)
-    tl.store(init + i, tl.load(src + parent, mask=i < SLOTS, other=0), mask=i < SLOTS)
-
-
-class GDNTreePagePointers:
-    """Model-owned address table. Page values and logical parents change every step."""
-
-    def __init__(self):
-        self.signature = ()
-        self.pointers = None
-        self.buffers = ()
-
-    def refresh(self, columns, rows):
-        signature = tuple((src.data_ptr(), dst.data_ptr(), init.data_ptr()) for src, dst, init in rows)
-        if self.signature != signature:
-            outputs = [ptr for _, dst, init in signature for ptr in (dst, init)]
-            if len(set(outputs)) != len(outputs) or set(outputs).intersection(src for src, _, _ in signature):
-                raise ValueError("GDN groups require private output page tables")
-            host = torch.tensor(signature, device="cpu", dtype=torch.int64, pin_memory=True)
-            self.pointers = host.to(columns.device, non_blocking=True)
-            self.buffers = tuple(rows)  # Keep the allocations referenced by the device pointer table alive.
-            self.signature = signature
-        slots = columns.numel()
-        _refresh_gdn_tree_state_page_indices_kernel[(len(rows),)](
-            self.pointers, columns, slots, triton.next_power_of_2(slots), multibuffer=False, unit_flag=False
-        )
-
-
-class GDNTreePageBatch:
-    """One complete verification row; finish page writes before graph replay."""
-
-    def __init__(self, pointers: GDNTreePagePointers):
-        self.pointers = pointers
-        self.rows = []
-        self.finalizers = []
-
-    def add(self, columns, src, builder: AscendGDNHostMetadataBuilder, metadata: GDNAttentionMetadata) -> bool:
-        dst = metadata.spec_state_indices_tensor
-        init = metadata.spec_decode_metadata.init_state_indices
-        slots = columns.numel()
-        if (
-            src.device.type != "npu"
-            or not (src.device == columns.device == dst.device == init.device)
-            or not (src.dtype == dst.dtype == init.dtype == torch.int32)
-            or columns.dtype not in (torch.int64, torch.int32)
-            or slots < 2
-            or not (columns.shape == dst.shape == init.shape == (1, slots))
-            or src.ndim != 2
-            or src.shape[0] != 1
-            or src.shape[1] < slots
-            or not (src.stride(1) == columns.stride(1) == dst.stride(1) == init.stride(1) == 1)
-        ):
-            return False
-        self.rows.append((src, dst, init))
-        self.finalizers.append((builder, metadata))
-        return True
-
-    def finish(self, columns):
-        if self.rows:
-            self.pointers.refresh(columns, self.rows)
-            # Convolution finalization can read the newly written page indices.
-            for builder, metadata in self.finalizers:
-                builder._finalize_metadata(metadata)
-            self.rows.clear()
-            self.finalizers.clear()
 
 
 # Initial-state columns and short-convolution indices for uniform verification rows.

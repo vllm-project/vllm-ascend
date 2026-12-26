@@ -350,9 +350,7 @@
 /tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_fill_tree_attention_mask_triton.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
 /tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_fused_tree_commit.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
 /tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_npu_recurrent_gated_delta_rule_tree_triton.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
-/tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_prepare_tree_decode_inputs.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
 /tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_prepare_tree_spec_pos_seq_lens.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
-/tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_refresh_gdn_tree_state_page_indices.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
 /tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_tree_causal_conv1d_triton.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
 /tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_update_tree_acceptance_history.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
 /tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_verify_tree_greedy.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh

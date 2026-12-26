@@ -82,12 +82,8 @@ def _build_tree_best_first_kernel(
     values,
     slot_ids,
     out_tokens,
-    out_depths,
     out_parents,
     out_num_nodes_ptr,
-    out_visibility_ptr,
-    out_first,
-    out_sibling,
     budget,
     token_stride,
     DRAFT_DEPTH: tl.constexpr,
@@ -101,13 +97,10 @@ def _build_tree_best_first_kernel(
     values += req * DRAFT_DEPTH * NUM_CANDIDATES_PER_DEPTH * NUM_SORTED_CHILDREN
     slot_ids += req * DRAFT_DEPTH * NUM_CANDIDATES_PER_DEPTH * NUM_SORTED_CHILDREN
     lane = tl.arange(0, LANES)
-    word = tl.arange(0, LANES // 32)
     pending = tl.where(lane == 0, _add_edge(0.0, tl.load(values)), -float("inf"))
     prefixes = tl.full((LANES,), 0.0, tl.float32)
     cursors = tl.full((LANES,), 0, tl.int32)
-    first = tl.full((LANES,), -1, tl.int32)
     descriptor = tl.full((LANES,), 0, tl.int32)
-    masks = tl.full((LANES // 32, LANES), 0, tl.uint32)
     # Child row probabilities are sorted. Adding the same prefix preserves
     # this order. Rounded ties are resolved in favor of the earlier child.
     for node in tl.range(1, budget + 1):
@@ -132,42 +125,18 @@ def _build_tree_best_first_kernel(
         pending = tl.where(lane == node, child_score, tl.where(own, next_score, pending))
         cursors = tl.where(lane == node, row, tl.where(own, cursor + 1, cursors))
         prefixes = tl.where(lane == node, best, prefixes)
-        previous = tl.sum(tl.where(own, first, 0), 0)
-        first = tl.where(own, node, first)
-        # Parent IDs use the lane capacity as their radix. The final node
-        # never becomes a parent, even when its ID equals LANES.
-        record = depth * NUM_CANDIDATES_PER_DEPTH + slot + ID_BLOCK * (parent + LANES * (previous + 1))
+        # The parent always precedes the child. Only the edge and token
+        # survive the step, with token_index in the low bits.
+        record = depth * NUM_CANDIDATES_PER_DEPTH + slot + ID_BLOCK * parent
         descriptor = tl.where(lane == node - 1, record, descriptor)
-        inherited = tl.sum(tl.where(lane[None, :] + 1 == parent, masks, 0), 1).to(tl.uint32)
-        bit = tl.full((), 1, tl.uint32) << ((node - 1) % 32)
-        visible = inherited | tl.where(word == (node - 1) // 32, bit, 0)
-        masks = tl.where(lane[None, :] == node - 1, visible[:, None], masks)
 
     token_index = descriptor % ID_BLOCK
     all_tokens = tl.arange(0, ID_BLOCK)
     ids_ub = tl.load(ids + all_tokens, all_tokens < DRAFT_DEPTH * NUM_CANDIDATES_PER_DEPTH, other=0).to(tl.int32)
     valid = lane < budget
     tl.store(out_tokens + req * token_stride + lane, tl.gather(ids_ub, token_index, 0), valid)
-    tl.store(out_depths + req * budget + lane, token_index // NUM_CANDIDATES_PER_DEPTH + 1, valid)
-    tl.store(out_parents + req * budget + lane, descriptor // ID_BLOCK % LANES, valid)
+    tl.store(out_parents + req * budget + lane, descriptor // ID_BLOCK, valid)
     tl.store(out_num_nodes_ptr + req, budget)
-    out_first += req * (budget + 1)
-    out_sibling += req * (budget + 1)
-    tl.store(out_first + lane, first, valid)
-    tl.store(out_first + budget, -1)
-    sibling = descriptor // (ID_BLOCK * LANES) - 1
-    tl.store(out_sibling + lane, tl.where(lane == 0, -1, tl.gather(sibling, tl.maximum(lane - 1, 0), 0)), valid)
-    tl.store(out_sibling + budget, tl.sum(tl.where(lane == budget - 1, sibling, 0), 0))
-    bits = tl.arange(0, 32)
-    for w in tl.static_range(LANES // 32):
-        columns = w * 32 + bits
-        mask_word = tl.sum(tl.where(word[:, None] == w, masks, 0), 0).to(tl.uint32)
-        visibility = (mask_word[:, None] >> bits[None, :]) & 1
-        tl.store(
-            out_visibility_ptr + (req * budget + lane[:, None]) * budget + columns[None, :],
-            visibility,
-            valid[:, None] & (columns[None, :] < budget),
-        )
 
 
 def build_tree_from_sorted_child_scores(
@@ -180,12 +149,8 @@ def build_tree_from_sorted_child_scores(
         sorted_child_log_probs,
         sorted_child_candidate_slots,
         layout.tokens,
-        layout.depths,
         layout.parents,
         layout.num_nodes,
-        layout.visibility.view(torch.int8),
-        layout.first_child,
-        layout.next_sibling,
         budget,
         layout.tokens.stride(0),
         depth,

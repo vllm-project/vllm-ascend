@@ -18,29 +18,17 @@
 #
 from collections.abc import Sequence
 from dataclasses import dataclass, fields
-from typing import TYPE_CHECKING, TypedDict
+from typing import TypedDict
 
 import numpy as np
 import torch
-from vllm.triton_utils import triton
-from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
-from vllm_ascend.ops.triton.spec_decode.tree.input_prep import (
-    fused_tree_spec_prep,
-    prepare_tree_decode_inputs,
-    prepare_tree_spec_pos_seq_lens,
-)
+from vllm_ascend.ops.triton.spec_decode.tree.input_prep import prepare_tree_spec_pos_seq_lens
 from vllm_ascend.utils import vllm_version_is
-
-if TYPE_CHECKING:
-    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
-    from vllm.v1.worker.gpu.states import RequestState
-
-    from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeAcceptance, TreeLayout
 
 if not vllm_version_is("0.35.0"):
     from vllm.model_executor.layers.mamba.checkpoint import align_mamba_prefill_checkpoints
@@ -68,8 +56,6 @@ class AscendInputBuffers(InputBuffers):
         max_num_tokens: int,
         device: torch.device,
         use_upstream_inputs: bool = False,
-        *,
-        tree_enabled: bool = False,
     ):
         super().__init__(
             max_num_reqs,
@@ -103,8 +89,6 @@ class AscendInputBuffers(InputBuffers):
         # Logical (request count, token count), scoped to PIECEWISE dummy execution.
         # None keeps the default layout for other dummy/capture paths.
         self.dummy_batch_shape: tuple[int, int] | None = None
-        # Siblings share RoPE positions but keep separate KV slots.
-        self.kv_cache_positions = torch.empty_like(self.positions) if tree_enabled else None
 
 
 @dataclass
@@ -116,10 +100,11 @@ class AscendInputBatch(InputBatch):
     # InputBatch gained max_query_len default field,
     # requiring the child's first field to also have a default.
     seq_lens_np: np.ndarray = None  # type: ignore[assignment, no-redef]
-    tree_layout: "TreeLayout | None" = None
-    kv_cache_positions: torch.Tensor | None = None
-    tree_acceptance: "TreeAcceptance | None" = None
-    tree_target_graph_desc: "BatchExecutionDescriptor | None" = None
+    spec_tree_parents: torch.Tensor | None = None
+    spec_tree_num_nodes: torch.Tensor | None = None
+    spec_tree_depths: torch.Tensor | None = None
+    spec_tree_path: torch.Tensor | None = None
+    spec_tree_hidden_states: tuple[torch.Tensor, ...] = ()
     # attn_state is used to build attention metadata.
     attn_state: AscendAttentionState | None = None
     is_dummy: bool = False
@@ -183,77 +168,50 @@ class AscendInputBatch(InputBatch):
         )
 
 
-@dataclass
-class SpecTreeInputs:
-    """Prepare target inputs from request-indexed proposals in the current batch order."""
+class AscendSpecTreeInputs:
+    """Gather request parents and adjust RoPE after vLLM assigns linear KV slots.
 
-    tree_layout: "TreeLayout"
-    buffers: AscendInputBuffers
+    Parent columns exclude the root, but parent IDs include it as node zero.
+    Only the speculator's parent IDs and valid counts survive across steps.
+    """
 
-    @property
-    def block_t(self) -> int:
-        # One root row precedes the proposal in each target query.
-        return triton.next_power_of_2(1 + self.tree_layout.parents.shape[1])
+    def __init__(self, parents_by_req: torch.Tensor, num_nodes_by_req: torch.Tensor):
+        self.parents_by_req = parents_by_req
+        self.num_nodes_by_req = num_nodes_by_req
+        self.parents = torch.empty_like(parents_by_req)
+        self.depths = torch.empty_like(parents_by_req)
+        self.num_nodes = torch.empty_like(num_nodes_by_req)
+        self.chain = torch.arange(parents_by_req.shape[1], dtype=torch.int32, device=parents_by_req.device)
+        self.chain_depths = self.chain + 1
+        self.no_nodes = torch.zeros_like(num_nodes_by_req)
 
-    def register_warmup(self, num_new_sampled_tokens: int) -> None:
-        fused_tree_spec_prep.register_warmup(
-            draft_tokens_stride=self.tree_layout.tokens.stride(0),
-            tree_depths_stride=self.tree_layout.depths.stride(0),
-            max_num_reqs=self.buffers.seq_lens.shape[0],
-            num_new_sampled_tokens=num_new_sampled_tokens,
-            block_t=self.block_t,
-        )
+    def register_warmup(self) -> None:
+        prepare_tree_spec_pos_seq_lens.register_warmup(budget=self.parents.shape[1])
 
-    def prepare_decode_inputs(
-        self,
-        req_states: "RequestState",
-        idx_mapping: torch.Tensor,
-        cu_num_logits: torch.Tensor,
-        query_start_loc: torch.Tensor,
-        total_num_logits: int,
-        num_new_sampled_tokens: int,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        buffers = self.buffers
-        return prepare_tree_decode_inputs(
-            idx_mapping,
-            cu_num_logits,
-            query_start_loc,
-            req_states.num_computed_tokens.gpu,
-            req_states.prefill_len.gpu,
-            req_states.last_sampled_tokens,
-            self.tree_layout.tokens,
-            self.tree_layout.depths,
-            buffers.positions,
-            buffers.kv_cache_positions,
-            buffers.seq_lens,
-            buffers.input_ids,
-            total_num_logits,
-            num_new_sampled_tokens,
-            block_t=self.block_t,
-        )
-
-    def prepare_positions(
-        self,
-        idx_mapping: torch.Tensor,
-        query_start_loc: torch.Tensor,
-        num_computed_tokens: torch.Tensor,
-        is_prefilling_np: np.ndarray,
-    ) -> None:
-        buffers = self.buffers
-        is_prefilling = async_copy_to_gpu(torch.from_numpy(is_prefilling_np), device=buffers.positions.device)
-        prepare_tree_spec_pos_seq_lens(
-            idx_mapping,
-            query_start_loc,
-            is_prefilling,
-            num_computed_tokens,
-            self.tree_layout.depths,
-            buffers.positions,
-            buffers.kv_cache_positions,
-            buffers.seq_lens,
-        )
-
-    def populate_batch(self, input_batch: AscendInputBatch, batch_desc: "BatchExecutionDescriptor") -> None:
-        input_batch.tree_target_graph_desc = batch_desc
-        input_batch.tree_layout = self.tree_layout[input_batch.idx_mapping]
-        assert self.buffers.kv_cache_positions is not None
-        input_batch.kv_cache_positions = self.buffers.kv_cache_positions[: input_batch.num_tokens_after_padding]
+    def apply(self, input_batch: AscendInputBatch, dummy_run: bool) -> None:
+        """Map scheduled drafts to the current batch without touching token IDs or KV slots."""
+        if dummy_run:
+            # Dummy inputs have no request slots and already use linear RoPE.
+            return
+        rows = input_batch.num_reqs
+        if input_batch.num_draft_tokens == 0:
+            # Root-only decodes still need the previous step's accepted GDN page.
+            input_batch.spec_tree_parents = self.chain.expand(rows, -1)
+            input_batch.spec_tree_num_nodes = self.no_nodes[:rows]
+            input_batch.spec_tree_depths = self.chain_depths.expand(rows, -1)
+        else:
+            prepare_tree_spec_pos_seq_lens(
+                self.parents_by_req,
+                self.num_nodes_by_req,
+                input_batch.idx_mapping[:rows],
+                input_batch.query_start_loc,
+                input_batch.cu_num_logits,
+                input_batch.positions,
+                self.parents,
+                self.num_nodes,
+                self.depths,
+            )
+            input_batch.spec_tree_parents = self.parents[:rows]
+            input_batch.spec_tree_num_nodes = self.num_nodes[:rows]
+            input_batch.spec_tree_depths = self.depths[:rows]
+        update_cos_sin(input_batch.positions)

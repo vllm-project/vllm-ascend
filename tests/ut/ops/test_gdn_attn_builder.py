@@ -57,8 +57,10 @@ from vllm_ascend.ops.triton.fla.utils import (
 from vllm_ascend.ops.triton.mamba import cached_decode as cached_decode_module
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
-from vllm_ascend.worker.v2.model_states.tree_mamba_hybrid import AscendTreeMambaHybridModelState, _tree_decode_rows
+from vllm_ascend.worker.v2.model_states.tree_mamba_hybrid import AscendTreeMambaHybridModelState
+from vllm_ascend.worker.v2.spec_decode.tree.commit import AscendMambaCommit
 from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import GDNTreeStep
+from vllm_ascend.worker.v2.spec_decode.tree.verify_state import _tree_decode_rows
 
 
 def test_gdn_selects_tree_backend_only_for_tree_models():
@@ -67,8 +69,8 @@ def test_gdn_selects_tree_backend_only_for_tree_models():
     assert AscendGatedDeltaNetAttention.get_attn_backend(layer) is ascend_gdn.AscendGDNRecoverSSMAttentionBackend
     layer.use_gdn_recoverssm = False
     assert AscendGatedDeltaNetAttention.get_attn_backend(layer) is ascend_gdn.AscendGDNFusedAttentionBackend
-    config.additional_config["tree_spec_config"] = {"budget": 32}
-    assert AscendGatedDeltaNetAttention.get_attn_backend(layer) is gdn_tree.AscendGdnTreeFusedAttentionBackend
+    tree = object.__new__(gdn_tree.AscendTreeGatedDeltaNetAttention)
+    assert tree.get_attn_backend() is gdn_tree.AscendGdnTreeFusedAttentionBackend
 
 
 @pytest.mark.parametrize("builder_cls", [gdn_tree.AscendGdnTreeMetadataBuilder, AscendGdnTreeHostMetadataBuilder])
@@ -115,8 +117,8 @@ def test_tree_build_rebinds_parents_and_clears_padded_state(builder_cls, monkeyp
         assert tree.use_upstream_recurrent
         assert tree.actual_seq_lengths.tolist() == [0, 3, 0]
         assert tree.actual_seq_lengths.data_ptr() == builder.spec_actual_seq_lengths.data_ptr()
-        assert tree.init_state_indices.data_ptr() == builder.spec_init_state_indices.data_ptr()
-        assert tree.init_state_indices.tolist() == [[11, 10, 10 + parent], [NULL_BLOCK_ID] * 3]
+        assert tree.init_state_columns.data_ptr() == builder.spec_init_state_columns.data_ptr()
+        assert tree.init_state_columns.tolist() == [[1, 0, parent], [NULL_BLOCK_ID] * 3]
         assert tree.conv_window_rows.data_ptr() == builder.spec_conv_window_rows.data_ptr()
         assert builder._decode_layout_metadata is None
         if isinstance(builder, AscendGDNHostMetadataBuilder):
@@ -127,7 +129,7 @@ def test_tree_build_rebinds_parents_and_clears_padded_state(builder_cls, monkeyp
     prefill = create_common_attn_metadata(BatchSpec([4], [4]), 16, device)
     metadata = builder.build(0, prefill, num_decode_draft_tokens_cpu=torch.tensor([-1], dtype=torch.int32))
     assert metadata.spec_decode_metadata is None
-    assert builder.spec_init_state_indices[0].tolist() == [NULL_BLOCK_ID] * 3
+    assert builder.spec_init_state_columns[0].tolist() == [NULL_BLOCK_ID] * 3
     assert builder.spec_query_start_loc[:2].tolist() == [0, 0]
 
 
@@ -157,11 +159,10 @@ def test_tree_root_only_resumes_accepted_branch(drafts):
     builder.spec_conv_window_rows = torch.empty(0)
     parents = torch.zeros((len(widths), 2), dtype=torch.int32)
     nodes = torch.full((len(widths),), 2, dtype=torch.int32)
-    pages = torch.arange(10, 10 + 3 * len(rows)).view(-1, 3)
     cursor = torch.full((len(rows),), 3, dtype=torch.int32)  # accepted sibling 2
     mask = torch.from_numpy(split["mask_np"])
-    init = builder._build_tree_init_state_indices(pages, cursor, starts.diff(), mask, parents, nodes, rows)
-    assert init.flatten()[0] == pages[0, 2]
+    init = builder._build_tree_init_state_columns(cursor, starts.diff()[mask], parents, nodes, rows)
+    assert init[:, 0].tolist() == [2] * len(rows)
 
     path = torch.tensor([[2, -1]], dtype=torch.int32).expand(len(widths), -1)
     sampled = torch.full((len(widths),), 2, dtype=torch.int32)
@@ -184,24 +185,18 @@ def test_tree_verify_plan_refreshes_ragged_rows_in_graph_buffers(budget):
     builder._spec_verify_plan_views = None
     builder._allocate_tree_verify_plan_buffers(torch.device("cpu"), slots)
 
-    pages = torch.arange(3 * slots, dtype=torch.int32).view(3, slots)
-    plan = builder._build_tree_verify_plan(torch.full((3,), slots), pages, pages + 100, pages.numel())
+    plan = builder._build_tree_verify_plan(torch.full((3,), slots), 3 * slots)
     assert plan.actual_seq_lengths.tolist() == [0, slots, slots, slots]
     assert plan.token_indices.tolist() == list(range(3 * slots))
 
-    # A short first row pushes the next packed root into the first physical
-    # row of the input tables. The last graph row is now entirely padding.
-    refreshed = builder._build_tree_verify_plan(torch.tensor([2, 1, 0]), pages + 10, pages + 20, scratch_base=7)
+    # Packed QKV moves when the first row shrinks. The last row becomes padding.
+    refreshed = builder._build_tree_verify_plan(torch.tensor([2, 1, 0]), scratch_base=7)
     assert refreshed is plan
     assert plan.actual_seq_lengths.tolist() == [0, 2, 1, 0]
     live = [0, 1, slots]
     padding = [i for i in range(3 * slots) if i not in live]
     assert plan.token_indices[live].tolist() == plan.out_indices[live].tolist() == [0, 1, 2]
-    assert plan.state_indices[live].tolist() == [10, 11, 12]
-    assert plan.init_state_indices[live].tolist() == [20, 21, 22]
     assert (plan.token_indices[padding] == 0).all()
-    assert (plan.state_indices[padding] == -1).all()
-    assert (plan.init_state_indices[padding] == -1).all()
     assert plan.out_indices[padding].tolist() == [7 + i for i in padding]
 
 
@@ -217,20 +212,23 @@ def test_tree_step_shares_only_current_batch():
     assert gdn_tree._get_shared_spec_setup(starts, drafts, 2, next_step)["spec_indices_np"].tolist() == [0]
 
 
-def test_sampling_failure_clears_acceptance_before_next_prefill():
+def test_tree_commit_skips_one_linear_cursor_update():
     state = object.__new__(AscendTreeMambaHybridModelState)
-    step = SimpleNamespace(input_batch=SimpleNamespace(tree_acceptance=None))
-    with patch.object(AscendMambaHybridModelState, "postprocess_state") as fallback:
-        with pytest.raises(RuntimeError, match="sampling failed"), state.tree_sampling(step):
-            step.input_batch.tree_acceptance = sentinel.acceptance
-            state.postprocess_state(sentinel.rows, 1)
-            fallback.assert_not_called()
-            raise RuntimeError("sampling failed")
-        assert step.input_batch.tree_acceptance is None
-        assert state.tree_sampling_step is None
-        with state.tree_sampling(step):
-            state.postprocess_state(sentinel.rows, 0)
-        fallback.assert_called_once_with(sentinel.rows, 0, None)
+    mamba = AscendMambaCommit(torch.tensor([4], dtype=torch.int32), 3)
+    state.tree_state = SimpleNamespace(mamba=mamba)
+    rows = torch.tensor([0])
+    mamba.committed = rows
+    with (
+        patch.object(AscendMambaHybridModelState, "postprocess_state") as fallback,
+        patch("vllm_ascend.worker.v2.spec_decode.tree.commit.update_tree_acceptance_history_") as clear,
+    ):
+        state.postprocess_state(rows, 2)
+        fallback.assert_not_called()
+        clear.assert_not_called()
+        # A linear step may reuse the same mapping buffer.
+        state.postprocess_state(rows, 0)
+        clear.assert_called_once_with(mamba.prev_path, mamba.prev_sampled, rows)
+        fallback.assert_called_once_with(rows, 0, None)
 
 
 def test_full_tree_metadata_refresh_uses_current_mamba_cache_config(monkeypatch):
@@ -252,8 +250,7 @@ def test_full_tree_metadata_refresh_uses_current_mamba_cache_config(monkeypatch)
         conv_window_rows=torch.tensor([[0, 0], [0, 1], [0, 2]], dtype=torch.int32),
         conv_prefix_src=torch.tensor([0], dtype=torch.int32),
         _written_graph_inputs=set(),
-        page_batch=None,
-        bind_init_state_indices=lambda table: table[:, [0, 0, 1]],
+        init_state_columns=torch.tensor([[1, 0, 1]], dtype=torch.int32),
     )
     accepted = torch.tensor([2], dtype=torch.int32)
     builder.num_accepted_tokens = torch.zeros_like(accepted)
@@ -261,7 +258,7 @@ def test_full_tree_metadata_refresh_uses_current_mamba_cache_config(monkeypatch)
         conv_window_rows=torch.zeros_like(tree.conv_window_rows),
         conv_prefix_src=torch.zeros_like(tree.conv_prefix_src),
         spec_causal_conv1d=SimpleNamespace(cache_indices=None),
-        init_state_indices=torch.zeros_like(pages),
+        init_state_columns=torch.zeros_like(pages),
     )
     builder._full_tree_metadata = SimpleNamespace(
         num_accepted_tokens=builder.num_accepted_tokens,
@@ -273,7 +270,7 @@ def test_full_tree_metadata_refresh_uses_current_mamba_cache_config(monkeypatch)
 
     assert metadata is builder._full_tree_metadata
     torch.testing.assert_close(metadata.spec_state_indices_tensor, pages)
-    torch.testing.assert_close(spec.init_state_indices, torch.tensor([[7, 7, 11]], dtype=torch.int32))
+    torch.testing.assert_close(spec.init_state_columns, tree.init_state_columns)
     torch.testing.assert_close(metadata.num_accepted_tokens, accepted)
     torch.testing.assert_close(spec.conv_window_rows, tree.conv_window_rows)
     assert spec.spec_causal_conv1d.cache_indices is metadata.spec_state_indices_tensor
@@ -281,10 +278,12 @@ def test_full_tree_metadata_refresh_uses_current_mamba_cache_config(monkeypatch)
     # A refreshed descriptor must read the current mode when selecting pages.
     builder.vllm_config.cache_config.enable_prefix_caching = True
     aligned_pages = torch.tensor([[3, 5, 13, 17]], dtype=torch.int32)
+    tree._written_graph_inputs.clear()
+    tree.init_state_columns[0, 0] = 2
     refreshed = builder.try_refresh_tree_group(aligned_pages, torch.tensor([32], dtype=torch.int32), tree, accepted)
     assert refreshed is metadata
     torch.testing.assert_close(refreshed.spec_state_indices_tensor, aligned_pages[:, 1:])
-    torch.testing.assert_close(spec.init_state_indices, torch.tensor([[5, 5, 13]], dtype=torch.int32))
+    torch.testing.assert_close(spec.init_state_columns, tree.init_state_columns)
 
 
 @pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])

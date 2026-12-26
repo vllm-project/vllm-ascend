@@ -229,22 +229,23 @@ class AscendTreeVerifyFA3AttentionMetadataBuilder(AscendFlashAttentionMetadataBu
     ) -> AscendFlashAttentionMetadata:
         common = common_attn_metadata
         offsets = common.query_start_loc_cpu[: common.num_reqs + 1]
-        visibility = common.tree_visibility
+        parents = common.spec_tree_parents
         if common.for_cudagraph_capture:
             # Target FULL descriptors are uniform. Metadata is prepared before
             # the forward context, and seq_lens can already be on the device.
             verify = (offsets.diff() == self.capture_query_len).tolist()
             if any(verify):
-                eye = torch.eye(self.capture_query_len - 1, dtype=torch.bool, device=self.device)
-                visibility = eye.expand(common.num_reqs, -1, -1)
+                parents = torch.zeros(
+                    (common.num_reqs, self.capture_query_len - 1), dtype=torch.int32, device=self.device
+                )
         elif common.tree_verify_mask_cpu is not None:
             verify = common.tree_verify_mask_cpu[: common.num_reqs].tolist()
         else:
             verify = []
         if not any(verify):
             return super().build(common_prefix_len, common, fast_build)
-        if visibility is None or visibility.shape[0] < len(verify):
-            raise ValueError("Tree FA3 verification requires visibility for every real request")
+        if parents is None or parents.shape[0] < len(verify):
+            raise ValueError("Tree FA3 verification requires parent IDs for every real request")
 
         metadata = super().build(common_prefix_len, common.replace(causal=False), fast_build)
         # Match FA3's active prefix, which can exclude padded requests.
@@ -267,12 +268,10 @@ class AscendTreeVerifyFA3AttentionMetadataBuilder(AscendFlashAttentionMetadataBu
             start, end = int(offsets[row]), int(offsets[row + 1])
             if start == end:
                 continue
-            if verify[row] and end - start > visibility.shape[1] + 1:
-                raise ValueError("Tree FA3 query exceeds the visibility table")
+            if verify[row] and end - start > parents.shape[1] + 1:
+                raise ValueError("Tree FA3 query exceeds the parent table")
             block = flat[start:end].view(1, 1, end - start, flat.shape[1])
-            fill_tree_attention_mask_triton(
-                block, visibility[row : row + 1], roots[row : row + 1], causal=not verify[row]
-            )
+            fill_tree_attention_mask_triton(block, parents[row : row + 1], roots[row : row + 1], causal=not verify[row])
         # Block only this bucket's padding. Each live row was fully overwritten.
         flat[int(offsets[real]) : metadata.num_input_tokens].fill_(1)
         metadata.fa3_tree_mask = flat[:total_q]

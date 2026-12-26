@@ -5,7 +5,7 @@ from heapq import heappop, heappush
 
 import torch
 
-from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeLayout
+from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeProposal
 
 
 def i32(values):
@@ -13,15 +13,7 @@ def i32(values):
 
 
 def empty_layout(rows, budget):
-    return TreeLayout(
-        tokens=torch.empty((rows, budget), dtype=torch.int32, device="npu"),
-        depths=torch.empty((rows, budget), dtype=torch.int32, device="npu"),
-        parents=torch.empty((rows, budget), dtype=torch.int32, device="npu"),
-        num_nodes=torch.empty(rows, dtype=torch.int32, device="npu"),
-        visibility=torch.empty((rows, budget, budget), dtype=torch.bool, device="npu"),
-        first_child=torch.empty((rows, budget + 1), dtype=torch.int32, device="npu"),
-        next_sibling=torch.empty((rows, budget + 1), dtype=torch.int32, device="npu"),
-    )
+    return TreeProposal.for_tokens(torch.empty((rows, budget), dtype=torch.int32, device="npu"))
 
 
 def reference_tree(ids, scores, slots, budget, child_count):
@@ -34,30 +26,18 @@ def reference_tree(ids, scores, slots, budget, child_count):
                 heappush(pending, (-child_score, parent, rank, depth, slots[depth][slot][rank]))
 
     expand(0, 0, 0, 0.0)
-    tokens, depths, parents = [], [], []
-    children = [[] for _ in range(budget + 1)]
+    tokens, parents = [], []
     for node in range(1, budget + 1):
         neg_score, parent, _, depth, slot = heappop(pending)
         tokens.append(ids[depth][slot])
-        depths.append(depth + 1)
         parents.append(parent)
-        children[parent].append(node)
         expand(node, depth + 1, slot, -neg_score)
 
-    visibility = torch.eye(budget, dtype=torch.bool)
-    for row, parent in enumerate(parents):
-        while parent:
-            visibility[row, parent - 1] = True
-            parent = parents[parent - 1]
-    first = [siblings[-1] if siblings else -1 for siblings in children]
-    sibling = [-1] * (budget + 1)
-    for siblings in children:
-        for previous, current in zip(siblings, siblings[1:]):
-            sibling[current] = previous
-    return tokens, depths, parents, visibility, first, sibling
+    return tokens, parents
 
 
 def assert_tree_row(layout, row, expected):
-    fields = (layout.tokens, layout.depths, layout.parents, layout.visibility, layout.first_child, layout.next_sibling)
+    assert layout.num_nodes[row].item() == len(expected[0])
+    fields = (layout.tokens, layout.parents)
     for actual, reference in zip(fields, expected, strict=True):
         torch.testing.assert_close(actual[row].cpu(), torch.as_tensor(reference, dtype=actual.dtype), atol=0, rtol=0)

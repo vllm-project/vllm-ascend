@@ -498,7 +498,7 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     # into its per-group tensors. ``None`` when the step is not PCP-partitioned.
     pcp_context: "AscendPCPAttentionContext | None" = None
     pcp_cache_group_idx: int | None = None
-    tree_visibility: torch.Tensor | None = None
+    spec_tree_parents: torch.Tensor | None = None
     # Real requests only. GDN may mark padded graph rows as speculative too.
     tree_verify_mask_cpu: torch.Tensor | None = None
     for_cudagraph_capture: bool = False
@@ -587,7 +587,7 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
             replay_start=_slice_reqs(self.replay_start),
             req_ids_tensor=_slice_reqs(self.req_ids_tensor),
             token_to_req=(self.token_to_req[:num_actual_tokens] if self.token_to_req is not None else None),
-            tree_visibility=_slice_reqs(self.tree_visibility),
+            spec_tree_parents=_slice_reqs(self.spec_tree_parents),
             tree_verify_mask_cpu=_slice_reqs(self.tree_verify_mask_cpu),
             for_cudagraph_capture=self.for_cudagraph_capture,
         )

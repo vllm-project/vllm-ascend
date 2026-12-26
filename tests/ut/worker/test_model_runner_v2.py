@@ -966,7 +966,8 @@ def _make_tree_sampling_runner(async_scheduling=False):
     runner.model_state.num_new_sampled_tokens_per_step = 1
     runner.speculator = Mock(spec=AscendDFlash2TreeSpeculator, draft_logits=None)
     runner.speculator.tree_shape = SimpleNamespace(target_verification_width=33)
-    runner.speculator.request_tree = Mock()
+    runner.speculator.spec_tree_parents = torch.zeros((2, 32), dtype=torch.int32)
+    runner.speculator.spec_tree_num_nodes = torch.zeros(2, dtype=torch.int32)
     return runner
 
 
@@ -974,11 +975,12 @@ def _make_tree_sampling_runner(async_scheduling=False):
 def test_tree_verifier_uses_loaded_proposals_and_target_sampler(async_scheduling):
     runner = _make_tree_sampling_runner(async_scheduling)
     target_sampler = runner.sampler
-    with patch("vllm_ascend.worker.v2.input_batch.SpecTreeInputs.register_warmup"):
+    with patch("vllm_ascend.worker.v2.input_batch.AscendSpecTreeInputs.register_warmup"):
         runner._init_tree_sampling()
 
-    assert runner.spec_tree.tree_layout is runner.speculator.request_tree
-    assert runner.spec_tree.buffers is runner.input_buffers
+    assert runner.spec_tree.parents_by_req is runner.speculator.spec_tree_parents
+    assert runner.spec_tree.num_nodes_by_req is runner.speculator.spec_tree_num_nodes
+    assert runner.model_state.spec_tree is runner.spec_tree
     assert isinstance(runner.rejection_sampler, TreeRejectionSampler)
     assert runner.rejection_sampler.sampler is runner.sampler is target_sampler
     assert runner.rejection_sampler.async_scheduling is async_scheduling

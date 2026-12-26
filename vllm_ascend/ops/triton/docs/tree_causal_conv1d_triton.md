@@ -16,7 +16,7 @@
 | `x` | Input | Packed token activations | BF16, FP16 or FP32 | `[T,F]` |
 | `weight` | Input | Per-channel tap coefficients | Floating point | `[F,W]` |
 | `conv_state` | Input/Output | History and node columns on each of `P` pages | Same as `x` | `[P,F,C]` or `[P,C,F]` |
-| `cache_indices` | Input | Packed page map indexed at the first token of each row | INT32 or INT64 | Contiguous matrix |
+| `cache_indices` | Input | Request page table shared with recurrence, using column zero | INT32 or INT64 | `[R,slots]` with unit column stride |
 | `query_start_loc` | Input | Exclusive packed token offsets | INT32 or INT64 | `[R+1]` |
 | `window_rows` | Input | Virtual history or activation row for each tap | INT32 | `[T,W]` or more rows |
 | `prefix_src` | Input | Cache columns for the anchored history | INT32 | `[R,W-1]` or more rows |
@@ -28,6 +28,7 @@
 
 - Use `2 <= W <= 5`, positive token and channel counts, and contiguous index tables on one NPU. Each live request needs its own writable page and at least `W-1+query_len` cache columns.
 - Window indices below `R*(W-1)` address history. Larger indices select packed activations. See [the index builder](build_gdn_tree_state_and_conv_indices.md).
+- A root-only decode advances the committed history immediately. The next step reads the root from the final history column even when the sampler had no draft path to save.
 - Keep captured page storage stable. A graph row with equal start and end offsets writes nothing. Unsupported layouts raise `ValueError`.
 
 ## Origin and Differences
@@ -37,7 +38,7 @@
 
 ## Test Cases
 
-Compare exact outputs with CPU sliding windows and explicit ancestor paths. Check writes to both cache layouts for widths 2 through 5 and budgets 1, 3, 16, 32 and 128.
+Compare exact outputs with CPU sliding windows and explicit ancestor paths. Check writes to both cache layouts for widths 2 through 5 and budgets 1, 3, 16, 32 and 128. Resume from an accepted sibling and verify two consecutive root-only steps.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_tree_causal_conv1d_triton.py

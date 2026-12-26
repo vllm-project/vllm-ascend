@@ -7,189 +7,91 @@ from typing import TYPE_CHECKING
 
 import torch
 from vllm.config.compilation import CUDAGraphMode
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import tl
 from vllm.v1.kv_cache_interface import MambaSpec
 
 from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, get_group_layout
+from vllm_ascend.ops.triton.spec_decode.tree.tree_commit import fused_tree_commit, update_tree_acceptance_history_
 
 if TYPE_CHECKING:
-    from vllm.v1.worker.gpu.model_runner import ExecuteModelState
-
     from vllm_ascend.worker.v2.input_batch import AscendInputBatch
-    from vllm_ascend.worker.v2.model_states.tree_mamba_hybrid import AscendTreeMambaHybridModelState
-    from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeAcceptance
 
 
-_BLOCK = 256
+class AscendMambaCommit:
+    """Own accepted paths by request slot and consume a fused update exactly once."""
+
+    def __init__(self, cursor: torch.Tensor, path_width: int):
+        self.cursor = cursor
+        self.prev_path = cursor.new_zeros((cursor.shape[0], path_width), dtype=torch.int32)
+        self.prev_sampled = torch.zeros_like(cursor, dtype=torch.int32)
+        self.committed: torch.Tensor | None = None
+
+    def reset(self, req_index: int) -> None:
+        self.prev_path[req_index].zero_()
+        self.prev_sampled[req_index] = 0
+
+    def postprocess(self, idx_mapping: torch.Tensor) -> bool:
+        """Skip the linear cursor update only for the batch just committed."""
+        committed, self.committed = self.committed, None
+        if committed is idx_mapping:
+            return True
+        update_tree_acceptance_history_(self.prev_path, self.prev_sampled, idx_mapping)
+        return False
 
 
-class TreeCommitCoordinator:
-    """Commit accepted token caches and recurrent state on one stream.
+class AscendKeyValueCommit:
+    """Bind target KV pages once, excluding draft and recurrent layers."""
 
-    Compact KV and query rows before post_update increments num_computed
-    and before the next proposal reads them. FULL graphs use persistent
-    output rows. Eager steps compact their own outputs.
-    """
-
-    def __init__(self, runner, model_state: AscendTreeMambaHybridModelState):
-        self.runner = runner
-        self.model_state = model_state
-        self._kv_tables = None
+    def __init__(
+        self, kv_cache_config, block_tables, kernel_block_sizes, context, draft_names, num_computed, max_model_len
+    ):
+        self.tables = _build_kv_tables(kv_cache_config, block_tables, kernel_block_sizes, context, draft_names)
+        self.num_computed = num_computed
+        self.max_model_len = max_model_len
         self._query_tables = None
+        self._query_key = None
 
-    def commit_accepted(self, state: ExecuteModelState, acceptance: TreeAcceptance, num_rejected: torch.Tensor) -> None:
-        """Consume this batch's path before post_update advances the KV cursor."""
-        self.commit(
-            state.input_batch.idx_mapping,
-            acceptance,
-            num_rejected=num_rejected,
-            input_batch=state.input_batch,
-            hidden_states=state.hidden_states,
-            aux_hidden_states=state.aux_hidden_states,
-        )
+    def prepare_queries(self, batch: AscendInputBatch, graph_mode: CUDAGraphMode, num_sampled: torch.Tensor):
+        """Compact eager outputs directly or bind the persistent FULL graph views."""
+        tensors = batch.spec_tree_hidden_states
+        assert batch.spec_tree_path is not None and tensors
+        if graph_mode != CUDAGraphMode.FULL:
+            _compact_accepted_query_rows(
+                tensors, batch.query_start_loc, batch.spec_tree_path, num_sampled > 0, batch.positions
+            )
+            return None
+        key = tuple((tensor.data_ptr(), tensor.stride(0), tensor.shape[1]) for tensor in tensors)
+        if key != self._query_key:
+            self._query_tables = _build_query_tables(tensors)
+            self._query_key = key
+        return self._query_tables
 
     def commit(
         self,
-        idx_mapping,
-        acceptance: TreeAcceptance,
-        *,
-        num_rejected,
-        input_batch: AscendInputBatch | None = None,
-        hidden_states: torch.Tensor | None = None,
-        aux_hidden_states: list[torch.Tensor] | None = None,
+        batch: AscendInputBatch,
+        num_sampled: torch.Tensor,
+        graph_mode: CUDAGraphMode,
+        mamba: AscendMambaCommit,
     ) -> None:
-        # Deferred PP outputs carry no batch, so only ⑦ and ⑥ run there.
-        # ⑥ of this step's tree rows runs inside the fused kernel; the
-        # postprocess_state call becomes a no-op.
-        fold = input_batch is not None and self._target_replayed(input_batch)
-        if not fold and input_batch is not None:
-            self._compact_queries_eager(input_batch, acceptance, hidden_states, aux_hidden_states)
-        self._launch(idx_mapping, acceptance, num_rejected, input_batch, fold)
-
-    def _compact_queries_eager(
-        self,
-        input_batch: AscendInputBatch,
-        acceptance: TreeAcceptance,
-        hidden_states: torch.Tensor | None,
-        aux_hidden_states: list[torch.Tensor] | None,
-    ) -> bool:
-        """① for a tree step whose target did not replay its FULL graph.
-
-        The next proposal reads the step's own output rows. Compact these
-        tensors in place before the proposal consumes them.
-        """
-        if hidden_states is None:
-            return False
-        tensors = [hidden_states, *aux_hidden_states] if aux_hidden_states else [hidden_states]
-        return _compact_accepted_query_rows(
-            tensors,
-            input_batch.query_start_loc,
-            acceptance.path_node_ids,
-            acceptance.active,
-            input_batch.positions,
+        """Relocate KV rows before the runner advances the computed-token cursor."""
+        query = self.prepare_queries(batch, graph_mode, num_sampled)
+        fused_tree_commit(
+            batch.idx_mapping,
+            batch.spec_tree_path,
+            num_sampled,
+            batch.cu_num_logits,
+            self.num_computed,
+            self.max_model_len,
+            self.tables,
+            query,
+            batch.query_start_loc,
+            batch.positions,
+            batch.num_tokens - 1,
+            mamba.cursor,
+            mamba.prev_path,
+            mamba.prev_sampled,
         )
-
-    def _target_replayed(self, input_batch) -> bool:
-        desc = input_batch.tree_target_graph_desc
-        manager = self.runner.cudagraph_manager
-        return (
-            manager is not None
-            and manager.hidden_states is not None
-            and desc is not None
-            and desc.cg_mode == CUDAGraphMode.FULL
-        )
-
-    def _launch(self, idx_mapping, acceptance, num_rejected, input_batch, fold) -> None:
-        from vllm_ascend.ops.triton.spec_decode.tree.tree_commit import _fused_tree_commit_kernel
-
-        kv = self._kv()
-        path = acceptance.path_node_ids
-        num_reqs = path.shape[0]
-        if num_reqs == 0:
-            return
-        model_state = self.model_state
-        prev_path, prev_sampled = model_state._tree_buffers(path.device)
-        num_computed = self.runner.req_states.num_computed_tokens.gpu
-        device = path.device
-        if fold:
-            qsl = input_batch.query_start_loc
-            positions = input_batch.positions
-            last_row = input_batch.num_tokens - 1
-            query = self._query()
-            q_bases, q_strides, q_widths = (
-                query["bases"],
-                query["strides"],
-                query["widths"],
-            )
-            max_row = max(kv["max_row"], query["max_row"])
-        else:
-            qsl = torch.empty(0, dtype=torch.int32, device=device)
-            positions = torch.empty(0, dtype=torch.int64, device=device)
-            last_row = 0
-            q_bases = torch.empty(0, dtype=torch.int64, device=device)
-            q_strides = q_bases
-            q_widths = torch.empty(0, dtype=torch.int32, device=device)
-            max_row = kv["max_row"]
-        num_states = num_computed.shape[0]
-        num_tensors = q_bases.shape[0]
-        grid = (
-            num_reqs,
-            kv["layers"] + num_tensors + 1,
-            max(1, triton.cdiv(max_row, _BLOCK)),
-        )
-        _fused_tree_commit_kernel[grid](
-            idx_mapping,
-            path,
-            path.stride(0),
-            path.stride(1),
-            acceptance.active,
-            acceptance.num_sampled,
-            num_rejected,
-            acceptance.last_accepted_node_id,
-            num_computed,
-            qsl,
-            positions,
-            kv["bases"],
-            kv["stride0"],
-            kv["stride1"],
-            kv["widths"],
-            kv["capacity"],
-            kv["group"],
-            kv["bt_bases"],
-            kv["bt_strides"],
-            kv["bt_block_size"],
-            kv["bt_kernel_block_size"],
-            kv["bt_width"],
-            q_bases,
-            q_strides,
-            q_widths,
-            model_state.num_accepted_tokens_gpu,
-            prev_path,
-            prev_path.stride(0),
-            prev_sampled,
-            num_reqs,
-            num_states,
-            self.runner.max_model_len - 1,
-            last_row,
-            1 if fold else 0,
-            K=self.runner.num_speculative_steps,
-            W=prev_path.shape[1],
-            L=kv["layers"],
-            T=num_tensors,
-            BLOCK=_BLOCK,
-            DTYPE=kv["triton_dtype"],
-        )
-
-    def _kv(self):
-        if self._kv_tables is None:
-            self._kv_tables = _build_kv_tables(self.runner)
-        return self._kv_tables
-
-    def _query(self):
-        if self._query_tables is None:
-            manager = self.runner.cudagraph_manager
-            self._query_tables = _build_query_tables([manager.hidden_states, *manager.aux_hidden_states])
-        return self._query_tables
+        mamba.committed = batch.idx_mapping
 
 
 def _int64(values, device):
@@ -232,24 +134,17 @@ def iter_unique_kv_cache_tensors(kv_cache) -> list[torch.Tensor]:
     return []
 
 
-def _build_kv_tables(runner):
-    """Layer/base/stride tables of every target linear-token KV cache.
-
-    The same binding walk the segmented compactor used: per KV group, every
-    distinct cache view of its non-draft layers, with the group's persistent
-    block table.
-    """
-    ctx = runner.compilation_config.static_forward_context
-    draft_names = set(runner.speculator.draft_attn_layer_names)
+def _build_kv_tables(kv_cache_config, block_tables, kernel_block_sizes, ctx, draft_names):
+    """Build pointer and stride tables for each distinct non-draft cache view."""
     groups = []  # (block table gpu tensor, manager block size, kernel block size)
     layers = []  # (cache tensor, group slot)
     seen = set()
-    for group_id, group in enumerate(runner.kv_cache_config.kv_cache_groups):
+    for group_id, group in enumerate(kv_cache_config.kv_cache_groups):
         if not _group_is_linear_token_cache(group):
             continue
-        block_table = runner.block_tables.block_tables[group_id].gpu
-        block_size = runner.block_tables.block_sizes[group_id]
-        kernel_block_size = runner.kernel_block_sizes[group_id]
+        block_table = block_tables.block_tables[group_id].gpu
+        block_size = block_tables.block_sizes[group_id]
+        kernel_block_size = kernel_block_sizes[group_id]
         if block_size % kernel_block_size:
             raise RuntimeError("Target KV manager block size must be a multiple of the kernel block size")
         slot = len(groups)
@@ -323,7 +218,7 @@ def _build_query_tables(tensors):
 
 
 def _compact_accepted_query_rows(
-    tensors: list[torch.Tensor],
+    tensors: tuple[torch.Tensor, ...],
     query_start_loc: torch.Tensor,
     path_node_ids: torch.Tensor,
     active: torch.Tensor,
