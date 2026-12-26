@@ -26,9 +26,11 @@ class ChunkedTokenDatabase:
         block_size: list[int],
         partitions: list[int] | None,
         hash_block_size: int | None = None,
+        pages_per_block: dict[int, int] | None = None,
     ):
         self.metadata = metadata
         self.block_size = block_size
+        self.pages_per_block = pages_per_block or {}
         # Raw per-group buffers, kept alongside the layouts for local
         # group-id projection (see project_group_ids) and for consumers
         # that read addresses at construction time.
@@ -216,7 +218,9 @@ class ChunkedTokenDatabase:
     ):
         addr_list: list[int] = []
         size_list: list[int] = []
-        group_block_size = self.get_block_size(kv_cache_group_id)
+        # A pool key may span only part of a packed block. Reuse the segment
+        # slicing below so padding between kernel pages is never transferred.
+        group_block_size = self.get_block_size(kv_cache_group_id) * self.pages_per_block.get(kv_cache_group_id, 1)
         if block_id is None:
             block_idx = start // group_block_size
             if block_idx >= len(block_ids):
@@ -331,8 +335,10 @@ class ChunkedTokenDatabase:
             if not grouped_hashes:
                 return
             num_logical_blocks = min(len(grouped_hashes), num_logical_blocks)
-        block_id_offset = max(num_logical_blocks - len(block_ids), 0) if block_ids is not None else 0
-        first_chunk = max(0, cdiv(mask_num, logical_block_size), block_id_offset)
+        pages_per_block = self.pages_per_block.get(kv_cache_group_id, 1)
+        num_blocks = cdiv(num_logical_blocks, pages_per_block)
+        block_id_offset = max(num_blocks - len(block_ids), 0) if block_ids is not None else 0
+        first_chunk = max(0, cdiv(mask_num, logical_block_size), block_id_offset * pages_per_block)
         chunk_ids: Iterable[int] = range(first_chunk, num_logical_blocks)
         if chunk_mask is not None:
             # Unlike transfer-range masks, a short lookup/store mask excludes
@@ -348,7 +354,7 @@ class ChunkedTokenDatabase:
                 continue
             block_id = None
             if block_ids is not None:
-                block_idx = start_idx // logical_block_size - block_id_offset
+                block_idx = chunk_id // pages_per_block - block_id_offset
                 if block_idx < 0 or block_idx >= len(block_ids):
                     continue
                 block_id = block_ids[block_idx]

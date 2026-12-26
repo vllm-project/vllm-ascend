@@ -926,7 +926,7 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         return self._in_flight_save_blocks.has_pending_work()
 
     def has_pending_block_frees(self) -> bool:
-        return self._block_pool is not None and self._in_flight_save_blocks.has_pending_block_frees(self._block_pool)
+        return self._in_flight_save_blocks.has_pending_block_frees()
 
     def reset_store(self) -> bool:
         tracker = self._in_flight_save_blocks
@@ -944,10 +944,12 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         if req_meta.can_save and req_meta.event_id is None and self.cache_coordinator is not None:
             if tail := self._partial_tail_non_mamba_puts(req_meta):
                 req_meta.boundary_puts = [*tail, *(req_meta.boundary_puts or [])]
-        self._in_flight_save_blocks.retain(
-            req_meta,
-            self._block_pool,
-        )
+        host_pool = None
+        if self.host_group_id is not None and req_meta.boundary_puts:
+            # HiSparse binds the Host pool after the KV cache manager is created.
+            assert self._kv_cache_manager is not None
+            host_pool = self._kv_cache_manager.coordinator.single_type_managers[self.host_group_id].block_pool
+        self._in_flight_save_blocks.retain(req_meta, self._block_pool, self.host_group_id, host_pool)
 
     def _partial_tail_non_mamba_puts(self, req_meta: ReqMeta) -> list[BoundaryPut]:
         """Locate the non-Mamba blocks a partial-tail save publishes.
@@ -1007,13 +1009,15 @@ class KVPoolScheduler(BaseKVPoolScheduler):
                 continue
             block_size = self.grouped_block_size[group_id]
             group_blocks = req_meta.block_ids_by_group[group_id]
-            for block_idx in range(start // block_size, cdiv(proof_end, block_size)):
+            pages = self.pages_per_block.get(group_id, 1)
+            for page_idx in range(start // block_size, cdiv(proof_end, block_size)):
+                block_idx = page_idx // pages
                 if block_idx >= len(group_blocks):
                     break
                 block_id = group_blocks[block_idx]
                 if block_id == NULL_BLOCK_ID:
                     continue
-                num_tokens = min((block_idx + 1) * block_size, proof_end)
+                num_tokens = min((page_idx + 1) * block_size, proof_end)
                 puts.append(BoundaryPut(group_id, block_id, num_tokens))
         return puts
 
@@ -1058,10 +1062,9 @@ class KVPoolScheduler(BaseKVPoolScheduler):
             completed_token_len=request.num_computed_tokens,
             boundary_puts=mamba_puts,
         )
-        req_meta.boundary_puts = [*self._partial_tail_non_mamba_puts(req_meta), *mamba_puts]
         assert request.request_id not in self._finished_partial_tail_metas
         # This job has no normal save range. Pin only its exact boundary sources.
-        self._in_flight_save_blocks.retain(req_meta, self._block_pool)
+        self.retain_blocks_for_save(req_meta)
         self._finished_partial_tail_metas[request.request_id] = req_meta
         # The store job owns exact block refs, so request cleanup need not wait.
         return False

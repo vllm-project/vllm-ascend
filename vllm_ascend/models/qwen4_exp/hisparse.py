@@ -10,6 +10,7 @@ from typing import cast
 import torch
 import torch_npu
 from vllm.config import VllmConfig
+from vllm.distributed import get_pcp_group
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.models.qwen4_exp.common import qsa_indexer
@@ -21,18 +22,21 @@ from vllm.v1.hisparse.runtime import HiSparseCacheHandle
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from vllm_ascend.attention.context_parallel.common_cp import get_cp_max_num_reqs
 from vllm_ascend.attention.sfa_hisparse import (
     AscendHiSparsePrefillMetadata,
     build_hisparse_prefill_staging_plan,
     finish_hisparse_kv_update,
 )
+from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, has_requests_to_run_as_prefill
 from vllm_ascend.hisparse.backend import packed_cache_row_capacity
+from vllm_ascend.hisparse.pcp import prepare_pcp_query_metadata, prepare_pcp_query_states
 from vllm_ascend.ops.triton.qwen4_exp.qsa_hisparse import expand_qsa_decode_indices
 from vllm_ascend.utils import vllm_version_is
 
 from .gbsa import GBSA_COMPRESS_RATIO, GBSA_RESIDUAL_TOKENS, qsa_gbsa_attention
 from .lightning_indexer import QSAIndexerMetadataProtocol
-from .qsa import AscendQSABackend, AscendQwen4ExpQSAAttention, _store_qsa_cache_rows
+from .qsa import AscendQSABackend, AscendQwen4ExpQSAAttention, _qsa_metadata_options, _store_qsa_cache_rows
 
 
 @dataclass
@@ -40,11 +44,15 @@ class AscendQSAHiSparseMetadata(Qwen4ExpQSAMetadata):
     num_reqs: int
     num_decodes: int
     num_decode_tokens: int
+    num_input_tokens: int
     block_size: int
     req_id_per_token: torch.Tensor
     query_start_loc: torch.Tensor
     prefill: AscendHiSparsePrefillMetadata | None
     hisparse_for_capture: bool = False
+    pcp_has_global_prefill: bool = False
+    hisparse_num_write_tokens: int | None = None
+    hisparse_request_state_indices: torch.Tensor | None = None
 
 
 class AscendQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
@@ -58,6 +66,9 @@ class AscendQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
+        self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
+        if self.pcp_size > 1:
+            self.pcp_request_states = torch.empty(get_cp_max_num_reqs(vllm_config), dtype=torch.int32, device=device)
         self.token_to_req_buffer = torch.empty(
             max(
                 vllm_config.scheduler_config.max_num_batched_tokens,
@@ -75,7 +86,12 @@ class AscendQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
     def build(
         self, common_prefix_len: int, common_attn_metadata: CommonAttentionMetadata, fast_build: bool = False
     ) -> AscendQSAHiSparseMetadata:
-        common = common_attn_metadata
+        common = cast(AscendCommonAttentionMetadata, common_attn_metadata)
+        pcp_context = common.pcp_context
+        full_graph, _ = _qsa_metadata_options.get()
+        if pcp_context is not None and (full_graph or common.graph_pad_size >= 0):
+            # A cached live-token mapping can be shorter than the padded graph input.
+            common = common.replace(num_actual_tokens=common.num_input_tokens, _token_to_req_indices_cache=None)
         metadata = super().build(common_prefix_len, common, fast_build)
         num_decodes, num_prefills, num_decode_tokens, _ = split_decodes_and_prefills(
             common, self.reorder_batch_threshold
@@ -96,16 +112,24 @@ class AscendQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
                     first_request=num_decodes,
                 )
             )
-        return AscendQSAHiSparseMetadata(
+        metadata = AscendQSAHiSparseMetadata(
             **vars(metadata),
             num_reqs=common.num_reqs,
             num_decodes=num_decodes,
             num_decode_tokens=num_decode_tokens,
+            num_input_tokens=common.num_input_tokens,
             block_size=block_size,
             req_id_per_token=common.token_to_req_indices(self.token_to_req_buffer),
             query_start_loc=common.query_start_loc,
             prefill=prefill,
         )
+        if pcp_context is not None:
+            metadata.pcp_has_global_prefill = has_requests_to_run_as_prefill(pcp_context.global_batch)
+            # HiSparse excludes DCP, so PCP shards decode requests as well as prefill.
+            prepare_pcp_query_metadata(
+                metadata, self.pcp_request_states, pcp_context.local_request_state_indices, self.pcp_size
+            )
+        return metadata
 
 
 class AscendQSAHiSparseBackend(AscendQSABackend):
@@ -213,9 +237,25 @@ def run_qsa_hisparse(
     cache = cast(HiSparseCacheHandle, layer.hisparse_cache)
     num_tokens = metadata.num_actual_tokens
     group.prepare_for_batch(0, metadata)
-    resident, slots, num_written = cache.write_target(num_tokens, metadata.slot_mapping.shape[0])
-    if num_written > 0:
-        packed = torch.cat((key[:num_written], value[:num_written]), dim=-1).flatten(1)
+    expected_rows = metadata.hisparse_num_write_tokens
+    if expected_rows is None:
+        resident, slots, num_written = cache.write_target(num_tokens, metadata.slot_mapping.shape[0])
+        if num_written:
+            packed = torch.cat((key[:num_written], value[:num_written]), dim=-1).flatten(1)
+    else:
+        prepare_pcp_query_states(cache, metadata)
+        local = torch.cat((key, value), dim=-1).flatten(1)
+        packed = get_pcp_group().all_gather(local.contiguous(), dim=0)
+        # Truncating gathered rows would shift the next rank's KV slots.
+        assert cache.view is not None and cache.slot_mapping is not None
+        if packed.size(0) != expected_rows or cache.slot_mapping.size(0) < expected_rows:
+            raise ValueError(
+                f"QSA PCP expected {expected_rows} KV rows, "
+                f"got {packed.size(0)} gathered rows and {cache.slot_mapping.size(0)} slots"
+            )
+        num_written = expected_rows
+        resident, slots = cache.view.cache, cache.slot_mapping[:num_written]
+    if num_written:
         _store_qsa_cache_rows(resident.unsqueeze(2), slots, packed)
     finish_hisparse_kv_update(cache, metadata)
 

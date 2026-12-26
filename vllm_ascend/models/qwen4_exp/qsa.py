@@ -2290,7 +2290,7 @@ class AscendPCPQSACompressedKeyBackend(AscendPCPQSAIndexerBackend):
 
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int]:
-        return [QSA_INDEXER_KERNEL_BLOCK_SIZE]
+        return AscendQSACompressedKeyBackend.get_supported_kernel_block_sizes(kv_cache_spec)
 
 
 class AscendPCPQSACompressedKeyCache(_QSAIndexerCacheBinding, qsa_indexer.QSACompressedKeyCache):
@@ -2356,8 +2356,6 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             raise NotImplementedError(
                 f"QSA DCP gather does not support the separate {effective_cache_dtype.upper()} K/V scale caches"
             )
-        if hisparse and use_pcp:
-            raise NotImplementedError("QSA HiSparse requires PCP=1")
         if hisparse and (use_int8_c8 or indexer_format is QSAIndexerFormat.INT8_DYNAMIC):
             raise NotImplementedError("QSA HiSparse requires BF16 KV and does not support INT8 C8")
         if use_pcp and (use_int8_c8 or indexer_format is QSAIndexerFormat.INT8_DYNAMIC):
@@ -2959,7 +2957,8 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             main_key_cache, main_value_cache = (_qsa_cache_store_view(cache) for cache in self.kv_cache[:2])
         write_key, write_value = key, value
         source_row_map = None
-        if pcp_context is not None:
+        # HiSparse gathers in rank-major slot order inside run_qsa_hisparse.
+        if pcp_context is not None and not hisparse:
             local_main_kv = main_kv_payload
             if local_main_kv is None:
                 local_main_kv = torch.stack((key, value), dim=1)
