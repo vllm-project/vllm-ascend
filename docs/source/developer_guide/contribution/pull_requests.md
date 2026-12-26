@@ -103,9 +103,10 @@ A pull request is reviewed by maintainers and by bots. The bots tell you what to
 ### What the bots do
 
 - **The welcome comment** lists the commands you can use and the labels that control the test scope.
-- **The description is rewritten on every push.** The bot removes all HTML comments and every line that starts with `- vLLM`, then appends the `- vLLM main:` line. If you edit the description through the API or the command line, keep that line.
+- **CI Gate Status** updates the `- vLLM main:` line when a PR CI suite reports success or failure for the current commit on a PR targeting `main`. The link points to the version pinned in that commit’s `.github/vllm-main-verified.commit`. A push or review alone leaves the description unchanged. Keep the line when editing via API or CLI.
 - **The gate comment** reports the current `ci-gate` verdict, why it failed, and what is missing. It is edited in place on each evaluation and updates to a success note when the gate passes.
 - **The coverage comment** reports which lines of your change are covered by tests.
+- **Review labels** help maintainers [find pull requests to review](#find-pull-requests-to-review). PR Create can add `first-time-contributor` when you open a PR and never removes it. CI Gate Status and PR Labeler manage `fast-track`. Neither label changes CI scheduling or merge requirements.
 
 ### Start CI
 
@@ -165,3 +166,16 @@ The check logic lives in [`.github/workflows/scripts/codeowner_gate.py`](https:/
 - [ ] `.github/CODEOWNERS` is updated if the change renames or deletes a file.
 - [ ] `/ci run` was commented after the last push.
 - [ ] A maintainer has been asked for a test label if the change touches source code.
+
+## Find pull requests to review
+
+Use these searches to filter the GitHub pull request list.
+
+- `is:pr is:open label:first-time-contributor` finds contributors who may need extra guidance. The bot checks GitHub's contributor status when a PR opens, including drafts.
+- `is:pr is:open label:fast-track` finds PRs to review first. Authors qualify if they have at least five merged PRs in this repository or if the current head commit is newer than the latest review by another person. The check ignores bot reviews and who pushed the commit.
+
+`pr_labeler.py` skips both the merged PR count and the review follow-up check for authors on `FAST_TRACK_ALLOWLIST`. All other checks still apply. `FAST_TRACK_DENYLIST` blocks automatic `fast-track` labeling even for authors on the allowlist.
+
+The PR must also be out of draft, have no known merge conflicts and come from a returning contributor. When CI reports results for the current commit, CI Gate Status adds `fast-track` to qualifying PRs if all tests selected by the current labels pass. Owner approval can still be pending. A failure in those tests removes `fast-track`. PR Labeler also removes it on a new push or a merge conflict. A request for changes alone leaves it in place.
+
+If a person adds or removes either label, the bot leaves that label under manual control for the rest of the PR.

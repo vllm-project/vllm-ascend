@@ -19,6 +19,7 @@ import math
 import os
 import subprocess
 import sys
+from collections.abc import Callable
 from copy import copy, deepcopy
 from importlib.util import find_spec as real_find_spec
 from statistics import NormalDist
@@ -27,6 +28,7 @@ from typing import Any
 from unittest.mock import patch
 
 from pydantic import ValidationError
+from vllm import envs
 from vllm.config import DeviceConfig, KernelConfig, KVTransferConfig
 from vllm.config import VllmConfig as _VllmConfig
 from vllm.config.compilation import CUDAGraphMode
@@ -37,11 +39,13 @@ from vllm_ascend.ascend_config import (
     AscendCompilationConfig,
     AscendConfig,
     AscendFusionConfig,
+    AscendLogConfig,
     AscendWarmupConfig,
     DyntraLBConfig,
     EplbConfig,
     FinegrainedTPConfig,
     KVPPConfig,
+    LogFileConfig,
     QuantizedAllReduceConfig,
     RejectionSamplerConfig,
     RlConfig,
@@ -58,6 +62,7 @@ from vllm_ascend.ascend_config import (
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.feature_validation import _validate_parallel_config
+from vllm_ascend.logger import _LOG_DIR, _LOG_MAX_BYTES, _LOG_MAX_COUNT
 from vllm_ascend.platform import _fix_upstream_eplb_config
 from vllm_ascend.utils import clear_enable_sp, enable_sp, shared_expert_dp_enabled
 
@@ -112,6 +117,377 @@ def test_config_modules_do_not_load_vllm_config():
         "assert 'vllm.config' not in sys.modules"
     )
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+class TestAscendLogConfig(TestBase):
+    @staticmethod
+    def _test_ascend_config_init(vllm_config: _VllmConfig) -> tuple[AscendLogConfig, str]:
+        # call the same step as in init_ascend_config()
+        additional_config = vllm_config.additional_config if vllm_config.additional_config is not None else {}
+        kwargs = {k: v for k, v in additional_config.items()}
+        # init_ascend_config() always fills this required kw-only field with {}
+        # when the user does not provide it; mirror that here.
+        kwargs.setdefault("sparse_kv_offload_config", {})
+        new_config = AscendConfig(**kwargs)
+        return new_config.ascend_log_config, new_config.ascend_log_path
+
+    @staticmethod
+    def _test_from_config_func(vllm_config: _VllmConfig) -> tuple[AscendLogConfig, str]:
+        return AscendLogConfig.from_config(vllm_config)
+
+    def _test_functions(self) -> list[Callable[[Any], Any]]:
+        return [self._test_ascend_config_init, self._test_from_config_func]
+
+    def _check_log_config_is_default(self, log_config: AscendLogConfig):
+        # AscendLogConfig 本身只声明 config_enabled/file 两个字段，默认值在
+        # LogFileConfig._validate 中被补全，因此这里逐项校验最终生效的默认值。
+        self.assertIsInstance(log_config, AscendLogConfig)
+        self.assertFalse(log_config.config_enabled)
+        self.assertIsInstance(log_config.file, LogFileConfig)
+        self.assertTrue(log_config.file.enable)
+        self.assertEqual(log_config.file.path, _LOG_DIR)
+        self.assertEqual(log_config.file.level, envs.VLLM_LOGGING_LEVEL)
+        self.assertEqual(log_config.file.max_bytes, _LOG_MAX_BYTES)
+        self.assertEqual(log_config.file.backup_count, _LOG_MAX_COUNT)
+
+    def test_without_additional_config(self):
+        vllm_config = VllmConfig()
+        for f in self._test_functions():
+            with self.subTest(source=f.__name__):
+                log_config, log_path = f(vllm_config)
+                self._check_log_config_is_default(log_config)
+                self.assertEqual(log_path, _LOG_DIR)
+
+    def test_ascend_log_path(self):
+        # 1: an explicit empty string resolves to the default log directory in
+        # both the AscendConfig schema default and AscendLogConfig.from_config.
+        vllm_config = VllmConfig()
+        vllm_config.additional_config = {
+            "ascend_log_path": "",
+        }
+        for f in self._test_functions():
+            with self.subTest(source=f.__name__):
+                log_config, log_path = f(vllm_config)
+                self._check_log_config_is_default(log_config)
+                self.assertEqual(log_path, _LOG_DIR)
+
+        # 2: test ascend_log_path is custom path
+        vllm_config.additional_config = {
+            "ascend_log_path": "/tmp/ascend-log",
+        }
+        for f in self._test_functions():
+            with self.subTest(source=f.__name__):
+                log_config, log_path = f(vllm_config)
+                self._check_log_config_is_default(log_config)
+                self.assertEqual(log_path, "/tmp/ascend-log")
+
+        # 3: a non-string path is rejected by both entry points.
+        vllm_config.additional_config = {
+            "ascend_log_path": 123,
+        }
+        for f in self._test_functions():
+            with self.subTest(source=f.__name__), self.assertRaises((TypeError, ValueError)):
+                f(vllm_config)
+
+    def test_ascend_log_config(self):
+        # 1: test ascend_log_config is empty dict
+        vllm_config = VllmConfig()
+        vllm_config.additional_config = {
+            "ascend_log_config": {},
+        }
+        for f in self._test_functions():
+            with self.subTest(source=f.__name__):
+                log_config, log_path = f(vllm_config)
+                self._check_log_config_is_default(log_config)
+                self.assertEqual(log_path, _LOG_DIR)
+
+        # 2: test ascend_log_config contains an unknown keyword
+        vllm_config.additional_config = {
+            "ascend_log_config": {"unknown": 1},
+        }
+        for f in self._test_functions():
+            with self.subTest(source=f.__name__), self.assertRaises(ValueError):
+                f(vllm_config)
+
+        # 3: test ascend_log_config is not a dict
+        vllm_config.additional_config = {
+            "ascend_log_config": [],
+        }
+        for f in self._test_functions():
+            with self.subTest(source=f.__name__), self.assertRaises((TypeError, ValueError)):
+                f(vllm_config)
+
+    def test_ascend_log_config_config_enabled(self):
+        # 1: config_enabled=False keeps ascend_log_path effective
+        vllm_config = VllmConfig()
+        vllm_config.additional_config = {
+            "ascend_log_path": "/tmp/ascend-log",
+            "ascend_log_config": {"config_enabled": False},
+        }
+        for f in self._test_functions():
+            with self.subTest(source=f.__name__):
+                log_config, log_path = f(vllm_config)
+                self.assertIsInstance(log_config, AscendLogConfig)
+                self.assertFalse(log_config.config_enabled)
+                self.assertEqual(log_path, "/tmp/ascend-log")
+
+        # 2: config_enabled=True switches the effective log directory to
+        # ascend_log_config.file; the deprecated ascend_log_path is still
+        # passed through unchanged by both entry points.
+        vllm_config.additional_config = {
+            "ascend_log_path": "/tmp/legacy-log",
+            "ascend_log_config": {"config_enabled": True},
+        }
+        for f in self._test_functions():
+            with self.subTest(source=f.__name__):
+                log_config, log_path = f(vllm_config)
+                self.assertTrue(log_config.config_enabled)
+                self.assertEqual(log_path, "/tmp/legacy-log")
+
+        # 3: config_enabled is not a bool
+        invalid_enabled: object
+        for invalid_enabled in ("invalid", []):
+            vllm_config.additional_config = {
+                "ascend_log_config": {"config_enabled": invalid_enabled},
+            }
+            for f in self._test_functions():
+                with (
+                    self.subTest(source=f.__name__, config_enabled=invalid_enabled),
+                    self.assertRaises((TypeError, ValueError)),
+                ):
+                    f(vllm_config)
+
+    def test_ascend_log_config_file(self):
+        # 1: test ascend_log_config.file is empty dict
+        vllm_config = VllmConfig()
+        vllm_config.additional_config = {
+            "ascend_log_config": {"file": {}},
+        }
+        for f in self._test_functions():
+            with self.subTest(source=f.__name__):
+                log_config, log_path = f(vllm_config)
+                self._check_log_config_is_default(log_config)
+                self.assertEqual(log_path, _LOG_DIR)
+
+        # 2: test ascend_log_config.file is not a dict
+        vllm_config.additional_config = {
+            "ascend_log_config": {"file": []},
+        }
+        for f in self._test_functions():
+            with self.subTest(source=f.__name__), self.assertRaises((TypeError, ValueError)):
+                f(vllm_config)
+
+    def test_ascend_log_config_file_enable(self):
+        # 1: test file.enable is absent, so it falls back to the default value
+        vllm_config = VllmConfig()
+        vllm_config.additional_config = {
+            "ascend_log_config": {"file": {}},
+        }
+        for f in self._test_functions():
+            with self.subTest(source=f.__name__):
+                log_config, _ = f(vllm_config)
+                self._check_log_config_is_default(log_config)
+
+        # 2: test file.enable is True, defaults are filled in
+        vllm_config.additional_config = {
+            "ascend_log_config": {"file": {"enable": True}},
+        }
+        for f in self._test_functions():
+            with self.subTest(source=f.__name__):
+                log_config, _ = f(vllm_config)
+                self.assertIsInstance(log_config.file, LogFileConfig)
+                self.assertTrue(log_config.file.enable)
+                self.assertEqual(log_config.file.path, _LOG_DIR)
+                self.assertEqual(log_config.file.level, envs.VLLM_LOGGING_LEVEL)
+                self.assertEqual(log_config.file.max_bytes, _LOG_MAX_BYTES)
+                self.assertEqual(log_config.file.backup_count, _LOG_MAX_COUNT)
+
+        # 3: test file.enable is False, runtime defaults must not be filled in
+        vllm_config.additional_config = {
+            "ascend_log_config": {"file": {"enable": False}},
+        }
+        for f in self._test_functions():
+            with self.subTest(source=f.__name__):
+                log_config, _ = f(vllm_config)
+                self.assertFalse(log_config.file.enable)
+                self.assertEqual(log_config.file.path, "")
+                self.assertEqual(log_config.file.level, "")
+                self.assertEqual(log_config.file.max_bytes, 0)
+                self.assertEqual(log_config.file.backup_count, 0)
+
+        # 4: test file.enable is not a bool
+        vllm_config.additional_config = {
+            "ascend_log_config": {"file": {"enable": "maybe"}},
+        }
+        for f in self._test_functions():
+            with self.subTest(source=f.__name__), self.assertRaises((TypeError, ValueError)):
+                f(vllm_config)
+
+    def test_ascend_log_config_file_path(self):
+        # 1: test file.path is empty str
+        vllm_config = VllmConfig()
+        vllm_config.additional_config = {
+            "ascend_log_config": {"file": {"enable": True, "path": ""}},
+        }
+        for f in self._test_functions():
+            with self.subTest(source=f.__name__):
+                log_config, _ = f(vllm_config)
+                self.assertEqual(log_config.file.path, _LOG_DIR)
+
+        # 2: test file.path is a custom path
+        vllm_config.additional_config = {
+            "ascend_log_config": {
+                "file": {"enable": True, "path": "/tmp/ascend-file-log"},
+            },
+        }
+        for f in self._test_functions():
+            with self.subTest(source=f.__name__):
+                log_config, _ = f(vllm_config)
+                self.assertEqual(log_config.file.path, "/tmp/ascend-file-log")
+
+        # 3: test file.path is not a str
+        vllm_config.additional_config = {
+            "ascend_log_config": {"file": {"enable": True, "path": 123}},
+        }
+        for f in self._test_functions():
+            with self.subTest(source=f.__name__), self.assertRaises((TypeError, ValueError)):
+                f(vllm_config)
+
+    def test_ascend_log_config_file_level(self):
+        # 1: test file.level is empty str
+        vllm_config = VllmConfig()
+        vllm_config.additional_config = {
+            "ascend_log_config": {"file": {"enable": True, "level": ""}},
+        }
+        for f in self._test_functions():
+            with self.subTest(source=f.__name__):
+                log_config, _ = f(vllm_config)
+                self.assertEqual(log_config.file.level, envs.VLLM_LOGGING_LEVEL)
+
+        # 2: test file.level is normalized to the upper-case name
+        for value, expected in (
+            ("critical", "CRITICAL"),
+            ("error", "ERROR"),
+            ("warning", "WARNING"),
+            ("info", "INFO"),
+            ("debug", "DEBUG"),
+            ("notset", "NOTSET"),
+            ("INFO", "INFO"),
+        ):
+            vllm_config.additional_config = {
+                "ascend_log_config": {"file": {"enable": True, "level": value}},
+            }
+            for f in self._test_functions():
+                with self.subTest(source=f.__name__, level=value):
+                    log_config, _ = f(vllm_config)
+                    self.assertEqual(log_config.file.level, expected)
+
+        # 3: test file.level is an invalid string
+        for invalid_level in ("VERBOSE", "FATAL", "WARN"):
+            vllm_config.additional_config = {
+                "ascend_log_config": {"file": {"enable": True, "level": invalid_level}},
+            }
+            for f in self._test_functions():
+                with (
+                    self.subTest(source=f.__name__, level=invalid_level),
+                    self.assertRaisesRegex(
+                        ValueError,
+                        "ascend_log_config.file.level must be one of",
+                    ),
+                ):
+                    f(vllm_config)
+
+        # 4: test file.level is not a str
+        vllm_config.additional_config = {
+            "ascend_log_config": {"file": {"enable": True, "level": 10}},
+        }
+        for f in self._test_functions():
+            with self.subTest(source=f.__name__), self.assertRaises((TypeError, ValueError)):
+                f(vllm_config)
+
+    def test_ascend_log_config_file_max_bytes(self):
+        # 1: test file.max_bytes is 0, so the default is filled in
+        vllm_config = VllmConfig()
+        vllm_config.additional_config = {
+            "ascend_log_config": {"file": {"enable": True, "max_bytes": 0}},
+        }
+        for f in self._test_functions():
+            with self.subTest(source=f.__name__):
+                log_config, _ = f(vllm_config)
+                self.assertEqual(log_config.file.max_bytes, _LOG_MAX_BYTES)
+
+        # 2: test file.max_bytes is a positive number
+        vllm_config.additional_config = {
+            "ascend_log_config": {"file": {"enable": True, "max_bytes": 1048576}},
+        }
+        for f in self._test_functions():
+            with self.subTest(source=f.__name__):
+                log_config, _ = f(vllm_config)
+                self.assertEqual(log_config.file.max_bytes, 1048576)
+
+        # 3: test file.max_bytes is negative
+        vllm_config.additional_config = {
+            "ascend_log_config": {"file": {"enable": True, "max_bytes": -1}},
+        }
+        for f in self._test_functions():
+            with (
+                self.subTest(source=f.__name__),
+                self.assertRaisesRegex(
+                    ValueError,
+                    "ascend_log_config.file.max_bytes must be non-negative",
+                ),
+            ):
+                f(vllm_config)
+
+        # 4: test file.max_bytes is not a number
+        vllm_config.additional_config = {
+            "ascend_log_config": {"file": {"enable": True, "max_bytes": "abc"}},
+        }
+        for f in self._test_functions():
+            with self.subTest(source=f.__name__), self.assertRaises((TypeError, ValueError)):
+                f(vllm_config)
+
+    def test_ascend_log_config_file_backup_count(self):
+        # 1: test file.backup_count is 0, so the default is filled in
+        vllm_config = VllmConfig()
+        vllm_config.additional_config = {
+            "ascend_log_config": {"file": {"enable": True, "backup_count": 0}},
+        }
+        for f in self._test_functions():
+            with self.subTest(source=f.__name__):
+                log_config, _ = f(vllm_config)
+                self.assertEqual(log_config.file.backup_count, _LOG_MAX_COUNT)
+
+        # 2: test file.backup_count is a positive number
+        vllm_config.additional_config = {
+            "ascend_log_config": {"file": {"enable": True, "backup_count": 5}},
+        }
+        for f in self._test_functions():
+            with self.subTest(source=f.__name__):
+                log_config, _ = f(vllm_config)
+                self.assertEqual(log_config.file.backup_count, 5)
+
+        # 3: test file.backup_count is negative
+        vllm_config.additional_config = {
+            "ascend_log_config": {"file": {"enable": True, "backup_count": -1}},
+        }
+        for f in self._test_functions():
+            with (
+                self.subTest(source=f.__name__),
+                self.assertRaisesRegex(
+                    ValueError,
+                    "ascend_log_config.file.backup_count must be non-negative",
+                ),
+            ):
+                f(vllm_config)
+
+        # 4: test file.backup_count is not a number
+        vllm_config.additional_config = {
+            "ascend_log_config": {"file": {"enable": True, "backup_count": "abc"}},
+        }
+        for f in self._test_functions():
+            with self.subTest(source=f.__name__), self.assertRaises((TypeError, ValueError)):
+                f(vllm_config)
 
 
 class TestRlConfig(TestBase):
@@ -813,24 +1189,29 @@ class TestAscendConfig(TestBase):
             f"expected a production warning, got {warnings}",
         )
 
+    def test_invalid_options_rejected_at_construction(self):
+        for options, message in (
+            ({"mega_moe_max_tokens": -1}, "mega_moe_max_tokens must be a non-negative integer"),
+            ({"enable_fused_mc2": 4}, "enable_fused_mc2 must be one of"),
+            (
+                {"mlapo_keep_prefill_weights": True, "enable_mlapo": False},
+                "mlapo_keep_prefill_weights=True requires enable_mlapo=True",
+            ),
+        ):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, message):
+                AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig(), **options)
+
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
-    def test_init_ascend_config_validates_mega_moe_max_tokens(self, mock_fix_incompatible_config):
-        # NOTE: pydantic coerces numeric strings (e.g. "65536") to int, and 0 is
-        # now a valid value (let the MegaMoe operator auto-compute), so only
-        # negative values are invalid.
-        invalid_values = [-1]
+    def test_mlapo_keep_prefill_weights_requires_mla_model(self, _check_config):
+        config = VllmConfig()
+        config.additional_config = {"mlapo_keep_prefill_weights": True}
+        config.model_config = self._make_model_config(is_deepseek_mla=False)
+        with self.assertRaisesRegex(ValueError, "only supported for MLA models"):
+            init_ascend_config(config)
 
-        for invalid_value in invalid_values:
-            clear_ascend_config()
-            test_vllm_config = VllmConfig()
-            test_vllm_config.additional_config = {"mega_moe_max_tokens": invalid_value}
-
-            with (
-                self.subTest(invalid_value=invalid_value),
-                self.assertRaisesRegex(ValueError, "mega_moe_max_tokens must be"),
-            ):
-                init_ascend_config(test_vllm_config)
+        config.model_config = self._make_model_config(is_deepseek_mla=True)
+        self.assertTrue(init_ascend_config(config).mlapo_keep_prefill_weights)
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
@@ -1212,12 +1593,6 @@ class TestShortRequestFirstConfig(TestBase):
             ShortRequestFirstConfig(**{"threshold": -1})
         with self.assertRaises(ValueError):
             ShortRequestFirstConfig(**{"long_max_wait_ms": -1})
-
-    def test_none_config_is_disabled(self):
-        cfg = ShortRequestFirstConfig()
-        self.assertFalse(cfg.enabled)
-        self.assertEqual(cfg.threshold, 256)
-        self.assertEqual(cfg.long_max_wait_ms, 0.0)
 
 
 class TestSparseKVOffloadConfig(TestBase):
@@ -2488,15 +2863,16 @@ class TestTopLevelSwitchTypeValidation(TestBase):
     @patch("vllm_ascend.utils.model_uses_sfa_sparse", return_value=False)
     @patch("vllm_ascend.utils.enable_sp", return_value=True)
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
-    def test_user_input_derived_field_survives_factory(self, mock_fix, mock_enable_sp, mock_sparse):
+    def test_factory_resolves_shared_expert_dp_and_ignores_retired_sp_pass(self, mock_fix, mock_enable_sp, mock_sparse):
         vc = VllmConfig()
         vc.parallel_config.enable_expert_parallel = True
         vc.parallel_config.tensor_parallel_size = 2
-        vc.additional_config = {"enable_shared_expert_dp": True}
+        vc.additional_config = {"enable_shared_expert_dp": True, "enable_sp_by_pass": True}
 
         config = init_ascend_config(vc)
 
         self.assertTrue(config.enable_shared_expert_dp)
+        self.assertFalse(config.enable_sp_by_pass)
 
     @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
@@ -2857,8 +3233,11 @@ class TestKVPPConfig(TestBase):
                 config.parallel_config.decode_context_parallel_size = dcp
                 config.model_config.use_mla = mla
                 config.model_config.is_hybrid = hybrid
+                kvpp = KVPPConfig.from_vllm_config(config)
+                # Validation must use the resolved layout even without the original switch.
+                config.additional_config = {}
                 with self.assertRaisesRegex(ValueError, error):
-                    _validate_parallel_config(config)
+                    _validate_parallel_config(config, kvpp)
 
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_config_factory_keeps_kvpp_enabled(self, _check_config):

@@ -5,6 +5,10 @@ meta:
     ascend_910b: ascend_w8a8
     ascend_910c: ascend_w8a8
     ascend_950dt: ascend_w8a8_mxfp8
+  supported_variants:
+    ascend_950pr_8x: [default]
+    ascend_910b: [ascend_w8a8, bf16]
+    ascend_910c: [ascend_w8a8, bf16]
   hardware:
     ascend_950pr_8x: verified
     ascend_950dt: supported
@@ -176,8 +180,6 @@ variants:
       - '--trust-remote-code'
       - '--quantization'
       - ascend
-    extra_env:
-      VLLM_USE_V2_MODEL_RUNNER: '1'
     hardware_overrides:
       ascend_910b: *container_a2
       ascend_910c: *container_a3
@@ -210,7 +212,6 @@ variants:
       - ascend
       - '--enable-prefix-caching'
     extra_env:
-      VLLM_USE_V2_MODEL_RUNNER: '1'
       PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
       HCCL_OP_EXPANSION_MODE: AIV
     hardware_overrides:
