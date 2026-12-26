@@ -75,20 +75,21 @@ public:
     using bT = typename mmType::BT;
 
 public:
-    __aicore__ inline GMMA8W4MidProcess(typename mmType::MT &matmul) : mm(matmul)
-    {
-    }
+    __aicore__ inline GMMA8W4MidProcess(typename mmType::MT& matmul)
+        : mm(matmul)
+    {}
     __aicore__ inline void Init(const GMAddrParams gmAddrParams,
-                                const GMMSwigluQuantV2BaseParams *__restrict gmmSwigluQuantV2BaseParamsIN);
-    __aicore__ inline void Process(WorkSpaceSplitConfig &workspaceSplitConfig, int64_t workspaceSplitLoopIdx);
+                                const GMMSwigluQuantV2BaseParams* __restrict gmmSwigluQuantV2BaseParamsIN);
+    __aicore__ inline void Process(WorkSpaceSplitConfig& workspaceSplitConfig, int64_t workspaceSplitLoopIdx);
 
 private:
-    __aicore__ inline void MMCompute(uint32_t groupIdx, MNConfig &mnConfig, WorkSpaceSplitConfig &workspaceSplitConfig);
-    __aicore__ inline void SetMNConfig(const int32_t splitValue, MNConfig &mnConfig);
-    __aicore__ inline void UpdateMnConfig(MNConfig &mnConfig);
+    __aicore__ inline void MMCompute(uint32_t groupIdx, MNConfig& mnConfig, WorkSpaceSplitConfig& workspaceSplitConfig,
+                                     uint32_t chunkMAlign16);
+    __aicore__ inline void SetMNConfig(const int32_t splitValue, MNConfig& mnConfig);
+    __aicore__ inline void UpdateMnConfig(MNConfig& mnConfig);
 
 private:
-    typename mmType::MT &mm;
+    typename mmType::MT& mm;
     const uint32_t HALF_ALIGN = 16;
     GlobalTensor<int4b_t> xGM;
     GlobalTensor<int4b_t> xGM1;
@@ -110,27 +111,26 @@ private:
     uint32_t quantGroupSize = 0;
     uint32_t vecCount = 0;
     uint32_t xRowSumCount = 0;
-    const GMMSwigluQuantV2BaseParams *__restrict gmmSwigluQuantV2BaseParams;
+    const GMMSwigluQuantV2BaseParams* __restrict gmmSwigluQuantV2BaseParams;
 };
 
 template <typename mmType>
-__aicore__ inline void
-GMMA8W4MidProcess<mmType>::Init(const GMAddrParams gmAddrParams,
-                                const GMMSwigluQuantV2BaseParams *__restrict gmmSwigluQuantV2BaseParamsIN)
+__aicore__ inline void GMMA8W4MidProcess<mmType>::Init(
+    const GMAddrParams gmAddrParams, const GMMSwigluQuantV2BaseParams* __restrict gmmSwigluQuantV2BaseParamsIN)
 {
     if ASCEND_IS_AIC {
         gmmSwigluQuantV2BaseParams = gmmSwigluQuantV2BaseParamsIN;
         xRowSumCount = gmmSwigluQuantV2BaseParams->M;
-        xGM1.SetGlobalBuffer((__gm__ int4b_t *)gmAddrParams.workSpaceGM); // 从前处理中获得的结果
+        xGM1.SetGlobalBuffer((__gm__ int4b_t*)gmAddrParams.workSpaceGM); // 从前处理中获得的结果
         xGM2.SetGlobalBuffer(
-            (__gm__ int4b_t *)((__gm__ int8_t *)gmAddrParams.workSpaceGM + gmAddrParams.workSpaceOffset1));
+            (__gm__ int4b_t*)((__gm__ int8_t*)gmAddrParams.workSpaceGM + gmAddrParams.workSpaceOffset1));
         weightGM.SetGlobalBuffer(GetTensorAddr<int4b_t>(0, gmAddrParams.weightGM));
         weightScaleGM.SetGlobalBuffer(GetTensorAddr<uint64_t>(0, gmAddrParams.weightScaleGM));
-        groupListGM.SetGlobalBuffer((__gm__ int64_t *)gmAddrParams.groupListGM);
+        groupListGM.SetGlobalBuffer((__gm__ int64_t*)gmAddrParams.groupListGM);
         mmOutGM1.SetGlobalBuffer(
-            (__gm__ half *)((__gm__ int8_t *)gmAddrParams.workSpaceGM + gmAddrParams.workSpaceOffset2));
+            (__gm__ half*)((__gm__ int8_t*)gmAddrParams.workSpaceGM + gmAddrParams.workSpaceOffset2));
         mmOutGM2.SetGlobalBuffer(
-            (__gm__ half *)((__gm__ int8_t *)gmAddrParams.workSpaceGM + gmAddrParams.workSpaceOffset3));
+            (__gm__ half*)((__gm__ int8_t*)gmAddrParams.workSpaceGM + gmAddrParams.workSpaceOffset3));
         quantGroupSize = gmmSwigluQuantV2BaseParams->K / gmmSwigluQuantV2BaseParams->quantGroupNum; // 约束为整除关系
         subBlockIdx = GetSubBlockIdx();
         coreIdx = GetBlockIdx();
@@ -140,31 +140,33 @@ GMMA8W4MidProcess<mmType>::Init(const GMAddrParams gmAddrParams,
 }
 
 template <typename mmType>
-__aicore__ inline void GMMA8W4MidProcess<mmType>::UpdateMnConfig(MNConfig &mnConfig)
+__aicore__ inline void GMMA8W4MidProcess<mmType>::UpdateMnConfig(MNConfig& mnConfig)
 {
     if constexpr (bT::format == CubeFormat::NZ) {
-        mnConfig.wBaseOffset += AlignUp<16>(mnConfig.k) * AlignUp<32>(mnConfig.n); // 16: nz format last two dim size
+        mnConfig.wBaseOffset +=
+            static_cast<uint64_t>(AlignUp<16>(mnConfig.k)) * AlignUp<32>(mnConfig.n); // 16: nz format last two dim size
     } else {
-        mnConfig.wBaseOffset += mnConfig.k * mnConfig.n;
+        mnConfig.wBaseOffset += static_cast<uint64_t>(mnConfig.k) * mnConfig.n;
     }
     mnConfig.nAxisBaseOffset += mnConfig.n;
     mnConfig.mAxisBaseOffset += mnConfig.m;
-    mnConfig.xBaseOffset += mnConfig.m * mnConfig.k;
-    mnConfig.yBaseOffset += mnConfig.m * mnConfig.n;
+    mnConfig.xBaseOffset += static_cast<uint64_t>(mnConfig.m) * mnConfig.k;
+    mnConfig.yBaseOffset += static_cast<uint64_t>(mnConfig.m) * mnConfig.n;
 }
 
 template <typename mmType>
-__aicore__ inline void GMMA8W4MidProcess<mmType>::SetMNConfig(const int32_t splitValue, MNConfig &mnConfig)
+__aicore__ inline void GMMA8W4MidProcess<mmType>::SetMNConfig(const int32_t splitValue, MNConfig& mnConfig)
 {
     mnConfig.m = static_cast<int64_t>(splitValue);
     mnConfig.baseM = gmmSwigluQuantV2BaseParams->baseM;
     mnConfig.baseN = gmmSwigluQuantV2BaseParams->baseN;
     mnConfig.singleM = gmmSwigluQuantV2BaseParams->baseM;
-    mnConfig.singleN = gmmSwigluQuantV2BaseParams->baseN;
+    mnConfig.singleN = gmmSwigluQuantV2BaseParams->singleN > 0 ? gmmSwigluQuantV2BaseParams->singleN
+                                                               : gmmSwigluQuantV2BaseParams->baseN;
 }
 
 template <typename mmType>
-__aicore__ inline void GMMA8W4MidProcess<mmType>::Process(WorkSpaceSplitConfig &workspaceSplitConfig,
+__aicore__ inline void GMMA8W4MidProcess<mmType>::Process(WorkSpaceSplitConfig& workspaceSplitConfig,
                                                           int64_t workspaceSplitLoopIdx)
 {
     if ASCEND_IS_AIC {
@@ -177,10 +179,18 @@ __aicore__ inline void GMMA8W4MidProcess<mmType>::Process(WorkSpaceSplitConfig &
         mnConfig.baseM = gmmSwigluQuantV2BaseParams->baseM;
         mnConfig.baseN = gmmSwigluQuantV2BaseParams->baseN;
         mnConfig.singleM = gmmSwigluQuantV2BaseParams->baseM;
-        mnConfig.singleN = gmmSwigluQuantV2BaseParams->baseN;
+        mnConfig.singleN = gmmSwigluQuantV2BaseParams->singleN > 0 ? gmmSwigluQuantV2BaseParams->singleN
+                                                                   : gmmSwigluQuantV2BaseParams->baseN;
         mnConfig.k = gmmSwigluQuantV2BaseParams->K; // tilingData
         mnConfig.n = gmmSwigluQuantV2BaseParams->N; // tilingData
         mnConfig.blockDimN = Ceil(mnConfig.n, mnConfig.singleN);
+        uint32_t chunkM = workspaceSplitLoopIdx < workspaceSplitConfig.loopCount - 1
+                              ? static_cast<uint32_t>(workspaceSplitConfig.notLastTaskSize)
+                              : static_cast<uint32_t>(workspaceSplitConfig.lastLoopTaskSize);
+        uint32_t chunkMAlign16 = AlignUp<8>(chunkM) * 2;
+        if constexpr (mmType::AT::format == CubeFormat::NZ) {
+            mm.SetOrgShape(chunkMAlign16, mnConfig.n, mnConfig.k);
+        }
         int32_t prevSplitValue = workspaceSplitLoopIdx * workspaceSplitConfig.notLastTaskSize;
         int32_t totalTmp = 0;
         if (gmmSwigluQuantV2BaseParams->groupListType == 1) {
@@ -210,13 +220,16 @@ __aicore__ inline void GMMA8W4MidProcess<mmType>::Process(WorkSpaceSplitConfig &
                 continue;
             }
             mnConfig.blockDimM = Ceil(mnConfig.m, mnConfig.singleM);
-            mm.SetOrgShape(mnConfig.m, mnConfig.n, mnConfig.k);
+            if constexpr (mmType::AT::format != CubeFormat::NZ) {
+                mm.SetOrgShape(mnConfig.m, mnConfig.n, mnConfig.k);
+            }
             uint32_t curCount = preCount + mnConfig.blockDimN * mnConfig.blockDimM;
             uint32_t curBlock = coreIdx >= preCount ? coreIdx : coreIdx + gmmSwigluQuantV2BaseParams->coreNum;
             while (curBlock < curCount) {
-                mnConfig.mIdx = (curBlock - preCount) / mnConfig.blockDimN;
-                mnConfig.nIdx = (curBlock - preCount) % mnConfig.blockDimN;
-                MMCompute(groupIdx, mnConfig, workspaceSplitConfig);
+                uint32_t localBlock = curBlock - preCount;
+                mnConfig.nIdx = localBlock / mnConfig.blockDimM;
+                mnConfig.mIdx = localBlock % mnConfig.blockDimM;
+                MMCompute(groupIdx, mnConfig, workspaceSplitConfig, chunkMAlign16);
                 curBlock += gmmSwigluQuantV2BaseParams->coreNum;
             }
             preCount = curCount % gmmSwigluQuantV2BaseParams->coreNum;
@@ -225,8 +238,9 @@ __aicore__ inline void GMMA8W4MidProcess<mmType>::Process(WorkSpaceSplitConfig &
 }
 
 template <typename mmType>
-__aicore__ inline void GMMA8W4MidProcess<mmType>::MMCompute(uint32_t groupIdx, MNConfig &mnConfig,
-                                                            WorkSpaceSplitConfig &workspaceSplitConfig)
+__aicore__ inline void GMMA8W4MidProcess<mmType>::MMCompute(uint32_t groupIdx, MNConfig& mnConfig,
+                                                            WorkSpaceSplitConfig& workspaceSplitConfig,
+                                                            uint32_t chunkMAlign16)
 {
     uint32_t tailN = mnConfig.nIdx * mnConfig.singleN;
     uint32_t curSingleN = mnConfig.singleN;
@@ -243,8 +257,15 @@ __aicore__ inline void GMMA8W4MidProcess<mmType>::MMCompute(uint32_t groupIdx, M
     uint64_t outOffset = mnConfig.mIdx * mnConfig.singleM * mnConfig.n + tailN;
     mnConfig.workspaceOffset = outOffset + mnConfig.yBaseOffset;
     for (uint32_t loopK = 0; loopK < gmmSwigluQuantV2BaseParams->quantGroupNum; loopK++) {
-        mm.SetTensorA(
-            xGM[mnConfig.xBaseOffset + mnConfig.mIdx * mnConfig.k * mnConfig.singleM + loopK * quantGroupSize]);
+        if constexpr (mmType::AT::format == CubeFormat::NZ) {
+            uint64_t xOffset =
+                (mnConfig.mAxisBaseOffset + static_cast<uint64_t>(mnConfig.mIdx) * mnConfig.singleM) * 64 +
+                static_cast<uint64_t>(loopK) * quantGroupSize * chunkMAlign16;
+            mm.SetTensorA(xGM[xOffset]);
+        } else {
+            mm.SetTensorA(
+                xGM[mnConfig.xBaseOffset + mnConfig.mIdx * mnConfig.k * mnConfig.singleM + loopK * quantGroupSize]);
+        }
         if (gmmSwigluQuantV2BaseParams->isSingleTensor == 0) {
             weightGM.SetGlobalBuffer(GetTensorAddr<int4b_t>(groupIdx, weightTensorPtr));
             if constexpr (mmType::BT::format == CubeFormat::NZ) {

@@ -1,0 +1,2 @@
+category: performance
+summary: Add double-buffered 256x128 PreNZ path to grouped_matmul_swiglu_quant_v2 A8W4 MSD on Ascend A2/A3.
