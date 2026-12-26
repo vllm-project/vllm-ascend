@@ -858,7 +858,12 @@ def minimax_m3_index_topk(
     _, topk_idx_raw = torch.topk(score_rows, k=min(topk, max_block), dim=-1)
     if out is not None:
         topk_idx = out[:, :total_q, :]
-        topk_idx.copy_(topk_idx_raw)
+        topk_idx_cast = topk_idx_raw.to(topk_idx.dtype)
+        if max_block < topk:
+            topk_idx[..., :max_block].copy_(topk_idx_cast)
+            topk_idx[..., max_block:].fill_(-1)
+        else:
+            topk_idx.copy_(topk_idx_cast)
     else:
         if max_block < topk:
             topk_idx = torch.empty(
@@ -869,6 +874,7 @@ def minimax_m3_index_topk(
                 device=score.device,
             )
             topk_idx[..., :max_block].copy_(topk_idx_raw.to(torch.int32))
+            topk_idx[..., max_block:].fill_(-1)
         else:
             topk_idx = topk_idx_raw.to(torch.int32)
     _topk_index_mask_invalid_prefill_kernel[(max_query_len, batch, num_idx_heads)](
