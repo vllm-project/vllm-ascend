@@ -7,7 +7,6 @@ from __future__ import annotations
 import torch
 from vllm.triton_utils import tl, triton
 
-from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 from vllm_ascend.utils import vllm_version_is
 
@@ -20,21 +19,6 @@ def _get_vectorcore_num() -> int:
     except AssertionError:
         init_device_properties_triton()
         return int(get_vectorcore_num())
-
-
-@triton.jit
-def _residual_prob(log_prob, SCALE_RESIDUAL: tl.constexpr):
-    if not SCALE_RESIDUAL:
-        return tl.exp(log_prob)
-
-    # A5 can lose subnormal FP32 masses before sampling. Use the same power
-    # of two for p and q in both passes so it cancels in the categorical draw.
-    # Split below -80, before exp reaches the FP32 normal limit (~-87).
-    # For example, (2**32 * exp(-47.5)) * exp(-47.5) stays normal throughout.
-    tail = log_prob < -80.0
-    prob = tl.exp(tl.where(tail, log_prob * 0.5, log_prob))
-    scaled = prob * (2.0**32)
-    return tl.where(tail, scaled * prob, scaled)
 
 
 @triton.jit(
@@ -79,7 +63,6 @@ def _resample_kernel(
     HAS_DRAFT_LOGITS: tl.constexpr,
     USE_BLOCK_VERIFICATION: tl.constexpr,
     NAN_SAFE: tl.constexpr,
-    SCALE_RESIDUAL: tl.constexpr,
 ):
     """Compute one probability-mass statistic per request/vocabulary block."""
     worker_id = tl.program_id(0)
@@ -135,7 +118,7 @@ def _resample_kernel(
                     # block residual: max(p_tau * M_b - M_s, 0).
                     log_p_tau = tl.load(cumulative_log_p_ptr + resample_token_idx - 1, mask=resample_idx > 0, other=0.0)
                     target_log_probs += log_p_tau
-                target_prob = _residual_prob(target_log_probs, SCALE_RESIDUAL)
+                target_prob = tl.exp(target_log_probs)
 
                 if HAS_DRAFT_LOGITS:
                     draft_block_logits = tl.load(
@@ -149,7 +132,7 @@ def _resample_kernel(
                     draft_temperature = tl.load(draft_temp_ptr + req_state_idx).to(tl.float32)
                     draft_block_logits = draft_block_logits / draft_temperature
                     draft_lse = tl.load(draft_rejected_logsumexp_ptr + req_idx)
-                    draft_prob = _residual_prob(draft_block_logits - draft_lse, SCALE_RESIDUAL)
+                    draft_prob = tl.exp(draft_block_logits - draft_lse)
                     # NPU: upstream #46665 computes this residual in log space
                     # with tldevice.log1p(-ratio); that extern is unavailable
                     # on triton-ascend, and this kernel works in mass space.
@@ -222,7 +205,6 @@ def _categorical_finalize_kernel(
     RESAMPLE_NOISE_SALT: tl.constexpr,
     USE_BLOCK_VERIFICATION: tl.constexpr,
     NAN_SAFE: tl.constexpr,
-    SCALE_RESIDUAL: tl.constexpr,
 ):
     """Select the final token using one global categorical threshold per request."""
     req_idx = tl.program_id(0)
@@ -344,7 +326,7 @@ def _categorical_finalize_kernel(
             other=0.0,
         )
         target_log_probs += log_p_tau
-    target_prob = _residual_prob(target_log_probs, SCALE_RESIDUAL)
+    target_prob = tl.exp(target_log_probs)
 
     if HAS_DRAFT_LOGITS:
         draft_block_logits = tl.load(
@@ -357,7 +339,7 @@ def _categorical_finalize_kernel(
         draft_lse = tl.load(
             draft_rejected_logsumexp_ptr + req_idx, mask=is_random_residual & has_total_mass, other=0.0
         ).to(tl.float32)
-        draft_prob = _residual_prob(draft_block_logits - draft_lse, SCALE_RESIDUAL)
+        draft_prob = tl.exp(draft_block_logits - draft_lse)
         residual_token_mass = tl.maximum(target_prob - draft_prob, 0.0)
         if NAN_SAFE:
             residual_token_mass = tl.where(
@@ -490,7 +472,6 @@ def resample(
     local_max = torch.empty((num_reqs, num_blocks), dtype=torch.float32, device=target_logits.device)
     local_mass = torch.empty((num_reqs, num_blocks), dtype=torch.float32, device=target_logits.device)
     num_workers = min(_get_vectorcore_num(), num_reqs * num_blocks)
-    scale_residual = is_950()
 
     _resample_kernel[(num_workers,)](
         local_argmax,
@@ -521,7 +502,6 @@ def resample(
         HAS_DRAFT_LOGITS=has_draft_logits,
         USE_BLOCK_VERIFICATION=use_block_verification,
         NAN_SAFE=not vllm_version_is("0.35.0"),
-        SCALE_RESIDUAL=scale_residual,
         has_auto_blockify_blacklist_op=True,
     )
 
@@ -560,5 +540,4 @@ def resample(
         RESAMPLE_NOISE_SALT=1 << 29,
         USE_BLOCK_VERIFICATION=use_block_verification,
         NAN_SAFE=not vllm_version_is("0.35.0"),
-        SCALE_RESIDUAL=scale_residual,
     )

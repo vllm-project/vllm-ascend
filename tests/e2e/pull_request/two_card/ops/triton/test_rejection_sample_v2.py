@@ -685,6 +685,37 @@ def test_entropy_verify_reduces_all_vocab_blocks(has_draft_logits):
     assert np.any(expected != reference(_entropy_thresholds(p[:, :1], 1.0, 1.0)))
 
 
+@triton.jit
+def _probe_residual_rounding(target, draft, seed, pos, out, N: tl.constexpr):
+    # Use the device's exp rounding and the same Philox stream as residual sampling.
+    offsets = tl.arange(0, N)
+    mass = tl.exp(tl.load(target + offsets)) - tl.exp(tl.load(draft + offsets))
+    position = tl.load(pos).to(tl.int32) + (1 << 29)
+    u = tl.max(tl.rand(tl.randint(tl.load(seed), position), tl.arange(0, 1)).to(tl.float32), 0)
+    tl.store(out + offsets, mass)
+    tl.store(out + N + offsets, u * mass)
+
+
+def _a5_residual_logits(seed, pos):
+    # A5 can flush exp(-95) to zero. At the smallest normal FP32 mass, the
+    # same draw lands exactly halfway to its predecessor and rounds back up.
+    # Solve exp(x) - exp(x - gap) = tiny for gaps in whole FP32 logit ULPs.
+    # Rounding of each exp is device-specific, so check the tie on device.
+    tiny = np.finfo(np.float32).tiny
+    gaps = np.arange(1, 1025) * 2.0**-17
+    target = np.log(tiny / -np.expm1(-gaps)).astype(np.float32)
+    draft = target - gaps.astype(np.float32)
+    out = torch.empty((2, len(gaps)), dtype=torch.float32, device=seed.device)
+    _probe_residual_rounding[(1,)](
+        torch.from_numpy(target).to(seed.device), torch.from_numpy(draft).to(seed.device), seed, pos, out, N=len(gaps)
+    )
+    mass, threshold = out.cpu().numpy()
+    matches = np.flatnonzero((mass == tiny) & (threshold == mass))
+    assert matches.size, "Expected a positive normal residual with an empty set of candidate blocks"
+    i = matches[0]
+    return float(target[i]), float(draft[i])
+
+
 @pytest.mark.skipif(
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
     reason="Requires Ascend A2/A3/A5",
@@ -705,11 +736,17 @@ def test_rejection_sample_zero_residual_and_trailing_zero_mass_block():
     draft_logits[0, 0, 54321] = 20.0
     draft_logits[0, 0, 77777] = 6.0
 
-    # Request 1: positive FP32 subnormal residual mass in block 124 with
+    # Request 1: positive FP32 residual mass in block 124 with
     # trailing all-(-inf) blocks 125..126; unmocked Philox u = 1 - 2^-24 rounds
     # u * total_mass == total_mass so block_prefix > global_threshold is empty.
+    seed = torch.tensor([12345, 1171671], dtype=torch.int64, device=device)
+    pos = torch.tensor([10, 11, 8, 9], dtype=torch.int32, device=device)
+    tail_token = 124 * 1024 + 42
     target_logits[2, 7] = 0.0
-    target_logits[2, 124 * 1024 + 42] = -95.0
+    if get_ascend_device_type() == AscendDeviceType.A5:
+        target_logits[2, tail_token], draft_logits[1, 0, tail_token] = _a5_residual_logits(seed[1:], pos[2:])
+    else:
+        target_logits[2, tail_token] = -95.0
     target_logits[3, 7] = 0.0
     draft_logits[1, 0, 7] = 0.0
     draft_logits[1, 0, 19] = -18.0
@@ -719,12 +756,12 @@ def test_rejection_sample_zero_residual_and_trailing_zero_mass_block():
         draft_logits_cache=draft_logits,
         draft_sampled=torch.tensor([-1, 77777, -1, 19], dtype=torch.int64, device=device),
         cu_num_logits=torch.tensor([0, 2, 4], dtype=torch.int32, device=device),
-        pos=torch.tensor([10, 11, 8, 9], dtype=torch.int32, device=device),
+        pos=pos,
         idx_mapping=torch.tensor([0, 1], dtype=torch.int32, device=device),
         expanded_idx_mapping=torch.tensor([0, 0, 1, 1], dtype=torch.int32, device=device),
         expanded_local_pos=torch.tensor([0, 1, 0, 1], dtype=torch.int32, device=device),
         temperature=torch.ones(2, dtype=torch.float32, device=device),
-        seed=torch.tensor([12345, 1171671], dtype=torch.int64, device=device),
+        seed=seed,
         num_speculative_steps=1,
         use_entropy_verify=False,
     )
