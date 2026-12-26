@@ -17,9 +17,9 @@
 #ifndef OP_API_RAII_H
 #define OP_API_RAII_H
 
-#include <atomic>
 #include <cstddef>
 #include <memory>
+#include <mutex>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -101,19 +101,22 @@ ScopeGuard<std::decay_t<CleanupFn>> MakeScopeGuard(CleanupFn &&fn) noexcept {
 }
 
 // Exclusive ownership state transferred from the caller thread to OpCommand's
-// custom handler callback via TaskOwnerSlot + MoveOnCopyTask. Guarantees zero
-// leaks, zero double-frees, and zero source-pool-slot retention across:
-//   1) Exceptions thrown in OpCommand::Name / SetCustomHandler / Run before
-//      the callback is executed or enqueued (pre-enqueue abort guard calls
-//      TaskOwnerSlot::reset(), immediately destroying the unconsumed executor,
-//      releasing descriptors, freeing workspace, and releasing HugeMem).
-//   2) Synchronous execution (MoveOnCopyTask::operator() moves the slot out
-//      of the pooled OpCommandImpl immediately, executes CANN, and releases
-//      descriptors, HugeMem, and workspace before returning or throwing).
-//   3) Asynchronous queue execution (MoveOnCopyTask copy ctor transfers the
-//      slot from the source pool slot into the queued copy, leaving the source
-//      pool slot with nullptr; queued copy releases everything on success,
-//      error, or queue cancellation).
+// custom handler callback via TaskOwnerSlot + ExecTaskCallback. Guarantees
+// zero leaks, zero double-frees, copy-safe std::function semantics, and zero
+// source-pool-slot resource retention across:
+//   1) Temporary std::function copies made and destroyed before or during
+//      OpCommand::Run() (never steals ownership from the source pool slot).
+//   2) Exceptions thrown in OpCommand::Name / SetCustomHandler / Run before
+//      commit (pre-enqueue abort guard calls abort_if_unclaimed(), immediately
+//      destroying the unconsumed executor, releasing descriptors, freeing
+//      workspace, and releasing HugeMem).
+//   3) Synchronous execution (operator() claims and destroys owner immediately
+//      upon completion or error; source pool slot retains zero resources).
+//   4) Asynchronous queue execution (copies created while in_run_ or copied
+//      from queued copies are refcounted via queued_copies_; overwriting the
+//      source pool slot does not affect queued tasks; queue pop-by-copy keeps
+//      queued_copies_ > 0; queue cancellation drops queued_copies_ to 0 after
+//      commit and destroys the unclaimed owner immediately).
 template <typename ParamsTuple, typename ExecutorPtr, typename WorkspaceHolder,
           typename ReleaseParamsFn, typename DestroyExecutorFn,
           typename ReleaseHugeMemFn>
@@ -182,37 +185,117 @@ auto MakeExecTaskResourceOwner(ParamsTuple p, ExecutorPtr exec,
                                  std::move(rel_m));
 }
 
-// Atomic single-consumer ownership slot for ExecTaskResourceOwner.
-// Allows safe immediate teardown via caller-side pre-enqueue abort guard even
-// when a pooled OpCommandImpl slot still holds a stale handler copy, with zero
-// race or double-free if execution and abort ever contend.
+// Phase-tracked, thread-safe single-consumer ownership slot for
+// ExecTaskResourceOwner. Supports normal non-destructive std::function copying
+// while guaranteeing zero resource retention in pooled OpCommandImpl slots.
 template <typename Owner>
 class TaskOwnerSlot {
  public:
   explicit TaskOwnerSlot(std::unique_ptr<Owner> owner) noexcept
-      : owner_(owner.release()) {}
+      : owner_(std::move(owner)) {}
 
   TaskOwnerSlot(const TaskOwnerSlot &) = delete;
   TaskOwnerSlot &operator=(const TaskOwnerSlot &) = delete;
 
-  ~TaskOwnerSlot() noexcept { reset(); }
+  ~TaskOwnerSlot() noexcept { abort_if_unclaimed(); }
 
-  std::unique_ptr<Owner> take() noexcept {
-    return std::unique_ptr<Owner>(
-        owner_.exchange(nullptr, std::memory_order_acq_rel));
+  void enter_run() noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    in_run_ = true;
   }
 
-  void reset() noexcept {
-    std::unique_ptr<Owner> owned = take();
-    (void)owned;
+  void exit_run() noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    in_run_ = false;
+  }
+
+  bool is_in_run() const noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    return in_run_;
+  }
+
+  bool is_committed() const noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    return committed_;
+  }
+
+  // Atomically decides whether a newly copied callback belongs to the queued
+  // set (either copied during cmd.Run() or copied from an existing queued copy)
+  // and increments queued_copies_ accordingly.
+  bool register_copy(bool parent_is_queued_copy) noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    const bool track = parent_is_queued_copy || in_run_;
+    if (track) {
+      ++queued_copies_;
+    }
+    return track;
+  }
+
+  // Called when a tracked queued copy is destroyed. If this was the last live
+  // queued copy and cmd.Run() has already committed, destroy any unclaimed
+  // owner immediately outside mu_.
+  void on_queued_copy_destroyed() noexcept {
+    std::unique_ptr<Owner> to_destroy;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (queued_copies_ > 0) {
+        --queued_copies_;
+      }
+      if (queued_copies_ == 0 && committed_ && owner_ != nullptr) {
+        to_destroy = std::move(owner_);
+      }
+    }
+    (void)to_destroy;
+  }
+
+  // Called only after cmd.Run() returns normally. If all queued copies were
+  // already destroyed before commit (or none existed and owner was unclaimed),
+  // destroy any unclaimed owner immediately outside mu_.
+  void commit() noexcept {
+    std::unique_ptr<Owner> to_destroy;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      in_run_ = false;
+      committed_ = true;
+      if (queued_copies_ == 0 && owner_ != nullptr) {
+        to_destroy = std::move(owner_);
+      }
+    }
+    (void)to_destroy;
+  }
+
+  // Atomically claims ownership for execution (at most once).
+  std::unique_ptr<Owner> take_owner() noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    return std::move(owner_);
+  }
+
+  // Destroys any unclaimed owner immediately outside mu_.
+  void abort_if_unclaimed() noexcept {
+    std::unique_ptr<Owner> to_destroy;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      to_destroy = std::move(owner_);
+    }
+    (void)to_destroy;
   }
 
   bool has_owner() const noexcept {
-    return owner_.load(std::memory_order_acquire) != nullptr;
+    std::lock_guard<std::mutex> lock(mu_);
+    return owner_ != nullptr;
+  }
+
+  int queued_copies() const noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    return queued_copies_;
   }
 
  private:
-  std::atomic<Owner *> owner_;
+  mutable std::mutex mu_;
+  std::unique_ptr<Owner> owner_;
+  bool in_run_ = false;
+  bool committed_ = false;
+  int queued_copies_ = 0;
 };
 
 template <typename Owner>
@@ -227,71 +310,128 @@ auto MakePreEnqueueAbortGuard(
   std::weak_ptr<TaskOwnerSlot<Owner>> weak_slot = slot;
   return MakeScopeGuard([weak_slot]() noexcept {
     if (auto locked = weak_slot.lock()) {
-      locked->reset();
+      locked->abort_if_unclaimed();
     }
   });
 }
 
-// Copyable callable wrapper for std::function<int()> that transfers slot
-// ownership on copy (leaving the source OpCommandImpl pool slot with nullptr)
-// and on invocation (leaving the invoked slot with nullptr on both sync and
-// async paths).
-template <typename Owner, typename InvokeFn>
-class MoveOnCopyTask {
+// Local RAII guard marking the cmd.Run() phase on TaskOwnerSlot.
+template <typename Owner>
+class ScopedInRun {
  public:
-  MoveOnCopyTask(std::shared_ptr<TaskOwnerSlot<Owner>> slot,
-                 InvokeFn invoke_fn) noexcept(
+  explicit ScopedInRun(
+      const std::shared_ptr<TaskOwnerSlot<Owner>> &slot) noexcept
+      : slot_(slot) {
+    if (slot_) {
+      slot_->enter_run();
+    }
+  }
+  ScopedInRun(const ScopedInRun &) = delete;
+  ScopedInRun &operator=(const ScopedInRun &) = delete;
+  ScopedInRun(ScopedInRun &&) = delete;
+  ScopedInRun &operator=(ScopedInRun &&) = delete;
+
+  ~ScopedInRun() noexcept {
+    if (slot_) {
+      slot_->exit_run();
+    }
+  }
+
+ private:
+  std::shared_ptr<TaskOwnerSlot<Owner>> slot_;
+};
+
+template <typename Owner>
+ScopedInRun<Owner> MakeScopedInRun(
+    const std::shared_ptr<TaskOwnerSlot<Owner>> &slot) noexcept {
+  return ScopedInRun<Owner>(slot);
+}
+
+// Copy-safe callable wrapper for std::function<int()> backed by a phase-tracked
+// TaskOwnerSlot. Copying never steals or clears other.slot_.
+template <typename Owner, typename InvokeFn>
+class ExecTaskCallback {
+ public:
+  static constexpr int kMissingOwnerError = -1;
+
+  ExecTaskCallback(std::shared_ptr<TaskOwnerSlot<Owner>> slot,
+                   InvokeFn invoke_fn) noexcept(
       std::is_nothrow_move_constructible_v<InvokeFn>)
-      : slot_(std::move(slot)), invoke_fn_(std::move(invoke_fn)) {}
+      : slot_(std::move(slot)),
+        invoke_fn_(std::move(invoke_fn)),
+        is_queued_copy_(false) {}
 
-  MoveOnCopyTask(const MoveOnCopyTask &other) noexcept(
+  ExecTaskCallback(const ExecTaskCallback &other) noexcept(
       std::is_nothrow_copy_constructible_v<InvokeFn>)
-      : slot_(std::move(other.slot_)), invoke_fn_(other.invoke_fn_) {}
+      : slot_(other.slot_),
+        invoke_fn_(other.invoke_fn_),
+        is_queued_copy_(slot_ ? slot_->register_copy(other.is_queued_copy_)
+                              : false) {}
 
-  MoveOnCopyTask(MoveOnCopyTask &&other) noexcept(
+  ExecTaskCallback(ExecTaskCallback &&other) noexcept(
       std::is_nothrow_move_constructible_v<InvokeFn>)
       : slot_(std::move(other.slot_)),
-        invoke_fn_(std::move(other.invoke_fn_)) {}
+        invoke_fn_(std::move(other.invoke_fn_)),
+        is_queued_copy_(std::exchange(other.is_queued_copy_, false)) {}
 
-  MoveOnCopyTask &operator=(const MoveOnCopyTask &other) noexcept(
+  ExecTaskCallback &operator=(const ExecTaskCallback &other) noexcept(
       std::is_nothrow_copy_assignable_v<InvokeFn>) {
     if (this != &other) {
-      slot_ = std::move(other.slot_);
+      auto new_slot = other.slot_;
+      const bool new_is_queued =
+          new_slot ? new_slot->register_copy(other.is_queued_copy_) : false;
+      auto old_slot = std::move(slot_);
+      const bool old_is_queued = std::exchange(is_queued_copy_, new_is_queued);
+      slot_ = std::move(new_slot);
       invoke_fn_ = other.invoke_fn_;
+      if (old_is_queued && old_slot) {
+        old_slot->on_queued_copy_destroyed();
+      }
     }
     return *this;
   }
 
-  MoveOnCopyTask &operator=(MoveOnCopyTask &&other) noexcept(
+  ExecTaskCallback &operator=(ExecTaskCallback &&other) noexcept(
       std::is_nothrow_move_assignable_v<InvokeFn>) {
     if (this != &other) {
+      if (is_queued_copy_ && slot_) {
+        slot_->on_queued_copy_destroyed();
+      }
       slot_ = std::move(other.slot_);
       invoke_fn_ = std::move(other.invoke_fn_);
+      is_queued_copy_ = std::exchange(other.is_queued_copy_, false);
     }
     return *this;
+  }
+
+  ~ExecTaskCallback() noexcept {
+    if (is_queued_copy_ && slot_) {
+      slot_->on_queued_copy_destroyed();
+    }
   }
 
   int operator()() const {
-    std::shared_ptr<TaskOwnerSlot<Owner>> local_slot = std::move(slot_);
-    if (!local_slot) {
-      return 0;
+    if (!slot_) {
+      return kMissingOwnerError;
     }
-    std::unique_ptr<Owner> owner = local_slot->take();
+    std::unique_ptr<Owner> owner = slot_->take_owner();
     if (!owner) {
-      return 0;
+      // Never silently return 0 if invoked after consumption or abort.
+      return kMissingOwnerError;
     }
     return invoke_fn_(*owner);
   }
 
  private:
-  mutable std::shared_ptr<TaskOwnerSlot<Owner>> slot_;
+  std::shared_ptr<TaskOwnerSlot<Owner>> slot_;
   mutable InvokeFn invoke_fn_;
+  bool is_queued_copy_ = false;
 };
 
 template <typename Owner, typename InvokeFn>
-auto MakeMoveOnCopyTask(std::shared_ptr<TaskOwnerSlot<Owner>> slot,
-                        InvokeFn &&invoke_fn) {
-  return MoveOnCopyTask<Owner, std::decay_t<InvokeFn>>(
+auto MakeExecTaskCallback(std::shared_ptr<TaskOwnerSlot<Owner>> slot,
+                          InvokeFn &&invoke_fn) {
+  return ExecTaskCallback<Owner, std::decay_t<InvokeFn>>(
       std::move(slot), std::forward<InvokeFn>(invoke_fn));
 }
 

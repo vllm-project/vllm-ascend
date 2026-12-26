@@ -16,7 +16,7 @@
 
 // Standalone host-compilable C++17 failure-injection & 32-slot OpCommand pool
 // retention test for op_api_raii.h.
-// Build & run on any Linux host without CANN or PyTorch:
+// Build & run on any host without CANN or PyTorch:
 //   g++ -std=c++17 -Wall -Wextra -Werror csrc/aclnn_torch_adapter/tests/test_op_api_raii.cpp -o /tmp/test_op_api_raii && /tmp/test_op_api_raii
 
 #include <array>
@@ -150,27 +150,36 @@ class MockOpCommandPool {
     return slot;
   }
 
-  void enqueue_copy(const Slot &source_slot) {
-    // Copy std::function from source pool slot into async queue without
-    // clearing source_slot.custom_handler, matching torch_npu async dispatch.
+  Slot &slot_at(std::size_t idx) { return slots_[idx % kPoolSize]; }
+
+  void enqueue_copy(const Slot &source_slot,
+                    bool make_temp_copy_before_enqueue = false) {
+    if (make_temp_copy_before_enqueue) {
+      // Models an intermediate temporary copy inside cmd.Run() destroyed
+      // before enqueue completes.
+      std::function<int()> discarded_in_run = source_slot.custom_handler;
+      (void)discarded_in_run;
+    }
     async_queue_.push_back(source_slot.custom_handler);
   }
 
   std::size_t queued_count() const noexcept { return async_queue_.size(); }
 
-  void drain_all_expect_success() {
+  void drain_all_expect_success(bool pop_by_copy = false) {
     while (!async_queue_.empty()) {
-      auto task = std::move(async_queue_.front());
+      std::function<int()> task = pop_by_copy ? async_queue_.front()
+                                              : std::move(async_queue_.front());
       async_queue_.pop_front();
       int rc = task();
       TEST_CHECK(rc == 0);
     }
   }
 
-  int drain_all_counting_throws() {
+  int drain_all_counting_throws(bool pop_by_copy = false) {
     int throws = 0;
     while (!async_queue_.empty()) {
-      auto task = std::move(async_queue_.front());
+      std::function<int()> task = pop_by_copy ? async_queue_.front()
+                                              : std::move(async_queue_.front());
       async_queue_.pop_front();
       try {
         (void)task();
@@ -199,6 +208,13 @@ enum class FailPoint {
   kOpCommandSetHandler,
   kOpCommandRunPreEnqueue,
   kExecuteFail,
+};
+
+struct RunOptions {
+  bool async_mode = false;
+  bool temp_copy_before_run = false;
+  bool temp_copy_inside_run = false;
+  bool cancel_before_commit = false;
 };
 
 template <typename Tuple, std::size_t... I>
@@ -232,10 +248,10 @@ int MockAclDestroyAclOpExecutor(FakeExecutor *executor) {
   return 0;
 }
 
-void RunSimulatedExec(FailPoint fp, Tracker &tr, MockOpCommandPool &pool,
-                      bool async_mode,
-                      std::vector<std::weak_ptr<void>> *slot_observers = nullptr,
-                      std::vector<std::function<bool()>> *owner_probes = nullptr) {
+void RunSimulatedExec(
+    FailPoint fp, Tracker &tr, MockOpCommandPool &pool, RunOptions opts,
+    std::vector<std::function<bool()>> *owner_probes = nullptr,
+    std::vector<std::function<int()>> *queued_count_probes = nullptr) {
   g_active_tracker = &tr;
   ++tr.huge_mem_init;
   auto huge_mem_uninit_guard = vllm_ascend::op_api_detail::MakeScopeGuard(
@@ -317,11 +333,8 @@ void RunSimulatedExec(FailPoint fp, Tracker &tr, MockOpCommandPool &pool,
 
   auto task_slot =
       vllm_ascend::op_api_detail::MakeTaskOwnerSlot(std::move(task_owner));
-  if (slot_observers != nullptr) {
-    slot_observers->emplace_back(task_slot);
-  }
+  using SlotT = decltype(task_slot)::element_type;
   if (owner_probes != nullptr) {
-    using SlotT = decltype(task_slot)::element_type;
     std::weak_ptr<SlotT> weak_slot(task_slot);
     owner_probes->emplace_back([weak_slot]() -> bool {
       if (auto locked = weak_slot.lock()) {
@@ -330,12 +343,21 @@ void RunSimulatedExec(FailPoint fp, Tracker &tr, MockOpCommandPool &pool,
       return false;
     });
   }
+  if (queued_count_probes != nullptr) {
+    std::weak_ptr<SlotT> weak_slot(task_slot);
+    queued_count_probes->emplace_back([weak_slot]() -> int {
+      if (auto locked = weak_slot.lock()) {
+        return locked->queued_copies();
+      }
+      return 0;
+    });
+  }
 
   auto pre_enqueue_abort_guard =
       vllm_ascend::op_api_detail::MakePreEnqueueAbortGuard(task_slot);
 
-  auto acl_call = vllm_ascend::op_api_detail::MakeMoveOnCopyTask(
-      std::move(task_slot),
+  auto acl_call = vllm_ascend::op_api_detail::MakeExecTaskCallback(
+      task_slot,
       [fp, &tr](auto &owner) -> int {
         // Verify stream-safe workspace ordering: workspace must still be alive
         // while the CANN execute API launches on the stream, and freed only
@@ -359,10 +381,10 @@ void RunSimulatedExec(FailPoint fp, Tracker &tr, MockOpCommandPool &pool,
       });
 
   static_assert(std::is_copy_constructible_v<decltype(acl_call)>,
-                "MoveOnCopyTask must be copy-constructible for std::function");
+                "ExecTaskCallback must be copy-constructible for std::function");
   static_assert(
       std::is_nothrow_copy_constructible_v<decltype(acl_call)>,
-      "MoveOnCopyTask copy ctor must be noexcept for exception-safe handoff");
+      "ExecTaskCallback copy ctor must be noexcept for exception-safe handoff");
 
   // Simulate pooled OpCommandImpl (source slot is NOT cleared after Run/throw).
   MockOpCommandPool::Slot &pool_slot = pool.acquire();
@@ -378,33 +400,52 @@ void RunSimulatedExec(FailPoint fp, Tracker &tr, MockOpCommandPool &pool,
   std::function<int()> handler_arg(std::move(acl_call));
   pool_slot.custom_handler = handler_arg;
 
-  if (fp == FailPoint::kOpCommandRunPreEnqueue) {
-    throw std::runtime_error("injected OpCommand::Run pre-enqueue failure");
+  if (opts.temp_copy_before_run) {
+    // Regression for copycheck.cpp: temporary copy created and destroyed before
+    // cmd.Run() must NOT steal or destroy ownership from pool_slot.
+    std::function<int()> discarded_before_run = pool_slot.custom_handler;
+    (void)discarded_before_run;
   }
 
-  if (!async_mode) {
-    // Sync Run(): invokes pool_slot.custom_handler directly; pool slot retains
-    // the std::function object after Run() returns or throws.
-    pool_slot.custom_handler();
-  } else {
-    // Async Run(): copies pool_slot.custom_handler into async queue; source
-    // pool slot retains its std::function object until overwritten 32 ops later.
-    pool.enqueue_copy(pool_slot);
+  {
+    auto in_run_guard = vllm_ascend::op_api_detail::MakeScopedInRun(task_slot);
+    if (fp == FailPoint::kOpCommandRunPreEnqueue) {
+      if (opts.temp_copy_inside_run) {
+        std::function<int()> discarded_in_run = pool_slot.custom_handler;
+        (void)discarded_in_run;
+      }
+      throw std::runtime_error("injected OpCommand::Run pre-enqueue failure");
+    }
+
+    if (!opts.async_mode) {
+      int rc = pool_slot.custom_handler();
+      TEST_CHECK(rc == 0);
+    } else {
+      pool.enqueue_copy(pool_slot, opts.temp_copy_inside_run);
+      if (opts.cancel_before_commit) {
+        // Race regression: worker cancels queued copy before caller reaches
+        // task_slot->commit().
+        pool.cancel_all();
+      }
+    }
   }
+  task_slot->commit();
   pre_enqueue_abort_guard.dismiss();
 }
 
 void ExpectSingleThrow(FailPoint fp, int expected_desc_created,
                        int expected_exec_created, int expected_consumed,
-                       int expected_destroyed) {
+                       int expected_destroyed,
+                       bool temp_copy_inside_run = false) {
   Tracker tr;
   MockOpCommandPool pool;
-  std::vector<std::weak_ptr<void>> slot_observers;
   std::vector<std::function<bool()>> owner_probes;
   bool threw = false;
   try {
-    RunSimulatedExec(fp, tr, pool, /*async_mode=*/false, &slot_observers,
-                     &owner_probes);
+    RunOptions opts{};
+    opts.temp_copy_before_run = true;
+    opts.temp_copy_inside_run = temp_copy_inside_run;
+    RunSimulatedExec(fp, tr, pool, opts, &owner_probes);
   } catch (const std::exception &) {
     threw = true;
   }
@@ -415,28 +456,23 @@ void ExpectSingleThrow(FailPoint fp, int expected_desc_created,
   for (const auto &probe : owner_probes) {
     TEST_CHECK(!probe());
   }
-  if (fp == FailPoint::kExecuteFail || fp == FailPoint::kOpCommandName ||
-      fp == FailPoint::kOpCommandSetHandler) {
-    for (const auto &obs : slot_observers) {
-      TEST_CHECK(obs.expired());
-    }
-  }
 }
 
 void TestSyncPool32(bool inject_exec_fail) {
   constexpr int kOps = 32;
   Tracker tr;
   MockOpCommandPool pool;
-  std::vector<std::weak_ptr<void>> slot_observers;
   std::vector<std::function<bool()>> owner_probes;
 
   int throws = 0;
   for (int i = 0; i < kOps; ++i) {
     try {
+      RunOptions opts{};
+      opts.async_mode = false;
+      opts.temp_copy_before_run = true;
       RunSimulatedExec(inject_exec_fail ? FailPoint::kExecuteFail
                                         : FailPoint::kNone,
-                       tr, pool, /*async_mode=*/false, &slot_observers,
-                       &owner_probes);
+                       tr, pool, opts, &owner_probes);
     } catch (const std::exception &) {
       ++throws;
     }
@@ -449,10 +485,7 @@ void TestSyncPool32(bool inject_exec_fail) {
   TEST_CHECK(tr.ws_alive_during_exec == kOps);
   tr.assert_clean(kOps, /*expected_consumed=*/kOps, /*expected_destroyed=*/0);
 
-  // Pool is still alive with all 32 slots intact: assert 0/32 retention.
-  for (const auto &obs : slot_observers) {
-    TEST_CHECK(obs.expired());
-  }
+  // Pool is still alive with all 32 slots intact: assert 0/32 owner retention.
   for (const auto &probe : owner_probes) {
     TEST_CHECK(!probe());
   }
@@ -464,37 +497,45 @@ enum class AsyncOutcome {
   kCancel,
 };
 
-void TestAsyncPool(int num_ops, AsyncOutcome outcome) {
+void TestAsyncPool(int num_ops, AsyncOutcome outcome,
+                   bool temp_copy_before_run, bool temp_copy_inside_run,
+                   bool pop_by_copy) {
   Tracker tr;
   MockOpCommandPool pool;
-  std::vector<std::weak_ptr<void>> slot_observers;
   std::vector<std::function<bool()>> owner_probes;
+  std::vector<std::function<int()>> queued_count_probes;
 
   const FailPoint fp = (outcome == AsyncOutcome::kError)
                            ? FailPoint::kExecuteFail
                            : FailPoint::kNone;
 
   for (int i = 0; i < num_ops; ++i) {
-    RunSimulatedExec(fp, tr, pool, /*async_mode=*/true, &slot_observers,
-                     &owner_probes);
+    RunOptions opts{};
+    opts.async_mode = true;
+    opts.temp_copy_before_run = temp_copy_before_run;
+    opts.temp_copy_inside_run = temp_copy_inside_run;
+    RunSimulatedExec(fp, tr, pool, opts, &owner_probes, &queued_count_probes);
   }
 
   TEST_CHECK(static_cast<int>(pool.queued_count()) == num_ops);
   TEST_CHECK(tr.huge_mem_init == num_ops);
   TEST_CHECK(tr.huge_mem_uninit == num_ops);
-  // Before draining/cancelling: ONLY the async queue holds each slot (refcount
-  // == 1), proving source pool slots already released ownership on enqueue.
-  for (const auto &obs : slot_observers) {
-    TEST_CHECK(obs.use_count() == 1);
+  // Every queued task must still own its resources and have exactly 1 tracked
+  // queued copy (even when >32 ops overwrote earlier source pool slots!).
+  for (const auto &probe : owner_probes) {
+    TEST_CHECK(probe());
+  }
+  for (const auto &qprobe : queued_count_probes) {
+    TEST_CHECK(qprobe() == 1);
   }
 
   if (outcome == AsyncOutcome::kSuccess) {
-    pool.drain_all_expect_success();
+    pool.drain_all_expect_success(pop_by_copy);
     TEST_CHECK(tr.ws_alive_during_exec == num_ops);
     tr.assert_clean(num_ops, /*expected_consumed=*/num_ops,
                     /*expected_destroyed=*/0);
   } else if (outcome == AsyncOutcome::kError) {
-    int throws = pool.drain_all_counting_throws();
+    int throws = pool.drain_all_counting_throws(pop_by_copy);
     TEST_CHECK(throws == num_ops);
     TEST_CHECK(tr.ws_alive_during_exec == num_ops);
     tr.assert_clean(num_ops, /*expected_consumed=*/num_ops,
@@ -506,12 +547,12 @@ void TestAsyncPool(int num_ops, AsyncOutcome outcome) {
                     /*expected_destroyed=*/num_ops);
   }
 
-  // Pool is STILL alive with all 32 source slots intact: assert 0 retention.
-  for (const auto &obs : slot_observers) {
-    TEST_CHECK(obs.expired());
-  }
+  // Pool is STILL alive with all 32 source slots intact: assert 0/32 retention.
   for (const auto &probe : owner_probes) {
     TEST_CHECK(!probe());
+  }
+  for (const auto &qprobe : queued_count_probes) {
+    TEST_CHECK(qprobe() == 0);
   }
 }
 
@@ -524,8 +565,12 @@ void TestPreEnqueuePool32() {
   int throws = 0;
   for (int i = 0; i < kOps; ++i) {
     try {
-      RunSimulatedExec(FailPoint::kOpCommandRunPreEnqueue, tr, pool,
-                       /*async_mode=*/true, nullptr, &owner_probes);
+      RunOptions opts{};
+      opts.async_mode = true;
+      opts.temp_copy_before_run = true;
+      opts.temp_copy_inside_run = true;
+      RunSimulatedExec(FailPoint::kOpCommandRunPreEnqueue, tr, pool, opts,
+                       &owner_probes);
     } catch (const std::exception &) {
       ++throws;
     }
@@ -537,6 +582,124 @@ void TestPreEnqueuePool32() {
   TEST_CHECK(tr.ws_allocated == kOps);
   tr.assert_clean(kOps, /*expected_consumed=*/0,
                   /*expected_destroyed=*/kOps);
+  for (const auto &probe : owner_probes) {
+    TEST_CHECK(!probe());
+  }
+}
+
+// Exact copycheck.cpp regression: temporary copy + destroy before enqueue must
+// NOT steal ownership from the source pool slot, and duplicate/empty invocation
+// must fail loudly (non-zero return, never silent 0).
+void TestCopyCheckAndDuplicateInvoke() {
+  using namespace vllm_ascend::op_api_detail;
+  struct SimpleOwner {
+    int id;
+  };
+  int launches = 0;
+  auto slot = MakeTaskOwnerSlot(std::make_unique<SimpleOwner>(SimpleOwner{42}));
+  std::function<int()> pooled = MakeExecTaskCallback(
+      slot, [&](SimpleOwner &owner) -> int {
+        ++launches;
+        return owner.id;
+      });
+  // Scenario 1: discarded temporary copy before cmd.Run()
+  {
+    std::function<int()> discarded = pooled;
+    (void)discarded;
+  }
+  TEST_CHECK(slot->has_owner());
+  TEST_CHECK(slot->queued_copies() == 0);
+
+  // Enqueue inside ScopedInRun with an intermediate discarded copy
+  std::function<int()> queued;
+  {
+    auto in_run = MakeScopedInRun(slot);
+    {
+      std::function<int()> discarded_in_run = pooled;
+      (void)discarded_in_run;
+    }
+    queued = pooled;
+  }
+  slot->commit();
+  TEST_CHECK(slot->has_owner());
+  TEST_CHECK(slot->queued_copies() == 1);
+
+  const int rc1 = queued();
+  TEST_CHECK(rc1 == 42);
+  TEST_CHECK(launches == 1);
+  TEST_CHECK(!slot->has_owner());
+
+  // Scenario 8: duplicate invocation on already-consumed callback MUST return
+  // non-zero (never silent 0).
+  const int rc2 = queued();
+  TEST_CHECK(rc2 != 0);
+  TEST_CHECK(launches == 1);
+
+  // Invoking the source pool slot copy after consumption must also fail loudly.
+  const int rc3 = pooled();
+  TEST_CHECK(rc3 != 0);
+  TEST_CHECK(launches == 1);
+
+  // Invoking a moved-from ExecTaskCallback (null slot_) must also return non-0.
+  auto moved_slot =
+      MakeTaskOwnerSlot(std::make_unique<SimpleOwner>(SimpleOwner{7}));
+  auto cb1 = MakeExecTaskCallback(
+      moved_slot, [](SimpleOwner &o) -> int { return o.id; });
+  auto cb2 = std::move(cb1);
+  TEST_CHECK(cb1() != 0);
+  TEST_CHECK(cb2() == 7);
+  TEST_CHECK(cb2() != 0);
+}
+
+// Simulates OpParamMaker.cpp:367 sync retry / duplicate invocation on the same
+// pool slot handler after either sync success or sync failure: must return
+// non-zero (never silent 0) and must NEVER double-free executor, descriptors,
+// workspace, or HugeMem.
+void TestSyncRetryAndDuplicateInvoke() {
+  for (bool fail_first : {false, true}) {
+    Tracker tr;
+    MockOpCommandPool pool;
+    std::vector<std::function<bool()>> owner_probes;
+    bool first_threw = false;
+    try {
+      RunOptions opts{};
+      opts.async_mode = false;
+      opts.temp_copy_before_run = true;
+      RunSimulatedExec(fail_first ? FailPoint::kExecuteFail : FailPoint::kNone,
+                       tr, pool, opts, &owner_probes);
+    } catch (const std::exception &) {
+      first_threw = true;
+    }
+    TEST_CHECK(first_threw == fail_first);
+    // Simulate OpParamMaker.cpp:367 retrying the exact same pooled handler.
+    using RetryCb =
+        vllm_ascend::op_api_detail::ExecTaskCallback<int,
+                                                     std::function<int(int &)>>;
+    const int retry_rc = pool.slot_at(0).custom_handler();
+    TEST_CHECK(retry_rc == RetryCb::kMissingOwnerError);
+    TEST_CHECK(retry_rc != 0);
+    TEST_CHECK(tr.ws_alive_during_exec == 1);
+    tr.assert_clean(/*expected_ops=*/1, /*expected_consumed=*/1,
+                    /*expected_destroyed=*/0);
+    for (const auto &probe : owner_probes) {
+      TEST_CHECK(!probe());
+    }
+  }
+}
+
+// Worker cancels queued copy BEFORE caller reaches task_slot->commit().
+void TestCancelBeforeCommitRace() {
+  Tracker tr;
+  MockOpCommandPool pool;
+  std::vector<std::function<bool()>> owner_probes;
+  RunOptions opts{};
+  opts.async_mode = true;
+  opts.cancel_before_commit = true;
+  RunSimulatedExec(FailPoint::kNone, tr, pool, opts, &owner_probes);
+  TEST_CHECK(pool.queued_count() == 0);
+  TEST_CHECK(tr.ws_alive_during_exec == 0);
+  tr.assert_clean(/*expected_ops=*/1, /*expected_consumed=*/0,
+                  /*expected_destroyed=*/1);
   for (const auto &probe : owner_probes) {
     TEST_CHECK(!probe());
   }
@@ -556,28 +719,43 @@ int main() {
   // 5. Pre-enqueue throws at OpCommand::Name, SetCustomHandler, and Run
   ExpectSingleThrow(FailPoint::kOpCommandName, 4, 1, 0, 1);
   ExpectSingleThrow(FailPoint::kOpCommandSetHandler, 4, 1, 0, 1);
-  ExpectSingleThrow(FailPoint::kOpCommandRunPreEnqueue, 4, 1, 0, 1);
+  ExpectSingleThrow(FailPoint::kOpCommandRunPreEnqueue, 4, 1, 0, 1,
+                    /*temp_copy_inside_run=*/true);
   // 6. Execute API returns non-zero (executor consumed, destroyed == 0)
   ExpectSingleThrow(FailPoint::kExecuteFail, 4, 1, 1, 0);
 
-  // 7. 32-slot pool: pre-enqueue throws across all 32 pool slots
+  // 7. copycheck.cpp regression + duplicate/moved-from invoke non-zero check
+  TestCopyCheckAndDuplicateInvoke();
+
+  // 8. Sync retry / duplicate-invoke check (OpParamMaker.cpp:367 semantics)
+  TestSyncRetryAndDuplicateInvoke();
+
+  // 9. Cancel-before-commit race check
+  TestCancelBeforeCommitRace();
+
+  // 9. 32-slot pool: pre-enqueue throws across all 32 pool slots
   TestPreEnqueuePool32();
 
-  // 8. 32-slot pool: sync execution success & sync execution throw (0/32 retention)
+  // 10. 32-slot pool: sync execution success & throw (0/32 retention)
   TestSyncPool32(/*inject_exec_fail=*/false);
   TestSyncPool32(/*inject_exec_fail=*/true);
 
-  // 9. 32-slot pool: async queue success, error, cancellation (0/32 retention)
-  TestAsyncPool(32, AsyncOutcome::kSuccess);
-  TestAsyncPool(32, AsyncOutcome::kError);
-  TestAsyncPool(32, AsyncOutcome::kCancel);
+  // 11. 32-slot pool: async success/error/cancel with temp copies + pop-by-move
+  TestAsyncPool(32, AsyncOutcome::kSuccess, true, true, /*pop_by_copy=*/false);
+  TestAsyncPool(32, AsyncOutcome::kError, true, true, /*pop_by_copy=*/false);
+  TestAsyncPool(32, AsyncOutcome::kCancel, true, true, /*pop_by_copy=*/false);
 
-  // 10. 40 ops (> 32 slots) async wraparound verifying pool slot overwrite safety
-  TestAsyncPool(40, AsyncOutcome::kSuccess);
-  TestAsyncPool(40, AsyncOutcome::kError);
-  TestAsyncPool(40, AsyncOutcome::kCancel);
+  // 12. 32-slot pool: queue pop-by-copy (fn = q.front(); q.pop(); fn();)
+  TestAsyncPool(32, AsyncOutcome::kSuccess, true, true, /*pop_by_copy=*/true);
+  TestAsyncPool(32, AsyncOutcome::kError, true, true, /*pop_by_copy=*/true);
 
-  // 11. Candidate dlopen handle RAII: rejected candidates close, accepted stays resident
+  // 13. 40 ops (> 32 slots): 33rd+ ops overwrite source_slot[0..7] while ops
+  //     1..8 are still queued -> must NOT abort queued ops!
+  TestAsyncPool(40, AsyncOutcome::kSuccess, true, true, /*pop_by_copy=*/true);
+  TestAsyncPool(40, AsyncOutcome::kError, true, true, /*pop_by_copy=*/true);
+  TestAsyncPool(40, AsyncOutcome::kCancel, true, true, /*pop_by_copy=*/false);
+
+  // 14. Candidate dlopen handle RAII: rejected close, accepted stays resident
   {
     int closed = 0;
     auto close_handle = [&closed](void *h) noexcept {
@@ -613,6 +791,7 @@ int main() {
   }
 
   std::printf(
-      "test_op_api_raii: ALL FAILURE-INJECTION & 32-SLOT POOL TESTS PASSED\n");
+      "test_op_api_raii: ALL FAILURE-INJECTION, COPY-SAFETY & 32-SLOT POOL "
+      "TESTS PASSED\n");
   return 0;
 }

@@ -931,8 +931,8 @@ typedef void (*ReleaseHugeMem)(void *, bool);
         std::move(_task_owner));                                              \
     auto _pre_enqueue_abort_guard =                                           \
         vllm_ascend::op_api_detail::MakePreEnqueueAbortGuard(_task_slot);     \
-    auto acl_call = vllm_ascend::op_api_detail::MakeMoveOnCopyTask(           \
-        std::move(_task_slot),                                                \
+    auto acl_call = vllm_ascend::op_api_detail::MakeExecTaskCallback(         \
+        _task_slot,                                                           \
         [workspace_addr, workspace_size, acl_stream, _op_api_func,            \
          _api_name](auto &owner) -> int {                                     \
           owner.mark_executor_consumed();                                     \
@@ -951,7 +951,12 @@ typedef void (*ReleaseHugeMem)(void *, bool);
     at_npu::native::OpCommand cmd;                                            \
     cmd.Name(_api_name);                                                      \
     cmd.SetCustomHandler(std::move(acl_call));                                \
-    cmd.Run();                                                                \
+    {                                                                         \
+      auto _in_run_guard =                                                    \
+          vllm_ascend::op_api_detail::MakeScopedInRun(_task_slot);            \
+      cmd.Run();                                                              \
+    }                                                                         \
+    _task_slot->commit();                                                     \
     _pre_enqueue_abort_guard.dismiss();                                       \
   } while (false)
 
