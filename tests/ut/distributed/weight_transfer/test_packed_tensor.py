@@ -567,7 +567,8 @@ def test_packed_npu_ipc_consumer_overwrites_device_index():
     assert rebuilt_args[6] == 5
 
 
-def test_packed_npu_ipc_consumer_clones_slices():
+@pytest.mark.parametrize("stage_on_host", [False, True])
+def test_packed_npu_ipc_consumer_clones_slices(stage_on_host):
     """Consumer returns independent storage so producer reuse is safe."""
     packed = torch.zeros(8, dtype=torch.uint8)
     patcher = _install_fake_rebuild_npu_tensor(packed)
@@ -582,7 +583,10 @@ def test_packed_npu_ipc_consumer_clones_slices():
             dtype_names=["float32", "float32"],
             tensor_sizes=[4, 4],
             device_index=0,
+            stage_on_host=stage_on_host,
         )
+    packed.fill_(1)
+    assert all(tensor.count_nonzero().item() == 0 for _, tensor in weights)
     # Each returned tensor must have its own storage (not a view into ``packed``).
     assert weights[0][1].storage().data_ptr() != weights[1][1].storage().data_ptr()
 

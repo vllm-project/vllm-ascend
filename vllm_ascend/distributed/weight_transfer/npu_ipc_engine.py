@@ -9,6 +9,7 @@ from functools import lru_cache
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
+from vllm import envs
 from vllm.distributed.weight_transfer.base import (
     TrainerWeightTransferEngine,
 )
@@ -130,6 +131,9 @@ class NPUIPCWeightTransferEngine(IPCWeightTransferEngine):
     ) -> None:
         super().__init__(config, vllm_config, device, model)
         self._packed_importer = NPUPackedBufferImporter()
+        self._stage_on_host = (
+            getattr(model, "stage_packed_weights_on_host", False) is True and envs.VLLM_RELOAD_MODE == "layerwise"
+        )
 
     def start_weight_update(self) -> None:
         from vllm.model_executor.model_loader.reload import start_reload
@@ -189,6 +193,7 @@ class NPUIPCWeightTransferEngine(IPCWeightTransferEngine):
                 tensor_sizes=tensor_sizes,
                 device_index=device_index,
                 importer=self._packed_importer,
+                stage_on_host=self._stage_on_host,
             )
         else:
             # Lazy import: ``rebuild_npu_tensor`` lives in ``torch_npu`` and

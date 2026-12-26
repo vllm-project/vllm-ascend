@@ -3252,6 +3252,30 @@ class TestKVPPConfig(TestBase):
 
 
 class TestEngramSharedMemoryDefaults(TestBase):
+    def test_private_tables_for_qwen4_layerwise_reload(self):
+        qwen4 = "Qwen4MoeForConditionalGeneration"
+        for architecture, mode, rl, pcp, shared, expected in (
+            (qwen4, "layerwise", True, 1, False, False),
+            (qwen4, "layerwise", True, 1, True, True),
+            (qwen4, "layerwise", True, 1, None, True),
+            (qwen4, "direct", True, 1, False, True),
+            (qwen4, "auto", True, 1, False, True),
+            (qwen4, "layerwise", False, 1, False, True),
+            (qwen4, "layerwise", True, 2, False, True),
+            ("OtherModel", "layerwise", True, 1, False, True),
+        ):
+            with self.subTest(architecture=architecture, mode=mode, rl=rl, pcp=pcp, shared=shared):
+                config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+                config.model_config.architecture = architecture
+                config.parallel_config.data_parallel_size = 2
+                config.parallel_config.prefill_context_parallel_size = pcp
+                config.engram_config = SimpleNamespace(cpu_offload=True, dp_shared_memory=shared)
+                ascend_config = AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig())
+                ascend_config.rl_config.enabled = rl
+                with patch("vllm.envs.VLLM_RELOAD_MODE", mode):
+                    ascend_config.derive_and_validate(config)
+                self.assertIs(config.engram_config.dp_shared_memory, expected)
+
     def test_deepseek_cpu_tables_require_sharing_with_dp_or_pcp(self):
         from vllm.config import EngramConfig
 

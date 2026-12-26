@@ -217,7 +217,19 @@ def test_finish_weight_update():
     engine._packed_importer.close.assert_called_once_with()
 
 
-def test_receive_packed_weights_loads_model():
+@pytest.mark.parametrize(
+    "mode, opt_in, expected",
+    [("layerwise", True, True), ("layerwise", False, False), ("direct", True, False), ("auto", True, False)],
+)
+def test_packed_host_staging_requires_model_opt_in_and_layerwise(mode, opt_in, expected):
+    model = types.SimpleNamespace(stage_packed_weights_on_host=opt_in)
+    with patch.object(WeightTransferEngine, "__init__", return_value=None), patch("vllm.envs.VLLM_RELOAD_MODE", mode):
+        engine = NPUIPCWeightTransferEngine("config", "vllm_config", torch.device("cpu"), model)
+    assert engine._stage_on_host is expected
+
+
+@pytest.mark.parametrize("stage_on_host", [False, True])
+def test_receive_packed_weights_loads_model(stage_on_host):
     packed_weights = [("model.weight", torch.tensor([1.0, 2.0, 3.0]))]
     update_info = MagicMock(
         tensor_sizes=[12],
@@ -231,6 +243,7 @@ def test_receive_packed_weights_loads_model():
     engine.model = MagicMock()
     engine.device = MagicMock(index=0)
     engine.packed = True
+    engine._stage_on_host = stage_on_host
     engine._packed_importer = MagicMock()
 
     with (
@@ -251,6 +264,7 @@ def test_receive_packed_weights_loads_model():
         tensor_sizes=update_info.tensor_sizes,
         device_index=0,
         importer=engine._packed_importer,
+        stage_on_host=stage_on_host,
     )
     engine.model.load_weights.assert_called_once_with(packed_weights)
 

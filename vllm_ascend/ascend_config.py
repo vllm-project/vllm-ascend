@@ -672,6 +672,20 @@ class SharedEngramConfig:
         return self
 
 
+def uses_private_qwen4_tables(vllm_config: VllmConfig) -> bool:
+    """Identify private offloaded tables for Qwen4 data-parallel replicas."""
+    engram = getattr(vllm_config, "engram_config", None)
+    parallel = vllm_config.parallel_config
+    return (
+        getattr(vllm_config.model_config, "architecture", None) == "Qwen4MoeForConditionalGeneration"
+        and engram is not None
+        and engram.cpu_offload
+        and engram.dp_shared_memory is False
+        and parallel.data_parallel_size > 1
+        and parallel.prefill_context_parallel_size == 1
+    )
+
+
 def has_deepseek_v41_engram(vllm_config: VllmConfig) -> bool:
     model = vllm_config.model_config
     spec = vllm_config.speculative_config
@@ -1101,7 +1115,16 @@ class AscendConfig:
                 )
                 logger.error(message)
                 raise ValueError(message)
-            engram_config.dp_shared_memory = True
+            from vllm import envs
+
+            # Layerwise reload counts copies per replica and needs a writer for each table.
+            if not (
+                self.rl_config.enabled
+                and envs.VLLM_RELOAD_MODE == "layerwise"
+                and self.shared_engram is None
+                and uses_private_qwen4_tables(vc)
+            ):
+                engram_config.dp_shared_memory = True
         if self.force_eplb_peak_to_mean > 1.0:
             parallel_config = vc.parallel_config
             if not parallel_config.enable_expert_parallel or not (vc.model_config and vc.model_config.is_moe):

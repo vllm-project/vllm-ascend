@@ -479,8 +479,11 @@ class AscendQwen4ExpForConditionalGeneration(
     pp_intermediate_tensors_are_full_tokens = True
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "model") -> None:
+        from vllm_ascend.ascend_config import uses_private_qwen4_tables
+
         shared_ple_config(vllm_config)
         super().__init__(vllm_config=vllm_config, prefix=prefix)
+        self.stage_packed_weights_on_host = uses_private_qwen4_tables(vllm_config)
 
     def set_embedding_num_tokens_padded(self, num_tokens_padded: int) -> None:
         embed_tokens = self.language_model.model.embed_tokens
