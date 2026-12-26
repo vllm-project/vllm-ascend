@@ -985,6 +985,21 @@ class AscendModelSlimConfig(QuantizationConfig):
             return AscendLinearMethod(scheme)
 
         elif isinstance(layer, AttentionLayerBase):
+            if getattr(
+                getattr(vllm_config, "cache_config", None), "cache_dtype", None
+            ) == "mxfp4" and self._is_full_attention_layer(layer):
+                from vllm_ascend.ascend_config import get_ascend_config
+
+                from ..methods.kv_cache.mxfp_c4 import AscendC4Method
+
+                mode = get_ascend_config().mxfp4_gqa
+                if mode != "disabled":
+                    recipes = {v for k, v in self.quant_description.items() if k.endswith(".self_attn.quant_type")}
+                    if recipes not in ({"MXFP4_DYNAMIC"}, {_MXFP_C4_LAYER_QUANT_TYPE}):
+                        raise ValueError("C4 GQA requires one consistent static or dynamic V recipe")
+                    return AscendKVCacheMethod(
+                        AscendC4Method(self.quant_description, prefix, mode, _MXFP_C4_LAYER_QUANT_TYPE in recipes)
+                    )
             if self.is_fa_quant_layer(prefix):
                 fa_quant_type = self.quant_description["fa_quant_type"]
                 scheme = create_scheme_for_layer(fa_quant_type, prefix, "attention")
