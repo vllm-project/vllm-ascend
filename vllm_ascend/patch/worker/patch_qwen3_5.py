@@ -47,6 +47,7 @@ from vllm_ascend.models.qwen_gdn_recoverssm import (
     gdn_mamba_state_shape_from_config,
 )
 from vllm_ascend.ops.gdn_checkpoint import initialize_gdn_checkpoints
+from vllm_ascend.ops.qwen_pp_mmrs import install_pp_mmrs
 
 _GDN_PATCH_TARGET = _GDNBaseCls
 _GDN_ORIGINAL_INIT = _GDN_PATCH_TARGET.__init__
@@ -268,7 +269,9 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
                 hidden_states = hidden_states * (self.attn_layer_scale.to(hidden_states.dtype) + 1)
 
         if use_sp:
-            hidden_states = sp_reduce_scatter(hidden_states)
+            # The projection also returns a shard on its unfused MM + RS path.
+            if not getattr(self, "_pp_mmrs", False) or full_num_tokens < 2:
+                hidden_states = sp_reduce_scatter(hidden_states)
 
         # Fully Connected
         if use_sp or isinstance(self.mlp, Qwen3NextSparseMoeBlock):
@@ -314,6 +317,9 @@ def _qwen3_5_decoder_layer_init_with_dense_sp(
     prefix: str = "",
 ) -> None:
     _QWEN3_5_LAYER_ORIGINAL_INIT(self, vllm_config, layer_type, prefix=prefix)
+    if self.use_attn_reduce_scatter_for_moe and not getattr(self, "layer_scale", False):
+        projection = self.linear_attn.out_proj if layer_type == "linear_attention" else self.self_attn.o_proj
+        self._pp_mmrs = install_pp_mmrs(projection, vllm_config)
     if not enable_dense_sp(vllm_config) or self.use_attn_reduce_scatter_for_moe:
         return
     # Dense FlashComm SP reuses the upstream SP-MoE layer contract: the flag

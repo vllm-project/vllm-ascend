@@ -1,0 +1,8 @@
+pr: 28627
+entries:
+  - category: performance
+    text: >-
+      On Ascend 950, eligible Qwen3.5 MoE prefills with PP4/TP2 and eager sequence
+      parallelism can reduce and scatter attention outputs during the BF16
+      projection. This avoids a separate collective and may change greedy token
+      choices.
