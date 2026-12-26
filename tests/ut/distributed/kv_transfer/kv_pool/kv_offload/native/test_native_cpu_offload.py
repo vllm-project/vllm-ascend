@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm.config.kv_transfer import KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
@@ -379,3 +380,27 @@ def test_ascend_offloading_connector_layout_requirement() -> None:
     hisparse_cfg = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config=object()))
     assert AscendOffloadingConnector.get_required_kvcache_layout(standard_cfg) is None  # type: ignore[arg-type]
     assert AscendOffloadingConnector.get_required_kvcache_layout(hisparse_cfg) == "BLHNC"  # type: ignore[arg-type]
+
+
+def test_nds_rejects_sleep_without_changing_other_backends(monkeypatch) -> None:
+    factory = pytest.importorskip("vllm.v1.kv_offload.fs.factory").FSWorkerFactory
+    from vllm_ascend.distributed.kv_transfer import register_nds_backend
+    from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native import nds_worker
+
+    monkeypatch.setattr(factory, "_registry", factory._registry.copy())
+    register_nds_backend()
+    for extra, expected in (
+        ({"spec_name": "FSOffloadingSpec", "fs_backend": "nds"}, False),
+        (
+            {
+                "spec_name": "FSOffloadingSpec",
+                "fs_backend": "NDSOffloadingWorker",
+                "fs_backend_module_path": nds_worker.__name__,
+            },
+            False,
+        ),
+        ({"spec_name": "FSOffloadingSpec", "fs_backend": "gds"}, True),
+        ({"spec_name": "CPUOffloadingSpec"}, True),
+    ):
+        config = KVTransferConfig(kv_connector_extra_config=extra)
+        assert AscendOffloadingConnector.supports_sleep_mode(config) is expected
