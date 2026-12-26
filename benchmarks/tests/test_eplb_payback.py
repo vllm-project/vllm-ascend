@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 
 import pytest
 
+import benchmarks.benchmark_eplb_payback as benchmark
 from benchmarks.benchmark_eplb_payback import compare, cycle_deltas
 
 START = datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp()
@@ -70,6 +71,19 @@ def test_commit_at_last_token_stays_within_the_measured_wave(tmp_path):
     result = compare(measured, measured, log)
     assert result["first_positive_commit_by_token"] == 4
     assert result["cycles"] == [{"elapsed_s": 0.2, "rank_transfers": 1}]
+
+
+def test_commit_without_matching_frontier_token_uses_horizon(monkeypatch, tmp_path):
+    log = tmp_path / "server.log"
+    log.write_text("")
+    monkeypatch.setattr(
+        benchmark,
+        "migrations",
+        lambda path, start, duration: ([{"elapsed_s": 5.0, "rank_transfers": 1}], []),
+    )
+    measured = trace([1.0, 2.0, 3.0, 4.0])
+    result = compare(measured, measured, log)
+    assert result["first_positive_commit_by_token"] == len(measured["arrivals_s"][0])
 
 
 def test_cycle_excludes_existing_deficit_and_next_planning_window():

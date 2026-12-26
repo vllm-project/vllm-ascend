@@ -164,7 +164,8 @@ def compare(fixed, dynamic, log):
     first_commit_token = None
     if moved:
         first_commit_token = next(
-            k for k, elapsed in enumerate(dynamic_frontier, start=1) if elapsed >= moved[0]["elapsed_s"]
+            (k for k, elapsed in enumerate(dynamic_frontier, start=1) if elapsed >= moved[0]["elapsed_s"]),
+            len(dynamic_frontier),
         )
     if not same_tokens:
         outcome = "different_token_paths"
