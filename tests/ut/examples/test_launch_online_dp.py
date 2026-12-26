@@ -100,7 +100,21 @@ class LauncherTests(unittest.TestCase):
                 self.assertEqual(command[10:], tail)
                 self.assertEqual(command[4], devices)
 
-    def test_invalid_topology_and_missing_template(self):
+    def test_port_boundaries_use_local_rank_count(self):
+        for rpc, start in [("1", "65534"), ("65535", "1")]:
+            with self.subTest(rpc=rpc, start=start):
+                _, calls, _ = self.capture("--dp-rpc-port", rpc, "--vllm-start-port", start)
+                self.assertEqual([call.args[0][5] for call in calls], [start, str(int(start) + 1)])
+                self.assertEqual([call.args[0][9] for call in calls], [rpc, rpc])
+
+    def test_rpc_port_outside_master_api_range(self):
+        for rank_start, rpc in [("0", "8999"), ("0", "9002"), ("2", "9001")]:
+            with self.subTest(rank_start=rank_start, rpc=rpc):
+                _, calls, _ = self.capture("--dp-rank-start", rank_start, "--dp-rpc-port", rpc)
+                self.assertEqual([call.args[0][5] for call in calls], ["9000", "9001"])
+                self.assertEqual([call.args[0][9] for call in calls], [rpc, rpc])
+
+    def test_invalid_launcher_arguments(self):
         for extra in [
             ["--dp-size", "0"],
             ["--tp-size", "0"],
@@ -109,15 +123,27 @@ class LauncherTests(unittest.TestCase):
             ["--pp-size", "0"],
             ["--dp-rank-start", "-1"],
             ["--dp-rank-start", "3"],
+            ["--dp-rpc-port", "0"],
+            ["--dp-rpc-port", "65536"],
+            ["--vllm-start-port", "0"],
+            ["--vllm-start-port", "65536"],
+            ["--vllm-start-port", "65535"],
+            ["--dp-rank-start", "0", "--dp-size-local", "-1", "--vllm-start-port", "65533"],
+            ["--dp-rank-start", "0", "--dp-rpc-port", "9000"],
+            ["--dp-rank-start", "0", "--dp-rpc-port", "9001"],
+            ["--dp-rank-start", "0", "--dp-size-local", "-1", "--vllm-start-port", "12343"],
+            ["--dp-rank-start", "0", "--dp-size-local", "1", "--vllm-start-port", "12345"],
             ["--template", str(self.template.parent / "missing.sh")],
         ]:
             with (
                 self.subTest(extra=extra),
                 mock.patch.object(launcher.sys, "argv", ["launch_online_dp.py", *self.base, *extra]),
+                mock.patch.object(launcher.subprocess, "Popen", side_effect=AssertionError("worker started")),
+                contextlib.redirect_stdout(io.StringIO()),
                 contextlib.redirect_stderr(io.StringIO()),
             ):
                 with self.assertRaises(SystemExit) as caught:
-                    launcher.parse_args()
+                    launcher.main()
                 self.assertEqual(caught.exception.code, 2)
 
     def test_script_alias_and_dp1_default(self):
@@ -135,6 +161,8 @@ class LauncherTests(unittest.TestCase):
                 "-1",
                 "--dp-rank-start",
                 "0",
+                "--dp-rpc-port",
+                "9000",
             ],
         ):
             args = launcher.parse_args()

@@ -541,17 +541,22 @@ Modify `run_dp_template.sh` on each node.
 | Launcher option | Template value | Meaning | Example value | Constraints |
 | --- | --- | --- | --- | --- |
 | `--dp-size` | `$3` / `--data-parallel-size` | Total DP ranks in the group. | P: `2`; D: `32` | Positive integer; identical within the same group. Total ranks must cover `[0, dp-size)` without overlap. |
-| `--tp-size` | `$7` / `--tensor-parallel-size` | NPUs used by each instance. | P: `8`; D: `1` | Positive integer; `dp-size-local * tp-size` must not exceed available NPUs on the node.|
+| `--tp-size` | `$7` / `--tensor-parallel-size` | Tensor parallel size per instance. | P: `8`, D: `1` | Positive integer. |
+| `--pcp-size` | `$8` / `--prefill-context-parallel-size` | Prefill context parallel size per instance. | `1` (default) | Positive integer. |
+| `--pp-size` | `$9` / `--pipeline-parallel-size` | Pipeline parallel size per instance. | `1` (default) | Positive integer. |
 | `--dp-size-local` | Number of template invocations | DP instances on this node. | P: `2`; D: `16` | If set to `-1`, it defaults to `dp-size`. Otherwise, `1 <= dp-size-local <= dp-size`.|
 | `--dp-rank-start` | `$4` / `--data-parallel-rank` = `dp-rank-start + i` | First DP rank on this node. | P: `0`; D: `0` or `16` | Non-negative integer; the assigned rank range must be within `dp-size` and not overlap. |
 | `--dp-address` | `$5` / `--data-parallel-address` | DP master address. | P: `192.0.0.1` or `192.0.0.2`; D: `192.0.0.3` | The IP address must be reachable and identical within the same DP group. |
-| `--dp-rpc-port` | `$6` / `--data-parallel-rpc-port` | DP master RPC port. | `12321` | Free, reachable port; identical within a DP group. |
-| `--vllm-start-port` | `$2` / `--port` = `vllm-start-port + i` | First local API port. | `7100`, then `7101`, ... | Consecutive free ports; must match the proxy configuration. |
-| Computed by the launcher | `$1` / `ASCEND_RT_VISIBLE_DEVICES` | NPU IDs assigned to each instance. | P: `0,...,7`, `8,...,15`; D: `0` through `15` | IDs must exist and not overlap; non-contiguous IDs require adapting the launcher. |
+| `--dp-rpc-port` | `$6` / `--data-parallel-rpc-port` | DP master RPC port. | `12321` | Use the same free, reachable port from 1 through 65535 across the DP group. |
+| `--vllm-start-port` | `$2` / `--port` = `vllm-start-port + i` | First local API port. | `7100`, then `7101`, ... | Reserve consecutive ports from 1 through 65535 that match the proxy configuration. The last port is `vllm-start-port + dp-size-local - 1`. |
+| `--device-ids` | `$1` / `ASCEND_RT_VISIBLE_DEVICES` | Local NPU IDs in allocation order. | `6,7,2,4` for two TP2 instances | Supply distinct, non-negative IDs separated by commas. By default, each node assigns consecutive IDs from 0. |
 
 !!! note
 
-    - The launcher validates only argument types and required options. Check the remaining constraints before deployment.
+    - The launcher checks parallel sizes, the local DP rank range, device IDs, port ranges and the template path before starting any instance.
+    - For `--dp-size` greater than 1, choose a `--dp-rpc-port` outside the API port range on the node running rank 0 (`--dp-rank-start 0`). Only that node listens on the RPC port. Other nodes can reuse the same port number for their APIs.
+    - Check that each node has at least `dp-size-local * tp-size * pcp-size * pp-size` available NPUs. The template sets `ASCEND_RT_VISIBLE_DEVICES` to each rank's assigned IDs, overriding any inherited value. The launcher does not check device availability, port availability or overlap between nodes.
+    - The inline templates in section 6 use the default PCP and PP sizes of 1. For other sizes, pass `--prefill-context-parallel-size "$8"` and `--pipeline-parallel-size "$9"` to `vllm serve` as in the linked template.
     - If speculative decoding is enabled, `num_speculative_tokens` should be subject to one of the following conditions:
         1. Hybrid Mamba models (e.g., Qwen-Next and Qwen3.5 series): `num_speculative_tokens` should be equal on P nodes and D nodes.
         2. Other models: `num_speculative_tokens` on P nodes should be 1, and `num_speculative_tokens` on D nodes should be greater or equal to 1.
