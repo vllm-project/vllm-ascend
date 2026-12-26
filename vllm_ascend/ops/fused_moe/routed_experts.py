@@ -45,7 +45,7 @@ from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.dataclass.shared_experts import RoutedMoEMilestones
 from vllm_ascend.ops.fused_moe.eplb import use_allgather_eplb
-from vllm_ascend.ops.fused_moe.force_eplb import get_force_eplb_topk
+from vllm_ascend.ops.fused_moe.force_eplb import get_force_eplb_topk, redistribute_padding_topk
 from vllm_ascend.ops.fused_moe.moe_comm_method import (
     AllGatherCommImpl,
     DeepGemmFusedMC2CommImpl,
@@ -621,6 +621,47 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             and backend.supports_mega_gate(self, gate, hidden_states, image_token_mask)
         )
 
+    def _redistribute_megamoe_padding(
+        self,
+        topk_ids: torch.Tensor,
+        num_source_tokens: int,
+        enable_force_load_balance: bool,
+    ) -> torch.Tensor:
+        # Sequence-parallel prepare pads the local shard's tail for DP
+        # alignment. Ascend 950 (A5) MegaMoE takes x_active_mask=None, so
+        # those zero-logit padding rows would otherwise concentrate on the
+        # same few experts even though finalize discards their outputs.
+        # Spread only the padding rows; source routes and weights are
+        # untouched. Force-EPLB and profile runs already replace every
+        # route with synthetic balanced IDs, so they need no redistribution.
+        if (
+            enable_force_load_balance
+            or not self.moe_config.is_sequence_parallel
+            or topk_ids.shape[0] <= num_source_tokens
+        ):
+            return topk_ids
+        if not (
+            _EXTRA_CTX.moe_comm_type is MoECommType.FUSED_MC2
+            and _EXTRA_CTX.use_mega_moe
+            and get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP)
+        ):
+            return topk_ids
+        if get_ascend_config().enable_force_eplb:
+            return topk_ids
+        num_shared_experts = (self.n_shared_experts or 0) if getattr(self, "mix_placement", False) else 0
+        num_logical_experts = get_moe_num_logical_experts(
+            self,
+            self.moe_config.num_experts,
+            global_redundant_expert_num=self.global_redundant_expert_num,
+            num_shared_experts=self.n_shared_experts or 0,
+        )
+        return redistribute_padding_topk(
+            topk_ids,
+            num_source_tokens,
+            num_logical_experts,
+            num_shared_experts=num_shared_experts,
+        )
+
     def forward_impl(
         self,
         *,
@@ -755,6 +796,12 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
                 assert input_ids is None
                 topk_weights, topk_ids, topk_done = self._select_experts_with_overlap(
                     hidden_states, router_logits, enable_force_load_balance, topk_after
+                )
+            if topk_ids is not None:
+                topk_ids = self._redistribute_megamoe_padding(
+                    topk_ids,
+                    num_source_tokens,
+                    enable_force_load_balance,
                 )
         self.ascend_pertoken_scale = pertoken_scale
         self.ascend_mc2_mask = mc2_mask
