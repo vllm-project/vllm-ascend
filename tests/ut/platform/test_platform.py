@@ -2,6 +2,7 @@ import argparse
 import importlib
 import logging
 import os
+from contextlib import nullcontext
 from copy import deepcopy
 from functools import cache, partial
 from types import SimpleNamespace
@@ -21,7 +22,7 @@ from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
 from tests.ut.base import TestBase
 from tests.ut.graph_dispatch_fixture import CudagraphDispatcher
 from vllm_ascend import platform
-from vllm_ascend.ascend_config import EplbConfig
+from vllm_ascend.ascend_config import EplbConfig, KVPPConfig
 from vllm_ascend.ascend_forward_context import MoECommType, mrv2_draft_routing_context, override_mrv2_in_profile_run
 from vllm_ascend.attention.context_parallel.generic_dcp import (
     _validate_initial_dcp_kv_interleave,
@@ -45,6 +46,7 @@ from vllm_ascend.models.config import (
     _normalize_mistral_large4_kv_cache_dtype,
     _validate_deepseek_v4_tp_config,
     _validate_indexer_pp_config,
+    _validate_model_config,
     validate_model_config,
 )
 from vllm_ascend.patch.platform.patch_kimi_k31_config import KimiK31Config
@@ -135,13 +137,10 @@ def test_dcp_kv_transfer_resolves_default_interleave_before_cache_initialization
     ]
     groups = layouts
     local_groups = [groups[1]]
-    with (
-        patch.object(DefaultKVCacheConfigBuilder, "get_kv_cache_groups", side_effect=[groups, local_groups]),
-        patch.object(worker_module, "get_kv_cache_config_builder", return_value=builder),
-    ):
+    with patch.object(DefaultKVCacheConfigBuilder, "get_kv_cache_groups", side_effect=[groups, local_groups]):
         assert builder.get_kv_cache_groups(config, {}) is groups
         # A single rank can see a different block size from EngineCore.
-        assert worker_module.get_kv_cache_groups(worker.vllm_config, {}) is local_groups
+        assert builder.get_kv_cache_groups(worker.vllm_config, {}, resolve_dcp_interleave=False) is local_groups
         assert worker.vllm_config.parallel_config.cp_kv_cache_interleave_size == 1
 
     VllmConfig.adjust_dcp_kv_cache_interleave_size(config, groups)
@@ -159,8 +158,19 @@ def test_dcp_kv_transfer_resolves_default_interleave_before_cache_initialization
 
     worker.model_runner.initialize_kv_cache.side_effect = check_interleave_at_cache_initialization
     worker.cache_config = config.cache_config
-    cache_config = SimpleNamespace(needs_kv_cache_zeroing=False, hash_block_size=384, cache_hit_alignment_tokens=384)
-    with patch.object(worker_module, "ensure_kv_transfer_initialized"):
+    worker._kvpp_cache_allocation_plan = None
+    worker.cache_config.enable_extensible_kv_cache = False
+    cache_config = SimpleNamespace(
+        num_blocks=8,
+        kv_cache_layout=None,
+        needs_kv_cache_zeroing=False,
+        hash_block_size=384,
+        cache_hit_alignment_tokens=384,
+    )
+    with (
+        patch("vllm.v1.worker.gpu_worker.ensure_kv_transfer_initialized"),
+        patch("vllm.v1.worker.gpu_worker.has_kv_transfer_group", return_value=False),
+    ):
         worker.initialize_from_config(cache_config)
     worker.model_runner.initialize_kv_cache.assert_called_once()
 
@@ -434,6 +444,26 @@ def test_platform_rejects_unsupported_diffusion_gemma_config(pcp_size, lmhead_tp
         NPUPlatform.check_and_update_config(config)
 
 
+@pytest.fixture
+def nano_model_config():
+    return SimpleNamespace(architecture="Mistral5ForCausalLM", hf_text_config=SimpleNamespace(model_type="mistral5"))
+
+
+@pytest.mark.parametrize(
+    ("device_type", "max_model_len", "nano_topk", "expected"),
+    [
+        (AscendDeviceType.A5, 2049, 2048, nullcontext()),
+        (AscendDeviceType.A3, 2048, 2048, nullcontext()),
+        (AscendDeviceType.A3, 2049, 2048, pytest.raises(ValueError, match="only on Ascend 950")),
+        (AscendDeviceType.A5, 2049, None, pytest.raises(ValueError, match="requires nano_topk")),
+    ],
+)
+def test_validate_model_config_nano_sparse_hardware(nano_model_config, device_type, max_model_len, nano_topk, expected):
+    nano_model_config.max_model_len, nano_model_config.hf_text_config.nano_topk = max_model_len, nano_topk
+    with patch("vllm_ascend.device.device_config.get_ascend_device_type", return_value=device_type), expected:
+        _validate_model_config(nano_model_config)
+
+
 def test_validate_model_config_accepts_supported_diffusion_gemma():
     from transformers import DiffusionGemmaConfig
 
@@ -702,6 +732,7 @@ def test_v41_producer_dcp_pool_identity_survives_worker_load(monkeypatch, dspark
     from transformers import PretrainedConfig
     from vllm.config import ModelConfig, SpeculativeConfig
     from vllm.config.utils import hash_config
+    from vllm.v1.kv_cache_interface import KVCacheConfig
 
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import (
         layerwise_cp_layout_digest,
@@ -736,15 +767,16 @@ def test_v41_producer_dcp_pool_identity_survives_worker_load(monkeypatch, dspark
     # Quantization is auto-detected after DCP validation.
     model.quantization = "ascend"
     identity = hash_config(model)
-    scheduler_digest = layerwise_cp_layout_digest(config, None, [256])
+    kv_cache = KVCacheConfig(num_blocks=1, kv_cache_tensors=[], kv_cache_groups=[])
+    scheduler_digest = layerwise_cp_layout_digest(config, kv_cache, [256])
     if dspark:
         other = deepcopy(config)
         other.speculative_config.draft_model_config.hf_text_config.n_routed_experts = 128
         cache_config.prepare_pool_model_identity(other)
-        assert layerwise_cp_layout_digest(other, None, [256]) != scheduler_digest
+        assert layerwise_cp_layout_digest(other, kv_cache, [256]) != scheduler_digest
 
     cache_config.prepare_pool_model_identity(config)
-    assert layerwise_cp_layout_digest(config, None, [256]) == scheduler_digest
+    assert layerwise_cp_layout_digest(config, kv_cache, [256]) == scheduler_digest
 
     worker = ForkingPickler.loads(ForkingPickler.dumps(config))
     worker.model_config.hf_config.worker_metadata = True
@@ -754,9 +786,9 @@ def test_v41_producer_dcp_pool_identity_survives_worker_load(monkeypatch, dspark
         normalize_deepseek_v41_config(draft.hf_text_config)
         assert hash_config(worker.speculative_config) != hash_config(config.speculative_config)
     cache_config.prepare_pool_model_identity(worker)
-    assert layerwise_cp_layout_digest(worker, None, [256]) == scheduler_digest
+    assert layerwise_cp_layout_digest(worker, kv_cache, [256]) == scheduler_digest
     worker.model_config.code_revision = "another-revision"
-    assert layerwise_cp_layout_digest(worker, None, [256]) != scheduler_digest
+    assert layerwise_cp_layout_digest(worker, kv_cache, [256]) != scheduler_digest
 
 
 def test_v41_producer_dcp_requires_packed_cache(monkeypatch):
@@ -983,33 +1015,41 @@ def test_parallel_config_rejects_unsupported_dcp_groups(pcp_size, dcp_size, erro
         )
 
 
-@pytest.mark.parametrize("model_role", ["target", "draft", "alias", "non_speculative"])
-def test_sfa_dcp_validation_only_bypasses_separate_draft(model_role):
-    target = object()
-    draft = target if model_role == "alias" else object()
+@pytest.mark.parametrize(
+    "model_role,pcp_size,dcp_size,valid",
+    [
+        ("target", 1, 2, False),
+        ("non_speculative", 1, 2, False),
+        ("alias", 1, 2, False),
+        ("draft", 1, 2, True),
+        ("target", 1, 4, True),
+        ("target", 2, 2, True),
+        ("target", 2, 8, True),
+    ],
+)
+def test_sfa_dcp_group_validation(model_role, pcp_size, dcp_size, valid):
+    from vllm.config.parallel import ParallelConfig
+
+    target = SimpleNamespace(hf_text_config=SimpleNamespace(index_topk=2048))
+    draft = target if model_role == "alias" else deepcopy(target)
     spec = (
         None
         if model_role == "non_speculative"
         else SimpleNamespace(target_model_config=target, draft_model_config=draft)
     )
     config = SimpleNamespace(
-        parallel_config=SimpleNamespace(
-            prefill_context_parallel_size=1, tensor_parallel_size=4, decode_context_parallel_size=2
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=4, prefill_context_parallel_size=pcp_size, decode_context_parallel_size=dcp_size
         ),
         model_config=draft if model_role == "draft" else target,
         speculative_config=spec,
+        additional_config={},
     )
-    with (
-        patch("vllm_ascend.feature_validation.KVPPConfig.from_vllm_config", return_value=SimpleNamespace(size=1)),
-        patch("vllm_ascend.feature_validation.enable_sfa_dcp", return_value=True) as enable_sfa,
-    ):
-        if model_role == "draft":
-            _validate_parallel_config(config)
-            enable_sfa.assert_not_called()
-        else:
-            with pytest.raises(AssertionError, match="DCP for SFA"):
-                _validate_parallel_config(config)
-            enable_sfa.assert_called_once_with(config)
+    if valid:
+        _validate_parallel_config(config, KVPPConfig())
+    else:
+        with pytest.raises(AssertionError, match="DCP for SFA"):
+            _validate_parallel_config(config, KVPPConfig())
 
 
 @pytest.mark.parametrize("device_type", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
@@ -1025,11 +1065,10 @@ def test_sfa_dcp_c8_hardware_validation(device_type, enable_sfa_c8):
         },
     )
     with (
-        patch("vllm_ascend.feature_validation.KVPPConfig.from_vllm_config", return_value=SimpleNamespace(size=1)),
         patch("vllm_ascend.feature_validation.enable_sfa_dcp", return_value=True),
         patch("vllm_ascend.platform.get_current_hardware_profile", return_value=get_hardware_profile(device_type)),
     ):
-        _validate_parallel_config(config)
+        _validate_parallel_config(config, KVPPConfig())
 
 
 @pytest.mark.parametrize(
@@ -1248,6 +1287,7 @@ class TestNPUPlatform(TestBase):
     @staticmethod
     def mock_vllm_ascend_config():
         mock_ascend_config = MagicMock()
+        mock_ascend_config.kvpp_config = KVPPConfig()
         mock_ascend_config.xlite_graph_config.enabled = False
         mock_ascend_config.xlite_graph_config.full_mode = False
         mock_ascend_config.ascend_compilation_config.enable_npugraph_ex = False
@@ -2954,7 +2994,7 @@ class TestNPUPlatform(TestBase):
         vllm_config = TestNPUPlatform.mock_vllm_config()
         vllm_config.parallel_config.prefill_context_parallel_size = 2
 
-        _validate_parallel_config(vllm_config)
+        _validate_parallel_config(vllm_config, KVPPConfig())
 
         # Exercise Pydantic construction, not just the patched Python method.
         from vllm.config.parallel import ParallelConfig
@@ -2990,14 +3030,14 @@ class TestNPUPlatform(TestBase):
         vllm_config.parallel_config.data_parallel_size = 2
         vllm_config.parallel_config.prefill_context_parallel_size = 1
 
-        _validate_parallel_config(vllm_config)
+        _validate_parallel_config(vllm_config, KVPPConfig())
 
     def test_validate_parallel_config_accepts_neither(self):
         vllm_config = TestNPUPlatform.mock_vllm_config()
         vllm_config.parallel_config.data_parallel_size = 1
         vllm_config.parallel_config.prefill_context_parallel_size = 1
 
-        _validate_parallel_config(vllm_config)
+        _validate_parallel_config(vllm_config, KVPPConfig())
 
     def test_validate_deepseek_v4_tp_config_limits_are_hardware_independent(self):
         cases = (

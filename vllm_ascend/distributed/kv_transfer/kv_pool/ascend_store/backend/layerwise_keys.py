@@ -3,6 +3,8 @@
 
 """Layout identity and wire keys shared by layerwise writers and lookups."""
 
+from __future__ import annotations
+
 import hashlib
 import json
 from collections.abc import Callable
@@ -12,20 +14,20 @@ from typing import Any
 
 from vllm.config.utils import hash_config
 from vllm.distributed.utils import get_pp_indices
-from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 
 from vllm_ascend.core.kv_cache_compat import get_dcp_pool_storage_formats
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import infer_group_block_sizes
 
 
-def layerwise_cp_layout_digest(vllm_config: Any, kv_cache_config: Any, block_sizes: list[int]) -> str:
+def layerwise_cp_layout_digest(vllm_config: Any, kv_cache_config: KVCacheConfig, block_sizes: list[int]) -> str:
     """Fingerprint the layout shared by the scheduler and every projected PP stage."""
     parallel = vllm_config.parallel_config
     model = vllm_config.model_config
     cache = copy(vllm_config.cache_config)
     # Core can rewrite CacheConfig.block_size after workers are spawned.
     # Use the resolved group specs, never worker-local layer membership.
-    cache.block_size = min(infer_group_block_sizes(cache.block_size, getattr(kv_cache_config, "kv_cache_groups", None)))
+    cache.block_size = min(infer_group_block_sizes(cache.block_size, kv_cache_config.kv_cache_groups))
     # A projected PP group may have no local state layers. Use only the
     # global layout to preserve existing single-span keys on every stage.
     # Without a unique global span, the ordered block_sizes identify spans.

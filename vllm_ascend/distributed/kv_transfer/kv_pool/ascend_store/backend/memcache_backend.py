@@ -10,6 +10,7 @@ import regex as re
 import torch
 from vllm.config import ParallelConfig
 from vllm.logger import logger
+from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
     QOS_DEFAULT,
@@ -44,7 +45,7 @@ _ZERO_SIZE = re.compile(r"(?:0+(?:\.0*)?|\.0+)\s*(?:b|[kmgt]b?)?", re.IGNORECASE
 _PCP_DCP_KEY_NAMESPACE = "memcache-cp-v2"
 
 
-def _cp_layout_namespace(vllm_config: Any, kv_cache_config: Any, block_sizes: list[int]) -> str:
+def _cp_layout_namespace(vllm_config: Any, kv_cache_config: KVCacheConfig, block_sizes: list[int]) -> str:
     digest = layerwise_cp_layout_digest(vllm_config, kv_cache_config, block_sizes)
     return f"{_PCP_DCP_KEY_NAMESPACE}:{digest}"
 
@@ -70,6 +71,20 @@ def read_memcache_local_settings(*keys: str, reject_duplicates: bool = True) -> 
             if not reject_duplicates and len(settings) == len(keys):
                 break
     return settings
+
+
+def memcache_meta_prefetch_configured() -> bool:
+    if not (path := os.getenv("MMC_META_CONFIG_PATH")):
+        return False
+    try:
+        with open(path, encoding="utf-8") as config:
+            for line in config:
+                key, _, value = line.partition("=")
+                if key.strip() == "ock.mmc.storage.prefetch.enabled":
+                    return value.split("#", 1)[0].strip().lower() == "true"
+    except OSError:
+        return False
+    return False
 
 
 def validate_standalone_memcache_worker_config() -> None:
@@ -303,13 +318,14 @@ def _call_with_session_placement(session_ids: list[str], func: Callable[..., Any
 
 class MemcacheBackend(Backend):
     layerwise_data_plane = "gva"
+    resident_only = False
 
     @classmethod
     def bind_layerwise_keys(
         cls,
         *,
         vllm_config: Any,
-        kv_cache_config: Any,
+        kv_cache_config: KVCacheConfig,
         model_name: str,
         use_hybrid: bool,
         grouped_block_size: list[int],
@@ -332,7 +348,7 @@ class MemcacheBackend(Backend):
             pcp_sharded_group_ids = set(range(num_groups))
         groups = kv_cache_config.kv_cache_groups if kv_cache_config is not None else None
         raw_block_sizes = infer_group_block_sizes(1, groups)
-        corrected_state_spans = groups is not None and infer_group_block_sizes(1, groups, dcp_size=dcp_size) != [
+        corrected_state_spans = infer_group_block_sizes(1, groups, dcp_size=dcp_size) != [
             size * dcp_size for size in raw_block_sizes
         ]
         namespace = (
@@ -594,7 +610,9 @@ class MemcacheBackend(Backend):
             )
             return []
         assert self.store is not None
-        # The default layerwise query waits for SSD-to-DRAM rewarm.
+        # Only the prefetch scheduler skips synchronous SSD rewarming.
+        if self.resident_only:
+            return self.store.batch_get_key_info(keys, 0)
         return self.store.batch_get_key_info(keys)
 
     def batch_get_into_buffers(

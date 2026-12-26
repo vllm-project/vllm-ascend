@@ -49,7 +49,7 @@ KV Cache supports the following three external storage backends, choose the stor
 
     | Category | Constraints |
     | :--- | :--- |
-    | Software Dependencies | Requires `openyuanrong-datasystem` |
+    | Software Dependencies | Requires `openyuanrong-datasystem`. |
     | Transport | Configure Ascend transfers on the Datasystem Worker. Use a matching SDK that receives the settings at registration. |
 
 ### Upgrading Pools with Strided MLA Caches
@@ -85,6 +85,27 @@ on the same instances that previously exported the environment variable.
 ## Scenario 1: Mooncake Backend
 
 With whole-block Mooncake pooling (`use_layerwise: false`), MTP can reuse HBM blocks whose cache hashes include the draft model's lookahead tokens. The pool can restore the remaining prefix on an HBM miss. In PD deployments, use matching hash and drafter settings on both sides. Existing pool entries written with legacy MTP hashes miss and are repopulated as requests run.
+
+### Choose a transport for Mooncake
+
+Keep `"protocol": "ascend"` in the Mooncake Store configuration. HIXL can discover endpoints automatically. To select a specific link, set `comm_resource_config.protocol_desc` in `ASCEND_GLOBAL_RESOURCE_CONFIG` before starting the transfer engine.
+
+| Hardware and network | HIXL setting | When to use it |
+| --- | --- | --- |
+| A2 or A3 with device RoCE | `roce:device` | Set `HCCL_INTRA_ROCE_ENABLE=1` on all participating nodes. |
+| A3 within a SuperPoD | `ASCEND_ENABLE_USE_FABRIC_MEM=1` | Use FabricMem for pooled host DRAM over HCCS. The `hccs:device` descriptor alone does not enable FabricMem. |
+| A5 (950PR/950DT) with UB | `ub_ctp:device` | For native device and host UB endpoints, specify both `ub_ctp:device` and `ub_ctp:host`. |
+| A5 (950PR/950DT) with UBoE | `uboe:device` | Use the device bond IP on a UBoE network. |
+| A5 (950PR/950DT) with UB-RTP | `ub_rtp:device` | Requires CANN 9.2.0 or later and HDK 25.6.rc1 or later. |
+| A5 (950PR/950DT) with host RoCE | `roce:host` | With CANN 9.3.0 or later, set `"roce_config.hixl_backend": true` alongside `"comm_resource_config.protocol_desc": ["roce:host"]` to generate endpoints automatically. Earlier versions require a manual `endpoint_list` on both sides. |
+
+For example, to select UBoE explicitly on both ends of the transfer:
+
+```bash
+export ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["uboe:device"]}'
+```
+
+If Prefill-to-Decode transfers and pool traffic use different links, see [ASCEND_GLOBAL_RESOURCE_CONFIG](#ascend_global_resource_config) for the Store override. For endpoint discovery and hardware requirements, see the [HIXL user guide, Section 3.1](https://gitcode.com/cann/hixl/wiki/HIXL%E4%BD%BF%E7%94%A8%E6%8C%87%E5%8D%97(%E6%9E%84%E5%BB%BA%E4%B8%AD).md) and the [Mooncake deployment guide](https://gitcode.com/cann/hixl/wiki/Mooncake%E4%BD%BF%E7%94%A8%E6%8C%87%E5%8D%97.md).
 
 ### Configuration Examples
 
@@ -354,10 +375,9 @@ mooncake_client --host=192.0.2.11 --port=50052 \
             export ACL_OP_INIT_MODE=1
             export ASCEND_ENABLE_USE_FABRIC_MEM=1
         elif [ "$HARDWARE_SERIES" == "A5" ]; then
-            # 950PR&950DT Products UBOE
-            export ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["uboe:device"]}'
-            # 950PR&950DT Products UB
+            # HIXL auto-discovery. To force UBoE instead, use the commented export.
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
+            # export ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["uboe:device"]}'
         else
             echo "Error: Invalid HARDWARE_SERIES. Set to 'A2', 'A3', or 'A5'."
             exit 1
@@ -491,10 +511,9 @@ mooncake_client --host=192.0.2.11 --port=50052 \
         export ACL_OP_INIT_MODE=1
         export ASCEND_ENABLE_USE_FABRIC_MEM=1
     elif [ "$HARDWARE_SERIES" == "A5" ]; then
-        # 950PR&950DT Products UBOE
-        export ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["uboe:device"]}'
-        # 950PR&950DT Products UB
+        # HIXL auto-discovery. To force UBoE instead, use the commented export.
         export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
+        # export ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["uboe:device"]}'
     else
         echo "Error: Invalid HARDWARE_SERIES. Set to 'A2', 'A3', or 'A5'."
         exit 1
@@ -541,7 +560,7 @@ mooncake_client --host=192.0.2.11 --port=50052 \
     
 The `kv_connector_extra_config` fields used in the scripts above are documented in [kv-transfer-config Common Parameters](#kv-transfer-config-common-parameters).
 
-#### Step 5: Mooncake Store SSD Offload (Embedded Real Client Mode)
+#### Step 5: Mooncake Store SSD Offload (Embedded Real Client Mode) {: #step-5-mooncakestore-ssd-offload-embedded-real-client-mode}
 
 In Embedded Real Client mode, Mooncake is embedded in vLLM. When vLLM starts, `AscendStoreConnector`/`MooncakeBackend` automatically calls `MooncakeDistributedStore.setup()` using the settings in `mooncake.json`, with no standalone `mooncake_client` process required.
 
@@ -586,7 +605,7 @@ Note: `--max-num-batched-tokens` only chunks prefill compute; it does not reduce
 
 | `Parameter` | Type | Default | Required | Value Range | Description |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES` | int (bytes) | 1342177280 (1.25GB) | No | Must align to 1GB when A3 + `ASCEND_ENABLE_USE_FABRIC_MEM=1` | Per-rank SSD read/write buffer size (bytes). Not configurable in mooncake.json. Increase when `BUFFER_OVERFLOW` occurs. |
+| `MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES` | int (Byte) | 1342177280 (1.25GB) | No | Must align to 1GB when A3 + `ASCEND_ENABLE_USE_FABRIC_MEM=1` | Per-rank SSD read/write buffer size (bytes). Not configurable in mooncake.json. Increase when `BUFFER_OVERFLOW` occurs. |
 | `MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE` | int (bytes) | 0 | No | Byte; 0 means 90% of physical disk capacity | Eviction threshold (bytes). Set an explicit value to control disk usage precisely. |
 | `MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY` | str | none | No | none / fifo / lru | SSD eviction policy: `none` (writes fail when full), `fifo`, or `lru`. |
 | `MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES` | int (bytes) | 2199023255552 (2TB) | Strongly recommended to set explicitly | Must match actual disk capacity | Per-rank maximum disk usage reported to Mooncake master, aggregated by master across clients (roughly 2TB x rank count). Default far exceeds real disk capacity; must be overridden. |
@@ -629,41 +648,9 @@ Note: `--max-num-batched-tokens` only chunks prefill compute; it does not reduce
 
 ### Tuning
 
-#### Huge Page Cleanup and Setup
-
-On 950PR&950DT Products, residual huge pages can degrade both Mooncake and Memcache performance. Before starting the service, clean up 1GB and 2MB huge pages:
-
-```shell
-# Clean up 1GB huge pages
-for n in 0 1 2 3; do
-    echo 0 > /sys/devices/system/node/node${n}/hugepages/hugepages-1048576kB/nr_hugepages
-done
-
-# Clean up 2MB huge pages
-for n in 0 1 2 3; do
-    echo 0 > /sys/devices/system/node/node${n}/hugepages/hugepages-2048kB/nr_hugepages
-done
-```
-
-Verify after cleanup:
-
-```shell
-# Verify 1GB huge pages are clean
-for n in 0 1 2 3; do
-    echo -n "node$n: "
-    cat /sys/devices/system/node/node${n}/hugepages/hugepages-1048576kB/nr_hugepages
-done
-
-# Verify 2MB huge pages are clean
-for n in 0 1 2 3; do
-    echo -n "node$n: "
-    cat /sys/devices/system/node/node${n}/hugepages/hugepages-2048kB/nr_hugepages
-done
-```
-
 #### Mooncake Host Segment Registration with Huge Pages (MC_STORE_USE_HUGEPAGE)
 
-> The cleanup guidance above targets residual-page performance issues on 950PR&950DT. On A2 (910B), and on A3 over RoCE links — the same series/link combinations where the example launch scripts reserve huge pages (`if [ "$HARDWARE_SERIES" == "A2" ] || { [ "$HARDWARE_SERIES" == "A3" ] && [ "$LINK_TYPE" == "ROCE" ]; }`) — the requirement is the opposite of cleanup: you must **reserve** 2MB huge pages **and** let Mooncake actually use them via `MC_STORE_USE_HUGEPAGE=1`, otherwise large host segments may fail RDMA registration intermittently. A3 over HCCS takes the FabricMem path (`ASCEND_ENABLE_USE_FABRIC_MEM=1`) and does not use this mechanism. 950PR&950DT does not need it — its host segments already take an mmap/THP allocation path, and residual huge pages hurt A5 performance (see the cleanup guidance above) — so it is not recommended on these products.
+> On A2 (910B) and on A3 over RoCE links — the same series/link combinations where the example launch scripts reserve huge pages (`if [ "$HARDWARE_SERIES" == "A2" ] || { [ "$HARDWARE_SERIES" == "A3" ] && [ "$LINK_TYPE" == "ROCE" ]; }`) — **reserve** 2MB huge pages and set `MC_STORE_USE_HUGEPAGE=1` so Mooncake can use them. Otherwise, RDMA registration of large host segments may fail intermittently. A3 over HCCS takes the FabricMem path (`ASCEND_ENABLE_USE_FABRIC_MEM=1`) and does not use this mechanism. 950PR&950DT does not need it — its host segments already take an mmap/THP allocation path, and residual huge pages hurt A5 performance — so it is not recommended on these products.
 
 **Q: What does `MC_STORE_USE_HUGEPAGE` do?**
 
@@ -705,7 +692,7 @@ A: MR registration pressure scales with the number of pages, not bytes. A 25GB s
    - This whole mechanism requires a Mooncake build with hugepage store support (upstream `v0.3.14` or later; `2MB` / `512MB` / `1GB` page sizes are all available there). Earlier upstream releases do not recognize `MC_STORE_USE_HUGEPAGE` at all: the variable is silently ignored, segments stay on 4KB pages, and the reserved pages go unused — the #21406-style registration instability returns.
    - The SSD offload staging buffer does **not** consume reserved huge pages under the `ascend` protocol this guide requires: `MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE` is ignored for protocol-allocated buffers (the store logs a warning in `CreateStagingBufferAllocator`) and the staging buffer is allocated via `aclrtMallocHost`. Do not size the reservation for the staging buffer; that variable only matters for non-Ascend protocols (Mooncake [PR #5816](https://github.com/kvcache-ai/Mooncake/pull/5816)).
    - `kvpool_envcheck` (A2 `MEM-001`) only verifies free 2MB huge pages, not whether `MC_STORE_USE_HUGEPAGE` is set — a passing envcheck does not guarantee huge pages are actually used.
-   - The store also honors `MC_STORE_HUGEPAGE_SIZE` (2MB / 512MB / 1GB page sizes; the cleanup guidance above also clears residual 1GB pages).
+   - The store also honors `MC_STORE_HUGEPAGE_SIZE` (2MB / 512MB / 1GB page sizes).
    - THP (`enabled=always`) does not substitute for this switch: the host segment reports `THPeligible: 0` (observed in Mooncake [issue #6257](https://github.com/kvcache-ai/Mooncake/issues/6257)).
 
 3. If registration still fails, reduce `global_segment_size` (e.g. to `1GB`, or via `MOONCAKE_GLOBAL_SEGMENT_SIZE`) as a bisecting step to confirm the failure is segment-size/pressure related.
@@ -745,6 +732,21 @@ For MooncakeStore with `ASCEND_BUFFER_POOL` enabled, perform a warm-up phase bef
 ## Scenario 2: Memcache Backend {: #scenario-2-memcache-backend }
 
 With whole-block Memcache pooling (`use_layerwise: false`), MTP can reuse HBM blocks whose cache hashes include the draft model's lookahead tokens. The pool can restore the remaining prefix on an HBM miss. In PD deployments, use matching hash and drafter settings on both sides. Existing pool entries written with legacy MTP hashes miss and are repopulated as requests run.
+
+### Choose a transport for Memcache
+
+Set `ock.mmc.local_service.protocol` in `mmc.conf` (or a custom `mmc-local.conf`). Use the same value for all clients and any standalone providers in the pool. HIXL settings for Mooncake transfers do not select the Memcache transport.
+
+| Hardware and network | Memcache protocol | Requirements |
+| --- | --- | --- |
+| A2 with RoCE | `device_rdma` | Use the device RoCE network. |
+| A3 with HCCS | `device_sdma` | Use LingQu Computing Network 1.5.0 or later. Stay within one SuperPoD or one directly connected Atlas 800I A3 server pair. |
+| A3 with RoCE | `device_rdma` | All participating NPUs need RoCE connectivity. |
+| A5 with UB, including Atlas 950 SuperPoD | `device_urma` | Verify UB connectivity within the SuperPoD. |
+| A5 with UBoE on Atlas 850(E) or 650(E) | `device_uboe` or `device_urma` | In the MemFabric 1.3 series, use `device_uboe` starting with 1.3.1. For 1.5.0 or later, use `device_urma` and export `MF_DEVICE_URMA_ENABLE_UBOE=1` before starting each LocalService. |
+| Atlas 850(E), Atlas 650(E) or A5 UBX with 1825 RoCE | `device_rdma` | Verify the 1825 RoCE network on each host. On MemFabric 1.5.0 or later, export `MF_HYBM_RDMA_USE_HCOMM=1`. |
+
+For host transports, use `host_rdma` with a CX NIC, `host_tcp` over TCP/IP or `host_shm` for a single host. On MemCache 1.5.0 or later, colon-separated layered protocols such as `device_sdma:device_rdma` can combine intra-node and inter-node transports. Check the [MemFabric hardware support table](https://memfabric-hybrid.readthedocs.io/zh-cn/latest/wiki/user_guide/basic_configuration/hardware_support/#a5) for the exact server model, driver and network requirements.
 
 ### Configuration Examples
 
@@ -856,14 +858,21 @@ Find the installation path:
 pip show memcache_hybrid
 ```
 
-Replace `{INSTALL_PATH}` in the launchers with the `Location` from `pip show`. For example, if `Location` is `/opt/venv/lib/python3.12/site-packages`, the launchers look for `mmc-meta.conf` and `mmc-local.conf` in `/opt/venv/lib/python3.12/site-packages/memcache_hybrid/config`.
+Replace `{INSTALL_PATH}` in the launchers with the `Location` from `pip show`. MemCache 1.5+ ships a unified `mmc.conf` template in `{INSTALL_PATH}/memcache_hybrid/config/mmc.conf` (replacing the separate `mmc-meta.conf` and `mmc-local.conf` templates shipped in 1.3.x); custom separated configuration files remain supported.
 
-For standalone deployments or a custom configuration directory, copy and edit the templates, then export the appropriate path before starting each process. If the templates are unavailable, skip `cp` and create the two files from the examples below.
+For standalone deployments or a custom configuration directory, copy the packaged template (or create separate `mmc-meta.conf` and `mmc-local.conf` files directly from the examples below), edit the keys, and export the appropriate path before starting each process. If you copy from unified `mmc.conf` on MemCache 1.5+, make sure `ock.mmc.meta_service.config_store_url` and `ock.mmc.local_service.config_store_url` stay identical because MemCache 1.5 prefers the MetaService key when both are present.
 
 ```bash
 cfg=/opt/kvpool/conf
 mkdir -p "$cfg"
-cp -n /opt/venv/lib/python3.12/site-packages/memcache_hybrid/config/mmc-{meta,local}.conf "$cfg/"
+# MemCache 1.5+ ships unified mmc.conf; MemCache 1.3.x ships mmc-meta.conf and mmc-local.conf.
+src=/opt/venv/lib/python3.12/site-packages/memcache_hybrid/config
+if [ -f "$src/mmc.conf" ]; then
+    cp -n "$src/mmc.conf" "$cfg/mmc-meta.conf"
+    cp -n "$src/mmc.conf" "$cfg/mmc-local.conf"
+else
+    cp -n "$src/mmc-meta.conf" "$src/mmc-local.conf" "$cfg/"
+fi
 export MMC_META_CONFIG_PATH="$cfg/mmc-meta.conf"    # MetaService
 export MMC_LOCAL_CONFIG_PATH="$cfg/mmc-local.conf"  # vLLM
 ```
@@ -897,6 +906,8 @@ ock.mmc.evict_threshold_low = 60
 | `ock.mmc.meta_service.config_store_url` | str | tcp://127.0.0.1:6000 | Yes | tcp://<host>:<port>, port [1025, 65535] | Config store URL. |
 | `ock.mmc.meta_service.metrics_url` | str | `http://127.0.0.1:8000` | Yes | http(s)://<host>:<port>, port [1025, 65535] | Metrics URL. |
 | `ock.mmc.log_level` | str | info | Yes | debug / info / warn / error | Log level; shared by MetaService and LocalService. |
+| `ock.mmc.log_output_target` | str | both | No | file / screen / both | Log output destination; shared by MetaService and LocalService. Defaults to `both` in MemCache 1.5 (was `file` in 1.3); set `file` to keep file-only logging. |
+| `ock.mmc.local_service.world_size` | int | 256 | No | [1, 1024] | Maximum number of LocalServices supported by MetaService. Clusters exceeding 256 ranks must set this on MetaService as well. |
 | `ock.mmc.evict_threshold_high` | int | 90 | No | [1, 99] (percentage) | Eviction starts only when L2 memory usage exceeds this percentage. With SSD enabled, 70 is recommended to improve the SSD cache hit rate. |
 | `ock.mmc.evict_threshold_low` | int | 80 | No | [1, 98] (percentage) | Low watermark of the secondary (L2) pool; eviction stops at this watermark. When SSD is enabled, 60 is recommended. |
 
@@ -930,9 +941,9 @@ For standalone mode, adapt this template as shown in [Step 6](#Memcache-and-vLLM
 | `Parameter` | Type | Default | Required | Value Range | Description |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `ock.mmc.meta_service_url` | str | tcp://127.0.0.1:5000 | No | tcp://<host>:<port>, port [1025, 65535] | Must match mmc-meta.conf (host is cluster-ip or domain in HA deployments). |
-| `ock.mmc.local_service.config_store_url` | str | tcp://127.0.0.1:6000 | No | tcp://<host>:<port>, port [1025, 65535] | Must match `ock.mmc.meta_service.config_store_url` in mmc-meta.conf. |
-| `ock.mmc.local_service.world_size` | int | 256 | No | [1, 1024] | Maximum number of LocalServices supported (including future additions). Once ranks are connected, no further modifications are allowed — a meta restart is required. |
-| `ock.mmc.local_service.protocol` | str | host_rdma | Yes | host_rdma / host_urma / host_tcp / host_shm / device_sdma / device_rdma / device_urma / device_uboe | Use the same protocol across the pool. |
+| `ock.mmc.local_service.config_store_url` | str | tcp://127.0.0.1:6000 | No | tcp://<host>:<port>, port [1025, 65535] | Must match `ock.mmc.meta_service.config_store_url`. When both keys appear in the same config file (such as unified `mmc.conf`), `meta_service.config_store_url` takes precedence. |
+| `ock.mmc.local_service.world_size` | int | 256 | No | [1, 1024] | Maximum number of LocalServices supported (including future additions). Clusters exceeding 256 ranks must configure the same value on MetaService as well. Once ranks are connected, no further modifications are allowed — a meta restart is required. |
+| `ock.mmc.local_service.protocol` | str | host_rdma | Yes | host_rdma / host_urma / host_tcp / host_shm / device_sdma / device_rdma / device_urma (or layered, e.g. `device_sdma:device_rdma`); `device_uboe` on MemFabric 1.3.x only | Use the same protocol across the pool. |
 | `ock.mmc.local_service.dram.size` | size | 1GB | Yes | 0 to `max.dram.size`, auto-aligned to 2MB (`host_*`) or 1GB (`device_*`) | Per-worker DRAM contribution in embedded mode. Set `0GB` for vLLM workers in standalone mode. |
 | `ock.mmc.local_service.hbm.size` | size | 0 | No | 0 to `max.hbm.size` | Optional per-worker HBM contribution in embedded mode. Keep `0GB` for vLLM workers in standalone mode. |
 | `ock.mmc.local_service.max.dram.size` | size | Local `dram.size` in Memcache 1.3.0 and 1.3.1 | Set for unequal contributions | `dram.size` to 16TB in the configuration parser | Common upper bound per LocalService. |
@@ -955,17 +966,17 @@ In both deployment modes, all LocalServices in a pool must agree on `max.dram.si
 
 The `ubsio.*` defaults above follow [UBS IO release/1.3](https://gitcode.com/openeuler/ubs-io/blob/4f34d2af4d51d0b3b8b6a95c2434245aa2619c82/ubsio-boostio/src/config/bio_config_instance.h#L63-L75). Check the version bundled with your package.
 
-- `host_rdma` uses host RDMA NICs for low-latency transfers across hosts. `host_urma` uses host UB on URMA-capable systems such as Kunpeng K5. `host_tcp` works over TCP/IP without RDMA hardware. All three require HCOM.
+- `host_rdma` uses host RDMA NICs for low-latency transfers across hosts. `host_urma` uses host UB on URMA-capable systems such as Kunpeng K5. `host_tcp` works over TCP/IP without RDMA hardware. All three require HCOM, whose port must satisfy `1025 <= port` and `port + world_size - 1 <= 65535`.
 - `host_shm` uses shared memory on one host without HCOM. It requires DRAM > 0 and HBM = 0.
-- Use `device_rdma` for A2 RoCE or `device_sdma` for A3 HCCS within a SuperPoD (LingQu Computing Network 1.5 or later).
-- On 950PR and 950DT, use `device_urma` for device-side UB or `device_uboe` for servers with a UBoE parameter network. Verify connectivity for the selected link.
+- For device protocols and version-specific UBoE settings, see [Choose a transport for Memcache](#choose-a-transport-for-memcache).
 
 </details>
 
 #### Step 4: Run MetaService
 
 ```shell
-export MMC_META_CONFIG_PATH=${MMC_META_CONFIG_PATH:-"{INSTALL_PATH}/memcache_hybrid/config/mmc-meta.conf"}
+# MemCache 1.5+ packages unified mmc.conf (on 1.3.x, use mmc-meta.conf instead).
+export MMC_META_CONFIG_PATH=${MMC_META_CONFIG_PATH:-"{INSTALL_PATH}/memcache_hybrid/config/mmc.conf"}
 
 python -c "from memcache_hybrid import MetaService; MetaService.main()"
 ```
@@ -1002,7 +1013,8 @@ In standalone mode, [start the providers](#Memcache-and-vLLM-Separated-Deploymen
 
     # parameters required for kv pool and memcache
     export PYTHONHASHSEED=0
-    export MMC_LOCAL_CONFIG_PATH=${MMC_LOCAL_CONFIG_PATH:-"{INSTALL_PATH}/memcache_hybrid/config/mmc-local.conf"}
+    # MemCache 1.5+ packages unified mmc.conf (on 1.3.x, use mmc-local.conf instead).
+    export MMC_LOCAL_CONFIG_PATH=${MMC_LOCAL_CONFIG_PATH:-"{INSTALL_PATH}/memcache_hybrid/config/mmc.conf"}
     export LD_LIBRARY_PATH={INSTALL_PATH}/memcache_hybrid/lib:${PYTHON_LIB_DIR}:${LD_LIBRARY_PATH}
 
     if [ "$ROLE" == "prefill" ]; then
@@ -1035,10 +1047,11 @@ In standalone mode, [start the providers](#Memcache-and-vLLM-Separated-Deploymen
         export ACL_OP_INIT_MODE=1
         export ASCEND_ENABLE_USE_FABRIC_MEM=1
     elif [ "$HARDWARE_SERIES" == "A5" ]; then
-        # 950PR&950DT Products UBOE
-        export ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["uboe:device"]}'
-        # 950PR&950DT Products UB
+        # HIXL controls only Mooncake transfers between Prefill and Decode.
+        # Select the Memcache pool transport separately in mmc-local.conf.
+        # For explicit UBoE, replace the auto-discovery export with the commented line.
         export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
+        # export ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["uboe:device"]}'
     else
         echo "Error: Invalid HARDWARE_SERIES. Set to 'A2', 'A3', or 'A5'."
         exit 1
@@ -1128,7 +1141,8 @@ In standalone mode, [start the providers](#Memcache-and-vLLM-Separated-Deploymen
 
     # parameters required for kv pool and memcache
     export PYTHONHASHSEED=0
-    export MMC_LOCAL_CONFIG_PATH=${MMC_LOCAL_CONFIG_PATH:-"{INSTALL_PATH}/memcache_hybrid/config/mmc-local.conf"}
+    # MemCache 1.5+ packages unified mmc.conf (on 1.3.x, use mmc-local.conf instead).
+    export MMC_LOCAL_CONFIG_PATH=${MMC_LOCAL_CONFIG_PATH:-"{INSTALL_PATH}/memcache_hybrid/config/mmc.conf"}
     export LD_LIBRARY_PATH={INSTALL_PATH}/memcache_hybrid/lib:${PYTHON_LIB_DIR}:${LD_LIBRARY_PATH}
 
     echo "Starting vLLM on Series: $HARDWARE_SERIES"
@@ -1149,10 +1163,13 @@ In standalone mode, [start the providers](#Memcache-and-vLLM-Separated-Deploymen
         export ACL_OP_INIT_MODE=1
         export ASCEND_ENABLE_USE_FABRIC_MEM=1
     elif [ "$HARDWARE_SERIES" == "A5" ]; then
-        # 950PR&950DT Products UBOE
-        export ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["uboe:device"]}'
-        # 950PR&950DT Products UB
-        export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
+        # Set ock.mmc.local_service.protocol in mmc-local.conf.
+        # UB: use device_urma.
+        # UBoE on supported systems: use device_uboe for MemFabric 1.3.x
+        # starting at 1.3.1. For 1.5.0 or later, use device_urma and
+        # uncomment the following export before starting vLLM.
+        # export MF_DEVICE_URMA_ENABLE_UBOE=1
+        :
     else
         echo "Error: Invalid HARDWARE_SERIES. Set to 'A2', 'A3', or 'A5'."
         exit 1
@@ -1355,38 +1372,6 @@ For disk config, eviction watermarks, and other UBS IO parameters, see the [DRAM
 
 ### Tuning
 
-#### Huge Page Cleanup and Setup
-
-On 950PR&950DT Products, residual huge pages can degrade both Mooncake and Memcache performance. Before starting the service, clean up 1GB and 2MB huge pages:
-
-```shell
-# Clean up 1GB huge pages
-for n in 0 1 2 3; do
-    echo 0 > /sys/devices/system/node/node${n}/hugepages/hugepages-1048576kB/nr_hugepages
-done
-
-# Clean up 2MB huge pages
-for n in 0 1 2 3; do
-    echo 0 > /sys/devices/system/node/node${n}/hugepages/hugepages-2048kB/nr_hugepages
-done
-```
-
-Verify after cleanup:
-
-```shell
-# Verify 1GB huge pages are clean
-for n in 0 1 2 3; do
-    echo -n "node$n: "
-    cat /sys/devices/system/node/node${n}/hugepages/hugepages-1048576kB/nr_hugepages
-done
-
-# Verify 2MB huge pages are clean
-for n in 0 1 2 3; do
-    echo -n "node$n: "
-    cat /sys/devices/system/node/node${n}/hugepages/hugepages-2048kB/nr_hugepages
-done
-```
-
 #### Memcache UBS IO Memory Pool Tuning
 
 - `ubsio.mem.size_in_gb` upper limit formula:
@@ -1430,7 +1415,7 @@ dscli --version
 
 Expected output:
 
-- `Yuanrong Datasystem is ready`
+- `Yuanrong Datasystem is ready`.
 - Version number displayed by `dscli`.
 
 Use a matching SDK and Worker build that supports Worker-provided Ascend transfer settings, Coordinator, `DataPlacementPolicy` and multi-buffer transfers. If a compatible wheel is unavailable, build [Yuanrong Datasystem](https://atomgit.com/openeuler/yuanrong-datasystem) from source. The import check alone does not verify Worker compatibility.
@@ -1449,7 +1434,7 @@ dscli start -c \
 
 Expected output (the process ID varies):
 
-```text
+```output
 [  OK  ] Start coordinator service @ 192.168.1.10:31511 success, PID: <pid>
 ```
 
@@ -1468,7 +1453,7 @@ dscli start -a \
 
 Expected output:
 
-```text
+```output
 [  OK  ] Start coordinator service @ 127.0.0.1:31511 success, PID: <coordinator_pid>
 [  OK  ] Start worker service @ 127.0.0.1:31501 success, PID: <worker_pid>
 ```
@@ -1532,7 +1517,7 @@ dscli stop --coordinator_address "${COORDINATOR_ADDRESS}"
 | `ascend_device_ids` | str | empty | For KV Pool | Comma-separated NPU IDs | Specify the logical NPU IDs used for KV cache transfers. |
 | `ascend_transfer_type` | str | ROCE | For KV Pool | ROCE / HccsBufferPool / HccsFabricMem | Set the transfer type on the Worker. Values are case-sensitive. |
 | `ascend_hccs_buffer_pool` | str | `0:0` | For HccsBufferPool | Empty, `0:0` or `<count>:<size>` | Empty and `0:0` mean no pool. `HccsBufferPool` requires two positive integers, e.g. `4:8`. Other modes ignore this option. |
-| `hixl_fabric_mem_enable_aicpu_unfold` | bool | true | No | true / false | Worker-provided AICPU setting for FabricMem. |
+| `hixl_fabric_mem_enable_aicpu_unfold` | bool | true | No | true / false | Worker-provided AI CPU setting for FabricMem. |
 
 </details>
 
@@ -1551,7 +1536,7 @@ Set `DATASYSTEM_CLIENT_LOG_DIR` before starting vLLM to keep client SDK logs (no
 
 Point `YR_CONFIG_PATH` to a trusted `yuanrong.json` file. Set `worker_addr` to the local Datasystem Worker address. For HCCS, we recommend setting `data_placement_policy` to `PREFERRED_META_OWNER` so reads and writes are routed by metadata owner.
 
-On **A3**, we recommend setting `enable_local_cache` to `false`, as shown below. If you use `ROCE` with DataSystem v0.10.1, omit this field instead: that SDK requires local caching for remote H2D reads. When the field is omitted, the backend uses the SDK default (`true` in v0.10.1).
+On **A3**, we recommend setting `enable_local_cache` to `false`, as shown below. If you use `ROCE` with Datasystem v0.10.1, omit this field instead: that SDK requires local caching for remote H2D reads. When the field is omitted, the backend uses the SDK default (`true` in v0.10.1).
 
 ```json
 {
@@ -1598,7 +1583,7 @@ dscli start -w \
   --ascend_hccs_buffer_pool "4:8"
 ```
 
-The SDK receives the transfer type, buffer pool specification and FabricMem AICPU setting from the Worker at registration. Do not duplicate them in the client environment. For `ROCE` or `HccsFabricMem`, set `--ascend_transfer_type` on the Worker and omit `--ascend_hccs_buffer_pool`. FabricMem requires `shared_memory_size_mb` to be a positive multiple of the Worker device count times 1024 MiB.
+The SDK receives the transfer type, buffer pool specification and FabricMem AI CPU setting from the Worker at registration. Do not duplicate them in the client environment. For `ROCE` or `HccsFabricMem`, set `--ascend_transfer_type` on the Worker and omit `--ascend_hccs_buffer_pool`. FabricMem requires `shared_memory_size_mb` to be a positive multiple of the Worker device count times 1024 MiB.
 
 - Make sure the NPU driver, firmware, and CANN toolkit required by Yuanrong Remote H2D are installed and visible to the worker process. In containers, mount the Ascend driver path, `npu-smi`, `hccn_tool`, `/etc/hccn.conf`, `/etc/ascend_install.info`, and the required `/dev/davinci*` devices.
 - Verify the NPU environment and, for RoCE, the network links:
@@ -1713,6 +1698,7 @@ Existing configurations must replace `consumer_is_to_load` with `enable_lookup` 
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `comm_resource_config.protocol_desc` | Array of strings | No default | No | e.g., `["hccs:device"]`, `["roce:device"]`, `["uboe:device"]` | Protocol descriptor for the top-level Mooncake transfer engine. In PD disaggregation, this controls the `MooncakeConnectorV1` PD transfer path. |
 | `store.comm_resource_config.protocol_desc` | Array of strings | No default | No | e.g., `["roce:device"]` | Protocol descriptor for Mooncake Store traffic used by `AscendStoreConnector`. On A3, this can be set to `["roce:device"]` while PD transfer uses HCCS. |
+| `roce_config.hixl_backend` | bool | Unspecified | For automatic host RoCE endpoint generation | `true` | Enable the HIXL backend for `roce:host` on CANN 9.3.0 or later. See the [Mooncake deployment guide](https://gitcode.com/cann/hixl/wiki/Mooncake%E4%BD%BF%E7%94%A8%E6%8C%87%E5%8D%97.md) for manual endpoint configuration. |
 | `comm_resource_config.listen_port` | int | 16666 | No | Port number | One-sided communication listen port. Use a different port for standalone `mooncake_client` processes to avoid conflicts with embedded clients. |
 | `fabric_memory.max_capacity` | int | No default | Only when fabric mem budget is insufficient | Integer (GB per process) | Fabric memory quota. |
 

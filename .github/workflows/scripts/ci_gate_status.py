@@ -103,6 +103,7 @@ RETRY_DELAY_SECONDS = 2
 MAX_API_ATTEMPTS = 2
 STATUS_DESCRIPTION_LIMIT = 140
 REPORT_MARKER = "<!-- vllm-ascend-ci-gate-report -->"
+VLLM_MAIN_PREFIX = "- vLLM main: https://github.com/vllm-project/vllm/commit/"
 # Comment stamps are written for the humans reading the PR, in UTC+8 like the
 # other bot surfaces (update_daily_issue.py).
 REPORT_TIMEZONE = timezone(timedelta(hours=8))
@@ -935,6 +936,80 @@ def post_or_update_report(repo: str, pr_number: int, body: str, token: str) -> s
     return f"{server}/{repo}/pull/{pr_number}#issuecomment-{comment_id}" if comment_id else ""
 
 
+def update_vllm_main_line(body: str, commit: str) -> str:
+    """Replace only the bot's commit link, preserving the author's text and line endings."""
+    line = VLLM_MAIN_PREFIX + commit
+    if not body:
+        return line
+
+    lines = body.splitlines(keepends=True)
+    fence = ""
+    in_comment = False
+    for index, raw in enumerate(lines):
+        text = raw.strip()
+        # A PR can quote the bot's exact output in a code block or a template comment.
+        if fence:
+            if text.startswith(fence) and not text.strip(fence[0]):
+                fence = ""
+            continue
+        if not in_comment and text.startswith(("```", "~~~")):
+            fence = text[: len(text) - len(text.lstrip(text[0]))]
+            continue
+        if in_comment or "<!--" in text:
+            in_comment = "-->" not in text or text.rfind("<!--") > text.rfind("-->")
+            continue
+        if raw.startswith(VLLM_MAIN_PREFIX):
+            old_commit = text.removeprefix(VLLM_MAIN_PREFIX)
+            if pr_ci_prepare.is_valid_commit_sha(old_commit):
+                lines[index] = raw.replace(old_commit, commit, 1)
+                return "".join(lines)
+
+    # Appending inside an unfinished example or comment would hide the link.
+    if fence or in_comment:
+        return body
+    newline = "\r\n" if "\r\n" in body else "\n"
+    if not body.endswith("\n"):
+        return body + newline * 2 + line
+    separator = newline if lines[-1].strip() else ""
+    return body + separator + line + newline
+
+
+def published_suite_result(suites: dict[str, SuiteInput]) -> bool:
+    """Match the triggering PR CI run, so reviews cannot reuse an earlier result."""
+    event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+    # Basic reports via workflow_run. Dispatched suites send their own run URL.
+    run_url = event.get("workflow_run", {}).get("html_url") or event.get("client_payload", {}).get("target_url")
+    return bool(run_url) and any(
+        suite.target_url == run_url and suite.state in ("success", "failure") for suite in suites.values()
+    )
+
+
+def refresh_vllm_main_line(repo: str, pull: dict, token: str) -> None:
+    """Use the pin from the same head SHA as PR CI, even when the fork is inaccessible."""
+    head = pull["head"]
+    head_repo = (head["repo"] or {}).get("full_name") or repo
+    path = ".github/vllm-main-verified.commit"
+    try:
+        commit = pr_ci_prepare.fetch_repo_file_text(head_repo, path, head["sha"], token)
+    except RuntimeError:
+        if head_repo == repo:
+            raise
+        commit = pr_ci_prepare.fetch_repo_file_text(repo, path, head["sha"], token)
+    if not pr_ci_prepare.is_valid_commit_sha(commit):
+        raise ValueError("invalid vLLM main commit")
+
+    # Gate evaluation can take minutes. Re-read immediately before editing so a
+    # new push or an author's edits during the checks don't get overwritten.
+    url = f"{API_ROOT}/repos/{repo}/pulls/{pull['number']}"
+    latest = gh_request(url, token)
+    if latest["state"] != "open" or latest["head"]["sha"] != head["sha"] or latest["base"]["ref"] != "main":
+        return
+    body = latest["body"] or ""
+    updated = update_vllm_main_line(body, commit)
+    if updated != body:
+        gh_request(url, token, {"body": updated}, method="PATCH")
+
+
 def gather_and_evaluate(
     repo: str,
     pr_number: int,
@@ -997,6 +1072,11 @@ def gather_and_evaluate(
     except Exception as error:  # noqa: BLE001 - the check run must not depend on comment delivery
         print(f"::warning::could not post the gate report comment ({error}); the check run still carries the report.")
     write_status(repo, sha, verdict, target_url, effective_check_token, summary=report, comment_url=comment_url)
+    try:
+        if suites and not waiver_ok and pull["base"]["ref"] == "main" and published_suite_result(suites):
+            refresh_vllm_main_line(repo, pull, effective_check_token)
+    except Exception as error:  # noqa: BLE001 - description maintenance must not change the verdict
+        print(f"::warning::could not refresh the vLLM main line on PR #{pr_number} ({error}).")
     print(f"ci-gate {verdict.state}: {verdict.description}")
     for reason in verdict.reasons:
         print(f"::error::{reason}")

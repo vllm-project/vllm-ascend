@@ -84,7 +84,7 @@ def _model_cache_identity(model: ModelConfig, load_config: LoadConfig) -> tuple[
 
 def build_pool_key_namespace(
     vllm_config: VllmConfig,
-    config: KVCacheConfig | None,
+    config: KVCacheConfig,
     dcp_size: int,
     granularity: int,
     *,
@@ -105,7 +105,6 @@ def build_pool_key_namespace(
             # token boundary. Layerwise backends bind their own namespace.
             return f"{name}@{_CP_SPAN_POOL_KEY_NAMESPACE}"
         return name
-    assert config is not None
     speculative = vllm_config.speculative_config
     draft = speculative.draft_model_config if speculative is not None else None
     identity: tuple[Any, ...] = (
