@@ -118,6 +118,10 @@ def _ranks_kernel(
                 logits = tl.load(row_ptr + block, mask=block < vocab_size, other=float("-inf"))
                 n_vec += (logits >= x).to(tl.int32)
             n = tl.sum(n_vec)
+            # Padded lanes tie only a selected -inf. Correct the scalar count
+            # to avoid another vector mask in the 8192-wide reduction.
+            padding = (BLOCK_SIZE - vocab_size % BLOCK_SIZE) % BLOCK_SIZE
+            n -= tl.where(x == -float("inf"), padding, 0)
             tl.store(output_ptr + req_idx, n)
 
 

@@ -98,3 +98,17 @@ def test_selected_token_rank_is_one_based():
     assert ranks[1] == 2, f"the runner-up must rank 2, got {ranks[1]}"
     assert ranks[2] == 2, f"each of a two-way top tie must report 2, got {ranks[2]}"
     assert all(rank >= 1 for rank in ranks), f"ranks must be 1-based, got {ranks}"
+
+
+@pytest.mark.parametrize("vocab_size", [3, 8192, 8193, 65536, 65537, 152064])
+def test_selected_token_rank_excludes_padding(vocab_size):
+    """Only real vocabulary entries can tie a selected negative infinity."""
+    init_device_properties_triton()
+    logits = torch.zeros((3, vocab_size), device="npu", dtype=torch.float32)
+    logits[0, -1] = -torch.inf
+    logits[1].fill_(-torch.inf)
+    logits[2, -1] = 1.0
+    token_ids = torch.full((3,), vocab_size - 1, device="npu", dtype=torch.int64)
+
+    output = compute_topk_scores(logits, 0, token_ids)
+    assert output.selected_token_ranks.cpu().tolist() == [vocab_size, vocab_size, 1]

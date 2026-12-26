@@ -1,0 +1,6 @@
+pr: 27676
+entries:
+  - category: bugfix
+    text: >-
+      Model Runner V2 no longer reports token ranks larger than the vocabulary
+      size when the selected token has a logit of negative infinity.
