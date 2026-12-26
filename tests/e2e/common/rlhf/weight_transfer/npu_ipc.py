@@ -121,7 +121,7 @@ def _ipc_trainer_peer(
 
 
 def run_npu_ipc_weight_transfer_transaction(
-    case: WeightUpdateModelCase, packed: bool, *, reload_mode: str | None = None, distinct_updates: bool = False
+    case: WeightUpdateModelCase, packed: bool, *, reload_mode: str, distinct_updates: bool = False
 ):
     if INFERENCE_DEVICE_INDEX < 0 or torch.npu.device_count() < INFERENCE_DEVICE_INDEX + INFERENCE_WORLD_SIZE:
         pytest.skip("NPU IPC weight transfer e2e test requires 2 consecutive NPUs for TP=2.")
@@ -131,11 +131,10 @@ def run_npu_ipc_weight_transfer_transaction(
     os.environ["VLLM_ALLOW_INSECURE_SERIALIZATION"] = "1"
     env_dict = {
         "VLLM_SERVER_DEV_MODE": "1",
+        "VLLM_RELOAD_MODE": reload_mode,
         "VLLM_ALLOW_INSECURE_SERIALIZATION": "1",
         "ASCEND_RT_VISIBLE_DEVICES": server_visible_devices(INFERENCE_DEVICE_INDEX, INFERENCE_WORLD_SIZE),
     }
-    if reload_mode is not None:
-        env_dict["VLLM_RELOAD_MODE"] = reload_mode
 
     settings = _IPCServerSettings(
         tensor_parallel_size=INFERENCE_WORLD_SIZE,

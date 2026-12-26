@@ -10,7 +10,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from functools import partial
 from itertools import product
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from vllm import envs
 
@@ -705,15 +705,13 @@ def pytest_model_cases(
     backend: str,
     model_cases: tuple[WeightUpdateModelCase, ...],
     packed_modes: tuple[bool, ...],
-    reload_modes: tuple[str | None, ...],
+    reload_modes: tuple[Literal["auto", "layerwise", "direct"], ...],
 ) -> list[Any]:
     """Expand one supported group of target cases for a single backend."""
     import pytest
 
     if backend not in ("npu_ipc", "hccl"):
         raise ValueError(f"Unsupported weight transfer backend: {backend}")
-    if backend == "hccl" and None in reload_modes:
-        raise ValueError("HCCL requires an explicit reload mode")
 
     parameters = []
     for packed, case, mode in product(packed_modes, model_cases, reload_modes):
@@ -721,9 +719,7 @@ def pytest_model_cases(
         reason = case.skip_reason or (PACKED_LANE_SKIP_REASON if packed else None)
         if reason:
             marks.append(pytest.mark.skip(reason=f"{case.id}: {reason}"))
-        case_id = f"{'packed' if packed else 'unpacked'}-{case.id}"
-        if mode is not None:
-            case_id += f"-{mode}"
+        case_id = f"{'packed' if packed else 'unpacked'}-{case.id}-{mode}"
         parameters.append(pytest.param(case, packed, mode, id=case_id, marks=marks))
     return parameters
 
