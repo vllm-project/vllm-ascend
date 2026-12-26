@@ -1,0 +1,4 @@
+pr: 28023
+entries:
+  - category: performance
+    text: Qwen3.6 full attention now uses less temporary memory for output gating on Ascend with Triton. On A3, this reduces gating time for long BF16 prefill batches without requiring configuration changes.
