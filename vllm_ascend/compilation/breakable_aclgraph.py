@@ -58,12 +58,16 @@ class BreakableACLGraphWrapper(BreakableCUDAGraphWrapper):
     ) -> Any:
         forward_context = get_forward_context()
         is_full_capture = forward_context.cudagraph_runtime_mode == CUDAGraphMode.FULL
+        prev_capturing = forward_context.capturing
         if is_full_capture:
             # Ascend FULL graph attention creates task groups and records the
             # mutable graph parameters only while this flag is set.
             forward_context.capturing = True
 
-        output = super()._capture(entry, args, kwargs)
+        try:
+            output = super()._capture(entry, args, kwargs)
+        finally:
+            forward_context.capturing = prev_capturing
 
         if get_ascend_config().ascend_compilation_config.enable_super_kernel:
             capture = entry.capture
