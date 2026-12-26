@@ -32,6 +32,7 @@ import torch
 from vllm import SamplingParams
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
 from vllm.utils.hashing import sha256
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.output import KVConnectorBlockState, NewRequestData
@@ -2181,7 +2182,7 @@ class TestKVPoolSchedulerUpdateFinished(unittest.TestCase):
 
 @pytest.mark.parametrize(
     ("hisparse", "finished", "should_recompute"),
-    [(True, False, True), (False, False, False), (True, True, False)],
+    [(True, False, True), (False, False, True), (True, True, False)],
     ids=["hisparse-recompute", "ordinary-store", "late-abort"],
 )
 def test_failed_hisparse_import_skips_repeated_get(hisparse, finished, should_recompute):
@@ -2222,6 +2223,350 @@ def test_failed_hisparse_import_skips_repeated_get(hisparse, finished, should_re
     assert not scheduler._failed_external_load_req_ids
     # The failure record is scoped to that request's lifetime.
     assert scheduler.get_num_new_matched_tokens(request, 0) == (256, True)
+
+
+def test_failed_single_group_load_skips_repeated_get():
+    """The ordinary store fails a one-group load through the per-block channel.
+    A key stays visible to lookup while its GET fails, and Core reschedules the
+    request with zero computed tokens right after: the same hit must not be
+    offered again, or the request reloads and fails every step."""
+    config = make_config()
+    config.kv_transfer_config.kv_connector_extra_config["load_async"] = True
+    scheduler = KVPoolScheduler(config, use_layerwise=False, kv_cache_config=make_resolved_cache_config(config))
+    scheduler.client = MagicMock(closed=False)
+    scheduler.client.lookup.return_value = StoreLookupResult(256)
+    request = SimpleNamespace(
+        request_id="req",
+        num_tokens=512,
+        prompt_token_ids=list(range(512)),
+        block_hashes=[b"key"] * 32,
+        is_finished=MagicMock(return_value=False),
+    )
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (256, True)
+    blocks = MagicMock()
+    blocks.get_block_ids.return_value = ([1, 2, 3, 4],)
+    scheduler.update_state_after_alloc(request, blocks, 256)
+
+    # A block of another request fails first: this request keeps its hit.
+    scheduler.update_connector_output(KVConnectorOutput(invalid_block_ids={99}))
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (256, True)
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (256, True)
+
+    # The load of this request's block 3 fails and the receive completes.
+    scheduler.update_connector_output(KVConnectorOutput(finished_recving={"req"}, invalid_block_ids={3}))
+    assert not scheduler._async_loading_req_ids
+    assert scheduler._failed_external_load_req_ids == {"req"}
+    lookups = scheduler.client.lookup.call_count
+    for _ in range(3):
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
+    assert scheduler.client.lookup.call_count == lookups
+
+    # Another request with the same prompt is still served from the store.
+    peer_request = SimpleNamespace(**vars(request))
+    peer_request.request_id = "peer"
+    assert scheduler.get_num_new_matched_tokens(peer_request, 0) == (256, True)
+
+    # The record dies with the request.
+    scheduler.request_finished_all_groups(request, ([1, 2, 3, 4],))
+    assert not scheduler._failed_external_load_req_ids
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (256, True)
+
+
+def _make_async_scheduler(layout: str, *, block_size: int = 16, hit: int = 256, load_async: bool = True):
+    config = make_config(kv_role="kv_both", extra_config={"load_async": load_async}, block_size=block_size)
+    config.scheduler_config.disable_hybrid_kv_cache_manager = False
+    attention = lambda: FullAttentionSpec(block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32)
+    if layout == "single":
+        groups = [KVCacheGroupSpec(["layer.0"], attention())]
+    elif layout == "two_attention":
+        groups = [KVCacheGroupSpec(["layer.0"], attention()), KVCacheGroupSpec(["layer.1"], attention())]
+    elif layout == "attention_mamba":
+        groups = [
+            KVCacheGroupSpec(["layer.0"], attention()),
+            KVCacheGroupSpec(
+                ["layer.1"],
+                LegacyMambaSpec(
+                    shapes=((4,),),
+                    dtypes=(torch.float32,),
+                    block_size=block_size,
+                    mamba_cache_mode="align",
+                ),
+            ),
+        ]
+    else:
+        raise AssertionError(layout)
+    plan = KVCacheConfig(num_blocks=64, kv_cache_tensors=[], kv_cache_groups=groups)
+    scheduler = KVPoolScheduler(
+        config,
+        use_layerwise=False,
+        kv_cache_config=make_resolved_cache_config(config, plan),
+    )
+    scheduler.client = MagicMock(closed=False)
+    scheduler.client.lookup.return_value = StoreLookupResult(hit_length=hit)
+    return scheduler
+
+
+def _make_async_request(request_id: str, *, num_tokens: int = 128, num_hashes: int = 16):
+    return SimpleNamespace(
+        request_id=request_id,
+        num_tokens=num_tokens,
+        prompt_token_ids=list(range(num_tokens)),
+        block_hashes=[b"h"] * num_hashes,
+        is_finished=MagicMock(return_value=False),
+    )
+
+
+def _scheduler_output(*, finished=(), preempted=()):
+    return SimpleNamespace(
+        finished_req_ids=set(finished),
+        preempted_req_ids=set(preempted),
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=SimpleNamespace(req_ids=[]),
+        kv_connector_block_state=None,
+    )
+
+
+def _blocks(*groups: list[int]) -> MagicMock:
+    blocks = MagicMock()
+    blocks.get_block_ids.return_value = tuple(groups)
+    return blocks
+
+
+@pytest.mark.parametrize("layout", ["two_attention", "attention_mamba"])
+def test_multi_group_failed_recving_blocks_only_failed_request(layout):
+    scheduler = _make_async_scheduler(layout)
+    request = _make_async_request("req")
+    peer = _make_async_request("peer")
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (256, True)
+    scheduler.update_state_after_alloc(request, _blocks([1, 2, 3, 4], [5, 6, 7, 8]), 256)
+    assert scheduler.get_num_new_matched_tokens(peer, 0) == (256, True)
+    scheduler.update_state_after_alloc(peer, _blocks([9, 10, 11, 12], [13, 14, 15, 16]), 256)
+    assert scheduler._async_load_destination_blocks == {}
+
+    scheduler.update_connector_output(KVConnectorOutput(failed_recving={"req"}, finished_recving={"req"}))
+    assert scheduler._failed_external_load_req_ids == {"req"}
+    assert "req" not in scheduler._async_loading_req_ids
+    assert "peer" in scheduler._async_loading_req_ids
+
+    lookups = scheduler.client.lookup.call_count
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
+    assert scheduler.client.lookup.call_count == lookups
+    scheduler.update_connector_output(KVConnectorOutput(finished_recving={"peer"}))
+    assert scheduler._failed_external_load_req_ids == {"req"}
+
+    fresh = _make_async_request("fresh")
+    assert scheduler.get_num_new_matched_tokens(fresh, 0) == (256, True)
+    scheduler.request_finished_all_groups(request, ([1, 2, 3, 4], [5, 6, 7, 8]))
+    assert scheduler._failed_external_load_req_ids == set()
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (256, True)
+
+
+def test_failed_recving_without_finished_keeps_marker_until_request_end():
+    scheduler = _make_async_scheduler("two_attention")
+    request = _make_async_request("req")
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (256, True)
+    scheduler.update_state_after_alloc(request, _blocks([1, 2, 3, 4], [5, 6, 7, 8]), 256)
+
+    scheduler.update_connector_output(KVConnectorOutput(failed_recving={"req"}))
+    assert scheduler._failed_external_load_req_ids == {"req"}
+    assert "req" in scheduler._async_loading_req_ids
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
+    scheduler.update_connector_output(KVConnectorOutput(finished_recving={"req"}))
+    assert scheduler._failed_external_load_req_ids == {"req"}
+    assert not scheduler._async_loading_req_ids
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
+
+    scheduler.request_finished(request, [1, 2, 3, 4])
+    assert not scheduler._failed_external_load_req_ids
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (256, True)
+
+
+def test_single_group_destination_range_and_null_sentinel():
+    scheduler = _make_async_scheduler("single", hit=80)
+    request = _make_async_request("req")
+    assert scheduler.get_num_new_matched_tokens(request, 32) == (48, True)
+    # Local prefix blocks 10, 11; destination slice index 2..4 is [0, 12, 13];
+    # blocks 14 and 15 are beyond the external hit.
+    scheduler.update_state_after_alloc(request, _blocks([10, 11, 0, 12, 13, 14, 15]), 48)
+    assert scheduler._async_load_destination_blocks["req"] == {12, 13}
+
+    for invalid in ({NULL_BLOCK_ID}, {10, 11, 14, 15, 99}):
+        scheduler.update_connector_output(KVConnectorOutput(invalid_block_ids=invalid))
+        assert not scheduler._failed_external_load_req_ids
+
+    scheduler.update_connector_output(
+        KVConnectorOutput(finished_recving={"req"}, invalid_block_ids={NULL_BLOCK_ID, 13})
+    )
+    assert scheduler._failed_external_load_req_ids == {"req"}
+    assert scheduler._async_load_destination_blocks == {}
+    lookups = scheduler.client.lookup.call_count
+    assert scheduler.get_num_new_matched_tokens(request, 32) == (0, False)
+    assert scheduler.client.lookup.call_count == lookups
+    scheduler.request_finished(request, [10, 11, 0, 12, 13, 14, 15])
+    assert scheduler.get_num_new_matched_tokens(request, 32) == (48, True)
+
+
+@pytest.mark.parametrize(
+    ("computed,hit,expected,excluded"),
+    [
+        (32, 79, {12, 13, 14}, {11, 15}),
+        (33, 81, {12, 13, 14, 15}, {11, 16}),
+    ],
+)
+def test_single_group_partial_and_full_hit_minus_one_boundaries(computed, hit, expected, excluded):
+    scheduler = _make_async_scheduler("single", hit=hit)
+    request = _make_async_request("req")
+    assert scheduler.get_num_new_matched_tokens(request, computed) == (hit - computed, True)
+    scheduler.update_state_after_alloc(request, _blocks([10, 11, 12, 13, 14, 15, 16]), hit - computed)
+    assert scheduler._async_load_destination_blocks["req"] == expected
+    scheduler.update_connector_output(KVConnectorOutput(invalid_block_ids=excluded))
+    assert not scheduler._failed_external_load_req_ids
+    scheduler.update_connector_output(KVConnectorOutput(invalid_block_ids={max(expected)}))
+    assert scheduler._failed_external_load_req_ids == {"req"}
+
+
+def test_shared_local_prefix_does_not_mark_healthy_peer():
+    scheduler = _make_async_scheduler("single", hit=80)
+    request = _make_async_request("req")
+    peer = _make_async_request("peer")
+    for item, blocks in ((request, [9, 30, 31, 32, 33]), (peer, [9, 40, 41, 42, 43])):
+        assert scheduler.get_num_new_matched_tokens(item, 32) == (48, True)
+        scheduler.update_state_after_alloc(item, _blocks(blocks), 48)
+    assert scheduler._async_load_destination_blocks == {"req": {31, 32, 33}, "peer": {41, 42, 43}}
+
+    scheduler.update_connector_output(KVConnectorOutput(invalid_block_ids={9, 33}))
+    assert scheduler._failed_external_load_req_ids == {"req"}
+    assert "peer" in scheduler._async_load_destination_blocks
+    scheduler.update_connector_output(KVConnectorOutput(finished_recving={"peer"}))
+    assert scheduler._failed_external_load_req_ids == {"req"}
+    assert scheduler.get_num_new_matched_tokens(peer, 32) == (48, True)
+
+
+def test_zero_external_allocation_and_sync_load_have_no_destination_record():
+    scheduler = _make_async_scheduler("single", hit=32)
+    request = _make_async_request("req")
+    assert scheduler.get_num_new_matched_tokens(request, 32) == (0, False)
+    scheduler.update_state_after_alloc(request, _blocks([1, 2, 3, 4]), 0)
+    scheduler.update_connector_output(KVConnectorOutput(invalid_block_ids={1, 2, 3, 4}))
+    assert scheduler._async_load_destination_blocks == {}
+    assert not scheduler._failed_external_load_req_ids
+
+    sync = _make_async_scheduler("single", hit=80, load_async=False)
+    sync_request = _make_async_request("sync")
+    assert sync.get_num_new_matched_tokens(sync_request, 32) == (48, False)
+    sync.update_state_after_alloc(sync_request, _blocks([10, 11, 12, 13, 14, 15]), 48)
+    sync.update_connector_output(KVConnectorOutput(invalid_block_ids={12, 13}))
+    assert sync._async_load_destination_blocks == {}
+    assert not sync._failed_external_load_req_ids
+
+
+@pytest.mark.parametrize("termination", ["build", "request_finished", "request_finished_all_groups"])
+def test_failure_marker_cleanup_all_termination_paths(termination):
+    scheduler = _make_async_scheduler("single", hit=80)
+    request = _make_async_request("req")
+    assert scheduler.get_num_new_matched_tokens(request, 32) == (48, True)
+    scheduler.update_state_after_alloc(request, _blocks([10, 11, 12, 13, 14, 15]), 48)
+    scheduler.update_connector_output(KVConnectorOutput(invalid_block_ids={14}))
+    assert scheduler._failed_external_load_req_ids == {"req"}
+    assert scheduler._async_load_destination_blocks["req"] == {12, 13, 14}
+
+    if termination == "build":
+        scheduler.build_connector_meta(_scheduler_output(finished={"req"}))
+    elif termination == "request_finished":
+        scheduler.request_finished(request, [10, 11, 12, 13, 14, 15])
+    else:
+        scheduler.request_finished_all_groups(request, ([10, 11, 12, 13, 14, 15],))
+    assert not scheduler._failed_external_load_req_ids
+    assert scheduler._async_load_destination_blocks == {}
+    assert scheduler.get_num_new_matched_tokens(request, 32) == (48, True)
+
+
+def test_preemption_keeps_marker_and_discards_old_destination():
+    scheduler = _make_async_scheduler("single", hit=80)
+    request = _make_async_request("req")
+    assert scheduler.get_num_new_matched_tokens(request, 32) == (48, True)
+    scheduler.update_state_after_alloc(request, _blocks([10, 11, 12, 13, 14, 15]), 48)
+    scheduler.build_connector_meta(_scheduler_output())
+    scheduler.update_connector_output(KVConnectorOutput(invalid_block_ids={14}))
+    assert scheduler._failed_external_load_req_ids == {"req"}
+    assert scheduler._async_load_destination_blocks["req"] == {12, 13, 14}
+
+    scheduler.build_connector_meta(_scheduler_output(preempted={"req"}))
+    assert scheduler._failed_external_load_req_ids == {"req"}
+    assert scheduler._async_load_destination_blocks == {}
+    assert scheduler.get_num_new_matched_tokens(request, 32) == (0, False)
+    scheduler.request_finished(request, [10, 11, 12, 13, 14, 15])
+    assert scheduler.get_num_new_matched_tokens(request, 32) == (48, True)
+
+
+def test_same_step_preempt_readmit_preserves_new_destination():
+    scheduler = _make_async_scheduler("single", hit=80)
+    request = _make_async_request("req")
+    assert scheduler.get_num_new_matched_tokens(request, 32) == (48, True)
+    scheduler.update_state_after_alloc(request, _blocks([10, 11, 12, 13, 14, 15]), 48)
+    assert scheduler._async_load_destination_blocks["req"] == {12, 13, 14}
+    assert scheduler.get_num_new_matched_tokens(request, 32) == (48, True)
+    scheduler.update_state_after_alloc(request, _blocks([20, 21, 22, 23, 24, 25]), 48)
+    assert scheduler._async_load_destination_blocks["req"] == {22, 23, 24}
+
+    scheduler.build_connector_meta(_scheduler_output(preempted={"req"}))
+    assert scheduler._async_load_destination_blocks["req"] == {22, 23, 24}
+    scheduler.update_connector_output(KVConnectorOutput(invalid_block_ids={14}))
+    assert not scheduler._failed_external_load_req_ids
+    scheduler.update_connector_output(KVConnectorOutput(invalid_block_ids={24}))
+    assert scheduler._failed_external_load_req_ids == {"req"}
+
+
+def test_abort_late_failure_does_not_resurrect_marker():
+    scheduler = _make_async_scheduler("single", hit=80)
+    request = _make_async_request("req")
+    assert scheduler.get_num_new_matched_tokens(request, 32) == (48, True)
+    scheduler.update_state_after_alloc(request, _blocks([10, 11, 12, 13, 14, 15]), 48)
+    scheduler.build_connector_meta(_scheduler_output(finished={"req"}))
+    assert not scheduler._failed_external_load_req_ids
+    assert scheduler._async_load_destination_blocks == {}
+
+    scheduler.update_connector_output(
+        KVConnectorOutput(failed_recving={"req"}, finished_recving={"req"}, invalid_block_ids={14})
+    )
+    assert not scheduler._failed_external_load_req_ids
+    assert scheduler._async_load_destination_blocks == {}
+    healthy = _make_async_request("healthy")
+    assert scheduler.get_num_new_matched_tokens(healthy, 32) == (48, True)
+    scheduler.update_state_after_alloc(healthy, _blocks([30, 31, 32, 33, 34, 35]), 48)
+    scheduler.update_connector_output(KVConnectorOutput(finished_recving={"healthy"}))
+    assert not scheduler._failed_external_load_req_ids
+
+
+def test_tp_aggregation_failure_marks_only_active_request():
+    scheduler = _make_async_scheduler("two_attention")
+    request = _make_async_request("req")
+    peer = _make_async_request("peer")
+    for item, blocks in ((request, ([1, 2, 3, 4], [5, 6, 7, 8])), (peer, ([9, 10, 11, 12], [13, 14, 15, 16]))):
+        assert scheduler.get_num_new_matched_tokens(item, 0) == (256, True)
+        scheduler.update_state_after_alloc(item, _blocks(*blocks), 256)
+    aggregator = KVOutputAggregator(expected_finished_count=2)
+    outputs = [
+        SimpleNamespace(kv_connector_output=KVConnectorOutput(failed_recving={"req"}, finished_recving={"req"})),
+        SimpleNamespace(kv_connector_output=KVConnectorOutput(finished_recving={"req"})),
+    ]
+    completed = aggregator.aggregate(outputs).kv_connector_output
+    scheduler.update_connector_output(completed)
+    assert scheduler._failed_external_load_req_ids == {"req"}
+    assert "peer" in scheduler._async_loading_req_ids
+
+
+def test_reset_store_clears_failed_marker_after_preconditions_hold():
+    scheduler = _make_async_scheduler("single", hit=80)
+    request = _make_async_request("req")
+    assert scheduler.get_num_new_matched_tokens(request, 32) == (48, True)
+    scheduler.update_state_after_alloc(request, _blocks([10, 11, 12, 13, 14, 15]), 48)
+    scheduler.update_connector_output(KVConnectorOutput(finished_recving={"req"}, invalid_block_ids={14}))
+    assert scheduler._failed_external_load_req_ids == {"req"}
+    scheduler.client.reset = MagicMock(return_value=True)
+    assert scheduler.reset_store()
+    assert not scheduler._failed_external_load_req_ids
+    assert scheduler._async_load_destination_blocks == {}
 
 
 @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
