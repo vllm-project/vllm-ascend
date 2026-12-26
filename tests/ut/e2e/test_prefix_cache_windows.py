@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import io
 import json
+import os
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
@@ -11,6 +14,7 @@ import yaml
 
 from tests.e2e.common import prefix_cache as apc
 from tests.e2e.common.multi_node.external_dp.external_dp_config import ExternalDPConfig, ExternalDPConfigLoader
+from tools import kimi31_nightly_helper as helper
 from tools.aisbench import AisbenchRunner, get_TTFT
 
 CONFIG = (
@@ -51,7 +55,14 @@ class TestCacheWindows(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, "P cold|P local"):
                 apc.validate_prefix_cache_window(window(minimum - 1 if minimum else 1), options)
             for role, family in (("P", "prefix_cache"), ("D", "external_prefix_cache")):
-                for field, value in (("queries", 0), ("queries", None), ("hits", None), ("hits", 101)):
+                for field, value in (
+                    ("queries", 0),
+                    ("queries", None),
+                    ("hits", None),
+                    ("hits", 101),
+                    ("queries", float("inf")),
+                    ("hits", float("nan")),
+                ):
                     report = window(minimum)
                     report[role][f"{family}_{field}_total"] = value
                     with self.assertRaises(AssertionError):
@@ -75,72 +86,121 @@ class TestCacheWindows(unittest.TestCase):
                             apc.validate_prefix_cache_window(report, options)
 
     def test_only_formal_benchmarks_have_matching_commands(self):
-        hooks = [c for c in self.cases if c["case_type"] == "curl_cmd" and "prefix_cache" in str(c["cmds"])]
-        self.assertEqual(len(hooks), 10)
         self.assertEqual([c for c in self.cases if "prefix_cache_validation" in c], self.formal)
-        for case in self.formal:
+        for case, (name, *_) in zip(self.formal, helper.ROUNDS, strict=True):
             index = self.cases.index(case)
-            for offset, action in ((-1, "snapshot"), (1, "validate")):
-                hook = self.cases[index + offset]
-                self.assertIn(hook, hooks)
-                self.assertEqual(
-                    hook["cmds"], [f"python3 -m tests.e2e.common.prefix_cache {action} {case['benchmark_name']}"]
-                )
+            before = [f"python3 -m tools.kimi31_nightly_helper snapshot {name} before"]
+            if case["max_out_len"] > 1:
+                before.append(f"python3 -m tests.e2e.common.prefix_cache spec-snapshot {name}")
+            self.assertEqual(self.cases[index - 1]["cmds"], before)
+            self.assertEqual(
+                self.cases[index + 1]["cmds"],
+                [
+                    f"python3 -m tools.kimi31_nightly_helper snapshot {name} after",
+                    f"python3 -m tests.e2e.common.prefix_cache validate-report {case['benchmark_name']}",
+                ],
+            )
 
-    def test_cli_saves_cache_deltas_without_reading_aisbench_artifacts(self):
-        name = self.formal[-1]["benchmark_name"]
+    def setUp(self):
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
 
-        def metrics(hits):
-            for phase in (0, 1):
-                for values in window(hits).values():
-                    yield "".join(f'vllm:{key}{{engine="0"}} {1000 + phase * v}\n' for key, v in values.items())
+    def prepare_window(self, name):
+        root = Path(self.stack.enter_context(TemporaryDirectory()))
+        config = ExternalDPConfigLoader.from_yaml(str(CONFIG), cluster_ips=["192.0.2.1", "192.0.2.2"])
+        dataset = root / f"{name}_formal"
+        dataset.mkdir()
+        (dataset / "test.jsonl").touch()
+        case = next(c for c in config.benchmark_cases if c["benchmark_name"] == f"perf_kimi31_{name}_formal")
+        case["dataset_path"] = str(dataset)
+        self.stack.enter_context(patch.object(ExternalDPConfigLoader, "from_yaml", return_value=config))
+        self.stack.enter_context(patch.object(helper, "WORK_ROOT", root))
+        self.stack.enter_context(patch.object(helper, "OUTPUT_ROOT", root / "kimi31-cache"))
+        self.stack.enter_context(patch.object(helper, "get_cluster_ips", return_value=config.cluster_ips))
+        self.stack.enter_context(patch.object(apc, "OUTPUT_ROOT", root))
+        return case["benchmark_name"]
 
-        with (
-            TemporaryDirectory() as tmp,
-            patch.object(apc, "OUTPUT_ROOT", Path(tmp)),
-            patch.object(ExternalDPConfigLoader, "from_yaml", return_value=self.config),
-            patch.object(apc, "fetch_metrics") as fetch,
-        ):
-            for hits in (95, 94):
-                fetch.side_effect = metrics(hits)
-                apc.run_prefix_cache_command("snapshot", name)
-                if hits == 95:
-                    apc.run_prefix_cache_command("validate", name)
-                else:
-                    with self.assertRaisesRegex(AssertionError, "P local hit rate"):
-                        apc.run_prefix_cache_command("validate", name)
-                report = json.loads((Path(tmp) / "kimi31-cache/s5_r1.json").read_text())
+    def test_helper_report_and_decode_only_speculation(self):
+        for name, hits in (("s1_r1", 0), ("s2_r1", 85), ("s3_r1", 0), ("s4_r1", 90), ("s5_r1", 95)):
+            benchmark = self.prepare_window(name)
+
+            def metrics(values, phase):
+                return "".join(f'vllm:{key}{{engine="0"}} {1000 + phase * v}\n' for key, v in values.items())
+
+            samples = [
+                io.BytesIO(metrics(values, phase).encode()) for phase in (0, 1) for values in window(hits).values()
+            ]
+            with (
+                patch.object(helper, "urlopen", side_effect=samples) as scrape,
+                patch.object(apc, "fetch_metrics") as spec,
+            ):
+                spec.side_effect = [metrics(window(hits)["D"], phase) for phase in (0, 1)]
+                helper.snapshot(name, "before")
+                if name in ("s4_r1", "s5_r1"):
+                    apc.run_prefix_cache_command("spec-snapshot", name)
+                helper.snapshot(name, "after")
+                path = helper.OUTPUT_ROOT / f"{name}.json"
+                original = json.loads(path.read_text())
+                apc.run_prefix_cache_command("validate-report", benchmark)
+                report = json.loads(path.read_text())
                 self.assertEqual(report["P"]["prefix_cache_hit_rate"], hits / 100)
-                self.assertEqual(report["D"]["spec_decode_num_accepted_tokens_total"], 7)
+                self.assertEqual(scrape.call_count, 4)
+                if name in ("s4_r1", "s5_r1"):
+                    self.assertEqual([c.args[0].host for c in spec.call_args_list], ["192.0.2.2"] * 2)
+                    self.assertEqual(report["D"]["spec_decode_num_accepted_tokens_total"], 7)
+                else:
+                    spec.assert_not_called()
+                    self.assertEqual(report, original)
                 with self.assertRaises(FileNotFoundError):
-                    apc.run_prefix_cache_command("validate", name)
-            self.assertEqual([c.args[0].host for c in fetch.call_args_list], ["192.0.2.1", "192.0.2.2"] * 4)
+                    apc.run_prefix_cache_command("validate-report", benchmark)
 
-    def test_failed_snapshot_invalidates_previous_baseline(self):
-        name = self.formal[0]["benchmark_name"]
-        with (
-            TemporaryDirectory() as tmp,
-            patch.object(apc, "OUTPUT_ROOT", Path(tmp)),
-            patch.object(ExternalDPConfigLoader, "from_yaml", return_value=self.config),
-            patch.object(apc, "capture_prefix_cache_metrics", side_effect=[{}, TimeoutError()]),
-        ):
-            apc.run_prefix_cache_command("snapshot", name)
+    def test_stale_helper_snapshot_and_report_fail(self):
+        benchmark = self.prepare_window("s2_r1")
+        checkpoint = helper.WORK_ROOT / "s2_r1_before.json"
+        report = helper.OUTPUT_ROOT / "s2_r1.json"
+        report.parent.mkdir()
+        report.write_text(json.dumps(window(90)))
+        checkpoint.write_text('{"time": 1}')
+        os.utime(checkpoint, (1, 1))
+        with self.assertRaisesRegex(AssertionError, "Stale cache snapshot"):
+            apc.run_prefix_cache_command("validate-report", benchmark)
+        checkpoint.touch()
+        os.utime(report, (1, 1))
+        with self.assertRaisesRegex(AssertionError, "Stale cache report"):
+            apc.run_prefix_cache_command("validate-report", benchmark)
+
+    def test_spec_snapshot_is_bound_to_helper_and_invalidated_before_fetch(self):
+        name = "s4_r1"
+        benchmark = self.prepare_window(name)
+        checkpoint = helper.WORK_ROOT / "s4_r1_before.json"
+        checkpoint.write_text('{"time": 1}')
+        report = helper.OUTPUT_ROOT / "s4_r1.json"
+        with patch.object(apc, "fetch_metrics", side_effect=["", "", TimeoutError()]):
+            apc.run_prefix_cache_command("spec-snapshot", name)
+            checkpoint.write_text('{"time": 2}')
+            report.write_text(json.dumps(window(95)))
+            with self.assertRaisesRegex(AssertionError, "identity changed"):
+                apc.run_prefix_cache_command("validate-report", benchmark)
+            checkpoint.write_text('{"time": 3}')
+            apc.run_prefix_cache_command("spec-snapshot", name)
             with self.assertRaises(TimeoutError):
-                apc.run_prefix_cache_command("snapshot", name)
+                apc.run_prefix_cache_command("spec-snapshot", name)
+            report.write_text(json.dumps(window(95)))
             with self.assertRaises(FileNotFoundError):
-                apc.run_prefix_cache_command("validate", name)
+                apc.run_prefix_cache_command("validate-report", benchmark)
 
-    def test_invalid_deltas_leave_evidence_and_fail(self):
-        options = self.formal[-1]["prefix_cache_validation"]
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "window.json"
-            for end in (9, float("inf"), float("nan"), None):
-                before = {"P": {"vllm:prefix_cache_hits_total": 10, "vllm:prefix_cache_queries_total": 0}, "D": {}}
-                after = {"P": {"vllm:prefix_cache_hits_total": end, "vllm:prefix_cache_queries_total": 100}, "D": {}}
-                report = apc.save_prefix_cache_window(before, after, 1.0, path)
-                self.assertIsNone(json.loads(path.read_text())["P"]["prefix_cache_hits_total"])
-                with self.assertRaisesRegex(AssertionError, "missing or reset"):
-                    apc.validate_prefix_cache_window(report, options)
+    def test_reset_spec_counters_leave_failure_evidence(self):
+        name = "s5_r1"
+        benchmark = self.prepare_window(name)
+        (helper.WORK_ROOT / "s5_r1_before.json").write_text('{"time": 1}')
+        report = helper.OUTPUT_ROOT / "s5_r1.json"
+        key = "spec_decode_num_drafts_total"
+        with patch.object(apc, "fetch_metrics", side_effect=[f"vllm:{key} 8\n", f"vllm:{key} 7\n"]):
+            apc.run_prefix_cache_command("spec-snapshot", name)
+            report.write_text(json.dumps(window(95)))
+            with self.assertRaisesRegex(AssertionError, "invalid speculative"):
+                apc.run_prefix_cache_command("validate-report", benchmark)
+            self.assertIsNone(json.loads(report.read_text())["D"][key])
 
     def test_reject_invalid_scope_or_thresholds(self):
         valid = self.formal[0]["prefix_cache_validation"]

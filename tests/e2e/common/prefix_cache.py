@@ -3,7 +3,6 @@ import json
 from dataclasses import dataclass
 from math import ceil, isfinite
 from pathlib import Path
-from time import monotonic
 from typing import Any
 from uuid import uuid4
 
@@ -329,57 +328,12 @@ def run_single_node_prefix_cache_test(config: Any, server: Any) -> None:
     check_local_prefix_cache(server, config.model, **(config.extra_config.get("prefix_cache_args") or {}))
 
 
-LOCAL_CACHE_METRICS = ("vllm:prefix_cache_queries_total", "vllm:prefix_cache_hits_total")
-EXTERNAL_CACHE_METRICS = ("vllm:external_prefix_cache_queries_total", "vllm:external_prefix_cache_hits_total")
 OUTPUT_ROOT = Path("outputs")
 _SPEC_METRICS = (
-    "vllm:spec_decode_num_drafts_total",
-    "vllm:spec_decode_num_draft_tokens_total",
-    "vllm:spec_decode_num_accepted_tokens_total",
+    "spec_decode_num_drafts_total",
+    "spec_decode_num_draft_tokens_total",
+    "spec_decode_num_accepted_tokens_total",
 )
-_WINDOW_METRICS = (*LOCAL_CACHE_METRICS, *EXTERNAL_CACHE_METRICS, "vllm:num_preemptions_total", *_SPEC_METRICS)
-
-
-def parse_apc_counters(content: str, names: tuple[str, ...], *, strict: bool = True) -> dict[str, float]:
-    """Aggregate Prometheus samples by name. Optional diagnostics may be absent on one role."""
-    values: dict[str, float] = {}
-    for family in text_string_to_metric_families(content):
-        for sample in family.samples:
-            if sample.name in names:
-                value = sample.value
-                if not isfinite(value) or value < 0:
-                    if strict:
-                        raise AssertionError(f"Invalid metric {sample.name}")
-                    value = float("nan")
-                values[sample.name] = values.get(sample.name, 0.0) + value
-    if strict:
-        assert all(name in values for name in names), f"Missing APC counters: {sorted(set(names) - values.keys())}"
-    return values
-
-
-def counter_deltas(
-    before: dict, after: dict, urls: tuple[str, ...], names: tuple[str, ...], *, strict: bool = True
-) -> dict[str, float]:
-    """Check each endpoint before summing. Omit invalid deltas from diagnostic snapshots."""
-    deltas = {}
-    for name in names:
-        total = 0.0
-        for url in urls:
-            start, end = before[url].get(name), after[url].get(name)
-            if start is None or end is None or not (0 <= start <= end and isfinite(end)):
-                if strict:
-                    raise AssertionError(f"Counter reset or missing at {url}: {name}")
-                break
-            total += end - start
-        else:
-            deltas[name] = total
-    return deltas
-
-
-def cache_hit_stats(deltas: dict, names: tuple[str, str]) -> dict:
-    queried, hit = (deltas[name] for name in names)
-    assert 0 <= hit <= queried, f"Invalid hit/query delta: {deltas}"
-    return {"queried_tokens": queried, "hit_tokens": hit, "hit_ratio": hit / queried if queried else None}
 
 
 def validate_prefix_cache_options(case_type: str, options: dict) -> Path:
@@ -405,99 +359,116 @@ def validate_prefix_cache_options(case_type: str, options: dict) -> Path:
     return path
 
 
-def capture_prefix_cache_metrics(servers: dict[str, Any]) -> dict[str, dict[str, float]]:
-    return {
-        role: parse_apc_counters(fetch_metrics(server), _WINDOW_METRICS, strict=False)
-        for role, server in servers.items()
-    }
-
-
-def save_prefix_cache_window(before: dict, after: dict, elapsed: float, report_path: Path) -> dict:
-    """Preserve the cache artifact, including evidence for failed checks."""
-    report: dict[str, Any] = {
-        "counter_window": "formal_aisbench_task_including_its_internal_warmup",
-        "wall_seconds": round(elapsed, 3),
-    }
-    for role in ("P", "D"):
-        deltas = counter_deltas(before, after, (role,), _WINDOW_METRICS, strict=False)
-        row = {name.removeprefix("vllm:"): deltas.get(name) for name in _WINDOW_METRICS}
-        for family in ("prefix_cache", "external_prefix_cache"):
-            queries, hits = row[f"{family}_queries_total"], row[f"{family}_hits_total"]
-            row[f"{family}_hit_rate"] = hits / queries if queries and hits is not None else None
-        report[role] = row
-    report_path.parent.mkdir(parents=True, exist_ok=True)
-    report_path.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-    return report
-
-
 def validate_prefix_cache_window(report: dict, options: dict) -> None:
-    """P-local reuse and D-external KV transfer are independent, even when D also has local hits."""
+    """Distinguish local Prefill reuse from the external KV received on Decode."""
 
-    def hit_rate(role: str, names: tuple[str, str]) -> float:
-        counters = {name: report[role].get(name.removeprefix("vllm:")) for name in names}
-        assert None not in counters.values(), f"{role} missing or reset APC counters: {counters}"
-        rate = cache_hit_stats(counters, names)["hit_ratio"]
-        assert rate is not None, f"{role} no cache queries: {counters}"
-        return rate
+    def hit_rate(role: str, family: str) -> float:
+        queries = report[role].get(f"{family}_queries_total")
+        hits = report[role].get(f"{family}_hits_total")
+        assert (
+            queries is not None and hits is not None and isfinite(queries) and 0 <= hits <= queries and queries > 0
+        ), f"{role} invalid {family} deltas: hits={hits}, queries={queries}"
+        return hits / queries
 
-    rate = hit_rate("P", LOCAL_CACHE_METRICS)
+    rate = hit_rate("P", "prefix_cache")
     if options.get("expect_cold"):
         assert rate == 0, f"P cold requests unexpectedly hit the prefix cache: {rate:.4%}"
     else:
         minimum = options["min_cache_hit_ratio"]
         assert rate >= minimum, f"P local hit rate {rate:.2%} below {minimum:.2%}"
     if options.get("require_external_hits"):
-        assert hit_rate("D", EXTERNAL_CACHE_METRICS) > 0, "D received no external KV tokens"
+        assert hit_rate("D", "external_prefix_cache") > 0, "D received no external KV tokens"
     if options.get("check_spec_decode"):
-        drafts, proposed, accepted = (report["D"].get(name.removeprefix("vllm:")) for name in _SPEC_METRICS)
-        assert drafts and proposed and accepted and 0 < drafts <= proposed and 0 < accepted <= proposed, (
-            f"D invalid speculative decoding deltas: drafts={drafts}, proposed={proposed}, accepted={accepted}"
-        )
+        drafts, proposed, accepted = (report["D"].get(name) for name in _SPEC_METRICS)
+        assert (
+            drafts
+            and proposed
+            and accepted
+            and isfinite(proposed)
+            and 0 < drafts <= proposed
+            and 0 < accepted <= proposed
+        ), f"D invalid speculative decoding deltas: drafts={drafts}, proposed={proposed}, accepted={accepted}"
 
 
-def run_prefix_cache_command(action: str, benchmark: str) -> None:
-    """Bracket an existing 1P1D AISBench case with two curl_cmd steps."""
+def _spec_counters(decode: Any) -> dict[str, float]:
+    totals: dict[str, float] = {}
+    for family in text_string_to_metric_families(fetch_metrics(decode)):
+        for sample in family.samples:
+            if not sample.name.startswith("vllm:"):
+                continue
+            name = sample.name.removeprefix("vllm:")
+            if name in _SPEC_METRICS:
+                assert isfinite(sample.value) and sample.value >= 0, f"Invalid D counter: {name}"
+                totals[name] = totals.get(name, 0.0) + sample.value
+    return totals
+
+
+def run_prefix_cache_command(action: str, name: str) -> None:
+    """Validate the existing helper report. Only long-output cases need extra Decode scrapes."""
     from tests.e2e.common.multi_node.external_dp.external_dp_config import ExternalDPConfigLoader, RankResolver
     from tests.e2e.common.multi_node.utils import ProxyServer
 
     config = ExternalDPConfigLoader.from_yaml()
-    case = next((item for item in config.benchmark_cases if item["benchmark_name"] == benchmark), None)
-    if case is None:
-        raise ValueError(f"Unknown benchmark: {benchmark}")
+    cases = [case for case in config.benchmark_cases if "prefix_cache_validation" in case]
+    if action == "spec-snapshot":
+        matches = [case for case in cases if Path(case["prefix_cache_validation"]["report"]).stem == name]
+    else:
+        matches = [case for case in cases if case["benchmark_name"] == name]
+    if len(matches) != 1:
+        raise ValueError(f"Expected one configured prefix cache window for {name}")
+    case = matches[0]
     options = case["prefix_cache_validation"]
-    report = validate_prefix_cache_options(case["case_type"], options)
-    state = report.with_suffix(".before.json")
-    artifact = case["benchmark_artifact_name"]
-    # The runner continues to the next command on failure. Never pair a failed snapshot with an older run.
-    if action == "snapshot":
-        state.unlink(missing_ok=True)
-
+    path = validate_prefix_cache_options(case["case_type"], options)
     ranks = RankResolver(config).resolve()
     if len(ranks) != 2 or {rank.role for rank in ranks} != {"prefiller", "decoder"}:
         raise ValueError("prefix_cache_validation requires one Prefill and one Decode endpoint")
-    servers = {"P" if r.role == "prefiller" else "D": ProxyServer(r.host, r.port) for r in ranks}
-    endpoints = {role: server.url_root for role, server in servers.items()}
-    if endpoints["P"] == endpoints["D"]:
+    if len({(r.host, r.port) for r in ranks}) != 2:
         raise ValueError("Prefill and Decode metrics endpoints must be distinct")
 
-    if action == "snapshot":
-        counters = capture_prefix_cache_metrics(servers)
-        snapshot = dict(artifact=artifact, endpoints=endpoints, counters=counters, start=monotonic())
+    # prepare rewrites the formal dataset before every run. A failed helper scrape can leave an old checkpoint.
+    dataset = Path(case["dataset_path"])
+    if dataset.name != f"{path.stem}_formal":
+        raise ValueError(f"Cache report {path} does not match the formal dataset {dataset}")
+    checkpoint = dataset.parent / f"{path.stem}_before.json"
+    baseline_time = checkpoint.stat().st_mtime_ns
+    assert baseline_time >= (dataset / "test.jsonl").stat().st_mtime_ns, f"Stale cache snapshot for {name}"
+
+    before_time = json.loads(checkpoint.read_text(encoding="utf-8"))["time"]
+    if action == "validate-report":
+        assert path.stat().st_mtime_ns >= baseline_time, f"Stale cache report for {name}"
+        report = json.loads(path.read_text(encoding="utf-8"))
+        checkpoint.unlink()
+        if not options.get("check_spec_decode"):
+            validate_prefix_cache_window(report, options)
+            return
+    elif action != "spec-snapshot" or not options.get("check_spec_decode"):
+        raise ValueError(f"Invalid action {action} for {name}")
+
+    rank = next(rank for rank in ranks if rank.role == "decoder")
+    decode = ProxyServer(rank.host, rank.port)
+    state = path.with_suffix(".spec.json")
+    identity = [case["benchmark_artifact_name"], decode.url_root, before_time]
+    if action == "spec-snapshot":
+        state.unlink(missing_ok=True)
+        counters = _spec_counters(decode)
         state.parent.mkdir(parents=True, exist_ok=True)
-        state.write_text(json.dumps(snapshot), encoding="utf-8")
+        state.write_text(json.dumps({"identity": identity, "counters": counters}), encoding="utf-8")
         return
 
-    snapshot = json.loads(state.read_text(encoding="utf-8"))
+    before = json.loads(state.read_text(encoding="utf-8"))
     state.unlink()
-    assert snapshot["artifact"] == artifact and snapshot["endpoints"] == endpoints, "APC snapshot identity changed"
-    after = capture_prefix_cache_metrics(servers)
-    window = save_prefix_cache_window(snapshot["counters"], after, monotonic() - snapshot["start"], report)
-    validate_prefix_cache_window(window, options)
+    assert before["identity"] == identity, f"Speculative snapshot identity changed for {name}"
+    after = _spec_counters(decode)
+    for key in _SPEC_METRICS:
+        start, end = before["counters"].get(key), after.get(key)
+        report["D"][key] = end - start if end is not None and start is not None and end >= start else None
+    path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    validate_prefix_cache_window(report, options)
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Check an existing 1P1D prefix cache window")
-    parser.add_argument("action", choices=("snapshot", "validate"))
-    parser.add_argument("benchmark")
+    parser = argparse.ArgumentParser(description="Check an existing 1P1D prefix cache report")
+    parser.add_argument("action", choices=("spec-snapshot", "validate-report"))
+    parser.add_argument("name", help="Round name for spec-snapshot or formal benchmark name for validate-report")
     args = parser.parse_args()
-    run_prefix_cache_command(args.action, args.benchmark)
+    run_prefix_cache_command(args.action, args.name)

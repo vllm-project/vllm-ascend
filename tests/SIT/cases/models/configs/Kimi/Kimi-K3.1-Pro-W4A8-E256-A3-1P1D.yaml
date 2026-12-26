@@ -201,7 +201,7 @@ benchmarks:
   kimi31_s1_r1_cache_before:
     case_type: curl_cmd
     cmds:
-      - python3 -m tests.e2e.common.prefix_cache snapshot perf_kimi31_s1_r1_formal
+      - 'python3 -m tools.kimi31_nightly_helper snapshot s1_r1 before'
   perf_kimi31_s1_r1_formal:
     <<: &kimi31_perf
       case_type: performance
@@ -226,7 +226,8 @@ benchmarks:
   kimi31_s1_r1_cache_after:
     case_type: curl_cmd
     cmds:
-      - python3 -m tests.e2e.common.prefix_cache validate perf_kimi31_s1_r1_formal
+      - 'python3 -m tools.kimi31_nightly_helper snapshot s1_r1 after'
+      - python3 -m tests.e2e.common.prefix_cache validate-report perf_kimi31_s1_r1_formal
 
   # Order 2: 128K_1_90prefix, shared 90% prefix warmed using distinct full prompts.
   perf_kimi31_s2_r1_warmup:
@@ -239,7 +240,7 @@ benchmarks:
   kimi31_s2_r1_cache_before:
     case_type: curl_cmd
     cmds:
-      - python3 -m tests.e2e.common.prefix_cache snapshot perf_kimi31_s2_r1_formal
+      - 'python3 -m tools.kimi31_nightly_helper snapshot s2_r1 before'
   perf_kimi31_s2_r1_formal:
     <<: *kimi31_perf
     request_conf: vllm_api_stream_chat_kimi31_s2_r1
@@ -256,13 +257,14 @@ benchmarks:
   kimi31_s2_r1_cache_after:
     case_type: curl_cmd
     cmds:
-      - python3 -m tests.e2e.common.prefix_cache validate perf_kimi31_s2_r1_formal
+      - 'python3 -m tools.kimi31_nightly_helper snapshot s2_r1 after'
+      - python3 -m tests.e2e.common.prefix_cache validate-report perf_kimi31_s2_r1_formal
 
   # Order 3: 128K_1_0prefix, cold cache on the shared-prefix dataset.
   kimi31_s3_r1_cache_before:
     case_type: curl_cmd
     cmds:
-      - python3 -m tests.e2e.common.prefix_cache snapshot perf_kimi31_s3_r1_formal
+      - 'python3 -m tools.kimi31_nightly_helper snapshot s3_r1 before'
   perf_kimi31_s3_r1_formal:
     <<: *kimi31_perf
     request_conf: vllm_api_stream_chat_kimi31_cold
@@ -279,7 +281,8 @@ benchmarks:
   kimi31_s3_r1_cache_after:
     case_type: curl_cmd
     cmds:
-      - python3 -m tests.e2e.common.prefix_cache validate perf_kimi31_s3_r1_formal
+      - 'python3 -m tools.kimi31_nightly_helper snapshot s3_r1 after'
+      - python3 -m tests.e2e.common.prefix_cache validate-report perf_kimi31_s3_r1_formal
 
   # Order 4: 16K_1K_near100prefix, warmed with one distinct prompt.
   perf_kimi31_s4_r1_warmup:
@@ -292,7 +295,8 @@ benchmarks:
   kimi31_s4_r1_cache_before:
     case_type: curl_cmd
     cmds:
-      - python3 -m tests.e2e.common.prefix_cache snapshot perf_kimi31_s4_r1_formal
+      - 'python3 -m tools.kimi31_nightly_helper snapshot s4_r1 before'
+      - python3 -m tests.e2e.common.prefix_cache spec-snapshot s4_r1
   perf_kimi31_s4_r1_formal:
     <<: *kimi31_perf
     request_conf: vllm_api_stream_chat_kimi31_s4_r1
@@ -312,7 +316,8 @@ benchmarks:
   kimi31_s4_r1_cache_after:
     case_type: curl_cmd
     cmds:
-      - python3 -m tests.e2e.common.prefix_cache validate perf_kimi31_s4_r1_formal
+      - 'python3 -m tools.kimi31_nightly_helper snapshot s4_r1 after'
+      - python3 -m tests.e2e.common.prefix_cache validate-report perf_kimi31_s4_r1_formal
 
   # Order 5: 128K_1K_near100prefix, warmed with one distinct prompt.
   perf_kimi31_s5_r1_warmup:
@@ -325,7 +330,8 @@ benchmarks:
   kimi31_s5_r1_cache_before:
     case_type: curl_cmd
     cmds:
-      - python3 -m tests.e2e.common.prefix_cache snapshot perf_kimi31_s5_r1_formal
+      - 'python3 -m tools.kimi31_nightly_helper snapshot s5_r1 before'
+      - python3 -m tests.e2e.common.prefix_cache spec-snapshot s5_r1
   perf_kimi31_s5_r1_formal:
     <<: *kimi31_perf
     request_conf: vllm_api_stream_chat_kimi31_s5_r1
@@ -344,7 +350,8 @@ benchmarks:
   kimi31_s5_r1_cache_after:
     case_type: curl_cmd
     cmds:
-      - python3 -m tests.e2e.common.prefix_cache validate perf_kimi31_s5_r1_formal
+      - 'python3 -m tools.kimi31_nightly_helper snapshot s5_r1 after'
+      - python3 -m tests.e2e.common.prefix_cache validate-report perf_kimi31_s5_r1_formal
   acc_gsm8k:
     case_type: accuracy
     dataset_path: /root/.cache/modelscope/hub/datasets/Ares8364/gsm8k
