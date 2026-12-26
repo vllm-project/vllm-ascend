@@ -28,6 +28,7 @@ from vllm.distributed import (
     tensor_model_parallel_all_reduce,
 )
 from vllm.forward_context import ForwardContext
+from vllm.lora.layers.base import BaseLayerWithLoRA
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoERouter
 from vllm.model_executor.layers.fused_moe.layer import MoERunner
 from vllm.model_executor.layers.fused_moe.router.zero_expert_router import ZeroExpertRouter
@@ -724,7 +725,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         """Prepare only the input needed by a pre-cast FP32 router gate."""
         gate = self.gate
         assert gate is not None
-        if not hasattr(gate, "weight_fp32"):
+        if isinstance(gate, BaseLayerWithLoRA) or not hasattr(gate, "weight_fp32"):
             return hidden_states
         return router_logits if router_logits.dtype == torch.float32 else hidden_states.float()
 
@@ -732,9 +733,9 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         """Apply the internal router gate to an already prepared input."""
         gate = self.gate
         assert gate is not None
-        # Gates without pre-cast FP32 weights keep their registered forward
-        # path and its dtype semantics.
-        if hasattr(gate, "weight_fp32"):
+        # Gates without pre-cast FP32 weights (or LoRA-wrapped gates) keep their
+        # registered forward path so adapter deltas are never bypassed.
+        if not isinstance(gate, BaseLayerWithLoRA) and hasattr(gate, "weight_fp32"):
             return F.linear(router_input, gate.weight_fp32)
         gate_out = gate(router_input)
         return gate_out[0] if isinstance(gate_out, tuple) else gate_out
@@ -753,7 +754,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         """
         gate = self.gate
         assert gate is not None
-        if not hasattr(gate, "weight_fp32"):
+        if isinstance(gate, BaseLayerWithLoRA) or not hasattr(gate, "weight_fp32"):
             gate_out = gate(hidden_states)
             return gate_out[0] if isinstance(gate_out, tuple) else gate_out
 

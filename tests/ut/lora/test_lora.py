@@ -528,10 +528,12 @@ def test_packed_single_lora_matmul(add_inputs: bool) -> None:
     packed_b[0, 0, 2:, 3:] = lora_b[1][0, 0].T
 
     wrapper._lora_linear_matmul(y, x, lora_a, lora_b, 0.5, (3, 2), packed_a, packed_b, add_inputs)
-    delta = (x @ packed_a[0, 0].T).mul(wrapper._single_lora_mask)
-    expected = delta.mul(0.5) @ packed_b[0, 0]
+    active = wrapper._single_lora_mask.ne(0)
+    delta = ((x.float() @ packed_a[0, 0].float().T) * 0.5) @ packed_b[0, 0].float()
     if add_inputs:
-        expected.add_(original)
+        expected = (original.float() + torch.where(active, delta, 0.0)).to(torch.bfloat16)
+    else:
+        expected = torch.where(active, delta.to(torch.bfloat16), original)
     torch.testing.assert_close(y, expected)
 
 

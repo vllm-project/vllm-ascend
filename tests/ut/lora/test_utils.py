@@ -39,6 +39,7 @@ from vllm_ascend.attention.utils import mark_fused_preprocess_lora_unsupported
 from vllm_ascend.lora.fused_moe import AscendFusedMoE3DWithLoRA, AscendFusedMoEWithLoRA
 from vllm_ascend.lora.utils import (
     AscendColumnParallelLinearWithLoRA,
+    AscendGateLinearWithLoRA,
     AscendLoRAValidation,
     AscendMergedColumnParallelLinearWithLoRA,
     AscendMergedQKVParallelLinearWithLoRA,
@@ -184,6 +185,7 @@ def test_refresh_all_lora_classes_prepends_ascend_wrappers() -> None:
             AscendColumnParallelLinearWithLoRA,
             AscendMergedColumnParallelLinearWithLoRA,
             AscendMergedQKVParallelLinearWithLoRA,
+            AscendGateLinearWithLoRA,
             AscendFusedMoEWithLoRA,
             AscendFusedMoE3DWithLoRA,
         ]
