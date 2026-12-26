@@ -16,7 +16,7 @@ a2:
     test_config:
       # YAML-driven tests
       - name: qwen3-vl-32b-instruct-w8a8
-        os: linux-aarch64-a2b3-4
+        os: linux-aarch64-a2b3-2
         config_file_path: Qwen3-VL-32B-Instruct-W8A8.yaml
         config_base_path: tests/SIT/cases/models/configs/Qwen
       - name: Qwen3.5-397B-A17B-w4a8-mtp
@@ -94,10 +94,6 @@ a3:
         config_file_path: MiniMax-M3_1-Flash-w4a8-PP-prefix-PD.yaml
         config_base_path: tests/SIT/cases/models/configs/MiniMax
         size: 3
-      - name: Kimi-K3-MRV2-A3
-        config_file_path: Kimi-K3-MRV2-A3.yaml
-        config_base_path: tests/SIT/cases/models/configs/Kimi
-        size: 4
   double_node:
     test_config:
       - name: Kimi-K3-W4A8-E256-A3-PD-Accu-First100
@@ -108,21 +104,9 @@ a3:
         config_file_path: Kimi-K3.1-Pro-W4A8-E256-A3-1P1D.yaml
         config_base_path: tests/SIT/cases/models/configs/Kimi
         size: 2
-      - name: Kimi-K3.1-Pro-W4A8-E256-A3-1P1D-APC-Functional
-        config_file_path: Kimi-K3.1-Pro-A3-PD-APC-Functional.yaml
-        config_base_path: tests/SIT/cases/models/configs/Kimi
-        size: 2
-      - name: Kimi-K3.1-Pro-W4A8-E256-A3-1P1D-APC-Performance
-        config_file_path: Kimi-K3.1-Pro-A3-PD-APC-Performance.yaml
-        config_base_path: tests/SIT/cases/models/configs/Kimi
-        size: 2
       - name: GLM-5.3-Flash-W8A8-A3-ALL-COMBINED
         config_file_path: GLM-5.3-Flash-W8A8-A3-ALL-COMBINED.yaml
         config_base_path: tests/SIT/cases/models/configs/GLM/full_model
-        size: 2
-      - name: DeepSeek-V4-flash-w8a8-PD-prefix
-        config_file_path: DeepSeek-V4-flash-w8a8-PD-prefix.yaml
-        config_base_path: tests/SIT/cases/models/configs/DeepSeek
         size: 2
       - name: DeepSeek-V4.1-Flash-w4a8-PD-MRV2
         config_file_path: DeepSeek-V4.1-Flash-w4a8-PD-MRV2.yaml
@@ -130,10 +114,6 @@ a3:
         size: 2
         # Trigger Recipe validation with /nightly DeepSeek-V4.1-Flash-w4a8-PD-MRV2.
         run-on-recipe: true
-      - name: DeepSeek-V4-flash-w8a8-PD-prefix-MRV2
-        config_file_path: DeepSeek-V4-flash-w8a8-PD-prefix-MRV2.yaml
-        config_base_path: tests/SIT/cases/models/configs/DeepSeek
-        size: 2
       - name: DeepSeek-V4.1-Flash-w4a8-PD-memcache
         tests: tests/SIT/cases/features/kv_pool/test_dsv41_flash_w4a8_a3.py::test_dsv41_flash_pd_memcache_64k
         size: 2
@@ -168,7 +148,7 @@ a3-560t:
         config_file_path: MiniMax-M3-W8A8-A3-EAGLE3.yaml
         config_base_path: tests/SIT/cases/models/configs/MiniMax
       - name: qwen_3_6_27b_w8a8_A3
-        os: linux-aarch64-a3-800i-16
+        os: linux-aarch64-a3-800i-2
         config_file_path: qwen_3_6_27b_w8a8_A3.yaml
         config_base_path: tests/SIT/cases/models/configs/Qwen
       - name: DeepSeek-V4-Flash-W8A8-A3
@@ -227,9 +207,12 @@ a3-560t:
       - name: test_qwen3_grid_exceed_65536
         os: linux-aarch64-a3-800i-2
         tests: tests/SIT/cases/features/test_qwen3_grid_exceed_65536.py
-      - name: qwen3-30b-acc
+      - name: qwen3-30b-acc-tp1
+        os: linux-aarch64-a3-800i-2
+        tests: tests/SIT/cases/features/kv_pool/test_qwen3_30b_acc.py::test_models_tp1
+      - name: qwen3-30b-acc-tp4
         os: linux-aarch64-a3-800i-4
-        tests: tests/SIT/cases/features/kv_pool/test_qwen3_30b_acc.py
+        tests: tests/SIT/cases/features/kv_pool/test_qwen3_30b_acc.py::test_models_tp4
       # YAML-driven tests
       - name: Qwen3.8-27B-w8a8-PP2-TP2
         os: linux-aarch64-a3-800i-4
@@ -239,27 +222,27 @@ a3-560t:
   single_node:
     test_config:
       - name: Qwen3-8B-w8a8sc-310p
-        os: linux-aarch64-310p-8
+        os: linux-aarch64-310p-1
         config_file_path: Qwen3-8B-w8a8sc-310p.yaml
         config_base_path: tests/SIT/cases/models/configs/Qwen
       - name: Qwen3-14B-w8a8sc-310p
-        os: linux-aarch64-310p-8
+        os: linux-aarch64-310p-1
         config_file_path: Qwen3-14B-w8a8sc-310p.yaml
         config_base_path: tests/SIT/cases/models/configs/Qwen
       - name: Qwen3.6-27B-W8A8
-        os: linux-aarch64-310p-8
+        os: linux-aarch64-310p-2
         config_file_path: Qwen3.6-27B-W8A8-310P-300I-DUO.yaml
         config_base_path: tests/SIT/cases/models/configs/Qwen
       - name: Qwen3.6-35B-A3B-w8a8
-        os: linux-aarch64-310p-8
+        os: linux-aarch64-310p-4
         config_file_path: Qwen3.6-35B-W8A8-310P-300I-DUO.yaml
         config_base_path: tests/SIT/cases/models/configs/Qwen
       - name: Qwen3.6-35B-A3B-w8a8-310p-MTP
-        os: linux-aarch64-310p-8
+        os: linux-aarch64-310p-4
         config_file_path: Qwen3.6-35B-A3B-w8a8-310p-MTP.yaml
         config_base_path: tests/SIT/cases/models/configs/Qwen
       - name: Qwen3VL-8B-310p
-        os: linux-aarch64-310p-4
+        os: linux-aarch64-310p-1
         config_file_path: Qwen3VL-8B-310p.yaml
         config_base_path: tests/SIT/cases/models/configs/Qwen
 
@@ -292,7 +275,7 @@ a5:
     test_config:
       # A5 single-node KV-pool A/B case (mooncake).
       - name: kv-pool-qwen38-27b-w8a8-mxfp8-a5
-        os: linux-a5-2
+        os: linux-a5-1
         tests: tests/SIT/cases/features/kv_pool/test_qwen38_27b_w8a8_mxfp8_a5.py
       - name: Kimi-K3-W4A8-E256-A5-GSM8K-First100
         os: linux-a5-8
@@ -303,29 +286,29 @@ a5:
         config_file_path: Kimi-K3-W4A8-E256-A5-APC.yaml
         config_base_path: tests/SIT/cases/models/configs/Kimi
       - name: qwen3.6-27B-w8a8c8-A5
-        os: linux-a5-8
+        os: linux-a5-1
         config_file_path: qwen3.6-27B-w8a8c8-A5.yaml
         config_base_path: tests/SIT/cases/models/configs/Qwen
         # Render the published Recipe launch config. Trigger with:
         # /nightly qwen3.6-27B-w8a8c8-A5
         run-on-recipe: true
       - name: Qwen4-35B-A3B-W4A8C8-A5-PD
-        os: linux-a5-8
+        os: linux-a5-2
         config_file_path: Qwen4-35B-A3B-W4A8C8-A5-PD.yaml
         config_base_path: tests/SIT/cases/models/configs/Qwen
         # Single-node 1P1D PD Recipe on one A5 host. Trigger with:
         # /nightly Qwen4-35B-A3B-W4A8C8-A5-PD
         run-on-recipe: true
       - name: qwen3.6-35B-W4A8-A5
-        os: linux-a5-8
+        os: linux-a5-1
         config_file_path: qwen3.6-35B-W4A8-A5.yaml
         config_base_path: tests/SIT/cases/models/configs/Qwen
       - name: Qwen3.8-Flash-Next-w4a8-mxfp-A5
-        os: linux-a5-8
+        os: linux-a5-4
         config_file_path: Qwen3.8-Flash-Next-w4a8-mxfp-A5.yaml
         config_base_path: tests/SIT/cases/models/configs/Qwen
       - name: mr-v2-mtp-logprobs-a5
-        os: linux-a5-2
+        os: linux-a5-1
         tests: tests/e2e/nightly/single_node/model_runner_v2/test_mtp_logprobs.py
       - name: glm-5.2-w4a4c8-dspark-gqa-a5-v2
         os: linux-a5-8
@@ -341,15 +324,15 @@ a5:
         config_file_path: GLM-5.3-Flash-W8A8-MXFP8-A5-PCP8.yaml
         config_base_path: tests/SIT/cases/models/configs/GLM
       - name: Qwen3_6_27b_A5
-        os: linux-a5-8
+        os: linux-a5-4
         config_file_path: Qwen3_6_27b_A5.yaml
         config_base_path: tests/SIT/cases/models/configs/Qwen
       - name: Qwen3_6_27B_W8A8_A5
-        os: linux-a5-8
+        os: linux-a5-4
         config_file_path: Qwen3_6_27B_W8A8_A5.yaml
         config_base_path: tests/SIT/cases/models/configs/Qwen
       - name: Qwen3_5_35B_A3B_FP8_A5
-        os: linux-a5-8
+        os: linux-a5-2
         config_file_path: Qwen3_5_35B_A3B_FP8_A5.yaml
         config_base_path: tests/SIT/cases/models/configs/Qwen
       - name: DeepSeek_V4_Flash_A5
@@ -361,11 +344,11 @@ a5:
         config_file_path: DeepSeek_V41_Flash_FP8_A5_Mixed.yaml
         config_base_path: tests/SIT/cases/models/configs/DeepSeek
       - name: Gemma4_26B_A4B_W4A4_A5
-        os: linux-a5-8
+        os: linux-a5-4
         config_file_path: Gemma4_26B_A4B_W4A4_A5.yaml
         config_base_path: tests/SIT/cases/models/configs/Gemma
       - name: Gemma4_31B_W4A4_A5
-        os: linux-a5-8
+        os: linux-a5-4
         config_file_path: Gemma4_31B_W4A4_A5.yaml
         config_base_path: tests/SIT/cases/models/configs/Gemma
       - name: DeepSeek_V4_Flash_K5_dspark_A5

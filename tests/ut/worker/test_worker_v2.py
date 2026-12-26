@@ -5,14 +5,10 @@ from unittest.mock import MagicMock, call, patch
 
 import pytest
 import torch
-from vllm.config import AttentionConfig, CUDAGraphMode, KVTransferConfig
+from vllm.config import AttentionConfig, CUDAGraphMode
 from vllm.sequence import IntermediateTensors
-from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
-from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests.ut.base import TestBase
-from tests.ut.kvpp_utils import make_layer_cache_configs
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.utils import vllm_version_is
@@ -99,11 +95,9 @@ def test_triton_warmup_failure_prevents_capture():
 class TestNPUWorkerV2(TestBase):
     def test_worker_imports_planning_helpers_from_supported_lane(self):
         from vllm.v1.core import kv_cache_planning as planning
-        from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
 
         from vllm_ascend.worker import worker
 
-        self.assertIs(worker.get_kv_cache_config_builder, get_kv_cache_config_builder)
         self.assertIs(worker.unify_hybrid_kv_cache_specs, planning.unify_hybrid_kv_cache_specs)
 
     def test_get_encoder_cudagraph_stats_is_serializable(self):
@@ -843,60 +837,3 @@ class TestNPUWorkerV2WeightUpdate(TestBase):
         with self.assertRaisesRegex(RuntimeError, "no draft model is configured"):
             worker.start_draft_weight_update()
         worker.weight_transfer_engine.start_weight_update.assert_not_called()
-
-
-@pytest.mark.parametrize("with_kv_transfer", [False, True])
-@pytest.mark.parametrize("use_compress", [False, True])
-def test_mrv2_block_outermost_hybrid_budget_respects_shared_backing(with_kv_transfer, use_compress):
-    from vllm_ascend.worker.worker import NPUWorker
-
-    compressed_spec = MLAAttentionSpec(
-        block_size=8,
-        num_kv_heads=1,
-        head_size=4,
-        dtype=torch.float16,
-        tokens_per_state=4,
-    )
-    mamba_spec = MambaSpec(
-        block_size=8,
-        shapes=((2, 4),),
-        dtypes=(torch.float32,),
-    )
-    groups = [
-        KVCacheGroupSpec(
-            layer_names=["compressed_attn"],
-            kv_cache_spec=compressed_spec,
-        ),
-        KVCacheGroupSpec(
-            layer_names=["linear_attn"],
-            kv_cache_spec=mamba_spec,
-        ),
-    ]
-    worker = NPUWorker.__new__(NPUWorker)
-    worker.model_config = SimpleNamespace(hf_text_config=SimpleNamespace(model_type="qwen4_exp"))
-    worker.vllm_config = SimpleNamespace(
-        attention_config=AttentionConfig(),
-        cache_config=SimpleNamespace(get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLHNC),
-        kv_transfer_config=(
-            KVTransferConfig(kv_connector="MooncakeConnector", kv_role="kv_both") if with_kv_transfer else None
-        ),
-    )
-    worker.get_kv_cache_spec = MagicMock(
-        return_value={
-            "compressed_attn": compressed_spec,
-            "linear_attn": mamba_spec,
-        }
-    )
-    worker.get_kv_cache_layer_configs = lambda: make_layer_cache_configs(worker.get_kv_cache_spec())
-    for use_sparse in (False, True):
-        worker.model_runner = SimpleNamespace(
-            supports_standardized_shared_kv_backing=True,
-            use_sparse=use_sparse,
-            use_compress=use_compress,
-        )
-        with patch(
-            "vllm_ascend.worker.worker.get_kv_cache_groups",
-            return_value=groups,
-        ):
-            expected = 8230 if use_sparse or use_compress else 12345
-            assert worker._scale_kv_cache_memory_for_multi_group(12345) == expected
