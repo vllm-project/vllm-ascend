@@ -8,12 +8,13 @@ variants:
     hub: modelscope
     model_id: Tencent-Hunyuan/Hy3-preview
     precision: bf16
-    label: BF16 (Ascend A3)
+    label: BF16 (Ascend)
     vram_minimum_gb: 708
     supported_hardware: [ascend_910c]
     tp: 16
     min_vllm_version: "0.30.0"
-    description: BF16 checkpoint on one Atlas A3 node with TP16, expert parallelism and one MTP draft token.
+    description: >-
+      Native BF16 checkpoint for 910C. https://www.modelscope.cn/models/Tencent-Hunyuan/Hy3-preview
     install:
       pip: false
       docker:
@@ -56,12 +57,14 @@ features:
 
 presets:
   a3_bf16:
-    label: A3 BF16
+    label: 1 node Colocated 32K
     hardware: ascend_910c
     strategy: single_node_tep
     variants: [ascend_bf16_a3, default]
     default: true
-    description: A3 BF16 with TP16, expert parallelism and one MTP draft token. The Guide uses the recorded ModelScope revision.
+    description: >-
+      One 910C host (64GB × 16 NPUs), TP16 colocated Prefill and Decode with expert parallelism and one MTP draft
+      token.
     image:
       vllm: quay.io/ascend/vllm-ascend:v0.30.0-a3-openeuler
       model_revision: bc124022a73e3556246dd5c15ffc2da8250225f7
@@ -72,6 +75,16 @@ presets:
         reasoning: true
         spec_decoding: true
     remove_args: [--trust-remote-code]
+    runbook: |
+      Measured on Atlas 800I A3 with `quay.io/ascend/vllm-ascend:v0.30.0-a3-openeuler`
+
+      ## Deployment
+
+      One 910C host (64GB × 16 NPUs) runs one TP16 engine with `vllm serve` on port 8000 and serves the recorded ModelScope revision `bc124022a73e3556246dd5c15ffc2da8250225f7` of `Tencent-Hunyuan/Hy3-preview`. Set `HCCL_OP_EXPANSION_MODE=AIV` and keep `--enable-ep-weight-filter`; the preset drops `--trust-remote-code`. Wait for `http://<HOST>:8000/health` before sending requests.
+
+      ## Config rationale
+
+      Prefill and decode share one 910C host (64GB × 16 NPUs), topo TP16 × DP1: one TP16 engine fills all 16 NPUs of the host, so no cross-host KV transfer is needed. `--speculative-config` runs `mtp` with one draft token and `--enable-ep-weight-filter` keeps the expert weights on the host. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 32768.
 
 hardware_notes:
   ascend_910c:

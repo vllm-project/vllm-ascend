@@ -22,9 +22,10 @@ strategy_hardware:
 variants:
   ascend_bf16:
     precision: bf16
-    label: BF16 (Ascend A3)
+    label: BF16 (Ascend)
     vram_minimum_gb: 40
-    description: Single-node TP4 BF16 verified on Atlas 800 A3 (4 Ascend910 dies).
+    description: >-
+      Native BF16 checkpoint for single-node TP4 serving on 910C (4 Ascend910 dies).
     supported_hardware:
       - ascend_910c
     tp: 4

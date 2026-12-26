@@ -28,12 +28,11 @@ variants:
     hub: modelscope
     model_id: Eco-Tech/Hy4.1-flash-w4a8c8-mxfp
     precision: int4
-    label: W4A8 / P:W4A4 D:W4A8 (Ascend)
+    label: P W4A4 D W4A8 (Ascend)
     vram_minimum_gb: 345
     description: >-
-      Use a prepared W4A8 checkpoint for colocated serving. For PD deployment,
-      use Eco-Tech/Hy4.1-flash-w4a4c8-mxfp4 for Prefill and the W4A8 checkpoint
-      for Decode. Replace the model ID with the local path for each role.
+      W4A8 checkpoint for colocated serving; PD uses a separate W4A4 checkpoint for Prefill and this W4A8 checkpoint
+      for Decode. https://www.modelscope.cn/models/Eco-Tech/Hy4.1-flash-w4a8c8-mxfp
     supported_hardware: [ascend_950dt]
     supported_frontends: [python]
     supported_features: [tool_calling, reasoning, spec_decoding]
@@ -81,12 +80,14 @@ variants:
 
 presets:
   ascend_950dt_w4a8_colocated:
-    label: A5 W4A8 colocated (DP8 + EP)
+    label: 1 node Colocated 1024K
     hardware: ascend_950dt
     strategy: single_node_dep
     variants: [ascend_w4a4_w4a8_950dt]
     default: true
-    description: W4A8 colocated Prefill and Decode on eight NPUs with DP8, TP1, expert parallelism and 1M context.
+    description: >-
+      One 950DT host (96GB × 8 NPUs), TP1 × DP8 colocated Prefill and Decode with expert parallelism; fp8 KV cache and
+      1M context.
     select:
       frontend: python
       kv_offload: 'off'
@@ -114,20 +115,27 @@ presets:
         enable_flashcomm1: false
         ascend_compilation_config:
           enable_npugraph_ex: false
-    runbook: >-
-      Replace the source model ID with the local W4A8 checkpoint including
-      Engram tables and DFly weights. Run the generated serving command on one
-      eight-NPU host. Check cache capacity before sending requests at the
-      configured context limit. KV Offload defaults to Off.
+    runbook: |
+      Measured on 950DT with `quay.io/ascend/vllm-ascend:hy4.1-flash-a5`
+
+      ## Deployment
+
+      One 950DT host (96GB × 8 NPUs) runs the generated serving command with TP1 × DP8, `--async-scheduling` and `vllm serve`; the API listens on port 8000. Replace the source model ID with the local W4A8 checkpoint that includes the Engram tables and DFly weights, and mount it in the worker container. Keep `HCCL_BUFFSIZE=1024` and `PYTORCH_NPU_ALLOC_CONF=expandable_segments:True`. The preset disables image and video input through `--limit-mm-per-prompt` and drops `--all2all-backend`. Wait for the HTTP health check on port 8000, and check the cache capacity before sending requests at the 1048576 context limit.
+
+      ## Config rationale
+
+      Prefill and decode share one 950DT host (96GB × 8 NPUs), topo TP1 × DP8: eight TP1 ranks on one host with expert parallelism and `--async-scheduling`, so no cross-host KV transfer is needed. `--speculative-config` runs `dfly` with 5 speculative tokens, both `--kv-cache-dtype` and `--attention_config.indexer_kv_dtype` are fp8, and `--engram-config` keeps the Engram tables in host memory. `kv_offload` defaults to off; `--max-model-len` is 1048576.
   ascend_950dt_p4d8:
-    label: A5 PD (DP4 + DP8)
+    label: 2 nodes PD 1024K
     hardware: ascend_950dt
     strategy: pd_cluster
     variants: [ascend_w4a4_w4a8_950dt]
     default: true
     shared_node: false
     router_port: 8000
-    description: W4A4 Prefill DP4 and W4A8 Decode DP8, TP1 with expert parallelism and 1M context.
+    description: >-
+      Prefill: 1 host, topo TP1 × DP4; Decode: 1 host, topo TP1 × DP8 (eight per host). 950DT hosts (96GB × 8 NPUs
+      each); fp8 KV cache, MooncakeConnectorV2 direct transfer.
     select:
       frontend: python
       pd_router: ascend
@@ -204,21 +212,25 @@ presets:
             MooncakeConnectorV2:
               kv_port: 30100
               engine_id: hy41-p4d8-d
-    runbook: >-
-      Both commands show the W4A8 model ID. Replace it with the local W4A4
-      checkpoint path for Prefill and the local W4A8 path for Decode.
-      HIXL 9.1.0 or later discovers UB endpoints
-      automatically on both hosts. Set IFACE_NAME to the local service network
-      interface for each host. Use the rank-by-rank launch in the Guide
-      for per-rank HCCL port isolation and the MindIE Motor Coordinator for
-      request routing. Keep KV Offload set to Off for direct PD transfer.
+    runbook: |
+      Measured on 950DT with `quay.io/ascend/vllm-ascend:hy4.1-flash-a5`
+
+      ## Deployment
+
+      One 950DT host runs Prefill (P, four TP1 ranks on devices 0-3) on port 8100 with DP RPC port 29500, and one 950DT host runs Decode (D, eight TP1 ranks on devices 0-7) on port 8200 with DP RPC port 29501; the router listens on 8000. Both commands show the W4A8 model ID. Replace it with the local W4A4 checkpoint path for Prefill and the local W4A8 path for Decode. Only the first rank on each host serves HTTP; the remaining ranks run headless (rank start 1, HTTP port unused). KV moves over MooncakeConnectorV2 with `kv_port` 30000 on Prefill and 30100 on Decode. HIXL 9.1.0 or later discovers UB endpoints automatically on both hosts. Set `IFACE_NAME` to the local service network interface for each host. Use the rank-by-rank launch in the Guide for per-rank HCCL port isolation and the MindIE Motor Coordinator for request routing on port 8000. Keep KV Offload set to Off for direct PD transfer. Wait for the role ports, then run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` on the proxy host before starting the proxy.
+
+      ## Config rationale
+
+      Prefill: 1 host (P), topo TP1 × DP4 (four TP1 ranks on devices 0-3, external data-parallel load balancing); Decode: 1 host (D), topo TP1 × DP8 (eight TP1 ranks on devices 0-7, external data-parallel load balancing). Prefill runs the W4A4 checkpoint with `--enforce-eager` and `cudagraph_mode NONE`; Decode runs the W4A8 checkpoint with FULL_DECODE_ONLY graphs and `recompute_scheduler_enable`. `--speculative-config` runs `dfly` with 5 speculative tokens, `--kv-cache-dtype` and `--attention_config.indexer_kv_dtype` are fp8, `kv_offload` is off so KV moves directly over MooncakeConnectorV2, and `--max-model-len` is 1048576.
 
   ascend_950dt_p4d8_memcache:
-    label: A5 PD with MemCache
+    label: 2 nodes PD Memcache 1024K
     hardware: ascend_950dt
     strategy: pd_cluster
     variants: [ascend_w4a4_w4a8_950dt]
-    description: W4A4 Prefill DP4 reuses a shared KV pool on host P. W4A8 Decode DP8 receives KV over MemFabric.
+    description: >-
+      Prefill: 1 host, topo TP1 × DP4; Decode: 1 host, topo TP1 × DP8 (eight per host). 950DT hosts (96GB × 8 NPUs
+      each) with MemCache; fp8 KV cache, KV offloaded to the DRAM pool.
     select:
       frontend: python
       pd_router: ascend
@@ -468,12 +480,16 @@ presets:
                     use_layerwise: false
                     enable_lookup: false
                     save_decode_cache: false
-    runbook: >-
-      Set IFACE_NAME to the local data interface. Use the W4A4 checkpoint on P
-      and W4A8 on D. Reserve 32 GiB of DRAM on P in addition to Engram memory.
-      Start MetaService and the provider before the workers. Use the Guide's
-      MindIE Motor command in place of the generated proxy on host D.
-      Each request accepts text and up to one image. Video is disabled.
+    runbook: |
+      Measured on 950DT with `quay.io/ascend/vllm-ascend:hy4.1-flash-a5`
+
+      ## Deployment
+
+      One 950DT host runs Prefill (P, four TP1 ranks p0-p3 on devices 0-3, HTTP ports 19100-19103) and one 950DT host runs Decode (D, eight TP1 ranks d0-d7 on devices 0-7, HTTP ports 19200-19207); every rank serves its own HTTP port, so there is no headless instance, and the proxy runs on host D with the router on 18085. Use the Guide's MindIE Motor command in place of the generated proxy on host D. Use a HY4.1 runtime with memcache_hybrid, MemFabric and device URMA on both hosts, and include the vision encoder and processor in both checkpoints. Prepare the MemCache pool on the participating hosts P and D before starting the workers: `mmc-meta.conf` on P (`tcp://<HOST_P>:50381`, config store `:50382`, metrics `:50383`), `mmc-provider.conf` on P (32GB DRAM capacity provider, `device_urma`, `world_size 64`, `max.dram.size 512GB`, `storage.enabled false`) and `mmc-worker.conf` on both hosts (`dram.size 0GB`, client-only); export `MMC_META_CONFIG_PATH` on P and `MMC_LOCAL_CONFIG_PATH=${MEMCACHE_CONFIG_DIR}/mmc-worker.conf` on every host, and set `MEMCACHE_CONFIG_DIR` plus the fabric variables `ASCEND_ENABLE_USE_FABRIC_MEM=1`, `MF_CONFIG_STORE_PORT_START=42000`, `MF_CONFIG_STORE_PORT_END=43000`, `MF_DEVICE_URMA_ENABLE_UBOE=1` and `ACL_OP_INIT_MODE=2`. Start MetaService on P (wait for ports 50381 and 50382), then the 32GB DRAM provider on P (wait for LocalService READY) before the workers. Reserve 32 GiB of DRAM on P in addition to the Engram memory, set `IFACE_NAME` to the local data interface, and use the W4A4 checkpoint on P and the W4A8 checkpoint on D. Wait for the worker ports 19100-19103 and 19200-19207, then run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` on host D before starting the proxy on 18085; each request accepts text and up to one image, and video is disabled.
+
+      ## Config rationale
+
+      `kv_offload` is set to `ascend_store_memcache`. Prefill: 1 host (P), topo TP1 × DP4 (four TP1 ranks); Decode: 1 host (D), topo TP1 × DP8 (eight TP1 ranks). The engine workers are client-only (`memcache_client_only`, `dram.size 0GB`): a 32GB DRAM provider on P supplies the pool through MemFabric and device URMA, so Prefill KV blocks are reused across requests while Decode receives KV through the MultiConnector (MooncakeConnectorV2 plus the pool). Both roles use fp8 KV cache with `--max-model-len 1048576`, and `--speculative-config` adds five dfly draft tokens.
 
 hardware_notes:
   ascend_950dt:
