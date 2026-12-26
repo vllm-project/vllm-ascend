@@ -1,6 +1,10 @@
 # Ascend tutorial: https://github.com/vllm-project/vllm-ascend/blob/ce59f5c5777074c25d0ed974e6c08d40a7748f50/docs/source/tutorials/models/GLM5.2.md
 meta:
   date_updated: 2026-12-18
+  supported_variants:
+    ascend_950pr_8x: [default]
+    ascend_910b: [ascend_w8a8c8, bf16]
+    ascend_910c: [ascend_w8a8c8, bf16]
   hardware:
     ascend_950pr_8x: supported
     ascend_910b: supported
@@ -101,8 +105,7 @@ features:
 variants:
   default:
     hardware_overrides:
-      # Explicit core variant links keep their checkpoint and use the
-      # device-specific container. Hardware links use the tutorial variants.
+      # The quantized variants below reuse these device-specific containers.
       ascend_910b: &a2
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1
         docker_shm_size: 500g
@@ -1833,7 +1836,6 @@ guide_sections:
     The other configurations follow the [v0.34.0rc tutorial](https://github.com/vllm-project/vllm-ascend/blob/ce59f5c5777074c25d0ed974e6c08d40a7748f50/docs/source/tutorials/models/GLM5.2.md).
     All presets pin vLLM Ascend v0.34.0rc1. Use the Python frontend and keep
     thinking enabled. Use the same image and checkpoint on all nodes.
-    The container overrides for core checkpoints preserve explicit links.
     Use the ModelScope checkpoints below for the tutorial configurations.
 
     | Hardware | ModelScope checkpoint | Deployment |
