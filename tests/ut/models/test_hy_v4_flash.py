@@ -170,6 +170,7 @@ class TestHYV4Flash(unittest.TestCase):
             self.assertTrue(eligible(layer, q, None, torch.empty(1)))
             self.assertFalse(eligible(layer, q[:2047].clone()))
             self.assertFalse(eligible(layer, q, q[..., 1:]))
+            self.assertFalse(eligible(layer, q, object()))
             self.assertFalse(eligible(layer, torch.empty(2049, 2, 256)[:2048]))
             with torch.enable_grad():
                 self.assertFalse(eligible(layer, q))
@@ -269,6 +270,32 @@ class TestHYV4Flash(unittest.TestCase):
         expected = torch.zeros(1, 1, 512)
         expected[..., 0] = 3.5
         torch.testing.assert_close(output, expected)
+
+    def test_compact_group_factors_preserve_first_token_positions(self):
+        current = torch.arange(18 * 32).view(18, 32).float()
+        history = -current[:2] - 1
+        factors = (current, current + 1000)
+        old = (history, history + 1000)
+        segments = ((0, 0, 3, 0, 8), (1, 0, 0, 5, 8), (2, 0, 1, 13, 4))
+        for spans, past, ids in (
+            (segments, old, [-1, 1, 5, 9, -2]),
+            (segments[1:2], None, [5, 9]),
+            (((0, 0, 2, 0, 4), (1, 0, 3, 2, 4)), old, [-1, -2]),
+        ):
+            with self.subTest(ids=ids):
+                actual = attention._compact_group_factors(factors, past, spans, 4, len(ids))
+                for table, src, cached in zip(actual, factors, old):
+                    expected = torch.cat((src, cached.flip(0)))[ids]
+                    self.assertTrue(table.is_contiguous())
+                    torch.testing.assert_close(table, expected, rtol=0, atol=0)
+        for spans, past, count in (
+            (segments, None, 5),
+            (segments, old, 4),
+            ((), None, 0),
+            (((0, 0, 0, 16, 4),), None, 1),
+            (((0, 0, 0, 0, 3),), None, 1),
+        ):
+            self.assertIsNone(attention._compact_group_factors(factors, past, spans, 4, count))
 
     def test_indexpool_keeps_completed_groups_and_the_causal_tail(self):
         from vllm.models.hy_v4_flash.amd.indexpool_ops import expand_groups, select_groups

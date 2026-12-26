@@ -110,6 +110,35 @@ def _encode_prefill_indexpool_fp8(vectors, *, output_dtype=torch.float32):
     return encode_indexpool_fp8_ops.round_prefill_fp8_rows(transformed, output_dtype=output_dtype).view_as(vectors)
 
 
+def _compact_group_factors(factors, history, segments, ratio, count):
+    """Pack first-token factors in assemble_index_pool_groups order, or decline inconsistent spans."""
+    if ratio <= 0:
+        return None
+    parts = ([], [])
+    width = factors[0].shape[0]
+    history_rows = 0 if history is None else history[0].shape[0]
+    used = total = 0
+    for _, _, past, start, rows in segments:
+        if rows <= 0 or rows % ratio or not 0 <= past < ratio or start < 0 or start + rows - past > width:
+            return None
+        total += rows // ratio
+        end = start + rows - past
+        if past:
+            # A group crossing the chunk boundary starts at history[used], encoded as -1-used.
+            if history is None or used >= history_rows:
+                return None
+            for dst, src in zip(parts, history):
+                dst.append(src[used : used + 1])
+            used += 1
+            start += ratio - past
+        if start < end:
+            for dst, src in zip(parts, factors):
+                dst.append(src[start:end:ratio])
+    if not total or total != count or used != history_rows:
+        return None
+    return torch.cat(parts[0] + parts[1]).view(2, total, -1).unbind(0)
+
+
 class FlashIndexPool(nn.Module):
     _decode_inverse_frequency: torch.Tensor | None
     _decode_rope_axis: torch.Tensor | None
@@ -233,6 +262,26 @@ class FlashIndexPool(nn.Module):
                         history_factors = reuse_prefill_metadata(
                             vectors.device, ("index_pool_history_rope", key, history_context_key), make_history_factors
                         )
+                # The group starts are fixed by the block table and segment spans for this forward.
+                # Reuse only the factors, never pooled vectors or cached KV from another layer.
+                if (
+                    history_context_key is not None
+                    and vectors.ndim == 2
+                    and group_map.numel() == vectors.shape[0]
+                    and self.ratio == 4
+                    and history_factors is not None
+                    and is_950()
+                ):
+                    selected = reuse_prefill_metadata(
+                        vectors.device,
+                        ("index_pool_grouped_rope", key, history_context_key, self.ratio),
+                        lambda: _compact_group_factors(
+                            cache[key][1], history_factors, history_context_key[2], self.ratio, group_map.numel()
+                        ),
+                    )
+                    if selected is not None:
+                        logger.info_once("HYV4 Prefill reuses compact IndexPool RoPE tables.")
+                        return apply_indexpool_rope_factors(vectors, selected, normalization=normalization)
                 return apply_indexpool_rope_factors(
                     vectors,
                     cache[key][1],
@@ -1291,7 +1340,9 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
         if storage.nbytes() != q.numel() * q.element_size():
             return False
         address = storage.data_ptr()
-        return all(t is None or t.untyped_storage().data_ptr() != address for t in inputs)
+        return all(
+            t is None or (isinstance(t, torch.Tensor) and t.untyped_storage().data_ptr() != address) for t in inputs
+        )
 
     def forward(self, positions, hidden_states):
         """Project and rotate Q/K, then run paged attention and the output gate."""
