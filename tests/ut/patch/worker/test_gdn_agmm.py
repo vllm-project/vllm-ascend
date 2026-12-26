@@ -75,7 +75,6 @@ class TestGdnAgmm(unittest.TestCase):
             patch.object(adapter, "is_forward_context_available", return_value=True),
             patch.object(adapter, "get_forward_context", return_value=context),
             patch.object(gdn, "get_forward_context", return_value=context),
-            patch.object(adapter.envs, "HCCL_ALGO", ""),
             patch.object(agmm, "supports_agmm_with_input", return_value=True),
             patch.object(agmm, "all_gather_matmul_with_input", self.op),
         ):
@@ -123,7 +122,6 @@ class TestGdnAgmm(unittest.TestCase):
             (decoder, "use_attn_reduce_scatter_for_moe", False),
             (self.config.model_config, "enforce_eager", False),
             (self.config, "lora_config", object()),
-            (adapter.envs, "HCCL_ALGO", "sole{example}"),
             (decoder.linear_attn, "gqa_interleaved_layout", True),
             (decoder.linear_attn.out_proj, "reduce_results", True),
         ):

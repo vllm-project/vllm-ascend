@@ -9,7 +9,6 @@ from vllm.distributed import get_tp_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 
-from vllm_ascend import envs
 from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention
 from vllm_ascend.attention.utils import is_dcp_enabled, is_pcp_enabled
 from vllm_ascend.device.device_config import is_950
@@ -35,7 +34,6 @@ def install_gdn_agmm(decoder, config) -> None:
         or is_dcp_enabled(config)
         or not is_950()
         or not agmm.supports_agmm_with_input(getattr(layer, "tp_size", 0))
-        or "sole{" in envs.HCCL_ALGO.lower()
     ):
         return
     if (
