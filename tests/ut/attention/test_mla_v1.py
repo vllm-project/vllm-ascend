@@ -1192,19 +1192,17 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
     def tearDown(self):
         self.parent_init_patcher.stop()
 
-    @patch("vllm_ascend.attention.mla_v1.get_pcp_group")
-    def test_pcp_flashmla_rejects_invalid_parallel_config_at_init(self, get_group):
+    def test_pcp_flashmla_rejects_different_scales_in_one_group(self):
         config = self.mock_vllm_config
-        config.compilation_config.static_forward_context = {
-            "layer_0": SimpleNamespace(impl=SimpleNamespace(use_pcp_flashmla=True, use_mla_rope=True))
+        config.parallel_config = ParallelConfig(prefill_context_parallel_size=2, decode_context_parallel_size=1)
+        config.model_config.dtype = torch.bfloat16
+        layers = {
+            name: SimpleNamespace(impl=SimpleNamespace(use_pcp_flashmla=True, use_mla_rope=True, scale=scale))
+            for name, scale in (("layer_0", 0.125), ("layer_1", 0.0625))
         }
-        config.parallel_config.prefill_context_parallel_size = 2
-        for sharded, world_size in ((False, 2), (True, 4)):
-            with self.subTest(sharded=sharded, world_size=world_size):
-                config.parallel_config.pcp_shard_decode_requests = sharded
-                get_group.return_value = SimpleNamespace(world_size=world_size)
-                with self.assertRaisesRegex(ValueError, "request-sharded PCP"):
-                    AscendMLAMetadataBuilder(self.kv_cache_spec, ["layer_0"], config, self.mock_device)
+        config.compilation_config.static_forward_context = layers
+        with self.assertRaisesRegex(ValueError, "same scale"):
+            AscendMLAMetadataBuilder(self.kv_cache_spec, list(layers), config, self.mock_device)
 
     def test_pcp_mode_is_initialized_from_config(self):
         builder = AscendMLAMetadataBuilder(

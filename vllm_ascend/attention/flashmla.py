@@ -535,6 +535,7 @@ class FlashMLADecode:
     current: FlashMLACurrent | None = None
     draft_window: FlashMLADraftWindow | None = None
     output_mask: torch.Tensor | None = None
+    pcp_padding_mask: torch.Tensor | None = None
 
 
 class FlashMLAMetadataBuilder:
@@ -731,6 +732,7 @@ class FlashMLAMetadataBuilder:
             sin=torch.empty(rope_shape, dtype=self.rope_dtype, device=self.device) if self.use_rope else None,
             draft_window=draft_window,
             output_mask=torch.empty(tokens, dtype=torch.bool, device=self.device) if a3 else None,
+            pcp_padding_mask=torch.empty(tokens, dtype=torch.bool, device=self.device) if self.pcp_size > 1 else None,
         )
         if self.dcp_size > 1 and causal and self.use_spec_decode:
             # As in split DCP attention, each rank retains every current row.
@@ -888,7 +890,8 @@ class FlashMLAMetadataBuilder:
                 flash.live_boundaries.scatter_add_(0, flash.cu[:-1].long(), live)
                 flash.live_boundaries.scatter_add_(0, (flash.cu[:-1] + flash.used_q).long(), -live)
                 flash.token_live.copy_(flash.live_boundaries.cumsum(0)[:tokens] > 0)
-                padding = ~flash.token_live
+                # PCP layers share this mask at the address retained by graph capture.
+                padding = torch.bitwise_not(flash.token_live, out=flash.pcp_padding_mask)
             if self.pcp_size > 1:
                 # Every rank writes all peers' live KV, even if its own Q is
                 # entirely padding. The PCP manager already masks invalid slots.

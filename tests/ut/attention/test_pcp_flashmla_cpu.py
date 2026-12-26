@@ -3,7 +3,6 @@
 """PCP-only target MLA. Run with --confcutdir=tests/ut/attention on a CPU."""
 
 import ast
-import runpy
 import sys
 from copy import copy
 from dataclasses import dataclass
@@ -68,9 +67,6 @@ def writer(monkeypatch, runtime):
         torch_npu=SimpleNamespace(npu_scatter_pa_cache=scatter),
         lru_cache=lru_cache,
     )
-    monkeypatch.setitem(
-        sys.modules, "vllm_ascend.device.device_op", SimpleNamespace(DeviceOperator=device.A5DeviceAdaptor)
-    )
     plan = "vllm_ascend/attention/dsa_attn_kv_plan.py"
     write_dsa_cache = load(
         plan,
@@ -85,7 +81,9 @@ def writer(monkeypatch, runtime):
     monkeypatch.setitem(
         sys.modules, "vllm_ascend.attention.dsa_attn_kv_plan", SimpleNamespace(write_dsa_cache=write_dsa_cache)
     )
-    return runpy.run_path(str(ROOT / "vllm_ascend/attention/paged_cache.py"))["write_paged_cache"]
+    return load(
+        "vllm_ascend/attention/utils.py", "write_paged_cache", dict(torch=torch, DeviceOperator=device.A5DeviceAdaptor)
+    )
 
 
 def check_schedule(flash):
@@ -93,7 +91,7 @@ def check_schedule(flash):
     torch.testing.assert_close(flash.schedule, torch.cat((flash.cache_lens, flash.cu, flash.used_q)))
 
 
-def make_builder(runtime):
+def make_builder(runtime, *, live_rows=None):
     # Use the actual production phase split, builder, ABI checks and device
     # schedule refresh. Only the provider and RoPE lookup are CPU stand-ins.
     state = runtime.builder(size=1, use_rope=True, dtype=DTYPE, speculative=False, logical_pcp_size=2)
@@ -116,7 +114,11 @@ def make_builder(runtime):
         assert config["head_dim_qk"] == query.shape[-1]
         for key in ("head_dim_v", "mask_mode", "layout_q", "max_seqlen_q", "max_seqlen_kv"):
             assert config[key] == kwargs[key]
-        return attention(query, cache, **kwargs)
+        latent, lse = attention(query, cache, **kwargs)
+        if live_rows is not None:
+            # The kernel may leave padding nonzero. Forward must clear it before projection.
+            latent[:, live_rows:].fill_(7)
+        return latent, lse
 
     runtime.attention_op.side_effect = checked_attention
     scope = dict(
@@ -160,7 +162,7 @@ class StaticW8A8:
     """Type marker for the checkpoint's static projection method."""
 
 
-def make_layer(local, remote, query, writer):
+def make_layer(local, remote, query, writer, *, pages=1):
     def prolog(hidden, cos, sin, scratch, indices, *, quantize_query):
         assert not quantize_query
         n = len(hidden)
@@ -184,6 +186,7 @@ def make_layer(local, remote, query, writer):
         wait_for_kv_layer_from_connector=Mock(),
         notify_kv_cache_written=Mock(),
         write_paged_cache=writer,
+        _pack_pcp_kv=load(MLA, "_pack_pcp_kv", dict(torch=torch)),
         DecodeMLAPreprocessResult=mla_types.DecodeMLAPreprocessResult,
         AscendW8A8LinearMethod=StaticW8A8,
     )
@@ -197,9 +200,9 @@ def make_layer(local, remote, query, writer):
         num_heads=HEADS,
         _prolog_v3_weights={"num_heads": HEADS, "quant_type": None},
         _pcp_decode_workspace=(
-            torch.empty(1, 128, 1, 512, dtype=DTYPE),
-            torch.empty(1, 128, 1, 64, dtype=DTYPE),
-            torch.arange(128),
+            torch.empty(pages, 128, 1, 512, dtype=DTYPE),
+            torch.empty(pages, 128, 1, 64, dtype=DTYPE),
+            torch.arange(pages * 128),
         ),
         _run_prolog_v3=Mock(side_effect=prolog),
         _v_up_proj=lambda latent: latent.transpose(0, 1).flatten(1),
@@ -234,7 +237,7 @@ def test_fragments_and_cached_prefix_share_one_schedule_across_two_layers(runtim
         [0] * n + [126, 127, 132],
         [[1, 0]] * n + [[2, 0], [2, 0]],
     )
-    builder = make_builder(runtime)
+    builder = make_builder(runtime, live_rows=n + 3)
     meta = builder.build(0, data)
     flash = meta.external_flashmla
     check_schedule(flash)
@@ -253,7 +256,7 @@ def test_fragments_and_cached_prefix_share_one_schedule_across_two_layers(runtim
         decode = torch.randn(1, 576, generator=gen).to(DTYPE)
         local = torch.cat((decode[:n], kv[[126, 127, 132]], torch.zeros(2 - n, 576, dtype=DTYPE)))
         remote = torch.cat((kv[128:132], torch.zeros(1, 576, dtype=DTYPE)))
-        layer = make_layer(local, remote, query, writer)
+        layer = make_layer(local, remote, query, writer, pages=2)
         cache = torch.full((3, 130, 1, 576), -42, dtype=DTYPE)
         cache[2, :126, 0] = kv[:126]
         output = torch.empty(5, HEADS * 512, dtype=DTYPE)
@@ -261,6 +264,8 @@ def test_fragments_and_cached_prefix_share_one_schedule_across_two_layers(runtim
         assert result is output
         assert layer.o_proj.call_args.kwargs["is_prefill"]
         layer.group.all_gather.assert_called_once()
+        packed = layer.group.all_gather.call_args.args[0]
+        assert packed.data_ptr() == layer._pcp_decode_workspace[0][1].data_ptr()
         assert runtime.attention_op.call_args.kwargs["metadata"] is flash.schedule
         assert runtime.metadata_op.call_count == builds
         torch.testing.assert_close(cache[0, :5, 0], kv[128:])
@@ -365,6 +370,7 @@ def test_decode_capture_refreshes_on_idle_rank_and_preserves_remote_writes(runti
     assert all(getattr(flash, k).data_ptr() == ptr for k, ptr in pointers.items())
     assert not flash.schedule.equal(old_schedule)
     assert not flash.used_q.any() and not flash.cache_lens.any() and not flash.token_live.any()
+    assert flash.pcp_padding_mask.all()
     assert not flash.block_table.any() and not flash.positions.any()
     local = torch.zeros(2, 576, dtype=DTYPE)
     remote = torch.ones_like(local)
@@ -382,6 +388,8 @@ def test_decode_capture_refreshes_on_idle_rank_and_preserves_remote_writes(runti
     assert builder.build(0, live).external_flashmla is flash
     check_schedule(flash)
     assert flash.token_live.tolist() == [True, False]
+    assert flash.pcp_padding_mask.tolist() == [False, True]
+    assert flash.pcp_padding_mask.data_ptr() == pointers["pcp_padding_mask"]
     assert flash.cache_lens.tolist() == [9, 0, 0]
     assert flash.slots.tolist() == [136, -1, 3, -1]
     assert flash.block_table[:, 0].tolist() == [1, 0, 0]
@@ -418,164 +426,6 @@ def test_decode_capacity_includes_padded_rows(runtime, monkeypatch):
     monkeypatch.setitem(state.build.__func__.__globals__, "FLASHMLA_MAX_BATCH_SIZE", 3)
     assert state.build_pcp(data, has_prefill=False).cache_lens.numel() == 3
     runtime.metadata_op.assert_called_once()
-
-
-@pytest.mark.parametrize(
-    "case",
-    [
-        "target",
-        "a3",
-        "draft",
-        "draft_tag",
-        "draft_spec",
-        "noncausal",
-        "pcp_dcp",
-        "unsharded",
-        "dcp_only",
-        "q_rank",
-        "nope_dim",
-        "wide",
-        "fp16_kv",
-        "unsupported_heads",
-        "no_ops",
-        "no_writer",
-        "invalid_input_size",
-        "static_w8a8",
-        "nz",
-        "connector",
-        "kvpp",
-        "indexer",
-    ],
-)
-def test_post_load_selects_fused_cache_only_for_eligible_target(runtime, case):
-    class Spec(SimpleNamespace):
-        pass
-
-    spec = Spec(
-        head_size=576,
-        dtype=torch.float16 if case == "fp16_kv" else DTYPE,
-        supports_single_raw_backing=True,
-        is_draft=case == "draft_spec",
-        non_causal_multi_token_decode=case == "noncausal",
-    )
-    owner = SimpleNamespace(
-        indexer=object() if case == "indexer" else None, get_kv_cache_config=lambda cfg: SimpleNamespace(spec=spec)
-    )
-    kvpp_config = SimpleNamespace(size=2 if case == "kvpp" else 1)
-    cfg = SimpleNamespace(
-        compilation_config=SimpleNamespace(static_forward_context={"layer": owner}),
-        kv_transfer_config=object() if case == "connector" else None,
-    )
-    scope = dict(
-        torch=torch,
-        torch_npu=SimpleNamespace() if case == "no_writer" else SimpleNamespace(npu_mla_prolog_v3=Mock()),
-        AscendW8A8LinearMethod=StaticW8A8,
-        AscendW8A8DynamicLinearMethod=type("DynamicW8A8", (), {}),
-        AscendW8A8MXFP8DynamicLinearMethod=type("DynamicMXFP8", (), {}),
-        AscendMLAAttentionSpec=Spec,
-        MLAAttentionSpec=Spec,
-        MLAAttention=SimpleNamespace,
-        NoopOffloader=object,
-        get_offloader=object,
-        enable_sfa=lambda _: False,
-        get_ascend_config=lambda: SimpleNamespace(kvpp_config=kvpp_config),
-        supports_strided_mla_cache=lambda *_: False,
-        use_component_major_mla_pd_layout=lambda _: True,
-        get_current_hardware_profile=lambda: SimpleNamespace(supports=lambda _: case != "a3"),
-        HardwareCapability=SimpleNamespace(MLA_FLASH=1),
-        get_flashmla_ops=lambda: None if case == "no_ops" else (Mock(), Mock()),
-        MLA_FLASH_SUPPORTED_Q_HEADS=runtime.api.MLA_FLASH_SUPPORTED_Q_HEADS,
-        FLASHMLA_NUM_KV_HEADS=1,
-        FLASHMLA_V_DIM=512,
-        FLASHMLA_QK_DIM=576,
-        get_layers_from_vllm_config=lambda *_: {"layer": owner},
-        AttentionLayerBase=object,
-    )
-    pcp_size, dcp_size = {"pcp_dcp": (2, 2), "unsharded": (1, 1), "dcp_only": (1, 2)}.get(case, (2, 1))
-    quant_method = SimpleNamespace(quant_method=StaticW8A8()) if case == "static_w8a8" else None
-    impl = SimpleNamespace(
-        _model_tag="dspark_head" if case == "draft_tag" else "backbone",
-        use_pcp_flashmla=False,
-        use_flashmla=False,
-        vllm_config=cfg,
-        layer_name="layer",
-        is_pcp_decode_sharded=pcp_size > 1 and dcp_size == 1,
-        use_pcp=pcp_size > 1,
-        use_dcp=dcp_size > 1,
-        q_lora_rank={"q_rank": 1024, "wide": 2048}.get(case, 1536),
-        qk_nope_head_dim={"nope_dim": 64, "wide": 192}.get(case, 128),
-        is_draft_model=case == "draft",
-        num_heads=24 if case == "unsupported_heads" else 8,
-        num_kv_heads=1,
-        kv_lora_rank=512,
-        qk_rope_head_dim=64,
-        sliding_window=None,
-        enable_kv_nz=case == "nz",
-        dtype=DTYPE,
-        fa_quant_layer=False,
-        use_mla_rope=True,
-        q_a_layernorm=object(),
-        kv_a_layernorm=object(),
-        fused_qkv_a_proj=SimpleNamespace(
-            input_size=123 if case == "invalid_input_size" else 7168, quant_method=quant_method
-        ),
-        q_proj=SimpleNamespace(quant_method=quant_method),
-        _get_context_prolog_quant_method=load(MLA, "_get_context_prolog_quant_method", scope, "AscendMLAImpl"),
-        _prepare_prolog_v3_weights=Mock(),
-        _get_pcp_decode_workspace=Mock(return_value=object()),
-    )
-    owner.impl = bind(
-        impl,
-        "AscendMLAImpl",
-        [
-            "_prepare_prolog_v3_weights_after_loading",
-            "_can_use_pcp_flashmla",
-            "_supports_flashmla",
-            "supports_prolog_v3_writer",
-            "_supports_strided_mla_projection",
-            "_supports_prolog_v3_input_size",
-            "supports_prolog_v3_dtype",
-            "_supports_prolog_v3_ops",
-            "supports_prolog_v3_projection",
-            "supports_prolog_v3_quantization",
-        ],
-        scope,
-    )
-    impl._prepare_prolog_v3_weights_after_loading()
-    single = load("vllm_ascend/worker/v2/attn_utils.py", "_uses_single_raw_mla_cache", scope)
-    assert impl.use_pcp_flashmla is (case in ("target", "wide", "static_w8a8"))
-    if case == "kvpp":
-        impl._prepare_prolog_v3_weights.assert_called_once()
-        impl._get_pcp_decode_workspace.assert_called_once()
-    if case in ("nope_dim", "q_rank", "indexer"):
-        impl._prepare_prolog_v3_weights.assert_not_called()
-    assert single(cfg, "layer", spec) is impl.use_pcp_flashmla
-    if pcp_size > 1:
-        assert not impl._supports_flashmla(runtime.api.MLA_FLASH_SUPPORTED_Q_HEADS)
-
-
-@pytest.mark.parametrize("use_pcp_flashmla", [True, False])
-def test_pcp_cache_spec_matches_bound_layout(use_pcp_flashmla):
-    layer = bind(
-        SimpleNamespace(
-            impl=SimpleNamespace(use_flashmla=False, use_pcp_flashmla=use_pcp_flashmla),
-            num_heads=HEADS,
-            kv_lora_rank=512,
-            qk_rope_head_dim=64,
-            is_draft_layer=False,
-            _get_kv_cache_format=lambda spec: (576, DTYPE, None, False, False, False),
-        ),
-        "AscendMLAAttention",
-        ["_get_ascend_cache_layout", "bind_kv_cache"],
-        dict(fields=lambda _: (), HIF8_C8_KV_CACHE_DTYPE="hif8", AscendMLAAttentionSpec=SimpleNamespace),
-    )
-    cfg = SimpleNamespace(model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="deepseek_v3")))
-    spec = layer._get_ascend_cache_layout(cfg, SimpleNamespace(cache_dtype_str=None, model_version=None), False)
-    assert spec.mla_cache_layout == ("token_interleaved" if use_pcp_flashmla else "component_major")
-    assert spec.contiguous_cache_components is (not use_pcp_flashmla)
-    cache = (torch.empty(1, 128, 1, 576, dtype=DTYPE),)
-    layer.bind_kv_cache(cache)
-    assert layer.kv_cache is (cache[0] if use_pcp_flashmla else cache)
 
 
 def test_long_prompt_keeps_local_width_and_uses_fragment_end(runtime):

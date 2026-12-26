@@ -4,17 +4,24 @@
 from collections import namedtuple
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
 import torch
+from vllm.config import ParallelConfig
+from vllm.model_executor.offloader.base import NoopOffloader
+from vllm.v1.worker.workspace import WorkspaceManager
 
 import vllm_ascend.ops  # noqa: F401  # Register ops before importing attention/device modules.
+from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.attention import mla_v1
 from vllm_ascend.attention import utils as flashmla
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, split_flashmla_requests
-from vllm_ascend.attention.mla_v1 import AscendMLAImpl
+from vllm_ascend.attention.mla_v1 import AscendMLAAttention, AscendMLAImpl
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.device.hardware_profile import HardwareCapability
+from vllm_ascend.quantization.methods import AscendW8A8LinearMethod
 
 
 def _selector_impl(**attrs):
@@ -137,6 +144,111 @@ def test_flashmla_selection_requires_operator_and_supported_mla_config(monkeypat
     assert AscendMLAImpl._can_use_flashmla(impl)
     config.parallel_config.decode_context_parallel_size = 4
     assert not AscendMLAImpl._can_use_flashmla(impl)
+
+
+@pytest.mark.parametrize(
+    "case, expect_flashmla, expect_pcp_writer",
+    [
+        ("target", True, True),
+        ("wide", True, True),
+        ("static_w8a8", True, True),
+        ("a3", False, True),
+        ("kvpp", False, True),
+        ("unsupported_heads", False, True),
+        ("no_ops", False, True),
+        ("draft_spec", False, True),
+        ("noncausal", False, True),
+        ("draft", False, False),
+        ("draft_tag", False, False),
+        ("pcp_dcp", False, False),
+        ("unsharded", False, False),
+        ("dcp_only", False, False),
+        ("q_rank", False, False),
+        ("nope_dim", False, False),
+        ("fp16_kv", False, False),
+        ("no_writer", False, False),
+        ("invalid_input_size", False, False),
+        ("nz", False, False),
+        ("connector", False, False),
+        ("indexer", False, False),
+    ],
+)
+def test_pcp_flashmla_post_load_selection(monkeypatch, case, expect_flashmla, expect_pcp_writer):
+    pcp, dcp = {"pcp_dcp": (2, 2), "unsharded": (1, 1), "dcp_only": (1, 2)}.get(case, (2, 1))
+    parallel = ParallelConfig(
+        tensor_parallel_size=dcp, prefill_context_parallel_size=pcp, decode_context_parallel_size=dcp
+    )
+    spec = AscendMLAAttentionSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=576,
+        dtype=torch.float16 if case == "fp16_kv" else torch.bfloat16,
+        is_draft=case == "draft_spec",
+        non_causal_multi_token_decode=case == "noncausal",
+    )
+    layer = AscendMLAAttention.__new__(AscendMLAAttention)
+    torch.nn.Module.__init__(layer)
+    layer.indexer = object() if case == "indexer" else None
+    layer.get_kv_cache_config = lambda _: SimpleNamespace(spec=spec)
+    config = SimpleNamespace(
+        additional_config={"enable_kvpp": case == "kvpp"},
+        parallel_config=parallel,
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
+        compilation_config=SimpleNamespace(static_forward_context={"layer": layer}, cudagraph_capture_sizes=[]),
+        kv_transfer_config=object() if case == "connector" else None,
+    )
+    manager = WorkspaceManager(torch.device("cpu"))
+    kvpp = KVPPConfig.from_vllm_config(config)
+    profile = SimpleNamespace(supports=lambda cap: case != "a3" and cap is HardwareCapability.MLA_FLASH)
+    monkeypatch.setattr(mla_v1, "current_workspace_manager", lambda: manager)
+    monkeypatch.setattr(mla_v1, "get_offloader", NoopOffloader)
+    monkeypatch.setattr(mla_v1, "get_ascend_config", lambda: SimpleNamespace(kvpp_config=kvpp))
+    monkeypatch.setattr(mla_v1, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr(mla_v1, "get_flashmla_ops", lambda: None if case == "no_ops" else (object(), object()))
+    monkeypatch.setattr(mla_v1.backends, "model_tag", "dspark_head" if case == "draft_tag" else "backbone")
+    if case == "no_writer":
+        monkeypatch.delattr(mla_v1.torch_npu, "npu_mla_prolog_v3", raising=False)
+
+    use_pcp = mla_v1.is_pcp_enabled(config)
+    method = SimpleNamespace(quant_method=object.__new__(AscendW8A8LinearMethod)) if case == "static_w8a8" else None
+    impl = layer.impl = _selector_impl(
+        vllm_config=config,
+        layer_name="layer",
+        _model_tag=mla_v1.backends.model_tag,
+        is_draft_model=case == "draft",
+        use_pcp=use_pcp,
+        use_dcp=dcp > 1,
+        is_pcp_decode_sharded=use_pcp and parallel.pcp_shard_decode_requests,
+        use_flashmla=False,
+        use_pcp_flashmla=False,
+        num_heads=24 if case == "unsupported_heads" else 8,
+        num_kv_heads=1,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        q_lora_rank={"q_rank": 1024, "wide": 2048}.get(case, 1536),
+        qk_nope_head_dim={"nope_dim": 64, "wide": 192}.get(case, 128),
+        use_mla_rope=True,
+        enable_kv_nz=case == "nz",
+        dtype=torch.bfloat16,
+        fa_quant_layer=False,
+        q_a_layernorm=object(),
+        kv_a_layernorm=object(),
+        fused_qkv_a_proj=SimpleNamespace(input_size=123 if case == "invalid_input_size" else 7168, quant_method=method),
+        q_proj=SimpleNamespace(quant_method=method),
+        W_UV=torch.empty(0),
+        _prepare_prolog_v3_weights=Mock(),
+        _pcp_decode_workspace=None,
+    )
+    impl._prepare_prolog_v3_weights_after_loading()
+    assert impl.use_pcp_flashmla is expect_flashmla
+    if expect_pcp_writer:
+        # FIA can still consume the PCP writer when only the FlashMLA reader is unsupported.
+        impl._prepare_prolog_v3_weights.assert_called_once()
+        assert impl._pcp_decode_workspace[2].tolist() == list(range(8))
+    else:
+        assert impl._pcp_decode_workspace is None
+        if use_pcp:
+            impl._prepare_prolog_v3_weights.assert_not_called()
 
 
 def test_quant_flashmla_selection_is_k3_dspark_c8(monkeypatch):

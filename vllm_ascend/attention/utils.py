@@ -33,6 +33,7 @@ from vllm_ascend.core.kv_cache_compat import (
 )
 from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio, supports_component_major_mla_pd
 from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
+from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.device.utils import FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import record_attention_load_kv
@@ -102,6 +103,22 @@ def combine_cache_components(data: torch.Tensor, scales: torch.Tensor) -> torch.
     shape = (*data.shape[:-1], data.shape[-1] + scales.shape[-1] * scales.element_size() // data.element_size())
     inner = tuple(prod(shape[dim + 1 :]) for dim in range(1, len(shape)))
     return torch.as_strided(data, shape, (data.stride(0), *inner), storage_offset=data.storage_offset())
+
+
+def write_paged_cache(cache: torch.Tensor, updates: torch.Tensor, slots: torch.Tensor) -> None:
+    """Write flat token rows into [pages, page_size, 1, width] without copying the destination."""
+    if cache.is_contiguous():
+        DeviceOperator.scatter_cache(cache.view(-1, updates.shape[-1]), slots.view(-1, 1), updates)
+        return
+
+    # Only the strided path needs the Triton writer. Flattening a padded page
+    # would either lose its stride or create a detached copy of the KV cache.
+    from vllm_ascend.attention.dsa_attn_kv_plan import write_dsa_cache
+
+    if cache.element_size() == updates.element_size() == 1 and cache.dtype != torch.int8:
+        write_dsa_cache(cache.view(torch.int8), updates.view(torch.int8), slots)
+    else:
+        write_dsa_cache(cache, updates, slots)
 
 
 def use_component_major_mla_pd_layout(vllm_config: VllmConfig, *, impl: Any = None) -> bool:

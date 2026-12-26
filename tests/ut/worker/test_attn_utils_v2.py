@@ -58,7 +58,7 @@ from vllm_ascend.attention.dsa_v1 import (
     AscendDSASWABackend,
 )
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionBackend
-from vllm_ascend.attention.mla_v1 import AscendMLAAttention, AscendMLABackend, AscendMLAImpl
+from vllm_ascend.attention.mla_v1 import AscendMLAAttention, AscendMLABackend, AscendMLAImpl, AscendPCPFlashMLABackend
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAMetadataBuilder
 from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
@@ -710,7 +710,8 @@ def test_v2_mla_single_raw_backing_selects_layout_by_resolved_backend(monkeypatc
 
 
 @pytest.mark.parametrize("padded", [False, True])
-def test_v2_pcp_mla_plans_and_binds_distinct_target_and_draft_caches(monkeypatch, padded):
+@pytest.mark.parametrize("peer", ["draft", "fallback"])
+def test_v2_pcp_mla_plans_and_binds_flashmla_and_fia_caches(monkeypatch, padded, peer):
     layers: dict[str, AscendMLAAttention] = {}
     hf_config = SimpleNamespace(model_type="deepseek_v3")
     config = SimpleNamespace(
@@ -735,8 +736,7 @@ def test_v2_pcp_mla_plans_and_binds_distinct_target_and_draft_caches(monkeypatch
         block_size=384, num_kv_heads=1, head_size=576, dtype=torch.bfloat16, page_size_padded=488448 if padded else None
     )
     specs = {}
-    groups = []
-    for name in ("target", "draft"):
+    for name in ("target", peer):
         layer = AscendMLAAttention.__new__(AscendMLAAttention)
         torch.nn.Module.__init__(layer)
         layer.kv_lora_rank, layer.qk_rope_head_dim, layer.num_heads = 512, 64, 64
@@ -747,32 +747,34 @@ def test_v2_pcp_mla_plans_and_binds_distinct_target_and_draft_caches(monkeypatch
         layer.impl.use_flashmla = False
         layer.impl.use_pcp_flashmla = name == "target"
         layers[name] = layer
-        spec = layer._get_ascend_cache_layout(
+        specs[name] = layer._get_ascend_cache_layout(
             config, replace(source, is_draft=layer.is_draft_layer), layer.is_draft_layer
-        )
-        specs[name] = spec
-        groups.append(
-            AttentionGroup(
-                backend=layer.get_attn_backend(), layer_names=[name], kv_cache_spec=spec, kv_cache_group_id=0
-            )
         )
 
     # One block table does not imply one physical descriptor. Layout participates in spec equality.
+    assert specs["target"].mla_cache_layout == "token_interleaved" and not specs["target"].contiguous_cache_components
+    assert specs[peer].mla_cache_layout == "component_major" and specs[peer].contiguous_cache_components
     group = KVCacheGroup(kv_cache_specs=specs, manager_config=FullAttentionManager.config(), block_size=384)
     plan = get_kv_cache_config_from_groups(config, [group], num_blocks=2)
-    assert sorted(tuple(t.layers) for t in plan.kv_cache_tensors) == [("draft",), ("target",)]
+    assert {tuple(t.layers) for t in plan.kv_cache_tensors} == {(peer,), ("target",)}
+    groups = attn_utils._get_cache_attention_groups(plan, layers, {}, [128])
+    assert {tuple(g.layer_names): g.backend for g in groups} == {
+        ("target",): AscendPCPFlashMLABackend,
+        (peer,): AscendMLABackend,
+    }
     raw = attn_utils._allocate_kv_cache(plan, shared_layers={}, device=torch.device("cpu"))
     (fused_raw,) = raw["target"]
-    nope_raw, rope_raw = raw["draft"]
+    nope_raw, rope_raw = raw[peer]
     caches = attn_utils._reshape_kv_cache_v2(groups, raw, "auto", [128], {}, plan)
-    for name, layer in layers.items():
-        layer.bind_kv_cache(caches[name])
+    bind_kv_cache_to_layers(caches, layers)
 
     fused = layers["target"].kv_cache
-    nope, rope = layers["draft"].kv_cache
+    nope, rope = layers[peer].kv_cache
     assert fused.shape == (6, 128, 1, 576)
     assert fused.stride() == (81408 if padded else 73728, 576, 576, 1)
     assert fused.data_ptr() == fused_raw.data_ptr()
+    layers["target"].bind_kv_cache((fused,))
+    assert layers["target"].kv_cache is fused
     assert nope.shape == (6, 128, 1, 512) and rope.shape == (6, 128, 1, 64)
     assert nope.is_contiguous() and rope.is_contiguous()
     assert nope.data_ptr() == nope_raw.data_ptr() and rope.data_ptr() == rope_raw.data_ptr()

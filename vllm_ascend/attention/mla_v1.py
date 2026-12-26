@@ -55,7 +55,6 @@ from vllm_ascend.attention.flashmla import (
     split_flashmla_requests,
 )
 from vllm_ascend.attention.mla_draft_window import MLADraftWindow
-from vllm_ascend.attention.paged_cache import write_paged_cache
 from vllm_ascend.attention.utils import (
     ATTENTION_UPDATE_MAX_INPUTS,
     MLA_FLASH_SUPPORTED_Q_HEADS,
@@ -79,6 +78,7 @@ from vllm_ascend.attention.utils import (
     supports_strided_mla_cache,
     use_component_major_mla_pd_layout,
     wait_for_kv_layer_from_connector,
+    write_paged_cache,
 )
 from vllm_ascend.compilation.updatable_graph import get_capture_resource, register_task
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
@@ -130,6 +130,16 @@ def _quantize_flashmla_query(q_nope, q_rope, kv_descale):
 def _quantize_flashmla_kv_rows(pages, num_tokens, scale):
     rows = pages.flatten(0, 1)[:num_tokens]
     return torch_npu.npu_quantize(rows.flatten(1).float(), scale, None, torch.float8_e4m3fn, -1, False).view_as(rows)
+
+
+def _pack_pcp_kv(nope: torch.Tensor, rope: torch.Tensor, spare_pages: torch.Tensor) -> torch.Tensor:
+    """Pack the all-gather input into unused whole NoPE pages when it fits."""
+    rows = nope.shape[0]
+    width = nope.shape[-1] + rope.shape[-1]
+    packed_out = None
+    if rows * width <= spare_pages.numel():
+        packed_out = spare_pages.view(-1)[: rows * width].view(rows, 1, width)
+    return torch.cat((nope, rope), dim=-1, out=packed_out)
 
 
 class AscendMLABackend(AttentionBackend):
@@ -611,20 +621,14 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         self.flashmla_state = None
         self.pcp_flashmla_state = None
         self.use_a3_mla_sink = False
-        pcp_impls = [
-            static_forward_context[name].impl
-            for name in layer_names
-            if getattr(static_forward_context[name].impl, "use_pcp_flashmla", False) is True
-        ]
-        if pcp_impls:
-            if not self.is_pcp_decode_sharded or get_pcp_group().world_size != self.pcp_size:
-                raise ValueError("PCP FlashMLA requires request-sharded PCP with a matching process group")
-            if len(pcp_impls) != len(layer_names) or len({(i.num_heads, i.scale, i.dtype) for i in pcp_impls}) != 1:
-                raise ValueError("PCP FlashMLA requires a homogeneous target MLA attention group")
+        if getattr(impl, "use_pcp_flashmla", False) is True:
+            # The attention group key does not include the scale shared by the adapter.
+            if any(static_forward_context[name].impl.scale != impl.scale for name in layer_names[1:]):
+                raise ValueError("PCP FlashMLA layers must share the same scale")
             # Keep the non-PCP decode reorder in ModelRunner disabled. PCP
             # owns the order of the local fragments and rank-major KV slots.
             self.pcp_flashmla_state = FlashMLAMetadataBuilder(
-                pcp_impls[0],
+                impl,
                 device,
                 scheduler_config.max_num_seqs,
                 self.attn_mask_builder.get_splitfuse_attn_mask(),
@@ -1459,13 +1463,18 @@ class AscendMLAImpl(MLAAttentionImpl):
         self._quant_flashmla_writer_scales: tuple[torch.Tensor, torch.Tensor] | None = None
         self._quant_flashmla_prolog_workspace: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
 
+    def _has_flashmla_kv_shape(self) -> bool:
+        return (
+            self.num_kv_heads == FLASHMLA_NUM_KV_HEADS
+            and self.kv_lora_rank == FLASHMLA_V_DIM
+            and self.qk_rope_head_dim == FLASHMLA_QK_DIM - FLASHMLA_V_DIM
+        )
+
     def _supports_flashmla(self, supported_q_heads: frozenset[int], *, pcp: bool = False) -> bool:
         return (
             get_current_hardware_profile().supports(HardwareCapability.MLA_FLASH)
             and self.num_heads in supported_q_heads
-            and self.num_kv_heads == FLASHMLA_NUM_KV_HEADS
-            and self.kv_lora_rank == FLASHMLA_V_DIM
-            and self.qk_rope_head_dim == FLASHMLA_QK_DIM - FLASHMLA_V_DIM
+            and self._has_flashmla_kv_shape()
             and not self.enable_kv_nz
             and self.use_pcp == pcp
             and use_component_major_mla_pd_layout(self.vllm_config)
@@ -1808,11 +1817,9 @@ class AscendMLAImpl(MLAAttentionImpl):
             # FIA reader. Reject unsupported projections before either backend
             # allocates its workspace or commits to a fused cache.
             if get_current_hardware_profile().supports(HardwareCapability.MLA_FLASH) and not (
-                self.q_lora_rank in (1536, 2048)
-                and self.kv_lora_rank == 512
+                self._has_flashmla_kv_shape()
+                and self.q_lora_rank in (1536, 2048)
                 and self.qk_nope_head_dim in (128, 192)
-                and self.qk_rope_head_dim == 64
-                and self.num_kv_heads == 1
                 and 1 <= self.num_heads <= 128
             ):
                 return
@@ -4074,18 +4081,17 @@ class AscendMLAImpl(MLAAttentionImpl):
     def _forward_pcp_flashmla(self, layer_name, hidden_states, cache, metadata, output):
         """Write all peers' KV once, then attend from the local causal fragments."""
         flash = metadata.external_flashmla
-        if flash is None or not metadata.pcp_partitioned or not isinstance(cache, torch.Tensor):
-            raise RuntimeError("PCP FlashMLA requires sharded metadata and a token-fused cache")
-        workspace = self._pcp_decode_workspace
+        if not isinstance(cache, torch.Tensor):
+            raise RuntimeError("PCP FlashMLA requires a token-fused cache")
+        nope, rope, indices = self._pcp_decode_workspace
         rows = metadata.num_input_tokens
-        if workspace is None or rows > workspace[2].numel() or rows > hidden_states.shape[0]:
+        if rows > indices.numel() or rows > hidden_states.shape[0]:
             raise RuntimeError("PCP FlashMLA local rows exceed the prepared Prolog capacity")
         group = get_pcp_group()
-        nope, rope, indices = workspace
         pages = cdiv(rows, nope.shape[1])
         # Every rank publishes its current tokens, including padded rows.
         preprocessed = self._prepare_pcp_flashmla_qkv(hidden_states, metadata, (nope[:pages], rope[:pages]), indices)
-        local_kv = torch.cat((nope.flatten(0, 1)[:rows], rope.flatten(0, 1)[:rows]), dim=-1)
+        local_kv = _pack_pcp_kv(nope.flatten(0, 1)[:rows], rope.flatten(0, 1)[:rows], nope[pages:])
         gathered = group.all_gather(local_kv, dim=0)
         wait_for_kv_layer_from_connector(layer_name)
         if self.layerwise_kv_cache_hook is not None:
@@ -4096,7 +4102,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         # One right-aligned causal pass covers prefix hits, head/tail fragments
         # and decode rows. Preserve the padded shape for graph replay and TP.
         projected = self._forward_external_flashmla(preprocessed, cache, metadata)
-        projected.masked_fill_(~flash.token_live[:, None], 0)
+        projected.masked_fill_(flash.pcp_padding_mask[:, None], 0)
         if self.g_proj is not None:
             gate = self.g_proj(hidden_states[:rows].contiguous())[0]
             flash_attention_gate(projected, gate)
@@ -4148,14 +4154,7 @@ class AscendMLAImpl(MLAAttentionImpl):
             self.layerwise_kv_cache_hook.wait_for_layer(layer_name)
         current_nope, current_rope = (t.flatten(0, 1)[:rows] for t in scratch)
         if rows:
-            # Keep both writer caches dense. Only whole NoPE pages beyond scratch
-            # are available for packing the all-gather input.
-            spare = nope[pages:].view(-1)
-            width = self.kv_lora_rank + self.qk_rope_head_dim
-            packed_out = None
-            if rows * width <= spare.numel():
-                packed_out = spare[: rows * width].view(rows, 1, width)
-            packed = torch.cat((current_nope, current_rope), dim=-1, out=packed_out)
+            packed = _pack_pcp_kv(current_nope, current_rope, nope[pages:])
             all_kv = group.all_gather(packed, dim=0)
             all_nope, all_rope = all_kv.split((self.kv_lora_rank, self.qk_rope_head_dim), dim=-1)
             DeviceOperator.reshape_and_cache(
