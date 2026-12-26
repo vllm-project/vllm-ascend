@@ -371,11 +371,15 @@ def test_indexer_cache_uses_sfa_indexer_spec(mock_get_vllm_config: MagicMock) ->
     sharded = AscendSFAIndexerCacheSpec(
         block_size=512, indexer_cp_size=2, num_kv_heads=1, head_size=128, dtype=spec.dtype
     )
-    pages = torch.zeros(4, 2, 128, 128, dtype=spec.dtype)[:, 1:]
+    backing = torch.zeros(4, 2, 128, 128, dtype=spec.dtype)
+    pages = backing[:, 1:]
     AscendMiniMaxM3IndexerBackend.bind_kv_cache(index_cache, pages, sharded)
     (keys,) = index_cache.kv_cache
     assert keys.shape == (4, 128, 1, 128)
     assert keys.data_ptr() == pages.data_ptr() and keys.stride(0) == pages.stride(0)
+    keys[2].fill_(7)
+    assert backing[2, 1].eq(7).all()
+    assert not backing[:, 0].any() and not backing[[0, 1, 3], 1].any()
     assert AscendMiniMaxM3IndexerBackend.get_kv_cache_shape(
         num_blocks=4,
         block_size=128,
@@ -1536,7 +1540,10 @@ def test_sharded_indexer_metadata_routes_lengths_and_preserves_buffers(
         builder.index_query_offsets,
     ]
     assert len({tensor.data_ptr() for tensor in persistent}) == len(persistent)
+    from vllm_ascend.worker.v2.attn_metadata import initialize_kernel_block_table_buffers
+
     common = _create_common_attn_metadata(BatchSpec(seq_lens, query_lens), span, device)
+    initialize_kernel_block_table_buffers([group], len(seq_lens), [common.block_table_tensor.shape[1]])
     common.num_actual_tokens = split[2] + split[3]
     common.slot_mapping = torch.cat((torch.arange(common.num_actual_tokens) * 128 + 127, torch.full((3,), -1)))
     query_len = max(query_lens[0], 1)
