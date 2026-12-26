@@ -13,6 +13,7 @@ from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.config.cache import CacheDType
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
+from vllm.lora.layers.base import BaseLayerWithLoRA
 from vllm.triton_utils import HAS_TRITON
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -2323,6 +2324,8 @@ class AscendDSAImpl(AttentionImplBase[Any]):
     @staticmethod
     def _can_bypass_module_call(layer: Any) -> bool:
         """Return whether calling ``layer.custom_op.apply_into`` directly preserves module semantics."""
+        if isinstance(layer, BaseLayerWithLoRA):
+            return False
         if not isinstance(layer, nn.Module):
             return True
         module = nn.modules.module
@@ -2532,7 +2535,12 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         write_swa_cache=True,
     ):
         """Run the MLA prolog on the current stream."""
-        share_hs_quant = _is_w8a8_dynamic(self.wq_a) and _is_w8a8_dynamic(self.wkv)
+        share_hs_quant = (
+            _is_w8a8_dynamic(self.wq_a)
+            and _is_w8a8_dynamic(self.wkv)
+            and not isinstance(self.wq_a, BaseLayerWithLoRA)
+            and not isinstance(self.wkv, BaseLayerWithLoRA)
+        )
         if share_hs_quant:
             hs_int8, hs_pertoken_scale = torch_npu.npu_dynamic_quant(hidden_states)
             q_a = torch_npu.npu_quant_matmul(
@@ -2547,7 +2555,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             q_a = self.wq_a(hidden_states)
 
         # q
-        if _is_w8a8_dynamic(self.wq_b):
+        if _is_w8a8_dynamic(self.wq_b) and not isinstance(self.wq_b, BaseLayerWithLoRA):
             qr, qr_pertoken_scale = torch.ops._C_ascend.npu_rms_norm_dynamic_quant(
                 q_a, self.q_norm.weight, epsilon=self.eps
             )

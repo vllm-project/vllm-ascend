@@ -1074,12 +1074,18 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
     packed_modules_mapping = {
         "gate_up_proj": ["gate_proj", "up_proj"],
     }
+    embedding_modules = {
+        "embed_tokens": "input_embeddings",
+        "lm_head": "output_embeddings",
+    }
     model_cls = DeepseekV4Model
     # Hash-MoE routing needs token IDs on later PP stages.
     requires_raw_input_tokens = True
 
     hf_to_vllm_mapper = WeightsMapper(
-        orig_to_new_regex={re.compile(r"^(?!model)"): "model."},
+        orig_to_new_regex={
+            re.compile(r"^(?!model)"): "model.",
+        },
         orig_to_new_substr={
             ".w1.": ".gate_proj.",
             ".w2.": ".down_proj.",
@@ -1095,7 +1101,9 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
             "model.head.": "lm_head.",
             "model.lm_head.": "lm_head.",
         },
-        orig_to_new_suffix={".scale": ".weight_scale"},
+        orig_to_new_suffix={
+            ".scale": ".weight_scale",
+        },
     )
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
@@ -1121,6 +1129,11 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
         self.num_moe_layers = self.config.num_hidden_layers
         self.set_moe_parameters()
         if vllm_config.lora_config is not None:
+            if getattr(vllm_config.lora_config, "enable_moe_shared_loras", False):
+                raise NotImplementedError(
+                    "DeepSeek-V4 LoRA on Ascend does not support --enable-moe-shared-loras; "
+                    "use per-expert MoE LoRA adapters instead."
+                )
             register_lora_wrappers(AscendCompressorLinearWithLoRA, AscendDeepseekV4GroupedWoAWithLoRA)
 
     def set_moe_parameters(self):
