@@ -934,3 +934,30 @@ def test_mamba_state_copy_skipped_without_deferral():
     connector.wait_for_layer_load("model.layers.7.linear_attn")
 
     first.wait_for_layer_load.assert_called_once_with("model.layers.7.linear_attn")
+
+
+@pytest.mark.parametrize("role", [KVConnectorRole.SCHEDULER, KVConnectorRole.WORKER])
+def test_defer_push_writes_requires_paired_layerwise_producers(role):
+    config = _hisparse_store_multi_config(with_hisparse=False)
+    transfer = config.kv_transfer_config
+    transfer.kv_role = "kv_producer"
+    children: list[dict] = [
+        {"kv_connector": name, "kv_role": "kv_producer", "kv_connector_extra_config": {"use_layerwise": True}}
+        for name in ("MooncakeConnectorV2", "AscendStoreConnector")
+    ]
+    transfer.kv_connector_extra_config.update(connectors=children, defer_push_writes=True)
+    push = SimpleNamespace(
+        connector_scheduler=MooncakePushConnectorScheduler.__new__(MooncakePushConnectorScheduler),
+        connector_worker=MooncakePushConnectorWorker.__new__(MooncakePushConnectorWorker),
+    )
+    with patch.object(
+        MultiConnector, "__init__", lambda self, **_: setattr(self, "_connectors", [push, SimpleNamespace()])
+    ):
+        AscendMultiConnector(config, role, None)
+        if role == KVConnectorRole.WORKER:
+            assert push.connector_worker.guard_step_reuse and push.connector_worker.delay_free
+        else:
+            assert push.connector_scheduler.delay_free
+        children[1]["kv_connector_extra_config"]["use_layerwise"] = False
+        with pytest.raises(ValueError, match="requires layerwise"):
+            AscendMultiConnector(config, role, None)

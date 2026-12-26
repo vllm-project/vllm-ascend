@@ -124,8 +124,6 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         return stats
 
     def __init__(self, vllm_config: "VllmConfig", role: KVConnectorRole, kv_cache_config: "KVCacheConfig"):
-        from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_scheduler import MooncakePushConnectorScheduler
-        from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import MooncakePushConnectorWorker
         from vllm_ascend.hisparse.host_pool import uses_memfabric_pd
 
         transfer = vllm_config.kv_transfer_config
@@ -172,13 +170,7 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
             role=role,
             kv_cache_config=kv_cache_config,
         )
-        # Only standalone Push can keep WRITEs in flight across the step boundary.
-        for child in self._connectors:
-            impl = getattr(
-                child, "connector_scheduler" if role == KVConnectorRole.SCHEDULER else "connector_worker", None
-            )
-            if isinstance(impl, (MooncakePushConnectorScheduler, MooncakePushConnectorWorker)):
-                impl.delay_free = False
+        self._configure_push_release(role, transfer, children)
 
         if "HiSparseConnector" in names and uses_memfabric_pd(transfer):
             from vllm_ascend.hisparse.connector import HiSparseConnector
@@ -228,6 +220,39 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         self.requires_mamba_state_copy_after_load = any(
             getattr(connector, "requires_mamba_state_copy_after_load", False) for connector in self._connectors
         )
+
+    def _configure_push_release(self, role: KVConnectorRole, transfer: Any, children: Any) -> None:
+        from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_scheduler import MooncakePushConnectorScheduler
+        from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import MooncakePushConnectorWorker
+
+        # The scheduler and worker must agree on who owns the source pages after a step.
+        defer = transfer.kv_connector_extra_config.get("defer_push_writes", False)
+        if not isinstance(defer, bool):
+            raise ValueError("defer_push_writes must be a boolean")
+        if defer and (
+            transfer.kv_role != "kv_producer"
+            or len(children) != 2
+            or {c.get("kv_connector") for c in children} != {"MooncakeConnectorV2", "AscendStoreConnector"}
+            or not all(
+                c.get("kv_role") == "kv_producer"
+                and c.get("kv_connector_extra_config", {}).get("use_layerwise") is True
+                for c in children
+            )
+        ):
+            raise ValueError("defer_push_writes requires layerwise Mooncake Push and AscendStore producers")
+
+        found = False
+        for child in self._connectors:
+            impl = getattr(
+                child, "connector_scheduler" if role == KVConnectorRole.SCHEDULER else "connector_worker", None
+            )
+            if isinstance(impl, (MooncakePushConnectorScheduler, MooncakePushConnectorWorker)):
+                impl.delay_free = defer
+                found = True
+                if isinstance(impl, MooncakePushConnectorWorker):
+                    impl.guard_step_reuse = defer
+        if defer and not found:
+            raise ValueError("defer_push_writes requires a Mooncake Push connector")
 
     def update_connector_output(self, connector_output) -> None:
         # Pull must ACK the producer as soon as the receive finishes, regardless

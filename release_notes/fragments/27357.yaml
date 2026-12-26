@@ -1,0 +1,9 @@
+pr: 27357
+entries:
+  - category: performance
+    text: >-
+      With layerwise Mooncake Push and AscendStore on the prefill side,
+      set `defer_push_writes` to `true` in the outer MultiConnector's
+      `kv_connector_extra_config` to overlap eligible transfers with the next
+      prefill step. This can keep KV pages allocated longer. The default
+      remains `false`.

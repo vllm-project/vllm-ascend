@@ -112,13 +112,21 @@ dependencies send one batched DONE and receive one ACK. No timer waits to fill
 a batch, and each request retains its own success or failure status. Deploy
 P and D with versions that both support batched completion messages; a new D
 also accepts the original single-request DONE format.
-P waits for this step's metadata queries and WRITEs before returning worker
+By default, MultiConnector waits for this step's metadata queries and WRITEs before returning worker
 results. DONE/ACK continues in the background, and request bookkeeping is retired
 after every destination's notification finishes. Normal prefill completion
 releases KV without delay-free; asynchronous scheduling remains enabled. This
 path currently assumes
 successful transfer; request-level transfer failure reporting is TODO. Early
 cancellation still retains the existing delayed-release protection.
+
+For a producer with exactly two layerwise children, MooncakeConnectorV2 Push
+and AscendStoreConnector, set `defer_push_writes` to `true` in the outer
+MultiConnector's `kv_connector_extra_config` to overlap eligible WRITEs with
+the next step. The default is `false`. The scheduler holds the request's KV
+pages until Push completes. This can increase peak KV usage. Partial pages
+and mutable intermediate states still wait. Rotating slots keep their
+layer reuse fence. Leave this option unset on D.
 
 P follows this lifecycle:
 
