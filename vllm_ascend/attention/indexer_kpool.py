@@ -2,9 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Cache metadata and execution backends for the GLM-Next pooled indexer."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from functools import partial
 from importlib import import_module
 from typing import Any
 
@@ -12,6 +11,7 @@ import torch
 import torch.nn.functional as F
 import torch_npu
 from torch import nn
+from vllm import envs as vllm_envs
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import (
@@ -21,8 +21,9 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     get_tp_group,
 )
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import ForwardContext, get_forward_context
 from vllm.logger import logger
+from vllm.model_executor.utils import refill_derived
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -57,6 +58,8 @@ from vllm_ascend.core.kv_cache_interface import (
 )
 from vllm_ascend.device.hardware_profile import AttentionBackendFamily, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
+from vllm_ascend.ops.tilelang import is_ascend_tilelang_available
+from vllm_ascend.ops.tilelang.pool_key_indexer.pool_cache_layout import score_hint_args, supports_pool_update
 from vllm_ascend.utils import is_pd_decode_recompute_scheduler_enabled
 
 # Below this many query rows per rank, keep every rank scoring the whole
@@ -133,6 +136,7 @@ class AscendIndexerKPoolRowShard:
     seq_lens: torch.Tensor
     pool_tail: torch.Tensor
     block_table: torch.Tensor
+    max_visible_pools: int | None = None
 
 
 _ROW_SHARD_EXCHANGE_WORKSPACE: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
@@ -268,6 +272,19 @@ def _get_kpool_pcp_global_metadata(
     )
 
 
+def _pool_score_block_table(table: torch.Tensor, table_page_size: int, cache_page_size: int) -> torch.Tensor:
+    """Convert block-table subpage IDs to the physical pages shared by K and its scales."""
+    if table_page_size <= 0 or cache_page_size <= 0 or cache_page_size % table_page_size:
+        raise ValueError("FP8 KPool cache pages must contain whole block-table subpages.")
+    if table_page_size == cache_page_size:
+        return table
+    subpages = cache_page_size // table_page_size
+    if table.shape[1] % subpages:
+        raise ValueError("FP8 KPool block-table width must cover whole cache pages.")
+    # Each wide page has consecutive subpage IDs. Floor division keeps -1 padding invalid.
+    return torch.div(table[:, ::subpages], subpages, rounding_mode="floor")
+
+
 @dataclass
 class _DCPPoolSelection:
     """Per-query CANN inputs and merge bounds shared by all scoring layers."""
@@ -309,6 +326,39 @@ class AscendIndexerKPoolMetadata:
     dcp_selection: _DCPPoolSelection | None = None
     # Prefill with DCP uses a transient, rank-major view of the active history.
     kv_gather_block_ids: torch.Tensor | None = None
+    max_visible_pools: int | None = None
+    is_pcp_prefill: bool = False
+    pcp_queries_cover_pool: bool = False
+    uniform_score_tiles: torch.Tensor | None = None
+
+
+def _can_use_tilelang_pool(config: VllmConfig, cache_dtype: torch.dtype) -> bool:
+    return (
+        cache_dtype == torch.float8_e4m3fn
+        and config.parallel_config.decode_context_parallel_size == 1
+        and not vllm_envs.VLLM_BATCH_INVARIANT
+        and (config.kernel_config.enable_jit_warmup or config.model_config.enforce_eager)
+        and is_ascend_tilelang_available()
+    )
+
+
+def _pcp_uses_live_metadata(context: ForwardContext) -> bool:
+    # PIECEWISE breaks at mla_forward. A merged FULL capture can report NONE.
+    if context.cudagraph_runtime_mode not in (CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE):
+        return False
+    return not context.additional_kwargs.get("capturing", False)
+
+
+def _pcp_queries_cover_pool(common: CommonAttentionMetadata, pool_size: int) -> bool:
+    """Every local segment must guarantee work before dropping CANN's dummy request."""
+    starts = common.query_start_loc_cpu
+    n = common.num_reqs
+    if not n or starts is None or starts.device.type != "cpu" or starts.numel() < n + 1:
+        return False
+    offsets = starts[: n + 1].numpy()
+    return bool(
+        offsets[0] == 0 and offsets[-1] == common.num_actual_tokens and (offsets[1:] - offsets[:-1] >= pool_size).all()
+    )
 
 
 @dataclass
@@ -323,6 +373,15 @@ class _KPoolMetadataBuffers:
     pool_tail: torch.Tensor
     start_offsets: torch.Tensor
     pooled_slot_mapping: torch.Tensor
+    uniform_score_tiles: torch.Tensor | None = None
+
+
+def iter_kpool_backends(config: VllmConfig) -> Iterator["Glm5NextKPoolIndexerBackend"]:
+    for layer in config.compilation_config.static_forward_context.values():
+        indexer = getattr(getattr(layer, "impl", None), "indexer", None)
+        backend = getattr(indexer, "impl", indexer)
+        if isinstance(backend, Glm5NextKPoolIndexerBackend):
+            yield backend
 
 
 class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
@@ -405,6 +464,7 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
         # FULL draft graphs can pad requests beyond max_num_seqs.
         self._max_num_metadata_reqs = max(scheduler_config.max_num_seqs, self._max_num_batched_tokens)
         self._max_num_write_tokens = self._max_num_batched_tokens * self.pcp_size
+        self._prepare_score_hint = _can_use_tilelang_pool(vllm_config, kv_cache_spec.dtype)
         # Keep captured storage isolated between MTP draft steps.
         self._metadata_buffers: dict[int, _KPoolMetadataBuffers] = {}
         self._write_metadata_buffers: dict[int, _KPoolMetadataBuffers] = {}
@@ -515,6 +575,9 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
             seq_lens=seq_lens,
             pool_tail=pool_tail,
             block_table=block_table,
+            max_visible_pools=(
+                max(0, int(local_visible.max())) // self.compress_ratio if self._prepare_score_hint else None
+            ),
         )
 
     def _get_metadata_buffers(
@@ -537,6 +600,9 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
                 pool_tail=torch.empty(reqs, dtype=torch.int64, device=self.device),
                 start_offsets=torch.empty(reqs, dtype=torch.int32, device=self.device),
                 pooled_slot_mapping=torch.empty(tokens + 1, dtype=torch.int64, device=self.device),
+                uniform_score_tiles=torch.empty(reqs + 2, dtype=torch.int64, device=self.device)
+                if self._prepare_score_hint and not write
+                else None,
             )
             metadata_buffers[key] = buffers
         return buffers
@@ -663,9 +729,11 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
                 metadata.dcp_selection = self._build_dcp_selection(metadata, graph_capture)
         metadata.indexer_row_shard = self._build_indexer_row_shard(common_attn_metadata, graph_capture)
         pcp_context = common_attn_metadata.pcp_context
-        if pcp_context is not None and (
-            self.is_pcp_decode_sharded or has_requests_to_run_as_prefill(pcp_context.global_batch)
-        ):
+        if pcp_context is not None:
+            metadata.is_pcp_prefill = has_requests_to_run_as_prefill(pcp_context.global_batch)
+            if self._prepare_score_hint and metadata.is_pcp_prefill and not graph_capture:
+                metadata.pcp_queries_cover_pool = _pcp_queries_cover_pool(common_attn_metadata, self.compress_ratio)
+        if pcp_context is not None and (self.is_pcp_decode_sharded or metadata.is_pcp_prefill):
             cache_group_idx = common_attn_metadata.pcp_cache_group_idx
             if cache_group_idx is None:
                 raise RuntimeError("KPool PCP metadata requires the PCP cache-group index.")
@@ -708,6 +776,8 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
         from vllm_ascend.ops.triton.glm5_next_cann_keypool import build_keypool_metadata  # type: ignore[import-untyped]
 
         state_table = self._get_state_table(common_attn_metadata, graph_capture, buffers.slot_mapping.data_ptr())
+        hint = buffers.uniform_score_tiles[: num_reqs + 2] if buffers.uniform_score_tiles is not None else None
+        hint_args = score_hint_args(num_cache_tokens, num_reqs, hint) if hint is not None else ()
         (
             positions,
             slot_mapping,
@@ -724,10 +794,16 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
             num_source_tokens,
             self.logical_block_size,
             self.compress_ratio,
+            *hint_args,
         )
         block_table = common_attn_metadata.block_table_tensor[:num_reqs]
         if self.dcp_size > 1:
             block_table = block_table[:, : self._dcp_local_cols]
+        max_visible_pools = None
+        if self._prepare_score_hint and not graph_capture and not write and num_reqs:
+            host_seq_lens = common_attn_metadata.seq_lens_cpu_upper_bound
+            if host_seq_lens is not None and host_seq_lens.device.type == "cpu" and host_seq_lens.numel() >= num_reqs:
+                max_visible_pools = max(0, int(host_seq_lens[:num_reqs].max())) // self.compress_ratio
         return AscendIndexerKPoolMetadata(
             block_table=block_table,
             slot_mapping=slot_mapping,
@@ -746,6 +822,8 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
             ],
             keypool_state_table=state_table,
             keypool_start_offsets=buffers.start_offsets[:num_reqs],
+            max_visible_pools=max_visible_pools,
+            uniform_score_tiles=hint,
         )
 
     def build_for_cudagraph_capture(self, common_attn_metadata: CommonAttentionMetadata) -> AscendIndexerKPoolMetadata:
@@ -758,7 +836,14 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
         **kwargs,
     ) -> AscendIndexerKPoolMetadata:
         del attn_state
-        return self.build(0, common_attn_metadata, _graph_capture=True, **kwargs)
+        metadata = self.build(0, common_attn_metadata, _graph_capture=True, **kwargs)
+        # vLLM may skip the eager warmup for a graph descriptor. Resolve its exact
+        # score and selection layouts while the bound caches are available.
+        if self._prepare_score_hint and not metadata.is_pcp_prefill and not self.vllm_config.model_config.enforce_eager:
+            for backend in iter_kpool_backends(self.vllm_config):
+                if backend.k_cache.prefix in self.layer_names:
+                    backend.warmup_pool_graph(metadata, common_attn_metadata.num_input_tokens)
+        return metadata
 
     def build_for_drafting(
         self,
@@ -1045,6 +1130,45 @@ class AscendIndexerKPoolTailBackend(AttentionBackend):
         return (num_blocks, block_size, 2 * head_size)
 
 
+@dataclass
+class _ProjectedPoolGather:
+    finish: Callable[[], torch.Tensor]
+
+    def __call__(self) -> torch.Tensor:
+        return self.finish()
+
+
+_PCP_PROJECTED_ROWS_PER_GATHER = 4096
+
+
+def _gather_projected_pool_rows(rows: torch.Tensor, restore_indices: torch.Tensor, group: Any) -> _ProjectedPoolGather:
+    count, width = rows.shape
+    chunk = _PCP_PROJECTED_ROWS_PER_GATHER
+    ranks = group.world_size
+    gathered = rows.new_empty((ranks * count, width))
+    handles = []
+    for start in range(0, count, chunk):
+        stop = min(start + chunk, count)
+        _, handle = all_gather_async(rows[start:stop], group, output=gathered[ranks * start : ranks * stop])
+        if handle is not None:
+            handles.append(handle)
+
+    def finish() -> torch.Tensor:
+        # Keep the send allocation alive until every asynchronous slice is consumed.
+        _ = rows
+        for handle in handles:
+            handle.wait()
+        # Each receive slice contains one chunk from every rank.
+        rank = torch.div(restore_indices, count, rounding_mode="floor")
+        local = restore_indices - rank * count
+        within = local % chunk
+        base = local - within
+        indices = ranks * base + rank * (count - base).clamp(max=chunk) + within
+        return torch.index_select(gathered, 0, indices)
+
+    return _ProjectedPoolGather(finish)
+
+
 class Glm5NextKPoolIndexerBackend(nn.Module):
     """Model-side implementation of the unified seven-argument indexer API.
 
@@ -1052,6 +1176,9 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
     Keep execution independent of the standard SFA indexer and its operators.
     """
 
+    _tilelang_pool_ops = None
+    _pack_tilelang_weights = False
+    _pcp_producer = False
     _head_weight_f32: torch.Tensor | None
     _kg_weight: torch.Tensor | None
 
@@ -1080,7 +1207,8 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         self.index_kpool_compress_ape = vllm_indexer.index_kpool_compress_ape
         self.index_kpool_compress_gate = vllm_indexer.index_kpool_compress_gate
         self.k_cache: Any = vllm_indexer.k_cache
-        self.kpool_int8 = getattr(self.k_cache, "dtype", torch.bfloat16) == torch.int8
+        cache_dtype = getattr(self.k_cache, "dtype", torch.bfloat16)
+        self.kpool_int8 = cache_dtype == torch.int8
         self.tail_cache: Any = vllm_indexer.tail_cache
         self.topk_indices_buffer: torch.Tensor | None = vllm_indexer.topk_indices_buffer
         # Reserve the shared exchange workspace at model-build time: backend
@@ -1096,6 +1224,19 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
                 self.topk_indices_buffer,
                 self.topk_output_width,
                 parallel_config.tensor_parallel_size,
+            )
+        if _can_use_tilelang_pool(vllm_indexer.vllm_config, cache_dtype):
+            self._tilelang_pool_ops = import_module("vllm_ascend.ops.tilelang.pool_key_indexer.pool_key_indexer")
+            transfer = vllm_indexer.vllm_config.kv_transfer_config
+            self._pcp_producer = (
+                parallel_config.prefill_context_parallel_size > 1
+                and transfer is not None
+                and transfer.is_kv_producer
+                and not transfer.is_kv_consumer
+            )
+            offload = getattr(vllm_indexer.vllm_config, "offload_config", None)
+            self._pack_tilelang_weights = offload is None or (
+                offload.uva.cpu_offload_gb == 0 and offload.prefetch.offload_group_size == 0
             )
         self._init_cann_ops()
         self._head_weight_f32 = None
@@ -1123,38 +1264,16 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         head_weight = (
             self.wk_weights_proj.weight[self.head_dim :].detach().to(dtype=torch.float32, copy=True).contiguous()
         )
-        # TODO: Use upstream refill_derived once all vLLM versions supported
-        # by vllm-ascend main provide it.
-        if self._head_weight_f32 is None:
-            self._head_weight_f32 = head_weight
-        else:
-            self._head_weight_f32.copy_(head_weight)
-        tail_cache = self.tail_cache
-        # Only speculative rollback rows are projected here; plain decode
-        # keeps the tail ring at its compress ratio and never reads the
-        # stacked weight, so skip the allocation that would stay unused.
-        # Mirrors the tail metadata builder's `_lookahead` (ring_capacity >
-        # compress_ratio), the condition that makes `retained_indices`
-        # non-None and reaches `_project_tail_key_gate`; keep the two in sync
-        # so that assertion only runs when the stacked weight exists.
-        if getattr(tail_cache, "ring_capacity", 0) <= getattr(tail_cache, "compress_ratio", 0):
+        refill_derived(self, "_head_weight_f32", head_weight)
+        tail = self.tail_cache
+        rollback = getattr(tail, "ring_capacity", 0) > getattr(tail, "compress_ratio", 0)
+        if not rollback and not self._pack_tilelang_weights:
             return
-        # The tail key and gate projections share their input, so stacking the
-        # two [head_dim, hidden] weights along N yields one
-        # [2 * head_dim, hidden] GEMM with no input reshuffle. Concatenate once
-        # here rather than per forward, and refresh in place so the captured
-        # address survives layerwise reloads and refits.
-        kg_weight = torch.cat(
-            (
-                self.wk_weights_proj.weight[: self.head_dim].detach(),
-                self.index_kpool_compress_gate.detach(),
-            ),
-            dim=0,
-        )
-        if self._kg_weight is None:
-            self._kg_weight = kg_weight
-        else:
-            self._kg_weight.copy_(kg_weight)
+        key = self.wk_weights_proj.weight[: self.head_dim].detach()
+        gate = self.index_kpool_compress_gate.detach()
+        compatible = key.shape == gate.shape and key.dtype == gate.dtype == torch.bfloat16
+        packed = torch.cat((key, gate)) if rollback or compatible else None
+        refill_derived(self, "_kg_weight", packed)
 
     def _project_tail_key_gate(
         self,
@@ -1186,11 +1305,11 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         return tail_key, tail_gate
 
     @staticmethod
-    def _bound_caches(layer: Any) -> tuple[torch.Tensor, ...]:
-        context = get_forward_context()
+    def _bound_caches(layer: Any, virtual_engine: int | None = None) -> tuple[torch.Tensor, ...]:
         cache = layer.kv_cache
         if isinstance(cache, list):
-            virtual_engine = getattr(context, "virtual_engine", 0) or 0
+            if virtual_engine is None:
+                virtual_engine = getattr(get_forward_context(), "virtual_engine", 0) or 0
             if virtual_engine >= len(cache):
                 raise IndexError(f"Cache virtual engine {virtual_engine} is out of range.")
             cache = cache[virtual_engine]
@@ -1208,6 +1327,76 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         scale = (value.abs().amax(dim=-1) / 127.0).clamp_min(torch.finfo(torch.float16).tiny).to(torch.float16)
         return (value / scale.unsqueeze(-1)).round().clamp(-127, 127).to(torch.int8), scale
 
+    def register_k_cache_warmup(self) -> None:
+        if not self._pack_tilelang_weights:
+            return
+        key, scale = self._bound_caches(self.k_cache, virtual_engine=0)
+        scales = scale.view(*key.shape[:2])
+        (tail,) = self._bound_caches(self.tail_cache, virtual_engine=0)
+        if self._can_update_pools(key, scales, tail):
+            self._tilelang_pool_ops.register_pool_update(key, scales, tail, self.index_kpool)
+
+    def warmup_pool_graph(self, metadata: AscendIndexerKPoolMetadata, tokens: int) -> None:
+        tiled = self._tilelang_pool_ops
+        if tiled is None:
+            return
+        key, scale = self._bound_caches(self.k_cache, virtual_engine=0)
+        scales = scale.view(*key.shape[:2])
+        if not tiled.supports_pool_layout(key, scales, self.n_head, self.head_dim, self.index_kpool, self.topk_tokens):
+            return
+        (tail,) = self._bound_caches(self.tail_cache, virtual_engine=0)
+        requests, columns = metadata.block_table.shape
+        columns = columns * metadata.block_size // key.shape[1]
+        joint = self._can_update_pools(key, scales, tail)
+        # Merged draft graphs can also score one query per request.
+        rows_to_warm = (tokens, requests) if tokens != requests and tail.shape[1] > self.index_kpool else (tokens,)
+        for rows in rows_to_warm:
+            tiled.prepare_graph_selection(
+                key,
+                scales,
+                self.index_kpool,
+                self.topk_tokens,
+                self.topk_indices_buffer,
+                tokens=rows,
+                requests=requests,
+                columns=columns,
+                joint=joint,
+                uniform_score_tiles=metadata.uniform_score_tiles,
+                pcp_producer=self._pcp_producer,
+            )
+
+    def _can_update_pools(
+        self,
+        key: torch.Tensor,
+        scales: torch.Tensor,
+        tail: torch.Tensor,
+        *,
+        hidden: torch.Tensor | None = None,
+        page_rows: int | None = None,
+    ) -> bool:
+        if not self._pack_tilelang_weights:
+            return False
+        weight = self._kg_weight
+        if (
+            weight is None
+            or weight.dtype != torch.bfloat16
+            or weight.device != key.device
+            or self.k_norm.weight is None
+            or self.k_norm.bias is None
+        ):
+            return False
+        return supports_pool_update(
+            key,
+            scales,
+            tail,
+            self.index_kpool_compress_ape,
+            self.n_head,
+            self.head_dim,
+            self.index_kpool,
+            hidden=hidden,
+            page_rows=page_rows,
+        )
+
     def prepare_pcp_hidden(
         self, k_hidden_states: torch.Tensor, indexer_metadata: AscendIndexerKPoolMetadata
     ) -> torch.Tensor | Callable[[], torch.Tensor]:
@@ -1218,13 +1407,27 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         num_tokens = k_hidden_states.shape[0]
         # SFA already selects the query rows; keep the same rows for keys.
         k_hidden = k_hidden_states[:num_tokens]
+        projected = False
+        # The global PCP phase must choose the same collective layout on every rank.
+        if not indexer_metadata.is_pcp_prefill and self._pack_tilelang_weights:
+            key, scale = self._bound_caches(self.k_cache)
+            (tail,) = self._bound_caches(self.tail_cache)
+            inputs = get_forward_context().attn_metadata[self.tail_cache.prefix].cann_inputs
+            projected = inputs is not None and self._can_update_pools(
+                key, scale.view(*key.shape[:2]), tail, hidden=k_hidden, page_rows=inputs.page_rows
+            )
+            if projected:
+                k_hidden = F.linear(k_hidden, self._kg_weight)
         padding = indexer_metadata.pcp_local_token_count - num_tokens
         if padding < 0:
             raise ValueError("KPool PCP keys exceed the rank-local padded token count.")
         if padding:
             k_hidden = F.pad(k_hidden, (0, 0, 0, padding))
         k_hidden = k_hidden.contiguous()
-        gathered_hidden, handle = all_gather_async(k_hidden, get_pcp_group())
+        group = get_pcp_group()
+        if projected and k_hidden.shape[0] > _PCP_PROJECTED_ROWS_PER_GATHER:
+            return _gather_projected_pool_rows(k_hidden, restore_indices, group)
+        gathered_hidden, handle = all_gather_async(k_hidden, group)
         logger.info_once("KPool PCP hidden AllGather overlaps query projections.")
 
         def finish() -> torch.Tensor:
@@ -1234,7 +1437,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
                 handle.wait()
             return torch.index_select(gathered_hidden, 0, restore_indices)
 
-        return finish
+        return _ProjectedPoolGather(finish) if projected else finish
 
     def forward(
         self,
@@ -1263,9 +1466,21 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         assert self._head_weight_f32 is not None
         q_values = None
         weights = None
-        if compute_topk:
-            if isinstance(q_c, tuple):
-                raise TypeError("GLM KPool backend requires an unquantized q_c tensor.")
+        if compute_topk and isinstance(q_c, tuple):
+            raise TypeError("GLM KPool backend requires an unquantized q_c tensor.")
+        # At exactly top-k CANN can already return the pools in score order.
+        all_visible = (
+            compute_topk
+            and self._tilelang_pool_ops is not None
+            and indexer_metadata.is_pcp_prefill
+            and indexer_metadata.indexer_row_shard is None
+            and indexer_metadata.positions.shape[0] == num_tokens
+            and indexer_metadata.max_visible_pools is not None
+            and indexer_metadata.max_visible_pools * self.index_kpool < self.topk_tokens
+            and _pcp_uses_live_metadata(context)
+        )
+        if compute_topk and not all_visible:
+            assert isinstance(q_c, torch.Tensor)
             # Under TP row sharding only the rank's slice of the query
             # projections is scored; the cache writes below still consume the
             # full batch hidden states.
@@ -1291,6 +1506,8 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             tail_metadata,
             compute_topk=compute_topk,
             indexer_scale_cache=indexer_scale_cache,
+            keys_projected=isinstance(k_hidden_states, _ProjectedPoolGather),
+            all_visible=all_visible,
         )
 
     def _init_cann_ops(self) -> None:
@@ -1324,11 +1541,12 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             query, cache, weights, tails, q_descale=q_descale, k_descale=k_descale, quant_mode=quant_mode, **kwargs
         )
 
-    def _select_dcp_pools(self, select, query, cache, weights, selection: _DCPPoolSelection, **kwargs):
+    def _select_dcp_pools(self, select, query, cache, weights, selection: _DCPPoolSelection, *select_args, **kwargs):
         """Score local completed pools, then merge pool IDs in global order."""
         rows = query.shape[0]
         pool_topk = self.topk_tokens // self.index_kpool
         indices, scores = select(
+            *select_args,
             query,
             cache,
             weights,
@@ -1374,6 +1592,8 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         *,
         compute_topk: bool,
         indexer_scale_cache: torch.Tensor | None = None,
+        keys_projected: bool = False,
+        all_visible: bool = False,
     ) -> torch.Tensor | None:
         cache_metadata = indexer_metadata.write_metadata or indexer_metadata
         num_tokens = q_values.shape[0] if q_values is not None else indexer_metadata.positions.shape[0]
@@ -1400,13 +1620,14 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             if self.topk_indices_buffer is not None:
                 return self.topk_indices_buffer[:0, :output_width].unsqueeze(1)
             return torch.empty((0, 1, output_width), dtype=torch.int32, device=hidden_states.device)
+        inputs = tail_metadata.cann_inputs
         if (
             cache_metadata.cum_query_lens is None
             or cache_metadata.query_start_loc is None
             or cache_metadata.start_pos is None
             or cache_metadata.pool_tail is None
             or cache_metadata.pooled_slot_mapping is None
-            or tail_metadata.cann_inputs is None
+            or inputs is None
         ):
             raise ValueError("GLM KPool metadata requires CANN request boundaries and pooled-key row indices.")
         fp8 = indexer_cache.dtype == torch.float8_e4m3fn
@@ -1431,7 +1652,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         ):
             raise ValueError("GLM KPool APE must be FP32 with shape [pool_size, head_dim].")
 
-        if compute_topk and (q_values is None or weights is None):
+        if compute_topk and not all_visible and (q_values is None or weights is None):
             raise ValueError("GLM KPool top-k requires query and head weights.")
 
         # Keep history separate: CANN can save the tail before other cores
@@ -1442,42 +1663,133 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         gate_weight = self.index_kpool_compress_gate
         norm_weight, norm_bias = self.k_norm.weight, self.k_norm.bias
         norm_eps = getattr(self.k_norm, "eps", getattr(self.k_norm, "variance_epsilon", 1e-6))
-        state = self._prepare_keypool_state(tail_cache, cache_metadata.start_pos, tail_metadata, self.index_kpool)
-        pooled_key = self._key_pool(
-            hidden_states,
-            key_weight,
-            gate_weight,
-            self.index_kpool_compress_ape,
-            state,
-            cache_metadata.keypool_state_table,
-            cache_metadata.keypool_start_offsets,
-            norm_weight=norm_weight,
-            norm_bias=norm_bias,
-            cu_seqlens=cache_metadata.query_start_loc,
-            cmp_ratio=self.index_kpool,
-            norm_eps=norm_eps,
+        prepared = None
+        tiled = None if indexer_metadata.is_pcp_prefill else self._tilelang_pool_ops
+        scales = None
+        if tiled is not None and fp8 and indexer_scale_cache is not None:
+            scales = indexer_scale_cache.view(*indexer_cache.shape[:2])
+        row_shard = indexer_metadata.indexer_row_shard
+        scoring: AscendIndexerKPoolMetadata | AscendIndexerKPoolRowShard = (
+            indexer_metadata if row_shard is None else row_shard
         )
-        if int8:
-            pooled_key, pooled_scales = self._symmetric_int8(pooled_key)
+        score_table = scoring.block_table
+        if (
+            compute_topk
+            and self._tilelang_pool_ops is not None
+            and fp8
+            and not all_visible
+            and gather_blocks is None
+            and indexer_metadata.dcp_selection is None
+        ):
+            score_table = _pool_score_block_table(score_table, indexer_metadata.block_size, indexer_cache.shape[1])
+        max_visible_pools = None
+        use_tilelang_indexer = False
+        if (
+            compute_topk
+            and tiled is not None
+            and scales is not None
+            and tiled.supports_pool_key_indexer(q_values, indexer_cache, scales, self.index_kpool, self.topk_tokens)
+        ):
+            context = get_forward_context()
+            runtime_mode = context.cudagraph_runtime_mode
+            # Merged draft steps record with mode NONE and replay with live history lengths.
+            full_graph = runtime_mode == CUDAGraphMode.FULL or (
+                runtime_mode == CUDAGraphMode.NONE and getattr(context, "additional_kwargs", {}).get("capturing", False)
+            )
+            if runtime_mode == CUDAGraphMode.NONE and not full_graph:
+                max_visible_pools = scoring.max_visible_pools
+            use_tilelang_indexer = tiled.supports_pool_score_workspace(
+                num_tokens,
+                score_table.shape[1],
+                indexer_cache.shape[1],
+                max_visible_pools,
+                full_graph=full_graph,
+            )
+        joint = scales is not None and self._can_update_pools(
+            indexer_cache, scales, tail_cache, hidden=hidden_states, page_rows=inputs.page_rows
+        )
+        if keys_projected and not joint:
+            raise RuntimeError("Projected PCP keys require the TileLang pooled-cache layout.")
+        # The native and joint updates both publish state before selection runs.
+        output_buffer = self.topk_indices_buffer
+        if row_shard is not None and output_buffer is not None:
+            output_buffer = output_buffer[row_shard.start :]
+        selection_plan = None
+        if use_tilelang_indexer and tiled is not None and num_tokens and score_table.shape[0]:
+            selection_plan = tiled.prepare_pool_selection(
+                indexer_cache,
+                scales,
+                self.index_kpool,
+                self.topk_tokens,
+                output_buffer,
+                num_tokens,
+                score_table.shape,
+                max_visible_pools,
+                indexer_metadata.uniform_score_tiles if row_shard is None else None,
+                joint,
+                pcp_producer=self._pcp_producer,
+            )
+        if joint and tiled is not None:
+            # Projected PCP updates without TileLang scoring preserve CANN's even/odd denominator sum.
+            pairwise_prob_sum = keys_projected and not use_tilelang_indexer
+            prepared = tiled.prepare_pool_update(
+                hidden_states,
+                self._kg_weight,
+                norm_weight,
+                norm_bias,
+                norm_eps,
+                self.index_kpool_compress_ape,
+                indexer_cache,
+                scales,
+                tail_cache,
+                cache_metadata.query_start_loc,
+                cache_metadata.start_pos,
+                cache_metadata.slot_mapping,
+                inputs.history_indices,
+                inputs.write_indices,
+                inputs.retained_indices,
+                q_values if use_tilelang_indexer else None,
+                weights,
+                keys_projected=keys_projected,
+                pairwise_prob_sum=pairwise_prob_sum,
+            )
         else:
-            pooled_scales = None
-        tail_key = tail_gate = None
-        if tail_metadata.cann_inputs.retained_indices is not None:
-            # Re-project the live MTP rollback window missing from CANN state.
-            tail_hidden = self._gather_retained_hidden(hidden_states, tail_metadata.cann_inputs.retained_indices)
-            tail_key, tail_gate = self._project_tail_key_gate(tail_hidden, norm_weight, norm_bias, norm_eps)
-        self._write_keypool_caches(
-            tail_cache,
-            indexer_cache,
-            tail_key,
-            tail_gate,
-            pooled_key,
-            cache_metadata,
-            tail_metadata,
-            state,
-            scale_cache=indexer_scale_cache,
-            pooled_scales=pooled_scales,
-        )
+            state = self._prepare_keypool_state(tail_cache, cache_metadata.start_pos, tail_metadata, self.index_kpool)
+            pooled_key = self._key_pool(
+                hidden_states,
+                key_weight,
+                gate_weight,
+                self.index_kpool_compress_ape,
+                state,
+                cache_metadata.keypool_state_table,
+                cache_metadata.keypool_start_offsets,
+                norm_weight=norm_weight,
+                norm_bias=norm_bias,
+                cu_seqlens=cache_metadata.query_start_loc,
+                cmp_ratio=self.index_kpool,
+                norm_eps=norm_eps,
+            )
+            if int8:
+                pooled_key, pooled_scales = self._symmetric_int8(pooled_key)
+            else:
+                pooled_scales = None
+            tail_key = tail_gate = None
+            if inputs.retained_indices is not None:
+                # Re-project the live MTP rollback window missing from CANN state.
+                tail_hidden = self._gather_retained_hidden(hidden_states, inputs.retained_indices)
+                tail_key, tail_gate = self._project_tail_key_gate(tail_hidden, norm_weight, norm_bias, norm_eps)
+            self._write_keypool_caches(
+                tail_cache,
+                indexer_cache,
+                tail_key,
+                tail_gate,
+                pooled_key,
+                cache_metadata,
+                tail_metadata,
+                state,
+                scale_cache=indexer_scale_cache,
+                pooled_scales=pooled_scales,
+            )
         # Sharing top-k still advances the compressed cache and raw tail.
         if not compute_topk:
             return None
@@ -1487,6 +1799,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         # FULL capture retains selection because replay may have live queries.
         if num_tokens == 0 or (
             indexer_metadata.num_actual_tokens == 0
+            and not (use_tilelang_indexer and full_graph)
             and get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.FULL
         ):
             if self.topk_indices_buffer is not None:
@@ -1494,58 +1807,93 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
                 output.fill_(-1)
                 return output[:, :output_width].unsqueeze(1)
             return torch.full((num_tokens, 1, output_width), -1, dtype=torch.int32, device=hidden_states.device)
-        assert q_values is not None and weights is not None
-        # Under TP row sharding the scorer and packer address the rank's
-        # slice only; every sliced row still scores its full visible key
-        # history, so the packed indices are bitwise-equal to the
-        # replicated path before the exchange restores the global row order.
-        row_shard = indexer_metadata.indexer_row_shard
-        if row_shard is not None:
-            scoring: AscendIndexerKPoolRowShard | AscendIndexerKPoolMetadata = row_shard
-            output_buffer: torch.Tensor | None = (
-                self.topk_indices_buffer[row_shard.start :] if self.topk_indices_buffer is not None else None
-            )
-        else:
-            scoring = indexer_metadata
-            output_buffer = self.topk_indices_buffer
-        dcp_selection = indexer_metadata.dcp_selection
-        if fp8 or (int8 and dcp_selection is not None):
-            assert indexer_scale_cache is not None
-            query = q_values
-            indexer_op = partial(self._pool_key_indexer_quantized, k_descale=indexer_scale_cache[..., 0])
-            select = partial(self._pool_key_indexer, indexer_op)
-            extra = {}
-        elif int8:
-            assert indexer_scale_cache is not None
-            query, q_descale = self._symmetric_int8(q_values)
-            select = self._cann_pool_key_indexer
-            extra = dict(q_descale=q_descale, k_descale=indexer_scale_cache[..., 0], quant_mode=2)
-        else:
-            query = q_values.to(indexer_cache.dtype)
-            select = partial(self._pool_key_indexer, self._cann_pool_key_indexer)
-            extra = {}
-        weights = weights.to(torch.float16 if int8 else torch.bfloat16)
-        if dcp_selection is not None:
-            indices = self._select_dcp_pools(select, query, indexer_cache, weights, dcp_selection, **extra)
+        if all_visible:
+            # The packer masks each row at its own position and appends the unpooled tail.
+            indices = torch.arange(self.topk_tokens, device=hidden_states.device, dtype=torch.int32)
+            output = self.topk_indices_buffer
+            if output is None:
+                output = indices.new_empty((num_tokens, output_width))
             return self._pack_keypool_indices(
-                indices, indexer_metadata, self.topk_tokens, self.index_kpool, output_buffer, pooled_indices=True
+                indices.expand(num_tokens, -1), scoring, self.topk_tokens, self.index_kpool, output
             )
-        indices, _ = select(
-            query,
-            indexer_cache,
-            weights,
-            scoring.pool_tail,
-            actual_seq_q=scoring.cum_query_lens,
-            actual_seq_k=scoring.seq_lens,
-            block_table=row_shard.block_table if row_shard is not None else indexer_metadata.block_table,
-            layout_q="TND",
-            layout_k="PA_BBND",
-            topk=self.topk_tokens,
-            pool_size=self.index_kpool,
-            mask_mode=3,
-            **extra,
-        )
-        output = self._pack_keypool_indices(indices, scoring, self.topk_tokens, self.index_kpool, output_buffer)
+        assert q_values is not None and weights is not None
+        if use_tilelang_indexer and tiled is not None:
+            output = tiled.pool_key_indexer_from_supported_layout(
+                q_values,
+                indexer_cache,
+                weights,
+                scales,
+                score_table,
+                scoring.cum_query_lens,
+                scoring.positions,
+                self.index_kpool,
+                self.topk_tokens,
+                output_buffer,
+                prepared=prepared,
+                max_visible_pools=max_visible_pools,
+                uniform_score_tiles=indexer_metadata.uniform_score_tiles if row_shard is None else None,
+                plan=selection_plan,
+            )
+        else:
+            dcp_selection = indexer_metadata.dcp_selection
+            select_args: tuple[Callable, ...] = ()
+            if (
+                dcp_selection is None
+                and gather_blocks is None
+                and fp8
+                and self._tilelang_pool_ops is not None
+                and indexer_metadata.is_pcp_prefill
+                and indexer_metadata.pcp_queries_cover_pool
+                and row_shard is None
+                and num_tokens == indexer_metadata.num_actual_tokens
+                and _pcp_uses_live_metadata(get_forward_context())
+            ):
+                assert indexer_scale_cache is not None
+                query = q_values
+                select = self._pool_key_indexer_quantized
+                extra = dict(k_descale=indexer_scale_cache[..., 0])
+                score_table = score_table.contiguous()
+            elif fp8 or (int8 and dcp_selection is not None):
+                assert indexer_scale_cache is not None
+                query = q_values
+                select = self._pool_key_indexer
+                select_args = (self._pool_key_indexer_quantized,)
+                extra = dict(k_descale=indexer_scale_cache[..., 0])
+            elif int8:
+                assert indexer_scale_cache is not None
+                query, q_descale = self._symmetric_int8(q_values)
+                select = self._cann_pool_key_indexer
+                extra = dict(q_descale=q_descale, k_descale=indexer_scale_cache[..., 0], quant_mode=2)
+            else:
+                query = q_values.to(indexer_cache.dtype)
+                select = self._pool_key_indexer
+                select_args = (self._cann_pool_key_indexer,)
+                extra = {}
+            weights = weights.to(torch.float16 if int8 else torch.bfloat16)
+            if dcp_selection is not None:
+                indices = self._select_dcp_pools(
+                    select, query, indexer_cache, weights, dcp_selection, *select_args, **extra
+                )
+                return self._pack_keypool_indices(
+                    indices, indexer_metadata, self.topk_tokens, self.index_kpool, output_buffer, pooled_indices=True
+                )
+            indices, _ = select(
+                *select_args,
+                query,
+                indexer_cache,
+                weights,
+                scoring.pool_tail,
+                actual_seq_q=scoring.cum_query_lens,
+                actual_seq_k=scoring.seq_lens,
+                block_table=score_table,
+                layout_q="TND",
+                layout_k="PA_BBND",
+                topk=self.topk_tokens,
+                pool_size=self.index_kpool,
+                mask_mode=3,
+                **extra,
+            )
+            output = self._pack_keypool_indices(indices, scoring, self.topk_tokens, self.index_kpool, output_buffer)
         if row_shard is not None and self.topk_indices_buffer is not None:
             _exchange_row_shard_topk(self.topk_indices_buffer, row_shard, output_width)
             return self.topk_indices_buffer[: sum(row_shard.sizes), :output_width].unsqueeze(1)

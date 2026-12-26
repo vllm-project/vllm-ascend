@@ -60,6 +60,20 @@ def test_skips_when_jit_warmup_disabled():
     registry.warmup.assert_not_called()
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_pool_registration_uses_tilelang_registry_without_triton(monkeypatch, enabled):
+    from vllm_ascend.attention.indexer_kpool import Glm5NextKPoolIndexerBackend
+
+    monkeypatch.setattr(kw, "HAS_TRITON", False)
+    monkeypatch.setattr(kw, "HAS_TILELANG", True)
+    worker, registry = _make_worker(enable_jit_warmup=enabled)
+    backend = MagicMock(spec=Glm5NextKPoolIndexerBackend)
+    layer = SimpleNamespace(impl=SimpleNamespace(indexer=SimpleNamespace(impl=backend)))
+    worker.vllm_config.compilation_config.static_forward_context = {"pool": layer}
+    kw.kernel_warmup(worker)
+    assert backend.register_k_cache_warmup.call_count == int(enabled)
+
+
 @patch.object(kw, "HAS_TRITON", True)
 @pytest.mark.parametrize("enabled", [False, True])
 def test_indexer_cache_registration_precedes_compilation(enabled):

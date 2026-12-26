@@ -631,6 +631,7 @@ def test_pcp_decode_kpool_and_tail_route_global_write_metadata(
     builder.pcp_size = 2
     builder.dcp_size = 1
     builder.is_pcp_decode_sharded = True
+    builder._prepare_score_hint = False
     local_metadata, write_metadata = SimpleNamespace(), SimpleNamespace()
     builder._build_metadata = MagicMock(side_effect=[local_metadata, write_metadata])
     builder._build_indexer_row_shard = MagicMock(return_value=None)
@@ -809,12 +810,12 @@ def _config():
     )
 
 
-def _builder(config):
+def _builder(config, dtype=torch.bfloat16):
     spec = AscendMLAAttentionSpec(
         block_size=config.cache_config.block_size,
         num_kv_heads=1,
         head_size=128,
-        dtype=torch.bfloat16,
+        dtype=dtype,
         model_version="glm5_next",
         **_ratio_kwargs(4),
     )
@@ -840,6 +841,47 @@ def _common():
         slot_mapping=torch.tensor([2, -1, 4, 5, 6, 7, 135, 136, -1, -1]),
         positions=torch.tensor([2, 3, 4, 5, 6, 7, 7, 8, 3, 7]),
     )
+
+
+def test_pool_score_hints_follow_local_queries_across_capture(monkeypatch, keypool_kernels):
+    module = "vllm_ascend.attention.indexer_kpool"
+    monkeypatch.setattr(f"{module}.vllm_envs.VLLM_BATCH_INVARIANT", False)
+    monkeypatch.setattr(f"{module}.is_ascend_tilelang_available", lambda: True)
+    config, common = _config(), _common()
+    config.kernel_config = SimpleNamespace(enable_jit_warmup=True)
+    config.model_config.enforce_eager = False
+    native = _builder(config).build(0, common)
+    assert native.uniform_score_tiles is None and native.max_visible_pools is None
+
+    common.seq_lens_cpu_upper_bound = common.seq_lens
+    common.query_start_loc_cpu = common.query_start_loc
+    builder = _builder(config, torch.float8_e4m3fn)
+    backend = SimpleNamespace(k_cache=SimpleNamespace(prefix=builder.layer_names[0]), warmup_pool_graph=MagicMock())
+    monkeypatch.setattr(f"{module}.iter_kpool_backends", lambda _: (backend,))
+    captured = builder.build_for_graph_capture(common)
+    assert captured.max_visible_pools is None
+    assert captured.uniform_score_tiles.numel() == common.num_reqs + 2
+    hint, prefix, _, _ = keypool_kernels.build_keypool_metadata.call_args.args[6:]
+    assert hint is captured.uniform_score_tiles and prefix is None
+    config.model_config.enforce_eager = True
+    builder.build_for_graph_capture(common)
+    config.model_config.enforce_eager = False
+
+    common.pcp_context = SimpleNamespace(
+        global_batch=SimpleNamespace(is_prefilling_np=np.array([True])),
+        hidden_restore_idx=torch.arange(common.num_input_tokens),
+        local_num_tokens=common.num_input_tokens,
+    )
+    common.pcp_cache_group_idx = 0
+    with patch(f"{module}._get_kpool_pcp_global_metadata", return_value=common):
+        builder.build_for_graph_capture(common)
+        assert not builder.build(0, common).pcp_queries_cover_pool
+        common.query_start_loc[1] = 4
+        local = builder.build(0, common)
+    backend.warmup_pool_graph.assert_called_once_with(captured, common.num_input_tokens)
+    assert local.pcp_queries_cover_pool and local.max_visible_pools == 2
+    assert local.uniform_score_tiles.data_ptr() == captured.uniform_score_tiles.data_ptr()
+    assert local.write_metadata.uniform_score_tiles is None
 
 
 @pytest.mark.parametrize("input_tokens", [9, 10])

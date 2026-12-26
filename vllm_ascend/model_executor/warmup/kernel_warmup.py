@@ -226,6 +226,13 @@ def kernel_warmup(worker: NPUWorker) -> None:
 
         _register_dcp_warmup(worker)
         dspark_registered = _register_dspark_swa_indices_warmup(worker)
+    if HAS_TILELANG:
+        from vllm_ascend.attention.indexer_kpool import iter_kpool_backends
+
+        with registry.activate():
+            for backend in iter_kpool_backends(worker.vllm_config):
+                backend.register_k_cache_warmup()
+
     pruned = _prune_unlaunchable_registrations(registry)
     if dspark_registered or pruned:
         logger.info(

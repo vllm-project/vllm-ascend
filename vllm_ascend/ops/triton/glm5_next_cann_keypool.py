@@ -231,6 +231,8 @@ def _build_keypool_metadata_kernel(
     writes,
     state,
     retained,
+    uniform_score_tiles,
+    score_prefix,
     n,
     tokens,
     source,
@@ -251,6 +253,8 @@ def _build_keypool_metadata_kernel(
     BLOCK: tl.constexpr,
     REQUESTS: tl.constexpr,
     COLUMNS: tl.constexpr,
+    GROUP_ROWS: tl.constexpr,
+    SCORE_TILE_WIDTH: tl.constexpr,
 ):
     row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     q0 = tl.load(raw_query + row * QUERY_STRIDE, row <= n, other=0)
@@ -318,6 +322,12 @@ def _build_keypool_metadata_kernel(
         # token directly; evicted slots still occupy their CANN output row.
         prefix = tl.full((), 0, tl.int32)
         compact_address = tl.full((BLOCK,), -1, tl.int64)
+        if uniform_score_tiles is not None:
+            low = tl.full((), 2147483647, tl.int32)
+            high = tl.full((), 0, tl.int32)
+            tile_count = tl.full((), 0, tl.int64)
+            uniform_rows = tl.full((), 1, tl.int32)
+            widest = tl.full((), 0, tl.int32)
         for request_start in range(0, n, REQUESTS):
             req = request_start + tl.arange(0, REQUESTS)
             begin = tl.load(raw_query + req * QUERY_STRIDE, req < n, other=0)
@@ -325,6 +335,21 @@ def _build_keypool_metadata_kernel(
             begin = tl.minimum(tl.where(begin < 0, actual, begin), actual)
             finish = tl.minimum(tl.where(finish < 0, actual, finish), actual)
             total = tl.load(raw_lengths + req * SEQ_STRIDE, req < n, other=0)
+            if uniform_score_tiles is not None:
+                if tl.program_id(0) == 0:
+                    # Reuse the request vectors once per step across all indexer layers.
+                    tiles = tl.cdiv(total.to(tl.int32) // POOL, SCORE_TILE_WIDTH)
+                    request_rows = (finish - begin).to(tl.int32)
+                    if score_prefix is not None:
+                        widest = tl.maximum(widest, tl.max(tl.where(req < n, request_rows, 0), 0))
+                        pairs = tl.cdiv(request_rows, 2)
+                        work = tl.where(req < n, tl.maximum(tiles, 1) * pairs, 0).to(tl.int64)
+                        tl.store(score_prefix + 1 + req, tile_count + tl.cumsum(work, 0), req < n)
+                        tile_count += tl.sum(work, 0)
+                    low = tl.minimum(low, tl.min(tl.where(req < n, tiles, 2147483647), 0))
+                    high = tl.maximum(high, tl.max(tl.where(req < n, tiles, 0), 0))
+                    same = (req >= n) | (request_rows * n == tokens)
+                    uniform_rows = tl.minimum(uniform_rows, tl.min(same.to(tl.int32), 0))
             first = total - (finish - begin)
             count = total // POOL - first // POOL
             inclusive = prefix + tl.cumsum(count, 0)
@@ -342,9 +367,27 @@ def _build_keypool_metadata_kernel(
         tl.store(compact + row + 1, compact_address, row < pooled_rows)
         if tl.program_id(0) == 0:
             tl.store(compact, -1)
+            if uniform_score_tiles is not None:
+                rows_per_request = tl.maximum(tokens // tl.maximum(n, 1), 1)
+                uniform = (uniform_rows != 0) & (GROUP_ROWS % rows_per_request == 0) & (low == high)
+                tl.store(uniform_score_tiles, uniform.to(tl.int64))
+                if score_prefix is not None:
+                    # A wider request needs the fragment scheduler to fit the query buffers.
+                    tl.store(score_prefix, tl.where(widest <= GROUP_ROWS, 0, -1))
 
 
-def build_keypool_metadata(common, buffers, tokens, source, logical, ratio):
+def build_keypool_metadata(
+    common,
+    buffers,
+    tokens,
+    source,
+    logical,
+    ratio,
+    uniform_score_tiles=None,
+    score_prefix=None,
+    group_rows=0,
+    score_tile_width=0,
+):
     n = common.num_reqs
     pooled = min(tokens, tokens // ratio + n)
     # Fully padded buckets can have empty source tensors. Keep masked input
@@ -375,6 +418,8 @@ def build_keypool_metadata(common, buffers, tokens, source, logical, ratio):
         None,
         None,
         None,
+        uniform_score_tiles,
+        score_prefix,
         n,
         tokens,
         source,
@@ -395,6 +440,8 @@ def build_keypool_metadata(common, buffers, tokens, source, logical, ratio):
         block,
         METADATA_REQUEST_BLOCK,
         1,
+        group_rows,
+        score_tile_width,
     )
     return (
         buffers.positions[:tokens],
@@ -436,6 +483,8 @@ def build_tail_inputs(common, pool, capacity, page_rows, retained_width, buffers
         writes,
         state,
         retained,
+        None,
+        None,
         n,
         0,
         0,
@@ -456,6 +505,8 @@ def build_tail_inputs(common, pool, capacity, page_rows, retained_width, buffers
         METADATA_MIN_BLOCK,
         1,
         triton.next_power_of_2(max(pool, capacity)),
+        0,
+        0,
     )
     return SimpleNamespace(
         history_indices=history,

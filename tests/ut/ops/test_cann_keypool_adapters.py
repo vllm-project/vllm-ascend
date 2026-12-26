@@ -73,13 +73,14 @@ def test_metadata_launches_use_preallocated_request_and_tail_buffers(monkeypatch
     args = launch.__getitem__.return_value.call_args.args
     assert args[0] is common.query_start_loc
     assert args[2] is common.positions
-    assert args[26] == common.positions.stride(0)
+    assert args[19:21] == (None, None)
+    assert args[28] == common.positions.stride(0)
     assert args[4] is common.block_table_tensor
     assert args[15] is tail.history_indices
     assert args[16] is tail.write_indices
     assert args[17] is tail.state_indices
     assert args[18] is tail.retained_indices
-    assert args[30:35] == (4, 7, 80, width, True)
+    assert args[32:37] == (4, 7, 80, width, True)
 
 
 @pytest.mark.parametrize("use_output_buffer", [False, True])
