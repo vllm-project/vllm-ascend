@@ -1,0 +1,10 @@
+pr: 25723
+entries:
+  - category: bugfix
+    text: >-
+      Fixed Unified Buffer overflow failures in `npu_add_rms_norm_bias` with
+      bias (`beta`) for certain large hidden widths on Atlas A2 and A3
+      (for example FP16 widths such as 10240 and FP32 widths such as 16192),
+      and added validation for non-finite `epsilon` and mismatched `beta`
+      shape/dtype inputs.
+    hardware: [A2, A3]
