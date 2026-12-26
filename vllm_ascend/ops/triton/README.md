@@ -131,6 +131,8 @@ calls shared normalization, activation and attention-gate operators directly.
 | [fused_gdn_gating.py](fused_gdn_gating.py) | Model/attention primitive or shared utility |
 | [gdn/gdn_recoverssm_commit.py](gdn/gdn_recoverssm_commit.py) | GDN RecoverSSM commit. [Operator documentation](docs/gdn_recoverssm_commit.md) |
 | [gdn/gdn_recoverssm_verify.py](gdn/gdn_recoverssm_verify.py) | GDN RecoverSSM verify. [Operator documentation](docs/gdn_recoverssm_verify.md) |
+| [gdn/gdn_tree_commit.py](gdn/gdn_tree_commit.py) | GDN tree speculative commit. [Operator documentation](docs/gdn_tree_commit.md) |
+| [gdn/gdn_tree_verify.py](gdn/gdn_tree_verify.py) | GDN tree speculative verify. [Operator documentation](docs/gdn_tree_verify.md) |
 | [glm5_next_cann_keypool.py](glm5_next_cann_keypool.py) | Model/attention primitive or shared utility |
 | [pad_rows.py](pad_rows.py) | [Row padding and cropping](docs/pad_rows.md) |
 | [kda/chunk_delta_h.py](kda/chunk_delta_h.py) | KDA computation |
@@ -159,6 +161,7 @@ calls shared normalization, activation and attention-gate operators directly.
 | [lora_shrink.py](lora_shrink.py) | [LoRA BGMV and SGMV Shrink](docs/lora_shrink.md) |
 | [mamba/causal_conv1d.py](mamba/causal_conv1d.py) | Model state/attention |
 | [mamba/compact_conv_state.py](mamba/compact_conv_state.py) | [RecoverSSM convolution compaction](docs/compact_conv_state.md) |
+| [mamba/gdn_tree_conv1d.py](mamba/gdn_tree_conv1d.py) | [GDN tree causal conv1d and state compaction](docs/gdn_tree_conv1d.md) |
 | [mamba/lightning_attn.py](mamba/lightning_attn.py) | Model state/attention |
 | [mamba/prepare_commit_plan.py](mamba/prepare_commit_plan.py) | [RecoverSSM commit planning](docs/prepare_commit_plan.md) |
 | [mamba/state_index.py](mamba/state_index.py) | Model state/attention |
