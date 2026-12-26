@@ -40,7 +40,10 @@ def _topk_log_softmax_kernel(
     BLOCK_SIZE: tl.constexpr,
     TOPK_BLOCK_SIZE: tl.constexpr,
 ):
-    req_idx = tl.program_id(0)
+    # Widen to int64 so `req_idx * logits_stride` (= vocab_size) does not
+    # overflow int32 for large prefill batches; matches gumbel.py /
+    # categorical_sample.py.
+    req_idx = tl.program_id(0).to(tl.int64)
     row_ptr = logits_ptr + req_idx * logits_stride
 
     max_val = float("-inf")
@@ -100,7 +103,10 @@ def _ranks_kernel(
     rows_per_core,
     BLOCK_SIZE: tl.constexpr,
 ):
-    core_id = tl.program_id(0)
+    # Widen to int64 so the per-row `req_idx * logits_stride` (= vocab_size)
+    # does not overflow int32 for large prefill batches; matches gumbel.py /
+    # categorical_sample.py. core_id feeds start_row -> range -> req_idx.
+    core_id = tl.program_id(0).to(tl.int64)
 
     start_row = core_id * rows_per_core
     end_row = start_row + rows_per_core
