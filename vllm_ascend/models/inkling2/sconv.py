@@ -2,11 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cache
 
 import torch
 from torch.nn import functional as F
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+from vllm.forward_context import get_forward_context
+from vllm.model_executor.layers.attention import Attention
 from vllm.models.inkling.nvidia.sconv_swa_attn import InklingConvState, InklingSconvBackend
 from vllm.v1.attention.backend import AttentionMetadata, AttentionMetadataBuilder
 
@@ -44,9 +48,9 @@ class AscendInklingConvState(InklingConvState):
 STREAMS = ("attn.k_sconv", "attn.v_sconv", "attention_output", "moe_output")
 
 
-def request_write_indices(mappings, start, end):
+def batch_write_indices(mappings, num_tokens):
     unique = list(dict.fromkeys(mappings))
-    slots = torch.stack([mapping[start:end] for mapping in unique])
+    slots = torch.stack([mapping[:num_tokens] for mapping in unique])
     valid = slots >= 0
     groups, rows = torch.where(valid)
     counts = valid.sum(dim=1).tolist()
@@ -73,85 +77,127 @@ def request_read_indices(request, offset):
     return indices
 
 
-class SplitVisitCache(dict):
-    """Attention and short convolution each address their own manager's pages."""
+@dataclass
+class Batch:
+    requests: list[tuple[slice, int, Callable]]
+    write_indices: Callable
+    seq_idx: torch.Tensor | None = None
+    query_start: torch.Tensor | None = None
 
-    def __init__(self, owner, md, state, conv_md, read_indices, indices, offset):
-        super().__init__()
-        self.state = state
-        self.attention = owner.kv_cache if md is not None else None
-        if md is None:
+
+@eager_break_during_capture
+def prepare_batch(names, positions, use_paged_conv):
+    # Keep page indices on the live forward context. A captured graph can
+    # replay with different request boundaries and physical pages each step.
+    ctx = get_forward_context()
+    meta = ctx.attn_metadata
+    md = meta.get(names[0]) if meta else None
+    if md is None:
+        ctx.additional_kwargs["inkling2_batch"] = None
+        return  # Memory profiling has no bound caches.
+
+    requests = []
+    start = 0
+    for request, end in enumerate(md.actual_seq_lengths_q):
+        end = min(end, md.num_actual_tokens)
+        if end > start:
+            offset = md.seq_lens_list[request] - (end - start)
+            requests.append((slice(start, end), offset, request_read_indices(request, offset)))
+            start = end
+
+    mappings = [meta[name].slot_mapping for name in names]
+    batch = Batch(requests, batch_write_indices(mappings, md.num_actual_tokens))
+    if use_paged_conv:
+        boundaries = md.query_start_loc
+        rows = torch.arange(len(positions), device=positions.device, dtype=boundaries.dtype)
+        seq_idx = torch.searchsorted(boundaries[1:], rows, right=True)
+        batch.query_start = boundaries[seq_idx]
+        batch.seq_idx = seq_idx.masked_fill_(rows >= md.num_actual_tokens, -1).int()
+    ctx.additional_kwargs["inkling2_batch"] = batch
+
+
+@dataclass
+class VisitCache:
+    owner: Attention
+    state: AscendInklingConvState
+    positions: torch.Tensor
+
+    def conv(self, x, weight, name, dynamic=None):
+        out = torch.empty_like(x, memory_format=torch.contiguous_format)
+        self._conv_into(x, weight, name, dynamic, out)
+        return out
+
+    @eager_break_during_capture
+    def _conv_into(self, x, weight, name, dynamic, out):
+        ctx = get_forward_context()
+        batch = ctx.additional_kwargs["inkling2_batch"]
+        state = self.state
+        begin, width = state.stream_ranges[STREAMS.index(name)]
+        if batch is None:
+            out.copy_(short_conv(x, weight, width, dynamic))
             return
-        if owner.impl.use_bnsd_kv_cache:
-            # Keep token-major views so reads and writes use the same slot arithmetic.
-            self.attention = tuple(tensor.transpose(1, 2) for tensor in self.attention)
-        key, value = self.attention
-        self.kv_indices = indices(md.slot_mapping, key.shape[1])
-        self.conv_indices = indices(conv_md.slot_mapping, state.cache_block_size)
-        if offset:
-            window = owner.sliding_window
-            first = max(0, offset - window + 1) if window is not None else 0
-            blocks, offsets = read_indices(md.block_tables, key.shape[1], first)
-            for name, tensor in (("key", key), ("value", value)):
-                self[name] = tensor[blocks, offsets]
 
-            taps = state.sliding_window - 1
-            count = min(offset, taps)
-            if count:
-                blocks, offsets = read_indices(conv_md.block_table, state.cache_block_size, offset - count)
-                previous = state.kv_cache[blocks, :, offsets]
-                for name, (begin, width) in zip(STREAMS, state.stream_ranges, strict=True):
-                    rows = previous[..., begin : begin + width].flatten(1)
-                    self[name] = rows if count == taps else F.pad(rows, (0, 0, taps - count, 0))
+        md = ctx.attn_metadata[state.prefix]
+        if batch.seq_idx is not None:
+            from vllm_ascend.ops.triton.inkling2_short_conv import paged_short_conv
 
-    def write_kv(self, k, v):
-        if self.attention is not None:
-            active, blocks, offsets = self.kv_indices
-            for cache, rows in zip(self.attention, (k, v), strict=True):
-                cache[blocks, offsets] = rows[active]
+            paged_short_conv(
+                x,
+                weight,
+                state.kv_cache,
+                self.positions,
+                md.block_table,
+                batch.seq_idx,
+                md.slot_mapping,
+                batch.query_start,
+                begin,
+                width,
+                out,
+                dynamic,
+            )
+            return
 
-    def write_conv(self, name, x):
-        if self.attention is not None:
-            active, blocks, offsets = self.conv_indices
-            begin, width = self.state.stream_ranges[STREAMS.index(name)]
-            cache = self.state.kv_cache[..., begin : begin + width]
-            rows = x.reshape(len(x), self.state.num_kv_heads, width)
-            cache[blocks, :, offsets] = rows[active]
+        # The fallback only gathers this stream's W-1 preceding rows.
+        target = state.kv_cache[..., begin : begin + width]
+        taps = state.sliding_window
+        out.zero_()
+        for rows, offset, read_indices in batch.requests:
+            prefix = None
+            if offset and taps > 1:
+                blocks, cols = read_indices(md.block_table, state.cache_block_size, max(0, offset - taps + 1))
+                prefix = target[blocks, :, cols].flatten(1)
+            delta = dynamic[rows] if dynamic is not None else None
+            out[rows].copy_(short_conv(x[rows], weight, width, delta, prefix))
+
+        active, blocks, cols = batch.write_indices(md.slot_mapping, state.cache_block_size)
+        target[blocks, :, cols] = x.view(len(x), state.num_kv_heads, width)[active]
 
 
-def short_conv(x, taps):
-    seq = x.shape[0]
-    taps = taps[:, 0].float()
-    count = taps.shape[1]
-    history = F.pad(x.float(), (0, 0, count - 1, 0))
+def short_conv(x, weight, width, dynamic=None, prefix=None):
+    """Convolve one request in native tap order without expanding a [T, W, C] history."""
+    taps = weight.shape[0 if dynamic is not None else 1]
+    if prefix is None:
+        prefix = x.new_zeros(taps - 1, x.shape[-1])
+    elif len(prefix) < taps - 1:
+        prefix = F.pad(prefix, (0, 0, taps - 1 - len(prefix), 0))
+    history = torch.cat((prefix, x)).float()
     total = x.float()
-    for lag in range(count):
-        total = total + history[lag : lag + seq] * taps[:, lag]
-    return (total / math.sqrt(count + 1)).to(x.dtype)
+    weight = weight.float()
+    if dynamic is None:
+        for i in range(taps):
+            total = total + history[i : i + len(x)] * weight[:, i]
+        return (total / math.sqrt(taps + 1)).to(x.dtype)
+
+    dynamic = dynamic.view(len(x), -1, taps)
+    for lag in range(taps):
+        tap = weight[lag] + dynamic[:, :, lag].float().repeat_interleave(width, -1)
+        start = taps - 1 - lag
+        total = total + tap * history[start : start + len(x)]
+    return (total / math.sqrt(2 * taps + 1)).to(x.dtype)
 
 
-def conv_history(x, cache, name, width):
-    cache.write_conv(name, x)
-    previous = cache.get(name)
-    if previous is None:
-        previous = x.new_zeros(width - 1, x.shape[-1])
-    return torch.cat((previous, x))
-
-
-def static_conv(x, weights, cache, name):
-    history = conv_history(x, cache, name, weights.shape[-1])
-    return short_conv(history, weights)[-len(x) :]
-
-
-def kv_conv(x, source, weights, prefix, head_dim, cache):
+def kv_conv(x, source, weights, prefix, cache):
     if prefix + ".weight" in weights:
-        return static_conv(x, weights[prefix + ".weight"], cache, prefix)
-    static = weights[prefix + ".static_w"].float()
-    width = static.shape[0]
-    dynamic = F.linear(source, weights[prefix + ".weight_proj"]).reshape(len(x), -1, width)
-    history = conv_history(x, cache, prefix, width).float()
-    total = x.float()
-    for lag in range(width):
-        taps = static[lag] + dynamic[:, :, lag].float().repeat_interleave(head_dim, -1)
-        total = total + taps * history[width - 1 - lag : width - 1 - lag + len(x)]
-    return (total / math.sqrt(2 * width + 1)).bfloat16()
+        return cache.conv(x, weights[prefix + ".weight"][:, 0], prefix)
+    dynamic = F.linear(source, weights[prefix + ".weight_proj"])
+    return cache.conv(x, weights[prefix + ".static_w"], prefix, dynamic)
