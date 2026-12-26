@@ -145,8 +145,9 @@ checkpoint weights and compatible W4A8 or W8A8 operator lists.
 
 For full decode graph replay, replace `--enforce-eager` with
 `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'`.
-Before graph capture, each rank binds layer *i* to fixed shared slot
-*i* modulo the live slot count. Only one layer may activate each slot on that
+Before graph capture, each rank binds each layer to a fixed shared slot.
+With a restored joint plan, active replicas use distinct addresses on each
+rank. Other layers use their layer index modulo the live slot count. Only one layer may activate each slot on that
 rank. The planner accounts for this restriction when choosing the budget and
 the donor. Weight transfers update the captured tensors in place. In addition
 to the receive buffer, graph mode reserves a rollback buffer per rank.
@@ -157,12 +158,13 @@ pipeline stage, fixed EP membership, and no speculative decoding or mixed
 placement. It leaves the default dynamic and static modes unchanged.
 
 On a cold start, each rank reserves one live replica slot across all MoE layers
-plus a staging buffer before KV profiling. Graph mode also reserves the rollback buffer. Each layer can use at most one
+plus a staging buffer before KV profiling. Graph mode also reserves a
+rollback buffer. Each layer can use at most one
 extra slot on a given rank. Unused suffixes reference existing weights and
 receive no tokens. Primary partitions stay equal.
 
 To calibrate, send representative requests after startup. The first two
-nonempty global load windows provide the samples. The planner scores placements
+nonempty global load windows provide the samples. By default, the planner scores placements
 from each window on the other, discards sizes that regress against one slot
 in either direction, and takes the smallest size within 1% of the best
 worst-case sum of layer peaks. This estimate assumes equal traffic across
@@ -194,7 +196,22 @@ configuration in the example with the following option.
 --additional-config '{"eplb_config":{"mode":"cross_layer","allow_primary_migration":true}}'
 ```
 
-With primary migration enabled, the planner compares replica moves with
+Enabling primary migration also enables joint calibration. On the first run,
+rank zero uses STAIR time bins to test zero through EP-size extra copies per
+layer. It scores each candidate on the opposite window. Across all layers,
+it chooses the fewest copies within 1% of the minimum estimated peak-load
+sum, then spreads them across ranks. The planner reserves room for receivers
+before placing primaries. The calibration step takes additional CPU time
+and saves the complete assignment under a separate cache key.
+
+On the next matching startup, the checkpoint loader places the primaries.
+The controller installs the calibrated replicas before capture. If any rank
+cannot grow the pool, all ranks keep their loaded primaries and fall back
+to a single live slot per rank. A restored plan remains the startup layout
+until its cache entry is removed. Use a fresh cache root when changing the
+workload. Online changes affect only the running service.
+
+During serving, the planner compares replica moves with
 same-layer exchanges of primary experts. It ranks candidates by predicted
 peak reduction per transferred expert. An exchange costs two transfers.
 Ties favor a replica. Independent moves can share an interval when they

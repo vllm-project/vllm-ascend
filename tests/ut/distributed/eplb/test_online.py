@@ -121,7 +121,7 @@ def test_primary_exchange_when_replicas_are_more_valuable_elsewhere(monkeypatch)
 @pytest.mark.parametrize("graph", [False, True])
 @pytest.mark.parametrize("accepted", [True, False])
 def test_primary_exchange_preserves_addresses_and_replica_owners(monkeypatch, graph, accepted):
-    warmup = SimpleNamespace(graph=True, restore=lambda group, layers: 1) if graph else None
+    warmup = SimpleNamespace(plan=None, graph=True, restore=lambda group, layers: 1) if graph else None
     pool = _pool(monkeypatch, ep=4 if graph else 2, warmup=warmup, allow_primary_migration=True)
     before = pool.table.copy()
     slot = pool.views[1][0][0]
@@ -200,7 +200,7 @@ def test_cold_online_layout_has_no_active_redundancy(ep):
     counts: np.ndarray = np.ones((40, 384), dtype=np.int64)
     counts[5, 0] = 10000
     move = choose_move(slots, counts)
-    assert move is not None and move.layer == 5 and move.donor == -1 and move.expert == 0
+    assert isinstance(move, ReplicaMove) and move.layer == 5 and move.donor == -1 and move.expert == 0
     with pytest.raises(ValueError, match="equal primary"):
         online.initial_online_layout(40, 385, ep)
 
@@ -379,7 +379,7 @@ def test_one_suffix_per_layer_with_multiple_live_copies(monkeypatch):
 
 
 def test_graph_pool_keeps_captured_addresses_across_commit_and_rollback(monkeypatch):
-    warmup = SimpleNamespace(graph=True, restore=lambda group, layers: 2)
+    warmup = SimpleNamespace(plan=None, graph=True, restore=lambda group, layers: 2)
     pool = _pool(monkeypatch, ep=4, warmup=warmup, num_layers=4)
     # Keep the exact references a graph captured before any replica was active.
     suffixes = [layer.weights[-1] for layer in pool.layers]
@@ -471,7 +471,7 @@ def test_cache_isolated_and_non_owner_never_reads(monkeypatch, tmp_path):
     for phase, scheme, ep in (("decode", "W4A8", 8), ("prefill", "W8A8", 8), ("prefill", "W4A8", 16)):
         assert rb.WarmupBudget.for_model(config, model, phase, scheme, 40, 384, ep).key != prefill.key
     assert rb.WarmupBudget.for_model(config, model, "prefill", "W4A8", 40, 384, 8, graph=True).key != prefill.key
-    mobile = rb.WarmupBudget.for_model(config, model, "prefill", "W4A8", 40, 384, 8, allow_primary_migration=True)
+    mobile = rb.WarmupBudget.for_model(config, model, "prefill", "W4A8", 40, 384, 8, z_score=0.67)
     assert mobile.key != prefill.key
     model.revision = "v2"
     assert rb.WarmupBudget.for_model(config, model, "prefill", "W4A8", 40, 384, 8).key != prefill.key
@@ -509,7 +509,7 @@ def test_optional_pool_growth_is_collective(monkeypatch, failure):
 
     monkeypatch.setattr(online, "_allocate_receive_buffer", reserve)
     monkeypatch.setattr(OnlineReplicas, "_agree", lambda self, ok: ok and failure != "peer")
-    warmup = SimpleNamespace(restore=lambda group, layers: 3)
+    warmup = SimpleNamespace(plan=None, restore=lambda group, layers: 3)
     if failure in ("base", "format"):
         with pytest.raises(ValueError, match="setup failed"):
             _pool(monkeypatch, ep=4, warmup=warmup)
@@ -545,7 +545,7 @@ def test_background_does_not_publish_until_all_ready(monkeypatch, action, primar
     original = pool.table.copy()
     started, resume = Event(), Event()
     foreground = get_ident()
-    received = []
+    received: list[torch.Tensor] = []
 
     def execute():
         assert foreground != get_ident()
@@ -653,13 +653,13 @@ def test_window_expires_by_route_volume_and_does_not_slide_the_ceiling():
     t = np.array([[[0, 1, -1], [2, 3, -1]]])
     x = np.array([[48, 48, 48, 48]])
     remembered, guard = online._remember_window(None, t, x)
-    assert guard is None and remembered.remaining == 192
+    assert remembered is not None and guard is None and remembered.remaining == 192
     interim, guard = online._remember_window(remembered, t, x // 4)
-    assert guard is remembered and interim.ceiling is remembered.ceiling
+    assert interim is not None and guard is remembered and interim.ceiling is remembered.ceiling
     assert interim.remaining == 144
     assert online._remember_window(interim, t, x * 0)[0] is interim
     replaced, guard = online._remember_window(interim, t, x * 3 // 4)
-    assert guard is None and replaced.remaining == 144
+    assert replaced is not None and guard is None and replaced.remaining == 144
     with pytest.raises(ValueError, match="reference counts"):
         online._remember_window(replaced, t, -x)
 
@@ -668,6 +668,7 @@ def test_window_rejects_damaging_primary_but_permits_equal_cost_exchange():
     t = np.array([[[0, 1, -1], [2, 3, -1]]])
     old = t.copy()
     ref, _ = online._remember_window(None, t, np.array([[90.0, 10.0, 10.0, 90.0]]))
+    assert ref is not None
     assert not online._preserves_reference(t, PrimarySwap(0, 0, 2), ref, {0})
     assert online._preserves_reference(t, PrimarySwap(0, 0, 3), ref, {0})
     current = np.array([[54.0, 52.0, 50.0, 49.0]])
@@ -679,6 +680,7 @@ def test_window_considers_donor_and_replacement_independently():
     t = np.array([[[0, 1, -1], [2, 3, 0]], [[0, 1, -1], [2, 3, -1]]])
     saved = t.copy()
     ref, _ = online._remember_window(None, t, np.array([[90.0, 10.0, 5.0, 5.0], [90.0, 10.0, 5.0, 5.0]]))
+    assert ref is not None
     assert not online._preserves_reference(t, online.ReplicaMove(1, 0, 1, 0), ref, {0, 1})
     assert online._preserves_reference(t, online.ReplicaMove(1, -1, 1, 0), ref, {1})
     assert not online._preserves_reference(t, online.ReplicaMove(1, 0, 0, 1), ref, {0})
@@ -691,7 +693,74 @@ def test_comparable_prefill_refreshes_reference_before_small_steps():
     latest = high - 1
     anchor, _ = online._remember_window(None, t, high)
     fresh, guard = online._remember_window(anchor, t, latest)
-    assert guard is None and fresh.remaining == latest.sum()
+    assert fresh is not None and guard is None and fresh.remaining == latest.sum()
     small, guard = online._remember_window(fresh, t, np.full_like(high, 16))
-    assert guard is fresh and small.remaining == latest.sum() - 64
+    assert small is not None and guard is fresh and small.remaining == latest.sum() - 64
     np.testing.assert_array_equal(guard.counts, latest)
+
+
+def test_joint_cache_loads_only_primaries_before_replica_install(monkeypatch, tmp_path):
+    import json
+
+    from vllm_ascend.distributed.eplb import replica_budget as rb
+
+    monkeypatch.setattr(rb.envs, "VLLM_CACHE_ROOT", str(tmp_path))
+    monkeypatch.setattr(rb, "_bcast_rank0", lambda value, group: value)
+    group = SimpleNamespace(size=lambda: 4, rank=lambda: 0)
+    rows = online.initial_online_layout(8, 8, 4)
+    table = np.asarray(rows).reshape(8, 4, -1)
+    profile = rb.WarmupBudget("joint", graph=True)
+    profile.z_score = 0.67
+    assert profile.bind_primaries(rows, group) == rows
+    samples = np.ones((2, 8, 8))
+    samples[:, :4, 0] = 1000
+    profile.observe(table, samples, np.ones(2))
+    assert not profile.path.exists()
+    profile.observe(table, 2 * samples, np.full(2, 2))
+    assert profile.plan is None and profile.restore(group, 8) == 1
+    restored = rb.WarmupBudget("joint", graph=True)
+    restored.z_score = profile.z_score
+    primaries = np.asarray(restored.bind_primaries(rows, group)).reshape(table.shape)
+    expected = rb.calibrate(samples, samples, 4, profile.z_score)
+    assert restored.plan is not None
+    np.testing.assert_array_equal(restored.plan.layout, expected.layout)
+    assert restored.restore(group, 8) == expected.budget > 1
+    np.testing.assert_array_equal(primaries[:, :, :-1], expected.layout[:, :, :-1])
+    assert (primaries[:, :, -1] == -1).all() and restored.finished
+
+    record = json.loads(profile.path.read_text())
+    for error in ("fingerprint", "capacity", "primary", "replica"):
+        bad = json.loads(json.dumps(record))
+        row = bad["layout"][0][0]
+        if error == "fingerprint":
+            bad["key"] = "other"
+        elif error == "capacity":
+            bad["budget"] = 1
+        elif error == "primary":
+            row[1] = row[0]
+        else:
+            row[-1] = row[0]
+        profile.path.write_text(json.dumps(bad))
+        cold = rb.WarmupBudget("joint", graph=True)
+        cold.z_score = profile.z_score
+        assert cold.bind_primaries(rows, group) == rows and cold.plan is None
+
+
+def test_restored_slots_drive_scoring_and_online_replacement(monkeypatch):
+    from vllm_ascend.distributed.eplb.cross_layer_plan import SharedPlan
+
+    layout = np.asarray(online.initial_online_layout(5, 8, 4)).reshape(5, 4, -1)
+    layout[0, 1, -1] = layout[2, 1, -1] = 0
+    plan = SharedPlan(layout, 2)
+    profile = SimpleNamespace(plan=plan, graph=True, restore=lambda group, layers: 2)
+    pool = _pool(monkeypatch, ep=4, warmup=profile, num_layers=5, allow_primary_migration=True)
+    assert pool.slots[0, 1] != pool.slots[2, 1]
+    pool.install()
+    np.testing.assert_array_equal(pool.table, layout)
+    heat = np.ones((5, 8))
+    heat[4, 0] = 1000
+    scores = online._score_moves(pool.table, heat, 2, slots=pool.slots)
+    assert scores.donors[4, 1] == 0 and scores.gain[4, 1] > 0
+    assert not pool._apply(ReplicaMove(1, 2, 4, 0))
+    assert pool._apply(ReplicaMove(1, 0, 4, 0))
+    assert pool.table[:, 1, -1].tolist() == [-1, -1, 0, -1, 0]

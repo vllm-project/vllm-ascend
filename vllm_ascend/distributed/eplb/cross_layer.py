@@ -54,6 +54,7 @@ class CrossLayerEplbState(AscendEplbState):
             warmup=self.warmup_budget,
             allow_primary_migration=self.allow_primary_migration,
         )
+        self._online.install()
         self._online.start_async()
         self._rows = []
         config = self.parallel_config.eplb_config
@@ -105,7 +106,7 @@ class CrossLayerEplbState(AscendEplbState):
             stats = self.collect_global_load_stats()
             sample = stats.get(self._target_key) if stats is not None else None
             if sample is not None:
-                self._online.rebalance(sample.values)
+                self._online.rebalance(sample.values, sample.sample_counts)
                 self._discard_samples_from_old_mapping()
             self._has_fresh_recorded_load = False
         return None

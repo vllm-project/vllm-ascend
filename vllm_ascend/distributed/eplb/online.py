@@ -17,6 +17,7 @@ import torch.distributed as dist
 from vllm.logger import logger
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 
+from vllm_ascend.distributed.eplb.cross_layer_plan import graph_slots, initial_batches
 from vllm_ascend.distributed.eplb.eplb_communicator import (
     AscendGlooEplbCommunicator,
     _allocate_receive_buffer,
@@ -50,7 +51,7 @@ class _Scores(NamedTuple):
     share: np.ndarray
 
 
-def _score_moves(table: np.ndarray, counts: np.ndarray, budget: int = 1, *, graph: bool = False) -> _Scores:
+def _score_moves(table: np.ndarray, counts: np.ndarray, budget: int = 1, *, slots: np.ndarray | None = None) -> _Scores:
     """Score each destination and identify donors and peak ranks."""
     layers, ranks, width = table.shape
     logical = ranks * (width - 1)
@@ -90,9 +91,11 @@ def _score_moves(table: np.ndarray, counts: np.ndarray, budget: int = 1, *, grap
     # that exact suffix, even if another layer is cheaper to evict.
     # Capture fixes every layer's destination address. In graph mode a
     # candidate can only retire the current owner of its own storage bucket.
-    buckets = rows % budget if graph else np.zeros_like(rows)
-    eviction = np.zeros((budget if graph else 1, ranks))
-    if not graph:
+    if slots is not None and (slots.shape != (layers, ranks) or (slots < 0).any() or (slots >= budget).any()):
+        raise ValueError("Invalid captured slot assignment")
+    buckets = slots if slots is not None else np.zeros((layers, ranks), dtype=int)
+    eviction = np.zeros((budget if slots is not None else 1, ranks))
+    if slots is None:
         eviction[0, occupied.sum(axis=0) == budget] = np.inf
     cheapest = np.full(eviction.shape, -1)
     for donor, rank in zip(*occupied.nonzero()):
@@ -100,10 +103,10 @@ def _score_moves(table: np.ndarray, counts: np.ndarray, budget: int = 1, *, grap
         after = work[donor] + owners[donor, old] * (share[donor, old] / (copies[donor, old] - 1))
         after[rank] = work[donor, rank] - share[donor, old]
         penalty = after.max() - peak[donor]
-        bucket = buckets[donor]
-        if graph and cheapest[bucket, rank] >= 0:
+        bucket = buckets[donor, rank]
+        if slots is not None and cheapest[bucket, rank] >= 0:
             raise ValueError("Multiple active layers share a captured EPLB slot")
-        if graph or penalty < eviction[bucket, rank]:
+        if slots is not None or penalty < eviction[bucket, rank]:
             eviction[bucket, rank] = penalty
             cheapest[bucket, rank] = donor
 
@@ -117,8 +120,8 @@ def _score_moves(table: np.ndarray, counts: np.ndarray, budget: int = 1, *, grap
         choices[donor, rank] = expert
         gross[donor, rank] = benefit[donor, rank] = same[expert]
 
-    donors = np.where(occupied, rows[:, None], cheapest[buckets])
-    benefit -= np.where(occupied, 0, eviction[buckets])
+    donors = np.where(occupied, rows[:, None], cheapest[buckets, np.arange(ranks)])
+    benefit -= np.where(occupied, 0, eviction[buckets, np.arange(ranks)])
     benefit[np.minimum(gross, benefit) <= 0.01 * peak[:, None]] = -np.inf
     return _Scores(benefit, choices, donors, busiest, work, share)
 
@@ -223,12 +226,12 @@ def choose_batch(
     counts: np.ndarray,
     budget: int = 1,
     *,
-    graph: bool = False,
+    slots: np.ndarray | None = None,
     allow_primary_migration: bool = False,
     reference: _Reference | None = None,
 ) -> list[ReplicaMove | PrimarySwap]:
     """Pack independent moves in score order, respecting the previous high-volume window."""
-    scores = _score_moves(table, counts, budget, graph=graph)
+    scores = _score_moves(table, counts, budget, slots=slots)
     candidates: list[tuple[float, ReplicaMove | PrimarySwap]] = []
     # Preserve tie order: replicas before swaps, then receiver and layer.
     for dest, layer in zip(*np.isfinite(scores.gain.T).nonzero()):
@@ -255,6 +258,10 @@ def choose_batch(
     return selected
 
 
+def _default_slots(table: np.ndarray, budget: int) -> np.ndarray:
+    return np.broadcast_to((np.arange(len(table)) % budget)[:, None], table.shape[:2])
+
+
 def choose_move(
     table: np.ndarray,
     counts: np.ndarray,
@@ -263,7 +270,8 @@ def choose_move(
     graph: bool = False,
     allow_primary_migration: bool = False,
 ) -> ReplicaMove | PrimarySwap | None:
-    moves = choose_batch(table, counts, budget, graph=graph, allow_primary_migration=allow_primary_migration)
+    slots = _default_slots(table, budget) if graph else None
+    moves = choose_batch(table, counts, budget, slots=slots, allow_primary_migration=allow_primary_migration)
     return moves[0] if moves else None
 
 
@@ -374,13 +382,21 @@ class OnlineReplicas:
             del self.spares[staging + 1 :]
             self.budget = 1
             logger.warning("Cross-layer warmup pool did not fit on every rank, using one live slot per rank")
+        plan = warmup.plan if warmup is not None else None
+        # If optional growth failed, keep the already loaded primaries. No
+        # replica is routed until its storage is available on every rank.
+        if plan is not None and plan.budget != self.budget:
+            plan = None
+        self._initial_batches = initial_batches(plan) if plan is not None else []
+        self.slots = None
         if self.graph:
+            self.slots = graph_slots(plan) if plan is not None else _default_slots(self.table, self.budget)
             # Bind only after all ranks agree on the final size, before capture.
             # Neither publication nor rollback may replace any captured address.
             self.buckets = self.spares[2:]
             del self.spares[2:]
             for i, views in enumerate(self.views):
-                for view, weight in zip(views, self.buckets[i % self.budget]):
+                for view, weight in zip(views, self.buckets[self.slots[i, self.rank]]):
                     view[-1] = weight
         self.generation = 0
         self._transport: AscendGlooEplbCommunicator | None = None
@@ -389,6 +405,14 @@ class OnlineReplicas:
         self.pending: _InFlight | None = None
         self._worker: ThreadPoolExecutor | None = None
         self._stream: torch.Stream | None = None
+
+    def install(self) -> None:
+        """Fill the restored suffixes once, before graph capture and serving."""
+        for batch in self._initial_batches:
+            moves = [ReplicaMove(dest, -1, layer, expert) for layer, dest, expert in batch]
+            if not self._apply(*moves):
+                raise RuntimeError("Could not install calibrated cross-layer replicas")
+        self._initial_batches.clear()
 
     def start_async(self) -> None:
         if self._worker is not None:
@@ -494,8 +518,8 @@ class OnlineReplicas:
             or (current[layer, -1] >= 0 and donor != layer)
         ):
             raise ValueError("Invalid donor for online EPLB")
-        if self.graph:
-            owners = active[active % self.budget == layer % self.budget]
+        if self.slots is not None:
+            owners = active[self.slots[active, rank] == self.slots[layer, rank]]
             if owners.tolist() != ([] if donor < 0 else [donor]):
                 raise ValueError("Invalid donor for a captured EPLB slot")
         if expert in current[layer]:
@@ -587,8 +611,8 @@ class OnlineReplicas:
                 if self.rank == rank:
                     transport.add_recv(self.spares[-1], source, expert)
                     incoming = item
-                    if self.graph:
-                        target = self.buckets[layer % self.budget]
+                    if self.slots is not None:
+                        target = self.buckets[self.slots[layer, self.rank]]
                     else:
                         for i in (donor, layer):
                             if i >= 0:
@@ -644,7 +668,7 @@ class OnlineReplicas:
         self.generation += 1
         return True
 
-    def rebalance(self, bins: torch.Tensor) -> None:
+    def rebalance(self, bins: torch.Tensor, sample_counts: np.ndarray | None = None) -> None:
         if self.pending is not None:
             return
         start = time.monotonic()
@@ -661,7 +685,7 @@ class OnlineReplicas:
                             self.table,
                             counts,
                             self.budget,
-                            graph=self.graph,
+                            slots=self.slots,
                             allow_primary_migration=True,
                             reference=reference,
                         )
@@ -677,8 +701,9 @@ class OnlineReplicas:
                             allow_primary_migration=self.allow_primary_migration,
                         )
                         proposal = [move] if move is not None else []
-                    if self.warmup is not None:
-                        self.warmup.observe(self.table, counts)
+                    if self.warmup is not None and not self.warmup.finished:
+                        samples = bins.cpu().numpy() if self.warmup.z_score is not None else counts
+                        self.warmup.observe(self.table, samples, sample_counts)
                 except (ValueError, IndexError, FloatingPointError, TypeError) as exc:
                     # Peers still need a decision for this interval.
                     logger.warning("Skipping cross-layer EPLB update: %s", exc)

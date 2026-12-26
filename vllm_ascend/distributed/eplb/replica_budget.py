@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
-"""Calibrate only the pool size. Runtime routing never comes from the cache."""
+"""Use real STAIR windows to calibrate the next matching startup."""
 
 import hashlib
 import json
@@ -14,6 +14,7 @@ import numpy as np
 from vllm import envs
 from vllm.logger import logger
 
+from vllm_ascend.distributed.eplb.cross_layer_plan import SharedPlan, calibrate, graph_slots
 from vllm_ascend.distributed.eplb.online import _score_moves
 from vllm_ascend.distributed.eplb.placement import _bcast_rank0
 
@@ -72,13 +73,15 @@ def select_budget(table: np.ndarray, first: np.ndarray, second: np.ndarray, *, g
 
 
 class WarmupBudget:
-    """Rank zero owns the cache. Other ranks only consume a validated integer."""
+    """Rank zero validates the cache before any checkpoint weights are loaded."""
 
     def __init__(self, key: str, *, graph: bool = False):
         self.key = key
         self.graph = graph
         self.first: np.ndarray | None = None
         self.finished = False
+        self.z_score: float | None = None
+        self.plan: SharedPlan | None = None
 
     @classmethod
     def for_model(
@@ -92,12 +95,12 @@ class WarmupBudget:
         ep: int,
         *,
         graph: bool = False,
-        allow_primary_migration: bool = False,
+        z_score: float | None = None,
     ):
         pc = config.parallel_config
         scheduler = getattr(config, "scheduler_config", None)
         transfer = getattr(config, "kv_transfer_config", None)
-        identity = (
+        identity: tuple[Any, ...] = (
             "online-budget-graph-v1" if graph else "online-budget-v1",
             model.model,
             getattr(model, "revision", None),
@@ -117,15 +120,60 @@ class WarmupBudget:
             getattr(scheduler, "max_num_seqs", None),
             getattr(model, "max_model_len", None),
         )
-        if allow_primary_migration:
-            identity += ("primary-migration",)
-        return cls(hashlib.sha256(json.dumps(identity, default=str).encode()).hexdigest(), graph=graph)
+        if z_score is not None:
+            identity += ("joint-placement-v1", z_score)
+        profile = cls(hashlib.sha256(json.dumps(identity, default=str).encode()).hexdigest(), graph=graph)
+        profile.z_score = z_score
+        return profile
 
     @property
     def path(self) -> Path:
         return Path(envs.VLLM_CACHE_ROOT) / "vllm_ascend" / "cross_layer" / (self.key + ".json")
 
+    def bind_primaries(self, rows: list[list[int]], group: Any) -> list[list[int]]:
+        """Load each primary directly into its calibrated slot. Replicas start unrouted."""
+        if self.z_score is None:
+            return rows
+        layers, ranks = len(rows), group.size()
+        logical = len(rows[0]) - ranks
+        plan = None
+        if group.rank() == 0:
+            try:
+                with self.path.open("rb") as f:
+                    raw = f.read(2**20 + 1)
+                if len(raw) > 2**20:
+                    raise ValueError("Oversized placement cache")
+                item = json.loads(raw)
+                layout = np.asarray(item["layout"])
+                budget = item["budget"]
+                if item["key"] != self.key or type(budget) is not int or not 1 <= budget <= max(1, layers - 3):
+                    raise ValueError("Invalid cross-layer budget or fingerprint")
+                if layout.shape != (layers, ranks, logical // ranks + 1) or layout.dtype.kind != "i":
+                    raise ValueError("Incompatible placement shape or type")
+                primaries = layout[:, :, :-1]
+                if not np.all(np.sort(primaries.reshape(layers, logical), axis=1) == np.arange(logical)):
+                    raise ValueError("Each expert must have exactly one primary")
+                suffix = layout[:, :, -1:]
+                if (suffix < -1).any() or (suffix >= logical).any() or (suffix == primaries).any():
+                    raise ValueError("Invalid replica assignment")
+                candidate = SharedPlan(layout, budget)
+                graph_slots(candidate)
+                plan = candidate
+            except FileNotFoundError:
+                pass
+            except (ValueError, TypeError, KeyError, RecursionError, OverflowError, OSError) as exc:
+                logger.warning("Ignoring incompatible cross-layer plan: %s", exc)
+        self.plan = _bcast_rank0(plan, group)
+        if self.plan is None:
+            return rows
+        self.finished = True
+        initial = self.plan.layout.copy()
+        initial[:, :, -1] = -1
+        return initial.reshape(layers, -1).tolist()
+
     def restore(self, group: Any, layers: int) -> int:
+        if self.z_score is not None:
+            return self.plan.budget if self.plan is not None else 1
         limit = _limit(layers, group.size())
         value = 1
         if group.rank() == 0:
@@ -148,9 +196,14 @@ class WarmupBudget:
             raise ValueError("Invalid collective replica budget")
         return value
 
-    def observe(self, table: np.ndarray, counts: np.ndarray) -> None:
+    def observe(self, table: np.ndarray, counts: np.ndarray, sample_counts: np.ndarray | None = None) -> None:
         if self.finished or not counts.any():
             return
+        if self.z_score is not None and sample_counts is not None:
+            sizes = np.asarray(sample_counts)
+            if sizes.shape != (len(counts),) or not np.isfinite(sizes).all() or (sizes <= 0).any():
+                raise ValueError("Invalid STAIR bin sizes")
+            counts = counts / sizes[:, None, None]
         if self.first is None:
             self.first = counts.copy()
             return
@@ -158,12 +211,19 @@ class WarmupBudget:
         first, self.first = self.first, None
         tmp = None
         try:
-            budget = select_budget(table, first, counts, graph=self.graph)
+            record: dict[str, Any] = {"key": self.key}
+            if self.z_score is None:
+                budget = select_budget(table, first, counts, graph=self.graph)
+            else:
+                plan = calibrate(first, counts, table.shape[1], self.z_score)
+                budget = plan.budget
+                record["layout"] = plan.layout.tolist()
+            record["budget"] = budget
             path = self.path
             path.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as file:
                 tmp = Path(file.name)
-                json.dump({"key": self.key, "budget": budget}, file)
+                json.dump(record, file)
             tmp.replace(path)
             logger.info("Cross-layer warmup selected %d replica slots per rank for the next startup", budget)
         except (OSError, ValueError, TypeError, IndexError, FloatingPointError) as exc:

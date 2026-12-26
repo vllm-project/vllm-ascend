@@ -74,6 +74,7 @@ class AscendEPLBController(EPLBController):
         self.expert_placement_path = ascend_eplb_config.expert_placement_path
         self.mode = ascend_eplb_config.mode
         self.allow_primary_migration = ascend_eplb_config.allow_primary_migration
+        self._joint_z_score = ascend_eplb_config.stair_config.z_score if self.allow_primary_migration else None
         # The communicator choice needs one binding class on every EPLB rank,
         # so reach a group consensus before the policy or state is built.
         self.eplb_policy = None
@@ -204,9 +205,10 @@ class AscendEPLBController(EPLBController):
                 len(rows),
                 moe_model.num_logical_experts,
                 ep_group.world_size,
-                allow_primary_migration=self.allow_primary_migration,
+                z_score=self._joint_z_score,
                 graph=getattr(compilation, "cudagraph_mode", None) == CUDAGraphMode.FULL_DECODE_ONLY,
             )
+            rows = warmup.bind_primaries(rows, ep_group.cpu_group)
             self.state = CrossLayerEplbState(
                 self.parallel_config,
                 self.device,

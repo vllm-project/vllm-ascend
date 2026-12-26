@@ -368,7 +368,7 @@ def test_cross_layer_collects_on_primary_slots(mobile):
 
         # A missing target must never cause another model's histogram to be used.
         key = next(iter(ctrl.state.model_states))
-        sample = SimpleNamespace(values=counts.unsqueeze(0))
+        sample = SimpleNamespace(values=counts.unsqueeze(0), sample_counts=None)
         other = SimpleNamespace(values=torch.zeros_like(sample.values))
         replicas.return_value.rebalance.reset_mock()
         with (
@@ -380,7 +380,7 @@ def test_cross_layer_collects_on_primary_slots(mobile):
             ctrl.state.rearrange()
             replicas.return_value.rebalance.assert_not_called()
             ctrl.state.rearrange()
-            replicas.return_value.rebalance.assert_called_once_with(sample.values)
+            replicas.return_value.rebalance.assert_called_once_with(sample.values, sample.sample_counts)
         replicas.return_value.pending = object()
         replicas.return_value.poll.return_value = False
         ctrl.step(is_dummy=True, is_profile=True)
