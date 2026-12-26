@@ -20,9 +20,6 @@
 import torch
 from vllm.v1.worker.gpu.states import RequestState
 
-from vllm_ascend.attention.tree_attention.common_tree import TreeShape
-from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeLayout
-
 
 class AscendRequestState(RequestState):
     """Request state for Ascend NPUs."""
@@ -36,7 +33,6 @@ class AscendRequestState(RequestState):
         vocab_size: int,
         device: torch.device,
         use_dense_all_token_ids: bool = False,
-        tree_shape: TreeShape | None = None,
     ):
         super().__init__(
             max_num_reqs,
@@ -50,30 +46,3 @@ class AscendRequestState(RequestState):
         # Ascend attention needs a torch CPU view of the upstream NumPy state.
         # Sharing storage keeps both APIs coherent without duplicate writes.
         self.num_computed_tokens_cpu: torch.Tensor = torch.from_numpy(self.num_computed_tokens_np)
-
-        self.tree_layout: TreeLayout | None = None
-        if tree_shape is not None:
-            max_nodes = tree_shape.draft_node_budget
-            self.draft_tokens: torch.Tensor = torch.zeros(
-                self.max_num_reqs,
-                max_nodes,
-                dtype=self.draft_tokens.dtype,
-                device=device,
-            )
-            node_shape = (self.max_num_reqs, max_nodes)
-            link_shape = (self.max_num_reqs, tree_shape.target_verification_width)
-            self.tree_layout = TreeLayout(
-                tokens=self.draft_tokens,
-                depths=torch.zeros(node_shape, dtype=torch.int32, device=device),
-                parents=torch.zeros(node_shape, dtype=torch.int32, device=device),
-                num_nodes=torch.zeros(self.max_num_reqs, dtype=torch.int32, device=device),
-                visibility=torch.zeros((self.max_num_reqs, max_nodes, max_nodes), dtype=torch.bool, device=device),
-                first_child=torch.full(link_shape, -1, dtype=torch.int32, device=device),
-                next_sibling=torch.full(link_shape, -1, dtype=torch.int32, device=device),
-            )
-
-    def add_request(self, req_id, *args, **kwargs):
-        result = super().add_request(req_id, *args, **kwargs)
-        if self.tree_layout is not None:
-            self.tree_layout.reset(self.req_id_to_index[req_id])
-        return result

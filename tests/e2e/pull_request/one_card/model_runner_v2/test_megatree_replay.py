@@ -31,8 +31,8 @@ class TreeReplayWorker:
             isinstance(getattr(layer, "impl", None), AscendTreeVerifyFA3AttentionImpl)
             for layer in self.model_runner.model.modules()
         ), "The target must use the mask-aware FA3 implementation"
-        manager = self.model_runner.tree_spec_manager
-        commit = manager.commit_accepted
+        committer = self.model_runner.tree_commit
+        commit = committer.commit_accepted
         self.replay_siblings: list[torch.Tensor] = []
 
         def observe(state, acceptance, num_rejected):
@@ -42,7 +42,7 @@ class TreeReplayWorker:
                 self.replay_siblings.append(batch.tree_layout.next_sibling[0].clone())
             return commit(state, acceptance, num_rejected)
 
-        manager.commit_accepted = observe
+        committer.commit_accepted = observe
 
     def read_tree_replays(self) -> tuple[int, bool]:
         # Read the snapshots once per request, keeping the decode loop asynchronous.

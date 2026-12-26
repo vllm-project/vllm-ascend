@@ -113,10 +113,16 @@ def init_speculator(
     if qualname == "vllm.v1.worker.gpu.spec_decode.dflash2.speculator.DFlash2Speculator":
         from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config
 
-        if get_tree_spec_config(vllm_config) is not None:
+        if (tree_cfg := get_tree_spec_config(vllm_config)) is not None:
             from vllm_ascend.worker.v2.spec_decode.tree.speculator import AscendDFlash2TreeSpeculator
 
-            return AscendDFlash2TreeSpeculator(vllm_config, device)
+            if req_states is None:
+                raise ValueError("MegaTree requires request states")
+            # vLLM writes complete proposal rows. Size only this buffer before
+            # the speculator and draft handler bind it, keeping draft depth intact.
+            if req_states.draft_tokens.shape[1] != tree_cfg.budget:
+                req_states.draft_tokens = req_states.draft_tokens.new_zeros((req_states.max_num_reqs, tree_cfg.budget))
+            return AscendDFlash2TreeSpeculator(vllm_config, device, req_states.draft_tokens)
 
     target_qualname = _UPSTREAM_TO_ASCEND_SPECULATOR.get(qualname)
     if target_qualname is not None:

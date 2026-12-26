@@ -37,6 +37,22 @@ class TreeLayout:
     first_child: torch.Tensor
     next_sibling: torch.Tensor
 
+    @classmethod
+    def for_tokens(cls, tokens: torch.Tensor) -> "TreeLayout":
+        """Allocate topology for a batch or request table without copying token IDs."""
+        rows, budget = tokens.shape
+        device = tokens.device
+        links = (rows, budget + 1)
+        return cls(
+            tokens=tokens,
+            depths=torch.zeros_like(tokens, dtype=torch.int32),
+            parents=torch.full_like(tokens, -1, dtype=torch.int32),
+            num_nodes=torch.zeros(rows, dtype=torch.int32, device=device),
+            visibility=torch.zeros((rows, budget, budget), dtype=torch.bool, device=device),
+            first_child=torch.full(links, -1, dtype=torch.int32, device=device),
+            next_sibling=torch.full(links, -1, dtype=torch.int32, device=device),
+        )
+
     def verifiable_draft_node_counts(self, query_start_loc: torch.Tensor, cu_num_logits: torch.Tensor) -> torch.Tensor:
         """Bound each tree by its actual target query and logit rows on device.
 
@@ -68,16 +84,16 @@ class TreeLayout:
         self.first_child[idx_mapping] = tree.first_child
         self.next_sibling[idx_mapping] = tree.next_sibling
 
-    def gather(self, idx_mapping: torch.Tensor) -> "TreeLayout":
-        """Collect trees in batch row order."""
+    def __getitem__(self, rows: slice | torch.Tensor) -> "TreeLayout":
+        """Slice the draft workspace or gather request slots in batch order."""
         return TreeLayout(
-            visibility=self.visibility[idx_mapping],
-            num_nodes=self.num_nodes[idx_mapping],
-            tokens=self.tokens[idx_mapping],
-            depths=self.depths[idx_mapping],
-            parents=self.parents[idx_mapping],
-            first_child=self.first_child[idx_mapping],
-            next_sibling=self.next_sibling[idx_mapping],
+            tokens=self.tokens[rows],
+            depths=self.depths[rows],
+            parents=self.parents[rows],
+            num_nodes=self.num_nodes[rows],
+            visibility=self.visibility[rows],
+            first_child=self.first_child[rows],
+            next_sibling=self.next_sibling[rows],
         )
 
 
