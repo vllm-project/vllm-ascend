@@ -409,6 +409,42 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
         used by this configuration. `enable_cpu_binding` pins worker processes to
         CPUs, while `enable_npugraph_ex` enables the enhanced ACL Graph path.
 
+#### Decoder Replay Trimming
+
+DeepSeek-V4.1's decoder tail only needs each request's trailing sliding window.
+With PIECEWISE ACL Graphs and breakable ACL Graph capture, the decoder replay
+path trims the tail and runs it in dedicated inner ACL Graphs, reducing
+tail-layer compute and per-layer host launch overhead. It is enabled by default
+for this model when Prefill uses PIECEWISE ACL Graphs and breakable capture
+(the default); disable it with `cudagraph_decoder_replay=false` or
+`VLLM_USE_BREAKABLE_CUDAGRAPH=0`.
+
+Currently this is supported only for single-node colocated deployments with
+`DP=1`, `PCP=1`, Model Runner V2, and PIECEWISE Prefill Graphs with breakable
+capture. PD deployments, multi-node or DP>1/PCP>1 layouts (including the
+A3 series and 950DT&950PR single-node examples in this guide), and
+`--enforce-eager` / `FULL_DECODE_ONLY` Prefill are not active. It has currently
+been validated only on A2 (8 devices, TP=8, EP=8).
+
+`decoder_replay_trim_threshold` defaults to `768`. On the tested A2
+configuration:
+
+| Maximum outer prefill graph width | Recommended threshold |
+| --- | --- |
+| 512 | Keep the default `768` |
+| 1024 | Set to `2048` |
+| 2048 | Set to `2048` |
+| A3 series / 950DT&950PR | Measure on target hardware |
+
+Add the threshold to the existing `--compilation-config` JSON, for example:
+
+```shell
+--compilation-config '{"decoder_replay_trim_threshold":2048}'
+```
+
+For workloads dominated by short prompts or small prefill batches, raise the
+threshold above the largest captured graph width.
+
 ### 5.3 1P1D PD Disaggregated Deployment {: #53-1p1d-pd-disaggregated-deployment }
 
 === "950DT&950PR products"
