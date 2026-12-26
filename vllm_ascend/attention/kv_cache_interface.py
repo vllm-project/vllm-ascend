@@ -794,7 +794,10 @@ class AscendMLAAttentionSpec(MLAAttentionSpec, AscendCacheComponents):
 
     @property
     def state_content_size_bytes(self) -> int:
-        # Core uses this width for both page allocation and kernel-page splits.
+        # An explicit Core row width already includes the scale payload
+        # (e.g. GLM pooled HiSparse). Only add scales to inferred widths.
+        if self.state_content_bytes is not None:
+            return self.state_content_bytes
         return super().state_content_size_bytes + (
             self.scale_dim * get_dtype_size(self.scale_dtype) if self.scale_dim > 0 else 0
         )
