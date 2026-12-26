@@ -55,6 +55,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     as_kv_cache_tensors,
     collect_configured_register_regions,
     split_if_not_byte_contiguous,
+    truncate_request_for_prefill,
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
     MOONCAKE_RECEIVE_MAX_WORKERS,
@@ -64,7 +65,6 @@ from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
     get_transfer_timeout_value,
     inject_qos,
-    truncate_block_hashes_fallback,
     validate_register_region_count,
 )
 from vllm_ascend.utils import enable_custom_op, get_kv_cache_tensor_layers, is_vl_model
@@ -1491,40 +1491,6 @@ class MooncakeConnectorScheduler:
             return num_prompt_tokens - 1
         return num_prompt_tokens
 
-    def _truncate_request_for_prefill(self, request: "Request") -> None:
-        """P-side only: drop the last prompt token so the prefiller computes
-        h(N-1) instead of h(N). The decoder recomputes the last token to
-        derive h(N) correctly.
-
-        Guarded by ``_p_side_truncated`` to avoid repeated truncation if the
-        request is preempted and rescheduled."""
-        params = request.kv_transfer_params
-        if (
-            params is not None
-            # Guard against repeated truncation after preemption/reschedule.
-            and not params.get("_p_side_truncated")
-            and request.num_prompt_tokens > 1
-        ):
-            if request.prompt_token_ids is not None:
-                request.prompt_token_ids.pop()
-            elif request.prompt_embeds is not None:
-                request.prompt_embeds = request.prompt_embeds[:-1]
-            else:
-                return
-
-            request._all_token_ids.pop()
-            request.num_prompt_tokens -= 1
-            request.max_tokens = 1
-            hash_block_size = self.kv_cache_config.hash_block_size
-            assert hash_block_size is not None
-            lookahead = self.vllm_config.num_hash_lookahead_tokens
-            truncate_hashes = getattr(request, "truncate_block_hashes", None)
-            if callable(truncate_hashes):
-                truncate_hashes(hash_block_size, lookahead)
-            else:
-                truncate_block_hashes_fallback(request, hash_block_size, lookahead)
-            params["_p_side_truncated"] = True
-
     def _compute_transfer_block_ids(self, block_ids: BlockIds, prompt_len: int) -> BlockIds:
         transfer_block_ids = []
         kv_cache_specs = getattr(self, "kv_cache_specs", ())
@@ -1545,7 +1511,13 @@ class MooncakeConnectorScheduler:
         # Truncate first so both lookups use the same prompt length.
         params = request.kv_transfer_params
         if params is not None and params.get("do_remote_decode") and self.need_truncate:
-            self._truncate_request_for_prefill(request)
+            hash_block_size = self.kv_cache_config.hash_block_size
+            assert hash_block_size is not None
+            truncate_request_for_prefill(
+                request,
+                hash_block_size=hash_block_size,
+                lookahead=self.vllm_config.num_hash_lookahead_tokens,
+            )
 
     def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int, bool]:
         """

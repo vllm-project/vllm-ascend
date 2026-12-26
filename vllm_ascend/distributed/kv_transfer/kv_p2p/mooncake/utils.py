@@ -98,12 +98,8 @@ def truncate_request_for_prefill(request, *, hash_block_size: int | None = None,
     if hash_block_size is None:
         request.block_hashes.clear()
         request.update_block_hashes()
-    elif callable(truncate_hashes := getattr(request, "truncate_block_hashes", None)):
-        truncate_hashes(hash_block_size, lookahead)
     else:
-        from vllm_ascend.distributed.kv_transfer.utils.utils import truncate_block_hashes_fallback
-
-        truncate_block_hashes_fallback(request, hash_block_size, lookahead)
+        request.truncate_block_hashes(hash_block_size, lookahead)
     params["_p_side_truncated"] = True
 
 

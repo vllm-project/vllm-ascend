@@ -1134,9 +1134,8 @@ def test_truncation_precedes_prefix_lookup(prefix_connector, num_tokens, use_emb
 
 
 @pytest.mark.parametrize(("lookahead", "tail", "use_embeds"), [(2, 0, True), (0, 1, False)])
-@pytest.mark.parametrize("disable_native_api", [False, True])
 def test_prefill_keeps_valid_prefix_hashes_without_rehashing(
-    prefix_connector, lookahead, tail, use_embeds, disable_native_api, monkeypatch
+    prefix_connector, lookahead, tail, use_embeds, monkeypatch
 ):
     scheduler = prefix_connector.connector_scheduler
     scheduler.vllm_config.num_hash_lookahead_tokens = lookahead
@@ -1148,8 +1147,6 @@ def test_prefill_keeps_valid_prefix_hashes_without_rehashing(
     request = make_prefix_request(length, {"do_remote_decode": True}, use_embeds, counted_hasher)
     expected = make_prefix_request(length - 1, {}, use_embeds, hash_prompt)
     assert len(request.block_hashes) == 2
-    if disable_native_api:
-        monkeypatch.setattr(request, "truncate_block_hashes", None, raising=False)
     counted_hasher.reset_mock()
 
     prefix_connector.on_new_request(request)
