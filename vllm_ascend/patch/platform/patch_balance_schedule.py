@@ -20,6 +20,14 @@ empty waiting queue, including when every request is deferred. Both
 supported vLLM refs expose ``schedule(throttle_prefills=False)``, so the
 disabled fast path forwards that argument directly.
 
+This copy also carries the upstream long-prefill-threshold fix
+(vllm-project/vllm#74164) in its RUNNING loop: the cap is skipped when the
+request has pending drafts, so a spec-decode step keeps its full draft width
+instead of being shortened to the threshold. The cap is a prefill-chunk cap,
+so it must not touch a spec-decode step in any path. The pinned release tag
+does not have this change yet, so a re-sync against the tag must re-apply it
+here (the same way the two other Ascend copies of ``schedule()`` keep it).
+
 The engine-core side is NOT copied: ``BalanceDPEngineCoreProc`` hooks
 ``_has_global_unfinished_reqs`` (called every iteration by upstream's
 ``run_busy_loop`` on every non-idle path) to inject the DP group and run
@@ -246,8 +254,14 @@ class BalanceScheduler(Scheduler):
             num_new_tokens = (
                 request.num_tokens_with_spec + request.num_output_placeholders - request.num_computed_tokens
             )
-            if 0 < self.scheduler_config.long_prefill_token_threshold < num_new_tokens:
-                num_new_tokens = self.scheduler_config.long_prefill_token_threshold
+            threshold = self.scheduler_config.long_prefill_token_threshold
+            # A running step with pending drafts is a spec-decode step, not a prefill
+            # chunk. The threshold exists so one long prefill does not starve the other
+            # requests of the token budget, and shortening a decode step does not serve
+            # that purpose: it only drops draft tokens from this request while its peers
+            # keep the full width, so the batch ends up with a ragged spec width.
+            if not request.spec_token_ids and 0 < threshold < num_new_tokens:
+                num_new_tokens = threshold
             num_new_tokens = min(num_new_tokens, token_budget)
 
             # Make sure the input position does not exceed the max model len.

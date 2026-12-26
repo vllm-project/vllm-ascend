@@ -1,0 +1,12 @@
+pr: 28160
+entries:
+  - category: bugfix
+    text: >-
+      Fixed the engine crashing with an `AssertionError` when
+      `--long-prefill-token-threshold` is set below the speculative decoding
+      step width (for example a threshold of 2 or 3 with MTP and three draft
+      tokens). Speculative decoding steps now keep their full width: a newly
+      scheduled decode step is no longer shortened, and a running step no
+      longer loses draft tokens, while long prefill chunks are still capped.
+      This applies to the default scheduler and to the data-parallel
+      balance-scheduled deployment. No configuration change is required.

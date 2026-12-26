@@ -8,6 +8,7 @@ import pytest
 from vllm.v1.core.sched.request_queue import SchedulingPolicy
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs
+from vllm.v1.outputs import DraftTokenIds
 from vllm.v1.request import RequestStatus
 
 from tests.ut.core.test_dyntra_lb_scheduler import create_dyntra_lb_scheduler, make_dyntra_test_config
@@ -423,6 +424,75 @@ def test_first_request_preserves_ascend_speculative_padding_without_cached_token
 
     assert output.num_scheduled_tokens[request.request_id] == 3
     assert output.scheduled_spec_decode_tokens[request.request_id] == [-1, -1]
+
+
+def test_long_prefill_threshold_does_not_cap_a_padded_spec_decode_step():
+    """A padded spec-decode step is a one-token decode, not a prefill chunk.
+
+    ``long_prefill_token_threshold`` exists so one long prefill does not starve
+    the other requests of the token budget. Capping a padded step with it made
+    the scheduled width smaller than the declared draft slots, which the
+    assert in ``schedule()`` turns into an ``AssertionError`` (#25699).
+    """
+    scheduler = _make_schedule_test_scheduler()
+    scheduler.num_spec_tokens = 2
+    scheduler.num_lookahead_tokens = 2
+    scheduler.dynamic_sd_lookup = None
+    # 0 < threshold < 1 + num_spec_tokens: the threshold lands inside the
+    # padded width and used to shorten the step.
+    scheduler.scheduler_config.long_prefill_token_threshold = 2
+    request = create_request(request_id=1, num_tokens=1)
+    scheduler.add_request(request)
+
+    output = scheduler.schedule()
+
+    assert output.num_scheduled_tokens[request.request_id] == 3
+    assert output.scheduled_spec_decode_tokens[request.request_id] == [-1, -1]
+
+
+def test_long_prefill_threshold_still_caps_a_long_prefill():
+    """The threshold keeps its purpose: a long prefill chunk is still capped."""
+    scheduler = _make_schedule_test_scheduler()
+    scheduler.num_spec_tokens = 0
+    scheduler.num_lookahead_tokens = 0
+    scheduler.dynamic_sd_lookup = None
+    scheduler.scheduler_config.long_prefill_token_threshold = 2
+    request = create_request(request_id=1, num_tokens=8)
+    scheduler.add_request(request)
+
+    output = scheduler.schedule()
+
+    assert output.num_scheduled_tokens[request.request_id] == 2
+    assert not output.scheduled_spec_decode_tokens.get(request.request_id)
+
+
+def test_long_prefill_threshold_does_not_trim_a_running_decode_step():
+    """A running decode step keeps its draft width; a prefill chunk is still capped.
+
+    Capping a running step with pending drafts does not shorten any work, it
+    drops draft tokens: the request schedules ``threshold - 1`` drafts while its
+    peers keep the full width, so the batch ends up with a ragged spec width.
+    """
+    scheduler = _make_schedule_test_scheduler()
+    scheduler.num_spec_tokens = 2
+    scheduler.num_lookahead_tokens = 2
+    scheduler.dynamic_sd_lookup = None
+    # 0 < threshold < 1 + num_spec_tokens: the threshold lands inside the step width.
+    scheduler.scheduler_config.long_prefill_token_threshold = 2
+    decoding = create_request(request_id=1, num_tokens=2)
+    scheduler.add_request(decoding)
+    output = scheduler.schedule()
+    scheduler.update_from_output(output, create_model_runner_output([decoding]))
+    scheduler.update_draft_token_ids(DraftTokenIds([decoding.request_id], [[1, 2]]))
+    # A genuine prefill chunk in the same step: the cap still has work to do.
+    prefilling = create_request(request_id=2, num_tokens=8)
+    scheduler.add_request(prefilling)
+
+    output = scheduler.schedule()
+
+    assert output.num_scheduled_tokens[decoding.request_id] == 3
+    assert output.scheduled_spec_decode_tokens[decoding.request_id] == [1, 2]
+    assert output.num_scheduled_tokens[prefilling.request_id] == 2
 
 
 def _make_mm_recompute_scheduler():

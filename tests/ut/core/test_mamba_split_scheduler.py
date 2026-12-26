@@ -241,7 +241,9 @@ def test_single_module_mtp_consumer_prefill_keeps_checkpoints_and_progress(
 @pytest.mark.parametrize(
     "drafts, threshold, prompt_len, has_mamba, cache_mode, shared, boundary, expected",
     [
-        (k, limit, length, True, "align", False, 0, 1 if limit == k else k + 1)
+        # A threshold that lands inside the padded width (limit == k) keeps the
+        # full width: a padded spec-decode step is not a prefill chunk (#28160).
+        (k, limit, length, True, "align", False, 0, k + 1)
         for k in (1, 2, 3, 4, 8)
         for limit in (0, k, k + 1)
         for length in (29, 30, 31, 32, 33, 36)
