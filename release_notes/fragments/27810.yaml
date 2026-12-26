@@ -1,0 +1,8 @@
+pr: 27810
+entries:
+  - category: bugfix
+    text: >-
+      With multiple KV cache groups and `kv_load_failure_policy=fail`,
+      AscendStore now fails affected requests when a synchronous layerwise
+      prefix load reports a failure, so they cannot return output based on
+      incomplete KV data.

@@ -452,16 +452,13 @@ class TestAscendStoreConnector(unittest.TestCase):
                 connector.use_layerwise = layerwise
                 connector.connector_worker = MagicMock(load_async=True)
                 connector.connector_worker.get_failed_requests.return_value = {"r1"}
-                connector.get_finished = MagicMock(return_value=(set(), set()))
-                with patch(
-                    "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector.KVConnectorTransferResults"
-                ) as results:
-                    connector.get_transfer_results(set())
-                results.assert_called_once_with(
-                    finished_sending=set(),
-                    finished_recving=set(),
-                    failed_recving={"r1"},
-                )
+                received = set() if layerwise else {"r1"}
+                connector.get_finished = MagicMock(return_value=({"r2"}, received))
+                results = connector.get_transfer_results(set())
+                self.assertEqual(results.failed_sync_recving, {"r1"} if layerwise else set())
+                self.assertEqual(results.failed_recving, set() if layerwise else {"r1"})
+                self.assertEqual(results.finished_recving, received)
+                self.assertEqual(results.finished_sending, {"r2"})
 
     def test_bind_metadata_prepares_only_layerwise_workers(self):
         for use_layerwise in (False, True):
