@@ -983,3 +983,166 @@ def test_projection_dp_sync_does_not_change_dense_drafter(monkeypatch, knob, dra
     monkeypatch.setattr(utils, "is_moe_model", lambda _: True)
     monkeypatch.setattr(utils, "is_drafter_moe_model", lambda _: False)
     assert utils.should_skip_allreduce_across_dp_group(SimpleNamespace(), is_draft_model=draft) is draft
+
+
+def test_update_cudagraph_capture_sizes_adopts_largest_candidate():
+    for max_size in (None, 512):
+        compilation = SimpleNamespace(
+            max_cudagraph_capture_size=max_size,
+            cudagraph_capture_sizes=None,
+            post_init_cudagraph_sizes=mock.Mock(),
+        )
+        utils.update_cudagraph_capture_sizes(SimpleNamespace(compilation_config=compilation), [1, 128, 512])
+        assert compilation.max_cudagraph_capture_size == 512
+        assert compilation.cudagraph_capture_sizes == [1, 128, 512]
+        compilation.post_init_cudagraph_sizes.assert_called_once_with()
+
+    # An empty candidate list clamps the bound to zero instead of failing.
+    compilation = SimpleNamespace(
+        max_cudagraph_capture_size=None, cudagraph_capture_sizes=None, post_init_cudagraph_sizes=mock.Mock()
+    )
+    utils.update_cudagraph_capture_sizes(SimpleNamespace(compilation_config=compilation), [])
+    assert compilation.max_cudagraph_capture_size == 0
+
+
+def test_update_cudagraph_capture_sizes_rejects_conflicting_user_bound():
+    compilation = SimpleNamespace(
+        max_cudagraph_capture_size=256,
+        cudagraph_capture_sizes=[1, 256],
+        post_init_cudagraph_sizes=mock.Mock(),
+    )
+    with pytest.raises(ValueError, match="should be consistent with the max value"):
+        utils.update_cudagraph_capture_sizes(SimpleNamespace(compilation_config=compilation), [1, 128])
+    # The failed update must leave the user bound untouched.
+    assert compilation.max_cudagraph_capture_size == 256
+    compilation.post_init_cudagraph_sizes.assert_not_called()
+
+
+def test_update_cudagraph_capture_sizes_truncates_unlisted_user_bound():
+    compilation = SimpleNamespace(
+        max_cudagraph_capture_size=256,
+        cudagraph_capture_sizes=None,
+        post_init_cudagraph_sizes=mock.Mock(),
+    )
+    with mock.patch.object(utils.logger, "warning") as warning:
+        utils.update_cudagraph_capture_sizes(SimpleNamespace(compilation_config=compilation), [1, 128])
+    assert compilation.max_cudagraph_capture_size == 128
+    assert any("Truncating" in call.args[0] for call in warning.call_args_list)
+
+
+def test_update_cudagraph_capture_sizes_overrides_longer_configured_list():
+    compilation = SimpleNamespace(
+        max_cudagraph_capture_size=None,
+        cudagraph_capture_sizes=[1, 128, 256, 512],
+        post_init_cudagraph_sizes=mock.Mock(),
+    )
+    with mock.patch.object(utils.logger, "warning") as warning:
+        utils.update_cudagraph_capture_sizes(SimpleNamespace(compilation_config=compilation), [1, 256])
+    assert compilation.cudagraph_capture_sizes == [1, 256]
+    assert compilation.max_cudagraph_capture_size == 256
+    assert any("overridden" in call.args[0] for call in warning.call_args_list)
+
+
+def _kv_parallel_config(producer: bool, consumer: bool, extra: dict | None = None):
+    extra = extra or {}
+    return SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(
+            is_kv_producer=producer,
+            is_kv_consumer=consumer,
+            get_from_extra_config=lambda name, default: extra.get(name, default),
+        ),
+        parallel_config=SimpleNamespace(tensor_parallel_size=2, data_parallel_size=1),
+    )
+
+
+def test_check_kv_extra_config_rejects_conflicting_parallel_sizes():
+    # A producer-only conflict on tensor parallel size.
+    with pytest.raises(ValueError, match="prefill.*conflicting tensor parallel size"):
+        utils.check_kv_extra_config(_kv_parallel_config(True, False, {"prefill": {"tp_size": 4}}))
+    # A consumer-only conflict on data parallel size.
+    with pytest.raises(ValueError, match="decode.*conflicting data parallel size"):
+        utils.check_kv_extra_config(_kv_parallel_config(False, True, {"decode": {"dp_size": 2}}))
+    # Both roles check their own sections.
+    with pytest.raises(ValueError, match="conflicting tensor parallel size"):
+        config = _kv_parallel_config(True, True, {"prefill": {"tp_size": 8}, "decode": {"tp_size": 2}})
+        utils.check_kv_extra_config(config)
+
+
+def test_check_kv_extra_config_accepts_matching_or_absent_sections():
+    # Sections matching the runtime parallel sizes pass.
+    utils.check_kv_extra_config(
+        _kv_parallel_config(True, True, {"prefill": {"tp_size": 2, "dp_size": 1}, "decode": {"tp_size": 2}})
+    )
+    # Sections without tp/dp keys never consult the runtime sizes.
+    utils.check_kv_extra_config(_kv_parallel_config(True, True, {"prefill": {"batching": "tag"}, "decode": {}}))
+
+    # A config that is neither producer nor consumer skips every check.
+    observed: list[str] = []
+
+    def _get(name, default):
+        observed.append(name)
+        return default
+
+    config = _kv_parallel_config(False, False)
+    config.kv_transfer_config.get_from_extra_config = _get
+    utils.check_kv_extra_config(config)
+    assert observed == []
+
+
+def _rope_dim_config(use_mla: bool, text_config: SimpleNamespace, head_size: int = 128):
+    return SimpleNamespace(
+        model_config=SimpleNamespace(use_mla=use_mla, hf_text_config=text_config, get_head_size=lambda: head_size)
+    )
+
+
+def test_get_rope_dim_follows_mla_partial_and_explicit_rotary_dims():
+    # MLA reads the rope head dim directly.
+    assert utils.get_rope_dim(_rope_config(True, SimpleNamespace(qk_rope_head_dim=64))) == 64
+    # Partial rope scales the full head size and takes precedence over rotary_dim.
+    assert utils.get_rope_dim(_rope_config(False, SimpleNamespace(partial_rotary_factor=0.5, rotary_dim=32))) == 64
+    # An explicit rotary dim is used as-is.
+    assert utils.get_rope_dim(_rope_config(False, SimpleNamespace(rotary_dim=32))) == 32
+    # Models without partial-rope metadata keep the full head size.
+    assert utils.get_rope_dim(_rope_config(False, SimpleNamespace())) == 128
+
+
+def test_is_deepseek_v41_identifies_released_v41_shapes():
+    # Raw dicts, including the multimodal text_config nesting.
+    assert utils.is_deepseek_v41({"model_type": "deepseek_v41"})
+    assert utils.is_deepseek_v41({"model_type": "deepseek_v41_text"})
+    assert utils.is_deepseek_v41({"text_config": {"model_type": "deepseek_v41"}})
+    assert not utils.is_deepseek_v41({"model_type": "deepseek_v3"})
+    assert not utils.is_deepseek_v41({"text_config": None})
+
+    # Instance-level model_type (e.g. overwritten by SpeculativeConfig for DSpark).
+    assert utils.is_deepseek_v41(SimpleNamespace(model_type="deepseek_v41"))
+
+    # Class-level model_type on the flattened config class.
+    class _V41Config:
+        model_type = "deepseek_v41"
+
+    assert utils.is_deepseek_v41(_V41Config())
+
+    # Nested text_config objects recurse.
+    assert utils.is_deepseek_v41(SimpleNamespace(text_config=SimpleNamespace(model_type="deepseek_v41_text")))
+    assert not utils.is_deepseek_v41(SimpleNamespace(text_config=SimpleNamespace(model_type="deepseek_v3")))
+    # Unrelated configs are rejected.
+    assert not utils.is_deepseek_v41(SimpleNamespace())
+
+
+@pytest.mark.parametrize(
+    ("heads", "dense", "expected"),
+    [
+        (3, False, False),
+        (4, False, True),
+        (5, False, False),
+        (32, False, True),
+        (36, False, False),
+        (4, True, True),
+        (36, True, True),
+        (64, True, True),
+        (68, True, False),
+    ],
+)
+def test_supports_mqa_heads(heads, dense, expected):
+    assert utils.supports_mqa_heads(heads, dense=dense) is expected

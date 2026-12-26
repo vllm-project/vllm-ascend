@@ -53,6 +53,7 @@ from vllm_ascend.ascend_config import (
     SharedEngramConfig,
     ShortRequestFirstConfig,
     SparseKVOffloadConfig,
+    XliteGraphConfig,
     clear_ascend_config,
     draft_config_context,
     get_ascend_config,
@@ -3591,3 +3592,42 @@ class TestEplbConfig(TestBase):
 
         self.assertEqual(ascend_config.eplb_config, EplbConfig(load_collection_phase="prefill"))
         self.assertEqual(test_vllm_config.additional_config, additional_config)
+
+
+class TestXliteGraphConfig(TestBase):
+    def _vllm_config(self, spec_method: str | None = None, pp_size: int = 1, block_size: int = 128):
+        spec = None if spec_method is None else SimpleNamespace(method=spec_method)
+        return SimpleNamespace(
+            speculative_config=spec,
+            parallel_config=SimpleNamespace(pipeline_parallel_size=pp_size),
+            cache_config=SimpleNamespace(block_size=block_size),
+        )
+
+    def test_disabled_config_skips_every_precondition(self):
+        XliteGraphConfig()._validate_preconditions(self._vllm_config("unsupported", pp_size=2, block_size=16))
+
+    def test_enabled_preconditions_gate_spec_method_and_pipeline_parallelism(self):
+        config = XliteGraphConfig(enabled=True)
+        with patch("vllm_ascend.ascend_config.logger.info_once") as info_once:
+            # Supported speculative methods pass.
+            config._validate_preconditions(self._vllm_config("mtp"))
+            self.assertTrue(info_once.called)
+
+        with patch("vllm_ascend.ascend_config.logger.warning_once") as warning_once:
+            # Unsupported speculative methods fail closed.
+            with self.assertRaisesRegex(RuntimeError, "xlite does not support speculative method 'foo'"):
+                config._validate_preconditions(self._vllm_config("foo"))
+
+            # draft_model is allowed but warned about.
+            warning_once.reset_mock()
+            config._validate_preconditions(self._vllm_config("draft_model"))
+            self.assertTrue(warning_once.called)
+
+            # Pipeline parallelism is incompatible.
+            with self.assertRaisesRegex(RuntimeError, "not compatible with pipeline parallelism"):
+                config._validate_preconditions(self._vllm_config(pp_size=2))
+
+            # A non-128 block size is allowed but warned about.
+            warning_once.reset_mock()
+            config._validate_preconditions(self._vllm_config(block_size=64))
+            self.assertTrue(warning_once.called)
