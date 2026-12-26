@@ -913,6 +913,57 @@ class TestTokenDispatcherWithAll2AllV(TestBase):
         self.mock_npu_dynamic_quant.assert_not_called()
         self.assertIsNone(result.dynamic_scale)
 
+    def test_token_dispatch_applies_router_weight_on_input_once(self):
+        hidden_states = torch.full((2, 16), 4.0)
+        topk_weights = torch.tensor([[0.5], [0.25]])
+        topk_ids = torch.tensor([[0], [1]])
+        preprocess_result = (
+            torch.randn(2, 16),
+            torch.arange(2),
+            torch.ones(2, dtype=torch.int64),
+            np.array([2, 0]),
+            np.array([0, 2]),
+            torch.arange(2),
+            hidden_states.shape,
+            hidden_states.shape,
+        )
+        for apply_on_input in (False, True):
+            with self.subTest(apply_on_input=apply_on_input):
+                token_input = build_token_dispatch_input_fixture(
+                    hidden_states=hidden_states,
+                    topk_weights=topk_weights,
+                    topk_ids=topk_ids,
+                    apply_router_weight_on_input=apply_on_input,
+                )
+                with (
+                    patch.object(self.dispatcher, "_dispatch_preprocess", return_value=preprocess_result) as preprocess,
+                    patch.object(
+                        self.dispatcher,
+                        "_dispatch_postprocess",
+                        side_effect=lambda tokens, scale, _indices, _with_quant, _dst_type: (tokens, scale, None),
+                    ),
+                ):
+                    result = self.dispatcher.token_dispatch(token_input)
+
+                expected_hidden = hidden_states * topk_weights if apply_on_input else hidden_states
+                expected_weights = torch.ones_like(topk_weights) if apply_on_input else topk_weights
+                torch.testing.assert_close(preprocess.call_args.args[0], expected_hidden)
+                torch.testing.assert_close(result.combine_metadata.topk_weights, expected_weights)
+
+    def test_token_dispatch_rejects_input_weighting_with_multiple_experts(self):
+        token_input = build_token_dispatch_input_fixture(
+            hidden_states=torch.full((2, 16), 4.0),
+            topk_weights=torch.tensor([[0.5, 0.5], [0.25, 0.75]]),
+            topk_ids=torch.tensor([[0, 1], [1, 0]]),
+            apply_router_weight_on_input=True,
+        )
+        with (
+            patch.object(self.dispatcher, "_dispatch_preprocess") as preprocess,
+            self.assertRaisesRegex(AssertionError, "Only support topk=1"),
+        ):
+            self.dispatcher.token_dispatch(token_input)
+        preprocess.assert_not_called()
+
     def _mock_split_copy_state(self, dispatcher):
         input_splits_cpu = torch.empty(2, dtype=torch.int64)
         output_splits_cpu = torch.empty(2, dtype=torch.int64)
