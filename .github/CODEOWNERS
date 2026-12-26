@@ -62,6 +62,7 @@
 /.github/agent-review/L2/tilelang/ @Biuapha @lijiahang226 @Bybbbb11 @ShyRa1n
 /.github/agent-review/L2/agent-instructions/ @MrZ20
 /.github/agent-review/L2/graph-mode/ @yiz-liu @wxsIcey
+/.github/agent-review/L2/external-interface/ @ningjingbengxiaohai @zzzzwwjj
 
 # Dockerfiles
 /Dockerfile* @zhangxinyuehfad @czydyy @winson-00178005 @LQDLove
@@ -138,7 +139,7 @@
 /vllm_ascend/distributed/utils.py @zzzzwwjj
 
 # hisparse
-/vllm_ascend/hisparse @weiguihua2 @zhenwenqi2024
+/vllm_ascend/hisparse @weiguihua2 @zhenwenqi2024 @Esir98 @LifeOfCoffee
 
 # lora
 /vllm_ascend/lora @paulyu12 @voidvelocity
