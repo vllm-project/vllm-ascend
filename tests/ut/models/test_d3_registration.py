@@ -5,6 +5,7 @@ import importlib.util
 from unittest.mock import patch
 
 import pytest
+from vllm import ModelRegistry
 
 from vllm_ascend import models
 
@@ -21,7 +22,7 @@ requires_native_d3 = pytest.mark.skipif(
 def test_d3_sequence_classifier_uses_ascend_adapter():
     registrations = []
     with patch.object(
-        models.ModelRegistry,
+        ModelRegistry,
         "register_model",
         side_effect=lambda name, path: registrations.append((name, path)),
     ):

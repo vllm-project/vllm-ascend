@@ -87,8 +87,8 @@ class MemoryRangeStore:
     def batch_is_exist(self, keys):
         return [int(key in self.complete) for key in keys]
 
-    def batch_is_readable(self, keys):
-        return [key in self.complete for key in keys]
+    def exists(self, keys):
+        return self.batch_is_exist(keys)
 
     def batch_get_start(self, keys):
         self.open_reads.update(key for key in keys if key in self.complete)
@@ -316,10 +316,10 @@ class TestMooncakeHybrid(unittest.TestCase):
         keys = scheduler._make_layerwise_hit_check_keys(2, "hash")
         self.assertEqual(len(keys), 8)
         self.assertEqual(keys[0], worker._make_layerwise_full_key(2, "hash"))
-        scheduler.store_scheduler.batch_is_readable.return_value = [True] * 7 + [False]
+        scheduler.store_scheduler.exists.return_value = [1] * 7 + [0]
         self.assertEqual(scheduler._query_layerwise_block_hits([keys]), [False])
 
-        scheduler.store_scheduler.batch_is_readable.side_effect = lambda keys: [True] * len(keys)
+        scheduler.store_scheduler.exists.side_effect = lambda keys: [1] * len(keys)
         scheduler.use_eagle = False
         for lookahead_tokens in (0, 2):
             scheduler.vllm_config.num_hash_lookahead_tokens = lookahead_tokens
@@ -494,12 +494,26 @@ class TestMooncakeHybrid(unittest.TestCase):
         scheduler.put_step = 1
         scheduler.num_mamba_speculative_blocks_by_group = {}
         scheduler.grouped_block_size = [16, 32]
+        kv_cache_config = KVCacheConfig(
+            num_blocks=4,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                KVCacheGroupSpec(
+                    ["model.layers.0.kv"],
+                    FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="uint8"),
+                ),
+                KVCacheGroupSpec(
+                    ["model.layers.1.kv"],
+                    FullAttentionSpec(block_size=32, num_kv_heads=1, head_size=1, dtype="uint8"),
+                ),
+            ],
+        )
         with patch.object(mooncake_layerwise, "hybrid_layout_id", return_value="layout"):
             scheduler.layerwise_keys = scheduler.layerwise_backend.bind_layerwise_keys(
                 vllm_config=SimpleNamespace(
                     parallel_config=SimpleNamespace(pipeline_parallel_size=1, tensor_parallel_size=2)
                 ),
-                kv_cache_config=None,
+                kv_cache_config=kv_cache_config,
                 model_name=scheduler.model_name,
                 use_hybrid=True,
                 grouped_block_size=scheduler.grouped_block_size,
@@ -513,12 +527,12 @@ class TestMooncakeHybrid(unittest.TestCase):
             return 0
 
         scheduler.cache_coordinator.find_reachable_hit_tokens.side_effect = lookup
-        scheduler.store_scheduler.batch_is_readable.side_effect = [[True, True], [True, False]]
+        scheduler.store_scheduler.exists.side_effect = [[1, 1], [1, 0]]
         req = SimpleNamespace(request_id="r", block_hashes=[b"h0", b"h1"])
         self.assertEqual(scheduler._lookup_layerwise_with_coordinator(req, 32), 0)
         scheduler.store_scheduler.batch_is_exist.assert_not_called()
         scheduler.store_scheduler.batch_get_key_info.assert_not_called()
-        keys = scheduler.store_scheduler.batch_is_readable.call_args_list[0].args[0]
+        keys = scheduler.store_scheduler.exists.call_args_list[0].args[0]
         self.assertEqual(keys[0], "model@mooncake_hybrid_v1:layout@group:0@block:16@6831@0")
 
     def save_prefix(self: unittest.TestCase, worker, last_chunk=True):
@@ -775,14 +789,6 @@ class TestMooncakeHybrid(unittest.TestCase):
         with (
             patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient"),
             patch.object(mooncake_backend.MooncakeBackend, "create_scheduler_client"),
-            patch(
-                "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator._get_manager_class",
-                side_effect=lambda spec: (
-                    scheduler_tests._SparseSWAHitManager
-                    if getattr(spec, "sliding_window", None) is not None
-                    else scheduler_tests._PrefixHitManager
-                ),
-            ),
         ):
             scheduler = create_kv_pool_scheduler(
                 config, kv_cache_config=make_resolved_cache_config(config, group_config), use_layerwise=True
@@ -794,7 +800,7 @@ class TestMooncakeHybrid(unittest.TestCase):
                 def is_readable(keys, tail_blocks=tail_blocks):
                     return ["@group:0@" in key or int(key.split("@")[-2][:2], 16) in tail_blocks for key in keys]
 
-                scheduler.store_scheduler.batch_is_readable.side_effect = is_readable
+                scheduler.store_scheduler.exists.side_effect = is_readable
                 self.assertEqual(scheduler._get_layerwise_hit_tokens(request, 64, 0), expected)
             scheduler.store_scheduler.batch_is_exist.assert_not_called()
             scheduler.store_scheduler.batch_get_key_info.assert_not_called()
@@ -832,3 +838,32 @@ class TestMooncakeHybrid(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "unreachable state"):
             self.save_prefix(worker)
         self.assertFalse(store.objects)
+
+    def test_can_retain_running_prefix_reads_native_manager_cls(self):
+        import torch
+        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, RSWAManager, SlidingWindowManager
+        from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
+
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.block_key import (
+            BlockKeyDataPlane,
+        )
+
+        spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.uint8)
+        vllm_cfg = SimpleNamespace(model_config=SimpleNamespace(architectures=["DeepseekV41ForCausalLM"]))
+        cases = (
+            (FullAttentionManager.layer_config(spec), True),
+            (RSWAManager.layer_config(spec, rswa_window=32), False),
+            (SlidingWindowManager.layer_config(spec, sliding_window=32), False),
+        )
+        for lc, expected in cases:
+            with self.subTest(manager=lc.manager_cls.__name__):
+                groups = [KVCacheGroup.from_layers({"l0": lc})]
+                worker = SimpleNamespace(
+                    block_key_hybrid=True,
+                    kv_role="kv_producer",
+                    backend_name="mooncake",
+                    cacheable_group_ids=(0,),
+                    vllm_config=vllm_cfg,
+                    kv_cache_config=SimpleNamespace(kv_cache_groups=groups),
+                )
+                self.assertIs(BlockKeyDataPlane._can_retain_running_prefix(worker), expected)

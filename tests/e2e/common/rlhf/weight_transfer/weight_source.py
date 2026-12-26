@@ -14,6 +14,10 @@ Synthetic model sources share the seeding scheme and tensor sampler:
     because Transformers has no ``deepseek_v41`` to enumerate; see the class
     docstring and ``_dsv41_fetch_header``.
 
+``MXFPWeightSource``
+    Exports selected random projections as ModelSlim W8A8-MXFP8 weights and
+    E8M0 scales for the HCCL and IPC senders and the startup checkpoint.
+
 ``Step5WeightSource``
     Generates the Step5 VL tensors from the reduced model configuration.
 """
@@ -28,8 +32,11 @@ import shutil
 import struct
 import sys
 import tempfile
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ProcessPoolExecutor
+from copy import copy
+from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from functools import cache, cached_property
 from importlib import import_module
 from pathlib import Path
@@ -41,6 +48,7 @@ import torch
 from transformers import AutoModelForCausalLM
 from vllm import envs
 from vllm.distributed.weight_transfer.base import ParamMeta, WeightSource
+from vllm.distributed.weight_transfer.packed_tensor import _nbytes
 from vllm.transformers_utils.config import AutoConfig
 
 from tests.e2e.common.rlhf.weight_transfer.case import WeightUpdateModelCase
@@ -72,26 +80,6 @@ def _resolve_checkpoint_asset_dir(model: str) -> Path:
     from huggingface_hub import snapshot_download
 
     return Path(snapshot_download(model, allow_patterns=patterns))
-
-
-def _prepare_checkpoint_dir(directory: str | Path, asset_dir: Path) -> Path:
-    """Copy config.json and available tokenizer/processor assets without reading weights."""
-    target = Path(directory)
-    target.mkdir(parents=True, exist_ok=True)
-    config_path = asset_dir / "config.json"
-    if not config_path.is_file():
-        raise FileNotFoundError(f"{config_path} is required to build the reference checkpoint")
-    copied: set[str] = set()
-    for pattern in CHECKPOINT_ASSET_PATTERNS:
-        for asset in sorted(asset_dir.glob(pattern)):
-            if asset.is_file() and asset.name not in copied:
-                shutil.copyfile(asset, target / asset.name)
-                copied.add(asset.name)
-    return target
-
-
-def _tensor_nbytes(meta: ParamMeta) -> int:
-    return math.prod(meta.shape) * meta.dtype.itemsize
 
 
 def _write_sharded_safetensors(
@@ -197,32 +185,34 @@ def _parameter_seed(name: str, payload_seed: int) -> int:
 class _SyntheticWeightSource(WeightSource):
     """Cache the layout, but generate fresh tensors for each checkpoint or update."""
 
-    _case: WeightUpdateModelCase
     _metadata: list[ParamMeta]
-    _materialization_device: torch.device
-    # Only set when live updates consume tensors on a different device.
     _transfer_device: torch.device | None = None
-    seed = FIXED_WEIGHT_SEED
     _num_experts = 0
-    _buffer_values: dict[str, torch.Tensor] | None = None
-
     _sample_on_cpu = False
     _norm_suffixes: tuple[str, ...] = ("norm.weight",)
     _integer_topk_names: tuple[str, ...] | None = None
     _fixed_values: tuple[tuple[str, float], ...] = ()
 
+    def __init__(self, case: WeightUpdateModelCase, device: torch.device, *, seed: int = FIXED_WEIGHT_SEED) -> None:
+        self._case = case
+        self._materialization_device = device
+        self._sample_device = torch.device("cpu") if self._sample_on_cpu else device
+        self.seed = seed
+        self._buffer_values: dict[str, torch.Tensor] = {}
+
     @property
     def case_id(self) -> str:
         return self._case.id
 
+    # WeightSource requires a cached property so every pass sees the same layout.
     @cached_property
     def metadata(self) -> list[ParamMeta]:
         return self._metadata
 
     def _make_tensor(self, meta: ParamMeta) -> torch.Tensor:
         name, shape, dtype = meta.name, meta.shape, meta.dtype
-        if self._buffer_values is not None and name in self._buffer_values:
-            buffer = self._buffer_values[name]
+        buffer = self._buffer_values.get(name)
+        if buffer is not None:
             if tuple(buffer.shape) != shape or buffer.dtype != dtype:
                 raise ValueError(f"Buffer metadata mismatch: {name}")
             return buffer.to(device=self._materialization_device, dtype=dtype, copy=True)
@@ -239,7 +229,7 @@ class _SyntheticWeightSource(WeightSource):
         """
         name, shape, dtype = meta.name, meta.shape, meta.dtype
         device = self._materialization_device
-        sample_device = torch.device("cpu") if self._sample_on_cpu else device
+        sample_device = self._sample_device
         generator = torch.Generator(device=sample_device).manual_seed(_parameter_seed(name, self.seed))
 
         if not dtype.is_floating_point:
@@ -250,13 +240,7 @@ class _SyntheticWeightSource(WeightSource):
             else:
                 topk = len(shape) == 2 and name.endswith(self._integer_topk_names)
             if topk:
-                # Token -> expert tables (DeepSeek-V4's hash router).  Values must stay
-                # inside [0, n_routed_experts) *and* be unique within a row: the MC2
-                # dispatch/combine kernels assume a token never routes to the same
-                # expert twice, which is also why the served model initialises this
-                # table duplicate-free (#16485).  Sampling top-k over per-expert
-                # scores guarantees both invariants while still differing from the
-                # model's own table.
+                # MC2 requires distinct expert IDs within each token's routing table row (#16485).
                 scores = torch.rand(
                     shape[0], max(self._num_experts, shape[1]), device=sample_device, generator=generator
                 )
@@ -271,6 +255,23 @@ class _SyntheticWeightSource(WeightSource):
         else:
             tensor = tensor.uniform_(-0.02, 0.02, generator=generator)
         return tensor.to(device=device, dtype=dtype)
+
+    def _prepare_checkpoint_dir(self, directory: str | Path, *, asset_dir: Path | None = None) -> Path:
+        """Copy the published config and tokenizer assets before any model-specific overrides."""
+        target = Path(directory)
+        target.mkdir(parents=True, exist_ok=True)
+        if asset_dir is None:
+            asset_dir = _resolve_checkpoint_asset_dir(self._case.model)
+        config_path = asset_dir / "config.json"
+        if not config_path.is_file():
+            raise FileNotFoundError(f"{config_path} is required to build the reference checkpoint")
+        copied: set[str] = set()
+        for pattern in CHECKPOINT_ASSET_PATTERNS:
+            for asset in sorted(asset_dir.glob(pattern)):
+                if asset.is_file() and asset.name not in copied:
+                    shutil.copyfile(asset, target / asset.name)
+                    copied.add(asset.name)
+        return target
 
     def _iter_tensors(self) -> Iterator[tuple[str, torch.Tensor]]:
         for meta in self.metadata:
@@ -288,10 +289,9 @@ class _SyntheticWeightSource(WeightSource):
 class FixedRandomWeightSource(_SyntheticWeightSource):
     """Generate every reduced-model parameter deterministically on demand.
 
-    A meta-device Transformers model provides the complete checkpoint-facing
-    name and shape set without allocating model storage. Each iteration derives
-    a stable per-parameter seed and regenerates the same BF16 values, avoiding
-    both checkpoint weight downloads and a persistent second model copy.
+    A Transformers meta model or a shape adapter provides the checkpoint
+    layout. Each pass uses a stable per-parameter seed to regenerate the
+    weights without downloading a checkpoint or keeping a second model.
 
     ``write_checkpoint`` turns the same iteration into a normally-loadable
     checkpoint, which is how the startup-load reference is built: the reference
@@ -311,11 +311,10 @@ class FixedRandomWeightSource(_SyntheticWeightSource):
         draft_case: WeightUpdateModelCase | None = None,
         draft_seed: int | None = None,
     ) -> None:
+        super().__init__(case, device, seed=seed)
         config = AutoConfig.from_pretrained(case.model, trust_remote_code=case.trust_remote_code)
         _apply_hf_overrides(config, case.hf_overrides)
-        self._case = case
         meta_config = getattr(config, case.meta_config_attribute) if case.meta_config_attribute else config
-        self._buffer_values: dict[str, torch.Tensor] = {}
         if case.checkpoint_shape_builder is not None:
             named_shapes = case.checkpoint_shape_builder(meta_config)
             named_buffers: Iterable[tuple[str, torch.Tensor]] = ()
@@ -373,8 +372,6 @@ class FixedRandomWeightSource(_SyntheticWeightSource):
         names = [name for name, _, _ in parameters]
         assert len(set(names)) == len(names), f"{case.id}: generated checkpoint parameter names are not unique"
         self._metadata = [ParamMeta(name, dtype, shape) for name, shape, dtype in parameters]
-        self._materialization_device = device
-        self.seed = seed
         # Keep the two checkpoint namespaces separate. A draft session sends
         # draft_source, never a target payload with a synthetic "draft." prefix.
         self.draft_source: FixedRandomWeightSource | None = (
@@ -402,38 +399,21 @@ class FixedRandomWeightSource(_SyntheticWeightSource):
         return name
 
     def write_checkpoint(self, directory: str | Path) -> None:
-        """Materialize this source's payload as a normally-loadable checkpoint.
+        """Write the same tensors the trainer sends, preserving the published target config.
 
-        Writes the repository's *own* ``config.json`` (byte for byte) next to a
-        safetensors payload holding exactly what iteration yields: the same
-        checkpoint-facing names — including the language-model prefix, the
-        DeepSeek-V4 rename map and the fused-expert expansion — the same
-        corrected expert shapes, and the same integer tables. Nothing is
-        recomputed from the published checkpoint, so a reference server started
-        on this directory holds the same weights a transfer ships.
-
-        The config is copied rather than re-serialized on purpose. The reference
-        server takes the same ``--hf-overrides`` as the live-update lane, so both
-        get the reduced model through vLLM's own override path, and both parse
-        the very same bytes. A re-serialized config would add the derived fields
-        a runtime config object carries (``layer_types`` / ``mlp_layer_types``
-        for the *original* layer count, for example), which neither matches the
-        published file nor survives vLLM's config validation once
-        ``num_hidden_layers`` is reduced.
-
-        The target keeps the original config and receives its case overrides
-        through server arguments. The independently loaded draft config includes
-        its own case overrides in the draft checkpoint directory.
+        The server applies target overrides at startup. Re-serializing the HF
+        config would also save derived fields for the original layer count.
+        The draft loads independently and needs its overrides on disk.
         """
         from safetensors.torch import save_file
 
-        target = _prepare_checkpoint_dir(directory, _resolve_checkpoint_asset_dir(self._case.model))
+        target = self._prepare_checkpoint_dir(directory)
         shard_size = self._case.checkpoint_shard_size_bytes
         if shard_size is None:
             state = {name: tensor.detach().to("cpu").contiguous() for name, tensor in self.iter_full()}
             save_file(state, str(target / "model.safetensors"), metadata={"format": "pt"})
         else:
-            required_bytes = sum(_tensor_nbytes(meta) for meta in self.metadata)
+            required_bytes = sum(_nbytes(meta.shape, meta.dtype) for meta in self.metadata)
             _write_sharded_safetensors(
                 target,
                 self.iter_full(),
@@ -484,6 +464,135 @@ class Qwen38WeightSource(FixedRandomWeightSource):
         return values
 
 
+MX_GROUP_SIZE = 32
+
+
+def _mxfp8_dynamic_quant(tensor: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize along the input dimension to FP8, one E8M0 scale per group."""
+    import torch_npu
+
+    return torch_npu.npu_dynamic_mx_quant(tensor, axis=-1, dst_type=torch.float8_e4m3fn)
+
+
+@dataclass(frozen=True)
+class MXQuantScheme:
+    """Keep the ModelSlim recipe, transfer metadata and sender quantizer in sync."""
+
+    quant_type: str
+    """ModelSlim quantization type used for the selected projections."""
+
+    weight_dtype: torch.dtype
+    """Storage dtype of the exported weight tensor."""
+
+    weight_pack_factor: int
+    """Weight elements stored per element of ``weight_dtype``."""
+
+    quantize: Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]]
+    """Quantize one BF16 projection into ``(packed weight, E8M0 scales)``."""
+
+
+MXFP8_SCHEME = MXQuantScheme(
+    quant_type="W8A8_MXFP8",
+    weight_dtype=torch.float8_e4m3fn,
+    weight_pack_factor=1,
+    quantize=_mxfp8_dynamic_quant,
+)
+
+
+class MXFPWeightSource(WeightSource):
+    """Simulate a trainer exporting BF16 master weights as MX weights/scales.
+
+    The case selects the export scheme. The same iterator writes the
+    fresh-load checkpoint and supplies the HCCL and IPC trainers.
+    """
+
+    def __init__(
+        self,
+        case: WeightUpdateModelCase,
+        device: torch.device,
+        *,
+        seed: int = FIXED_WEIGHT_SEED,
+        scheme: MXQuantScheme = MXFP8_SCHEME,
+    ) -> None:
+        self._case = case
+        self.case_id = case.id
+        self.seed = seed
+        self._scheme = scheme
+        self._bf16 = FixedRandomWeightSource(case, device, seed=seed)
+        self.quantized_weights: set[str] = set()
+        if not case.quantized_modules:
+            raise ValueError(f"{case.id}: specify the checkpoint modules to quantize")
+        for pattern in case.quantized_modules:
+            matches = [p for p in self._bf16.metadata if fnmatchcase(p.name, f"{pattern}.weight")]
+            if not matches:
+                raise ValueError(f"{case.id}: no checkpoint weights matched {pattern!r}")
+            for param in matches:
+                if len(param.shape) != 2:
+                    raise ValueError(f"{case.id}: expected a projection matrix for {param.name}, got {param.shape}")
+                self.quantized_weights.add(param.name)
+
+    @cached_property
+    def metadata(self) -> list[ParamMeta]:
+        result = []
+        for param in self._bf16.metadata:
+            name, shape = param.name, param.shape
+            if name not in self.quantized_weights:
+                result.append(param)
+                continue
+            if shape[-1] % self._scheme.weight_pack_factor:
+                raise ValueError(f"{name}: input dimension is not divisible by {self._scheme.weight_pack_factor}")
+            groups = math.ceil(shape[-1] / MX_GROUP_SIZE)
+            weight_shape = (*shape[:-1], shape[-1] // self._scheme.weight_pack_factor)
+            result.append(ParamMeta(name, self._scheme.weight_dtype, weight_shape))
+            result.append(ParamMeta(name + "_scale", torch.uint8, (*shape[:-1], groups)))
+        return result
+
+    def __iter__(self) -> Iterator[tuple[str, torch.Tensor]]:
+        # IPC can shallow-copy the exporter for B. Keep each iterator's seed independent.
+        source = copy(self._bf16)
+        source.seed = self.seed
+        with torch.no_grad():
+            for name, tensor in source.iter_full():
+                if name not in self.quantized_weights:
+                    yield name, tensor
+                    continue
+                weight, scale = self._scheme.quantize(tensor.to(torch.bfloat16).contiguous())
+                groups = math.ceil(tensor.shape[-1] / MX_GROUP_SIZE)
+                shape = (*tensor.shape[:-1], tensor.shape[-1] // self._scheme.weight_pack_factor)
+                yield name, weight.view(self._scheme.weight_dtype).reshape(shape).contiguous()
+                yield name + "_scale", scale.view(torch.uint8).flatten(-2, -1)[..., :groups].contiguous()
+
+    def iter_full(self) -> Iterator[tuple[str, torch.Tensor]]:
+        return iter(self)
+
+    def write_model_config(self, directory: str | Path) -> None:
+        """Use the same inline quantization config for cold and dummy startup."""
+        target = Path(directory)
+        target.mkdir(parents=True, exist_ok=True)
+        asset_dir = _resolve_checkpoint_asset_dir(self._case.model)
+        config = json.loads((asset_dir / "config.json").read_text(encoding="utf-8"))
+        # The Ascend loader also needs explicit FLOAT entries for unquantized fused shards.
+        config["quantization_config"] = {
+            "quant_method": "ascend",
+            "model_quant_type": self._scheme.quant_type,
+            "group_size": MX_GROUP_SIZE,
+            **{
+                p.name: self._scheme.quant_type if p.name in self.quantized_weights else "FLOAT"
+                for p in self._bf16.metadata
+                if p.name.endswith(".weight")
+            },
+        }
+        (target / "config.json").write_text(json.dumps(config), encoding="utf-8")
+
+    def write_checkpoint(self, directory: str | Path) -> None:
+        from safetensors.torch import save_file
+
+        target = Path(directory)
+        self.write_model_config(target)
+        state = {name: tensor.detach().cpu().contiguous() for name, tensor in self}
+        save_file(state, str(target / "model.safetensors"), metadata={"format": "pt"})
+
+
 # ---------------------------------------------------------------------------
 # DeepSeek-V4.1: geometry from the published checkpoint's safetensors headers
 # ---------------------------------------------------------------------------
@@ -493,8 +602,7 @@ class Qwen38WeightSource(FixedRandomWeightSource):
 # then the public mirror, then huggingface.co.
 _DSV41_HEADER_CACHE = Path(os.environ.get("DSV41_HEADER_CACHE", "/tmp/dsv41_safetensors_headers"))
 _DSV41_HF_REPO = os.environ.get("DSV41_HF_REPO", "deepseek-ai/DeepSeek-V4.1-Flash")
-# The layout comes from the V4.1 export the cluster already synced, resolved the way
-# `kv_pool/test_deepseek_v41_flash_kv_pool_ab_a2.py` resolves its model: a local
+# The layout comes from the V4.1 export the cluster already synced: a local
 # directory (DSV41_HF_REPO pointing at one, or the shared export), else the released
 # ModelScope id (whose snapshot the runner caches offline), else the published repo.
 # The export is quantized; only its index and shard headers are read - the payload is
@@ -650,7 +758,7 @@ def _read_model_config(model: str) -> dict[str, Any]:
     return json.loads(path.read_text())
 
 
-def _dsv41_text_config(case: Any) -> dict[str, Any]:
+def _dsv41_text_config(case: WeightUpdateModelCase) -> dict[str, Any]:
     """The case's effective ``text_config``: the released one, then its overrides.
 
     Overrides are flat because ``DeepseekV41Config`` flattens ``text_config`` before
@@ -823,35 +931,23 @@ def _dsv41_fetch_header(shard: str, model: str) -> dict:
 class DeepseekV41WeightSource(_SyntheticWeightSource):
     """Generate the reduced V4.1 payload's tensors deterministically on demand.
 
-    Same contract as ``FixedRandomWeightSource`` — stable per name, regenerated
-    rather than stored, and able to materialise itself as a normal checkpoint for
-    the startup-load oracle — but the layout comes from the published
-    checkpoint's safetensors headers instead of a Transformers meta model, which
-    V4.1 does not have.
-
-    The reduced layout preserves the released hidden dimensions but limits
-    layers, experts, Engram vocabulary, MTP stages and vision blocks through
-    the case's flat ``hf_overrides`` (see ``_dsv41_text_config``).
-
-    Two details require more than filtering the checkpoint headers:
+    Checkpoint headers supply names and shapes. The case limits layer and
+    expert counts via flat ``hf_overrides`` (see ``_dsv41_text_config``).
+    Two details require more than filtering headers:
 
     * the Engram table's row count is derived from the real ``EngramLayout``
       (primes near ``engram_vocab_size``), not from ``engram_num_embeddings``;
     * the lane is bf16 while the checkpoint is FP8/FP4 with block scales, so
       ``_payload_spec`` maps dtypes and packed shapes instead of copying them.
-
-    No rename map is needed: the header names *are* the checkpoint-facing names,
-    because nothing is synthesised through an HF model first.
     """
 
     _sample_on_cpu = True
     _norm_suffixes = ("norm.weight", "attn_sink")
     _integer_topk_names = ("tid2eid", "eid2tid")
 
-    def __init__(self, case: Any, device: torch.device) -> None:
+    def __init__(self, case: WeightUpdateModelCase, device: torch.device) -> None:
+        super().__init__(case, device)
         text = _dsv41_text_config(case)
-        self._case = case
-        self._materialization_device = device
         self._num_layers = int(text.get("num_hidden_layers", 40))
         self._num_experts = int(text.get("n_routed_experts", 384))
         self._num_nextn = int(text.get("num_nextn_predict_layers", 0))
@@ -966,14 +1062,10 @@ class DeepseekV41WeightSource(_SyntheticWeightSource):
         return specs
 
     def write_checkpoint(self, directory: str | Path) -> None:
-        """Write an indexed checkpoint so Engram preflight can locate its table.
-
-        Keep the published config intact. The server applies the same reduced
-        layout overrides to the reference and live models.
-        """
-        target = _prepare_checkpoint_dir(directory, _resolve_checkpoint_asset_dir(self._case.model))
+        """Write an indexed checkpoint so Engram preflight can locate its table."""
+        target = self._prepare_checkpoint_dir(directory)
         _write_sharded_safetensors(target, self.iter_full(), _DSV41_SHARD_BYTES)
-        # Release cached trainer allocations before starting the server on the same device.
+        # The reference server needs the trainer's cached allocations back on the same device.
         _release_device_cache(self._materialization_device)
 
 
@@ -1007,9 +1099,8 @@ class Step5WeightSource(_SyntheticWeightSource):
     def __init__(self, case: WeightUpdateModelCase, device: torch.device) -> None:
         from modelscope import snapshot_download
 
-        self._case = case
-        # Keep checkpoint generation and dtype conversion on CPU. Only live IPC needs device tensors.
-        self._materialization_device = torch.device("cpu")
+        super().__init__(case, torch.device("cpu"))
+        # Checkpoints stay on CPU. Only live IPC needs tensors on the trainer device.
         self._transfer_device = device
         # ModelScope 1.37 restricts mixed patterns to inference/ and skips root tokenizer files.
         self.asset_dir = Path(snapshot_download(case.model, allow_file_pattern=list(CHECKPOINT_ASSET_PATTERNS)))
@@ -1023,7 +1114,7 @@ class Step5WeightSource(_SyntheticWeightSource):
         self._metadata = [ParamMeta(name, getattr(torch, dtype), tuple(shape)) for name, shape, dtype in metadata]
 
     def write_checkpoint(self, directory: str | Path) -> None:
-        target = _prepare_checkpoint_dir(directory, self.asset_dir)
+        target = self._prepare_checkpoint_dir(directory, asset_dir=self.asset_dir)
         (target / "config.json").write_text(json.dumps(self.config))
         _write_sharded_safetensors(target, self._iter_tensors(), shard_limit=256 << 20)
 
@@ -1036,15 +1127,31 @@ def packed_buffer_size_for(source: WeightSource) -> int:
     raises ``ValueError: Tensor ... exceeds buffer_size_bytes``. Keep the 1 GiB
     floor and add 128 MiB of headroom above the largest tensor.
     """
-    max_tensor_bytes = max(_tensor_nbytes(meta) for meta in source.metadata)
+    max_tensor_bytes = max(_nbytes(meta.shape, meta.dtype) for meta in source.metadata)
     return max(max_tensor_bytes + 128 * 2**20, 2**30)
 
 
 def make_weight_source(case: WeightUpdateModelCase, device: torch.device) -> WeightSource:
-    """Use the case-specific weight source when provided, otherwise build the default HF source."""
+    """Build the payload source a case declares, or the default random one.
+
+    All sources expose an ordered list of ``ParamMeta`` objects through the
+    ``metadata`` property, so ``packed_buffer_size_for`` works across layouts.
+    """
     if case.weight_source_factory is not None:
         return case.weight_source_factory(case, device)
     return FixedRandomWeightSource(case, device)
+
+
+@contextlib.contextmanager
+def dummy_startup_config(source: WeightSource) -> Iterator[str | None]:
+    """Expose any extra loader configuration without generating checkpoint tensors."""
+    write_config = getattr(source, "write_model_config", None)
+    if write_config is None:
+        yield None
+        return
+    with tempfile.TemporaryDirectory(prefix=f"dummy-{source.case_id}-") as directory:
+        write_config(directory)
+        yield directory
 
 
 @contextlib.contextmanager

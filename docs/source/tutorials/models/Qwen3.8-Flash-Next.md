@@ -6,13 +6,13 @@
 
     The "PD Separation Deployment" mentioned in this document is provided only as an example/reference design to demonstrate the basic process of deploying Prefill and Decode in separated mode. It is not recommended for use in the production environment.
 
-    **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM-Ascend is recommended.**
+    **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM Ascend is recommended.**
 
 Qwen3.8-Flash-Next is a multimodal Mixture-of-Experts (MoE) model and an experimental preview of the architecture that will underpin Qwen4. Its language model combines Gated DeltaNet (GDN) and Qwen Sparse Attention (QSA), gated residual connections, Position Learning Enhancement (PLE), and a native Multi-Token Prediction (MTP) head.
 
 This tutorial covers preparation, deployment, verification, and evaluation on A2 series, A3 series, and 950DT products, including colocated, PD separation, and MemCache three-tier pooling deployment.
 
-`Qwen3.8-Flash-Next` was first supported in **vLLM Ascend v0.26.0rc**, and this document has been refreshed based on **vLLM Ascend v0.35.0rc1** for PD separation (Section 5.2 W4A8C8 direct transfer on A3 series and 950DT products) and Memcache KV cache pooling (Section 5.5 on A2 series, A3 series W4A8C8, and 950DT products W4A8C8-MXFP). The examples use W4A8 and W4A8C8 checkpoints (MXFP variants on 950DT products). To use the latest features and achieve the best performance, it is recommended to use **vLLM Ascend v0.35.0rc1** or later.
+`Qwen3.8-Flash-Next` was first supported in **vLLM Ascend v0.26.0rc**, and this document has been refreshed based on **vLLM Ascend v0.35.0rc1** for PD separation (Section 5.2 W4A8C8 direct transfer on A3 series and 950DT products) and MemCache KV cache pooling (Section 5.5 on A2 series, A3 series W4A8C8, and 950DT products W4A8C8-MXFP). The examples use W4A8 and W4A8C8 checkpoints (MXFP variants on 950DT products). To use the latest features and achieve the best performance, it is recommended to use **vLLM Ascend v0.35.0rc1** or later.
 
 !!! note
 
@@ -46,7 +46,7 @@ If the W4A8C8 model is unavailable on ModelScope, replace the model ID in both `
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
 
-Refer to [using Docker](../../getting_started/installation.md#installation-prebuilt-image) for the complete installation guide.
+Refer to [using Docker](../../getting_started/installation.md#installation-ascend-docker-runtime) for the complete installation guide.
 
 Select the image for your target hardware.
 
@@ -60,7 +60,7 @@ Select the image for your target hardware.
 
     ```bash
     # Reuse the host model cache at /root/.cache.
-    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a2
+    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}
     export NAME=vllm-ascend
 
     docker run --rm \
@@ -110,13 +110,16 @@ Select the image for your target hardware.
       -v /usr/local/sbin:/usr/local/sbin \
       -v /var/log/npu:/usr/slog \
       -v /etc/hixlep:/etc/hixlep \
+      -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json:ro \
       -v /root/.cache:/root/.cache \
       -it $IMAGE bash
     ```
 
 The A2/A3 `/etc/hccn.conf` mount supplies the communication configuration for the PD examples; check that the host file exists, and omit this mount if running only colocated deployment.
 
-Ensure the CANN and ATB environments are initialized in the serving shell. If the image does not initialize them automatically, source the corresponding `set_env.sh` scripts from their installation directories. Then verify that vLLM and vLLM-Ascend can be imported:
+For 950DT products PD deployments, prepare the platform-generated `/etc/hccl_rootinfo.json` and `/etc/hixlep/` configuration described in the [950DT container requirements](../features/pd_disaggregation_mooncake_multi_node.md#950pr950dt-products-container-requirements), and add `-v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json` to the `docker run` command. The example already mounts `/etc/hixlep/`. Add `-v /lib/route.conf:/lib/route.conf:ro` only when required for the selected CANN version and transport, as specified by those requirements. Verify that each host source exists before starting the container.
+
+Ensure the CANN and ATB environments are initialized in the serving shell. If the image does not initialize them automatically, source the corresponding `set_env.sh` scripts from their installation directories. Then verify that vLLM and vLLM Ascend can be imported:
 
 ```bash
 python -c "import vllm, vllm_ascend; print('vllm and vllm-ascend are ready')"
@@ -124,7 +127,7 @@ python -c "import vllm, vllm_ascend; print('vllm and vllm-ascend are ready')"
 
 ### 4.2 Source Code Installation
 
-For source installation on A2 series, A3 series, or 950DT products, follow the [installation guide](../../getting_started/installation.md#installation-existing-cann-install).
+For source installation on A2 series, A3 series, or 950DT products, follow the [installation guide](../../getting_started/installation.md#installation-software-environment).
 
 Initialize the CANN and ATB environments in the serving shell as described in the installation guide. For multi-node deployment, set up the environment on each node.
 
@@ -196,7 +199,7 @@ Verify that all host device and file paths exist before running Docker.
 
     ```bash
     # Reuse the host model cache at /root/.cache.
-    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a2
+    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}
     export NAME=vllm-ascend-qwen38-pool
 
     docker run --rm \
@@ -260,6 +263,7 @@ Verify that all host device and file paths exist before running Docker.
       -v /usr/local/sbin:/usr/local/sbin \
       -v /var/log/npu:/usr/slog \
       -v /etc/hixlep:/etc/hixlep \
+      -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json:ro \
       -v /etc/hccn.conf:/etc/hccn.conf:ro \
       -v /usr/bin/urma_admin:/usr/bin/urma_admin:ro \
       -v /root/.cache:/root/.cache \
@@ -333,7 +337,7 @@ Before starting:
 - All three examples enable Model Runner V2, async scheduling, expert parallelism, prefix caching, decode graph capture (`FULL_DECODE_ONLY`), and three-token MTP. MTP explicitly sets `enforce_eager=false` to allow graph execution; `true` forces eager execution for MTP.
 - `cpu_offload=true` places Engram embedding tables in host memory; `dp_shared_memory=false` disables sharing for DP1. Use a checkpoint with supported n-gram layers and sufficient host memory.
 - CPU binding, FlashComm1, shared expert DP, and shared expert overlap are enabled. Shared expert DP requires expert parallelism and TP > 1. `enable_fused_mc2=0` disables fused MC2; norm/quantization fusion is disabled.
-- `--enable-prefix-caching` enables reuse of aligned GDN and PLE state checkpoints. Tool calling and reasoning parsing are covered in [Section 6](#6-functional-verification).
+- `--enable-prefix-caching` enables reuse of aligned GDN and PLE state checkpoints. Tool calling and reasoning parsing are covered in [Section 6](#6-functional-verification). All launch commands in this guide enable tool calling with `--enable-auto-tool-choice --tool-call-parser qwen3_xml`.
 - Multimodal requests require a vision encoder; add `--language-model-only` for text-only serving.
 
 === "A2 series"
@@ -472,7 +476,7 @@ The response should list the configured model name. After startup, use [Section 
 
 ### 5.2 Basic PD Separation Deployment
 
-Prepare the runtime from Section 4 and follow the [Mooncake installation guide](../features/pd_disaggregation_mooncake_single_node.md#install-mooncake). Start Prefill and Decode in separate terminals. Once all endpoints are ready, start the proxy or MindIE Coordinator for the selected configuration.
+Prepare the runtime from Section 4 and follow the [Mooncake installation guide](../features/pd_disaggregation_mooncake_single_node.md#4-mooncake-component-preparation). Start Prefill and Decode in separate terminals. Once all endpoints are ready, start the proxy or MindIE Coordinator for the selected configuration.
 
 For 950DT products, basic PD, the image-and-text 10k case, and the long-context case use the same Docker container setup from [Section 4.1](#41-docker-image-installation), under the `950DT products` tab.
 
@@ -487,7 +491,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
     Before starting:
 
     - Expose the required devices, mount `/etc/hccn.conf`, and use `--shm-size=128g`. Provide sufficient host memory for Engram CPU offload and DP shared memory.
-    - Run P and D in separate terminals. After both APIs are ready, start the proxy on the prefill host from the vLLM-Ascend repository root.
+    - Run P and D in separate terminals. After both APIs are ready, start the proxy on the prefill host from the vLLM Ascend repository root.
 
     **Prefill:**
 
@@ -517,6 +521,8 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
     export HCCL_BUFFSIZE=8192
 
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8 \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_xml \
         --host 0.0.0.0 \
         --port 25568 \
         --served-model-name qwen38-flash-next-a2-pd \
@@ -569,6 +575,8 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
     export HCCL_BUFFSIZE=512
 
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8 \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_xml \
         --host 0.0.0.0 \
         --port 25569 \
         --served-model-name qwen38-flash-next-a2-pd \
@@ -683,7 +691,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
 
     **Prefill:**
 
-    Intentional PD role asymmetry (`MooncakeConnectorV2` supports Prefill-only prefix caching): Prefill sets `--enable-prefix-caching` to cache shared prefixes locally, while Decode deliberately sets `--no-enable-prefix-caching` because it receives KV blocks directly from Prefill over Mooncake without maintaining a local prefix-cache hash table. For a 16k run without a shared prefix, replace `--enable-prefix-caching` with `--no-enable-prefix-caching` and remove `--prefix-match-unit 128` on Prefill.
+    Keep `--enable-prefix-caching` on both Prefill and Decode. For a 16K benchmark without a shared prefix, use `--no-enable-prefix-caching` on both roles and remove `--prefix-match-unit 128` from Prefill.
 
     ```bash
     export VLLM_ENGINE_READY_TIMEOUT_S=2400
@@ -693,6 +701,8 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
 
     export VLLM_USE_MODELSCOPE=True
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8c8 \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_xml \
         --host 127.0.0.1 \
         --port 18347 \
         --served-model-name qwen38-pool-pd-slo \
@@ -739,6 +749,8 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
 
     export VLLM_USE_MODELSCOPE=True
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8c8 \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_xml \
         --host 127.0.0.1 \
         --port 18348 \
         --served-model-name qwen38-pool-pd-slo \
@@ -757,7 +769,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
         --max-num-seqs 32 \
         --max-num-batched-tokens 8192 \
         --gpu-memory-utilization 0.9 \
-        --no-enable-prefix-caching \
+        --enable-prefix-caching \
         --async-scheduling \
         --enable-expert-parallel \
         --mamba-ssm-cache-dtype bfloat16 \
@@ -817,7 +829,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
 
     Set `--block-size 1792` on both sides to use 1792 tokens per KV cache block. Both roles use `--kv-cache-dtype mxfp8` and exclude layer 48 from KV quantization with `--kv-cache-dtype-skip-layers 48`. To test Decode without NPUGraph EX, set `enable_npugraph_ex` to `false` on both Decode ranks and keep static kernels enabled.
 
-    Intentional PD role asymmetry (`MooncakeConnectorV2` supports Prefill-only prefix caching): Prefill sets `--enable-prefix-caching` to cache shared prefixes locally, while Decode deliberately sets `--no-enable-prefix-caching` because it receives KV blocks directly from Prefill over Mooncake without maintaining a local prefix-cache hash table. For uncached requests, replace `--enable-prefix-caching` with `--no-enable-prefix-caching` on both Prefill ranks.
+    Keep `--enable-prefix-caching` on all Prefill and Decode ranks. For a 16K benchmark without a shared prefix, use `--no-enable-prefix-caching` on all four ranks.
 
     First-time Decode startup with `enable_static_kernel=true` compiles static kernels and can take over two hours; keep `VLLM_ENGINE_READY_TIMEOUT_S=10800` and preserve `VLLM_CACHE_ROOT` to reuse cached kernels across restarts.
 
@@ -873,6 +885,8 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
 
     export VLLM_USE_MODELSCOPE=True
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8c8-mxfp \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_xml \
         --host 0.0.0.0 \
         --port "$((28088 + rank))" \
         --served-model-name qwen38-flash-next-a5 \
@@ -939,6 +953,8 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
 
     export VLLM_USE_MODELSCOPE=True
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8c8-mxfp \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_xml \
         --host 0.0.0.0 \
         --port "$((28092 + rank))" \
         --served-model-name qwen38-flash-next-a5 \
@@ -958,7 +974,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
         --max-num-seqs 128 \
         --max-num-batched-tokens 8192 \
         --gpu-memory-utilization 0.90 \
-        --no-enable-prefix-caching \
+        --enable-prefix-caching \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
         --async-scheduling \
         --enable-expert-parallel \
@@ -1053,6 +1069,8 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
     export VLLM_PP_LAYER_PARTITION=24,24
 
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8 \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_xml \
         --host 0.0.0.0 \
         --port 25568 \
         --served-model-name qwen38-flash-next-a2-pd \
@@ -1101,6 +1119,8 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
 
         ASCEND_RT_VISIBLE_DEVICES="${first_device},$((first_device + 1))" \
         vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8 \
+            --enable-auto-tool-choice \
+            --tool-call-parser qwen3_xml \
             --host 0.0.0.0 \
             --port "${api_port}" \
             --served-model-name qwen38-flash-next-a2-pd \
@@ -1130,7 +1150,7 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
 
     **Proxy:**
 
-    On the Prefill host, check that all five model endpoints respond, then start the proxy from the vLLM-Ascend repository root.
+    On the Prefill host, check that all five model endpoints respond, then start the proxy from the vLLM Ascend repository root.
 
     ```bash
     PREFILL_HOST="<PREFILL_LOCAL_IP>"
@@ -1205,6 +1225,8 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
     export VLLM_PP_LAYER_PARTITION=24,24
 
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8 \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_xml \
         --host 0.0.0.0 \
         --port 25568 \
         --served-model-name qwen38-flash-next-a3-pd \
@@ -1253,6 +1275,8 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
 
         ASCEND_RT_VISIBLE_DEVICES="${first_device},$((first_device + 1))" \
         vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8 \
+            --enable-auto-tool-choice \
+            --tool-call-parser qwen3_xml \
             --host 0.0.0.0 \
             --port "${api_port}" \
             --served-model-name qwen38-flash-next-a3-pd \
@@ -1282,7 +1306,7 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
 
     **Proxy:**
 
-    Check that all five model endpoints respond, then start the proxy from the vLLM-Ascend repository root.
+    Check that all five model endpoints respond, then start the proxy from the vLLM Ascend repository root.
 
     ```bash
     local_ip="<LOCAL_SERVICE_IP>"
@@ -1341,6 +1365,8 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
 
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_xml \
         --host 0.0.0.0 \
         --port 8247 \
         --served-model-name qwen38-megamoe-sp-pd \
@@ -1376,6 +1402,8 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
     export ASCEND_RT_VISIBLE_DEVICES=4,5,6,7
 
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_xml \
         --host 0.0.0.0 \
         --port 8248 \
         --served-model-name qwen38-megamoe-sp-pd \
@@ -1399,7 +1427,7 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
 
     **Proxy:**
 
-    After both model APIs are ready, run the proxy from the vLLM-Ascend repository root:
+    After both model APIs are ready, run the proxy from the vLLM Ascend repository root:
 
     ```bash
     unset ftp_proxy FTP_PROXY https_proxy HTTPS_PROXY http_proxy HTTP_PROXY
@@ -1452,7 +1480,7 @@ On 950DT products, stop the basic PD deployment before starting this case. Both 
 
     This example uses two eight-device A2 series hosts. Prefill uses TP2 × PP4 × DP1 (EP2) on `PREFILL_HOST`, and Decode uses TP2 × DP4 (EP8) on `DECODE_HOST`. Each host uses devices 0–7. Set the two service addresses and the local network interface in the commands.
 
-    Prepare the A2 containers as in [Section 5.2](#52-basic-pd-separation-deployment) and run each command on its designated host. Stop any deployment already using ports 25568, 25569, or 25570 on these hosts. After both model APIs are ready, run the proxy on the Prefill host from the vLLM-Ascend repository root.
+    Prepare the A2 containers as in [Section 5.2](#52-basic-pd-separation-deployment) and run each command on its designated host. Stop any deployment already using ports 25568, 25569, or 25570 on these hosts. After both model APIs are ready, run the proxy on the Prefill host from the vLLM Ascend repository root.
 
     **Prefill:**
 
@@ -1483,6 +1511,8 @@ On 950DT products, stop the basic PD deployment before starting this case. Both 
     export HCCL_BUFFSIZE=8192
 
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8 \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_xml \
         --host 0.0.0.0 \
         --port 25568 \
         --served-model-name qwen38-flash-next-a2-pd \
@@ -1537,6 +1567,8 @@ On 950DT products, stop the basic PD deployment before starting this case. Both 
     export HCCL_BUFFSIZE=512
 
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8 \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_xml \
         --host 0.0.0.0 \
         --port 25569 \
         --served-model-name qwen38-flash-next-a2-pd \
@@ -1602,7 +1634,7 @@ On 950DT products, stop the basic PD deployment before starting this case. Both 
 
     This example uses one 16-device A3 series host. Prefill uses TP2 × PP4 × DP1 (EP2) on devices 0–7. Decode uses TP2 × DP4 (EP8) on devices 8–15. Set `local_ip` and `nic_name` in the commands for the serving host.
 
-    Prepare the container as in [Section 5.2](#52-basic-pd-separation-deployment) and run Prefill and Decode in separate terminals. Stop any A3 deployment already using ports 25568, 25569, or 25570. After both model APIs are ready, run Proxy from the vLLM-Ascend repository root.
+    Prepare the container as in [Section 5.2](#52-basic-pd-separation-deployment) and run Prefill and Decode in separate terminals. Stop any A3 deployment already using ports 25568, 25569, or 25570. After both model APIs are ready, run Proxy from the vLLM Ascend repository root.
 
     **Prefill:**
 
@@ -1631,6 +1663,8 @@ On 950DT products, stop the basic PD deployment before starting this case. Both 
     export HCCL_BUFFSIZE=8192
 
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8 \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_xml \
         --host 0.0.0.0 \
         --port 25568 \
         --served-model-name qwen38-flash-next-a3-pd \
@@ -1683,6 +1717,8 @@ On 950DT products, stop the basic PD deployment before starting this case. Both 
     export HCCL_BUFFSIZE=512
 
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8 \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_xml \
         --host 0.0.0.0 \
         --port 25569 \
         --served-model-name qwen38-flash-next-a3-pd \
@@ -1787,6 +1823,8 @@ On 950DT products, stop the basic PD deployment before starting this case. Both 
     export LD_LIBRARY_PATH="$(python -c 'import mooncake; print(next(iter(mooncake.__path__)))'):${LD_LIBRARY_PATH:-}"
 
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_xml \
         --api-server-count 1 \
         --host 0.0.0.0 \
         --port 8088 \
@@ -1860,6 +1898,8 @@ On 950DT products, stop the basic PD deployment before starting this case. Both 
     export LD_LIBRARY_PATH="$(python -c 'import mooncake; print(next(iter(mooncake.__path__)))'):${LD_LIBRARY_PATH:-}"
 
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_xml \
         --api-server-count 1 \
         --host 0.0.0.0 \
         --port 8092 \
@@ -1935,7 +1975,7 @@ On 950DT products, stop the basic PD deployment before starting this case. Both 
 
 Prepare the container, SSD mapping, configuration directory, and A2 HDK requirement in [Section 4.3](#43-docker-for-three-tier-pd-pooling). Run the following inside the container. A3 HCCS also requires LingQu Computing Network 1.5 or later; see the [MemCache backend guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend) for runtime dependencies.
 
-Use the same vLLM-Ascend release and compatible MemCache and MemFabric package versions across the pool.
+Use the same vLLM Ascend release and compatible MemCache and MemFabric package versions across the pool.
 
 ```bash
 free -h
@@ -2116,6 +2156,8 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     export HCCL_INTRA_ROCE_ENABLE=1
 
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8 \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_xml \
         --host 0.0.0.0 \
         --port 25568 \
         --served-model-name qwen38-flash-next-a2-pd \
@@ -2177,6 +2219,8 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     export HCCL_INTRA_ROCE_ENABLE=1
 
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8 \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_xml \
         --host 0.0.0.0 \
         --port 25569 \
         --served-model-name qwen38-flash-next-a2-pd \
@@ -2310,6 +2354,8 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     export LD_LIBRARY_PATH="$(python -c 'import memcache_hybrid, memfabric_hybrid, mooncake, pathlib; print(":".join([str(pathlib.Path(next(iter(memcache_hybrid.__path__))) / "lib"), str(pathlib.Path(next(iter(memfabric_hybrid.__path__))) / "lib"), str(next(iter(mooncake.__path__)))]))'):${LD_LIBRARY_PATH:-}"
 
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8c8 \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_xml \
         --host 127.0.0.1 \
         --port 18347 \
         --served-model-name qwen38-pool-pd-slo \
@@ -2381,6 +2427,8 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     export LD_LIBRARY_PATH="$(python -c 'import memcache_hybrid, memfabric_hybrid, mooncake, pathlib; print(":".join([str(pathlib.Path(next(iter(memcache_hybrid.__path__))) / "lib"), str(pathlib.Path(next(iter(memfabric_hybrid.__path__))) / "lib"), str(next(iter(mooncake.__path__)))]))'):${LD_LIBRARY_PATH:-}"
 
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8c8 \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_xml \
         --host 127.0.0.1 \
         --port 18348 \
         --served-model-name qwen38-pool-pd-slo \
@@ -2509,7 +2557,7 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     export NO_PROXY="${no_proxy}"
     export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
-    export HCCL_EXEC_TIMEOUT=204
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=120
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export OMP_PROC_BIND=false
@@ -2525,6 +2573,8 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     export LD_LIBRARY_PATH="$(python -c 'import memcache_hybrid, memfabric_hybrid, mooncake, pathlib; print(":".join([str(pathlib.Path(next(iter(memcache_hybrid.__path__))) / "lib"), str(pathlib.Path(next(iter(memfabric_hybrid.__path__))) / "lib"), str(next(iter(mooncake.__path__)))]))'):${LD_LIBRARY_PATH:-}"
 
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8c8-mxfp \
+      --enable-auto-tool-choice \
+      --tool-call-parser qwen3_xml \
       --host 0.0.0.0 \
       --port 18347 \
       --served-model-name qwen38-a5-pipeline \
@@ -2588,7 +2638,7 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     export NO_PROXY="${no_proxy}"
     export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
-    export HCCL_EXEC_TIMEOUT=204
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=120
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export OMP_PROC_BIND=false
@@ -2604,6 +2654,8 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     export LD_LIBRARY_PATH="$(python -c 'import memcache_hybrid, memfabric_hybrid, mooncake, pathlib; print(":".join([str(pathlib.Path(next(iter(memcache_hybrid.__path__))) / "lib"), str(pathlib.Path(next(iter(memfabric_hybrid.__path__))) / "lib"), str(next(iter(mooncake.__path__)))]))'):${LD_LIBRARY_PATH:-}"
 
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8c8-mxfp \
+      --enable-auto-tool-choice \
+      --tool-call-parser qwen3_xml \
       --host 0.0.0.0 \
       --port 18348 \
       --served-model-name qwen38-a5-pipeline \
@@ -2671,9 +2723,9 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
 2. **Two-tier external DRAM reuse (`HBM + DRAM`):** Warm multiple distinct long prefixes so they are written to the pool. To isolate external pool hits from local HBM hits on a dedicated test service, either exceed local HBM retention or reset only local prefix cache after in-flight requests drain (for builds supporting `/reset_prefix_cache?reset_running_requests=false&reset_external=false`), then send requests that reuse those prefixes with new suffixes. Record Prefill-side Prometheus counter deltas (`Δvllm:external_prefix_cache_hits_total / Δvllm:prompt_tokens_total`, tracked separately from local `vllm:prefix_cache_hits_total`; sum across Prefill instances only and exclude Decode P-to-D transfer counters).
 3. **Three-tier SSD eviction and readback (`storage.enabled = true`):** Only applicable when third-tier UBS IO storage is enabled on a dedicated device with positive SSD capacity registered:
    - Write one distinct long prefix `P0` into the pool, then send enough other distinct long prefixes (`P1..Pk`) on an isolated host to push DRAM occupancy past `evict_threshold_high` so `P0` is evicted from both HBM and DRAM to SSD.
-   - Re-send `P0` with a new suffix while MetaService, provider (on A3), and P/D remain running, and verify **all three** signals in the same measurement window: Prefill external cache hit increment (`vllm:external_prefix_cache_hits_total`), Memcache SSD restore increments (`memcache_rewarm_bytes_total` with `memcache_rewarm_failed_total` monitored), and dedicated block/loop device read sector/byte increments, alongside valid completion output. Registered capacity, SSD flush/write bytes, or combined prefix hit rate alone cannot prove SSD readback.
+   - Re-send `P0` with a new suffix while MetaService, provider (on A3), and P/D remain running, and verify **all three** signals in the same measurement window: Prefill external cache hit increment (`vllm:external_prefix_cache_hits_total`), MemCache SSD restore increments (`memcache_rewarm_bytes_total` with `memcache_rewarm_failed_total` monitored), and dedicated block/loop device read sector/byte increments, alongside valid completion output. Registered capacity, SSD flush/write bytes, or combined prefix hit rate alone cannot prove SSD readback.
 
-Use the startup `CacheConfig` log and Memcache / MemFabric / UBS IO metrics (`metrics_url`) or logs to inspect resolved cache settings and tier counters; exact metric names vary by build.
+Use the startup `CacheConfig` log and MemCache / MemFabric / UBS IO metrics (`metrics_url`) or logs to inspect resolved cache settings and tier counters; exact metric names vary by build.
 
 **Key parameters:**
 
@@ -2759,13 +2811,13 @@ Expected result: the service returns HTTP 200 OK and describes the supplied imag
 
 ### 6.3 Function Calling
 
-To enable Function Calling, use the following options in the model commands for colocated deployment ([Section 5.1](#51-single-node-online-deployment)) or basic PD separation ([Section 5.2](#52-basic-pd-separation-deployment)). For PD separation, add them to both Prefill and Decode commands:
+The launch commands in this guide already enable Function Calling with the following options, including both the Prefill and Decode commands in PD deployments:
 
 ```text
 --enable-auto-tool-choice --tool-call-parser qwen3_xml
 ```
 
-The 950DT products pooling commands in [Section 5.5](#55-pd-separation-with-memcache-three-tier-kv-cache-pool) already enable Function Calling with `qwen3_coder`; retain that parser when verifying this deployment.
+If you adapt an older command or write your own launch command, add both options. `qwen3_coder` is an alias for the same parser and can be used instead of `qwen3_xml`.
 
 Send a request containing the available tools and set `tool_choice` to `auto`:
 
@@ -2937,7 +2989,7 @@ Use the configuration for your hardware and deployment mode. The table summarize
 | 950DT products | Prefill (W4A8C8-MXFP pooling) | 0–3 | 2 × 1 × 2 (EP4) | 141312 | 128 | 8192 |
 | 950DT products | Decode (W4A8C8-MXFP pooling) | 4–7 | 2 × 1 × 2 (EP4) | 141312 | 128 | 8192 |
 
-Pair the P/D rows for your hardware. A2 uses two eight-device hosts; A3 uses one 16-device host. On A2 and A3, Prefill uses `--enforce-eager` for basic PD, long context, and three-tier pooling. The 10k image-and-text Prefill example in Section 5.3 uses `cudagraph_mode=NONE` on all three platforms. All 950DT Prefill examples use `cudagraph_mode=NONE`. All PD Decode examples use `FULL_DECODE_ONLY`; static kernels are enabled on basic PD and A3 pooling Decode, and disabled by default (`enable_static_kernel: false`) on 950DT pooling Decode.
+Pair the P/D rows for your hardware. A2 uses two eight-device hosts; A3 uses one 16-device host. On A2 and A3, Prefill uses `--enforce-eager` for basic PD, long-context, and three-tier pooling. The 10k image-and-text Prefill example in Section 5.3 uses `cudagraph_mode=NONE` on all three platforms. All 950DT Prefill examples use `cudagraph_mode=NONE`. All PD Decode examples use `FULL_DECODE_ONLY`; static kernels are enabled on basic PD and A3 pooling Decode, and disabled by default (`enable_static_kernel: false`) on 950DT pooling Decode.
 
 For MemCache KV cache pooling, A2 uses the basic PD token budgets above. Use the dedicated pooling rows for A3 and 950DT products and the corresponding commands in [Section 5.5](#55-pd-separation-with-memcache-three-tier-kv-cache-pool). Both 950DT products pooling roles in Section 5.5 use `HCCL_BUFFSIZE=8192` (in Section 5.2 basic PD, 950DT W4A8C8 uses `1024`; Section 5.3 image-and-text 10k uses `512`; Section 5.4 long-context uses `8192`). Pool and UBS IO memory must be budgeted separately from Engram CPU offload.
 

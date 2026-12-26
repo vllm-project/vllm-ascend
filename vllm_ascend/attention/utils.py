@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from importlib import import_module
 from importlib.util import find_spec
+from inspect import Parameter, signature
 from math import prod
 from typing import TYPE_CHECKING, Any
 
@@ -11,6 +12,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 import torch_npu
+from torch._ops import OpOverload, OpOverloadPacket
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.speculative import SpeculativeConfig
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group, is_v1_kv_transfer_group
@@ -77,7 +79,7 @@ MLAPO_MAX_SUPPORTED_TOKENS = 1024
 # FlashMLA's A5 kernel accepts these per-rank query-head counts (N1). Other
 # MLA models keep the FIA-compatible component-major cache layout on A5.
 # N1 is the post-TP local head count, not the global model configuration.
-MLA_FLASH_SUPPORTED_Q_HEADS = frozenset((8, 12, 64, 96))
+MLA_FLASH_SUPPORTED_Q_HEADS = frozenset((8, 12, 16, 32, 64, 96))
 
 
 # Physical per-component shape in storage dtype elements (e.g. [B, N, H, D] or [B, H, N, D]).
@@ -126,11 +128,14 @@ def supports_strided_mla_cache(
     vllm_config: VllmConfig,
     attn_module: AttentionLayerBase | None,
     kv_cache_spec: KVCacheSpec,
+    *,
+    require_workspace: bool = True,
 ) -> bool:
     """Share the writer contract between post-load weights and cache allocation.
 
     Attention post-load hooks see upstream MLA specs before the runners add
     Ascend layout metadata, so inspect the geometry and layer markers directly.
+    LoRA admission checks omit DCP workspaces allocated after model loading.
     """
     if not isinstance(attn_module, MLAAttention) or not isinstance(
         kv_cache_spec, (MLAAttentionSpec, SlidingWindowMLASpec)
@@ -150,7 +155,7 @@ def supports_strided_mla_cache(
         return False
     if getattr(impl, "use_pcp", False) or getattr(impl, "is_pcp_decode_sharded", False):
         return False
-    if getattr(impl, "use_dcp", False):
+    if require_workspace and getattr(impl, "use_dcp", False):
         buffers_are_sufficient = getattr(impl, "_dcp_current_kv_buffers_are_sufficient", None)
         if buffers_are_sufficient is None or getattr(impl, "_dcp_current_kv_buffers", None) is None:
             return False
@@ -193,6 +198,32 @@ def get_flashmla_ops() -> tuple[Callable, Callable] | None:
     return None
 
 
+def flashmla_supports_band(ops: tuple[Callable, Callable]) -> bool:
+    """Check the window keyword contract of both FlashMLA APIs.
+
+    Pre-BAND wheels can export both APIs as well. The CANN PyTorch operator
+    packets have generic Python signatures, so use their registered schemas.
+    """
+    for op in ops:
+        if isinstance(op, OpOverloadPacket):
+            op = getattr(op, "default", op)
+        if isinstance(op, OpOverload):
+            keywords = {argument.name for argument in op._schema.arguments}
+        else:
+            try:
+                parameters = signature(op).parameters
+            except (TypeError, ValueError):
+                return False
+            keywords = {
+                name
+                for name, parameter in parameters.items()
+                if parameter.kind in (Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY)
+            }
+        if not {"win_left", "win_right"} <= keywords:
+            return False
+    return True
+
+
 def get_quant_flashmla_ops() -> tuple[Callable, Callable] | None:
     """Find the two full-quant FlashMLA APIs in ops-transformer.
 
@@ -221,6 +252,18 @@ def get_quant_flashmla_ops() -> tuple[Callable, Callable] | None:
 class PreprocessType(enum.Enum):
     NATIVE = "native"
     PROLOG_V3 = "prolog_v3"
+
+
+def mark_fused_preprocess_lora_unsupported(
+    impl: MLAAttentionImpl, path: str | None, *, indexer_wq_b: torch.nn.Module | None = None
+) -> None:
+    """Let LoRA dispatch reject selected projections whose base weights are read directly."""
+    for layer in (getattr(impl, "fused_qkv_a_proj", None), getattr(impl, "q_proj", None), indexer_wq_b):
+        if layer is not None:
+            if path is None:
+                layer.__dict__.pop("_fused_preprocess_lora_unsupported", None)
+            else:
+                layer._fused_preprocess_lora_unsupported = path
 
 
 def mark_fused_preprocess_weights(impl: MLAAttentionImpl) -> None:

@@ -6,21 +6,12 @@
 import pytest
 
 from tests.e2e.common.rlhf.weight_transfer.case import (
-    QWEN35_CASE,
     WeightUpdateModelCase,
-    pytest_model_cases,
+    pytest_qwen_reload_cases,
 )
-from tests.e2e.common.rlhf.weight_transfer.target import run_weight_transfer_transaction
+from tests.e2e.common.rlhf.weight_transfer.hccl import run_hccl_weight_transfer_transaction
 
 
-@pytest.mark.parametrize(
-    ("case", "backend", "packed", "reload_mode"),
-    [
-        *pytest_model_cases(QWEN35_CASE, backends=("hccl",), reload_modes=("layerwise", "direct")),
-        *pytest_model_cases(QWEN35_CASE, backends=("hccl",), packed_modes=(True,), reload_modes=("layerwise",)),
-    ],
-)
-def test_hccl_weight_transfer_transaction(
-    case: WeightUpdateModelCase, backend: str, packed: bool, reload_mode: str | None
-):
-    run_weight_transfer_transaction(case, backend, packed, reload_mode)
+@pytest.mark.parametrize(("case", "packed", "reload_mode"), pytest_qwen_reload_cases("hccl"))
+def test_hccl_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bool, reload_mode: str):
+    run_hccl_weight_transfer_transaction(case, packed, reload_mode=reload_mode)

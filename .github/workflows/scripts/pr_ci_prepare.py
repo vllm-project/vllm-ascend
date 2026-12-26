@@ -86,7 +86,6 @@ PATH_FILTERS: dict[str, tuple[str, ...]] = {
         "tools/**",
         "!tools/tests/**",
         "CMakeLists.txt",
-        ".github/workflows/scripts/test_selector.py",
         "!**/*.md",
         "!vllm_ascend/patch/__init__.py",
         "!tools/collect_contributors.py",
@@ -110,7 +109,6 @@ PATH_FILTERS: dict[str, tuple[str, ...]] = {
         "!**/*.md",
         "!vllm_ascend/patch/__init__.py",
         "!tools/collect_contributors.py",
-        ".github/workflows/scripts/test_selector.py",
     ),
     "ci_pipeline_logic": (
         ".github/workflows/pr_test.yaml",
@@ -276,8 +274,26 @@ def evaluate_path_filters(changed_files: list[str]) -> dict[str, bool]:
     return results
 
 
+def _is_ascii_digits(part: str) -> bool:
+    """Match [0-9]+ with ASCII digits only (str.isdigit accepts Unicode digits)."""
+    return bool(part) and all(c in "0123456789" for c in part)
+
+
+def _is_patch_with_optional_rc(part: str) -> bool:
+    """Match [0-9]+ optionally followed by a PEP 440 rcN pre-release (0, 0rc0)."""
+    if _is_ascii_digits(part):
+        return True
+    base, sep, rc = part.partition("rc")
+    return bool(sep) and _is_ascii_digits(base) and _is_ascii_digits(rc)
+
+
 def is_valid_release_tag(value: str) -> bool:
-    """Match ^v[0-9]+\\.[0-9]+\\.[0-9]+([.-].*)?$ without third-party regex."""
+    r"""Accept the same grammar as ``resolve_vllm_refs.TAG_PATTERN``, stdlib only.
+
+    Matches ^v[0-9]+\.[0-9]+\.[0-9]+(rc[0-9]+)?([.-].*)?$ without importing the
+    third-party ``regex`` module: prepare and the ci-gate evaluator run on a
+    bare runner that only guarantees the standard library.
+    """
     if not value.startswith("v"):
         return False
     rest = value[1:]
@@ -289,7 +305,7 @@ def is_valid_release_tag(value: str) -> bool:
     parts = rest[:sep_idx].split(".")
     if len(parts) < 3:
         return False
-    return all(part.isdigit() for part in parts[:3])
+    return _is_ascii_digits(parts[0]) and _is_ascii_digits(parts[1]) and _is_patch_with_optional_rc(parts[2])
 
 
 def is_valid_commit_sha(value: str) -> bool:
@@ -297,7 +313,8 @@ def is_valid_commit_sha(value: str) -> bool:
     return 7 <= len(value) <= 40 and all(c in "0123456789abcdef" for c in value)
 
 
-LINT_IMAGE_REPO = "swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci"
+LINT_IMAGE_REGISTRY = os.environ.get("CI_IMAGE_REGISTRY", "swr.ap-southeast-1.myhuaweicloud.com")
+LINT_IMAGE_REPO = f"{LINT_IMAGE_REGISTRY}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci"
 
 
 def resolve_lint_image(base_ref: str) -> str:
@@ -306,6 +323,14 @@ def resolve_lint_image(base_ref: str) -> str:
         tag = f"lint-{base_ref.replace('/', '-')}"
         return f"{LINT_IMAGE_REPO}:{tag}"
     return f"{LINT_IMAGE_REPO}:lint-main"
+
+
+def resolve_codeql_image(base_ref: str) -> str:
+    """Resolve the prebuilt CodeQL container image tag from the PR's base_ref."""
+    if base_ref.startswith("releases/"):
+        tag = f"codeql-{base_ref.replace('/', '-')}"
+        return f"{LINT_IMAGE_REPO}:{tag}"
+    return f"{LINT_IMAGE_REPO}:codeql-main"
 
 
 def resolve_vllm_refs(base_ref: str, has_main2main: bool, release_tag: str, main_commit: str) -> dict[str, str]:
@@ -411,7 +436,7 @@ GATE_CHECK_EXTERNAL_ID = "vllm-ascend-ci-gate"
 
 
 def write_gate_pending(repo: str, sha: str, target_url: str, token: str) -> None:
-    """Reset the required ci-gate Check Run to in_progress before new suites run."""
+    """Reset the required ci-gate Check Run to queued before new suites run."""
     output = {
         "title": "Waiting for the required CI suites to finish",
         "summary": "Newly triggered PR CI suite(s) are running; `ci-gate` will re-evaluate when they finish.",
@@ -420,7 +445,7 @@ def write_gate_pending(repo: str, sha: str, target_url: str, token: str) -> None
         f"{API_ROOT}/repos/{repo}/commits/{sha}/check-runs?check_name=ci-gate&per_page=100",
         token,
     )
-    existing_in_progress = None
+    existing_active = None
     if lcode == 200 and isinstance(ldata, dict):
         for cr in sorted(ldata.get("check_runs") or [], key=lambda c: int(c.get("id") or 0), reverse=True):
             if (
@@ -429,23 +454,26 @@ def write_gate_pending(repo: str, sha: str, target_url: str, token: str) -> None
                 and cr.get("external_id") == GATE_CHECK_EXTERNAL_ID
                 and cr.get("status") in ("queued", "in_progress")
             ):
-                existing_in_progress = cr
+                existing_active = cr
                 break
 
+    # "queued" reads as a static "Queued" badge: nothing of this gate is
+    # executing while the suites run, and it is non-terminal for branch
+    # protection exactly like "in_progress".
     payload = {
-        "status": "in_progress",
+        "status": "queued",
         "details_url": target_url,
         "external_id": GATE_CHECK_EXTERNAL_ID,
         "output": output,
     }
-    if existing_in_progress is not None:
+    if existing_active is not None:
         code, _ = gh_request(
-            f"{API_ROOT}/repos/{repo}/check-runs/{existing_in_progress['id']}",
+            f"{API_ROOT}/repos/{repo}/check-runs/{existing_active['id']}",
             token,
             payload,
             method="PATCH",
         )
-        print(f"ci-gate -> in_progress (PATCH HTTP {code})")
+        print(f"ci-gate -> queued (PATCH HTTP {code})")
         if code == 200:
             return
         if code not in (403, 404, 422):
@@ -457,19 +485,22 @@ def write_gate_pending(repo: str, sha: str, target_url: str, token: str) -> None
         {"name": "ci-gate", "head_sha": sha, **payload},
         method="POST",
     )
-    print(f"ci-gate -> in_progress (POST HTTP {code})")
+    print(f"ci-gate -> queued (POST HTTP {code})")
     if code != 201:
         raise RuntimeError(f"Failed to create pending check run for ci-gate (HTTP {code})")
 
 
 def write_pending_status(repo: str, sha: str, context: str, target_url: str, token: str) -> None:
+    # Written by the prepare job of the run that is about to execute the
+    # suite, so "running" (not "queued") is the honest display for the whole
+    # window until publish-suite-status posts the final state.
     code, _ = gh_request(
         f"{API_ROOT}/repos/{repo}/statuses/{sha}",
         token,
         {
             "state": "pending",
             "context": context,
-            "description": "suite queued",
+            "description": "suite running",
             "target_url": target_url,
         },
         method="POST",
@@ -718,7 +749,7 @@ def cmd_resolve(output_path: str) -> int:
     if has_rp and not has_mm and not precise_skip:
         write_pending_status(repo, head_sha, "ci-e2e", target_url, gh_app_token)
 
-    # Reset ci-gate to in_progress immediately before dispatching/running new suites
+    # Reset ci-gate to queued immediately before dispatching/running new suites
     # (e.g. adding main2main after ci-e2e already passed) so the PR
     # cannot be merged while the newly requested suite is in flight.
     write_gate_pending(repo, head_sha, target_url, gh_app_token)
@@ -833,6 +864,7 @@ def cmd_context(output_path: str) -> int:
     outputs["has_codeql"] = str(bool(codeql_entries)).lower()
     outputs["codeql_matrix"] = json.dumps(codeql_entries, separators=(",", ":"))
     outputs["lint_image"] = resolve_lint_image(base_ref)
+    outputs["codeql_image"] = resolve_codeql_image(base_ref)
     outputs.update(refs)
     emit_outputs(outputs, output_path)
     return 0

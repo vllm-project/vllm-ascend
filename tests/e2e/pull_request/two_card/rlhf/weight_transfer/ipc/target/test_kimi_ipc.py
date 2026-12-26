@@ -1,16 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Kimi-K3 TP2 unpacked IPC: startup loading versus two live weight updates."""
+"""Kimi K3 and K3.1 TP2 unpacked IPC: startup loading versus two live weight updates."""
 
 import pytest
 
-from tests.e2e.common.rlhf.weight_transfer.case import KIMI_K3_CASE, WeightUpdateModelCase, pytest_model_cases
-from tests.e2e.common.rlhf.weight_transfer.target import run_weight_transfer_transaction
+from tests.e2e.common.rlhf.weight_transfer.case import (
+    KIMI_K3_CASE,
+    KIMI_K31_CASE,
+    WeightUpdateModelCase,
+    pytest_model_cases,
+)
+from tests.e2e.common.rlhf.weight_transfer.npu_ipc import run_npu_ipc_weight_transfer_transaction
 
 
 @pytest.mark.parametrize(
-    ("case", "backend", "packed", "reload_mode"),
-    pytest_model_cases(KIMI_K3_CASE, reload_modes=("layerwise",)),
+    ("case", "packed"),
+    pytest_model_cases("npu_ipc", model_cases=(KIMI_K3_CASE, KIMI_K31_CASE)),
 )
-def test_npu_ipc_weight_transfer_transaction(case: WeightUpdateModelCase, backend: str, packed: bool, reload_mode: str):
-    run_weight_transfer_transaction(case, backend, packed, reload_mode, distinct_updates=True)
+def test_npu_ipc_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bool):
+    run_npu_ipc_weight_transfer_transaction(case, packed, reload_mode="layerwise", distinct_updates=True)

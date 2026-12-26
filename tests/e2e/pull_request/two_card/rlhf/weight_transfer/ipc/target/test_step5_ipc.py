@@ -5,11 +5,9 @@
 import pytest
 
 from tests.e2e.common.rlhf.weight_transfer.case import STEP5_CASE, WeightUpdateModelCase, pytest_model_cases
-from tests.e2e.common.rlhf.weight_transfer.target import run_weight_transfer_transaction
+from tests.e2e.common.rlhf.weight_transfer.npu_ipc import run_npu_ipc_weight_transfer_transaction
 
 
-@pytest.mark.parametrize(
-    ("case", "backend", "packed", "reload_mode"), pytest_model_cases(STEP5_CASE, reload_modes=("layerwise",))
-)
-def test_step5_vl_ipc_unpacked(case: WeightUpdateModelCase, backend: str, packed: bool, reload_mode: str | None):
-    run_weight_transfer_transaction(case, backend, packed, reload_mode)
+@pytest.mark.parametrize(("case", "packed"), pytest_model_cases("npu_ipc", model_cases=(STEP5_CASE,)))
+def test_step5_vl_ipc_unpacked(case: WeightUpdateModelCase, packed: bool):
+    run_npu_ipc_weight_transfer_transaction(case, packed, reload_mode="layerwise")

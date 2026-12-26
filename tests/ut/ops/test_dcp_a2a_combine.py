@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
-from unittest.mock import Mock
+from contextlib import ExitStack
+from itertools import product
+from types import SimpleNamespace
+from typing import Any
+from unittest import TestCase
+from unittest.mock import patch
 
-import pytest
 import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 
@@ -10,279 +14,317 @@ from vllm_ascend.device.device_config import AscendDeviceType
 from vllm_ascend.ops.triton.dcp import dcp_a2a
 
 
-@pytest.mark.parametrize("scatter_dim", [0, 1])
-@pytest.mark.parametrize("dtype,packed_extra", [(torch.float32, 1), (torch.bfloat16, 4)])
-def test_deferred_fake_layout(scatter_dim, dtype, packed_extra):
-    output = torch.empty(8, 12, 96, dtype=dtype, device="meta")
-    lse = torch.empty(8, 12, 1, device="meta")
-    actual = dcp_a2a.dcp_a2a_fused_fake(output, lse, 2, scatter_dim, "dcp", defer_combine=True)
-    assert actual.shape == (2, output.shape[scatter_dim] // 2, output.shape[1 - scatter_dim], 96 + packed_extra)
-    assert actual.dtype == dtype
+class TestDCPExchange(TestCase):
+    def test_deferred_exchange_keeps_all_packed_sources(self):
+        # Each source has a distinct payload, including its packed LSE lane.
+        for tp, pcp in ((1, 1), (2, 1), (1, 2), (2, 2)):
+            with self.subTest(tp=tp, pcp=pcp):
+                send = torch.arange(tp * 30).view(tp, 2, 3, 5).float()
+                scatter_group = object()
+
+                def scatter(dst, src, *, group, expected=scatter_group):
+                    self.assertIs(group, expected)
+                    self.assertGreater(src.shape[0], 1)
+                    dst.copy_(src.flip(0))
+
+                def gather(value, dim):
+                    return torch.cat((value, value + 100), dim=dim)
+
+                with (
+                    patch.object(dcp_a2a, "pack_dcp_output_lse", return_value=send),
+                    patch.object(dcp_a2a.dist, "all_to_all_single", scatter),
+                ):
+                    result = dcp_a2a.dcp_a2a_fused_combine(
+                        torch.empty(3, 2 * tp, 4),
+                        torch.empty(3, 2 * tp, 1),
+                        tp,
+                        1,
+                        scatter_group,
+                        SimpleNamespace(all_gather=gather) if pcp > 1 else None,
+                        defer_combine=True,
+                    )
+                expected = send.flip(0)
+                if pcp > 1:
+                    expected = torch.cat((expected, expected + 100))
+                torch.testing.assert_close(result, expected)
+                if tp == pcp == 1:
+                    self.assertIs(result, send)
+
+    def test_invalid_exchange_modes_and_groups_fail_before_communication(self):
+        out = torch.empty(2, 4, 8, dtype=torch.bfloat16)
+        lse = torch.empty(2, 4, 1)
+        groups = {"tp": lambda: SimpleNamespace(world_size=2, device_group=object()), "stale": lambda: None}
+        with patch.object(dcp_a2a, "_groups", groups):
+            for size, group, extra, error, reason in (
+                (2, "tp", {"return_lse": True, "defer_combine": True}, ValueError, "mutually exclusive"),
+                (2, "tp", {"return_lse": True}, TypeError, "FP32"),
+                (2, "missing", {}, RuntimeError, "not registered"),
+                (2, "stale", {}, RuntimeError, "unavailable"),
+                (4, "tp", {}, RuntimeError, "group size"),
+                (2, "tp", {"pcp_group_name": "stale"}, RuntimeError, "unavailable"),
+            ):
+                with self.subTest(size=size, group=group, extra=extra), self.assertRaisesRegex(error, reason):
+                    dcp_a2a.dcp_a2a_fused(out, lse, size, 1, group, **extra)
+
+    def test_invalid_pack_inputs_fail_before_launch(self):
+        with FakeTensorMode():
+            out = torch.empty(3, 4, 8, dtype=torch.bfloat16, device="npu:0")
+            lse = torch.empty(3, 4, 1, device="npu:0")
+            for size, dim, stats, extra, error, reason in (
+                (0, 1, lse, {}, ValueError, "positive integer"),
+                (True, 1, lse, {}, ValueError, "positive integer"),
+                (2, 2, lse, {}, ValueError, "scatter_dim"),
+                (2, 0, lse, {}, RuntimeError, "divisible"),
+                (3, 1, lse, {}, RuntimeError, "divisible"),
+                (2, 1, out, {}, RuntimeError, "matching output"),
+                (2, 1, torch.empty_like(lse, dtype=torch.float16), {}, TypeError, "float32 LSE"),
+                (2, 1, lse, {"softmax_sum": out}, ValueError, "softmax_sum"),
+                (2, 1, lse, {"output_mask": lse}, ValueError, "output mask"),
+            ):
+                with self.subTest(size=size, dim=dim, reason=reason), self.assertRaisesRegex(error, reason):
+                    dcp_a2a.pack_dcp_output_lse(out, stats, size, dim, **extra)
+
+    def test_receive_layout_and_local_pair_must_agree(self):
+        with FakeTensorMode():
+            recv = torch.empty(2, 2, 3, 12, dtype=torch.bfloat16, device="npu:0")
+            out = torch.empty(3, 2, 8, dtype=torch.bfloat16, device="npu:0")
+            lse = torch.empty(3, 2, 1, device="npu:0")
+            mask = torch.empty(3, dtype=torch.bool, device="npu:0")
+            for width, dim, extra, error, reason in (
+                (8, 1, {"return_lse": True}, TypeError, "FP32"),
+                (7, 1, {}, RuntimeError, "packed dimension"),
+                (8, 1, {"local_output": out}, ValueError, "together"),
+                (8, 1, {"local_lse": lse}, ValueError, "together"),
+                (8, 1, {"local_output_mask": mask}, ValueError, "requires local"),
+                (8, 0, {"local_output": out, "local_lse": lse}, RuntimeError, "post-scatter"),
+            ):
+                with self.subTest(reason=reason, args=list(extra)), self.assertRaisesRegex(error, reason):
+                    dcp_a2a.fused_dcp_lse_combine(recv, width, dim, **extra)
 
 
-@pytest.mark.parametrize("scatter_size", [1, 2])
-def test_deferred_exchange_skips_combine(monkeypatch, scatter_size):
-    send = torch.empty(scatter_size, 2, 3, 5)
-    monkeypatch.setattr(dcp_a2a, "pack_dcp_output_lse", Mock(return_value=send))
-    collective = Mock()
-    monkeypatch.setattr(dcp_a2a.dist, "all_to_all_single", collective)
-    combine = Mock(side_effect=AssertionError("deferred exchange must not combine"))
-    monkeypatch.setattr(dcp_a2a, "fused_dcp_lse_combine", combine)
-    result = dcp_a2a.dcp_a2a_fused_combine(
-        torch.empty(2, 3, 4), torch.empty(2, 3, 1), scatter_size, 1, object(), defer_combine=True
-    )
-    assert result.shape == send.shape
-    assert collective.call_count == int(scatter_size > 1)
-    combine.assert_not_called()
-    if scatter_size == 1:
-        assert result is send
+class TestDCPDispatch(TestCase):
+    def setUp(self):
+        # Only intercept hardware discovery and the final Triton launch.
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.device = AscendDeviceType.A3
+        self.launches: list[tuple[object, tuple[int, ...], dict[str, Any]]] = []
 
+        def launch(kernel, grid, *args, **kwargs):
+            self.launches.append((kernel, grid, kwargs))
+            self.launch_args = args
 
-@pytest.mark.parametrize("device_type", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
-@pytest.mark.parametrize(
-    "ranks,dim,tokens,heads,stride,eligible",
-    [
-        (2, 512, 16, 4, 1, False),
-        (4, 96, 1, 4, 1, False),
-        (4, 96, 16, 4, 1, False),
-        (8, 256, 4, 4, 1, False),
-        (8, 256, 16, 4, 1, False),
-        (8, 256, 256, 4, 1, False),
-        (12, 160, 16, 4, 1, False),
-        (16, 512, 1, 4, 1, False),
-        (16, 512, 4, 4, 1, True),
-        (16, 512, 16, 1, 1, True),
-        (16, 512, 256, 4, 1, True),
-        (16, 1024, 4, 4, 1, True),
-        (32, 512, 4, 4, 1, False),
-        (33, 512, 16, 4, 1, False),
-        (16, 512, 16, 4, 2, False),
-        (16, 64, 4, 4, 1, False),
-        (32, 2048, 16, 4, 1, False),
-    ],
-)
-def test_rank_tiled_bounded_work_dispatch(monkeypatch, device_type, ranks, dim, tokens, heads, stride, eligible):
-    # CPU CI uses a Triton stub without its launch-size helpers.
-    power_of_two = lambda n: 1 << (n - 1).bit_length()
-    monkeypatch.setattr(dcp_a2a.triton, "next_power_of_2", power_of_two, raising=False)
-    monkeypatch.setattr(dcp_a2a.triton, "cdiv", lambda a, b: (a + b - 1) // b, raising=False)
-    monkeypatch.setattr(dcp_a2a, "is_950", lambda: device_type == AscendDeviceType.A5)
-    monkeypatch.setattr(dcp_a2a, "get_ascend_device_type", lambda: device_type)
-    monkeypatch.setattr(dcp_a2a, "_A3_STATIC_SIGNATURES", frozenset())
-    monkeypatch.setattr(dcp_a2a, "init_device_properties_triton", lambda: None)
-    monkeypatch.setattr(dcp_a2a, "get_vectorcore_num", lambda: 48)
-    tiled, static, scalar, head_scatter = Mock(), Mock(), Mock(), Mock()
-    for name, launch in [
-        ("rank_tiled", tiled),
-        ("rank_tiled_static", static),
-        ("", scalar),
-        ("head_scatter", head_scatter),
-    ]:
-        suffix = "_" + name if name else ""
-        kernel = Mock()
-        kernel.__getitem__ = Mock(return_value=launch)
-        monkeypatch.setattr(dcp_a2a, f"_fused_dcp_lse_combine{suffix}_kernel", kernel)
-    with FakeTensorMode():
-        recv = torch.empty(ranks, heads, tokens, dim + 4, dtype=torch.bfloat16, device="npu:0")
-        # A view operation on a fake NPU tensor still enters the device guard
-        # in CPU-only PyTorch; construct the same layout without slicing.
+        stack.enter_context(
+            patch.multiple(
+                dcp_a2a.triton,
+                create=True,
+                next_power_of_2=lambda n: 1 << (n - 1).bit_length(),
+                cdiv=lambda n, d: (n + d - 1) // d,
+            )
+        )
+        stack.enter_context(
+            patch.multiple(
+                dcp_a2a,
+                is_950=lambda: self.device == AscendDeviceType.A5,
+                get_ascend_device_type=lambda: self.device,
+                init_device_properties_triton=lambda: None,
+                get_vectorcore_num=lambda: 48,
+                _launch_kernel=launch,
+                _A3_STATIC_SIGNATURES=frozenset(),
+                _A3_RECORDED=set(),
+                _A3_WARMING=False,
+                _A3_WARMING_SHAPES=frozenset(),
+                _UNWARMED_LOGGED=set(),
+            )
+        )
+        stack.enter_context(FakeTensorMode())
+
+    def test_deferred_layout_matches_execution_for_both_scatter_axes(self):
+        # The compiled shape must match the real pack and exchange, including
+        # the extra PCP sources and the dtype-specific LSE lanes.
+        scatter = SimpleNamespace(world_size=2, device_group=object())
+        pcp = SimpleNamespace(world_size=2, device_group=object(), all_gather=lambda x, dim: torch.cat([x, x], dim=dim))
+        groups = {"dcp": lambda: scatter, "tp": lambda: scatter, "pcp": lambda: pcp}
+        topologies = (("dcp", None, 2), ("tp", "pcp", 4))
+        layouts = (
+            (8, 0, torch.float32, 1, None),
+            (8, 1, torch.float32, 1, None),
+            (8, 0, torch.bfloat16, 4, None),
+            (8, 1, torch.bfloat16, 4, None),
+            (32, 1, torch.bfloat16, 4, 8),
+            (128, 1, torch.bfloat16, 4, 32),
+        )
+        for (group, pcp_group, sources), (tokens, axis, dtype, extra, rows) in product(topologies, layouts):
+            with (
+                self.subTest(group=group, tokens=tokens, axis=axis, dtype=dtype),
+                patch.object(dcp_a2a, "_groups", groups),
+                patch.object(dcp_a2a.dist, "all_to_all_single", lambda dst, src, group: None),
+            ):
+                output = torch.empty(tokens, 12, 512, dtype=dtype, device="npu:0")
+                lse = torch.empty(tokens, 12, 1, device="npu:0")
+                mask = torch.empty(tokens, dtype=torch.bool, device="npu:0")
+                args = (output, lse, 2, axis, group, pcp_group)
+                self.launches.clear()
+                actual = dcp_a2a.dcp_a2a_fused(*args, defer_combine=True, softmax_sum=lse, output_mask=mask)
+                traced = dcp_a2a.dcp_a2a_fused_fake(*args, defer_combine=True)
+                expected = (sources, output.shape[axis] // 2, output.shape[1 - axis], 512 + extra)
+                for result in (actual, traced):
+                    self.assertEqual((result.shape, result.dtype), (expected, dtype))
+                ((_, _, options),) = self.launches
+                self.assertIs(options["output_mask_ptr"], mask)
+                self.assertTrue(options["FROM_STATS"])
+                self.assertEqual(options.get("BLOCK_ROWS"), rows)
+
+    def combine(self, ranks, tokens, expected, *, heads=4, width=512, stride=1, masked=False):
+        recv = torch.empty(ranks, heads, tokens, width + 4, dtype=torch.bfloat16, device="npu:0")
         local = torch.empty_strided(
-            (tokens, heads, dim),
-            (heads * dim * stride, dim * stride, stride),
+            (tokens, heads, width),
+            (heads * width * stride, width * stride, stride),
             dtype=torch.bfloat16,
             device="npu:0",
         )
-        lse = torch.empty(tokens, heads, 1, dtype=torch.float32, device="npu:0")
-        output = dcp_a2a.fused_dcp_lse_combine(recv, dim, 1, local_output=local, local_lse=lse)
-    assert output.shape == local.shape
-    # The parallel rank tile is A5-only (A3 lowers a runtime rank-row stride to
-    # scalar-rate transfers) and runs before the row-weighted path.
-    expected_tiled = eligible and device_type == AscendDeviceType.A5
-    expected_head_scatter = not expected_tiled and dim <= 512 and stride == 1
-    assert tiled.call_count == int(expected_tiled)
-    assert static.call_count == 0
-    assert head_scatter.call_count == int(expected_head_scatter)
-    assert tiled.call_count + static.call_count + scalar.call_count + head_scatter.call_count == 1
-    if expected_tiled:
-        assert tiled.call_args.kwargs["BLOCK_R"] * tiled.call_args.kwargs["BLOCK_D"] <= 8192
-        assert tiled.call_args.kwargs["BLOCK_D"] <= 512
+        lse = torch.empty(tokens, heads, 1, device="npu:0")
+        mask = torch.empty(tokens, dtype=torch.bool, device="npu:0") if masked else None
+        self.launches.clear()
+        result = dcp_a2a.fused_dcp_lse_combine(
+            recv, width, 1, local_output=local, local_lse=lse, local_output_mask=mask
+        )
+        self.assertEqual((result.shape, result.dtype), (local.shape, local.dtype))
+        ((kernel, grid, options),) = self.launches
+        self.assertIs(kernel, expected)
+        self.assertLessEqual(grid[0], 48)
+        if expected is dcp_a2a._fused_dcp_lse_combine_rank_tiled_static_kernel:
+            self.assertEqual((options["NUM_TOKENS"], options["NUM_HEADS"], options["BLOCK_D"]), (tokens, heads, 512))
+        if expected is dcp_a2a._fused_dcp_lse_combine_rank_tiled_kernel:
+            self.assertLessEqual(options["BLOCK_R"] * options["BLOCK_D"], 8192)
+            self.assertLessEqual(options["BLOCK_D"], 512)
+        if masked:
+            self.assertTrue(options["HAS_LOCAL_OUTPUT_MASK"])
+            self.assertIs(options["local_output_mask_ptr"], mask)
 
+    def test_rank_tile_and_fallbacks(self):
+        for self.device in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5):
+            for ranks, width, tokens, heads, stride, eligible in (
+                (2, 512, 16, 4, 1, False),
+                (4, 96, 1, 4, 1, False),
+                (4, 96, 16, 4, 1, False),
+                (8, 256, 4, 4, 1, False),
+                (8, 256, 16, 4, 1, False),
+                (8, 256, 256, 4, 1, False),
+                (12, 160, 16, 4, 1, False),
+                (16, 512, 1, 4, 1, False),
+                (16, 512, 4, 4, 1, True),
+                (16, 512, 16, 1, 1, True),
+                (16, 512, 256, 4, 1, True),
+                (16, 1024, 4, 4, 1, True),
+                (32, 512, 4, 4, 1, False),
+                (33, 512, 16, 4, 1, False),
+                (16, 512, 16, 4, 2, False),
+                (16, 64, 4, 4, 1, False),
+                (32, 2048, 16, 4, 1, False),
+                (8, 512, 2, 4, 1, False),
+                (8, 512, 3, 4, 1, True),
+                (8, 512, 4, 4, 1, True),
+                (8, 512, 16, 4, 1, True),
+                (8, 512, 41, 12, 1, True),
+                (16, 512, 16, 4, 1, True),
+                (16, 512, 2, 4, 1, False),
+                (16, 512, 13, 4, 1, True),
+                (16, 512, 191, 4, 1, True),
+            ):
+                with self.subTest(
+                    device=self.device, ranks=ranks, width=width, tokens=tokens, heads=heads, stride=stride
+                ):
+                    if eligible and self.device == AscendDeviceType.A5:
+                        kernel = dcp_a2a._fused_dcp_lse_combine_rank_tiled_kernel
+                    elif width <= 512 and stride == 1:
+                        kernel = dcp_a2a._fused_dcp_lse_combine_head_scatter_kernel
+                    else:
+                        kernel = dcp_a2a._fused_dcp_lse_combine_kernel
+                    self.combine(ranks, tokens, kernel, heads=heads, width=width, stride=stride)
 
-@pytest.mark.parametrize("device_type", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
-@pytest.mark.parametrize(
-    "warmed,ranks,tokens",
-    [
-        (False, 16, 16),
-        (True, 16, 16),
-        (True, 8, 16),
-        (True, 8, 4),
-        (True, 16, 4),
-        (True, 16, 13),
-        (True, 16, 191),
-        (True, 16, 2),
-    ],
-)
-def test_a3_static_bucket_dispatch(monkeypatch, device_type, warmed, ranks, tokens):
-    power_of_two = lambda n: 1 << (n - 1).bit_length()
-    monkeypatch.setattr(dcp_a2a.triton, "next_power_of_2", power_of_two, raising=False)
-    monkeypatch.setattr(dcp_a2a.triton, "cdiv", lambda a, b: (a + b - 1) // b, raising=False)
-    monkeypatch.setattr(dcp_a2a, "is_950", lambda: device_type == AscendDeviceType.A5)
-    monkeypatch.setattr(dcp_a2a, "get_ascend_device_type", lambda: device_type)
-    monkeypatch.setattr(dcp_a2a, "init_device_properties_triton", lambda: None)
-    monkeypatch.setattr(dcp_a2a, "get_vectorcore_num", lambda: 48)
-    monkeypatch.setattr(dcp_a2a, "_A3_WARMING", False)
-    monkeypatch.setattr(dcp_a2a, "_UNWARMED_LOGGED", set())
-    # The warmed key includes the local strides, which participate in the
-    # Triton cache key.
-    full_key = (4, tokens, 512, ranks, 4 * 512, 512, 1, 4, 1, False)
-    monkeypatch.setattr(dcp_a2a, "_A3_STATIC_SIGNATURES", frozenset({full_key}) if warmed else frozenset())
-    tiled, static, scalar, head_scatter = Mock(), Mock(), Mock(), Mock()
-    for name, launch in [
-        ("rank_tiled", tiled),
-        ("rank_tiled_static", static),
-        ("", scalar),
-        ("head_scatter", head_scatter),
-    ]:
-        suffix = "_" + name if name else ""
-        kernel = Mock()
-        kernel.__getitem__ = Mock(return_value=launch)
-        monkeypatch.setattr(dcp_a2a, f"_fused_dcp_lse_combine{suffix}_kernel", kernel)
-    with FakeTensorMode() as fake_mode:
-        recv = torch.empty(ranks, 4, tokens, 516, dtype=torch.bfloat16, device="npu:0")
-        local = torch.empty_strided((tokens, 4, 512), (4 * 512, 512, 1), dtype=torch.bfloat16, device="npu:0")
-        lse = torch.empty(tokens, 4, 1, dtype=torch.float32, device="npu:0")
-        dcp_a2a.fused_dcp_lse_combine(recv, 512, 1, local_output=local, local_lse=lse)
-    # A3 uses the static twin only for a warmed signature; A5 keeps the
-    # dynamic kernel; A2 uses the row-weighted path.
-    min_rows = max((2 * 48 + ranks - 1) // ranks, ranks)
-    expected_static = warmed and device_type == AscendDeviceType.A3 and tokens * 4 >= min_rows
-    expected_dynamic = device_type == AscendDeviceType.A5 and tokens * 4 >= min_rows and 8 <= ranks <= 16
-    assert static.call_count == int(expected_static)
-    assert tiled.call_count == int(expected_dynamic)
-    assert head_scatter.call_count == int(not expected_static and not expected_dynamic)
-    assert tiled.call_count + static.call_count + scalar.call_count + head_scatter.call_count == 1
-    if expected_static:
-        assert static.call_args.kwargs["NUM_TOKENS"] == tokens
-        assert static.call_args.kwargs["NUM_HEADS"] == 4
-        assert static.call_args.kwargs["BLOCK_D"] == 512
+    def test_return_lse_keeps_scalar_path_even_for_warm_shapes(self):
+        # The public API rejects BF16 with return_lse. Exercise this launch guard directly.
+        recv = torch.empty(16, 4, 16, 516, dtype=torch.bfloat16, device="meta")
+        local = torch.empty(16, 4, 512, dtype=torch.bfloat16, device="meta")
+        lse = torch.empty(16, 4, 1, device="meta")
+        output = torch.empty(16, 4, 513, dtype=torch.bfloat16, device="meta")
+        for self.device in (AscendDeviceType.A3, AscendDeviceType.A5):
+            with self.subTest(device=self.device):
+                self.launches.clear()
+                dcp_a2a.begin_a3_static_warmup({(4, 16, 512, 16)})
+                try:
+                    dcp_a2a._launch_fused_dcp_lse_combine(
+                        recv, output, 512, 1, True, local, lse, 48, dcp_a2a._launch_kernel
+                    )
+                finally:
+                    dcp_a2a.end_a3_static_warmup()
+                self.assertEqual([item[0] for item in self.launches], [dcp_a2a._fused_dcp_lse_combine_kernel])
 
-        # Warming the unmasked launch alone must not enable a masked specialization.
-        with fake_mode:
-            mask = torch.empty(tokens, dtype=torch.bool, device="npu:0")
-            dcp_a2a.fused_dcp_lse_combine(recv, 512, 1, local_output=local, local_lse=lse, local_output_mask=mask)
-        assert static.call_count == 1
-        assert head_scatter.call_count == 1
-        assert head_scatter.call_args.kwargs["HAS_LOCAL_OUTPUT_MASK"] is True
-        masked_key = (*full_key[:-1], True)
-        monkeypatch.setattr(dcp_a2a, "_A3_STATIC_SIGNATURES", frozenset({full_key, masked_key}))
-        with fake_mode:
-            dcp_a2a.fused_dcp_lse_combine(recv, 512, 1, local_output=local, local_lse=lse, local_output_mask=mask)
-        assert static.call_count == 2
-        assert static.call_args.kwargs["local_output_mask_ptr"] is mask
+    def test_a3_warmup_accumulates_only_launched_signatures(self):
+        static = dcp_a2a._fused_dcp_lse_combine_rank_tiled_static_kernel
+        fallback = dcp_a2a._fused_dcp_lse_combine_head_scatter_kernel
+        self.combine(16, 16, fallback)
+        for ranks, tokens in ((16, 16), (16, 32), (8, 16), (8, 4), (16, 4), (16, 13), (16, 191), (16, 2)):
+            with self.subTest(ranks=ranks, tokens=tokens):
+                expected = fallback if tokens == 2 else static
+                for masked in (False, True):
+                    if masked:
+                        self.combine(ranks, tokens, fallback, masked=True)
+                    dcp_a2a.begin_a3_static_warmup({(4, tokens, 512, ranks), (4, 64, 512, 16)})
+                    try:
+                        self.combine(ranks, tokens, expected, masked=masked)
+                    finally:
+                        dcp_a2a.end_a3_static_warmup()
+                    self.combine(ranks, tokens, expected, masked=masked)
+        self.combine(16, 16, static)
+        self.combine(16, 64, fallback)
 
+    def test_head_scatter_preserves_local_strides(self):
+        for tokens, heads, width, ranks, layout in (
+            (5, 1, 512, 8, "contiguous"),
+            (41, 7, 128, 3, "contiguous"),
+            (20, 8, 64, 4, "absent"),
+            (41, 12, 512, 8, "head_major"),
+        ):
+            with self.subTest(tokens=tokens, heads=heads, layout=layout):
+                recv = torch.empty(ranks, heads, tokens, width + 4, dtype=torch.bfloat16, device="npu:0")
+                local = lse = None
+                if layout != "absent":
+                    strides = (width, tokens * width, 1) if layout == "head_major" else (heads * width, width, 1)
+                    local = torch.empty_strided((tokens, heads, width), strides, dtype=recv.dtype, device=recv.device)
+                    lse = torch.empty(tokens, heads, 1, device=recv.device)
+                self.launches.clear()
+                output = dcp_a2a.fused_dcp_lse_combine(recv, width, 1, local_output=local, local_lse=lse)
+                self.assertEqual(output.shape, (tokens, heads, width))
+                ((kernel, grid, _),) = self.launches
+                self.assertIs(kernel, dcp_a2a._fused_dcp_lse_combine_head_scatter_kernel)
+                self.assertEqual(grid, (min(tokens * heads, 48),))
+                self.assertEqual(self.launch_args[4:7], local.stride() if local is not None else (0, 0, 0))
 
-def test_a3_static_warmup_accumulates(monkeypatch):
-    monkeypatch.setattr(dcp_a2a, "_A3_STATIC_SIGNATURES", frozenset())
-    monkeypatch.setattr(dcp_a2a, "_A3_RECORDED", set())
-    first = (4, 16, 512, 16, 2048, 512, 1, 4, 1, False)
-    second = (4, 32, 512, 16, 2048, 512, 1, 4, 1, False)
-    dcp_a2a.begin_a3_static_warmup({(4, 16, 512, 16)})
-    dcp_a2a._A3_RECORDED.add(first)
-    dcp_a2a.end_a3_static_warmup()
-    dcp_a2a.begin_a3_static_warmup({(4, 32, 512, 16)})
-    dcp_a2a._A3_RECORDED.add(second)
-    dcp_a2a.end_a3_static_warmup()
-    assert frozenset({first, second}) == dcp_a2a._A3_STATIC_SIGNATURES
-
-
-@pytest.mark.parametrize("device_type", [AscendDeviceType.A3, AscendDeviceType.A5])
-def test_return_lse_keeps_scalar_path(monkeypatch, device_type):
-    power_of_two = lambda n: 1 << (n - 1).bit_length()
-    monkeypatch.setattr(dcp_a2a.triton, "next_power_of_2", power_of_two, raising=False)
-    monkeypatch.setattr(dcp_a2a.triton, "cdiv", lambda a, b: (a + b - 1) // b, raising=False)
-    monkeypatch.setattr(dcp_a2a, "is_950", lambda: device_type == AscendDeviceType.A5)
-    monkeypatch.setattr(dcp_a2a, "get_ascend_device_type", lambda: device_type)
-    monkeypatch.setattr(dcp_a2a, "init_device_properties_triton", lambda: None)
-    monkeypatch.setattr(dcp_a2a, "get_vectorcore_num", lambda: 48)
-    monkeypatch.setattr(dcp_a2a, "_A3_WARMING", False)
-    monkeypatch.setattr(dcp_a2a, "_UNWARMED_LOGGED", set())
-    key = (4, 16, 512, 16, 2048, 512, 1, 4, 1, False)
-    monkeypatch.setattr(dcp_a2a, "_A3_STATIC_SIGNATURES", frozenset({key}))
-    tiled, static, scalar, head_scatter = Mock(), Mock(), Mock(), Mock()
-    for name, launch in [
-        ("rank_tiled", tiled),
-        ("rank_tiled_static", static),
-        ("", scalar),
-        ("head_scatter", head_scatter),
-    ]:
-        suffix = "_" + name if name else ""
-        kernel = Mock()
-        kernel.__getitem__ = Mock(return_value=launch)
-        monkeypatch.setattr(dcp_a2a, f"_fused_dcp_lse_combine{suffix}_kernel", kernel)
-    with FakeTensorMode():
-        recv = torch.empty(16, 4, 16, 516, dtype=torch.bfloat16, device="npu:0")
-        local = torch.empty_strided((16, 4, 512), (2048, 512, 1), dtype=torch.bfloat16, device="npu:0")
-        lse = torch.empty(16, 4, 1, dtype=torch.float32, device="npu:0")
-        output = torch.empty(16, 4, 513, dtype=torch.bfloat16, device="npu:0")
-
-        def do_launch(kernel, grid, *args, **kwargs):
-            kernel[grid](*args, **kwargs)
-
-        dcp_a2a._launch_fused_dcp_lse_combine(recv, output, 512, 1, True, local, lse, 48, do_launch)
-    # Neither rank-tiled kernel writes the LSE lane, so return_lse keeps the
-    # scalar kernel on every device.
-    assert scalar.call_count == 1
-    assert tiled.call_count + static.call_count + head_scatter.call_count == 0
-
-
-@pytest.mark.parametrize(
-    "tokens,heads,dim,world,has_local,head_major",
-    [
-        (5, 1, 512, 8, True, False),
-        (41, 7, 128, 3, True, False),
-        (20, 8, 64, 4, False, False),
-        (41, 12, 512, 8, True, True),
-    ],
-)
-def test_combine_launch_supports_generic_rows(tokens, heads, dim, world, has_local, head_major):
-    recv = torch.empty(world, heads, tokens, dim + 4, dtype=torch.bfloat16, device="meta")
-    output = torch.empty(tokens, heads, dim, dtype=torch.bfloat16, device="meta")
-    local = (output.transpose(0, 1).contiguous().transpose(0, 1) if head_major else output) if has_local else None
-    local_lse = torch.empty(tokens, heads, 1, device="meta") if has_local else None
-    launch = Mock()
-    dcp_a2a._launch_fused_dcp_lse_combine(recv, output, dim, 1, False, local, local_lse, 40, launch)
-    launch.assert_called_once()
-    kernel, grid, *args = launch.call_args.args
-    assert kernel is dcp_a2a._fused_dcp_lse_combine_head_scatter_kernel
-    assert grid == (min(tokens * heads, 40),)
-    assert args[4:7] == list(local.stride() if has_local else (0, 0, 0))
-
-
-@pytest.mark.parametrize(
-    "dtype,scatter_dim,dim,return_lse,feature_stride",
-    [
-        (torch.float32, 1, 256, False, 1),
-        (torch.float16, 1, 256, False, 1),
-        (torch.bfloat16, 0, 256, False, 1),
-        (torch.bfloat16, 1, 513, False, 1),
-        (torch.bfloat16, 1, 256, False, 2),
-        (torch.float32, 1, 256, True, 1),
-    ],
-)
-def test_combine_launch_preserves_scalar_modes(dtype, scatter_dim, dim, return_lse, feature_stride):
-    tokens, heads = 41, 8
-    packed_dim = dim + (1 if dtype == torch.float32 else 4)
-    shape = (2, heads, tokens, packed_dim) if scatter_dim else (2, tokens, heads, packed_dim)
-    recv = torch.empty(shape, dtype=dtype, device="meta")
-    output = torch.empty(tokens, heads, dim + int(return_lse), dtype=dtype, device="meta")
-    local = torch.empty_strided(
-        (tokens, heads, dim),
-        (heads * dim * feature_stride, dim * feature_stride, feature_stride),
-        dtype=dtype,
-        device="meta",
-    )
-    local_lse = torch.empty(tokens, heads, 1, device="meta")
-    launch = Mock()
-    dcp_a2a._launch_fused_dcp_lse_combine(recv, output, dim, scatter_dim, return_lse, local, local_lse, 40, launch)
-    launch.assert_called_once()
-    assert launch.call_args.args[0] is dcp_a2a._fused_dcp_lse_combine_kernel
+    def test_scalar_modes_preserve_output_layout(self):
+        tokens, heads = 41, 8
+        for dtype, axis, width, return_lse, stride in (
+            (torch.float32, 1, 256, False, 1),
+            (torch.float16, 1, 256, False, 1),
+            (torch.bfloat16, 0, 256, False, 1),
+            (torch.bfloat16, 1, 513, False, 1),
+            (torch.bfloat16, 1, 256, False, 2),
+            (torch.float32, 1, 256, True, 1),
+        ):
+            with self.subTest(dtype=dtype, axis=axis, width=width, return_lse=return_lse, stride=stride):
+                packed = width + (1 if dtype == torch.float32 else 4)
+                shape = (2, heads, tokens, packed) if axis else (2, tokens, heads, packed)
+                recv = torch.empty(shape, dtype=dtype, device="npu:0")
+                local = torch.empty_strided(
+                    (tokens, heads, width),
+                    (heads * width * stride, width * stride, stride),
+                    dtype=dtype,
+                    device=recv.device,
+                )
+                lse = torch.empty(tokens, heads, 1, device=recv.device)
+                self.launches.clear()
+                result = dcp_a2a.fused_dcp_lse_combine(recv, width, axis, return_lse, local, lse)
+                self.assertEqual(result.shape, (tokens, heads, width + int(return_lse)))
+                self.assertEqual(result.dtype, dtype)
+                self.assertEqual([item[0] for item in self.launches], [dcp_a2a._fused_dcp_lse_combine_kernel])
