@@ -34,7 +34,9 @@ variants:
     # which is what single_node_tp / single_node_tep render. DP16 also fits.
     tp: 16
     min_vllm_version: 0.23.0
-    description: ModelSlim W8A8-QuaRot checkpoint for one Atlas 800 A3 node (16x Ascend 910C) with TP16+EP. Requires --quantization ascend.
+    description: >-
+      Quantized W8A8 checkpoint for 910C.
+      https://www.modelscope.cn/models/Eco-Tech/Qwen3-VL-235B-A22B-Instruct-w8a8-QuaRot
     extra_args:
       - '--enable-expert-parallel'
       - '--seed'
@@ -88,7 +90,9 @@ variants:
       - ascend_950dt
     tp: 8
     min_vllm_version: 0.23.0
-    description: W8A8-MXFP8 checkpoint for one Ascend 950DT node (8x 96G NPUs) with DP1+TP8+EP and the mp executor.
+    description: >-
+      Quantized W8A8 MXFP8 checkpoint for 950DT.
+      https://www.modelscope.cn/models/Eco-Tech/Qwen3-VL-235B-A22B-Instruct-w8a8-mxfp8
     extra_args:
       - '--distributed-executor-backend'
       - mp
