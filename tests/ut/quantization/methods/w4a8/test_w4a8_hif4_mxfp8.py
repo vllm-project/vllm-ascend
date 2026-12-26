@@ -10,11 +10,12 @@
 # The scheme has a single execution path: the real operator chain
 # (``npu_weight_quant_preprocess`` at load time + ``npu_quant_matmul`` per
 # forward). Covered here are that chain, the graph-mode layout contract (the
-# layer parameters stay in their natural contiguous orientation and the
-# transposed views the NZ dispatch keys off are rebuilt inside the forward,
-# gated by ``x2_trans``).
+# layer parameters stay contiguous in either the natural (N, K/2) orientation
+# or an already-contiguous k-major (K/2, N) preprocess output, with the layout
+# recorded on the layer, and the transposed views the NZ dispatch keys off are
+# rebuilt inside the forward).
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import torch
 import torch.nn as nn
@@ -24,9 +25,11 @@ from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import create_mock_vllm_config
 from vllm_ascend.quantization.methods.w4a8.w4a8_hif4_mxfp8 import (
     ACT_SCALE_DTYPE,
+    HIFP4_X2_TRANS_ATTR,
     AscendW4A8HIF4MXFP8DynamicLinearMethod,
 )
 from vllm_ascend.quantization.utils import get_hif4_scale_dtype, get_hif4_x2_dtype
+from vllm_ascend.weight_switch import WeightSwitchConfig
 
 MODULE = "vllm_ascend.quantization.methods.w4a8.w4a8_hif4_mxfp8"
 GROUP_SIZE = 64
@@ -84,14 +87,33 @@ class TestAscendW4A8HIF4MXFP8LinearMethod(TestBase):
         self.assertEqual(result["weight_scale"].dtype, torch.float32)
 
     def test_weight_switch_specs_follow_natural_orientation(self):
-        # After process_weights_after_loading the packed K axis is dim 1, so the
-        # input-sharded gather must run along dim 1 (not the legacy dim 0) and
-        # the output-sharded gather along the leading N axis.
+        # The class defaults (also used for an unprocessed layer and for the
+        # natural layout) put the packed K axis on dim 1, so the input-sharded
+        # gather runs along dim 1 and the output-sharded gather along dim 0.
         specs = AscendW4A8HIF4MXFP8DynamicLinearMethod.weight_switch_gather_specs
         self.assertEqual([(s.attr_name, s.gather_dim) for s in specs], [("weight", 1), ("weight_scale", 1)])
         output_specs = AscendW4A8HIF4MXFP8DynamicLinearMethod.weight_switch_output_gather_specs
         self.assertEqual([(s.attr_name, s.gather_dim) for s in output_specs], [("weight", 0), ("weight_scale", 0)])
         self.assertTrue(AscendW4A8HIF4MXFP8DynamicLinearMethod.supports_weight_switch)
+
+    def test_weight_switch_specs_follow_stored_layout(self):
+        layer = nn.Module()
+        input_config = WeightSwitchConfig(group=None, world_size=2, rank=0, shard_axis="input")
+        output_config = WeightSwitchConfig(group=None, world_size=2, rank=0, shard_axis="output")
+
+        def dims(specs):
+            return [(s.attr_name, s.gather_dim) for s in specs]
+
+        attrs = self.scheme._get_weight_switch_specs(layer, input_config)
+        self.assertEqual(dims(attrs[0]), [("weight", 1), ("weight_scale", 1)])
+        attrs = self.scheme._get_weight_switch_specs(layer, output_config)
+        self.assertEqual(dims(attrs[0]), [("weight", 0), ("weight_scale", 0)])
+
+        setattr(layer, HIFP4_X2_TRANS_ATTR, False)
+        attrs = self.scheme._get_weight_switch_specs(layer, input_config)
+        self.assertEqual(dims(attrs[0]), [("weight", 0), ("weight_scale", 0)])
+        attrs = self.scheme._get_weight_switch_specs(layer, output_config)
+        self.assertEqual(dims(attrs[0]), [("weight", 1), ("weight_scale", 1)])
 
     @patch(f"{MODULE}.torch_npu")
     def test_process_weights_stores_natural_orientation_for_graph_mode(self, mock_npu):
@@ -122,7 +144,7 @@ class TestAscendW4A8HIF4MXFP8LinearMethod(TestBase):
         # Non-contiguous preprocess output -> the parameters are stored in the
         # natural (N, K/2) / (N, K/64, 1) orientation and the forward rebuilds
         # the transposed views (graph mode needs contiguous parameters).
-        self.assertTrue(self.scheme.x2_trans)
+        self.assertTrue(getattr(layer, HIFP4_X2_TRANS_ATTR, False))
         self.assertEqual(tuple(layer.weight.shape), (128, 64))
         self.assertEqual(tuple(layer.weight_scale.shape), (128, 2, 1))
         self.assertEqual(layer.weight.data_ptr(), preprocessed_weight.data_ptr())
@@ -144,7 +166,7 @@ class TestAscendW4A8HIF4MXFP8LinearMethod(TestBase):
         self.scheme.process_weights_after_loading(layer)
 
         # Already contiguous: storing it as-is needs no forward-side transpose.
-        self.assertFalse(self.scheme.x2_trans)
+        self.assertFalse(getattr(layer, HIFP4_X2_TRANS_ATTR, True))
         self.assertEqual(tuple(layer.weight.shape), (64, 128))
         self.assertEqual(tuple(layer.weight_scale.shape), (2, 128, 1))
         self.assertEqual(layer.weight.data_ptr(), preprocessed_weight.data_ptr())
@@ -156,10 +178,10 @@ class TestAscendW4A8HIF4MXFP8LinearMethod(TestBase):
             torch.rand(32, 2, dtype=torch.float32),
         )
         mock_npu.npu_quant_matmul.return_value = torch.randn(32, 128, dtype=torch.bfloat16)
-        layer = MagicMock()
+        layer = nn.Module()
         layer.weight = torch.randint(0, 255, (128, 64), dtype=torch.uint8)
         layer.weight_scale = torch.rand(128, 2, 1, dtype=torch.float32)
-        self.scheme.x2_trans = False
+        setattr(layer, HIFP4_X2_TRANS_ATTR, False)
         x = torch.randn(16, 2, 128, dtype=torch.bfloat16)
 
         output = self.scheme.apply(layer, x)
@@ -180,10 +202,10 @@ class TestAscendW4A8HIF4MXFP8LinearMethod(TestBase):
             torch.rand(32, 2, dtype=torch.float32),
         )
         mock_npu.npu_quant_matmul.return_value = torch.randn(32, 128, dtype=torch.bfloat16)
-        layer = MagicMock()
+        layer = nn.Module()
         layer.weight = torch.randint(0, 255, (128, 64), dtype=torch.uint8)
         layer.weight_scale = torch.rand(128, 2, 1, dtype=torch.float32)
-        self.scheme.x2_trans = True
+        setattr(layer, HIFP4_X2_TRANS_ATTR, True)
         x = torch.randn(32, 128, dtype=torch.bfloat16)
 
         output = self.scheme.apply(layer, x)
@@ -215,12 +237,12 @@ class TestAscendW4A8HIF4MXFP8LinearMethod(TestBase):
             torch.rand(32, 2, dtype=torch.float32),
         )
         mock_npu.npu_quant_matmul.return_value = torch.randn(32, 128, dtype=torch.bfloat16)
-        layer = MagicMock()
+        layer = nn.Module()
         weight = torch.randint(0, 255, (64, 128), dtype=torch.uint8)
         weight_scale = torch.rand(2, 128, 1, dtype=torch.float32)
         layer.weight = weight
         layer.weight_scale = weight_scale
-        self.scheme.x2_trans = False
+        setattr(layer, HIFP4_X2_TRANS_ATTR, False)
         x = torch.randn(32, 128, dtype=torch.bfloat16)
 
         output = self.scheme.apply(layer, x)
@@ -233,7 +255,7 @@ class TestAscendW4A8HIF4MXFP8LinearMethod(TestBase):
 
     @patch(f"{MODULE}.torch_npu")
     def test_apply_rejects_bias(self, mock_npu):
-        layer = MagicMock()
+        layer = nn.Module()
         x = torch.randn(32, 128, dtype=torch.bfloat16)
 
         with self.assertRaisesRegex(NotImplementedError, "does not support bias"):
