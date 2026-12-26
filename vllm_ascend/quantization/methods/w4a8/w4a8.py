@@ -192,6 +192,9 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
     quant_type: QuantType = QuantType.W4A8
     act_quant_type: torch.dtype = torch.int8
     fused_activations = frozenset({"silu", "situ"})
+    # Weight-only reload helpers can skip __init__ and have no model owner.
+    _gmm1_backend = "custom18"
+    _gmm1_fusion_enabled = False
     _cann17_gmm1: Callable | None = None
 
     def __init__(self):
@@ -460,7 +463,7 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
 
         try:
             # Keep the sharded SiLU correctness guard in supports_fused_activation (#25901).
-            if self.tp_size != 1 or not self._gmm1_fusion_enabled:
+            if not self._gmm1_fusion_enabled or self.tp_size != 1:
                 raise ValueError("requires MoE TP=1 and fusion_ops_gmmswigluquant enabled")
             if self.use_expert_weight_list:
                 raise ValueError("EPLB weight lists are unsupported")
@@ -644,7 +647,7 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             return False
         activation = MoEActivation(activation)
         if activation == MoEActivation.SILU:
-            return self.tp_size <= 1 and self._gmm1_fusion_enabled
+            return self._gmm1_fusion_enabled and self.tp_size <= 1
         if activation == MoEActivation.SITU:
             return get_current_hardware_profile().supports(HardwareCapability.GMM1_SITU_QUANT_MSD)
         return True
