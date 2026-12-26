@@ -1,0 +1,4 @@
+pr: 23263
+entries:
+  - category: feature
+    text: Added opt-in HiSparse for single-node GLM-5.3-Flash inference on Ascend A3 (INT8) and 950DT (FP8) with shared KPool and batched KDA metadata reuse.
