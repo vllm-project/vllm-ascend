@@ -3,7 +3,7 @@ from itertools import accumulate
 
 import torch
 from torch import nn
-from vllm.config import CUDAGraphMode
+from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture, eager_break_during_capture
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
@@ -19,6 +19,12 @@ from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 from .gdp_metadata import NanoGDPBackend
 from .ops import batch_causal_conv, gdp_decode, read_gdp_states, verify_gdp_window, write_decode_states
 from .sparse import NanoIndexer, NanoSparseAttention, NanoSparseBackend, sparse_mqa
+
+
+@eager_break_during_capture
+def _attention_into(output, fn, *args):
+    # Replay reads the current batch metadata. The next graph segment needs a stable output address.
+    output.copy_(fn(*args))
 
 
 class NanoGDP(MistralGDPAttention):
@@ -97,6 +103,13 @@ class NanoGDP(MistralGDPAttention):
         return output
 
     def forward(self, positions, hidden_states, *, qkv_gate_input=None):
+        if BreakableCUDAGraphCapture.is_active():
+            output = torch.empty_like(hidden_states)
+            _attention_into(output, self._forward_gdp, positions, hidden_states, qkv_gate_input)
+            return output
+        return self._forward_gdp(positions, hidden_states, qkv_gate_input)
+
+    def _forward_gdp(self, positions, hidden_states, qkv_gate_input):
         metadata = self._metadata()
         if metadata is None:
             if get_forward_context().attn_metadata is not None:
@@ -217,8 +230,7 @@ class NanoGDP(MistralGDPAttention):
             )
         # Use the same masked stores during graph warmup, which runs in eager mode.
         if self.num_spec or (
-            not metadata.num_prefills
-            and self.vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+            not metadata.num_prefills and self.vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs()
         ):
             write_decode_states(conv_cache, state_cache, history, state, slots, offsets)
         else:
@@ -271,6 +283,10 @@ class NanoMQA(nn.Module):
             result = self.attn(q, k, v)
         else:
             x = hidden_states if normed_hidden_states is None else normed_hidden_states
-            result = sparse_mqa(self.attn, self.indexer, x, q, k, v)
+            if BreakableCUDAGraphCapture.is_active():
+                result = torch.empty_like(q)
+                _attention_into(result, sparse_mqa, self.attn, self.indexer, x, q, k, v)
+            else:
+                result = sparse_mqa(self.attn, self.indexer, x, q, k, v)
         output, _ = self.o_proj(result)
         return output

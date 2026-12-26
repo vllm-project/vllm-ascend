@@ -138,6 +138,10 @@ class AscendLinearMethod(LinearMethodBase):
             layer.register_parameter(perchannel_name, param)
             set_weight_attrs(param, extra_weight_attrs)
 
+        wrap_loader = getattr(type(self.quant_method), "wrap_deq_scale_loader", None)
+        if wrap_loader and weight_loader:
+            layer.deq_scale.weight_loader = wrap_loader(weight_loader)
+
         # NOTE: In w4a8 quantization implementation,
         # for down_proj and o_proj scale_bias shape is [output_size, 16],
         # others are [output_size, 1]

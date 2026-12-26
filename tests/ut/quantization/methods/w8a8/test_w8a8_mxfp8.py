@@ -23,7 +23,7 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
 )
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
-from vllm_ascend.utils import ASCEND_QUANTIZATION_METHOD
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ, ASCEND_QUANTIZATION_METHOD
 from vllm_ascend.weight_switch import ParallelOProjection, WeightSwitchConfig
 
 # The MXFP schemes gate on the MX weight format at construction; tests build
@@ -278,6 +278,64 @@ class TestAscendW8A8MXFP8LinearMethod(TestBase):
             torch.testing.assert_close(layer.weight_scale, new_s.reshape(128, 4, 2).transpose(0, 1))
         mock_cast.assert_called_once()
         self.assertEqual(mock_cast.call_args.kwargs["customize_dtype"], torch.float8_e4m3fn)
+
+    def test_reload_matches_cached_nz_format_before_copy(self):
+        # Model the A5 copy restriction on CPU, including an NZ variant returned by the initial cast.
+        nz_format = 50  # FRACTAL_NZ_C0_16
+
+        class NZWeight(torch.Tensor):
+            @property
+            def device(self):
+                return SimpleNamespace(type="npu")
+
+            def copy_(self, src, non_blocking=False):
+                if not isinstance(src, NZWeight):
+                    raise AssertionError("Cannot copy an ND weight into the cached NZ buffer")
+                return super().copy_(src, non_blocking=non_blocking)
+
+        def get_format(weight):
+            return nz_format if isinstance(weight, NZWeight) else ACL_FORMAT_FRACTAL_ND
+
+        def cast(weight, fmt, **kwargs):
+            return weight.clone().as_subclass(NZWeight)
+
+        for single_group in (False, True):
+            with (
+                self.subTest(single_group=single_group),
+                patch("torch_npu.get_npu_format", side_effect=get_format),
+                patch("torch_npu.npu_format_cast", side_effect=cast) as mock_cast,
+            ):
+                weight = torch.randn(16, 128).to(torch.float8_e4m3fn)
+                scale = torch.randint(0, 255, (16, 4), dtype=torch.uint8)
+                layer = SimpleNamespace(
+                    weight=SimpleNamespace(data=torch.zeros_like(weight)),
+                    weight_scale=SimpleNamespace(data=torch.zeros_like(scale)),
+                    _single_group_gmm_nz=single_group,
+                )
+                self.scheme.process_weights_after_loading(layer)
+                weight_ptr = layer.weight.data.data_ptr()
+                scale_ptr = layer.weight_scale.data.data_ptr()
+
+                # vLLM restores checkpoint parameters and clears the guard before post-processing.
+                layer.weight.data = weight
+                layer.weight_scale.data = scale
+                del layer._already_called_process_weights_after_loading
+                self.scheme.process_weights_after_loading(layer)
+                self.assertEqual(layer.weight.data.data_ptr(), weight_ptr)
+                self.assertEqual(layer.weight_scale.data.data_ptr(), scale_ptr)
+                self.assertEqual(layer._mxfp8_gmm_nz_layout, single_group)
+
+                expected_weight = weight.T
+                expected_scale = scale.reshape(16, 2, 2).transpose(0, 1)
+                if single_group:
+                    expected_weight = expected_weight.unsqueeze(0)
+                    expected_scale = expected_scale.unsqueeze(0)
+                actual_weight = layer.weight.data.as_subclass(torch.Tensor)
+                torch.testing.assert_close(actual_weight.float(), expected_weight.float(), rtol=0, atol=0)
+                torch.testing.assert_close(layer.weight_scale.data, expected_scale)
+                self.assertEqual(
+                    [call.args[1] for call in mock_cast.call_args_list], [ACL_FORMAT_FRACTAL_NZ, nz_format]
+                )
 
     @patch("torch_npu.npu_format_cast")
     def test_fused_preprocess_owns_nz_conversion(self, mock_cast):
