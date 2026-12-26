@@ -184,6 +184,7 @@ calls shared normalization, activation and attention-gate operators directly.
 | [qwen4_exp/gate.py](qwen4_exp/gate.py) | Qwen4Exp QSA output gate; [operator contract](docs/qsa_sigmoid_mul.md) |
 | [qwen4_exp/gbsa_input_preparation.py](qwen4_exp/gbsa_input_preparation.py) | [QSA group packing, visibility and GBSA inputs](docs/qwen4_exp_qsa_dispatch.md) for the [GBSA model wrapper](../../models/qwen4_exp/gbsa.py) |
 | [qwen4_exp/hc.py](qwen4_exp/hc.py) | HyperConnection glue operators; row-block `gate_mix`, final-injection `combine_final`, and row-wise `combine_norm` are documented in [qwen4_exp_hc_gate_mix.md](docs/qwen4_exp_hc_gate_mix.md), [qwen4_exp_hc_combine_final.md](docs/qwen4_exp_hc_combine_final.md), and [qwen4_exp_hc_combine_norm.md](docs/qwen4_exp_hc_combine_norm.md). |
+| [qwen4_exp/int4_indexer.py](qwen4_exp/int4_indexer.py) | [A3 signed INT4 query quantization and compressed key scatter for QLIv2](docs/int4_indexer.md) |
 | [qwen4_exp/lightning_v2_prepare.py](qwen4_exp/lightning_v2_prepare.py) | Native QSA LightningIndexerV2 input preparation; [operator documentation](docs/prepare_qsa_lightning_v2_inputs.md) |
 | [qwen4_exp/ple_lookup.py](qwen4_exp/ple_lookup.py) | BF16 PLE host lookup with shard-local and shared-table row addressing; see [operator documentation](docs/ple_lookup.md). |
 | [qwen4_exp/prepare_qli_metadata_inputs.py](qwen4_exp/prepare_qli_metadata_inputs.py) | [A2/A3 INT8 QLI-v2 per-token TND metadata input preparation](docs/qwen4_exp_c8.md) |

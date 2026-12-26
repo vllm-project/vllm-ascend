@@ -179,6 +179,8 @@ class HardwareCapability(Enum):
     KDA_PCP_AGMM = auto()
     # Native sparse indexer ABI with INT8 Q/K, FP16 scales and FP32 scores.
     NATIVE_INT8_SPARSE = auto()
+    # QuantLightningIndexerV2 accepts signed INT4 Q/K and per-head FP16 scales.
+    QLI_INT4 = auto()
     # Reserve host CPUs for interrupt handling when constructing worker CPU pools.
     IRQ_CPU_RESERVATION = auto()
     # Create the local communication resource used by supported KV-transfer deployments.
@@ -455,6 +457,7 @@ _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
     HardwareCapability.KDA_PCP_PACKED_OUTPUT,
     HardwareCapability.KDA_PCP_AGMM,
     HardwareCapability.NATIVE_INT8_SPARSE,
+    HardwareCapability.QLI_INT4,
     HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
     HardwareCapability.ENGRAM_ROTATED_GATE,
     HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION,

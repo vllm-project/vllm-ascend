@@ -3,7 +3,7 @@
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 #
-"""Unified LightningIndexerV2 adapter for Qwen3.8 QSA (BF16, A5 FP8 E4M3/MXFP4, A2/A3 INT8)."""
+"""Qwen QSA LightningIndexerV2 adapter for BF16, A5 FP8/MXFP4, A2/A3 INT8 and A3 INT4."""
 
 from __future__ import annotations
 
@@ -21,16 +21,21 @@ from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.qwen4_exp.capabilities import use_qsa_hotpath
+from vllm_ascend.ops.triton.qwen4_exp.int4_indexer import prepare_qli_int4_query, store_qli_int4_keys
 from vllm_ascend.ops.triton.qwen4_exp.lightning_v2_prepare import prepare_qsa_lightning_v2_inputs
 from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import quantize_qsa_mxfp4, store_mxfp4_indexer_keys
 from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_metadata_inputs import prepare_qli_metadata_inputs
 from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import prepare_qli_query
 from vllm_ascend.ops.triton.qwen4_exp.qsa import pack_qsa_group_indices_npu, quantize_qsa_indexer_rows
-from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import INDEXER_MXFP4_KEY_BYTES, INDEXER_MXFP4_SCALE_BYTES
+from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
+    INDEXER_MXFP4_KEY_BYTES,
+    INDEXER_MXFP4_SCALE_BYTES,
+    is_dense_int4_indexer_cache,
+)
 
 from .c8_formats import QSAIndexerFormat, qsa_int8_c8_indexer_cache_views
 from .qsa_quantization import INDEXER_HEAD_DIM as _HEAD_DIM
-from .qsa_quantization import INDEXER_METADATA_FIELDS, INDEXER_MXFP4_PACKET_BYTES, indexer_quant_mode
+from .qsa_quantization import INDEXER_INT4_MODE, INDEXER_METADATA_FIELDS, INDEXER_MXFP4_PACKET_BYTES, indexer_quant_mode
 
 _MAX_INDEXER_PAGE_ROWS = 1024
 _QLI_SMALL_PAGE_STATES = 32
@@ -50,6 +55,8 @@ def _tensor_storage_signature(tensor: torch.Tensor) -> tuple[int, int, tuple[int
 
 def _cache_quant_mode(cache: QSAIndexerCache) -> int:
     if isinstance(cache, tuple):
+        if cache[0].dtype == torch.uint8 and cache[1].dtype == torch.float16:
+            return INDEXER_INT4_MODE
         return 5 if cache[0].dtype == torch.uint8 else 1
     return indexer_quant_mode(cache.dtype, cache.shape[-1])
 
@@ -72,6 +79,10 @@ def indexer_cache_views(packet: QSAIndexerCache) -> tuple[torch.Tensor, torch.Te
     """Expose key and scale tensors for either cache allocation layout."""
     if isinstance(packet, tuple):
         keys, scales = packet
+        if scales.dtype == torch.float16:
+            if not is_dense_int4_indexer_cache(keys, scales):
+                raise ValueError("QSA INT4 requires separate contiguous D128 key and FP16 scale planes")
+            return keys, scales.squeeze(-1)
         return keys, scales if keys.dtype == torch.uint8 else scales.squeeze(-1)
     pages, states, heads, width = packet.shape
     mxfp4 = width == INDEXER_MXFP4_PACKET_BYTES
@@ -112,6 +123,9 @@ def store_quantized_indexer_rows(packet: QSAIndexerCache, slots: torch.Tensor, r
     from vllm_ascend.ops.triton.qwen4_exp.qsa import qsa_store_cache_rows
 
     keys, scales = indexer_cache_views(packet)
+    if scales.dtype == torch.float16:
+        store_qli_int4_keys(rows, keys, scales, slots)
+        return
     if keys.dtype == torch.uint8:
         store_mxfp4_indexer_keys(rows, keys, scales, slots)
         return
@@ -181,7 +195,7 @@ def _remap_bf16_indexer_pages(
 
 
 def request_batched_decode_width(metadata: QSAIndexerMetadataProtocol, rows: int) -> int:
-    """Return max_seqlen_q for A2/A3 request-batched INT8 QLI (mask_mode=3), or 0 for per-row TND."""
+    """Return max_seqlen_q for request-batched integer QLI (mask_mode=3), or 0 for per-row TND."""
     profile = get_current_hardware_profile()
     # A2/A3 both expose the INT8 sparse-attention stack; A2 reaches the batched
     # QLI kernel through the custom_transformer ops package.
@@ -202,15 +216,33 @@ def request_batched_decode_width(metadata: QSAIndexerMetadataProtocol, rows: int
     return min(max_query_len, rows) if max_query_len >= 1 else 0
 
 
-def _select_paged_tokens_int8_per_row(
+def _integer_qli_inputs(
     query: torch.Tensor,
-    compressed_key_cache: torch.Tensor,
+    cache: QSAIndexerCache,
+    quant_mode: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    if quant_mode == INDEXER_INT4_MODE:
+        if not isinstance(cache, tuple):
+            raise ValueError("QSA INT4 indexer requires separate key and scale planes")
+        keys, scales = indexer_cache_views(cache)
+        codes, query_scale, weights = prepare_qli_int4_query(query)
+    else:
+        assert isinstance(cache, torch.Tensor)
+        keys, scales = qsa_int8_c8_indexer_cache_views(cache)
+        codes, query_scale, weights = prepare_qli_query(query)
+    return keys, scales, codes, query_scale, weights
+
+
+def _select_paged_tokens_integer_per_row(
+    query: torch.Tensor,
+    compressed_key_cache: QSAIndexerCache,
     attn_metadata: QSAIndexerMetadataProtocol,
     token_topk: int,
     compress_ratio: int,
     out: torch.Tensor,
+    quant_mode: int,
 ) -> torch.Tensor:
-    """Fallback per-row TND INT8 QuantLightningIndexerV2 (`mask_mode=0`) when the
+    """Fallback per-row TND integer QuantLightningIndexerV2 (`mask_mode=0`) when the
     request-batched decode path is unavailable."""
     import cann_ops_transformer  # noqa: F401
 
@@ -220,12 +252,12 @@ def _select_paged_tokens_int8_per_row(
     request_table = attn_metadata.block_table[:requests]
     positions = attn_metadata.logical_positions[:rows]
     token_to_req = attn_metadata.token_to_req[:rows]
-    key, key_scales = qsa_int8_c8_indexer_cache_views(compressed_key_cache)
-    query_codes, query_scales, weights = prepare_qli_query(query)
+    key, key_scales, query_codes, query_scales, weights = _integer_qli_inputs(query, compressed_key_cache, quant_mode)
     block_topk = token_topk // compress_ratio
     max_seqlen_k = request_table.shape[1] * key.shape[1]
     ops = torch.ops.cann_ops_transformer
     cache_key = (
+        quant_mode,
         _tensor_storage_signature(request_table),
         _tensor_storage_signature(token_to_req),
         _tensor_storage_signature(positions),
@@ -262,7 +294,7 @@ def _select_paged_tokens_int8_per_row(
             _HEAD_DIM,
             block_topk,
             batch_size=page_table.shape[0],
-            quant_mode=2,
+            quant_mode=quant_mode,
             max_seqlen_q=1,
             max_seqlen_k=max_seqlen_k,
             **common,
@@ -276,7 +308,7 @@ def _select_paged_tokens_int8_per_row(
         query_scales,
         key_scales,
         block_topk,
-        quant_mode=2,
+        quant_mode=quant_mode,
         max_seqlen_q=1,
         block_table=page_table,
         metadata=metadata,
@@ -316,10 +348,10 @@ def _prepare_request_batched_lightning_v2(
 ]:
     rows = query.shape[0]
     requests = lengths.shape[0]
-    if quant_mode == QSAIndexerFormat.INT8_DYNAMIC.quant_mode:
-        assert isinstance(compressed_key_cache, torch.Tensor)
-        key_view, key_scale = qsa_int8_c8_indexer_cache_views(compressed_key_cache)
-        query_codes, query_scale, weights = prepare_qli_query(query)
+    if quant_mode in (QSAIndexerFormat.INT8_DYNAMIC.quant_mode, INDEXER_INT4_MODE):
+        key_view, key_scale, query_codes, query_scale, weights = _integer_qli_inputs(
+            query, compressed_key_cache, quant_mode
+        )
         prepared_inputs = (
             getattr(attn_metadata, "qsa_c8_qli_inputs", None) if rows == attn_metadata.num_actual_tokens else None
         )
@@ -448,12 +480,11 @@ def qsa_select_paged_tokens_lightning_v2(
     quant_mode = _cache_quant_mode(compressed_key_cache)
     if indexer_format is not None and indexer_format.quant_mode not in (0, quant_mode):
         raise ValueError(f"QSA {indexer_format.value} indexer format does not match the compressed key cache")
-    int8_quantized = quant_mode == QSAIndexerFormat.INT8_DYNAMIC.quant_mode
-    decode_width = request_batched_decode_width(attn_metadata, rows) if int8_quantized else 0
-    if int8_quantized and not decode_width:
-        assert isinstance(compressed_key_cache, torch.Tensor)
-        return _select_paged_tokens_int8_per_row(
-            query, compressed_key_cache, attn_metadata, token_topk, compress_ratio, out
+    integer_qli = quant_mode in (QSAIndexerFormat.INT8_DYNAMIC.quant_mode, INDEXER_INT4_MODE)
+    decode_width = request_batched_decode_width(attn_metadata, rows) if integer_qli else 0
+    if integer_qli and not decode_width:
+        return _select_paged_tokens_integer_per_row(
+            query, compressed_key_cache, attn_metadata, token_topk, compress_ratio, out, quant_mode
         )
 
     # Register CANN Torch operators lazily in the executing worker.
@@ -494,7 +525,7 @@ def qsa_select_paged_tokens_lightning_v2(
     metadata = getattr(attn_metadata, field, None)
     prepared_rows = (
         attn_metadata.num_actual_tokens
-        if int8_quantized
+        if integer_qli
         else int(getattr(attn_metadata, "qsa_num_live_tokens", attn_metadata.num_actual_tokens))
     )
     if metadata is None or rows != prepared_rows:
