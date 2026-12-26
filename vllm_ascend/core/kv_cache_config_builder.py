@@ -42,6 +42,7 @@ from vllm_ascend.core.kv_cache_compat import (
     LegacyMambaSpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
+    ascend_kv_cache_config,
     get_group_layer_layouts,
     legacy_group_view,
 )
@@ -113,7 +114,6 @@ from vllm_ascend.models.step5.cache_config import (
     is_step5_kv_cache_spec,
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
-from vllm_ascend.utils import vllm_version_is
 
 
 @dataclass
@@ -376,7 +376,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                 replace(tensor, size=size, offset=offset + tensor.offset) for tensor in config.kv_cache_tensors
             )
             offset += pool_size
-        return KVCacheConfig(
+        return ascend_kv_cache_config(
             num_blocks=num_blocks,
             kv_cache_tensors=tensors,
             kv_cache_groups=groups,
@@ -462,10 +462,7 @@ def _apply_hisparse_ascendstore_admission(vllm_config, groups):
     if transfer_config is None or not transfer_config.has_connector("AscendStoreConnector"):
         return groups
 
-    if vllm_version_is("0.35.0"):
-        from vllm.v1.core.single_type_kv_cache_manager import HiSparseResidentManager as HiSparseDeviceManager
-    else:
-        from vllm.v1.core.single_type_kv_cache_manager import HiSparseDeviceManager
+    from vllm.v1.core.single_type_kv_cache_manager import HiSparseDeviceManager
 
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.admission import (
         AscendStoreHiSparseResidentManager,
@@ -612,7 +609,7 @@ def _get_kv_cache_config_deepseek_v4_main(
         layout = get_deepseek_v4_cache_layout(kv_cache_groups)
         tensors = materialize_deepseek_v4_tensors(layout, num_blocks)
 
-    return KVCacheConfig(
+    return ascend_kv_cache_config(
         num_blocks=num_blocks,
         kv_cache_tensors=tensors,
         kv_cache_groups=kv_cache_groups,
@@ -663,7 +660,7 @@ def get_ascend_kv_cache_config_from_groups(
                 for tensor in pool_config.kv_cache_tensors
             )
             offset += pool_size
-        kv_cache_config = KVCacheConfig(
+        kv_cache_config = ascend_kv_cache_config(
             num_blocks=num_blocks,
             kv_cache_tensors=kv_cache_tensors,
             kv_cache_groups=kv_cache_groups,
@@ -761,7 +758,7 @@ def _place_deepseek_v4_cache(vllm_config, groups, layouts, num_blocks: int) -> K
             )
             for idx, name in enumerate(draft_names)
         )
-    return KVCacheConfig(
+    return ascend_kv_cache_config(
         num_blocks=num_blocks,
         kv_cache_tensors=tensors,
         kv_cache_groups=groups,

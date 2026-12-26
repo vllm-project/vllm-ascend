@@ -2,7 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """Temporary Ascend-only bridge for vLLM #61452 legacy cache consumers.
 
-Remove this bridge after Ascend's native manager-config migration lands.
+Remove this bridge after Ascend's native manager-config migration lands; see
+https://github.com/vllm-project/vllm-ascend/issues/26394. The process-wide
+``distinct_specs`` property below is registered in
+``vllm_ascend/patch/__init__.py``; ``ascend_kv_cache_config`` resolves the
+derived ``needs_kv_cache_zeroing`` field at the Ascend construction sites.
 """
 
 from collections import Counter
@@ -10,6 +14,35 @@ from collections.abc import Collection
 from dataclasses import dataclass, field, fields
 
 from vllm.v1 import kv_cache_interface as kvi
+
+# ``KVCacheGroup.distinct_specs`` (the deduplicated per-layer spec tuple) is
+# an Ascend convenience used by pool scheduling and the layerwise key builders;
+# neither lane exposes it natively, so install it on both.
+if not hasattr(kvi.KVCacheGroup, "distinct_specs"):
+    setattr(  # noqa: B010
+        kvi.KVCacheGroup,
+        "distinct_specs",
+        property(lambda self: tuple(dict.fromkeys(self.kv_cache_specs.values()))),
+    )
+
+
+# ``KVCacheConfig.needs_kv_cache_zeroing`` is a plain field that the upstream
+# planner resolves from the pipeline stages. Ascend builds cache configs
+# directly (the KVCacheConfigBuilder and the model-specific builders), so
+# resolve the field at those construction sites instead of patching the
+# upstream constructor: an explicit ``False`` passed by a caller keeps its
+# meaning, and the derivation matches vLLM's
+# ``any(stage.has_mamba_layers or stage.has_mixed_precision_kv_cache ...)``.
+def derive_needs_kv_cache_zeroing(config: kvi.KVCacheConfig) -> kvi.KVCacheConfig:
+    config.needs_kv_cache_zeroing = (
+        config.needs_kv_cache_zeroing or config.has_mamba_layers or config.has_mixed_precision_kv_cache
+    )
+    return config
+
+
+def ascend_kv_cache_config(**kwargs: object) -> kvi.KVCacheConfig:
+    """Build a KVCacheConfig with the derived zeroing flag for Ascend builders."""
+    return derive_needs_kv_cache_zeroing(kvi.KVCacheConfig(**kwargs))  # type: ignore[arg-type]
 
 
 @dataclass(frozen=True, kw_only=True)
