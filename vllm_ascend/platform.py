@@ -163,13 +163,20 @@ class NPUPlatform(Platform):
 
     @classmethod
     def register_triton_kernel_overrides(cls) -> None:
+        from vllm.triton_utils import HAS_TRITON
+
         # 310P (the compatibility adaptor family) runs its own MRV1-aligned
-        # sampler post-processing instead of the Triton dispatcher table;
-        # register that path and stop there.
+        # sampler post-processing instead of the Triton dispatcher table, but
+        # still installs the shared entries the retired patch registered under
+        # HAS_TRITON on every family.
         if get_current_hardware_profile().device_adaptor_family is DeviceAdaptorFamily.COMPATIBILITY:
             from vllm_ascend._310p.worker.v2.sample.dispatch import register_sampling_kernel_overrides
 
             register_sampling_kernel_overrides()
+            if HAS_TRITON:
+                from vllm_ascend.triton_kernel_overrides import register_shared_kernel_overrides
+
+                register_shared_kernel_overrides()
             return
 
         # Upstream platform hook (called from init_worker before any Triton
@@ -177,8 +184,6 @@ class NPUPlatform(Platform):
         # official dispatcher, replacing the retired
         # patch/worker/patch_triton.py monkey patch. The HAS_TRITON guard
         # mirrors the old import guard in patch/worker/__init__.py.
-        from vllm.triton_utils import HAS_TRITON
-
         if not HAS_TRITON:
             return
 

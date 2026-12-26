@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-"""Unit tests for the NPU Triton kernel override registration table.
+"""Unit tests for the NPU Triton kernel table and mHC OOT overrides.
 
 Deliberately plain pytest functions (no ``TestBase``): importing this module
 must not trigger ``adapt_patch`` so the table is validated in isolation.
@@ -23,12 +23,17 @@ must not trigger ``adapt_patch`` so the table is validated in isolation.
 import importlib
 import inspect
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from vllm.config import set_current_vllm_config
+from vllm.model_executor.custom_op import op_registry_oot
+from vllm.model_executor.kernels.mhc.torch import mhc_post_torch, mhc_pre_torch
+from vllm.model_executor.layers.mhc import MHCFusedPostPreOp, MHCPreOp
 
 import vllm_ascend.worker.v2.sample.apply_top_k_top_p as topk_topp_impl_module
+from vllm_ascend.ops.mhc import NPUMHCFusedPostPreOp, NPUMHCPreOp
 from vllm_ascend.triton_kernel_overrides import (
     TRITON_KERNEL_OVERRIDES,
     register_triton_kernels,
@@ -43,8 +48,9 @@ from vllm_ascend.utils import vllm_version_is
 # device-function swap that used to be a manual lane (device functions
 # register as raw kernels -- swapped in directly, never wrapped).
 # MRV2 suffix decoding adds four launch adapters.
-# XPress adds two host wrappers.
-EXPECTED_OVERRIDE_COUNT = 29
+# XPress adds two host wrappers. The causal_conv1d pair and
+# fused_q_kv_rmsnorm replace the retired patch_ascend_ops rebinds.
+EXPECTED_OVERRIDE_COUNT = 32
 
 
 def _resolve(key: str):
@@ -332,3 +338,101 @@ def test_impl_signature_mirrors_the_original(key):
         assert not extra_required, (
             f"{key!r}: impl-only parameters {extra_required} lack defaults; upstream call sites would fail on them."
         )
+
+
+def _rms_norm(x, weight, eps):
+    xf = x.float()
+    return (xf * torch.rsqrt(xf.square().mean(-1, keepdim=True) + eps) * weight.float()).to(x.dtype)
+
+
+@pytest.fixture
+def mhc_vllm_config():
+    config = MagicMock()
+    config.compilation_config.custom_ops = ["all"]
+    platform = MagicMock()
+    for name in ("is_rocm", "is_cpu", "is_tpu", "is_xpu"):
+        getattr(platform, name).return_value = False
+    platform.is_out_of_tree.return_value = True
+    with (
+        set_current_vllm_config(config),
+        patch("vllm.model_executor.custom_op.current_platform", platform),
+    ):
+        yield config
+
+
+def _mhc_inputs():
+    torch.manual_seed(0)
+    residual = torch.randn(3, 4, 8, dtype=torch.bfloat16)
+    fn = torch.randn(24, 32, dtype=torch.float32) * 0.1
+    hc_scale = torch.tensor([0.5, 0.6, 0.7], dtype=torch.float32)
+    hc_base = torch.randn(24, dtype=torch.float32) * 0.1
+    weight = torch.linspace(0.5, 1.5, 8, dtype=torch.bfloat16)
+    return residual, fn, hc_scale, hc_base, weight
+
+
+def test_mhc_oot_registration_and_dispatch(mhc_vllm_config):
+    assert op_registry_oot["MHCPreOp"] is NPUMHCPreOp
+    assert op_registry_oot["MHCFusedPostPreOp"] is NPUMHCFusedPostPreOp
+    assert NPUMHCPreOp.forward_native is NPUMHCPreOp.forward_oot
+    assert NPUMHCFusedPostPreOp.forward_native is NPUMHCFusedPostPreOp.forward_oot
+
+    pre = MHCPreOp()
+    assert type(pre) is NPUMHCPreOp
+    assert pre._forward_method.__func__ is NPUMHCPreOp.forward_oot
+    fused = MHCFusedPostPreOp()
+    assert type(fused) is NPUMHCFusedPostPreOp
+    assert fused._forward_method.__func__ is NPUMHCFusedPostPreOp.forward_oot
+
+
+@pytest.mark.parametrize("has_norm", [False, True])
+def test_mhc_pre_reapplies_input_norm(mhc_vllm_config, has_norm):
+    residual, fn, hc_scale, hc_base, weight = _mhc_inputs()
+    norm_weight = weight if has_norm else None
+    norm_eps = 1e-5
+    expected_post, expected_comb, expected_y = mhc_pre_torch(residual, fn, hc_scale, hc_base, 1e-6, 1e-6, 1e-6, 2.0, 20)
+    if has_norm:
+        expected_y = _rms_norm(expected_y, weight, norm_eps)
+
+    op = MHCPreOp()
+    args = (residual, fn, hc_scale, hc_base, 1e-6, 1e-6, 1e-6, 2.0, 20)
+    post, comb, y = op(*args, norm_weight=norm_weight, norm_eps=norm_eps)
+
+    torch.testing.assert_close(post, expected_post)
+    torch.testing.assert_close(comb, expected_comb)
+    torch.testing.assert_close(y, expected_y)
+
+
+@pytest.mark.parametrize("has_norm", [False, True])
+def test_mhc_fused_post_pre_reapplies_input_norm(mhc_vllm_config, has_norm):
+    residual, fn, hc_scale, hc_base, weight = _mhc_inputs()
+    x = torch.randn(3, 8, dtype=torch.bfloat16)
+    post_mix, comb_mix, _ = mhc_pre_torch(residual, fn, hc_scale, hc_base, 1e-6, 1e-6, 1e-6, 2.0, 20)
+    norm_weight = weight if has_norm else None
+    norm_eps = 1e-5
+
+    expected_residual = mhc_post_torch(x, residual, post_mix, comb_mix)
+    expected_post, expected_comb, expected_y = mhc_pre_torch(
+        expected_residual, fn, hc_scale, hc_base, 1e-6, 1e-6, 1e-6, 2.0, 20
+    )
+    if has_norm:
+        expected_y = _rms_norm(expected_y, weight, norm_eps)
+
+    op = MHCFusedPostPreOp()
+    actual = op(
+        x,
+        residual,
+        post_mix,
+        comb_mix,
+        fn,
+        hc_scale,
+        hc_base,
+        1e-6,
+        1e-6,
+        1e-6,
+        2.0,
+        20,
+        norm_weight=norm_weight,
+        norm_eps=norm_eps,
+    )
+    for value, expected in zip(actual, (expected_residual, expected_post, expected_comb, expected_y)):
+        torch.testing.assert_close(value, expected)

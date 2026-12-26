@@ -1,6 +1,6 @@
 import torch
 import torch.nn.functional as F
-from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, PAD_SLOT_ID
 
 
 def causal_conv1d_ref(
@@ -56,26 +56,36 @@ def causal_conv1d_fn(
     x: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor | None = None,
-    activation: str | None = "silu",
     conv_states: torch.Tensor | None = None,
-    has_initial_state: torch.Tensor | None = None,
-    cache_indices: torch.Tensor | None = None,
     query_start_loc: torch.Tensor | None = None,
+    cache_indices: torch.Tensor | None = None,
+    has_initial_state: torch.Tensor | None = None,
+    activation: str | None = "silu",
     pad_slot_id: int = PAD_SLOT_ID,
+    null_block_id: int | None = NULL_BLOCK_ID,
+    metadata=None,
+    validate_data: bool = False,
 ):
     """
     PyTorch implementation of causal_conv1d_fn.
+
+    Rows whose cache index is ``pad_slot_id`` or ``null_block_id`` are skipped
+    without touching ``conv_states``; their output positions are zero-filled to
+    keep the input token layout. ``metadata`` only carries the chunk schedule
+    precomputed from ``query_start_loc`` (derived here directly), and
+    ``validate_data`` only guards the CUDA launch.
 
     Args:
         x: (dim, cu_seq_len) for varlen
         weight: (dim, width)
         bias: (dim,)
-        activation: str
         conv_states: (..., dim, width - 1)
-        has_initial_state: (batch) bool
-        cache_indices: (batch) int32
         query_start_loc: (batch + 1) int32
+        cache_indices: (batch) int32
+        has_initial_state: (batch) bool
+        activation: str
         pad_slot_id: int
+        null_block_id: int or None
 
     Returns:
         out: (batch, dim, seqlen)
@@ -134,8 +144,11 @@ def causal_conv1d_fn(
 
     out_chunks = []
     for i, x_s in enumerate(splits):
+        if x_s.shape[-1] == 0:
+            continue
         cache_idx = int(cache_indices[i].item())
-        if cache_idx == pad_slot_id:
+        if cache_idx == pad_slot_id or (null_block_id is not None and cache_idx == null_block_id):
+            out_chunks.append(x_s.new_zeros(x_s.shape))
             continue
 
         state = conv_states[cache_idx]
@@ -165,10 +178,21 @@ def causal_conv1d_update(
     conv_state_indices: torch.Tensor | None = None,
     num_accepted_tokens: torch.Tensor | None = None,
     query_start_loc: torch.Tensor | None = None,
+    max_query_len: int = -1,
+    null_block_id: int | None = NULL_BLOCK_ID,
+    validate_data: bool = False,
+    out: torch.Tensor | None = None,
+    enable_pdl: bool = False,
     pad_slot_id: int = PAD_SLOT_ID,
 ):
     """
     PyTorch implementation of causal_conv1d_update.
+
+    Rows whose state index is ``pad_slot_id`` or ``null_block_id`` are skipped,
+    as are empty varlen rows. ``max_query_len``, ``validate_data`` and
+    ``enable_pdl`` only configure the CUDA launch. ``pad_slot_id`` is
+    Ascend-only and kept last. When ``out`` is passed the result is written
+    into it; otherwise a new tensor is returned and ``x`` is not modified.
 
     Args:
         x: Input tensor
@@ -179,6 +203,8 @@ def causal_conv1d_update(
         conv_state_indices: (batch,) int32
         num_accepted_tokens: (batch,) int32
         query_start_loc: (batch + 1,) int32
+        null_block_id: int or None
+        out: optional preallocated output tensor
         pad_slot_id: int
 
     Returns:
@@ -190,6 +216,11 @@ def causal_conv1d_update(
         assert activation in ["silu", "swish"]
 
     original_x_dtype = x.dtype
+    if out is not None:
+        if out.shape != x.shape:
+            raise ValueError(f"`out` shape {tuple(out.shape)} must match `x` shape {tuple(x.shape)}.")
+        if out.dtype != original_x_dtype or out.device != x.device:
+            raise ValueError("`out` must have the same dtype and device as the input `x`.")
     x = x.to(conv_state.dtype)
 
     feature_dim = x.shape[-1] if query_start_loc is None else x.shape[1]
@@ -217,12 +248,12 @@ def causal_conv1d_update(
             f"causal_conv1d_update: conv_state too short, need >= {state_len}, got {conv_state.shape[-1]}"
         )
 
-    out = x.clone()
+    result = x.clone()
 
     def _select_state(i: int) -> torch.Tensor | None:
         if conv_state_indices is not None:
             idx = int(conv_state_indices[i].item())
-            if idx == pad_slot_id:
+            if idx == pad_slot_id or (null_block_id is not None and idx == null_block_id):
                 return None
             state = conv_state[idx]
         else:
@@ -259,7 +290,7 @@ def causal_conv1d_update(
                         continue
                     seq_tokens = seq_tokens[:accepted]
                 out_i = _run_one(seq_tokens, state)
-                out[i : i + out_i.shape[0]] = out_i
+                result[i : i + out_i.shape[0]] = out_i
         else:
             batch = x.shape[0]
             for i in range(batch):
@@ -273,7 +304,7 @@ def causal_conv1d_update(
                         continue
                     seq_tokens = seq_tokens[:accepted]
                 out_i = _run_one(seq_tokens, state)
-                out[i, : out_i.shape[0]] = out_i
+                result[i, : out_i.shape[0]] = out_i
     else:
         assert conv_state_indices is not None
         batch = conv_state_indices.size(0)
@@ -292,6 +323,10 @@ def causal_conv1d_update(
                     continue
                 seq_tokens = seq_tokens[:accepted]
             out_i = _run_one(seq_tokens, state)
-            out[start : start + out_i.shape[0]] = out_i
+            result[start : start + out_i.shape[0]] = out_i
 
-    return out.to(original_x_dtype)
+    result = result.to(original_x_dtype)
+    if out is not None:
+        out.copy_(result)
+        return out
+    return result

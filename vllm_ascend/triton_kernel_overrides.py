@@ -78,6 +78,8 @@ from importlib.util import find_spec
 from typing import Any
 
 from vllm_ascend.logger import init_logger_ascend
+from vllm_ascend.ops.causal_conv1d import causal_conv1d_fn, causal_conv1d_update
+from vllm_ascend.ops.fused_qk_rmsnorm import fused_q_kv_rmsnorm
 from vllm_ascend.ops.triton.apply_grammar_bitmask import apply_grammar_bitmask_npu
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 from vllm_ascend.ops.triton.hy_v4_flash.build_dfly_reuse_indices import build_dfly_reuse_indices_kernel
@@ -148,6 +150,14 @@ def _xpress_kernel_overrides() -> dict[str, Callable[..., Any]]:
         "vllm.v1.worker.gpu.spec_decode.xpress.kernels.fused_add_argmax_to_blk": fused_add_argmax_to_blk,
     }
 
+
+# Shared entries that 310P registers too: its hook skips the full table but
+# keeps the overrides the retired patch installed under HAS_TRITON.
+_SHARED_KERNEL_OVERRIDES: dict[str, Callable[..., Any]] = {
+    "vllm.model_executor.layers.mamba.ops.causal_conv1d.causal_conv1d_fn": causal_conv1d_fn,
+    "vllm.model_executor.layers.mamba.ops.causal_conv1d.causal_conv1d_update": causal_conv1d_update,
+    "vllm.models.common.ops.fused_qk_rmsnorm.fused_q_kv_rmsnorm": fused_q_kv_rmsnorm,
+}
 
 TRITON_KERNEL_OVERRIDES: dict[str, Callable[..., Any]] = {
     **_xpress_kernel_overrides(),
@@ -233,6 +243,13 @@ TRITON_KERNEL_OVERRIDES: dict[str, Callable[..., Any]] = {
     _TOP_K_TOP_P_TARGET: apply_top_k_top_p,
     "vllm.v1.worker.gpu.structured_outputs._apply_grammar_bitmask_kernel": apply_grammar_bitmask_npu,
     "vllm.v1.worker.mamba_utils.precopy_mamba_align_fused_kernel": precopy_mamba_align_fused_kernel,
+    # ---- vllm.model_executor / vllm.models ---------------------------------
+    # The upstream causal_conv1d kernels and the fused Q/K RMSNorm kernel
+    # reference tl.extra.cuda.gdc_wait, which Ascend Triton rejects at
+    # compile time even when launch_pdl is False. Neither has a backend
+    # dispatch path upstream yet.
+    # TODO: Remove when upstream dispatches these kernels per backend.
+    **_SHARED_KERNEL_OVERRIDES,
     # ---- vllm.third_party.flash_linear_attention.* ------------------------
     # chunk_gated_delta_rule is defined in ops/chunk.py; the ops package
     # re-exports it and the olmo/qwen GDN layers import that copy. The
@@ -322,6 +339,14 @@ def register_triton_kernels() -> None:
         "Registered %d NPU Triton kernel overrides",
         len(overrides),
     )
+
+
+@functools.cache
+def register_shared_kernel_overrides() -> None:
+    """Register the shared overrides on 310P, which skips the full table."""
+    from vllm.triton_utils.dispatcher import register_kernels
+
+    register_kernels(_SHARED_KERNEL_OVERRIDES)
 
 
 def kernels_registered() -> bool:

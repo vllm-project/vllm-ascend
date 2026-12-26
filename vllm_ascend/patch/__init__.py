@@ -582,43 +582,6 @@
 #      Route NPU inputs to the Ascend gather using the context's table pointers
 #      and output. Remove when the upstream method and kernel support NPU.
 #
-# ** 12. File: worker/patch_ascend_ops.py**
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.model_executor.layers.mamba.ops.causal_conv1d.causal_conv1d_update`,
-#      `vllm.model_executor.layers.mamba.ops.causal_conv1d.causal_conv1d_fn`
-#    Why:
-#       The upstream CUDA causal_conv1d kernels use `tl.extra.cuda.gdc_wait`,
-#       which Ascend Triton does not provide.
-#    How：
-#       Rebind the two upstream symbols to the PyTorch implementations in
-#       `vllm_ascend.ops.causal_conv1d`, dropping the CUDA-only block-table and
-#       spec-decode kwargs those implementations do not accept.
-#    Future Plan:
-#       Remove this patch once upstream exposes a backend-dispatch hook for the
-#       causal_conv1d kernels.
-#
-#   2. `vllm.models.common.ops.fused_q_kv_rmsnorm`
-#    Why:
-#       The NVIDIA fused Q/K RMSNorm Triton kernel also references
-#       `tl.extra.cuda.gdc_wait`, absent on Ascend.
-#    How：
-#       Rebind the symbol (and every module that captured it via a from-import,
-#       e.g. the GLM-5.3-Flash vision tower) to a `torch_npu.npu_rms_norm`
-#       implementation with the same math.
-#    Future Plan:
-#       Remove this patch once Ascend Triton can compile the upstream kernel or
-#       upstream dispatches the op per backend.
-#
-#   3. `vllm.model_executor.layers.mhc.MHCPreOp.forward_oot/forward_native`,
-#      `vllm.model_executor.layers.mhc.MHCFusedPostPreOp.forward_oot/forward_native`
-#    Why:
-#       The torch mHC pre path ignores `norm_weight`/`norm_eps`, so the layer
-#       input RMSNorm fused by the tilelang CUDA kernel would be dropped.
-#    How：
-#       Reapply the RMSNorm on top of `mhc_pre_torch`/`mhc_post_torch`.
-#    Future Plan:
-#       Remove this patch once the torch mHC kernels honour norm_weight/norm_eps.
-#
 # ** 14. File: worker/patch_qwen3_5.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.model_executor.models.qwen3_5.Qwen3_5GatedDeltaNet._forward_core`
