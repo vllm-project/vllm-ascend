@@ -436,6 +436,7 @@ def test_quant_flashmla_prefill_reads_fp8_history_across_pages(monkeypatch):
         _reorg_kvcache=lambda k, v, **_: (k, v),
         kv_b_proj=project,
     )
+    impl._load_context_chunk = AscendMLAImpl._load_context_chunk.__get__(impl)
     q_nope = torch.randn(2, heads, head_dim, generator=generator).bfloat16().to(device)
     q_pe = torch.randn(2, heads, rope_dim, generator=generator).bfloat16().to(device)
     prefix = torch.zeros_like(q_nope)

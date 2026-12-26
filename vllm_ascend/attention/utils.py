@@ -665,9 +665,11 @@ def split_decodes_and_prefills(
     num_tokens = common_attn_metadata.num_actual_tokens
     query_start_loc = common_attn_metadata.query_start_loc_cpu
 
-    # PD D + RecomputeScheduler: num_computed may be N-1 after KV recv while
-    # this step is MTP decode (max_query_len <= threshold).
-    if is_pd_decode_recompute_scheduler_enabled():
+    # PCP marks last-token recomputes as decode before partitioning. A short
+    # local query can still be a fragment of a longer prefill.
+    if getattr(common_attn_metadata, "pcp_partitioned", False):
+        treat_short_extends_as_decodes = False
+    elif is_pd_decode_recompute_scheduler_enabled():
         treat_short_extends_as_decodes = True
 
     if (

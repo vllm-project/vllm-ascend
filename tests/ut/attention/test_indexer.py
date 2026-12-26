@@ -272,8 +272,10 @@ def test_sfa_indexer_metadata_builder_preserves_pcp_decode_boundary(
     assert metadata.num_decode_tokens == expected_decode_tokens
 
 
-@pytest.mark.parametrize("pcp_size,dcp_size", [(2, 2), (1, 8)])
-@pytest.mark.parametrize("pd_decode_recompute,expected_decode_tokens", [(False, 0), (True, 2)])
+@pytest.mark.parametrize(
+    "pcp_size,dcp_size,pd_decode_recompute,expected_decode_tokens",
+    [(2, 2, False, 0), (2, 2, True, 0), (1, 8, False, 0), (1, 8, True, 2)],
+)
 @patch("vllm_ascend.attention.indexer.get_ascend_config")
 @patch("vllm_ascend.attention.indexer.get_cos_and_sin_mla")
 def test_sfa_indexer_metadata_builder_preserves_rescheduled_prefill_boundary(
@@ -297,11 +299,11 @@ def test_sfa_indexer_metadata_builder_preserves_rescheduled_prefill_boundary(
         "vllm_ascend.attention.indexer.is_pd_decode_recompute_scheduler_enabled",
         return_value=pd_decode_recompute,
     ):
-        common.pcp_context = _make_decode_pcp_context()
+        common.pcp_context = _make_decode_pcp_context() if pcp_size > 1 else None
         metadata = _make_builder(pcp_size=pcp_size, dcp_size=dcp_size).build(0, common)
 
-    # Short rescheduled prefills remain prefills unless the PD decode
-    # recompute scheduler intentionally treats them as decode requests.
+    # PCP marks last-token recomputes before partitioning. A local one-token
+    # fragment still marked as prefill must participate in the KV gather.
     assert metadata.num_decode_tokens == expected_decode_tokens
 
 
