@@ -265,22 +265,36 @@ def _parse_int_config(value: Any, name: str) -> int:
         raise TypeError(f"{name} must be an integer, got {value!r}") from err
 
 
-def get_layerwise_cache_indices(
-    specs: Mapping[str, KVCacheSpec], base_layers: int, checkpoint_layers: int | None
+def get_cache_layer_indices(
+    specs: Mapping[str, KVCacheSpec],
+    base_layers: int,
+    hf_config: Any,
 ) -> dict[str, int]:
-    # GLM loop MTP retains the checkpoint index in its runtime cache names.
-    # The companion indexer can lack the draft flag even when its MLA is marked.
-    draft_owners = set()
-    if checkpoint_layers is not None:
-        draft_owners = {
-            name.partition(".self_attn.")[0] for name, spec in specs.items() if getattr(spec, "is_draft", False)
-        }
+    """Map every cache entry to its execution layer."""
+    indices = get_loop_layer_indices(specs, base_layers, hf_config)
+    if indices:
+        return indices
+    return {name: get_physical_layer_index(name, base_layers) for name in specs}
+
+
+def get_loop_layer_indices(
+    specs: Mapping[str, KVCacheSpec],
+    base_layers: int,
+    hf_config: Any,
+) -> dict[str, int]:
+    """Map all cache entries for an expanded loop. An empty map keeps the default lookup."""
+    checkpoint_layers = getattr(hf_config, "loop_physical_num_hidden_layers", None)
+    if checkpoint_layers is None or checkpoint_layers == base_layers:
+        return {}
 
     indices = {}
     for name, spec in specs.items():
-        is_draft = getattr(spec, "is_draft", False) or (
-            isinstance(spec, AscendSFAIndexerCacheSpec) and name.partition(".self_attn.")[0] in draft_owners
-        )
+        is_draft = getattr(spec, "is_draft", False)
+        # MRV2 can build the indexer spec before marking the MLA layer as draft.
+        # Use the MLA's draft flag so both entries map to the same execution layer after loop expansion.
+        if not is_draft and isinstance(spec, AscendSFAIndexerCacheSpec) and name.endswith(".indexer.k_cache"):
+            main_name = name.removesuffix(".indexer.k_cache") + ".attn"
+            is_draft = getattr(specs.get(main_name), "is_draft", False)
         indices[name] = get_physical_layer_index(
             name, base_layers, checkpoint_layers=checkpoint_layers if is_draft else None
         )
