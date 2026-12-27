@@ -16,6 +16,7 @@ from vllm.v1.hisparse.backend import HiSparseBackend
 from vllm_ascend.utils import get_aux_stream, vllm_version_is
 
 if TYPE_CHECKING:
+    from vllm.config import VllmConfig
     from vllm.v1.hisparse.runtime import HiSparseIndexGroup, HiSparseRuntime
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
@@ -86,7 +87,7 @@ def _allocate_attention_lengths(runtime: HiSparseRuntime) -> tuple[torch.Tensor,
 
 
 @torch.inference_mode(False)
-def prepare_hisparse_workspaces(forward_context: dict[str, Any]) -> None:
+def prepare_hisparse_workspaces(forward_context: dict[str, Any], *, vllm_config: VllmConfig | None = None) -> None:
     """Create real next-binding storage before Worker memory profiling.
 
     Core fixes group geometry when loading the model. Retain one scratch owner
@@ -96,12 +97,24 @@ def prepare_hisparse_workspaces(forward_context: dict[str, Any]) -> None:
     from vllm.v1.worker.workspace import current_workspace_manager
 
     prefetch_groups: dict[torch.device, list[HiSparseIndexGroup]] = {}
+    leaders = []
     for layer in forward_context.values():
         cache = getattr(layer, "hisparse_cache", None)
         if cache is None:
             continue
         runtime = cache.runtime
         group = runtime.index_group
+        if runtime is group.leader:
+            # Re-profiling may disable FULL graphs or switch the workspace manager.
+            # Restore the SyncLaunch producer in case an earlier fallback switched copy_stream.
+            producer = getattr(group, "_ascend_urma_producer_stream", None)
+            if producer is not None:
+                group.copy_stream = producer
+            group._ascend_urma_bank = None
+            group._ascend_urma_profiled = False
+            leaders.append(cache)
+            if getattr(group.leader, "_ascend_c8_cache", None) is not None and group.followers:
+                prefetch_groups.setdefault(runtime.device, []).append(group)
         workspace = getattr(group, "_ascend_profiled_resolver", None)
         if workspace is None:
             # Identity, not shape, separates groups. The manager key does not
@@ -111,15 +124,20 @@ def prepare_hisparse_workspaces(forward_context: dict[str, Any]) -> None:
                 key, lambda runtime=runtime: _allocate_resolver_workspace(runtime)
             )
             group._ascend_profiled_resolver = workspace
-            if getattr(group.leader, "_ascend_c8_cache", None) is not None and group.followers:
-                prefetch_groups.setdefault(runtime.device, []).append(group)
         if not hasattr(runtime, "_ascend_profiled_cache_ops"):
             runtime._ascend_profiled_cache_ops = workspace, _allocate_attention_lengths(runtime)
+
+    # Reserve optional banks only after all mandatory per-group storage is in place.
+    if leaders and vllm_config is not None:
+        from vllm_ascend.hisparse.urma_group import prepare_urma_descriptor_banks
+
+        prepare_urma_descriptor_banks(leaders, vllm_config, current_workspace_manager())
 
     for device, groups in prefetch_groups.items():
         stream = get_aux_stream(device, "hisparse_prefetch")
         for group in groups:
-            group.copy_stream = stream
+            if getattr(group, "_ascend_urma_bank", None) is None:
+                group.copy_stream = stream
 
 
 def ensure_hisparse_prefetch_streams(forward_context: dict[str, Any]) -> None:
@@ -137,7 +155,11 @@ def ensure_hisparse_prefetch_streams(forward_context: dict[str, Any]) -> None:
         if id(group) in seen:
             continue
         seen.add(id(group))
-        if getattr(group.leader, "_ascend_c8_cache", None) is not None and group.followers:
+        if (
+            getattr(group.leader, "_ascend_c8_cache", None) is not None
+            and group.followers
+            and getattr(group, "_ascend_urma_bank", None) is None
+        ):
             prefetch_groups.setdefault(runtime.device, []).append(group)
     for device, groups in prefetch_groups.items():
         stream = get_aux_stream(device, "hisparse_prefetch", avoid_current=True)
@@ -264,6 +286,10 @@ class AscendHiSparseBackend(HiSparseBackend):
             _bind_overlap_host_cache(runtime, ops)
         if prepared is not None:
             del runtime._ascend_profiled_cache_ops
+        if getattr(ops.host_mapping, "_urma_pool", None) is not None:
+            from vllm_ascend.hisparse.urma_group import bind_urma_group
+
+            bind_urma_group(runtime, ops)
         return ops
 
     def validate_kv_cache_config(self, kv_cache_config: KVCacheConfig) -> None:

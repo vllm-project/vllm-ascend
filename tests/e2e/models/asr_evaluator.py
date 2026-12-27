@@ -1,14 +1,13 @@
 import io
 import os
 import string
-from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import jiwer  # type: ignore[import-untyped]
 import numpy as np
 import pytest
 import scipy.io.wavfile as wav_io  # type: ignore[import-untyped]
 import soundfile as sf  # type: ignore[import-untyped]
-import yaml
 from datasets import Audio
 from jinja2 import Environment, FileSystemLoader
 from modelscope.msdatasets import MsDataset  # type: ignore[import-untyped]
@@ -16,38 +15,15 @@ from vllm.utils.network_utils import get_open_port
 
 from tests.e2e.conftest import RemoteOpenAIServer
 
-# Allow up to 10% relative deviation from the declared ground-truth WER.
-# ASR results have higher variance than classification tasks, so we use a
-# more generous tolerance than the 5% used in test_lm_eval_correctness.py.
+if TYPE_CHECKING:
+    from tests.e2e.models.conftest import EnvConfig
+
+# Allow up to 3% relative degradation from the configured WER.
 RTOL = 0.03
 
 TEST_DIR = os.path.dirname(__file__)
 
 _PUNCT_TABLE = str.maketrans("", "", string.punctuation)
-
-
-@dataclass
-class EnvConfig:
-    vllm_version: str
-    vllm_commit: str
-    vllm_ascend_version: str
-    vllm_ascend_commit: str
-    cann_version: str
-    torch_version: str
-    torch_npu_version: str
-
-
-@pytest.fixture
-def env_config() -> EnvConfig:
-    return EnvConfig(
-        vllm_version=os.getenv("VLLM_VERSION", "unknown"),
-        vllm_commit=os.getenv("VLLM_COMMIT", "unknown"),
-        vllm_ascend_version=os.getenv("VLLM_ASCEND_VERSION", "unknown"),
-        vllm_ascend_commit=os.getenv("VLLM_ASCEND_COMMIT", "unknown"),
-        cann_version=os.getenv("CANN_VERSION", "unknown"),
-        torch_version=os.getenv("TORCH_VERSION", "unknown"),
-        torch_npu_version=os.getenv("TORCH_NPU_VERSION", "unknown"),
-    )
 
 
 def build_serve_args(eval_config: dict) -> list[str]:
@@ -123,7 +99,7 @@ def generate_asr_report(
     eval_config: dict,
     report_data: dict,
     report_dir: str,
-    env_config: EnvConfig,
+    env_config: "EnvConfig",
 ) -> None:
     """Write a Markdown accuracy report using the same Jinja2 template as lm_eval tests."""
     env = Environment(loader=FileSystemLoader(TEST_DIR))
@@ -171,19 +147,18 @@ def generate_asr_report(
         f.write(report_content)
 
 
-def test_asr_eval_param(config_filename, tp_size, report_dir, env_config):
-    """Parametrised ASR accuracy test driven by a YAML config file.
+def test_asr_eval_param(eval_config, tp_size, report_dir, env_config):
+    model_type = eval_config.get("model_type", "vllm")
+    if model_type != "vllm-asr":
+        pytest.skip(f"Skipping model_type={model_type} in the ASR evaluator")
+    evaluate_asr(eval_config, tp_size, report_dir, env_config)
 
-    Skips automatically when the config's model_type is not "vllm-asr".
-    """
-    eval_config = yaml.safe_load(config_filename.read_text(encoding="utf-8"))
 
-    if eval_config.get("model_type", "vllm") != "vllm-asr":
-        pytest.skip(f"Skipping non-ASR config (model_type={eval_config.get('model_type', 'vllm')})")
-
+def evaluate_asr(eval_config: dict, tp_size: str, report_dir: str, env_config: "EnvConfig") -> None:
+    """Check speech recognition word error rates against the configured thresholds."""
     model_name: str = eval_config["model_name"]
     language: str = eval_config.get("language", "en")
-    limit: int | None = eval_config.get("limit", None)
+    limit: int | None = eval_config.get("limit")
     batch_size: int = eval_config.get("batch_size", 8)
 
     # Build serve args, letting --tp-size CLI flag override the YAML value.
