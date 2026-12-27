@@ -33,11 +33,8 @@ from vllm_ascend.attention.dsa_attn_kv_plan import (
     is_a5_bf16_kv_enabled,
     write_dsa_cache,
 )
-from vllm_ascend.attention.kv_cache_interface import (
-    AscendMLAAttentionSpec,
-    DSACacheSpec,
-    KVCacheViewMixin,
-)
+from vllm_ascend.attention.kv_cache_binding import KVCacheViewMixin
+from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, DSACacheSpec
 from vllm_ascend.attention.mixed_quant_sparse_flash_mla import (
     mixed_quant_sparse_flash_mla_metadata_fp8,
     mixed_quant_sparse_flash_mla_metadata_turboquant,

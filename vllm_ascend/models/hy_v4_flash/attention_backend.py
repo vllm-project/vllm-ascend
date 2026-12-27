@@ -18,7 +18,7 @@ from vllm.triton_utils import HAS_TRITON
 from vllm.v1.attention.backend import AttentionCGSupport, AttentionMetadataBuilder
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_ascend.attention.kv_cache_interface import KVCacheViewMixin
+from vllm_ascend.attention.kv_cache_binding import KVCacheViewMixin
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES

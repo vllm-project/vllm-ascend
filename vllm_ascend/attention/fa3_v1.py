@@ -7,7 +7,7 @@ from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackendImpl,
     AscendAttentionMetadataBuilder,
 )
-from vllm_ascend.attention.kv_cache_interface import KVCacheViewMixin
+from vllm_ascend.attention.kv_cache_binding import KVCacheViewMixin
 
 
 class AscendFABackend(KVCacheViewMixin, AttentionBackend):

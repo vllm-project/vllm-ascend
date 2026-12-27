@@ -608,7 +608,7 @@ class MooncakeSFAPullRecvingThread(MooncakePullRecvingThread):
 class MooncakeSFAConnectorWorker(MooncakePullConnectorWorker):
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor | list[torch.Tensor]]) -> None:
         """Project SFA cache views before entering the shared registration lifecycle."""
-        from vllm_ascend.attention.kv_cache_interface import resolve_connector_kv_caches
+        from vllm_ascend.attention.kv_cache_binding import resolve_connector_kv_caches
 
         forward_context = getattr(
             getattr(getattr(self, "vllm_config", None), "compilation_config", None),

@@ -26,11 +26,8 @@ from tests.kv_cache_utils import allocate_cache
 from tests.ut.cache_fixtures import make_cache_group
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
-from vllm_ascend.attention.kv_cache_interface import (
-    AscendMLAAttentionSpec,
-    AscendSFAIndexerCacheSpec,
-    SFACacheBackendMixin,
-)
+from vllm_ascend.attention.kv_cache_binding import SFACacheBackendMixin
+from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.distributed.kv_transfer.utils.utils import allocate_transfer_buffer

@@ -631,7 +631,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         kv_caches: dict[str, torch.Tensor | list[torch.Tensor]],
     ) -> None:
         """Register configured KV cache allocations and publish metadata."""
-        from vllm_ascend.attention.kv_cache_interface import resolve_connector_kv_caches
+        from vllm_ascend.attention.kv_cache_binding import resolve_connector_kv_caches
 
         forward_context = getattr(
             getattr(getattr(self, "vllm_config", None), "compilation_config", None),

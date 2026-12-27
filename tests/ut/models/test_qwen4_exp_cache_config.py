@@ -1890,7 +1890,7 @@ def test_qsa_indexer_uses_contiguous_components_only_for_quantized_compressed() 
     # Layerwise cross-group reuse of single-component raw or BF16 compressed
     # caches must stay on the unified allocation path rather than tripping
     # _has_contiguous_cache_in_cross_group_slot.
-    from vllm_ascend.attention.kv_cache_interface import uses_contiguous_cache_components
+    from vllm_ascend.attention.kv_cache_binding import uses_contiguous_cache_components
 
     assert not uses_contiguous_cache_components(AscendQSAIndexerBackend, raw_spec)
     assert not uses_contiguous_cache_components(AscendQSACompressedKeyBackend, bf16_compressed)

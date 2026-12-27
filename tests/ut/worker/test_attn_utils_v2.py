@@ -73,14 +73,13 @@ from vllm_ascend.attention.dsa_v1 import (
     AscendDSASWABackend,
 )
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionBackend
+from vllm_ascend.attention.kv_cache_binding import KVCacheViewMixin, SFACacheBackendMixin
 from vllm_ascend.attention.kv_cache_interface import (
     AscendGQASpec,
     AscendMiniMaxM3Int8CacheSpec,
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
     CircularBufferSpec,
-    KVCacheViewMixin,
-    SFACacheBackendMixin,
     create_cache_component_views,
 )
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention, AscendMLABackend, AscendMLAImpl
@@ -521,8 +520,8 @@ def test_runner_pages_and_layer_views_share_block_copies(monkeypatch, padding, p
         assert layer.bind_kv_cache.call_args.args[0] is layer.kv_cache
     assert context["target"].kv_cache is context["alias"].kv_cache
     assert result["target"] is context["target"].kv_cache is page
-    from vllm_ascend.attention.kv_cache_interface import bind_ascend_kv_caches
-    from vllm_ascend.worker.kv_cache_placement import sync_contiguous_plane_copy_views
+    from vllm_ascend.attention.kv_cache_binding import bind_ascend_kv_caches
+    from vllm_ascend.worker.v2.kv_cache_init import sync_contiguous_plane_copy_views
 
     context["target"].get_attn_backend = lambda: AscendAttentionBackend
     copy_views: dict[str, tuple[torch.Tensor, ...]] = {}

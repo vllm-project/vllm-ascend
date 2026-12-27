@@ -1497,7 +1497,7 @@ def test_state_uses_one_ring_page_and_block_table_entry(config, runtime):
 
 @pytest.mark.parametrize("packed", [False, True])
 def test_c2_ring_binding_preserves_compressor_and_connector_layout(config, runtime, monkeypatch, packed):
-    from vllm_ascend.attention.kv_cache_interface import bind_ascend_kv_caches, resolve_connector_kv_caches
+    from vllm_ascend.attention.kv_cache_binding import bind_ascend_kv_caches, resolve_connector_kv_caches
 
     monkeypatch.setattr("vllm_ascend.models.deepseek_v41.compressor.uses_a5_packed_cache", lambda: packed)
     runtime.scheduler_config.max_num_batched_tokens = 8

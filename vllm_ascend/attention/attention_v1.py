@@ -47,12 +47,8 @@ from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
 )
-from vllm_ascend.attention.kv_cache_interface import (
-    AscendGQASpec,
-    AscendPackedAttentionSpec,
-    KVCacheViewMixin,
-    is_dense_kv_spec,
-)
+from vllm_ascend.attention.kv_cache_binding import KVCacheViewMixin
+from vllm_ascend.attention.kv_cache_interface import AscendGQASpec, AscendPackedAttentionSpec, is_dense_kv_spec
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     _select_seq_lens,

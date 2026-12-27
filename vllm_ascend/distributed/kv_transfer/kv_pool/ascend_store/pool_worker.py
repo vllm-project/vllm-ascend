@@ -752,7 +752,7 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         return layout.get_host_num_blocks(name) if layout is not None else None
 
     def _resolve_store_caches(self, kv_caches):
-        from vllm_ascend.attention.kv_cache_interface import resolve_connector_kv_caches
+        from vllm_ascend.attention.kv_cache_binding import resolve_connector_kv_caches
 
         # A Core page can span separate K and V planes. Derive transfer
         # addresses and strides from the same views that attention writes.

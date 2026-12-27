@@ -138,12 +138,7 @@ from vllm_ascend.utils import (
     vllm_version_is,
 )
 from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
-from vllm_ascend.worker.kv_cache_placement import (
-    ascend_kv_cache_init,
-    expand_layerwise_aliases,
-    get_layer_kv_cache_specs,
-    sync_contiguous_plane_copy_views,
-)
+from vllm_ascend.worker.kv_cache_placement import expand_layerwise_aliases, get_layer_kv_cache_specs
 from vllm_ascend.worker.utils import disable_compilation
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.attn_metadata import (
@@ -153,6 +148,7 @@ from vllm_ascend.worker.v2.attn_metadata import (
 )
 from vllm_ascend.worker.v2.eplb import AscendEPLBController
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers, mamba_prefill_checkpoint_fields
+from vllm_ascend.worker.v2.kv_cache_init import ascend_kv_cache_init, sync_contiguous_plane_copy_views
 from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector, needs_mamba_state_copy_after_load
 from vllm_ascend.worker.v2.kvpp import KVPPRuntime
 from vllm_ascend.worker.v2.model_states import get_runner_model_state_cls

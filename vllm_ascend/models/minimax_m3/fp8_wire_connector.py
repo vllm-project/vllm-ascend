@@ -37,7 +37,7 @@ class MooncakeConnectorV2(MooncakePullConnector):
     def register_kv_caches(self, kv_caches):
         # Keep device code out of the scheduler process. MultiConnector passes
         # the same dictionary to every child, including the native FP8 store.
-        from vllm_ascend.attention.kv_cache_interface import resolve_connector_kv_caches
+        from vllm_ascend.attention.kv_cache_binding import resolve_connector_kv_caches
 
         from .fp8_wire import WireWriter
 

@@ -33,7 +33,7 @@ from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
 )
 from vllm_ascend.attention.indexer import AscendSFAIndexerCache
-from vllm_ascend.attention.kv_cache_interface import SFACacheBackendMixin
+from vllm_ascend.attention.kv_cache_binding import SFACacheBackendMixin
 from vllm_ascend.attention.sparse_flash_mla import (
     HIF8_QUANT_MODE,
     SMLA_QUANT_METADATA_SIZE,

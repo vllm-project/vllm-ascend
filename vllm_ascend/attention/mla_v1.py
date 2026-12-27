@@ -53,7 +53,8 @@ from vllm_ascend.attention.flashmla import (
     get_flashmla_ops,
     split_flashmla_requests,
 )
-from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, KVCacheViewMixin
+from vllm_ascend.attention.kv_cache_binding import KVCacheViewMixin
+from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.attention.mla_draft_window import MLADraftWindow
 from vllm_ascend.attention.utils import (
     ATTENTION_UPDATE_MAX_INPUTS,

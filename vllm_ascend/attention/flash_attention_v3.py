@@ -28,7 +28,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.context_parallel.common_cp import get_cp_max_num_reqs, get_pcp_num_replicated_tokens
-from vllm_ascend.attention.kv_cache_interface import KVCacheViewMixin
+from vllm_ascend.attention.kv_cache_binding import KVCacheViewMixin
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     is_pcp_enabled,

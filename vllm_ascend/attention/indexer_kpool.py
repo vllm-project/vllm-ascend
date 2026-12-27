@@ -44,11 +44,10 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
     get_sfa_pcp_global_metadata,
 )
 from vllm_ascend.attention.context_parallel.sharded_indexer import distributed_topk
+from vllm_ascend.attention.kv_cache_binding import KVCacheViewMixin, _resolve_page_layout
 from vllm_ascend.attention.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
     DSACacheSpec,
-    KVCacheViewMixin,
-    _resolve_page_layout,
     get_kv_cache_compression_ratio,
 )
 from vllm_ascend.attention.utils import (

@@ -1139,7 +1139,7 @@ def test_base_worker_abstract_contract() -> None:
 
 
 def test_connector_only_propagates_split_views_to_matching_raw_aliases():
-    from vllm_ascend.attention.kv_cache_interface import resolve_connector_kv_caches
+    from vllm_ascend.attention.kv_cache_binding import resolve_connector_kv_caches
 
     page = torch.zeros((4, 1, 16, 8))
     views = page.chunk(2, dim=-1)

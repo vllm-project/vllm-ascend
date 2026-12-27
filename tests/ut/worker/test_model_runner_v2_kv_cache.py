@@ -532,11 +532,42 @@ def test_mrv2_block_copy_preserves_segmented_mamba_storage():
     torch.testing.assert_close(num_committed, torch.tensor([1, 2, 1], dtype=torch.int32))
 
 
+def test_aligned_allocator_forwards_upstream_arguments_and_restores_after_error():
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
+    from vllm_ascend.worker.v2.kv_cache_init import ascend_kv_cache_init
+
+    original = MagicMock()
+    module = SimpleNamespace(init_kv_cache=original)
+    runtime = MagicMock()
+    device = torch.device("cpu")
+    config = MagicMock()
+    supplied = MagicMock()
+    with (
+        patch(
+            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout.is_hisparse_ascendstore_enabled",
+            return_value=False,
+        ),
+        patch("vllm_ascend.distributed.kv_transfer.utils.utils.allocate_transfer_buffer") as allocate,
+        pytest.raises(RuntimeError, match="init failed"),
+        ascend_kv_cache_init(module, runtime, config, device),
+    ):
+        module.init_kv_cache(kv_cache_config=config, device=device, allocate=None)
+        kwargs = original.call_args.kwargs
+        assert kwargs["kv_cache_config"] is config and kwargs["device"] == device
+        assert kwargs["allocate"](256) is allocate.return_value
+        allocate.assert_called_once_with(256, KV_CACHE_BUFFER_ALIGNMENT, device)
+
+        original.side_effect = RuntimeError("init failed")
+        module.init_kv_cache(config, attn_groups=(), allocate=supplied)
+    original.assert_called_with(config, attn_groups=(), allocate=supplied)
+    assert module.init_kv_cache is original
+
+
 def test_ascend_kv_cache_init_preserves_runner_tensors_and_exposes_split_views_to_connector():
     from types import SimpleNamespace
 
-    from vllm_ascend.attention.kv_cache_interface import bind_ascend_kv_caches, resolve_connector_kv_caches
-    from vllm_ascend.worker.kv_cache_placement import ascend_kv_cache_init, sync_contiguous_plane_copy_views
+    from vllm_ascend.attention.kv_cache_binding import bind_ascend_kv_caches, resolve_connector_kv_caches
+    from vllm_ascend.worker.v2.kv_cache_init import ascend_kv_cache_init, sync_contiguous_plane_copy_views
 
     page = torch.empty((2, 1, 4, 8), dtype=torch.bfloat16)
     split_views = (torch.empty((2, 4, 1, 4), dtype=torch.bfloat16), torch.empty((2, 4, 1, 4), dtype=torch.bfloat16))
@@ -609,7 +640,8 @@ def test_ascend_gqa_bind_kv_cache_preserves_head_major_layouts(layout_name, expe
     from vllm.v1.kv_cache_interface import KVCacheTensor, create_kv_cache_views
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
-    from vllm_ascend.attention.kv_cache_interface import AscendGQASpec, KVCacheViewMixin
+    from vllm_ascend.attention.kv_cache_binding import KVCacheViewMixin
+    from vllm_ascend.attention.kv_cache_interface import AscendGQASpec
 
     layout = KVCacheLayout[layout_name]
 
@@ -662,12 +694,12 @@ def test_ascend_cache_components_split_strided_2d_pages_with_offset():
 def test_bind_ascend_kv_caches_shares_layer_views_for_copy_and_transfer():
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
-    from vllm_ascend.attention.kv_cache_interface import (
-        AscendGQASpec,
+    from vllm_ascend.attention.kv_cache_binding import (
         KVCacheViewMixin,
         bind_ascend_kv_caches,
         resolve_connector_kv_caches,
     )
+    from vllm_ascend.attention.kv_cache_interface import AscendGQASpec
 
     spec = AscendGQASpec(
         block_size=128,
@@ -707,7 +739,7 @@ def test_bind_ascend_kv_caches_shares_layer_views_for_copy_and_transfer():
 
 
 def test_component_plane_overlap_is_indexed_once_per_binding():
-    from vllm_ascend.attention import kv_cache_interface as cache
+    from vllm_ascend.attention import kv_cache_binding as cache
 
     decisions = {}
     pages = torch.empty(2, 64, dtype=torch.uint8)
@@ -762,8 +794,8 @@ def test_layout_policies_use_single_priority_order():
 
 
 def test_sync_contiguous_plane_copy_views_maps_distinct_kernel_view():
-    from vllm_ascend.attention.kv_cache_interface import bind_ascend_kv_caches
-    from vllm_ascend.worker.kv_cache_placement import sync_contiguous_plane_copy_views
+    from vllm_ascend.attention.kv_cache_binding import bind_ascend_kv_caches
+    from vllm_ascend.worker.v2.kv_cache_init import sync_contiguous_plane_copy_views
 
     # Simulate Core keeping the manager page (3 blocks of 1024 bytes) while
     # handing the layer an as_strided kernel view (6 blocks of 512 bytes).

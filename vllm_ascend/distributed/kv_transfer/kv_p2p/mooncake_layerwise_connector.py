@@ -1326,7 +1326,7 @@ class MooncakeLayerwiseConnectorWorker:
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         """Register the KV Cache data."""
-        from vllm_ascend.attention.kv_cache_interface import resolve_connector_kv_caches
+        from vllm_ascend.attention.kv_cache_binding import resolve_connector_kv_caches
 
         context = getattr(getattr(self.vllm_config, "compilation_config", None), "static_forward_context", None)
         kv_caches = resolve_connector_kv_caches(kv_caches, context)

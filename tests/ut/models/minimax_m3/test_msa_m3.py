@@ -4737,10 +4737,7 @@ def test_sparse_backend_preserves_hnd_transfer_views_for_mooncake() -> None:
     from vllm.v1.kv_cache_layout import KVCacheLayout
     from vllm.v1.worker.utils import clear_layer_kv_caches
 
-    from vllm_ascend.attention.kv_cache_interface import (
-        bind_ascend_kv_caches,
-        resolve_connector_kv_caches,
-    )
+    from vllm_ascend.attention.kv_cache_binding import bind_ascend_kv_caches, resolve_connector_kv_caches
     from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 
     spec = AttentionSpec(block_size=128, num_kv_heads=2, head_size=64, dtype=torch.bfloat16)
@@ -4801,7 +4798,7 @@ def test_compact_a8c4_accepts_single_head_transposed_hnd_view() -> None:
 
 @pytest.mark.parametrize("layout", ["LBHNC", "LBNHC"])
 def test_fp8_wire_connector_resolves_raw_4d_pages_before_prepare(layout, monkeypatch: pytest.MonkeyPatch) -> None:
-    from vllm_ascend.attention.kv_cache_interface import bind_ascend_kv_caches
+    from vllm_ascend.attention.kv_cache_binding import bind_ascend_kv_caches
     from vllm_ascend.models.minimax_m3 import fp8_wire, fp8_wire_connector
 
     spec = AttentionSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.float8_e4m3fn)

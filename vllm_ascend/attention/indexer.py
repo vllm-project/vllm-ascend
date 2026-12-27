@@ -47,7 +47,8 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
     get_sfa_pcp_global_metadata,
 )
 from vllm_ascend.attention.context_parallel.sharded_indexer import use_local_topk_output
-from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec, SFACacheBackendMixin
+from vllm_ascend.attention.kv_cache_binding import SFACacheBackendMixin
+from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     has_requests_to_run_as_prefill,
