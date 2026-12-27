@@ -10,7 +10,7 @@ from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp as _dispatch_cg_
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
-from vllm_ascend.utils import pad_num_tokens
+from vllm_ascend.utils import pad_num_tokens, vllm_version_is
 from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
 
 
@@ -240,18 +240,18 @@ def initialize_kv_cache(
         self.kv_connector = upstream.get_kv_connector(
             self.vllm_config, self.kv_cache_config, kv_caches_dict, self.output_copy_stream
         )
-        # vLLM main carries routed-experts output through the AuxOutput
-        # connector, which the V2 NPUModelRunner relies on via super().
-        if vllm_version_is("0.35.0"):
+        # v0.36.0 hands the routed-experts AuxOutput connector back to the
+        # caller, which the V2 NPUModelRunner then initializes itself. Main
+        # attaches it to the runner and only reports whether it exists.
+        if vllm_version_is("0.36.0"):
             if self.vllm_config.aux_output_config.enabled:
                 if self.aux_output_connector is None:
-                    self.aux_output_connector = upstream.get_aux_output_connector(  # type: ignore[attr-defined]
+                    self.aux_output_connector = upstream.get_aux_output_connector(  # type: ignore[call-arg]
                         self.model, self.vllm_config
                     )
                 self.aux_output_connector.initialize_output_storage(kv_cache_config)
-        else:
-            if (connector := upstream.attach_aux_output_connector(self)) is not None:  # type: ignore[attr-defined]
-                connector.initialize_output_storage(kv_cache_config)
+        elif (connector := upstream.attach_aux_output_connector(self)) is not None:  # type: ignore[attr-defined]
+            connector.initialize_output_storage(kv_cache_config)
 
 
 upstream.copy_kv_cache_blocks_inplace = copy_kv_cache_blocks_inplace
