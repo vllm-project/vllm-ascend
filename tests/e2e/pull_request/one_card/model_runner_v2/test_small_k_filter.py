@@ -31,7 +31,10 @@ def moon(moon_ops):
 
 @pytest.fixture(scope="module")
 def device_ops(moon_ops):
-    if not get_current_hardware_profile().supports_moon_sampling(torch.npu.get_device_name()):
+    if not (
+        get_current_hardware_profile().supports_moon_sampling(torch.npu.get_device_name())
+        or get_ascend_device_type() == AscendDeviceType.A5
+    ):
         pytest.skip("Unsupported Moon device")
     return moon_ops
 

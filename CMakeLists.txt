@@ -26,6 +26,7 @@ endif()
 
 set(RUN_MODE "npu" CACHE STRING "cpu/sim/npu")
 set(SOC_VERSION ${SOC_VERSION})
+option(MOON_BENCHMARK_A5 "Build experimental Moon kernels for every Ascend 950 SKU" OFF)
 message(STATUS "Detected SOC version: ${SOC_VERSION}")
 
 if (NOT CMAKE_BUILD_TYPE)
@@ -123,6 +124,13 @@ set(
 )
 
 pybind11_add_module(vllm_ascend_C ${VLLM_ASCEND_SRC})
+if(
+    (SOC_VERSION STREQUAL "ascend950pr_9579" OR
+     (MOON_BENCHMARK_A5 AND SOC_VERSION MATCHES "^ascend950(pr|dt)_"))
+    AND RUN_MODE STREQUAL "npu"
+)
+    include(cmake/moon_a5.cmake)
+endif()
 if(SOC_VERSION MATCHES "ascend910b|ascend910_93")
     target_sources(vllm_ascend_C PRIVATE csrc/sampling/small_k.cpp)
 endif()

@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Paired offline generation with the installed V2 sampler on one Ascend NPU."""
+"""Paired offline generation with the installed V2 sampler on one Ascend NPU.
+
+For an unvalidated A5 SKU, build the wheel with ``-DMOON_BENCHMARK_A5=ON``.
+This opt-in build does not enable Moon in the normal worker path.
+"""
 
 import argparse
 import hashlib
@@ -57,13 +61,21 @@ class MoonBenchmark:
     """In-process worker extension. Preserve the route installed by the worker."""
 
     def set_moon_benchmark(self, enabled, validate):
+        import torch
+
+        from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
         from vllm_ascend.worker.v2.sample.moon_dispatch import MoonRoute
 
         runner = self.model_runner
         if not hasattr(self, "_benchmark_route"):
-            if not isinstance(getattr(runner, "_moon_route", None), MoonRoute):
+            route = getattr(runner, "_moon_route", None)
+            if not isinstance(route, MoonRoute) and get_ascend_device_type() == AscendDeviceType.A5:
+                if not all(hasattr(torch.ops._C_ascend, name) for name in ("_moon_device", "_moon_wide")):
+                    raise RuntimeError("Moon kernels are not installed for this A5 device.")
+                route = MoonRoute(runner.device)
+            if not isinstance(route, MoonRoute):
                 raise RuntimeError("Moon was not enabled by the worker. Check model, device and installed wheel.")
-            self._benchmark_route = runner._moon_route
+            self._benchmark_route = route
             self._benchmark_check = None
         previous = ([], 0)
         if self._benchmark_check is not None:
@@ -198,31 +210,34 @@ def run(args, output):
     import vllm
 
     import vllm_ascend
+    from vllm_ascend.device.hardware_profile import get_current_hardware_profile
+    from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
     device = torch.npu.get_device_name(0)
-    if device not in ("Ascend910B3", "Ascend910_9382"):
-        raise RuntimeError(f"No tested configuration for {device}")
-    a3 = device == "Ascend910_9382"
+    is_a5 = get_ascend_device_type() == AscendDeviceType.A5
+    if not get_current_hardware_profile().supports_moon_sampling(device) and not is_a5:
+        raise RuntimeError(f"No Moon configuration for {device}")
+    a2 = device.removeprefix("Ascend") == "910B3"
     config = dict(
         model=args.model,
         language_model_only=True,
         dtype="bfloat16",
         tensor_parallel_size=1,
         max_model_len=256,
-        max_num_seqs=128 if a3 else 64,
+        max_num_seqs=64 if a2 else 128,
         max_num_batched_tokens=4096,
         enable_prefix_caching=False,
-        gpu_memory_utilization=0.30 if a3 else 0.74,
+        gpu_memory_utilization=0.74 if a2 else 0.30,
         compilation_config={
             "cudagraph_mode": "FULL_DECODE_ONLY",
-            "cudagraph_capture_sizes": [1, 16, 64] if a3 else [1, 8, 64],
+            "cudagraph_capture_sizes": [1, 8, 64] if a2 else [1, 16, 64],
         },
         generation_config="vllm",
         seed=417,
         worker_extension_cls="benchmark_moon_generation.MoonBenchmark",
         additional_config={"ascend_compilation_config": {"fuse_norm_quant": False, "fuse_qknorm_rope": False}},
     )
-    if a3:
+    if not a2:
         config["async_scheduling"] = True
     metadata = dict(
         device=device,

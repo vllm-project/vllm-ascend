@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Compare installed Moon and CANN filters on one Ascend 910B3 or 910_9382."""
+"""Compare installed Moon and CANN filters on one Ascend device.
+
+For an unvalidated A5 SKU, build the wheel with ``-DMOON_BENCHMARK_A5=ON``.
+This opt-in build does not enable Moon in the normal worker path.
+"""
 
 import argparse
 import importlib
@@ -12,8 +16,10 @@ import torch
 import torch_npu
 
 from vllm_ascend.device.hardware_profile import get_current_hardware_profile
-from vllm_ascend.utils import bootstrap_custom_op_env
+from vllm_ascend.utils import AscendDeviceType, bootstrap_custom_op_env, get_ascend_device_type
 from vllm_ascend.worker.v2.sample.moon_dispatch import SMALL_MAX_K
+
+STATUS_WORDS_PER_ROW = 8
 
 
 def measure(fn, repetitions):
@@ -43,7 +49,7 @@ def compare(x, k, p, ties, profile, top_k):
     torch.npu.synchronize()
     assert torch.equal(actual.view(torch.int32), ref.view(torch.int32))
     assert torch.equal(original.view(torch.int32), x.view(torch.int32))
-    repaired = int((status[: len(x) * 8 : 8].cpu() == 0).sum())
+    repaired = int((status[: len(x) * STATUS_WORDS_PER_ROW : STATUS_WORDS_PER_ROW].cpu() == 0).sum())
     del original, ref, actual, status
     result = {"batch": len(x), "k": top_k, "mode": "K" if p is None else "KP", "tied_rows": ties, "repaired": repaired}
     methods = {"A": stock, "B": moon}
@@ -82,10 +88,14 @@ def main():
     args = parser.parse_args()
     if not 1 <= args.top_k <= 128:
         parser.error("K must be in [1, 128]")
-    if not get_current_hardware_profile().supports_moon_sampling(torch.npu.get_device_name()):
-        parser.error("Use an Ascend 910B3 or 910_9382")
+    device = torch.npu.get_device_name()
+    is_a5 = get_ascend_device_type() == AscendDeviceType.A5
+    if not get_current_hardware_profile().supports_moon_sampling(device) and not is_a5:
+        parser.error("Use an Ascend 910B3, 910_9382 or an A5 device with Moon kernels")
     bootstrap_custom_op_env()
     importlib.import_module("vllm_ascend.vllm_ascend_C")
+    if not all(hasattr(torch.ops._C_ascend, name) for name in ("_moon_device", "_moon_wide")):
+        parser.error("Moon kernels are not installed for this device")
     rng = torch.Generator().manual_seed(71)
     for b in args.batches:
         if not 1 <= b <= 128:
