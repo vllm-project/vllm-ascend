@@ -51,6 +51,7 @@ from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import cache_planner
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     LAYERWISE_REUSE_BACKING_BYTES,
+    CacheReusePolicy,
     get_layerwise_reuse_backing_bytes,
 )
 from vllm_ascend.hisparse.layout import get_hisparse_layout
@@ -784,7 +785,7 @@ def test_layerwise_offload_budget_uses_one_block_backing(monkeypatch, backend, s
     groups = [KVCacheGroup.from_layers(make_layer_cache_configs(layers))]
     rules = {AttentionSpec: True}
     kwargs = {} if supported_backends is None else {"supported_backends": supported_backends}
-    policy = cache_planner.CacheReusePolicy(spec_reuse_rules=rules, **kwargs)
+    policy = CacheReusePolicy(spec_reuse_rules=rules, **kwargs)
     monkeypatch.setattr(cache_planner, "get_cache_reuse_policy", lambda _: policy)
 
     if error is not None:
