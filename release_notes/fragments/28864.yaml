@@ -1,0 +1,7 @@
+pr: 28864
+entries:
+  - category: bugfix
+    text: >-
+      Fixed wrong outputs from hybrid models such as Qwen3.5 with MTP speculative decoding on
+      decode nodes with DyntraLB enabled, after DyntraLB paused and resumed a request. DyntraLB
+      no longer pauses running requests of these models.
