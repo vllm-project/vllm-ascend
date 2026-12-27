@@ -83,12 +83,11 @@ def test_mla_owner_preserves_upstream_spec_metadata(monkeypatch, model_type, num
     assert actual.qk_rope_head_dim == 64
     assert actual.real_page_size_bytes == 64 * source.num_kv_heads * 1152
     assert actual.mla_cache_layout == "component_major"
-    assert actual.contiguous_cache_components is (model_type != "kimi_linear")
-    assert AscendMLABackend.uses_contiguous_cache_components(actual) is (model_type != "kimi_linear")
-    if model_type == "kimi_linear":
-        shapes, _ = AscendMLABackend.get_runtime_shapes_and_dtypes(actual, 3, kernel_block_size=64)
-        # Each 128-token page splits into two kernel blocks of 32 stored states.
-        assert shapes == ((6, 32, source.num_heads, 512), (6, 32, source.num_heads, 64))
+    assert actual.contiguous_cache_components is False
+    assert AscendMLABackend.uses_contiguous_cache_components(actual) is False
+    shapes, _ = AscendMLABackend.get_runtime_shapes_and_dtypes(actual, 3, kernel_block_size=64)
+    # Each 128-token page splits into two kernel blocks of 32 stored states.
+    assert shapes == ((6, 32, source.num_heads, 512), (6, 32, source.num_heads, 64))
     assert layer.num_heads == 12
     for field in (
         "kv_quant_mode",

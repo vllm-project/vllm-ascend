@@ -38,7 +38,6 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
 )
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import attn_utils
 
 
@@ -403,8 +402,10 @@ def test_glm_mla_draft_with_split_blocks_and_replicated_indexer(replicas, flashm
         draft_nope, draft_rope = parts
         assert draft.kv_cache is parts
         assert draft_nope.shape == nope.shape and draft_rope.shape == rope.shape
-        assert draft_nope.is_contiguous() and draft_rope.is_contiguous()
-        assert draft_rope.data_ptr() == draft_nope.data_ptr() + draft_nope.nbytes
+        assert draft_nope[0].is_contiguous() and draft_rope[0].is_contiguous()
+        assert not draft_nope.is_contiguous() and not draft_rope.is_contiguous()
+        assert draft_rope.data_ptr() == draft_nope.data_ptr() + draft_nope[0].nbytes
+        assert draft_nope.stride(0) * draft_nope.element_size() == draft_nope[0].nbytes + draft_rope[0].nbytes
     assert all(part.untyped_storage().data_ptr() == raw.data_ptr() for part in parts)
     _assert_write_isolation(raw, caches)
 
@@ -552,13 +553,12 @@ def test_glm_with_flash_attention_draft_uses_unified_pool(
 @pytest.mark.parametrize(
     "scenario",
     [
-        "store_on_host",
         "blhnc_non_dense_main",
         "blnhc_full_attn_draft",
         "multi_group_layerwise",
     ],
 )
-def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypatch, scenario):
+def test_incompatible_mla_layouts_fail_fast_instead_of_legacy_fallback(monkeypatch, scenario):
     layout = (
         KVCacheLayout.BLHNC
         if scenario == "blhnc_non_dense_main"
@@ -575,7 +575,6 @@ def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypat
         dtype=torch.float16,
         kv_lora_rank=8,
         qk_rope_head_dim=4,
-        store_on_host=(scenario == "store_on_host"),
     )
     specs: dict[str, AscendMLAAttentionSpec | AscendSFAIndexerCacheSpec | FullAttentionSpec] = {
         "main.0": main,
@@ -625,29 +624,72 @@ def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypat
         for name, spec in specs.items()
     }
     runtime.compilation_config.static_forward_context = layers
-    legacy = MagicMock(return_value={})
+    legacy = MagicMock(side_effect=AssertionError("MLA/SFA must never fall back to legacy allocator"))
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
     monkeypatch.setattr(attn_utils, "_allocate_kv_cache", legacy)
-    monkeypatch.setattr(attn_utils, "_reshape_kv_cache_v2", lambda **kw: kw["kv_cache_raw_tensors"])
 
     sizes = [get_group_layout(group).block_size for group in config.kv_cache_groups]
-    caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, sizes)
-    if vllm_version_is("0.36.0"):
-        assert caches is legacy.return_value
-    else:
-        from vllm.v1.kv_cache_interface import KVCacheViews
+    with pytest.raises(ValueError, match="MLA/SFA KV caches require unified KV cache allocation"):
+        attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, sizes)
 
-        assert isinstance(caches, KVCacheViews)
-        assert caches == legacy.return_value
-        assert caches.kernel_block_sizes == tuple(sizes)
-        with pytest.raises(NotImplementedError, match="unified Ascend KV cache"):
-            _ = caches.memory
-        caches["layer"] = torch.empty(1)
-        caches.clear()
-        assert not caches
-        caches.clear()
-    legacy.assert_called_once()
+
+@pytest.mark.parametrize(
+    ("model_type", "indexer_cp_size"),
+    [("deepseek_v2", None), ("deepseek_v32", 1), ("deepseek_v32", 2)],
+)
+def test_non_whitelisted_mla_and_sfa_models_use_unified_pool_with_indexer_cp(model_type, indexer_cp_size):
+    """All MLA/SFA models route via unified without model_type whitelisting, honoring indexer_cp_size."""
+    runtime = _make_glm_runtime(model_type=model_type)
+    main = AscendMLAAttentionSpec(
+        block_size=8,
+        num_kv_heads=1,
+        head_size=12,
+        num_query_heads=16,
+        dtype=torch.bfloat16,
+        kv_lora_rank=8,
+        qk_rope_head_dim=4,
+        mla_cache_layout="component_major",
+        contiguous_cache_components=False,
+    )
+    specs: dict[str, AscendMLAAttentionSpec | AscendSFAIndexerCacheSpec | FullAttentionSpec] = {
+        "model.layers.0.self_attn.attn": main,
+        "draft.layers.0.self_attn.attn": FullAttentionSpec(
+            block_size=8, num_kv_heads=2, head_size=8, dtype=torch.bfloat16, is_draft=True
+        ),
+    }
+    extra_layers: dict[str, object] = {}
+    if indexer_cp_size is not None:
+        specs["model.layers.0.self_attn.indexer.k_cache"] = AscendSFAIndexerCacheSpec(
+            block_size=8,
+            tokens_per_state=indexer_cp_size,
+            indexer_cp_size=indexer_cp_size,
+            num_kv_heads=1,
+            head_size=8,
+            dtype=torch.int8,
+            scale_dim=1,
+            scale_dtype=torch.float16,
+            cache_sparse_li_c8=True,
+        )
+    else:
+        extra_layers["model.layers.0.self_attn.attn"] = SimpleNamespace(
+            get_attn_backend=lambda: AscendMLABackend, num_heads=1
+        )
+    config = _build_glm_plan(runtime, specs, num_blocks=3)
+    kernel_sizes = [
+        4 if isinstance(get_group_layout(g), AscendSFAIndexerCacheSpec) else 8 for g in config.kv_cache_groups
+    ]
+    raw, caches = _allocate_unified(config, runtime, extra_layers=extra_layers, kernel_block_sizes=kernel_sizes)
+
+    assert {part.untyped_storage().data_ptr() for parts in caches.values() for part in parts} == {
+        raw.untyped_storage().data_ptr()
+    }
+    if indexer_cp_size is not None:
+        key, scale = caches["model.layers.0.self_attn.indexer.k_cache"]
+        expected_blocks = 3 * ((8 // indexer_cp_size) // 4)
+        assert key.shape == (expected_blocks, 4, 1, 8)
+        assert scale.shape == (expected_blocks, 4, 1, 1)
+    _assert_write_isolation(raw, caches)
 
 
 @pytest.mark.parametrize("model_type", ["deepseek_v41", "glm_moe_dsa", "glm5_next_text"])

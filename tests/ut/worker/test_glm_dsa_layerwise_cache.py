@@ -111,11 +111,6 @@ def _patch_glm_dsa_allocator(monkeypatch, runtime, specs):
         for name, spec in specs.items()
     }
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: attn_layers)
-    monkeypatch.setattr(
-        attn_utils,
-        "_get_attention_kv_cache_dims",
-        lambda name, _: (attn_layers[name].kv_lora_rank, attn_layers[name].qk_rope_head_dim),
-    )
     allocations = []
 
     def allocate(size, alignment, device):

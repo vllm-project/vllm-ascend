@@ -321,6 +321,18 @@ for _m in _stale_modules:
 
 
 @pytest.fixture(autouse=True)
+def _init_workspace_manager_before_test():
+    """Match worker startup so shared persistent workspaces are available in CPU UTs."""
+    import torch
+    from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager
+
+    reset_workspace_manager()
+    init_workspace_manager(torch.device("cpu"))
+    yield
+    reset_workspace_manager()
+
+
+@pytest.fixture(autouse=True)
 def _clear_enable_sp_before_test():
     clear_enable_sp()
     yield

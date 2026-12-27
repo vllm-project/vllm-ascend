@@ -430,11 +430,10 @@ def test_lora_strided_writer_restriction_precedes_dcp_workspace_allocation():
     impl.vllm_config = config
     with (
         patch("vllm_ascend.attention.mla_v1.enable_sfa", return_value=False),
-        patch("vllm_ascend.attention.utils.use_component_major_mla_pd_layout", return_value=True),
         patch("torch_npu.npu_mla_prolog_v3", create=True),
     ):
         # Cache allocation still waits for real workspaces; LoRA admission cannot.
-        assert not supports_strided_mla_cache(config, layer, cache_spec)
+        assert not supports_strided_mla_cache(layer, cache_spec)
         impl._check_fused_preprocess_lora_compatibility()
     for projection in (impl.fused_qkv_a_proj, impl.q_proj):
         assert projection._fused_preprocess_lora_unsupported == "MLA PROLOG_V3"
@@ -506,6 +505,7 @@ def test_mla_nz_management_respects_hardware_profile(device_type, enable_mlapo, 
         patch("vllm_ascend.attention.mla_v1.maybe_trans_nz", side_effect=lambda weight: weight),
         patch.object(impl, "_process_weights_for_fused") as fused,
         patch.object(impl, "_prepare_prolog_v3_weights_after_loading"),
+        patch.object(impl, "_prepare_strided_kv_workspace"),
     ):
         impl.process_weights_after_loading(torch.bfloat16)
     assert impl.enable_mlapo == enable_mlapo
@@ -542,6 +542,7 @@ def test_mla_dynamic_int8_weight_whitelist(device_type, scheme_type, expected_en
         patch("vllm_ascend.attention.mla_v1.maybe_trans_nz", side_effect=lambda weight: weight),
         patch.object(impl, "_process_weights_for_fused") as fused,
         patch.object(impl, "_prepare_prolog_v3_weights_after_loading"),
+        patch.object(impl, "_prepare_strided_kv_workspace"),
     ):
         impl.process_weights_after_loading(torch.bfloat16)
     assert impl.enable_mlapo is expected_enabled
@@ -1774,6 +1775,9 @@ class TestAscendMLAImpl(TestBase):
         vllm_config.parallel_config = parallel_config
         vllm_config.cache_config = MagicMock()
         vllm_config.cache_config.cache_dtype = "float16"
+        vllm_config.cache_config.block_size = 128
+        vllm_config.scheduler_config.max_num_batched_tokens = 128
+        vllm_config.compilation_config.cudagraph_capture_sizes = []
         init_ascend_config(vllm_config)
 
         # is_dcp_enabled() in vllm_ascend.attention.utils reads the global
@@ -1902,12 +1906,6 @@ class TestAscendMLAImpl(TestBase):
         mock_enabling.assert_not_called()
         # The upstream tag scope has ended; the layer retains its own identity.
         self.assertNotEqual(backends.model_tag, "eagle_head")
-        with patch.object(impl, "_supports_strided_mla_projection", return_value=True):
-            impl.support_fp8_attention = True
-            impl.use_pcp = impl.use_dcp = False
-            impl.num_kv_heads = 1
-            impl.fused_qkv_a_proj.input_size = 14336
-            self.assertTrue(impl._uses_strided_kv_adapter())
 
     @patch("vllm_ascend.attention.mla_v1.enabling_mlapo", return_value=True)
     @patch("vllm_ascend.attention.mla_v1.get_current_vllm_config")

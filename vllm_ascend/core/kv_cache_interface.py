@@ -295,17 +295,6 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
         return self.cache_sparse_sfa_c8 or self.cache_sparse_sfa_turboquant
 
     @property
-    def supports_single_raw_backing(self) -> bool:
-        """Whether this geometry can be exposed from one raw MLA backing."""
-        return (
-            get_kv_cache_compression_ratio(self) == 1
-            and self.model_version is None
-            and not self.indexes_kv_by_block_stride
-            and not self.cache_sparse_sfa_c8
-            and not self.cache_sparse_sfa_hif8
-        )
-
-    @property
     def real_page_size_bytes(self) -> int:
         return (
             self.num_states

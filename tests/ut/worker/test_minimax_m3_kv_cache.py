@@ -12,7 +12,7 @@ from vllm.v1.attention.backends.utils import get_supported_kv_cache_layouts, res
 from vllm.v1.core.kv_cache_planning import _pool_bytes_per_block_from_builder
 from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheTensor
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
@@ -43,7 +43,7 @@ from vllm_ascend.worker.v2 import attn_utils
 )
 @pytest.mark.parametrize("scale_dim", [0, 1])
 def test_indexer_views_split_scheduler_blocks_into_kernel_pages(
-    monkeypatch, scheduler_block_size, indexer_cp_size, expected_pages, scale_dim
+    scheduler_block_size, indexer_cp_size, expected_pages, scale_dim
 ):
     name = "model.layers.3.self_attn.indexer.k_cache"
     spec = AscendSFAIndexerCacheSpec(
@@ -56,9 +56,21 @@ def test_indexer_views_split_scheduler_blocks_into_kernel_pages(
         scale_dtype=torch.float32,
         indexer_cp_size=indexer_cp_size,
     )
+    expected_page_bytes = expected_pages // 2 * 128 * (128 * spec.dtype.itemsize + scale_dim * 4)
+    assert spec.block_size == scheduler_block_size
+    assert spec.page_size_bytes == expected_page_bytes
+    total_bytes = 2 * expected_page_bytes
     config = KVCacheConfig(
         num_blocks=2,
-        kv_cache_tensors=[],
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=total_bytes,
+                layers=[name],
+                layer_stride=total_bytes,
+                block_stride=expected_page_bytes,
+                offset=0,
+            )
+        ],
         kv_cache_groups=[KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec)],
     )
     group = SimpleNamespace(
@@ -68,29 +80,28 @@ def test_indexer_views_split_scheduler_blocks_into_kernel_pages(
         layer_names=[name],
         backend=AscendMiniMaxM3IndexerBackend,
     )
-    local_block_size = scheduler_block_size // indexer_cp_size
-    key = torch.arange(2 * local_block_size * 128).to(spec.dtype)
-    raw = [key.view(torch.uint8)]
-    if scale_dim:
-        scales = torch.arange(2 * local_block_size, dtype=torch.float32)
-        raw.append(scales.view(torch.uint8))
-    expected_page_bytes = expected_pages // 2 * 128 * (128 * spec.dtype.itemsize + scale_dim * 4)
-    assert spec.block_size == scheduler_block_size
-    assert spec.page_size_bytes == expected_page_bytes
-    assert sum(t.numel() for t in raw) == 2 * expected_page_bytes
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: SimpleNamespace())
+    backing = torch.zeros(total_bytes, dtype=torch.int8)
+    cache = attn_utils.create_kv_cache_runtime_views(config, backing, [group], [128], {})[name]
 
-    cache = attn_utils._reshape_kv_cache_v2([group], {name: tuple(raw)}, "auto", [128], {}, kv_cache_config=config)[
-        name
-    ]
-
-    assert cache[0].shape == (expected_pages, 128, 128)
-    assert cache[0].data_ptr() == key.data_ptr()
-    torch.testing.assert_close(cache[0].flatten(), key)
+    key = cache[0]
+    assert key.shape == (expected_pages, 128, 128)
+    assert key.dtype == spec.dtype
+    assert key.data_ptr() == backing.data_ptr()
     if scale_dim:
-        assert cache[1].shape == (expected_pages, 128, 1)
-        assert cache[1].data_ptr() == scales.data_ptr()
-        torch.testing.assert_close(cache[1].flatten(), scales)
+        scale = cache[1]
+        assert scale.shape == (expected_pages, 128, 1)
+        assert scale.dtype == torch.float32
+        assert scale.data_ptr() == key.data_ptr() + key[0].nbytes
+        assert key.stride(0) * key.element_size() == scale.stride(0) * scale.element_size() == (
+            key[0].nbytes + scale[0].nbytes
+        )
+        key.fill_(5)
+        assert torch.count_nonzero(scale) == 0
+        scale.fill_(3.0)
+        assert torch.all(key == 5)
+    else:
+        assert len(cache) == 1
+        assert key.is_contiguous()
 
 
 def _minimax_groups(config, tp):
@@ -412,11 +423,28 @@ def test_minimax_dcp_physical_page_budget(tp, enabled, layout, monkeypatch):
     assert get_indexer_cp_size(config) == shards  # Final scheduling spans may exceed the initial 128-token page.
     if not hybrid:
         assert resolve_kv_cache_block_sizes(scheduler_cache, config) == (128 * shards, 128 * shards)
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: {})
-    for name, tensors in attn_utils._allocate_kv_cache(built, {}, torch.device("meta")).items():
-        tensors = (tensors,) if isinstance(tensors, torch.Tensor) else tensors
-        assert sum(t.untyped_storage().nbytes() for t in tensors) == 5 * layouts[name].page_size_bytes
+    assert all(
+        tensor.block_stride >= layouts[name].page_size_bytes
+        for tensor in built.kv_cache_tensors
+        for name in tensor.layers
+    )
+    if layout == KVCacheLayout.LBNHC:
+        layers_by_name = {
+            "main": SimpleNamespace(get_attn_backend=lambda: AscendMiniMaxM3SparseBackend),
+            "draft": SimpleNamespace(get_attn_backend=lambda: AscendAttentionBackend),
+            "main.index_cache": SimpleNamespace(get_attn_backend=lambda: AscendMiniMaxM3IndexerBackend),
+        }
+        monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
+        monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers_by_name)
+        monkeypatch.setattr(attn_utils, "_allocate_kv_cache", lambda *_a, **_kw: pytest.fail("unexpected legacy path"))
+        caches = attn_utils.allocate_kv_cache_main(
+            built, torch.device("cpu"), layout, [128] * len(built.kv_cache_groups)
+        )
+        assert {v.untyped_storage().data_ptr() for views in caches.values() for v in views} == {
+            caches["main"][0].untyped_storage().data_ptr()
+        }
+        for name, views in caches.items():
+            assert sum(v.nbytes for v in views) == 5 * layouts[name].page_size_bytes
     assert config.parallel_config.decode_context_parallel_size == 1
 
 

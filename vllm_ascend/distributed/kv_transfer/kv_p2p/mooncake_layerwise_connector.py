@@ -1457,6 +1457,11 @@ class MooncakeLayerwiseConnectorWorker:
                     kv_buffer = kv_cache_tuple
             single_layer_meta = LayerMetadata([], [], [], [])
             for single_kv_cache in kv_cache_tuple:
+                if not self.use_attn_mamba_hybrid and not single_kv_cache.is_contiguous():
+                    raise NotImplementedError(
+                        "MooncakeLayerwiseConnector requires contiguous KV cache views; "
+                        "use MooncakeConnectorV2 for non-contiguous MLA/paged caches."
+                    )
                 block_start_rank = 1
                 num_blocks = self.kv_cache_config.num_blocks
                 tensor_num_blocks = single_kv_cache.shape[0]
