@@ -47,7 +47,7 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
     MIN_K = 256
     MAX_K = 65535
 
-    def __init__(self, layer, attention_layer_name: str, *, min_tokens: int, max_tokens: int):
+    def __init__(self, layer, attention_layer_name: str, *, min_tokens: int, max_tokens: int | None):
         super().__init__(layer)
         self.update_attrs()
         self.attention_layer_name = attention_layer_name
@@ -186,7 +186,7 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
             return False
         # The model gates the token count to the range where fusion pays
         # off; TP ranks see the same count after the SP all-gather.
-        if not self.min_tokens <= x.shape[0] < self.max_tokens:
+        if x.shape[0] < self.min_tokens or (self.max_tokens is not None and x.shape[0] >= self.max_tokens):
             return False
         return self._weight_supported(x)
 
