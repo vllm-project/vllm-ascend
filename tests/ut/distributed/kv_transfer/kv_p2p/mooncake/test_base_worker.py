@@ -1144,8 +1144,8 @@ def test_connector_only_propagates_split_views_to_matching_raw_aliases():
     page = torch.zeros((4, 1, 16, 8))
     views = page.chunk(2, dim=-1)
     context = {
-        "owner": SimpleNamespace(kv_cache=views),
-        "reader": SimpleNamespace(kv_sharing_target_layer_name="owner", kv_cache=views),
+        "owner": SimpleNamespace(kv_cache=tuple(t.transpose(1, 2) for t in views), _ascend_transfer_kv_cache=views),
+        "reader": SimpleNamespace(kv_sharing_target_layer_name="owner", kv_cache=page),
     }
     raw = {"owner": page, "reader": page.view_as(page)}
     resolved = resolve_connector_kv_caches(raw, context)

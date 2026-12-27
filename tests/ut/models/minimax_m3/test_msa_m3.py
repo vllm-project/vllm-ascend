@@ -352,6 +352,27 @@ def test_sparse_backend_binds_token_major_views(layout, heads):
     assert physical[:, 1, -1, 3, 5].tolist() == [7, 9]
 
 
+@pytest.mark.parametrize("heads,layout", [(2, "LBNHC"), (1, "LBHNC")])
+def test_sparse_rebind_drops_previous_hnd_transfer_view(heads, layout):
+    from vllm_ascend.attention.kv_cache_binding import resolve_connector_kv_caches
+
+    # A layer without a cache setter must also support rebind without detach.
+    layer = SimpleNamespace()
+    layer.bind_kv_cache = lambda views: setattr(layer, "kv_cache", views)
+
+    def bind(num_heads, page_layout):
+        spec = AttentionSpec(block_size=128, num_kv_heads=num_heads, head_size=128, dtype=torch.bfloat16)
+        page = torch.empty((2, num_heads, 128, 512), dtype=torch.uint8)
+        AscendMiniMaxM3SparseBackend.bind_kv_cache(layer, page, spec, SimpleNamespace(kv_cache_layout=page_layout))
+        return resolve_connector_kv_caches({"owner": page}, {"owner": layer})["owner"]
+
+    old = bind(2, "LBHNC")
+    assert old is not layer.kv_cache
+    current = bind(heads, layout)
+    assert current is layer.kv_cache
+    assert current[0].data_ptr() != old[0].data_ptr()
+
+
 @pytest.mark.parametrize("rows", [0, 2])
 def test_prefill_gather_metadata_accepts_empty_padded_batch(rows):
     builder = object.__new__(AscendMiniMaxM3IndexerMetadataBuilder)

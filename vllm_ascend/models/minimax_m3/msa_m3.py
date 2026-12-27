@@ -995,6 +995,7 @@ class AscendMiniMaxM3SparseBackend(KVCacheViewMixin, AttentionBackend):
 
     @staticmethod
     def _bind_component_views(layer, views, spec):
+        layer._ascend_transfer_kv_cache = None
         # GBSA consumes BNHD. Only multi-head HND needs a separate transfer
         # view. Single-head FP8 wire expects the same BNHD shape as GBSA.
         if type(spec) is AttentionSpec and views[0].shape[2] != spec.num_kv_heads:
