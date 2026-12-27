@@ -619,10 +619,6 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
                 step=step,
                 max_model_len=self.max_model_len,
             )
-        elif step > 0:
-            # Like upstream, draft decode steps carry no prefilling request, so
-            # a PCP draft keeps short extends as decodes.
-            is_prefilling = torch.zeros_like(is_prefilling)
 
         # Upstream's uniform builder calls self._build_attn_metadata, so this
         # single hook also covers graph capture and eager draft decode.
@@ -632,7 +628,9 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         with build_attn_metadata_factory(
             self.input_buffers.positions,
             batch_desc.num_tokens,
-            is_prefilling,
+            # Only step 0 reuses the target queries. Subsequent steps need
+            # vLLM's decode flags for the full, potentially padded draft batch.
+            is_prefilling=is_prefilling if step == 0 else None,
             seq_lens_cpu=seq_lens_cpu,
             draft_index=step,
             parallel_config=self.draft_vllm_config.parallel_config,

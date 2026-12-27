@@ -2076,6 +2076,12 @@ def build_attn_metadata_factory(
     speculator path does not forward them. Attention state is left to the
     caller/backend instead of forcing the legacy speculative state. Must run inside
     ``build_attn_metadata_wrapper()``.
+
+    Leave ``is_prefilling`` unset to forward vLLM's draft flags, including
+    graph padding. An explicit tensor replaces them when rebuilding the
+    target query layout (e.g. MTP step 0), so a short prefill can still be
+    distinguished from a decode. Model-specific per-group flags take
+    precedence in ``build_attn_metadata``.
     """
     raw = _BUILD_ATTN_METADATA_MODULE.build_attn_metadata  # cache
 

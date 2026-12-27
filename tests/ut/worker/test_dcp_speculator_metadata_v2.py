@@ -20,20 +20,24 @@ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
     TargetDependentARSpeculator,
 )
 
+from vllm_ascend._310p.worker.v2.spec_decode.mtp_speculator import AscendMTPSpeculator310
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.context_parallel import sfa_cp
 from vllm_ascend.attention.context_parallel.mla_cp import AscendMLADCPDecodeMetadata
 from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPMetadata, AscendSFADCPMetadataBuilder
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
+from vllm_ascend.attention.utils import split_decodes_and_prefills
 from vllm_ascend.worker.dcp_utils import DCPManager
 from vllm_ascend.worker.v2 import attn_utils
-from vllm_ascend.worker.v2.input_batch import AscendInputBuffers
+from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.spec_decode import pcp_utils
 from vllm_ascend.worker.v2.spec_decode.dflash import aclgraph as dflash_graph
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpeculator
 from vllm_ascend.worker.v2.spec_decode.dspark.speculator import AscendDSparkSpeculator
 from vllm_ascend.worker.v2.spec_decode.mtp.speculator import AscendMTPSpeculator
+from vllm_ascend.worker.v2.spec_decode.multi_module_mtp.speculator import AscendMultiModuleMTPSpeculator
+from vllm_ascend.worker.v2.spec_decode.standalone_ar.speculator import AscendStandaloneARSpeculator
 
 
 def _local(lengths, rank=1, size=8, interleave=4):
@@ -65,13 +69,20 @@ def _speculator(monkeypatch, kind, architecture, width, padded, step, use_dcp=Tr
         ),
     )
     manager = DCPManager(config.parallel_config.decode_context_parallel_size, int(use_dcp), config)
-    cls = {"dspark": AscendDSparkSpeculator, "dflash": AscendDFlashSpeculator, "mtp": AscendMTPSpeculator}[kind]
+    cls = {
+        "dspark": AscendDSparkSpeculator,
+        "dflash": AscendDFlashSpeculator,
+        "mtp": AscendMTPSpeculator,
+        "310p": AscendMTPSpeculator310,
+        "multi_module": AscendMultiModuleMTPSpeculator,
+        "standalone": AscendStandaloneARSpeculator,
+    }[kind]
     spec = object.__new__(cls)
     spec.dtype = config.model_config.dtype
     spec.replicated_pcp = False
     spec.pcp_manager = None
     spec.enable_adaptive_verification = False
-    if kind == "mtp":
+    if kind in ("mtp", "310p"):
         spec.supports_decode_metadata_update = False
         spec._sparse_kv_offload_metadata = SimpleNamespace(build_kwargs=lambda *args: None)
         spec.model_state = object()
@@ -194,6 +205,57 @@ def _speculator(monkeypatch, kind, architecture, width, padded, step, use_dcp=Tr
 
 
 @pytest.mark.parametrize(
+    "kind,step,padded",
+    [
+        ("mtp", 0, 2),
+        ("mtp", 1, 4),
+        ("multi_module", 0, 2),
+        ("standalone", 0, 4),
+        ("standalone", 1, 4),
+        ("310p", 0, 2),
+        ("310p", 1, 4),
+    ],
+)
+def test_draft_builder_prefill_flags(monkeypatch, kind, step, padded):
+    # Equal query lengths make the short extend distinguishable only by its flag.
+    width = 2 if kind == "standalone" and step == 0 else 1
+    spec, _, _ = _speculator(monkeypatch, kind, "MLA", width, padded, step, use_dcp=False)
+    spec.input_batch.is_prefilling_np[:] = [False, True]
+    if kind == "multi_module":
+        spec.input_batch = Mock(spec=AscendInputBatch, **vars(spec.input_batch))
+    if kind == "standalone":
+        spec.expanded_positions = torch.arange(padded * width)
+    seq_lens = spec.input_batch.seq_lens_cpu_upper_bound
+    desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=padded * width, num_reqs=padded)
+    query_start = spec.arange_np[:3] * width
+
+    with nullcontext() if kind == "standalone" else attn_utils.build_attn_metadata_wrapper():
+        if kind == "310p":
+            result = spec._build_draft_attn_metadata(
+                2,
+                padded,
+                desc.num_tokens,
+                seq_lens,
+                step,
+                desc.cg_mode,
+                query_start_loc_np=query_start if step == 0 else None,
+            )
+        else:
+            result = spec._build_attn_metadata(2, desc, query_start, seq_lens, step)
+
+    common = result["draft.layer"].common
+    split = split_decodes_and_prefills(common, decode_threshold=width, treat_short_extends_as_decodes=False)
+    if step == 0 and kind != "standalone":
+        assert common.is_prefilling.tolist() == [False, True]
+        assert split == (1, 1, 1, 1)
+    else:
+        assert common.is_prefilling.tolist() == [False] * padded
+        assert common.is_prefilling.data_ptr() == spec.draft_is_prefilling.data_ptr()
+        assert split == (padded, 0, desc.num_tokens, 0)
+    np.testing.assert_array_equal(spec.input_batch.is_prefilling_np, [False, True])
+
+
+@pytest.mark.parametrize(
     "architecture,padded,width,uniform_entry",
     [("MLA", 2, 3, False), ("MLA", 4, 4, True), ("SFA", 4, 3, False), ("SFA", 2, 4, True)],
 )
@@ -254,6 +316,8 @@ def test_mtp_common_dcp_preparation(monkeypatch, architecture, padded, step):
     assert common.dcp_local_seq_lens.data_ptr() == supplied_device_local.data_ptr()
     flags = [True, False] + [False] * (padded - 2) if step == 0 else [False] * padded
     assert common.is_prefilling.tolist() == flags
+    if step > 0:
+        assert common.is_prefilling.data_ptr() == spec.draft_is_prefilling.data_ptr()
     assert torch.equal(spec.target_input_buffers.seq_lens_cpu, original_target)
 
 
@@ -363,8 +427,8 @@ def test_draft_decode_hooks_forward_parallel_config(monkeypatch, architecture, u
     assert len(seen) == 2
     for parallel_config, seq_lens_cpu, is_prefilling in seen:
         assert parallel_config is spec.draft_vllm_config.parallel_config
-        # Draft decode steps pass no prefilling request, like upstream.
-        assert is_prefilling.tolist() == [False, False]
+        # Both entry points leave the padded draft flags to vLLM.
+        assert is_prefilling is None
         if use_dcp:
             assert seq_lens_cpu.tolist() == [36, 128]
         else:
