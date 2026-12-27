@@ -4812,7 +4812,7 @@ def test_fp8_wire_connector_resolves_raw_4d_pages_before_prepare(layout, monkeyp
     buffer.device.type = "npu"
     buffer.device.__ne__.return_value = False  # Simulate the wire pool and CPU pages sharing a device.
     buffer.__getitem__.side_effect = storage.__getitem__
-    layer = SimpleNamespace(
+    layer: SimpleNamespace = SimpleNamespace(
         layer_name="layer.0",
         kv_cache=page,
         c4_wire=buffer,

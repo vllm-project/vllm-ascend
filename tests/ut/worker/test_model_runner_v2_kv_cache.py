@@ -679,7 +679,7 @@ def test_bind_ascend_kv_caches_shares_layer_views_for_copy_and_transfer():
         def get_dense_kv_cache_layout(_spec, _layout):
             return "planes"
 
-    layer = SimpleNamespace(
+    layer: SimpleNamespace = SimpleNamespace(
         layer_name="layer.0",
         kv_cache=page,
         kv_sharing_target_layer_name=None,
@@ -693,7 +693,7 @@ def test_bind_ascend_kv_caches_shares_layer_views_for_copy_and_transfer():
     )
     raw = {"layer.0": page}
     context = {"layer.0": layer}
-    copy_views = {}
+    copy_views: dict[int, tuple[torch.Tensor, ...]] = {}
     bind_ascend_kv_caches(context, kv_cache_config, record_copy_views=copy_views)
 
     assert copy_views[id(page)] is layer.kv_cache
