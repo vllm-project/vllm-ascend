@@ -867,7 +867,7 @@ def test_gqa_planned_and_bound_planes(layer_aware, padding, full_layer_aware, ex
         kv_cache_groups=groups,
         kv_cache_tensors=[SimpleNamespace(offset=0, layer_stride=raw.nbytes, layers=[name]) for name in pages],
     )
-    copies = {}
+    copies: dict[str, tuple[torch.Tensor, ...]] = {}
     bind_ascend_kv_caches(context, config, record_copy_views=copies)
     transfers = resolve_connector_kv_caches(pages, context)
     assert planned["swa"].spec.contiguous_cache_components is requested
@@ -985,7 +985,7 @@ def test_bound_cache_rebind_drops_old_planes_and_explicit_transfer():
     layer = SimpleNamespace(kv_cache=page, get_attn_backend=lambda: Backend, views=planes)
     context = {"owner": layer}
     config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_specs={"owner": object()})])
-    copies = {}
+    copies: dict[str, tuple[torch.Tensor, ...]] = {}
     bind_ascend_kv_caches(context, config, record_copy_views=copies)
     assert copies["owner"] is planes
     BoundKVCache.set_transfer_views(layer, planes)

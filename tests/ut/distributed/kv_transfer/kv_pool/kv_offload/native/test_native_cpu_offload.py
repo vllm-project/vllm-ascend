@@ -554,7 +554,7 @@ def test_native_offload_round_trip_bound_planes(monkeypatch, ratio, heads, layou
         layer.bind_kv_cache = lambda views, target=layer: setattr(target, "kv_cache", views)
         context[name] = layer
     worker.vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context=context))
-    copies = {}
+    copies: dict[str, tuple[torch.Tensor, ...]] = {}
     bind_ascend_kv_caches(context, worker.kv_cache_config, record_copy_views=copies)
     assert list(copies) == ["pa"]
     key, value = context["pa"].kv_cache
@@ -587,7 +587,7 @@ def test_native_offload_round_trip_bound_planes(monkeypatch, ratio, heads, layou
         )
 
     pages = Pages(pa=page, ordinary=ordinary)
-    captured = []
+    captured: list[CanonicalKVCaches] = []
     worker._init_worker = captured.append
 
     def mappings(config, cache_config, caches):
