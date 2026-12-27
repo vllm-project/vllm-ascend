@@ -32,6 +32,7 @@ _FUSED_COMPRESS_RATIO = 4
 _COMPRESS_BLOCK_M = 16
 _FUSED_MROPE_SECTIONS = (11, 11, 10)
 
+
 @lru_cache(maxsize=1)
 def _get_num_vector_cores() -> int:
     try:
@@ -178,10 +179,7 @@ def _compress_qsa_groups_persistent_fused_kernel(
             )
             valid_csb = (compressor_state_block >= 0) & (compressor_state_block < num_compressor_state_blocks)
             valid_row = (
-                valid_request
-                & (row >= query_row_start)
-                & (row < query_row_end)
-                & (end_position >= COMPRESS_RATIO - 1)
+                valid_request & (row >= query_row_start) & (row < query_row_end) & (end_position >= COMPRESS_RATIO - 1)
             )
             acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
             for group_offset in tl.static_range(0, COMPRESS_RATIO):
@@ -258,6 +256,7 @@ def _compress_qsa_groups_persistent_fused_kernel(
             )
             tl.store(dest, values, mask=dims < HEAD_DIM)
         row += 1
+
 
 _E4M3_MAX = 448.0
 _MXFP8_K_SCALES_PER_HEAD = MXFP8_HEAD_DIM // MX_GROUP_SIZE
@@ -1045,7 +1044,14 @@ def qsa_compress_groups_with_ratio(
     else:
         compressed_codes, compressed_scales = compressed_cache, None
     source_row_map_arg = token_to_req if source_row_map is None else source_row_map
-    if fuse_norm_store and not fuse_c8_store and source_row_map is None and rows > 0:
+    if (
+        compressed_cache is not None
+        and norm_weight is not None
+        and rotary_cache is not None
+        and not fuse_c8_store
+        and source_row_map is None
+        and rows > 0
+    ):
         np_g = min(rows, _get_num_vector_cores())
         _compress_qsa_groups_persistent_fused_kernel[(np_g,)](
             raw_keys,

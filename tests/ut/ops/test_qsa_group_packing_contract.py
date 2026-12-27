@@ -121,14 +121,35 @@ def test_persistent_compress_dispatch_and_unfused_fallback(monkeypatch):
 
     # Fused path dispatches persistent kernel with min(64, 48) == 48 programs
     qsa.qsa_compress_groups_with_ratio(
-        raw_keys, raw_pos, cs_cache, cs_bt, t2r, qsl, lpos, cslots, 4, rope_cache,
-        norm_weight=norm_w, norm_eps=1e-6, rotary_cache=rot_cache, compressed_cache=ccache,
+        raw_keys,
+        raw_pos,
+        cs_cache,
+        cs_bt,
+        t2r,
+        qsl,
+        lpos,
+        cslots,
+        4,
+        rope_cache,
+        norm_weight=norm_w,
+        norm_eps=1e-6,
+        rotary_cache=rot_cache,
+        compressed_cache=ccache,
     )
     persistent.__getitem__.assert_called_once_with((48,))
     legacy.__getitem__.assert_not_called()
 
     # Unfused path (norm_weight=None) falls back to legacy kernel
     qsa.qsa_compress_groups_with_ratio(
-        raw_keys, raw_pos, cs_cache, cs_bt, t2r, qsl, lpos, cslots, 4, rope_cache,
+        raw_keys,
+        raw_pos,
+        cs_cache,
+        cs_bt,
+        t2r,
+        qsl,
+        lpos,
+        cslots,
+        4,
+        rope_cache,
     )
     legacy.__getitem__.assert_called_once_with((64,))
