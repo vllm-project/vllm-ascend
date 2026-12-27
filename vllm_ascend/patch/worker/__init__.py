@@ -19,6 +19,7 @@ from vllm.triton_utils import HAS_TRITON
 
 import vllm_ascend.patch.worker.patch_worker_profiler  # noqa
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.utils import vllm_version_is
 
 # The platform hook registers NPU Triton overrides with the vLLM dispatcher
 # through vllm_ascend/triton_kernel_overrides.py.
@@ -52,7 +53,10 @@ import vllm_ascend.patch.worker.patch_uva  # noqa
 import vllm_ascend.patch.worker.patch_input_batch  # noqa
 import vllm_ascend.patch.worker.patch_model_state  # noqa
 import vllm_ascend.patch.worker.patch_block_table  # noqa
-import vllm_ascend.patch.worker.patch_staged_writes  # noqa
+
+if vllm_version_is("0.36.0"):
+    import vllm_ascend.patch.worker.patch_staged_writes  # noqa
+
 import vllm_ascend.patch.worker.patch_attn_utils  # noqa
 import vllm_ascend.patch.worker.patch_model_runner  # noqa
 
