@@ -13,6 +13,9 @@ def copy_kv_cache_blocks_inplace(
 ) -> None:
     """Copy logical cache blocks safely on NPU (handles FP8, aliases, and overlaps).
 
+    Each tensor is block-first, including five-dimensional indexer scales.
+    Pass packed [2, blocks, ...] K/V as cache.unbind(0) at the layout boundary.
+
     Upstream's non-CUDA branch runs ``blocks[dst] = blocks[src]`` directly without
     bitcasting FP8 tensors, deduplicating enclosed component views, or staging
     overlapping/chained copies. Keep this minimal NPU-safe path until upstream
@@ -45,10 +48,9 @@ def _iter_kv_cache_copy_tensors(
         if entry is None:
             continue
         if isinstance(entry, torch.Tensor):
-            tensors = entry.unbind(0) if entry.ndim == 5 and entry.shape[0] == 2 else (entry,)
-        else:
-            tensors = entry
-        for tensor in tensors:
+            yield entry
+            continue
+        for tensor in entry:
             if tensor is not None:
                 yield tensor
 
@@ -102,7 +104,7 @@ def _prepare_kv_cache_copy_pages(
     for tensor in selected:
         assert tensor.shape[0] % num_blocks == 0
         # FP8 is storage here; NPU stack/index operators require byte views.
-        if tensor.dtype == torch.float8_e4m3fn:
+        if tensor.dtype in (torch.float8_e4m3fn, torch.float8_e8m0fnu):
             tensor = tensor.view(torch.int8)
         kernel_blocks_per_block = tensor.shape[0] // num_blocks
         views.append(

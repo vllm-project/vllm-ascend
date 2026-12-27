@@ -1,7 +1,8 @@
 import pytest
 import torch
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
-from vllm.v1.worker.utils import copy_kv_cache_blocks_inplace
+
+from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
 
 
 def test_copy_paired_hybrid_slot_does_not_replay_overlapping_state_views():
@@ -32,7 +33,7 @@ def test_copy_kv_cache_blocks_with_segmented_storage():
     ssm_before = ssm_state.clone()
 
     copy_kv_cache_blocks_inplace(
-        [conv_state, ssm_state],
+        [[conv_state, ssm_state]],
         num_blocks,
         [KVCacheBlockCopy(src_block_id=1, dst_block_id=3)],
     )
@@ -56,6 +57,42 @@ def test_copy_kv_cache_blocks_deduplicates_shared_views():
     torch.testing.assert_close(cache[2], before[0])
 
 
+@pytest.mark.parametrize("num_blocks", [2, 3])
+@pytest.mark.parametrize("swap", [False, True])
+def test_copy_c4_indexer_scale_uses_leading_block_axis(num_blocks, swap):
+    # C4 stores 128 values per token in 64 bytes with four E8M0 scales.
+    key = torch.empty(num_blocks, 128, 1, 64, dtype=torch.uint8)
+    scale_bytes = torch.empty(num_blocks, 128, 1, 2, 2, dtype=torch.uint8)
+    scales = scale_bytes.view(torch.float8_e8m0fnu)
+    for block in range(num_blocks):
+        key[block].fill_(3 + block)
+        scale_bytes[block].fill_(127 + block)
+    copies = [KVCacheBlockCopy(0, 1)]
+    if swap:
+        copies.append(KVCacheBlockCopy(1, 0))
+    expected_rows = [int(swap), 0, *range(2, num_blocks)]
+    expected_key = key[expected_rows]
+    expected_scale = scale_bytes[expected_rows]
+
+    # Runner and KV-sharing readers can reference the same physical components.
+    copy_kv_cache_blocks_inplace([key, scales, key, scales], num_blocks, copies)
+    assert torch.equal(key, expected_key)
+    assert torch.equal(scale_bytes, expected_scale)
+
+
+def test_copy_kv_cache_blocks_skips_none_entries():
+    cache = torch.arange(12, dtype=torch.float32).view(4, 3)
+    before = cache.clone()
+
+    copy_kv_cache_blocks_inplace(
+        [None, [None, cache]],
+        4,
+        [KVCacheBlockCopy(src_block_id=0, dst_block_id=2)],
+    )
+
+    torch.testing.assert_close(cache[2], before[0])
+
+
 @pytest.mark.parametrize("pairs", [[(1, 2)], [(1, 2), (1, 3)]])
 @pytest.mark.parametrize("stride", [6, 12], ids=["contiguous", "strided"])
 def test_copy_disjoint_pages_without_staging(monkeypatch, pairs, stride):
@@ -65,7 +102,7 @@ def test_copy_disjoint_pages_without_staging(monkeypatch, pairs, stride):
     cache = rows.view(-1, stride)[:, :payload]
     expected = rows.clone()
     for source, destination in pairs:
-        expected[destination] = rows[source]
+        expected[destination, :, :payload] = rows[source, :, :payload]
 
     def fail_staging(*args, **kwargs):
         pytest.fail("Disjoint pages do not need a source snapshot")
@@ -152,8 +189,8 @@ def test_copy_kv_cache_blocks_avoids_full_cache_staging(monkeypatch):
     cache = raw_storage.view(4, 8)[:, 2:5]
     before = raw_storage.clone()
     expected = before.clone().view(4, 8)
-    expected[1] = before.view(4, 8)[2]
-    expected[2] = before.view(4, 8)[1]
+    expected[1, 2:5] = before.view(4, 8)[2, 2:5]
+    expected[2, 2:5] = before.view(4, 8)[1, 2:5]
 
     def fail_full_cache_staging(*args, **kwargs):
         raise RuntimeError("Simulated NPU full-cache staging exceeds available memory")
