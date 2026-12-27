@@ -400,16 +400,20 @@ def using_paged_attention(runtime_shape: int | None, vllm_config: VllmConfig, he
 
 
 def requires_contiguous_pa_kv_cache(layer, vllm_config: VllmConfig, spec: AttentionSpec) -> bool:
-    """Require contiguous K/V only for unpadded ordinary Attention layers eligible for PA."""
+    """Select contiguous planes for unpadded PA and Gemma 4 FIA caches."""
     from vllm_ascend.attention.attention_v1 import AscendAttentionBackendImpl
 
     impl = getattr(layer, "impl", None)
     return (
         type(impl) is AscendAttentionBackendImpl
-        and impl.sliding_window is None
         and getattr(vllm_config.model_config, "runner_type", None) != "pooling"
         and spec.page_size_bytes == spec.real_page_size_bytes
-        and using_paged_attention(None, vllm_config, spec.head_size)
+        # Gemma 4 sliding-window layers use FIA even during full decode
+        # graph capture. Their large heads cannot use strided K/V pages.
+        and (
+            getattr(impl, "_use_layer_aware_fia_graph_replay", False) is True
+            or (impl.sliding_window is None and using_paged_attention(None, vllm_config, spec.head_size))
+        )
     )
 
 

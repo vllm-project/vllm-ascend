@@ -251,8 +251,11 @@ class AscendMLAAttention(MLAAttention):
                 values["contiguous_cache_components"] = getattr(vllm_config, "kv_transfer_config", None) is None
         elif use_flashmla is not None:
             values["mla_cache_layout"] = "token_interleaved" if use_flashmla else "component_major"
-            # Kimi FIA splits each page. Other FIA layers use global NoPE/RoPE planes.
-            values["contiguous_cache_components"] = not use_flashmla and not is_kimi
+            # Native offload copies one raw manager page per block. Keep its
+            # NoPE and RoPE together, as for Kimi, instead of in global planes.
+            transfer = getattr(vllm_config, "kv_transfer_config", None)
+            native_offload = getattr(transfer, "kv_connector", None) == "OffloadingConnector"
+            values["contiguous_cache_components"] = not use_flashmla and not is_kimi and not native_offload
         head_size, dtype, cache_dtype_str, use_sfa_turboquant, use_sfa_c8, use_sfa_hif8 = self._get_kv_cache_format(
             spec
         )
