@@ -199,7 +199,7 @@ def test_qsa_store_cache_rows_passes_1d_grid_and_strides(monkeypatch, is_hnd: bo
     assert launched["kwargs"]["WIDTH"] == 64
 
 
-def test_unified_allocate_kv_cache_uses_connector_resolved_hnd_without_env_override(monkeypatch) -> None:
+def test_qsa_cache_uses_connector_resolved_hnd_without_env_override(monkeypatch) -> None:
     from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec, MLAAttentionSpec
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
