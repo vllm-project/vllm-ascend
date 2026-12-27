@@ -1,0 +1,8 @@
+pr: 3
+entries:
+  - category: feature
+    text: >-
+      Qwen4 DSpine2 b8 can replay draft forwards with ACLGraph on Model Runner V2
+      when paired with a vLLM build that supports DSpine2 draft graphs.
+      Set `"enforce_eager": false` in `--speculative-config` with target
+      `FULL_DECODE_ONLY` to opt in. Drafting remains eager by default.
