@@ -30,14 +30,23 @@
 | `beta` | Input | Softplus beta (default `1.0`) | fp32 | scalar |
 | `threshold` | Input | Softplus threshold (default `20.0`) | fp32 | scalar |
 | `output_raw_beta` | Attribute | When true, the second output is raw `b` rather than `sigmoid(b)`; used only when the downstream kernel performs sigmoid | bool | scalar |
-| `g` | Output | Log-decay gate; fp32; shape `[1, num_tokens, num_heads]` | fp32 | ND |
-| `beta_output` | Output | `sigmoid(b)` by default or raw `b` when requested; shape `[1, num_tokens, num_heads]` | same as `b` | ND |
+| `head_major` | Attribute | Write contiguous FP32 BHT gates for compatible A3 Chunk64 prefill. Defaults to false. | bool | scalar |
+| `g` | Output | Log-decay gate; fp32; default shape `[1, num_tokens, num_heads]` | fp32 | ND |
+| `beta_output` | Output | `sigmoid(b)` by default or raw `b` when requested; default shape `[1, num_tokens, num_heads]` | same as `b` by default, FP32 for BHT | ND |
+
+## Head-major Chunk64 gates
+
+The optional specialization writes FP32 `[1, num_heads, num_tokens]` from a transposed
+64-by-16 tile. It rounds sigmoid to BF16 before widening. The raw-beta path remains
+token-major. This specialization requires BF16 beta inputs and more tokens than heads.
+It compiles separately on first use. Dispatch requires the FLA callable to advertise
+`supports_chunk64_bht = True`. Older wheels continue to receive token-major gates.
 
 ## Constraints
 
 - `a`, `b`: `[num_tokens, num_heads]`; `A_log`, `dt_bias`: `[num_heads]` with the same `num_heads`. All inputs are indexed with flat offsets and must be contiguous.
 - The wrapper fixes `seq_len = 1` (decode-style flattened token batch); internal computation is fp32 regardless of input dtype.
-- Kernel-internal tiling constants: `BLK_HEADS=8`, `BLK_BATCHES=64`, `ROW_ITER = ceil(ceil(num_tokens / num_vectorcore) / 64)`.
+- Default kernel-internal tiling constants: `BLK_HEADS=8`, `BLK_BATCHES=64`, `ROW_ITER = ceil(ceil(num_tokens / num_vectorcore) / 64)`.
 - `seq_len`, `NUM_HEADS`, `NUM_BATCHES`, `beta`, `threshold`, `ROW_ITER` are `do_not_specialize`, so varying token counts or head counts do not trigger Triton recompilation. The raw-beta flag selects a compile-time branch for the second output.
 - Only for inference (prefill/decode) on NPU.
 

@@ -1242,6 +1242,20 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     g_non_spec = g_non_spec[:, num_decode_tokens:]
                     beta_non_spec = beta_non_spec[:, num_decode_tokens:]
             else:
+                # Stock FLA accepts only token-major gates. Never infer the ABI
+                # from the package version or attempt a speculative NPU launch.
+                head_major = (
+                    not use_chunk32
+                    and getattr(fla_gdn_prefill_op, "supports_chunk64_bht", False) is True
+                    and get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_CHUNK64_KV_STATE)
+                    and not has_spec_decode
+                    and not split_non_spec
+                    and b_non_spec.dtype == torch.bfloat16
+                    and b_non_spec.shape[1] == 16
+                    and b_non_spec.shape[0] >= 4096
+                    and query_non_spec.shape[2:] == (4, 128)
+                    and value_non_spec.shape[2:] == (16, 128)
+                )
                 g_non_spec, beta_non_spec = DeviceOperator.fused_gdn_gating(
                     self.A_log,
                     a_non_spec.contiguous(),
@@ -1249,6 +1263,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     self.dt_bias,
                     # Chunk32 applies sigmoid internally.
                     output_raw_beta=use_chunk32,
+                    **({"head_major": True} if head_major else {}),
                 )
             # The built-in fused operator is NPU-only. Keep CPU/unit-test
             # dispatch on the Triton-compatible path even when its availability

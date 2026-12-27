@@ -1094,7 +1094,13 @@ class BaseDeviceAdaptor:
         g = g.to(torch.float32).contiguous()
         # fused_gdn_gating already emits sigmoid(beta), so beta is forwarded
         # as-is and the kernel must not apply the sigmoid a second time.
-        beta = beta.to(v.dtype).contiguous()
+        head_major = (
+            getattr(fused_fwd, "supports_chunk64_bht", False) is True
+            and g.shape == beta.shape
+            and g.shape[1] < g.shape[2]
+            and g.shape[1] == head_first_qkv[2].shape[1]
+        )
+        beta = beta.to(torch.float32 if head_major else v.dtype).contiguous()
         initial_state = initial_state.contiguous()
 
         cu_seqlens = prebuilt_meta.cu_seqlens_host
@@ -1105,6 +1111,23 @@ class BaseDeviceAdaptor:
             cu_seqlens = prebuilt_meta.cu_seqlens_kern
             initial_state_kern = initial_state[keep_meta]
 
+        # Keep the public VK cache intact. Convert two FP32 boundary states
+        # instead of converting a BF16 H matrix for every 64-token chunk.
+        use_kv = (
+            layout == "BNSD"
+            and q.dtype == k.dtype == v.dtype == torch.bfloat16
+            and q.shape == k.shape
+            and q.shape[1] == 4
+            and q.shape[-1] == 128
+            and v.shape[1] == 16
+            and v.shape[-1] == 128
+            and initial_state_kern.dtype == torch.float32
+            and initial_state_kern.shape[1:] == (16, 128, 128)
+            and 0 < initial_state_kern.shape[0] * 4096 <= q.shape[2]
+            and get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_CHUNK64_KV_STATE)
+        )
+        if use_kv:
+            initial_state_kern = initial_state_kern.transpose(-1, -2).contiguous()
         output, final_state, *_ = fused_fwd(
             q,
             k,
@@ -1123,8 +1146,10 @@ class BaseDeviceAdaptor:
             use_beta_sigmoid_in_kernel=False,
             allow_neg_eigval=False,
             disable_recompute=False,
-            state_v_first=True,
+            state_v_first=not use_kv,
         )
+        if use_kv:
+            final_state = final_state.transpose(-1, -2).contiguous()
         if keep_meta is not None:
             full_final_state = initial_state.clone()
             full_final_state[keep_meta] = final_state
@@ -1138,6 +1163,7 @@ class BaseDeviceAdaptor:
         b: torch.Tensor,
         dt_bias: torch.Tensor,
         output_raw_beta: bool = False,
+        head_major: bool = False,
     ):
         return fused_gdn_gating_patch(
             A_log,
@@ -1145,6 +1171,7 @@ class BaseDeviceAdaptor:
             b,
             dt_bias,
             output_raw_beta=output_raw_beta,
+            head_major=head_major,
         )
 
     @staticmethod
