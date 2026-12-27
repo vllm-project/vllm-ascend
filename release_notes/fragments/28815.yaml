@@ -1,0 +1,11 @@
+pr: 28815
+entries:
+  - category: performance
+    text: >-
+      DeepSeek-V4.1 models running PCP>1 chunked prefill with bounded SWA
+      decoder replay (`--swa-bounded-replay`) now skip decoder layers on far
+      non-final prefill chunks and trim straddling chunks against the prompt's
+      trailing safety margin, reducing per-chunk prefill work without
+      configuration changes.
+    model: DeepSeek-V4.1-Flash
+    hardware: [A2, A3, A5]
