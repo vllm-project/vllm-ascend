@@ -57,7 +57,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import (
     transfer_groups_need_independent_block_ids,
     zmq_ctx,
 )
-from vllm_ascend.utils import get_kv_cache_tensor_layers, vllm_version_is
+from vllm_ascend.utils import get_kv_cache_tensor_layers
 
 GET_META_MSG = b"get_meta_msg"
 DONE_RECVING_MSG = b"done_recving_msg"
@@ -2681,38 +2681,24 @@ class TestMooncakeConnectorScheduler(unittest.TestCase):
             block_size=16,
             dcp_sharded=local_spec.dcp_sharded,
         )
-        if vllm_version_is("0.35.0"):
-            empty_group = KVCacheGroup(
-                kv_cache_specs={},
-                manager_config=FullAttentionManager.config(),
-                block_size=32,
-                dcp_sharded=remote_spec.dcp_sharded,
-                unprojected_specs=(remote_spec,),
-            )
-            kv_cache_config = KVCacheConfig(
-                num_blocks=10,
-                kv_cache_tensors=[],
-                kv_cache_groups=[empty_group, local_group],
-            )
-        else:
-            global_group = KVCacheGroup(
-                kv_cache_specs={"layer0": remote_spec},
-                manager_config=FullAttentionManager.config(),
-                block_size=32,
-                dcp_sharded=remote_spec.dcp_sharded,
-            )
-            empty_group = KVCacheGroup(
-                kv_cache_specs={},
-                manager_config=FullAttentionManager.config(),
-                block_size=32,
-                dcp_sharded=remote_spec.dcp_sharded,
-            )
-            kv_cache_config = KVCacheConfig(
-                num_blocks=10,
-                kv_cache_tensors=[],
-                kv_cache_groups=[empty_group, local_group],
-                global_kv_cache_groups=(global_group, local_group),
-            )
+        global_group = KVCacheGroup(
+            kv_cache_specs={"layer0": remote_spec},
+            manager_config=FullAttentionManager.config(),
+            block_size=32,
+            dcp_sharded=remote_spec.dcp_sharded,
+        )
+        empty_group = KVCacheGroup(
+            kv_cache_specs={},
+            manager_config=FullAttentionManager.config(),
+            block_size=32,
+            dcp_sharded=remote_spec.dcp_sharded,
+        )
+        kv_cache_config = KVCacheConfig(
+            num_blocks=10,
+            kv_cache_tensors=[],
+            kv_cache_groups=[empty_group, local_group],
+            global_kv_cache_groups=(global_group, local_group),
+        )
 
         with (
             patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.init_ascend_config"),

@@ -113,7 +113,7 @@ def test_async_store_get_defers_until_worker_reports_terminal_hit():
     [
         False,
         pytest.param(
-            True, marks=pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Requires encoder bypass support")
+            True, marks=pytest.mark.skipif(vllm_version_is("0.36.0"), reason="Requires encoder bypass support")
         ),
     ],
 )

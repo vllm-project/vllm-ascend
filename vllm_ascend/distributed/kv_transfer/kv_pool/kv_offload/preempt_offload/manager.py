@@ -28,7 +28,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.meta
     PreemptOffloadMetadata,
     PreemptOffloadWorkerMetadata,
 )
-from vllm_ascend.utils import get_kv_cache_tensor_layers, vllm_version_is
+from vllm_ascend.utils import get_kv_cache_tensor_layers
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -95,12 +95,7 @@ class PreemptOffloadScheduler:
         logger.info(
             "PreemptOffloadScheduler: allocating %d CPU blocks (%.2f GB) for preempt offload, prefix caching=%s",
             self.num_cpu_blocks,
-            (
-                sum(t.size for t in self.cpu_kv_cache_config.kv_cache_tensors)
-                if vllm_version_is("0.35.0")
-                else self.num_cpu_blocks * kv_cache_config.max_stage_bytes_per_block
-            )
-            / (1024**3),
+            (self.num_cpu_blocks * kv_cache_config.max_stage_bytes_per_block) / (1024**3),
             self.enable_offload_prefix_caching,
         )
 
@@ -152,7 +147,7 @@ class PreemptOffloadScheduler:
         }
         group_has_mamba_conv: list[bool] = []
         for group in kv_cache_config.kv_cache_groups:
-            specs = group.distinct_specs if vllm_version_is("0.35.0") else group.kv_cache_specs.values()
+            specs = group.kv_cache_specs.values()
             group_has_mamba_conv.append(
                 any(isinstance(spec, MambaSpec) and spec.mamba_type in conv_backends for spec in specs)
             )
@@ -167,8 +162,6 @@ class PreemptOffloadScheduler:
         from vllm.v1.kv_cache_interface import KVCacheConfig as KVCacheConfigCls
         from vllm.v1.kv_cache_interface import KVCacheTensor
 
-        if vllm_version_is("0.35.0"):
-            assert gpu_config.kv_cache_tensors
         gpu_kv_cache_tensors = []
         for t in gpu_config.kv_cache_tensors:
             if get_kv_cache_tensor_layers(t):
@@ -176,9 +169,6 @@ class PreemptOffloadScheduler:
         num_gpu_blocks = gpu_config.num_blocks
         if cpu_capacity_bytes is None:
             num_cpu_blocks = max(1, int(offload_host_memory_ratio * num_gpu_blocks))
-        elif vllm_version_is("0.35.0"):
-            gpu_total_bytes = sum(t.size for t in gpu_kv_cache_tensors)
-            num_cpu_blocks = max(1, num_gpu_blocks * cpu_capacity_bytes // gpu_total_bytes)
         else:
             from vllm.v1.simple_kv_offload.sizing import num_offload_blocks
 
