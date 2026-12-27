@@ -24,7 +24,7 @@ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
     TargetDependentARSpeculator,
 )
 
-from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.worker.v2 import spec_decode as v2_spec_decode
 from vllm_ascend.worker.v2.spec_decode.gemma4.speculator import (
     AscendGemma4Speculator,
@@ -153,3 +153,53 @@ def test_prefill_keeps_cache_reading_states():
         speculator._prefill(2, 8, original, None)
 
     assert parent_prefill.call_args[0][2] is original
+
+
+def test_prefill_handles_mixed_fia_and_fa3_metadata():
+    speculator = AscendGemma4Speculator.__new__(AscendGemma4Speculator)
+    fa3_meta = SimpleNamespace()
+    original = {
+        "fia_sliding": SimpleNamespace(attn_state=AscendAttentionState.PrefillNoCache),
+        "fa3_full": fa3_meta,
+    }
+    with patch.object(AscendTargetDependentARSpeculator, "_prefill") as parent_prefill:
+        speculator._prefill(2, 8, original, None)
+
+    passed = parent_prefill.call_args[0][2]
+    assert passed is not original
+    assert passed["fia_sliding"].attn_state is AscendAttentionState.PrefillCacheHit
+    assert original["fia_sliding"].attn_state is AscendAttentionState.PrefillNoCache
+    assert not hasattr(passed["fa3_full"], "attn_state")
+
+
+def test_mixed_draft_updates_only_fia_and_reuses_target_lengths():
+    speculator = AscendGemma4Speculator.__new__(AscendGemma4Speculator)
+    speculator.attn_architecture = "FA3"
+    speculator.attn_groups = [
+        [SimpleNamespace(backend=object(), layer_names=["full"])],
+        [SimpleNamespace(backend=AscendAttentionBackend, layer_names=["swa"])],
+    ]
+    speculator.draft_attn_layer_names = {"full", "swa"}
+    speculator.use_dcp = False
+    speculator.num_speculative_steps = 3
+    speculator.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=32))
+    speculator._get_seq_lens_cpu = MagicMock(return_value=torch.tensor([10, 20, 7]))
+    with patch.object(AscendTargetDependentARSpeculator, "set_attn"):
+        speculator.set_attn()
+
+    fia = SimpleNamespace(
+        actual_seq_lengths_q=[2, 5],
+        seq_lens_list=[10, 20],
+        seq_lens_cpu=torch.zeros(3, dtype=torch.int32),
+        block_tables=torch.arange(6).reshape(3, 2),
+    )
+    metadata = {"full": SimpleNamespace(), "swa": fia}
+    prefill = speculator.build_fia_params(2, metadata, True)
+    assert [(p["layer_name"], p["actual_seq_lengths"]) for p in prefill] == [("swa", [2, 5])]
+
+    speculator._update_decode_attn_metadata(metadata, step=2, num_reqs=2)
+    assert fia.seq_lens_cpu.tolist() == [10, 20, 0]
+    assert not hasattr(metadata["full"], "seq_lens_cpu")
+    decode = speculator.build_fia_params(3, metadata, False)
+    assert [(p["layer_name"], p["actual_seq_lengths_kv"]) for p in decode] == [("swa", [10, 20, 0])] * 2
+    assert all(p["block_table"] is fia.block_tables for p in decode)
