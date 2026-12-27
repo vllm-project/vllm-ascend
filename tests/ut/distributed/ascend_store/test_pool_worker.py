@@ -2223,6 +2223,8 @@ class TestKVPoolWorkerInit(unittest.TestCase):
         extra = {"backend": "memcache", "store_tp_size": 1, "cache_prefix": "epoch"}
         for plan, cache, env, supported in (
             ("LBHNC", None, None, True),
+            ("HND", "NHD", None, True),
+            ("NHD", "LBHNC", None, False),
             (None, "LBHNC", "NHD", True),
             ("LBNHC", None, "HND", False),
             ("BLHNC", None, "HND", False),
@@ -2237,8 +2239,9 @@ class TestKVPoolWorkerInit(unittest.TestCase):
                     worker = make_worker(self, extra_config=extra, plan_layout=plan, cache_layout=cache)
                     self.assertIsNotNone(worker.shared_pool)
                 else:
-                    with self.assertRaisesRegex(ValueError, "requires Ascend HND"):
+                    with self.assertRaisesRegex(ValueError, "requires Ascend HND or LBHNC") as error:
                         make_worker(self, extra_config=extra, plan_layout=plan, cache_layout=cache)
+                    self.assertIn(f"got {plan or cache or env!r}", str(error.exception))
 
     def test_init_kv_head_less_than_tp(self):
         worker = make_worker(self, num_kv_heads=4, tp_rank=2, tp_size=8)

@@ -144,7 +144,7 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
                     or envs.VLLM_KV_CACHE_LAYOUT
                 )
                 if layout not in ("HND", "LBHNC"):
-                    raise ValueError("Shared pool currently requires Ascend HND cache layout")
+                    raise ValueError(f"Shared pool currently requires Ascend HND or LBHNC cache layout, got {layout!r}")
             if self.use_kvpp:
                 raise ValueError("Shared pool KVPP buffer ownership is not implemented")
         self.kv_cache_config = kv_cache_config
