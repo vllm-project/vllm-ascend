@@ -26,6 +26,8 @@ from vllm_ascend.distributed.kv_transfer.pd_pool.worker import PoolPDWorker
 class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
     """Layerwise or bulk P writes and prefix-aware D reads in one shared pool."""
 
+    _poll_pd_receive = False
+
     def __init__(self, vllm_config, role, kv_cache_config):
         super().__init__(vllm_config, role, kv_cache_config)
         # The local pool can start before a producer is selected. PD receives
@@ -72,9 +74,17 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
             pool = KVPoolWorker(vllm_config, False, kv_cache_config)
             extra = vllm_config.kv_transfer_config.kv_connector_extra_config
             self.worker = PoolPDWorker(
-                pool, background_receive=pool.kv_role == "kv_consumer" and extra.get("background_pd_receive", True)
+                pool,
+                extra_config=extra if layerwise and pool.kv_role == "kv_producer" else None,
+                background_receive=pool.kv_role == "kv_consumer" and extra.get("background_pd_receive", True),
             )
             self.worker.handoff_store_tp = extra["store_tp_size"]
+            self._poll_pd_receive = (
+                extra.get("poll_pd_receive") is True
+                and self.worker.receiver is not None
+                and not pool.save_decode_cache
+                and not layerwise
+            )
             if vllm_config.parallel_config.rank == 0:
                 self.lookup_server = LookupKeyServer(pool, vllm_config)
 
@@ -138,7 +148,11 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
         # Pool saves pin committed Mamba checkpoints until every worker has
         # acknowledged publication. Forward the existing event protocol so
         # those references are released even after a request is cancelled.
-        return self._get_worker().pool.build_connector_worker_meta()
+        worker = self._get_worker()
+        if worker.publication is None:
+            return worker.pool.build_connector_worker_meta()
+        meta, worker.prior_meta = worker.prior_meta, None
+        return meta
 
     def has_pending_push_work(self):
         return bool(self.scheduler and self.scheduler.pool.has_pending_push_work())
@@ -158,9 +172,9 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
     def wait_for_layer_load(self, layer_name):
         # PD receives gate admission of the new request. Only ordinary P
         # prefix loads have per-layer work on the current forward.
-        transfer = self._get_worker().transfer
-        if transfer.layerwise:
-            transfer.load_layer(layer_name)
+        worker = self._get_worker()
+        if worker.transfer.layerwise:
+            worker.load_layer(layer_name)
             if self._mamba_state is not None:
                 self._mamba_state.do_mamba_copy_for_layer(layer_name)
 
@@ -180,8 +194,38 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
         if worker.transfer.layerwise:
             worker.save_layer(layer_name)
 
+    def prepare_prefix_block_reuse(self, step):
+        worker = self._get_worker()
+        if worker.publication is not None and (
+            step.preempted_req_ids
+            or step.scheduled_new_reqs  # MRv2 also re-admits preempted requests here.
+            or worker.protected.intersection(step.finished_req_ids)
+            or not step.total_num_scheduled_tokens
+        ):
+            worker.join_prefix()
+
+    def bind_prefix_output(self, output):
+        publication = self._get_worker().publication
+        if publication is None:
+            return
+        if not hasattr(output, "take_kv_transfer_results"):
+            publication.result()
+            return
+        take = output.take_kv_transfer_results
+
+        def after_publication(result):
+            publication.result()
+            if take is not None:
+                take(result)
+
+        output.take_kv_transfer_results = after_publication
+
     def wait_for_save(self):
         self._get_worker().finish()
+
+    @property
+    def supports_transfer_polling(self) -> bool:
+        return self._poll_pd_receive
 
     def get_transfer_results(self, finished_req_ids):
         return self._get_worker().take_results(finished_req_ids)

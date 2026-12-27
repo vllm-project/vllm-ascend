@@ -35,6 +35,7 @@ class StoreLayerTask:
     io: MemcacheStoreLayoutIO
     sessions: tuple[StoreIOSession, ...]
     owners: frozenset[str]
+    consumed: threading.Event | None = None
 
 
 @dataclass(frozen=True)

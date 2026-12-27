@@ -169,7 +169,9 @@ def test_read_copy_coalesces_only_contiguous_ranges_inside_one_registration(
     source = ctypes.create_string_buffer(b"abcdefgh", 8)
     target = ctypes.create_string_buffer(8)
     address = ctypes.addressof(target)
-    io.set_coalesced_read_regions({address: 4, address + 4: 4} if registration_split else {address: 8})
+    io.set_coalesced_regions(
+        {address: 4, address + 4: 4} if registration_split else {address: 8}, reads=True, writes=False
+    )
     source_plan = plan(source)
     target_plan = replace(
         plan(target), segments=(PoolRange("layer.0", address, 0, 4), PoolRange("layer.0", address + 4, 4, 4))
@@ -196,13 +198,35 @@ def test_read_copy_coalesces_only_contiguous_ranges_inside_one_registration(
     assert not backend.leases
 
 
+@pytest.mark.parametrize("split,same_owner,sizes", [(False, True, [8]), (True, True, [4, 4]), (False, False, [4, 4])])
+def test_layer_write_respects_owner_and_registered_region(split, same_owner, sizes):
+    backend = MemoryBackend()
+    io = MemcacheStoreLayoutIO(backend)
+    source = ctypes.create_string_buffer(b"abcdefgh", 8)
+    address = ctypes.addressof(source)
+    io.set_coalesced_regions({address: 4, address + 4: 4} if split else {address: 8}, reads=False, writes=True)
+    obj = plan(source)
+    if same_owner:
+        left, right = obj.segments
+        obj = replace(obj, segments=(left, replace(right, owner=left.owner)))
+    session = io.begin([obj], writing=True)
+
+    def send(gvas, local, lengths):
+        assert list(lengths) == sizes
+        return backend.batch_copy(gvas, local, lengths, 0)
+
+    io.copy_save_layer([session], {"layer.0", "layer.1"}, send)
+    io.finish(session)
+    assert bytes(backend.objects[obj.key]) == source.raw
+
+
 def test_prepared_bundle_matches_original_native_vectors(monkeypatch):
     backend = MemoryBackend()
     io = MemcacheStoreLayoutIO(backend)
     source = ctypes.create_string_buffer(b"abcdefgh", 8)
     target = ctypes.create_string_buffer(8)
     address = ctypes.addressof(target)
-    io.set_coalesced_read_regions({address: 8})
+    io.set_coalesced_regions({address: 8}, reads=True, writes=False)
     writer = io.begin([plan(source)], writing=True)
     io.copy(writer)
     io.finish(writer)
