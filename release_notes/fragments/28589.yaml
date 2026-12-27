@@ -2,9 +2,8 @@ pr: 28589
 entries:
   - category: config
     text: >-
-      With vLLM 0.35.0 and pipeline parallelism disabled, SGLang-format
-      Qwen4-35B-A3B DFlash2 drafts now default to `hc_mix` instead of
-      `hc_mean` when `aux_hidden_state` is missing or empty.
-      Set `aux_hidden_state` to `hc_mean` in the draft config to keep the previous behavior.
-      Use `hc_mix` for post-HC capture. The legacy `block_input` value is rejected.
+      Qwen4-35B-A3B DFlash2 on vLLM 0.35.0 keeps `hc_mean` by default.
+      With pipeline parallelism disabled, pass `--hf-overrides '{"aux_hidden_state":"hc_mix"}'`
+      to capture post-HC attention inputs. The command-line value takes precedence
+      over the draft's `aux_hidden_state`. Valid sources are `hc_mean` and `hc_mix`.
     model: Qwen4-35B-A3B
