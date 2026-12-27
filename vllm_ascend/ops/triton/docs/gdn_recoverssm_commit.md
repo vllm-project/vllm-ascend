@@ -36,20 +36,12 @@ Each record contains correction `u`, effective key `k_hat`, and scalar decay
 
 ### Kernel launch
 
-On Atlas A3, both aligned and non-aligned commits can use the native Ascend C kernel adapted from
-[#26937](https://github.com/vllm-project/vllm-ascend/pull/26937). This path
-supports batches of 2–128, windows of 4, 6 or 8 tokens (3, 5 or 7 draft
-tokens), 32 value heads, `K=V=128` and FP32 checkpoint and replay pages.
-It reuses the device address table and commit plan. Each task prefetches the
-next tile into a second buffer and retains the source until it has computed
-both requested checkpoints. Without a block table, `prepare_commit_plan`
-sets the final destination to the source page for each valid row and clears
-the boundary index and length. The kernel then writes only the final state.
-The window is a runtime argument.
+On Atlas A3, the [RecoverSSM adapter](../../tilelang/README.md#gdn-recoverssm-adapter)
+can dispatch aligned and in-place updates to Ascend C for windows of 2–8 tokens
+and BF16 or FP32 checkpoints. The shared commit plan and device address table
+also drive the Triton fallback when the native operator is missing or ineligible.
 
-Other layouts, unsupported configurations and builds without the native
-operator use Triton. The Triton grid has
-`ceil(V / BV) * L * head_groups * B` programs.
+The Triton grid has `ceil(V / BV) * L * head_groups * B` programs.
 
 Ordinary state commit processes one head per program. The Ascend 950 grouped path
 handles two adjacent heads when `K=V=128` and `HV` is even and at least two. Unlike
