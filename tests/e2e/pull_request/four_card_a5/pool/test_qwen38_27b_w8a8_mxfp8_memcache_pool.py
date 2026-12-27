@@ -84,6 +84,9 @@ def _build_memcache_pool_config(underfs_root: str) -> MemcacheKVPoolConfig:
             "meta": {
                 "ock.mmc.log_level": "info",
                 "ock.mmc.meta_service.metrics_url": f"http://127.0.0.1:{METRICS_PORT}",
+                # Layerwise scheduler waits for SSD -> DRAM prefetch only when this is on.
+                "ock.mmc.storage.prefetch.enabled": True,
+                "ock.mmc.storage.pending_wait.timeout": 30000,
             },
             "local": {
                 "ock.mmc.log_level": "info",
