@@ -131,10 +131,10 @@ from vllm_ascend.utils import (
 )
 from vllm_ascend.worker.sentinel.npu_worker_sentinel import WorkerSentinel, fault_barrier_wrapper
 
-if vllm_version_is("0.35.0"):
-    from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors  # type: ignore[attr-defined]
-else:
+try:
     from vllm.distributed.pp_transport import AsyncIntermediateTensors
+except ImportError:
+    from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors  # type: ignore[attr-defined]
 
 if TYPE_CHECKING:
     from vllm.model_executor.model_loader.tensorizer import TensorizerConfig

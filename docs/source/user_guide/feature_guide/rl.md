@@ -867,6 +867,43 @@ an external router separately. See upstream
 [Data Parallel Deployment](https://docs.vllm.ai/en/latest/serving/data_parallel_deployment/)
 for the supported load-balancing modes.
 
+## Speculative anchor replay
+
+Use a paired vLLM build with the `replay` metrics level. Ascend MRV2 uses the
+native result for each verification round, including asynchronous scheduling
+and adaptive verification. Enable it only on trusted deployments because
+responses expose rejected draft tokens. Storage grows with the total number
+of proposed tokens.
+
+```python
+from vllm import LLM, SamplingParams
+from vllm_ascend.observability.anchor_replay import iter_anchor_replay
+
+llm = LLM(
+    model="Qwen/Qwen3-8B",
+    speculative_config={
+        "method": "dspark",
+        "model": "deepseek-ai/dspark_qwen3_8b_block7",
+        "num_speculative_tokens": 7,
+    },
+    async_scheduling=True,
+    per_request_spec_decode_metrics="replay",
+)
+result = llm.generate(["The capital of France is"], SamplingParams(temperature=0, max_tokens=32))[0]
+completion = result.outputs[0]
+trajectory = [*result.prompt_token_ids, *completion.token_ids]
+for branch in iter_anchor_replay(completion.spec_decode_metrics.to_dict()):
+    scoring_ids = branch.scoring_input_ids(trajectory)
+    print(branch.anchor, branch.proposal_ids, branch.accepted_count, branch.verified_count)
+```
+
+For HTTP serving, pass `--per-request-spec-decode-metrics replay` and use
+`metrics.speculative_decoding` from a single-sequence response. Retain the
+original prompt and output IDs for scoring. Each branch includes the accepted
+prefix, the first rejected token when present and the remaining draft IDs.
+Tokens past `verified_count` were never verified. The helper constructs the
+input for teacher scoring without sampling a new draft.
+
 ## Trace Replay
 
 Trace replay forces the engine to emit a predetermined token sequence during
@@ -918,6 +955,7 @@ The output tokens will always be `[15, 284, 1026, 374]`. The logprobs reflect th
 | `--enable-return-routed-experts` | MoE router replay | Return encoded expert routing decisions |
 | `--return-sampling-mask` | Sampling Mask (Distribution Replay) | Return the support set for each generated token; disabled by default |
 | `--enable-scale-out` | Token-in/token-out requests on a normal server | Register `/inference/v1/generate`; `--tokens-only` also registers this endpoint |
+| `--per-request-spec-decode-metrics replay` | speculative anchor replay | Return original draft tokens and verification boundaries |
 | `--enable-trace-replay` | trace replay | Forces decoding to follow a predetermined token sequence |
 
 For the Ascend-specific option definitions, see
