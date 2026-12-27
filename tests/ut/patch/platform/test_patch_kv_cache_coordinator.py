@@ -196,30 +196,18 @@ def test_lookahead_hash_preserves_hybrid_mtp_hit(num_pages):
     assert group_hits == (prefix_len, prefix_len)
 
 
-def test_coordinator_reads_producer_tag():
-    coordinator = _make_coordinator(
-        use_eagle=True,
-        kv_transfer_config=_kv_transfer_config(is_kv_producer=True, is_kv_consumer=False),
-    )
-    assert coordinator.kv_cache_config.kv_transfer_config.is_kv_producer
-    assert coordinator.block_pool.num_hash_lookahead_tokens == 1
-
-
-def test_coordinator_non_producer_tag():
-    coordinator = _make_coordinator(
-        use_eagle=True,
-        kv_transfer_config=_kv_transfer_config(is_kv_producer=False, is_kv_consumer=True),
-    )
-    assert coordinator.kv_cache_config.kv_transfer_config.is_kv_consumer
-    assert coordinator.block_pool.num_hash_lookahead_tokens == 1
-
-
-def test_coordinator_reads_standalone_drop_exemption():
-    # No kv-transfer config attached: a standalone instance. Not a PD
-    # producer, but every content-hash match is a verified local prompt
-    # block, so the EAGLE drop is suppressed just like on the producer.
-    coordinator = _make_coordinator(use_eagle=True, kv_transfer_config=None)
-    assert coordinator.kv_cache_config.kv_transfer_config is None
+@pytest.mark.parametrize(
+    "transfer",
+    [
+        _kv_transfer_config(is_kv_producer=True, is_kv_consumer=False),
+        _kv_transfer_config(is_kv_producer=False, is_kv_consumer=True),
+        None,
+    ],
+    ids=["producer", "consumer", "standalone"],
+)
+def test_eagle_hash_lookahead_is_independent_of_transfer_role(transfer):
+    coordinator = _make_coordinator(use_eagle=True, kv_transfer_config=transfer)
+    assert coordinator.kv_cache_config.kv_transfer_config is transfer
     assert coordinator.block_pool.num_hash_lookahead_tokens == 1
 
 
@@ -284,11 +272,7 @@ def test_public_builder_mounts_kv_transfer_config_on_default_path(monkeypatch, k
 
     from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
-    # A generic layout matches no Ascend divisor, so the public builder
-    # returns through the upstream default materializer. The PD consumer
-    # role must ride on that result too: the hybrid coordinator treats a
-    # config without it as standalone and would skip the EAGLE replay block
-    # drop used for external cache loads.
+    # Core placement must also publish the transfer config for scheduler forwarding.
     sentinel_config = SimpleNamespace()
     vllm_config = SimpleNamespace(
         attention_config=SimpleNamespace(hisparse_config=None),
@@ -305,6 +289,7 @@ def test_public_builder_mounts_kv_transfer_config_on_default_path(monkeypatch, k
     )
     assert result is sentinel_config
     assert result.kv_transfer_config is kv_transfer_config
+    assert result.scheduler_metadata_fields == ("kv_transfer_config",)
 
 
 class _RecordingManager:

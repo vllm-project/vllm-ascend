@@ -703,6 +703,29 @@ def test_public_qwen4_grouping_and_pool_charge_match_physical_backing() -> None:
     assert _qwen_block_bytes(groups) == expected_page_bytes
 
 
+def test_qsa_hisparse_publishes_transfer_metadata_without_pool_planning(monkeypatch):
+    from vllm_ascend.hisparse import host_pool
+    from vllm_ascend.models import kv_cache_config_builder as builder
+
+    runtime = SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=object()),
+        model_config=cache_model_config(Qwen4ExpCacheMixin, hf_config=SimpleNamespace(model_type="qwen4_exp")),
+        kv_transfer_config=SimpleNamespace(kv_role="kv_consumer"),
+    )
+    placed = SimpleNamespace()
+
+    def unexpected_pool(*args, **kwargs):
+        pytest.fail("QSA HiSparse must bypass shared host pooling and layerwise reuse")
+
+    monkeypatch.setattr(host_pool, "plan_shared_host_pool", unexpected_pool)
+    monkeypatch.setattr(builder, "plan_layerwise_cache_reuse", unexpected_pool)
+    monkeypatch.setattr(planning.DefaultKVCacheConfigBuilder, "get_kv_cache_config_from_groups", lambda *args: placed)
+    result = AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(runtime, _groups(), 8)
+    assert result is placed
+    assert result.kv_transfer_config is runtime.kv_transfer_config
+    assert result.scheduler_metadata_fields == ("kv_transfer_config",)
+
+
 def test_platform_builder_uses_qwen_pool_accounting() -> None:
     pytest.importorskip("vllm.v1.core.kv_cache_planning")
 

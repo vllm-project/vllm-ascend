@@ -75,3 +75,23 @@ def test_text_only_aliases_keep_core_grouping(registry, architecture):
     assert cls.__name__ == "AscendKimiLinearForCausalLM"
     assert not supports_kv_cache_grouping(cls)
     assert not hasattr(cls, "get_ascend_kv_cache_config")
+
+
+@pytest.mark.parametrize("architecture, expected", [("Qwen4ExpForCausalLM", True), ("KimiLinearForCausalLM", False)])
+def test_inspected_grouping_capability(registry, architecture, expected, monkeypatch, tmp_path):
+    from vllm.model_executor.models import registry as core_registry
+
+    # Inspect the registered model in-process so UT import patches apply,
+    # without reading or updating the user's on-disk model metadata.
+    monkeypatch.setattr(core_registry, "_run_in_subprocess", lambda fn: fn())
+    monkeypatch.setattr(core_registry._LazyRegisteredModel, "_get_cache_dir", staticmethod(lambda: tmp_path))
+    model = SimpleNamespace(registry=registry, architectures=[architecture], model_impl="vllm")
+    info, selected = registry.inspect_model_cls(model.architectures, model)
+    assert selected == architecture
+    assert info.supports_kv_cache_grouping is expected
+    model.supports_kv_cache_grouping = info.supports_kv_cache_grouping
+    resolved = resolve_cache_model_cls(SimpleNamespace(model_config=model))
+    if expected:
+        assert resolved is registry.resolve_model_cls(model.architectures, model)[0]
+    else:
+        assert resolved is None

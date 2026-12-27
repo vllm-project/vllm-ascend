@@ -115,7 +115,8 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             if place is not None:
                 config = place(vllm_config, kv_cache_groups, num_blocks, super().get_kv_cache_config_from_groups)
                 if config is not None:
-                    return config
+                    # Model-owned HiSparse placement bypasses host pooling and layerwise reuse.
+                    return _attach_transfer_and_speculation_metadata(vllm_config, config)
             from vllm_ascend.hisparse.host_pool import plan_shared_host_pool
 
             host_pool_plan = plan_shared_host_pool(vllm_config.kv_transfer_config)
@@ -126,10 +127,10 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                 config = super().get_kv_cache_config_from_groups(vllm_config, [target], num_blocks)
                 config.kv_cache_groups = kv_cache_groups
                 config.kv_cache_tensors.append(replace(config.kv_cache_tensors[0], layers=draft.layer_names))
-                return _attach_transfer_and_speculation_metadata(vllm_config, config)
+                return _finalize_pool_placement(vllm_config, config)
             if hisparse_enabled:
                 config = super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
-                return _attach_transfer_and_speculation_metadata(vllm_config, config)
+                return _finalize_pool_placement(vllm_config, config)
             # Re-evaluate the projected groups on every PP stage.
             place = getattr(model_cls, "get_ascend_kv_cache_config", None)
             config = place(vllm_config, kv_cache_groups, num_blocks) if place is not None else None
@@ -137,7 +138,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                 config = self._place_native_replicated_draft_pools(vllm_config, kv_cache_groups, pools, num_blocks)
             if config is None:
                 config = super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
-            return _attach_transfer_and_speculation_metadata(vllm_config, config)
+            return _finalize_pool_placement(vllm_config, config)
 
     def _place_native_replicated_draft_pools(self, vllm_config, groups, pools, num_blocks):
         build_pool = super().get_kv_cache_config_from_groups
@@ -267,18 +268,11 @@ def _attach_transfer_and_speculation_metadata(
     vllm_config: VllmConfig,
     kv_cache_config: KVCacheConfig,
 ) -> KVCacheConfig:
-    """Keep transfer and speculation metadata on every materialization path.
+    """Declare scheduler metadata on every placement path.
 
-    Attach ``kv_transfer_config`` onto the built config: ``KVCacheConfig`` has
-    no native field, and the PD prefill-producer role read back by the kv-cache
-    coordinator (see ``patch_kv_cache_coordinator.py``) must ride on the config
-    object - the coordinator factory receives ``KVCacheConfig`` but not
-    ``VllmConfig``. Release copies the worker config. Main builds
-    the scheduler config separately, so patch_kv_cache_owner_map forwards
-    the declared fields after planning. The hybrid cache coordinator treats a config
-    without the role as standalone and would skip the EAGLE replay block drop
-    used for external cache loads, so the upstream default materializer's
-    result carries it too.
+    Core either copies the worker config or builds a separate scheduler
+    config. In the latter case patch_kv_cache_owner_map forwards the named
+    fields after placement, including any layerwise reuse budget.
     """
     kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
     kv_cache_config.kv_transfer_config = kv_transfer_config
@@ -292,6 +286,13 @@ def _attach_transfer_and_speculation_metadata(
             i for i, group in enumerate(groups) if group.draft_prefix_only
         )
         kv_cache_config.scheduler_metadata_fields += ("dspark_context_group_ids", "dspark_draft_only_group_ids")
+    return kv_cache_config
+
+
+def _finalize_pool_placement(vllm_config: VllmConfig, kv_cache_config: KVCacheConfig) -> KVCacheConfig:
+    """Account for layerwise reuse only on pool-managed placement paths."""
+    _attach_transfer_and_speculation_metadata(vllm_config, kv_cache_config)
+    kv_transfer_config = kv_cache_config.kv_transfer_config
     reuse_layout = plan_layerwise_cache_reuse(kv_cache_config, vllm_config)
     if reuse_layout is not None:
         assert kv_transfer_config is not None

@@ -441,9 +441,7 @@ def place_qsa_hisparse_cache(vllm_config, groups, num_blocks, default_placement:
     """Core places host, device and dense MTP together without AscendStore host pooling."""
     if not is_qsa_hisparse_enabled(vllm_config):
         return None
-    config = default_placement(vllm_config, groups, num_blocks)
-    config.scheduler_metadata_fields = ()
-    return config
+    return default_placement(vllm_config, groups, num_blocks)
 
 
 def get_qwen4_exp_kv_cache_groups(

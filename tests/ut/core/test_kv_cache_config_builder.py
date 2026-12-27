@@ -810,7 +810,7 @@ def test_projected_placement_is_independent_of_previous_grouping(monkeypatch):
         get_ascend_kv_cache_config = Mock()
 
     runtime.model_config = cache_model_config(Target)
-    monkeypatch.setattr(builder_module, "_attach_transfer_and_speculation_metadata", lambda _, config: config)
+    monkeypatch.setattr(builder_module, "_finalize_pool_placement", lambda _, config: config)
     reused = AscendKVCacheConfigBuilder()
     assert reused.get_kv_cache_groups(runtime, builder_inputs(generic_specs()), resolve_dcp_interleave=False) is groups
     for builder in (reused, AscendKVCacheConfigBuilder()):
