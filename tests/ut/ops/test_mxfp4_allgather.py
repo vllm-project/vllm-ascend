@@ -100,20 +100,6 @@ class TestMXFP4AllGather(TestCase):
                 self.assertIsNone(out.pertoken_scale)
                 self.quant.assert_not_called()
 
-    def test_router_requires_original_activations(self):
-        router = AscendFusedTopKRouter(top_k=8, global_num_experts=288)
-        layer = SimpleNamespace(router=router, _allow_mxfp4_dp_quant=True, apply_router_weight_on_input=False)
-        self.assertTrue(AscendRoutedExperts._can_quantize_before_dp(layer))
-        for name, value in (
-            ("_allow_mxfp4_dp_quant", False),
-            ("apply_router_weight_on_input", True),
-            ("router", object()),
-        ):
-            with self.subTest(name=name), patch.object(layer, name, value):
-                self.assertFalse(AscendRoutedExperts._can_quantize_before_dp(layer))
-        router.custom_routing_function = lambda *args: None
-        self.assertFalse(AscendRoutedExperts._can_quantize_before_dp(layer))
-
     def test_forward_with_preselected_comm_gates_mxfp4_prepare_quant_type(self):
         x = torch.ones(2, 64, dtype=torch.bfloat16)
         logits = torch.zeros(2, 8)
@@ -138,6 +124,7 @@ class TestMXFP4AllGather(TestCase):
                 QuantType.NONE,
             ),
             ("custom_router_subclass", _CustomRouter(top_k=2, global_num_experts=8), True, False, QuantType.NONE),
+            ("non_builtin_router", SimpleNamespace(eplb_state=None), True, False, QuantType.NONE),
             (
                 "apply_router_weight_on_input",
                 AscendFusedTopKRouter(top_k=2, global_num_experts=8),
