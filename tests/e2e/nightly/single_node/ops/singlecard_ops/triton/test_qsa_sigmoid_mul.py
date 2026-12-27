@@ -4,7 +4,11 @@
 import pytest
 import torch
 
-from vllm_ascend.ops.triton.qwen4_exp.gate import qsa_sigmoid_mul_
+from vllm_ascend.ops.triton.qwen4_exp.gate import (
+    qsa_masked_sigmoid_mul_out,
+    qsa_sigmoid_mul_,
+    qsa_sigmoid_mul_out,
+)
 
 # Exercise semantic boundaries in each supported dtype without multiplying
 # every TP width and storage layout by the dtype matrix.
@@ -137,3 +141,27 @@ def test_qsa_sigmoid_mul_invalid_inner_stride():
     gate = torch.empty_like(output)
     with pytest.raises(ValueError, match="last dimension"):
         qsa_sigmoid_mul_(output[:, ::2], gate[:, ::2], 4)
+
+
+@pytest.mark.parametrize("rows,live", [(16, 13), (257, 250)])
+def test_qsa_sigmoid_mul_out_and_masked_out(rows: int, live: int) -> None:
+    torch.manual_seed(17)
+    width = 2048
+    src = torch.empty((live, width), dtype=torch.bfloat16, device="npu").uniform_(-2.0, 2.0)
+    gate = torch.empty((rows, width), dtype=torch.bfloat16, device="npu").uniform_(-6.0, 6.0)
+    gate[live:] = float("nan")
+    output = torch.full((rows, width), 77.0, dtype=torch.bfloat16, device="npu")
+
+    qsa_sigmoid_mul_out(src, gate, output, live)
+    expected = torch.zeros_like(output)
+    expected[:live] = (src.float() * torch.sigmoid(gate[:live].float())).to(output.dtype)
+    assert_gate_close(output, expected)
+    assert torch.count_nonzero(output[live:]).item() == 0
+
+    vis = (torch.arange(live, device="npu") % 3 != 1).view(live, 1, 1)
+    masked_out = torch.full((rows, 8, 256), 55.0, dtype=torch.bfloat16, device="npu")
+    qsa_masked_sigmoid_mul_out(src.view(live, 8, 256), gate.view(rows, 8, 256), vis, masked_out, live)
+    exp_masked = expected.view(rows, 8, 256).clone()
+    exp_masked[:live] = torch.where(vis, exp_masked[:live], torch.zeros_like(exp_masked[:live]))
+    assert_gate_close(masked_out, exp_masked)
+    assert torch.count_nonzero(masked_out[live:]).item() == 0

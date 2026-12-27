@@ -26,6 +26,7 @@ from vllm_ascend.models.qwen4_exp.c8_formats import (  # noqa: E402
 from vllm_ascend.models.qwen4_exp.gbsa import qsa_int8_c8_attention  # noqa: E402
 from vllm_ascend.models.qwen4_exp.lightning_indexer import qsa_select_paged_tokens_lightning_v2  # noqa: E402
 from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend  # noqa: E402
+from vllm_ascend.ops.triton.qwen4_exp.broadcast_union_inputs import broadcast_union_inputs  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_metadata_inputs import prepare_qli_metadata_inputs  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import prepare_qli_query  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.qsa import (  # noqa: E402
@@ -471,3 +472,22 @@ def test_qsa_c8_prepare_matches_unfused_chain(
         assert q_act is not None and kv_act is not None and c8_q_act is None
         assert torch.equal(q_act, q_ref)
         assert torch.equal(kv_act, kv_ref)
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("kv_heads", [1, 2, 4])
+def test_broadcast_union_inputs_npu(kv_heads: int) -> None:
+    """Verify multi-tile NPU replication of UnionSparseGen outputs across kv_heads."""
+    init_device_properties_triton()
+    gen = torch.Generator(device="cpu").manual_seed(900 + kv_heads)
+    u_idx = torch.randint(-1, 512, (1, 63, 131), generator=gen, dtype=torch.int32).npu()
+    u_cnt = torch.randint(0, 131, (1, 63), generator=gen, dtype=torch.int32).npu()
+    exact = torch.randint(0, 256, (1, 503, 37), generator=gen, dtype=torch.int32).npu()
+    inputs = (u_idx, u_cnt, exact)
+    outputs = broadcast_union_inputs(inputs, kv_heads)
+    if kv_heads == 1:
+        assert outputs == inputs
+    else:
+        for act, src in zip(outputs, inputs):
+            assert act.is_contiguous()
+            assert torch.equal(act, src.expand(kv_heads, *src.shape[1:]).contiguous())

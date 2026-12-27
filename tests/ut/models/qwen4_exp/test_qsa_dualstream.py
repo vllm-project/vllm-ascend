@@ -19,7 +19,8 @@ from vllm.model_executor.parameter import (
     PerTensorScaleParameter,
 )
 
-from vllm_ascend.models.qwen4_exp import qsa
+from vllm_ascend.models.qwen4_exp import attention_dispatch, qsa
+from vllm_ascend.ops.triton.qwen4_exp.broadcast_union_inputs import broadcast_union_inputs
 
 
 def make_indexer(*, skip_topk=False, pcp=False):
@@ -464,6 +465,77 @@ def test_int8_c8_shared_transaction_dispatches_fused_prepare_modes(monkeypatch, 
         assert kwargs["fused_projection"] is projection and kwargs["index_projection"] is index_projection
 
 
+def test_union_direct_output_gate_and_broadcast_union_inputs(monkeypatch):
+    """Verify Union direct output gating without copy and multi-KV-head sparse input replication."""
+    impl = qsa.AscendQSAImpl(2, 4, 0.5, 1, "int8")
+    caches = (
+        torch.zeros(1, 4, 1, 4, dtype=torch.int8),
+        torch.zeros(1, 4, 1, 4, dtype=torch.int8),
+        torch.ones(1, 1, 4, 1),
+    )
+    v_scale, slots = torch.ones(1, 4), torch.arange(3, dtype=torch.int64)
+    cur_k, cur_v = torch.ones(3, 1, 4, dtype=torch.bfloat16), torch.ones(3, 1, 4, dtype=torch.bfloat16)
+    layer = SimpleNamespace(
+        qsa_kv_format=qsa.QSAKVCacheFormat.INT8_C8,
+        fa_v=SimpleNamespace(scale=v_scale),
+        topk_indices_buffer=torch.zeros(4, 6, dtype=torch.int32),
+        indexer=SimpleNamespace(token_topk=12, compress_ratio=4, skip_topk=False),
+    )
+    plan = SimpleNamespace(
+        requests=(attention_dispatch.QSARequest(request_index=0, query_start=0, query_end=3, is_prefill=True),),
+        union_batches=(
+            attention_dispatch.QSAUnionBatch(query_start=0, query_end=3, query_starts=(0, 3), request_indices=(0,)),
+        ),
+        decode_spans=(),
+        prepared_union_batches=(SimpleNamespace(),),
+        covered_rows=3,
+    )
+    layout = SimpleNamespace(
+        block_table=torch.zeros(1, 2, dtype=torch.int32),
+        request_plan=plan,
+        pages=torch.tensor([0], dtype=torch.int64),
+        current_destinations=torch.arange(3, dtype=torch.int64),
+        restore_indices=None,
+    )
+    bf16_page = torch.zeros(1, 4, 1, 4, dtype=torch.bfloat16)
+    monkeypatch.setattr(qsa, "_prepare_step_union_layout", lambda *a, **kw: layout)
+    monkeypatch.setattr(qsa, "materialize_prepared_pages", lambda *a, **kw: (bf16_page, bf16_page))
+
+    def fake_dispatch(*args, allow_separate_result=False):
+        assert allow_separate_result is True
+        return torch.full((3, 2, 4), 2.0, dtype=torch.bfloat16)
+
+    monkeypatch.setattr(qsa, "dispatch_qsa_attention", fake_dispatch)
+    meta = SimpleNamespace(
+        num_actual_tokens=3, qsa_request_plan=plan, block_table=layout.block_table, slot_mapping=slots
+    )
+    output = torch.full((4, 2, 4), 99.0, dtype=torch.bfloat16)
+    ret = impl.forward(
+        layer,
+        torch.zeros(4, 2, 4, dtype=torch.bfloat16),
+        caches,
+        meta,
+        output,
+        token_to_req=torch.zeros(4, dtype=torch.int32),
+        logical_positions=torch.arange(4, dtype=torch.int64),
+        seq_lens=torch.tensor([3], dtype=torch.int32),
+        current_kv=(cur_k, cur_v),
+        gate_out=torch.zeros(4, 2, 4, dtype=torch.bfloat16),
+    )
+    torch.testing.assert_close(ret, torch.ones(3, 2, 4, dtype=torch.bfloat16))
+    torch.testing.assert_close(output[:3], torch.ones(3, 2, 4, dtype=torch.bfloat16))
+    torch.testing.assert_close(output[3:], torch.zeros(1, 2, 4, dtype=torch.bfloat16))
+
+    inputs = (
+        torch.arange(12, dtype=torch.int32).reshape(1, 3, 4),
+        torch.arange(3, dtype=torch.int32).reshape(1, 3),
+        torch.arange(24, dtype=torch.int32).reshape(1, 3, 8),
+    )
+    for out_t, in_t in zip(broadcast_union_inputs(inputs, 2), inputs):
+        assert torch.equal(out_t, in_t.expand(2, *in_t.shape[1:]).contiguous())
+    assert broadcast_union_inputs(inputs, 1) == inputs
+
+
 @pytest.mark.parametrize("mode", ["decode", "skip_topk", "union_prefill"])
 def test_int8_c8_fused_prepare_dispatches_and_skips_redundant_updates(monkeypatch, mode):
     """Verify _run_qsa routes INT8 C8 prefill/decode through try_qsa_c8_prepare with inline KV cache updates."""
@@ -566,6 +638,7 @@ def test_int8_c8_fused_prepare_dispatches_and_skips_redundant_updates(monkeypatc
     prep_mock.assert_called_once()
     kv_store_mock.assert_not_called()
     assert prep_mock.call_args.kwargs["main_key_cache"] is layer.kv_cache[0]
+    assert attended["gate_out"] is not None
     if mode == "union_prefill":
         assert prep_mock.call_args.kwargs["write_bf16_qkv"] is True
         assert prep_mock.call_args.kwargs["fuse_main_c8_query"] is False
