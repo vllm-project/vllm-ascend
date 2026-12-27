@@ -1186,6 +1186,7 @@ def test_mla_cache_spec_uses_physical_heads_for_kimi_k3(
         vllm_config.kv_transfer_config = SimpleNamespace(
             is_kv_producer=False,
             is_kv_consumer=True,
+            has_connector=lambda name: name == "SfaRemoteD2HConnector",
             kv_connector="SfaRemoteD2HConnector",
             kv_connector_extra_config={},
         )
@@ -1325,6 +1326,42 @@ def test_hybrid_sfa_cache_specs_follow_hisparse_geometry(
         resolved.assert_not_called()
         assert specs["main"].block_stride_alignment == MultipleOf(16)
         assert specs["state"] == state
+
+
+@pytest.mark.parametrize(
+    "connector,child,planes",
+    [
+        ("OffloadingConnector", None, False),
+        ("MultiConnector", "OffloadingConnector", False),
+        ("MultiConnector", "MooncakeConnector", True),
+        (None, None, True),
+    ],
+)
+def test_mla_native_offload_layout(connector, child, planes):
+    from vllm.config.kv_transfer import KVTransferConfig
+
+    transfer = None
+    if connector:
+        transfer = KVTransferConfig(
+            kv_connector=connector,
+            kv_role="kv_both",
+            kv_connector_extra_config={"connectors": [{"kv_connector": child}]} if child else {},
+        )
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="deepseek_v3")),
+        kv_transfer_config=transfer,
+    )
+    spec = MLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=576, dtype=torch.bfloat16)
+    layer = SimpleNamespace(
+        impl=SimpleNamespace(use_flashmla=False),
+        num_heads=16,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        is_draft_layer=False,
+        _get_kv_cache_format=lambda spec: (576, spec.dtype, None, False, False, False),
+    )
+    layout = AscendMLAAttention._get_ascend_cache_layout(layer, config, spec, False)
+    assert layout.contiguous_cache_components is planes
 
 
 @pytest.mark.parametrize(

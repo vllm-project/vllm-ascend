@@ -492,6 +492,64 @@ def test_ascend_connector_worker_accepts_separate_kv_tensors(
     ]
 
 
+@pytest.mark.parametrize("ratio", [1, 2])
+def test_native_offload_round_trip_bound_planes(monkeypatch, ratio):
+    from vllm_ascend.attention.kv_cache_binding import bound_component_planes
+
+    spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=3, dtype=torch.bfloat16)
+    group = KVCacheGroup.from_layers({name: FullAttentionManager.layer_config(spec) for name in ("pa", "ordinary")})
+    worker = AscendOffloadingConnectorWorker.__new__(AscendOffloadingConnectorWorker)
+    worker.kv_cache_config = SimpleNamespace(
+        num_blocks=3,
+        kv_cache_groups=[group],
+        kv_cache_tensors=[],
+        prefix_cacheable_group_ids=(0,),
+        hisparse_host_num_blocks=None,
+        pool_num_blocks=lambda pool: 3,
+    )
+    page = torch.zeros((3 * ratio, 1, 4 // ratio, 6), dtype=spec.dtype)
+    key, value = page.view(2, 3 * ratio, 4 // ratio, 1, 3).unbind()
+    ordinary = torch.zeros_like(page)
+    context = {
+        "pa": SimpleNamespace(kv_cache=(key, value)),
+        "ordinary": SimpleNamespace(kv_cache=ordinary.chunk(2, -1)),
+    }
+    worker.vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context=context))
+    assert bound_component_planes(context["ordinary"], ordinary) is None
+    assert bound_component_planes(context["pa"], ordinary) is None  # stale binding
+
+    class Pages(dict):
+        kernel_block_sizes = (4 // ratio,)
+        memory = SimpleNamespace(
+            layer_spans={"ordinary": (SimpleNamespace(pool=0),)},
+            span_view=lambda span, blocks: ordinary.view(torch.int8).view(blocks, -1),
+        )
+
+    pages = Pages(pa=page, ordinary=ordinary)
+    captured = []
+    worker._init_worker = captured.append
+
+    def mappings(config, cache_config, caches):
+        assert caches is pages
+        return {}
+
+    monkeypatch.setattr(connector_mod, "derive_canonical_mappings", mappings)
+    worker.register_kv_caches(pages)
+    assert pages["pa"] is page
+    (canonical,) = captured
+    assert len(canonical.group_data_refs[0]) == 3
+    key[:ratio].fill_(3)
+    value[:ratio].fill_(7)
+    ordinary[:ratio].fill_(9)
+    for ref in canonical.group_data_refs[0]:
+        rows = canonical.tensors[ref.tensor_idx].tensor
+        host = rows[0, : ref.page_size_bytes].clone()
+        rows[1, : ref.page_size_bytes].copy_(host)
+    for tensor, marker in ((key, 3), (value, 7), (ordinary, 9)):
+        assert tensor[: 2 * ratio].eq(marker).all()
+        assert tensor[2 * ratio :].eq(0).all()
+
+
 def test_ascend_connector_worker_accepts_aligned_mamba_states(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

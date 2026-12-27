@@ -255,7 +255,7 @@ class AscendMLAAttention(MLAAttention):
             # Native offload copies one raw manager page per block. Keep its
             # NoPE and RoPE together, as for Kimi, instead of in global planes.
             transfer = getattr(vllm_config, "kv_transfer_config", None)
-            native_offload = getattr(transfer, "kv_connector", None) == "OffloadingConnector"
+            native_offload = transfer is not None and transfer.has_connector("OffloadingConnector")
             values["contiguous_cache_components"] = not use_flashmla and not is_kimi and not native_offload
         head_size, dtype, cache_dtype_str, use_sfa_turboquant, use_sfa_c8, use_sfa_hif8 = self._get_kv_cache_format(
             spec

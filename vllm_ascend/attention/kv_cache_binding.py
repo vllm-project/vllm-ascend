@@ -135,6 +135,28 @@ def resolve_connector_kv_caches(
     return {**kv_caches, **resolved}
 
 
+def bound_component_planes(layer: Any, page: torch.Tensor) -> tuple[torch.Tensor, ...] | None:
+    """Return the actual layer-wide planes shared by block copy and native offload.
+
+    A layout request may fall back to strided pages at bind time. Only accept
+    dense components that partition this exact allocation in physical order.
+    """
+    bound = getattr(layer, "kv_cache", None)
+    if not isinstance(bound, tuple) or len(bound) < 2 or not page.is_contiguous():
+        return None
+    start = offset = page.data_ptr()
+    for part in bound:
+        if (
+            not isinstance(part, torch.Tensor)
+            or part.device != page.device
+            or not part.is_contiguous()
+            or part.data_ptr() != offset
+        ):
+            return None
+        offset += part.nbytes
+    return bound if offset == start + page.nbytes else None
+
+
 def bind_ascend_kv_caches(
     forward_context: dict[str, Any],
     kv_cache_config,
@@ -172,12 +194,17 @@ def bind_ascend_kv_caches(
                     if requires_contiguous_pa_kv_cache(layer, vllm_config, spec):
                         spec = replace(spec, contiguous_cache_components=True)
                 bind(layer, page, spec, kv_cache_config)
+                if record_copy_views is None or getattr(spec, "store_on_host", False):
+                    continue
+                planes = bound_component_planes(layer, page)
+                if planes is not None:
+                    record_copy_views[name] = planes
+                    continue
+                # Some backends own separate buffers or overlapping auxiliary views.
                 bound = getattr(layer, "kv_cache", None)
                 if (
-                    record_copy_views is not None
-                    and isinstance(bound, tuple)
+                    isinstance(bound, tuple)
                     and len(bound) > 1
-                    and not getattr(spec, "store_on_host", False)
                     and (
                         getattr(spec, "contiguous_cache_components", False)
                         or uses_contiguous_cache_components(backend, spec)
