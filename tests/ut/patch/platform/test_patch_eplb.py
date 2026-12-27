@@ -13,7 +13,6 @@ from vllm.config import EPLBConfig, ParallelConfig, VllmConfig
 from vllm.config import parallel as parallel_module
 from vllm.distributed.eplb.eplb_communicator import EplbCommunicator
 from vllm.distributed.eplb.eplb_utils import CpuGpuEvent
-from vllm.platforms import current_platform
 from vllm.v1.executor.multiproc_executor import WorkerProc
 
 from tests.ut.distributed.eplb.test_hixl_communicator import _shared_models
@@ -22,20 +21,6 @@ from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
 from vllm_ascend.ops.fused_moe.routed_experts import EplbExpertTensorList
 from vllm_ascend.patch.platform import patch_eplb
 from vllm_ascend.platform import NPUPlatform
-
-
-class _FakeNpuPlatform:
-    device_type = "npu"
-
-    def __getattr__(self, name):
-        return getattr(current_platform, name)
-
-
-@contextmanager
-def _npu_parallel_config_platform():
-    with patch.object(parallel_module, "current_platform", NPUPlatform()):
-        yield
-    return
 
 
 @contextmanager
@@ -47,10 +32,9 @@ def _without_any_hixl_binding():
 
 def test_parallel_and_vllm_config_keep_upstream_validation():
     with (
-        _npu_parallel_config_platform(),
+        patch.object(parallel_module, "current_platform", NPUPlatform()),
         patch("vllm_ascend.logger.configure_ascend_file_logging"),
         patch("vllm_ascend.logger.configure_ascend_logging"),
-        patch("vllm.distributed.nixl_utils.is_nixl_available", return_value=False),
         # Stub the local probe: whether this container happens to ship a
         # usable hixl binding must not change the assertion.
         patch.object(patch_eplb, "_probe_local_hixl_binding", return_value=("none", "stubbed")),
@@ -77,24 +61,23 @@ def test_parallel_and_vllm_config_keep_upstream_validation():
 def test_eplb_policy_config_supports_stair_and_default():
     for name, expected in ((None, "stair"), ("stair", "stair"), ("default", "default")):
         config = EPLBConfig(policy=name, communicator="hixl")
-        assert config.policy == name
         NPUPlatform.check_and_update_eplb_config(SimpleNamespace(eplb_config=config))
         assert config.policy == expected
     with pytest.raises(ValueError, match="Unknown Ascend EPLB policy"):
         NPUPlatform.check_and_update_eplb_config(SimpleNamespace(eplb_config=EPLBConfig(policy="other")))
-    return
 
 
 def test_eplb_communicator_config_supports_hixl():
     assert EPLBConfig().communicator is None
-    assert EPLBConfig(communicator="hixl").communicator == "hixl"
-    assert EPLBConfig(communicator="torch_gloo").communicator == "torch_gloo"
+    for name in ("hixl", "torch_gloo"):
+        config = EPLBConfig(communicator=name)
+        NPUPlatform.check_and_update_eplb_config(SimpleNamespace(eplb_config=config))
+        assert config.communicator == name
 
     for name in ("torch_nccl", "torch_xccl", "symm_mem"):
         config = EPLBConfig(communicator=name)
         with pytest.raises(ValueError, match="requires the torch_gloo or hixl communicator"):
             NPUPlatform.check_and_update_eplb_config(SimpleNamespace(eplb_config=config))
-    return
 
 
 def _resolver_fixtures(communicator=None, auto_selected=False, additional_config=None):
@@ -224,19 +207,13 @@ def test_group_hixl_binding_consensus_degrades_when_probe_fails(monkeypatch):
         assert patch_eplb._group_hixl_binding_consensus() == "none"
 
 
-def test_parallel_config_platform_patch_is_idempotent():
-    proxy = parallel_module.current_platform
-
-    assert NPUPlatform.supports_eplb()
-    config = SimpleNamespace(eplb_config=EPLBConfig(policy=None))
+def test_eplb_communicator_auto_selection_is_idempotent():
+    config = SimpleNamespace(eplb_config=EPLBConfig())
     with patch.object(patch_eplb, "_probe_local_hixl_binding", return_value=("official", None)) as probe:
         NPUPlatform.check_and_update_eplb_config(config)
         NPUPlatform.check_and_update_eplb_config(config)
     probe.assert_called_once_with()
     assert config.eplb_config.communicator == "hixl"
-    assert not isinstance(proxy, patch_eplb._CudaAlikeEplbPlatformProxy)
-
-    assert parallel_module.current_platform is proxy
 
 
 def test_communicator_factory_creates_ascend_gloo_communicator(monkeypatch):

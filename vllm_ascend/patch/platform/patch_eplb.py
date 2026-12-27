@@ -9,13 +9,11 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import wraps
 from inspect import signature
-from typing import Any, Literal, get_args
+from typing import Any
 
 import numpy as np
 import torch
-from pydantic.dataclasses import rebuild_dataclass
 from vllm.config import get_current_vllm_config
-from vllm.config import parallel as _parallel_config
 from vllm.distributed import get_eplb_group
 from vllm.distributed.eplb import async_worker as _async_worker
 from vllm.distributed.eplb import eplb_communicator as _eplb_communicator
@@ -47,7 +45,6 @@ _PATCH_MARKER = "_vllm_ascend_eplb_patch"
 # Old async APIs pass one target layer at a time. Preserve the augmented full
 # target on its per-model communicator until the last workspace commit.
 _EXPLICIT_TRANSFER_TARGET_ATTR = "_vllm_ascend_explicit_transfer_target"
-_ASCEND_EPLB_POLICIES = ("default", "stair")
 # Sentinel telling build_expert_params_mapping to omit redundant weight aliases
 # when static EPLB maps logical expert IDs directly to local slots.
 _STATIC_EXPERT_MAPPING_EP_SIZE = -1
@@ -83,26 +80,6 @@ class _DeferredConsumedEvent:
         if not self._recorded:
             raise RuntimeError("Upstream EPLB workspace move did not acknowledge the pending result.")
         self._consumed_event.record(self._stream)
-
-
-class _CudaAlikeEplbPlatformProxy:
-    """Delegate platform operations while exposing EPLB validation capability."""
-
-    def __init__(self, platform) -> None:
-        self._platform = platform
-
-    def is_cuda_alike(self) -> bool:
-        return _is_npu_platform(self._platform) or self._platform.is_cuda_alike()
-
-    def supports_eplb(self) -> bool:
-        return _is_npu_platform(self._platform) or self._platform.supports_eplb()
-
-    def __getattr__(self, name):
-        return getattr(self._platform, name)
-
-
-def _is_npu_platform(platform) -> bool:
-    return getattr(platform, "device_type", None) == "npu"
 
 
 def _probe_local_hixl_binding() -> tuple[str, str | None]:
@@ -180,8 +157,8 @@ def _clamp_stair_limits_for_gloo_fallback(ascend_eplb_config) -> Any:
     return ascend_eplb_config.stair_config
 
 
-# Provisional auto-selection marker set on an EPLBConfig instance by the
-# ParallelConfig post-init hook (config stage, per-process probe). The
+# Provisional auto-selection marker set on an EPLBConfig instance by
+# NPUPlatform.check_and_update_eplb_config (config stage, per-process probe). The
 # worker-stage consensus in resolve_ascend_eplb_communicator() consumes it:
 # auto-selected communicators are re-validated group-wide, explicit user
 # settings are never touched.
@@ -247,85 +224,6 @@ def select_provisional_eplb_communicator(eplb_config) -> None:
             reason,
         )
     _mark_auto_selected(eplb_config)
-
-
-def _patch_parallel_config() -> None:
-    platform = _parallel_config.current_platform
-    if not isinstance(platform, _CudaAlikeEplbPlatformProxy):
-        _parallel_config.current_platform = _CudaAlikeEplbPlatformProxy(platform)
-
-    original_post_init = _parallel_config.ParallelConfig.__post_init__
-    if getattr(original_post_init, _PATCH_MARKER, False):
-        return
-
-    @wraps(original_post_init)
-    def _post_init(config):
-        if (
-            _is_npu_platform(_parallel_config.current_platform)
-            and config.enable_eplb
-            and config.eplb_config.communicator is None
-        ):
-            # Provisional per-process decision; must precede the upstream
-            # auto-selection below so it is not preempted by nixl/gloo.
-            select_provisional_eplb_communicator(config.eplb_config)
-        original_post_init(config)
-
-    setattr(_post_init, _PATCH_MARKER, True)
-    _parallel_config.ParallelConfig.__post_init__ = _post_init
-    rebuild_dataclass(_parallel_config.ParallelConfig, force=True)
-
-
-def _patch_eplb_policy_config() -> None:
-    """Extend the upstream policy field while preserving its validation."""
-    config_cls = _parallel_config.EPLBConfig
-    policy_field = getattr(config_cls, "__dataclass_fields__", {}).get("policy")
-    if policy_field is None:
-        raise RuntimeError("Unsupported vLLM EPLB contract: policy field is missing.")
-    policy_type = Literal["default", "stair"]
-    if get_args(policy_field.type) == _ASCEND_EPLB_POLICIES and policy_field.default == "stair":
-        return
-
-    decorators = getattr(config_cls, "__pydantic_decorators__", None)
-    validator = None if decorators is None else decorators.model_validators.get("_validate_eplb_config")
-    if validator is None:
-        raise RuntimeError("Unsupported vLLM EPLB contract: policy validator is missing.")
-    original_validator = validator.func
-
-    @wraps(original_validator)
-    def _validate_with_stair(config):
-        if config.policy != "stair":
-            return original_validator(config)
-        config.policy = "default"
-        try:
-            return original_validator(config)
-        finally:
-            config.policy = "stair"
-
-    validator.func = _validate_with_stair
-
-    _parallel_config.EPLBPolicyOption = policy_type  # type: ignore[misc]
-    config_cls.__annotations__["policy"] = policy_type
-    policy_field.type = policy_type
-    policy_field.default = "stair"
-
-
-def _patch_eplb_communicator_config() -> None:
-    """Add HIXL to the upstream selector while retaining automatic selection."""
-    config_cls = _parallel_config.EPLBConfig
-    communicator_field = getattr(config_cls, "__dataclass_fields__", {}).get("communicator")
-    if communicator_field is None:
-        raise RuntimeError("Unsupported vLLM EPLB contract: communicator field is missing.")
-    communicator_type = Literal["torch_nccl", "torch_gloo", "nixl", "pynccl", "hixl"] | None
-    if communicator_field.type == communicator_type and communicator_field.default is None:
-        return
-
-    if communicator_field.type != communicator_type:
-        _parallel_config.EPLBCommunicatorBackend = Literal["torch_nccl", "torch_gloo", "nixl", "pynccl", "hixl"]
-        config_cls.__annotations__["communicator"] = communicator_type
-        communicator_field.type = communicator_type
-    communicator_field.default = None
-    rebuild_dataclass(config_cls, force=True)
-    rebuild_dataclass(_parallel_config.ParallelConfig, force=True)
 
 
 def _wrap_communicator_factory(original_factory):
