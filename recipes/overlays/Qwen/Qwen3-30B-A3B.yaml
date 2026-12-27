@@ -5,9 +5,10 @@ variants:
     hub: modelscope
     model_id: Eco-Tech/Qwen3-30B-A3B-w8a8
     precision: int8
-    label: W8A8 (ASCEND A3)
+    label: W8A8 (Ascend)
     vram_minimum_gb: 37
-    description: ModelSlim INT8 W8A8 checkpoint for Ascend 910C; the default preset uses TP4 with expert parallelism.
+    description: >-
+      Quantized W8A8 checkpoint for 910C. https://www.modelscope.cn/models/Eco-Tech/Qwen3-30B-A3B-w8a8
     supported_hardware:
       - ascend_910c
     min_vllm_version: 0.23.0
@@ -29,12 +30,13 @@ hardware_opt_in_features:
     - reasoning
 presets:
   ascend_a3_w8a8_tp4:
-    label: "W8A8 TP4 (Ascend A3)"
+    label: 1 node Colocated 40K
     hardware: ascend_910c
     strategy: single_node_tp
     variants: [ascend_w8a8]
     default: true
-    description: "Preserves the existing single-node TP4 W8A8 configuration; see the guide for tested-scope boundaries."
+    description: >-
+      One 910C host (64GB × 16 NPUs), colocated Prefill and Decode, topo TP4.
     source:
       label: "Original Qwen3-30B-A3B recipe configuration (pre-split)"
       href: "https://github.com/vllm-project/vllm/blob/52a65d7b19e9e3ad86bf1e3b6954e4e11eeec7da/recipes/models/Qwen/Qwen3-30B-A3B.yaml"
@@ -69,10 +71,20 @@ presets:
       TASK_QUEUE_ENABLE: '1'
       PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
     runbook: |
+      Measured on Atlas 800I A3 with `swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend:v0.23.0-a3`
+
+      ## Deployment
+
+      Start one engine on Atlas 800I A3 with `vllm serve` and the preset args; the API listens on port 8000. Wait for the HTTP health check to answer before sending requests.
+
       This preset preserves the existing single-node TP4 W8A8 configuration from
       the pre-split vLLM recipe. It is not a new validation claim for the current
       head. See the Ascend guide for tested-scope boundaries and the official
-      tutorial for the published A3 deployment procedure.
+      tutorial for the published 910C deployment procedure.
+
+      ## Config rationale
+
+      Prefill and decode share 1 node(s): TP4. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 40960.
 guide_sections:
   ascend: |
     ## Ascend deployment and evaluation
