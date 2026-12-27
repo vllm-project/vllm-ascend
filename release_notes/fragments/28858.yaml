@@ -1,0 +1,7 @@
+pr: 28858
+entries:
+  - category: bugfix
+    text: >-
+      Mooncake Pull now reports mismatched kernel block sizes when the prefill and
+      decode workers exchange metadata. The error identifies the affected layer
+      and both sizes so you can correct the configuration before transferring KV data.
