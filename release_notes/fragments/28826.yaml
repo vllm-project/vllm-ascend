@@ -1,0 +1,9 @@
+pr: 28826
+entries:
+  - category: performance
+    text: >-
+      vllm-ascend now automatically caps OpenMP threads using the container's
+      cgroup CPU quota when OMP_NUM_THREADS is not set, reducing thread
+      contention and prefill latency in NPU containers limited by `--cpus` or a
+      Kubernetes CPU limit. Explicit OMP_NUM_THREADS settings are still
+      respected.
