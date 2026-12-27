@@ -20,6 +20,37 @@ from vllm_ascend.models.qwen4_exp.c8_formats import (
 from vllm_ascend.worker.v2.spec_decode import _UPSTREAM_TO_ASCEND_SPECULATOR
 
 
+@pytest.mark.skipif(not hasattr(upstream, "DSpine2GraphManager"), reason="Requires vLLM DSpine2 draft graphs")
+@pytest.mark.parametrize("fail", [False, True])
+def test_dspine2_capture_restores_communicator(monkeypatch, fail):
+    from contextlib import contextmanager, nullcontext
+
+    from vllm_ascend.worker.v2.spec_decode.dspine import speculator as ascend
+
+    events = []
+
+    @contextmanager
+    def switch():
+        events.append("enter")
+        try:
+            yield
+        finally:
+            events.append("exit")
+
+    def capture(manager, worker):
+        events.append("capture")
+        if fail:
+            raise RuntimeError("capture failed")
+
+    monkeypatch.setattr(ascend, "communicator_switch", switch)
+    monkeypatch.setattr(upstream.DSpine2GraphManager, "capture_draft", capture)
+    cls = ascend.AscendDSpine2Speculator.graph_manager_cls
+    assert issubclass(cls, ascend.AscendGraphManagerMixin)
+    with pytest.raises(RuntimeError, match="capture failed") if fail else nullcontext():
+        object.__new__(cls).capture_draft(object())
+    assert events == ["enter", "capture", "exit"]
+
+
 @pytest.mark.skipif(not hasattr(upstream, "DSpine2Speculator"), reason="Requires vLLM DSpine2 support")
 def test_dspine2_eager_draft_preserves_target_graph(monkeypatch):
     from vllm.config.compilation import CompilationMode, CUDAGraphMode
@@ -38,6 +69,7 @@ def test_dspine2_eager_draft_preserves_target_graph(monkeypatch):
     factory = Mock(return_value=object.__new__(cls))
     monkeypatch.setattr(spec_decode, "resolve_obj_by_qualname", lambda _: factory)
     worker = spec_decode.init_speculator(config, torch.device("cpu"))
+    worker.speculative_config = config.speculative_config
     worker.init_cudagraph_manager(target.cudagraph_mode)
     worker.capture()
     assert factory.call_args.args[0].compilation_config.mode == CompilationMode.NONE

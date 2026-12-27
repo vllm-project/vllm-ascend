@@ -17,7 +17,21 @@ if hasattr(upstream, "DSpine2Speculator"):
     from vllm_ascend.models.qwen4_exp.c8_formats import read_qsa_rows
     from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_PAGE_SIZE
 
+    if hasattr(upstream, "DSpine2GraphManager"):
+        from vllm_ascend.worker.v2.aclgraph_utils import AscendGraphManagerMixin
+        from vllm_ascend.worker.v2.utils import communicator_switch
+
+        class DSpine2AclGraphManager(AscendGraphManagerMixin, upstream.DSpine2GraphManager):
+            """Use Ascend warmup and capture with the upstream b8 input buffers."""
+
+            def capture_draft(self, worker):
+                with communicator_switch():
+                    super().capture_draft(worker)
+
     class AscendDSpine2Speculator(upstream.DSpine2Speculator):
+        if hasattr(upstream, "DSpine2GraphManager"):
+            graph_manager_cls = DSpine2AclGraphManager
+
         def _read_qsa_rows(self, attn, physical, valid):
             if physical.device.type == "npu" and HAS_TRITON:
                 from vllm_ascend.ops.triton.qwen4_exp.union_cache import gather_qsa_rows
