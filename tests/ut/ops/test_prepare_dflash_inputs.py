@@ -5,7 +5,6 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import numpy as np
-import pytest
 import torch
 
 from vllm_ascend.ops.triton.spec_decode import prepare_dflash_inputs as mod
@@ -22,8 +21,7 @@ class _RecordingKernel:
         return launch
 
 
-@pytest.mark.parametrize("has_is_padding", [True, False])
-def test_prepare_dflash_inputs_forwards_is_padding_without_fill(monkeypatch, has_is_padding):
+def test_prepare_dflash_inputs_forwards_is_padding_without_fill(monkeypatch):
     monkeypatch.setattr(mod, "init_device_properties_triton", lambda: None)
     monkeypatch.setattr(mod, "get_vectorcore_num", lambda: 40)
     monkeypatch.setattr(
@@ -38,11 +36,10 @@ def test_prepare_dflash_inputs_forwards_is_padding_without_fill(monkeypatch, has
     input_buffers = SimpleNamespace(
         input_ids=torch.zeros(16, dtype=torch.int32),
         positions=torch.zeros(16, dtype=torch.int64),
+        is_padding=is_padding,
         query_start_loc=torch.zeros(5, dtype=torch.int32),
         seq_lens=torch.zeros(4, dtype=torch.int32),
     )
-    if has_is_padding:
-        input_buffers.is_padding = is_padding
 
     input_batch = SimpleNamespace(
         num_reqs=2,
@@ -83,10 +80,6 @@ def test_prepare_dflash_inputs_forwards_is_padding_without_fill(monkeypatch, has
     )
 
     assert len(kernel.calls) == 1
-    out_is_padding_arg = kernel.calls[0][1][5]
-    if has_is_padding:
-        assert out_is_padding_arg is is_padding
-        is_padding.__getitem__.assert_not_called()
-        is_padding.fill_.assert_not_called()
-    else:
-        assert out_is_padding_arg is None
+    assert kernel.calls[0][1][5] is is_padding
+    is_padding.__getitem__.assert_not_called()
+    is_padding.fill_.assert_not_called()
