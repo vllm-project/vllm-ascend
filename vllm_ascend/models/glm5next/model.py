@@ -81,6 +81,7 @@ from vllm.sequence import IntermediateTensors
 
 from vllm_ascend.models.common.ops.fused_norm_quant import maybe_fused_rms_norm_quant
 from vllm_ascend.models.glm5next.cache_config import Glm5NextCacheMixin
+from vllm_ascend.ops.head_parallel import get_head_parallel_size
 from vllm_ascend.utils import pad_sequence_parallel_tokens
 
 from .attention import Glm5NextMLAAttention
