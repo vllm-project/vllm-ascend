@@ -2541,6 +2541,8 @@ def get_ascend_compilation_config(vllm_config: VllmConfig) -> AscendCompilationC
     additional = vllm_config.additional_config
     options = additional.get("ascend_compilation_config", {}) if isinstance(additional, dict) else {}
     config = TypeAdapter(AscendCompilationConfig).validate_python(options)
-    if config.enable_npugraph_ex and is_breakable_cudagraph_enabled(vllm_config.compilation_config):
+    # Standalone graphs may omit compilation settings. Let vLLM resolve its environment default.
+    compilation_config = getattr(vllm_config, "compilation_config", None)
+    if config.enable_npugraph_ex and is_breakable_cudagraph_enabled(compilation_config):
         return dataclasses.replace(config, enable_npugraph_ex=False)
     return config

@@ -29,6 +29,18 @@ class TestGraphFusionPassManagerConfig(TestBase):
         with self.assertRaisesRegex(RuntimeError, "Ascend config is not initialized"):
             get_ascend_config()
 
+    @patch(
+        "vllm_ascend.device.hardware_profile.get_current_hardware_profile",
+        return_value=get_hardware_profile(AscendDeviceType.A3),
+    )
+    def test_standalone_graph_uses_breakable_default_without_compilation_config(self, mock_profile):
+        config = SimpleNamespace(additional_config={}, model_config=None)
+        for breakable in (False, True):
+            with self.subTest(breakable=breakable), patch("vllm.envs.VLLM_USE_BREAKABLE_CUDAGRAPH", breakable):
+                manager = GraphFusionPassManager()
+                manager.configure(config)
+                self.assertEqual(manager.ascend_compilation_config.enable_npugraph_ex, not breakable)
+
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_standalone_compilation_does_not_replace_worker_config(self, mock_platform):
         worker = init_ascend_config(VllmConfig())

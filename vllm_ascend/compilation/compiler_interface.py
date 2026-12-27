@@ -30,7 +30,7 @@ from torch._inductor.compile_fx import graph_returns_tuple, make_graph_return_tu
 from torch._inductor.decomposition import select_decomp_table
 from torch.fx import GraphModule
 from vllm.compilation.compiler_interface import CompilerInterface
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, get_current_vllm_config_or_none
 from vllm.config.utils import Range
 from vllm.logger import logger
 from vllm.utils.math_utils import round_up
@@ -247,9 +247,12 @@ class AscendCompiler(CompilerInterface):
 
     name = "AscendCompiler"
 
-    def compile_factors(self, vllm_config: VllmConfig) -> dict[str, Any]:
-        self.vllm_config = vllm_config
+    def _bind_config(self, vllm_config: VllmConfig) -> None:
         self.ascend_compilation_config = get_ascend_compilation_config(vllm_config)
+        self.vllm_config = vllm_config
+
+    def compile_factors(self, vllm_config: VllmConfig) -> dict[str, Any]:
+        self._bind_config(vllm_config)
 
         factors = {
             "torch_npu_version": torch_npu.__version__,
@@ -264,9 +267,13 @@ class AscendCompiler(CompilerInterface):
         """Initialize cache settings and runtime state before compiling or loading a graph."""
         self.cache_dir = cache_dir
         self.disable_cache = disable_cache
-        # Restoring already compiled artifacts can skip compile_factors().
+        # Restoration can skip compile_factors(). Keep the active config for
+        # cache misses after the context exits, but never replace hashed options.
         if not hasattr(self, "ascend_compilation_config"):
-            return
+            config = get_current_vllm_config_or_none()
+            if config is None:
+                return
+            self._bind_config(config)
         ascend_compilation_config = self.ascend_compilation_config
         if ascend_compilation_config.enable_npugraph_ex and ascend_compilation_config.enable_static_kernel:
             initialize_static_kernel_runtime(self.vllm_config)

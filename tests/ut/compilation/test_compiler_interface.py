@@ -5,8 +5,9 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
+from vllm.config.utils import Range
 
 from vllm_ascend.ascend_config import AscendCompilationConfig, clear_ascend_config, get_ascend_config
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -51,6 +52,7 @@ for _name in _installed_stub_names:
 def test_compile_without_worker(tmp_path):
     with patch("vllm_ascend.platform.NPUPlatform.check_and_update_config"):
         config = VllmConfig()
+        other_config = VllmConfig()
     clear_ascend_config()
     config.additional_config = {"ascend_compilation_config": {"enable_npugraph_ex": "false"}}
     backend = config.parallel_config.all2all_backend
@@ -59,7 +61,10 @@ def test_compile_without_worker(tmp_path):
     assert factors["enable_npugraph_ex"] is False
     assert config.parallel_config.all2all_backend == backend
 
-    compiler.initialize_cache(str(tmp_path))
+    # A different ambient config must not override the options already hashed.
+    with set_current_vllm_config(other_config):
+        compiler.initialize_cache(str(tmp_path))
+    assert compiler.vllm_config is config
     with patch("vllm_ascend.compilation.compiler_interface.fusion_pass_compile") as compile_graph:
         compiler.compile(MagicMock(), [], {}, MagicMock())
         compile_graph.assert_called_once()
@@ -88,6 +93,34 @@ def test_restore_cache_without_compile_factors(tmp_path):
     compiler.initialize_cache(str(tmp_path), disable_cache=True)
     assert compiler.cache_dir == str(tmp_path)
     assert compiler.disable_cache
+
+
+@patch(
+    "vllm_ascend.device.hardware_profile.get_current_hardware_profile",
+    return_value=get_hardware_profile(AscendDeviceType.A3),
+)
+def test_restore_cache_binds_active_config_for_recompilation(_mock_profile, tmp_path):
+    with patch("vllm_ascend.platform.NPUPlatform.check_and_update_config"):
+        config = VllmConfig()
+    config.compilation_config.use_breakable_cudagraph = False
+    config.additional_config = {"ascend_compilation_config": {"enable_static_kernel": True}}
+    compiler = AscendCompiler()
+    with (
+        set_current_vllm_config(config),
+        patch("vllm_ascend.compilation.compiler_interface.initialize_static_kernel_runtime") as init_runtime,
+    ):
+        compiler.initialize_cache(str(tmp_path))
+    init_runtime.assert_called_once_with(config)
+
+    # The context can end before a missing artifact forces recompilation.
+    handle = ("key", str(tmp_path / "missing.py"))
+    compiled = MagicMock()
+    with patch("vllm_ascend.compilation.compiler_interface.npugraph_ex_compile") as build:
+        build.return_value = compiled, None
+        assert compiler.load(handle, MagicMock(), [], 0, Range(1, 8)) is compiled
+    _, _, _, bound_config, options, *_ = build.call_args.args
+    assert bound_config is config
+    assert options.enable_static_kernel
 
 
 def _run_configure_backend(mode, capture_sizes, enable_super_kernel=False):
