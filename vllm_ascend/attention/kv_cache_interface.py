@@ -474,11 +474,12 @@ def resolve_connector_kv_caches(
             resolved[name] = bound
         elif (
             isinstance(bound, torch.Tensor)
-            and isinstance(getattr(layer, "spec", None), CircularBufferSpec)
+            and bound is not page
             and bound.device == page.device
             and bound.data_ptr() == page.data_ptr()
         ):
-            # Mooncake checks the ring's logical shape, even when both views share a page.
+            # QSA indexers and circular buffers expose a single logical tensor
+            # whose token axis can differ from the raw manager page.
             resolved[name] = bound
     if not resolved:
         return kv_caches
