@@ -4,10 +4,10 @@
 
 - **Function**: Fuses Qwen4Exp / Qwen3.8-Flash-Next INT8 C8 pre-`QuantLightningIndexerV2` and main QKV/Gate/KV-cache preparation on the caller stream (`try_qsa_c8_prepare`), replacing five separate operators (`split_qkv_rmsnorm_mrope_kernel`, `_compress_qsa_groups_with_ratio_kernel`, `_store_qsa_key_position_rows_kernel`, `_quantize_and_pad_qli_query`, and `store_qsa_c8_kv_rows`) on prefill and six operators (also fusing main INT8 C8 query quantization `quantize_qsa_query` while skipping temporary BF16 Q/KV writes) on decode.
 - **Single-operator modules**:
-    - [qsa_c8_prepare.py](../qwen4_exp/qsa_c8_prepare.py): Public entry point `try_qsa_c8_prepare(...)`, input validator, and same-stream 4-stage coordinator.
-    - [qsa_c8_main_q_gate.py](../qwen4_exp/qsa_c8_main_q_gate.py): `_qsa_main_q_gate_kernel` (`<= 8` heads = `8 KB` 1D row bursts, `<= 28 KB` UB) for main Q RMSNorm+MRoPE, optional inline INT8 C8 main Q quantization, zero-cast BF16 `gate_output` split, and shared `[11, 11, 10]` MRoPE device helpers.
-    - [qsa_c8_main_kv.py](../qwen4_exp/qsa_c8_main_kv.py): `_qsa_main_kv_c8_kernel` (`BM_KV in {1, 8}`, `<= 48 KB` UB) for vectorized main K/V RMSNorm+MRoPE and 32B-cacheline-aligned INT8 C8 KV + FP32 `key_scales` page writes.
-    - [qsa_c8_qli_query.py](../qwen4_exp/qsa_c8_qli_query.py): `_qsa_qli_query_kernel` (`BM_IQ in {1, 4}`, `<= 48 KB` UB) for unified masked QLIv2 query RMSNorm+MRoPE, INT8 quantization, and `{4, 8, 16, 32, 64}` head padding.
+    - [qsa_c8_prepare.py](../qwen4_exp/qsa_c8_prepare.py): Public entry point `try_qsa_c8_prepare(...)`, input validator, and single-launch small-batch/decode kernel `_qsa_c8_prepare_small_kernel` (`T <= 256` or `fuse_main_c8_query=True`).
+    - [qsa_c8_main_q_gate.py](../qwen4_exp/qsa_c8_main_q_gate.py): `_qsa_main_q_gate_kernel` (`<= 8` heads = `8 KB` 1D row bursts, `<= 24 KB` UB) for main Q RMSNorm+MRoPE, zero-cast BF16 `gate_output` split, and shared `[11, 11, 10]` MRoPE device helpers.
+    - [qsa_c8_main_kv.py](../qwen4_exp/qsa_c8_main_kv.py): `_qsa_main_kv_c8_kernel` (`BM_KV = 8`, `<= 48 KB` UB) for vectorized main K/V RMSNorm+MRoPE and 32B-cacheline-aligned INT8 C8 KV + FP32 `key_scales` page writes.
+    - [qsa_c8_qli_query.py](../qwen4_exp/qsa_c8_qli_query.py): `_qsa_qli_query_kernel` (`BM_IQ = 4`, `<= 48 KB` UB) for unified masked QLIv2 query RMSNorm+MRoPE, INT8 quantization, and `{4, 8, 16, 32, 64}` head padding.
     - [qsa_c8_idx_k_compress.py](../qwen4_exp/qsa_c8_idx_k_compress.py): `_qsa_idx_k_compress_kernel` (`BG_K in {1, 8}`, `<= 32 KB` UB) for vectorized Indexer K 4:1 group pooling, INT8 + FP16 scale page writes (`[P, L, 1, 132]`), and `work_in_request == 0` `tl.debug_barrier()`-guarded ring-tail state commits (`compressor_state_cache` and `rope_position_cache`).
 - **Formula**:
     - Main Q/K RMSNorm + partial NeoX MRoPE (`D = 256`, `D_rope = 64`): `y = (x / sqrt(mean(x^2) + eps)) * (1 + w)`, rotating the leading 64 dims with interleaved `[11, 11, 10]` T/H/W `(cos, sin)`.
@@ -39,14 +39,15 @@
 
 ## JIT specialization and compilation counts
 
-Dynamic token counts (`total_rows`, `num_live_tokens`, `num_store_rows`, `num_k_work`, `num_requests`), pool capacities (`main_capacity`, `num_compressor_state_blocks`, `compressed_num_slots`), rotary table capacity/stride (`rotary_cache_rows`, `rotary_cache_stride`), and outer cache/position strides (`position_stride_axis`, `stride_kc_*`, `stride_vc_*`, `stride_ks_*`, `stride_compressor_state_*`, `stride_rope_*`, `compressed_stride_*`) are all annotated with `do_not_specialize=(...)`. Only static model/TP geometry and mode flags remain `tl.constexpr`:
+Dynamic token counts (`total_rows`, `num_live`, `num_store_rows`, `num_k_work`, `num_reqs`), pool/rotary capacities (`main_cap`, `num_state_blks`, `comp_slots_cap`, `rotary_rows`), and per-step variable strides (`pos_stride_axis`, `stride_iq_row`, `s_raw`, `s_tbl_req`) are annotated with `do_not_specialize=(...)`, while fixed 16B-aligned KV/Indexer cache and rotary strides retain alignment specialization for vectorized MTE2/MTE3 DMA bursts:
 
 | Kernel | `tl.constexpr` specialization axes | Expected steady-state variants per model TP rank |
 | --- | --- | --- |
-| `_qsa_main_q_gate_kernel` | `NUM_Q_HEADS`, `Q_CHUNK_HEADS`, `INPUT_ROW_SIZE`, `MAIN_EPS`, `SINGLE_POS_AXIS`, `WRITE_BF16_QKV`, `FUSE_MAIN_Q` | `<= 2` (`1` prefill + `1` decode) |
-| `_qsa_main_kv_c8_kernel` | `NUM_Q_HEADS`, `NUM_KV_HEADS`, `INPUT_ROW_SIZE`, `MAIN_EPS`, `SINGLE_POS_AXIS`, `MAIN_PAGE_SIZE`, `WRITE_BF16_QKV`, `FUSE_KV_STORE`, `BM_KV` (`1` vs `8`) | `<= 2` (`1` prefill + `1` decode) |
-| `_qsa_qli_query_kernel` | `NUM_INDEX_Q_HEADS`, `PADDED_HEADS`, `INDEX_EPS`, `SINGLE_POS_AXIS`, `BM_IQ` (`1` vs `4`) | `<= 2` (`1` prefill + `1` decode) |
+| `_qsa_main_q_gate_kernel` | `NUM_Q_HEADS`, `Q_CHUNK_HEADS`, `INPUT_ROW_SIZE`, `MAIN_EPS`, `SINGLE_POS_AXIS`, `WRITE_BF16_QKV` | `1` (prefill `T > 256` only) |
+| `_qsa_main_kv_c8_kernel` | `NUM_Q_HEADS`, `NUM_KV_HEADS`, `INPUT_ROW_SIZE`, `MAIN_EPS`, `SINGLE_POS_AXIS`, `MAIN_PAGE_SIZE`, `KS_CONTIG_TOKEN`, `WRITE_BF16_QKV`, `FUSE_KV_STORE`, `BM_KV` | `1` (prefill `T > 256` only) |
+| `_qsa_qli_query_kernel` | `NUM_INDEX_Q_HEADS`, `PADDED_HEADS`, `INDEX_EPS`, `SINGLE_POS_AXIS`, `BM_IQ` | `1` (prefill `T > 256` only) |
 | `_qsa_idx_k_compress_kernel` | `INDEX_K_EPS`, `STATE_SIZE`, `LOAD_ROPE`, `SINGLE_AXIS`, `COMP_PAGE`, `BG_K` (`1` vs `8`) | `<= 2` (`BG_K=8` for `W >= 32`, `BG_K=1` for `W < 32`) |
+| `_qsa_c8_prepare_small_kernel` | Static head/page/eps geometry, `SINGLE_AXIS`, `WRITE_BF16_QKV`, `FUSE_QLI_Q`, `FUSE_MAIN_Q`, `FUSE_KV_STORE` | `<= 2` (`1` decode + `1` small-prefill `T <= 256`) |
 
 ## Constraints
 

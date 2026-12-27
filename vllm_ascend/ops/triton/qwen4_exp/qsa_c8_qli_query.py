@@ -50,7 +50,7 @@ def _rmsnorm_mrope_quantize_qli_query(
     return iq_i8, iq_sc
 
 
-@triton.jit(do_not_specialize=("num_live", "pos_stride_axis", "stride_iq_row", "rotary_rows", "rotary_stride"))
+@triton.jit(do_not_specialize=("num_live", "pos_stride_axis", "stride_iq_row", "rotary_rows"))
 def _qsa_qli_query_kernel(
     in_q_ptr,
     index_q_weight_ptr,
@@ -158,9 +158,8 @@ def launch_qsa_qli_query(
     index_q_eps: float,
     core_num: int,
 ) -> None:
-    """Launch ``_qsa_qli_query_kernel`` for Indexer QLIv2 query quantization and head padding."""
-    bm_iq = _QLI_QUERY_TILE_TOKENS if num_live_tokens > 32 else 1
-    grid = (min(core_num, max(triton.cdiv(num_live_tokens, bm_iq), 1)),)
+    """Launch ``_qsa_qli_query_kernel`` for prefill Indexer QLIv2 query quantization and head padding."""
+    grid = (min(core_num, max(triton.cdiv(num_live_tokens, _QLI_QUERY_TILE_TOKENS), 1)),)
     _qsa_qli_query_kernel[grid](
         iq_view,
         index_q_weight,
@@ -179,7 +178,7 @@ def launch_qsa_qli_query(
         INDEX_EPS=index_q_eps,
         SINGLE_POS_AXIS=pos_stride_axis == 0,
         SCALE_MIN=INT8_C8_SCALE_MIN,
-        BM_IQ=bm_iq,
+        BM_IQ=_QLI_QUERY_TILE_TOKENS,
         num_warps=1,
     )
 

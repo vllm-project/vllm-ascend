@@ -56,6 +56,149 @@ def _pool_norm_mrope_quantize_idx_k(
     return k_i8, k_sc
 
 
+@triton.jit
+def _compress_and_commit_idx_k_work_item(
+    wid64,
+    raw_ptr,
+    idx_k_w,
+    cos_sin_ptr,
+    pos_ptr,
+    state_ptr,
+    rope_ptr,
+    state_tbl_ptr,
+    raw_slots_ptr,
+    qstart_ptr,
+    lpos_ptr,
+    cslots_ptr,
+    kwork_ptr,
+    ccache_ptr,
+    cscale_ptr,
+    num_live,
+    num_reqs,
+    num_state_blks,
+    comp_slots_cap,
+    raw_slots_cap,
+    pos_stride_axis,
+    s_raw,
+    s_st_blk,
+    s_st_tok,
+    s_rp_blk,
+    s_rp_tok,
+    s_tbl_req,
+    rotary_rows,
+    rotary_stride,
+    s_comp_blk,
+    HEAD_DIM: tl.constexpr,
+    HALF_ROPE: tl.constexpr,
+    RATIO: tl.constexpr,
+    EPS: tl.constexpr,
+    STATE_SIZE: tl.constexpr,
+    LOAD_ROPE: tl.constexpr,
+    SINGLE_AXIS: tl.constexpr,
+    COMP_PAGE: tl.constexpr,
+    QUANT_MAX: tl.constexpr,
+    SCALE_MIN: tl.constexpr,
+) -> None:
+    """Pool, normalize, rotate, quantize one Indexer K work item and commit ring-tail state on wir == 0."""
+    dims_k = tl.arange(0, HEAD_DIM)
+    req = tl.load(kwork_ptr + wid64 * 2).to(tl.int64)
+    wir = tl.load(kwork_ptr + wid64 * 2 + 1).to(tl.int64)
+    req_ok = (req >= 0) & (req < num_reqs) & (wir >= 0)
+    qs = tl.load(qstart_ptr + req, mask=req_ok, other=0).to(tl.int64)
+    qe = tl.load(qstart_ptr + req + 1, mask=req_ok, other=0).to(tl.int64)
+    qlen = qe - qs
+    q_ok = req_ok & (qlen > 0) & (qs >= 0) & (qe <= num_live)
+    cend = tl.load(lpos_ptr + qe - 1, mask=q_ok, other=-1).to(tl.int64)
+    valid = q_ok & (cend >= 0)
+    cstart = cend - qlen + 1
+    if valid & (wir < (cend + 1) // RATIO - cstart // RATIO):
+        row = qs + (((cstart + RATIO) // RATIO) * RATIO - 1 + wir * RATIO) - cstart
+        if (row >= qs) & (row < qe) & (row < num_live):
+            cslot = tl.load(cslots_ptr + row).to(tl.int64)
+            if (cslot >= 0) & (cslot < comp_slots_cap):
+                epos = tl.load(lpos_ptr + row).to(tl.int64)
+                if epos >= RATIO - 1:
+                    first = epos - RATIO + 1
+                    rcs = epos - (row - qs)
+                    sblk = tl.load(state_tbl_ptr + req * s_tbl_req, mask=(wir == 0) & (first < rcs), other=-1).to(
+                        tl.int64
+                    )
+                    sok = (wir == 0) & (sblk >= 0) & (sblk < num_state_blks)
+                    acc1 = tl.zeros((HEAD_DIM,), dtype=tl.float32)
+                    for tap in range(RATIO):
+                        pos = first + tap
+                        rrow = qs + pos - rcs
+                        if pos >= rcs:
+                            if (rrow >= qs) & (rrow < qe) & (rrow < num_live):
+                                acc1 += tl.load(raw_ptr + rrow * s_raw + dims_k).to(tl.float32)
+                        elif sok:
+                            acc1 += tl.load(state_ptr + sblk * s_st_blk + (pos % STATE_SIZE) * s_st_tok + dims_k).to(
+                                tl.float32
+                            )
+                    p0 = first
+                    p1 = first
+                    p2 = first
+                    if LOAD_ROPE:
+                        if first >= rcs:
+                            rrow = qs + first - rcs
+                            if (rrow >= qs) & (rrow < qe) & (rrow < num_live):
+                                pb = pos_ptr + rrow
+                                p0 = tl.load(pb).to(tl.int64)
+                                p1 = p0 if SINGLE_AXIS else tl.load(pb + pos_stride_axis).to(tl.int64)
+                                p2 = p0 if SINGLE_AXIS else tl.load(pb + 2 * pos_stride_axis).to(tl.int64)
+                        elif sok:
+                            pb = rope_ptr + sblk * s_rp_blk + (first % STATE_SIZE) * s_rp_tok
+                            p0 = tl.load(pb).to(tl.int64)
+                            p1 = tl.load(pb + 1).to(tl.int64)
+                            p2 = tl.load(pb + 2).to(tl.int64)
+                    kc1, ks1 = _mrope_cos_sin_scalar(
+                        p0, p1, p2, cos_sin_ptr, rotary_rows, rotary_stride, HALF_ROPE, False
+                    )
+                    qc1, sc1 = _pool_norm_mrope_quantize_idx_k(
+                        acc1,
+                        idx_k_w,
+                        kc1.reshape(1, HALF_ROPE),
+                        ks1.reshape(1, HALF_ROPE),
+                        1,
+                        HEAD_DIM,
+                        HALF_ROPE,
+                        RATIO,
+                        EPS,
+                        QUANT_MAX,
+                        SCALE_MIN,
+                    )
+                else:
+                    qc1 = tl.zeros((1, HEAD_DIM), dtype=tl.int8)
+                    sc1 = tl.full((1,), SCALE_MIN, dtype=tl.float32)
+                cb1 = cslot // COMP_PAGE
+                ct1 = cslot % COMP_PAGE
+                tl.store(ccache_ptr + cb1 * s_comp_blk + ct1 * HEAD_DIM + dims_k, qc1.reshape(HEAD_DIM))
+                sb1 = cscale_ptr + cb1 * (s_comp_blk // 2) + ct1
+                tl.store(sb1 + tl.arange(0, 1), sc1.to(tl.float16))
+                tl.store(sb1 + COMP_PAGE + tl.arange(0, 1), tl.zeros((1,), dtype=tl.float16))
+
+    if valid & (wir == 0):
+        tl.debug_barrier()
+        n_st = tl.minimum(qlen, STATE_SIZE)
+        for s_off in range(n_st):
+            rtok = qe - n_st + s_off
+            if (rtok >= qs) & (rtok < qe) & (rtok < num_live):
+                rslot = tl.load(raw_slots_ptr + rtok).to(tl.int64)
+                if (rslot >= 0) & (rslot < raw_slots_cap):
+                    rb = rslot // STATE_SIZE
+                    rt = rslot % STATE_SIZE
+                    tl.store(
+                        state_ptr + rb * s_st_blk + rt * s_st_tok + dims_k,
+                        tl.load(raw_ptr + rtok * s_raw + dims_k),
+                    )
+                    if LOAD_ROPE:
+                        psrc = pos_ptr + rtok
+                        rdst = rope_ptr + rb * s_rp_blk + rt * s_rp_tok
+                        tl.store(rdst, tl.load(psrc).to(tl.int64))
+                        tl.store(rdst + 1, tl.load(psrc + pos_stride_axis).to(tl.int64))
+                        tl.store(rdst + 2, tl.load(psrc + 2 * pos_stride_axis).to(tl.int64))
+
+
 @triton.jit(
     do_not_specialize=(
         "num_live",
@@ -65,14 +208,8 @@ def _pool_norm_mrope_quantize_idx_k(
         "comp_slots_cap",
         "pos_stride_axis",
         "rotary_rows",
-        "rotary_stride",
         "s_raw",
-        "s_st_blk",
-        "s_st_tok",
-        "s_rp_blk",
-        "s_rp_tok",
         "s_tbl_req",
-        "s_comp_blk",
     )
 )
 def _qsa_idx_k_compress_kernel(
@@ -224,118 +361,49 @@ def _qsa_idx_k_compress_kernel(
                                 fast_g = True
 
         if not fast_g:
-            for wid in range(w_base, tl.minimum(w_base + BG_K, num_k_work.to(tl.int64))):
-                req = tl.load(kwork_ptr + wid * 2).to(tl.int64)
-                wir = tl.load(kwork_ptr + wid * 2 + 1).to(tl.int64)
-                if (req >= 0) & (req < num_reqs) & (wir >= 0):
-                    qs = tl.load(qstart_ptr + req).to(tl.int64)
-                    qe = tl.load(qstart_ptr + req + 1).to(tl.int64)
-                    qlen = qe - qs
-                    if (qlen > 0) & (qs >= 0) & (qe <= num_live):
-                        cend = tl.load(lpos_ptr + qe - 1).to(tl.int64)
-                        if cend >= 0:
-                            cstart = cend - qlen + 1
-                            if wir < (cend + 1) // RATIO - cstart // RATIO:
-                                row = qs + (((cstart + RATIO) // RATIO) * RATIO - 1 + wir * RATIO) - cstart
-                                if (row >= qs) & (row < qe) & (row < num_live):
-                                    cslot = tl.load(cslots_ptr + row).to(tl.int64)
-                                    if (cslot >= 0) & (cslot < comp_slots_cap):
-                                        epos = tl.load(lpos_ptr + row).to(tl.int64)
-                                        if epos >= RATIO - 1:
-                                            first = epos - RATIO + 1
-                                            rcs = epos - (row - qs)
-                                            sblk = tl.load(
-                                                state_tbl_ptr + req * s_tbl_req,
-                                                mask=(wir == 0) & (first < rcs),
-                                                other=-1,
-                                            ).to(tl.int64)
-                                            sok = (wir == 0) & (sblk >= 0) & (sblk < num_state_blks)
-                                            acc1 = tl.zeros((HEAD_DIM,), dtype=tl.float32)
-                                            for tap in range(RATIO):
-                                                pos = first + tap
-                                                rrow = qs + pos - rcs
-                                                if pos >= rcs:
-                                                    if (rrow >= qs) & (rrow < qe) & (rrow < num_live):
-                                                        acc1 += tl.load(raw_ptr + rrow * s_raw + dims_k).to(tl.float32)
-                                                elif sok:
-                                                    acc1 += tl.load(
-                                                        state_ptr
-                                                        + sblk * s_st_blk
-                                                        + (pos % STATE_SIZE) * s_st_tok
-                                                        + dims_k
-                                                    ).to(tl.float32)
-                                            p0 = first
-                                            p1 = first
-                                            p2 = first
-                                            if LOAD_ROPE:
-                                                if first >= rcs:
-                                                    rrow = qs + first - rcs
-                                                    if (rrow >= qs) & (rrow < qe) & (rrow < num_live):
-                                                        pb = pos_ptr + rrow
-                                                        p0 = tl.load(pb).to(tl.int64)
-                                                        p1 = (
-                                                            p0
-                                                            if SINGLE_AXIS
-                                                            else tl.load(pb + pos_stride_axis).to(tl.int64)
-                                                        )
-                                                        p2 = (
-                                                            p0
-                                                            if SINGLE_AXIS
-                                                            else tl.load(pb + 2 * pos_stride_axis).to(tl.int64)
-                                                        )
-                                                elif sok:
-                                                    pb = rope_ptr + sblk * s_rp_blk + (first % STATE_SIZE) * s_rp_tok
-                                                    p0 = tl.load(pb).to(tl.int64)
-                                                    p1 = tl.load(pb + 1).to(tl.int64)
-                                                    p2 = tl.load(pb + 2).to(tl.int64)
-                                            kc1, ks1 = _mrope_cos_sin_scalar(
-                                                p0, p1, p2, cos_sin_ptr, rotary_rows, rotary_stride, HALF_ROPE, False
-                                            )
-                                            qc1, sc1 = _pool_norm_mrope_quantize_idx_k(
-                                                acc1,
-                                                idx_k_w,
-                                                kc1.reshape(1, HALF_ROPE),
-                                                ks1.reshape(1, HALF_ROPE),
-                                                1,
-                                                HEAD_DIM,
-                                                HALF_ROPE,
-                                                RATIO,
-                                                INDEX_K_EPS,
-                                                QUANT_MAX,
-                                                SCALE_MIN,
-                                            )
-                                        else:
-                                            qc1 = tl.zeros((1, HEAD_DIM), dtype=tl.int8)
-                                            sc1 = tl.full((1,), SCALE_MIN, dtype=tl.float32)
-                                        cb1 = cslot // COMP_PAGE
-                                        ct1 = cslot % COMP_PAGE
-                                        tl.store(
-                                            ccache_ptr + cb1 * s_comp_blk + ct1 * HEAD_DIM + dims_k,
-                                            qc1.reshape(HEAD_DIM),
-                                        )
-                                        sb1 = cscale_ptr + cb1 * (s_comp_blk // 2) + ct1
-                                        tl.store(sb1 + tl.arange(0, 1), sc1.to(tl.float16))
-                                        tl.store(sb1 + COMP_PAGE + tl.arange(0, 1), tl.zeros((1,), dtype=tl.float16))
-                            if wir == 0:
-                                tl.debug_barrier()
-                                n_st = tl.minimum(qlen, STATE_SIZE)
-                                for s_off in range(n_st):
-                                    rtok = qe - n_st + s_off
-                                    if (rtok >= qs) & (rtok < qe) & (rtok < num_live):
-                                        rslot = tl.load(raw_slots_ptr + rtok).to(tl.int64)
-                                        if (rslot >= 0) & (rslot < raw_slots_cap):
-                                            rb = rslot // STATE_SIZE
-                                            rt = rslot % STATE_SIZE
-                                            tl.store(
-                                                state_ptr + rb * s_st_blk + rt * s_st_tok + dims_k,
-                                                tl.load(raw_ptr + rtok * s_raw + dims_k),
-                                            )
-                                            if LOAD_ROPE:
-                                                psrc = pos_ptr + rtok
-                                                rdst = rope_ptr + rb * s_rp_blk + rt * s_rp_tok
-                                                tl.store(rdst, tl.load(psrc).to(tl.int64))
-                                                tl.store(rdst + 1, tl.load(psrc + pos_stride_axis).to(tl.int64))
-                                                tl.store(rdst + 2, tl.load(psrc + 2 * pos_stride_axis).to(tl.int64))
+            for work_id in range(w_base, tl.minimum(w_base + BG_K, num_k_work.to(tl.int64))):
+                _compress_and_commit_idx_k_work_item(
+                    work_id,
+                    raw_ptr,
+                    idx_k_w,
+                    cos_sin_ptr,
+                    pos_ptr,
+                    state_ptr,
+                    rope_ptr,
+                    state_tbl_ptr,
+                    raw_slots_ptr,
+                    qstart_ptr,
+                    lpos_ptr,
+                    cslots_ptr,
+                    kwork_ptr,
+                    ccache_ptr,
+                    cscale_ptr,
+                    num_live,
+                    num_reqs,
+                    num_state_blks,
+                    comp_slots_cap,
+                    raw_slots_cap,
+                    pos_stride_axis,
+                    s_raw,
+                    s_st_blk,
+                    s_st_tok,
+                    s_rp_blk,
+                    s_rp_tok,
+                    s_tbl_req,
+                    rotary_rows,
+                    rotary_stride,
+                    s_comp_blk,
+                    HEAD_DIM,
+                    HALF_ROPE,
+                    RATIO,
+                    INDEX_K_EPS,
+                    STATE_SIZE,
+                    LOAD_ROPE,
+                    SINGLE_AXIS,
+                    COMP_PAGE,
+                    QUANT_MAX,
+                    SCALE_MIN,
+                )
 
 
 def launch_qsa_idx_k_compress(

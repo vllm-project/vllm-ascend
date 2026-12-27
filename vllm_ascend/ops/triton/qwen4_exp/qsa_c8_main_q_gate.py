@@ -1,13 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Main Q RMSNorm+MRoPE, optional INT8 C8 Q quantization, and BF16 Gate split for Qwen4Exp QSA."""
+"""Main Q RMSNorm+MRoPE, BF16 Gate split, and shared MRoPE helpers for Qwen4Exp INT8 C8 QSA."""
 
 from __future__ import annotations
 
 import torch
 from vllm.triton_utils import tl, triton
 
-from vllm_ascend.models.qwen4_exp.c8_formats import INT8_C8_QUANT_MAX, INT8_C8_SCALE_MIN
-from vllm_ascend.ops.triton.qwen4_exp.c8_utils import round_c8_symmetric
+from vllm_ascend.models.qwen4_exp.c8_formats import INT8_C8_QUANT_MAX
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_COMPRESS_RATIO, INDEXER_HEAD_DIM, MXFP8_HEAD_DIM
 from vllm_ascend.ops.triton.triton_utils import (
     extract_slice,
@@ -39,7 +38,7 @@ def get_qsa_c8_vector_cores() -> int:
 
 
 def pick_q_chunk_heads(num_q_heads: int) -> int:
-    """Pick the largest head chunk (<= 8 heads = 8 KB Q+Gate, <= 28 KB UB) dividing ``num_q_heads``."""
+    """Pick the largest head chunk (<= 8 heads = 8 KB Q+Gate, <= 24 KB UB) dividing ``num_q_heads``."""
     return next((c for c in _Q_CHUNK_CANDIDATES if num_q_heads % c == 0), 1)
 
 
@@ -87,26 +86,30 @@ def _mrope_cos_sin_scalar(
     offs = tl.arange(0, HALF_ROPE)
     b0 = cos_sin_ptr + p0 * cache_stride
     if SINGLE_AXIS:
-        return tl.load(b0 + offs).to(tl.float32), tl.load(b0 + HALF_ROPE + offs).to(tl.float32)
-    p1 = _clamp_pos(p1_in, cache_rows)
-    p2 = _clamp_pos(p2_in, cache_rows)
-    if (p0 == p1) & (p0 == p2):
-        return tl.load(b0 + offs).to(tl.float32), tl.load(b0 + HALF_ROPE + offs).to(tl.float32)
-    hm = ((offs % MOD) == 1) & (offs <= H_LIM)
-    wm = ((offs % MOD) == 2) & (offs <= W_LIM)
-    tm = ~(hm | wm)
-    b1 = cos_sin_ptr + p1 * cache_stride
-    b2 = cos_sin_ptr + p2 * cache_stride
-    c = (
-        tl.load(b0 + offs, mask=tm, other=0.0)
-        + tl.load(b1 + offs, mask=hm, other=0.0)
-        + tl.load(b2 + offs, mask=wm, other=0.0)
-    )
-    s = (
-        tl.load(b0 + HALF_ROPE + offs, mask=tm, other=0.0)
-        + tl.load(b1 + HALF_ROPE + offs, mask=hm, other=0.0)
-        + tl.load(b2 + HALF_ROPE + offs, mask=wm, other=0.0)
-    )
+        c = tl.load(b0 + offs)
+        s = tl.load(b0 + HALF_ROPE + offs)
+    else:
+        p1 = _clamp_pos(p1_in, cache_rows)
+        p2 = _clamp_pos(p2_in, cache_rows)
+        if (p0 == p1) & (p0 == p2):
+            c = tl.load(b0 + offs)
+            s = tl.load(b0 + HALF_ROPE + offs)
+        else:
+            hm = ((offs % MOD) == 1) & (offs <= H_LIM)
+            wm = ((offs % MOD) == 2) & (offs <= W_LIM)
+            tm = ~(hm | wm)
+            b1 = cos_sin_ptr + p1 * cache_stride
+            b2 = cos_sin_ptr + p2 * cache_stride
+            c = (
+                tl.load(b0 + offs, mask=tm, other=0.0)
+                + tl.load(b1 + offs, mask=hm, other=0.0)
+                + tl.load(b2 + offs, mask=wm, other=0.0)
+            )
+            s = (
+                tl.load(b0 + HALF_ROPE + offs, mask=tm, other=0.0)
+                + tl.load(b1 + HALF_ROPE + offs, mask=hm, other=0.0)
+                + tl.load(b2 + HALF_ROPE + offs, mask=wm, other=0.0)
+            )
     return c.to(tl.float32), s.to(tl.float32)
 
 
@@ -132,32 +135,32 @@ def _load_mrope_cos_sin_bm(
     if SINGLE_AXIS:
         c = tl.load(b0 + offs[None, :], mask=tok_mask[:, None], other=0.0)
         s = tl.load(b0 + HALF_ROPE + offs[None, :], mask=tok_mask[:, None], other=0.0)
-        return c.to(tl.float32), s.to(tl.float32)
-    p1 = _clamp_pos(tl.load(positions_ptr + pos_stride_axis + tok_ids, mask=tok_mask, other=0), cache_rows)
-    p2 = _clamp_pos(tl.load(positions_ptr + 2 * pos_stride_axis + tok_ids, mask=tok_mask, other=0), cache_rows)
-    if tl.sum((tok_mask & ((p0 != p1) | (p0 != p2))).to(tl.int32), axis=0) == 0:
-        c = tl.load(b0 + offs[None, :], mask=tok_mask[:, None], other=0.0)
-        s = tl.load(b0 + HALF_ROPE + offs[None, :], mask=tok_mask[:, None], other=0.0)
-        return c.to(tl.float32), s.to(tl.float32)
-    hm = ((offs % MOD) == 1) & (offs <= H_LIM)
-    wm = ((offs % MOD) == 2) & (offs <= W_LIM)
-    tm = ~(hm | wm)
-    b1 = cos_sin_ptr + p1[:, None] * cache_stride
-    b2 = cos_sin_ptr + p2[:, None] * cache_stride
-    c = (
-        tl.load(b0 + offs[None, :], mask=tok_mask[:, None] & tm[None, :], other=0.0)
-        + tl.load(b1 + offs[None, :], mask=tok_mask[:, None] & hm[None, :], other=0.0)
-        + tl.load(b2 + offs[None, :], mask=tok_mask[:, None] & wm[None, :], other=0.0)
-    )
-    s = (
-        tl.load(b0 + HALF_ROPE + offs[None, :], mask=tok_mask[:, None] & tm[None, :], other=0.0)
-        + tl.load(b1 + HALF_ROPE + offs[None, :], mask=tok_mask[:, None] & hm[None, :], other=0.0)
-        + tl.load(b2 + HALF_ROPE + offs[None, :], mask=tok_mask[:, None] & wm[None, :], other=0.0)
-    )
+    else:
+        p1 = _clamp_pos(tl.load(positions_ptr + pos_stride_axis + tok_ids, mask=tok_mask, other=0), cache_rows)
+        p2 = _clamp_pos(tl.load(positions_ptr + 2 * pos_stride_axis + tok_ids, mask=tok_mask, other=0), cache_rows)
+        if tl.sum((tok_mask & ((p0 != p1) | (p0 != p2))).to(tl.int32), axis=0) == 0:
+            c = tl.load(b0 + offs[None, :], mask=tok_mask[:, None], other=0.0)
+            s = tl.load(b0 + HALF_ROPE + offs[None, :], mask=tok_mask[:, None], other=0.0)
+        else:
+            hm = ((offs % MOD) == 1) & (offs <= H_LIM)
+            wm = ((offs % MOD) == 2) & (offs <= W_LIM)
+            tm = ~(hm | wm)
+            b1 = cos_sin_ptr + p1[:, None] * cache_stride
+            b2 = cos_sin_ptr + p2[:, None] * cache_stride
+            c = (
+                tl.load(b0 + offs[None, :], mask=tok_mask[:, None] & tm[None, :], other=0.0)
+                + tl.load(b1 + offs[None, :], mask=tok_mask[:, None] & hm[None, :], other=0.0)
+                + tl.load(b2 + offs[None, :], mask=tok_mask[:, None] & wm[None, :], other=0.0)
+            )
+            s = (
+                tl.load(b0 + HALF_ROPE + offs[None, :], mask=tok_mask[:, None] & tm[None, :], other=0.0)
+                + tl.load(b1 + HALF_ROPE + offs[None, :], mask=tok_mask[:, None] & hm[None, :], other=0.0)
+                + tl.load(b2 + HALF_ROPE + offs[None, :], mask=tok_mask[:, None] & wm[None, :], other=0.0)
+            )
     return c.to(tl.float32), s.to(tl.float32)
 
 
-@triton.jit(do_not_specialize=("total_rows", "num_live", "pos_stride_axis", "rotary_rows", "rotary_stride"))
+@triton.jit(do_not_specialize=("total_rows", "pos_stride_axis", "rotary_rows"))
 def _qsa_main_q_gate_kernel(
     in_qkv_ptr,
     q_weight_ptr,
@@ -165,10 +168,7 @@ def _qsa_main_q_gate_kernel(
     positions_ptr,
     out_q_ptr,
     out_gate_ptr,
-    q_codes_ptr,
-    q_scales_ptr,
     total_rows,
-    num_live,
     pos_stride_axis,
     rotary_rows,
     rotary_stride,
@@ -178,13 +178,10 @@ def _qsa_main_q_gate_kernel(
     MAIN_EPS: tl.constexpr,
     SINGLE_POS_AXIS: tl.constexpr,
     WRITE_BF16_QKV: tl.constexpr,
-    FUSE_MAIN_Q: tl.constexpr,
-    SCALE_MIN: tl.constexpr,
     HEAD_SIZE: tl.constexpr = QSA_MAIN_HEAD_DIM,
     ROPE_DIM: tl.constexpr = QSA_ROPE_DIM,
-    QUANT_MAX: tl.constexpr = QSA_QUANT_MAX,
 ) -> None:
-    """Hardware-double-buffered main Q RMSNorm+MRoPE, optional INT8 C8 Q quant, and BF16 Gate split."""
+    """Hardware-double-buffered main Q RMSNorm+MRoPE and BF16 Gate split kernel (<= 24 KB UB)."""
     HALF_ROPE: tl.constexpr = ROPE_DIM // 2
     Q_SIZE: tl.constexpr = NUM_Q_HEADS * HEAD_SIZE
     Q_CHUNK_SIZE: tl.constexpr = Q_CHUNK_HEADS * HEAD_SIZE
@@ -202,7 +199,6 @@ def _qsa_main_q_gate_kernel(
     q_w = (q_w.to(tl.float32) + 1.0).to(q_w.dtype)
     qg_offs = tl.arange(0, 2 * Q_CHUNK_SIZE)
     q_offs = tl.arange(0, Q_CHUNK_SIZE)
-    qh_offs = tl.arange(0, Q_CHUNK_HEADS)
 
     for tok in range(t_start, t_end):
         tid = tok + zero64
@@ -221,22 +217,12 @@ def _qsa_main_q_gate_kernel(
             in_gate = extract_slice(qg, offsets=(0, HEAD_SIZE), sizes=(Q_CHUNK_HEADS, HEAD_SIZE), strides=(1, 1))
             out_off = tid * Q_SIZE + qc * Q_CHUNK_SIZE + q_offs
             tl.store(out_gate_ptr + out_off, in_gate.reshape(Q_CHUNK_SIZE))
-            if WRITE_BF16_QKV | FUSE_MAIN_Q:
+            if WRITE_BF16_QKV:
                 in_q = extract_slice(qg, offsets=(0, 0), sizes=(Q_CHUNK_HEADS, HEAD_SIZE), strides=(1, 1)).to(
                     tl.float32
                 )
                 q_norm = _rmsnorm_neox_mrope(in_q, q_w, ch, sh, Q_CHUNK_HEADS, HEAD_SIZE, HALF_ROPE, MAIN_EPS)
-                if WRITE_BF16_QKV:
-                    tl.store(out_q_ptr + out_off, q_norm.reshape(Q_CHUNK_SIZE))
-                if FUSE_MAIN_Q:
-                    if tid < num_live:
-                        qv = q_norm.to(tl.bfloat16).to(tl.float32)
-                        qsc = tl.maximum(tl.div_rn(tl.max(tl.abs(qv), axis=1), QUANT_MAX), SCALE_MIN)
-                        qi8 = tl.minimum(tl.maximum(round_c8_symmetric(qv, qsc[:, None]), -QUANT_MAX), QUANT_MAX).to(
-                            tl.int8
-                        )
-                        tl.store(q_codes_ptr + out_off, qi8.reshape(Q_CHUNK_SIZE))
-                        tl.store(q_scales_ptr + tid * NUM_Q_HEADS + qc * Q_CHUNK_HEADS + qh_offs, qsc)
+                tl.store(out_q_ptr + out_off, q_norm.reshape(Q_CHUNK_SIZE))
 
 
 def launch_qsa_main_q_gate(
@@ -246,18 +232,14 @@ def launch_qsa_main_q_gate(
     positions: torch.Tensor,
     out_q: torch.Tensor,
     out_gate: torch.Tensor,
-    q_codes: torch.Tensor,
-    q_scales: torch.Tensor,
     total_rows: int,
-    num_live_tokens: int,
     pos_stride_axis: int,
     num_q_heads: int,
     main_eps: float,
     write_bf16_qkv: bool,
-    fuse_main_c8_query: bool,
     core_num: int,
 ) -> None:
-    """Launch ``_qsa_main_q_gate_kernel`` for main Q RMSNorm+MRoPE, optional C8 Q quant, and BF16 Gate split."""
+    """Launch ``_qsa_main_q_gate_kernel`` for prefill main Q RMSNorm+MRoPE and BF16 Gate split."""
     _qsa_main_q_gate_kernel[(min(core_num, max(total_rows, 1)),)](
         projection,
         q_weight,
@@ -265,10 +247,7 @@ def launch_qsa_main_q_gate(
         positions,
         out_q,
         out_gate,
-        q_codes,
-        q_scales,
         total_rows,
-        num_live_tokens,
         pos_stride_axis,
         cos_sin.shape[0],
         cos_sin.stride(0),
@@ -278,8 +257,6 @@ def launch_qsa_main_q_gate(
         MAIN_EPS=main_eps,
         SINGLE_POS_AXIS=pos_stride_axis == 0,
         WRITE_BF16_QKV=write_bf16_qkv,
-        FUSE_MAIN_Q=fuse_main_c8_query,
-        SCALE_MIN=INT8_C8_SCALE_MIN,
         num_warps=1,
     )
 

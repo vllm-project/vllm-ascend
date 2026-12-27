@@ -42,25 +42,7 @@ def _quantize_c8_kv_tile(
     return k_q, v_q, k_sc
 
 
-@triton.jit(
-    do_not_specialize=(
-        "total_rows",
-        "num_store_rows",
-        "main_cap",
-        "pos_stride_axis",
-        "rotary_rows",
-        "rotary_stride",
-        "s_kc_p",
-        "s_kc_t",
-        "s_kc_h",
-        "s_vc_p",
-        "s_vc_t",
-        "s_vc_h",
-        "s_ks_p",
-        "s_ks_t",
-        "s_ks_h",
-    )
-)
+@triton.jit(do_not_specialize=("total_rows", "num_store_rows", "main_cap", "pos_stride_axis", "rotary_rows"))
 def _qsa_main_kv_c8_kernel(
     in_qkv_ptr,
     k_weight_ptr,
@@ -94,6 +76,7 @@ def _qsa_main_kv_c8_kernel(
     MAIN_EPS: tl.constexpr,
     SINGLE_POS_AXIS: tl.constexpr,
     MAIN_PAGE_SIZE: tl.constexpr,
+    KS_CONTIG_TOKEN: tl.constexpr,
     WRITE_BF16_QKV: tl.constexpr,
     FUSE_KV_STORE: tl.constexpr,
     SCALE_MIN: tl.constexpr,
@@ -181,7 +164,10 @@ def _qsa_main_kv_c8_kernel(
                     tl.store(
                         vc_ptr + page0 * s_vc_p + kv_h * s_vc_h + ptoks_c[:, None] * s_vc_t + d_offs[None, :], v_q_h
                     )
-                    tl.store(ks_ptr + page0 * s_ks_p + kv_h * s_ks_h + ptoks_c * s_ks_t, k_sc_h)
+                    if KS_CONTIG_TOKEN:
+                        tl.store(ks_ptr + page0 * s_ks_p + kv_h * s_ks_h + ptoks_c, k_sc_h)
+                    else:
+                        tl.store(ks_ptr + page0 * s_ks_p + kv_h * s_ks_h + ptoks_c * s_ks_t, k_sc_h)
                 else:
                     kc_r = pages_g * s_kc_p + kv_h * s_kc_h + ptoks_g * s_kc_t
                     vc_r = pages_g * s_vc_p + kv_h * s_vc_h + ptoks_g * s_vc_t
@@ -214,13 +200,13 @@ def launch_qsa_main_kv_c8(
     num_kv_heads: int,
     main_eps: float,
     main_page_size: int,
+    ks_contig_token: bool,
     write_bf16_qkv: bool,
     fuse_main_c8_kv: bool,
     core_num: int,
 ) -> None:
-    """Launch ``_qsa_main_kv_c8_kernel`` for main K/V and inline INT8 C8 KV cache page writes."""
-    bm_kv = _MAIN_KV_TILE_TOKENS if total_rows > 64 else 1
-    grid = (min(core_num, max(triton.cdiv(total_rows, bm_kv), 1)),)
+    """Launch ``_qsa_main_kv_c8_kernel`` for prefill main K/V and inline INT8 C8 KV cache page writes."""
+    grid = (min(core_num, max(triton.cdiv(total_rows, _MAIN_KV_TILE_TOKENS), 1)),)
     _qsa_main_kv_c8_kernel[grid](
         projection,
         k_weight,
@@ -248,10 +234,11 @@ def launch_qsa_main_kv_c8(
         MAIN_EPS=main_eps,
         SINGLE_POS_AXIS=pos_stride_axis == 0,
         MAIN_PAGE_SIZE=main_page_size,
+        KS_CONTIG_TOKEN=ks_contig_token,
         WRITE_BF16_QKV=write_bf16_qkv,
         FUSE_KV_STORE=fuse_main_c8_kv,
         SCALE_MIN=INT8_C8_SCALE_MIN,
-        BM_KV=bm_kv,
+        BM_KV=_MAIN_KV_TILE_TOKENS,
         num_warps=1,
     )
 
