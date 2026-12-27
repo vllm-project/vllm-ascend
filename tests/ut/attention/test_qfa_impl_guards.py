@@ -18,6 +18,8 @@ from vllm_ascend.attention.attention_int8_gqa import (
 )
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionBackendImpl
 from vllm_ascend.compilation import updatable_graph
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.quantization.methods.kv_cache.kv_c8 import AscendQFAKVCacheAttentionMethod
 
 PROFILE_PATCH = "vllm_ascend.attention.attention_int8_gqa.get_current_hardware_profile"
@@ -48,8 +50,17 @@ def test_supported_config_passes():
         _impl_with(_config(pcp=2))._validate_supported_config()
 
 
-@pytest.mark.parametrize("mode", ["direct", "strided", "fp16", "legacy"])
-def test_qfa_output_buffer(mode):
+@pytest.mark.parametrize(
+    ("device_type", "mode"),
+    [
+        (AscendDeviceType.A3, "direct"),
+        (AscendDeviceType.A3, "strided"),
+        (AscendDeviceType.A3, "fp16"),
+        (AscendDeviceType.A3, "legacy"),
+        (AscendDeviceType.A2, "copy"),
+    ],
+)
+def test_qfa_output_buffer(device_type, mode):
     impl = _impl_with(_config())
     impl.vllm_config.model_config = SimpleNamespace(max_model_len=128)
     impl.num_heads, impl.num_kv_heads, impl.head_size = 2, 1, 128
@@ -90,6 +101,8 @@ def test_qfa_output_buffer(mode):
         buffers = [torch.full((4, 2, 256), -1, dtype=dtype)[:, :, ::2] for _ in buffers]
 
     with (
+        patch(PROFILE_PATCH, return_value=get_hardware_profile(device_type)),
+        patch.object(qfa, "supports_kw", wraps=qfa.supports_kw) as probe,
         patch.dict(sys.modules, {"flashinfer": wheel}),
         patch.object(qfa.torch_npu, "npu_dynamic_quant", return_value=quantized, create=True),
     ):
@@ -98,6 +111,11 @@ def test_qfa_output_buffer(mode):
             assert torch.all(output[:2] == 7)
             assert torch.all(output[2:] == -1)
             assert "out" not in meta.qfa_int8_step_cache["qfa_options"]
+    if device_type == AscendDeviceType.A2:
+        probe.assert_not_called()
+        assert impl._empty_lse is None
+    else:
+        probe.assert_called_once()
     if mode == "direct":
         for (target, lse), output in zip(supplied, buffers, strict=True):
             assert target.data_ptr() == output.data_ptr()

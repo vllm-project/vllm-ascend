@@ -171,15 +171,17 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
     def _capture_safe_constants(self, device):
         """Prepare the scale and optional disabled-LSE output once per device."""
         if self._p_scale is None or self._p_scale.device != device:
-            import flashinfer
+            self._empty_lse = None
+            if get_current_hardware_profile().supports(HardwareCapability.QFA_INT8_DIRECT_OUTPUT):
+                import flashinfer
 
-            # Probe the public signature during warmup. A generic **kwargs
-            # wrapper alone does not guarantee support for caller-owned outputs.
-            try:
-                supports_out = supports_kw(flashinfer.quant_flash_attn, "out", allow_var_kwargs=False)
-            except (TypeError, ValueError):
-                supports_out = False
-            self._empty_lse = torch.empty(0, dtype=torch.float32, device=device) if supports_out else None
+                # A generic **kwargs wrapper does not guarantee support for caller-owned outputs.
+                try:
+                    supports_out = supports_kw(flashinfer.quant_flash_attn, "out", allow_var_kwargs=False)
+                except (TypeError, ValueError):
+                    supports_out = False
+                if supports_out:
+                    self._empty_lse = torch.empty(0, dtype=torch.float32, device=device)
             self._p_scale = torch.tensor([QFA_INT8_SCALE_LEVEL], dtype=torch.float32, device=device)
         return self._p_scale, self._empty_lse
 
