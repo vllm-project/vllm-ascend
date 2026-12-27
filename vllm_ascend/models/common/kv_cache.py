@@ -44,7 +44,7 @@ def get_cache_reuse_policy(vllm_config: VllmConfig) -> CacheReusePolicy | None:
     """
     model = getattr(vllm_config, "model_config", None)
     architectures = getattr(model, "architectures", None)
-    if not architectures:
+    if model is None or not architectures:
         return None
     model_cls, _ = model.registry.resolve_model_cls(architectures, model)
     provider: CacheReuseProvider | None = getattr(model_cls, "get_ascend_cache_reuse_policy", None)

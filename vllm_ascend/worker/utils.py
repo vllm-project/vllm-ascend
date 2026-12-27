@@ -60,7 +60,7 @@ def iter_kv_cache_copy_tensors(
         if isinstance(entry, torch.Tensor):
             # MRv2 binds K/V separately. A 5D C4 scale with two blocks also
             # starts with 2, so only the producer can identify a packed pair.
-            tensors = (entry,)
+            tensors: Sequence[torch.Tensor | None] = (entry,)
         else:
             tensors = entry
         for tensor in tensors:
