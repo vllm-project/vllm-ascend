@@ -309,13 +309,17 @@ def sync_contiguous_plane_copy_views(runner: Any) -> None:
     if not by_layer or not hasattr(runner, "kv_caches"):
         return
     kv_caches_by_layer = getattr(runner, "kv_caches_by_layer", None)
+    if not kv_caches_by_layer:
+        names = sorted(by_layer)
+        by_layer.clear()
+        raise RuntimeError(f"Missing runner.kv_caches_by_layer while resolving block-copy views for {names}.")
+    missing = sorted(name for name in by_layer if name not in kv_caches_by_layer)
+    if missing:
+        by_layer.clear()
+        raise RuntimeError(f"Missing manager pages for block-copy view layers: {missing}.")
     by_id: dict[int, tuple[torch.Tensor, ...]] = {}
-    if kv_caches_by_layer:
-        for name, views in by_layer.items():
-            manager_page = kv_caches_by_layer.get(name)
-            if manager_page is not None:
-                by_id.setdefault(id(manager_page), views)
-    if by_id:
-        runner.kv_caches = [t for page in runner.kv_caches for t in by_id.get(id(page), (page,))]
+    for name, views in by_layer.items():
+        by_id.setdefault(id(kv_caches_by_layer[name]), views)
+    runner.kv_caches = [t for page in runner.kv_caches for t in by_id.get(id(page), (page,))]
     # The runner now owns the views. Do not retain them after cache teardown.
     by_layer.clear()

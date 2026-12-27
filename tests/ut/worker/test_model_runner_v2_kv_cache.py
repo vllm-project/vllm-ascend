@@ -697,10 +697,10 @@ def test_bind_ascend_kv_caches_shares_layer_views_for_copy_and_transfer():
     )
     raw = {"layer.0": page}
     context = {"layer.0": layer}
-    copy_views: dict[int, tuple[torch.Tensor, ...]] = {}
+    copy_views: dict[str, tuple[torch.Tensor, ...]] = {}
     bind_ascend_kv_caches(context, kv_cache_config, record_copy_views=copy_views)
 
-    assert copy_views[id(page)] is layer.kv_cache
+    assert copy_views["layer.0"] is layer.kv_cache
     resolved = resolve_connector_kv_caches(raw, context)
     assert resolved["layer.0"] is layer.kv_cache
     assert raw["layer.0"] is page
@@ -812,8 +812,15 @@ def test_sync_contiguous_plane_copy_views_maps_distinct_kernel_view():
     assert not copy_views
 
     # Block 0 -> Block 1 copies K and scale independently without touching Block 2.
-    for view in runner.kv_caches:
-        view[1].copy_(view[0])
+    from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
+
+    from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
+
+    copy_kv_cache_blocks_inplace(
+        runner.kv_caches,
+        3,
+        [KVCacheBlockCopy(src_block_id=0, dst_block_id=1)],
+    )
     assert k_plane[1].eq(11).all()
     assert s_plane[1].eq(22).all()
     assert k_plane[2].eq(99).all()
