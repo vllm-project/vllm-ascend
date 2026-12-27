@@ -288,7 +288,9 @@ def fa3(monkeypatch):
         "field": field,
         "KVCacheLayout": KVCacheLayout,
         "KVCacheViewMixin": type("KVCacheViewMixin", (), {}),
-        "AscendAttentionBackend": NS(customize_spec=Mock(), get_dense_kv_cache_layout=Mock()),
+        "AscendAttentionBackend": NS(
+            customize_spec=Mock(), resolve_kv_cache_spec=Mock(), get_dense_kv_cache_layout=Mock()
+        ),
         "AttentionBackend": Base,
         "AttentionMetadata": Base,
         "AttentionMetadataBuilder": AttentionMetadataBuilder,

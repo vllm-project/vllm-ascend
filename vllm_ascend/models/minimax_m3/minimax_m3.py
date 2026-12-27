@@ -108,6 +108,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_ascend.ascend_config import is_draft_config_context
+from vllm_ascend.attention.kv_cache_binding import BoundKVCache
 from vllm_ascend.attention.kv_cache_interface import AscendMiniMaxM3Int8CacheSpec
 from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
@@ -537,7 +538,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
     def kv_cache(self, cache):
         # vLLM detaches caches by assigning an empty tensor or list. Drop
         # every view here even if the layer never runs another forward.
-        self._ascend_transfer_kv_cache = None
+        BoundKVCache.set_transfer_views(self, None)
         self._compact_a8c4_planes = None
         self._compact_a8c4_views = None
         self._kv_cache = cache

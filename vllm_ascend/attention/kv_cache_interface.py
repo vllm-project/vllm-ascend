@@ -44,6 +44,7 @@ class AscendGQASpec(kvi.AttentionSpec, _MultiComponentBase):  # type: ignore[mis
     K/V when physical strides or shared slots prevent safe plane access.
     """
 
+    cache_view_strategy = "gqa"
     contiguous_cache_components: bool = False
     if hasattr(kvi, "MultiComponentSpec"):
         slice_for_tp_transfer = kvi.MultiComponentSpec.slice_for_tp_transfer
@@ -78,6 +79,11 @@ class AscendGQASpec(kvi.AttentionSpec, _MultiComponentBase):  # type: ignore[mis
             )
             for name, dim in (("k", self.head_size), ("v", self.head_size_v))
         }
+
+    @property
+    def supports_shared_planes(self) -> bool:
+        """Overlapping GQA groups must agree on the K/V boundary."""
+        return self.head_size == self.head_size_v
 
     def split_kv(self, page: torch.Tensor, layout: KVCacheLayout) -> tuple[torch.Tensor, ...]:
         """Core splits byte pages in BHNC order, including padded and shared slots."""
@@ -276,6 +282,10 @@ def supports_component_major_mla_pd(vllm_config: VllmConfig) -> bool:
 
 class AscendCacheComponents(ABC):
     """Expose the same kernel views from Core pages and disjoint component buffers."""
+
+    @property
+    def cache_view_strategy(self) -> Literal["components", "kernel_slots"]:
+        return "components"
 
     @property
     @abstractmethod
@@ -695,6 +705,18 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec, AscendCacheComponents):
     indexer_cp_size: int = 1
 
     block_table_block_size: int | None = None
+
+    @property
+    def cache_view_strategy(self) -> Literal["components", "kernel_slots"]:
+        """Core already sharded these keys. Adjacent slots can have gaps."""
+        if (
+            self.indexer_cp_size > 1
+            and not self.scale_dim
+            and self.sfa_dcp_replicated_indexer_size == 1
+            and self.num_kv_heads == 1
+        ):
+            return "kernel_slots"
+        return "components"
 
     def get_num_kernel_states(self, kernel_block_size: int) -> int:
         # Core divides a manager page into kernel slots before the backend

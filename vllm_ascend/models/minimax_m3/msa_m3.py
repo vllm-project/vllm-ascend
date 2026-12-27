@@ -47,7 +47,7 @@ from vllm.v1.kv_cache_interface import (
 
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
-from vllm_ascend.attention.kv_cache_binding import KVCacheViewMixin
+from vllm_ascend.attention.kv_cache_binding import BoundKVCache, KVCacheViewMixin
 from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.device.hardware_profile import (
     DeviceAdaptorFamily,
@@ -995,13 +995,13 @@ class AscendMiniMaxM3SparseBackend(KVCacheViewMixin, AttentionBackend):
 
     @staticmethod
     def _bind_component_views(layer, views, spec):
-        layer._ascend_transfer_kv_cache = None
+        BoundKVCache.set_transfer_views(layer, None)
         # GBSA consumes BNHD. Only multi-head HND needs a separate transfer
         # view. Single-head FP8 wire expects the same BNHD shape as GBSA.
         if type(spec) is AttentionSpec and views[0].shape[2] != spec.num_kv_heads:
             layer.bind_kv_cache(type(views)(view.transpose(1, 2) for view in views))
             if spec.num_kv_heads > 1:
-                layer._ascend_transfer_kv_cache = views
+                BoundKVCache.set_transfer_views(layer, views)
         else:
             layer.bind_kv_cache(views)
 

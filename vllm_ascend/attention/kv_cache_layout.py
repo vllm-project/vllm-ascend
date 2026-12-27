@@ -13,14 +13,16 @@
   the current allocation. Kernel views can have a different axis order.
 """
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from typing import Literal, TypeAlias
 
 import torch
 from vllm.config import VllmConfig
-from vllm.v1.kv_cache_interface import KVCacheLayerConfig, KVCacheSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig, KVCacheSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec, DSACacheSpec
+from vllm_ascend.attention.kv_cache_views import create_dense_kv_views
 from vllm_ascend.core.kv_cache_protocols import BackendLayout, ComponentPreference
 
 
@@ -83,3 +85,51 @@ def manager_cache_pages(spec: KVCacheSpec, page: torch.Tensor, config=None) -> t
     # An indexer's logical block can span several CP ranks.
     size = page.shape[2] if isinstance(spec, AscendSFAIndexerCacheSpec) else spec.block_size // ratio
     return pages, size
+
+
+ViewStrategy: TypeAlias = Literal["dense", "gqa", "components", "kernel_slots"]
+
+
+@dataclass(frozen=True, slots=True)
+class PhysicalCacheLayout:
+    """Ascend view selection over Core axes, without duplicating storage metadata."""
+
+    axes: KVCacheLayout
+    strategy: ViewStrategy
+    request_planes: bool
+
+    def create_views(self, spec, page, config, *, allow_planes: bool):
+        if self.strategy == "kernel_slots":
+            return DSACacheSpec(spec).split(page)
+        if self.strategy == "gqa" and not self.request_planes:
+            return spec.split_kv(page, self.axes)
+        pages, size = manager_cache_pages(spec, page, config)
+        planes = self.request_planes and allow_planes and tightly_packed_pages(pages)
+        if self.strategy == "components":
+            return spec.split(pages, size, contiguous=planes)
+        if self.strategy == "gqa" and not planes:
+            return spec.split_kv(page, self.axes)
+        return create_dense_kv_views(spec, pages, size, self.axes, contiguous=planes)
+
+
+def tightly_packed_pages(pages: torch.Tensor) -> bool:
+    return pages.stride(0) == pages.shape[1] and pages.is_contiguous()
+
+
+def describe_cache_layout(backend, spec, page, config) -> PhysicalCacheLayout | None:
+    """Resolve backend preferences. Page-local GQA and sharded slots override generic component defaults."""
+    strategy: ViewStrategy | None = (
+        "dense" if type(spec) is AttentionSpec else getattr(spec, "cache_view_strategy", None)
+    )
+    if strategy is None:
+        return None
+    if strategy not in ("gqa", "components", "kernel_slots", "dense"):
+        raise ValueError(f"Unsupported KV cache view strategy: {strategy!r}")
+    axes = resolve_page_layout(page, config)
+    if strategy == "kernel_slots":
+        return PhysicalCacheLayout(axes, strategy, False)
+    dense = getattr(backend, "get_dense_kv_cache_layout", None)
+    planes = dense is not None and dense(spec, axes) == "planes" and config is not None
+    if strategy != "gqa":
+        planes = planes or uses_contiguous_cache_components(backend, spec)
+    return PhysicalCacheLayout(axes, strategy, planes)

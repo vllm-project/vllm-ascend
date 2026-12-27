@@ -817,6 +817,7 @@ def test_gqa_planned_and_bound_planes(layer_aware, padding, full_layer_aware, ex
     )
     from vllm_ascend.attention.kv_cache_interface import AscendGQASpec
     from vllm_ascend.attention.kv_cache_layout import plan_component_layouts
+    from vllm_ascend.worker.v2.kv_cache_init import sync_contiguous_plane_copy_views
 
     class Layer:
         def __init__(self, name, page, use_fia):
@@ -891,8 +892,17 @@ def test_gqa_planned_and_bound_planes(layer_aware, padding, full_layer_aware, ex
             assert torch.all(part[2:4] == value)
             assert not part[:2].any()
             assert not part[4:].any()
+        runner = SimpleNamespace(
+            kv_cache_config=config,
+            kv_caches_by_layer=pages,
+            kv_caches=[page.view_as(page) for page in pages.values()],
+            model_state=SimpleNamespace(_block_copy_views=copies),
+        )
+        sync_contiguous_plane_copy_views(runner)
+        # Both groups describe the same two byte ranges with different kernel block counts.
+        assert runner.kv_caches == [k, v]
         upstream.copy_kv_cache_blocks_inplace(
-            [part for pair in copies.values() for part in pair],
+            runner.kv_caches,
             3,
             [KVCacheBlockCopy(src_block_id=1, dst_block_id=2)],
         )
@@ -962,6 +972,73 @@ def test_plane_layout_is_explicit_even_when_page_views_are_dense():
     assert bound_component_planes(layer, page, spec) is None
 
 
+def test_bound_cache_rebind_drops_old_planes_and_explicit_transfer():
+    from vllm_ascend.attention.kv_cache_binding import BoundKVCache, bind_ascend_kv_caches, resolve_connector_kv_caches
+
+    class Backend:
+        @staticmethod
+        def bind_kv_cache(layer, page, spec, config):
+            layer.kv_cache = layer.views
+
+    page = torch.empty(3, 1, 2, 8)
+    planes = KVCacheComponentPlanes(page.view(2, 3, 1, 2, 4).unbind())
+    layer = SimpleNamespace(kv_cache=page, get_attn_backend=lambda: Backend, views=planes)
+    context = {"owner": layer}
+    config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_specs={"owner": object()})])
+    copies = {}
+    bind_ascend_kv_caches(context, config, record_copy_views=copies)
+    assert copies["owner"] is planes
+    BoundKVCache.set_transfer_views(layer, planes)
+    current = torch.empty_like(page)
+    layer.kv_cache = current
+    layer.views = current.chunk(2, -1)
+    bind_ascend_kv_caches(context, config, record_copy_views=copies)
+    assert not copies
+    assert resolve_connector_kv_caches({"owner": current}, context)["owner"] is current
+    BoundKVCache.set_transfer_views(layer, None)
+    binding = BoundKVCache.resolve(layer, current)
+    assert binding.kernel_views is binding.transfer_views is layer.views
+    assert binding.copy_views[0] is current
+
+
+@pytest.mark.parametrize("failure", [None, "stale", "missing", "conflict", "stride", "geometry"])
+def test_copy_mapping_validates_shared_storage_and_releases_pending_views(failure):
+    from vllm_ascend.worker.v2.kv_cache_init import sync_contiguous_plane_copy_views
+
+    storage = torch.empty(128)
+    manager = storage[8:56].view(3, 1, 2, 8)
+    sibling = storage[56:104].view_as(manager)
+    planes = KVCacheComponentPlanes(manager.view(2, 3, 1, 2, 4).unbind())
+    alias = manager.view(6, 1, 1, 8)
+    copies = {"owner": planes, "alias": KVCacheComponentPlanes(part.view(6, 1, 1, 4) for part in planes)}
+    managers = {"owner": manager, "alias": alias}
+    pages = [sibling, manager.view_as(manager), alias]
+    if failure == "stale":
+        managers["owner"] = sibling
+    elif failure == "missing":
+        pages = [sibling]
+    elif failure == "conflict":
+        copies["alias"] = KVCacheComponentPlanes(manager.flatten().split([12, 36]))
+    elif failure == "geometry":
+        copies["alias"] = KVCacheComponentPlanes(part.view(2, 12) for part in planes)
+    elif failure == "stride":
+        pages = [manager.as_strided(manager.shape, (17, 16, 8, 1))]
+    runner = SimpleNamespace(
+        kv_caches=pages,
+        kv_caches_by_layer=managers,
+        model_state=SimpleNamespace(_block_copy_views=copies),
+        kv_cache_config=SimpleNamespace(num_blocks=3),
+    )
+    if failure:
+        with pytest.raises(RuntimeError, match="block-copy"):
+            sync_contiguous_plane_copy_views(runner)
+        assert runner.kv_caches is pages
+    else:
+        sync_contiguous_plane_copy_views(runner)
+        assert runner.kv_caches == [sibling, *planes]
+    assert not copies
+
+
 def test_sync_contiguous_plane_copy_views_maps_distinct_kernel_view():
     from vllm_ascend.attention.kv_cache_binding import bind_ascend_kv_caches
     from vllm_ascend.worker.v2.kv_cache_init import sync_contiguous_plane_copy_views
@@ -1004,7 +1081,7 @@ def test_sync_contiguous_plane_copy_views_maps_distinct_kernel_view():
     assert copy_views == {"layer.0": (k_plane, s_plane)}
 
     runner = SimpleNamespace(
-        kv_caches=[manager_page],
+        kv_caches=[manager_page.view_as(manager_page)],
         kv_caches_by_layer={"layer.0": manager_page},
         model_state=SimpleNamespace(_block_copy_views=copy_views),
     )

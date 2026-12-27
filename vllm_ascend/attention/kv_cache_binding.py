@@ -3,24 +3,14 @@
 """Bind Core pages to Ascend attention layers and resolve their transfer views."""
 
 from contextvars import ContextVar
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, TypeAlias
 
 import torch
-from vllm.v1 import kv_cache_interface as kvi
 from vllm.v1.kv_cache_interface import KVCacheSpec
 
-from vllm_ascend.attention.kv_cache_interface import (
-    AscendCacheComponents,
-    AscendGQASpec,
-    AscendSFAIndexerCacheSpec,
-    DSACacheSpec,
-    KVCacheComponentPlanes,
-)
-from vllm_ascend.attention.kv_cache_layout import (
-    manager_cache_pages,
-    resolve_page_layout,
-    uses_contiguous_cache_components,
-)
+from vllm_ascend.attention.kv_cache_layout import describe_cache_layout, manager_cache_pages, tightly_packed_pages
+from vllm_ascend.attention.kv_cache_views import KVCacheComponentPlanes
 from vllm_ascend.core.kv_cache_protocols import BackendBinding
 
 _ACTIVE_SLOT_OVERLAPS: ContextVar[tuple[Any, frozenset[str], frozenset[str], bool] | None] = ContextVar(
@@ -75,7 +65,7 @@ def _first_block_end(view: torch.Tensor) -> int:
     return view.data_ptr() + elements * view.element_size()
 
 
-def _planes_match_page(bound: KVCacheComponentPlanes, page: torch.Tensor) -> bool:
+def planes_match_page(bound: KVCacheComponentPlanes, page: torch.Tensor) -> bool:
     if len(bound) < 2:
         return False
     # Core exposes BHNC even for physical BNHC. Validate the pitch and range
@@ -124,7 +114,7 @@ def _views_match_page(views: tuple, page: torch.Tensor) -> bool:
         return False
     # Packed SFA may carry the plane marker on its single page-local tensor.
     if isinstance(views, KVCacheComponentPlanes) and len(views) > 1:
-        return _planes_match_page(views, page)
+        return planes_match_page(views, page)
     storage = page.untyped_storage().data_ptr()
     start = page.data_ptr()
     anchored = False
@@ -143,24 +133,44 @@ def _views_match_page(views: tuple, page: torch.Tensor) -> bool:
     return anchored
 
 
-def _bound_device_views(
-    layer: Any, page: torch.Tensor, *, planes_only: bool = False
-) -> torch.Tensor | tuple[torch.Tensor, ...] | None:
-    """Resolve physical views against the current allocation, without retaining storage.
+CacheViews: TypeAlias = torch.Tensor | tuple[torch.Tensor, ...]
 
-    MiniMax exposes transposed kernel views and separate physical transfer views.
-    A stale explicit binding must not fall back to the kernel layout. Copies only
-    need multi-component planes; Core already copies page-local views correctly.
+
+@dataclass(frozen=True, slots=True, eq=False)
+class BoundKVCache:
+    """A short-lived snapshot of one binding, never cached across allocations.
+
+    Core owns the page. A backend may transpose the kernel views while keeping
+    distinct physical transfer views. Validate against the caller's current
+    page, which may be a different kernel-block view of the same allocation.
     """
-    bound = getattr(layer, "_ascend_transfer_kv_cache", None)
-    if bound is None:
-        bound = getattr(layer, "kv_cache", None)
-    if bound is page or not isinstance(bound, (tuple, torch.Tensor)):
-        return None
-    if planes_only and (not isinstance(bound, KVCacheComponentPlanes) or len(bound) < 2):
-        return None
-    views = bound if isinstance(bound, tuple) else (bound,)
-    return bound if _views_match_page(views, page) else None
+
+    page: torch.Tensor
+    kernel_views: CacheViews | None
+    transfer_views: CacheViews
+
+    @staticmethod
+    def set_transfer_views(layer: Any, views: CacheViews | None) -> None:
+        layer._ascend_transfer_kv_cache = views
+
+    @classmethod
+    def resolve(cls, layer: Any, page: torch.Tensor) -> "BoundKVCache":
+        kernel = getattr(layer, "kv_cache", None)
+        explicit = getattr(layer, "_ascend_transfer_kv_cache", None)
+        physical = explicit if explicit is not None else kernel
+        # A stale explicit binding must never fall back to transposed kernel views.
+        if physical is not page and isinstance(physical, (tuple, torch.Tensor)):
+            views = physical if isinstance(physical, tuple) else (physical,)
+            if _views_match_page(views, page):
+                return cls(page, kernel, physical)
+        return cls(page, kernel, page)
+
+    @property
+    def copy_views(self) -> tuple[torch.Tensor, ...]:
+        """Only multi-plane storage needs to override Core block copying."""
+        if isinstance(self.transfer_views, KVCacheComponentPlanes) and len(self.transfer_views) > 1:
+            return self.transfer_views
+        return (self.page,)
 
 
 def resolve_connector_kv_caches(
@@ -183,9 +193,9 @@ def resolve_connector_kv_caches(
     for name, page in kv_caches.items():
         if name in shared_targets or not (isinstance(page, torch.Tensor) and page.ndim == 4):
             continue
-        bound = _bound_device_views(forward_context.get(name), page)
-        if bound is not None:
-            resolved[name] = bound
+        bound = BoundKVCache.resolve(forward_context.get(name), page)
+        if bound.transfer_views is not page:
+            resolved[name] = bound.transfer_views
     if not resolved:
         return kv_caches
     # Only propagate a split owner view to an alias of its original page.
@@ -212,8 +222,8 @@ def bound_component_planes(layer: Any, page: torch.Tensor, spec: KVCacheSpec) ->
     """
     if getattr(spec, "store_on_host", False):
         return None
-    bound = _bound_device_views(layer, page, planes_only=True)
-    return bound if isinstance(bound, KVCacheComponentPlanes) else None
+    copies = BoundKVCache.resolve(layer, page).copy_views
+    return copies if isinstance(copies, KVCacheComponentPlanes) else None
 
 
 def _incompatible_plane_overlaps(config, overlapping_layers, bindings) -> frozenset[str]:
@@ -232,17 +242,13 @@ def _incompatible_plane_overlaps(config, overlapping_layers, bindings) -> frozen
         if name not in bindings:
             return None
         layer, page, backend, spec = bindings[name]
-        dense = getattr(backend, "get_dense_kv_cache_layout", None)
-        if (
-            not isinstance(spec, AscendGQASpec)
-            or spec.head_size != spec.head_size_v
-            or dense is None
-            or dense(spec, resolve_page_layout(page, config)) != "planes"
-            or getattr(spec, "store_on_host", False)
-        ):
+        if not getattr(spec, "supports_shared_planes", False) or getattr(spec, "store_on_host", False):
+            return None
+        layout = describe_cache_layout(backend, spec, page, config)
+        if layout is None or not layout.request_planes:
             return None
         pages, _ = manager_cache_pages(spec, page, config)
-        if pages.stride(0) != spec.page_size_bytes or not pages.is_contiguous():
+        if not tightly_packed_pages(pages):
             return None
         return pages.device, pages.data_ptr(), pages.shape
 
@@ -265,6 +271,8 @@ def bind_ascend_kv_caches(
     Core retains the raw pages. Connectors resolve transfer views from the
     current layer bindings at registration time.
     """
+    if record_copy_views is not None:
+        record_copy_views.clear()
     known_layers, overlapping_layers, has_any = _compute_cross_group_slot_overlaps(kv_cache_config)
     bindings = {}
     for group in kv_cache_config.kv_cache_groups:
@@ -291,16 +299,16 @@ def bind_ascend_kv_caches(
                 planes = bound_component_planes(layer, page, spec)
                 if planes is not None:
                     record_copy_views[name] = planes
-                else:
-                    record_copy_views.pop(name, None)
     finally:
         _ACTIVE_SLOT_OVERLAPS.reset(token)
 
 
 def can_use_component_planes(pages: torch.Tensor, config, layer) -> bool:
     """Whole-layer planes require compatible, tightly packed manager pages."""
-    if pages.stride(0) != pages.shape[1] or not pages.is_contiguous():
-        return False
+    return tightly_packed_pages(pages) and _allows_planes(config, layer)
+
+
+def _allows_planes(config, layer) -> bool:
     name = getattr(layer, "layer_name", None) or getattr(layer, "prefix", None)
     return not _has_cross_group_slot_overlap(config, name)
 
@@ -310,34 +318,12 @@ class KVCacheViewMixin:
 
     @classmethod
     def bind_kv_cache(cls, layer, page, spec, config=None):
-        if type(spec) is not kvi.AttentionSpec and not isinstance(spec, (AscendGQASpec, AscendCacheComponents)):
+        layout = describe_cache_layout(cls, spec, page, config)
+        if layout is None:
             return
-        layout = resolve_page_layout(page, config)
-        dense = getattr(cls, "get_dense_kv_cache_layout", None)
-        planes = dense is not None and dense(spec, layout) == "planes" and config is not None
-        if isinstance(spec, AscendGQASpec) and not planes:
-            views = spec.split_kv(page, layout)
-        elif (
-            isinstance(spec, AscendSFAIndexerCacheSpec)
-            and spec.indexer_cp_size > 1
-            and not spec.scale_dim
-            and spec.sfa_dcp_replicated_indexer_size == 1
-            and spec.num_kv_heads == 1
-        ):
-            # Core has already sharded the indexer. Consecutive kernel slots
-            # can have gaps, so do not regroup them into dense manager pages.
-            views = DSACacheSpec(spec).split(page)
-        else:
-            pages, size = manager_cache_pages(spec, page, config)
-            contiguous = (planes or uses_contiguous_cache_components(cls, spec)) and can_use_component_planes(
-                pages, config, layer
-            )
-            if isinstance(spec, AscendCacheComponents):
-                views = spec.split(pages, size, contiguous=contiguous)
-            elif isinstance(spec, AscendGQASpec) and not contiguous:
-                views = spec.split_kv(page, layout)
-            else:
-                views = AscendGQASpec.split_dense(spec, pages, size, layout, contiguous=contiguous)
+        views = layout.create_views(
+            spec, page, config, allow_planes=layout.request_planes and _allows_planes(config, layer)
+        )
         cls._bind_component_views(layer, views, spec)
 
     @staticmethod

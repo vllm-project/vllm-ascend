@@ -67,23 +67,63 @@ def ascend_kv_cache_init(vllm_model_runner: Any, vllm_config: VllmConfig, kv_cac
                 vllm_model_runner.init_kv_cache = init.original
 
 
-def sync_contiguous_plane_copy_views(runner: Any) -> None:
-    """Replace flat pages in runner.kv_caches with explicitly recorded block-copy views."""
-    by_layer = getattr(getattr(runner, "model_state", None), "_block_copy_views", None)
-    if not by_layer or not hasattr(runner, "kv_caches"):
-        return
-    kv_caches_by_layer = getattr(runner, "kv_caches_by_layer", None)
-    if not kv_caches_by_layer:
-        names = sorted(by_layer)
-        by_layer.clear()
-        raise RuntimeError(f"Missing runner.kv_caches_by_layer while resolving block-copy views for {names}.")
-    missing = sorted(name for name in by_layer if name not in kv_caches_by_layer)
+def _copy_pages_by_allocation(
+    pages: list[torch.Tensor],
+    manager_pages: dict[str, torch.Tensor],
+    by_layer: dict[str, tuple[torch.Tensor, ...]],
+    num_blocks: int | None,
+) -> list[torch.Tensor]:
+    """Match dense aliases by their device byte range, not Python tensor identity.
+
+    Core may expose different kernel and manager block counts. Equal plane
+    boundaries on the same byte range permit one copy per physical plane.
+    """
+    from vllm_ascend.attention.kv_cache_binding import planes_match_page
+
+    def span(page: torch.Tensor) -> tuple[torch.device, int, int]:
+        return page.device, page.data_ptr(), page.nbytes
+
+    by_span: dict[tuple[torch.device, int, int], tuple[str, tuple[torch.Tensor, ...]]] = {}
+    for name, planes in by_layer.items():
+        manager = manager_pages.get(name)
+        if not isinstance(manager, torch.Tensor) or not planes_match_page(planes, manager):
+            raise RuntimeError(f"Missing or stale manager page for block-copy views of {name}.")
+        if num_blocks and any(not t.ndim or t.shape[0] % num_blocks for t in planes):
+            raise RuntimeError(f"Incompatible block-copy geometry for {name} and {num_blocks} manager blocks.")
+        key = span(manager)
+        owner, previous = by_span.setdefault(key, (name, planes))
+        if tuple(t.nbytes for t in previous) != tuple(t.nbytes for t in planes):
+            raise RuntimeError(f"Conflicting block-copy planes for {owner} and {name}.")
+
+    result = []
+    matched = set()
+    for page in pages:
+        key = span(page)
+        if key not in by_span:
+            result.append(page)
+            continue
+        name, planes = by_span[key]
+        if not planes_match_page(planes, page):
+            raise RuntimeError(f"Incompatible runner page for block-copy views of {name}.")
+        if key not in matched:
+            result.extend(planes)
+            matched.add(key)
+    missing = sorted(name for name in by_layer if span(manager_pages[name]) not in matched)
     if missing:
+        raise RuntimeError(f"Missing runner pages for block-copy views of {missing}.")
+    return result
+
+
+def sync_contiguous_plane_copy_views(runner: Any) -> None:
+    """Publish copy views atomically and release temporary bindings even on failure."""
+    by_layer = getattr(getattr(runner, "model_state", None), "_block_copy_views", None)
+    if not by_layer:
+        return
+    try:
+        manager_pages = getattr(runner, "kv_caches_by_layer", None)
+        if not manager_pages:
+            raise RuntimeError(f"Missing runner.kv_caches_by_layer for block-copy views of {sorted(by_layer)}.")
+        blocks = getattr(getattr(runner, "kv_cache_config", None), "num_blocks", None)
+        runner.kv_caches = _copy_pages_by_allocation(getattr(runner, "kv_caches", []), manager_pages, by_layer, blocks)
+    finally:
         by_layer.clear()
-        raise RuntimeError(f"Missing manager pages for block-copy view layers: {missing}.")
-    by_id: dict[int, tuple[torch.Tensor, ...]] = {}
-    for name, views in by_layer.items():
-        by_id.setdefault(id(kv_caches_by_layer[name]), views)
-    runner.kv_caches = [t for page in runner.kv_caches for t in by_id.get(id(page), (page,))]
-    # The runner now owns the views. Do not retain them after cache teardown.
-    by_layer.clear()
