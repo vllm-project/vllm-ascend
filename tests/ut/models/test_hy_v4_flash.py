@@ -1032,7 +1032,11 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
     assert all(torch.all(layers[f"layer.{index}"].kv_cache[0] == 9) for index in range(0, 42, 6))
     assert not layers["layer.1"].kv_cache.any()
 
-    assert AscendKVCacheConfigBuilder()._get_pool_bytes_per_block(runtime, groups) == 6 * full.page_size_bytes
+    from vllm.v1.core.kv_cache_planning import _pool_bytes_per_block_from_builder
+
+    builder = AscendKVCacheConfigBuilder()
+    assert builder._get_pool_bytes_per_block(runtime, groups) is None
+    assert _pool_bytes_per_block_from_builder(builder, runtime, groups) == 6 * full.page_size_bytes
 
 
 @pytest.mark.parametrize(
@@ -1238,6 +1242,7 @@ def test_decode_index_pages_are_shared_by_physical_cache(c8):
 def test_decode_index_pages_overlay_in_kv_budget(c8):
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
     from vllm.v1.kv_cache_interface import MLAAttentionSpec
+    from vllm.v1.kv_cache_layout import KVCacheLayout
 
     from vllm_ascend.models.hy_v4_flash.config import get_hy4_kv_cache_bytes_per_block
     from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
@@ -1259,6 +1264,7 @@ def test_decode_index_pages_overlay_in_kv_budget(c8):
     runtime = SimpleNamespace(
         model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="hy_v4_flash")),
         compilation_config=SimpleNamespace(static_forward_context=layers),
+        cache_config=SimpleNamespace(get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBHNC),
     )
     per_slot = (64 // 4) * (128 * (1 if c8 else 2) + (4 if c8 else 0))
     expected = 6 * spec.page_size_bytes + 6 * per_slot

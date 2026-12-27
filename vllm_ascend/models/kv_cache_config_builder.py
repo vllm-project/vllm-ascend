@@ -4,34 +4,26 @@
 
 vLLM plans the KV cache in ``vllm.v1.core.kv_cache_planning`` and resolves the
 planner through ``Platform.get_kv_cache_config_builder_cls`` (see
-``NPUPlatform.get_kv_cache_config_builder_cls``). Ascend-specific grouping,
-pool accounting, and materialization live here, so the planning module itself
-no longer needs a monkey patch for these decisions.
+``NPUPlatform.get_kv_cache_config_builder_cls``). The builder coordinates model and backend
+policies with Core grouping, placement and pool accounting.
 """
 
-from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, fields, replace
-from typing import cast
 
 from vllm.config import VllmConfig
-from vllm.logger import logger
-from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder, can_share_block_table
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager, SlidingWindowManager
+from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
     KVCacheLayerConfig,
-    KVCacheSpec,
     KVCacheTensor,
     MLAAttentionSpec,
 )
 
-from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.attention.context_parallel.generic_dcp import adjust_dcp_kv_cache_interleave_size
 from vllm_ascend.attention.kv_cache_interface import (
-    AscendSFAIndexerCacheSpec,
-    KVCacheBackingLayout,
     get_shared_backing_layers,
 )
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -46,43 +38,10 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
 )
 from vllm_ascend.hisparse.layout import get_hisparse_layout
 from vllm_ascend.hisparse.utils import is_hisparse_enabled
-from vllm_ascend.models.deepseek_v4.cache_config import (
-    deepseek_v4_cache_config,
-    get_deepseek_v4_groups,
-    is_deepseek_v4_groups,
-)
-from vllm_ascend.models.deepseek_v41.cache_config import (
-    group_layer_configs,
-    is_deepseek_v41_cache,
-    place_deepseek_v41_cache,
-)
-from vllm_ascend.models.glm5next.cache_config import (
-    get_glm5_next_kv_cache_config,
-    get_glm5_next_kv_cache_groups,
-    is_glm5_next_groups,
-)
-from vllm_ascend.models.glm5next.kv_cache import is_glm5_next_cache_spec
 from vllm_ascend.models.hy_v4_flash.config import get_hy4_kv_cache_bytes_per_block
-from vllm_ascend.models.kimi_k3.cache_config import (
-    _get_kimi_k3_dspark_mixed_kv_cache_groups,
-)
-from vllm_ascend.models.kimi_k3.paired_sfa_cache import (
-    paired_sfa_cache_config,
-    paired_sfa_cache_groups,
-)
-from vllm_ascend.models.qwen4_exp.cache_config import (
-    get_qwen4_exp_kv_cache_config,
-    get_qwen4_exp_kv_cache_groups,
-    is_qsa_hisparse_enabled,
-    is_qwen4_exp_kv_cache_groups,
-)
-from vllm_ascend.models.step5.cache_config import (
-    get_step5_kv_cache_config_from_groups,
-    get_step5_kv_cache_groups,
-    is_step5_groups,
-    is_step5_kv_cache_spec,
-)
-from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
+from vllm_ascend.models.kv_cache_policy import get_layout_policies
+from vllm_ascend.models.qwen4_exp.cache_config import place_qsa_hisparse_cache
+from vllm_ascend.utils import vllm_version_is
 
 
 @dataclass
@@ -100,170 +59,15 @@ def _get_shared_backing_groups(
     speculative = getattr(config, "speculative_config", None)
     if speculative is None or speculative.method != "dspark":
         return None
-    specs = {name: layer.spec for name, layer in layer_configs.items()}
-    for spec_type in dict.fromkeys(map(type, specs.values())):
-        get_layout = getattr(spec_type, "get_backing_layout", None)
-        if get_layout is not None and (layout := get_layout(layer_configs)) is not None:
-            return _plan_shared_backing(config, layer_configs, specs, layout)
+    for spec_type in dict.fromkeys(type(layer.spec) for layer in layer_configs.values()):
+        plan = getattr(spec_type, "get_shared_backing_groups", None)
+        if plan is None or (result := plan(config, layer_configs)) is None:
+            continue
+        groups, backing = result
+        annotated = _annotate_dspark_groups(groups, layer_configs)
+        annotated[1].backing_layers = backing
+        return annotated
     return None
-
-
-def _plan_shared_backing(
-    config: VllmConfig,
-    layer_configs: dict[str, KVCacheLayerConfig],
-    specs: dict[str, KVCacheSpec],
-    layout: KVCacheBackingLayout,
-) -> list[KVCacheGroup] | None:
-    """Validate physical compatibility and preserve independent target and draft tables."""
-    transfer = config.kv_transfer_config
-    if transfer:
-        if (
-            transfer.kv_connector != "MooncakeConnectorV2"
-            or transfer.kv_role != "kv_consumer"
-            or not transfer.get_from_extra_config("use_ascend_direct", False)
-            or transfer.get_from_extra_config("use_layerwise", False)
-        ):
-            return None
-    elif config.scheduler_config.disable_hybrid_kv_cache_manager:
-        return None
-
-    # Direct pull resolves the producer and consumer group IDs per layer.
-    # Preserve the draft window here, before generic grouping promotes it
-    # to full attention. The producer keeps its unified block table.
-    if (
-        is_hisparse_enabled(config)
-        or config.parallel_config.pipeline_parallel_size != 1
-        or KVPPConfig.from_vllm_config(config).size != 1
-        or not get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
-    ):
-        return None
-
-    span = layout.block_size
-    if any(span % s.block_size for s in specs.values()):
-        return None
-
-    # The indexer spans one logical block across ranks but stores only its local rows.
-    aligned = {
-        name: replace(cast(KVCacheSpec, s), tokens_per_state=s.indexer_cp_size)
-        if isinstance(s, AscendSFAIndexerCacheSpec)
-        else replace(s, block_size=span, page_size_padded=None)
-        for name, s in specs.items()
-    }
-    backing = layout.backing_layers
-    windows = {name: s for name, s in aligned.items() if layer_configs[name].manager_cls is SlidingWindowManager}
-    if not windows or windows.keys() != backing.keys():
-        return None
-
-    owners = {}
-    for name in backing.values():
-        owner = aligned.get(name)
-        if (
-            owner is None
-            or layer_configs[name].manager_cls is not FullAttentionManager
-            or layer_configs[name].is_draft
-            or name in owners
-        ):
-            return None
-        owners[name] = owner
-    full, draft = next(iter(owners.values())), next(iter(windows.values()))
-    if (
-        any(s != full for s in owners.values())
-        or any(s != draft or not layer_configs[name].is_draft for name, s in windows.items())
-        or full.dtype != draft.dtype
-        or full.num_kv_heads != draft.num_kv_heads
-        or not (full.head_size == full.head_size_v == draft.head_size == draft.head_size_v)
-        or full.page_size_bytes != draft.page_size_bytes
-    ):
-        return None
-
-    # Place owners first so the shared tensor descriptor follows the declared mapping.
-    target = owners | {name: s for name, s in aligned.items() if name not in windows}
-    # Preserve the native manager policy, including the draft's sliding window.
-    target_layers = {name: replace(layer_configs[name], spec=spec) for name, spec in target.items()}
-    draft_layers = {name: replace(layer_configs[name], spec=windows[name]) for name in backing}
-    if not can_share_block_table(target_layers) or not can_share_block_table(draft_layers):
-        return None
-    groups = _annotate_dspark_groups(
-        [KVCacheGroup.from_layers(target_layers), KVCacheGroup.from_layers(draft_layers)], layer_configs
-    )
-    groups[1].backing_layers = backing
-    logger.info_once(
-        "DSpark shares %d draft layers with target pages (window=%d, block=%d).",
-        len(windows),
-        groups[1].manager_config.params.sliding_window,
-        span,
-    )
-    return groups
-
-
-@dataclass(frozen=True)
-class KVCacheLayoutPolicy:
-    """Pair a model family's grouping rule with its physical placement rule."""
-
-    name: str
-    get_groups: Callable[..., list[KVCacheGroup] | None]
-    matches_groups: Callable[[VllmConfig, list[KVCacheGroup]], bool]
-    place_groups: Callable[..., KVCacheConfig | None]
-
-
-def _get_layout_policies() -> tuple[KVCacheLayoutPolicy, ...]:
-    """Single priority-ordered registry shared by grouping and placement."""
-    return (
-        KVCacheLayoutPolicy(
-            name="deepseek_v41",
-            get_groups=lambda vllm_config, configs, _default_groups: (
-                group_layer_configs(configs)
-                if is_deepseek_v41_cache({name: cfg.spec for name, cfg in configs.items()})
-                else None
-            ),
-            matches_groups=lambda _vllm_config, groups: is_deepseek_v41_cache(groups),
-            place_groups=place_deepseek_v41_cache,
-        ),
-        KVCacheLayoutPolicy(
-            name="step5",
-            get_groups=lambda vllm_config, configs, default_groups: (
-                get_step5_kv_cache_groups(vllm_config, configs, default_groups)
-                if is_step5_kv_cache_spec({name: cfg.spec for name, cfg in configs.items()})
-                else None
-            ),
-            matches_groups=lambda _vllm_config, groups: is_step5_groups(groups),
-            place_groups=get_step5_kv_cache_config_from_groups,
-        ),
-        KVCacheLayoutPolicy(
-            name="kimi_k31",
-            get_groups=lambda vllm_config, configs, _default_groups: (
-                paired_sfa_cache_groups(vllm_config, configs)
-                if vllm_config.model_config.hf_config.model_type == "kimi_k31"
-                else None
-            ),
-            matches_groups=lambda vllm_config, _groups: vllm_config.model_config.hf_config.model_type == "kimi_k31",
-            place_groups=paired_sfa_cache_config,
-        ),
-        KVCacheLayoutPolicy(
-            name="glm5_next",
-            get_groups=lambda vllm_config, configs, _default_groups: (
-                get_glm5_next_kv_cache_groups(vllm_config, configs)
-                if any(is_glm5_next_cache_spec(cfg.spec) for cfg in configs.values())
-                else None
-            ),
-            matches_groups=lambda _vllm_config, groups: is_glm5_next_groups(groups),
-            place_groups=get_glm5_next_kv_cache_config,
-        ),
-        KVCacheLayoutPolicy(
-            name="qwen4_exp",
-            get_groups=get_qwen4_exp_kv_cache_groups,
-            matches_groups=lambda _vllm_config, groups: is_qwen4_exp_kv_cache_groups(groups),
-            place_groups=lambda vllm_config, groups, num_blocks: get_qwen4_exp_kv_cache_config(
-                vllm_config, groups, num_blocks=num_blocks
-            ),
-        ),
-        KVCacheLayoutPolicy(
-            name="deepseek_v4",
-            get_groups=lambda _vllm_config, configs, _default_groups: get_deepseek_v4_groups(configs),
-            matches_groups=lambda _vllm_config, groups: is_deepseek_v4_groups(groups),
-            place_groups=_get_kv_cache_config_deepseek_v4_main,
-        ),
-    )
 
 
 class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
@@ -299,23 +103,22 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             hisparse_groups = layout.make_groups(vllm_config, configs, builder=self)
             return _apply_hisparse_ascendstore_admission(vllm_config, hisparse_groups)
         default_groups = super().get_kv_cache_groups
-        for policy in _get_layout_policies():
+        for policy in get_layout_policies():
             groups = policy.get_groups(vllm_config, configs, default_groups)
             if groups is not None:
                 return groups
 
-        groups = _get_kimi_k3_dspark_mixed_kv_cache_groups(configs)
-        return default_groups(vllm_config, configs) if groups is None else groups
+        return default_groups(vllm_config, configs)
 
     def get_kv_cache_config_from_groups(self, vllm_config, kv_cache_groups, num_blocks) -> KVCacheConfig:
-        if is_qsa_hisparse_enabled(vllm_config):
-            # Core places the Host, device and dense MTP groups together.
-            config = super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
-            config.scheduler_metadata_fields = ()
-            return config
         host_pool_plan: AbstractContextManager[None] = nullcontext()
         hisparse_enabled = is_hisparse_enabled(vllm_config)
         if hisparse_enabled:
+            config = place_qsa_hisparse_cache(
+                vllm_config, kv_cache_groups, num_blocks, super().get_kv_cache_config_from_groups
+            )
+            if config is not None:
+                return config
             from vllm_ascend.hisparse.host_pool import plan_shared_host_pool
 
             host_pool_plan = plan_shared_host_pool(vllm_config.kv_transfer_config)
@@ -331,7 +134,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                 config = super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
                 return _attach_transfer_and_speculation_metadata(vllm_config, config)
             config = None
-            for policy in _get_layout_policies():
+            for policy in get_layout_policies():
                 if policy.matches_groups(vllm_config, kv_cache_groups):
                     config = policy.place_groups(vllm_config, kv_cache_groups, num_blocks)
                     break
@@ -378,15 +181,11 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         if len(kv_cache_groups) > 1 and not get_current_hardware_profile().supports(
             HardwareCapability.STANDARD_WORKER_PATCHES
         ):
-            from vllm_ascend._310p.kv_cache_sharing import get_310p_shared_cache_slots
+            from vllm_ascend._310p.kv_cache_sharing import get_310p_private_pool_bytes_per_block
 
-            device_groups = [group for group in kv_cache_groups if not group.host_resident]
-            if len(device_groups) > 1:
-                layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
-                if not get_310p_shared_cache_slots(device_groups, layout):
-                    return sum(
-                        spec.page_size_bytes for group in device_groups for spec in group.kv_cache_specs.values()
-                    )
+            private_bytes = get_310p_private_pool_bytes_per_block(vllm_config, kv_cache_groups)
+            if private_bytes is not None:
+                return private_bytes
         # Core probes one block for single-backing placements, including shared
         # drafts. HY4 also allocates decode index pages outside that backing.
         return get_hy4_kv_cache_bytes_per_block(vllm_config, kv_cache_groups)
@@ -445,6 +244,7 @@ def _get_native_replicated_draft_pools(groups):
     for group in groups:
         if (
             not group.dcp_sharded
+            and (not isinstance(group, _DSparkKVCacheGroup) or group.draft_prefix_only)
             and issubclass(group.manager_cls, FullAttentionManager)
             and all(not isinstance(spec, MLAAttentionSpec) for spec in group.kv_cache_specs.values())
             and group.layer_names
@@ -455,25 +255,6 @@ def _get_native_replicated_draft_pools(groups):
     if draft_pools and any(group.layer_names for group in target_groups):
         return [target_groups, *draft_pools]
     return None
-
-
-def _get_kv_cache_config_deepseek_v4_main(
-    vllm_config: VllmConfig,
-    kv_cache_groups: list[KVCacheGroup],
-    num_blocks: int,
-) -> KVCacheConfig:
-    tensors: list[KVCacheTensor]
-    if tq_cache.uses_turboquant_groups(kv_cache_groups):
-        _, tensors = tq_cache.cache_config(kv_cache_groups, num_blocks)
-    else:
-        tensors = deepseek_v4_cache_config(kv_cache_groups, num_blocks)
-
-    return KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_tensors=tensors,
-        kv_cache_groups=kv_cache_groups,
-        prefix_cache_retention_interval=vllm_config.cache_config.prefix_cache_retention_interval,
-    )
 
 
 def _attach_transfer_and_speculation_metadata(

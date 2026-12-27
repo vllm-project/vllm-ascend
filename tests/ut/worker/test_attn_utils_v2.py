@@ -91,7 +91,7 @@ from vllm_ascend.distributed.kv_transfer.utils import utils as transfer_utils
 from vllm_ascend.models.deepseek_v4 import compressor as deepseek_v4_compressor
 from vllm_ascend.models.deepseek_v4 import indexer as deepseek_v4_indexer
 from vllm_ascend.models.deepseek_v4 import model as deepseek_v4_model
-from vllm_ascend.models.kv_cache_config_builder import _get_kv_cache_config_deepseek_v4_main
+from vllm_ascend.models.deepseek_v4.cache_config import place_deepseek_v4_cache
 from vllm_ascend.utils import enable_sfa, get_kv_cache_tensor_layers
 from vllm_ascend.worker.v2 import attn_metadata as metadata_ops
 from vllm_ascend.worker.v2 import model_runner as v2_model_runner
@@ -921,7 +921,7 @@ def test_main_dsv4_materializes_real_planner_geometry_once(monkeypatch):
             hf_text_config=SimpleNamespace(model_type="deepseek_v4"),
         ),
     )
-    kv_cache_config = _get_kv_cache_config_deepseek_v4_main(vllm_config, groups, num_blocks=num_blocks)
+    kv_cache_config = place_deepseek_v4_cache(vllm_config, groups, num_blocks=num_blocks)
     assert kv_cache_config.num_blocks == num_blocks
     descriptors = kv_cache_config.kv_cache_tensors
     monkeypatch.setattr(

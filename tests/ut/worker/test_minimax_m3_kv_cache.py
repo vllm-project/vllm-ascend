@@ -123,7 +123,8 @@ def _config(tp, max_len):
 @pytest.mark.parametrize("layout", [KVCacheLayout.LBHNC, KVCacheLayout.BLHNC])
 def test_minimax_m3_dspark_shares_bf16_pages(monkeypatch, direct_pull, layout):
     monkeypatch.setattr(
-        builder_module, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3)
+        "vllm_ascend.models.minimax_m3.cache_config.get_current_hardware_profile",
+        lambda: get_hardware_profile(AscendDeviceType.A3),
     )
     runtime = _config(4, 8192)
     runtime.cache_config.get_resolved_kv_cache_layout = lambda: layout

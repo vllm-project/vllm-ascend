@@ -32,6 +32,7 @@ from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     get_current_hardware_profile,
 )
+from vllm_ascend.models.kv_cache_policy import KVCacheLayoutPolicy
 
 
 class AscendCircularBufferManager(CircularBufferManager):
@@ -390,4 +391,17 @@ def place_deepseek_v41_cache(vllm_config: VllmConfig, groups, num_blocks: int) -
         kv_cache_tensors=tensors,
         kv_cache_groups=groups,
         prefix_cache_retention_interval=vllm_config.cache_config.prefix_cache_retention_interval,
+    )
+
+
+def kv_cache_policy() -> KVCacheLayoutPolicy:
+    return KVCacheLayoutPolicy(
+        name="deepseek_v41",
+        get_groups=lambda vllm_config, configs, _default_groups: (
+            group_layer_configs(configs)
+            if is_deepseek_v41_cache({name: cfg.spec for name, cfg in configs.items()})
+            else None
+        ),
+        matches_groups=lambda _vllm_config, groups: is_deepseek_v41_cache(groups),
+        place_groups=place_deepseek_v41_cache,
     )

@@ -52,7 +52,13 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
 )
 from vllm_ascend.hisparse.layout import get_hisparse_layout
 from vllm_ascend.models import kv_cache_config_builder as builder_module
+from vllm_ascend.models.deepseek_v4 import cache_config as v4_config
+from vllm_ascend.models.deepseek_v41 import cache_config as v41_config
+from vllm_ascend.models.glm5next import cache_config as glm_config
+from vllm_ascend.models.kimi_k3 import cache_config as kimi_config
+from vllm_ascend.models.kimi_k3 import paired_sfa_cache
 from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
+from vllm_ascend.models.kv_cache_policy import KVCacheLayoutPolicy
 from vllm_ascend.quantization.methods.kv_cache.turboquant import (
     SLOT_BYTES,
     TURBOQUANT_CACHE_DTYPE,
@@ -127,6 +133,24 @@ def builder_inputs(specs):
     return make_layer_cache_configs(specs)
 
 
+@pytest.mark.parametrize("model_type", ["kimi_k3", "kimi_k31"])
+def test_registered_kimi_model_owns_grouping(monkeypatch, model_type):
+    runtime = make_runtime()
+    model = runtime.model_config
+    model.hf_config.model_type = model_type
+    model.supports_kv_cache_grouping = True
+    model.architectures = ["KimiK3ForConditionalGeneration"]
+    hook = Mock(side_effect=kimi_config.group_kimi_layers)
+    model.registry = SimpleNamespace(resolve_model_cls=lambda *_: (SimpleNamespace(get_kv_cache_groups=hook), None))
+    inputs = builder_inputs(generic_specs())
+    expected = kv_cache_planning.get_kv_cache_groups(runtime, inputs)
+    paired = Mock(return_value=expected)
+    monkeypatch.setattr(paired_sfa_cache, "paired_sfa_cache_groups", paired)
+    assert AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, inputs, resolve_dcp_interleave=False) == expected
+    hook.assert_called_once_with(runtime, inputs)
+    assert paired.call_count == int(model_type == "kimi_k31")
+
+
 def test_kimi_k31_grouping_precedes_generic_hybrid_promotion(monkeypatch):
     runtime = make_runtime()
     runtime.model_config.hf_config.model_type = "kimi_k31"
@@ -134,7 +158,7 @@ def test_kimi_k31_grouping_precedes_generic_hybrid_promotion(monkeypatch):
     specs = generic_specs()
     paired = Mock(side_effect=ValueError("Paired SFA cache requires the hybrid KV cache manager."))
     group_generic = Mock()
-    monkeypatch.setattr(builder_module, "paired_sfa_cache_groups", paired)
+    monkeypatch.setattr(paired_sfa_cache, "paired_sfa_cache_groups", paired)
     monkeypatch.setattr(builder_module.DefaultKVCacheConfigBuilder, "get_kv_cache_groups", group_generic)
     inputs = builder_inputs(specs)
     with pytest.raises(ValueError, match="requires the hybrid KV cache manager"):
@@ -661,7 +685,7 @@ def test_kimi_grouping_requires_matching_dcp_layout(draft_sharded):
         "language_model.model.layers.1.state": state,
         "model.layers.0.attn": draft,
     }
-    groups = builder_module._get_kimi_k3_dspark_mixed_kv_cache_groups(builder_inputs(specs))
+    groups = kimi_config._get_kimi_k3_dspark_mixed_kv_cache_groups(builder_inputs(specs))
     if draft_sharded:
         assert groups is not None
         assert set(groups[0].layer_names) == {"language_model.model.layers.0.attn", "model.layers.0.attn"}
@@ -755,9 +779,9 @@ def test_projected_placement_is_independent_of_previous_grouping(monkeypatch):
     projected = [make_cache_group(["layer.b"], generic_specs()["layer.b"])]
     # After projection both predicates match. The first placement rule must
     # win even if the second rule handled grouping on this builder.
-    first = builder_module.KVCacheLayoutPolicy("first", Mock(return_value=None), Mock(return_value=True), Mock())
-    second = builder_module.KVCacheLayoutPolicy("second", Mock(return_value=groups), Mock(return_value=True), Mock())
-    monkeypatch.setattr(builder_module, "_get_layout_policies", lambda: (first, second))
+    first = KVCacheLayoutPolicy("first", Mock(return_value=None), Mock(return_value=True), Mock())
+    second = KVCacheLayoutPolicy("second", Mock(return_value=groups), Mock(return_value=True), Mock())
+    monkeypatch.setattr(builder_module, "get_layout_policies", lambda: (first, second))
     monkeypatch.setattr(builder_module, "_attach_transfer_and_speculation_metadata", lambda _, config: config)
     reused = AscendKVCacheConfigBuilder()
     reused.get_kv_cache_groups(runtime, builder_inputs(generic_specs()), resolve_dcp_interleave=False)
@@ -771,22 +795,22 @@ def test_glm_next_layout_takes_precedence_over_ascend_grouping(monkeypatch):
     sentinel = [make_cache_group(["layer.a"], specs["layer.a"])]
     glm_mock = Mock(return_value=sentinel)
     ascend_mock = Mock()
-    monkeypatch.setattr(builder_module, "is_glm5_next_cache_spec", lambda spec: True)
-    monkeypatch.setattr(builder_module, "get_glm5_next_kv_cache_groups", glm_mock)
-    monkeypatch.setattr(builder_module, "get_deepseek_v4_groups", ascend_mock)
+    monkeypatch.setattr(glm_config, "is_glm5_next_cache_spec", lambda spec: True)
+    monkeypatch.setattr(glm_config, "get_glm5_next_kv_cache_groups", glm_mock)
+    monkeypatch.setattr(v4_config, "get_deepseek_v4_groups", ascend_mock)
     result = AscendKVCacheConfigBuilder().get_kv_cache_groups(make_runtime(), builder_inputs(specs))
     assert [group.kv_cache_specs for group in result] == [{"layer.a": specs["layer.a"]}]
     ascend_mock.assert_not_called()
 
 
-def test_ascend_layout_takes_precedence_over_kimi_dspark(monkeypatch):
+def test_v41_layout_takes_precedence_over_default_model_hook(monkeypatch):
     sentinel = [make_cache_group(["tuple"], generic_specs()["layer.a"])]
     ascend_mock = Mock(return_value=sentinel)
     kimi_mock = Mock(return_value=None)
-    monkeypatch.setattr(builder_module, "is_glm5_next_cache_spec", lambda spec: False)
-    monkeypatch.setattr(builder_module, "is_deepseek_v41_cache", lambda spec: True)
-    monkeypatch.setattr(builder_module, "group_layer_configs", ascend_mock)
-    monkeypatch.setattr(builder_module, "_get_kimi_k3_dspark_mixed_kv_cache_groups", kimi_mock)
+    monkeypatch.setattr(glm_config, "is_glm5_next_cache_spec", lambda spec: False)
+    monkeypatch.setattr(v41_config, "is_deepseek_v41_cache", lambda spec: True)
+    monkeypatch.setattr(v41_config, "group_layer_configs", ascend_mock)
+    monkeypatch.setattr(DefaultKVCacheConfigBuilder, "get_kv_cache_groups", kimi_mock)
     inputs = builder_inputs(generic_specs())
     assert AscendKVCacheConfigBuilder().get_kv_cache_groups(make_runtime(), inputs) is sentinel
     ascend_mock.assert_called_once_with(inputs)
@@ -814,7 +838,7 @@ def test_turboquant_groups_use_packed_pool_bytes():
     pool_bytes = kv_cache_planning._pool_bytes_per_block_from_builder(builder, runtime, groups)
     assert pool_bytes == tq_cache.pool_bytes_per_block(groups)
     assert pool_bytes >= sum(spec.page_size_bytes for spec in uniform.values())
-    config = builder_module._get_kv_cache_config_deepseek_v4_main(runtime, groups, num_blocks=3)
+    config = v4_config.place_deepseek_v4_cache(runtime, groups, num_blocks=3)
     assert config.num_blocks == 3 and config.prefix_cache_retention_interval == 4096
     assert config.kv_cache_tensors == tq_cache.cache_config(groups, num_blocks=3)[1]
 

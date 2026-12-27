@@ -28,12 +28,11 @@ from vllm_ascend.attention.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
 )
-from vllm_ascend.models import kv_cache_config_builder
-from vllm_ascend.models.deepseek_v4.cache_config import get_deepseek_v4_groups
+from vllm_ascend.models.deepseek_v4 import cache_config as v4_config
+from vllm_ascend.models.deepseek_v4.cache_config import get_deepseek_v4_groups, place_deepseek_v4_cache
+from vllm_ascend.models.kimi_k3.cache_config import _get_kimi_k3_dspark_mixed_kv_cache_groups
 from vllm_ascend.models.kv_cache_config_builder import (
     AscendKVCacheConfigBuilder,
-    _get_kimi_k3_dspark_mixed_kv_cache_groups,
-    _get_kv_cache_config_deepseek_v4_main,
 )
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
     AscendHybridKVCacheCoordinator,
@@ -1019,7 +1018,7 @@ def test_kimi_k3_gqa_mixed_groups_use_expected_physical_layout(monkeypatch) -> N
     available_memory = page_size * 29 * expected_num_blocks
 
     vllm_config = SimpleNamespace(cache_config=SimpleNamespace(prefix_cache_retention_interval=None))
-    planned = _get_kv_cache_config_deepseek_v4_main(vllm_config, groups, num_blocks=expected_num_blocks)
+    planned = place_deepseek_v4_cache(vllm_config, groups, num_blocks=expected_num_blocks)
     tensors = planned.kv_cache_tensors
 
     assert planned.num_blocks == expected_num_blocks
@@ -1070,19 +1069,23 @@ def test_kimi_k3_gqa_mixed_grouping_falls_back_on_unrecognized_layer() -> None:
     assert _get_kimi_k3_dspark_mixed_kv_cache_groups(make_layer_cache_configs(specs)) is None
 
 
-def test_kimi_k3_dspark_group_count_is_derived_from_layer_ratio() -> None:
+@pytest.mark.parametrize(
+    ("target", "draft", "kda", "widths"),
+    [(20, 4, 70, [24, 24, 23, 23]), (24, 5, 34, [29, 17, 17]), (24, 5, 12, [29, 12])],
+)
+def test_kimi_k3_dspark_group_count_is_derived_from_layer_ratio(target, draft, kda, widths) -> None:
     groups = _get_kimi_k3_dspark_mixed_kv_cache_groups(
         make_layer_cache_configs(
             _make_kimi_k3_dspark_kv_cache_specs(
-                target_layer_count=20,
-                draft_layer_count=4,
-                mamba_layer_count=70,
+                target_layer_count=target,
+                draft_layer_count=draft,
+                mamba_layer_count=kda,
             )
         )
     )
 
     assert groups is not None
-    assert [len(group.layer_names) for group in groups] == [24, 24, 23, 23]
+    assert [len(group.layer_names) for group in groups] == widths
 
 
 def test_kimi_k3_dspark_mixed_grouping_falls_back_on_unaligned_pages() -> None:
@@ -1125,7 +1128,7 @@ def test_deepseek_v4_main_restores_ascend_shared_tuple_planner(monkeypatch) -> N
         num_blocks=7, kv_cache_tensors=[planned_tensor], kv_cache_groups=kv_cache_config.kv_cache_groups
     )
     planner = MagicMock(return_value=planned_config)
-    monkeypatch.setattr(kv_cache_config_builder, "_get_kv_cache_config_deepseek_v4_main", planner)
+    monkeypatch.setattr(v4_config, "place_deepseek_v4_cache", planner)
 
     result = AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(
         vllm_config, kv_cache_config.kv_cache_groups, num_blocks=7
@@ -1137,9 +1140,7 @@ def test_deepseek_v4_main_restores_ascend_shared_tuple_planner(monkeypatch) -> N
     assert result.kv_cache_tensors == [planned_tensor]
 
     # Admission probes a real one-block placement, not the mocked seven-block result.
-    monkeypatch.setattr(
-        kv_cache_config_builder, "_get_kv_cache_config_deepseek_v4_main", _get_kv_cache_config_deepseek_v4_main
-    )
+    monkeypatch.setattr(v4_config, "place_deepseek_v4_cache", place_deepseek_v4_cache)
     needed_memory = planning._max_memory_usage_bytes_from_groups(
         AscendKVCacheConfigBuilder(),
         vllm_config,
@@ -1168,7 +1169,7 @@ def test_deepseek_v4_main_planner_uses_shared_backing_geometry(monkeypatch) -> N
     available_memory = page_size * expected_num_blocks
 
     vllm_config = SimpleNamespace(cache_config=SimpleNamespace(prefix_cache_retention_interval=4096))
-    planned = _get_kv_cache_config_deepseek_v4_main(vllm_config, groups, num_blocks=expected_num_blocks)
+    planned = place_deepseek_v4_cache(vllm_config, groups, num_blocks=expected_num_blocks)
     tensors = planned.kv_cache_tensors
 
     assert planned.num_blocks == expected_num_blocks

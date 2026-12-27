@@ -6,12 +6,14 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from itertools import accumulate
 
+from vllm.config import VllmConfig
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_planning import _approximate_gcd, _bucket_layers
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheLayerConfig, KVCacheTensor
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheLayerConfig, KVCacheTensor
 
 from vllm_ascend.attention.kv_cache_interface import AscendSlidingWindowMLASpec
+from vllm_ascend.models.kv_cache_policy import KVCacheLayoutPolicy
 from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
 
@@ -131,3 +133,31 @@ def deepseek_v4_cache_config(groups: list[KVCacheGroup], num_blocks: int) -> lis
         )
         for slot, size, names in buckets
     ]
+
+
+def place_deepseek_v4_cache(
+    vllm_config: VllmConfig,
+    kv_cache_groups: list[KVCacheGroup],
+    num_blocks: int,
+) -> KVCacheConfig:
+    tensors: list[KVCacheTensor]
+    if tq_cache.uses_turboquant_groups(kv_cache_groups):
+        _, tensors = tq_cache.cache_config(kv_cache_groups, num_blocks)
+    else:
+        tensors = deepseek_v4_cache_config(kv_cache_groups, num_blocks)
+
+    return KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=tensors,
+        kv_cache_groups=kv_cache_groups,
+        prefix_cache_retention_interval=vllm_config.cache_config.prefix_cache_retention_interval,
+    )
+
+
+def kv_cache_policy() -> KVCacheLayoutPolicy:
+    return KVCacheLayoutPolicy(
+        name="deepseek_v4",
+        get_groups=lambda _vllm_config, configs, _default_groups: get_deepseek_v4_groups(configs),
+        matches_groups=lambda _vllm_config, groups: is_deepseek_v4_groups(groups),
+        place_groups=place_deepseek_v4_cache,
+    )

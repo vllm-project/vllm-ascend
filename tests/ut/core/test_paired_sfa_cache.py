@@ -16,6 +16,7 @@ from tests.ut.cache_fixtures import MambaLayout
 from tests.ut.kvpp_utils import cache_block_bytes, make_layer_cache_configs, project_cache_groups
 from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.models import kv_cache_config_builder
+from vllm_ascend.models.kimi_k3 import paired_sfa_cache
 from vllm_ascend.models.kimi_k3.paired_sfa_cache import (
     paired_sfa_cache_config,
     paired_sfa_cache_groups,
@@ -259,9 +260,7 @@ def test_paired_planner_selection_uses_outer_model_type(monkeypatch, model_type)
     config.model_config.hf_config.model_type = model_type
     paired = Mock(return_value=[])
     upstream = Mock(return_value=[])
-    monkeypatch.setattr(kv_cache_config_builder, "paired_sfa_cache_groups", paired)
-    monkeypatch.setattr(kv_cache_config_builder, "get_qwen4_exp_kv_cache_groups", lambda *_: None)
-    monkeypatch.setattr(kv_cache_config_builder, "_get_kimi_k3_dspark_mixed_kv_cache_groups", lambda *a, **k: None)
+    monkeypatch.setattr(paired_sfa_cache, "paired_sfa_cache_groups", paired)
     monkeypatch.setattr(kv_cache_config_builder.DefaultKVCacheConfigBuilder, "get_kv_cache_groups", upstream)
 
     inputs = make_layer_cache_configs(specs)

@@ -34,6 +34,7 @@ from vllm_ascend.attention.kv_cache_interface import (
     get_kv_cache_compression_ratio,
 )
 from vllm_ascend.models.glm5next.kv_cache import KpoolTailManager, is_glm5_next_cache_spec
+from vllm_ascend.models.kv_cache_policy import KVCacheLayoutPolicy
 
 
 @dataclass(frozen=True)
@@ -441,4 +442,17 @@ def get_glm5_next_kv_cache_config(
         kv_cache_tensors=tensors,
         kv_cache_groups=groups,
         prefix_cache_retention_interval=vllm_config.cache_config.prefix_cache_retention_interval,
+    )
+
+
+def kv_cache_policy() -> KVCacheLayoutPolicy:
+    return KVCacheLayoutPolicy(
+        name="glm5_next",
+        get_groups=lambda vllm_config, configs, _default_groups: (
+            get_glm5_next_kv_cache_groups(vllm_config, configs)
+            if any(is_glm5_next_cache_spec(cfg.spec) for cfg in configs.values())
+            else None
+        ),
+        matches_groups=lambda _vllm_config, groups: is_glm5_next_groups(groups),
+        place_groups=get_glm5_next_kv_cache_config,
     )

@@ -27,6 +27,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_ascend.attention.kv_cache_interface import CircularBufferSpec, get_kv_cache_compression_ratio
+from vllm_ascend.models.kv_cache_policy import KVCacheLayoutPolicy
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_PAGE_SIZE
 
 QWEN4_EXP_MODEL_TYPES: Final = ("qwen4_exp", "qwen4_exp_text", "qwen4_exp_mtp")
@@ -437,6 +438,15 @@ def is_qsa_hisparse_enabled(vllm_config: VllmConfig) -> bool:
     return model_config is not None and model_config.hf_config.model_type == "qwen4_exp"
 
 
+def place_qsa_hisparse_cache(vllm_config, groups, num_blocks, default_placement: Callable) -> KVCacheConfig | None:
+    """Core places host, device and dense MTP together without AscendStore host pooling."""
+    if not is_qsa_hisparse_enabled(vllm_config):
+        return None
+    config = default_placement(vllm_config, groups, num_blocks)
+    config.scheduler_metadata_fields = ()
+    return config
+
+
 def get_qwen4_exp_kv_cache_groups(
     vllm_config: VllmConfig,
     layer_configs: dict[str, KVCacheLayerConfig],
@@ -549,4 +559,15 @@ def get_qwen4_exp_kv_cache_config(
         kv_cache_tensors=tensors,
         kv_cache_groups=kv_cache_groups,
         prefix_cache_retention_interval=vllm_config.cache_config.prefix_cache_retention_interval,
+    )
+
+
+def kv_cache_policy() -> KVCacheLayoutPolicy:
+    return KVCacheLayoutPolicy(
+        name="qwen4_exp",
+        get_groups=get_qwen4_exp_kv_cache_groups,
+        matches_groups=lambda _vllm_config, groups: is_qwen4_exp_kv_cache_groups(groups),
+        place_groups=lambda vllm_config, groups, num_blocks: get_qwen4_exp_kv_cache_config(
+            vllm_config, groups, num_blocks=num_blocks
+        ),
     )

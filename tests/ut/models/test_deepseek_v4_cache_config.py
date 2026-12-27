@@ -28,10 +28,10 @@ from vllm_ascend.models.deepseek_v4.cache_config import (
     deepseek_v4_cache_config,
     get_deepseek_v4_groups,
     is_deepseek_v4_groups,
+    place_deepseek_v4_cache,
 )
 from vllm_ascend.models.kv_cache_config_builder import (
     AscendKVCacheConfigBuilder,
-    _get_kv_cache_config_deepseek_v4_main,
 )
 
 # dtype itemsize used throughout: torch.float16 -> 2 bytes.
@@ -170,7 +170,7 @@ def test_mtp_trailing_slot_materializes_after_ordinary_descriptors():
 
     expected_num_blocks = 5
 
-    config = _get_kv_cache_config_deepseek_v4_main(_vllm_config_no_override(), [group], expected_num_blocks)
+    config = place_deepseek_v4_cache(_vllm_config_no_override(), [group], expected_num_blocks)
     tensors = config.kv_cache_tensors
 
     assert config.num_blocks == expected_num_blocks
@@ -206,7 +206,7 @@ def test_exact_memory_budget_yields_requested_num_blocks():
     assert _pool_bytes([group]) == 256
 
     num_blocks = (256 * 9) // _pool_bytes([group])
-    config = _get_kv_cache_config_deepseek_v4_main(_vllm_config_no_override(), [group], num_blocks)
+    config = place_deepseek_v4_cache(_vllm_config_no_override(), [group], num_blocks)
     assert config.num_blocks == 9
 
 
@@ -215,7 +215,7 @@ def test_insufficient_memory_budget_floors_to_zero_blocks():
     group = _group({"attn.0": spec})
 
     num_blocks = 255 // _pool_bytes([group])
-    config = _get_kv_cache_config_deepseek_v4_main(_vllm_config_no_override(), [group], num_blocks)
+    config = place_deepseek_v4_cache(_vllm_config_no_override(), [group], num_blocks)
     tensors = config.kv_cache_tensors
 
     assert config.num_blocks == 0
@@ -255,7 +255,7 @@ def test_aliased_groups_materialize_the_same_tuple_slot(entry_point):
     if entry_point == "builder":
         config = AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(vllm_config, groups, num_blocks=5)
     else:
-        config = _get_kv_cache_config_deepseek_v4_main(vllm_config, groups, num_blocks=5)
+        config = place_deepseek_v4_cache(vllm_config, groups, num_blocks=5)
 
     assert config.num_blocks == 5
     assert len(config.kv_cache_tensors) == 4

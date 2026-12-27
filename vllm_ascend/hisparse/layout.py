@@ -75,7 +75,9 @@ class HiSparseLayout:
         builder: kv_cache_planning.KVCacheConfigBuilder | None = None,
     ) -> list[KVCacheGroup]:
         """Build KV cache groups for this layout."""
-        core_groups = kv_cache_planning.DefaultKVCacheConfigBuilder().get_kv_cache_groups(vllm_config, layers)
+        # HiSparse owns grouping. Bypass model dispatch, which Core excludes
+        # when HiSparse is enabled, and use the same native grouping function.
+        core_groups = kv_cache_planning.get_kv_cache_groups(vllm_config, layers)
         groups = restore_c8_indexer_pages(core_groups, layers)
         speculative = getattr(vllm_config, "speculative_config", None)
         if speculative is not None and speculative.method == "dspark":

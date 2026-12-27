@@ -30,6 +30,7 @@ from vllm_ascend.attention.kv_cache_interface import (
     AscendSlidingWindowMLASpec,
 )
 from vllm_ascend.models.kimi_k3.cache_config import make_kimi_cache_groups
+from vllm_ascend.models.kv_cache_policy import KVCacheLayoutPolicy
 
 
 def _validate_paired_sfa_pages(specs) -> None:
@@ -206,3 +207,24 @@ def paired_sfa_cache_config(
         kv_cache_groups=kv_cache_groups,
         prefix_cache_retention_interval=vllm_config.cache_config.prefix_cache_retention_interval,
     )
+
+
+def kv_cache_policy() -> KVCacheLayoutPolicy:
+    return KVCacheLayoutPolicy(
+        name="kimi_k31",
+        get_groups=lambda vllm_config, configs, default_groups: (
+            _group_paired_model(vllm_config, configs, default_groups)
+            if vllm_config.model_config.hf_config.model_type == "kimi_k31"
+            else None
+        ),
+        matches_groups=lambda vllm_config, _groups: vllm_config.model_config.hf_config.model_type == "kimi_k31",
+        place_groups=paired_sfa_cache_config,
+    )
+
+
+def _group_paired_model(config, layers, default_groups):
+    # Registered Kimi models own grouping via SupportsKVCacheGrouping.
+    # Older model wrappers may expose only the outer HF model type.
+    if getattr(config.model_config, "supports_kv_cache_grouping", False) is True:
+        return default_groups(config, layers)
+    return paired_sfa_cache_groups(config, layers)

@@ -4,7 +4,11 @@
 
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
-from vllm.v1.core.kv_cache_planning import can_share_block_table
+from vllm.v1.core.kv_cache_planning import (
+    _get_kv_cache_groups_uniform_page_size,
+    can_share_block_table,
+    get_kv_cache_groups,
+)
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheLayerConfig, MambaSpec
 
@@ -24,6 +28,18 @@ def make_kimi_cache_groups(
     for i in range(count):
         groups.append(KVCacheGroup.from_layers({name: recurrent[name] for name in names[i::count]}))
     return groups
+
+
+def group_kimi_layers(vllm_config, layer_configs):
+    """Model hook: delegate ordinary layers to Core without re-entering the builder."""
+    if vllm_config.model_config.hf_config.model_type == "kimi_k31":
+        from vllm_ascend.models.kimi_k3.paired_sfa_cache import paired_sfa_cache_groups
+
+        return paired_sfa_cache_groups(vllm_config, layer_configs)
+    groups = _get_kimi_k3_dspark_mixed_kv_cache_groups(layer_configs)
+    if groups is not None:
+        return groups
+    return get_kv_cache_groups(vllm_config, layer_configs)
 
 
 def _get_kimi_k3_dspark_mixed_kv_cache_groups(
@@ -53,7 +69,12 @@ def _get_kimi_k3_dspark_mixed_kv_cache_groups(
     first = next(iter(recurrent.values())).spec
     if any(layer.spec != first for layer in recurrent.values()):
         return None
-    groups = make_kimi_cache_groups(full, recurrent, len(full))
+    # Core interleaves uniform buckets for PP. Its group-size heuristic may
+    # split full attention or make KDA wider than the target + draft region.
+    # Normalize the input order and keep Core's result whenever it fits.
+    groups = _get_kv_cache_groups_uniform_page_size(full | recurrent)
+    if list(groups[0].layer_names) != list(full) or len(groups) != 1 + cdiv(len(recurrent), len(full)):
+        groups = make_kimi_cache_groups(full, recurrent, len(full))
     logger.info(
         "Using Kimi K3 DSpark mixed KV grouping: %d target + %d draft attention layers, followed by Mamba groups %s",
         len(target),

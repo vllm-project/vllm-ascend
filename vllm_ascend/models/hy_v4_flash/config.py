@@ -10,6 +10,7 @@ from math import gcd
 from typing import TYPE_CHECKING
 
 from vllm.triton_utils import HAS_TRITON
+from vllm.v1.core.kv_cache_planning import _pool_bytes_per_block
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 from vllm_ascend.device.device_config import is_950
@@ -114,10 +115,13 @@ def get_hy4_kv_cache_bytes_per_block(vllm_config, kv_cache_groups) -> int | None
     groups = [(group, group.kv_cache_specs) for group in kv_cache_groups if not group.host_resident]
     if not groups or not all(is_hy4_packed_cache(spec) for _, layouts in groups for spec in layouts.values()):
         return None
-    # HY4 overlays equally sized groups on one shared backing; the largest
-    # group determines the physical page bytes per block.
-    pool_bytes = max(sum(spec.page_size_bytes for spec in layouts.values()) for _, layouts in groups)
-    return pool_bytes + _get_hy4_decode_index_bytes_per_block(vllm_config, groups)
+    extra = _get_hy4_decode_index_bytes_per_block(vllm_config, groups)
+    if not extra:
+        # Let Core probe the actual single-backing placement.
+        return None
+    # Core accounts for layout-specific stride alignment. Only decode index
+    # pages allocated outside the backing are specific to this backend.
+    return _pool_bytes_per_block(vllm_config, kv_cache_groups) + extra
 
 
 def _get_hy4_decode_index_bytes_per_block(vllm_config, groups) -> int:

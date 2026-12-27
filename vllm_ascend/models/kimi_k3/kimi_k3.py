@@ -1653,6 +1653,12 @@ class AscendKimiK3ForConditionalGeneration(UpstreamKimiK3ForConditionalGeneratio
     supports_replayssm: ClassVar[Literal[True]] = True
 
     @classmethod
+    def get_kv_cache_groups(cls, vllm_config, layer_configs):
+        from vllm_ascend.models.kimi_k3.cache_config import group_kimi_layers
+
+        return group_kimi_layers(vllm_config, layer_configs)
+
+    @classmethod
     def get_packed_hybrid_block_size(cls, vllm_config, attn_page_size_1_token, mamba_page_size, alignment) -> None:
         # #66037 lets the native Kimi hook size a whole BLHNC row, including
         # indexer and draft pages. Ascend overlays each recurrent checkpoint
