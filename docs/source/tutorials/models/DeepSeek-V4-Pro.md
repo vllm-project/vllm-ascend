@@ -1524,7 +1524,7 @@ Select the tab that matches the deployment hardware.
     python -c "from memcache_hybrid import MetaService; MetaService.main()"
     ```
 
-    The startup scripts below export `PYTHONHASHSEED=0` and `MMC_LOCAL_CONFIG_PATH`. `PYTHONHASHSEED=0` must match across all engines. `MMC_LOCAL_CONFIG_PATH` points to the absolute path of `mmc-local.conf`, for example `/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc-local.conf`; change it to the actual path in your environment.
+    The startup scripts below export `PYTHONHASHSEED=0` and `MMC_LOCAL_CONFIG_PATH`. `PYTHONHASHSEED=0` must match across all engines. `MMC_LOCAL_CONFIG_PATH` points to the absolute path of `mmc-local.conf` (or a unified `mmc.conf`), for example `<MEMCACHE_CONFIG_DIR>/mmc-local.conf`; change it to the actual path in your environment.
 
     ##### Prepare the Prefill Startup Scripts
 
@@ -1565,7 +1565,7 @@ Select the tab that matches the deployment hardware.
         # Parameters required by the Memcache KV Cache Pool. Change the config
         # path to the actual path of mmc-local.conf in your environment.
         export PYTHONHASHSEED=0
-        export MMC_LOCAL_CONFIG_PATH=/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc-local.conf
+        export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
 
         vllm serve /root/.cache/DeepSeek-V4-Pro-0813 \
             --host 0.0.0.0 \
@@ -1665,7 +1665,7 @@ Select the tab that matches the deployment hardware.
     # Parameters required by the Memcache KV Cache Pool. Change the config
     # path to the actual path of mmc-local.conf in your environment.
     export PYTHONHASHSEED=0
-    export MMC_LOCAL_CONFIG_PATH=/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc-local.conf
+    export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
 
     vllm serve /root/.cache/DeepSeek-V4-Pro-0813 \
         --host 0.0.0.0 \
