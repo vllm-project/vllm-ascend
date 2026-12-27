@@ -22,7 +22,6 @@ MIN_CPUS_PER_NPU = 5  # 2(IRQ) + 1(main, at least 1 CPU) + 1(acl) + 1(release) =
 MIN_CPUS_PER_NPU_WITHOUT_IRQ = 3  # 1(main, at least 1 CPU) + 1(acl) + 1(release)
 PHYSICAL_CPUS_PER_CLUSTER = 8
 ALLOWED_CPUS_PATH = "/proc/self/status"
-ASCEND_RT_VISIBLE_DEVICES = os.getenv("ASCEND_RT_VISIBLE_DEVICES")
 
 TOPO_AFFINITY_MODE = CPUBindingMode.TOPO_AFFINITY.value
 GLOBAL_SLICE_MODE = CPUBindingMode.GLOBAL_SLICE.value
@@ -48,6 +47,31 @@ def register_pinned_host_memory() -> None:
 def pinned_host_memory_registered() -> bool:
     """Whether a CPU-offload backend registered pinned host memory."""
     return _PINNED_HOST_MEMORY_REGISTERED
+
+
+def get_visible_devices() -> list[int] | None:
+    """Read ``ASCEND_RT_VISIBLE_DEVICES`` at call time and parse integer ids.
+
+    The variable is read lazily because device-id narrowing in
+    ``vllm_ascend.platform`` rewrites it after this plugin has been imported;
+    a module-level snapshot would leave CPU binding using a stale device set.
+
+    Returns ``None`` when the variable is unset, empty, or contains no integer
+    ids (e.g. CANN UUIDs), so callers do not intersect with an empty set.
+    """
+    raw = os.environ.get("ASCEND_RT_VISIBLE_DEVICES")
+    if raw is None or not raw.strip():
+        return None
+    devices: list[int] = []
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if not item.isdigit():
+            logger.warning("[cpu_bind] ignoring non-integer ASCEND_RT_VISIBLE_DEVICES entry: %r", item)
+            continue
+        devices.append(int(item))
+    return devices or None
 
 
 def is_arm_cpu() -> bool:
@@ -191,10 +215,9 @@ class DeviceInfo:
                 if not npu_id.isdigit() or (chip_id is not None and not chip_id.isdigit()):
                     continue
                 running_npu_set.add(self.resolve_logic_id(npu_id, chip_id))
-        if ASCEND_RT_VISIBLE_DEVICES:
-            devices_str = ASCEND_RT_VISIBLE_DEVICES
-            devices_list = [int(x) for x in devices_str.split(",")]
-            running_npu_set = set(devices_list) & running_npu_set
+        visible_devices = get_visible_devices()
+        if visible_devices:
+            running_npu_set = set(visible_devices) & running_npu_set
         if not running_npu_set:
             raise RuntimeError("Can not get running npu info.")
         return sorted(running_npu_set)
@@ -500,7 +523,7 @@ class CpuAlloc:
             "[cpu_global_slice] rank:%s ASCEND_RT_VISIBLE_DEVICES=%s running_npu_list:%s total_npus:%s "
             "allowed_cpus:%s base:%s extra:%s allowed_cpus_head:%s allowed_cpus_tail:%s",
             self.rank_id,
-            ASCEND_RT_VISIBLE_DEVICES,
+            os.environ.get("ASCEND_RT_VISIBLE_DEVICES"),
             running_npus,
             total_npus,
             total_cpu_count,
