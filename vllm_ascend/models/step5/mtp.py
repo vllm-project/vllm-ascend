@@ -27,7 +27,7 @@ from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
-from vllm.model_executor.models.utils import WeightsMapper, maybe_prefix
+from vllm.model_executor.models.utils import PPMissingLayer, WeightsMapper, maybe_prefix
 from vllm.models.step5.nvidia.layernorm import get_step5_norm_dtype
 from vllm.models.step5.nvidia.model import _set_step5_moe_protocol_metadata
 from vllm.models.step5.nvidia.mtp import (
@@ -141,4 +141,6 @@ class AscendStep5MTP(Step5MTP):
 
     def set_embedding_num_tokens_padded(self, num_tokens_padded: int) -> None:
         # Weight sharing can replace the predictor's original embedding.
-        self.model.embed_tokens.set_embedding_num_tokens_padded(num_tokens_padded)
+        embedding = self.model.embed_tokens
+        if not isinstance(embedding, PPMissingLayer):
+            embedding.set_embedding_num_tokens_padded(num_tokens_padded)

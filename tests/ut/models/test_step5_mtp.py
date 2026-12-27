@@ -13,6 +13,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 from torch import nn
+from vllm.model_executor.models.utils import PPMissingLayer
 
 import vllm_ascend.models.step5.mtp as step5_mtp
 from vllm_ascend.models.step5.mtp import (
@@ -209,6 +210,10 @@ def test_mtp_refreshes_embedding_span_for_each_batch(mtp_env):
     for span, expected in ((8, 8), (0, 1), (3, 3)):
         mtp.set_embedding_num_tokens_padded(span)
         assert embedding._embedding_num_tokens_padded == expected
+
+    mtp.model.embed_tokens = PPMissingLayer()
+    mtp.set_embedding_num_tokens_padded(5)
+    assert embedding._embedding_num_tokens_padded == 3
 
 
 def test_mtp_maps_quant_exclusions_without_mutating_target(mtp_env):
