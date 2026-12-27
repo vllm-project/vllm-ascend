@@ -447,6 +447,34 @@ class TestStairLoadStatistics(unittest.TestCase):
                 backtrack_limit=0,
             )
 
+    def test_unlimited_planners_reject_out_of_range_expert_ids(self):
+        # All experts are present, but a -1 slot would index the last expert in NumPy.
+        nodes = np.array([0, 1])
+        for expert_id in (-1, 3):
+            current = np.array([[0, 2], [1, expert_id]])
+            with (
+                self.subTest(expert_id=expert_id, planner="lpt_placement"),
+                self.assertRaisesRegex(ValueError, "out-of-range expert"),
+            ):
+                StairEplbPolicy.lpt_placement(
+                    np.ones(3),
+                    np.ones(3),
+                    np.eye(3),
+                    np.array([2, 1, 1]),
+                    2,
+                    0.5,
+                    current_rank_expert_ids=current,
+                    rank_node_ids=nodes,
+                    rank_transfer_limit=-1,
+                    cross_node_transfer_limit=-1,
+                    backtrack_limit=0,
+                )
+            with (
+                self.subTest(expert_id=expert_id, planner="plan_layer"),
+                self.assertRaisesRegex(ValueError, "out-of-range expert"),
+            ):
+                StairEplbPolicy.plan_layer(np.ones((1, 3)), np.array([1]), current, nodes, StairConfig())
+
     def test_plan_layer_rejects_invalid_rank_nodes_with_unlimited_transfers(self):
         with self.assertRaisesRegex(ValueError, "rank_node_ids"):
             StairEplbPolicy.plan_layer(
