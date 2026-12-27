@@ -677,11 +677,15 @@ class TestMemcachePCPDCP(unittest.TestCase):
             hybrid_id(disjoint_stage1, tp_size=2, namespace="pp"),
         )
 
-        # Fallback to explicit attention_config.indexer_kv_dtype when kv_cache_config is None.
-        self.assertNotEqual(cp_digest(cfg_fp8, None, [128]), cp_digest(cfg_int8, None, [128]))
-        self.assertNotEqual(cp_digest(cfg_fp8, None, [128]), cp_digest(cfg_auto, None, [128]))
-        self.assertNotEqual(pp_namespace(cfg_fp8, None), pp_namespace(cfg_int8, None))
-        self.assertNotEqual(pp_namespace(cfg_fp8, None), pp_namespace(cfg_auto, None))
+        # Fallback to explicit attention_config.indexer_kv_dtype when no cache group specs are resolved.
+        empty_kv = SimpleNamespace(kv_cache_groups=[])
+        self.assertNotEqual(cp_digest(cfg_fp8, empty_kv, [128]), cp_digest(cfg_int8, empty_kv, [128]))
+        self.assertNotEqual(cp_digest(cfg_fp8, empty_kv, [128]), cp_digest(cfg_auto, empty_kv, [128]))
+        self.assertNotEqual(pp_namespace(cfg_fp8, empty_kv), pp_namespace(cfg_int8, empty_kv))
+        self.assertNotEqual(pp_namespace(cfg_fp8, empty_kv), pp_namespace(cfg_auto, empty_kv))
+        resolve_sigs = self.production["resolved_kv_cache_dtype_signatures"]
+        self.assertEqual(resolve_sigs(cfg_fp8, None), ("indexer_kv_dtype", "fp8"))
+        self.assertIsNone(resolve_sigs(cfg_auto, None))
 
         # MambaSpec multi-dtype tuples and UniformType wrappers are handled canonically.
         mamba_fp32 = SimpleNamespace(dtypes=("torch.float32", "torch.bfloat16"), block_size=32, dcp_sharded=False)
