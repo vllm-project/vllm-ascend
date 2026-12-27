@@ -4734,27 +4734,23 @@ def test_index_cache_helpers_unpack_lists_and_reject_bare_int8_tensor() -> None:
 
 
 def test_sparse_backend_preserves_hnd_transfer_views_for_mooncake() -> None:
-    from types import SimpleNamespace
-
-    from vllm.v1.kv_cache_interface import AttentionSpec
     from vllm.v1.kv_cache_layout import KVCacheLayout
+    from vllm.v1.worker.utils import clear_layer_kv_caches
 
     from vllm_ascend.attention.kv_cache_interface import (
         AscendKVCacheBindings,
         bind_ascend_kv_caches,
         resolve_connector_kv_caches,
     )
-    from vllm_ascend.models.minimax_m3.msa_m3 import AscendMiniMaxM3SparseBackend
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 
     spec = AttentionSpec(block_size=128, num_kv_heads=2, head_size=64, dtype=torch.bfloat16)
     page = torch.zeros((2, 4, 128, 64), dtype=torch.bfloat16)
-    layer = SimpleNamespace(
-        layer_name="layer.0",
-        kv_cache=page,
-        kv_sharing_target_layer_name=None,
-        get_attn_backend=lambda: AscendMiniMaxM3SparseBackend,
-        bind_kv_cache=lambda views: setattr(layer, "kv_cache", views),
-    )
+    layer = MiniMaxM3SparseAttention.__new__(MiniMaxM3SparseAttention)
+    torch.nn.Module.__init__(layer)
+    layer.attn_backend = AscendMiniMaxM3SparseBackend
+    layer.layer_name = "layer.0"
+    layer.kv_cache = page
     cfg = SimpleNamespace(
         num_blocks=2,
         kv_cache_layout=KVCacheLayout.LBHNC,
@@ -4773,6 +4769,11 @@ def test_sparse_backend_preserves_hnd_transfer_views_for_mooncake() -> None:
     assert resolve_connector_kv_caches(raw, {"layer.0": layer})["layer.0"] is bindings.transfer_views["layer.0"]
     assert resolve_connector_kv_caches(raw, None, bindings=bindings)["layer.0"] is bindings.transfer_views["layer.0"]
 
+    for plane in bindings.transfer_views["layer.0"]:
+        assert MooncakeBaseConnectorWorker._get_transfer_block_shape(spec, plane, "LBHNC", tp_size=1) == (2, 128, 64)
+    clear_layer_kv_caches([layer])
+    assert layer._ascend_transfer_kv_cache is None
+
 
 def test_compact_a8c4_accepts_single_head_transposed_hnd_view() -> None:
     from vllm_ascend.ops.triton.msa.msa_m3_compact_a8c4_cache import compact_a8c4_cache_views
@@ -4790,46 +4791,60 @@ def test_compact_a8c4_accepts_single_head_transposed_hnd_view() -> None:
     assert tuple(views[0][1].shape) == (2, 128, 1, 8)
 
 
-def test_fp8_wire_connector_resolves_raw_4d_pages_before_prepare(monkeypatch: pytest.MonkeyPatch) -> None:
-    from types import SimpleNamespace
-
+@pytest.mark.parametrize("layout", ["LBHNC", "LBNHC"])
+def test_fp8_wire_connector_resolves_raw_4d_pages_before_prepare(layout, monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_ascend.attention.kv_cache_interface import bind_ascend_kv_caches
     from vllm_ascend.models.minimax_m3 import fp8_wire, fp8_wire_connector
 
-    page = torch.zeros((2, 2, 128, 80), dtype=torch.float8_e4m3fn)
-    transfer_views = (page[:, 0:1].transpose(1, 2), page[:, 1:2].transpose(1, 2))
+    spec = AttentionSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.float8_e4m3fn)
+    page = torch.zeros((2, 1, 128, 256), dtype=spec.dtype)
+    capacity = 4
+    storage = torch.empty(fp8_wire.wire_shape(capacity), dtype=torch.uint8)
+    buffer = MagicMock(shape=storage.shape, dtype=storage.dtype)
+    buffer.device.type = "npu"
+    buffer.device.__ne__.return_value = False  # Simulate the wire pool and CPU pages sharing a device.
+    buffer.__getitem__.side_effect = storage.__getitem__
     layer = SimpleNamespace(
         layer_name="layer.0",
-        kv_cache=transfer_views,
-        _ascend_transfer_kv_cache=transfer_views,
+        kv_cache=page,
+        c4_wire=buffer,
+        get_attn_backend=lambda: AscendMiniMaxM3SparseBackend,
+        bind_kv_cache=lambda views: setattr(layer, "kv_cache", views),
     )
+    cfg = SimpleNamespace(
+        num_blocks=2,
+        kv_cache_layout=layout,
+        kv_cache_groups=[SimpleNamespace(layer_names=["layer.0"], kv_cache_specs={"layer.0": spec})],
+    )
+    raw = {"layer.0": page}
+    context = {"layer.0": layer}
+    bind_ascend_kv_caches(raw, context, cfg)
     captured = {}
-
-    class _FakeWriter:
-        def finalize_layout(self, metadata):
-            captured["metadata"] = metadata
-
-    def _fake_prepare(_worker, _capacity, caches):
-        captured["prepare_caches"] = caches
-        return _FakeWriter(), caches
-
-    monkeypatch.setattr(fp8_wire.WireWriter, "prepare", staticmethod(_fake_prepare))
+    metadata = SimpleNamespace(
+        layer_names=["layer.0"],
+        group_indices=[0],
+        block_size_scales=[[0, 0]],
+        block_lens=[[fp8_wire.WIRE_PAGE_BYTES] * 2],
+        block_strides=[[fp8_wire.WIRE_PAGE_BYTES] * 2],
+    )
     monkeypatch.setattr(
         fp8_wire_connector.MooncakePullConnector,
         "register_kv_caches",
-        lambda _self, kv_caches: captured.__setitem__("super_caches", kv_caches),
+        lambda _self, kv_caches: captured.update(kv_caches),
     )
-    monkeypatch.setattr(
-        fp8_wire_connector.MooncakePullConnector,
-        "get_handshake_metadata",
-        lambda _self: {"ok": True},
-    )
+    monkeypatch.setattr(fp8_wire_connector.MooncakePullConnector, "get_handshake_metadata", lambda _self: metadata)
 
     conn = object.__new__(fp8_wire_connector.MooncakeConnectorV2)
-    conn.capacity = 4
+    conn.capacity = capacity
     conn.connector_worker = SimpleNamespace(
-        vllm_config=SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={"layer.0": layer}))
+        block_size=128,
+        kv_cache_config=cfg,
+        vllm_config=SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context=context)),
     )
-    conn.register_kv_caches({"layer.0": page})
-    assert captured["prepare_caches"]["layer.0"] is transfer_views
-    assert captured["super_caches"]["layer.0"] is transfer_views
-    assert captured["metadata"] == {"ok": True}
+    with patch.object(torch.npu, "Stream"):
+        conn.register_kv_caches(raw)
+    assert raw["layer.0"] is page
+    assert layer.kv_cache[0].data_ptr() == page.data_ptr()
+    assert [t.data_ptr() for t in captured["layer.0"]] == [storage[0].data_ptr(), storage[1].data_ptr()]
+    assert metadata.group_indices == [1]
+    assert metadata.block_size_scales == [[1, 1]]

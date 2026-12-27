@@ -537,6 +537,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
     def kv_cache(self, cache):
         # vLLM detaches caches by assigning an empty tensor or list. Drop
         # every view here even if the layer never runs another forward.
+        self._ascend_transfer_kv_cache = None
         self._compact_a8c4_planes = None
         self._compact_a8c4_views = None
         self._kv_cache = cache
