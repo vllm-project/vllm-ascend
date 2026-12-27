@@ -1340,6 +1340,7 @@ class TestNPUWorker(TestBase):
 
             # Create mock kv_cache_config
             mock_kv_cache_config = MagicMock()
+            mock_kv_cache_config.kv_transfer_config = None
             mock_kv_cache_config.needs_kv_cache_zeroing = False
             mock_kv_cache_config.kv_cache_layout = None
             mock_kv_cache_config.num_blocks = 16
@@ -1573,6 +1574,7 @@ class TestNPUWorker(TestBase):
             worker.vllm_config.cache_config.enable_extensible_kv_cache = False
 
             mock_kv_cache_config = MagicMock()
+            mock_kv_cache_config.kv_transfer_config = None
             mock_kv_cache_config.needs_kv_cache_zeroing = True
             mock_kv_cache_config.kv_cache_layout = None
             worker.cache_config = worker.vllm_config.cache_config
