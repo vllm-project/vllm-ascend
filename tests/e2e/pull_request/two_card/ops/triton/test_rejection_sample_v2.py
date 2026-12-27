@@ -705,11 +705,18 @@ def test_rejection_sample_zero_residual_and_trailing_zero_mass_block():
     draft_logits[0, 0, 54321] = 20.0
     draft_logits[0, 0, 77777] = 6.0
 
-    # Request 1: positive FP32 subnormal residual mass in block 124 with
+    # Request 1: positive FP32 residual mass in block 124 with
     # trailing all-(-inf) blocks 125..126; unmocked Philox u = 1 - 2^-24 rounds
     # u * total_mass == total_mass so block_prefix > global_threshold is empty.
     target_logits[2, 7] = 0.0
-    target_logits[2, 124 * 1024 + 42] = -95.0
+    tail_token = 124 * 1024 + 42
+    if get_ascend_device_type() == AscendDeviceType.A5:
+        # exp(-95) can vanish on A5. These two normal FP32 probabilities
+        # differ by 2**-126, so the same draw still rounds back to the full mass.
+        target_logits[2, tail_token] = -81.50222
+        draft_logits[1, 0, tail_token] = -81.50515
+    else:
+        target_logits[2, tail_token] = -95.0
     target_logits[3, 7] = 0.0
     draft_logits[1, 0, 7] = 0.0
     draft_logits[1, 0, 19] = -18.0

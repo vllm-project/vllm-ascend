@@ -95,20 +95,23 @@ def test_labeler_runs_as_standalone_script(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "association,user,expected",
+    "association,user,merged,expected",
     [
-        ("FIRST_TIMER", AUTHOR, True),
-        ("FIRST_TIME_CONTRIBUTOR", AUTHOR, True),
-        ("CONTRIBUTOR", AUTHOR, False),
-        ("FIRST_TIMER", BOT, False),
-        ("FIRST_TIMER", {**AUTHOR, "login": "builder[bot]"}, False),
-        ("FIRST_TIMER", {**AUTHOR, "login": "somebot-code"}, True),
+        ("NONE", AUTHOR, 0, True),
+        ("NONE", AUTHOR, 1, False),
+        ("FIRST_TIME_CONTRIBUTOR", AUTHOR, 1, False),
+        ("CONTRIBUTOR", AUTHOR, 0, True),
+        ("NONE", BOT, None, False),
+        ("NONE", {**AUTHOR, "login": "builder[bot]"}, None, False),
+        ("NONE", {**AUTHOR, "login": "somebot-code"}, 0, True),
     ],
 )
-def test_label_first_timer_uses_opening_event_even_on_a_draft(api, run_command, association, user, expected):
+def test_label_first_timer_uses_merged_pr_count_even_on_a_draft(api, run_command, association, user, merged, expected):
     pr = pull(author_association=association, user=user, draft=True)
-    api.request.side_effect = [[], pull(head={"sha": "later"}), {}, None]
+    api.request.side_effect = [{"total_count": merged}, [], pull(head={"sha": "later"}), {}, None]
     run_command("label-first-timer", pr=pr)
+    if merged is None:
+        api.request.assert_not_called()
     assert rest_writes(api) == (
         [("POST", "issues/42/labels", {"labels": [labeler.FIRST_TIME_LABEL]})] if expected else []
     )
@@ -118,6 +121,7 @@ def test_first_use_handles_concurrent_label_creation(monkeypatch):
     api = labeler.GitHub("owner/repo", "token")
     pr = pull(author_association="FIRST_TIMER")
     responses = [
+        BytesIO(b'{"total_count": 0}'),
         BytesIO(b"[]"),
         BytesIO(json.dumps(pr).encode()),
         urllib.error.HTTPError("url", 404, "Not Found", {}, None),
@@ -656,7 +660,6 @@ def review_page(reviews, cursor=None):
         pull("merge-conflicts"),
         pull(mergeable=False),
         pull(labeler.FIRST_TIME_LABEL),
-        pull(author_association="FIRST_TIMER"),
         pull(user=BOT),
         pull(labeler.FAST_TRACK_LABEL),
         pull(head={"sha": "later"}),
@@ -671,14 +674,18 @@ def test_ineligible_or_obsolete_pass_skips_author_lookups(api, pr, monkeypatch):
     assert not rest_writes(api)
 
 
-@pytest.mark.parametrize("allowlisted", [True, False])
-def test_allowlist_or_five_merges_grants_fast_track(api, allowlisted, monkeypatch):
+@pytest.mark.parametrize(
+    "allowlisted,merged,expected",
+    [(True, 1, True), (False, 5, True), (True, 0, False), (False, 0, False)],
+)
+def test_fast_track_requires_a_prior_merge_even_without_a_label(api, allowlisted, merged, expected, monkeypatch):
     if allowlisted:
         monkeypatch.setattr(labeler, "FAST_TRACK_ALLOWLIST", frozenset({"contributor"}))
-    history = [] if allowlisted else [{"total_count": 5}]
-    api.request.side_effect = [pull(), *history, [], pull(), {}, None]
+    api.request.side_effect = [pull(author_association="NONE"), {"total_count": merged}, [], pull(), {}, None]
     labeler.update_fast_track(api, 42, "abc", "passed", "basic")
-    assert rest_writes(api) == [("POST", "issues/42/labels", {"labels": [labeler.FAST_TRACK_LABEL]})]
+    assert rest_writes(api) == (
+        [("POST", "issues/42/labels", {"labels": [labeler.FAST_TRACK_LABEL]})] if expected else []
+    )
 
 
 @pytest.mark.parametrize(
@@ -760,7 +767,7 @@ def test_denylist_blocks_fast_track_before_history_lookups(api, monkeypatch, all
 def test_fast_track_denylist_does_not_change_contributor_or_manual_label_handling(api, monkeypatch):
     monkeypatch.setattr(labeler, "FAST_TRACK_DENYLIST", frozenset({"contributor"}))
     pr = pull(author_association="FIRST_TIME_CONTRIBUTOR")
-    api.request.side_effect = [[], pr, {}, None]
+    api.request.side_effect = [{"total_count": 0}, [], pr, {}, None]
     labeler.label_first_timer(api, pr)
     assert rest_writes(api) == [("POST", "issues/42/labels", {"labels": [labeler.FIRST_TIME_LABEL]})]
     event = {"event": "unlabeled", "actor": AUTHOR, "label": {"name": labeler.FAST_TRACK_LABEL}}
@@ -796,7 +803,7 @@ def test_gate_can_observe_a_conflict_before_the_conflict_label(api):
 
 def test_update_fast_track_command_labels_allowlisted_author_after_tests_pass(api, run_command, monkeypatch):
     monkeypatch.setattr(labeler, "FAST_TRACK_ALLOWLIST", frozenset({"contributor"}))
-    api.request.side_effect = [pull(), [], pull(), {}, None]
+    api.request.side_effect = [pull(), {"total_count": 1}, [], pull(), {}, None]
     args = ["--pr", "42", "--head-sha", "abc", "--result", "passed", "--scope", "basic"]
     run_command("update-fast-track", *args)
     assert api.request.call_args == call("POST", "issues/42/labels", {"labels": [labeler.FAST_TRACK_LABEL]})

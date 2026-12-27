@@ -26,14 +26,22 @@ Refer to [Feature Guide](../../user_guide/feature_guide/index.md) to get feature
 
 ### 3.1 Model Weight
 
-|  Weight Version  | Hardware Requirements | Download Links |
-|------------------|-----------------------|----------------|
+|  Weight Version  | Hardware Requirements (compatible node types) | Download Links |
+|------------------|------------------------------------------------|----------------|
 | `Qwen3.6-35B-A3B` (BF16 version) | 1 950DT Products (96GB x 8) node, 1 A3 Series (64GB x 16) node, 1 A2 Series (64GB x 8) node, or Atlas 300I Duo | [ModelScope](https://www.modelscope.cn/models/Qwen/Qwen3.6-35B-A3B) |
 | `Qwen3.6-35B-A3B-w8a8` (quantized version) | 1 A3 Series (64GB x 16) node, 1 A2 Series (64GB x 8) node, or Atlas 300I Duo | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w8a8) |
 | `Qwen3.6-35B-A3B-w4a8c8` (quantized version) | 1 A3 Series (64GB x 16) node | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w4a8c8) |
 | `Qwen3.6-35B-A3B-w8a8-mxfp8` (quantized version) | 1 950DT Products (96GB x 8) node | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8) |
 | `Qwen3.6-35B-A3B-w8a8c8-mxfp8` (quantized version) | 1 950DT Products (96GB x 8) node | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w8a8c8-mxfp8) |
 | `Qwen3.6-35B-A3B-w4a8-mxfp` (quantized version) | 1 950DT Products (96GB x 8) node | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w4a8-mxfp) |
+
+!!! note
+
+    The hardware requirements in the table above describe compatible node types, not the number of NPUs that one deployment must occupy. Only the NPUs selected by `ASCEND_RT_VISIBLE_DEVICES` are used.
+
+    - The A2/A3 W8A8 example in [Section 5.1](#51-single-node-online-deployment) uses 2 NPUs with TP=2 and DP=1; it does not require all 8 NPUs of an A2 node or all 16 NPUs of an A3 node.
+    - The 950DT Products example uses 1 NPU with TP=1 and DP=1.
+    - Remaining NPUs on the node can be used by other model instances or workloads.
 
 It is recommended to download the model weight to the shared directory of multiple nodes, such as `/root/.cache/`.
 
@@ -48,6 +56,10 @@ It is recommended to download the model weight to the shared directory of multip
 {% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
 
 Refer to [using Docker](../../getting_started/installation.md#installation-ascend-docker-runtime) for the complete installation guide.
+
+!!! note
+
+    The 950DT Products container command exposes all eight NPU devices on the host to the container so that the examples can select any devices. It does not mean that a deployment must use all eight NPUs. The actual NPUs are selected with `ASCEND_RT_VISIBLE_DEVICES`. The A2 Series command exposes devices 0 and 1, matching the two-NPU example in [Section 5.1](#51-single-node-online-deployment).
 
 === "950DT Products"
 
@@ -174,9 +186,9 @@ You can also build and install `vllm-ascend` from source. Refer to [set up using
 
 ## 5 Online Service Deployment {: #5-online-service-deployment }
 
-### 5.1 Single-Node Online Deployment
+### 5.1 Single-Node Online Deployment {: #51-single-node-online-deployment }
 
-Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-35B-A3B-w8a8` can be deployed on 1 A3 Series (64GB x 16) or 1 A2 Series (64GB x 8), or Atlas 300I Duo. `Qwen3.6-35B-A3B-w8a8-mxfp8` can be deployed on a single NPU of a 950DT Products (96GB x 8) node. The quantized versions need `--quantization ascend`.
+Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-35B-A3B-w8a8` can be deployed on a node of type A3 Series (64GB x 16), A2 Series (64GB x 8), or Atlas 300I Duo. The A2/A3 example below uses two NPUs with TP=2 and DP=1, not the full node. `Qwen3.6-35B-A3B-w8a8-mxfp8` can be deployed on a single NPU of a 950DT Products (96GB x 8) node. The quantized versions need `--quantization ascend`.
 
 === "950DT Products"
 
@@ -293,7 +305,7 @@ Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-3
 
     **Key parameters:**
 
-    - `ASCEND_RT_VISIBLE_DEVICES=0,1`, `--tensor-parallel-size 2`, and `--data-parallel-size 1` run one model instance across the two selected NPUs with tensor parallelism and one data-parallel group.
+    - `ASCEND_RT_VISIBLE_DEVICES=0,1`, `--tensor-parallel-size 2`, and `--data-parallel-size 1` run one model instance across two selected NPUs with tensor parallelism and one data-parallel group. This example occupies only 2 NPUs on the node; adjust `ASCEND_RT_VISIBLE_DEVICES`, `--tensor-parallel-size`, and `--data-parallel-size` according to the NPUs you want to allocate.
     - `VLLM_USE_V2_MODEL_RUNNER=1` selects Model Runner V2 for this deployment example.
     - `HCCL_BUFFSIZE=1024` sets the HCCL communication buffer size for this example.
     - `--enable-expert-parallel` enables expert parallelism for MoE layers.
@@ -360,7 +372,7 @@ Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-3
 
     **Key parameters:**
 
-    - `ASCEND_RT_VISIBLE_DEVICES=0,1`, `--tensor-parallel-size 2`, and `--data-parallel-size 1` run one model instance across the two selected NPUs with tensor parallelism and one data-parallel group.
+    - `ASCEND_RT_VISIBLE_DEVICES=0,1`, `--tensor-parallel-size 2`, and `--data-parallel-size 1` run one model instance across two selected NPUs with tensor parallelism and one data-parallel group. This example occupies only 2 NPUs on the node; adjust `ASCEND_RT_VISIBLE_DEVICES`, `--tensor-parallel-size`, and `--data-parallel-size` according to the NPUs you want to allocate.
     - `VLLM_USE_V2_MODEL_RUNNER=1` selects Model Runner V2 for this deployment example.
     - `HCCL_BUFFSIZE=1024` sets the HCCL communication buffer size for this example.
     - `--enable-expert-parallel` enables expert parallelism for MoE layers.
@@ -2023,3 +2035,11 @@ For common environment, installation, and general parameter issues, refer to [Pu
 ### 10.3 Container Start Fails with a glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
+
+### 10.4 Does Qwen3.6-35B-A3B require a full 8-card or 16-card node?
+
+**Phenomenon:** The hardware table lists an A2 node with 8 NPUs or an A3 node with 16 NPUs, which may look like all NPUs are required.
+
+**Cause:** The table describes supported node types, not the minimum number of NPUs that must be allocated to one service instance.
+
+**Solution:** No. On A2/A3, the W8A8 example uses 2 NPUs with TP=2 and DP=1; on 950DT Products, the W8A8 MXFP8 example uses 1 NPU with TP=1 and DP=1. Select the devices with `ASCEND_RT_VISIBLE_DEVICES` and adjust TP/DP as needed. Other NPUs on the node remain available for additional instances or workloads.

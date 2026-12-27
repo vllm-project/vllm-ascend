@@ -171,10 +171,10 @@ The check logic lives in [`.github/workflows/scripts/codeowner_gate.py`](https:/
 
 Use these searches to filter the GitHub pull request list.
 
-- `is:pr is:open label:first-time-contributor` finds contributors who may need extra guidance. The bot checks GitHub's contributor status when a PR opens, including drafts.
+- `is:pr is:open label:first-time-contributor` finds contributors who may need extra guidance. When a PR opens, including a draft, the bot adds this label if the author is human and has no merged PRs in this repository.
 - `is:pr is:open label:fast-track` finds PRs to review first. Authors qualify if they have at least five merged PRs in this repository or if the current head commit is newer than the latest review by another person. The check ignores bot reviews and who pushed the commit.
 
-`pr_labeler.py` skips both the merged PR count and the review follow-up check for authors on `FAST_TRACK_ALLOWLIST`. All other checks still apply. `FAST_TRACK_DENYLIST` blocks automatic `fast-track` labeling even for authors on the allowlist.
+Authors on `FAST_TRACK_ALLOWLIST` need at least one merged PR in this repository and can skip the review follow-up check. All other checks still apply. `FAST_TRACK_DENYLIST` blocks automatic `fast-track` labeling even for authors on the allowlist.
 
 The PR must also be out of draft, have no known merge conflicts and come from a returning contributor. When CI reports results for the current commit, CI Gate Status adds `fast-track` to qualifying PRs if all tests selected by the current labels pass. Owner approval can still be pending. A failure in those tests removes `fast-track`. PR Labeler also removes it on a new push or a merge conflict. A request for changes alone leaves it in place.
 

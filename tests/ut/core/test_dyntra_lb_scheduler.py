@@ -1998,6 +1998,9 @@ def test_dyntra_lb_pause_hides_lb_paused_req_from_connectors(monkeypatch):
         return orig_build_kv_meta(scheduler_output)
 
     class _FakeECConnector:
+        def take_evictable_items(self):
+            return ()
+
         def on_new_request(self, _request) -> None:
             pass
 
