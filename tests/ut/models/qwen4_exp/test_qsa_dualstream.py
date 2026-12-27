@@ -413,47 +413,43 @@ def test_prepacked_main_checkpoint_matches_separate_shards(monkeypatch, loader_n
 def test_union_direct_output_gate_and_broadcast_union_inputs(monkeypatch):
     """Verify Union direct output gating without copy and multi-KV-head sparse input replication."""
     impl = qsa.AscendQSAImpl(2, 4, 0.5, 1, "int8")
-    caches = (
-        torch.zeros(1, 4, 1, 4, dtype=torch.int8),
-        torch.zeros(1, 4, 1, 4, dtype=torch.int8),
-        torch.ones(1, 1, 4, 1),
-    )
-    v_scale, slots = torch.ones(1, 4), torch.arange(3, dtype=torch.int64)
-    cur_k, cur_v = torch.ones(3, 1, 4, dtype=torch.bfloat16), torch.ones(3, 1, 4, dtype=torch.bfloat16)
+    z_i8 = torch.zeros(1, 4, 1, 4, dtype=torch.int8)
+    caches = (z_i8, z_i8, torch.ones(1, 1, 4, 1))
+    cur = torch.ones(3, 1, 4, dtype=torch.bfloat16)
     layer = SimpleNamespace(
         qsa_kv_format=qsa.QSAKVCacheFormat.INT8_C8,
-        fa_v=SimpleNamespace(scale=v_scale),
+        fa_v=SimpleNamespace(scale=torch.ones(1, 4)),
         topk_indices_buffer=torch.zeros(4, 6, dtype=torch.int32),
         indexer=SimpleNamespace(token_topk=12, compress_ratio=4, skip_topk=False),
     )
     plan = SimpleNamespace(
-        requests=(attention_dispatch.QSARequest(request_index=0, query_start=0, query_end=3, is_prefill=True),),
-        union_batches=(
-            attention_dispatch.QSAUnionBatch(query_start=0, query_end=3, query_starts=(0, 3), request_indices=(0,)),
-        ),
+        requests=(attention_dispatch.QSARequest(0, 0, 3, True),),
+        union_batches=(attention_dispatch.QSAUnionBatch(0, 3, (0, 3), (0,)),),
         decode_spans=(),
         prepared_union_batches=(SimpleNamespace(),),
         covered_rows=3,
     )
+    tbl = torch.zeros(1, 2, dtype=torch.int32)
     layout = SimpleNamespace(
-        block_table=torch.zeros(1, 2, dtype=torch.int32),
+        block_table=tbl,
         request_plan=plan,
-        pages=torch.tensor([0], dtype=torch.int64),
-        current_destinations=torch.arange(3, dtype=torch.int64),
+        pages=torch.zeros(1, dtype=torch.int64),
+        current_destinations=torch.arange(3),
         restore_indices=None,
     )
-    bf16_page = torch.zeros(1, 4, 1, 4, dtype=torch.bfloat16)
+    bf16_p = torch.zeros(1, 4, 1, 4, dtype=torch.bfloat16)
     monkeypatch.setattr(qsa, "_prepare_step_union_layout", lambda *a, **kw: layout)
-    monkeypatch.setattr(qsa, "materialize_prepared_pages", lambda *a, **kw: (bf16_page, bf16_page))
-
-    def fake_dispatch(*args, allow_separate_result=False):
-        assert allow_separate_result is True
-        return torch.full((3, 2, 4), 2.0, dtype=torch.bfloat16)
-
-    monkeypatch.setattr(qsa, "dispatch_qsa_attention", fake_dispatch)
-    meta = SimpleNamespace(
-        num_actual_tokens=3, qsa_request_plan=plan, block_table=layout.block_table, slot_mapping=slots
+    monkeypatch.setattr(qsa, "materialize_prepared_pages", lambda *a, **kw: (bf16_p, bf16_p))
+    monkeypatch.setattr(
+        qsa,
+        "dispatch_qsa_attention",
+        lambda *a, allow_separate_result=False: (
+            (_ for _ in ()).throw(AssertionError())
+            if not allow_separate_result
+            else torch.full((3, 2, 4), 2.0, dtype=torch.bfloat16)
+        ),
     )
+    meta = SimpleNamespace(num_actual_tokens=3, qsa_request_plan=plan, block_table=tbl, slot_mapping=torch.arange(3))
     output = torch.full((4, 2, 4), 99.0, dtype=torch.bfloat16)
     ret = impl.forward(
         layer,
@@ -462,9 +458,9 @@ def test_union_direct_output_gate_and_broadcast_union_inputs(monkeypatch):
         meta,
         output,
         token_to_req=torch.zeros(4, dtype=torch.int32),
-        logical_positions=torch.arange(4, dtype=torch.int64),
+        logical_positions=torch.arange(4),
         seq_lens=torch.tensor([3], dtype=torch.int32),
-        current_kv=(cur_k, cur_v),
+        current_kv=(cur, cur),
         gate_out=torch.zeros(4, 2, 4, dtype=torch.bfloat16),
     )
     torch.testing.assert_close(ret, torch.ones(3, 2, 4, dtype=torch.bfloat16))
@@ -472,9 +468,9 @@ def test_union_direct_output_gate_and_broadcast_union_inputs(monkeypatch):
     torch.testing.assert_close(output[3:], torch.zeros(1, 2, 4, dtype=torch.bfloat16))
 
     inputs = (
-        torch.arange(12, dtype=torch.int32).reshape(1, 3, 4),
-        torch.arange(3, dtype=torch.int32).reshape(1, 3),
-        torch.arange(24, dtype=torch.int32).reshape(1, 3, 8),
+        torch.arange(12, dtype=torch.int32).view(1, 3, 4),
+        torch.arange(3, dtype=torch.int32).view(1, 3),
+        torch.arange(24, dtype=torch.int32).view(1, 3, 8),
     )
     for out_t, in_t in zip(broadcast_union_inputs(inputs, 2), inputs):
         assert torch.equal(out_t, in_t.expand(2, *in_t.shape[1:]).contiguous())
@@ -496,32 +492,24 @@ def test_int8_c8_fused_prepare_dispatches_and_skips_redundant_updates(monkeypatc
         mrope_section=[11, 11, 10],
         _match_cos_sin_cache_dtype=lambda _: torch.zeros(16, 64, dtype=torch.bfloat16),
     )
-    w256 = SimpleNamespace(weight=torch.zeros(256, dtype=torch.bfloat16), variance_epsilon=1e-6)
-    w128 = SimpleNamespace(weight=torch.zeros(128, dtype=torch.bfloat16), variance_epsilon=1e-6)
-    layer.q_norm = layer.k_norm = w256
+    layer.q_norm = layer.k_norm = SimpleNamespace(weight=torch.zeros(256, dtype=torch.bfloat16), variance_epsilon=1e-6)
     layer.fa_v = SimpleNamespace(scale=torch.ones(1, 256))
-    layer.kv_cache = (
-        torch.zeros(1, 128, 1, 256, dtype=torch.int8),
-        torch.zeros(1, 128, 1, 256, dtype=torch.int8),
-        torch.zeros(1, 1, 128, 1),
-    )
+    z_kv = torch.zeros(1, 128, 1, 256, dtype=torch.int8)
+    layer.kv_cache = (z_kv, z_kv.clone(), torch.zeros(1, 1, 128, 1))
     layer.topk_indices_buffer = torch.full((2, 515), 3, dtype=torch.int32)
 
-    idx = qsa.AscendQSAIndexer.__new__(qsa.AscendQSAIndexer)
-    torch.nn.Module.__init__(idx)
-    idx.qsa_indexer_format = qsa.QSAIndexerFormat.INT8_DYNAMIC
-    idx.index_n_heads, idx.index_kv_heads, idx.index_head_dim = 4, 1, 128
-    idx.token_topk, idx.compress_ratio, idx.skip_topk = 2048, 4, mode == "skip_topk"
-    idx.q_layernorm = idx.k_layernorm = w128
+    idx, _ = make_indexer(skip_topk=mode == "skip_topk")
+    idx.qsa_indexer_format, idx.token_topk, idx.compress_ratio = qsa.QSAIndexerFormat.INT8_DYNAMIC, 2048, 4
+    idx.q_layernorm = idx.k_layernorm = SimpleNamespace(
+        weight=torch.zeros(128, dtype=torch.bfloat16), variance_epsilon=1e-6
+    )
     idx.raw_key_cache = SimpleNamespace(
         prefix="raw",
         key_cache=torch.zeros(1, 4, 1, 128, dtype=torch.bfloat16),
         rope_position_cache=torch.zeros(1, 4, 1, 3, dtype=torch.int64),
     )
     idx.compressed_key_cache = SimpleNamespace(prefix="comp", kv_cache=torch.zeros(1, 32, 1, 132, dtype=torch.int8))
-    select_mock = Mock(side_effect=lambda q_in, meta, out, **kw: out)
-    monkeypatch.setattr(idx, "_update_and_compress", Mock(side_effect=AssertionError("duplicate _update_and_compress")))
-    monkeypatch.setattr(idx, "_select", select_mock)
+    idx._update_and_compress = Mock(side_effect=AssertionError("duplicate _update_and_compress"))
     layer.indexer = idx
 
     impl = qsa.AscendQSAImpl(2, 256, 1.0, 1, "int8")
@@ -537,9 +525,9 @@ def test_int8_c8_fused_prepare_dispatches_and_skips_redundant_updates(monkeypatc
     side = SimpleNamespace(
         num_actual_tokens=2,
         block_table=torch.zeros(1, 1, dtype=torch.int32),
-        slot_mapping=torch.arange(2, dtype=torch.int64),
+        slot_mapping=torch.arange(2),
         query_start_loc=torch.tensor([0, 2], dtype=torch.int32),
-        logical_positions=torch.arange(2, dtype=torch.int64),
+        logical_positions=torch.arange(2),
         token_to_req=torch.zeros(2, dtype=torch.int32),
         seq_lens=torch.tensor([2], dtype=torch.int32),
         k_work_metadata=torch.zeros(1, 2, dtype=torch.int32),
@@ -582,15 +570,13 @@ def test_int8_c8_fused_prepare_dispatches_and_skips_redundant_updates(monkeypatc
     )
     prep_mock.assert_called_once()
     kv_store_mock.assert_not_called()
-    assert prep_mock.call_args.kwargs["main_key_cache"] is layer.kv_cache[0]
-    assert attended["gate_out"] is not None
+    assert prep_mock.call_args.kwargs["main_key_cache"] is layer.kv_cache[0] and attended["gate_out"] is not None
     if mode == "union_prefill":
-        assert prep_mock.call_args.kwargs["write_bf16_qkv"] is True
-        assert prep_mock.call_args.kwargs["fuse_main_c8_query"] is False
-        assert attended.get("prequantized_c8_query") is None
-        assert select_mock.call_args.kwargs["prequantized_qli_query"] is qli_q
+        assert prep_mock.call_args.kwargs["write_bf16_qkv"] and not prep_mock.call_args.kwargs["fuse_main_c8_query"]
+        assert (
+            attended.get("prequantized_c8_query") is None
+            and idx._select.call_args.kwargs["prequantized_qli_query"] is qli_q
+        )
     else:
-        assert prep_mock.call_args.kwargs["write_bf16_qkv"] is False
-        assert prep_mock.call_args.kwargs["fuse_main_c8_query"] is True
-        assert attended["prequantized_c8_query"] is c8_q
-        assert select_mock.call_count == int(mode != "skip_topk")
+        assert not prep_mock.call_args.kwargs["write_bf16_qkv"] and prep_mock.call_args.kwargs["fuse_main_c8_query"]
+        assert attended["prequantized_c8_query"] is c8_q and idx._select.call_count == int(mode != "skip_topk")

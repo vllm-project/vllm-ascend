@@ -19,7 +19,7 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa_c8_main_q_gate import (
 from vllm_ascend.ops.triton.triton_utils import extract_slice, insert_slice
 
 QSA_QLI_HEAD_WEIGHT = 1.0 / math.sqrt(QSA_INDEX_HEAD_DIM)
-# BM_IQ=4 tokens x <=4 heads x 128 dims = <=2048 floats keeps single-buffered UB <= 48 KB (< 64 KB 2x threshold).
+# BM_IQ=4 tokens x <=4 heads x 128 dims keeps single-buffered UB <= 48 KB (< 64 KB 2x threshold).
 _QLI_QUERY_TILE_TOKENS = 4
 
 
@@ -31,7 +31,7 @@ def _rmsnorm_mrope_quantize_qli_query(
     sin_rows,
     N_ROWS: tl.constexpr,
     INDEX_HEAD_SIZE: tl.constexpr,
-    HALF_ROPE_DIM: tl.constexpr,
+    HALF_ROPE: tl.constexpr,
     INDEX_EPS: tl.constexpr,
     QUANT_MAX: tl.constexpr,
     SCALE_MIN: tl.constexpr,
@@ -39,43 +39,33 @@ def _rmsnorm_mrope_quantize_qli_query(
     """Apply Indexer Q RMSNorm, BF16 partial NeoX MRoPE, and symmetric INT8 C8 quantization."""
     iq_rstd = tl.rsqrt(tl.sum(iq_f32 * iq_f32, axis=1) / INDEX_HEAD_SIZE + INDEX_EPS).reshape(N_ROWS, 1)
     iq_n = (iq_f32 * iq_rstd * idx_q_w).to(tl.bfloat16)
-    iq_a = extract_slice(iq_n, offsets=(0, 0), sizes=(N_ROWS, HALF_ROPE_DIM), strides=(1, 1))
-    iq_b = extract_slice(iq_n, offsets=(0, HALF_ROPE_DIM), sizes=(N_ROWS, HALF_ROPE_DIM), strides=(1, 1))
+    iq_a = extract_slice(iq_n, offsets=(0, 0), sizes=(N_ROWS, HALF_ROPE), strides=(1, 1))
+    iq_b = extract_slice(iq_n, offsets=(0, HALF_ROPE), sizes=(N_ROWS, HALF_ROPE), strides=(1, 1))
     r_lo = ((iq_a * cos_rows).to(tl.bfloat16) - (iq_b * sin_rows).to(tl.bfloat16)).to(tl.bfloat16)
     r_hi = ((iq_b * cos_rows).to(tl.bfloat16) + (iq_a * sin_rows).to(tl.bfloat16)).to(tl.bfloat16)
-    iq_n = insert_slice(iq_n, r_lo, offsets=(0, 0), sizes=(N_ROWS, HALF_ROPE_DIM), strides=(1, 1))
-    iq_vals = insert_slice(iq_n, r_hi, offsets=(0, HALF_ROPE_DIM), sizes=(N_ROWS, HALF_ROPE_DIM), strides=(1, 1)).to(
-        tl.float32
-    )
+    iq_n = insert_slice(iq_n, r_lo, offsets=(0, 0), sizes=(N_ROWS, HALF_ROPE), strides=(1, 1))
+    iq_vals = insert_slice(iq_n, r_hi, offsets=(0, HALF_ROPE), sizes=(N_ROWS, HALF_ROPE), strides=(1, 1)).to(tl.float32)
     iq_sc = tl.maximum(tl.div_rn(tl.max(tl.abs(iq_vals), axis=1), QUANT_MAX), SCALE_MIN)
     iq_i8 = tl.minimum(tl.maximum(round_c8_symmetric(iq_vals, iq_sc[:, None]), -QUANT_MAX), QUANT_MAX).to(tl.int8)
     return iq_i8, iq_sc
 
 
-@triton.jit(
-    do_not_specialize=(
-        "num_live_tokens",
-        "position_stride_axis",
-        "stride_iq_row",
-        "rotary_cache_rows",
-        "rotary_cache_stride",
-    )
-)
+@triton.jit(do_not_specialize=("num_live", "pos_stride_axis", "stride_iq_row", "rotary_rows", "rotary_stride"))
 def _qsa_qli_query_kernel(
-    in_q_base_ptr,
+    in_q_ptr,
     index_q_weight_ptr,
     cos_sin_ptr,
     positions_ptr,
-    qli_q_codes_ptr,
-    qli_q_scales_ptr,
+    qli_codes_ptr,
+    qli_scales_ptr,
     qli_weights_ptr,
-    num_live_tokens,
-    position_stride_axis,
+    num_live,
+    pos_stride_axis,
     stride_iq_row,
-    rotary_cache_rows,
-    rotary_cache_stride,
+    rotary_rows,
+    rotary_stride,
     NUM_INDEX_Q_HEADS: tl.constexpr,
-    PADDED_INDEX_Q_HEADS: tl.constexpr,
+    PADDED_HEADS: tl.constexpr,
     INDEX_EPS: tl.constexpr,
     SINGLE_POS_AXIS: tl.constexpr,
     SCALE_MIN: tl.constexpr,
@@ -86,10 +76,10 @@ def _qsa_qli_query_kernel(
     QUANT_MAX: tl.constexpr = QSA_QUANT_MAX,
 ) -> None:
     """BM=4 unified masked Indexer QLIv2 query RMSNorm+MRoPE+INT8 quantization kernel."""
-    HALF_ROPE_DIM: tl.constexpr = ROPE_DIM // 2
-    INDEX_Q_SIZE: tl.constexpr = NUM_INDEX_Q_HEADS * INDEX_HEAD_SIZE
-    PADDED_INDEX_Q_SIZE: tl.constexpr = PADDED_INDEX_Q_HEADS * INDEX_HEAD_SIZE
-    BM_IQ_ROWS: tl.constexpr = BM_IQ * NUM_INDEX_Q_HEADS
+    HALF_ROPE: tl.constexpr = ROPE_DIM // 2
+    IQ_SIZE: tl.constexpr = NUM_INDEX_Q_HEADS * INDEX_HEAD_SIZE
+    PAD_SIZE: tl.constexpr = PADDED_HEADS * INDEX_HEAD_SIZE
+    BM_ROWS: tl.constexpr = BM_IQ * NUM_INDEX_Q_HEADS
 
     pid = tl.program_id(0)
     nprog = tl.num_programs(0)
@@ -97,79 +87,60 @@ def _qsa_qli_query_kernel(
 
     idx_q_w = tl.load(index_q_weight_ptr + tl.arange(0, INDEX_HEAD_SIZE)).to(tl.float32) + 1.0
     m_offs = tl.arange(0, BM_IQ)
-    iq_cols = tl.arange(0, INDEX_Q_SIZE)
-    pheads = tl.arange(0, PADDED_INDEX_Q_HEADS)
-    w_row = tl.where(pheads < NUM_INDEX_Q_HEADS, QLI_HEAD_WEIGHT, 0.0).to(tl.float16)
-    w_tile = tl.broadcast_to(w_row[None, :], (BM_IQ, PADDED_INDEX_Q_HEADS))
-    num_tiles = tl.cdiv(num_live_tokens, BM_IQ)
+    iq_cols = tl.arange(0, IQ_SIZE)
+    pheads = tl.arange(0, PADDED_HEADS)
+    w_tile = tl.broadcast_to(
+        tl.where(pheads < NUM_INDEX_Q_HEADS, QLI_HEAD_WEIGHT, 0.0).to(tl.float16)[None, :], (BM_IQ, PADDED_HEADS)
+    )
 
-    for tile in range(pid, num_tiles, nprog):
-        t_base = (tile + zero64) * BM_IQ
-        t_ids = t_base + m_offs
-        t_mask = t_ids < num_live_tokens
-
+    for tile in range(pid, tl.cdiv(num_live, BM_IQ), nprog):
+        t_ids = (tile + zero64) * BM_IQ + m_offs
+        t_mask = t_ids < num_live
         c_m, s_m = _load_mrope_cos_sin_bm(
             t_ids,
             t_mask,
             positions_ptr,
             cos_sin_ptr,
-            position_stride_axis,
-            rotary_cache_rows,
-            rotary_cache_stride,
-            HALF_ROPE_DIM,
+            pos_stride_axis,
+            rotary_rows,
+            rotary_stride,
+            HALF_ROPE,
             SINGLE_POS_AXIS,
         )
-        cos_iq = tl.broadcast_to(c_m[:, None, :], (BM_IQ, NUM_INDEX_Q_HEADS, HALF_ROPE_DIM)).reshape(
-            BM_IQ_ROWS, HALF_ROPE_DIM
-        )
-        sin_iq = tl.broadcast_to(s_m[:, None, :], (BM_IQ, NUM_INDEX_Q_HEADS, HALF_ROPE_DIM)).reshape(
-            BM_IQ_ROWS, HALF_ROPE_DIM
-        )
-
-        iq_2d = tl.load(
-            in_q_base_ptr + t_ids[:, None] * stride_iq_row + iq_cols[None, :],
-            mask=t_mask[:, None],
-            other=0.0,
-        )
-        iq_i8_rows, iq_sc = _rmsnorm_mrope_quantize_qli_query(
-            iq_2d.to(tl.float32).reshape(BM_IQ_ROWS, INDEX_HEAD_SIZE),
+        cos_iq = tl.broadcast_to(c_m[:, None, :], (BM_IQ, NUM_INDEX_Q_HEADS, HALF_ROPE)).reshape(BM_ROWS, HALF_ROPE)
+        sin_iq = tl.broadcast_to(s_m[:, None, :], (BM_IQ, NUM_INDEX_Q_HEADS, HALF_ROPE)).reshape(BM_ROWS, HALF_ROPE)
+        iq_2d = tl.load(in_q_ptr + t_ids[:, None] * stride_iq_row + iq_cols[None, :], mask=t_mask[:, None], other=0.0)
+        iq_i8_r, iq_sc = _rmsnorm_mrope_quantize_qli_query(
+            iq_2d.to(tl.float32).reshape(BM_ROWS, INDEX_HEAD_SIZE),
             idx_q_w,
             cos_iq,
             sin_iq,
-            BM_IQ_ROWS,
+            BM_ROWS,
             INDEX_HEAD_SIZE,
-            HALF_ROPE_DIM,
+            HALF_ROPE,
             INDEX_EPS,
             QUANT_MAX,
             SCALE_MIN,
         )
-        iq_i8 = iq_i8_rows.reshape(BM_IQ, INDEX_Q_SIZE)
+        iq_i8 = iq_i8_r.reshape(BM_IQ, IQ_SIZE)
         iq_sc_m = iq_sc.to(tl.float16).reshape(BM_IQ, NUM_INDEX_Q_HEADS)
-
-        if NUM_INDEX_Q_HEADS < PADDED_INDEX_Q_HEADS:
-            pad_i8 = tl.zeros((BM_IQ, PADDED_INDEX_Q_SIZE), dtype=tl.int8)
-            out_i8 = insert_slice(pad_i8, iq_i8, offsets=(0, 0), sizes=(BM_IQ, INDEX_Q_SIZE), strides=(1, 1))
-            pad_sc = tl.full((BM_IQ, PADDED_INDEX_Q_HEADS), 1.0, dtype=tl.float16)
-            out_sc = insert_slice(pad_sc, iq_sc_m, offsets=(0, 0), sizes=(BM_IQ, NUM_INDEX_Q_HEADS), strides=(1, 1))
+        if NUM_INDEX_Q_HEADS < PADDED_HEADS:
+            out_i8 = insert_slice(tl.zeros((BM_IQ, PAD_SIZE), dtype=tl.int8), iq_i8, (0, 0), (BM_IQ, IQ_SIZE), (1, 1))
+            out_sc = insert_slice(
+                tl.full((BM_IQ, PADDED_HEADS), 1.0, dtype=tl.float16),
+                iq_sc_m,
+                (0, 0),
+                (BM_IQ, NUM_INDEX_Q_HEADS),
+                (1, 1),
+            )
         else:
             out_i8 = iq_i8
             out_sc = iq_sc_m
-
         tl.store(
-            qli_q_codes_ptr + t_ids[:, None] * PADDED_INDEX_Q_SIZE + tl.arange(0, PADDED_INDEX_Q_SIZE)[None, :],
-            out_i8,
-            mask=t_mask[:, None],
+            qli_codes_ptr + t_ids[:, None] * PAD_SIZE + tl.arange(0, PAD_SIZE)[None, :], out_i8, mask=t_mask[:, None]
         )
-        tl.store(
-            qli_q_scales_ptr + t_ids[:, None] * PADDED_INDEX_Q_HEADS + pheads[None, :],
-            out_sc,
-            mask=t_mask[:, None],
-        )
-        tl.store(
-            qli_weights_ptr + t_ids[:, None] * PADDED_INDEX_Q_HEADS + pheads[None, :],
-            w_tile,
-            mask=t_mask[:, None],
-        )
+        tl.store(qli_scales_ptr + t_ids[:, None] * PADDED_HEADS + pheads[None, :], out_sc, mask=t_mask[:, None])
+        tl.store(qli_weights_ptr + t_ids[:, None] * PADDED_HEADS + pheads[None, :], w_tile, mask=t_mask[:, None])
 
 
 def launch_qsa_qli_query(
@@ -180,7 +151,6 @@ def launch_qsa_qli_query(
     qli_codes: torch.Tensor,
     qli_scales: torch.Tensor,
     qli_weights: torch.Tensor,
-    *,
     num_live_tokens: int,
     pos_stride_axis: int,
     index_num_q_heads: int,
@@ -188,8 +158,9 @@ def launch_qsa_qli_query(
     index_q_eps: float,
     core_num: int,
 ) -> None:
-    """Launch ``_qsa_qli_query_kernel`` for prefill Indexer QLIv2 query quantization and head padding."""
-    grid = (min(core_num, max(triton.cdiv(num_live_tokens, _QLI_QUERY_TILE_TOKENS), 1)),)
+    """Launch ``_qsa_qli_query_kernel`` for Indexer QLIv2 query quantization and head padding."""
+    bm_iq = _QLI_QUERY_TILE_TOKENS if num_live_tokens > 32 else 1
+    grid = (min(core_num, max(triton.cdiv(num_live_tokens, bm_iq), 1)),)
     _qsa_qli_query_kernel[grid](
         iq_view,
         index_q_weight,
@@ -204,11 +175,11 @@ def launch_qsa_qli_query(
         cos_sin.shape[0],
         cos_sin.stride(0),
         NUM_INDEX_Q_HEADS=index_num_q_heads,
-        PADDED_INDEX_Q_HEADS=padded_index_heads,
+        PADDED_HEADS=padded_index_heads,
         INDEX_EPS=index_q_eps,
         SINGLE_POS_AXIS=pos_stride_axis == 0,
         SCALE_MIN=INT8_C8_SCALE_MIN,
-        BM_IQ=_QLI_QUERY_TILE_TOKENS,
+        BM_IQ=bm_iq,
         num_warps=1,
     )
 
