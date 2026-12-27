@@ -6,9 +6,10 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-from vllm.config import CUDAGraphMode
+from vllm.config import CacheConfig, CUDAGraphMode, ParallelConfig
 from vllm.model_executor import custom_op, parameter
 from vllm.model_executor.layers import linear
+from vllm.model_executor.layers.mamba.gdn import base as gdn_base
 
 import vllm_ascend.models.glm5next.kda as model_kda
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -202,6 +203,8 @@ def test_kda_projection_and_state_sharding_follow_tp_times_pcp(
     )
     config = SimpleNamespace(
         model_type="glm5_next",
+        hidden_act="silu",
+        rms_norm_eps=1e-6,
         hidden_size=16,
         linear_head_dim=128,
         linear_num_heads=8,
@@ -209,17 +212,9 @@ def test_kda_projection_and_state_sharding_follow_tp_times_pcp(
         linear_lower_bound=-4,
     )
     vllm_config = SimpleNamespace(
-        parallel_config=SimpleNamespace(
-            tensor_parallel_size=tp_size,
-            prefill_context_parallel_size=pcp_size,
-            pipeline_parallel_size=1,
-            decode_context_parallel_size=1,
-            pcp_shard_decode_requests=pcp_size > 1,
-        ),
+        parallel_config=ParallelConfig(tensor_parallel_size=tp_size, prefill_context_parallel_size=pcp_size),
         model_config=SimpleNamespace(dtype=torch.bfloat16, hf_config=config, hf_text_config=config),
-        cache_config=SimpleNamespace(
-            mamba_cache_dtype="auto", use_replayssm=recover, enable_prefix_caching=False, mamba_cache_mode="none"
-        ),
+        cache_config=CacheConfig(use_replayssm=recover, enable_prefix_caching=False),
         mamba_config=SimpleNamespace(enable_stochastic_rounding=False),
         kv_transfer_config=SimpleNamespace(kv_role="kv_producer") if pcp_size > 1 else None,
         speculative_config=SimpleNamespace(num_speculative_tokens=3) if recover else None,
@@ -230,14 +225,8 @@ def test_kda_projection_and_state_sharding_follow_tp_times_pcp(
     if recover:
         validate_glm_recoverssm(vllm_config)
 
-    def init_base(self, config, vllm_config, prefix):
-        torch.nn.Module.__init__(self)
-        self.tp_size, self.tp_rank = tp_size, tp_size - 1
-        self.hidden_size = config.hidden_size
-        self.quant_config = vllm_config.quant_config
-        self.num_spec = 3 if recover else 0
-
-    monkeypatch.setattr(model_kda.GatedDeltaNetAttention, "__init__", init_base)
+    monkeypatch.setattr(gdn_base, "get_tensor_model_parallel_world_size", linear.get_tensor_model_parallel_world_size)
+    monkeypatch.setattr(gdn_base, "get_tensor_model_parallel_rank", linear.get_tensor_model_parallel_rank)
     monkeypatch.setattr(model_kda, "get_current_vllm_config", lambda: vllm_config)
     monkeypatch.setattr("vllm_ascend.utils.register_ascend_fla_customop", lambda: None)
     monkeypatch.setattr(

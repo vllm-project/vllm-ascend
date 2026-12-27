@@ -952,6 +952,9 @@ class BalanceScheduler(Scheduler):
                 }
             )
 
+        if self.ec_connector is not None and not vllm_version_is("0.35.0"):
+            self.encoder_cache_manager.evict_unreferenced(self.ec_connector.take_evictable_items())
+
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
         assert total_num_scheduled_tokens <= self.max_num_scheduled_tokens
@@ -1138,8 +1141,8 @@ class BalanceDPEngineCoreProc(DPEngineCoreProc):
 # The scheduler is constructed as ``Scheduler(...)`` from
 # ``vllm.v1.core.sched.scheduler``. This takes effect when scheduler_cls is
 # unset, covering ordinary synchronous, PD-prefill, and PD-mixed paths.
-# vLLM-Ascend's recompute, dynamic-batch, and profiling schedulers set
-# scheduler_cls and correctly bypass this name.
+# Explicit scheduler_cls selections, such as recompute scheduling, bypass
+# this module-level replacement.
 _sched_mod.Scheduler = BalanceScheduler
 
 # The patch for engine core has been moved to patch_engine_core.py
