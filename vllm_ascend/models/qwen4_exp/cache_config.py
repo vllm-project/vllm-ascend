@@ -565,6 +565,7 @@ def get_qwen4_exp_kv_cache_config(
 def kv_cache_policy() -> KVCacheLayoutPolicy:
     return KVCacheLayoutPolicy(
         name="qwen4_exp",
+        place_hisparse=place_qsa_hisparse_cache,
         get_groups=get_qwen4_exp_kv_cache_groups,
         matches_groups=lambda _vllm_config, groups: is_qwen4_exp_kv_cache_groups(groups),
         place_groups=lambda vllm_config, groups, num_blocks: get_qwen4_exp_kv_cache_config(

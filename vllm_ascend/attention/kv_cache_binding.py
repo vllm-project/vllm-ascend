@@ -85,6 +85,33 @@ def _has_cross_group_slot_overlap(config, layer_name: str | None) -> bool:
     return layer_name in overlapping_layers
 
 
+def _view_end(view: torch.Tensor) -> int:
+    """Exclusive byte bound for a nonempty view, including gaps between rows."""
+    elements = 1 + sum((n - 1) * stride for n, stride in zip(view.shape, view.stride()))
+    return view.data_ptr() + elements * view.element_size()
+
+
+def _views_match_page(views: tuple, page: torch.Tensor) -> bool:
+    """Allow transposed and padded views, but reject another allocation or layer slot."""
+    if not views or not page.numel():
+        return False
+    storage = page.untyped_storage().data_ptr()
+    start = page.data_ptr()
+    # Strided manager pages can span more bytes than page.nbytes.
+    end = _view_end(page)
+    anchored = False
+    for view in views:
+        if not isinstance(view, torch.Tensor) or view.device != page.device:
+            return False
+        if view.untyped_storage().data_ptr() != storage:
+            return False
+        if view.numel():
+            if view.data_ptr() < start or _view_end(view) > end:
+                return False
+            anchored |= view.data_ptr() == start
+    return anchored
+
+
 def resolve_connector_kv_caches(
     kv_caches: dict[str, Any],
     forward_context: dict[str, Any] | None,
@@ -109,7 +136,7 @@ def resolve_connector_kv_caches(
         bound = getattr(layer, "_ascend_transfer_kv_cache", None)
         if bound is None:
             bound = getattr(layer, "kv_cache", None)
-        if isinstance(bound, tuple) and all(isinstance(t, torch.Tensor) and t.device == page.device for t in bound):
+        if isinstance(bound, tuple) and _views_match_page(bound, page):
             resolved[name] = bound
         elif (
             isinstance(bound, torch.Tensor)

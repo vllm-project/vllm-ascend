@@ -57,6 +57,17 @@ def _split_recurrent_bucket(names: Sequence[str], page_bytes: int, target_bytes:
         yield list(names[idx::num_groups])
 
 
+def check_hisparse_grouping(vllm_config: VllmConfig, layers) -> None:
+    """Only opted-in models may hand their own grouping over to HiSparse."""
+    model = vllm_config.model_config
+    if getattr(model, "supports_kv_cache_grouping", False) is not True:
+        return
+    model_cls, _ = model.registry.resolve_model_cls(model.architectures, model)
+    if getattr(model_cls, "supports_ascend_hisparse_grouping", False) is not True:
+        # Preserve Core's model grouping / HiSparse conflict check.
+        kv_cache_planning.DefaultKVCacheConfigBuilder().get_kv_cache_groups(vllm_config, layers)
+
+
 class HiSparseLayout:
     """Default HiSparse layout delegates grouping to Core with Ascend C8/DSpark post-processing."""
 
@@ -74,9 +85,17 @@ class HiSparseLayout:
         *,
         builder: kv_cache_planning.KVCacheConfigBuilder | None = None,
     ) -> list[KVCacheGroup]:
+        check_hisparse_grouping(vllm_config, layers)
+        return self._make_groups(vllm_config, layers, builder=builder)
+
+    def _make_groups(
+        self,
+        vllm_config: VllmConfig,
+        layers: dict[str, KVCacheLayerConfig],
+        *,
+        builder: kv_cache_planning.KVCacheConfigBuilder | None = None,
+    ) -> list[KVCacheGroup]:
         """Build KV cache groups for this layout."""
-        # HiSparse owns grouping. Bypass model dispatch, which Core excludes
-        # when HiSparse is enabled, and use the same native grouping function.
         core_groups = kv_cache_planning.get_kv_cache_groups(vllm_config, layers)
         groups = restore_c8_indexer_pages(core_groups, layers)
         speculative = getattr(vllm_config, "speculative_config", None)
@@ -191,7 +210,7 @@ class HybridSFAHiSparseLayout(HiSparseLayout):
                 )
         return sparse_layer_entries, recurrent_buckets
 
-    def make_groups(
+    def _make_groups(
         self,
         vllm_config: VllmConfig,
         layers: dict[str, KVCacheLayerConfig],
@@ -270,7 +289,7 @@ class PooledSFAHiSparseLayout(HiSparseLayout):
     def matches(cls, specs: Collection[KVCacheSpec]) -> bool:
         return any(is_pooled_hisparse_indexer(spec) for spec in specs)
 
-    def make_groups(
+    def _make_groups(
         self,
         vllm_config: VllmConfig,
         layers: dict[str, KVCacheLayerConfig],

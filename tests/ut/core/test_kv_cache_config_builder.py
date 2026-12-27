@@ -585,6 +585,29 @@ def test_hybrid_hisparse_considers_stride_from_later_unequal_units():
     assert [len(group.layer_names) for group in groups[2:-1]] == [8, 9, 8, 9]
 
 
+@pytest.mark.parametrize("opt_in", [False, True])
+@pytest.mark.parametrize("recurrent", [False, True])
+def test_hisparse_requires_opt_in_from_grouping_models(opt_in, recurrent):
+    runtime = make_hisparse_runtime("kimi_k31")
+    model = runtime.model_config
+    model.supports_kv_cache_grouping = True
+    model.architectures = ["TestGroupingModel"]
+    cls = SimpleNamespace(get_kv_cache_groups=Mock())
+    if opt_in:
+        cls.supports_ascend_hisparse_grouping = True
+    model.registry = SimpleNamespace(resolve_model_cls=lambda *_: (cls, None))
+    specs = sparse_attention_specs()
+    if recurrent:
+        specs["state"] = MambaSpec(block_size=128, shapes=((65_536,),), dtypes=(torch.float32,))
+    builder = AscendKVCacheConfigBuilder()
+    if opt_in:
+        assert builder.get_kv_cache_groups(runtime, builder_inputs(specs))
+    else:
+        with pytest.raises(ValueError, match="HiSparse"):
+            builder.get_kv_cache_groups(runtime, builder_inputs(specs))
+    cls.get_kv_cache_groups.assert_not_called()
+
+
 @pytest.mark.parametrize("model_type", ["kimi_k31", "mixed_sparse_model"])
 def test_hisparse_without_recurrent_state_preserves_upstream_grouping(model_type):
     runtime = make_hisparse_runtime(model_type)

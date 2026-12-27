@@ -1154,3 +1154,18 @@ def test_connector_only_propagates_split_views_to_matching_raw_aliases():
     for invalid in (page.clone(), page.view(torch.int32), page.transpose(2, 3)):
         raw["reader"] = invalid
         assert resolve_connector_kv_caches(raw, context)["reader"] is invalid
+
+    # A matching reader alias must not revive a stale owner binding.
+    pool = torch.zeros((2, *page.shape))
+    current = pool[1]
+    raw = {"owner": current, "reader": current.view_as(current)}
+    for stale in (page, pool[0]):
+        context["owner"]._ascend_transfer_kv_cache = stale.chunk(2, dim=-1)
+        assert resolve_connector_kv_caches(raw, context) is raw
+    raw = {"owner": pool[0], "reader": pool[0]}
+    context["owner"]._ascend_transfer_kv_cache = (pool[0][..., :4], current[..., 4:])
+    assert resolve_connector_kv_caches(raw, context) is raw
+    raw = {"owner": current, "reader": current.view_as(current)}
+    transposed = tuple(t.transpose(1, 2) for t in current.chunk(2, dim=-1))
+    context["owner"]._ascend_transfer_kv_cache = transposed
+    assert resolve_connector_kv_caches(raw, context)["reader"] is transposed

@@ -1651,6 +1651,7 @@ class AscendKimiK3ForConditionalGeneration(UpstreamKimiK3ForConditionalGeneratio
     """Upstream Kimi K3 multimodal wrapper with Ascend text/projector layers."""
 
     supports_replayssm: ClassVar[Literal[True]] = True
+    supports_ascend_hisparse_grouping: ClassVar[bool] = True
 
     @classmethod
     def get_kv_cache_groups(cls, vllm_config, layer_configs):

@@ -1239,33 +1239,28 @@ def test_decode_index_pages_are_shared_by_physical_cache(c8):
 
 
 @pytest.mark.parametrize("c8", [False, True])
-def test_decode_index_pages_overlay_in_kv_budget(c8):
-    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+@pytest.mark.parametrize("disable_hybrid", [False, True])
+def test_decode_index_pages_overlay_in_kv_budget(c8, disable_hybrid):
+    import pickle
+
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
     from vllm_ascend.models.hy_v4_flash.config import get_hy4_kv_cache_bytes_per_block
     from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
     cache = torch.zeros(2, 1, 64, 1000, dtype=torch.uint8)
-    names = [f"layer.{index}" for index in range(12)]
-    layers = {name: _decode_index_layer(cache, c8=c8) for name in names}
-    spec = MLAAttentionSpec(
-        block_size=64,
-        num_kv_heads=1,
-        head_size=1000,
-        dtype=torch.uint8,
-        cache_dtype_str=PACKED_CACHE_FORMAT,
-    )
-    groups = [
-        KVCacheGroup.from_layers({name: FullAttentionManager.layer_config(spec) for name in names[start : start + 6]})
-        for start in (0, 6)
-    ]
+    layer = _decode_index_layer(cache, c8=c8)
+    layer.is_window_layer = False
     runtime = SimpleNamespace(
         model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="hy_v4_flash")),
-        compilation_config=SimpleNamespace(static_forward_context=layers),
-        cache_config=SimpleNamespace(get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBHNC),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=disable_hybrid),
+        cache_config=SimpleNamespace(block_size=64, get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBHNC),
     )
+    # Only the serialized layer config crosses from the worker to EngineCore.
+    config = pickle.loads(pickle.dumps(layer.get_kv_cache_config(runtime)))
+    spec = config.spec
+    groups = [KVCacheGroup.from_layers({f"layer.{i}": config for i in range(start, start + 6)}) for start in (0, 6)]
     per_slot = (64 // 4) * (128 * (1 if c8 else 2) + (4 if c8 else 0))
     expected = 6 * spec.page_size_bytes + 6 * per_slot
     assert get_hy4_kv_cache_bytes_per_block(runtime, groups) == expected

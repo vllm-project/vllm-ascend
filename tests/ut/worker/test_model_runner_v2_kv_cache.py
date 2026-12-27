@@ -890,7 +890,7 @@ def test_layout_policies_use_single_priority_order():
     from vllm_ascend.models.kv_cache_policy import get_layout_policies
 
     names = [policy.name for policy in get_layout_policies()]
-    assert names == ["deepseek_v41", "step5", "kimi_k31", "glm5_next", "qwen4_exp", "deepseek_v4"]
+    assert names == ["deepseek_v41", "step5", "kimi_k31", "glm5_next", "qwen4_exp", "deepseek_v4", "hy_v4_flash"]
     assert names.index("glm5_next") < names.index("deepseek_v4")
     assert names.index("deepseek_v41") < names.index("deepseek_v4")
 

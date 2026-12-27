@@ -38,9 +38,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
 )
 from vllm_ascend.hisparse.layout import get_hisparse_layout
 from vllm_ascend.hisparse.utils import is_hisparse_enabled
-from vllm_ascend.models.hy_v4_flash.config import get_hy4_kv_cache_bytes_per_block
 from vllm_ascend.models.kv_cache_policy import get_layout_policies
-from vllm_ascend.models.qwen4_exp.cache_config import place_qsa_hisparse_cache
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -104,6 +102,8 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             return _apply_hisparse_ascendstore_admission(vllm_config, hisparse_groups)
         default_groups = super().get_kv_cache_groups
         for policy in get_layout_policies():
+            if policy.get_groups is None:
+                continue
             groups = policy.get_groups(vllm_config, configs, default_groups)
             if groups is not None:
                 return groups
@@ -114,11 +114,13 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         host_pool_plan: AbstractContextManager[None] = nullcontext()
         hisparse_enabled = is_hisparse_enabled(vllm_config)
         if hisparse_enabled:
-            config = place_qsa_hisparse_cache(
-                vllm_config, kv_cache_groups, num_blocks, super().get_kv_cache_config_from_groups
-            )
-            if config is not None:
-                return config
+            for policy in get_layout_policies():
+                if policy.place_hisparse is not None:
+                    config = policy.place_hisparse(
+                        vllm_config, kv_cache_groups, num_blocks, super().get_kv_cache_config_from_groups
+                    )
+                    if config is not None:
+                        return config
             from vllm_ascend.hisparse.host_pool import plan_shared_host_pool
 
             host_pool_plan = plan_shared_host_pool(vllm_config.kv_transfer_config)
@@ -135,7 +137,8 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                 return _attach_transfer_and_speculation_metadata(vllm_config, config)
             config = None
             for policy in get_layout_policies():
-                if policy.matches_groups(vllm_config, kv_cache_groups):
+                if policy.matches_groups is not None and policy.matches_groups(vllm_config, kv_cache_groups):
+                    assert policy.place_groups is not None
                     config = policy.place_groups(vllm_config, kv_cache_groups, num_blocks)
                     break
             if config is None and (pools := _get_native_replicated_draft_pools(kv_cache_groups)) is not None:
@@ -186,9 +189,13 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             private_bytes = get_310p_private_pool_bytes_per_block(vllm_config, kv_cache_groups)
             if private_bytes is not None:
                 return private_bytes
-        # Core probes one block for single-backing placements, including shared
-        # drafts. HY4 also allocates decode index pages outside that backing.
-        return get_hy4_kv_cache_bytes_per_block(vllm_config, kv_cache_groups)
+        for policy in get_layout_policies():
+            if policy.pool_bytes_per_block is not None:
+                size = policy.pool_bytes_per_block(vllm_config, kv_cache_groups)
+                if size is not None:
+                    return size
+        # Core probes one block for ordinary single-backing placements.
+        return None
 
 
 def _apply_hisparse_ascendstore_admission(vllm_config, groups):
