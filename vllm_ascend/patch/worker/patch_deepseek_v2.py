@@ -314,7 +314,7 @@ def _find_topk_indices_buffer(layers: Iterable[object]) -> torch.Tensor | None:
 def _patched_deepseek_v2_model_init(self, *args, **kwargs):
     _original_deepseek_v2_model_init(self, *args, **kwargs)
     if vllm_version_is("0.35.0"):
-        # Only main tracks the sequence-parallel layout at the model level.
+        # vLLM 0.35.0 expects replicated PP inputs and infers decoder layout from shape.
         self.use_sequence_parallel_moe = False
     vllm_config = kwargs["vllm_config"]
     # GLM-5.x uses the generic DeepseekV2Model on Ascend. Provision the
@@ -397,8 +397,8 @@ def _patched_forward(
     inputs_embeds: torch.Tensor | None = None,
 ) -> torch.Tensor | IntermediateTensors:
     pp_group = get_pp_group()
-    track_sequence_parallel = self.use_sequence_parallel_moe
-    hidden_states_are_sp = track_sequence_parallel and not pp_group.is_first_rank
+    sharded_pp = self.use_sequence_parallel_moe
+    hidden_states_are_sp = sharded_pp and not pp_group.is_first_rank
     if pp_group.is_first_rank:
         if inputs_embeds is not None:
             hidden_states = inputs_embeds
@@ -431,18 +431,21 @@ def _patched_forward(
         islice(self.layers, self.start_layer, self.end_layer),
         start=self.start_layer,
     ):
-        if track_sequence_parallel:
-            if hidden_states_are_sp and not layer.use_sequence_parallel_moe:
-                hidden_states, residual = _gather_sequence_parallel_states(
-                    hidden_states, residual, positions.shape[0], self.hidden_size
-                )
-                hidden_states_are_sp = False
+        # In 0.35.0 a single-token shard has the same shape as the full input.
+        if hidden_states_are_sp and (
+            not layer.use_sequence_parallel_moe or (not sharded_pp and positions.shape[0] == 1)
+        ):
+            hidden_states, residual = _gather_sequence_parallel_states(
+                hidden_states, residual, positions.shape[0], self.hidden_size
+            )
+            hidden_states_are_sp = False
+        if sharded_pp:
             hidden_states, residual = layer(
                 positions, hidden_states, residual, llama_4_scaling, input_is_sequence_parallel=hidden_states_are_sp
             )
-            hidden_states_are_sp = layer.use_sequence_parallel_moe
         else:
             hidden_states, residual = layer(positions, hidden_states, residual, llama_4_scaling)
+        hidden_states_are_sp = layer.use_sequence_parallel_moe
         # A boundary state belongs to the stage producing it, including end_layer.
         _capture_aux_hidden_state(
             self,
@@ -451,13 +454,19 @@ def _patched_forward(
             hidden_states,
             residual,
             positions,
-            hidden_states_are_sp if track_sequence_parallel else None,
+            hidden_states_are_sp,
         )
 
     if not pp_group.is_last_rank:
-        if track_sequence_parallel and not hidden_states_are_sp:
+        if sharded_pp and not hidden_states_are_sp:
             hidden_states = sequence_parallel_chunk(hidden_states)
             residual = sequence_parallel_chunk(residual)
+        elif not sharded_pp and hidden_states_are_sp:
+            hidden_states, residual = _gather_sequence_parallel_states(
+                hidden_states, residual, positions.shape[0], self.hidden_size
+            )
+            # The PP sender needs contiguous storage for the split hidden view.
+            hidden_states = hidden_states.contiguous()
         pp_output = IntermediateTensors({"hidden_states": hidden_states, "residual": residual})
         # vLLM's buffer-mutation check also sees names in traced-out branches.
         # Avoid leaving "update" in the forward's co_names for PP=1.
@@ -472,7 +481,7 @@ def _patched_forward(
             )
         return pp_output
 
-    if hidden_states_are_sp or (not track_sequence_parallel and hidden_states.shape[0] != positions.shape[0]):
+    if hidden_states_are_sp:
         hidden_states, residual = _gather_sequence_parallel_states(
             hidden_states, residual, positions.shape[0], self.hidden_size
         )
