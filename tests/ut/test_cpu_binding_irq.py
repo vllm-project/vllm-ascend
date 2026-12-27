@@ -42,7 +42,7 @@ def _writable_mock(written: dict):
 
 
 def test_bind_npu_irq_read_interrupts_permission_denied():
-    written = {}
+    written: dict[str, list[str]] = {}
 
     def fake_open(path, mode="r", *args, **kwargs):
         if path == "/proc/interrupts":
@@ -53,7 +53,7 @@ def test_bind_npu_irq_read_interrupts_permission_denied():
         for p in _base_patches():
             stack.enter_context(p)
         stack.enter_context(patch("builtins.open", side_effect=fake_open))
-        assert _make_alloc().bind_npu_irq() is None
+        _make_alloc().bind_npu_irq()
     assert written == {}
 
 
@@ -69,11 +69,11 @@ def test_bind_npu_irq_write_smp_affinity_permission_denied():
         for p in _base_patches():
             stack.enter_context(p)
         stack.enter_context(patch("builtins.open", side_effect=fake_open))
-        assert _make_alloc().bind_npu_irq() is None
+        _make_alloc().bind_npu_irq()
 
 
 def test_bind_npu_irq_writes_smp_affinity_on_success():
-    written = {}
+    written: dict[str, list[str]] = {}
 
     def fake_open(path, mode="r", *args, **kwargs):
         if path == "/proc/interrupts":
@@ -86,7 +86,7 @@ def test_bind_npu_irq_writes_smp_affinity_on_success():
         for p in _base_patches():
             stack.enter_context(p)
         stack.enter_context(patch("builtins.open", side_effect=fake_open))
-        assert _make_alloc().bind_npu_irq() is None
+        _make_alloc().bind_npu_irq()
     assert written == {
         "/proc/irq/42/smp_affinity": [cpu_binding.CpuAlloc.cpu_to_mask(0)],
         "/proc/irq/43/smp_affinity": [cpu_binding.CpuAlloc.cpu_to_mask(1)],
