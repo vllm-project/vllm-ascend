@@ -1,0 +1,10 @@
+pr: 27869
+entries:
+  - category: bugfix
+    text: >-
+      Fixed incorrect MoE outputs for top-1 routed models that apply the
+      router weight to the input on the AllGather token dispatcher (the LoRA
+      MoE path, where apply_router_weight_on_input is True): the router
+      weight was applied twice — once to the input and again during the
+      combine — producing wrong expert outputs. No configuration change is
+      required.

@@ -786,6 +786,87 @@ def test_allgather_bf16_lora_skips_quant_backend_validation():
     assert output.dynamic_scale is None
 
 
+@pytest.mark.parametrize("with_expert_map", [True, False])
+def test_allgather_apply_router_weight_on_input_skips_combine_reweighting(with_expert_map):
+    """When apply_router_weight_on_input=True the router weight is applied to
+    the input during dispatch, so combine must not re-apply it. The combine
+    metadata must carry only the local-expert mask (with expert_map) or ones
+    (without), never the original router weights."""
+    dispatcher = TokenDispatcherWithAllGather(top_k=1, num_experts=4, num_local_experts=2)
+    hidden_states = torch.randn(4, 128, dtype=torch.bfloat16)
+    topk_weights = torch.tensor([[0.5], [0.25], [0.75], [1.0]], dtype=torch.bfloat16)
+    topk_ids = torch.tensor([[1], [0], [1], [0]], dtype=torch.int32)
+    # expert_map: local experts are 0,1; experts 2,3 are -1 (non-local).
+    expert_map = torch.tensor([0, 1, -1, -1], dtype=torch.int32) if with_expert_map else None
+    token_dispatch_input = build_token_dispatch_input_fixture(
+        hidden_states=hidden_states,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        expert_map=expert_map,
+        apply_router_weight_on_input=True,
+    )
+    init_routing_output = (
+        torch.randn(4, 128),
+        torch.tensor([0, 1, 2, 3], dtype=torch.int32),
+        torch.tensor([2, 2], dtype=torch.int32),
+        None,
+    )
+    module = "vllm_ascend.ops.fused_moe.token_dispatcher"
+    with (
+        patch(f"{module}.get_ep_group", return_value=SimpleNamespace(rank_in_group=0)),
+        patch(
+            f"{module}.DeviceOperator.npu_moe_init_routing",
+            return_value=init_routing_output,
+        ) as mock_init_routing,
+    ):
+        output = dispatcher.token_dispatch(token_dispatch_input=token_dispatch_input)
+
+    # The input fed to routing must already carry the router weight.
+    routed_in = mock_init_routing.call_args.args[0]
+    torch.testing.assert_close(routed_in, hidden_states * topk_weights.to(hidden_states.dtype))
+    # Combine weights must not re-apply the router weight: only the local-expert
+    # mask (0/1) with expert_map, or ones without it.
+    combine_weights = output.combine_metadata.topk_weights
+    if with_expert_map:
+        expected_mask = (expert_map[topk_ids] != -1).to(topk_weights.dtype)
+        torch.testing.assert_close(combine_weights, expected_mask)
+    else:
+        torch.testing.assert_close(combine_weights, torch.ones_like(topk_weights))
+
+
+def test_allgather_apply_router_weight_disabled_keeps_combine_weights():
+    """Regression guard: with apply_router_weight_on_input=False (default) the
+    combine metadata still carries the router weights exactly as before."""
+    dispatcher = TokenDispatcherWithAllGather(top_k=1, num_experts=4, num_local_experts=2)
+    hidden_states = torch.randn(4, 128, dtype=torch.bfloat16)
+    topk_weights = torch.tensor([[0.5], [0.25], [0.75], [1.0]], dtype=torch.bfloat16)
+    topk_ids = torch.tensor([[1], [0], [1], [0]], dtype=torch.int32)
+    token_dispatch_input = build_token_dispatch_input_fixture(
+        hidden_states=hidden_states,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        expert_map=None,
+        apply_router_weight_on_input=False,
+    )
+    init_routing_output = (
+        torch.randn(4, 128),
+        torch.tensor([0, 1, 2, 3], dtype=torch.int32),
+        torch.tensor([2, 2], dtype=torch.int32),
+        None,
+    )
+    with patch(
+        "vllm_ascend.ops.fused_moe.token_dispatcher.DeviceOperator.npu_moe_init_routing",
+        return_value=init_routing_output,
+    ) as mock_init_routing:
+        output = dispatcher.token_dispatch(token_dispatch_input=token_dispatch_input)
+
+    # Input is NOT pre-weighted when the flag is off.
+    routed_in = mock_init_routing.call_args.args[0]
+    assert routed_in is hidden_states
+    # Combine weights keep the original router weights (no expert_map => unchanged).
+    torch.testing.assert_close(output.combine_metadata.topk_weights, topk_weights)
+
+
 class TestTokenDispatcherWithAll2AllV(TestBase):
     def setUp(self):
         # Patch properties
