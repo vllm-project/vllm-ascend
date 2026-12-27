@@ -460,6 +460,42 @@ def test_multi_step_decode_full_graph():
         assert entry["block_table"].shape[0] == 8
 
 
+@pytest.mark.parametrize("qsa_enabled", [False, True])
+def test_refresh_qsa_schedules_after_fused_metadata_update(qsa_enabled):
+    from vllm_ascend.models.qwen4_exp.mtp import AscendQwen4ExpMTP
+
+    speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
+    speculator._use_model_draft_metadata_update = qsa_enabled
+    speculator.model = object.__new__(AscendQwen4ExpMTP) if qsa_enabled else object()
+    attn_metadata = {
+        "main": SimpleNamespace(qsa_graph_query_offsets=torch.tensor([0, 1], dtype=torch.int32)),
+        "indexer": SimpleNamespace(seq_lens=torch.tensor([3], dtype=torch.int32)),
+    }
+
+    def refresh_indexer(metadata, num_reqs):
+        assert num_reqs == 1
+        metadata["indexer"].seq_lens.add_(1)
+
+    if qsa_enabled:
+
+        def prepare(metadata, *, full_graph):
+            assert full_graph
+            assert metadata["indexer"].seq_lens.tolist() == [4]
+
+        speculator.model._draft_qsa_input_adapter = SimpleNamespace(
+            prepare_attention_metadata=MagicMock(side_effect=prepare)
+        )
+
+    with patch.object(TargetDependentARSpeculator, "_update_draft_decode_metadata", side_effect=refresh_indexer):
+        speculator._update_draft_decode_metadata(attn_metadata, 1)
+
+    assert attn_metadata["indexer"].seq_lens.tolist() == [4]
+    if qsa_enabled:
+        speculator.model._draft_qsa_input_adapter.prepare_attention_metadata.assert_called_once_with(
+            attn_metadata, full_graph=True
+        )
+
+
 @pytest.mark.parametrize("kwarg_form", [False, True], ids=["positional", "keyword"])
 def test_multi_step_decode_forwards_explicit_speculative_steps(kwarg_form):
     """main forwards the per-batch `num_speculative_steps` from `propose`."""
@@ -932,6 +968,94 @@ def test_capture_single_step_only_captures_prefill():
     speculator.prefill_cudagraph_manager.init_breakable_cg_runner.assert_called_once_with(speculator.model)
     speculator.prefill_cudagraph_manager.capture.assert_called_once()
     speculator.decode_cudagraph_manager.capture.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "fallback",
+    [
+        None,
+        "single_step",
+        "pcp",
+        "dcp",
+        "adaptive",
+        "dynamic",
+        "offload",
+        "other_builder",
+        "empty_group",
+        "no_hook",
+        "missing_adapter",
+        "quantized",
+        "kv_transfer",
+        "hisparse",
+    ],
+)
+def test_enable_qsa_draft_metadata_update(monkeypatch, fallback):
+    from vllm.v1.worker.utils import AttentionGroup
+
+    from vllm_ascend.models.qwen4_exp import qsa
+    from vllm_ascend.models.qwen4_exp.mtp import AscendQwen4ExpMTP
+
+    speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
+    speculator.model = object() if fallback == "no_hook" else object.__new__(AscendQwen4ExpMTP)
+    speculator.model_state = SimpleNamespace(
+        qsa_prepared_input_adapter=None if fallback == "missing_adapter" else MagicMock(),
+    )
+    speculator.num_speculative_steps = 1 if fallback == "single_step" else 3
+    speculator.enable_adaptive_verification = fallback == "adaptive"
+    speculator.speculative_config = SimpleNamespace(
+        method="mtp", uses_dynamic_speculative_decoding=lambda: fallback == "dynamic"
+    )
+    speculator.vllm_config = SimpleNamespace(
+        kv_transfer_config=object() if fallback == "kv_transfer" else None,
+        attention_config=SimpleNamespace(hisparse_config=object() if fallback == "hisparse" else None),
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=2 if fallback == "pcp" else 1,
+            decode_context_parallel_size=2 if fallback == "dcp" else 1,
+        ),
+    )
+    monkeypatch.setattr(
+        "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator.get_ascend_config",
+        lambda: SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=fallback == "offload")),
+    )
+    speculator.model_state.vllm_config = speculator.vllm_config
+    builder = object.__new__(qsa.AscendQSAStateMetadataBuilder)
+    builder.request_capacity = 4
+    builder.device = torch.device("cpu")
+    builder.kv_cache_spec = SimpleNamespace(dtype=torch.bfloat16)
+    main_builder = object.__new__(qsa.AscendQSAMetadataBuilder)
+    main_builder.kv_cache_spec = SimpleNamespace(dtype=torch.int8 if fallback == "quantized" else torch.bfloat16)
+    main_group = AttentionGroup(qsa.AscendQSABackend, ["main"], None, 0)
+    main_group.metadata_builders = [main_builder]
+    indexer_group = AttentionGroup(qsa.AscendQSAIndexerBackend, ["indexer"], None, 1)
+    indexer_group.metadata_builders = [builder]
+    speculator.attn_groups = [[main_group], [indexer_group]]
+    if fallback == "other_builder":
+        other_group = AttentionGroup(qsa.AscendPCPQSAIndexerBackend, ["other"], None, 2)
+        other_group.metadata_builders = [object.__new__(qsa.AscendPCPQSAIndexerMetadataBuilder)]
+        speculator.attn_groups.append([other_group])
+    if fallback == "empty_group":
+        speculator.attn_groups.append([AttentionGroup(qsa.AscendQSAIndexerBackend, ["empty"], None, 2)])
+
+    speculator._configure_decode_metadata_update()
+
+    assert speculator._use_model_draft_metadata_update is (fallback is None)
+    assert speculator.supports_decode_metadata_update is (fallback is None)
+    assert builder.supports_draft_decode_metadata_update is (fallback is None)
+    assert main_builder.supports_draft_decode_metadata_update is (fallback is None)
+    assert qsa.AscendQSAStateMetadataBuilder.supports_draft_decode_metadata_update is False
+    if fallback is None:
+        rows = builder._draft_row_indices
+        assert rows is not None
+        torch.testing.assert_close(rows, torch.arange(4, dtype=torch.int32))
+        speculator._configure_decode_metadata_update()
+        assert builder._draft_row_indices is rows
+        speculator.enable_adaptive_verification = True
+        speculator._configure_decode_metadata_update()
+        assert not builder.supports_draft_decode_metadata_update
+        assert not main_builder.supports_draft_decode_metadata_update
+        assert not speculator._use_model_draft_metadata_update
+    else:
+        assert builder._draft_row_indices is None
 
 
 @pytest.mark.parametrize("verification_width", [3] if vllm_version_is("0.35.0") else [3, 0])

@@ -16,7 +16,7 @@
 
 from collections.abc import Iterable
 from copy import copy
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import regex as re
 import torch
@@ -34,6 +34,10 @@ from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_re
 from .model import filter_skipped_qsa_scales
 from .qsa import AscendQwen4ExpQSAAttention
 from .recoverssm_config import QWEN4_MTP_ARCHITECTURES
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.model_states.interface import ModelState
+    from vllm.v1.worker.utils import AttentionGroup
 
 _MTP_LAYER_PREFIX = re.compile(r"^(?:model\.(?:language_model\.)?)?mtp\.layers\.(\d+)(?=\.)")
 
@@ -309,6 +313,48 @@ upstream_mtp.Qwen4ExpMultiTokenPredictor = AscendQwen4ExpMultiTokenPredictor
 
 class AscendQwen4ExpMTP(upstream_mtp.Qwen4ExpMTP):
     """Qwen4Exp MTP model bound to the Ascend-patched decoder."""
+
+    def configure_draft_decode_metadata_update(
+        self,
+        attn_groups: list[list["AttentionGroup"]],
+        *,
+        model_state: "ModelState",
+        enabled: bool,
+    ) -> bool:
+        from .qsa import AscendQSAMetadataBuilder, AscendQSAStateMetadataBuilder
+
+        groups = [group for cache_groups in attn_groups for group in cache_groups]
+        builders = [group.get_metadata_builder() for group in groups if group.metadata_builders]
+        main_builders = [builder for builder in builders if type(builder) is AscendQSAMetadataBuilder]
+        indexer_builders = [builder for builder in builders if type(builder) is AscendQSAStateMetadataBuilder]
+        adapter = getattr(model_state, "qsa_prepared_input_adapter", None)
+        use_in_place_update = (
+            enabled
+            and adapter is not None
+            and model_state.vllm_config.kv_transfer_config is None
+            and model_state.vllm_config.attention_config.hisparse_config is None
+            and bool(main_builders)
+            and bool(indexer_builders)
+            and len(main_builders) + len(indexer_builders) == len(groups)
+            and all(builder.kv_cache_spec.dtype == torch.bfloat16 for builder in builders)
+        )
+        for builder in main_builders:
+            builder.supports_draft_decode_metadata_update = use_in_place_update
+        for builder in indexer_builders:
+            builder.configure_draft_decode_metadata_update(use_in_place_update)
+        self._draft_qsa_input_adapter = adapter if use_in_place_update else None
+        if use_in_place_update:
+            logger.info("Qwen4 MTP uses in-place QSA draft decode metadata updates.")
+        return use_in_place_update
+
+    def prepare_draft_decode_metadata(self, attn_metadata: dict[str, Any]) -> None:
+        # The fused loop has advanced the lengths and refreshed the indexer.
+        # Recompute the operator schedules before this step consumes them.
+        assert self._draft_qsa_input_adapter is not None
+        full_graph = any(
+            getattr(metadata, "qsa_graph_query_offsets", None) is not None for metadata in attn_metadata.values()
+        )
+        self._draft_qsa_input_adapter.prepare_attention_metadata(attn_metadata, full_graph=full_graph)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         cache_config = self.vllm_config.cache_config
