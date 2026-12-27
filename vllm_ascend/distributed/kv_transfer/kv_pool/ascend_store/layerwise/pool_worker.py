@@ -63,6 +63,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     get_layerwise_kv_cache_specs,
     get_layerwise_reuse_layout,
     has_shared_kv_sources,
+    layerwise_reuse_enabled,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
     LayerBlockRange,
@@ -348,13 +349,15 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self.layer_save_finished_events: list[threading.Event] | None = None
 
         self.next_layer_to_submit = 0
-        self.layerwise_offload = False
+        # A resident PP stage participates in the same snapshot protocol but
+        # its empty _reused_layers_by_group suppresses previous-step restores.
+        self.layerwise_offload = layerwise_reuse_enabled(self.kv_cache_config)
         self.prefetch_layer_map: dict[int, tuple[int, ...]] = {}
         if reuse_layout is not None:
             self.prefetch_layer_map = self._remap_layout_to_stage_local(
                 reuse_layout.prefetch_layer_map, self._global_to_local_layer
             )
-            self.layerwise_offload = reuse_layout.has_layer_reuse
+            self.layerwise_offload = self.layerwise_offload or reuse_layout.has_layer_reuse
             self.num_prefetch_layers = reuse_layout.num_prefetch_layers
             for group_id, group in enumerate(self.kv_cache_config.kv_cache_groups):
                 layers = {

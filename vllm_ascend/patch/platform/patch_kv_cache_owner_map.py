@@ -53,9 +53,28 @@ def _carry_scheduler_annotations(
             setattr(scheduler_config, name, value)
 
 
-_OriginalPlanKVCache = _kv_cache_planning.plan_kv_cache
-_PATCHED = False
+def _share_layerwise_reuse_state(workers: Sequence[Any], scheduler: Any = None) -> None:
+    """All stages must use the same snapshot protocol, even those with resident KV."""
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
+        get_layerwise_reuse_backing_bytes,
+    )
 
+    enabled = any(get_layerwise_reuse_backing_bytes(worker) is not None for worker in workers)
+    for worker in workers:
+        worker.layerwise_reuse_enabled = enabled
+    if scheduler is not None:
+        scheduler.layerwise_reuse_enabled = enabled
+
+
+if vllm_version_is("0.35.0"):
+    _OriginalGetKVCacheConfigs = _kv_cache_planning.get_kv_cache_configs
+
+    @functools.wraps(_OriginalGetKVCacheConfigs)
+    def _get_kv_cache_configs(vllm_config: Any, *args: Any, **kwargs: Any):
+        configs = _OriginalGetKVCacheConfigs(vllm_config, *args, **kwargs)
+        attach_group_owner_stages(configs, vllm_config.parallel_config)
+        _share_layerwise_reuse_state(configs)
+        return configs
 
 @functools.wraps(_OriginalPlanKVCache)
 def _plan_kv_cache(vllm_config: Any, *args: Any, **kwargs: Any):
@@ -63,6 +82,16 @@ def _plan_kv_cache(vllm_config: Any, *args: Any, **kwargs: Any):
     _carry_scheduler_annotations(scheduler_config, worker_configs)
     return scheduler_config, worker_configs
 
+    def _plan_kv_cache(vllm_config, layer_configs, available_memory, global_kv_cache_groups):
+        from vllm.v1.core.kv_cache_planning import plan_kv_cache
+
+        scheduler, workers = plan_kv_cache(vllm_config, layer_configs, available_memory, global_kv_cache_groups)
+        # Core builds a separate, tensor-free scheduler config.
+        worker = workers[0]
+        for field in worker.scheduler_metadata_fields:
+            setattr(scheduler, field, getattr(worker, field))
+        _share_layerwise_reuse_state(workers, scheduler)
+        return scheduler, workers
 
 def _apply_patch() -> None:
     global _PATCHED

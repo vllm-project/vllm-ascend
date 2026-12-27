@@ -94,6 +94,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_pl
     get_layerwise_ascend_store_config,
     get_layerwise_gva_config,
     plan_layerwise_cache_reuse,
+    validate_layerwise_plan,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     apply_layerwise_kv_cache_plan,
@@ -1356,6 +1357,10 @@ class NPUWorker(GPUWorker):
             kv_cache_config.dflash_draft_layer_names = tuple(sorted(speculator.draft_attn_layer_names))
         # Plan from this rank's native descriptors before connectors bind to the cache.
         reuse_layout = plan_layerwise_cache_reuse(kv_cache_config, self.vllm_config)
+        kvpp_plan = self._kvpp_cache_allocation_plan
+        if kvpp_plan is not None and reuse_layout is not None:
+            raise ValueError("KVPP cannot be combined with layerwise shared-buffer KV reuse.")
+        validate_layerwise_plan(kv_cache_config, reuse_layout)
         if reuse_layout is not None:
             kv_cache_config = apply_layerwise_kv_cache_plan(
                 kv_cache_config, self.vllm_config.kv_transfer_config, reuse_layout
@@ -1365,10 +1370,7 @@ class NPUWorker(GPUWorker):
                 reuse_layout.kv_cache_tensors[0].size,
                 reuse_layout.independent_layers,
             )
-        kvpp_plan = self._kvpp_cache_allocation_plan
         if kvpp_plan is not None:
-            if reuse_layout is not None:
-                raise ValueError("KVPP cannot be combined with layerwise shared-buffer KV reuse.")
             kv_cache_config = apply_kvpp_kv_cache_plan(kv_cache_config, kvpp_plan)
             if kv_cache_config.kv_cache_tensors:
                 logger.info(

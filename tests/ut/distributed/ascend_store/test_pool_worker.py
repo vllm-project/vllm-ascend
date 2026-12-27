@@ -2199,6 +2199,14 @@ class TestKVPoolWorkerHelpers(unittest.TestCase):
         self.assertEqual(len(worker.layer_load_tasks), 5)
         self.assertEqual(len(worker.layer_save_tasks), 5)
 
+        # A different PP stage rotates buffers. This stage keeps all its pages.
+        worker.kv_cache_config.kv_transfer_config = None
+        worker.kv_cache_config.layerwise_reuse_enabled = True
+        worker._init_layerwise_config()
+        self.assertTrue(worker.layerwise_offload)
+        self.assertEqual(worker._reused_layers_by_group, {})
+        self.assertIsNone(worker._get_layerwise_load_snapshot(SimpleNamespace(), 0, 16, []))
+
 
 class TestKVPoolWorkerInit(unittest.TestCase):
     """Test KVPoolWorker initialization with mocked dependencies."""

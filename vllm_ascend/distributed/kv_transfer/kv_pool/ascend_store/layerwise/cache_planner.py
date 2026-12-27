@@ -5,6 +5,7 @@
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import replace
+from hashlib import sha256
 from math import lcm
 from typing import Any
 
@@ -348,13 +349,39 @@ def layerwise_bytes_per_block(
     return get_layerwise_reuse_backing_bytes(probe)
 
 
+def _layout_signature(layout: LayerwiseReuseLayout) -> str:
+    """Compare placement and rotation without sending a second layout to each rank."""
+    slots = sorted((t.offset, t.block_stride, t.layer_stride, t.size, tuple(t.layers)) for t in layout.kv_cache_tensors)
+    placement = (
+        slots,
+        sorted(layout.cache_view_sizes.items()),
+        sorted(layout.cache_layer_indices.items()),
+        sorted(layout.prefetch_layer_map.items()),
+        sorted(layout.reused_cache_names),
+        sorted(layout.draft_entry_names),
+        layout.independent_layers,
+        layout.num_prefetch_layers,
+    )
+    return sha256(repr(placement).encode()).hexdigest()
+
+
+def validate_layerwise_plan(config: KVCacheConfig, layout: LayerwiseReuseLayout | None) -> None:
+    """Reject drift before the worker replaces the native descriptors or binds a connector."""
+    expected = get_layerwise_reuse_backing_bytes(config)
+    actual = layout.kv_cache_tensors[0].size if layout is not None else None
+    if expected != actual:
+        raise RuntimeError(f"Layerwise reuse backing mismatch: planner={expected}, worker={actual} bytes.")
+    if layout is not None and getattr(config, "layerwise_reuse_signature", None) != _layout_signature(layout):
+        raise RuntimeError(f"Layerwise reuse layout mismatch at {actual} bytes: check slots and rotation dependencies.")
+
+
 def apply_layerwise_budget(vllm_config: VllmConfig, kv_cache_config: KVCacheConfig) -> KVCacheConfig:
     """Publish actual backing bytes for this placement without changing runtime config."""
     kv_transfer_config = kv_cache_config.kv_transfer_config
     reuse_layout = plan_layerwise_cache_reuse(kv_cache_config, vllm_config)
     if reuse_layout is not None:
         assert kv_transfer_config is not None
-        # Core budgets these bytes and the scheduler uses the value to detect reuse.
+        kv_cache_config.layerwise_reuse_signature = _layout_signature(reuse_layout)
         kv_cache_config.kv_transfer_config = replace(
             kv_transfer_config,
             kv_connector_extra_config={

@@ -59,7 +59,15 @@ def get_layerwise_reuse_backing_bytes(config: KVCacheConfig | None) -> int | Non
     transfer_config = getattr(config, "kv_transfer_config", None)
     if transfer_config is None:
         return None
-    return transfer_config.kv_connector_extra_config.get(LAYERWISE_REUSE_BACKING_BYTES)
+    return getattr(transfer_config, "kv_connector_extra_config", {}).get(LAYERWISE_REUSE_BACKING_BYTES)
+
+
+def layerwise_reuse_enabled(config: KVCacheConfig | None) -> bool:
+    """The transfer protocol is global, but the allocation budget is rank-local."""
+    return (
+        getattr(config, "layerwise_reuse_enabled", False) is True
+        or get_layerwise_reuse_backing_bytes(config) is not None
+    )
 
 
 def get_layerwise_reuse_layout(config: KVCacheConfig | None) -> LayerwiseReuseLayout | None:

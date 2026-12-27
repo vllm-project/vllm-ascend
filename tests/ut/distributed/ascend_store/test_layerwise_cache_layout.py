@@ -26,9 +26,11 @@ import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
     LayerwiseCachePlanner,
+    apply_layerwise_budget,
     get_cache_reuse_policy,
     get_layerwise_offload_config,
     plan_layerwise_cache_reuse,
+    validate_layerwise_plan,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     LayerwiseCacheConfig,
@@ -368,3 +370,31 @@ def test_invalid_native_view_is_rejected(changes, message):
     config.kv_cache_tensors[-1] = replace(config.kv_cache_tensors[-1], **changes)
     with pytest.raises(ValueError, match=message):
         _plan(config, _runtime(3, 1), {AttentionSpec: True})
+
+
+def test_worker_rejects_layerwise_plan_drift():
+    runtime = _runtime(4, 1)
+    spec = AscendMLAAttentionSpec(block_size=2, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
+    names = [f"model.layers.{i}.self_attn.attn" for i in range(4)]
+    native = _native_config([_group(names, spec)])
+    native.kv_transfer_config = runtime.kv_transfer_config
+    layout = plan_layerwise_cache_reuse(native, runtime)
+    assert layout is not None
+    validate_layerwise_plan(native, None)
+    with pytest.raises(RuntimeError, match="planner=None"):
+        validate_layerwise_plan(native, layout)
+
+    config = apply_layerwise_budget(runtime, native)
+    validate_layerwise_plan(config, plan_layerwise_cache_reuse(config, runtime))
+    with pytest.raises(RuntimeError, match="worker=None"):
+        validate_layerwise_plan(config, None)
+    first, *rest = layout.kv_cache_tensors
+    for change, message in [
+        ({"size": first.size + 1}, "backing mismatch"),
+        ({"offset": first.offset + 1}, "layout mismatch"),
+    ]:
+        changed = replace(layout, kv_cache_tensors=(replace(first, **change), *rest))
+        with pytest.raises(RuntimeError, match=message):
+            validate_layerwise_plan(config, changed)
+    with pytest.raises(RuntimeError, match="layout mismatch"):
+        validate_layerwise_plan(config, replace(layout, prefetch_layer_map={3: (1,)}))
