@@ -21,12 +21,9 @@ Numerical contract:
   pairs (pair layout: dims i and i + rotary_dim // 2), angles read from the
   a single caller-provided ``[cos | sin]`` cache (``cos_sin_cache``),
   rows indexed by ``positions``.
-- index_q is stored as float8_e4m3fn: its only consumer (the fused indexer
-  scoring, ``indexer_score_topk``) wants fp8, so the quantization rides
-  along with the norm+rope store instead of a separate cast at the scoring
-  entry. The
-  store rounds through the input precision first (bf16 -> e4m3), which
-  reproduces the unfused pipeline's bits up to one e4m3 ULP.
+- index_q is rounded to the input precision. A5 casts that result to
+  float8_e4m3fn at the store. A3 keeps the rounded value for the subsequent
+  per-head INT8 quantization.
 - index_k / index_z keep the input dtype (Z is a bit-exact passthrough).
 
 ``rotary_dim`` follows the module convention (the number of rotated dims at
@@ -42,6 +39,8 @@ from __future__ import annotations
 
 import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
+
+from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 
 if HAS_TRITON:
     try:
@@ -481,6 +480,7 @@ def fused_indexer_qkz_norm_rope(
     rotary_dim: int,
     eps: float = 1e-6,
     q_norm_weight_bias: float = 1.0,
+    q_output_dtype: torch.dtype = torch.float8_e4m3fn,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fused Step5 sparse-indexer Q/K norm + RoPE with Z passthrough.
 
@@ -493,9 +493,9 @@ def fused_indexer_qkz_norm_rope(
     from a single caller-provided ``[cos | sin]`` cache
     (``cos_sin_cache``), rows indexed by ``positions``; ``rotary_dim`` is
     the rotated dim count and is converted to NeoX pairs internally.
-    Returns ``(index_q e4m3, index_k bf16, index_z bf16)``: the fp8
-    quantization of index_q rides along with the norm+rope store (its only
-    consumer, the fused indexer scoring, wants fp8).
+    Q defaults to E4M3FN; ``q_output_dtype=index_q.dtype`` preserves the
+    pre-quantization BF16/FP16 value for the separate A3 INT8 producer. K and
+    Z retain their input dtypes. Same-dtype Q output never executes an FP8 cast.
     """
     # ``rotary_dim`` follows the module convention: the number of rotated
     # dims at the head of each indexer head (sparse_indexer_rope_dim, e.g.
@@ -529,14 +529,19 @@ def fused_indexer_qkz_norm_rope(
             f"index_k and index_z must have shape ({tokens}, {num_k_heads * head_dim}), "
             f"got {tuple(index_k.shape)} and {tuple(index_z.shape)}"
         )
-    out_q = index_q.new_empty((tokens, num_q_heads * head_dim), dtype=torch.float8_e4m3fn)
+    if q_output_dtype != torch.float8_e4m3fn and (
+        q_output_dtype != index_q.dtype or q_output_dtype not in (torch.bfloat16, torch.float16)
+    ):
+        raise ValueError(f"Unsupported Step5 Q output dtype: {q_output_dtype}")
+    out_q = index_q.new_empty((tokens, num_q_heads * head_dim), dtype=q_output_dtype)
     out_k = index_k.new_empty((tokens, num_k_heads * head_dim))
     out_z = index_z.new_empty((tokens, num_k_heads * head_dim))
     if tokens == 0:
         return out_q, out_k, out_z
-    # index_q comes out pre-quantized to e4m3: its only consumer (the fused
-    # indexer scoring) wants fp8, so the quantization rides along with the
-    # norm+rope store instead of a separate cast at the scoring entry.
+    if get_current_hardware_profile().step5_indexer_dtype == "int8" and positions.dtype == torch.int64:
+        # A3 gather lowering accepts INT32 positions. Preserve caller metadata
+        # and keep this conversion on device; valid cache indices fit INT32.
+        positions = positions.to(torch.int32)
 
     grid = lambda meta: (
         min(

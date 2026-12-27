@@ -333,6 +333,22 @@ def test_minimax_m3_gbsa_bf16_softmax_precision_policy(device_type, expected_pre
     assert get_hardware_profile(device_type).minimax_m3_gbsa_bf16_softmax_precision == expected_precision
 
 
+@pytest.mark.parametrize(
+    "device_type,indexer_dtype,softmax_precision",
+    [
+        (AscendDeviceType.A2, "fp8", 1),
+        (AscendDeviceType.A3, "int8", 0),
+        (AscendDeviceType.A5, "fp8", 1),
+        (AscendDeviceType.A6, "fp8", 1),
+        (AscendDeviceType._310P, "fp8", 1),
+    ],
+)
+def test_step5_indexer_and_gbsa_policy(device_type, indexer_dtype, softmax_precision):
+    profile = get_hardware_profile(device_type)
+    assert profile.step5_indexer_dtype == indexer_dtype
+    assert profile.step5_gbsa_softmax_precision == softmax_precision
+
+
 def test_current_hardware_profile_uses_device_config() -> None:
     expected_profile = get_hardware_profile(get_device_config()._device_type)
 

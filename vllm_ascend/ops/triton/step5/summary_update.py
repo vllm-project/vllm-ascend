@@ -6,13 +6,18 @@ Adapted from the upstream Triton implementation in
 ``vllm.models.step5.nvidia.ops.summary_update``: the ring addressing is the
 upstream deterministic layout (one ring per request inside its KV block, slot
 = block_table[req] * rows_per_block + position % capacity), so the update
-kernels only store open-region rows and summarize closed regions. The FP8 e4m3
-summary store (``fp32 -> bfloat16 -> e4m3`` double rounding) is bit-identical
-on triton-ascend, verified against the torch reference.
+kernels only store open-region rows and summarize closed regions. A5 keeps
+the original FP8 store contract (``fp32 -> bfloat16 -> e4m3``). The A3 INT8
+path retains the BF16 summary rounding, then quantizes with an FP32 dynamic
+scale and stores that scale as FP16 in a separate padded region view.
+Hardware accuracy and performance of this INT8 path require NPU validation.
 """
 
 import torch
 from vllm.triton_utils import tl, triton
+
+from vllm_ascend.models.step5.summary_cache import SCALE_FP16_LANES, SCALE_STORAGE_BYTES
+from vllm_ascend.ops.triton.step5.quantization import dynamic_quantize_int8
 
 # Fixed Step5 DSA summary layout, shared by the kernels below (passed in as
 # constexpr) and their wrappers. The proxy head dim is 256 lanes; one 1 KiB
@@ -141,6 +146,7 @@ def _accumulate(numerator, denominator, maximum, key, z):
 @triton.jit
 def _store_summary(
     mean_ptr,
+    mean_scale_ptr,
     slot,
     dim,
     numerator,
@@ -150,16 +156,37 @@ def _store_summary(
     DENOMINATOR_FLOOR: tl.constexpr,
     MEAN_BLOCK_STRIDE: tl.constexpr,
     BLOCK_TOKENS: tl.constexpr,
+    MEAN_REGION_STRIDE: tl.constexpr,
+    SCALE_BLOCK_STRIDE: tl.constexpr,
+    SCALE_REGION_STRIDE: tl.constexpr,
+    SCALE_LANES: tl.constexpr,
+    INT8_SUMMARY: tl.constexpr,
 ):
     """Write the summary of the region holding KV ``slot``; summary blocks
     start ``MEAN_BLOCK_STRIDE`` bytes apart and hold ``BLOCK_TOKENS`` tokens."""
     summary = tl.div_rn(numerator, _maximum(denominator, DENOMINATOR_FLOOR)).to(tl.bfloat16)
-    summary_fp8 = summary.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
     # Slots and ring bases arrive as int64 (vLLM slot_mapping and the ring
     # metadata are int64 end to end); the cast only guards against a future
     # int32 buffer, whose late-block byte offsets could exceed 2 GiB.
-    address = slot.to(tl.int64) // BLOCK_TOKENS * MEAN_BLOCK_STRIDE + slot % BLOCK_TOKENS // REGION_SIZE * PROXY_DIM
-    tl.store(mean_ptr + address + dim, summary_fp8)
+    block = slot.to(tl.int64) // BLOCK_TOKENS
+    region = slot % BLOCK_TOKENS // REGION_SIZE
+    address = block * MEAN_BLOCK_STRIDE + region * MEAN_REGION_STRIDE
+    if INT8_SUMMARY:
+        # Keep a row axis like the query producer. A scalar reduction lowers
+        # division differently on A3 and can change half-way INT8 rounding.
+        quantized_row, scale_row = dynamic_quantize_int8(tl.reshape(summary, (1, PROXY_DIM)), AXIS=1)
+        quantized = tl.reshape(quantized_row, (PROXY_DIM,))
+        scale = tl.sum(scale_row, 0)
+        tl.store(mean_ptr + address + dim, quantized)
+        scale_address = block * SCALE_BLOCK_STRIDE + region * SCALE_REGION_STRIDE
+        # Each region owns an aligned, complete 32-byte scale block. Write it
+        # contiguously so scalar masked stores cannot introduce block locks.
+        scale_lanes = tl.arange(0, SCALE_LANES)
+        scale_values = tl.where(scale_lanes == 0, scale, 0.0).to(tl.float16)
+        tl.store(mean_scale_ptr + scale_address + scale_lanes, scale_values)
+    else:
+        summary_fp8 = summary.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+        tl.store(mean_ptr + address + dim, summary_fp8)
 
 
 @triton.jit
@@ -197,6 +224,7 @@ def _update_decode(
     positions_ptr,
     ring_base_ptr,
     mean_ptr,
+    mean_scale_ptr,
     ring_ptr,
     KEY_ROW_STRIDE: tl.constexpr,
     Z_ROW_STRIDE: tl.constexpr,
@@ -207,6 +235,11 @@ def _update_decode(
     REGION_SIZE: tl.constexpr,
     RING_ROW_ELEMENTS: tl.constexpr,
     DENOMINATOR_FLOOR: tl.constexpr,
+    MEAN_REGION_STRIDE: tl.constexpr,
+    SCALE_BLOCK_STRIDE: tl.constexpr,
+    SCALE_REGION_STRIDE: tl.constexpr,
+    SCALE_LANES: tl.constexpr,
+    INT8_SUMMARY: tl.constexpr,
 ):
     """Store an open-region row, or summarize the region this row closes.
 
@@ -241,6 +274,7 @@ def _update_decode(
             denominator = tl.sum(rweight, 0) + cweight
             _store_summary(
                 mean_ptr,
+                mean_scale_ptr,
                 slot,
                 dim,
                 numerator,
@@ -250,6 +284,11 @@ def _update_decode(
                 DENOMINATOR_FLOOR,
                 MEAN_BLOCK_STRIDE,
                 BLOCK_TOKENS,
+                MEAN_REGION_STRIDE,
+                SCALE_BLOCK_STRIDE,
+                SCALE_REGION_STRIDE,
+                SCALE_LANES,
+                INT8_SUMMARY,
             )
         else:
             ring_row = ring_ptr + (base.to(tl.int64) + position % RING_CAPACITY) * RING_ROW_ELEMENTS
@@ -259,13 +298,70 @@ def _update_decode(
 
 def summary_layout(mean: torch.Tensor) -> tuple[int, int]:
     """(bytes between blocks, tokens per block) of a ``[B, R, 256]`` cache."""
-    assert mean.stride(1) == PROXY_DIM and mean.stride(2) == 1
+    assert mean.stride(1) >= PROXY_DIM and mean.stride(2) == 1
     return mean.stride(0), mean.shape[1] * REGION_SIZE
 
 
-def update_decode(key, z, slots, positions, ring_base, mean, ring, capacity):
+def _summary_quantization_layout(mean: torch.Tensor, mean_scale: torch.Tensor | None):
+    """Validate cache metadata without reading device values.
+
+    INT8 summaries own one 32-byte FP16 scale block per region, including its
+    padding. The block must follow the INT8 vector in each row or live in
+    a disjoint scale buffer. Only the first scale is exposed; the remaining
+    lanes are zeroed on a close. FP8 callers keep their original layout.
+    """
+    if mean.ndim != 3 or mean.shape[-1] != PROXY_DIM or mean.stride(-1) != 1:
+        raise ValueError("Step5 summary cache must be [pages, regions, 256] with contiguous rows")
+    if mean.dtype == torch.uint8:
+        if mean_scale is not None:
+            raise ValueError("FP8 summary bytes do not take a scale cache")
+        return mean, mean.stride(1), 0, 0, False
+    if mean.dtype != torch.int8:
+        raise TypeError("Step5 summary cache must use uint8 FP8 bytes or int8 values")
+    if mean_scale is None or mean_scale.dtype != torch.float16:
+        raise ValueError("INT8 summary cache requires an FP16 mean_scale cache")
+    if mean_scale.shape != (*mean.shape[:2], 1) or mean_scale.device != mean.device:
+        raise ValueError("mean_scale must be [pages, regions, 1] on the summary device")
+    pages, regions, _ = mean.shape
+    page, row, _ = mean.stride()
+    scale_page, scale_row, scale_lane = mean_scale.stride()
+    mean_ptr, scale_ptr = mean.data_ptr(), mean_scale.data_ptr()
+    if scale_lane != 1 or scale_row < SCALE_FP16_LANES:
+        raise ValueError(f"Each summary region must own at least {SCALE_FP16_LANES} contiguous FP16 scale elements")
+    if scale_ptr % SCALE_STORAGE_BYTES or scale_page % SCALE_FP16_LANES or scale_row % SCALE_FP16_LANES:
+        raise ValueError(f"Summary scale blocks and page/region strides must be {SCALE_STORAGE_BYTES}-byte aligned")
+    if mean_ptr % SCALE_STORAGE_BYTES or page % SCALE_STORAGE_BYTES or row % SCALE_STORAGE_BYTES:
+        raise ValueError(f"INT8 summary rows and page/region strides must be {SCALE_STORAGE_BYTES}-byte aligned")
+    if row < PROXY_DIM or page < regions * row:
+        raise ValueError("INT8 summary pages and rows must not overlap")
+    if scale_page < regions * scale_row:
+        raise ValueError("Summary scale pages must not overlap")
+    if pages and regions:
+        itemsize = mean_scale.element_size()
+        scale_end = (pages - 1) * scale_page + (regions - 1) * scale_row + SCALE_FP16_LANES
+        if (mean_scale.storage_offset() + scale_end) * itemsize > mean_scale.untyped_storage().nbytes():
+            raise ValueError(f"mean_scale must include the final region's full {SCALE_STORAGE_BYTES}-byte block")
+        # A shared row is safe only when both views advance together in bytes
+        # and the entire scale store fits after the INT8 vector on every row.
+        interleaved = (
+            scale_page * itemsize == page
+            and scale_row * itemsize == row
+            and PROXY_DIM <= scale_ptr - mean_ptr <= row - SCALE_STORAGE_BYTES
+        )
+        if not interleaved:
+            mean_end = (pages - 1) * page + (regions - 1) * row + PROXY_DIM
+            if scale_ptr < mean_ptr + mean_end and mean_ptr < scale_ptr + scale_end * itemsize:
+                raise ValueError("Summary scale stores must not overlap INT8 data")
+    return mean_scale, row, scale_page, scale_row, True
+
+
+def update_decode(key, z, slots, positions, ring_base, mean, ring, capacity, *, mean_scale=None):
+    """Update one token per request; INT8 ``mean`` requires padded FP16 ``mean_scale``."""
     # num_warps=4 with fp fusion disabled is the launch configuration the
     # bit-exactness against the torch reference was verified with.
+    scale_ptr, region_stride, scale_block_stride, scale_region_stride, int8_summary = _summary_quantization_layout(
+        mean, mean_scale
+    )
     if slots.numel():
         _update_decode[(slots.numel(),)](
             key,
@@ -274,6 +370,7 @@ def update_decode(key, z, slots, positions, ring_base, mean, ring, capacity):
             positions,
             ring_base,
             mean,
+            scale_ptr,
             ring,
             key.stride(0),
             z.stride(0),
@@ -283,6 +380,11 @@ def update_decode(key, z, slots, positions, ring_base, mean, ring, capacity):
             REGION_SIZE,
             RING_ROW_ELEMENTS,
             DENOMINATOR_FLOOR,
+            region_stride,
+            scale_block_stride,
+            scale_region_stride,
+            SCALE_FP16_LANES,
+            int8_summary,
             num_warps=4,
             enable_fp_fusion=False,
         )
@@ -297,6 +399,7 @@ def _update_verify(
     seq_lens_ptr,
     ring_base_ptr,
     mean_ptr,
+    mean_scale_ptr,
     ring_ptr,
     KEY_ROW_STRIDE: tl.constexpr,
     KEY_DIM_STRIDE: tl.constexpr,
@@ -309,6 +412,11 @@ def _update_verify(
     REGION_SIZE: tl.constexpr,
     RING_ROW_ELEMENTS: tl.constexpr,
     DENOMINATOR_FLOOR: tl.constexpr,
+    MEAN_REGION_STRIDE: tl.constexpr,
+    SCALE_BLOCK_STRIDE: tl.constexpr,
+    SCALE_REGION_STRIDE: tl.constexpr,
+    SCALE_LANES: tl.constexpr,
+    INT8_SUMMARY: tl.constexpr,
 ):
     # One program per request: its rows update the same open region in order.
     request = tl.program_id(0)
@@ -341,6 +449,7 @@ def _update_verify(
                     )
                     _store_summary(
                         mean_ptr,
+                        mean_scale_ptr,
                         slot,
                         dim,
                         numerator,
@@ -350,12 +459,20 @@ def _update_verify(
                         DENOMINATOR_FLOOR,
                         MEAN_BLOCK_STRIDE,
                         BLOCK_TOKENS,
+                        MEAN_REGION_STRIDE,
+                        SCALE_BLOCK_STRIDE,
+                        SCALE_REGION_STRIDE,
+                        SCALE_LANES,
+                        INT8_SUMMARY,
                     )
             tl.debug_barrier()
 
 
-def update_verify(key, z, slots, query_start_loc, seq_lens, ring_base, mean, ring, capacity):
-    """Uniform MTP verify update; graph capturable, no host metadata."""
+def update_verify(key, z, slots, query_start_loc, seq_lens, ring_base, mean, ring, capacity, *, mean_scale=None):
+    """Uniform MTP verify update; INT8 ``mean`` requires padded FP16 ``mean_scale``."""
+    scale_ptr, region_stride, scale_block_stride, scale_region_stride, int8_summary = _summary_quantization_layout(
+        mean, mean_scale
+    )
     requests = seq_lens.shape[0]
     if requests:
         _update_verify[(requests,)](
@@ -366,6 +483,7 @@ def update_verify(key, z, slots, query_start_loc, seq_lens, ring_base, mean, rin
             seq_lens,
             ring_base,
             mean,
+            scale_ptr,
             ring,
             key.stride(0),
             key.stride(2),
@@ -377,6 +495,11 @@ def update_verify(key, z, slots, query_start_loc, seq_lens, ring_base, mean, rin
             REGION_SIZE,
             RING_ROW_ELEMENTS,
             DENOMINATOR_FLOOR,
+            region_stride,
+            scale_block_stride,
+            scale_region_stride,
+            SCALE_FP16_LANES,
+            int8_summary,
             num_warps=4,
             enable_fp_fusion=False,
         )
@@ -443,6 +566,7 @@ def _update_prefill(
     positions_ptr,
     ring_base_ptr,
     mean_ptr,
+    mean_scale_ptr,
     ring_ptr,
     POSITION_STRIDE: tl.constexpr,
     KEY_ROW_STRIDE: tl.constexpr,
@@ -457,6 +581,11 @@ def _update_prefill(
     RING_ROW_ELEMENTS: tl.constexpr,
     METADATA_WIDTH: tl.constexpr,
     DENOMINATOR_FLOOR: tl.constexpr,
+    MEAN_REGION_STRIDE: tl.constexpr,
+    SCALE_BLOCK_STRIDE: tl.constexpr,
+    SCALE_REGION_STRIDE: tl.constexpr,
+    SCALE_LANES: tl.constexpr,
+    INT8_SUMMARY: tl.constexpr,
 ):
     metadata = metadata_ptr + tl.program_id(0) * METADATA_WIDTH
     # Only a group holding its region's eighth row closes the region.
@@ -500,6 +629,7 @@ def _update_prefill(
         denominator = tl.sum(rweight, 0) + tl.sum(cweight, 0)
         _store_summary(
             mean_ptr,
+            mean_scale_ptr,
             region * REGION_SIZE,
             dim,
             numerator,
@@ -509,6 +639,11 @@ def _update_prefill(
             DENOMINATOR_FLOOR,
             MEAN_BLOCK_STRIDE,
             BLOCK_TOKENS,
+            MEAN_REGION_STRIDE,
+            SCALE_BLOCK_STRIDE,
+            SCALE_REGION_STRIDE,
+            SCALE_LANES,
+            INT8_SUMMARY,
         )
 
 
@@ -535,12 +670,17 @@ def _write_ring(
         tl.store(ring_ptr + slot * RING_ROW_ELEMENTS + PROXY_DIM + dim, z.to(tl.bfloat16))
 
 
-def update_prefill(key, z, metadata, positions, ring_base, ring_slots, mean, ring, capacity):
+def update_prefill(key, z, metadata, positions, ring_base, ring_slots, mean, ring, capacity, *, mean_scale=None):
     """Summarize the regions this step closes, then store open-region rows.
 
     Every ring read of the step precedes its writes, so a long chunk cannot
     overwrite open-region rows it still has to read.
+    INT8 ``mean`` requires FP16 ``mean_scale`` with one private 32-byte block
+    per region. Only the leading scale is logical data; padding is zeroed.
     """
+    scale_ptr, region_stride, scale_block_stride, scale_region_stride, int8_summary = _summary_quantization_layout(
+        mean, mean_scale
+    )
     rows = metadata.shape[0]
     if not rows:
         return
@@ -552,6 +692,7 @@ def update_prefill(key, z, metadata, positions, ring_base, ring_slots, mean, rin
         positions,
         ring_base,
         mean,
+        scale_ptr,
         ring,
         positions.stride(0),
         *strides,
@@ -562,6 +703,11 @@ def update_prefill(key, z, metadata, positions, ring_base, ring_slots, mean, rin
         RING_ROW_ELEMENTS,
         METADATA_WIDTH,
         DENOMINATOR_FLOOR,
+        region_stride,
+        scale_block_stride,
+        scale_region_stride,
+        SCALE_FP16_LANES,
+        int8_summary,
         num_warps=4,
         enable_fp_fusion=False,
     )
