@@ -425,6 +425,8 @@ class RecomputeScheduler(Scheduler):
                     # Check before removing the victim or invoking offload/recompute.
                     if not self._request_blocks_can_be_freed(preempted_req):
                         break
+                    if not vllm_version_is("0.35.0") and not self._connector_allows_preemption(preempted_req):
+                        break
 
                     if self.policy == SchedulingPolicy.PRIORITY:
                         # Record the index of the preemption victim to
@@ -1105,6 +1107,9 @@ class RecomputeScheduler(Scheduler):
                 }
             )
 
+        if self.ec_connector is not None and not vllm_version_is("0.35.0"):
+            self.encoder_cache_manager.evict_unreferenced(self.ec_connector.take_evictable_items())
+
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
         assert total_num_scheduled_tokens <= self.max_num_scheduled_tokens
@@ -1161,11 +1166,19 @@ class RecomputeScheduler(Scheduler):
             # new blocks. Resolve its current table only when the connector reads it.
             block_state_req_ids = set(num_scheduled_tokens)
             block_state_req_ids.update(req_id for req_id in boundary_state_offloads if req_id in self.requests)
-            kv_connector_block_state = KVConnectorBlockState(
-                req_ids=block_state_req_ids,
-                resolve_block_ids=self.kv_cache_manager.get_block_ids,
-                boundary_state_offloads=boundary_state_offloads,
-            )
+            if vllm_version_is("0.35.0"):
+                kv_connector_block_state = KVConnectorBlockState(
+                    req_ids=block_state_req_ids,
+                    resolve_block_ids=self.kv_cache_manager.get_block_ids,
+                    boundary_state_offloads=boundary_state_offloads,
+                )
+            else:
+                kv_connector_block_state = KVConnectorBlockState(
+                    req_ids=block_state_req_ids,
+                    resolve_block_ids=self.kv_cache_manager.get_block_ids,
+                    boundary_state_offloads=boundary_state_offloads,
+                    has_inflight_sync_kv_loads=bool(self._sync_kv_load_blocks),
+                )
 
         schedule_metadata.update(take_step_cache_operations(self))
 

@@ -15,15 +15,17 @@ import vllm_ascend.vllm_ascend_C  # type: ignore[import-untyped]  # noqa: E402,F
 
 enable_custom_op()
 
+from vllm.v1.kv_cache_layout import KVCacheLayout  # noqa: E402
+
 from vllm_ascend.models.qwen4_exp.c8_formats import (  # noqa: E402
     INT8_C8_SCALE_MIN,
     QSAInt8C8Spec,
     qsa_int8_c8_indexer_cache_views,
     quantize_qsa_rows,
 )
-from vllm_ascend.models.qwen4_exp.cache_config import make_qsa_int8_c8_kernel_page_cache  # noqa: E402
 from vllm_ascend.models.qwen4_exp.gbsa import qsa_int8_c8_attention  # noqa: E402
 from vllm_ascend.models.qwen4_exp.lightning_indexer import qsa_select_paged_tokens_lightning_v2  # noqa: E402
+from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_metadata_inputs import prepare_qli_metadata_inputs  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import prepare_qli_query  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.qsa import qsa_compress_groups_with_ratio  # noqa: E402
@@ -32,6 +34,7 @@ from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_kv_rows import store_qsa_c8_k
 from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_rows import store_qsa_c8_rows  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.union_cache import materialize_prepared_pages  # noqa: E402
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton  # noqa: E402
+from vllm_ascend.worker.v2.attn_utils import create_cache_component_views  # noqa: E402
 
 pytestmark = pytest.mark.skipif(
     not get_current_hardware_profile().supports(HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION),
@@ -56,13 +59,13 @@ def _dense_ref(query, kc, vc, ks, table, lengths, v_scale):
     return out
 
 
-@pytest.mark.parametrize("layout", ["BLNHC", "BLHNC"])
+@pytest.mark.parametrize("layout", ["LBNHC", "LBHNC"])
 @torch.inference_mode()
 def test_qwen4_exp_c8_end_to_end(layout: str) -> None:
     init_device_properties_triton()
     torch.manual_seed(2)
     rows, heads, dim = 2, 2, 256
-    hnd = layout == "BLHNC"
+    hnd = layout == "LBHNC"
 
     # 1. Query quantization and QLI preparation operators
     query = torch.randn(rows, 16, dim, dtype=torch.bfloat16, device="npu")
@@ -88,13 +91,16 @@ def test_qwen4_exp_c8_end_to_end(layout: str) -> None:
     # 2. Strided-slot INT8 KV and indexer paged cache writes
     spec = QSAInt8C8Spec(block_size=128, num_kv_heads=heads, head_size=dim, head_size_v=dim, dtype=torch.int8)
     pitch = 128 * heads * (2 * dim + 4)
-    kc, vc, ks = make_qsa_int8_c8_kernel_page_cache(
-        torch.zeros(4 * pitch, dtype=torch.uint8, device="npu"),
-        spec=spec,
+    shapes, dtypes = AscendQSABackend.get_runtime_shapes_and_dtypes(
+        spec,
         num_blocks=4,
-        storage_offset=0,
+        layout=KVCacheLayout[layout],
+    )
+    kc, vc, ks = create_cache_component_views(
+        torch.zeros(4 * pitch, dtype=torch.uint8, device="npu"),
+        shapes,
+        dtypes,
         block_stride=pitch,
-        kv_cache_layout=layout,
     )
     v_scale = torch.rand(heads, dim, device="npu") * 0.01 + 0.01
     k_in = torch.randn(512, heads, dim, dtype=torch.bfloat16, device="npu")

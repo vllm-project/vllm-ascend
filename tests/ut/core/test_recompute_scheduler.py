@@ -333,6 +333,48 @@ def test_schedule_does_not_preempt_when_blocks_cannot_be_reused(policy, pending_
     assert not output.recomputed_reqs
 
 
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Connector preemption veto is a vLLM main scheduler hook")
+@pytest.mark.parametrize("policy", [SchedulingPolicy.FCFS, SchedulingPolicy.PRIORITY])
+def test_schedule_does_not_preempt_when_connector_vetoes_in_flight_send(policy):
+    scheduler = _make_schedule_test_scheduler()
+    requests = [create_request(request_id=i) for i in (1, 2)]
+    for request in requests:
+        scheduler.add_request(request)
+    output = scheduler.schedule()
+    scheduler.update_from_output(output, create_model_runner_output(requests))
+    scheduler.policy = policy
+    scheduler.defer_block_free = True
+    scheduler.processed_step_seq = 0
+    for request in requests:
+        request.last_sched_seq = 0
+    connector = MagicMock()
+    connector.has_pending_block_frees.return_value = False
+    connector.can_preempt.return_value = False
+    scheduler.connector = connector
+    original_running = list(scheduler.running)
+    original_blocks = [scheduler.kv_cache_manager.get_block_ids(r.request_id) for r in requests]
+    victim = (
+        max(scheduler.running, key=lambda r: (r.priority, r.arrival_time))
+        if policy == SchedulingPolicy.PRIORITY
+        else scheduler.running[-1]
+    )
+
+    with (
+        patch.object(scheduler.kv_cache_manager, "allocate_slots", return_value=None),
+        patch.object(scheduler, "_preempt_or_recompute") as preempt,
+    ):
+        output = scheduler.schedule()
+
+    preempt.assert_not_called()
+    connector.update_state_before_preempt.assert_not_called()
+    connector.can_preempt.assert_called_once_with(victim.request_id)
+    assert scheduler.running == original_running
+    assert [scheduler.kv_cache_manager.get_block_ids(r.request_id) for r in requests] == original_blocks
+    assert all(r.status == RequestStatus.RUNNING for r in requests)
+    assert not output.num_scheduled_tokens
+    assert not output.recomputed_reqs
+
+
 @pytest.mark.parametrize("resume_with_retained_kv", [False, True])
 def test_schedule_waits_for_encoder_cache_on_running_and_resumed_requests(resume_with_retained_kv):
     scheduler = _make_schedule_test_scheduler()
