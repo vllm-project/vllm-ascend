@@ -4,7 +4,9 @@ import os
 import platform
 import shutil
 import subprocess
+import uuid
 from collections import defaultdict
+from typing import Any
 
 import psutil
 import regex as re
@@ -22,6 +24,13 @@ MIN_CPUS_PER_NPU = 5  # 2(IRQ) + 1(main, at least 1 CPU) + 1(acl) + 1(release) =
 MIN_CPUS_PER_NPU_WITHOUT_IRQ = 3  # 1(main, at least 1 CPU) + 1(acl) + 1(release)
 PHYSICAL_CPUS_PER_CLUSTER = 8
 ALLOWED_CPUS_PATH = "/proc/self/status"
+
+
+# Kept for backward compatibility with existing tests that patch this module
+# attribute. Runtime logic reads os.environ lazily in get_visible_devices()
+# unless this attribute has been explicitly patched.
+_UNSET_VISIBLE_DEVICES = object()
+ASCEND_RT_VISIBLE_DEVICES: Any = _UNSET_VISIBLE_DEVICES
 
 TOPO_AFFINITY_MODE = CPUBindingMode.TOPO_AFFINITY.value
 GLOBAL_SLICE_MODE = CPUBindingMode.GLOBAL_SLICE.value
@@ -59,7 +68,13 @@ def get_visible_devices() -> list[int] | None:
     Returns ``None`` when the variable is unset, empty, or contains no integer
     ids (e.g. CANN UUIDs), so callers do not intersect with an empty set.
     """
-    raw = os.environ.get("ASCEND_RT_VISIBLE_DEVICES")
+    # Honour an explicit patch of the legacy module attribute (used by existing
+    # unit tests); otherwise read the environment at call time so runtime
+    # device-id narrowing after import is visible to CPU binding.
+    if ASCEND_RT_VISIBLE_DEVICES is _UNSET_VISIBLE_DEVICES:
+        raw = os.environ.get("ASCEND_RT_VISIBLE_DEVICES")
+    else:
+        raw = ASCEND_RT_VISIBLE_DEVICES
     if raw is None or not raw.strip():
         return None
     devices: list[int] = []
@@ -68,7 +83,14 @@ def get_visible_devices() -> list[int] | None:
         if not item:
             continue
         if not item.isdigit():
-            logger.warning("[cpu_bind] ignoring non-integer ASCEND_RT_VISIBLE_DEVICES entry: %r", item)
+            try:
+                uuid.UUID(item)
+            except ValueError:
+                logger.warning("[cpu_bind] ignoring non-integer ASCEND_RT_VISIBLE_DEVICES entry: %r", item)
+            else:
+                # CANN accepts UUIDs (e.g. Ascend Device Plugin on Kubernetes);
+                # they are valid device identifiers but cannot be mapped to ints.
+                logger.debug("[cpu_bind] ignoring UUID ASCEND_RT_VISIBLE_DEVICES entry: %r", item)
             continue
         devices.append(int(item))
     return devices or None

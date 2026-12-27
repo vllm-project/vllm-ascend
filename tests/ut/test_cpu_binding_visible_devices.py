@@ -1,3 +1,4 @@
+import logging
 import os
 from unittest.mock import patch
 
@@ -46,6 +47,30 @@ def test_get_visible_devices_ignores_uuid_entries():
 def test_get_visible_devices_mixed_uuid_and_integer():
     with patch.dict(os.environ, {"ASCEND_RT_VISIBLE_DEVICES": "1, 550e8400-e29b-41d4-a716-446655440000"}):
         assert cpu_binding.get_visible_devices() == [1]
+
+
+def test_get_visible_devices_uuid_logs_debug_not_warning(caplog):
+    with (
+        caplog.at_level(logging.DEBUG),
+        patch.dict(os.environ, {"ASCEND_RT_VISIBLE_DEVICES": "550e8400-e29b-41d4-a716-446655440000"}),
+    ):
+        assert cpu_binding.get_visible_devices() is None
+    assert any(record.levelno == logging.DEBUG and "UUID" in record.message for record in caplog.records)
+    assert not any(record.levelno >= logging.WARNING and "UUID" in record.message for record in caplog.records)
+
+
+def test_get_visible_devices_honors_legacy_module_attribute_patch():
+    """Existing unit tests patch the module attribute instead of os.environ."""
+    with (
+        patch.dict(os.environ, {"ASCEND_RT_VISIBLE_DEVICES": "0"}),
+        patch.object(cpu_binding, "ASCEND_RT_VISIBLE_DEVICES", None),
+    ):
+        assert cpu_binding.get_visible_devices() is None
+    with (
+        patch.dict(os.environ, {"ASCEND_RT_VISIBLE_DEVICES": "0"}),
+        patch.object(cpu_binding, "ASCEND_RT_VISIBLE_DEVICES", "1,5"),
+    ):
+        assert cpu_binding.get_visible_devices() == [1, 5]
 
 
 def test_get_running_npus_reads_visible_devices_after_import():
