@@ -497,6 +497,13 @@ def qsa_select_paged_tokens_lightning_v2(
         if int8_quantized
         else int(getattr(attn_metadata, "qsa_num_live_tokens", attn_metadata.num_actual_tokens))
     )
+    async_li = getattr(attn_metadata, "_async_li_meta", None) if not quant_mode else None
+    if async_li is not None:
+        attn_metadata._async_li_meta = None
+        async_meta, async_evt = async_li
+        torch.npu.current_stream().wait_event(async_evt)
+        if metadata is None and rows == prepared_rows:
+            metadata = async_meta
     if metadata is None or rows != prepared_rows:
         metadata = metadata_op(q_in.shape[1], 1, _HEAD_DIM, block_topk, batch_size=requests, **meta_kwargs, **common)
     if (

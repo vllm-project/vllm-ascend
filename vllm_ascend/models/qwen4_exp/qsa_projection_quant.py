@@ -3,6 +3,7 @@
 """Call-local sharing of compatible INT8 or MXFP8 QSA activation quantization."""
 
 import torch
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 
 from vllm_ascend.ops.linear import AscendQKVParallelLinear, AscendReplicatedLinear
 from vllm_ascend.ops.linear_op import CustomReplicatedOp
@@ -50,6 +51,28 @@ def can_reuse_qsa_dynamic_quant(main, side) -> bool:
         schemes[0].group_size == schemes[1].group_size
         and schemes[0].dynamic_mx_quant_scale_alg == schemes[1].dynamic_mx_quant_scale_alg
     )
+
+
+def can_fuse_qsa_bf16_qkv_indexer_projection(main, side) -> bool:
+    """Allow stacked QKV + Indexer QK projection for unquantized BF16 QSA (MTP)."""
+    if (
+        type(main) is not AscendQKVParallelLinear
+        or type(side) is not AscendReplicatedLinear
+        or main.custom_op is not None
+        or (side.custom_op is not None and type(side.custom_op) is not CustomReplicatedOp)
+        or getattr(main, "gather_output", False)
+        or not main.return_bias
+        or not side.return_bias
+        or main.bias is not None
+        or side.bias is not None
+    ):
+        return False
+    if not (
+        isinstance(main.quant_method, UnquantizedLinearMethod)
+        and isinstance(side.quant_method, UnquantizedLinearMethod)
+    ):
+        return False
+    return main.params_dtype == torch.bfloat16 and side.params_dtype == torch.bfloat16
 
 
 def can_fuse_qsa_qkv_indexer_projection(main, side) -> bool:

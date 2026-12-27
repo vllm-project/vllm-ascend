@@ -1,0 +1,9 @@
+pr: 26683
+entries:
+  - category: performance
+    text: >-
+      Qwen4Exp MTP decoding on Ascend skips unused rows in the first draft
+      MLP, fuses eligible BF16 projections and overlaps sparse attention
+      metadata preparation with decoding. Atlas A3 uses TLA for supported
+      BF16 row selection. Eligible single-layer drafters skip the MLP and
+      BF16 sparse attention queries on cache-only prefill chunks.

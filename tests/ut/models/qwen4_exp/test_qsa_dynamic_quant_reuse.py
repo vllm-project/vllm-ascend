@@ -34,6 +34,10 @@ class AscendW8A8MXFP8DynamicLinearMethod:
     dynamic_mx_quant_scale_alg = 0
 
 
+class UnquantizedLinearMethod:
+    pass
+
+
 class AscendLinearMethod:
     quant_method: Any
 
@@ -48,6 +52,7 @@ class AscendQKVParallelLinear:
 
     def __init__(self, width=8):
         self.quant_method = AscendLinearMethod()
+        self.params_dtype = torch.bfloat16
         self.gather_output = False
         self.custom_op = None
         self.return_bias = True
@@ -284,3 +289,29 @@ def test_mxfp_packed_projection_rejects_empty_weights(projection, empty_axis):
     side.weight = torch.empty(shape, dtype=torch.float8_e4m3fn, device="meta")
     side.weight_scale = torch.empty((shape[0], shape[1] // 32), dtype=torch.uint8, device="meta")
     assert not projection.can_fuse_qsa_mxfp8_qkv_indexer_projection(main, side)
+
+
+@pytest.mark.parametrize(
+    "incompatible",
+    [None, "custom_replicated_ok", "quantized", "fp16", "gather_output", "bias", "custom_main", "subclass"],
+)
+def test_bf16_packed_projection_contract(projection, incompatible):
+    main, side = AscendQKVParallelLinear(), AscendReplicatedLinear()
+    main.quant_method = UnquantizedLinearMethod()
+    side.quant_method = UnquantizedLinearMethod()
+    if incompatible == "custom_replicated_ok":
+        side.custom_op = CustomReplicatedOp()
+    elif incompatible == "quantized":
+        side.quant_method = AscendLinearMethod()
+    elif incompatible == "fp16":
+        side.params_dtype = torch.float16
+    elif incompatible == "gather_output":
+        main.gather_output = True
+    elif incompatible == "bias":
+        main.bias = torch.zeros(8, dtype=torch.bfloat16)
+    elif incompatible == "custom_main":
+        main.custom_op = object()
+    elif incompatible == "subclass":
+        main.__class__ = type("DerivedQKV", (AscendQKVParallelLinear,), {})
+    expected = incompatible in (None, "custom_replicated_ok")
+    assert projection.can_fuse_qsa_bf16_qkv_indexer_projection(main, side) is expected
