@@ -749,6 +749,23 @@ def test_layerwise_offload_budget_uses_one_block_backing(monkeypatch, backend, s
     assert LAYERWISE_REUSE_BACKING_BYTES not in runtime.kv_transfer_config.kv_connector_extra_config
 
 
+def test_projected_placement_is_independent_of_previous_grouping(monkeypatch):
+    runtime = make_runtime()
+    groups = [make_cache_group(["layer.a", "layer.b"], generic_specs()["layer.a"])]
+    projected = [make_cache_group(["layer.b"], generic_specs()["layer.b"])]
+    # After projection both predicates match. The first placement rule must
+    # win even if the second rule handled grouping on this builder.
+    first = builder_module.KVCacheLayoutPolicy("first", Mock(return_value=None), Mock(return_value=True), Mock())
+    second = builder_module.KVCacheLayoutPolicy("second", Mock(return_value=groups), Mock(return_value=True), Mock())
+    monkeypatch.setattr(builder_module, "_get_layout_policies", lambda: (first, second))
+    monkeypatch.setattr(builder_module, "_attach_transfer_and_speculation_metadata", lambda _, config: config)
+    reused = AscendKVCacheConfigBuilder()
+    reused.get_kv_cache_groups(runtime, builder_inputs(generic_specs()), resolve_dcp_interleave=False)
+    for builder in (reused, AscendKVCacheConfigBuilder()):
+        assert builder.get_kv_cache_config_from_groups(runtime, projected, 4) is first.place_groups.return_value
+    second.place_groups.assert_not_called()
+
+
 def test_glm_next_layout_takes_precedence_over_ascend_grouping(monkeypatch):
     specs = generic_specs()
     sentinel = [make_cache_group(["layer.a"], specs["layer.a"])]

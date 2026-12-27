@@ -702,6 +702,52 @@ def test_bind_ascend_kv_caches_shares_layer_views_for_copy_and_transfer():
     assert raw["layer.0"] is page
 
 
+def test_component_plane_overlap_is_indexed_once_per_binding():
+    from vllm_ascend.attention import kv_cache_interface as cache
+
+    decisions = {}
+    pages = torch.empty(2, 64, dtype=torch.uint8)
+
+    class Backend:
+        @staticmethod
+        def bind_kv_cache(layer, page, spec, config):
+            decisions[layer.layer_name] = cache.can_use_component_planes(pages, config, layer)
+
+    groups = [
+        SimpleNamespace(layer_names=names, kv_cache_specs=dict.fromkeys(names, object()))
+        for names in (["a", "b"], [], ["c"])
+    ]
+    tensors = [
+        SimpleNamespace(layers=["a", "b"], offset=0, layer_stride=64),
+        SimpleNamespace(layers=["c"], offset=64, layer_stride=64),
+    ]
+    config = SimpleNamespace(kv_cache_groups=groups, kv_cache_tensors=tensors)
+    context = {
+        name: SimpleNamespace(layer_name=name, kv_cache=pages.view(2, 1, 1, 64), get_attn_backend=lambda: Backend)
+        for name in ("a", "b", "c")
+    }
+    with patch.object(
+        cache, "_compute_cross_group_slot_overlaps", wraps=cache._compute_cross_group_slot_overlaps
+    ) as index:
+        cache.bind_ascend_kv_caches(context, config)
+        assert decisions == {"a": True, "b": False, "c": False}
+        assert index.call_count == 1
+        tensors[1].offset = 128
+        cache.bind_ascend_kv_caches(context, config)
+        assert decisions == {"a": True, "b": True, "c": True}
+        assert index.call_count == 2
+    tensors[1].offset = 64
+    assert not cache.can_use_component_planes(pages, config, SimpleNamespace())
+
+    with (
+        patch.object(Backend, "bind_kv_cache", side_effect=RuntimeError("binding failed")),
+        pytest.raises(RuntimeError, match="binding failed"),
+    ):
+        cache.bind_ascend_kv_caches(context, config)
+    tensors[1].offset = 128
+    assert cache.can_use_component_planes(pages, config, context["b"])
+
+
 def test_layout_policies_use_single_priority_order():
     from vllm_ascend.models.kv_cache_config_builder import _get_layout_policies
 
