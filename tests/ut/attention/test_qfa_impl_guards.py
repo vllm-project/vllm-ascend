@@ -54,6 +54,7 @@ def test_supported_config_passes():
     ("device_type", "mode"),
     [
         (AscendDeviceType.A3, "direct"),
+        (AscendDeviceType.A3, "flat"),
         (AscendDeviceType.A3, "strided"),
         (AscendDeviceType.A3, "fp16"),
         (AscendDeviceType.A3, "legacy"),
@@ -97,7 +98,9 @@ def test_qfa_output_buffer(device_type, mode):
     )
     dtype = torch.float16 if mode == "fp16" else torch.bfloat16
     buffers = [torch.full(query.shape, -1, dtype=dtype) for _ in range(2)]
-    if mode == "strided":
+    if mode == "flat":
+        buffers = [buf.flatten(1) for buf in buffers]
+    elif mode == "strided":
         buffers = [torch.full((4, 2, 256), -1, dtype=dtype)[:, :, ::2] for _ in buffers]
 
     with (

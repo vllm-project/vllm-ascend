@@ -483,7 +483,7 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
                 **options,
             )
             if attn_out is not target:
-                target.copy_(attn_out.view(num_tokens, self.num_heads, self.head_size))
+                target.copy_(attn_out.view_as(target))
             return output
 
     def _qfa_block_table(self, attn_metadata, batch_size: int) -> torch.Tensor:
