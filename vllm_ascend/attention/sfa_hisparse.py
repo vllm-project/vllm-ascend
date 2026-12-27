@@ -134,15 +134,16 @@ def build_hisparse_prefill_staging_plan(
     staging_block_capacity: int,
     first_request: int = 0,
 ) -> AscendHiSparsePrefillStagingPlan:
-    request_offset = {"first_request": first_request}
-    plan = build_core_prefill_plan(block_table, seq_lens, block_size, staging_block_capacity, **request_offset)
+    plan = build_core_prefill_plan(
+        block_table, seq_lens, block_size, staging_block_capacity, first_request=first_request
+    )
     return AscendHiSparsePrefillStagingPlan(
         block_table=plan.block_table,
         row_ids=plan.row_ids,
         dst_rows=plan.dst_rows,
         miss_mask=plan.miss_mask,
         block_size=plan.block_size,
-        **request_offset,
+        first_request=first_request,
     )
 
 
