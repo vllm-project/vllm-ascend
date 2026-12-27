@@ -47,8 +47,49 @@ def test_dspine2_capture_restores_communicator(monkeypatch, fail):
     cls = ascend.AscendDSpine2Speculator.graph_manager_cls
     assert issubclass(cls, ascend.AscendGraphManagerMixin)
     with pytest.raises(RuntimeError, match="capture failed") if fail else nullcontext():
-        object.__new__(cls).capture_draft(object())
+        object.__new__(cls).capture_draft(Mock(_qsa_layers={}, _gdn_layers={}))
     assert events == ["enter", "capture", "exit"]
+
+
+@pytest.mark.skipif(not hasattr(upstream, "DSpine2GraphManager"), reason="Requires vLLM DSpine2 draft graphs")
+@pytest.mark.parametrize("replace", ["key", "value", "k_scale", "v_scale", "table", "state"])
+def test_dspine2_graph_declines_rebound_c8_storage(monkeypatch, replace):
+    from contextlib import nullcontext
+
+    from vllm_ascend.worker.v2.spec_decode.dspine import speculator as ascend
+
+    cache = [torch.zeros(2, 128, 1, 256, dtype=torch.int8) for _ in range(2)]
+    cache.append(torch.ones(2, 1, 128, 1))
+    attn = SimpleNamespace(
+        qsa_kv_format=QSAKVCacheFormat.INT8_C8, kv_cache=cache, fa_v=SimpleNamespace(scale=torch.ones(1, 256))
+    )
+    tables = [torch.ones(2, 4, dtype=torch.int32)]
+    state = [None, torch.ones(2, 32)]
+    worker = Mock(
+        _qsa_layers={23: attn},
+        _gdn_layers={34: SimpleNamespace(kv_cache=state)},
+        _kv_group_by_qsa_lid={23: 0},
+        block_tables=SimpleNamespace(input_block_tables=tables),
+    )
+    monkeypatch.setattr(ascend, "communicator_switch", nullcontext)
+    monkeypatch.setattr(upstream.DSpine2GraphManager, "capture_draft", Mock())
+    replay = Mock(return_value=True)
+    monkeypatch.setattr(upstream.DSpine2GraphManager, "replay_draft", replay)
+    manager = object.__new__(ascend.DSpine2AclGraphManager)
+    manager.capture_draft(worker)
+    tables[0].zero_()
+    assert manager.replay_draft(2, {})
+    if replace == "v_scale":
+        attn.fa_v.scale = attn.fa_v.scale.clone()
+    elif replace == "table":
+        tables[0] = tables[0].clone()
+    elif replace == "state":
+        state[1] = state[1].clone()
+    else:
+        index = ["key", "value", "k_scale"].index(replace)
+        cache[index] = cache[index].clone()
+    assert not manager.replay_draft(2, {})
+    replay.assert_called_once()
 
 
 @pytest.mark.skipif(not hasattr(upstream, "DSpine2Speculator"), reason="Requires vLLM DSpine2 support")
