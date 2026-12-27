@@ -280,7 +280,6 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
 
         Keep the native manager policy through grouping and PP projection.
         """
-        self._active_layout_policy: KVCacheLayoutPolicy | None = None
         shared_groups = _get_shared_backing_groups(vllm_config, kv_cache_spec)
         if shared_groups is not None:
             groups = shared_groups
@@ -303,7 +302,6 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         for policy in _get_layout_policies():
             groups = policy.get_groups(vllm_config, configs, default_groups)
             if groups is not None:
-                self._active_layout_policy = policy
                 return groups
 
         groups = _get_kimi_k3_dspark_mixed_kv_cache_groups(configs)
@@ -333,14 +331,10 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                 config = super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
                 return _attach_transfer_and_speculation_metadata(vllm_config, config)
             config = None
-            active_policy = getattr(self, "_active_layout_policy", None)
-            if active_policy is not None and active_policy.matches_groups(vllm_config, kv_cache_groups):
-                config = active_policy.place_groups(vllm_config, kv_cache_groups, num_blocks)
-            else:
-                for policy in _get_layout_policies():
-                    if policy.matches_groups(vllm_config, kv_cache_groups):
-                        config = policy.place_groups(vllm_config, kv_cache_groups, num_blocks)
-                        break
+            for policy in _get_layout_policies():
+                if policy.matches_groups(vllm_config, kv_cache_groups):
+                    config = policy.place_groups(vllm_config, kv_cache_groups, num_blocks)
+                    break
             if config is None and (pools := _get_native_replicated_draft_pools(kv_cache_groups)) is not None:
                 config = self._place_native_replicated_draft_pools(vllm_config, kv_cache_groups, pools, num_blocks)
             if config is None:

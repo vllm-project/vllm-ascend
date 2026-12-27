@@ -5,6 +5,7 @@ import inspect
 import math
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
@@ -399,14 +400,19 @@ def _resolve_page_layout(page: torch.Tensor, config=None) -> KVCacheLayout:
     return KVCacheLayout.LBHNC if page.stride(1) >= page.stride(2) else KVCacheLayout.LBNHC
 
 
-def _has_cross_group_slot_overlap(config, layer_name: str | None) -> bool:
-    """Return True when a layer's physical slot is overlaid by another cache group."""
-    if len(getattr(config, "kv_cache_groups", ())) <= 1:
-        return False
-    group_by_layer = {name: gid for gid, group in enumerate(config.kv_cache_groups) for name in group.layer_names}
-    target_group = group_by_layer.get(layer_name) if layer_name is not None else None
+_ACTIVE_SLOT_OVERLAPS: ContextVar[tuple[Any, frozenset[str], frozenset[str], bool] | None] = ContextVar(
+    "_ACTIVE_SLOT_OVERLAPS", default=None
+)
+
+
+def _compute_cross_group_slot_overlaps(config) -> tuple[frozenset[str], frozenset[str], bool]:
+    """Compute layers whose physical slot is overlaid by another cache group in O(N)."""
+    groups = getattr(config, "kv_cache_groups", ())
+    if len(groups) <= 1:
+        return frozenset(), frozenset(), False
+    group_by_layer = {name: gid for gid, group in enumerate(groups) for name in group.layer_names}
     slots: dict[int, set[int]] = {}
-    layer_slots: list[int] = []
+    layer_slots: dict[str, list[int]] = {}
     for tensor in getattr(config, "kv_cache_tensors", ()):
         for idx, name in enumerate(tensor.layers):
             gid = group_by_layer.get(name)
@@ -414,11 +420,30 @@ def _has_cross_group_slot_overlap(config, layer_name: str | None) -> bool:
                 continue
             slot = tensor.offset + idx * tensor.layer_stride
             slots.setdefault(slot, set()).add(gid)
-            if name == layer_name:
-                layer_slots.append(slot)
-    if layer_name is not None and target_group is not None:
-        return any(len(slots[slot]) > 1 for slot in layer_slots)
-    return any(len(gids) > 1 for gids in slots.values())
+            layer_slots.setdefault(name, []).append(slot)
+    overlapping_slots = {slot for slot, gids in slots.items() if len(gids) > 1}
+    if not overlapping_slots:
+        return frozenset(group_by_layer), frozenset(), False
+    overlapping_layers = frozenset(
+        name for name, owned_slots in layer_slots.items() if any(slot in overlapping_slots for slot in owned_slots)
+    )
+    return frozenset(group_by_layer), overlapping_layers, True
+
+
+def _has_cross_group_slot_overlap(config, layer_name: str | None) -> bool:
+    """Return True when a layer's physical slot is overlaid by another cache group."""
+    if len(getattr(config, "kv_cache_groups", ())) <= 1:
+        return False
+    cached = _ACTIVE_SLOT_OVERLAPS.get()
+    if cached is not None and cached[0] is config:
+        known_layers, overlapping_layers, has_any = cached[1], cached[2], cached[3]
+    else:
+        known_layers, overlapping_layers, has_any = _compute_cross_group_slot_overlaps(config)
+    if not has_any:
+        return False
+    if layer_name is None or layer_name not in known_layers:
+        return True
+    return layer_name in overlapping_layers
 
 
 def resolve_connector_kv_caches(
@@ -483,41 +508,46 @@ def bind_ascend_kv_caches(
     Core retains the raw pages. Connectors resolve transfer views from the
     current layer bindings at registration time.
     """
-    for group in kv_cache_config.kv_cache_groups:
-        for name, spec in group.kv_cache_specs.items():
-            layer = forward_context.get(name)
-            if layer is None:
-                continue
-            page = getattr(layer, "kv_cache", None)
-            if not (isinstance(page, torch.Tensor) and page.ndim == 4):
-                continue
-            backend = layer.get_attn_backend()
-            bind = getattr(backend, "bind_kv_cache", None)
-            if bind is None:
-                continue
-            if (
-                vllm_config is not None
-                and isinstance(spec, AscendGQASpec)
-                and not getattr(spec, "contiguous_cache_components", False)
-            ):
-                from vllm_ascend.attention.utils import requires_contiguous_pa_kv_cache
+    known_layers, overlapping_layers, has_any = _compute_cross_group_slot_overlaps(kv_cache_config)
+    token = _ACTIVE_SLOT_OVERLAPS.set((kv_cache_config, known_layers, overlapping_layers, has_any))
+    try:
+        for group in kv_cache_config.kv_cache_groups:
+            for name, spec in group.kv_cache_specs.items():
+                layer = forward_context.get(name)
+                if layer is None:
+                    continue
+                page = getattr(layer, "kv_cache", None)
+                if not (isinstance(page, torch.Tensor) and page.ndim == 4):
+                    continue
+                backend = layer.get_attn_backend()
+                bind = getattr(backend, "bind_kv_cache", None)
+                if bind is None:
+                    continue
+                if (
+                    vllm_config is not None
+                    and isinstance(spec, AscendGQASpec)
+                    and not getattr(spec, "contiguous_cache_components", False)
+                ):
+                    from vllm_ascend.attention.utils import requires_contiguous_pa_kv_cache
 
-                if requires_contiguous_pa_kv_cache(layer, vllm_config, spec):
-                    spec = replace(spec, contiguous_cache_components=True)
-            bind(layer, page, spec, kv_cache_config)
-            bound = getattr(layer, "kv_cache", None)
-            if (
-                record_copy_views is not None
-                and isinstance(bound, tuple)
-                and len(bound) > 1
-                and not getattr(spec, "store_on_host", False)
-                and (
-                    getattr(spec, "contiguous_cache_components", False)
-                    or uses_contiguous_cache_components(backend, spec)
-                )
-                and all(isinstance(t, torch.Tensor) and t.device == page.device for t in bound)
-            ):
-                record_copy_views[id(page)] = bound
+                    if requires_contiguous_pa_kv_cache(layer, vllm_config, spec):
+                        spec = replace(spec, contiguous_cache_components=True)
+                bind(layer, page, spec, kv_cache_config)
+                bound = getattr(layer, "kv_cache", None)
+                if (
+                    record_copy_views is not None
+                    and isinstance(bound, tuple)
+                    and len(bound) > 1
+                    and not getattr(spec, "store_on_host", False)
+                    and (
+                        getattr(spec, "contiguous_cache_components", False)
+                        or uses_contiguous_cache_components(backend, spec)
+                    )
+                    and all(isinstance(t, torch.Tensor) and t.device == page.device for t in bound)
+                ):
+                    record_copy_views[id(page)] = bound
+    finally:
+        _ACTIVE_SLOT_OVERLAPS.reset(token)
 
 
 def can_use_component_planes(pages: torch.Tensor, config, layer) -> bool:
