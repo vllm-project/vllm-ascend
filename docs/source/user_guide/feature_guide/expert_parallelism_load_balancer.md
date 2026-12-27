@@ -51,9 +51,10 @@ The following table summarizes the code paths supported by EPLB. W8A8 is covered
 | W8A8 / W8A8 Dynamic | Enabled | Uses persistent per-expert weight and scale tensors. |
 | W4A8 | Enabled | Uses persistent per-expert weight, scale, and scale-bias tensors. |
 | W4A4 MXFP | Enabled | 950PR&950DT Products; keeps native ND expert tensors. |
+| Block-wise FP8 (`fp8_mode: "mxfp8"`) | Conditional | On Ascend 950, EPLB moves the converted MXFP8 expert weights in NZ format and the scales in ND format. Each expert reduction dimension must contain an even number of complete MX groups. |
 | W8A8 MXFP | Enabled | 950PR&950DT Products; keeps native ND expert tensors. |
 | W4A8 MXFP | Enabled | 950PR&950DT Products; moves per-expert MXFP4 weight lists in NZ layout (scales stay ND). |
-| FP8 (block-wise) | Rejected | The expert-weight layout does not support EPLB movement; startup fails with `EPLB is not supported ...`. |
+| Block-wise FP8 (`fp8_mode: "native"`) | Rejected | Native block-wise FP8 is incompatible with EPLB and CANN MegaMoE. Use `fp8_mode: "mxfp8"` for EPLB. |
 | W4A16 | Rejected | The expert-weight layout does not support EPLB movement; startup fails with `EPLB is not supported ...`. |
 | W4A16 MXFP | Rejected | The expert-weight layout does not support EPLB movement; startup fails with `EPLB is not supported ...`. |
 
@@ -63,14 +64,12 @@ of hardware generation.
 
 #### When enabling EPLB prevents startup
 
-In the following two cases on 950PR and 950DT, CANN MegaMoE works with EPLB off. With the same model, weights, and parallel configuration, enabling EPLB **causes a startup error and the service exits without falling back to another mode**.
+On 950PR and 950DT, check the following weight constraints before enabling EPLB.
 
 | Affected configuration | EPLB mode | Why startup fails | Workaround |
 | --- | --- | --- | --- |
-| Block-wise FP8 checkpoint converted to MXFP8 at load time (`fp8_mode="mxfp8"`) | Dynamic and static | The framework checks the block-wise FP8 loader before conversion and raises `EPLB is not supported`. | To use both features, load an EPLB-compatible W8A8 MXFP checkpoint directly. To keep the original checkpoint, disable EPLB. Setting `enable_fused_mc2=0` alone does not resolve the error. |
+| Block-wise FP8 converted to MXFP8 with incomplete or unpaired MX groups | Dynamic and static | EPLB requires paired scales and cannot fall back to BF16. | Choose a parallel layout where each rank's `w13` and `w2` reduction dimensions are multiples of twice the MX group size (64 elements for groups of 32). |
 | W4A4 MXFP on builds without [#25594](https://github.com/vllm-project/vllm-ascend/pull/25594) | Dynamic only | Dynamic EPLB tries to register batched weights for expert migration after CANN MegaMoE has released them. Static EPLB skips this step. | Upgrade to a build with the fix. Until then, use a matching static snapshot to keep CANN MegaMoE or manually set `enable_fused_mc2=0` to keep dynamic EPLB. |
-
-The first row applies only to block-wise FP8 converted at load time. Native block-wise FP8 (`fp8_mode="native"`) cannot use CANN MegaMoE even with EPLB off.
 
 #### CANN MegaMoE settings you can keep
 
@@ -102,7 +101,7 @@ The table lists common configurations you can use with EPLB. For W4A4 MXFP with 
   <tbody style="background-color: rgba(128, 128, 128, 0.12)">
     <tr>
       <th scope="row" style="vertical-align: middle">950PR<br>950DT</th>
-      <td>Directly loaded MXFP (W8A8, W4A8, or W4A4)</td><td align="center">✅</td><td align="center">Conditional</td>
+      <td>Directly loaded MXFP (W8A8, W4A8, or W4A4) or block-wise FP8 converted to MXFP8 with paired scales</td><td align="center">✅</td><td align="center">Conditional</td>
     </tr>
   </tbody>
   <tbody>

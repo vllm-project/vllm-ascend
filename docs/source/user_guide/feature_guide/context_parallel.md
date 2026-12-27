@@ -102,10 +102,10 @@ With PCP enabled, O-projection weight sharding is on by default for SFA-PCP O-pr
 #### Speculative Decoding
 
 PCP supports MTP with MLA, SFA, and DeepSeek-V4 DSA models, Eagle3 with
-GQA models, and DSpark with SFA, Kimi-K3, DeepSeek-V4 DSA, and DeepSeek-V4.1 DSA models. The target
-model runs with the configured PCP topology, while the draft model is replicated on every PCP rank
-and runs with a logical PCP size of `1`. Configure PCP only for the target
-model. DFlash and DFlash2 also use a replicated draft with logical PCP size `1`.
+GQA models, and DSpark with SFA, Kimi-K3, DeepSeek-V4 DSA, and DeepSeek-V4.1 DSA models.
+Configure PCP only for the target model. Sharded MTP drafts use the target
+model's PCP partition for prefill. Replicated drafts such as DFlash and
+DFlash2 run on every PCP rank with a logical PCP size of `1`.
 DFlash2 candidate selection merges the target LM head's vocabulary shards across
 both PCP and TP before computing the global candidate TopK.
 For replicated DFlash/DFlash2 with `TP=1` and `DP=1`, keep EPLB disabled.
@@ -122,6 +122,30 @@ vllm serve <mtp-capable-mla-model> \
     --enforce-eager \
     --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}'
 ```
+
+##### PCP with MTP and FULL_DECODE_ONLY
+
+PCP with MTP and `FULL_DECODE_ONLY` on Ascend 950 supports GLM-5.4.
+Eligible decode batches use full graphs. Sharded MTP draft prefill runs
+in eager mode with this setting.
+
+For example, to serve GLM-5.4 on 16 devices with TP1, PCP8, DP2 and expert
+parallelism, add the following options to the launch command on both nodes.
+
+```bash
+--tensor-parallel-size 1 \
+--prefill-context-parallel-size 8 \
+--pipeline-parallel-size 1 \
+--data-parallel-size 2 \
+--enable-expert-parallel \
+--dtype bfloat16 --kv-cache-dtype auto \
+--enable-chunked-prefill --no-enable-prefix-caching \
+--speculative-config '{"method":"mtp","num_speculative_tokens":5,"enforce_eager":false}' \
+--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+```
+
+This example uses PP1 and DCP1. PCP partitions prefill tokens and assigns
+decode requests to individual PCP ranks, so concurrency affects utilization.
 
 ##### Eagle3 with GQA
 

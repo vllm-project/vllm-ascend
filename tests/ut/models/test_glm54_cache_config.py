@@ -107,14 +107,11 @@ def make_groups(config, specs):
     return make_builder(config).get_kv_cache_groups(config, make_layer_configs(specs))
 
 
-@pytest.mark.skipif(
-    not hasattr(KVCacheConfigBuilder, "filter_kv_cache_layouts"),
-    reason="vLLM 0.35.0 resolves layouts before consulting the platform builder",
-)
 @pytest.mark.parametrize(
     "requested,expected", [(None, KVCacheLayout.LBNHC), ("LBHNC", KVCacheLayout.LBHNC), ("BLHNC", KVCacheLayout.BLHNC)]
 )
-def test_init_cache_with_source_layout(monkeypatch, requested, expected):
+@pytest.mark.parametrize("dcp_size", [1, 4])
+def test_init_cache_with_source_layout(monkeypatch, requested, expected, dcp_size):
     config = make_config(expected)
     assert type(make_builder(config)) is AscendKVCacheConfigBuilder
     config.kv_transfer_config = None
@@ -124,13 +121,16 @@ def test_init_cache_with_source_layout(monkeypatch, requested, expected):
     config.max_in_flight_tokens = 256
     config.model_config.original_max_model_len = config.model_config.max_model_len
     config.parallel_config.pipeline_parallel_size = 1
-    config.parallel_config.tensor_parallel_size = 1
+    config.parallel_config.tensor_parallel_size = dcp_size
+    config.parallel_config.decode_context_parallel_size = dcp_size
     monkeypatch.setattr(
         current_platform, "get_kv_cache_config_builder_cls", NPUPlatform.get_kv_cache_config_builder_cls
     )
     monkeypatch.setattr(vllm_envs, "VLLM_KV_CACHE_LAYOUT", requested)
 
     specs = make_specs(layers=1, loop_layers=())
+    indexer = "model.layers.0.indexer"
+    specs[indexer] = replace(specs[indexer], sfa_dcp_replicated_indexer_size=dcp_size)
     main = specs["model.layers.0.attn"]
     backends = config.model_config.hf_text_config.get_ascend_mla_backends()
     source = SimpleNamespace(
@@ -144,27 +144,44 @@ def test_init_cache_with_source_layout(monkeypatch, requested, expected):
     window = LoopKVCache(source, "model.layers.1.attn", 128, config)
     layers = make_layer_configs(specs)
     layers[window.layer_name] = window.get_kv_cache_config(config)
-    assert layers[window.layer_name].spec is main
+    window_spec = layers[window.layer_name].spec
+    # Without a builder filter, Core resolves the source layout before grouping.
+    if dcp_size == 1 or not hasattr(KVCacheConfigBuilder, "filter_kv_cache_layouts"):
+        assert window_spec is main
+    else:
+        assert window_spec == replace(main, dcp_sharded=False)
+    assert window_spec.page_size_bytes == main.page_size_bytes
+    backends = (*backends, window.get_attn_backend())
     layouts = [[layout.name for layout in get_supported_kv_cache_layouts(backends)]]
     assert all(backend.supported_kv_cache_layouts() is None for backend in backends)
     assert resolve_kv_cache_layout(config, layouts, layers.values()) is expected
 
     groups = kv_cache_planning.get_global_kv_cache_groups(config, [layers])
-    cost = sum(spec.page_size_bytes for spec in specs.values())
+    budget = 16 * sum(spec.page_size_bytes for spec in specs.values())
     if expected == KVCacheLayout.BLHNC:
         with pytest.raises(ValueError, match="BLHNC"):
-            kv_cache_planning.plan_kv_cache(config, [layers], [16 * cost], groups)
+            make_builder(config).get_kv_cache_config_from_groups(config, groups, num_blocks=16)
         return
-    _, (plan,) = kv_cache_planning.plan_kv_cache(config, [layers], [16 * cost], groups)
+    if hasattr(kv_cache_planning, "plan_kv_cache"):
+        _, (plan,) = kv_cache_planning.plan_kv_cache(config, [layers], [budget], groups)
+        assert plan.kv_cache_layout == expected.name
+    else:
+        (plan,) = kv_cache_planning.get_kv_cache_configs(config, [layers], [budget], groups)
     full, sliding = plan.kv_cache_groups
-    assert full.dcp_sharded == sliding.dcp_sharded == main.dcp_sharded
+    assert full.dcp_sharded
+    assert sliding.dcp_sharded == (dcp_size == 1)
+    assert sliding.kv_cache_specs[window.layer_name] == replace(main, dcp_sharded=sliding.dcp_sharded)
     assert sliding.manager_cls is SlidingWindowManager
     assert full.source_layers == {window.layer_name: source.layer_name}
-    assert plan.kv_cache_layout == expected.name
     assert plan.num_blocks == 16
     assert plan.kv_cache_tensors[0].layers == [source.layer_name]
     assert plan.kv_cache_tensors[-1].layers == [window.layer_name]
-    assert plan.kv_cache_tensors[0].offset == plan.kv_cache_tensors[-1].offset == 0
+    first, last = plan.kv_cache_tensors[0], plan.kv_cache_tensors[-1]
+    assert first.offset == last.offset == 0
+    assert first.layer_stride == last.layer_stride > 0
+    assert first.block_stride == last.block_stride > 0
+    assert first.block_stride == main.page_size_bytes
+    assert first.layer_stride == plan.num_blocks * main.page_size_bytes
     caches = allocate_plan(monkeypatch, config, plan, expected)
     for main_view, window_view in zip(caches[source.layer_name], caches[window.layer_name], strict=True):
         assert main_view.data_ptr() == window_view.data_ptr()
@@ -177,17 +194,23 @@ def test_glm54_rejects_block_outer_layout_before_worker_allocation():
         make_builder(config).get_kv_cache_config_from_groups(config, groups, num_blocks=8)
 
 
-@pytest.mark.skipif(
-    not hasattr(KVCacheConfigBuilder, "filter_kv_cache_layouts"),
-    reason="vLLM 0.35.0 resolves layouts before consulting the platform builder",
-)
-def test_replicated_draft_keeps_default_layout_restrictions():
+def test_replicated_draft_keeps_default_layout_restrictions(monkeypatch):
     config = make_config()
-    specs = make_specs(layers=1, loop_layers=())
+    config.parallel_config.decode_context_parallel_size = 4
+    config.kv_transfer_config = None
+    config.cache_config.kv_cache_layout = None
+    config.cache_config.enable_extensible_kv_cache = False
+    monkeypatch.setattr(
+        current_platform, "get_kv_cache_config_builder_cls", NPUPlatform.get_kv_cache_config_builder_cls
+    )
+    monkeypatch.setattr(vllm_envs, "VLLM_KV_CACHE_LAYOUT", None)
+    specs = make_specs(layers=1, loop_layers=(0,))
+    if hasattr(KVCacheConfigBuilder, "filter_kv_cache_layouts"):
+        specs["model.layers.0.loop_kv"] = replace(specs["model.layers.0.attn"], dcp_sharded=False)
     specs["model.layers.1.attn"] = replace(specs["model.layers.0.attn"], dcp_sharded=False, is_draft=True)
     layers = tuple(make_layer_configs(specs).values())
     with pytest.raises(ValueError, match="block-outer"):
-        make_builder(config).filter_kv_cache_layouts(config, [KVCacheLayout.LBNHC], layers)
+        resolve_kv_cache_layout(config, [["LBNHC"]], layers)
 
 
 def test_native_pages_and_indexer_ownership_survive_grouping():
@@ -368,8 +391,9 @@ def test_grouping_depends_on_retention_and_not_registration_order():
     assert set(groups[2].layer_names) == {"model.layers.3.loop_kv"}
 
 
-def allocate_worker_cache(monkeypatch, specs, num_blocks, layout=KVCacheLayout.LBNHC):
+def allocate_worker_cache(monkeypatch, specs, num_blocks, layout=KVCacheLayout.LBNHC, dcp_size=1):
     config = make_config(layout)
+    config.parallel_config.decode_context_parallel_size = dcp_size
     config.kv_transfer_config = None
     builder = make_builder(config)
     groups = builder.get_kv_cache_groups(config, make_layer_configs(specs))
@@ -415,7 +439,8 @@ def test_mtp_cache_is_distinct_from_the_same_numbered_target_window(monkeypatch,
 
 
 @pytest.mark.parametrize("layout", [KVCacheLayout.LBNHC, KVCacheLayout.LBHNC])
-def test_shared_backings_preserve_live_first_pass_pages(monkeypatch, layout):
+@pytest.mark.parametrize("dcp_size", [1, 4])
+def test_shared_backings_preserve_live_first_pass_pages(monkeypatch, layout, dcp_size):
     sizes = []
 
     def allocate(size, alignment, device):
@@ -423,7 +448,12 @@ def test_shared_backings_preserve_live_first_pass_pages(monkeypatch, layout):
         return torch.zeros(size, dtype=torch.int8)
 
     monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", allocate)
-    caches = allocate_worker_cache(monkeypatch, make_specs(), 8, layout)
+    specs = make_specs()
+    if dcp_size > 1 and hasattr(KVCacheConfigBuilder, "filter_kv_cache_layouts"):
+        for name, spec in specs.items():
+            if name.endswith(".loop_kv"):
+                specs[name] = replace(spec, dcp_sharded=False)
+    caches = allocate_worker_cache(monkeypatch, specs, 8, layout, dcp_size)
     assert sizes == [983040 * 8]
     main = caches["model.layers.0.attn"]
     window = caches["model.layers.2.loop_kv"]
