@@ -79,6 +79,16 @@ def set_extra_cleanup(monkeypatch, enabled: bool, *, weight_nz_mode: int = 0) ->
     monkeypatch.setattr(worker_module, "get_ascend_config", lambda: config)
 
 
+def test_release_camem_pools_on_sleep_worker_shutdown(monkeypatch, worker):
+    allocator = MagicMock()
+    monkeypatch.setattr(worker_module.CaMemAllocator, "instance", allocator)
+    worker.vllm_config.model_config.enable_sleep_mode = True
+
+    worker._release_camem_pools()
+
+    allocator.release_pools.assert_called_once_with()
+
+
 def names(calls) -> list[str]:
     return [name for name, _, _ in calls.mock_calls]
 

@@ -115,7 +115,7 @@ from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
 from vllm_ascend.observability.runtime_guard.hooks import runtime_guard_idle_step
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
-from vllm_ascend.platform import NPUPlatform, _force_fx_aot_cache
+from vllm_ascend.platform import NPUPlatform, _force_fx_aot_cache, graph_offload_requested
 from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
 from vllm_ascend.utils import (
     check_ascend_device_type,
@@ -390,7 +390,13 @@ class NPUWorker(GPUWorker):
 
     def sleep(self, level: int = 1) -> None:
         rl_config = get_ascend_config().rl_config
-        if rl_config.enabled and rl_config.sleep_mode_extra_cleanup:
+        cleanup_enabled = rl_config.enabled and rl_config.sleep_mode_extra_cleanup
+        if cleanup_enabled and graph_offload_requested(self.vllm_config):
+            logger.warning_once(
+                "ACL graph offload takes precedence over rl_config.sleep_mode_extra_cleanup. "
+                "Ignoring extra cleanup to preserve captured ACL graphs and HCCL communicators."
+            )
+        elif cleanup_enabled:
             self.synchronize_device()
             self._extra_cleanup_pending = True
             self.sleep_wakeup_manager.sleep()
@@ -512,12 +518,28 @@ class NPUWorker(GPUWorker):
         state = getattr(getattr(self, "model_runner", None), "eplb_state", None)
         if isinstance(state, AscendEplbState):
             state.close()
-        super().shutdown()
+        try:
+            super().shutdown()
+        finally:
+            self._release_camem_pools()
         # All runners must release their graphs before the static kernel barrier.
         if self._static_kernel_runtime_initialized:
             self._release_static_kernel_runtime()
         if engram_error is not None:
             raise engram_error
+
+    def _release_camem_pools(self) -> None:
+        """Release every CaMem pool before this worker can be reused in-process."""
+        model_config = getattr(getattr(self, "vllm_config", None), "model_config", None)
+        if not getattr(model_config, "enable_sleep_mode", False):
+            return
+        allocator = CaMemAllocator.instance
+        if allocator is None:
+            return
+        try:
+            allocator.release_pools()
+        except Exception:
+            logger.exception("Failed to release CaMem pools during worker shutdown")
 
     def _release_static_kernel_runtime(self) -> None:
         world_group = get_world_group()
