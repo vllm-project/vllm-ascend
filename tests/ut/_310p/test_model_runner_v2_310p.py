@@ -1009,8 +1009,7 @@ def test_adjust_kernel_block_sizes_rejects_incompatible_physical_blocks():
         _adjust_kernel_block_sizes([96], [128])
 
 
-@pytest.mark.parametrize(("n", "capacity"), [(1, 1), (3, 4), (4, 4), (32, 32), (33, 64), (64, 64)])
-def test_single_decode_gathers_current_slots_and_clears_padding(n, capacity):
+def _token_input_runner(n, capacity):
     runner = object.__new__(NPUModelRunner310V2)
     runner.req_states = SimpleNamespace(
         last_sampled_tokens=torch.arange(n + 1).view(-1, 1),
@@ -1026,11 +1025,38 @@ def test_single_decode_gathers_current_slots_and_clears_padding(n, capacity):
     runner.input_buffers = SimpleNamespace(input_ids=torch.full((capacity,), -1, dtype=torch.int32))
     runner.input_ids_cpu = torch.empty(capacity)
     runner.next_prefill_tokens_cpu = torch.empty(capacity)
+    return runner
+
+
+@pytest.mark.parametrize(("n", "capacity"), [(1, 1), (3, 4), (4, 4), (32, 32), (33, 64), (64, 64)])
+def test_single_decode_gathers_current_slots_and_clears_padding(n, capacity):
+    runner = _token_input_runner(n, capacity)
     for slots in (torch.arange(n), torch.arange(n, 0, -1)):
         runner._prepare_token_inputs_cpu(
             slots.numpy(), np.arange(n + 1), np.zeros(n), {}, [str(i) for i in range(n)], capacity
         )
         assert runner.input_buffers.input_ids.tolist() == slots.tolist() + [0] * (capacity - n)
+
+
+@pytest.mark.parametrize("k", [1, 2, 3])
+def test_prefix_tail_never_reads_drafts_from_reused_history(k):
+    runner = _token_input_runner(2, 8)
+    states = runner.req_states
+    states.all_token_ids = SimpleNamespace(cpu=torch.tensor([[1, 2, 3, 4, 5], [6, 7, 91, 92, 93]]))
+    states.next_prefill_tokens = torch.empty(8)
+    states.draft_tokens = torch.tensor([[11, 12, 13], [0, 0, 0]])[:, :k].contiguous()
+    for attr in ("_draft_positions", "_draft_src"):
+        setattr(runner, attr, model_runner_module.CpuGpuBuffer(8, dtype=torch.int64, device="cpu", pin_memory=False))
+    runner._prepare_token_inputs_cpu(
+        np.array([1, 0]),
+        np.array([0, k + 1, 2 * (k + 1)]),
+        np.array([2, 1]),
+        {"tail": [-1] * k, "decode": [-1] * k},
+        ["tail", "decode"],
+        8,
+    )
+    expected = [7] + [0] * k + [0] + [11, 12, 13][:k]
+    assert runner.input_buffers.input_ids.tolist() == expected + [0] * (8 - len(expected))
 
 
 @pytest.mark.parametrize(

@@ -1238,15 +1238,18 @@ class NPUModelRunner310V2(NPUModelRunner):
             if num_computed < prefill_len:
                 needs_host_copy = True
                 has_prefill = True
-                self.input_ids_cpu[start:end].copy_(
-                    self.req_states.all_token_ids.cpu[req_idx, num_computed : num_computed + end - start]
+                # A prefix hit can leave one prompt token followed by padded
+                # drafts. History past prefill_len may belong to a former request.
+                prompt_count = min(prefill_len - num_computed, end - start)
+                next_position = num_computed + prompt_count
+                self.input_ids_cpu[start : start + prompt_count].copy_(
+                    self.req_states.all_token_ids.cpu[req_idx, num_computed:next_position]
                 )
-                next_position = num_computed + end - start
                 if next_position < prefill_len:
                     self.next_prefill_tokens_cpu[req_idx] = self.req_states.all_token_ids.cpu[req_idx, next_position]
-                continue
-
-            if end > start:
+                if start + prompt_count == end:
+                    continue
+            elif end > start:
                 decode_req_indices.append(req_idx)
                 decode_input_indices.append(start)
             drafts = draft_tokens_map.get(req_ids[batch_idx], ())
@@ -1254,9 +1257,9 @@ class NPUModelRunner310V2(NPUModelRunner):
                 # Patch drafts on device: a host gather here costs a full stream
                 # drain (sync D2H) at the head of every decode step.
                 needs_host_copy = True
-                draft_count = min(len(drafts), end - start - 1)
+                draft_count = min(len(drafts), end - start - max(1, prefill_len - num_computed))
                 for spec_idx in range(draft_count):
-                    draft_positions.append(start + 1 + spec_idx)
+                    draft_positions.append(end - draft_count + spec_idx)
                     draft_src.append(req_idx * num_spec + spec_idx)
 
         live = int(query_start_loc_np[idx_mapping_np.size])
