@@ -778,13 +778,22 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         )
         self.next_layer_to_submit = 1
 
+    @property
+    def _is_stacked_pcp_dcp(self) -> bool:
+        return self.pcp_size > 1 and self.dcp_size > 1
+
     def _is_layerwise_save_leader(self) -> bool:
         """Elect the writer for the backend's KV layout."""
+        # stacked PCP+DCP: one DCP shard, one KV pool key
+        if self._is_stacked_pcp_dcp:
+            if self.dcp_size == self.pcp_size:
+                # num_kvcache_replica = PCP * put_step / DCP = put_step, so "% put_step"
+                # tp_rank % put_step: Which TP replica am I among these identical KV copies?
+                # dcp_rank % put_step: Which TP replica is elected to save this dcp_rank shard?
+                return self.tp_rank % self.put_step == self.dcp_rank % self.put_step
+            # DCP = PCP x TP: no duplicated KV cache; each rank writes its own key.
+            return True
         if self.use_block_key_layerwise:
-            if self.dcp_size > 1 and self.pcp_size > 1:
-                if self.dcp_size == self.pcp_size:
-                    return self.tp_rank % self.put_step == self.dcp_rank % self.put_step
-                return True
             return self.tp_rank % self.put_step < self.dcp_size
 
         if self.dcp_size <= 1:
@@ -798,12 +807,18 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             return True
         return self.tp_rank == min(peers)
 
+    def _group_uses_dcp_keys(self, group_id: int) -> bool:
+        layerwise_keys = getattr(self, "layerwise_keys", None)
+        if layerwise_keys is not None:
+            return layerwise_keys.uses_dcp_keys(group_id)
+        return self.dcp_size > 1
+
     def _is_layerwise_save_owner(self, group_id: int = 0) -> bool:
         if not is_kv_save_role(self.kv_role, self.save_decode_cache):
             return False
 
-        # With PCP, the block mask selects a writer among the KV replicas.
-        if self.pcp_size > 1 and self.dcp_size == 1:
+        # With PCP, the block mask selects a writer among replicas that share keys.
+        if self.pcp_size > 1 and not self._group_uses_dcp_keys(group_id):
             return True
 
         # KVPP owners persist disjoint layer shards; every owner saves.
@@ -817,7 +832,12 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         return self._is_layerwise_save_leader() or self.group_uses_align_state[group_id]
 
     def _layerwise_save_mask(self, keys: Iterable[str], group_id: int = 0) -> list[bool] | None:
-        if self.pcp_size == 1 or self.dcp_size > 1 or self.use_kvpp or group_id in self.sharded_mamba_group_ids:
+        if (
+            self.pcp_size == 1
+            or self._group_uses_dcp_keys(group_id)
+            or self.use_kvpp
+            or group_id in self.sharded_mamba_group_ids
+        ):
             return None
         tp_replicas = 1 if self.group_uses_align_state[group_id] else self.put_step
         writer_count = self.pcp_size * tp_replicas
