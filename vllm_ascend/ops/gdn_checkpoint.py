@@ -11,7 +11,7 @@ from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule_checkpoint
-from vllm_ascend.utils import get_mamba_cache_mode
+from vllm_ascend.utils import get_mamba_cache_mode, vllm_version_is
 
 GDN_CHECKPOINT_ALIGNMENT = 64
 
@@ -256,12 +256,23 @@ def run_gdn_checkpoint_prefill(layer, metadata, raw_qkv, q, k, v, g, beta, initi
     if checkpoint is not None:
         # Ascend's conv state is [page, history, channel]; the shared exporter
         # accepts [page, channel, history]. Preserve its padded page strides.
-        layer._checkpoint_exporter.export(
-            checkpoint,
-            raw_qkv=raw_qkv,
-            conv_state=layer.kv_cache[0].transpose(-1, -2),
-            recurrent_checkpoint=states,
-            recurrent_state=layer.kv_cache[1],
-            cu_seqlens=cu_seqlens,
-        )
+        if vllm_version_is("0.36.0"):
+            layer._checkpoint_exporter.export(
+                checkpoint,
+                raw_qkv=raw_qkv,
+                conv_state=layer.kv_cache[0].transpose(-1, -2),
+                recurrent_checkpoint=states,
+                recurrent_state=layer.kv_cache[1],
+                cu_seqlens=cu_seqlens,
+            )
+        else:
+            layer._checkpoint_exporter.export(
+                checkpoint,
+                raw_qkv=raw_qkv,
+                conv_state=layer.kv_cache[0].transpose(-1, -2),
+                recurrent_checkpoint=states,
+                recurrent_state=layer.kv_cache[1],
+                cu_seqlens=cu_seqlens,
+                trackers=layer.kv_cache[-1] if layer.use_replayssm else None,
+            )
     return output, final_state

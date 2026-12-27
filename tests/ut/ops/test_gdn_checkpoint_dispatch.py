@@ -76,6 +76,7 @@ def test_checkpoint_export_uses_metadata_and_cache_dtype(monkeypatch, creates_ch
     )
     layer = SimpleNamespace(
         _ascend_checkpoint_workspace=workspace,
+        use_replayssm=False,
         kv_cache=(torch.empty(2, 3, 4), torch.empty(2, 2, 8, 4, dtype=torch.bfloat16)),
         _checkpoint_exporter=SimpleNamespace(export=Mock()),
     )
@@ -83,7 +84,15 @@ def test_checkpoint_export_uses_metadata_and_cache_dtype(monkeypatch, creates_ch
     monkeypatch.setattr(gdn_checkpoint, "chunk_gated_delta_rule_checkpoint", backend)
     raw = torch.empty(128, 4)
     result, state = gdn_checkpoint.run_gdn_checkpoint_prefill(
-        layer, metadata, raw, *(torch.empty(1) for _ in range(5)), initial
+        layer,
+        metadata,
+        raw,
+        torch.empty(1),
+        torch.empty(1),
+        torch.empty(1),
+        torch.empty(1),
+        torch.empty(1),
+        initial,
     )
     assert result is output
     torch.testing.assert_close(state, final.transpose(-1, -2))

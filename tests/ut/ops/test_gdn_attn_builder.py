@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, is_dataclass, replace
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import Mock, patch, sentinel
 
 import pytest
@@ -1951,7 +1952,9 @@ def test_adaptive_mixed_batch_rejects_cpu_fused_layout():
     builder.num_spec = 3
     builder.speculative_config = SimpleNamespace(enable_adaptive_verification=True)
     with patch.object(ascend_gdn_attn_builder, "prepare_gdn", side_effect=AssertionError("CPU layout is unsafe")):
-        assert builder._build_fused_metadata(SimpleNamespace(num_reqs=3), None, None, 2, 3, ()) is None
+        assert (
+            builder._build_fused_metadata(SimpleNamespace(num_reqs=3), None, None, 2, 3, (0, 0, 0, 0, 0, None)) is None
+        )
 
 
 @pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
@@ -3016,7 +3019,7 @@ def test_adaptive_fused_descriptors_keep_prepared_conv_indices():
     native_lengths = torch.tensor([0, 9, 0], dtype=torch.int32)
 
     AscendGDNAttentionMetadataBuilder._attach_spec_decode_metadata(
-        builder, metadata, native_lengths, prepared_conv_indices
+        cast(Any, builder), metadata, native_lengths, prepared_conv_indices
     )
 
     spec = metadata.spec_decode_metadata
@@ -3051,6 +3054,7 @@ def test_forward_core_uses_checkpoint_recurrence_for_cold_and_cache_hit_prefills
         num_v_heads=1,
         tp_size=1,
         activation=True,
+        use_replayssm=False,
         conv1d=SimpleNamespace(bias=None),
         kv_cache=(torch.empty(2, 3, 384), torch.zeros(2, 1, 128, 128, dtype=torch.bfloat16)),
         _ascend_checkpoint_workspace=torch.empty_like(initial),
@@ -3081,7 +3085,7 @@ def test_forward_core_uses_checkpoint_recurrence_for_cold_and_cache_hit_prefills
     monkeypatch.setattr(ascend_gdn, "_get_fla_gdn_prefill_op", alternative)
     output = torch.empty(4, 1, 128, dtype=torch.bfloat16)
 
-    AscendGatedDeltaNetAttention._forward_core(layer, qkv, torch.empty(4, 1), torch.empty(4, 1), output)
+    AscendGatedDeltaNetAttention._forward_core(cast(Any, layer), qkv, torch.empty(4, 1), torch.empty(4, 1), output)
 
     gating.assert_called_once()
     assert gating.call_args.kwargs["output_raw_beta"] is False
@@ -3173,6 +3177,8 @@ def test_glm_hisparse_finalizes_follower_conv_after_state_writes(queue_indices):
     ]
     updates.append(lambda: leader.finalize_followers(list(zip(followers, results))))
     for f in followers:
+        assert f._conv_output_buffer is not None
+        assert f._spec_conv_indices is not None
         f.spec_state_indices_tensor.fill_(-99)
         f._conv_output_buffer.fill_(7)
         f._spec_conv_indices.fill_(-1)
@@ -3180,6 +3186,8 @@ def test_glm_hisparse_finalizes_follower_conv_after_state_writes(queue_indices):
         leader.graph_state_updater.apply(updates)
     batch_zero.assert_called_once()
     for f, res, tbl in zip(followers, results, tables):
+        assert f._conv_output_buffer is not None
+        assert f._spec_conv_indices is not None
         conv = res.spec_decode_metadata.spec_causal_conv1d
         assert conv.output_buffer is f._conv_output_buffer and torch.count_nonzero(f._conv_output_buffer) == 0
         assert conv.cache_indices.data_ptr() == f._spec_conv_indices.data_ptr()
