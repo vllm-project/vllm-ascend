@@ -570,7 +570,7 @@ def test_ascend_kv_cache_init_preserves_runner_tensors_and_exposes_split_views_t
     from vllm_ascend.worker.v2.kv_cache_init import ascend_kv_cache_init, sync_contiguous_plane_copy_views
 
     page = torch.empty((2, 1, 4, 8), dtype=torch.bfloat16)
-    split_views = (torch.empty((2, 4, 1, 4), dtype=torch.bfloat16), torch.empty((2, 4, 1, 4), dtype=torch.bfloat16))
+    split_views = page.view(2, 2, 4, 1, 4).unbind(0)
 
     class _FakeBackend:
         uses_contiguous_cache_components = True
@@ -736,6 +736,85 @@ def test_bind_ascend_kv_caches_shares_layer_views_for_copy_and_transfer():
     resolved = resolve_connector_kv_caches(raw, context)
     assert resolved["layer.0"] is layer.kv_cache
     assert raw["layer.0"] is page
+
+
+@pytest.mark.parametrize("shared_planes", [True, False])
+def test_shared_gqa_planes_require_matching_manager_ranges(shared_planes):
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+
+    from vllm_ascend.attention.kv_cache_binding import (
+        KVCacheViewMixin,
+        bind_ascend_kv_caches,
+        bound_component_planes,
+    )
+    from vllm_ascend.attention.kv_cache_interface import AscendGQASpec
+
+    class Backend(KVCacheViewMixin):
+        @staticmethod
+        def get_dense_kv_cache_layout(spec, layout):
+            return "planes" if spec.contiguous_cache_components else "page"
+
+    class Layer:
+        def __init__(self, name, page):
+            self.layer_name = name
+            self.kv_cache = page
+
+        def get_attn_backend(self):
+            return Backend
+
+        def bind_kv_cache(self, views):
+            self.kv_cache = views
+
+    # Gemma 31B TP4 geometry scaled down. One sliding block aliases two
+    # full-attention kernel blocks per scheduler block, both in LBNHC.
+    raw = torch.zeros(3, 2, 4, 4, 8, dtype=torch.bfloat16)
+    pages = {"swa": raw.view(3, 4, 4, 16).transpose(1, 2), "full": raw.view(6, 4, 1, 32).transpose(1, 2)}
+    groups = []
+    for name, block_size, heads, dim in (("swa", 4, 4, 8), ("full", 8, 1, 16)):
+        spec = AscendGQASpec(
+            block_size=block_size,
+            num_kv_heads=heads,
+            head_size=dim,
+            dtype=raw.dtype,
+            contiguous_cache_components=name == "swa" or shared_planes,
+        )
+        groups.append(SimpleNamespace(layer_names=[name], kv_cache_specs={name: spec}))
+    config = SimpleNamespace(
+        num_blocks=3,
+        kv_cache_layout=KVCacheLayout.LBNHC,
+        kv_cache_groups=groups,
+        kv_cache_tensors=[SimpleNamespace(offset=0, layer_stride=raw.nbytes, layers=[name]) for name in pages],
+    )
+    context = {name: Layer(name, page) for name, page in pages.items()}
+    copies = {}
+    bind_ascend_kv_caches(context, config, record_copy_views=copies)
+    for group in groups:
+        name = group.layer_names[0]
+        layer = context[name]
+        planes = bound_component_planes(layer, pages[name], group.kv_cache_specs[name])
+        if not shared_planes:
+            assert planes is None
+            assert all(not part.is_contiguous() for part in layer.kv_cache)
+            continue
+        assert planes is layer.kv_cache
+        assert copies[name] is planes
+        assert all(part.is_contiguous() for part in planes)
+    if shared_planes:
+        k, v = context["swa"].kv_cache
+        k[1].fill_(1)
+        v[1].fill_(2)
+        for value, part in enumerate(context["full"].kv_cache, 1):
+            assert torch.all(part[2:4] == value)
+            assert not part[:2].any()
+            assert not part[4:].any()
+        upstream.copy_kv_cache_blocks_inplace(
+            [part for pair in copies.values() for part in pair],
+            3,
+            [KVCacheBlockCopy(src_block_id=1, dst_block_id=2)],
+        )
+        for value, part in enumerate(context["full"].kv_cache, 1):
+            assert torch.all(part[2:] == value)
+            assert not part[:2].any()
 
 
 def test_component_plane_overlap_is_indexed_once_per_binding():

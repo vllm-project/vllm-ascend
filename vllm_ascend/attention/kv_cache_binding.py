@@ -166,6 +166,44 @@ def bound_component_planes(layer: Any, page: torch.Tensor, spec: KVCacheSpec) ->
     return bound if offset == start + page.nbytes else None
 
 
+def _incompatible_plane_overlaps(config, overlapping_layers, bindings) -> frozenset[str]:
+    """Gemma full and sliding layers can share the same K/V halves.
+
+    Kernel block counts and head shapes may differ. Every owner must put the
+    same manager block at the same byte range in each plane.
+    """
+    slots: dict[int, list[str]] = {}
+    for tensor in config.kv_cache_tensors:
+        for idx, name in enumerate(tensor.layers):
+            if name in overlapping_layers:
+                slots.setdefault(tensor.offset + idx * tensor.layer_stride, []).append(name)
+
+    def signature(name):
+        if name not in bindings:
+            return None
+        layer, page, backend, spec = bindings[name]
+        dense = getattr(backend, "get_dense_kv_cache_layout", None)
+        if (
+            not isinstance(spec, AscendGQASpec)
+            or spec.head_size != spec.head_size_v
+            or dense is None
+            or dense(spec, _resolve_page_layout(page, config)) != "planes"
+            or getattr(spec, "store_on_host", False)
+        ):
+            return None
+        pages, _ = manager_cache_pages(spec, page, config)
+        if pages.stride(0) != spec.page_size_bytes or not pages.is_contiguous():
+            return None
+        return pages.device, pages.data_ptr(), pages.shape
+
+    blocked = set()
+    for owners in slots.values():
+        signatures = {signature(name) for name in owners}
+        if None in signatures or len(signatures) != 1:
+            blocked.update(owners)
+    return frozenset(blocked)
+
+
 def bind_ascend_kv_caches(
     forward_context: dict[str, Any],
     kv_cache_config,
@@ -179,42 +217,41 @@ def bind_ascend_kv_caches(
     current layer bindings at registration time.
     """
     known_layers, overlapping_layers, has_any = _compute_cross_group_slot_overlaps(kv_cache_config)
+    bindings = {}
+    for group in kv_cache_config.kv_cache_groups:
+        for name, spec in group.kv_cache_specs.items():
+            layer = forward_context.get(name)
+            page = getattr(layer, "kv_cache", None)
+            if not (isinstance(page, torch.Tensor) and page.ndim == 4):
+                continue
+            backend = layer.get_attn_backend()
+            if getattr(backend, "bind_kv_cache", None) is None:
+                continue
+            if vllm_config is not None and isinstance(spec, AscendGQASpec) and not spec.contiguous_cache_components:
+                from vllm_ascend.attention.utils import requires_contiguous_pa_kv_cache
+
+                if requires_contiguous_pa_kv_cache(layer, vllm_config, spec):
+                    spec = replace(spec, contiguous_cache_components=True)
+            bindings[name] = (layer, page, backend, spec)
+
+    if has_any:
+        overlapping_layers = _incompatible_plane_overlaps(kv_cache_config, overlapping_layers, bindings)
     token = _ACTIVE_SLOT_OVERLAPS.set((kv_cache_config, known_layers, overlapping_layers, has_any))
     try:
-        for group in kv_cache_config.kv_cache_groups:
-            for name, spec in group.kv_cache_specs.items():
-                layer = forward_context.get(name)
-                if layer is None:
-                    continue
-                page = getattr(layer, "kv_cache", None)
-                if not (isinstance(page, torch.Tensor) and page.ndim == 4):
-                    continue
-                backend = layer.get_attn_backend()
-                bind = getattr(backend, "bind_kv_cache", None)
-                if bind is None:
-                    continue
-                if (
-                    vllm_config is not None
-                    and isinstance(spec, AscendGQASpec)
-                    and not getattr(spec, "contiguous_cache_components", False)
-                ):
-                    from vllm_ascend.attention.utils import requires_contiguous_pa_kv_cache
-
-                    if requires_contiguous_pa_kv_cache(layer, vllm_config, spec):
-                        spec = replace(spec, contiguous_cache_components=True)
-                bind(layer, page, spec, kv_cache_config)
-                if record_copy_views is not None:
-                    planes = bound_component_planes(layer, page, spec)
-                    if planes is not None:
-                        record_copy_views[name] = planes
-                    else:
-                        record_copy_views.pop(name, None)
+        for name, (layer, page, backend, spec) in bindings.items():
+            backend.bind_kv_cache(layer, page, spec, kv_cache_config)
+            if record_copy_views is not None:
+                planes = bound_component_planes(layer, page, spec)
+                if planes is not None:
+                    record_copy_views[name] = planes
+                else:
+                    record_copy_views.pop(name, None)
     finally:
         _ACTIVE_SLOT_OVERLAPS.reset(token)
 
 
 def can_use_component_planes(pages: torch.Tensor, config, layer) -> bool:
-    """Whole-layer planes require exclusive, tightly packed manager pages."""
+    """Whole-layer planes require compatible, tightly packed manager pages."""
     if pages.stride(0) != pages.shape[1] or not pages.is_contiguous():
         return False
     name = getattr(layer, "layer_name", None) or getattr(layer, "prefix", None)
