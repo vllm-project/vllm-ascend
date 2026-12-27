@@ -123,16 +123,36 @@ class DeviceInfo:
     @staticmethod
     def get_npu_map_info() -> dict[str, dict[str, str]]:
         npu_map_info: dict[str, dict[str, str]] = {}
-        npu_info, _ = execute_command(["npu-smi", "info", "-m"])
+        npu_info, return_code = execute_command(["npu-smi", "info", "-m"])
         npu_map = [line.strip() for line in npu_info.splitlines() if line.strip()]
 
+        if not npu_map:
+            logger.warning(
+                "[cpu_bind] 'npu-smi info -m' returned no output (return_code=%s). "
+                "action: skip NPU mapping and fall back to visible NPU list.",
+                return_code,
+            )
+            return npu_map_info
+
         header = DeviceInfo.split_npu_smi_header(npu_map[0])
+        if "NPU ID" not in header:
+            logger.warning(
+                "[cpu_bind] unexpected 'npu-smi info -m' header: %s. "
+                "action: skip NPU mapping and fall back to visible NPU list.",
+                npu_map[0],
+            )
+            return npu_map_info
+
         npu_id_idx = header.index("NPU ID")
         chip_id_idx = header.index("Chip ID") if "Chip ID" in header else None
         chip_logic_id_idx = header.index("Chip Logic ID") if "Chip Logic ID" in header else None
+        required_indices = [npu_id_idx] + [idx for idx in (chip_id_idx, chip_logic_id_idx) if idx is not None]
+        max_idx = max(required_indices)
 
         for line in npu_map[1:]:
             parts = line.split()
+            if len(parts) <= max_idx:
+                continue
             npu_id = parts[npu_id_idx]
 
             chip_id = "0"
