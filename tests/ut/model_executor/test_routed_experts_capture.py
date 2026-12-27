@@ -363,8 +363,59 @@ def test_deferred_capture_falls_back_to_immediate_when_unsupported(
         collective.assert_called_once()
 
 
-def test_deferred_gather_rejects_oversized_restore_after_collective():
+@pytest.mark.parametrize(
+    "local_rows,peer_max_rows,expect_error",
+    [
+        (5, 5, True),  # overflowing rank itself
+        (2, 5, True),  # peer within capacity still raises with overflowing rank
+        (0, 5, True),  # zero-row peer still joins the TP vote and raises
+        (2, 2, False),  # padded total_rows > buf, but all ranks fit within buf
+    ],
+)
+def test_deferred_gather_votes_across_tp_when_gathered_exceeds_buffer(local_rows, peer_max_rows, expect_error):
     capturer = SimpleNamespace(device_buffer=torch.full((3, 2, 2), -1, dtype=torch.int32))
+    gather = routed_experts_capture.DeferredRoutingGather(
+        comm_type=MoECommType.ALLTOALL,
+        tp_size=2,
+        total_rows=5,
+        shard_rows=3,
+        local_rows=local_rows,
+        replace_allreduce=False,
+        prepare_num_tokens=None,
+    )
+    tp_group = SimpleNamespace(device_group=object(), cpu_group=object())
+
+    def fake_all_gather(outputs, local, group):
+        assert group is tp_group.device_group
+        for dest in outputs:
+            dest.fill_(7)
+
+    def fake_all_reduce(tensor, op, group):
+        assert op == routed_experts_capture.dist.ReduceOp.MAX
+        assert group is tp_group.cpu_group
+        tensor.fill_(max(int(tensor.item()), peer_max_rows))
+
+    with (
+        patch.object(routed_experts_capture, "get_tp_group", return_value=tp_group),
+        patch.object(routed_experts_capture.dist, "all_gather", side_effect=fake_all_gather) as collective,
+        patch.object(routed_experts_capture.dist, "all_reduce", side_effect=fake_all_reduce) as vote,
+    ):
+        if expect_error:
+            with pytest.raises(
+                ValueError, match=f"Cannot restore {peer_max_rows} routed-expert rows into a capture buffer with 3 rows"
+            ):
+                routed_experts_capture.finalize_deferred_routing_gather(capturer, gather)
+            assert torch.all(capturer.device_buffer == -1)
+        else:
+            routed_experts_capture.finalize_deferred_routing_gather(capturer, gather)
+            assert torch.all(capturer.device_buffer[:local_rows] == 7)
+            assert torch.all(capturer.device_buffer[local_rows:] == -1)
+    collective.assert_called_once()
+    vote.assert_called_once()
+
+
+def test_deferred_gather_skips_tp_vote_when_gathered_fits_buffer():
+    capturer = SimpleNamespace(device_buffer=torch.full((6, 2, 2), -1, dtype=torch.int32))
     gather = routed_experts_capture.DeferredRoutingGather(
         comm_type=MoECommType.ALLTOALL,
         tp_size=2,
@@ -374,14 +425,22 @@ def test_deferred_gather_rejects_oversized_restore_after_collective():
         replace_allreduce=False,
         prepare_num_tokens=None,
     )
+    tp_group = SimpleNamespace(device_group=object(), cpu_group=object())
+
+    def fake_all_gather(outputs, local, group):
+        for dest in outputs:
+            dest.fill_(9)
+
     with (
-        patch.object(routed_experts_capture, "get_tp_group"),
-        patch.object(routed_experts_capture.dist, "all_gather") as collective,
-        pytest.raises(ValueError, match="Cannot restore 5 routed-expert rows into a capture buffer with 3 rows"),
+        patch.object(routed_experts_capture, "get_tp_group", return_value=tp_group),
+        patch.object(routed_experts_capture.dist, "all_gather", side_effect=fake_all_gather) as collective,
+        patch.object(routed_experts_capture.dist, "all_reduce") as vote,
     ):
         routed_experts_capture.finalize_deferred_routing_gather(capturer, gather)
     collective.assert_called_once()
-    assert torch.all(capturer.device_buffer == -1)
+    vote.assert_not_called()
+    assert torch.all(capturer.device_buffer[:5] == 9)
+    assert torch.all(capturer.device_buffer[5:] == -1)
 
 
 def test_deferred_capture_rejects_inconsistent_layer_layout(capture_runtime):

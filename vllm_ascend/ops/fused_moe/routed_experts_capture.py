@@ -63,6 +63,21 @@ def deferred_routing_capture(*, max_buffer_rows: int) -> Iterator[DeferredRoutin
         _DEFERRED_CAPTURE_STATE.reset(token)
 
 
+def _check_restore_capacity_across_tp(restore_rows: int, max_rows: int, device: torch.device) -> None:
+    """Ensure every TP rank agrees to raise if any rank's restore exceeds the capture buffer."""
+    tp_group = get_tp_group()
+    max_restore = torch.tensor([restore_rows], dtype=torch.int64)
+    cpu_group = getattr(tp_group, "cpu_group", None)
+    if cpu_group is not None:
+        dist.all_reduce(max_restore, op=dist.ReduceOp.MAX, group=cpu_group)
+    else:
+        max_restore = max_restore.to(device)
+        dist.all_reduce(max_restore, op=dist.ReduceOp.MAX, group=tp_group.device_group)
+    agreed_max = int(max_restore.item())
+    if agreed_max > max_rows:
+        raise ValueError(f"Cannot restore {agreed_max} routed-expert rows into a capture buffer with {max_rows} rows")
+
+
 def finalize_deferred_routing_gather(
     capturer: "RoutedExpertsCapturer",
     gather: DeferredRoutingGather,
@@ -80,20 +95,20 @@ def finalize_deferred_routing_gather(
         local_shard,
         get_tp_group().device_group,
     )
-    if gather.local_rows <= 0:
-        return
-    # Check after the collective so a rank-local error cannot strand its peers in all_gather.
-    if gather.local_rows > buf.shape[0]:
-        raise ValueError(
-            f"Cannot restore {gather.local_rows} routed-expert rows into a capture buffer with {buf.shape[0]} rows"
-        )
     if gather.comm_type != MoECommType.ALLTOALL and gather.replace_allreduce:
         assert gather.prepare_num_tokens is not None
         # Use the pre-MC2 shard length, which can include graph padding.
         gathered = gathered.view(gather.tp_size, -1, *buf.shape[1:])[:, : gather.prepare_num_tokens].reshape(
             -1, *buf.shape[1:]
         )
-    buf[: gather.local_rows].copy_(gathered[: gather.local_rows])
+    restore_rows = min(gather.local_rows, gathered.shape[0])
+    # Only when the TP-wide gathered batch exceeds the capture buffer can any rank overflow it.
+    # Run the all-rank vote before returning on local_rows <= 0 so all TP peers raise together.
+    if gathered.shape[0] > buf.shape[0]:
+        _check_restore_capacity_across_tp(restore_rows, buf.shape[0], buf.device)
+    if restore_rows <= 0:
+        return
+    buf[:restore_rows].copy_(gathered[:restore_rows])
 
 
 def collect_local_routing_rows(
