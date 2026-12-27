@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, Mock, patch
 import numpy as np
 import pytest
 import torch
+from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
 from vllm.v1.kv_cache_layout import KVCacheLayout
@@ -1122,6 +1123,16 @@ def test_qsa_padding_allocates_private_pages_for_all_writers():
     assert len(runner._qsa_index_copy) == 1 and runner._qsa_index_copy[0] is caches[names[2]]
     assert caches[names[3]][0].shape[0] == 13
     assert caches[names[4]][0].shape[0] == 10
+
+    runner.kv_cache_config = cfg
+    runner.kv_caches = list(caches.values())
+    ple, gdn = (caches[name][0] for name in names[3:])
+    ple[1].fill_(11)
+    gdn[1].fill_(12)
+    ple[10:].fill_(13)
+    runner._copy_kv_cache_blocks_310p([KVCacheBlockCopy(1, 3)])
+    assert (ple[3] == 11).all() and (gdn[3] == 12).all()
+    assert (ple[10:] == 13).all()
 
 
 def test_qsa_cow_preserves_private_and_unrelated_pages():

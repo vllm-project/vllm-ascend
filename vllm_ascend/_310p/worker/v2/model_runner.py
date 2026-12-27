@@ -798,7 +798,10 @@ class NPUModelRunner310V2(NPUModelRunner):
         mamba_tensors: list[torch.Tensor] = []
         for entry in self.kv_caches:
             if isinstance(entry, list):
-                mamba_tensors.extend(t for t in entry if isinstance(t, torch.Tensor))
+                # 310P state has one row per scheduler block. PLE may also
+                # own private graph padding rows, which must never enter CoW.
+                n = self.kv_cache_config.num_blocks
+                mamba_tensors.extend(t[:n] if t.shape[0] > n else t for t in entry if isinstance(t, torch.Tensor))
         if mamba_tensors:
             copy_kv_cache_blocks_inplace(
                 mamba_tensors,

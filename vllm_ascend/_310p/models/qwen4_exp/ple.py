@@ -397,6 +397,10 @@ class Ascend310PNGramEmbedding(Qwen4ExpNGramEmbedding):
 
 
 class Ascend310PPLELayer(Qwen4ExpPLELayer):
+    def get_cache_checkpoint_alignment(self) -> None:
+        # Internal prefill export needs Triton. Keep ordinary prefix hits.
+        return None
+
     def get_attn_backend(self):
         return Ascend310PPLEBackend
 

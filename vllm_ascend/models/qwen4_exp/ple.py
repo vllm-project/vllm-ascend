@@ -27,6 +27,7 @@ import torch.nn.functional as F
 import torch_npu
 from vllm.distributed import get_pcp_group
 from vllm.logger import logger
+from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointExporter
 from vllm.models.qwen4_exp.amd.ple_layer import Qwen4ExpPLELayer
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.short_conv_attn import (
@@ -41,6 +42,13 @@ from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin, pcp_
 
 if not use_qwen4_compatibility_backend():
     from vllm_ascend.ops.triton_ple import ple_conv_decode, ple_conv_prefill, ple_conv_spec
+
+
+class _AscendPLECheckpointExporter(MambaPrefillCheckpointExporter):
+    def export(self, checkpoint, *, conv_state, **kwargs) -> None:
+        # The Ascend convolution uses [slot, history, channel]. The exporter
+        # addresses channels first and accepts the transposed view's strides.
+        super().export(checkpoint, conv_state=conv_state.transpose(-1, -2), **kwargs)
 
 
 def _ple_conv_ascend(*args: Any, mode: Literal["decode", "spec", "prefill"], **kwargs: Any) -> None:
@@ -528,6 +536,7 @@ def patch_upstream_ple_short_conv() -> None:
         register_ple_ops(upstream_ple_layer)
     else:
         upstream_ple_layer.ple_conv = _ple_conv_ascend
+    upstream_ple_layer.MambaPrefillCheckpointExporter = _AscendPLECheckpointExporter
 
     original_attr = "_ascend_original_short_conv"
     if not hasattr(Qwen4ExpPLELayer, original_attr):
