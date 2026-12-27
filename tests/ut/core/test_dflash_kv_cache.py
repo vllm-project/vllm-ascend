@@ -17,17 +17,19 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionBackend
-from vllm_ascend.core.dflash_kv_cache import compact_dflash_pages
+from vllm_ascend.core.dflash_kv_cache import compact_dflash_pages, get_dflash_pools
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import align_swa_blocks
 from vllm_ascend.models.qwen_gdn_recoverssm import gdn_mamba_state_dtype_from_config, gdn_mamba_state_shape_from_config
 from vllm_ascend.worker.v2 import attn_utils
 
 MIB = 1 << 20
 BLOCK = 4608
+REPLAY_PAGE = 2_392_848  # TP2 GDN state rounded to 36 FP32-aligned kernel pages.
 
 
-def _hybrid(monkeypatch, tp=2, *, replay=True):
+def _hybrid(monkeypatch, tp=2, *, replay=True, prefix=True):
     config = SimpleNamespace(
         model_config=SimpleNamespace(
             supports_kv_cache_grouping=False,
@@ -44,11 +46,11 @@ def _hybrid(monkeypatch, tp=2, *, replay=True):
             ),
         ),
         cache_config=SimpleNamespace(
-            prefix_match_unit=64,
-            enable_prefix_caching=True,
-            get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBHNC,
+            prefix_match_unit=None,
+            enable_prefix_caching=prefix,
+            get_resolved_kv_cache_layout=lambda: KVCacheLayout[config.cache_config.kv_cache_layout],
             kv_cache_layout="LBHNC",
-            prefix_cache_retention_interval=None,
+            prefix_cache_retention_interval=0,
             cache_dtype="int8",
             use_replayssm=replay,
             mamba_cache_dtype="bfloat16",
@@ -84,7 +86,7 @@ def _hybrid(monkeypatch, tp=2, *, replay=True):
     )
     layers = {
         **{f"target{i}": FullAttentionManager.layer_config(target) for i in range(15)},
-        **{f"state{i}": MambaManager.layer_config(state, enable_prefix_caching=True) for i in range(45)},
+        **{f"state{i}": MambaManager.layer_config(state, enable_prefix_caching=prefix) for i in range(45)},
         "draft": FullAttentionManager.layer_config(draft),
         **{f"swa{i}": window_config for i in range(5)},
     }
@@ -103,32 +105,34 @@ def _hybrid(monkeypatch, tp=2, *, replay=True):
     return config, attn_utils.get_kv_cache_layer_configs(config)
 
 
-@pytest.mark.parametrize("tp", [2, 4])
-def test_lbhnc_hybrid_pool(monkeypatch, tp):
-    config, layers = _hybrid(monkeypatch, tp)
-    native = DefaultKVCacheConfigBuilder().get_kv_cache_groups(config, layers)
+def _plan(config, layers, num_blocks=2):
     builder = AscendKVCacheConfigBuilder()
     groups = builder.get_kv_cache_groups(config, layers, resolve_dcp_interleave=False)
+    plan = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=num_blocks)
+    budget = _pool_bytes_per_block_from_builder(builder, config, groups)
+    assert {t.size for t in plan.kv_cache_tensors} == {num_blocks * budget}
+    return plan
+
+
+@pytest.mark.parametrize("tp,window", [(2, 1152), (4, 2304)])
+@pytest.mark.parametrize("replay,prefix", [(True, True), (False, True), (False, False)])
+def test_lbhnc_hybrid_pool(monkeypatch, tp, window, replay, prefix):
+    config, layers = _hybrid(monkeypatch, tp, replay=replay, prefix=prefix)
+    native = DefaultKVCacheConfigBuilder().get_kv_cache_groups(config, layers)
+    plan = _plan(config, layers)
+    groups = plan.kv_cache_groups
     assert [g.layer_names for g in groups] == [g.layer_names for g in native]
     assert [g.manager_config for g in groups] == [g.manager_config for g in native]
-    assert all(g.block_size == BLOCK for g in native)
-    window = BLOCK // 2 if tp == 2 else BLOCK
     assert [g.block_size for g in groups] == [BLOCK] * 4 + [window]
-    # BF16 draft width per TP rank versus the target's GDN padding
-    # and INT8 K/V packet including one FP32 descale per token.
-    wide = 18 * MIB // tp
-    narrow = max(9 * MIB // tp, BLOCK * 516)
-    if tp == 2:
-        # The window owns dense half-sized pages. A GDN tuple takes
-        # 2,392,832 bytes, rounded up to 520 bytes per QFA token.
-        strides = [BLOCK * 520] * 10 + [narrow] * 5 + [wide]
-    else:
-        strides = [narrow] * 11 + [wide] * 5
-    expected = sum(strides)
-    assert _pool_bytes_per_block_from_builder(DefaultKVCacheConfigBuilder(), config, native) == 16 * wide
-    assert _pool_bytes_per_block_from_builder(builder, config, groups) == expected
-    plan = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=2)
-    assert {t.size for t in plan.kv_cache_tensors} == {2 * expected}
+    assert resolve_kv_cache_block_sizes(plan, config) == (BLOCK, window if prefix else BLOCK)
+
+    # Full draft keeps the target block table. SWA fits in the target/state slots.
+    assert {"draft", "target0"} <= groups[0].kv_cache_specs.keys()
+    full = 18 * MIB // tp
+    target = REPLAY_PAGE if tp == 2 and replay else BLOCK * 516
+    assert {s.page_size_bytes for s in groups[-1].kv_cache_specs.values()} == {target}
+    strides = [target] * 15 + [full]
+    assert _pool_bytes_per_block_from_builder(DefaultKVCacheConfigBuilder(), config, native) == 16 * full
     slots = {
         (d.offset + i * d.layer_stride, d.block_stride) for d in plan.kv_cache_tensors for i in range(len(d.layers))
     }
@@ -137,105 +141,115 @@ def test_lbhnc_hybrid_pool(monkeypatch, tp):
     for offset, stride in sorted(slots):
         assert offset == end
         end += 2 * stride
-    assert end == 2 * expected
+    assert end == plan.kv_cache_tensors[0].size == 2 * sum(strides)
 
 
-def test_full_draft_inside_shared_slots_keeps_native_block_sizes(monkeypatch):
+def test_full_draft_order_does_not_affect_placement(monkeypatch):
     config, layers = _hybrid(monkeypatch)
     groups = DefaultKVCacheConfigBuilder().get_kv_cache_groups(config, layers)
-    # A full draft before the target layers cannot occupy an independent trailing slot.
     full = next(g for g in groups if "draft" in g.kv_cache_specs)
     specs = {"draft": full.kv_cache_specs["draft"], **full.kv_cache_specs}
     reordered = [replace(g, kv_cache_specs=specs) if g is full else g for g in groups]
-    result = compact_dflash_pages(config, layers, reordered)
+    result = compact_dflash_pages(config, reordered)
     assert [g.layer_names for g in result] == [g.layer_names for g in reordered]
-    assert all(g.block_size == BLOCK for g in result)
+    assert [g.block_size for g in result] == [BLOCK] * 4 + [1152]
+    plan = AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(config, result, num_blocks=2)
+    assert plan.kv_cache_tensors[0].size == _plan(config, layers).kv_cache_tensors[0].size
 
 
 def test_independent_window_decode_boundary(monkeypatch):
     config, layers = _hybrid(monkeypatch)
-    config.cache_config.prefix_cache_retention_interval = 0
-    config.cache_config.prefix_match_unit = None
-    builder = AscendKVCacheConfigBuilder()
-    groups = builder.get_kv_cache_groups(config, layers, resolve_dcp_interleave=False)
-    plan = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=12)
+    plan = _plan(config, layers, num_blocks=15)
     scheduler, hashing = resolve_kv_cache_block_sizes(plan, config)
-    assert (scheduler, hashing) == (BLOCK, BLOCK // 2)
+    assert (scheduler, hashing) == (BLOCK, BLOCK // 4)
     manager = KVCacheManager(plan, max_model_len=8192, scheduler_block_size=scheduler, hash_block_size=hashing)
     coordinator = manager.coordinator
     pool = manager.block_pool
     request_id = "boundary"
     prompt = 4096
     lookahead = config.speculative_config.num_speculative_tokens
-    assert pool.get_num_free_blocks() == 11
+    assert pool.get_num_free_blocks() == 14
     coordinator.allocate_new_blocks(request_id, prompt + lookahead, prompt)
-    assert [len(group) for group in coordinator.get_blocks(request_id)] == [1, 1, 1, 1, 2]
-    assert pool.get_num_free_blocks() == 5
+    assert [len(group) for group in coordinator.get_blocks(request_id)] == [1, 1, 1, 1, 4]
+    assert pool.get_num_free_blocks() == 6
     # Lookahead crosses the boundary first. The GDN states follow committed tokens.
     coordinator.allocate_new_blocks(request_id, BLOCK + lookahead, BLOCK)
-    assert [len(group) for group in coordinator.get_blocks(request_id)] == [2, 1, 1, 1, 3]
+    assert [len(group) for group in coordinator.get_blocks(request_id)] == [2, 1, 1, 1, 5]
     coordinator.allocate_new_blocks(request_id, BLOCK + 1 + lookahead, BLOCK + 1)
     final_tokens = prompt + 2048
     coordinator.allocate_new_blocks(request_id, final_tokens, final_tokens)
     coordinator.remove_skipped_blocks(request_id, final_tokens, num_prompt_tokens=prompt)
     blocks = coordinator.get_blocks(request_id)
-    assert [len(group) for group in blocks] == [2, 2, 2, 2, 3]
-    assert all(not block.is_null for group in blocks for block in group)
-    assert pool.get_num_free_blocks() == 0
+    assert [len(group) for group in blocks] == [2, 2, 2, 2, 6]
+    assert all(not block.is_null for group in blocks[:-1] for block in group)
+    assert sum(not block.is_null for block in blocks[-1]) == 5
+    assert pool.get_num_free_blocks() == 1
     for single in coordinator.single_type_managers:
-        single.free(request_id)
-    assert pool.get_num_free_blocks() == 11
-
-
-@pytest.mark.parametrize(
-    "reason", ["no_replay", "no_prefix", "different_peer_tp", "missing_peer_tp", "unaligned_prefix"]
-)
-def test_independent_window_falls_back_to_slot_padding(monkeypatch, reason):
-    config, layers = _hybrid(monkeypatch, replay=reason != "no_replay")
-    if reason == "no_prefix":
-        config.cache_config.enable_prefix_caching = False
-        config.cache_config.prefix_match_unit = None
-    elif reason == "unaligned_prefix":
-        config.cache_config.prefix_match_unit = BLOCK
-    elif reason in ("different_peer_tp", "missing_peer_tp"):
-        peers = {"prefill": {"tp_size": 4}, "decode": {"tp_size": 2}}
-        config.kv_transfer_config = KVTransferConfig(
-            kv_connector="MooncakeConnectorV2",
-            kv_role="kv_consumer",
-            kv_connector_extra_config=peers if reason == "different_peer_tp" else {},
-        )
-    builder = AscendKVCacheConfigBuilder()
-    groups = builder.get_kv_cache_groups(config, layers, resolve_dcp_interleave=False)
-    assert [g.block_size for g in groups] == [BLOCK] * 5
-    assert _pool_bytes_per_block_from_builder(builder, config, groups) == 5 * 9 * MIB + 11 * (9 * MIB // 2)
+        pool.free_blocks(block for block in single.pop_blocks_for_free(request_id) if not block.is_null)
+    assert pool.get_num_free_blocks() == 14
 
 
 @pytest.mark.parametrize("tp", [2, 4])
-@pytest.mark.parametrize("replay", [False, True])
-@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
-def test_dflash_mooncake_strides_and_aliasing(monkeypatch, tp, replay, role):
-    config, layers = _hybrid(monkeypatch, tp, replay=replay)
-    config.kv_transfer_config = KVTransferConfig(
-        kv_connector="MooncakeConnectorV2",
-        kv_role=role,
-        kv_connector_extra_config={"prefill": {"tp_size": tp}, "decode": {"tp_size": tp}},
+def test_prefix_hit_preserves_block_ownership(monkeypatch, tp):
+    config, layers = _hybrid(monkeypatch, tp)
+    plan = _plan(config, layers, num_blocks=20)
+    scheduler, hashing = resolve_kv_cache_block_sizes(plan, config)
+    manager = KVCacheManager(plan, max_model_len=8192, scheduler_block_size=scheduler, hash_block_size=hashing)
+    coordinator = manager.coordinator
+    request = SimpleNamespace(
+        request_id="first",
+        num_prompt_tokens=BLOCK + 1,
+        num_computed_tokens=BLOCK,
+        num_tokens=BLOCK + 1,
+        num_in_flight_tokens=0,
+        shared_prefix_boundary=None,
+        block_hashes=[f"prefix-{i}".encode() for i in range(BLOCK // hashing)],
     )
+    lookahead = config.speculative_config.num_speculative_tokens
+    coordinator.allocate_new_blocks("first", BLOCK + lookahead, BLOCK)
+    coordinator.cache_blocks(request, BLOCK)
+    coordinator.new_step_starts()
+    hits, matched, *_ = coordinator.find_longest_cache_hit(request.block_hashes, BLOCK, BLOCK + 1)
+    assert matched == BLOCK
+    coordinator.allocate_new_computed_blocks("second", hits, matched, 0, BLOCK + 1)
+    coordinator.allocate_new_blocks("second", BLOCK + 1 + lookahead, BLOCK + 1)
+
+    # Requests may share a cached block, but only within the same group.
+    owners = {}
+    for request_id in ("first", "second"):
+        for group_id, blocks in enumerate(coordinator.get_blocks(request_id)):
+            for block in blocks:
+                if not block.is_null:
+                    assert owners.setdefault(block.block_id, group_id) == group_id
+
+
+@pytest.mark.parametrize("tp,unit", [(2, BLOCK), (2, 2304), (4, 1152)])
+def test_explicit_prefix_unit_matches_window(monkeypatch, tp, unit):
+    config, layers = _hybrid(monkeypatch, tp)
+    config.cache_config.prefix_match_unit = unit
+    plan = _plan(config, layers)
+    assert [g.block_size for g in plan.kv_cache_groups] == [BLOCK] * 4 + [unit]
+    assert resolve_kv_cache_block_sizes(plan, config) == (BLOCK, unit)
+    target = plan.kv_cache_groups[0].kv_cache_specs["target0"]
+    window = plan.kv_cache_groups[-1].kv_cache_specs["swa0"]
+    assert window.page_size_bytes == max(target.page_size_bytes, window.real_page_size_bytes)
+    assert plan.kv_cache_tensors[0].size < 2 * 16 * 18 * MIB // tp
+
+
+def _register(monkeypatch, tp, role, connector, replay):
+    config, layers = _hybrid(monkeypatch, tp, replay=replay)
+    config.kv_transfer_config = KVTransferConfig(kv_connector=connector, kv_role=role)
     config.parallel_config.cp_kv_cache_interleave_size = 16
-    builder = AscendKVCacheConfigBuilder()
-    groups = builder.get_kv_cache_groups(config, layers, resolve_dcp_interleave=False)
-    plan = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=2)
-    compact = tp == 2 and replay
-    assert len({d.block_stride for d in plan.kv_cache_tensors}) == (3 if compact else 2)
+    plan = _plan(config, layers, num_blocks=3)
+    groups = plan.kv_cache_groups
     kernels = [BLOCK if issubclass(g.manager_cls, MambaManager) else 128 for g in groups]
     caches = attn_utils.allocate_kv_cache_main(plan, torch.device("cpu"), KVCacheLayout.LBHNC, kernels)
-    # The metadata builder groups by backend, spec and Q-head count. Physical
-    # padding must not split the target into two kernel block-table mappings.
     _, _, attention_groups = attn_utils._resolve_cache_attention_groups(config, plan, kernels)
     target_names = {name for name in layers if name.startswith("target")}
     target_groups = [g for g in attention_groups if target_names.intersection(g.layer_names)]
     assert [set(g.layer_names) for g in target_groups] == [target_names]
     strides = {name: d.block_stride for d in plan.kv_cache_tensors for name in d.layers}
-    assert len({strides[name] for name in target_names}) == 2
+    assert len({strides[name] for name in target_names}) == 1
     worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
     worker.vllm_config = config
     worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
@@ -258,86 +272,108 @@ def test_dflash_mooncake_strides_and_aliasing(monkeypatch, tp, replay, role):
             assert meta.block_lens[i][j] == view[0].nbytes
             assert scale == view.shape[0] // plan.num_blocks
             if name.startswith("swa"):
-                assert scale == (BLOCK // 2 if compact else BLOCK) // 128
+                assert scale == (1152 if tp == 2 else 2304) // 128
         if name.startswith("state"):
             assert len(caches[name]) == 2 + int(replay)
             assert len(meta.block_strides[i]) == 2  # Replay is decoder-local.
-
-    # Groups alias at a given block ID, but a write to a different ID
-    # must leave every K/V, descale, checkpoint and replay component intact.
-    for group in groups:
-        for value, name in enumerate(group.layer_names, start=1):
-            for view in caches[name]:
-                view[: len(view) // 2].fill_(value)
-        for tensors in caches.values():
-            for view in tensors:
-                view[len(view) // 2 :].zero_()
-        for value, name in enumerate(group.layer_names, start=1):
-            for view in caches[name]:
-                assert torch.all(view[: len(view) // 2] == value)
+    return caches, meta
 
 
 @pytest.mark.parametrize(
-    "case",
+    "replay,producer_connector,consumer_connector",
     [
-        "other_method",
-        "other_model",
-        "other_layout",
-        "blhnc",
-        "external_connector",
-        "unsupported_connector",
-        "no_savings",
-        "unaligned",
-        "replicated_draft",
-        "pp",
-        "pcp",
-        "dcp",
-        "kvpp",
-        "layerwise",
-        "no_qfa",
+        (True, "MooncakeConnectorV2", "MooncakePullConnector"),
+        (False, "MooncakePushConnector", "MooncakePushConnector"),
     ],
 )
-def test_native_fallback(monkeypatch, case):
-    config, layers = _hybrid(monkeypatch)
-    if case == "other_method":
-        config.speculative_config.method = "mtp"
-    elif case == "other_model":
-        config.model_config.hf_text_config.model_type = "qwen3_next"
-    elif case in ("other_layout", "blhnc"):
-        layout = KVCacheLayout.BLHNC if case == "blhnc" else KVCacheLayout.LBNHC
-        config.cache_config.get_resolved_kv_cache_layout = lambda: layout
-        config.cache_config.kv_cache_layout = layout.name
-    elif case == "external_connector":
-        config.kv_transfer_config = KVTransferConfig(
-            kv_connector="MooncakeConnectorV2", kv_role="kv_consumer", kv_connector_module_path="custom.connector"
-        )
-    elif case == "unsupported_connector":
-        config.kv_transfer_config = KVTransferConfig(kv_connector="other", kv_role="kv_consumer")
-    elif case == "layerwise":
-        config.kv_transfer_config = KVTransferConfig(
-            kv_connector="MooncakeConnectorV2", kv_role="kv_consumer", kv_connector_extra_config={"use_layerwise": True}
-        )
-    elif case == "no_qfa":
-        config.quant_config.enable_qfa_int8_quant = False
-    elif case == "pp":
-        config.parallel_config.pipeline_parallel_size = 2
-    elif case == "pcp":
-        config.parallel_config.prefill_context_parallel_size = 2
-    elif case == "dcp":
-        config.parallel_config.decode_context_parallel_size = 2
-    elif case == "kvpp":
-        config.additional_config["enable_kvpp"] = True
-    elif case == "replicated_draft":
-        # Replicating the single full draft shrinks the upstream group size
-        # to one, which would only exercise the no-savings fallback.
-        for name, layer in layers.items():
-            if name.startswith("swa"):
-                layers[name] = replace(layer, spec=replace(layer.spec, dcp_sharded=False))
-    elif case == "unaligned":
-        layer = layers["state0"]
-        layers["state0"] = replace(layer, spec=replace(layer.spec, page_size_padded=layer.spec.page_size_bytes + 16))
-    else:
-        layers = {name: layer for name, layer in layers.items() if layer.is_draft or name in ("state0", "target0")}
+def test_mooncake_unequal_tp_and_isolation(monkeypatch, replay, producer_connector, consumer_connector):
+    caches, producer = _register(monkeypatch, 2, "kv_producer", producer_connector, replay)
+    _, consumer = _register(monkeypatch, 4, "kv_consumer", consumer_connector, replay)
+    p, d = producer.layer_names.index("swa0"), consumer.layer_names.index("swa0")
+    # Two small producer blocks and one consumer block cover the same 18 kernel pages.
+    local, remote = align_swa_blocks(
+        [1],
+        [1, 2],
+        0,
+        0,
+        consumer.layer_block_sizes[d],
+        producer.layer_block_sizes[p],
+        consumer.block_size_scales[d][0],
+        producer.block_size_scales[p][0],
+        0,
+        2304,
+    )
+    assert local.tolist() == list(range(18, 36))
+    assert remote.tolist() == list(range(9, 27))
+
+    # The full draft writes the same block ID as the target. The SWA manager
+    # owns a different ID in the same physical slots as QFA and GDN.
+    target_scale = BLOCK // 128
+    swa_scale = producer.block_size_scales[p][0]
+    assert caches["swa0"][0][swa_scale].data_ptr() == caches["target0"][0][target_scale].data_ptr()
+    for view in caches["target0"]:
+        view[target_scale : 2 * target_scale].fill_(1)
+    for view in caches["draft"]:
+        view.zero_()
+    for view in caches["swa0"]:
+        view[2 * swa_scale :].zero_()
+    for view in caches["target0"]:
+        assert torch.all(view[target_scale : 2 * target_scale] == 1)
+
+
+def _assert_native(config, layers):
     builder = AscendKVCacheConfigBuilder()
     groups = builder.get_kv_cache_groups(config, layers, resolve_dcp_interleave=False)
     assert groups == DefaultKVCacheConfigBuilder().get_kv_cache_groups(config, layers)
+    assert get_dflash_pools(config, groups) is None
+
+
+@pytest.mark.parametrize(
+    "section,field,value",
+    [
+        ("speculative_config", "method", "mtp"),
+        ("cache_config", "kv_cache_layout", "BLHNC"),
+        ("quant_config", "enable_qfa_int8_quant", False),
+        ("parallel_config", "pipeline_parallel_size", 2),
+        ("parallel_config", "prefill_context_parallel_size", 2),
+        ("parallel_config", "decode_context_parallel_size", 2),
+        (None, "additional_config", {"enable_kvpp": True}),
+    ],
+)
+def test_native_fallback(monkeypatch, section, field, value):
+    config, layers = _hybrid(monkeypatch)
+    setattr(getattr(config, section) if section else config, field, value)
+    _assert_native(config, layers)
+
+
+@pytest.mark.parametrize(
+    "connector,options",
+    [
+        ("other", {}),
+        ("MooncakeConnectorV2", {"kv_connector_module_path": "custom.connector"}),
+        ("MooncakeConnectorV2", {"kv_connector_extra_config": {"use_layerwise": True}}),
+    ],
+)
+def test_unsupported_transfer(monkeypatch, connector, options):
+    config, layers = _hybrid(monkeypatch)
+    config.kv_transfer_config = KVTransferConfig(kv_connector=connector, kv_role="kv_consumer", **options)
+    _assert_native(config, layers)
+
+
+def test_no_savings(monkeypatch):
+    config, layers = _hybrid(monkeypatch)
+    _assert_native(config, {k: v for k, v in layers.items() if v.is_draft or k in ("state0", "target0")})
+
+
+@pytest.mark.parametrize("change", [{"dcp_sharded": False}, {"dtype": torch.float16}, {"is_draft": False}])
+def test_incompatible_window_keeps_native_placement(monkeypatch, change):
+    config, layers = _hybrid(monkeypatch)
+    groups = DefaultKVCacheConfigBuilder().get_kv_cache_groups(config, layers)
+    window = groups[-1]
+    specs = {name: replace(spec, **change) for name, spec in window.kv_cache_specs.items()}
+    groups[-1] = replace(window, kv_cache_specs=specs)
+    assert compact_dflash_pages(config, groups) is groups
+    # A different page size alone must not select DFlash placement.
+    specs = {name: replace(spec, page_size_padded=10 * MIB) for name, spec in specs.items()}
+    groups[-1] = replace(window, kv_cache_specs=specs)
+    assert get_dflash_pools(config, groups) is None
