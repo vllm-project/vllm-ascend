@@ -357,6 +357,18 @@ for the advanced STAIR fields and their defaults.
 | `mode` | str | `"dynamic"` | Select `"dynamic"` or `"static"`. `"dynamic"` runs runtime load collection and asynchronous expert rearrangement; `"static"` loads expert weights directly according to a `version: 1` placement snapshot from `expert_placement_path` without expert rearrangement, skipping runtime load recording unless `log_balancedness=true` (requires `--enable-eplb` and `expert_placement_path`). |
 | `expert_placement_path` | str | `None` | JSON file path on global rank 0's host for expert placement snapshots. When `mode="dynamic"`, committed placements are atomically exported whenever a rearranged layout achieves a new lowest observed whole-model peak-to-mean rank-load ratio before the next rearrangement (requires one EP group per PP stage covering all worker ranks). When `mode="static"`, required input snapshot path. Requires `--enable-eplb` and elastic EP disabled. |
 | `stair_config` | dict | `{}` | Advanced STAIR policy tuning. See the [EPLB tuning suggestions table](../feature_guide/expert_parallelism_load_balancer.md#tuning-suggestions) for all fields, defaults, and ranges. |
+| `enable_lplb` | bool | `False` | Enable LPLB routing-time load balancing: duplicated experts split their token flow between replicas each MoE layer according to a per-step solve, orthogonal to placement-level EPLB. Requires a redundant placement (`mode="dynamic"` or `expert_placement_path`). Supports pure TP/EP, DP attention (`data_parallel_size > 1`), and sequence parallelism: whenever `dp_metadata` is present, `lplb_min_tokens` is checked against the globally synchronized token count across DP/SP ranks, and ranks with an empty local batch join the per-layer histogram all-reduce with zeros. |
+| `lplb_min_tokens` | int | `2048` | Batches with fewer tokens than this threshold fall back to static replica binding (the routing solve does not pay off on tiny batches). Checked against the globally synchronized token count across DP/SP ranks when `dp_metadata` is present (including sequence-parallel shards); falls back to the local `topk_ids.shape[0]` only when `data_parallel_size=1` and sequence parallelism is off. |
+
+LPLB requires all of the following; unsupported setups log a warning at startup
+and keep the static EPLB replica mapping:
+
+| Requirement | Value |
+| ----------- | ----- |
+| Hardware | Atlas A2 (`ascend910b`) and Atlas A3 (`ascend910_93`) with the in-tree LPLB custom operators built |
+| Expert parallel size | `ep_size >= 2` |
+| Logical experts | `1 <= num_logical_experts <= 512` and a multiple of 8 |
+| Redundant experts | present (up to 4 replicas per expert; more than 4 replicas use a load-aware subset of 4) |
 
 <span id="scheduler_config"></span>**scheduler_config**
 

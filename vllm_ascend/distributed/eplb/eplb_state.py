@@ -228,6 +228,30 @@ class AscendEplbLayerState(_eplb_state.EplbLayerState):
                 self.allgather_expert_replica_routing_table.copy_(common_table, non_blocking=True)
 
 
+def _lplb_placement_views(
+    layer_state: "AscendEplbLayerState",
+) -> tuple[int, torch.Tensor, torch.Tensor, int]:
+    l2p = layer_state.logical_to_physical_map
+    if l2p is None:
+        raise RuntimeError("LPLB placement views require initialized EPLB layer state.")
+    ep_size = get_ep_group().world_size
+    log2phy_static = l2p.to(torch.int64)[:, 0].clamp_min(-1).to(torch.int32)
+    return ep_size, log2phy_static, l2p, layer_state.local_expert_count
+
+
+class _LplbMainLayerView:
+    def __init__(self, layer_state: "AscendEplbLayerState") -> None:
+        ep_size, log2phy_static, l2p_full, local_count = _lplb_placement_views(layer_state)
+        self.layer_state = layer_state
+        self.ep_size = ep_size
+        self.log2phy = log2phy_static
+        self.lplb_l2p_full = l2p_full
+        self.lplb_slots_per_rank = local_count
+
+    def get_log2phy_map(self) -> torch.Tensor:
+        return self.log2phy
+
+
 def refresh_model_routing_tables(
     model_state: Any,
     layer_idx: int | None = None,
@@ -245,6 +269,35 @@ def refresh_model_routing_tables(
         or getattr(model_state.model, "_xlite_eplb_refresh", None)
     ):
         _xlite_eplb_refresh(layer_idx)
+    from vllm_ascend.distributed.eplb.lplb import get_lplb_planner
+
+    planner = get_lplb_planner()
+    if planner is not None:
+        # Stream ownership: this runs on the main-thread compute stream (in
+        # async EPLB mode only after the transfer stream's
+        # ``_DeferredConsumedEvent``), so the in-place ``copy_`` table updates
+        # below are serialized against MoE forward reads by stream order.
+        for _, layer in selected_layers:
+            layer_state = layer.eplb_state
+            if not isinstance(layer_state, AscendEplbLayerState):
+                continue
+            # Only layers this planner enumerated at build time (the
+            # registered target model) may refresh planner tables: an
+            # unregistered draft model enumerating its own layers 0..M-1
+            # must never overwrite the target tables at those indices.
+            if getattr(layer_state, "_lplb_planner", None) is not planner:
+                continue
+            lplb_idx = getattr(layer_state, "_lplb_layer_idx", None)
+            if lplb_idx is None:
+                continue
+            ep_size, log2phy_static, l2p_full, local_count = _lplb_placement_views(layer_state)
+            planner.update_layer_tables(
+                lplb_idx,
+                ep_size,
+                log2phy_static,
+                l2p_full=l2p_full,
+                slots_per_rank=local_count,
+            )
     if hasattr(model_state, "_allgather_physical_map"):
         current_map = model_state.physical_to_logical_map
         # Async layer refreshes follow changed-layer commits. Comparing the

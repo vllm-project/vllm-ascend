@@ -258,3 +258,37 @@ def test_vision_branch_selects_mapping_once(hardware_profile, vision_supported):
         op.assert_not_called()
         map_op.assert_called_once_with(logical_ids, table)
     assert router._use_gating_top_k_with_map is vision_supported
+
+
+def test_lplb_enabled_disables_fused_gating_map():
+    router, logits, table = make_router()
+    logical_ids = torch.ones(3, 2, dtype=torch.int32)
+    lplb_out = logical_ids + 100
+    with (
+        patch.object(module, "use_allgather_eplb", return_value=False),
+        patch.object(patch_fused_moe, "use_allgather_eplb", return_value=False),
+        patch.object(patch_fused_moe, "_lplb_extra_ctx", return_value=SimpleNamespace(in_profile_run=False)),
+        patch.object(patch_fused_moe, "get_ep_group", return_value=SimpleNamespace(world_size=1)),
+        patch.object(patch_fused_moe, "lplb_redirect", return_value=lplb_out) as redirect,
+        patch.object(
+            torch.ops._C_ascend,
+            "moe_gating_top_k_hash",
+            return_value=(torch.ones(3, 2), logical_ids, None),
+            create=True,
+        ) as op,
+        patch.object(
+            torch.ops.vllm,
+            "ascend_eplb_map_to_physical",
+            return_value=logical_ids + 10,
+            create=True,
+        ) as map_op,
+    ):
+        assert router._can_fuse_gating_map() is True
+        router._lplb_enabled = True
+        assert router._can_fuse_gating_map() is False
+        _, ids = router._select_experts(logits, logits)
+    assert router._use_gating_top_k_with_map is False
+    assert op.call_args.kwargs["expert_replica_routing_table"] is None
+    redirect.assert_called_once()
+    map_op.assert_not_called()
+    torch.testing.assert_close(ids, lplb_out)
