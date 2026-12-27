@@ -65,7 +65,7 @@ def _first_block_end(view: torch.Tensor) -> int:
     return view.data_ptr() + elements * view.element_size()
 
 
-def planes_match_page(bound: KVCacheComponentPlanes, page: torch.Tensor) -> bool:
+def planes_match_page(bound: tuple[torch.Tensor, ...], page: torch.Tensor) -> bool:
     if len(bound) < 2:
         return False
     # Core exposes BHNC even for physical BNHC. Validate the pitch and range
