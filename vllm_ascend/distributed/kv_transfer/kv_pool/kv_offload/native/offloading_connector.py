@@ -420,6 +420,7 @@ class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
                 layer_cache = planes.get(layer_name, kv_caches[layer_name])
                 if memory is not None and isinstance(layer_cache, torch.Tensor):
                     # Mixed groups can still contain ordinary Core or Mamba pages.
+                    assert hasattr(kv_caches, "kernel_block_sizes")
                     split = kv_caches.kernel_block_sizes[group_id] != group.block_size
                     if split and layer_spec.page_size_bytes > layer_spec.unpadded_page_size_bytes:
                         raise NotImplementedError(f"Cannot offload split padded KV pages for {layer_name}.")

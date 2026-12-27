@@ -270,6 +270,8 @@ def bind_ascend_kv_caches(
     for group in kv_cache_config.kv_cache_groups:
         for name, spec in group.kv_cache_specs.items():
             layer = forward_context.get(name)
+            if layer is None:
+                continue
             page = getattr(layer, "kv_cache", None)
             if not (isinstance(page, torch.Tensor) and page.ndim == 4):
                 continue

@@ -25,7 +25,7 @@ def resolve_cache_model_cls(vllm_config: VllmConfig) -> type[SupportsKVCacheGrou
     supports_ascend_hisparse_grouping. Ordinary models stay lazily loaded.
     """
     model = getattr(vllm_config, "model_config", None)
-    if getattr(model, "supports_kv_cache_grouping", False) is not True:
+    if model is None or getattr(model, "supports_kv_cache_grouping", False) is not True:
         return None
     model_cls, _ = model.registry.resolve_model_cls(model.architectures, model)
     return model_cls
