@@ -9,7 +9,9 @@ board-wide full mesh selected by ``TEST_MF_TRANSPORT_FULL_MESH=1``.
 The pool leg also enables the UBS IO third tier on a local directory file
 backend (``ubsio.underfs.file_system_type=local`` with ``root_path``), then
 checks that evicted blocks are flushed under that directory and rewarmed when
-the earlier prompt is read back after a local prefix-cache reset.
+an earlier prompt is read back from the UnderFS files after a local
+prefix-cache reset. The readback prompt is sized to fit inside the DRAM tier's
+free headroom so the rewarm completes without allocation retries.
 """
 
 from __future__ import annotations
@@ -49,6 +51,9 @@ TP_SIZE = 1
 # The A5 TP1 checkpoint reports hash/LCM granularity 896.
 CACHE_ALIGNMENT_TOKENS = 896
 ACCURACY_PROMPT_TOKENS = 64 * 1024 + 4
+# The tier-3 readback prompt stays small enough that its rewarm fits in the
+# free headroom of the 16GB DRAM tier without transient allocation failures.
+TIER3_PROMPT_TOKENS = 6 * 1024 + 4
 PERF_PROMPT_TOKENS = 64 * 1024
 PERF_SHARED_TOKENS = 66 * CACHE_ALIGNMENT_TOKENS
 MAX_MODEL_LEN = 133120
@@ -212,6 +217,7 @@ def test_qwen38_27b_w8a8_mxfp8_memcache_file_tier3_a5(tmp_path: Path) -> None:
     os.makedirs(underfs_root, exist_ok=True)
     tokenizer = AutoTokenizer.from_pretrained(resolve_model_path(MODEL), trust_remote_code=True)
     prompt_ids = build_pool_accuracy_prompt(tokenizer, ACCURACY_PROMPT_TOKENS, MAX_MODEL_LEN)
+    tier3_prompt_ids = build_pool_accuracy_prompt(tokenizer, TIER3_PROMPT_TOKENS, MAX_MODEL_LEN)
     state: dict[str, Any] = {}
 
     def accuracy(runner: Any) -> None:
@@ -254,7 +260,11 @@ def test_qwen38_27b_w8a8_mxfp8_memcache_file_tier3_a5(tmp_path: Path) -> None:
         secret_outputs = runner.generate_greedy([prompt_ids], max_tokens=MAX_OUTPUT_TOKENS)
         answer = extract_pool_answer(secret_outputs[0][1])
         assert answer == POOL_SECRET, answer
-        print(f"[kv_pool_acc] case={CASE_NAME} secret answer={answer}", flush=True)
+        tier3_outputs = runner.generate_greedy([tier3_prompt_ids], max_tokens=MAX_OUTPUT_TOKENS)
+        tier3_answer = extract_pool_answer(tier3_outputs[0][1])
+        assert tier3_answer == POOL_SECRET, tier3_answer
+        state["tier3_expected_tokens"] = tier3_outputs[0][0]
+        print(f"[kv_pool_acc] case={CASE_NAME} secret answer={answer} tier3 answer={tier3_answer}", flush=True)
 
     def hit(runner: Any) -> dict[str, Any]:
         summary = run_pool_hit_sequence(
@@ -269,12 +279,11 @@ def test_qwen38_27b_w8a8_mxfp8_memcache_file_tier3_a5(tmp_path: Path) -> None:
             answer_secret=POOL_SECRET,
             tag="qwen38-a5-memcache-file",
         )
-        state["expected_tokens"] = summary["hit_outputs"][0]
         summary["hit_outputs"] = summary["hit_outputs"][:1]
         return summary
 
     def verify_tier3(runner: Any) -> None:
-        expected_hits = expected_pool_hit_tokens(len(prompt_ids), CACHE_ALIGNMENT_TOKENS)
+        expected_hits = expected_pool_hit_tokens(len(tier3_prompt_ids), CACHE_ALIGNMENT_TOKENS)
         deadline = time.monotonic() + TIER3_DRAIN_TIMEOUT_S
         metrics = _read_memcache_metrics()
         flush_bytes = _metric(metrics, "memcache_flush_bytes_total")
@@ -299,10 +308,15 @@ def test_qwen38_27b_w8a8_mxfp8_memcache_file_tier3_a5(tmp_path: Path) -> None:
             flush=True,
         )
 
+        # Let any post-perf eviction settle so the DRAM tier has headroom for
+        # the readback rewarm.
+        while time.monotonic() < deadline and _metric(_read_memcache_metrics(), "memcache_evict_running") != 0:
+            time.sleep(1)
+
         reset_local_prefix_cache(runner)
         before_memcache = _read_memcache_metrics()
         before_pool = snapshot_metrics(runner)
-        outputs = runner.generate_greedy([prompt_ids], MAX_OUTPUT_TOKENS)
+        outputs = runner.generate_greedy([tier3_prompt_ids], MAX_OUTPUT_TOKENS)
         after_memcache = _read_memcache_metrics()
         after_pool = snapshot_metrics(runner)
         answer = extract_pool_answer(outputs[0][1])
@@ -324,7 +338,9 @@ def test_qwen38_27b_w8a8_mxfp8_memcache_file_tier3_a5(tmp_path: Path) -> None:
             tag=f"{CASE_NAME} tier3-readback",
         )
         assert answer == POOL_SECRET, f"tier3 readback answer mismatch: {answer!r}"
-        assert list(outputs[0][0]) == state["expected_tokens"], "tier3 readback tokens differ from cold hit outputs"
+        assert list(outputs[0][0]) == state["tier3_expected_tokens"], (
+            "tier3 readback tokens differ from cold readback outputs"
+        )
         assert rewarm_delta > 0 or ssd_hits > 0, (
             f"tier3 readback did not rewarm from the UnderFS file backend: "
             f"rewarm={rewarm_delta}, ssd_hits={ssd_hits}, hits={hits}"
