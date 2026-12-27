@@ -1,0 +1,4 @@
+pr: 28829
+entries:
+  - category: bugfix
+    text: Fixed a startup error for Mooncake pull deployments when the decode tensor parallel size is a larger integer multiple of the prefill tensor parallel size.
