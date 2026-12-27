@@ -3048,7 +3048,7 @@ def test_forward_core_uses_checkpoint_recurrence_for_cold_and_cache_hit_prefills
     expected_output = torch.ones_like(q)
     expected_state = torch.ones_like(initial)
     exporter = Mock()
-    kv_cache = (torch.empty(2, 3, 384), torch.zeros(2, 1, 128, 128, dtype=torch.bfloat16))
+    kv_cache: tuple = (torch.empty(2, 3, 384), torch.zeros(2, 1, 128, 128, dtype=torch.bfloat16))
     trackers = torch.zeros(2, 2, dtype=torch.int32) if use_replayssm else None
     if trackers is not None:
         kv_cache = kv_cache + (trackers,)

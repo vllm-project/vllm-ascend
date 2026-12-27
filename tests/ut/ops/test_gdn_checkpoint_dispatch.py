@@ -76,7 +76,7 @@ def test_checkpoint_export_uses_metadata_and_cache_dtype(monkeypatch, creates_ch
         prefill_query_start_loc=torch.tensor([0, 128]),
         non_spec_prefill_metadata=SimpleNamespace(chunk=chunk_metadata()),
     )
-    kv_cache = (torch.empty(2, 3, 4), torch.empty(2, 2, 8, 4, dtype=torch.bfloat16))
+    kv_cache: tuple = (torch.empty(2, 3, 4), torch.empty(2, 2, 8, 4, dtype=torch.bfloat16))
     trackers = torch.zeros(2, 2, dtype=torch.int32) if use_replayssm else None
     if trackers is not None:
         kv_cache = kv_cache + (trackers,)
