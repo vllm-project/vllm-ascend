@@ -242,7 +242,7 @@ def _mooncake_consumer() -> tuple[AscendECMooncakeConnector, AscendECMooncakeSch
     consumer._needed_by = {}
     consumer._needs = {}
     consumer._dropped = []
-    if not vllm_version_is("0.35.0"):
+    if not vllm_version_is("0.36.0"):
         consumer._released = {}
         consumer._request_users = {}
         consumer._push_users = {}
@@ -657,7 +657,7 @@ def test_resumed_waiting_request_loads_encoder_output_first(scheduler_cls, monke
     scheduler.add_request(request)
     request.num_computed_tokens = 2
 
-    if not vllm_version_is("0.35.0"):
+    if not vllm_version_is("0.36.0"):
         # A completed request left an unused image while this one waits on a load.
         earlier = _image_request([("stale", 2)], request_id="earlier-request")
         scheduler.encoder_cache_manager.allocate(earlier, 0)
@@ -665,7 +665,7 @@ def test_resumed_waiting_request_loads_encoder_output_first(scheduler_cls, monke
         monkeypatch.setattr(consumer, "take_evictable_items", lambda: ["stale"])
 
     deferred = scheduler.schedule()
-    if not vllm_version_is("0.35.0"):
+    if not vllm_version_is("0.36.0"):
         assert deferred.free_encoder_mm_hashes == ["stale"]
         assert "stale" not in scheduler.encoder_cache_manager.cached
     assert request.request_id not in deferred.num_scheduled_tokens

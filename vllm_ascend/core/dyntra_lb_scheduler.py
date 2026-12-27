@@ -1243,7 +1243,8 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
             }
         )
 
-        if self.ec_connector is not None and not vllm_version_is("0.35.0"):
+        # `take_evictable_items` and `evict_unreferenced` do not exist in v0.36.0.
+        if self.ec_connector is not None and not vllm_version_is("0.36.0"):
             self.encoder_cache_manager.evict_unreferenced(self.ec_connector.take_evictable_items())
 
         # Check if the scheduling constraints are satisfied.
