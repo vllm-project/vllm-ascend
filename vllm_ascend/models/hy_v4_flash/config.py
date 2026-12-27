@@ -14,7 +14,6 @@ from vllm.v1.core.kv_cache_planning import _group_layers_by_spec, _pool_bytes_pe
 from vllm.v1.kv_cache_interface import HiddenStateCacheSpec, MLAAttentionSpec
 
 from vllm_ascend.device.device_config import is_950
-from vllm_ascend.models.kv_cache_policy import KVCacheLayoutPolicy
 from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import INDEX_DIM
 
 if TYPE_CHECKING:
@@ -63,14 +62,20 @@ def uses_eager_prefill_fusions(vllm_config) -> bool:
 PACKED_CACHE_FORMAT = "hy4_packed"
 
 
+class _DecodeIndexBudget:
+    @staticmethod
+    def get_ascend_pool_bytes_per_block(config, groups):
+        return get_hy4_kv_cache_bytes_per_block(config, groups)
+
+
 @dataclass(frozen=True, kw_only=True)
-class PackedAttentionSpec(MLAAttentionSpec):
+class PackedAttentionSpec(_DecodeIndexBudget, MLAAttentionSpec):
     # Report off-pool pages to EngineCore without changing the main page stride.
     decode_index_geometry: tuple[torch.dtype, int, torch.dtype | None] | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
-class DecodeHiddenStateSpec(HiddenStateCacheSpec):
+class DecodeHiddenStateSpec(_DecodeIndexBudget, HiddenStateCacheSpec):
     decode_index_geometry: tuple[torch.dtype, int, torch.dtype | None]
 
 
@@ -169,7 +174,3 @@ def _get_hy4_decode_index_bytes_per_block(groups) -> int:
             scale_bytes = scales_dtype.itemsize if scales_dtype is not None else 0
             total += (group.block_size // ratio) * (INDEX_DIM * pages_dtype.itemsize + scale_bytes)
     return total
-
-
-def kv_cache_policy() -> KVCacheLayoutPolicy:
-    return KVCacheLayoutPolicy(name="hy_v4_flash", pool_bytes_per_block=get_hy4_kv_cache_bytes_per_block)

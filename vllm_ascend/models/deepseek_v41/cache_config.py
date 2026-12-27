@@ -32,7 +32,6 @@ from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     get_current_hardware_profile,
 )
-from vllm_ascend.models.kv_cache_policy import KVCacheLayoutPolicy
 
 
 class AscendCircularBufferManager(CircularBufferManager):
@@ -394,14 +393,17 @@ def place_deepseek_v41_cache(vllm_config: VllmConfig, groups, num_blocks: int) -
     )
 
 
-def kv_cache_policy() -> KVCacheLayoutPolicy:
-    return KVCacheLayoutPolicy(
-        name="deepseek_v41",
-        get_groups=lambda vllm_config, configs, _default_groups: (
-            group_layer_configs(configs)
-            if is_deepseek_v41_cache({name: cfg.spec for name, cfg in configs.items()})
-            else None
-        ),
-        matches_groups=lambda _vllm_config, groups: is_deepseek_v41_cache(groups),
-        place_groups=place_deepseek_v41_cache,
-    )
+class DeepseekV41CacheMixin:
+    @classmethod
+    def get_kv_cache_groups(cls, vllm_config, layer_configs):
+        from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
+
+        if is_deepseek_v41_cache({name: layer.spec for name, layer in layer_configs.items()}):
+            return group_layer_configs(layer_configs)
+        return get_kv_cache_groups(vllm_config, layer_configs)
+
+    @staticmethod
+    def get_ascend_kv_cache_config(config, groups, num_blocks):
+        if not is_deepseek_v41_cache(groups):
+            return None
+        return place_deepseek_v41_cache(config, groups, num_blocks)

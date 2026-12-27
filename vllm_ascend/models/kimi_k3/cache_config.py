@@ -82,3 +82,19 @@ def _get_kimi_k3_dspark_mixed_kv_cache_groups(
         [len(group.layer_names) for group in groups[1:]],
     )
     return groups
+
+
+class KimiK3CacheMixin:
+    supports_ascend_hisparse_grouping = True
+
+    @classmethod
+    def get_kv_cache_groups(cls, vllm_config, layer_configs):
+        return group_kimi_layers(vllm_config, layer_configs)
+
+    @staticmethod
+    def get_ascend_kv_cache_config(config, groups, num_blocks):
+        if config.model_config.hf_config.model_type != "kimi_k31":
+            return None
+        from vllm_ascend.models.kimi_k3.paired_sfa_cache import paired_sfa_cache_config
+
+        return paired_sfa_cache_config(config, groups, num_blocks)

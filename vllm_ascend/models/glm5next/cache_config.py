@@ -34,7 +34,6 @@ from vllm_ascend.attention.kv_cache_interface import (
     get_kv_cache_compression_ratio,
 )
 from vllm_ascend.models.glm5next.kv_cache import KpoolTailManager, is_glm5_next_cache_spec
-from vllm_ascend.models.kv_cache_policy import KVCacheLayoutPolicy
 
 
 @dataclass(frozen=True)
@@ -445,14 +444,19 @@ def get_glm5_next_kv_cache_config(
     )
 
 
-def kv_cache_policy() -> KVCacheLayoutPolicy:
-    return KVCacheLayoutPolicy(
-        name="glm5_next",
-        get_groups=lambda vllm_config, configs, _default_groups: (
-            get_glm5_next_kv_cache_groups(vllm_config, configs)
-            if any(is_glm5_next_cache_spec(cfg.spec) for cfg in configs.values())
-            else None
-        ),
-        matches_groups=lambda _vllm_config, groups: is_glm5_next_groups(groups),
-        place_groups=get_glm5_next_kv_cache_config,
-    )
+class Glm5NextCacheMixin:
+    supports_ascend_hisparse_grouping = True
+
+    @classmethod
+    def get_kv_cache_groups(cls, vllm_config, layer_configs):
+        from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
+
+        if any(is_glm5_next_cache_spec(layer.spec) for layer in layer_configs.values()):
+            return get_glm5_next_kv_cache_groups(vllm_config, layer_configs)
+        return get_kv_cache_groups(vllm_config, layer_configs)
+
+    @staticmethod
+    def get_ascend_kv_cache_config(config, groups, num_blocks):
+        if not is_glm5_next_groups(groups):
+            return None
+        return get_glm5_next_kv_cache_config(config, groups, num_blocks)

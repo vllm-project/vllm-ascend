@@ -24,7 +24,7 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests import kv_cache_utils as cache_storage
 from tests.kv_cache_utils import allocate_cache
-from tests.ut.kvpp_utils import make_layer_cache_configs
+from tests.ut.kvpp_utils import cache_model_config, make_layer_cache_configs
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.dsa_v1 import AscendDSABackend
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
@@ -41,6 +41,7 @@ from vllm_ascend.attention.mla_v1 import AscendMLAAttention, AscendMLABackend
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
 from vllm_ascend.distributed.kv_transfer.utils import utils as transfer_utils
+from vllm_ascend.models.glm5next.cache_config import Glm5NextCacheMixin
 from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
 
@@ -60,13 +61,14 @@ def _make_glm_runtime(
     enable_kvpp: bool = False,
 ):
     text_config = SimpleNamespace(model_type=model_type, num_hidden_layers=4, index_topk=2048)
+    model_cls = Glm5NextCacheMixin if model_type == "glm5_next_text" else object
     return SimpleNamespace(
         additional_config={"enable_kvpp": enable_kvpp},
-        model_config=SimpleNamespace(
+        model_config=cache_model_config(
+            model_cls,
             hf_config=text_config,
             hf_text_config=text_config,
             use_mla=True,
-            supports_kv_cache_grouping=False,
             get_total_num_hidden_layers=lambda: text_config.num_hidden_layers,
         ),
         cache_config=SimpleNamespace(

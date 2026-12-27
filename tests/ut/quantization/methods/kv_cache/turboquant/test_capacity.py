@@ -16,9 +16,9 @@ from vllm.v1.core.kv_cache_utils import get_max_concurrency_for_kv_cache_config
 from vllm.v1.kv_cache_interface import KVCacheGroup, MLAAttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from tests.ut.kvpp_utils import make_layer_cache_configs
+from tests.ut.kvpp_utils import cache_model_config, make_layer_cache_configs
 from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec
-from vllm_ascend.models.deepseek_v4.cache_config import get_deepseek_v4_groups
+from vllm_ascend.models.deepseek_v4.cache_config import DeepseekV4CacheMixin, get_deepseek_v4_groups
 from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache
 
@@ -158,7 +158,7 @@ def test_tq_planner_detects_pipeline_rank_without_c4():
     assert cache.uses_turboquant_groups(groups)
     assert all(spec.head_size == 512 for group in groups for spec in group.kv_cache_specs.values())
     config = SimpleNamespace(
-        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="deepseek_v4")),
+        model_config=cache_model_config(DeepseekV4CacheMixin, hf_config=SimpleNamespace(model_type="deepseek_v4")),
         attention_config=SimpleNamespace(hisparse_config=None),
         cache_config=SimpleNamespace(prefix_cache_retention_interval=None),
     )
@@ -222,7 +222,9 @@ def test_common_stride_uses_largest_group_without_page_bin_fragmentation():
 @pytest.mark.parametrize("max_model_len", [131072, 1048576])
 def test_mixed_cache_capacity_and_normalization(block_size, max_model_len):
     config = SimpleNamespace(
-        model_config=SimpleNamespace(max_model_len=max_model_len, hf_config=SimpleNamespace(model_type="deepseek_v4")),
+        model_config=cache_model_config(
+            DeepseekV4CacheMixin, max_model_len=max_model_len, hf_config=SimpleNamespace(model_type="deepseek_v4")
+        ),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         attention_config=SimpleNamespace(hisparse_config=None),
         cache_config=SimpleNamespace(num_gpu_blocks_override=None, prefix_cache_retention_interval=None),

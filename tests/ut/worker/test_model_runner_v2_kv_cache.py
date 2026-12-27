@@ -882,15 +882,6 @@ def test_component_plane_overlap_is_indexed_once_per_binding():
     assert cache.can_use_component_planes(pages, config, context["b"])
 
 
-def test_layout_policies_use_single_priority_order():
-    from vllm_ascend.models.kv_cache_policy import get_layout_policies
-
-    names = [policy.name for policy in get_layout_policies()]
-    assert names == ["deepseek_v41", "step5", "kimi_k31", "glm5_next", "qwen4_exp", "deepseek_v4", "hy_v4_flash"]
-    assert names.index("glm5_next") < names.index("deepseek_v4")
-    assert names.index("deepseek_v41") < names.index("deepseek_v4")
-
-
 def test_plane_layout_is_explicit_even_when_page_views_are_dense():
     from vllm_ascend.attention.kv_cache_binding import bound_component_planes
     from vllm_ascend.attention.kv_cache_interface import create_contiguous_cache_component_views

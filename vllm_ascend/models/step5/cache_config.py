@@ -45,8 +45,6 @@ from vllm.v1.core.kv_cache_planning import _bucket_layers, _get_kv_cache_bytes_p
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheLayerConfig, KVCacheSpec, KVCacheTensor
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_ascend.models.kv_cache_policy import KVCacheLayoutPolicy
-
 _STEP5_RING_SUFFIX = ".csa_tail_ring"
 _STEP5_SUMMARY_SUFFIX = ".sparse_summary_cache"
 _STEP5_AUX_SUFFIXES = (_STEP5_RING_SUFFIX, _STEP5_SUMMARY_SUFFIX)
@@ -143,14 +141,17 @@ def get_step5_kv_cache_config_from_groups(
     )
 
 
-def kv_cache_policy() -> KVCacheLayoutPolicy:
-    return KVCacheLayoutPolicy(
-        name="step5",
-        get_groups=lambda vllm_config, configs, default_groups: (
-            get_step5_kv_cache_groups(vllm_config, configs, default_groups)
-            if is_step5_kv_cache_spec({name: cfg.spec for name, cfg in configs.items()})
-            else None
-        ),
-        matches_groups=lambda _vllm_config, groups: is_step5_groups(groups),
-        place_groups=get_step5_kv_cache_config_from_groups,
-    )
+class Step5CacheMixin:
+    @classmethod
+    def get_kv_cache_groups(cls, vllm_config, layer_configs):
+        from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
+
+        if is_step5_kv_cache_spec({name: layer.spec for name, layer in layer_configs.items()}):
+            return get_step5_kv_cache_groups(vllm_config, layer_configs, get_kv_cache_groups)
+        return get_kv_cache_groups(vllm_config, layer_configs)
+
+    @staticmethod
+    def get_ascend_kv_cache_config(config, groups, num_blocks):
+        if not is_step5_groups(groups):
+            return None
+        return get_step5_kv_cache_config_from_groups(config, groups, num_blocks)

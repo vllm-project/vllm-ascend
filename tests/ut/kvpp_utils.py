@@ -328,3 +328,15 @@ def make_attention_cache_case(packed, *, mla_cache_layout: str | None = None):
     config.model_config.hf_config.model_type = model_type
     config.model_config.hf_text_config.model_type = model_type
     return config, specs, layers
+
+
+def cache_model_config(model_cls, **kwargs):
+    """Expose a model's real grouping hooks through Core's registry interface."""
+    from vllm.model_executor.models.interfaces import supports_kv_cache_grouping
+
+    return SimpleNamespace(
+        supports_kv_cache_grouping=supports_kv_cache_grouping(model_cls),
+        architectures=[model_cls.__name__],
+        registry=SimpleNamespace(resolve_model_cls=lambda *_: (model_cls, model_cls.__name__)),
+        **kwargs,
+    )

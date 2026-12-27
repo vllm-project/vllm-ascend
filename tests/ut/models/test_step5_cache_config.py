@@ -24,10 +24,11 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, KVCacheSpec
 
 from tests.ut.cache_fixtures import make_cache_group
-from tests.ut.kvpp_utils import cache_block_bytes, make_layer_cache_configs
+from tests.ut.kvpp_utils import cache_block_bytes, cache_model_config, make_layer_cache_configs
 from vllm_ascend.attention.kv_cache_interface import CircularBufferSpec
 from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.models.step5.cache_config import (
+    Step5CacheMixin,
     get_step5_kv_cache_config_from_groups,
     get_step5_kv_cache_groups,
     is_step5_groups,
@@ -113,7 +114,7 @@ def _planned_groups():
 
 def _vllm_config(max_model_len: int = 8192, num_gpu_blocks_override: int | None = None):
     return SimpleNamespace(
-        model_config=SimpleNamespace(max_model_len=max_model_len),
+        model_config=cache_model_config(Step5CacheMixin, max_model_len=max_model_len),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         max_in_flight_tokens=8192,
         cache_config=SimpleNamespace(
@@ -124,7 +125,7 @@ def _vllm_config(max_model_len: int = 8192, num_gpu_blocks_override: int | None 
 
 
 def _planner_vllm_config():
-    """Config for builder/planner dispatch: they read hf_config.model_type."""
+    """Expose Step5 hooks to the upstream planner."""
     config = _vllm_config()
     config.model_config.hf_config = SimpleNamespace(model_type="step5")
     config.model_config.hf_text_config = config.model_config.hf_config
@@ -314,7 +315,6 @@ def test_step5_groups_keep_native_pages_and_summary_cost():
 
 def test_step5_builder_characterization() -> None:
     vllm_config = _planner_vllm_config()
-    vllm_config.model_config.supports_kv_cache_grouping = False
     vllm_config.parallel_config = SimpleNamespace(decode_context_parallel_size=1)
     vllm_config.scheduler_config = SimpleNamespace(disable_hybrid_kv_cache_manager=False)
     vllm_config.cache_config.get_resolved_kv_cache_layout = lambda: SimpleNamespace(

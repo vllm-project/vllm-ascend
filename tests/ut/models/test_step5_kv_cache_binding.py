@@ -14,10 +14,11 @@ from vllm.v1.worker.utils import AttentionGroup
 
 import tests.kv_cache_utils as cache_storage
 from tests.kv_cache_utils import allocate_cache
-from tests.ut.kvpp_utils import cache_block_bytes, make_layer_cache_configs
+from tests.ut.kvpp_utils import cache_block_bytes, cache_model_config, make_layer_cache_configs
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.kv_cache_interface import CircularBufferSpec
 from vllm_ascend.models.step5.cache_config import (
+    Step5CacheMixin,
     get_step5_kv_cache_config_from_groups,
     get_step5_kv_cache_groups,
 )
@@ -67,7 +68,8 @@ def _orig_groups(vllm_config, layers):
 def _plan(num_blocks: int = 3):
     vllm_config = SimpleNamespace(
         attention_config=SimpleNamespace(hisparse_config=None),
-        model_config=SimpleNamespace(
+        model_config=cache_model_config(
+            Step5CacheMixin,
             max_model_len=8192,
             hf_config=SimpleNamespace(model_type="step5"),
             hf_text_config=SimpleNamespace(model_type="step5"),

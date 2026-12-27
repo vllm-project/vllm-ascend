@@ -29,6 +29,7 @@ from vllm.models.deepseek_v4.common.mm_preprocess import (
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
 
+from vllm_ascend.models.deepseek_v4.cache_config import DeepseekV4CacheMixin
 from vllm_ascend.models.deepseek_v4.model import AscendDeepseekV4ForCausalLM
 from vllm_ascend.models.deepseek_v4.vision import (
     DeepseekV4Aligner,
@@ -51,6 +52,7 @@ def _vision_parameter_name(name: str) -> str | None:
     dummy_inputs=DeepseekV4VLDummyInputsBuilder,
 )
 class AscendDeepseekV4ForConditionalGeneration(
+    DeepseekV4CacheMixin,
     nn.Module,
     SupportsMultiModal,
     SupportsPP,

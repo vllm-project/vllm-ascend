@@ -38,8 +38,16 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
 )
 from vllm_ascend.hisparse.layout import get_hisparse_layout
 from vllm_ascend.hisparse.utils import is_hisparse_enabled
-from vllm_ascend.models.kv_cache_policy import get_layout_policies
 from vllm_ascend.utils import vllm_version_is
+
+
+def _cache_model_cls(vllm_config: VllmConfig):
+    """Resolve only models that Core already loads for model-owned grouping."""
+    model = getattr(vllm_config, "model_config", None)
+    if getattr(model, "supports_kv_cache_grouping", False) is not True:
+        return None
+    model_cls, _ = model.registry.resolve_model_cls(model.architectures, model)
+    return model_cls
 
 
 @dataclass
@@ -100,27 +108,19 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             layout = get_hisparse_layout(tuple(config.spec for config in configs.values()))
             hisparse_groups = layout.make_groups(vllm_config, configs, builder=self)
             return _apply_hisparse_ascendstore_admission(vllm_config, hisparse_groups)
-        default_groups = super().get_kv_cache_groups
-        for policy in get_layout_policies():
-            if policy.get_groups is None:
-                continue
-            groups = policy.get_groups(vllm_config, configs, default_groups)
-            if groups is not None:
-                return groups
-
-        return default_groups(vllm_config, configs)
+        # Core dispatches SupportsKVCacheGrouping on the registered target model.
+        return super().get_kv_cache_groups(vllm_config, configs)
 
     def get_kv_cache_config_from_groups(self, vllm_config, kv_cache_groups, num_blocks) -> KVCacheConfig:
         host_pool_plan: AbstractContextManager[None] = nullcontext()
         hisparse_enabled = is_hisparse_enabled(vllm_config)
+        model_cls = _cache_model_cls(vllm_config)
         if hisparse_enabled:
-            for policy in get_layout_policies():
-                if policy.place_hisparse is not None:
-                    config = policy.place_hisparse(
-                        vllm_config, kv_cache_groups, num_blocks, super().get_kv_cache_config_from_groups
-                    )
-                    if config is not None:
-                        return config
+            place = getattr(model_cls, "place_ascend_hisparse_cache", None)
+            if place is not None:
+                config = place(vllm_config, kv_cache_groups, num_blocks, super().get_kv_cache_config_from_groups)
+                if config is not None:
+                    return config
             from vllm_ascend.hisparse.host_pool import plan_shared_host_pool
 
             host_pool_plan = plan_shared_host_pool(vllm_config.kv_transfer_config)
@@ -135,12 +135,9 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             if hisparse_enabled:
                 config = super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
                 return _attach_transfer_and_speculation_metadata(vllm_config, config)
-            config = None
-            for policy in get_layout_policies():
-                if policy.matches_groups is not None and policy.matches_groups(vllm_config, kv_cache_groups):
-                    assert policy.place_groups is not None
-                    config = policy.place_groups(vllm_config, kv_cache_groups, num_blocks)
-                    break
+            # Re-evaluate the projected groups on every PP stage.
+            place = getattr(model_cls, "get_ascend_kv_cache_config", None)
+            config = place(vllm_config, kv_cache_groups, num_blocks) if place is not None else None
             if config is None and (pools := _get_native_replicated_draft_pools(kv_cache_groups)) is not None:
                 config = self._place_native_replicated_draft_pools(vllm_config, kv_cache_groups, pools, num_blocks)
             if config is None:
@@ -189,11 +186,18 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             private_bytes = get_310p_private_pool_bytes_per_block(vllm_config, kv_cache_groups)
             if private_bytes is not None:
                 return private_bytes
-        for policy in get_layout_policies():
-            if policy.pool_bytes_per_block is not None:
-                size = policy.pool_bytes_per_block(vllm_config, kv_cache_groups)
-                if size is not None:
-                    return size
+        # An adapter can account for allocations outside Core's shared pool.
+        hooks = {
+            hook
+            for group in kv_cache_groups
+            for spec in group.kv_cache_specs.values()
+            if (hook := getattr(type(spec), "get_ascend_pool_bytes_per_block", None)) is not None
+        }
+        if len(hooks) > 1:
+            raise ValueError("Conflicting KV cache pool accounting hooks.")
+        if hooks:
+            (account,) = hooks
+            return account(vllm_config, kv_cache_groups)
         # Core probes one block for ordinary single-backing placements.
         return None
 

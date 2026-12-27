@@ -126,6 +126,7 @@ from vllm_ascend.utils import (
 )
 
 from .cache_config import (
+    DeepseekV41CacheMixin,
     make_folded_index_cache_spec,
     make_index_cache_spec,
     make_mla_cache_spec,
@@ -2638,7 +2639,9 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         return hidden_states, pre_mix, *aux
 
 
-class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, SupportsPP, SupportsLoRA, SupportsEagle3):
+class AscendDeepseekV41LLMForCausalLM(
+    DeepseekV41CacheMixin, nn.Module, DeepseekV41MixtureOfExperts, SupportsPP, SupportsLoRA, SupportsEagle3
+):
     packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
     model_cls = DeepseekV41Model
 

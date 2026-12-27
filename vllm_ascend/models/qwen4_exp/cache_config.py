@@ -27,7 +27,6 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_ascend.attention.kv_cache_interface import CircularBufferSpec, get_kv_cache_compression_ratio
-from vllm_ascend.models.kv_cache_policy import KVCacheLayoutPolicy
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_PAGE_SIZE
 
 QWEN4_EXP_MODEL_TYPES: Final = ("qwen4_exp", "qwen4_exp_text", "qwen4_exp_mtp")
@@ -562,13 +561,22 @@ def get_qwen4_exp_kv_cache_config(
     )
 
 
-def kv_cache_policy() -> KVCacheLayoutPolicy:
-    return KVCacheLayoutPolicy(
-        name="qwen4_exp",
-        place_hisparse=place_qsa_hisparse_cache,
-        get_groups=get_qwen4_exp_kv_cache_groups,
-        matches_groups=lambda _vllm_config, groups: is_qwen4_exp_kv_cache_groups(groups),
-        place_groups=lambda vllm_config, groups, num_blocks: get_qwen4_exp_kv_cache_config(
-            vllm_config, groups, num_blocks=num_blocks
-        ),
-    )
+class Qwen4ExpCacheMixin:
+    supports_ascend_hisparse_grouping = True
+
+    place_ascend_hisparse_cache = staticmethod(place_qsa_hisparse_cache)
+
+    @classmethod
+    def get_kv_cache_groups(cls, vllm_config, layer_configs):
+        from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
+
+        groups = get_qwen4_exp_kv_cache_groups(vllm_config, layer_configs, get_kv_cache_groups)
+        if groups is not None:
+            return groups
+        return get_kv_cache_groups(vllm_config, layer_configs)
+
+    @staticmethod
+    def get_ascend_kv_cache_config(config, groups, num_blocks):
+        if not is_qwen4_exp_kv_cache_groups(groups):
+            return None
+        return get_qwen4_exp_kv_cache_config(config, groups, num_blocks=num_blocks)

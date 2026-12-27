@@ -99,6 +99,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_reduce_scatter,
     sp_shard,
 )
+from vllm_ascend.models.step5.cache_config import Step5CacheMixin
 from vllm_ascend.models.step5.sparse_attention import (
     AscendStep5CSATailRing,
     AscendStep5DSABackend,
@@ -1321,7 +1322,7 @@ def _reshape_step5_fused_expert_weights(
         yield name, tensor
 
 
-class AscendStep5ForCausalLM(Step5ForCausalLM):
+class AscendStep5ForCausalLM(Step5CacheMixin, Step5ForCausalLM):
     def __init__(
         self,
         *,

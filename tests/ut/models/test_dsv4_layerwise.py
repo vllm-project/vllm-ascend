@@ -14,7 +14,7 @@ from vllm.v1.core import kv_cache_planning
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests.kv_cache_utils import allocate_cache, patch_cache_allocator
-from tests.ut.kvpp_utils import make_layer_cache_configs
+from tests.ut.kvpp_utils import cache_model_config, make_layer_cache_configs
 from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import MooncakeMetadataThread
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import MooncakeTransferMetadataGroups
@@ -27,6 +27,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     get_layerwise_reuse_backing_bytes,
     get_layerwise_reuse_layout,
 )
+from vllm_ascend.models.deepseek_v4.cache_config import DeepseekV4CacheMixin
 from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.utils import vllm_version_is
 
@@ -41,7 +42,8 @@ def make_layout(model="flash", *, block_size=32, cache_format="a3", buffers=2, i
     runtime = SimpleNamespace(
         additional_config={},
         attention_config=SimpleNamespace(hisparse_config=None),
-        model_config=SimpleNamespace(
+        model_config=cache_model_config(
+            DeepseekV4CacheMixin,
             hf_config=hf,
             hf_text_config=hf,
             get_num_layers=lambda _: count,

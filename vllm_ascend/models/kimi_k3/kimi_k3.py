@@ -102,6 +102,7 @@ from vllm_ascend.distributed.pp_transport.pp_util import (
 )
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTPLayout
+from vllm_ascend.models.kimi_k3.cache_config import KimiK3CacheMixin
 from vllm_ascend.models.kimi_k3.shared_expert import _configure_shared_expert_mxfp8
 from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
 from vllm_ascend.ops.fused_moe.shared_experts import SharedExpertParallelMode
@@ -1647,17 +1648,10 @@ class AscendKimiK3MultiModalProjector(KimiK25MultiModalProjector):
     info=KimiK3ProcessingInfo,
     dummy_inputs=KimiK3DummyInputsBuilder,
 )
-class AscendKimiK3ForConditionalGeneration(UpstreamKimiK3ForConditionalGeneration):
+class AscendKimiK3ForConditionalGeneration(KimiK3CacheMixin, UpstreamKimiK3ForConditionalGeneration):
     """Upstream Kimi K3 multimodal wrapper with Ascend text/projector layers."""
 
     supports_replayssm: ClassVar[Literal[True]] = True
-    supports_ascend_hisparse_grouping: ClassVar[bool] = True
-
-    @classmethod
-    def get_kv_cache_groups(cls, vllm_config, layer_configs):
-        from vllm_ascend.models.kimi_k3.cache_config import group_kimi_layers
-
-        return group_kimi_layers(vllm_config, layer_configs)
 
     @classmethod
     def get_packed_hybrid_block_size(cls, vllm_config, attn_page_size_1_token, mamba_page_size, alignment) -> None:

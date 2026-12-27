@@ -22,10 +22,11 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests import kv_cache_utils as cache_storage
 from tests.ut.cache_fixtures import MambaLayout, first_layout, make_cache_group
-from tests.ut.kvpp_utils import cache_block_bytes, make_layer_cache_configs
+from tests.ut.kvpp_utils import cache_block_bytes, cache_model_config, make_layer_cache_configs
 from vllm_ascend.attention.kv_cache_interface import CircularBufferSpec, create_cache_component_views
 from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder, _annotate_dspark_groups
 from vllm_ascend.models.qwen4_exp.cache_config import (
+    Qwen4ExpCacheMixin,
     _merge_mamba_state_groups,
     _merge_qsa_composite_groups,
     _prepare_qsa_composite_groups,
@@ -265,7 +266,8 @@ def test_qwen4_cache_admission_matches_unified_planner_allocation() -> None:
         *owners,
     )
     vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(
+        model_config=cache_model_config(
+            Qwen4ExpCacheMixin,
             max_model_len=135168,
             hf_config=SimpleNamespace(model_type="qwen4_exp"),
             hf_text_config=SimpleNamespace(model_type="qwen4_exp_text"),
@@ -302,7 +304,9 @@ def test_mamba_state_groups_merge_shares_one_block_table() -> None:
         *owners,
     )
     vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(max_model_len=135168, hf_config=SimpleNamespace(model_type="qwen4_exp")),
+        model_config=cache_model_config(
+            Qwen4ExpCacheMixin, max_model_len=135168, hf_config=SimpleNamespace(model_type="qwen4_exp")
+        ),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         cache_config=SimpleNamespace(
             block_size=specs["model.layers.3.self_attn.attn"].block_size,
@@ -548,7 +552,8 @@ def test_mx_hybrid_block_alignment_and_grouping(
         get_resolved_kv_cache_layout=lambda: layout,
     )
     config = SimpleNamespace(
-        model_config=SimpleNamespace(
+        model_config=cache_model_config(
+            Qwen4ExpCacheMixin,
             use_mla=False,
             hf_config=SimpleNamespace(model_type="qwen4_exp"),
             hf_text_config=SimpleNamespace(model_type="qwen4_exp_text", indexer_compress_ratio=4),
@@ -557,7 +562,6 @@ def test_mx_hybrid_block_alignment_and_grouping(
             get_num_kv_heads=lambda cfg: 2,
             get_head_size=lambda: 256,
             get_mamba_chunk_size=lambda: 64,
-            supports_kv_cache_grouping=False,
         ),
         cache_config=cache,
         speculative_config=None,
@@ -708,7 +712,7 @@ def test_platform_builder_uses_qwen_pool_accounting() -> None:
     runtime = SimpleNamespace(
         attention_config=SimpleNamespace(hisparse_config=None),
         cache_config=SimpleNamespace(prefix_cache_retention_interval=None),
-        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen4_exp")),
+        model_config=cache_model_config(Qwen4ExpCacheMixin, hf_config=SimpleNamespace(model_type="qwen4_exp")),
     )
     assert cache_block_bytes(runtime, groups) == expected
 
@@ -721,7 +725,8 @@ def test_qwen4_exp_worker_without_qsa_uses_unified_allocation(monkeypatch) -> No
     runtime = SimpleNamespace(
         additional_config=None,
         attention_config=SimpleNamespace(hisparse_config=None),
-        model_config=SimpleNamespace(
+        model_config=cache_model_config(
+            Qwen4ExpCacheMixin,
             hf_config=SimpleNamespace(model_type="qwen4_exp"),
             hf_text_config=SimpleNamespace(model_type="qwen4_exp_text"),
         ),
@@ -801,10 +806,10 @@ def _plan_qsa_runtime_cache(monkeypatch, text_model_type, outer_model_type, mana
 
     runtime = SimpleNamespace(
         additional_config=None,
-        model_config=SimpleNamespace(
+        model_config=cache_model_config(
+            Qwen4ExpCacheMixin,
             hf_config=SimpleNamespace(model_type=outer_model_type),
             hf_text_config=SimpleNamespace(model_type=text_model_type),
-            supports_kv_cache_grouping=False,
         ),
         cache_config=SimpleNamespace(
             num_gpu_blocks_override=None,
@@ -952,7 +957,8 @@ def _qsa_page_test_config(manager_block_size, *, user_specified_block_size=False
             num_gpu_blocks_override=3,
             prefix_cache_retention_interval=None,
         ),
-        model_config=SimpleNamespace(
+        model_config=cache_model_config(
+            Qwen4ExpCacheMixin,
             hf_config=SimpleNamespace(model_type="qwen4_exp"),
             hf_text_config=SimpleNamespace(model_type="qwen4_exp_text"),
             max_model_len=4096,
@@ -1569,11 +1575,11 @@ def test_qwen4_exp_planner_is_identical_and_pure_across_raw_and_aligned_specs() 
     }
 
     vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(
+        model_config=cache_model_config(
+            Qwen4ExpCacheMixin,
             max_model_len=135168,
             hf_config=SimpleNamespace(model_type="qwen4_exp"),
             hf_text_config=SimpleNamespace(model_type="qwen4_exp_text"),
-            supports_kv_cache_grouping=False,
         ),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),

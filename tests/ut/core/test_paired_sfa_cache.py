@@ -13,10 +13,11 @@ from vllm.v1.core.single_type_kv_cache_manager import MambaManager, SlidingWindo
 from vllm.v1.kv_cache_interface import MambaSpec
 
 from tests.ut.cache_fixtures import MambaLayout
-from tests.ut.kvpp_utils import cache_block_bytes, make_layer_cache_configs, project_cache_groups
+from tests.ut.kvpp_utils import cache_block_bytes, cache_model_config, make_layer_cache_configs, project_cache_groups
 from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
-from vllm_ascend.models import kv_cache_config_builder
+from vllm_ascend.models.kimi_k3 import cache_config as kimi_config
 from vllm_ascend.models.kimi_k3 import paired_sfa_cache
+from vllm_ascend.models.kimi_k3.cache_config import KimiK3CacheMixin
 from vllm_ascend.models.kimi_k3.paired_sfa_cache import (
     paired_sfa_cache_config,
     paired_sfa_cache_groups,
@@ -60,7 +61,8 @@ def make_specs():
 def make_config():
     return SimpleNamespace(
         attention_config=SimpleNamespace(hisparse_config=None),
-        model_config=SimpleNamespace(
+        model_config=cache_model_config(
+            KimiK3CacheMixin,
             hf_config=SimpleNamespace(model_type="kimi_k31"),
             hf_text_config=SimpleNamespace(model_type="kimi_linear"),
         ),
@@ -261,7 +263,7 @@ def test_paired_planner_selection_uses_outer_model_type(monkeypatch, model_type)
     paired = Mock(return_value=[])
     upstream = Mock(return_value=[])
     monkeypatch.setattr(paired_sfa_cache, "paired_sfa_cache_groups", paired)
-    monkeypatch.setattr(kv_cache_config_builder.DefaultKVCacheConfigBuilder, "get_kv_cache_groups", upstream)
+    monkeypatch.setattr(kimi_config, "get_kv_cache_groups", upstream)
 
     inputs = make_layer_cache_configs(specs)
     actual = AscendKVCacheConfigBuilder().get_kv_cache_groups(config, inputs)

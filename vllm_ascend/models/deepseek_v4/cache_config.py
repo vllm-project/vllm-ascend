@@ -13,7 +13,6 @@ from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheLayerConfig, KVCacheTensor
 
 from vllm_ascend.attention.kv_cache_interface import AscendSlidingWindowMLASpec
-from vllm_ascend.models.kv_cache_policy import KVCacheLayoutPolicy
 from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
 
@@ -154,10 +153,18 @@ def place_deepseek_v4_cache(
     )
 
 
-def kv_cache_policy() -> KVCacheLayoutPolicy:
-    return KVCacheLayoutPolicy(
-        name="deepseek_v4",
-        get_groups=lambda _vllm_config, configs, _default_groups: get_deepseek_v4_groups(configs),
-        matches_groups=lambda _vllm_config, groups: is_deepseek_v4_groups(groups),
-        place_groups=place_deepseek_v4_cache,
-    )
+class DeepseekV4CacheMixin:
+    @classmethod
+    def get_kv_cache_groups(cls, vllm_config, layer_configs):
+        from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
+
+        groups = get_deepseek_v4_groups(layer_configs)
+        if groups is not None:
+            return groups
+        return get_kv_cache_groups(vllm_config, layer_configs)
+
+    @staticmethod
+    def get_ascend_kv_cache_config(config, groups, num_blocks):
+        if not is_deepseek_v4_groups(groups):
+            return None
+        return place_deepseek_v4_cache(config, groups, num_blocks)

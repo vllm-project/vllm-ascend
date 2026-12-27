@@ -22,9 +22,10 @@ import torch
 from vllm.v1.core import kv_cache_planning
 from vllm.v1.kv_cache_interface import KVCacheGroup, MLAAttentionSpec
 
-from tests.ut.kvpp_utils import make_layer_cache_configs
+from tests.ut.kvpp_utils import cache_model_config, make_layer_cache_configs
 from vllm_ascend.attention.kv_cache_interface import AscendSlidingWindowMLASpec
 from vllm_ascend.models.deepseek_v4.cache_config import (
+    DeepseekV4CacheMixin,
     deepseek_v4_cache_config,
     get_deepseek_v4_groups,
     is_deepseek_v4_groups,
@@ -72,7 +73,7 @@ def _page_size_bytes(*, block_size: int, head_size: int, tokens_per_state: int =
 
 def _vllm_config_no_override() -> SimpleNamespace:
     return SimpleNamespace(
-        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="deepseek_v4")),
+        model_config=cache_model_config(DeepseekV4CacheMixin, hf_config=SimpleNamespace(model_type="deepseek_v4")),
         attention_config=SimpleNamespace(hisparse_config=None),
         cache_config=SimpleNamespace(num_gpu_blocks_override=None, prefix_cache_retention_interval=None),
     )

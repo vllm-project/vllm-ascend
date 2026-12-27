@@ -21,7 +21,7 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.request import RequestStatus
 
 from tests.ut.cache_fixtures import MambaLayout, first_layout, make_cache_group
-from tests.ut.kvpp_utils import cache_block_bytes, make_layer_cache_configs
+from tests.ut.kvpp_utils import cache_block_bytes, cache_model_config, make_layer_cache_configs
 from vllm_ascend.attention.kv_cache_interface import (
     AscendCircularBufferSpec,
     AscendIndexerKPoolTailSpec,
@@ -29,7 +29,11 @@ from vllm_ascend.attention.kv_cache_interface import (
     AscendSlidingWindowMLASpec,
 )
 from vllm_ascend.models.deepseek_v4 import cache_config as v4_config
-from vllm_ascend.models.deepseek_v4.cache_config import get_deepseek_v4_groups, place_deepseek_v4_cache
+from vllm_ascend.models.deepseek_v4.cache_config import (
+    DeepseekV4CacheMixin,
+    get_deepseek_v4_groups,
+    place_deepseek_v4_cache,
+)
 from vllm_ascend.models.kimi_k3.cache_config import _get_kimi_k3_dspark_mixed_kv_cache_groups
 from vllm_ascend.models.kv_cache_config_builder import (
     AscendKVCacheConfigBuilder,
@@ -1118,7 +1122,9 @@ def test_deepseek_v4_main_restores_ascend_shared_tuple_planner(monkeypatch) -> N
     planned_tensor = _make_kv_cache_tensor(4096, ["c4_attn", "c128_attn"])
     vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(prefix_cache_retention_interval=None),
-        model_config=SimpleNamespace(max_model_len=4096, hf_config=SimpleNamespace(model_type="deepseek_v4")),
+        model_config=cache_model_config(
+            DeepseekV4CacheMixin, max_model_len=4096, hf_config=SimpleNamespace(model_type="deepseek_v4")
+        ),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         max_in_flight_tokens=1,
         attention_config=SimpleNamespace(hisparse_config=None),
@@ -1209,7 +1215,7 @@ def test_deepseek_v4_main_rank_replan_preserves_num_blocks() -> None:
         )
     ]
     vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="deepseek_v4")),
+        model_config=cache_model_config(DeepseekV4CacheMixin, hf_config=SimpleNamespace(model_type="deepseek_v4")),
         attention_config=SimpleNamespace(hisparse_config=None),
         kv_transfer_config=None,
         cache_config=SimpleNamespace(
@@ -1292,7 +1298,8 @@ def test_deepseek_v4_admission_matches_generic_divisor_accounting() -> None:
             prefix_cache_retention_interval=None,
             get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBHNC,
         ),
-        model_config=SimpleNamespace(
+        model_config=cache_model_config(
+            DeepseekV4CacheMixin,
             max_model_len=4096,
             hf_config=SimpleNamespace(model_type="deepseek_v4"),
         ),

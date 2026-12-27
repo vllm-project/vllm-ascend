@@ -14,10 +14,11 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from tests.kv_cache_utils import create_kv_cache_runtime_views, get_kv_cache_layer_configs
 from tests.ut.cache_fixtures import MambaLayout
-from tests.ut.kvpp_utils import cache_block_bytes, make_layer_cache_configs, project_cache_groups
+from tests.ut.kvpp_utils import cache_block_bytes, cache_model_config, make_layer_cache_configs, project_cache_groups
 from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend, AscendIndexerKPoolTailBackend
 from vllm_ascend.attention.kv_cache_interface import AscendIndexerKPoolTailSpec, AscendMLAAttentionSpec
 from vllm_ascend.models.glm5next.cache_config import (
+    Glm5NextCacheMixin,
     _get_glm5_next_cache_layout,
     get_glm5_next_kv_cache_config,
     get_glm5_next_kv_cache_groups,
@@ -78,7 +79,9 @@ def test_platform_builder_preserves_default_non_glm_accounting():
 def make_config(*, retention_interval: int | None = 0):
     return SimpleNamespace(
         attention_config=AttentionConfig(),
-        model_config=SimpleNamespace(max_model_len=2048, hf_config=SimpleNamespace(model_type="glm_moe_dsa")),
+        model_config=cache_model_config(
+            Glm5NextCacheMixin, max_model_len=2048, hf_config=SimpleNamespace(model_type="glm_moe_dsa")
+        ),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=1,
             prefill_context_parallel_size=1,
