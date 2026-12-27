@@ -479,7 +479,7 @@ def test_multi_step_decode_full_graph():
         tables_at_replay.append(params[0]["block_table"].clone())
 
     speculator.decode_cudagraph_manager = SimpleNamespace(run_fullgraph=replay)
-    with patch("vllm_ascend.worker.v2.attn_utils.build_attn_metadata", side_effect=backend_builder) as build:
+    with patch("vllm_ascend.worker.v2.attn_metadata.build_attn_metadata", side_effect=backend_builder) as build:
         for batch, active in enumerate((7, 2)):
             source = target_buffers.seq_lens_cpu
             source.copy_(torch.arange(10 + 30 * batch, 18 + 30 * batch, dtype=torch.int32))

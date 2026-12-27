@@ -478,7 +478,6 @@ def test_initialize_builds_aux_output_connector_when_enabled():
     runner.aux_output_connector = None
     runner.jit_warmup_registry.activate.side_effect = nullcontext
     config = KVCacheConfig(num_blocks=3, kv_cache_tensors=[], kv_cache_groups=[])
-    aux_symbol = "get_aux_output_connector" if vllm_version_is("0.36.0") else "attach_aux_output_connector"
 
     # Newer runners delegate connector creation to attach_aux_output_connector.
     factory_module = upstream
@@ -507,12 +506,9 @@ def test_initialize_builds_aux_output_connector_when_enabled():
     # (identity shortcut) instead of comparing the original object by value.
     # Main creates the connector without the KV-cache config and
     # initializes its storage once the layout is resolved.
-    if vllm_version_is("0.36.0"):
-        aux_attach.assert_called_once_with(runner.model, runner.vllm_config)
-        assert runner.aux_output_connector is connector
-    else:
-        aux_attach.assert_called_once_with(runner)
+    get_aux.assert_called_once_with(runner.model, runner.vllm_config)
     connector.initialize_output_storage.assert_called_once_with(runner.kv_cache_config)
+    assert runner.aux_output_connector is connector
 
 
 def test_mrv2_block_copy_preserves_segmented_mamba_storage():

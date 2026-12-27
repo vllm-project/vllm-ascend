@@ -238,15 +238,14 @@ def test_dspark_common_dcp_preparation(monkeypatch, architecture, padded, width,
 def test_mtp_common_dcp_preparation(monkeypatch, architecture, padded, step):
     spec, original_target, device_lengths = _speculator(monkeypatch, "mtp", architecture, 1, padded, step)
     supplied_device_local = _local(device_lengths.tolist())
-    with metadata_ops.build_attn_metadata_wrapper():
-        result = spec._build_uniform_attn_metadata(
-            batch_desc=BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=padded, num_reqs=padded),
-            num_reqs=2,
-            num_query_per_req=1,
-            seq_lens_cpu_upper_bound=spec.input_batch.seq_lens_cpu_upper_bound,
-            step=step,
-            dcp_local_seq_lens=supplied_device_local,
-        )
+    result = spec._build_uniform_attn_metadata(
+        batch_desc=BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=padded, num_reqs=padded),
+        num_reqs=2,
+        num_query_per_req=1,
+        seq_lens_cpu_upper_bound=spec.input_batch.seq_lens_cpu_upper_bound,
+        step=step,
+        dcp_local_seq_lens=supplied_device_local,
+    )
     common = result["draft.layer"].common
     expected = [35 + step, min(127 + step, 128)] + [0] * (padded - 2)
     assert common.seq_lens_cpu.tolist() == expected
