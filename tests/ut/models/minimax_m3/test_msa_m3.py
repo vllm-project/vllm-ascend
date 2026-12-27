@@ -375,7 +375,7 @@ def test_indexer_cache_uses_sfa_indexer_spec(mock_get_vllm_config: MagicMock) ->
     pages = backing[:, 1:]
     AscendMiniMaxM3IndexerBackend.bind_kv_cache(index_cache, pages, sharded)
     (keys,) = index_cache.kv_cache
-    assert keys.shape == (4, 128, 1, 128)
+    assert keys.shape == (4, 128, 128)
     assert keys.data_ptr() == pages.data_ptr() and keys.stride(0) == pages.stride(0)
     keys[2].fill_(7)
     assert backing[2, 1].eq(7).all()

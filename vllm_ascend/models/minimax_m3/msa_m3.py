@@ -313,6 +313,14 @@ class AscendMiniMaxM3IndexerBackend(KVCacheViewMixin, AttentionBackend):
         "fp8_e5m2",
     ]
 
+    @classmethod
+    def bind_kv_cache(cls, layer, page, spec, config=None):
+        super().bind_kv_cache(layer, page, spec, config)
+        # SFA views include a singleton KV head. MiniMax kernels expect
+        # [blocks, tokens, dim] keys and the same head-free scale layout.
+        if isinstance(spec, AscendSFAIndexerCacheSpec):
+            layer.kv_cache = tuple(view.squeeze(2) for view in layer.kv_cache)
+
     @staticmethod
     def get_name() -> str:
         return "ASCEND_MINIMAX_M3_SPARSE_INDEXER"
