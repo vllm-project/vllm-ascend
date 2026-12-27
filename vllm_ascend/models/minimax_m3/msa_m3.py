@@ -992,6 +992,14 @@ class AscendMiniMaxM3SparseBackend(KVCacheViewMixin, AttentionBackend):
         "fp8_e5m2",
     ]
 
+    @classmethod
+    def bind_kv_cache(cls, layer, page, spec, config=None):
+        super().bind_kv_cache(layer, page, spec, config)
+        # Mooncake requests BHND storage even for layers that skip INT8.
+        # GBSA always consumes BNHD views. Packed INT8 already exposes BNHD.
+        if type(spec) is AttentionSpec and layer.kv_cache[0].shape[2] != spec.num_kv_heads:
+            layer.kv_cache = tuple(view.transpose(1, 2) for view in layer.kv_cache)
+
     @staticmethod
     def get_name() -> str:
         return "ASCEND_MINIMAX_M3_SPARSE"

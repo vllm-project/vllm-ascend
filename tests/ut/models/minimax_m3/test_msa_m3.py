@@ -333,6 +333,25 @@ def test_sparse_backend_get_name() -> None:
     assert AscendMiniMaxM3SparseBackend.is_sparse() is True
 
 
+@pytest.mark.parametrize("layout", ["LBHNC", "LBNHC"])
+@pytest.mark.parametrize("heads", [1, 2])
+def test_sparse_backend_binds_token_major_views(layout, heads):
+    spec = AttentionSpec(block_size=128, num_kv_heads=heads, head_size=128, dtype=torch.bfloat16)
+    pages = torch.zeros((2, heads, 128, 512), dtype=torch.uint8)
+    layer = SimpleNamespace()
+    layer.bind_kv_cache = lambda views: setattr(layer, "kv_cache", views)
+    AscendMiniMaxM3SparseBackend.bind_kv_cache(layer, pages, spec, SimpleNamespace(kv_cache_layout=layout))
+
+    key, value = layer.kv_cache
+    assert key.shape == value.shape == (2, 128, heads, 128)
+    key[1, 3, -1, 5] = 7
+    value[1, 3, -1, 5] = 9
+    physical = pages.view(torch.bfloat16).view(2, 2, heads, 128, 128)
+    if layout == "LBNHC":
+        physical = physical.view(2, 2, 128, heads, 128).transpose(2, 3)
+    assert physical[:, 1, -1, 3, 5].tolist() == [7, 9]
+
+
 @pytest.mark.parametrize("rows", [0, 2])
 def test_prefill_gather_metadata_accepts_empty_padded_batch(rows):
     builder = object.__new__(AscendMiniMaxM3IndexerMetadataBuilder)
