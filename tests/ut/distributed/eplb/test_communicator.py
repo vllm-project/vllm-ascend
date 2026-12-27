@@ -13,7 +13,11 @@ from vllm.distributed.eplb.eplb_communicator import (
 
 from vllm_ascend.distributed.eplb import eplb_communicator
 from vllm_ascend.distributed.eplb.eplb_communicator import AscendGlooEplbCommunicator
-from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts, EplbExpertTensorList
+from vllm_ascend.ops.fused_moe.routed_experts import (
+    AscendRoutedExperts,
+    AscendUnquantizedFusedMoEMethod,
+    EplbExpertTensorList,
+)
 from vllm_ascend.quantization.method_adapters import AscendFusedMoEMethod
 from vllm_ascend.quantization.methods.base import AscendMoEScheme
 from vllm_ascend.quantization.nz import NzCastSpec
@@ -285,6 +289,52 @@ def test_the_cast_travels_from_the_quant_method_to_the_receive_buffers():
 
     for destination in expert_buffer[0]:
         assert communicator._destination_cast_kwargs(destination) == spec.cast_kwargs()
+
+
+@pytest.mark.parametrize(
+    "fmt, width, dtype, via_adapter, preserve_matrix",
+    [
+        (ACL_FORMAT_FRACTAL_NZ, 16, torch.bfloat16, False, True),
+        (ACL_FORMAT_FRACTAL_NZ, 16, torch.float16, False, True),
+        (ACL_FORMAT_FRACTAL_NZ, 16, torch.bfloat16, True, True),
+        (ACL_FORMAT_FRACTAL_NZ, 64, torch.int8, True, False),
+        (ACL_FORMAT_FRACTAL_ND, 16, torch.bfloat16, False, False),
+        (ACL_FORMAT_FRACTAL_NZ, 15, torch.bfloat16, False, False),
+        (ACL_FORMAT_FRACTAL_NZ, 15, torch.float16, False, False),
+    ],
+)
+def test_stacked_expert_receive_layout(monkeypatch, fmt, width, dtype, via_adapter, preserve_matrix):
+    """Equal element counts do not imply equal NZ matrix layouts."""
+    monkeypatch.setattr(torch.Tensor, "device", MagicMock(type="npu"))
+    monkeypatch.setattr(torch_npu, "get_npu_format", lambda _: fmt, raising=False)
+    monkeypatch.setattr(eplb_communicator, "empty_like_preserving_npu_format", torch.empty_like)
+
+    layers = []
+    for k, n in [(width, 32), (32, width), (width, 32)]:
+        layer = AscendRoutedExperts.__new__(AscendRoutedExperts)
+        torch.nn.Module.__init__(layer)
+        layer.local_num_experts = 9
+        layer.w13_weight = torch.empty(9, k, n, dtype=dtype)
+        if via_adapter:
+            scheme = MagicMock(spec=AscendMoEScheme)
+            scheme.get_eplb_weight_views.return_value = [layer.w13_weight]
+            layer.quant_method = AscendFusedMoEMethod(scheme, MagicMock())
+        else:
+            layer.quant_method = AscendUnquantizedFusedMoEMethod.__new__(AscendUnquantizedFusedMoEMethod)
+        views = list(layer.get_expert_weights())
+        assert views[0].data_ptr() == layer.w13_weight.data_ptr()
+        layers.append(views)
+
+    first = [torch.empty_like(layers[0][0])]
+    buffers, groups = eplb_communicator._group_receive_buffers(first, layers)
+    assert buffers[0] is buffers[2]
+    if preserve_matrix:
+        assert len(groups) == 2
+        assert buffers[0][0][8].shape == (width, 32)
+        assert buffers[1][0][8].shape == (32, width)
+    else:
+        assert len(groups) == 1
+        assert buffers[0][0][8].shape == (width * 32,)
 
 
 def test_a_layer_of_another_expert_layout_gets_its_own_receive_buffers():

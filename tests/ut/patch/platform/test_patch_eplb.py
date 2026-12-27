@@ -9,8 +9,10 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 import torch
+import torch_npu
 from vllm.config import EPLBConfig, ParallelConfig, VllmConfig
 from vllm.config import parallel as parallel_module
+from vllm.distributed.eplb import rebalance_execute
 from vllm.distributed.eplb.eplb_communicator import EplbCommunicator
 from vllm.distributed.eplb.eplb_utils import CpuGpuEvent
 from vllm.platforms import current_platform
@@ -22,7 +24,7 @@ from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
 from vllm_ascend.ops.fused_moe.routed_experts import EplbExpertTensorList
 from vllm_ascend.patch.platform import patch_eplb
 from vllm_ascend.platform import NPUPlatform
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ, vllm_version_is
 
 
 class _FakeNpuPlatform:
@@ -922,6 +924,79 @@ def test_async_workspace_moves_a_layer_out_of_the_buffer_of_its_layout(monkeypat
 
     assert move_from_buffer.call_args.kwargs["expert_weights"] is layers[1]
     assert move_from_buffer.call_args.kwargs["expert_weights_buffers"] is communicator.expert_buffer_for_layer(1)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_nz_writeback_preserves_unchanged_slots_and_duplicate_sources(monkeypatch, dtype):
+    # Slot 2 duplicates the remote expert received at 0. Slot 1 must not
+    # consume stale data in the shared buffer, even when row 0 moves.
+    dst = torch.zeros(4, 16, 32, dtype=dtype)
+    src = torch.arange(4, dtype=dtype)[:, None, None].expand_as(dst).contiguous() + 10
+    scale = torch.zeros(4, 1)
+    incoming = torch.arange(4).reshape(4, 1).float() + 20
+    meta = rebalance_execute.TransferMetadata(
+        is_unchanged=np.array([False, True, False, False]),
+        is_received_locally=np.array([False, True, False, True]),
+        recv_primary_mask=np.array([True, False, False, False]),
+        recv_count=1,
+        recv_expert_ids=np.array([5]),
+        recv_dst_rows=np.array([0]),
+    )
+    size = dst.stride(0) * dst.element_size()
+    submitted = []
+
+    def submit(sources, destinations, sizes, direction):
+        assert direction == 2
+        for s, d, n in zip(sources.tolist(), destinations.tolist(), sizes.tolist(), strict=True):
+            assert n == size
+            i, a = divmod(s - src.data_ptr(), n)
+            j, b = divmod(d - dst.data_ptr(), n)
+            assert a == b == 0
+            submitted.append((i, j))
+            dst[j].copy_(src[i])
+
+    monkeypatch.setattr(torch.Tensor, "device", MagicMock(type="npu"))
+    monkeypatch.setattr(torch_npu, "get_npu_format", lambda t: ACL_FORMAT_FRACTAL_NZ, raising=False)
+    monkeypatch.setattr(torch_npu, "get_storage_size", lambda t: t.numel(), raising=False)
+    monkeypatch.setattr(torch.npu, "device", MagicMock(), raising=False)
+    monkeypatch.setattr(torch.ops._C_ascend, "swap_blocks_batch", submit, raising=False)
+    rebalance_execute.move_from_buffer([dst, scale], [src, incoming], meta, np.array([5, 1, 5, 2]), 0)
+    assert sorted(submitted) == [(0, 0), (0, 2), (3, 3)]
+    assert torch.equal(dst, torch.tensor([10, 0, 10, 13], dtype=dtype)[:, None, None].expand_as(dst))
+    assert scale.flatten().tolist() == [20, 0, 20, 23]
+
+
+def test_copy_rows_skips_non_nz_views_and_nonzero_offsets(monkeypatch):
+    dst = torch.zeros(3, 16, 16, dtype=torch.bfloat16)
+    src = torch.ones_like(dst)
+    submit = MagicMock(side_effect=AssertionError("ineligible for NZ slot copy"))
+    monkeypatch.setattr(torch.ops._C_ascend, "swap_blocks_batch", submit, raising=False)
+    monkeypatch.setattr(torch.Tensor, "device", MagicMock(type="npu"))
+    monkeypatch.setattr(torch_npu, "get_npu_format", lambda t: ACL_FORMAT_FRACTAL_NZ, raising=False)
+    rebalance_execute.copy_rows([dst], [0, 1], [src], [1, 0])
+    rebalance_execute.copy_rows([dst[2:]], [0], [src[2:]], [0])
+    assert torch.equal(dst, src)
+    monkeypatch.setattr(torch_npu, "get_npu_format", lambda t: ACL_FORMAT_FRACTAL_ND, raising=False)
+    dst.zero_()
+    rebalance_execute.copy_rows([dst], [0], [src], [0])
+    assert dst[:, 0, 0].tolist() == [1, 0, 0]
+
+
+def test_nz_writeback_rejects_unsafe_descriptors(monkeypatch):
+    dst = torch.zeros(3, 16, 16, dtype=torch.float16)
+    src = torch.ones_like(dst)
+    monkeypatch.setattr(torch.Tensor, "device", MagicMock(type="npu"))
+    monkeypatch.setattr(torch_npu, "get_npu_format", lambda t: ACL_FORMAT_FRACTAL_NZ, raising=False)
+    monkeypatch.setattr(torch_npu, "get_storage_size", lambda t: t.numel(), raising=False)
+    submit = MagicMock(side_effect=AssertionError("invalid descriptors must not reach the NPU"))
+    monkeypatch.setattr(torch.ops._C_ascend, "swap_blocks_batch", submit, raising=False)
+    for destinations, sources in (([0, 3], [0, 1]), ([0, 1], [0, -1]), ([0, 0], [0, 1])):
+        with pytest.raises(ValueError, match="slots"):
+            rebalance_execute.copy_rows([dst], destinations, [src], sources)
+    monkeypatch.setattr(torch_npu, "get_storage_size", lambda t: t.numel() + 1)
+    with pytest.raises(ValueError, match="padding"):
+        rebalance_execute.copy_rows([dst], [0], [src], [0])
+    assert not dst.count_nonzero()
 
 
 def test_async_workspace_copies_a_packed_layer_out_of_its_own_buffer():
