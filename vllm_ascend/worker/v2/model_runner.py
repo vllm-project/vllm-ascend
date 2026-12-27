@@ -1022,6 +1022,7 @@ class NPUModelRunner(GPUModelRunner):
             getattr(self, "kv_caches_by_layer", None),
             getattr(self, "replayssm_block_copy_tensors", None),
             self.compilation_config.static_forward_context,
+            self.device,
         ):
             super().update_requests(scheduler_output)
 

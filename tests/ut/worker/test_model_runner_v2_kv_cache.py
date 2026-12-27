@@ -1110,9 +1110,10 @@ def grouped_copy_runner():
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
     runner = object.__new__(NPUModelRunner)
+    runner.device = torch.device("cpu")
     runner.kv_cache_config = SimpleNamespace(
         num_blocks=4,
-        kv_cache_groups=[SimpleNamespace(layer_names=["gdn"]), SimpleNamespace(layer_names=["attention"])],
+        kv_cache_groups=[SimpleNamespace(layer_names=[name], host_resident=False) for name in ("gdn", "attention")],
     )
     runner.kv_caches_by_layer = {
         "gdn": torch.arange(32).reshape(4, 8),
@@ -1233,3 +1234,45 @@ def test_grouped_copy_uses_bound_planes(grouped_copy_runner, monkeypatch):
     runner.update_requests(output)
     assert torch.equal(raw.view_as(expected), expected)
     assert torch.equal(runner.kv_caches_by_layer["gdn"], untouched)
+
+
+@pytest.mark.parametrize(
+    "case", ["host-id", "other-device", "mixed-components", "missing", "stale-planes", "conflicting-planes"]
+)
+def test_grouped_copy_rejects_unsafe_batch(grouped_copy_runner, monkeypatch, case):
+    from vllm_ascend.attention.kv_cache_views import KVCacheComponentPlanes
+
+    runner = grouped_copy_runner
+    caches = runner.kv_caches_by_layer
+    group = runner.kv_cache_config.kv_cache_groups[1]
+    original = caches["gdn"].clone()
+    if case == "host-id":
+        # Reverse device CoW has no table entry, but a host block has the same ID.
+        group.host_resident = True
+    elif case == "other-device":
+        caches["attention"] = torch.empty(4, 8, device="meta")
+    elif case == "mixed-components":
+        caches["attention"] = (caches["attention"], torch.empty(4, 8, device="meta"))
+    elif case == "missing":
+        caches["attention"] = None
+    else:
+        raw = caches["attention"].view(4, 1, 1, 8)
+        if case == "conflicting-planes":
+            group.layer_names.append("alias")
+        group.kv_cache_specs = dict.fromkeys(group.layer_names, SimpleNamespace())
+        for name, width in zip(group.layer_names, (4, 2)):
+            caches[name] = raw
+            backing = raw.clone() if case == "stale-planes" else raw
+            parts = backing.view(-1).split([4 * width, 32 - 4 * width])
+            planes = KVCacheComponentPlanes(tuple(t.view(4, -1) for t in parts))
+            runner.compilation_config.static_forward_context[name] = SimpleNamespace(kv_cache=planes)
+
+    copies = [KVCacheBlockCopy(0, 2), KVCacheBlockCopy(1, 3)]
+    output = _make_grouped_copy_output(copies, new_tables=[([2], [3])])
+    seen = []
+    monkeypatch.setattr(
+        upstream.GPUModelRunner, "update_requests", lambda self, out: seen.append(out.kv_cache_block_copies)
+    )
+    runner.update_requests(output)
+    assert len(seen) == 1 and seen[0] is copies
+    assert torch.equal(caches["gdn"], original)

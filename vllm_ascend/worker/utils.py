@@ -153,6 +153,7 @@ def defer_grouped_kv_cache_copies(
     caches: Mapping[str, torch.Tensor | Sequence[torch.Tensor | None] | None] | None,
     replay_copy_tensors: Sequence[torch.Tensor] | torch.Tensor | None,
     forward_context: Mapping[str, Any],
+    device: torch.device,
 ) -> Iterator[None]:
     """Leave unsupported copies to the upstream runner and defer direct copies until after zeroing."""
     copies = scheduler_output.kv_cache_block_copies
@@ -163,7 +164,9 @@ def defer_grouped_kv_cache_copies(
         and kv_cache_config is not None
         and (replay_copy_tensors is None or len(replay_copy_tensors) == 0)
     ):
-        plan = _prepare_grouped_kv_cache_copies(scheduler_output, kv_cache_config, caches, forward_context, copies)
+        plan = _prepare_grouped_kv_cache_copies(
+            scheduler_output, kv_cache_config, caches, forward_context, device, copies
+        )
     if plan is None:
         yield
         return
@@ -183,6 +186,7 @@ def _prepare_grouped_kv_cache_copies(
     kv_cache_config: KVCacheConfig,
     caches: Mapping[str, torch.Tensor | Sequence[torch.Tensor | None] | None],
     forward_context: Mapping[str, Any],
+    device: torch.device,
     copies: Sequence[KVCacheBlockCopy],
 ) -> list[tuple[list[torch.Tensor], list[KVCacheBlockCopy]]] | None:
     sources = {copy.src_block_id for copy in copies}
@@ -196,6 +200,10 @@ def _prepare_grouped_kv_cache_copies(
         return None
 
     cache_groups = kv_cache_config.kv_cache_groups
+    # IDs are pool-local. A host ID can look like the destination of
+    # a reverse device CoW even when no device table contains that ID.
+    if any(group.host_resident for group in cache_groups):
+        return None
     # TODO: Propose preserving cache-group ownership in vLLM's CoW records
     # so the worker can select the group at the existing copy site. Once
     # supported upstream, remove the Ascend block-table lookup and runner override.
@@ -222,22 +230,33 @@ def _prepare_grouped_kv_cache_copies(
         grouped.setdefault(group_id, []).append(copy)
 
     from vllm_ascend.attention.kv_cache_binding import bound_component_planes
+    from vllm_ascend.worker.v2.kv_cache_init import resolve_copy_pages_by_allocation
 
     plan = []
     for group_id, group_copies in grouped.items():
-        names = cache_groups[group_id].layer_names
-        if not names or any(name not in caches for name in names):
+        group = cache_groups[group_id]
+        if not group.layer_names:
             return None
-        tensors = []
-        for name in names:
-            page = caches[name]
-            if isinstance(page, torch.Tensor) and page.ndim == 4 and name in forward_context:
-                # Core's manager page may span separate whole-layer K/V planes.
-                spec = cache_groups[group_id].kv_cache_specs[name]
-                page = bound_component_planes(forward_context[name], page, spec) or page
-            tensors.append(page)
+        pages = []
+        managers = {}
+        by_layer: dict[str, tuple[torch.Tensor, ...]] = {}
         try:
-            views = prepare_kv_cache_copy_pages(tensors, num_blocks)
+            for name in group.layer_names:
+                page = caches.get(name)
+                components = list(iter_kv_cache_copy_tensors((page,)))
+                if not components or any(t.device != device for t in components):
+                    return None
+                pages.extend(components)
+                if isinstance(page, torch.Tensor) and name in forward_context:
+                    managers[name] = page
+                    planes = bound_component_planes(
+                        forward_context[name], page, group.kv_cache_specs[name], strict_planes=True
+                    )
+                    if planes is not None:
+                        by_layer[name] = planes
+            if by_layer:
+                pages = resolve_copy_pages_by_allocation(pages, managers, by_layer, num_blocks)
+            views = prepare_kv_cache_copy_pages(pages, num_blocks)
         except (AssertionError, RuntimeError):
             return None
         # Direct copies require disjoint physical pages.

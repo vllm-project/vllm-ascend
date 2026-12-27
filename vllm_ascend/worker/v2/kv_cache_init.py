@@ -69,7 +69,7 @@ def ascend_kv_cache_init(vllm_model_runner: Any, vllm_config: VllmConfig, kv_cac
                 vllm_model_runner.init_kv_cache = init.original
 
 
-def _copy_pages_by_allocation(
+def resolve_copy_pages_by_allocation(
     pages: list[torch.Tensor],
     manager_pages: dict[str, torch.Tensor],
     by_layer: dict[str, tuple[torch.Tensor, ...]],
@@ -123,6 +123,8 @@ def sync_contiguous_plane_copy_views(runner: Any) -> None:
         if not manager_pages:
             raise RuntimeError(f"Missing runner.kv_caches_by_layer for block-copy views of {sorted(by_layer)}.")
         blocks = getattr(getattr(runner, "kv_cache_config", None), "num_blocks", None)
-        runner.kv_caches = _copy_pages_by_allocation(getattr(runner, "kv_caches", []), manager_pages, by_layer, blocks)
+        runner.kv_caches = resolve_copy_pages_by_allocation(
+            getattr(runner, "kv_caches", []), manager_pages, by_layer, blocks
+        )
     finally:
         by_layer.clear()

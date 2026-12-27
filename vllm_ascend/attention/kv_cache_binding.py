@@ -155,7 +155,7 @@ class BoundKVCache:
         layer._ascend_transfer_kv_cache = views
 
     @classmethod
-    def resolve(cls, layer: Any, page: torch.Tensor) -> "BoundKVCache":
+    def resolve(cls, layer: Any, page: torch.Tensor, *, strict_planes: bool = False) -> "BoundKVCache":
         kernel = getattr(layer, "kv_cache", None)
         explicit = getattr(layer, "_ascend_transfer_kv_cache", None)
         physical = explicit if explicit is not None else kernel
@@ -164,6 +164,8 @@ class BoundKVCache:
             views = physical if isinstance(physical, tuple) else (physical,)
             if _views_match_page(views, page):
                 return cls(page, kernel, physical)
+            if strict_planes and isinstance(views, KVCacheComponentPlanes) and len(views) > 1:
+                raise RuntimeError("Stale component planes cannot be copied as a raw manager page.")
         return cls(page, kernel, page)
 
     @property
@@ -213,17 +215,20 @@ def resolve_connector_kv_caches(
     return {**kv_caches, **resolved}
 
 
-def bound_component_planes(layer: Any, page: torch.Tensor, spec: KVCacheSpec) -> KVCacheComponentPlanes | None:
+def bound_component_planes(
+    layer: Any, page: torch.Tensor, spec: KVCacheSpec, *, strict_planes: bool = False
+) -> KVCacheComponentPlanes | None:
     """Return the actual device planes for this allocation, or None.
 
     Runtime consumers must use the bound views, never the spec's planning
-    preference. Block copies use this result to select planes or raw pages.
+    preference. With strict_planes, stale planes force grouped copies to
+    fall back to the runner's validated copy list. Block copies use this result to select planes or raw pages.
     Connectors use resolve_connector_kv_caches for both planes and page-local
     views, including backend-specific transfer views.
     """
     if getattr(spec, "store_on_host", False):
         return None
-    copies = BoundKVCache.resolve(layer, page).copy_views
+    copies = BoundKVCache.resolve(layer, page, strict_planes=strict_planes).copy_views
     return copies if isinstance(copies, KVCacheComponentPlanes) else None
 
 
