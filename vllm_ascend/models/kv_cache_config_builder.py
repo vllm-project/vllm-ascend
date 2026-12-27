@@ -9,6 +9,7 @@ pool accounting, and materialization live here, so the planning module itself
 no longer needs a monkey patch for these decisions.
 """
 
+from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, fields, replace
 from typing import cast
@@ -90,23 +91,6 @@ class _DSparkKVCacheGroup(KVCacheGroup):
     draft_prefix_only: bool = field(default=False, compare=False)
     resident_context: bool = field(default=False, compare=False)
     backing_layers: dict[str, str] = field(default_factory=dict, compare=False)
-
-
-def _select_layout_policy(configs: dict[str, KVCacheLayerConfig]):
-    """Select one policy for the whole plan, even if only some layers opt in."""
-    policies = {
-        policy
-        for layer_type in set(map(type, configs.values()))
-        if (policy := getattr(layer_type, "ascend_layout_policy", None)) is not None
-    }
-    if len(policies) > 1:
-        raise ValueError("Conflicting Ascend KV cache layout policies")
-    return next(iter(policies), None)
-
-
-def _group_layout_policy(groups: list[KVCacheGroup]):
-    # The first group carries the selected policy through rank projection.
-    return getattr(type(groups[0]), "ascend_layout_policy", None) if groups else None
 
 
 def _get_shared_backing_groups(
@@ -212,6 +196,76 @@ def _plan_shared_backing(
     return groups
 
 
+@dataclass(frozen=True)
+class KVCacheLayoutPolicy:
+    """Pair a model family's grouping rule with its physical placement rule."""
+
+    name: str
+    get_groups: Callable[..., list[KVCacheGroup] | None]
+    matches_groups: Callable[[VllmConfig, list[KVCacheGroup]], bool]
+    place_groups: Callable[..., KVCacheConfig | None]
+
+
+def _get_layout_policies() -> tuple[KVCacheLayoutPolicy, ...]:
+    """Single priority-ordered registry shared by grouping and placement."""
+    return (
+        KVCacheLayoutPolicy(
+            name="deepseek_v41",
+            get_groups=lambda vllm_config, configs, _default_groups: (
+                group_layer_configs(configs)
+                if is_deepseek_v41_cache({name: cfg.spec for name, cfg in configs.items()})
+                else None
+            ),
+            matches_groups=lambda _vllm_config, groups: is_deepseek_v41_cache(groups),
+            place_groups=place_deepseek_v41_cache,
+        ),
+        KVCacheLayoutPolicy(
+            name="step5",
+            get_groups=lambda vllm_config, configs, default_groups: (
+                get_step5_kv_cache_groups(vllm_config, configs, default_groups)
+                if is_step5_kv_cache_spec({name: cfg.spec for name, cfg in configs.items()})
+                else None
+            ),
+            matches_groups=lambda _vllm_config, groups: is_step5_groups(groups),
+            place_groups=get_step5_kv_cache_config_from_groups,
+        ),
+        KVCacheLayoutPolicy(
+            name="kimi_k31",
+            get_groups=lambda vllm_config, configs, _default_groups: (
+                paired_sfa_cache_groups(vllm_config, configs)
+                if vllm_config.model_config.hf_config.model_type == "kimi_k31"
+                else None
+            ),
+            matches_groups=lambda vllm_config, _groups: vllm_config.model_config.hf_config.model_type == "kimi_k31",
+            place_groups=paired_sfa_cache_config,
+        ),
+        KVCacheLayoutPolicy(
+            name="glm5_next",
+            get_groups=lambda vllm_config, configs, _default_groups: (
+                get_glm5_next_kv_cache_groups(vllm_config, configs)
+                if any(is_glm5_next_cache_spec(cfg.spec) for cfg in configs.values())
+                else None
+            ),
+            matches_groups=lambda _vllm_config, groups: is_glm5_next_groups(groups),
+            place_groups=get_glm5_next_kv_cache_config,
+        ),
+        KVCacheLayoutPolicy(
+            name="qwen4_exp",
+            get_groups=get_qwen4_exp_kv_cache_groups,
+            matches_groups=lambda _vllm_config, groups: is_qwen4_exp_kv_cache_groups(groups),
+            place_groups=lambda vllm_config, groups, num_blocks: get_qwen4_exp_kv_cache_config(
+                vllm_config, groups, num_blocks=num_blocks
+            ),
+        ),
+        KVCacheLayoutPolicy(
+            name="deepseek_v4",
+            get_groups=lambda _vllm_config, configs, _default_groups: get_deepseek_v4_groups(configs),
+            matches_groups=lambda _vllm_config, groups: is_deepseek_v4_groups(groups),
+            place_groups=_get_kv_cache_config_deepseek_v4_main,
+        ),
+    )
+
+
 class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
     """Build Ascend cache layouts with vLLM's cross-worker planning flow."""
 
@@ -226,6 +280,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
 
         Keep the native manager policy through grouping and PP projection.
         """
+        self._active_layout_policy: KVCacheLayoutPolicy | None = None
         shared_groups = _get_shared_backing_groups(vllm_config, kv_cache_spec)
         if shared_groups is not None:
             groups = shared_groups
@@ -244,28 +299,14 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             layout = get_hisparse_layout(tuple(config.spec for config in configs.values()))
             hisparse_groups = layout.make_groups(vllm_config, configs, builder=self)
             return _apply_hisparse_ascendstore_admission(vllm_config, hisparse_groups)
-
-        policy = _select_layout_policy(configs)
-        if policy is not None:
-            return policy.group_layers(vllm_config, configs)
-
-        specs = {name: config.spec for name, config in configs.items()}
-        if is_deepseek_v41_cache(specs):
-            return group_layer_configs(configs)
-
         default_groups = super().get_kv_cache_groups
-        if is_step5_kv_cache_spec(specs):
-            return get_step5_kv_cache_groups(vllm_config, configs, default_groups)
-        if vllm_config.model_config.hf_config.model_type == "kimi_k31":
-            return paired_sfa_cache_groups(vllm_config, configs)
-        if any(is_glm5_next_cache_spec(spec) for spec in specs.values()):
-            return get_glm5_next_kv_cache_groups(vllm_config, configs)
+        for policy in _get_layout_policies():
+            groups = policy.get_groups(vllm_config, configs, default_groups)
+            if groups is not None:
+                self._active_layout_policy = policy
+                return groups
 
-        groups = get_qwen4_exp_kv_cache_groups(vllm_config, configs, default_groups)
-        if groups is None:
-            groups = get_deepseek_v4_groups(configs)
-        if groups is None:
-            groups = _get_kimi_k3_dspark_mixed_kv_cache_groups(configs)
+        groups = _get_kimi_k3_dspark_mixed_kv_cache_groups(configs)
         return default_groups(vllm_config, configs) if groups is None else groups
 
     def get_kv_cache_config_from_groups(self, vllm_config, kv_cache_groups, num_blocks) -> KVCacheConfig:
@@ -281,10 +322,6 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
 
             host_pool_plan = plan_shared_host_pool(vllm_config.kv_transfer_config)
         with host_pool_plan:
-            policy = _group_layout_policy(kv_cache_groups)
-            if policy is not None:
-                config = policy.materialize(vllm_config, kv_cache_groups, num_blocks)
-                return _attach_transfer_and_speculation_metadata(vllm_config, config)
             if get_shared_backing_layers(kv_cache_groups):
                 # Only materialize the target. The draft aliases its first BF16 descriptor.
                 target, draft = kv_cache_groups
@@ -295,21 +332,16 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             if hisparse_enabled:
                 config = super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
                 return _attach_transfer_and_speculation_metadata(vllm_config, config)
-            if is_deepseek_v4_groups(kv_cache_groups):
-                config = _get_kv_cache_config_deepseek_v4_main(vllm_config, kv_cache_groups, num_blocks)
-                return _attach_transfer_and_speculation_metadata(vllm_config, config)
             config = None
-            if is_deepseek_v41_cache(kv_cache_groups):
-                config = place_deepseek_v41_cache(vllm_config, kv_cache_groups, num_blocks)
-            elif vllm_config.model_config.hf_config.model_type == "kimi_k31":
-                config = paired_sfa_cache_config(vllm_config, kv_cache_groups, num_blocks)
-            elif is_glm5_next_groups(kv_cache_groups):
-                config = get_glm5_next_kv_cache_config(vllm_config, kv_cache_groups, num_blocks)
-            elif is_step5_groups(kv_cache_groups):
-                config = get_step5_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
-            elif is_qwen4_exp_kv_cache_groups(kv_cache_groups):
-                config = get_qwen4_exp_kv_cache_config(vllm_config, kv_cache_groups, num_blocks=num_blocks)
-            elif (pools := _get_native_replicated_draft_pools(kv_cache_groups)) is not None:
+            active_policy = getattr(self, "_active_layout_policy", None)
+            if active_policy is not None and active_policy.matches_groups(vllm_config, kv_cache_groups):
+                config = active_policy.place_groups(vllm_config, kv_cache_groups, num_blocks)
+            else:
+                for policy in _get_layout_policies():
+                    if policy.matches_groups(vllm_config, kv_cache_groups):
+                        config = policy.place_groups(vllm_config, kv_cache_groups, num_blocks)
+                        break
+            if config is None and (pools := _get_native_replicated_draft_pools(kv_cache_groups)) is not None:
                 config = self._place_native_replicated_draft_pools(vllm_config, kv_cache_groups, pools, num_blocks)
             if config is None:
                 config = super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)

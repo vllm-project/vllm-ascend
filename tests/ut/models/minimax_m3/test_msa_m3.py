@@ -4731,3 +4731,105 @@ def test_index_cache_helpers_unpack_lists_and_reject_bare_int8_tensor() -> None:
     assert _as_ascendc_index_kv_cache(cache).shape == (4, 128, 1, 64)
     with pytest.raises(ValueError, match="bare tensor"):
         _index_key_scale(cache)
+
+
+def test_sparse_backend_preserves_hnd_transfer_views_for_mooncake() -> None:
+    from types import SimpleNamespace
+
+    from vllm.v1.kv_cache_interface import AttentionSpec
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+
+    from vllm_ascend.attention.kv_cache_interface import (
+        AscendKVCacheBindings,
+        bind_ascend_kv_caches,
+        resolve_connector_kv_caches,
+    )
+    from vllm_ascend.models.minimax_m3.msa_m3 import AscendMiniMaxM3SparseBackend
+
+    spec = AttentionSpec(block_size=128, num_kv_heads=2, head_size=64, dtype=torch.bfloat16)
+    page = torch.zeros((2, 4, 128, 64), dtype=torch.bfloat16)
+    layer = SimpleNamespace(
+        layer_name="layer.0",
+        kv_cache=page,
+        kv_sharing_target_layer_name=None,
+        get_attn_backend=lambda: AscendMiniMaxM3SparseBackend,
+        bind_kv_cache=lambda views: setattr(layer, "kv_cache", views),
+    )
+    cfg = SimpleNamespace(
+        num_blocks=2,
+        kv_cache_layout=KVCacheLayout.LBHNC,
+        kv_cache_groups=[SimpleNamespace(layer_names=["layer.0"], kv_cache_specs={"layer.0": spec})],
+    )
+    raw = {"layer.0": page}
+    bindings = AscendKVCacheBindings()
+    bind_ascend_kv_caches(raw, {"layer.0": layer}, cfg, bindings=bindings)
+
+    # Compute view is transposed BNHD; transfer view preserves physical HND (zero copy).
+    assert tuple(layer.kv_cache[0].shape) == (2, 128, 2, 64)
+    assert tuple(bindings.transfer_views["layer.0"][0].shape) == (2, 2, 128, 64)
+    assert bindings.transfer_views["layer.0"][0].data_ptr() == layer.kv_cache[0].data_ptr()
+    assert bindings.transfer_views["layer.0"][0].is_contiguous()
+    # Both 2-arg and bindings-based connector resolution expose the physical HND view.
+    assert resolve_connector_kv_caches(raw, {"layer.0": layer})["layer.0"] is bindings.transfer_views["layer.0"]
+    assert resolve_connector_kv_caches(raw, None, bindings=bindings)["layer.0"] is bindings.transfer_views["layer.0"]
+
+
+def test_compact_a8c4_accepts_single_head_transposed_hnd_view() -> None:
+    from vllm_ascend.ops.triton.msa.msa_m3_compact_a8c4_cache import compact_a8c4_cache_views
+
+    # Simulate single-head HND [2, 1, 128, 80] transposed to BNHD [2, 128, 1, 80].
+    k_hnd = torch.zeros((2, 1, 128, 80), dtype=torch.float8_e4m3fn)
+    v_hnd = torch.zeros((2, 1, 128, 80), dtype=torch.float8_e4m3fn)
+    k_nhd = k_hnd.transpose(1, 2)
+    v_nhd = v_hnd.transpose(1, 2)
+    assert k_nhd.stride() == (10240, 80, 10240, 1)
+
+    views = compact_a8c4_cache_views((k_nhd, v_nhd))
+    assert len(views) == 2
+    assert tuple(views[0][0].shape) == (2, 128, 1, 64)
+    assert tuple(views[0][1].shape) == (2, 128, 1, 8)
+
+
+def test_fp8_wire_connector_resolves_raw_4d_pages_before_prepare(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from vllm_ascend.models.minimax_m3 import fp8_wire, fp8_wire_connector
+
+    page = torch.zeros((2, 2, 128, 80), dtype=torch.float8_e4m3fn)
+    transfer_views = (page[:, 0:1].transpose(1, 2), page[:, 1:2].transpose(1, 2))
+    layer = SimpleNamespace(
+        layer_name="layer.0",
+        kv_cache=transfer_views,
+        _ascend_transfer_kv_cache=transfer_views,
+    )
+    captured = {}
+
+    class _FakeWriter:
+        def finalize_layout(self, metadata):
+            captured["metadata"] = metadata
+
+    def _fake_prepare(_worker, _capacity, caches):
+        captured["prepare_caches"] = caches
+        return _FakeWriter(), caches
+
+    monkeypatch.setattr(fp8_wire.WireWriter, "prepare", staticmethod(_fake_prepare))
+    monkeypatch.setattr(
+        fp8_wire_connector.MooncakePullConnector,
+        "register_kv_caches",
+        lambda _self, kv_caches: captured.__setitem__("super_caches", kv_caches),
+    )
+    monkeypatch.setattr(
+        fp8_wire_connector.MooncakePullConnector,
+        "get_handshake_metadata",
+        lambda _self: {"ok": True},
+    )
+
+    conn = object.__new__(fp8_wire_connector.MooncakeConnectorV2)
+    conn.capacity = 4
+    conn.connector_worker = SimpleNamespace(
+        vllm_config=SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={"layer.0": layer}))
+    )
+    conn.register_kv_caches({"layer.0": page})
+    assert captured["prepare_caches"]["layer.0"] is transfer_views
+    assert captured["super_caches"]["layer.0"] is transfer_views
+    assert captured["metadata"] == {"ok": True}

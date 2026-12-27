@@ -998,6 +998,8 @@ class AscendMiniMaxM3SparseBackend(KVCacheViewMixin, AttentionBackend):
         # Mooncake requests BHND storage even for layers that skip INT8.
         # GBSA always consumes BNHD views. Packed INT8 already exposes BNHD.
         if type(spec) is AttentionSpec and layer.kv_cache[0].shape[2] != spec.num_kv_heads:
+            # Keep the original physical HND views for KV transfer (zero copy).
+            layer._ascend_transfer_kv_cache = layer.kv_cache
             layer.kv_cache = tuple(view.transpose(1, 2) for view in layer.kv_cache)
 
     @staticmethod

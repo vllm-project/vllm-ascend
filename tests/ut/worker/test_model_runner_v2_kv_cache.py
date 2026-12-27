@@ -652,3 +652,63 @@ def test_ascend_cache_components_split_strided_2d_pages_with_offset():
     assert nope.storage_offset() == offset // torch.bfloat16.itemsize
     assert nope.stride(0) * nope.element_size() == pitch
     assert rope.stride(0) * rope.element_size() == pitch
+
+
+def test_bind_ascend_kv_caches_records_unified_bindings():
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+
+    from vllm_ascend.attention.kv_cache_interface import (
+        AscendGQASpec,
+        AscendKVCacheBindings,
+        KVCacheViewMixin,
+        bind_ascend_kv_caches,
+        resolve_connector_kv_caches,
+    )
+
+    spec = AscendGQASpec(
+        block_size=128,
+        num_kv_heads=8,
+        head_size=64,
+        dtype=torch.bfloat16,
+        contiguous_cache_components=True,
+    )
+    page = torch.zeros((2, 16, 128, 64), dtype=torch.bfloat16)
+
+    class _Backend(KVCacheViewMixin):
+        @staticmethod
+        def get_dense_kv_cache_layout(_spec, _layout):
+            return "planes"
+
+    layer = SimpleNamespace(
+        layer_name="layer.0",
+        kv_cache=page,
+        kv_sharing_target_layer_name=None,
+        get_attn_backend=lambda: _Backend,
+        bind_kv_cache=lambda views: setattr(layer, "kv_cache", views),
+    )
+    kv_cache_config = SimpleNamespace(
+        num_blocks=2,
+        kv_cache_layout=KVCacheLayout.LBHNC,
+        kv_cache_groups=[SimpleNamespace(layer_names=["layer.0"], kv_cache_specs={"layer.0": spec})],
+    )
+    raw = {"layer.0": page}
+    bindings = AscendKVCacheBindings()
+    returned = bind_ascend_kv_caches(raw, {"layer.0": layer}, kv_cache_config, bindings=bindings)
+
+    assert raw["layer.0"] is page
+    assert bindings.layer_views["layer.0"] is layer.kv_cache
+    assert bindings.transfer_views["layer.0"] is layer.kv_cache
+    assert bindings.copy_views_by_page_id[id(page)] is layer.kv_cache
+    assert returned["layer.0"] is layer.kv_cache
+    resolved = resolve_connector_kv_caches(raw, None, bindings=bindings)
+    assert resolved["layer.0"] is layer.kv_cache
+    assert raw["layer.0"] is page
+
+
+def test_layout_policies_use_single_priority_order():
+    from vllm_ascend.models.kv_cache_config_builder import _get_layout_policies
+
+    names = [policy.name for policy in _get_layout_policies()]
+    assert names == ["deepseek_v41", "step5", "kimi_k31", "glm5_next", "qwen4_exp", "deepseek_v4"]
+    assert names.index("glm5_next") < names.index("deepseek_v4")
+    assert names.index("deepseek_v41") < names.index("deepseek_v4")
