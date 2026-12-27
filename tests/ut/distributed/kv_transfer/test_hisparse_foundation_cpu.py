@@ -1263,11 +1263,50 @@ def test_c8_overlap_waits_for_each_follower_on_consecutive_steps(monkeypatch):
                 follower.wait_for_staged_swap()
 
 
-def test_c8_overlap_does_not_retry_after_dispatch(monkeypatch):
-    # Run the real packed attention path with CPU storage standing in for NPU tensors.
-    class NPUTensor(torch.Tensor):
-        device = NS(type="npu")
+class NPUTensor(torch.Tensor):
+    """CPU storage with the device tag expected by the NPU wrappers."""
 
+    device = NS(type="npu")
+
+
+@pytest.mark.parametrize(
+    ("is_950", "writes", "expected"),
+    [
+        (False, 64, "batched"),
+        (False, 65, "batched"),
+        (False, 4096, "batched"),
+        (True, 65, "direct"),
+        (True, 4096, "sorted"),
+    ],
+)
+def test_written_slot_invalidation_dispatch(monkeypatch, is_950, writes, expected):
+    """Pin kernel selection even when all three kernels produce identical tags."""
+    monkeypatch.setattr(hisparse_ops, "is_950", lambda: is_950)
+    monkeypatch.setattr(hisparse_ops.triton, "cdiv", lambda a, b: (a + b - 1) // b, raising=False)
+    kernels = {
+        "batched": "invalidate_written_slots_batched",
+        "direct": "invalidate_kernel",
+        "sorted": "invalidate_written_slots_sorted",
+    }
+    launches = {route: MagicMock() for route in kernels}
+    for route, name in kernels.items():
+        monkeypatch.setattr(hisparse_ops, name, launches[route])
+    monkeypatch.setattr(hisparse_ops, "pack_written_slot_keys", MagicMock())
+    monkeypatch.setattr(torch, "empty", lambda size, *, dtype, device: torch.zeros(size, dtype=dtype))
+    hisparse_ops.HiSparseNPUOps.hisparse_invalidate_written_slots(
+        torch.zeros(3, dtype=torch.int64).as_subclass(NPUTensor),
+        torch.arange(5, dtype=torch.int32).as_subclass(NPUTensor),
+        torch.zeros(writes, dtype=torch.int32).as_subclass(NPUTensor),
+        torch.arange(writes, dtype=torch.int64).as_subclass(NPUTensor),
+        5,
+        10240,
+    )
+    assert {route: op.__getitem__.return_value.call_count for route, op in launches.items()} == {
+        route: int(route == expected) for route in kernels
+    }
+
+
+def test_c8_overlap_does_not_retry_after_dispatch(monkeypatch):
     query = torch.zeros(1, 8, 512, dtype=torch.bfloat16).as_subclass(NPUTensor)
     rope = query[:, :, :64]
     cache = torch.empty(1, 128, C8_ROW_BYTES, dtype=torch.int8).as_subclass(NPUTensor)
@@ -1275,7 +1314,7 @@ def test_c8_overlap_does_not_retry_after_dispatch(monkeypatch):
     plan = mapped.new_full((1, 136), -1)
     lengths = (mapped.new_tensor([1]), mapped.new_tensor([128]))
     impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
-    impl.kv_lora_rank, impl.scale = 512, 0.5
+    impl.kv_lora_rank, impl.qk_rope_head_dim, impl.sfa_qsfa_packed_kv_head_dim, impl.scale = 512, 64, C8_ROW_BYTES, 0.5
     fused = Mock(side_effect=RuntimeError("C8 execution failed"))
     native = NS(npu_fused_sparse_attention_overlap=NS(c8=fused), npu_kv_quant_sparse_flash_attention_vllm=Mock())
     monkeypatch.setattr(torch.ops, "_C_ascend", native)
@@ -1352,12 +1391,13 @@ def test_decode_metadata_does_not_allocate_prefill_mask(prefill_mask_builder):
 
 
 @pytest.mark.parametrize("dtype", [torch.int8, torch.float8_e4m3fn])
-def test_c8_packing_preserves_opaque_rope_scale_and_nan_payloads(dtype):
+@pytest.mark.parametrize("rope_dim", [0, 64])
+def test_c8_packing_preserves_opaque_rope_scale_and_nan_payloads(dtype, rope_dim):
     rows = 3
-    raw = [torch.arange(rows * width).to(torch.uint8).reshape(rows, width) for width in (512, 128, 16)]
+    raw = [torch.arange(rows * width).to(torch.uint8).reshape(rows, width) for width in (512, 2 * rope_dim, 16)]
     components = [values.view(dtype) for values in raw]
-    packed = pack_c8_components(*components)
-    assert packed.dtype == torch.uint8 and packed.shape == (rows, 656)
+    packed = pack_c8_components(*components, rope_head_dim=rope_dim)
+    assert packed.dtype == torch.uint8 and packed.shape == (rows, 528 + 2 * rope_dim)
     torch.testing.assert_close(packed, torch.cat(raw, dim=-1), rtol=0, atol=0)
 
 
@@ -1384,10 +1424,10 @@ def test_c8_storage_mapping_preserves_shared_slab_offsets(stride_rows, dtype):
     assert backing[offset + 2 * stride_rows * width + 1] == 123
 
 
-@pytest.mark.parametrize("pages,stride_rows,max_rows", [(2, 128, 9), (3, 136, 37)])
+@pytest.mark.parametrize("pages,stride_rows,max_rows,width", [(2, 128, 9, 656), (3, 136, 37, 656), (2, 384, 9, 528)])
 @pytest.mark.parametrize("dtype", [torch.int8, torch.float8_e4m3fn])
 def test_c8_decode_lengths_follow_binding_geometry_and_survive_rebind(
-    monkeypatch, pages, stride_rows, max_rows, prepare_workspaces, dtype
+    monkeypatch, pages, stride_rows, max_rows, width, prepare_workspaces, dtype
 ):
     monkeypatch.setattr(
         hisparse_ops, "_load_resolver", lambda: NS(hisparse_resolver_validate_scratch=lambda hot, union: None)
@@ -1407,9 +1447,11 @@ def test_c8_decode_lengths_follow_binding_geometry_and_survive_rebind(
     group.leader = runtime
 
     def bind(num_pages):
-        backing = torch.empty(num_pages * stride_rows * 656, dtype=dtype)
-        cache = backing.as_strided((num_pages, 128, 656), (stride_rows * 656, 656, 1))
-        runtime.hot = NS(cache=cache, attention_cache=cache, block_size=128)
+        backing = torch.empty(num_pages * stride_rows * width, dtype=dtype)
+        cache = backing.as_strided((num_pages, 128, width), (stride_rows * width, width, 1))
+        # Core's dense alias includes the other layers after the final NoPE page.
+        dense = backing.view(-1, 128, width) if stride_rows % 128 == 0 else cache
+        runtime.hot = NS(cache=cache, attention_cache=dense, block_size=128)
         if prepare_workspaces is not None:
             prepare_workspaces([runtime])
             pending = runtime._ascend_profiled_cache_ops
@@ -1428,7 +1470,7 @@ def test_c8_decode_lengths_follow_binding_geometry_and_survive_rebind(
     first.workspace.errors.fill_(17)
     for rows in (1, max_rows, 3, 1):
         torch.testing.assert_close(query[rows : rows + 1], torch.tensor([rows], dtype=torch.int32))
-    expected = (pages - 1) * stride_rows + 128
+    expected = pages * stride_rows if stride_rows % 128 == 0 else (pages - 1) * stride_rows + 128
     torch.testing.assert_close(key, torch.tensor([expected], dtype=torch.int32))
     second = bind(pages + 1)
     if prepare_workspaces is not None:

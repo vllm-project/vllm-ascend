@@ -3,7 +3,7 @@
 """Anchor-sampled DFly with fuse012 and low-rank logit correction."""
 
 from collections.abc import Callable, Iterable
-from typing import NamedTuple
+from typing import NamedTuple, cast
 
 import torch
 from torch import nn
@@ -21,7 +21,7 @@ from vllm_ascend.ops.vocab_parallel_embedding import (
     gather_lm_head_hidden_states,
     gather_lm_head_outputs,
 )
-from vllm_ascend.utils import lmhead_tp_enable
+from vllm_ascend.utils import lmhead_tp_enable, vllm_version_is
 
 from .dfly import CHECKPOINT_PREFIX, MODEL_PREFIX, FlashDFlyDraft, FlashDFlyQueryAdapter, dual_rms_concat
 
@@ -117,7 +117,7 @@ class Fuse012DFlyDraft(FlashDFlyDraft):
 
     def compute_logits(self, hidden_states: torch.Tensor | LocalHeadInputs) -> torch.Tensor:
         head = self._get_lm_head()
-        correction = self.logit_correction.out_proj
+        correction = cast(DFlyLogitCorrection, self.logit_correction).out_proj
         shared = False
         if isinstance(hidden_states, LocalHeadInputs):
             hidden, latent, scale = hidden_states
@@ -160,7 +160,11 @@ class Fuse012DFlyQueryModel(HYV4DFlyQueryModel):
         sample_fn: Callable[[int, torch.Tensor | LocalHeadInputs], torch.Tensor],
         confidence: torch.Tensor | None,
     ) -> None:
-        super().__init__(model, draft_tokens, sample_fn)
+        if vllm_version_is("0.35.0"):
+            super().__init__(model, draft_tokens, sample_fn)
+        else:
+            num_speculative_steps = model.model.query_width - (0 if model.model.sample_from_anchor else 1)
+            super().__init__(model, draft_tokens, sample_fn, num_speculative_steps)
         self.register_buffer("confidence", confidence, persistent=False)
 
     def forward(
@@ -199,5 +203,5 @@ class Fuse012DFlyQueryModel(HYV4DFlyQueryModel):
             previous = self.sample_fn(step, features)
             self.draft_tokens[:batch, step] = torch.where(active, previous, -1)
             if self.confidence is not None:
-                self.confidence[:batch, step] = torch.where(active, draft.confidence_head(state, latent), 0.0)
+                self.confidence[:batch, step] = torch.where(active, draft.confidence_head(state, latent * scale), 0.0)
         return self.draft_tokens[:batch]

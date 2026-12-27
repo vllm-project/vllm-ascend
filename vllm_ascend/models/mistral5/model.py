@@ -13,10 +13,14 @@ from vllm.models.mistral.common.layer_pattern import blocks_of_sublayers  # type
 from vllm.models.mistral.mistral5.nvidia import model as mistral5  # type: ignore[import-not-found]
 from vllm.models.mistral.mistral5.nvidia import moe  # type: ignore[import-not-found]
 
+from vllm_ascend.utils import vllm_version_is
+
 from .attention import NanoGDP, NanoMQA
+from .logits import AscendMistral5LogitsProcessor
 from .moe import NanoExperts, NanoFFN
 from .ops import copy_expert_shard, dequantize_expert_shard
 from .sparse import validate_sparse_operators
+from .wide_residual import AscendWideResidualConnection, AscendWideResidualReadout
 
 _MAX_PENDING_EXPERT_BYTES = 64 * 1024 * 1024
 
@@ -26,10 +30,11 @@ class NanoMoE(moe.MistralLatentMoE):
 
     def __init__(self, config, prefix, *, wide_residual=True):
         nn.Module.__init__(self)
+        if not vllm_version_is("0.35.0"):
+            # MistralLatentMoE.forward reads this on main; NanoExperts all-reduces internally.
+            self.fuse_routed_ar_norm = False
         hidden, latent = config.hidden_size, config.moe_latent_size
-        self.shortcut_wide_residual = (
-            mistral5.WideResidualReadout(config.num_residual_streams) if wide_residual else None
-        )
+        self.shortcut_wide_residual = AscendWideResidualReadout(config.num_residual_streams) if wide_residual else None
         self.shortcut_norm = mistral5.RMSNorm(hidden, eps=config.rms_norm_eps)
         self.gate = moe.GateLinear(
             hidden, config.n_routed_experts, out_dtype=torch.float32, force_fp32_compute=True, prefix=f"{prefix}.gate"
@@ -75,7 +80,7 @@ class NanoBlock(mistral5.Mistral5DecoderLayer):
         self.next_wide_reads = None
         config = vllm_config.model_config.hf_text_config
         residual_args = (config.num_residual_streams, config.wide_residual_max_forget)
-        self.attention_wide_residual = mistral5.WideResidualConnection(*residual_args)
+        self.attention_wide_residual = AscendWideResidualConnection(*residual_args)
         self.input_layernorm = mistral5.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         if spec.is_linear_attention:
             self.self_attn = NanoGDP(vllm_config=vllm_config, prefix=f"{prefix}.self_attn", reduce_results=True)
@@ -83,7 +88,7 @@ class NanoBlock(mistral5.Mistral5DecoderLayer):
             self.self_attn = NanoMQA(vllm_config, f"{prefix}.self_attn", sparse, spec.has_indexer)
         self.mlp = None
         if spec.has_ffn:
-            self.ffn_wide_residual = mistral5.WideResidualConnection(*residual_args)
+            self.ffn_wide_residual = AscendWideResidualConnection(*residual_args)
             self.post_attention_layernorm = mistral5.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
             if spec.is_moe:
                 self.mlp = NanoMoE(config, f"{prefix}.mlp")
@@ -123,7 +128,7 @@ class NanoModel(mistral5.Mistral5Model):
         self.start_layer, self.end_layer, self.layers = make_layers(
             len(self.layer_specs), make_nano_block, prefix=maybe_prefix(prefix, "layers")
         )
-        self.wide_residual_readout = mistral5.WideResidualReadout(self.num_residual_streams)
+        self.wide_residual_readout = AscendWideResidualReadout(self.num_residual_streams)
         self.norm = mistral5.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         for layer, successor in zip(self.layers, self.layers[1:]):
             layer.next_wide_reads = successor.input_reads
@@ -144,7 +149,7 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
         )
         if config.tie_word_embeddings:
             self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
-        self.logits_processor = mistral5.LogitsProcessor(
+        self.logits_processor = AscendMistral5LogitsProcessor(
             config.vocab_size, soft_cap=getattr(config, "softmax_tanh_gating", None)
         )
         self.make_empty_intermediate_tensors = self.model.make_empty_intermediate_tensors

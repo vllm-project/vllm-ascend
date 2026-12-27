@@ -8,9 +8,9 @@ import pytest
 import torch
 from vllm.config import CacheConfig, KVTransferConfig, ParallelConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import build_offloading_config
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.utils import refresh_block_size, vllm_version_is
 
 UPSTREAM_BLOCK_SIZE = 16
@@ -45,7 +45,7 @@ def test_offloading_chunk_matches_effective_npu_block_size() -> None:
     refresh_block_size(vllm_config)
     assert cache_config.block_size == NPU_BLOCK_SIZE
 
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=cache_config.block_size,
         num_kv_heads=1,
         head_size=3,
@@ -54,7 +54,9 @@ def test_offloading_chunk_matches_effective_npu_block_size() -> None:
     kv_cache_config = KVCacheConfig(
         num_blocks=4,
         kv_cache_tensors=[],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=["model.layers.0.self_attn"], kv_cache_spec=spec)],
+        kv_cache_groups=[
+            KVCacheGroup.from_layers({"model.layers.0.self_attn": FullAttentionManager.layer_config(spec)})
+        ],
     )
     if not vllm_version_is("0.35.0"):
         from vllm.v1.kv_cache_interface import KVCacheStage

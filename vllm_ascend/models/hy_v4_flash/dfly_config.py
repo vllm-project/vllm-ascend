@@ -8,11 +8,14 @@ from vllm.models.hy_v4_flash.dfly_config import HYV4FlashDFlySpeculatorConfig
 from vllm.transformers_utils.configs.hy_v4 import HYV4Config
 
 from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import BATCH_VERIFY_MAX_QUERIES
+from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
     from transformers import PreTrainedConfig
 
 FUSE012 = "fuse012"
+
+_MISSING = object()
 
 DFLY_CHECKPOINT_PREFIX = "model.dfly_layers."
 
@@ -37,6 +40,7 @@ _FUSE012_DRAFT_FIELDS = (
     ("dfly_confidence_head_with_lc", "dfly_confidence_head_with_lc"),
     ("dfly_enable_hidden_correction", "enable_hidden_correction"),
     ("dfly_enable_ihc", "enable_ihc"),
+    ("dfly_enable_logit_correction", "enable_logit_correction"),
 )
 
 _FUSE012_POSITIVE_FIELDS = {
@@ -57,8 +61,15 @@ def extra_target_ignored_prefixes(config: "PreTrainedConfig") -> tuple[str, ...]
     return ()
 
 
+def _resolve_mtp_fusion(target: "PreTrainedConfig") -> Any:
+    fusion = getattr(target, "dfly_mtp_fusion", _MISSING)
+    if fusion is not _MISSING:
+        return fusion
+    return FUSE012 if getattr(target, "dfly_use_mtp_fuse012", False) is True else "slot0"
+
+
 def _uses_fuse012(target: "PreTrainedConfig") -> bool:
-    return getattr(target, "dfly_mtp_fusion", None) == FUSE012
+    return _resolve_mtp_fusion(target) == FUSE012
 
 
 def _positive_int(config: "PreTrainedConfig", field: str) -> int:
@@ -79,10 +90,14 @@ def _validate_fuse012_target(target: "PreTrainedConfig") -> dict[str, Any]:
     text = target.get_text_config()
     if text.model_type != "hy_v4_flash":
         raise ValueError("HY4.1 DFly requires a HY4 Flash target")
-    fields = {
-        source: _positive_int(target, source) if source in _FUSE012_POSITIVE_FIELDS else _required_field(target, source)
-        for source, _ in _FUSE012_DRAFT_FIELDS
-    }
+    fields = {}
+    for source, _ in _FUSE012_DRAFT_FIELDS:
+        if source == "dfly_mtp_fusion" and not hasattr(target, source):
+            fields[source] = _resolve_mtp_fusion(target)
+        elif source in _FUSE012_POSITIVE_FIELDS:
+            fields[source] = _positive_int(target, source)
+        else:
+            fields[source] = _required_field(target, source)
     for field, expected in (
         ("dfly_use_mtp_fuse012", True),
         ("dfly_sample_from_anchor", True),
@@ -115,6 +130,7 @@ def _derive_fuse012_draft_config(target: "PreTrainedConfig") -> HYV4Config:
     draft = deepcopy(text)
     for source, destination in _FUSE012_DRAFT_FIELDS:
         setattr(draft, destination, deepcopy(fields[source]))
+    draft.sample_from_anchor = fields["dfly_sample_from_anchor"]
     draft.intermediate_size = draft.dfly_intermediate_size
     draft.target_num_hidden_layers = text.num_hidden_layers
     draft.target_hidden_size = text.hidden_size
@@ -128,6 +144,11 @@ def _derive_fuse012_draft_config(target: "PreTrainedConfig") -> HYV4Config:
     draft.layer_types = ["indexed_attention"] * draft.num_hidden_layers
     draft.indexer_types = ["full"] * draft.num_hidden_layers
     draft.architectures = ["HYV4DFlyModel"]
+    if not vllm_version_is("0.35.0"):
+        # Main's DFly config validation reads unprefixed logit-correction fields.
+        draft.logit_correction_num_slots = draft.dfly_logit_correction_num_slots
+        draft.logit_correction_rank = draft.dfly_logit_correction_rank
+        draft.logit_correction_intermediate_size = draft.dfly_logit_correction_intermediate_size
     values = draft.to_dict()
     values["model_type"] = "hy_v4_dfly"
     return HYV4Config.from_dict(values)
@@ -139,10 +160,12 @@ class AscendFlashDFlyConfig(HYV4FlashDFlySpeculatorConfig):
     speculator_class = "vllm_ascend.worker.v2.spec_decode.dfly.speculator.AscendFlashDFlySpeculator"
 
     @classmethod
-    def derive_draft_hf_config(cls, hf_config, *, target_config):
+    def derive_draft_hf_config(cls, hf_config, *, target_config, model_path=None):
         if not hf_config.model_type.startswith("dummy_") and _uses_fuse012(target_config):
             return _derive_fuse012_draft_config(target_config)
-        return super().derive_draft_hf_config(hf_config, target_config=target_config)
+        if vllm_version_is("0.35.0"):
+            return super().derive_draft_hf_config(hf_config, target_config=target_config)
+        return super().derive_draft_hf_config(hf_config, target_config=target_config, model_path=model_path)
 
     @classmethod
     def apply_options(cls, spec) -> None:
@@ -164,6 +187,10 @@ class AscendFlashDFlyConfig(HYV4FlashDFlySpeculatorConfig):
                 raise ValueError("HY4.1 fuse012 DFly requires a ModelSlim checkpoint with a BF16 draft")
             if config.dfly_logit_correction_intermediate_size % spec.target_parallel_config.tensor_parallel_size:
                 raise ValueError("HY4.1 DFly correction width must be divisible by TP")
+        elif getattr(target.hf_config, "dfly_has_own_lm_head", False) or getattr(
+            draft.hf_text_config, "has_own_lm_head", False
+        ):
+            raise ValueError("HY4.1 DFly requires dfly_has_own_lm_head=False")
         if target.quantization != "ascend":
             return super().adapt_draft_model_config(spec)
         if draft.quantization not in (None, "ascend") or spec.quantization not in (None, "ascend"):

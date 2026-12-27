@@ -30,6 +30,7 @@ from vllm_ascend.ops.triton.linearnorm.fused_eh_norm import fused_eh_norm
 from vllm_ascend.ops.triton.step5.fused_add_rms_norm import rounded_add_rms_norm
 from vllm_ascend.ops.vocab_parallel_embedding import AscendLogitsProcessor, project_fp32_lm_head
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
+from vllm_ascend.utils import vllm_version_is
 
 CHECKPOINT_PREFIX = DFLY_CHECKPOINT_PREFIX
 MODEL_PREFIX = "dfly"
@@ -116,8 +117,13 @@ class DFlyLayer(nn.Module):
 
 class DFlyFusion(HYV4DFlyFusion):
     def forward(self, anchor: torch.Tensor, hidden: torch.Tensor) -> torch.Tensor:
-        fused, _ = self.eh_proj(dual_rms_concat(anchor, hidden, self.enorm, self.hnorm))
-        return gated_residual(anchor, fused, self.gate)
+        if vllm_version_is("0.35.0"):
+            fused, _ = self.eh_proj(dual_rms_concat(anchor, hidden, self.enorm, self.hnorm))
+            return gated_residual(anchor, fused, self.gate)
+        anchors = anchor[:, 0]
+        fused, _ = self.eh_proj(dual_rms_concat(anchors, hidden, self.enorm, self.hnorm))
+        anchor[:, 0] = gated_residual(anchors, fused, self.gate)
+        return anchor
 
 
 class DFlyHiddenCorrection(HYV4DFlyHiddenCorrection):
@@ -139,9 +145,15 @@ class FlashDFlyDraft(nn.Module):
 
     def __init__(self, vllm_config: VllmConfig) -> None:
         super().__init__()
+        if not vllm_version_is("0.35.0"):
+            # Main's HYV4DFlyQueryModel.__init__ checks this attribute.
+            self.logit_correction: nn.Module | None = None
         self._vllm_config = vllm_config
         self.config = config = vllm_config.model_config.hf_text_config
-        self.query_width = self.query_width_for(vllm_config.speculative_config.num_speculative_tokens)
+        self.sample_from_anchor = bool(getattr(config, "sample_from_anchor", type(self).sample_from_anchor))
+        self.query_width = self.query_width_for(
+            vllm_config.speculative_config.num_speculative_tokens, self.sample_from_anchor
+        )
         self.quant_config = vllm_config.quant_config
         self.layers = nn.ModuleList(DFlyLayer(vllm_config, config, i) for i in range(config.num_hidden_layers))
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
@@ -152,8 +164,10 @@ class FlashDFlyDraft(nn.Module):
         self._init_prediction(config)
 
     @classmethod
-    def query_width_for(cls, steps: int) -> int:
-        return steps if cls.sample_from_anchor else steps + 1
+    def query_width_for(cls, steps: int, sample_from_anchor: bool | None = None) -> int:
+        if sample_from_anchor is None:
+            sample_from_anchor = cls.sample_from_anchor
+        return steps if sample_from_anchor else steps + 1
 
     def _init_prediction(self, config: HYV4Config) -> None:
         self.mtp_fusion = DFlyFusion(config, prefix=f"{MODEL_PREFIX}.mtp_fusion", quant_config=self.quant_config)
@@ -168,7 +182,11 @@ class FlashDFlyDraft(nn.Module):
         self._lm_head = ref(head)
 
     def create_query_model(self, target, draft_tokens, sample_fn, confidence=None):
-        return HYV4DFlyQueryModel(FlashDFlyQueryAdapter(self, target), draft_tokens, sample_fn)
+        adapter = FlashDFlyQueryAdapter(self, target)
+        if vllm_version_is("0.35.0"):
+            return HYV4DFlyQueryModel(adapter, draft_tokens, sample_fn)
+        num_speculative_steps = self.query_width - (0 if self.sample_from_anchor else 1)
+        return HYV4DFlyQueryModel(adapter, draft_tokens, sample_fn, num_speculative_steps)
 
     @contextmanager
     def use_attention_metadata(self, metadata: dict) -> Iterator[None]:
@@ -198,7 +216,12 @@ class FlashDFlyDraft(nn.Module):
 
     @staticmethod
     def is_unused_checkpoint_weight(name: str) -> bool:
-        return HYV4DFlyForCausalLM.is_unused_checkpoint_weight(name)
+        if vllm_version_is("0.35.0"):
+            return HYV4DFlyForCausalLM.is_unused_checkpoint_weight(name)
+        if not name.startswith(CHECKPOINT_PREFIX):
+            return True
+        local = name.removeprefix(CHECKPOINT_PREFIX)
+        return local.startswith(("confidence_head.", "lm_head."))
 
     @staticmethod
     def _normalize_weight_name(name: str) -> str:

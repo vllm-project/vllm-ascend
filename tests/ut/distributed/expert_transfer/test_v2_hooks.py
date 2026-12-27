@@ -124,7 +124,6 @@ def make_runner(load_hook_class, *, manager=None, has_prefill=False):
     runner._finalize_dump_data = Mock()
     runner.ascend_config = SimpleNamespace(
         ascend_compilation_config=SimpleNamespace(enable_static_kernel=False),
-        scheduler_config=SimpleNamespace(profiling_chunk_config=SimpleNamespace(need_timing=False)),
         expert_offload_config=ExpertOffloadConfig(enabled=manager is not None, num_device_experts=2),
     )
     runner.model_state = SimpleNamespace(kvpp_is_dummy_run=False, finish_execution=Mock())

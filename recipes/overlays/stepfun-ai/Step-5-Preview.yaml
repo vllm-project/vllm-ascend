@@ -4,6 +4,8 @@ meta:
   date_updated: 2026-12-14
   default_variant:
     ascend_950dt_8x: ascend_w8a8_mxfp8
+  supported_variants:
+    ascend_950dt_8x: [ascend_w8a8_mxfp8]
   hardware:
     # The tutorial uses a different image tag for this topology.
     ascend_950dt_8x: supported
@@ -39,18 +41,6 @@ hardware_overrides:
     extra_args:
       - '--trust-remote-code'
 variants:
-  default:
-    hardware_overrides:
-      ascend_950dt_8x:
-        docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
-        docker_shm_size: 60g
-        docker_ub: true
-        docker_serve_command: vllm serve
-        install:
-          pip: false
-          docker:
-            vllm_version: '0.34.0'
-            note: For the Ascend tutorial, select the W8A8 MXFP8 checkpoint. Native FP8 is outside its scope.
   ascend_w8a8_mxfp8:
     model_id: Eco-Tech/Step-5-Preview-w8a8-mxfp8
     min_vllm_version: '0.34.0'
@@ -437,15 +427,6 @@ hardware_notes:
     link:
       label: Ascend 950DT deployment
       href: '#ascend-950dt-deployment'
-notes:
-  - title: Use the Ascend checkpoint on 950DT
-    when:
-      hardware: [ascend_950dt_8x]
-      variants: [default]
-    body: >-
-      Only Eco-Tech/Step-5-Preview-w8a8-mxfp8 (W8A8 MXFP8, Ascend 950DT variant)
-      is validated on Ascend. The Hugging Face FP8 and NVFP4 checkpoints use a
-      different quantization format and are not interchangeable with it.
 guide_sections:
   ascend: |
     ### Ascend 950DT deployment

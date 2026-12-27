@@ -139,6 +139,7 @@ jobs:
       - name: Checkout repo
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           token: ${{ secrets.PAT_TOKEN }}
           fetch-depth: 0
 

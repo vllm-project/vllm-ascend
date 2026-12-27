@@ -28,8 +28,6 @@ from vllm_ascend.ops.triton.hisparse import (
 
 _SORT_MIN_DIRECT_TILES = 64 * 1024
 _SORT_BUFFER_LIMIT_BYTES = 768 * 1024
-# Bound sequential writes per tile on the arch22 decode path.
-_BATCH_INVALIDATE_MAX_WRITES = 64
 _BATCH_INVALIDATE_TILE = 2048
 # Reserve an aligned record for the compact attention bitmap in each plan row.
 HOST_PLAN_BITMAP_WORDS = 8
@@ -142,6 +140,8 @@ class HiSparseNPUOps:
         self.attention_block_stride = attention_block_stride
         self.attention_lengths = attention_lengths
         self.overlap_host_cache: torch.Tensor | None = None
+        self.urma_group = None
+        self.urma_prefetch_workspace = None
 
     def hisparse_resolve_residency(
         self,
@@ -312,6 +312,10 @@ class HiSparseNPUOps:
     def hisparse_gather_compact(
         self, host_cache, hot_cache, miss_global_indices, miss_hot_indices, miss_counts
     ) -> None:
+        if self.urma_group is not None and self.urma_group.gather_follower(
+            self, miss_global_indices, miss_hot_indices, miss_counts
+        ):
+            return
         self._gather(host_cache, hot_cache, miss_global_indices, miss_hot_indices, miss_counts, None, None, None, 0)
 
     def hisparse_gather_plan(
@@ -414,7 +418,7 @@ class HiSparseNPUOps:
             return
         if region_stride == 0 or num_state_rows == 0 or groups == 0:
             return
-        if not is_950() and num_tokens <= _BATCH_INVALIDATE_MAX_WRITES:
+        if not is_950():
             invalidate_written_slots_batched[(triton.cdiv(region_stride, _BATCH_INVALIDATE_TILE), groups)](
                 group_table,
                 request_state_indices,
