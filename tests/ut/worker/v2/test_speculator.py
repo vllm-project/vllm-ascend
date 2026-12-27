@@ -811,10 +811,6 @@ def test_build_fia_params_decode():
     assert result[0]["actual_seq_kvlen"] == [11, 30, 0]
     assert result[1]["actual_seq_lengths_kv"] == [12, 30, 0]
 
-    single_step = speculator.build_fia_params(3, {"draft": metadata}, False, step=2)
-    assert len(single_step) == 1
-    assert single_step[0]["actual_seq_kvlen"] == [12, 30, 0]
-
 
 def test_build_fia_params_decode_binds_per_layer_block_tables():
     speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)

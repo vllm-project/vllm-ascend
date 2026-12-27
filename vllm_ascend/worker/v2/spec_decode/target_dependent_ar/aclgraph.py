@@ -206,9 +206,6 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
             "ACL graph replay is active for the V2 draft model (%s, logged once per phase).",
             "prefill" if self.is_draft_model_prefill else "decode",
         )
-        early_exit = getattr(self.speculator, "early_exit", None)
-        if early_exit is not None and not self.is_draft_model_prefill:
-            return self._run_early_exit_fullgraph(desc)
         if not self.is_draft_model_prefill and self.speculator.supports_decode_metadata_update:
             return super().run_fullgraph(desc)
         assert self.update_stream is not None
@@ -220,38 +217,6 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         if not self.graphs[desc].tasks:
             return super().run_fullgraph(desc)
         return self._updatable_graph_replay(desc, draft_attn_metadatas)
-
-    def _run_early_exit_fullgraph(self, desc):
-        assert self.update_stream is not None
-        graph = self.graphs[desc]
-        num_steps = self.speculator.num_speculative_steps
-        if not graph.tasks:
-            ret = None
-            for _ in range(1, num_steps):
-                ret = super().run_fullgraph(desc)
-            return ret
-        assert isinstance(graph, UpdatableGraph)
-        draft_attn_metadatas = self.speculator.build_draft_attn_metadatas(
-            desc.num_reqs,
-            desc.num_tokens,
-            self.is_draft_model_prefill,
-        )
-        ret = None
-        for step in range(1, num_steps):
-            source = self.speculator.build_param_source(
-                desc.num_reqs,
-                draft_attn_metadatas[step - 1],
-                self.is_draft_model_prefill,
-                num_tokens=desc.num_tokens,
-                step=step,
-            )
-            resolved_tasks = graph.resolve_tasks(source)
-            # The update stream must wait for the previous replay before it
-            # rewrites the graph-task parameters for the next draft step.
-            self.update_stream.wait_stream(torch.npu.current_stream())
-            graph.update(self.update_stream, resolved_tasks)
-            ret = super().run_fullgraph(desc)
-        return ret
 
     def collapse_decode_graphs_to_largest(self) -> None:
         """Serve all uniform draft decode batches with the largest captured graph.
@@ -296,6 +261,13 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         )
         resolved_tasks = graph.resolve_tasks(source)
         self.update_stream.wait_stream(torch.npu.current_stream())
+        early_exit = getattr(self.speculator, "early_exit", None)
+        if early_exit is not None and not self.is_draft_model_prefill:
+            # With IF-node chains, a branch skipped in the previous replay can
+            # leave its graph-task event pending.  Updating parameters before
+            # replay keeps resumed branches on the current step's metadata.
+            graph.update(self.update_stream, resolved_tasks)
+            return super().run_fullgraph(desc)
         ret = super().run_fullgraph(desc)
         graph.update(self.update_stream, resolved_tasks)
         return ret
