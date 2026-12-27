@@ -146,13 +146,12 @@ def use_component_major_mla_pd_layout(vllm_config: VllmConfig, *, impl: Any = No
 
 
 def supports_strided_mla_cache(
-    vllm_config: VllmConfig,
     attn_module: AttentionLayerBase | None,
     kv_cache_spec: KVCacheSpec,
     *,
     require_workspace: bool = True,
 ) -> bool:
-    """Share the writer contract between post-load weights and cache allocation.
+    """Whether a strided pure-MLA layer will execute through PROLOG_V3.
 
     Attention post-load hooks see upstream MLA specs before the runners add
     Ascend layout metadata, so inspect the geometry and layer markers directly.
@@ -170,7 +169,6 @@ def supports_strided_mla_cache(
         or getattr(kv_cache_spec, "indexes_kv_by_block_stride", False)
         or getattr(attn_module, "indexes_kv_by_block_stride", False)
         or getattr(kv_cache_spec, "cache_sparse_sfa_c8", False)
-        or not use_component_major_mla_pd_layout(vllm_config, impl=impl)
         or getattr(attn_module, "indexer", None) is not None
     ):
         return False
@@ -184,9 +182,8 @@ def supports_strided_mla_cache(
             return False
     if getattr(impl, "fa_quant_layer", False):
         return False
-    # Wide A5 draft inputs use the prepared scatter adapter instead of PROLOG_V3.
-    supports_strided_writer = getattr(impl, "supports_strided_mla_writer", None)
-    return supports_strided_writer is not None and supports_strided_writer()
+    supports_prolog_v3 = getattr(impl, "supports_prolog_v3_writer", None)
+    return supports_prolog_v3 is not None and supports_prolog_v3()
 
 
 @lru_cache(maxsize=1)

@@ -166,7 +166,8 @@ class AscendMLABackend(AttentionBackend):
 
     @staticmethod
     def uses_contiguous_cache_components(spec: AscendMLAAttentionSpec) -> bool:
-        return spec.contiguous_cache_components
+        del spec
+        return False
 
     @staticmethod
     def get_runtime_shapes_and_dtypes(
@@ -274,8 +275,8 @@ class AscendMLAAttention(MLAAttention):
         use_flashmla = getattr(self.impl, "use_flashmla", None)
         if use_flashmla is not None:
             values["mla_cache_layout"] = "token_interleaved" if use_flashmla else "component_major"
-            # Kimi FIA splits each page. Other FIA layers use global NoPE/RoPE planes.
-            values["contiguous_cache_components"] = not use_flashmla and not is_kimi
+            # Dense MLA always uses non-contiguous page-packed or token-interleaved views.
+            values["contiguous_cache_components"] = False
         head_size, dtype, cache_dtype_str, use_sfa_turboquant, use_sfa_c8, use_sfa_hif8 = self._get_kv_cache_format(
             spec
         )
@@ -1287,6 +1288,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         self.vllm_config = get_current_vllm_config()
         self.layerwise_kv_cache_hook: Any = None
         self._strided_kv_workspace: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        self._strided_kv_decode_workspace: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         self.support_fp8_attention = get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION)
         self.num_heads = num_heads
         self.head_size = head_size
@@ -1410,7 +1412,6 @@ class AscendMLAImpl(MLAAttentionImpl):
                 self.a3_mla_adapter = A3MLAAdapter(config, *ops)
         self.use_a3_mla_sink = self.a3_mla_adapter is not None
         self._flashmla_writer_buffers: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
-        self._flashmla_strided_kv_writer = self._enable_flashmla_strided_kv_writer()
         self._quant_flashmla_writer_scales: tuple[torch.Tensor, torch.Tensor] | None = None
         self._quant_flashmla_prolog_workspace: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
 
@@ -1438,18 +1439,6 @@ class AscendMLAImpl(MLAAttentionImpl):
         # local heads. Both adapters must accept their actual head counts.
         dcp_size = config.parallel_config.decode_context_parallel_size
         return self.num_heads * dcp_size in supported_heads and get_quant_flashmla_ops() is not None
-
-    def _enable_flashmla_strided_kv_writer(self) -> bool:
-        return (
-            self.use_flashmla
-            # DSpARK can keep the target model config while building its draft.
-            and (self.is_draft_model or backends.model_tag == "dspark_head")
-            and getattr(self.speculative_config, "method", None) == "dspark"
-            and self.vllm_config.model_config.architecture in ("MistralLarge4ForCausalLM", "MistralLarge4DSparkModel")
-            and self.dtype == torch.bfloat16
-            and not (self.use_pcp or self.use_dcp)
-            and self.kv_a_layernorm is not None
-        )
 
     def _can_use_flashmla(self, *, dflash_draft_window: bool = False) -> bool:
         config = self.vllm_config
@@ -1639,7 +1628,7 @@ class AscendMLAImpl(MLAAttentionImpl):
             return
         layer = config.compilation_config.static_forward_context.get(self.layer_name)
         if isinstance(layer, MLAAttention) and supports_strided_mla_cache(
-            config, layer, layer.get_kv_cache_config(config).spec, require_workspace=False
+            layer, layer.get_kv_cache_config(config).spec, require_workspace=False
         ):
             mark_fused_preprocess_lora_unsupported(self, "MLA PROLOG_V3")
 
@@ -1747,7 +1736,7 @@ class AscendMLAImpl(MLAAttentionImpl):
             self._prepare_prolog_v3_weights()
             self._pcp_decode_workspace = self._get_pcp_decode_workspace()
             return
-        if supports_strided_mla_cache(config, attn_module, cache_spec):
+        if supports_strided_mla_cache(attn_module, cache_spec):
             self._prepare_prolog_v3_weights()
 
     def _get_pcp_decode_workspace(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -2252,11 +2241,6 @@ class AscendMLAImpl(MLAAttentionImpl):
         slots: torch.Tensor,
         return_current_kv: bool = False,
     ):
-        if self._should_use_strided_kv_writer(kv_cache, slots, kv_no_split.shape[0]):
-            current_k_pe, current_k_nope = self._exec_strided_kv_writer(kv_no_split, cos, sin, kv_cache, slots)
-            if return_current_kv:
-                return kv_cache[1], kv_cache[0], current_k_pe, current_k_nope
-            return kv_cache[1], kv_cache[0]
         if not self.use_mla_rope:
             current_k_pe, current_k_nope = self._exec_kv_no_rope(
                 kv_no_split,
@@ -2267,9 +2251,28 @@ class AscendMLAImpl(MLAAttentionImpl):
             if return_current_kv:
                 return kv_cache[1], kv_cache[0], current_k_pe, current_k_nope
             return kv_cache[1], kv_cache[0]
+        if self.qk_rope_head_dim == 0:
+            B = kv_no_split.shape[0]
+            kv_no_split = kv_no_split.view(B, self.num_kv_heads, 1, self.kv_lora_rank)
+            result = self._exec_kv_mla_nope(kv_no_split, kv_cache, slots, is_prefill=return_current_kv)
+            if return_current_kv:
+                return kv_cache[1], kv_cache[0], *result
+            return result
         if self.use_quant_flashmla and any(not cache.is_contiguous() for cache in kv_cache):
             current_k_pe, current_k_nope = self._exec_quant_flashmla_kv_writer(
                 kv_no_split, cos, sin, kv_cache, slots, return_quantized_current=return_current_kv
+            )
+            if return_current_kv:
+                return kv_cache[1], kv_cache[0], current_k_pe, current_k_nope
+            return kv_cache[1], kv_cache[0]
+        if self._should_use_strided_kv_writer(kv_cache):
+            decode_workspace = (
+                self._strided_kv_decode_workspace
+                if return_current_kv and getattr(self, "_strided_kv_decode_workspace", None) is not None
+                else None
+            )
+            current_k_pe, current_k_nope = self._exec_strided_kv_writer(
+                kv_no_split, cos, sin, kv_cache, slots, workspace=decode_workspace
             )
             if return_current_kv:
                 return kv_cache[1], kv_cache[0], current_k_pe, current_k_nope
@@ -2281,11 +2284,6 @@ class AscendMLAImpl(MLAAttentionImpl):
         S = 1
         # npu_kv_rmsnorm_rope_cache needs [B, N, S, D]
         kv_no_split = kv_no_split.view(B, N, S, self.kv_lora_rank + self.qk_rope_head_dim)
-        if self.qk_rope_head_dim == 0:
-            result = self._exec_kv_mla_nope(kv_no_split, kv_cache, slots, is_prefill=return_current_kv)
-            if return_current_kv:
-                return kv_cache[1], kv_cache[0], *result
-            return result
         cache_mode = "PA"
         c_kv_scale = None
         if self.support_fp8_attention and self.fa_quant_layer:
@@ -2375,106 +2373,97 @@ class AscendMLAImpl(MLAAttentionImpl):
         """Check the actual A-projection width, including Eagle3's concatenation."""
         return self._supports_strided_mla_projection() and self._supports_prolog_v3_input_size()
 
-    def _uses_strided_kv_adapter(self) -> bool:
-        """A5 drafts with unsupported He retain their strided cache via scatter.
+    def _should_use_strided_kv_writer(self, kv_cache: tuple[torch.Tensor, ...]) -> bool:
+        """Stage through dense pages before scattering whenever kv_cache is strided.
 
-        Keep CP and non-A5 admission unchanged. A5 scatter supports the
-        token-fused views as well as caches with only a padded block stride.
+        ``aclnnKvRmsNormRopeCache`` marks its cache references ``AutoContiguous``,
+        so writing strided component-major or token-interleaved views directly
+        would materialize a full-cache copy.
         """
-        input_size = getattr(getattr(self, "fused_qkv_a_proj", None), "input_size", None)
         return (
-            isinstance(input_size, int)
-            and input_size not in PROLOG_V3_SUPPORTED_INPUT_SIZES
-            and self.support_fp8_attention
-            and self.is_draft_model
-            and not self.use_pcp
-            and not self.use_dcp
-            and self.num_kv_heads == 1
-            and self._supports_strided_mla_projection()
-        )
-
-    def _needs_hybrid_kv_workspace(self) -> bool:
-        """Stage hybrid MLA writes without PCP or DCP when PROLOG_V3 is unavailable."""
-        config = getattr(self, "vllm_config", None)
-        return (
-            config is not None
-            and getattr(config.model_config, "is_hybrid", False)
-            and not self.use_pcp
-            and not self.use_dcp
-            and self.use_mla_rope
+            self.use_mla_rope
             and self.qk_rope_head_dim > 0
-            and self.dtype == torch.bfloat16
-            and not self.supports_prolog_v3_writer()
+            and not self.use_quant_flashmla
+            and any(not cache.is_contiguous() for cache in kv_cache)
         )
 
-    def _has_regular_kv_workspace(self) -> bool:
-        # DSpARK's FlashMLA workspace is valid only for specific cache views and calls.
-        return getattr(self, "_strided_kv_workspace", None) is not None and not getattr(
-            self, "_flashmla_strided_kv_writer", False
+    def _get_shared_strided_kv_workspace(
+        self,
+        name: str,
+        device: torch.device,
+        capacity: int,
+        block_size: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        key = (
+            name,
+            device,
+            self.dtype,
+            capacity,
+            block_size,
+            self.num_kv_heads,
+            self.kv_lora_rank,
+            self.qk_rope_head_dim,
         )
 
-    def supports_strided_mla_writer(self) -> bool:
-        """Allocation requires either PROLOG_V3 or a prepared writer adapter."""
-        return self.supports_prolog_v3_writer() or self._has_regular_kv_workspace()
+        def allocate() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            shape = (cdiv(capacity, block_size), block_size, self.num_kv_heads)
+            return (
+                torch.empty((*shape, self.kv_lora_rank), dtype=self.dtype, device=device),
+                torch.empty((*shape, self.qk_rope_head_dim), dtype=self.dtype, device=device),
+                torch.arange(capacity, dtype=torch.int64, device=device),
+            )
 
-    def _should_use_strided_kv_writer(
-        self, kv_cache, slots: torch.Tensor, num_tokens: int, *, allow_flashmla: bool = True
-    ) -> bool:
-        if self._has_regular_kv_workspace() or self._uses_strided_kv_adapter():
-            return any(not cache.is_contiguous() for cache in kv_cache)
-        if not allow_flashmla or not getattr(self, "_flashmla_strided_kv_writer", False):
-            return False
-        workspace = self._strided_kv_workspace
-        if (
-            workspace is None
-            or num_tokens > workspace[2].numel()
-            or slots.dtype not in (torch.int32, torch.int64)
-            or len(kv_cache) != 2
-        ):
-            return False
-        nope, rope = kv_cache
-        return (
-            nope.ndim == rope.ndim == 4
-            and nope.shape[:3] == rope.shape[:3]
-            and nope.shape[2:] == (1, self.kv_lora_rank)
-            and rope.shape[-1] == self.qk_rope_head_dim
-            and nope.dtype == rope.dtype == self.dtype
-            and nope.stride(0) == rope.stride(0)
-            and self._is_token_fused_mla_cache(nope, rope)
-        )
+        return current_workspace_manager().get_persistent_resource(key, allocate)
 
     def _prepare_strided_kv_workspace(self) -> None:
         """Allocate during weight loading, before KV sizing, and retain graph addresses."""
-        if getattr(self, "_strided_kv_workspace", None) is not None:
+        if (
+            getattr(self, "_strided_kv_workspace", None) is not None
+            or not self.use_mla_rope
+            or self.qk_rope_head_dim == 0
+            or self.use_quant_flashmla
+            or self.kv_a_layernorm is None
+        ):
             return
-        if self._uses_strided_kv_adapter():
-            assert self.fused_qkv_a_proj is not None
-            device = self.fused_qkv_a_proj.weight.device
-        elif getattr(self, "_flashmla_strided_kv_writer", False) and self.use_mla_rope:
-            # Mistral enables draft RoPE after constructing the inner MLA layer.
-            # Mistral uses a separate KV-A projection. W_UV is on the layer's
-            # execution device by the time the weight-loading hook runs.
-            device = self.W_UV.device
-        elif self._needs_hybrid_kv_workspace():
-            assert self.kv_a_layernorm is not None
-            device = self.kv_a_layernorm.weight.device
-        else:
-            return
-        capacity = max(
+        device = self.W_UV.device
+        parallel_config = getattr(self.vllm_config, "parallel_config", None)
+        pcp_size = max(getattr(parallel_config, "prefill_context_parallel_size", 1), 1)
+        base_capacity = max(
             self.vllm_config.scheduler_config.max_num_batched_tokens,
             max(self.vllm_config.compilation_config.cudagraph_capture_sizes or [0]),
         )
-        block_size = self.vllm_config.cache_config.block_size
-        shape = (cdiv(capacity, block_size), block_size, self.num_kv_heads)
-        self._strided_kv_workspace = (
-            torch.empty((*shape, self.kv_lora_rank), dtype=self.dtype, device=device),
-            torch.empty((*shape, self.qk_rope_head_dim), dtype=self.dtype, device=device),
-            torch.arange(capacity, dtype=torch.int64, device=device),
+        capacity = base_capacity * pcp_size
+        block_size = min(
+            self.vllm_config.cache_config.block_size,
+            AscendMLABackend.get_supported_kernel_block_sizes()[0],
         )
+        self._strided_kv_workspace = self._get_shared_strided_kv_workspace(
+            "ascend_mla_strided_kv", device, capacity, block_size
+        )
+        if getattr(self, "use_dcp", False):
+            # Mixed DCP batches hold decode current KV across prefill staging.
+            decode_capacity = (
+                self._required_dcp_current_kv_capacity()
+                if hasattr(self, "_required_dcp_current_kv_capacity")
+                else base_capacity
+            )
+            self._strided_kv_decode_workspace = self._get_shared_strided_kv_workspace(
+                "ascend_mla_strided_kv_decode", device, decode_capacity, block_size
+            )
 
-    def _exec_strided_kv_writer(self, kv_no_split, cos, sin, kv_cache, slots):
+    def _exec_strided_kv_writer(
+        self,
+        kv_no_split,
+        cos,
+        sin,
+        kv_cache,
+        slots,
+        *,
+        workspace: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    ):
         """Normalize/rotate only current rows, then scatter into the original views."""
-        workspace = self._strided_kv_workspace
+        if workspace is None:
+            workspace = self._strided_kv_workspace
         if workspace is None:
             raise RuntimeError("Strided MLA KV workspace must be prepared before KV cache sizing.")
         nope, rope, indices = workspace
@@ -3238,7 +3227,6 @@ class AscendMLAImpl(MLAAttentionImpl):
         slots: torch.Tensor,
         *,
         attn_metadata: AscendMLAMetadata | None = None,
-        is_draft_context: bool = False,
         return_bf16_kv: bool = True,
     ):
         pcp_local_range = None
@@ -3284,7 +3272,7 @@ class AscendMLAImpl(MLAAttentionImpl):
             k_pe, k_nope = self._exec_quant_flashmla_kv_writer(
                 kv_no_split, cos, sin, kv_cache, slots, return_bf16_kv=return_bf16_kv
             )
-        elif self._should_use_strided_kv_writer(kv_cache, slots, kv_no_split.shape[0], allow_flashmla=is_draft_context):
+        elif self._should_use_strided_kv_writer(kv_cache):
             k_pe, k_nope = self._exec_strided_kv_writer(kv_no_split, cos, sin, kv_cache, slots)
         else:
             assert self.kv_a_layernorm is not None
@@ -4203,13 +4191,10 @@ class AscendMLAImpl(MLAAttentionImpl):
             decode_preprocess_res, prefill_preprocess_res = self.mla_preprocess_prolog_v3(
                 hidden_states, kv_cache, attn_metadata
             )
-        elif self._uses_strided_kv_adapter() and any(not cache.is_contiguous() for cache in kv_cache):
-            decode_preprocess_res, prefill_preprocess_res, preprocess_gate = self._mla_preprocess(
-                layer_name, hidden_states, kv_cache, attn_metadata
-            )
         elif (
             (self.fa_quant_layer or self.enable_mlapo)
             and not fused_mla_cache
+            and (all(cache.is_contiguous() for cache in kv_cache) or decode_requires_current_kv)
             and (not decode_requires_current_kv or can_use_dcp_prolog)
             # The fused prolog writes only local KV, while sharded decode must gather it.
             and not self.is_pcp_decode_sharded

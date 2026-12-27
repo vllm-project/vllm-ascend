@@ -114,12 +114,57 @@ class TestAscendAttentionBackend(TestBase):
         self.assertFalse(OtherAttentionBackend.supports_pcp())
 
     def test_get_runtime_shapes_and_dtypes_rejects_subclasses(self):
+        import sys
+
+        from vllm.v1.attention.backend import subclass_attention_backend_with_overrides
+        from vllm.v1.kv_cache_layout import KVCacheLayout
+
         class DerivedAttentionBackend(AscendAttentionBackend):
             pass
 
         spec = AttentionSpec(block_size=4, num_kv_heads=2, head_size=8, dtype=torch.float16)
         with self.assertRaisesRegex(NotImplementedError, "does not implement unified runtime shapes"):
             DerivedAttentionBackend.get_runtime_shapes_and_dtypes(spec, 3)
+
+        # Upstream dynamic wrappers (e.g. CrossAttention_) preserve AscendAttentionBackend's layout.
+        cross_backend = subclass_attention_backend_with_overrides(
+            name_prefix="CrossAttention_",
+            attention_backend_cls=AscendAttentionBackend,
+            overrides={},
+        )
+        self.assertEqual(
+            cross_backend.get_runtime_shapes_and_dtypes(spec, 3, layout=KVCacheLayout.LBNHC),
+            (((3, 4, 2, 8), (3, 4, 2, 8)), (torch.float16, torch.float16)),
+        )
+        self.assertEqual(
+            cross_backend.get_runtime_shapes_and_dtypes(spec, 3, layout=KVCacheLayout.LBHNC),
+            (((3, 2, 4, 8), (3, 2, 4, 8)), (torch.float16, torch.float16)),
+        )
+
+        # PA contiguity applies strictly to direct AscendAttentionBackend layers.
+        impl = AscendAttentionBackendImpl.__new__(AscendAttentionBackendImpl)
+        impl.sliding_window = None
+        layer = SimpleNamespace(impl=impl)
+        config = SimpleNamespace(model_config=SimpleNamespace(runner_type="generate"))
+        with patch("vllm_ascend.attention.utils.using_paged_attention", return_value=True):
+            self.assertTrue(
+                AscendAttentionBackend.uses_contiguous_cache_components(spec, layer=layer, vllm_config=config)
+            )
+            self.assertFalse(cross_backend.uses_contiguous_cache_components(spec, layer=layer, vllm_config=config))
+            self.assertFalse(
+                DerivedAttentionBackend.uses_contiguous_cache_components(spec, layer=layer, vllm_config=config)
+            )
+
+        # AscendFABackend (fa3_v1) supports NHD (LBNHC) only.
+        with patch.dict(sys.modules, {"flash_attn_npu_v3": SimpleNamespace(flash_attn_with_kvcache=None)}):
+            from vllm_ascend.attention.fa3_v1 import AscendFABackend
+
+        self.assertEqual(
+            AscendFABackend.get_runtime_shapes_and_dtypes(spec, 3, layout=KVCacheLayout.LBNHC),
+            (((3, 4, 2, 8), (3, 4, 2, 8)), (torch.float16, torch.float16)),
+        )
+        with self.assertRaisesRegex(ValueError, "only supports LBNHC"):
+            AscendFABackend.get_runtime_shapes_and_dtypes(spec, 3, layout=KVCacheLayout.LBHNC)
 
     def test_get_kv_cache_shape(self):
         with (

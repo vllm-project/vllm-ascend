@@ -179,7 +179,6 @@ def make_forward(path, batch, wait):
         _decode_requires_current_kv=lambda _: False,
         _prefill_requires_current_kv=lambda _: False,
         _cache_requires_prolog_v3_writer=lambda _: path == "prolog",
-        _uses_strided_kv_adapter=lambda: path == "strided_fallback",
         fused_qkv_a_proj=project,
         _split_fused_qkv_lora=lambda qkv: (*qkv.split([2, 4], dim=-1), None),
         kv_a_proj_with_mqa=project_kv,

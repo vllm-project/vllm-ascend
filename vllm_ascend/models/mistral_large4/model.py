@@ -1182,5 +1182,4 @@ class AscendMistralLarge4DSparkForCausalLM(MistralLarge4DSparkForCausalLM):
                 sin,
                 kv_cache,
                 slots,
-                is_draft_context=True,
             )

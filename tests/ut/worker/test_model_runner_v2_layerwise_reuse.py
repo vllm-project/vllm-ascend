@@ -6,53 +6,17 @@ import torch
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
 
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, UniformTypeKVCacheSpecs
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.worker.v2 import attn_utils
 
 
 @pytest.mark.parametrize("reuse_enabled", [False, True])
 @pytest.mark.parametrize("zero_stride", [False, True])
-@pytest.mark.parametrize("cache_kind", ["full", "sfa_c8", "indexer", "indexer_scale", "indexer_mixed"])
-def test_real_allocator_aliases_only_planned_slots(monkeypatch, reuse_enabled, zero_stride, cache_kind):
+def test_real_allocator_aliases_only_planned_slots(monkeypatch, reuse_enabled, zero_stride):
     spec = FullAttentionSpec(block_size=2, num_kv_heads=1, head_size=4, dtype=torch.float16)
-    if cache_kind == "sfa_c8":
-        spec = AscendMLAAttentionSpec(
-            block_size=2,
-            num_kv_heads=1,
-            head_size=4,
-            dtype=torch.int8,
-            cache_sparse_sfa_c8=True,
-        )
-    elif cache_kind.startswith("indexer"):
-        spec = AscendSFAIndexerCacheSpec(
-            block_size=2,
-            num_kv_heads=1,
-            head_size=4,
-            dtype=torch.int8,
-            scale_dim=1 if cache_kind == "indexer_scale" else 0,
-        )
     names = ["model.layers.0.attn", "model.layers.1.attn"]
     specs = dict.fromkeys(names, spec)
-    if cache_kind == "indexer_mixed":
-        specs[names[0]] = AscendSFAIndexerCacheSpec(
-            block_size=2,
-            num_kv_heads=1,
-            head_size=4,
-            dtype=torch.bfloat16,
-        )
-        specs[names[1]] = AscendSFAIndexerCacheSpec(
-            block_size=2,
-            num_kv_heads=1,
-            head_size=4,
-            dtype=torch.int8,
-            scale_dim=1,
-            scale_dtype=torch.float16,
-            cache_sparse_li_c8=True,
-        )
-        if not (reuse_enabled and zero_stride):
-            pytest.skip("Mixed private layers are covered by the per-spec allocator tests")
-    max_page_size = max(s.page_size_bytes for s in specs.values())
-    size = 3 * max_page_size
+    page_size = spec.page_size_bytes
+    size = 3 * page_size
     config = KVCacheConfig(
         num_blocks=3,
         kv_cache_tensors=[
@@ -60,7 +24,7 @@ def test_real_allocator_aliases_only_planned_slots(monkeypatch, reuse_enabled, z
                 size=size if zero_stride else 2 * size,
                 layers=names,
                 layer_stride=0 if zero_stride else size,
-                block_stride=max_page_size,
+                block_stride=page_size,
                 offset=0,
             )
         ],
@@ -73,10 +37,8 @@ def test_real_allocator_aliases_only_planned_slots(monkeypatch, reuse_enabled, z
     )
     vllm_config = SimpleNamespace(kv_transfer_config=None)
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: vllm_config)
-    monkeypatch.setattr(attn_utils, "enable_sfa", lambda _: cache_kind == "sfa_c8")
-    monkeypatch.setattr(attn_utils, "enable_fa_quant", lambda _: False)
     shares = reuse_enabled and zero_stride
-    view_sizes = {name: (config.num_blocks - 1) * max_page_size + spec.page_size_bytes for name, spec in specs.items()}
+    view_sizes = dict.fromkeys(names, size)
     reuse_layout = SimpleNamespace(cache_view_sizes=view_sizes) if shares else None
     monkeypatch.setattr(attn_utils, "get_layerwise_reuse_layout", lambda _: reuse_layout)
     layer = SimpleNamespace(get_attn_backend=lambda: SimpleNamespace(is_sparse=lambda: False))

@@ -253,7 +253,6 @@ def test_unified_dsv4_allocates_aligned_views_and_aliases(monkeypatch, turboquan
     )
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args: layers)
-    monkeypatch.setattr(attn_utils, "enable_sfa", lambda *_args: False)
     legacy_allocate = Mock(side_effect=AssertionError("Unified route must allocate its own backing"))
     monkeypatch.setattr(attn_utils, "_allocate_kv_cache", legacy_allocate)
     monkeypatch.setattr(

@@ -117,7 +117,6 @@ def test_quant_writer_scatter_independent_page_geometry(monkeypatch, edge, outpu
     impl = _impl(MANAGER_BLOCK_SIZES[0], capacity)
     impl.use_pcp = False
     impl.use_mla_rope = True
-    impl._uses_strided_kv_adapter = lambda: False
     impl._exec_quant_flashmla_kv_writer = MethodType(AscendMLAImpl._exec_quant_flashmla_kv_writer, impl)
     AscendMLAImpl._prepare_flashmla_writer_buffers(impl)
     rope_scale, latent_scale = impl._quant_flashmla_writer_scales

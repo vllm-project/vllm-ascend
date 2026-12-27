@@ -1166,7 +1166,6 @@ def test_compressed_qsa_builder_and_cache_use_matching_pages(monkeypatch, manage
     monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config", lambda: runtime_config)
     monkeypatch.setattr(attn_utils_v2, "get_layers_from_vllm_config", lambda *_: layers)
     monkeypatch.setattr(attn_utils_v2, "get_shared_kv_cache_layers", lambda _: {})
-    monkeypatch.setattr(attn_utils_v2, "enable_sfa", lambda _: False)
     name = compressed_group.layer_names[0]
     layer = layers[name]
     pcp_layer = qsa.AscendPCPQSACompressedKeyCache(
@@ -1344,7 +1343,6 @@ def _allocate_qsa_composite_cache(monkeypatch, groups, runtime_config, compresse
     monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config", lambda: runtime_config)
     monkeypatch.setattr(attn_utils_v2, "get_layers_from_vllm_config", lambda *_: layers)
     monkeypatch.setattr(attn_utils_v2, "get_shared_kv_cache_layers", lambda _: {})
-    monkeypatch.setattr(attn_utils_v2, "enable_sfa", lambda _: False)
     monkeypatch.setattr(qsa.qsa_indexer, "build_qsa_metadata", qsa.qsa_indexer._build_qsa_metadata_torch)
     device = torch.device("cpu")
 
