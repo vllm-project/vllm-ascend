@@ -38,16 +38,8 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
 )
 from vllm_ascend.hisparse.layout import get_hisparse_layout
 from vllm_ascend.hisparse.utils import is_hisparse_enabled
+from vllm_ascend.models.common.kv_cache import resolve_cache_model_cls
 from vllm_ascend.utils import vllm_version_is
-
-
-def _cache_model_cls(vllm_config: VllmConfig):
-    """Resolve only models that Core already loads for model-owned grouping."""
-    model = getattr(vllm_config, "model_config", None)
-    if getattr(model, "supports_kv_cache_grouping", False) is not True:
-        return None
-    model_cls, _ = model.registry.resolve_model_cls(model.architectures, model)
-    return model_cls
 
 
 @dataclass
@@ -77,7 +69,10 @@ def _get_shared_backing_groups(
 
 
 class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
-    """Build Ascend cache layouts with vLLM's cross-worker planning flow."""
+    """Build Ascend cache layouts with vLLM's cross-worker planning flow.
+
+    See resolve_cache_model_cls for the model grouping and placement contract.
+    """
 
     def get_kv_cache_groups(
         self,
@@ -114,7 +109,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
     def get_kv_cache_config_from_groups(self, vllm_config, kv_cache_groups, num_blocks) -> KVCacheConfig:
         host_pool_plan: AbstractContextManager[None] = nullcontext()
         hisparse_enabled = is_hisparse_enabled(vllm_config)
-        model_cls = _cache_model_cls(vllm_config)
+        model_cls = resolve_cache_model_cls(vllm_config)
         if hisparse_enabled:
             place = getattr(model_cls, "place_ascend_hisparse_cache", None)
             if place is not None:

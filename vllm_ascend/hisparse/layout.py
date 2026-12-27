@@ -36,6 +36,7 @@ from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.hisparse.c8 import restore_c8_indexer_pages
 from vllm_ascend.hisparse.dspark import select_hisparse_groups_for_dspark
 from vllm_ascend.hisparse.utils import CANN_KPOOL_MAX_POOLED_ROWS, is_pooled_hisparse_indexer
+from vllm_ascend.models.common.kv_cache import resolve_cache_model_cls
 from vllm_ascend.utils import vllm_version_is
 
 if vllm_version_is("0.35.0"):
@@ -59,10 +60,9 @@ def _split_recurrent_bucket(names: Sequence[str], page_bytes: int, target_bytes:
 
 def check_hisparse_grouping(vllm_config: VllmConfig, layers) -> None:
     """Only opted-in models may hand their own grouping over to HiSparse."""
-    model = vllm_config.model_config
-    if getattr(model, "supports_kv_cache_grouping", False) is not True:
+    model_cls = resolve_cache_model_cls(vllm_config)
+    if model_cls is None:
         return
-    model_cls, _ = model.registry.resolve_model_cls(model.architectures, model)
     if getattr(model_cls, "supports_ascend_hisparse_grouping", False) is not True:
         # Preserve Core's model grouping / HiSparse conflict check.
         kv_cache_planning.DefaultKVCacheConfigBuilder().get_kv_cache_groups(vllm_config, layers)

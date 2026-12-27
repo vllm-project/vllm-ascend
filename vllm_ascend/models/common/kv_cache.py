@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
+"""Model discovery shared by Ascend KV cache planning and HiSparse."""
+
+from vllm.config import VllmConfig
+
+
+def resolve_cache_model_cls(vllm_config: VllmConfig) -> type | None:
+    """Resolve the target model only when Core advertises SupportsKVCacheGrouping.
+
+    A model providing get_ascend_kv_cache_config or place_ascend_hisparse_cache
+    must also implement get_kv_cache_groups. For default grouping, delegate to
+    vllm.v1.core.kv_cache_planning.get_kv_cache_groups directly to avoid
+    re-entering model dispatch. Placement receives the current PP stage's
+    groups and returns None to fall back to the standard planner.
+
+    Models that let HiSparse own grouping must explicitly declare
+    supports_ascend_hisparse_grouping. Ordinary models stay lazily loaded.
+    """
+    model = getattr(vllm_config, "model_config", None)
+    if getattr(model, "supports_kv_cache_grouping", False) is not True:
+        return None
+    model_cls, _ = model.registry.resolve_model_cls(model.architectures, model)
+    return model_cls
