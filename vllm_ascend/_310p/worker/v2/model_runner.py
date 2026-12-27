@@ -54,14 +54,13 @@ from vllm_ascend._310p.worker.v2.spec_utils import (
 from vllm_ascend._310p.worker.v2.states import Ascend310PRequestState
 from vllm_ascend._310p.worker.v2.structured_outputs import apply_grammar_bitmask
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
-from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_NZ,
     get_kv_cache_tensor_layers,
     shared_experts_calculation_stream,
     vllm_version_is,
 )
-from vllm_ascend.worker.v2.attn_utils import build_attn_state
+from vllm_ascend.worker.v2.attn_utils import bind_kv_cache_to_layers, build_attn_state
 from vllm_ascend.worker.v2.input_batch import mamba_prefill_checkpoint_fields
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 

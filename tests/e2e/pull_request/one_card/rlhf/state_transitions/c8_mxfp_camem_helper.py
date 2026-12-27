@@ -38,8 +38,8 @@ def _make_c8_state_in_camem():
     from vllm_ascend.attention.attention_c8_mxfp import mxfp_paged_cache_views
     from vllm_ascend.attention.attention_v1 import AscendAttentionBackendImpl
     from vllm_ascend.device_allocator.camem import CaMemAllocator
-    from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
     from vllm_ascend.quantization.methods.kv_cache.mxfp_c8 import AscendC8MXFPKVCacheAttentionMethod
+    from vllm_ascend.worker.v2.attn_utils import bind_kv_cache_to_layers
 
     torch.npu.set_device(0)
     device = torch.device("npu:0")
