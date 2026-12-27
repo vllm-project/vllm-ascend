@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GLM bounded-gate contracts for the AscendC KDA operators."""
 
+import torch
+
 from vllm_ascend.models.glm5next.ops.state_ops import gather_initial_states, scatter_states
 from vllm_ascend.ops.kda import run_chunk_kda, run_recurrent_kda
 from vllm_ascend.ops.triton.kda.output_writeback import write_recurrent_output
@@ -92,7 +94,7 @@ def chunk_kda(
     if metadata.keep_meta is not None:
         state_indices = state_indices[metadata.keep_meta]
         has_initial_state = has_initial_state[metadata.keep_meta]
-    initial_state = gather_initial_states(state, state_indices, has_initial_state).float().contiguous()
+    initial_state = gather_initial_states(state, state_indices, has_initial_state, output_dtype=torch.float32)
     cu_seqlens = metadata.cu_seqlens_host if metadata.cu_seqlens_kern is None else metadata.cu_seqlens_kern
     output, final_state = run_chunk_kda(
         q,

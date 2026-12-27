@@ -35,14 +35,22 @@ def _gather_initial_states_kernel(
     tl.store(output + row * ROW_SIZE + offsets, values, offsets < ROW_SIZE)
 
 
-def gather_initial_states(state: torch.Tensor, indices: torch.Tensor, has_initial_state: torch.Tensor) -> torch.Tensor:
-    """Read selected rows, zeroing fresh sequences without reading their cache."""
+def gather_initial_states(
+    state: torch.Tensor,
+    indices: torch.Tensor,
+    has_initial_state: torch.Tensor,
+    *,
+    output_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Read selected rows and let the store cast directly to the consumer dtype."""
+    if output_dtype is None:
+        output_dtype = state.dtype
     if state.device.type != "npu":
         idx = indices.to(torch.int64) * has_initial_state.to(torch.int64)
         out = state.index_select(0, idx)
         keep = has_initial_state.view([-1] + [1] * (state.dim() - 1)).to(torch.bool)
-        return torch.where(keep, out, 0)
-    output = torch.empty((indices.numel(), *state.shape[1:]), dtype=state.dtype, device=state.device)
+        return torch.where(keep, out, 0).to(output_dtype)
+    output = torch.empty((indices.numel(), *state.shape[1:]), dtype=output_dtype, device=state.device)
     row_elements = math.prod(state.shape[1:])
     if indices.numel() == 0 or row_elements == 0:
         return output
