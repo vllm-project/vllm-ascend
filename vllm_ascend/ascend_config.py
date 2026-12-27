@@ -2318,16 +2318,9 @@ def _migrate_legacy_b1_paged_verify_config(additional_config: dict[str, Any]) ->
         )
         != legacy_enabled
     ):
-        raise ValueError(
-            "b1_paged_verify_config conflicts with large_head_paged_verify_config; "
-            "keep only the new key."
-        )
-    additional_config.setdefault(
-        "large_head_paged_verify_config", {"enabled": legacy_enabled, "backend": "auto"}
-    )
-    logger.warning_once(
-        "b1_paged_verify_config is deprecated; use large_head_paged_verify_config instead."
-    )
+        raise ValueError("b1_paged_verify_config conflicts with large_head_paged_verify_config; keep only the new key.")
+    additional_config.setdefault("large_head_paged_verify_config", {"enabled": legacy_enabled, "backend": "auto"})
+    logger.warning_once("b1_paged_verify_config is deprecated; use large_head_paged_verify_config instead.")
 
 
 def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
