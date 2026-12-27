@@ -1,9 +1,8 @@
 import copy
 import math
 from dataclasses import replace
-from typing import Any, Literal, get_args
+from typing import Any
 
-import vllm.config.speculative as speculative_config
 from transformers import DeepseekV2Config, PretrainedConfig
 from vllm.config.speculative import SpeculativeConfig
 from vllm.model_executor.models.config import Qwen4ExpForConditionalGenerationConfig
@@ -84,7 +83,7 @@ def _normalize_kimi_dflash_rope(hf_config: PretrainedConfig) -> None:
     setattr(hf_config, rope_field, {**rope_params, "attention_factor": legacy_attention_factor})
 
 
-def _normalize_legacy_qwen3_dspark_config(
+def _ascend_hf_config_override(
     hf_config: PretrainedConfig,
     transformers_mtp_overrides: dict[str, Any] | None = None,
 ) -> PretrainedConfig:
@@ -98,8 +97,6 @@ def _normalize_legacy_qwen3_dspark_config(
     # drafts with physical layer IDs and matching quantization exclusions (vLLM #77220).
     if hf_config.model_type in GLM54_TARGET_TYPES:
         return get_glm54_mtp_config(hf_config)
-    # #63205 renames this legacy architecture before returning to our hook.
-    legacy_qwen3_dspark = hf_config.model_type == "qwen3" and "DSparkDraftModel" in (hf_config.architectures or ())
     hf_config = _orig_hf_config_override(hf_config)
     _normalize_kimi_dflash_rope(hf_config)
     # Plain glm5_next MTP remapping is handled natively by upstream
@@ -112,15 +109,6 @@ def _normalize_legacy_qwen3_dspark_config(
             {
                 "n_predict": n_predict,
                 "architectures": ["Glm5NextMTPModel"],
-            }
-        )
-    if legacy_qwen3_dspark:
-        dflash_config = hf_config.dflash_config
-        hf_config.update(
-            {
-                "architectures": ["Qwen3DSparkModel"],
-                "mask_token_id": dflash_config["mask_token_id"],
-                "target_layer_ids": dflash_config["target_layer_ids"],
             }
         )
     return hf_config
@@ -197,15 +185,7 @@ def _normalize_deepseek_dspark_draft(draft_model_config) -> None:
 def _dspark_post_init(self):
     _orig_post_init(self)
     if self.use_dspark():
-        draft_model_config = getattr(self, "draft_model_config", None)
-        draft_hf_config = getattr(draft_model_config, "hf_config", None)
-        _normalize_deepseek_dspark_draft(draft_model_config)
-        # deepseek v4 dspark
-        if getattr(draft_hf_config, "ptd_token_id", None) is None:  # type: ignore
-            draft_hf_config.ptd_token_id = getattr(draft_hf_config, "dspark_noise_token_id", None)  # type: ignore
-        # gqa backend dspark
-        if getattr(draft_hf_config, "ptd_token_id", None) is None:  # type: ignore
-            draft_hf_config.ptd_token_id = getattr(draft_hf_config, "mask_token_id", None)  # type: ignore
+        _normalize_deepseek_dspark_draft(getattr(self, "draft_model_config", None))
         _normalize_glm_mla_dspark(self)
 
 
@@ -230,11 +210,8 @@ def _normalize_glm_mla_dspark(self):
     draft.model_arch_config = replace(draft.model_arch_config, is_deepseek_mla=True)
 
 
-SpeculativeConfig.hf_config_override = staticmethod(_normalize_legacy_qwen3_dspark_config)
+SpeculativeConfig.hf_config_override = staticmethod(_ascend_hf_config_override)
 SpeculativeConfig.__post_init__ = _dspark_post_init
-
-if "glm5_next_mtp" not in get_args(speculative_config.MTPModelTypes):
-    speculative_config.MTPModelTypes = Literal[(*get_args(speculative_config.MTPModelTypes), "glm5_next_mtp")]
 
 
 _QWEN4_EXP_SPECULATIVE_METHOD_ERROR = (

@@ -2,19 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from types import SimpleNamespace
-from typing import get_args
 
-import vllm.config.speculative as speculative_config
 from transformers import Glm5NextTextConfig
+from vllm.config.speculative import SpeculativeConfig
 
 from vllm_ascend.models.glm5next.model import (
     Glm5NextForConditionalGeneration,
     get_spec_layer_idx_from_weight_name,
 )
 from vllm_ascend.models.glm5next.mtp import Glm5NextMTP
-from vllm_ascend.patch.platform.patch_speculative_config import (
-    _normalize_legacy_qwen3_dspark_config,
-)
 
 
 def test_get_spec_layer_idx_accepts_checkpoint_prefixes():
@@ -72,9 +68,8 @@ def test_glm5_speculative_config_selects_mtp_architecture():
         num_nextn_predict_layers=2,
     )
 
-    result = _normalize_legacy_qwen3_dspark_config(config)
+    result = SpeculativeConfig.hf_config_override(config)
 
     assert result.model_type == "glm5_next_mtp"
     assert result.n_predict == 2
     assert result.architectures == ["Glm5NextMTPModel"]
-    assert "glm5_next_mtp" in get_args(speculative_config.MTPModelTypes)
