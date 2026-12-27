@@ -106,9 +106,9 @@ class Check(unittest.TestCase):
                     self.assertIsInstance(select({prefix + ".weight": "FLOAT"}), AscendUnquantizedFusedMoEMethod310)
             with self.assertRaisesRegex(ValueError, "single"):
                 select({prefix + ".down_proj.weight": scheme.N16_FORMAT})
-            with patch.object(torch.ops, "qwen36_int4", object()):
+            with patch.object(torch.ops, "qwen36_int4", torch.ops.n16_test_unloaded):
                 self.assertIsInstance(select({prefix + ".weight": "FLOAT"}), AscendUnquantizedFusedMoEMethod310)
-                with self.assertRaisesRegex(RuntimeError, "unavailable"):
+                with self.assertRaisesRegex(RuntimeError, "direct INT4 unavailable: .*providing pack"):
                     select(direct)
             with patch.object(scheme, "require_ops"):
                 method = select(direct)
@@ -185,11 +185,30 @@ class Check(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate(self.data, self.shapes, 1)
 
+    def test_packed_channel_scales(self):
+        scale = self.data["gate_up_proj.weight_scale"]
+        channels = torch.arange(1, 17, dtype=torch.half)
+        # Two G128 groups, each containing the same 16 distinct channel scales.
+        scale.copy_(channels.repeat(2).view_as(scale))
+        validate(self.data, self.shapes, 1)
+        mismatch = scale.clone()
+        mismatch.flatten()[16 + 7] += 1
+        unpacked = channels.repeat_interleave(2).view_as(scale)
+        for bad in (mismatch, unpacked):
+            with self.subTest(scale=bad), self.assertRaisesRegex(ValueError, "constant channel scales"):
+                scale.copy_(bad)
+                validate(self.data, self.shapes, 1)
+
+    def test_invalid_scale(self):
+        for value in (0, -1, float("inf"), float("nan")):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "unsupported metadata"):
+                self.data["down_proj.weight_scale"].fill_(value)
+                validate(self.data, self.shapes, 1)
+
     def test_metadata(self):
         for field, bad in (
             ("weight", 2),
             ("weight_scale", 2),
-            ("weight_scale", float("nan")),
             ("weight_offset", 1),
             ("weight_sum", 0),
         ):

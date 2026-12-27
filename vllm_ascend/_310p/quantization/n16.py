@@ -41,6 +41,8 @@ def validate(data, shapes, experts):
         weight, scale, offset, sums = bank
         if not (scale.isfinite() & (scale > 0)).all() or offset.count_nonzero():
             raise ValueError("unsupported metadata")
+        # Metadata has shape [E, N, G] but is already packed in [E, N/16, G, 16] order (G = K/128).
+        # Compare groups at a fixed channel lane, not adjacent lanes of the same group.
         tiled = scale.view(experts, n // 16, k // 128, 16)
         if not torch.equal(tiled, tiled[:, :, :1].expand_as(tiled)):
             raise ValueError("this kernel requires constant channel scales")
