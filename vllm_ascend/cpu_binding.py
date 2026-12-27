@@ -126,9 +126,9 @@ class DeviceInfo:
         npu_info, return_code = execute_command(["npu-smi", "info", "-m"])
         npu_map = [line.strip() for line in npu_info.splitlines() if line.strip()]
 
-        if not npu_map:
+        if return_code != 0 or not npu_map:
             logger.warning(
-                "[cpu_bind] 'npu-smi info -m' returned no output (return_code=%s). "
+                "[cpu_bind] 'npu-smi info -m' failed or returned no output (return_code=%s). "
                 "action: skip NPU mapping and fall back to visible NPU list.",
                 return_code,
             )

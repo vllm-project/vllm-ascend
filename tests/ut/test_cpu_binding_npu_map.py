@@ -15,6 +15,7 @@ _VALID_HEADER = "NPU ID  Chip ID  Chip Logic ID  Name"
         ("ERROR: npu-smi not available", 1),
         ("NPU ID  Chip Logic ID\n", 0),
         ("unexpected header\n0  0  0\n", 0),
+        ("NPU ID  Chip ID  Chip Logic ID  Name\n0  0  0  Ascend 910B\n", 1),
     ],
 )
 def test_get_npu_map_info_degrades_gracefully(output, return_code):
