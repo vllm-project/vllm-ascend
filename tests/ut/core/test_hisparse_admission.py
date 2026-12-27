@@ -32,12 +32,6 @@ from vllm.v1.request import Request
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import aligned_hisparse_allocation_config
 from vllm_ascend.hisparse.binding import prepare_hisparse_cache_views
-from vllm_ascend.utils import vllm_version_is
-
-if vllm_version_is("0.35.0"):
-    from vllm.v1.core.single_type_kv_cache_manager import HiSparseResidentManager as HiSparseDeviceManager
-else:
-    from vllm.v1.core.single_type_kv_cache_manager import HiSparseDeviceManager
 
 
 def _device_managers(coordinator):
@@ -125,12 +119,7 @@ def _cache_configs(
 
 def _cache_manager(config, cache):
     block_size = cache.kv_cache_groups[0].block_size
-    if vllm_version_is("0.35.0"):
-        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
-
-        scheduler_config = generate_scheduler_kv_cache_config([cache])
-    else:
-        scheduler_config = replace(cache, kv_cache_tensors=[])
+    scheduler_config = replace(cache, kv_cache_tensors=[])
     return KVCacheManager(
         scheduler_config,
         max_model_len=config.model_config.max_model_len,

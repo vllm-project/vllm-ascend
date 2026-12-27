@@ -106,12 +106,7 @@ def test_worker_ownership_survives_scheduler_projection(draft_first):
     worker_config = SimpleNamespace(num_blocks=3, hisparse_host_num_blocks=0, kv_cache_groups=[group])
     modules = {"target": SimpleNamespace(is_draft_layer=False), "draft": SimpleNamespace(is_draft_layer=True)}
     draft_names = shared_draft_names(worker_config, modules)
-    if vllm_version_is("0.35.0"):
-        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
-
-        scheduler_config = generate_scheduler_kv_cache_config([worker_config])
-    else:
-        scheduler_config = SimpleNamespace(kv_cache_groups=worker_config.kv_cache_groups, kv_cache_tensors=[])
+    scheduler_config = SimpleNamespace(kv_cache_groups=worker_config.kv_cache_groups, kv_cache_tensors=[])
     assert list(target_group_specs(group, draft_names)) == ["target"]
 
     projected = list(target_group_specs(scheduler_config.kv_cache_groups[0], draft_names))

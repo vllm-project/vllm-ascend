@@ -21,8 +21,6 @@ from vllm.v1.kv_cache_interface import (
     KVCacheTensor,
 )
 
-from vllm_ascend.utils import vllm_version_is
-
 from . import SLOT_BYTES, TURBOQUANT_CACHE_DTYPE
 
 # PA attention's fast copy path requires aligned page starts. Preserve the

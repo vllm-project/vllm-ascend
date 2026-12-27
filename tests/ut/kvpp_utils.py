@@ -128,12 +128,7 @@ def make_layer_cache_configs(specs, draft_names=(), manager_config=None):
 
 def project_cache_groups(groups, local_names):
     """Apply the same pipeline projection as Core on both supported vLLM versions."""
-    from vllm_ascend.utils import vllm_version_is
 
-    if vllm_version_is("0.35.0"):
-        from vllm.v1.core.kv_cache_planning import _project_kv_cache_groups_to_worker
-
-        return _project_kv_cache_groups_to_worker(groups, dict.fromkeys(local_names))
     names = set(local_names)
     return [group.for_layers(names) for group in groups]
 

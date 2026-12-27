@@ -13,7 +13,6 @@ from vllm.v1.worker import utils as worker_utils
 from tests.ut.kvpp_utils import cache_model_config
 from vllm_ascend.distributed.kv_transfer.utils import utils as transfer_utils
 from vllm_ascend.models.deepseek_v41.cache_config import DeepseekV41CacheMixin
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.kv_cache_placement import get_layer_kv_cache_specs
 
 pytest.importorskip(

@@ -29,7 +29,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     get_layerwise_reuse_layout,
 )
 from vllm_ascend.models.deepseek_v4.cache_config import DeepseekV4CacheMixin
-from vllm_ascend.utils import vllm_version_is
 
 
 def make_layout(model="flash", *, block_size=32, cache_format="a3", buffers=2, independent=None, mtp=False):

@@ -437,13 +437,8 @@ def test_initialize_keeps_core_tensors_for_runner_and_connector(is_profiling, ha
         upstream.GPUModelRunner.initialize_kv_cache(runner, config, is_profiling=is_profiling)
 
     assert [id(tensor) for tensor in runner.kv_caches] == expected_runner_cache_ids
-    if vllm_version_is("0.35.0"):
-        collect_trackers.assert_called_once_with(runner.compilation_config.static_forward_context)
-        assert runner.replayssm_block_copy_tensors is trackers
-        assert type(runner.replayssm_block_copy_tensors) is list
-    else:
-        collect_trackers.assert_not_called()
-        assert "replayssm_block_copy_tensors" not in vars(runner)
+    collect_trackers.assert_not_called()
+    assert "replayssm_block_copy_tensors" not in vars(runner)
     runner.model_state.initialize_kv_cache.assert_called_once_with(runner.kv_cache_config, persistent_tables)
     if is_profiling:
         assert registration_order == ["allocate", "model_state"]
@@ -451,13 +446,8 @@ def test_initialize_keeps_core_tensors_for_runner_and_connector(is_profiling, ha
         assert runner.kv_connector is upstream.NO_OP_KV_CONNECTOR
     else:
         assert registration_order == ["allocate", "model_state", "connector"]
-        if vllm_version_is("0.35.0"):
-            connector.assert_called_once_with(runner.vllm_config, caches)
-        else:
-            connector.assert_called_once_with(
-                runner.vllm_config, runner.kv_cache_config, caches, runner.output_copy_stream
-            )
-        assert connector.call_args.args[1 if vllm_version_is("0.35.0") else 2] is caches
+        connector.assert_called_once_with(runner.vllm_config, runner.kv_cache_config, caches, runner.output_copy_stream)
+        assert connector.call_args.args[2] is caches
         assert runner.kv_caches_by_layer is caches
         assert caches["other"] is other
 
@@ -633,7 +623,7 @@ def test_ascend_kv_cache_init_preserves_runner_tensors_and_exposes_split_views_t
 
     with ascend_kv_cache_init(fake_runner_mod, vllm_config, kv_cache_config, page.device):
         runner_caches = fake_runner_mod.init_kv_cache(forward_context, kv_cache_config, page.device, [4], vllm_config)
-        # get_kv_connector must never be monkey-patched (v0.35.0 uses a 2-arg call).
+        # get_kv_connector must never be monkey-patched.
         assert fake_runner_mod.get_kv_connector is _fake_get_kv_connector
         # Matches upstream GPUModelRunner.initialize_kv_cache() device filtering.
         filtered = [cache for cache in runner_caches.values() if cache.device == page.device]

@@ -97,7 +97,7 @@ def test_dummy_context_lengths_reach_decode_fia():
         blocks = SimpleNamespace(
             input_block_tables=[torch.zeros(4, 8, dtype=torch.int32)] if has_blocks else [], block_sizes=[4]
         )
-        num_kv_blocks = 32 if vllm_version_is("0.35.0") else [32]
+        num_kv_blocks = [32]
         set_dummy_context(batch, blocks, context, num_kv_blocks, limit)
         spec.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=limit))
         with (

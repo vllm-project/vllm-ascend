@@ -150,10 +150,7 @@ def test_tq_planner_detects_pipeline_rank_without_c4():
     groups = get_deepseek_v4_groups(configs)
     assert groups is not None
     owned = {"c128.0": configs["c128.0"], "c128.1": configs["c128.1"]}
-    if vllm_version_is("0.35.0"):
-        groups = planning._project_kv_cache_groups_to_worker(groups, owned)
-    else:
-        groups = [group.for_layers(owned) for group in groups]
+    groups = [group.for_layers(owned) for group in groups]
     assert not groups[0].kv_cache_specs
     assert cache.uses_turboquant_groups(groups)
     assert all(spec.head_size == 512 for group in groups for spec in group.kv_cache_specs.values())

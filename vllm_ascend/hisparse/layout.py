@@ -37,13 +37,6 @@ from vllm_ascend.hisparse.c8 import restore_c8_indexer_pages
 from vllm_ascend.hisparse.dspark import select_hisparse_groups_for_dspark
 from vllm_ascend.hisparse.utils import CANN_KPOOL_MAX_POOLED_ROWS, is_pooled_hisparse_indexer
 from vllm_ascend.models.common.kv_cache import resolve_cache_model_cls
-from vllm_ascend.utils import vllm_version_is
-
-if vllm_version_is("0.35.0"):
-    from vllm.v1.hisparse.layout import HISPARSE_RESIDENT_SUFFIX as HISPARSE_DEVICE_SUFFIX
-    from vllm.v1.hisparse.layout import get_hisparse_source_layers as get_hisparse_layers
-else:
-    from vllm.v1.hisparse.layout import HISPARSE_DEVICE_SUFFIX, get_hisparse_layers
 
 HISPARSE_PAGE_TYPES = (HiSparsePageSpec,)
 
@@ -478,10 +471,7 @@ def apply_hisparse_ascendstore_admission(vllm_config, groups):
     if transfer_config is None or not transfer_config.has_connector("AscendStoreConnector"):
         return groups
 
-    if vllm_version_is("0.35.0"):
-        from vllm.v1.core.single_type_kv_cache_manager import HiSparseResidentManager as HiSparseDeviceManager
-    else:
-        from vllm.v1.core.single_type_kv_cache_manager import HiSparseDeviceManager
+    from vllm.v1.core.single_type_kv_cache_manager import HiSparseDeviceManager
 
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.admission import (
         AscendStoreHiSparseResidentManager,

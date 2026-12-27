@@ -996,12 +996,7 @@ def test_kimi_k3_gqa_mixed_groups_preserve_scheduler_and_mamba_contracts() -> No
     worker_mamba_widths = {group.max_num_blocks_per_req(vllm_config, max_model_len) for group in groups[1:]}
     assert worker_mamba_widths == {354}
 
-    if vllm_version_is("0.35.0"):
-        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
-
-        scheduler_config = generate_scheduler_kv_cache_config([worker_config])
-    else:
-        scheduler_config = replace(worker_config, kv_cache_tensors=[])
+    scheduler_config = replace(worker_config, kv_cache_tensors=[])
     full_group, *mamba_groups = scheduler_config.kv_cache_groups
     from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 

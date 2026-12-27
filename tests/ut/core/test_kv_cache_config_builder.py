@@ -998,14 +998,11 @@ def test_core_applies_capacity_and_converges_worker_layouts(monkeypatch, overrid
     if hasattr(kv_cache_planning, "get_kv_cache_config_builder"):
         monkeypatch.setattr(kv_cache_planning, "get_kv_cache_config_builder", lambda _: builder)
     p = kv_cache_planning._pool_bytes_per_block_from_builder(builder, config, groups)
-    if vllm_version_is("0.35.0"):
-        results = kv_cache_planning.get_kv_cache_configs(config, [specs, specs], [100 * p, 80 * p], groups)
-    else:
-        config.cache_config.kv_cache_layout = KVCacheLayout.LBNHC
-        scheduler, results = kv_cache_planning.plan_kv_cache(config, [specs, specs], [100 * p, 80 * p], groups)
-        assert not scheduler.kv_cache_tensors
-        assert scheduler.kv_cache_groups == groups
-        assert scheduler.num_blocks == results[0].num_blocks
+    config.cache_config.kv_cache_layout = KVCacheLayout.LBNHC
+    scheduler, results = kv_cache_planning.plan_kv_cache(config, [specs, specs], [100 * p, 80 * p], groups)
+    assert not scheduler.kv_cache_tensors
+    assert scheduler.kv_cache_groups == groups
+    assert scheduler.num_blocks == results[0].num_blocks
     expected_n = override if override is not None else 80
     expected = builder.get_kv_cache_config_from_groups(config, groups, expected_n)
     assert [result.num_blocks for result in results] == [expected_n, expected_n]
@@ -1034,7 +1031,7 @@ def test_planner_sets_zeroing_when_one_pipeline_stage_needs_it(monkeypatch):
     config.parallel_config = SimpleNamespace(
         tensor_parallel_size=1, decode_context_parallel_size=1, pipeline_parallel_size=2
     )
-    attention = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=16, dtype=torch.float32)
+    attention = AttentionSpec(block_size=16, num_kv_heads=1, head_size=16, dtype=torch.float32)
     mamba = MambaSpec(block_size=16, shapes=((2, 16),), dtypes=(torch.float32,))
     first = make_layer_cache_configs({"attn": attention})
     second = make_layer_cache_configs({"linear": mamba})

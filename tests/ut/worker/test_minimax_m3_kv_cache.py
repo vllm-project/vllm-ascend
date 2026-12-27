@@ -24,7 +24,6 @@ from vllm_ascend.models.minimax_m3 import MiniMaxM3SparseAttention
 from vllm_ascend.models.minimax_m3.cache_config import AscendMiniMaxM3Int8CacheSpec
 from vllm_ascend.models.minimax_m3.msa_m3 import get_indexer_cp_size
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import get_kv_cache_coordinator
-from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.mark.parametrize(

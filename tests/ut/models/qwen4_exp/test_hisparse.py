@@ -218,7 +218,7 @@ def test_bind_uses_layer_views_and_skips_connector_only_allocations(monkeypatch)
     unbound = Layer((2, 1, 32, 8))
     unbound.kv_cache = None
     context = {"indexer": indexer, "recurrent": recurrent, "unbound": unbound}
-    device_layer = "attention.hisparse_resident" if vllm_version_is("0.35.0") else "attention.hisparse_device"
+    device_layer = "attention.hisparse_device"
     attn_utils.bind_kv_caches(
         {"indexer": indexer.kv_cache, "recurrent": recurrent.kv_cache, device_layer: torch.empty(1)},
         context,

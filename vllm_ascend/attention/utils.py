@@ -533,7 +533,7 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
         self._pcp_partitioned = value
 
     def replace(self, **kwargs):
-        if vllm_version_is("0.35.0"):
+        if vllm_version_is("0.36.0"):
             # This version has no constructor argument for the explicit flag.
             partitioned = kwargs.pop("pcp_partitioned", self._pcp_partitioned)
             result = super().replace(**kwargs)
@@ -561,7 +561,7 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
             num_actual_tokens=num_actual_tokens,
             max_query_len=self.max_query_len,
             pcp_context=self.pcp_context,
-            **({} if vllm_version_is("0.35.0") else {"pcp_partitioned": self._pcp_partitioned}),
+            **({} if vllm_version_is("0.36.0") else {"pcp_partitioned": self._pcp_partitioned}),
             pcp_cache_group_idx=self.pcp_cache_group_idx,
             draft_index=self.draft_index,
             decode_token_per_req=self.decode_token_per_req,
@@ -607,7 +607,7 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
             req_ids_tensor=_slice_reqs(self.req_ids_tensor),
             token_to_req=(self.token_to_req[:num_actual_tokens] if self.token_to_req is not None else None),
         )
-        if vllm_version_is("0.35.0"):
+        if vllm_version_is("0.36.0"):
             result.pcp_partitioned = self._pcp_partitioned
         return result
 

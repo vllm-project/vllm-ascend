@@ -25,7 +25,6 @@ from vllm_ascend.attention.fa_v1 import (
     AscendFlashAttentionMetadataBuilder,
 )
 from vllm_ascend.models.minimax_m3 import msa_m3
-from vllm_ascend.utils import vllm_version_is
 
 
 def make_builder(monkeypatch, *impls, graph_mode=CUDAGraphMode.NONE, pcp_size=1):
