@@ -256,23 +256,20 @@ def run_gdn_checkpoint_prefill(layer, metadata, raw_qkv, q, k, v, g, beta, initi
     if checkpoint is not None:
         # Ascend's conv state is [page, history, channel]; the shared exporter
         # accepts [page, channel, history]. Preserve its padded page strides.
-        if vllm_version_is("0.36.0"):
-            layer._checkpoint_exporter.export(
-                checkpoint,
-                raw_qkv=raw_qkv,
-                conv_state=layer.kv_cache[0].transpose(-1, -2),
-                recurrent_checkpoint=states,
-                recurrent_state=layer.kv_cache[1],
-                cu_seqlens=cu_seqlens,
-            )
-        else:
-            layer._checkpoint_exporter.export(
-                checkpoint,
-                raw_qkv=raw_qkv,
-                conv_state=layer.kv_cache[0].transpose(-1, -2),
-                recurrent_checkpoint=states,
-                recurrent_state=layer.kv_cache[1],
-                cu_seqlens=cu_seqlens,
-                trackers=layer.kv_cache[-1] if layer.use_replayssm else None,
-            )
+        # TODO(vllm-ascend): Remove this version gate when v0.36.0 support ends;
+        # upstream vllm commit 60d79086 added the optional `trackers` argument to
+        # MambaPrefillCheckpointExporter.export on main.
+        layer._checkpoint_exporter.export(
+            checkpoint,
+            raw_qkv=raw_qkv,
+            conv_state=layer.kv_cache[0].transpose(-1, -2),
+            recurrent_checkpoint=states,
+            recurrent_state=layer.kv_cache[1],
+            cu_seqlens=cu_seqlens,
+            **(
+                {}
+                if vllm_version_is("0.36.0")
+                else {"trackers": layer.kv_cache[-1] if (layer.use_replayssm and len(layer.kv_cache) > 2) else None}
+            ),
+        )
     return output, final_state
