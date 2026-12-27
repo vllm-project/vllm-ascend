@@ -15,12 +15,13 @@ from vllm.v1.worker import utils as worker_utils
 
 from tests import kv_cache_utils as cache_storage
 from tests.ut.kvpp_utils import cache_block_bytes
-from vllm_ascend.attention.kv_cache_interface import AscendMiniMaxM3Int8CacheSpec, AscendSFAIndexerCacheSpec
+from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.common import draft_cache
 from vllm_ascend.models.minimax_m3 import MiniMaxM3SparseAttention
+from vllm_ascend.models.minimax_m3.cache_config import AscendMiniMaxM3Int8CacheSpec
 from vllm_ascend.models.minimax_m3.msa_m3 import get_indexer_cp_size
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import get_kv_cache_coordinator
 from vllm_ascend.utils import vllm_version_is

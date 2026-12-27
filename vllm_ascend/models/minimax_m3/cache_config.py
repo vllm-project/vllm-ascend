@@ -2,24 +2,48 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """MiniMax M3 DSpark cache placement policy."""
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import cast
 
 import torch
 from vllm.config import VllmConfig
 from vllm.logger import logger
+from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.core.kv_cache_planning import can_share_block_table
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheLayerConfig, KVCacheSpec
 
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.attention.kv_cache_interface import (
-    AscendMiniMaxM3Int8CacheSpec,
+    AscendPackedAttentionSpec,
     AscendSFAIndexerCacheSpec,
     KVCacheBackingLayout,
 )
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.hisparse.utils import is_hisparse_enabled
+
+
+@dataclass(frozen=True, kw_only=True)
+class AscendMiniMaxM3Int8CacheSpec(AscendPackedAttentionSpec):
+    """INT8 K/V with one FP32 GBSA K scale per token and head."""
+
+    @staticmethod
+    def get_shared_backing_groups(
+        config: VllmConfig, layer_configs: dict[str, KVCacheLayerConfig]
+    ) -> tuple[list[KVCacheGroup], dict[str, str]] | None:
+        return get_shared_backing_groups(config, layer_configs)
+
+    @property
+    def state_content_size_bytes(self) -> int:
+        return super().state_content_size_bytes + get_dtype_size(torch.float32)
+
+    def get_packed_cache_layout(
+        self, kernel_block_size: int
+    ) -> tuple[tuple[tuple[int, ...], ...], tuple[torch.dtype, ...]]:
+        kv_shape = (kernel_block_size, self.num_kv_heads, self.head_size)
+        # The singleton scale lane gives Mooncake the usual HND block axes.
+        scale_shape = (self.num_kv_heads, kernel_block_size, 1)
+        return (kv_shape, kv_shape, scale_shape), (self.dtype, self.dtype, torch.float32)
 
 
 def get_dspark_backing_layout(layer_configs: dict[str, KVCacheLayerConfig]) -> KVCacheBackingLayout | None:

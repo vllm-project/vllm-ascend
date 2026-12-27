@@ -244,6 +244,18 @@ def test_no_reuse_preserves_native_descriptors(num_buffers, model_type):
     assert tuple(config.kv_cache_tensors) == original_tensors
 
 
+@pytest.mark.parametrize("model_type", ["glm5_next", "glm5_next_text", "glm_moe_dsa"])
+def test_glm_aliases_share_reuse_policy(model_type):
+    from vllm_ascend.models.glm5next.cache_reuse import GLM_CACHE_REUSE_POLICY
+
+    assert get_cache_reuse_policy(_runtime(24, 3, model_type=model_type)) is GLM_CACHE_REUSE_POLICY
+
+
+@pytest.mark.parametrize("model_type", [None, "unknown", "deepseek_v41"])
+def test_unregistered_model_has_no_reuse_policy(model_type):
+    assert get_cache_reuse_policy(_runtime(24, 3, model_type=model_type)) is None
+
+
 def test_v4_swa_reuse_requires_an_explicit_layout_rule():
     policy = get_cache_reuse_policy(_runtime(24, 3, model_type="deepseek_v4"))
     assert policy is not None

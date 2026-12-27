@@ -109,7 +109,6 @@ from vllm.v1.kv_cache_interface import (
 
 from vllm_ascend.ascend_config import is_draft_config_context
 from vllm_ascend.attention.kv_cache_binding import BoundKVCache
-from vllm_ascend.attention.kv_cache_interface import AscendMiniMaxM3Int8CacheSpec
 from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
@@ -132,6 +131,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_reduce_scatter,
     sp_shard,
 )
+from vllm_ascend.models.minimax_m3.cache_config import AscendMiniMaxM3Int8CacheSpec
 from vllm_ascend.models.minimax_m3.fp8_wire_cache import WIRE_MODULE, wire_capacity
 from vllm_ascend.models.minimax_m3.msa_m3 import (
     AscendMiniMaxM3Indexer,

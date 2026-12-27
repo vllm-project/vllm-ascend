@@ -19,7 +19,6 @@ from tests.kv_cache_utils import allocate_cache
 from tests.ut.cache_fixtures import first_layout, make_cache_group
 from vllm_ascend.attention.attention_int8_gqa import qfa_int8_cache_spec, qfa_int8_paged_cache_views
 from vllm_ascend.attention.kv_cache_interface import (
-    AscendMiniMaxM3Int8CacheSpec,
     AscendSFAIndexerCacheSpec,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker
@@ -27,6 +26,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
     MooncakeBaseConnectorWorker,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import MooncakeKVConnectorStats
+from vllm_ascend.models.minimax_m3.cache_config import AscendMiniMaxM3Int8CacheSpec
 from vllm_ascend.models.minimax_m3.msa_m3 import AscendMiniMaxM3IndexerBackend, AscendMiniMaxM3SparseBackend
 from vllm_ascend.models.qwen4_exp.c8_formats import QSAInt8C8Spec, QSAMXFP8Spec
 

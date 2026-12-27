@@ -6,20 +6,18 @@ from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import replace
 from math import lcm
-from types import MappingProxyType
 from typing import Any
 
 from vllm.config import VllmConfig
-from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.utils.math_utils import round_up
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheSpec, KVCacheTensor, MambaSpec
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import get_backend_class
+from vllm_ascend.models.common.kv_cache import get_cache_reuse_policy as get_cache_reuse_policy
 
 from .layerwise_cache_layout import (
     LAYERWISE_REUSE_BACKING_BYTES,
-    CacheReusePolicy,
     LayerwiseCacheConfig,
     LayerwiseReuseLayout,
     SpecReuseRules,
@@ -29,27 +27,6 @@ from .layerwise_cache_layout import (
     get_layerwise_reuse_backing_bytes,
     get_physical_layer_index,
 )
-
-CACHE_REUSE_POLICIES = MappingProxyType(
-    {
-        "glm5_next": "vllm_ascend.models.glm5next.cache_reuse.GLM_CACHE_REUSE_POLICY",
-        "glm5_next_text": "vllm_ascend.models.glm5next.cache_reuse.GLM_CACHE_REUSE_POLICY",
-        "glm_moe_dsa": "vllm_ascend.models.glm5next.cache_reuse.GLM_CACHE_REUSE_POLICY",
-        "deepseek_v4": "vllm_ascend.models.deepseek_v4.cache_reuse.DEEPSEEK_V4_CACHE_REUSE_POLICY",
-        "qwen4_exp": "vllm_ascend.models.qwen4_exp.cache_reuse.QWEN4_EXP_CACHE_REUSE_POLICY",
-        "qwen4_exp_text": "vllm_ascend.models.qwen4_exp.cache_reuse.QWEN4_EXP_CACHE_REUSE_POLICY",
-        "kimi_linear": "vllm_ascend.models.kimi_k3.cache_reuse.KIMI_K3_CACHE_REUSE_POLICY",
-    }
-)
-
-
-def get_cache_reuse_policy(vllm_config: VllmConfig) -> CacheReusePolicy | None:
-    text_config = getattr(vllm_config.model_config, "hf_text_config", None)
-    model_type = getattr(text_config, "model_type", None)
-    if not isinstance(model_type, str):
-        return None
-    path = CACHE_REUSE_POLICIES.get(model_type)
-    return resolve_obj_by_qualname(path) if path is not None else None
 
 
 def get_layerwise_ascend_store_config(kv_transfer_config: Any) -> dict[str, Any] | None:

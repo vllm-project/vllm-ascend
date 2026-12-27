@@ -4,12 +4,16 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from vllm.config import VllmConfig
 
 if TYPE_CHECKING:
     from vllm.model_executor.models.interfaces import SupportsKVCacheGrouping
+
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
+        CacheReusePolicy,
+    )
 
 
 def resolve_cache_model_cls(vllm_config: VllmConfig) -> type[SupportsKVCacheGrouping] | None:
@@ -29,3 +33,23 @@ def resolve_cache_model_cls(vllm_config: VllmConfig) -> type[SupportsKVCacheGrou
         return None
     model_cls, _ = model.registry.resolve_model_cls(model.architectures, model)
     return model_cls
+
+
+def supports_bounded_replay(model_config: Any) -> bool:
+    from vllm_ascend.models.deepseek_v41 import BOUNDED_REPLAY_ARCHITECTURES
+
+    architectures = getattr(model_config, "architectures", None) or ()
+    return any(name in BOUNDED_REPLAY_ARCHITECTURES for name in architectures)
+
+
+def get_cache_reuse_policy(vllm_config: VllmConfig) -> CacheReusePolicy | None:
+    """Read lightweight package declarations before loading the selected policy."""
+    from vllm_ascend.models import deepseek_v4, glm5next, kimi_k3, qwen4_exp
+
+    text_config = getattr(vllm_config.model_config, "hf_text_config", None)
+    model_type = getattr(text_config, "model_type", None)
+    if isinstance(model_type, str):
+        for package in (deepseek_v4, glm5next, kimi_k3, qwen4_exp):
+            if model_type in package.CACHE_REUSE_MODEL_TYPES:
+                return package.get_cache_reuse_policy()
+    return None

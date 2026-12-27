@@ -31,6 +31,7 @@ from vllm_ascend.attention.kv_cache_views import (
     create_contiguous_cache_component_views,
     create_dense_kv_views,
 )
+from vllm_ascend.models.common.kv_cache import supports_bounded_replay as supports_bounded_replay
 
 _MultiComponentBase: Any = getattr(kvi, "MultiComponentSpec", object)
 
@@ -154,29 +155,6 @@ def declared_kwarg(owner: type, name: str, value: Any) -> dict[str, Any]:
     return {name: value} if name in inspect.signature(owner).parameters else {}
 
 
-# The architectures bounded replay was written for. Upstream wires the feature
-# into ``vllm/models/deepseek_v41/`` alone -- the DeepSeek-V4 tree never reads
-# the switch -- so the architecture name is the honest test for "this model may
-# replay". Both of this project's spellings for the target are listed: missing
-# the one a checkpoint declares is a switch that can never be turned on.
-#
-# The DSpark draft is deliberately left out. Its SWA cache is a different class
-# (``DeepseekV41DSparkSWACache``) that does not carry the field, so a draft
-# checkpoint would pass a gate that then replays nothing.
-BOUNDED_REPLAY_ARCHITECTURES = frozenset(
-    {
-        "DeepseekV41ForCausalLM",  # this repository's registry key
-        "DeepseekV41ForConditionalGeneration",  # the VL spelling
-    }
-)
-
-
-def supports_bounded_replay(model_config: Any) -> bool:
-    """Whether this model is one the feature was written for."""
-    architectures = getattr(model_config, "architectures", None) or ()
-    return any(architecture in BOUNDED_REPLAY_ARCHITECTURES for architecture in architectures)
-
-
 def resolve_bounded_replay(vllm_config: VllmConfig, cache_config: CacheConfig | None) -> bool:
     """Whether a sliding-window layer may declare a replay window.
 
@@ -198,10 +176,6 @@ def resolve_bounded_replay(vllm_config: VllmConfig, cache_config: CacheConfig | 
     side and ``npu_sparse_flash_mla``'s band path for the clamp.
     """
     if not supports_bounded_replay(getattr(vllm_config, "model_config", None)):
-        # Upstream wires the feature into the DeepSeek-V4.1 tree only -- the V4
-        # tree's attention layer never reads the switch -- so a V4 model is
-        # silent here too: the feature is not part of this model, and no user
-        # can have turned it on for it.
         return False
     # The switch is absent from release lanes without bounded replay. PCP and
     # DP share the same cache contract; decoder batch coordination is handled
@@ -650,32 +624,6 @@ class AscendPackedAttentionSpec(kvi.AttentionSpec, AscendCacheComponents):
         self, kernel_block_size: int
     ) -> tuple[tuple[tuple[int, ...], ...], tuple[torch.dtype, ...]]:
         """Return the in-page component shapes and dtypes in storage order."""
-
-
-@dataclass(frozen=True, kw_only=True)
-class AscendMiniMaxM3Int8CacheSpec(AscendPackedAttentionSpec):
-    """INT8 K/V with one FP32 GBSA K scale per token and head."""
-
-    @staticmethod
-    def get_shared_backing_groups(
-        config: VllmConfig, layer_configs: dict[str, kvi.KVCacheLayerConfig]
-    ) -> tuple[list[KVCacheGroup], dict[str, str]] | None:
-        # Loading the model package eagerly would import the model on unrelated workers.
-        from vllm_ascend.models.minimax_m3.cache_config import get_shared_backing_groups
-
-        return get_shared_backing_groups(config, layer_configs)
-
-    @property
-    def state_content_size_bytes(self) -> int:
-        return super().state_content_size_bytes + get_dtype_size(torch.float32)
-
-    def get_packed_cache_layout(
-        self, kernel_block_size: int
-    ) -> tuple[tuple[tuple[int, ...], ...], tuple[torch.dtype, ...]]:
-        kv_shape = (kernel_block_size, self.num_kv_heads, self.head_size)
-        # The singleton scale lane gives Mooncake the usual HND block axes.
-        scale_shape = (self.num_kv_heads, kernel_block_size, 1)
-        return (kv_shape, kv_shape, scale_shape), (self.dtype, self.dtype, torch.float32)
 
 
 @dataclass(frozen=True, kw_only=True)
