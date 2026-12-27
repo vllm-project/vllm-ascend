@@ -1241,8 +1241,8 @@ def test_decode_index_pages_are_shared_by_physical_cache(c8):
 @pytest.mark.parametrize("c8", [False, True])
 @pytest.mark.parametrize("disable_hybrid", [False, True])
 def test_decode_index_pages_overlay_in_kv_budget(c8, disable_hybrid):
-    import pickle
     from dataclasses import replace
+    from multiprocessing.reduction import ForkingPickler
 
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
@@ -1259,7 +1259,7 @@ def test_decode_index_pages_overlay_in_kv_budget(c8, disable_hybrid):
         cache_config=SimpleNamespace(block_size=64, get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBHNC),
     )
     # Only the serialized layer config crosses from the worker to EngineCore.
-    config = pickle.loads(pickle.dumps(layer.get_kv_cache_config(runtime)))
+    config = ForkingPickler.loads(ForkingPickler.dumps(layer.get_kv_cache_config(runtime)))
     spec = config.spec
     other_geometry = (torch.bfloat16, 4, None) if c8 else (torch.float8_e4m3fn, 4, torch.float32)
     assert spec != replace(spec, decode_index_geometry=other_geometry)
