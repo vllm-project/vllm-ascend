@@ -31,6 +31,7 @@ class TestAscendEPLBController(unittest.TestCase):
         ):
             controller.prepare_forward(config, 3)
         state.prepare_forward.assert_called_once_with(config, 3, None)
+        state.reset_step_allgather.assert_called_once_with()
         assert state.should_record_tensor.item()
         assert state.allgather_record_tensor.item() == -1
         assert not state._has_fresh_recorded_load
