@@ -347,10 +347,9 @@ class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
             for layer_name, layer_spec in group.kv_cache_specs.items():
                 layer_cache = kv_caches[layer_name]
                 if isinstance(layer_spec, AttentionSpec) and isinstance(layer_cache, torch.Tensor):
-                    if layer_cache.ndim == 4:
-                        bound = bound_component_planes(context.get(layer_name), layer_cache)
-                        if bound is not None:
-                            planes[layer_name] = bound
+                    bound = bound_component_planes(context.get(layer_name), layer_cache, layer_spec)
+                    if bound is not None:
+                        planes[layer_name] = bound
                 elif isinstance(layer_spec, AttentionSpec) or (
                     isinstance(layer_spec, MambaSpec) and isinstance(layer_cache, tuple)
                 ):
