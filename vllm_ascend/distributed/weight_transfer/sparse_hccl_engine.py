@@ -116,8 +116,24 @@ class SparseHCCLWeightTransferEngine(SparseNCCLWeightTransferEngine):
     model_update_group: "PyHcclCommunicator | None"
 
     def init_transfer_engine(self, init_info: HCCLWeightTransferInitInfo) -> None:
+        if not vllm_version_is("0.35.0") and init_info.use_load_plan:
+            # Let upstream validate the checkpoint layout and build its manifest.
+            super().init_transfer_engine(init_info)
+            return
         self._validate_model_support()
         HCCLWeightTransferEngine.init_transfer_engine(self, init_info)
+
+    def _init_process_group(self, init_info: Any) -> Any:
+        # Join before refusing a plan so the trainer is not left in rendezvous.
+        HCCLWeightTransferEngine.init_transfer_engine(self, init_info)
+        try:
+            self._validate_model_support()
+            if next(_checkpoint_loader_layers(self.model), None) is not None:
+                raise NotImplementedError("Sparse HCCL use_load_plan cannot target transposed expert weights")
+        except Exception:
+            self.shutdown()
+            raise
+        return self.model_update_group
 
     def _validate_model_support(self) -> None:
         if self.parallel_config.pipeline_parallel_size > 1:
@@ -145,9 +161,9 @@ class SparseHCCLWeightTransferEngine(SparseNCCLWeightTransferEngine):
             super().update_weights(update_info)
 
     def shutdown(self) -> None:
+        # A plan holds views into the previous session's live parameter storage.
+        self._plan = self._plan_metadata = self._plan_manifest = None
         if self.model_update_group is not None:
-            # NOTE: Upstream sparse engines only clear the communicator reference; explicitly destroy
-            # the HCCL communicator here to release native resources before dropping the reference.
             self.model_update_group.close()
             self.model_update_group = None
 
@@ -155,6 +171,10 @@ class SparseHCCLWeightTransferEngine(SparseNCCLWeightTransferEngine):
 class SparseHCCLTrainerWeightTransferEngine(SparseNCCLTrainerWeightTransferEngine):
     init_info_cls = SparseHCCLTrainerInitInfo
     model_update_group: "PyHcclCommunicator | None"
+
+    @staticmethod
+    def _open_trainer_endpoint(init_info: SparseNCCLTrainerInitInfo) -> Any:
+        return hccl_common.trainer_init(init_info, rank=init_info.rank)
 
     @classmethod
     def trainer_init(
@@ -165,9 +185,8 @@ class SparseHCCLTrainerWeightTransferEngine(SparseNCCLTrainerWeightTransferEngin
         source: WeightSource | None = None,
     ) -> "SparseHCCLTrainerWeightTransferEngine":
         if not vllm_version_is("0.35.0") and init_info.use_load_plan:
-            if not init_info.metadata:
-                raise ValueError("Sparse HCCL use_load_plan requires metadata")
-            raise NotImplementedError("Sparse HCCL does not support use_load_plan")
+            # Reuse the sparse manifest, payload, pause and failure handling.
+            return super().trainer_init(init_info, client=client, source=source)
 
         engine = cls(client=client, source=source, is_sender=init_info.is_sender)
         if not vllm_version_is("0.35.0"):

@@ -240,6 +240,15 @@ EPLB disabled. FRACTAL_NZ, fused MC2 expert weight lists, draft models, and pack
 sparse updates are unsupported. Updates apply in place: after a failed update,
 keep generation paused until the baseline is restored or the engine restarts.
 
+With a vLLM build that includes [sparse load plans](https://github.com/vllm-project/vllm/pull/73265),
+you can set `use_load_plan=True` on `SparseHCCLTrainerInitInfo` and pass
+`metadata` with one `ParamMeta(name, dtype, shape)` per checkpoint tensor.
+Start the server with `VLLM_RELOAD_MODE=direct` and use unquantized ND weights
+that keep their checkpoint layout. The first update builds the plan. Later
+updates reuse it to scatter values into live weights. Reinitialize the transfer
+engine if the metadata changes. Leave the option off for transposed MoE
+expert weights or layerwise reload.
+
 ### Speculative draft weight updates
 
 Target and draft weights are updated in separate sessions. The current draft
