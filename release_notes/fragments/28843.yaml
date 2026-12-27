@@ -1,0 +1,7 @@
+pr: 28843
+entries:
+  - category: bugfix
+    text: >-
+      Shared KV pool workers no longer fail to start when vLLM selects LBHNC
+      for a non-MLA model and `VLLM_KV_CACHE_LAYOUT` is unset. Setting the
+      variable to HND no longer bypasses checks for an incompatible layout.
