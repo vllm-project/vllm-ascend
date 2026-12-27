@@ -416,17 +416,82 @@ With PIECEWISE ACL Graphs and breakable ACL Graph capture, the decoder replay
 path trims the tail and runs it in dedicated inner ACL Graphs, reducing
 tail-layer compute and per-layer host launch overhead. It is enabled by default
 for this model when Prefill uses PIECEWISE ACL Graphs, SWA bounded replay
-(`--swa-bounded-replay`), and breakable capture (the default); disable it with
+(`--swa-bounded-replay`), and breakable capture (the default), provided the
+enablement checks below are satisfied; disable it with
 `cudagraph_decoder_replay=false` or `VLLM_USE_BREAKABLE_CUDAGRAPH=0`.
 Prefill examples that pass `--no-swa-bounded-replay` do not enable this path.
 
-Currently this has been validated only for single-node colocated deployments
-with `DP=1`, `PCP=1`, Model Runner V2, SWA bounded replay
-(`--swa-bounded-replay`), and PIECEWISE Prefill Graphs with breakable capture.
-PD deployments, multi-node layouts, and the A3 series and 950DT&950PR
-single-node examples in this guide are not currently validated. Configurations
-with `DP>1` or `PCP>1`, and Prefill using `--enforce-eager` or
-`FULL_DECODE_ONLY`, are currently excluded by the feature gates.
+**Enablement checks.** The replay trim gate enables PIECEWISE trimming and
+dedicated replay graphs only when all of these conditions hold; otherwise the
+existing eager bounded replay path is kept:
+
+- Model Runner V2 and a DeepSeek-V4.1 model declaring
+  `requires_raw_input_tokens=True`.
+- A graph mode with PIECEWISE prefill graphs (`PIECEWISE` or
+  `FULL_AND_PIECEWISE`) and breakable ACL Graph capture enabled. Prefill using
+  `--enforce-eager` or `FULL_DECODE_ONLY` does not enable this path;
+  `VLLM_USE_BREAKABLE_CUDAGRAPH=0` or `cudagraph_decoder_replay=false` also
+  disables it.
+- `--swa-bounded-replay`, `DP=1`, `PCP=1`, and no sequence parallelism,
+  microbatching, LoRA, or prompt embeddings. Vision + MegaMoE configurations
+  that pass an extra image token mask to the replay layers are excluded. When
+  Engram is present, `PP=1` is required. Speculative decoding, if enabled, must
+  use DSpark with a draft sliding window no wider than the target's; no Engram
+  layer may follow the last KV source.
+- `decoder_replay_trim_threshold` must exceed the sliding window (128) and is
+  `768` by default; setting it to `None` disables the path. If the widest
+  captured prefill graph is below the threshold and `max_num_batched_tokens`
+  does not exceed the prefill capture range, inner replay graph capture is
+  skipped because no captured graph can reach the break. Explicit replay
+  buckets must be positive, at most `max_num_batched_tokens`, and multiples of
+  TP when shared-expert DP or sequence-parallel MoE is enabled.
+- With expert parallelism (`enable_expert_parallel=True`),
+  `select_moe_comm_method(captured_width, config)` must not return `None` or
+  `ALLTOALL`; MC2, Fused MC2, and AllGather remain eligible. Here
+  `captured_width` is the larger of the maximum prefill capture size and the
+  maximum replay bucket, not the global capture maximum. The result depends on
+  the model, EP group size, and hardware policy; on the 8-card A2 node, EP=8
+  selects AllGather.
+- When Engram is present, `can_capture_engram_producer()` must return true.
+  With the current code this requires all of: no remote Engram reader; Engram
+  overlap enabled (`additional_config` key `multistream_engram_overlap: true`)
+  or an EDP buffer; a slotless hash state (`use_slot_cache=False`); sequence
+  parallel MoE disabled; `PP=1`; and, for every Engram table, `dp_size=1` with
+  either `tp_size=1` or an Engram offload pool, or an EDP row-sharded table
+  with `tp_size=1`. `multistream_engram_overlap` defaults to true only on
+  FP8-optimized hardware; it defaults to false on A2. A startup warning is
+  logged when this gate skips replay because the Engram producer is not
+  capturable.
+
+On the A2 (8 x 910B3) single-node TP=8, DP=1 configuration with only
+`engram_config={"cpu_offload": true}` and no shared Engram pool, the Engram
+tables have `tp_size=8` and `engram_offload_pool=None`, and overlap defaults to
+false. `can_capture_engram_producer()` therefore returns false and the feature
+gate skips PIECEWISE trimming and dedicated replay graphs; the model keeps the
+existing eager bounded replay. This was confirmed on a real run with current
+main: the log does not contain "Decoder bounded replay trims..." and the model
+still starts and generates normally. To use PIECEWISE trimming with Engram,
+configure an Engram producer that satisfies the conditions above—for example,
+enable `multistream_engram_overlap` and use a shared Engram offload pool where
+supported by the target deployment (see
+[Shared host-backed Engram](../../user_guide/feature_guide/shared_engram.md);
+that path has its own MemFabric and hardware requirements), or use a topology
+where the Engram tables have `tp_size=1`. Enabling
+`cudagraph_decoder_replay` alone does not bypass this gate.
+
+Existing DCP bounded replay remains on its eager-only path (`TP=1`, `PP=1`,
+`PCP=DCP`, a pooled P-to-D producer, and `enforce_eager`); PIECEWISE trimming
+and dedicated replay graphs are excluded for `PCP>1`.
+
+The path is intended for single-node colocated deployments with `DP=1`,
+`PCP=1`, Model Runner V2, SWA bounded replay (`--swa-bounded-replay`), and
+PIECEWISE Prefill Graphs with breakable capture. PD deployments, multi-node
+layouts, and the A3 series and 950DT&950PR single-node examples in this guide
+are not currently validated. Configurations with `DP>1` or `PCP>1`, and Prefill
+using `--enforce-eager` or `FULL_DECODE_ONLY`, are currently excluded by the
+feature gates. The threshold recommendations below were measured on A2 on an
+earlier working tree; revalidate the target deployment, including the Engram
+capturability checks above, before relying on graph trimming.
 
 `decoder_replay_trim_threshold` defaults to `768`. On the tested A2
 configuration:

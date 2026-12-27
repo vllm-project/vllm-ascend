@@ -312,6 +312,11 @@ class AscendModelState(DefaultModelState):
         else:
             engram_capturable = bool(getattr(model, "supports_engram_graph_producer", False))
         if has_engram and not engram_capturable:
+            logger.warning_once(
+                "Decoder bounded replay is disabled: the Engram producer is not capturable "
+                "for this configuration, so PIECEWISE trimming and dedicated replay graphs "
+                "stay off."
+            )
             return
         max_capture = getattr(compilation, "max_cudagraph_capture_size", None) or 0
         max_prefill_capture = _max_prefill_capture_tokens(compilation)
@@ -329,6 +334,12 @@ class AscendModelState(DefaultModelState):
         if getattr(parallel, "enable_expert_parallel", False):
             comm_type = select_moe_comm_method(captured_width, self.vllm_config)
             if comm_type is None or comm_type == MoECommType.ALLTOALL:
+                logger.warning_once(
+                    "Decoder bounded replay is disabled: EP MoE selects %s for captured width %d, "
+                    "so PIECEWISE trimming and dedicated replay graphs stay off.",
+                    comm_type,
+                    captured_width,
+                )
                 return
         # TODO(#19286): give the EP MoE custom ops a graph break and choose the
         # communication method from the replay bucket width, then drop the
