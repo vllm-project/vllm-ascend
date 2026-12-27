@@ -75,6 +75,62 @@ def test_if_node_chain_long_short_long():
 
 
 @pytest.mark.skipif(AscendDraftEarlyExit is None, reason="requires upstream draft early exit")
+def test_if_node_chain_ignores_padded_rows():
+    """A max-shape capture pads the batch with idx_mapping == -1 rows.
+
+    The drafter's confidence buffer is not written for those rows; an earlier
+    propose can leave NaN there. They must not contribute to the stop decision
+    or let NaN force every branch to run.
+    """
+    if not torch.npu.is_available() or not supports_aclgraph_if_node():
+        pytest.skip("requires torch_npu ACL Graph if-node support")
+
+    num_reqs, num_steps = 4, 4
+    idx_mapping = torch.tensor([0, 1, -1, -1], dtype=torch.int32, device="npu")
+    confidences = torch.tensor(
+        [
+            [0.05, 0.05, 0.05, 0.05],
+            [0.05, 0.05, 0.05, 0.05],
+            [float("nan")] * num_steps,
+            [float("nan")] * num_steps,
+        ],
+        dtype=torch.float32,
+        device="npu",
+    )
+    draft_tokens = torch.full((num_reqs, num_steps), -1, dtype=torch.int64, device="npu")
+    counter = torch.zeros((), dtype=torch.int32, device="npu")
+    early_exit = AscendDraftEarlyExit(num_reqs, num_steps, torch.device("npu"))
+
+    def draft_step(step):
+        counter.add_(1)
+
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        early_exit.capture_loop(
+            draft_step,
+            confidences=confidences,
+            draft_tokens=draft_tokens,
+            idx_mapping=idx_mapping,
+            num_reqs=num_reqs,
+            num_speculative_steps=num_steps,
+        )
+    torch.npu.synchronize()
+
+    # Two real rows at 0.05 give a predicted gain far below 0.5. If the NaN
+    # padding rows participated, gain would be NaN and the kernel would keep
+    # drafting ("NaN keeps drafting" is deliberate for a real row).
+    early_exit.stop_params.copy_(torch.tensor([0.5, 8.0], dtype=torch.float32))
+    draft_tokens.fill_(-1)
+    counter.zero_()
+    torch.npu.synchronize()
+    graph.replay()
+    torch.npu.synchronize()
+
+    assert counter.item() == 0
+    assert early_exit.num_drafted.item() == 1
+
+
+@pytest.mark.skipif(AscendDraftEarlyExit is None, reason="requires upstream draft early exit")
 def test_if_node_chain_updates_fia_params_for_resumed_branches():
     """Replay 3/1/3/1/3 steps with per-step FIA parameters via graph update."""
     if not torch.npu.is_available() or not supports_aclgraph_if_node():
