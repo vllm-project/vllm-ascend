@@ -18,7 +18,7 @@ from tests.ut.kvpp_utils import cache_block_bytes
 from vllm_ascend.attention.kv_cache_interface import AscendMiniMaxM3Int8CacheSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
-from vllm_ascend.models import kv_cache_config_builder as builder_module
+from vllm_ascend.models.common import draft_cache
 from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.models.minimax_m3 import MiniMaxM3SparseAttention
 from vllm_ascend.models.minimax_m3.msa_m3 import get_indexer_cp_size
@@ -188,18 +188,18 @@ def test_minimax_m3_dspark_shares_bf16_pages(monkeypatch, direct_pull, layout):
     assert target[0].block_id != window[0].block_id
 
     incompatible = replace(layers["draft.0"], spec=replace(specs["draft.0"], num_kv_heads=2))
-    assert builder_module._get_shared_backing_groups(runtime, layers | {"draft.0": incompatible}) is None
+    assert draft_cache.get_shared_backing_groups(runtime, layers | {"draft.0": incompatible}) is None
     if direct_pull:
         extras = runtime.kv_transfer_config.kv_connector_extra_config
         extras["use_ascend_direct"] = False
-        assert builder_module._get_shared_backing_groups(runtime, layers) is None
+        assert draft_cache.get_shared_backing_groups(runtime, layers) is None
         extras.update(use_ascend_direct=True, use_layerwise=True)
-        assert builder_module._get_shared_backing_groups(runtime, layers) is None
+        assert draft_cache.get_shared_backing_groups(runtime, layers) is None
         extras["use_layerwise"] = False
         runtime.kv_transfer_config.kv_role = "kv_producer"
     else:
         runtime.scheduler_config.disable_hybrid_kv_cache_manager = True
-    assert builder_module._get_shared_backing_groups(runtime, layers) is None
+    assert draft_cache.get_shared_backing_groups(runtime, layers) is None
 
 
 @pytest.mark.parametrize("tp", [2, 4])

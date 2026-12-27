@@ -12,6 +12,7 @@ from vllm_ascend.attention.kv_cache_binding import KVCacheViewMixin
 
 class AscendFABackend(KVCacheViewMixin, AttentionBackend):
     customize_spec = staticmethod(AscendAttentionBackend.customize_spec)
+    resolve_kv_cache_spec = staticmethod(AscendAttentionBackend.resolve_kv_cache_spec)
     get_dense_kv_cache_layout = staticmethod(AscendAttentionBackend.get_dense_kv_cache_layout)
 
     @staticmethod

@@ -560,6 +560,44 @@ def test_aligned_allocator_forwards_upstream_arguments_and_restores_after_error(
     assert module.init_kv_cache is original
 
 
+def test_aligned_allocator_isolated_across_overlapping_runner_contexts():
+    from contextvars import Context
+
+    from vllm_ascend.worker.v2.kv_cache_init import ascend_kv_cache_init
+
+    def original(*, allocate=None):
+        return allocate(16) if allocate else None
+
+    module = SimpleNamespace(init_kv_cache=original)
+    runtime = SimpleNamespace(kv_transfer_config=object())
+    first, second = Context(), Context()
+    with (
+        patch(
+            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout.is_hisparse_ascendstore_enabled",
+            return_value=False,
+        ),
+        patch(
+            "vllm_ascend.distributed.kv_transfer.utils.utils.allocate_transfer_buffer",
+            side_effect=lambda size, alignment, device: device,
+        ),
+    ):
+        a = ascend_kv_cache_init(module, runtime, MagicMock(), "first")
+        b = ascend_kv_cache_init(module, runtime, MagicMock(), "second")
+        first.run(a.__enter__)
+        second.run(b.__enter__)
+        try:
+            assert first.run(module.init_kv_cache) == "first"
+            assert second.run(module.init_kv_cache) == "second"
+            assert module.init_kv_cache() is None
+        finally:
+            first.run(a.__exit__, None, None, None)
+            try:
+                assert second.run(module.init_kv_cache) == "second"
+            finally:
+                second.run(b.__exit__, None, None, None)
+    assert module.init_kv_cache is original
+
+
 def test_ascend_kv_cache_init_preserves_runner_tensors_and_exposes_split_views_to_connector():
     from types import SimpleNamespace
 

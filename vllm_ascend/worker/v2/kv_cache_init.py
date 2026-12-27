@@ -3,11 +3,34 @@
 """MRv2 runner hooks for aligned allocation and block-copy views."""
 
 from contextlib import contextmanager
+from contextvars import ContextVar
+from threading import Lock
 from typing import Any
 
 import torch
 from vllm.config import VllmConfig
 from vllm.v1.kv_cache_interface import KVCacheConfig
+
+_init_lock = Lock()
+
+
+class _ScopedCacheInit:
+    """Bridge Core runners without an allocator argument on initialize_kv_cache.
+
+    Only installation and removal touch shared state. Concurrent runners can
+    initialize independently and unrelated calls retain Core's allocator.
+    """
+
+    def __init__(self, original):
+        self.original = original
+        self.users = 0
+        self.allocator = ContextVar("ascend_cache_allocator", default=None)
+
+    def __call__(self, *args, **kwargs):
+        allocate = self.allocator.get()
+        if allocate is not None and kwargs.get("allocate") is None:
+            kwargs["allocate"] = allocate
+        return self.original(*args, **kwargs)
 
 
 @contextmanager
@@ -23,18 +46,25 @@ def ascend_kv_cache_init(vllm_model_runner: Any, vllm_config: VllmConfig, kv_cac
     if not needs_aligned_transfer:
         yield
         return
-    original_init = vllm_model_runner.init_kv_cache
 
-    def _init_with_aligned_alloc(*args, allocate=None, **kwargs):
-        if allocate is None:
-            allocate = lambda size: allocate_transfer_buffer(size, KV_CACHE_BUFFER_ALIGNMENT, device)
-        return original_init(*args, allocate=allocate, **kwargs)
+    def allocate(size):
+        return allocate_transfer_buffer(size, KV_CACHE_BUFFER_ALIGNMENT, device)
 
-    vllm_model_runner.init_kv_cache = _init_with_aligned_alloc
+    with _init_lock:
+        init = vllm_model_runner.init_kv_cache
+        if not isinstance(init, _ScopedCacheInit):
+            init = _ScopedCacheInit(init)
+            vllm_model_runner.init_kv_cache = init
+        init.users += 1
+    token = init.allocator.set(allocate)
     try:
         yield
     finally:
-        vllm_model_runner.init_kv_cache = original_init
+        init.allocator.reset(token)
+        with _init_lock:
+            init.users -= 1
+            if init.users == 0 and vllm_model_runner.init_kv_cache is init:
+                vllm_model_runner.init_kv_cache = init.original
 
 
 def sync_contiguous_plane_copy_views(runner: Any) -> None:

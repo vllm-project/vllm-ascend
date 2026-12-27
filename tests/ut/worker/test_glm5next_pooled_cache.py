@@ -243,7 +243,7 @@ def test_native_hisparse_binds_split_bf16_dspark_views_without_kpool():
     from tests.kv_cache_utils import bind_cache
     from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
     from vllm_ascend.hisparse.binding import prepare_hisparse_cache_views
-    from vllm_ascend.models.kv_cache_config_builder import _DSparkKVCacheGroup
+    from vllm_ascend.models.common.draft_cache import _DSparkKVCacheGroup
 
     draft = AttentionSpec(block_size=128, num_kv_heads=8, head_size=64, dtype=torch.bfloat16)
     indexer = AscendMLAAttentionSpec(

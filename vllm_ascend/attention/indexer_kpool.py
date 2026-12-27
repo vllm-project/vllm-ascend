@@ -44,12 +44,13 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
     get_sfa_pcp_global_metadata,
 )
 from vllm_ascend.attention.context_parallel.sharded_indexer import distributed_topk
-from vllm_ascend.attention.kv_cache_binding import KVCacheViewMixin, _resolve_page_layout
+from vllm_ascend.attention.kv_cache_binding import KVCacheViewMixin
 from vllm_ascend.attention.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
     DSACacheSpec,
     get_kv_cache_compression_ratio,
 )
+from vllm_ascend.attention.kv_cache_layout import resolve_page_layout
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     has_requests_to_run_as_prefill,
@@ -819,7 +820,7 @@ class AscendIndexerKPoolBackend(KVCacheViewMixin, AttentionBackend):
 
     @classmethod
     def bind_kv_cache(cls, layer, page, spec, config=None):
-        layout = _resolve_page_layout(page, config)
+        layout = resolve_page_layout(page, config)
         if layout not in cls.supported_kv_cache_layouts():
             raise ValueError(f"Indexer KPool cache does not support KV cache layout {layout.name}.")
         layer.bind_kv_cache(DSACacheSpec(spec).split_kpool(page))
@@ -1003,7 +1004,7 @@ class AscendIndexerKPoolTailBackend(KVCacheViewMixin, AttentionBackend):
 
     @classmethod
     def bind_kv_cache(cls, layer, page, spec, config=None):
-        layout = _resolve_page_layout(page, config)
+        layout = resolve_page_layout(page, config)
         if layout not in cls.supported_kv_cache_layouts():
             raise ValueError(f"Indexer KPool tail cache does not support KV cache layout {layout.name}.")
         super().bind_kv_cache(layer, page, spec, config)

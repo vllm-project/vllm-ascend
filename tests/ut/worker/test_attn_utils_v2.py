@@ -165,6 +165,31 @@ def _spec_compress_ratio(spec) -> int:
     return spec.tokens_per_state
 
 
+def test_component_layout_planning_respects_layer_backend_and_preserves_policy():
+    from vllm_ascend.attention.kv_cache_layout import plan_component_layouts
+
+    spec = AscendGQASpec(block_size=4, num_kv_heads=1, head_size=4, dtype=torch.float16)
+    original = FullAttentionManager.layer_config(spec)
+    calls = []
+
+    class Backend:
+        @staticmethod
+        def resolve_kv_cache_spec(layer, config, declared):
+            calls.append((layer, config, declared))
+            return replace(declared, contiguous_cache_components=True)
+
+    owner = SimpleNamespace(get_attn_backend=lambda: Backend)
+    layers = {"owner": owner, "plain": SimpleNamespace(get_attn_backend=lambda: object)}
+    runtime = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context=layers))
+    configs = dict.fromkeys(("owner", "plain", "other_stage"), original)
+    planned = plan_component_layouts(runtime, configs)
+    assert calls == [(owner, runtime, spec)]
+    assert planned["owner"].spec.contiguous_cache_components
+    assert planned["owner"].manager_config is original.manager_config
+    assert planned["plain"] is planned["other_stage"] is original
+    assert configs["owner"] is original and not original.spec.contiguous_cache_components
+
+
 def _configure_pa_allocation_check(monkeypatch, vllm_config, pa_enabled):
     """Exercise PA allocation policy using actual config and Attention implementations."""
     vllm_config.speculative_config = None
@@ -251,7 +276,10 @@ def test_main_allocator_attention_layout(
     configs = get_kv_cache_layer_configs(vllm_config)
     spec = configs[layer_name].spec
     assert configs[layer_name].manager_config == policy.manager_config
-    assert spec.contiguous_cache_components == (cache_kind == "c8")
+    planes = cache_kind == "c8" or (pa_enabled and cache_kind != "sliding_window")
+    assert spec.contiguous_cache_components == planes
+    # Changing PA policy after planning must not change the bound storage order.
+    _configure_pa_allocation_check(monkeypatch, vllm_config, not pa_enabled)
     kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[
@@ -291,7 +319,6 @@ def test_main_allocator_attention_layout(
     assert second_key.shape == expected_shape
     assert second_value.shape == expected_shape
     block_elements = kernel_block_size * spec.num_kv_heads * spec.head_size
-    planes = cache_kind == "c8" or (pa_enabled and cache_kind != "sliding_window")
     assert key_cache.is_contiguous() == value_cache.is_contiguous() == planes
     assert key_cache.stride(0) == value_cache.stride(0) == (1 if planes else 2) * block_elements
     assert key_cache.untyped_storage().data_ptr() == value_cache.untyped_storage().data_ptr()

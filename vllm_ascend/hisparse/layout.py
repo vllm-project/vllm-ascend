@@ -5,7 +5,7 @@
 import math
 from collections import defaultdict
 from collections.abc import Collection, Iterator, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import fields, replace
 from itertools import groupby
 from typing import Any, NamedTuple
 
@@ -468,4 +468,37 @@ def _repack_hisparse_page_groups(page_runs: list[list[_PageUnit]], page_entries,
         for partition in partitions:
             group_entries = {name + suffix: page_entries[name + suffix] for name in partition}
             groups.append(KVCacheGroup.from_layers(group_entries, enable_kv_transfer=False))
+    return groups
+
+
+def apply_hisparse_ascendstore_admission(vllm_config, groups):
+    if vllm_config.attention_config.hisparse_config is None:
+        return groups
+    transfer_config = vllm_config.kv_transfer_config
+    if transfer_config is None or not transfer_config.has_connector("AscendStoreConnector"):
+        return groups
+
+    if vllm_version_is("0.35.0"):
+        from vllm.v1.core.single_type_kv_cache_manager import HiSparseResidentManager as HiSparseDeviceManager
+    else:
+        from vllm.v1.core.single_type_kv_cache_manager import HiSparseDeviceManager
+
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.admission import (
+        AscendStoreHiSparseResidentManager,
+        AscendStoreHiSparseResidentSpec,
+    )
+
+    for i, group in enumerate(groups):
+        if group.manager_cls is HiSparseDeviceManager:
+            resident_specs = {
+                name: AscendStoreHiSparseResidentSpec(
+                    **{field.name: getattr(spec, field.name) for field in fields(spec) if field.init}
+                )
+                for name, spec in group.kv_cache_specs.items()
+            }
+            groups[i] = replace(
+                group,
+                kv_cache_specs=resident_specs,
+                manager_config=AscendStoreHiSparseResidentManager.config(),
+            )
     return groups

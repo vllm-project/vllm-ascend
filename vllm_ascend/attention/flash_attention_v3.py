@@ -70,6 +70,7 @@ class AscendFlashAttentionBackend(KVCacheViewMixin, AttentionBackend):
     # Keep AttentionBackend.supported_kv_cache_layouts() as None so FA3 drafts
     # remain compatible with heterogeneous DCP/DSpark and BLHNC layouts.
     customize_spec = staticmethod(AscendAttentionBackend.customize_spec)
+    resolve_kv_cache_spec = staticmethod(AscendAttentionBackend.resolve_kv_cache_spec)
     get_dense_kv_cache_layout = staticmethod(AscendAttentionBackend.get_dense_kv_cache_layout)
 
     @staticmethod

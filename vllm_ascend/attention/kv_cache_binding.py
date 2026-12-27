@@ -6,10 +6,8 @@ from contextvars import ContextVar
 from typing import Any
 
 import torch
-from vllm.config import VllmConfig
 from vllm.v1 import kv_cache_interface as kvi
 from vllm.v1.kv_cache_interface import KVCacheSpec
-from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.kv_cache_interface import (
     AscendCacheComponents,
@@ -18,25 +16,11 @@ from vllm_ascend.attention.kv_cache_interface import (
     DSACacheSpec,
     KVCacheComponentPlanes,
 )
-
-
-def uses_contiguous_cache_components(backend, spec: KVCacheSpec) -> bool:
-    hook = getattr(backend, "uses_contiguous_cache_components", False)
-    return bool(hook(spec) if callable(hook) else hook)
-
-
-def _resolve_page_layout(page: torch.Tensor, config=None) -> KVCacheLayout:
-    """Resolve the page's KVCacheLayout from config, falling back to strides."""
-    layout = getattr(config, "kv_cache_layout", None) if config is not None else None
-    if isinstance(layout, KVCacheLayout):
-        return layout
-    if isinstance(layout, str):
-        for candidate in KVCacheLayout:
-            if candidate.name == layout:
-                return candidate
-    # Match MultiComponentSpec.split: equal strides on degenerate axes keep LBHNC.
-    return KVCacheLayout.LBHNC if page.stride(1) >= page.stride(2) else KVCacheLayout.LBNHC
-
+from vllm_ascend.attention.kv_cache_layout import (
+    manager_cache_pages,
+    resolve_page_layout,
+    uses_contiguous_cache_components,
+)
 
 _ACTIVE_SLOT_OVERLAPS: ContextVar[tuple[Any, frozenset[str], frozenset[str], bool] | None] = ContextVar(
     "_ACTIVE_SLOT_OVERLAPS", default=None
@@ -238,7 +222,7 @@ def _incompatible_plane_overlaps(config, overlapping_layers, bindings) -> frozen
             not isinstance(spec, AscendGQASpec)
             or spec.head_size != spec.head_size_v
             or dense is None
-            or dense(spec, _resolve_page_layout(page, config)) != "planes"
+            or dense(spec, resolve_page_layout(page, config)) != "planes"
             or getattr(spec, "store_on_host", False)
         ):
             return None
@@ -258,7 +242,6 @@ def _incompatible_plane_overlaps(config, overlapping_layers, bindings) -> frozen
 def bind_ascend_kv_caches(
     forward_context: dict[str, Any],
     kv_cache_config,
-    vllm_config: VllmConfig | None = None,
     *,
     record_copy_views: dict[str, tuple[torch.Tensor, ...]] | None = None,
 ) -> None:
@@ -278,9 +261,6 @@ def bind_ascend_kv_caches(
             backend = layer.get_attn_backend()
             if getattr(backend, "bind_kv_cache", None) is None:
                 continue
-            resolve_spec = getattr(backend, "resolve_kv_cache_spec", None)
-            if resolve_spec is not None:
-                spec = resolve_spec(layer, vllm_config, spec)
             bindings[name] = (layer, page, backend, spec)
 
     if has_any:
@@ -307,25 +287,6 @@ def can_use_component_planes(pages: torch.Tensor, config, layer) -> bool:
     return not _has_cross_group_slot_overlap(config, name)
 
 
-def manager_cache_pages(spec: KVCacheSpec, page: torch.Tensor, config=None) -> tuple[torch.Tensor, int]:
-    """Recover manager byte pages and kernel block size from Core's [B, H, N, C] view."""
-    ratio, rem = divmod(spec.num_states, page.shape[2])
-    if rem or not ratio:
-        raise ValueError("Cache rows do not form whole manager pages.")
-    blocks = getattr(config, "num_blocks", None)
-    if blocks is None:
-        blocks, rem = divmod(page.shape[0], ratio)
-        if rem:
-            raise ValueError("Cache rows do not form whole manager pages.")
-    if not blocks or page.shape[0] % blocks:
-        raise ValueError("Core views must contain whole manager pages.")
-    pitch = page.stride(0) * page.element_size() * (page.shape[0] // blocks)
-    pages = page.view(torch.int8).as_strided((blocks, spec.page_size_bytes), (pitch, 1))
-    # An indexer's logical block can span several CP ranks.
-    size = page.shape[2] if isinstance(spec, AscendSFAIndexerCacheSpec) else spec.block_size // ratio
-    return pages, size
-
-
 class KVCacheViewMixin:
     """Bind the physical layout described by the layer spec to Core's allocation."""
 
@@ -333,7 +294,7 @@ class KVCacheViewMixin:
     def bind_kv_cache(cls, layer, page, spec, config=None):
         if type(spec) is not kvi.AttentionSpec and not isinstance(spec, (AscendGQASpec, AscendCacheComponents)):
             return
-        layout = _resolve_page_layout(page, config)
+        layout = resolve_page_layout(page, config)
         dense = getattr(cls, "get_dense_kv_cache_layout", None)
         planes = dense is not None and dense(spec, layout) == "planes" and config is not None
         if isinstance(spec, AscendGQASpec) and not planes:

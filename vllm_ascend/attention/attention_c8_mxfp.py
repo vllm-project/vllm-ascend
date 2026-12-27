@@ -41,8 +41,8 @@ from vllm_ascend.attention.attention_v1 import (
     AscendMetadata,
 )
 from vllm_ascend.attention.context_parallel.common_cp import get_pcp_num_replicated_tokens
-from vllm_ascend.attention.kv_cache_binding import manager_cache_pages
 from vllm_ascend.attention.kv_cache_interface import AscendPackedAttentionSpec
+from vllm_ascend.attention.kv_cache_layout import manager_cache_pages
 from vllm_ascend.attention.mxfp_v_scale import MXFPVScale
 from vllm_ascend.attention.utils import (
     KVCacheRuntimeShapes,

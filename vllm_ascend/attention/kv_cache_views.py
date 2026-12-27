@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
-"""Low-level tensor view slicing for Ascend KV cache allocations."""
+"""Create zero-copy tensor views from physical cache slots, independent of model policy."""
 
 import math
 from collections.abc import Sequence
@@ -8,6 +8,7 @@ from collections.abc import Sequence
 import torch
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1 import kv_cache_interface as kvi
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 
 class KVCacheComponentPlanes(tuple[torch.Tensor, ...]):
@@ -115,3 +116,35 @@ def create_cache_component_views(
             raise ValueError(f"Cache component placement is not aligned to {dtype}.")
         views.append(part[:, 0, 0].view(dtype).view(shape))
     return tuple(views)
+
+
+def create_dense_kv_views(
+    spec: kvi.AttentionSpec,
+    pages: torch.Tensor,
+    block_size: int,
+    layout: KVCacheLayout,
+    *,
+    contiguous: bool,
+) -> tuple[torch.Tensor, ...]:
+    """Unpacked Core attention specs and PA's layer-wide K/V planes."""
+    if block_size <= 0 or spec.block_size % block_size:
+        raise ValueError("Attention kernel block size must divide the manager block size.")
+    if (
+        spec.tokens_per_state != 1
+        or spec.num_head_slots is not None
+        or spec.state_content_bytes is not None
+        or spec.kv_quant_mode not in (kvi.KVQuantMode.NONE, kvi.KVQuantMode.FP8_PER_TENSOR, kvi.KVQuantMode.CUSTOM)
+    ):
+        raise ValueError("Dense attention runtime views require one unpacked K/V row per token.")
+    blocks = pages.shape[0] * (spec.block_size // block_size)
+    if layout in (KVCacheLayout.LBHNC, KVCacheLayout.BLHNC):
+        prefix = (blocks, spec.num_kv_heads, block_size)
+    elif layout in (KVCacheLayout.LBNHC, KVCacheLayout.BLNHC):
+        prefix = (blocks, block_size, spec.num_kv_heads)
+    else:
+        raise ValueError(f"Unsupported KV cache layout {layout.name}.")
+    shapes = ((*prefix, spec.head_size), (*prefix, spec.head_size_v))
+    dtypes = (spec.dtype, spec.dtype)
+    if contiguous:
+        return create_contiguous_cache_component_views(pages, shapes, dtypes, pages.nbytes)
+    return create_cache_component_views(pages, shapes, dtypes)

@@ -23,6 +23,15 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from vllm_ascend.attention.kv_cache_views import (
+    KVCacheComponentPlanes as KVCacheComponentPlanes,
+)
+from vllm_ascend.attention.kv_cache_views import (
+    create_cache_component_views,
+    create_contiguous_cache_component_views,
+    create_dense_kv_views,
+)
+
 _MultiComponentBase: Any = getattr(kvi, "MultiComponentSpec", object)
 
 
@@ -71,37 +80,7 @@ class AscendGQASpec(kvi.AttentionSpec, _MultiComponentBase):  # type: ignore[mis
         head_major = layout in (KVCacheLayout.LBHNC, KVCacheLayout.BLHNC)
         return tuple((part if head_major else part.transpose(1, 2)).view(self.dtype) for part in parts.values())
 
-    @staticmethod
-    def split_dense(
-        spec: kvi.AttentionSpec,
-        pages: torch.Tensor,
-        block_size: int,
-        layout: KVCacheLayout,
-        *,
-        contiguous: bool,
-    ) -> tuple[torch.Tensor, ...]:
-        """Unpacked Core attention specs and PA's layer-wide K/V planes."""
-        if block_size <= 0 or spec.block_size % block_size:
-            raise ValueError("Attention kernel block size must divide the manager block size.")
-        if (
-            spec.tokens_per_state != 1
-            or spec.num_head_slots is not None
-            or spec.state_content_bytes is not None
-            or spec.kv_quant_mode not in (kvi.KVQuantMode.NONE, kvi.KVQuantMode.FP8_PER_TENSOR, kvi.KVQuantMode.CUSTOM)
-        ):
-            raise ValueError("Dense attention runtime views require one unpacked K/V row per token.")
-        blocks = pages.shape[0] * (spec.block_size // block_size)
-        if layout in (KVCacheLayout.LBHNC, KVCacheLayout.BLHNC):
-            prefix = (blocks, spec.num_kv_heads, block_size)
-        elif layout in (KVCacheLayout.LBNHC, KVCacheLayout.BLNHC):
-            prefix = (blocks, block_size, spec.num_kv_heads)
-        else:
-            raise ValueError(f"Unsupported KV cache layout {layout.name}.")
-        shapes = ((*prefix, spec.head_size), (*prefix, spec.head_size_v))
-        dtypes = (spec.dtype, spec.dtype)
-        if contiguous:
-            return create_contiguous_cache_component_views(pages, shapes, dtypes, pages.nbytes)
-        return create_cache_component_views(pages, shapes, dtypes)
+    split_dense = staticmethod(create_dense_kv_views)
 
 
 def is_dense_kv_spec(spec: KVCacheSpec) -> bool:
@@ -288,13 +267,6 @@ def supports_component_major_mla_pd(vllm_config: VllmConfig) -> bool:
         # same exclusion for direct and wrapped connectors.
         return isinstance(extra, dict) and not extra.get("use_layerwise", False)
     return connector == "MooncakePullConnector"
-
-
-from vllm_ascend.attention.kv_cache_views import (
-    KVCacheComponentPlanes,
-    create_cache_component_views,
-    create_contiguous_cache_component_views,
-)
 
 
 class AscendCacheComponents(ABC):

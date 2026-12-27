@@ -24,7 +24,8 @@ from tests import kv_cache_utils as cache_storage
 from tests.ut.cache_fixtures import MambaLayout, first_layout, make_cache_group
 from tests.ut.kvpp_utils import cache_block_bytes, cache_model_config, make_layer_cache_configs
 from vllm_ascend.attention.kv_cache_interface import CircularBufferSpec, create_cache_component_views
-from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder, _annotate_dspark_groups
+from vllm_ascend.models.common.draft_cache import _annotate_dspark_groups
+from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.models.qwen4_exp.cache_config import (
     Qwen4ExpCacheMixin,
     _merge_mamba_state_groups,
@@ -1919,7 +1920,7 @@ def test_qsa_indexer_uses_contiguous_components_only_for_quantized_compressed() 
     # Layerwise cross-group reuse of single-component raw or BF16 compressed
     # caches must stay on the unified allocation path rather than tripping
     # _has_contiguous_cache_in_cross_group_slot.
-    from vllm_ascend.attention.kv_cache_binding import uses_contiguous_cache_components
+    from vllm_ascend.attention.kv_cache_layout import uses_contiguous_cache_components
 
     assert not uses_contiguous_cache_components(AscendQSAIndexerBackend, raw_spec)
     assert not uses_contiguous_cache_components(AscendQSACompressedKeyBackend, bf16_compressed)
