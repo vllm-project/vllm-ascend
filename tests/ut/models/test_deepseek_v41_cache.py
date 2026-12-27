@@ -20,7 +20,7 @@ pytest.importorskip(
 import torch
 import torch_npu
 from vllm import envs as vllm_envs
-from vllm.config import CacheConfig, set_current_vllm_config
+from vllm.config import CacheConfig, CUDAGraphMode, set_current_vllm_config
 from vllm.transformers_utils.configs.deepseek_v41 import DeepseekV41Config
 from vllm.v1.attention.backends.utils import (
     get_supported_kv_cache_layouts,
@@ -30,8 +30,11 @@ from vllm.v1.attention.backends.utils import (
 
 # vLLM #61183 moved the KV-cache planning helpers to `kv_cache_planning` on main.
 from vllm.v1.core import kv_cache_planning, kv_cache_utils
+from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.kv_cache_layout import KVCacheLayout
+from vllm.v1.worker.gpu.input_batch import set_dummy_context
 from vllm.v1.worker.gpu.spec_decode import adaptive_verification
+from vllm.v1.worker.utils import AttentionGroup
 
 from tests.deepseek_v41_utils import (
     allocate_cache_views,
@@ -53,7 +56,7 @@ from vllm_ascend.attention.dsa_v41 import (
     pad_sparse_indices,
     scatter_cache_sk,
 )
-from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, get_group_layer_layouts
+from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, KVCacheGroupSpec, get_group_layer_layouts
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
@@ -74,9 +77,12 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     make_swa_cache_spec,
     validate_producer_dcp_cache_layout,
 )
+from vllm_ascend.models.deepseek_v41.calibration import C2Calibration
 from vllm_ascend.models.deepseek_v41.compressor import DeepseekV41Compressor
 from vllm_ascend.models.deepseek_v41.model import AscendDeepseekV41SWACache, build_layer_plan
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, DeviceMetadataTask
+from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
+from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
 
 def _planner_groups(groups):
@@ -1937,3 +1943,108 @@ def test_v41_query_bound_is_independent_of_adaptive_policy(method, enabled, num_
 def test_v41_query_bound_without_speculation():
     config = SimpleNamespace(speculative_config=None)
     assert AscendDSAV41MetadataBuilder.get_varlen_cudagraph_max_query_len(config, object()) == 1
+
+
+@pytest.mark.parametrize(
+    "mode,history,tokens,max_len,expected",
+    [
+        (CUDAGraphMode.FULL, 128, 4, 130, [65, 65]),
+        (CUDAGraphMode.FULL, 8192, 2, 8194, [4096, 4096]),
+        (CUDAGraphMode.PIECEWISE, 129, 3, 131, [65, 65]),
+        (CUDAGraphMode.NONE, 8192, 3, 130, [64, 65]),
+    ],
+)
+def test_c2_calibration_history_and_ring_pages(runtime, monkeypatch, mode, history, tokens, max_len, expected):
+    monkeypatch.setattr(dsa_v41.DeviceOperator, "get_dsv41_packed_cache_ops", lambda: None)
+    monkeypatch.setattr(dsa_v41, "get_cos_and_sin_dsa", lambda *args, **kwargs: ({}, {}))
+    monkeypatch.setattr(
+        "vllm_ascend.worker.v2.model_states.default.get_ascend_config", lambda: SimpleNamespace(xlite_graph_config=None)
+    )
+    runtime.model_config.max_model_len = max_len
+    specs = collect_specs(runtime)
+    runtime.speculative_config = SimpleNamespace(enable_adaptive_verification=True, num_speculative_tokens=2)
+    state = AscendModelState.__new__(AscendModelState)
+    state.model = state.decoder_replay = None
+    state.vllm_config = runtime
+    state.model_config = runtime.model_config
+    prefix = "model.layers.2.self_attn."
+    roles = (
+        ("long_kv_cache", dsa_v41.DeepseekV41AttentionBackend, dsa_v41.AscendDSAV41AttentionMetadataBuilder),
+        ("indexer.k_cache", dsa_v41.DeepseekV41IndexerBackend, dsa_v41.AscendDSAV41IndexerMetadataBuilder),
+        ("swa_cache", dsa_v41.DeepseekV41SWABackend, dsa_v41.AscendDSAV41SWAMetadataBuilder),
+        ("compressor.state_cache", dsa_v41.DeepseekV41StateBackend, dsa_v41.AscendDSAV41StateMetadataBuilder),
+    )
+    groups, attn_groups = [], []
+    for i, (suffix, backend, builder_cls) in enumerate(roles):
+        name = prefix + suffix
+        spec = specs[name]
+        groups.append(KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec))
+        builder = builder_cls(spec, [name], runtime, torch.device("cpu"))
+        attn_groups.append(
+            [
+                AttentionGroup(
+                    backend=backend,
+                    layer_names=[name],
+                    kv_cache_spec=spec,
+                    kv_cache_group_id=i,
+                    metadata_builders=[builder],
+                )
+            ]
+        )
+    config = KVCacheConfig(num_blocks=5, kv_cache_tensors=[], kv_cache_groups=groups)
+    buffers = AscendInputBuffers(4, 8, torch.device("cpu"))
+    full = mode == CUDAGraphMode.FULL
+    padded = full and tokens == 4 and not vllm_version_is("0.35.0")
+    if mode == CUDAGraphMode.PIECEWISE and not vllm_version_is("0.35.0"):
+        buffers.dummy_batch_shape = (2, tokens)
+    with patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"):
+        batch = AscendInputBatch.make_dummy(
+            3 if padded else 2,
+            5 if padded or buffers.dummy_batch_shape else tokens,
+            buffers,
+            max_query_len=2,
+            uniform_token_count=2 if padded else None,
+        )
+    tables = tuple(torch.zeros((batch.num_reqs_after_padding, width), dtype=torch.int32) for width in (3, 3, 3, 1))
+    slots = torch.full((4, batch.num_tokens_after_padding), -1, dtype=torch.int64)
+
+    def build():
+        with patch("vllm_ascend.worker.v2.model_states.default.expert_offload.prepare_capture"):
+            return state.prepare_attn(batch, mode, tables, slots, attn_groups, config, for_capture=full)
+
+    build()
+    scheduled = batch.num_scheduled_tokens.copy()
+    set_dummy_context(
+        batch,
+        SimpleNamespace(block_sizes=[64, 64, 64, 32]),
+        history,
+        5 if vllm_version_is("0.35.0") else [5] * 4,
+        state.max_model_len,
+        input_block_tables=tables,
+    )
+    calibration = C2Calibration((3,), 5)
+    state.c2_calibration = calibration
+    metadata = build()
+    assert batch.num_scheduled_tokens.tolist() == scheduled.tolist()
+    assert batch.seq_lens_np.tolist() == batch.seq_lens.tolist()
+    for suffix in ("long_kv_cache", "indexer.k_cache"):
+        cache = metadata[prefix + suffix]
+        assert cache.cache_seq_lens.tolist() == expected + [0] * padded
+        assert cache.max_cache_seq_len == max(expected)
+    ring = metadata[prefix + "compressor.state_cache"]
+    assert ring.c2_ring_metadata[1].tolist() == scheduled.tolist() + [0] * padded
+    assert ring.c2_ring_metadata[4].tolist() == [3, 4] + [0] * padded
+    assert ring.c2_complete_mask.tolist() == (batch.positions % 2 == 1).tolist()
+    assert all(table.max() < 3 for table in tables[:-1])
+    swa = metadata[prefix + "swa_cache"]
+    assert (slots == -1).all() and (swa.flat_slot_mapping == -1).all()
+    if full:
+        # Neither an idle DP rank during profiling nor a later dummy replay
+        # should acquire scratch pages.
+        for active_calibration, idle_dp in ((calibration, True), (None, False)):
+            state.c2_calibration = active_calibration
+            state.is_runtime_idle_dp_run = idle_dp
+            tables[-1].zero_()
+            replay = build()
+            assert not tables[-1].any()
+            assert not replay[prefix + "compressor.state_cache"].c2_complete_mask.any()

@@ -36,8 +36,59 @@ copied prefix is defined.
 The caller supplies a nonempty batch and request list, a positive page
 width, and same-device tensors. The request table has unit inner stride.
 Query positions, slots and cache lengths can change across ACL Graph
-replays. Token and request counts, page-table geometry, compression ratio,
-page size, TopK, and the presence of `slots` and `lengths` are launch specializations.
+replays. Token count, request count and row offset are runtime scalars.
+The request reduction uses a power-of-two block and masks inactive lanes.
+Prefill groups 1–16 requests into a 16-lane reduction. Decode keeps the
+small blocks. The query and page-table buffers are never padded to 16 requests.
+Page-table geometry, compression ratio, page size, TopK, and the presence
+of `slots` and `lengths` remain launch specializations.
+
+## JIT warmup
+
+With JIT warmup enabled, the [worker](../../../model_executor/warmup/kernel_warmup.py)
+calls [`register_paged_mqa_rows_warmup(runner)`](../paged_mqa_rows.py)
+after block-table allocation and before graph capture. The helper registers
+`_paged_mqa_rows_kernel` variants for DeepSelect indexers using the A5 packed
+cache. The registry compiles them from tensor descriptors without running
+inference or allocating a full per-token page table.
+
+Warmup and `build_mqa_rows` use the same `_ROWS` instance and positional
+argument order. The launcher maps these arguments to Triton names during
+compilation. Runtime uses up to 32 programs, one per row for smaller chunks.
+A bounded cache reuses the scalar dispatch key across chunks. It holds no
+tensors and does not control Triton's binary cache.
+
+With `enable_jit_warmup=False` (the usual setting with `--enforce-eager`),
+the worker skips registration and warmup. Triton compiles each variant
+on first use if it is missing from the disk cache.
+
+### Registration and cache keys
+
+The helper reads the following values from the model runner. It returns
+early if attention groups are absent or empty. If an eligible group lacks
+an input block table, it logs a warning and continues with the other groups.
+
+| Source on the runner | Warmup parameters |
+| --- | --- |
+| `vllm_config.scheduler_config.max_num_seqs` | Upper bound on requests per batch |
+| `vllm_config.model_config.hf_text_config` | `index_topk` limit for output lengths |
+| `attn_groups` | A5 packed-cache eligibility, compression ratio and rows per page |
+| `block_tables.input_block_tables[gid]` | Page count from `shape[1]` and row stride from `stride(0)` |
+
+Decode uses power-of-two request blocks from 1 through the next power of
+two of `max_num_seqs`. Prefill uses a minimum block of 16. With
+`max_num_seqs=16` and one layout per ratio, warmup registers 13 keys.
+
+| Mode | Request blocks | Variants per block | Keys |
+| --- | --- | --- | ---: |
+| Prefill | 16 | C1 producer with lengths, C1 split consumer without lengths, C2 paged prefill with lengths | 3 |
+| Decode | 1, 2, 4, 8, 16 | C1 and C2, both with slots and lengths | 10 |
+
+With warmup disabled, a prefill-only worker using this layout compiles
+at most three variants on demand. Changing chunk lengths does not add
+keys for a fixed layout and standard aligned V4.1 inputs. Changes to dtype,
+pointer alignment, page-table width or stride can require another compilation.
+Triton stores its binaries separately from DeepGEMM and CANNBotDSL.
 
 ## Contiguous C2 Prefill
 
@@ -80,6 +131,25 @@ page prefixes and optional TopK lengths with a host reference for both ratios.
 
 ```bash
 pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_paged_mqa_rows.py
+```
+
+### Warmup tests
+
+The unit tests cover the warmup switch, missing groups and tables, and
+the keys derived from the index cache layout. They also verify that
+registration occurs inside the worker registry window before compilation
+and that the shared launcher preserves the grid and tensor bindings.
+
+```bash
+pytest -q tests/ut/model_executor/warmup/test_kernel_warmup.py -k paged_mqa_rows
+```
+
+The Ascend 950 single-card test checks outputs and verifies that runtime
+launches reuse the prewarmed in-process keys across the 16-to-17 request
+boundary.
+
+```bash
+pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_paged_mqa_rows.py -k warmup_covers_unseen_chunks
 ```
 
 ## Example

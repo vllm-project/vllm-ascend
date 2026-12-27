@@ -29,7 +29,7 @@ def runner(buffers):
     runner = NPUModelRunner.__new__(NPUModelRunner)
     runner.kv_block_zeroer = None
     runner._target_uses_flashmla = False
-    runner.vllm_config = SimpleNamespace(kv_transfer_config=None)
+    runner.vllm_config = SimpleNamespace(kv_transfer_config=None, speculative_config=None)
     runner.input_buffers = buffers
     runner.debugger = None
     runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.PIECEWISE)

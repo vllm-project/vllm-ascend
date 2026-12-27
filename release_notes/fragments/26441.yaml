@@ -1,0 +1,7 @@
+pr: 26441
+entries:
+  - category: feature
+    text: >-
+      The external DP launcher now accepts a comma-separated list of local NPU IDs.
+      Use `--device-ids 2,4,6,7` to assign non-contiguous devices in the specified order.
+      By default, the launcher still assigns consecutive IDs starting at 0.

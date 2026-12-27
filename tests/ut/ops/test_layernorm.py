@@ -13,7 +13,8 @@ from vllm_ascend.ops.layernorm import (
     AscendRMSNormGated,
     LayerNormFn,
 )
-from vllm_ascend.utils import enable_custom_op
+from vllm_ascend.ops.triton.kda.kda import rms_norm_gated
+from vllm_ascend.utils import enable_custom_op, vllm_version_is
 
 enable_custom_op()
 
@@ -79,6 +80,14 @@ def test_ascend_rms_norm_keeps_learned_weight_as_parameter(default_vllm_config):
     assert "weight" in layer.state_dict()
 
 
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="enforce_enable is only supported on vLLM main")
+def test_ascend_rms_norm_forwards_enforce_enable(default_vllm_config):
+    default_vllm_config.quant_config = None
+    layer = AscendRMSNorm(hidden_size=8, enforce_enable=True)
+
+    assert layer._enforce_enable is True
+
+
 def test_RMSNorm_creates_bias_from_quant_description(default_vllm_config):
     quant_config = MagicMock()
     quant_config.quant_description = {"model.layers.0.input_layernorm.bias": "W8A8"}
@@ -141,7 +150,37 @@ def test_FusedRMSNormGated_dispatches_to_ascend_kernel(default_vllm_config):
         prenorm=True,
         residual_in_fp32=True,
         out=None,
+        token_indices=None,
     )
+
+
+def test_FusedRMSNormGated_native_dispatch_disables_token_indices(default_vllm_config):
+    default_vllm_config.compilation_config.custom_ops = ["none"]
+    assert not FusedRMSNormGated(hidden_size=8).supports_token_indices
+
+
+@pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
+def test_FusedRMSNormGated_reuses_token_indices(default_vllm_config, index_dtype):
+    layer = FusedRMSNormGated(hidden_size=8, elementwise_affine=False, activation="sigmoid")
+    assert layer.supports_token_indices
+    x = torch.empty(1, 4, 2, 8)
+    indices = torch.tensor([2, 0, 2], dtype=index_dtype)
+    with patch("vllm_ascend.ops.triton.kda.kda.layer_norm_gated_fwd_kernel") as kernel:
+        actual = layer(x, x, None, False, False, None, token_indices=indices)
+    assert actual.shape == (1, 3, 2, 8)
+    assert kernel.__getitem__.return_value.call_args.kwargs["token_indices"] is indices
+
+
+def test_indexed_norm_rejects_invalid_inputs():
+    x = torch.empty(1, 4, 2, 8)
+    gate = torch.empty(4, 2, 8)
+    for invalid in (torch.tensor([0.0]), torch.tensor([[0]])):
+        with pytest.raises(ValueError, match="token vector"):
+            rms_norm_gated(x, gate, None, None, token_indices=invalid)
+    indices = torch.tensor([0])
+    for residual, prenorm, out in ((x, False, None), (None, True, None), (None, False, x)):
+        with pytest.raises(ValueError, match="separate output"):
+            rms_norm_gated(x, gate, None, None, residual=residual, prenorm=prenorm, token_indices=indices, out=out)
 
 
 @pytest.mark.parametrize("activation", ["sigmoid", "swish"])

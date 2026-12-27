@@ -26,7 +26,6 @@ from vllm_ascend.models.glm5next.cache_config import (
     get_glm5_next_kv_cache_groups,
     get_glm5_next_pool_bytes_per_block,
 )
-from vllm_ascend.models.glm5next.kda import Glm5NextLinearAttention
 from vllm_ascend.utils import get_kv_cache_tensor_layers
 from vllm_ascend.worker.v2.attn_utils import create_kv_cache_runtime_views
 
@@ -397,7 +396,7 @@ def test_sliding_window_draft_caches_use_independent_physical_tensors():
     [(None, 0), ("deepseek_mtp", 3), ("dflash", 7)],
     ids=["no-speculation", "mtp", "dflash2"],
 )
-def test_worker_defers_glm5_next_page_alignment_to_planner(monkeypatch, method, num_speculative_tokens):
+def test_worker_and_planner_preserve_glm5_next_native_pages(monkeypatch, method, num_speculative_tokens):
     from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
     from vllm_ascend.worker.v2 import attn_utils
 
@@ -419,7 +418,7 @@ def test_worker_defers_glm5_next_page_alignment_to_planner(monkeypatch, method, 
         }
     elif method == "dflash":
         config.parallel_config.prefill_context_parallel_size = 8
-        # This draft page exceeds the target MLA page, exposing generic pre-alignment.
+        # This draft page exceeds the target MLA page, verifying the collector does not pre-align pages.
         draft_specs["draft.layers.4.attn"] = SlidingWindowSpec(
             block_size=128,
             num_kv_heads=16,
@@ -435,10 +434,6 @@ def test_worker_defers_glm5_next_page_alignment_to_planner(monkeypatch, method, 
             get_kv_cache_config=lambda _config, spec=spec: make_layer_cache_configs({"layer": spec})["layer"],
             get_attn_backend=lambda: None,
             is_draft_layer=name in draft_specs,
-            align_kv_cache_with_mamba="indexer" not in name,
-            defer_hybrid_cache_alignment=(
-                isinstance(spec, MambaSpec) and Glm5NextLinearAttention.defer_hybrid_cache_alignment
-            ),
         )
         for name, spec in (specs | draft_specs).items()
     }
@@ -481,12 +476,10 @@ def test_misaligned_logical_block_is_rejected():
         get_glm5_next_kv_cache_groups(make_config(), specs)
 
 
-@pytest.mark.parametrize("use_sparse", [False, True])
 @pytest.mark.parametrize("packed_main", [False, True])
-def test_worker_preserves_glm5_next_physical_pool_budget(monkeypatch, use_sparse, packed_main):
+def test_worker_preserves_glm5_next_physical_pool_budget(packed_main):
     planning = pytest.importorskip("vllm.v1.core.kv_cache_planning")
     from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
-    from vllm_ascend.worker.worker import NPUWorker
 
     config = make_config()
     config.attention_config = SimpleNamespace(hisparse_config=None)
@@ -508,25 +501,9 @@ def test_worker_preserves_glm5_next_physical_pool_budget(monkeypatch, use_sparse
         )
     builder = AscendKVCacheConfigBuilder()
     groups = builder.get_kv_cache_groups(config, make_layer_cache_configs(specs))
-    # Supply exactly enough physical memory for the configured context. The
-    # generic discount incorrectly makes this valid shared pool fail admission.
     required = planning._max_memory_usage_bytes_from_groups(builder, config, groups)
-    worker = NPUWorker.__new__(NPUWorker)
-    worker.vllm_config = config
-    worker.model_config = config.model_config
-    worker.get_kv_cache_spec = lambda: specs
-    worker.get_kv_cache_layer_configs = lambda: make_layer_cache_configs(specs)
-    worker.model_runner = SimpleNamespace(
-        use_sparse=use_sparse,
-        use_compress=False,
-        supports_standardized_shared_kv_backing=True,
-    )
-    monkeypatch.setattr("vllm_ascend.worker.worker.get_kv_cache_groups", lambda *_args: groups)
-    budget = worker._scale_kv_cache_memory_for_multi_group(required)
-
-    assert budget == required
     pool_bytes = builder._get_pool_bytes_per_block(config, groups)
-    plan = builder.get_kv_cache_config_from_groups(config, groups, budget // pool_bytes)
+    plan = builder.get_kv_cache_config_from_groups(config, groups, required // pool_bytes)
     assert plan.num_blocks * pool_bytes == required
     assert {tensor.size for tensor in plan.kv_cache_tensors} == {required}
     assert all(tensor.layer_stride == plan.num_blocks * tensor.block_stride > 0 for tensor in plan.kv_cache_tensors)
@@ -648,6 +625,9 @@ def test_packed_c8_main_page_aligns_to_operator_token_stride_over_larger_kda_pag
     plan = get_glm5_next_kv_cache_config(config, groups, num_blocks=2)
     backing = torch.zeros(plan.kv_cache_tensors[0].size, dtype=torch.int8)
     main_spec = groups[0].kv_cache_spec.kv_cache_specs["model.layers.3.attn"]
+    assert main_spec.indexes_kv_by_block_stride
+    assert not main_spec.contiguous_cache_components
+    assert specs["model.layers.3.attn"].contiguous_cache_components
     (c8_view,) = create_kv_cache_runtime_views(
         plan,
         backing,

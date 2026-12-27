@@ -127,11 +127,9 @@ def runtime(monkeypatch):
     context = SimpleNamespace(attn_metadata=None, no_compile_layers={})
     monkeypatch.setattr(v41_model, "get_forward_context", lambda: context)
     monkeypatch.setattr(pp_transport, "get_forward_context", lambda: context)
-    monkeypatch.setattr(replay_mod, "get_forward_context", lambda: context)
     library = torch.library.Library("vllm", "IMPL", "CPU")
     library.impl("pp_dependency_export", pp_transport._export_dependencies)
     library.impl("pp_dependency_import", pp_transport._import_dependencies)
-    library.impl("dsv41_decoder_replay_forward", replay_mod.dsv41_decoder_replay_forward)
     yield context
     library._destroy()
     torch._dynamo.reset()
@@ -561,8 +559,6 @@ def test_replay_preserves_pp_states_and_full_source_writes(runtime, monkeypatch,
         runtime.no_compile_layers[transport.name] = transport
         model.pp_cache_transport = transport
         model.decoder_replay_layers = replay_mod.make_decoder_replay(model, settings)
-        model.decoder_replay_layer_name = f"stage_{rank}.replay"
-        runtime.no_compile_layers[model.decoder_replay_layer_name] = model.decoder_replay_layers
         return model
 
     baseline = make_stage(0, 6)

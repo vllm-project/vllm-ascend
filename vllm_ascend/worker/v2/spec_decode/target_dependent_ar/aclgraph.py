@@ -95,7 +95,7 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         # AllToAll synchronizes on the host and cannot run in FULL graphs.
         rejected = set()
         for num_tokens in {desc.num_tokens for desc in full_descs}:
-            default_route, layer_routes = select_draft_moe_comm_routes(num_tokens, draft_config)
+            default_route, layer_routes = select_draft_moe_comm_routes(num_tokens, draft_config, full_mode)
             routes = layer_routes.values() if layer_routes else (default_route,)
             if MoECommType.ALLTOALL in routes:
                 rejected.add(num_tokens)

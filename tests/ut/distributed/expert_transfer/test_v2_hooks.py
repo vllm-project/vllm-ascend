@@ -22,6 +22,7 @@ from vllm_ascend.ops.fused_moe import routed_experts
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
 from vllm_ascend.quantization.method_adapters import AscendFusedMoEMethod
 from vllm_ascend.quantization.quant_type import QuantType
+from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.fixture(autouse=True)
@@ -57,6 +58,10 @@ def make_runner(load_hook_class, *, manager=None, has_prefill=False):
 
         def execute_model(self, scheduler_output, **kwargs):
             self.gather_batch_req_state(scheduler_output, kwargs["dummy_run"])
+            if vllm_version_is("0.35.0"):
+                assert "num_dummy_reqs" not in kwargs
+            else:
+                assert "num_dummy_reqs" in kwargs
             events.append(("parent_execute", kwargs["dummy_run"], kwargs["is_profile"]))
             return "result"
 
@@ -96,10 +101,12 @@ def make_runner(load_hook_class, *, manager=None, has_prefill=False):
             # D2H runner hooks: stubs so the isolated module resolves the import.
             "d2h_retire": lambda runner, ids=None: 0,
             "d2h_record_source_ready": lambda runner: False,
-            "should_skip_allreduce_across_dp_group": lambda _vc, *, includes_draft_vote: False,
+            "requires_collective_draft_step": lambda _: False,
+            "_should_skip_dp_metadata_sync": lambda *_: False,
             "nullcontext": nullcontext,
             "lmhead_tp_enable": lambda: False,
             "is_pd_decode_recompute_scheduler_enabled": lambda _vc: False,
+            "vllm_version_is": vllm_version_is,
         },
     )
     runner = runner_class()
@@ -117,7 +124,6 @@ def make_runner(load_hook_class, *, manager=None, has_prefill=False):
     runner._finalize_dump_data = Mock()
     runner.ascend_config = SimpleNamespace(
         ascend_compilation_config=SimpleNamespace(enable_static_kernel=False),
-        scheduler_config=SimpleNamespace(profiling_chunk_config=SimpleNamespace(need_timing=False)),
         expert_offload_config=ExpertOffloadConfig(enabled=manager is not None, num_device_experts=2),
     )
     runner.model_state = SimpleNamespace(kvpp_is_dummy_run=False, finish_execution=Mock())
@@ -245,7 +251,7 @@ def quant_methods(monkeypatch, request):
     )
     moe_config = SimpleNamespace()
     weight_loader = object()
-    native = AscendFusedMoEMethod(scheme, moe_config)
+    native = AscendFusedMoEMethod(scheme, moe_config)  # type: ignore[arg-type]
     quant_config = SimpleNamespace(online_quantization_config=None, get_quant_method=Mock(return_value=native))
 
     def parent_init(layer, *args, **kwargs):

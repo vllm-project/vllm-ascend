@@ -12,6 +12,7 @@ from vllm.v1 import kv_cache_interface as kvi
 from vllm.v1.kv_cache_interface import MambaSpec
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
+from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.core import kv_cache_config_builder
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
@@ -236,7 +237,9 @@ def test_target_only_without_recurrent_layers_keeps_one_full_history_group():
     specs = {name: spec for name, spec in make_specs().items() if not isinstance(spec, MambaSpec)}
     groups = paired_sfa_cache_groups(make_config(), specs)
     assert [len(g.layer_names) for g in groups] == [48]
-    assert groups[0].kv_cache_spec.kv_cache_specs == specs
+    assert groups[0].kv_cache_spec.kv_cache_specs == {
+        name: replace(spec, contiguous_cache_components=False) for name, spec in specs.items()
+    }
     assert paired_sfa_pool_bytes(groups) == 29048832
 
 
@@ -349,7 +352,12 @@ def test_dspark_c8_draft_uses_dense_fp8_regions_without_changing_target_groups()
         f"model.layers.{layer}.attn": AscendMLAAttentionSpec(
             block_size=1536,
             num_kv_heads=1,
-            head_size=576,
+            # QuantFlashMLA exposes 512 + 64 FP8 values within a 640-byte per-token budget.
+            head_size=640,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            mla_cache_layout="token_interleaved",
+            contiguous_cache_components=False,
             dtype=torch.float8_e4m3fn,
             is_draft=True,
             non_causal_multi_token_decode=True,
@@ -361,17 +369,24 @@ def test_dspark_c8_draft_uses_dense_fp8_regions_without_changing_target_groups()
     assert [len(group.layer_names) for group in groups] == [53, 23, 23, 23]
     assert groups[1:] == target_groups[1:]
     assert all(not spec.uses_packed_sfa_main_cache for spec in draft.values())
-    draft_page_bytes = 1536 * 576
+    target_bytes = paired_sfa_pool_bytes(target_groups)
+    draft_page_bytes = 1536 * 640
     assert {spec.page_size_bytes for spec in draft.values()} == {draft_page_bytes}
-    assert paired_sfa_pool_bytes(groups) == 29048832 + 5 * draft_page_bytes == 33472512
+    assert paired_sfa_pool_bytes(groups) == target_bytes + 5 * draft_page_bytes == 33964032
 
     plan = paired_sfa_cache_config(config, groups, num_blocks=2)
     assert plan.num_blocks == 2
     assert len(plan.kv_cache_tensors) == 10
     draft_tensors = plan.kv_cache_tensors[-5:]
     assert [tensor.layers for tensor in draft_tensors] == [[name] for name in draft]
-    assert all(tensor.block_stride == draft_page_bytes for tensor in draft_tensors)
-    assert [tensor.offset for tensor in draft_tensors] == sorted(tensor.offset for tensor in draft_tensors)
+    for i, tensor in enumerate(draft_tensors):
+        assert tensor.block_stride == draft_page_bytes
+        assert tensor.layer_stride == plan.num_blocks * draft_page_bytes
+        assert tensor.offset == plan.num_blocks * (target_bytes + i * draft_page_bytes)
+        spec = groups[0].kv_cache_spec.kv_cache_specs[tensor.layers[0]]
+        shapes, dtypes = AscendMLABackend.get_runtime_shapes_and_dtypes(spec, plan.num_blocks, kernel_block_size=128)
+        assert shapes == ((24, 128, 1, 576),)
+        assert dtypes == (torch.float8_e4m3fn,)
     assert draft_tensors[-1].offset + draft_tensors[-1].layer_stride == plan.kv_cache_tensors[0].size
 
 

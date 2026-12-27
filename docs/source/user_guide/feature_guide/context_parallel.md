@@ -38,6 +38,12 @@ PCP support is experimental. The following table shows the basic backend support
 
 KDA PCP requires its head count to be divisible by `TP × PCP`. Qwen3.8-Flash-Next PCP requires `DCP=1`, with GDN key/value head counts divisible by `TP × PCP`.
 
+!!! note "Legacy DSA-CP"
+
+    DSA-CP was supported only with Model Runner V1. Model Runner V2 does not support it.
+    When upgrading to V2, remove `enable_dsa_cp` from `--additional-config` and follow the
+    [PCP setup instructions](#pcp-usage) for supported configurations.
+
 ### Decode Context Parallel { #decode-context-parallel }
 
 DCP supports eager and graph execution, prefix caching, chunked prefill, speculative decoding, P/D disaggregation, and stacking with PCP on the model and hardware combinations documented by vLLM Ascend. The following table shows whether each feature can be combined with DCP across devices and attention backends:

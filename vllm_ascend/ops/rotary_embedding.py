@@ -42,7 +42,7 @@ from vllm_ascend.utils import enable_sp, has_rope, is_vl_model, vllm_version_is
 if HAS_TRITON:
     from vllm.model_executor.layers.rotary_embedding.mrope import triton_mrope
 
-    from vllm_ascend.ops.triton.rope import rope_forward_triton
+    from vllm_ascend.ops.triton.rope import rope_forward_triton, rope_forward_triton_siso
 
 # Currently, rope ops used on npu requires detached cos && sin as inputs.
 # However, RotaryEmbedding in vllm use cos_sin_cache as a whole variable.
@@ -90,6 +90,43 @@ def set_cos_and_sin(vllm_config, max_num_reqs, decode_token_per_req, dtype, devi
             rope_dim = int(model_config.hf_text_config.rotary_dim)
         _cos = torch.ones(1, max_num_batched_tokens, 1, rope_dim, dtype=dtype, device=device)
         _sin = torch.zeros(1, max_num_batched_tokens, 1, rope_dim, dtype=dtype, device=device)
+
+
+def apply_mla_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    B, N, D = x.shape
+    S = 1
+    x = x.view(B, N, S, D)
+    x = torch_npu.npu_interleave_rope(x, cos, sin)
+    return x.view(B, N, D)
+
+
+def apply_indexer_rope(
+    states: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, rope_dim: int, *, is_neox_style: bool
+) -> torch.Tensor:
+    """Rotate indexer queries and keys with the same output layout."""
+    if rope_dim == 0:
+        return states
+    if HAS_TRITON:
+        return rope_forward_triton_siso(states, cos, sin, rope_dim=rope_dim, is_neox_style=is_neox_style)
+
+    rotary, tail = states.split([rope_dim, states.shape[-1] - rope_dim], dim=-1)
+    rotary = rotary.unsqueeze(2)
+    cos = cos.view(-1, 1, 1, rope_dim)
+    sin = sin.view(-1, 1, 1, rope_dim)
+    if is_neox_style:
+        rotary = torch_npu.npu_rotary_mul(rotary, cos, sin)
+    else:
+        rotary = torch_npu.npu_interleave_rope(rotary, cos, sin)
+        # The NPU operator emits split halves. Keep the same interleaved
+        # cache layout as the Triton path.
+        rotary = torch.stack(rotary.chunk(2, dim=-1), dim=-1).flatten(-2)
+    return torch.cat([rotary.squeeze(2), tail], dim=-1)
+
+
+def gather_mla_rope(cos_sin_cache: torch.Tensor, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gather positions from a model-owned cache in MLA's cos/sin layout."""
+    cos, sin = cos_sin_cache.index_select(0, positions).chunk(2, dim=-1)
+    return cos.repeat(1, 2)[:, None, None, :], sin.repeat(1, 2)[:, None, None, :]
 
 
 def get_cos_and_sin_mla(positions, use_cache=False, *, use_rope=True):
@@ -215,6 +252,50 @@ def _record_cos_and_sin_cache_interleaved(owner: "torch.nn.Module", cos_sin_cach
     # shares the same storage, so the sleep-mode wake backup that restores
     # those buffers in place covers it as well.
     _cos_sin_flat = repeated.view(-1, repeated.shape[-1])
+
+
+def refresh_cos_and_sin_cache_interleaved(owner: "torch.nn.Module", cos_sin_cache) -> None:
+    """Re-derive the published cos/sin pair after a reload rebuilt *cos_sin_cache*.
+
+    Registration above is first-wins on purpose, so a layer that builds its own
+    rotary module cannot displace the table the model published. A weight reload
+    is the one case that has to overwrite it, and only for a table that is
+    itself derived from the weights: Mistral Large 4's LeRoPE cache, which
+    ``load_weights`` rebuilds. Every other model derives its table from the
+    config, so a reload cannot make it stale and this path is not needed.
+
+    The derived tables are refreshed **in place**. ``_cos_cache`` and
+    ``_sin_cache`` are registered as the owner's buffers and are views over the
+    one storage ``_cos_sin_flat`` spans, and those addresses are baked into
+    captured ACL graphs; rebinding them would leave replay reading the previous
+    allocation while the pointers stay valid, so nothing would crash and the
+    rotation would silently use the pre-reload table. Writing through the two
+    views covers every row of that storage — row 2i through ``_cos_cache[i]``,
+    row 2i + 1 through ``_sin_cache[i]`` — so the flat view follows along
+    without being rebuilt.
+    """
+    global _cos_sin_cache
+    if _cos_cache is None or _sin_cache is None:
+        _record_cos_sin_cache(cos_sin_cache)
+        _record_cos_and_sin_cache_interleaved(owner, cos_sin_cache)
+        return
+    hidden_dim = cos_sin_cache.shape[-1] // 2
+    repeated = cos_sin_cache.view(-1, 2, hidden_dim).repeat(1, 1, 2)
+    cos_cache, sin_cache = repeated.chunk(2, dim=1)
+    cos_cache = cos_cache.squeeze(1)
+    sin_cache = sin_cache.squeeze(1)
+    if cos_cache.shape != _cos_cache.shape or sin_cache.shape != _sin_cache.shape:
+        raise ValueError(
+            "The rebuilt rotary cache has a different shape than the published "
+            f"one ({tuple(cos_cache.shape)} against {tuple(_cos_cache.shape)}). "
+            "The published tables cannot be refreshed in place, and captured "
+            "graphs hold their addresses."
+        )
+    # Unlike the derived pair, this one is dereferenced on every lookup rather
+    # than captured, so rebinding the reference is what keeps it current.
+    _cos_sin_cache = cos_sin_cache
+    _cos_cache.copy_(cos_cache)
+    _sin_cache.copy_(sin_cache)
 
 
 def update_cos_sin(positions):

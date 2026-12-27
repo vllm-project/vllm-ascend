@@ -82,7 +82,7 @@ Configuration constraints:
 - 950PR&950DT Products use the `ub` link type. The checker validates the NPU `UB` topology, physical UB/UBOE ports, active URMA endpoints, and 950PR&950DT Products-specific container paths.
 - 950PR&950DT Products host memory uses `MemAvailable`. The requested target must not exceed it.
 - For Memcache and Mooncake, 950PR&950DT Products residual 1 GB and 2 MB huge pages produce a performance warning. Explicit `--fix` clears these pools and rechecks them.
-- Yuanrong compares `--managed-memory-mb` with available 2 MB HugeTLB capacity. Insufficient capacity is a warning because HugeTLB is mandatory only when Remote H2D is enabled.
+- Yuanrong compares `--managed-memory-mb` with available 2 MiB HugeTLB capacity. Insufficient capacity is a warning because the checker does not inspect Worker settings.
 - On A2, all supported backends require HDK `>=25.5.0`. On A3, Memcache and Yuanrong require HDK `>=25.5.0`; Mooncake requires HDK `>=25.5.0` with Mooncake `>=0.3.11.post1`, or HDK `>=26.0.0` with no minimum Mooncake version. On 950PR&950DT Products, all supported backends require HDK `>=25.6.0`.
 - Launch environment variables are not checked; configure them in the actual vLLM launch environment.
 - `KERNEL-001` applies only to multi-node deployments. Single-node deployments return `NOT_APPLICABLE` and are not blocked by this rule.
@@ -117,7 +117,7 @@ Mooncake supports two A3 HDK paths: HDK `>=26.0.0` with any installed `mooncake-
 
 ### Yuanrong checks
 
-Yuanrong requires the `openyuanrong-datasystem` Python package to be installed and loadable, and `dscli --version` must succeed:
+The checker verifies that `openyuanrong-datasystem` is installed, that the backend's SDK imports (including `DataPlacementPolicy`) succeed, and that `dscli --version` runs successfully:
 
 ```bash
 python kvpool_envcheck.py \
@@ -128,13 +128,15 @@ python kvpool_envcheck.py \
   --link-type hccs
 ```
 
-The checker validates 2 MB HugeTLB capacity as:
+The checker validates 2 MiB HugeTLB capacity as:
 
 ```text
-(HugePages_Free - HugePages_Rsvd) * 2 MB >= managed-memory-mb
+(HugePages_Free - HugePages_Rsvd) * 2 MiB >= managed-memory-mb
 ```
 
-HugeTLB is mandatory for Yuanrong only when Remote H2D is enabled. If capacity is insufficient or cannot be determined, the checker reports `WARN`: deployments that plan to enable Remote H2D must reserve enough 2 MB huge pages before startup, while deployments that keep `DS_ENABLE_REMOTE_H2D=0` can use the default Yuanrong transfer path. The checker does not parse `yuanrong.json`, inspect launch environment variables, or validate an already running Datasystem service. SSD Offload is not supported for Yuanrong and `--ssd-offload` is rejected.
+If capacity is insufficient or cannot be determined, the checker reports `WARN`. For a Worker using `--enable_huge_tlb true`, reserve enough 2 MiB huge pages before startup and set `--managed-memory-mb` to match the Worker's `--shared_memory_size_mb`.
+
+Set `--ascend_device_ids` and `--ascend_transfer_type` on each Datasystem Worker to enable KV cache reads and writes. The checker does not parse `yuanrong.json`, inspect Worker launch options, or validate a running Datasystem service. Yuanrong does not support SSD Offload and the checker rejects `--ssd-offload`.
 
 ## SSD Offload
 

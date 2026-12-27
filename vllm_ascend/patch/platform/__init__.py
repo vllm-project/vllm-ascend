@@ -15,6 +15,7 @@
 # limitations under the License.
 
 
+import vllm_ascend.patch.platform.patch_deepseek_v41_encoding  # noqa
 import vllm_ascend.patch.platform.patch_distributed  # noqa
 import vllm_ascend.patch.platform.patch_kimi_k31_config  # noqa
 import vllm_ascend.patch.platform.patch_kv_cache_admission  # noqa
@@ -65,7 +66,8 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 #
 # ** File: platform/patch_example_connector.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.distributed.ec_transfer.ec_connector.example_connector.ECExampleConnector.start_load_caches`
+#   1. `vllm.distributed.ec_transfer.ec_connector.example.connector.ECExampleConnector.start_load_caches`
+#      (v0.35.0 uses `ec_connector.example_connector`.)
 #    Why:
 #       The upstream method only qualifies the safetensors load device with an
 #       index when `current_platform.is_cuda_alike()` returns True. Ascend NPU
@@ -101,14 +103,13 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 #       alignment constraints.
 #
 # ** File: platform/patch_kv_cache_admission.py **
-# Targets SWA and chunked-local admission in SingleTypeKVCacheManager.
-# First-time admission shifts the cap past skipped prefix entries. Existing
-# requests offset the cap only with non-NULL blocks held exclusively by that
-# request; releasing shared blocks does not return capacity to the pool.
-# Uncapped allocation and full-attention managers retain upstream behavior.
-# Upstream plan: contribute physical-block accounting to vLLM and remove this
-# patch once both supported vLLM versions cover first-time and shared-block
-# admission accounting.
+# Targets SWA and chunked-local admission in SingleTypeKVCacheManager on
+# v0.35.0. First-time admission shifts the cap past skipped prefix entries.
+# Existing requests offset the cap only with non-NULL blocks held exclusively
+# by that request; releasing shared blocks does not return capacity to the
+# pool. Uncapped allocation and full-attention managers retain upstream
+# behavior. Main uses upstream's recycling-aware admission calculation.
+# Upstream plan: remove this patch once v0.35.0 support ends.
 
 import vllm_ascend.patch.platform.patch_kv_cache_coordinator  # noqa: F401,E402
 

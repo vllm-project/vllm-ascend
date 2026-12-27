@@ -4,6 +4,8 @@ meta:
   date_updated: 2026-12-14
   default_variant:
     ascend_950dt_8x: ascend_w8a8_mxfp8
+  supported_variants:
+    ascend_950dt_8x: [ascend_w8a8_mxfp8]
   hardware:
     # The tutorial uses a different image tag for this topology.
     ascend_950dt_8x: supported
@@ -39,18 +41,6 @@ hardware_overrides:
     extra_args:
       - '--trust-remote-code'
 variants:
-  default:
-    hardware_overrides:
-      ascend_950dt_8x:
-        docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
-        docker_shm_size: 60g
-        docker_ub: true
-        docker_serve_command: vllm serve
-        install:
-          pip: false
-          docker:
-            vllm_version: '0.34.0'
-            note: For the Ascend tutorial, select the W8A8 MXFP8 checkpoint. Native FP8 is outside its scope.
   ascend_w8a8_mxfp8:
     model_id: Eco-Tech/Step-5-Preview-w8a8-mxfp8
     min_vllm_version: '0.34.0'
@@ -252,6 +242,7 @@ presets:
     env:
       <<: *step_nic
       ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
+      PYTHONHASHSEED: '0'
       LD_LIBRARY_PATH: ${PYLIB}/memfabric_hybrid/lib:${PYLIB}/memcache_hybrid/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
     pd_launch:
       hosts: [p0, p1, d0, d1, d2, d3]
@@ -290,10 +281,9 @@ presets:
             ock.mmc.meta_service.config_store_url = tcp://${POOL_META_HOST}:6000
             ock.mmc.meta_service.metrics_url = http://${POOL_META_HOST}:8000
             ock.mmc.log_level = info
-        - &step_mmc_client
-          id: p0_local
-          host: p0
-          path: &step_p0 ${MEMCACHE_CONFIG_DIR}/mmc-local-p0.conf
+        - id: local
+          label: mmc-local.conf
+          path: &step_local_path ${MEMCACHE_CONFIG_DIR}/mmc-local.conf
           memcache_template: false
           text: |
             ock.mmc.meta_service_url = tcp://${POOL_META_HOST}:5000
@@ -302,27 +292,6 @@ presets:
             ock.mmc.local_service.world_size = 256
             ock.mmc.local_service.protocol = device_urma
             ock.mmc.local_service.dram.size = 64GB
-            ock.mmc.local_service.hcom_url = tcp://${NODE_IP}:27000
-        - <<: *step_mmc_client
-          id: p1_local
-          host: p1
-          path: &step_p1 ${MEMCACHE_CONFIG_DIR}/mmc-local-p1.conf
-        - <<: *step_mmc_client
-          id: d0_local
-          host: d0
-          path: &step_d0 ${MEMCACHE_CONFIG_DIR}/mmc-local-d0.conf
-        - <<: *step_mmc_client
-          id: d1_local
-          host: d1
-          path: &step_d1 ${MEMCACHE_CONFIG_DIR}/mmc-local-d1.conf
-        - <<: *step_mmc_client
-          id: d2_local
-          host: d2
-          path: &step_d2 ${MEMCACHE_CONFIG_DIR}/mmc-local-d2.conf
-        - <<: *step_mmc_client
-          id: d3_local
-          host: d3
-          path: &step_d3 ${MEMCACHE_CONFIG_DIR}/mmc-local-d3.conf
       pool_service:
         - id: meta_service
           label: MemCache MetaService
@@ -369,7 +338,7 @@ presets:
             dp_start: 0
             local_dp: 1
             http_port: 7778
-            env: { MMC_LOCAL_CONFIG_PATH: *step_p0 }
+            env: { MMC_LOCAL_CONFIG_PATH: *step_local_path }
           - id: p1
             host: p1
             group: prefill_mp
@@ -379,7 +348,7 @@ presets:
             local_dp: 1
             headless: true
             http_port: 7778
-            env: { MMC_LOCAL_CONFIG_PATH: *step_p1 }
+            env: { MMC_LOCAL_CONFIG_PATH: *step_local_path }
       decode:
         parallelism: dep
         tp: 4
@@ -410,7 +379,7 @@ presets:
             dp_start: 0
             local_dp: 2
             http_port: 7778
-            env: { MMC_LOCAL_CONFIG_PATH: *step_d0 }
+            env: { MMC_LOCAL_CONFIG_PATH: *step_local_path }
           - id: d1
             host: d1
             devices: *step_devices
@@ -418,7 +387,7 @@ presets:
             local_dp: 2
             headless: true
             http_port: 7778
-            env: { MMC_LOCAL_CONFIG_PATH: *step_d1 }
+            env: { MMC_LOCAL_CONFIG_PATH: *step_local_path }
           - id: d2
             host: d2
             devices: *step_devices
@@ -426,7 +395,7 @@ presets:
             local_dp: 2
             headless: true
             http_port: 7778
-            env: { MMC_LOCAL_CONFIG_PATH: *step_d2 }
+            env: { MMC_LOCAL_CONFIG_PATH: *step_local_path }
           - id: d3
             host: d3
             devices: *step_devices
@@ -434,7 +403,7 @@ presets:
             local_dp: 2
             headless: true
             http_port: 7778
-            env: { MMC_LOCAL_CONFIG_PATH: *step_d3 }
+            env: { MMC_LOCAL_CONFIG_PATH: *step_local_path }
     runbook: |
       Set `POOL_META_HOST` to P0's reachable communication IP on all hosts.
       Use each host's own communication IP for `NODE_IP` and its own
@@ -458,21 +427,12 @@ hardware_notes:
     link:
       label: Ascend 950DT deployment
       href: '#ascend-950dt-deployment'
-notes:
-  - title: Use the Ascend checkpoint on 950DT
-    when:
-      hardware: [ascend_950dt_8x]
-      variants: [default]
-    body: >-
-      Only Eco-Tech/Step-5-Preview-w8a8-mxfp8 (W8A8 MXFP8, Ascend 950DT variant)
-      is validated on Ascend. The Hugging Face FP8 and NVFP4 checkpoints use a
-      different quantization format and are not interchangeable with it.
 guide_sections:
   ascend: |
     ### Ascend 950DT deployment
 
     The Ascend tutorial covers Atlas 950DT products only (8 x 96 GB NPUs
-    per node), with vLLM Ascend v0.34.0rc1 or later. The Ascend commands load
+    per node), with vLLM Ascend v0.34.0 or later. The Ascend commands load
     the W8A8-MXFP8 checkpoint
     [`Eco-Tech/Step-5-Preview-w8a8-mxfp8`](https://www.modelscope.cn/models/Eco-Tech/Step-5-Preview-w8a8-mxfp8)
     from ModelScope (273 shards, 659 GB). The Hugging Face checkpoints use a
@@ -549,10 +509,12 @@ guide_sections:
     ```
 
     For a new pool, use P0's communication IP as `POOL_META_HOST` everywhere.
-    Generate `mmc-meta.conf` on P0 and one client file per host, with each
-    client's own `NODE_IP` in `hcom_url`. Start MetaService on P0 and wait
-    for `http://${POOL_META_HOST}:8000/metrics` to return HTTP 200. For an
-    existing pool, verify the six client files before starting the engines.
+    Generate `mmc-meta.conf` on P0. Use the same `mmc-local.conf` template on all six hosts. 
+    With local directories, create the file on each host.
+    With a shared directory and identical settings, write it only once.
+    Start MetaService on P0 and wait for
+    `http://${POOL_META_HOST}:8000/metrics` to return HTTP 200. For an existing
+    pool, verify the shared client file before starting the engines.
     [The tutorial](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Step-5-Preview.html#53-pd-separation-with-kv-cache-pool)
     reserves 64 GB of host DRAM per rank (512 GB per host). The clients run
     inside the engines. Direct Mooncake transfer stays active alongside

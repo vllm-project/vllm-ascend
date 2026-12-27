@@ -10,6 +10,7 @@ import torch
 from vllm.config import CUDAGraphMode
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.worker.gpu import attn_utils
+from vllm.v1.worker.gpu.async_utils import StepTimingSample
 from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.gpu.spec_decode import acceptance_estimator as estimator_module
@@ -20,6 +21,7 @@ from vllm.v1.worker.gpu.spec_decode.dflash import speculator as upstream_dflash
 import vllm_ascend.worker.v2.spec_decode.dspark.speculator as dspark_module
 from vllm_ascend.ascend_forward_context import get_mrv2_in_profile_run
 from vllm_ascend.attention.dsa_v1 import AscendDSABackend, AscendDSAMetadataBuilder
+from vllm_ascend.attention.dsa_v41 import DeepseekV41StateBackend
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend, AscendSFAIndexerMetadataBuilder
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAMetadataBuilder
 from vllm_ascend.patch.worker import patch_model_runner
@@ -116,7 +118,7 @@ def test_adaptive_draft_uses_its_own_request_count(monkeypatch, local_reqs, dp_r
         seq_lens_cpu_upper_bound=torch.ones(batch_reqs, dtype=torch.int32),
     )
     spec = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
-    spec.model_state = SimpleNamespace(prepare_draft_inputs=lambda shared, groups: False)
+    spec.model_state = SimpleNamespace(force_draft=False, prepare_draft_inputs=lambda shared, groups: False)
     spec.context_kv_only = False
     spec.attn_groups = [[SimpleNamespace(kernel_block_stride=0, kernel_block_size=32)]]
     spec.pcp_manager = None
@@ -204,6 +206,48 @@ def _attn_group(backend, builder):
         kv_cache_spec=Mock(),
         layer_names=[backend.__name__],
     )
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_c2_calibration_scopes_scratch_pages_without_replacing_step_timing(monkeypatch, fail):
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.model_state = SimpleNamespace(c2_calibration=None)
+    runner.attn_groups = [[_attn_group(DeepseekV41StateBackend, Mock())]]
+    runner.kv_cache_config = SimpleNamespace(num_blocks=3)
+    valid = StepTimingSample(1.0, 0.5, 4, 2, True)
+    oversized = StepTimingSample(0.1, 0.1, 6, 3, False)
+    timings = [valid, oversized]
+    collector = Mock()
+    collector.collect.return_value = nullcontext(timings)
+    runner.step_timing = collector
+    runner.cudagraph_manager = Mock()
+    runner.adaptive_verification = manager = Mock()
+    manager.batches_to_profile.return_value = [{"num_tokens": 4}, {"num_tokens": 6}]
+    seen = []
+
+    def run(num_tokens, **kwargs):
+        count = num_tokens // 2
+        seen.append(count)
+        table = torch.arange(count, dtype=torch.int32).view(-1, 1)
+        assert runner.step_timing is collector
+        calibration = runner.model_state.c2_calibration
+        assert calibration is not None
+        calibration.prepare((table,), count)
+        assert table.flatten().tolist() == ([1, 2] if count == 2 else [0, 0, 0])
+        if fail:
+            raise RuntimeError("dummy forward failed")
+
+    monkeypatch.setattr(runner, "_dummy_run", run)
+    if fail:
+        with pytest.raises(RuntimeError, match="dummy forward failed"):
+            runner.profile_adaptive_verification()
+        manager.set_initial_cost_curves.assert_not_called()
+    else:
+        runner.profile_adaptive_verification()
+        assert seen == [2, 3]
+        manager.set_initial_cost_curves.assert_called_once_with([valid])
+    assert runner.step_timing is collector
+    assert runner.model_state.c2_calibration is None
 
 
 def _adaptive_manager_kwargs(groups, enabled=True, steps=3):

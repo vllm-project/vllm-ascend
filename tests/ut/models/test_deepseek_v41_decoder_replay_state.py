@@ -445,6 +445,7 @@ def test_replay_metadata_preserves_pcp_layout_contract(
         assert common.pcp_partitioned == (world > 1)
         assert common.pcp_context is state.replay_pcp_context
         assert common.pcp_cache_group_idx == (1 if world > 1 else None)
+        assert kwargs.get("build_compressor_metadata", True) == (world == 1)
         assert common.slot_mapping.tolist() == [32, 33] * world
         if world == 1:
             assert common.slot_mapping.data_ptr() == state.slots[1].data_ptr()

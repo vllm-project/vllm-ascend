@@ -13,9 +13,12 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import utils
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     SizedDict,
     as_kv_cache_tensors,
+    coalesce_adjacent_page_components,
     collect_configured_register_regions,
     ensure_zmq_recv,
     ensure_zmq_send,
+    get_global_kv_cache_groups,
+    get_group_distinct_specs,
     get_spec_dcp_rank,
     get_spec_dcp_size,
     group_concurrent_contiguous,
@@ -31,7 +34,7 @@ from .helpers import make_circular_spec, make_full_spec, make_kv_cache_tensor, m
 @pytest.mark.parametrize("sharded", [False, True])
 def test_spec_transfer_width_preserves_ordinary_dcp(ordinary_dcp_size, sharded):
     spec = replace(make_full_spec(), dcp_sharded=sharded)
-    assert get_spec_dcp_size(spec, ordinary_dcp_size) == (ordinary_dcp_size if sharded else 1)
+    assert get_spec_dcp_size(spec, ordinary_dcp_size, is_circular=False) == (ordinary_dcp_size if sharded else 1)
     assert get_spec_dcp_rank(spec, ordinary_dcp_rank=1, tp_rank=3) == 1
 
 
@@ -46,15 +49,20 @@ def test_transfer_width_follows_planned_spec_without_model_config(tp, enabled, s
         indexer_cp_size=tp if enabled else 1,
         dcp_sharded=sharded,
     )
-    assert get_spec_dcp_size(full, 1) == 1
-    assert get_spec_dcp_size(index, 1) == (tp if enabled else 1)
+    assert get_spec_dcp_size(full, 1, is_circular=False) == 1
+    assert get_spec_dcp_size(index, 1, is_circular=False) == (tp if enabled else 1)
     assert get_spec_dcp_rank(index, ordinary_dcp_rank=0, tp_rank=tp - 1) == (tp - 1 if enabled else 0)
     assert index.block_size == span and index.dcp_sharded is sharded
 
 
-@pytest.mark.parametrize("spec", [make_circular_spec(), make_sfa_indexer_spec(replication_size=4)])
-def test_transfer_width_keeps_circular_and_replicated_indexer_unsharded(spec):
-    assert get_spec_dcp_size(spec, 4) == 1
+def test_transfer_width_keeps_replicated_indexer_unsharded():
+    assert get_spec_dcp_size(make_sfa_indexer_spec(replication_size=4), 4, is_circular=False) == 1
+
+
+def test_transfer_width_uses_group_policy_before_legacy_layout_tags():
+    spec = replace(make_circular_spec(), dcp_sharded=True)
+    assert get_spec_dcp_size(spec, 4, is_circular=False) == 4
+    assert get_spec_dcp_size(make_full_spec(), 4, is_circular=True) == 1
 
 
 def test_as_kv_cache_tensors_normalizes_supported_inputs() -> None:
@@ -236,3 +244,84 @@ def test_zmq_retry_helpers_raise_after_limit(monkeypatch: pytest.MonkeyPatch) ->
         ensure_zmq_send(socket, b"request", "tcp://peer", max_retries=2)
     with pytest.raises(RuntimeError, match="Failed to receive"):
         ensure_zmq_recv(socket, "tcp://peer", max_retries=2)
+
+
+def test_coalesce_adjacent_page_components_merges_full_packed_pages_and_respects_boundaries() -> None:
+    assert coalesce_adjacent_page_components([]) == []
+    # Four byte-adjacent components [K | V | K_scale | V_scale] filling one 1088-byte page.
+    packed = [
+        (1000, 5000, 1088, 1088, 512),
+        (1512, 5512, 1088, 1088, 512),
+        (2024, 6024, 1088, 1088, 32),
+        (2056, 6056, 1088, 1088, 32),
+    ]
+    assert coalesce_adjacent_page_components(packed) == [(1000, 5000, 1088, 1088, 1088)]
+
+    # Partial adjacency: K and V are adjacent, K_scale sits in an independent contiguous bank.
+    mixed = [
+        (1000, 5000, 1024, 1024, 512),
+        (1512, 5512, 1024, 1024, 512),
+        (9000, 19000, 32, 32, 32),
+    ]
+    assert coalesce_adjacent_page_components(mixed) == [
+        (1000, 5000, 1024, 1024, 1024),
+        (9000, 19000, 32, 32, 32),
+    ]
+
+    # Gap on either peer prevents merging so out-of-band bytes are never overwritten.
+    gapped = [
+        (1000, 5000, 1088, 1088, 512),
+        (1528, 5528, 1088, 1088, 512),
+    ]
+    assert coalesce_adjacent_page_components(gapped) == gapped
+
+    # Different local vs. remote page strides still merge intra-page components when each peer's
+    # own component strides match; mismatched strides across components on the same peer do not.
+    differing_peer_strides = [
+        (1000, 5000, 1088, 2048, 512),
+        (1512, 5512, 1088, 2048, 512),
+    ]
+    assert coalesce_adjacent_page_components(differing_peer_strides) == [(1000, 5000, 1088, 2048, 1024)]
+    mismatched_component_strides = [
+        (1000, 5000, 1088, 2048, 512),
+        (1512, 5512, 1088, 1088, 512),
+    ]
+    assert coalesce_adjacent_page_components(mismatched_component_strides) == mismatched_component_strides
+
+    # Non-positive length or crossing page stride prevents merging.
+    overflow = [
+        (1000, 5000, 512, 512, 512),
+        (1512, 5512, 512, 512, 512),
+    ]
+    assert coalesce_adjacent_page_components(overflow) == overflow
+    zero_len = [(1000, 5000, 512, 512, 0), (1000, 5000, 512, 512, 512)]
+    assert coalesce_adjacent_page_components(zero_len) == zero_len
+
+
+@pytest.mark.parametrize("is_v035", [True, False])
+def test_group_distinct_specs_handles_empty_local_pp_group_across_vllm_versions(
+    monkeypatch: pytest.MonkeyPatch,
+    is_v035: bool,
+) -> None:
+    monkeypatch.setattr(utils, "vllm_version_is", lambda version: is_v035 and version == "0.35.0")
+    remote_spec = make_full_spec(block_size=16)
+    local_spec = make_full_spec(block_size=32)
+    if is_v035:
+        local_groups = [
+            SimpleNamespace(kv_cache_specs={}, distinct_specs=(remote_spec,)),
+            SimpleNamespace(kv_cache_specs={"l1": local_spec}, distinct_specs=(local_spec,)),
+        ]
+        kv_cache_config = SimpleNamespace(kv_cache_groups=local_groups)
+    else:
+        local_groups = [
+            SimpleNamespace(kv_cache_specs={}),
+            SimpleNamespace(kv_cache_specs={"l1": local_spec}),
+        ]
+        global_groups = (
+            SimpleNamespace(kv_cache_specs={"l0a": remote_spec, "l0b": remote_spec}),
+            SimpleNamespace(kv_cache_specs={"l1": local_spec}),
+        )
+        kv_cache_config = SimpleNamespace(kv_cache_groups=local_groups, global_kv_cache_groups=global_groups)
+
+    groups = get_global_kv_cache_groups(kv_cache_config)  # type: ignore[arg-type]
+    assert [get_group_distinct_specs(group) for group in groups] == [(remote_spec,), (local_spec,)]

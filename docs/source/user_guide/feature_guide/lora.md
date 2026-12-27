@@ -14,12 +14,26 @@ LoRA on vLLM-Ascend is supported on Atlas 300I Duo, Atlas A2, and Atlas A3.
 
 LoRA applies to both dense models and mixture-of-experts (MoE) models. The base model stays frozen. Each request selects an adapter by the `name` registered at startup. The current MoE support status is as follows:
 
-| MoE mode | Tensor parallel (AllGather) | Expert parallelism (All-to-All) |
+| MoE mode | Tensor parallel (AllGather) | Expert parallelism (AlltoAllV or AllGather) |
 | --- | --- | --- |
 | Non-quantized | Supported | Supported |
 | W8A8 dynamic quantization | Supported | Supported |
 
 Other MoE quantization methods, Fused MC2, and EPLB are not supported with LoRA.
+
+### LoRA with expert parallelism
+
+With `--enable-lora` and `--enable-expert-parallel`, expert parallelism (EP) uses AlltoAllV for eager and piecewise execution. Batches that run in `FULL` mode automatically use AllGather to avoid a host wait during graph capture. For example, `FULL_DECODE_ONLY` keeps AlltoAllV for eager prefill and uses AllGather for captured decode.
+
+For full-graph expert LoRA, use the following settings.
+
+- Set `--expert-placement-strategy linear` and leave `additional_config.mix_placement` disabled. Choose an EP size that divides the number of routed experts evenly.
+- Set the prefill context parallelism (PCP) size to 1 with `--prefill-context-parallel-size 1`.
+- Disable MoE sequence parallelism by leaving `additional_config.enable_flashcomm1` unset. If your environment sets `VLLM_ASCEND_ENABLE_FLASHCOMM1`, unset it as well.
+- Leave `--fully-sharded-loras` off.
+- Set `--data-parallel-size 1`. With one data parallel (DP) rank, tensor parallel (TP) ranks share the same token rows and combine expert contributions with AllReduce.
+
+For example, use `--tensor-parallel-size 2 --data-parallel-size 1 --enable-expert-parallel` for two EP ranks. Full-graph expert LoRA currently rejects multiple DP ranks because each rank knows only its own token-to-adapter mapping. Applying a local adapter slot to a remote token could select the wrong adapter.
 
 ## LoRA Parameters
 

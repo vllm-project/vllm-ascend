@@ -35,6 +35,7 @@ def _make_vllm_config(
     cudagraph_capture_sizes: list[int] | None = None,
     max_cudagraph_capture_size: int = 0,
     max_num_batched_tokens: int = 0,
+    max_num_seqs: int = 256,
     hidden_size: int = 2048,
     kv_connector: str | None = None,
     kv_role: str | None = None,
@@ -77,6 +78,7 @@ def _make_vllm_config(
         compilation_config=compilation_config,
         scheduler_config=SimpleNamespace(
             max_num_batched_tokens=max_num_batched_tokens,
+            max_num_seqs=max_num_seqs,
             recompute_scheduler_enable=recompute_scheduler_enable,
         ),
         kv_transfer_config=kv_transfer_config,
@@ -90,6 +92,7 @@ def _patch_select_moe_comm_method_deps(
     capacity: int = 128,
     ep_world_size: int = 8,
     enable_fused_mc2: int = 0,
+    megamoe_shared_expert_fusion: bool = False,
     deepgemm_mega_moe: bool = False,
     is_moe: bool = True,
 ):
@@ -102,8 +105,15 @@ def _patch_select_moe_comm_method_deps(
     monkeypatch.setattr(
         afc,
         "get_ascend_config",
-        lambda: SimpleNamespace(enable_fused_mc2=enable_fused_mc2),
+        lambda: SimpleNamespace(
+            enable_fused_mc2=enable_fused_mc2,
+            megamoe_shared_expert_fusion=megamoe_shared_expert_fusion,
+        ),
     )
+    # enable_fused_mc2=1 has no MegaMoe weights, whatever is installed.
+    monkeypatch.setattr(afc, "is_mega_moe_supported", lambda: False)
+    # Keep the selector tests independent of the host hardware profile.
+    monkeypatch.setattr(afc, "get_ascend_device_type", lambda: device_type)
 
 
 def test_set_mc2_tokens_capacity_without_cudagraph_aligns_per_tp_rank():
@@ -241,6 +251,30 @@ def test_is_decode_only_node_false_without_recompute_scheduler(monkeypatch):
     assert afc._is_decode_only_node(vllm_config) is False
 
 
+@pytest.mark.parametrize("device_type", [AscendDeviceType.A3, AscendDeviceType.A5])
+def test_lora_ep_only_switches_to_allgather_for_full_batches(monkeypatch, device_type):
+    _patch_select_moe_comm_method_deps(monkeypatch, device_type=device_type, ep_world_size=2)
+    capturing = False
+    monkeypatch.setattr(afc.torch.npu, "is_current_stream_capturing", lambda: capturing)
+    config = _make_vllm_config(tensor_parallel_size=2, world_size=2)
+    config.lora_config = SimpleNamespace()
+    config.model_config.enforce_eager = False
+    config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+
+    # The same engine can run eager prefill, captured decode and an eager
+    # batch outside the capture sizes. A previous FULL batch must not stick.
+    assert afc.select_moe_comm_method(1, config) == MoECommType.ALLTOALL
+    for mode, capturing, expected in (
+        (CUDAGraphMode.NONE, False, MoECommType.ALLTOALL),
+        (CUDAGraphMode.FULL, True, MoECommType.ALLGATHER),
+        (CUDAGraphMode.NONE, True, MoECommType.ALLGATHER),
+        (CUDAGraphMode.NONE, False, MoECommType.ALLTOALL),
+        (CUDAGraphMode.PIECEWISE, True, MoECommType.ALLTOALL),
+    ):
+        assert afc.select_moe_comm_method(1, config, cudagraph_runtime_mode=mode) == expected
+        assert afc.select_draft_moe_comm_routes(1, config, cudagraph_runtime_mode=mode) == (expected, {})
+
+
 def test_select_moe_comm_method_returns_none_for_non_moe(monkeypatch):
     _patch_select_moe_comm_method_deps(
         monkeypatch,
@@ -333,8 +367,8 @@ def test_select_moe_comm_method_a2_enable_fused_mc2(
 
 @pytest.mark.parametrize("cann_megamoe_available", [True, False])
 def test_select_moe_comm_method_a2_cann_megamoe_selection(monkeypatch, cann_megamoe_available):
-    # EP=48 is above the plain dispatch_ffn_combine bound (32), so only the
-    # MegaMoe capability branch can select FUSED_MC2 here.
+    # EP=48 exceeds the dispatch bound (32), so only the MegaMoe branch can
+    # select FUSED_MC2; keep the batch within the token bound.
     _patch_select_moe_comm_method_deps(
         monkeypatch,
         device_type=AscendDeviceType.A2,
@@ -343,10 +377,112 @@ def test_select_moe_comm_method_a2_cann_megamoe_selection(monkeypatch, cann_mega
         enable_fused_mc2=1,
     )
     monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: cann_megamoe_available)
-    vllm_config = _make_vllm_config(world_size=48, num_experts=128, quant_type="w4a8")
+    vllm_config = _make_vllm_config(world_size=48, num_experts=128, quant_type="w4a8", max_num_seqs=8192)
 
     expected = MoECommType.FUSED_MC2 if cann_megamoe_available else MoECommType.ALLGATHER
     assert afc.select_moe_comm_method(4097, vllm_config) == expected
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "ep_world_size", "expected"),
+    [
+        (256, 8, MoECommType.FUSED_MC2),
+        (4097, 8, MoECommType.ALLGATHER),
+        (4097, 48, MoECommType.ALLGATHER),
+    ],
+)
+def test_select_moe_comm_method_a2_token_gate(monkeypatch, num_tokens, ep_world_size, expected):
+    # Within the bound -> MegaMoe; above it the batch falls through to the
+    # non-fused policy at any EP size, and the plain dispatch branch is
+    # reserved for the enable_fused_mc2=1 case without MegaMoe.
+    _patch_select_moe_comm_method_deps(
+        monkeypatch,
+        device_type=AscendDeviceType.A2,
+        capacity=128,
+        ep_world_size=ep_world_size,
+        enable_fused_mc2=1,
+    )
+    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: True)
+    vllm_config = _make_vllm_config(world_size=ep_world_size, num_experts=128, quant_type="w4a8", max_num_seqs=256)
+
+    assert afc.select_moe_comm_method(num_tokens, vllm_config) == expected
+
+
+def test_select_moe_comm_method_a2_plain_dispatch_above_token_bound(monkeypatch):
+    # Without MegaMoe weights, enable_fused_mc2=1 keeps dispatch_ffn_combine
+    # for large batches when EP <= 32. This is the pre-gate behavior and is
+    # distinct from the token-gated MegaMoe path.
+    _patch_select_moe_comm_method_deps(
+        monkeypatch,
+        device_type=AscendDeviceType.A2,
+        capacity=128,
+        ep_world_size=8,
+        enable_fused_mc2=1,
+    )
+    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: False)
+    vllm_config = _make_vllm_config(world_size=8, num_experts=128, quant_type="w4a8", max_num_seqs=256)
+
+    assert afc.select_moe_comm_method(4097, vllm_config) == MoECommType.FUSED_MC2
+
+
+def test_select_moe_comm_method_a2_shared_expert_fusion_ignores_token_gate(monkeypatch):
+    # enable_fused_mc2=3 (shared-expert fusion) must keep the same comm method
+    # for every batch size, so torch.compile never specializes the graph on a
+    # batch-size-dependent shared-expert branch.
+    _patch_select_moe_comm_method_deps(
+        monkeypatch,
+        device_type=AscendDeviceType.A2,
+        capacity=128,
+        ep_world_size=48,
+        enable_fused_mc2=1,
+        megamoe_shared_expert_fusion=True,
+    )
+    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: True)
+    vllm_config = _make_vllm_config(world_size=48, num_experts=128, quant_type="w4a8", max_num_seqs=256)
+
+    assert afc.select_moe_comm_method(4097, vllm_config) == MoECommType.FUSED_MC2
+
+
+def test_should_run_megamoe_for_batch_token_gate(monkeypatch):
+    # Bound is max_num_seqs without speculation and max_num_seqs * (1 + k) with MTP.
+    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: True)
+    monkeypatch.setattr(afc, "get_ascend_device_type", lambda: AscendDeviceType.A2)
+    vllm_config = _make_vllm_config(max_num_seqs=256)
+
+    assert afc.should_run_megamoe_for_batch(256, vllm_config) is True
+    assert afc.should_run_megamoe_for_batch(257, vllm_config) is False
+    assert afc.should_run_megamoe_for_batch(None, vllm_config) is False
+
+    vllm_config.speculative_config = SimpleNamespace(num_speculative_tokens=4)
+    assert afc.should_run_megamoe_for_batch(1280, vllm_config) is True
+    assert afc.should_run_megamoe_for_batch(1281, vllm_config) is False
+
+    # A3 and A5 keep the fused operator for every batch.
+    for device_type in (AscendDeviceType.A3, AscendDeviceType.A5):
+        monkeypatch.setattr(afc, "get_ascend_device_type", lambda device_type=device_type: device_type)
+        assert afc.should_run_megamoe_for_batch(4097, vllm_config) is True
+
+    # A KV connector (PD disaggregation or a transfer feature) restores the
+    # upstream all-batch behavior on A2.
+    monkeypatch.setattr(afc, "get_ascend_device_type", lambda: AscendDeviceType.A2)
+    connector_config = _make_vllm_config(max_num_seqs=256, kv_connector="llm_datadist", kv_role="kv_consumer")
+    assert afc.should_run_megamoe_for_batch(4097, connector_config) is True
+
+
+def test_should_run_megamoe_for_batch_shared_expert_fusion(monkeypatch):
+    # Shared-expert fusion (enable_fused_mc2=3) bypasses the token gate so the
+    # compiled graph keeps a single shared-expert code path across batches.
+    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: True)
+    monkeypatch.setattr(afc, "get_ascend_device_type", lambda: AscendDeviceType.A2)
+    monkeypatch.setattr(
+        afc,
+        "get_ascend_config",
+        lambda: SimpleNamespace(enable_fused_mc2=1, megamoe_shared_expert_fusion=True),
+    )
+    vllm_config = _make_vllm_config(max_num_seqs=256)
+
+    assert afc.should_run_megamoe_for_batch(256, vllm_config) is True
+    assert afc.should_run_megamoe_for_batch(4097, vllm_config) is True
 
 
 @pytest.mark.parametrize(

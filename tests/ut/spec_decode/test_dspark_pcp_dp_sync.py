@@ -22,65 +22,35 @@ from vllm_ascend.worker.v2 import attn_utils
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
 
-@pytest.mark.parametrize("embedding_tp,lmhead_tp", [(False, False), (True, False), (False, True), (True, True)])
-@pytest.mark.parametrize("skip_drafts", [False, True, None])
-@pytest.mark.parametrize("is_profile,sync_present", [(False, True), (True, True), (False, False)])
-def test_dspark_vocab_tp_agrees_on_query_pass(
-    monkeypatch, embedding_tp, lmhead_tp, skip_drafts, is_profile, sync_present
-):
+@pytest.mark.parametrize(
+    "force,tp,skip_drafts,local_k,expected",
+    [
+        (True, None, None, 0, None),
+        (True, "lmhead", True, 0, None),
+        (False, "embedding", False, 0, None),
+        (False, "lmhead", True, None, 0),
+        (False, None, True, 3, 3),
+        (False, "lmhead", None, 0, 0),
+    ],
+)
+def test_dspark_vocab_tp_agrees_on_query_pass(monkeypatch, force, tp, skip_drafts, local_k, expected):
     spec = object.__new__(module.AscendDSparkSpeculator)
+    spec.model_state = SimpleNamespace(force_draft=force)
     spec.pcp_manager = None
-    spec.use_dcp = False
-    spec.draft_logits = None
-    spec.input_buffers = SimpleNamespace(positions=torch.zeros(4, dtype=torch.int64))
-    spec.max_num_tokens = 4
-    spec.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace())
-    batch = SimpleNamespace(num_reqs=1, is_prefilling_np=np.zeros(1, dtype=np.bool_))
-    # A missing field is the supported release lane's pre-skip_drafts state.
-    sync = SimpleNamespace(num_reqs=1)
-    if skip_drafts is not None:
-        sync.skip_drafts = skip_drafts
-    monkeypatch.setattr(module, "embedding_tp_enable", lambda: embedding_tp)
-    monkeypatch.setattr(module, "lmhead_tp_enable", lambda: lmhead_tp)
-    monkeypatch.setattr(module, "build_attn_metadata_wrapper", nullcontext)
-    monkeypatch.setattr(module, "build_attn_metadata_factory", lambda *a, **k: nullcontext())
-    monkeypatch.setattr(module.AscendDSparkSpeculator, "attn_vllm_config", property(lambda self: self.vllm_config))
-    query_passes = []
-    forwarded_k = []
-
-    def parent(self, *args, **kwargs):
-        # Upstream only skips the query branch for exactly K=0.
-        forwarded_k.append(kwargs["num_speculative_tokens"])
-        query_passes.append(kwargs["num_speculative_tokens"] != 0)
-        return torch.zeros(1, 3, dtype=torch.int64)
-
-    monkeypatch.setattr(DSparkSpeculator, "propose", parent)
-    applies = (embedding_tp or lmhead_tp) and sync_present and not is_profile
-    # Exercise active K0, active K3, and idle arguments against the shared
-    # decision, including when it overrides a caller's local default.
-    peers = [(0, False), (3, False), (None, True)]
-    for local_k, dummy in peers:
-        spec.propose(
-            batch,
-            {},
-            {},
-            torch.empty(0),
-            None,
-            *[torch.empty(0) for _ in range(6)],
-            dp_sync_state=sync if sync_present else None,
-            dummy_run=dummy,
-            is_profile=is_profile,
-            num_speculative_tokens=local_k,
-        )
-    expected_k: list[int | None] = ([0, 0, 0] if skip_drafts is True else [None, 3, None]) if applies else [0, 3, None]
-    assert forwarded_k == expected_k
-    assert query_passes == [k != 0 for k in expected_k]
+    monkeypatch.setattr(module, "embedding_tp_enable", lambda: tp == "embedding")
+    monkeypatch.setattr(module, "lmhead_tp_enable", lambda: tp == "lmhead")
+    propose = Mock()
+    monkeypatch.setattr(DSparkSpeculator, "propose", propose)
+    sync = None if skip_drafts is None else SimpleNamespace(skip_drafts=skip_drafts)
+    spec.propose(*([None] * 11), dp_sync_state=sync, dummy_run=local_k is None, num_speculative_tokens=local_k)
+    assert propose.call_args.kwargs["num_speculative_tokens"] == expected
 
 
 @pytest.mark.parametrize("pcp_enabled", [False, True])
 @pytest.mark.parametrize("is_profile", [False, True])
 def test_dspark_global_requests_do_not_reuse_local_pcp_dp_capacity(monkeypatch, pcp_enabled, is_profile):
     spec = object.__new__(module.AscendDSparkSpeculator)
+    spec.model_state = object.__new__(AscendModelState)
     spec.pcp_manager = object.__new__(pcp_module.AscendPCPManager) if pcp_enabled else None
     spec.draft_logits = None
     spec.enable_adaptive_verification = False
@@ -137,6 +107,7 @@ def test_dspark_global_requests_do_not_reuse_local_pcp_dp_capacity(monkeypatch, 
 @pytest.mark.parametrize("logits_kind", ["none", "cache"])
 def test_dspark_syncs_finished_proposals_once_across_runner_versions(monkeypatch, pcp_enabled, dummy_run, logits_kind):
     spec = object.__new__(module.AscendDSparkSpeculator)
+    spec.model_state = object.__new__(AscendModelState)
     spec.pcp_manager = object.__new__(pcp_module.AscendPCPManager) if pcp_enabled else None
     spec.enable_adaptive_verification = False
     spec.use_dcp = False

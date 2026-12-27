@@ -19,7 +19,8 @@ from vllm_ascend.device.hardware_profile import HardwareCapability
 
 def _selector_impl(**attrs):
     impl = AscendMLAImpl.__new__(AscendMLAImpl)
-    impl.__dict__.update(attrs)
+    impl.sliding_window = None
+    vars(impl).update(attrs)
     return impl
 
 
@@ -69,7 +70,8 @@ def test_flashmla_module_precheck_skips_absent_cann_import(monkeypatch):
         flashmla._has_flashmla_module.cache_clear()
 
 
-def test_flashmla_selection_requires_operator_and_supported_mla_config(monkeypatch):
+@pytest.mark.parametrize("num_heads", (16, 32))
+def test_flashmla_selection_requires_operator_and_supported_mla_config(monkeypatch, num_heads):
     config = SimpleNamespace(
         speculative_config=None,
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
@@ -98,18 +100,36 @@ def test_flashmla_selection_requires_operator_and_supported_mla_config(monkeypat
 
     assert AscendMLAImpl._can_use_flashmla(impl)
 
+    monkeypatch.setattr(mla_v1, "enable_sfa", lambda _config: True)
+    assert not AscendMLAImpl._can_use_flashmla(impl)
+    config.speculative_config = SimpleNamespace(method="dspark")
+    assert AscendMLAImpl._can_use_flashmla(impl)
+    impl.sliding_window = 2048
+    config.parallel_config.decode_context_parallel_size = 8
+    assert not AscendMLAImpl._can_use_flashmla(impl)
+    config.parallel_config.decode_context_parallel_size = 1
+    impl.sliding_window = None
+    config.speculative_config = None
+    monkeypatch.setattr(mla_v1, "enable_sfa", lambda _config: False)
+
     monkeypatch.setattr(mla_v1, "get_flashmla_ops", lambda: None)
     assert not AscendMLAImpl._can_use_flashmla(impl)
 
     monkeypatch.setattr(mla_v1, "get_flashmla_ops", lambda: (lambda: None, lambda: None))
     assert AscendMLAImpl._can_use_flashmla(impl)
 
+    config.use_v2_model_runner = True
+    impl.num_heads = num_heads
+    assert AscendMLAImpl._can_use_flashmla(impl)
+    impl.use_pcp = True
+    assert not AscendMLAImpl._can_use_flashmla(impl)
+    impl.use_pcp = False
     impl.num_heads = 48
     assert not AscendMLAImpl._can_use_flashmla(impl)
 
     impl.num_heads = 8
     config.parallel_config.decode_context_parallel_size = 2
-    assert not AscendMLAImpl._can_use_flashmla(impl)
+    assert AscendMLAImpl._can_use_flashmla(impl)
 
     config.parallel_config.decode_context_parallel_size = 8
     assert AscendMLAImpl._can_use_flashmla(impl)
@@ -249,6 +269,10 @@ def test_flashmla_dspark_target_model_gate(monkeypatch, dcp_size, pcp_size, mode
     assert not AscendMLAImpl._can_use_flashmla(impl)
 
 
+def _band_flashmla_api(*, win_left=-1, win_right=-1):
+    return win_left, win_right
+
+
 def test_flashmla_window_requires_a5_and_flashmla_ops(monkeypatch):
     config = SimpleNamespace(
         speculative_config=SimpleNamespace(method="dflash"),
@@ -280,7 +304,9 @@ def test_flashmla_window_requires_a5_and_flashmla_ops(monkeypatch):
         ),
     )
     monkeypatch.setattr(mla_v1, "use_component_major_mla_pd_layout", lambda _: True)
-    monkeypatch.setattr(mla_v1, "get_flashmla_ops", lambda: (object(), object()) if ops_available else None)
+    monkeypatch.setattr(
+        mla_v1, "get_flashmla_ops", lambda: (_band_flashmla_api, _band_flashmla_api) if ops_available else None
+    )
 
     assert impl._can_use_flashmla()
     impl.sliding_window = 1024

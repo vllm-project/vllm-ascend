@@ -1,0 +1,1336 @@
+# Base: https://github.com/vllm-project/vllm/blob/65e3fb3084bb90f48282fb451ad2c28285c79b9d/recipes/models/zai-org/GLM-5.4.yaml
+meta:
+  hardware:
+    ascend_950dt: supported
+    ascend_910c: supported
+    ascend_910b: supported
+
+hardware_notes:
+  ascend_950dt:
+    title: 950DT MXFP8, 1M PD
+    body: >-
+      Select the 950DT MXFP8 1M PD preset and keep Ascend Store · Memcache selected.
+      This is a reference deployment. For production, use MindIE Motor with vLLM Ascend.
+      Baseline, Simple and Off do not use the required Ascend PD configuration.
+    link:
+      label: Open the 950DT MXFP8 1M PD preset
+      href: '?hardware=ascend_950dt&strategy=pd_cluster&preset=ascend_950dt_mxfp8_1m_pd'
+  ascend_910c:
+    title: A3 W8A8, 1M PD
+    body: >-
+      Select the A3 W8A8 1M PD preset and keep Ascend Store · Memcache selected.
+      This is a reference deployment. For production, use MindIE Motor with vLLM Ascend.
+      Baseline, Simple and Off do not use the required Ascend PD configuration.
+      Set LOCAL_MEDIA_DIR to the same absolute path on all four engine hosts before starting Docker.
+    link:
+      label: Open the A3 W8A8 1M PD preset
+      href: '?hardware=ascend_910c&variant=ascend_w8a8&strategy=pd_cluster&preset=ascend_a3_w8a8_1m_pd'
+  ascend_910b:
+    title: A2 W8A8, 1M text-only PD
+    body: >-
+      Select the A2 W8A8 1M PD preset with Ascend Store · Memcache.
+      Baseline, Simple and Off do not use this configuration.
+      Use eight engine hosts and a separate router on an isolated network.
+      A new pool clears the configured SSD on every LocalService start.
+      Use only dedicated, empty, unmounted cache devices.
+    link:
+      label: Open the A2 W8A8 1M PD preset
+      href: '?hardware=ascend_910b&variant=ascend_w8a8&strategy=pd_cluster&preset=ascend_a2_w8a8_1m_pd'
+
+strategy_hardware:
+  single_node_tp: {npu: unsupported}
+  single_node_dep: {npu: unsupported}
+  multi_node_tp: {npu: unsupported}
+  multi_node_dep: {npu: unsupported}
+  pd_cluster: {ascend_950dt: supported, ascend_910c: supported, ascend_910b: supported}
+
+strategy_min_gpus:
+  ascend_950dt: {pd_cluster: 32}
+  ascend_910c: {pd_cluster: 64}
+  ascend_910b: {pd_cluster: 64}
+
+features:
+  spec_decoding:
+    modes:
+      mtp:
+        hardware_overrides:
+          ascend_910c:
+            # Role overrides set the draft token count and keep metrics on Decode only.
+            args:
+              - --speculative-config
+              - '{"method":"mtp","num_speculative_tokens":3}'
+              - --per-request-spec-decode-metrics
+              - detailed
+          ascend_910b:
+            args:
+              - --speculative-config
+              - '{"method":"mtp","num_speculative_tokens":3}'
+      dflash:
+        hardware: {npu: unsupported}
+
+variants:
+  default:
+    supported_hardware: [ascend_950dt]
+    hardware_overrides:
+      ascend_950dt:
+        docker_image: quay.io/ascend/vllm-ascend:glm5.4-a5
+        docker_ub: true
+        docker_serve_command: vllm serve
+        install:
+          pip: false
+          docker:
+            note: Use the published GLM-5.4 image for 950DT.
+
+  ascend_w8a8:
+    model_id: Eco-Tech/GLM-5.4-w8a8
+    hub: modelscope
+    label: W8A8 (Ascend)
+    description: Use the ModelScope W8A8 QuaRot checkpoint with INT8 KV and indexer caches.
+    precision: int8
+    # Estimate for 754B parameters at one byte each plus 20% headroom.
+    vram_minimum_gb: 905
+    supported_hardware: [ascend_910c, ascend_910b]
+    supported_frontends: [python]
+    supported_features: [spec_decoding]
+    install:
+      pip: false
+      docker:
+        note: Use the GLM-5.4 image for your hardware (glm5.4-a3 for A3 or glm5.4 for A2).
+    hardware_overrides:
+      ascend_910c:
+        docker_image: quay.io/ascend/vllm-ascend:glm5.4-a3
+        docker_serve_command: vllm serve
+      ascend_910b:
+        docker_image: quay.io/ascend/vllm-ascend:glm5.4
+        docker_serve_command: vllm serve
+
+presets:
+  ascend_950dt_mxfp8_1m_pd:
+    label: 950DT MXFP8 1M PD with MemCache and HiSparse
+    hardware: ascend_950dt
+    strategy: pd_cluster
+    variants: [default]
+    workload: Two Prefill and two Decode hosts with 8 NPUs each, plus a separate layerwise proxy.
+    runbook: >-
+      Create or reuse one engine container on each of P0, P1, D0 and D1. Skip the proxy host.
+      For production, use MindIE Motor with vLLM Ascend.
+      Follow the Guide to load the runtime in each shell before starting the DRAM pool.
+      For an existing pool, export MMC_LOCAL_CONFIG_PATH in each Pool Service check shell on P0 and P1.
+      Run one multi-port vLLM command on each Decode host for eight local ranks on ports 8000 to 8007.
+    router_port: 8000
+    select:
+      frontend: python
+      pd_router: ascend
+      pd_connector: mooncake_ascend
+      kv_offload: ascend_store_memcache
+      features: {tool_calling: true, reasoning: true, spec_decoding: mtp}
+    pd_launch:
+      hosts: [p0, p1, d0, d1, proxy]
+      proxy: {host: proxy, bind: $HOST_PROXY, mode: layerwise}
+      setup_url: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.4.html#glm54-1m-950dt
+      memcache_storage: dram
+      container:
+        name: glm54-1m
+        shm_size: 1g
+        note: >-
+          Run only on P0, P1, D0 and D1. Skip the separate proxy host.
+          If a compatible glm54-1m container is running, skip docker run and use docker exec -it glm54-1m bash.
+          Keep any existing pool services running.
+          Set MEMCACHE_CONFIG_DIR to a local absolute directory on each engine host.
+          Check the UB devices and mounts. Follow the Guide to initialize each container shell.
+        host_prep: mkdir -p "${MEMCACHE_CONFIG_DIR}"
+        reuse_host_prep: test -d "${MEMCACHE_CONFIG_DIR}"
+        volumes:
+          - ${MEMCACHE_CONFIG_DIR}:${MEMCACHE_CONFIG_DIR}
+        passthrough_env: [MEMCACHE_CONFIG_DIR]
+      pool_config:
+        - id: meta
+          label: mmc-meta.conf
+          host: p0
+          path: ${MEMCACHE_CONFIG_DIR}/mmc-meta.conf
+          memcache_template: false
+          text: |
+            ock.mmc.meta_service_url = tcp://${HOST_P0}:39100
+            ock.mmc.meta_service.config_store_url = tcp://${HOST_P0}:39101
+            ock.mmc.meta_service.metrics_url = http://${HOST_P0}:39102
+            ock.mmc.meta.ha.enable = false
+            ock.mmc.log_level = info
+        - id: local
+          label: mmc-local.conf
+          roles: [prefill]
+          path: ${MMC_LOCAL_CONFIG_PATH}
+          memcache_template: false
+          text: |
+            ock.mmc.log_level = info
+
+            ock.mmc.meta_service_url = tcp://${HOST_P0}:39100
+            ock.mmc.local_service.config_store_url = tcp://${HOST_P0}:39101
+
+            ock.mmc.local_service.world_size = 256
+            ock.mmc.local_service.protocol = device_urma
+            ock.mmc.local_service.dram.size = 64GB
+            ock.mmc.local_service.max.dram.size = 1024GB
+            ock.mmc.local_service.storage.enabled = false
+      pool_service:
+        - id: metaservice
+          label: MetaService
+          host: p0
+          ready_when: Wait for the metadata and configuration store endpoints on P0 (39100 and 39101).
+          command: |-
+            set -eu
+            export MMC_META_CONFIG_PATH="${MEMCACHE_CONFIG_DIR}/mmc-meta.conf"
+            python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
+      unset_env:
+        - http_proxy
+        - https_proxy
+        - ftp_proxy
+        - all_proxy
+        - HTTP_PROXY
+        - HTTPS_PROXY
+        - FTP_PROXY
+        - ALL_PROXY
+        - VLLM_CACHE_ROOT
+        - VLLM_KV_CACHE_LAYOUT
+        - HCCL_INTRA_ROCE_ENABLE
+        - VLLM_PP_LAYER_PARTITION
+      stages:
+        - start: [p0, p1, d0, d1]
+          wait: http_ready
+        - start: [proxy]
+    args:
+      - --served-model-name
+      - glm54
+      - --host
+      - '0.0.0.0'
+      - --distributed-executor-backend
+      - mp
+      - --data-parallel-backend
+      - mp
+      - --block-size
+      - '128'
+      - --cp-kv-cache-interleave-size
+      - '128'
+      - --quantization
+      - mxfp8
+      - --kv-cache-dtype
+      - fp8
+      - --max-model-len
+      - '1048576'
+      - --enable-chunked-prefill
+      - --skip-mm-profiling
+    env:
+      VLLM_WORKER_MULTIPROC_METHOD: spawn
+      GLOO_SOCKET_IFNAME: $IFACE_NAME
+      TP_SOCKET_IFNAME: $IFACE_NAME
+      HCCL_SOCKET_IFNAME: $IFACE_NAME
+      HCCL_CONNECT_TIMEOUT: '1800'
+      ASCEND_LOCAL_COMM_RES: '{"version": "1.3"}'
+      PYTHONUNBUFFERED: '1'
+      VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT: '1800'
+      QLI_V2_S1_FP32_QK: '1'
+      GLM54_PD_PAGEABLE_STAGING: '1'
+      PROMETHEUS_MULTIPROC_DIR: '/dev/shm/vllm_metrics'
+      PYTHONHASHSEED: '0'
+    json_args:
+      --limit-mm-per-prompt: {image: 1, video: 0}
+    roles:
+      prefill:
+        nodes: 2
+        parallelism: dep
+        tp: 1
+        dp: 2
+        pcp: 8
+        data_parallel_lb: internal
+        rank_arg: start_rank
+        processes:
+          - id: p0
+            host: p0
+            devices: [0, 1, 2, 3, 4, 5, 6, 7]
+            dp_start: 0
+            local_dp: 1
+            http_port: 8000
+            # The role adds the shared connector tree to each process-specific engine ID.
+            args: [--api-server-count, '1', --kv-transfer-config, '{"engine_id": "glm54-1m-p0"}']
+          - id: p1
+            host: p1
+            devices: [0, 1, 2, 3, 4, 5, 6, 7]
+            dp_start: 1
+            local_dp: 1
+            http_port: 8000
+            headless: true
+            args: [--kv-transfer-config, '{"engine_id": "glm54-1m-p1"}']
+        args:
+          - --data-parallel-rpc-port
+          - '29564'
+          - --max-num-seqs
+          - '32'
+          - --max-num-batched-tokens
+          - '16384'
+          - --enforce-eager
+          - --gpu-memory-utilization
+          - '0.9'
+          - --enable-prefix-caching
+        env:
+          MMC_LOCAL_CONFIG_PATH: $MMC_LOCAL_CONFIG_PATH
+          HCCL_BUFFSIZE: '1024'
+          HCCL_EXEC_TIMEOUT: '3600'
+          VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '4200'
+          OMP_NUM_THREADS: '1'
+          ASCEND_PROCESS_LOG_PATH: $RUN_DIR/plog
+        json_args:
+          --speculative-config: {num_speculative_tokens: 1, method: deepseek_mtp, enforce_eager: false, quantization: mxfp8}
+          --kv-transfer-config:
+            kv_connector: MultiConnector
+            kv_role: kv_producer
+            kv_port: 30100
+            kv_load_failure_policy: fail
+            kv_connector_extra_config:
+              connectors:
+                - kv_connector: MooncakeConnectorV2
+                  kv_role: kv_producer
+                  kv_port: 29100
+                  kv_connector_extra_config:
+                    transfer_backend: memfabric
+                    memfabric_transfer_protocol: device_urma
+                    use_layerwise: true
+                    prefill: {dp_size: 2, pp_size: 1, pcp_size: 8, dcp_size: 1, tp_size: 1}
+                    decode: {dp_size: 16, pp_size: 1, pcp_size: 1, dcp_size: 1, tp_size: 1}
+                - kv_connector: AscendStoreConnector
+                  kv_role: kv_producer
+                  kv_connector_extra_config:
+                    backend: memcache
+                    lookup_rpc_port: '1550'
+                    use_layerwise: true
+                    layerwise_num_shared_buffers: 4
+                    layerwise_prefetch_layers: 3
+                    layerwise_independent_layers: [0]
+          --additional-config:
+            ascend_fusion_config:
+              fusion_ops_two_bank_mla: false
+              fusion_ops_catlass_qsfa: true
+              fusion_ops_catlass_qsmla_csa: true
+              fusion_ops_catlass_qli: true
+            enable_cpu_binding: 'True'
+            enable_flashcomm1: true
+            enable_fused_mc2: 3
+            megamoe_backend: cann
+            enable_pcp_o_proj_weight_sharding: false
+            multistream_overlap_shared_expert: false
+            enable_shared_expert_dp: true
+          --attention-config:
+            indexer_kv_dtype: mxfp8
+
+      decode:
+        nodes: 2
+        parallelism: dep
+        tp: 1
+        dp: 16
+        rank_arg: start_rank
+        processes:
+          - id: d0
+            host: d0
+            devices: [0, 1, 2, 3, 4, 5, 6, 7]
+            dp_start: 0
+            local_dp: 8
+            http_port: 8000
+            http_ports: [8000, 8001, 8002, 8003, 8004, 8005, 8006, 8007]
+          - id: d1
+            host: d1
+            devices: [0, 1, 2, 3, 4, 5, 6, 7]
+            dp_start: 8
+            local_dp: 8
+            http_port: 8000
+            http_ports: [8000, 8001, 8002, 8003, 8004, 8005, 8006, 8007]
+        args:
+          - --data-parallel-rpc-port
+          - '16600'
+          - --max-num-seqs
+          - '60'
+          - --max-num-batched-tokens
+          - '360'
+          - --gpu-memory-utilization
+          - '0.92'
+        env:
+          ASCEND_PROCESS_LOG_PATH: $RUN_DIR/plog
+          HCCL_DFS_CONFIG: 'task_exception:off,inconsistent_check:off'
+          VLLM_ASCEND_DP_ALLREDUCE_ON_NPU: '1'
+          HCCL_ALGO: 'level0:fullmesh'
+          VLLM_RPC_TIMEOUT: '3600000'
+          VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '30000'
+          HCCL_EXEC_TIMEOUT: '1800'
+          HCCL_BUFFSIZE: '1800'
+          OMP_PROC_BIND: 'false'
+          OMP_NUM_THREADS: '10'
+          PYTORCH_NPU_ALLOC_CONF: 'pinned_mem_register:True'
+          TASK_QUEUE_ENABLE: '1'
+          VLLM_USE_FASTOKENS: '1'
+          VLLM_DISABLE_COMPILE_CACHE: '1'
+        json_args:
+          --speculative-config: {num_speculative_tokens: 5, method: deepseek_mtp, enforce_eager: false, quantization: mxfp8}
+          --kv-transfer-config:
+            kv_connector: MultiConnector
+            kv_role: kv_consumer
+            kv_port: 30800
+            kv_connector_extra_config:
+              # Move the default connector topology into the Mooncake child.
+              prefill: null
+              decode: null
+              connectors:
+                - kv_connector: HiSparseConnector
+                  kv_role: kv_consumer
+                  kv_connector_extra_config:
+                    host_pool_gib: 60
+                    tp_shared_pool: false
+                - kv_connector: MooncakeConnectorV2
+                  kv_role: kv_consumer
+                  kv_port: 30800
+                  kv_connector_extra_config:
+                    transfer_backend: memfabric
+                    memfabric_transfer_protocol: device_urma
+                    use_layerwise: true
+                    prefill: {dp_size: 2, tp_size: 1, pp_size: 1, pcp_size: 8, dcp_size: 1}
+                    decode: {dp_size: 16, tp_size: 1, pp_size: 1, pcp_size: 1, dcp_size: 1}
+          --attention-config:
+            indexer_kv_dtype: mxfp8
+            hisparse_config:
+              eager_host_mirror: true
+          --additional-config:
+            ascend_fusion_config:
+              fusion_ops_two_bank_mla: false
+              fusion_ops_catlass_qsfa: true
+              fusion_ops_catlass_qsmla_csa: true
+              fusion_ops_catlass_qli: true
+            finegrained_tp_config:
+              lmhead_tensor_parallel_size: 8
+            weight_nz_mode: 1
+            enable_cpu_binding: 'True'
+            ascend_compilation_config:
+              enable_npugraph_ex: true
+              enable_static_kernel: false
+              enable_super_kernel: false
+            recompute_scheduler_enable: 'True'
+            multistream_overlap_shared_expert: 'True'
+            enable_mlapo: true
+            enable_shared_expert_dp: true
+
+  ascend_a3_w8a8_1m_pd:
+    label: A3 W8A8 1M PD with MemCache and HiSparse
+    hardware: ascend_910c
+    strategy: pd_cluster
+    variants: [ascend_w8a8]
+    workload: Two Prefill and two Decode hosts with 16 NPUs each, plus a separate layerwise proxy.
+    runbook: >-
+      Create or reuse one engine container on each of P0, P1, D0 and D1. Skip the proxy host.
+      For production, use MindIE Motor with vLLM Ascend.
+      Follow the Guide to load the runtime in each shell before starting the DRAM pool.
+      For an existing pool, export MMC_LOCAL_CONFIG_PATH in each Pool Service check shell on P0 and P1.
+      Export the same absolute LOCAL_MEDIA_DIR path on all four engine hosts before starting Docker.
+      Start MetaService on P0 and the two standalone providers on P0 and P1 for a new pool.
+      Only P0 and D0 expose HTTP.
+    router_port: 8000
+    select:
+      frontend: python
+      pd_router: ascend
+      pd_connector: mooncake_ascend
+      kv_offload: ascend_store_memcache
+      features: {spec_decoding: mtp}
+    pd_launch:
+      hosts: [p0, p1, d0, d1, proxy]
+      proxy: {host: proxy, bind: $HOST_PROXY, mode: layerwise}
+      setup_url: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.4.html#glm54-1m-a3
+      memcache_storage: dram
+      memcache_client_only: true
+      container:
+        name: glm54-1m
+        shm_size: 1g
+        note: >-
+          Run only on P0, P1, D0 and D1. Skip the separate proxy host.
+          If a compatible glm54-1m container is running, skip docker run and use docker exec -it glm54-1m bash.
+          Keep any existing pool services running.
+          Set MEMCACHE_CONFIG_DIR to a local absolute directory on each engine host.
+          Export LOCAL_MEDIA_DIR on the host before running Docker.
+          Follow the Guide to initialize each container shell.
+        host_prep: mkdir -p "${MEMCACHE_CONFIG_DIR}"
+        reuse_host_prep: test -d "${MEMCACHE_CONFIG_DIR}"
+        volumes:
+          - ${MEMCACHE_CONFIG_DIR}:${MEMCACHE_CONFIG_DIR}
+          - ${LOCAL_MEDIA_DIR}:${LOCAL_MEDIA_DIR}:ro
+          - /etc/hccn.conf:/etc/hccn.conf:ro
+          - /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool:ro
+        passthrough_env: [MEMCACHE_CONFIG_DIR, LOCAL_MEDIA_DIR]
+      pool_config:
+        - id: meta
+          label: mmc-meta.conf
+          host: p0
+          path: ${MEMCACHE_CONFIG_DIR}/mmc-meta.conf
+          memcache_template: false
+          text: |
+            ock.mmc.meta_service_url = tcp://${HOST_P0}:24182
+            ock.mmc.meta_service.config_store_url = tcp://${HOST_P0}:24183
+            ock.mmc.meta_service.metrics_url = http://${HOST_P0}:24184
+            ock.mmc.meta.ha.enable = false
+            ock.mmc.log_level = info
+        - id: local
+          label: mmc-local.conf
+          roles: [prefill]
+          path: ${MMC_LOCAL_CONFIG_PATH}
+          memcache_template: false
+          text: |
+            ock.mmc.log_level = info
+
+            ock.mmc.meta_service_url = tcp://${HOST_P0}:24182
+            ock.mmc.local_service.config_store_url = tcp://${HOST_P0}:24183
+
+            ock.mmc.local_service.world_size = 256
+            ock.mmc.local_service.protocol = device_sdma
+            ock.mmc.local_service.dram.size = 0GB
+            ock.mmc.local_service.max.dram.size = 1024GB
+            ock.mmc.local_service.storage.enabled = false
+        - id: provider
+          label: mmc-standalone.conf
+          roles: [prefill]
+          path: ${MEMCACHE_CONFIG_DIR}/mmc-standalone.conf
+          memcache_template: false
+          text: |
+            ock.mmc.log_level = info
+
+            ock.mmc.meta_service_url = tcp://${HOST_P0}:24182
+            ock.mmc.local_service.config_store_url = tcp://${HOST_P0}:24183
+
+            ock.mmc.local_service.world_size = 256
+            ock.mmc.local_service.protocol = device_sdma
+            ock.mmc.local_service.dram.size = 256GB
+            ock.mmc.local_service.max.dram.size = 1024GB
+            ock.mmc.local_service.storage.enabled = false
+      pool_service:
+        - id: metaservice
+          label: MetaService
+          host: p0
+          ready_when: Wait for the metadata and configuration store endpoints on P0 (24182 and 24183).
+          command: |-
+            set -eu
+            export MMC_META_CONFIG_PATH="${MEMCACHE_CONFIG_DIR}/mmc-meta.conf"
+            python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
+
+        - &glm54_provider
+          id: provider-p0
+          label: Standalone capacity on P0
+          host: p0
+          memcache_config: provider
+          memcache_storage: dram
+          ready_when: Check both provider logs for "Successfully initialized Memcache" and verify 256 GB registered per provider before starting vLLM.
+          command: |-
+            python3 -u - <<'PY'
+            import time
+            from memcache_hybrid import DistributedObjectStore
+
+            store = DistributedObjectStore()
+            result = store.init(0)
+            if result != 0:
+                raise RuntimeError(f"MemCache initialization failed ({result})")
+            print("Successfully initialized Memcache")
+            while True:
+                time.sleep(1)
+            PY
+        - <<: *glm54_provider
+          id: provider-p1
+          label: Standalone capacity on P1
+          host: p1
+      unset_env:
+        - http_proxy
+        - https_proxy
+        - ftp_proxy
+        - all_proxy
+        - HTTP_PROXY
+        - HTTPS_PROXY
+        - FTP_PROXY
+        - ALL_PROXY
+      stages:
+        - start: [p0, p1, d0, d1]
+          wait: http_ready
+        - start: [proxy]
+    args:
+      - --served-model-name
+      - glm5.4
+      - --distributed-executor-backend
+      - mp
+      - --data-parallel-backend
+      - mp
+      - --block-size
+      - '128'
+      - --cp-kv-cache-interleave-size
+      - '128'
+      - --dtype
+      - bfloat16
+      - --kv-cache-dtype
+      - int8
+      - --safetensors-load-strategy
+      - prefetch
+      - --max-model-len
+      - '1048576'
+      - --enable-chunked-prefill
+      - --enable-prefix-caching
+      - --mm-encoder-tp-mode
+      - data
+      - --allowed-local-media-path
+      - ${LOCAL_MEDIA_DIR}
+    env:
+      VLLM_BATCH_INVARIANT: '0'
+      GLOO_SOCKET_IFNAME: $IFACE_NAME
+      TP_SOCKET_IFNAME: $IFACE_NAME
+      HCCL_SOCKET_IFNAME: $IFACE_NAME
+      HCCL_BUFFSIZE: '1024'
+      HCCL_CONNECT_TIMEOUT: '120'
+      HCCL_EXEC_TIMEOUT: '1200'
+      VLLM_ENGINE_READY_TIMEOUT_S: '1800'
+      VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '4200'
+      ASCEND_ENABLE_USE_FABRIC_MEM: '1'
+      GLM54_PD_PAGEABLE_STAGING: '1'
+      PYTORCH_NPU_ALLOC_CONF: 'expandable_segments:True,pin_memory_expandable_segments:True'
+      USE_LIBUV: '0'
+      OMP_NUM_THREADS: '1'
+      PYTHONUNBUFFERED: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONHASHSEED: '0'
+      TMPDIR: $RUN_DIR/tmp
+      VLLM_RPC_BASE_PATH: $RUN_DIR/rpc
+      XDG_CACHE_HOME: $RUN_DIR/cache
+      TRITON_CACHE_DIR: $RUN_DIR/cache/triton
+      ASCEND_CACHE_PATH: $RUN_DIR/cache
+      ASCEND_WORK_PATH: $RUN_DIR/cache
+      ASCEND_PROCESS_LOG_PATH: $RUN_DIR/plog
+    json_args:
+      --limit-mm-per-prompt: {image: 7, video: 0}
+    roles:
+      prefill:
+        nodes: 2
+        parallelism: dep
+        tp: 1
+        dp: 2
+        pcp: 16
+        remove_args: [--per-request-spec-decode-metrics]
+        data_parallel_lb: internal
+        rank_arg: start_rank
+        processes:
+          - id: p0
+            host: p0
+            devices: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+            dp_start: 0
+            local_dp: 1
+            http_port: 18056
+            args: [--api-server-count, '1', --host, $HOST_IP]
+          - id: p1
+            host: p1
+            devices: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+            dp_start: 1
+            local_dp: 1
+            http_port: 18056
+            headless: true
+        args:
+          - --data-parallel-rpc-port
+          - '41000'
+          - --max-num-seqs
+          - '32'
+          - --max-num-batched-tokens
+          - '16384'
+          - --enforce-eager
+          - --gpu-memory-utilization
+          - '0.95'
+        env:
+          MMC_LOCAL_CONFIG_PATH: $MMC_LOCAL_CONFIG_PATH
+        json_args:
+          --attention-config:
+            indexer_kv_dtype: int8
+          --speculative-config: {num_speculative_tokens: 1, method: mtp, enforce_eager: true, quantization: ascend}
+          --additional-config:
+            enable_fused_mc2: 2
+          --kv-transfer-config:
+            kv_connector: MultiConnector
+            kv_role: kv_producer
+            engine_id: '0'
+            kv_port: '30100'
+            kv_load_failure_policy: fail
+            kv_connector_extra_config:
+              # Move the default connector topology into the Mooncake child.
+              prefill: null
+              decode: null
+              connectors:
+                - kv_connector: MooncakeConnectorV2
+                  kv_role: kv_producer
+                  kv_port: '30100'
+                  kv_connector_extra_config:
+                    transfer_backend: memfabric
+                    memfabric_transfer_protocol: sdma
+                    use_layerwise: true
+                    prefill: {dp_size: 2, pcp_size: 16, tp_size: 1}
+                    decode: {dp_size: 32, pcp_size: 1, tp_size: 1}
+                - kv_connector: AscendStoreConnector
+                  kv_role: kv_producer
+                  kv_connector_extra_config:
+                    backend: memcache
+                    lookup_rpc_port: '0'
+                    use_layerwise: true
+                    layerwise_num_shared_buffers: 4
+                    layerwise_prefetch_layers: 3
+                    layerwise_independent_layers: [0]
+
+      decode:
+        nodes: 2
+        parallelism: dep
+        tp: 1
+        dp: 32
+        data_parallel_lb: internal
+        rank_arg: start_rank
+        processes:
+          - id: d0
+            host: d0
+            devices: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+            dp_start: 0
+            local_dp: 16
+            http_port: 18057
+            args: [--api-server-count, '1', --host, $HOST_IP]
+          - id: d1
+            host: d1
+            devices: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+            dp_start: 16
+            local_dp: 16
+            http_port: 18057
+            headless: true
+        args:
+          - --data-parallel-rpc-port
+          - '29557'
+          - --max-num-seqs
+          - '24'
+          - --max-num-batched-tokens
+          - '144'
+          - --gpu-memory-utilization
+          - '0.94'
+        env:
+          MF_CONFIG_STORE_HEARTBEAT_TIMEOUT_S: '180'
+          VLLM_ASCEND_HISPARSE_QSMLA_LOGICAL_INDICES: '1'
+        json_args:
+          --compilation-config: {mode: 0, cudagraph_mode: FULL_DECODE_ONLY}
+          --speculative-config: {num_speculative_tokens: 5, method: mtp, enforce_eager: false, quantization: ascend}
+          --attention-config:
+            indexer_kv_dtype: int8
+            hisparse_config:
+              device_buffer_size: 14336
+              eager_host_mirror: true
+          --additional-config:
+            scheduler_config:
+              recompute_scheduler_enable: true
+            finegrained_tp_config:
+              lmhead_tensor_parallel_size: 8
+            enable_fused_mc2: 0
+            multistream_overlap_shared_expert: true
+          --kv-transfer-config:
+            kv_connector: MultiConnector
+            kv_role: kv_consumer
+            engine_id: '1'
+            kv_port: '30800'
+            kv_connector_extra_config:
+              # Move the default connector topology into the Mooncake child.
+              prefill: null
+              decode: null
+              connectors:
+                - kv_connector: HiSparseConnector
+                  kv_role: kv_consumer
+                  kv_connector_extra_config:
+                    transfer_backend: memfabric
+                    host_pool_gib: 52
+                    tp_shared_pool: true
+                - kv_connector: MooncakeConnectorV2
+                  kv_role: kv_consumer
+                  kv_port: '30800'
+                  kv_connector_extra_config:
+                    transfer_backend: memfabric
+                    memfabric_transfer_protocol: sdma
+                    use_layerwise: true
+                    prefill: {dp_size: 2, pcp_size: 16, tp_size: 1}
+                    decode: {dp_size: 32, pcp_size: 1, tp_size: 1}
+
+  ascend_a2_w8a8_1m_pd:
+    label: A2 W8A8 1M text-only PD with MemCache and HiSparse
+    hardware: ascend_910b
+    strategy: pd_cluster
+    variants: [ascend_w8a8]
+    workload: Four Prefill and four Decode hosts with 8 NPUs each, plus a separate layerwise proxy.
+    runbook: >-
+      Use an isolated test network. Prefill enables VLLM_SERVER_DEV_MODE=1.
+      Block external access to its debug endpoints.
+      Create or reuse one engine container on each of P0–P3 and D0–D3.
+      Follow the Guide to initialize each shell and verify the dedicated SSD on each host.
+      With force_new_disk=true, MemCache erases the configured device on every LocalService start.
+      For a new pool, prepare the configuration files and start MetaService on P0.
+      For an existing pool, verify force_new_disk=false in each local configuration before starting engines.
+      Wait for all four Prefill and eight Decode endpoints before starting the proxy.
+    router_port: 8000
+    select:
+      frontend: python
+      pd_router: ascend
+      pd_connector: mooncake_ascend
+      kv_offload: ascend_store_memcache
+      features: {spec_decoding: mtp}
+    pd_launch:
+      hosts: [p0, p1, p2, p3, d0, d1, d2, d3, proxy]
+      proxy: {host: proxy, bind: $HOST_PROXY, mode: layerwise}
+      setup_url: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.4.html#glm54-1m-a2
+      memcache_storage: ssd
+      container:
+        name: glm54-1m
+        shm_size: 500g
+        note: >-
+          Run only on P0–P3 and D0–D3. Skip the separate proxy host.
+          If a compatible glm54-1m container is running, open a shell with docker exec -it glm54-1m bash.
+          Export MEMCACHE_CONFIG_DIR and SSD_DEVICE_PATH as absolute local paths on each host.
+          For a new pool, use a dedicated, empty, unmounted block device.
+          With force_new_disk=true, MemCache erases that device on every LocalService start.
+        host_prep: |-
+          test -b "${SSD_DEVICE_PATH}" || { echo "SSD_DEVICE_PATH must be a block device" >&2; exit 1; }
+          lsblk -nr -o TYPE,FSTYPE,MOUNTPOINT -- "${SSD_DEVICE_PATH}" |
+            awk 'NF != 1 {exit 1} END {if (NR != 1) exit 1}' ||
+            { echo "Stop: expected an unused cache device without partitions, filesystems or mounts" >&2; exit 1; }
+          mkdir -p "${MEMCACHE_CONFIG_DIR}" || exit 1
+        reuse_host_prep: |-
+          test -b "${SSD_DEVICE_PATH}" && test -d "${MEMCACHE_CONFIG_DIR}" || exit 1
+          lsblk -nr -o TYPE,MOUNTPOINT -- "${SSD_DEVICE_PATH}" |
+            awk 'NF != 1 {exit 1} END {if (NR != 1) exit 1}' ||
+            { echo "Stop: expected a dedicated unmounted cache device" >&2; exit 1; }
+        devices: ['${SSD_DEVICE_PATH}:${SSD_DEVICE_PATH}']
+        volumes:
+          - ${MEMCACHE_CONFIG_DIR}:${MEMCACHE_CONFIG_DIR}
+          - /usr/local/Ascend/firmware:/usr/local/Ascend/firmware:ro
+          - /usr/local/sbin:/usr/local/sbin:ro
+          - /etc/hccn.conf:/etc/hccn.conf:ro
+        passthrough_env: [MEMCACHE_CONFIG_DIR, SSD_DEVICE_PATH]
+      pool_config:
+        - id: meta
+          label: mmc.conf
+          host: p0
+          path: ${MEMCACHE_CONFIG_DIR}/mmc.conf
+          memcache_template: false
+          text: |
+            ock.mmc.meta_service_url = tcp://${HOST_P0}:5000
+            ock.mmc.log_level = info
+            ock.mmc.meta_service.config_store_url = tcp://${HOST_P0}:6000
+            ock.mmc.meta_service.metrics_url = http://${HOST_P0}:8009
+            ock.mmc.local_service.protocol = host_rdma
+            ock.mmc.local_service.deployment_mode = in_process
+            ock.mmc.local_service.dram.size = 1GB
+            ock.mmc.meta.lease_ttl_ms = 300000
+        - id: local
+          label: mmc-local.conf
+          roles: [prefill, decode]
+          path: ${MMC_LOCAL_CONFIG_PATH}
+          memcache_template: false
+          note: >-
+            Verify that SSD_DEVICE_PATH matches the dedicated, empty, unmounted device passed to Docker.
+            This configuration erases that device on every LocalService start.
+            Set ubsio.standalone.force_new_disk to false before restarting or reusing the pool.
+          text: |
+            ock.mmc.meta_service_url = tcp://${HOST_P0}:5000
+            ock.mmc.local_service.config_store_url = tcp://${HOST_P0}:6000
+            ock.mmc.log_level = info
+            ock.mmc.local_service.world_size = 64
+            ock.mmc.local_service.protocol = device_rdma
+            ock.mmc.local_service.dram.size = 10GB
+            ock.mmc.local_service.max.dram.size = 64GB
+            ock.mmc.local_service.storage.enabled = true
+            ubsio.disk.path = ${SSD_DEVICE_PATH}
+            ubsio.mem.size_in_gb = 10
+            ubsio.standalone.device_count = 8
+            ubsio.standalone.force_new_disk = true
+      pool_service:
+        - id: metaservice
+          label: MetaService
+          host: p0
+          ready_when: Wait for metadata and configuration store ports 5000 and 6000 on P0. Check metrics on port 8009.
+          command: |-
+            set -eu
+            export MMC_META_CONFIG_PATH="${MEMCACHE_CONFIG_DIR}/mmc.conf"
+            python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
+      unset_env:
+        - http_proxy
+        - https_proxy
+        - ftp_proxy
+        - all_proxy
+        - HTTP_PROXY
+        - HTTPS_PROXY
+        - FTP_PROXY
+        - ALL_PROXY
+      stages:
+        - start: [p0, p1, p2, p3, d0, d1, d2, d3]
+          wait: http_ready
+        - start: [proxy]
+    args:
+      - --served-model-name
+      - glm5.4
+      - --host
+      - '0.0.0.0'
+      - --language-model-only
+      - --distributed-executor-backend
+      - mp
+      - --dtype
+      - bfloat16
+      - --kv-cache-dtype
+      - int8
+      - --safetensors-load-strategy
+      - lazy
+      - --max-model-len
+      - '1000000'
+      - --gpu-memory-utilization
+      - '0.95'
+      - --block-size
+      - '128'
+      - --cp-kv-cache-interleave-size
+      - '128'
+      - --enable-chunked-prefill
+      - --enable-prefix-caching
+      - --mm-encoder-tp-mode
+      - data
+      - --reasoning-parser
+      - glm47
+    env:
+      GLOO_SOCKET_IFNAME: $IFACE_NAME
+      TP_SOCKET_IFNAME: $IFACE_NAME
+      HCCL_SOCKET_IFNAME: $IFACE_NAME
+      USE_LIBUV: '0'
+      HCCL_BUFFSIZE: '3072'
+      HCCL_CONNECT_TIMEOUT: '7200'
+      HCCL_EXEC_TIMEOUT: '7200'
+      OMP_NUM_THREADS: '1'
+      PYTHONUNBUFFERED: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONHASHSEED: '0'
+      ACL_OP_INIT_MODE: '1'
+    roles:
+      prefill:
+        nodes: 4
+        parallelism: dep
+        tp: 1
+        dp: 4
+        pcp: 8
+        rank_arg: rank
+        processes:
+          - id: p0
+            host: p0
+            devices: [0, 1, 2, 3, 4, 5, 6, 7]
+            dp_start: 0
+            local_dp: 1
+            http_port: 8000
+          - id: p1
+            host: p1
+            devices: [0, 1, 2, 3, 4, 5, 6, 7]
+            dp_start: 1
+            local_dp: 1
+            http_port: 8000
+          - id: p2
+            host: p2
+            devices: [0, 1, 2, 3, 4, 5, 6, 7]
+            dp_start: 2
+            local_dp: 1
+            http_port: 8000
+          - id: p3
+            host: p3
+            devices: [0, 1, 2, 3, 4, 5, 6, 7]
+            dp_start: 3
+            local_dp: 1
+            http_port: 8000
+        args:
+          - --data-parallel-rpc-port
+          - '29564'
+          - --data-parallel-backend
+          - mp
+          - --max-num-seqs
+          - '32'
+          - --max-num-batched-tokens
+          - '4096'
+          - --enforce-eager
+        env:
+          MMC_LOCAL_CONFIG_PATH: $MMC_LOCAL_CONFIG_PATH
+          ASCEND_ENABLE_USE_FABRIC_MEM: '1'
+          GLM54_PD_PAGEABLE_STAGING: '1'
+          PYTORCH_NPU_ALLOC_CONF: 'expandable_segments:True,pin_memory_expandable_segments:True'
+          VLLM_ENGINE_READY_TIMEOUT_S: '1800'
+          VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '4200'
+          VLLM_BATCH_INVARIANT: '0'
+          # The reference deployment enables debug endpoints on the Prefill hosts.
+          VLLM_SERVER_DEV_MODE: '1'
+        json_args:
+          --attention-config:
+            indexer_kv_dtype: int8
+          --speculative-config: {num_speculative_tokens: 1, method: mtp, enforce_eager: true, quantization: ascend}
+          --additional-config:
+            enable_fused_mc2: 0
+          --kv-transfer-config:
+            kv_connector: MultiConnector
+            kv_role: kv_producer
+            engine_id: '0'
+            kv_port: 30800
+            kv_load_failure_policy: fail
+            kv_connector_extra_config:
+              prefill: null
+              decode: null
+              connectors:
+                - kv_connector: MooncakeConnectorV2
+                  kv_role: kv_producer
+                  kv_port: 30800
+                  kv_connector_extra_config:
+                    transfer_backend: memfabric
+                    memfabric_transfer_protocol: device_rdma
+                    use_layerwise: true
+                    prefill: {dp_size: 4, tp_size: 1, pcp_size: 8, dcp_size: 1}
+                    decode: {dp_size: 8, tp_size: 4, pcp_size: 1, dcp_size: 1}
+                - kv_connector: AscendStoreConnector
+                  kv_role: kv_producer
+                  kv_connector_extra_config:
+                    backend: memcache
+                    use_layerwise: true
+                    enable_lookup: true
+                    lookup_rpc_port: '0'
+                    layerwise_prefetch_layers: 4
+                    layerwise_num_shared_buffers: 4
+                    layerwise_independent_layers: [0]
+      decode:
+        nodes: 4
+        parallelism: dep
+        tp: 4
+        dp: 8
+        rank_arg: start_rank
+        processes:
+          - id: d0
+            host: d0
+            devices: [0, 1, 2, 3, 4, 5, 6, 7]
+            dp_start: 0
+            local_dp: 2
+            http_port: 8000
+            http_ports: [8000, 8001]
+          - id: d1
+            host: d1
+            devices: [0, 1, 2, 3, 4, 5, 6, 7]
+            dp_start: 2
+            local_dp: 2
+            http_port: 8000
+            http_ports: [8000, 8001]
+          - id: d2
+            host: d2
+            devices: [0, 1, 2, 3, 4, 5, 6, 7]
+            dp_start: 4
+            local_dp: 2
+            http_port: 8000
+            http_ports: [8000, 8001]
+          - id: d3
+            host: d3
+            devices: [0, 1, 2, 3, 4, 5, 6, 7]
+            dp_start: 6
+            local_dp: 2
+            http_port: 8000
+            http_ports: [8000, 8001]
+        args:
+          - --data-parallel-rpc-port
+          - '16600'
+          - --max-num-seqs
+          - '48'
+          - --max-num-batched-tokens
+          - '288'
+        env:
+          PYTORCH_NPU_ALLOC_CONF: 'expandable_segments:True'
+          VLLM_ENGINE_READY_TIMEOUT_S: '7200'
+          HCCL_INTRA_ROCE_ENABLE: '1'
+          MF_HOST_SHM_USE_MEMFD: '1'
+        json_args:
+          --compilation-config: {mode: 0, cudagraph_mode: FULL_DECODE_ONLY}
+          --speculative-config: {num_speculative_tokens: 3, method: mtp, enforce_eager: false, quantization: ascend}
+          --attention-config:
+            hisparse_config:
+              device_buffer_size: 13056
+              eager_host_mirror: true
+            indexer_kv_dtype: int8
+          --additional-config:
+            enable_fused_mc2: 0
+            multistream_overlap_shared_expert: true
+          --kv-transfer-config:
+            kv_connector: MultiConnector
+            kv_role: kv_consumer
+            # The live port belongs only to the Mooncake child on Decode.
+            kv_port: null
+            kv_load_failure_policy: fail
+            kv_connector_extra_config:
+              prefill: null
+              decode: null
+              connectors:
+                - kv_connector: HiSparseConnector
+                  kv_role: kv_consumer
+                  kv_connector_extra_config:
+                    transfer_backend: memfabric
+                    host_pool_gib: 50
+                    tp_shared_pool: true
+                - kv_connector: MooncakeConnectorV2
+                  kv_role: kv_consumer
+                  kv_port: 31800
+                  kv_connector_extra_config:
+                    transfer_backend: memfabric
+                    memfabric_transfer_protocol: device_rdma
+                    use_layerwise: true
+                    prefill: {dp_size: 4, tp_size: 1, pcp_size: 8, dcp_size: 1}
+                    decode: {dp_size: 8, tp_size: 4, pcp_size: 1, dcp_size: 1}
+
+guide_sections:
+  ascend: |
+    ## GLM-5.4 on Ascend
+
+    **Experimental support.** See the [GLM-5.4 deployment tutorial](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.4.html)
+    for prerequisites and verification. For production, use
+    [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md)
+    with vLLM Ascend. These examples use the Ascend layerwise proxy.
+
+    Select **PD**, the Python frontend and **Ascend Store · Memcache**.
+    Choose the preset for your hardware and run Ascend Router on a separate host.
+
+    - **950DT** (`ascend_950dt_mxfp8_1m_pd`) and **A3** (`ascend_a3_w8a8_1m_pd`)
+      use two Prefill hosts (P0/P1) and two Decode hosts (D0/D1).
+    - **A2** (`ascend_a2_w8a8_1m_pd`) uses four Prefill hosts (P0–P3)
+      and four Decode hosts (D0–D3) for text-only requests up to 1,000,000
+      tokens. Use an isolated test network. Prefill enables debug endpoints
+      with `VLLM_SERVER_DEV_MODE=1`. Restrict access to trusted hosts.
+
+    Selecting the hardware alone leaves Baseline active.
+    Choose the named preset before copying commands. Switching to Simple
+    or Off clears the preset. The generic NIXL commands shown with Baseline,
+    Simple or Off are incompatible with these deployments.
+
+    ### Prepare the engine hosts
+
+    Run **Container** only on engine hosts that need a new container.
+    Skip the generated NPU container on the separate proxy host.
+    On each engine host, check for a running `glm54-1m` with the required
+    image, mounts and environment. If it matches, skip `docker run`, keep
+    the pool services running and open a shell with
+    `docker exec -it glm54-1m bash`. Initialize each shell as described below.
+
+    The **Container** command uses the published GLM-5.4 image from the
+    [Docker installation instructions](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.4.html#41-docker-image-installation).
+    Use `quay.io/ascend/vllm-ascend:glm5.4-a5` for 950DT,
+    `quay.io/ascend/vllm-ascend:glm5.4-a3` for A3 and
+    `quay.io/ascend/vllm-ascend:glm5.4` for A2. Keep the generated
+    container name, mounts and environment. A standard source installation
+    does not reproduce these builds.
+
+    Use matching builds of vLLM and vLLM Ascend across all hosts. The
+    reference configuration uses `memcache-hybrid` and `memfabric-hybrid`
+    version `1.5.0.dev20261201`. Keep both packages aligned with your image.
+
+    Before running Docker, export `MEMCACHE_CONFIG_DIR` on each engine host.
+    Use an absolute local directory. **Prepare new pool** (`pool_mode=new`)
+    creates this directory. Choose unused file paths. **Use existing pool**
+    expects the directory and files to exist already.
+
+    The [tutorial](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.4.html#31-model-weight) uses local checkpoint paths.
+    All presets load weights by model ID. For online downloads, allow direct
+    access to the corresponding hub from every engine container. The
+    launch scripts clear proxy variables. If your environment sets offline
+    flags, unset `HF_HUB_OFFLINE` and `TRANSFORMERS_OFFLINE` before launch.
+    For offline use, pre-download the same complete snapshot and cache
+    metadata on every host and verify that the model ID resolves in each
+    container.
+
+    - **950DT (4 × 8 NPUs).** Use the MXFP8 checkpoint
+      [zai-org/GLM-5.4](https://huggingface.co/zai-org/GLM-5.4).
+      Docker mounts `~/.cache/huggingface` at `/root/.cache/huggingface`.
+      Check the UB devices
+      `/dev/ummu` and `/dev/uburma` and the read-only mounts for
+      `/etc/hccl_rootinfo.json`, `/etc/hixlep`, `/usr/local/sbin`,
+      `/usr/bin/urma_admin` and `/lib/route.conf`. On each Decode host,
+      reserve at least 255,000 huge pages and configure
+      unlimited hard memlock before starting Docker. HiSparse needs 60 GiB
+      of host memory per Decode rank (480 GiB per host).
+    - **A3 (4 × 16 NPUs).** Prefill and Decode use the W8A8 QuaRot model ID
+      [Eco-Tech/GLM-5.4-w8a8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.4-w8a8).
+      Docker mounts `~/.cache/modelscope` at `/root/.cache/modelscope`.
+      Before starting Docker, export `LOCAL_MEDIA_DIR` with the same absolute
+      path on all four engine hosts. Mount the directory read-only and
+      include only files the service may read.
+      Check `/etc/hccn.conf` and
+      `/usr/local/Ascend/driver/tools/hccn_tool`. HiSparse requires a BIOS
+      newer than 32.85 and 52 GiB of host memory per Decode rank (832 GiB per host).
+    - **A2 (8 × 8 NPUs).** Use the same ModelScope checkpoint and cache
+      mount as A3. The container sets a 500 GiB shared memory limit. Check the
+      Ascend driver, firmware, `/usr/local/sbin` and `/etc/hccn.conf`.
+      HiSparse uses a 50 GiB host pool shared by each TP group.
+
+    **A2 storage warning.** Before Docker, export `SSD_DEVICE_PATH` on
+    each engine host. Use the absolute path to a dedicated, unmounted
+    block device. Inspect it with `lsblk -f "$SSD_DEVICE_PATH"` and verify
+    its identity and contents with the storage operator. For a new pool,
+    use an empty device. **With `force_new_disk=true`, LocalService erases
+    the device on every start.** Before restarting or reusing a pool, set
+    `ubsio.standalone.force_new_disk = false` in every `mmc-local.conf`
+    and select **Use existing pool**.
+
+    ### Check each engine container
+
+    From a second terminal on each engine host, run these checks after
+    starting or reusing the container.
+
+    ```bash
+    docker ps --filter name=glm54-1m
+    docker exec glm54-1m npu-smi info
+    ```
+
+    Confirm that the container status is `Up` and that each container
+    sees 8 NPUs on A2 and 950DT or 16 on A3 before starting MemCache or vLLM.
+
+    ### Initialize each container shell
+
+    Keep the container running. Open a separate Bash shell for each service
+    and engine with `docker exec -it glm54-1m bash`. Replace the installation
+    paths below. Run the block for your hardware in each new shell before
+    pasting a generated command. Load the environment before enabling nounset.
+
+    **950DT.** On D0 and D1, source `/root/.bashrc` first if Bash has not
+    loaded it. Use the toolkit, CANN IR and ATB paths
+    inside the container.
+
+    ```bash
+    set +u
+    ulimit -n 65535
+    unset PYTHONPATH
+    source "<ASCEND_TOOLKIT_DIR>/set_env.sh"
+    source "<CANN_INSTALL_DIR>/share/info/ascendnpu-ir/bin/set_env.sh"
+    source "<ATB_INSTALL_DIR>/set_env.sh" --cxx_abi=1
+    custom_opp=/vllm-workspace/vllm-ascend/vllm_ascend/_cann_ops_custom/vendors/custom_transformer
+    export ASCEND_CUSTOM_OPP_PATH="$custom_opp${ASCEND_CUSTOM_OPP_PATH:+:$ASCEND_CUSTOM_OPP_PATH}"
+    pylib=$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+    export LD_LIBRARY_PATH="$custom_opp/op_api/lib:$pylib/torch/lib:$pylib/torch_npu/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    ```
+
+    **A3.** Select the Python and CANN installation
+    used by vLLM. Install `modelscope>=1.18.1` in the engine environment
+    if needed. The generated engine commands set `VLLM_USE_MODELSCOPE=True`.
+
+    ```bash
+    set +u
+    export PATH="<PYTHON_INSTALL_DIR>/bin:$PATH"
+    unset PYTHONPATH
+    source "<CANN_INSTALL_DIR>/set_env.sh"
+    ```
+
+    **A2.** Select the Python installation containing `bin/vllm` and
+    make the MemCache libraries available in each shell. As on A3,
+    install `modelscope>=1.18.1` if needed.
+
+    ```bash
+    PYTHON_HOME="<PYTHON_INSTALL_DIR>"
+    export PATH="$PYTHON_HOME/bin:$PATH"
+    export LD_LIBRARY_PATH="$PYTHON_HOME/lib:/usr/local/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    pylib=$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+    export LD_LIBRARY_PATH="$pylib/memcache_hybrid/lib:$LD_LIBRARY_PATH"
+    ```
+
+    ### Configure and start MemCache
+
+    Set `HOST_P0` to the reachable address of MetaService on P0. Run
+    the following command in every **Pool Config** and **Prefill** shell
+    and in each **Pool Service** shell that checks an existing pool.
+    On A2, also run it in every **Decode** shell on D0–D3.
+
+    ```bash
+    export MMC_LOCAL_CONFIG_PATH="$MEMCACHE_CONFIG_DIR/mmc-local.conf"
+    ```
+
+    Decode uses [HiSparse](https://docs.vllm.ai/projects/ascend/en/latest/user_guide/feature_guide/hisparse.html)
+    and does not join the MemCache pool.
+
+    - **Prepare new pool.** Replace the placeholders and save all files on
+      the indicated hosts in **Pool Config**. Start MetaService on P0 using
+      `mmc.conf` on A2 or `mmc-meta.conf` on A3 and 950DT in **Pool Service**.
+      Wait for the metadata and configuration store ports below.
+      Keep each service running.
+    - **Use existing pool.** A fresh engine host still needs a container
+      when connecting to an external pool. Keep existing services running.
+      Check the configuration files and endpoints, then verify provider
+      registration and capacity with the pool operator.
+    - **950DT** uses [embedded services](https://docs.vllm.ai/projects/ascend/en/latest/user_guide/feature_guide/kv_cache_pool_ascend_store.html#scenario-2-memcache-backend).
+      Use ports 39100 and 39101 for metadata and configuration, respectively,
+      and `device_urma` for the pool. Each embedded Prefill LocalService
+      contributes 64 GB of DRAM (8 × 64 GB = 512 GB per host). No standalone
+      provider is needed.
+    - **A3** uses [standalone providers](https://docs.vllm.ai/projects/ascend/en/latest/user_guide/feature_guide/kv_cache_pool_ascend_store.html#Memcache-and-vLLM-Separated-Deployment).
+      Use ports 24182 and 24183 for metadata and configuration, respectively,
+      `device_sdma` for the pool and `sdma` for transfer. Place
+      `mmc-standalone.conf` alongside `mmc-local.conf` on both Prefill hosts.
+      The latter configures 0 GB embedded clients. For a new pool, start
+      **one standalone provider per Prefill host**, each reserving 256 GB
+      of host DRAM.
+      After MetaService is reachable, run the P0 and P1 provider commands in
+      separate shells. Check both logs for `Successfully initialized Memcache`
+      and verify 256 GB registered per provider before launching vLLM.
+    - **A2** uses [SSD-backed MemCache](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.4.html#glm54-a2-memcache).
+      Use ports 5000, 6000 and 8009 on P0 for metadata, configuration
+      and metrics. Each local configuration uses `device_rdma`, 10 GB
+      of DRAM and the same device path passed to Docker on that host.
+      Check all eight files. The existing-pool checks cover P0–P3.
+      Verify the files on D0–D3 separately. Only Prefill uses Ascend Store.
+
+    ### Launch Prefill and Decode
+
+    In each engine shell, export the host addresses and the local
+    interface `IFACE_NAME`. On A3 and 950DT, also export a writable
+    absolute `RUN_DIR` and prepare the directories below.
+
+    **950DT** on all four engine hosts. Also run `ulimit -l unlimited` on
+    D0 and D1 before Decode.
+
+    ```bash
+    mkdir -p "${RUN_DIR:?Set RUN_DIR}/plog" /dev/shm/vllm_metrics
+    ```
+
+    Run Decode once on each host. The vLLM multi-port DP supervisor starts
+    eight ranks sharing that host's log directory. Reserve port 9256 for
+    the supervisor and ports 8000–8007 for the rank APIs. Do not also run
+    `launch_online_dp.py`.
+
+    **A3** on all four engine hosts.
+
+    ```bash
+    mkdir -p "${RUN_DIR:?Set RUN_DIR}"/{tmp,rpc,cache/triton,plog,profile}
+    ```
+
+    **A2.** Set `IFACE_NAME` to the interface on the route to a peer
+    in the same group. Use P1 as the peer for P0, D1 for D0, and P0 or D0
+    for the other hosts in each group. For example, on P0 check the
+    `dev` and `src` fields of `ip -4 route get "$HOST_P1"` against
+    `IFACE_NAME` and `HOST_P0`.
+
+    Run each generated command once per host. Each Prefill host runs
+    one PCP8 rank. Each Decode supervisor starts two TP4 ranks on devices
+    0–3 and 4–7. D0–D3 start at global ranks 0, 2, 4 and 6. Reserve
+    port 9256 on each Decode host. Do not also run `launch_online_dp.py`.
+
+    Start all engine hosts before waiting for their APIs to become ready.
+
+    ### Start Ascend Router
+
+    On the separate proxy host, place the matching vLLM Ascend checkout at
+    `/vllm-workspace/vllm-ascend`. Activate a Python environment with the
+    matching vLLM and vLLM Ascend packages, `fastapi`, `httpx`, `regex` and
+    `uvicorn`. Export `HOST_PROXY`, `HOST_P0` and `HOST_D0` in the proxy
+    shell. For 950DT also export `HOST_D1`. For A2, export all eight
+    addresses (`HOST_P0` through `HOST_P3` and `HOST_D0` through `HOST_D3`).
+    Set `HOST_PROXY` to a local IPv4 address reachable from all Decode hosts.
+
+    Clients use TCP port 8000. The [layerwise proxy](https://github.com/vllm-project/vllm-ascend/blob/ee0869830497d557f0e251f1932b05de80f66ac3/examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py#L1267-L1272)
+    defaults to four workers. Reserve ports 8000–8004 on the proxy host and
+    allow every Decode host to reach `/v1/metaserver` on ports 8001–8004.
+    With a single worker, callbacks use port 8000. Check the callback ports
+    if your image ships a different proxy version or worker count.
+
+    Run the Ascend Router command once the following HTTP endpoints are ready.
+
+    - **950DT** — P0 on 8000 and D0 and D1 on ports 8000–8007 each.
+    - **A3** — P0 on 18056 and D0 on 18057. P1 and D1 are headless.
+    - **A2** — P0–P3 on 8000 and D0–D3 on 8000 and 8001 each.
+
+    For requests to `http://${HOST_PROXY}:8000/v1`, use `glm54` on 950DT
+    or `glm5.4` on A2 and A3. For A2 and A3 benchmarks, install the ModelScope client
+    and run `export VLLM_USE_MODELSCOPE=True` in the benchmark shell.

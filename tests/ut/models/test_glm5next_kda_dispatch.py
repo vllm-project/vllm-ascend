@@ -11,14 +11,14 @@ import vllm_ascend.models.glm5next.kda as model_kda
 
 
 @pytest.mark.parametrize("needs_output_buffer", [False, True])
-def test_projection_tp_uses_shared_kda_boundary_with_live_metadata(monkeypatch, needs_output_buffer):
-    monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
+def test_projection_tp_uses_live_metadata(monkeypatch, needs_output_buffer):
     layer = model_kda.Glm5NextLinearAttention.__new__(model_kda.Glm5NextLinearAttention)
     torch.nn.Module.__init__(layer)
+    layer.pcp_size = 1
     layer.prefix = "projection_tp"
     layer._needs_output_buffer = needs_output_buffer
     layer.local_num_heads, layer.head_dim = 1, 4
-    context = SimpleNamespace(attn_metadata=None, no_compile_layers={layer.prefix: layer})
+    context = SimpleNamespace(attn_metadata=None)
     seen = []
 
     def project(owner, hidden):
@@ -44,21 +44,20 @@ def test_projection_tp_uses_shared_kda_boundary_with_live_metadata(monkeypatch, 
 
     layer.projection_tp = SimpleNamespace(project=project)
     layer._forward_core, layer.o_norm, layer.o_proj = core, norm, output_projection
+    layer._forward = Mock(wraps=layer._forward)
     monkeypatch.setattr(model_kda, "get_forward_context", lambda: context)
-    name = "glm5next_kda_forward_with_output" if needs_output_buffer else "glm5next_kda_forward"
-    library = torch.library.Library("vllm", "IMPL", "CPU")
     hidden = torch.arange(8, dtype=torch.float32).view(2, 4)
-    try:
-        # CPU-platform runs already register the kernel when importing KDA.
-        if not torch._C._dispatch_has_kernel_for_dispatch_key(f"vllm::{name}", "CPU"):
-            library.impl(name, getattr(model_kda, name))
-        with torch.inference_mode():
-            compiled = torch.compile(layer, backend="eager", fullgraph=True)
-            torch.testing.assert_close(compiled(hidden, torch.arange(2)), torch.zeros_like(hidden))
-            context.attn_metadata = {"live": True}
-            torch.testing.assert_close(compiled(hidden, torch.arange(2)), hidden * 6)
-    finally:
-        library._destroy()
+    with torch.inference_mode():
+        output = layer(hidden, torch.arange(2))
+        torch.testing.assert_close(output, torch.zeros_like(hidden))
+        assert layer._forward.call_args.args[1] is (output if needs_output_buffer else None)
+        context.attn_metadata = {"live": True}
+        if needs_output_buffer:
+            # Replay runs only the eager segment with the original input and output buffers.
+            layer._forward(*layer._forward.call_args.args)
+        else:
+            output = layer(hidden, torch.arange(2))
+        torch.testing.assert_close(output, hidden * 6)
     assert seen == [
         (stage, metadata) for metadata in (None, {"live": True}) for stage in ("projection", "core", "norm", "output")
     ]
@@ -113,8 +112,6 @@ def test_kda_pcp_restores_global_order_and_returns_local_output(
     torch.nn.Module.__init__(layer)
     layer.prefix = "layer"
     # Set by __init__ from the CUDA graph mode, which this fixture skips.
-    # True dispatches to the mutable op writing a graph-owned buffer, False to
-    # the variant returning its own output.
     layer._needs_output_buffer = needs_output_buffer
     layer.projection_tp = None
     layer.is_pcp_decode_sharded = decode_sharded and pcp_size > 1
@@ -130,7 +127,6 @@ def test_kda_pcp_restores_global_order_and_returns_local_output(
     layer.in_proj_qkvbfg_a = project
     layer.f_b_proj = lambda x: (torch.zeros(x.shape[0], 2), None)
     layer.g_b_proj = lambda x: (torch.zeros(x.shape[0], 2), None)
-    # The gated norm runs directly inside the unified custom op.
     layer.o_norm = lambda output, gate: output
     layer.o_proj = lambda x: (x, None)
     if pcp_projection:
@@ -181,7 +177,7 @@ def test_kda_pcp_restores_global_order_and_returns_local_output(
     monkeypatch.setattr(
         model_kda,
         "get_forward_context",
-        lambda: SimpleNamespace(attn_metadata={"layer": metadata}, no_compile_layers={"layer": layer}),
+        lambda: SimpleNamespace(attn_metadata={"layer": metadata}),
     )
     gathered = torch.tensor(gathered_rows, dtype=torch.float32)[:, None].expand(-1, 2).clone()
     pcp_group = SimpleNamespace(
@@ -193,13 +189,19 @@ def test_kda_pcp_restores_global_order_and_returns_local_output(
     layer.pcp_size = pcp_group.world_size
     layer.pcp_rank = pcp_group.rank_in_group
 
-    # Both KDA custom ops are registered against the NPU dispatch key, so a CPU
-    # runner cannot dispatch them. Call their implementations directly instead.
-    monkeypatch.setattr(torch.ops.vllm, "glm5next_kda_forward_with_output", model_kda.glm5next_kda_forward_with_output)
-    monkeypatch.setattr(torch.ops.vllm, "glm5next_kda_forward", model_kda.glm5next_kda_forward)
-
     local_input = gathered[pcp_rank * 4 : (pcp_rank + 1) * 4]
+    layer._forward_core = Mock(wraps=layer._forward_core)
+    layer._forward = Mock(wraps=layer._forward)
     output = layer(local_input, torch.arange(4))
+
+    if pcp_size == 1:
+        layer._forward.assert_not_called()
+        layer._forward_core.assert_called_once()
+        # The identity norm and projection return a view of the core buffer without a final copy.
+        assert output.data_ptr() == layer._forward_core.call_args.args[3].data_ptr()
+    else:
+        layer._forward_core.assert_called_once()
+        layer._forward.assert_called_once()
 
     assert seen == (list(range(len(restore))) if gathers_pcp else local_input[:, 0].tolist())
     expected = mapping[pcp_rank * 4 : (pcp_rank + 1) * 4] if gathers_pcp else local_input[:, 0].tolist()

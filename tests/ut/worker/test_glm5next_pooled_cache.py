@@ -134,7 +134,6 @@ def test_v2_glm_unified_shared_slots_share_one_aligned_backing(monkeypatch):
     config.compilation_config.static_forward_context = layers
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
-    monkeypatch.setattr(attn_utils.KVPPConfig, "from_vllm_config", lambda _: SimpleNamespace(size=1))
 
     allocated_sizes = []
     allocate = attn_utils._allocate_int8_cache_tensor
@@ -206,7 +205,6 @@ def test_glm_fp8_indexer_keys_and_scales_share_padded_pages_without_overlapping(
     config.compilation_config.static_forward_context = layers
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
-    monkeypatch.setattr(attn_utils.KVPPConfig, "from_vllm_config", lambda _: SimpleNamespace(size=1))
 
     caches = attn_utils.allocate_kv_cache_main(plan, torch.device("cpu"), KVCacheLayout.LBNHC, [kernel_size, 2, 8])
     key, scale = caches[INDEXER]

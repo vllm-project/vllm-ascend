@@ -48,8 +48,8 @@
     },
     {
       "id": "YUANRONG-MEM-001",
-      "problem": "Yuanrong 2MB HugeTLB capacity is insufficient for a Remote H2D managed-memory target",
-      "impact": "If Remote H2D is enabled, the Yuanrong Datasystem shared-memory backend cannot reserve the requested KV Pool capacity. Without Remote H2D, this condition does not block the default Yuanrong transfer path.",
+      "problem": "Yuanrong 2 MiB HugeTLB capacity is insufficient or cannot be verified",
+      "impact": "A Worker configured to use HugeTLB may fail to allocate the requested shared memory.",
       "hardware": ["A2", "A3", "A5"],
       "backends": ["yuanrong"],
       "scope": "docker",
@@ -57,8 +57,8 @@
       "probe": "yuanrong_memory",
       "evaluator": "yuanrong_memory",
       "parameters": {"required_page_size_kb": 2048},
-      "evidence_method": "Read HugePages_Total, HugePages_Free, HugePages_Rsvd, and Hugepagesize from /proc/meminfo, then compare allocatable 2MB HugeTLB capacity with --managed-memory-mb. Remote H2D enablement is not inferred because it is deployment configuration.",
-      "remediation": {"type": "manual_yuanrong_memory", "description": "If Remote H2D will be enabled, increase free 2MB HugeTLB capacity or reduce the managed-memory target and rerun the check. Otherwise, keep DS_ENABLE_REMOTE_H2D=0 and use the default Yuanrong transfer path.", "requires_root": true, "requires_reboot": false}
+      "evidence_method": "Read HugePages_Total, HugePages_Free, HugePages_Rsvd, and Hugepagesize from /proc/meminfo, then compare allocatable 2 MiB HugeTLB capacity with --managed-memory-mb. The checker does not inspect Worker settings.",
+      "remediation": {"type": "manual_yuanrong_memory", "description": "If the Worker uses --enable_huge_tlb true, reserve more 2 MiB huge pages or reduce --shared_memory_size_mb, then rerun the check with a matching --managed-memory-mb.", "requires_root": true, "requires_reboot": false}
     },
     {
       "id": "A5-HUGEPAGE-001",

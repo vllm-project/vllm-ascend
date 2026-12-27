@@ -12,8 +12,13 @@ from __future__ import annotations
 from copy import copy
 from typing import TYPE_CHECKING, NamedTuple
 
-from vllm_ascend.core.kv_cache_compat import UniformTypeKVCacheSpecs, get_group_layout
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import require_aligned_batch_results
+from vllm.logger import logger
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
+    BatchResultShapeError,
+    require_aligned_batch_results,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
     get_partial_block_index,
     sliding_window_pages,
@@ -44,15 +49,11 @@ def _make_snapshot(
     return BlockKeySnapshot(key, endpoint)
 
 
-def _num_retained_tokens(worker, group: int) -> int | None:
-    config = getattr(worker, "kv_cache_config", None)
-    if config is None or group not in worker._reused_layers_by_group:
+def _num_retained_tokens(worker: LayerwiseKVPoolWorker, group: int) -> int | None:
+    if group not in worker._reused_layers_by_group:
         return None
-    cache_group = config.kv_cache_groups[group]
-    spec = get_group_layout(cache_group)
-    if isinstance(spec, UniformTypeKVCacheSpecs):
-        spec = spec.kv_cache_specs[cache_group.layer_names[0]]
-    return getattr(spec, "num_retained_tokens", None)
+    reach = worker.kv_cache_config.kv_cache_groups[group].sliding_window_reach
+    return reach if reach > 0 else None
 
 
 def _continuation_window(worker, group, endpoint, page_tokens, request) -> slice | None:
@@ -84,7 +85,7 @@ def _load_entries(worker, request, group, hashes, mask):
     if running and worker.group_uses_align_state[group] and end:
         index = end - 1
         snapshot = snapshots.get(index)
-        if ids[index] == 0 or snapshot is None or snapshot.endpoint != tokens:
+        if ids[index] == NULL_BLOCK_ID or snapshot is None or snapshot.endpoint != tokens:
             raise ValueError("Mooncake recurrent restore requires its exact saved snapshot endpoint")
         return [(snapshot.key, index)]
 
@@ -97,7 +98,7 @@ def _load_entries(worker, request, group, hashes, mask):
                 continue
         elif index not in snapshots and not selected(mask, index):
             continue
-        if ids[index] == 0:
+        if ids[index] == NULL_BLOCK_ID:
             if live_window:
                 continue
             raise ValueError("Mooncake offload restore selected a null block")
@@ -145,7 +146,7 @@ def _save_entries(worker, request, view, group, hashes, snapshots, snapshot_scop
     view.partial_block_index = partial
 
     ids = request.block_ids_by_group[group]
-    if end > len(ids) or (partial is not None and (partial >= len(ids) or ids[partial] == 0)):
+    if end > len(ids) or (partial is not None and (partial >= len(ids) or ids[partial] == NULL_BLOCK_ID)):
         raise ValueError("Mooncake offload save has no allocated checkpoint or block")
     mask = request.transfer.store_masks[group] if request.transfer.store_masks is not None else None
     snapshot_start = None
@@ -158,7 +159,7 @@ def _save_entries(worker, request, view, group, hashes, snapshots, snapshot_scop
 
     entries = []
     for index in range(start, end):
-        if ids[index] == 0:
+        if ids[index] == NULL_BLOCK_ID:
             continue
         private = index >= len(hashes) or (snapshot_start is not None and index >= snapshot_start)
         masked = mask is not None and index < len(mask) and not mask[index]
@@ -209,8 +210,12 @@ def _open_puts(worker, slots):
         # Like the layerwise path, leave an existing PUT to its owner.
         # The competing writer may still be in flight during an existence probe.
         rejected = [key for key, code in zip(missing, codes, strict=True) if code not in (0, _OBJECT_ALREADY_EXISTS)]
-        if rejected and worker._filter_pool_existing_keys(rejected):
-            raise RuntimeError("Mooncake offload could not open a required PUT session")
+        if rejected and (failed := worker._filter_pool_existing_keys(rejected)):
+            logger.error("Mooncake offload could not open a required PUT session, failed=%d", len(failed))
+    except BatchResultShapeError as exc:
+        worker._queue_layerwise_revoke_keys(list(started))
+        logger.error("Invalid offload PUT results: %s", exc)
+        return
     except Exception:
         worker._queue_layerwise_revoke_keys(list(started))
         raise
