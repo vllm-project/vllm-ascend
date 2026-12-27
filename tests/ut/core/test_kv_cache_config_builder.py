@@ -785,7 +785,6 @@ def test_layerwise_offload_budget_uses_one_block_backing(monkeypatch, backend, s
     rules = {AttentionSpec: True}
     kwargs = {} if supported_backends is None else {"supported_backends": supported_backends}
     policy = cache_planner.CacheReusePolicy(spec_reuse_rules=rules, **kwargs)
-    monkeypatch.setattr(kv_cache_accounting, "get_cache_reuse_policy", lambda _: policy)
     monkeypatch.setattr(cache_planner, "get_cache_reuse_policy", lambda _: policy)
 
     if error is not None:

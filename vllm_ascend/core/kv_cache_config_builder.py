@@ -21,6 +21,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm_ascend.attention.context_parallel.generic_dcp import adjust_dcp_kv_cache_interleave_size
 from vllm_ascend.core import kv_cache_accounting
 from vllm_ascend.core.kv_cache_protocols import HiSparsePlacement, ModelPlacement
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import cache_planner
 from vllm_ascend.hisparse.layout import apply_hisparse_ascendstore_admission, get_hisparse_layout
 from vllm_ascend.hisparse.utils import is_hisparse_enabled
 from vllm_ascend.models.common import draft_cache
@@ -105,7 +106,13 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         vllm_config: VllmConfig,
         kv_cache_groups: list[KVCacheGroup],
     ) -> int | None:
-        return kv_cache_accounting.device_pool_bytes_per_block(self, vllm_config, kv_cache_groups)
+        # Reuse changes the physical backing before hardware or spec accounting.
+        reuse_bytes = cache_planner.layerwise_bytes_per_block(
+            self.get_kv_cache_config_from_groups, vllm_config, kv_cache_groups
+        )
+        if reuse_bytes is not None:
+            return reuse_bytes
+        return kv_cache_accounting.device_pool_bytes_per_block(vllm_config, kv_cache_groups)
 
 
 def _attach_transfer_and_speculation_metadata(
@@ -129,4 +136,4 @@ def _attach_transfer_and_speculation_metadata(
 def _finalize_pool_placement(vllm_config: VllmConfig, kv_cache_config: KVCacheConfig) -> KVCacheConfig:
     """Account for layerwise reuse only on pool-managed placement paths."""
     _attach_transfer_and_speculation_metadata(vllm_config, kv_cache_config)
-    return kv_cache_accounting.apply_layerwise_budget(vllm_config, kv_cache_config)
+    return cache_planner.apply_layerwise_budget(vllm_config, kv_cache_config)

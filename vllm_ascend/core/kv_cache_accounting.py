@@ -9,39 +9,15 @@ device_bytes(n) <= n * device_bytes(1). Never sum alias descriptors.
 Policies that cannot meet this bound must supply a safe per-block budget.
 """
 
-from dataclasses import replace
-
 from vllm.config import VllmConfig
-from vllm.v1.core.kv_cache_config_builder import KVCacheConfigBuilder
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
+from vllm.v1.kv_cache_interface import KVCacheGroup
 
 from vllm_ascend.core.kv_cache_protocols import PoolAccounting
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
-    get_cache_reuse_policy,
-    get_layerwise_offload_config,
-    plan_layerwise_cache_reuse,
-)
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
-    LAYERWISE_REUSE_BACKING_BYTES,
-    get_layerwise_reuse_backing_bytes,
-)
 
 
-def device_pool_bytes_per_block(
-    builder: KVCacheConfigBuilder, vllm_config: VllmConfig, kv_cache_groups: list[KVCacheGroup]
-) -> int | None:
-    """Prefer layerwise reuse, then private hardware pools, then one spec owner.
-
-    None delegates to Core. Probe the final projected groups through placement
-    only, without recursively asking Core for capacity.
-    """
-    extra_config = get_layerwise_offload_config(getattr(vllm_config, "kv_transfer_config", None))
-    if extra_config is not None and kv_cache_groups and get_cache_reuse_policy(vllm_config) is not None:
-        probe = builder.get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks=1)
-        backing_bytes = get_layerwise_reuse_backing_bytes(probe)
-        if backing_bytes is not None:
-            return backing_bytes
+def device_pool_bytes_per_block(vllm_config: VllmConfig, kv_cache_groups: list[KVCacheGroup]) -> int | None:
+    """Prefer private hardware pools, then one spec owner. None delegates to Core."""
     # The 310P runner allocates private buffers unless it can share uniform
     # Mamba slots. Standard MRv2 runners materialize Core's shared backing.
     if len(kv_cache_groups) > 1 and not get_current_hardware_profile().supports(
@@ -66,20 +42,3 @@ def device_pool_bytes_per_block(
         return account(vllm_config, kv_cache_groups)
     # Core probes one block for ordinary single-backing placements.
     return None
-
-
-def apply_layerwise_budget(vllm_config: VllmConfig, kv_cache_config: KVCacheConfig) -> KVCacheConfig:
-    """Publish actual backing bytes for this placement without changing runtime config."""
-    kv_transfer_config = kv_cache_config.kv_transfer_config
-    reuse_layout = plan_layerwise_cache_reuse(kv_cache_config, vllm_config)
-    if reuse_layout is not None:
-        assert kv_transfer_config is not None
-        # Core budgets these bytes and the scheduler uses the value to detect reuse.
-        kv_cache_config.kv_transfer_config = replace(
-            kv_transfer_config,
-            kv_connector_extra_config={
-                **kv_transfer_config.kv_connector_extra_config,
-                LAYERWISE_REUSE_BACKING_BYTES: reuse_layout.kv_cache_tensors[0].size,
-            },
-        )
-    return kv_cache_config

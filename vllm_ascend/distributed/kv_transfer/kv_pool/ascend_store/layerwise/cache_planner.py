@@ -3,6 +3,8 @@
 """Plan layerwise cache reuse from native cache groups."""
 
 from collections import defaultdict
+from collections.abc import Callable
+from dataclasses import replace
 from math import lcm
 from types import MappingProxyType
 from typing import Any
@@ -11,11 +13,12 @@ from vllm.config import VllmConfig
 from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.utils.math_utils import round_up
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec, KVCacheTensor, MambaSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheSpec, KVCacheTensor, MambaSpec
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import get_backend_class
 
 from .layerwise_cache_layout import (
+    LAYERWISE_REUSE_BACKING_BYTES,
     CacheReusePolicy,
     LayerwiseCacheConfig,
     LayerwiseReuseLayout,
@@ -23,6 +26,7 @@ from .layerwise_cache_layout import (
     cache_view_alignment,
     get_cache_views,
     get_layerwise_kv_cache_specs,
+    get_layerwise_reuse_backing_bytes,
     get_physical_layer_index,
 )
 
@@ -352,3 +356,33 @@ def plan_layerwise_cache_reuse(
     ):
         raise ValueError("Layerwise offload requires device-resident cache tensors.")
     return layout
+
+
+def layerwise_bytes_per_block(
+    place: Callable[[VllmConfig, list[KVCacheGroup], int], KVCacheConfig],
+    vllm_config: VllmConfig,
+    kv_cache_groups: list[KVCacheGroup],
+) -> int | None:
+    """Probe the same projected placement that publishes the final reuse budget."""
+    extra_config = get_layerwise_offload_config(getattr(vllm_config, "kv_transfer_config", None))
+    if extra_config is None or not kv_cache_groups or get_cache_reuse_policy(vllm_config) is None:
+        return None
+    probe = place(vllm_config, kv_cache_groups, 1)
+    return get_layerwise_reuse_backing_bytes(probe)
+
+
+def apply_layerwise_budget(vllm_config: VllmConfig, kv_cache_config: KVCacheConfig) -> KVCacheConfig:
+    """Publish actual backing bytes for this placement without changing runtime config."""
+    kv_transfer_config = kv_cache_config.kv_transfer_config
+    reuse_layout = plan_layerwise_cache_reuse(kv_cache_config, vllm_config)
+    if reuse_layout is not None:
+        assert kv_transfer_config is not None
+        # Core budgets these bytes and the scheduler uses the value to detect reuse.
+        kv_cache_config.kv_transfer_config = replace(
+            kv_transfer_config,
+            kv_connector_extra_config={
+                **kv_transfer_config.kv_connector_extra_config,
+                LAYERWISE_REUSE_BACKING_BYTES: reuse_layout.kv_cache_tensors[0].size,
+            },
+        )
+    return kv_cache_config

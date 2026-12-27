@@ -705,7 +705,7 @@ def test_public_qwen4_grouping_and_pool_charge_match_physical_backing() -> None:
 
 
 def test_qsa_hisparse_publishes_transfer_metadata_without_pool_planning(monkeypatch):
-    from vllm_ascend.core import kv_cache_accounting
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import cache_planner
     from vllm_ascend.hisparse import host_pool
 
     runtime = SimpleNamespace(
@@ -719,7 +719,7 @@ def test_qsa_hisparse_publishes_transfer_metadata_without_pool_planning(monkeypa
         pytest.fail("QSA HiSparse must bypass shared host pooling and layerwise reuse")
 
     monkeypatch.setattr(host_pool, "plan_shared_host_pool", unexpected_pool)
-    monkeypatch.setattr(kv_cache_accounting, "plan_layerwise_cache_reuse", unexpected_pool)
+    monkeypatch.setattr(cache_planner, "plan_layerwise_cache_reuse", unexpected_pool)
     monkeypatch.setattr(planning.DefaultKVCacheConfigBuilder, "get_kv_cache_config_from_groups", lambda *args: placed)
     result = AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(runtime, _groups(), 8)
     assert result is placed

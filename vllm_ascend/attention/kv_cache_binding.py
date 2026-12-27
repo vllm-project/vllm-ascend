@@ -143,6 +143,26 @@ def _views_match_page(views: tuple, page: torch.Tensor) -> bool:
     return anchored
 
 
+def _bound_device_views(
+    layer: Any, page: torch.Tensor, *, planes_only: bool = False
+) -> torch.Tensor | tuple[torch.Tensor, ...] | None:
+    """Resolve physical views against the current allocation, without retaining storage.
+
+    MiniMax exposes transposed kernel views and separate physical transfer views.
+    A stale explicit binding must not fall back to the kernel layout. Copies only
+    need multi-component planes; Core already copies page-local views correctly.
+    """
+    bound = getattr(layer, "_ascend_transfer_kv_cache", None)
+    if bound is None:
+        bound = getattr(layer, "kv_cache", None)
+    if bound is page or not isinstance(bound, (tuple, torch.Tensor)):
+        return None
+    if planes_only and (not isinstance(bound, KVCacheComponentPlanes) or len(bound) < 2):
+        return None
+    views = bound if isinstance(bound, tuple) else (bound,)
+    return bound if _views_match_page(views, page) else None
+
+
 def resolve_connector_kv_caches(
     kv_caches: dict[str, Any],
     forward_context: dict[str, Any] | None,
@@ -163,15 +183,8 @@ def resolve_connector_kv_caches(
     for name, page in kv_caches.items():
         if name in shared_targets or not (isinstance(page, torch.Tensor) and page.ndim == 4):
             continue
-        layer = forward_context.get(name)
-        bound = getattr(layer, "_ascend_transfer_kv_cache", None)
-        if bound is None:
-            bound = getattr(layer, "kv_cache", None)
-        if bound is page or not isinstance(bound, (tuple, torch.Tensor)):
-            continue
-        # Single indexer/ring tensors and tuples share the same ownership checks.
-        views = bound if isinstance(bound, tuple) else (bound,)
-        if _views_match_page(views, page):
+        bound = _bound_device_views(forward_context.get(name), page)
+        if bound is not None:
             resolved[name] = bound
     if not resolved:
         return kv_caches
@@ -199,13 +212,8 @@ def bound_component_planes(layer: Any, page: torch.Tensor, spec: KVCacheSpec) ->
     """
     if getattr(spec, "store_on_host", False):
         return None
-    # MiniMax binds transposed kernel views while retaining the physical planes.
-    bound = getattr(layer, "_ascend_transfer_kv_cache", None)
-    if bound is None:
-        bound = getattr(layer, "kv_cache", None)
-    if isinstance(bound, KVCacheComponentPlanes) and _planes_match_page(bound, page):
-        return bound
-    return None
+    bound = _bound_device_views(layer, page, planes_only=True)
+    return bound if isinstance(bound, KVCacheComponentPlanes) else None
 
 
 def _incompatible_plane_overlaps(config, overlapping_layers, bindings) -> frozenset[str]:
