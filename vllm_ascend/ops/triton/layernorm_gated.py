@@ -52,9 +52,6 @@ UB_RESERVE_BYTES = 8 * 1024
 # Empirical B3 tuning. Scale BASE tiles with K = ceil(P/4): BM8 improves
 # short workloads, BM32 amortizes per-tile overhead. UB may require BM < 8.
 BASE_CORE_DIVISOR = 4
-# Packed N128 at P=40 showed a clear same-BM HOIST gain at five tiles
-# per core on average (M=6400), but no clear gain at M=4096.
-HOIST_MIN_TILES_PER_CORE = 5
 _MAX_I32_OFFSET = (1 << 31) - 1
 
 
@@ -109,22 +106,52 @@ def _select_block_m(bn, element_size, has_gate, has_bias, norm_before_gate, *, h
     return min(cap, 1 << (rows.bit_length() - 1))
 
 
-def _offsets_fit(M, bn, bm, row_strides, *, group_size, ngroups):
-    if bm is None:
-        return False
-    last_row = ((M + bm - 1) // bm) * bm - 1
-    # Every BASE program owns one group. Bound its parameter/data group offset
-    # and group-major statistics, including masked row/column lanes.
-    last_column = (ngroups - 1) * group_size + bn - 1
-    last_statistic = (ngroups - 1) * M + last_row
-    return (
-        last_statistic <= _MAX_I32_OFFSET
-        and last_column <= _MAX_I32_OFFSET
-        and all(
-            type(stride) is int and stride >= 0 and last_row * stride + last_column <= _MAX_I32_OFFSET
-            for stride in row_strides
-        )
-    )
+# With gate before normalization, bias and conversion, both estimates are
+# maximal. At BN=1 the cost above the reserve is the cost per column.
+# Derive the common full-cap width once (BN <= 128 for this budget).
+def _cap_width(hoist, cap):
+    fixed, per_row = _ub_cost(1, 2, True, True, False, hoist=hoist)
+    return (CALIBRATED_UB_BYTES - UB_RESERVE_BYTES) // (fixed - UB_RESERVE_BYTES + cap * per_row)
+
+
+_FULL_CAP_WIDTH_LIMIT = min(_cap_width(False, BASE_BM_CAP), _cap_width(True, HOIST_BM_CAP))
+_FULL_CAP_BN = 1 << (_FULL_CAP_WIDTH_LIMIT.bit_length() - 1)
+# Last padded row <= (M - 1) + (largest tile - 1).
+_MAX_PADDED_ROW_EXTRA = max(BASE_BM_CAP, HOIST_BM_CAP) - 2
+_BASE8 = LaunchSpec("FT_BASE", 8)
+_BASE16 = LaunchSpec("FT_BASE", 16)
+_BASE_MAX = LaunchSpec("FT_BASE", BASE_BM_CAP)
+_HOIST_MAX = LaunchSpec("FT_PERSIST_HOIST", HOIST_BM_CAP)
+
+
+def _base_work(M, p):
+    scale = (p + BASE_CORE_DIVISOR - 1) // BASE_CORE_DIVISOR
+    return _BASE8 if M <= 8 * scale else _BASE16 if M <= 16 * scale else _BASE_MAX  # noqa: SIM300 - M is the row count.
+
+
+def _exceeds_wave(M, p, base_bm):
+    # On B3, packed N128 BASE32 eager submission cost rose above P programs.
+    # Compare ceil(M / BASE_BM) to P even when HOIST needs a smaller tile.
+    return M > p * base_bm  # noqa: SIM300 - M is the row count.
+
+
+def _row_limit(M, bn, strides, group_size, ngroups):
+    """Largest padded row allowed by statistics and every operand."""
+    largest = 0
+    for stride in strides:
+        if type(stride) is not int or stride < 0:
+            return -1
+        if stride > largest:
+            largest = stride
+    room = _MAX_I32_OFFSET - (ngroups - 1) * group_size - (bn - 1)
+    if room < 0:
+        return -1
+    stats = _MAX_I32_OFFSET - (ngroups - 1) * M
+    return min(stats, room // largest) if largest else stats
+
+
+def _last_row(M, bm):
+    return ((M + bm - 1) // bm) * bm - 1
 
 
 def _select_layernorm_launch(
@@ -161,29 +188,25 @@ def _select_layernorm_launch(
         return fallback
     # Preserve the original padded-offset eligibility, including for grouped BASE.
     legacy_bm = min(base_bm, GROUPED_BASE_BM_CAP)
-    if not _offsets_fit(M, bn, legacy_bm, strides, group_size=N_group, ngroups=ngroups):
+    limit = _row_limit(M, bn, strides, N_group, ngroups)
+    if _last_row(M, legacy_bm) > limit:
         return fallback
     if ngroups > 1:
         return LaunchSpec("FT_BASE", legacy_bm)
 
-    # Even BM1 needs this many rows. Smaller power-of-two tiles cannot
-    # extend past the last padded row already checked for legacy_bm.
-    min_tiles = runtime_p * HOIST_MIN_TILES_PER_CORE
-    if M >= min_tiles:
-        hoist_bm = _select_block_m(bn, element_size, has_gate, has_bias, norm_before_gate, hoist=True)
-        if hoist_bm is not None and M > (min_tiles - 1) * hoist_bm:
-            if hoist_bm <= legacy_bm or _offsets_fit(M, bn, hoist_bm, strides, group_size=N_group, ngroups=ngroups):
-                return LaunchSpec("FT_PERSIST_HOIST", hoist_bm)
-
-    scale = (runtime_p + BASE_CORE_DIVISOR - 1) // BASE_CORE_DIVISOR
-    work_bm = 8 if M <= 8 * scale else 16 if M <= 16 * scale else BASE_BM_CAP
+    work_bm = _base_work(M, runtime_p).block_m
     base_bm = min(base_bm, work_bm)
     # A larger tile can overflow int32 in masked rows even when BM16 fits.
-    if base_bm > legacy_bm and not _offsets_fit(M, bn, base_bm, strides, group_size=N_group, ngroups=ngroups):
+    if base_bm > legacy_bm and _last_row(M, base_bm) > limit:
         base_bm = legacy_bm
+    if _exceeds_wave(M, runtime_p, base_bm):
+        hoist_bm = _select_block_m(bn, element_size, has_gate, has_bias, norm_before_gate, hoist=True)
+        if hoist_bm is not None and _last_row(M, hoist_bm) <= limit:
+            return LaunchSpec("FT_PERSIST_HOIST", hoist_bm)
     return LaunchSpec("FT_BASE", base_bm)
 
 
+FLOATS = (torch.float16, torch.bfloat16, torch.float32)
 _ACTIVATION_SWISH = 0
 _ACTIVATION_SIGMOID = 1
 
@@ -448,16 +471,26 @@ def layer_norm_fwd_npu(
     is_rms_norm=False,
     activation: str = "swish",
 ):
-    M, N = x.shape
+    shape = x.shape
+    M, N = shape
     if group_size is None:
         group_size = N
     assert N % group_size == 0
     ngroups = N // group_size
 
-    assert x.stride(-1) == 1
+    stride_x, x_last = x.stride()
+    assert x_last == 1
+    z_heads = stride_z_row = stride_z_token = 0
     if z is not None:
-        assert z.stride(-1) == 1
-        assert z.shape == (M, N) or (z.ndim == 3 and z.shape[0] * z.shape[1] == M and z.shape[2] == N)
+        zs = z.shape
+        if len(zs) == 3:
+            tokens, z_heads, width = zs
+            assert tokens * z_heads == M and width == N
+            stride_z_token, stride_z_row, z_last = z.stride()
+        else:
+            assert zs == shape
+            stride_z_row, z_last = z.stride()
+        assert z_last == 1
     assert weight.shape == (N,)
     assert weight.stride(-1) == 1
     if bias is not None:
@@ -467,59 +500,78 @@ def layer_norm_fwd_npu(
     runtime_p = None
     ub_bytes = None
     adaptive_eligible = False
-    if getattr(getattr(x, "device", None), "type", None) == "npu":
+    device = x.device
+    if device.type == "npu":
         # The shared initializer queries once; initialized workers reuse its cache.
         init_device_properties_triton()
         runtime_p = get_vectorcore_num()
         ub_bytes = get_ub_size_bytes()
-        floats = (torch.float16, torch.bfloat16, torch.float32)
         adaptive_eligible = (
-            x.dtype in floats
-            and (z is None or z.dtype in floats)
-            and (out is None or out.dtype in floats)
-            and weight.dtype in floats
-            and (bias is None or bias.dtype in floats)
+            x.dtype in FLOATS
+            and (z is None or z.dtype in FLOATS)
+            and (out is None or out.dtype in FLOATS)
+            and weight.dtype in FLOATS
+            and (bias is None or bias.dtype in FLOATS)
         )
 
     if out is not None:
-        assert out.shape == x.shape
+        assert out.shape == shape
     else:
         out = torch.empty_like(x)
-    assert out.stride(-1) == 1
-    z_heads = z.shape[1] if z is not None and z.ndim == 3 else 0
-    stride_z_row = z.stride(-2) if z is not None else 0
-    stride_z_token = z.stride(0) if z_heads else 0
-    row_strides = (x.stride(0), out.stride(0))
-    if z is not None:
-        # For row r = token * H + head, r * bound covers both stride terms,
-        # including masked rows. Only the offset check uses this upper bound.
-        bound = stride_z_row
-        if z_heads:
-            bound = max(stride_z_row, triton.cdiv(stride_z_token, z_heads))
-            adaptive_eligible = adaptive_eligible and min(stride_z_row, stride_z_token) >= 0
-        row_strides += (bound,)
-    all_fp32 = x.dtype == torch.float32 and (z is None or z.dtype == torch.float32) and out.dtype == torch.float32
-    spec = _select_layernorm_launch(
-        M,
-        group_size,
-        ngroups,
-        runtime_p,
-        ub_bytes=ub_bytes,
-        adaptive_eligible=adaptive_eligible,
-        element_size=4 if all_fp32 else 2,
-        has_gate=z is not None,
-        has_bias=bias is not None,
-        norm_before_gate=norm_before_gate,
-        row_strides=row_strides,
-    )
+    stride_y, y_last = out.stride()
+    assert y_last == 1
+    # Skip per-mode sizing when both caps fit. Use the full token stride
+    # as a cheap upper bound and retry with the tighter bound below if needed.
+    # At this width the BASE feature limit cannot bind for supported dtypes.
+    if (
+        adaptive_eligible
+        and ngroups == 1
+        and 0 < N <= _FULL_CAP_BN
+        and type(runtime_p) is int
+        and runtime_p > 0
+        and type(ub_bytes) is int
+        and ub_bytes >= CALIBRATED_UB_BYTES
+        and type(M) is int
+        and M > 0
+        and type(group_size) is int
+        and min(stride_x, stride_y, stride_z_row, stride_z_token) >= 0
+        and (M + _MAX_PADDED_ROW_EXTRA) * max(1, stride_x, stride_y, stride_z_row, stride_z_token)
+        <= _MAX_I32_OFFSET - (_FULL_CAP_BN - 1)
+    ):
+        block_n = triton.next_power_of_2(group_size)
+        spec = _base_work(M, runtime_p)
+        if _exceeds_wave(M, runtime_p, spec.block_m):
+            spec = _HOIST_MAX
+    else:
+        block_n = min(65536 // x.element_size(), triton.next_power_of_2(group_size))
+        row_strides = (stride_x, stride_y)
+        if z is not None:
+            bound = stride_z_row
+            if z_heads:
+                # Row t*H+h must cover t*token_stride + h*head_stride.
+                bound = max(stride_z_row, triton.cdiv(stride_z_token, z_heads))
+                adaptive_eligible = adaptive_eligible and min(stride_z_row, stride_z_token) >= 0
+            row_strides += (bound,)
+        all_fp32 = x.dtype == torch.float32 and (z is None or z.dtype == torch.float32) and out.dtype == torch.float32
+        spec = _select_layernorm_launch(
+            M,
+            group_size,
+            ngroups,
+            runtime_p,
+            ub_bytes=ub_bytes,
+            adaptive_eligible=adaptive_eligible,
+            element_size=4 if all_fp32 else 2,
+            has_gate=z is not None,
+            has_bias=bias is not None,
+            norm_before_gate=norm_before_gate,
+            row_strides=row_strides,
+        )
 
-    mean = torch.empty((ngroups * M,), dtype=torch.float32, device=x.device) if not is_rms_norm else None
-    rstd = torch.empty((ngroups * M,), dtype=torch.float32, device=x.device)
+    mean = torch.empty((ngroups * M,), dtype=torch.float32, device=device) if not is_rms_norm else None
+    rstd = torch.empty((ngroups * M,), dtype=torch.float32, device=device)
 
     # BASE selections retain the upstream feature-dimension guard.
     if spec.impl == "FT_BASE":
-        max_fused_size = 65536 // x.element_size()
-        block_n = min(max_fused_size, triton.next_power_of_2(group_size))
         if group_size > block_n:
             raise RuntimeError(
                 f"layer_norm_fwd_npu: Feature dim too large, got {group_size}, max supported is {block_n}."
@@ -533,8 +585,8 @@ def layer_norm_fwd_npu(
             z,
             mean,
             rstd,
-            x.stride(0),
-            out.stride(0),
+            stride_x,
+            stride_y,
             stride_z_row,
             stride_z_token,
             M,
@@ -549,8 +601,6 @@ def layer_norm_fwd_npu(
         )
         return out, mean, rstd
 
-    block_n = min(65536 // x.element_size(), triton.next_power_of_2(group_size))
-
     if spec.impl == "FT_PERSIST_HOIST":
         if ngroups != 1:
             raise DispatchConfigError("FT_PERSIST_HOIST requires ngroups == 1")
@@ -564,8 +614,8 @@ def layer_norm_fwd_npu(
             z,
             mean,
             rstd,
-            x.stride(0),
-            out.stride(0),
+            stride_x,
+            stride_y,
             stride_z_row,
             stride_z_token,
             M,
