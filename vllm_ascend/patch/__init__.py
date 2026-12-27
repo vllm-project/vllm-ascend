@@ -1045,6 +1045,8 @@
 #       first-tensor wrapper in patch_attn_utils.py.
 #       Preserve #55688's ReplaySSM tracker collection for inherited scheduler
 #       block copies when the supported upstream exports that collector.
+#       Also wire adaptive verification's draft early-exit state after creating
+#       the manager, matching the hook the copied upstream initializer had.
 #    Related PR (if no, explain why):
 #       No upstream PR linked; this adapts Ascend multi-tensor allocations.
 #    Future Plan:

@@ -218,6 +218,38 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
             return super().run_fullgraph(desc)
         return self._updatable_graph_replay(desc, draft_attn_metadatas)
 
+    def collapse_decode_graphs_to_largest(self) -> None:
+        """Serve all uniform draft decode batches with the largest captured graph.
+
+        torch_npu currently does not reuse conditional-branch allocations
+        across captured graphs (the torch_npu counterpart of upstream
+        torch#192098), so every captured request-size shape adds the full
+        conditional body's graph memory.  Early-exit draft decode captures only
+        the largest full graph and pads smaller batches to it.
+        """
+        full_mode = CUDAGraphMode.FULL
+        full_descs = self._capture_descs.get(full_mode, [])
+        if not full_descs or not self._decode_descs:
+            return
+        largest_for_group = {}
+        decode_descs = set()
+        for key, table in self._decode_descs.items():
+            unique = list(dict.fromkeys(table))
+            if not unique:
+                continue
+            largest = max(unique, key=lambda desc: desc.num_tokens)
+            largest_for_group[key] = largest
+            decode_descs.update(unique)
+            self._decode_descs[key] = [largest] * (self.max_num_reqs + 1)
+        if not largest_for_group:
+            return
+        largest_set = set(largest_for_group.values())
+        kept = [desc for desc in full_descs if desc not in decode_descs or desc in largest_set]
+        for desc in largest_set:
+            if desc not in kept:
+                kept.append(desc)
+        self._capture_descs[full_mode] = kept
+
     def _updatable_graph_replay(self, desc, draft_attn_metadatas):
         graph = self.graphs[desc]
         assert isinstance(graph, UpdatableGraph)
@@ -229,6 +261,13 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         )
         resolved_tasks = graph.resolve_tasks(source)
         self.update_stream.wait_stream(torch.npu.current_stream())
+        early_exit = getattr(self.speculator, "early_exit", None)
+        if early_exit is not None and not self.is_draft_model_prefill:
+            # With IF-node chains, a branch skipped in the previous replay can
+            # leave its graph-task event pending.  Updating parameters before
+            # replay keeps resumed branches on the current step's metadata.
+            graph.update(self.update_stream, resolved_tasks)
+            return super().run_fullgraph(desc)
         ret = super().run_fullgraph(desc)
         graph.update(self.update_stream, resolved_tasks)
         return ret

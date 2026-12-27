@@ -534,6 +534,71 @@ def test_updatable_graph_replay_uses_param_source(use_dcp, architecture, is_pref
     graph.update.assert_called_once_with(manager.update_stream, resolved_tasks)
 
 
+def test_collapse_decode_graphs_to_largest_keeps_one_decode_shape():
+    manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
+    manager.max_num_reqs = 4
+    small = cudagraph_utils.BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL, num_tokens=2, num_reqs=2, uniform_token_count=1
+    )
+    large = cudagraph_utils.BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL, num_tokens=4, num_reqs=4, uniform_token_count=1
+    )
+    token_keyed = cudagraph_utils.BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL, num_tokens=8, num_reqs=None, uniform_token_count=None
+    )
+    manager._capture_descs = {CUDAGraphMode.FULL: [small, large, token_keyed]}
+    manager._decode_descs = {(1, 0, 1): [small, small, small, large, large]}
+
+    manager.collapse_decode_graphs_to_largest()
+
+    assert manager._capture_descs[CUDAGraphMode.FULL] == [large, token_keyed]
+    assert manager._decode_descs[(1, 0, 1)] == [large] * 5
+
+
+@pytest.mark.parametrize("is_prefill", [False, True])
+def test_updatable_graph_replay_updates_before_replay_for_early_exit(is_prefill):
+    manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
+    manager.update_stream = MagicMock()
+    manager.is_draft_model_prefill = is_prefill
+    desc = MagicMock(num_reqs=2)
+    graph = MagicMock()
+    resolved_tasks = object()
+    graph.resolve_tasks.return_value = resolved_tasks
+    manager.graphs = {desc: graph}
+    manager.speculator = SimpleNamespace(
+        early_exit=object(),
+        build_param_source=MagicMock(return_value=object()),
+    )
+    current_stream = object()
+    order = []
+    graph.update.side_effect = lambda *args: order.append("update")
+
+    def replay(desc):
+        order.append("replay")
+        return "result"
+
+    with (
+        patch(
+            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.UpdatableGraph",
+            MagicMock,
+        ),
+        patch(
+            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.torch.npu.current_stream",
+            return_value=current_stream,
+        ),
+        patch.object(
+            SpeculatorCudaGraphManager,
+            "run_fullgraph",
+            side_effect=replay,
+        ),
+    ):
+        result = manager._updatable_graph_replay(desc, [object()])
+
+    assert result == "result"
+    expected = ["replay", "update"] if is_prefill else ["update", "replay"]
+    assert order == expected
+
+
 @pytest.mark.parametrize(
     "use_dcp,architecture,is_prefill",
     [(True, "MLA", True), (True, "MLA", False), (True, "GQA", True), (False, "MLA", True)],
