@@ -166,8 +166,13 @@ def test_launcher_grid_strides_and_empty_batch(launch, tokens):
     assert tiles == {"BLOCK_ROWS": rows, "BLOCK_COLS": 8192, "BLOCK_CORE": 4096, "BLOCK_HEADS": 32}
 
 
-@pytest.mark.parametrize("tokens,replicated", [(1, False), (4, False), (1024, False), (1025, False), (1024, True)])
-def test_actual_gdn_forward_dispatch(monkeypatch, launch, tokens, replicated):
+@pytest.mark.parametrize(
+    "tokens,layout",
+    [(1, "flat"), (4, "flat"), (1024, "flat"), (1025, "flat"), (1024, "replicated"), (1, "packed"), (1025, "packed")],
+)
+def test_actual_gdn_forward_dispatch(monkeypatch, launch, tokens, layout):
+    replicated = layout == "replicated"
+    packed = layout == "packed"
     source = (ROOT / "vllm_ascend/attention/gdn.py").read_text()
     cls = next(
         n for n in ast.parse(source).body if isinstance(n, ast.ClassDef) and n.name == "AscendGatedDeltaNetAttention"
@@ -184,6 +189,7 @@ def test_actual_gdn_forward_dispatch(monkeypatch, launch, tokens, replicated):
         return qkv, x[:, width:].reshape(tokens, heads, dim), b, a, core
 
     def core(qkv, b, a, z, out, prefix, flag):
+        assert not packed
         assert qkv.shape == (tokens, 8192)
         assert b.shape == a.shape == (tokens, 32)
         assert out.shape == (tokens, 32, 128)
@@ -192,6 +198,14 @@ def test_actual_gdn_forward_dispatch(monkeypatch, launch, tokens, replicated):
         assert (prefix, flag) == ("test", False)
         out.copy_(2 * z)
 
+    def packed_core(qkvz, mixed_ba, out, prefix, flag):
+        assert packed
+        assert qkvz is x and mixed_ba is ba
+        assert (prefix, flag) == ("test", False)
+        out.copy_(2 * qkvz[:, 8192:].reshape(tokens, 32, 128))
+
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    monkeypatch.setattr(torch.ops.vllm, "qwen_gdn_packed_attention_core_norm_with_output", packed_core, raising=False)
     monkeypatch.setattr(torch.ops.vllm, "qwen_gdn_attention_core_norm_with_output", core, raising=False)
     scope = {
         "torch": torch,
@@ -206,6 +220,7 @@ def test_actual_gdn_forward_dispatch(monkeypatch, launch, tokens, replicated):
         in_proj_qkvz=lambda h: (x, None),
         in_proj_ba=lambda h: (ba, None),
         gqa_interleaved_layout=False,
+        use_packed_gdn=packed,
         key_dim=2048,
         value_dim=4096,
         tp_size=1,
@@ -216,7 +231,7 @@ def test_actual_gdn_forward_dispatch(monkeypatch, launch, tokens, replicated):
     )
     output = scope["forward"](layer, torch.zeros(tokens, 1, dtype=torch.bfloat16))
     assert torch.equal(output, 2 * original_x[:, 8192:])
-    assert len(launch) == int(not replicated and tokens > 1)
+    assert len(launch) == int(not packed and not replicated and tokens > 1)
     assert torch.equal(x, original_x) and torch.equal(ba, original_ba)
 
 

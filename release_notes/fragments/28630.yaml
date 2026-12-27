@@ -1,0 +1,21 @@
+pr: 28630
+entries:
+  - category: feature
+    text: >-
+      Qwen3.5 MoE with merged projections and no LoRA can shard GDN heads
+      over PCP ranks with TP set to 1. Choose a PCP size that divides
+      both the key and value head counts.
+  - category: feature
+    text: >-
+      INT8 GQA on A2 and A3 now supports prefill context parallelism
+      (PCP) with tensor parallelism. Each rank quantizes K/V before
+      exchanging the rows. Keep decode context parallelism at 1.
+  - category: performance
+    text: >-
+      Qwen3.5 MoE uses packed GDN projections with TP or PCP when
+      the gate projections are local to each rank, avoiding a separate
+      copy of the output gate.
+  - category: performance
+    text: >-
+      Qwen3.5 MoE can use FlashComm1 to shard tokens within each supported
+      pipeline stage while passing full tensors between stages.

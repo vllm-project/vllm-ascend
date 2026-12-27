@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from tests.ut.base import PytestBase
+from vllm_ascend.ops.triton import pcp_kv_cache, qfa_pcp
 from vllm_ascend.ops.triton.qfa_kv_scatter import (
     scatter_k_descale,
     scatter_kv_payload,
@@ -14,6 +15,39 @@ from vllm_ascend.ops.triton.qfa_kv_scatter import (
 
 MODULE = "vllm_ascend.ops.triton.qfa_kv_scatter"
 HEADS, BLOCKS, DIM, BLOCK_SIZE = 2, 4, 256, 128
+
+
+@pytest.mark.parametrize(
+    "rows,prefix,cores,ub_kib,quant_grid,scatter_grid,scatter_tile",
+    [
+        (9, 1, 48, 192, 2, 34, 1),
+        (32768, 0, 48, 192, 48, 48, 8),
+        (256, 0, 24, 128, 24, 24, 4),
+        (259, 2, 48, 192, 33, 48, 8),
+    ],
+)
+def test_pcp_vector_core_grids(monkeypatch, rows, prefix, cores, ub_kib, quant_grid, scatter_grid, scatter_tile):
+    quant, scatter = MagicMock(), MagicMock()
+    monkeypatch.setattr(pcp_kv_cache, "get_ub_size_bytes", lambda: ub_kib * 1024)
+    monkeypatch.setattr(qfa_pcp, "init_device_properties_triton", lambda: None)
+    monkeypatch.setattr(qfa_pcp, "get_vectorcore_num", lambda: cores)
+    monkeypatch.setattr(qfa_pcp, "_quantize_pcp_kv_kernel", quant)
+    monkeypatch.setattr(qfa_pcp, "_scatter_pcp_kv_kernel", scatter)
+    with torch.device("meta"):
+        key = torch.empty(rows, HEADS, DIM)
+        send, local = qfa_pcp.quantize_pcp_kv(key, key, torch.ones(HEADS), prefix)
+        slots = torch.arange(2 * rows)
+        blocks = (2 * rows + BLOCK_SIZE - 1) // BLOCK_SIZE
+        k = _payload_cache(HEADS, blocks)
+        kd = _descale_cache(HEADS, blocks).unsqueeze(-1)
+        qfa_pcp.scatter_pcp_kv(send.repeat(2), local, slots, (k, kd, k), rows, prefix)
+    quant.__getitem__.assert_called_once_with((quant_grid,))
+    scatter.__getitem__.assert_called_once_with((scatter_grid,))
+    rank_tiles, gathered_tiles, total_tiles, tile = scatter.__getitem__.return_value.call_args.args[10:14]
+    assert tile == scatter_tile
+    assert rank_tiles == ((rows - prefix) * HEADS + tile - 1) // tile
+    assert gathered_tiles == 2 * rank_tiles
+    assert total_tiles == gathered_tiles + (prefix * HEADS + tile - 1) // tile
 
 
 def _payload_cache(heads: int, blocks: int) -> torch.Tensor:

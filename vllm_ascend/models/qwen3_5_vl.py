@@ -61,10 +61,12 @@ from vllm.model_executor.models.vision import run_dp_sharded_mrope_vision_model
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFieldConfig
 
+from vllm_ascend.attention.utils import is_pcp_enabled
 from vllm_ascend.models.qwen_gdn_recoverssm import (
     gdn_mamba_state_dtype_from_config,
     gdn_mamba_state_shape_from_config,
 )
+from vllm_ascend.ops.head_parallel import get_head_sharded_state_shape
 
 # Marker stored in the mm_kwargs dicts produced by select_encoder_cudagraph_items
 # once device-side preprocessing has been applied. The graph manager re-packs
@@ -421,6 +423,11 @@ class AscendQwen3_5ForConditionalGeneration(_AscendVLPreprocessMixin, Qwen3_5For
     dummy_inputs=Qwen3VLDummyInputsBuilder,
 )
 class AscendQwen3_5MoeForConditionalGeneration(_AscendVLPreprocessMixin, Qwen3_5MoeForConditionalGeneration):
+    def get_model_state_cls(self):
+        # The text model supplies the PCP override only on standard workers.
+        hook = getattr(self.language_model, "get_model_state_cls", None)
+        return hook() if hook is not None else None
+
     def process_weights_after_loading(self) -> None:
         # vLLM finalizes the model after W4A8 packing and before the first profile.
         parent_hook = getattr(super(), "process_weights_after_loading", None)
@@ -433,6 +440,8 @@ class AscendQwen3_5MoeForConditionalGeneration(_AscendVLPreprocessMixin, Qwen3_5
 
     @classmethod
     def get_mamba_state_shape_from_config(cls, config):
+        if is_pcp_enabled(config):
+            return get_head_sharded_state_shape(config, gdn_mamba_state_shape_from_config)
         return gdn_mamba_state_shape_from_config(config)
 
     @classmethod
