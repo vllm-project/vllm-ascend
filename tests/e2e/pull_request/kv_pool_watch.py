@@ -8,6 +8,7 @@ Counters are read as deltas; hybrid cases reset local KV between rounds.
 from __future__ import annotations
 
 import contextlib
+import glob
 import json
 import os
 import random
@@ -504,6 +505,175 @@ def run_pool_hit_sequence(
         flush=True,
     )
     return summary
+
+
+MEMCACHE_META_LOG_GLOB = "/var/log/memcache_hybrid/logs/mmc-meta*.log"
+# The MetaService logs a "Metrics summary" line every 30 seconds.
+MEMCACHE_META_SUMMARY_INTERVAL_SECONDS = 30.0
+MEMCACHE_META_READ_TIMEOUT_SECONDS = MEMCACHE_META_SUMMARY_INTERVAL_SECONDS * 4
+MEMCACHE_BYTE_UNITS = (("TB", 1024**4), ("GB", 1024**3), ("MB", 1024**2), ("KB", 1024), ("B", 1))
+
+
+def parse_memcache_meta_summary(line: str) -> dict[str, float]:
+    """Counters and tier usage (bytes) of one MetaService ``Metrics summary`` line."""
+    fields = {name: float(value) for name, value in re.findall(r"(\w+)=(\d+)", line)}
+    for name, used, total in re.findall(r"(\w+)=([0-9.]+[KMGT]?B)/([0-9.]+[KMGT]?B)", line):
+        fields[f"{name}_used_bytes"] = _memcache_bytes(used)
+        fields[f"{name}_total_bytes"] = _memcache_bytes(total)
+    return fields
+
+
+def _memcache_bytes(text: str) -> float:
+    for unit, scale in MEMCACHE_BYTE_UNITS:
+        if text.endswith(unit):
+            return float(text[: -len(unit)]) * scale
+    raise ValueError(f"not a Memcache byte size: {text}")
+
+
+def read_memcache_meta_metrics(*, not_before: float) -> dict[str, float]:
+    """Latest Memcache MetaService ``Metrics summary`` logged at or after ``not_before``.
+
+    The summary is periodic, so the read waits for a line whose local timestamp
+    is not older than ``not_before`` (epoch seconds); counters read that way
+    cover everything that finished before the call.
+
+    Args:
+        not_before: Epoch seconds the summary must not predate.
+
+    Returns:
+        The counters of the newest summary line, plus ``<tier>_used_bytes`` and
+        ``<tier>_total_bytes`` for the reported tiers.
+
+    Raises:
+        TimeoutError: No fresh summary line appeared in the MetaService logs.
+    """
+    deadline = time.time() + MEMCACHE_META_READ_TIMEOUT_SECONDS
+    while True:
+        newest: tuple[float, dict[str, float]] | None = None
+        newest_usage: tuple[float, dict[str, float]] | None = None
+        for path in glob.glob(MEMCACHE_META_LOG_GLOB):
+            if time.time() - os.path.getmtime(path) > MEMCACHE_META_READ_TIMEOUT_SECONDS:
+                continue
+            with open(path, errors="replace") as handle:
+                for line in handle:
+                    if "Metrics summary:" not in line:
+                        continue
+                    stamp = time.mktime(time.strptime(line[:19], "%Y-%m-%d %H:%M:%S"))
+                    fields = parse_memcache_meta_summary(line)
+                    if newest is None or stamp > newest[0]:
+                        newest = (stamp, fields)
+                    # Only some summaries carry the tier usage; keep the newest that does.
+                    if fields.get("dram_total_bytes", 0.0) > 0 and (newest_usage is None or stamp > newest_usage[0]):
+                        newest_usage = (stamp, fields)
+        if newest is not None and newest[0] >= not_before - 1.0:
+            counters = dict(newest[1])
+            if newest_usage is not None:
+                counters.update({name: value for name, value in newest_usage[1].items() if name.endswith("_bytes")})
+            return counters
+        if time.time() > deadline:
+            raise TimeoutError(
+                "no Memcache MetaService metrics summary logged since "
+                f"{time.strftime('%H:%M:%S', time.localtime(not_before))}"
+            )
+        time.sleep(2.0)
+
+
+LOAD_TOKEN_BASE = 1000
+LOAD_TOKEN_SPAN = 7000
+
+
+def build_load_prompts(prefixes: int, tokens: int) -> list[list[int]]:
+    """``prefixes`` token-id prompts with mutually distinct sequences."""
+    return [
+        [LOAD_TOKEN_BASE + (index * 7 + position * 13) % LOAD_TOKEN_SPAN for position in range(tokens)]
+        for index in range(prefixes)
+    ]
+
+
+def report_meta_metrics(tag: str, metrics: dict[str, float], baseline: dict[str, float]) -> None:
+    """Print the MetaService counters and tier usage as deltas from ``baseline``."""
+    dram_used = metrics.get("dram_used_bytes", 0.0)
+    dram_total = metrics.get("dram_total_bytes", 0.0)
+    dram_ratio = dram_used / dram_total if dram_total > 0 else 0.0
+    print(
+        f"[kv_pool_meta] {tag} memcache metrics: keys={metrics.get('keys', 0.0):.0f} "
+        f"dram_used={dram_used / 2**30:.2f}GiB/{dram_total / 2**30:.2f}GiB ({dram_ratio:.1%}) "
+        f"ssd_used={metrics.get('ssd_used_bytes', 0.0) / 2**30:.2f}GiB "
+        f"evict={metrics.get('evict', 0.0):.0f} rewarm={metrics.get('rewarm', 0.0):.0f} "
+        f"get_hit_dram=+{metrics.get('get_hit_dram', 0.0) - baseline.get('get_hit_dram', 0.0):.0f} "
+        f"get_hit_ssd=+{metrics.get('get_hit_ssd', 0.0) - baseline.get('get_hit_ssd', 0.0):.0f} "
+        f"batch_alloc_fail=+{metrics.get('batch_alloc_fail', 0.0) - baseline.get('batch_alloc_fail', 0.0):.0f}",
+        flush=True,
+    )
+
+
+def run_pool_load(
+    runner: Any,
+    *,
+    prompts: list[list[int]],
+    requests: int,
+    max_tokens: int,
+    tag: str = "",
+) -> dict[str, Any]:
+    """Send ``prompts`` repeatedly until ``requests`` requests are done.
+
+    Every wave submits each prompt once, so the first wave is the cold write and
+    the later ones can only be served by the pool. The in-flight concurrency is
+    the number of prompts.
+
+    Args:
+        runner: A runner exposing ``generate_greedy`` and ``get_metrics``.
+        prompts: The distinct prompts of one wave.
+        requests: Total request count, a multiple of ``len(prompts)``.
+        max_tokens: Output tokens per request.
+        tag: Prefix of the printed lines.
+
+    Returns:
+        The engine-side ``pool_hits`` over all waves, the number of ``hit_waves``,
+        the ``elapsed`` seconds of all waves, the MetaService ``metrics`` read after
+        the load, and the ``ssd_hits`` the storage tier served since its start.
+
+    Raises:
+        AssertionError: The request count is not whole waves, or a wave returned
+            fewer outputs than prompts.
+    """
+    waves = requests // len(prompts)
+    assert waves >= 2 and requests % len(prompts) == 0, (
+        f"[{tag}] {requests} requests over {len(prompts)} prompts need whole waves with at least one hit wave"
+    )
+    baseline = read_memcache_meta_metrics(not_before=time.time())
+    wave_tokens = sum(len(prompt) for prompt in prompts)
+    pool_hits = 0.0
+    elapsed_all = 0.0
+    for wave in range(waves):
+        before = snapshot_metrics(runner)
+        started = time.perf_counter()
+        outputs = runner.generate_greedy(prompts, max_tokens)
+        elapsed = time.perf_counter() - started
+        after = snapshot_metrics(runner)
+        assert len(outputs) == len(prompts), (
+            f"[{tag}] wave {wave + 1} returned {len(outputs)} of {len(prompts)} outputs"
+        )
+        wave_hits = before.delta_hits(after)
+        pool_hits += wave_hits
+        elapsed_all += elapsed
+        print(
+            f"[kv_pool_load] {tag} wave {wave + 1}/{waves} requests={len(prompts)} elapsed_s={elapsed:.1f} "
+            f"throughput={wave_tokens / elapsed:.0f}tok/s pool_hits=+{wave_hits:.0f} "
+            f"pool_queries=+{before.delta_queries(after):.0f}",
+            flush=True,
+        )
+        report_meta_metrics(
+            f"{tag} after wave {wave + 1}", read_memcache_meta_metrics(not_before=time.time()), baseline
+        )
+    metrics = read_memcache_meta_metrics(not_before=time.time())
+    return {
+        "pool_hits": pool_hits,
+        "hit_waves": waves - 1,
+        "elapsed": elapsed_all,
+        "metrics": metrics,
+        "ssd_hits": metrics.get("get_hit_ssd", 0.0) - baseline.get("get_hit_ssd", 0.0),
+    }
 
 
 # --- A/B runner -------------------------------------------------------------
