@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import Any, TypeAlias
 
 import torch
-from vllm.v1.kv_cache_interface import KVCacheSpec
+from vllm.v1.kv_cache_interface import KVCacheSpec, KVCacheTensor
 
 from vllm_ascend.attention.kv_cache_layout import describe_cache_layout, manager_cache_pages, tightly_packed_pages
 from vllm_ascend.attention.kv_cache_views import KVCacheComponentPlanes
@@ -19,20 +19,25 @@ _ACTIVE_SLOT_OVERLAPS: ContextVar[tuple[Any, frozenset[str], frozenset[str], boo
 )
 
 
+def _slot_key(tensor: KVCacheTensor, index: int) -> tuple[bool, int]:
+    """Offsets are relative to the host or device pool that owns the tensor."""
+    return tensor.host_resident, tensor.offset + index * tensor.layer_stride
+
+
 def _compute_cross_group_slot_overlaps(config) -> tuple[frozenset[str], frozenset[str], bool]:
     """Compute layers whose physical slot is overlaid by another cache group in O(N)."""
     groups = getattr(config, "kv_cache_groups", ())
     if len(groups) <= 1:
         return frozenset(), frozenset(), False
     group_by_layer = {name: gid for gid, group in enumerate(groups) for name in group.layer_names}
-    slots: dict[int, set[int]] = {}
-    layer_slots: dict[str, list[int]] = {}
+    slots: dict[tuple[bool, int], set[int]] = {}
+    layer_slots: dict[str, list[tuple[bool, int]]] = {}
     for tensor in getattr(config, "kv_cache_tensors", ()):
         for idx, name in enumerate(tensor.layers):
             gid = group_by_layer.get(name)
             if gid is None:
                 continue
-            slot = tensor.offset + idx * tensor.layer_stride
+            slot = _slot_key(tensor, idx)
             slots.setdefault(slot, set()).add(gid)
             layer_slots.setdefault(name, []).append(slot)
     overlapping_slots = {slot for slot, gids in slots.items() if len(gids) > 1}
@@ -238,11 +243,11 @@ def _incompatible_plane_overlaps(config, overlapping_layers, bindings) -> frozen
     Kernel block counts and head shapes may differ. Every owner must put the
     same manager block at the same byte range in each plane.
     """
-    slots: dict[int, list[str]] = {}
+    slots: dict[tuple[bool, int], list[str]] = {}
     for tensor in config.kv_cache_tensors:
         for idx, name in enumerate(tensor.layers):
             if name in overlapping_layers:
-                slots.setdefault(tensor.offset + idx * tensor.layer_stride, []).append(name)
+                slots.setdefault(_slot_key(tensor, idx), []).append(name)
 
     def signature(name):
         if name not in bindings:

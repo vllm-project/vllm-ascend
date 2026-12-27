@@ -865,7 +865,9 @@ def test_gqa_planned_and_bound_planes(layer_aware, padding, full_layer_aware, ex
         num_blocks=3,
         kv_cache_layout=KVCacheLayout.LBNHC,
         kv_cache_groups=groups,
-        kv_cache_tensors=[SimpleNamespace(offset=0, layer_stride=raw.nbytes, layers=[name]) for name in pages],
+        kv_cache_tensors=[
+            SimpleNamespace(offset=0, layer_stride=raw.nbytes, layers=[name], host_resident=False) for name in pages
+        ],
     )
     copies: dict[str, tuple[torch.Tensor, ...]] = {}
     bind_ascend_kv_caches(context, config, record_copy_views=copies)
@@ -911,6 +913,25 @@ def test_gqa_planned_and_bound_planes(layer_aware, padding, full_layer_aware, ex
             assert not part[:2].any()
 
 
+def test_component_plane_overlap_is_pool_local():
+    from vllm.v1.kv_cache_interface import KVCacheTensor
+
+    from vllm_ascend.attention.kv_cache_binding import _compute_cross_group_slot_overlaps
+
+    config = SimpleNamespace(
+        kv_cache_groups=[SimpleNamespace(layer_names=[name]) for name in ("device", "host", "alias")],
+        kv_cache_tensors=[
+            KVCacheTensor(size=128, layers=[name], offset=0, layer_stride=128, block_stride=64, host_resident=host)
+            for name, host in (("device", False), ("host", True), ("alias", False))
+        ],
+    )
+    _, overlaps, has_overlap = _compute_cross_group_slot_overlaps(config)
+    assert has_overlap and overlaps == {"device", "alias"}
+    config.kv_cache_tensors.pop()
+    _, overlaps, has_overlap = _compute_cross_group_slot_overlaps(config)
+    assert not has_overlap and not overlaps
+
+
 def test_component_plane_overlap_is_indexed_once_per_binding():
     from vllm_ascend.attention import kv_cache_binding as cache
 
@@ -927,8 +948,8 @@ def test_component_plane_overlap_is_indexed_once_per_binding():
         for names in (["a", "b"], [], ["c"])
     ]
     tensors = [
-        SimpleNamespace(layers=["a", "b"], offset=0, layer_stride=64),
-        SimpleNamespace(layers=["c"], offset=64, layer_stride=64),
+        SimpleNamespace(layers=["a", "b"], offset=0, layer_stride=64, host_resident=False),
+        SimpleNamespace(layers=["c"], offset=64, layer_stride=64, host_resident=False),
     ]
     config = SimpleNamespace(kv_cache_groups=groups, kv_cache_tensors=tensors)
     context = {
