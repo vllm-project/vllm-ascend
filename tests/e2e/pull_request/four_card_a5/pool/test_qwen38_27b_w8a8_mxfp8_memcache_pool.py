@@ -72,6 +72,9 @@ POOL_KV_TRANSFER_CONFIG = {
         "backend": "memcache",
         "lookup_rpc_port": "1",
         "use_layerwise": True,
+        # The layerwise scheduler defers requests while MetaService rewarms
+        # SSD-only keys into DRAM; this requires the mp executor.
+        "use_scheduler_lookup": True,
     },
 }
 
@@ -110,6 +113,7 @@ def _leg(use_pool: bool, case_name: str, underfs_root: str):
     with ExitStack() as stack:
         kwargs: dict[str, Any] = {
             "tensor_parallel_size": TP_SIZE,
+            "distributed_executor_backend": "mp",
             "dtype": "bfloat16",
             "quantization": "ascend",
             "language_model_only": True,
@@ -301,19 +305,26 @@ def test_qwen38_27b_w8a8_mxfp8_memcache_file_tier3_a5(tmp_path: Path) -> None:
         outputs = runner.generate_greedy([prompt_ids], MAX_OUTPUT_TOKENS)
         after_memcache = _read_memcache_metrics()
         after_pool = snapshot_metrics(runner)
+        answer = extract_pool_answer(outputs[0][1])
+        rewarm_delta = _delta(before_memcache, after_memcache, "memcache_rewarm_total")
+        rewarm_bytes = _delta(before_memcache, after_memcache, "memcache_rewarm_bytes_total")
+        ssd_hits = _delta(before_memcache, after_memcache, "memcache_get_hits_ssd_total")
+        dram_hits = _delta(before_memcache, after_memcache, "memcache_get_hits_dram_total")
+        rewarm_failures = _delta(before_memcache, after_memcache, "memcache_rewarm_failed_total")
+        print(
+            f"[kv_pool_tier3] case={CASE_NAME} readback answer={answer!r} rewarm+{rewarm_delta:.0f} "
+            f"rewarm_bytes+{rewarm_bytes:.0f} ssd_hits+{ssd_hits:.0f} dram_hits+{dram_hits:.0f} "
+            f"rewarm_fail+{rewarm_failures:.0f}",
+            flush=True,
+        )
         hits = assert_hit_tokens_at_least(
             before_pool,
             after_pool,
             minimum=expected_hits,
             tag=f"{CASE_NAME} tier3-readback",
         )
-        answer = extract_pool_answer(outputs[0][1])
         assert answer == POOL_SECRET, f"tier3 readback answer mismatch: {answer!r}"
         assert list(outputs[0][0]) == state["expected_tokens"], "tier3 readback tokens differ from cold hit outputs"
-        rewarm_delta = _delta(before_memcache, after_memcache, "memcache_rewarm_total")
-        rewarm_bytes = _delta(before_memcache, after_memcache, "memcache_rewarm_bytes_total")
-        ssd_hits = _delta(before_memcache, after_memcache, "memcache_get_hits_ssd_total")
-        rewarm_failures = _delta(before_memcache, after_memcache, "memcache_rewarm_failed_total")
         assert rewarm_delta > 0 or ssd_hits > 0, (
             f"tier3 readback did not rewarm from the UnderFS file backend: "
             f"rewarm={rewarm_delta}, ssd_hits={ssd_hits}, hits={hits}"
