@@ -41,7 +41,6 @@ from vllm_ascend.attention.attention_c8_mxfp import (
     mxfp_cache_views_for_spec,
     mxfp_paged_cache_views,
 )
-from vllm_ascend.attention.attention_int8_gqa import qfa_int8_paged_cache_views
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackend,
     AscendAttentionBackendImpl,
@@ -3384,13 +3383,13 @@ def test_tq_groups_without_a_dsa_builder_skip_the_formatted_mapping(for_capture,
         assert builder.tq_group_block_sizes is None
 
 
-def _c8_mxfp_vllm_config(cache_dtype: str = "mxfp8") -> SimpleNamespace:
+def _c8_mxfp_vllm_config(cache_dtype: str = "mxfp8", *, model_type: str = "unlisted") -> SimpleNamespace:
     return SimpleNamespace(
         kv_transfer_config=None,
         cache_config=SimpleNamespace(cache_dtype=cache_dtype, kv_cache_layout=None),
         attention_config=AttentionConfig(indexer_kv_dtype="auto"),
         parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=1),
-        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="qwen3_next")),
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type=model_type)),
         quant_config=None,
     )
 
@@ -3487,13 +3486,11 @@ def test_qfa_int8_only_packs_plain_full_attention(monkeypatch):
     [
         ("qwen3_5_text", KVCacheLayout.LBNHC, torch.bfloat16),
         ("qwen3_5_moe_text", KVCacheLayout.LBHNC, torch.float16),
-        ("qwen3_next", KVCacheLayout.LBNHC, torch.bfloat16),
     ],
 )
 def test_qfa_int8_preserves_dense_draft_cache(monkeypatch, model_type, layout, draft_dtype):
-    config = _c8_mxfp_vllm_config("int8")
+    config = _c8_mxfp_vllm_config("int8", model_type=model_type)
     config.quant_config = SimpleNamespace(enable_qfa_int8_quant=True)
-    config.model_config.hf_text_config.model_type = model_type
     config.model_config.use_mla = False
     config.additional_config = {}
     config.scheduler_config = SimpleNamespace(disable_hybrid_kv_cache_manager=False)
@@ -3512,8 +3509,6 @@ def test_qfa_int8_preserves_dense_draft_cache(monkeypatch, model_type, layout, d
         for name, spec in (("target", target), ("draft", draft))
     }
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
-    # Exercise split dense K/V on the legacy path and a shared backing on Qwen3.5.
-    monkeypatch.setattr(attn_utils, "requires_contiguous_pa_kv_cache", lambda *_: True)
     with set_current_vllm_config(config):
         planned = attn_utils.get_kv_cache_layer_configs(config)
         assert planned["draft"].spec.dtype == draft_dtype
@@ -3529,15 +3524,24 @@ def test_qfa_int8_preserves_dense_draft_cache(monkeypatch, model_type, layout, d
     draft_k, draft_v = caches["draft"]
     assert draft_k.dtype == draft_v.dtype == draft_dtype
     assert draft_k.numel() == draft_v.numel() == 2 * draft.block_size * draft.num_kv_heads * draft.head_size
-    if model_type == "qwen3_next":
-        assert draft_k.untyped_storage().data_ptr() != draft_v.untyped_storage().data_ptr()
-    else:
-        assert draft_k.untyped_storage().data_ptr() == key.untyped_storage().data_ptr()
-        assert draft_k.storage_offset() > 0
+    pool = key.untyped_storage().data_ptr()
+    assert all(t.untyped_storage().data_ptr() == pool for t in (descale, value, draft_k, draft_v))
+    assert draft_k.storage_offset() > 0
     draft_k.fill_(1)
     draft_v.fill_(2)
     assert torch.all(draft_k == 1) and torch.all(draft_v == 2)
     assert all(torch.count_nonzero(tensor) == 0 for tensor in (key, descale, value))
+
+
+def test_qfa_int8_does_not_override_backend_admission(monkeypatch):
+    config = _c8_mxfp_vllm_config("int8", model_type="unlisted")
+    config.quant_config = SimpleNamespace(enable_qfa_int8_quant=True)
+    target = replace(_plain_full_attention_spec(), dtype=torch.int8, kv_quant_mode=KVQuantMode.CUSTOM)
+    spec = _run_get_kv_cache_spec(monkeypatch, config, target)["attn"]
+    group = KVCacheGroupSpec(layer_names=["attn"], kv_cache_spec=spec)
+    plan = KVCacheConfig(num_blocks=2, kv_cache_tensors=[], kv_cache_groups=[group])
+    attn_groups = [AttentionGroup(AscendAttentionBackend, ["attn"], spec, 0)]
+    assert not attn_utils._can_use_unified_kv_cache(config, plan, KVCacheLayout.LBNHC, attn_groups)
 
 
 def test_qfa_int8_runtime_views_without_current_config(monkeypatch):
@@ -3584,22 +3588,20 @@ def test_get_kv_cache_spec_keeps_plain_spec_for_plain_backend(monkeypatch, cache
     assert dtypes == (original.dtype,) * 2
 
 
+@pytest.mark.parametrize("model_type", ["qwen3_5_text", "qwen3_5_moe_text"])
+@pytest.mark.parametrize("layout", [KVCacheLayout.LBNHC, KVCacheLayout.LBHNC])
 @pytest.mark.parametrize(
-    "model_type,layout,cache_dtype,backend,kernel_size,v_dim",
+    "cache_dtype,backend,kernel_size,v_dim",
     [
-        ("qwen3_5_text", KVCacheLayout.LBNHC, "auto", AscendAttentionBackend, 128, 128),
-        ("qwen3_5_moe_text", KVCacheLayout.LBHNC, "auto", AscendAttentionBackend, 128, 128),
-        ("qwen3_5_moe_text", KVCacheLayout.LBNHC, "mxfp8", AscendC8MXFPAttentionBackend, 512, 128),
-        ("qwen3_5_text", KVCacheLayout.LBHNC, "mxfp8", AscendC8MXFPAttentionBackend, 512, 128),
-        ("qwen3_5_text", KVCacheLayout.LBNHC, "int8", AscendAttentionBackend, 128, 256),
-        ("qwen3_5_moe_text", KVCacheLayout.LBHNC, "int8", AscendAttentionBackend, 128, 256),
+        ("auto", AscendAttentionBackend, 128, 128),
+        ("mxfp8", AscendC8MXFPAttentionBackend, 512, 128),
+        ("int8", AscendAttentionBackend, 128, 256),
     ],
 )
 def test_main_allocator_builds_qwen_gqa_and_gdn_views(
     monkeypatch, model_type, layout, cache_dtype, backend, kernel_size, v_dim
 ):
-    config = _c8_mxfp_vllm_config(cache_dtype)
-    config.model_config.hf_text_config.model_type = model_type
+    config = _c8_mxfp_vllm_config(cache_dtype, model_type=model_type)
     config.additional_config = {}
     if cache_dtype == "int8":
         config.quant_config = SimpleNamespace(enable_qfa_int8_quant=True)
@@ -3662,24 +3664,21 @@ def test_main_allocator_builds_qwen_gqa_and_gdn_views(
     gqa = caches["gqa"]
     assert gqa[0].untyped_storage().data_ptr() == conv.untyped_storage().data_ptr()
     ratio = manager_size // kernel_size
-    if cache_dtype != "auto":
+    if cache_dtype == "int8":
+        key, descale, value = gqa
+        assert key.shape == value.shape == (num_blocks * ratio, 2, 8, kernel_size, 32)
+        assert descale.shape == (num_blocks * ratio, 2, kernel_size, 1)
+        assert (key.dtype, descale.dtype, value.dtype) == (torch.int8, torch.float32, torch.int8)
+        # Each padded PA_NZ slot stores K, FP32 K_descale, then V.
+        assert [view.storage_offset() * view.element_size() - offset for view in gqa] == [0, 65536, 66560]
+        assert [view.stride(0) * view.element_size() for view in gqa] == [132128] * 3
+    elif cache_dtype == "mxfp8":
         raw = torch.empty(num_blocks * page_bytes, dtype=torch.int8)
-        if cache_dtype == "int8":
-            expected = qfa_int8_paged_cache_views(
-                raw, num_blocks * ratio, 2, 256, kernel_size, page_stride_bytes=page_bytes // ratio
-            )
-            key, descale, value = gqa
-            assert key.shape == value.shape == (num_blocks * ratio, 2, 8, kernel_size, 32)
-            assert descale.shape == (num_blocks * ratio, 2, kernel_size, 1)
-            # Check raw byte addresses independently of the legacy binder.
-            assert [view.storage_offset() * view.element_size() - offset for view in gqa] == [0, 65536, 66560]
-            assert [view.stride(0) * view.element_size() for view in gqa] == [132128] * 3
-        else:
-            expected = mxfp_cache_views_for_spec(raw, gqa_spec, kernel_size)
-            # Independent of the legacy binder: K, K_scale, V, V_scale in each PA_NZ packet.
-            assert [view.dtype for view in gqa] == [torch.float8_e4m3fn, torch.uint8, torch.float8_e4m3fn, torch.uint8]
-            assert [view.storage_offset() * view.element_size() - offset for view in gqa] == [0, 262144, 270336, 401408]
-            assert [view.stride(0) * view.element_size() for view in gqa] == [405632] * 4
+        expected = mxfp_cache_views_for_spec(raw, gqa_spec, kernel_size)
+        # Independent of the legacy binder: K, K_scale, V, V_scale in each PA_NZ packet.
+        assert [view.dtype for view in gqa] == [torch.float8_e4m3fn, torch.uint8, torch.float8_e4m3fn, torch.uint8]
+        assert [view.storage_offset() * view.element_size() - offset for view in gqa] == [0, 262144, 270336, 401408]
+        assert [view.stride(0) * view.element_size() for view in gqa] == [405632] * 4
         for view, reference in zip(gqa, expected, strict=True):
             assert (view.shape, view.dtype, view.stride()) == (reference.shape, reference.dtype, reference.stride())
             assert (view.storage_offset() - reference.storage_offset()) * view.element_size() == offset
@@ -3714,8 +3713,7 @@ def test_qwen_allocator_checks_backend_capability(monkeypatch, model_type, pcp_s
             from vllm_ascend.attention.fa3_v1 import AscendFABackend
 
         backend = AscendFABackend
-    config = _c8_mxfp_vllm_config("auto")
-    config.model_config.hf_text_config.model_type = model_type
+    config = _c8_mxfp_vllm_config("auto", model_type=model_type)
     config.additional_config = {}
     config.parallel_config.prefill_context_parallel_size = pcp_size
     config.parallel_config.decode_context_parallel_size = dcp_size
