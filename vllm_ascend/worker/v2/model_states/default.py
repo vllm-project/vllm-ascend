@@ -100,6 +100,17 @@ if TYPE_CHECKING:
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext, AscendPCPManager
 
 
+def _max_prefill_capture_tokens(compilation) -> int:
+    max_prefill_capture = getattr(compilation, "max_prefill_cudagraph_capture_tokens", None)
+    if max_prefill_capture is None:
+        prefill_sizes = getattr(compilation, "prefill_cudagraph_capture_token_sizes", None)
+        if prefill_sizes is not None:
+            max_prefill_capture = max(prefill_sizes) if prefill_sizes else 0
+        else:
+            max_prefill_capture = compilation.max_cudagraph_capture_size or 0
+    return max_prefill_capture
+
+
 class AscendModelState(DefaultModelState):
     """Model state for Ascend NPUs."""
 
@@ -303,6 +314,7 @@ class AscendModelState(DefaultModelState):
         if has_engram and not engram_capturable:
             return
         max_capture = getattr(compilation, "max_cudagraph_capture_size", None) or 0
+        max_prefill_capture = _max_prefill_capture_tokens(compilation)
         configured_replay = getattr(compilation, "decoder_replay_cudagraph_capture_sizes", None)
         if configured_replay:
             max_replay = max(configured_replay)
@@ -313,7 +325,7 @@ class AscendModelState(DefaultModelState):
                 getattr(scheduler, "max_num_batched_tokens", 0),
                 getattr(self, "max_num_reqs", 0) * layers.window,
             )
-        captured_width = max(max_capture, max_replay)
+        captured_width = max(max_prefill_capture, max_replay)
         if getattr(parallel, "enable_expert_parallel", False):
             comm_type = select_moe_comm_method(captured_width, self.vllm_config)
             if comm_type is None or comm_type == MoECommType.ALLTOALL:
@@ -392,13 +404,7 @@ class AscendModelState(DefaultModelState):
         # the widest graph that can break is the largest prefill capture size.
         # The global max may belong to the FULL decode graphs when prefill and
         # decode have separate capture ranges.
-        max_prefill_capture = getattr(compilation, "max_prefill_cudagraph_capture_tokens", None)
-        if max_prefill_capture is None:
-            prefill_sizes = getattr(compilation, "prefill_cudagraph_capture_token_sizes", None)
-            if prefill_sizes is not None:
-                max_prefill_capture = max(prefill_sizes) if prefill_sizes else 0
-            else:
-                max_prefill_capture = compilation.max_cudagraph_capture_size
+        max_prefill_capture = _max_prefill_capture_tokens(compilation)
         if (
             max_prefill_capture < layers.trim_threshold
             and self.vllm_config.scheduler_config.max_num_batched_tokens <= max_prefill_capture

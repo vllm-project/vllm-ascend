@@ -446,7 +446,8 @@ class DecoderReplayState:
             # widths are an explicit eager fallback counted in the stats.
             # TODO: allow larger replay buckets for these untrimmable batches once
             # the graph-memory trade-off is measured.
-            bucket = replay_bucket(self.graphs.sizes, self.num_tokens)
+            replay_width = self._pad_compact_num_tokens(self.num_actual_tokens)
+            bucket = replay_bucket(self.graphs.sizes, replay_width)
             self._record_replay_graph(mode, bucket)
             if bucket is None:
                 return

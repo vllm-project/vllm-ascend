@@ -836,7 +836,7 @@ def test_dummy_piecewise_break_does_not_enter_the_inner_graph(state):
     state._build_metadata.assert_not_called()
 
 
-def test_untrimmed_break_wider_than_the_replay_bucket_falls_back_to_eager(state):
+def test_untrimmed_break_uses_the_kept_width_for_the_replay_bucket(state):
     state.layers.trim_threshold = 8
     state.graphs = SimpleNamespace(sizes=[16], run=Mock())
     batch = SimpleNamespace(
@@ -852,8 +852,35 @@ def test_untrimmed_break_wider_than_the_replay_bucket_falls_back_to_eager(state)
 
     state.prepare(replay_inputs, CUDAGraphMode.PIECEWISE)
 
-    # Prompt logprobs / full auxiliary outputs keep every row, so the batch may
-    # be wider than the largest replay bucket; it falls back to the eager tail
+    # The outer graph is padded to 64, but only two rows are kept. The replay
+    # graph should use the 16-row bucket, not force an eager fallback.
+    assert state.layers.run_graph is state.graphs.run
+    assert state.layers.num_padded_rows == 16
+    assert state.layers.rows is not None and state.layers.rows.shape[0] == 2
+    assert state.replay_stats["break_hit"] == 1
+    assert state.replay_stats["fallback"] == 0
+    state._gather.assert_called_once()
+
+
+def test_untrimmed_break_wider_than_the_replay_bucket_falls_back_to_eager(state):
+    state.layers.trim_threshold = 8
+    state.keeps_rows[0] = True
+    state.graphs = SimpleNamespace(sizes=[16], run=Mock())
+    batch = SimpleNamespace(
+        num_reqs=1,
+        num_tokens_after_padding=64,
+        query_start_loc_np=np.array([0, 20], dtype=np.int32),
+        is_prefilling_np=np.array([True]),
+        idx_mapping_np=np.array([0]),
+        seq_lens_np=np.array([20], dtype=np.int32),
+        is_dummy=False,
+    )
+    replay_inputs = replay_mod.DecoderReplayInputs(batch, (), torch.empty(1, 20), [], torch.zeros(1, dtype=torch.int32))
+
+    state.prepare(replay_inputs, CUDAGraphMode.PIECEWISE)
+
+    # Prompt logprobs / full auxiliary outputs keep every row, and the kept
+    # width exceeds the largest replay bucket; it falls back to the eager tail
     # instead of widening the replay graph (a memory trade-off).
     assert state.layers.rows is None
     assert state.layers.run_graph is None

@@ -616,6 +616,27 @@ def test_trim_threshold_gate_expert_parallel_checks_selected_comm_method(
     assert seen_widths == ([] if captured_width is None else [captured_width])
 
 
+def test_trim_threshold_gate_uses_prefill_capture_range_for_expert_parallel(monkeypatch):
+    seen_widths = []
+
+    def select(width, config):
+        seen_widths.append(width)
+        return MoECommType.MC2 if width <= 512 else MoECommType.ALLTOALL
+
+    monkeypatch.setattr("vllm_ascend.ascend_forward_context.select_moe_comm_method", select)
+    state = _gate_state()
+    compilation = state.vllm_config.compilation_config
+    compilation.max_cudagraph_capture_size = 4096
+    compilation.max_prefill_cudagraph_capture_tokens = 512
+    state.vllm_config.parallel_config.enable_expert_parallel = True
+    layers = SimpleNamespace(window=128, trim_threshold=None)
+
+    AscendModelState._initialize_replay_trim_threshold(state, layers)
+
+    assert layers.trim_threshold == 768
+    assert seen_widths == [512]
+
+
 @pytest.mark.parametrize(("capturable", "expected"), [(True, 768), (False, None)])
 def test_trim_threshold_gate_requires_capturable_engram_lookups(capturable, expected):
     inner = SimpleNamespace(has_engram=True, can_capture_engram_producer=lambda: capturable)
