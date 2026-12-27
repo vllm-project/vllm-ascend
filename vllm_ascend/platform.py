@@ -1802,7 +1802,7 @@ def _downgrade_swa_bounded_replay(vllm_config: VllmConfig, ascend_config) -> Non
     defaults to on while each of the modes below is an explicit user opt-in.
     """
     cache_config = vllm_config.cache_config
-    if cache_config is None or not cache_config.swa_bounded_replay:
+    if not getattr(cache_config, "swa_bounded_replay", False):
         return
 
     mode = _swa_bounded_replay_unsupported_mode(ascend_config)
@@ -1811,9 +1811,9 @@ def _downgrade_swa_bounded_replay(vllm_config: VllmConfig, ascend_config) -> Non
 
     cache_config.swa_bounded_replay = False
 
-    from vllm_ascend.attention.kv_cache_interface import supports_bounded_replay
+    from vllm_ascend.models.deepseek_v41 import is_v41_target
 
-    if not supports_bounded_replay(vllm_config.model_config):
+    if not is_v41_target(vllm_config.model_config):
         # Nothing would have replayed: the feature belongs to the DeepSeek-V4.1
         # tree, and a V4 model never reads the switch. Warning here would tell
         # the user a feature they never had is off.

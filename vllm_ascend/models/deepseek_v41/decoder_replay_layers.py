@@ -11,6 +11,7 @@ from vllm.distributed import get_tp_group, tensor_model_parallel_all_gather
 from vllm.logger import logger
 
 from vllm_ascend.attention.context_parallel.generic_dcp import is_pooled_pcp_producer
+from vllm_ascend.models.deepseek_v41 import bounded_replay_enabled
 
 if TYPE_CHECKING:
     from .model import DeepseekV41Model
@@ -138,7 +139,7 @@ class AscendDecoderReplayLayers:
 
 
 def make_decoder_replay(model: "DeepseekV41Model", config: VllmConfig) -> AscendDecoderReplayLayers | None:
-    if not getattr(config.cache_config, "swa_bounded_replay", False):
+    if not bounded_replay_enabled(config.cache_config):
         return None
     parallel = config.parallel_config
     speculative = config.speculative_config

@@ -846,7 +846,7 @@ class TestMooncakeHybrid(unittest.TestCase):
         )
 
         spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.uint8)
-        vllm_cfg = SimpleNamespace(model_config=SimpleNamespace(architectures=["DeepseekV41ForCausalLM"]))
+        vllm_cfg = SimpleNamespace(model_config=SimpleNamespace(architecture="DeepseekV41ForCausalLM"))
         cases = (
             (FullAttentionManager.layer_config(spec), True),
             (RSWAManager.layer_config(spec, rswa_window=32), False),

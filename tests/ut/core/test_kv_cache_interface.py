@@ -3,7 +3,6 @@
 
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 import torch
@@ -22,10 +21,9 @@ from vllm_ascend.attention.kv_cache_interface import (
     declared_kwarg,
     get_kv_cache_compression_ratio,
     may_override_num_blocks,
-    resolve_bounded_replay,
-    supports_bounded_replay,
     supports_component_major_mla_pd,
 )
+from vllm_ascend.models.deepseek_v41 import bounded_replay_enabled, is_v41_target
 
 
 @pytest.mark.parametrize("override,expected", [(None, 128), (32, 32)])
@@ -300,85 +298,27 @@ def test_the_swa_spec_accepts_whatever_the_probe_returns():
 # --- which layers may declare a replay window --------------------------------
 
 
-def _vllm_config(*, pcp_size: int = 1, dp_size: int = 1, architectures=("DeepseekV41ForCausalLM",)):
-    return SimpleNamespace(
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size, data_parallel_size=dp_size),
-        model_config=SimpleNamespace(architectures=list(architectures)),
-    )
-
-
-def _cache_config(**overrides) -> SimpleNamespace:
-    return SimpleNamespace(**{"swa_bounded_replay": True, "enable_prefix_caching": True, **overrides})
-
-
-def test_only_the_v4_1_target_may_replay():
-    """The feature is a V4.1 one: upstream wires it into the V4.1 tree and that
-    tree alone, picking it by architecture name. A V4 model has to come out off
-    however the switch is set -- Ascend serves both from one model class."""
-    assert not supports_bounded_replay(SimpleNamespace(architectures=["DeepseekV4ForCausalLM"]))
-    assert supports_bounded_replay(SimpleNamespace(architectures=["DeepseekV41ForCausalLM"]))
-    assert supports_bounded_replay(SimpleNamespace(architectures=["DeepseekV41ForConditionalGeneration"]))
-
-
-def test_the_v4_1_draft_is_not_recognised():
-    """The DSpark draft is V4.1 too, but its SWA cache is a different class --
-    ``DeepseekV41DSparkSWACache`` -- and that class does not carry the field yet,
-    so a draft name here would open a gate onto nothing: the switch reads as on
-    and no block replays. Left out until that class is wired as well."""
-    assert not supports_bounded_replay(SimpleNamespace(architectures=["DeepseekV41DSparkModel"]))
-    assert not supports_bounded_replay(SimpleNamespace(architectures=["DSparkV41DraftModel"]))
-    assert not supports_bounded_replay(SimpleNamespace(architectures=["DeepseekV41DSparkModel", "DSparkV41DraftModel"]))
-
-
-def test_a_model_without_architectures_may_not_replay():
-    """Absent, empty or a non-list: none of them is the V4.1 name, and the
-    feature must not be inherited by accident."""
-    assert not supports_bounded_replay(SimpleNamespace())
-    assert not supports_bounded_replay(SimpleNamespace(architectures=None))
-    assert not supports_bounded_replay(SimpleNamespace(architectures=[]))
-    assert not supports_bounded_replay(None)
-
-
-def test_a_v4_layer_never_replays_however_the_switch_is_set():
-    with patch("vllm.logger.logger.warning_once") as warning:
-        assert not resolve_bounded_replay(_vllm_config(architectures=["DeepseekV4ForCausalLM"]), _cache_config())
-
-    # Silent, like upstream: the V4 tree does not read the switch at all, so
-    # there is nothing to explain to the user.
-    warning.assert_not_called()
-
-
-def test_a_baseline_without_the_switch_replays_nothing():
-    """The switch arrives with #56227. Where it does not exist the feature is
-    unreachable rather than off -- there is no flag to have turned on."""
-    assert not resolve_bounded_replay(_vllm_config(), SimpleNamespace())
-    assert not resolve_bounded_replay(_vllm_config(), None)
-    assert not resolve_bounded_replay(_vllm_config(), _cache_config(swa_bounded_replay=False))
-
-
 @pytest.mark.parametrize(
-    ("vllm_kwargs", "cache_kwargs"),
+    ("architecture", "target"),
     [
-        # A V4.1 layer on the V1 runner replays without being asked twice: the
-        # scheduler conditions above have already had their say, and there is no
-        # capability left for this side to withhold. V2 pads replayed writes in
-        # its model-state attention setup.
-        ({}, {}),
-        # Prefill-context parallelism never turns a supported replay off.
-        ({"pcp_size": 2}, {}),
-        ({"pcp_size": 4}, {"enable_prefix_caching": False}),
-        ({"pcp_size": 4, "dp_size": 2}, {}),
+        ("DeepseekV41ForCausalLM", True),
+        ("DeepseekV41ForConditionalGeneration", True),
+        ("DeepseekV4ForCausalLM", False),
+        ("DeepseekV41DSparkModel", False),
+        ("DSparkV41DraftModel", False),
+        (None, False),
     ],
-    ids=["default", "pcp", "pcp-no-prefix-caching", "pcp-dp"],
 )
-def test_allowed_replay_configurations_stay_enabled_and_silent(vllm_kwargs, cache_kwargs):
-    """A layer that is allowed to replay is the quiet case: whatever is said here
-    is said about a run that will not replay. Only the conditions that turn the
-    switch off speak."""
-    with patch("vllm.logger.logger.warning_once") as warning:
-        assert resolve_bounded_replay(_vllm_config(**vllm_kwargs), _cache_config(**cache_kwargs))
+def test_selected_v41_target(architecture, target):
+    config = SimpleNamespace(architecture=architecture, architectures=["DeepseekV41ForCausalLM"])
+    assert is_v41_target(config) is target
 
-    warning.assert_not_called()
+
+def test_bounded_replay_switch():
+    assert not bounded_replay_enabled(None)
+    assert not bounded_replay_enabled(SimpleNamespace())
+    assert not bounded_replay_enabled(SimpleNamespace(swa_bounded_replay=False))
+    assert bounded_replay_enabled(SimpleNamespace(swa_bounded_replay=True, enable_prefix_caching=False))
 
 
 # --- HIF8 C8 spec behavior -------------------------------------------------

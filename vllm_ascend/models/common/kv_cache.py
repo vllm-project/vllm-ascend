@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from vllm.config import VllmConfig
 
@@ -34,13 +34,6 @@ def resolve_cache_model_cls(vllm_config: VllmConfig) -> type[SupportsKVCacheGrou
         return None
     model_cls, _ = model.registry.resolve_model_cls(model.architectures, model)
     return model_cls
-
-
-def supports_bounded_replay(model_config: Any) -> bool:
-    from vllm_ascend.models.deepseek_v41 import BOUNDED_REPLAY_ARCHITECTURES
-
-    architectures = getattr(model_config, "architectures", None) or ()
-    return any(name in BOUNDED_REPLAY_ARCHITECTURES for name in architectures)
 
 
 def get_cache_reuse_policy(vllm_config: VllmConfig) -> CacheReusePolicy | None:

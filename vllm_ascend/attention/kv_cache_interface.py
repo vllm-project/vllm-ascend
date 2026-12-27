@@ -9,7 +9,7 @@ from typing import Any, Literal
 
 import torch
 from typing_extensions import Self
-from vllm.config import CacheConfig, VllmConfig
+from vllm.config import VllmConfig
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1 import kv_cache_interface as kvi
@@ -31,7 +31,6 @@ from vllm_ascend.attention.kv_cache_views import (
     create_contiguous_cache_component_views,
     create_dense_kv_views,
 )
-from vllm_ascend.models.common.kv_cache import supports_bounded_replay as supports_bounded_replay
 
 _MultiComponentBase: Any = getattr(kvi, "MultiComponentSpec", object)
 
@@ -153,34 +152,6 @@ def declared_kwarg(owner: type, name: str, value: Any) -> dict[str, Any]:
     which never does. Probing the owner keeps that decision in one place.
     """
     return {name: value} if name in inspect.signature(owner).parameters else {}
-
-
-def resolve_bounded_replay(vllm_config: VllmConfig, cache_config: CacheConfig | None) -> bool:
-    """Whether a sliding-window layer may declare a replay window.
-
-    The switch comes from upstream (vLLM #56227) and is re-decided here
-    because the layer upstream applies it in -- its own SWA attention layer --
-    is the one Ascend replaces. The Ascend scheduler conditions, the ones that
-    cannot rewind a prefix hit at all, are decided in ``platform.py`` before any
-    layer exists: they turn the switch itself off, so this reads the result.
-
-    It reads that switch and nothing else, deliberately: a V4.1 model that does
-    not turn it off in its cache config replays.
-
-    There is no capability guard beside them. Keeping a replayed window off the
-    blocks below ``replay_start`` -- whose KV the sliding-window group does not
-    hold, those positions having been retired to the null block -- is the
-    operator's job now: band mode reads ``ori_topk_length`` as the per-token
-    visible length and floors the window's left edge with it. See
-    ``build_replay_swa_visible_lens`` in ``attention/dsa_v41.py`` for the read
-    side and ``npu_sparse_flash_mla``'s band path for the clamp.
-    """
-    if not supports_bounded_replay(getattr(vllm_config, "model_config", None)):
-        return False
-    # The switch is absent from release lanes without bounded replay. PCP and
-    # DP share the same cache contract; decoder batch coordination is handled
-    # by DecoderReplayState rather than disabling the cache feature here.
-    return bool(getattr(cache_config, "swa_bounded_replay", False))
 
 
 def requires_padded_page_layout(kv_cache_specs: Iterable[KVCacheSpec]) -> bool:

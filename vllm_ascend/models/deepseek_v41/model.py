@@ -86,7 +86,6 @@ from vllm_ascend.attention.dsa_v41 import (
     dsa_v41_write_kv,
     scatter_cache_sk,
 )
-from vllm_ascend.attention.kv_cache_interface import resolve_bounded_replay
 from vllm_ascend.attention.utils import is_pcp_enabled
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -107,6 +106,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_reduce_scatter,
     sp_shard,
 )
+from vllm_ascend.models.deepseek_v41 import bounded_replay_enabled
 from vllm_ascend.models.deepseek_v41.mega_mhc_moe import mega_mhc_moe
 from vllm_ascend.ops.dsa import AscendDeepseekSparseAttention, DSAModules
 from vllm_ascend.ops.fused_moe.router.fused_topk_router import (
@@ -967,11 +967,8 @@ class DeepseekV41SWAAttention(nn.Module):
             dtype=kv_cache_dtype,
             prefix=f"{prefix}.swa_cache",
             cache_config=cache_config,
-            # The target's sliding window is the one bounded replay rebuilds.
-            # The draft reaches this same call through its SWA cache subclass,
-            # which rebuilds the spec without the flag, so the feature is a
-            # strict addition to the target's group.
-            bounded_replay=resolve_bounded_replay(vllm_config, cache_config),
+            # DSpark shares this constructor but owns a separate SWA cache.
+            bounded_replay=self.swa_cache_cls is AscendDeepseekV41SWACache and bounded_replay_enabled(cache_config),
             **({"use_flashmla": True} if use_flashmla else {}),
         )
 

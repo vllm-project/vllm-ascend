@@ -166,7 +166,7 @@ def make_shared_worker(
         config.model_config.hf_config = config.model_config.hf_text_config = SimpleNamespace(
             num_hidden_layers=num_layers, kv_source_layer_ids=list(sources), compress_ratios=[2] * num_layers
         )
-        config.model_config.architectures = ["DeepseekV41ForCausalLM"]
+        config.model_config.architecture = "DeepseekV41ForCausalLM"
         config.model_config.enforce_eager = True
         config.compilation_config.cudagraph_mode = SimpleNamespace(name="NONE")
         config.compilation_config.static_forward_context = {
