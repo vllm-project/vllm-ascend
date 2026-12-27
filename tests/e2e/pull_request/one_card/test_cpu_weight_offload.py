@@ -55,7 +55,8 @@ def _assert_offload_matches_baseline(
                 sampling_params=e2e_utils._LOGPROB_SAMPLING_PARAMS,
             )
 
-            for prompt_idx, (base_out, offload_out) in enumerate(zip(baseline_outputs, offload_outputs)):
+            assert len(baseline_outputs) == len(offload_outputs) == len(PROMPTS_SHORT)
+            for prompt_idx, (base_out, offload_out) in enumerate(zip(baseline_outputs, offload_outputs, strict=True)):
                 base_seq = base_out.outputs[0]
                 offload_seq = offload_out.outputs[0]
 
@@ -85,7 +86,7 @@ def _prefetch_kwargs(*, enforce_eager: bool, nz_mode: int) -> dict:
     if enforce_eager:
         runner_kwargs["enforce_eager"] = True
     else:
-        runner_kwargs["cudagraph_capture_sizes"] = [1, 2, 4, 8]
+        runner_kwargs["cudagraph_capture_sizes"] = [len(PROMPTS_SHORT)]
     return runner_kwargs
 
 

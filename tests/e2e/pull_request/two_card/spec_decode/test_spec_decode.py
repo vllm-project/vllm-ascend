@@ -23,12 +23,14 @@
 from __future__ import annotations
 
 import os
+import time
 
 import pytest
 from transformers import AutoTokenizer
 from vllm import SamplingParams
 from vllm.config import CompilationConfig, CompilationMode
 from vllm.inputs import TokensPrompt
+from vllm.logger import logger
 from vllm.v1.metrics.reader import Counter, Vector
 
 from tests.e2e.conftest import VllmRunner
@@ -168,6 +170,7 @@ def test_dflash2_v2_acceptance(
 ):
     main_model_name = DFLASH2_MODELS[method]["main"]
     spec_model_name = DFLASH2_MODELS[method]["spec"]
+    start = time.perf_counter()
 
     tokenizer = AutoTokenizer.from_pretrained(
         main_model_name,
@@ -213,6 +216,7 @@ def test_dflash2_v2_acceptance(
         cudagraph_capture_sizes=capture_sizes,
     )
 
+    configured = time.perf_counter()
     with VllmRunner(
         main_model_name,
         max_model_len=2048,
@@ -227,7 +231,9 @@ def test_dflash2_v2_acceptance(
         compilation_config=compilation_config,
         enable_prefix_caching=False,
     ) as llm:
+        ready = time.perf_counter()
         outputs = llm.model.generate(prompts, sampling_params)
+        first_done = time.perf_counter()
 
         # Reuse this engine for two sequential single-request generations,
         # then submit both prompts together to exercise request-slot reuse.
@@ -253,6 +259,13 @@ def test_dflash2_v2_acceptance(
             outputs.extend(graph_outputs)
 
         # Aggregate acceptance over the original request and all graph batches.
+        logger.info(
+            "DFlash2: setup=%.3fs startup=%.3fs first generation=%.3fs graph cases=%.3fs",
+            configured - start,
+            ready - configured,
+            first_done - ready,
+            time.perf_counter() - first_done,
+        )
         metrics = llm.model.get_metrics()
 
     for output in outputs:

@@ -35,7 +35,8 @@ def test_qwen3_embedding_mrv2_pooling_a3():
         max_model_len=1024,
         dtype="float16",
         gpu_memory_utilization=0.6,
-        compilation_config={"cudagraph_capture_sizes": [1024, 512]},
+        # The two short queries fit in the smaller of the original token buckets.
+        compilation_config={"cudagraph_capture_sizes": [512]},
     ) as vllm_runner:
         outputs = vllm_runner.embed(queries)
 

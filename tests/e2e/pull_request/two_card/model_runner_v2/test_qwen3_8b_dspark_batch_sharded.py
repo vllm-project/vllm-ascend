@@ -18,17 +18,18 @@
 """Qwen3-8B DSpark: adaptive verification combined with batch-sharded sampling.
 
 Both features trim the sampler inputs (adaptive verification on device, batch
-sharding on the host). This e2e only checks that the two features can be enabled
-together and that a full decode-graph run finishes without errors, which matches
-the coverage level of the other ``enable_adaptive_verification=True`` e2e cases.
+sharding on the host). Check that every request finishes with generated tokens
+when both features run together under full decode graphs.
 
 Run "pytest tests/e2e/pull_request/two_card/model_runner_v2/test_qwen3_8b_dspark_batch_sharded.py".
 """
 
 import os
+import time
 from unittest.mock import patch
 
 from vllm import SamplingParams
+from vllm.logger import logger
 
 from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
 
@@ -53,6 +54,7 @@ PROMPTS = [
 @wait_until_npu_memory_free(target_free_percentage=0.8)
 def test_qwen3_8b_dspark_adaptive_verification_batch_sharded() -> None:
     # Batch-sharded sampling and adaptive verification must be able to run together.
+    start = time.perf_counter()
     with VllmRunner(
         TARGET_MODEL,
         tensor_parallel_size=2,
@@ -71,4 +73,10 @@ def test_qwen3_8b_dspark_adaptive_verification_batch_sharded() -> None:
             "enable_adaptive_verification": True,
         },
     ) as runner:
-        runner.model.generate(PROMPTS, SamplingParams(max_tokens=MAX_TOKENS, temperature=0.0))
+        ready = time.perf_counter()
+        outputs = runner.model.generate(PROMPTS, SamplingParams(max_tokens=MAX_TOKENS, temperature=0.0))
+        generated = time.perf_counter()
+
+    logger.info("DSpark batch sharding: startup=%.3fs generation=%.3fs", ready - start, generated - ready)
+    assert len(outputs) == len(PROMPTS)
+    assert all(output.finished and output.outputs and output.outputs[0].token_ids for output in outputs)

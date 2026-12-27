@@ -57,7 +57,8 @@ def test_mamba_ssm_multimodal_reasoning_mtp_full_decode_only():
         },
         compilation_config={
             "cudagraph_mode": "FULL_DECODE_ONLY",
-            "cudagraph_capture_sizes": [2, 4, 6, 8],
+            # Each request verifies one sampled token and one MTP draft.
+            "cudagraph_capture_sizes": [2 * len(prompts)],
         },
         speculative_config={
             "method": "mtp",

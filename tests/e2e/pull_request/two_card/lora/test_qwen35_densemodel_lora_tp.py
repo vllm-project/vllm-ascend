@@ -16,6 +16,8 @@ def test_qwen35_text_lora(qwen35_text_lora_files, fully_sharded_loras):
         enable_lora=True,
         max_loras=2,
         max_num_seqs=4,
+        # Three SQL requests fit in one TP-aligned decode bucket.
+        cudagraph_capture_sizes=[4],
         max_lora_rank=8,
         fully_sharded_loras=fully_sharded_loras,
         tensor_parallel_size=2,

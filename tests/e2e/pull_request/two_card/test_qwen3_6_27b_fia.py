@@ -56,6 +56,7 @@ def test_qwen3_6_27b_multimodel_fia_eager():
             "fps": 1,
         },
         enforce_eager=True,
+        max_num_seqs=len(prompts),
     ) as vllm_model:
         outputs = vllm_model.generate_greedy(
             prompts=prompts,

@@ -35,7 +35,9 @@ def test_qwen3_dense_tp1_w8a8_aclgraph():
         additional_config={"ascend_compilation_config": {"fuse_norm_quant": False}},
         compilation_config={
             "cudagraph_mode": "FULL_DECODE_ONLY",
-            "cudagraph_capture_sizes": [1, 2, 4, 8, 16],
+            "cudagraph_capture_sizes": [len(example_prompts)],
         },
     ) as vllm_model:
-        vllm_model.generate_greedy(example_prompts, max_tokens)
+        outputs = vllm_model.generate_greedy(example_prompts, max_tokens)
+
+    assert len(outputs) == len(example_prompts)

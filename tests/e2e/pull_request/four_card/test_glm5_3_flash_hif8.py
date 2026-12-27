@@ -163,7 +163,8 @@ def test_glm53flash_hif8_tp4(tmp_path, monkeypatch, prefix_caching):
     )
     settings["compilation_config"] = {
         "cudagraph_mode": "FULL_DECODE_ONLY",
-        "cudagraph_capture_sizes": [6, 12, 24],
+        # The single-request and three-request batches verify four tokens per request.
+        "cudagraph_capture_sizes": [1 + NUM_SPECULATIVE_TOKENS, 3 * (1 + NUM_SPECULATIVE_TOKENS)],
     }
     with VllmRunner(str(model), **settings) as runner:
         assert runner.model.collective_rpc("check_hif8_paths") == [True] * TP_SIZE

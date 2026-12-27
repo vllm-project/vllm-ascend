@@ -38,32 +38,20 @@ QWEN3_5_PREFIX_MAMBA_PROMPTS = [
 def _generate_qwen3_5_prefix_mamba_outputs(enable_prefix_caching: bool) -> list[tuple[list[int], str]]:
     outputs: list[tuple[list[int], str]] = []
 
-    if enable_prefix_caching:
-        with VllmRunner(
-            "Qwen/Qwen3.5-4B",
-            tensor_parallel_size=1,
-            enforce_eager=True,
-            dtype="float16",
-            max_model_len=2048,
-            max_num_batched_tokens=2048,
-            enable_prefix_caching=True,
-            mamba_ssm_cache_dtype="float16",
-        ) as vllm_model:
-            for prompt in QWEN3_5_PREFIX_MAMBA_PROMPTS:
-                outputs.extend(vllm_model.generate_greedy([prompt], max_tokens=8))
-    else:
-        with VllmRunner(
-            "Qwen/Qwen3.5-4B",
-            tensor_parallel_size=1,
-            enforce_eager=True,
-            dtype="float16",
-            max_model_len=2048,
-            max_num_batched_tokens=2048,
-            enable_prefix_caching=False,
-            mamba_ssm_cache_dtype="float16",
-        ) as vllm_model:
-            for prompt in QWEN3_5_PREFIX_MAMBA_PROMPTS:
-                outputs.extend(vllm_model.generate_greedy([prompt], max_tokens=8))
+    with VllmRunner(
+        "Qwen/Qwen3.5-4B",
+        tensor_parallel_size=1,
+        enforce_eager=True,
+        dtype="float16",
+        max_model_len=2048,
+        max_num_batched_tokens=2048,
+        max_num_seqs=1,
+        enable_prefix_caching=enable_prefix_caching,
+        mamba_ssm_cache_dtype="float16",
+    ) as vllm_model:
+        # Finish the first request before the second can reuse its cached prefix.
+        for prompt in QWEN3_5_PREFIX_MAMBA_PROMPTS:
+            outputs.extend(vllm_model.generate_greedy([prompt], max_tokens=8))
     return outputs
 
 
@@ -97,8 +85,10 @@ def test_qwen3_5_dense_tp1_fp16_aclgraph():
         additional_config={"ascend_compilation_config": {"fuse_norm_quant": False}},
         compilation_config={
             "cudagraph_mode": "FULL_DECODE_ONLY",
-            "cudagraph_capture_sizes": [1, 2, 4, 8, 16],
+            "cudagraph_capture_sizes": [len(example_prompts)],
         },
         mamba_ssm_cache_dtype="float16",
     ) as vllm_model:
-        vllm_model.generate_greedy(example_prompts, max_tokens)
+        outputs = vllm_model.generate_greedy(example_prompts, max_tokens)
+
+    assert len(outputs) == len(example_prompts)

@@ -78,7 +78,8 @@ def test_qwen3_vl_embedding_pooling():
         max_model_len=1024,
         dtype="float16",
         gpu_memory_utilization=0.6,
-        compilation_config={"cudagraph_capture_sizes": [1024, 512]},
+        # Both short text queries fit in the smaller token bucket.
+        compilation_config={"cudagraph_capture_sizes": [512]},
         additional_config={"ascend_compilation_config": {"fuse_norm_quant": False}},
     ) as vllm_runner:
         outputs = vllm_runner.embed(queries)

@@ -165,7 +165,8 @@ def test_qwen35_4b_named_multi_lora_mtp_aclgraph(
             }
         ),
         "--compilation-config",
-        json.dumps({"cudagraph_mode": "FULL_DECODE_ONLY"}),
+        # The two adapters are queried sequentially, each with three MTP drafts.
+        json.dumps({"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [4]}),
         "--lora-modules",
         json.dumps(
             {

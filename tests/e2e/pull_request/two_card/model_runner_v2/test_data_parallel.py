@@ -55,7 +55,7 @@ def test_dsv2_w8a8_dp_eager_mode():
     "compilation_config",
     [
         pytest.param(
-            {"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [4, 8]},
+            {"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [2]},
             id="full_decode_only",
         ),
         pytest.param({}, id="default_full_and_piecewise"),
@@ -81,4 +81,6 @@ def test_dsv2_w8a8_dp_graph_mode(compilation_config: dict):
         distributed_executor_backend="mp",
         compilation_config=compilation_config,
     ) as vllm_model:
-        vllm_model.generate(example_prompts, sampling_params=sampling_params)
+        outputs = vllm_model.generate(example_prompts, sampling_params=sampling_params)
+
+    assert len(outputs) == len(example_prompts)

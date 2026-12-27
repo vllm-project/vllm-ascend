@@ -65,7 +65,8 @@ def test_qwen35_27b_acl_graph(enable_batch_sharded_sampling):
         max_model_len=4096,
         gpu_memory_utilization=0.9,
         distributed_executor_backend="mp",
-        cudagraph_capture_sizes=[1, 2, 4, 8],
+        # One request verifies the sampled token and three MTP drafts together.
+        cudagraph_capture_sizes=[4],
         speculative_config={
             "method": "mtp",
             "num_speculative_tokens": 3,

@@ -17,6 +17,9 @@
 # Adapted from vllm/tests/basic_correctness/test_basic_correctness.py
 #
 import os
+import time
+
+from vllm.logger import logger
 
 from tests.e2e.conftest import DPVllmRunner, VllmRunner
 
@@ -29,18 +32,23 @@ def test_qwen3_5_27b_distributed_mp_tp4():
         "Hello, my name is",
     ] * 4
     max_tokens = 5
+    start = time.perf_counter()
     with VllmRunner(
         QWEN35_DENSE_MODEL,
         tensor_parallel_size=4,
-        cudagraph_capture_sizes=[1, 2, 4, 8],
+        # Capture only the full decode batch for these equal-length prompts.
+        cudagraph_capture_sizes=[len(example_prompts)],
         max_model_len=4096,
         gpu_memory_utilization=0.90,
         distributed_executor_backend="mp",
     ) as vllm_model:
+        ready = time.perf_counter()
         outputs = vllm_model.generate_greedy(example_prompts, max_tokens)
+        generated = time.perf_counter()
         assert len(outputs) == len(example_prompts)
         assert all(output_ids and output_str.strip() for output_ids, output_str in outputs)
         del vllm_model
+    logger.info("Qwen3.5-27B TP4: startup=%.3fs generation=%.3fs", ready - start, generated - ready)
 
 
 def test_qwen3_5_35b_dp2_tp2_ep_sp_full_decode_only_mtp3():
@@ -63,7 +71,8 @@ def test_qwen3_5_35b_dp2_tp2_ep_sp_full_decode_only_mtp3():
         distributed_executor_backend="mp",
         compilation_config={
             "cudagraph_mode": "FULL_DECODE_ONLY",
-            "cudagraph_capture_sizes": [4, 8, 12, 16],
+            # Each DP rank verifies two requests with three MTP drafts each.
+            "cudagraph_capture_sizes": [8],
         },
         speculative_config={
             "method": "mtp",

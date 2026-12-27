@@ -49,6 +49,7 @@ def test_sequence_parallel_moe_dp2_tp2_functional(enable_shared_expert_dp: bool)
         additional_config={"enable_shared_expert_dp": enable_shared_expert_dp},
         distributed_executor_backend="mp",
         enforce_eager=True,
+        max_num_seqs=len(prompts),
         max_model_len=4096,
         gpu_memory_utilization=0.9,
     ) as vllm_model:

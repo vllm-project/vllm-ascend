@@ -21,9 +21,11 @@ Run `pytest tests/e2e/pull_request/two_card/test_xlite.py`.
 """
 
 import os
+import time
 from unittest.mock import patch
 
 import pytest
+from vllm.logger import logger
 
 from tests.e2e.conftest import DPVllmRunner, VllmRunner, wait_until_npu_memory_free
 from tests.e2e.pull_request.utils import PROMPTS_SHORT
@@ -49,6 +51,7 @@ TPDP_SIZES: list[tuple[int, int]] = [(2, 1), (1, 2)]
 def test_models_with_xlite_decode_only(model: str, tpdp: tuple[int, int]):
     runner = VllmRunner if tpdp[1] == 1 else DPVllmRunner
     dp_args = {} if tpdp[1] == 1 else {"data_parallel_size": tpdp[1]}
+    start = time.perf_counter()
     with runner(
         model,
         tensor_parallel_size=tpdp[0],
@@ -57,13 +60,30 @@ def test_models_with_xlite_decode_only(model: str, tpdp: tuple[int, int]):
         block_size=128,
         max_model_len=2048,
         max_num_seqs=len(PROMPTS_SHORT),
+        # Keep only the native graph ceiling for one decode token per request.
+        # Xlite's own decode budget still comes from max_num_seqs.
+        compilation_config={
+            "prefill_cudagraph_capture_token_sizes": [len(PROMPTS_SHORT)],
+            "decode_cudagraph_capture_request_sizes": [len(PROMPTS_SHORT)],
+        },
         additional_config={
             "weight_nz_mode": 2,
             "xlite_graph_config": {"enabled": True, "full_mode": False},
         },
     ) as vllm_model:
+        ready = time.perf_counter()
         outputs = vllm_model.generate_greedy(PROMPTS_SHORT, 3)
+        generated = time.perf_counter()
 
+    logger.info(
+        "Xlite decode only TP=%d DP=%d: startup=%.3fs generation=%.3fs teardown=%.3fs",
+        tpdp[0],
+        tpdp[1],
+        ready - start,
+        generated - ready,
+        time.perf_counter() - generated,
+    )
+    assert len(outputs) == len(PROMPTS_SHORT)
     assert all(output[1] for output in outputs)
 
 
@@ -84,6 +104,7 @@ def test_models_with_xlite_decode_only(model: str, tpdp: tuple[int, int]):
 def test_models_with_xlite_full_mode(model: str, tpdp: tuple[int, int]):
     runner = VllmRunner if tpdp[1] == 1 else DPVllmRunner
     dp_args = {} if tpdp[1] == 1 else {"data_parallel_size": tpdp[1]}
+    start = time.perf_counter()
     with runner(
         model,
         tensor_parallel_size=tpdp[0],
@@ -92,11 +113,24 @@ def test_models_with_xlite_full_mode(model: str, tpdp: tuple[int, int]):
         block_size=128,
         max_model_len=2048,
         max_num_seqs=len(PROMPTS_SHORT),
+        # Full mode sizes Xlite buffers by the token budget, even for just four short prompts.
+        max_num_batched_tokens=128,
         additional_config={
             "weight_nz_mode": 2,
             "xlite_graph_config": {"enabled": True, "full_mode": True},
         },
     ) as vllm_model:
+        ready = time.perf_counter()
         outputs = vllm_model.generate_greedy(PROMPTS_SHORT, 3)
+        generated = time.perf_counter()
 
+    logger.info(
+        "Xlite full TP=%d DP=%d: startup=%.3fs generation=%.3fs teardown=%.3fs",
+        tpdp[0],
+        tpdp[1],
+        ready - start,
+        generated - ready,
+        time.perf_counter() - generated,
+    )
+    assert len(outputs) == len(PROMPTS_SHORT)
     assert all(output[1] for output in outputs)

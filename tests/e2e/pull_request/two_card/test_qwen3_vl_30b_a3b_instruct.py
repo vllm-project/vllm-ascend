@@ -51,7 +51,7 @@ def test_multimodal_reasoning_pp_full_decode_only():
         hf_overrides={"text_config": {"architectures": ["Qwen3MoeForCausalLM"]}},
         compilation_config={
             "cudagraph_mode": "FULL_DECODE_ONLY",
-            "cudagraph_capture_sizes": [1, 2, 4, 8],
+            "cudagraph_capture_sizes": [len(prompts)],
         },
     ) as vllm_model:
         outputs = vllm_model.generate_greedy(

@@ -41,7 +41,8 @@ PROMPTS = [
     ("compilation_config", "num_redundant_experts"),
     [
         pytest.param(
-            {"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [4, 8]},
+            # Two requests per rank, each verifying one sampled token and three drafts.
+            {"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [8]},
             0,
             id="full_decode_only",
         ),

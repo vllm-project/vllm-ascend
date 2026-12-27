@@ -12,9 +12,9 @@ def test_ilama_lora_tp2(distributed_executor_backend, ilama_lora_files):
         max_loras=4,
         dtype="half",
         max_model_len=1024,
-        max_num_seqs=16,
+        # The three SQL requests fit within the four configured LoRA slots.
+        max_num_seqs=4,
         tensor_parallel_size=2,
-        cudagraph_capture_sizes=[1, 2, 4, 8],
         distributed_executor_backend=distributed_executor_backend,
         enforce_eager=True,
     ) as vllm_model:

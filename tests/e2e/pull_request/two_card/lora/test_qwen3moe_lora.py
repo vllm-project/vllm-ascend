@@ -104,7 +104,6 @@ class LoRAReplayWorker:
 
 
 @pytest.mark.parametrize("full_decode", [False, True])
-@wait_until_npu_memory_free()
 @wait_until_npu_memory_free(target_free_percentage=0.7)
 def test_qwen3moe_lora_multi_id_ep(qwen3moe_lora_files, full_decode):
     """Test multiple different LoRA IDs (-1, 1, 2) in a single batch on EP path.
@@ -132,7 +131,7 @@ def test_qwen3moe_lora_multi_id_ep(qwen3moe_lora_files, full_decode):
         max_loras=4,
         enforce_eager=not full_decode,
         worker_extension_cls=f"{__name__}.LoRAReplayWorker",
-        compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2, 4]}
+        compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [len(prompts)]}
         if full_decode
         else {},
         enable_chunked_prefill=True,

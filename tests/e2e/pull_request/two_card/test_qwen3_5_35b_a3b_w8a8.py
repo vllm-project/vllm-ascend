@@ -37,7 +37,8 @@ def test_qwen3_5_35b_a3b_w8a8_tp2_without_ep():
         quantization="ascend",
         gpu_memory_utilization=0.9,
         distributed_executor_backend="mp",
-        cudagraph_capture_sizes=[1, 2, 4, 8],
+        # Keep the original prefill ceiling alongside single-request decode.
+        cudagraph_capture_sizes=[1, 8],
     ) as vllm_model:
         outputs = vllm_model.generate_greedy(EXAMPLE_PROMPTS, max_tokens=5)
 

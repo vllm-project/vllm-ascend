@@ -181,7 +181,7 @@ def test_deepseek_v4_dsa_pcp_dspark() -> None:
         },
         compilation_config={
             "cudagraph_mode": "FULL_DECODE_ONLY",
-            # Capture multiples of 1 + num_speculative_tokens for 1 to 4 requests.
-            "cudagraph_capture_sizes": [6, 12, 18, 24],
+            # Fixed verification uses one sampled token plus five drafts per request.
+            "cudagraph_capture_sizes": [len(PROMPTS_SHORT) * (1 + DSPARK_NUM_SPECULATIVE_TOKENS)],
         },
     )
