@@ -531,7 +531,9 @@ def test_runner_pages_and_layer_views_share_block_copies(monkeypatch, padding, p
     assert key.untyped_storage().data_ptr() == value.untyped_storage().data_ptr() == storage.data_ptr()
     key[:2].fill_(3)
     value[:2].fill_(7)
-    runner = SimpleNamespace(kv_caches=[page], model_state=SimpleNamespace(_block_copy_views=copy_views))
+    runner = SimpleNamespace(
+        kv_caches=[page], model_state=SimpleNamespace(_kv_cache_bindings=SimpleNamespace(copy_views_by_page_id=copy_views))
+    )
     sync_contiguous_plane_copy_views(runner)
     assert len(runner.kv_caches) == (2 if planes else 1)
     for view in runner.kv_caches:

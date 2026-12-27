@@ -583,7 +583,10 @@ def test_ascend_kv_cache_init_preserves_runner_tensors_and_exposes_split_views_t
     assert connector_caches["layer.0"] is split_views
     assert runner_caches["layer.0"] is page
 
-    runner = SimpleNamespace(kv_caches=filtered, model_state=SimpleNamespace(_block_copy_views=copy_views))
+    runner = SimpleNamespace(
+        kv_caches=filtered,
+        model_state=SimpleNamespace(_kv_cache_bindings=SimpleNamespace(copy_views_by_page_id=copy_views)),
+    )
     sync_contiguous_plane_copy_views(runner)
     assert runner.kv_caches == list(split_views)
     assert fake_runner_mod.init_kv_cache is _fake_init_kv_cache

@@ -117,8 +117,10 @@ class AscendKVCacheBindingMixin:
             return
         self._ascend_kv_caches_bound = True
         layers = self.vllm_config.compilation_config.static_forward_context  # type: ignore[attr-defined]
+        previous = getattr(self, "_kv_cache_bindings", None)
+        if previous is not None:
+            previous.clear()
         self._kv_cache_bindings = AscendKVCacheBindings()
-        self._block_copy_views = self._kv_cache_bindings.copy_views_by_page_id
         bind_ascend_kv_caches(
             {},
             layers,

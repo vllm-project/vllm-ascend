@@ -432,23 +432,18 @@ class AscendKVCacheBindings:
     layer_views: dict[str, Any] = field(default_factory=dict)
     copy_views_by_page_id: dict[int, tuple[torch.Tensor, ...]] = field(default_factory=dict)
     transfer_views: dict[str, Any] = field(default_factory=dict)
+    shared_targets: dict[str, str] = field(default_factory=dict)
+
+    def clear(self) -> None:
+        """Release all bound view references on detach or rebind."""
+        self.layer_views.clear()
+        self.copy_views_by_page_id.clear()
+        self.transfer_views.clear()
+        self.shared_targets.clear()
 
     def resolve_connector_caches(self, kv_caches: dict[str, Any]) -> dict[str, Any]:
         """Map raw 4D manager pages to bound transfer views without mutating ``kv_caches``."""
-        if not self.transfer_views:
-            return kv_caches
-        resolved = dict(kv_caches)
-        for name, page in kv_caches.items():
-            if not (isinstance(page, torch.Tensor) and page.ndim == 4):
-                continue
-            view = self.transfer_views.get(name)
-            if view is None:
-                continue
-            if isinstance(view, tuple) and all(isinstance(t, torch.Tensor) and t.device == page.device for t in view):
-                resolved[name] = view
-            elif isinstance(view, torch.Tensor) and view.device == page.device and view.data_ptr() == page.data_ptr():
-                resolved[name] = view
-        return resolved
+        return resolve_connector_kv_caches(kv_caches, None, bindings=self)
 
 
 def resolve_connector_kv_caches(
@@ -463,30 +458,35 @@ def resolve_connector_kv_caches(
     or offload bundles containing non-device / non-tensor entries.
     """
     if bindings is not None:
-        return bindings.resolve_connector_caches(kv_caches)
-    if not forward_context:
+        if not bindings.transfer_views:
+            return kv_caches
+        shared_targets = bindings.shared_targets
+    elif forward_context:
+        shared_targets = {
+            name: target
+            for name, layer in forward_context.items()
+            if (target := getattr(layer, "kv_sharing_target_layer_name", None))
+        }
+    else:
         return kv_caches
+
     resolved = {}
-    shared_targets = {
-        name: target
-        for name, layer in forward_context.items()
-        if (target := getattr(layer, "kv_sharing_target_layer_name", None))
-    }
     for name, page in kv_caches.items():
         if name in shared_targets or not (isinstance(page, torch.Tensor) and page.ndim == 4):
             continue
-        layer = forward_context.get(name)
-        bound = getattr(layer, "_ascend_transfer_kv_cache", None)
-        if bound is None:
-            bound = getattr(layer, "kv_cache", None)
+        if bindings is not None:
+            bound = bindings.transfer_views.get(name)
+            is_ring = isinstance(bound, torch.Tensor)
+        else:
+            assert forward_context is not None
+            layer = forward_context.get(name)
+            bound = getattr(layer, "_ascend_transfer_kv_cache", None)
+            if bound is None:
+                bound = getattr(layer, "kv_cache", None)
+            is_ring = isinstance(bound, torch.Tensor) and isinstance(getattr(layer, "spec", None), CircularBufferSpec)
         if isinstance(bound, tuple) and all(isinstance(t, torch.Tensor) and t.device == page.device for t in bound):
             resolved[name] = bound
-        elif (
-            isinstance(bound, torch.Tensor)
-            and isinstance(getattr(layer, "spec", None), CircularBufferSpec)
-            and bound.device == page.device
-            and bound.data_ptr() == page.data_ptr()
-        ):
+        elif is_ring and bound.device == page.device and bound.data_ptr() == page.data_ptr():
             # Mooncake checks the ring's logical shape, even when both views share a page.
             resolved[name] = bound
     if not resolved:
@@ -532,6 +532,7 @@ def bind_ascend_kv_caches(
         for name, layer in forward_context.items()
         if (target := getattr(layer, "kv_sharing_target_layer_name", None))
     }
+    result_bindings.shared_targets.update(shared_targets)
     for group in kv_cache_config.kv_cache_groups:
         for name, spec in group.kv_cache_specs.items():
             layer = forward_context.get(name)

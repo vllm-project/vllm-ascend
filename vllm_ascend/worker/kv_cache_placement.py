@@ -305,8 +305,7 @@ def ascend_kv_cache_init(vllm_model_runner: Any, vllm_config: VllmConfig, kv_cac
 
 def sync_contiguous_plane_copy_views(runner: Any) -> None:
     """Replace flat pages in runner.kv_caches with explicitly recorded block-copy views."""
-    model_state = getattr(runner, "model_state", None)
-    bindings = getattr(model_state, "_kv_cache_bindings", None)
-    by_id = bindings.copy_views_by_page_id if bindings is not None else getattr(model_state, "_block_copy_views", None)
+    bindings = getattr(getattr(runner, "model_state", None), "_kv_cache_bindings", None)
+    by_id = bindings.copy_views_by_page_id if bindings is not None else None
     if by_id and hasattr(runner, "kv_caches"):
         runner.kv_caches = [t for page in runner.kv_caches for t in by_id.get(id(page), (page,))]
