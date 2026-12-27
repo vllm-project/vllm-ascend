@@ -36,7 +36,14 @@ from vllm_ascend.utils import (
 
 _HIXL_MEMORY_ALIGNMENT = 2 * 1024 * 1024
 _HIXL_MAX_REGISTERED_REGIONS = 4000
-_TRANSFER_TIMEOUT_SECONDS = 300
+# Also bounds the EPLB HIXL session initialization barrier, where every rank has
+# to finish engine setup, metadata exchange, region registration and peer
+# connection before the slowest rank releases the group. Rank startup skew grows
+# with model size and cluster size (weight loading and engram host offload
+# progress at different speeds per rank), so 300s aborts healthy but slow
+# startups, e.g. an A3 deployment registering 170 regions / 34.5GiB. Keep enough
+# headroom for the slowest rank while still bounding a genuinely hung transfer.
+_TRANSFER_TIMEOUT_SECONDS = 1800
 _STATUS_POLL_SECONDS = 0.0005
 # Disable the HIXL relay buffer pool (default "4:8"): EPLB transfers large
 # registered expert-weight blocks, which gain nothing from the relay path and
