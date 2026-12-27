@@ -33,7 +33,7 @@ from vllm_ascend._310p.attention.gdn_attn_builder_310 import (
     AscendGDNAttentionMetadataBuilder310,
     _mixed_decode_layout,
 )
-from vllm_ascend._310p.ops.fla.gdn_310 import _mask_padded_recurrent_accepted_tokens
+from vllm_ascend._310p.ops.fla.gdn_310 import _flatten_state_indices, _mask_padded_recurrent_accepted_tokens
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
 
 
@@ -192,6 +192,13 @@ def test_builder310_spec_padding_checks_request_and_token_capacities(requests, t
     builder.decode_cudagraph_max_bs = 4
     builder.spec_token_indx = torch.empty(16, dtype=torch.int32)
     assert builder._can_pad_spec_decode(requests, tokens) is expected
+
+
+def test_flatten_state_indices_skips_padding_for_mixed_queries(monkeypatch):
+    monkeypatch.setattr("vllm_ascend._310p.ops.fla.gdn_310._EXTRA_CTX", SimpleNamespace(capturing=False))
+    indices = torch.arange(12).reshape(3, 4)
+    flat = _flatten_state_indices(indices, torch.tensor([0, 2, 3, 6]), 6)
+    torch.testing.assert_close(flat, torch.tensor([0, 1, 4, 8, 9, 10], dtype=torch.int32))
 
 
 def test_mask_padded_recurrent_accepted_tokens_zeros_dummy_requests():

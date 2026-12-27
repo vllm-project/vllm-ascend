@@ -29,7 +29,7 @@ def _flatten_state_indices(
     if ssm_state_indices.ndim == 1:
         return ssm_state_indices[:total_tokens].to(torch.int32).contiguous()
 
-    num_seqs = (cu_seqlens[1:] - cu_seqlens[:-1]).shape[0]
+    num_seqs = cu_seqlens.shape[0] - 1
     q_per_seq = ssm_state_indices.shape[1]
 
     # Uniform spec-decode ACL graph uses fixed q_len per request; reshape avoids
