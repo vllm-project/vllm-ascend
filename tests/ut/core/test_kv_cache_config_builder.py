@@ -913,6 +913,7 @@ def test_turboquant_groups_use_packed_pool_bytes():
 def test_core_applies_capacity_and_converges_worker_layouts(monkeypatch, override):
     builder = AscendKVCacheConfigBuilder()
     config = make_runtime()
+    config.model_config = cache_model_config(v4_config.DeepseekV4CacheMixin)
     config.cache_config = SimpleNamespace(
         num_gpu_blocks_override=override, prefix_cache_retention_interval=None, enable_extensible_kv_cache=False
     )

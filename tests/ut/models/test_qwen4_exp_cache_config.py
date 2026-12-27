@@ -1794,7 +1794,7 @@ def test_platform_builder_preserves_private_draft_pool_accounting(override) -> N
     groups.append(draft)
     config = SimpleNamespace(
         attention_config=SimpleNamespace(hisparse_config=None),
-        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen4_exp")),
+        model_config=cache_model_config(Qwen4ExpCacheMixin, hf_config=SimpleNamespace(model_type="qwen4_exp")),
         cache_config=SimpleNamespace(num_gpu_blocks_override=override, prefix_cache_retention_interval=None),
     )
     builder = AscendKVCacheConfigBuilder()
