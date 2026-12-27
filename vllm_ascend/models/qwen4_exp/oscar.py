@@ -10,7 +10,9 @@ from .qsa_quantization import modelslim_layer_prefixes
 _NAMES = ("q_rot", "k_rot", "v_rot", "o_rot")
 
 
-def register_oscar_rotations(layer: nn.Module, recipe: dict, prefix: str, head_dim: int) -> None:
+def register_oscar_rotations(
+    layer: nn.Module, recipe: dict, prefix: str, head_dim: int, *, paged_310p: bool = False
+) -> None:
     """Register replicated head-space matrices under the exported parameter names."""
     for candidate in modelslim_layer_prefixes(prefix):
         markers = {name: recipe[f"{candidate}.{name}"] for name in _NAMES if f"{candidate}.{name}" in recipe}
@@ -18,6 +20,8 @@ def register_oscar_rotations(layer: nn.Module, recipe: dict, prefix: str, head_d
             continue
         if len(markers) != len(_NAMES) or any(marker != "FLOAT" for marker in markers.values()):
             raise ValueError(f"QSA OSCAR requires four FLOAT rotation matrices for {candidate}, found {markers}")
+        if paged_310p:
+            raise ValueError(f"310P paged QSA does not support OSCAR rotations for {candidate}")
         for name in _NAMES:
             # A skipped weight must remain observable at finalization under any
             # loader, including those that populate parameters by direct copy.

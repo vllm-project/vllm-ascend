@@ -20,6 +20,16 @@ MAIN_SOFTMAX_SCALE = MAIN_HEAD_DIM**-0.5
 INDEXER_Q_HEADS = 4
 
 
+def supports_native_heads(q_heads: int, kv_heads: int, head_dim: int, scale: float) -> bool:
+    """Shared LI/GBSA constraints on the local TP shard, independent of page packing."""
+    return (
+        0 < kv_heads <= q_heads <= 16 * kv_heads
+        and q_heads % kv_heads == 0
+        and head_dim == MAIN_HEAD_DIM
+        and scale == MAIN_SOFTMAX_SCALE
+    )
+
+
 @dataclass(frozen=True)
 class NativeDecodeSchedule:
     n_q_heads: int

@@ -10,6 +10,8 @@ from itertools import pairwise
 import numpy as np
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
+from vllm.config import get_current_vllm_config
+from vllm.config.compilation import CUDAGraphMode
 from vllm.models.qwen4_exp.amd.ple_layer import Qwen4ExpNGramEmbedding, Qwen4ExpPLELayer
 from vllm.v1.attention.backends.short_conv_attn import (
     PleShortConvAttentionBackend,
@@ -279,6 +281,17 @@ class Ascend310PPLEBackend(PleShortConvAttentionBackend):
 
 
 class Ascend310PNGramEmbedding(Qwen4ExpNGramEmbedding):
+    def __init__(self, *args, **kwargs):
+        # Device lookup would run the host hash during ACLGraph capture.
+        config = get_current_vllm_config()
+        if (
+            not config.model_config.enforce_eager
+            and config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+            and not (config.engram_config and config.engram_config.cpu_offload)
+        ):
+            raise ValueError("310P Qwen4 PLE with Decode ACLGraph requires engram_config.cpu_offload=True")
+        super().__init__(*args, **kwargs)
+
     @cached_property
     def hash_constants_cpu(self):
         constants = tuple(
@@ -463,8 +476,7 @@ def prepare_ple_graph_inputs(metadata, batch, buffers, query_len, capture, paddi
             continue
         # Multiple PLE groups can have different physical pages. Keep the
         # backing stable per layer across capture and replay, independent of order.
-        local = buffers[name] if isinstance(buffers, dict) else buffers
-        ple_inputs = tuple(t[:rows] for t in local)
+        ple_inputs = tuple(t[:rows] for t in buffers[name])
         conv_slot, initial, accepted_offset = ple_inputs
         conv_slot.zero_()
         initial.zero_()

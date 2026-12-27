@@ -13,10 +13,10 @@ from .native_decode_schedule import (
     INDEXER_Q_HEADS,
     INDEXER_WEIGHT,
     MAIN_HEAD_DIM,
-    MAIN_SOFTMAX_SCALE,
     MAX_NATIVE_CONTEXT,
     TOPK,
     split_page_table,
+    supports_native_heads,
 )
 from .native_ops import union_op
 from .qsa_cache import (
@@ -248,17 +248,21 @@ def native_decode(
         or query.shape[0] != batch
         or query.shape[-1] != MAIN_HEAD_DIM
         or output.shape != query.shape
-        or kv_heads < 1
-        or query.shape[1] % kv_heads
+        or not supports_native_heads(query.shape[1], kv_heads, head_dim, scale)
+        or query.dtype != index_query.dtype
+        or query.dtype != cache[0].dtype
+        or query.dtype != cache[1].dtype
+        or query.dtype != torch.float16
         or physical_groups.shape[-1] != INDEXER_HEAD_DIM
         or key.shape != (batch, kv_heads, MAIN_HEAD_DIM)
         or value.shape != key.shape
         or cache[1].shape != cache[0].shape
         or capacity > MAX_NATIVE_CONTEXT
-        or head_dim != MAIN_HEAD_DIM
-        or scale != MAIN_SOFTMAX_SCALE
     ):
-        raise ValueError("310P native QSA requires one query per request, four index heads, D256 and context <= 65537")
+        raise ValueError(
+            "310P native QSA requires one query per request, four index heads, FP16 D256, "
+            "1-16 query heads per KV head and context <= 65537"
+        )
     # LI and GBSA have independent page contracts. A 384-token page is three
     # GBSA pages even though its 96 compressed groups need repacking for LI.
     direct_index = _supports_direct_group_pages(physical_groups)

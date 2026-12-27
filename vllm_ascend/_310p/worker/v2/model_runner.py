@@ -38,6 +38,7 @@ from vllm.v1.worker.utils import copy_kv_cache_blocks_inplace
 
 from vllm_ascend._310p.attention.attention_v1 import AscendAttentionBackend310
 from vllm_ascend._310p.kv_cache_sharing import get_310p_shared_cache_slots
+from vllm_ascend._310p.models.qwen4_exp.qsa_cache import uses_qsa_pages
 from vllm_ascend._310p.worker.v2.aclgraph import ModelAclGraphManager310
 from vllm_ascend._310p.worker.v2.block_table import Ascend310PBlockTables
 from vllm_ascend._310p.worker.v2.input_batch import Ascend310PInputBatch
@@ -950,7 +951,7 @@ class NPUModelRunner310V2(NPUModelRunner):
             if not attention_specs:
                 continue
             group_backends = [group.backend for group in self.attn_groups[group_id]]
-            if group_backends and all(backend.get_name().startswith("QWEN4_EXP_QSA") for backend in group_backends):
+            if group_backends and all(map(uses_qsa_pages, group_backends)):
                 # Eager QSA uses logical manager pages, without the NZ paged-attention block limit.
                 sizes = {spec.block_size for spec in attention_specs}
                 if len(sizes) != 1:
@@ -1051,8 +1052,9 @@ class NPUModelRunner310V2(NPUModelRunner):
                 # block count instead.
                 num_blocks = kv_cache_config.num_blocks
                 # Scratch pages are private to replay, outside the scheduler's block pool.
-                if padding and layer_backends[layer_name].get_name().startswith(
-                    ("QWEN4_EXP_QSA", "PLE_SHORT_CONV_ATTN")
+                if padding and (
+                    uses_qsa_pages(layer_backends[layer_name])
+                    or layer_backends[layer_name].get_name().startswith("PLE_SHORT_CONV_ATTN")
                 ):
                     num_blocks += padding
 
@@ -1072,11 +1074,11 @@ class NPUModelRunner310V2(NPUModelRunner):
                             )
                             self._attn_kv_copy_params.append((*kv_caches[name], 1))
                         continue
-                    if backend.get_name().startswith("QWEN4_EXP_QSA"):
+                    if getattr(backend, "uses_qsa_index_cache", False) is True:
                         shape = (num_blocks, 1, kv_cache_spec.num_states, kv_cache_spec.head_size)
                         for name in cache_layer_names:
                             kv_caches[name] = torch.empty(shape, dtype=kv_cache_spec.dtype, device=self.device)
-                            if name.endswith(".indexer.compressed_key_cache"):
+                            if self.compilation_config.static_forward_context[name].supports_qsa_prefix_copy:
                                 self._qsa_index_copy.append(kv_caches[name])
                         continue
                     if not issubclass(backend, AscendAttentionBackend310):

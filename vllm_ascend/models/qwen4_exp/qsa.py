@@ -2018,6 +2018,8 @@ class AscendQSAHiSparseDraftBackend(AscendQSABackend):
 class AscendQSAIndexerBackend(QSAIndexerBackend):
     """Describe key-only raw rings and compressed pages for Ascend QSA."""
 
+    uses_qsa_index_cache = True
+
     @staticmethod
     def uses_contiguous_cache_components(spec: KVCacheSpec | None = None) -> bool:
         # Only quantized (FP8 / MXFP4) compressed indexer specs split K and
@@ -2149,7 +2151,7 @@ class _QSAIndexerCacheBinding:
 
 
 class AscendQSARawKeyCache(_QSAIndexerCacheBinding, QSARawKeyCache):
-    pass
+    supports_qsa_prefix_copy = False
 
 
 def _align_compressed_key_kv_cache_config(layer: Any, config: Any, vllm_config: VllmConfig) -> Any:
@@ -2162,6 +2164,8 @@ def _align_compressed_key_kv_cache_config(layer: Any, config: Any, vllm_config: 
 
 
 class AscendQSACompressedKeyCache(_QSAIndexerCacheBinding, qsa_indexer.QSACompressedKeyCache):
+    supports_qsa_prefix_copy = True
+
     def __init__(self, *, vllm_config: VllmConfig, **kwargs) -> None:
         self.large_indexer_pages = _large_indexer_pages_allowed(vllm_config)
         self._aligned_block_size: int | None = None
@@ -2430,6 +2434,17 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         if use_dcp and self.indexer.compress_ratio != GBSA_COMPRESS_RATIO:
             raise ValueError(f"QSA DCP GBSA requires compression ratio {GBSA_COMPRESS_RATIO}")
         self.is_mtp_qsa = "mtp" in prefix.split(".")
+        # Share only the current activation. Draft and LoRA layers keep
+        # their independent projections.
+        self._reuse_quant_310p = (
+            use_310p_fp16
+            and getattr(self, "_needs_indexer_cache", False)
+            and not self.is_mtp_qsa
+            and not hisparse
+            and self.attn_output_gate
+            and getattr(vllm_config, "lora_config", None) is None
+            and can_reuse_qsa_dynamic_quant(self.qkv_proj, self.indexer.index_qk_proj, on_310p=True)
+        )
         self.qsa_kv_format = kv_format
         self.indexer.configure_cache_format(indexer_format)
         if use_310p_fp16:
@@ -2449,7 +2464,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         self.skip_qsa_mxfp4_scale = vllm_config.cache_config.cache_dtype == "mxfp4" and not use_mxfp4
         recipe = getattr(quant_config, "quant_description", None)
         if recipe:
-            register_oscar_rotations(self, recipe, prefix, self.head_dim)
+            register_oscar_rotations(self, recipe, prefix, self.head_dim, paged_310p=use_qwen4_compatibility_backend())
 
         self._overlap_prefill_oscar = (
             c4_fast_path and kv_role == "kv_producer" and getattr(self, "q_rot", None) is not None
@@ -2553,15 +2568,23 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             or getattr(self.indexer, "qsa_indexer_format", QSAIndexerFormat.BF16) is not QSAIndexerFormat.BF16
         ):
             return super().forward(positions, hidden_states)
-        projection_eligible = self.fuse_indexer_projection or can_reuse_qsa_dynamic_quant(
-            self.qkv_proj, self.indexer.index_qk_proj
+        reuse_quant_310p = (
+            getattr(self, "_reuse_quant_310p", False)
+            and hidden_states.ndim == 2
+            and hidden_states.dtype == torch.float16
+            and hidden_states.is_contiguous()
+            and hidden_states.numel() > 0
+        )
+        projection_eligible = (
+            reuse_quant_310p
+            or self.fuse_indexer_projection
+            or can_reuse_qsa_dynamic_quant(self.qkv_proj, self.indexer.index_qk_proj)
         )
         if not self.fuse_indexer_projection and (
             self.hisparse_cache is not None
             or not self.attn_output_gate
-            or not use_qsa_hotpath()
             or hidden_states.device.type != "npu"
-            or not can_share_qsa_quant_input(hidden_states)
+            or (not reuse_quant_310p and (not use_qsa_hotpath() or not can_share_qsa_quant_input(hidden_states)))
             or not projection_eligible
         ):
             return super().forward(positions, hidden_states)
@@ -2918,7 +2941,16 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             from vllm_ascend._310p.models.qwen4_exp.qsa import run_paged_qsa
 
             run_paged_qsa(
-                self, hidden_states, positions, query, key, value, output, metadata, main_metadata, side_metadata
+                self,
+                hidden_states if prepared_input is None else prepared_input,
+                positions,
+                query,
+                key,
+                value,
+                output,
+                metadata,
+                main_metadata,
+                side_metadata,
             )
             return
 

@@ -145,6 +145,52 @@ def test_qwen4_graph_uses_final_context_and_native_budget(limit, native, expecte
         assert state._graph_group_columns[-1].item() == expected // 4 - 1
 
 
+@pytest.mark.parametrize(
+    "limit,mtp,ops,native",
+    [
+        (65537, False, True, True),
+        (65538, False, True, False),
+        (6400, True, True, False),
+        (6400, False, False, False),
+        (1024, False, True, True),
+    ],
+)
+def test_qsa_auto_fit_refreshes_dispatch(monkeypatch, limit, mtp, ops, native):
+    from vllm_ascend._310p.models.qwen4_exp import qsa
+    from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
+
+    monkeypatch.setattr(qsa, "transformer_ops", lambda: ops)
+    state = object.__new__(AscendQwen4Exp310ModelState)
+    state._qsa_initial_max_len = 131072
+    state.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            dtype=torch.float16,
+            enforce_eager=False,
+            max_model_len=state._qsa_initial_max_len,
+            hf_text_config=SimpleNamespace(indexer_budget=2048, indexer_compress_ratio=4),
+        ),
+        speculative_config=object() if mtp else None,
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY),
+    )
+    state._graph_qsa_layers = ()
+    state._resolve_qsa_backend()
+    assert not state._use_native_qsa_decode
+    state._graph_arange = torch.arange(2048)
+    state._graph_qsa_capacity = 1
+    state._qsa_compress_ratio = 4
+    state.vllm_config.model_config.max_model_len = limit
+    state._decode_graph = True
+    state._visible_kv = None
+    state._graph_ple = {}
+    state._graph_query_len = 1
+    batch = SimpleNamespace(num_tokens_after_padding=1, num_reqs_after_padding=1)
+    with patch.object(AscendQwen4ExpModelState, "prepare_attn", return_value={}):
+        state.prepare_attn(batch, CUDAGraphMode.FULL, (), None, [], None, for_capture=True)
+    assert state._allow_native_qsa is native
+    assert state._use_native_qsa_decode is native
+    assert state._qsa_context_capacity == max(limit, 2048)
+
+
 def test_qsa_verify_reuses_visible_kv_buffers_without_indexer():
     from vllm_ascend._310p.models.qwen4_exp.qsa_sparse import graph_paged_qsa
 
@@ -236,7 +282,7 @@ def test_native_replay_refreshes_qsa_tables(monkeypatch):
     state._host_columns = np.arange(12, dtype=np.int64)
     state._graph_main_columns = torch.arange(12)
     state._graph_group_columns = torch.arange(3)
-    state._graph_ple = (torch.zeros(1), torch.zeros(1), torch.zeros(1))
+    state._graph_ple = {}
     indexer = SimpleNamespace(
         raw_key_cache=SimpleNamespace(prefix="raw"),
         compressed_key_cache=SimpleNamespace(prefix="compressed", kv_cache=torch.zeros(9, 1, 1, 2)),
@@ -366,7 +412,7 @@ def test_long_qsa_replay_isolates_four_requests_and_remaps_pages(monkeypatch, na
     state._qsa_compress_ratio = 4
     state._graph_qsa_capacity = 4
     state._visible_kv = None
-    state._graph_ple = (torch.zeros(4), torch.zeros(4), torch.zeros(4))
+    state._graph_ple = {}
     state._qsa_rows = None
     indexer = SimpleNamespace(
         raw_key_cache=SimpleNamespace(prefix="raw"),
@@ -390,7 +436,6 @@ def test_long_qsa_replay_isolates_four_requests_and_remaps_pages(monkeypatch, na
                 main.slot_mapping[i] = main.block_table[i, p // 4] * 4 + p % 4
             state.prepare_attn(batch, CUDAGraphMode.FULL, (), None, [], None)
             inputs = main.qsa_310_decode_inputs
-            assert not state.uses_captured_rotary_inputs
             assert state._visible_kv is None
             assert inputs.use_native == native and not inputs.schedules
             assert len(inputs.rows) == n
@@ -418,11 +463,6 @@ def test_long_qsa_replay_isolates_four_requests_and_remaps_pages(monkeypatch, na
         ple.state_indices_tensor = torch.tensor([4, 7, -1, -1])
         ple.has_initial_states_d = torch.ones(4, dtype=torch.bool)
         metadata["ple"] = ple
-        state._graph_ple = (
-            torch.zeros(4, dtype=torch.long),
-            torch.zeros(4, dtype=torch.bool),
-            torch.zeros(4, dtype=torch.long),
-        )
         state.configure_graph_padding([1, 4], 30)
         batch.num_reqs = batch.num_tokens = 2
         state.prepare_attn(batch, CUDAGraphMode.FULL, (), None, [], None)
@@ -642,16 +682,34 @@ def test_compact_group_tables_match_expanded_slots_with_remaps(width):
     assert state._host_columns.size == 0
 
 
-def test_enforced_eager_preserves_prefill_flags():
+@pytest.mark.parametrize("initial_limit", [1024, 131072])
+def test_enforced_eager_preserves_prefill_flags(monkeypatch, initial_limit):
+    from vllm_ascend._310p.models.qwen4_exp import qsa
     from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
 
-    config = SimpleNamespace(model_config=SimpleNamespace(enforce_eager=True), num_speculative_tokens=0)
+    monkeypatch.setattr(qsa, "transformer_ops", lambda: True)
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            enforce_eager=True,
+            max_model_len=initial_limit,
+            dtype=torch.float16,
+            hf_text_config=SimpleNamespace(indexer_budget=2048, indexer_compress_ratio=4),
+        ),
+        speculative_config=None,
+        num_speculative_tokens=0,
+    )
 
     def init(state, *args):
+        state.vllm_config = config
         state.rope_state = SimpleNamespace()
         state.qsa_prepared_input_adapter = SimpleNamespace(
             _layers=(
                 SimpleNamespace(
+                    is_mtp_qsa=False,
+                    num_heads=8,
+                    num_kv_heads=1,
+                    head_dim=256,
+                    impl=SimpleNamespace(scale=1 / 16),
                     rotary_emb=SimpleNamespace(cos_sin_cache=torch.empty(32, 1)),
                     indexer=SimpleNamespace(rotary_emb=SimpleNamespace(cos_sin_cache=torch.empty(24, 1))),
                 ),
@@ -660,17 +718,21 @@ def test_enforced_eager_preserves_prefill_flags():
 
     with patch.object(AscendQwen4ExpModelState, "__init__", init):
         state = AscendQwen4Exp310ModelState(config, None, None, torch.device("cpu"))
-    state.vllm_config = config
+    assert not state.qsa_prepared_input_adapter.prepare_rope_rows
     indexer = SimpleNamespace(raw_key_cache=SimpleNamespace(prefix="raw"))
     layer = SimpleNamespace(layer_name="main", indexer=indexer, is_mtp_qsa=False)
     state.qsa_prepared_input_adapter = SimpleNamespace(_layers=(layer,))
     assert state.rope_state.position_limit == 24
-    assert not state.uses_sparse_qsa_graph
+    assert state._allow_native_qsa is (initial_limit == 1024)
+    config.model_config.max_model_len = 1024
     batch = SimpleNamespace(is_prefilling_np=np.array([False, True]))
     raw = SimpleNamespace(qsa_310_host_layout="stale")
     with patch.object(AscendQwen4ExpModelState, "prepare_attn", return_value={"main": SimpleNamespace(), "raw": raw}):
         metadata = state.prepare_attn(batch, CUDAGraphMode.NONE, (), None, [], None)
     assert raw.qsa_310_host_layout is None
+    assert metadata["main"].qsa_310_allow_native_decode
+    assert not state._use_native_qsa_decode
+    assert not state.uses_sparse_qsa_graph
     assert metadata["main"].qsa_310_is_prefilling.tolist() == [False, True]
 
 
@@ -897,10 +959,10 @@ def test_ple_rejects_mixed_verify_before_buffer_mutation():
     batch = SimpleNamespace(
         num_tokens_after_padding=3, num_reqs_after_padding=3, num_reqs=3, num_scheduled_tokens=np.array([2, 1, 0])
     )
-    buffers = tuple(torch.full((3,), 77) for _ in range(3))
+    buffers = {"ple": tuple(torch.full((3,), 77) for _ in range(3))}
     with pytest.raises(ValueError, match="uniform"):
         prepare_ple_graph_inputs({}, batch, buffers, 2, False, None)
-    assert all((buf == 77).all() for buf in buffers)
+    assert all((buf == 77).all() for buf in buffers["ple"])
     state = torch.arange(12).reshape(3, 4, 1)
     commit_decode_history(state, torch.tensor([2, 1, 0]), [1, 0, 1], 3)
     assert state.flatten().tolist() == [0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 11]

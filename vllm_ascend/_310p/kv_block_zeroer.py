@@ -119,7 +119,7 @@ class AscendKVBlockZeroer310(KVBlockZeroer):
                 if layer_name in runner_only_attn_layers:
                     continue
                 kv_tuple = static_forward_context[layer_name].kv_cache
-                if isinstance(kv_tuple, torch.Tensor) and group.backend.get_name().startswith("QWEN4_EXP_QSA"):
+                if isinstance(kv_tuple, torch.Tensor) and getattr(group.backend, "uses_qsa_index_cache", False) is True:
                     # The raw ring and compressed index each occupy a single
                     # page-major tensor. Never iterate its block dimension.
                     if kv_tuple.ndim != 4 or ratio != 1:

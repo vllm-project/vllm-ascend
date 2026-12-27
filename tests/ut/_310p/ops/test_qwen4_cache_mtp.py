@@ -195,7 +195,7 @@ def test_qsa_single_tensor_zeroing(logical, width):
     group = SimpleNamespace(
         kv_cache_group_id=0,
         kv_cache_spec=AttentionSpec(block_size=logical, num_kv_heads=1, head_size=32, dtype=cache.dtype),
-        backend=SimpleNamespace(get_name=lambda: "QWEN4_EXP_QSA_INDEXER"),
+        backend=SimpleNamespace(uses_qsa_index_cache=True),
         layer_names=["index", "alias"],
     )
     context = {"index": layer, "alias": layer}
@@ -232,8 +232,19 @@ def test_graph_token_request_mapping(width):
             compressed_key_cache=SimpleNamespace(prefix="groups", kv_cache=torch.empty(10, 1, 2, 1)),
         ),
     )
-    rows = [x.split([1, 1, 1, 24, 6]) for x in torch.zeros(len(owners), 33, dtype=torch.long)]
-    stage_device_rows(rows, layer, metadata, torch.arange(24), torch.arange(6), 4, False, False, multi_query=True)
+    storage = torch.zeros(len(owners), 33, dtype=torch.long)
+    rows = [x.split([1, 1, 1, 24, 6]) for x in storage]
+    stage_device_rows(
+        storage,
+        layer,
+        metadata,
+        torch.arange(24),
+        torch.arange(6),
+        4,
+        False,
+        False,
+        multi_query=True,
+    )
     for i, (pos, ring, slot, keys, groups) in enumerate(rows):
         req = owners[i]
         assert (pos.item(), ring.item(), slot.item()) == (positions[i], raw[req, 0], slots[i])
@@ -374,3 +385,89 @@ def test_prefill_tile_uses_host_boundary_without_scalar_reads(monkeypatch):
     assert mask.sum(1).tolist() == [9, 10]
     assert sparse[0, valid[0]].tolist() == list(range(8))
     assert sparse[1, valid[1]].tolist() == [*range(8), 12]
+
+
+@pytest.mark.parametrize("arch", ["Qwen4ExpMTP", "Qwen4MoeMTP", "OtherMTP"])
+def test_qwen4_draft_config(monkeypatch, arch):
+    from vllm_ascend._310p.worker.v2.spec_decode import mtp_speculator as mod
+
+    draft = SimpleNamespace(architectures=[arch], model="draft", hf_overrides={})
+    target = SimpleNamespace(model_config=SimpleNamespace(model="target"), quant_config=None, engram_config=object())
+    spec = SimpleNamespace(speculative_config=SimpleNamespace(draft_model_config=draft), vllm_config=target)
+    obj = mod.AscendMTPSpeculator310.__new__(mod.AscendMTPSpeculator310)
+    obj.speculative_config = spec.speculative_config
+    obj.num_speculative_steps = 1
+    mode = CUDAGraphMode.FULL_DECODE_ONLY
+    init = Mock()
+    monkeypatch.setattr(mod.AscendTargetDependentARSpeculator, "init_cudagraph_manager", init)
+    obj.init_cudagraph_manager(mode)
+    init.assert_called_once_with(mode if arch == "OtherMTP" else CUDAGraphMode.NONE)
+    monkeypatch.setattr(mod, "get_mtp_draft_parallel_config", lambda cfg: None)
+    monkeypatch.setattr(mod, "replace", lambda cfg, **kw: SimpleNamespace(**kw))
+    result = mod.AscendMTPSpeculator310._create_draft_vllm_config(spec)
+    assert result.engram_config is (target.engram_config if arch == "OtherMTP" else None)
+
+
+@pytest.mark.parametrize("cpu,eager,raises", [(True, False, False), (False, True, False), (False, False, True)])
+def test_ple_graph_config(monkeypatch, cpu, eager, raises):
+    from vllm_ascend._310p.models.qwen4_exp import ple
+
+    cfg = SimpleNamespace(
+        model_config=SimpleNamespace(enforce_eager=eager),
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY),
+        engram_config=SimpleNamespace(cpu_offload=cpu),
+    )
+    monkeypatch.setattr(ple, "get_current_vllm_config", lambda: cfg)
+    monkeypatch.setattr(ple.Qwen4ExpNGramEmbedding, "__init__", torch.nn.Module.__init__)
+    if raises:
+        with pytest.raises(ValueError, match="cpu_offload"):
+            ple.Ascend310PNGramEmbedding()
+    else:
+        ple.Ascend310PNGramEmbedding()
+
+
+def test_oscar_310p():
+    from vllm_ascend.models.qwen4_exp.oscar import register_oscar_rotations
+
+    layer = torch.nn.Module()
+    recipe = {f"attn.{name}_rot": "FLOAT" for name in "qkvo"}
+    register_oscar_rotations(layer, {}, "attn", 4, paged_310p=True)
+    with pytest.raises(ValueError, match="310P"):
+        register_oscar_rotations(layer, recipe, "attn", 4, paged_310p=True)
+
+
+def test_draft_replay_refreshes_position_and_physical_slot(monkeypatch):
+    from vllm_ascend._310p.worker.v2.spec_decode import aclgraph as mod
+
+    manager = object.__new__(mod.DraftQsaDecode)
+    manager.max_num_reqs = 1
+    manager.layer = SimpleNamespace(
+        layer_name="main",
+        kv_cache=(torch.empty(5, 8, 1, 1),),
+        indexer=SimpleNamespace(
+            compress_ratio=4,
+            raw_key_cache=SimpleNamespace(prefix="raw"),
+            compressed_key_cache=SimpleNamespace(prefix="groups", kv_cache=torch.empty(10, 1, 2, 1)),
+        ),
+    )
+    meta = {
+        "main": SimpleNamespace(block_table=torch.tensor([[2, 4]])),
+        "raw": SimpleNamespace(block_table=torch.tensor([[3]])),
+        "groups": SimpleNamespace(block_table=torch.tensor([[6, 8]])),
+    }
+    seq = torch.tensor([8])
+    manager.speculator = SimpleNamespace(
+        device="cpu", max_model_len=16, input_buffers=SimpleNamespace(seq_lens=seq), _pending_draft_attn_metadata=meta
+    )
+    manager._decode_step_hidden_states = manager._decode_step_draft_tokens = None
+    desc = mod.BatchExecutionDescriptor(CUDAGraphMode.FULL, 1, 1)
+    manager.bind_rows(desc, meta)
+    monkeypatch.setattr(mod.CudaGraphManager, "run_fullgraph", lambda *_: None)
+    row = meta["main"].qsa_310_decode_inputs.rows[0]
+    manager.run_fullgraph(desc)
+    assert (row.positions.item(), row.main_slots.item(), row.raw_pages.item()) == (7, 23, 3)
+    seq.add_(1)
+    meta["raw"].block_table.fill_(5)
+    manager.run_fullgraph(desc)
+    assert (row.positions.item(), row.main_slots.item(), row.raw_pages.item()) == (8, 32, 5)
+    assert row.kv_rows[8].item() == 32

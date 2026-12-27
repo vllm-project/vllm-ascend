@@ -102,6 +102,10 @@ class PLECheckpoint:
     def copy_rows(self, destination, start):
         if destination.device.type != "cpu" or destination.dtype != torch.bfloat16 or destination.ndim != 2:
             raise ValueError("PLE staging requires a CPU BF16 matrix")
+        self._copy_local_rows(destination, start)
+
+    def _copy_local_rows(self, destination, start):
+        """Stream BF16 checkpoint slices into the final CPU buffer, allowing FP16 conversion."""
         end = start + len(destination)
         if destination.shape[1] != self.width or start < 0 or end > self.rows:
             raise ValueError("PLE staging range exceeds checkpoint")

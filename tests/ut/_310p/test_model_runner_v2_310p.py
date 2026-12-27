@@ -1089,8 +1089,22 @@ def test_qsa_padding_allocates_private_pages_for_all_writers():
         "PLE_SHORT_CONV_ATTN",
         "GDN",
     ]
+    runner.compilation_config = SimpleNamespace(
+        static_forward_context={
+            names[1]: SimpleNamespace(supports_qsa_prefix_copy=False),
+            names[2]: SimpleNamespace(supports_qsa_prefix_copy=True),
+        }
+    )
     for i, name in enumerate(names):
-        backend = type("Backend", (), {"get_name": Mock(return_value=name), "uses_qsa_page_major_kv_view": i == 0})
+        backend = type(
+            "Backend",
+            (),
+            {
+                "get_name": Mock(return_value=name),
+                "uses_qsa_page_major_kv_view": i == 0,
+                "uses_qsa_index_cache": i in (1, 2),
+            },
+        )
         runner.attn_groups.append([SimpleNamespace(layer_names=[name], backend=backend)])
         cfg.kv_cache_groups.append(SimpleNamespace(kv_cache_specs={name: Attention() if i < 3 else Mamba()}))
         cfg.kv_cache_tensors.append(SimpleNamespace(layers=[name], size=160))
@@ -1102,6 +1116,7 @@ def test_qsa_padding_allocates_private_pages_for_all_writers():
     assert cfg.num_blocks == 10
     assert all(x.shape[0] == 13 for x in caches[names[0]])
     assert caches[names[1]].shape[0] == caches[names[2]].shape[0] == 13
+    assert len(runner._qsa_index_copy) == 1 and runner._qsa_index_copy[0] is caches[names[2]]
     assert caches[names[3]][0].shape[0] == 13
     assert caches[names[4]][0].shape[0] == 10
 

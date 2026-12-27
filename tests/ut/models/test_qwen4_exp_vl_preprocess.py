@@ -20,6 +20,24 @@ PATCH_SIZE = 16
 PATCH_DIM = 3 * 2 * PATCH_SIZE**2
 
 
+def test_310p_video_overrides_do_not_mutate_cached_processor(monkeypatch):
+    video = SimpleNamespace(min_frames=2, max_frames=20)
+    monkeypatch.setattr(qwen4, "use_qwen4_compatibility_backend", lambda: True)
+    monkeypatch.setattr(qwen4, "_get_310p_vision_preprocessors", lambda *_: (object(), video))
+    monkeypatch.setattr(qwen4, "Qwen3VLProcessor", SimpleNamespace)
+    ctx = SimpleNamespace(
+        model_config=SimpleNamespace(model="test", revision=None),
+        tokenizer=object(),
+        get_merged_mm_kwargs=lambda kw: kw,
+    )
+    info = qwen4.AscendQwen4ExpProcessingInfo(ctx)
+    first = info.get_hf_processor(min_frames=3, max_frames=12, videos_kwargs={"max_frames": 8})
+    assert (first.video_processor.min_frames, first.video_processor.max_frames) == (3, 8)
+    second = info.get_hf_processor()
+    assert (second.video_processor.min_frames, second.video_processor.max_frames) == (2, 20)
+    assert first.tokenizer is second.tokenizer is ctx.tokenizer
+
+
 def test_qwen4_registers_raw_processor_without_losing_config_type():
     model_cls = qwen4.AscendQwen4ExpForConditionalGeneration
     assert "_processor_factory" in model_cls.__dict__

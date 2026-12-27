@@ -163,6 +163,7 @@ class Qwen4ExpPreparedInputAdapter:
 
     def __init__(self, layers: Iterable[torch.nn.Module], *, max_num_tokens: int) -> None:
         self._max_num_tokens = max_num_tokens
+        self.prepare_rope_rows = True
         self._layers: tuple[Any, ...] = ()
         self._rope_buffers: dict[tuple[int, tuple[int, ...], torch.dtype, torch.device], torch.Tensor] = {}
         self._graph_query_offsets: dict[tuple[torch.device, int, int], torch.Tensor] = {}
@@ -201,6 +202,9 @@ class Qwen4ExpPreparedInputAdapter:
             raise ValueError("QSA positions must be one- or two-dimensional")
         if not 0 <= num_tokens <= positions.shape[-1]:
             raise ValueError(f"Invalid QSA token count {num_tokens} for position length {positions.shape[-1]}")
+        # 310P applies RoPE from the original table, including in graph replay.
+        if not self.prepare_rope_rows:
+            return
         positions = positions[..., :num_tokens]
         prepared_by_cache: dict[tuple[object, ...], torch.Tensor] = {}
         layout = tuple(positions.shape[:-1])

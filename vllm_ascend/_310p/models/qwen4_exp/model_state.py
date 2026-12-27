@@ -9,7 +9,7 @@ from vllm_ascend._310p.worker.v2.model_state import Ascend310PMambaHybridModelSt
 from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
 
 from .ple_history import PLEHistory
-from .qsa import use_native_qsa, use_native_qsa_decode
+from .qsa import use_native_qsa
 from .qsa_state import QSAPageState
 
 
@@ -18,16 +18,17 @@ class AscendQwen4Exp310ModelState(QSAPageState, PLEHistory, AscendQwen4ExpModelS
 
     def __init__(self, vllm_config, model, encoder_cache, device):
         super().__init__(vllm_config, model, encoder_cache, device)
+        self.qsa_prepared_input_adapter.prepare_rope_rows = False
         layers = self.qsa_prepared_input_adapter._layers
         if self.rope_state is not None and layers:
             self.rope_state.position_limit = min(
                 module.rotary_emb.cos_sin_cache.shape[0] for layer in layers for module in (layer, layer.indexer)
             )
-        self._allow_native_qsa = use_native_qsa(vllm_config)
+        self._graph_qsa_layers = tuple(layer for layer in layers if not layer.is_mtp_qsa)
+        self._resolve_qsa_backend()
         self._decode_graph = not vllm_config.model_config.enforce_eager
         if not self._decode_graph:
             return
-        self._use_native_qsa_decode = use_native_qsa_decode(vllm_config)
         budget = vllm_config.model_config.hf_text_config.indexer_budget
         self._graph_arange = torch.arange(budget, device=device, dtype=torch.int64)
         max_requests = vllm_config.scheduler_config.max_num_seqs
@@ -35,17 +36,8 @@ class AscendQwen4Exp310ModelState(QSAPageState, PLEHistory, AscendQwen4ExpModelS
         capacity = max_requests * self._graph_query_len
         self._graph_qsa_capacity = capacity
         self._visible_kv = None
-        self._uses_sparse_qsa_graph = self._use_native_qsa_decode or vllm_config.model_config.max_model_len > budget
         self._qsa_compress_ratio = vllm_config.model_config.hf_text_config.indexer_compress_ratio
         self._graph_ple = {}
-        self._ple_template = (
-            torch.zeros(max_requests, device=device, dtype=torch.int64),
-            torch.zeros(max_requests, device=device, dtype=torch.bool),
-            torch.zeros(max_requests, device=device, dtype=torch.int64),
-        )
-        self._graph_qsa_layers = tuple(
-            layer for layer in self.qsa_prepared_input_adapter._layers if not layer.layer_name.startswith("mtp.")
-        )
         self._graph_ple_layers = []
         from .ple_embedding import Ascend310PPLEHostEmbedding
 
@@ -56,10 +48,24 @@ class AscendQwen4Exp310ModelState(QSAPageState, PLEHistory, AscendQwen4ExpModelS
                 self._graph_ple_layers.append(layer)
 
     _allow_native_qsa = False
+    _qsa_initial_max_len = 0
     _graph_ple_layers = ()
     _use_native_qsa_decode = False
     _qsa_rows = None
     uses_captured_rotary_inputs = False
+
+    def _resolve_qsa_backend(self):
+        config = self.vllm_config
+        self._qsa_initial_max_len = config.model_config.max_model_len
+        self._allow_native_qsa = use_native_qsa(config, self._graph_qsa_layers)
+        self._use_native_qsa_decode = (
+            self._allow_native_qsa
+            and not config.model_config.enforce_eager
+            and config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+        )
+        self._uses_sparse_qsa_graph = self._use_native_qsa_decode or (
+            self._qsa_initial_max_len > config.model_config.hf_text_config.indexer_budget
+        )
 
     def add_request(self, req_index, new_req_data):
         # Raw index keys are request-private. A cache hit must never need
@@ -92,6 +98,7 @@ class AscendQwen4Exp310ModelState(QSAPageState, PLEHistory, AscendQwen4ExpModelS
         columns = self._mamba_state_idx_cpu[request_indices[rows]] if self.mamba_prefix_caching else 0
         for group, host_table in zip(kv_cache_config.kv_cache_groups, input_batch.block_tables_np, strict=True):
             slots = None
+            by_history = {}
             for name in group.layer_names:
                 layer = layers[name]
                 if not isinstance(layer, AscendGatedDeltaNetAttention310):
@@ -104,12 +111,13 @@ class AscendQwen4Exp310ModelState(QSAPageState, PLEHistory, AscendQwen4ExpModelS
                         device=conv_state.device,
                         dtype=torch.long,
                     )
-                base, accepted = slots.unbind()
+                    shifts = torch.as_tensor(offsets[rows], device=conv_state.device, dtype=torch.long)
+                    base, accepted = slots.unbind()
+                if history not in by_history:
+                    by_history[history] = shifts[:, None] + torch.arange(history, device=conv_state.device)
                 # Gather before writing to avoid overlapping rolling windows.
                 windows = conv_state.index_select(0, base)
-                shifts = torch.as_tensor(offsets[rows], device=windows.device, dtype=torch.long)
-                positions = shifts[:, None] + torch.arange(history, device=windows.device)
-                indices = positions.unsqueeze(-1).expand(-1, -1, windows.shape[-1])
+                indices = by_history[history].unsqueeze(-1).expand(-1, -1, windows.shape[-1])
                 windows[:, :history].copy_(windows.gather(1, indices))
                 conv_state.index_copy_(0, base, windows)
                 ssm_state.index_copy_(0, base, ssm_state.index_select(0, accepted))
@@ -126,6 +134,10 @@ class AscendQwen4Exp310ModelState(QSAPageState, PLEHistory, AscendQwen4ExpModelS
         ubatch_idx=0,
     ):
         batch = input_batch
+        # KV auto-fit runs after model loading, including for eager-only workers.
+        # Refresh before choosing metadata, even when there is no graph capture.
+        if self._qsa_initial_max_len and self.vllm_config.model_config.max_model_len < self._qsa_initial_max_len:
+            self._resolve_qsa_backend()
         if not for_capture and not getattr(batch, "is_dummy", False) and kv_cache_config is not None:
             self._validate_qsa_pages(batch, kv_cache_config)
         active = self._decode_graph and (for_capture or cudagraph_mode == CUDAGraphMode.FULL)
@@ -177,10 +189,16 @@ class AscendQwen4Exp310ModelState(QSAPageState, PLEHistory, AscendQwen4ExpModelS
             metadata[layer.layer_name].qsa_310_decode_inputs = inputs
         if active:
             padding_base = getattr(self, "_padding_base", None)
-            if isinstance(self._graph_ple, dict):
-                from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionMetadata
+            from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionMetadata
 
-                for name, item in metadata.items():
-                    if isinstance(item, PleShortConvAttentionMetadata) and name not in self._graph_ple:
-                        self._graph_ple[name] = tuple(torch.zeros_like(t) for t in self._ple_template)
+            for name, item in metadata.items():
+                if isinstance(item, PleShortConvAttentionMetadata) and name not in self._graph_ple:
+                    self._graph_ple[name] = tuple(
+                        torch.empty(
+                            self._graph_qsa_capacity // self._graph_query_len,
+                            device=self._graph_arange.device,
+                            dtype=dtype,
+                        )
+                        for dtype in (torch.long, torch.bool, torch.long)
+                    )
             prepare_ple_graph_inputs(metadata, batch, self._graph_ple, self._graph_query_len, capture, padding_base)

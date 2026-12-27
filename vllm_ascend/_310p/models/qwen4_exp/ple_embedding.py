@@ -9,7 +9,6 @@ import weakref
 import numpy as np
 import regex as re
 import torch
-from safetensors import safe_open
 from vllm.config import get_current_vllm_config
 from vllm.logger import logger
 from vllm.models.qwen4_exp.common.ngram_embedding import Qwen4ExpPLEEmbedding, Qwen4ExpPLEPinnedHostEmbedding
@@ -54,12 +53,8 @@ class PLECheckpoint310(PLECheckpoint):
     def load_local(self, vocab_start: int, vocab_end: int) -> None:
         start, end = max(0, vocab_start), min(self.rows, vocab_end)
         weight = _host_rows(max(0, end - start), self.width)
-        # Convert each local BF16 slice directly into its final FP16 storage.
-        for path, key, left, right in self.shards:
-            lo, hi = max(left, start), min(right, end)
-            if lo < hi:
-                with safe_open(path, framework="pt", device="cpu") as handle:
-                    weight[lo - start : hi - start].copy_(handle.get_slice(key)[lo - left : hi - left])
+        if end > start:
+            self._copy_local_rows(weight, start)
         self._start = start
         self._resident = weight
         logger.info("310P PLE loaded FP16 rows [%d, %d) in CPU memory", start, end)

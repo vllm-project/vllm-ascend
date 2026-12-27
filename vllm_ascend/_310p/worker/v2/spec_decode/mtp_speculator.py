@@ -42,6 +42,7 @@ from vllm_ascend._310p.worker.v2.spec_utils import (
     update_draft_inputs_cpu,
 )
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.models.qwen4_exp.recoverssm_config import QWEN4_MTP_ARCHITECTURES
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata_factory
 from vllm_ascend.worker.v2.spec_decode.mtp import get_mtp_draft_parallel_config
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator import (
@@ -53,12 +54,42 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
     """Ascend MTP speculator for 310P MRv2 (Triton-free draft loop)."""
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
-        # The target can replay its fixed verify batch independently. Draft
-        # QSA still uses the eager paged reference until its buffers are owned
-        # and refreshed by the draft graph manager.
-        if "Qwen4ExpMTP" in self.speculative_config.draft_model_config.architectures:
-            cudagraph_mode = CUDAGraphMode.NONE
-        super().init_cudagraph_manager(cudagraph_mode)
+        # Draft prefill has dynamic request boundaries. Only the following
+        # one-query steps of a shared draft layer reuse the same graph.
+        if QWEN4_MTP_ARCHITECTURES.isdisjoint(self.speculative_config.draft_model_config.architectures):
+            super().init_cudagraph_manager(cudagraph_mode)
+            return
+        super().init_cudagraph_manager(CUDAGraphMode.NONE)
+        if self.num_speculative_steps <= 1:
+            return
+        cfg = self.vllm_config.model_config.hf_text_config
+        if (
+            cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
+            and self.advance_draft_positions
+            and not self.speculative_config.enforce_eager
+            and self.max_model_len > cfg.indexer_budget
+            and getattr(cfg, "mtp_num_hidden_layers", 0) == 1
+            and self.vllm_config.lora_config is None
+        ):
+            from vllm_ascend.models.qwen4_exp.qsa import AscendQwen4ExpQSAAttention
+
+            from .aclgraph import DraftQsaDecode
+
+            layers = [x for x in self.model.modules() if isinstance(x, AscendQwen4ExpQSAAttention)]
+            if len(layers) != 1 or not layers[0].is_mtp_qsa or not layers[0]._needs_indexer_cache:
+                return
+            manager = DraftQsaDecode(
+                self.vllm_config,
+                self.device,
+                CUDAGraphMode.FULL_DECODE_ONLY,
+                decode_query_lens={1: self.max_num_reqs},
+                is_draft_model_prefill=False,
+                decode_request_sizes=self.vllm_config.get_draft_decode_cudagraph_request_sizes(),
+            )
+            manager.speculator = self
+            manager.layer = layers[0]
+            manager.update_stream = self.update_stream
+            self.decode_cudagraph_manager = manager
 
     def _create_draft_vllm_config(self) -> VllmConfig:
         draft_model_config = self.speculative_config.draft_model_config
@@ -74,7 +105,7 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
 
         parallel_config = get_mtp_draft_parallel_config(self.vllm_config)
         engram_config = self.vllm_config.engram_config
-        if "Qwen4ExpMTP" in draft_model_config.architectures:
+        if not QWEN4_MTP_ARCHITECTURES.isdisjoint(draft_model_config.architectures):
             # The draft head has no PLE layer. Keep CPU offload on the target.
             engram_config = None
         draft_vllm_config = replace(
@@ -507,6 +538,12 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
 
         assert num_speculative_steps is not None
         use_full = batch_desc.cg_mode == CUDAGraphMode.FULL
+        if (
+            use_full
+            and skip_attn
+            and not QWEN4_MTP_ARCHITECTURES.isdisjoint(self.speculative_config.draft_model_config.architectures)
+        ):
+            use_full = False
         draft_cg_mode = CUDAGraphMode.FULL if use_full else CUDAGraphMode.NONE
         num_reqs_padded = batch_desc.num_reqs or num_reqs
         idx_np = getattr(self, "_last_decode_idx_mapping_np", None)

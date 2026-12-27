@@ -2,6 +2,13 @@
 """Paged cache access for 310P QSA."""
 
 
+def uses_qsa_pages(backend):
+    return (
+        getattr(backend, "uses_qsa_page_major_kv_view", False) is True
+        or getattr(backend, "uses_qsa_index_cache", False) is True
+    )
+
+
 def _page_major_index_cache(cache):
     """Expose the physical manager page as [blocks, states, 1, dim]."""
     if cache.shape[1] == 1:

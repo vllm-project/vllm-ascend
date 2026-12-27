@@ -20,7 +20,7 @@ class QsaPreparedLinearInput(PreparedLinearInput):
         return self.quantized.ndim
 
 
-def can_reuse_qsa_dynamic_quant(main, side) -> bool:
+def can_reuse_qsa_dynamic_quant(main, side, *, on_310p: bool = False) -> bool:
     # These wrappers pass the activation through to the quantization
     # scheme without partitioning, gathering, or changing streams.
     if (
@@ -38,6 +38,10 @@ def can_reuse_qsa_dynamic_quant(main, side) -> bool:
     if any(type(adapter) is not AscendLinearMethod for adapter in adapters):
         return False
     schemes = tuple(adapter.quant_method for adapter in adapters)
+    if on_310p:
+        from vllm_ascend._310p.quantization.methods.w8a8_dynamic import AscendW8A8DynamicLinearMethod310
+
+        return all(type(scheme) is AscendW8A8DynamicLinearMethod310 for scheme in schemes)
     if all(type(scheme) is AscendW8A8DynamicLinearMethod for scheme in schemes):
         return True
     if not all(type(scheme) is AscendW8A8MXFP8DynamicLinearMethod for scheme in schemes):

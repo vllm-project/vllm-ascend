@@ -64,7 +64,7 @@ def resident_rows(monkeypatch):
     from vllm_ascend._310p.models.qwen4_exp import ple_embedding as local
 
     monkeypatch.setattr(local, "_host_rows", lambda rows, width: torch.empty((rows, width), dtype=torch.float16))
-    return lambda: patch.object(local, "safe_open", side_effect=AssertionError("unexpected checkpoint read"))
+    return lambda: patch.object(ple, "safe_open", side_effect=AssertionError("unexpected checkpoint read"))
 
 
 @pytest.mark.parametrize("rows_count", [2, 225])

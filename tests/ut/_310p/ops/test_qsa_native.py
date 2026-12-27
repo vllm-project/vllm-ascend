@@ -49,7 +49,7 @@ def test_native_decode_canonicalizes_transposed_singleton_head(monkeypatch):
     monkeypatch.setitem(sys.modules, "cann_ops_transformer_qwen4_transformer", Mock())
     from vllm_ascend._310p.models.qwen4_exp.qsa_native import native_decode
 
-    groups = torch.zeros(2, 1, 128, 128)
+    groups = torch.zeros(2, 1, 128, 128, dtype=torch.float16)
     indexer = SimpleNamespace(
         compressed_key_cache=SimpleNamespace(kv_cache=groups),
         raw_key_cache=SimpleNamespace(key_cache=torch.zeros_like(groups), rope_position_cache=None),
@@ -58,15 +58,15 @@ def test_native_decode_canonicalizes_transposed_singleton_head(monkeypatch):
     inputs = QSADecodeRow(zero, zero, zero, torch.arange(512), torch.arange(128))
     schedule = Mock()
     monkeypatch.setattr(NativeDecodeSchedule, "allocate", Mock(return_value=schedule))
-    q = torch.zeros(1, 1, 256)
-    cache = (torch.zeros(4, 128, 1, 256), torch.zeros(4, 128, 1, 256))
+    q = torch.zeros(1, 1, 256, dtype=torch.float16)
+    cache = (torch.zeros(4, 128, 1, 256, dtype=torch.float16), torch.zeros(4, 128, 1, 256, dtype=torch.float16))
     schedule.run_layer.return_value = None, q
     native_decode(
         indexer,
         inputs,
         {},
-        torch.zeros(1, 4, 128),
-        torch.zeros(1, 1, 128),
+        torch.zeros(1, 4, 128, dtype=torch.float16),
+        torch.zeros(1, 1, 128, dtype=torch.float16),
         None,
         zero,
         q,
@@ -444,13 +444,26 @@ def test_native_invalid_abi_preserves_all_caches(monkeypatch, heads, scale, capa
     )
     z = torch.tensor([0])
     row = QSADecodeRow(z, z, z, torch.arange(512), torch.arange(128), context_capacity=capacity)
-    q = torch.ones(1, 1, 256)
-    k = torch.zeros(4, 128, 1, 256)
+    q = torch.ones(1, 1, 256, dtype=torch.float16)
+    k = torch.zeros(4, 128, 1, 256, dtype=torch.float16)
     v = torch.zeros_like(k)
     token = torch.ones(1, 1, 128)
     with pytest.raises(ValueError, match="four index heads"):
         native_decode(
-            idx, row, {}, torch.ones(1, heads, 128), token, None, z, q, q, q, (k, v), q, scale, group_update=(z, token)
+            idx,
+            row,
+            {},
+            torch.ones(1, heads, 128, dtype=torch.float16),
+            token,
+            None,
+            z,
+            q,
+            q,
+            q,
+            (k, v),
+            q,
+            scale,
+            group_update=(z, token),
         )
     assert not any(t.any() for t in (raw, groups, k, v))
 
@@ -541,7 +554,7 @@ def test_optional_bindings_use_registered_ops_or_fall_back(monkeypatch):
     monkeypatch.delitem(sys.modules, "cann_ops_transformer_qwen4_transformer", raising=False)
     load = Mock(return_value=None)
     monkeypatch.setattr(native_ops, "_optional_binding", load)
-    probe = native_ops.transformer_ops.__wrapped__
+    probe = native_ops.transformer_ops
     assert probe(hc=True)
     load.assert_not_called()
     assert not probe()
@@ -646,10 +659,16 @@ def test_mrope_requires_cached_axes():
 def test_native_packages_support_standard_and_experimental(monkeypatch):
     from vllm_ascend._310p.models.qwen4_exp import native_ops
 
+    monkeypatch.setattr(torch.ops, "cann_ops_nn", SimpleNamespace())
     standard = SimpleNamespace(union_sparse_gen=torch.cat)
-    load = native_ops._optional_binding.__wrapped__
+    load = native_ops._optional_binding
     monkeypatch.setitem(sys.modules, "cann_ops_nn", standard)
+    monkeypatch.delitem(sys.modules, "cann_ops_nn_qwen4_nn", raising=False)
     assert load("nn") is standard
+    vendor = SimpleNamespace(union_sparse_gen=torch.stack)
+    monkeypatch.setitem(sys.modules, "cann_ops_nn_qwen4_nn", vendor)
+    assert load("nn") is vendor
+    monkeypatch.delitem(sys.modules, "cann_ops_nn_qwen4_nn")
     monkeypatch.delitem(sys.modules, "cann_ops_nn")
     monkeypatch.delenv("ASCEND_CUSTOM_OPP_PATH", raising=False)
     install = Mock(return_value=standard)
@@ -661,6 +680,23 @@ def test_native_packages_support_standard_and_experimental(monkeypatch):
     install.assert_called_once_with("cann_ops_nn_qwen4_nn")
     install.side_effect = ModuleNotFoundError(name="missing_dependency")
     assert load("nn") is None
+
+
+def test_union_can_extend_incomplete_standard_binding(monkeypatch):
+    from vllm_ascend._310p.models.qwen4_exp import native_ops
+
+    monkeypatch.setitem(sys.modules, "cann_ops_nn", SimpleNamespace())
+    monkeypatch.delitem(sys.modules, "cann_ops_nn_qwen4_nn", raising=False)
+    monkeypatch.setenv("ASCEND_CUSTOM_OPP_PATH", "/test/vendors/qwen4_nn_nn")
+    ops = SimpleNamespace(union_sparse_gen_launch=Mock())
+    monkeypatch.setattr(torch.ops, "cann_ops_nn", ops)
+    install = Mock(return_value=SimpleNamespace(union_sparse_gen=torch.cat))
+    monkeypatch.setattr(native_ops, "import_module", install)
+    assert native_ops.union_op() is None
+    install.assert_not_called()
+    del ops.union_sparse_gen_launch
+    assert native_ops.union_op() is torch.cat
+    install.assert_called_once_with("cann_ops_nn_qwen4_nn")
 
 
 def test_torch_batch_keeps_gqa_masks_per_request():
@@ -747,7 +783,7 @@ def test_native_tile_repacking_and_causal_prefix(monkeypatch, rows):
 def test_native_decode_budget(monkeypatch, budget, ratio, expected):
     from vllm.config.compilation import CUDAGraphMode
 
-    from vllm_ascend._310p.models.qwen4_exp.qsa import use_native_qsa_decode
+    from vllm_ascend._310p.models.qwen4_exp.qsa import use_native_qsa
 
     monkeypatch.setattr("vllm_ascend._310p.models.qwen4_exp.qsa.transformer_ops", lambda: True)
     cfg = SimpleNamespace(
@@ -760,12 +796,17 @@ def test_native_decode_budget(monkeypatch, budget, ratio, expected):
         speculative_config=None,
         compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY),
     )
-    assert use_native_qsa_decode(cfg) is expected
+    layer = SimpleNamespace(num_heads=16, num_kv_heads=1, head_dim=256, impl=SimpleNamespace(scale=1 / 16))
+    assert use_native_qsa(cfg, [layer]) is expected
+    layer.num_heads = 17
+    assert not use_native_qsa(cfg, [layer])
+    layer.num_heads, layer.impl.scale = 8, 0.2
+    assert not use_native_qsa(cfg, [layer])
     cfg.speculative_config = SimpleNamespace(method="mtp")
-    assert not use_native_qsa_decode(cfg)
+    assert not use_native_qsa(cfg)
     cfg.speculative_config = None
     cfg.model_config.hf_text_config.indexer_n_heads = 8
-    assert not use_native_qsa_decode(cfg)
+    assert not use_native_qsa(cfg)
 
 
 @pytest.mark.parametrize("name", ["layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets"])

@@ -5,12 +5,18 @@
 
 import torch
 
-from .native_decode_schedule import INDEXER_HEAD_DIM, INDEXER_Q_HEADS, MAIN_HEAD_DIM, MAX_NATIVE_CONTEXT
+from .native_decode_schedule import (
+    INDEXER_HEAD_DIM,
+    INDEXER_Q_HEADS,
+    MAIN_HEAD_DIM,
+    MAX_NATIVE_CONTEXT,
+    supports_native_heads,
+)
 from .native_ops import transformer_ops
 from .qsa_sparse import eager_paged_qsa, graph_paged_qsa, supports_native_selection
 
 
-def use_native_qsa(vllm_config):
+def use_native_qsa(vllm_config, layers=()):
     cfg = getattr(vllm_config.model_config, "hf_text_config", None)
     return (
         cfg is not None
@@ -22,17 +28,11 @@ def use_native_qsa(vllm_config):
         and getattr(cfg, "indexer_kv_heads", 1) == 1
         and supports_native_selection(cfg.indexer_budget, cfg.indexer_compress_ratio)
         and vllm_config.model_config.max_model_len <= MAX_NATIVE_CONTEXT
+        and all(
+            supports_native_heads(layer.num_heads, layer.num_kv_heads, layer.head_dim, layer.impl.scale)
+            for layer in layers
+        )
         and transformer_ops()
-    )
-
-
-def use_native_qsa_decode(vllm_config):
-    from vllm.config.compilation import CUDAGraphMode
-
-    return (
-        use_native_qsa(vllm_config)
-        and not vllm_config.model_config.enforce_eager
-        and vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
     )
 
 

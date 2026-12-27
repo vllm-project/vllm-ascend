@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Portable reference functions for Qwen3.8 HyperConnection tests."""
+"""Torch HyperConnection operations for the Qwen4 compatibility backend."""
 
 import torch
 import torch.nn.functional as F

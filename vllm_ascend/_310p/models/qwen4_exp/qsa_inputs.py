@@ -33,17 +33,17 @@ class QSADecodeBatch:
     use_native: bool = False
     selection: TorchKVSelection | None = None
     # Share derived tensors across QSA layers within one forward or capture.
-    schedules: dict[tuple[int, int], dict] = field(default_factory=dict)
+    schedules: dict[tuple[int, int], tuple[QSADecodeRow, dict]] = field(default_factory=dict, compare=False)
 
     def __post_init__(self):
         if bool(self.rows) == (self.selection is not None) or (self.use_native and not self.rows):
             raise ValueError("Expected either indexer rows or a Torch KV selection")
 
     def native_inputs(self, start: int, end: int) -> tuple[QSADecodeRow, dict]:
-        schedule = self.schedules.setdefault((start, end), {})
-        if "maps" not in schedule:
+        tile = (start, end)
+        if tile not in self.schedules:
             rows = self.rows[start:end]
-            schedule["maps"] = (
+            maps = (
                 rows[0]
                 if len(rows) == 1
                 else QSADecodeRow(
@@ -57,40 +57,63 @@ class QSADecodeBatch:
                     group_page_size=rows[0].group_page_size,
                 )
             )
-        return schedule["maps"], schedule
+            self.schedules[tile] = maps, {}
+        return self.schedules[tile]
 
 
 def stage_device_rows(
-    rows, layer, metadata, main_cols, group_cols, ratio, compact_main, compact_groups, *, multi_query=False
+    storage,
+    layer,
+    metadata,
+    main_cols,
+    group_cols,
+    ratio,
+    compact_main=False,
+    compact_groups=False,
+    *,
+    multi_query=False,
+    draft_positions=None,
 ):
-    """Build graph addresses from device metadata when host tables are unavailable."""
+    """Write directly into the stable storage backing the captured per-token views."""
     main = metadata[layer.layer_name]
     side = metadata[layer.indexer.raw_key_cache.prefix]
-    compressed_table = metadata[layer.indexer.compressed_key_cache.prefix].block_table
-    page = layer.kv_cache[0].shape[1]
-    group_cache = layer.indexer.compressed_key_cache.kv_cache
-    group_page = group_cache.shape[2] if group_cache.shape[1] == 1 else group_cache.shape[1]
-
-    def addresses(table, columns, last, width, compact):
-        cols = torch.minimum(columns, last // width if compact else last)
-        if compact:
-            return table.index_select(0, cols)
-        return table.index_select(0, cols // width) * width + cols % width
-
-    # Verification rows are token-major, while all three page tables are
-    # request-major. Keep the logical position and write slot per token.
     main_table = main.block_table
     raw_table = side.block_table
+    compressed = layer.indexer.compressed_key_cache
+    group_table = metadata[compressed.prefix].block_table
+    page = layer.kv_cache[0].shape[1]
+    cache = compressed.kv_cache
+    group_page = cache.shape[2] if cache.shape[1] == 1 else cache.shape[1]
+    count = storage.shape[0]
     if multi_query:
-        req = side.token_to_req[: len(rows)].long()
+        # Verification tokens can share a request but never a logical position.
+        req = side.token_to_req[:count].long()
         main_table = main_table.index_select(0, req)
         raw_table = raw_table.index_select(0, req)
-        compressed_table = compressed_table.index_select(0, req)
+        group_table = group_table.index_select(0, req)
 
-    for row, (pos, raw_page, main_slot, kv_rows, group_rows) in enumerate(rows):
-        pos.copy_(side.logical_positions[row : row + 1])
-        raw_page.copy_(raw_table[row, :1])
-        main_slot.copy_(main.slot_mapping[row : row + 1])
-        kv_rows.copy_(addresses(main_table[row], main_cols, pos, page, compact_main))
+    if draft_positions is None:
+        positions, slots = side.logical_positions, main.slot_mapping
+    else:
+        # Draft metadata is reused across steps. Its slot belongs to the first step.
+        positions = draft_positions
+        slots = main_table[:count].gather(1, (positions // page).view(-1, 1)).flatten().long() * page + positions % page
+
+    split = 3 + main_cols.numel()
+    # Limit temporary gather indices at large context sizes.
+    tile = max(1, (1 << 18) // main_cols.numel())
+    for start in range(0, count, tile):
+        span = slice(start, min(count, start + tile))
+        pos = positions[span].long().view(-1, 1)
         last_group = ((pos + 1) // ratio - 1).clamp_min(0)
-        group_rows.copy_(addresses(compressed_table[row], group_cols, last_group, group_page, compact_groups))
+        dst = storage[span]
+        dst[:, :1].copy_(pos)
+        dst[:, 1].copy_(raw_table[span, 0])
+        dst[:, 2].copy_(slots[span])
+        for table, cols, last, width, compact, out in (
+            (main_table, main_cols, pos, page, compact_main, dst[:, 3:split]),
+            (group_table, group_cols, last_group, group_page, compact_groups, dst[:, split:]),
+        ):
+            live = torch.minimum(cols, last // width if compact else last)
+            pages = table[span].gather(1, live if compact else live // width)
+            out.copy_(pages if compact else pages.long() * width + live % width)

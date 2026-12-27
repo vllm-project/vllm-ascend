@@ -195,16 +195,20 @@ class QSAPageState:
             dst[:3] = pos, tables[raw_idx][row, 0], main_slot
         self._graph_qsa_storage[: staging.numel()].copy_(staging.flatten(), non_blocking=True)
 
+    def _qsa_cache_names(self):
+        layers = self._graph_qsa_layers
+        return (
+            {layer.layer_name for layer in layers},
+            {layer.indexer.raw_key_cache.prefix for layer in layers},
+            {layer.indexer.compressed_key_cache.prefix for layer in layers},
+        )
+
     def _validate_shared_qsa_cache_groups(self, kv_cache_config) -> None:
         """Check the page-table sharing contract before capturing or replaying."""
         layers = self._graph_qsa_layers
         if len(layers) < 2 or getattr(self, "_validated_qsa_cache_config", None) is kv_cache_config:
             return
-        roles = (
-            {layer.layer_name for layer in layers},
-            {layer.indexer.raw_key_cache.prefix for layer in layers},
-            {layer.indexer.compressed_key_cache.prefix for layer in layers},
-        )
+        roles = self._qsa_cache_names()
         for role, names in zip(("main", "raw", "compressed"), roles, strict=True):
             matches = [
                 matched
@@ -221,8 +225,7 @@ class QSAPageState:
         if cached is not None and cached[0] is groups:
             return cached[1]
 
-        raw = {layer.indexer.raw_key_cache.prefix for layer in self._graph_qsa_layers}
-        compressed = {layer.indexer.compressed_key_cache.prefix for layer in self._graph_qsa_layers}
+        main_names, raw, compressed = self._qsa_cache_names()
         indexers = raw | compressed
         indices = {}
         filtered = []
@@ -246,7 +249,6 @@ class QSAPageState:
             return None
         main_name = self._graph_qsa_layers[0].layer_name
         main_ids = [i for i, items in enumerate(groups) for group in items if main_name in group.layer_names]
-        main_names = {layer.layer_name for layer in self._graph_qsa_layers}
         if len(main_ids) != 1 or not main_names.issubset(
             name for group in groups[main_ids[0]] for name in group.layer_names
         ):
@@ -317,7 +319,7 @@ class QSAPageState:
                     storage.copy_(tail)
 
                 stage_device_rows(
-                    rows[:live],
+                    self._graph_qsa_storage.view(self._graph_qsa_capacity, -1)[:live],
                     layer,
                     metadata,
                     self._graph_main_columns,

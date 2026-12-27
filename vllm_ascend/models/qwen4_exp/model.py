@@ -15,6 +15,7 @@
 """Ascend wrappers for the upstream Qwen4Exp model implementation."""
 
 from collections.abc import Callable, Iterable
+from copy import copy
 from functools import lru_cache
 from itertools import islice
 from typing import TYPE_CHECKING
@@ -196,9 +197,6 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
             super().__init__(vllm_config=vllm_config, prefix=prefix)
         self._head_parallel_group = head_parallel_group
         model_layers = self.layers[self.start_layer : self.end_layer]
-        # The host metadata builder can prepare the first block-table column
-        # once per step.  Opt every Qwen4Exp GDN layer into that shared vector
-        # instead of slicing/copying it again in every CausalConv1d call.
         if use_qwen4_compatibility_backend():
             from vllm_ascend._310p.fused_moe.grouped_topk_router import AscendGroupedTopKRouter310
 
@@ -208,6 +206,9 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
                 if isinstance(router, AscendGroupedTopKRouter310):
                     router.stable_softmax_routing = True
 
+        # The host metadata builder can prepare the first block-table column
+        # once per step.  Opt every Qwen4Exp GDN layer into that shared vector
+        # instead of slicing/copying it again in every CausalConv1d call.
         for layer in model_layers:
             if hasattr(layer, "linear_attn"):
                 layer.linear_attn.use_contiguous_conv_indices = True
@@ -421,6 +422,16 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
 upstream_model.Qwen4ExpModel = AscendQwen4ExpModel
 
 
+def _get_model_state_cls():
+    if use_qwen4_compatibility_backend():
+        from vllm_ascend._310p.models.qwen4_exp.model_state import AscendQwen4Exp310ModelState
+
+        return AscendQwen4Exp310ModelState
+    from .model_state import AscendQwen4ExpModelState
+
+    return AscendQwen4ExpModelState
+
+
 class AscendQwen4ExpForCausalLM(ExternalPLEWeightsMixin, upstream_model.Qwen4ExpForCausalLM, SupportsEagle3):
     """Qwen3.8-Flash-Next text model using Ascend platform operators."""
 
@@ -471,15 +482,7 @@ class AscendQwen4ExpForCausalLM(ExternalPLEWeightsMixin, upstream_model.Qwen4Exp
         # dense bank; only GDN's complete conv+SSM state shares QSA pages.
         return tuple(spec for spec in super().get_mamba_specs_from_config(vllm_config) if len(spec.shapes) in (2, 3))
 
-    @staticmethod
-    def get_model_state_cls():
-        if use_qwen4_compatibility_backend():
-            from vllm_ascend._310p.models.qwen4_exp.model_state import AscendQwen4Exp310ModelState
-
-            return AscendQwen4Exp310ModelState
-        from .model_state import AscendQwen4ExpModelState
-
-        return AscendQwen4ExpModelState
+    get_model_state_cls = staticmethod(_get_model_state_cls)
 
 
 @lru_cache(maxsize=8)
@@ -499,6 +502,15 @@ class AscendQwen4ExpProcessingInfo(_AscendProcessorMixin, upstream_model.Qwen4Ex
             return super().get_hf_processor(**kwargs)
         config = self.ctx.model_config
         image_processor, video_processor = _get_310p_vision_preprocessors(config.model, config.revision)
+        # Qwen3VL reads frame bounds from the processor instance. Keep the
+        # cached checkpoint defaults private to avoid leaking request overrides.
+        merged = self.ctx.get_merged_mm_kwargs(kwargs)
+        video = {**merged, **merged.get("videos_kwargs", {})}
+        if "min_frames" in video or "max_frames" in video:
+            video_processor = copy(video_processor)
+            for key in ("min_frames", "max_frames"):
+                if key in video:
+                    setattr(video_processor, key, video[key])
         return Qwen3VLProcessor(
             image_processor=image_processor,
             video_processor=video_processor,
@@ -545,15 +557,7 @@ class AscendQwen4ExpForConditionalGeneration(
     def get_mamba_specs_from_config(cls, vllm_config: VllmConfig):
         return AscendQwen4ExpForCausalLM.get_mamba_specs_from_config(vllm_config)
 
-    @staticmethod
-    def get_model_state_cls():
-        if use_qwen4_compatibility_backend():
-            from vllm_ascend._310p.models.qwen4_exp.model_state import AscendQwen4Exp310ModelState
-
-            return AscendQwen4Exp310ModelState
-        from .model_state import AscendQwen4ExpModelState
-
-        return AscendQwen4ExpModelState
+    get_model_state_cls = staticmethod(_get_model_state_cls)
 
 
 __all__ = [
