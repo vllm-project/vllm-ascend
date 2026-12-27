@@ -874,7 +874,8 @@ class AscendConfig:
                 "dram_size_per_dp_GB": 110,
                 "keep_device_kv_cache": false,
                 "store_port_base": 8500
-            }
+            },
+            "inkling2_online_w8a8_moe": false
         }
 
     Additional notes:
@@ -918,6 +919,10 @@ class AscendConfig:
     force_eplb_peak_to_mean: float = Field(default=1.0, strict=True, ge=1.0, allow_inf_nan=False)
     enable_pcp_o_proj_weight_sharding: bool = True
     enable_pcp_embedding_lmhead_weight_sharding: bool = True
+    # Opt-in load-time per-channel INT8 (W8A8_DYNAMIC FRACTAL_NZ) quantization
+    # for native Inkling 2 NVFP4/MXFP8 MoE checkpoints on Ascend devices
+    # without native NVFP4 grouped matmul.
+    inkling2_online_w8a8_moe: bool = False
     mix_placement: bool = False
     # When non-zero, force the MC2 combine stage's comm quant_mode to this
     # value (e.g. 4 = MXFP float8_e4m3 communication quantization) regardless of the
@@ -1195,6 +1200,16 @@ class AscendConfig:
             )
 
         model_architectures = getattr(vc.model_config, "architectures", None) or []
+        if self.inkling2_online_w8a8_moe:
+            if get_current_hardware_profile().device_adaptor_family == DeviceAdaptorFamily.COMPATIBILITY:
+                raise ValueError(
+                    "inkling2_online_w8a8_moe is not supported on compatibility-family devices (e.g. Ascend 310P)."
+                )
+            if model_architectures and not any("Inkling2" in arch for arch in model_architectures):
+                raise ValueError(
+                    "inkling2_online_w8a8_moe is only supported for Inkling 2 models, "
+                    f"got architectures={model_architectures}."
+                )
         is_minimax_m3 = any(architecture.startswith("MiniMaxM3") for architecture in model_architectures)
         # dispatch_ffn_combine (enable_fused_mc2=1 after MegaMoe rollback) does not
         # support MiniMax M3 SwiGLU-OAI. MegaMoe (enable_fused_mc2=2) is allowed.

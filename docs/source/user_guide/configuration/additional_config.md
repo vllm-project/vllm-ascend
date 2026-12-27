@@ -78,6 +78,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `rl_config`                        | dict | `{}`    | One-click RL mode configuration. See <a href="#rl_config">rl_config</a> for all fields, the two deployment modes, usage examples, and the migration guide. |
 | `combine_quant_mode`                | int  | `0`     | Controls communication quantization for the MC2 combine operation. The default (`0`) lets the runtime select the mode. Set `2`, `3`, or `4` to override the `comm_quant_mode` argument to `torch_npu.npu_moe_distribute_combine_v2`. |
 | `expert_offload_config` | dict | `{}` | Single-device MoE expert offload and optional lossy DSpark expert-pool routing. See <a href="#expert_offload_config">expert_offload_config</a>. |
+| `inkling2_online_w8a8_moe` | bool | `False` | Opt-in load-time online per-channel INT8 (`W8A8_DYNAMIC` with `FRACTAL_NZ`) quantization for native Inkling 2 NVFP4/MXFP8 MoE checkpoints. See <a href="#inkling-2-online-w8a8-moe-quantization">Inkling 2 online W8A8 MoE quantization</a>. |
 | `npu_op_timeout_seconds`            | int  | `60`    | NPU operator execution timeout in seconds. Must be at least `1`. Derives `HCCL_EXEC_TIMEOUT=T` and `HCCL_EVENT_TIMEOUT=T+1`; only applies with `--enable-fault-tolerance`. See the [HCCL_EVENT_TIMEOUT reference](https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/ENV/docs/zh/api/environment_variable/collective_communication/HCCL_EVENT_TIMEOUT.md). |
 | `ascend_log_path`                   | str  | `"~/ascend/log/vllm_ascend"` | Deprecated: use `ascend_log_config` with `config_enabled: true` instead; this option will be removed in a future release. Directory for vLLM-Ascend service log files when `ascend_log_config.config_enabled` is `false` (the default). Files are named `vllm_ascend_{YYYYmmdd_HHMMSS}_{pid}.log`. Keep this path on local disk. See [Unified output directory](unified_output_directory.md#unified-output-directory) for the full logging layout and examples. |
 | `ascend_log_config`                 | dict | `{}`    | Ascend service file-log writer selection and settings. `config_enabled` selects the legacy writer or the configurable writer; the optional `file` object controls `enable`, `path`, `level`, `max_bytes`, and `backup_count`. See <a href="#ascend_log_config">ascend_log_config</a>. |
@@ -619,3 +620,13 @@ convolution allocates its output separately.
 Small prefix match units can increase checkpoint traffic.
 
 Validate correctness, quality and performance on the deployment hardware before deploying in production.
+
+## Inkling 2 online W8A8 MoE quantization
+
+Enable with `--additional-config '{"inkling2_online_w8a8_moe": true}'` (type `bool`, default `false`, valid values `true`/`false`).
+
+By default, native Inkling 2 NVFP4/MXFP8 checkpoints (`Inkling2QuantConfig`) are dequantized to BF16 expert weights at load time. When `inkling2_online_w8a8_moe` is enabled, expert weights are quantized per output channel to symmetric INT8 at load time and executed through `AscendW8A8DynamicFusedMoEMethod` with `FRACTAL_NZ` weights and fused softcapped SwiGLU+INT8 activation quantization.
+
+- Takes effect at model load time for native `Inkling2QuantConfig` checkpoints; external ModelSlim `W8A8_DYNAMIC` checkpoints are unaffected.
+- Supported on Atlas A2, Atlas A3, and 950PR&950DT Products (rejected at startup on Ascend 310P and non-Inkling2 architectures).
+- On a single Atlas A3 die (64 GiB HBM), this reduces Inkling 2 Mini model weight HBM usage by ~22.75 GiB (from ~48.6 GiB to ~25.8 GiB) while preserving perplexity parity (`9.2022` vs `9.2131` BF16).

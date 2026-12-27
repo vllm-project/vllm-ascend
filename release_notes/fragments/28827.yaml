@@ -1,0 +1,21 @@
+pr: 28827
+entries:
+  - category: performance
+    text: >-
+      Optimized Inkling 2 Mini MoE execution on Ascend NPUs by replacing int64
+      AiCpu ArgSort routing with AiCore float32 argsort and O(M) index_copy_,
+      and fusing softcapped SwiGLU activation (plus symmetric INT8 dynamic
+      quantization for W8A8_DYNAMIC experts) into a single Triton kernel
+      (validated on Atlas A3; up to 7.13x BF16 and 5.82x INT8 operator speedup
+      at BS=8).
+    model: inkling2
+    hardware: [A3]
+  - category: feature
+    text: >-
+      Users can now pass --additional-config '{"inkling2_online_w8a8_moe": true}'
+      to quantize native Inkling 2 NVFP4/MXFP8 MoE weights to symmetric
+      per-channel INT8 (W8A8_DYNAMIC FRACTAL_NZ) at load time, reducing
+      single-die Inkling 2 Mini HBM weight usage by ~22.75 GiB on Atlas A3
+      while preserving perplexity parity.
+    model: inkling2
+    hardware: [A3]

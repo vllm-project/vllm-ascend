@@ -89,6 +89,7 @@ calls shared normalization, activation and attention-gate operators directly.
 | [hy_v4_flash/gated_residual.py](hy_v4_flash/gated_residual.py) | HY4 DFly; [operator contract](docs/hy4_gated_residual.md) |
 | [activation/swiglu_quant.py](activation/swiglu_quant.py) | Activation/quantization |
 | [activation/swiglustep.py](activation/swiglustep.py) | Activation/quantization |
+| [activation/inkling2_softcapped_swiglu.py](activation/inkling2_softcapped_swiglu.py) | Inkling 2 softcapped SwiGLU activation/quantization; [operator document](docs/inkling2_softcapped_swiglu.md) |
 | [ascend_jit_warmup.py](ascend_jit_warmup.py) | Shared JIT warmup infrastructure |
 | [dcp/dcp_jit.py](dcp/dcp_jit.py) | DCP compile-only JIT owners |
 | [dcp/dcp_warmup.py](dcp/dcp_warmup.py) | SFA/MLA DCP owner registration and key coverage |

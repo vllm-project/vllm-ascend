@@ -1557,6 +1557,38 @@ class TestAscendConfig(TestBase):
         self.assertIsNot(first_ascend_config, second_ascend_config)
         self.assertTrue(second_ascend_config.ascend_compilation_config.enable_npugraph_ex)
 
+    @_clean_up_ascend_config
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_inkling2_online_w8a8_moe_validation(self, mock_fix_incompatible_config):
+        self.assertFalse(AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig()).inkling2_online_w8a8_moe)
+
+        compat_profile = get_hardware_profile(AscendDeviceType._310P)
+        std_profile = get_hardware_profile(AscendDeviceType.A3)
+
+        vc_inkling = VllmConfig()
+        vc_inkling.model_config.architectures = ["Inkling2LoopForConditionalGeneration"]
+        vc_inkling.additional_config = {"inkling2_online_w8a8_moe": True}
+        with (
+            patch("vllm_ascend.ascend_config.get_current_hardware_profile", return_value=compat_profile),
+            self.assertRaisesRegex(ValueError, "compatibility-family"),
+        ):
+            init_ascend_config(vc_inkling)
+        clear_ascend_config()
+
+        vc_other = VllmConfig()
+        vc_other.model_config.architectures = ["Qwen3MoeForCausalLM"]
+        vc_other.additional_config = {"inkling2_online_w8a8_moe": True}
+        with (
+            patch("vllm_ascend.ascend_config.get_current_hardware_profile", return_value=std_profile),
+            self.assertRaisesRegex(ValueError, "only supported for Inkling 2"),
+        ):
+            init_ascend_config(vc_other)
+        clear_ascend_config()
+
+        with patch("vllm_ascend.ascend_config.get_current_hardware_profile", return_value=std_profile):
+            ascend_config = init_ascend_config(vc_inkling)
+        self.assertTrue(ascend_config.inkling2_online_w8a8_moe)
+
 
 class TestShortRequestFirstConfig(TestBase):
     def test_default_is_disabled(self):
