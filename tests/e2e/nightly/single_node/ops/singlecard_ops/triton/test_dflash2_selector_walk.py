@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import pytest
 import torch
@@ -125,7 +125,9 @@ def test_dflash2_fused_score_walk_matches_reference(
 
     pred_table = (torch.randn((vocab_size, rank), dtype=torch.bfloat16, device=device) * 0.1).contiguous()
     succ_table = (torch.randn((vocab_size, rank), dtype=torch.bfloat16, device=device) * 0.1).contiguous()
-    candidate_ids = torch.randint(0, vocab_size, (num_reqs, num_steps, top_k), dtype=torch.int64, device=device)
+    full_candidates = torch.randint(0, vocab_size, (num_reqs, num_steps * 2, top_k), dtype=torch.int64, device=device)
+    candidate_ids = full_candidates[:, ::2, :]
+    assert candidate_ids.stride(-1) == 1 and not candidate_ids.is_contiguous()
     unary_logits = torch.randn((num_reqs, num_steps, top_k), dtype=torch.float32, device=device) * 2.0
     projected_hidden = torch.randn((num_reqs, num_steps, rank), dtype=torch.bfloat16, device=device)
 
@@ -179,7 +181,7 @@ def test_dflash2_fused_score_walk_matches_reference(
             scores_ref,
         )
 
-    dflash2_fused_score_walk(
+    cand_contig = dflash2_fused_score_walk(
         predecessor_codebook=pred_table,
         successor_codebook=succ_table,
         candidate_ids=candidate_ids,
@@ -196,6 +198,8 @@ def test_dflash2_fused_score_walk_matches_reference(
     )
     torch.npu.synchronize()
 
+    assert cand_contig.is_contiguous()
+    assert torch.equal(cand_contig, candidate_ids)
     assert torch.equal(tokens_fused, tokens_ref)
     if num_reqs >= 4:
         assert torch.all(tokens_fused[num_reqs - 1] == -77)

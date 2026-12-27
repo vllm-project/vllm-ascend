@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Fused DFlash2 candidate edge scoring and sequential selector walk on Ascend."""
 
 import torch
@@ -149,8 +149,8 @@ def dflash2_fused_score_walk(
 ) -> torch.Tensor:
     """Score only the realized predecessor at each DFlash2 step and sample the walk.
 
-    Returns the unit-inner-stride ``candidate_ids`` view/copy so probabilistic
-    callers can pass it straight to ``CandidateSampler._cache_draft_logits``.
+    Returns the contiguous ``candidate_ids`` tensor so probabilistic callers can
+    pass it straight to ``CandidateSampler._cache_draft_logits``.
     """
     if candidate_ids.ndim != 3:
         raise ValueError(f"Expected 3D candidate_ids [B, L, K], got shape {tuple(candidate_ids.shape)}.")
@@ -180,8 +180,7 @@ def dflash2_fused_score_walk(
         predecessor_codebook = predecessor_codebook.contiguous()
     if successor_codebook.stride(-1) != 1:
         successor_codebook = successor_codebook.contiguous()
-    if candidate_ids.stride(-1) != 1:
-        candidate_ids = candidate_ids.contiguous()
+    candidate_ids = candidate_ids.contiguous()
     if unary_logits.stride(-1) != 1:
         unary_logits = unary_logits.contiguous()
     if projected_hidden.stride(-1) != 1:

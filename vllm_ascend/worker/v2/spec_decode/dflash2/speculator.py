@@ -139,13 +139,9 @@ class AscendDFlash2Speculator(DFlash2Speculator, AscendDFlashSpeculator):
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
     ) -> None:
-        # Delegate to DFlash2Speculator when an instance overrides _score_candidates,
-        # runs on CPU in unit tests, or enables draft watermarking over full [B, L, K, K] scores.
-        if (
-            "_score_candidates" in self.__dict__
-            or self.device.type == "cpu"
-            or (self.draft_logits is not None and self.draft_watermarker is not None)
-        ):
+        # Delegate to DFlash2Speculator when running on CPU in unit tests or when
+        # draft watermarking requires full [B, L, K, K] transition scores.
+        if self.device.type == "cpu" or (self.draft_logits is not None and self.draft_watermarker is not None):
             super()._generate_draft(
                 num_reqs,
                 num_tokens_padded,

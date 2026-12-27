@@ -37,7 +37,7 @@
 ## Constraints
 
 - `vocab_size > 0`, `rank > 0`, `num_steps > 0`, and `top_k > 0`; `num_reqs == 0` is a no-op.
-- `realized_scores` must have unit inner stride (`stride(-1) == 1`); 2D/3D tensor inputs are made inner-contiguous only if `stride(-1) != 1`, 1D vectors (`sample_pos`, `req_state_idx`, `temperature`, `seeds`) are made contiguous if needed, and `anchor_token_ids` and `draft_tokens` preserve arbitrary strides without copying.
+- `realized_scores` must have unit inner stride (`stride(-1) == 1`); `candidate_ids` and 1D vectors (`sample_pos`, `req_state_idx`, `temperature`, `seeds`) are made contiguous if needed (matching `CandidateSampler._cache_draft_logits`), `predecessor_codebook`, `successor_codebook`, `unary_logits`, and `projected_hidden` are made contiguous only if `stride(-1) != 1`, and `anchor_token_ids` and `draft_tokens` preserve arbitrary strides without copying.
 - Token IDs used to index the codebooks are clamped to `[0, vocab_size - 1]` so dummy warmup / graph-capture buffers cannot read out of bounds.
 - Compatible with eager execution and `CUDAGraphMode.FULL` ACLGraph capture/replay (`do_not_specialize` suppresses batch/stride/rank recompilation).
 

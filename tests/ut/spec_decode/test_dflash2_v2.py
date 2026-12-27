@@ -39,6 +39,7 @@ import vllm_ascend.worker.v2.pcp_manager as pcp_module
 import vllm_ascend.worker.v2.spec_decode.dflash.speculator as dflash_module
 import vllm_ascend.worker.v2.spec_decode.dflash2.speculator as dflash2_spec_mod
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+from vllm_ascend.ops.triton.spec_decode import dflash2_selector_walk as selector_walk_mod
 from vllm_ascend.ops.triton.spec_decode.dflash2_selector_walk import dflash2_fused_score_walk
 from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
 from vllm_ascend.utils import vllm_version_is
@@ -906,7 +907,7 @@ def test_dflash_context_only_prefill_does_not_read_mla_builders(monkeypatch, win
     assert speculator._windowed_flashmla_builders == ()
 
 
-def test_dflash2_fused_score_walk_empty_and_shape_validation():
+def test_dflash2_fused_score_walk_empty_and_shape_validation(monkeypatch):
     empty = torch.empty((0, 2, 4), dtype=torch.int64)
     assert (
         dflash2_fused_score_walk(
@@ -926,6 +927,33 @@ def test_dflash2_fused_score_walk_empty_and_shape_validation():
         )
         is empty
     )
+    # Outer-strided candidate_ids (stride(-1) == 1 but non-contiguous) must be returned contiguous
+    # for flat 3D indexing in CandidateSampler._cache_draft_logits.
+    monkeypatch.setattr(
+        selector_walk_mod,
+        "triton",
+        SimpleNamespace(next_power_of_2=lambda x: 1 << (x - 1).bit_length()),
+    )
+    monkeypatch.setattr(selector_walk_mod, "_dflash2_fused_score_walk_kernel", MagicMock())
+    strided_cands = torch.arange(32, dtype=torch.int64).reshape(1, 4, 8)[:, ::2, :4]
+    assert strided_cands.stride(-1) == 1 and not strided_cands.is_contiguous()
+    cand_contig = dflash2_fused_score_walk(
+        torch.zeros((32, 4)),
+        torch.zeros((32, 4)),
+        strided_cands,
+        torch.zeros((1, 2, 4)),
+        torch.zeros((1, 2, 4)),
+        torch.zeros((1,), dtype=torch.int64),
+        torch.zeros((2,), dtype=torch.int64),
+        torch.zeros((2,), dtype=torch.int32),
+        torch.zeros((1,)),
+        torch.zeros((1,), dtype=torch.int64),
+        torch.zeros((1, 2), dtype=torch.int64),
+        torch.zeros((1, 2, 4)),
+        sample_probabilistic=True,
+    )
+    assert cand_contig.is_contiguous()
+    assert torch.equal(cand_contig, strided_cands)
     with pytest.raises(ValueError, match="Inconsistent DFlash2 selector inputs"):
         dflash2_fused_score_walk(
             torch.zeros((8, 4)),
