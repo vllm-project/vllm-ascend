@@ -525,13 +525,17 @@ def test_runner_pages_and_layer_views_share_block_copies(monkeypatch, padding, p
     from vllm_ascend.worker.kv_cache_placement import sync_contiguous_plane_copy_views
 
     context["target"].get_attn_backend = lambda: AscendAttentionBackend
-    copy_views: dict[int, tuple[torch.Tensor, ...]] = {}
+    copy_views: dict[str, tuple[torch.Tensor, ...]] = {}
     bind_ascend_kv_caches(context, config, record_copy_views=copy_views)
     key, value = context["target"].kv_cache
     assert key.untyped_storage().data_ptr() == value.untyped_storage().data_ptr() == storage.data_ptr()
     key[:2].fill_(3)
     value[:2].fill_(7)
-    runner = SimpleNamespace(kv_caches=[page], model_state=SimpleNamespace(_block_copy_views=copy_views))
+    runner = SimpleNamespace(
+        kv_caches=[page],
+        kv_caches_by_layer={"target": page},
+        model_state=SimpleNamespace(_block_copy_views=copy_views),
+    )
     sync_contiguous_plane_copy_views(runner)
     assert len(runner.kv_caches) == (2 if planes else 1)
     for view in runner.kv_caches:

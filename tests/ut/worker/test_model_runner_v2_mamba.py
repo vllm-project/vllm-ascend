@@ -162,7 +162,7 @@ def test_hybrid_init_binds_attention_views_when_prefix_caching_is_disabled(plane
     # A second binding pass must preserve the original device copy views.
     state._bind_ascend_kv_caches(config)
     if planes:
-        assert state._block_copy_views[id(page)] is layer.kv_cache
+        assert state._block_copy_views["attn"] is layer.kv_cache
     else:
         assert not state._block_copy_views
     key, value = layer.kv_cache

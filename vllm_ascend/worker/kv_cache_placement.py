@@ -305,8 +305,17 @@ def ascend_kv_cache_init(vllm_model_runner: Any, vllm_config: VllmConfig, kv_cac
 
 def sync_contiguous_plane_copy_views(runner: Any) -> None:
     """Replace flat pages in runner.kv_caches with explicitly recorded block-copy views."""
-    by_id = getattr(getattr(runner, "model_state", None), "_block_copy_views", None)
-    if by_id and hasattr(runner, "kv_caches"):
+    by_layer = getattr(getattr(runner, "model_state", None), "_block_copy_views", None)
+    if not by_layer or not hasattr(runner, "kv_caches"):
+        return
+    kv_caches_by_layer = getattr(runner, "kv_caches_by_layer", None)
+    by_id: dict[int, tuple[torch.Tensor, ...]] = {}
+    if kv_caches_by_layer:
+        for name, views in by_layer.items():
+            manager_page = kv_caches_by_layer.get(name)
+            if manager_page is not None:
+                by_id.setdefault(id(manager_page), views)
+    if by_id:
         runner.kv_caches = [t for page in runner.kv_caches for t in by_id.get(id(page), (page,))]
-        # The runner now owns the views. Do not retain them after cache teardown.
-        by_id.clear()
+    # The runner now owns the views. Do not retain them after cache teardown.
+    by_layer.clear()

@@ -574,16 +574,20 @@ def test_ascend_kv_cache_init_preserves_runner_tensors_and_exposes_split_views_t
         assert filtered == [page]
 
     # ModelState hook binds split views and explicitly records block-copy views.
-    copy_views: dict[int, tuple[torch.Tensor, ...]] = {}
+    copy_views: dict[str, tuple[torch.Tensor, ...]] = {}
     bind_ascend_kv_caches(forward_context, kv_cache_config, record_copy_views=copy_views)
     assert layer.kv_cache is split_views
-    assert copy_views == {id(page): split_views}
+    assert copy_views == {"layer.0": split_views}
 
     connector_caches = resolve_connector_kv_caches(runner_caches, forward_context)
     assert connector_caches["layer.0"] is split_views
     assert runner_caches["layer.0"] is page
 
-    runner = SimpleNamespace(kv_caches=filtered, model_state=SimpleNamespace(_block_copy_views=copy_views))
+    runner = SimpleNamespace(
+        kv_caches=filtered,
+        kv_caches_by_layer=runner_caches,
+        model_state=SimpleNamespace(_block_copy_views=copy_views),
+    )
     sync_contiguous_plane_copy_views(runner)
     assert runner.kv_caches == list(split_views)
     assert not copy_views
@@ -755,3 +759,62 @@ def test_layout_policies_use_single_priority_order():
     assert names == ["deepseek_v41", "step5", "kimi_k31", "glm5_next", "qwen4_exp", "deepseek_v4"]
     assert names.index("glm5_next") < names.index("deepseek_v4")
     assert names.index("deepseek_v41") < names.index("deepseek_v4")
+
+
+def test_sync_contiguous_plane_copy_views_maps_distinct_kernel_view():
+    from vllm_ascend.attention.kv_cache_interface import bind_ascend_kv_caches
+    from vllm_ascend.worker.kv_cache_placement import sync_contiguous_plane_copy_views
+
+    # Simulate Core keeping the manager page (3 blocks of 1024 bytes) while
+    # handing the layer an as_strided kernel view (6 blocks of 512 bytes).
+    manager_page = torch.zeros((3, 1, 1024, 1), dtype=torch.uint8)
+    kernel_page = manager_page.as_strided((6, 1, 512, 1), (512, 512, 1, 1))
+    assert id(kernel_page) != id(manager_page)
+
+    k_plane = manager_page.view(-1)[: 3 * 768].view(3, 1, 768, 1)
+    s_plane = manager_page.view(-1)[3 * 768 :].view(3, 1, 256, 1)
+    k_plane[0].fill_(11)
+    s_plane[0].fill_(22)
+    k_plane[2].fill_(99)
+    s_plane[2].fill_(88)
+
+    class _Backend:
+        @staticmethod
+        def uses_contiguous_cache_components(_spec):
+            return True
+
+        @staticmethod
+        def bind_kv_cache(target_layer, _page, _spec, _config):
+            target_layer.kv_cache = (k_plane, s_plane)
+
+    spec = SimpleNamespace(store_on_host=False, contiguous_cache_components=True)
+    layer = SimpleNamespace(
+        layer_name="layer.0",
+        kv_cache=kernel_page,
+        get_attn_backend=lambda: _Backend,
+    )
+    kv_cache_config = SimpleNamespace(
+        num_blocks=3,
+        kv_cache_groups=[SimpleNamespace(layer_names=["layer.0"], kv_cache_specs={"layer.0": spec})],
+        kv_cache_tensors=[],
+    )
+    copy_views: dict[str, tuple[torch.Tensor, ...]] = {}
+    bind_ascend_kv_caches({"layer.0": layer}, kv_cache_config, record_copy_views=copy_views)
+    assert copy_views == {"layer.0": (k_plane, s_plane)}
+
+    runner = SimpleNamespace(
+        kv_caches=[manager_page],
+        kv_caches_by_layer={"layer.0": manager_page},
+        model_state=SimpleNamespace(_block_copy_views=copy_views),
+    )
+    sync_contiguous_plane_copy_views(runner)
+    assert runner.kv_caches == [k_plane, s_plane]
+    assert not copy_views
+
+    # Block 0 -> Block 1 copies K and scale independently without touching Block 2.
+    for view in runner.kv_caches:
+        view[1].copy_(view[0])
+    assert k_plane[1].eq(11).all()
+    assert s_plane[1].eq(22).all()
+    assert k_plane[2].eq(99).all()
+    assert s_plane[2].eq(88).all()

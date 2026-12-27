@@ -502,7 +502,7 @@ def bind_ascend_kv_caches(
     kv_cache_config,
     vllm_config: VllmConfig | None = None,
     *,
-    record_copy_views: dict[int, tuple[torch.Tensor, ...]] | None = None,
+    record_copy_views: dict[str, tuple[torch.Tensor, ...]] | None = None,
 ) -> None:
     """Bind views on layers and record component planes for block copies.
 
@@ -546,7 +546,7 @@ def bind_ascend_kv_caches(
                     )
                     and all(isinstance(t, torch.Tensor) and t.device == page.device for t in bound)
                 ):
-                    record_copy_views[id(page)] = bound
+                    record_copy_views[name] = bound
     finally:
         _ACTIVE_SLOT_OVERLAPS.reset(token)
 

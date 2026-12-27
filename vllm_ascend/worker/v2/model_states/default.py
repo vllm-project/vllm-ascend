@@ -117,7 +117,7 @@ class AscendKVCacheBindingMixin:
             return
         self._ascend_kv_caches_bound = True
         layers = self.vllm_config.compilation_config.static_forward_context  # type: ignore[attr-defined]
-        self._block_copy_views: dict[int, tuple[torch.Tensor, ...]] = {}
+        self._block_copy_views: dict[str, tuple[torch.Tensor, ...]] = {}
         bind_ascend_kv_caches(
             layers,
             kv_cache_config,
