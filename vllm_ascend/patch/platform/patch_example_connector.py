@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING
 
 from vllm_ascend.utils import vllm_version_is
 
-if TYPE_CHECKING or not vllm_version_is("0.35.0"):
+if TYPE_CHECKING or not vllm_version_is("0.36.0"):
     from vllm.distributed.ec_transfer.ec_connector.example.connector import (
         ECExampleConnector,
         ECExampleConnectorMetadata,

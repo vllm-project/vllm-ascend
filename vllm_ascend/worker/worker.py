@@ -49,6 +49,7 @@ from vllm.distributed.kv_transfer import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorHandshakeMetadata
 from vllm.distributed.parallel_state import Handle, get_pp_group, get_tp_group, get_world_group
+from vllm.distributed.pp_transport import AsyncIntermediateTensors
 from vllm.logger import logger
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
@@ -127,14 +128,8 @@ from vllm_ascend.utils import (
     setup_ascend_local_comm_res,
     shared_expert_tp_enable,
     speculator_uses_target_hidden_states,
-    vllm_version_is,
 )
 from vllm_ascend.worker.sentinel.npu_worker_sentinel import WorkerSentinel, fault_barrier_wrapper
-
-if vllm_version_is("0.35.0"):
-    from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors  # type: ignore[attr-defined]
-else:
-    from vllm.distributed.pp_transport import AsyncIntermediateTensors
 
 if TYPE_CHECKING:
     from vllm.model_executor.model_loader.tensorizer import TensorizerConfig
@@ -813,7 +808,6 @@ class NPUWorker(GPUWorker):
 
         # Execute a forward pass with dummy inputs to profile the memory usage
         # of the model.
-        release_peak = None
         with (
             memory_profiling(
                 self.init_snapshot,
@@ -822,22 +816,6 @@ class NPUWorker(GPUWorker):
             set_current_vllm_config(self.vllm_config),
         ):
             self.model_runner.profile_run(randomize_inputs=randomize_inputs)
-
-            if vllm_version_is("0.35.0"):
-                release_peak = torch.npu.memory_stats(self.device).get("allocated_bytes.all.peak", 0)
-
-        # Core tracks peaks across compilation on main. On 0.35.0 keep the
-        # in-profile sample, but retain Core's measured total for HiSparse.
-        if release_peak is not None:
-            profile_result.torch_peak_increase = release_peak - profile_result.before_profile.torch_peak
-            if self.vllm_config.attention_config.hisparse_config is None:
-                # The physical delta already includes persistent runner buffers.
-                profile_result.transient_peak_headroom = max(
-                    0, release_peak - profile_result.after_profile.torch_allocated
-                )
-                profile_result.non_kv_cache_memory = (
-                    profile_result.total_consumed + profile_result.transient_peak_headroom
-                )
 
         # Save per-category memory for use in compile_or_warm_up_model() (step 5).
         self.peak_activation_memory = profile_result.torch_peak_increase
@@ -976,7 +954,7 @@ class NPUWorker(GPUWorker):
             empty_cache_context = nullcontext()
 
         with empty_cache_context, set_current_vllm_config(self.vllm_config):
-            if self.vllm_config.model_config.enable_sleep_mode and not vllm_version_is("0.35.0"):
+            if self.vllm_config.model_config.enable_sleep_mode:
                 # Runtime state must survive a weights-only reload.
                 self.model_runner.load_model(
                     weights_allocation_context=context,
@@ -1499,7 +1477,7 @@ class NPUWorker(GPUWorker):
                 uniform_decode=True,
                 is_idle_dp=True,
                 num_active_loras=0,
-                **({} if vllm_version_is("0.35.0") else {"allow_skip_drafts": True}),
+                allow_skip_drafts=True,
             )
 
     def probe_forward(self) -> str | None:

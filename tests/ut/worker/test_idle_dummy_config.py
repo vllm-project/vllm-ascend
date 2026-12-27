@@ -7,7 +7,6 @@ from unittest.mock import Mock
 import pytest
 from vllm.config import VllmConfig, get_current_vllm_config, set_current_vllm_config
 
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.worker import NPUWorker
 
 
@@ -25,9 +24,8 @@ def test_idle_dummy_batch_scopes_and_restores_config(fails):
             "uniform_decode": True,
             "is_idle_dp": True,
             "num_active_loras": 0,
+            "allow_skip_drafts": True,
         }
-        if not vllm_version_is("0.35.0"):
-            expected["allow_skip_drafts"] = True
         assert kwargs == expected
         if fails:
             raise RuntimeError("dummy failed")
