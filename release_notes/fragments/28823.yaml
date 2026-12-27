@@ -1,0 +1,4 @@
+pr: 28823
+entries:
+  - category: performance
+    text: Speculative decoding for Gated DeltaNet models now uses less CPU time to prepare attention metadata when every request slot in the decode graph is active.
