@@ -24,6 +24,7 @@ import torch
 
 from tests.ut.base import TestBase
 from vllm_ascend import ascend_forward_context as afc
+from vllm_ascend._310p.fused_moe.token_dispatcher import TokenDispatcherWithAllGather310
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.ops.fused_moe.dataclass.router_input import MoeRouterInput
@@ -786,6 +787,131 @@ def test_allgather_bf16_lora_skips_quant_backend_validation():
     assert output.dynamic_scale is None
 
 
+@pytest.mark.parametrize("with_expert_map", [True, False])
+def test_allgather_input_weighting_uses_neutral_combine_weights(with_expert_map):
+    dispatcher = TokenDispatcherWithAllGather(top_k=1, num_experts=4, num_local_experts=2)
+    hidden_states = torch.randn(4, 128, dtype=torch.bfloat16)
+    topk_weights = torch.tensor([[0.5], [0.25], [0.75], [1.0]], dtype=torch.bfloat16)
+    topk_ids = torch.tensor([[1], [0], [1], [0]], dtype=torch.int32)
+    expert_map = torch.tensor([0, 1, -1, -1], dtype=torch.int32) if with_expert_map else None
+    token_input = build_token_dispatch_input_fixture(
+        hidden_states=hidden_states,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        expert_map=expert_map,
+        apply_router_weight_on_input=True,
+    )
+    init_routing_output = (
+        torch.randn(4, 128),
+        torch.tensor([0, 1, 2, 3], dtype=torch.int32),
+        torch.tensor([2, 2], dtype=torch.int32),
+        None,
+    )
+    with (
+        patch("vllm_ascend.ops.fused_moe.token_dispatcher.get_ep_group", return_value=SimpleNamespace(rank_in_group=0)),
+        patch(
+            "vllm_ascend.ops.fused_moe.token_dispatcher.DeviceOperator.npu_moe_init_routing",
+            return_value=init_routing_output,
+        ) as mock_init_routing,
+    ):
+        output = dispatcher.token_dispatch(token_input)
+
+    torch.testing.assert_close(mock_init_routing.call_args.args[0], hidden_states * topk_weights)
+    combine_weights = output.combine_metadata.topk_weights
+    if with_expert_map:
+        torch.testing.assert_close(combine_weights, (expert_map[topk_ids] != -1).to(topk_weights.dtype))
+    else:
+        torch.testing.assert_close(combine_weights, torch.ones_like(topk_weights))
+
+
+def test_allgather_output_weighting_keeps_original_combine_weights():
+    dispatcher = TokenDispatcherWithAllGather(top_k=1, num_experts=4, num_local_experts=2)
+    hidden_states = torch.randn(4, 128, dtype=torch.bfloat16)
+    topk_weights = torch.tensor([[0.5], [0.25], [0.75], [1.0]], dtype=torch.bfloat16)
+    topk_ids = torch.tensor([[1], [0], [1], [0]], dtype=torch.int32)
+    token_input = build_token_dispatch_input_fixture(
+        hidden_states=hidden_states,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        apply_router_weight_on_input=False,
+    )
+    init_routing_output = (
+        torch.randn(4, 128),
+        torch.tensor([0, 1, 2, 3], dtype=torch.int32),
+        torch.tensor([2, 2], dtype=torch.int32),
+        None,
+    )
+    with patch(
+        "vllm_ascend.ops.fused_moe.token_dispatcher.DeviceOperator.npu_moe_init_routing",
+        return_value=init_routing_output,
+    ) as mock_init_routing:
+        output = dispatcher.token_dispatch(token_input)
+
+    assert mock_init_routing.call_args.args[0] is hidden_states
+    torch.testing.assert_close(output.combine_metadata.topk_weights, topk_weights)
+
+
+@pytest.mark.parametrize("with_expert_map", [True, False])
+def test_allgather310_input_weighting_uses_neutral_combine_weights(with_expert_map):
+    dispatcher = TokenDispatcherWithAllGather310(top_k=1, num_experts=4, num_local_experts=2)
+    hidden_states = torch.randn(4, 128, dtype=torch.bfloat16)
+    topk_weights = torch.tensor([[0.5], [0.25], [0.75], [1.0]], dtype=torch.bfloat16)
+    topk_ids = torch.tensor([[1], [0], [1], [0]], dtype=torch.int32)
+    expert_map = torch.tensor([0, 1, -1, -1], dtype=torch.int32) if with_expert_map else None
+    token_input = build_token_dispatch_input_fixture(
+        hidden_states=hidden_states,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        expert_map=expert_map,
+        apply_router_weight_on_input=True,
+    )
+    init_routing_output = (
+        torch.randn(4, 128),
+        torch.tensor([0, 1, 2, 3], dtype=torch.int32),
+        torch.tensor([2, 2], dtype=torch.int32),
+        None,
+    )
+    with (
+        patch(
+            "vllm_ascend._310p.fused_moe.token_dispatcher.get_ep_group",
+            return_value=SimpleNamespace(rank_in_group=0),
+        ),
+        patch("torch_npu.npu_moe_init_routing_v2", return_value=init_routing_output) as mock_init_routing,
+    ):
+        output = dispatcher.token_dispatch(token_input)
+
+    torch.testing.assert_close(mock_init_routing.call_args.args[0], hidden_states * topk_weights)
+    combine_weights = output.combine_metadata.topk_weights
+    if with_expert_map:
+        torch.testing.assert_close(combine_weights, (expert_map[topk_ids] != -1).to(topk_weights.dtype))
+    else:
+        torch.testing.assert_close(combine_weights, torch.ones_like(topk_weights))
+
+
+def test_allgather310_output_weighting_keeps_original_combine_weights():
+    dispatcher = TokenDispatcherWithAllGather310(top_k=1, num_experts=4, num_local_experts=2)
+    hidden_states = torch.randn(4, 128, dtype=torch.bfloat16)
+    topk_weights = torch.tensor([[0.5], [0.25], [0.75], [1.0]], dtype=torch.bfloat16)
+    topk_ids = torch.tensor([[1], [0], [1], [0]], dtype=torch.int32)
+    token_input = build_token_dispatch_input_fixture(
+        hidden_states=hidden_states,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        apply_router_weight_on_input=False,
+    )
+    init_routing_output = (
+        torch.randn(4, 128),
+        torch.tensor([0, 1, 2, 3], dtype=torch.int32),
+        torch.tensor([2, 2], dtype=torch.int32),
+        None,
+    )
+    with patch("torch_npu.npu_moe_init_routing_v2", return_value=init_routing_output) as mock_init_routing:
+        output = dispatcher.token_dispatch(token_input)
+
+    assert mock_init_routing.call_args.args[0] is hidden_states
+    torch.testing.assert_close(output.combine_metadata.topk_weights, topk_weights)
+
+
 class TestTokenDispatcherWithAll2AllV(TestBase):
     def setUp(self):
         # Patch properties
@@ -928,27 +1054,37 @@ class TestTokenDispatcherWithAll2AllV(TestBase):
             hidden_states.shape,
         )
         for apply_on_input in (False, True):
-            with self.subTest(apply_on_input=apply_on_input):
-                token_input = build_token_dispatch_input_fixture(
-                    hidden_states=hidden_states,
-                    topk_weights=topk_weights,
-                    topk_ids=topk_ids,
-                    apply_router_weight_on_input=apply_on_input,
-                )
-                with (
-                    patch.object(self.dispatcher, "_dispatch_preprocess", return_value=preprocess_result) as preprocess,
-                    patch.object(
-                        self.dispatcher,
-                        "_dispatch_postprocess",
-                        side_effect=lambda tokens, scale, _indices, _with_quant, _dst_type: (tokens, scale, None),
-                    ),
-                ):
-                    result = self.dispatcher.token_dispatch(token_input)
+            for expert_map in (None, torch.tensor([0, -1], dtype=torch.int32)):
+                with self.subTest(apply_on_input=apply_on_input, expert_map=expert_map):
+                    token_input = build_token_dispatch_input_fixture(
+                        hidden_states=hidden_states,
+                        topk_weights=topk_weights,
+                        topk_ids=topk_ids,
+                        expert_map=expert_map,
+                        apply_router_weight_on_input=apply_on_input,
+                    )
+                    with (
+                        patch.object(
+                            self.dispatcher,
+                            "_dispatch_preprocess",
+                            return_value=preprocess_result,
+                        ) as preprocess,
+                        patch.object(
+                            self.dispatcher,
+                            "_dispatch_postprocess",
+                            side_effect=lambda tokens, scale, _indices, _with_quant, _dst_type: (tokens, scale, None),
+                        ),
+                    ):
+                        result = self.dispatcher.token_dispatch(token_input)
 
-                expected_hidden = hidden_states * topk_weights if apply_on_input else hidden_states
-                expected_weights = torch.ones_like(topk_weights) if apply_on_input else topk_weights
-                torch.testing.assert_close(preprocess.call_args.args[0], expected_hidden)
-                torch.testing.assert_close(result.combine_metadata.topk_weights, expected_weights)
+                    expected_hidden = hidden_states * topk_weights if apply_on_input else hidden_states
+                    expected_weights = topk_weights
+                    if apply_on_input and expert_map is not None:
+                        expected_weights = (expert_map[topk_ids] != -1).to(topk_weights.dtype)
+                    elif apply_on_input:
+                        expected_weights = torch.ones_like(topk_weights)
+                    torch.testing.assert_close(preprocess.call_args.args[0], expected_hidden)
+                    torch.testing.assert_close(result.combine_metadata.topk_weights, expected_weights)
 
     def test_token_dispatch_rejects_input_weighting_with_multiple_experts(self):
         token_input = build_token_dispatch_input_fixture(

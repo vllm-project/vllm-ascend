@@ -1,4 +1,4 @@
 pr: 27888
 entries:
   - category: bugfix
-    text: Models that apply router weights on expert inputs now produce the correct expert result when the All2AllV MoE backend is selected. Previously this backend ignored input weighting and applied the output weighting instead.
+    text: Models that apply router weights on expert inputs now produce the correct expert result on the AllGather and All2AllV MoE backends. All2AllV previously ignored input weighting, while AllGather applied the router weight twice; both now use one shared combine-weight contract.

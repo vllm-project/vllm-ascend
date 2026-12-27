@@ -60,6 +60,31 @@ EXPERT_TOKEN_NUMS_TYPE_COUNT = 1
 _MIN_MXFP4_ROUTING_ELEMENTS = 4 * 1024 * 1024
 
 
+def _get_combine_topk_weights(
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    expert_map: torch.Tensor | None,
+    apply_router_weight_on_input: bool,
+    apply_expert_map_when_output_weighting: bool = True,
+) -> torch.Tensor:
+    """Return the weights consumed by final unpermutation.
+
+    Input weighting has already been applied to the activation, so combine uses
+    only the local-expert mask when expert_map is present, or neutral ones when
+    it is absent. Output weighting retains the original router weights and the
+    same local-expert mask when apply_expert_map_when_output_weighting is true.
+    npu_moe_token_unpermute requires a tensor, therefore this contract never
+    substitutes None for neutral weights.
+    """
+    if apply_router_weight_on_input:
+        if expert_map is not None:
+            return (expert_map[topk_ids] != -1).to(topk_weights.dtype)
+        return torch.ones_like(topk_weights)
+    if apply_expert_map_when_output_weighting and expert_map is not None:
+        return topk_weights * (expert_map[topk_ids] != -1)
+    return topk_weights
+
+
 def _get_expert_token_nums_type(token_dispatch_input: MoETokenDispatchInput) -> int:
     # grouped_matmul_swiglu_quant_v2 consumes per-expert counts; existing
     # MC2 grouped-matmul paths consume prefix sums.
@@ -443,10 +468,9 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
 
         if expert_map is not None:
             global_num_experts = len(expert_map) + global_redundant_expert_num
-            # The hook handles remote experts using the original routing weights.
-            if post_gemm2_hook is None:
-                mask = expert_map[topk_ids] != -1
-                topk_weights = topk_weights * mask
+        if post_gemm2_hook is None:
+            topk_weights = _get_combine_topk_weights(topk_weights, topk_ids, expert_map, apply_router_weight_on_input)
+        if expert_map is not None:
             first_expert_idx = get_ep_group().rank_in_group * self.num_experts_local
             last_expert_idx = first_expert_idx + self.num_experts_local
         else:
@@ -596,9 +620,13 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
             _, topk = topk_weights.shape
             assert topk == 1, "Only support topk=1 when `apply_router_weight_on_input` is True"
             hidden_states = hidden_states * topk_weights.to(hidden_states.dtype)
-            # The activation already carries the router weight, so the final
-            # unpermutation must use neutral weights instead of applying it again.
-            topk_weights = torch.ones_like(topk_weights)
+        topk_weights = _get_combine_topk_weights(
+            topk_weights,
+            topk_ids,
+            token_dispatch_input.routing.expert_map,
+            token_dispatch_input.routing.apply_router_weight_on_input,
+            apply_expert_map_when_output_weighting=False,
+        )
 
         (
             permutated_local_input_tokens,
