@@ -655,7 +655,9 @@ _HC_ROWPAIR_MAX_CHANNELS = 8
 _HC_ROWPAIR_MAX_GROUP_DIM = 4096
 
 
-@triton.jit(do_not_specialize=["rows", "stride_residual_row", "stride_block_row", "stride_injection_row", "stride_output_row"])
+@triton.jit(
+    do_not_specialize=["rows", "stride_residual_row", "stride_block_row", "stride_injection_row", "stride_output_row"]
+)
 def _hc_combine_final_fused_1d_kernel(
     residual_ptr,
     block_output_ptr,
@@ -693,7 +695,6 @@ def _hc_combine_final_fused_1d_kernel(
         tl.store(out_row_base + offsets, val.to(output_ptr.dtype.element_ty), mask=mask)
 
 
-
 @lru_cache(maxsize=1)
 def _get_num_vector_cores() -> int:
     try:
@@ -706,8 +707,6 @@ def _get_num_vector_cores() -> int:
         return int(get_vectorcore_num())
     except Exception:
         return 40
-
-
 
 
 @triton.jit(do_not_specialize=["M", "NUM_PROGS"])

@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import weakref
+from typing import Any, NamedTuple, cast
 
 import torch
 import torch.nn.functional as F
@@ -1005,7 +1006,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 # reduced before adding complete replicated shared values.
                 routed_out = tensor_model_parallel_all_reduce(routed_out)
 
-            gate_add_kwargs: dict[str, object] = {"skip_output_gate": True} if skip_shared_output_gate else {}
+            gate_add_kwargs: dict[str, Any] = {"skip_output_gate": True} if skip_shared_output_gate else {}
             if fuse_gate_add:
                 gate_add_kwargs["routed_output"] = routed_out
                 if (

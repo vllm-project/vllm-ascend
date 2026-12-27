@@ -17,7 +17,7 @@
 from dataclasses import dataclass, replace
 from enum import Enum, auto
 from functools import wraps
-from typing import TypeAlias
+from typing import Any, TypeAlias
 
 import torch
 import torch.nn.functional as F
@@ -1321,15 +1321,10 @@ class AscendSharedExperts:
             milestones.routed_combine_start,
             "routed_combine_start",
         )
-        return self.part2(
-            submitted_gate_up.hidden_states,
-            (quantized_x, swiglu_out_scale),
-            **(
-                {"routed_output": submitted_gate_up.routed_output}
-                if submitted_gate_up.routed_output is not None
-                else {}
-            ),
+        part2_kwargs: dict[str, Any] = (
+            {"routed_output": submitted_gate_up.routed_output} if submitted_gate_up.routed_output is not None else {}
         )
+        return self.part2(submitted_gate_up.hidden_states, (quantized_x, swiglu_out_scale), **part2_kwargs)
 
     def _block_fp8_down_mx_scheme(self):
         if not self.enable_block_fp8_swiglu_mx:
@@ -1426,10 +1421,8 @@ class AscendSharedExperts:
             milestones.routed_combine_start,
             "routed_combine_start",
         )
-        extra_kwargs = (
-            {"routed_output": submitted_gate_up.routed_output}
-            if submitted_gate_up.routed_output is not None
-            else {}
+        extra_kwargs: dict[str, Any] = (
+            {"routed_output": submitted_gate_up.routed_output} if submitted_gate_up.routed_output is not None else {}
         )
         if skip_output_gate:
             extra_kwargs["skip_output_gate"] = True

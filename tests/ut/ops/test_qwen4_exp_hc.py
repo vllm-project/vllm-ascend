@@ -341,10 +341,12 @@ def test_ascend_text_gated_residual_handles_deferred_shared_output(monkeypatch: 
     gr.hc_count = 4
 
     calls = []
-    monkeypatch.setattr(
-        "vllm_ascend.models.qwen4_exp.hc_fused.combine_final_shared_1d",
-        lambda h, r, s, g, inj, hc_c: (calls.append((h.shape, r.shape, s.shape, g.shape, hc_c)) or h),
-    )
+
+    def _fake_combine(h, r, s, g, inj, hc_c):
+        calls.append((h.shape, r.shape, s.shape, g.shape, hc_c))
+        return h
+
+    monkeypatch.setattr("vllm_ascend.models.qwen4_exp.hc_fused.combine_final_shared_1d", _fake_combine)
     h = torch.zeros((4, 8192), dtype=torch.bfloat16)
     deferred = DeferredSharedMoEOutput(
         routed_output=torch.ones((4, 2048), dtype=torch.bfloat16),
