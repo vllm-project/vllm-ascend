@@ -85,30 +85,72 @@ def _has_cross_group_slot_overlap(config, layer_name: str | None) -> bool:
     return layer_name in overlapping_layers
 
 
-def _view_end(view: torch.Tensor) -> int:
-    """Exclusive byte bound for a nonempty view, including gaps between rows."""
-    elements = 1 + sum((n - 1) * stride for n, stride in zip(view.shape, view.stride()))
+def _first_block_end(view: torch.Tensor) -> int:
+    """Exclusive byte bound of the first block, including gaps between rows."""
+    elements = 1 + sum((n - 1) * stride for n, stride in zip(view.shape[1:], view.stride()[1:]))
     return view.data_ptr() + elements * view.element_size()
+
+
+def _planes_match_page(bound: KVCacheComponentPlanes, page: torch.Tensor) -> bool:
+    if len(bound) < 2:
+        return False
+    # Core exposes BHNC even for physical BNHC. Validate the pitch and range
+    # to reject stale bindings without inferring the layout from the strides.
+    if page.ndim != 4 or page.stride(0) * page.shape[0] != page.numel():
+        return False
+    start = offset = page.data_ptr()
+    for part in bound:
+        if (
+            not isinstance(part, torch.Tensor)
+            or part.device != page.device
+            or not part.is_contiguous()
+            or part.data_ptr() != offset
+        ):
+            return False
+        offset += part.nbytes
+    return offset == start + page.nbytes
+
+
+def _matches_block_mapping(view: torch.Tensor, page: torch.Tensor) -> bool:
+    """Page-local components must visit the same physical blocks as Core."""
+    if not view.ndim or not view.numel():
+        return False
+    blocks = page.shape[0]
+    pitch = page.stride(0) * page.element_size()
+    width = page.nbytes // blocks
+    view_blocks = view.shape[0]
+    view_pitch = view.stride(0) * view.element_size()
+    if blocks == view_blocks:
+        if blocks > 1 and view_pitch != pitch:
+            return False
+        return _first_block_end(view) <= _first_block_end(page)
+    # A kernel may split a manager page or bind several slots as one
+    # ring. Only adjacent slots can be regrouped without crossing gaps.
+    if pitch != width or max(blocks, view_blocks) % min(blocks, view_blocks):
+        return False
+    slot_bytes, remainder = divmod(page.nbytes, view_blocks)
+    if remainder or (view_blocks > 1 and view_pitch != slot_bytes):
+        return False
+    return _first_block_end(view) <= page.data_ptr() + slot_bytes
 
 
 def _views_match_page(views: tuple, page: torch.Tensor) -> bool:
     """Allow transposed and padded views, but reject another allocation or layer slot."""
     if not views or not page.numel():
         return False
+    if isinstance(views, KVCacheComponentPlanes):
+        return _planes_match_page(views, page)
     storage = page.untyped_storage().data_ptr()
     start = page.data_ptr()
-    # Strided manager pages can span more bytes than page.nbytes.
-    end = _view_end(page)
     anchored = False
     for view in views:
         if not isinstance(view, torch.Tensor) or view.device != page.device:
             return False
         if view.untyped_storage().data_ptr() != storage:
             return False
-        if view.numel():
-            if view.data_ptr() < start or _view_end(view) > end:
-                return False
-            anchored |= view.data_ptr() == start
+        if view.data_ptr() < start or not _matches_block_mapping(view, page):
+            return False
+        anchored |= view.data_ptr() == start
     return anchored
 
 
@@ -136,16 +178,11 @@ def resolve_connector_kv_caches(
         bound = getattr(layer, "_ascend_transfer_kv_cache", None)
         if bound is None:
             bound = getattr(layer, "kv_cache", None)
-        if isinstance(bound, tuple) and _views_match_page(bound, page):
-            resolved[name] = bound
-        elif (
-            isinstance(bound, torch.Tensor)
-            and bound is not page
-            and bound.device == page.device
-            and bound.data_ptr() == page.data_ptr()
-        ):
-            # QSA indexers and circular buffers expose a single logical tensor
-            # whose token axis can differ from the raw manager page.
+        if bound is page or not isinstance(bound, (tuple, torch.Tensor)):
+            continue
+        # Single indexer/ring tensors and tuples share the same ownership checks.
+        views = bound if isinstance(bound, tuple) else (bound,)
+        if _views_match_page(views, page):
             resolved[name] = bound
     if not resolved:
         return kv_caches
@@ -171,23 +208,9 @@ def bound_component_planes(layer: Any, page: torch.Tensor, spec: KVCacheSpec) ->
     bound = getattr(layer, "_ascend_transfer_kv_cache", None)
     if bound is None:
         bound = getattr(layer, "kv_cache", None)
-    if not isinstance(bound, KVCacheComponentPlanes) or len(bound) < 2:
-        return None
-    # Core exposes BHNC even for physical BNHC. Validate the pitch and range
-    # to reject stale bindings without inferring the layout from the strides.
-    if page.ndim != 4 or page.stride(0) * page.shape[0] != page.numel():
-        return None
-    start = offset = page.data_ptr()
-    for part in bound:
-        if (
-            not isinstance(part, torch.Tensor)
-            or part.device != page.device
-            or not part.is_contiguous()
-            or part.data_ptr() != offset
-        ):
-            return None
-        offset += part.nbytes
-    return bound if offset == start + page.nbytes else None
+    if isinstance(bound, KVCacheComponentPlanes) and _planes_match_page(bound, page):
+        return bound
+    return None
 
 
 def _incompatible_plane_overlaps(config, overlapping_layers, bindings) -> frozenset[str]:

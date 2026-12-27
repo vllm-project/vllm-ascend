@@ -1169,3 +1169,31 @@ def test_connector_only_propagates_split_views_to_matching_raw_aliases():
     transposed = tuple(t.transpose(1, 2) for t in current.chunk(2, dim=-1))
     context["owner"]._ascend_transfer_kv_cache = transposed
     assert resolve_connector_kv_caches(raw, context)["reader"] is transposed
+
+
+def test_connector_validates_interleaved_blocks_and_single_tensor_bounds():
+    from vllm_ascend.attention.kv_cache_binding import resolve_connector_kv_caches
+
+    pool = torch.zeros(4, 2, 1, 8, 16)
+    page = pool[:, 0]
+    raw = {"owner": page, "reader": page.view_as(page)}
+    owner = SimpleNamespace()
+    context = {"owner": owner, "reader": SimpleNamespace(kv_sharing_target_layer_name="owner")}
+
+    # Same storage, start and shape, but the second block belongs to another layer.
+    stale = pool.flatten(0, 1)[:4]
+    for invalid in (stale, stale.chunk(2, -1), pool.flatten(0, 1), pool.flatten(1, 2)):
+        owner.kv_cache = invalid
+        assert resolve_connector_kv_caches(raw, context) is raw
+    for valid in (page.transpose(1, 2), page.chunk(2, -1)):
+        owner.kv_cache = valid
+        resolved = resolve_connector_kv_caches(raw, context)
+        assert resolved["owner"] is resolved["reader"] is valid
+
+    # Dense manager pages may split into smaller kernel slots or a larger ring.
+    dense = pool.flatten(0, 1)[:4]
+    owner.kv_cache = pool.flatten(0, 1)
+    assert resolve_connector_kv_caches({"owner": dense}, context)["owner"] is dense
+    for blocks in (2, 8):
+        owner.kv_cache = dense.view(blocks, 1, -1, 16)
+        assert resolve_connector_kv_caches({"owner": dense}, context)["owner"] is owner.kv_cache

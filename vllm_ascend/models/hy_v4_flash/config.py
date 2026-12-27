@@ -4,13 +4,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from math import gcd
 from typing import TYPE_CHECKING
 
 from vllm.triton_utils import HAS_TRITON
-from vllm.v1.core.kv_cache_planning import _pool_bytes_per_block
+from vllm.v1.core.kv_cache_planning import _group_layers_by_spec, _pool_bytes_per_block
 from vllm.v1.kv_cache_interface import HiddenStateCacheSpec, MLAAttentionSpec
 
 from vllm_ascend.device.device_config import is_950
@@ -66,12 +66,12 @@ PACKED_CACHE_FORMAT = "hy4_packed"
 @dataclass(frozen=True, kw_only=True)
 class PackedAttentionSpec(MLAAttentionSpec):
     # Report off-pool pages to EngineCore without changing the main page stride.
-    decode_index_geometry: tuple[torch.dtype, int, torch.dtype | None] | None = field(default=None, compare=False)
+    decode_index_geometry: tuple[torch.dtype, int, torch.dtype | None] | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
 class DecodeHiddenStateSpec(HiddenStateCacheSpec):
-    decode_index_geometry: tuple[torch.dtype, int, torch.dtype | None] = field(compare=False)
+    decode_index_geometry: tuple[torch.dtype, int, torch.dtype | None]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -115,8 +115,16 @@ def group_hy4_packed_cache(configs: dict[str, KVCacheLayerConfig], *, interleave
             layer_groups = (names[start : start + group_size] for start in range(0, len(names), group_size))
         for group_layers in layer_groups:
             layers = {name: configs[name] for name in group_layers}
-            if len({config.spec for config in layers.values()}) != 1:
-                raise ValueError("HY4 packed cache layers in a group must have identical specs.")
+            # Core compares the full spec across workers. Within this group
+            # only the main pages need to be physically interchangeable.
+            main_pages = {
+                replace(layer.spec, decode_index_geometry=None)
+                if isinstance(layer.spec, PackedAttentionSpec)
+                else layer.spec
+                for layer in layers.values()
+            }
+            if len(main_pages) != 1:
+                raise ValueError("HY4 packed cache layers in a group must have identical main pages.")
             groups.append(KVCacheGroup.from_layers(layers))
     return groups
 
@@ -125,11 +133,11 @@ def get_hy4_kv_cache_bytes_per_block(vllm_config, kv_cache_groups) -> int | None
     """Return the device bytes per block for HY4's overlaid pool and decode pages."""
     if not kv_cache_groups:
         return None
-    groups = [(group, group.kv_cache_specs) for group in kv_cache_groups if not group.host_resident]
+    groups = [group for group in kv_cache_groups if not group.host_resident]
     if not groups or not all(
         is_hy4_packed_cache(spec) or isinstance(spec, HiddenStateCacheSpec)
-        for _, layouts in groups
-        for spec in layouts.values()
+        for group in groups
+        for spec in group.kv_cache_specs.values()
     ):
         return None
     extra = _get_hy4_decode_index_bytes_per_block(groups)
@@ -145,8 +153,11 @@ def _get_hy4_decode_index_bytes_per_block(groups) -> int:
     """Groups overlay by position. Worker allocations also distinguish index geometry."""
     slots = set()
     total = 0
-    for group, layouts in groups:
-        for position, spec in enumerate(layouts.values()):
+    for group in groups:
+        # Core packs equal specs together (A, B, A becomes A, A, B).
+        # Count aliases by physical slot after PP projection, not input order.
+        ordered_specs = (spec for spec, names in _group_layers_by_spec(group).items() for _ in names)
+        for position, spec in enumerate(ordered_specs):
             geometry = getattr(spec, "decode_index_geometry", None)
             if geometry is None:
                 continue

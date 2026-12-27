@@ -1242,6 +1242,7 @@ def test_decode_index_pages_are_shared_by_physical_cache(c8):
 @pytest.mark.parametrize("disable_hybrid", [False, True])
 def test_decode_index_pages_overlay_in_kv_budget(c8, disable_hybrid):
     import pickle
+    from dataclasses import replace
 
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
@@ -1260,11 +1261,48 @@ def test_decode_index_pages_overlay_in_kv_budget(c8, disable_hybrid):
     # Only the serialized layer config crosses from the worker to EngineCore.
     config = pickle.loads(pickle.dumps(layer.get_kv_cache_config(runtime)))
     spec = config.spec
+    other_geometry = (torch.bfloat16, 4, None) if c8 else (torch.float8_e4m3fn, 4, torch.float32)
+    assert spec != replace(spec, decode_index_geometry=other_geometry)
     groups = [KVCacheGroup.from_layers({f"layer.{i}": config for i in range(start, start + 6)}) for start in (0, 6)]
     per_slot = (64 // 4) * (128 * (1 if c8 else 2) + (4 if c8 else 0))
     expected = 6 * spec.page_size_bytes + 6 * per_slot
     assert get_hy4_kv_cache_bytes_per_block(runtime, groups) == expected
     assert AscendKVCacheConfigBuilder()._get_pool_bytes_per_block(runtime, groups) == expected
+
+
+def test_hy4_worker_geometry_and_physical_slot_order(monkeypatch):
+    from dataclasses import replace
+
+    from vllm.v1.core import kv_cache_planning
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+
+    from vllm_ascend.models.hy_v4_flash.config import (
+        PackedAttentionSpec,
+        get_hy4_kv_cache_bytes_per_block,
+        group_hy4_packed_cache,
+    )
+
+    geometry = dict(
+        block_size=64, num_kv_heads=1, head_size=1000, dtype=torch.uint8, cache_dtype_str=PACKED_CACHE_FORMAT
+    )
+    plain = PackedAttentionSpec(**geometry)
+    indexed = replace(plain, decode_index_geometry=(torch.float8_e4m3fn, 4, torch.float32))
+    a = FullAttentionManager.layer_config(indexed)
+    b = FullAttentionManager.layer_config(plain)
+    runtime = SimpleNamespace(cache_config=SimpleNamespace(get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBHNC))
+    monkeypatch.setattr(kv_cache_planning, "get_kv_cache_config_builder", lambda _: None)
+    with pytest.raises(AssertionError, match="same layer"):
+        kv_cache_planning.get_global_kv_cache_groups(runtime, [{"x": a}, {"x": b}])
+
+    # Distinct layers can share the main pool. Core places both full groups
+    # as A,A,B, so the two indexed slots are reused by the second group.
+    configs = {f"full.{i}": cfg for i, cfg in enumerate((a, b, a, a, a, b))}
+    window = PackedSlidingWindowSpec(**geometry, sliding_window=512)
+    configs.update({f"window.{i}": SlidingWindowManager.layer_config(window, sliding_window=512) for i in range(3)})
+    groups = group_hy4_packed_cache(configs)
+    assert [len(group.layer_names) for group in groups] == [3, 3, 3]
+    assert get_hy4_kv_cache_bytes_per_block(runtime, groups) == 3 * plain.page_size_bytes + 2 * 16 * (128 + 4)
 
 
 def test_flash_backend_uses_public_full_graph_replay():
