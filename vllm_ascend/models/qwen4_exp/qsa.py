@@ -2045,7 +2045,7 @@ class AscendQSARawKeyCache(QSARawKeyCache):
     bind_kv_cache = AttentionLayerBase.bind_kv_cache
 
     def get_kv_cache_config(self, vllm_config):
-        config = super().get_kv_cache_config(vllm_config)
+        config = self._aligned_raw_key_config(vllm_config)
         # The planner and kernel-size selector only see the spec. Preserve the
         # ring identity carried by Core's CircularBufferManager on those paths.
         layout = {f.name: getattr(config.spec, f.name) for f in fields(AttentionSpec) if f.init}
@@ -2071,7 +2071,6 @@ class AscendQSARawKeyCache(QSARawKeyCache):
             block_size=capacity, num_kv_heads=1, head_size=self.head_size, head_size_v=0, dtype=self.dtype
         )
         return CircularBufferManager.layer_config(spec)
-
 
 
 def _align_compressed_key_kv_cache_config(layer: Any, config: Any, vllm_config: VllmConfig) -> Any:
