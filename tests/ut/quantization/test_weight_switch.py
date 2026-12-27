@@ -323,6 +323,165 @@ def test_wait_weight_all_gather_drains_later_handles_after_failure() -> None:
     assert not state.handles
 
 
+def test_all_gather_weight_drains_handles_on_launch_failure() -> None:
+    layer = _input_sharded_layer()
+    method = _TestLinearMethod()
+    config = _weight_switch_config()
+    state = method.enable_weight_switch(layer, config)
+    first_handle = MagicMock()
+    launch_error = RuntimeError("second collective rejected")
+    calls = 0
+
+    def fake_all_gather_async(gather_input, group, *, output, async_op):
+        del gather_input, group, async_op
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise launch_error
+        return output, first_handle
+
+    with (
+        patch(
+            "vllm_ascend.distributed.utils.all_gather_async",
+            side_effect=fake_all_gather_async,
+        ),
+        pytest.raises(RuntimeError, match="second collective rejected") as error,
+    ):
+        method.all_gather_weight(state, config)
+
+    assert error.value is launch_error
+    first_handle.wait.assert_called_once_with()
+    assert not state.handles
+
+    retry_handles = [MagicMock(), MagicMock()]
+    retry_iter = iter(retry_handles)
+
+    def succeeding_all_gather_async(gather_input, group, *, output, async_op):
+        del gather_input, group, async_op
+        return output, next(retry_iter)
+
+    with patch(
+        "vllm_ascend.distributed.utils.all_gather_async",
+        side_effect=succeeding_all_gather_async,
+    ):
+        method.all_gather_weight(state, config)
+
+    assert state.handles == retry_handles
+
+
+def test_all_gather_weight_clears_handles_when_cleanup_wait_fails() -> None:
+    # Case A: handle.wait() fails during cleanup after a later launch fails.
+    config = _weight_switch_config()
+    method = _TestLinearMethod()
+    state = method.enable_weight_switch(_input_sharded_layer(), config)
+    first_handle = MagicMock()
+    first_handle.wait.side_effect = RuntimeError("cleanup wait failed")
+    launch_error = RuntimeError("launch failed")
+    calls = 0
+
+    def fake_all_gather_async(gather_input, group, *, output, async_op):
+        del gather_input, group, async_op
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise launch_error
+        return output, first_handle
+
+    with (
+        patch(
+            "vllm_ascend.distributed.utils.all_gather_async",
+            side_effect=fake_all_gather_async,
+        ),
+        pytest.raises(RuntimeError, match="launch failed") as error,
+    ):
+        method.all_gather_weight(state, config)
+
+    assert error.value is launch_error
+    first_handle.wait.assert_called_once_with()
+    assert not state.handles
+
+    # Case B: wait_weight_all_gather() raises without clearing state.handles.
+    class _FailingWaitMethod(_TestLinearMethod):
+        def __init__(self) -> None:
+            self.wait_calls = 0
+
+        def wait_weight_all_gather(self, state: WeightSwitchState) -> None:
+            del state
+            self.wait_calls += 1
+            raise RuntimeError("override wait failed")
+
+    override_method = _FailingWaitMethod()
+    override_state = override_method.enable_weight_switch(_input_sharded_layer(), config)
+    override_handle = MagicMock()
+    override_launch_error = RuntimeError("launch failed")
+    calls = 0
+
+    def fake_all_gather_override(gather_input, group, *, output, async_op):
+        del gather_input, group, async_op
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise override_launch_error
+        return output, override_handle
+
+    with (
+        patch(
+            "vllm_ascend.distributed.utils.all_gather_async",
+            side_effect=fake_all_gather_override,
+        ),
+        pytest.raises(RuntimeError, match="launch failed") as override_error,
+    ):
+        override_method.all_gather_weight(override_state, config)
+
+    assert override_error.value is override_launch_error
+    assert override_method.wait_calls == 1
+    assert not override_state.handles
+
+
+def test_all_gather_weight_drains_handles_on_base_exception() -> None:
+    config = _weight_switch_config()
+    method = _TestLinearMethod()
+    state = method.enable_weight_switch(_input_sharded_layer(), config)
+    first_handle = MagicMock()
+    cancel_error = KeyboardInterrupt("cancelled")
+    calls = 0
+
+    def fake_all_gather_async(gather_input, group, *, output, async_op):
+        del gather_input, group, async_op
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise cancel_error
+        return output, first_handle
+
+    with (
+        patch(
+            "vllm_ascend.distributed.utils.all_gather_async",
+            side_effect=fake_all_gather_async,
+        ),
+        pytest.raises(KeyboardInterrupt, match="cancelled") as error,
+    ):
+        method.all_gather_weight(state, config)
+
+    assert error.value is cancel_error
+    first_handle.wait.assert_called_once_with()
+    assert not state.handles
+
+
+def test_all_gather_weight_rejects_pending_handles_without_clearing_them() -> None:
+    config = _weight_switch_config()
+    method = _TestLinearMethod()
+    state = method.enable_weight_switch(_input_sharded_layer(), config)
+    pending_handle = MagicMock()
+    state.handles.append(pending_handle)
+
+    with pytest.raises(RuntimeError, match="Weight all-gather is still pending"):
+        method.all_gather_weight(state, config)
+
+    pending_handle.wait.assert_not_called()
+    assert state.handles == [pending_handle]
+
+
 @pytest.mark.parametrize(
     ("layer", "message"),
     [
