@@ -14,9 +14,10 @@ import torch
 from vllm.v1.core import kv_cache_planning as planning
 from vllm.v1.core.kv_cache_utils import get_max_concurrency_for_kv_cache_config
 from vllm.v1.kv_cache_interface import KVCacheGroup, MLAAttentionSpec
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
-from vllm_ascend.attention.kv_cache_interface import AscendSlidingWindowMLASpec
+from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec
 from vllm_ascend.models.deepseek_v4.cache_config import get_deepseek_v4_groups
 from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache
@@ -46,6 +47,7 @@ def mixed_specs(tq, block_size=128):
             num_kv_heads=1,
             head_size=258 if tq else 512,
             dtype=torch.uint8 if tq else torch.bfloat16,
+            model_version="deepseek_v4",
             cache_dtype_str=cache_dtype,
             payload_bytes=block_size * (258 if tq else 1024),
         )
@@ -54,6 +56,7 @@ def mixed_specs(tq, block_size=128):
             num_kv_heads=1,
             head_size=128,
             dtype=torch.int8,
+            model_version="deepseek_v4",
             cache_dtype_str=cache_dtype,
             payload_bytes=block_size * 130,
             scale_dim=1,
@@ -64,6 +67,7 @@ def mixed_specs(tq, block_size=128):
             num_kv_heads=1,
             head_size=512,
             dtype=torch.bfloat16,
+            model_version="deepseek_v4",
             cache_dtype_str=cache_dtype,
             payload_bytes=block_size * 1024,
         )
@@ -115,6 +119,29 @@ def mixed_specs(tq, block_size=128):
         KVCacheGroup.from_layers(make_layer_cache_configs(specs))
         for specs in (c4, c128, swa, {**state4, **index_state}, state128)
     ]
+
+
+def test_glm_turboquant_keeps_manager_pages_splittable():
+    # The high-precision MTP layer raises the manager block size to 256,
+    # while SFA kernels still address two consecutive 128-token pages.
+    spec = AscendMLAAttentionSpec(
+        block_size=256,
+        num_kv_heads=1,
+        head_size=386,
+        dtype=torch.int8,
+        cache_dtype_str="turboquant_4bit_nc",
+        cache_sparse_sfa_turboquant=True,
+    )
+    group = KVCacheGroup.from_layers(make_layer_cache_configs({"layer.0": spec, "layer.1": spec}))
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="glm_moe_dsa")),
+        attention_config=SimpleNamespace(hisparse_config=None),
+        cache_config=SimpleNamespace(
+            prefix_cache_retention_interval=None, get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC
+        ),
+    )
+    plan = AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(config, [group], 3)
+    assert {tensor.block_stride for tensor in plan.kv_cache_tensors} == {spec.page_size_bytes}
 
 
 def test_tq_planner_detects_pipeline_rank_without_c4():

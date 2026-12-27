@@ -26,7 +26,9 @@ class _C4Group(KVCacheGroup):
 def is_deepseek_v4_groups(groups: list[KVCacheGroup]) -> bool:
     if groups and isinstance(groups[0], _C4Group):
         return True
-    return tq_cache.uses_turboquant_groups(groups) or any(
+    # GLM SFA also uses turboquant_4bit_nc. Its manager pages must stay
+    # layer-contiguous when Core splits them into smaller kernel blocks.
+    return any(
         getattr(spec, "model_version", None) == "deepseek_v4"
         for group in groups
         for spec in group.kv_cache_specs.values()
@@ -40,9 +42,7 @@ def get_deepseek_v4_groups(configs: dict[str, KVCacheLayerConfig]) -> list[KVCac
     turboquant = any(
         getattr(layer.spec, "cache_dtype_str", None) == TURBOQUANT_CACHE_DTYPE for layer in configs.values()
     )
-    if not turboquant and not any(
-        getattr(layer.spec, "model_version", None) == "deepseek_v4" for layer in configs.values()
-    ):
+    if not any(getattr(layer.spec, "model_version", None) == "deepseek_v4" for layer in configs.values()):
         return None
 
     full: list[dict[str, KVCacheLayerConfig]] = []
