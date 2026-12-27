@@ -21,6 +21,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 from vllm_ascend import omp_config
@@ -37,7 +38,7 @@ class TestCgroupOmpConfig(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.proc_cgroup = self.root / "proc_self_cgroup"
         _write(self.proc_cgroup, "")
-        self.patches = [
+        self.patches: list[Any] = [
             patch.object(omp_config, "_PROC_SELF_CGROUP", str(self.proc_cgroup)),
             patch.object(omp_config, "_CGROUP_V2_ROOT", str(self.root / "sys")),
             patch.object(omp_config, "_CGROUP_V1_ROOT", str(self.root / "sys" / "cpu")),
