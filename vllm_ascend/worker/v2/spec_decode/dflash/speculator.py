@@ -26,6 +26,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAtt
 from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPImpl
 from vllm_ascend.attention.flashmla import FlashMLAMetadataBuilder
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAImpl
+from vllm_ascend.compilation import acl_graph
 from vllm_ascend.ops.triton.spec_decode.prepare_dflash_inputs import prepare_dflash_inputs_triton
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.aclgraph_utils import _get_graph_update_backend
@@ -114,7 +115,10 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
     _sp_aux_projected = False
     _aux_staging: torch.Tensor | None = None
     _inactive_aux_staging: torch.Tensor | None = None
+    _bound_sp_aux_draft: Any = None
+    _sp_aux_binding_key: tuple[Any, int | None, tuple[int, ...]] = (None, None, ())
     query_cudagraph_manager: Any = None
+    target_cudagraph_manager: Any = None
 
     # Cache builder metadata for FIA parameter updates during UpdatableGraph replay.
     draft_graph_replay_metadata: dict[str, Any] | None = None
@@ -135,6 +139,8 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         target_model: torch.nn.Module,
         target_attn_layer_names: set[str],
     ) -> torch.nn.Module:
+        if self.query_cudagraph_manager is not None and self.query_cudagraph_manager.graphs:
+            self.query_cudagraph_manager.release_graphs()
         model = super().load_draft_model(target_model, target_attn_layer_names)
         # QuaRot targets require draft weights to be aligned after sharing
         # target layers, using the target Ascend configuration.
@@ -142,6 +148,43 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
             model.post_process(self.vllm_config)
         self._bind_sp_aux_projection(target_model, model)
         return model
+
+    def _release_sp_aux_graphs(self) -> None:
+        target_cg = self.target_cudagraph_manager
+        if target_cg is not None:
+            target_cg.release_graphs()
+            target_cg.hidden_states = None
+            target_cg.aux_hidden_states = []
+            target_cg.intermediate_tensors = None
+            target_cg.graph_outputs.clear()
+        for wrapper in list(acl_graph._acl_graph_wrappers):
+            wrapper.concrete_aclgraph_entries.clear()
+            wrapper.first_run_finished = False
+        if self.query_cudagraph_manager is not None:
+            self.query_cudagraph_manager.release_graphs()
+
+    def _update_sp_aux_binding(self, target: Any, draft: Any, projection: Any) -> None:
+        layers = tuple(getattr(target, "aux_hidden_state_layers", ()))
+        if projection is None:
+            key: tuple[Any, int | None, tuple[int, ...]] = (None, None, layers)
+        else:
+            fc = getattr(getattr(draft, "model", None), "fc", None)
+            weight = getattr(fc, "weight", None)
+            weight_key = (
+                weight.data_ptr()
+                if isinstance(weight, torch.Tensor) and not weight.is_meta
+                else (id(fc) if fc is not None else None)
+            )
+            key = (projection, weight_key, layers)
+        had_previous_binding = self._sp_aux_binding_key != (None, None, ())
+        if key != self._sp_aux_binding_key:
+            self._sp_aux_binding_key = key
+            if (
+                had_previous_binding
+                or self.target_cudagraph_manager is not None
+                or self.query_cudagraph_manager is not None
+            ):
+                self._release_sp_aux_graphs()
 
     def _sync_sp_aux_staging(self, *, projected: bool, target: Any, input_size: int = 0) -> None:
         self._sp_aux_projected = projected
@@ -155,9 +198,6 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
 
         template = self._inactive_aux_staging
         if template is None:
-            return
-        if self.query_cudagraph_manager and self.query_cudagraph_manager.graphs and self._aux_staging is None:
-            # Keep eager combination when a FULL graph was captured without _aux_staging.
             return
         raw_width = input_size
         if raw_width <= 0:
@@ -175,11 +215,16 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         self._aux_staging = template
 
     def _bind_sp_aux_projection(self, target_model: torch.nn.Module, draft: torch.nn.Module) -> bool:
-        """Connect the target and draft hooks and keep staging synced across tap reloads."""
+        """Connect the target and draft hooks and keep staging and graphs synced."""
+        if self._bound_sp_aux_draft is not None and self._bound_sp_aux_draft is not draft:
+            self._bound_sp_aux_draft._sp_aux_refresh_callback = None
+        self._bound_sp_aux_draft = None
+
         language_model = getattr(target_model, "language_model", target_model)
         target = getattr(language_model, "model", None)
         bind = getattr(target, "bind_sp_aux_projection", None)
         if not callable(bind):
+            self._update_sp_aux_binding(target, None, None)
             self._sync_sp_aux_staging(projected=False, target=target)
             return False
 
@@ -191,27 +236,40 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
             not callable(get_projection)
             # Changing the GEMM row count can change BF16 rounding.
             or envs.VLLM_BATCH_INVARIANT
+            # Pre-gather projection only saves collectives under pure TP>1 SP;
+            # PP, PCP, and target/draft DCP repartition token rows differently.
             or parallel is None
             or parallel.tensor_parallel_size <= 1
             or parallel.pipeline_parallel_size != 1
             or parallel.prefill_context_parallel_size != 1
             or parallel.decode_context_parallel_size != 1
             or config.parallel_config.decode_context_parallel_size != 1
+            # Keep LoRA, disaggregated KV transfer, and non-DFlash subclasses
+            # (e.g. LiLiCorr) on the standard post-gather projection path.
             or config.lora_config is not None
             or config.kv_transfer_config is not None
             or config.speculative_config is None
             or config.speculative_config.method != "dflash"
         ):
             bind(None)
+            self._update_sp_aux_binding(target, None, None)
             self._sync_sp_aux_staging(projected=False, target=target)
             return False
 
+        if hasattr(draft, "_sp_aux_refresh_callback"):
+            draft._sp_aux_refresh_callback = getattr(target, "_refresh_sp_aux_projection", None)
+            self._bound_sp_aux_draft = draft
+
+        # Target graphs capture fc.weight's storage address when the draft FC
+        # runs inside target forward. DFlash2 keeps fc in ND storage so
+        # in-place reloads update weights at that address; any draft reload,
+        # tap change, or weight update that replaces fc.weight storage changes
+        # the binding key and releases captured target and draft graphs.
         def resolve_projection(input_size: int):
-            has_graphs = bool(self.query_cudagraph_manager and self.query_cudagraph_manager.graphs)
-            if input_size <= 0 or (has_graphs and self._aux_staging is not None):
-                projection = None
-            else:
-                projection = get_projection(input_size, output_size=self.hidden_size, dtype=self.dtype)
+            projection = (
+                get_projection(input_size, output_size=self.hidden_size, dtype=self.dtype) if input_size > 0 else None
+            )
+            self._update_sp_aux_binding(target, draft, projection)
             self._sync_sp_aux_staging(projected=projection is not None, target=target, input_size=input_size)
             return projection
 
