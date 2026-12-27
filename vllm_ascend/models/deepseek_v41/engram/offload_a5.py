@@ -41,6 +41,7 @@ class A5FusedLookup:
                 local_heads=heads,
                 max_tokens=max_tokens,
                 tile_tokens=min(max_tokens, 8190 // heads),
+                chunk_rows=pool.config.chunk_rows,
                 pad_id=state.pad_id,
                 image_token_id=config.image_token_id,
                 image_pad_token_id=getattr(config, "image_pad_token_id", config.image_token_id + 1),
@@ -49,12 +50,13 @@ class A5FusedLookup:
             pool.plans.append(plan)
             self.layers.append((layer_id, table, plan))
             logger.info(
-                "Engram %s rank=%d layer=%d heads=%d:%d tile_rows=%d segment_rows=%d spans=%s",
+                "Engram %s rank=%d layer=%d heads=%d:%d chunk_rows=%d tile_rows=%d segment_rows=%d spans=%s",
                 pool.config.lookup,
                 pool.rank,
                 layer_id,
                 table.head_start,
                 table.head_start + heads,
+                plan.chunk_rows,
                 plan.tile_rows,
                 pool.config.segment_rows,
                 spans,
@@ -122,7 +124,7 @@ class A5FusedLookup:
                     table.vocab_end_idx,
                 )
                 if valid_tokens is not None:
-                    # The original hash substitutes pad IDs outside the active batch; V4 writes zero.
+                    # The original hash substitutes pad IDs outside the active batch while fused lookup writes zero.
                     reference.masked_fill_((torch.arange(tokens, device=pool.device) >= valid_tokens)[:, None, None], 0)
                 torch.testing.assert_close(
                     local,

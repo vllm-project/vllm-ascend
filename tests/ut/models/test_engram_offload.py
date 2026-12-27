@@ -51,6 +51,8 @@ def test_global_layout_independent_of_tp_and_zero_capacity_readers():
         {"store_url": "tcp://127.0.0.1:65536"},
         {"store_url": "etcd://127.0.0.1:8500"},
         {"lookup": "fused"},
+        {"chunk_rows": 0},
+        {"chunk_rows": 262145},
         {"segment_rows": 0},
         {"segment_rows": 8191},
         {"unknown": True},
@@ -137,6 +139,7 @@ def test_shared_engram_selects_worker_pool_without_backend(contribute):
     config = AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig(), shared_engram=values)
     assert isinstance(config.shared_engram, EngramOffloadConfig)
     assert config.shared_engram.contribute == contribute
+    assert config.shared_engram.chunk_rows == 49152
     adapter = TypeAdapter(EngramOffloadConfig)
     assert adapter.validate_json(adapter.dump_json(config.shared_engram)) == config.shared_engram
     with pytest.raises(ValueError):
@@ -540,7 +543,7 @@ def test_a5_fused_model_routes_global_slots_before_tp_and_masks_padding(monkeypa
         owner_ranks=(2, 5),
         rank=0,
         device=torch.device("cpu"),
-        config=SimpleNamespace(lookup="verify_a5" if verify else "fused_a5", segment_rows=4000),
+        config=SimpleNamespace(lookup="verify_a5" if verify else "fused_a5", chunk_rows=12288, segment_rows=4000),
         plans=[],
         stream=stream,
         _check=Mock(),
@@ -568,6 +571,7 @@ def test_a5_fused_model_routes_global_slots_before_tp_and_masks_padding(monkeypa
     fused = offload_a5.A5FusedLookup(pool, state, [(14, table)], config, 8192)
     plan = pool.plans[0]
     assert plan.spans == [(0, 12, 2, 11), (12, 23, 5, 11)]
+    assert plan.chunk_rows == 12288
     assert plan.head_start == table.head_start and plan.tile_rows == (8190 if tp == 2 else 8188)
     assert torch.equal(plan.offsets, state.offsets[1])
     assert torch.equal(plan.multipliers, state.multipliers[1])

@@ -177,6 +177,7 @@ HostRegister UVA.
 | `contribute` | bool | Required | `true`: this engine's workers allocate and load equal table shards. `false`: zero-capacity readers. At least one worker must contribute. |
 | `timeout_seconds` | int | `1800` | Membership and loading synchronization timeout, in seconds. |
 | `lookup` | str | `"auto"` | Keep the existing device path. On A5, `"fused_a5"` enables fused hash, lookup and dequantization. `"verify_a5"` runs both paths and checks exact per-layer BF16 values before TP gathering. |
+| `chunk_rows` | int | `49152` | Target rows per A5 fused AICPU launch and dequant, in [1, 262144]. Rounded down to whole tokens (minimum one), capped by the prepared token capacity. |
 | `segment_rows` | int | `7000` | Target rows per URMA segment for fused A5 lookup, in [1, 8190]. Rounded down to a whole number of tokens, with a minimum of one token. |
 
 MemFabric automatically assigns pool ranks and discovers contributors through
@@ -186,7 +187,7 @@ be a consumer.
 **A5 fused lookup and validation**
 
 Use Model Runner V2 and a MemFabric wheel providing `prepare_engram_gather_a5` and
-`engram_entry_gather_a5` with the matching V4 AICPU kernel. Fused lookup requires
+`engram_entry_gather_a5` with the matching V5 AICPU kernel. Fused lookup requires
 256 INT8 codes and eight FP32 scales per row. Use `auto` for MXFP8 and BF16 tables.
 The checkpoint, owner ranges and per-layer row offsets remain identical in all three modes.
 
@@ -202,6 +203,7 @@ For an offline correctness run, set `enforce_eager=True` on `LLM` and use this
       "world_size": 1,
       "contribute": true,
       "lookup": "verify_a5",
+      "chunk_rows": 49152,
       "segment_rows": 7000
     }
   }

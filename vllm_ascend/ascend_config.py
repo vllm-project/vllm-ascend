@@ -57,6 +57,7 @@ class EngramOffloadConfig:
     contribute: bool
     timeout_seconds: int = 1800
     lookup: Literal["auto", "fused_a5", "verify_a5"] = "auto"
+    chunk_rows: int = Field(default=49152, ge=1, le=262144)
     segment_rows: int = Field(default=7000, ge=1, le=8190)
 
     @model_validator(mode="after")
