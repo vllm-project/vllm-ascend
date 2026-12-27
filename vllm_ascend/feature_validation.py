@@ -6,12 +6,11 @@ from typing import TYPE_CHECKING
 
 import vllm.envs as envs_vllm
 
-from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.attention.context_parallel.generic_dcp import (
     get_producer_dcp_validator,
     validate_producer_dcp_config,
 )
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.utils import (
     enable_sfa_dcp,
     enable_sp,
@@ -23,7 +22,7 @@ from vllm_ascend.utils import (
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
-    from vllm_ascend.ascend_config import AscendConfig
+    from vllm_ascend.ascend_config import AscendConfig, KVPPConfig
 
 
 def _validate_direct_reload_config(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
@@ -79,12 +78,8 @@ def _validate_mooncake_connector_v1_role(vllm_config: VllmConfig) -> None:
 
 
 def _validate_sequence_parallelism(vllm_config: VllmConfig) -> None:
-    if enable_sp(vllm_config):
-        if vllm_config.parallel_config.tensor_parallel_size <= 1:
-            raise AssertionError("Sequence parallelism is only supported when tp_size > 1.")
-
-        if is_moe_model(vllm_config) and not vllm_config.parallel_config.enable_expert_parallel:
-            raise AssertionError("Sequence parallelism requires enable_expert_parallel=True for MoE models.")
+    if enable_sp(vllm_config) and is_moe_model(vllm_config) and not vllm_config.parallel_config.enable_expert_parallel:
+        raise AssertionError("Sequence parallelism requires enable_expert_parallel=True for MoE models.")
 
 
 def _validate_full_graph_ep_lora(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
@@ -120,10 +115,9 @@ def _validate_full_graph_ep_lora(vllm_config: VllmConfig, ascend_config: AscendC
         )
 
 
-def _validate_parallel_config(vllm_config: VllmConfig) -> None:
+def _validate_parallel_config(vllm_config: VllmConfig, kvpp_config: KVPPConfig) -> None:
     parallel_config = vllm_config.parallel_config
 
-    kvpp_config = KVPPConfig.from_vllm_config(vllm_config)
     if kvpp_config.size > 1:
         kvpp_config.validate(vllm_config)
 
@@ -138,17 +132,18 @@ def _validate_parallel_config(vllm_config: VllmConfig) -> None:
     ):
         return
 
-    if enable_sfa_dcp(vllm_config):
-        pcp_size = parallel_config.prefill_context_parallel_size
-        full_dcp_size = parallel_config.tensor_parallel_size * pcp_size
-        supported_dcp_sizes = {pcp_size, full_dcp_size}
-        if parallel_config.decode_context_parallel_size not in supported_dcp_sizes:
-            raise AssertionError(
-                "DCP for SFA is only supported when "
-                f"dcp_size({parallel_config.decode_context_parallel_size}) "
-                f"is pcp_size({pcp_size}) or tp_size({parallel_config.tensor_parallel_size}) "
-                f"* pcp_size({pcp_size}) ({full_dcp_size})."
-            )
+    # ParallelConfig validates the PCP groups. Without PCP it accepts any
+    # divisor of TP, but SFA needs the full TP group when DCP is enabled.
+    if (
+        parallel_config.prefill_context_parallel_size == 1
+        and enable_sfa_dcp(vllm_config)
+        and parallel_config.decode_context_parallel_size != parallel_config.tensor_parallel_size
+    ):
+        raise AssertionError(
+            "DCP for SFA without PCP requires "
+            f"dcp_size({parallel_config.decode_context_parallel_size}) "
+            f"to equal tp_size({parallel_config.tensor_parallel_size})."
+        )
 
 
 def _validate_target_dcp_config(vllm_config: VllmConfig) -> None:
@@ -244,13 +239,36 @@ def _validate_eplb_config(vllm_config: VllmConfig) -> None:
         raise ValueError("EPLB is not supported with elastic EP on Ascend.")
 
 
-def _validate_sparse_kv_offload_config(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
-    attention_config = getattr(vllm_config, "attention_config", None)
-    if (
-        getattr(attention_config, "hisparse_config", None) is not None
-        and ascend_config.sparse_kv_offload_config.enabled
-    ):
+def _validate_hisparse_config(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
+    from vllm_ascend.hisparse.utils import is_hisparse_enabled
+
+    if not is_hisparse_enabled(vllm_config):
+        return
+    if ascend_config.sparse_kv_offload_config.enabled:
         raise ValueError("Sparse KV offload cannot be combined with HiSparse")
+    text_config = getattr(getattr(vllm_config, "model_config", None), "hf_text_config", None)
+    pool_size = getattr(text_config, "index_kpool", None)
+    if not isinstance(pool_size, int) or pool_size <= 1:
+        return
+    expected_indexer_dtype = {
+        (DeviceAdaptorFamily.FP8_OPTIMIZED, "fp8"): "fp8",
+        (DeviceAdaptorFamily.STANDARD, "int8"): "int8",
+    }
+    family = get_current_hardware_profile().device_adaptor_family
+    cache_dtype = vllm_config.cache_config.cache_dtype
+    indexer_dtype = vllm_config.attention_config.indexer_kv_dtype
+    expected_dtype = expected_indexer_dtype.get((family, cache_dtype))
+    if (
+        expected_dtype is None
+        or indexer_dtype != expected_dtype
+        or pool_size != 4
+        or getattr(text_config, "qk_rope_head_dim", None) != 0
+        or getattr(getattr(vllm_config, "scheduler_config", None), "disable_hybrid_kv_cache_manager", False)
+    ):
+        raise ValueError("Pooled HiSparse requires A3 INT8 or 950DT FP8 NoPE, KPool 4, and hybrid KV management.")
+    transfer = getattr(vllm_config, "kv_transfer_config", None)
+    if transfer is not None and transfer.has_connector("AscendStoreConnector"):
+        raise ValueError("Pooled HiSparse does not support AscendStore.")
 
 
 def _validate_finegrained_tp_config(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
@@ -282,12 +300,12 @@ def validate_features(vllm_config: VllmConfig, ascend_config: AscendConfig) -> N
     _validate_draft_early_exit_config(vllm_config)
     _validate_adaptive_verification_config(vllm_config)
     _validate_draft_decode_context_parallel_config(vllm_config)
-    _validate_parallel_config(vllm_config)
+    _validate_parallel_config(vllm_config, ascend_config.kvpp_config)
     _validate_eplb_config(vllm_config)
     _validate_direct_reload_config(vllm_config, ascend_config)
     _validate_kv_load_failure_policy(vllm_config)
     _validate_mooncake_connector_v1_role(vllm_config)
-    _validate_sparse_kv_offload_config(vllm_config, ascend_config)
+    _validate_hisparse_config(vllm_config, ascend_config)
     _validate_finegrained_tp_config(vllm_config, ascend_config)
 
     from vllm_ascend.quantization.methods.kv_cache.turboquant.config import validate_turboquant

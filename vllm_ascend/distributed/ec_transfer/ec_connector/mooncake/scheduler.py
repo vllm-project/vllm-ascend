@@ -5,13 +5,10 @@
 from __future__ import annotations
 
 from enum import Enum, auto
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from vllm.distributed.ec_transfer.ec_connector.mooncake.scheduler import (
     ECMooncakeScheduler,
-)
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import (
-    TensorSpec,
 )
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import ECConnectorOutput
@@ -20,6 +17,13 @@ from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.async_store_get i
     AscendECMooncakeConnectorMetadata,
     AscendECMooncakeWorkerMetadata,
 )
+from vllm_ascend.utils import vllm_version_is
+
+if TYPE_CHECKING or not vllm_version_is("0.35.0"):
+    from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import bypasses_encoder
+    from vllm.distributed.ec_transfer.ec_connector.mooncake.store.data import TensorSpec
+else:
+    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import TensorSpec
 
 
 class _StoreGetState(Enum):
@@ -71,6 +75,8 @@ class AscendECMooncakeScheduler(ECMooncakeScheduler):
                 continue
             identifier = feature.identifier
             if feature.modality != "image" or identifier in self._local_cache:
+                continue
+            if not vllm_version_is("0.35.0") and bypasses_encoder(self._vllm_config, feature.modality):
                 continue
             state = self._store_get_states.get(identifier)
             if state in (_StoreGetState.PENDING, _StoreGetState.ABANDONED):

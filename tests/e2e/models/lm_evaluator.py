@@ -1,38 +1,12 @@
 import os
-from dataclasses import dataclass
 
 import lm_eval
 import numpy as np
 import pytest
-import yaml
 from jinja2 import Environment, FileSystemLoader
 
 RTOL = 0.05
 TEST_DIR = os.path.dirname(__file__)
-
-
-@dataclass
-class EnvConfig:
-    vllm_version: str
-    vllm_commit: str
-    vllm_ascend_version: str
-    vllm_ascend_commit: str
-    cann_version: str
-    torch_version: str
-    torch_npu_version: str
-
-
-@pytest.fixture
-def env_config() -> EnvConfig:
-    return EnvConfig(
-        vllm_version=os.getenv("VLLM_VERSION", "unknown"),
-        vllm_commit=os.getenv("VLLM_COMMIT", "unknown"),
-        vllm_ascend_version=os.getenv("VLLM_ASCEND_VERSION", "unknown"),
-        vllm_ascend_commit=os.getenv("VLLM_ASCEND_COMMIT", "unknown"),
-        cann_version=os.getenv("CANN_VERSION", "unknown"),
-        torch_version=os.getenv("TORCH_VERSION", "unknown"),
-        torch_npu_version=os.getenv("TORCH_NPU_VERSION", "unknown"),
-    )
 
 
 def build_model_args(eval_config, tp_size):
@@ -106,12 +80,15 @@ def generate_report(tp_size, eval_config, report_data, report_dir, env_config):
         f.write(report_content)
 
 
-def test_lm_eval_correctness_param(config_filename, tp_size, report_dir, env_config):
-    eval_config = yaml.safe_load(config_filename.read_text(encoding="utf-8"))
+def test_lm_eval_correctness_param(eval_config, tp_size, report_dir, env_config):
+    model_type = eval_config.get("model_type", "vllm")
+    if model_type in ("vllm-asr", "vllm-rm"):
+        pytest.skip(f"Skipping model_type={model_type} in the LM evaluator")
+    evaluate_lm(eval_config, tp_size, report_dir, env_config)
 
-    if eval_config.get("model_type", "vllm") == "vllm-asr":
-        pytest.skip("Skipping ASR config, use test_asr_eval.py instead")
 
+def evaluate_lm(eval_config: dict, tp_size: str, report_dir: str, env_config) -> None:
+    """Compare LM and VLM task metrics with the configured baselines."""
     model_args = build_model_args(eval_config, tp_size)
     success = True
     report_data: dict[str, list[dict]] = {"rows": []}
@@ -122,11 +99,11 @@ def test_lm_eval_correctness_param(config_filename, tp_size, report_dir, env_con
         "tasks": [task["name"] for task in eval_config["tasks"]],
         "apply_chat_template": eval_config.get("apply_chat_template", True),
         "fewshot_as_multiturn": eval_config.get("fewshot_as_multiturn", True),
-        "limit": eval_config.get("limit", None),
+        "limit": eval_config.get("limit"),
         "batch_size": eval_config.get("batch_size", "auto"),
     }
     for s in ["num_fewshot", "fewshot_as_multiturn", "apply_chat_template"]:
-        val = eval_config.get(s, None)
+        val = eval_config.get(s)
         if val is not None:
             eval_params[s] = val
 

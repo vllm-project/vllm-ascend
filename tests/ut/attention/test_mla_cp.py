@@ -3,12 +3,17 @@
 import unittest
 from contextlib import contextmanager
 from dataclasses import fields
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
 import torch
+from vllm.config import AttentionConfig, CacheConfig, ParallelConfig, SchedulerConfig, set_current_vllm_config
+from vllm.v1.attention.backends.mla.prefill.cpu_sdpa import CPUSDPAMLAPrefillBackend
 
+from tests.ut.attention.utils import BatchSpec, create_common_attn_metadata
+from tests.ut.kvpp_utils import layer_name, make_attention_cache_case
 from vllm_ascend.attention import mla_v1
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.context_parallel import mla_cp
@@ -76,103 +81,96 @@ def test_mla_dcp_passes_runner_v2_cp_compatibility(dcp_size) -> None:
         cp_utils.check_attention_cp_compatibility(config)
 
 
-@pytest.mark.parametrize("num_decodes", [1, 2], ids=["v1-padding", "v2-empty-row"])
-def test_mla_dcp_consumes_local_lengths_and_only_partitions_history(num_decodes) -> None:
-    lengths = torch.tensor([20, 0][:num_decodes], dtype=torch.int32)
-    decode = AscendMLADCPDecodeMetadata(
-        input_positions=torch.arange(4 * num_decodes),
-        block_table=torch.ones((num_decodes, 2), dtype=torch.int32),
-        seq_lens=lengths,
-        max_seq_lens=20,
-        seq_lens_list=lengths.tolist(),
-        actual_seq_lengths_q=[4, 8],
+def _decode_builder(size, rank, interleave):
+    config, specs, layers = make_attention_cache_case(packed=False)
+    name = layer_name(9)
+    layer = layers[name]
+    config.compilation_config.static_forward_context = {name: layer}
+    config.parallel_config = ParallelConfig(
+        tensor_parallel_size=size, decode_context_parallel_size=size, cp_kv_cache_interleave_size=interleave
     )
-    builder = AscendMlaDCPMetadataBuilder.__new__(AscendMlaDCPMetadataBuilder)
-    builder.num_decodes = num_decodes
-    builder.dcp_size = 2
-    builder.dcp_rank = 0
-    builder.cp_local_block_size = 4
-    builder.seq_lens = lengths
-    builder.query_lens = torch.tensor([4, 4], dtype=torch.int32)
-    # A sentinel distinct from recomputing total lengths proves producer ownership.
-    common = SimpleNamespace(dcp_local_seq_lens_cpu=torch.tensor([11, 0], dtype=torch.int32))
+    config.scheduler_config = SchedulerConfig.default_factory(
+        max_model_len=128, enable_chunked_prefill=True, max_num_seqs=32, max_num_batched_tokens=256
+    )
+    config.cache_config = CacheConfig(block_size=specs[name].block_size)
+    config.attention_config = AttentionConfig()
+    config.model_config.max_model_len = 128
+    config.model_config.dtype = torch.bfloat16
+    config.model_config.hf_text_config = SimpleNamespace(qk_rope_head_dim=4)
+    layer.kv_cache_dtype = config.cache_config.cache_dtype
+    layer.q_lora_rank = None
+    layer.qk_nope_head_dim = layer.v_head_dim = 8
+    layer.impl = SimpleNamespace(num_heads=1, use_mla_rope=False, use_flashmla=False, use_quant_flashmla=False)
+    layer.prefill_backend = CPUSDPAMLAPrefillBackend(1, 1.0, 8, 8, 4, 8, config)
+    group = SimpleNamespace(world_size=size, rank_in_group=rank)
     with (
-        patch.object(AscendMLAMetadataBuilder, "build_decode_metadata", return_value=decode),
-        patch.object(mla_cp, "get_dcp_local_seq_lens", wraps=mla_cp.get_dcp_local_seq_lens) as partition,
+        set_current_vllm_config(config),
+        patch("vllm_ascend.attention.context_parallel.common_cp.get_dcp_group", return_value=group),
     ):
-        result = builder.build_decode_metadata(0, common)
-    partition.assert_called_once()
-    assert partition.call_args.args[0].tolist() == [16, 0][:num_decodes]
-    assert result is decode
-    assert result.cp_seq_len == [11, 0][:num_decodes]
-    assert result.cp_history_seq_len == [8, 0]
-    assert result.actual_seq_lengths_q == [4, 8]
-    assert result.dcp_mtp_attn_mask is None
+        return AscendMlaDCPMetadataBuilder(specs[name], [name], config, torch.device("cpu"))
 
 
-@pytest.mark.parametrize(("rank", "local_length"), [(0, 12), (1, 8)])
-def test_mla_dcp_derives_host_local_lengths_without_common_cpu_lens(rank: int, local_length: int) -> None:
-    lengths = torch.tensor([20, 0], dtype=torch.int32)
-    decode = AscendMLADCPDecodeMetadata(
-        input_positions=torch.arange(8),
-        block_table=torch.ones((2, 2), dtype=torch.int32),
-        seq_lens=lengths,
-        max_seq_lens=20,
-        seq_lens_list=lengths.tolist(),
-        actual_seq_lengths_q=[4, 8],
-    )
-    builder = AscendMlaDCPMetadataBuilder.__new__(AscendMlaDCPMetadataBuilder)
-    builder.num_decodes = 2
-    builder.dcp_size = 2
-    builder.dcp_rank = rank
-    builder.cp_local_block_size = 4
-    builder.seq_lens = lengths
-    builder.query_lens = torch.tensor([4, 4], dtype=torch.int32)
-    # Draft-speculator builds (draft DCP=1 reusing target-DCP builders) carry
-    # no device dcp_local_seq_lens, so the common CPU lens stay unset.
-    common = SimpleNamespace(dcp_local_seq_lens_cpu=None)
-    with patch.object(AscendMLAMetadataBuilder, "build_decode_metadata", return_value=decode):
-        result = builder.build_decode_metadata(0, common)
-    # Both ranks own eight of the 16 history tokens. The empty row has no KV.
-    assert result.cp_seq_len == [local_length, 0]
-    assert result.cp_history_seq_len == [8, 0]
+class TestMLADecodeLengths(unittest.TestCase):
+    def test_padded_query_rows_have_no_history(self):
+        # V1 adds a graph row to query ends. V2 may already have an empty KV row.
+        for lengths in ([20], [20, 0]):
+            with self.subTest(lengths=lengths):
+                seq = torch.tensor(lengths, dtype=torch.int32)
+                decode = AscendMLADCPDecodeMetadata(
+                    input_positions=torch.arange(4 * len(lengths)),
+                    block_table=torch.ones((len(lengths), 2), dtype=torch.int32),
+                    seq_lens=seq,
+                    max_seq_lens=20,
+                    seq_lens_list=lengths,
+                    actual_seq_lengths_q=[4, 8],
+                )
+                local = torch.tensor([11, 0][: len(lengths)], dtype=torch.int32)
+                decode.update_dcp_seq_lens_cpu(
+                    seq, local, torch.full_like(seq, 4), dcp_size=2, dcp_rank=0, cp_kv_cache_interleave_size=4
+                )
+                self.assertEqual(decode.cp_seq_len, [11, 0][: len(lengths)])
+                self.assertEqual(decode.cp_history_seq_len, [8, 0])
+                self.assertEqual(decode.actual_seq_lengths_q, [4, 8])
+                self.assertIsNone(decode.dcp_mtp_attn_mask)
 
-
-@pytest.mark.parametrize("num_prefills,dcp_size", [(1, 2), (31, 8)])
-def test_mla_dcp_v2_mixed_batch_survives_base_decode_length_slice(num_prefills, dcp_size) -> None:
-    builder = AscendMlaDCPMetadataBuilder.__new__(AscendMlaDCPMetadataBuilder)
-    builder.num_decodes = 1
-    builder.num_decode_tokens = 1
-    builder.num_actual_tokens = 1 + 5 * num_prefills
-    builder.dcp_size = dcp_size
-    builder.dcp_rank = 0
-    builder.cp_local_block_size = 1
-    builder.seq_lens = torch.tensor([11] + [18] * num_prefills, dtype=torch.int32)
-    builder.query_lens = torch.tensor([1] + [5] * num_prefills, dtype=torch.int32)
-    builder.block_table = torch.ones((1 + num_prefills, 2), dtype=torch.int32)
-    builder.graph_pad_size = -1
-    builder.use_mla_rope = False
-    builder.attn_mask_builder = Mock()
-    builder.nope_zero_rope_cache = None
-    common = SimpleNamespace(
-        num_reqs=1 + num_prefills,
-        dcp_local_seq_lens_cpu=torch.tensor(
-            [(length + dcp_size - 1) // dcp_size for length in [11] + [18] * num_prefills],
-            dtype=torch.int32,
-        ),
-        query_start_loc_cpu=torch.cat([torch.zeros(1, dtype=torch.int32), builder.query_lens.cumsum(0)]),
-        positions=torch.arange(builder.num_actual_tokens),
-    )
-
-    # Exercise the real base builder, which slices seq_lens to decodes but
-    # deliberately retains the complete mixed-batch query_lens tensor.
-    result = builder.build_decode_metadata(0, common)
-
-    assert result.cp_seq_len == [(11 + dcp_size - 1) // dcp_size]
-    assert result.cp_history_seq_len == [(10 + dcp_size - 1) // dcp_size]
-    assert result.actual_seq_lengths_q == [1]
-    assert builder.seq_lens.tolist() == [11]
-    assert builder.query_lens.tolist() == [1] + [5] * num_prefills
+    def test_decode_uses_producer_lengths_or_partitions_global_history(self):
+        # A producer can supply a length different from the naive partition.
+        for size, rank, interleave, seq, queries, supplied, expected, history in (
+            (2, 0, 4, [20, 28], [4, 8], [12, 16], [12], [8]),
+            (2, 1, 4, [20, 28], [4, 8], [8, 12], [8], [8]),
+            (2, 0, 4, [20, 28], [4, 8], [11, 16], [11], [8]),
+            (2, 0, 4, [20, 0], [4, 4], None, [12, 0], [8, 0]),
+            (2, 1, 4, [20, 0], [4, 4], None, [8, 0], [8, 0]),
+            (2, 0, 1, [11, 18], [1, 5], [6, 9], [6], [5]),
+            (8, 0, 1, [11] + [18] * 31, [1] + [5] * 31, [2] + [3] * 31, [2], [2]),
+        ):
+            with self.subTest(size=size, rank=rank, supplied=supplied):
+                builder = _decode_builder(size, rank, interleave)
+                common = create_common_attn_metadata(BatchSpec(seq, queries), 2, torch.device("cpu"))
+                if supplied is not None:
+                    common.dcp_local_seq_lens_cpu = torch.tensor(supplied, dtype=torch.int32)
+                builder.num_decodes = len(expected)
+                builder.num_decode_tokens = sum(queries[: len(expected)])
+                builder.num_actual_tokens = sum(queries)
+                builder.seq_lens = common.seq_lens
+                builder.query_lens = common.query_start_loc_cpu.diff()
+                builder.block_table = common.block_table_tensor
+                builder.graph_pad_size = -1
+                # A reused MTP mask must be detached without overwriting its storage.
+                mask = torch.zeros((size, 8, 32), dtype=torch.bool)
+                builder.decode_metadata_cls = partial(AscendMLADCPDecodeMetadata, dcp_mtp_attn_mask=mask)
+                result = builder.build_decode_metadata(0, common)
+                self.assertFalse(mask.any())
+                self.assertEqual(result.cp_seq_len, expected)
+                self.assertEqual(result.cp_history_seq_len, history)
+                self.assertEqual(
+                    result.actual_seq_lengths_q, common.query_start_loc_cpu[1 : len(expected) + 1].tolist()
+                )
+                self.assertIsNone(result.dcp_mtp_attn_mask)
+                self.assertEqual(result.seq_lens.tolist(), seq[: len(expected)])
+                self.assertEqual(builder.query_lens.tolist(), queries)
+                if supplied is not None:
+                    self.assertEqual(common.dcp_local_seq_lens_cpu.tolist(), supplied)
 
 
 def test_mla_dcp_reorg_decode_query_gathers_fused_query() -> None:
@@ -668,16 +666,11 @@ def test_mla_split_selection_matches_shared_policy(use_spec_decode, is_draft, is
         assert impl._decode_requires_current_kv(metadata) is expected
 
 
+# PCP ranks are a subset of the physical DCP group.
 @pytest.mark.parametrize(
-    "dcp_size,dcp_rank",
-    [
-        (1, 0),
-        (2, 0),
-        (2, 1),
-        (16, 15),
-    ],
+    "dcp_size,dcp_rank,pcp_size",
+    [(1, 0, 1), (2, 0, 1), (2, 1, 1), (16, 15, 1), (2, 0, 2), (2, 1, 2), (16, 15, 2)],
 )
-@pytest.mark.parametrize("pcp_size", [1, 2])
 @pytest.mark.parametrize("history_dtype", [torch.bfloat16, torch.float16, torch.float32])
 def test_split_decode_packs_on_main_overlapping_current_attention(dcp_size, dcp_rank, history_dtype, pcp_size):
     import vllm_ascend.attention.context_parallel.mla_cp as mla_cp
@@ -694,8 +687,6 @@ def test_split_decode_packs_on_main_overlapping_current_attention(dcp_size, dcp_
     impl.dcp_rank = dcp_rank
     impl.dcp_device_group = object()
     impl.dcp_group = SimpleNamespace(unique_name="dcp-test")
-    if pcp_size > dcp_size:
-        pytest.skip("PCP ranks belong to the physical DCP group")
     tp_size = dcp_size // pcp_size
     tp_rank = dcp_rank % tp_size
     impl.pcp_group = SimpleNamespace(world_size=pcp_size, unique_name="pcp-test")

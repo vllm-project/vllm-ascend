@@ -143,11 +143,11 @@ def test_qsa_indexer_fp8_rounding(tokens, heads):
 @requires_a5
 @pytest.mark.parametrize(("heads", "hnd"), [(1, False), (1, True), (2, False), (2, True)])
 def test_qsa_mxfp8_store_across_pages(heads, hnd):
-    # Keep different K/V page pitches and check untouched padding as well.
+    # Keep different K/V/scale page pitches and check untouched padding as well.
     rows = [torch.randint(1, 255, (4, heads, width), dtype=torch.uint8) for width in (256, 256, 8)]
     backing = [
         torch.zeros((2, size, heads, width), dtype=torch.uint8, device="npu")
-        for size, width in ((129, 256), (130, 256), (128, 8))
+        for size, width in ((129, 256), (130, 256), (131, 8))
     ]
     axes = (heads, 128) if hnd else (128, heads)
     caches = [x[:, :128].view(2, *axes, x.shape[-1]) for x in backing]
