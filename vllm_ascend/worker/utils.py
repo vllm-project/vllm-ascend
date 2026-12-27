@@ -11,15 +11,14 @@ def copy_kv_cache_blocks_inplace(
     num_blocks: int,
     kv_cache_block_copies: Sequence[KVCacheBlockCopy],
 ) -> None:
-    """Copy logical cache blocks safely on NPU (handles FP8, aliases, and overlaps).
+    """Copy logical cache blocks for Ascend's segmented cache layout.
 
-    Each tensor is block-first, including five-dimensional indexer scales.
-    Pass packed [2, blocks, ...] K/V as cache.unbind(0) at the layout boundary.
-
-    Upstream's non-CUDA branch runs ``blocks[dst] = blocks[src]`` directly without
-    bitcasting FP8 tensors, deduplicating enclosed component views, or staging
-    overlapping/chained copies. Keep this minimal NPU-safe path until upstream
-    supports these cases on non-CUDA devices.
+    Unlike the upstream block-major allocation, an Ascend cache allocation can
+    contain multiple block-indexed tensor segments. For example, Mamba stores
+    all convolution states before all SSM states in the same storage. Treating
+    that complete storage as ``[num_blocks, page_size]`` therefore copies the
+    wrong byte ranges. Copy every tensor segment as ``num_blocks`` complete
+    physical pages instead. A page may span multiple kernel-level cache blocks.
     """
     if not kv_cache_block_copies:
         return
@@ -29,39 +28,52 @@ def copy_kv_cache_blocks_inplace(
     independent_copies = source_ids.isdisjoint(destination_ids) and all(
         0 <= block_id < num_blocks for block_id in source_ids | destination_ids
     )
-    for blocks in _prepare_kv_cache_copy_pages(kv_caches, num_blocks):
+    for blocks in prepare_kv_cache_copy_pages(kv_caches, num_blocks):
         if independent_copies:
+            # The strided view may have holes within the page. Check its
+            # entire address span before reading directly from any source.
             page_span = 1 + sum((size - 1) * stride for size, stride in zip(blocks.shape[1:], blocks.stride()[1:]))
             if page_span <= blocks.stride(0):
-                for copy in kv_cache_block_copies:
-                    blocks[copy.dst_block_id].copy_(blocks[copy.src_block_id])
+                _copy_disjoint_kv_pages(blocks, kv_cache_block_copies)
                 continue
         source_blocks = torch.stack([blocks[copy.src_block_id] for copy in kv_cache_block_copies])
         for index, copy in enumerate(kv_cache_block_copies):
             blocks[copy.dst_block_id].copy_(source_blocks[index])
 
 
-def _iter_kv_cache_copy_tensors(
+def _copy_disjoint_kv_pages(blocks: torch.Tensor, copies: Sequence[KVCacheBlockCopy]) -> None:
+    for copy in copies:
+        blocks[copy.dst_block_id].copy_(blocks[copy.src_block_id])
+
+
+def iter_kv_cache_copy_tensors(
     kv_caches: Iterable[torch.Tensor | Sequence[torch.Tensor | None] | None],
 ) -> Iterator[torch.Tensor]:
+    """Yield the component tensors used for block copies."""
     for entry in kv_caches:
         if entry is None:
             continue
         if isinstance(entry, torch.Tensor):
-            yield entry
-            continue
-        for tensor in entry:
+            # MRv2 binds K/V separately. A 5D C4 scale with two blocks also
+            # starts with 2, so only the producer can identify a packed pair.
+            tensors = (entry,)
+        else:
+            tensors = entry
+        for tensor in tensors:
             if tensor is not None:
                 yield tensor
 
 
-def _prepare_kv_cache_copy_pages(
+def prepare_kv_cache_copy_pages(
     kv_caches: Iterable[torch.Tensor | Sequence[torch.Tensor | None] | None],
     num_blocks: int,
 ) -> list[torch.Tensor]:
+    """Resolve aliases and prepare logical page views without copying data."""
     cache_tensors: list[torch.Tensor] = []
     seen_tensors: set[tuple[torch.device, int, tuple[int, ...], tuple[int, ...], int]] = set()
-    for tensor in _iter_kv_cache_copy_tensors(kv_caches):
+    for tensor in iter_kv_cache_copy_tensors(kv_caches):
+        # Hybrid models can overlay layers of different kinds on one
+        # allocation, so views at the same address can differ in geometry.
         key = (tensor.device, tensor.data_ptr(), tuple(tensor.shape), tuple(tensor.stride()), tensor.element_size())
         if key in seen_tensors:
             continue
@@ -71,6 +83,10 @@ def _prepare_kv_cache_copy_pages(
     if not cache_tensors:
         return []
 
+    # A paired hybrid slot exposes a contiguous main-page view and strided
+    # recurrent component views of the same storage. Copying both can replay a
+    # cyclic copy over already-updated source bytes. Keep the enclosing view
+    # once; independent indexer key/scale planes still need their own copies.
     contiguous_regions = [
         (
             i,
@@ -99,22 +115,30 @@ def _prepare_kv_cache_copy_pages(
         )
         if not enclosed:
             selected.append(tensor)
+    cache_tensors = selected
+    if not cache_tensors:
+        return []
 
     views = []
-    for tensor in selected:
+    device = cache_tensors[0].device
+    for tensor in cache_tensors:
+        assert tensor.device == device
         assert tensor.shape[0] % num_blocks == 0
-        # FP8 is storage here; NPU stack/index operators require byte views.
+        # FP8 is storage here. NPU stack/index operators need byte views;
+        # same-size bitcasts preserve the non-contiguous page geometry.
         if tensor.dtype in (torch.float8_e4m3fn, torch.float8_e8m0fnu):
             tensor = tensor.view(torch.int8)
         kernel_blocks_per_block = tensor.shape[0] // num_blocks
-        views.append(
-            torch.as_strided(
-                tensor,
-                size=(num_blocks, kernel_blocks_per_block, *tensor.shape[1:]),
-                stride=(tensor.stride(0) * kernel_blocks_per_block, tensor.stride(0), *tensor.stride()[1:]),
-                storage_offset=tensor.storage_offset(),
-            )
+        # Page-strided MLA views are non-contiguous, so a flat ``view`` would
+        # either fail or materialize a copy. Split only dim 0 to preserve the
+        # original strided storage while copying every kernel block in a page.
+        blocks = torch.as_strided(
+            tensor,
+            size=(num_blocks, kernel_blocks_per_block, *tensor.shape[1:]),
+            stride=(tensor.stride(0) * kernel_blocks_per_block, tensor.stride(0), *tensor.stride()[1:]),
+            storage_offset=tensor.storage_offset(),
         )
+        views.append(blocks)
     return views
 
 

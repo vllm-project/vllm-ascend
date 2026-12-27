@@ -11,6 +11,8 @@ import torch
 from vllm.config import VllmConfig
 from vllm.v1.kv_cache_interface import KVCacheConfig
 
+from vllm_ascend.core.kv_cache_region import CacheRegion
+
 _init_lock = Lock()
 
 
@@ -80,17 +82,14 @@ def _copy_pages_by_allocation(
     """
     from vllm_ascend.attention.kv_cache_binding import planes_match_page
 
-    def span(page: torch.Tensor) -> tuple[torch.device, int, int]:
-        return page.device, page.data_ptr(), page.nbytes
-
-    by_span: dict[tuple[torch.device, int, int], tuple[str, tuple[torch.Tensor, ...]]] = {}
+    by_span: dict[CacheRegion, tuple[str, tuple[torch.Tensor, ...]]] = {}
     for name, planes in by_layer.items():
         manager = manager_pages.get(name)
         if not isinstance(manager, torch.Tensor) or not planes_match_page(planes, manager):
             raise RuntimeError(f"Missing or stale manager page for block-copy views of {name}.")
         if num_blocks and any(not t.ndim or t.shape[0] % num_blocks for t in planes):
             raise RuntimeError(f"Incompatible block-copy geometry for {name} and {num_blocks} manager blocks.")
-        key = span(manager)
+        key = CacheRegion.of(manager)
         owner, previous = by_span.setdefault(key, (name, planes))
         if tuple(t.nbytes for t in previous) != tuple(t.nbytes for t in planes):
             raise RuntimeError(f"Conflicting block-copy planes for {owner} and {name}.")
@@ -98,7 +97,7 @@ def _copy_pages_by_allocation(
     result = []
     matched = set()
     for page in pages:
-        key = span(page)
+        key = CacheRegion.of(page)
         if key not in by_span:
             result.append(page)
             continue
@@ -108,7 +107,7 @@ def _copy_pages_by_allocation(
         if key not in matched:
             result.extend(planes)
             matched.add(key)
-    missing = sorted(name for name in by_layer if span(manager_pages[name]) not in matched)
+    missing = sorted(name for name in by_layer if CacheRegion.of(manager_pages[name]) not in matched)
     if missing:
         raise RuntimeError(f"Missing runner pages for block-copy views of {missing}.")
     return result

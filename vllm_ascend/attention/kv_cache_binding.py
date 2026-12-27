@@ -12,6 +12,7 @@ from vllm.v1.kv_cache_interface import KVCacheSpec
 from vllm_ascend.attention.kv_cache_layout import describe_cache_layout, manager_cache_pages, tightly_packed_pages
 from vllm_ascend.attention.kv_cache_views import KVCacheComponentPlanes
 from vllm_ascend.core.kv_cache_protocols import BackendBinding
+from vllm_ascend.core.kv_cache_region import CacheRegion, byte_span
 
 _ACTIVE_SLOT_OVERLAPS: ContextVar[tuple[Any, frozenset[str], frozenset[str], bool] | None] = ContextVar(
     "_ACTIVE_SLOT_OVERLAPS", default=None
@@ -61,8 +62,7 @@ def _has_cross_group_slot_overlap(config, layer_name: str | None) -> bool:
 
 def _first_block_end(view: torch.Tensor) -> int:
     """Exclusive byte bound of the first block, including gaps between rows."""
-    elements = 1 + sum((n - 1) * stride for n, stride in zip(view.shape[1:], view.stride()[1:]))
-    return view.data_ptr() + elements * view.element_size()
+    return view.data_ptr() + byte_span(view, first_block=True)
 
 
 def planes_match_page(bound: tuple[torch.Tensor, ...], page: torch.Tensor) -> bool:
@@ -72,17 +72,18 @@ def planes_match_page(bound: tuple[torch.Tensor, ...], page: torch.Tensor) -> bo
     # to reject stale bindings without inferring the layout from the strides.
     if page.ndim != 4 or page.stride(0) * page.shape[0] != page.numel():
         return False
-    start = offset = page.data_ptr()
+    region = CacheRegion.of(page)
+    offset = region.start
     for part in bound:
         if (
             not isinstance(part, torch.Tensor)
-            or part.device != page.device
+            or part.device != region.device
             or not part.is_contiguous()
             or part.data_ptr() != offset
         ):
             return False
         offset += part.nbytes
-    return offset == start + page.nbytes
+    return offset == region.end and region.end - region.start == page.nbytes
 
 
 def _matches_block_mapping(view: torch.Tensor, page: torch.Tensor) -> bool:
