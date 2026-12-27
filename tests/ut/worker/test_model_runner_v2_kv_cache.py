@@ -396,6 +396,7 @@ def test_initialize_builds_aux_output_connector_when_enabled():
     runner.aux_output_connector = None
     runner.jit_warmup_registry.activate.side_effect = nullcontext
     config = KVCacheConfig(num_blocks=3, kv_cache_tensors=[], kv_cache_groups=[])
+    aux_symbol = "get_aux_output_connector" if vllm_version_is("0.35.0") else "attach_aux_output_connector"
 
     with (
         patch.object(upstream, "init_attn_backend", return_value=([], MagicMock(), [])),
@@ -409,7 +410,7 @@ def test_initialize_builds_aux_output_connector_when_enabled():
         patch.object(upstream, "check_attention_cp_compatibility"),
         patch.object(upstream, "init_kv_cache", return_value=caches),
         patch.object(upstream, "get_kv_connector"),
-        patch.object(upstream, "get_aux_output_connector", return_value=connector) as get_aux,
+        patch.object(upstream, aux_symbol, return_value=connector) as aux_attach,
     ):
         upstream.GPUModelRunner.initialize_kv_cache(runner, config, is_profiling=False)
 
@@ -417,9 +418,12 @@ def test_initialize_builds_aux_output_connector_when_enabled():
     # (identity shortcut) instead of comparing the original object by value.
     # Main creates the connector without the KV-cache config and
     # initializes its storage once the layout is resolved.
-    get_aux.assert_called_once_with(runner.model, runner.vllm_config)
+    if vllm_version_is("0.35.0"):
+        aux_attach.assert_called_once_with(runner.model, runner.vllm_config)
+        assert runner.aux_output_connector is connector
+    else:
+        aux_attach.assert_called_once_with(runner)
     connector.initialize_output_storage.assert_called_once_with(runner.kv_cache_config)
-    assert runner.aux_output_connector is connector
 
 
 def test_mrv2_block_copy_preserves_segmented_mamba_storage():
