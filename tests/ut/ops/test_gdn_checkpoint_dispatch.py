@@ -200,3 +200,15 @@ def test_chunk_forward_only_returns_converted_intermediates_when_requested(monke
         assert result[4] is q
         torch.testing.assert_close(result[5], h)
         torch.testing.assert_close(result[6], v_new)
+
+
+def test_standard_checkpoint_warns_for_fp16(monkeypatch):
+    config = SimpleNamespace(gdn_internal_prefill_checkpoints=True)
+    monkeypatch.setattr(gdn_checkpoint, "get_ascend_config", lambda: config)
+    warning = Mock()
+    monkeypatch.setattr(gdn_checkpoint.logger, "warning_once", warning)
+    layer = SimpleNamespace(vllm_config=SimpleNamespace(model_config=SimpleNamespace(dtype=torch.float16)))
+    gdn_checkpoint.initialize_gdn_checkpoints(layer)
+    warning.assert_called_once()
+    assert "BF16" in warning.call_args.args[0]
+    assert not hasattr(layer, "_ascend_internal_checkpoint_enabled")

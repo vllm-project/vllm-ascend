@@ -17,6 +17,8 @@
 # mypy: ignore-errors
 
 
+from functools import partial
+
 import torch
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
@@ -193,6 +195,14 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
                 run_mode=1,
             )
 
+        export_checkpoint = None
+        if attn_metadata.checkpoint is not None:
+            # A scheduled checkpoint must have gone through the 310P builder.
+            # Only a plan with no allocated pages may skip the cache writes.
+            plan = attn_metadata.checkpoint_310
+            if plan is not None:
+                export_checkpoint = partial(plan.export, raw_qkv=mixed_qkv_non_spec, conv=conv_state, ssm=ssm_state)
+
         # 1.2: Process the remaining part
         if attn_metadata.num_prefills > 0:
             if mixed_qkv_non_spec is not None:
@@ -286,6 +296,7 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
                     cu_seqlens=non_spec_query_start_loc,
                     head_first=False,
                     use_qk_l2norm_in_kernel=True,
+                    export_checkpoint=export_checkpoint,
                 )
 
                 state_rows = ssm_state.view(ssm_state.shape[0], -1)

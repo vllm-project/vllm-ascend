@@ -23,10 +23,15 @@ def initialize_gdn_checkpoints(layer) -> None:
     # Do not advertise unsupported layers: the upstream all-layer capability
     # check keeps the scheduler's split fallback when any layer cannot export.
     config = layer.vllm_config
+    if config.model_config.dtype != torch.bfloat16:
+        logger.warning_once(
+            "Ignoring gdn_internal_prefill_checkpoints: the standard Ascend GDN backend requires BF16, got %s.",
+            config.model_config.dtype,
+        )
+        return
     if (
         get_mamba_cache_mode(config.cache_config) != "align"
         or config.parallel_config.prefill_context_parallel_size != 1
-        or config.model_config.dtype != torch.bfloat16
         or config.parallel_config.use_ubatching
         or layer.head_k_dim != 128
         or layer.head_v_dim != 128

@@ -20,11 +20,15 @@ that are only consumed by the common GDN/KDA kernels.
 
 from __future__ import annotations
 
+import torch
+from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
+from vllm_ascend._310p.attention.gdn_checkpoint import GDNCheckpoint310
 from vllm_ascend.attention.gdn_attn_builder import (
     AscendGDNAttentionBackend,
     AscendGDNAttentionMetadataBuilder,
+    GDNChunkedPrefillMetadata,
 )
 
 
@@ -38,6 +42,17 @@ class GDNAttentionMetadataBuilder310(AscendGDNAttentionMetadataBuilder):
     # The 310P conv kernel expects PAD_SLOT_ID, not a valid state block.
     _SPEC_GRAPH_PAD_SLOT_ID = PAD_SLOT_ID
     _USE_COMMON_KERNEL_METADATA = False
+
+    def _attach_non_spec_prefill_metadata(
+        self,
+        attn_metadata: GDNAttentionMetadata,
+        chunk_metadata: GDNChunkedPrefillMetadata | None,
+        non_spec_cache_indices: torch.Tensor | None,
+    ) -> GDNAttentionMetadata:
+        super()._attach_non_spec_prefill_metadata(attn_metadata, chunk_metadata, non_spec_cache_indices)
+        if attn_metadata.checkpoint is not None:
+            attn_metadata.checkpoint_310 = GDNCheckpoint310.build(attn_metadata)
+        return attn_metadata
 
     @classmethod
     def get_varlen_cudagraph_max_query_len(cls, vllm_config, kv_cache_spec) -> int | None:
