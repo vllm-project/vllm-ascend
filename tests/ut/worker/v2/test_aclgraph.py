@@ -599,6 +599,10 @@ def test_full_replay_requires_cached_metadata_only_for_host_tasks(has_tasks, has
     with (
         patch.object(manager, "_updatable_graph_replay", return_value="updated") as update,
         patch.object(SpeculatorCudaGraphManager, "run_fullgraph", return_value="plain") as parent,
+        patch(
+            "vllm_ascend.compilation.acl_graph.get_tp_group",
+            return_value=SimpleNamespace(world_size=1, device_communicator=None),
+        ),
     ):
         if has_tasks and not has_metadata:
             with pytest.raises(AssertionError, match="requires attention metadata"):
