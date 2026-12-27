@@ -139,7 +139,7 @@ from vllm_ascend.utils import (
 )
 from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
 from vllm_ascend.worker.kv_cache_placement import expand_layerwise_aliases, get_layer_kv_cache_specs
-from vllm_ascend.worker.utils import disable_compilation
+from vllm_ascend.worker.utils import defer_grouped_kv_cache_copies, disable_compilation
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.attn_metadata import (
     adapt_kv_cache_layer_configs,
@@ -1020,6 +1020,18 @@ class NPUModelRunner(GPUModelRunner):
                 super().profile_run(**profile_kwargs)
             finally:
                 self.max_num_tokens = global_tokens
+
+    def update_requests(self, scheduler_output: SchedulerOutput) -> None:
+        if not scheduler_output.kv_cache_block_copies:
+            return super().update_requests(scheduler_output)
+        with defer_grouped_kv_cache_copies(
+            scheduler_output,
+            getattr(self, "kv_cache_config", None),
+            getattr(self, "kv_caches_by_layer", None),
+            getattr(self, "replayssm_block_copy_tensors", None),
+            self.compilation_config.static_forward_context,
+        ):
+            super().update_requests(scheduler_output)
 
     def gather_batch_req_state(self, scheduler_output: SchedulerOutput, dummy_run: bool):
         batch_state, uniform_token_count = super().gather_batch_req_state(scheduler_output, dummy_run)
