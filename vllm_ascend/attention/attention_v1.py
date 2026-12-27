@@ -39,7 +39,7 @@ from vllm.v1.attention.backends.registry import (  # type: ignore
     register_backend,
 )
 from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: ignore[import-not-found]
-from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, KVQuantMode
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
@@ -105,6 +105,17 @@ class AscendAttentionBackend(KVCacheViewMixin, AttentionBackend):
         if layout not in (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC):
             return None
         return "planes" if spec.page_size_bytes == spec.real_page_size_bytes else None
+
+    @classmethod
+    def resolve_kv_cache_spec(cls, layer, vllm_config: VllmConfig | None, spec: KVCacheSpec) -> KVCacheSpec:
+        """Promote unpadded PA/GQA specs to contiguous planes when the layer impl requires them."""
+        if vllm_config is None or not isinstance(spec, AscendGQASpec) or spec.contiguous_cache_components:
+            return spec
+        from vllm_ascend.attention.utils import requires_contiguous_pa_kv_cache
+
+        if requires_contiguous_pa_kv_cache(layer, vllm_config, spec):
+            return replace(spec, contiguous_cache_components=True)
+        return spec
 
     @staticmethod
     def get_name() -> str:

@@ -3,7 +3,6 @@
 """Bind Core pages to Ascend attention layers and resolve their transfer views."""
 
 from contextvars import ContextVar
-from dataclasses import replace
 from typing import Any
 
 import torch
@@ -279,11 +278,9 @@ def bind_ascend_kv_caches(
             backend = layer.get_attn_backend()
             if getattr(backend, "bind_kv_cache", None) is None:
                 continue
-            if vllm_config is not None and isinstance(spec, AscendGQASpec) and not spec.contiguous_cache_components:
-                from vllm_ascend.attention.utils import requires_contiguous_pa_kv_cache
-
-                if requires_contiguous_pa_kv_cache(layer, vllm_config, spec):
-                    spec = replace(spec, contiguous_cache_components=True)
+            resolve_spec = getattr(backend, "resolve_kv_cache_spec", None)
+            if resolve_spec is not None:
+                spec = resolve_spec(layer, vllm_config, spec)
             bindings[name] = (layer, page, backend, spec)
 
     if has_any:
