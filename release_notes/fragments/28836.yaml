@@ -1,0 +1,7 @@
+pr: 28836
+entries:
+  - category: bugfix
+    text: >-
+      vllm-ascend no longer crashes CPU binding initialization when
+      `npu-smi info -m` returns empty or unexpected output in a restricted
+      container; it logs a warning and falls back to the visible NPU list.
