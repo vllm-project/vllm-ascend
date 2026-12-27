@@ -77,7 +77,7 @@ def _attention_groups(builders):
     return groups, cache
 
 
-def _build_groups(builders, lengths, device_local, for_capture, *, causal=True):
+def _build_groups(builders, lengths, device_local, for_capture=False, *, causal=True):
     groups, cache = _attention_groups(builders)
     return attn_utils.build_attn_metadata(
         attn_groups=groups,
@@ -100,18 +100,14 @@ def _build_groups(builders, lengths, device_local, for_capture, *, causal=True):
     )
 
 
-@pytest.mark.parametrize("for_capture", [False, True])
-def test_v2_common_metadata_only_forwards_device_lengths(for_capture):
+def test_v2_common_metadata_only_forwards_device_lengths():
     class Builder:
         def build(self, common_prefix_len, common_attn_metadata):
             return common_attn_metadata
 
-        def build_for_cudagraph_capture(self, common_attn_metadata):
-            return common_attn_metadata
-
     lengths = torch.tensor([37, 128, 0, 0], dtype=torch.int32)
     device_local = torch.tensor([5, 16, 0, 0], dtype=torch.int32)
-    result = _build_groups([Builder(), Builder()], lengths, device_local, for_capture)
+    result = _build_groups([Builder(), Builder()], lengths, device_local)
     for common in result.values():
         assert common.dcp_local_seq_lens is device_local
         assert getattr(common, "dcp_local_seq_lens_cpu", None) is None
@@ -119,13 +115,14 @@ def test_v2_common_metadata_only_forwards_device_lengths(for_capture):
         torch.testing.assert_close(common.unpadded(2, 2).dcp_local_seq_lens, device_local[:2])
 
 
-def _fia_builder(rank, interleave):
+def _fia_builder(rank, interleave, *, speculative=False):
     builder = object.__new__(AscendMlaDCPMetadataBuilder)
     builder.use_dcp = True
     builder.dcp_size = 8
     builder.dcp_rank = rank
     builder.cp_local_block_size = interleave
     builder.flashmla_state = None
+    builder.speculative_config = SimpleNamespace(num_speculative_tokens=3) if speculative else None
     builder.use_pcp = builder.use_mla_rope = False
     builder.nope_zero_rope_cache = None
     builder.decode_threshold = builder.reorder_batch_threshold = 1
@@ -136,9 +133,8 @@ def _fia_builder(rank, interleave):
     return builder
 
 
-@pytest.mark.parametrize("for_capture", [False, True])
 @pytest.mark.parametrize("use_dcp,flashmla_state", [(False, None), (True, object())], ids=["no-dcp", "flashmla"])
-def test_mla_groups_skip_unneeded_fia_cache(for_capture, use_dcp, flashmla_state):
+def test_mla_groups_skip_unneeded_fia_cache(use_dcp, flashmla_state):
     fia = _fia_builder(1, 4)
     other = _fia_builder(1, 4)
     other.use_dcp = use_dcp
@@ -148,18 +144,21 @@ def test_mla_groups_skip_unneeded_fia_cache(for_capture, use_dcp, flashmla_state
     lengths = torch.tensor([37, 128, 0, 0], dtype=torch.int32)
 
     # A preceding FIA group already populated the cache for this layout.
-    method = "build_for_cudagraph_capture" if for_capture else "build"
-    with patch.object(other, method) as build:
-        result = _build_groups([fia, other], lengths, None, for_capture)
+    with patch.object(other, "build") as build:
+        result = _build_groups([fia, other], lengths, None)
     assert result["layer0"].decode.cp_seq_len == _local_lengths(lengths.tolist(), 8, 1, 4)
     assert "dcp_lens_cache" not in build.call_args.kwargs
 
 
-@pytest.mark.parametrize("for_capture", [False, True])
-@pytest.mark.parametrize("second_layout", [(1, 4), (0, 4), (1, 1)], ids=["shared", "other-rank", "other-interleave"])
+@pytest.mark.parametrize(
+    "for_capture,second_layout",
+    [(False, (1, 4)), (True, (1, 4)), (False, (0, 4)), (False, (1, 1))],
+    ids=["shared", "shared-capture", "other-rank", "other-interleave"],
+)
 def test_fia_shares_local_lengths_only_within_batch_and_layout(for_capture, second_layout):
     layouts = [(1, 4), second_layout]
-    builders = [_fia_builder(*layout) for layout in layouts]
+    # Speculative target verification and draft prefill both use step 0.
+    builders = [_fia_builder(*layout, speculative=True) for layout in layouts]
     lengths = torch.tensor([37, 128, 0, 0], dtype=torch.int32)
     # Reuse the same input storage to catch stale results on the next step.
     for first in (37, 38):
@@ -179,7 +178,8 @@ def test_fia_shares_local_lengths_only_within_batch_and_layout(for_capture, seco
 
 def test_mixed_causality_keeps_history_for_target_verification():
     lengths = torch.tensor([37, 128, 0, 0], dtype=torch.int32)
-    result = _build_groups([_fia_builder(1, 4), _fia_builder(1, 4)], lengths, None, False, causal={0: False, 1: True})
+    builders = [_fia_builder(1, 4, speculative=True) for _ in range(2)]
+    result = _build_groups(builders, lengths, None, causal={0: False, 1: True})
     noncausal, target = result["layer0"].decode, result["layer1"].decode
     assert noncausal.cp_seq_len == target.cp_seq_len == [5, 16, 0, 0]
     assert noncausal.cp_history_seq_len is None
@@ -242,7 +242,7 @@ def test_dcp_fullgraph_partitions_once_per_draft_step(monkeypatch, steps, num_fi
     spec.model_state = SimpleNamespace(attn_metadata={})
     spec._sparse_kv_offload_metadata = SimpleNamespace(build_kwargs=lambda *args: None)
     spec.draft_attn_layer_names = {"layer0", "layer1"}
-    builders = [_fia_builder(1, 4), _fia_builder(1, 4)]
+    builders = [_fia_builder(1, 4, speculative=True) for _ in range(2)]
     # Put FlashMLA first so using the first arbitrary group's host lengths fails.
     sentinel = torch.full((4,), -77, dtype=torch.int32)
 

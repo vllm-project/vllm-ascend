@@ -296,10 +296,11 @@ class AscendMlaDCPMetadataBuilder(
     ) -> AscendMLADecodeMetadata:
         decode_metadata = super().build_decode_metadata(common_prefix_len, common_attn_metadata)
         assert isinstance(decode_metadata, AscendMLADCPDecodeMetadata)
-        # Positive draft indices denote AR decode. Target verification and draft
-        # prefill can still require split attention even with a single query.
+        # With speculation, step 0 (target verification or draft prefill) can
+        # still require split attention even with a single query.
         full_only = not common_attn_metadata.causal or (
-            common_attn_metadata.draft_index > 0 and common_attn_metadata.max_query_len <= 1
+            common_attn_metadata.max_query_len <= 1
+            and (self.speculative_config is None or common_attn_metadata.draft_index > 0)
         )
         key = (self.dcp_size, self.dcp_rank, self.cp_local_block_size, self.num_decodes, full_only)
         local = dcp_lens_cache.get(key) if dcp_lens_cache is not None else None

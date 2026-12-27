@@ -133,9 +133,10 @@ class TestMLADecodeLengths(unittest.TestCase):
                 self.assertEqual(decode.actual_seq_lengths_q, [4, 8])
                 self.assertIsNone(decode.dcp_mtp_attn_mask)
 
-    def test_decode_partitions_full_and_history_together(self):
+    def test_decode_partitions_only_required_lengths(self):
         # FIA partitions only decode rows on the host, even with device lengths.
         for size, rank, interleave, seq, queries, supplied, expected, history in (
+            (2, 0, 4, [9, 20], [1, 1], [5, 12], [5, 12], None),
             (2, 0, 4, [20, 28], [4, 8], [12, 16], [12], [8]),
             (2, 1, 4, [20, 28], [4, 8], [8, 12], [8], [8]),
             (2, 0, 4, [20, 28], [4, 8], [11, 16], [12], [8]),
@@ -163,9 +164,11 @@ class TestMLADecodeLengths(unittest.TestCase):
                     result = builder.build_decode_metadata(0, common)
                 partition.assert_called_once()
                 full = seq[: len(expected)]
-                self.assertEqual(
-                    partition.call_args.args[0].tolist(), [full, [max(0, n - q) for n, q in zip(full, queries)]]
-                )
+                partition_input = partition.call_args.args[0].tolist()
+                if history is None:
+                    self.assertEqual(partition_input, full)
+                else:
+                    self.assertEqual(partition_input, [full, [max(0, n - q) for n, q in zip(full, queries)]])
                 self.assertFalse(mask.any())
                 self.assertEqual(result.cp_seq_len, expected)
                 self.assertEqual(result.cp_history_seq_len, history)
