@@ -30,7 +30,7 @@ from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import MoEAllGatherCom
 from vllm_ascend.ops.fused_moe.token_dispatcher import (
     MoETokenDispatchOutput,
     TokenDispatcherWithAllGather,
-    _get_combine_topk_weights,
+    get_combine_topk_weights,
 )
 
 
@@ -55,7 +55,7 @@ class TokenDispatcherWithAllGather310(TokenDispatcherWithAllGather):
             _, topk = topk_weights.shape
             assert topk == 1, "Only support topk=1 when `apply_router_weight_on_input` is True"
             hidden_states = hidden_states * topk_weights.to(hidden_states.dtype)
-        topk_weights = _get_combine_topk_weights(topk_weights, topk_ids, expert_map, apply_router_weight_on_input)
+        topk_weights = get_combine_topk_weights(topk_weights, topk_ids, expert_map, apply_router_weight_on_input)
         if expert_map is not None:
             first_expert_idx = get_ep_group().rank_in_group * self.num_experts_local
             last_expert_idx = first_expert_idx + self.num_experts_local

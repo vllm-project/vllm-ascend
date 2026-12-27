@@ -792,7 +792,11 @@ def test_allgather_input_weighting_uses_neutral_combine_weights(with_expert_map)
     dispatcher = TokenDispatcherWithAllGather(top_k=1, num_experts=4, num_local_experts=2)
     hidden_states = torch.randn(4, 128, dtype=torch.bfloat16)
     topk_weights = torch.tensor([[0.5], [0.25], [0.75], [1.0]], dtype=torch.bfloat16)
-    topk_ids = torch.tensor([[1], [0], [1], [0]], dtype=torch.int32)
+    topk_ids = (
+        torch.tensor([[2], [3], [2], [3]], dtype=torch.int32)
+        if with_expert_map
+        else torch.tensor([[1], [0], [1], [0]], dtype=torch.int32)
+    )
     expert_map = torch.tensor([0, 1, -1, -1], dtype=torch.int32) if with_expert_map else None
     token_input = build_token_dispatch_input_fixture(
         hidden_states=hidden_states,
@@ -856,7 +860,11 @@ def test_allgather310_input_weighting_uses_neutral_combine_weights(with_expert_m
     dispatcher = TokenDispatcherWithAllGather310(top_k=1, num_experts=4, num_local_experts=2)
     hidden_states = torch.randn(4, 128, dtype=torch.bfloat16)
     topk_weights = torch.tensor([[0.5], [0.25], [0.75], [1.0]], dtype=torch.bfloat16)
-    topk_ids = torch.tensor([[1], [0], [1], [0]], dtype=torch.int32)
+    topk_ids = (
+        torch.tensor([[2], [3], [2], [3]], dtype=torch.int32)
+        if with_expert_map
+        else torch.tensor([[1], [0], [1], [0]], dtype=torch.int32)
+    )
     expert_map = torch.tensor([0, 1, -1, -1], dtype=torch.int32) if with_expert_map else None
     token_input = build_token_dispatch_input_fixture(
         hidden_states=hidden_states,
@@ -1078,13 +1086,15 @@ class TestTokenDispatcherWithAll2AllV(TestBase):
                         result = self.dispatcher.token_dispatch(token_input)
 
                     expected_hidden = hidden_states * topk_weights if apply_on_input else hidden_states
-                    expected_weights = topk_weights
-                    if apply_on_input and expert_map is not None:
-                        expected_weights = (expert_map[topk_ids] != -1).to(topk_weights.dtype)
-                    elif apply_on_input:
-                        expected_weights = torch.ones_like(topk_weights)
+                    expected_weights = torch.ones_like(topk_weights) if apply_on_input else topk_weights
                     torch.testing.assert_close(preprocess.call_args.args[0], expected_hidden)
                     torch.testing.assert_close(result.combine_metadata.topk_weights, expected_weights)
+
+                    self.mock_npu_moe_token_unpermute.reset_mock()
+                    self.mock_npu_moe_token_unpermute.return_value = torch.randn(2, 16)
+                    self.dispatcher._combine_postprocess(torch.randn(2, 16), result.combine_metadata)
+                    consumed = self.mock_npu_moe_token_unpermute.call_args.kwargs["probs"]
+                    torch.testing.assert_close(consumed, expected_weights)
 
     def test_token_dispatch_rejects_input_weighting_with_multiple_experts(self):
         token_input = build_token_dispatch_input_fixture(
