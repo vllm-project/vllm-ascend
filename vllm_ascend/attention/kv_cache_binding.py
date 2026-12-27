@@ -138,7 +138,8 @@ def _views_match_page(views: tuple, page: torch.Tensor) -> bool:
     """Allow transposed and padded views, but reject another allocation or layer slot."""
     if not views or not page.numel():
         return False
-    if isinstance(views, KVCacheComponentPlanes):
+    # Packed SFA may carry the plane marker on its single page-local tensor.
+    if isinstance(views, KVCacheComponentPlanes) and len(views) > 1:
         return _planes_match_page(views, page)
     storage = page.untyped_storage().data_ptr()
     start = page.data_ptr()
@@ -148,6 +149,10 @@ def _views_match_page(views: tuple, page: torch.Tensor) -> bool:
             return False
         if view.untyped_storage().data_ptr() != storage:
             return False
+        # MLA without RoPE keeps a zero-width second component. Its data_ptr()
+        # is null, so validate its geometry against the anchored NoPE view.
+        if len(views) == 2 and anchored and view.shape == (*views[0].shape[:-1], 0):
+            continue
         if view.data_ptr() < start or not _matches_block_mapping(view, page):
             return False
         anchored |= view.data_ptr() == start

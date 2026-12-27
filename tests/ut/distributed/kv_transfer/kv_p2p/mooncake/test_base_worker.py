@@ -1197,3 +1197,27 @@ def test_connector_validates_interleaved_blocks_and_single_tensor_bounds():
     for blocks in (2, 8):
         owner.kv_cache = dense.view(blocks, 1, -1, 16)
         assert resolve_connector_kv_caches({"owner": dense}, context)["owner"] is owner.kv_cache
+
+
+def test_connector_preserves_packed_sfa_and_empty_rope_without_accepting_stale_views():
+    from vllm_ascend.attention.kv_cache_binding import resolve_connector_kv_caches
+    from vllm_ascend.attention.kv_cache_interface import KVCacheComponentPlanes
+
+    pool = torch.empty(4, 2, 1, 8, 16)
+    page = pool[:, 0]
+    raw = {"layer": page}
+    layer = SimpleNamespace()
+    context = {"layer": layer}
+    nope = page.transpose(1, 2)
+    rope = nope[..., :0]
+    for valid in (KVCacheComponentPlanes((nope,)), (nope, rope)):
+        layer.kv_cache = valid
+        assert resolve_connector_kv_caches(raw, context)["layer"] is valid
+    for invalid in (
+        KVCacheComponentPlanes((pool.flatten(0, 1)[:4],)),
+        (nope, rope.clone()),
+        (nope, rope[:1]),
+        (rope, rope),
+    ):
+        layer.kv_cache = invalid
+        assert resolve_connector_kv_caches(raw, context) is raw
