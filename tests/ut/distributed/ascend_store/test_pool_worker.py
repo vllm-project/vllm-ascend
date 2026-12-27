@@ -267,6 +267,8 @@ def make_worker(
     mamba_copy_funcs=None,
     enforce_eager=False,
     hybrid_without_prefix=False,
+    plan_layout=None,
+    cache_layout=None,
 ):
     module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker"
     # Worker behavior must not depend on the host's mounted driver. Backend
@@ -344,6 +346,7 @@ def make_worker(
     if kv_cache_config is not None:
         config.scheduler_config.disable_hybrid_kv_cache_manager = False
     config.cache_config.block_size = cache_block_size
+    config.cache_config.kv_cache_layout = cache_layout
     config.cache_config.prefix_cache_retention_interval = 0
     config.cache_config.prefix_match_unit = prefix_match_unit
     config.cache_config.prefix_cache_retention_interval = None
@@ -361,6 +364,8 @@ def make_worker(
         config.kv_events_config = MagicMock(enable_kv_cache_events=True)
 
     kv_cache_config = make_resolved_cache_config(config, kv_cache_config)
+    if plan_layout is not None or not hasattr(kv_cache_config, "kv_cache_layout"):
+        kv_cache_config.kv_cache_layout = plan_layout
     if config.parallel_config.pipeline_parallel_size > 1 and not use_layerwise:
         # The default fixture gives every PP rank the same groups.
         def gather_groups(gathered, local_groups, *, group):
@@ -2213,6 +2218,27 @@ class TestKVPoolWorkerInit(unittest.TestCase):
         worker = make_worker(self, use_mla=True, num_kv_heads=8)
         self.assertTrue(worker.use_mla)
         self.assertEqual(worker.num_kv_head, 1)
+
+    def test_shared_pool_uses_resolved_layout(self):
+        extra = {"backend": "memcache", "store_tp_size": 1, "cache_prefix": "epoch"}
+        for plan, cache, env, supported in (
+            ("LBHNC", None, None, True),
+            (None, "LBHNC", "NHD", True),
+            ("LBNHC", None, "HND", False),
+            ("BLHNC", None, "HND", False),
+            (None, None, "HND", True),
+            (None, None, None, False),
+        ):
+            with (
+                self.subTest(plan=plan, cache=cache, env=env),
+                patch("vllm.envs.VLLM_KV_CACHE_LAYOUT", env, create=True),
+            ):
+                if supported:
+                    worker = make_worker(self, extra_config=extra, plan_layout=plan, cache_layout=cache)
+                    self.assertIsNotNone(worker.shared_pool)
+                else:
+                    with self.assertRaisesRegex(ValueError, "requires Ascend HND"):
+                        make_worker(self, extra_config=extra, plan_layout=plan, cache_layout=cache)
 
     def test_init_kv_head_less_than_tp(self):
         worker = make_worker(self, num_kv_heads=4, tp_rank=2, tp_size=8)
