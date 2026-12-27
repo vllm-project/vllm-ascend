@@ -127,6 +127,7 @@ def gather_ssm_states(
     has_initial_state: torch.Tensor,
     *,
     output_dtype: torch.dtype | None = None,
+    scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Gather selected rows from a state cache with a padded batch stride.
 
@@ -139,7 +140,56 @@ def gather_ssm_states(
     physical page padding. ``indices`` select physical state rows and may be
     unsorted or non-contiguous. Callers must provide valid row IDs. The
     optional ``output_dtype`` only changes the gathered output dtype.
+
+    With ``scale`` set, ``state`` is an int8 pool and ``scale`` the matching
+    fp pool (see :mod:`vllm_ascend.ops.triton.mamba.state_quant`): the kernel
+    dequantizes on load and stores fp rows of ``scale.dtype`` (or
+    ``output_dtype`` when given).
     """
+    if scale is not None:
+        from vllm_ascend.ops.triton.mamba.state_quant import (
+            _dequant_gather_ssm_states_kernel,
+            _quant_tile_shape,
+            validate_quant_state_layout,
+        )
+
+        _validate_gather_inputs(state, indices, has_initial_state)
+        validate_quant_state_layout(state, scale)
+
+        out_dtype = scale.dtype if output_dtype is None else output_dtype
+        output = torch.empty(
+            (indices.numel(), *state.shape[1:]),
+            dtype=out_dtype,
+            device=state.device,
+        )
+        if indices.numel() == 0:
+            return output
+
+        row_size = math.prod(state.shape[1:])
+        dk = state.shape[-1]
+        num_groups = row_size // dk
+        groups_per_program, block_dk = _quant_tile_shape(dk)
+        grid = (triton.cdiv(num_groups, groups_per_program), indices.numel())
+        _dequant_gather_ssm_states_kernel[grid](
+            state,
+            scale,
+            indices,
+            has_initial_state,
+            output,
+            state.stride(0),
+            indices.stride(0),
+            has_initial_state.stride(0),
+            scale.stride(0),
+            row_size=row_size,
+            num_groups=num_groups,
+            groups_per_program=groups_per_program,
+            DK=dk,
+            BLOCK_DK=block_dk,
+            HAS_INIT=True,
+            num_warps=8,
+        )
+        return output
+
     _validate_gather_inputs(state, indices, has_initial_state)
 
     output = torch.empty(
@@ -171,6 +221,7 @@ def scatter_ssm_states_(
     state: torch.Tensor,
     indices: torch.Tensor,
     source: torch.Tensor,
+    scale: torch.Tensor | None = None,
 ) -> None:
     """Write dense state rows into selected slots of a padded state cache.
 
@@ -178,7 +229,50 @@ def scatter_ssm_states_(
     contiguous and padding is represented by ``state.stride(0)``. ``indices``
     select physical rows and may be unsorted or non-contiguous. ``source``
     must have the logical state shape and contiguous inner dimensions.
+
+    With ``scale`` set, ``state`` is an int8 pool and ``scale`` the matching
+    fp pool: the source fp rows are quantized on write (symmetric, per
+    ``(row, head, Dv)`` group along Dk) and both the int8 rows and freshly
+    computed scales land in the pools. Negative null-slot indices
+    (``PAD_SLOT_ID`` padding rows) are skipped without touching either pool.
     """
+    if scale is not None:
+        from vllm_ascend.ops.gdn_state_quant import gdn_state_qmax
+        from vllm_ascend.ops.triton.mamba.state_quant import (
+            _quant_scatter_ssm_states_kernel,
+            _quant_tile_shape,
+            validate_quant_state_layout,
+        )
+
+        _validate_scatter_inputs(state, indices, source)
+        validate_quant_state_layout(state, scale)
+        if indices.numel() == 0:
+            return
+
+        row_size = math.prod(state.shape[1:])
+        dk = state.shape[-1]
+        num_groups = row_size // dk
+        groups_per_program, block_dk = _quant_tile_shape(dk)
+        grid = (triton.cdiv(num_groups, groups_per_program), indices.numel())
+        _quant_scatter_ssm_states_kernel[grid](
+            state,
+            scale,
+            indices,
+            source,
+            state.stride(0),
+            indices.stride(0),
+            source.stride(0),
+            scale.stride(0),
+            num_groups,
+            groups_per_program=groups_per_program,
+            DK=dk,
+            BLOCK_DK=block_dk,
+            QMAX=gdn_state_qmax(),
+            null_block_id=-1,
+            num_warps=8,
+        )
+        return
+
     _validate_scatter_inputs(state, indices, source)
     if indices.numel() == 0:
         return

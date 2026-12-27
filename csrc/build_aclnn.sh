@@ -99,6 +99,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend910b ]]; then
 
     CUSTOM_OPS_ARRAY=(
         "chunk_gated_delta_rule_fwd_h_vllm"
+        "gdn_fused_recurrent_quant"
         "scatter_nd_update_sk"
         "grouped_matmul_swiglu_quant_weight_nz_tensor_list"
         "sparse_flash_attention_vllm"

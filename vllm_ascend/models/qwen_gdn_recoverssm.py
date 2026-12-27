@@ -9,12 +9,21 @@ before NPU workers and their custom operators are initialized.
 from typing import TYPE_CHECKING
 
 import torch
+from vllm.logger import logger
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.qwen4_exp.recoverssm_config import is_qwen4_exp_gdn_model
 
 if TYPE_CHECKING:
     from vllm.config import KVTransferConfig, VllmConfig
+
+
+def _gdn_state_quant_enabled() -> bool:
+    # Lazy: keep this module free of worker/operator imports for the
+    # platform-validation phase (see module docstring).
+    from vllm_ascend.ops.gdn_state_quant import gdn_state_quant_enabled
+
+    return gdn_state_quant_enabled()
 
 
 _GDN_MODEL_TYPES = frozenset(
@@ -59,6 +68,18 @@ def is_gdn_model(config: "VllmConfig") -> bool:
 def _uses_gdn_recoverssm(vllm_config: "VllmConfig") -> bool:
     spec = vllm_config.speculative_config
     num_spec = spec.num_speculative_tokens if spec is not None else 0
+    if _gdn_state_quant_enabled():
+        if vllm_config.cache_config.use_replayssm and is_gdn_model(vllm_config) and num_spec > 0:
+            # The RecoverSSM commit writes final states straight into the
+            # per-layer pools through raw page addresses; it cannot carry the
+            # quantization scales. Fall back to the wrapped recurrent paths,
+            # which dequantize on load and requantize on store.
+            logger.warning_once(
+                "VLLM_ASCEND_GDN_STATE_QUANT is enabled: disabling GDN RecoverSSM "
+                "for this run (quantized state pools are not yet supported by the "
+                "RecoverSSM commit path)."
+            )
+        return False
     return vllm_config.cache_config.use_replayssm and is_gdn_model(vllm_config) and (num_spec or 0) > 0
 
 
@@ -148,6 +169,12 @@ def gdn_mamba_state_dtype_from_config(vllm_config: "VllmConfig") -> tuple[torch.
         vllm_config.cache_config.mamba_cache_dtype,
         vllm_config.cache_config.mamba_ssm_cache_dtype,
     )
+    if _gdn_state_quant_enabled():
+        # State pool stores int8 rows; the stock ssm dtype becomes the scale
+        # pool dtype (same fp width), inserted right after the ssm state so
+        # layer.kv_cache keeps conv=[0], ssm=[1], scale=[2], replay=[3].
+        conv_dtype, ssm_dtype = dtypes
+        dtypes = (conv_dtype, torch.int8, ssm_dtype)
     return (*dtypes, torch.float32) if _uses_gdn_recoverssm(vllm_config) else dtypes
 
 
@@ -168,9 +195,34 @@ def gdn_mamba_state_shape_from_config(vllm_config: "VllmConfig") -> tuple[tuple[
         hf.linear_conv_kernel_dim,
         num_spec,
     )
+    if _gdn_state_quant_enabled():
+        # One fp scale per (state row, value head, Dv) group along Dk.
+        shapes = (
+            *shapes,
+            (hf.linear_num_value_heads // tp_size, hf.linear_value_head_dim, 1),
+        )
     if _uses_gdn_recoverssm(vllm_config):
         shapes = (
             *shapes,
             (hf.linear_num_value_heads // tp_size, num_spec + 1, hf.linear_value_head_dim + hf.linear_key_head_dim + 1),
         )
     return shapes
+
+
+def gdn_mamba_state_copy_func_from_config() -> tuple:
+    """Copy specs for the align-mode state migration, scale pool included.
+
+    The machinery binds copy functions positionally to the first states of
+    ``layer.kv_cache`` and only accepts the upstream conv/temporal spec
+    builders. The scale pool migrates exactly like a temporal state (whole
+    block copy), so it reuses ``get_temporal_copy_spec`` as its entry.
+    """
+    from vllm.model_executor.layers.mamba.mamba_utils import (
+        MambaStateCopyFuncCalculator,
+        get_temporal_copy_spec,
+    )
+
+    copy_funcs = MambaStateCopyFuncCalculator.gated_delta_net_state_copy_func()
+    if _gdn_state_quant_enabled():
+        copy_funcs = (*copy_funcs, get_temporal_copy_spec)
+    return copy_funcs

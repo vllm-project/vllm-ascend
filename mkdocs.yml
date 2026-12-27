@@ -335,6 +335,7 @@ nav:
         - user_guide/feature_guide/mooncake_sfa_v2.md
         - user_guide/feature_guide/layerwise_and_sparse_kv_cache_offloading.md
         - user_guide/feature_guide/kvpp.md
+        - user_guide/feature_guide/gdn_state_quant.md
         - user_guide/feature_guide/kv_cache_cpu_offload.md
         - user_guide/feature_guide/encoder_cache_offload.md
         - user_guide/feature_guide/moe_expert_offload.md

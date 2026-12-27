@@ -62,6 +62,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFieldConfig
 
 from vllm_ascend.models.qwen_gdn_recoverssm import (
+    gdn_mamba_state_copy_func_from_config,
     gdn_mamba_state_dtype_from_config,
     gdn_mamba_state_shape_from_config,
 )
@@ -414,6 +415,10 @@ class AscendQwen3_5ForConditionalGeneration(_AscendVLPreprocessMixin, Qwen3_5For
     def get_mamba_state_dtype_from_config(cls, config):
         return gdn_mamba_state_dtype_from_config(config)
 
+    @classmethod
+    def get_mamba_state_copy_func(cls):
+        return gdn_mamba_state_copy_func_from_config()
+
 
 @MULTIMODAL_REGISTRY.register_processor(
     AscendQwen3_5VLProcessor,
@@ -438,3 +443,7 @@ class AscendQwen3_5MoeForConditionalGeneration(_AscendVLPreprocessMixin, Qwen3_5
     @classmethod
     def get_mamba_state_dtype_from_config(cls, config):
         return gdn_mamba_state_dtype_from_config(config)
+
+    @classmethod
+    def get_mamba_state_copy_func(cls):
+        return gdn_mamba_state_copy_func_from_config()

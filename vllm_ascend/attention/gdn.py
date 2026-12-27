@@ -54,6 +54,14 @@ from vllm_ascend.device.hardware_profile import (
     get_current_hardware_profile,
 )
 from vllm_ascend.ops.gdn_checkpoint import ensure_gdn_checkpoint_workspace, run_gdn_checkpoint_prefill
+from vllm_ascend.ops.gdn_fused_recurrent import fused_recurrent_decode, gdn_fused_recurrent_enabled
+from vllm_ascend.ops.gdn_state_quant import (
+    dequant_gather_rows,
+    gdn_state_quant_enabled,
+    quant_decode_begin,
+    quant_decode_commit,
+    quant_scatter_rows_,
+)
 from vllm_ascend.ops.tilelang.gdn_recoverssm_adapter import gdn_recoverssm_verify, uses_tilelang_gdn_recovery
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 from vllm_ascend.ops.triton.fla.fused_gdn_prepare import fused_gdn_prepare as fla_fused_gdn_prepare
@@ -548,6 +556,14 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             self.conv_kernel_size,
             self.num_spec,
         )
+        if gdn_state_quant_enabled():
+            # Append the per-(head, Dv-row) group scale pool as a third state:
+            # one fp32 scalar per ssm row group, i.e. the ssm shape with the
+            # innermost Dk axis collapsed to 1. MambaBase.bind_kv_cache then
+            # splits the page into (conv, ssm_int8, scale) views and
+            # MambaSpec.page_size_bytes accounts for all three automatically.
+            conv_shape, ssm_shape = shapes
+            return conv_shape, ssm_shape, (*ssm_shape[:-1], 1)
         if getattr(self, "use_gdn_recoverssm", False):
             return (
                 *shapes,
@@ -557,7 +573,19 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
 
     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
         dtypes = GatedDeltaNetAttention.get_state_dtype(self)
-        return (*dtypes, torch.float32) if getattr(self, "use_gdn_recoverssm", False) else dtypes
+        if gdn_state_quant_enabled():
+            # State pool stores int8 rows and the scale pool is a separate
+            # fp32 state appended after it (the bit width changes the quant
+            # range, not the stored width). get_state_dtype must ride along
+            # with get_state_shape: MambaSpec / _reshape_mamba_kv_cache zip
+            # shapes with dtypes, so a 3-shape spec paired with the inherited
+            # 2-dtype tuple truncates the state pool and the scale-pool mount
+            # raises IndexError at capture.
+            conv_dtype, _ssm_dtype = dtypes
+            return conv_dtype, torch.int8, torch.float32
+        if getattr(self, "use_gdn_recoverssm", False):
+            return (*dtypes, torch.float32)
+        return dtypes
 
     def _warmup_prefill_kernels(self, qkv_or_qkvz: torch.Tensor, v_dim: int) -> None:
         return
@@ -801,6 +829,11 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         non_spec_state_indices_tensor = attn_metadata.non_spec_state_indices_tensor  # noqa: E501
         self_kv_cache = self.kv_cache
         ssm_state = self_kv_cache[1]
+        if gdn_state_quant_enabled():
+            # (conv, ssm_int8, scale) pool layout mounted via get_state_shape.
+            scale_state = self_kv_cache[2]
+        else:
+            scale_state = None
         num_actual_tokens = attn_metadata.num_actual_tokens
 
         mixed_qkv = mixed_qkv[:num_actual_tokens]
@@ -813,10 +846,17 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         use_tilelang = use_recoverssm and uses_tilelang_gdn_recovery(getattr(self, "vllm_config", None))
         use_upstream_recurrent = has_spec_decode and attn_metadata.spec_decode_metadata.use_upstream_recurrent
         recurrent_dt_bias = getattr(self, "_recurrent_dt_bias_fp32", self.dt_bias)
+        # VLLM_ASCEND_GDN_FUSED_RECURRENT routes the decode legs to the fused
+        # int8 operator, which consumes pre-normed Q/K and precomputed g/beta
+        # (the stock recurrent contract); fla_npu's in-kernel gating mode is
+        # incompatible with that contract, so decode legs fall back to the
+        # explicit l2norm + fused_gdn_gating preprocessing when it is on.
+        quant_fused_decode = scale_state is not None and gdn_fused_recurrent_enabled()
         fuse_recurrent = (
             # The upstream fallback consumes preprocessed gate/beta and Q/K.
             not use_upstream_recurrent
             and not use_recoverssm
+            and not quant_fused_decode
             and mixed_qkv.dtype == torch.bfloat16
             and self.head_k_dim == 128
             and self.head_v_dim == 128
@@ -1121,46 +1161,84 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 if not fuse_recurrent:
                     query_spec = l2norm_fwd(query_spec)
                     key_spec = l2norm_fwd(key_spec)
-                if use_upstream_recurrent:
-                    # The native packed-index API bounds accepted_prev by the
-                    # current query length. Reuse vLLM's strided state-table API
-                    # for adaptive graphs, whose next query may be only one token.
-                    core_attn_out_spec, _ = fused_recurrent_gated_delta_rule(
-                        q=query_spec,
-                        k=key_spec,
-                        v=value_spec,
-                        g=g_spec,
-                        beta=beta_spec,
-                        scale=key_spec.shape[-1] ** -0.5,
-                        initial_state=ssm_state,
-                        inplace_final_state=True,
-                        cu_seqlens=spec_causal_conv1d_meta.query_start_loc,
-                        ssm_state_indices=spec_state_indices_tensor,
-                        num_accepted_tokens=spec_causal_conv1d_meta.num_accepted_tokens,
-                    )
-                else:
-                    actual_seq_lengths = attn_metadata.spec_decode_metadata.actual_seq_lengths
-                    core_attn_out_spec = recurrent_gated_delta_rule(
+                if quant_fused_decode:
+                    # VLLM_ASCEND_GDN_FUSED_RECURRENT: the fused int8 operator
+                    # consumes the (ssm_int8, scale) pools directly (in-kernel
+                    # dequantization, fp32 math, per-step requantization) and
+                    # updates them in place, replacing the scratch cycle.
+                    core_attn_out_spec = fused_recurrent_decode(
                         query_spec.squeeze(0),
                         key_spec.squeeze(0),
                         value_spec.squeeze(0),
+                        beta_spec.squeeze(0),
                         ssm_state,
-                        g=g_spec.squeeze(0),
-                        beta=beta_spec.squeeze(0),
-                        scale=key_spec.shape[-1] ** -0.5,
-                        actual_seq_lengths=actual_seq_lengths,
-                        ssm_state_indices=(
-                            spec_state_indices_tensor
-                            if attn_metadata.spec_decode_metadata.use_native_2d_state_indices
-                            else _flatten_recurrent_state_indices(
-                                spec_state_indices_tensor,
-                                query_spec.shape[1],
-                                spec_causal_conv1d_meta.query_start_loc,
-                            )
-                        ),
+                        scale_state,
+                        attn_metadata.spec_decode_metadata.actual_seq_lengths,
+                        spec_state_indices_tensor.reshape(-1),
                         num_accepted_tokens=spec_causal_conv1d_meta.num_accepted_tokens.to(torch.int32),
-                        **recurrent_fusion_kwargs,
+                        g=g_spec.squeeze(0),
+                        scale_value=key_spec.shape[-1] ** -0.5,
                     ).unsqueeze(0)
+                else:
+                    if gdn_state_quant_enabled():
+                        # Per-draft slots are distinct, so the compact fp32
+                        # scratch maps rows 1:1 (arange remap); the recurrent
+                        # kernels address the scratch and the commit requantizes
+                        # the updated rows back into the pools.
+                        spec_decode_indices = spec_state_indices_tensor.reshape(-1)
+                        spec_decode_state, spec_decode_remap = quant_decode_begin(
+                            ssm_state, scale_state, spec_decode_indices
+                        )
+                        spec_decode_remap = spec_decode_remap.view_as(spec_state_indices_tensor)
+                    else:
+                        spec_decode_state = ssm_state
+                        # Kept None so the flag-guarded references below can
+                        # never hit an unbound local under stock behavior.
+                        spec_decode_remap = None
+                    if use_upstream_recurrent:
+                        # The native packed-index API bounds accepted_prev by the
+                        # current query length. Reuse vLLM's strided state-table API
+                        # for adaptive graphs, whose next query may be only one token.
+                        core_attn_out_spec, _ = fused_recurrent_gated_delta_rule(
+                            q=query_spec,
+                            k=key_spec,
+                            v=value_spec,
+                            g=g_spec,
+                            beta=beta_spec,
+                            scale=key_spec.shape[-1] ** -0.5,
+                            initial_state=spec_decode_state,
+                            inplace_final_state=True,
+                            cu_seqlens=spec_causal_conv1d_meta.query_start_loc,
+                            ssm_state_indices=(
+                                spec_decode_remap if gdn_state_quant_enabled() else spec_state_indices_tensor
+                            ),
+                            num_accepted_tokens=spec_causal_conv1d_meta.num_accepted_tokens,
+                        )
+                    else:
+                        actual_seq_lengths = attn_metadata.spec_decode_metadata.actual_seq_lengths
+                        core_attn_out_spec = recurrent_gated_delta_rule(
+                            query_spec.squeeze(0),
+                            key_spec.squeeze(0),
+                            value_spec.squeeze(0),
+                            spec_decode_state,
+                            g=g_spec.squeeze(0),
+                            beta=beta_spec.squeeze(0),
+                            scale=key_spec.shape[-1] ** -0.5,
+                            actual_seq_lengths=actual_seq_lengths,
+                            ssm_state_indices=(
+                                (spec_decode_remap if gdn_state_quant_enabled() else spec_state_indices_tensor)
+                                if attn_metadata.spec_decode_metadata.use_native_2d_state_indices
+                                else _flatten_recurrent_state_indices(
+                                    (spec_decode_remap if gdn_state_quant_enabled() else spec_state_indices_tensor),
+                                    query_spec.shape[1],
+                                    spec_causal_conv1d_meta.query_start_loc,
+                                )
+                            ),
+                            num_accepted_tokens=spec_causal_conv1d_meta.num_accepted_tokens.to(torch.int32),
+                            **recurrent_fusion_kwargs,
+                        ).unsqueeze(0)
+                    if gdn_state_quant_enabled():
+                        quant_decode_commit(ssm_state, scale_state, spec_decode_indices, spec_decode_state)
         else:
             core_attn_out_spec, last_recurrent_state = None, None
 
@@ -1179,21 +1257,41 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             if not fuse_recurrent:
                 query_decode = l2norm_fwd(query_decode.contiguous())
                 key_decode = l2norm_fwd(key_decode.contiguous())
-            core_attn_out_decode = recurrent_gated_delta_rule(
-                query_decode.squeeze(0),
-                key_decode.squeeze(0),
-                value_decode.squeeze(0),
-                ssm_state,
-                g=g_non_spec[:, :num_decode_tokens].squeeze(0),
-                beta=beta_non_spec[:, :num_decode_tokens].squeeze(0),
-                scale=key_decode.shape[-1] ** -0.5,
-                actual_seq_lengths=actual_seq_lengths,
-                ssm_state_indices=_flatten_recurrent_state_indices(
-                    non_spec_state_indices_tensor,
-                    num_decode_tokens,
-                ),
-                **recurrent_fusion_kwargs,
-            ).unsqueeze(0)
+            decode_indices = _flatten_recurrent_state_indices(non_spec_state_indices_tensor, num_decode_tokens)
+            if quant_fused_decode:
+                # Fused int8 decode, same substitution as the spec-decode path
+                # (no num_accepted_tokens on the mixed non-spec decode leg).
+                core_attn_out_decode = fused_recurrent_decode(
+                    query_decode.squeeze(0),
+                    key_decode.squeeze(0),
+                    value_decode.squeeze(0),
+                    beta_non_spec[:, :num_decode_tokens].squeeze(0),
+                    ssm_state,
+                    scale_state,
+                    actual_seq_lengths,
+                    decode_indices,
+                    g=g_non_spec[:, :num_decode_tokens].squeeze(0),
+                    scale_value=key_decode.shape[-1] ** -0.5,
+                ).unsqueeze(0)
+            else:
+                if gdn_state_quant_enabled():
+                    mixed_decode_state, mixed_decode_remap = quant_decode_begin(ssm_state, scale_state, decode_indices)
+                else:
+                    mixed_decode_state = ssm_state
+                core_attn_out_decode = recurrent_gated_delta_rule(
+                    query_decode.squeeze(0),
+                    key_decode.squeeze(0),
+                    value_decode.squeeze(0),
+                    mixed_decode_state,
+                    g=g_non_spec[:, :num_decode_tokens].squeeze(0),
+                    beta=beta_non_spec[:, :num_decode_tokens].squeeze(0),
+                    scale=key_decode.shape[-1] ** -0.5,
+                    actual_seq_lengths=actual_seq_lengths,
+                    ssm_state_indices=(mixed_decode_remap if gdn_state_quant_enabled() else decode_indices),
+                    **recurrent_fusion_kwargs,
+                ).unsqueeze(0)
+                if gdn_state_quant_enabled():
+                    quant_decode_commit(ssm_state, scale_state, decode_indices, mixed_decode_state)
         else:
             core_attn_out_decode = None
 
@@ -1259,6 +1357,11 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 and query_non_spec.device.type != "cpu"
                 and AscendGatedDeltaNetAttention._probe_fused_chunk()
             )
+            # Quantized pools ride the same gather/scatter helpers through the
+            # extra ``scale`` argument. With quantization off the dict stays
+            # empty, so every call below keeps exactly the stock argument
+            # shape (existing tests pin the stock call signature).
+            scale_kwargs = {"scale": scale_state} if scale_state is not None else {}
             # Keep the same numerical recurrence on cold requests and
             # cache-hit tails, even when the tail creates no new checkpoint.
             if use_checkpoint_prefill:
@@ -1280,6 +1383,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     ssm_state,
                     prefill_state_indices,
                     prefill_has_initial_state,
+                    **scale_kwargs,
                 )
                 (core_attn_out_non_spec, last_recurrent_state) = DeviceOperator.fla_gdn_prefill(
                     q=query_non_spec,
@@ -1292,10 +1396,20 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     prebuilt_meta=attn_metadata.non_spec_prefill_metadata.chunk,
                     fused_fwd=fla_gdn_prefill_op,
                 )
+                # Under quantization the int8 pool is written through the
+                # quantizing scatter, which quantizes the fp source rows
+                # itself; keep the fp32 final state instead of casting it to
+                # the (int8) pool dtype.
+                final_state = (
+                    last_recurrent_state.contiguous()
+                    if scale_state is not None
+                    else last_recurrent_state.to(ssm_state.dtype).contiguous()
+                )
                 scatter_ssm_states_(
                     ssm_state,
                     prefill_state_indices,
-                    last_recurrent_state.to(ssm_state.dtype).contiguous(),
+                    final_state,
+                    **scale_kwargs,
                 )
             elif use_fused_chunk:
                 # Gather only the selected rows. Generic advanced indexing first
@@ -1306,6 +1420,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     prefill_state_indices,
                     prefill_has_initial_state,
                     output_dtype=torch.bfloat16,
+                    **scale_kwargs,
                 )
                 core_attn_out_non_spec, last_recurrent_state = (
                     AscendGatedDeltaNetAttention._chunk_gated_delta_rule_fused(
@@ -1323,6 +1438,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     ssm_state,
                     prefill_state_indices,
                     last_recurrent_state,
+                    **scale_kwargs,
                 )
             else:
                 # Under the hybrid KV-cache manager the state cache is a view
@@ -1335,7 +1451,11 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                         ssm_state,
                         prefill_state_indices,
                         prefill_has_initial_state,
+                        **scale_kwargs,
                     )
+                elif scale_state is not None:
+                    initial_state = dequant_gather_rows(ssm_state, scale_state, prefill_state_indices)
+                    clear_ssm_states(initial_state, prefill_has_initial_state)
                 else:
                     initial_state = ssm_state[prefill_state_indices]
                     clear_ssm_states(initial_state, prefill_has_initial_state)
@@ -1352,9 +1472,16 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     head_first=False,
                     use_qk_l2norm_in_kernel=True,
                 )
-                final_state = last_recurrent_state.transpose(-1, -2).contiguous().to(ssm_state.dtype)
+                if scale_state is not None:
+                    # The quantizing scatter consumes the fp source rows; do
+                    # not narrow them to the (int8) pool dtype.
+                    final_state = last_recurrent_state.transpose(-1, -2).contiguous()
+                else:
+                    final_state = last_recurrent_state.transpose(-1, -2).contiguous().to(ssm_state.dtype)
                 if padded_state:
-                    scatter_ssm_states_(ssm_state, prefill_state_indices, final_state)
+                    scatter_ssm_states_(ssm_state, prefill_state_indices, final_state, **scale_kwargs)
+                elif scale_state is not None:
+                    quant_scatter_rows_(ssm_state, scale_state, prefill_state_indices, final_state)
                 else:
                     ssm_state[prefill_state_indices] = final_state
             if split_non_spec:
@@ -1367,21 +1494,44 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             if not fuse_recurrent:
                 query_non_spec = l2norm_fwd(query_non_spec)
                 key_non_spec = l2norm_fwd(key_non_spec)
-            core_attn_out_non_spec = recurrent_gated_delta_rule(
-                query_non_spec.squeeze(0),
-                key_non_spec.squeeze(0),
-                value_non_spec.squeeze(0),
-                ssm_state,
-                g=g_non_spec.squeeze(0) if g_non_spec is not None else g_non_spec,
-                beta=beta_non_spec.squeeze(0) if beta_non_spec is not None else beta_non_spec,
-                scale=key_non_spec.shape[-1] ** -0.5,
-                actual_seq_lengths=actual_seq_lengths,
-                ssm_state_indices=_flatten_recurrent_state_indices(
-                    non_spec_state_indices_tensor,
-                    num_decode_tokens,
-                ),
-                **recurrent_fusion_kwargs,
-            ).unsqueeze(0)
+            decode_indices = _flatten_recurrent_state_indices(non_spec_state_indices_tensor, num_decode_tokens)
+            if quant_fused_decode:
+                # Fused int8 decode for the pure non-spec decode leg, same
+                # substitution as the spec-decode and mixed-decode legs (no
+                # num_accepted_tokens).
+                core_attn_out_non_spec = fused_recurrent_decode(
+                    query_non_spec.squeeze(0),
+                    key_non_spec.squeeze(0),
+                    value_non_spec.squeeze(0),
+                    beta_non_spec.squeeze(0) if beta_non_spec is not None else beta_non_spec,
+                    ssm_state,
+                    scale_state,
+                    actual_seq_lengths,
+                    decode_indices,
+                    g=g_non_spec.squeeze(0) if g_non_spec is not None else g_non_spec,
+                    scale_value=key_non_spec.shape[-1] ** -0.5,
+                ).unsqueeze(0)
+            else:
+                if gdn_state_quant_enabled():
+                    non_spec_decode_state, non_spec_decode_remap = quant_decode_begin(
+                        ssm_state, scale_state, decode_indices
+                    )
+                else:
+                    non_spec_decode_state = ssm_state
+                core_attn_out_non_spec = recurrent_gated_delta_rule(
+                    query_non_spec.squeeze(0),
+                    key_non_spec.squeeze(0),
+                    value_non_spec.squeeze(0),
+                    non_spec_decode_state,
+                    g=g_non_spec.squeeze(0) if g_non_spec is not None else g_non_spec,
+                    beta=beta_non_spec.squeeze(0) if beta_non_spec is not None else beta_non_spec,
+                    scale=key_non_spec.shape[-1] ** -0.5,
+                    actual_seq_lengths=actual_seq_lengths,
+                    ssm_state_indices=(non_spec_decode_remap if gdn_state_quant_enabled() else decode_indices),
+                    **recurrent_fusion_kwargs,
+                ).unsqueeze(0)
+                if gdn_state_quant_enabled():
+                    quant_decode_commit(ssm_state, scale_state, decode_indices, non_spec_decode_state)
         else:
             core_attn_out_non_spec, last_recurrent_state = None, None
 

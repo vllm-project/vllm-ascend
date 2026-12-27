@@ -55,6 +55,7 @@
 #include "attention/causal_conv1d_update_packed_qkv_beta/causal_conv1d_update_packed_qkv_beta_torch_adpt.h"
 #include "attention/attn_res_fwd_with_expert_add/attn_res_fwd_with_expert_add_torch_adpt.h"
 #include "attention/recurrent_gated_delta_rule_v310/recurrent_gated_delta_rule_310_torch_adpt.h"
+#include "attention/gdn_fused_recurrent_quant/gdn_fused_recurrent_quant_torch_adpt.h"
 #include "attention/hisparse_resolve_residency/hisparse_resolve_residency_torch_adpt.h"
 #include "moe/dequant_situ_quant/dequant_situ_quant_torch_adpt.h"
 #include "moe/grouped_matmul_situ_quant/grouped_matmul_situ_quant_torch_adpt.h"
@@ -2904,6 +2905,21 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "                                   Tensor? num_accepted_tokens, "
         "                                   float scale_value=1.0) -> (Tensor output)");
     ops.impl("npu_recurrent_gated_delta_rule_310", torch::kPrivateUse1, &vllm_ascend::npu_recurrent_gated_delta_rule_310);
+
+    ops.def(
+        "npu_gdn_fused_recurrent_quant(Tensor query, "
+        "                              Tensor key, "
+        "                              Tensor value, "
+        "                              Tensor beta, "
+        "                              Tensor(a!) state, "
+        "                              Tensor(a!) state_scale, "
+        "                              Tensor actual_seq_lengths, "
+        "                              Tensor ssm_state_indices, "
+        "                              Tensor? g, "
+        "                              Tensor? gk, "
+        "                              Tensor? num_accepted_tokens, "
+        "                              float scale_value=1.0) -> (Tensor out, Tensor(a!) state, Tensor(a!) state_scale)");
+    ops.impl("npu_gdn_fused_recurrent_quant", torch::kPrivateUse1, &vllm_ascend::npu_gdn_fused_recurrent_quant);
 
     ops.def(
         "chunk_gated_delta_rule_fwd_h_vllm(Tensor k, Tensor w, Tensor u, Tensor? g=None, *, Tensor? gk=None, Tensor? initial_state=None, bool? output_final_state=False, int? chunk_size=None, bool? save_new_value=True, int[]? cu_seqlens=None, int[]? chunk_indices=None, bool? use_exp2=False, bool? transpose_state_layout=False) -> (Tensor h_out, Tensor v_new_out, Tensor final_state_out)"
