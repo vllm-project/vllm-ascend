@@ -663,6 +663,19 @@
 #       grows a dense sequence-parallelism config; until then the patch is
 #       gated on the FlashComm switch and the `qwen3_5_text` model type.
 #
+#   3. `vllm.model_executor.models.qwen3_next.Qwen3NextAttention.forward`
+#    Why:
+#       Qwen3.5 target attention launches separate operations for MRoPE lookup
+#       and the RMSNorm weight offsets before splitting QKV.
+#    How:
+#       For contiguous BF16 QKV and a BF16 rotary cache on the same device as
+#       positions, the Triton split kernel looks up rotary values and adds the
+#       unit offsets. MTP and incompatible inputs keep the pre-gathered path.
+#    Related PR:
+#       https://github.com/vllm-project/vllm-ascend/pull/25878
+#    Future Plan:
+#       Remove the override when upstream supports the fused Ascend attention preparation.
+#
 # ** 15. File: worker/patch_qwen3_dflash.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.model_executor.models.qwen3_dflash.DFlashQwen3Model.precompute_and_store_context_kv`
