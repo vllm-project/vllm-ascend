@@ -14,7 +14,7 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.gpu import attn_utils as core_attn
 from vllm.v1.worker.utils import AttentionGroup
 
-from vllm_ascend.attention.kv_cache_interface import bind_ascend_kv_caches
+from vllm_ascend.attention.kv_cache_interface import bind_ascend_kv_caches, resolve_connector_kv_caches
 from vllm_ascend.distributed.kv_transfer.utils import utils as transfer_utils
 from vllm_ascend.worker.v2 import attn_metadata as metadata_ops
 
@@ -152,8 +152,8 @@ def allocate_cache(
             context, config, device, kernel_block_sizes, runtime, attn_groups=groups, allocate=allocate
         )
     # Keep the upstream allocation metadata alongside the views bound to layers.
-    bound = bind_ascend_kv_caches(caches, context, config, vllm_config=runtime)
-    caches.update(bound)
+    bind_ascend_kv_caches(context, config, vllm_config=runtime)
+    caches.update(resolve_connector_kv_caches(caches, context))
     # MambaBase binds its states during Core initialization, before the
     # Ascend pass that splits attention pages. Expose the same state views.
     for group in groups:

@@ -1508,7 +1508,7 @@ def test_c2_ring_binding_preserves_compressor_and_connector_layout(config, runti
     context = {name: state}
     page = torch.empty(2, 1, STATE_RING_ROWS, 2 * config.head_dim)
     state.bind_kv_cache(page)
-    bind_ascend_kv_caches({}, context, cache_config)
+    bind_ascend_kv_caches(context, cache_config)
 
     ring = state.kv_cache
     assert ring.squeeze(-2).shape == (2, STATE_RING_ROWS, 2 * config.head_dim)

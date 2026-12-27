@@ -575,7 +575,7 @@ def test_ascend_kv_cache_init_preserves_runner_tensors_and_exposes_split_views_t
 
     # ModelState hook binds split views and explicitly records block-copy views.
     copy_views: dict[int, tuple[torch.Tensor, ...]] = {}
-    bind_ascend_kv_caches({}, forward_context, kv_cache_config, record_copy_views=copy_views)
+    bind_ascend_kv_caches(forward_context, kv_cache_config, record_copy_views=copy_views)
     assert layer.kv_cache is split_views
     assert copy_views == {id(page): split_views}
 
@@ -583,12 +583,10 @@ def test_ascend_kv_cache_init_preserves_runner_tensors_and_exposes_split_views_t
     assert connector_caches["layer.0"] is split_views
     assert runner_caches["layer.0"] is page
 
-    runner = SimpleNamespace(
-        kv_caches=filtered,
-        model_state=SimpleNamespace(_kv_cache_bindings=SimpleNamespace(copy_views_by_page_id=copy_views)),
-    )
+    runner = SimpleNamespace(kv_caches=filtered, model_state=SimpleNamespace(_block_copy_views=copy_views))
     sync_contiguous_plane_copy_views(runner)
     assert runner.kv_caches == list(split_views)
+    assert not copy_views
     assert fake_runner_mod.init_kv_cache is _fake_init_kv_cache
 
 
@@ -657,12 +655,11 @@ def test_ascend_cache_components_split_strided_2d_pages_with_offset():
     assert rope.stride(0) * rope.element_size() == pitch
 
 
-def test_bind_ascend_kv_caches_records_unified_bindings():
+def test_bind_ascend_kv_caches_shares_layer_views_for_copy_and_transfer():
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
     from vllm_ascend.attention.kv_cache_interface import (
         AscendGQASpec,
-        AscendKVCacheBindings,
         KVCacheViewMixin,
         bind_ascend_kv_caches,
         resolve_connector_kv_caches,
@@ -695,15 +692,12 @@ def test_bind_ascend_kv_caches_records_unified_bindings():
         kv_cache_groups=[SimpleNamespace(layer_names=["layer.0"], kv_cache_specs={"layer.0": spec})],
     )
     raw = {"layer.0": page}
-    bindings = AscendKVCacheBindings()
-    returned = bind_ascend_kv_caches(raw, {"layer.0": layer}, kv_cache_config, bindings=bindings)
+    context = {"layer.0": layer}
+    copy_views = {}
+    bind_ascend_kv_caches(context, kv_cache_config, record_copy_views=copy_views)
 
-    assert raw["layer.0"] is page
-    assert bindings.layer_views["layer.0"] is layer.kv_cache
-    assert bindings.transfer_views["layer.0"] is layer.kv_cache
-    assert bindings.copy_views_by_page_id[id(page)] is layer.kv_cache
-    assert returned["layer.0"] is layer.kv_cache
-    resolved = resolve_connector_kv_caches(raw, None, bindings=bindings)
+    assert copy_views[id(page)] is layer.kv_cache
+    resolved = resolve_connector_kv_caches(raw, context)
     assert resolved["layer.0"] is layer.kv_cache
     assert raw["layer.0"] is page
 

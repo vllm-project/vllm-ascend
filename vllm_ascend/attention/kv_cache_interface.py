@@ -421,72 +421,38 @@ def _has_cross_group_slot_overlap(config, layer_name: str | None) -> bool:
     return any(len(gids) > 1 for gids in slots.values())
 
 
-@dataclass
-class AscendKVCacheBindings:
-    """Single record of views produced during KV cache binding.
-
-    Keeps the runner's raw tensor mapping untouched while exposing explicit
-    views to layers, block-copy code, and KV connectors from one binding pass.
-    """
-
-    layer_views: dict[str, Any] = field(default_factory=dict)
-    copy_views_by_page_id: dict[int, tuple[torch.Tensor, ...]] = field(default_factory=dict)
-    transfer_views: dict[str, Any] = field(default_factory=dict)
-    shared_targets: dict[str, str] = field(default_factory=dict)
-
-    def clear(self) -> None:
-        """Release all bound view references on detach or rebind."""
-        self.layer_views.clear()
-        self.copy_views_by_page_id.clear()
-        self.transfer_views.clear()
-        self.shared_targets.clear()
-
-    def resolve_connector_caches(self, kv_caches: dict[str, Any]) -> dict[str, Any]:
-        """Map raw 4D manager pages to bound transfer views without mutating ``kv_caches``."""
-        return resolve_connector_kv_caches(kv_caches, None, bindings=self)
-
-
 def resolve_connector_kv_caches(
     kv_caches: dict[str, Any],
     forward_context: dict[str, Any] | None,
-    *,
-    bindings: AscendKVCacheBindings | None = None,
 ) -> dict[str, Any]:
     """Map raw 4D manager pages to bound device component views for connectors.
 
     Leaves the caller's ``kv_caches`` mapping unmodified and skips host-mirror
     or offload bundles containing non-device / non-tensor entries.
     """
-    if bindings is not None:
-        if not bindings.transfer_views:
-            return kv_caches
-        shared_targets = bindings.shared_targets
-    elif forward_context:
-        shared_targets = {
-            name: target
-            for name, layer in forward_context.items()
-            if (target := getattr(layer, "kv_sharing_target_layer_name", None))
-        }
-    else:
+    if not forward_context:
         return kv_caches
-
     resolved = {}
+    shared_targets = {
+        name: target
+        for name, layer in forward_context.items()
+        if (target := getattr(layer, "kv_sharing_target_layer_name", None))
+    }
     for name, page in kv_caches.items():
         if name in shared_targets or not (isinstance(page, torch.Tensor) and page.ndim == 4):
             continue
-        if bindings is not None:
-            bound = bindings.transfer_views.get(name)
-            is_ring = isinstance(bound, torch.Tensor)
-        else:
-            assert forward_context is not None
-            layer = forward_context.get(name)
-            bound = getattr(layer, "_ascend_transfer_kv_cache", None)
-            if bound is None:
-                bound = getattr(layer, "kv_cache", None)
-            is_ring = isinstance(bound, torch.Tensor) and isinstance(getattr(layer, "spec", None), CircularBufferSpec)
+        layer = forward_context.get(name)
+        bound = getattr(layer, "_ascend_transfer_kv_cache", None)
+        if bound is None:
+            bound = getattr(layer, "kv_cache", None)
         if isinstance(bound, tuple) and all(isinstance(t, torch.Tensor) and t.device == page.device for t in bound):
             resolved[name] = bound
-        elif is_ring and bound.device == page.device and bound.data_ptr() == page.data_ptr():
+        elif (
+            isinstance(bound, torch.Tensor)
+            and isinstance(getattr(layer, "spec", None), CircularBufferSpec)
+            and bound.device == page.device
+            and bound.data_ptr() == page.data_ptr()
+        ):
             # Mooncake checks the ring's logical shape, even when both views share a page.
             resolved[name] = bound
     if not resolved:
@@ -506,33 +472,17 @@ def resolve_connector_kv_caches(
 
 
 def bind_ascend_kv_caches(
-    kv_caches: dict[str, Any],
     forward_context: dict[str, Any],
     kv_cache_config,
     vllm_config: VllmConfig | None = None,
     *,
     record_copy_views: dict[int, tuple[torch.Tensor, ...]] | None = None,
-    bindings: AscendKVCacheBindings | None = None,
-) -> dict[str, Any]:
-    """Split Core 4D pages into backend component views once for layers and connectors.
+) -> None:
+    """Bind views on layers and record component planes for block copies.
 
-    Updates ``layer.kv_cache`` and returns a new dict containing the split
-    component views without mutating ``kv_caches`` in place. When ``bindings``
-    is provided, records layer, block-copy, and transfer views in that single
-    container. ``record_copy_views`` is retained for callers that only need the
-    ``id(raw_page) -> component_tuple`` mapping.
+    Core retains the raw pages. Connectors resolve transfer views from the
+    current layer bindings at registration time.
     """
-    result_bindings = bindings if bindings is not None else AscendKVCacheBindings()
-    copy_views = (
-        record_copy_views if record_copy_views is not None else result_bindings.copy_views_by_page_id
-    )
-    bound_kv_caches = dict(kv_caches)
-    shared_targets = {
-        name: target
-        for name, layer in forward_context.items()
-        if (target := getattr(layer, "kv_sharing_target_layer_name", None))
-    }
-    result_bindings.shared_targets.update(shared_targets)
     for group in kv_cache_config.kv_cache_groups:
         for name, spec in group.kv_cache_specs.items():
             layer = forward_context.get(name)
@@ -556,50 +506,18 @@ def bind_ascend_kv_caches(
                     spec = replace(spec, contiguous_cache_components=True)
             bind(layer, page, spec, kv_cache_config)
             bound = getattr(layer, "kv_cache", None)
-            if bound is None:
-                continue
-            result_bindings.layer_views[name] = bound
-            is_host_offload = bool(getattr(spec, "store_on_host", False))
             if (
-                isinstance(bound, tuple)
+                record_copy_views is not None
+                and isinstance(bound, tuple)
                 and len(bound) > 1
-                and not is_host_offload
+                and not getattr(spec, "store_on_host", False)
                 and (
                     getattr(spec, "contiguous_cache_components", False)
                     or uses_contiguous_cache_components(backend, spec)
                 )
                 and all(isinstance(t, torch.Tensor) and t.device == page.device for t in bound)
             ):
-                copy_views[id(page)] = bound
-                if bindings is not None and record_copy_views is not None and record_copy_views is not result_bindings.copy_views_by_page_id:
-                    result_bindings.copy_views_by_page_id[id(page)] = bound
-            transfer_bound = getattr(layer, "_ascend_transfer_kv_cache", None)
-            if transfer_bound is None:
-                transfer_bound = bound
-            if transfer_bound is not page and not is_host_offload:
-                # Keep transfer views aligned with the backend's transfer layout
-                # (defaulting to layer views). Exclude host-mirror/topk offload bundles.
-                result_bindings.transfer_views[name] = transfer_bound
-            elif (
-                isinstance(transfer_bound, torch.Tensor)
-                and isinstance(getattr(layer, "spec", None), CircularBufferSpec)
-                and transfer_bound.device == page.device
-                and transfer_bound.data_ptr() == page.data_ptr()
-            ):
-                result_bindings.transfer_views[name] = transfer_bound
-    # Keep KV-sharing readers pointing at their owner's split views.
-    for reader, owner in shared_targets.items():
-        if reader in result_bindings.layer_views and owner in result_bindings.layer_views:
-            result_bindings.layer_views[reader] = result_bindings.layer_views[owner]
-        if reader in result_bindings.transfer_views and owner in result_bindings.transfer_views:
-            result_bindings.transfer_views[reader] = result_bindings.transfer_views[owner]
-    for name, view in result_bindings.transfer_views.items():
-        if name in bound_kv_caches:
-            bound_kv_caches[name] = view
-    for reader, owner in shared_targets.items():
-        if reader in bound_kv_caches and owner in bound_kv_caches:
-            bound_kv_caches[reader] = bound_kv_caches[owner]
-    return bound_kv_caches
+                record_copy_views[id(page)] = bound
 
 
 def can_use_component_planes(pages: torch.Tensor, config, layer) -> bool:
@@ -698,6 +616,11 @@ class KVCacheViewMixin:
             views = spec.split_kv(page, layout)
         else:
             views = AscendGQASpec.split_dense(spec, pages, size, layout, contiguous=contiguous)
+        cls._bind_component_views(layer, views, spec)
+
+    @staticmethod
+    def _bind_component_views(layer, views, spec):
+        """Allow a backend to adapt physical components before binding the layer."""
         layer.bind_kv_cache(views)
 
 

@@ -992,30 +992,16 @@ class AscendMiniMaxM3SparseBackend(KVCacheViewMixin, AttentionBackend):
         "fp8_e5m2",
     ]
 
-    @classmethod
-    def bind_kv_cache(cls, layer, page, spec, config=None):
-        class _BindingCapture:
-            kv_cache: Any = None
-
-            def bind_kv_cache(self, views):
-                self.kv_cache = views
-
-            def __getattr__(self, name):
-                return getattr(layer, name)
-
-        capture = _BindingCapture()
-        super().bind_kv_cache(capture, page, spec, config)
-        physical = capture.kv_cache
-        # Mooncake requests BHND storage even for layers that skip INT8.
-        # GBSA always consumes BNHD views. Packed INT8 already exposes BNHD.
-        if type(spec) is AttentionSpec and physical[0].shape[2] != spec.num_kv_heads:
-            layer.kv_cache = tuple(view.transpose(1, 2) for view in physical)
-            # Only multi-head BNHD views are strided within a block. Single-head
-            # views are already contiguous and FP8 wire requires [B, N, 1, D].
+    @staticmethod
+    def _bind_component_views(layer, views, spec):
+        # GBSA consumes BNHD. Only multi-head HND needs a separate transfer
+        # view. Single-head FP8 wire expects the same BNHD shape as GBSA.
+        if type(spec) is AttentionSpec and views[0].shape[2] != spec.num_kv_heads:
+            layer.bind_kv_cache(tuple(view.transpose(1, 2) for view in views))
             if spec.num_kv_heads > 1:
-                layer._ascend_transfer_kv_cache = physical
+                layer._ascend_transfer_kv_cache = views
         else:
-            layer.kv_cache = physical
+            layer.bind_kv_cache(views)
 
     @staticmethod
     def get_name() -> str:

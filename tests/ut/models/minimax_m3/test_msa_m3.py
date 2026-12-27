@@ -4738,7 +4738,6 @@ def test_sparse_backend_preserves_hnd_transfer_views_for_mooncake() -> None:
     from vllm.v1.worker.utils import clear_layer_kv_caches
 
     from vllm_ascend.attention.kv_cache_interface import (
-        AscendKVCacheBindings,
         bind_ascend_kv_caches,
         resolve_connector_kv_caches,
     )
@@ -4757,22 +4756,31 @@ def test_sparse_backend_preserves_hnd_transfer_views_for_mooncake() -> None:
         kv_cache_groups=[SimpleNamespace(layer_names=["layer.0"], kv_cache_specs={"layer.0": spec})],
     )
     raw = {"layer.0": page}
-    bindings = AscendKVCacheBindings()
-    bind_ascend_kv_caches(raw, {"layer.0": layer}, cfg, bindings=bindings)
+    context = {"layer.0": layer}
+    bind_ascend_kv_caches(context, cfg)
+    transfer = resolve_connector_kv_caches(raw, context)["layer.0"]
 
     # Compute view is transposed BNHD; transfer view preserves physical HND (zero copy).
     assert tuple(layer.kv_cache[0].shape) == (2, 128, 2, 64)
-    assert tuple(bindings.transfer_views["layer.0"][0].shape) == (2, 2, 128, 64)
-    assert bindings.transfer_views["layer.0"][0].data_ptr() == layer.kv_cache[0].data_ptr()
-    assert bindings.transfer_views["layer.0"][0].is_contiguous()
-    # Both 2-arg and bindings-based connector resolution expose the physical HND view.
-    assert resolve_connector_kv_caches(raw, {"layer.0": layer})["layer.0"] is bindings.transfer_views["layer.0"]
-    assert resolve_connector_kv_caches(raw, None, bindings=bindings)["layer.0"] is bindings.transfer_views["layer.0"]
+    assert tuple(transfer[0].shape) == (2, 2, 128, 64)
+    assert transfer[0].data_ptr() == layer.kv_cache[0].data_ptr()
+    assert transfer[0].is_contiguous()
+    assert transfer is layer._ascend_transfer_kv_cache
 
-    for plane in bindings.transfer_views["layer.0"]:
+    for plane in transfer:
         assert MooncakeBaseConnectorWorker._get_transfer_block_shape(spec, plane, "LBHNC", tp_size=1) == (2, 128, 64)
     clear_layer_kv_caches([layer])
     assert layer._ascend_transfer_kv_cache is None
+    assert resolve_connector_kv_caches(raw, context)["layer.0"] is page
+
+    # Rebind a new token-major allocation without reusing the old HND planes.
+    cfg.kv_cache_layout = KVCacheLayout.LBNHC
+    replacement = torch.empty_like(page)
+    layer.kv_cache = replacement
+    bind_ascend_kv_caches(context, cfg)
+    rebound = resolve_connector_kv_caches({"layer.0": replacement}, context)["layer.0"]
+    assert rebound is layer.kv_cache
+    assert rebound[0].data_ptr() == replacement.data_ptr()
 
 
 def test_compact_a8c4_accepts_single_head_transposed_hnd_view() -> None:
@@ -4818,7 +4826,7 @@ def test_fp8_wire_connector_resolves_raw_4d_pages_before_prepare(layout, monkeyp
     )
     raw = {"layer.0": page}
     context = {"layer.0": layer}
-    bind_ascend_kv_caches(raw, context, cfg)
+    bind_ascend_kv_caches(context, cfg)
     captured = {}
     metadata = SimpleNamespace(
         layer_names=["layer.0"],
