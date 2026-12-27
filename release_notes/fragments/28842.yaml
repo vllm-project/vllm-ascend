@@ -1,0 +1,9 @@
+pr: 28842
+entries:
+  - category: feature
+    model: Inkling-2
+    hardware: [A3]
+    text: >-
+      Users can now run Inkling 2 DSpark speculative decoding on Ascend Model
+      Runner V2 using `--speculative-config` with an Inkling 2 DSpark draft
+      checkpoint (3-layer DFlare block draft and recurrent Markov head).
