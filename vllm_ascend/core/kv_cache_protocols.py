@@ -18,6 +18,16 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheLayerConfig, KVCacheSpec
 
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
+        CacheReusePolicy,
+    )
+
+
+class CacheReuseProvider(Protocol):
+    """Model.get_ascend_cache_reuse_policy is independent of SupportsKVCacheGrouping."""
+
+    def __call__(self) -> CacheReusePolicy | None: ...
+
 
 class ModelPlacement(Protocol):
     """Model.get_ascend_kv_cache_config for ordinary projected groups."""

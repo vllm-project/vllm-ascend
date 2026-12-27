@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """Verify hooks on the model classes actually selected by the Ascend plugin."""
 
+from importlib import import_module
 from inspect import signature
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -12,7 +13,7 @@ from vllm.model_executor.models.interfaces import supports_kv_cache_grouping
 from vllm.v1.worker.gpu.spec_decode import speculator_config
 
 from vllm_ascend import models
-from vllm_ascend.models.common.kv_cache import resolve_cache_model_cls
+from vllm_ascend.models.common.kv_cache import get_cache_reuse_policy, resolve_cache_model_cls
 
 
 @pytest.fixture(scope="module")
@@ -57,6 +58,12 @@ def test_registered_cache_hooks(registry, architecture, family, wrapper):
     model.supports_kv_cache_grouping = supports_kv_cache_grouping(cls)
     assert resolve_cache_model_cls(SimpleNamespace(model_config=model)) is cls
 
+    policy = get_cache_reuse_policy(SimpleNamespace(model_config=model))
+    if family in {"deepseek_v4", "glm5next", "kimi_k3", "qwen4_exp"}:
+        assert policy is import_module(f"vllm_ascend.models.{family}").get_cache_reuse_policy()
+    else:
+        assert policy is None
+
     package = f"vllm_ascend.models.{family}."
     assert cls.get_kv_cache_groups.__module__.startswith(package)
     signature(cls.get_kv_cache_groups).bind(model, {})
@@ -72,15 +79,6 @@ def test_registered_cache_hooks(registry, architecture, family, wrapper):
     assert callable(sparse_place) is (family == "qwen4_exp")
     if sparse_place is not None:
         signature(sparse_place).bind(model, [], 1, object())
-
-
-@pytest.mark.parametrize("architecture", ["KimiLinearForCausalLM", "KimiK3ForCausalLM"])
-def test_text_only_aliases_keep_core_grouping(registry, architecture):
-    model = SimpleNamespace(registry=registry, architectures=[architecture], model_impl="vllm")
-    cls, _ = registry.resolve_model_cls(model.architectures, model)
-    assert cls.__name__ == "AscendKimiLinearForCausalLM"
-    assert not supports_kv_cache_grouping(cls)
-    assert not hasattr(cls, "get_ascend_kv_cache_config")
 
 
 @pytest.mark.parametrize("architecture, expected", [("Qwen4ExpForCausalLM", True), ("KimiLinearForCausalLM", False)])
@@ -101,3 +99,37 @@ def test_inspected_grouping_capability(registry, architecture, expected, monkeyp
         assert resolved is registry.resolve_model_cls(model.architectures, model)[0]
     else:
         assert resolved is None
+
+
+@pytest.mark.parametrize(
+    "architecture, family, wrapper",
+    [
+        ("KimiLinearForCausalLM", "kimi_k3", "AscendKimiLinearForCausalLM"),
+        ("KimiK3ForCausalLM", "kimi_k3", "AscendKimiLinearForCausalLM"),
+        ("GlmMoeDsaForCausalLM", "glm5next", "AscendGlmMoeDsaForCausalLM"),
+    ],
+)
+def test_reuse_with_native_grouping(registry, architecture, family, wrapper):
+    model = SimpleNamespace(registry=registry, architectures=[architecture], model_impl="vllm")
+    cls, _ = registry.resolve_model_cls(model.architectures, model)
+    model.supports_kv_cache_grouping = supports_kv_cache_grouping(cls)
+    runtime = SimpleNamespace(model_config=model)
+    assert resolve_cache_model_cls(runtime) is None
+    assert cls.__name__ == wrapper
+    assert not hasattr(cls, "get_ascend_kv_cache_config")
+    package = import_module(f"vllm_ascend.models.{family}")
+    assert get_cache_reuse_policy(runtime) is package.get_cache_reuse_policy()
+
+
+@pytest.mark.parametrize("grouping", [True, False])
+def test_reuse_follows_registry_override_not_text_type(grouping):
+    class Target:
+        pass
+
+    model = SimpleNamespace(
+        registry=SimpleNamespace(resolve_model_cls=lambda *_: (Target, "Target")),
+        architectures=["Target"],
+        supports_kv_cache_grouping=grouping,
+        hf_text_config=SimpleNamespace(model_type="glm5_next"),
+    )
+    assert get_cache_reuse_policy(SimpleNamespace(model_config=model)) is None

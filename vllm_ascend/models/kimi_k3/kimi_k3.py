@@ -102,6 +102,7 @@ from vllm_ascend.distributed.pp_transport.pp_util import (
 )
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTPLayout
+from vllm_ascend.models.kimi_k3 import get_cache_reuse_policy
 from vllm_ascend.models.kimi_k3.cache_config import KimiK3CacheMixin
 from vllm_ascend.models.kimi_k3.shared_expert import _configure_shared_expert_mxfp8
 from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
@@ -1552,6 +1553,8 @@ class KimiMixtureOfExperts(MixtureOfExperts):
 
 class AscendKimiLinearForCausalLM(UpstreamKimiLinearForCausalLM, KimiMixtureOfExperts):
     """Causal-LM wrapper retaining vLLM 0.27 state/cache interfaces."""
+
+    get_ascend_cache_reuse_policy = staticmethod(get_cache_reuse_policy)
 
     supports_replayssm: ClassVar[Literal[True]] = True
     packed_modules_mapping = AscendKimiLinearModel.packed_modules_mapping

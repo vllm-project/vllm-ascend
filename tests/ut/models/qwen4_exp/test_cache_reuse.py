@@ -16,6 +16,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from tests.ut.cache_fixtures import MambaLayout, first_layout, make_cache_group
+from tests.ut.kvpp_utils import cache_model_config
 from vllm_ascend.attention.kv_cache_interface import CircularBufferSpec, create_cache_component_views
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
     LayerwiseCachePlanner,
@@ -29,6 +30,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     get_layerwise_kv_cache_specs,
 )
 from vllm_ascend.models.qwen4_exp.cache_config import (
+    Qwen4ExpCacheMixin,
     get_qwen4_exp_kv_cache_config,
 )
 from vllm_ascend.models.qwen4_exp.cache_reuse import QWEN4_EXP_CACHE_REUSE_POLICY
@@ -83,11 +85,12 @@ def _groups(*, padded: bool = False):
     ]
 
 
-def _runtime(buffers=2, independent=None, model_type="qwen4_exp_text"):
+def _runtime(buffers=2, independent=None, model_type="qwen4_exp_text", model_cls=Qwen4ExpCacheMixin):
     return SimpleNamespace(
         additional_config=None,
         cache_config=SimpleNamespace(num_gpu_blocks_override=None, prefix_cache_retention_interval=None),
-        model_config=SimpleNamespace(
+        model_config=cache_model_config(
+            model_cls,
             hf_config=SimpleNamespace(model_type="qwen4_exp"),
             hf_text_config=SimpleNamespace(model_type=model_type),
             get_num_layers=lambda _: 48,
@@ -245,7 +248,7 @@ def test_draft_state_stays_resident():
 
 def test_unregistered_model_keeps_native_placement():
     groups = _groups()
-    runtime = _runtime(model_type="unregistered")
+    runtime = _runtime(model_cls=object)
     config = get_qwen4_exp_kv_cache_config(runtime, groups, num_blocks=3)
     original = deepcopy(config.kv_cache_tensors)
     assert plan_layerwise_cache_reuse(config, runtime) is None

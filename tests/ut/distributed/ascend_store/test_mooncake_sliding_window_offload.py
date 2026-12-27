@@ -41,7 +41,7 @@ def make_plan(monkeypatch):
     policy = layerwise_cache_layout.CacheReusePolicy(
         spec_reuse_rules={Spec: True, AscendSlidingWindowMLASpec: True}, supported_backends=("mooncake",)
     )
-    monkeypatch.setattr(cache_planner, "resolve_obj_by_qualname", lambda _: policy)
+    monkeypatch.setattr(cache_planner, "get_cache_reuse_policy", lambda _: policy)
     monkeypatch.setattr(layerwise_cache_layout, "get_dtype_size", lambda dtype: 2)
     monkeypatch.setattr(cache_planner, "round_up", lambda size, alignment: -(-size // alignment) * alignment)
 

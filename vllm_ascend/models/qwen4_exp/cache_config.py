@@ -27,6 +27,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_ascend.attention.kv_cache_interface import CircularBufferSpec, get_kv_cache_compression_ratio
+from vllm_ascend.models.qwen4_exp import get_cache_reuse_policy
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_PAGE_SIZE
 
 QWEN4_EXP_MODEL_TYPES: Final = ("qwen4_exp", "qwen4_exp_text", "qwen4_exp_mtp")
@@ -560,6 +561,8 @@ def get_qwen4_exp_kv_cache_config(
 
 
 class Qwen4ExpCacheMixin:
+    get_ascend_cache_reuse_policy = staticmethod(get_cache_reuse_policy)
+
     supports_ascend_hisparse_grouping = True
 
     place_ascend_hisparse_cache = staticmethod(place_qsa_hisparse_cache)

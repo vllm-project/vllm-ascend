@@ -33,6 +33,7 @@ from vllm_ascend.attention.kv_cache_interface import (
     AscendMLAAttentionSpec,
     get_kv_cache_compression_ratio,
 )
+from vllm_ascend.models.glm5next import get_cache_reuse_policy
 from vllm_ascend.models.glm5next.kv_cache import KpoolTailManager, is_glm5_next_cache_spec
 
 
@@ -445,6 +446,8 @@ def get_glm5_next_kv_cache_config(
 
 
 class Glm5NextCacheMixin:
+    get_ascend_cache_reuse_policy = staticmethod(get_cache_reuse_policy)
+
     supports_ascend_hisparse_grouping = True
 
     @classmethod

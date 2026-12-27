@@ -20,9 +20,6 @@ def __getattr__(name: str):
     return getattr(import_module(module, __name__), name)
 
 
-CACHE_REUSE_MODEL_TYPES = ("qwen4_exp", "qwen4_exp_text")
-
-
 def get_cache_reuse_policy():
     from .cache_reuse import QWEN4_EXP_CACHE_REUSE_POLICY
 

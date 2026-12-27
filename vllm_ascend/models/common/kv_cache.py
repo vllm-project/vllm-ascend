@@ -11,6 +11,7 @@ from vllm.config import VllmConfig
 if TYPE_CHECKING:
     from vllm.model_executor.models.interfaces import SupportsKVCacheGrouping
 
+    from vllm_ascend.core.kv_cache_protocols import CacheReuseProvider
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
         CacheReusePolicy,
     )
@@ -43,13 +44,15 @@ def supports_bounded_replay(model_config: Any) -> bool:
 
 
 def get_cache_reuse_policy(vllm_config: VllmConfig) -> CacheReusePolicy | None:
-    """Read lightweight package declarations before loading the selected policy."""
-    from vllm_ascend.models import deepseek_v4, glm5next, kimi_k3, qwen4_exp
+    """Resolve reuse independently of grouping, only for shared-buffer planning.
 
-    text_config = getattr(vllm_config.model_config, "hf_text_config", None)
-    model_type = getattr(text_config, "model_type", None)
-    if isinstance(model_type, str):
-        for package in (deepseek_v4, glm5next, kimi_k3, qwen4_exp):
-            if model_type in package.CACHE_REUSE_MODEL_TYPES:
-                return package.get_cache_reuse_policy()
-    return None
+    Use the same registry and target architectures as Core, including model
+    overrides. A text model type alone cannot identify the selected wrapper.
+    """
+    model = getattr(vllm_config, "model_config", None)
+    architectures = getattr(model, "architectures", None)
+    if not architectures:
+        return None
+    model_cls, _ = model.registry.resolve_model_cls(architectures, model)
+    provider: CacheReuseProvider | None = getattr(model_cls, "get_ascend_cache_reuse_policy", None)
+    return provider() if provider is not None else None

@@ -15,7 +15,7 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests import kv_cache_utils as cache_storage
 from tests.kv_cache_utils import allocate_cache
-from tests.ut.kvpp_utils import make_layer_cache_configs
+from tests.ut.kvpp_utils import cache_model_config, make_layer_cache_configs
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
@@ -30,6 +30,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     get_layerwise_reuse_backing_bytes,
 )
 from vllm_ascend.distributed.kv_transfer.utils import utils as transfer_utils
+from vllm_ascend.models.deepseek_mtp import AscendGlmMoeDsaForCausalLM
 
 
 @pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.bfloat16], ids=["fp8_c8", "bf16"])
@@ -49,11 +50,11 @@ def test_glm_dsa_reuses_mla_and_indexer_and_preserves_views(monkeypatch, dtype):
     )
     runtime = SimpleNamespace(
         additional_config={},
-        model_config=SimpleNamespace(
+        model_config=cache_model_config(
+            AscendGlmMoeDsaForCausalLM,
             hf_config=text_config,
             hf_text_config=text_config,
             use_mla=True,
-            supports_kv_cache_grouping=False,
             get_total_num_hidden_layers=lambda: text_config.num_hidden_layers,
         ),
         cache_config=SimpleNamespace(

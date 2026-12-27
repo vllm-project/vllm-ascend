@@ -12,6 +12,8 @@ from vllm.v1.core.kv_cache_planning import (
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheLayerConfig, MambaSpec
 
+from vllm_ascend.models.kimi_k3 import get_cache_reuse_policy
+
 _KIMI_K3_TARGET_LAYER_PREFIX = "language_model.model.layers."
 _KIMI_K3_DRAFT_LAYER_PREFIX = "model.layers."
 
@@ -85,6 +87,8 @@ def _get_kimi_k3_dspark_mixed_kv_cache_groups(
 
 
 class KimiK3CacheMixin:
+    get_ascend_cache_reuse_policy = staticmethod(get_cache_reuse_policy)
+
     supports_ascend_hisparse_grouping = True
 
     @classmethod

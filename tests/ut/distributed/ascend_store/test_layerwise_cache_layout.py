@@ -38,6 +38,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     get_layerwise_reuse_layout,
     get_physical_layer_index,
 )
+from vllm_ascend.models import deepseek_v4, glm5next, kimi_k3
 
 
 def _group(names, spec, manager_cls=FullAttentionManager, **params):
@@ -61,11 +62,15 @@ def _native_config(groups, num_blocks=3):
     )
 
 
-def _runtime(num_layers, num_buffers, model_type="glm5_next_text", **extra):
+def _runtime(num_layers, num_buffers, package=glm5next, **extra):
+    class Target:
+        get_ascend_cache_reuse_policy = staticmethod(package.get_cache_reuse_policy)
+
     return SimpleNamespace(
         model_config=SimpleNamespace(
             get_total_num_hidden_layers=lambda: num_layers,
-            hf_text_config=SimpleNamespace(model_type=model_type),
+            architectures=["Target"],
+            registry=SimpleNamespace(resolve_model_cls=lambda *_: (Target, "Target")),
         ),
         cache_config=SimpleNamespace(num_gpu_blocks_override=None),
         kv_transfer_config=KVTransferConfig(
@@ -98,7 +103,9 @@ def test_default_layout_keeps_native_buffers():
     assert settings.independent_layers == [0]
     names = [f"model.layers.{index}.self_attn" for index in range(27)]
     config = _native_config([_group(names, _attention_spec())])
-    assert plan_layerwise_cache_reuse(config, _runtime(27, None)) is None
+    runtime = _runtime(27, None)
+    runtime.model_config.registry.resolve_model_cls = lambda *_: pytest.fail("reuse disabled")
+    assert plan_layerwise_cache_reuse(config, runtime) is None
 
 
 def test_reuse_layout_matches_round_robin_buffer_assignments():
@@ -234,30 +241,24 @@ def test_pp_stage_uses_global_independent_layers():
 
 
 @pytest.mark.parametrize("num_buffers", [None, 6])
-@pytest.mark.parametrize("model_type", ["glm5_next_text", "deepseek_v4"])
-def test_no_reuse_preserves_native_descriptors(num_buffers, model_type):
+@pytest.mark.parametrize("package", [glm5next, deepseek_v4])
+def test_no_reuse_preserves_native_descriptors(num_buffers, package):
     state = MambaSpec(block_size=2, shapes=((4,),), dtypes=(torch.int8,))
     names = [f"model.layers.{index}.state" for index in range(6)]
     config = _native_config([_group(names, state, MambaManager, enable_prefix_caching=True)])
     original_tensors = tuple(config.kv_cache_tensors)
-    assert plan_layerwise_cache_reuse(config, _runtime(6, num_buffers, model_type)) is None
+    assert plan_layerwise_cache_reuse(config, _runtime(6, num_buffers, package)) is None
     assert tuple(config.kv_cache_tensors) == original_tensors
 
 
-@pytest.mark.parametrize("model_type", ["glm5_next", "glm5_next_text", "glm_moe_dsa"])
-def test_glm_aliases_share_reuse_policy(model_type):
-    from vllm_ascend.models.glm5next.cache_reuse import GLM_CACHE_REUSE_POLICY
-
-    assert get_cache_reuse_policy(_runtime(24, 3, model_type=model_type)) is GLM_CACHE_REUSE_POLICY
-
-
-@pytest.mark.parametrize("model_type", [None, "unknown", "deepseek_v41"])
-def test_unregistered_model_has_no_reuse_policy(model_type):
-    assert get_cache_reuse_policy(_runtime(24, 3, model_type=model_type)) is None
+@pytest.mark.parametrize("model_type", [None, "unknown", "deepseek_v41", "glm5_next"])
+def test_text_type_alone_cannot_enable_reuse(model_type):
+    model = SimpleNamespace(hf_text_config=SimpleNamespace(model_type=model_type))
+    assert get_cache_reuse_policy(SimpleNamespace(model_config=model)) is None
 
 
 def test_v4_swa_reuse_requires_an_explicit_layout_rule():
-    policy = get_cache_reuse_policy(_runtime(24, 3, model_type="deepseek_v4"))
+    policy = get_cache_reuse_policy(_runtime(24, 3, deepseek_v4))
     assert policy is not None
     swa = AscendSlidingWindowMLASpec(
         block_size=128, num_kv_heads=1, head_size=512, dtype=torch.bfloat16, sliding_window=128
@@ -268,7 +269,7 @@ def test_v4_swa_reuse_requires_an_explicit_layout_rule():
 
 
 def test_kimi_k3_reuse_policy():
-    policy = get_cache_reuse_policy(_runtime(24, 3, model_type="kimi_linear"))
+    policy = get_cache_reuse_policy(_runtime(24, 3, kimi_k3))
     assert policy is not None
     assert policy.supported_backends == ("memcache",)
     mla = MLAAttentionSpec(block_size=2, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
@@ -289,7 +290,7 @@ def test_kimi_k3_rotates_mla_and_kda_but_keeps_layer_zero_and_draft_resident():
     draft = "model.layers.24.self_attn.attn"
     groups = [_group([*attention, draft], mla)]
     groups.extend(_group(layers[i::4], kda, MambaManager, enable_prefix_caching=True) for i in range(3))
-    layout = plan_layerwise_cache_reuse(_native_config(groups), _runtime(24, 3, model_type="kimi_linear"))
+    layout = plan_layerwise_cache_reuse(_native_config(groups), _runtime(24, 3, kimi_k3))
 
     assert layout is not None
     assert layout.draft_entry_names == {draft}

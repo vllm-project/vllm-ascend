@@ -13,6 +13,7 @@ from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheLayerConfig, KVCacheTensor
 
 from vllm_ascend.attention.kv_cache_interface import AscendSlidingWindowMLASpec
+from vllm_ascend.models.deepseek_v4 import get_cache_reuse_policy
 from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
 
@@ -154,6 +155,8 @@ def place_deepseek_v4_cache(
 
 
 class DeepseekV4CacheMixin:
+    get_ascend_cache_reuse_policy = staticmethod(get_cache_reuse_policy)
+
     @classmethod
     def get_kv_cache_groups(cls, vllm_config, layer_configs):
         from vllm.v1.core.kv_cache_planning import get_kv_cache_groups

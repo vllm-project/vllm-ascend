@@ -1,4 +1,5 @@
-CACHE_REUSE_MODEL_TYPES = ("deepseek_v4",)
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 
 
 def get_cache_reuse_policy():
