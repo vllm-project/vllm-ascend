@@ -63,6 +63,28 @@ llm = LLM(
 )
 ```
 
+## CPU Quota and OpenMP Threads
+
+When running in a container limited by a CFS CPU quota (for example
+`docker run --cpus=16` or a Kubernetes CPU limit),
+`/proc/self/status` `Cpus_allowed_list` and `os.cpu_count()` may still report
+the host's CPU topology. Unbounded OpenMP thread pools then oversubscribe the
+quota and increase thread preemption, which can noticeably degrade prefill
+latency.
+
+vLLM Ascend automatically sets `OMP_NUM_THREADS` to the floor of the effective
+cgroup CPU quota (cgroup v2 `cpu.max` or v1 `cpu.cfs_quota_us` /
+`cpu.cfs_period_us`), taking the tightest quota along the process's cgroup
+hierarchy. This happens at plugin import time, before engine-core and worker
+processes start, and the value is also applied to an already-loaded PyTorch
+runtime via `torch.set_num_threads`.
+
+- If `OMP_NUM_THREADS` is already set, its value is always respected.
+- If no valid CPU quota is available (for example on bare metal or non-Linux
+  systems), `OMP_NUM_THREADS` is left untouched.
+- The log message `OMP_NUM_THREADS auto-configured to <N> from cgroup CPU quota`
+  confirms the detected value.
+
 ## Requirements
 
 Official vllm-ascend images have already included `util-linux` and `procps` /

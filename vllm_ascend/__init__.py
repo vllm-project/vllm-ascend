@@ -19,6 +19,16 @@ import importlib.util
 import sys
 from types import ModuleType
 
+from vllm_ascend.omp_config import (
+    apply_auto_omp_threads_to_torch,
+    auto_configured_omp_threads,
+    configure_omp_threads_from_cgroup,
+)
+
+# Cap OpenMP threads by the cgroup CPU quota before engine/worker processes
+# start. No-op when no usable quota is found or OMP_NUM_THREADS is already set.
+configure_omp_threads_from_cgroup()
+
 _triton_available = importlib.util.find_spec("triton") is not None
 
 try:
@@ -72,6 +82,12 @@ def _ensure_global_patch():
 def register():
     """Register the NPU platform."""
 
+    apply_auto_omp_threads_to_torch()
+    threads = auto_configured_omp_threads()
+    if threads is not None:
+        from vllm.logger import logger
+
+        logger.info("OMP_NUM_THREADS auto-configured to %d from cgroup CPU quota", threads)
     return "vllm_ascend.platform.NPUPlatform"
 
 
