@@ -1,21 +1,29 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
-"""Memcache KV-pool A/B watch for Qwen3.8-27B W8A8-MXFP8 TP2 on A5.
+"""Memcache KV-pool A/B watch for Qwen3.8-27B W8A8-MXFP8 TP1 on A5.
 
 The A3 Qwen3.8-27B memcache case runs on the A3 ``device_sdma`` plane; on A5
 the memcache backend targets the in-board UB fabric (``device_urma``) with the
-board-wide full mesh selected by ``TEST_MF_TRANSPORT_FULL_MESH=1``. Two engines
-provide the peer pair the A5 full-mesh LocalService setup needs.
+board-wide full mesh selected by ``TEST_MF_TRANSPORT_FULL_MESH=1``.
+
+The pool leg also enables the UBS IO third tier on a local directory file
+backend (``ubsio.underfs.file_system_type=local`` with ``root_path``), then
+checks that evicted blocks are flushed under that directory and rewarmed when
+the earlier prompt is read back after a local prefix-cache reset.
 """
 
 from __future__ import annotations
 
 import os
+import shutil
+import time
 from contextlib import ExitStack, contextmanager
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
 import pytest
+import requests
 from transformers import AutoTokenizer
 from vllm import SamplingParams
 from vllm.utils.network_utils import get_open_port
@@ -25,17 +33,20 @@ from tests.e2e.common.single_node.kv_pool_runtime import SingleNodeMemcacheManag
 from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
 from tests.e2e.pull_request.kv_pool_watch import (
     POOL_SECRET,
+    assert_hit_tokens_at_least,
     build_pool_accuracy_prompt,
     expected_pool_hit_tokens,
     extract_pool_answer,
+    reset_local_prefix_cache,
     resolve_model_path,
     run_pool_ab,
     run_pool_hit_sequence,
+    snapshot_metrics,
 )
 
 MODEL = "Eco-Tech/Qwen3.8-27B-w8a8-mxfp8"
-TP_SIZE = 2
-# The A5 TP2 checkpoint reports hash/LCM granularity 896.
+TP_SIZE = 1
+# The A5 TP1 checkpoint reports hash/LCM granularity 896.
 CACHE_ALIGNMENT_TOKENS = 896
 ACCURACY_PROMPT_TOKENS = 64 * 1024 + 4
 PERF_PROMPT_TOKENS = 64 * 1024
@@ -47,11 +58,16 @@ BOUNDARY_REQUESTS = 8
 BOUNDARY_PROMPT_HEADROOM = 16
 BOUNDARY_OUTPUT_TOKENS = 64
 BOUNDARY_OUTPUT_STEP = 8
-CASE_NAME = "qwen38_27b_tp2_memcache_a5"
+CASE_NAME = "qwen38_27b_tp1_memcache_file_a5"
+MEMCACHE_DRAM_SIZE = "16GB"
+UBSIO_MEM_SIZE_GB = 10
+TIER3_DRAIN_TIMEOUT_S = 120
+METRICS_PORT = get_open_port()
 
 POOL_KV_TRANSFER_CONFIG = {
     "kv_connector": "AscendStoreConnector",
     "kv_role": "kv_both",
+    "kv_load_failure_policy": "fail",
     "kv_connector_extra_config": {
         "backend": "memcache",
         "lookup_rpc_port": "1",
@@ -60,25 +76,33 @@ POOL_KV_TRANSFER_CONFIG = {
 }
 
 
-def _build_memcache_pool_config() -> MemcacheKVPoolConfig:
+def _build_memcache_pool_config(underfs_root: str) -> MemcacheKVPoolConfig:
     return MemcacheKVPoolConfig(
         meta_service_port=get_open_port(),
         config_store_port=get_open_port(),
         config={
-            "meta": {"ock.mmc.log_level": "error"},
+            "meta": {
+                "ock.mmc.log_level": "info",
+                "ock.mmc.meta_service.metrics_url": f"http://127.0.0.1:{METRICS_PORT}",
+            },
             "local": {
-                "ock.mmc.log_level": "error",
+                "ock.mmc.log_level": "info",
                 "ock.mmc.local_service.world_size": 256,
                 # A5 targets the UB path; device_sdma is A3-only.
                 "ock.mmc.local_service.protocol": "device_urma",
-                "ock.mmc.local_service.dram.size": "15GB",
+                "ock.mmc.local_service.dram.size": MEMCACHE_DRAM_SIZE,
+                # Third tier: UBS IO local-directory file backend (UnderFS).
+                "ock.mmc.local_service.storage.enabled": True,
+                "ubsio.mem.size_in_gb": UBSIO_MEM_SIZE_GB,
+                "ubsio.underfs.file_system_type": "local",
+                "ubsio.underfs.root_path": underfs_root,
             },
         },
     )
 
 
 @contextmanager
-def _leg(use_pool: bool, case_name: str):
+def _leg(use_pool: bool, case_name: str, underfs_root: str):
     """Leg A enables the memcache pool; leg B keeps everything else identical."""
     with ExitStack() as stack:
         kwargs: dict[str, Any] = {
@@ -86,7 +110,6 @@ def _leg(use_pool: bool, case_name: str):
             "dtype": "bfloat16",
             "quantization": "ascend",
             "language_model_only": True,
-            "distributed_executor_backend": "mp",
             "gpu_memory_utilization": 0.85,
             "max_model_len": MAX_MODEL_LEN,
             "max_num_seqs": CONCURRENCY,
@@ -104,11 +127,50 @@ def _leg(use_pool: bool, case_name: str):
             },
         }
         if use_pool:
-            pool = stack.enter_context(SingleNodeMemcacheManager(_build_memcache_pool_config(), case_name))
+            pool = stack.enter_context(SingleNodeMemcacheManager(_build_memcache_pool_config(underfs_root), case_name))
             stack.enter_context(patch.dict(os.environ, pool.server_envs))
             kwargs["kv_transfer_config"] = POOL_KV_TRANSFER_CONFIG
         print(f"[kv_pool_leg] {case_name} pool={use_pool}", flush=True)
         yield stack.enter_context(VllmRunner(MODEL, **kwargs))
+
+
+def _read_memcache_metrics() -> dict[str, float]:
+    response = requests.get(f"http://127.0.0.1:{METRICS_PORT}/metrics", timeout=30)
+    response.raise_for_status()
+    values: dict[str, float] = {}
+    for line in response.text.splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        name, _, value = line.rpartition(" ")
+        try:
+            values[name.strip()] = float(value)
+        except ValueError:
+            continue
+    return values
+
+
+def _metric(metrics: dict[str, float], *names: str) -> float:
+    for name in names:
+        if name in metrics:
+            return metrics[name]
+    return 0.0
+
+
+def _delta(before: dict[str, float], after: dict[str, float], *names: str) -> float:
+    return _metric(after, *names) - _metric(before, *names)
+
+
+def _underfs_files(root: str) -> tuple[int, int]:
+    file_count = 0
+    total_bytes = 0
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for filename in filenames:
+            try:
+                total_bytes += os.path.getsize(os.path.join(dirpath, filename))
+            except OSError:
+                continue
+            file_count += 1
+    return file_count, total_bytes
 
 
 @pytest.mark.e2e_model(MODEL)
@@ -138,7 +200,9 @@ def _leg(use_pool: bool, case_name: str):
     },
 )
 @wait_until_npu_memory_free(target_free_percentage=0.8)
-def test_qwen38_27b_w8a8_mxfp8_memcache_pool_ab_a5() -> None:
+def test_qwen38_27b_w8a8_mxfp8_memcache_file_tier3_a5(tmp_path: Path) -> None:
+    underfs_root = str(tmp_path / "underfs")
+    os.makedirs(underfs_root, exist_ok=True)
     tokenizer = AutoTokenizer.from_pretrained(resolve_model_path(MODEL), trust_remote_code=True)
     prompt_ids = build_pool_accuracy_prompt(tokenizer, ACCURACY_PROMPT_TOKENS, MAX_MODEL_LEN)
     state: dict[str, Any] = {}
@@ -196,23 +260,87 @@ def test_qwen38_27b_w8a8_mxfp8_memcache_pool_ab_a5() -> None:
             reset_local_cache=True,
             check_output=True,
             answer_secret=POOL_SECRET,
-            tag="qwen38-a5-memcache",
+            tag="qwen38-a5-memcache-file",
         )
+        state["expected_tokens"] = summary["hit_outputs"][0]
         summary["hit_outputs"] = summary["hit_outputs"][:1]
         return summary
 
-    run_pool_ab(
-        case_name=CASE_NAME,
-        pool_first=True,
-        build_leg=_leg,
-        accuracy=accuracy,
-        hit=hit,
-        prompt_ids=prompt_ids,
-        token_identity=True,
-        perf_prompt_tokens=PERF_PROMPT_TOKENS,
-        perf_shared_tokens=PERF_SHARED_TOKENS,
-        perf_seed_block_tokens=CACHE_ALIGNMENT_TOKENS,
-        perf_reset_local=True,
-        perf_seed_concurrency=True,
-        perf_assert_equal_hits=True,
-    )
+    def verify_tier3(runner: Any) -> None:
+        expected_hits = expected_pool_hit_tokens(len(prompt_ids), CACHE_ALIGNMENT_TOKENS)
+        deadline = time.monotonic() + TIER3_DRAIN_TIMEOUT_S
+        metrics = _read_memcache_metrics()
+        flush_bytes = _metric(metrics, "memcache_flush_bytes_total")
+        file_count, bytes_on_disk = _underfs_files(underfs_root)
+        while time.monotonic() < deadline and (flush_bytes <= 0 or bytes_on_disk <= 0 or file_count <= 0):
+            time.sleep(5)
+            metrics = _read_memcache_metrics()
+            flush_bytes = _metric(metrics, "memcache_flush_bytes_total")
+            file_count, bytes_on_disk = _underfs_files(underfs_root)
+        flush_blobs = _metric(metrics, "memcache_flush_blobs_total")
+        evictions = _metric(metrics, "memcache_evict_operations_total")
+        assert flush_bytes > 0 and flush_blobs > 0, (
+            f"tier3 flush failed: memcache_flush_bytes_total={flush_bytes}, "
+            f"memcache_flush_blobs_total={flush_blobs}, evictions={evictions}"
+        )
+        assert file_count > 0 and bytes_on_disk > 0, (
+            f"tier3 UnderFS directory {underfs_root} has no flushed data: files={file_count}, bytes={bytes_on_disk}"
+        )
+        print(
+            f"[kv_pool_tier3] case={CASE_NAME} flush_bytes={flush_bytes:.0f} flush_blobs={flush_blobs:.0f} "
+            f"evictions={evictions:.0f} files={file_count} bytes={bytes_on_disk}",
+            flush=True,
+        )
+
+        reset_local_prefix_cache(runner)
+        before_memcache = _read_memcache_metrics()
+        before_pool = snapshot_metrics(runner)
+        outputs = runner.generate_greedy([prompt_ids], MAX_OUTPUT_TOKENS)
+        after_memcache = _read_memcache_metrics()
+        after_pool = snapshot_metrics(runner)
+        hits = assert_hit_tokens_at_least(
+            before_pool,
+            after_pool,
+            minimum=expected_hits,
+            tag=f"{CASE_NAME} tier3-readback",
+        )
+        answer = extract_pool_answer(outputs[0][1])
+        assert answer == POOL_SECRET, f"tier3 readback answer mismatch: {answer!r}"
+        assert list(outputs[0][0]) == state["expected_tokens"], "tier3 readback tokens differ from cold hit outputs"
+        rewarm_delta = _delta(before_memcache, after_memcache, "memcache_rewarm_total")
+        rewarm_bytes = _delta(before_memcache, after_memcache, "memcache_rewarm_bytes_total")
+        ssd_hits = _delta(before_memcache, after_memcache, "memcache_get_hits_ssd_total")
+        rewarm_failures = _delta(before_memcache, after_memcache, "memcache_rewarm_failed_total")
+        assert rewarm_delta > 0 or ssd_hits > 0, (
+            f"tier3 readback did not rewarm from the UnderFS file backend: "
+            f"rewarm={rewarm_delta}, ssd_hits={ssd_hits}, hits={hits}"
+        )
+        assert rewarm_bytes > 0 or ssd_hits > 0, (
+            f"tier3 readback rewarmed no bytes: rewarm_bytes={rewarm_bytes}, ssd_hits={ssd_hits}"
+        )
+        assert rewarm_failures == 0, f"tier3 readback had failed rewarm operations: {rewarm_failures}"
+        print(
+            f"[kv_pool_tier3] case={CASE_NAME} readback_hits={hits:.0f} rewarm+{rewarm_delta:.0f} "
+            f"rewarm_bytes+{rewarm_bytes:.0f} ssd_hits+{ssd_hits:.0f} answer={answer}",
+            flush=True,
+        )
+
+    try:
+        run_pool_ab(
+            case_name=CASE_NAME,
+            pool_first=True,
+            build_leg=lambda use_pool, leg_name: _leg(use_pool, leg_name, underfs_root),
+            accuracy=accuracy,
+            hit=hit,
+            prompt_ids=prompt_ids,
+            token_identity=True,
+            perf_prompt_tokens=PERF_PROMPT_TOKENS,
+            perf_shared_tokens=PERF_SHARED_TOKENS,
+            perf_seed_block_tokens=CACHE_ALIGNMENT_TOKENS,
+            perf_reset_local=True,
+            perf_seed_concurrency=True,
+            perf_assert_equal_hits=True,
+            after_perf=verify_tier3,
+        )
+    finally:
+        shutil.rmtree(underfs_root, ignore_errors=True)
