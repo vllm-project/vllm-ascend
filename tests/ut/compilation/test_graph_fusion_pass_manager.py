@@ -121,6 +121,10 @@ class TestGraphFusionPassManagerConfig(TestBase):
                 vllm_config.model_config = MagicMock(dtype=torch.bfloat16)
                 vllm_config.model_config.hf_text_config = SimpleNamespace()
                 vllm_config.parallel_config.enable_expert_parallel = True
+                # use_cann_megamoe() derives the EP size from the config
+                # (world_size_across_dp // pipeline_parallel_size), so drive
+                # the subTest EP size from the config, not get_ep_group().
+                vllm_config.parallel_config.world_size = ep_world_size
                 vllm_config.additional_config = {
                     "enable_fused_mc2": fused_mc2,
                     "ascend_compilation_config": {
@@ -161,10 +165,6 @@ class TestGraphFusionPassManagerConfig(TestBase):
                     patch(
                         "vllm_ascend.ascend_forward_context.is_moe_model",
                         return_value=True,
-                    ),
-                    patch(
-                        "vllm_ascend.ascend_forward_context.get_ep_group",
-                        return_value=SimpleNamespace(world_size=ep_world_size),
                     ),
                     patch(
                         "vllm_ascend.compilation.passes.mm_reduce_scatter_fusion_pass.get_tensor_model_parallel_world_size",

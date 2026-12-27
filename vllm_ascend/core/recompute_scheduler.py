@@ -24,6 +24,7 @@ from typing import Any
 
 from vllm.config import SchedulerConfig, VllmConfig
 from vllm.logger import logger
+from vllm.outputs import RequestError
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.interface import PauseState
@@ -42,12 +43,13 @@ from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.utils import record_function_or_nullcontext
 
+from vllm_ascend.ascend_forward_context import prefill_mc2_token_capacity, use_cann_megamoe
 from vllm_ascend.core.dyntra_lb_scheduler import (
     DyntraLBPolicyMixin,
     print_scheduler_summary,
 )
 from vllm_ascend.core.scheduler_output import make_cached_request_data, take_step_cache_operations
-from vllm_ascend.utils import get_ascend_config, vllm_version_is
+from vllm_ascend.utils import get_ascend_config, is_decoder_append_prefill_scheduler, is_moe_model, vllm_version_is
 
 
 @dataclass
@@ -83,6 +85,36 @@ class RecomputeSchedulerOutput(SchedulerOutput):
     recomputed_reqs: list[RecomputeReqInfo] | None = None
 
 
+def _breaks_decode_only_collective(
+    remaining_tokens: int,
+    mc2_capacity: int | None,
+    max_step_tokens: int,
+) -> bool:
+    """Whether a request's remaining local prefill can never be scheduled safely.
+
+    On a consumer-only node the decode ranks of an EP group run the
+    small-batch MC2 collective, so a locally-prefilled request is safe only
+    while every step it creates still selects that same collective. The
+    last prompt token (``remaining_tokens == 1``) joins the decode graph,
+    so it is always safe. Larger local prefills are safe only while prefill
+    stays in MC2 (``mc2_capacity`` set) and the largest chunk a single step
+    can take — ``min(remaining_tokens, max_step_tokens)`` — still fits the
+    capacity: chunked prefill spreads the rest over later steps, each within
+    the capacity. Past the capacity the rank selects the large-batch
+    collective (AllToAllV or AllGather) while its decode-only peers select
+    MC2, hanging HCCL.
+
+    A step that is already too full for the request is the caller's separate
+    check against the same capacity: it compares what this step would
+    actually schedule, not the whole remaining prompt.
+    """
+    if remaining_tokens <= 1:
+        return False
+    if mc2_capacity is None:
+        return True
+    return min(remaining_tokens, max_step_tokens) > mc2_capacity
+
+
 class RecomputeScheduler(Scheduler):
     """Use vLLM scheduling with best-effort decode-side preemption offload.
 
@@ -93,6 +125,13 @@ class RecomputeScheduler(Scheduler):
     """
 
     prefill_capacity_bound: bool
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        # Filled by schedule() for waiting requests whose remaining local
+        # prefill would break the decode-only collective; drained as request
+        # errors in update_from_output().
+        self._unprefilled_error_reqs: dict[str, RequestError] = {}
 
     def _is_pending_decoder_cache_rejection(self, request: Request) -> bool:
         """Hook for requests awaiting decoder-local cache-rejection output."""
@@ -572,6 +611,41 @@ class RecomputeScheduler(Scheduler):
             assert len(scheduled_loras) <= self.lora_config.max_loras
 
         stopped_on_kv = bool(preempted_reqs or self._recomputed_reqs)
+        # PD-disagg deadlock guard is armed on consumer-only instances whose
+        # decode ranks share an EP group: with the recompute scheduler's
+        # DP-coordination skip, a locally-prefilled request would issue a
+        # different MoE collective than the decode-only ranks and hang HCCL
+        # (see the guard in the waiting-request loop below).
+        reject_local_prefill = (
+            self.vllm_config.kv_transfer_config is not None
+            and self.vllm_config.kv_transfer_config.kv_role == "kv_consumer"
+            and self.vllm_config.parallel_config.enable_expert_parallel
+            and self.vllm_config.parallel_config.data_parallel_size > 1
+            and is_moe_model(self.vllm_config)
+            and get_ascend_config().scheduler_config.recompute_scheduler_enable
+            and not getattr(get_ascend_config().scheduler_config, "decoder_append_prefill_enable", False)
+            and not is_decoder_append_prefill_scheduler(getattr(self.scheduler_config, "scheduler_cls", None))
+        )
+        # The capacity gate mirrors the worker-side capacity sizing
+        # (set_mc2_tokens_capacity: use_scheduler_capacity =
+        # enable_prefill_mc2 or use_mega_moe). MegaMoe sizes its symmetric
+        # buffer to the scheduler capacity and fails hard (no AllToAll
+        # fallback) when a batch exceeds it, so the guard must use the same
+        # value to decide which local-prefill chunks are safe to admit.
+        prefill_mc2_capacity = (
+            prefill_mc2_token_capacity(self.vllm_config, self.max_num_running_reqs)
+            if reject_local_prefill and (get_ascend_config().enable_prefill_mc2 or use_cann_megamoe(self.vllm_config))
+            else None
+        )
+        # Largest local-prefill chunk a single step can hand a request: a
+        # fresh step's token budget, tightened by the long-prefill chunk
+        # threshold when configured.
+        fresh_step_budget = min(self.max_num_scheduled_tokens, input_budget - draft_slots)
+        local_prefill_chunk_limit = fresh_step_budget
+        if self.scheduler_config.long_prefill_token_threshold > 0:
+            local_prefill_chunk_limit = min(
+                local_prefill_chunk_limit, self.scheduler_config.long_prefill_token_threshold
+            )
         # Next, schedule the WAITING requests.
         if not preempted_reqs and not self._recomputed_reqs and self._pause_state == PauseState.UNPAUSED:
             step_skipped_waiting: deque[Request] = deque()
@@ -756,6 +830,63 @@ class RecomputeScheduler(Scheduler):
                 encoder_evictions = []
                 new_encoder_compute_budget = encoder_compute_budget
                 pad_spec_decode = False
+
+                # PD-disagg deadlock guard: reject a request whose remaining
+                # tokens would run as local prefill that would cross the MC2
+                # capacity — either because no single step can keep its chunk
+                # inside the capacity, or because this step's token total is
+                # already too close to it. KV matching above already accounted
+                # for the local prefix cache and connector-supplied tokens
+                # (metadata-less store fills included), so what remains here
+                # is exactly the local work; requests with a pending async KV
+                # load are parked below, never rejected. Reject for the router
+                # to resend via P. Within the documented prefill-MC2 contract
+                # (max_num_batched_tokens <= tp_size * 512) the token budget
+                # already keeps every step inside the capacity, so these
+                # checks only fire when mnbt outgrew the per-rank MC2 limit.
+                remaining_tokens = request.num_tokens - num_computed_tokens
+                if (
+                    reject_local_prefill
+                    and remaining_tokens > 1
+                    and not load_kv_async
+                    and request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
+                ):
+                    # Chunk this step would actually schedule for the request:
+                    # the remaining tokens clamped by this step's budget and
+                    # the long-prefill threshold.
+                    step_chunk = min(remaining_tokens, token_budget, local_prefill_chunk_limit)
+                    if _breaks_decode_only_collective(
+                        remaining_tokens,
+                        prefill_mc2_capacity,
+                        local_prefill_chunk_limit,
+                    ) or (
+                        prefill_mc2_capacity is not None
+                        and self.max_num_scheduled_tokens - token_budget + step_chunk > prefill_mc2_capacity
+                    ):
+                        self._unprefilled_error_reqs[request_id] = RequestError(
+                            code="validation_error",
+                            message=(
+                                "Request requires local prefill on a decode-only "
+                                "(kv_consumer) instance, which cannot run here with "
+                                "expert parallelism. Route the request through a "
+                                "prefill instance and retry."
+                            ),
+                        )
+                        logger.warning(
+                            "[D_LOCAL_PREFILL_REJECTED] dp=%s request_id=%s prompt_len=%d "
+                            "computed_tokens=%d remaining_tokens=%d mc2_capacity=%s "
+                            "chunk_limit=%d: rejecting a request whose local prefill "
+                            "would cross the MC2 capacity.",
+                            self.vllm_config.parallel_config.data_parallel_rank,
+                            request_id,
+                            request.num_prompt_tokens,
+                            num_computed_tokens,
+                            remaining_tokens,
+                            prefill_mc2_capacity,
+                            local_prefill_chunk_limit,
+                        )
+                        skip_request(request_queue)
+                        continue
 
                 if load_kv_async:
                     # KVTransfer: loading remote KV, do not allocate for new work.
@@ -1024,20 +1155,6 @@ class RecomputeScheduler(Scheduler):
                     request.record_event(EngineCoreEventType.SCHEDULED, scheduled_timestamp)
                 if request.status == RequestStatus.WAITING:
                     scheduled_new_reqs.append(request)
-                    if (
-                        self.vllm_config.kv_transfer_config is not None
-                        and self.vllm_config.kv_transfer_config.kv_role == "kv_consumer"
-                        and not request.kv_transfer_params
-                    ):
-                        logger.warning(
-                            "[D_NO_KV_TRANSFER_PARAMS] dp=%s request_id=%s prompt_len=%d: "
-                            "Request without KV transfer parameters may trigger local prefill "
-                            "on the decode node. If cross-DP synchronization is skipped, "
-                            "inconsistent MoE communication paths may cause the service to hang.",
-                            self.vllm_config.parallel_config.data_parallel_rank,
-                            request.request_id,
-                            request.num_prompt_tokens,
-                        )
                 elif request.status == RequestStatus.PREEMPTED:
                     scheduled_resumed_reqs.append(request)
                 else:
@@ -1279,6 +1396,25 @@ class RecomputeScheduler(Scheduler):
                 EngineCoreOutputs(),
             )
             client_outputs.outputs[0:0] = recomputed_outputs
+        request_errors = getattr(self, "_unprefilled_error_reqs", None)
+        if request_errors:
+            self._unprefilled_error_reqs = {}
+            error_reqs = self.finish_requests(set(request_errors), RequestStatus.FINISHED_ERROR)
+            for request in error_reqs:
+                client_outputs = outputs.setdefault(
+                    request.client_index,
+                    EngineCoreOutputs(),
+                )
+                client_outputs.outputs.append(
+                    EngineCoreOutput(
+                        request_id=request.request_id,
+                        new_token_ids=[],
+                        finish_reason=request.get_finished_reason(),
+                        events=request.take_events(),
+                        trace_headers=request.trace_headers,
+                        error=request_errors.get(request.request_id),
+                    )
+                )
         return outputs
 
 

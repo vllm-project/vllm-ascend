@@ -108,6 +108,27 @@ def draft_megamoe_requires_mxfp() -> bool:
     )
 
 
+def _ep_world_size_from_config(vllm_config: VllmConfig) -> int:
+    """EP group size derived from the resolved parallel configuration.
+
+    The EP group spans DP x PCP x TP ranks and never includes PP (each PP
+    stage owns different layers), so its size is a pure function of the
+    parallel topology. use_cann_megamoe() also runs in the EngineCore
+    (scheduler) process, which initializes no model-parallel groups, so the
+    size must come from the config rather than get_ep_group().
+    """
+    parallel_config = vllm_config.parallel_config
+    # external_launcher (verl-style) folds data_parallel_size into
+    # world_size; every other backend keeps world_size DP-free and exposes
+    # the DP-inclusive size through world_size_across_dp.
+    world_size = (
+        parallel_config.world_size
+        if parallel_config.distributed_executor_backend == "external_launcher"
+        else parallel_config.world_size_across_dp
+    )
+    return world_size // parallel_config.pipeline_parallel_size
+
+
 def use_cann_megamoe(vllm_config: VllmConfig) -> bool:
     if not is_mega_moe_supported():
         return False
@@ -125,7 +146,7 @@ def use_cann_megamoe(vllm_config: VllmConfig) -> bool:
         and get_ascend_config().enable_fused_mc2 == 1
         and model_is_moe(vllm_config)
         and vllm_config.parallel_config.enable_expert_parallel
-        and 1 < get_ep_group().world_size <= 64
+        and 1 < _ep_world_size_from_config(vllm_config) <= 64
         and getattr(vllm_config, "lora_config", None) is None
     )
 
@@ -333,13 +354,23 @@ def set_mc2_tokens_capacity(vllm_config, max_num_reqs, uniform_decode_query_len)
             )
     else:
         max_num_tokens = max_num_reqs * uniform_decode_query_len
-    tp_size = vllm_config.parallel_config.tensor_parallel_size
 
+    _mc2_tokens_capacity = _mc2_capacity_from_profile_tokens(max_num_tokens, vllm_config)
+
+
+def _mc2_capacity_from_profile_tokens(max_num_tokens: int, vllm_config: VllmConfig) -> int:
+    """Turn a profile token count into the MC2 token capacity.
+
+    Applies the per-rank operator limits shared by every capacity branch of
+    ``set_mc2_tokens_capacity``.
+    """
+    ascend_config = get_ascend_config()
+    tp_size = vllm_config.parallel_config.tensor_parallel_size
     # Use integer arithmetic for ceiling division.
     num_tokens_per_tp_rank = (max_num_tokens + tp_size - 1) // tp_size
     # keep the num_tokens_per_tp_rank less than fused_mc2 (mega_moe) tokens per rank limit
     if ascend_config.enable_fused_mc2:
-        if use_mega_moe:
+        if use_cann_megamoe(vllm_config):
             num_tokens_per_tp_rank = min(num_tokens_per_tp_rank, _MEGA_MOE_TOKENS_PER_RANK_LIMIT)
         else:
             num_tokens_per_tp_rank = min(num_tokens_per_tp_rank, _DISPATCH_FFN_COMBINE_TOKENS_PER_RANK_LIMIT)
@@ -347,7 +378,22 @@ def set_mc2_tokens_capacity(vllm_config, max_num_reqs, uniform_decode_query_len)
     # keep the num_tokens_per_tp_rank less than mc2 tokens per rank limit
     else:
         num_tokens_per_tp_rank = min(num_tokens_per_tp_rank, _MC2_TOKENS_PER_RANK_LIMIT)
-    _mc2_tokens_capacity = num_tokens_per_tp_rank * tp_size
+    return num_tokens_per_tp_rank * tp_size
+
+
+def prefill_mc2_token_capacity(vllm_config: VllmConfig, max_num_reqs: int) -> int:
+    """MC2 token capacity for the prefill-stays-in-MC2 configuration.
+
+    Mirrors the ``use_scheduler_capacity`` branch of ``set_mc2_tokens_capacity``
+    (``enable_prefill_mc2`` or MegaMoe) so the scheduler — which runs in a
+    different process from the model runner that owns the
+    ``_mc2_tokens_capacity`` global — computes the same capacity the workers
+    select their MoE collective against.
+    """
+    max_num_tokens = get_pcp_profile_num_tokens(
+        vllm_config, vllm_config.scheduler_config.max_num_batched_tokens, max_num_reqs
+    )
+    return _mc2_capacity_from_profile_tokens(max_num_tokens, vllm_config)
 
 
 def get_mc2_tokens_capacity():
