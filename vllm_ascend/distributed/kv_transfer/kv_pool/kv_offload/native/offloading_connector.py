@@ -37,7 +37,7 @@ from vllm.v1.kv_offload.base import (
 )
 
 from vllm_ascend.attention.kv_cache_binding import bound_component_planes
-from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec, KVCacheComponentPlanes
 from vllm_ascend.utils import get_kv_cache_tensor_layers
 
 
@@ -172,6 +172,15 @@ def _canonicalize_split_cache(
     )
     if any(size <= 0 for size in part_block_bytes):
         raise ValueError("Ascend KV cache components must be non-empty")
+
+    if isinstance(cache_parts, KVCacheComponentPlanes):
+        # Each declared plane owns its complete range. Group its kernel rows
+        # directly, without searching for a full-page alias among components.
+        if any(not part.is_contiguous() or part.shape[0] % num_blocks for part in parts):
+            raise ValueError("Component planes must contain whole, dense manager blocks.")
+        if sum(part.nbytes for part in parts) != num_blocks * unpadded_page_size_bytes:
+            raise ValueError("Component planes must cover the full unpadded cache.")
+        return tuple((part.view(num_blocks, -1).view(torch.int8), part.nbytes // num_blocks) for part in parts)
 
     # Some backends expose component views and an overlapping full-page view.
     # Verify byte coverage before dropping component views, and ensure this

@@ -492,6 +492,17 @@ def test_ascend_connector_worker_accepts_separate_kv_tensors(
     ]
 
 
+def test_native_offload_rejects_incomplete_declared_planes():
+    from vllm_ascend.attention.kv_cache_interface import KVCacheComponentPlanes
+
+    # A byte total alone cannot certify that each plane has whole block rows.
+    planes = KVCacheComponentPlanes((torch.zeros(3, 4, dtype=torch.int8), torch.zeros(5, 4, dtype=torch.int8)))
+    with pytest.raises(ValueError, match="whole, dense manager blocks"):
+        _canonicalize_split_cache(planes, num_blocks=2, unpadded_page_size_bytes=16)
+    with pytest.raises(ValueError, match="full unpadded cache"):
+        _canonicalize_split_cache(planes, num_blocks=1, unpadded_page_size_bytes=64)
+
+
 @pytest.mark.parametrize("ratio", [1, 2])
 @pytest.mark.parametrize("heads,layout", [(1, "LBNHC"), (2, "LBNHC"), (2, "LBHNC")])
 def test_native_offload_round_trip_bound_planes(monkeypatch, ratio, heads, layout):

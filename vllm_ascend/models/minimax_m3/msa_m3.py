@@ -320,7 +320,7 @@ class AscendMiniMaxM3IndexerBackend(KVCacheViewMixin, AttentionBackend):
         # SFA views include a singleton KV head. MiniMax kernels expect
         # [blocks, tokens, dim] keys and the same head-free scale layout.
         if isinstance(spec, AscendSFAIndexerCacheSpec):
-            layer.kv_cache = tuple(view.squeeze(2) for view in layer.kv_cache)
+            layer.kv_cache = type(layer.kv_cache)(view.squeeze(2) for view in layer.kv_cache)
 
     @staticmethod
     def get_name() -> str:
@@ -999,7 +999,7 @@ class AscendMiniMaxM3SparseBackend(KVCacheViewMixin, AttentionBackend):
         # GBSA consumes BNHD. Only multi-head HND needs a separate transfer
         # view. Single-head FP8 wire expects the same BNHD shape as GBSA.
         if type(spec) is AttentionSpec and views[0].shape[2] != spec.num_kv_heads:
-            layer.bind_kv_cache(tuple(view.transpose(1, 2) for view in views))
+            layer.bind_kv_cache(type(views)(view.transpose(1, 2) for view in views))
             if spec.num_kv_heads > 1:
                 layer._ascend_transfer_kv_cache = views
         else:

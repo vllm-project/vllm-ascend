@@ -291,12 +291,22 @@ def supports_component_major_mla_pd(vllm_config: VllmConfig) -> bool:
     return connector == "MooncakePullConnector"
 
 
+class KVCacheComponentPlanes(tuple[torch.Tensor, ...]):
+    """Each entry spans all blocks of one component in physical storage order.
+
+    A plain tuple can also describe components interleaved within every page.
+    Only the code that constructs whole-layer planes can declare this layout.
+    """
+
+    __slots__ = ()
+
+
 def create_contiguous_cache_component_views(
     raw_tensor: torch.Tensor,
     cache_shapes: Sequence[tuple[int, ...]],
     cache_dtypes: Sequence[torch.dtype],
     expected_size: int | None = None,
-) -> tuple[torch.Tensor, ...]:
+) -> KVCacheComponentPlanes:
     """A component-major layer is a single slot containing complete component planes."""
     shapes = [(1, *shape) for shape in cache_shapes]
     size = sum(
@@ -306,7 +316,9 @@ def create_contiguous_cache_component_views(
         size != expected_size or raw_tensor.nbytes != expected_size or not raw_tensor.is_contiguous()
     ):
         raise ValueError("Contiguous cache components require dense unpadded layer blocks.")
-    return tuple(view[0] for view in create_cache_component_views(raw_tensor, shapes, cache_dtypes, size))
+    return KVCacheComponentPlanes(
+        view[0] for view in create_cache_component_views(raw_tensor, shapes, cache_dtypes, size)
+    )
 
 
 class AscendCacheComponents(ABC):

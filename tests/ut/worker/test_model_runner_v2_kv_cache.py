@@ -13,6 +13,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu import model_runner as upstream
 
 from vllm_ascend.attention.indexer import AscendHiSparseIndexerBackend, AscendSFAIndexerCache
+from vllm_ascend.attention.kv_cache_interface import KVCacheComponentPlanes
 from vllm_ascend.patch.worker import patch_model_runner
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
@@ -570,7 +571,7 @@ def test_ascend_kv_cache_init_preserves_runner_tensors_and_exposes_split_views_t
     from vllm_ascend.worker.v2.kv_cache_init import ascend_kv_cache_init, sync_contiguous_plane_copy_views
 
     page = torch.empty((2, 1, 4, 8), dtype=torch.bfloat16)
-    split_views = page.view(2, 2, 4, 1, 4).unbind(0)
+    split_views = KVCacheComponentPlanes(page.view(2, 2, 4, 1, 4).unbind(0))
 
     class _FakeBackend:
         uses_contiguous_cache_components = True
@@ -894,6 +895,21 @@ def test_layout_policies_use_single_priority_order():
     assert names.index("deepseek_v41") < names.index("deepseek_v4")
 
 
+def test_plane_layout_is_explicit_even_when_page_views_are_dense():
+    from vllm_ascend.attention.kv_cache_binding import bound_component_planes
+    from vllm_ascend.attention.kv_cache_interface import create_contiguous_cache_component_views
+
+    # With one block, page-local K/V have exactly the same offsets and strides.
+    page = torch.zeros(1, 1, 4, 8, dtype=torch.bfloat16)
+    shapes = [(1, 4, 1, 4)] * 2
+    planes = create_contiguous_cache_component_views(page.view(1, -1), shapes, [page.dtype] * 2)
+    layer = SimpleNamespace(kv_cache=planes)
+    spec = SimpleNamespace(contiguous_cache_components=True)
+    assert bound_component_planes(layer, page, spec) is planes
+    layer.kv_cache = tuple(planes)
+    assert bound_component_planes(layer, page, spec) is None
+
+
 def test_sync_contiguous_plane_copy_views_maps_distinct_kernel_view():
     from vllm_ascend.attention.kv_cache_binding import bind_ascend_kv_caches
     from vllm_ascend.worker.v2.kv_cache_init import sync_contiguous_plane_copy_views
@@ -918,7 +934,7 @@ def test_sync_contiguous_plane_copy_views_maps_distinct_kernel_view():
 
         @staticmethod
         def bind_kv_cache(target_layer, _page, _spec, _config):
-            target_layer.kv_cache = (k_plane, s_plane)
+            target_layer.kv_cache = KVCacheComponentPlanes((k_plane, s_plane))
 
     spec = SimpleNamespace(store_on_host=False, contiguous_cache_components=True)
     layer = SimpleNamespace(

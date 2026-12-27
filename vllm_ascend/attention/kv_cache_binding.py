@@ -17,6 +17,7 @@ from vllm_ascend.attention.kv_cache_interface import (
     AscendGQASpec,
     AscendSFAIndexerCacheSpec,
     DSACacheSpec,
+    KVCacheComponentPlanes,
 )
 
 
@@ -135,23 +136,19 @@ def resolve_connector_kv_caches(
     return {**kv_caches, **resolved}
 
 
-def bound_component_planes(layer: Any, page: torch.Tensor, spec: KVCacheSpec) -> tuple[torch.Tensor, ...] | None:
-    """Return the actual layer-wide planes shared by block copy and native offload.
-
-    A layout request may fall back to strided pages at bind time. Only accept
-    dense components that partition this exact allocation in physical order.
-    """
-    if getattr(spec, "store_on_host", False) or page.ndim != 4:
-        return None
-    # Core exposes BHNC even for physical BNHC. Check the byte pitch between
-    # blocks, independent of the logical head/token permutation.
-    if page.stride(0) * page.shape[0] != page.numel():
+def bound_component_planes(layer: Any, page: torch.Tensor, spec: KVCacheSpec) -> KVCacheComponentPlanes | None:
+    """Validate the declared physical planes against the current Core allocation."""
+    if getattr(spec, "store_on_host", False):
         return None
     # MiniMax binds transposed kernel views while retaining the physical planes.
     bound = getattr(layer, "_ascend_transfer_kv_cache", None)
     if bound is None:
         bound = getattr(layer, "kv_cache", None)
-    if not isinstance(bound, tuple) or len(bound) < 2:
+    if not isinstance(bound, KVCacheComponentPlanes) or len(bound) < 2:
+        return None
+    # Core exposes BHNC even for physical BNHC. Validate the pitch and range
+    # to reject stale bindings without inferring the layout from the strides.
+    if page.ndim != 4 or page.stride(0) * page.shape[0] != page.numel():
         return None
     start = offset = page.data_ptr()
     for part in bound:
