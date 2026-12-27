@@ -11,7 +11,6 @@ from functools import lru_cache
 
 import torch
 import torch.nn.functional as F
-from vllm.config import get_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import logger
@@ -331,24 +330,19 @@ class AscendTextGatedResidual(GatedResidual):
         return combine_final(hidden_states, block_output, injection, self.hc_count)
 
 
-def _enforce_eager_active() -> bool:
-    """Return True when the active vLLM config enforces eager execution.
-
-    TextGR FRACTAL_NZ copies are only consumed inside ACLGraph warmup/capture
-    or torch.compile scopes (_hc_decomposed_scope_active). Under enforce_eager
-    (e.g., disaggregated Prefill workers), those scopes never run, so keeping
-    700+ MB of duplicate FRACTAL_NZ weights wastes KV-cache HBM.
-    """
-    try:
-        vllm_config = get_current_vllm_config()
-    except Exception:
-        return False
-    model_config = getattr(vllm_config, "model_config", None)
-    return bool(getattr(model_config, "enforce_eager", False))
-
-
 def prepare_model_textgr_weights(model: torch.nn.Module) -> None:
-    skip_nz = _enforce_eager_active()
+    # TextGR FRACTAL_NZ copies are only consumed inside ACLGraph warmup/capture
+    # or torch.compile scopes (_hc_decomposed_scope_active). Under enforce_eager
+    # (e.g., disaggregated Prefill workers), those scopes never run, so skipping
+    # duplicate FRACTAL_NZ allocation reclaims 700+ MB of KV-cache HBM.
+    skip_nz = False
+    try:
+        from vllm.config import get_current_vllm_config
+
+        model_config = getattr(get_current_vllm_config(), "model_config", None)
+        skip_nz = bool(getattr(model_config, "enforce_eager", False))
+    except Exception:
+        skip_nz = False
     nz_bytes = 0
     nz_modules = 0
     for module in model.modules():

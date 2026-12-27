@@ -35,7 +35,7 @@ class _DummyTextGR(hc_fused.AscendTextGatedResidual):
 def test_prepare_model_textgr_weights_skips_nz_under_enforce_eager() -> None:
     mod = _DummyTextGR()
     cfg = SimpleNamespace(model_config=SimpleNamespace(enforce_eager=True))
-    with patch.object(hc_fused, "get_current_vllm_config", return_value=cfg):
+    with patch("vllm.config.get_current_vllm_config", return_value=cfg):
         hc_fused.prepare_model_textgr_weights(mod)
     assert mod.prepare_weights_calls == 1
     assert mod.prepare_nz_calls == 0
@@ -46,7 +46,7 @@ def test_prepare_model_textgr_weights_skips_nz_under_enforce_eager() -> None:
 def test_prepare_model_textgr_weights_prepares_nz_when_not_eager() -> None:
     mod = _DummyTextGR()
     cfg = SimpleNamespace(model_config=SimpleNamespace(enforce_eager=False))
-    with patch.object(hc_fused, "get_current_vllm_config", return_value=cfg):
+    with patch("vllm.config.get_current_vllm_config", return_value=cfg):
         hc_fused.prepare_model_textgr_weights(mod)
     assert mod.prepare_weights_calls == 1
     assert mod.prepare_nz_calls == 1
@@ -56,7 +56,7 @@ def test_prepare_model_textgr_weights_prepares_nz_when_not_eager() -> None:
 
 def test_prepare_model_textgr_weights_falls_back_when_no_active_config() -> None:
     mod = _DummyTextGR()
-    with patch.object(hc_fused, "get_current_vllm_config", side_effect=AssertionError("no config")):
+    with patch("vllm.config.get_current_vllm_config", side_effect=AssertionError("no config")):
         hc_fused.prepare_model_textgr_weights(mod)
     assert mod.prepare_weights_calls == 1
     assert mod.prepare_nz_calls == 1
