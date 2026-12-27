@@ -746,11 +746,15 @@ class CpuAlloc:
                     execute_command(["systemctl", "stop", "irqbalance"])
 
         sq_irqs = []
-        with open("/proc/interrupts") as f:
-            for line in f:
-                if "sq_send_trigger_irq" in line:
-                    irq = line.split(":")[0].strip()
-                    sq_irqs.append(irq)
+        try:
+            with open("/proc/interrupts") as f:
+                for line in f:
+                    if "sq_send_trigger_irq" in line:
+                        irq = line.split(":")[0].strip()
+                        sq_irqs.append(irq)
+        except OSError as e:
+            logger.warning("[irq] failed to read /proc/interrupts: %s. action: skip IRQ binding.", e)
+            return
 
         npu = self.current_npu
         cpus = self.npu_cpu_pool[npu]
@@ -804,10 +808,20 @@ class CpuAlloc:
             cq_irq,
             cq_cpu,
         )
-        with open(f"/proc/irq/{sq_irq}/smp_affinity", "w") as f:
-            f.write(self.cpu_to_mask(sq_cpu))
-        with open(f"/proc/irq/{cq_irq}/smp_affinity", "w") as f:
-            f.write(self.cpu_to_mask(cq_cpu))
+        try:
+            with open(f"/proc/irq/{sq_irq}/smp_affinity", "w") as f:
+                f.write(self.cpu_to_mask(sq_cpu))
+            with open(f"/proc/irq/{cq_irq}/smp_affinity", "w") as f:
+                f.write(self.cpu_to_mask(cq_cpu))
+        except OSError as e:
+            logger.warning(
+                "[irq] failed to write smp_affinity for NPU%s (IRQ %s/%s): %s. action: skip IRQ binding.",
+                npu,
+                sq_irq,
+                cq_irq,
+                e,
+            )
+            return
 
     def run_all(self, *, migrate_memory: bool = True) -> None:
         if not self.build_cpu_pools():
