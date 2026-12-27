@@ -654,6 +654,7 @@ def test_ascend_gqa_bind_kv_cache_preserves_head_major_layouts(layout_name, expe
     (page,) = create_kv_cache_views(raw, spec, 3, layout, descriptor)
     layer = SimpleNamespace(layer_name="layer.0", kv_cache=page)
     cfg = SimpleNamespace(num_blocks=3, kv_cache_groups=[], kv_cache_layout=layout)
+    layer.bind_kv_cache = lambda views: setattr(layer, "kv_cache", views)
     KVCacheViewMixin.bind_kv_cache(layer, page, spec, config=cfg)
     key, value = layer.kv_cache
     assert tuple(key.shape) == expected_shape
@@ -663,6 +664,27 @@ def test_ascend_gqa_bind_kv_cache_preserves_head_major_layouts(layout_name, expe
     blocks = raw.view(spec.dtype).view(3, 2, -1)
     assert blocks[1, 0].eq(1).all() and blocks[1, 1].eq(2).all()
     assert not blocks[[0, 2]].any()
+
+
+def test_sharded_indexer_binds_once_preserving_kernel_slot_gaps():
+    from vllm_ascend.attention.kv_cache_binding import KVCacheViewMixin
+    from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
+
+    spec = AscendSFAIndexerCacheSpec(block_size=8, num_kv_heads=1, head_size=4, dtype=torch.bfloat16, indexer_cp_size=2)
+    storage = torch.zeros((4, 12), dtype=spec.dtype)
+    page = storage[:, 2:10].view(4, 1, 2, 4)
+    layer = SimpleNamespace(bind_kv_cache=MagicMock())
+    with patch.object(KVCacheViewMixin, "_bind_component_views", wraps=KVCacheViewMixin._bind_component_views) as hook:
+        KVCacheViewMixin.bind_kv_cache(layer, page, spec, config=SimpleNamespace(num_blocks=2))
+    layer.bind_kv_cache.assert_called_once()
+    views = layer.bind_kv_cache.call_args.args[0]
+    hook.assert_called_once_with(layer, views, spec)
+    (key,) = views
+    assert key.shape == (4, 2, 1, 4)
+    assert key.stride(0) == page.stride(0)
+    key[1].fill_(7)
+    assert storage[1, 2:10].eq(7).all()
+    assert storage.count_nonzero() == 8
 
 
 def test_ascend_cache_components_split_strided_2d_pages_with_offset():

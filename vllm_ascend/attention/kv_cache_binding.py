@@ -288,9 +288,8 @@ class KVCacheViewMixin:
         dense = getattr(cls, "get_dense_kv_cache_layout", None)
         planes = dense is not None and dense(spec, layout) == "planes" and config is not None
         if isinstance(spec, AscendGQASpec) and not planes:
-            layer.kv_cache = spec.split_kv(page, layout)
-            return
-        if (
+            views = spec.split_kv(page, layout)
+        elif (
             isinstance(spec, AscendSFAIndexerCacheSpec)
             and spec.indexer_cp_size > 1
             and not spec.scale_dim
@@ -299,18 +298,18 @@ class KVCacheViewMixin:
         ):
             # Core has already sharded the indexer. Consecutive kernel slots
             # can have gaps, so do not regroup them into dense manager pages.
-            layer.bind_kv_cache(DSACacheSpec(spec).split(page))
-            return
-        pages, size = manager_cache_pages(spec, page, config)
-        contiguous = (planes or uses_contiguous_cache_components(cls, spec)) and can_use_component_planes(
-            pages, config, layer
-        )
-        if isinstance(spec, AscendCacheComponents):
-            views = spec.split(pages, size, contiguous=contiguous)
-        elif isinstance(spec, AscendGQASpec) and not contiguous:
-            views = spec.split_kv(page, layout)
+            views = DSACacheSpec(spec).split(page)
         else:
-            views = AscendGQASpec.split_dense(spec, pages, size, layout, contiguous=contiguous)
+            pages, size = manager_cache_pages(spec, page, config)
+            contiguous = (planes or uses_contiguous_cache_components(cls, spec)) and can_use_component_planes(
+                pages, config, layer
+            )
+            if isinstance(spec, AscendCacheComponents):
+                views = spec.split(pages, size, contiguous=contiguous)
+            elif isinstance(spec, AscendGQASpec) and not contiguous:
+                views = spec.split_kv(page, layout)
+            else:
+                views = AscendGQASpec.split_dense(spec, pages, size, layout, contiguous=contiguous)
         cls._bind_component_views(layer, views, spec)
 
     @staticmethod

@@ -92,7 +92,13 @@ def test_split_padded_kv_page(blocks, hnd):
     assert spec.page_size_bytes == original.page_size_bytes
     parts = spec.slice_for_tp_transfer(page.view(torch.uint8))
     layer = SimpleNamespace()
-    AscendAttentionBackend.bind_kv_cache(layer, page, spec)
+    layer.bind_kv_cache = MagicMock(side_effect=lambda views: setattr(layer, "kv_cache", views))
+    with patch.object(
+        AscendAttentionBackend, "_bind_component_views", wraps=AscendAttentionBackend._bind_component_views
+    ) as hook:
+        AscendAttentionBackend.bind_kv_cache(layer, page, spec)
+    hook.assert_called_once_with(layer, layer.kv_cache, spec)
+    layer.bind_kv_cache.assert_called_once_with(layer.kv_cache)
     impl = SimpleNamespace()
     with pytest.raises(ValueError, match="unsplit cache page"):
         AscendAttentionBackendImpl._set_kv_cache(impl, page)
