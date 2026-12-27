@@ -534,8 +534,12 @@ def test_native_offload_round_trip_bound_planes(monkeypatch, ratio, heads, layou
         kv_cache_layout=KVCacheLayout[layout],
         kv_cache_groups=[group, overlay],
         kv_cache_tensors=[
-            SimpleNamespace(layers=["pa", "ordinary"], offset=0, layer_stride=3 * pitch, block_stride=pitch),
-            SimpleNamespace(layers=["alias"], offset=3 * pitch, layer_stride=3 * pitch, block_stride=pitch),
+            SimpleNamespace(
+                layers=["pa", "ordinary"], offset=0, layer_stride=3 * pitch, block_stride=pitch, host_resident=False
+            ),
+            SimpleNamespace(
+                layers=["alias"], offset=3 * pitch, layer_stride=3 * pitch, block_stride=pitch, host_resident=False
+            ),
         ],
         prefix_cacheable_group_ids=(0,),
         hisparse_host_num_blocks=None,
