@@ -27,8 +27,9 @@ DSpark drafts can use different quantization schemes from their targets:
   unquantized draft, and a W4A8/W8A8 target checkpoint cannot be loaded into it
   (the draft linear layers lack the ``weight_offset``/``weight_scale``/
   ``scale_bias`` params the checkpoint ships), failing with a KeyError.
-* Mistral Large 4 DSpark stores BF16 draft weights in the target checkpoint.
-  Upstream's draft quantization setting must be preserved for these weights.
+* Mistral Large 4 and Inkling2 DSpark store BF16 draft weights in the target
+  checkpoint. Upstream's draft quantization setting must be preserved for these
+  weights.
 
 This compatibility patch can be removed once upstream supports loading the
 same-checkpoint drafts that need the target quantization scheme.
@@ -75,9 +76,13 @@ def _load_dspark_model_with_target_quant(target_model, vllm_config):
     # restoring it afterwards is enough to redirect it.
     speculative_config = vllm_config.speculative_config
     draft_model_config = speculative_config.draft_model_config
+    # TODO(vllm-project/vllm-ascend#26187): Remove this BF16 same-checkpoint
+    # denylist once upstream load_dspark_model distinguishes quantized and
+    # unquantized same-checkpoint DSpark drafts natively.
     inherits_target_quant = (
         draft_model_config.model == vllm_config.model_config.model
         and "MistralLarge4DSparkModel" not in draft_model_config.architectures
+        and "Inkling2DSparkModel" not in draft_model_config.architectures
     )
     spec_pp_support = resolve_spec_pp_support(vllm_config)
     if inherits_target_quant:

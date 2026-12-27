@@ -87,16 +87,29 @@ class AscendInkling2LoopModel(AscendInkling2Model):
         tau = 1 + cfg["log_scaling_alpha"] * ((pos.float() + 1) / cfg["log_scaling_n_floor"]).clamp_min(1).log()
         blocks = [inputs_embeds]
         prelude, bank = blocks, None
-        for i, p in self.layer_visits:
+        aux_layers = set(self.aux_hidden_state_layers)
+        num_visits = len(self.layer_visits)
+        for visit_id in aux_layers:
+            if not 0 <= visit_id <= num_visits:
+                raise ValueError(f"Aux hidden state visit id {visit_id} out of range [0, {num_visits}].")
+        captured: dict[int, torch.Tensor] = {}
+        for visit_id, (i, p) in enumerate(self.layer_visits):
             if i == self.core_layers.start:
                 if p == 0:
                     prelude = blocks
                 else:
                     bank = blocks[len(prelude) :]
                     blocks = prelude
+            if visit_id in aux_layers:
+                captured[visit_id] = blocks[-1].clone()
             blocks = self._run_layer(i, blocks, bank if p else None, cache(i, p), offset, tau)
         last = block_mix(blocks, self.common["attn_res.output_query"])[0]
-        return rms_norm(last.float(), self.common["norm.weight"].float(), self.cfg["rms_norm_eps"]).bfloat16()
+        out = rms_norm(last.float(), self.common["norm.weight"].float(), self.cfg["rms_norm_eps"]).bfloat16()
+        if self.aux_hidden_state_layers:
+            if num_visits in aux_layers:
+                captured[num_visits] = out
+            return out, [captured[visit_id] for visit_id in self.aux_hidden_state_layers]
+        return out
 
     def forward(self, positions, inputs_embeds):
         meta = get_forward_context().attn_metadata
@@ -104,7 +117,9 @@ class AscendInkling2LoopModel(AscendInkling2Model):
         md = meta.get(first.layer_name) if meta else None
         mappings = [meta[name].slot_mapping for name in self.cache_names] if md is not None else []
         boundaries = md.actual_seq_lengths_q if md is not None else [len(inputs_embeds)]
-        outputs = []
+        capture_aux = bool(self.aux_hidden_state_layers)
+        outputs: list[torch.Tensor] = []
+        aux_outputs: list[list[torch.Tensor]] | None = None
         start = 0
         for request, end in enumerate(boundaries):
             if md is not None:
@@ -124,11 +139,38 @@ class AscendInkling2LoopModel(AscendInkling2Model):
                 conv_md = meta[state.prefix] if md else None
                 return SplitVisitCache(owner, attn_md, state, conv_md, reads, indices, offset)
 
-            outputs.append(self._run_visits(inputs_embeds[start:end], visit_cache, offset))
+            result = self._run_visits(inputs_embeds[start:end], visit_cache, offset)
+            if capture_aux:
+                req_out, req_aux = result
+                outputs.append(req_out)
+                if aux_outputs is None:
+                    aux_outputs = [[t] for t in req_aux]
+                else:
+                    for tap_list, tap in zip(aux_outputs, req_aux, strict=True):
+                        tap_list.append(tap)
+            else:
+                outputs.append(result)
             start = end
+        hidden_size = self.cfg["hidden_size"]
         if start < len(inputs_embeds):
-            outputs.append(inputs_embeds.new_zeros((len(inputs_embeds) - start, self.cfg["hidden_size"])))
-        return torch.cat(outputs)
+            pad = inputs_embeds.new_zeros((len(inputs_embeds) - start, hidden_size))
+            outputs.append(pad)
+            if capture_aux:
+                if aux_outputs is None:
+                    aux_outputs = [[pad.clone()] for _ in self.aux_hidden_state_layers]
+                else:
+                    for tap_list in aux_outputs:
+                        tap_list.append(pad.clone())
+        if not outputs:
+            empty = inputs_embeds.new_empty((0, hidden_size))
+            if capture_aux:
+                return empty, [empty.clone() for _ in self.aux_hidden_state_layers]
+            return empty
+        merged = torch.cat(outputs)
+        if capture_aux:
+            assert aux_outputs is not None
+            return merged, [torch.cat(tap_list) for tap_list in aux_outputs]
+        return merged
 
 
 class AscendInkling2LoopForConditionalGeneration(AscendInkling2ForConditionalGeneration):

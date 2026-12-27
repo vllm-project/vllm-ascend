@@ -12,6 +12,7 @@ from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+from vllm.model_executor.models.interfaces import SupportsEagle3
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 
@@ -73,6 +74,7 @@ class AscendInkling2Model(nn.Module):
         self.layers = nn.ModuleList(
             AscendInkling2DecoderLayer(self.cfg, i, quant_config) for i in range(config.num_hidden_layers)
         )
+        self.aux_hidden_state_layers: tuple[int, ...] = ()
 
     def embed_input_ids(self, input_ids):
         return rms_norm(
@@ -80,7 +82,7 @@ class AscendInkling2Model(nn.Module):
         ).bfloat16()
 
 
-class AscendInkling2ForConditionalGeneration(nn.Module):
+class AscendInkling2ForConditionalGeneration(nn.Module, SupportsEagle3):
     model_cls: type[AscendInkling2Model]
 
     def __init__(self, *, vllm_config, prefix=""):
@@ -92,6 +94,19 @@ class AscendInkling2ForConditionalGeneration(nn.Module):
         self.logits_processor = LogitsProcessor(
             config.padded_vocab_size, org_vocab_size=config.vocab_size, soft_cap=config.final_logit_softcapping
         )
+
+    def get_language_model(self) -> nn.Module:
+        return self
+
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        layer_tuple = tuple(layers)
+        layer_visits = getattr(self.model, "layer_visits", None)
+        if layer_visits is not None:
+            num_visits = len(layer_visits)
+            for visit_id in layer_tuple:
+                if not 0 <= visit_id <= num_visits:
+                    raise ValueError(f"Aux hidden state visit id {visit_id} out of range [0, {num_visits}].")
+        self.model.aux_hidden_state_layers = layer_tuple
 
     def embed_input_ids(self, input_ids):
         return self.model.embed_input_ids(input_ids)

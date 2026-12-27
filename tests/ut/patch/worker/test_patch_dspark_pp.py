@@ -19,6 +19,7 @@ from vllm_ascend.patch.worker import patch_dspark
         ("Glm5DSparkForCausalLM", True, True),
         ("Qwen3DSparkModel", False, False),
         ("MistralLarge4DSparkModel", True, False),
+        ("Inkling2DSparkModel", True, False),
     ],
 )
 @pytest.mark.parametrize("pp_size", [1, 2])

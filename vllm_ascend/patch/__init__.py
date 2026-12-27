@@ -1031,8 +1031,8 @@
 #       For drafts that use the target's quantization scheme, temporarily
 #       redirect `get_draft_quant_config` to the target quant config during
 #       `load_dspark_model`, then restore it. Self-contained drafts (e.g. Qwen3
-#       DSpark speculators) and Mistral Large 4's same-checkpoint BF16 draft
-#       keep their own quant config.
+#       DSpark speculators) and same-checkpoint BF16 drafts (Mistral Large 4
+#       and Inkling2) keep their own quant config.
 #       Mark draft reconstruction for platform validation (PR #20570).
 #       Disabled drafts may inherit the target collection phase; additional_config
 #       and the existing Ascend config initialization behavior remain unchanged.
@@ -1042,7 +1042,8 @@
 #       Remove this patch once upstream `load_dspark_model` supports
 #       same-checkpoint drafts that require the target's quant config.
 #       Remove the draft scope when upstream exposes draft construction context
-#       to the platform validation hook.
+#       to the platform validation hook. Track removal under Patch Tracker
+#       https://github.com/vllm-project/vllm-ascend/issues/26187.
 #
 # ** 32. File: worker/patch_model_runner.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

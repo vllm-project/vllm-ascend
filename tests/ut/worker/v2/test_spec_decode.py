@@ -254,6 +254,13 @@ def test_mtp_routing_uses_actual_native_config(
             False,
         ),
         (
+            "dspark",
+            "vllm.models.inkling2.speculator.Inkling2DSparkSpeculator",
+            "vllm_ascend.worker.v2.spec_decode.inkling2.speculator",
+            "AscendInkling2DSparkSpeculator",
+            False,
+        ),
+        (
             "dflash",
             "vllm.v1.worker.gpu.spec_decode.lilicorr.speculator.LiLiCorrSpeculator",
             "vllm_ascend.worker.v2.spec_decode.lilicorr.speculator",

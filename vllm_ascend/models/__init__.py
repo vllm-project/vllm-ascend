@@ -50,6 +50,10 @@ def register_model():
         "vllm_ascend.models.inkling2.loop:AscendInkling2LoopForConditionalGeneration",
     )
     ModelRegistry.register_model(
+        "Inkling2DSparkModel",
+        "vllm_ascend.models.inkling2.dspark:AscendInkling2DSparkModel",
+    )
+    ModelRegistry.register_model(
         "Lfm2VlForConditionalGeneration",
         "vllm_ascend.models.lfm2_vl:AscendLfm2VLForConditionalGeneration",
     )

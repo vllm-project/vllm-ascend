@@ -323,6 +323,8 @@
 /vllm_ascend/models/quarot_utils.py @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 /vllm_ascend/models/qwen3_dflash2.py @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 /vllm_ascend/models/qwen3_dspark.py @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
+/vllm_ascend/models/inkling2/dspark.py @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
+/vllm_ascend/models/inkling2/dspark_ops.py @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 
 # 310P
 /vllm_ascend/_310p @Tflowers-0129 @YangShuai52
