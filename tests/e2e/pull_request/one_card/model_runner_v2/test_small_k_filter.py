@@ -36,6 +36,8 @@ def device_ops(moon_ops):
         or get_ascend_device_type() == AscendDeviceType.A5
     ):
         pytest.skip("Unsupported Moon device")
+    if not all(hasattr(moon_ops, name) for name in ("_moon_device", "_moon_wide")):
+        pytest.skip("Moon kernels are not installed; use the experimental A5 benchmark build")
     return moon_ops
 
 
