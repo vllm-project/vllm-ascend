@@ -175,9 +175,11 @@ class TestSharedActivationOverlap(unittest.TestCase):
     def make_shared_executor(self):
         source = self.root / "vllm_ascend/ops/fused_moe/shared_experts.py"
         tree = ast.parse(source.read_text(encoding="utf-8"))
-        self.load_ast(source, [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "SharedExpertMLPPath"])
+        records = {"SharedExpertMLPPath", "SubmittedSharedExpertGateUp"}
+        self.load_ast(source, [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name in records])
         cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "AscendSharedExperts")
         names = {
+            "_project_a8_int",
             "_run_a8_int_mlp",
             "_run_a8_mxfp_mlp",
             "_block_fp8_down_mx_scheme",
@@ -242,10 +244,11 @@ class TestSharedActivationOverlap(unittest.TestCase):
         return shared
 
     def assert_shared_schedule(self, shared, routed, path, operations, routed_output=None):
-        submitted = SimpleNamespace(
+        submitted = self.namespace["SubmittedSharedExpertGateUp"](
             hidden_states=SimpleNamespace(dtype="bf16"),
             gate_up=SimpleNamespace(dtype="bf16"),
             gate_up_input_scale="gate_up_input_scale",
+            local_dp_metadata=None,
             path=path,
             routed_output=routed_output,
         )
