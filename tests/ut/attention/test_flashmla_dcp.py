@@ -543,13 +543,19 @@ def test_replicated_pcp_queries_keep_distinct_history_heads(runtime, pcp_size, d
         (False, False, 1, 0),
     ],
 )
-def test_visibility_uses_global_history_before_sharding(runtime, causal, speculative, interleave, rank):
+def test_visibility_uses_global_history_before_sharding(runtime, monkeypatch, causal, speculative, interleave, rank):
     builder = runtime.builder(rank=rank, interleave=interleave, speculative=speculative)
     split = causal and speculative
     lengths = [1031, 3, 132, 0]
     queries = [4, 3, 2, 1] if speculative else [1, 1, 1, 1]
     inputs = common(lengths, queries, tokens=16, causal=causal)
+    inputs.dcp_local_seq_lens = local_lengths(
+        inputs.seq_lens, dcp_size=8, dcp_rank=rank, cp_kv_cache_interleave_size=interleave
+    )
+    partition = Mock(wraps=local_lengths)
+    monkeypatch.setitem(builder.build.__globals__, "get_dcp_local_seq_lens", partition)
     flash = builder.build(inputs, 4, sum(queries), False)
+    assert partition.call_count == int(split)
     expected = []
     for length, query in zip(lengths, queries):
         visible = max(0, length - query) if split else length

@@ -492,14 +492,9 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     copy_sfa_restore_tails: bool = False
     offload_dummy: bool = False
 
-    # vLLM main (#55353) removed the deprecated
-    # CommonAttentionMetadata._seq_lens_cpu / _num_computed_tokens_cpu
-    # fields and (#56157) renamed dcp_local_seq_lens_cpu to
-    # dcp_local_seq_lens_cpu_upper_bound. Ascend keeps its own copies so
-    # NPU attention backends get CPU seq_lens without a GPU->CPU sync.
+    # Keep host views for NPU backends without synchronizing with the device.
     _seq_lens_cpu: torch.Tensor | None = None
     _num_computed_tokens_cpu: torch.Tensor | None = None
-    dcp_local_seq_lens_cpu: torch.Tensor | None = None
 
     # Per-request replay start: 0 for every request that is not replaying, else
     # where that request's replayed run begins. A backend clamps a replaying
@@ -577,14 +572,13 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
             # faithful sub-batch of the original. Missing any of these
             # would silently break downstream consumers (e.g. NPU
             # backends preferring ``_seq_lens_cpu`` over ``seq_lens_cpu``,
-            # DCP backends needing ``dcp_local_seq_lens(_cpu)``,
+            # DCP backends needing ``dcp_local_seq_lens``,
             # encoder-decoder layers needing ``encoder_seq_lens``, the
             # mamba ``is_prefilling`` flag, and FastPrefill's
             # ``logits_indices_padded`` / ``num_logits_indices``).
             _seq_lens_cpu=_slice_reqs(self._seq_lens_cpu),
             _num_computed_tokens_cpu=_slice_reqs(self._num_computed_tokens_cpu),
             dcp_local_seq_lens=_slice_reqs(self.dcp_local_seq_lens),
-            dcp_local_seq_lens_cpu=_slice_reqs(self.dcp_local_seq_lens_cpu),
             is_prefilling=_slice_reqs(self.is_prefilling),
             encoder_seq_lens=_slice_reqs(self.encoder_seq_lens),
             encoder_seq_lens_cpu=_slice_reqs(self.encoder_seq_lens_cpu),

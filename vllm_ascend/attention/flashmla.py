@@ -830,7 +830,11 @@ class FlashMLAMetadataBuilder:
                 # Remove the query globally before interleave-aware sharding.
                 # Ordinary decode and noncausal draft see the entire local sequence.
                 lengths = (lengths - flash.used_q[:num_decodes]).clamp_min(0)
-            if self.dcp_size > 1:
+            local_lens = getattr(common, "dcp_local_seq_lens", None)
+            if self.dcp_size > 1 and flash.current is None and local_lens is not None:
+                # Upstream partitions the full sequence, never the history-only prefix.
+                lengths = local_lens[:num_decodes]
+            elif self.dcp_size > 1:
                 lengths = get_dcp_local_seq_lens(
                     lengths,
                     dcp_size=self.dcp_size,

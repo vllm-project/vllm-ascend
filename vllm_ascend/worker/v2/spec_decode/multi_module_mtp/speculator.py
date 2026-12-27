@@ -27,7 +27,7 @@ from vllm.v1.worker.gpu.spec_decode.multi_module_mtp.speculator import (
 )
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
-from vllm_ascend.compilation.updatable_graph import SharedSource
+from vllm_ascend.compilation.updatable_graph import ContextSource, SharedSource
 from vllm_ascend.worker.v2.aclgraph_utils import _get_graph_update_backend
 from vllm_ascend.worker.v2.attn_utils import (
     build_attn_metadata_factory,
@@ -167,11 +167,15 @@ class AscendMultiModuleMTPSpeculator(MultiModuleMTPSpeculator):
     def build_param_source(
         self,
         num_reqs_padded: int,
-        draft_attn_metadata: dict,
+        draft_attn_metadata: dict[str, Any],
         is_draft_model_prefill: bool,
         *,
         num_tokens: int | None = None,
-    ) -> SharedSource:
+    ) -> ContextSource | SharedSource:
+        # All modules share one step-0 layout. DCP providers select full,
+        # history or current lengths from it using their captured KV scope.
+        if self.dcp_size > 1:
+            return ContextSource(draft_attn_metadata)
         return SharedSource(
             self.build_fia_params(num_reqs_padded, draft_attn_metadata, is_draft_model_prefill, num_tokens=num_tokens)
         )
@@ -238,7 +242,6 @@ class AscendMultiModuleMTPSpeculator(MultiModuleMTPSpeculator):
             is_prefilling,
             seq_lens_cpu=seq_lens_cpu,
             attn_state=attn_state,
-            parallel_config=self.vllm_config.parallel_config,
         ):
             attn_metadata = super()._build_attn_metadata(
                 num_reqs,
