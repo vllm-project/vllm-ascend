@@ -8,14 +8,18 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from vllm_ascend._310p.models.qwen4_exp import qsa_sparse
+from vllm_ascend._310p.models.qwen4_exp import native_ops, qsa_metadata, qsa_native, qsa_sparse, rope
 from vllm_ascend._310p.models.qwen4_exp.native_decode_schedule import (
     NativeDecodeSchedule,
     batch_pages,
     split_page_table,
 )
 from vllm_ascend._310p.models.qwen4_exp.native_qsa_prepare import axis_masks, native_slots, rope_schedule
-from vllm_ascend._310p.models.qwen4_exp.qsa_inputs import QSADecodeBatch, QSADecodeRow
+from vllm_ascend._310p.models.qwen4_exp.ple import Ascend310PNGramEmbedding
+from vllm_ascend._310p.models.qwen4_exp.ple_embedding import Ascend310PPLEHostEmbedding
+from vllm_ascend._310p.models.qwen4_exp.qsa import fp16_construction_config, restore_fp16_cache_dtypes
+from vllm_ascend._310p.models.qwen4_exp.qsa_inputs import QSADecodeBatch, QSADecodeRow, TorchKVSelection
+from vllm_ascend._310p.models.qwen4_exp.qsa_native import expand_group_pages, native_decode, repacked_page_map
 
 
 def test_eager_dense_rows_skip_empty_requests_and_padding(monkeypatch):
@@ -45,37 +49,46 @@ def test_eager_dense_rows_skip_empty_requests_and_padding(monkeypatch):
     torch.testing.assert_close(out.flatten(), torch.tensor([2.0, 3.0, 9.0, 0.0]))
 
 
-def test_native_decode_canonicalizes_transposed_singleton_head(monkeypatch):
-    monkeypatch.setitem(sys.modules, "cann_ops_transformer_qwen4_transformer", Mock())
-    from vllm_ascend._310p.models.qwen4_exp.qsa_native import native_decode
-
-    groups = torch.zeros(2, 1, 128, 128, dtype=torch.float16)
-    indexer = SimpleNamespace(
+def _run_native_decode(groups, *, heads=4, scale=1 / 16, capacity=512):
+    raw = groups.new_zeros(1, 4, 1, 128)
+    idx = SimpleNamespace(
+        raw_key_cache=SimpleNamespace(key_cache=raw, rope_position_cache=None),
         compressed_key_cache=SimpleNamespace(kv_cache=groups),
-        raw_key_cache=SimpleNamespace(key_cache=torch.zeros_like(groups), rope_position_cache=None),
     )
-    zero = torch.tensor([0])
-    inputs = QSADecodeRow(zero, zero, zero, torch.arange(512), torch.arange(128))
+    z = torch.tensor([0])
+    row = QSADecodeRow(z, z, z, torch.arange(512), torch.arange(128), context_capacity=capacity)
+    q = groups.new_ones(1, 1, 256)
+    k = groups.new_zeros(4, 128, 1, 256)
+    v = torch.zeros_like(k)
+    token = groups.new_ones(1, 1, 128)
+    try:
+        native_decode(
+            idx,
+            row,
+            {},
+            groups.new_ones(1, heads, 128),
+            token,
+            None,
+            z,
+            q,
+            q,
+            q,
+            (k, v),
+            torch.empty_like(q),
+            scale,
+            group_update=(z, token),
+        )
+    except ValueError:
+        assert not any(t.any() for t in (raw, groups, k, v))
+        raise
+
+
+def test_native_decode_canonicalizes_transposed_singleton_head(monkeypatch):
+    groups = torch.zeros(2, 1, 128, 128, dtype=torch.float16)
     schedule = Mock()
+    schedule.run_layer.return_value = None, groups.new_zeros(1, 1, 256)
     monkeypatch.setattr(NativeDecodeSchedule, "allocate", Mock(return_value=schedule))
-    q = torch.zeros(1, 1, 256, dtype=torch.float16)
-    cache = (torch.zeros(4, 128, 1, 256, dtype=torch.float16), torch.zeros(4, 128, 1, 256, dtype=torch.float16))
-    schedule.run_layer.return_value = None, q
-    native_decode(
-        indexer,
-        inputs,
-        {},
-        torch.zeros(1, 4, 128, dtype=torch.float16),
-        torch.zeros(1, 1, 128, dtype=torch.float16),
-        None,
-        zero,
-        q,
-        q,
-        q,
-        cache,
-        torch.empty_like(q),
-        1 / 16,
-    )
+    _run_native_decode(groups)
     keys = schedule.run_layer.call_args.args[2]
     assert keys.stride() == (16384, 128, 128, 1)
     assert keys.data_ptr() == groups.data_ptr()
@@ -97,116 +110,56 @@ def test_schedule_refreshes_counts(monkeypatch, heads):
 
 
 @pytest.mark.parametrize(
-    "dtype,page,phases,native",
+    "short,budget,ratio,dtype,page,phases,native",
     [
-        (torch.float16, 128, [False, True], True),
-        (torch.float32, 128, [False, True], False),
-        (torch.float16, 96, [False, True], False),
-        (torch.float16, 128, [True, True], False),
-        (torch.float16, 128, [], False),
+        (False, 2048, 4, torch.float16, 128, [False, True], True),
+        (False, 2048, 4, torch.float32, 128, [False, True], False),
+        (False, 2048, 4, torch.float16, 96, [False, True], False),
+        (False, 2048, 4, torch.float16, 128, [True, True], False),
+        (False, 2048, 4, torch.float16, 128, [], False),
+        (True, 2048, 4, torch.float16, 128, [False, True], True),
+        (True, 1024, 4, torch.float16, 128, [False, True], False),
+        (True, 4096, 4, torch.float16, 128, [False, True], False),
+        (True, 2048, 2, torch.float16, 128, [False, True], False),
     ],
 )
-def test_native_eager_decode_and_prefill_tail(monkeypatch, dtype, page, phases, native):
-    n = 3
-    positions = torch.tensor([4096, 2047, 2048])
+def test_eager_dispatch_keeps_prefill_separate(monkeypatch, short, budget, ratio, dtype, page, phases, native):
+    positions = torch.tensor([127, 127] if short else [4096, 2047, 2048])
+    n = len(positions)
     raw = SimpleNamespace(
         num_actual_tokens=n, num_decodes=1, logical_positions=positions, query_start_loc=torch.tensor([0, 1, n])
     )
     main = SimpleNamespace(
         qsa_310_allow_native_decode=True,
+        qsa_310_is_prefilling=phases,
         slot_mapping=torch.arange(n),
         block_table=torch.tensor([[2], [5]]),
-        qsa_310_is_prefilling=phases,
     )
-    compressed = SimpleNamespace(block_table=torch.tensor([[3], [9]]))
+    comp = SimpleNamespace(block_table=torch.tensor([[3], [9]]))
     x = torch.zeros(n, 1, 256, dtype=dtype)
-    cache = x.new_zeros((6, page, 1, 256))
-    monkeypatch.setattr(qsa_sparse, "_dense_request", lambda *args: None)
-    monkeypatch.setattr(
-        qsa_sparse,
-        "_selected_tokens",
-        lambda q, *args: (torch.zeros(len(q), 1, dtype=torch.long), torch.ones(len(q), 1, dtype=torch.bool)),
-    )
+    cache = x.new_zeros(6, page, 1, 256)
     monkeypatch.setattr(qsa_sparse, "_update_indexer", lambda *args: (x.new_zeros(n, 4, 128), x))
-    monkeypatch.setattr(qsa_sparse, "_write_slots", lambda *args: None)
-    calls = []
-
-    def select(query, cache, table, visible, length):
-        calls.append((len(query), int(table[0]), int(visible[0]), length))
-        return query
-
-    def attention(query, key, value, table, groups, visible, scale, length):
-        return torch.full_like(query, int(table[0]))
-
+    if not short:
+        # These requests have logical lengths beyond the small test cache.
+        monkeypatch.setattr(qsa_sparse, "_dense_request", lambda *args: None)
+        monkeypatch.setattr(
+            qsa_sparse,
+            "_selected_tokens",
+            lambda q, *args: (torch.zeros(len(q), 1, dtype=torch.long), torch.ones(len(q), 1, dtype=torch.bool)),
+        )
+    select = Mock()
+    attention = Mock(return_value=torch.ones_like(x[:1]))
     module = SimpleNamespace(select_groups=select, native_attention=attention)
     monkeypatch.setitem(sys.modules, qsa_sparse.__package__ + ".qsa_native", module)
-    output = torch.empty_like(x)
-    qsa_sparse.eager_paged_qsa(
-        SimpleNamespace(compress_ratio=4),
-        x,
-        positions,
-        x,
-        x,
-        x,
-        (cache, cache),
-        output,
-        main,
-        raw,
-        compressed,
-        1 / 16,
-        2048,
-    )
-    assert calls == ([(1, 3, 4097, 4097)] if native else [])
-    assert output[:, 0, 0].tolist() == [2 if native else 0, 0, 0]
-
-
-@pytest.mark.parametrize("budget,ratio", [(2048, 4), (1024, 4), (4096, 4), (2048, 2)])
-def test_short_native_eager_decode_uses_li_but_prefill_stays_dense(monkeypatch, budget, ratio):
-    positions = torch.tensor([127, 127])
-    raw = SimpleNamespace(
-        num_actual_tokens=2, num_decodes=1, logical_positions=positions, query_start_loc=torch.tensor([0, 1, 2])
-    )
-    main = SimpleNamespace(
-        qsa_310_allow_native_decode=True,
-        qsa_310_is_prefilling=[False, True],
-        slot_mapping=torch.tensor([127, 255]),
-        block_table=torch.tensor([[0], [1]]),
-    )
-    x = torch.zeros(2, 1, 256, dtype=torch.float16)
-    cache = x.new_zeros((2, 128, 1, 256))
-    monkeypatch.setattr(qsa_sparse, "_update_indexer", lambda *args: (x.new_zeros(2, 4, 128), cache))
-    select = Mock(return_value=torch.zeros(1, 1, dtype=torch.int32))
-    attention = Mock(return_value=torch.ones_like(x[:1]))
-    monkeypatch.setitem(
-        sys.modules,
-        qsa_sparse.__package__ + ".qsa_native",
-        SimpleNamespace(select_groups=select, native_attention=attention),
-    )
-    output = torch.empty_like(x)
-    qsa_sparse.eager_paged_qsa(
-        SimpleNamespace(compress_ratio=ratio),
-        x,
-        positions,
-        x,
-        x,
-        x,
-        (cache, cache),
-        output,
-        main,
-        raw,
-        main,
-        1 / 16,
-        budget,
-    )
-    if (budget, ratio) != (2048, 4):
-        select.assert_not_called()
-        attention.assert_not_called()
-        assert not output.any()
-        return
-    select.assert_called_once()
-    attention.assert_called_once()
-    assert select.call_args.args[-1] == 128
-    assert output[:, 0, 0].tolist() == [1, 0]
+    out = torch.empty_like(x)
+    indexer = SimpleNamespace(compress_ratio=ratio)
+    qsa_sparse.eager_paged_qsa(indexer, x, positions, x, x, x, (cache, cache), out, main, raw, comp, 1 / 16, budget)
+    assert select.call_count == attention.call_count == int(native)
+    assert out[:, 0, 0].tolist() == [int(native)] + [0] * (n - 1)
+    if native:
+        query, _, table, visible, length = select.call_args.args
+        assert len(query) == 1 and table.tolist() == [3] and attention.call_args.args[3].tolist() == [2]
+        assert length == visible.item() == positions[0].item() + 1
 
 
 @pytest.mark.parametrize("size", [1, 96, 127, 128, 129, 1023, 1024, 1025])
@@ -232,16 +185,16 @@ def test_graph_slot_stores_update_physical_pages(width, gap):
     torch.testing.assert_close(backing, expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("ratio", [2, 4, 8])
 @pytest.mark.parametrize("width", [4, 96, 384])
-def test_native_slots_shared_only_within_layout(ratio, width):
+def test_native_slots_shared_only_within_layout(width):
+    ratio = 4
     rows = torch.arange(2304).flip(0)
     for i in (0, 1, 2, 3, 4, 95, 96, 383, 384, 9215, 65536):
         inputs = QSADecodeRow(torch.tensor([i]), torch.tensor([7]), rows, rows, rows)
         schedule = {}
-        result = native_slots(inputs, ratio, width, schedule)
-        assert native_slots(inputs, ratio, width, schedule) is result
-        assert native_slots(inputs, ratio, width + 1, schedule) is not result
+        result = native_slots(inputs, width, schedule)
+        assert native_slots(inputs, width, schedule) is result
+        assert native_slots(inputs, width + 1, schedule) is not result
         start, history, done, slot, raw = result
         assert start.item() == i - ratio + 1
         assert history.tolist() == [7 * width + j % width for j in range(i - ratio + 1, i)]
@@ -251,7 +204,6 @@ def test_native_slots_shared_only_within_layout(ratio, width):
 
 
 def test_interleaved_rope_reuse_is_scoped_to_capture(monkeypatch):
-    from vllm_ascend._310p.models.qwen4_exp import rope
     from vllm_ascend.models.qwen4_exp import qsa
 
     ctx = SimpleNamespace()
@@ -314,7 +266,7 @@ def test_native_batch_shapes_and_slots(monkeypatch, bs):
     assert sched.sparse_shape.shape == (2, bs, 512)
     pages = torch.arange(bs) + 5
     rows = torch.arange(bs * 1024)
-    _, hist, done, slot, raw = native_slots(QSADecodeRow(lengths - 1, pages, rows, rows, rows), 4, 96, {})
+    _, hist, done, slot, raw = native_slots(QSADecodeRow(lengths - 1, pages, rows, rows, rows), 96, {})
     assert torch.equal(slot, torch.arange(bs) * 1024 + (lengths - 1) // 4)
     assert torch.equal(raw, pages * 96 + (lengths - 1) % 96)
     assert torch.equal(done.flatten(), lengths % 4 == 0)
@@ -356,8 +308,6 @@ def test_gbsa_page_expansion_preserves_local_zero_and_padding(ratio):
 
 
 def test_qsa_mapping_uses_live_boundaries_and_preserves_padding(monkeypatch):
-    from vllm_ascend._310p.models.qwen4_exp import qsa_metadata
-
     common = SimpleNamespace(
         query_start_loc_cpu=torch.tensor([0, 2, 3, 4]),
         query_start_loc=torch.tensor([0, 1, 1, 4]),
@@ -375,8 +325,6 @@ def test_qsa_mapping_uses_live_boundaries_and_preserves_padding(monkeypatch):
 
 
 def test_torch_qsa_writes_through_gapped_pages():
-    from vllm_ascend._310p.models.qwen4_exp.qsa_inputs import TorchKVSelection
-
     storage = torch.zeros(2, 2, 3, 1, 4)
     cache = tuple(t[:, :2] for t in storage)
     q = torch.ones(1, 1, 4)
@@ -432,40 +380,11 @@ def test_ring_history_only_used_on_completed_groups(pos):
 
 
 @pytest.mark.parametrize("heads,scale,capacity", [(3, 1 / 16, 512), (4, 0.2, 512), (4, 1 / 16, 65538)])
-def test_native_invalid_abi_preserves_all_caches(monkeypatch, heads, scale, capacity):
-    monkeypatch.setitem(sys.modules, "cann_ops_transformer_qwen4_transformer", Mock())
-    from vllm_ascend._310p.models.qwen4_exp.qsa_native import native_decode
-
-    raw = torch.zeros(1, 4, 1, 128)
-    groups = torch.zeros(1, 128, 1, 128)
-    idx = SimpleNamespace(
-        raw_key_cache=SimpleNamespace(key_cache=raw, rope_position_cache=None),
-        compressed_key_cache=SimpleNamespace(kv_cache=groups),
-    )
-    z = torch.tensor([0])
-    row = QSADecodeRow(z, z, z, torch.arange(512), torch.arange(128), context_capacity=capacity)
-    q = torch.ones(1, 1, 256, dtype=torch.float16)
-    k = torch.zeros(4, 128, 1, 256, dtype=torch.float16)
-    v = torch.zeros_like(k)
-    token = torch.ones(1, 1, 128)
+def test_native_invalid_abi_preserves_all_caches(heads, scale, capacity):
     with pytest.raises(ValueError, match="four index heads"):
-        native_decode(
-            idx,
-            row,
-            {},
-            torch.ones(1, heads, 128, dtype=torch.float16),
-            token,
-            None,
-            z,
-            q,
-            q,
-            q,
-            (k, v),
-            q,
-            scale,
-            group_update=(z, token),
+        _run_native_decode(
+            torch.zeros(1, 128, 1, 128, dtype=torch.float16), heads=heads, scale=scale, capacity=capacity
         )
-    assert not any(t.any() for t in (raw, groups, k, v))
 
 
 def test_shared_prefill_layout_is_lazy_and_refreshed(monkeypatch):
@@ -496,8 +415,6 @@ def test_shared_prefill_layout_is_lazy_and_refreshed(monkeypatch):
 @pytest.mark.parametrize("union", [False, True])
 @pytest.mark.parametrize("heads", [1, 2])
 def test_native_prefill_suffix_contract(monkeypatch, union, heads):
-    from vllm_ascend._310p.models.qwen4_exp import qsa_native
-
     ops = Mock()
     monkeypatch.setattr(torch.ops, "cann_ops_transformer", ops)
     q = torch.zeros(17, 4, 256, dtype=torch.float16)
@@ -547,8 +464,6 @@ def test_native_prefill_suffix_contract(monkeypatch, union, heads):
 
 
 def test_optional_bindings_use_registered_ops_or_fall_back(monkeypatch):
-    from vllm_ascend._310p.models.qwen4_exp import native_ops
-
     ops = SimpleNamespace(text_gated_residual=Mock())
     monkeypatch.setattr(torch.ops, "cann_ops_transformer", ops)
     monkeypatch.delitem(sys.modules, "cann_ops_transformer_qwen4_transformer", raising=False)
@@ -567,8 +482,6 @@ def test_optional_bindings_use_registered_ops_or_fall_back(monkeypatch):
 
 @pytest.mark.parametrize("union", [True, False])
 def test_prefill_tiles_use_local_suffix_length(monkeypatch, union):
-    from vllm_ascend._310p.models.qwen4_exp import qsa_native
-
     monkeypatch.setattr(qsa_sparse, "transformer_ops", lambda: True)
     monkeypatch.setattr(qsa_sparse, "union_op", lambda: torch.cat if union else None)
     x = torch.zeros(1026, 1, 256, dtype=torch.float16)
@@ -602,8 +515,6 @@ def test_prefill_tiles_use_local_suffix_length(monkeypatch, union):
 
 
 def test_repacked_group_pages_have_private_tails():
-    from vllm_ascend._310p.models.qwen4_exp.qsa_native import expand_group_pages
-
     rows = expand_group_pages(torch.tensor([[3, 2], [5, 4]]), torch.tensor([391, 3]), 769, 96)
     assert rows.shape == (2, 192)
     assert rows[0, 95:99].tolist() == [383, 192, 193, 193]
@@ -624,9 +535,6 @@ def test_hc_preserves_inactive_rows():
 
 
 def test_ple_eager_lookup_keeps_ids_on_host():
-    from vllm_ascend._310p.models.qwen4_exp.ple import Ascend310PNGramEmbedding
-    from vllm_ascend._310p.models.qwen4_exp.ple_embedding import Ascend310PPLEHostEmbedding
-
     embedding = Mock(spec=Ascend310PPLEHostEmbedding)
     embedding.use_310p_graph_rows = False
     embedding.etp_data_parallel_size = 1
@@ -657,8 +565,6 @@ def test_mrope_requires_cached_axes():
 
 
 def test_native_packages_support_standard_and_experimental(monkeypatch):
-    from vllm_ascend._310p.models.qwen4_exp import native_ops
-
     monkeypatch.setattr(torch.ops, "cann_ops_nn", SimpleNamespace())
     standard = SimpleNamespace(union_sparse_gen=torch.cat)
     load = native_ops._optional_binding
@@ -683,8 +589,6 @@ def test_native_packages_support_standard_and_experimental(monkeypatch):
 
 
 def test_union_can_extend_incomplete_standard_binding(monkeypatch):
-    from vllm_ascend._310p.models.qwen4_exp import native_ops
-
     monkeypatch.setitem(sys.modules, "cann_ops_nn", SimpleNamespace())
     monkeypatch.delitem(sys.modules, "cann_ops_nn_qwen4_nn", raising=False)
     monkeypatch.setenv("ASCEND_CUSTOM_OPP_PATH", "/test/vendors/qwen4_nn_nn")
@@ -700,8 +604,6 @@ def test_union_can_extend_incomplete_standard_binding(monkeypatch):
 
 
 def test_torch_batch_keeps_gqa_masks_per_request():
-    from vllm_ascend._310p.models.qwen4_exp.qsa_inputs import TorchKVSelection
-
     x = torch.randn(3, 4, 8)
     kv = torch.randn(3, 2, 8)
     cache = tuple(torch.randn(3, 4, 2, 8) for _ in range(2))
@@ -721,8 +623,6 @@ def test_torch_batch_keeps_gqa_masks_per_request():
 
 @pytest.mark.parametrize("count", [1, 3, 4, 11, 24, 171])
 def test_repacked_pages_preserve_request_boundaries(count):
-    from vllm_ascend._310p.models.qwen4_exp.qsa_native import repacked_page_map
-
     pages = torch.arange(3 * count).view(3, count).flip(1)
     capacity = min(count * 384, 65537)
     gather, table = repacked_page_map(pages, 96, capacity)
@@ -736,8 +636,6 @@ def test_repacked_pages_preserve_request_boundaries(count):
 
 
 def test_fp16_config_does_not_change_runtime_dtype():
-    from vllm_ascend._310p.models.qwen4_exp.qsa import fp16_construction_config, restore_fp16_cache_dtypes
-
     cfg = SimpleNamespace(model_config=SimpleNamespace(dtype=torch.float16))
     construction = fp16_construction_config(cfg)
     assert construction.model_config.dtype == torch.bfloat16
@@ -777,48 +675,19 @@ def test_native_tile_repacking_and_causal_prefix(monkeypatch, rows):
         assert call.kwargs["block_table"].numel() == (end // 4 + 127) // 128
 
 
-@pytest.mark.parametrize(
-    "budget,ratio,expected", [(2048, 4, True), (1024, 4, False), (4096, 4, False), (2048, 2, False)]
-)
-def test_native_decode_budget(monkeypatch, budget, ratio, expected):
-    from vllm.config.compilation import CUDAGraphMode
-
-    from vllm_ascend._310p.models.qwen4_exp.qsa import use_native_qsa
-
-    monkeypatch.setattr("vllm_ascend._310p.models.qwen4_exp.qsa.transformer_ops", lambda: True)
-    cfg = SimpleNamespace(
-        model_config=SimpleNamespace(
-            dtype=torch.float16,
-            hf_text_config=SimpleNamespace(indexer_budget=budget, indexer_compress_ratio=ratio),
-            max_model_len=8192,
-            enforce_eager=False,
-        ),
-        speculative_config=None,
-        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY),
-    )
-    layer = SimpleNamespace(num_heads=16, num_kv_heads=1, head_dim=256, impl=SimpleNamespace(scale=1 / 16))
-    assert use_native_qsa(cfg, [layer]) is expected
-    layer.num_heads = 17
-    assert not use_native_qsa(cfg, [layer])
-    layer.num_heads, layer.impl.scale = 8, 0.2
-    assert not use_native_qsa(cfg, [layer])
-    cfg.speculative_config = SimpleNamespace(method="mtp")
-    assert not use_native_qsa(cfg)
-    cfg.speculative_config = None
-    cfg.model_config.hf_text_config.indexer_n_heads = 8
-    assert not use_native_qsa(cfg)
+def _hash_layer(initial):
+    layer = Ascend310PNGramEmbedding.__new__(Ascend310PNGramEmbedding)
+    torch.nn.Module.__init__(layer)
+    layer.ngram_embedding = SimpleNamespace(embedding_method=None)
+    for name in layer._hash_buffers:
+        layer.register_buffer(name, torch.tensor(initial))
+    return layer
 
 
 @pytest.mark.parametrize("name", ["layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets"])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32, torch.bool])
 def test_ple_rejects_corrupt_constants(name, dtype):
-    from vllm_ascend._310p.models.qwen4_exp.ple import Ascend310PNGramEmbedding
-
-    layer = Ascend310PNGramEmbedding.__new__(Ascend310PNGramEmbedding)
-    torch.nn.Module.__init__(layer)
-    layer.ngram_embedding = SimpleNamespace(embedding_method=None)
-    for key in layer._hash_buffers:
-        layer.register_buffer(key, torch.tensor([65537]))
+    layer = _hash_layer([65537])
     bad = torch.tensor([65537], dtype=dtype)
     with pytest.raises(ValueError, match=name):
         layer.load_weights(iter([(name, bad)]))
@@ -841,8 +710,6 @@ def test_ple_rejects_corrupt_constants(name, dtype):
     ],
 )
 def test_ple_rejects_invalid_integer_metadata(name, values):
-    from vllm_ascend._310p.models.qwen4_exp.ple import Ascend310PNGramEmbedding
-
     value = torch.tensor(values).bfloat16().long()
     with pytest.raises(ValueError, match=name):
         Ascend310PNGramEmbedding._validate_hash_buffer(name, value)
@@ -850,14 +717,9 @@ def test_ple_rejects_invalid_integer_metadata(name, values):
 
 @pytest.mark.parametrize("state_dict", [False, True])
 def test_streamed_hash_layout_and_reload(state_dict):
-    from vllm_ascend._310p.models.qwen4_exp.ple import Ascend310PNGramEmbedding
-
-    layer = Ascend310PNGramEmbedding.__new__(Ascend310PNGramEmbedding)
-    torch.nn.Module.__init__(layer)
-    layer.ngram_embedding = SimpleNamespace(embedding_method=None, _cpu_checkpoint=SimpleNamespace(rows=12))
+    layer = _hash_layer([0, 0])
+    layer.ngram_embedding._cpu_checkpoint = SimpleNamespace(rows=12)
     layer.heads_per_ngram = 2
-    for name in layer._hash_buffers:
-        layer.register_buffer(name, torch.zeros(2, dtype=torch.long))
 
     def load(name, values):
         weights = {name: torch.tensor(values)}

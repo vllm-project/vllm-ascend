@@ -12,27 +12,22 @@ class _PendingSample(NamedTuple):
     rows: np.ndarray
     slots: np.ndarray
     ends: np.ndarray
-    counts: np.ndarray
 
 
 class PLEHistory:
     """Stage and commit sampled history before reading host embeddings."""
 
-    def defer_sampled_history(self, batch, sampled_ids, num_sampled, states):
-        """Stage sampler output with one host-known valid length per request."""
+    def defer_sampled_history(self, batch, sampled_ids, can_sample, states):
+        """Only ordinary sampling produces one candidate per request. MTP stays synchronous."""
         if not self.uses_ngram_embedding or getattr(batch, "is_dummy", False):
             return False
-
-        counts = np.asarray(num_sampled, dtype=np.int64)
         if (
-            sampled_ids.ndim != 2
-            or sampled_ids.shape[0] != batch.num_reqs
-            or counts.shape != (batch.num_reqs,)
-            or np.any(counts < 0)
-            or np.any(counts > sampled_ids.shape[1])
+            sampled_ids.shape != (batch.num_reqs, 1)
+            or can_sample.shape != (batch.num_reqs,)
+            or can_sample.dtype != np.bool_
         ):
             return False
-        valid_rows = np.flatnonzero(counts)
+        valid_rows = np.flatnonzero(can_sample)
         if not valid_rows.size:
             return False
         slots = batch.idx_mapping_np[valid_rows]
@@ -42,12 +37,11 @@ class PLEHistory:
         self.flush_sampled_history(states)
         ids = sampled_ids.detach()
         staging = getattr(self, "_host_sample_staging", None)
-        width = ids.shape[1]
-        if staging is None or staging.dtype != ids.dtype or staging.shape[1] < width:
+        if staging is None or staging.dtype != ids.dtype:
             capacity = self.vllm_config.scheduler_config.max_num_seqs
-            staging = torch.empty((capacity, width), dtype=ids.dtype, device="cpu", pin_memory=True)
+            staging = torch.empty((capacity, 1), dtype=ids.dtype, device="cpu", pin_memory=True)
             self._host_sample_staging = staging
-        host = staging[: ids.shape[0], :width]
+        host = staging[: batch.num_reqs]
         host.copy_(ids, non_blocking=True)
         # The previous transfer was synchronized before reusing its staging buffer and event.
         ready = getattr(self, "_host_sample_ready", None)
@@ -55,16 +49,14 @@ class PLEHistory:
             self._host_sample_ready = ready = torch.npu.Event()
         ready.record()
         ends = states.total_len.np[slots].copy()
-        valid_counts = counts[valid_rows]
-        self._pending_host_sample = _PendingSample(ready, host, valid_rows, slots, ends, valid_counts)
+        self._pending_host_sample = _PendingSample(ready, host, valid_rows, slots, ends)
         # The next device step reads the last sampled IDs from device state.
-        for slot, end, count in zip(slots, ends, valid_counts, strict=True):
-            states.total_len.stage_write_elem(int(slot), int(end + count))
+        for slot, end in zip(slots, ends, strict=True):
+            states.total_len.stage_write_elem(int(slot), int(end) + 1)
         return True
 
     def finish_sampled_history(self, scheduler_output, states):
-        pending = getattr(self, "_pending_host_sample", None)
-        if pending is None:
+        if getattr(self, "_pending_host_sample", None) is None:
             return
         if (
             scheduler_output.finished_req_ids
@@ -77,16 +69,11 @@ class PLEHistory:
         pending = getattr(self, "_pending_host_sample", None)
         if pending is None:
             return
-        ready, host, rows, slots, ends, counts = pending
+        ready, host, rows, slots, ends = pending
         ready.synchronize()
-        values = host.numpy()
-        history = states.all_token_ids.cpu.numpy()
-        if host.shape[1] == 1:
-            history[slots, ends] = values[rows, 0]
-        else:
-            for row, slot, end, count in zip(rows, slots, ends, counts, strict=True):
-                history[slot, end : end + count] = values[row, :count]
-        states.last_sampled_tokens_cpu.numpy()[slots, 0] = values[rows, counts - 1]
+        values = host.numpy()[rows, 0]
+        states.all_token_ids.cpu.numpy()[slots, ends] = values
+        states.last_sampled_tokens_cpu.numpy()[slots, 0] = values
         self._pending_host_sample = None
 
     @staticmethod

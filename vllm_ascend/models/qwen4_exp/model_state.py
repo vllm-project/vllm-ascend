@@ -181,18 +181,8 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
             input_batch, cudagraph_mode, for_capture
         )
         with qsa_metadata_build_scope(full_graph=full_graph, use_triton_indexer=use_triton_indexer):
-            if compatibility:
-                # The 310P hybrid state builds its own Mamba metadata.
-                return super().prepare_attn(
-                    input_batch,
-                    cudagraph_mode,
-                    block_tables,
-                    slot_mappings,
-                    attn_groups,
-                    kv_cache_config,
-                    for_capture=for_capture,
-                    ubatch_idx=ubatch_idx,
-                )
+            # The 310P hybrid state builds its own Mamba metadata.
+            extra = {} if compatibility else {"model_specific_attn_metadata": model_specific_attn_metadata}
             metadata = super().prepare_attn(
                 input_batch,
                 cudagraph_mode,
@@ -202,9 +192,10 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
                 kv_cache_config,
                 for_capture=for_capture,
                 ubatch_idx=ubatch_idx,
-                model_specific_attn_metadata=model_specific_attn_metadata,
+                **extra,
             )
-        self.qsa_prepared_input_adapter.prepare_attention_metadata(metadata, full_graph=full_graph)
+        if not compatibility:
+            self.qsa_prepared_input_adapter.prepare_attention_metadata(metadata, full_graph=full_graph)
         return metadata
 
     def _uses_global_mamba_pcp(self) -> bool:

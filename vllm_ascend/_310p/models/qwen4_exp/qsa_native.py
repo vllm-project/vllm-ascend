@@ -230,7 +230,7 @@ def native_decode(
     output,
     scale,
     *,
-    group_update=None,
+    group_update,
 ):
     from .native_decode_schedule import NativeDecodeSchedule, batch_pages
 
@@ -336,8 +336,7 @@ def native_decode(
                 _page_major_index_cache(rope_cache), raw_slot, position_row[:, None, :].to(rope_cache.dtype)
             )
 
-    if group_update is not None:
-        _write_graph_slots(physical_groups, *group_update)
+    _write_graph_slots(physical_groups, *group_update)
     _write_graph_slots(cache[0], main_slot, key)
     _write_graph_slots(cache[1], main_slot, value)
     cache_k, cache_v = (t.flatten(0, 1) for t in cache)

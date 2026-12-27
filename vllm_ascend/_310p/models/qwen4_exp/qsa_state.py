@@ -5,7 +5,7 @@ import torch
 
 from .native_decode_schedule import GBSA_PAGE, MAX_NATIVE_CONTEXT
 from .qsa_cache import _page_major_index_cache, _supports_direct_main_pages
-from .qsa_inputs import QSADecodeBatch, QSADecodeRow, TorchKVSelection, stage_device_rows
+from .qsa_inputs import QSADecodeBatch, TorchKVSelection, allocate_decode_rows, stage_device_rows
 
 
 class QSAPageState:
@@ -69,7 +69,15 @@ class QSAPageState:
                 length = int(batch.seq_lens_np[row])
                 pages = 1 if not width else max(1, (length // ratio + width - 1) // width)
                 live = table[row, :pages]
-                if length <= 0 or live.size != pages or live.min() <= 0 or live.max() >= limit:
+                if length <= 0 or live.size != pages:
+                    raise ValueError(f"Invalid live QSA manager page count in group {idx}, request {row}")
+                # Small tables are cheaper to reduce as Python integers. Bound conversion for long contexts.
+                if pages <= 128:
+                    values = live.tolist()
+                    low, high = min(values), max(values)
+                else:
+                    low, high = int(live.min()), int(live.max())
+                if low <= 0 or high >= limit:
                     raise ValueError(f"Invalid live QSA manager page in group {idx}, request {row}")
 
     def configure_graph_padding(self, sizes, num_blocks):
@@ -108,19 +116,18 @@ class QSAPageState:
             return
         # Native LI needs a full TopK extent even for short contexts.
         max_len = max(max_len, budget)
-        if self._use_native_qsa_decode and getattr(self, "_graph_query_len", 1) != 1:
+        if self._use_native_qsa_decode and self._graph_query_len != 1:
             raise ValueError("310P long QSA graph requires one query per request")
         if self._use_native_qsa_decode and max_len > MAX_NATIVE_CONTEXT:
             raise ValueError("310P native QSA context exceeds 65537 tokens")
         group_count = max_len // self._qsa_compress_ratio
-        layers = getattr(self, "_graph_qsa_layers", ())
+        layers = self._graph_qsa_layers
         self._compact_main_pages = (
             self._use_native_qsa_decode
             and bool(layers)
             and all(_supports_direct_main_pages(layer.kv_cache, GBSA_PAGE) for layer in layers)
             and len({layer.kv_cache[0].shape[1] for layer in layers}) == 1
         )
-        self._qsa_context_capacity = max_len
         main_width = max_len
         if self._compact_main_pages:
             page_size = layers[0].kv_cache[0].shape[1]
@@ -131,9 +138,15 @@ class QSAPageState:
             if all(g.shape[1] == groups[0].shape[1] for g in groups):
                 self._group_page_size = groups[0].shape[1]
                 group_count = (group_count + self._group_page_size - 1) // self._group_page_size
-        sizes = (1, 1, 1, main_width, group_count)
-        self._graph_qsa_storage = torch.zeros(capacity * sum(sizes), device=device, dtype=torch.long)
-        self._qsa_rows = tuple(row.split(sizes) for row in self._graph_qsa_storage.view(capacity, -1))
+        self._graph_qsa_storage, self._qsa_rows = allocate_decode_rows(
+            capacity,
+            main_width,
+            group_count,
+            device,
+            main_page_table=self._compact_main_pages,
+            context_capacity=max_len,
+            group_page_size=self._group_page_size,
+        )
         self._host_columns = np.empty(0, dtype=np.int64)
         self._graph_main_columns = torch.arange(main_width, device=device, dtype=torch.long)
         self._graph_group_columns = torch.arange(group_count, device=device, dtype=torch.long)
@@ -142,18 +155,17 @@ class QSAPageState:
         # Reuse the runner's current gathered CPU page tables, including remaps.
         main_idx, raw_idx, compressed_idx = layout
         tables = batch.block_tables_np
-        count = getattr(batch, "num_reqs", 1)
+        count = batch.num_reqs
         width = layer.kv_cache[0].shape[1]
-        groups = layer.indexer.compressed_key_cache.kv_cache
-        group_width = groups.shape[2] if groups.shape[1] == 1 else groups.shape[1]
-        compact_main = getattr(self, "_compact_main_pages", False)
-        compact_groups = getattr(self, "_group_page_size", None) is not None
+        group_width = _page_major_index_cache(layer.indexer.compressed_key_cache.kv_cache).shape[1]
+        compact_main = self._compact_main_pages
+        compact_groups = self._group_page_size is not None
         max_width = max(0 if compact_groups else group_width, 0 if compact_main else width)
         if self._host_columns.size < max_width:
             self._host_columns = np.arange(max_width, dtype=np.int64)
         main_width = self._graph_main_columns.numel()
         staging = torch.empty(
-            (getattr(batch, "num_tokens_after_padding", count), 3 + main_width + self._graph_group_columns.numel()),
+            (batch.num_tokens_after_padding, self._graph_qsa_storage.shape[1]),
             dtype=torch.int64,
             device="cpu",
             pin_memory=self._graph_qsa_storage.device.type == "npu",
@@ -193,7 +205,7 @@ class QSAPageState:
             else:
                 address(dst[split:], tables[compressed_idx][row], group_width, last_group)
             dst[:3] = pos, tables[raw_idx][row, 0], main_slot
-        self._graph_qsa_storage[: staging.numel()].copy_(staging.flatten(), non_blocking=True)
+        self._graph_qsa_storage[: len(staging)].copy_(staging, non_blocking=True)
 
     def _qsa_cache_names(self):
         layers = self._graph_qsa_layers
@@ -203,19 +215,18 @@ class QSAPageState:
             {layer.indexer.compressed_key_cache.prefix for layer in layers},
         )
 
+    @staticmethod
+    def _shared_group(names, groups):
+        """Return the one group covering every layer in a cache role."""
+        matches = [(i, overlap) for i, group in enumerate(groups) if (overlap := names & group)]
+        return matches[0][0] if len(matches) == 1 and matches[0][1] == names else None
+
     def _validate_shared_qsa_cache_groups(self, kv_cache_config) -> None:
-        """Check the page-table sharing contract before capturing or replaying."""
-        layers = self._graph_qsa_layers
-        if len(layers) < 2 or getattr(self, "_validated_qsa_cache_config", None) is kv_cache_config:
+        if len(self._graph_qsa_layers) < 2 or getattr(self, "_validated_qsa_cache_config", None) is kv_cache_config:
             return
-        roles = self._qsa_cache_names()
-        for role, names in zip(("main", "raw", "compressed"), roles, strict=True):
-            matches = [
-                matched
-                for group in kv_cache_config.kv_cache_groups
-                if (matched := names.intersection(group.layer_names))
-            ]
-            if matches != [names]:
+        groups = [set(group.layer_names) for group in kv_cache_config.kv_cache_groups]
+        for role, names in zip(("main", "raw", "compressed"), self._qsa_cache_names(), strict=True):
+            if self._shared_group(names, groups) is None:
                 raise ValueError(f"310P Qwen4 Decode ACLGraph requires one shared {role} QSA cache group")
         self._validated_qsa_cache_config = kv_cache_config
 
@@ -225,35 +236,29 @@ class QSAPageState:
         if cached is not None and cached[0] is groups:
             return cached[1]
 
-        main_names, raw, compressed = self._qsa_cache_names()
+        roles = self._qsa_cache_names()
+        main, raw, compressed = roles
         indexers = raw | compressed
-        indices = {}
-        filtered = []
-        for idx, items in enumerate(groups):
-            kept = []
+        tracked = main | indexers
+        filtered, owners = [], []
+        for items in groups:
+            owned, kept = set(), []
             for group in items:
                 names = set(group.layer_names)
-                if not names or not names.issubset(indexers):
+                # Never drop a mixed group, or accept multiple metadata owners.
+                if owned & names & tracked:
+                    return None
+                owned.update(names)
+                if not names & indexers:
                     kept.append(group)
-                    continue
-                for name in names:
-                    if name in indices:
-                        return None
-                    indices[name] = idx
+                elif not names <= indexers:
+                    return None
             filtered.append(kept)
-        if indices.keys() != indexers:
+            owners.append(owned)
+        indices = tuple(self._shared_group(names, owners) for names in roles)
+        if None in indices:
             return None
-        raw_ids = {indices[name] for name in raw}
-        compressed_ids = {indices[name] for name in compressed}
-        if len(raw_ids) != 1 or len(compressed_ids) != 1:
-            return None
-        main_name = self._graph_qsa_layers[0].layer_name
-        main_ids = [i for i, items in enumerate(groups) for group in items if main_name in group.layer_names]
-        if len(main_ids) != 1 or not main_names.issubset(
-            name for group in groups[main_ids[0]] for name in group.layer_names
-        ):
-            return None
-        layout = (filtered, main_ids[0], raw_ids.pop(), compressed_ids.pop())
+        layout = (filtered, *indices)
         self._native_qsa_layout = (groups, layout)
         return layout
 
@@ -311,15 +316,14 @@ class QSAPageState:
                 self._stage_native_rows(batch, tables, layer)
             else:
                 if live < tokens:
-                    groups = layer.indexer.compressed_key_cache.kv_cache
-                    group_width = groups.shape[2] if groups.shape[1] == 1 else groups.shape[1]
-                    storage = self._graph_qsa_storage.view(self._graph_qsa_capacity, -1)[live:tokens]
+                    group_width = _page_major_index_cache(layer.indexer.compressed_key_cache.kv_cache).shape[1]
+                    storage = self._graph_qsa_storage[live:tokens]
                     tail = torch.empty_like(storage, device="cpu")
                     self._fill_padding_rows(tail.numpy(), layer.kv_cache[0].shape[1], group_width)
                     storage.copy_(tail)
 
                 stage_device_rows(
-                    self._graph_qsa_storage.view(self._graph_qsa_capacity, -1)[:live],
+                    self._graph_qsa_storage[:live],
                     layer,
                     metadata,
                     self._graph_main_columns,
@@ -329,18 +333,8 @@ class QSAPageState:
                     self._group_page_size is not None,
                     multi_query=live > batch.num_reqs,
                 )
-        return QSADecodeBatch(
-            tuple(
-                QSADecodeRow(
-                    *row,
-                    main_page_table=getattr(self, "_compact_main_pages", False),
-                    context_capacity=getattr(self, "_qsa_context_capacity", None),
-                    group_page_size=getattr(self, "_group_page_size", None),
-                )
-                for row in rows
-            ),
-            use_native=self._use_native_qsa_decode,
-        )
+        # Schedules contain per-forward tensors. Share only the stable row views.
+        return QSADecodeBatch(rows, use_native=self._use_native_qsa_decode)
 
     def _stage_visible_kv(self, batch, metadata, tokens, live):
         """Short Torch contexts, including multi-query MTP, need only main KV."""

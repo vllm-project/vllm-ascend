@@ -29,7 +29,9 @@ def use_native_qsa(vllm_config, layers=()):
         and supports_native_selection(cfg.indexer_budget, cfg.indexer_compress_ratio)
         and vllm_config.model_config.max_model_len <= MAX_NATIVE_CONTEXT
         and all(
-            supports_native_heads(layer.num_heads, layer.num_kv_heads, layer.head_dim, layer.impl.scale)
+            # Bindings may become available after a short layer was built without FP16 index caches.
+            layer._needs_indexer_cache
+            and supports_native_heads(layer.num_heads, layer.num_kv_heads, layer.head_dim, layer.impl.scale)
             for layer in layers
         )
         and transformer_ops()

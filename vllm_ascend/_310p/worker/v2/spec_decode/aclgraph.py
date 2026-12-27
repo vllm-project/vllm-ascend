@@ -308,22 +308,17 @@ class DraftQsaDecode(AutoRegressiveAclGraphManager310):
         return desc
 
     def bind_rows(self, desc, metadata):
-        from vllm_ascend._310p.models.qwen4_exp.qsa_inputs import QSADecodeBatch, QSADecodeRow
+        from vllm_ascend._310p.models.qwen4_exp.qsa_inputs import QSADecodeBatch, allocate_decode_rows
 
         if not hasattr(self, "scratch"):
             length = self.speculator.max_model_len
             self.ratio = self.layer.indexer.compress_ratio
             self.cols = torch.arange(length, device=self.speculator.device)
             self.groups = self.cols[: length // self.ratio]
-            self.sizes = (1, 1, 1, length, self.groups.numel())
-            self.scratch = torch.zeros(
-                (self.max_num_reqs, sum(self.sizes)), dtype=torch.long, device=self.speculator.device
+            self.scratch, self.rows = allocate_decode_rows(
+                self.max_num_reqs, length, self.groups.numel(), self.speculator.device
             )
-        n = desc.num_tokens
-        rows = tuple(x.split(self.sizes) for x in self.scratch[:n])
-        metadata[self.layer.layer_name].qsa_310_decode_inputs = QSADecodeBatch(
-            tuple(QSADecodeRow(*row) for row in rows)
-        )
+        metadata[self.layer.layer_name].qsa_310_decode_inputs = QSADecodeBatch(self.rows[: desc.num_tokens])
 
     def run_fullgraph(self, desc):
         from vllm_ascend._310p.models.qwen4_exp.qsa_inputs import stage_device_rows

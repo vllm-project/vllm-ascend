@@ -10,22 +10,56 @@ import torch
 from vllm.config.compilation import CUDAGraphMode
 
 from vllm_ascend._310p.attention.gdn_310 import AscendGatedDeltaNetAttention310
+from vllm_ascend._310p.models.qwen4_exp import ple, qsa
 from vllm_ascend._310p.models.qwen4_exp.model_state import AscendQwen4Exp310ModelState
-from vllm_ascend._310p.models.qwen4_exp.ple import ple_conv
-from vllm_ascend._310p.models.qwen4_exp.qsa import configure_paged_qsa
-from vllm_ascend._310p.models.qwen4_exp.qsa_sparse import _select_top_groups, _selected_tokens, _update_indexer
+from vllm_ascend._310p.models.qwen4_exp.ple import (
+    Ascend310PNGramEmbedding,
+    PleShortConvAttentionMetadata,
+    ple_conv,
+    prepare_ple_graph_inputs,
+)
+from vllm_ascend._310p.models.qwen4_exp.qsa import configure_paged_qsa, use_native_qsa
+from vllm_ascend._310p.models.qwen4_exp.qsa_inputs import QSADecodeBatch, QSADecodeRow, stage_device_rows
+from vllm_ascend._310p.models.qwen4_exp.qsa_sparse import (
+    _select_top_groups,
+    _selected_tokens,
+    _update_indexer,
+    graph_paged_qsa,
+)
 from vllm_ascend._310p.worker.v2.model_state import Ascend310PMambaHybridModelState
 
 
-@pytest.mark.parametrize("prefix", [False, True])
-@pytest.mark.parametrize("drafts", [0, 1, 2, 3, 4])
-def test_long_qsa_dispatch(prefix, drafts):
-    config = SimpleNamespace(
+@pytest.mark.parametrize(
+    "limit,available,expected",
+    [
+        (1024, (False, False), False),
+        (1024, (True, True), True),
+        (1024, (False, True), False),
+        (6400, (False, True), True),
+        (1024, (True, False, True), False),
+    ],
+)
+def test_native_dispatch_requires_prepared_index_caches(monkeypatch, limit, available, expected):
+    config = _qsa_config(limit=limit, eager=False)
+    layers = []
+    for ready in available[:-1]:
+        monkeypatch.setattr(qsa, "transformer_ops", lambda ready=ready: ready)
+        layer = SimpleNamespace(num_heads=8, num_kv_heads=1, head_dim=256, impl=SimpleNamespace(scale=1 / 16))
+        configure_paged_qsa(layer, config)
+        layers.append(layer)
+    monkeypatch.setattr(qsa, "transformer_ops", lambda: available[-1])
+    state = SimpleNamespace(vllm_config=config, _graph_qsa_layers=layers)
+    AscendQwen4Exp310ModelState._resolve_qsa_backend(state)
+    assert state._allow_native_qsa is state._use_native_qsa_decode is expected
+
+
+def _qsa_config(drafts=0, *, limit=4096, budget=2048, ratio=4, eager=True):
+    return SimpleNamespace(
         model_config=SimpleNamespace(
-            hf_text_config=SimpleNamespace(indexer_budget=2048, indexer_compress_ratio=4),
+            hf_text_config=SimpleNamespace(indexer_budget=budget, indexer_compress_ratio=ratio),
             dtype=torch.float16,
-            max_model_len=4096,
-            enforce_eager=True,
+            max_model_len=limit,
+            enforce_eager=eager,
         ),
         parallel_config=SimpleNamespace(
             data_parallel_size=1,
@@ -33,11 +67,39 @@ def test_long_qsa_dispatch(prefix, drafts):
             prefill_context_parallel_size=1,
             decode_context_parallel_size=1,
         ),
-        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE),
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.NONE if eager else CUDAGraphMode.FULL_DECODE_ONLY
+        ),
         speculative_config=SimpleNamespace(method="mtp", num_speculative_tokens=drafts) if drafts else None,
-        cache_config=SimpleNamespace(cache_dtype="auto", enable_prefix_caching=prefix, block_size=384),
+        cache_config=SimpleNamespace(cache_dtype="auto", block_size=384),
         kv_transfer_config=None,
     )
+
+
+@pytest.mark.parametrize(
+    "budget,ratio,expected", [(2048, 4, True), (1024, 4, False), (4096, 4, False), (2048, 2, False)]
+)
+def test_native_decode_budget(monkeypatch, budget, ratio, expected):
+    monkeypatch.setattr("vllm_ascend._310p.models.qwen4_exp.qsa.transformer_ops", lambda: True)
+    cfg = _qsa_config(limit=8192, budget=budget, ratio=ratio, eager=False)
+    layer = SimpleNamespace(
+        _needs_indexer_cache=True, num_heads=16, num_kv_heads=1, head_dim=256, impl=SimpleNamespace(scale=1 / 16)
+    )
+    assert use_native_qsa(cfg, [layer]) is expected
+    layer.num_heads = 17
+    assert not use_native_qsa(cfg, [layer])
+    layer.num_heads, layer.impl.scale = 8, 0.2
+    assert not use_native_qsa(cfg, [layer])
+    cfg.speculative_config = SimpleNamespace(method="mtp")
+    assert not use_native_qsa(cfg)
+    cfg.speculative_config = None
+    cfg.model_config.hf_text_config.indexer_n_heads = 8
+    assert not use_native_qsa(cfg)
+
+
+@pytest.mark.parametrize("drafts", [0, 1, 2, 3, 4])
+def test_long_qsa_dispatch(drafts):
+    config = _qsa_config(drafts)
     layer = SimpleNamespace()
     if drafts > 3:
         with pytest.raises(ValueError):
@@ -208,10 +270,20 @@ def test_qsa_single_tensor_zeroing(logical, width):
         zeroer.init_meta([group], [logical // 2], "float16", set(), context)
 
 
+def _draft_layer():
+    return SimpleNamespace(
+        layer_name="main",
+        kv_cache=(torch.empty(10, 8, 1, 1),),
+        indexer=SimpleNamespace(
+            compress_ratio=4,
+            raw_key_cache=SimpleNamespace(prefix="raw"),
+            compressed_key_cache=SimpleNamespace(prefix="groups", kv_cache=torch.empty(10, 1, 2, 1)),
+        ),
+    )
+
+
 @pytest.mark.parametrize("width", [2, 3, 4])
 def test_graph_token_request_mapping(width):
-    from vllm_ascend._310p.models.qwen4_exp.qsa_inputs import stage_device_rows
-
     main = torch.tensor([[7, 4, 9], [2, 6, 3]])
     comp = torch.tensor([[2, 5, 3], [7, 8, 4]])
     raw = torch.tensor([[4], [9]])
@@ -224,27 +296,10 @@ def test_graph_token_request_mapping(width):
         "main": SimpleNamespace(block_table=main, slot_mapping=slots),
         "groups": SimpleNamespace(block_table=comp),
     }
-    layer = SimpleNamespace(
-        layer_name="main",
-        kv_cache=(torch.empty(10, 8, 1, 1),),
-        indexer=SimpleNamespace(
-            raw_key_cache=SimpleNamespace(prefix="raw"),
-            compressed_key_cache=SimpleNamespace(prefix="groups", kv_cache=torch.empty(10, 1, 2, 1)),
-        ),
-    )
+    layer = _draft_layer()
     storage = torch.zeros(len(owners), 33, dtype=torch.long)
     rows = [x.split([1, 1, 1, 24, 6]) for x in storage]
-    stage_device_rows(
-        storage,
-        layer,
-        metadata,
-        torch.arange(24),
-        torch.arange(6),
-        4,
-        False,
-        False,
-        multi_query=True,
-    )
+    stage_device_rows(storage, layer, metadata, torch.arange(24), torch.arange(6), 4, multi_query=True)
     for i, (pos, ring, slot, keys, groups) in enumerate(rows):
         req = owners[i]
         assert (pos.item(), ring.item(), slot.item()) == (positions[i], raw[req, 0], slots[i])
@@ -256,8 +311,6 @@ def test_graph_token_request_mapping(width):
 
 @pytest.mark.parametrize("offsets,rows", [([0, 5], 13), ([0, 4], 16), ([0, 6], 16), ([0, 5], 11), ([0], 16)])
 def test_ple_checkpoint_layout(offsets, rows):
-    from vllm_ascend._310p.models.qwen4_exp.ple import Ascend310PNGramEmbedding
-
     validate = Ascend310PNGramEmbedding._validate_layout
     args = torch.tensor([1, 3, 5]), torch.tensor([5, 7]), torch.tensor(offsets), 1, rows
     if rows == 13:
@@ -270,9 +323,6 @@ def test_ple_checkpoint_layout(offsets, rows):
 @pytest.mark.parametrize("width", [2, 3, 4])
 @pytest.mark.parametrize("tail", range(4))
 def test_graph_sparse_verify_causal_and_rollback(width, tail):
-    from vllm_ascend._310p.models.qwen4_exp.qsa_inputs import QSADecodeBatch, QSADecodeRow
-    from vllm_ascend._310p.models.qwen4_exp.qsa_sparse import graph_paged_qsa
-
     ring = torch.full((2, 8, 1, 1), torch.nan)
     groups = torch.full((2, 8, 1, 1), torch.nan)
     cache = (torch.zeros(2, 32, 1, 1), torch.full((2, 32, 1, 1), torch.nan))
@@ -335,10 +385,8 @@ def test_reused_request_slot_drops_stale_mtp_acceptance(monkeypatch, hit):
 
 
 def test_ple_graph_groups_keep_independent_buffers():
-    from vllm_ascend._310p.models.qwen4_exp.ple import PleShortConvAttentionMetadata, prepare_ple_graph_inputs
-
     batch = SimpleNamespace(num_tokens_after_padding=2, num_reqs_after_padding=2, num_reqs=2)
-    buffers = {k: (torch.zeros(2).long(), torch.zeros(2).bool(), torch.zeros(2).long()) for k in ("a", "b")}
+    buffers = {}
     metadata = {}
     for name, page in (("a", 3), ("b", 7)):
         item = object.__new__(PleShortConvAttentionMetadata)
@@ -346,9 +394,9 @@ def test_ple_graph_groups_keep_independent_buffers():
         item.state_indices_tensor = torch.tensor([page, page + 1])
         item.has_initial_states_d = None
         metadata[name] = item
-    prepare_ple_graph_inputs(metadata, batch, buffers, 1, True, None)
+    prepare_ple_graph_inputs(metadata, batch, buffers, 1, True, None, capacity=2, device="cpu")
     captured = {k: v.ple_310_graph_inputs[0] for k, v in metadata.items()}
-    prepare_ple_graph_inputs(dict(reversed(metadata.items())), batch, buffers, 1, False, None)
+    prepare_ple_graph_inputs(dict(reversed(metadata.items())), batch, buffers, 1, False, None, capacity=2, device="cpu")
     assert captured["a"].tolist() == [3, 4]
     assert captured["b"].tolist() == [7, 8]
 
@@ -410,8 +458,6 @@ def test_qwen4_draft_config(monkeypatch, arch):
 
 @pytest.mark.parametrize("cpu,eager,raises", [(True, False, False), (False, True, False), (False, False, True)])
 def test_ple_graph_config(monkeypatch, cpu, eager, raises):
-    from vllm_ascend._310p.models.qwen4_exp import ple
-
     cfg = SimpleNamespace(
         model_config=SimpleNamespace(enforce_eager=eager),
         compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY),
@@ -441,15 +487,7 @@ def test_draft_replay_refreshes_position_and_physical_slot(monkeypatch):
 
     manager = object.__new__(mod.DraftQsaDecode)
     manager.max_num_reqs = 1
-    manager.layer = SimpleNamespace(
-        layer_name="main",
-        kv_cache=(torch.empty(5, 8, 1, 1),),
-        indexer=SimpleNamespace(
-            compress_ratio=4,
-            raw_key_cache=SimpleNamespace(prefix="raw"),
-            compressed_key_cache=SimpleNamespace(prefix="groups", kv_cache=torch.empty(10, 1, 2, 1)),
-        ),
-    )
+    manager.layer = _draft_layer()
     meta = {
         "main": SimpleNamespace(block_table=torch.tensor([[2, 4]])),
         "raw": SimpleNamespace(block_table=torch.tensor([[3]])),

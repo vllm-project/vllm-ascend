@@ -189,16 +189,13 @@ class AscendQwen4Exp310ModelState(QSAPageState, PLEHistory, AscendQwen4ExpModelS
             metadata[layer.layer_name].qsa_310_decode_inputs = inputs
         if active:
             padding_base = getattr(self, "_padding_base", None)
-            from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionMetadata
-
-            for name, item in metadata.items():
-                if isinstance(item, PleShortConvAttentionMetadata) and name not in self._graph_ple:
-                    self._graph_ple[name] = tuple(
-                        torch.empty(
-                            self._graph_qsa_capacity // self._graph_query_len,
-                            device=self._graph_arange.device,
-                            dtype=dtype,
-                        )
-                        for dtype in (torch.long, torch.bool, torch.long)
-                    )
-            prepare_ple_graph_inputs(metadata, batch, self._graph_ple, self._graph_query_len, capture, padding_base)
+            prepare_ple_graph_inputs(
+                metadata,
+                batch,
+                self._graph_ple,
+                self._graph_query_len,
+                capture,
+                padding_base,
+                capacity=self._graph_qsa_capacity // self._graph_query_len,
+                device=self._graph_arange.device,
+            )

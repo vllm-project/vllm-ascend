@@ -5,6 +5,8 @@ from dataclasses import dataclass, field
 
 import torch
 
+from .qsa_cache import _page_major_index_cache
+
 
 @dataclass(frozen=True)
 class TorchKVSelection:
@@ -23,6 +25,13 @@ class QSADecodeRow:
     main_page_table: bool = False
     context_capacity: int | None = None
     group_page_size: int | None = None
+
+
+def allocate_decode_rows(capacity, main_width, group_width, device, **layout):
+    """Keep row views stable across replays. Each manager owns its storage."""
+    sizes = (1, 1, 1, main_width, group_width)
+    storage = torch.zeros((capacity, sum(sizes)), device=device, dtype=torch.long)
+    return storage, tuple(QSADecodeRow(*row.split(sizes), **layout) for row in storage)
 
 
 @dataclass(frozen=True)
@@ -82,8 +91,7 @@ def stage_device_rows(
     compressed = layer.indexer.compressed_key_cache
     group_table = metadata[compressed.prefix].block_table
     page = layer.kv_cache[0].shape[1]
-    cache = compressed.kv_cache
-    group_page = cache.shape[2] if cache.shape[1] == 1 else cache.shape[1]
+    group_page = _page_major_index_cache(compressed.kv_cache).shape[1]
     count = storage.shape[0]
     if multi_query:
         # Verification tokens can share a request but never a logical position.

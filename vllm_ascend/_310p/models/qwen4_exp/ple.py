@@ -462,7 +462,7 @@ def prepare_ple_decode_offsets(metadata, accepted, scheduled):
                 item.ple_310_decode_offsets = offsets[: item.num_decodes]
 
 
-def prepare_ple_graph_inputs(metadata, batch, buffers, query_len, capture, padding_base):
+def prepare_ple_graph_inputs(metadata, batch, buffers, query_len, capture, padding_base, *, capacity, device):
     tokens = batch.num_tokens_after_padding
     rows = batch.num_reqs_after_padding
     if rows == 0 or tokens % rows or not 1 <= tokens // rows <= query_len:
@@ -476,6 +476,10 @@ def prepare_ple_graph_inputs(metadata, batch, buffers, query_len, capture, paddi
             continue
         # Multiple PLE groups can have different physical pages. Keep the
         # backing stable per layer across capture and replay, independent of order.
+        if name not in buffers:
+            buffers[name] = tuple(
+                torch.empty(capacity, device=device, dtype=dtype) for dtype in (torch.long, torch.bool, torch.long)
+            )
         ple_inputs = tuple(t[:rows] for t in buffers[name])
         conv_slot, initial, accepted_offset = ple_inputs
         conv_slot.zero_()

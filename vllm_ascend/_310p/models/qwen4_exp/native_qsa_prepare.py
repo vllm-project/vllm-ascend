@@ -6,6 +6,8 @@ from contextvars import ContextVar
 
 import torch
 
+from .native_decode_schedule import GROUP_SIZE
+
 _schedule = ContextVar("qsa_native_schedule", default=None)
 
 
@@ -32,26 +34,21 @@ def axis_masks(half, sections, device):
     return masks
 
 
-def native_slots(inputs, ratio, ring_width, schedule):
+def native_slots(inputs, ring_width, schedule):
     """All layers in this schedule share page tables, never their KV contents."""
     pos, raw_page, group_rows = inputs.positions, inputs.raw_pages, inputs.group_rows
     page_size = inputs.group_page_size
-    key = ("slots", ratio, ring_width, page_size)
+    key = ("slots", ring_width, page_size)
     if key not in schedule:
-        start = pos - (ratio - 1)
+        start = pos - (GROUP_SIZE - 1)
         base = raw_page * ring_width
-        offsets = torch.arange(ratio - 1, device=pos.device)
+        offsets = torch.arange(GROUP_SIZE - 1, device=pos.device)
         history = (base[:, None] + (start[:, None] + offsets) % ring_width).flatten()
-        if ratio == 4:
-            # Logical positions are nonnegative. The history start can be negative.
-            # Reuse the quotient to avoid a separate BitwiseAnd on 310P.
-            position = pos.to(torch.int32)
-            quotient = torch.bitwise_right_shift(position, 2)
-            complete = position - quotient * ratio == ratio - 1
-            index = quotient.long()
-        else:
-            index = pos // ratio
-            complete = (pos + 1) % ratio == 0
+        # Native LI always uses four tokens per group. Reuse the quotient for the remainder.
+        position = pos.to(torch.int32)
+        quotient = torch.bitwise_right_shift(position, 2)
+        complete = position - quotient * GROUP_SIZE == GROUP_SIZE - 1
+        index = quotient.long()
         width = group_rows.numel() // pos.numel()
         if page_size is not None:
             # Partial groups must read/write the last live slot, even at a page boundary.

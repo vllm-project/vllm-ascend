@@ -264,13 +264,12 @@ def _prefill_mode(indexer, budget, logical, start, stop):
 def eager_paged_qsa(indexer, hidden, positions, query, key, value, cache, output, main, raw, compressed, scale, budget):
     """Share paged KV writes and causal attention across short and long contexts."""
     tokens = raw.num_actual_tokens
-    if hasattr(raw, "qsa_310_host_layout"):
-        # The first layer materializes the shared raw metadata lazily.
-        if raw.qsa_310_host_layout is None:
-            raw.qsa_310_host_layout = _host_layout(raw)
-        logical, starts = raw.qsa_310_host_layout
-    else:
-        logical, starts = _host_layout(raw)
+    layout = getattr(raw, "qsa_310_host_layout", None)
+    if layout is None:
+        layout = _host_layout(raw)
+        if hasattr(raw, "qsa_310_host_layout"):
+            raw.qsa_310_host_layout = layout
+    logical, starts = layout
     # Only configurations that can select groups need to maintain indexer history.
     if compressed is not None:
         index_query, group_cache = _update_indexer(
@@ -443,7 +442,7 @@ def _graph_sparse_chunk(
     if schedule is not None:
         from .native_qsa_prepare import native_slots, rope_schedule
 
-        group_start, history_slots, completed, group_slot, raw_slot = native_slots(inputs, ratio, ring_width, schedule)
+        group_start, history_slots, completed, group_slot, raw_slot = native_slots(inputs, ring_width, schedule)
         with rope_schedule(schedule):
             index_query, token_key = indexer.project_qk(hidden, positions)
     else:

@@ -654,18 +654,25 @@ def test_sample_masks_token_ids_before_grammar_and_sampling(mask_token_ids: bool
     assert output.sampled_token_ids.tolist() == [2 if mask_token_ids else 1] * num_rows
 
 
-def test_qwen4_decode_defers_history_until_ple_lookup():
+@pytest.mark.parametrize(
+    "prefill,drafts,scheduled,computed,defer",
+    [
+        (False, {}, [1, 1], [4, 4], True),
+        (True, {}, [1, 2], [4, 2], False),
+        (False, {}, [1, 1], [4, 3], False),
+        (False, {"r": [1]}, [1, 2], [4, 4], False),
+        (True, {}, [1, 1], [4, 4], False),
+    ],
+)
+def test_qwen4_decode_defers_history_until_ple_lookup(prefill, drafts, scheduled, computed, defer):
     runner = object.__new__(NPUModelRunner310V2)
-    runner.req_states = object()
-    state = Mock()
-    runner.model_state = state
-    batch = SimpleNamespace(is_single_token_decode=True)
-    runner._prepare_inputs_310p = Mock(return_value=batch)
-    scheduler = object()
-    desc = SimpleNamespace(cg_mode=model_runner_module.CUDAGraphMode.FULL)
-    assert runner.prepare_inputs(scheduler, None, desc, 0) is batch
-    runner._prepare_inputs_310p.assert_called_once_with(scheduler, desc)
-    state.flush_sampled_history.assert_not_called()
+    runner.pcp_manager = None
+    runner.req_states, runner.model_state = object(), Mock()
+    assert (
+        runner._prepare_decode_history(prefill, drafts, np.array(scheduled), np.array(computed), np.array([4, 4]))
+        is defer
+    )
+    assert runner.model_state.flush_sampled_history.call_count == int(not defer)
 
 
 @pytest.mark.parametrize(("finished_req_ids", "sync_count"), [({"finished"}, 1), (set(), 0)])

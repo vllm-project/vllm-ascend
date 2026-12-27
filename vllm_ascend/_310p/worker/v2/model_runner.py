@@ -378,19 +378,9 @@ class NPUModelRunner310V2(NPUModelRunner):
             decode_graph_eligible = bool((prefill_runs_as_decode_np | ~is_prefilling_np).all())
         self.eplb.set_batch_phase(batch_has_prefill)
         computed = self.req_states.num_computed_tokens_np[idx_mapping_np]
-        # A rewind can revisit prompt tokens even after prefill was marked complete.
-        single_decode = (
-            not batch_has_prefill
-            and not draft_tokens_map
-            and self.pcp_manager is None
-            and num_tokens == num_reqs
-            and bool(np.all(num_scheduled_tokens == 1))
-            and bool(np.all(computed >= prefill_len_np))
+        single_decode = self._prepare_decode_history(
+            batch_has_prefill, draft_tokens_map, num_scheduled_tokens, computed, prefill_len_np
         )
-        if not single_decode:
-            flush = getattr(self.model_state, "flush_sampled_history", None)
-            if flush is not None:
-                flush(self.req_states)
         self._prepare_token_inputs_cpu(
             idx_mapping_np,
             query_start_loc_np,
@@ -1206,6 +1196,21 @@ class NPUModelRunner310V2(NPUModelRunner):
                 self.next_prefill_tokens_cpu[req_idx] = self.req_states.all_token_ids.cpu[req_idx, next_position]
         input_ids.copy_(self.input_ids_cpu[: input_ids.shape[0]], non_blocking=True)
         next_prefill_tokens.copy_(self.next_prefill_tokens_cpu, non_blocking=True)
+
+    def _prepare_decode_history(self, has_prefill, drafts, scheduled, computed, prefill_len) -> bool:
+        # A rewind can revisit prompt tokens after prefill was marked complete.
+        if (
+            not has_prefill
+            and not drafts
+            and self.pcp_manager is None
+            and np.all(scheduled == 1)
+            and np.all(computed >= prefill_len)
+        ):
+            return True
+        flush = getattr(self.model_state, "flush_sampled_history", None)
+        if flush is not None:
+            flush(self.req_states)
+        return False
 
     def _prepare_token_inputs_cpu(
         self,
