@@ -373,7 +373,13 @@ def _capture_aux_hidden_state(
 ):
     if layer_id not in self.aux_hidden_state_layers:
         return
-    aux_hidden_state = hidden_states if residual is None else hidden_states + residual
+    # Clone into a contiguous buffer when residual is None (e.g. layer-0
+    # embedding) so later in-place ops cannot alias-mutate aux and PP sends
+    # always receive a contiguous tensor.
+    if residual is None:
+        aux_hidden_state = hidden_states.clone(memory_format=torch.contiguous_format)
+    else:
+        aux_hidden_state = hidden_states + residual
     if is_sequence_parallel is None:
         is_sequence_parallel = aux_hidden_state.shape[0] != positions.shape[0]
     if is_sequence_parallel:
