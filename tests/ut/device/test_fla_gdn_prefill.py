@@ -163,9 +163,11 @@ class TestFlaGdnPrefillAdaptor(TestCase):
         """K-first transposes warm initial_state and skips transpose on cold prefill."""
         from vllm_ascend.device.device_op import BaseDeviceAdaptor
 
-        state = torch.arange(STATE_SLOTS * HV * HEAD_DIM * HEAD_DIM, dtype=torch.float32).reshape(
-            STATE_SLOTS, HV, HEAD_DIM, HEAD_DIM
-        ).to(torch.bfloat16)
+        state = (
+            torch.arange(STATE_SLOTS * HV * HEAD_DIM * HEAD_DIM, dtype=torch.float32)
+            .reshape(STATE_SLOTS, HV, HEAD_DIM, HEAD_DIM)
+            .to(torch.bfloat16)
+        )
         q, k, v, g, beta = make_inputs()
 
         # Warm chunked prefill (has_initial_state=True): initial_state transposed to K-first, final transposed back

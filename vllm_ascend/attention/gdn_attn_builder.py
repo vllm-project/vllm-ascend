@@ -409,6 +409,10 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
     build_device_chunk_metadata = True
     batch_follower_finalize = False
+    _seq_indices_pool_idx: int = 0
+    _spec_sequence_indices_pool: list[torch.Tensor] | None = None
+    _non_spec_sequence_indices_pool: list[torch.Tensor] | None = None
+    _contiguous_range_tensor: torch.Tensor | None = None
 
     def _supports_block_table_update(self) -> bool:
         # Derived builders can own additional per-group state (e.g. RecoverSSM).
@@ -593,7 +597,8 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         capacity = max(self.spec_sequence_indices.shape[0], num_reqs)
         pool_size = 4
         if (
-            not hasattr(self, "_spec_sequence_indices_pool")
+            self._spec_sequence_indices_pool is None
+            or self._non_spec_sequence_indices_pool is None
             or self._spec_sequence_indices_pool[0].device != device
             or self._spec_sequence_indices_pool[0].shape[0] < capacity
         ):
@@ -1206,10 +1211,11 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                     and not any(masks_list[:n_non_spec_reqs])
                     and all(masks_list[n_non_spec_reqs:])
                 )
+                range_tensor: torch.Tensor | None = None
                 if is_spec_prefix or is_non_spec_prefix:
                     range_dev = query_start_loc.device
                     if (
-                        not hasattr(self, "_contiguous_range_tensor")
+                        self._contiguous_range_tensor is None
                         or self._contiguous_range_tensor.device != range_dev
                         or self._contiguous_range_tensor.numel() < total_toks_m
                     ):
@@ -1222,27 +1228,30 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                             ),
                         )
                         self._contiguous_range_tensor = torch.arange(max_toks, dtype=torch.int64, device=range_dev)
+                    range_tensor = self._contiguous_range_tensor
                 if is_spec_prefix:
+                    assert range_tensor is not None
                     split_tok = int(query_start_loc_cpu[num_spec_decodes].item())
                     spec_req_slice = (0, num_spec_decodes)
                     non_spec_req_slice = (num_spec_decodes, n_reqs_m)
                     spec_token_slice = (0, split_tok)
                     non_spec_token_slice = (split_tok, total_toks_m)
-                    spec_token_indx = self._contiguous_range_tensor[:split_tok]
-                    non_spec_token_indx = self._contiguous_range_tensor[split_tok:total_toks_m]
+                    spec_token_indx = range_tensor[:split_tok]
+                    non_spec_token_indx = range_tensor[split_tok:total_toks_m]
                     spec_state_indices_tensor = block_table_tensor[:num_spec_decodes, : self.num_spec + 1]
                     non_spec_state_indices_tensor = block_table_tensor[num_spec_decodes:, 0]
                     non_spec_conv1d_cache_indices = non_spec_state_indices_tensor
                     spec_query_start_loc = query_start_loc[: num_spec_decodes + 1]
                     non_spec_query_start_loc = query_start_loc[num_spec_decodes:] - split_tok
                 elif is_non_spec_prefix:
+                    assert range_tensor is not None
                     split_tok = int(query_start_loc_cpu[n_non_spec_reqs].item())
                     non_spec_req_slice = (0, n_non_spec_reqs)
                     spec_req_slice = (n_non_spec_reqs, n_reqs_m)
                     non_spec_token_slice = (0, split_tok)
                     spec_token_slice = (split_tok, total_toks_m)
-                    non_spec_token_indx = self._contiguous_range_tensor[:split_tok]
-                    spec_token_indx = self._contiguous_range_tensor[split_tok:total_toks_m]
+                    non_spec_token_indx = range_tensor[:split_tok]
+                    spec_token_indx = range_tensor[split_tok:total_toks_m]
                     non_spec_state_indices_tensor = block_table_tensor[:n_non_spec_reqs, 0]
                     non_spec_conv1d_cache_indices = non_spec_state_indices_tensor
                     spec_state_indices_tensor = block_table_tensor[n_non_spec_reqs:, : self.num_spec + 1]
@@ -1381,9 +1390,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
 
         if num_prefills > 0:
             if non_spec_req_slice is not None:
-                has_initial_state = (m.compute_num_computed_tokens() > 0)[
-                    non_spec_req_slice[0] : non_spec_req_slice[1]
-                ]
+                has_initial_state = (m.compute_num_computed_tokens() > 0)[non_spec_req_slice[0] : non_spec_req_slice[1]]
             else:
                 has_initial_state = self._build_prefill_has_initial_state(
                     context_lens_tensor=m.compute_num_computed_tokens(),
@@ -1634,10 +1641,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         elif m.num_prefills == 0:
             # Like upstream, pure decode rows form a prefix before graph padding.
             spec_indices = block_table[: m.num_spec_decodes, : self.num_spec + 1]
-        elif (
-            getattr(m, "spec_req_slice", None) is not None
-            and getattr(m, "non_spec_req_slice", None) is not None
-        ):
+        elif getattr(m, "spec_req_slice", None) is not None and getattr(m, "non_spec_req_slice", None) is not None:
             s0, s1 = m.spec_req_slice
             ns0, ns1 = m.non_spec_req_slice
             spec_indices = block_table[s0:s1, : self.num_spec + 1]

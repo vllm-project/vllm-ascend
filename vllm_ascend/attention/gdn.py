@@ -1409,13 +1409,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         if has_spec_decode and core_attn_out_non_spec is not None:
             if spec_token_slice is not None and non_spec_token_slice is not None:
                 if spec_token_slice[0] == 0 and non_spec_token_slice[0] == spec_token_slice[1]:
-                    recurrent_out = torch.cat(
-                        (core_attn_out_spec.squeeze(0), core_attn_out_non_spec.squeeze(0)), dim=0
-                    )
+                    recurrent_out = torch.cat((core_attn_out_spec.squeeze(0), core_attn_out_non_spec.squeeze(0)), dim=0)
                 elif non_spec_token_slice[0] == 0 and spec_token_slice[0] == non_spec_token_slice[1]:
-                    recurrent_out = torch.cat(
-                        (core_attn_out_non_spec.squeeze(0), core_attn_out_spec.squeeze(0)), dim=0
-                    )
+                    recurrent_out = torch.cat((core_attn_out_non_spec.squeeze(0), core_attn_out_spec.squeeze(0)), dim=0)
                 else:
                     merged_out = torch.empty(
                         (1, num_actual_tokens, *core_attn_out_spec.shape[2:]),
