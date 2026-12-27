@@ -272,6 +272,20 @@ Kimi K3 configuration, multimodal processing, reasoning parsing, and tool parsin
 
 The A2 capabilities have not changed in this release and remain consistent with **vLLM-Ascend 0.23.0**; no iterative updates have been made.
 
+!!! note
+    Keep breakable CUDAGraph disabled for speculative decoding unless all
+    runtime batch descriptors are warmed before serving traffic. Breakable graph
+    capture is lazy and synchronous on the first unseen descriptor, which can
+    create a long idle interval between the draft and target model. Set the
+    variable explicitly on every serving process:
+
+    ```shell
+    export VLLM_USE_BREAKABLE_CUDAGRAPH=0
+    ```
+
+    This keeps the validated `FULL_DECODE_ONLY` graph path while avoiding
+    runtime capture pauses.
+
 ### 5.1 Mixed Prefill/Decode Deployment
 
 === "950DT products (four-node)"
