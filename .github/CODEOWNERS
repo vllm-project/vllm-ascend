@@ -3,7 +3,6 @@
 # Infra, CI
 /.gemini @wangxiyuan
 /.github @zhangxinyuehfad @czydyy
-/.github/workflows/bot_pr_labeler.yaml @zhangxinyuehfad @czydyy
 /.github/CODEOWNERS @wangxiyuan
 /tools @zhangxinyuehfad @czydyy
 /.gitignore @zhangxinyuehfad @czydyy

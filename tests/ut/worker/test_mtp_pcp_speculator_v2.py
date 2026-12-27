@@ -65,19 +65,6 @@ def _stub_ascend_config(monkeypatch):
     )
 
 
-def _fake_config_replace(config, **changes):
-    values = vars(config).copy()
-    values.update(changes)
-    return SimpleNamespace(**values)
-
-
-def _config(additional_config, pp_size=2):
-    return SimpleNamespace(
-        parallel_config=SimpleNamespace(pipeline_parallel_size=pp_size),
-        additional_config=additional_config,
-    )
-
-
 @pytest.fixture
 def eplb_worker_config(tmp_path):
     # Exercise real config validation without downloading metadata or weights.

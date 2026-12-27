@@ -201,7 +201,7 @@ All E2E tests run on NPU. E2E routing is determined by the `runner_mapping` patt
 | `tests/e2e/pull_request/two_card/_310p/` | 310P NPU x2 |
 | `tests/e2e/pull_request/four_card/_310p/` | 310P NPU x4 |
 
-Individual files pinned by their own pattern (for example A5-only tests routed to `a5-4`) take precedence over the directory rows. `tests/e2e/pull_request/eight_card/` has no routing rule and holds no test files. The rendered documentation keeps the user-facing copy of these rules in `docs/source/developer_guide/contribution/ci.md`.
+File-specific patterns take precedence over directory rules. `tests/e2e/pull_request/eight_card/` has no routing rule and holds no test files.
 
 ## Adding a New UT Test
 
@@ -219,7 +219,7 @@ No configuration change is needed: the precision-testing recommendation and `--a
 
 2. Add one line for the file under `estimated_times:` in `estimated_times.yaml`. A rough estimate in seconds is enough. `coverage.py` fails the `select-tests` job when a PR E2E test file has no entry.
 
-3. For a test that runs only on A5, add a `runner_mapping` rule with `default: a5-4` in `test_config.yaml`.
+3. For an A5-only test, set `default` in the `runner_mapping` rule in `test_config.yaml` to the [A5 partition](../docs/source/developer_guide/contribution/ci.md#which-runner-a-test-runs-on) matching the test’s card count.
 
 The directory decides the default runner. The routing metadata needs no other change.
 

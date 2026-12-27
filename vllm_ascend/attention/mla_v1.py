@@ -328,7 +328,7 @@ class AscendMLAAttention(MLAAttention):
         if getattr(self.impl, "enable_sparse_sfa_c8", False):
             from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 
-            head_size = C8_ROW_BYTES
+            head_size = getattr(self.impl, "sfa_qsfa_packed_kv_head_dim", C8_ROW_BYTES)
             dtype = self.impl.c8_cache_dtype
         return replace(
             spec,

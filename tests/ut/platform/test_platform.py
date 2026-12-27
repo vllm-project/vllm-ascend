@@ -137,13 +137,10 @@ def test_dcp_kv_transfer_resolves_default_interleave_before_cache_initialization
     ]
     groups = layouts
     local_groups = [groups[1]]
-    with (
-        patch.object(DefaultKVCacheConfigBuilder, "get_kv_cache_groups", side_effect=[groups, local_groups]),
-        patch.object(worker_module, "get_kv_cache_config_builder", return_value=builder),
-    ):
+    with patch.object(DefaultKVCacheConfigBuilder, "get_kv_cache_groups", side_effect=[groups, local_groups]):
         assert builder.get_kv_cache_groups(config, {}) is groups
         # A single rank can see a different block size from EngineCore.
-        assert worker_module.get_kv_cache_groups(worker.vllm_config, {}) is local_groups
+        assert builder.get_kv_cache_groups(worker.vllm_config, {}, resolve_dcp_interleave=False) is local_groups
         assert worker.vllm_config.parallel_config.cp_kv_cache_interleave_size == 1
 
     VllmConfig.adjust_dcp_kv_cache_interleave_size(config, groups)
@@ -1163,8 +1160,9 @@ def test_platform_startup_log_directory(tmp_path, monkeypatch, use_custom_path):
     config.model_config = None  # The platform logs a startup warning before full config initialization.
 
     monkeypatch.setattr(ascend_config, "_ASCEND_CONFIG", None)
+    monkeypatch.setattr(ascend_config, "_DEFAULT_ASCEND_LOG_PATH", str(default_dir))
     monkeypatch.setattr(ascend_logger, "_LOG_DIR", str(default_dir))
-    monkeypatch.setattr(ascend_logger, "_file_logging_configured", False)
+    monkeypatch.setattr(ascend_logger, "_file_logging_dir", "")
     monkeypatch.setattr(ascend_logger, "_file_handler", None)
     for name in ("vllm", "vllm_ascend"):
         monkeypatch.setattr(logging.getLogger(name), "handlers", [])
@@ -1745,7 +1743,7 @@ class TestNPUPlatform(TestBase):
                 self.assertEqual(pass_config.sp_min_token_num, 512)
 
     def test_check_ascend_config_rejects_combining_hisparse_and_sparse_offload(self):
-        from vllm_ascend.feature_validation import _validate_sparse_kv_offload_config
+        from vllm_ascend.feature_validation import _validate_hisparse_config
 
         vllm_config = self.mock_vllm_config()
         ascend_config = self.mock_vllm_ascend_config()
@@ -1753,13 +1751,13 @@ class TestNPUPlatform(TestBase):
         ascend_config.sparse_kv_offload_config.enabled = True
 
         with pytest.raises(ValueError, match="cannot be combined with HiSparse"):
-            _validate_sparse_kv_offload_config(vllm_config, ascend_config)
+            _validate_hisparse_config(vllm_config, ascend_config)
 
         ascend_config.sparse_kv_offload_config.enabled = False
-        _validate_sparse_kv_offload_config(vllm_config, ascend_config)
+        _validate_hisparse_config(vllm_config, ascend_config)
         vllm_config.attention_config = AttentionConfig()
         ascend_config.sparse_kv_offload_config.enabled = True
-        _validate_sparse_kv_offload_config(vllm_config, ascend_config)
+        _validate_hisparse_config(vllm_config, ascend_config)
 
     def test_check_ascend_config_finegrained_tp_requires_offload_connector(self):
         from vllm_ascend.feature_validation import _validate_finegrained_tp_config
