@@ -21,6 +21,7 @@ from vllm.v1.kv_cache_interface import KVCacheLayerConfig, KVCacheSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.core.kv_cache_protocols import BackendLayout, ComponentPreference
 
 
 def plan_component_layouts(
@@ -38,7 +39,7 @@ def plan_component_layouts(
         get_backend = getattr(layer, "get_attn_backend", None)
         if get_backend is None:
             continue
-        resolve = getattr(get_backend(), "resolve_kv_cache_spec", None)
+        resolve: BackendLayout | None = getattr(get_backend(), "resolve_kv_cache_spec", None)
         if resolve is None:
             continue
         spec = resolve(layer, vllm_config, config.spec)
@@ -48,7 +49,7 @@ def plan_component_layouts(
 
 
 def uses_contiguous_cache_components(backend, spec: KVCacheSpec) -> bool:
-    hook = getattr(backend, "uses_contiguous_cache_components", False)
+    hook: bool | ComponentPreference = getattr(backend, "uses_contiguous_cache_components", False)
     return bool(hook(spec) if callable(hook) else hook)
 
 

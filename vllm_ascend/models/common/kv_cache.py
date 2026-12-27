@@ -2,10 +2,17 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """Model discovery shared by Ascend KV cache planning and HiSparse."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 from vllm.config import VllmConfig
 
+if TYPE_CHECKING:
+    from vllm.model_executor.models.interfaces import SupportsKVCacheGrouping
 
-def resolve_cache_model_cls(vllm_config: VllmConfig) -> type | None:
+
+def resolve_cache_model_cls(vllm_config: VllmConfig) -> type[SupportsKVCacheGrouping] | None:
     """Resolve the target model only when Core advertises SupportsKVCacheGrouping.
 
     A model providing get_ascend_kv_cache_config or place_ascend_hisparse_cache

@@ -9,6 +9,7 @@ from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, Mamb
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheLayerConfig, KVCacheTensor, MLAAttentionSpec
 
 from vllm_ascend.attention.kv_cache_interface import get_shared_backing_layers
+from vllm_ascend.core.kv_cache_protocols import SharedBackingGroups
 
 
 @dataclass
@@ -27,7 +28,7 @@ def get_shared_backing_groups(
     if speculative is None or speculative.method != "dspark":
         return None
     for spec_type in dict.fromkeys(type(layer.spec) for layer in layer_configs.values()):
-        plan = getattr(spec_type, "get_shared_backing_groups", None)
+        plan: SharedBackingGroups | None = getattr(spec_type, "get_shared_backing_groups", None)
         if plan is None or (result := plan(config, layer_configs)) is None:
             continue
         groups, backing = result

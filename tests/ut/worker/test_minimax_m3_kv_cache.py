@@ -16,10 +16,10 @@ from vllm.v1.worker import utils as worker_utils
 from tests import kv_cache_utils as cache_storage
 from tests.ut.kvpp_utils import cache_block_bytes
 from vllm_ascend.attention.kv_cache_interface import AscendMiniMaxM3Int8CacheSpec, AscendSFAIndexerCacheSpec
+from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.common import draft_cache
-from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.models.minimax_m3 import MiniMaxM3SparseAttention
 from vllm_ascend.models.minimax_m3.msa_m3 import get_indexer_cp_size
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import get_kv_cache_coordinator
@@ -164,7 +164,12 @@ def test_minimax_m3_dspark_shares_bf16_pages(monkeypatch, direct_pull, layout):
     assert draft == replace(owner, layers=list(pairs))
     stride = indexer.block_stride if layout == KVCacheLayout.LBHNC else indexer.layer_stride
     assert stride == specs["indexer"].page_size_bytes
-    assert owner.size == 3 * cache_block_bytes(runtime, groups) == 3 * groups[0].page_size_bytes
+    budget = cache_block_bytes(runtime, groups)
+    assert owner.size == 3 * budget == 3 * groups[0].page_size_bytes
+    # Aliased draft descriptors must not add a second physical allocation.
+    for blocks in (1, 7):
+        placed = builder.get_kv_cache_config_from_groups(runtime, groups, blocks)
+        assert {tensor.size for tensor in placed.kv_cache_tensors} == {blocks * budget}
 
     assert config.kv_transfer_config is runtime.kv_transfer_config
     monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: runtime)

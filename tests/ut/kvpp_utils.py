@@ -141,7 +141,7 @@ def project_cache_groups(groups, local_names):
 def cache_block_bytes(runtime, groups):
     from vllm.v1.core.kv_cache_planning import _pool_bytes_per_block_from_builder
 
-    from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
+    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
     return _pool_bytes_per_block_from_builder(AscendKVCacheConfigBuilder(), runtime, groups)
 

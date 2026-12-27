@@ -6,7 +6,7 @@ from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, KVCacheSpec
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
-from vllm_ascend.models import kv_cache_config_builder
+from vllm_ascend.core import kv_cache_config_builder
 
 
 def _ordinary_specs() -> dict[str, KVCacheSpec]:

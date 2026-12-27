@@ -70,15 +70,16 @@ def _specs(cache_config):
 @pytest.mark.parametrize("is_310p", [True, False])
 @pytest.mark.parametrize("model_type", ["gemma4_text", "muse_glimmer_text", "step3p5", "step3p7"])
 def test_budget_tracks_physical_shared_allocation(monkeypatch, sliding_groups, is_310p, model_type):
+    from vllm_ascend.core import kv_cache_accounting
+    from vllm_ascend.core import kv_cache_config_builder as builder_module
     from vllm_ascend.device.hardware import AscendDeviceType
     from vllm_ascend.device.hardware_profile import get_hardware_profile
-    from vllm_ascend.models import kv_cache_config_builder as builder_module
 
     config = _config()
     config.model_config.hf_text_config.model_type = model_type
     cache = _cache_config(sliding_groups)
     profile = get_hardware_profile(AscendDeviceType._310P if is_310p else AscendDeviceType.A3)
-    monkeypatch.setattr(builder_module, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr(kv_cache_accounting, "get_current_hardware_profile", lambda: profile)
     builder = builder_module.AscendKVCacheConfigBuilder()
     groups = cache.kv_cache_groups
     total = sum(spec.page_size_bytes for spec in _specs(cache).values())

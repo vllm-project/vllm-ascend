@@ -45,19 +45,20 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 from tests.ut.cache_fixtures import make_cache_group
 from tests.ut.kvpp_utils import cache_model_config, make_layer_cache_configs
 from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec, AscendSlidingWindowMLASpec
+from vllm_ascend.core import kv_cache_accounting
+from vllm_ascend.core import kv_cache_config_builder as builder_module
+from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import cache_planner
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     LAYERWISE_REUSE_BACKING_BYTES,
     get_layerwise_reuse_backing_bytes,
 )
 from vllm_ascend.hisparse.layout import get_hisparse_layout
-from vllm_ascend.models import kv_cache_config_builder as builder_module
 from vllm_ascend.models.deepseek_v4 import cache_config as v4_config
 from vllm_ascend.models.deepseek_v41 import cache_config as v41_config
 from vllm_ascend.models.glm5next import cache_config as glm_config
 from vllm_ascend.models.kimi_k3 import cache_config as kimi_config
 from vllm_ascend.models.kimi_k3 import paired_sfa_cache
-from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.models.qwen4_exp.cache_config import Qwen4ExpCacheMixin
 from vllm_ascend.quantization.methods.kv_cache.turboquant import (
     SLOT_BYTES,
@@ -622,7 +623,8 @@ def test_hisparse_without_recurrent_state_preserves_upstream_grouping(model_type
     "model_type, include_recurrent",
     [("mixed_sparse_model", True), ("kimi_k31", False), ("kimi_k31", True)],
 )
-def test_hisparse_placement_uses_the_core_device_block_stride(monkeypatch, model_type, include_recurrent):
+@pytest.mark.parametrize("num_blocks", [64, 129])
+def test_hisparse_placement_uses_the_core_device_block_stride(monkeypatch, model_type, include_recurrent, num_blocks):
     from vllm.v1.hisparse import layout as hisparse_layout
 
     layout = KVCacheLayout.BLHNC
@@ -646,7 +648,6 @@ def test_hisparse_placement_uses_the_core_device_block_stride(monkeypatch, model
     assert _pool_bytes_per_block_from_builder(builder, runtime, device_groups) == stride
     assert _max_memory_usage_bytes_from_groups(builder, runtime, groups) > 0
 
-    num_blocks = 64
     # Core puts Host first even if the caller supplies the device groups first.
     host_group = next(group for group in groups if group.host_resident)
     config = builder.get_kv_cache_config_from_groups(runtime, [*device_groups, host_group], num_blocks)
@@ -784,7 +785,7 @@ def test_layerwise_offload_budget_uses_one_block_backing(monkeypatch, backend, s
     rules = {AttentionSpec: True}
     kwargs = {} if supported_backends is None else {"supported_backends": supported_backends}
     policy = cache_planner.CacheReusePolicy(spec_reuse_rules=rules, **kwargs)
-    monkeypatch.setattr(builder_module, "get_cache_reuse_policy", lambda _: policy)
+    monkeypatch.setattr(kv_cache_accounting, "get_cache_reuse_policy", lambda _: policy)
     monkeypatch.setattr(cache_planner, "get_cache_reuse_policy", lambda _: policy)
 
     if error is not None:
@@ -794,10 +795,76 @@ def test_layerwise_offload_budget_uses_one_block_backing(monkeypatch, backend, s
 
     backing_bytes_per_block = builder._get_pool_bytes_per_block(runtime, groups)
     assert backing_bytes_per_block is not None and backing_bytes_per_block == 2 * spec.page_size_bytes
-    native_config = builder.get_kv_cache_config_from_groups(runtime, groups, num_blocks=3)
-    assert native_config.num_blocks == 3
-    assert get_layerwise_reuse_backing_bytes(native_config) == 3 * backing_bytes_per_block
+    for blocks in (1, 3, 17):
+        native_config = builder.get_kv_cache_config_from_groups(runtime, groups, num_blocks=blocks)
+        assert native_config.num_blocks == blocks
+        assert get_layerwise_reuse_backing_bytes(native_config) == blocks * backing_bytes_per_block
     assert LAYERWISE_REUSE_BACKING_BYTES not in runtime.kv_transfer_config.kv_connector_extra_config
+
+
+@pytest.mark.parametrize("hisparse", [False, True])
+@pytest.mark.parametrize("decline", [False, True])
+def test_placement_hooks_are_exclusive_and_decline_to_core(monkeypatch, hisparse, decline):
+    runtime = make_runtime()
+    runtime.kv_transfer_config = None
+    runtime.attention_config.hisparse_config = object() if hisparse else None
+    groups = [make_cache_group(["layer.a"], generic_specs()["layer.a"])]
+    custom = KVCacheConfig(num_blocks=3, kv_cache_groups=groups, kv_cache_tensors=[])
+    default = KVCacheConfig(num_blocks=3, kv_cache_groups=groups, kv_cache_tensors=[])
+
+    class Target:
+        get_kv_cache_groups = Mock()
+        get_ascend_kv_cache_config = Mock(return_value=None if decline else custom)
+        place_ascend_hisparse_cache = Mock(return_value=None if decline else custom)
+
+    runtime.model_config = cache_model_config(Target)
+    core = Mock(return_value=default)
+    monkeypatch.setattr(DefaultKVCacheConfigBuilder, "get_kv_cache_config_from_groups", core)
+    result = AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(runtime, groups, 3)
+    assert result is (default if decline else custom)
+    assert result.scheduler_metadata_fields == ("kv_transfer_config",)
+    if hisparse:
+        Target.place_ascend_hisparse_cache.assert_called_once_with(runtime, groups, 3, core)
+        Target.get_ascend_kv_cache_config.assert_not_called()
+    else:
+        Target.get_ascend_kv_cache_config.assert_called_once_with(runtime, groups, 3)
+        Target.place_ascend_hisparse_cache.assert_not_called()
+    if decline:
+        core.assert_called_once_with(runtime, groups, 3)
+    else:
+        core.assert_not_called()
+
+
+def test_core_resolves_platform_cache_builder(monkeypatch):
+    import vllm.platforms
+
+    from vllm_ascend.platform import NPUPlatform
+
+    monkeypatch.setattr(vllm.platforms, "current_platform", NPUPlatform)
+    builder = upstream_builder_module.get_kv_cache_config_builder(make_runtime())
+    assert type(builder) is AscendKVCacheConfigBuilder
+
+
+def test_projected_device_budget_follows_stage_local_layers():
+    from vllm.v1.kv_cache_interface import KVCacheGroup
+
+    runtime = make_runtime()
+    runtime.kv_transfer_config = None
+    runtime.cache_config = SimpleNamespace(
+        get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC,
+        prefix_cache_retention_interval=None,
+    )
+    builder = AscendKVCacheConfigBuilder()
+    layers = builder_inputs(generic_specs())
+    # Reuse one builder across projections, including returning to the full group.
+    for names in (("layer.a", "layer.b"), ("layer.b",), ("layer.a", "layer.b")):
+        groups = [KVCacheGroup.from_layers({name: layers[name] for name in names})]
+        assert builder._get_pool_bytes_per_block(runtime, groups) is None
+        budget = _pool_bytes_per_block_from_builder(builder, runtime, groups)
+        assert budget == _get_kv_cache_bytes_per_block(groups, KVCacheLayout.LBNHC)
+        for blocks in (1, 7):
+            placed = builder.get_kv_cache_config_from_groups(runtime, groups, blocks)
+            assert {tensor.size for tensor in placed.kv_cache_tensors} == {blocks * budget}
 
 
 def test_projected_placement_is_independent_of_previous_grouping(monkeypatch):
@@ -1039,7 +1106,7 @@ def test_multi_group_pool_bytes_follow_hardware_and_model_type(monkeypatch):
     ):
         runtime.model_config.hf_text_config = SimpleNamespace(model_type=model_type)
         monkeypatch.setattr(
-            builder_module,
+            kv_cache_accounting,
             "get_current_hardware_profile",
             lambda dt=device_type: get_hardware_profile(dt),
         )

@@ -39,10 +39,10 @@ from vllm_ascend.attention.kv_cache_interface import (
 )
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention, AscendMLABackend
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
+from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
 from vllm_ascend.distributed.kv_transfer.utils import utils as transfer_utils
 from vllm_ascend.models.glm5next.cache_config import Glm5NextCacheMixin
-from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
 
 @pytest.fixture(autouse=True)

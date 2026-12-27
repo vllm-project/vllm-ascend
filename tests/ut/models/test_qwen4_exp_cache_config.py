@@ -24,8 +24,8 @@ from tests import kv_cache_utils as cache_storage
 from tests.ut.cache_fixtures import MambaLayout, first_layout, make_cache_group
 from tests.ut.kvpp_utils import cache_block_bytes, cache_model_config, make_layer_cache_configs
 from vllm_ascend.attention.kv_cache_interface import CircularBufferSpec, create_cache_component_views
+from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.models.common.draft_cache import _annotate_dspark_groups
-from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.models.qwen4_exp.cache_config import (
     Qwen4ExpCacheMixin,
     _merge_mamba_state_groups,
@@ -532,7 +532,7 @@ def test_mx_hybrid_block_alignment_and_grouping(
     include_skipped_bf16_target,
 ):
     import vllm_ascend.quantization.kv_cache_dtype_handlers  # noqa: F401
-    from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
+    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
     from vllm_ascend.models.qwen4_exp.c8_formats import QSAKVCacheFormat
     from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend, AscendQSAIndexerBackend, AscendQwen4ExpQSAAttention
 
@@ -705,8 +705,8 @@ def test_public_qwen4_grouping_and_pool_charge_match_physical_backing() -> None:
 
 
 def test_qsa_hisparse_publishes_transfer_metadata_without_pool_planning(monkeypatch):
+    from vllm_ascend.core import kv_cache_accounting
     from vllm_ascend.hisparse import host_pool
-    from vllm_ascend.models import kv_cache_config_builder as builder
 
     runtime = SimpleNamespace(
         attention_config=SimpleNamespace(hisparse_config=object()),
@@ -719,7 +719,7 @@ def test_qsa_hisparse_publishes_transfer_metadata_without_pool_planning(monkeypa
         pytest.fail("QSA HiSparse must bypass shared host pooling and layerwise reuse")
 
     monkeypatch.setattr(host_pool, "plan_shared_host_pool", unexpected_pool)
-    monkeypatch.setattr(builder, "plan_layerwise_cache_reuse", unexpected_pool)
+    monkeypatch.setattr(kv_cache_accounting, "plan_layerwise_cache_reuse", unexpected_pool)
     monkeypatch.setattr(planning.DefaultKVCacheConfigBuilder, "get_kv_cache_config_from_groups", lambda *args: placed)
     result = AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(runtime, _groups(), 8)
     assert result is placed

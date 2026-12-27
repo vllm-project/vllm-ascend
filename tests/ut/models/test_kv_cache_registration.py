@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """Verify hooks on the model classes actually selected by the Ascend plugin."""
 
+from inspect import signature
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -58,14 +59,19 @@ def test_registered_cache_hooks(registry, architecture, family, wrapper):
 
     package = f"vllm_ascend.models.{family}."
     assert cls.get_kv_cache_groups.__module__.startswith(package)
+    signature(cls.get_kv_cache_groups).bind(model, {})
     place = getattr(cls, "get_ascend_kv_cache_config", None)
     if family == "hy_v4_flash":
         # HY4 uses Core placement and accounts for extra pages through its spec.
         assert place is None
     else:
         assert callable(place) and place.__module__.startswith(package)
+        signature(place).bind(model, [], 1)
     assert getattr(cls, "supports_ascend_hisparse_grouping", False) is (family in {"kimi_k3", "glm5next", "qwen4_exp"})
-    assert callable(getattr(cls, "place_ascend_hisparse_cache", None)) is (family == "qwen4_exp")
+    sparse_place = getattr(cls, "place_ascend_hisparse_cache", None)
+    assert callable(sparse_place) is (family == "qwen4_exp")
+    if sparse_place is not None:
+        signature(sparse_place).bind(model, [], 1, object())
 
 
 @pytest.mark.parametrize("architecture", ["KimiLinearForCausalLM", "KimiK3ForCausalLM"])

@@ -327,7 +327,7 @@ def _plan_native_dspark_groups(config, layer_specs, target, draft, empty_pp_laye
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 
     from tests.ut.kvpp_utils import make_layer_cache_configs
-    from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
+    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
     layer_configs = make_layer_cache_configs(
         {**layer_specs, "draft-only": draft, "target-only": target, "draft-hidden": draft}

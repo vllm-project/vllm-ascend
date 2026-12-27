@@ -26,7 +26,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, KVCacheSpec
 from tests.ut.cache_fixtures import make_cache_group
 from tests.ut.kvpp_utils import cache_block_bytes, cache_model_config, make_layer_cache_configs
 from vllm_ascend.attention.kv_cache_interface import CircularBufferSpec
-from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
+from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.models.step5.cache_config import (
     Step5CacheMixin,
     get_step5_kv_cache_config_from_groups,

@@ -18,8 +18,8 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests.ut.kvpp_utils import cache_model_config, make_layer_cache_configs
 from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec
+from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.models.deepseek_v4.cache_config import DeepseekV4CacheMixin, get_deepseek_v4_groups
-from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache
 
 

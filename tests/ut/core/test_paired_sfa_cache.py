@@ -15,6 +15,7 @@ from vllm.v1.kv_cache_interface import MambaSpec
 from tests.ut.cache_fixtures import MambaLayout
 from tests.ut.kvpp_utils import cache_block_bytes, cache_model_config, make_layer_cache_configs, project_cache_groups
 from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
+from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.models.kimi_k3 import cache_config as kimi_config
 from vllm_ascend.models.kimi_k3 import paired_sfa_cache
 from vllm_ascend.models.kimi_k3.cache_config import KimiK3CacheMixin
@@ -22,7 +23,6 @@ from vllm_ascend.models.kimi_k3.paired_sfa_cache import (
     paired_sfa_cache_config,
     paired_sfa_cache_groups,
 )
-from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
 
 def make_specs():

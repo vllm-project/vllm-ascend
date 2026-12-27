@@ -21,6 +21,7 @@ from vllm_ascend.attention.kv_cache_layout import (
     resolve_page_layout,
     uses_contiguous_cache_components,
 )
+from vllm_ascend.core.kv_cache_protocols import BackendBinding
 
 _ACTIVE_SLOT_OVERLAPS: ContextVar[tuple[Any, frozenset[str], frozenset[str], bool] | None] = ContextVar(
     "_ACTIVE_SLOT_OVERLAPS", default=None
@@ -274,7 +275,8 @@ def bind_ascend_kv_caches(
     token = _ACTIVE_SLOT_OVERLAPS.set((kv_cache_config, known_layers, overlapping_layers, has_any))
     try:
         for name, (layer, page, backend, spec) in bindings.items():
-            backend.bind_kv_cache(layer, page, spec, kv_cache_config)
+            bind: BackendBinding = backend.bind_kv_cache
+            bind(layer, page, spec, kv_cache_config)
             if record_copy_views is not None:
                 planes = bound_component_planes(layer, page, spec)
                 if planes is not None:

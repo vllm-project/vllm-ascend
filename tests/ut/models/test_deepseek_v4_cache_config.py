@@ -24,15 +24,15 @@ from vllm.v1.kv_cache_interface import KVCacheGroup, MLAAttentionSpec
 
 from tests.ut.kvpp_utils import cache_model_config, make_layer_cache_configs
 from vllm_ascend.attention.kv_cache_interface import AscendSlidingWindowMLASpec
+from vllm_ascend.core.kv_cache_config_builder import (
+    AscendKVCacheConfigBuilder,
+)
 from vllm_ascend.models.deepseek_v4.cache_config import (
     DeepseekV4CacheMixin,
     deepseek_v4_cache_config,
     get_deepseek_v4_groups,
     is_deepseek_v4_groups,
     place_deepseek_v4_cache,
-)
-from vllm_ascend.models.kv_cache_config_builder import (
-    AscendKVCacheConfigBuilder,
 )
 
 # dtype itemsize used throughout: torch.float16 -> 2 bytes.

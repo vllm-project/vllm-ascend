@@ -9,7 +9,6 @@ policies with Core grouping, placement and pool accounting.
 """
 
 from contextlib import AbstractContextManager, nullcontext
-from dataclasses import replace
 
 from vllm.config import VllmConfig
 from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
@@ -20,16 +19,8 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_ascend.attention.context_parallel.generic_dcp import adjust_dcp_kv_cache_interleave_size
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
-    get_cache_reuse_policy,
-    get_layerwise_offload_config,
-    plan_layerwise_cache_reuse,
-)
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
-    LAYERWISE_REUSE_BACKING_BYTES,
-    get_layerwise_reuse_backing_bytes,
-)
+from vllm_ascend.core import kv_cache_accounting
+from vllm_ascend.core.kv_cache_protocols import HiSparsePlacement, ModelPlacement
 from vllm_ascend.hisparse.layout import apply_hisparse_ascendstore_admission, get_hisparse_layout
 from vllm_ascend.hisparse.utils import is_hisparse_enabled
 from vllm_ascend.models.common import draft_cache
@@ -73,13 +64,20 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         return super().get_kv_cache_groups(vllm_config, configs)
 
     def get_kv_cache_config_from_groups(self, vllm_config, kv_cache_groups, num_blocks) -> KVCacheConfig:
+        """Place only the current PP stage's groups.
+
+        A successful HiSparse hook owns placement. On decline, HiSparse uses
+        shared backing or Core under the host pool context, never ordinary
+        model placement. Otherwise try shared backing, model placement,
+        replicated draft pools, then Core. None means decline at each step.
+        """
         host_pool_plan: AbstractContextManager[None] = nullcontext()
         hisparse_enabled = is_hisparse_enabled(vllm_config)
         model_cls = resolve_cache_model_cls(vllm_config)
         if hisparse_enabled:
-            place = getattr(model_cls, "place_ascend_hisparse_cache", None)
-            if place is not None:
-                config = place(vllm_config, kv_cache_groups, num_blocks, super().get_kv_cache_config_from_groups)
+            sparse_place: HiSparsePlacement | None = getattr(model_cls, "place_ascend_hisparse_cache", None)
+            if sparse_place is not None:
+                config = sparse_place(vllm_config, kv_cache_groups, num_blocks, super().get_kv_cache_config_from_groups)
                 if config is not None:
                     # Model-owned HiSparse placement bypasses host pooling and layerwise reuse.
                     return _attach_transfer_and_speculation_metadata(vllm_config, config)
@@ -91,7 +89,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             config = draft_cache.place_shared_backing(vllm_config, kv_cache_groups, num_blocks, build_pool)
             if config is None and not hisparse_enabled:
                 # Re-evaluate the projected groups on every PP stage.
-                place = getattr(model_cls, "get_ascend_kv_cache_config", None)
+                place: ModelPlacement | None = getattr(model_cls, "get_ascend_kv_cache_config", None)
                 if place is not None:
                     config = place(vllm_config, kv_cache_groups, num_blocks)
                 if config is None:
@@ -107,37 +105,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         vllm_config: VllmConfig,
         kv_cache_groups: list[KVCacheGroup],
     ) -> int | None:
-        """Return the device memory cost per global block ID."""
-        extra_config = get_layerwise_offload_config(getattr(vllm_config, "kv_transfer_config", None))
-        if extra_config is not None and kv_cache_groups and get_cache_reuse_policy(vllm_config) is not None:
-            probe = self.get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks=1)
-            backing_bytes = get_layerwise_reuse_backing_bytes(probe)
-            if backing_bytes is not None:
-                return backing_bytes
-        # The 310P runner allocates private buffers unless it can share uniform
-        # Mamba slots. Standard MRv2 runners materialize Core's shared backing.
-        if len(kv_cache_groups) > 1 and not get_current_hardware_profile().supports(
-            HardwareCapability.STANDARD_WORKER_PATCHES
-        ):
-            from vllm_ascend._310p.kv_cache_sharing import get_310p_private_pool_bytes_per_block
-
-            private_bytes = get_310p_private_pool_bytes_per_block(vllm_config, kv_cache_groups)
-            if private_bytes is not None:
-                return private_bytes
-        # An adapter can account for allocations outside Core's shared pool.
-        hooks = {
-            hook
-            for group in kv_cache_groups
-            for spec in group.kv_cache_specs.values()
-            if (hook := getattr(type(spec), "get_ascend_pool_bytes_per_block", None)) is not None
-        }
-        if len(hooks) > 1:
-            raise ValueError("Conflicting KV cache pool accounting hooks.")
-        if hooks:
-            (account,) = hooks
-            return account(vllm_config, kv_cache_groups)
-        # Core probes one block for ordinary single-backing placements.
-        return None
+        return kv_cache_accounting.device_pool_bytes_per_block(self, vllm_config, kv_cache_groups)
 
 
 def _attach_transfer_and_speculation_metadata(
@@ -161,16 +129,4 @@ def _attach_transfer_and_speculation_metadata(
 def _finalize_pool_placement(vllm_config: VllmConfig, kv_cache_config: KVCacheConfig) -> KVCacheConfig:
     """Account for layerwise reuse only on pool-managed placement paths."""
     _attach_transfer_and_speculation_metadata(vllm_config, kv_cache_config)
-    kv_transfer_config = kv_cache_config.kv_transfer_config
-    reuse_layout = plan_layerwise_cache_reuse(kv_cache_config, vllm_config)
-    if reuse_layout is not None:
-        assert kv_transfer_config is not None
-        # Core budgets these bytes and the scheduler uses the value to detect reuse.
-        kv_cache_config.kv_transfer_config = replace(
-            kv_transfer_config,
-            kv_connector_extra_config={
-                **kv_transfer_config.kv_connector_extra_config,
-                LAYERWISE_REUSE_BACKING_BYTES: reuse_layout.kv_cache_tensors[0].size,
-            },
-        )
-    return kv_cache_config
+    return kv_cache_accounting.apply_layerwise_budget(vllm_config, kv_cache_config)

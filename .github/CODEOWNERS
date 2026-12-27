@@ -217,7 +217,7 @@
 /vllm_ascend/core/recompute_scheduler.py @nwpu-zxr
 
 # kv cache
-/vllm_ascend/models/kv_cache_config_builder.py @yzeyu71 @Angazenn @zhenwenqi2024 @yiz-liu
+/vllm_ascend/core/kv_cache_*.py @yzeyu71 @Angazenn @zhenwenqi2024 @yiz-liu
 /vllm_ascend/quantization/kv_cache_dtype_handlers.py @kunpengW-code @lcfenglinwan
 /vllm_ascend/attention/kv_cache_compat.py @yzeyu71 @Angazenn @zhenwenqi2024 @yiz-liu
 /vllm_ascend/attention/kv_cache_interface.py @yzeyu71 @Angazenn @zhenwenqi2024 @yiz-liu

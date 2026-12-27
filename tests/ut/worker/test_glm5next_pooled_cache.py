@@ -332,8 +332,8 @@ def test_native_hisparse_preserves_c8_indexer_pages_with_dspark():
     from vllm.v1.kv_cache_interface import KVCacheGroupRole, SparseCacheRole
 
     from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
+    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
     from vllm_ascend.hisparse.binding import _validate_indexer_spec
-    from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
     config = _make_config()
     config.model_config.supports_kv_cache_grouping = False
@@ -407,9 +407,9 @@ def test_glm53_hisparse_dspark_chooses_draft_groups(
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
     from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
+    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
     from vllm_ascend.hisparse.binding import align_hisparse_indexer_specs
     from vllm_ascend.hisparse.c8 import restore_c8_indexer_pages
-    from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
     config = _make_config()
     config.model_config.supports_kv_cache_grouping = False

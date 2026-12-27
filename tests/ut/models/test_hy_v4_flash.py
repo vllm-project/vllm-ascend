@@ -956,7 +956,7 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
     from vllm.v1.kv_cache_interface import MLAAttentionSpec
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
-    from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
+    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
     resolved = []
 
@@ -1246,8 +1246,8 @@ def test_decode_index_pages_overlay_in_kv_budget(c8, disable_hybrid):
 
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
+    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
     from vllm_ascend.models.hy_v4_flash.config import get_hy4_kv_cache_bytes_per_block
-    from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
     cache = torch.zeros(2, 1, 64, 1000, dtype=torch.uint8)
     layer = _decode_index_layer(cache, c8=c8)

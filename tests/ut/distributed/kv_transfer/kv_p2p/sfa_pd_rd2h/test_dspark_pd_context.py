@@ -102,7 +102,7 @@ def test_scheduler_conversion_retains_resident_draft_in_shared_block_group():
     from vllm.v1.kv_cache_interface import KVCacheGroup
 
     from tests.ut.kvpp_utils import make_layer_cache_configs
-    from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
+    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
     layers = make_layer_cache_configs(uniform)
     group = KVCacheGroup.from_layers(layers)

@@ -28,6 +28,9 @@ from vllm_ascend.attention.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
 )
+from vllm_ascend.core.kv_cache_config_builder import (
+    AscendKVCacheConfigBuilder,
+)
 from vllm_ascend.models.deepseek_v4 import cache_config as v4_config
 from vllm_ascend.models.deepseek_v4.cache_config import (
     DeepseekV4CacheMixin,
@@ -35,9 +38,6 @@ from vllm_ascend.models.deepseek_v4.cache_config import (
     place_deepseek_v4_cache,
 )
 from vllm_ascend.models.kimi_k3.cache_config import _get_kimi_k3_dspark_mixed_kv_cache_groups
-from vllm_ascend.models.kv_cache_config_builder import (
-    AscendKVCacheConfigBuilder,
-)
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
     AscendHybridKVCacheCoordinator,
 )
@@ -1726,6 +1726,10 @@ def test_native_draft_physical_pool_cannot_overwrite_target_or_state(dcp, layout
     layer_configs = make_layer_cache_configs({"target": target, "draft": draft, "state": state})
     groups = [KVCacheGroup.from_layers({name: layout}) for name, layout in layer_configs.items()]
     assert _pool_bytes_per_block_from_builder(builder, config, groups) == bytes_per_block
+    for blocks in (1, 3):
+        probe = builder.get_kv_cache_config_from_groups(config, groups, blocks)
+        assert {tensor.size for tensor in probe.kv_cache_tensors} == {blocks * bytes_per_block}
+        assert next(t.offset for t in probe.kv_cache_tensors if "draft" in t.layers) == blocks * target.page_size_bytes
     budget = 11 * bytes_per_block + bytes_per_block // 2
     expected_blocks = 11 if num_blocks_override is None else num_blocks_override
     planned = builder.get_kv_cache_config_from_groups(config, groups, expected_blocks)
