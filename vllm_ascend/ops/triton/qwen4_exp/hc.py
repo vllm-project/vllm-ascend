@@ -655,46 +655,6 @@ _HC_ROWPAIR_MAX_CHANNELS = 8
 _HC_ROWPAIR_MAX_GROUP_DIM = 4096
 
 
-@triton.jit(
-    do_not_specialize=["rows", "stride_residual_row", "stride_block_row", "stride_injection_row", "stride_output_row"]
-)
-def _hc_combine_final_fused_1d_kernel(
-    residual_ptr,
-    block_output_ptr,
-    injection_ptr,
-    output_ptr,
-    rows,
-    stride_residual_row,
-    stride_block_row,
-    stride_injection_row,
-    stride_output_row,
-    GROUP_DIM: tl.constexpr,
-    HC_COUNT: tl.constexpr,
-    HAS_INJECTION: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-) -> None:
-    row = tl.program_id(0)
-    tile = tl.program_id(1)
-    inner_offsets = tile * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = inner_offsets < GROUP_DIM
-    block_out = tl.load(
-        block_output_ptr + row * stride_block_row + inner_offsets,
-        mask=mask,
-        other=0.0,
-    ).to(tl.float32)
-    res_row_base = residual_ptr + row * stride_residual_row
-    out_row_base = output_ptr + row * stride_output_row
-    for stream in tl.static_range(HC_COUNT):
-        offsets = stream * GROUP_DIM + inner_offsets
-        res = tl.load(res_row_base + offsets, mask=mask, other=0.0).to(tl.float32)
-        if HAS_INJECTION:
-            inj = tl.load(injection_ptr + row * stride_injection_row + stream).to(tl.float32)
-            val = res + block_out * inj
-        else:
-            val = res + block_out
-        tl.store(out_row_base + offsets, val.to(output_ptr.dtype.element_ty), mask=mask)
-
-
 @lru_cache(maxsize=1)
 def _get_num_vector_cores() -> int:
     try:
@@ -821,24 +781,6 @@ def _hc_combine_final(
         return _hc_combine_final_rowpair(residual, block_output, injection, hc_count, rows, group_dim)
     output = residual.new_empty(residual.shape)
     if rows:
-        if block_rows == rows and hc_count <= 8 and group_dim <= 4096:
-            bsz = min(2048, triton.next_power_of_2(group_dim))
-            _hc_combine_final_fused_1d_kernel[(rows, triton.cdiv(group_dim, bsz))](
-                residual,
-                block_output,
-                residual if injection is None else injection,
-                output,
-                rows,
-                residual.stride(0),
-                block_output.stride(0),
-                0 if injection is None else injection.stride(0),
-                output.stride(0),
-                GROUP_DIM=group_dim,
-                HC_COUNT=hc_count,
-                HAS_INJECTION=injection is not None,
-                BLOCK_SIZE=bsz,
-            )
-            return output
         _hc_combine_final_kernel[(rows, hc_count, triton.cdiv(group_dim, _HC_COMBINE_FINAL_BLOCK_SIZE))](
             residual,
             block_output,

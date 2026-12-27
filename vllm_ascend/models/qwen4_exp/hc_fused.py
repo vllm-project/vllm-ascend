@@ -22,7 +22,7 @@ from vllm.models.qwen4_exp.amd.hyperconnection import GatedResidual
 from vllm_ascend.compilation.updatable_graph import _ACTIVE_GRAPH
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.ops.fused_moe.fused_moe import DeferredSharedMoEOutput
+from vllm_ascend.ops.fused_moe.fused_moe import DeferredSharedMoEOutput  # noqa: F401
 from vllm_ascend.ops.triton.qwen4_exp.hc import (
     _grouped_gemma_rmsnorm,
     _hc_combine_final_norm,
@@ -308,7 +308,7 @@ class AscendTextGatedResidual(GatedResidual):
     def combine_deferred_shared(
         self,
         hidden_states: torch.Tensor,
-        deferred: DeferredSharedMoEOutput,
+        deferred,
         injection: torch.Tensor,
     ) -> torch.Tensor:
         if not getattr(self, "_textgr_enabled", True):
@@ -326,7 +326,7 @@ class AscendTextGatedResidual(GatedResidual):
     def combine_and_mix_deferred_shared(
         self,
         hidden_states: torch.Tensor,
-        deferred: DeferredSharedMoEOutput,
+        deferred,
         injection: torch.Tensor,
     ):
         if not getattr(self, "_textgr_enabled", True):
@@ -339,7 +339,8 @@ class AscendTextGatedResidual(GatedResidual):
         return self.mix(hidden_states)
 
     def combine_and_mix(self, hidden_states, prev_block_output, prev_injection):
-        if isinstance(prev_block_output, DeferredSharedMoEOutput):
+        deferred_cls = globals().get("DeferredSharedMoEOutput")
+        if deferred_cls is not None and isinstance(prev_block_output, deferred_cls):
             return self.combine_and_mix_deferred_shared(hidden_states, prev_block_output, prev_injection)
         if not getattr(self, "_textgr_enabled", True):
             return super().combine_and_mix(hidden_states, prev_block_output, prev_injection)
@@ -364,7 +365,8 @@ class AscendTextGatedResidual(GatedResidual):
         return self.mix(hidden_states)
 
     def combine(self, hidden_states, block_output, injection):
-        if isinstance(block_output, DeferredSharedMoEOutput):
+        deferred_cls = globals().get("DeferredSharedMoEOutput")
+        if deferred_cls is not None and isinstance(block_output, deferred_cls):
             return self.combine_deferred_shared(hidden_states, block_output, injection)
         if not getattr(self, "_textgr_enabled", True):
             return super().combine(hidden_states, block_output, injection)

@@ -272,12 +272,10 @@ def test_final_norm_validates_block_rows_before_launch(monkeypatch, wrapper, row
     assert len(kernel.launches) == int(rows > 0)
 
 
-def test_hc_combine_final_dispatches_4x_1d_and_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_hc_combine_final_dispatches_4x_and_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     fast_4x = _KernelRecorder()
-    fused_1d = _KernelRecorder()
     legacy = _KernelRecorder()
     monkeypatch.setattr(hc, "_hc_combine_final_fused_4x_kernel", fast_4x)
-    monkeypatch.setattr(hc, "_hc_combine_final_fused_1d_kernel", fused_1d)
     monkeypatch.setattr(hc, "_hc_combine_final_kernel", legacy)
     monkeypatch.setattr(hc, "_get_num_vector_cores", lambda: 48)
     monkeypatch.setattr(hc, "_textgr_decomposed_nz_supported", lambda: False)
@@ -290,7 +288,6 @@ def test_hc_combine_final_dispatches_4x_1d_and_fallback(monkeypatch: pytest.Monk
     assert out_4x.shape == res_4x.shape
     assert len(fast_4x.launches) == 1
     assert fast_4x.launches[0][0] == (48,)
-    assert fused_1d.launches == []
     assert legacy.launches == []
 
     # 2) Small M (< num_vector_cores) clamps persistent grid to M
@@ -298,22 +295,14 @@ def test_hc_combine_final_dispatches_4x_1d_and_fallback(monkeypatch: pytest.Monk
     assert out_small.shape == (8, 8192)
     assert fast_4x.launches[1][0] == (8,)
 
-    # 3) General 1D stream-fused path: hc_count<=8, group_dim<=4096 (non-4x2048)
-    res_1d = torch.empty((4, 256), dtype=torch.bfloat16)
-    blk_1d = torch.empty((4, 64), dtype=torch.bfloat16)
-    inj_1d = torch.empty((4, 4), dtype=torch.bfloat16)
-    hc._hc_combine_final(res_1d, blk_1d, inj_1d, 4)
-    assert len(fused_1d.launches) == 1
-    assert legacy.launches == []
-
-    # 4) Legacy fallback when group_dim > 4096
-    res_lg = torch.empty((2, 16384), dtype=torch.bfloat16)
-    blk_lg = torch.empty((2, 8192), dtype=torch.bfloat16)
-    inj_lg = torch.empty((2, 2), dtype=torch.bfloat16)
-    hc._hc_combine_final(res_lg, blk_lg, inj_lg, 2)
+    # 3) Non-4x2048 shapes fall back to the stock kernel when rowpair is disabled
+    res_fb = torch.empty((4, 256), dtype=torch.bfloat16)
+    blk_fb = torch.empty((4, 64), dtype=torch.bfloat16)
+    inj_fb = torch.empty((4, 4), dtype=torch.bfloat16)
+    hc._hc_combine_final(res_fb, blk_fb, inj_fb, 4)
     assert len(legacy.launches) == 1
 
-    # 5) Empty rows is a no-op
+    # 4) Empty rows is a no-op
     out_empty = hc._hc_combine_final(res_4x[:0], blk_4x[:0], inj_4x[:0], 4)
     assert out_empty.shape == (0, 8192)
     assert len(fast_4x.launches) == 2
