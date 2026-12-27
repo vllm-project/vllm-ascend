@@ -895,3 +895,22 @@ def test_hixl_session_initialize_passes_derived_950_options(monkeypatch):
         "BufferPool": "0:0",
         "GlobalResourceConfig": json.dumps({"comm_resource_config.link_priority": "PEER2PEER"}),
     }
+
+
+def test_hixl_initialization_failure_logs_original_error(monkeypatch):
+    session, models, _engine = _shared_models(monkeypatch)
+    original = RuntimeError("operation timed out in preflight")
+    monkeypatch.setattr(session, "_initialize_phase", MagicMock(side_effect=original))
+    monkeypatch.setattr(session, "close", MagicMock(side_effect=RuntimeError("rollback failed")))
+    logged = MagicMock()
+    logged_error = MagicMock()
+    monkeypatch.setattr(eplb_communicator.logger, "exception", logged)
+    monkeypatch.setattr(eplb_communicator.logger, "error", logged_error)
+
+    with pytest.raises(SystemExit, match="HIXL initialization rollback failed"):
+        session.initialize(models)
+
+    assert logged.call_args_list[0].args[0] == "HIXL EPLB session initialization failed; rolling back"
+    rollback_args = logged_error.call_args.args
+    assert rollback_args[0] == "HIXL EPLB session rollback failed; worker must terminate: %s"
+    assert "rollback failed" in str(rollback_args[1])
