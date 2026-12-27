@@ -35,7 +35,7 @@ from vllm.config.utils import Range
 from vllm.logger import logger
 from vllm.utils.math_utils import round_up
 
-from vllm_ascend.ascend_config import AscendCompilationConfig, get_ascend_config
+from vllm_ascend.ascend_config import AscendCompilationConfig, get_ascend_compilation_config
 from vllm_ascend.compilation.static_kernel import initialize_static_kernel_runtime
 from vllm_ascend.utils import COMPILATION_PASS_KEY
 
@@ -249,13 +249,13 @@ class AscendCompiler(CompilerInterface):
 
     def compile_factors(self, vllm_config: VllmConfig) -> dict[str, Any]:
         self.vllm_config = vllm_config
-        ascend_compilation_config = get_ascend_config().ascend_compilation_config
+        self.ascend_compilation_config = get_ascend_compilation_config(vllm_config)
 
         factors = {
             "torch_npu_version": torch_npu.__version__,
-            "enable_npugraph_ex": ascend_compilation_config.enable_npugraph_ex,
-            "enable_static_kernel": ascend_compilation_config.enable_static_kernel,
-            "enable_super_kernel": ascend_compilation_config.enable_super_kernel,
+            "enable_npugraph_ex": self.ascend_compilation_config.enable_npugraph_ex,
+            "enable_static_kernel": self.ascend_compilation_config.enable_static_kernel,
+            "enable_super_kernel": self.ascend_compilation_config.enable_super_kernel,
         }
         logger.info("AscendCompiler hash factors: %s", factors)
         return factors
@@ -264,7 +264,10 @@ class AscendCompiler(CompilerInterface):
         """Initialize cache settings and runtime state before compiling or loading a graph."""
         self.cache_dir = cache_dir
         self.disable_cache = disable_cache
-        ascend_compilation_config = get_ascend_config().ascend_compilation_config
+        # Restoring already compiled artifacts can skip compile_factors().
+        if not hasattr(self, "ascend_compilation_config"):
+            return
+        ascend_compilation_config = self.ascend_compilation_config
         if ascend_compilation_config.enable_npugraph_ex and ascend_compilation_config.enable_static_kernel:
             initialize_static_kernel_runtime(self.vllm_config)
 
@@ -295,7 +298,7 @@ class AscendCompiler(CompilerInterface):
                 for inp in example_inputs
             ]
 
-        ascend_compilation_config = get_ascend_config().ascend_compilation_config
+        ascend_compilation_config = self.ascend_compilation_config
         if ascend_compilation_config.enable_npugraph_ex:
             cache_dir = None if getattr(self, "disable_cache", False) else getattr(self, "cache_dir", None)
             logger.info_once(
@@ -346,14 +349,13 @@ class AscendCompiler(CompilerInterface):
                     else inp
                     for inp in example_inputs
                 ]
-            ascend_compilation_config = get_ascend_config().ascend_compilation_config
             assert hasattr(self, "vllm_config")
             compiled_fn, _ = npugraph_ex_compile(
                 graph,
                 example_inputs,
                 {},
                 self.vllm_config,
-                ascend_compilation_config,
+                self.ascend_compilation_config,
                 compile_range,
                 key,
                 getattr(self, "cache_dir", None),
