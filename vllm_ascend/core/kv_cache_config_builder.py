@@ -14,6 +14,7 @@ from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, fields, replace
 from typing import cast
 
+import torch
 from vllm.config import VllmConfig
 from vllm.logger import logger
 from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder, can_share_block_table
@@ -23,8 +24,9 @@ from vllm.v1.core.kv_cache_planning import (
 from vllm.v1.core.kv_cache_planning import (
     get_kv_cache_config_from_groups as _upstream_get_kv_cache_config_from_groups,
 )
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager, FullAttentionManager, MambaManager
 from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
     KVCacheConfig,
     KVCacheGroup,
     KVCacheLayerConfig,
@@ -237,6 +239,67 @@ _PER_LAYER_MULTI_GROUP_MODEL_TYPES = (
 )
 
 
+def _fit_windowed_draft_pages(
+    vllm_config: VllmConfig, configs: dict[str, KVCacheLayerConfig]
+) -> dict[str, KVCacheLayerConfig]:
+    """Fit windowed drafts into the packed target page before upstream unification."""
+    if not any(c.is_draft for c in configs.values()):
+        return configs
+
+    # TODO: Remove this adjustment when upstream hybrid alignment uses the
+    # draft's own KV layout and fits windowed blocks to the packed QFA page.
+    # Its current estimate uses the target dtype and can inflate Mamba pages.
+    targets = {c.spec for c in configs.values() if c.manager_cls is FullAttentionManager and not c.is_draft}
+    budgets = {c.spec.page_size_padded for c in configs.values() if isinstance(c.spec, MambaSpec)}
+    if len(targets) != 1 or len(budgets) != 1:
+        return configs
+    layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+    if not (layout.is_layer_compact and layout.is_block_compact):
+        return configs  # Only layer-major layouts with contiguous pages need this stride.
+    target, budget = targets.pop(), budgets.pop()
+    if type(target) is not AttentionSpec and type(target) is not FullAttentionSpec:
+        return configs
+    if target.dtype != torch.int8 or target.state_content_bytes is None:
+        return configs
+    page = target.page_size_bytes
+    if budget is None or budget <= page:
+        return configs
+
+    result = configs.copy()
+    for name, config in configs.items():
+        spec = config.spec
+        if config.is_draft:
+            if config.manager_cls is not DFlashSlidingWindowManager:
+                return configs
+            if type(spec) is not AttentionSpec and type(spec) is not SlidingWindowSpec:
+                return configs
+            if spec.tokens_per_state != 1 or spec.state_content_bytes is not None:
+                return configs
+            if spec.page_size_padded not in (None, budget):
+                return configs
+            # Keep whole kernel blocks and an element-aligned K/V stride.
+            blocks = page // spec.real_page_size_bytes
+            if not blocks or target.block_size % (blocks * spec.block_size):
+                return configs
+            if page % (blocks * spec.dtype.itemsize):
+                return configs
+            spec = replace(spec, block_size=blocks * spec.block_size, page_size_padded=page)
+        elif isinstance(spec, MambaSpec):
+            # vLLM 0.35 aligns states directly. Newer specs expose component alignment.
+            alignment = getattr(spec, "state_alignment", getattr(spec, "component_alignment", 1))
+            if spec.real_page_size_bytes > page or page % alignment:
+                return configs
+            spec = replace(spec, page_size_padded=page)
+        elif config.manager_cls is FullAttentionManager:
+            continue
+        else:
+            return configs
+        if page % spec.get_block_stride_alignment():
+            return configs
+        result[name] = replace(config, spec=spec)
+    return result
+
+
 class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
     """Build Ascend cache layouts with vLLM's cross-worker planning flow."""
 
@@ -297,7 +360,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                 else:
                     groups = _get_kimi_k3_dspark_mixed_kv_cache_groups(specs, layer_configs=configs)
         if groups is None:
-            return super().get_kv_cache_groups(vllm_config, configs)
+            return super().get_kv_cache_groups(vllm_config, _fit_windowed_draft_pages(vllm_config, configs))
         return [
             KVCacheGroup.from_layers(
                 {name: replace(configs[name], spec=layout) for name, layout in get_group_layer_layouts(group).items()},
