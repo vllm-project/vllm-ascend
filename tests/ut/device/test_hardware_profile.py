@@ -80,6 +80,7 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.GDN_RECOVERSSM_SHORT_WINDOW,
         HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
         HardwareCapability.ENGRAM_ROTATED_GATE,
+        HardwareCapability.EARLY_SHARED_INT8_DOWN,
         HardwareCapability.KDA_INT8_QUANT_OVERLAP,
         HardwareCapability.KIMI_DECODE_FUSED_OPS,
         HardwareCapability.KDA_CHUNKED_VERIFY,

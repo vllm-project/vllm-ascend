@@ -34,7 +34,7 @@ from vllm.model_executor.layers.activation import (
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoEMethodBase
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_shared_expert_tp_group
 from vllm_ascend.lora.fused_moe import has_lora, has_wrapped_shared_expert_lora
@@ -139,8 +139,8 @@ class PreparedSharedExpertExecution:
 
     ``gate_up_input`` may contain scheme-owned activation quantization that is
     already queued on the shared-expert stream. Gate-Up consumes it immediately
-    after ``router_output_ready``; activation and Down are appended after the
-    routed path exposes its stage milestones.
+    after ``router_output_ready``; activation and Down normally follow
+    the routed milestones, except when the local INT8 shard can run early.
     """
 
     hidden_states: torch.Tensor
@@ -158,6 +158,7 @@ class SubmittedSharedExpertGateUp:
     local_dp_metadata: tuple[int, int] | None
     path: SharedExpertMLPPath
     routed_output: PendingRoutedOutput | None = None
+    prefetched_down: torch.Tensor | None = None
 
 
 class AscendSharedExperts:
@@ -1213,6 +1214,7 @@ class AscendSharedExperts:
         """
         path = self._select_mlp_path()
         gate_up_input_scale = None
+        prefetched_down = None
         with npu_stream_switch(shared_experts_calculation_stream(), enabled=self.multistream_overlap):
             self._wait_for_milestone(router_output_ready, "router_output_ready")
             if path is SharedExpertMLPPath.A8_INT_FUSED:
@@ -1227,6 +1229,12 @@ class AscendSharedExperts:
                     bias=None,
                     output_dtype=torch.int32,
                 )
+                if self._can_submit_int_down_early(prepared_execution):
+                    # This shard needs only Gate-Up on the same stream. Leave
+                    # the output gate and the TP gather at the original join.
+                    prefetched_down = self._project_a8_int(
+                        gate_up, gate_up_input_scale, prepared_execution.hidden_states.dtype
+                    )
             elif path is SharedExpertMLPPath.A8_MXFP_FUSED:
                 # W4A8MXFP only: MXFP8 activations with MXFP4 weights.
                 # W8A8MXFP remains on the registered linear-wrapper path.
@@ -1242,30 +1250,39 @@ class AscendSharedExperts:
             gate_up_input_scale=gate_up_input_scale,
             local_dp_metadata=prepared_execution.local_dp_metadata,
             path=path,
+            prefetched_down=prefetched_down,
         )
 
-    def _run_a8_int_mlp(
+    def _can_submit_int_down_early(self, prepared: PreparedSharedExpertExecution) -> bool:
+        # Only the replicated local-DP path carries TP split metadata. Limit
+        # the scheduling change to the topology measured with AllToAllV.
+        return (
+            self.multistream_overlap
+            and prepared.local_dp_metadata is not None
+            and self.moe_config.tp_group.world_size == 2
+            and self.moe_config.dp_size == 1
+            and get_current_hardware_profile().supports(HardwareCapability.EARLY_SHARED_INT8_DOWN)
+            and _EXTRA_CTX.moe_comm_type is MoECommType.ALLTOALL
+            and not _EXTRA_CTX.capturing
+        )
+
+    def _project_a8_int(
         self,
-        submitted_gate_up: SubmittedSharedExpertGateUp,
-        milestones: RoutedMoEMilestones,
+        gate_up: torch.Tensor,
+        pertoken_scale: torch.Tensor,
+        output_dtype: torch.dtype,
+        milestones: RoutedMoEMilestones | None = None,
     ) -> torch.Tensor:
-        """Finish the fused W8A8/W4A8 INT-activation shared MLP.
-
-        Both quantization modes use INT8 activations. W8A8 supplies INT8
-        weights, while W4A8 supplies INT4 weights. Gate-Up has already been
-        submitted before routed TopK/dispatch; this stage performs fused
-        activation/requantization and the Down projection.
-        """
-        pertoken_scale = submitted_gate_up.gate_up_input_scale
-        assert pertoken_scale is not None
-        self._wait_for_routed_stage(
-            milestones,
-            milestones.shared_activation_overlap_start,
-            "shared_activation_overlap_start",
-        )
+        """Run fused activation and Down, respecting any routed stage dependencies."""
+        if milestones is not None:
+            self._wait_for_routed_stage(
+                milestones,
+                milestones.shared_activation_overlap_start,
+                "shared_activation_overlap_start",
+            )
         if self.situ_activation is not None:
             quantized_x, swiglu_out_scale = torch.ops._C_ascend.dequant_situ_quant(
-                x=submitted_gate_up.gate_up,
+                x=gate_up,
                 weight_scale=self.layer.gate_up_proj.weight_scale_fp32,
                 activation_scale=pertoken_scale,
                 bias=None,
@@ -1280,7 +1297,7 @@ class AscendSharedExperts:
         else:
             mode, limit = getattr(self, "_online_int8_swiglu", (1, self.swiglu_limit))
             quantized_x, swiglu_out_scale = torch.ops._C_ascend.npu_dequant_swiglu_quant(
-                x=submitted_gate_up.gate_up,
+                x=gate_up,
                 weight_scale=self.layer.gate_up_proj.weight_scale_fp32,
                 activation_scale=pertoken_scale,
                 bias=None,
@@ -1297,19 +1314,36 @@ class AscendSharedExperts:
                     else {"glu_alpha": self.swiglu_alpha, "glu_bias": self.swiglu_beta}
                 ),
             )
-        self._wait_for_routed_stage(
-            milestones,
-            milestones.routed_combine_start,
-            "routed_combine_start",
-        )
-        shared_out = torch_npu.npu_quant_matmul(
+        if milestones is not None:
+            self._wait_for_routed_stage(
+                milestones,
+                milestones.routed_combine_start,
+                "routed_combine_start",
+            )
+        return torch_npu.npu_quant_matmul(
             quantized_x,
             self.layer.down_proj.weight,
             self.layer.down_proj.weight_scale,
             pertoken_scale=swiglu_out_scale,
             bias=None,
-            output_dtype=submitted_gate_up.hidden_states.dtype,
+            output_dtype=output_dtype,
         )
+
+    def _run_a8_int_mlp(
+        self,
+        submitted_gate_up: SubmittedSharedExpertGateUp,
+        milestones: RoutedMoEMilestones,
+    ) -> torch.Tensor:
+        """Apply the output gate once, after routed output becomes available."""
+        shared_out = submitted_gate_up.prefetched_down
+        if shared_out is None:
+            assert submitted_gate_up.gate_up_input_scale is not None
+            shared_out = self._project_a8_int(
+                submitted_gate_up.gate_up,
+                submitted_gate_up.gate_up_input_scale,
+                submitted_gate_up.hidden_states.dtype,
+                milestones,
+            )
         return self._apply_output_gate(
             submitted_gate_up.hidden_states,
             shared_out,
