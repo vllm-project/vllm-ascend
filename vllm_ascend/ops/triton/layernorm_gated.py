@@ -36,8 +36,8 @@ CALIBRATED_UB_BYTES = 192 * 1024
 # At BN16384 even the lightest BM1 exceeds the budget: BASE 264 / HOIST 328 KiB.
 
 # Effective working-set model in bytes, not exact compiler allocation or a bound:
-# F = 4*BM*BN (FP32 matrix), V = 4*BN (parameter vector), and C = dtype_size*BM*BN
-# for FP16/BF16 activation conversion; C=0 for native FP32 activations.
+# F = 4*BM*BN (FP32 matrix), V = 4*BN (parameter vector). Charge C = 2*BM*BN
+# if any of X, Z or output uses FP16/BF16, otherwise C = 0.
 # Parameter vectors compute in FP32 regardless of their storage dtype; an FP32
 # weight must not turn a BF16 activation tile into an FP32-input estimate.
 # BASE  = (3+z)*F + (1+z*(1-p))*C + (1+b)*V + R
@@ -76,19 +76,15 @@ def _validate_inputs(M, N_group, ngroups, runtime_p, ub_bytes) -> None:
         raise DispatchConfigError("ub_bytes must be None or a positive exact int")
 
 
-def _estimate_ub_bytes(bm, bn, element_size, has_gate, has_bias, norm_before_gate, *, hoist):
-    fp32_tile = 4 * bm * bn
-    parameter_vector = 4 * bn
-    conversion_tile = 0 if element_size == 4 else element_size * bm * bn
-    gate, bias, post_gate = int(has_gate), int(has_bias), int(norm_before_gate)
+def _ub_cost(bn, element_size, has_gate, has_bias, norm_before_gate, *, hoist):
+    """Return fixed and per-row bytes for the linear working-set model."""
+    conversion = 0 if element_size == 4 else 2
+    gate, bias = int(has_gate), int(has_bias)
     if hoist:
-        return (5 + 2 * gate + bias) * fp32_tile + (1 + int(has_gate or has_bias)) * conversion_tile + UB_RESERVE_BYTES
-    return (
-        (3 + gate) * fp32_tile
-        + (1 + gate * (1 - post_gate)) * conversion_tile
-        + (1 + bias) * parameter_vector
-        + UB_RESERVE_BYTES
-    )
+        per_element = 4 * (5 + 2 * gate + bias) + (1 + int(has_gate or has_bias)) * conversion
+        return UB_RESERVE_BYTES, bn * per_element
+    per_element = 4 * (3 + gate) + (1 + int(has_gate and not norm_before_gate)) * conversion
+    return UB_RESERVE_BYTES + (1 + bias) * 4 * bn, bn * per_element
 
 
 def _select_block_m(bn, element_size, has_gate, has_bias, norm_before_gate, *, hoist):
@@ -96,7 +92,7 @@ def _select_block_m(bn, element_size, has_gate, has_bias, norm_before_gate, *, h
 
     Args:
         bn: Column tile, rounded up from the per-group width to a power of two.
-        element_size: Activation storage bytes (2 or 4), not parameter precision.
+        element_size: Modeled activation width (4 only for all-FP32 X/Z/out, else 2).
         has_gate: Whether a gate tensor is present.
         has_bias: Whether a bias tensor is present.
         norm_before_gate: True for normalization followed by gating.
@@ -105,16 +101,12 @@ def _select_block_m(bn, element_size, has_gate, has_bias, norm_before_gate, *, h
     Returns:
         The largest fitting BM up to the selected cap, or None if even BM1 fails.
     """
-    bm = HOIST_BM_CAP if hoist else BASE_BM_CAP
-    while bm >= 1:
-        if (
-            _estimate_ub_bytes(bm, bn, element_size, has_gate, has_bias, norm_before_gate, hoist=hoist)
-            <= CALIBRATED_UB_BYTES
-        ):
-            return bm
-        bm //= 2
-    # If even BM1 does not fit, the route is unavailable; never force a BM1 clamp.
-    return None
+    fixed, per_row = _ub_cost(bn, element_size, has_gate, has_bias, norm_before_gate, hoist=hoist)
+    rows = (CALIBRATED_UB_BYTES - fixed) // per_row
+    if rows < 1:
+        return None
+    cap = HOIST_BM_CAP if hoist else BASE_BM_CAP
+    return min(cap, 1 << (rows.bit_length() - 1))
 
 
 def _offsets_fit(M, bn, bm, row_strides, *, group_size, ngroups):
@@ -135,12 +127,6 @@ def _offsets_fit(M, bn, bm, row_strides, *, group_size, ngroups):
     )
 
 
-def _select_full_tile_launch(M: int, runtime_p: int, base_bm: int, hoist_bm: int | None) -> LaunchSpec:
-    if hoist_bm is not None and (M + hoist_bm - 1) // hoist_bm >= runtime_p * HOIST_MIN_TILES_PER_CORE:
-        return LaunchSpec("FT_PERSIST_HOIST", hoist_bm)
-    return LaunchSpec("FT_BASE", base_bm)
-
-
 def _select_layernorm_launch(
     M,
     N_group,
@@ -148,8 +134,7 @@ def _select_layernorm_launch(
     runtime_p,
     *,
     ub_bytes: int | None = None,
-    base_eligible: bool = False,
-    hoist_eligible: bool = False,
+    adaptive_eligible: bool = False,
     element_size: int = 2,
     has_gate: bool = True,
     has_bias: bool = False,
@@ -165,18 +150,13 @@ def _select_layernorm_launch(
         return fallback
 
     bn = 1 << (N_group - 1).bit_length()
-    if not base_eligible:
+    if not adaptive_eligible:
         return fallback
     strides = (ngroups * N_group,) * (3 if has_gate else 2) if row_strides is None else row_strides
     if len(strides) != (3 if has_gate else 2):
         raise DispatchConfigError("row strides must describe x, out and the optional gate")
 
     base_bm = _select_block_m(bn, element_size, has_gate, has_bias, norm_before_gate, hoist=False)
-    hoist_bm = (
-        _select_block_m(bn, element_size, has_gate, has_bias, norm_before_gate, hoist=True)
-        if hoist_eligible and ngroups == 1
-        else None
-    )
     if base_bm is None:
         return fallback
     # Preserve the original padded-offset eligibility, including for grouped BASE.
@@ -186,15 +166,22 @@ def _select_layernorm_launch(
     if ngroups > 1:
         return LaunchSpec("FT_BASE", legacy_bm)
 
+    # Even BM1 needs this many rows. Smaller power-of-two tiles cannot
+    # extend past the last padded row already checked for legacy_bm.
+    min_tiles = runtime_p * HOIST_MIN_TILES_PER_CORE
+    if M >= min_tiles:
+        hoist_bm = _select_block_m(bn, element_size, has_gate, has_bias, norm_before_gate, hoist=True)
+        if hoist_bm is not None and M > (min_tiles - 1) * hoist_bm:
+            if hoist_bm <= legacy_bm or _offsets_fit(M, bn, hoist_bm, strides, group_size=N_group, ngroups=ngroups):
+                return LaunchSpec("FT_PERSIST_HOIST", hoist_bm)
+
     scale = (runtime_p + BASE_CORE_DIVISOR - 1) // BASE_CORE_DIVISOR
     work_bm = 8 if M <= 8 * scale else 16 if M <= 16 * scale else BASE_BM_CAP
     base_bm = min(base_bm, work_bm)
     # A larger tile can overflow int32 in masked rows even when BM16 fits.
     if base_bm > legacy_bm and not _offsets_fit(M, bn, base_bm, strides, group_size=N_group, ngroups=ngroups):
         base_bm = legacy_bm
-    if not _offsets_fit(M, bn, hoist_bm, strides, group_size=N_group, ngroups=ngroups):
-        hoist_bm = None
-    return _select_full_tile_launch(M, runtime_p, base_bm, hoist_bm)
+    return LaunchSpec("FT_BASE", base_bm)
 
 
 _ACTIVATION_SWISH = 0
@@ -479,28 +466,20 @@ def layer_norm_fwd_npu(
     activation_id = _activation_id(activation)
     runtime_p = None
     ub_bytes = None
-    base_eligible = False
-    hoist_eligible = False
+    adaptive_eligible = False
     if getattr(getattr(x, "device", None), "type", None) == "npu":
         # The shared initializer queries once; initialized workers reuse its cache.
         init_device_properties_triton()
         runtime_p = get_vectorcore_num()
         ub_bytes = get_ub_size_bytes()
-        activations_eligible = (
-            x.dtype in (torch.float16, torch.bfloat16, torch.float32)
-            and (z is None or z.dtype == x.dtype)
-            and (out is None or out.dtype == x.dtype)
+        floats = (torch.float16, torch.bfloat16, torch.float32)
+        adaptive_eligible = (
+            x.dtype in floats
+            and (z is None or z.dtype in floats)
+            and (out is None or out.dtype in floats)
+            and weight.dtype in floats
+            and (bias is None or bias.dtype in floats)
         )
-        # Both routes accept native or FP32 scale/bias independently of activation
-        # precision. Keep X/Z/out native; do not cast caller tensors.
-        base_eligible = (
-            activations_eligible
-            and weight.dtype in (x.dtype, torch.float32)
-            and (bias is None or bias.dtype in (x.dtype, torch.float32))
-        )
-        # Both routes share dtype qualification; the selector independently
-        # checks each resource estimate and padded offsets, without width lists.
-        hoist_eligible = base_eligible and ngroups == 1
 
     if out is not None:
         assert out.shape == x.shape
@@ -517,17 +496,17 @@ def layer_norm_fwd_npu(
         bound = stride_z_row
         if z_heads:
             bound = max(stride_z_row, triton.cdiv(stride_z_token, z_heads))
-            base_eligible = base_eligible and min(stride_z_row, stride_z_token) >= 0
+            adaptive_eligible = adaptive_eligible and min(stride_z_row, stride_z_token) >= 0
         row_strides += (bound,)
+    all_fp32 = x.dtype == torch.float32 and (z is None or z.dtype == torch.float32) and out.dtype == torch.float32
     spec = _select_layernorm_launch(
         M,
         group_size,
         ngroups,
         runtime_p,
         ub_bytes=ub_bytes,
-        base_eligible=base_eligible,
-        hoist_eligible=hoist_eligible,
-        element_size=x.element_size(),
+        adaptive_eligible=adaptive_eligible,
+        element_size=4 if all_fp32 else 2,
         has_gate=z is not None,
         has_bias=bias is not None,
         norm_before_gate=norm_before_gate,

@@ -29,7 +29,7 @@ class SelectorTests(unittest.TestCase):
         cls.mod = load_selector()
 
     def select(self, rows, width=128, *, cores=40, groups=1, **kwargs):
-        options = dict(ub_bytes=196608, base_eligible=True, hoist_eligible=True)
+        options = dict(ub_bytes=196608, adaptive_eligible=True)
         return self.mod._select_layernorm_launch(rows, width, groups, cores, **(options | kwargs))
 
     def test_row_tiles_and_workload_cutpoints(self):
@@ -67,18 +67,18 @@ class SelectorTests(unittest.TestCase):
             {"cores": None},
             {"ub_bytes": None},
             {"ub_bytes": 196607},
-            {"base_eligible": False},
+            {"adaptive_eligible": False},
             {"element_size": 8},
         ):
             with self.subTest(options=options):
                 self.assertEqual(self.select(639, **options), ("FT_BASE", 64))
-        self.assertEqual(self.select(6400, hoist_eligible=False), ("FT_BASE", 32))
         self.assertEqual(self.select(639, 512, ub_bytes=393216), self.select(639, 512))
 
     def test_mathematical_modes_and_activation_conversion(self):
         # Native FP32 has no conversion tile; bias adds only a parameter vector.
         for bias, kib in ((False, 138), (True, 140)):
-            self.assertEqual(self.mod._estimate_ub_bytes(16, 512, 4, True, bias, False, hoist=False), kib * 1024)
+            fixed, per_row = self.mod._ub_cost(512, 4, True, bias, False, hoist=False)
+            self.assertEqual(fixed + 16 * per_row, kib * 1024)
         # Mode qualification uses the same scheduler, with independently sized BM.
         for width, options, bm in (
             (192, dict(has_bias=True, norm_before_gate=False), 16),
@@ -95,7 +95,8 @@ class SelectorTests(unittest.TestCase):
             (32, 256, True, True),
             (1, 8192, True, True),
         ):
-            self.assertGreater(self.mod._estimate_ub_bytes(bm, bn, 2, True, False, post, hoist=hoist), 196608)
+            fixed, per_row = self.mod._ub_cost(bn, 2, True, False, post, hoist=hoist)
+            self.assertGreater(fixed + bm * per_row, 196608)
         self.assertIsNone(self.mod._select_block_m(8192, 2, True, False, True, hoist=True))
         self.assertIsNone(self.mod._select_block_m(8192, 2, True, True, False, hoist=False))
         self.assertEqual(self.select(639, 8192, has_bias=True, norm_before_gate=False), ("FT_BASE", 64))
@@ -372,6 +373,7 @@ class WrapperRouteTests(unittest.TestCase):
             ("bfloat16", "bfloat16", "float32"),
             ("float16", "float32", "float32"),
             ("float16", "float16", None),
+            ("bfloat16", "float16", "bfloat16"),
         ):
             with self.subTest(dtype=dtype, weight=w_dtype, bias=b_dtype):
                 x = _FakeTensor((639, 128), dtype)
@@ -382,8 +384,7 @@ class WrapperRouteTests(unittest.TestCase):
                 ) as select:
                     self.layer.layer_norm_fwd_npu(x, w, b, 1e-6, z=x)
                     self.assertEqual(select.call_args.kwargs["element_size"], 2)
-                    self.assertTrue(select.call_args.kwargs["base_eligible"])
-                    self.assertTrue(select.call_args.kwargs["hoist_eligible"])
+                    self.assertTrue(select.call_args.kwargs["adaptive_eligible"])
                 self.assertIs(self.launches[-1][2][2], w)
                 self.assertIs(self.launches[-1][2][3], b)
         # FP32 weight must not push a BF16 BN512 tile back to BASE64.
@@ -391,14 +392,22 @@ class WrapperRouteTests(unittest.TestCase):
         self.layer.layer_norm_fwd_npu(x, _FakeTensor((512,), "float32"), None, 1e-6, z=x)
         self.assertEqual(self.launches[-1][3]["BLOCK_M"], 8)
 
-    def test_ineligible_interface_uses_upstream_fallback(self):
+    def test_independent_activation_and_output_dtypes(self):
         x = _FakeTensor((639, 128), "bfloat16")
         w = _FakeTensor((128,), x.dtype)
         for kwargs in ({"z": _FakeTensor(x.shape, "float32")}, {"out": _FakeTensor(x.shape, "float32")}):
             self.layer.layer_norm_fwd_npu(x, w, None, 1e-6, **kwargs)
-            self.assertEqual(self.launches[-1][3]["BLOCK_M"], 64)
+            self.assertEqual(self.launches[-1][3]["BLOCK_M"], 32)
         self.layer.layer_norm_fwd_npu(_FakeTensor(x.shape, "float64"), _FakeTensor((128,), "float64"), None, 1e-6)
         self.assertEqual(self.launches[-1][3]["BLOCK_M"], 64)
+
+    def test_fp32_conversion_budget_with_mixed_gate(self):
+        x = _FakeTensor((65, 4096), "float32")
+        w = _FakeTensor((4096,), "float16")
+        for dtype, bm in (("float32", 2), ("bfloat16", 1)):
+            z = _FakeTensor(x.shape, dtype)
+            self.layer.layer_norm_fwd_npu(x, w, w, 1e-6, z=z, norm_before_gate=False)
+            self.assertEqual(self.launches[-1][3]["BLOCK_M"], bm)
 
     def test_public_grid_is_capped_by_runtime_cores_and_available_tiles(self):
         for cores, rows, width, grid in ((48, 65, 128, (9, 1)), (48, 7649, 128, (48,)), (80, 4096, 512, (80,))):

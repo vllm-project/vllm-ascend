@@ -3,7 +3,7 @@
 ## Description
 
 - **Location**: `vllm_ascend/ops/triton/layernorm_gated.py`, public wrapper `layer_norm_fwd_npu`.
-- **Function**: Normalize each row and group, apply per-channel weight and optional bias, and optionally gate before or after normalization. Computation and statistics use fp32; output retains the activation dtype.
+- **Function**: Normalize each row and group, apply per-channel weight and optional bias, and optionally gate before or after normalization. Computation and statistics use fp32; output defaults to the activation dtype.
 - **Notation**: For input `[M,N]`, `M` is the row count, `N` the total channel count, `N_group` the normalization width per group, and `G=N/N_group`. `BM` is rows per tile, `BN` is `N_group` rounded up to a power of two, and `P` is the vector-core count.
 - **Formula** (per group of width `N_group`):
     - LayerNorm: `mean = sum(x) / N_group`, `rstd = rsqrt(sum((x - mean)^2) / N_group + eps)`, `y = (x - mean) * rstd * weight + bias`.
@@ -25,7 +25,7 @@
 | `bias` | Optional input | Per-channel bias `[N]`, or `None` | fp16 / bf16 / fp32 | 1D ND |
 | `eps` | Attribute | Stability constant added before reciprocal square root | float | scalar |
 | `z` | Optional input | Gate activations `[M,N]` or `[T,H,N]` (including packed views) with `T*H=M`, or `None` | fp16 / bf16 / fp32 | 2D / 3D ND |
-| `out` | Optional input/output | Caller-provided output, otherwise allocated by the wrapper | same as `x` | 2D ND |
+| `out` | Optional input/output | Caller-provided output, otherwise allocated by the wrapper | fp16 / bf16 / fp32 | 2D ND |
 | `group_size` | Optional attribute | Per-group width `N_group`; `None` defaults to `N` | int | scalar |
 | `norm_before_gate` | Attribute | Gate after normalization when true, before when false; default true | bool | scalar |
 | `is_rms_norm` | Attribute | RMSNorm when true, LayerNorm when false; default false | bool | scalar |
@@ -35,7 +35,7 @@
 ## Constraints
 
 - Input `x` is `[M,N]` with positive `M` and `N_group`; `N` must be divisible by `group_size`. `group_size=None` normalizes the full row. Define `G=N/N_group`; `weight` and optional `bias` have shape `[N]`, and optional `out` matches `x`. Gate `z` matches `x` or is `[T,H,N]` with `T*H=M`; both kernels use separate token and head strides for 3D gates. All tensors require unit last-dimension stride.
-- Optimized paths share fp16/bf16/fp32 activation qualification: `x`, optional `z` and `out` have the same dtype. Weight and bias each independently use that dtype or fp32. Device compatibility and non-overlapping output storage are caller preconditions; supplied `out` is overwritten and reused, while inputs and parameters remain unchanged.
+- Each tensor may independently use fp16, bf16 or fp32. The working-set model charges conversion space unless `x`, optional `z` and `out` are all fp32. Device compatibility and non-overlapping output storage are caller preconditions; supplied `out` is overwritten and reused, while inputs and parameters remain unchanged.
 - Adaptive BASE supports one or more groups; HOIST requires one group. For 3D gates, row `r` reads token `r // H` and head `r % H`. The offset guard bounds each row by `max(head_stride, ceil(token_stride / H))` elements per row. Both require a known positive vector-core count `P`, UB capacity of at least 192 KiB, and signed 32-bit offsets including padded lanes and actual row strides. Other inputs retain BASE/BM64 and its upstream resource limitations. BASE also retains the `65536 / element_size` feature-width guard.
 - In the NPU branch, the wrapper calls the existing cached `init_device_properties_triton()` before reading P and UB. Device properties are queried only while the cache is uninitialized. The shared UB getter retains its existing detection/default behavior, including the 192 KiB compatibility default. Initialization/query errors propagate.
 - Graph capture and replay are managed by the caller. Replay reuses captured execution rather than rerunning the Python selector.
