@@ -21,13 +21,16 @@ import os
 from functools import wraps
 
 import torch
+from vllm import envs
 from vllm.config import VllmConfig
 from vllm.distributed import tensor_model_parallel_all_gather
 from vllm.distributed.parallel_state import get_pp_group
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention as _GDNBaseCls
+from vllm.model_executor.layers.quantization.utils.quant_utils import kInt8DynamicTokenSym
 from vllm.model_executor.models.qwen3_5 import Qwen3_5DecoderLayer, Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM
 from vllm.model_executor.models.qwen3_next import Qwen3NextAttention, Qwen3NextSparseMoeBlock
+from vllm.triton_utils import HAS_TRITON
 
 try:
     from vllm.model_executor.models.qwen3_5_mtp import Qwen3_5MultiTokenPredictor
@@ -39,7 +42,7 @@ from vllm.model_executor.models.qwen3_next import Qwen3NextForCausalLM
 
 from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention, initialize_packed_conv_weight
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.models.common.ops.fused_norm_quant import maybe_fused_add_norm_quant
+from vllm_ascend.models.common.ops.fused_norm_quant import get_ascend_input_quant_key, maybe_fused_add_norm_quant
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
 from vllm_ascend.models.qwen_gdn_recoverssm import (
     _uses_gdn_recoverssm,
@@ -47,6 +50,11 @@ from vllm_ascend.models.qwen_gdn_recoverssm import (
     gdn_mamba_state_shape_from_config,
 )
 from vllm_ascend.ops.gdn_checkpoint import initialize_gdn_checkpoints
+from vllm_ascend.ops.linear import AscendRowParallelLinear
+from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
+
+if HAS_TRITON:
+    from vllm_ascend.ops.triton.activation import sigmoid_mul_dynamic_quant as gate_quant
 
 _GDN_PATCH_TARGET = _GDNBaseCls
 _GDN_ORIGINAL_INIT = _GDN_PATCH_TARGET.__init__
@@ -132,6 +140,17 @@ def _uses_multimodal_rope(attention: Qwen3NextAttention) -> bool:
     return "qwen3_5" in attention.config.model_type and hasattr(attention.rotary_emb, "mrope_section")
 
 
+def _accepts_prequantized_gate(proj: torch.nn.Module) -> bool:
+    # LoRA can replace the projection after construction. Custom communication
+    # can also change the TP shard before quantization.
+    return (
+        type(proj) is AscendRowParallelLinear
+        and proj.custom_op is None
+        and proj.input_is_parallel
+        and get_ascend_input_quant_key(proj) == kInt8DynamicTokenSym
+    )
+
+
 class AscendQwen3NextAttention(Qwen3NextAttention):
     def forward(
         self, positions: torch.Tensor, hidden_states: torch.Tensor | QuantizedActivation, output: torch.Tensor = None
@@ -187,8 +206,18 @@ class AscendQwen3NextAttention(Qwen3NextAttention):
         attn_output = self.attn(q, k, v)
 
         if self.attn_output_gate:
-            gate = torch.sigmoid(gate)
-            attn_output = attn_output * gate
+            # The shared forward also runs for models outside the Qwen3.5
+            # decoder. Only use widths registered by the owning layer.
+            if (
+                getattr(self, "_ascend_gate_quant_width", None) == attn_output.shape[-1]
+                and _accepts_prequantized_gate(self.o_proj)
+                and gate_quant.supports_sigmoid_mul_dynamic_quant(attn_output, gate)
+            ):
+                quantized, scale = torch.ops.vllm.triton_sigmoid_mul_dynamic_quant(attn_output, gate)
+                attn_output = PreparedLinearInput(quantized, scale, attn_output.dtype)
+            else:
+                gate = torch.sigmoid(gate)
+                attn_output = attn_output * gate
 
         out, _ = self.o_proj(attn_output)
         if output is not None:
@@ -321,6 +350,18 @@ def _qwen3_5_decoder_layer_init_with_dense_sp(
     prefix: str = "",
 ) -> None:
     _QWEN3_5_LAYER_ORIGINAL_INIT(self, vllm_config, layer_type, prefix=prefix)
+    if layer_type == "full_attention" and HAS_TRITON and not envs.VLLM_BATCH_INVARIANT:
+        attn = self.self_attn
+        proj = attn.o_proj
+        if (
+            getattr(attn, "attn_output_gate", False)
+            and _accepts_prequantized_gate(proj)
+            and proj.params_dtype == torch.bfloat16
+            and proj.input_size_per_partition in gate_quant.SUPPORTED_WIDTHS
+        ):
+            attn._ascend_gate_quant_width = proj.input_size_per_partition
+            gate_quant.register_sigmoid_mul_dynamic_quant_warmup(attn._ascend_gate_quant_width)
+
     if not enable_dense_sp(vllm_config) or self.use_attn_reduce_scatter_for_moe:
         return
     # Dense FlashComm SP reuses the upstream SP-MoE layer contract: the flag
