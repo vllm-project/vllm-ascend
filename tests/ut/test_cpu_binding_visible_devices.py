@@ -1,6 +1,5 @@
-import logging
 import os
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -49,14 +48,16 @@ def test_get_visible_devices_mixed_uuid_and_integer():
         assert cpu_binding.get_visible_devices() == [1]
 
 
-def test_get_visible_devices_uuid_logs_debug_not_warning(caplog):
+def test_get_visible_devices_uuid_logs_debug_not_warning():
+    fake_logger = MagicMock()
     with (
-        caplog.at_level(logging.DEBUG),
+        patch.object(cpu_binding, "logger", fake_logger),
         patch.dict(os.environ, {"ASCEND_RT_VISIBLE_DEVICES": "550e8400-e29b-41d4-a716-446655440000"}),
     ):
         assert cpu_binding.get_visible_devices() is None
-    assert any(record.levelno == logging.DEBUG and "UUID" in record.message for record in caplog.records)
-    assert not any(record.levelno >= logging.WARNING and "UUID" in record.message for record in caplog.records)
+    fake_logger.debug.assert_called_once()
+    assert "UUID" in fake_logger.debug.call_args.args[0]
+    fake_logger.warning.assert_not_called()
 
 
 def test_get_visible_devices_honors_legacy_module_attribute_patch():
