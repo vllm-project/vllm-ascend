@@ -55,7 +55,7 @@ from vllm_ascend.attention.attention_c8_mxfp import (
 from vllm_ascend.attention.attention_int8_gqa import (
     AscendQFAInt8AttentionBackend,
     AscendQFAInt8CacheSpec,
-    qfa_int8_paged_cache_views,
+    qfa_int8_packet_shapes_and_dtypes,
 )
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackend,
@@ -3372,12 +3372,9 @@ def test_get_kv_cache_spec_keeps_plain_spec_for_plain_backend(monkeypatch, cache
 @pytest.mark.parametrize(
     "cache_dtype,backend,kernel_size,v_dim",
     [
-        ("qwen3_5_text", KVCacheLayout.LBNHC, "auto", AscendAttentionBackend, 128, 128),
-        ("qwen3_5_moe_text", KVCacheLayout.LBHNC, "auto", AscendAttentionBackend, 128, 128),
-        ("qwen3_5_moe_text", KVCacheLayout.LBNHC, "mxfp8", AscendC8MXFPAttentionBackend, 512, 128),
-        ("qwen3_5_text", KVCacheLayout.LBHNC, "mxfp8", AscendC8MXFPAttentionBackend, 512, 128),
-        ("qwen3_5_text", KVCacheLayout.LBNHC, "int8", AscendQFAInt8AttentionBackend, 128, 256),
-        ("qwen3_5_moe_text", KVCacheLayout.LBHNC, "int8", AscendQFAInt8AttentionBackend, 128, 256),
+        ("auto", AscendAttentionBackend, 128, 128),
+        ("mxfp8", AscendC8MXFPAttentionBackend, 512, 128),
+        ("int8", AscendQFAInt8AttentionBackend, 128, 256),
     ],
 )
 def test_main_allocator_builds_qwen_gqa_and_gdn_views(
@@ -3444,24 +3441,16 @@ def test_main_allocator_builds_qwen_gqa_and_gdn_views(
     gqa = caches["gqa"]
     assert gqa[0].untyped_storage().data_ptr() == conv.untyped_storage().data_ptr()
     ratio = manager_size // kernel_size
-    if cache_dtype == "int8":
-        key, descale, value = gqa
-        assert key.shape == value.shape == (num_blocks * ratio, 2, 8, kernel_size, 32)
-        assert descale.shape == (num_blocks * ratio, 2, kernel_size, 1)
-        assert (key.dtype, descale.dtype, value.dtype) == (torch.int8, torch.float32, torch.int8)
-        # Each padded PA_NZ slot stores K, FP32 K_descale, then V.
-        assert [view.storage_offset() * view.element_size() - offset for view in gqa] == [0, 65536, 66560]
-        assert [view.stride(0) * view.element_size() for view in gqa] == [132128] * 3
-    elif cache_dtype == "mxfp8":
+    if cache_dtype != "auto":
         raw = torch.empty(num_blocks * page_bytes, dtype=torch.int8)
         if cache_dtype == "int8":
-            expected = qfa_int8_paged_cache_views(
-                raw, num_blocks * ratio, 2, 256, kernel_size, page_stride_bytes=page_bytes // ratio
-            )
+            shapes, dtypes = qfa_int8_packet_shapes_and_dtypes(num_blocks * ratio, 2, 256, kernel_size)
+            expected = create_cache_component_views(raw, shapes, dtypes, page_bytes // ratio)
             key, descale, value = gqa
             assert key.shape == value.shape == (num_blocks * ratio, 2, 8, kernel_size, 32)
             assert descale.shape == (num_blocks * ratio, 2, kernel_size, 1)
-            # Check raw byte addresses independently of the legacy binder.
+            assert (key.dtype, descale.dtype, value.dtype) == (torch.int8, torch.float32, torch.int8)
+            # Each padded PA_NZ slot stores K, FP32 K_descale, then V.
             assert [view.storage_offset() * view.element_size() - offset for view in gqa] == [0, 65536, 66560]
             assert [view.stride(0) * view.element_size() for view in gqa] == [132128] * 3
         else:
