@@ -1,0 +1,8 @@
+pr: 28798
+entries:
+  - category: performance
+    text: >-
+      Ascend 310P softmax MoE routing now skips redundant scaling when the routing factor is 1.0.
+      In an eager router microbenchmark on one 310P3 with FP16 logits, 256 experts, top-8 selection
+      and renormalization enabled, median routing latency fell by 7.16 microseconds (23.51%) for
+      one token and 3.79 microseconds (11.25%) for eight tokens.
