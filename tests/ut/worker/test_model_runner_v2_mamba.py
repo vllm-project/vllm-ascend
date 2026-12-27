@@ -1158,6 +1158,7 @@ def test_get_kv_cache_spec_preserves_order_and_owner_pages(mock_get_layers):
     mamba_layer = MagicMock()
     mamba_layer.kv_sharing_target_layer_name = None
     mamba_layer.is_draft_layer = False
+    mamba_layer.get_attn_backend.return_value = _FakeAttentionBackend
     mamba_layer.get_kv_cache_spec.return_value = mamba_spec
     mamba_layer.get_kv_cache_config.return_value = make_layer_cache_configs({"linear_attn": mamba_spec})["linear_attn"]
     mock_get_layers.return_value = {

@@ -224,7 +224,9 @@ def attach_kvpp_backends(layers, specs, *, drafts=()):
                         config.num_blocks if config is not None and hasattr(config, "num_blocks") else page.shape[0]
                     )
                     half = sp.page_size_bytes // 2
-                    flat = page.view(torch.int8).reshape(num_blocks, sp.page_size_bytes)
+                    # Core exposes BHNC over LBNHC storage. Flatten in physical
+                    # order so the draft writes always target the allocated pool.
+                    flat = page.transpose(1, 2).view(torch.int8).view(num_blocks, sp.page_size_bytes)
                     layer.bind_kv_cache((flat[:, :half], flat[:, half:]))
 
                 backend = make_backend(

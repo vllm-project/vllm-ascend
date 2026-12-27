@@ -15,6 +15,7 @@ pytest.importorskip("vllm.transformers_utils.configs.deepseek_v41")
 import torch
 from vllm.config import CUDAGraphMode
 from vllm.sequence import IntermediateTensors
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests.deepseek_v41_utils import allocate_cache_views, make_cache_config
 from vllm_ascend.attention.dsa_v41 import scatter_cache_sk
@@ -304,9 +305,17 @@ def test_mirrors_share_global_block_ids_without_local_page_aliases(runtime, monk
     global_groups = config.kv_cache_groups
     global_specs = {n: s for g in global_groups for n, s in g.kv_cache_specs.items()}
     partitions = _partitions(lengths)
+    monkeypatch.setattr(
+        "vllm_ascend.core.kv_cache_config_builder.resolve_cache_model_cls",
+        lambda _: v41_model.AscendDeepseekV41LLMForCausalLM,
+    )
     planner = SimpleNamespace(
         attention_config=SimpleNamespace(hisparse_config=None),
-        cache_config=SimpleNamespace(num_gpu_blocks_override=None, prefix_cache_retention_interval=None),
+        cache_config=SimpleNamespace(
+            num_gpu_blocks_override=None,
+            prefix_cache_retention_interval=None,
+            get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLHNC,
+        ),
         parallel_config=SimpleNamespace(pipeline_parallel_size=len(lengths)),
     )
     draft_names = {f"mtp.{index}.self_attn.swa_cache" for index in range(draft_layers)}
@@ -325,7 +334,9 @@ def test_mirrors_share_global_block_ids_without_local_page_aliases(runtime, monk
             # Also cover stage-local backbone grouping used for profiling.
             stage_groups.append(group_layer_configs(make_layer_cache_configs(local)))
         for groups in stage_groups:
-            planned = place_deepseek_v41_cache(planner, groups, num_blocks=10**7 // cache_block_bytes(planner, groups))
+            block_bytes = cache_block_bytes(planner, groups)
+            planned = place_deepseek_v41_cache(planner, groups, num_blocks=10**7 // block_bytes)
+            assert {tensor.size for tensor in planned.kv_cache_tensors} == {planned.num_blocks * block_bytes}
             _, views = allocate_cache_views(planned)
             assert set(views) == set(local)
             assert draft_names.intersection(views) == (draft_names if end == 40 else set())

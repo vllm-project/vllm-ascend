@@ -2266,6 +2266,8 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         worker.m_store.register_buffer.assert_called_once()
 
     def test_register_raw_page_uses_bound_kv_planes(self):
+        from vllm_ascend.attention.kv_cache_views import KVCacheComponentPlanes
+
         for layerwise in (False, True):
             with self.subTest(layerwise=layerwise):
                 worker = make_worker(self, use_layerwise=layerwise)
@@ -2273,7 +2275,7 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
                 page = torch.empty(4, 1, 16, 32, dtype=torch.bfloat16)
                 key, value = page.view(2, 4, 16, 1, 16)
                 worker.vllm_config.compilation_config.static_forward_context = {
-                    "layer.0": SimpleNamespace(kv_cache=(key, value))
+                    "layer.0": SimpleNamespace(kv_cache=KVCacheComponentPlanes((key, value)))
                 }
                 worker.register_kv_caches({"layer.0": page})
                 self.assertEqual(worker.group_kv_caches_base_addr[0], [key.data_ptr(), value.data_ptr()])
