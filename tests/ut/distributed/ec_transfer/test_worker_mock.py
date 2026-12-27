@@ -123,6 +123,7 @@ def make_worker():
     worker._region = FakeRegion()
     worker._buf_pool = DescriptorBufferPool()
     worker._event_pool = []
+    worker._sync_event_pool = []
     worker._mmap_pinned = True
     return worker
 
@@ -227,10 +228,13 @@ def test_acquire_event_uses_npu_event_and_recycles(monkeypatch):
 
     created = worker._acquire_event()
     worker._event_pool.append(created)
-    recycled = worker._acquire_event()
-
-    assert recycled is created
     assert npu.enable_timing == [True]
+
+    sync = worker._acquire_event(enable_timing=False)
+    worker._sync_event_pool.append(sync)
+    assert worker._acquire_event() is created
+    assert worker._acquire_event(enable_timing=False) is sync
+    assert npu.enable_timing == [True, False]
 
 
 @pytest.mark.parametrize(

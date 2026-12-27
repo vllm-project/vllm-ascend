@@ -11,7 +11,7 @@ The container needs [Ascend Docker Runtime](../../getting_started/installation.m
 ```bash
 # Update ASCEND_VISIBLE_DEVICES according to the NPU you want (/dev/davinci[0-7])
 export ASCEND_VISIBLE_DEVICES=0
-# Update the cann base image
+# Update the CANN base image
 export IMAGE=m.daocloud.io/quay.io/ascend/cann:{{ cann_image_tag }}
 docker run --rm \
 --name performance-test \
@@ -34,7 +34,7 @@ echo "deb-src https://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports/ jammy-backports
 echo "deb https://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports/ jammy-security main restricted universe multiverse" >> /etc/apt/sources.list && \
 echo "deb-src https://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports/ jammy-security main restricted universe multiverse" >> /etc/apt/sources.list
 
-# Install os packages
+# Install OS packages
 apt update && apt install wget gcc g++ libnuma-dev git vim -y
 ```
 
@@ -61,7 +61,7 @@ Please follow the [Installation Guide](https://docs.vllm.ai/projects/ascend/en/l
 
 #### 1.1. TCMalloc
 
-**TCMalloc (Thread Caching Malloc)** is a universal memory allocator that improves overall performance while ensuring low latency by introducing a multi-level cache structure, reducing lock contention and optimizing large object processing flow. Find more [details](https://www.hiascend.com/document/detail/zh/Pytorch/700/ptmoddevg/trainingmigrguide/performance_tuning_0068.html).
+**TCMalloc (Thread-Caching Malloc)** is a universal memory allocator that improves overall performance while ensuring low latency by introducing a multi-level cache structure, reducing lock contention and optimizing large object processing flow. Find more [details](https://www.hiascend.com/document/detail/zh/Pytorch/700/ptmoddevg/trainingmigrguide/performance_tuning_0068.html).
 
 ```bash
 # Install tcmalloc
@@ -159,7 +159,7 @@ Benefits
 
 #### 4.2 Disable Swap Usage
 
-```shell
+```bash
 sysctl -w vm.swappiness=0
 ```
 
@@ -179,7 +179,7 @@ Notes
 
 #### 4.3 Disable Automatic NUMA Balancing
 
-```shell
+```bash
 sysctl -w kernel.numa_balancing=0
 ```
 
@@ -201,7 +201,7 @@ Recommended For
 
 #### 4.4 Increase Scheduler Migration Cost
 
-```shell
+```bash
 sysctl -w kernel.sched_migration_cost_ns=50000
 ```
 

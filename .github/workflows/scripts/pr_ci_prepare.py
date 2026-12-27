@@ -313,7 +313,8 @@ def is_valid_commit_sha(value: str) -> bool:
     return 7 <= len(value) <= 40 and all(c in "0123456789abcdef" for c in value)
 
 
-LINT_IMAGE_REPO = "swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci"
+LINT_IMAGE_REGISTRY = os.environ.get("CI_IMAGE_REGISTRY", "swr.ap-southeast-1.myhuaweicloud.com")
+LINT_IMAGE_REPO = f"{LINT_IMAGE_REGISTRY}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci"
 
 
 def resolve_lint_image(base_ref: str) -> str:
@@ -322,6 +323,14 @@ def resolve_lint_image(base_ref: str) -> str:
         tag = f"lint-{base_ref.replace('/', '-')}"
         return f"{LINT_IMAGE_REPO}:{tag}"
     return f"{LINT_IMAGE_REPO}:lint-main"
+
+
+def resolve_codeql_image(base_ref: str) -> str:
+    """Resolve the prebuilt CodeQL container image tag from the PR's base_ref."""
+    if base_ref.startswith("releases/"):
+        tag = f"codeql-{base_ref.replace('/', '-')}"
+        return f"{LINT_IMAGE_REPO}:{tag}"
+    return f"{LINT_IMAGE_REPO}:codeql-main"
 
 
 def resolve_vllm_refs(base_ref: str, has_main2main: bool, release_tag: str, main_commit: str) -> dict[str, str]:
@@ -363,6 +372,25 @@ def latest_suite_statuses(statuses: list[dict[str, Any]]) -> dict[str, tuple[str
     return latest
 
 
+def test_scope(*, has_ready_precise: bool, has_main2main: bool) -> str:
+    """Tests requested by the PR's labels, independent of merge requirements."""
+    if has_main2main:
+        return "main2main"
+    return "precise" if has_ready_precise else "basic"
+
+
+def scoped_test_result(scope: str, suite_states: dict[str, str]) -> str | None:
+    """A missing or pending suite cannot establish a pass. A known failure takes precedence."""
+    states = {suite_states.get("ci-basic")}
+    if scope == "main2main":
+        states.add(suite_states.get("ci-e2e-main2main"))
+    elif scope == "precise":
+        states.add(suite_states.get("ci-e2e"))
+    if states & {"failure", "error"}:
+        return "failed"
+    return "passed" if states == {"success"} else None
+
+
 def classify_e2e_guard(
     statuses: dict[str, tuple[str, str]],
     active_contexts: set[str],
@@ -373,28 +401,9 @@ def classify_e2e_guard(
     """Decide the /ci run duplicate guard state: busy | already_failed | idle | already_passed."""
     if active_contexts:
         return "busy"
-
-    required_contexts = ["ci-basic"]
-    if has_main2main:
-        required_contexts.append("ci-e2e-main2main")
-    elif has_ready_precise:
-        required_contexts.append("ci-e2e")
-
-    required_failed = False
-    required_missing = False
-    for ctx in required_contexts:
-        state = statuses.get(ctx, ("", ""))[0]
-        if state in ("failure", "error"):
-            required_failed = True
-        elif state != "success":
-            # Empty or stale pending (not in active_contexts) means new work.
-            required_missing = True
-
-    if required_failed:
-        return "already_failed"
-    if required_missing:
-        return "idle"
-    return "already_passed"
+    scope = test_scope(has_ready_precise=has_ready_precise, has_main2main=has_main2main)
+    result = scoped_test_result(scope, {ctx: state for ctx, (state, _) in statuses.items()})
+    return f"already_{result}" if result else "idle"
 
 
 def is_run_in_flight(repo: str, run_id: int | None, current_run_id: int, token: str) -> bool:
@@ -855,6 +864,7 @@ def cmd_context(output_path: str) -> int:
     outputs["has_codeql"] = str(bool(codeql_entries)).lower()
     outputs["codeql_matrix"] = json.dumps(codeql_entries, separators=(",", ":"))
     outputs["lint_image"] = resolve_lint_image(base_ref)
+    outputs["codeql_image"] = resolve_codeql_image(base_ref)
     outputs.update(refs)
     emit_outputs(outputs, output_path)
     return 0

@@ -23,6 +23,7 @@ import torch.nn as nn
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.models.qwen4_exp.amd.model_state import Qwen4ExpModelState
+from vllm.utils.math_utils import round_up
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
@@ -67,7 +68,11 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         from .qsa import AscendQwen4ExpQSAAttention
 
         layers = get_layers_from_vllm_config(vllm_config, AscendQwen4ExpQSAAttention)
-        self.qsa_prepared_input_adapter = Qwen4ExpPreparedInputAdapter(layers.values())
+        max_capture = vllm_config.compilation_config.max_cudagraph_capture_size or 0
+        rope_capacity = round_up(
+            max(self.max_num_tokens, max_capture), vllm_config.parallel_config.tensor_parallel_size
+        )
+        self.qsa_prepared_input_adapter = Qwen4ExpPreparedInputAdapter(layers.values(), max_num_tokens=rope_capacity)
         self._use_triton_indexer_metadata = (
             any(layer.hisparse_cache is not None for layer in layers.values())
             and (vllm_config.speculative_config is None or vllm_config.speculative_config.method == "mtp")

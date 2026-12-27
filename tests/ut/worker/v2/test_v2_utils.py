@@ -35,7 +35,7 @@ def test_v2_utils_context_managers_switch_and_restore():
             npu_cls,
         ),
     ):
-        if not vllm_version_is("0.35.0"):
+        if not vllm_version_is("0.36.0"):
             for module in (model_runner, pp_utils, cudagraph_utils):
                 stack.enter_context(patch.object(module, "current_stream"))
         with v2_utils.torch_cuda_wrapper():
@@ -47,7 +47,7 @@ def test_v2_utils_context_managers_switch_and_restore():
         # load_model / PrefetchOffloader can query capture state on NPU.
         assert fake_cuda.is_current_stream_capturing is fake_npu.is_current_stream_capturing
 
-        if not vllm_version_is("0.35.0"):
+        if not vllm_version_is("0.36.0"):
             main, capture = object(), object()
             fake_npu.current_stream.return_value = main
             assert pp_utils.current_stream() is main

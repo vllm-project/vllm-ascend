@@ -21,6 +21,7 @@ import torch
 import torch_npu
 from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.model_executor.models.utils import sequence_parallel_chunk
+from vllm.utils.math_utils import round_up
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -33,6 +34,8 @@ if TYPE_CHECKING:
 
 DEEPSEEK_V4_IMAGE_SENTINEL_BASE_ID = 129257
 DEEPSEEK_V4_IMAGE_SENTINEL_COUNT = 5
+MOE_GATING_EXPERT_GROUP_ALIGNMENT = 32
+MOE_GATING_MAX_ALIGNED_EXPERTS = 2048
 
 
 def deepseek_v4_image_token_mask(input_ids: torch.Tensor, image_sentinel_lo: int) -> torch.Tensor:
@@ -160,21 +163,20 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
 
     def is_fused_supported(
         self,
-        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
     ) -> bool:
         topk_group = self.topk_group if self.topk_group is not None else 1
         num_expert_group = self.num_expert_group if self.num_expert_group is not None else 1
-        if not (
-            num_expert_group > 0
-            and hidden_states.shape[-1] % num_expert_group == 0
-            and hidden_states.shape[-1] // num_expert_group > 2
-        ):
+        if not 1 <= topk_group <= num_expert_group:
             return False
-        if self.top_k > (hidden_states.shape[-1] / (num_expert_group * topk_group)):
-            return False
-        if topk_group * hidden_states.shape[-1] / num_expert_group < self.top_k:  # noqa: SIM103
-            return False
-        return True
+        experts_per_group, remainder = divmod(router_logits.shape[-1], num_expert_group)
+        return (
+            remainder == 0
+            and experts_per_group > 2
+            and 1 <= self.top_k <= experts_per_group * topk_group
+            and round_up(experts_per_group, MOE_GATING_EXPERT_GROUP_ALIGNMENT) * num_expert_group
+            <= MOE_GATING_MAX_ALIGNED_EXPERTS
+        )
 
     def _can_fuse_gating_map(self) -> bool:
         if self.eplb_state is None or self.capture_fn is not None:
@@ -231,10 +233,9 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
         input_ids: torch.Tensor | None = None,
         input_ids_are_local: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        fused_supported = self.is_fused_supported(hidden_states)
-        # TODO: Revisit this one-time cache if hidden_states.shape[-1] changes
-        # across calls: fused_supported is shape-dependent, but the cached
-        # gating-map decision is not recomputed after the first call.
+        fused_supported = self.is_fused_supported(router_logits)
+        # The expert count and group layout are fixed for this router, so
+        # changes in the token count do not affect the cached gating-map choice.
         if self._use_gating_top_k_with_map is None:
             self._use_gating_top_k_with_map = fused_supported and self._can_fuse_gating_map()
         if self.bias_vl is None and not fused_supported:

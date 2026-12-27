@@ -355,12 +355,12 @@ Please note that each P/D node will occupy ports ranging from `kv_port` to `kv_p
 
 #### Choosing kv_port
 
-On Ascend NPU, Mooncake uses AscendDirectTransport for RDMA data transfer, which randomly allocates ports within range `[20000, 20000 + npu_per_node × 1000)`. If `kv_port` overlaps with this range, intermittent port conflicts may occur. To avoid this, configure `kv_port` according to the table below:
+On Ascend NPU, Mooncake uses AscendDirectTransport for RDMA data transfer. Its host listener allocator reserves 100 ports per physical NPU ID starting at base port 20000 (configurable with `MC_ASCEND_BASE_PORT`/`ASCEND_BASE_PORT`), so the ports used on a node fall within range `[20000, 20000 + npu_per_node × 100)`. If `kv_port` overlaps with this range, intermittent port conflicts may occur. To avoid this, configure `kv_port` according to the table below:
 
 | NPUs per Node | Reserved Port Range | Recommended kv_port |
 |---------------|---------------------|---------------------|
-| 8             | 20000 - 27999       | >= 28000            |
-| 16            | 20000 - 35999       | >= 36000            |
+| 8             | 20000 - 20799       | >= 20800            |
+| 16            | 20000 - 21599       | >= 21600            |
 
 !!! warning
 

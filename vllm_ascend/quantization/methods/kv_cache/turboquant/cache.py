@@ -24,7 +24,6 @@ from vllm_ascend.core.kv_cache_compat import (
     KVCacheGroupSpec,
     UniformTypeKVCacheSpecs,
 )
-from vllm_ascend.utils import vllm_version_is
 
 from . import SLOT_BYTES, TURBOQUANT_CACHE_DTYPE
 
@@ -43,7 +42,7 @@ def uses_turboquant_groups(groups: Sequence[KVCacheGroup | KVCacheGroupSpec | No
         getattr(spec, "cache_dtype_str", None) == TURBOQUANT_CACHE_DTYPE
         for group in groups
         if group is not None
-        for spec in (group.distinct_specs if vllm_version_is("0.35.0") else group.kv_cache_specs.values())
+        for spec in group.kv_cache_specs.values()
     )
 
 

@@ -17,7 +17,6 @@ import unittest
 from collections.abc import Mapping
 from copy import copy
 from dataclasses import dataclass, field
-from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, ClassVar
@@ -64,7 +63,7 @@ def _load_production():
         "resolve_dcp_kv_block_size": lambda group, dcp_world_size: (
             group.block_size * (dcp_world_size if group.dcp_sharded else 1)
         ),
-        "vllm_version_is": lambda version: version == "0.35.0",
+        "vllm_version_is": lambda version: version == "0.36.0",
         "hashlib": hashlib,
         "json": json,
         "copy": copy,
@@ -82,7 +81,7 @@ def _load_production():
         nodes: list[ast.stmt] = [
             node for node in body if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names
         ]
-        if class_name == "MemcacheBackend":
+        if class_name in {"MemcacheBackend", "GvaDataPlane"}:
             wrapper = ast.parse(f"class {class_name}: pass").body[0]
             assert isinstance(wrapper, ast.ClassDef)
             wrapper.body = nodes
@@ -103,8 +102,8 @@ def _load_production():
     load("backend/layerwise_keys.py", {"LayerwiseKeyBuilder", "layerwise_cp_layout_digest"})
     load("backend/memcache_backend.py", {"_cp_layout_namespace"})
     load("backend/memcache_backend.py", {"bind_layerwise_keys"}, "MemcacheBackend")
-    load("pool_worker.py", {"_global_group_alloc_size"}, "BaseKVPoolWorker")
     load("layerwise/kv_transfer.py", {"LayerBatchBuilder"})
+    load("layerwise/planes/gva.py", {"__init__", "group_object_layout"}, "GvaDataPlane")
     load(
         "layerwise/pool_worker.py",
         {
@@ -213,7 +212,7 @@ class TestMemcachePCPDCP(unittest.TestCase):
                     group_num_layers={0: 1},
                     token_database=database,
                 )
-                worker._global_group_alloc_size = partial(self.production["_global_group_alloc_size"], worker)
+                worker._data_plane = self.production["GvaDataPlane"](worker)
                 builder = self.production["_build_group_layer_builders"](worker)[0]
                 self.assertEqual(builder.page_size_bytes, shard_bytes)
                 key = keys.make_full_key(0, "hash", 0, stage, rank, rank)
@@ -244,7 +243,7 @@ class TestMemcachePCPDCP(unittest.TestCase):
             num_mamba_speculative_blocks_by_group={},
             tp_size=1,
             put_step=1,
-            store_scheduler=SimpleNamespace(batch_is_readable=lambda keys: [key in available for key in keys]),
+            store_scheduler=SimpleNamespace(exists=lambda keys: [int(key in available) for key in keys]),
         )
         for group in (0, 1):
             expected = self.production["_make_layerwise_hit_check_keys"](scheduler, group, "hash")
@@ -320,7 +319,7 @@ class TestMemcachePCPDCP(unittest.TestCase):
         for dcp in (1, 2, 4, 8):
             with self.subTest(dcp=dcp):
                 self.assertEqual(infer(16, groups, dcp_size=dcp), [16 * dcp, 32, 16, 32])
-        self.assertEqual(infer(16, None, dcp_size=8), [128])
+        self.assertEqual(infer(16, [], dcp_size=8), [128])
         self.assertEqual(infer(16, groups), [16, 32, 16, 32])
 
     def test_state_round_trip_restores_the_core_checkpoint_column(self):
@@ -368,7 +367,11 @@ class TestMemcachePCPDCP(unittest.TestCase):
     def test_single_group_without_projected_specs_requires_both_shards(self):
         config = self.config(pcp=2, dcp=2, pp=1)
         keys = self.production["MemcacheBackend"].bind_layerwise_keys(
-            vllm_config=config, kv_cache_config=None, model_name="model", use_hybrid=False, grouped_block_size=[32]
+            vllm_config=config,
+            kv_cache_config=SimpleNamespace(kv_cache_groups=[]),
+            model_name="model",
+            use_hybrid=False,
+            grouped_block_size=[32],
         )
         expected = [keys.make_full_key(0, "hash", 0, 0, rank, rank) for rank in range(2)]
         self.assertNotEqual(*expected)

@@ -575,7 +575,6 @@ presets:
         data_parallel_lb: internal
         devices: [8, 9, 10, 11, 12, 13, 14, 15]
         instances: [{engine_id: '8'}]
-        remove_args: ['--enable-prefix-caching']
         args:
           - '--host'
           - '$DECODE_NODE_1'
@@ -589,7 +588,7 @@ presets:
           - '$DECODE_NODE_1'
           - '--master-port'
           - '29460'
-          - '--no-enable-prefix-caching'
+          - '--enable-prefix-caching'
         env:
           VLLM_HOST_IP: '$DECODE_NODE_1'
           HCCL_IF_IP: '$DECODE_NODE_1'
@@ -781,7 +780,6 @@ presets:
         dp: 2
         pp: 1
         devices: [4, 5, 6, 7]
-        remove_args: ['--enable-prefix-caching']
         args:
           - '--port'
           - '28092'
@@ -789,7 +787,7 @@ presets:
           - '13389'
           - '--data-parallel-supervisor-port'
           - '28094'
-          - '--no-enable-prefix-caching'
+          - '--enable-prefix-caching'
         env:
           VLLM_HOST_IP: '$DECODE_NODE_1'
           HCCL_IF_IP: '$DECODE_NODE_1'

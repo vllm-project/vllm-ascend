@@ -1,30 +1,172 @@
 # MS Service Metric
 
-MS Service Metric collects vLLM Ascend runtime metrics through function hooks and exposes them in Prometheus format. Install `ms_service_metric` separately before using this integration; vLLM Ascend itself does not require it to run inference.
+## Feature Introduction
+
+MS Service Metric collects vLLM Ascend runtime metrics through function hooks and exposes them in Prometheus format. Supported since vLLM-Ascend v0.27.1.
+
+Instrumenting the Ascend-specific code paths normally means editing each call site and maintaining the plumbing by hand. This feature binds a metric to a Python function through a YAML file, so a new point costs one config entry instead of a code change, and the samples of every process of a deployment - API server, EngineCore, and workers - are aggregated into a single `/metrics` scrape.
+
+| Core Function | Description |
+|----------|------|
+| Hook-based collection | A YAML entry binds a `symbol` (the wrapped function) to a `handler` (the hook), so no metric code is added to the wrapped function |
+| Cross-process aggregation | Samples written by the API server, EngineCore, and worker processes are merged into one `/metrics` endpoint |
+| Metric levels | `basic` (default, low overhead) and `detail` (per-step and other expensive metrics), switchable without a restart |
+| Runtime switch | `ms-service-metric on` / `off` / `status` toggle collection on a running service |
+
+Install `ms_service_metric` separately before using this integration; vLLM Ascend itself does not require it to run inference.
 
 For installation, configuration syntax, and complete usage, see the [MS Service Metric documentation](https://gitcode.com/Ascend/msserviceprofiler/blob/master/ms_service_metric/README.md).
 
-## Basic Usage
+### Working Principle
 
-Enable metric collection before starting the service:
+The hooks run in several processes, so the samples have to be written to a directory that the API server can read when it serves `/metrics`. That directory is named by `PROMETHEUS_MULTIPROC_DIR`, and `prometheus_client` decides whether to use it when the module is imported - which is why the variable has to exist before the process starts.
 
-```bash
-export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics
-mkdir -p "$PROMETHEUS_MULTIPROC_DIR"
-
-ms-service-metric on
-vllm serve <model-path>
+```text
+┌───────────┐  1. ms-service-metric on  ┌────────────────────────────┐
+│ Operator  │ ────────────────────────► │ API server process         │
+│ (shell)   │                           │  - loads the msm plugin    │
+└───────────┘                           │  - serves /metrics         │
+      │ 2. vllm serve                   └─────────────┬──────────────┘
+      ▼                                                 │ reads
+┌──────────────────────────────┐                       ▼
+│ EngineCore / worker processes│  writes   ┌───────────────────────┐
+│  - hooks record samples      │ ────────► │ PROMETHEUS_MULTIPROC  │
+└──────────────────────────────┘           │ _DIR                  │
+                                           └───────────────────────┘
 ```
+
+1. **Operator**: installs `ms_service_metric`, exports `PROMETHEUS_MULTIPROC_DIR`, and turns collection on.
+2. **API server process**: loads the `ms_service_metric` plugin, installs the hooks of its own process, and serves `/metrics` by reading the shared directory.
+3. **EngineCore and worker processes**: inherit the environment, install the same hooks, and write their samples into the shared directory.
+4. **Prometheus**: scrapes `/metrics`; Grafana visualizes the result.
+
+### Usage Scenarios
+
+| Scenario | Sub-mode/Strategy | Applicable Conditions |
+|------|-------------|----------|
+| Single API server (default) | Export `PROMETHEUS_MULTIPROC_DIR` manually | The process that serves `/metrics` is the process that was started, so the variable must already exist when it starts |
+| Multiple API servers (`--api-server-count > 1`) | No manual export needed | vLLM sets the variable itself before spawning the API server subprocesses |
+
+### Constraints and Limitations
+
+| Category | Description |
+|------|------|
+| Hardware | No additional hardware restriction beyond the vLLM-Ascend requirements; the hooks are Python-level and do not depend on an NPU capability. |
+| Deployment Scenario | Single API server and multi-API-server deployments are both supported. With a single API server, `PROMETHEUS_MULTIPROC_DIR` must be exported by the operator. |
+| Engine | Only applicable to vLLM-Ascend. |
+| Model | No model restriction. A hook wraps a Python function, so it does not depend on the model architecture. |
+| Software Dependencies | `ms_service_metric`. The PyPI release `ms-service-metric==26.0.0` predates provider discovery, so the vLLM-Ascend provider is silently ignored: the framework's own `vllm_profiling_*` series and the native `vllm:*` ones still work, but the series configured under `vllm_ascend/observability/ms_metrics/config/` are missing with no error and no log line - `executor:model_runner_execute_model:duration`, for example. Until a release that contains discovery is published, install from the gitcode master source. Note that master still declares version `26.0.0`, so pip cannot tell the two apart, and neither can `ms-service-metric status`: it reports the same process count for both builds. Check `/metrics` for an Ascend-configured series instead. |
+| Feature Mutual Exclusion | None known. |
+| Other Limitations | `PROMETHEUS_MULTIPROC_DIR` must exist before the vLLM process starts. Setting it after `prometheus_client` has been imported leaves the metrics of that process invisible on `/metrics`. |
+
+## Feature Usage
+
+### Environment Preparation
+
+- vLLM-Ascend is installed and the inference service can be started. Refer to [Quick Start](../getting_started/quick_start.md).
+- `ms_service_metric` is installed. Install it from the gitcode master source, which is the only build that includes provider discovery and therefore the Ascend-configured series:
+
+  ```bash
+  git clone https://gitcode.com/Ascend/msserviceprofiler.git
+  pip install ./msserviceprofiler/ms_service_metric
+  ```
+
+  The PyPI release `ms-service-metric==26.0.0` also works, but it predates provider discovery, so only the framework's `vllm_profiling_*` series and the native `vllm:*` ones are recorded. Fall back to it only when the Ascend-configured series are not needed:
+
+  ```bash
+  pip install ms-service-metric==26.0.0
+  ```
+
+- `PROMETHEUS_MULTIPROC_DIR` points to an empty, writable directory. Use a separate directory for each service instance.
+
+### Usage Example
+
+**Scenario 1: Single API server**
+
+1. Create the multiprocess directory and export it. This step has to happen before the service starts:
+
+   ```bash
+   export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics
+   mkdir -p "$PROMETHEUS_MULTIPROC_DIR"
+   ```
+
+2. Turn collection on:
+
+   ```bash
+   ms-service-metric on
+   ```
+
+3. Start the service:
+
+   ```bash
+   vllm serve <model-path>
+   ```
+
+   Expected output: the startup log shows the `ms_service_metric` plugin being loaded in both the API server and the EngineCore process.
+
+**Scenario 2: Multiple API servers**
+
+Start the service with `--api-server-count > 1`. vLLM sets `PROMETHEUS_MULTIPROC_DIR` itself before spawning the API server subprocesses, so step 1 of Scenario 1 is not needed; collection still has to be turned on with `ms-service-metric on`.
+
+### Verifying the Feature
+
+1. Check that the plugin registered in every expected process:
+
+   ```bash
+   python3 -m ms_service_metric status
+   ```
+
+   The command prints the shared-memory state of the control plane, one field per line. An idle host reports:
+
+   ```text
+   INFO Shared Memory Status:
+   INFO   State:            OFF
+   INFO   Process Count:    0
+   INFO   Note:             No shared memory found, no processes running
+   ```
+
+   A running single-API-server deployment reports two processes, the API server and the EngineCore:
+
+   ```text
+   INFO Shared Memory Status:
+   INFO   State:            ON
+   INFO   Process Count:    2
+   INFO   Processes:        42396, 42342
+   ```
+
+   `Process Count` of `0` means the plugin was not loaded - see [Issue 1](#issue-1-process-count-is-0-and-no-ms-metrics-are-recorded).
+
+2. Send an inference request, then read the metrics endpoint:
+
+   ```bash
+   curl -X POST http://127.0.0.1:8000/v1/completions \
+       -H "Content-Type: application/json" \
+       -d '{"model": "<model-path>", "prompt": "The future of AI is", "max_tokens": 16}'
+
+   curl http://127.0.0.1:8000/metrics
+   ```
+
+   Expected result: the response contains the native `vllm:*` series, the framework's `vllm_profiling_*` ones, and the Ascend-configured ones such as `executor:model_runner_execute_model:duration`.
+
+3. Turn collection off:
+
+   ```bash
+   ms-service-metric off
+   ```
+
+   Series already created in the Prometheus registry remain until the process exits.
+
+## Configuration Parameters
+
+| Parameter | Type | Default Value | Required | Value Range | Description |
+|------|------|--------|------|----------|------|
+| `PROMETHEUS_MULTIPROC_DIR` | environment variable (str) | unset | Yes with a single API server | Absolute path of a writable directory | Directory holding the multiprocess metric files. Must be exported before the process starts. vLLM sets it itself when `--api-server-count > 1`. |
+| `MS_SERVICE_METRIC_CONFIG_PATH` | environment variable (str) | unset | No | One YAML file, or a directory of `.yaml` / `.yml` files | Custom metric configuration. Read by `ms_service_metric`, not by vLLM-Ascend. See [Custom Metric Configuration](#custom-metric-configuration). |
+| `metrics.level` | str in `runtime_config.json` | `"basic"` | No | `basic`, `detail`, `0`, `1` | Highest metric level that handlers record. See [Metric Level](#metric-level). |
+| `runtime_config_hot_reload` | bool in `additional_config` | `false` | No | `true` / `false` | Enables the config file poll, so `metrics.level` applies without a restart. Startup-only. |
+| `POST /set_metrics_level` | HTTP endpoint | - | No | `level=basic`, `level=detail`, or `level=0` through `level=1` | Sets the level in memory only; does not write `metrics.level` back to the config file. |
 
 `PROMETHEUS_MULTIPROC_DIR` stores the Prometheus multiprocess metric files. Use a separate directory for each service instance. Before restarting a service for validation, remove stale files only after confirming that no running service is using the directory.
-
-After sending inference requests, query the vLLM metrics endpoint:
-
-```bash
-curl http://127.0.0.1:8000/metrics
-```
-
-The output can be scraped by Prometheus and visualized in Grafana. Use `ms-service-metric off` to disable collection.
 
 ## Metric Level
 
@@ -135,3 +277,49 @@ Example of a provider built-in entry that carries a label:
 ```
 
 Keep configurations and handlers aligned with the vLLM Ascend implementation. A missing symbol disables only the affected metric and must not affect inference.
+
+## FAQs
+
+**For general installation, environment, and deployment issues, please refer to the [Public FAQ](../faqs.md). The following only includes troubleshooting issues specific to this feature.**
+
+### Issue 1: Process Count is 0 and no MS metrics are recorded
+
+**Problem Description**: `python3 -m ms_service_metric status` reports `Process Count: 0`, and no MS metrics appear on `/metrics`.
+
+**Cause Analysis**: The plugin was never loaded, so no process registered. The most common cause is installing the package by extracting a tarball into `site-packages` without its `.dist-info`, which leaves the `vllm.general_plugins` entry point invisible to `importlib.metadata`. Other candidates: a failed dependency import (`posix_ipc`, `bytecode`, ...) - `load_general_plugins` swallows plugin exceptions; `VLLM_PLUGINS` set to an allowlist that excludes `ms_service_metric`; or the CLI running in a different `/dev/shm` namespace than the server, for example in a different container.
+
+**Solution Steps**:
+
+1. Confirm the install is visible to `importlib.metadata`: `pip show ms-service-metric`.
+2. Check the plugin-loading lines in the serve startup log.
+3. Confirm `VLLM_PLUGINS` does not exclude the plugin.
+4. Confirm the CLI and the server share the same `/dev/shm` namespace.
+
+### Issue 2: `/metrics` returns 0 bytes and every metric is gone, including the native ones
+
+**Problem Description**: `/metrics` returns an empty body, and the native `vllm:*` series disappear as well, even when MS collection is off.
+
+**Cause Analysis**: `PROMETHEUS_MULTIPROC_DIR` was set after `prometheus_client` had already been imported. `prometheus_client` chooses its value class at import time, so the process keeps writing in-process values while `/metrics` reads the multiprocess directory, and the two never meet.
+
+**Solution Steps**:
+
+1. Export the variable in the shell before starting vLLM, not in a wrapper that runs afterwards:
+
+   ```bash
+   export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics
+   mkdir -p "$PROMETHEUS_MULTIPROC_DIR"
+   vllm serve <model-path>
+   ```
+
+2. Remove stale files from the directory before restarting for validation, after confirming that no running service is using it.
+
+### Issue 3: Ascend-specific metrics are missing while generic `vllm:*` series are present
+
+**Problem Description**: `/metrics` returns the native `vllm:*` series and the framework's `vllm_profiling_*` ones, but the series configured under `vllm_ascend/observability/ms_metrics/config/` never appear - `executor:model_runner_execute_model:duration`, for example - with no error and no log line.
+
+**Cause Analysis**: The installed `ms_service_metric` predates provider discovery, so the vLLM-Ascend provider is silently ignored. This is the case for the PyPI release `ms-service-metric==26.0.0`.
+
+**Solution Steps**:
+
+1. Reinstall from the gitcode master source, which includes provider discovery.
+2. Do not rely on the version number to tell the two apart - master still declares `26.0.0`. Verify the install by checking that the Ascend-specific series are present.

@@ -6,7 +6,8 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import torch
-from vllm.v1.kv_cache_interface import KVCacheTensor, MambaSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, KVCacheSpec, KVCacheTensor, MambaSpec, ManagerConfig
 
 from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, FullAttentionSpec, LegacyMambaSpec, SlidingWindowSpec
 from vllm_ascend.core.kv_cache_interface import (
@@ -37,6 +38,19 @@ def make_kv_cache_tensor(
     *, size: int, layers: list[str], layer_stride: int, block_stride: int, offset: int = 0
 ) -> KVCacheTensor:
     return KVCacheTensor(size=size, layers=layers, layer_stride=layer_stride, block_stride=block_stride, offset=offset)
+
+
+def make_group(spec: KVCacheSpec, policy: ManagerConfig | None = None) -> KVCacheGroup:
+    return KVCacheGroup(
+        kv_cache_specs={"layer.0": spec},
+        manager_config=policy or FullAttentionManager.config(),
+        block_size=spec.block_size,
+        dcp_sharded=spec.dcp_sharded,
+    )
+
+
+def make_attention_spec(block_size: int = 16) -> AttentionSpec:
+    return AttentionSpec(block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.float16, dcp_sharded=False)
 
 
 def make_full_spec(block_size: int = 16, num_kv_heads: int = 1) -> FullAttentionSpec:

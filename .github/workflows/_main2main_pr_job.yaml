@@ -113,7 +113,7 @@ permissions:
 jobs:
   run:
     if: inputs.mode != 'fix'
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     timeout-minutes: 120
     # One action per PR at a time; a second request waits instead of racing.
     concurrency:
@@ -200,7 +200,7 @@ jobs:
   scan:
     name: "main2main fix: scan"
     if: inputs.mode == 'fix'
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     timeout-minutes: 45
     # Serialized against the patrol's rebase and the other command executor
     # for the same PR: a rebase racing this chain would invalidate the
@@ -260,7 +260,7 @@ jobs:
     name: "main2main fix: apply"
     needs: scan
     if: needs.scan.outputs.has-fixables == 'true'
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     timeout-minutes: 120
     concurrency:
       group: main2main-pr-${{ inputs.pr }}
@@ -405,7 +405,7 @@ jobs:
     # !cancelled() keeps the write-back alive when the verification failed:
     # that path reports the failure and dispatches the retry round.
     if: ${{ !cancelled() && needs.fix.result == 'success' }}
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     timeout-minutes: 30
     concurrency:
       group: main2main-pr-${{ inputs.pr }}

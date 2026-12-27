@@ -44,7 +44,7 @@ permissions:
 jobs:
   ignore-owner:
     name: Record /ci ignore-owner and re-evaluate the gate
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     timeout-minutes: 10
     steps:
       - name: Resolve command wording

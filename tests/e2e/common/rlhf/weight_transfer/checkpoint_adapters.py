@@ -263,6 +263,35 @@ def expand_minimax_m3_params(name: str, shape: tuple[int, ...]) -> list[tuple[st
     return expand_fused_expert_params(name, shape)
 
 
+def build_glm53_flash_meta_model(config: Any) -> torch.nn.Module:
+    # Transformers exposes the text backbone without an AutoModelForCausalLM entry.
+    from transformers import Glm5NextTextModel
+
+    model = torch.nn.Module()
+    model.model = Glm5NextTextModel(config)
+    model.lm_head = torch.nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+    for layer in model.model.layers:
+        attn = layer.self_attn
+        if hasattr(attn, "conv1d"):
+            # HF fuses the KDA convolution; checkpoint loaders expect q/k/v.
+            for projection, weight in zip(("q", "k", "v"), attn.conv1d.weight.chunk(3, dim=0)):
+                conv = torch.nn.Module()
+                conv.register_parameter("weight", torch.nn.Parameter(weight))
+                setattr(attn, f"{projection}_conv1d", conv)
+            del attn.conv1d
+    return model
+
+
+def glm53_flash_checkpoint_name(name: str) -> str:
+    for source, target in (
+        (".attn_hc.", ".hc_attn_"),
+        (".ffn_hc.", ".hc_ffn_"),
+        (".forget_gate.", "."),
+    ):
+        name = name.replace(source, target)
+    return name
+
+
 def _kimi_k3_attention_shapes(config: Any, layer: int, attention: str) -> Iterator[tuple[str, tuple[int, ...]]]:
     hidden = config.hidden_size
     linear = config.linear_attn_config
@@ -296,6 +325,15 @@ def _kimi_k3_attention_shapes(config: Any, layer: int, attention: str) -> Iterat
         if config.mla_use_output_gate:
             yield attention + "g_proj.weight", (output_dim, hidden)
 
+        dsa = getattr(config, "dsa_config", None)
+        if dsa and layer in dsa["dsa_layers"]:
+            heads, dim = dsa["index_num_heads"], dsa["index_head_dim"]
+            yield attention + "indexer.wq_b.weight", (heads * dim, config.q_lora_rank)
+            yield attention + "indexer.wk.weight", (dim, hidden)
+            yield attention + "indexer.k_norm.weight", (dim,)
+            yield attention + "indexer.k_norm.bias", (dim,)
+            yield attention + "indexer.weights_proj.weight", (heads, hidden)
+
 
 def _kimi_k3_mlp_shapes(config: Any, index: int, prefix: str) -> Iterator[tuple[str, tuple[int, ...]]]:
     hidden = config.hidden_size
@@ -322,6 +360,13 @@ def _kimi_k3_mlp_shapes(config: Any, index: int, prefix: str) -> Iterator[tuple[
     yield moe + "routed_expert_up_proj.weight", (hidden, routed_hidden)
     if config.latent_moe_use_norm:
         yield moe + "routed_expert_norm.weight", (routed_hidden,)
+
+
+def language_model_checkpoint_name(name: str) -> str:
+    """Prefix text model and LM head weights with ``language_model.``."""
+    if name.startswith(("model.", "lm_head.")):
+        return f"language_model.{name}"
+    return name
 
 
 def kimi_k3_parameter_shapes(config: Any) -> Iterator[tuple[str, tuple[int, ...]]]:
