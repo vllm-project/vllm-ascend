@@ -219,7 +219,6 @@
 # kv cache
 /vllm_ascend/core/kv_cache_*.py @yzeyu71 @Angazenn @zhenwenqi2024 @yiz-liu
 /vllm_ascend/quantization/kv_cache_dtype_handlers.py @kunpengW-code @lcfenglinwan
-/vllm_ascend/attention/kv_cache_compat.py @yzeyu71 @Angazenn @zhenwenqi2024 @yiz-liu
 /vllm_ascend/attention/kv_cache_interface.py @yzeyu71 @Angazenn @zhenwenqi2024 @yiz-liu
 /vllm_ascend/worker/kv_cache_placement.py @yzeyu71 @Angazenn @zhenwenqi2024 @yiz-liu
 
