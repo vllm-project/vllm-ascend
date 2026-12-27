@@ -621,20 +621,25 @@ def test_trim_threshold_gate_uses_prefill_capture_range_for_expert_parallel(monk
 
     def select(width, config):
         seen_widths.append(width)
-        return MoECommType.MC2 if width <= 512 else MoECommType.ALLTOALL
+        return MoECommType.MC2 if width <= 1024 else MoECommType.ALLTOALL
 
     monkeypatch.setattr("vllm_ascend.ascend_forward_context.select_moe_comm_method", select)
     state = _gate_state()
     compilation = state.vllm_config.compilation_config
-    compilation.max_cudagraph_capture_size = 4096
-    compilation.max_prefill_cudagraph_capture_tokens = 512
+    compilation.max_cudagraph_capture_size = 2048
+    compilation.max_prefill_cudagraph_capture_tokens = 1024
+    compilation.decoder_replay_cudagraph_capture_sizes = [512, 1024]
+    state.vllm_config.scheduler_config.max_num_batched_tokens = 2048
+    state.max_num_reqs = 2048
     state.vllm_config.parallel_config.enable_expert_parallel = True
     layers = SimpleNamespace(window=128, trim_threshold=None)
 
     AscendModelState._initialize_replay_trim_threshold(state, layers)
 
+    # The old gate used the 2048 FULL capture width and would pick AlltoAllV;
+    # the prefill width is 1024, which is graph-safe and above the threshold.
     assert layers.trim_threshold == 768
-    assert seen_widths == [512]
+    assert seen_widths == [1024]
 
 
 @pytest.mark.parametrize(("capturable", "expected"), [(True, 768), (False, None)])
