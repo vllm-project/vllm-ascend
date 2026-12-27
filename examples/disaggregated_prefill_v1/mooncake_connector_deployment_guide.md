@@ -16,7 +16,7 @@ bash run_prefill.sh
 Content of the run_prefill.sh script
 
 ```shell
-export HCCL_EXEC_TIMEOUT=204
+export HCCL_EXEC_TIMEOUT=3600
 export HCCL_CONNECT_TIMEOUT=120
 export HCCL_IF_IP=localhost
 export GLOO_SOCKET_IFNAME="xxxxxx"
@@ -82,7 +82,7 @@ bash run_decode.sh
 Content of the run_decode.sh script
 
 ```shell
-export HCCL_EXEC_TIMEOUT=204
+export HCCL_EXEC_TIMEOUT=3600
 export HCCL_CONNECT_TIMEOUT=120
 export HCCL_IF_IP=localhost
 export GLOO_SOCKET_IFNAME="xxxxxx"
@@ -125,6 +125,15 @@ vllm serve "/xxxxx/DeepSeek-V2-Lite-Chat" \
 ```
 
 ### 3. Start proxy_server
+
+**API compatibility:** The example proxy supports generation through
+`POST /v1/completions` and `POST /v1/chat/completions` only. The OpenAI Responses
+API (`POST /v1/responses`) and Anthropic Messages API (`POST /v1/messages`) are
+not supported and return HTTP 404. This also applies to
+`load_balance_proxy_layerwise_server_example.py`. The proxies do not forward
+these unsupported routes or translate their protocols, even if the backend
+supports them. Configure clients to use Completions or Chat Completions;
+changing only a Responses or Messages client's base URL is insufficient.
 
 ```shell
 cd /vllm-ascend/examples/disaggregate_prefill_v1/

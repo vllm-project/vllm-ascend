@@ -1,0 +1,9 @@
+pr: 25815
+entries:
+  - category: bugfix
+    text: >-
+      Fixed Ascend fault-tolerant retry graph recovery, including DSpark speculative
+      decoding. A3 retries without UCE skip MC2 communication rebuilding and graph
+      recapture; KV UCE retries and retries on other hardware retain graph recovery.
+      When graph recovery is required, encoder graphs and dead DP ranks are rejected
+      before transfer teardown and device reset and require an engine restart.

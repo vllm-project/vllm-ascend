@@ -88,6 +88,19 @@ paths = ['^vllm_ascend/attention/indexer\.py$']
 regexTarget = "line"
 regexes = ['^\s*key\.dtype == torch\.float8_e4m3fn\s*$']
 
+# Reviewed FP8 dtype comparisons in PR #24871; match only these complete code lines.
+[[allowlists]]
+condition = "AND"
+paths = ['^vllm_ascend/models/minimax_m3/minimax_m3\.py$']
+regexTarget = "line"
+regexes = ['^\s*query_fp8=key_cache\.dtype == torch\.float8_e4m3fn\s*$']
+
+[[allowlists]]
+condition = "AND"
+paths = ['^vllm_ascend/ops/triton/msa/minimax_qknorm_rope_cache\.py$']
+regexTarget = "line"
+regexes = ['^\s*assert not query_fp8 or key_cache\.dtype == torch\.float8_e4m3fn\s*$']
+
 # Historical dtype assertion in PR #21549, identified as a false positive.
 [[allowlists]]
 targetRules = ["generic-api-key"]

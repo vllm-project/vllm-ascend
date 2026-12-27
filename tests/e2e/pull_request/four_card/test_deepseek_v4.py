@@ -172,6 +172,7 @@ def test_deepseek_v4_w4a8_tp4_basic_greedy():
         # differ deterministically (first_diff=16,396, i.e. after the prompt),
         # so pool-hit and local-hit are not bit-comparable under MTP.
         token_identity=False,
+        trim_perf_waves=True,
     )
 
 

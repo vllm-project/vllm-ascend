@@ -1,0 +1,8 @@
+pr: 19884
+entries:
+  - category: feature
+    text: >-
+      Added opt-in Decoder Append-Prefill for agentic workloads. Follow-up
+      requests are routed to the session's Decoder and data-parallel rank
+      to reuse cached KV and prefill only the appended tokens, falling back
+      to Prefiller prefill when no usable local prefix is available.

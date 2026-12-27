@@ -229,6 +229,13 @@ def test_zero_element_updates(items):
     assert_bytes(actual, items)
 
 
+def test_producer_rejects_source_when_metadata_is_empty():
+    wire = Wire(QueuedRuntime())
+    with pytest.raises(ValueError, match="absent from the metadata"):
+        bounded.bounded_broadcast_producer(iter([("extra", torch.ones(1))]), iter([]), wire, 0, 17, 2)
+    assert not wire.collective_bytes
+
+
 def test_loader_retains_independent_storage():
     items = weights()
     payloads = produce(items, 13, 2)

@@ -28,7 +28,7 @@ def load_nodes(path, names, scope):
 
 
 class NormBase(nn.Module):
-    def __init__(self, hidden_size, eps, var_hidden_size, has_weight, dtype):
+    def __init__(self, hidden_size, eps, var_hidden_size, has_weight, dtype, enforce_enable=False):
         super().__init__()
         self.weight = nn.Parameter(torch.ones(hidden_size, dtype=dtype or torch.bfloat16), requires_grad=False)
         self.variance_epsilon = eps
@@ -66,6 +66,7 @@ def runtime(monkeypatch):
         KimiRoutedOutputTransform=TransformBase,
         AscendW8A8MXFP8DynamicLinearMethod=scheme_cls,
         _NORM_BIAS_IN_QUANT_DESCRIPTION={},
+        vllm_version_is=lambda _version: False,
         get_current_vllm_config=lambda: config,
         get_current_hardware_profile=lambda: profile,
         HardwareCapability=SimpleNamespace(DYNAMIC_MX_QUANT_FUSION=object(), RMS_NORM_DYNAMIC_QUANT=object()),
@@ -73,6 +74,8 @@ def runtime(monkeypatch):
         WeightSwitchGatherSpec=lambda *a, **kw: None,
         register_scheme=lambda *a: lambda cls: cls,
         __name__=__name__,
+        as_quantized_activation=lambda x, key, expected_layout=None: None,
+        kInt8DynamicTokenSym=object(),
     )
     exec((ROOT / "vllm_ascend/quantization/prepared_linear_input.py").read_text(), scope)
     load_nodes("vllm_ascend/quantization/methods/w8a8/w8a8_dynamic.py", ["AscendW8A8DynamicLinearMethod"], scope)

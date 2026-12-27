@@ -15,6 +15,7 @@
 #
 
 import gc
+import glob
 import json
 import os
 import sys
@@ -67,6 +68,7 @@ from vllm_ascend.model_loader.rfork.types import (
     RForkLifecycleState,
     RForkSeedServiceStartResult,
 )
+from vllm_ascend.model_loader.weight_state import is_non_overlapping_dense_tensor
 
 
 class _RForkSeedUnavailable(RuntimeError):
@@ -181,6 +183,8 @@ def _start_rfork_seed_service(
     structural_digest: str | None = None,
 ) -> bool:
     try:
+        if load_source == "fallback" and _materialize_mla_transfer_weights(model):
+            torch.npu.synchronize()
         result = session.start_seed_service(
             model, processed_layout, exclude_blocks, structural_digest=structural_digest
         )
@@ -313,6 +317,32 @@ def _make_fallback_load_config(load_config: LoadConfig) -> LoadConfig:
     return fallback_load_config
 
 
+def _checkpoint_index_weight_map(folder: str, files: list[str], index_file: str) -> dict[str, str] | None:
+    index_path = os.path.join(folder, index_file)
+    if os.path.isfile(index_path):
+        with open(index_path, encoding="utf-8") as index_stream:
+            index = json.load(index_stream)
+        weight_map = index.get("weight_map") if isinstance(index, dict) else None
+        if not isinstance(weight_map, dict):
+            raise ValueError(f"RFork could not read checkpoint metadata from {index_path}")
+        return weight_map
+
+    selected = {os.path.normpath(path) for path in files}
+    matches: list[dict[str, str]] = []
+    for candidate in sorted(glob.glob(os.path.join(glob.escape(folder), "*.safetensors.index.json"))):
+        try:
+            with open(candidate, encoding="utf-8") as index_stream:
+                weight_map = json.load(index_stream)["weight_map"]
+            shards = {os.path.normpath(os.path.join(folder, shard)) for shard in weight_map.values()}
+        except (OSError, ValueError, LookupError, TypeError, AttributeError):
+            continue
+        # Quantized checkpoints name their index differently; accept it only when it covers exactly the selected shards.
+        if shards == selected and weight_map not in matches:
+            matches.append(weight_map)
+    # Differing indexes over the same shards are ambiguous, so the caller reads the shard headers instead.
+    return matches[0] if len(matches) == 1 else None
+
+
 def _get_checkpoint_weight_names(model: Module, model_config: ModelConfig, load_config: LoadConfig) -> set[str]:
     from safetensors import SafetensorError, safe_open
     from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
@@ -338,13 +368,7 @@ def _get_checkpoint_weight_names(model: Module, model_config: ModelConfig, load_
         )
         if not use_safetensors:
             raise ValueError("RFork model-state preparation requires safetensors checkpoint metadata")
-        index_path = os.path.join(folder, index_file)
-        if os.path.isfile(index_path):
-            with open(index_path, encoding="utf-8") as index_stream:
-                index = json.load(index_stream)
-            weight_map = index.get("weight_map") if isinstance(index, dict) else None
-            if not isinstance(weight_map, dict):
-                raise ValueError(f"RFork could not read checkpoint metadata from {index_path}")
+        if (weight_map := _checkpoint_index_weight_map(folder, files, index_file)) is not None:
             weight_names.update(source.prefix + name for name in weight_map)
             continue
         for path in files:
@@ -597,6 +621,25 @@ def _rfork_pre_transfer_weight_processing(model: Module):
             quant_method.process_weights_after_loading = process_weights
 
 
+@torch.inference_mode()
+def _materialize_mla_transfer_weights(model: Module) -> bool:
+    """Pack gapped MLA layer weights before RFork exposes their byte ranges."""
+    from vllm.model_executor.layers.attention import MLAAttention
+
+    materialized = False
+    for layer in model.modules():
+        if not isinstance(layer, MLAAttention):
+            continue
+        # Upstream can leave these as views into separate slices of kv_b_proj.
+        for name in ("W_UV", "W_UK_T"):
+            weight = getattr(layer, name, None)
+            if isinstance(weight, torch.Tensor) and not is_non_overlapping_dense_tensor(weight):
+                # Retain references to the existing parameter while updating its storage.
+                weight.set_(weight.contiguous())
+                materialized = True
+    return materialized
+
+
 @contextmanager
 def _rfork_skip_unquantized_moe_post_load_processing(model: Module):
     """Suppress unquantized MoE post-load processing; dense layers still run theirs."""
@@ -822,6 +865,7 @@ class RForkModelLoader(BaseModelLoader):
                         )
                         with _rfork_pre_transfer_weight_processing(model):
                             process_weights_after_loading(model, model_config, target_device)
+                        _materialize_mla_transfer_weights(model)
                         # Complete async NPU layout conversion before exposing buffers.
                         torch.npu.synchronize()
                         logger.debug(
@@ -861,6 +905,8 @@ class RForkModelLoader(BaseModelLoader):
                     else:
                         with _rfork_skip_unquantized_moe_post_load_processing(model):
                             process_weights_after_loading(model, model_config, target_device)
+                        if _materialize_mla_transfer_weights(model):
+                            torch.npu.synchronize()
 
                     # Advertise only after post-load and eval; the session owns failure cleanup.
                     model = model.eval()

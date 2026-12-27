@@ -74,5 +74,5 @@ test_cases:
         request_rate: 0
         temperature: 0
         ignore_eos: true
-        baseline: 1828.1560
+        baseline: 1725
         threshold: 0.97

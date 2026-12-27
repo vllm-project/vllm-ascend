@@ -98,6 +98,8 @@ def bounded_broadcast_producer(
     chunks = plan_transfer(iter(metadata_items), buffer_size_bytes)
     chunk = next(chunks, None)
     if chunk is None:
+        if next(iterator, None) is not None:
+            raise ValueError("source contains parameters absent from the metadata")
         return
     caller = torch.npu.current_stream()
     if streams is None:

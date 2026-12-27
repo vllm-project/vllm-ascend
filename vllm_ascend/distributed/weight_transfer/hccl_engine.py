@@ -10,7 +10,7 @@ parameter loading and independent loader ownership.
 """
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
@@ -45,6 +45,7 @@ from vllm_ascend.distributed.weight_transfer.packed_tensor import (
     packed_broadcast_consumer,
     packed_broadcast_producer,
 )
+from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
     from vllm_ascend.distributed.device_communicators.pyhccl import PyHcclCommunicator
@@ -285,6 +286,8 @@ class HCCLTrainerWeightTransferEngine(NCCLTrainerWeightTransferEngine):
             packed_num_buffers=init_info.packed_num_buffers,
             packed_transfer_mode=init_info.packed_transfer_mode,
         )
+        if not vllm_version_is("0.35.0"):
+            engine._apply_pause_config(init_info)
         # Only the sender joins the trainer-to-worker group and drives the
         # inference side; the other trainer ranks just join the trainer-side
         # collectives in `_broadcast`.
@@ -311,9 +314,11 @@ class HCCLTrainerWeightTransferEngine(NCCLTrainerWeightTransferEngine):
         # RPC on a side thread while this rank opens rank 0.
         executor = ThreadPoolExecutor(max_workers=1)
         try:
-            future = executor.submit(client.init_weight_transfer_engine, payload)
-            engine.model_update_group = hccl_common.trainer_init(init_info, rank=init_info.rank)
-            future.result()
+            # Keep the HCCL warmup collective separate from live inference.
+            with nullcontext() if vllm_version_is("0.35.0") else engine._pause_for_init():
+                future = executor.submit(client.init_weight_transfer_engine, payload)
+                engine.model_update_group = hccl_common.trainer_init(init_info, rank=init_info.rank)
+                future.result()
         except BaseException:
             with suppress(Exception):
                 engine.shutdown()

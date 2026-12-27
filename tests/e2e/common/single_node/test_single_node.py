@@ -5,16 +5,30 @@ import os
 import shlex
 import subprocess
 import sys
+import tempfile
 from collections.abc import Awaitable, Callable
+from contextlib import ExitStack
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import openai
 import psutil
 import pytest
 import requests
 import vllm
+from vllm.utils.network_utils import get_ip
 
+from tests.e2e.common.glm53flash_comm_res import prepare_comm_resources
+from tests.e2e.common.multi_node.utils import get_net_interface
+from tests.e2e.common.prefix_cache_performance import run_apc_performance_round, validate_apc_performance_pair
+from tests.e2e.common.prefix_cache_probe import (
+    APCProbeClient,
+    assert_same_output,
+    cache_geometry,
+    local_probe_workload,
+    run_local_probe,
+    set_prefix_caching,
+)
 from tests.e2e.common.single_node.kv_pool_runtime import (
     create_single_node_kv_pool_manager,
 )
@@ -23,12 +37,21 @@ from tests.e2e.common.single_node.single_node_config import (
     SingleNodeConfig,
     SingleNodeConfigLoader,
 )
+from tests.e2e.common.spec_decode import (
+    extract_flag_value,
+    get_speculative_config,
+    get_speculative_num_tokens,
+    make_chat_warmup_fn,
+    parse_json_flag,
+    select_acceptance_case,
+)
 from tests.e2e.conftest import (
     DisaggEpdProxy,
     DisaggPDProxy,
     RemoteEPDServer,
     RemoteOpenAIServer,
     RemotePDServer,
+    _get_pd_server_required_devices,
 )
 from tests.e2e.nightly.scripts.result_postprocess import postprocess_benchmark_results
 from tools.aisbench import run_aisbench_cases
@@ -39,6 +62,10 @@ from tools.profiling.capture import (
     configure_profiler_command,
     profile_root,
 )
+from vllm_ascend.device.device_config import is_950
+
+if TYPE_CHECKING:
+    from tools.spec_decode_metrics import Baseline
 
 logger = logging.getLogger(__name__)
 
@@ -70,7 +97,7 @@ async def run_chat_completion_test(config: SingleNodeConfig, server: "RemoteOpen
     prompts = config.prompts if config.prompts else ["Hello!"]
     expected = config.expected_response or {}
 
-    max_model_len_str = _extract_server_cmd_value(_primary_server_cmd(config), "--max-model-len")
+    max_model_len_str = extract_flag_value(_primary_server_cmd(config), "--max-model-len")
     max_model_len = int(max_model_len_str) if max_model_len_str else None
 
     if isinstance(config.api_keyword_args, list):
@@ -261,12 +288,11 @@ async def run_check_rank0_process_count(
 async def run_spec_decode_acceptance_test(
     config: SingleNodeConfig,
     server: "RemoteOpenAIServer | DisaggEpdProxy",
-    spec_baseline: tuple[int, list[int]] | None = None,
+    spec_baseline: "Baseline | None" = None,
 ) -> None:
-    from tools.spec_decode_metrics import measure_acceptance_rate, validate_acceptance_rates
+    from tools.spec_decode_metrics import Baseline, measure_acceptance_rate, validate_acceptance_rates
 
-    spec_config = _parse_json_flag(_primary_server_cmd(config), "--speculative-config")
-    num_speculative_tokens = int(spec_config.get("num_speculative_tokens", 1))
+    num_speculative_tokens = _speculative_num_tokens(config)
 
     acceptance_cfg = config.extra_config.get("acceptance_rate", {})
     baseline_val = acceptance_cfg.get("baseline")
@@ -277,10 +303,16 @@ async def run_spec_decode_acceptance_test(
         return
 
     if spec_baseline is None:
-        spec_baseline = (0, [0] * num_speculative_tokens)
+        spec_baseline = Baseline(0, [])
 
-    _, all_rates = measure_acceptance_rate(server, num_speculative_tokens, spec_baseline)
+    _, all_rates = measure_acceptance_rate(_spec_metrics_servers(config, server), num_speculative_tokens, spec_baseline)
     validate_acceptance_rates(all_rates, baseline_val, float(tolerance))
+
+
+async def run_prefix_cache_test(config: SingleNodeConfig, server: RemoteOpenAIServer) -> None:
+    from tests.e2e.common.prefix_cache import run_single_node_prefix_cache_test
+
+    run_single_node_prefix_cache_test(config, server)
 
 
 TEST_HANDLERS: dict[str, Callable[..., Awaitable[None]]] = {
@@ -290,6 +322,7 @@ TEST_HANDLERS: dict[str, Callable[..., Awaitable[None]]] = {
     "messages": run_messages_test,
     "check_rank0_process_count": run_check_rank0_process_count,
     "spec_decode_acceptance": run_spec_decode_acceptance_test,
+    "prefix_cache": run_prefix_cache_test,
 }
 
 
@@ -306,45 +339,113 @@ async def _dispatch_tests(config: SingleNodeConfig, server: "RemoteOpenAIServer 
             logger.warning("No handler registered for test content type: %s", test_name)
 
 
+def _make_warmup_fn(config: SingleNodeConfig, server: "RemoteOpenAIServer | DisaggEpdProxy") -> Callable[[], None]:
+    """Build a warmup request that initializes spec-decode counters before sampling."""
+    return make_chat_warmup_fn(server.url_for("v1", "chat", "completions"), config.model)
+
+
+def _acceptance_benchmark_key(config: SingleNodeConfig, benchmark_keys: list[str]) -> str | None:
+    """Return the accuracy benchmark that owns the acceptance sampling window."""
+    acceptance_cfg = config.extra_config.get("acceptance_rate", {}) or {}
+    cases = [(key, config.benchmarks[key]) for key in benchmark_keys]
+    bound_index = select_acceptance_case(cases, acceptance_cfg.get("benchmark"))
+    return benchmark_keys[bound_index] if bound_index is not None else None
+
+
+def _run_benchmarks_with_acceptance_window(
+    config: SingleNodeConfig,
+    server: "RemoteOpenAIServer | DisaggEpdProxy",
+    port: int,
+    benchmark_keys: list[str],
+    bound_key: str,
+) -> None:
+    """Sample draft counters around one accuracy benchmark and validate every position."""
+    from tools.spec_decode_metrics import capture_baseline, measure_acceptance_rate, validate_acceptance_rates
+
+    acceptance_cfg = config.extra_config.get("acceptance_rate", {}) or {}
+    baseline_val = acceptance_cfg.get("baseline")
+    tolerance = float(acceptance_cfg.get("tolerance", 0.05))
+    if baseline_val is None:
+        logger.warning("acceptance_rate.baseline not set in config, skipping validation")
+        _run_benchmarks(config, port)
+        return
+
+    num_speculative_tokens = _speculative_num_tokens(config)
+    metrics_servers = _spec_metrics_servers(config, server)
+
+    bound_index = benchmark_keys.index(bound_key)
+    before_keys = benchmark_keys[:bound_index]
+    after_keys = benchmark_keys[bound_index + 1 :]
+
+    results_by_key: dict[str, Any] = {}
+    errors: list[Exception] = []
+
+    def run_group(keys: list[str]) -> None:
+        if not keys:
+            return
+        try:
+            results = _run_aisbench_group(config, port, keys)
+        except Exception as e:
+            errors.append(e)
+            logger.error("Benchmark group %s failed: %s", keys, e)
+            results = ["" for _ in keys]
+        for key, result in zip(keys, results):
+            results_by_key[key] = result
+
+    run_group(before_keys)
+
+    spec_baseline = None
+    try:
+        spec_baseline = capture_baseline(metrics_servers, num_speculative_tokens, _make_warmup_fn(config, server))
+    except Exception as e:
+        errors.append(e)
+        logger.error("Failed to capture spec decode baseline: %s", e)
+
+    # The accuracy workload always runs so accuracy evidence is never dropped by a counter failure.
+    run_group([bound_key])
+
+    if spec_baseline is not None:
+        try:
+            _, all_rates = measure_acceptance_rate(metrics_servers, num_speculative_tokens, spec_baseline)
+            validate_acceptance_rates(all_rates, baseline_val, tolerance)
+        except Exception as e:
+            errors.append(e)
+            logger.error("Spec decode acceptance rate validation failed: %s", e)
+
+    # Remaining benchmarks still run after an acceptance failure so nightly evidence is preserved.
+    run_group(after_keys)
+
+    _finalize_benchmarks(config, benchmark_keys, [results_by_key.get(key, "") for key in benchmark_keys])
+
+    if errors:
+        raise errors[0]
+
+
 async def _run_benchmarks_and_spec_decode(
     config: SingleNodeConfig, server: "RemoteOpenAIServer | DisaggEpdProxy", port: int
 ) -> None:
-    """Run benchmarks, with spec decode baseline capture before and acceptance measurement after."""
+    """Run benchmarks, binding acceptance sampling to the configured accuracy workload."""
+    benchmark_keys = [key for key, value in config.benchmarks.items() if value]
+    acceptance_enabled = "spec_decode_acceptance" in config.test_content
+    bound_key = _acceptance_benchmark_key(config, benchmark_keys) if acceptance_enabled and benchmark_keys else None
+
+    if acceptance_enabled and bound_key:
+        _run_benchmarks_with_acceptance_window(config, server, port, benchmark_keys, bound_key)
+        return
+
     spec_baseline = None
-    if "spec_decode_acceptance" in config.test_content:
+    if acceptance_enabled:
         from tools.spec_decode_metrics import capture_baseline
 
-        spec_config = _parse_json_flag(_primary_server_cmd(config), "--speculative-config")
-        num_spec_tokens = int(spec_config.get("num_speculative_tokens", 1))
-
-        chat_url = server.url_for("v1", "chat", "completions")
-
-        def warmup_fn() -> None:
-            requests.post(
-                chat_url,
-                json={
-                    "model": config.model,
-                    "messages": [{"role": "user", "content": "Hello!"}],
-                    "max_tokens": 16,
-                },
-                timeout=120,
-            )
-
-        spec_baseline = capture_baseline(server, num_spec_tokens, warmup_fn)
+        num_spec_tokens = _speculative_num_tokens(config)
+        spec_baseline = capture_baseline(
+            _spec_metrics_servers(config, server), num_spec_tokens, _make_warmup_fn(config, server)
+        )
 
     _run_benchmarks(config, port)
 
-    if "spec_decode_acceptance" in config.test_content:
+    if acceptance_enabled:
         await run_spec_decode_acceptance_test(config, server, spec_baseline)
-
-
-def _extract_server_cmd_value(server_cmd: list[str], flag: str) -> str | None:
-    """Return the value following `flag` in a server_cmd list, or None."""
-    try:
-        idx = server_cmd.index(flag)
-        return server_cmd[idx + 1]
-    except (ValueError, IndexError):
-        return None
 
 
 def _primary_server_cmd(config: SingleNodeConfig) -> list[str]:
@@ -363,15 +464,125 @@ def _primary_server_cmd(config: SingleNodeConfig) -> list[str]:
     return []
 
 
+def _has_valid_comm_res_dir(cmd: list[str]) -> bool:
+    extra = parse_json_flag(cmd, "--kv-transfer-config").get("kv_connector_extra_config")
+    if not isinstance(extra, dict):
+        return False
+    comm_path = extra.get("ascend_local_comm_res_path")
+    if not isinstance(comm_path, str) or not comm_path:
+        return False
+    comm_dir = Path(comm_path)
+    return comm_dir.is_dir() and any(comm_dir.glob("ub_endpoint_npu_*.json"))
+
+
+def _inject_comm_res_path(cmd: list[str], comm_res_path: str) -> list[str]:
+    updated = list(cmd)
+    for index, arg in enumerate(updated):
+        raw_json: str | None = None
+        value_index: int | None = None
+        if arg in ("--kv-transfer-config", "--kv_transfer_config") and index + 1 < len(updated):
+            raw_json = updated[index + 1]
+            value_index = index + 1
+        elif arg.startswith(("--kv-transfer-config=", "--kv_transfer_config=")):
+            raw_json = arg.split("=", 1)[1]
+            value_index = index
+        if raw_json is None or value_index is None:
+            continue
+        payload = json.loads(raw_json)
+        if not isinstance(payload, dict):
+            continue
+        extra = payload.setdefault("kv_connector_extra_config", {})
+        if isinstance(extra, dict):
+            extra["ascend_local_comm_res_path"] = comm_res_path
+            encoded = json.dumps(payload, separators=(",", ":"))
+            if value_index == index:
+                updated[index] = f"{arg.split('=', 1)[0]}={encoded}"
+            else:
+                updated[value_index] = encoded
+    return updated
+
+
+def _prepare_a5_single_node_pd_comm_resources(
+    pd_server_cmds: list[list[str]],
+    env_dict: dict[str, str],
+    pd_server_envs: list[dict[str, str]],
+    stack: ExitStack,
+) -> list[list[str]]:
+    """Pre-discover reciprocal UB CTP endpoints on A5 before RemotePDServer isolates P/D devices."""
+    if not is_950() or len(pd_server_cmds) < 2:
+        return pd_server_cmds
+    uses_mooncake = any(
+        str(parse_json_flag(cmd, "--kv-transfer-config").get("kv_connector", "")).startswith("Mooncake")
+        for cmd in pd_server_cmds
+    )
+    if not uses_mooncake or all(_has_valid_comm_res_dir(cmd) for cmd in pd_server_cmds):
+        return pd_server_cmds
+
+    total_devices = sum(_get_pd_server_required_devices(cmd) for cmd in pd_server_cmds)
+    if total_devices < 2:
+        return pd_server_cmds
+
+    merged_env: dict[str, str] = {**os.environ, **env_dict}
+    for per_env in pd_server_envs:
+        for key in ("ASCEND_GLOBAL_RESOURCE_CONFIG", "MC_ASCEND_GLOBAL_RESOURCE_CONFIG", "ASCEND_LOCAL_COMM_RES"):
+            if key in per_env and key not in env_dict:
+                merged_env[key] = per_env[key]
+    if any(merged_env.get(key) for key in ("ASCEND_GLOBAL_RESOURCE_CONFIG", "MC_ASCEND_GLOBAL_RESOURCE_CONFIG")):
+        return pd_server_cmds
+    raw_local_res = merged_env.get("ASCEND_LOCAL_COMM_RES", "")
+    if raw_local_res:
+        try:
+            parsed_local_res = json.loads(raw_local_res)
+        except json.JSONDecodeError:
+            return pd_server_cmds
+        if parsed_local_res not in ({}, {"version": "1.3"}):
+            return pd_server_cmds
+
+    first_instance_env = pd_server_envs[0] if pd_server_envs else {}
+    host_ip = (
+        env_dict.get("VLLM_HOST_IP")
+        or first_instance_env.get("VLLM_HOST_IP")
+        or os.environ.get("VLLM_HOST_IP")
+        or env_dict.get("HCCL_IF_IP")
+        or first_instance_env.get("HCCL_IF_IP")
+        or os.environ.get("HCCL_IF_IP")
+        or get_ip()
+    )
+    env_dict.setdefault("VLLM_HOST_IP", host_ip)
+    env_dict.setdefault("HCCL_IF_IP", host_ip)
+
+    discovery_env: dict[str, str] = {
+        **first_instance_env,
+        **env_dict,
+        "ASCEND_LOCAL_COMM_RES": '{"version":"1.3"}',
+        "VLLM_HOST_IP": host_ip,
+        "HCCL_IF_IP": host_ip,
+        "TEST_MF_TRANSPORT_FULL_MESH": "1",
+    }
+    try:
+        interface = get_net_interface(host_ip)
+    except RuntimeError:
+        interface = ""
+    if interface:
+        for iface_key in ("HCCL_SOCKET_IFNAME", "GLOO_SOCKET_IFNAME", "TP_SOCKET_IFNAME"):
+            discovery_env.setdefault(iface_key, interface)
+
+    temp_dir = stack.enter_context(
+        tempfile.TemporaryDirectory(prefix="single-node-pd-hixl-", dir=os.environ.get("RUNNER_TEMP"))
+    )
+    comm_resources = prepare_comm_resources(Path(temp_dir) / "discovery", discovery_env, device_count=total_devices)
+    return [_inject_comm_res_path(cmd, str(comm_resources)) for cmd in pd_server_cmds]
+
+
 def _pd_ports_by_role(pd_server_cmds: list[list[str]]) -> tuple[list[int], list[int]]:
     """Split PD instance ports into (prefiller_ports, decoder_ports) by kv_role."""
     prefiller_ports: list[int] = []
     decoder_ports: list[int] = []
     for cmd in pd_server_cmds:
-        port = _extract_server_cmd_value(cmd, "--port")
+        port = extract_flag_value(cmd, "--port")
         if port is None:
             raise ValueError(f"PD server cmd must specify --port: {cmd}")
-        kv_config = _parse_json_flag(cmd, "--kv-transfer-config")
+        kv_config = parse_json_flag(cmd, "--kv-transfer-config")
         role = kv_config.get("kv_role")
         if role == "kv_producer":
             prefiller_ports.append(int(port))
@@ -384,6 +595,29 @@ def _pd_ports_by_role(pd_server_cmds: list[list[str]]) -> tuple[list[int], list[
     if not decoder_ports:
         raise ValueError("PD service mode requires at least one kv_consumer instance")
     return prefiller_ports, decoder_ports
+
+
+def _decode_server_cmd(config: SingleNodeConfig) -> list[str]:
+    """Return the decode-side command, which owns the draft position count."""
+    for cmd in config.pd_server_cmds:
+        if parse_json_flag(cmd, "--kv-transfer-config").get("kv_role") == "kv_consumer":
+            return cmd
+    return _primary_server_cmd(config)
+
+
+def _speculative_num_tokens(config: SingleNodeConfig) -> int:
+    """Return the draft position count derived from the decode-side configuration."""
+    return get_speculative_num_tokens(_decode_server_cmd(config))
+
+
+def _spec_metrics_servers(config: SingleNodeConfig, server: "RemoteOpenAIServer | DisaggEpdProxy") -> list:
+    """Return the metrics endpoints that report draft counters for routed requests."""
+    from tools.spec_decode_metrics import MetricsEndpoint
+
+    if config.service_mode == "pd":
+        _, decoder_ports = _pd_ports_by_role(config.pd_server_cmds)
+        return [MetricsEndpoint(server.host, port) for port in decoder_ports]
+    return [server]
 
 
 def _extract_hardware(runner: str) -> str:
@@ -419,19 +653,8 @@ def _extract_dtype(config: SingleNodeConfig) -> str:
     """Determine weight dtype: w8a8 if model name contains 'w8a8' and --quantization ascend is set, else bf16."""
     server_cmd: list[str] = _primary_server_cmd(config)
     has_w8a8 = "w8a8" in config.model.lower()
-    has_quant_ascend = _extract_server_cmd_value(server_cmd, "--quantization") == "ascend"
+    has_quant_ascend = extract_flag_value(server_cmd, "--quantization") == "ascend"
     return "w8a8" if (has_w8a8 and has_quant_ascend) else "bf16"
-
-
-def _parse_json_flag(cmd_list: list[str], flag: str) -> dict[str, Any]:
-    """Extract and JSON-parse the value following `flag` in a command list."""
-    val = _extract_server_cmd_value(cmd_list, flag)
-    if not val:
-        return {}
-    try:
-        return json.loads(val)
-    except (json.JSONDecodeError, ValueError):
-        return {}
 
 
 def _extract_features(server_cmd: list[str] | str, envs: dict[str, Any]) -> list[str]:
@@ -447,7 +670,7 @@ def _extract_features(server_cmd: list[str] | str, envs: dict[str, Any]) -> list
     features: list[str] = []
 
     # Features from --additional-config JSON
-    additional = _parse_json_flag(cmd_list, "--additional-config") or _parse_json_flag(cmd_list, "--additional_config")
+    additional = parse_json_flag(cmd_list, "--additional-config") or parse_json_flag(cmd_list, "--additional_config")
     for config_key, feature_name in _FEATURE_CONFIGS.items():
         if additional.get(config_key):
             features.append(feature_name)
@@ -461,12 +684,12 @@ def _extract_features(server_cmd: list[str] | str, envs: dict[str, Any]) -> list
         features.append("ascend_scheduler")
 
     # Features from --compilation-config JSON
-    compilation = _parse_json_flag(cmd_list, "--compilation-config")
+    compilation = parse_json_flag(cmd_list, "--compilation-config")
     if compilation.get("cudagraph_mode"):
         features.append("aclgraph")
 
     # Features from --speculative-config JSON
-    speculative = _parse_json_flag(cmd_list, "--speculative-config")
+    speculative = get_speculative_config(cmd_list)
     if speculative:
         features.append(speculative.get("method", "speculative"))
 
@@ -617,26 +840,42 @@ def _save_benchmark_results_json(config: SingleNodeConfig, benchmark_keys: list[
     )
 
 
-def _run_benchmarks(config: SingleNodeConfig, port: int) -> None:
-    """Run Aisbench benchmarks and process benchmark-dependent custom assertions."""
-    benchmark_keys = [k for k, v in config.benchmarks.items() if v]
+def _run_aisbench_group(config: SingleNodeConfig, port: int, benchmark_keys: list[str]) -> list[Any]:
+    """Run a subset of configured AISBench cases and return their results."""
     aisbench_cases = [
         {**config.benchmarks[k], "benchmark_name": k, "benchmark_artifact_name": f"{config.name}__{k}"}
         for k in benchmark_keys
     ]
     if not aisbench_cases:
-        return
-
-    result = run_aisbench_cases(
+        return []
+    return run_aisbench_cases(
         model=config.model,
         port=port,
         aisbench_cases=aisbench_cases,
     )
 
-    _save_benchmark_results_json(config, benchmark_keys, result)
 
-    if "benchmark_comparisons" in config.test_content:
-        run_benchmark_comparisons(config, result)
+def _finalize_benchmarks(config: SingleNodeConfig, benchmark_keys: list[str], results: list[Any]) -> None:
+    """Persist benchmark results and run benchmark-dependent comparisons."""
+    _save_benchmark_results_json(config, benchmark_keys, results)
+
+    if "benchmark_comparisons" not in config.test_content:
+        return
+    failed_keys = [key for key, result in zip(benchmark_keys, results) if result == ""]
+    if failed_keys:
+        logger.warning("Skipping benchmark comparisons; missing results for: %s", failed_keys)
+        return
+    run_benchmark_comparisons(config, results)
+
+
+def _run_benchmarks(config: SingleNodeConfig, port: int) -> None:
+    """Run Aisbench benchmarks and process benchmark-dependent custom assertions."""
+    benchmark_keys = [k for k, v in config.benchmarks.items() if v]
+    if not benchmark_keys:
+        return
+
+    result = _run_aisbench_group(config, port, benchmark_keys)
+    _finalize_benchmarks(config, benchmark_keys, result)
 
 
 @pytest.mark.asyncio
@@ -644,6 +883,78 @@ def _run_benchmarks(config: SingleNodeConfig, port: int) -> None:
 async def test_single_node(config: SingleNodeConfig, round_number: int, round_count: int) -> None:
     with preserve_round(config, round_number, round_count, Path.cwd()):
         await _run_single_node(config)
+
+
+def _openai_server(config: SingleNodeConfig, server_cmd: list[str], extra_envs: dict[str, str]) -> RemoteOpenAIServer:
+    return RemoteOpenAIServer(
+        model=config.model,
+        vllm_serve_args=server_cmd,
+        server_port=config.server_port,
+        env_dict={**config.envs, **extra_envs},
+        auto_port=False,
+    )
+
+
+async def _run_apc_pair(config: SingleNodeConfig) -> None:
+    assert "--enable-chunked-prefill" in config.server_cmd and "--no-enable-chunked-prefill" not in config.server_cmd, (
+        "The paired APC case requires chunked prefill on both arms"
+    )
+    max_model_len = extract_flag_value(config.server_cmd, "--max-model-len")
+    chunk_limit = extract_flag_value(config.server_cmd, "--max-num-batched-tokens")
+    assert max_model_len and chunk_limit, "The paired APC case needs explicit model and prefill token limits"
+
+    output_dir = Path("outputs") / "prefix_cache" / config.name
+    performance_options = config.extra_config.get("apc_performance_args")
+    performance_results = {}
+    function_results = {}
+    workload = None
+
+    # Resolve actual block geometry on the ON arm. Run these exact token IDs
+    # against the subsequently launched APC OFF reference.
+    for enabled in (True, False):
+        server_cmd = set_prefix_caching(config.server_cmd, enabled)
+        with _openai_server(config, server_cmd, {}) as server:
+            with requests.Session() as session:
+                geometry = cache_geometry(server, session)
+                assert geometry.enabled == enabled, f"Expected APC enabled={enabled}, found {geometry}"
+                logger.info("Paired APC arm effective cache geometry: %s", geometry)
+                if enabled:
+                    client = APCProbeClient(server, config.model, session)
+                    workload = local_probe_workload(
+                        client, geometry, max_model_len=int(max_model_len), chunk_limit=int(chunk_limit)
+                    )
+
+            if performance_options is not None:
+                arm_options = {**performance_options, "apc_enabled": enabled}
+                if enabled:
+                    prefix_tokens = performance_options["prefix_tokens"]
+                    expected_warm_cache_min = prefix_tokens // geometry.hit_unit * geometry.hit_unit
+                    assert expected_warm_cache_min > 0, (
+                        f"APC performance prefix {prefix_tokens} cannot cover one hit unit: {geometry}"
+                    )
+                    arm_options["expected_warm_cache_min"] = expected_warm_cache_min
+                performance_results[enabled] = await run_apc_performance_round(
+                    arm_options,
+                    model=config.model,
+                    server_url=server.url_root,
+                    tokenize_url=server.url_root,
+                    local_metrics_urls=[server.url_root],
+                    output_dir=output_dir,
+                )
+            assert workload is not None
+            function_results[enabled] = run_local_probe(
+                server, config.model, workload, enabled=enabled, output_dir=output_dir
+            )
+
+    for name, candidate in function_results[True].items():
+        try:
+            assert_same_output(candidate, function_results[False][name])
+        except AssertionError as exc:
+            raise AssertionError(f"{name}: {exc}") from exc
+    if performance_options is not None:
+        validate_apc_performance_pair(
+            performance_results[False], performance_results[True], performance_options, output_dir=output_dir
+        )
 
 
 async def _run_single_node(config: SingleNodeConfig) -> None:
@@ -658,6 +969,10 @@ async def _run_single_node(config: SingleNodeConfig) -> None:
                 f"{k}=={v}",
             ]
             subprocess.call(command)
+    if "prefix_cache_pair" in config.test_content:
+        await _run_apc_pair(config)
+        return
+
     kv_pool_manager = create_single_node_kv_pool_manager(config.kv_pool, config.name)
     if config.service_mode == "epd":
         if ProfileSpec.from_env().enabled:
@@ -680,20 +995,32 @@ async def _run_single_node(config: SingleNodeConfig) -> None:
             logger.warning("Profiling is not supported for the single-node PD service mode")
             (profile_root() / "serve_manifest.json").unlink(missing_ok=True)
         prefiller_ports, decoder_ports = _pd_ports_by_role(config.pd_server_cmds)
-        with (
-            kv_pool_manager,
-            RemotePDServer(
-                vllm_serve_args=config.pd_server_cmds,
-                env_dict={**config.envs, **kv_pool_manager.server_envs},
-                env_dicts=config.pd_server_envs or None,
-            ),
-            DisaggPDProxy(
-                port=config.proxy_port,
-                prefiller_ports=prefiller_ports,
-                decoder_ports=decoder_ports,
-                env_dict=config.envs,
-            ) as proxy,
-        ):
+        pd_env_dict = {**config.envs, **kv_pool_manager.server_envs}
+        with ExitStack() as pd_stack:
+            pd_stack.enter_context(kv_pool_manager)
+            pd_cmds = _prepare_a5_single_node_pd_comm_resources(
+                config.pd_server_cmds,
+                pd_env_dict,
+                config.pd_server_envs,
+                pd_stack,
+            )
+            pd_stack.enter_context(
+                RemotePDServer(
+                    vllm_serve_args=pd_cmds,
+                    env_dict=pd_env_dict,
+                    env_dicts=config.pd_server_envs or None,
+                    # Cold static-kernel compilation on A5 can exceed the default 2800s.
+                    max_wait_seconds=5400 if config.name == "Qwen4-35B-A3B-W4A8C8-A5-PD" else None,
+                )
+            )
+            proxy = pd_stack.enter_context(
+                DisaggPDProxy(
+                    port=config.proxy_port,
+                    prefiller_ports=prefiller_ports,
+                    decoder_ports=decoder_ports,
+                    env_dict=config.envs,
+                )
+            )
             await _dispatch_tests(config, proxy)
             await _run_benchmarks_and_spec_decode(config, proxy, proxy.port)
         return
@@ -707,13 +1034,7 @@ async def _run_single_node(config: SingleNodeConfig) -> None:
         config.server_cmd = configure_profiler_command(config.server_cmd, instance, spec)
     with (
         kv_pool_manager,
-        RemoteOpenAIServer(
-            model=config.model,
-            vllm_serve_args=config.server_cmd,
-            server_port=config.server_port,
-            env_dict={**config.envs, **kv_pool_manager.server_envs},
-            auto_port=False,
-        ) as server,
+        _openai_server(config, config.server_cmd, kv_pool_manager.server_envs) as server,
     ):
         errors = []
         try:

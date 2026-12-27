@@ -10,10 +10,12 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 from vllm.config import CUDAGraphMode
-from vllm.v1.kv_cache_interface import CircularBufferSpec
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41StateMetadataBuilder, DeepseekV41StateBackend
+from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
 from vllm_ascend.ops.triton.compressor.compressor_triton import _cube_core_num, compressor_from_projected
 from vllm_ascend.worker.v2.model_states import default
@@ -56,8 +58,9 @@ def test_v41_runner_full_graph_replays_variable_budgets(monkeypatch, max_query_l
             )
         ]
     ]
-    cache_config: Any = SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)])
+    cache_config = KVCacheConfig(1, [], [KVCacheGroup.from_layers({name: CircularBufferManager.layer_config(spec)})])
     runner_state: Any = default.AscendModelState.__new__(default.AscendModelState)
+    runner_state.model = torch.nn.Module()
     runner_state.vllm_config = config
     runner_state.model_config = SimpleNamespace(max_model_len=1024)
     runner_state.decoder_replay = None

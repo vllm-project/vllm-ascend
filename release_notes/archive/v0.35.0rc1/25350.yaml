@@ -1,0 +1,4 @@
+pr: 25350
+entries:
+  - category: documentation
+    text: Added an FAQ entry for the layerwise KV pool startup failure with FULL_DECODE_ONLY graph mode; set VLLM_USE_BREAKABLE_CUDAGRAPH=1 on every vLLM instance before starting the service to resolve it.

@@ -134,6 +134,7 @@ class GroupCoordinatorPatch(GroupCoordinator):
         self.use_cpu_custom_send_recv = False
         self.group_name = group_name
         self.group_ranks = group_ranks
+        self.dead_dp_ranks: set[int] = set()
 
         try:
             self._init_device_groups(create_cpu_group=True)
@@ -173,7 +174,14 @@ class GroupCoordinatorPatch(GroupCoordinator):
             elif self.backend == "hccl" and self.rank in ranks:
                 self._unshared_hccl_groups.append(device_group)
 
-            cpu_group = torch.distributed.new_group(ranks, backend="gloo") if create_cpu_group else None
+            # Keep the upstream CPU group timeout
+            # (--cpu-distributed-timeout-seconds). Without it a long weight load
+            # that synchronizes on this Gloo group hits the 30 minute default.
+            cpu_group = (
+                torch.distributed.new_group(ranks, backend="gloo", timeout=self.cpu_timeout)
+                if create_cpu_group
+                else None
+            )
             if self.rank in ranks:
                 if create_cpu_group:
                     self.ranks = ranks

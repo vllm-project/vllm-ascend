@@ -57,6 +57,8 @@ _SPEC_PP_SUPPORT_BY_METHOD: Mapping[str, SpecPPSupport] = MappingProxyType(
                 {
                     "DeepseekV4ForCausalLM",
                     "DeepseekV41ForCausalLM",
+                    # Temporarily register Mistral Large 4 under the Pixtral architecture name.
+                    "PixtralForConditionalGeneration",
                     "GlmMoeDsaForCausalLM",
                     "KimiLinearForCausalLM",
                     "KimiK3ForCausalLM",

@@ -1,0 +1,7 @@
+pr: 27497
+entries:
+  - category: performance
+    text: >-
+      Fine-grained AscendStore lookups skip Memcache queries for prefixes already
+      cached in HBM. With Qwen3.5-4B, 30,721 input tokens and a 75% HBM hit rate,
+      median time to first token fell by 7.7% on a single A3 and 10.2% on a single A5.

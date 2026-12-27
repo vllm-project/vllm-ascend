@@ -21,6 +21,7 @@ def test_mhc_native_ops_preserve_deferred_mixing_and_input_norm(monkeypatch, pos
     layer = Glm5NextDecoderLayer.__new__(Glm5NextDecoderLayer)
     nn.Module.__init__(layer)
     layer.n = 4
+    layer._norm_mx_quant_enabled = False
     layer.mhc_sinkhorn_iterations = 20
     layer.rms_norm_eps = 1e-6
     layer.hc_eps = 1e-6

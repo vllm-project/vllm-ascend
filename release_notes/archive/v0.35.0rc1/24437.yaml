@@ -1,0 +1,8 @@
+pr: 24437
+entries:
+  - category: performance
+    text: >-
+      DeepSeek V4.1 Flash on Ascend A2 and A3 can overlap sliding-window KV communication with query
+      projection during prefill context parallelism with unpacked SWA caches.
+    model: deepseek-v4.1-flash
+    hardware: [A2, A3]

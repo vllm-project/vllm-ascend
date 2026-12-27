@@ -13,6 +13,7 @@ from vllm.v1.worker.gpu.model_states.encoder_decoder import (
 
 import vllm_ascend.worker.v2.model_states as model_states
 import vllm_ascend.worker.v2.model_states.encoder_decoder as encoder_decoder
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.model_states.encoder_decoder import (
     AscendEncoderDecoderModelState,
 )
@@ -121,6 +122,7 @@ def test_ascend_encoder_decoder_state_builds_ascend_attention_metadata(
 
     input_batch = SimpleNamespace(
         req_ids=["request-1", "request-2"],
+        idx_mapping_np=np.array([3, 1], dtype=np.int32),
         num_reqs=2,
         num_reqs_after_padding=4,
         num_tokens=5,
@@ -139,7 +141,7 @@ def test_ascend_encoder_decoder_state_builds_ascend_attention_metadata(
     attn_groups = [[SimpleNamespace()]]
     block_tables = (torch.zeros((4, 1), dtype=torch.int32),)
     slot_mappings = torch.zeros((1, 8), dtype=torch.int32)
-    kv_cache_config = SimpleNamespace()
+    kv_cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace()])
 
     result = state.prepare_attn(
         input_batch=input_batch,
@@ -152,12 +154,15 @@ def test_ascend_encoder_decoder_state_builds_ascend_attention_metadata(
 
     assert result is expected_metadata
     assert state.attn_metadata is expected_metadata
-    state._get_encoder_seq_lens.assert_called_once_with(
-        input_batch.req_ids,
-        attn_groups,
-        False,
-        expected_num_reqs,
-    )
+    state._get_encoder_seq_lens.assert_called_once()
+    request_mapping, cache_groups, for_capture, num_reqs = state._get_encoder_seq_lens.call_args.args
+    if vllm_version_is("0.35.0"):
+        assert request_mapping is input_batch.req_ids
+    else:
+        assert request_mapping is input_batch.idx_mapping_np
+    assert cache_groups is kv_cache_config.kv_cache_groups
+    assert for_capture is False
+    assert num_reqs == expected_num_reqs
     kwargs = build_attn_metadata.call_args.kwargs
     assert kwargs["num_reqs"] == expected_num_reqs
     assert kwargs["num_actual_reqs"] == 2

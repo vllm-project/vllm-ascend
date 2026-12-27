@@ -1,0 +1,8 @@
+pr: 25593
+entries:
+  - category: feature
+    text: >-
+      Qwen3.8-Flash-Next now supports MXFP4 (C4) KV caching on Ascend 950.
+      Use `--kv-cache-dtype mxfp4` with a ModelSlim checkpoint that provides
+      MXFP4 QSA and indexer recipes and calibrated per-channel V scales.
+      To keep the MTP draft layer in BF16, add `--kv-cache-dtype-skip-layers 48`.
