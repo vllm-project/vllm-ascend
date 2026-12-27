@@ -12,8 +12,6 @@ from vllm_ascend.utils import AscendDeviceType, bootstrap_custom_op_env, get_asc
 from vllm_ascend.worker.v2.sample.apply_top_k_top_p import apply_top_k_top_p
 from vllm_ascend.worker.v2.sample.moon import moon_or_stock
 
-_A5_PREFIX_LIMIT = 5120
-
 
 @pytest.fixture(scope="module")
 def moon_ops():
