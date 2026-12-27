@@ -84,7 +84,7 @@ def _minimax_groups(config, tp):
     draft = specs["draft"]
     specs = {name: FullAttentionManager.layer_config(spec) for name, spec in specs.items()}
     specs["draft"] = SlidingWindowManager.layer_config(draft, sliding_window=128)
-    return AscendKVCacheConfigBuilder().get_kv_cache_groups(config, specs, resolve_dcp_interleave=False)
+    return AscendKVCacheConfigBuilder().get_kv_cache_groups(config, specs)
 
 
 def _config(tp, max_len):
@@ -154,7 +154,7 @@ def test_minimax_m3_dspark_shares_bf16_pages(monkeypatch, direct_pull, layout):
         for name, spec in specs.items()
     }
     builder = AscendKVCacheConfigBuilder()
-    groups = builder.get_kv_cache_groups(runtime, layers, resolve_dcp_interleave=False)
+    groups = builder.get_kv_cache_groups(runtime, layers)
     config = builder.get_kv_cache_config_from_groups(runtime, groups, 3)
     assert groups[0].block_size == groups[1].block_size == 1024
     assert groups[1].manager_config == layers["draft.0"].manager_config

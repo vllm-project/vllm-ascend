@@ -981,7 +981,8 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
             get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBHNC,
             prefix_cache_retention_interval=None,
         ),
-        kv_transfer_config=SimpleNamespace(kv_role="kv_producer"),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        kv_transfer_config=SimpleNamespace(kv_role="kv_producer", is_kv_transfer_instance=True),
         additional_config={},
     )
     configs, layers = {}, {}
@@ -997,7 +998,7 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
     assert all(isinstance(config.spec, MLAAttentionSpec) and config.spec.dtype == dtype for config in configs.values())
     assert all(not isinstance(config.spec, AscendSlidingWindowMLASpec) for config in configs.values())
     full = configs["layer.0"].spec
-    groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, configs, resolve_dcp_interleave=False)
+    groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, configs)
     assert len(resolved) == 1 and len(groups) == 7
     assert [group.layer_names for group in groups] == [
         [f"layer.{index}" for index in range(start, start + 6)] for start in range(0, 42, 6)

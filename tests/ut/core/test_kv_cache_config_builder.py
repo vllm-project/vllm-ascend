@@ -148,7 +148,7 @@ def test_registered_kimi_model_owns_grouping(monkeypatch, model_type):
     expected = kv_cache_planning.get_kv_cache_groups(runtime, inputs)
     paired = Mock(return_value=expected)
     monkeypatch.setattr(paired_sfa_cache, "paired_sfa_cache_groups", paired)
-    assert AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, inputs, resolve_dcp_interleave=False) == expected
+    assert AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, inputs) == expected
     hook.assert_called_once_with(runtime, inputs)
     assert paired.call_count == int(model_type == "kimi_k31")
 
@@ -879,7 +879,7 @@ def test_projected_placement_is_independent_of_previous_grouping(monkeypatch):
     runtime.model_config = cache_model_config(Target)
     monkeypatch.setattr(builder_module, "_finalize_pool_placement", lambda _, config: config)
     reused = AscendKVCacheConfigBuilder()
-    assert reused.get_kv_cache_groups(runtime, builder_inputs(generic_specs()), resolve_dcp_interleave=False) is groups
+    assert reused.get_kv_cache_groups(runtime, builder_inputs(generic_specs())) is groups
     for builder in (reused, AscendKVCacheConfigBuilder()):
         Target.get_ascend_kv_cache_config.reset_mock()
         assert (
@@ -892,9 +892,7 @@ def test_projected_placement_is_independent_of_previous_grouping(monkeypatch):
 def test_ordinary_model_does_not_resolve_model_class(monkeypatch):
     runtime = make_runtime()
     runtime.model_config.registry = Mock()
-    groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(
-        runtime, builder_inputs(generic_specs()), resolve_dcp_interleave=False
-    )
+    groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, builder_inputs(generic_specs()))
     place = Mock(return_value=SimpleNamespace())
     monkeypatch.setattr(DefaultKVCacheConfigBuilder, "get_kv_cache_config_from_groups", place)
     AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(runtime, groups, 4)
@@ -915,7 +913,7 @@ def test_target_model_owns_grouping_with_draft(monkeypatch, target):
     monkeypatch.setattr(glm_config, "get_glm5_next_kv_cache_groups", glm)
     monkeypatch.setattr(v41_config, "is_deepseek_v41_cache", lambda _: True)
     monkeypatch.setattr(v41_config, "group_layer_configs", v41)
-    assert AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, inputs, resolve_dcp_interleave=False) is sentinel
+    assert AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, inputs) is sentinel
     if target is glm_config.Glm5NextCacheMixin:
         glm.assert_called_once_with(runtime, inputs)
         v41.assert_not_called()

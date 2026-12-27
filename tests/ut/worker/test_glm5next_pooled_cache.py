@@ -372,7 +372,7 @@ def test_native_hisparse_preserves_c8_indexer_pages_with_dspark():
     core_indexer = next(group for group in core_groups if group.role is KVCacheGroupRole.HISPARSE_INDEXER)
     assert core_indexer.block_size > indexer.block_size
 
-    groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(config, layers, resolve_dcp_interleave=False)
+    groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(config, layers)
     native_indexer = next(group for group in groups if group.role is KVCacheGroupRole.HISPARSE_INDEXER)
     assert native_indexer.block_size == indexer.block_size
     assert native_indexer.kv_cache_specs[INDEXER] == indexer
@@ -471,7 +471,7 @@ def test_glm53_hisparse_dspark_chooses_draft_groups(
 
     on_layers = {**layers, **get_hisparse_page_layer_configs(config, get_hisparse_layers(layers))}
     baseline = restore_c8_indexer_pages(DefaultKVCacheConfigBuilder().get_kv_cache_groups(config, on_layers), on_layers)
-    groups = builder.get_kv_cache_groups(config, on_layers, resolve_dcp_interleave=False)
+    groups = builder.get_kv_cache_groups(config, on_layers)
     baseline_target = [group for group in baseline if set(group.layer_names).isdisjoint(draft_names)]
     actual_target = [group for group in groups if not group.draft_prefix_only]
     assert [group.kv_cache_specs for group in actual_target] == [group.kv_cache_specs for group in baseline_target]
@@ -532,7 +532,7 @@ def test_glm53_hisparse_dspark_chooses_draft_groups(
         config.kv_transfer_config = None
         config.cache_config.kv_cache_layout = "LBNHC"
         config.cache_config.get_resolved_kv_cache_layout = lambda: KVCacheLayout.LBNHC
-        off_groups = builder.get_kv_cache_groups(config, layers, resolve_dcp_interleave=False)
+        off_groups = builder.get_kv_cache_groups(config, layers)
         assert len(off_groups) == 1
         assert off_groups[0].manager_cls is FullAttentionManager
 

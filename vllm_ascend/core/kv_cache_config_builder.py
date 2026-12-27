@@ -37,23 +37,20 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
     def get_kv_cache_groups(
         self,
         vllm_config: VllmConfig,
-        kv_cache_spec: dict[str, KVCacheLayerConfig],
-        *,
-        resolve_dcp_interleave: bool = True,
+        layer_configs: dict[str, KVCacheLayerConfig],
     ) -> list[KVCacheGroup]:
         """Group layers, preferring the Ascend layout when one applies.
 
         Keep the native manager policy through grouping and PP projection.
         """
-        shared_groups = draft_cache.get_shared_backing_groups(vllm_config, kv_cache_spec)
+        shared_groups = draft_cache.get_shared_backing_groups(vllm_config, layer_configs)
         if shared_groups is not None:
             groups = shared_groups
         else:
-            groups = self._get_native_groups(vllm_config, kv_cache_spec)
-            groups = draft_cache.annotate_draft_groups(vllm_config, groups, kv_cache_spec)
+            groups = self._get_native_groups(vllm_config, layer_configs)
+            groups = draft_cache.annotate_draft_groups(vllm_config, groups, layer_configs)
 
-        if resolve_dcp_interleave:
-            adjust_dcp_kv_cache_interleave_size(vllm_config, groups)
+        adjust_dcp_kv_cache_interleave_size(vllm_config, groups)
         return groups
 
     def _get_native_groups(self, vllm_config, configs):

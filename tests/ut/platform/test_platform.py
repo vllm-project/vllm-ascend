@@ -140,7 +140,7 @@ def test_dcp_kv_transfer_resolves_default_interleave_before_cache_initialization
     with patch.object(DefaultKVCacheConfigBuilder, "get_kv_cache_groups", side_effect=[groups, local_groups]):
         assert builder.get_kv_cache_groups(config, {}) is groups
         # A single rank can see a different block size from EngineCore.
-        assert builder.get_kv_cache_groups(worker.vllm_config, {}, resolve_dcp_interleave=False) is local_groups
+        assert builder._get_native_groups(worker.vllm_config, {}) is local_groups
         assert worker.vllm_config.parallel_config.cp_kv_cache_interleave_size == 1
 
     VllmConfig.adjust_dcp_kv_cache_interleave_size(config, groups)

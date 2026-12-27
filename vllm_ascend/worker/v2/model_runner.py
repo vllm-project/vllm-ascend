@@ -507,14 +507,6 @@ class NPUModelRunner(GPUModelRunner):
         scale_pages = MXFPScalePages(layers.values(), num_blocks)
         self.kv_block_zeroer = MXFPVScaleBlockZeroer(zeroer, scale_pages) if scale_pages.layouts else zeroer
 
-    @contextmanager
-    def _ascend_kv_cache_init(self, kv_cache_config: KVCacheConfig):
-        with ascend_kv_cache_init(vllm_model_runner, self.vllm_config, kv_cache_config, self.device):
-            yield
-
-    def _sync_contiguous_plane_copy_views(self) -> None:
-        sync_contiguous_plane_copy_views(self)
-
     def _initialize_kv_cache_upstream(
         self,
         kv_cache_config: KVCacheConfig,
@@ -531,12 +523,12 @@ class NPUModelRunner(GPUModelRunner):
         window = registry.activate() if registry is not None else nullcontext()
         if getattr(self, "speculator", None) is not None:
             self.speculator.pcp_manager = self.pcp_manager
-        with window, self._ascend_kv_cache_init(kv_cache_config):
+        with window, ascend_kv_cache_init(vllm_model_runner, self.vllm_config, kv_cache_config, self.device):
             super().initialize_kv_cache(
                 kv_cache_config,
                 kv_cache_allocation_context=kv_cache_allocation_context,
             )
-        self._sync_contiguous_plane_copy_views()
+        sync_contiguous_plane_copy_views(self)
 
     def _has_target_flashmla_attention(self) -> bool:
         # Draft attention has its own graph dispatch. Only target layers may
