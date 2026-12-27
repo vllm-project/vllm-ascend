@@ -37,8 +37,8 @@ class NoIterationTuple(tuple):
 @pytest.mark.parametrize(
     "device_type,chunk32_enabled,chunk_size,use_exp2,kernel_l2norm,disable_recompute,state_v_first",
     [
-        (AscendDeviceType.A2, False, 64, False, True, False, True),
-        (AscendDeviceType.A3, False, 64, False, True, False, True),
+        (AscendDeviceType.A2, False, 64, False, True, False, False),
+        (AscendDeviceType.A3, False, 64, False, True, False, False),
         (AscendDeviceType.A5, True, 32, False, True, False, True),
         (AscendDeviceType.A5, False, 64, True, True, True, True),
     ],
