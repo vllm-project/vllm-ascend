@@ -42,7 +42,7 @@ class TestCgroupOmpConfig(unittest.TestCase):
             patch.object(omp_config, "_PROC_SELF_CGROUP", str(self.proc_cgroup)),
             patch.object(omp_config, "_CGROUP_V2_ROOT", str(self.root / "sys")),
             patch.object(omp_config, "_CGROUP_V1_ROOT", str(self.root / "sys" / "cpu")),
-            patch.object(omp_config, "_AUTO_CONFIGURED_THREADS", None),
+            patch.object(omp_config.OmpConfigState, "auto_configured_threads", None),
             patch.object(omp_config.sys, "platform", "linux"),
             patch.dict(os.environ, {}, clear=False),
         ]
@@ -116,7 +116,7 @@ class TestCgroupOmpConfig(unittest.TestCase):
     def test_auto_threads_synced_to_loaded_torch(self):
         fake_torch = SimpleNamespace(set_num_threads=MagicMock())
         with (
-            patch.object(omp_config, "_AUTO_CONFIGURED_THREADS", 16),
+            patch.object(omp_config.OmpConfigState, "auto_configured_threads", 16),
             patch.dict(sys.modules, {"torch": fake_torch}),
         ):
             omp_config.apply_auto_omp_threads_to_torch()

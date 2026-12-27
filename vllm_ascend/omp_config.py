@@ -37,9 +37,11 @@ _CGROUP_V2_ROOT = "/sys/fs/cgroup"
 _CGROUP_V1_ROOT = "/sys/fs/cgroup/cpu"
 _PROC_SELF_CGROUP = "/proc/self/cgroup"
 
-# Thread count chosen by this module, if any. Distinguishes an auto-configured
-# value from an OMP_NUM_THREADS explicitly provided by the user.
-_AUTO_CONFIGURED_THREADS: int | None = None
+
+class OmpConfigState:
+    # Thread count chosen by this module, if any. Distinguishes an auto-configured
+    # value from an OMP_NUM_THREADS explicitly provided by the user.
+    auto_configured_threads: int | None = None
 
 
 def cgroup_cpu_limit() -> float | None:
@@ -121,7 +123,6 @@ def configure_omp_threads_from_cgroup() -> int | None:
     Returns the configured thread count, or ``None`` if the environment was
     not modified.
     """
-    global _AUTO_CONFIGURED_THREADS
     if os.environ.get(OMP_NUM_THREADS, "").strip():
         return None
     limit = cgroup_cpu_limit()
@@ -129,13 +130,13 @@ def configure_omp_threads_from_cgroup() -> int | None:
         return None
     threads = max(1, int(limit))
     os.environ[OMP_NUM_THREADS] = str(threads)
-    _AUTO_CONFIGURED_THREADS = threads
+    OmpConfigState.auto_configured_threads = threads
     return threads
 
 
 def auto_configured_omp_threads() -> int | None:
     """Return the thread count auto-configured by this module, if any."""
-    return _AUTO_CONFIGURED_THREADS
+    return OmpConfigState.auto_configured_threads
 
 
 def apply_auto_omp_threads_to_torch() -> None:
@@ -147,7 +148,7 @@ def apply_auto_omp_threads_to_torch() -> None:
     current process (and in forked engine-core/worker children). If torch has
     not been imported yet, the environment variable alone is sufficient.
     """
-    threads = _AUTO_CONFIGURED_THREADS
+    threads = OmpConfigState.auto_configured_threads
     if threads is None or "torch" not in sys.modules:
         return
     import torch
