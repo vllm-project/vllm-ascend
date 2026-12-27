@@ -33,7 +33,8 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout im
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import get_bulk_by_memory_location
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
-from vllm_ascend.hisparse.binding import prepare_hisparse_cache_views
+from vllm_ascend.hisparse.binding import hisparse_indexer_transfer_views, prepare_hisparse_cache_views
+from vllm_ascend.utils import vllm_version_is
 
 SLAB_ALIGNMENT = 2 * 1024 * 1024
 
@@ -394,6 +395,12 @@ def test_hisparse_groups_register_with_independent_host_blocks(
     raw[0] = 37
     assert owner[-owner.data_ptr() % SLAB_ALIGNMENT].item() == 37
     AscendHiSparseIndexerBackend.bind_kv_cache(context[indexer_name], caches[indexer_name], indexer_spec)
+    if not indexer_c8:
+        layer = context[indexer_name]
+        (logical,) = hisparse_indexer_transfer_views(layer.kv_cache, layer)
+        assert logical.shape[0] == num_device_blocks
+        assert logical.stride(0) * logical.element_size() == indexer_stride
+        assert hisparse_indexer_transfer_views((logical,), layer)[0] is logical
     del caches[hot_name]
 
     worker = KVPoolWorker.__new__(KVPoolWorker)

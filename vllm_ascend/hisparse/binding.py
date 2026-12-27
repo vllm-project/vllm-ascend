@@ -204,8 +204,11 @@ def hisparse_indexer_transfer_views(caches: Sequence[torch.Tensor], layer: Any) 
     """Recover logical pages from the dense Indexer alias used by attention."""
     stride = getattr(layer, "hisparse_block_stride", 1)
     if stride > 1:
-        (dense_cache,) = caches
-        return (dense_cache[::stride],)
+        (cache,) = caches
+        # Core pages already skip the other slab slots. Only the dense
+        # attention alias needs its physical block IDs converted back.
+        if cache.stride(0) == math.prod(cache.shape[1:]):
+            return (cache[::stride],)
     return tuple(caches)
 
 
