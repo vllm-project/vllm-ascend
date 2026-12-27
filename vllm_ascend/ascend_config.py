@@ -968,8 +968,8 @@ class AscendConfig:
                 raise ValueError("Shared host Engram does not support dummy loading or sleep mode")
         if offload_config is not None:
             if offload_config.lookup != "auto":
-                if not is_950() or not vc.use_v2_model_runner:
-                    raise ValueError("Fused Engram lookup requires Ascend A5 and Model Runner V2")
+                if not is_950():
+                    raise ValueError("Fused Engram lookup requires Ascend A5")
                 if offload_config.lookup == "verify_a5" and not vc.model_config.enforce_eager:
                     raise ValueError("Engram verify_a5 requires enforce_eager=True for synchronous comparisons")
             if engram_config is None or not engram_config.cpu_offload:

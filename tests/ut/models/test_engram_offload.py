@@ -451,20 +451,29 @@ def test_loader_finalization_uses_ascend_storage_lifecycle_without_upstream_peer
 
 
 @pytest.mark.parametrize(
-    "a5, v2, mode, reason",
+    "a5, eager, mode, reason",
     [
-        (False, True, "fused_a5", "Ascend A5"),
-        (True, False, "fused_a5", "Runner V2"),
-        (True, True, "verify_a5", "enforce_eager"),
+        (False, False, "fused_a5", "Ascend A5"),
+        (False, True, "verify_a5", "Ascend A5"),
+        (True, False, "verify_a5", "enforce_eager"),
+        (True, False, "fused_a5", None),
+        (True, True, "verify_a5", None),
     ],
 )
-def test_fused_a5_requires_supported_execution(offload_config_check, a5, v2, mode, reason):
+def test_fused_a5_requires_supported_execution(offload_config_check, a5, eager, mode, reason):
     namespace = dict(
-        vc=SimpleNamespace(use_v2_model_runner=v2, model_config=SimpleNamespace(enforce_eager=False)),
+        vc=SimpleNamespace(
+            model_config=SimpleNamespace(enforce_eager=eager, enable_sleep_mode=False),
+            load_config=SimpleNamespace(load_format="safetensors", safetensors_load_strategy="lazy"),
+            parallel_config=SimpleNamespace(
+                pipeline_parallel_size=1, tensor_parallel_size=1, prefill_context_parallel_size=1, data_parallel_size=8
+            ),
+        ),
         is_950=lambda: a5,
-        offload_config=SimpleNamespace(lookup=mode),
+        engram_config=SimpleNamespace(cpu_offload=True),
+        offload_config=SimpleNamespace(lookup=mode, world_size=8),
     )
-    with pytest.raises(ValueError, match=reason):
+    with pytest.raises(ValueError, match=reason) if reason else nullcontext():
         exec(offload_config_check, namespace)
 
 
