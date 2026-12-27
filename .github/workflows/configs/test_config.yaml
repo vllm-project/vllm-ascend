@@ -218,6 +218,9 @@ runner_mapping:
     default: a5-1
   tests/e2e/pull_request/one_card/test_hisparse_(attention|integration|prefill_staging)\.py$:
     default: a5-1
+  # The 5120/5121 prefix boundary exercises the 950PR Moon Wide kernel.
+  tests/e2e/pull_request/one_card/model_runner_v2/test_small_k_filter_a5\.py$:
+    default: a5-4
   tests/e2e/pull_request/four_card/test_glm5_3_flash_hif8\.py$:
     default: a5-4
   tests/e2e/pull_request/one_card:

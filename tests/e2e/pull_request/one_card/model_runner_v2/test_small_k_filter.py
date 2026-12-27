@@ -12,15 +12,30 @@ from vllm_ascend.utils import AscendDeviceType, bootstrap_custom_op_env, get_asc
 from vllm_ascend.worker.v2.sample.apply_top_k_top_p import apply_top_k_top_p
 from vllm_ascend.worker.v2.sample.moon import moon_or_stock
 
+_A5_PREFIX_LIMIT = 5120
+
 
 @pytest.fixture(scope="module")
-def moon():
-    if get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3):
-        pytest.skip("Moon extension requires A2 or A3")
+def moon_ops():
+    if get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5):
+        pytest.skip("Moon extension requires A2, A3 or A5")
     bootstrap_custom_op_env()
     importlib.import_module("vllm_ascend.vllm_ascend_C")
+    return torch.ops._C_ascend
 
-    return torch.ops._C_ascend._try_moon
+
+@pytest.fixture(scope="module")
+def moon(moon_ops):
+    if get_ascend_device_type() == AscendDeviceType.A5:
+        pytest.skip("Legacy Moon is not built on A5")
+    return moon_ops._try_moon
+
+
+@pytest.fixture(scope="module")
+def device_ops(moon_ops):
+    if not get_current_hardware_profile().supports_moon_sampling(torch.npu.get_device_name()):
+        pytest.skip("Unsupported Moon device")
+    return moon_ops
 
 
 def assert_same_bits(out, ref):
@@ -28,10 +43,8 @@ def assert_same_bits(out, ref):
 
 
 @torch.inference_mode()
-def test_device_recovery(moon):
-    if not get_current_hardware_profile().supports_moon_sampling(torch.npu.get_device_name()):
-        pytest.skip("Device recovery targets Ascend 910B3 or 910_9382")
-    op = torch.ops._C_ascend._moon_device
+def test_device_recovery(device_ops):
+    op = device_ops._moon_device
     logits, k, p = inputs(4)
     logits[0].zero_()
     logits[1].fill_(-torch.inf)
@@ -52,11 +65,30 @@ def test_device_recovery(moon):
     assert_same_bits(logits, original)
 
 
+@pytest.mark.parametrize("with_p", [False, True])
 @torch.inference_mode()
-def test_wide_replay_with_changing_requests(moon):
-    if not get_current_hardware_profile().supports_moon_sampling(torch.npu.get_device_name()):
-        pytest.skip("Wide replay targets Ascend 910B3 or 910_9382")
-    op = torch.ops._C_ascend._moon_wide
+def test_wide_ties_and_per_row_probabilities(device_ops, with_p):
+    logits, k, p = inputs(8)
+    k.copy_(torch.tensor([20, 31, 32, 40, 50, 64, 100, 128], dtype=torch.int32))
+    p.copy_(torch.tensor([0.95, 1 / 3, 1.0, 0.04, 0.7, 0.5, 0.9, 0.5], dtype=torch.float32))
+    probabilities = p if with_p else None
+    for count, value in (
+        (192, 0.0),
+        (4097, 0.0),
+        (4097, -2e30),
+    ):
+        logits.fill_(-torch.inf)
+        logits[:, :count] = value
+        original = logits.clone()
+        ref = apply_top_k_top_p(original.clone(), k=k, p=probabilities)
+        out, _ = device_ops._moon_wide(logits, k, probabilities)
+        assert_same_bits(out, ref)
+        assert_same_bits(logits, original)
+
+
+@torch.inference_mode()
+def test_wide_replay_with_changing_requests(device_ops):
+    op = device_ops._moon_wide
     logits, k, p = inputs(8)
     k.fill_(40)
     for _ in range(3):
@@ -68,11 +100,12 @@ def test_wide_replay_with_changing_requests(moon):
 
     keys = torch.tensor([20, 31, 32, 40, 50, 64, 100, 128], dtype=torch.int32)
     generator = torch.Generator().manual_seed(355)
-    for i, probability in enumerate([0.95, 1 / 3, 1.0, 0.04] * 2):
+    probabilities = torch.tensor([0.95, 1 / 3, 1.0, 0.04] * 2, dtype=torch.float32)
+    for i in range(8):
         logits.copy_(torch.randn(logits.shape, generator=generator))
         logits[0, :192] = 12
         k.copy_(keys.roll(i))
-        p.fill_(probability)
+        p.copy_(probabilities.roll(i))
         original = logits.clone()
         graph.replay()
         ref = apply_top_k_top_p(original.clone(), k=k, p=p)
@@ -163,12 +196,13 @@ def test_capture_routes_to_stock(moon):
 
 
 @pytest.mark.parametrize("op_name", ["_try_moon", "_moon_device", "_moon_wide"])
-def test_per_row_fp32_boundary(moon, op_name):
+def test_per_row_fp32_boundary(request, op_name):
+    moon = (
+        request.getfixturevalue("moon")
+        if op_name == "_try_moon"
+        else getattr(request.getfixturevalue("device_ops"), op_name)
+    )
     logits, k, p = fp32_boundary_inputs(-torch.inf)
-    if op_name != "_try_moon":
-        if not get_current_hardware_profile().supports_moon_sampling(torch.npu.get_device_name()):
-            pytest.skip("Device recovery targets Ascend 910B3 or 910_9382")
-        moon = getattr(torch.ops._C_ascend, op_name)
     if op_name == "_moon_wide":
         # Route through Wide without changing the sensitive K20 row.
         k[3] = 40
