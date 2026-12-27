@@ -366,16 +366,18 @@
 #   3. `vllm.model_executor.models.config.Qwen4ExpForConditionalGenerationConfig.verify_and_update_config`
 #    Why:
 #       vLLM 0.35.0 rejects every Qwen4Exp speculative method except native MTP
-#       and n-gram, before the Ascend DFlash2 drafter can be initialized.
+#       and n-gram, before Ascend DFlash2 or DSpark drafters can be initialized.
 #    How:
-#       Suppress only that exact rejection for a DFlash2DraftModel draft using
-#       the dflash method. Other drafts and all other validation errors retain
-#       upstream behavior.
+#       On vLLM 0.35.0 only, suppress that exact rejection for DFlash2DraftModel
+#       (`dflash`) or single-stage Qwen3DSparkModel (`dspark` with
+#       `aux_hidden_state="hc_mix"` in the draft checkpoint config). Other
+#       drafts and all other validation errors retain upstream behavior; vLLM
+#       main installs no patch here.
 #    Related PR (if no, explain why):
 #       https://github.com/vllm-project/vllm/pull/72364
 #    Future Plan:
 #       Remove this wrapper when support for vLLM 0.35.0 ends. Upstream main
-#       already accepts DFlash on out-of-tree platforms.
+#       already accepts DFlash and DSpark on out-of-tree platforms.
 #
 # ** 22. File: platform/patch_torch_utils.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

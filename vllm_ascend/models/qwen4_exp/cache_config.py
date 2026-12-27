@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from typing import Final
 
 import regex as re
+import torch
 from vllm.config import VllmConfig
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv, round_up
@@ -18,6 +19,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheSpec,
     KVCacheTensor,
+    KVQuantMode,
     MambaSpec,
     MLAAttentionSpec,
 )
@@ -29,7 +31,7 @@ from vllm_ascend.core.kv_cache_compat import (
     UniformTypeKVCacheSpecs,
     get_group_layer_layouts,
 )
-from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, get_kv_cache_compression_ratio
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_PAGE_SIZE
 
 QWEN4_EXP_MODEL_TYPES: Final = ("qwen4_exp", "qwen4_exp_text", "qwen4_exp_mtp")
@@ -55,6 +57,20 @@ def is_qwen4_exp_model(vllm_config: VllmConfig) -> bool:
     return model_type in QWEN4_EXP_MODEL_TYPES
 
 
+def _is_valid_draft_attention_spec(spec: KVCacheSpec) -> bool:
+    if not isinstance(spec, AttentionSpec) or isinstance(spec, CircularBufferSpec):
+        return False
+    if not isinstance(spec, MLAAttentionSpec):
+        return True
+    return (
+        isinstance(spec, AscendMLAAttentionSpec)
+        and spec.mla_cache_layout is not None
+        and spec.kv_lora_rank is not None
+        and spec.qk_rope_head_dim is not None
+        and 0 < spec.kv_lora_rank + spec.qk_rope_head_dim <= spec.head_size
+    )
+
+
 def _classify_spec(layer_name: str, spec: KVCacheSpec, is_draft: bool = False) -> str | None:
     if isinstance(spec, HiddenStateCacheSpec):
         return HIDDEN
@@ -66,7 +82,7 @@ def _classify_spec(layer_name: str, spec: KVCacheSpec, is_draft: bool = False) -
         and get_kv_cache_compression_ratio(spec) > 1
     ):
         return QSA_COMPRESSED
-    if is_draft and isinstance(spec, AttentionSpec):
+    if is_draft and _is_valid_draft_attention_spec(spec):
         return DRAFT
     if (
         layer_name.endswith(_QSA_ROLE_SUFFIXES[QSA_MAIN])
@@ -138,7 +154,7 @@ def _collect_qwen4_role_members(
     qsa_owner_names = {f"{source}{suffix}" for source in raw_qsa_sources for suffix in _QSA_ROLE_SUFFIXES.values()}
     missing_member_specs: list[str] = []
     for group_id, group in enumerate(kv_cache_groups):
-        is_draft = getattr(group, "is_eagle_group", False)
+        is_draft = getattr(group, "is_eagle_group", False) or getattr(group, "draft_prefix_only", False)
         manager_config = getattr(group, "manager_config", None)
         is_dflash_window = False
         if manager_config is not None:
@@ -406,6 +422,24 @@ def _merge_mamba_state_groups(
     return result
 
 
+def _can_overlay_draft_slot(spec: KVCacheSpec, stride: int) -> bool:
+    assert isinstance(spec, AttentionSpec)
+    if (
+        isinstance(spec, MLAAttentionSpec)
+        or spec.dtype not in (torch.float16, torch.bfloat16)
+        or spec.page_size_padded is not None
+        or spec.state_content_bytes is not None
+        or spec.kv_quant_mode != KVQuantMode.NONE
+        or spec.page_size_bytes > stride
+        or spec.block_size % GBSA_PAGE_SIZE != 0
+    ):
+        return False
+    # Unpadded dense pages split evenly across 128-token kernel sub-pages;
+    # require each sub-page stride to stay element-aligned for spec.dtype.
+    kernel_pages = spec.block_size // GBSA_PAGE_SIZE
+    return stride % (kernel_pages * get_dtype_size(spec.dtype)) == 0
+
+
 def _get_qwen4_exp_cache_slots(
     kv_cache_groups: list[KVCacheGroupSpec],
 ) -> list[tuple[int, list[str]]]:
@@ -459,9 +493,23 @@ def _get_qwen4_exp_cache_slots(
             max(private_gdn_pages),
             max_qsa_main_stride,
         )
-    for role in (QSA_RAW, QSA_COMPRESSED, PLE, HIDDEN, DRAFT):
+    for role in (QSA_RAW, QSA_COMPRESSED, PLE, HIDDEN):
         for layer_name, spec in role_members[role]:
             slots.append((spec.page_size_bytes, [layer_name]))
+    for layer_name, spec in role_members[DRAFT]:
+        group_id = owner_group_ids[layer_name]
+        for stride, names, groups in shared_slots:
+            if group_id not in groups and _can_overlay_draft_slot(spec, stride):
+                names.append(layer_name)
+                groups.add(group_id)
+                break
+        else:
+            page_size = spec.page_size_bytes
+            names = [layer_name]
+            slots.append((page_size, names))
+            if not isinstance(spec, MLAAttentionSpec):
+                shared_slots.append((page_size, names, {group_id}))
+                shared_slots.sort(key=lambda slot: slot[0])
     return slots
 
 
@@ -515,10 +563,10 @@ def get_qwen4_exp_kv_cache_groups(
 
     compact_specs = kv_cache_spec.copy()
     strip_padding = is_qwen4_exp_model(vllm_config)
+    qsa_names = set.union(*owners)
     if strip_padding:
         # Keep QSA kernel pages, raw rings, and Mamba (GDN/PLE) specs compact
         # so GDN overlays onto QSA main slots whenever its real page fits.
-        qsa_names = set.union(*owners)
         for name, spec in list(compact_specs.items()):
             if name not in qsa_names and _classify_spec(name, spec, getattr(spec, "is_draft", False)) not in (
                 PLE,
@@ -529,7 +577,9 @@ def get_qwen4_exp_kv_cache_groups(
             assert isinstance(spec, (AttentionSpec, MambaSpec))
             if spec.page_size_padded is not None:
                 compact_specs[name] = replace(spec, page_size_padded=None)
-    draft_specs = {name: spec for name, spec in kv_cache_spec.items() if getattr(spec, "is_draft", False)}
+    draft_specs = {
+        name: spec for name, spec in kv_cache_spec.items() if name not in qsa_names and getattr(spec, "is_draft", False)
+    }
     target_specs = {name: spec for name, spec in kv_cache_spec.items() if name not in draft_specs}
     groups = get_default_groups(vllm_config, _align_bucket(target_specs))
     if draft_specs:

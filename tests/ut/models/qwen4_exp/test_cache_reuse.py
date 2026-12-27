@@ -18,6 +18,7 @@ from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
     LegacyMambaSpec,
+    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
@@ -231,17 +232,33 @@ def test_common_planner_rejects_unsupported_qwen_state(unsupported):
         plan_layerwise_cache_reuse(config, runtime)
 
 
-def test_draft_state_stays_resident():
+@pytest.mark.parametrize(
+    ("draft_names", "draft_spec"),
+    [
+        (["model.mtp.0.linear_attn"], None),
+        (
+            ["draft_model.layers.0.self_attn.attn", "draft_model.layers.1.self_attn.attn"],
+            SlidingWindowSpec(
+                block_size=128, num_kv_heads=1, head_size=64, dtype=torch.bfloat16, sliding_window=2048, is_draft=True
+            ),
+        ),
+        (
+            ["draft_model.layers.0.self_attn.attn", "draft_model.layers.1.self_attn.attn"],
+            FullAttentionSpec(block_size=256, num_kv_heads=1, head_size=64, dtype=torch.bfloat16, is_draft=True),
+        ),
+    ],
+    ids=["mamba", "sliding_draft", "full_draft"],
+)
+def test_draft_state_stays_resident(draft_names, draft_spec):
     groups = _groups()
-    draft_name = "model.mtp.0.linear_attn"
-    groups.append(KVCacheGroupSpec([draft_name], groups[2].kv_cache_spec))
+    groups.append(KVCacheGroupSpec(draft_names, groups[2].kv_cache_spec if draft_spec is None else draft_spec))
     runtime = _runtime()
     cost = get_qwen4_exp_pool_bytes_per_block(groups)
     config = get_qwen4_exp_kv_cache_config(runtime, groups, 3 * cost)
     layout = plan_layerwise_cache_reuse(config, runtime)
     assert layout is not None
-    assert draft_name not in layout.reused_cache_names
-    assert layout.draft_entry_names == {draft_name}
+    assert set(draft_names).isdisjoint(layout.reused_cache_names)
+    assert layout.draft_entry_names == set(draft_names)
 
 
 def test_unregistered_model_keeps_native_placement():
