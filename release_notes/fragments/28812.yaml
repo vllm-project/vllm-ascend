@@ -1,0 +1,4 @@
+pr: 28812
+entries:
+  - category: bugfix
+    text: Hybrid models using INT8 KV cache with a sliding-window DFlash draft can now cache more tokens at the same memory budget on compatible LBHNC and LBNHC layouts.
