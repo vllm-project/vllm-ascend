@@ -357,6 +357,20 @@ def test_ple_wrap_transposes_dim_first_state(monkeypatch: pytest.MonkeyPatch) ->
     assert conv_state.untyped_storage().data_ptr() == state.untyped_storage().data_ptr()
 
 
+def test_ple_checkpoint_uses_channel_first_view(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm.models.qwen4_exp.amd import ple_layer
+
+    ple.patch_upstream_ple_short_conv()
+    export = Mock()
+    monkeypatch.setattr(ple.MambaPrefillCheckpointExporter, "export", export)
+    state = torch.zeros(3, 14, 4)[:, -12:]
+    ple_layer.MambaPrefillCheckpointExporter(state_len=9).export(Mock(), conv_state=state)
+    view = export.call_args.kwargs["conv_state"]
+    assert view.shape == (3, 4, 12)
+    view[1, 2, 8] = 1
+    assert state[1, 8, 2] == 1
+
+
 def test_ple_wrap_is_a_noop_without_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
     updates: list[bool] = []
     monkeypatch.setattr(ple, "_get_allow_internal_format", lambda: True)
