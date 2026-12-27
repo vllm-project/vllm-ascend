@@ -795,68 +795,95 @@ def test_bind_ascend_kv_caches_shares_layer_views_for_copy_and_transfer():
     assert raw["layer.0"] is page
 
 
-@pytest.mark.parametrize("shared_planes", [True, False])
-def test_shared_gqa_planes_require_matching_manager_ranges(shared_planes):
+@pytest.mark.parametrize(
+    "layer_aware,padding,full_layer_aware,expect_planes",
+    [
+        pytest.param(True, 0, None, True, id="gemma-swa"),
+        pytest.param(False, 0, None, False, id="ordinary-swa"),
+        pytest.param(True, 16, None, False, id="gemma-padded-swa"),
+        pytest.param(True, 0, True, True, id="shared-compatible"),
+        pytest.param(True, 0, False, False, id="shared-incompatible"),
+    ],
+)
+def test_gqa_planned_and_bound_planes(layer_aware, padding, full_layer_aware, expect_planes):
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
+    from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionBackendImpl
     from vllm_ascend.attention.kv_cache_binding import (
-        KVCacheViewMixin,
         bind_ascend_kv_caches,
         bound_component_planes,
+        resolve_connector_kv_caches,
     )
     from vllm_ascend.attention.kv_cache_interface import AscendGQASpec
-
-    class Backend(KVCacheViewMixin):
-        @staticmethod
-        def get_dense_kv_cache_layout(spec, layout):
-            return "planes" if spec.contiguous_cache_components else "page"
+    from vllm_ascend.attention.kv_cache_layout import plan_component_layouts
 
     class Layer:
-        def __init__(self, name, page):
+        def __init__(self, name, page, use_fia):
             self.layer_name = name
             self.kv_cache = page
+            self.impl = AscendAttentionBackendImpl.__new__(AscendAttentionBackendImpl)
+            self.impl.sliding_window = 16 if name == "swa" else None
+            self.impl._use_layer_aware_fia_graph_replay = use_fia
 
         def get_attn_backend(self):
-            return Backend
+            return AscendAttentionBackend
 
         def bind_kv_cache(self, views):
             self.kv_cache = views
 
-    # Gemma 31B TP4 geometry scaled down. One sliding block aliases two
-    # full-attention kernel blocks per scheduler block, both in LBNHC.
-    raw = torch.zeros(3, 2, 4, 4, 8, dtype=torch.bfloat16)
-    pages = {"swa": raw.view(3, 4, 4, 16).transpose(1, 2), "full": raw.view(6, 4, 1, 32).transpose(1, 2)}
-    groups = []
-    for name, block_size, heads, dim in (("swa", 4, 4, 8), ("full", 8, 1, 16)):
-        spec = AscendGQASpec(
-            block_size=block_size,
-            num_kv_heads=heads,
-            head_size=dim,
-            dtype=raw.dtype,
-            contiguous_cache_components=name == "swa" or shared_planes,
-        )
-        groups.append(SimpleNamespace(layer_names=[name], kv_cache_specs={name: spec}))
+    # Scaled Gemma geometry. One sliding block can alias two full-attention
+    # kernel blocks per scheduler block. Disable PA to isolate the FIA policy.
+    swa = AscendGQASpec(block_size=4, num_kv_heads=4, head_size=8, dtype=torch.bfloat16)
+    if padding:
+        from dataclasses import replace
+
+        swa = replace(swa, page_size_padded=swa.page_size_bytes + padding)
+    raw = torch.zeros(3, swa.page_size_bytes // swa.dtype.itemsize, dtype=swa.dtype)
+    content = swa.real_page_size_bytes // swa.dtype.itemsize
+    pages = {"swa": raw[:, :content].view(3, 4, 4, 16).transpose(1, 2)}
+    context = {"swa": Layer("swa", pages["swa"], layer_aware)}
+    configs = {"swa": SlidingWindowManager.layer_config(swa, sliding_window=16)}
+    if full_layer_aware is not None:
+        full = AscendGQASpec(block_size=8, num_kv_heads=1, head_size=16, dtype=raw.dtype)
+        pages["full"] = raw.view(6, 4, 1, 32).transpose(1, 2)
+        context["full"] = Layer("full", pages["full"], full_layer_aware)
+        configs["full"] = FullAttentionManager.layer_config(full)
+    runtime = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context=context),
+        model_config=SimpleNamespace(runner_type="generate"),
+        speculative_config=object(),
+    )
+    planned = plan_component_layouts(runtime, configs)
+    requested = layer_aware and not padding
+    assert planned["swa"].spec.contiguous_cache_components is requested
+    if full_layer_aware is not None:
+        assert planned["full"].spec.contiguous_cache_components is full_layer_aware
+    groups = [SimpleNamespace(layer_names=[name], kv_cache_specs={name: cfg.spec}) for name, cfg in planned.items()]
     config = SimpleNamespace(
         num_blocks=3,
         kv_cache_layout=KVCacheLayout.LBNHC,
         kv_cache_groups=groups,
         kv_cache_tensors=[SimpleNamespace(offset=0, layer_stride=raw.nbytes, layers=[name]) for name in pages],
     )
-    context = {name: Layer(name, page) for name, page in pages.items()}
     copies = {}
     bind_ascend_kv_caches(context, config, record_copy_views=copies)
+    transfers = resolve_connector_kv_caches(pages, context)
+    assert planned["swa"].spec.contiguous_cache_components is requested
     for group in groups:
         name = group.layer_names[0]
         layer = context[name]
         planes = bound_component_planes(layer, pages[name], group.kv_cache_specs[name])
-        if not shared_planes:
+        assert transfers[name] is layer.kv_cache
+        if not expect_planes:
+            assert name not in copies
             assert planes is None
             assert all(not part.is_contiguous() for part in layer.kv_cache)
             continue
         assert planes is layer.kv_cache
         assert copies[name] is planes
         assert all(part.is_contiguous() for part in planes)
-    if shared_planes:
+    if full_layer_aware and expect_planes:
         k, v = context["swa"].kv_cache
         k[1].fill_(1)
         v[1].fill_(2)

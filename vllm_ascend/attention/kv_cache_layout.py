@@ -1,6 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
-"""Plan component order before grouping and validate Core's physical page geometry."""
+"""Layout contracts across the lifetime of an Ascend KV cache.
+
+* Planning: KVCacheSpec describes storage requirements and KVCacheGroup
+  describes manager policy. A request for contiguous components can still
+  be constrained by shared backing.
+* Allocation: KVCacheTensor assigns byte ranges and layer offsets.
+  KVCacheLayout describes axis order, not whether components form planes.
+* Execution: attention uses the views bound to the layer. Block copies use
+  bound_component_planes for verified planes and Core pages otherwise.
+* Transfer: resolve_connector_kv_caches validates transfer views against
+  the current allocation. Kernel views can have a different axis order.
+"""
 
 from dataclasses import replace
 

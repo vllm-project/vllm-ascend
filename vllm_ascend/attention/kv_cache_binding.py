@@ -189,7 +189,13 @@ def resolve_connector_kv_caches(
 
 
 def bound_component_planes(layer: Any, page: torch.Tensor, spec: KVCacheSpec) -> KVCacheComponentPlanes | None:
-    """Validate the declared physical planes against the current Core allocation."""
+    """Return the actual device planes for this allocation, or None.
+
+    Runtime consumers must use the bound views, never the spec's planning
+    preference. Block copies use this result to select planes or raw pages.
+    Connectors use resolve_connector_kv_caches for both planes and page-local
+    views, including backend-specific transfer views.
+    """
     if getattr(spec, "store_on_host", False):
         return None
     # MiniMax binds transposed kernel views while retaining the physical planes.

@@ -37,7 +37,12 @@ _MultiComponentBase: Any = getattr(kvi, "MultiComponentSpec", object)
 
 @dataclass(frozen=True, kw_only=True)
 class AscendGQASpec(kvi.AttentionSpec, _MultiComponentBase):  # type: ignore[misc]
-    """Each kernel page stores all K heads followed by all V heads."""
+    """Dense GQA with page-local K/V or whole-layer K and V planes.
+
+    ``contiguous_cache_components`` requests planes during planning. It does
+    not describe the final allocation. Binding can fall back to page-local
+    K/V when physical strides or shared slots prevent safe plane access.
+    """
 
     contiguous_cache_components: bool = False
     if hasattr(kvi, "MultiComponentSpec"):
