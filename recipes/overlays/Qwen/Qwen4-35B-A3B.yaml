@@ -85,7 +85,9 @@ hardware_opt_in_features:
     - tool_calling
 presets:
   ascend_910b_measured:
-    label: "Measured config - single-node TP2 + EP (MTP, W4A8)"
+    label: 1 node Colocated 1024K
+    description: >-
+      One 910B host (64GB × 8 NPUs), colocated Prefill and Decode; mtp speculative decoding with 3 draft tokens.
     hardware: ascend_910b
     strategy: single_node_tp
     default: true
@@ -98,8 +100,20 @@ presets:
         spec_decoding: true
     env:
       ASCEND_RT_VISIBLE_DEVICES: '0,1'
+    runbook: |
+      Measured on Atlas 800I A2 with `quay.io/ascend/vllm-ascend:nightly-main`
+
+      ## Deployment
+
+      Start one engine on Atlas 800I A2 with `vllm serve` and the preset args; the API listens on port 8000. Wait for the HTTP health check to answer before sending requests.
+
+      ## Config rationale
+
+      Prefill and decode share 1 node(s): one engine per node. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 1048576 `--speculative-config` runs `mtp` with 3 draft tokens.
   ascend_910b_bf16_measured:
-    label: "Measured config - single-node TP2 + EP (MTP, BF16)"
+    label: 1 node Colocated 1024K
+    description: >-
+      One 910B host (64GB × 8 NPUs), colocated Prefill and Decode; mtp speculative decoding with 3 draft tokens.
     hardware: ascend_910b
     strategy: single_node_tp
     variants: [bf16]
@@ -111,8 +125,21 @@ presets:
         spec_decoding: true
     env:
       ASCEND_RT_VISIBLE_DEVICES: '0,1'
+    runbook: |
+      Measured on Atlas 800I A2 with `quay.io/ascend/vllm-ascend:nightly-main`
+
+      ## Deployment
+
+      Start one engine on Atlas 800I A2 with `vllm serve` and the preset args; the API listens on port 8000. Wait for the HTTP health check to answer before sending requests.
+
+      ## Config rationale
+
+      Prefill and decode share 1 node(s): one engine per node. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 1048576 `--speculative-config` runs `mtp` with 3 draft tokens.
   a3_single_node:
-    label: A3 single service (W4A8C8, TP2)
+    label: 1 node Colocated 1024K
+    description: >-
+      One 910C host (64GB × 16 NPUs), colocated Prefill and Decode, topo TP2; mtp speculative decoding with 3 draft
+      tokens.
     hardware: ascend_910c
     strategy: single_node_tp
     tp: 2
@@ -189,12 +216,21 @@ presets:
       revision: a11c6e82cd8d9f203d703f2a0daba670a4b3425f
   # shared_node splits the full host in half. Use explicit, disjoint device
   # lists and point both role endpoints at the same host instead.
+    runbook: |
+      Measured on Atlas 800I A3 with `quay.io/ascend/vllm-ascend:nightly-main-a3`
+
+      ## Deployment
+
+      Start one engine on Atlas 800I A3 with `vllm serve` and the preset args; the API listens on port 18440. Wait for the HTTP health check to answer before sending requests.
+
+      ## Config rationale
+
+      Prefill and decode share 1 node(s): TP2. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 1048576 `--speculative-config` runs `mtp` with 3 draft tokens.
   ascend_910c_pd:
-    label: A3 W4A8C8 direct 1P1D (one host, PP2 Prefill + DP2 Decode)
+    label: 2 nodes PD 132K
     description: >-
-      Run Prefill (PP2/TP1/DP1) on NPUs 0,1 and Decode (DP2/TP1/PP1)
-      on NPUs 2,3 of one A3 host. Set PREFILL_NODE_1 and DECODE_NODE_1 to the
-      same service IP.
+      Prefill: 1 host, topo TP1 × PP2; Decode: 1 host, topo TP1 × DP2 (2 per host). 910C hosts (64GB × 16 NPUs each);
+      mtp speculative decoding with 3 draft tokens.
     hardware: ascend_910c
     strategy: pd_cluster
     variants: [ascend_w4a8c8]
@@ -364,8 +400,14 @@ presets:
             MooncakeConnectorV2:
               kv_buffer_device: npu
               kv_port: '33480'
-    runbook: |-
-      Run both workers on one A3 host even if the page counts two nodes.
+    runbook: |
+      Measured on Atlas 800I A3 with `quay.io/ascend/vllm-ascend:nightly-main-a3`
+
+      ## Deployment
+
+      Start 1 Prefill host(s) and 1 Decode host(s) on Atlas 800I A3. Prefill serves HTTP on port 18347 and Decode on port 18348. Only the first rank on each host serves HTTP; additional ranks run headless (rank start 1, HTTP port unused). Wait until every port answers, then on the proxy host run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` and start the proxy on port 18510.
+
+      Run both workers on one 910C host even if the page counts two nodes.
       In Endpoints, set `PREFILL_NODE_1` and `DECODE_NODE_1` to the same
       reachable service IP and `IFACE_NAME` to its data network interface.
       Use NPUs 0,1 for Prefill (PP2/TP1/DP1) and NPUs 2,3 for Decode (DP2/TP1/PP1).
@@ -391,8 +433,15 @@ presets:
            -H 'Content-Type: application/json' \
            -d '{"model":"Qwen4-35B-A3B-C8","messages":[{"role":"user","content":"Hello"}],"max_tokens":32}'
          ```
+
+      ## Config rationale
+
+      Prefill: 1 host, topo TP1 × PP2; Decode: 1 host, topo TP1 × DP2. `--kv-cache-dtype` is auto and `kv_offload` is off; `--max-model-len` is 135168 `--speculative-config` runs `mtp` with 3 draft tokens.
   a5_single_node:
-    label: 950DT single service (W4A8C8-MXFP, TP1)
+    label: 1 node Colocated 128K
+    description: >-
+      One 950DT host (96GB × 8 NPUs), colocated Prefill and Decode; mxfp8 KV cache; mtp speculative decoding with 3
+      draft tokens.
     hardware: ascend_950dt
     strategy: single_node_tp
     variants: [ascend_a5_w4a8c8_mxfp]
@@ -432,11 +481,21 @@ presets:
       revision: a11c6e82cd8d9f203d703f2a0daba670a4b3425f
   # shared_node splits the full host in half. Use explicit, disjoint device
   # lists and point both role endpoints at the same host instead.
+    runbook: |
+      Measured on 950DT with `quay.io/ascend/vllm-ascend:nightly-main-a5`
+
+      ## Deployment
+
+      Start one engine on 950DT with `vllm serve` and the preset args; the API listens on port 8062. Wait for the HTTP health check to answer before sending requests.
+
+      ## Config rationale
+
+      Prefill and decode share 1 node(s): one engine per node. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 131072 `--speculative-config` runs `mtp` with 3 draft tokens.
   ascend_950dt_pd:
-    label: 950DT W4A8C8 MXFP8 direct 1P1D (one host)
+    label: 2 nodes PD 140K
     description: >-
-      Run Prefill on NPU 2 and Decode on NPU 3 of one 950DT host.
-      Set PREFILL_NODE_1 and DECODE_NODE_1 to the same service IP.
+      Prefill: 1 host; Decode: 1 host. 950DT hosts (96GB × 8 NPUs each); mxfp8 KV cache; mtp speculative decoding with
+      2 draft tokens.
     hardware: ascend_950dt
     strategy: pd_cluster
     variants: [ascend_a5_w4a8c8_mxfp]
@@ -537,7 +596,13 @@ presets:
             MooncakeConnectorV2:
               kv_buffer_device: npu
               kv_port: '32100'
-    runbook: |-
+    runbook: |
+      Measured on 950DT with `quay.io/ascend/vllm-ascend:nightly-main-a5`
+
+      ## Deployment
+
+      Start 1 Prefill host(s) and 1 Decode host(s) on 950DT. Prefill serves HTTP on port 8111 and Decode on port 8112. Only the first rank on each host serves HTTP; additional ranks run headless (rank start 1, HTTP port unused). Wait until every port answers, then on the proxy host run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` and start the proxy on port 8110.
+
       Run both workers on one 950DT host even if the page counts two nodes.
       In Endpoints, set `PREFILL_NODE_1` and `DECODE_NODE_1` to the same
       reachable service IP. Use NPU 2 for Prefill and NPU 3 for Decode (TP1 each).
@@ -563,13 +628,19 @@ presets:
            -H 'Content-Type: application/json' \
            -d '{"model":"Qwen4-35B-A3B-W4A8C8-PLE-MXFP8","messages":[{"role":"user","content":"Hello"}],"max_tokens":32}'
          ```
+
+      ## Config rationale
+
+      Prefill: 1 host, topo TP1; Decode: 1 host, topo TP1. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 143360 `--speculative-config` runs `mtp` with 2 draft tokens.
 variants:
   ascend_w4a8:
     model_id: Eco-Tech/Qwen4-35B-A3B-w4a8-mtp
     hub: modelscope
     precision: int4
     vram_minimum_gb: 48
-    label: W4A8 (Ascend 910B)
+    label: W4A8 (Ascend)
+    description: >-
+      Quantized W4A8 checkpoint for 910B. https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8-mtp
     supported_hardware: [ascend_910b]
     supported_frontends: [python]
     supported_features: [reasoning, tool_calling, spec_decoding]
@@ -614,7 +685,9 @@ variants:
     hub: modelscope
     precision: int4
     vram_minimum_gb: 48
-    label: W4A8C8 (Ascend 910C)
+    label: W4A8C8 (Ascend)
+    description: >-
+      Quantized W4A8C8 checkpoint for 910C. https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8c8
     supported_hardware: [ascend_910c]
     supported_frontends: [python]
     tp: 1
@@ -679,7 +752,9 @@ variants:
   ascend_a5_w4a8c8_mxfp:
     model_id: Eco-Tech/Qwen4-35B-A3B-w4a8c8-mxfp
     hub: modelscope
-    label: W4A8C8-MXFP (Ascend 950DT)
+    label: W4A8C8 MXFP (Ascend)
+    description: >-
+      Quantized W4A8C8 MXFP checkpoint for 950DT. https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8c8-mxfp
     precision: mxfp4
     vram_minimum_gb: 48
     supported_hardware: [ascend_950dt]
