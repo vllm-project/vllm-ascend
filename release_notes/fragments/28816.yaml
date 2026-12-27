@@ -1,0 +1,9 @@
+pr: 28816
+entries:
+  - category: performance
+    text: >-
+      On Ascend A3 with TP2, DP1, `enable_shared_expert_dp` and
+      `multistream_overlap_shared_expert`, INT8 shared experts can now run
+      earlier during AllToAll prefill. For Qwen4-35B-A3B W4A8C8 at concurrency
+      one, two within-service comparisons measured 1.33% and 1.69% lower
+      time to first token. Separate service restarts showed no consistent gain.
