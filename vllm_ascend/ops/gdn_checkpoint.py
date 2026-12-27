@@ -259,6 +259,9 @@ def run_gdn_checkpoint_prefill(layer, metadata, raw_qkv, q, k, v, g, beta, initi
         # TODO(vllm-ascend): Remove this version gate when v0.36.0 support ends;
         # upstream vllm commit 60d79086 added the optional `trackers` argument to
         # MambaPrefillCheckpointExporter.export on main.
+        # Ascend's GDN kv_cache holds only (conv_state, ssm_state) unless
+        # ReplaySSM rings/trackers are allocated, so kv_cache[-1] is a tracker
+        # buffer only when the cache has more than two entries.
         layer._checkpoint_exporter.export(
             checkpoint,
             raw_qkv=raw_qkv,
