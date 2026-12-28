@@ -1,0 +1,6 @@
+pr: 29068
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a weight update failure on Ascend 950 when DeepSeek V4 or V4.1
+      loads device-resident E8M0 scales for dense layers with `deepseek_v4_fp8`.
