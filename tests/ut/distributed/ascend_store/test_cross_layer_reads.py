@@ -21,6 +21,9 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_trans
     KVCacheStoreLayerRecvingThread,
     LayerBatchBuilder,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
+    apply_layerwise_kv_cache_plan,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
     LayerBlockRange,
     LayerTransferTask,
@@ -91,7 +94,7 @@ def test_loop_packs_and_last_reader(fixed, packed, monkeypatch):
         assert plan.prefetch_layer_map[56] == (28, 54)
     expected = {i: (entry(i - 28),) for i in range(54, 82) if i - 28 not in fixed}
     assert plan.restore_entries == expected
-    native.kv_cache_tensors = list(plan.kv_cache_tensors)
+    worker_config = apply_layerwise_kv_cache_plan(native, config.kv_transfer_config, plan)
     sfa, indexer = GlmLoopTextConfig.get_ascend_mla_backends()
     layers = {}
     for name, spec in specs.items():
@@ -106,9 +109,13 @@ def test_loop_packs_and_last_reader(fixed, packed, monkeypatch):
         return torch.empty(size, dtype=torch.int8, device=device)
 
     monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", allocate)
-    raw = attn_utils.allocate_kv_cache_main(native, torch.device("cpu"), KVCacheLayout.LBNHC, [128] * len(groups))
+    raw = attn_utils.allocate_kv_cache_main(
+        worker_config, torch.device("cpu"), KVCacheLayout.LBNHC, [128] * len(groups)
+    )
     assert len(raw[entry(0)]) == (1 if packed else 2)
     assert [v.data_ptr() for v in raw[entry(0)]] == [v.data_ptr() for v in raw[entry(54)]]
+    for layer in (4, 56, 58):
+        assert [v.data_ptr() for v in raw[entry(layer)]] == [v.data_ptr() for v in raw[entry(2)]]
     assert len(slot) == 127
     assert sum(allocated) == plan.kv_cache_tensors[0].size
 
