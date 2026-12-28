@@ -1269,7 +1269,9 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
                 if not max_kv:
                     history.append(None)
                     continue
-                # Isolate each TND row from adjacent chunks in the same storage.
+                # FlashAttnMetadata can read past the end of a sliced length tensor (#25890).
+                # This has not been reproduced for cu_seqlens_kv, but even a contiguous row
+                # shares storage with other chunks. Clone to expose only this chunk's boundaries.
                 cu_kv = context.cu_seq_lens[i].clone()
                 history.append(flash.plan(cu_q, cu_kv, max_q, max_kv, mask_mode=0))
         return MLAPrefillPlans(flash.attention, current, history)
