@@ -1,0 +1,4 @@
+pr: 27633
+entries:
+  - category: bugfix
+    text: Fixed incorrect outputs after restoring packed QSA indexer keys from the native CPU KV cache when a block spans multiple kernel pages.
