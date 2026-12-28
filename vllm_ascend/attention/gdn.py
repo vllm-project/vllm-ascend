@@ -641,9 +641,18 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     and mixed_qkvz.dtype == hidden_states.dtype
                     and supports_gdn_prepare(mixed_qkvz, ba, qkv_size, local_v_heads, self.head_v_dim)
                 ):
-                    mixed_qkv, z, b, a, core_attn_out = fla_fused_gdn_prepare(
-                        mixed_qkvz, ba, qkv_size, local_v_heads, self.head_v_dim
-                    )
+                    if (
+                        getattr(self, "use_ascendc_prepare", False)
+                        and mixed_qkvz.dtype == ba.dtype == torch.bfloat16
+                        and num_tokens <= 65535
+                    ):
+                        mixed_qkv, z, b, a, core_attn_out = torch.ops.vllm_ascend.gdn_ascendc_prepare.default(
+                            mixed_qkvz, ba, local_v_heads
+                        )
+                    else:
+                        mixed_qkv, z, b, a, core_attn_out = fla_fused_gdn_prepare(
+                            mixed_qkvz, ba, qkv_size, local_v_heads, self.head_v_dim
+                        )
                 else:
                     mixed_qkv, z = mixed_qkvz.split([qkv_size, z_size], dim=-1)
                     z = z.reshape(num_tokens, -1, self.head_v_dim)

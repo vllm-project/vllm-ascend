@@ -1,0 +1,5 @@
+pr: 28154
+entries:
+  - category: performance
+    text: >-
+      Ascend 950 users can enable `enable_gdn_ascendc_prepare` in `--additional-config` with `--enforce-eager` to prepare compatible multi-token BF16 Qwen GDN projections in one AscendC launch. The option defaults to off.
