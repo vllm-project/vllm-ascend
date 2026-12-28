@@ -2020,6 +2020,67 @@ class TestKVPoolWorkerHelpers(unittest.TestCase):
                 result = cls.find_all_discontinuous_hit_positions(exists, positions, 6, token_len, 16)
                 self.assertEqual(result, expected)
 
+    def test_remove_reuses_lookup_key_expansion(self):
+        cls = self._make_worker_class()
+        worker = cls.__new__(cls)
+        worker.m_store = MagicMock()
+        with (
+            patch.object(worker, "_build_lookup_keys", return_value=(["base"], [0], [16])) as build_keys,
+            patch.object(worker, "_expand_lookup_keys_by_rank", return_value=["rank0", "rank1"]) as expand_keys,
+        ):
+            assert worker.remove(64, [b"h"], kv_cache_group_ids=[0], lazy=True)
+
+        build_keys.assert_called_once_with(64, [b"h"], 0)
+        expand_keys.assert_called_once_with(["base"], 0)
+        worker.m_store.remove.assert_called_once_with(["rank0", "rank1"], True)
+
+    def test_remove_skips_store_when_no_keys(self):
+        cls = self._make_worker_class()
+        worker = cls.__new__(cls)
+        worker.m_store = MagicMock()
+        with (
+            patch.object(worker, "_build_lookup_keys", return_value=([], [], [])),
+            patch.object(worker, "_expand_lookup_keys_by_rank", return_value=[]),
+        ):
+            assert worker.remove(0, [])
+
+        worker.m_store.remove.assert_not_called()
+
+    def test_remove_reports_missing_or_failing_backend(self):
+        cls = self._make_worker_class()
+        for mode in ("missing", "exception", "error-code"):
+            with self.subTest(mode=mode):
+                worker = cls.__new__(cls)
+                worker.m_store = MagicMock(spec=[] if mode == "missing" else None)
+                if mode == "exception":
+                    worker.m_store.remove.side_effect = RuntimeError("remove failed")
+                elif mode == "error-code":
+                    worker.m_store.remove.return_value = [1]
+                with (
+                    patch.object(worker, "_build_lookup_keys", return_value=(["base"], [0], [16])),
+                    patch.object(worker, "_expand_lookup_keys_by_rank", return_value=["rank0"]),
+                ):
+                    assert not worker.remove(64, [b"h"], kv_cache_group_ids=[0], lazy=True)
+
+    def test_remove_returns_false_only_when_no_key_is_removed(self):
+        cls = self._make_worker_class()
+        cases = [
+            ([0, 1], True),
+            ([1, 0], True),
+            ([1, 2], False),
+            ([0], False),  # A short response is invalid even though it contains a success.
+        ]
+        for results, expected in cases:
+            with self.subTest(results=results):
+                worker = cls.__new__(cls)
+                worker.m_store = MagicMock()
+                worker.m_store.remove.return_value = results
+                with (
+                    patch.object(worker, "_build_lookup_keys", return_value=(["base0", "base1"], [0, 0], [16, 16])),
+                    patch.object(worker, "_expand_lookup_keys_by_rank", return_value=["rank0", "rank1"]),
+                ):
+                    assert worker.remove(64, [b"h0", b"h1"], kv_cache_group_ids=[0], lazy=True) is expected
+
     def test_wait_for_layer_load_fallback_waits_for_reuse(self):
         cls = LayerwiseKVPoolWorker
         worker = cls.__new__(cls)

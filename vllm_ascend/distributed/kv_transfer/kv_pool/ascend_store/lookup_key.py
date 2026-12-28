@@ -20,6 +20,10 @@ from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import StoreLookupResult, TailKeyBoundary
 
+# Agent Hint owns a separate request/response channel so that keep-alive
+# lookups and explicit removes never interleave with normal prefix lookups.
+REMOVE_MSG = b"ascend_remove_v1"
+
 if TYPE_CHECKING:
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import BaseKVPoolWorker
 
@@ -64,7 +68,7 @@ def get_shared_groups(vllm_config, cache_config, *, store_tp: int | None = None)
         client.close()
 
 
-def get_zmq_rpc_path_lookup(vllm_config: VllmConfig) -> str:
+def get_zmq_rpc_path_lookup(vllm_config: VllmConfig, rpc_port_bias: int = 0) -> str:
     # NOTE: This isolates lookup IPC paths only. MooncakeConnector (V1) worker
     # handshake ports and MooncakeConnectorV2 scheduler control ports may still
     # overlap ports reserved by other workers or components. DP indices do not
@@ -81,16 +85,17 @@ def get_zmq_rpc_path_lookup(vllm_config: VllmConfig) -> str:
         logger.warning(
             "It is recommended to use the lookup_rpc_port, as the mooncake_rpc_port will be removed in the future."
         )
-    logger.debug("Base URL: %s, RPC Port: %s", base_url, rpc_port)
-    return f"ipc://{base_url}/lookup_rpc_port_{rpc_port}_dp_rank{dp_index}"
+    biased_rpc_port = int(rpc_port) + rpc_port_bias
+    logger.debug("Base URL: %s, RPC Port: %s", base_url, biased_rpc_port)
+    return f"ipc://{base_url}/lookup_rpc_port_{biased_rpc_port}_dp_rank{dp_index}"
 
 
 class LookupKeyClient:
-    def __init__(self, vllm_config: VllmConfig):
+    def __init__(self, vllm_config: VllmConfig, rpc_port_bias: int = 0):
         self.encoder = MsgpackEncoder()
         self.decoder = MsgpackDecoder(tuple[int, tuple[TailKeyBoundary, ...]])
         self.ctx = zmq.Context()  # type: ignore[attr-defined]
-        socket_path = get_zmq_rpc_path_lookup(vllm_config)
+        socket_path = get_zmq_rpc_path_lookup(vllm_config, rpc_port_bias)
         self.socket = make_zmq_socket(
             self.ctx,
             socket_path,
@@ -138,6 +143,43 @@ class LookupKeyClient:
         hit_length, boundaries = self.decoder.decode(resp)
         return StoreLookupResult(hit_length, boundaries)
 
+    def remove(
+        self,
+        token_len: int,
+        block_hashes: list[BlockHash],
+        kv_cache_group_ids: list[int] | None = None,
+        lazy: bool = False,
+    ) -> bool:
+        """Remove recoverable keys for the supplied prompt hashes.
+
+        Returns ``False`` when the closed socket cannot issue a request or the
+        worker reports an error. Removing stale Agent Hint offloads is best
+        effort and must not fail the scheduler step.
+        """
+        if self._closed:
+            return False
+
+        kv_cache_group_ids = kv_cache_group_ids or [0]
+        # Encode lazy and hashes as one tuple so the server can decode both
+        # from a single msgpack payload. MsgpackDecoder only interprets the
+        # first frame of a multi-frame sequence as the primary payload.
+        payload_frames = self.encoder.encode((lazy, [h.hex() for h in block_hashes]))
+        group_frames = self.encoder.encode(kv_cache_group_ids)
+        all_frames = [
+            REMOVE_MSG,
+            token_len.to_bytes(_LOOKUP_INT_BYTES_LEN, byteorder="big"),
+            *group_frames,
+            *payload_frames,
+        ]
+        try:
+            self.socket.send_multipart(all_frames, copy=False)
+            resp = self.socket.recv_multipart()
+        except zmq.ZMQError:  # type: ignore[attr-defined]
+            logger.exception("KV pool remove failed")
+            self.close()
+            return False
+        return bytes(resp[0]) == RESP_OK
+
     def reset(self) -> bool:
         """Ask rank 0 to drain queued puts, then ``remove_all(force=True)``."""
         self.socket.send(RESET_MSG)
@@ -180,11 +222,12 @@ class LookupKeyServer:
         self,
         pool_worker: BaseKVPoolWorker,
         vllm_config: VllmConfig,
+        rpc_port_bias: int = 0,
     ):
         self.decoder = MsgpackDecoder()
         self.encoder = MsgpackEncoder()
         self.ctx = zmq.Context()  # type: ignore[attr-defined]
-        socket_path = get_zmq_rpc_path_lookup(vllm_config)
+        socket_path = get_zmq_rpc_path_lookup(vllm_config, rpc_port_bias)
         self.socket = make_zmq_socket(
             self.ctx,
             socket_path,
@@ -239,6 +282,24 @@ class LookupKeyServer:
                                 result.hit_length,
                             )
                             response = self.encoder.encode((result.hit_length, result.tail_key_boundaries))
+                        elif msg_type == REMOVE_MSG:
+                            token_len = int.from_bytes(all_frames[1], byteorder="big")
+                            kv_group_ids = self.decoder.decode([all_frames[2]])
+                            lazy, hashes_str = self.decoder.decode(all_frames[3:])
+                            removed = self.pool_worker.remove(
+                                token_len,
+                                hashes_str,
+                                kv_group_ids,
+                                lazy=lazy,
+                            )
+                            logger.debug(
+                                "KV pool remove request token_len=%d groups=%s lazy=%s keys=%d",
+                                token_len,
+                                kv_group_ids,
+                                lazy,
+                                len(hashes_str),
+                            )
+                            response = [RESP_OK] if removed else [RESP_ERR]
                         elif msg_type == DESCRIBE_SHARED_GROUPS_MSG:
                             shared = self.pool_worker.shared_pool
                             if shared is None:

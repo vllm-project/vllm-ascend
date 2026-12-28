@@ -8,6 +8,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager, RSWAManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
@@ -18,6 +19,16 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
+from vllm_ascend.ascend_config import AgentHintConfig
+from vllm_ascend.core.agent_hint.session_aware_pooling_manager import (
+    PrefetchRequest,
+)
+from vllm_ascend.core.kv_cache_compat import (
+    RSWASpec,
+    SlidingWindowSpec,
+    UniformTypeKVCacheSpecs,
+    get_group_layout,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     resolve_backend,
 )
@@ -121,6 +132,7 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
             "discard_partial_chunks", True
         )
         self._unfinished_requests: dict[str, tuple[Request, list[list[int]]]] = {}
+        self._prefetch_req_metas: list[ReqMeta] = []
         self._newly_allocated_req_ids: set[str] = set()
         self._async_loading_req_ids: set[str] = set()
 
@@ -172,6 +184,26 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
         self.model_name = model_config.model.split("/")[-1]
 
         self.client: LookupKeyClient | None = None
+        self.client_spm: LookupKeyClient | None = None
+        self.client_spm_remove: LookupKeyClient | None = None
+
+    def get_lookup_client(self) -> LookupKeyClient:
+        """Lazily create or rebuild the scheduler's normal lookup socket."""
+        if self.client is None or self.client.closed:
+            self.client = LookupKeyClient(self.vllm_config)
+        return self.client
+
+    def get_spm_lookup_client(self) -> LookupKeyClient:
+        """Lazily create the dedicated keep-alive lookup socket."""
+        if self.client_spm is None or self.client_spm.closed:
+            self.client_spm = LookupKeyClient(self.vllm_config, rpc_port_bias=1)
+        return self.client_spm
+
+    def get_spm_remove_client(self) -> LookupKeyClient:
+        """Lazily create the dedicated Agent Hint remove socket."""
+        if self.client_spm_remove is None or self.client_spm_remove.closed:
+            self.client_spm_remove = LookupKeyClient(self.vllm_config, rpc_port_bias=2)
+        return self.client_spm_remove
 
     def _use_hybrid(self, vllm_config: VllmConfig, kv_cache_groups: Sequence[KVCacheGroup]) -> bool:
         return uses_hybrid_kv_cache(vllm_config.scheduler_config, kv_cache_groups)
@@ -647,6 +679,36 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
             hash_block_size=self.hash_block_size,
         )
 
+    def add_prefetch_request(self, prefetch_req: PrefetchRequest, matched_tokens: int) -> None:
+        """Add metadata for an SPM prefetch request."""
+        block_ids = prefetch_req.dest_block_ids
+        load_spec = LoadSpec(
+            vllm_cached_tokens=prefetch_req.vllm_cache_tokens,
+            kvpool_cached_tokens=matched_tokens,
+            can_load=True,
+            token_len=prefetch_req.token_len,
+        )
+        num_tokens_to_compute = prefetch_req.token_len
+        request_tracker = RequestTracker(
+            req_id=prefetch_req.request_id,
+            token_len=num_tokens_to_compute,
+            allocated_block_ids_by_group=normalize_block_ids_by_group(block_ids),
+            num_saved_tokens=0,
+        )
+        req_meta = ReqMeta.from_request_tracker(
+            request_tracker,
+            self.cache_transfer_granularity,
+            load_spec=load_spec,
+            skip_save=True,
+            block_hashes=prefetch_req.block_hashes,
+            discard_partial_chunks=self._discard_partial_chunks,
+            original_block_size=self.original_block_size,
+            hash_block_size=self.hash_block_size,
+            enable_partial_hash_hits=self.enable_partial_hash_hits,
+        )
+        if req_meta is not None:
+            self._prefetch_req_metas.append(req_meta)
+
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput, *, writeback_starts: dict[str, int] | None = None
     ) -> AscendConnectorMetadata:
@@ -753,6 +815,10 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
                     if req_meta is not None:
                         meta.add_request(req_meta)
 
+        for prefetch_meta in self._prefetch_req_metas:
+            meta.add_request(prefetch_meta)
+        self._prefetch_req_metas.clear()
+
         # Layerwise transfer uses the request tracker's block tables. Only
         # bulk transfer can consume and pin Core's standalone checkpoints.
         if self.use_layerwise:
@@ -835,6 +901,20 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
         """Update requests whose external loads have finished."""
         if connector_output.finished_recving:
             self._async_loading_req_ids.difference_update(connector_output.finished_recving)
+
+    def remove(
+        self,
+        token_len: int,
+        block_hashes: list[BlockHash],
+        lazy: bool = False,
+    ) -> None:
+        """Remove matching chunks from the external KV pool."""
+        self.get_spm_remove_client().remove(
+            token_len,
+            block_hashes,
+            self.kv_cache_group_ids,
+            lazy,
+        )
 
     def request_finished(
         self,
@@ -1088,8 +1168,9 @@ class KVPoolScheduler(BaseKVPoolScheduler):
             token_len = min(token_len, reuse_limit)
         if token_len < self.cache_transfer_granularity or num_computed_tokens >= token_len:
             return None
-        if self.client is None or self.client.closed:
-            self.client = LookupKeyClient(self.vllm_config)
+        self.get_lookup_client()
+        if AgentHintConfig.from_vllm_config(self.vllm_config).enabled:
+            self.get_spm_remove_client()
         kwargs = {}
         if self.shared_mtp_lookahead is not None:
             kwargs["draft_suffixes"] = draft_key_suffixes(request, self.hash_block_size, self.shared_mtp_lookahead)

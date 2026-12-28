@@ -2474,6 +2474,19 @@ class TestMemcacheBackendMethods(unittest.TestCase):
         self.assertIn("RuntimeError", error_log)
         self.assertIn("backend fail", error_log)
 
+    def test_remove(self):
+        for keys, result, lazy in (
+            (["k1", "k2", "k3"], [0, 0, 0], False),
+            (["k1", "k2"], [0, 0], True),
+        ):
+            with self.subTest(lazy=lazy):
+                b = self._make_backend()
+                ensure_initialized = MagicMock()
+                with patch.object(b, "ensure_initialized", ensure_initialized):
+                    b.store.remove_batch.return_value = result
+                    self.assertEqual(b.remove(keys, lazy=lazy), result)
+                ensure_initialized.assert_called_once_with()
+                b.store.remove_batch.assert_called_once_with(keys, int(lazy))
     def test_batch_alloc_with_session_ids_builds_replicate_config(self):
         b = self._make_backend()
         b.store.batch_alloc.return_value = [4096, 8192]

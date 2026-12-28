@@ -274,6 +274,35 @@ def test_layerwise_kv_both_roundtrip_preserves_bytes(byte_pooling_session, layou
 
 
 class TestLookupKeyServer(unittest.TestCase):
+    def test_remove_failure_propagates_to_client(self):
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import LookupKeyClient
+
+        module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key"
+        with (
+            patch(module + ".threading.Thread") as thread,
+            patch(module + ".zmq.Poller") as poller,
+            patch(module + ".make_zmq_socket") as make_socket,
+            patch(module + ".zmq.Context"),
+        ):
+            config = MagicMock()
+            config.kv_transfer_config.kv_connector_extra_config = {}
+            worker = MagicMock()
+            worker.remove.return_value = False
+            socket = make_socket.return_value
+            socket.recv_multipart.return_value = [b"\x00"]
+            LookupKeyServer(worker, config, rpc_port_bias=2)
+            client = LookupKeyClient(config, rpc_port_bias=2)
+
+            self.assertFalse(client.remove(64, [b"hash"], [0], lazy=True))
+            request_frames = socket.send_multipart.call_args.args[0]
+            poller.return_value.poll.return_value = [(socket, 1)]
+            socket.recv_multipart.side_effect = [request_frames, ZMQError("stop")]
+            socket.send_multipart.reset_mock()
+            thread.call_args.kwargs["target"]()
+
+            socket.send_multipart.assert_called_once_with([b"\x00"])
+            worker.remove.assert_called_once_with(64, [b"hash".hex()], [0], lazy=True)
+
     def test_structured_response_and_reset(self):
         from msgspec import ValidationError
         from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
