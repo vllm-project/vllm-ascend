@@ -13,6 +13,12 @@ from vllm_ascend.models.hy_v4_flash import ihc
 from vllm_ascend.models.hy_v4_flash import native_model as model
 
 
+class NpuTensor(torch.Tensor):
+    @property
+    def device(self):
+        return torch.device("npu:0")
+
+
 def test_ihc_tail_cpu_preserves_fallback():
     pre = object.__new__(ihc.FlashHCPreLayer)
     pre.fuse_decode_tail = True
@@ -21,11 +27,6 @@ def test_ihc_tail_cpu_preserves_fallback():
 
 @pytest.mark.parametrize("case", ["eligible", "prefill", "imprecise", "padding", "strided", "fp32"])
 def test_ihc_tail_checks_live_batch_without_revalidating_owned_parameters(monkeypatch, case):
-    class NpuTensor(torch.Tensor):
-        @property
-        def device(self):
-            return torch.device("npu:0")
-
     pre = object.__new__(ihc.FlashHCPreLayer)
     pre.fuse_decode_tail, pre.sequence_parallel_input, pre.hc_mult = True, False, 4
     x = torch.empty(
@@ -71,11 +72,6 @@ def test_ihc_rms_uses_global_query_boundaries_on_sequence_shards(monkeypatch):
     [(32, True, 24, [16, 8]), (32, True, 71, [64, 4, 2, 1]), (28, True, 6, []), (32, False, 6, [])],
 )
 def test_ihc_mean_tiles_only_for_supported_eager_decode(monkeypatch, cores, eager, rows, tiles):
-    class NpuTensor(torch.Tensor):
-        @property
-        def device(self):
-            return torch.device("npu:0")
-
     batch = SimpleNamespace(
         query_start_loc=(0, rows),
         precise_decode_reqs=(True,),
