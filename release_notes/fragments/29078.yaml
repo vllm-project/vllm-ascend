@@ -1,0 +1,9 @@
+pr: 29078
+entries:
+  - category: performance
+    hardware: [A2, A3]
+    text: >-
+      Qwen4-35B-A3B and Qwen3.8-Flash-Next INT8 C8 sparse attention on Atlas A2
+      and Atlas A3 now fuses sparse indexer query preparation and 4:1
+      compressed-key cache updates, reducing 8K prefill chunk latency by
+      ~2.5-3.2 ms at TP2 and MTP3 decode step latency by ~0.35 ms on Atlas A3.

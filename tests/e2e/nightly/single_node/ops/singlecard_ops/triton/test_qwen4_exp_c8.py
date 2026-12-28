@@ -28,7 +28,11 @@ from vllm_ascend.models.qwen4_exp.lightning_indexer import qsa_select_paged_toke
 from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_metadata_inputs import prepare_qli_metadata_inputs  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import prepare_qli_query  # noqa: E402
-from vllm_ascend.ops.triton.qwen4_exp.qsa import qsa_compress_groups_with_ratio  # noqa: E402
+from vllm_ascend.ops.triton.qwen4_exp.qsa import (  # noqa: E402
+    qsa_compress_groups_with_ratio,
+    qsa_store_key_position_rows,
+)
+from vllm_ascend.ops.triton.qwen4_exp.qsa_c8_idx_k_compress import try_qsa_indexer_prepare  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.quantize_qsa_query import quantize_qsa_query  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_kv_rows import store_qsa_c8_kv_rows  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_rows import store_qsa_c8_rows  # noqa: E402
@@ -231,3 +235,142 @@ def test_c8_fused_indexer_matches_standalone_store() -> None:
     standalone = torch.zeros_like(fused)
     store_qsa_c8_rows(standalone, torch.arange(groups, device="npu"), bf16.view(groups, 1, 128))
     torch.testing.assert_close(fused.cpu(), standalone.cpu(), rtol=0, atol=0)
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("niq", [2, 4])
+@pytest.mark.parametrize("tiled", [False, True])
+@pytest.mark.parametrize("sliced_proj", [False, True])
+def test_qsa_c8_indexer_prepare_matches_unfused_chain(niq: int, tiled: bool, sliced_proj: bool) -> None:
+    """Verify try_qsa_indexer_prepare matches unfused Indexer QLI query prep, 4:1 compression, and ring-tail commit."""
+    import vllm_ascend.ops.triton.linearnorm.split_qkv_rmsnorm_mrope  # noqa: F401
+
+    init_device_properties_triton()
+    nq, nkv = 8, 2
+    gen = torch.Generator(device="cpu").manual_seed(3026 + niq * 11 + 37 * int(tiled) + 5 * int(sliced_proj))
+    hdim, idim, rdim, ratio, state_sz = 256, 128, 64, 4, 6
+    q_sz, kv_sz = nq * hdim, nkv * hdim
+    req_starts = [0, 189, 293] if tiled else [0, 9, 15]
+    live_rows, total_rows = (293, 297) if tiled else (15, 17)
+    r0_len, r1_len = req_starts[1], req_starts[2] - req_starts[1]
+
+    proj = torch.randn(total_rows, 2 * q_sz + 2 * kv_sz + (niq + 1) * idim, generator=gen, dtype=torch.bfloat16).npu()
+    pos = torch.randint(0, 512, (3, total_rows), generator=gen, dtype=torch.int64).npu()
+    if tiled:
+        pos[:, :r0_len] = torch.arange(2, 2 + r0_len, dtype=torch.int64, device="npu").unsqueeze(0).expand(3, -1)
+    ang = torch.randn(512, 32, generator=gen)
+    cos_sin = torch.cat([ang.cos(), ang.sin()], dim=-1).bfloat16().npu()
+    q_w, k_w = [(torch.randn(hdim, generator=gen, dtype=torch.bfloat16) * 0.1).npu() for _ in range(2)]
+    iq_w, ik_w = [(torch.randn(idim, generator=gen, dtype=torch.bfloat16) * 0.1).npu() for _ in range(2)]
+
+    lpos_cpu = [*range(2, 2 + r0_len), *range(0, r1_len)]
+    logical_pos = torch.tensor(lpos_cpu, dtype=torch.int64, device="npu")
+    token_to_req = torch.tensor([0] * r0_len + [1] * r1_len, dtype=torch.int32, device="npu")
+    query_start_loc = torch.tensor(req_starts, dtype=torch.int32, device="npu")
+    state_table = torch.tensor([[0], [1]], dtype=torch.int32, device="npu")
+    raw_slots = torch.tensor(
+        [*(p % state_sz for p in range(2, 2 + r0_len)), *(state_sz + (p % state_sz) for p in range(0, r1_len))],
+        dtype=torch.int64,
+        device="npu",
+    )
+    comp_slots_list, k_work_list, next_c = [], [], 0
+    for r, (s, e) in enumerate(zip(req_starts[:-1], req_starts[1:])):
+        w = 0
+        for tok in range(s, e):
+            if (lpos_cpu[tok] + 1) % ratio == 0:
+                comp_slots_list.append(next_c)
+                k_work_list.append([r, w])
+                next_c, w = next_c + 1, w + 1
+            else:
+                comp_slots_list.append(-1)
+        if w == 0:
+            k_work_list.append([r, 0])
+    compressed_slots = torch.tensor(comp_slots_list, dtype=torch.int64, device="npu")
+    k_work_meta = torch.tensor(k_work_list, dtype=torch.int32, device="npu")
+
+    raw_ref = torch.randn(2, state_sz, 1, idim, generator=gen, dtype=torch.bfloat16).npu()
+    rope_ref = torch.randint(0, 64, (2, state_sz, 1, 3), generator=gen, dtype=torch.int64).npu()
+    raw_act, rope_act = raw_ref.clone(), rope_ref.clone()
+    comp_ref = torch.zeros(max((next_c + 31) // 32, 2), 32, 1, 132, dtype=torch.int8, device="npu")
+    comp_act = torch.zeros_like(comp_ref)
+
+    gate_ref = torch.empty(total_rows, q_sz, dtype=torch.bfloat16, device="npu")
+    _, _, iq_ref, ik_ref, _ = torch.ops.vllm.triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out(
+        projection=proj,
+        q_weight=q_w,
+        k_weight=k_w,
+        index_q_weight=iq_w,
+        cos_sin=cos_sin,
+        positions=pos,
+        gate_output=gate_ref,
+        num_q_heads=nq,
+        num_kv_heads=nkv,
+        head_size=hdim,
+        index_num_q_heads=niq,
+        index_head_size=idim,
+        eps=1e-6,
+        index_eps=1e-6,
+        mrope_section=[11, 11, 10],
+        rope_dim=rdim,
+        planar_kv=True,
+    )
+    pos_rows = pos[:, :live_rows].transpose(0, 1).unsqueeze(1).contiguous()
+    qsa_compress_groups_with_ratio(
+        ik_ref[:live_rows],
+        pos_rows,
+        raw_ref,
+        state_table,
+        token_to_req,
+        query_start_loc,
+        logical_pos,
+        compressed_slots,
+        ratio,
+        rope_ref,
+        norm_weight=ik_w,
+        rotary_cache=cos_sin,
+        compressed_cache=comp_ref,
+        norm_eps=1e-6,
+    )
+    tail = torch.tensor(
+        [t for s, e in zip(req_starts[:-1], req_starts[1:]) for t in range(max(s, e - state_sz), e)],
+        dtype=torch.int64,
+        device="npu",
+    )
+    qsa_store_key_position_rows(raw_ref, rope_ref, raw_slots[tail], ik_ref[:live_rows][tail], pos_rows[tail])
+    qli_ref = prepare_qli_query(iq_ref[:live_rows])
+
+    main_w = 2 * q_sz + 2 * kv_sz
+    idx_slice = proj[:, main_w:]
+    index_qk_in = idx_slice if sliced_proj else idx_slice.contiguous()
+    prepared = try_qsa_indexer_prepare(
+        index_qk_in,
+        positions=pos,
+        cos_sin=cos_sin,
+        index_q_weight=iq_w,
+        index_k_weight=ik_w,
+        compressor_state_cache=raw_act,
+        rope_position_cache=rope_act,
+        compressor_state_table=state_table,
+        raw_slots=raw_slots,
+        query_start_loc=query_start_loc,
+        logical_positions=logical_pos,
+        compressed_slots=compressed_slots,
+        k_work_metadata=k_work_meta,
+        compressed_cache=comp_act,
+        num_live_tokens=live_rows,
+        index_num_q_heads=niq,
+        index_head_size=idim,
+        index_q_eps=1e-6,
+        index_k_eps=1e-6,
+        rope_dim=rdim,
+        fuse_qli_query=True,
+    )
+    assert prepared is not None
+    ok, qli_act = prepared
+    assert ok and qli_act is not None and all(torch.equal(a, b) for a, b in zip(qli_act, qli_ref))
+    assert torch.equal(raw_act, raw_ref) and torch.equal(rope_act, rope_ref)
+    comp_k_act, comp_s_act = qsa_int8_c8_indexer_cache_views(comp_act)
+    comp_k_ref, comp_s_ref = qsa_int8_c8_indexer_cache_views(comp_ref)
+    torch.testing.assert_close(comp_s_act, comp_s_ref, rtol=1e-6, atol=1e-7)
+    assert int((comp_k_act.int() - comp_k_ref.int()).abs().max().item()) <= 1
+    assert torch.equal(comp_act.view(-1, 132)[next_c:], comp_ref.view(-1, 132)[next_c:])

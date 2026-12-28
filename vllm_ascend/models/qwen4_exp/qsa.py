@@ -94,6 +94,7 @@ except ModuleNotFoundError as exc:
 
 from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import quantize_qsa_mxfp4, store_qsa_mxfp4_kv
 from vllm_ascend.ops.triton.qwen4_exp.qsa import can_fuse_qsa_compress_norm_store, store_qsa_mxfp8_kv
+from vllm_ascend.ops.triton.qwen4_exp.qsa_c8_idx_k_compress import try_qsa_indexer_prepare
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
     INDEXER_HEAD_DIM,
     INDEXER_MXFP4_KEY_BYTES,
@@ -557,6 +558,8 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         raw_key_cache: QSARawKeyCache
         compressed_key_cache: qsa_indexer.QSACompressedKeyCache
 
+    supports_fused_raw_qk = True
+
     def configure_cache_format(self, indexer_format: QSAIndexerFormat) -> None:
         """Apply the format resolved by the owning QSA layer before cache planning."""
         self.qsa_indexer_format = indexer_format
@@ -574,9 +577,8 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             self.compressed_key_cache.dtype = torch.int8
             self.compressed_key_cache.head_size = self.index_head_dim + INT8_C8_SCALE_BYTES
             self.indexer_dtype = torch.bfloat16
-            # Upstream's fused pre-indexer writes BF16 compressed keys directly and
-            # does not emit packed INT8 codes + FP16 scales into [P, 32, 1, 132] pages.
-            # TODO(qwen4_exp): re-enable once the fused pre-indexer kernel supports INT8 C8 pages.
+            # Upstream's fused pre-indexer writes BF16 compressed keys directly;
+            # AscendQSAIndexer.prepare_topk dispatches try_qsa_indexer_prepare for INT8 C8 pages.
             self.use_fused_pre_indexer = False
 
     def configure_pcp_cache_backends(self, vllm_config: VllmConfig) -> None:
@@ -726,6 +728,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         projected_index_query: torch.Tensor | None = None,
         projected_index_key: torch.Tensor | None = None,
         indexer_pcp_payload: torch.Tensor | None = None,
+        raw_index_qk: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
         """Run separate Ascend preparation with main's packed-input ABI."""
         del attn, qkv, slot_mapping, gate_out
@@ -744,11 +747,75 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             projected_index_query=projected_index_query,
             projected_index_key=projected_index_key,
             indexer_pcp_payload=indexer_pcp_payload,
+            raw_index_qk=raw_index_qk,
         )
         if topk is not None:
             for _, select in topk:
                 select()
         return selected, None
+
+    def _try_fused_indexer_prepare(
+        self,
+        qk: torch.Tensor,
+        positions: torch.Tensor,
+        raw_metadata: QSAIndexerMetadataProtocol,
+        compressed_metadata: QSAIndexerMetadataProtocol,
+        num_tokens: int,
+    ) -> tuple[bool, tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None] | None:
+        """Fuse INT8 C8 Indexer QLI query quantization and 4:1 key group compression when eligible."""
+        inst_d = getattr(self, "__dict__", {})
+        comp_cache = self.compressed_key_cache.kv_cache
+        section = getattr(self.rotary_emb, "mrope_section", None)
+        rope_ok = (
+            getattr(self.rotary_emb, "rotary_dim", None) == 64
+            and getattr(self.rotary_emb, "is_neox_style", False)
+            and (
+                (positions.ndim == 1 and section is None and positions.device.type == "npu")
+                or (
+                    getattr(self.rotary_emb, "mrope_interleaved", False)
+                    and section is not None
+                    and list(section) == [11, 11, 10]
+                    and positions.ndim in (1, 2)
+                    and (positions.ndim == 1 or positions.shape[0] == 3)
+                )
+            )
+        )
+        if (
+            type(self) is not AscendQSAIndexer
+            or any(k in inst_d for k in ("forward", "_update_and_compress", "_select", "prepare_projected_qk"))
+            or not use_qsa_hotpath()
+            or self.hisparse_enabled
+            or not rope_ok
+            or not isinstance(comp_cache, torch.Tensor)
+            or getattr(self, "qsa_indexer_format", None) is not QSAIndexerFormat.INT8_DYNAMIC
+            or getattr(raw_metadata, "pcp_context", None) is not None
+            or getattr(compressed_metadata, "qsa_dcp_batches", None) is not None
+        ):
+            return None
+        return try_qsa_indexer_prepare(
+            qk,
+            positions=positions,
+            cos_sin=self.rotary_emb._match_cos_sin_cache_dtype(qk),  # noqa: SLF001
+            index_q_weight=self.q_layernorm.weight,
+            index_k_weight=self.k_layernorm.weight,
+            compressor_state_cache=self.raw_key_cache.key_cache,
+            rope_position_cache=getattr(self.raw_key_cache, "rope_position_cache", None),
+            compressor_state_table=raw_metadata.block_table,
+            raw_slots=raw_metadata.slot_mapping,
+            query_start_loc=raw_metadata.query_start_loc,
+            logical_positions=raw_metadata.logical_positions,
+            compressed_slots=compressed_metadata.slot_mapping,
+            k_work_metadata=getattr(compressed_metadata, "k_work_metadata", None),
+            compressed_cache=comp_cache,
+            num_live_tokens=num_tokens,
+            index_num_q_heads=self.index_n_heads,
+            index_head_size=self.index_head_dim,
+            index_q_eps=self.q_layernorm.variance_epsilon,
+            index_k_eps=self.k_layernorm.variance_epsilon,
+            rope_dim=self.rotary_emb.rotary_dim,
+            compress_ratio=self.compress_ratio,
+            fuse_qli_query=not self.skip_topk,
+        )
 
     def prepare_topk(
         self,
@@ -767,6 +834,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         projected_index_query: torch.Tensor | None = None,
         projected_index_key: torch.Tensor | None = None,
         indexer_pcp_payload: torch.Tensor | None = None,
+        raw_index_qk: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, DCPTopK | None]:
         """Defer DCP selection so each main KV gather can overlap its top-k work."""
         metadata = self._metadata()
@@ -792,8 +860,35 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             if prepared_input is not None:
                 prepared_input = qsa_dynamic_quant_prefix(prepared_input, num_tokens)
         if projected_index_query is None or projected_index_key is None:
-            projection_input = hidden_states if prepared_input is None else prepared_input
-            query, token_k = self.project_qk(projection_input, positions)
+            if raw_index_qk is not None:
+                qk = raw_index_qk if pcp_active else raw_index_qk[:num_tokens]
+            else:
+                projection_input = hidden_states if prepared_input is None else prepared_input
+                qk, _ = self.index_qk_proj(projection_input)
+            fused_idx = self._try_fused_indexer_prepare(qk, positions, raw_metadata, compressed_metadata, num_tokens)
+            if fused_idx is not None:
+                _, prequantized_qli_query = fused_idx
+                if self.skip_topk:
+                    if out is None:
+                        raise RuntimeError("QSA top-k reuse requires an output buffer")
+                    return out, None
+                assert prequantized_qli_query is not None
+                return (
+                    self._select(
+                        prequantized_qli_query[0],
+                        compressed_metadata,
+                        out,
+                        main_key=main_key,
+                        main_value=main_value,
+                        main_key_cache=main_key_cache,
+                        main_value_cache=main_value_cache,
+                        main_slot_mapping=main_slot_mapping,
+                        main_source_row_map=main_source_row_map,
+                        prequantized_qli_query=prequantized_qli_query,
+                    ),
+                    None,
+                )
+            query, token_k = self.prepare_projected_qk(qk, positions)
         else:
             query, token_k = projected_index_query, projected_index_key
             if not pcp_active:
@@ -1080,6 +1175,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         main_slot_mapping: torch.Tensor | None = None,
         main_source_row_map: torch.Tensor | None = None,
         union_only: bool = False,
+        prequantized_qli_query: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         keys = self.compressed_key_cache.kv_cache
         indexer_format = getattr(self, "qsa_indexer_format", None)
@@ -1088,6 +1184,8 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             kwargs["indexer_format"] = indexer_format
             if getattr(self, "use_qli_read64", False):
                 kwargs["read_block_table"] = getattr(metadata, "qsa_qli_read_block_table", None)
+        if prequantized_qli_query is not None:
+            kwargs["prequantized_qli_query"] = prequantized_qli_query
         if self.hisparse_enabled:
             # Share page IDs across layers, never across forward passes.
             kwargs["hisparse_page_tables"] = get_forward_context().additional_kwargs.setdefault(
