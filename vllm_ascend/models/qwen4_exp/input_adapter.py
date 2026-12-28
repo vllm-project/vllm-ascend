@@ -634,8 +634,8 @@ class Qwen4ExpPreparedInputAdapter:
                 dtype=torch.int32,
                 device=positions.device,
             )
-            fallback_cu_q = None if request_layout else torch.arange(
-                rows + 1, dtype=torch.int64, device=positions.device
+            fallback_cu_q = (
+                None if request_layout else torch.arange(rows + 1, dtype=torch.int64, device=positions.device)
             )
             # Limit persistent storage to the small decode signatures.
             if full_graph and rows <= 64 and max_groups <= 512 and num_kv_heads <= 4:
