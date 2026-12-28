@@ -909,6 +909,7 @@ class AscendConfig:
     # round-robin instead of taxing every rank for an unshaved peak.
     pcp_decode_balance_flatten_guard_tau: float = Field(default=0.10, ge=0.0, allow_inf_nan=False, strict=True)
     shared_engram: SharedEngramConfig | EngramOffloadConfig | None = None
+    draft_tp_prefetch_bytes: int = Field(default=0, ge=0, multiple_of=512, strict=True)
     multistream_dsv4_dsa_overlap: bool = True
     # Prepare Engram hashes, lookups and DP/TP exchanges on an auxiliary stream;
     # FULL graphs wait on descriptor-specific external events at consumers.
