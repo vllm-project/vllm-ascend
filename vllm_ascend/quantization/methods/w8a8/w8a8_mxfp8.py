@@ -457,7 +457,11 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
             num_shared = getattr(text, "num_shared_experts", None)
         self.deepgemm_packed_weights = (
             DeepGemmPackedWeights(num_shared_experts=int(num_shared or 0), mma_type="fp8xfp8")
-            if self.group_size == 32
+            if (
+                self.group_size == 32
+                and self.w13_num_shards == 2
+                and self._dynamic_mx_quant_scale_alg == DynamicMXQuantScaleAlg.MAX_EXPONENT
+            )
             else None
         )
 

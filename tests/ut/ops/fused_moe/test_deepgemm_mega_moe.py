@@ -1276,3 +1276,73 @@ def test_w8a8_rejects_unpatched_deepgemm_wheel(context):
     dependency.SymmBuffer.side_effect = AssertionError("Ascend MegaMoE currently supports only fp8xfp4")
     with pytest.raises(RuntimeError, match="requires a deep-gemm-ascend wheel with fp8xfp8 MegaMoE support"):
         backend.DeepGemmExperts(w8_layer)
+
+
+@pytest.mark.parametrize(
+    ("moe_backend", "draft_quant", "expected"),
+    [
+        ("deep_gemm_mega_moe", "W4A8MXFP", "FUSED_MC2"),
+        ("deep_gemm_mega_moe", "W8A8MXFP", "FUSED_MC2"),
+        ("deep_gemm_mega_moe_opt", "W4A8MXFP", "FUSED_MC2"),
+        ("deep_gemm_mega_moe_opt", "W8A8MXFP", "MC2"),
+    ],
+)
+def test_select_moe_comm_method_gates_w8a8_draft_under_opt_backend(monkeypatch, moe_backend, draft_quant, expected):
+    import vllm_ascend.ascend_forward_context as afc
+    from vllm_ascend.quantization.quant_type import QuantType
+
+    vllm_config: Any = SimpleNamespace(
+        kernel_config=SimpleNamespace(moe_backend=moe_backend),
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(num_experts_per_tok=8)),
+        parallel_config=SimpleNamespace(world_size_across_dp=8, pipeline_parallel_size=1),
+        speculative_config=None,
+    )
+    ep_group = SimpleNamespace(world_size=8, _deepgemm_supported=True)
+    monkeypatch.setattr(afc, "get_ep_group", lambda: ep_group)
+    monkeypatch.setattr(afc, "get_ascend_config", lambda: SimpleNamespace(enable_fused_mc2=0))
+    monkeypatch.setattr(afc, "is_deepgemm_mega_moe_requested", lambda _cfg: True)
+    monkeypatch.setattr(
+        afc, "is_optimized_deepgemm_mega_moe_requested", lambda _cfg: moe_backend == "deep_gemm_mega_moe_opt"
+    )
+
+    result = afc._select_capacity_and_world_size_moe_comm_method(
+        num_tokens=128,
+        vllm_config=vllm_config,
+        mc2_tokens_capacity=128,
+        is_draft_model=True,
+        draft_moe_quant_type=getattr(QuantType, draft_quant),
+    )
+    assert result is getattr(afc.MoECommType, expected)
+
+
+@pytest.mark.parametrize(
+    ("group_size", "w13_num_shards", "scale_alg_name", "expected_enabled"),
+    [
+        (32, 2, "MAX_EXPONENT", True),
+        (64, 2, "MAX_EXPONENT", False),
+        (32, 1, "MAX_EXPONENT", False),
+        (32, 2, "CEIL", False),
+    ],
+)
+def test_w8a8_mxfp8_deepgemm_packed_weights_preconditions(
+    monkeypatch, group_size, w13_num_shards, scale_alg_name, expected_enabled
+):
+    from vllm_ascend.quantization.methods.w8a8 import w8a8_mxfp8 as w8_quant
+    from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
+
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(n_shared_experts=1)),
+        quant_config=SimpleNamespace(quant_description={"group_size": group_size}),
+        parallel_config=SimpleNamespace(enable_eplb=False),
+    )
+    monkeypatch.setattr(w8_quant, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(w8_quant, "require_mx_weight_format", lambda _: None)
+    monkeypatch.setattr(
+        w8_quant, "get_dynamic_mx_quant_scale_alg", lambda _: getattr(DynamicMXQuantScaleAlg, scale_alg_name)
+    )
+
+    scheme = w8_quant.AscendW8A8MXFP8DynamicFusedMoEMethod(w13_num_shards=w13_num_shards)
+    if expected_enabled:
+        assert scheme.deepgemm_packed_weights == DeepGemmPackedWeights(num_shared_experts=1, mma_type="fp8xfp8")
+    else:
+        assert scheme.deepgemm_packed_weights is None
