@@ -113,16 +113,17 @@ def _memcache_nds_enabled() -> bool:
     UBSIO reads ``ubsio.nds.enabled`` from the memcache config file pointed to by
     ``MMC_LOCAL_CONFIG_PATH`` (the file the LocalService of this process uses). The
     layerwise worker follows that switch instead of a second vLLM-side flag, so the
-    two sides can never disagree. Any read/parse problem counts as disabled.
+    two sides can never disagree. Any read/parse problem counts as disabled (logged at info).
     """
     path = os.environ.get(_MEMCACHE_LOCAL_CONFIG_ENV)
     if not path:
+        logger.info("[NDS] %s is not set; NDS direct load disabled", _MEMCACHE_LOCAL_CONFIG_ENV)
         return False
     try:
         with open(path, encoding="utf-8") as handle:
             lines = handle.readlines()
     except OSError as exc:
-        logger.warning("[NDS] cannot read memcache config %s: %s", path, exc)
+        logger.info("[NDS] cannot read memcache config %s: %s; NDS direct load disabled", path, exc)
         return False
     for raw in lines:
         key, sep, value = raw.split("#", 1)[0].partition("=")
@@ -130,6 +131,7 @@ def _memcache_nds_enabled() -> bool:
             enabled = value.strip().lower() in ("true", "1", "yes", "on")
             logger.info("[NDS] memcache config %s: %s = %r -> %s", path, key.strip(), value.strip(), enabled)
             return enabled
+    logger.info("[NDS] %s not found in %s; NDS direct load disabled", _MEMCACHE_NDS_ENABLED_KEY, path)
     return False
 
 
