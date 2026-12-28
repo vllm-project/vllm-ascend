@@ -13,10 +13,7 @@ def supports_vmm_layers(bindings) -> bool:
     first = next(iter(bindings))
     # The split between private and shared pages must match for every layer.
     if not all(
-        b.num_slots == first.num_slots
-        and b.num_experts == first.num_experts
-        and b.device.type == "npu"
-        and not b.adapter.quant_scheme.use_expert_weight_list
+        b.num_slots == first.num_slots and b.device.type == "npu" and not b.adapter.quant_scheme.use_expert_weight_list
         for b in bindings
     ):
         return False

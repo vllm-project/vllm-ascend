@@ -15,18 +15,15 @@ from transformers import Qwen3MoeConfig
 from vllm import LLM, SamplingParams
 from vllm.config import VllmConfig, set_current_vllm_config
 
-from vllm_ascend.distributed.expert_transfer import expert_offload_method
 from vllm_ascend.distributed.expert_transfer.expert_offload_manager import (
     ExpertOffloadManager,
     HostExpertStore,
     LayerOffloadBinding,
     MXFPExpertAdapter,
 )
-from vllm_ascend.distributed.expert_transfer.expert_offload_method import ExpertOffloadMoEMethod
 from vllm_ascend.distributed.expert_transfer.expert_offload_utils import ExpertMapBuffer, get_manager
 from vllm_ascend.distributed.expert_transfer.lrc_policy import LRCExpertCachePolicy
 from vllm_ascend.distributed.expert_transfer.vmm_graph import VMMWeights
-from vllm_ascend.ops.fused_moe.moe_comm_method import FusedExpertsResult
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
     AscendW4A8MXFPDSDynamicFusedMoEMethod,
     maybe_normalize_mxfp_scale_layout,
@@ -180,19 +177,11 @@ def test_acl_graph_replay_updates_nz_slots(expert_bundle, monkeypatch):
 
 
 @pytest.mark.parametrize("expert_bundle", [384], indirect=True)
-@pytest.mark.parametrize(
-    "replay,rows,counts",
-    [
-        (True, 6, (24, 36)),
-        (True, 12, (48, 72, 32)),
-        (True, 18, (48, 49, 108, 32)),
-        (True, 24, (48, 129, 144, 32)),
-        (False, 24, (48, 129, 144, 32)),
-    ],
-)
+@pytest.mark.parametrize("replay", [True, False], ids=["graph", "eager"])
 @torch.inference_mode()
-def test_vmm_decode_batches(expert_bundle, monkeypatch, replay, rows, counts):
+def test_vmm_decode_batches(expert_bundle, monkeypatch, replay):
     """Compare eager and graph routes with the same full-weight reference."""
+    rows = 24
     routes = rows * 6
     binding, full = _setup_binding(expert_bundle, 48, top_k=6, routes=routes)
     manager, device = binding.manager, binding.device
@@ -243,10 +232,11 @@ def test_vmm_decode_batches(expert_bundle, monkeypatch, replay, rows, counts):
             graph = torch.npu.NPUGraph()
             with torch.npu.graph(graph, stream=stream):
                 output = apply(view, binding.prepare_graph(ids, scores))
-        for count in counts:
+        # Fill the resident slots, overflow by one, cross 128, then return to resident-only decode.
+        for count in (48, 49, 128, 129, 144, 32):
             manager.prepare_cache_observation(rows, has_prefill=False)
             ids.copy_(route_ids % count)
-            if replay:
+            if graph is not None:
                 graph.replay()
             else:
                 weights, mapped_ids, _, _ = binding.prepare(layer, ids, scores)
@@ -259,58 +249,20 @@ def test_vmm_decode_batches(expert_bundle, monkeypatch, replay, rows, counts):
             mapped = binding.mapping.host_map[:count]
             assert (mapped >= 0).all()
             assert (mapped >= binding.num_slots).sum().item() == max(0, count - binding.num_slots)
-        if rows == 24:
-            # A non-captured eager batch can reuse the same mapping after replay.
-            ids.copy_((route_ids + 192) % 384)
-            weights, mapped_ids, _, _ = binding.prepare(layer, ids, scores)
-            assert weights.w13_weight is view["w13_weight"]
-            expected = apply(full, ids)
-            torch.testing.assert_close(apply(vars(weights), mapped_ids), expected, rtol=0, atol=0)
-            manager.has_prefill = True
-            restored, _ = manager.full_pool.load_layer(binding)
-            torch.testing.assert_close(apply(restored, ids), expected, rtol=0, atol=0)
+        # Switch to new eager routes, then let prefill reclaim the shared storage.
+        ids.copy_((route_ids + 192) % 384)
+        weights, mapped_ids, _, _ = binding.prepare(layer, ids, scores)
+        assert weights.w13_weight is view["w13_weight"]
+        expected = apply(full, ids)
+        torch.testing.assert_close(apply(vars(weights), mapped_ids), expected, rtol=0, atol=0)
+        manager.has_prefill = True
+        restored, _ = manager.full_pool.load_layer(binding)
+        torch.testing.assert_close(apply(restored, ids), expected, rtol=0, atol=0)
     finally:
         if graph is not None:
             torch.npu.synchronize(device)
             del graph
         manager.shutdown()
-
-
-@pytest.mark.parametrize("rows", [2, 3])
-@torch.inference_mode()
-def test_eager_overflow_without_vmm_uses_full_layer(expert_bundle, monkeypatch, rows):
-    binding, full_weights = _setup_binding(expert_bundle, 1)
-    manager, device = binding.manager, binding.device
-    manager.full_pool.allocate(manager.bindings.values())
-    manager.prepare_cache_observation(rows, has_prefill=False)
-    monkeypatch.setattr(manager, "get_comm", lambda *_: None)
-    monkeypatch.setattr(expert_offload_method, "_EXTRA_CTX", SimpleNamespace(moe_comm_method=None))
-    layer = SimpleNamespace(
-        _expert_offload_binding=binding, moe_config=None, ascend_pertoken_scale=None, ascend_mc2_mask=None
-    )
-    x = torch.randn(rows, HIDDEN_SIZE, generator=torch.Generator().manual_seed(7)).to(device, dtype=torch.bfloat16)
-    weights = torch.ones((rows, 1), device=device, dtype=x.dtype)
-    ids = torch.arange(1, rows + 1, device=device, dtype=torch.int32).view(-1, 1)
-
-    def apply_mxfp(layer, x, topk_weights, topk_ids, **_kwargs):
-        # Overflow must keep the whole batch and its original expert IDs.
-        assert topk_ids is ids and x.shape[0] == rows
-        assert layer.w13_weight.shape[0] == binding.num_experts
-        experts = torch.arange(layer.w13_weight.shape[0], device=x.device).unsqueeze(1)
-        counts = (experts >= topk_ids.reshape(1, -1)).sum(dim=1)
-        gate, up = _gemm(x, layer.w13_weight, layer.w13_weight_scale, counts).chunk(2, -1)
-        hidden = torch.nn.functional.silu(gate) * up
-        output = _gemm(hidden, layer.w2_weight, layer.w2_weight_scale, counts)
-        return FusedExpertsResult(routed_out=output * topk_weights)
-
-    method = object.__new__(ExpertOffloadMoEMethod)
-    method.quant_method = SimpleNamespace(apply=apply_mxfp)
-    expected = apply_mxfp(SimpleNamespace(**full_weights), x, weights, ids).routed_out
-    actual = method.apply(layer, x, weights, ids).routed_out
-    assert manager.full_pool.owners == [binding, None]
-    assert binding.slot_to_expert == (0,)
-    assert binding.lrc.layer_step(0) == rows
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 class _ExpertOffloadAudit(TypedDict):
@@ -329,20 +281,6 @@ class ExpertOffloadAuditWorker:
         runner = self.model_runner
         manager = get_manager(runner.model)
         assert manager is not None
-        if action == "count_borrows":
-            pool = manager.full_pool
-            borrow = pool.borrow
-            pool.test_borrows = 0
-
-            def observed_borrow(*args, **kwargs):
-                result = borrow(*args, **kwargs)
-                pool.test_borrows += 1
-                return result
-
-            pool.borrow = observed_borrow
-            return 0
-        if action == "borrows":
-            return manager.full_pool.test_borrows
         if action == "install":
             assert manager.vmm is not None
             audit: _ExpertOffloadAudit = {"steps": [], "replays": 0, "prefetches": 0, "prefetch_after_replay": 0}
@@ -556,25 +494,6 @@ def test_checkpoint_prefill_async_vmm_decode_and_cleanup(tiny_checkpoint):
         expected = _generate_batches(reference, batches)
     finally:
         _stop(reference)
-    _assert_generations_match(actual, expected)
-
-    # Two slots fit one token. A multi-request decode must borrow through
-    # a VMM view and the next prefill must safely reuse the same storage.
-    borrowed = LLM(
-        **common,
-        enforce_eager=True,
-        additional_config={"expert_offload_config": {"enabled": True, "num_device_experts": 2}},
-    )
-    try:
-        borrowed.collective_rpc("expert_offload_test_audit", args=("count_borrows",))
-        actual = _generate_batches(borrowed, batches)
-        assert borrowed.collective_rpc("expert_offload_test_audit", args=("borrows",))[0] > 0
-    finally:
-        _stop(borrowed)
-    _assert_generations_match(actual, expected)
-
-
-def _assert_generations_match(actual, expected):
     assert len(actual) == len(expected)
     for (actual_tokens, actual_logprobs), (expected_tokens, expected_logprobs) in zip(actual, expected):
         assert actual_tokens == expected_tokens

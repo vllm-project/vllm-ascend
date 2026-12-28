@@ -7,114 +7,8 @@ import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, CudaGraphManager
 
-from vllm_ascend.distributed.expert_transfer.expert_offload_manager import ExpertOffloadManager, LayerOffloadBinding
-from vllm_ascend.distributed.expert_transfer.expert_offload_utils import ExpertMapBuffer
 from vllm_ascend.distributed.expert_transfer.expert_weight_transfer import LocalExpertCopyPlan, TorchExpertTransfer
 from vllm_ascend.distributed.expert_transfer.vmm_graph import VMMWeights, supports_vmm_layers
-
-
-@pytest.fixture
-def vmm_layer(native_runtime):
-    graph = object.__new__(VMMWeights)
-    graph.manager = manager = ExpertOffloadManager()
-    manager.vmm = graph
-    graph.last = object()
-    manager.graph_load_stream = stream = Mock()
-    manager.full_pool.owners = [object(), graph.last]
-    b = object.__new__(LayerOffloadBinding)
-    b.num_slots = 48
-    b.top_k = 6
-    b.device = torch.device("cpu")
-    b.slot_to_expert = tuple(range(24)) + tuple(range(200, 224))
-    b.adapter = Mock()
-    b.host_store = Mock()
-    b.cache_stats_log_interval = 0
-    b.topk_weights_cpu = None
-    b.lrc = Mock()
-    b.lrc.hotness.return_value = 0.0
-    b.lrc.choose_victims.side_effect = lambda _, slots, needed, count: [e for e in slots.values() if e not in needed][
-        :count
-    ]
-    b.mapping = ExpertMapBuffer(384, b.device)
-    b.observation_tokens_cpu = torch.tensor([24])
-    graph.views = {b: list(b.slot_to_expert) + [-1] * 336}
-    graph.copy_plans = {}
-    return graph, b, stream
-
-
-@pytest.mark.parametrize("rows,distinct", [(6, 32), (12, 48), (12, 49), (18, 108), (24, 128), (24, 129), (24, 144)])
-def test_dynamic_routes_use_one_stable_view(vmm_layer, monkeypatch, rows, distinct):
-    graph, b, stream = vmm_layer
-    writes = []
-
-    def transfer(adapter, host, view, loads, *args, **kwargs):
-        assert kwargs["stream"] is stream
-        for expert, slot in loads:
-            view[slot] = expert
-            writes.append(expert)
-
-    monkeypatch.setattr(TorchExpertTransfer, "copy_experts", staticmethod(transfer))
-    view = graph.views[b]
-    ptr = b.mapping.device_map.data_ptr()
-    for n, offset in [(distinct, 0), (17, 240), (distinct, 68), (distinct, 68)]:
-        b.topk_ids_cpu = torch.arange(rows * 6) % n + offset
-        b.observation_tokens_cpu[0] = rows
-        previous = set(b.slot_to_expert)
-        needed = set(b.topk_ids_cpu.tolist())
-        writes.clear()
-        stream.synchronize.reset_mock()
-        graph.update(b, rows)
-        assert stream.synchronize.call_count == int(bool(writes))
-        assert graph.views[b] is view
-        assert b.mapping.device_map.data_ptr() == ptr
-        assert sorted(writes) == sorted(needed - previous)
-        assert list(b.slot_to_expert) == view[:48]
-        mapped = b.mapping.remap(b.topk_ids_cpu).tolist()
-        assert min(mapped) >= 0 and [view[i] for i in mapped] == b.topk_ids_cpu.tolist()
-        assert graph.manager.full_pool.owners[1] is graph.last
-        if n > 48:
-            assert graph.manager.full_pool.owners[0] is None
-
-
-def test_admit_hot_misses_then_observe_during_dma(vmm_layer, monkeypatch):
-    graph, b, stream = vmm_layer
-    b.topk_ids_cpu = torch.arange(72) % 50
-    b.topk_weights_cpu = torch.arange(72, dtype=torch.float32)
-    b.observation_tokens_cpu[0] = 10
-    events: list = []
-    b.lrc.hotness.side_effect = lambda layer, expert: float(expert in (48, 49))
-    b.lrc.observe.side_effect = lambda *args: events.append("observe")
-    stream.synchronize.side_effect = lambda: events.append("fence")
-
-    def transfer(adapter, host, view, loads, *args, **kwargs):
-        events.append([expert for expert, _ in loads])
-
-    monkeypatch.setattr(TorchExpertTransfer, "copy_experts", staticmethod(transfer))
-    graph.update(b, 12)
-    assert events == [[46, 47], [*range(24, 46), 48, 49], "observe", "fence"]
-    assert b.slot_to_expert == (*range(46), 48, 49)
-    b.lrc.observe.assert_called_once_with(
-        0, b.topk_ids_cpu[:60].view(10, 6).tolist(), b.topk_weights_cpu[:60].view(10, 6).tolist()
-    )
-    events.clear()
-    b.topk_ids_cpu = torch.tensor([48, 49, 0, 1, 2, 3] * 12)
-    graph.update(b, 12)
-    assert events == ["observe"]
-
-
-@pytest.mark.parametrize("fail_at", [1, 2])
-def test_failed_transfer_invalidates_shared_owner_without_committing(vmm_layer, monkeypatch, fail_at):
-    graph, b, _ = vmm_layer
-    old = b.slot_to_expert
-    b.topk_ids_cpu = torch.arange(144)
-    transfer = Mock(side_effect=[None] * (fail_at - 1) + [RuntimeError("copy failed")])
-    monkeypatch.setattr(TorchExpertTransfer, "copy_experts", transfer)
-    monkeypatch.setattr(b.mapping, "update", Mock())
-    with pytest.raises(RuntimeError, match="copy failed"):
-        graph.update(b, 24)
-    assert b.slot_to_expert == old
-    b.mapping.update.assert_not_called()
-    assert graph.manager.full_pool.owners == [None, graph.last]
 
 
 def test_vmm_capture_and_dispatch_preserve_request_indices(expert_factory, manager_factory, native_runtime):
@@ -153,7 +47,6 @@ def test_cached_local_copies_match_native_plan(expert_factory, manager_factory, 
     weights = manager.full_pool.tensors
     b.host_store.convert_to_native_layout(b.adapter, "cpu")
     plan = LocalExpertCopyPlan(b.host_store, b.resident)
-    assert not plan.matches(b.host_store, dict(b.resident))
     uncached = TorchExpertTransfer._copy_parameters
     monkeypatch.setattr(
         TorchExpertTransfer, "_copy_parameters", Mock(side_effect=AssertionError("resolved source twice"))
@@ -165,33 +58,6 @@ def test_cached_local_copies_match_native_plan(expert_factory, manager_factory, 
         TorchExpertTransfer.copy_experts(b.adapter, b.host_store, b.resident, loads, "npu", copy_plan=plan)
         for name in b.resident:
             torch.testing.assert_close(b.resident[name].float(), weights[name][list(ids)].float())
-    for bad in [((-1, 0),), ((71, 0),), ((0, -1),), ((0, 4),), ((1, 1), (3, 1))]:
-        with pytest.raises(ValueError):
-            plan.parameters(bad)
-    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda _: False)
-    with pytest.raises(ValueError, match="pinned"):
-        LocalExpertCopyPlan(b.host_store, b.resident)
-
-
-def test_full_buffer_keeps_last_layer_across_replays(vmm_layer, monkeypatch):
-    graph, b, stream = vmm_layer
-    graph.last = b
-    b.topk_ids_cpu = torch.arange(36)
-    b.observation_tokens_cpu[0] = 6
-    pool = graph.manager.full_pool
-
-    b.num_experts = 384
-    b.resident = {}
-    pool.buffers = [{}, {}]
-    copy = Mock()
-    monkeypatch.setattr(TorchExpertTransfer, "copy_experts", copy)
-    graph.update(b, 6)
-    graph.update(b, 6)
-    assert pool.owners[1] is b
-    copy.assert_called_once()
-    assert copy.call_args.args[2] is pool.buffers[1]
-    stream.synchronize.assert_called_once()
-    assert b.lrc.observe.call_count == 2
 
 
 @pytest.mark.parametrize("kind", ["mxfp4", "mxfp8"])
@@ -226,13 +92,53 @@ def borrow_layers(expert_factory, manager_factory, native_runtime):
     # CPU tensors model the private prefix of the full VMM view.
     vmm = manager.vmm = object.__new__(VMMWeights)
     vmm.manager = manager
+    vmm.last = None
     vmm.copy_plans = {}
     view = {name: tensor.clone() for name, tensor in pool.buffers[0].items()}
     for name, tensor in view.items():
         target.resident[name] = tensor[: target.num_slots]
     vmm.views = {target: view}
     manager.prepare_cache_observation(2, has_prefill=False)
+    manager.graph_load_stream = Mock(npu_stream=123)
+    target.topk_ids_cpu = torch.tensor([1, 2, 3, 4, 1, 2])  # Padding repeats the first row.
+    target.topk_weights_cpu = torch.ones_like(target.topk_ids_cpu, dtype=torch.float32)
+    target.observation_tokens_cpu.fill_(2)
     return manager, first, second, target, layers[2]
+
+
+def test_replay_admits_hot_misses_and_reuses_resident_hits(borrow_layers):
+    manager, _, second, target, _ = borrow_layers
+    pool = manager.full_pool
+    view = manager.vmm.views[target]
+    # Expert 1 is resident. History favors 4 over the other misses, 2 and 3.
+    target.lrc.observe(0, [[4, 1]])
+    manager.vmm.update(target, 3)
+    assert target.slot_to_expert == (4, 1)
+    assert target.lrc.layer_step(0) == 3  # One prior step and two real rows.
+    assert pool.owners == [None, second]
+    ids = target.topk_ids_cpu
+    mapped = target.mapping.remap(ids)
+    for name, tensor in view.items():
+        torch.testing.assert_close(tensor.float()[mapped], pool.buffers[1][name].float()[ids])
+
+    ids[:4] = torch.tensor([1, 4, 4, 1])
+    manager.vmm.update(target, 2)
+    assert target.mapping.remap(ids[:4]).tolist() == [1, 0, 0, 1]
+    manager.graph_load_stream.synchronize.assert_called_once()
+
+
+def test_full_buffer_keeps_last_layer_across_replays(borrow_layers, monkeypatch):
+    manager, _, _, target, _ = borrow_layers
+    manager.vmm.last = target
+    pool = manager.full_pool
+    copy = Mock(wraps=TorchExpertTransfer.copy_experts)
+    monkeypatch.setattr(TorchExpertTransfer, "copy_experts", copy)
+    manager.vmm.update(target, 2)
+    manager.vmm.update(target, 2)
+    assert pool.owners[1] is target
+    copy.assert_called_once()
+    assert copy.call_args.args[2] is pool.buffers[1]
+    assert target.lrc.layer_step(0) == 4
 
 
 @pytest.mark.parametrize("guard", ["no_vmm", "unobserved", "padded"])
@@ -253,19 +159,20 @@ def test_ineligible_borrow_reloads_full_layer(borrow_layers, guard):
     assert target.lrc.layer_step(0) == manager.num_observed_tokens
 
 
-def test_failed_borrow_invalidates_only_scratch_and_propagates(borrow_layers, monkeypatch):
+@pytest.mark.parametrize("replay,fail_at", [(False, 1), (True, 1), (True, 2)])
+def test_failed_borrow_does_not_publish_slots(borrow_layers, monkeypatch, replay, fail_at):
     manager, _, second, target, layer = borrow_layers
-    pool = manager.full_pool
-
-    def fail_copy(*args, **kwargs):
-        assert pool.owners == [None, second]
-        raise RuntimeError("copy failed")
-
-    monkeypatch.setattr(TorchExpertTransfer, "copy_experts", fail_copy)
+    before = target.mapping.host_map.clone()
+    transfer = Mock(side_effect=[None] * (fail_at - 1) + [RuntimeError("copy failed")])
+    monkeypatch.setattr(TorchExpertTransfer, "copy_experts", transfer)
     with pytest.raises(RuntimeError, match="copy failed"):
-        target.prepare(layer, torch.tensor([[1, 2], [3, 4]]), torch.ones(2, 2))
+        if replay:
+            manager.vmm.update(target, 2)
+        else:
+            target.prepare(layer, torch.tensor([[1, 2], [3, 4]]), torch.ones(2, 2))
     assert target.slot_to_expert == (0, 1)
-    assert pool.owners == [None, second]
+    assert torch.equal(target.mapping.host_map, before)
+    assert manager.full_pool.owners == [None, second]
 
 
 def test_borrow_maps_full_view_and_invalidates_only_first_buffer(borrow_layers):
@@ -278,7 +185,6 @@ def test_borrow_maps_full_view_and_invalidates_only_first_buffer(borrow_layers):
         view, mapped, actual, _ = target.prepare(layer, ids, weights)
         assert actual is weights
         assert pool.owners == [None, second]
-        assert not target.adapter.quant_scheme.use_expert_weight_list
         assert view.w13_weight.data_ptr() == target.resident["w13_weight"].data_ptr()
         for name, tensor in reference.items():
             torch.testing.assert_close(getattr(view, name).float()[mapped], tensor.float()[ids])

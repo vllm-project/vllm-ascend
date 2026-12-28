@@ -47,7 +47,7 @@ class LocalExpertCopyPlan:
                 raise ValueError("incompatible destination expert layout")
             base = tensor.data_ptr()
             destinations = tuple(base + i * size for i in range(self.num_slots))
-            sources = []
+            sources: list[tuple[int, torch.Tensor]] = []
             for chunk in (field.data, *field.extra_data):
                 if not chunk.is_pinned() or not chunk.is_contiguous() or chunk.nbytes != len(chunk) * size:
                     raise ValueError("VMM expert H2D requires pinned native rows matching the field layout")

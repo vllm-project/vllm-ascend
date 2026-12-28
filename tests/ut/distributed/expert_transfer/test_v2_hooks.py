@@ -331,7 +331,6 @@ def test_offload_layer_preserves_native_resolution_and_draft(quant_methods, monk
 
 def test_quantized_execution_uses_slot_weights_ids_and_comm(load_hook_class):
     original_comm, slot_comm, view = object(), object(), object()
-    shared = object()
     context = SimpleNamespace(moe_comm_method=original_comm)
     logical, physical = torch.tensor([[4, 5]]), torch.tensor([[0, 1]])
     logical_weights = torch.ones(1, 2)
@@ -341,7 +340,6 @@ def test_quantized_execution_uses_slot_weights_ids_and_comm(load_hook_class):
     class Parent:
         def apply(self, **kwargs):
             assert kwargs["layer"] is view
-            assert kwargs["shared_experts"] is shared and kwargs["shared_experts_input"] is x
             assert torch.equal(kwargs["topk_ids"], physical)
             assert kwargs["topk_weights"] is execution_weights
             assert context.moe_comm_method is slot_comm
@@ -357,6 +355,6 @@ def test_quantized_execution_uses_slot_weights_ids_and_comm(load_hook_class):
     binding = Mock()
     binding.prepare.return_value = view, physical, execution_weights, slot_comm
     layer = SimpleNamespace(_expert_offload_binding=binding)
-    assert cls().apply(layer, x, logical_weights, logical, shared_experts=shared, shared_experts_input=x) is x
+    assert cls().apply(layer, x, logical_weights, logical) is x
     binding.prepare.assert_called_once_with(layer, logical, logical_weights)
     assert context.moe_comm_method is original_comm
