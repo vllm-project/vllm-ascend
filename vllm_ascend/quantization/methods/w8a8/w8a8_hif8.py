@@ -304,6 +304,22 @@ class AscendW8A8HIF8FusedMoEMethod(_HiF8Activation, AscendW8A8DynamicFusedMoEMet
             params[f"{name}_weight_scale"] = torch.empty(num_experts, width, 1, dtype=torch.float32)
         return params
 
+    def _quantize_moe_activation(
+        self, inputs: MoEMlpComputeInput, x: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if self.act_quant_mode == "dynamic_pertensor":
+            # MC2 and GMM1 may leave unused rows after the routed tokens.
+            # Exclude even NaN padding from the reduction without a host sync.
+            if inputs.group_list_type == 0:  # cumulative counts
+                valid_rows = inputs.group_list[-1:]
+            elif inputs.group_list_type == 1:  # per-expert counts
+                valid_rows = inputs.group_list.sum(dim=0, keepdim=True)
+            else:
+                raise ValueError(f"Unsupported HiF8 group_list_type: {inputs.group_list_type}")
+            padding = torch.arange(x.shape[0], device=x.device) >= valid_rows
+            x = x.masked_fill(padding.unsqueeze(-1), 0)
+        return self._quantize_activation(x)
+
     def _gmm(
         self,
         inputs: MoEMlpComputeInput,
@@ -332,13 +348,13 @@ class AscendW8A8HIF8FusedMoEMethod(_HiF8Activation, AscendW8A8DynamicFusedMoEMet
             raise ValueError("HiF8 experts require unquantized BF16/FP16 dispatch")
         if x.shape[0] == 0:
             return x.new_empty((0, layer.w13_weight.shape[-1]))
-        codes, scale = self._quantize_activation(x)
+        codes, scale = self._quantize_moe_activation(mlp_compute_input, x)
         return self._gmm(mlp_compute_input, codes, layer.w13_weight, layer.w13_weight_scale_fp32, scale)
 
     def apply_act_quant(self, mlp_compute_input: MoEMlpComputeInput, hidden_states: torch.Tensor):
         if hidden_states.shape[0] == 0:
             return hidden_states, None
-        return self._quantize_activation(hidden_states)
+        return self._quantize_moe_activation(mlp_compute_input, hidden_states)
 
     def apply_gmm2(self, mlp_compute_input: MoEMlpComputeInput, hidden_states, act_out_scale):
         layer = mlp_compute_input.layer
