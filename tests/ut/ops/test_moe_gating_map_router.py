@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
-from vllm_ascend.ops.fused_moe.router import eplb_router, router_factory
+from vllm_ascend.ops.fused_moe.router import eplb_router
 from vllm_ascend.ops.fused_moe.router import fused_topk_router as module
 
 
@@ -99,25 +99,9 @@ def test_grouped_sqrtsoftplus_falls_back():
 
 
 @pytest.mark.parametrize("renormalize", [False, True])
-def test_factory_excludes_unnormalized_sigmoid(renormalize):
-    with (
-        patch.object(router_factory, "get_current_hardware_profile") as profile,
-        patch.object(router_factory, "AscendFusedMoERouter") as fused,
-        patch.object(router_factory, "AscendGroupedTopKRouter") as fallback,
-    ):
-        profile.return_value.supports.return_value = False
-        router = router_factory.create_ascend_fused_moe_router(
-            top_k=2, global_num_experts=2048, scoring_func="sigmoid", renormalize=renormalize
-        )
-    if not renormalize:
-        assert router is fallback.return_value
-        fallback.assert_called_once()
-        fused.assert_not_called()
-    else:
-        assert router is fused.return_value
-        fused.assert_called_once()
-        assert fused.call_args.kwargs["renormalize"] is renormalize
-        fallback.assert_not_called()
+def test_fused_router_excludes_unnormalized_sigmoid(renormalize):
+    router, logits, _ = make_router(scoring_func="sigmoid", renormalize=renormalize)
+    assert router.is_fused_supported(logits) is renormalize
 
 
 @pytest.mark.parametrize(

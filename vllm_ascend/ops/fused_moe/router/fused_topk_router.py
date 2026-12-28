@@ -167,6 +167,13 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
         self,
         router_logits: torch.Tensor,
     ) -> bool:
+        if (
+            self.custom_routing_function is not None
+            or self.scoring_func not in ("softmax", "sigmoid", "sqrtsoftplus")
+            # npu_moe_gating_top_k does not support unnormalized sigmoid routing.
+            or (self.scoring_func == "sigmoid" and not self.renormalize)
+        ):
+            return False
         topk_group = self.topk_group if self.topk_group is not None else 1
         num_expert_group = self.num_expert_group if self.num_expert_group is not None else 1
         if not 1 <= topk_group <= num_expert_group:

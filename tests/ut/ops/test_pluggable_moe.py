@@ -125,8 +125,11 @@ def test_bias_dtype_conversion_keeps_gate_parameter(moe_config, monkeypatch):
 @pytest.mark.parametrize("scoring_func,renormalize", [("softmax", True), ("sigmoid", False)])
 def test_routing_fallback_preserves_scores(moe_config, monkeypatch, scoring_func, renormalize):
     router = FusedTopKRouter(top_k=2, global_num_experts=8, scoring_func=scoring_func, renormalize=renormalize)
-    monkeypatch.setattr(router, "is_fused_supported", lambda _: False)
     logits = torch.arange(24, dtype=torch.float32).reshape(3, 8) / 7
+    if scoring_func == "sigmoid" and not renormalize:
+        assert not router.is_fused_supported(logits)
+    else:
+        monkeypatch.setattr(router, "is_fused_supported", lambda _: False)
     weights, ids = router.select_experts(torch.zeros(3, 128), logits)
     scores = logits.softmax(-1) if scoring_func == "softmax" else logits.sigmoid()
     expected_weights, expected_ids = scores.topk(2, dim=-1)
@@ -338,3 +341,34 @@ def test_310_router_replacements_initialize_the_selected_contract(moe_config, sc
     assert router.top_k == 2
     assert router.global_num_experts == 8
     assert router.use_grouped_topk == (scheme == "grouped")
+
+
+def test_pluggable_routers_keep_routed_experts_fast_paths(moe_config):
+    from vllm_ascend._310p.fused_moe.pluggable_router import AscendTopKRouter310
+    from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
+
+    class _CustomSubRouter(AscendTopKRouter):
+        pass
+
+    fused_routers = [
+        FusedTopKRouter(top_k=2, global_num_experts=8),
+        GroupedTopKRouter(top_k=2, global_num_experts=8, num_expert_group=2, topk_group=1),
+        FusedTopKBiasRouter(top_k=2, global_num_experts=8, e_score_correction_bias=torch.zeros(8)),
+        fused_topk_router.AscendFusedTopKRouter(top_k=2, global_num_experts=8),
+    ]
+    for router in fused_routers:
+        assert routed_experts._is_native_fused_router(router)
+        assert type(router) in routed_experts._ASCEND_BUILTIN_ROUTERS
+
+    grouped = AscendGroupedTopKRouter(top_k=2, global_num_experts=8)
+    assert not routed_experts._is_native_fused_router(grouped)
+    assert type(grouped) in routed_experts._ASCEND_BUILTIN_ROUTERS
+
+    non_builtin = [
+        CustomRoutingRouter(top_k=2, global_num_experts=8, custom_routing_function=lambda **_: None),
+        AscendTopKRouter310(top_k=2, global_num_experts=8),
+        _CustomSubRouter(top_k=2, global_num_experts=8),
+    ]
+    for router in non_builtin:
+        assert not routed_experts._is_native_fused_router(router)
+        assert type(router) not in routed_experts._ASCEND_BUILTIN_ROUTERS
