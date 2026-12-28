@@ -2,14 +2,13 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
-from vllm.config import ParallelConfig
+from vllm.config import ParallelConfig, ParallelGroup
 
-from vllm_ascend.ascend_config import FinegrainedTPConfig
+from vllm_ascend.ascend_config import FinegrainedTPConfig, configure_o_projection
 from vllm_ascend.distributed import parallel_state
 from vllm_ascend.distributed.parallel_state import (
     _LMTP,
     _MC2,
-    _OTP,
     _P_TP,
     destroy_ascend_model_parallel,
     get_global_rank,
@@ -79,11 +78,15 @@ def test_init_ascend_model_parallel(mock_distributed, parallel_config, otp_size,
                 get_shared_expert_tp_group()
         mc2_group = get_mc2_group()
         lmheadtp_group = get_lmhead_tp_group()
-        if otp_size > 1:
-            assert get_otp_group() is not None
-        else:
-            with pytest.raises(AssertionError, match="output tensor parallel group is not initialized"):
-                get_otp_group()
+        # Ascend no longer creates or destroys an independent OTP coordinator.
+        group = MagicMock()
+        layout = SimpleNamespace(tokens=group) if otp_size > 1 else None
+        with patch.object(parallel_state, "get_projection_group", return_value=layout):
+            if layout is not None:
+                assert get_otp_group() is group
+            else:
+                with pytest.raises(AssertionError, match="output tensor parallel group is not initialized"):
+                    get_otp_group()
         p_tp_group = get_p_tp_group()
         assert mc2_group is not None
         assert lmheadtp_group is not None
@@ -91,8 +94,8 @@ def test_init_ascend_model_parallel(mock_distributed, parallel_config, otp_size,
 
         destroy_ascend_model_parallel()
         assert _MC2 is None
+        group.destroy.assert_not_called()
         assert _LMTP is None
-        assert _OTP is None
         assert _P_TP is None
 
 
@@ -188,7 +191,7 @@ def test_get_global_rank_defaults_to_current_config():
 def test_kvpp_group_stays_inside_pipeline_stage(monkeypatch, size, pcp_size):
     from vllm_ascend.distributed import parallel_state
 
-    for name in ("_KVPP", "_MC2", "_P_TP", "_OTP", "_LMTP", "_EMBED_TP", "_MLP_TP"):
+    for name in ("_KVPP", "_MC2", "_P_TP", "_LMTP", "_EMBED_TP", "_MLP_TP"):
         monkeypatch.setattr(parallel_state, name, None)
     config = SimpleNamespace(
         kvpp_config=SimpleNamespace(size=size),
@@ -243,7 +246,7 @@ def test_kvpp_group_stays_inside_pipeline_stage(monkeypatch, size, pcp_size):
 def test_engram_dp_pcp_group_reuses_upstream_node_partition(monkeypatch, shared, pcp, shard_size):
     from vllm_ascend.distributed import parallel_state
 
-    for name in ("_KVPP", "_MC2", "_P_TP", "_OTP", "_LMTP", "_EMBED_TP", "_MLP_TP"):
+    for name in ("_KVPP", "_MC2", "_P_TP", "_LMTP", "_EMBED_TP", "_MLP_TP"):
         monkeypatch.setattr(parallel_state, name, None)
     config = SimpleNamespace(
         kvpp_config=SimpleNamespace(size=1),
@@ -302,3 +305,67 @@ def test_engram_dp_pcp_group_reuses_upstream_node_partition(monkeypatch, shared,
         assert upstream.get_engram_dp_group() is not group
     parallel_state.destroy_ascend_model_parallel()
     upstream.destroy_model_parallel()
+
+
+@pytest.mark.parametrize(
+    "pcp,legacy,requested,expected,enabled",
+    [
+        (2, 1, None, 1, True),
+        (1, 1, None, 1, True),
+        (1, 2, None, 2, True),
+        (1, 2, 2, 2, True),
+        (2, 1, 1, 1, False),
+        (2, 1, 4, 4, True),
+    ],
+)
+def test_o_projection_migration(pcp, legacy, requested, expected, enabled):
+    pc = ParallelConfig(
+        data_parallel_size=2,
+        prefill_context_parallel_size=pcp,
+        is_moe_model=True,
+        distributed_executor_backend="mp",
+        tensor_parallel_group_sizes={} if requested is None else {ParallelGroup.O_PROJ: requested},
+    )
+    vc = SimpleNamespace(
+        parallel_config=pc,
+        additional_config={},
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(o_groups=8)),
+    )
+    cfg = SimpleNamespace(
+        finegrained_tp_config=FinegrainedTPConfig(oproj_tensor_parallel_size=legacy),
+        enable_pcp_o_proj_weight_sharding=True,
+    )
+    configure_o_projection(vc, cfg)
+    assert pc.o_proj_tp_size == expected
+    assert cfg.enable_pcp_o_proj_weight_sharding == enabled
+    assert cfg.finegrained_tp_config.oproj_tensor_parallel_size == legacy
+
+
+@pytest.mark.parametrize(
+    "pcp,legacy,requested,flag,groups,reason",
+    [
+        (1, 2, 1, None, 8, "oproj_tensor_parallel_size"),
+        (2, 1, 2, False, 8, "enable_pcp_o_proj_weight_sharding"),
+        (2, 1, 1, True, 8, "enable_pcp_o_proj_weight_sharding"),
+        (2, 1, 4, None, 2, "o_groups"),
+    ],
+)
+def test_o_projection_conflict(pcp, legacy, requested, flag, groups, reason):
+    pc = ParallelConfig(
+        data_parallel_size=2,
+        prefill_context_parallel_size=pcp,
+        is_moe_model=True,
+        distributed_executor_backend="mp",
+        tensor_parallel_group_sizes={ParallelGroup.O_PROJ: requested},
+    )
+    vc = SimpleNamespace(
+        parallel_config=pc,
+        additional_config={} if flag is None else {"enable_pcp_o_proj_weight_sharding": flag},
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(o_groups=groups)),
+    )
+    cfg = SimpleNamespace(
+        finegrained_tp_config=FinegrainedTPConfig(oproj_tensor_parallel_size=legacy),
+        enable_pcp_o_proj_weight_sharding=flag,
+    )
+    with pytest.raises(ValueError, match=reason):
+        configure_o_projection(vc, cfg)
