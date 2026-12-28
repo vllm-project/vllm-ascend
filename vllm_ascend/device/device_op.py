@@ -18,7 +18,7 @@
 import os
 from functools import lru_cache
 from importlib import import_module
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
 import torch.nn.functional as F
@@ -47,15 +47,17 @@ ACL_HOST_REG_PINNED = 0x10000000
 INT64_MAX = torch.iinfo(torch.int64).max
 _SFA_MAX_GENERIC_QUERY_GROUP_SIZE = 64
 _SFA_PADDED_QUERY_GROUP_SIZE = 128
-_INDEXER_QUANT_MODE_BY_FORMAT = {
-    "fp8": 1,
-    "mxfp4": 5,
-    "int8": 2,
-}
-_INDEXER_KV_DTYPE_BY_FORMAT = {
-    "fp8": torch.float8_e4m3fn,
-    "mxfp4": torch.uint8,
-    "int8": torch.int8,
+
+
+class _IndexerKVFormat(NamedTuple):
+    dtype: torch.dtype
+    qli_quant_mode: int
+
+
+_INDEXER_KV_FORMATS = {
+    "fp8": _IndexerKVFormat(torch.float8_e4m3fn, 1),
+    "mxfp4": _IndexerKVFormat(torch.uint8, 5),
+    "int8": _IndexerKVFormat(torch.int8, 2),
 }
 
 
@@ -992,18 +994,18 @@ class BaseDeviceAdaptor:
     @staticmethod
     def get_dsa_indexer_quant_mode(indexer_kv_format: str) -> int:
         """Return the QLI quant_mode for the validated indexer cache format."""
-        return _INDEXER_QUANT_MODE_BY_FORMAT[indexer_kv_format]
+        return _INDEXER_KV_FORMATS[indexer_kv_format].qli_quant_mode
 
     @staticmethod
     def get_dsa_indexer_kv_dtype(indexer_kv_format: str) -> torch.dtype:
         """Return the indexer KV cache storage dtype for the validated format."""
-        return _INDEXER_KV_DTYPE_BY_FORMAT[indexer_kv_format]
+        return _INDEXER_KV_FORMATS[indexer_kv_format].dtype
 
     @staticmethod
     def indexer_quantize_query(q, indexer_kv_format: str = "int8"):
         """Quantize indexer query for lightning_indexer.
         Non-A5: int8 quant with float16 scale."""
-        quant_dtype = _INDEXER_KV_DTYPE_BY_FORMAT[indexer_kv_format]
+        quant_dtype = _INDEXER_KV_FORMATS[indexer_kv_format].dtype
         q_quant, q_scale = torch_npu.npu_dynamic_quant(q, dst_type=quant_dtype)
         q_scale = q_scale.to(torch.float16)
         return q_quant, q_scale
@@ -1020,7 +1022,7 @@ class BaseDeviceAdaptor:
     ):
         """Quantize q and scatter kv into indexer cache.
         Non-A5: int8 quant + 2x scatter_nd_update_sk for k_cache and scale_cache."""
-        quant_dtype = _INDEXER_KV_DTYPE_BY_FORMAT[indexer_kv_format]
+        quant_dtype = _INDEXER_KV_FORMATS[indexer_kv_format].dtype
         q, q_scale = BaseDeviceAdaptor.indexer_quantize_query(q, indexer_kv_format)
 
         kv_out = kv
@@ -1050,7 +1052,7 @@ class BaseDeviceAdaptor:
         ``indexer_scale_cache`` is accepted for a uniform A5 call; Non-A5 writes it in Part3."""
         if kv is None:
             return None, None
-        quant_dtype = _INDEXER_KV_DTYPE_BY_FORMAT[indexer_kv_format]
+        quant_dtype = _INDEXER_KV_FORMATS[indexer_kv_format].dtype
         kv_out, kv_scale = torch_npu.npu_dynamic_quant(kv, dst_type=quant_dtype)
         kv_scale = kv_scale.unsqueeze(-1)
         torch.ops._C_ascend.npu_scatter_nd_update_sk(indexer_k_cache, slot_mapping, kv_out)
@@ -2011,7 +2013,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         if indexer_kv_format == "mxfp4":
             q_quant, q_scale = torch_npu.npu_dynamic_mx_quant(q, dst_type=torch_npu.float4_e2m1fn_x2)
             return q_quant.view(torch.float4_e2m1fn_x2), _pack_mxfp4_scale(q_scale)
-        quant_dtype = _INDEXER_KV_DTYPE_BY_FORMAT[indexer_kv_format]
+        quant_dtype = _INDEXER_KV_FORMATS[indexer_kv_format].dtype
         q_quant, q_scale = torch_npu.npu_dynamic_quant(q, dst_type=quant_dtype)
         return q_quant, q_scale.float()
 
