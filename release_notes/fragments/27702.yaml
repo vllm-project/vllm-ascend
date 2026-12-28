@@ -1,0 +1,7 @@
+pr: 27702
+entries:
+  - category: dependency
+    text: vllm-ascend can now be built on an NPU-only machine with PyTorch 2.11 as well as 2.10.
+      The build accepts PyTorch versions from 2.10.0 up to, but excluding, 2.12.0; an empty
+      placeholder is defined for the torch::cudart target so that no CUDA library is needed.
+      The computation of the operators is unchanged.
