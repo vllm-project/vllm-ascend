@@ -28,6 +28,7 @@ def test_register_customop_overrides_mm_encoder_attention_for_310p():
     try:
         utils._ASCEND_CUSTOMOP_IS_REIGISTERED = False
         with (
+            mock.patch.object(utils, "REGISTERED_ASCEND_OPS", {}),
             mock.patch("vllm.model_executor.custom_op.CustomOp.register_oot"),
             mock.patch(
                 "vllm_ascend.utils.get_current_hardware_profile",
@@ -35,8 +36,7 @@ def test_register_customop_overrides_mm_encoder_attention_for_310p():
             ),
         ):
             utils.register_ascend_customop()
-
-        assert utils.REGISTERED_ASCEND_OPS["MMEncoderAttention"] is AscendMMEncoderAttention310
+            assert utils.REGISTERED_ASCEND_OPS["MMEncoderAttention"] is AscendMMEncoderAttention310
     finally:
         utils._ASCEND_CUSTOMOP_IS_REIGISTERED = original_registered
 

@@ -1200,12 +1200,6 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
 
     REGISTERED_ASCEND_OPS["KimiK3MultiHeadLatentAttentionWrapper"] = AscendKimiK3MultiHeadLatentAttention
 
-    # vLLM 0.36.0 predates the Bailing KDA interface introduced in vllm#75175.
-    if not vllm_version_is("0.36.0"):
-        from vllm_ascend.ops.bailing_moe_v3_kda import AscendBailingMoeV3KimiDeltaAttention
-
-        REGISTERED_ASCEND_OPS["BailingMoeV3KimiDeltaAttention"] = AscendBailingMoeV3KimiDeltaAttention
-
     if vllm_config is None:
         try:
             from vllm.config import get_current_vllm_config
@@ -1255,6 +1249,13 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
         from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention
 
         REGISTERED_ASCEND_OPS["GatedDeltaNetAttention"] = AscendGatedDeltaNetAttention
+
+        # Bailing KDA imports fla_npu, which is optional on 310P.
+        # vLLM 0.36.0 predates the Bailing KDA interface introduced in vllm#75175.
+        if not vllm_version_is("0.36.0"):
+            from vllm_ascend.ops.bailing_moe_v3_kda import AscendBailingMoeV3KimiDeltaAttention
+
+            REGISTERED_ASCEND_OPS["BailingMoeV3KimiDeltaAttention"] = AscendBailingMoeV3KimiDeltaAttention
 
     for name, op_cls in REGISTERED_ASCEND_OPS.items():
         registered_cls = CustomOp.register_oot(_decorated_op_cls=op_cls, name=name)
