@@ -1,3 +1,7 @@
+# Fallback for RFCs created without the issue template, which already adds
+# the RFC label itself.
+rfc:
+  - '/^\[RFC\]/i'
 core-features:
   - '/((pd|(prefill[- ]?decode))\s+disaggregation|kv cache pool|aclgraph|cpu binding|quantization)/i'
 pd-disaggregation:
