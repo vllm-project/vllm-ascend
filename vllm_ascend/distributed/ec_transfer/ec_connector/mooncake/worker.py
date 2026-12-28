@@ -413,6 +413,12 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
                 # Still join possible native readers before propagating fatal.
                 async_error = error
         self._control_executor.shutdown(wait=True)
+        if not vllm_version_is("0.36.0"):
+            # Direct GET sends may be blocked on a parked reservation after
+            # the dispatcher exits. Resolve those futures before joining them.
+            aborted = self._producer_pushes.abort_retries(RuntimeError("EC Mooncake worker is shutting down"))
+            for record in aborted:
+                self._release_preserved_reservations(record)
         get_executor = getattr(self, "_get_executor", None)
         if get_executor is not None:
             get_executor.shutdown(wait=True)
@@ -425,6 +431,8 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         if self._shard_pool is not None:
             self._shard_pool.shutdown(wait=True)
         self._control_client.close()
+        if not vllm_version_is("0.36.0"):
+            self._cleanup_executor.shutdown(wait=True)
         if self._output_store is not None:
             # No producer task can choose or submit a Store path after this
             # point. Drain Store before releasing its arena or shared engine.

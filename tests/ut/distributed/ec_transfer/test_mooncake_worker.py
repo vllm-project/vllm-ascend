@@ -68,6 +68,7 @@ def _make_lifecycle_worker() -> AscendECMooncakeWorker:
     if vllm_version_is("0.36.0"):
         worker._store_config = ("namespace", 4, 1024, 256)
     else:
+        worker._cleanup_executor = MagicMock()
         worker._store_loader = None
         worker._store_config = ("namespace", None, 1024, 256, "segment-a")
     worker._output_store = None
@@ -1131,6 +1132,10 @@ def test_shutdown_keeps_direct_send_dependencies_alive_until_async_get_settles(f
     worker._async_store_get = MagicMock()
     worker._get_executor = MagicMock()
     order = []
+    if not vllm_version_is("0.36.0"):
+        parked = MagicMock()
+        worker._producer_pushes.abort_retries.return_value = [parked]
+        worker._release_preserved_reservations = MagicMock(side_effect=lambda record: order.append("release"))
 
     def finish_get():
         order.append("get")
@@ -1147,5 +1152,10 @@ def test_shutdown_keeps_direct_send_dependencies_alive_until_async_get_settles(f
             worker.close()
     else:
         worker.close()
-    assert order == ["get", "send"]
+    if vllm_version_is("0.36.0"):
+        assert order == ["get", "send"]
+    else:
+        assert order == ["get", "release", "send"]
+        worker._release_preserved_reservations.assert_called_once_with(parked)
+        worker._cleanup_executor.shutdown.assert_called_once_with(wait=True)
     worker._control_client.close.assert_called_once()
