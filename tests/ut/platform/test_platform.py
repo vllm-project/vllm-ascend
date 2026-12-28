@@ -1322,7 +1322,9 @@ class TestNPUPlatform(TestBase):
             enable_sp_patch.start()
             self.addCleanup(enable_sp_patch.stop)
         self.platform = NPUPlatform()
-        self.platform.supported_quantization[:] = ["ascend", "compressed-tensors"]
+        quantization = patch.object(NPUPlatform, "supported_quantization", ["ascend", "compressed-tensors"])
+        quantization.start()
+        self.addCleanup(quantization.stop)
 
     def test_v41_producer_dcp_snapshots_after_quantization_detection(self):
         from vllm_ascend.models.deepseek_v41 import cache_config

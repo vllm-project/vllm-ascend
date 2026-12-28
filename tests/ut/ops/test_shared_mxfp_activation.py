@@ -37,6 +37,7 @@ class TestSharedMXFPActivation(unittest.TestCase):
             "_finish_linear_wrapped_mlp",
             "_finish_shared_mlp",
             "_select_mlp_path",
+            "_shared_linear_quant_type",
             "part2",
             "validate_consistency",
         }

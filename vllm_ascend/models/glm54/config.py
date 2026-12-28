@@ -85,6 +85,21 @@ class GlmLoopTextConfig(GlmMoeDsaConfig):
 
         return Glm54SFABackend, Glm54IndexerBackend
 
+    def get_sail_mxfp4_expert_quant_description(self) -> dict[str, str]:
+        """Describe physical sparse layers before mapping the loop and coda.
+
+        ModelSlim uses expert zero as the template for each fused MoE.
+        """
+        assert self.mlp_layer_types is not None  # Initialized by __post_init__.
+        sparse = [index for index, kind in enumerate(self.mlp_layer_types) if kind == "sparse"]
+        if self.model_type == GLM54_MTP_TYPE:
+            sparse = [self.num_hidden_layers]  # The predictor follows the physical backbone.
+        return {
+            f"model.layers.{index}.mlp.experts.0.{proj}.weight": "W4A8_MXFP"
+            for index in sparse
+            for proj in ("gate_proj", "up_proj", "down_proj")
+        }
+
     def get_quant_config_mapper(self):
         from vllm_ascend.models.glm54.quantization import Glm54QuantConfigMapper, get_mtp_weights_mapper
 

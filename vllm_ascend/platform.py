@@ -49,6 +49,7 @@ from vllm_ascend.device.hardware_profile import (
     DeviceAdaptorFamily,
     HardwareCapability,
     QuantizationBackendFamily,
+    WeightFormat,
     get_current_hardware_profile,
 )
 from vllm_ascend.feature_validation import (
@@ -137,6 +138,12 @@ class NPUPlatform(Platform):
         "modelopt_mxfp8",
         "mxfp8",
     ]
+
+    @classmethod
+    def verify_quantization(cls, quant: str) -> None:
+        super().verify_quantization(quant)
+        if quant == "sail_mxfp4_fp8" and not get_current_hardware_profile().supports_weight_format(WeightFormat.MXFP4):
+            raise ValueError("SAIL MXFP4/FP8 requires an Ascend device with MXFP4 weight support.")
 
     @classmethod
     def supports_non_gated_moe(cls) -> bool:
@@ -477,6 +484,7 @@ class NPUPlatform(Platform):
                 AscendFp8Config,
                 AscendModelOptMxFp8Config,
                 AscendModelSlimConfig,
+                AscendSailMxFp4Fp8Config,
             )
         else:
             from vllm_ascend._310p.quantization import AscendModelSlimConfig310  # noqa: F401

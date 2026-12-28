@@ -28,12 +28,14 @@ if TYPE_CHECKING:
     from .configs.fp8_config import AscendFp8Config
     from .configs.modelopt_mxfp8_config import AscendModelOptMxFp8Config
     from .configs.modelslim_config import AscendModelSlimConfig
+    from .configs.sail_mxfp4_fp8_config import AscendSailMxFp4Fp8Config
 
 __all__ = [
     "AscendModelSlimConfig",
     "AscendCompressedTensorsConfig",
     "AscendFp8Config",
     "AscendModelOptMxFp8Config",
+    "AscendSailMxFp4Fp8Config",
 ]
 
 
@@ -54,4 +56,8 @@ def __getattr__(name: str) -> Any:
         from .configs.modelopt_mxfp8_config import AscendModelOptMxFp8Config
 
         return AscendModelOptMxFp8Config
+    if name == "AscendSailMxFp4Fp8Config":
+        from .configs.sail_mxfp4_fp8_config import AscendSailMxFp4Fp8Config
+
+        return AscendSailMxFp4Fp8Config
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

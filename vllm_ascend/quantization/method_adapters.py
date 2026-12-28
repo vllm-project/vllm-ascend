@@ -16,6 +16,8 @@
 # This file is a part of the vllm-ascend project.
 #
 
+from typing import TYPE_CHECKING
+
 import torch
 from vllm.distributed import get_tensor_model_parallel_rank
 from vllm.model_executor.layers.fused_moe import FusedMoEMethodBase, FusedMoeWeightScaleSupported
@@ -30,6 +32,9 @@ from vllm_ascend.utils import mlp_tp_enable, oproj_tp_enable
 
 from .methods import AscendAttentionScheme, AscendLinearScheme, AscendMoEScheme, is_mx_quant_type
 from .methods.base import PreparedLinearInput
+
+if TYPE_CHECKING:
+    from .sail_checkpoint import SailCheckpointWeightCheck
 
 # vLLM's typed parameter classes take these through their constructor and expose
 # them as read-only properties, so replaying them via set_weight_attrs raises.
@@ -80,6 +85,8 @@ class AscendLinearMethod(LinearMethodBase):
     Args:
         scheme: The quantization scheme instance (e.g., AscendW8A8DynamicLinearMethod).
     """
+
+    weight_check: "SailCheckpointWeightCheck | None" = None
 
     def __init__(self, scheme: AscendLinearScheme) -> None:
         self.quant_method = scheme
@@ -204,7 +211,18 @@ class AscendLinearMethod(LinearMethodBase):
                     self.quant_method.group_size,
                 )
 
+        if self.weight_check is not None:
+            self.weight_check.install_linear(layer, output_partition_sizes, extra_weight_attrs["weight_loader"])
+
+    def dequantize_weight(self, layer):
+        # DequantLinearMethod bypasses the base method's post-load hook.
+        if self.weight_check is not None:
+            self.weight_check.validate(layer)
+        return super().dequantize_weight(layer)
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if self.weight_check is not None:
+            self.weight_check.validate(layer)
         if hasattr(self.quant_method, "process_weights_after_loading"):
             self.quant_method.process_weights_after_loading(layer)
 
@@ -218,7 +236,10 @@ class AscendLinearMethod(LinearMethodBase):
         - deq_scale: Computed as input_scale * weight_scale
         - weight_scale: May be computed or have default values for some models
         """
-        return {"weight_offset", "quant_bias", "deq_scale", "weight_scale"}
+        computed = {"weight_offset", "quant_bias", "deq_scale"}
+        if self.weight_check is None:
+            computed.add("weight_scale")
+        return computed
 
     def apply(
         self,
@@ -284,6 +305,8 @@ class AscendFusedMoEMethod(FusedMoEMethodBase):
         moe_config: The FusedMoE configuration.
     """
 
+    weight_check: "SailCheckpointWeightCheck | None" = None
+
     def __init__(self, scheme: AscendMoEScheme, moe_config: FusedMoEConfig) -> None:
         super().__init__(moe_config)
         self.quant_method = scheme
@@ -331,6 +354,8 @@ class AscendFusedMoEMethod(FusedMoEMethodBase):
             set_weight_attrs(param, extra_weight_attrs)
             if any(fields in param_key for fields in per_group_param):
                 param.quant_method = FusedMoeWeightScaleSupported.GROUP.value
+        if self.weight_check is not None:
+            self.weight_check.install_experts(layer, num_experts, extra_weight_attrs["weight_loader"])
 
     def apply(
         self,
@@ -354,6 +379,8 @@ class AscendFusedMoEMethod(FusedMoEMethodBase):
         return self.quant_method.get_eplb_weight_views(layer)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if self.weight_check is not None:
+            self.weight_check.validate(layer)
         if hasattr(self.quant_method, "process_weights_after_loading"):
             self.quant_method.process_weights_after_loading(layer)
 

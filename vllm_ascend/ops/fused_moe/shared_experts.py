@@ -337,7 +337,21 @@ class AscendSharedExperts:
         ):
             self._wrap_linear_for_megamoe_fusion(linear, slot)
 
+    @staticmethod
+    def _shared_linear_quant_type(linear, default: QuantType) -> QuantType:
+        # AscendLinearMethod wraps the scheme. Some other methods declare the
+        # type directly on the adapter.
+        method = getattr(linear, "quant_method", None)
+        for candidate in (getattr(method, "quant_method", None), method):
+            declared = getattr(candidate, "quant_type", None)
+            if isinstance(declared, QuantType):
+                return declared
+        return default
+
     def _megamoe_shared_incompatibility(self) -> str | None:
+        for linear in (self.layer.gate_up_proj, self.layer.down_proj):
+            if self._shared_linear_quant_type(linear, QuantType.NONE) == QuantType.W8A8FP:
+                return "channelwise FP8 shared experts require separate linear execution"
         if getattr(self.layer, "expert_gate", None) is not None:
             return "the fused shared expert cannot apply an output gate"
         if any(getattr(linear, "bias", None) is not None for linear in (self.layer.gate_up_proj, self.layer.down_proj)):
@@ -535,7 +549,15 @@ class AscendSharedExperts:
         # checkpoints rely on it: W4A8MXFP shared under W8A8MXFP routed runs the
         # shared GMM in A8W4-FP mode). Fall back to the weight-dtype heuristic
         # when the method declares nothing.
-        shared_quant_type = getattr(getattr(linear, "quant_method", None), "quant_type", QuantType.NONE)
+        shared_quant_type = self._shared_linear_quant_type(linear, QuantType.NONE)
+        # E4M3 carriers are also used by channelwise FP8. Check the scale
+        # storage even for legacy methods that declare no quantization type.
+        if is_mxfp_payload and (
+            shared_quant_type == QuantType.W8A8FP
+            or getattr(getattr(linear, "weight_scale", None), "dtype", None) not in (torch.uint8, torch.float8_e8m0fnu)
+        ):
+            self._disable_megamoe_shared_fusion("MXFP shared experts require E8M0 scales")
+            return
         if is_int8:
             # The A3 INT8 shared payload is validated for W8A8 only. A W4A8
             # shared linear materializes int32 packed weights and is rejected by
@@ -564,6 +586,9 @@ class AscendSharedExperts:
                 return
         else:
             shared_quant_type = QuantType.W4A4MXFP if packed_fp4 else QuantType.W8A8MXFP
+        if self._megamoe_shared_quant_type not in (QuantType.NONE, shared_quant_type):
+            self._disable_megamoe_shared_fusion("shared gate-up and down use different quantization types")
+            return
         self._megamoe_shared_quant_type = shared_quant_type
         if packed_fp4:
             # Packed FP4 stores two logical K values per byte.
@@ -1513,12 +1538,10 @@ class AscendSharedExperts:
         # Legacy schemes without a declaration retain the routed type.
         # Keep self.quant_type unchanged for routed/MegaMoe dispatch; only the
         # shared MLP branches below use this locally resolved quantization type.
-        shared_types = []
-        for linear in (self.layer.gate_up_proj, self.layer.down_proj):
-            method = getattr(linear, "quant_method", None)
-            scheme = getattr(method, "quant_method", method)
-            declared = getattr(scheme, "quant_type", None)
-            shared_types.append(declared if isinstance(declared, QuantType) else self.quant_type)
+        shared_types = [
+            self._shared_linear_quant_type(linear, self.quant_type)
+            for linear in (self.layer.gate_up_proj, self.layer.down_proj)
+        ]
         # A fused pipeline requires matching Gate-Up and Down recipes. If they
         # differ, keep each registered linear's own quantization via its wrapper.
         quant_type = shared_types[0] if shared_types[0] == shared_types[1] else QuantType.NONE

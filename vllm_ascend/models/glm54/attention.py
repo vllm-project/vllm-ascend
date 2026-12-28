@@ -42,6 +42,7 @@ from vllm_ascend.models.glm54 import catlass
 from vllm_ascend.models.glm54.config import GLM54_MTP_TYPE
 from vllm_ascend.models.glm54.quantization import Glm54MXFP8IndexerProjection, Glm54MXFP8KVProjection
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
+from vllm_ascend.quantization.methods.w8a8.w8a8fp8_dynamic import AscendW8A8FP8DynamicLinearMethod
 from vllm_ascend.utils import ASCEND_QUANTIZATION_METHOD
 
 
@@ -235,6 +236,10 @@ class _Glm54SFAMixin(AscendSFAImpl):
         scheme = self._get_layer_quant_method(self.kv_b_proj)
         if isinstance(scheme, AscendW8A8MXFP8DynamicLinearMethod):
             self.kv_b_proj.quant_method = Glm54MXFP8KVProjection(scheme)
+        elif isinstance(scheme, AscendW8A8FP8DynamicLinearMethod):
+            # As for indexer.wk, load the FP8 shard and its scales separately,
+            # then restore BF16 before SFA absorbs the projection.
+            DequantLinearMethod.wrap(self.kv_b_proj)
 
     def retain_loop_topk(self) -> None:
         """Save this anchor's selection for the later passes sharing its buffer."""
