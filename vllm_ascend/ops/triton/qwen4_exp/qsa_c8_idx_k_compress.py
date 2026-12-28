@@ -208,8 +208,14 @@ def _compress_and_commit_idx_k_work_item(
         "comp_slots_cap",
         "pos_stride_axis",
         "rotary_rows",
+        "rotary_stride",
         "s_raw",
+        "s_st_blk",
+        "s_st_tok",
+        "s_rp_blk",
+        "s_rp_tok",
         "s_tbl_req",
+        "s_comp_blk",
     )
 )
 def _qsa_idx_k_compress_kernel(

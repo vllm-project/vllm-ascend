@@ -39,12 +39,12 @@
 
 ## JIT specialization and compilation counts
 
-Dynamic token counts (`total_rows`, `num_live`, `num_store_rows`, `num_k_work`, `num_reqs`), pool/rotary capacities (`main_cap`, `num_state_blks`, `comp_slots_cap`, `rotary_rows`), and per-step variable strides (`pos_stride_axis`, `stride_iq_row`, `s_raw`, `s_tbl_req`) are annotated with `do_not_specialize=(...)`, while fixed 16B-aligned KV/Indexer cache and rotary strides retain alignment specialization for vectorized MTE2/MTE3 DMA bursts:
+All dynamic token counts (`total_rows`, `num_live`, `num_store_rows`, `num_k_work`, `num_reqs`), pool/rotary capacities (`main_cap`, `num_state_blks`, `comp_slots_cap`, `rotary_rows`), and runtime tensor/cache strides (`pos_stride_axis`, `rotary_stride`, `stride_iq_row`, `s_raw`, `s_kc_*`, `s_vc_*`, `s_ks_*`, `s_st_*`, `s_rp_*`, `s_tbl_req`, `s_comp_blk`) are annotated with `do_not_specialize=(...)`, while `_qsa_main_kv_c8_kernel` specializes `KV_CONTIG_HEAD_PAGE` / `KS_CONTIG_TOKEN` for contiguous 2 KB `LBHNC` MTE3 DMA bursts:
 
 | Kernel | `tl.constexpr` specialization axes | Expected steady-state variants per model TP rank |
 | --- | --- | --- |
 | `_qsa_main_q_gate_kernel` | `NUM_Q_HEADS`, `Q_CHUNK_HEADS`, `INPUT_ROW_SIZE`, `MAIN_EPS`, `SINGLE_POS_AXIS`, `WRITE_BF16_QKV` | `1` (prefill `T > 256` only) |
-| `_qsa_main_kv_c8_kernel` | `NUM_Q_HEADS`, `NUM_KV_HEADS`, `INPUT_ROW_SIZE`, `MAIN_EPS`, `SINGLE_POS_AXIS`, `MAIN_PAGE_SIZE`, `KS_CONTIG_TOKEN`, `WRITE_BF16_QKV`, `FUSE_KV_STORE`, `BM_KV` | `1` (prefill `T > 256` only) |
+| `_qsa_main_kv_c8_kernel` | `NUM_Q_HEADS`, `NUM_KV_HEADS`, `INPUT_ROW_SIZE`, `MAIN_EPS`, `SINGLE_POS_AXIS`, `MAIN_PAGE_SIZE`, `KV_CONTIG_HEAD_PAGE`, `KS_CONTIG_TOKEN`, `WRITE_BF16_QKV`, `FUSE_KV_STORE`, `BM_KV` | `1` (prefill `T > 256` only) |
 | `_qsa_qli_query_kernel` | `NUM_INDEX_Q_HEADS`, `PADDED_HEADS`, `INDEX_EPS`, `SINGLE_POS_AXIS`, `BM_IQ` | `1` (prefill `T > 256` only) |
 | `_qsa_idx_k_compress_kernel` | `INDEX_K_EPS`, `STATE_SIZE`, `LOAD_ROPE`, `SINGLE_AXIS`, `COMP_PAGE`, `BG_K` (`1` vs `8`) | `<= 2` (`BG_K=8` for `W >= 32`, `BG_K=1` for `W < 32`) |
 | `_qsa_c8_prepare_small_kernel` | Static head/page/eps geometry, `SINGLE_AXIS`, `WRITE_BF16_QKV`, `FUSE_QLI_Q`, `FUSE_MAIN_Q`, `FUSE_KV_STORE` | `<= 2` (`1` decode + `1` small-prefill `T <= 256`) |
@@ -68,6 +68,5 @@ Dynamic token counts (`total_rows`, `num_live`, `num_store_rows`, `num_k_work`, 
 BF16 outputs (`q_output`, `kv_output`, `gate_output`) and `compressor_state_cache` / `compressed_cache` / `main_value_cache` match the unfused 6-kernel reference chain bit-for-bit (`torch.equal`), and dynamic INT8 codes (`main_q_codes`, `qli_q_codes`, `main_key_cache`) match CPU FP32 `round(x / scale).clamp(-127, 127)` (`0-ULP` against the stored device scale, `<= 1` INT8 code step against scalar-unit 1D `amax / 127` scale reduction).
 
 ```bash
-TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut/models/qwen4_exp/test_qsa_dualstream.py
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_c8.py
 ```

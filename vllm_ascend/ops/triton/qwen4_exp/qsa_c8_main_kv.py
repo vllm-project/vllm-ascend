@@ -42,7 +42,25 @@ def _quantize_c8_kv_tile(
     return k_q, v_q, k_sc
 
 
-@triton.jit(do_not_specialize=("total_rows", "num_store_rows", "main_cap", "pos_stride_axis", "rotary_rows"))
+@triton.jit(
+    do_not_specialize=(
+        "total_rows",
+        "num_store_rows",
+        "main_cap",
+        "pos_stride_axis",
+        "rotary_rows",
+        "rotary_stride",
+        "s_kc_p",
+        "s_kc_t",
+        "s_kc_h",
+        "s_vc_p",
+        "s_vc_t",
+        "s_vc_h",
+        "s_ks_p",
+        "s_ks_t",
+        "s_ks_h",
+    )
+)
 def _qsa_main_kv_c8_kernel(
     in_qkv_ptr,
     k_weight_ptr,
@@ -76,6 +94,7 @@ def _qsa_main_kv_c8_kernel(
     MAIN_EPS: tl.constexpr,
     SINGLE_POS_AXIS: tl.constexpr,
     MAIN_PAGE_SIZE: tl.constexpr,
+    KV_CONTIG_HEAD_PAGE: tl.constexpr,
     KS_CONTIG_TOKEN: tl.constexpr,
     WRITE_BF16_QKV: tl.constexpr,
     FUSE_KV_STORE: tl.constexpr,
@@ -158,12 +177,26 @@ def _qsa_main_kv_c8_kernel(
                     k_norm_h, in_v_h, vs_h[None, :], QUANT_MAX, VALUE_MIN, SCALE_MIN
                 )
                 if same_page:
-                    tl.store(
-                        kc_ptr + page0 * s_kc_p + kv_h * s_kc_h + ptoks_c[:, None] * s_kc_t + d_offs[None, :], k_q_h
-                    )
-                    tl.store(
-                        vc_ptr + page0 * s_vc_p + kv_h * s_vc_h + ptoks_c[:, None] * s_vc_t + d_offs[None, :], v_q_h
-                    )
+                    if KV_CONTIG_HEAD_PAGE:
+                        ptok0 = slot0 % MAIN_PAGE_SIZE
+                        flat_kv_offs = tl.arange(0, BM_KV * HEAD_SIZE)
+                        tl.store(
+                            kc_ptr + page0 * s_kc_p + kv_h * s_kc_h + ptok0 * HEAD_SIZE + flat_kv_offs,
+                            k_q_h.reshape(BM_KV * HEAD_SIZE),
+                        )
+                        tl.store(
+                            vc_ptr + page0 * s_vc_p + kv_h * s_vc_h + ptok0 * HEAD_SIZE + flat_kv_offs,
+                            v_q_h.reshape(BM_KV * HEAD_SIZE),
+                        )
+                    else:
+                        tl.store(
+                            kc_ptr + page0 * s_kc_p + kv_h * s_kc_h + ptoks_c[:, None] * s_kc_t + d_offs[None, :],
+                            k_q_h,
+                        )
+                        tl.store(
+                            vc_ptr + page0 * s_vc_p + kv_h * s_vc_h + ptoks_c[:, None] * s_vc_t + d_offs[None, :],
+                            v_q_h,
+                        )
                     if KS_CONTIG_TOKEN:
                         tl.store(ks_ptr + page0 * s_ks_p + kv_h * s_ks_h + ptoks_c, k_sc_h)
                     else:
@@ -234,6 +267,7 @@ def launch_qsa_main_kv_c8(
         MAIN_EPS=main_eps,
         SINGLE_POS_AXIS=pos_stride_axis == 0,
         MAIN_PAGE_SIZE=main_page_size,
+        KV_CONTIG_HEAD_PAGE=(kc_strides[1] == QSA_MAIN_HEAD_DIM and vc_strides[1] == QSA_MAIN_HEAD_DIM),
         KS_CONTIG_TOKEN=ks_contig_token,
         WRITE_BF16_QKV=write_bf16_qkv,
         FUSE_KV_STORE=fuse_main_c8_kv,

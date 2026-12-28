@@ -50,7 +50,7 @@ def _rmsnorm_mrope_quantize_qli_query(
     return iq_i8, iq_sc
 
 
-@triton.jit(do_not_specialize=("num_live", "pos_stride_axis", "stride_iq_row", "rotary_rows"))
+@triton.jit(do_not_specialize=("num_live", "pos_stride_axis", "stride_iq_row", "rotary_rows", "rotary_stride"))
 def _qsa_qli_query_kernel(
     in_q_ptr,
     index_q_weight_ptr,

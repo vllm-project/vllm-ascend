@@ -2985,7 +2985,12 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             or not self._fused_prepare_rope_eligible(positions)
         ):
             return None
-        store_kv = native_impl and len(self.kv_cache) == 3 and getattr(self, "fa_v", None) is not None
+        store_kv = (
+            native_impl
+            and self.kv_cache is not None
+            and len(self.kv_cache) == 3
+            and getattr(self, "fa_v", None) is not None
+        )
         fuse_q = getattr(main_metadata, "qsa_request_plan", None) is None and store_kv
         prepared = try_qsa_c8_prepare(
             fused_projection,

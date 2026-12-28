@@ -160,7 +160,7 @@ def _load_mrope_cos_sin_bm(
     return c.to(tl.float32), s.to(tl.float32)
 
 
-@triton.jit(do_not_specialize=("total_rows", "pos_stride_axis", "rotary_rows"))
+@triton.jit(do_not_specialize=("total_rows", "pos_stride_axis", "rotary_rows", "rotary_stride"))
 def _qsa_main_q_gate_kernel(
     in_qkv_ptr,
     q_weight_ptr,
