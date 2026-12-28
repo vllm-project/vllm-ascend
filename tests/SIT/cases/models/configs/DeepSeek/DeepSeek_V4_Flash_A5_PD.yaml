@@ -10,7 +10,7 @@
 #     load balancing) instead of 4 rank processes with external LB:
 #     RemotePDServer splits devices per instance (TP x PP x PCP x DP), so the
 #     per-rank-process style would be counted as 4 devices each (16 total).
-#   - kv ports stay distinct: prefill 30000, decode 30002 (engine_id 0/1).
+#   - Prefill uses KV port 30067 and decode uses 30097 (engine_id 0/1).
 # ==========================================
 
 _envs: &envs

@@ -37,9 +37,17 @@ class TestHixlTool(unittest.TestCase):
         self.commands = case["pd_server_cmds"]
         self.env = {**case["envs"], "PATH": tmp.name}
         self.mask = "9,7,3,1,8,6,4,2"
-        inherited = patch.dict(os.environ, {"ASCEND_RT_VISIBLE_DEVICES": self.mask + ",10"}, clear=True)
+        inherited = patch.dict(os.environ, {"ASCEND_RT_VISIBLE_DEVICES": self.mask + ",10"})
         inherited.start()
         self.addCleanup(inherited.stop)
+        # Host communication overrides would bypass or conflict with the test topology.
+        for key in (
+            "ASCEND_LOCAL_COMM_RES",
+            "MC_ASCEND_LOCAL_COMM_RES",
+            "MC_ASCEND_GLOBAL_RESOURCE_CONFIG",
+            "HCCL_INTRA_ROCE_ENABLE",
+        ):
+            os.environ.pop(key, None)
         self.originals = {}
 
     def generate(self, command, *, env, directory, timeout):
@@ -182,13 +190,14 @@ class TestHixlTool(unittest.TestCase):
     def test_missing_cli_builds_matching_pair_and_keeps_serving_env(self):
         self._without_cli()
         original = self.env.copy()
+        original_library_path = os.environ.get("LD_LIBRARY_PATH")
         with (
             patch("subprocess.run", side_effect=self._simulate_build),
             patch.object(pd_hixl_tool, "run_hixl_tool", side_effect=self._simulate_build),
         ):
             prepared = prepare_pd_commands(self.output, self.commands, self.env, 8)
         self.assertEqual(self.env, original)
-        self.assertNotIn("LD_LIBRARY_PATH", os.environ)
+        self.assertEqual(os.environ.get("LD_LIBRARY_PATH"), original_library_path)
         self.assertFalse(self.tool.exists())
         self.assertEqual(len(list(self.output.glob("ub_endpoint_npu_*.json"))), 8)
         for cmd in prepared:
@@ -326,13 +335,14 @@ class TestHixlTool(unittest.TestCase):
                 prepare_pd_commands(self.output, self.commands, env, 8)
 
     def test_incomplete_or_invalid_output_is_not_published(self):
-        def corrupt(command, **kwargs):
+        def corrupt(command, *, fault, **kwargs):
             self.generate(command, **kwargs)
-            path = output / "local_comm_res_0_25.json"
+            directory = kwargs["directory"]
+            path = directory / "local_comm_res_0_25.json"
             if fault == "missing":
                 path.unlink()
             elif fault == "duplicate":
-                path.rename(output / "local_comm_res_0_23.json")
+                path.rename(directory / "local_comm_res_0_23.json")
             elif fault == "malformed":
                 path.write_text("{")
             else:
@@ -348,7 +358,10 @@ class TestHixlTool(unittest.TestCase):
             ("link", "Missing reciprocal"),
         ]:
             output = self.output / fault
-            with self.subTest(fault=fault), patch.object(pd_hixl_tool, "run_hixl_tool", side_effect=corrupt):
+            with (
+                self.subTest(fault=fault),
+                patch.object(pd_hixl_tool, "run_hixl_tool", side_effect=partial(corrupt, fault=fault)),
+            ):
                 with self.assertRaisesRegex(ValueError, message):
                     prepare_pd_commands(output, self.commands, self.env, 8)
                 self.assertFalse(list(output.glob("ub_endpoint_npu_*.json")))
