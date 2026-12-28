@@ -135,7 +135,7 @@ def _collect_qwen4_role_members(
     }
     qsa_owner_names = {f"{source}{suffix}" for source in raw_qsa_sources for suffix in _QSA_ROLE_SUFFIXES.values()}
     for group_id, group in enumerate(kv_cache_groups):
-        is_dflash_window = group.manager_cls is DFlashSlidingWindowManager
+        is_dflash_window = issubclass(group.manager_cls, DFlashSlidingWindowManager)
         draft_group = is_dflash_window or getattr(group, "draft_prefix_only", False)
         for layer_name, spec in group.kv_cache_specs.items():
             owner_group_ids[layer_name] = group_id
