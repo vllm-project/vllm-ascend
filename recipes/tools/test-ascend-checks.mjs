@@ -205,3 +205,28 @@ test("trailing --kv-transfer-config without a value reports ASC012", () => {
   const value = scenario({ deployType: "pd_cluster", workers: [{ role: "prefill", argv: ["--kv-transfer-config"], env: {} }] });
   assert.ok(codes(value).includes("ASC012"));
 });
+test("value flag followed immediately by another flag treats value as missing without swallowing the next flag", () => {
+  for (const argv of [
+    ["--tensor-parallel-size", "--pipeline-parallel-size", "2"],
+    ["--tensor-parallel-size", "-pp", "2"],
+    ["-tp", "--pipeline-parallel-size", "2"],
+  ]) {
+    const findings = checkScenario(scenario({ workers: [{ role: "server", env: {}, argv }] }));
+    const asc025 = findings.find((f) => f.code === "ASC025" && f.severity === "error");
+    assert.ok(asc025, JSON.stringify(argv));
+    assert.equal(asc025.evidence[0], "", JSON.stringify(argv));
+    assert.equal(asc025.evidence[2], "2", JSON.stringify(argv));
+  }
+
+  const pdFindings = checkScenario(scenario({
+    deployType: "pd_cluster",
+    workers: [{ role: "prefill", env: {}, argv: ["--kv-transfer-config", "--tensor-parallel-size", "2"] }],
+  }));
+  const asc012 = pdFindings.find((f) => f.code === "ASC012" && f.severity === "error");
+  assert.ok(asc012);
+  assert.equal(asc012.evidence[2], "");
+
+  assert.deepEqual(codes(scenario({
+    workers: [{ role: "server", env: {}, argv: ["--attention-backend", "--flashinfer-next", "--tensor-parallel-size", "2"] }],
+  })), []);
+});
