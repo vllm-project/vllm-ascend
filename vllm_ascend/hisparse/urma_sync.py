@@ -36,6 +36,8 @@ class LayerWaits:
         self._device = copy_stream.device
         self.bank_release = None
         self.bank_release_stream = None
+        self.c8_plan: torch.Tensor | None = None
+        self._consumed = 0
 
     def wait_layer(self, layer: int, compute_stream) -> None:
         """Capture this follower's H2D completion on its attention stream."""
@@ -48,7 +50,19 @@ class LayerWaits:
         for event in self.payload_events[layer]:
             compute_stream.wait_event(event)
         self._recorded += 1
-        if self._recorded == self.layers and self.bank_release is not None:
+        # The producer may reuse a hybrid bank only after F3 has read its plan.
+        if self._recorded == self.layers and self.c8_plan is None:
+            self._release(compute_stream)
+
+    def finish_c8(self, compute_stream) -> None:
+        if self.c8_plan is None or self._consumed + 1 != self._recorded:
+            raise RuntimeError("Unexpected HiSparse C8 consumer order")
+        self._consumed += 1
+        if self._consumed == self.layers:
+            self._release(compute_stream)
+
+    def _release(self, compute_stream) -> None:
+        if self.bank_release is not None:
             self.bank_release.record(compute_stream)
             self.bank_release_stream = compute_stream
 
@@ -58,6 +72,7 @@ class _Captured:
         self.graph = graph
         self.tickets: list[LayerWaits] = []
         self.follower_waits: dict[object, tuple[LayerWaits, int]] = {}
+        self.c8_consumers: dict[object, LayerWaits] = {}
         self.device_banks: dict[int, LayerWaits] = {}
 
 
@@ -78,6 +93,12 @@ def wait_for_follower(ops) -> None:
         if wait is not None:
             ticket, layer = wait
             ticket.wait_layer(layer, torch.npu.current_stream())
+            if ticket.c8_plan is not None:
+                _SCOPE.active.c8_consumers[ops] = ticket
+
+
+def take_c8_ticket(ops) -> LayerWaits | None:
+    return _SCOPE.active.c8_consumers.pop(ops, None) if capturing() else None
 
 
 @contextlib.contextmanager
@@ -96,6 +117,8 @@ def capture_scope(graph) -> Iterator[None]:
         yield
         if group.follower_waits or any(t._recorded != t.layers for t in group.tickets):
             raise RuntimeError("Missing follower completion wait during graph capture")
+        if group.c8_consumers or any(t.c8_plan is not None and t._consumed != t.layers for t in group.tickets):
+            raise RuntimeError("Missing HiSparse C8 plan consumer during graph capture")
         if group.tickets:
             setattr(graph, _DEVICE_WAITS_ATTR, tuple(group.tickets))
             logger.info_once(
@@ -114,7 +137,7 @@ def capture_device_waits(copy_stream, bank) -> LayerWaits:
     address = bank.data_ptr()
     previous = group.device_banks.get(address)
     if previous is not None:
-        if previous._recorded != previous.layers:
+        if previous._recorded != previous.layers or previous.bank_release_stream is None:
             raise RuntimeError("Cannot reuse a URMA descriptor bank before all follower waits")
         _pointer(previous.bank_release_stream)
         copy_stream.wait_event(previous.bank_release)

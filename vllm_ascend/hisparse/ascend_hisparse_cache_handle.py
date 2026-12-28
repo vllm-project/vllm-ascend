@@ -157,6 +157,8 @@ class AscendHiSparseCacheHandle:
             overlap_plan=plan,
         )
         if prefetch_followers:
+            if getattr(ops, "urma_group", None) is not None:
+                ops.urma_group.stage_c8_plan(plan, physical)
             self._stage_followers(shared_rows)
         return physical, plan, host
 

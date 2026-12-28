@@ -29,20 +29,36 @@ def _device_builder():
 
 MAX_URMA_ROWS = 1024
 
+# Private experiment. Keep the shipping path and its memory footprint unchanged.
+_C8_SPLIT_LIMIT: int | None = None
+_MAX_SPLIT_HOT_ROWS = 1 << 22
+
+
+@dataclass(frozen=True)
+class _SplitWorkspace:
+    limit: int
+    owner: torch.Tensor
+    counts: torch.Tensor
+    residual: torch.Tensor
+
 
 @dataclass(frozen=True)
 class _ProfiledBank:
     producer_ptr: int
     capacity: int
     tensor: torch.Tensor
+    split: _SplitWorkspace | None = None
 
 
-def profile_descriptor_bank(group, manager) -> None:
+def profile_descriptor_bank(group, manager, *, pd_decode=False) -> None:
     """Cache allocation failures too, so another group with the same key cannot retry."""
     plan = group.shared_topk.swap_host_physical_rows
     rows, topk = plan.shape
     capacity = min(rows, MAX_URMA_ROWS) * topk
     stream = group.copy_stream
+    limit = _C8_SPLIT_LIMIT if pd_decode and topk == 2048 else None
+    if limit is not None and not 0 <= limit < 2**31:
+        raise ValueError("Invalid HiSparse URMA C8 row budget")
     try:
         producer_ptr = urma_sync._pointer(stream)
     except (RuntimeError, OSError) as exc:
@@ -54,14 +70,26 @@ def profile_descriptor_bank(group, manager) -> None:
         try:
             with stream:
                 bank = allocate_descriptor_bank(plan.device, capacity)
+                split = None
+                if limit is not None:
+                    # One workspace per bank. Hot capacity is unknown until KV binding.
+                    from .cache_ops import HOST_PLAN_BITMAP_WORDS
+
+                    max_rows = capacity // topk
+                    split = _SplitWorkspace(
+                        limit,
+                        torch.empty(_MAX_SPLIT_HOT_ROWS, dtype=torch.int32, device=plan.device),
+                        torch.empty(max_rows, dtype=torch.int32, device=plan.device),
+                        torch.empty((max_rows, topk + HOST_PLAN_BITMAP_WORDS), dtype=torch.int32, device=plan.device),
+                    )
         except (RuntimeError, MemoryError, OSError) as exc:
             logger.warning_once("HiSparse URMA descriptor allocation failed (%s), using AIV gather.", str(exc))
             return None
-        return _ProfiledBank(producer_ptr, capacity, bank)
+        return _ProfiledBank(producer_ptr, capacity, bank, split)
 
     # Group identity would allocate the same 120 MiB bank once per group.
     # capture_device_waits serializes reuse on this producer via bank_release.
-    key = ("ascend_hisparse_urma_bank", plan.device, producer_ptr, capacity)
+    key = ("ascend_hisparse_urma_bank", plan.device, producer_ptr, capacity, limit)
     group._ascend_urma_bank = manager.get_persistent_resource(key, allocate)
 
 
@@ -77,6 +105,7 @@ class UrmaPrefetchWorkspace:
         self.topk = topk
         self.capacity = bank.capacity
         self.descriptor_bank = bank.tensor
+        self.split = bank.split
         self.descriptor_producer_ptr = bank.producer_ptr
         _device_builder()
         if pool.urma_resources is None:
@@ -115,7 +144,7 @@ def shutdown():
     _urma_resources.clear()
 
 
-def prefetch_followers(runtime, followers, source, destination, counts, copy_stream):
+def prefetch_followers(runtime, followers, source, destination, counts, copy_stream, *, c8_inputs=None):
     """Capture Triton descriptor build and single-stream URMA sparse_copy for three followers."""
     from vllm_ascend.hisparse.cache_ops import _cache_layout, _check_tensor
 
@@ -147,7 +176,51 @@ def prefetch_followers(runtime, followers, source, destination, counts, copy_str
     if (producer.stream_id, producer.device) != (copy_stream.stream_id, copy_stream.device):
         raise RuntimeError("Record device descriptors on the group's producer stream")
 
-    def build(bank, slots):
-        _device_builder()(source, destination, counts, bank, bindings, layouts)
+    split = ws.split if c8_inputs is not None else None
+    if split is not None:
+        from vllm_ascend.ops.triton import urma_c8_split
 
-    return capture_device(ws, rows, topk, bindings, producer, build)
+        from .cache_ops import HOST_PLAN_BITMAP_WORDS
+
+        hr, dr, width, page, stride_bytes = layouts[0]
+        stride = runtime.cache_ops.attention_block_stride
+        leader_layout = _cache_layout(runtime.host_cache, runtime.hot.cache)
+        # Require identical row IDs, page geometry and addressable bounds for
+        # every layer before shortening even one of the three packets.
+        if (
+            dr > split.owner.numel()
+            or any(layout != layouts[0] for layout in layouts)
+            or leader_layout != (width, page, dr, stride_bytes)
+            or runtime.host_cache.shape[0] != hr
+            or stride is None
+            or stride < page
+            or stride * width != stride_bytes
+            or any(f.cache_ops.overlap_host_cache is None for f in followers)
+        ):
+            logger.warning_once("HiSparse C8 split layout unsupported. Keeping the complete URMA packets.")
+            split = None
+        else:
+            original, mapped = c8_inputs
+            _check_tensor(original, "C8 plan", pool.device, (torch.int32,), shape=(rows, topk + HOST_PLAN_BITMAP_WORDS))
+            _check_tensor(mapped, "C8 indices", pool.device, (torch.int32,), shape=(rows, topk))
+
+    def build(bank, slots):
+        selected = counts
+        if split is not None:
+            selected = urma_c8_split.partition(
+                source, destination, counts, split.counts, split.owner, hr, dr, split.limit
+            )
+        _device_builder()(source, destination, selected, bank, bindings, layouts)
+
+    ticket = capture_device(ws, rows, topk, bindings, producer, build)
+    if split is not None:
+        # The URMA stream can already start F1. The producer finishes the
+        # residual plan concurrently. Each follower also waits for this event.
+        ticket.c8_plan = urma_c8_split.build_residual(original, mapped, split.owner, split.residual, dr, stride, page)
+        ready = torch.npu.Event()
+        ready.record(producer)
+        assert ticket.payload_events is not None
+        for events in ticket.payload_events:
+            events.append(ready)
+        logger.info_once("HiSparse C8 split captured (budget=%d, rows=%d).", split.limit, rows, scope="process")
+    return ticket

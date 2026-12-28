@@ -183,7 +183,7 @@ def prepare_urma_descriptor_banks(leaders, vllm_config, manager) -> None:
         ):
             continue
         eligible += 1
-        profile_descriptor_bank(group, manager)
+        profile_descriptor_bank(group, manager, pd_decode=mode.is_pd_urma)
         if group._ascend_urma_bank is not None:
             ready_groups.append(group)
 
@@ -359,6 +359,7 @@ class _GroupCapture:
     followers: tuple
     ticket: Any = None
     next_follower: int = 0
+    c8_inputs: tuple[torch.Tensor, torch.Tensor] | None = None
 
 
 def resolve_direct(cache, resolver, *args, **kwargs):
@@ -432,6 +433,12 @@ class UrmaGroup:
             )
         return physical
 
+    def stage_c8_plan(self, plan, physical) -> None:
+        """Only the active leader capture can opt into the C8 split."""
+        capture = self._capture.get()
+        if capture is not None and capture.leader.cache_ops.urma_prefetch_workspace.split is not None:
+            capture.c8_inputs = plan, physical
+
     def gather_follower(self, ops, source, destination, counts) -> bool:
         from .urma_prefetch import prefetch_followers
         from .urma_sync import defer_follower_wait
@@ -452,6 +459,7 @@ class UrmaGroup:
                 destination,
                 counts,
                 capture.leader.index_group.copy_stream,
+                c8_inputs=capture.c8_inputs,
             )
         defer_follower_wait(ops, capture.ticket, capture.next_follower)
         capture.next_follower += 1

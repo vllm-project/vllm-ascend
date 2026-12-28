@@ -127,6 +127,29 @@ class DevicePrefetchTest(unittest.TestCase):
         self.assertIn(("reuse", 100), trace)
         self.assertEqual(len(getattr(graph, fs._DEVICE_WAITS_ATTR)), 2)
 
+    def test_c8_plan_lives_through_last_attention(self):
+        trace = []
+        compute = NS(stream_id=2, device="npu", npu_stream=2, wait_event=trace.append)
+        producer = NS(stream_id=1, device="npu", wait_event=trace.append)
+        npu = NS(Event=lambda: NS(record=lambda stream: trace.append("release")), current_stream=lambda: compute)
+        ops = [object() for _ in range(3)]
+        bank = torch.empty(1)
+        with patch.object(torch, "npu", npu, create=True), fs.capture_scope(NS()):
+            ticket = fs.capture_device_waits(producer, bank)
+            ticket.payload_events = [[i, "plan"] for i in range(3)]
+            ticket.c8_plan = torch.empty((1, 2056), dtype=torch.int32)
+            for i, op in enumerate(ops):
+                fs.defer_follower_wait(op, ticket, i)
+                fs.wait_for_follower(op)
+                self.assertIs(fs.take_c8_ticket(op), ticket)
+                self.assertIsNone(fs.take_c8_ticket(op))
+                self.assertNotIn("release", trace)
+                if i == 2:
+                    with self.assertRaisesRegex(RuntimeError, "Cannot reuse"):
+                        fs.capture_device_waits(producer, bank)
+                ticket.finish_c8(compute)
+            self.assertEqual(trace, [0, "plan", 1, "plan", 2, "plan", "release"])
+
     def test_missing_follower_wait_raises(self):
         graph = NS()
         producer = NS(stream_id=99, device=torch.device("cpu"))

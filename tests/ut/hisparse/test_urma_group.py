@@ -133,7 +133,8 @@ def test_group_resolves_then_waits_at_each_consumer():
     ticket.payload_events = [[SimpleNamespace()], [SimpleNamespace()], [SimpleNamespace()]]
     compute = SimpleNamespace(stream_id=9, device=torch.device("cpu"), wait_event=lambda e: calls.append(("wait", e)))
 
-    def fake_prefetch(leader, followers, src, dst, cnt, stream):
+    def fake_prefetch(leader, followers, src, dst, cnt, stream, *, c8_inputs):
+        assert c8_inputs is None
         calls.append(("prefetch", len(followers), src.shape))
         return ticket
 

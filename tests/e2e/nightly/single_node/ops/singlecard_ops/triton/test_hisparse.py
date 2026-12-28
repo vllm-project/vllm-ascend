@@ -24,6 +24,67 @@ from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 requires_950 = pytest.mark.skipif(not is_950(), reason="requires Ascend 950 (A5)")
 
 
+@requires_950
+@pytest.mark.parametrize("limit", [0, 1, 2, 3, 3072])
+def test_urma_c8_split_replay(limit):
+    """Exercise two queries, a duplicate and a second request with the same Host ID."""
+    from vllm_ascend.ops.triton.urma_c8_split import build_residual, partition
+
+    rows, topk, page, stride = 4, 2048, 128, 544
+    src = torch.full((rows, topk), -1, dtype=torch.int32)
+    dst = torch.full_like(src, -1)
+    mapped = torch.full_like(src, -1)
+    plan = torch.full((rows, topk + 8), -1, dtype=torch.int32)
+    plan[:, topk:] = 0
+    src[0, 0], src[0, 1], src[2, 0] = 7, 3, 7
+    dst[0, 0], dst[0, 1], dst[2, 0] = 129, 130, 131
+    # Reverse the first request's order to exercise a change of owner on replay.
+    source, dest = src.npu(), dst.npu()
+    refs, indices = plan.npu(), mapped.npu()
+    owner = torch.full((256,), -1, device="npu", dtype=torch.int32)
+    counts = torch.zeros(rows, device="npu", dtype=torch.int32)
+    capped, residual = torch.empty_like(counts), torch.empty_like(refs)
+
+    def forward():
+        partition(source, dest, counts, capped, owner, 32, 256, limit)
+        build_residual(refs, indices, owner, residual, 256, stride, page)
+
+    forward()
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        forward()
+    for n in (3, 1, 0, 2, 3):
+        order = [(7, 129), (3, 130)] if n == 3 else [(3, 130), (7, 129)]
+        for col, (h, d) in enumerate(order):
+            src[0, col], dst[0, col] = h, d
+        source.copy_(src)
+        dest.copy_(dst)
+        taken = min(limit, n)
+        counts.copy_(torch.tensor([min(n, 2), 0, max(n - 2, 0), 0], dtype=torch.int32))
+        plan[:, :topk] = -1
+        mapped.fill_(-1)
+        expected = plan.clone()
+        # Layout includes page gaps. The duplicate can be in a different bitmap word.
+        for pos, (host, d) in enumerate((order + [(7, 131)])[:n]):
+            row, col = [(0, 31), (0, 32), (2, 0)][pos]
+            for q, j, ref in ((row, col, host), (row + 1, 2047 - col, -2 - host)):
+                mapped[q, j] = stride + d % page
+                plan[q, j] = ref
+                if pos >= taken:
+                    expected[q, j] = ref
+        for data in (plan, expected):
+            for word in range(2):
+                block = data[:, 1024 * word : 1024 * (word + 1)].reshape(rows, 32, 32)
+                bits = (block != -1).any(dim=2).long() << torch.arange(32)
+                data[:, topk + word] = bits.sum(dim=1).int()
+        refs.copy_(plan)
+        indices.copy_(mapped)
+        graph.replay()
+        assert capped.cpu().tolist() == [min(taken, 2), 0, max(taken - 2, 0), 0]
+        assert torch.equal(residual.cpu(), expected)
+
+
 @pytest.mark.parametrize("capture", [False, True])
 @requires_950
 def test_c8_bytes_reuse_existing_scatter_with_padding_and_page_gaps(capture):

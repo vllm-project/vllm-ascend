@@ -33,7 +33,7 @@ from vllm_ascend.attention.sfa_v1 import (
 from vllm_ascend.attention.utils import is_dcp_enabled
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
-from vllm_ascend.hisparse import cache_ops
+from vllm_ascend.hisparse import cache_ops, urma_sync
 from vllm_ascend.hisparse.ascend_hisparse_cache_handle import (
     AscendHiSparseCacheHandle,
     get_host_block_table,
@@ -867,6 +867,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 query_lengths, key_length = cache.runtime.cache_ops.attention_lengths
                 lengths = query_lengths[num_decode : num_decode + 1], key_length
             overlap_inputs = None
+            c8_ticket = None
             resolve_and_wait = getattr(self.index_group, "_ascend_resolve_and_wait", resolve_direct)
             if overlap is not None and cache.runtime.is_group_leader:
                 if metadata.num_prefills:
@@ -901,7 +902,14 @@ class AscendHiSparseImpl(AscendSFAImpl):
                     block_size=metadata.block_size,
                     num_valid_rows=valid_rows,
                 )
-                if overlap is not None:
+                c8_ticket = urma_sync.take_c8_ticket(cache.runtime.cache_ops)
+                if c8_ticket is not None:
+                    host = cache.runtime.cache_ops.overlap_host_cache
+                    plan = c8_ticket.c8_plan
+                    if overlap is None or host is None or plan is None or plan.shape[0] != num_decode:
+                        raise RuntimeError("Missing C8 inputs for a partially prefetched follower")
+                    overlap_inputs = plan, host
+                elif overlap is not None:
                     overlap_inputs = overlap.all_hit_inputs(num_decode)
             output = self._attention_physical(
                 decode_query,
@@ -912,6 +920,8 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 lengths=lengths,
                 overlap_inputs=overlap_inputs,
             )
+            if c8_ticket is not None:
+                c8_ticket.finish_c8(torch.npu.current_stream())
             outputs.append(output)
         if metadata.num_prefills:
             query = ql_nope[num_decode:]
