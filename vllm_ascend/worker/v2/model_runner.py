@@ -1162,9 +1162,10 @@ class NPUModelRunner(GPUModelRunner):
         )
         num_scheduled_tokens_upper_bound = num_scheduled_tokens_np
         short_verify = self._finegrained_tp_requires_graph and num_tokens > scheduler_output.total_num_scheduled_tokens
-        # Kimi KDA advances recurrent state for every token in each query.
-        # Keep queries packed and pad only the graph buffer after the last query.
-        packed_verify = short_verify and isinstance(self.model_state, MambaHybridModelState)
+        # FIA appends a synthetic request for the unused graph tail. MLA target
+        # replay instead rebuilds fixed-width offsets in MLAParamProvider.resolve.
+        packed_fia = short_verify and self.use_fia and not self.model_config.use_mla
+        packed_verify = packed_fia or (short_verify and isinstance(self.model_state, MambaHybridModelState))
         if packed_verify:
             num_tokens = scheduler_output.total_num_scheduled_tokens
         left_pad = short_verify and not packed_verify
@@ -1347,6 +1348,8 @@ class NPUModelRunner(GPUModelRunner):
             idx_mapping_np=idx_mapping_np,
             expanded_idx_mapping=expanded_idx_mapping,
             expanded_local_pos=expanded_local_pos,
+            # FIA needs the captured bound even when every real query is one token.
+            max_query_len=self.decode_query_len if packed_fia else None,
             num_scheduled_tokens=num_scheduled_tokens_np if left_pad else num_scheduled_tokens_upper_bound,
             num_tokens=num_tokens,
             num_tokens_after_padding=num_tokens_after_padding,

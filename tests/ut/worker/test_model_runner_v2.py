@@ -2117,6 +2117,7 @@ def _run_prepare_inputs(
     ):
         prepared = runner.prepare_inputs(scheduler_output, batch_req_state, batch_desc, 0)
         batch.is_padding = make_batch.call_args.kwargs["is_padding"]
+        batch.max_query_len = make_batch.call_args.kwargs["max_query_len"]
         assert make_batch.call_args.kwargs["decode_graph_eligible"] == batch_req_state.decode_graph_eligible
         assert make_batch.call_args.kwargs["prefill_runs_as_decode_np"] is batch_req_state.prefill_runs_as_decode_np
         assert make_batch.call_args.kwargs["max_seq_len_np"] is batch_req_state.max_seq_len_np
@@ -2134,19 +2135,20 @@ def test_prepare_inputs_common_path():
 
 
 @pytest.mark.parametrize("width", [1, 2, 3])
-@pytest.mark.parametrize("kimi_dspark", [False, True])
-def test_finegrained_tp_pads_short_verification(width, kimi_dspark):
+@pytest.mark.parametrize("backend", ["mla", "fia", "kimi_dspark"])
+def test_finegrained_tp_pads_short_verification(width, backend):
     from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 
     runner, output, _, desc = _prepare_inputs_runner(full_cg=True)
     runner._finegrained_tp_requires_graph = True
     runner.decode_query_len = desc.uniform_token_count = 4
     runner.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
-    if kimi_dspark:
+    runner.use_fia = backend != "kimi_dspark"
+    runner.model_config.use_mla = backend == "mla"
+    if backend == "kimi_dspark":
         runner.model_state = Mock(spec=MambaHybridModelState, num_new_sampled_tokens_per_step=1)
         runner.model_config.architecture = "KimiK31ForConditionalGeneration"
         runner.speculative_config = SimpleNamespace(method="dspark")
-        runner.use_fia = False
     state = _make_batch_state([80, 99 - width], [4, width], [10, 10])._replace(
         req_ids=["r0", "r1"], num_draft_tokens_np=np.array([3, width - 1], dtype=np.int32)
     )
@@ -2164,7 +2166,7 @@ def test_finegrained_tp_pads_short_verification(width, kimi_dspark):
     # Seed the output of the mocked position kernel with the physical layout.
     buffers = runner.input_buffers
     start = 99 - width
-    if kimi_dspark:
+    if backend != "mla":
         buffers.seq_lens[:2] = torch.tensor([84, 99])
         buffers.input_ids.fill_(7)
         desc.num_tokens = 8
@@ -2174,6 +2176,7 @@ def test_finegrained_tp_pads_short_verification(width, kimi_dspark):
         assert batch.is_padding.tolist() == [False] * (4 + width) + [True] * (4 - width)
         assert not buffers.input_ids[4 + width : 8].any()
         assert runner._unpadded_query_start_loc is None
+        assert batch.max_query_len == (4 if backend == "fia" else None)
         return
 
     buffers.seq_lens[:2] = torch.tensor([84, start + 4])
@@ -2223,19 +2226,20 @@ def test_prepare_inputs_refreshes_captured_padding_storage(monkeypatch, enabled)
         assert not buffers.positions[valid:padded].count_nonzero()
 
 
-@pytest.mark.parametrize("kimi_dspark", [False, True])
-def test_finegrained_tp_preserves_short_pd_prompt_tail(kimi_dspark):
+@pytest.mark.parametrize("backend", ["mla", "fia", "kimi_dspark"])
+def test_finegrained_tp_preserves_short_pd_prompt_tail(backend):
     from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 
     runner, output, _, desc = _prepare_inputs_runner(full_cg=True)
     runner._finegrained_tp_requires_graph = True
     runner.decode_query_len = desc.uniform_token_count = 4
     runner.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
-    if kimi_dspark:
+    runner.use_fia = backend != "kimi_dspark"
+    runner.model_config.use_mla = backend == "mla"
+    if backend == "kimi_dspark":
         runner.model_state = Mock(spec=MambaHybridModelState, num_new_sampled_tokens_per_step=1)
         runner.model_config.architecture = "KimiK31ForConditionalGeneration"
         runner.speculative_config = SimpleNamespace(method="dspark")
-        runner.use_fia = False
 
     # 4094 prompt tokens and max_tokens=2 leave no room for placeholder drafts.
     state = _make_batch_state([4093, 4093], [1, 1], [4094, 4094])._replace(req_ids=["r0", "r1"])
@@ -2250,17 +2254,18 @@ def test_finegrained_tp_preserves_short_pd_prompt_tail(kimi_dspark):
     runner.req_states.num_computed_tokens.gpu = torch.tensor([4093, 4093], dtype=torch.int32)
     buffers = runner.input_buffers
     buffers.input_ids.fill_(-1)
-    buffers.seq_lens[:2] = 4094 if kimi_dspark else 4097
+    buffers.seq_lens[:2] = 4094 if backend != "mla" else 4097
 
     def prepare_prefill(ids, next_tokens, mapping, offsets, all_ids, lengths, computed):
         assert offsets[:3].tolist() == [0, 1, 2]
         ids[:2] = all_ids[mapping.long(), computed.long()]
 
     _, batch = _run_prepare_inputs(runner, output, gathered, desc, prefill_inputs=prepare_prefill)
+    assert batch.max_query_len == (4 if backend == "fia" else None)
     assert buffers.seq_lens[:2].tolist() == [4094, 4094]
     assert buffers.input_ids[:8][~batch.is_padding].tolist() == [4093, 8189]
     assert not buffers.input_ids[:8][batch.is_padding].any()
-    assert buffers.query_start_loc[:3].tolist() == ([0, 1, 2] if kimi_dspark else [0, 4, 8])
+    assert buffers.query_start_loc[:3].tolist() == ([0, 1, 2] if backend != "mla" else [0, 4, 8])
 
 
 @pytest.mark.parametrize("num_spec_tokens", [0, 1, 5])
