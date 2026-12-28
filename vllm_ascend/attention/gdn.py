@@ -615,7 +615,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             a = a.contiguous()
         else:
             if not self.gqa_interleaved_layout and getattr(self, "use_packed_gdn", False):
-                if torch.compiler.is_compiling():
+                if getattr(self, "use_mega_gdn_v4", False) or torch.compiler.is_compiling():
+                    # V4 retains the original Qwen3.6 projection stream order.
                     # Stream/event lifetime operations are eager-only and cannot
                     # be represented in the FX graph used for ACLGraph capture.
                     packed_qkvz, _ = self.in_proj_qkvz(hidden_states)
@@ -768,6 +769,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         norm_scatter_mask: torch.Tensor | None = None,
         *,
         skip_spec: bool = False,
+        packed_projections: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> None:
         """
         Core attention computation (called by custom op).
@@ -807,6 +809,27 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         self_kv_cache = self.kv_cache
         ssm_state = self_kv_cache[1]
         num_actual_tokens = attn_metadata.num_actual_tokens
+
+        if packed_projections is not None:
+            # Verify the actual page layout only after the layerwise KV wait.
+            from vllm_ascend.ops.triton.gdn.mega_gdn_v4_entry import try_verify
+
+            qkvz, ba = packed_projections
+            if not skip_spec and try_verify(
+                self, attn_metadata, qkvz, ba, _get_packed_conv_weights(self), core_attn_out
+            ):
+                maybe_save_kv_layer_to_connector(self.prefix, [])
+                return
+            # No state was touched. Rejoin the existing packed path, retaining
+            # the single connector wait above and the ordinary save below.
+            mixed_qkv, z, b, a, _ = fused_gdn_prepare(
+                qkvz,
+                ba,
+                mixed_qkv.shape[1],
+                self.num_v_heads // self.tp_size,
+                self.head_v_dim,
+                core_attn_out=core_attn_out,
+            )
 
         mixed_qkv = mixed_qkv[:num_actual_tokens]
         b = b[:num_actual_tokens]
@@ -1543,6 +1566,38 @@ def qwen_gdn_packed_attention_core_norm_with_output(
 ) -> None:
     layer = get_forward_context().no_compile_layers[layer_name]
     qkv_width = (layer.key_dim * 2 + layer.value_dim) // layer.tp_size
+    if getattr(layer, "use_mega_gdn_v4", False):
+        # Packed Prepare requires unit feature stride and an output matching
+        # the projection dtype. Preserve the ordinary split fallback otherwise.
+        if (
+            mixed_qkvz.stride(-1) != 1
+            or mixed_ba.stride(-1) != 1
+            or mixed_qkvz.dtype != core_attn_out.dtype
+        ):
+            mixed_qkv, z = mixed_qkvz.split((qkv_width, layer.value_dim // layer.tp_size), dim=-1)
+            b, a = layer._split_ba_for_tp(mixed_ba)
+            z = z.unflatten(1, (layer.num_v_heads // layer.tp_size, layer.head_v_dim))
+            layer._forward_core(
+                mixed_qkv, b.contiguous(), a.contiguous(), core_attn_out.zero_(), z=z
+            )
+            return
+        meta = (get_forward_context().attn_metadata or {}).get(layer_name)
+        if (
+            not is_prefill
+            and meta is not None
+            and meta.num_spec_decodes
+            and not meta.num_prefills
+            and not meta.num_decodes
+        ):
+            b, a = mixed_ba.chunk(2, dim=-1)
+            layer._forward_core(
+                mixed_qkvz[:, :qkv_width],
+                b,
+                a,
+                core_attn_out,
+                packed_projections=(mixed_qkvz, mixed_ba),
+            )
+            return
     mixed_qkv, z, b, a, _ = fused_gdn_prepare(
         mixed_qkvz,
         mixed_ba,

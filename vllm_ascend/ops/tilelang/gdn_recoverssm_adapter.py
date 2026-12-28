@@ -223,6 +223,17 @@ def register_gdn_warmup(
             zero_output_padding=qwen35_target,
         )
 
+    # Keep the regular fallback registrations above. The optional fast path
+    # needs one extra packed (64, 1) gate layout and two Triton kernels.
+    if qwen35_target and spec_query_len == 4 and tp == 1:
+        for layer, cache in zip(gdn_layers, caches):
+            if getattr(layer, "use_mega_gdn_v4", False):
+                from vllm_ascend.ops.triton.gdn.mega_gdn_v4 import warmup
+
+                warmup(
+                    cache.source_conv, cache.checkpoint, cache.replay, layer.A_log, layer.dt_bias, layer.norm, kernels
+                )
+
 
 def _triton_recurrent_verify(A_log, a, b, dt_bias, q, k, v, **kwargs):
     # Packed token rows already have dense heads. Only materialize unusual
