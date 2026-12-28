@@ -53,7 +53,7 @@ def test_initialize_kv_cache_preserves_target_mapping(mode):
 
     runner = MagicMock(is_encoder_decoder=False, max_model_len=64, speculator=speculator, device=torch.device("cpu"))
     runner.parallel_config = SimpleNamespace(
-        cp_kv_cache_interleave_size=1, use_ubatching=False, decode_context_parallel_size=1
+        cp_kv_cache_interleave_size=1, use_ubatching=False, decode_context_parallel_size=1, max_dcp_size=1
     )
     runner.vllm_config.parallel_config = runner.parallel_config
     runner.vllm_config.speculative_config = spec

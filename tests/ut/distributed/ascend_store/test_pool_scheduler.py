@@ -395,6 +395,7 @@ def make_config(kv_role="kv_producer", extra_config=None, block_size=16):
     config.parallel_config.data_parallel_index = 0
     config.parallel_config.prefill_context_parallel_size = 1
     config.parallel_config.decode_context_parallel_size = 1
+    config.parallel_config.max_dcp_size = 1
     config.parallel_config.tensor_parallel_size = 1
     config.parallel_config.pipeline_parallel_size = 1
     config.parallel_config.rank = 0
@@ -560,6 +561,7 @@ class TestKVPoolScheduler(unittest.TestCase):
                 config = self._make_config()
                 config.parallel_config.prefill_context_parallel_size = pcp_size
                 config.parallel_config.decode_context_parallel_size = dcp_size
+                config.parallel_config.max_dcp_size = dcp_size
                 config.parallel_config.tensor_parallel_size = 2
                 config.parallel_config.world_size = 2 * pcp_size
                 config.model_config.get_total_num_kv_heads.return_value = 2
@@ -1123,6 +1125,7 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
         config.parallel_config.data_parallel_index = 0
         config.parallel_config.prefill_context_parallel_size = 1
         config.parallel_config.decode_context_parallel_size = 1
+        config.parallel_config.max_dcp_size = 1
         config.parallel_config.tensor_parallel_size = 1
         config.parallel_config.pipeline_parallel_size = 1
         config.parallel_config.rank = 0
@@ -2624,6 +2627,7 @@ class TestKVPoolSchedulerMambaGroups(unittest.TestCase):
         config.parallel_config.data_parallel_index = 0
         config.parallel_config.prefill_context_parallel_size = 1
         config.parallel_config.decode_context_parallel_size = 1
+        config.parallel_config.max_dcp_size = 1
         config.parallel_config.tensor_parallel_size = 1
         config.parallel_config.pipeline_parallel_size = 1
         config.parallel_config.rank = 0
