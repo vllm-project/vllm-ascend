@@ -758,15 +758,18 @@ def _require_mooncake_ssd_offload(config: ExternalDPConfig) -> None:
 
     Runs on the driver *after* the follower nodes have connected, so the skip
     exits both nodes cleanly instead of leaving a follower blocked on the
-    control port until its readiness timeout. The two capability gates mirror
+    control port until its readiness timeout. The capability gates mirror
     ``vllm_ascend/.../mooncake_backend.py``: ``enable_ssd_offload`` /
     ``ssd_offload_path`` in ``MooncakeDistributedStore.setup()`` (Mooncake
     >= 0.3.11; the master side additionally needs ``--enable_offload=true``
     via ``master_extra_args`` or every worker's disk-segment mount fails with
-    UNABLE_OFFLOAD), and the SSD -> DRAM prefetch on exists checks
-    (``ExistOptions.prefetch_to_memory``, kvcache-ai/Mooncake#4272) - without
-    the prefetch the SSD read path is unusable and the tier-3 leg would be a
-    false coverage entry rather than a protection case.
+    UNABLE_OFFLOAD), the SSD -> DRAM prefetch on exists checks
+    (``ExistOptions.prefetch_to_memory``, kvcache-ai/Mooncake#4272), and the
+    ``setup()`` config-dict overload that carries the prefetch keys
+    (``_mooncake_setup_has_config_dict`` in the backend) - without the
+    prefetch, or when ``setup()`` cannot receive it, the backend silently
+    disables the prefetch, the SSD read path is unusable and the tier-3 leg
+    would be a false coverage entry rather than a protection case.
     """
     if _mooncake_ssd_config(config) is None:
         return
@@ -784,6 +787,17 @@ def _require_mooncake_ssd_offload(config: ExternalDPConfig) -> None:
         pytest.skip(
             "mooncake tier-3 needs Mooncake >= 0.3.11 (enable_ssd_offload/ssd_offload_path in "
             "MooncakeDistributedStore.setup); upgrade the runner image or drop the *_ssd nightly entry"
+        )
+    # The backend disables the prefetch when setup() has no config-dict
+    # overload to receive its keys, so a runner that passes the checks above
+    # but not this one runs the case with the SSD read path silently off and
+    # the hit floor then fails as a pool defect instead of a skip.
+    setup_doc = setup.__doc__ if isinstance(setup.__doc__, str) else ""
+    if not ("Supported keys:" in setup_doc and "enable_ssd_prefetch" in setup_doc):
+        pytest.skip(
+            "mooncake tier-3 needs a setup() config-dict overload carrying enable_ssd_prefetch "
+            "(kvcache-ai/Mooncake#4272); without it the backend disables the SSD -> DRAM prefetch "
+            "and the SSD read path is unusable"
         )
     # A pybind11 binding can expose the option on instances only, so probe one
     # as the backend does. What the constructor raises on another Mooncake
