@@ -366,8 +366,13 @@ class Ascend310PSampler:
             input_ids=input_ids,
             expanded_local_pos=expanded_local_pos,
         )
-        apply_temperature(logits, expanded_idx_mapping, self.sampling_states.temperature.gpu)
-        apply_min_p(logits, expanded_idx_mapping, self.sampling_states.min_p.gpu)
+        # Like upstream SamplingStates, check active requests on the host. The
+        # kernels still use the expanded mapping for individual MTP rows.
+        temps = self._temperature_np[idx_mapping_np]
+        if np.any((temps != 0.0) & (temps != 1.0)):
+            apply_temperature(logits, expanded_idx_mapping, self.sampling_states.temperature.gpu)
+        if np.any(self._min_p_np[idx_mapping_np] != 0.0):
+            apply_min_p(logits, expanded_idx_mapping, self.sampling_states.min_p.gpu)
         do_top_k = np.any(self._top_k_np[idx_mapping_np] != max(self.vocab_size, 1))
         do_top_p = np.any(self._top_p_np[idx_mapping_np] != 1.0)
         top_k = self.sampling_states.top_k.gpu[expanded_idx_mapping] if do_top_k else None
