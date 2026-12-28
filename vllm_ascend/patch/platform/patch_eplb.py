@@ -832,16 +832,16 @@ def _commit_ascend_maps_for_layer(
     physical_dst = model_state.physical_to_logical_map[layer_idx]
     if physical_to_logical_map.shape != physical_dst.shape:
         raise ValueError("Async EPLB cannot change the number of physical experts")
-    _copy_host_map(physical_to_logical_map, physical_dst)
-
     logical_dst = model_state.logical_to_physical_map[layer_idx]
     if logical_to_physical_map.shape != logical_dst.shape:
         raise ValueError("Prepared logical map does not match the configured capacity")
+    replica_dst = model_state.logical_replica_count[layer_idx]
+    if logical_replica_count.shape != replica_dst.shape:
+        raise ValueError("Prepared replica count does not match the logical expert count")
+    # Validate all three views before mutating any graph-stable destination.
+    _copy_host_map(physical_to_logical_map, physical_dst)
     _copy_host_map(logical_to_physical_map, logical_dst)
-    _copy_host_map(
-        logical_replica_count,
-        model_state.logical_replica_count[layer_idx],
-    )
+    _copy_host_map(logical_replica_count, replica_dst)
 
 
 def _patch_changed_layer_transfer() -> None:
