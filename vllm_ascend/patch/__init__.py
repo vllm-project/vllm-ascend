@@ -874,13 +874,16 @@
 #       Preserve physical `prefill_context_parallel_size` during
 #       `DFlashSpeculator.__init__`, and clear `use_pcp=False` before backend
 #       cache lookup when `model_tag in ("dflash_head", "dspark_head")`.
+#       Bypass the shared cache for GQA DSpark and DFlash drafts because
+#       model_tag and the KV head count are missing from its key.
 #    Related PR:
 #       https://github.com/vllm-project/vllm/pull/65643
 #    Future Plan:
 #       TODO(vllm-project/vllm#65643): Remove both overrides once upstream
 #       vLLM merges #65643 and all supported vLLM versions preserve physical
 #       `prefill_context_parallel_size` in `DFlashSpeculator.__init__` and
-#       clear `use_pcp` for `dflash_head`/`dspark_head` in `selector.py`.
+#       clear `use_pcp` for `dflash_head`/`dspark_head` in `selector.py`, and
+#       distinguish draft and target layers in the backend selector cache.
 #
 # ** 25. File: worker/patch_eagle_speculator.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

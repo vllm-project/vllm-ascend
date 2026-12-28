@@ -42,6 +42,38 @@ QWEN_FA3_TARGETS = frozenset(
 )
 
 
+def is_gqa_draft(spec: SpeculativeConfig, model_tag: str | None) -> bool:
+    """Use the live draft tag and its own head counts, independent of the target."""
+    if (model_tag, spec.method) not in (("dspark_head", "dspark"), ("dflash_head", "dflash")):
+        return False
+
+    arch = getattr(spec.draft_model_config, "model_arch_config", None)
+    heads = getattr(arch, "total_num_attention_heads", None) or 0
+    kv_heads = getattr(arch, "total_num_kv_heads", None) or 0
+    return 0 < kv_heads < heads and heads % kv_heads == 0
+
+
+def _draft_uses_c8(config: VllmConfig) -> bool:
+    """ModelSlim can install the C8 FIA implementation even with cache dtype auto."""
+    spec = config.speculative_config
+    if spec.method == "dspark":
+        # The DSpark loader already replaced the target's quantization config.
+        return getattr(config.quant_config, "enable_c8_quant", False) is True
+
+    if getattr(spec.draft_model_config, "quantization", None) != "ascend":
+        return False
+
+    # DFlash retains the target's quant_config. Resolve the draft recipe once
+    # per load on the loader's private VllmConfig, not once per attention layer.
+    uses_c8 = getattr(config, "_ascend_dflash_uses_c8", None)
+    if uses_c8 is None:
+        from vllm.model_executor.models.utils import get_draft_quant_config
+
+        uses_c8 = getattr(get_draft_quant_config(config), "enable_c8_quant", False) is True
+        config._ascend_dflash_uses_c8 = uses_c8
+    return uses_c8
+
+
 def _is_supported_flash_attn_draft(spec: SpeculativeConfig, model_tag: str | None) -> bool:
     """Match supported target/draft pairs against the live loader tag."""
     # V2 keeps the target model_config while loading the draft. Match the live
@@ -68,6 +100,15 @@ def _is_supported_flash_attn_draft(spec: SpeculativeConfig, model_tag: str | Non
     return False
 
 
+def supports_cann_device_lengths(config: VllmConfig, model_tag: str | None) -> bool:
+    """Model routes that already support CANN FlashAttn independently of GQA."""
+    return (
+        "Qwen3ForCausalLM" in (config.model_config.hf_config.architectures or ())
+        or _is_step3p5_architecture(config)
+        or _is_supported_flash_attn_draft(config.speculative_config, model_tag)
+    )
+
+
 def _validate_flash_attn_backend(backend_key, selector) -> bool:
     """Select CANN FlashAttn for eligible A5 target/draft pairs."""
     # backend_key is (use_mla, use_sparse, use_compress).
@@ -78,24 +119,24 @@ def _validate_flash_attn_backend(backend_key, selector) -> bool:
 
     from vllm.compilation import backends
     from vllm.config import get_current_vllm_config_or_none
+    from vllm.v1.attention.backend import AttentionType
 
     config = get_current_vllm_config_or_none()
     spec = config.speculative_config if config is not None else None
     if spec is None or spec.draft_model_config is None:
         return False
     model_tag = getattr(backends, "model_tag", None)
+    gqa_draft = is_gqa_draft(spec, model_tag)
     if model_tag == "backbone" and getattr(getattr(config, "quant_config", None), "enable_c8_quant", False):
         return False
     if model_tag == "dspark_head" and {
         "MiniMaxM31FlashA3DSparkModel",
         "DSparkMiniMaxDraftModel",
     }.intersection(spec.draft_model_config.architectures or ()):
-        return _validate_minimax_dspark_flash_attn(config, selector)
-    if (
-        "Qwen3ForCausalLM" not in (config.model_config.hf_config.architectures or ())
-        and not _is_step3p5_architecture(config)
-        and not _is_supported_flash_attn_draft(spec, model_tag)
-    ):
+        return _validate_minimax_dspark_flash_attn(config, selector) and not (gqa_draft and _draft_uses_c8(config))
+    if gqa_draft and selector.attn_type != AttentionType.DECODER:
+        return False
+    if not gqa_draft and not supports_cann_device_lengths(config, model_tag):
         return False
 
     from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
@@ -113,6 +154,7 @@ def _validate_flash_attn_backend(backend_key, selector) -> bool:
             or selector.use_batch_invariant
             or selector.use_per_head_quant_scales
         )
+        and not (gqa_draft and _draft_uses_c8(config))
     )
 
 
@@ -156,7 +198,7 @@ def _validate_minimax_dspark_flash_attn(config, selector) -> bool:
     )
 
 
-def _validate_fa3_common_constraints(config, selector, *, allow_mm_prefix: bool = False) -> bool:
+def _validate_fa3_common_constraints(selector, *, allow_mm_prefix: bool = False) -> bool:
     """Validate the selected layer's attention properties and FA3 availability."""
     from vllm.v1.attention.backend import AttentionType
 
@@ -174,7 +216,6 @@ def _validate_fa3_common_constraints(config, selector, *, allow_mm_prefix: bool 
         and selector.dtype in (torch.float16, torch.bfloat16)
         and selector.kv_cache_dtype in (None, "auto", "float16", "bfloat16")
         and not any(getattr(selector, flag, False) for flag in disallowed_flags)
-        and not getattr(config.speculative_config, "enable_adaptive_verification", False)
         and util.find_spec("flash_attn_npu_3") is not None
     )
 
@@ -189,6 +230,46 @@ def _validate_fa3_global_constraints(config, *, allow_local_draft: bool, allow_p
         and parallel.decode_context_parallel_size == 1
         and not getattr(config.quant_config, "enable_c8_quant", False)
     )
+
+
+def supports_fa3_device_lengths(config: VllmConfig, model_tag: str | None, *, use_pcp: bool = False) -> bool:
+    """Keep the existing model-level FA3 policy separate from draft kernel eligibility."""
+    spec = config.speculative_config
+    if config.model_config is None or getattr(spec, "enable_adaptive_verification", False):
+        return False
+
+    target_hf_config = getattr(getattr(spec, "target_model_config", None), "hf_config", None)
+    if (
+        model_tag == "dspark_head"
+        and getattr(target_hf_config, "supports_dspark_device_length_flash_attn", False) is True
+    ):
+        from vllm_ascend.device.device_config import get_ascend_device_type
+        from vllm_ascend.device.hardware import AscendDeviceType
+
+        if get_ascend_device_type() is AscendDeviceType.A3:
+            return True
+
+    local_dflash = spec.method == "dflash" and not use_pcp and _is_supported_flash_attn_draft(spec, model_tag)
+    if not (local_dflash or _uses_minimax_fa3(config) or _uses_qwen_fa3(config, model_tag)):
+        return False
+
+    cache_dtype = config.cache_config.cache_dtype
+    gqa_draft = is_gqa_draft(spec, model_tag)
+    if gqa_draft:
+        cache_dtype = getattr(spec, "kv_cache_dtype", None) or cache_dtype
+    if cache_dtype not in ("auto", "float16", "bfloat16"):
+        return False
+    if local_dflash:
+        return True
+
+    # The DSpark loader uses PP=1 and its own quant_config. For a bound
+    # GQA FA3 draft, its KV cache has already passed the layer checks.
+    parallel = config.parallel_config
+    if parallel.decode_context_parallel_size != 1:
+        return False
+    if model_tag == "dspark_head" and gqa_draft:
+        return True
+    return parallel.pipeline_parallel_size == 1 and not getattr(config.quant_config, "enable_c8_quant", False)
 
 
 # TODO(vllm-project/vllm#71940): [PATCH] Adopt check_spec_tree_support for FA3 and GDN. Keep the custom mask check.
@@ -212,7 +293,8 @@ def _resolve_tree_fa3_backend(backend: str, selector) -> str:
         backend not in dense_backends
         or not get_current_hardware_profile().supports(HardwareCapability.FLASH_ATTN_NPU_3)
         or selector.use_pcp
-        or not _validate_fa3_common_constraints(config, selector)
+        or getattr(config.speculative_config, "enable_adaptive_verification", False)
+        or not _validate_fa3_common_constraints(selector)
         or not _validate_fa3_global_constraints(config, allow_local_draft=False)
     ):
         raise ValueError(f"MegaTree requires a compatible dense FA3 decoder, got {backend} with {selector}")
@@ -244,7 +326,8 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
     if _uses_step5_fa3(config):
         return (
             config.cache_config.cache_dtype in ("auto", "float16", "bfloat16")
-            and _validate_fa3_common_constraints(config, selector)
+            and not getattr(config.speculative_config, "enable_adaptive_verification", False)
+            and _validate_fa3_common_constraints(selector)
             and _validate_fa3_global_constraints(config, allow_local_draft=False, allow_pipeline_parallel=True)
         )
 
@@ -258,35 +341,20 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
         and FlashAttentionNpu3Model.DFLASH in profile.flash_attn_npu_3_models
         and "DFlashDraftModel" in draft_architectures
     ):
-        return _validate_fa3_common_constraints(config, selector)
+        return not getattr(spec, "enable_adaptive_verification", False) and _validate_fa3_common_constraints(selector)
 
     from vllm.compilation import backends
 
     model_tag = getattr(backends, "model_tag", None)
-    target_hf_config = getattr(getattr(spec, "target_model_config", None), "hf_config", None)
-    if (
-        model_tag == "dspark_head"
-        and getattr(target_hf_config, "supports_dspark_device_length_flash_attn", False) is True
-    ):
-        from vllm_ascend.device.device_config import get_ascend_device_type
-        from vllm_ascend.device.hardware import AscendDeviceType
+    if is_gqa_draft(spec, model_tag):
+        # A5 already checked CANN. Do not bypass its kernel constraints via FA3.
+        if profile.supports(HardwareCapability.DEVICE_LENGTH_FLASH_ATTN):
+            return False
+        return _validate_fa3_common_constraints(selector) and not _draft_uses_c8(config)
 
-        if get_ascend_device_type() is AscendDeviceType.A3:
-            # Validate the draft layer independently of the target's C8 cache.
-            return _validate_fa3_common_constraints(config, selector)
-
-    local_glm_dflash = (
-        spec.method == "dflash"
-        and _is_supported_flash_attn_draft(spec, model_tag)
-        and not getattr(selector, "use_pcp", False)
-    )
-    if not (local_glm_dflash or _uses_minimax_fa3(config) or _uses_qwen_fa3(config)):
-        return False
-    return (
-        config.cache_config.cache_dtype in ("auto", "float16", "bfloat16")
-        and _validate_fa3_common_constraints(config, selector)
-        and _validate_fa3_global_constraints(config, allow_local_draft=local_glm_dflash)
-    )
+    return supports_fa3_device_lengths(
+        config, model_tag, use_pcp=getattr(selector, "use_pcp", False)
+    ) and _validate_fa3_common_constraints(selector)
 
 
 def _uses_gemma4_fa3(config, selector) -> bool:
@@ -330,7 +398,8 @@ def _require_gemma4_fa3(config, selector) -> None:
     if not (
         config.cache_config.cache_dtype in ("auto", "float16", "bfloat16")
         and getattr(getattr(config, "attention_config", None), "hisparse_config", None) is None
-        and _validate_fa3_common_constraints(config, selector, allow_mm_prefix=True)
+        and not getattr(config.speculative_config, "enable_adaptive_verification", False)
+        and _validate_fa3_common_constraints(selector, allow_mm_prefix=True)
         and _validate_fa3_global_constraints(
             config,
             allow_local_draft=False,
@@ -371,9 +440,7 @@ def _uses_minimax_fa3(config) -> bool:
     )
 
 
-def _uses_qwen_fa3(config: VllmConfig) -> bool:
-    from vllm.compilation import backends
-
+def _uses_qwen_fa3(config: VllmConfig, model_tag: str | None) -> bool:
     architectures = config.model_config.hf_config.architectures or ()
     models = get_current_hardware_profile().flash_attn_npu_3_models
     if FlashAttentionNpu3Model.QWEN3 in models and "Qwen3ForCausalLM" in architectures:
@@ -384,7 +451,7 @@ def _uses_qwen_fa3(config: VllmConfig) -> bool:
     spec = config.speculative_config
     draft_architectures = {"DFlash2DraftModel", "LiLiCorrDraftModel"}
     return (
-        backends.model_tag in ("backbone", "dflash_head")
+        model_tag in ("backbone", "dflash_head")
         and spec.method == "dflash"
         and bool(draft_architectures.intersection(spec.draft_model_config.architectures or ()))
     )

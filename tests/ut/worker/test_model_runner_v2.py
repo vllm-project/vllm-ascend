@@ -3130,6 +3130,28 @@ def _kimi_dflash_device_length_runner(draft_backend=AscendMLABackend, dcp_size=1
     return runner, output, batch
 
 
+@pytest.mark.parametrize("cann", [False, True])
+def test_gqa_dflash2_keeps_target_cpu_lengths(cann, monkeypatch):
+    from vllm_ascend.device.hardware import AscendDeviceType
+    from vllm_ascend.device.hardware_profile import get_hardware_profile
+
+    profile = get_hardware_profile(AscendDeviceType.A5 if cann else AscendDeviceType.A3)
+    monkeypatch.setattr("vllm_ascend.attention.backend_selector.get_current_hardware_profile", lambda: profile)
+    fa3 = type(
+        "AscendFlashAttentionBackend",
+        (AscendAttentionBackend,),
+        {"__module__": "vllm_ascend.attention.flash_attention_v3"},
+    )
+    runner, _, _ = _kimi_dflash_device_length_runner(AscendFlashAttentionBackend if cann else fa3)
+    runner.model_config.hf_config.architectures = [runner.model_config.architecture]
+    spec = runner.speculative_config
+    spec.target_model_config = runner.model_config
+    spec.draft_model_config.model_arch_config = SimpleNamespace(total_num_attention_heads=32, total_num_kv_heads=8)
+    runner.speculator.vllm_config = SimpleNamespace(model_config=runner.model_config, speculative_config=spec)
+    runner.initialize_spec_cpu_length_sync()
+    assert not runner._can_skip_spec_cpu_length_sync()
+
+
 @pytest.mark.parametrize("draft_backend", [AscendMLABackend, AscendFlashAttentionBackend])
 @pytest.mark.parametrize("dcp_size", [1, 2])
 def test_kimi_dflash2_device_lengths_skip_cpu_sync(draft_backend, dcp_size):
