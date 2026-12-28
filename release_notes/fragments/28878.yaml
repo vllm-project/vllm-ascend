@@ -1,0 +1,8 @@
+pr: 28878
+entries:
+  - category: performance
+    text: >-
+      On Ascend A5, Qwen3.5 DFlash decode with MXFP8 KV caching can avoid
+      repeated host length reads and redundant writes to shared scale pages.
+      The experimental disaggregated configuration supports batched Mooncake
+      reads through live_read_batch and optional TCP via VLLM_ASCEND_MOONCAKE_USE_TCP=1.
