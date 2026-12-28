@@ -475,6 +475,48 @@ class TestHY4FlashMLA(unittest.TestCase):
         model.prepare_attn(batch, mode.NONE)
         self.assertEqual(meta.flashmla_seed_reqs, (True,))
 
+    def test_uniform_eager_geometry_masks_rejected_slots_and_batches_layer_reads(self):
+        read = Mock(return_value=(torch.empty(4, 3, 8), torch.empty(4, 3, dtype=torch.bool)))
+        update = Mock()
+        scope = {
+            "torch": torch,
+            "BATCH_VERIFY_MAX_QUERIES": 6,
+            "_EagerDecodePlan": lambda *args: args,
+            "_can_gather_decode_rows": lambda *_: True,
+            "gather_compact_c8_packed_rows": read,
+            "_update_decode_pool_batched": update,
+        }
+        _top_level_function("vllm_ascend/ops/triton/hy_v4_flash/attention_ops.py", "window_candidates", scope)
+        prepare = _top_level_function("vllm_ascend/models/hy_v4_flash/attention_backend.py", "_eager_geometry", scope)
+        meta = SimpleNamespace(
+            seq_lens=(14, 12),
+            query_start_loc=(0, 2, 4),
+            flashmla_seq_lens=torch.tensor([10, 8]),
+            slot_mapping=torch.tensor([8, 9, 6, -1]),
+            block_table=torch.tensor([[0], [1]]),
+            eager_geometry=None,
+            eager_window=None,
+        )
+        layer = SimpleNamespace(indexer=None, window=3, max_model_len=32)
+        cache = torch.empty(2, 16, 8)
+        with _no_host_reads():
+            visible, ends, window, rows = prepare(layer, meta, cache, 16, 1, torch.bfloat16)
+            again = prepare(layer, meta, cache, 16, 1, torch.bfloat16)
+            layer.indexer = object()
+            layer.decode_index_pages = None
+            prepare(layer, meta, cache, 16, 1, torch.bfloat16)
+            meta.query_start_loc = (0, 1, 4)
+            assert prepare(layer, meta, cache, 16, 1, torch.bfloat16) is None
+        assert torch.equal(visible, torch.tensor([[8, 9], [6, -1]]))
+        assert torch.equal(ends, torch.tensor([10, 7]))
+        assert torch.equal(update.call_args.kwargs["history_len"], torch.tensor([8, 6]))
+        assert update.call_count == 1
+        assert again[2] is window
+        assert rows is read.return_value
+        assert read.call_count == 2
+        assert read.call_args.kwargs["queries_per_request"] == 2
+        assert torch.equal(read.call_args.args[3], window.flatten(0, 1))
+
     def test_eager_decode_uses_device_ends_after_rejection_and_redistribution(self):
         ops = "vllm_ascend/ops/triton/hy_v4_flash/attention_ops.py"
         backend = "vllm_ascend/models/hy_v4_flash/attention_backend.py"

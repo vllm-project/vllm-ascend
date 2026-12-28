@@ -106,6 +106,9 @@ def prepare_request_slots(metadata, input_batch, slots, *, eager=False, seeded_r
                 meta.prefill_reqs = prefill
                 meta.eager_prompt_tokens_cpu = progress
                 meta.eager_query_rows = query_rows
+                meta.eager_geometry = None
+                meta.eager_window = None
+                meta.eager_flags = None
                 if any(prefill):
                     loc = meta.query_start_loc
                     meta.seq_lens = tuple(
