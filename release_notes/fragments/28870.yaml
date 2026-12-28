@@ -1,0 +1,8 @@
+pr: 28870
+entries:
+  - category: performance
+    text: >-
+      STAIR spends less CPU time planning expert placement when redundant
+      experts are enabled. In an Apple M4 replay of DeepSeek-V4-Pro routing
+      with 16 logical ranks and 32 extra expert slots, mean single-layer
+      planning time fell from 165.5 to 141.9 ms.
