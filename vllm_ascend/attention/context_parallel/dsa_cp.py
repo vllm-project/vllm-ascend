@@ -6,8 +6,8 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
-from vllm.config import VllmConfig
-from vllm.distributed import get_pcp_group, get_tp_group
+from vllm.config import ParallelGroup, VllmConfig
+from vllm.distributed import get_pcp_group, get_projection_group, get_tp_group
 from vllm.logger import logger
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.kv_cache_interface import AttentionSpec
@@ -527,11 +527,13 @@ class AscendDSAPCPImpl(AscendDSAImpl):
         # cache-update work for the auxiliary stream to overlap.
         self.multistream_dsv4_dsa_overlap = False
 
+        layout = get_projection_group(ParallelGroup.O_PROJ)
         self.enable_pcp_o_proj_weight_sharding = enable_pcp_o_proj_weight_sharding()
         self._parallel_o_proj = ParallelOProjection(
             self.n_local_heads * self.head_dim,
             self.wo_b,
-            config=WeightSwitchConfig.from_group(get_pcp_group(), shard_axis="input"),
+            config=WeightSwitchConfig.from_group(layout.tokens if layout else get_pcp_group(), shard_axis="input"),
+            layout=layout,
             tp_group=get_tp_group(),
             pool=self.o_proj_full_pools,
             pool_key=self.o_proj_weight_switch_pool_key,
@@ -545,6 +547,8 @@ class AscendDSAPCPImpl(AscendDSAImpl):
             try:
                 self._parallel_o_proj.prepare_weight_load(self.vllm_config)
             except (RuntimeError, ValueError) as exc:
+                if layout is not None:
+                    raise
                 logger.warning_once(
                     "DSA-PCP O-projection weight sharding is unavailable (%s); using unsharded O-projection weights.",
                     exc,
@@ -566,6 +570,8 @@ class AscendDSAPCPImpl(AscendDSAImpl):
         # a one-token prefill shard can look like DecodeOnly locally.
         has_prefill = pcp_metadata is not None and pcp_metadata.pcp_has_global_prefill
         with self._parallel_o_proj.batch(needs_global_metadata=pcp_metadata is not None, has_prefill=has_prefill):
+            if metadata is None and self._parallel_o_proj.dp_size > 1:
+                self._parallel_o_proj.all_gather_weights()
             result = super().forward(layer_name, hidden_states, kv_cache, attn_metadata, output)
             # V4 returns after cache preparation on empty query ranks. They
             # still project other owners' requests with their resident O groups.

@@ -9,9 +9,9 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 import torch_npu
-from vllm.config import CUDAGraphMode, VllmConfig
+from vllm.config import CUDAGraphMode, ParallelGroup, VllmConfig
 from vllm.config.cache import CacheDType
-from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.distributed import get_projection_group, get_tensor_model_parallel_world_size, get_tp_group
 from vllm.forward_context import get_forward_context
 from vllm.triton_utils import HAS_TRITON
 from vllm.v1.attention.backend import (
@@ -72,6 +72,7 @@ from vllm_ascend.utils import (
     npu_stream_switch,
     oproj_tp_enable,
 )
+from vllm_ascend.weight_switch import ParallelOProjection, WeightSwitchConfig
 from vllm_ascend.worker.device_metadata import (
     DeviceMetadataStage,
     DeviceMetadataTask,
@@ -2137,6 +2138,8 @@ class AscendDSAImpl(AttentionImplBase[Any]):
     """
 
     enable_pcp_o_proj_weight_sharding = False
+    _dp_o_projection: ParallelOProjection | None = None
+    _dp_o_buffers: ClassVar[dict[Any, torch.Tensor]] = {}
 
     _oproj_send_buf: torch.Tensor
     turboquant: TurboQuantLatent | None = None
@@ -2219,6 +2222,26 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         self.multistream_dsv4_dsa_overlap = (
             ascend_config.multistream_dsv4_dsa_overlap and self.vllm_config.lora_config is None
         )
+
+        # PCP subclasses select and prefetch the projection in their cache path.
+        if not getattr(self, "supports_pcp", False):
+            layout = get_projection_group(ParallelGroup.O_PROJ)
+            if layout is not None and not oproj_tp_enable():
+                self._dp_o_projection = ParallelOProjection(
+                    self.n_local_heads * self.head_dim,
+                    self.wo_b,
+                    config=WeightSwitchConfig.from_group(layout.tokens, shard_axis="input"),
+                    tp_group=get_tp_group(),
+                    pool=self._dp_o_buffers,
+                    pool_key="dsa_dp_o_proj",
+                    project_full=self._project_full_o,
+                    decode_sharded=False,
+                    layout=layout,
+                    input_layer=self.wo_a,
+                    input_projection=self._wo_a_bmm,
+                    num_input_groups=self.n_local_groups,
+                )
+                self._dp_o_projection.prepare_weight_load(self.vllm_config)
 
     def _write_kv_cache(self, cache, kv, slot_mapping, *, quantize: bool):
         if self.turboquant is not None:
@@ -2340,6 +2363,11 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         )
 
     def _forward_o_proj(self, o_proj_input: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
+        if self._dp_o_projection is not None:
+            return self._dp_o_projection.project_rows(o_proj_input, output)
+        return self._project_full_o(o_proj_input, output)
+
+    def _project_full_o(self, o_proj_input: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
         num_tokens = o_proj_input.shape[0]
         group_hidden_dim = o_proj_input.shape[1] * o_proj_input.shape[2] // self.n_local_groups
         o_proj_input = o_proj_input.view(num_tokens, self.n_local_groups, group_hidden_dim)
@@ -2441,6 +2469,8 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         if self.turboquant is not None:
             self.turboquant._initialize(hidden_states.device)
         o_proj_input_shape = self._get_o_proj_input_shape(attn_metadata)
+        if self._dp_o_projection is not None:
+            self._dp_o_projection.prefetch_rows()
         if attn_metadata is None:
             # Profiling uses the full scheduler batch for other operators, but
             # OTP only runs on decode graphs. Exercise its largest decode shape
@@ -2453,7 +2483,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
                 output.zero_()
                 o_proj_input = hidden_states.new_zeros((profile_tokens, *o_proj_input_shape[1:]))
                 self._forward_o_proj(o_proj_input, output[:profile_tokens])
-            elif self.enable_pcp_o_proj_weight_sharding:
+            elif self.enable_pcp_o_proj_weight_sharding or self._dp_o_projection is not None:
                 o_proj_input = hidden_states.new_zeros(o_proj_input_shape)
                 self._forward_o_proj(o_proj_input, output)
             else:
@@ -2482,7 +2512,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         )
         if actual_tokens == 0:
             output.zero_()
-            if oproj_tp_enable():
+            if self._dp_o_projection is not None or oproj_tp_enable():
                 # Other OTP ranks may have active tokens and enter these
                 # collectives. Keep the empty rank in the same communication
                 # sequence using its already-zeroed projection input.

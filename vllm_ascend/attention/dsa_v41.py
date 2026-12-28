@@ -951,8 +951,11 @@ class AscendDSAV41Impl:
             else:
                 output = torch.empty_like(hidden_states)
         forward_context = get_forward_context()
+        projector = attn.dsa_attn.dsa_attn.impl
+        projection = getattr(projector, "_dp_o_projection", None)
+        if projection is not None:
+            projection.prefetch_rows()
         if forward_context.attn_metadata is None:
-            projector = attn.dsa_attn.dsa_attn.impl
             output.zero_()
             if oproj_tp_enable():
                 capacity = (
@@ -963,7 +966,7 @@ class AscendDSAV41Impl:
                 profile_tokens = min(hidden_states.shape[0], capacity)
                 o_proj_input = hidden_states.new_zeros((profile_tokens, attn.n_local_heads, attn.head_dim))
                 projector._forward_o_proj(o_proj_input, output[:profile_tokens])
-            elif getattr(projector, "enable_pcp_o_proj_weight_sharding", False):
+            elif projection is not None or getattr(projector, "enable_pcp_o_proj_weight_sharding", False):
                 # Match V4 profiling: exercise OTP communication buffers or
                 # PCP resident weight shards before graph capture.
                 o_proj_input = hidden_states.new_zeros((hidden_states.shape[0], attn.n_local_heads, attn.head_dim))

@@ -853,4 +853,6 @@ class AscendDSAV41PCPImpl(_ReplicatedCacheImpl):
         # V4 owns the quantized O modules and their batch-scoped collective mode.
         # V4.1 already projects padded output even on empty query ranks.
         with projector._parallel_o_proj.batch(needs_global_metadata=needs_global_metadata, has_prefill=has_prefill):
+            if metadata is None and projector._parallel_o_proj.dp_size > 1:
+                projector._parallel_o_proj.all_gather_weights()
             return super().forward(attn, positions, hidden_states, output)

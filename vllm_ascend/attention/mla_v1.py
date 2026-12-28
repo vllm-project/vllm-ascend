@@ -108,6 +108,7 @@ from vllm_ascend.utils import (
     maybe_trans_nz,
     speculator_uses_target_hidden_states,
 )
+from vllm_ascend.weight_switch import ParallelOProjection
 
 BUILD_METADATA_STEP_PREFILL = 0
 BUILD_METADATA_STEP_DECODE = 1
@@ -4055,8 +4056,17 @@ class AscendMLAImpl(MLAAttentionImpl):
         output: torch.Tensor | None = None,
     ) -> torch.Tensor:
         assert output is not None, "Output tensor must be provided."
+        projection = getattr(self.o_proj, "ascend_o_proj", None)
+        if isinstance(projection, ParallelOProjection):
+            projection.prefetch_rows()
         if attn_metadata is None:
-            # Profiling run.
+            if (
+                isinstance(projection, ParallelOProjection)
+                and projection.dp_size > 1
+                and not projection.uses_full_weight
+            ):
+                inputs = hidden_states.new_zeros((output.shape[0], projection.input_size))
+                projection.project_rows(inputs, output)
             return output.fill_(0)
 
         num_actual_tokens = self.get_num_actual_tokens(attn_metadata)
