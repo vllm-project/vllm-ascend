@@ -16,7 +16,6 @@ hardware_notes:
       Requires two prefill and two decode nodes, each with 8 x 64 GB NPUs.
       Provide the model cache or weights path on every node, set
       `MOONCAKE_CONFIG_PATH`, and start `mooncake_master` before the engines.
-      Check that `/etc/hccn.conf` exists on every host before starting Docker.
 
       Simple KV Offload and the Baseline preset are not supported on this
       hardware: keep KV Offload at Off and the Ascend A2 W4A8 PD preset

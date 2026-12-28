@@ -824,11 +824,7 @@ presets:
       Use NPUs 0-3 for Prefill (`TP2 x DP2`, HTTP ports `28088, 28089`) and
       NPUs 4-7 for Decode (`TP2 x DP2`, HTTP ports `28092, 28093`).
 
-      1. Check that `/etc/hccl_rootinfo.json` is a file and `/etc/hixlep` is a directory on the host.
-         The generated 950DT W4A8C8-MXFP command mounts both, maps `/dev/ummu` and `/dev/uburma`, and sets `--shm-size=500g`.
-         The command omits `/lib/route.conf`. Automatic UB on CANN 9.2.0 or later does not require it.
-         On CANN 9.1.0 or 9.1.1, add `-v /lib/route.conf:/lib/route.conf:ro` before the image name only if you explicitly enable Host UB (`ub_ctp:host`) and the driver cannot provide routing information through procfs.
-         In that case, run `test -f /lib/route.conf` on the host first. Start the container and prepare Mooncake.
+      1. Start the 950DT container and prepare Mooncake. Add `-v /lib/route.conf:/lib/route.conf:ro` only when required by the CANN version and transport, as described in Section 4.1.
       2. Initialize CANN, AscendNPU IR, and ATB in each serving shell, unset proxy variables, and prepend the Mooncake library path:
 
          ```bash
@@ -916,8 +912,8 @@ guide_sections:
     #### Two-node A2 1P1D prerequisites and placeholders
 
     - **`--shm-size 128g` and `/etc/hccn.conf`**: the decode pool's Engram table (51B rows)
-      consumes ~95.4 GiB in `/dev/shm` across two TP shards. Check that `/etc/hccn.conf` exists
-      on both hosts for Mooncake RoCE P2P transfer. The Docker commands mount it read-only.
+      consumes ~95.4 GiB in `/dev/shm` across two TP shards. The PD commands mount
+      `/etc/hccn.conf` read-only on both hosts for Mooncake RoCE P2P transfer.
     - **Communication environment** (set explicitly on multi-homed hosts if auto-detection mismatches):
 
       ```bash

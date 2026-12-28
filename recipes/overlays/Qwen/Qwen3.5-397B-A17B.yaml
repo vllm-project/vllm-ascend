@@ -48,7 +48,6 @@ variants:
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Verify that `ulimit -l` reports `unlimited` inside the container.
       ascend_910c:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
         docker_serve_command: vllm serve
@@ -58,7 +57,6 @@ variants:
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Verify that `ulimit -l` reports `unlimited` inside the container.
       ascend_950dt:
         docker_ub: true
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
@@ -69,7 +67,6 @@ variants:
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Verify that `ulimit -l` reports `unlimited` inside the container.
   fp8:
     hardware_overrides:
       ascend_910b:
@@ -81,7 +78,6 @@ variants:
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Verify that `ulimit -l` reports `unlimited` inside the container.
       ascend_910c:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
         docker_serve_command: vllm serve
@@ -91,7 +87,6 @@ variants:
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Verify that `ulimit -l` reports `unlimited` inside the container.
       ascend_950dt:
         docker_ub: true
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
@@ -102,7 +97,6 @@ variants:
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Verify that `ulimit -l` reports `unlimited` inside the container.
   ascend_w8a8_mtp:
     hub: modelscope
     model_id: Eco-Tech/Qwen3.5-397B-A17B-w8a8-mtp
@@ -149,7 +143,6 @@ variants:
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Verify that `ulimit -l` reports `unlimited` inside the container.
         extra_args:
         - --max-model-len
         - '32768'
@@ -169,7 +162,6 @@ variants:
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Verify that `ulimit -l` reports `unlimited` inside the container.
         extra_args:
         - --data-parallel-size
         - '1'
@@ -195,7 +187,6 @@ variants:
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Verify that `ulimit -l` reports `unlimited` inside the container.
         extra_args:
         - --distributed-executor-backend
         - mp
@@ -241,7 +232,6 @@ variants:
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Verify that `ulimit -l` reports `unlimited` inside the container.
         extra_args:
         - --host
         - 0.0.0.0
@@ -308,7 +298,6 @@ variants:
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Verify that `ulimit -l` reports `unlimited` inside the container.
         extra_args:
         - --host
         - 0.0.0.0
@@ -389,7 +378,6 @@ variants:
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Verify that `ulimit -l` reports `unlimited` inside the container.
       ascend_910c:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
         docker_serve_command: vllm serve
@@ -399,7 +387,6 @@ variants:
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Verify that `ulimit -l` reports `unlimited` inside the container.
   ascend_w4a8c8:
     hub: modelscope
     model_id: Eco-Tech/Qwen3.5-397B-A17B-w4a8c8
@@ -471,7 +458,6 @@ variants:
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Verify that `ulimit -l` reports `unlimited` inside the container.
       ascend_910b:
         vram_minimum_gb: 286
         extra_args:
@@ -560,7 +546,6 @@ variants:
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Verify that `ulimit -l` reports `unlimited` inside the container.
         extra_args:
         - --kv-cache-dtype
         - mxfp8
@@ -1052,8 +1037,7 @@ presets:
       The preset sets `ASCEND_GLOBAL_RESOURCE_CONFIG` and
       `ASCEND_LOCAL_COMM_RES` to the validated A3 values.
       Use each host's service IP for `PREFILL_NODE_1` / `DECODE_NODE_1` and the
-      owning NIC for `IFACE_NAME`. Verify that `/etc/hccn.conf` exists on both
-      hosts before starting the containers.
+      owning NIC for `IFACE_NAME`.
   ascend_a3_memcache_pd:
     label: A3 W4A8 MTP 1P1D MemCache (validation only)
     hardware: ascend_910c
@@ -2159,8 +2143,7 @@ guide_sections:
 
     Use the [v0.34.0rc tutorial](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.5-397B-A17B.html)
     for host preparation. The Docker commands request unlimited locked memory
-    and 64 GiB of shared memory. Check that the container runtime permits
-    these settings on each host. Use the Python frontend and the alias
+    and 64 GiB of shared memory. Use the Python frontend and the alias
     `qwen3.5` for the quantized configurations below.
 
     - A3 runs W8A8 MTP on one 16-device host.
