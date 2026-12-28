@@ -470,9 +470,9 @@ Encoders; PD keeps its EC consumer configuration. For independently managed
 capacity, prefer [standalone Store mode](#standalone-store-mode), following the
 [Upstream cross-Encoder cache guide](https://github.com/vllm-project/vllm/blob/main/docs/features/cross_encoder_cache.md).
 The embedded example below keeps storage in the Encoder processes. This adapter
-requires the current vLLM Store-loading APIs, including cache-capacity prefix
-admission. Ascend uses batched Worker GET into its registered NPU pool; the
-core Scheduler's CPU memfd payload prefetch is not supported on this path.
+requires the current core demand-loading and Manager reservation APIs.
+Ascend reuses the core asynchronous Worker lifecycle, reading each admitted
+image into its registered NPU pool. Scheduler CPU payload prefetch is not used.
 
 ### Start a RAM Store
 
@@ -707,7 +707,7 @@ These options belong in each producer's `ec_connector_extra_config`:
 | `embedding_cache_prefix` | Empty string | Shared namespace; use the same value on participating Encoders. |
 | `embedding_model_identity` | Configured model path | Override the key's model field; matching content identifiers are still required. |
 | `store_max_pending_bytes` | `2147483648` (2 GiB) | Retained tensor-storage budget for pending publications; must be positive. |
-| `store_read_buffer_bytes` | `134217728` (128 MiB) | GET batch byte limit including headers, without allocating a CPU payload slab on Ascend. |
+| `store_read_buffer_bytes` | `134217728` (128 MiB) | Store object read-size limit including headers, without allocating a CPU payload slab on Ascend. |
 | `store_max_pending_items` | `None` | Optional positive limit on pending publications, in addition to the storage byte budget. |
 | `store_max_put_pool_bytes` | `None` | Optional positive limit on aligned shared-pool regions retained by queued or active PUTs. Excess publications retain their original tensors and acquire staging in the publisher thread. |
 
@@ -716,12 +716,12 @@ batch-queries Store synchronously for these inputs; misses remain eligible for
 local encoding. Hits reserve normal EncoderCacheManager capacity, sharing
 pending reads across requests. The Manager owns pending state, references and
 rollback. Future images do not independently start reads or reserve capacity.
-Worker GETs load admitted hits in FIFO batches without repeating the existence
-query. Safe GET misses return to normal encoding; there is no synchronous GET
+The core asynchronous Worker submits one task per admitted image, without
+repeating the existence query. Completed images publish independently. Safe GET misses return to normal encoding; there is no synchronous GET
 fallback.
 
-PUT and GET share the registered NPU staging pool. Batches account for headers,
-the read-size limit and pool alignment. Temporary pool pressure waits on the
+PUT and GET share the registered NPU staging pool. Each GET accounts for its
+header, the read-size limit and pool alignment. Temporary pool pressure waits on the
 background thread, outside the native I/O lock. GET leases remain live until
 cache copies and P2P readers finish. PUTs retain individual object regions;
 completed P2P releases unrelated regions without waiting for Store. Cache tensors publish only after copies

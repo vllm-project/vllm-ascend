@@ -101,11 +101,12 @@ def test_pool_scheduler_loads_capacity_prefix_then_remaining_image(request, kind
                 assert native.batch_is_exist.call_count == queries
                 manager.free(shared)
                 scheduler.request_finished(shared)
-            executor.dispatch(store, loads)
-            for _, future in executor._pending.values():
+            for load_id, spec in loads.items():
+                executor.submit(load_id, spec, "npu:0")
+            for _, future in executor._loads.values():
                 future.result(timeout=3)
             cache = {}
-            failed, copied = executor.poll(cache)
+            failed, copied = executor.progress(cache)
             failed_ids = {load_id for load_id, spec in loads.items() if kind == "get_miss" and spec.identifier == "b"}
             assert failed == dict.fromkeys(failed_ids, False) and copied == set(loads) - failed_ids
             assert native.batch_is_exist.call_count == queries
@@ -122,7 +123,7 @@ def test_pool_scheduler_loads_capacity_prefix_then_remaining_image(request, kind
             assert connector.prepare_encoder_inputs(item, input_ids)
             manager.free(item)
         assert [len(call.args[0]) for call in native.batch_get_into.call_args_list] == (
-            [1, 1] if kind in ("lookup_miss", "oversized") else [2, 1]
+            [1, 1] if kind in ("lookup_miss", "oversized") else [1, 1, 1]
         )
         assert manager.num_freeable_slots == 4
     finally:
@@ -170,11 +171,13 @@ def test_real_worker_constructs_without_a_core_cpu_loader():
     try:
         assert worker._store_loader is None
         assert len(worker._store_config) == 5
-        assert worker._async_store_get.enabled
-        assert worker._async_store_get._pending == {}
+        assert not hasattr(worker, "_async_store_get")
         with patch.object(worker, "_initialize_output_store", return_value=MagicMock()) as initialize:
             worker.start_services()
         initialize.assert_called_once()
-        assert worker._store_loader is None
+        from vllm.distributed.ec_transfer.ec_connector.async_loading import ECAsyncLoadWorker
+
+        assert isinstance(worker._store_loader, ECAsyncLoadWorker)
+        assert worker._store_loader._loads == {}
     finally:
         connector.shutdown()

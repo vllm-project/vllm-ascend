@@ -44,7 +44,7 @@ from vllm.logger import logger
 from vllm.utils.math_utils import round_up
 from vllm.utils.network_utils import get_ip
 
-from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.async_store_get import AsyncStoreGetExecutor
+from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.async_store_get import AscendStoreLoadWorker
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.memory import (
     AscendConsumerMemoryPool,
     AscendContiguousAllocator,
@@ -146,6 +146,7 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
     """Reuse upstream orchestration with Ascend-specific primitives."""
 
     _shutdown: bool
+    _store_loader: AscendStoreLoadWorker | None
 
     def __init__(self, vllm_config: VllmConfig) -> None:
         """Install Ascend pools, transport, and GET executors around upstream control."""
@@ -153,7 +154,6 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         ensure_mooncake_available()
         device_index = torch.npu.current_device()
         self._device_index = device_index
-        self._async_store_get = AsyncStoreGetExecutor(enabled=config.cross_encoder_cache, device=config.buffer_device)
 
         # Upstream constructs only lazy, unprepared device objects. Its ready
         # dispatcher waits on _push_ready; no producer work is published until
@@ -194,27 +194,10 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         encoder_cache: dict[str, torch.Tensor] | None = None,
         **kwargs: Any,
     ) -> None:
-        """Use core admission, GET progress and copy-completion publication."""
+        """Use the core per-image submit and completion path with NPU pool I/O."""
         if self.is_producer:
             self._producer_memory.check_healthy()
-        store = self._output_store
-        if store is None or not isinstance(encoder_cache, dict):
-            super().start_save_caches(metadata, encoder_cache, **kwargs)
-            return
-        # The parent prepares reservations and save candidates; pool GET is
-        # dispatched only here, never through the core CPU receive worker.
-        step_metadata = replace(metadata, store_candidates={})
-        super().start_save_caches(step_metadata, encoder_cache, **kwargs)
-        store.prepare_saves(metadata.store_candidates)
-        identifiers = [spec.identifier for spec in metadata.store_loads.values()]
-        self._async_store_get.dispatch(
-            store,
-            metadata.store_loads,
-            on_payloads=self._get_payload_callback(store.namespace, identifiers),
-        )
-        self._store_read_results, self._store_copy_done = self._async_store_get.poll(
-            encoder_cache, self._bind_push_source
-        )
+        super().start_save_caches(metadata, encoder_cache, **kwargs)
 
     def _get_payload_callback(
         self,
@@ -261,9 +244,16 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
 
         output_store = self._initialize_output_store()
         self._output_store = output_store
+        self._store_loader = AscendStoreLoadWorker(
+            output_store.store_client,
+            output_store.namespace,
+            lambda identifier: self._get_payload_callback(output_store.namespace, [identifier]),
+        )
         try:
             super().start_services()
         except BaseException:
+            self._store_loader.shutdown()
+            self._store_loader = None
             self._output_store = None
             output_store.shutdown()
             raise
@@ -316,13 +306,6 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
             store_client.close()
             raise
 
-    def reset(self) -> None:
-        """Drain downstream GETs before the existing paused reset cleanup."""
-        self._async_store_get.reset()
-        super().reset()
-        self._store_read_results = {}
-        self._store_copy_done = set()
-
     def close(self) -> None:
         """Drain GET, P2P, and Store work before closing their dependencies."""
         if self._shutdown:
@@ -344,7 +327,8 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
             )
         get_error: BaseException | None = None
         try:
-            self._async_store_get.close()
+            if self._store_loader is not None:
+                self._store_loader.shutdown()
         except BaseException as error:
             get_error = error
         self._control_executor.shutdown(wait=True)

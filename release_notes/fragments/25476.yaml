@@ -6,8 +6,8 @@ entries:
       ECMooncakeConnector producers with cross_encoder_cache=true,
       mooncake_protocol="ascend", and ec_buffer_device="npu". This opt-in
       feature requires a vLLM build with the matching Store-loading APIs.
-      Multi-image Store hits use batched reads within the configured read
-      limit and NPU pool capacity.
+      Store hits use the core asynchronous Worker lifecycle with independent
+      per-image completion, within the read limit and NPU pool capacity.
       Store queries and cache reservations follow core demand loading;
       remove legacy store_prefetch options, including store_prefetch=false.
       Optional store_max_pending_items and store_max_put_pool_bytes limit

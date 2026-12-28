@@ -11,9 +11,6 @@ from tests.ut.distributed.ec_transfer.test_mooncake_async_store_get import pool_
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake import (
     worker as worker_module,
 )
-from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.async_store_get import (
-    AsyncStoreGetExecutor,
-)
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.store_backend import (
     AscendDeferredStoreBackend,
 )
@@ -57,7 +54,6 @@ def _make_lifecycle_worker() -> AscendECMooncakeWorker:
     worker._producer_memory._allocator.alignment = 256
     worker._transfer = MagicMock()
     worker._buffer_device = "npu"
-    worker._async_store_get = AsyncStoreGetExecutor(enabled=False, device=worker._buffer_device)
     worker._shutdown = False
     worker._dispatcher = None
     worker._control_server = None
@@ -79,7 +75,7 @@ def test_core_loaded_hit_binds_an_earlier_push_without_repeating_spec(request):
     executor, store, _, _, _, source, spec, _ = request.getfixturevalue("pool_get")
     worker = _make_lifecycle_worker()
     worker._output_store = store
-    worker._async_store_get = executor
+    worker._store_loader = executor
     worker._bind_push_source = MagicMock()
     worker._send_loaded_payloads = lambda identifiers, payloads: []
     cache = {}
@@ -96,7 +92,7 @@ def test_core_loaded_hit_binds_an_earlier_push_without_repeating_spec(request):
         worker.start_save_caches(ECMooncakeConnectorMetadata(store_loads={"0": StoreLoadSpec("image", spec, 0)}), cache)
     finally:
         release.set()
-    executor._pending["0"][1].result(timeout=3)
+    executor._loads["0"][1].result(timeout=3)
     worker.start_save_caches(ECMooncakeConnectorMetadata(), cache)
     assert torch.equal(cache["image"], source)
     worker._bind_push_source.assert_called_once_with(cache["image"], "image")
@@ -261,7 +257,7 @@ def test_direct_get_batch_writes_multiple_payloads_in_one_native_call():
 def test_shutdown_keeps_direct_send_dependencies_alive_until_async_get_settles():
     worker = _make_lifecycle_worker()
     worker._retain_native_owners = MagicMock()
-    worker._async_store_get = MagicMock()
+    worker._store_loader = MagicMock()
     worker._get_executor = MagicMock()
     order = []
 
@@ -272,7 +268,7 @@ def test_shutdown_keeps_direct_send_dependencies_alive_until_async_get_settles()
         worker._control_client.close.assert_not_called()
         raise RuntimeError("fatal GET")
 
-    worker._async_store_get.close.side_effect = finish_get
+    worker._store_loader.shutdown.side_effect = finish_get
     worker._get_executor.shutdown.side_effect = lambda **kwargs: order.append("send")
     with pytest.raises(RuntimeError, match="fatal GET"):
         worker.close()
