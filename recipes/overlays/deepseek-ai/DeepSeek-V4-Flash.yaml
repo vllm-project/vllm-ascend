@@ -4,7 +4,7 @@ variants:
   ascend_w8a8:
     hub: modelscope
     model_id: Eco-Tech/DeepSeek-V4-Flash-w8a8-mtp
-    label: W8A8 (Ascend A3)
+    label: W8A8 (Ascend)
     precision: int8
     vram_minimum_gb: 341
     description: ModelSlim INT8 W8A8 checkpoint for one Atlas 800T A3 node (16× Ascend 910C), using DP4+TP4 with expert parallelism. Requires --quantization ascend.
@@ -65,7 +65,7 @@ variants:
   ascend_w8a8_0731:
     hub: modelscope
     model_id: Eco-Tech/DeepSeek-V4-Flash-0731-w8a8
-    label: W8A8 0731 (Ascend A2)
+    label: W8A8 0731 (Ascend)
     precision: int8
     vram_minimum_gb: 341
     description: >-
@@ -343,7 +343,7 @@ features:
 # on the page, in `?preset=`, and under /<hf_id>/presets/<key>.json.
 presets:
   ascend_910b_w8a8_0731:
-    label: "A2 W8A8 0731 (TP8+EP, measured)"
+    label: "W8A8 0731 (TP8+EP, measured)"
     hardware: ascend_910b
     strategy: single_node_tep
     variants: [ascend_w8a8_0731]
@@ -374,7 +374,7 @@ presets:
   # Single-node A3 lane: one vllm serve process across all 16 dies, selecting
   # the Python frontend so the page opens straight onto the measured shape.
   ascend_a3_mixed:
-    label: "A3 W8A8 MTP (single node)"
+    label: "W8A8 MTP (single node)"
     hardware: ascend_910c
     strategy: single_node_tep
     variants: [ascend_w8a8]
@@ -395,7 +395,7 @@ presets:
       href: "https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/DeepSeek-V4-Flash.html"
       key: dsv4-a3-w8a8
   ascend_a3_w8a8_pd:
-    label: "A3 W8A8 1P1D"
+    label: "W8A8 1P1D"
     hardware: ascend_910c
     strategy: pd_cluster
     variants: [ascend_w8a8]
@@ -441,7 +441,7 @@ presets:
           - '--enforce-eager'
           - '--no-disable-hybrid-kv-cache-manager'
           - '--additional-config'
-          - '{"enable_cpu_binding": true, "enable_shared_expert_dp": true, "enable_dsa_cp": true}'
+          - '{"enable_cpu_binding": true, "enable_shared_expert_dp": true}'
         env:
           HCCL_BUFFSIZE: '2560'
           HCCL_IF_IP: $PREFILL_NODE_1
@@ -510,7 +510,7 @@ presets:
       One prefill node and one decode node, both 16-die Atlas 800T A3 and both on
       `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3` with the ModelSlim W8A8-MTP
       weights pulled through ModelScope. The prefill pool keeps the 1M context
-      with shared-expert DP plus DSA context parallelism and raises
+      with shared-expert DP and raises
       `HCCL_BUFFSIZE` to 2560; the decode pool caps `--max-num-batched-tokens` at
       120, runs full decode graphs, and enables `recompute_scheduler_enable` so
       the prefill pool rebuilds KV when decode runs out of cache.
