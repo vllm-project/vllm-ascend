@@ -112,7 +112,7 @@ def test_piecewise_dummy_keeps_queries_and_pads_only_inputs(buffers, num_reqs, v
     assert buffers.dummy_batch_shape is None
 
 
-@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="PCP profile prefills were added in vLLM #73357")
+@pytest.mark.skipif(vllm_version_is("0.36.0"), reason="PCP profile prefills were added in vLLM #73357")
 def test_partitioned_profile_dummy_is_a_fresh_prefill(buffers):
     with patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"):
         batch = AscendInputBatch.make_dummy(2, 8, buffers, is_padding=False, is_prefill=True)
@@ -130,13 +130,12 @@ def test_capture_without_dummy_scope_keeps_existing_layout(buffers):
 
 
 def test_dummy_batch_uses_upstream_active_rows_and_preserves_padding(buffers):
-    uniform_kwargs = {} if vllm_version_is("0.35.0") else {"uniform_token_count": 2}
     with patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"):
-        batch = AscendInputBatch.make_dummy(4, 7, buffers, **uniform_kwargs)
+        batch = AscendInputBatch.make_dummy(4, 7, buffers, uniform_token_count=2)
 
-    assert (batch.num_reqs, batch.num_tokens) == ((4, 7) if vllm_version_is("0.35.0") else (3, 6))
+    assert (batch.num_reqs, batch.num_tokens) == (3, 6)
     assert (batch.num_reqs_after_padding, batch.num_tokens_after_padding) == (4, 7)
-    expected_seq_lens = [1, 2, 2, 2] if vllm_version_is("0.35.0") else [2, 2, 2, 0]
+    expected_seq_lens = [2, 2, 2, 0]
     np.testing.assert_array_equal(batch.seq_lens_np, expected_seq_lens)
     np.testing.assert_array_equal(batch.seq_lens.numpy(), expected_seq_lens)
     np.testing.assert_array_equal(batch.num_scheduled_tokens, expected_seq_lens[: batch.num_reqs])
@@ -342,8 +341,7 @@ def test_context_dummy_keeps_capture_and_tail_layouts(buffers, runner, num_token
             kernel_block_sizes=[16],
             blocks_per_kv_block=[1],
         )
-        num_kv_blocks = 64 if vllm_version_is("0.35.0") else [64]
-        set_dummy_context(batch, blocks, kwargs["context_len"], num_kv_blocks, 128)
+        set_dummy_context(batch, blocks, kwargs["context_len"], [64], 128)
         expected_positions = context_len + np.tile(np.arange(num_tokens // num_reqs), num_reqs)
         np.testing.assert_array_equal(batch.positions.numpy(), expected_positions)
         np.testing.assert_array_equal(batch.seq_lens.numpy(), batch.num_scheduled_tokens + context_len)
@@ -376,8 +374,8 @@ def test_dummy_slot_mapping_uses_persistent_buffer(runner, pcp_size):
     batch = SimpleNamespace(num_reqs=1, num_reqs_after_padding=2, num_tokens=2, num_tokens_after_padding=16)
     block_tables, actual_slots = runner.prepare_dummy_attn(batch)
     assert block_tables == ()
-    # v0.35 uses logical dimensions. Verified main requests padded rows and tokens.
-    expected_reqs, expected_tokens = (1, 2) if vllm_version_is("0.35.0") else (2, 16)
+    # Upstream requests the padded graph rows and tokens for a dummy step.
+    expected_reqs, expected_tokens = 2, 16
     assert actual_slots.shape == (1, expected_tokens * pcp_size)
     assert actual_slots.data_ptr() == slots.data_ptr()
     assert torch.all(actual_slots == -1)

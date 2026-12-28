@@ -1,0 +1,8 @@
+pr: 26535
+entries:
+  - category: bugfix
+    text: >-
+      Fixed silent corruption of E8M0 scales and copy errors when loading
+      MXFP8 and MXFP4 checkpoints into byte tensors in quantized linear
+      layers, MiniMax M3 projections, and the C8 MXFP8 KV cache. Layers
+      with weight switching also preserve packed FP4 weight bytes.

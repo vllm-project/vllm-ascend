@@ -107,6 +107,7 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           repository: ${{ inputs.repository || github.repository }}
           ref: ${{ inputs.source_ref }}
           fetch-depth: 0

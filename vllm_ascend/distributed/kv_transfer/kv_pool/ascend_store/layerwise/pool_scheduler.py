@@ -1,7 +1,6 @@
 import time
 from collections.abc import Sequence
 from itertools import count
-from typing import Any
 from uuid import uuid4
 
 from vllm.config import VllmConfig
@@ -9,7 +8,7 @@ from vllm.logger import logger
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
@@ -50,7 +49,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         self,
         vllm_config: VllmConfig,
         use_layerwise: bool,
-        kv_cache_config: KVCacheConfig | None = None,
+        kv_cache_config: KVCacheConfig,
     ) -> None:
         extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
         backend_name, self.layerwise_backend = resolve_backend(extra_config)
@@ -312,9 +311,9 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             metadata.scheduler_gva_read_lease = self._prepare_scheduler_read_lease(metadata)
         return metadata
 
-    def _use_hybrid(self, vllm_config: VllmConfig, kv_cache_groups: list[Any] | None) -> bool:
+    def _use_hybrid(self, vllm_config: VllmConfig, kv_cache_groups: Sequence[KVCacheGroup]) -> bool:
         return super()._use_hybrid(vllm_config, kv_cache_groups) or (
-            self.use_block_key_layerwise and kv_cache_groups is not None and len(kv_cache_groups) > 1
+            self.use_block_key_layerwise and len(kv_cache_groups) > 1
         )
 
     def _lookup_external_hit_tokens(
