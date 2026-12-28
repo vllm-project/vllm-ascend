@@ -3,12 +3,14 @@
 import time
 from typing import Any
 
+import huggingface_hub
 import msgspec
 import msgspec.msgpack
 import numpy as np
 import pytest
 import torch
 import zmq
+from huggingface_hub import snapshot_download as hf_snapshot_download
 from vllm import LLM, SamplingParams, TokensPrompt
 from vllm.config import KVEventsConfig, KVTransferConfig
 from vllm.distributed.kv_events import BlockStored, KVEventBatch
@@ -268,8 +270,12 @@ def test_hybrid_cpu_offload_restores_greedy_tokens(monkeypatch: pytest.MonkeyPat
     blocks_per_chunk = 8
     # Ascend attention uses 128-token kernel blocks. Require multiple per page.
     manager_block_size = 256
+    model_path = hf_snapshot_download(
+        "Qwen/Qwen3.5-0.8B",
+        local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
+    )
     llm = LLM(
-        model="Qwen/Qwen3.5-0.8B",
+        model=model_path,
         dtype="bfloat16",
         enforce_eager=True,
         enable_prefix_caching=True,
