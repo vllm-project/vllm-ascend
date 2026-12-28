@@ -350,6 +350,11 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         if parent_hook is not None:
             parent_hook()
         prepare_model_textgr_weights(self)
+        if get_ascend_config().enable_fused_gdn_projection:
+            for layer in self.layers[self.start_layer : self.end_layer]:
+                if hasattr(layer, "linear_attn"):
+                    prepare_packed_gdn_projection(layer.linear_attn)
+
 
     def _apply(self, fn: "Callable[[Tensor], Tensor]", recurse: bool = True) -> Self:
         if not recurse or not self._share_qsa_topk_buffers:
