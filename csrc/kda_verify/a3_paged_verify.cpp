@@ -7,7 +7,6 @@
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 #include <torch_npu/csrc/framework/OpCommand.h>
 
-#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <limits>
@@ -82,7 +81,12 @@ void verify(
     }
 
     const auto tasks = batch * kHeads;
-    const auto blocks = std::min(tasks, kCubeBlocks);
+    // Each MIX_AIC_1_2 block pairs kVectorLanes AIV sub-blocks with one AIC core
+    // and double-buffers checkpoint prefetches across tasks. Keep per-block work
+    // even (multiples of kVectorLanes) to avoid idle AIV lanes and MTE2 contention.
+    const auto pairs = (tasks + kVectorLanes - 1) / kVectorLanes;
+    const auto pairs_per_block = (pairs + kCubeBlocks - 1) / kCubeBlocks;
+    const auto blocks = (pairs + pairs_per_block - 1) / pairs_per_block;
     // Allocations use the current stream and its graph memory pool during capture.
     const auto probes = at::empty({kVectorLanes * blocks, 4 * kWindow, kDim}, checkpoint.options());
     const auto projection = at::empty_like(probes);

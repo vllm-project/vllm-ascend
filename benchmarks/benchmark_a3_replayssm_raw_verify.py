@@ -20,6 +20,7 @@ from vllm_ascend.utils import enable_custom_op
 DEFAULT_HEADS, DIM, WINDOW = 6, 128, 4
 GATE_BOUND = -5.0
 BLOCKS = 24
+VECTOR_LANES = 2
 
 
 def use_recurrent_verify(lengths, pages, heads):
@@ -118,7 +119,10 @@ def run(launchers, batch, heads, profile="full", *, replays=12, rounds=3, check_
     bias = torch.randn(heads, DIM, device="npu", dtype=torch.float32) * 0.2
     state = torch.randn(batch + 1, heads, DIM, DIM, device="npu", dtype=torch.float32) * 0.1
     saved_state = state.clone()
-    blocks = min(batch * heads, BLOCKS)
+    tasks = batch * heads
+    pairs = (tasks + VECTOR_LANES - 1) // VECTOR_LANES
+    pairs_per_block = (pairs + BLOCKS - 1) // BLOCKS
+    blocks = (pairs + pairs_per_block - 1) // pairs_per_block
     probes = torch.empty((2 * blocks, 4 * WINDOW, DIM), device="npu", dtype=torch.float32)
     projection = torch.empty_like(probes)
 
