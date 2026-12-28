@@ -69,6 +69,9 @@ def _run_engine_core_patch_func(*args, dp_rank: int = 0, local_dp_rank: int = 0,
 
         _engine_core_mod.EngineCoreSentinel = AscendEngineCoreSentinel
     _patch_dp_engine_core_proc(vllm_config, dp_rank)
+    from vllm_ascend.patch.platform.patch_token_budget import reserve_verification_capacity
+
+    reserve_verification_capacity(vllm_config)
 
     return _OriginalRunEngineCore(*args, dp_rank=dp_rank, local_dp_rank=local_dp_rank, **kwargs)
 
