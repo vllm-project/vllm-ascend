@@ -248,6 +248,7 @@ class _Refresh:
         self.sample_slow = False
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="engram-rows")
         self.pending: Future[np.ndarray] | None = None
+        self.sample_buffer: torch.Tensor | None = None
         self.sample: torch.Tensor | None = None
         self.lock = Lock()
         self.closed = False
@@ -260,6 +261,7 @@ class _Refresh:
             if not self.closed:
                 self.stream.synchronize()
                 self.worker.shutdown(wait=True)
+                self.sample = self.sample_buffer = None
                 self.closed = True
 
     def _poll(self, ids: torch.Tensor, stream) -> np.ndarray | None:
@@ -284,7 +286,13 @@ class _Refresh:
             self.sample_slow, span = window
             # Sample every source equally. The CPU filters padded IDs.
             view = ids.unflatten(0, (peers, slot))[:, span].contiguous()
-            self.sample = torch.empty_like(view, device="cpu", pin_memory=True)
+            # The previous copy and CPU vote have both finished. A flat prefix
+            # keeps short windows contiguous across all source ranks.
+            if self.sample_buffer is None or self.sample_buffer.dtype != ids.dtype:
+                self.sample_buffer = torch.empty(
+                    peers * _SAMPLE_TOKENS * self.shard.heads, dtype=ids.dtype, device="cpu", pin_memory=True
+                )
+            self.sample = self.sample_buffer[: view.numel()].view_as(view)
             self.sample.copy_(view, non_blocking=True)
             self.copied.record(stream)
         return result

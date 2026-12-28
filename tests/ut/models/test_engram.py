@@ -1183,6 +1183,55 @@ def test_hot_rows_rebuild_empty_after_invalidation(monkeypatch):
     table._invalidate_hot_rows()
 
 
+def test_hot_rows_reuse_pinned_sample_only_after_copy_and_vote(monkeypatch):
+    import numpy as np
+
+    from vllm_ascend.models.deepseek_v41.engram.hot_rows import _SAMPLE_TOKENS, HotRowShard, _Refresh
+
+    stream, event, vote = Mock(), Mock(), Mock()
+    monkeypatch.setattr(
+        torch, "npu", SimpleNamespace(Event=lambda: event, current_stream=lambda _: stream), raising=False
+    )
+    shard = HotRowShard.for_rank((16,) * 4, 2, 0)
+    refresh = _Refresh(np.full(8, -1, np.int32), torch.device("cpu"), shard)
+    monkeypatch.setattr(refresh.worker, "submit", Mock(return_value=vote))
+    # Make every call eligible so only the copy and vote can delay reuse.
+    monkeypatch.setattr(refresh.clock, "take", lambda slot, learning: (False, slice(0, _SAMPLE_TOKENS)))
+    empty = torch.empty
+    allocations = []
+
+    def cpu_empty(*args, **kwargs):
+        if kwargs.pop("pin_memory", False):
+            allocations.append(kwargs["dtype"])
+        return empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", cpu_empty)
+    short = torch.arange(12, 24, dtype=torch.int32).view(6, 2)
+    full = torch.arange(4 * _SAMPLE_TOKENS, dtype=torch.int32).view(-1, 2)
+    try:
+        refresh._poll(short, stream)
+        first = refresh.sample
+        assert first.is_contiguous() and torch.equal(first, short.view(2, 3, 2))
+        event.query.return_value = False
+        refresh._poll(full, stream)
+        assert refresh.sample is first
+        event.query.return_value = True
+        vote.done.return_value = False
+        refresh._poll(full, stream)
+        assert refresh.sample is None and torch.equal(first, short.view(2, 3, 2))
+        vote.done.return_value = True
+        refresh._poll(full, stream)
+        assert refresh.sample.data_ptr() == first.data_ptr()
+        assert torch.equal(refresh.sample, full.view(2, _SAMPLE_TOKENS, 2))
+        wide = short.long() + 2**32
+        refresh._poll(wide, stream)
+        assert torch.equal(refresh.sample, wide.view(2, 3, 2))
+        assert allocations == [torch.int32, torch.int64]
+    finally:
+        refresh.close()
+    assert refresh.sample_buffer is None and refresh.sample is None
+
+
 def test_hot_rows_fast_fill_reserves_winners_without_eviction():
     import numpy as np
 
