@@ -5,6 +5,8 @@
 import json
 from functools import cache
 
+from vllm.logger import logger
+
 _MEGA_GDN_KERNEL_ID = "ascendc/qwen/mega_gdn_decode/catlass/op_package/Ascend910C"
 
 
@@ -13,14 +15,23 @@ def _get_decode_op():
     try:
         from flashinfer._resources import data_root
         from flashinfer.qwen import mega_gdn_decode
-    except ImportError:
+
+        packages = data_root() / "op_packages"
+    except (ImportError, OSError) as exc:
+        logger.warning("FlashInfer MegaGDN decode unavailable (%s). Falling back to native GDN.", exc)
         return None
 
     # A wheel can expose the Python API without the decode package. Only check
     # availability here. FlashInfer publishes vendors on import and binds on use.
-    for path in (data_root() / "op_packages").glob("*/op-package.json"):
-        if json.loads(path.read_text())["recipe"]["kernel_id"] == _MEGA_GDN_KERNEL_ID:
+    for path in packages.glob("*/op-package.json"):
+        try:
+            kernel_id = json.loads(path.read_text(encoding="utf-8"))["recipe"]["kernel_id"]
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            logger.warning("Skipping invalid FlashInfer manifest %s: %s", path, exc)
+            continue
+        if kernel_id == _MEGA_GDN_KERNEL_ID:
             return mega_gdn_decode
+    logger.warning("No compatible FlashInfer MegaGDN decode package found in %s. Falling back to native GDN.", packages)
     return None
 
 

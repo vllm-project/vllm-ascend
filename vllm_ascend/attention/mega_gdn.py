@@ -101,7 +101,7 @@ def pack_mega_gdn_weights(layer):
         layer._mega_gdn_weights = weights
 
 
-def _run_decode(x: torch.Tensor, name: str) -> torch.Tensor:
+def _dispatch_gdn_forward(x: torch.Tensor, name: str) -> torch.Tensor:
     # Inspect this step's batch inside the op, never while tracing the caller.
     ctx = get_forward_context()
     layer = ctx.no_compile_layers[name]
@@ -149,7 +149,7 @@ def _run_decode(x: torch.Tensor, name: str) -> torch.Tensor:
 
 @eager_break_during_capture
 def _write_decode(x: torch.Tensor, output: torch.Tensor, name: str) -> None:
-    output.copy_(_run_decode(x, name))
+    output.copy_(_dispatch_gdn_forward(x, name))
 
 
 def _fake_decode(x: torch.Tensor, name: str) -> torch.Tensor:
@@ -161,7 +161,11 @@ def _fake_write(x: torch.Tensor, output: torch.Tensor, name: str) -> None:
 
 
 direct_register_custom_op(
-    op_name="mega_gdn_decode", op_func=_run_decode, fake_impl=_fake_decode, mutates_args=[], dispatch_key="PrivateUse1"
+    op_name="mega_gdn_decode",
+    op_func=_dispatch_gdn_forward,
+    fake_impl=_fake_decode,
+    mutates_args=[],
+    dispatch_key="PrivateUse1",
 )
 direct_register_custom_op(
     op_name="mega_gdn_decode_with_output",

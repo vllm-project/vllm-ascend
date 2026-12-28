@@ -4,7 +4,7 @@
 import json
 import sys
 from types import SimpleNamespace as NS
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
@@ -39,8 +39,27 @@ def config(monkeypatch):
 
 
 def test_missing_flashinfer(config, monkeypatch):
+    warning = Mock()
+    monkeypatch.setattr(aot.logger, "warning", warning)
     monkeypatch.setitem(sys.modules, "flashinfer._resources", None)
     assert aot.get_mega_gdn_decode(config) is None
+    assert aot.get_mega_gdn_decode(config) is None
+    warning.assert_called_once()
+    assert "Falling back" in warning.call_args.args[0]
+
+
+@pytest.mark.parametrize("invalid", ["{", "{}", "null", None])
+@pytest.mark.parametrize("has_valid", [False, True])
+def test_invalid_manifest_does_not_block_discovery(config, monkeypatch, invalid, has_valid):
+    bad, valid, kernel = Mock(), Mock(), Mock()
+    bad.read_text.side_effect = PermissionError() if invalid is None else None
+    bad.read_text.return_value = invalid
+    valid.read_text.return_value = json.dumps({"recipe": {"kernel_id": aot._MEGA_GDN_KERNEL_ID}})
+    root = MagicMock()
+    (root / "op_packages").glob.return_value = [bad, valid] if has_valid else [bad]
+    monkeypatch.setitem(sys.modules, "flashinfer._resources", NS(data_root=lambda: root))
+    monkeypatch.setitem(sys.modules, "flashinfer.qwen", NS(mega_gdn_decode=kernel))
+    assert aot.get_mega_gdn_decode(config) is (kernel if has_valid else None)
 
 
 @pytest.mark.parametrize("reason", ["lora", "tp", "cache", "geometry", "recover"])
@@ -104,7 +123,7 @@ def test_decode_reuses_recover_buffers(batch, monkeypatch):
     commit = meta.recoverssm_commit
     x = torch.randn(5, 4)
     monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: True)
-    monkeypatch.setattr(torch.ops.vllm, "mega_gdn_decode", gdn._run_decode)
+    monkeypatch.setattr(torch.ops.vllm, "mega_gdn_decode", gdn._dispatch_gdn_forward)
     layer = NS(prefix="gdn", vllm_config=NS(compilation_config=NS(cudagraph_mode=gdn.CUDAGraphMode.FULL_DECODE_ONLY)))
     torch.testing.assert_close(gdn.mega_gdn_forward(layer, x), x + 1)
     args = kernel.call_args.args
@@ -127,7 +146,7 @@ def test_native_fallback(batch, monkeypatch, field, value):
     setattr(meta, field, value)
     native = Mock()
     monkeypatch.setattr(gdn.AscendGatedDeltaNetAttention, "forward", native)
-    assert gdn._run_decode(torch.randn(5, 4), "gdn") is native.return_value
+    assert gdn._dispatch_gdn_forward(torch.randn(5, 4), "gdn") is native.return_value
     kernel.assert_not_called()
     gdn.wait_for_kv_layer_from_connector.assert_not_called()
 
@@ -136,7 +155,7 @@ def test_missing_checkpoint(batch):
     meta, kernel = batch
     meta.recoverssm_commit = None
     with pytest.raises(RuntimeError, match="checkpoint"):
-        gdn._run_decode(torch.randn(5, 4), "gdn")
+        gdn._dispatch_gdn_forward(torch.randn(5, 4), "gdn")
     kernel.assert_not_called()
 
 
