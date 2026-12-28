@@ -16,8 +16,6 @@
 #
 
 from enum import IntEnum
-from functools import lru_cache
-from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -57,51 +55,10 @@ def get_hif4_scale_dtype() -> torch.dtype:
 QUANT_DTYPES = (torch_npu.float4_e2m1fn_x2, torch_npu.hifloat8)
 SCALE_DTYPES = (torch_npu.float8_e8m0fnu,)
 
-# HiFloat4 activation quantization is served by the delivered ``cann_ops_nn``
-# package: ``torch.ops.cann_ops_nn.dynamic_hi_f4_quant``. Its generated C++
-# wrapper allocates the hifloat4 / hifloat4_scale outputs internally and hands
-# back the packed bytes as ``uint8`` plus a ``float32`` per-token scale -- the
-# contract every consumer in this tree already expects, and the same one the
-# unit tests mock. It must be used instead of ``torch_npu.npu_dynamic_hi_f4_quant``:
-# the torch_npu wrapper forwards straight to ``aclnnDynamicHiF4Quant``, whose
-# OpDef declares ``hifloat4`` / ``hifloat4_scale`` outputs. This torch build
-# registers neither as an allocatable dtype, so the output aclTensor is built
-# with nil storage and the call segfaults inside ``NnopbaseAddOutput``.
-_CANN_OPS_NN_PACKAGE = "cann_ops_nn"
-_HIF4_QUANT_OP_NAME = "dynamic_hi_f4_quant"
-
-# The fused SwiGLU + HiFloat4 requant carries the same hazard, and CANN 9.3.0
-# turned it into a hard failure: ``aclnnSwigluHiF4QuantGetWorkspaceSize`` grew
-# an ``int64_t scaleAlg`` argument, while ``torch_npu`` still ships the wrapper
-# compiled against the pre-9.3.0 prototype (nine arguments, no ``scaleAlg``).
-# The call then misaligns everything after ``axis`` and the kernel reads an
-# ``int64_t`` where it expects the output aclTensor, segfaulting inside
-# ``NnopbaseAddOutput`` -> ``aclTensor::GetStorageFormat``. The delivered
-# package tracks the CANN 9.3.0 header
-# (``cann_ops_nn::swiglu_hi_f4_quant(..., int scale_alg=0)``), so it is
-# required; torch_npu's pre-9.3.0 wrapper is not used.
-_HIF4_SWIGLU_OP_NAME = "swiglu_hi_f4_quant"
-
-
-def _load_hif4_op(op_name: str):
-    """Return a HiFloat4 op from the delivered CANN 9.3.0 ops-nn package."""
-    try:
-        import_module(_CANN_OPS_NN_PACKAGE)
-        return getattr(getattr(torch.ops, _CANN_OPS_NN_PACKAGE), op_name)
-    except (ImportError, AttributeError) as exc:
-        raise RuntimeError(
-            f"HiFloat4 activation quantization requires {_CANN_OPS_NN_PACKAGE}.{op_name} "
-            "from a matching ops-nn package (CANN 9.3.0 or newer)."
-        ) from exc
-
-
-# The package is resolved on first use through ``import_module``: a tree without
-# it must still import this module, and a dynamic import keeps the type checker
-# from requiring stubs for a delivered package.
-@lru_cache
-def _load_hif4_dynamic_quant_op():
-    """Return the delivered HiFloat4 dynamic-quant op, importing its package once."""
-    return _load_hif4_op(_HIF4_QUANT_OP_NAME)
+# HiFloat4 activation quantization uses the delivered ``cann_ops_nn`` ops instead
+# of the ``torch_npu`` wrappers, whose prototypes do not match the CANN 9.3.0
+# aclnn interface. The package is imported on use so that a tree without it can
+# still import this module.
 
 
 def hif4_dynamic_quant(hidden_states: torch.Tensor, axis: int = -1) -> tuple[torch.Tensor, torch.Tensor]:
@@ -111,13 +68,9 @@ def hif4_dynamic_quant(hidden_states: torch.Tensor, axis: int = -1) -> tuple[tor
     per-token ``float32`` scale carrying the trailing block dim, ready for the
     matmul calls that label them ``hifloat4_x2`` / ``hifloat4_scale``.
     """
-    return _load_hif4_dynamic_quant_op()(hidden_states, axis=axis)
+    import cann_ops_nn  # noqa: F401
 
-
-@lru_cache
-def _load_hif4_swiglu_op():
-    """Return the delivered SwiGLU+HiFloat4 op, importing its package once."""
-    return _load_hif4_op(_HIF4_SWIGLU_OP_NAME)
+    return torch.ops.cann_ops_nn.dynamic_hi_f4_quant(hidden_states, axis=axis)
 
 
 def hif4_swiglu_quant(
@@ -131,12 +84,10 @@ def hif4_swiglu_quant(
     glu_bias: float = 1.0,
     axis: int = -1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """SwiGLU fused with the HiFloat4 requant, returning (packed activation, scale).
+    """SwiGLU fused with the HiFloat4 requant, returning (packed activation, scale)."""
+    import cann_ops_nn  # noqa: F401
 
-    Uses the delivered CANN 9.3.0 op; the pre-9.3.0 ``torch_npu`` wrapper is not
-    used because its proto does not match the 9.3.0 CANN header.
-    """
-    return _load_hif4_swiglu_op()(
+    return torch.ops.cann_ops_nn.swiglu_hi_f4_quant(
         hidden_states,
         activate_dim=activate_dim,
         activate_left=activate_left,

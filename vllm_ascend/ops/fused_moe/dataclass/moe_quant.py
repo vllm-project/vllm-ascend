@@ -59,8 +59,8 @@ class MoEQuantParams:
         )
 
     @property
-    def has_mxfp_leaf_params(self) -> bool:
-        """Whether ``mxfp`` carries this layer's shared leaf parameters."""
+    def is_mxfp_or_hif4(self) -> bool:
+        """Whether the layer uses an MXFP or HiFloat4 format that shares the MXFP leaves."""
         return self.is_mxfp or self.is_hif4
 
     @property
