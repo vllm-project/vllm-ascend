@@ -18,6 +18,9 @@ class NoOpEliminationPass(VllmInductorPass):
             if not self._is_view_like(node):
                 continue
 
+            if not node.args:
+                continue
+
             input_node = node.args[0]
             if not isinstance(input_node, torch.fx.Node):
                 continue
@@ -25,6 +28,11 @@ class NoOpEliminationPass(VllmInductorPass):
             input_meta = input_node.meta.get("val")
             output_meta = node.meta.get("val")
             if input_meta is None or output_meta is None:
+                continue
+
+            input_dtype = getattr(input_meta, "dtype", None)
+            output_dtype = getattr(output_meta, "dtype", None)
+            if input_dtype is None or output_dtype is None or input_dtype != output_dtype:
                 continue
 
             input_shape = getattr(input_meta, "shape", None)
