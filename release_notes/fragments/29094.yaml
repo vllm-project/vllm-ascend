@@ -1,0 +1,4 @@
+pr: 29094
+entries:
+  - category: feature
+    text: Enabled opt-in native multi-token prediction for Mistral 5 Flash with one to three draft tokens. Set `--speculative-config` with `method="mtp"` and `num_speculative_tokens`.
