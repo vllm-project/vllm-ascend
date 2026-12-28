@@ -1,0 +1,4 @@
+pr: 29058
+entries:
+  - category: feature
+    text: Added the opt-in `ascend_compilation_config.enable_swiglu_limit_compile` setting for compiling clamped SwiGLU activations with the `triton_experimental` backend. The default remains disabled, preserving the existing eager behavior.
