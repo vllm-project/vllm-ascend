@@ -1,0 +1,10 @@
+pr: 28909
+entries:
+  - category: feature
+    text: >-
+      Users can now enable `enable_indexer_cache_hif4` (default `false`) in
+      `additional_config` for GLM-Next on supported Ascend hardware to store
+      the pooled indexer K cache as packed HiFloat4 values with FP32 block
+      scales instead of BF16, FP8, or INT8. The option requires
+      `index_head_dim` to be divisible by 64 and does not support pooled
+      HiSparse or distributed pool merging.
