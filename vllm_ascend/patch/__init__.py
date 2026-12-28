@@ -496,12 +496,12 @@
 #
 # ** 17b. File: platform/patch_token_budget.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.renderers.online_renderer.OnlineRenderer.{__init__,render_chat,render_completion,render_responses}`
+#   1. `vllm.entrypoints.generate.base.serving.GenerateBaseServing.__init__`
 #    Why:
-#       Clamping output to the remaining context can leave no room for drafts.
+#       Short verification steps can miss the graph required by fine-grained TP.
 #    How:
-#       Apply the v0.31 input limit after rendering. Reserve draft slots for
-#       the current step and, with async scheduling, one pending verification.
+#       Limit each rendered input before generation. Return an empty length
+#       result when even one full verification step cannot fit.
 #    Related PR:
 #       https://github.com/vllm-project/vllm/pull/57035
 #    Future Plan:
