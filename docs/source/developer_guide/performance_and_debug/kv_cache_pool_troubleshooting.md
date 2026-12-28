@@ -338,6 +338,7 @@ Host memory errors and NPU HBM errors often share similar messages. Use this tab
 | :--- | :--- | :--- | :--- | :--- |
 | `aclrtMallocHostWithCfg ... 207001` / `EL0018` (`rc=-600`) | `vllm serve` stderr + CANN `plog` | Host 2 MB contiguous pinned memory | Run the `/proc/buddyinfo` script in Section 2.3. Pass: `free_2mb_blocks >= (segment_bytes / 2097152) * local_ranks`. | Run `echo 3 > /proc/sys/vm/drop_caches && echo 1 > /proc/sys/vm/compact_memory` before start, or reduce `global_segment_size`. See [FAQ #26](../../faqs.md#faq-host-pinned-memory-207001). |
 | `Unable to alloc ... with hugepage via mmap, error: 12` | MemFabric `HYBM` log (`/var/log/memfabric_hybrid/`) | OS huge pages (`HugePages_Total=0`) or per-NUMA contiguous RAM | Run `grep -i huge /proc/meminfo` and `mfcli mem scan`. | `MemCache LocalService` falls back to `halMemAlloc` on 950PR/950DT; `mfcli benchmark` requires huge pages. |
+| `AllocDramMem alloc local host mem failed` / `MapSlice ... error:12` after a successful `halMemAlloc` attempt | MemFabric `HYBM` log (`/var/log/memfabric_hybrid/`) | Transient driver-side allocation failure when many DP workers allocate at the same time | Confirm that only some ranks failed and that an unchanged re-run allocates every rank. | See [Q8](#case-dram-alloc-transient-enomem); retry the unchanged command before changing pool sizes. |
 | `DevMemAllocHugePageManaged` / `torch.OutOfMemoryError` | `vllm serve` stderr + CANN `plog` | NPU HBM capacity | Run `npu-smi info` and inspect `HBM-Usage`. | Lower `--gpu-memory-utilization` or `--max-model-len`. |
 | `ibv_cmd_create_cq failed, ret 12` | CANN host `plog` | NPU Device OS system memory (not HBM) | Compare `plog` `ENOMEM` (`ret 12`) against free HBM in `npu-smi info`. | Reduce concurrent HIXL connections, registered regions, or `global_segment_size` ([cann/hixl#382](https://gitcode.com/cann/hixl/issues/382)). |
 | `adxl MallocMem` / `aclrtMapMem` `Invalid_Argument` | `vllm serve` stderr + CANN `plog` | Memory size alignment | Check `global_segment_size` and `MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES`. | Align sizes to `2 MB` on HCCS, or to an integer multiple of `1 GiB` when `ASCEND_ENABLE_USE_FABRIC_MEM=1`. |
@@ -587,18 +588,43 @@ This section lists recurring mechanism-level issues across `vllm-ascend`, `MemCa
 - **Cause**: `MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES` is independent of `global_segment_size` and is too small for concurrent SSD reads.
 - **Fix and verify**: Increase `MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES` (keep `1 GiB` alignment when FabricMem is active), restart, and repeat the concurrent read test.
 
+<a id="case-dram-alloc-transient-enomem"></a>
+
+#### Q8: AllocDramMem returns Cannot allocate memory on one rank during concurrent DP startup
+
+- **Log source**: MemFabric `HYBM` log (`/var/log/memfabric_hybrid/`) and `vllm serve` stderr.
+- **Symptom**: On a multi-rank decode host, most DP workers allocate their DRAM pool successfully while one worker fails, and the DP supervisor then stops every rank:
+
+    ```text
+    WARN [HYBM hybm_conn_based_segment.cpp:453 AllocMemory] Trying halMemAlloc for DRAM allocation. size:26843545600
+    [HYBM hybm_conn_based_segment.cpp:394 MapSlice] Failed to alloc size:26843545600 addr:0x2a0040000000 error:12 Cannot allocate memory
+    [HYBM] AllocDramMem alloc local host mem failed
+    RuntimeError: cancelled
+    ```
+
+    Re-running the identical command can succeed with every rank allocated ([vllm-ascend#27988](https://github.com/vllm-project/vllm-ascend/issues/27988)).
+- **Cause**: The huge-page `mmap` path is skipped when the host has no huge pages reserved, so every worker calls `halMemAlloc` for the full `dram.size` within a few seconds of its peers. A single transient `ENOMEM` from the driver aborts the engine instead of being retried, and one failed rank tears down the group.
+- **Fix and verify**: Re-run the same `vllm serve` command whose arguments, pool config and image are unchanged; do not raise `max.dram.size` or shrink `dram.size` for a one-off failure. Confirm the recovery from the same log lines, and verify the full chain (router, prefill, KV transfer, decode) rather than only the allocation. If the failure repeats across restarts, treat it as a capacity problem and continue with the checks in this section.
+
+    Reserve 2 MB huge pages on every participating host to keep the allocation on the primary `mmap` path, which needs no driver call per worker. Apply it as a workaround, not as a fix for the missing retry:
+
+    ```bash
+    grep -i huge /proc/meminfo                       # HugePages_Total should exceed dram.size * local_ranks / 2 MiB
+    sysctl -w vm.nr_hugepages=<count>                # or set it at boot in /etc/sysctl.conf
+    ```
+
 ### 5.3 Interconnect and Transfer Failures
 
 <a id="case-hixl-timeout"></a>
 
-#### Q8: Standalone 8-card A5 server hits HixlCSClientConnect failed timeout
+#### Q9: Standalone 8-card A5 server hits HixlCSClientConnect failed timeout
 
 - **Log source**: CANN host `plog`.
 - **Symptom**: `[Channel] Create failed` with a `plane_pg_0` scale-out EID, followed by `HixlCSClientConnect failed, timeout:... ms` ([cann/hixl#1059](https://gitcode.com/cann/hixl/issues/1059)).
 - **Cause**: Without an external scale-out switch, HIXL auto-generates a scale-out endpoint that has no peer.
 - **Fix and verify**: Provide a manual `LocalCommRes` that excludes the unused scale-out plane. Follow the [A5 LocalCommRes Configuration Guide](https://gitcode.com/cann/hixl/wiki/A5%20LocalCommRes%E9%85%8D%E7%BD%AE%E6%8C%87%E5%8D%97.md). Do not force an unsupported `protocol_desc` in `ASCEND_GLOBAL_RESOURCE_CONFIG` (this triggers `ErrorNo: 503900`).
 
-#### Q9: HIXL returns ErrorNo: 103900 peer identity failure on multi-NIC hosts
+#### Q10: HIXL returns ErrorNo: 103900 peer identity failure on multi-NIC hosts
 
 - **Log source**: CANN host `plog`.
 - **Symptom**: `ErrorNo: 103900 Failed to validate peer identity` during cross-node HIXL connect ([cann/hixl#1034](https://gitcode.com/cann/hixl/issues/1034)).
@@ -607,28 +633,28 @@ This section lists recurring mechanism-level issues across `vllm-ascend`, `MemCa
 
 <a id="case-insufficient-space"></a>
 
-#### Q10: NO_AVAILABLE_HANDLE (-200) or MMC_NOT_ENOUGH_MEMORY (-3016) on concurrent writes
+#### Q11: NO_AVAILABLE_HANDLE (-200) or MMC_NOT_ENOUGH_MEMORY (-3016) on concurrent writes
 
 - **Log source**: `vllm serve` stderr, `mooncake_master` log, or MemCache `MetaService` log.
 - **Symptom**: Mooncake logs `insufficient space` (`rc=-200`), or MemCache logs `MMC_NOT_ENOUGH_MEMORY (-3016)` under concurrent `BatchPut`.
 - **Cause**: Free pool capacity after eviction is smaller than the in-flight batch write size.
 - **Fix and verify**: Lower the eviction high watermark, or increase the eviction ratio and DRAM size. Confirm `AllocFail=0` in `/metrics/summary` or `memcache_alloc_failures_total == 0` in MetaService `/metrics`.
 
-#### Q11: LEASE_EXPIRED (-707) or MMC_LEASE_EXPIRED (-3106) under load
+#### Q12: LEASE_EXPIRED (-707) or MMC_LEASE_EXPIRED (-3106) under load
 
 - **Log source**: `vllm serve` stderr (Mooncake client or MemCache `LocalService` log).
 - **Symptom**: `get` fails with `LEASE_EXPIRED (-707)` or `MMC_LEASE_EXPIRED (-3106)`.
 - **Cause**: Data transfer took longer than the object lease TTL due to fabric congestion or low QoS priority ([Ascend/memfabric_hybrid#703](https://gitcode.com/Ascend/memfabric_hybrid/issues/703)).
 - **Fix and verify**: Raise `mooncake_master --default_kv_lease_ttl` (keep it above `max(ASCEND_CONNECT_TIMEOUT, ASCEND_TRANSFER_TIMEOUT)`) or `ock.mmc.meta.lease_ttl_ms`, raise `qos_priority`, and inspect link congestion.
 
-#### Q12: MMC_UNMATCHED_KEY (-3102) in MemCache layerwise writes
+#### Q13: MMC_UNMATCHED_KEY (-3102) in MemCache layerwise writes
 
 - **Log source**: `vllm serve` stderr or MemCache `LocalService` log.
 - **Symptom**: Layerwise transfer fails with `ret:-3102 (MMC_UNMATCHED_KEY)` ([Ascend/memcache#386](https://gitcode.com/Ascend/memcache/issues/386)).
 - **Cause**: A local GVA lease expired before the read or write completed.
 - **Fix and verify**: Increase `ock.mmc.meta.lease_ttl_ms` so local GVAs stay valid across the transfer window, then rerun the workload.
 
-#### Q13: Can't find remoteBuffer by key or TRANSFER_FAIL (-800) in Mooncake Store
+#### Q14: Can't find remoteBuffer by key or TRANSFER_FAIL (-800) in Mooncake Store
 
 - **Log source**: `vllm serve` stderr (Mooncake client) and CANN host `plog`.
 - **Symptom**: `get` fails with `TRANSFER_FAIL (-800)` or `Can't find remoteBuffer by key`.
@@ -637,14 +663,14 @@ This section lists recurring mechanism-level issues across `vllm-ascend`, `MemCa
 
 <a id="case-notify-wait"></a>
 
-#### Q14: NOTIFY_WAIT hang (103901, 507046, or 107020) under concurrency
+#### Q15: NOTIFY_WAIT hang (103901, 507046, or 107020) under concurrency
 
 - **Log source**: CANN host `plog` and device firmware `device_fw.log` (`msnpureport -f`).
 - **Symptom**: Transfers hang until timeout and fail with `103901` / `507046` (HIXL, [cann/hixl#1111](https://gitcode.com/cann/hixl/issues/1111)) or `107020` (HYBM, [Ascend/memfabric_hybrid#741](https://gitcode.com/Ascend/memfabric_hybrid/issues/741)).
 - **Cause**: Network packet drop, dead peer rank, or device-side SDMA/CQE error stalled transfer completion.
 - **Fix and verify**: Run `msnpureport -f` and search `device_fw.log` for `sdma move COMPERR ERROR` or `error cqe`. Verify RoCE PFC/DSCP, confirm `MC_TRANSFER_TIMEOUT > 2 * ASCEND_TRANSFER_TIMEOUT`, and check peer liveness.
 
-#### Q15: Port bind failure (kv_port or control channel collision)
+#### Q16: Port bind failure (kv_port or control channel collision)
 
 - **Log source**: `vllm serve` stderr.
 - **Symptom**: Worker fails to bind a ZMQ or Mooncake control port when multiple instances share a host.
