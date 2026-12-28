@@ -87,12 +87,6 @@ def bind_qsa_destinations(caches, source_parts, device_groups, context) -> None:
                 raise RuntimeError(f"QSA HiSparse P/D requires bound KV views for layer {name!r}")
             if group.role != "hisparse_indexer":
                 caches[name] = parts
-            elif len(parts) == 1 and parts[0].dtype == torch.uint8:
-                # Expose the two wire planes without mutating the QLI binding.
-                from vllm_ascend.models.qwen4_exp.lightning_indexer import indexer_cache_views
-
-                keys, scales = indexer_cache_views(parts[0])
-                caches[name] = (keys, scales if keys.dtype == torch.uint8 else scales.unsqueeze(-1))
 
 
 def is_split_indexer(caches: tuple[torch.Tensor, ...]) -> bool:
@@ -486,7 +480,7 @@ class QSAHiSparsePullThread(_HiSparsePullThread):
             peer = remote_metadata.metadata_by_pp_rank[rank]
             for local, remote in pairs:
                 spec = self.kv_cache_specs[self.spec_indices[local]]
-                if self._qsa_native_pages and _is_compressed_indexer(spec) and spec.dtype == torch.uint8:
+                if _is_compressed_indexer(spec) and spec.dtype in (torch.uint8, torch.int8):
                     self._check_qsa_indexer_pages(spec, local, remote, peer)
                 if local in self._compact_draft_layers:
                     self._check_compact_draft_pages(local, remote, peer)
@@ -505,7 +499,11 @@ class QSAHiSparsePullThread(_HiSparsePullThread):
         local_scale = self.block_size_scales[local][0]
         states, remainder = divmod(spec.block_size, local_scale * spec.tokens_per_state)
         scale_bytes = torch.float32.itemsize
-        sizes = [states * (spec.head_size - scale_bytes), states * scale_bytes]
+        sizes = (
+            [states * spec.head_size]
+            if spec.dtype == torch.int8
+            else [states * (spec.head_size - scale_bytes), states * scale_bytes]
+        )
         remote_scales = peer.block_size_scales[remote]
         strides = peer.block_strides[remote]
         if (
@@ -514,7 +512,7 @@ class QSAHiSparsePullThread(_HiSparsePullThread):
             or list(peer.block_lens[remote]) != sizes
             or len(remote_scales) != len(sizes)
             or remote_scales[0] <= 0
-            or remote_scales[0] != remote_scales[1]
+            or any(scale != remote_scales[0] for scale in remote_scales)
             or peer.layer_block_sizes[remote] != states * spec.tokens_per_state * remote_scales[0]
             or len(strides) != len(sizes)
             or any(stride < size for stride, size in zip(strides, sizes, strict=True))
@@ -721,7 +719,9 @@ class QSAHiSparsePullThread(_HiSparsePullThread):
                     length_list,
                     packed,
                 )
-            elif _is_compressed_indexer(spec) and self.block_size_scales[local_index][0] > 1:
+            elif _is_compressed_indexer(spec) and (
+                spec.dtype == torch.uint8 or self.block_size_scales[local_index][0] > 1
+            ):
                 self._append_indexer_reads(
                     spec,
                     local_index,
@@ -764,31 +764,38 @@ class QSAHiSparsePullThread(_HiSparsePullThread):
         self, spec, local_index, remote_index, remote_bases, remote_metadata, entries, src_list, dst_list, length_list
     ) -> None:
         local_bases = self.kv_caches_base_addr[local_index]
-        for plane, (base, source) in enumerate(zip(local_bases, remote_bases, strict=True)):
-            size = remote_metadata.block_lens[remote_index][plane]
+        sizes = remote_metadata.block_lens[remote_index]
+        # Core keeps other layers between manager blocks and distributes
+        # any padding evenly across the kernel pages within each block.
+        packet = len(local_bases) == 1
+        pitch = spec.page_size_bytes // self.block_size_scales[local_index][0] if packet else None
+        if packet and spec.dtype == torch.uint8:
+            # P exposes two planes. QLI stores K followed by scales in each D page.
+            local_bases = [local_bases[0], local_bases[0] + sizes[0]]
+        for plane, (base, source, size) in enumerate(zip(local_bases, remote_bases, sizes, strict=True)):
             region = _BlockRegion(source, remote_metadata.block_strides[remote_index][plane])
-            parts = [(0, size)]
-            if spec.dtype == torch.int8 and self.block_lens[local_index][plane] > size:
-                # A3 stores all codes before the FP16 scales of the whole packet.
-                # A5 already advertises independent code and scale planes.
+            page_bytes = sum(sizes) if packet else size
+            length = size
+            if spec.dtype == torch.int8:
+                # Both endpoints pack K and FP16 scales contiguously. Leave the
+                # unused half of the FP32 scale reservation at the end untouched.
                 states, remainder = divmod(size, spec.head_size)
                 if remainder or not states or spec.head_size <= INT8_C8_SCALE_BYTES:
                     raise ValueError("Invalid QSA INT8 Indexer page")
-                key_bytes = states * (spec.head_size - INT8_C8_SCALE_BYTES)
-                parts = [(0, key_bytes), (key_bytes, states * torch.float16.itemsize)]
+                length = states * (spec.head_size - INT8_C8_SCALE_BYTES + torch.float16.itemsize)
             # Mooncake READ takes local destinations before remote sources.
             for _, local_ids, remote_ids in entries:
                 src = region.block_addrs(as_uint64_transfer_array(remote_ids))
-                for offset, length in parts:
-                    dst = _packed_indexer_addresses(local_ids, base, self, local_index, size, plane, (offset, length))
-                    if self._qsa_native_pages:
-                        dst, remote, lengths = _packed_indexer_ranges(dst, src + offset, length)
-                    else:
-                        remote = src + offset
-                        lengths = np.full(len(local_ids), length, dtype=np.uint64)
-                    src_list.append(dst)
-                    dst_list.append(remote)
-                    length_list.append(lengths)
+                dst = _packed_indexer_addresses(
+                    local_ids, base, self, local_index, page_bytes, 0 if packet else plane, pitch
+                )
+                if self._qsa_native_pages:
+                    dst, src, lengths = _packed_indexer_ranges(dst, src, length)
+                else:
+                    lengths = np.full(len(local_ids), length, dtype=np.uint64)
+                src_list.append(dst)
+                dst_list.append(src)
+                length_list.append(lengths)
 
     def _append_quantized_reads(
         self,

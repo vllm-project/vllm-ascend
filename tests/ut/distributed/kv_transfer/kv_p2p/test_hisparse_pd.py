@@ -10,7 +10,15 @@ import numpy.typing as npt
 import pytest
 import torch
 from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, FullAttentionManager, MambaManager
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheTensor, MLAAttentionSpec
+from vllm.v1.kv_cache_interface import (
+    KVCacheConfig,
+    KVCacheGroup,
+    KVCacheTensor,
+    MLAAttentionSpec,
+    create_kv_cache_views,
+)
+from vllm.v1.kv_cache_layout import KVCacheLayout
+from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
@@ -34,7 +42,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import (
     LayerTransferRequest,
     MooncakePushConnectorWorker,
 )
-from vllm_ascend.models.qwen4_exp.c8_formats import QSAKVCacheFormat, qsa_c8_row_width
+from vllm_ascend.models.qwen4_exp.c8_formats import QSAKVCacheFormat, qsa_c8_row_width, qsa_int8_c8_indexer_cache_views
 from vllm_ascend.models.qwen4_exp.hisparse_pd import QSAHiSparsePullThread as _QSAHiSparsePullThread
 
 from .mooncake.helpers import (
@@ -982,30 +990,77 @@ def test_qsa_pull_and_push_skip_gaps_between_packed_indexer_blocks(qsa_pd_cache)
     assert writes == reads
 
 
-@pytest.mark.parametrize("dtype, width", [(torch.int8, 132), (torch.uint8, 68)])
-def test_qsa_pull_indexer_pages_skip_packet_gaps(dtype, width):
-    # A3 embeds FP16 scales in a padded packet. A5 advertises a separate scale plane.
+@pytest.mark.parametrize("dtype,width,blocks", [(torch.int8, 132, 4), (torch.uint8, 68, 5), (torch.uint8, 132, 4)])
+def test_qsa_pull_indexer_pages_skip_packet_gaps(dtype, width, blocks):
+    from vllm_ascend.models.qwen4_exp.lightning_indexer import indexer_cache_views
+    from vllm_ascend.models.qwen4_exp.qsa import AscendQSACompressedKeyCache, AscendQSAIndexerBackend
+
+    # Two kernel pages per manager block and three layers give a six-page
+    # stride. The bound view spans 20 or 26 rows, divisible by 4 but not 5.
+    names = ["i0", "i1", "i2"]
     spec = replace(_qsa_indexer_spec(256), head_size=width, dtype=dtype)
-    codes = 32 * (width - 4)
-    split = dtype == torch.uint8
-    bases, sizes = ([10000, 50000], [codes, 128]) if split else ([10000], [codes + 128])
-    stride = 16384
+    stride = len(names) * spec.page_size_bytes
+    tensor = KVCacheTensor(blocks * stride, names, spec.page_size_bytes, stride)
+    storage = torch.zeros(tensor.size, dtype=torch.int8)
+    managers = create_kv_cache_views(storage, spec, blocks, KVCacheLayout.BLNHC, tensor)
+    config = KVCacheConfig(
+        num_blocks=blocks,
+        hisparse_host_num_blocks=4,
+        kv_cache_tensors=[tensor],
+        kv_cache_groups=[
+            KVCacheGroupSpec(names, spec, role="hisparse_indexer"),
+            KVCacheGroupSpec(["source"], make_full_spec(128), host_resident=True, enable_kv_transfer=False),
+        ],
+    )
+    context = {}
+    worker = make_consumer_worker(config, context, qsa=True)
+    group = AttentionGroup(AscendQSAIndexerBackend, names, spec, 0, kernel_block_size=128)
+    for name, manager in zip(names, managers, strict=True):
+        layer = AscendQSACompressedKeyCache(
+            vllm_config=worker.vllm_config,
+            prefix=name,
+            head_size=width,
+            dtype=dtype,
+            cache_config=NS(block_size=256),
+            compress_ratio=4,
+        )
+        layer.bind_kv_cache(group.map_kv_cache_to_kernel_blocks(manager))
+    worker._register_transfer_buffers = MagicMock()
+    with patch.object(
+        MooncakePullConnectorWorker, "register_kv_caches", MooncakeBaseConnectorWorker.register_kv_caches
+    ):
+        worker.register_kv_caches(dict(zip(names, managers, strict=True)))
+    worker._set_host_handshake_layout()
+    layout = worker.xfer_handshake_metadata
     thread = make_thread(
         thread_cls=_QSAHiSparsePullThread,
         kv_cache_specs=[spec],
-        block_size_scales=[[2] * len(bases)],
-        block_lens=[[2 * size for size in sizes]],
-        block_strides=[[stride] * len(bases)],
-        kv_caches_base_addr=[[1000, 1000 + 2 * codes] if split else [1000]],
+        block_size_scales=layout.block_size_scales,
+        block_lens=layout.block_lens,
+        block_strides=layout.block_strides,
+        kv_caches_base_addr=layout.kv_caches_base_addr,
     )
-    peer = make_pp_metadata(block_lens=[sizes], block_strides=[sizes], tp_base_addrs={0: [bases]})
-    _, reads = _qsa_reads(thread, peer, {(0, 0): [("req", [3], [0])]})
-    scales = 128 if split else 64
-    assert reads == (
-        [1000 + stride + codes, 1000 + stride + 2 * codes + scales],
-        bases if split else [10000, 10000 + codes],
-        [codes, scales],
+    source = torch.arange(1, 3, dtype=dtype).view(2, 1, 1, 1).expand(2, 32, 1, width).contiguous()
+    views = qsa_int8_c8_indexer_cache_views if dtype == torch.int8 else indexer_cache_views
+    if dtype == torch.int8:
+        views(source)[1].copy_(torch.tensor([1, 2]).view(2, 1, 1))
+    parts = (source,) if dtype == torch.int8 else views(source)
+    peer = make_pp_metadata(
+        layer_block_sizes=[128],
+        block_size_scales=[[1] * len(parts)],
+        block_lens=[[part[0].nbytes for part in parts]],
+        block_strides=[[part.stride(0) * part.element_size() for part in parts]],
+        tp_base_addrs={0: [[part.data_ptr() for part in parts]]},
     )
+    _, reads = _qsa_reads(thread, peer, {(0, 0): [("req", [2, 3], [0, 1])]})
+    for dst, src, size in zip(*reads, strict=True):
+        ctypes.memmove(dst, src, size)
+    result = context["i0"].kv_cache[group.kernel_block_stride : group.kernel_block_stride + 2]
+    for actual, expected in zip(views(result), views(source), strict=True):
+        assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+    assert not any(layer.any() for layer in managers[1:])
+    if dtype == torch.int8:
+        assert not result.flatten(1)[:, -64:].any()
 
 
 def test_qsa_pd_rejects_gaps_inside_host_pages(qsa_pd_cache):

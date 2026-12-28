@@ -278,7 +278,7 @@ def _packed_indexer_addresses(
     layer: int,
     page_bytes: int,
     plane: int = 0,
-    component: tuple[int, int] | None = None,
+    page_stride: int | None = None,
 ) -> npt.NDArray[np.uint64]:
     """Mooncake expands D block IDs into P pages. Only pages in the same block are contiguous."""
     stride = layout.block_strides[layer][plane]
@@ -286,12 +286,16 @@ def _packed_indexer_addresses(
     if page_bytes <= 0:
         raise ValueError("QSA Indexer pages cannot be empty")
     pages, remainder = divmod(block_bytes, page_bytes)
-    if remainder or not pages or layout.block_size_scales[layer][plane] % pages or stride < block_bytes:
+    pitch = page_bytes if page_stride is None else page_stride
+    if (
+        remainder
+        or not pages
+        or layout.block_size_scales[layer][plane] % pages
+        or not page_bytes <= pitch <= stride // pages
+    ):
         raise ValueError("QSA Indexer blocks must contain whole Prefill pages")
     blocks, offsets = np.divmod(as_uint64_transfer_array(page_ids), np.uint64(pages))
-    # A packed plane contains all pages of one component before the next.
-    offset, width = component or (0, page_bytes)
-    return _BlockRegion(base, stride).block_addrs(blocks) + offset * pages + offsets * width
+    return _BlockRegion(base, stride).block_addrs(blocks) + offsets * np.uint64(pitch)
 
 
 class _HostPageLayout(NamedTuple):
