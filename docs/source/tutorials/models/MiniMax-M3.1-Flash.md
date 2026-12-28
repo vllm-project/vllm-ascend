@@ -628,16 +628,18 @@ The A3 scripts use `M31_DRAFT_KV` and `M31_INDEXER_CP` as shell variables for `-
 
 **950DT products deployment configuration**
 
-Use one Prefill host and two Decode hosts, each with eight NPUs and the W4A4 weights. Prefill runs one DP1 × TP4 × PP2 service. D1 and D2 form a single DP4 × TP4 × PP1 / EP16 Decode group. Start two `vllm serve` processes on each Decode host. Each process serves one global DP rank with `--data-parallel-size-local 1` and `--data-parallel-rank`. All four ranks use D1's IP as `DECODE_HEAD_IP` and share DP RPC port `6885`.
+Use one Prefill host and two Decode hosts, each with eight NPUs and the W4A4 weights. Prefill runs one DP1 × TP4 × PP2 service. D1 and D2 form a single DP4 × TP4 × PP1 / EP16 Decode group. All four ranks use D1's IP as `DECODE_HEAD_IP` and share DP RPC port `6885`.
 
-Pass the local index (`0` or `1`) to each Decode script. The script selects the global rank, four NPUs and the ports for that process. The proxy or Motor Coordinator routes requests directly to the four HTTP endpoints.
+Run the Decode script once on each host. With `--data-parallel-multi-port-external-lb`, the vLLM DP supervisor starts two API servers per host (`--data-parallel-size-local 2`). It assigns consecutive global ranks from `--data-parallel-start-rank` (`0` on D1 and `2` on D2) and consecutive HTTP ports from `--port 31060`. Each server uses four NPUs.
 
-| Host | Local index | Global DP rank | NPU IDs | HTTP port | KV base port |
-| --- | --- | --- | --- | --- | --- |
-| D1 | 0 | 0 | 0–3 | 31060 | 25000 |
-| D1 | 1 | 1 | 4–7 | 31061 | 25032 |
-| D2 | 0 | 2 | 0–3 | 31060 | 25000 |
-| D2 | 1 | 3 | 4–7 | 31061 | 25032 |
+| Host | Local index | Global DP rank | NPU IDs | HTTP port |
+| --- | --- | --- | --- | --- |
+| D1 | 0 | 0 | 0–3 | 31060 |
+| D1 | 1 | 1 | 4–7 | 31061 |
+| D2 | 0 | 2 | 0–3 | 31060 |
+| D2 | 1 | 3 | 4–7 | 31061 |
+
+Keep the supervisor's health port (default `9256`) free on each Decode host. Route requests to the four API endpoints in the table. MooncakeConnectorV2 derives separate transfer ports for each rank from the same `kv_port` base of `25000`.
 
 The 950DT scripts target low latency with 128K input tokens and 1K output tokens. For 16K input, see the [Decode settings after the scripts](#950dt-decode-settings). Both workloads use the same Prefill script.
 
@@ -647,7 +649,7 @@ The 950DT scripts target low latency with 128K input tokens and 1K output tokens
 | Global DP ranks | 0 | 0–1 on D1 and 2–3 on D2 |
 | API port | 31050 | 31060 and 31061 on each host |
 | DP RPC port | 6884 | 6885, D1 is the DP master |
-| KV base port | 30000 | 25000 and 25032 on each host |
+| KV base port | 30000 | 25000 on each host |
 | PP layer partition | `31,29` | — |
 | MAX_MODEL_LEN | 1048576 | 1048576 |
 | max-num-seqs | 128 | 128 per DP engine |
@@ -1470,7 +1472,7 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
 
     **Decode Head Node (D1, DP ranks 0–1)**
 
-    Save the following as `run_decode_head.sh` on D1. Set `LOCAL_IP` and `NIC_NAME` for this host. Both processes use D1's IP as `DECODE_HEAD_IP`.
+    Save the following as `run_decode_head.sh` on D1. Set `LOCAL_IP` and `NIC_NAME` for this host. Use D1's IP as `DECODE_HEAD_IP` on both hosts.
 
     ```bash
     #!/usr/bin/env bash
@@ -1484,16 +1486,8 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
     DECODE_HEAD_IP="$LOCAL_IP"
     DP_RPC_PORT=6885
 
-    LOCAL_INDEX="${1:-}"
-    if [[ "$LOCAL_INDEX" != 0 && "$LOCAL_INDEX" != 1 ]]; then
-        echo "Usage: bash $0 <0|1>" >&2
-        exit 2
-    fi
-    DP_RANK=$LOCAL_INDEX
-    SERVICE_PORT=$((31060 + LOCAL_INDEX))
-    KV_PORT=$((25000 + 32 * LOCAL_INDEX))
-    NPU_BASE=$((4 * LOCAL_INDEX))
-    HCCL_BASE=$((60000 + 200 * LOCAL_INDEX))
+    SERVICE_PORT=31060
+    KV_PORT=25000
 
     MAX_NUM_SEQS=128
     MAX_MODEL_LEN=1048576
@@ -1507,8 +1501,7 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
     export HCCL_IF_IP="$LOCAL_IP"
     export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
     export HCCL_SOCKET_IFNAME="$NIC_NAME"
-    export ASCEND_RT_VISIBLE_DEVICES="$NPU_BASE,$((NPU_BASE + 1)),$((NPU_BASE + 2)),$((NPU_BASE + 3))"
-    export HCCL_NPU_SOCKET_PORT_RANGE="$HCCL_BASE-$((HCCL_BASE + 100))"
+    export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
     export GLOO_SOCKET_IFNAME="$NIC_NAME"
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
@@ -1516,8 +1509,9 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
         --host 0.0.0.0 \
         --port "$SERVICE_PORT" \
         --data-parallel-size 4 \
-        --data-parallel-size-local 1 \
-        --data-parallel-rank "$DP_RANK" \
+        --data-parallel-size-local 2 \
+        --data-parallel-start-rank 0 \
+        --data-parallel-multi-port-external-lb \
         --data-parallel-address "$DECODE_HEAD_IP" \
         --data-parallel-rpc-port "$DP_RPC_PORT" \
         --tensor-parallel-size 4 \
@@ -1579,17 +1573,15 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
         }'
     ```
 
-    Start ranks 0 and 1 on D1. Start D2 from a separate shell while D1 initializes.
+    Run the script once on D1 to start ranks 0 and 1. Start D2 from a separate shell while D1 initializes.
 
     ```bash
-    for i in 0 1; do
-        nohup bash run_decode_head.sh "$i" > "decode-$i.log" 2>&1 &
-    done
+    nohup bash run_decode_head.sh > decode.log 2>&1 &
     ```
 
     **Decode Worker Node (D2, DP ranks 2–3)**
 
-    Save the following as `run_decode_worker.sh` on D2. Set `LOCAL_IP` and `NIC_NAME` for D2 and `DECODE_HEAD_IP` to D1's IP. Local indices `0` and `1` map to global ranks `2` and `3`.
+    Save the following as `run_decode_worker.sh` on D2. Set `LOCAL_IP` and `NIC_NAME` for D2 and `DECODE_HEAD_IP` to D1's IP.
 
     ```bash
     #!/usr/bin/env bash
@@ -1603,16 +1595,8 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
     DECODE_HEAD_IP="<DECODE1_NODE_IP>"
     DP_RPC_PORT=6885
 
-    LOCAL_INDEX="${1:-}"
-    if [[ "$LOCAL_INDEX" != 0 && "$LOCAL_INDEX" != 1 ]]; then
-        echo "Usage: bash $0 <0|1>" >&2
-        exit 2
-    fi
-    DP_RANK=$((LOCAL_INDEX + 2))
-    SERVICE_PORT=$((31060 + LOCAL_INDEX))
-    KV_PORT=$((25000 + 32 * LOCAL_INDEX))
-    NPU_BASE=$((4 * LOCAL_INDEX))
-    HCCL_BASE=$((60000 + 200 * LOCAL_INDEX))
+    SERVICE_PORT=31060
+    KV_PORT=25000
 
     MAX_NUM_SEQS=128
     MAX_MODEL_LEN=1048576
@@ -1626,8 +1610,7 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
     export HCCL_IF_IP="$LOCAL_IP"
     export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
     export HCCL_SOCKET_IFNAME="$NIC_NAME"
-    export ASCEND_RT_VISIBLE_DEVICES="$NPU_BASE,$((NPU_BASE + 1)),$((NPU_BASE + 2)),$((NPU_BASE + 3))"
-    export HCCL_NPU_SOCKET_PORT_RANGE="$HCCL_BASE-$((HCCL_BASE + 100))"
+    export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
     export GLOO_SOCKET_IFNAME="$NIC_NAME"
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
@@ -1635,8 +1618,9 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
         --host 0.0.0.0 \
         --port "$SERVICE_PORT" \
         --data-parallel-size 4 \
-        --data-parallel-size-local 1 \
-        --data-parallel-rank "$DP_RANK" \
+        --data-parallel-size-local 2 \
+        --data-parallel-start-rank 2 \
+        --data-parallel-multi-port-external-lb \
         --data-parallel-address "$DECODE_HEAD_IP" \
         --data-parallel-rpc-port "$DP_RPC_PORT" \
         --tensor-parallel-size 4 \
@@ -1698,12 +1682,10 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
         }'
     ```
 
-    Start ranks 2 and 3 on D2.
+    Run the script once on D2 to start ranks 2 and 3.
 
     ```bash
-    for i in 0 1; do
-        nohup bash run_decode_worker.sh "$i" > "decode-$((i + 2)).log" 2>&1 &
-    done
+    nohup bash run_decode_worker.sh > decode.log 2>&1 &
     ```
 
     All four ranks must join before the distributed Decode group can become ready.
@@ -1729,7 +1711,7 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
     **Request routing**
     {: #950dt-request-routing }
 
-    Wait for `Application startup complete` in `prefill.log` on P, `decode-0.log` and `decode-1.log` on D1, and `decode-2.log` and `decode-3.log` on D2. From the router host, check that all five endpoints return HTTP 200 from `/health`. Replace the IP placeholders with the addresses of the three hosts.
+    Follow `prefill.log` on P and `decode.log` on each Decode host. Both local ranks write to the same log. From the router host, check that all five endpoints return HTTP 200 from `/health` before starting the router. Replace the IP placeholders with the addresses of the three hosts.
 
     ```bash
     PREFILL_IP="<PREFILL_NODE_IP>"
@@ -1982,8 +1964,8 @@ On A3, change only the Prefill script from [Section 5.3.1](#531-direct-pd-disagg
 
 | Child connector | Configuration |
 | --- | --- |
-| `MooncakeConnectorV2` | Keep the P→D transfer settings from Section 5.3.1. On 950DT, `kv_port` is `30000` on P. Local indices `0` and `1` use `25000` and `25032` on each Decode host. |
-| `AscendStoreConnector` | Set `backend` to `memcache`. On A3, use `lookup_rpc_port=39700` on P only. On 950DT, use `37000` on P and `37100 + DP_RANK` on Decode. |
+| `MooncakeConnectorV2` | Keep the P→D transfer settings from Section 5.3.1. On 950DT, set `kv_port` to `30000` on P and `25000` on each Decode host. |
+| `AscendStoreConnector` | Set `backend` to `memcache`. On A3, use `lookup_rpc_port=39700` on P only. On 950DT, use `37000` on P and `37100` on both Decode hosts. AscendStoreConnector includes the DP rank in each local IPC path. |
 
 On A3, Prefill reads and writes the local MemCache pool in batches with `use_layerwise=false`. Both Decode hosts receive KV directly through `MooncakeConnectorV2`.
 
@@ -2043,7 +2025,7 @@ Keep these settings for all input lengths. Use a fresh pool when changing the Pr
 
 === "950DT products"
 
-    Keep the [four Decode endpoints from Section 5.3.1](#531-direct-pd-disaggregation) for both 128K and 16K inputs. Start one Prefill process on P and two Decode processes on each of D1 and D2. Each Decode process uses four NPUs, so the SSD budget in Section 5.4.1 still covers eight workers per host.
+    Keep the [four Decode endpoints from Section 5.3.1](#531-direct-pd-disaggregation) for both 128K and 16K inputs. Run one script per host. Each Decode supervisor starts two ranks with four NPUs each, so the SSD budget in Section 5.4.1 still covers eight workers per host.
 
     **1. Prefill node**
 
@@ -2162,7 +2144,7 @@ Keep these settings for all input lengths. Use a fresh pool when changing the Pr
 
     **2. First Decode node (D1)**
 
-    Save the following as `run_decode_d1.sh` beside `mmc-local.conf` and `memcache_env.sh` on D1. Both processes use D1 as the DP master and serve ranks 0 and 1.
+    Save the following as `run_decode_d1.sh` beside `mmc-local.conf` and `memcache_env.sh` on D1. D1 hosts the DP coordinator and serves ranks 0 and 1.
 
     ```bash
     #!/usr/bin/env bash
@@ -2176,16 +2158,8 @@ Keep these settings for all input lengths. Use a fresh pool when changing the Pr
     DECODE_HEAD_IP="$LOCAL_IP"
     DP_RPC_PORT=6885
 
-    LOCAL_INDEX="${1:-}"
-    if [[ "$LOCAL_INDEX" != 0 && "$LOCAL_INDEX" != 1 ]]; then
-        echo "Usage: bash $0 <0|1>" >&2
-        exit 2
-    fi
-    DP_RANK=$LOCAL_INDEX
-    SERVICE_PORT=$((31060 + LOCAL_INDEX))
-    KV_PORT=$((25000 + 32 * LOCAL_INDEX))
-    NPU_BASE=$((4 * LOCAL_INDEX))
-    HCCL_BASE=$((60000 + 200 * LOCAL_INDEX))
+    SERVICE_PORT=31060
+    KV_PORT=25000
 
     MAX_NUM_SEQS=128
     MAX_MODEL_LEN=1048576
@@ -2199,21 +2173,21 @@ Keep these settings for all input lengths. Use a fresh pool when changing the Pr
     export HCCL_IF_IP="$LOCAL_IP"
     export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
     export HCCL_SOCKET_IFNAME="$NIC_NAME"
-    export ASCEND_RT_VISIBLE_DEVICES="$NPU_BASE,$((NPU_BASE + 1)),$((NPU_BASE + 2)),$((NPU_BASE + 3))"
-    export HCCL_NPU_SOCKET_PORT_RANGE="$HCCL_BASE-$((HCCL_BASE + 100))"
+    export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
     export GLOO_SOCKET_IFNAME="$NIC_NAME"
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
     source "$(dirname "${BASH_SOURCE[0]}")/memcache_env.sh"
     KV_ROLE=kv_consumer
-    LOOKUP_RPC_PORT=$((37100 + DP_RANK))
+    LOOKUP_RPC_PORT=37100
 
     vllm serve "$MODEL_PATH" \
         --host 0.0.0.0 \
         --port "$SERVICE_PORT" \
         --data-parallel-size 4 \
-        --data-parallel-size-local 1 \
-        --data-parallel-rank "$DP_RANK" \
+        --data-parallel-size-local 2 \
+        --data-parallel-start-rank 0 \
+        --data-parallel-multi-port-external-lb \
         --data-parallel-address "$DECODE_HEAD_IP" \
         --data-parallel-rpc-port "$DP_RPC_PORT" \
         --tensor-parallel-size 4 \
@@ -2290,7 +2264,7 @@ Keep these settings for all input lengths. Use a fresh pool when changing the Pr
 
     **3. Second Decode node (D2)**
 
-    Save the following as `run_decode_d2.sh` beside `mmc-local.conf` and `memcache_env.sh` on D2. Set `DECODE_HEAD_IP` to D1's IP. The two processes serve ranks 2 and 3.
+    Save the following as `run_decode_d2.sh` beside `mmc-local.conf` and `memcache_env.sh` on D2. Set `DECODE_HEAD_IP` to D1's IP. D2 serves ranks 2 and 3.
 
     ```bash
     #!/usr/bin/env bash
@@ -2304,16 +2278,8 @@ Keep these settings for all input lengths. Use a fresh pool when changing the Pr
     DECODE_HEAD_IP="<DECODE1_NODE_IP>"
     DP_RPC_PORT=6885
 
-    LOCAL_INDEX="${1:-}"
-    if [[ "$LOCAL_INDEX" != 0 && "$LOCAL_INDEX" != 1 ]]; then
-        echo "Usage: bash $0 <0|1>" >&2
-        exit 2
-    fi
-    DP_RANK=$((LOCAL_INDEX + 2))
-    SERVICE_PORT=$((31060 + LOCAL_INDEX))
-    KV_PORT=$((25000 + 32 * LOCAL_INDEX))
-    NPU_BASE=$((4 * LOCAL_INDEX))
-    HCCL_BASE=$((60000 + 200 * LOCAL_INDEX))
+    SERVICE_PORT=31060
+    KV_PORT=25000
 
     MAX_NUM_SEQS=128
     MAX_MODEL_LEN=1048576
@@ -2327,21 +2293,21 @@ Keep these settings for all input lengths. Use a fresh pool when changing the Pr
     export HCCL_IF_IP="$LOCAL_IP"
     export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
     export HCCL_SOCKET_IFNAME="$NIC_NAME"
-    export ASCEND_RT_VISIBLE_DEVICES="$NPU_BASE,$((NPU_BASE + 1)),$((NPU_BASE + 2)),$((NPU_BASE + 3))"
-    export HCCL_NPU_SOCKET_PORT_RANGE="$HCCL_BASE-$((HCCL_BASE + 100))"
+    export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
     export GLOO_SOCKET_IFNAME="$NIC_NAME"
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
     source "$(dirname "${BASH_SOURCE[0]}")/memcache_env.sh"
     KV_ROLE=kv_consumer
-    LOOKUP_RPC_PORT=$((37100 + DP_RANK))
+    LOOKUP_RPC_PORT=37100
 
     vllm serve "$MODEL_PATH" \
         --host 0.0.0.0 \
         --port "$SERVICE_PORT" \
         --data-parallel-size 4 \
-        --data-parallel-size-local 1 \
-        --data-parallel-rank "$DP_RANK" \
+        --data-parallel-size-local 2 \
+        --data-parallel-start-rank 2 \
+        --data-parallel-multi-port-external-lb \
         --data-parallel-address "$DECODE_HEAD_IP" \
         --data-parallel-rpc-port "$DP_RPC_PORT" \
         --tensor-parallel-size 4 \
@@ -2474,7 +2440,7 @@ Keep these settings for all input lengths. Use a fresh pool when changing the Pr
 
     **2. Start the pooled services on P, D1 and D2.**
 
-    Run the corresponding commands on each host within a few seconds of the others. Start both ranks on each Decode host.
+    Run the corresponding command once on each host. Start all three hosts within a few seconds of each other.
 
     ```bash
     # P
@@ -2483,16 +2449,12 @@ Keep these settings for all input lengths. Use a fresh pool when changing the Pr
 
     ```bash
     # D1
-    for i in 0 1; do
-        nohup bash run_decode_d1.sh "$i" > "decode-$i.log" 2>&1 &
-    done
+    nohup bash run_decode_d1.sh > decode.log 2>&1 &
     ```
 
     ```bash
     # D2
-    for i in 0 1; do
-        nohup bash run_decode_d2.sh "$i" > "decode-$((i + 2)).log" 2>&1 &
-    done
+    nohup bash run_decode_d2.sh > decode.log 2>&1 &
     ```
 
     Wait for all five APIs to become ready. Check P on `31050` and both D1 and D2 on `31060` and `31061` using the `/health` checks in [Request routing](#950dt-request-routing).
@@ -3737,7 +3699,7 @@ The scripts in Section 5.3 already include this setting. It changes only the dra
 
 - On A2, run `tail -f decode-0.log decode-1.log` on each of D1–D4.
 - On A3, run `tail -f decode-0.log decode-1.log decode-2.log decode-3.log` on D1 and `tail -f decode-4.log decode-5.log decode-6.log decode-7.log` on D2.
-- On 950DT, run `tail -f decode-0.log decode-1.log` on D1 and `tail -f decode-2.log decode-3.log` on D2.
+- On 950DT, run `tail -f decode.log` on each of D1 and D2 to follow both local ranks.
 
 Allow initialization to continue while the logs show progress. Start the selected router once all HTTP-serving instances print `Application startup complete`.
 
