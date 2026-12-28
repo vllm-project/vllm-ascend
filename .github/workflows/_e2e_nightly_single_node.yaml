@@ -240,7 +240,9 @@ jobs:
         run: |
           pip uninstall -y vllm-ascend || true
           cp -r /vllm-workspace/vllm-ascend/benchmark /tmp/aisbench-backup || true
-          rm -rf  /vllm-workspace/vllm-ascend
+          # Do not rm -rf the tree here. sync_pr_source.sh decides below whether
+          # the image-built native artifacts stay valid for this PR (csrc inputs
+          # unchanged) or must be dropped for a full source rebuild.
 
       - name: Checkout vllm-project/vllm-ascend repo
         if: ${{ inputs.request_id != '' }}
@@ -270,8 +272,15 @@ jobs:
           source-root: ./temp-vllm-ascend
       - name: Move code to /vllm-workspace
         if: ${{ inputs.request_id != '' }}
+        id: sync-source
         run: |
-          mv ./temp-vllm-ascend /vllm-workspace/vllm-ascend
+          # Sync the PR checkout over the image-baked tree. When the PR did not
+          # change csrc build inputs, compiled artifacts (.so/_cann_ops_custom/
+          # lib/include) are preserved so the install step can skip compilation.
+          # sync_pr_source.sh writes CSRC_UNCHANGED into $GITHUB_ENV (and
+          # csrc_unchanged into $GITHUB_OUTPUT for later steps).
+          bash ./temp-vllm-ascend/.github/workflows/scripts/sync_pr_source.sh \
+            ./temp-vllm-ascend /vllm-workspace/vllm-ascend
           ls -R /vllm-workspace
 
       - name: Set MAX_JOBS based on runner
@@ -297,7 +306,14 @@ jobs:
           grep -vE '^(torch|torch-npu|torchvision|torchaudio|triton-ascend|memfabric_hybrid|memcache_hybrid)[=<>!]' \
             requirements.txt > /tmp/requirements-runtime.txt || true
           uv pip install -r /tmp/requirements-runtime.txt
-          uv pip install -e . --no-deps
+          if [ "${{ env.CSRC_UNCHANGED }}" = "true" ]; then
+            echo "csrc unchanged: reuse image-built native artifacts, skip kernel compilation"
+            # Same skip path as _selected_tests.yaml on an L0 cache hit.
+            COMPILE_CUSTOM_KERNELS=0 uv pip install -e . --no-deps
+          else
+            echo "csrc changed: compiling kernels from source"
+            uv pip install -e . --no-deps
+          fi
 
       - name: Uninstall Triton for 310P tests
         if: ${{ inputs.soc_version == '310P' }}

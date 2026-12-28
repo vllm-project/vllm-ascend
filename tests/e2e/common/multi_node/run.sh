@@ -290,7 +290,13 @@ checkout_src() {
     cd "$WORKSPACE"
     pip uninstall -y vllm-ascend || true
     cp -r "$WORKSPACE/vllm-ascend/benchmark" /tmp/aisbench-backup || true
-    rm -rf "$WORKSPACE/vllm-ascend"
+
+    # Do NOT rm -rf the image-baked tree: when the PR did not change csrc
+    # build inputs, the compiled native artifacts (.so/_cann_ops_custom/lib/
+    # include) stay valid and are preserved so install_vllm_ascend can skip
+    # kernel compilation (COMPILE_CUSTOM_KERNELS=0). Same hash formula as
+    # _ensure_csrc_cache.yaml / _selected_tests.yaml and the image stamp
+    # written by the root Dockerfile (/vllm-workspace/vllm-ascend-image-csrc-hash.txt).
 
     if [ ! -d "$WORKSPACE/vllm-ascend" ]; then
         echo "Cloning vllm-ascend from $VLLM_ASCEND_REMOTE_URL"
@@ -314,6 +320,68 @@ checkout_src() {
             git checkout "$VLLM_ASCEND_REF"
         fi
         git submodule update --init --recursive
+        export CSRC_UNCHANGED=false
+    else
+        # The image ships the tree; fetch the PR ref into it instead of
+        # re-cloning, then decide artifact preservation by csrc hash.
+        cd "$WORKSPACE/vllm-ascend"
+        git config --global --add safe.directory "$WORKSPACE/vllm-ascend" || true
+
+        # Capture the IMAGE-side csrc hash BEFORE any git checkout rewrites
+        # the index. No Dockerfile change is required: the image-baked tree
+        # still carries the .git index of the commit the image was built
+        # from (COPY . of a full actions/checkout workspace; no later image
+        # step touches the index). An optional stamp file
+        # (/vllm-workspace/vllm-ascend-image-csrc-hash.txt) takes precedence.
+        local image_manifest image_hash
+        image_hash=""
+        if [ -f /vllm-workspace/vllm-ascend-image-csrc-hash.txt ]; then
+            image_hash=$(cat /vllm-workspace/vllm-ascend-image-csrc-hash.txt)
+        else
+            image_manifest=$(git ls-files -s -- csrc setup.py CMakeLists.txt cmake 2>/dev/null || true)
+            if [ -n "$image_manifest" ]; then
+                image_hash=$(printf '%s\n' "$image_manifest" | sha256sum | awk '{print $1}')
+            fi
+        fi
+
+        git remote add origin "$VLLM_ASCEND_REMOTE_URL" 2>/dev/null || \
+            git remote set-url origin "$VLLM_ASCEND_REMOTE_URL"
+        PR_REF=$(git ls-remote origin 'refs/pull/*/head' | grep "^${VLLM_ASCEND_REF}" | awk '{print $2}' | head -1 || true)
+        if [ -n "$PR_REF" ]; then
+            git fetch --depth 1 origin "$PR_REF"
+            git checkout -f FETCH_HEAD
+        elif [[ "$VLLM_ASCEND_REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            git fetch --depth 1 origin "$VLLM_ASCEND_REF"
+            git checkout --detach "$VLLM_ASCEND_REF"
+        else
+            git fetch origin '+refs/pull/*/head:refs/remotes/pull/*' 2>/dev/null || true
+            git checkout -f "$VLLM_ASCEND_REF"
+        fi
+        git submodule update --init --recursive
+
+        # csrc-hash gate: PR hash (after checkout) vs image hash (before).
+        local pr_manifest pr_hash
+        pr_manifest=$(git -C "$WORKSPACE/vllm-ascend" ls-files -s -- csrc setup.py CMakeLists.txt cmake)
+        pr_hash=""
+        if [ -n "$pr_manifest" ]; then
+            pr_hash=$(printf '%s\n' "$pr_manifest" | sha256sum | awk '{print $1}')
+        fi
+        if [ -n "$pr_hash" ] && [ -n "$image_hash" ] && [ "$pr_hash" = "$image_hash" ]; then
+            echo "csrc unchanged (hash=$pr_hash): preserving image-built native artifacts"
+            # The tree was updated in place above (git checkout -f), so the
+            # compiled artifacts are still on disk; pip uninstall only dropped
+            # the egg-link. Nothing to restore, just export the verdict.
+            export CSRC_UNCHANGED=true
+        else
+            echo "csrc changed or image hash unavailable (pr=${pr_hash:-none}, image=${image_hash:-missing}): dropping image-built artifacts for a clean rebuild"
+            # Stale artifacts must not survive a csrc change: remove them so
+            # the source build below compiles everything from scratch.
+            rm -f "$WORKSPACE"/vllm-ascend/*.so
+            rm -rf "$WORKSPACE"/vllm-ascend/_cann_ops_custom \
+                "$WORKSPACE"/vllm-ascend/lib \
+                "$WORKSPACE"/vllm-ascend/include 2>/dev/null || true
+            export CSRC_UNCHANGED=false
+        fi
     fi
 }
 
@@ -328,7 +396,14 @@ install_vllm_ascend() {
     grep -vE '^(torch|torch-npu|torchvision|torchaudio|triton-ascend|memfabric_hybrid|memcache_hybrid)[=<>!]' \
         "$WORKSPACE/vllm-ascend/requirements.txt" > /tmp/requirements-runtime.txt || true
     pip install -r /tmp/requirements-runtime.txt
-    pip install -e "$WORKSPACE/vllm-ascend" --no-deps
+    if [ "${CSRC_UNCHANGED:-false}" = "true" ]; then
+        echo "csrc unchanged: reuse image-built native artifacts, skip kernel compilation"
+        # Same skip path as _selected_tests.yaml on an L0 cache hit.
+        COMPILE_CUSTOM_KERNELS=0 pip install -e "$WORKSPACE/vllm-ascend" --no-deps
+    else
+        echo "csrc changed: compiling kernels from source"
+        pip install -e "$WORKSPACE/vllm-ascend" --no-deps
+    fi
 }
 
 install_aisbench() {
