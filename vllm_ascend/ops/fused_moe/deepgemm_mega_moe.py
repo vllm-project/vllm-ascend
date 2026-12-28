@@ -161,17 +161,17 @@ class DeepGemmExperts:
         self.num_shared_experts = packed_weights.num_shared_experts
         if not self.use_activation_4bit:
             w13, w2, shared, shared_l1, shared_l2 = self._pack_weights(layer, deep_gemm.transform_weights_for_mega_moe)
-        # The target loads before DSpark. All layers with the same shape use
+        # The target loads before DSpark. Layers with the same shape and MMA type use
         # one view; draft layouts reuse the target allocation through the
         # dependency's public base= API, which checks group and capacity.
-        key: tuple[object, ...] = (
+        key = (
             self.num_experts,
             self.topk,
             self.hidden,
             self.intermediate,
             self.max_tokens,
             self.num_shared_experts,
-            *(() if self.mma_type == "fp8xfp4" else (self.mma_type,)),
+            self.mma_type,
         )
         cache_name = "_pod_a4w4_buffers" if self.use_activation_4bit else "_deepgemm_mega_moe_buffers"
         buffers = getattr(group, cache_name, None)

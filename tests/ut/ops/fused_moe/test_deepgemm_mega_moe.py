@@ -1141,6 +1141,20 @@ def test_shared_post_load_preserves_only_the_two_fused_linears():
     original.assert_called_once_with(other)
 
 
+def _mock_comm_implementations(monkeypatch, moe_comm_method):
+    monkeypatch.setattr(moe_comm_method, "_MoECommMethods", {})
+    for impl_name in (
+        "AllGatherCommImpl",
+        "AlltoAllCommImpl",
+        "MC2CommImpl",
+        "FusedMC2CommImpl",
+        "DeepGemmFusedMC2CommImpl",
+    ):
+        monkeypatch.setattr(
+            moe_comm_method, impl_name, lambda cfg, impl_name=impl_name: SimpleNamespace(moe_config=cfg, name=impl_name)
+        )
+
+
 def test_w8a8_mxfp8_quantization_declares_and_packs_weights(context, monkeypatch):
     import weakref
 
@@ -1164,17 +1178,7 @@ def test_w8a8_mxfp8_quantization_declares_and_packs_weights(context, monkeypatch
 
     # Verify moe_comm_method enables deepgemm_mega_moe for W8A8MXFP on Ascend 950 (32/36 Cube cores).
     group.rank_in_group = 0
-    monkeypatch.setattr(moe_comm_method, "_MoECommMethods", {})
-    for impl_name in (
-        "AllGatherCommImpl",
-        "AlltoAllCommImpl",
-        "MC2CommImpl",
-        "FusedMC2CommImpl",
-        "DeepGemmFusedMC2CommImpl",
-    ):
-        monkeypatch.setattr(
-            moe_comm_method, impl_name, lambda cfg, impl_name=impl_name: SimpleNamespace(moe_config=cfg, name=impl_name)
-        )
+    _mock_comm_implementations(monkeypatch, moe_comm_method)
     moe_cfg = SimpleNamespace(ep_size=8, ep_group=group, num_experts=256, num_local_experts=32)
     with (
         patch.object(moe_comm_method, "is_deepgemm_mega_moe_requested", return_value=True),
@@ -1226,10 +1230,17 @@ def test_w8a8_mxfp8_quantization_declares_and_packs_weights(context, monkeypatch
     shared = shared_module(count=1)
     w8_layer._deepgemm_mega_moe_shared_experts = weakref.ref(shared)
 
+    # Equal shapes with different MMA types need separate views of one allocation.
+    w4_layer = layer(256, 8, shared_experts=1)
+    w4_shared = shared_module(count=1)
+    w4_layer._deepgemm_mega_moe_shared_experts = weakref.ref(w4_shared)
+    w4 = backend.DeepGemmExperts(w4_layer)
     with patch.dict(sys.modules, {"vllm_ascend.ops.fused_moe.deepgemm_mega_moe": backend}):
         scheme.process_weights_after_loading(w8_layer)
 
     assert hasattr(w8_layer, "_deepgemm_mega_moe")
+    assert w8_layer._deepgemm_mega_moe.buffer.base is w4.buffer
+    assert {key[-1] for key in group._deepgemm_mega_moe_buffers} == {"fp8xfp4", "fp8xfp8"}
     assert dependency.SymmBuffer.call_args.kwargs.get("mma_type") == "fp8xfp8"
     routed_call_args = dependency.transform_weights_for_mega_moe.call_args_list[-1].args
     assert routed_call_args[0][0].dtype == torch.float8_e4m3fn
@@ -1279,40 +1290,80 @@ def test_w8a8_rejects_unpatched_deepgemm_wheel(context):
 
 
 @pytest.mark.parametrize(
-    ("moe_backend", "draft_quant", "expected"),
+    ("draft_backend", "draft_quant", "packed", "expected"),
     [
-        ("deep_gemm_mega_moe", "W4A8MXFP", "FUSED_MC2"),
-        ("deep_gemm_mega_moe", "W8A8MXFP", "FUSED_MC2"),
-        ("deep_gemm_mega_moe_opt", "W4A8MXFP", "FUSED_MC2"),
-        ("deep_gemm_mega_moe_opt", "W8A8MXFP", "MC2"),
+        ("deep_gemm_mega_moe", "W4A8MXFP", True, "FUSED_MC2"),
+        ("deep_gemm_mega_moe", "W8A8MXFP", True, "FUSED_MC2"),
+        ("deep_gemm_mega_moe_opt", "W4A8MXFP", True, "FUSED_MC2"),
+        ("deep_gemm_mega_moe_opt", "W8A8MXFP", True, "MC2"),
+        ("auto", "W8A8MXFP", True, "MC2"),
+        ("deep_gemm_mega_moe", "W8A8MXFP", False, "MC2"),
     ],
 )
-def test_select_moe_comm_method_gates_w8a8_draft_under_opt_backend(monkeypatch, moe_backend, draft_quant, expected):
+def test_draft_route_follows_layer_setup(monkeypatch, draft_backend, draft_quant, packed, expected):
     import vllm_ascend.ascend_forward_context as afc
+    from vllm_ascend.ops.fused_moe import moe_comm_method as comm
     from vllm_ascend.quantization.quant_type import QuantType
 
-    vllm_config: Any = SimpleNamespace(
-        kernel_config=SimpleNamespace(moe_backend=moe_backend),
-        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(num_experts_per_tok=8)),
-        parallel_config=SimpleNamespace(world_size_across_dp=8, pipeline_parallel_size=1),
-        speculative_config=None,
-    )
+    _mock_comm_implementations(monkeypatch, comm)
     ep_group = SimpleNamespace(world_size=8, _deepgemm_supported=True)
+    profile = SimpleNamespace(supports=lambda _: True, moe_comm_policy=afc.MoECommPolicy.CAPACITY_AND_WORLD_SIZE)
+    monkeypatch.setattr(comm, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr(afc, "get_current_hardware_profile", lambda: profile)
     monkeypatch.setattr(afc, "get_ep_group", lambda: ep_group)
+    monkeypatch.setattr(afc, "get_mc2_tokens_capacity", lambda: 128)
+    monkeypatch.setattr(afc, "is_moe_model", lambda _: True)
+    monkeypatch.setattr(afc, "is_drafter_moe_model", lambda _: True)
+    monkeypatch.setattr(afc, "requires_per_route_post_gemm2", lambda *_: False)
     monkeypatch.setattr(afc, "get_ascend_config", lambda: SimpleNamespace(enable_fused_mc2=0))
-    monkeypatch.setattr(afc, "is_deepgemm_mega_moe_requested", lambda _cfg: True)
-    monkeypatch.setattr(
-        afc, "is_optimized_deepgemm_mega_moe_requested", lambda _cfg: moe_backend == "deep_gemm_mega_moe_opt"
+    draft_model = SimpleNamespace(hf_text_config=SimpleNamespace(num_experts_per_tok=1))
+    target: Any = SimpleNamespace(
+        kernel_config=SimpleNamespace(moe_backend="deep_gemm_mega_moe"),
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(num_experts_per_tok=1)),
+        parallel_config=SimpleNamespace(
+            world_size_across_dp=8, pipeline_parallel_size=1, tensor_parallel_size=1, enable_expert_parallel=True
+        ),
+        speculative_config=SimpleNamespace(draft_model_config=draft_model),
     )
+    # Runtime inherits the target backend, even if the loader applied a draft override.
+    draft: Any = SimpleNamespace(**vars(target))
+    draft.model_config = draft_model
+    monkeypatch.setattr(afc, "get_current_vllm_config_or_none", lambda: target)
 
-    result = afc._select_capacity_and_world_size_moe_comm_method(
-        num_tokens=128,
-        vllm_config=vllm_config,
-        mc2_tokens_capacity=128,
-        is_draft_model=True,
-        draft_moe_quant_type=getattr(QuantType, draft_quant),
-    )
-    assert result is getattr(afc.MoECommType, expected)
+    def setup(name, backend, quant, packed):
+        moe = SimpleNamespace(ep_size=8, ep_group=ep_group, num_experts=256, num_local_experts=32)
+        mma = "fp8xfp4" if quant is QuantType.W4A8MXFP else "fp8xfp8"
+        weights = DeepGemmPackedWeights(0, mma_type=mma) if packed else None
+        monkeypatch.setattr(comm, "is_deepgemm_mega_moe_requested", lambda: backend != "auto")
+        monkeypatch.setattr(
+            comm, "is_optimized_deepgemm_mega_moe_requested", lambda: backend == "deep_gemm_mega_moe_opt"
+        )
+        comm.setup_moe_comm_method(moe, quant, packed_weights=weights)
+        afc.record_deepgemm_moe_layer(name, moe.deepgemm_mega_moe)
+
+    target_quant = QuantType.W8A8MXFP if draft_backend == "auto" else QuantType.W4A8MXFP
+    setup("target", "deep_gemm_mega_moe", target_quant, True)
+    quant = getattr(QuantType, draft_quant)
+    with afc.mrv2_draft_routing_context(draft):
+        setup("draft", draft_backend, quant, packed)
+    draft_model.draft_moe_quant_types = {"draft": quant}
+    route = afc.MoECommType
+    assert afc.select_moe_comm_method(128, target) is route.FUSED_MC2
+    assert afc.select_draft_moe_comm_routes(128, draft) == (getattr(route, expected), {})
+    if expected == "MC2":
+        assert afc.select_draft_moe_comm_routes(129, draft) == (route.ALLTOALL, {})
+        monkeypatch.setattr(afc, "get_ascend_config", lambda: SimpleNamespace(enable_fused_mc2=1))
+        monkeypatch.setattr(afc, "is_mega_moe_supported", lambda: True)
+        assert afc.select_draft_moe_comm_routes(128, draft) == (route.FUSED_MC2, {})
+        monkeypatch.setattr(afc, "is_mega_moe_supported", lambda: False)
+    if not packed:
+        with afc.mrv2_draft_routing_context(draft):
+            setup("packed", draft_backend, quant, True)
+        draft_model.draft_moe_quant_types["packed"] = quant
+        assert afc.select_draft_moe_comm_routes(128, draft) == (
+            route.MC2,
+            {"draft": route.MC2, "packed": route.FUSED_MC2},
+        )
 
 
 @pytest.mark.parametrize(
