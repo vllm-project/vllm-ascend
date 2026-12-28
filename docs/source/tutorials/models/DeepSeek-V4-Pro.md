@@ -2632,6 +2632,20 @@ Refer to [vLLM Benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more
 >
 > For complete startup commands and parameter descriptions, please refer to the deployment examples in [Section 5](#5-online-service-deployment).
 
+#### Table 3: A2 Multi-Node DP Co-located Deployment
+
+The A2 example in [Section 5.1](#51-multi-node-online-deployment) runs a co-located `DP4/TP8` topology across four Atlas 800I A2 nodes, with `--data-parallel-size-local 1` on every node. It is not part of the PD-disaggregated Tables 1 and 2 above, so its batching configuration is summarized separately here.
+
+| Configuration | NPUs | TP | DP | Max Num Seqs | Max Num Batched Tokens | Max Model Len | Effective Cluster Concurrency |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| A2, DP4/TP8 co-located (4 nodes) | 32 (4 A2 nodes) | 8 | 4 | 16 | 4096 | 135000 | 64 |
+
+> `Effective Cluster Concurrency` is `Max Num Seqs` x `DP`: each DP rank admits at most `--max-num-seqs` sequences, so the cluster-wide admission ceiling is their product. For the A2 example this is `16 x 4 = 64`.
+
+> Requests beyond this ceiling stay in the waiting queue. Waiting time is counted in TTFT and TPOT, so a client concurrency far above 64 measures queueing latency rather than model throughput, and the resulting numbers should not be read as the throughput ceiling of the deployment.
+
+> To serve a higher concurrency, raise `--max-num-seqs` rather than relying on the queue. Each additional sequence reserves KV cache, so validate the new value against `--max-model-len` and the KV cache capacity reported at startup (see the `Maximum concurrency for L tokens per request` logging noted in [Section 5.1](#51-multi-node-online-deployment)) before adopting it as a default. Long-context workloads tolerate a smaller increase than short-sequence ones.
+
 ### 9.2 Tuning Guidelines
 
 #### 9.2.1 General Tuning Reference
