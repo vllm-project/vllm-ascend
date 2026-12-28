@@ -874,7 +874,7 @@ layerwise setting and topology.
 
     See [preparation for 950DT&950PR products](#glm-950-preparation) for checkpoint, environment and PP-node settings.
 
-    This GLM-5.3 2P1D service layout has two independent Prefill instances and one Decode group. Each Prefill instance uses PP2/TP1/PCP8 across two eight-device nodes: P0/P1 form the first instance, and P2/P3 form the second. P0 and P2 expose the two Prefill API endpoints; P1 and P3 run headless. Decode uses DP16/TP1 across D0/D1, with eight local ranks per node (global ranks 0-15). Both roles declare DP16/TP1 in MooncakeConnectorV2. Prefill uses one MTP token; Decode uses five MTP tokens, a 360-token batch budget, and at most 60 sequences per rank.
+    This GLM-5.3 1P1D deployment uses four eight-device nodes. One PP2/TP1/PCP8 Prefill instance spans P0/P1. P0 serves the Prefill API and P1 runs headless. One DP16/TP1 Decode group spans D0/D1, with eight ranks per node (global ranks 0-15). Both roles declare the same topology in MooncakeConnectorV2. Prefill uses one MTP token. Decode uses five MTP tokens, a 360-token batch budget and at most 60 sequences per rank.
 
     ###### Prepare the Scripts
 
@@ -1039,7 +1039,7 @@ layerwise setting and topology.
                 }'  \
               --kv-cache-dtype fp8 \
               --attention_config.indexer_kv_dtype fp8 \
-              --additional-config '{"enable_cpu_binding": true, "enable_fused_mc2": 2, "multistream_overlap_shared_expert": false}'
+              --additional-config '{"enable_cpu_binding": true, "enable_fused_mc2": 3, "multistream_overlap_shared_expert": false}'
             ```
 
         2. Prefill node 1
@@ -1146,226 +1146,11 @@ layerwise setting and topology.
                 }'  \
               --kv-cache-dtype fp8 \
               --attention_config.indexer_kv_dtype fp8 \
-              --additional-config '{"enable_cpu_binding": true, "enable_fused_mc2": 2, "multistream_overlap_shared_expert": false}' \
+              --additional-config '{"enable_cpu_binding": true, "enable_fused_mc2": 3, "multistream_overlap_shared_expert": false}' \
               --headless
             ```
 
-        3. Prefill node 2
-
-            ```shell
-            #!/usr/bin/env bash
-
-            : "${MODEL_PATH:?Set the checkpoint path on every node}"
-            : "${LOCAL_IP:?Set this node address}"
-            : "${NIC_NAME:?Set the matching network interface}"
-            local_ip="$LOCAL_IP"
-            nic_name="$NIC_NAME"
-            PP_MASTER_IP="<P2_IP>"
-
-            unset ftp_proxy FTP_PROXY
-            unset https_proxy HTTPS_PROXY
-            unset http_proxy HTTP_PROXY
-            source /root/.bashrc
-
-            export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics && mkdir -p $PROMETHEUS_MULTIPROC_DIR
-            export HCCL_DFS_CONFIG="task_exception:off,inconsistent_check:off"
-            unset ftp_proxy
-            unset https_proxy
-            unset http_proxy
-            unset HCCL_INTRA_ROCE_ENABLE
-
-            export HCCL_IF_IP=$local_ip
-            export GLOO_SOCKET_IFNAME=$nic_name
-            export TP_SOCKET_IFNAME=$nic_name
-            export HCCL_SOCKET_IFNAME=$nic_name
-
-            export HCCL_ALGO=level0:fullmesh
-
-            export VLLM_RPC_TIMEOUT=3600000
-            export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=1800
-            export HCCL_CONNECT_TIMEOUT=1800
-            export HCCL_BUFFSIZE=1200
-
-            export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
-
-            export OMP_PROC_BIND=false
-            export OMP_NUM_THREADS=10
-            export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-
-            export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-            export TASK_QUEUE_ENABLE=1
-
-            LOG_DIR="${LOG_DIR:-$PWD/logs}"
-            mkdir -p "$LOG_DIR"
-            export ASCEND_PROCESS_LOG_PATH="$LOG_DIR"
-
-            export VLLM_PP_LAYER_PARTITION="42,36"
-            export VLLM_USE_FASTOKENS=1
-
-            export VLLM_DISABLE_COMPILE_CACHE=1
-
-            export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
-            export VLLM_KV_CACHE_LAYOUT=HND
-
-            vllm serve "$MODEL_PATH" \
-              --host 0.0.0.0 \
-              --port 8000 \
-              --tensor-parallel-size 1 \
-              --prefill-context-parallel-size 8 \
-              --enable-expert-parallel \
-              --pipeline-parallel-size 2 \
-              --distributed-executor-backend mp \
-              --master-addr "$PP_MASTER_IP" \
-              --master-port 7060 \
-              --nnodes 2 \
-              --node-rank 0 \
-              --max-model-len 135000 \
-              --max-num-batched-tokens 16384 \
-              --served-model-name glm \
-              --gpu-memory-utilization 0.95 \
-              --max-num-seqs 500 \
-              --trust-remote-code \
-              --enforce-eager \
-              --quantization ascend \
-              --enable-auto-tool-choice \
-              --tool-call-parser glm47 \
-              --reasoning-parser glm47 \
-              --async-scheduling \
-              --enable-prefix-caching \
-              --speculative-config '{"num_speculative_tokens": 1,"method": "deepseek_mtp", "enforce_eager":true}' \
-              --kv-transfer-config  \
-                '{"kv_connector": "MooncakeConnectorV2",
-                "kv_role": "kv_producer",
-                "engine_id": "0",
-                "kv_port": "29100",
-                "kv_connector_extra_config": {
-                            "prefill": {
-                                    "dp_size": 1,
-                                    "tp_size": 1, "pcp_size": 8,
-                                    "pp_size": 2,
-                                    "pp_layer_partition": "42,36"
-                            },
-                            "decode": {
-                                    "dp_size": 16,
-                                    "tp_size": 1
-                            }
-                    }
-                }'  \
-              --kv-cache-dtype fp8 \
-              --attention_config.indexer_kv_dtype fp8 \
-              --additional-config '{"enable_cpu_binding": true, "enable_fused_mc2": 2, "multistream_overlap_shared_expert": false}'
-            ```
-
-        4. Prefill node 3
-
-            ```shell
-            #!/usr/bin/env bash
-
-            : "${MODEL_PATH:?Set the checkpoint path on every node}"
-            : "${LOCAL_IP:?Set this node address}"
-            : "${NIC_NAME:?Set the matching network interface}"
-            local_ip="$LOCAL_IP"
-            nic_name="$NIC_NAME"
-            PP_MASTER_IP="<P2_IP>"
-
-            unset ftp_proxy FTP_PROXY
-            unset https_proxy HTTPS_PROXY
-            unset http_proxy HTTP_PROXY
-            source /root/.bashrc
-
-            export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics && mkdir -p $PROMETHEUS_MULTIPROC_DIR
-            export HCCL_DFS_CONFIG="task_exception:off,inconsistent_check:off"
-            unset ftp_proxy
-            unset https_proxy
-            unset http_proxy
-            unset HCCL_INTRA_ROCE_ENABLE
-
-            export HCCL_IF_IP=$local_ip
-            export GLOO_SOCKET_IFNAME=$nic_name
-            export TP_SOCKET_IFNAME=$nic_name
-            export HCCL_SOCKET_IFNAME=$nic_name
-
-            export HCCL_ALGO=level0:fullmesh
-
-            export VLLM_RPC_TIMEOUT=3600000
-            export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=1800
-            export HCCL_CONNECT_TIMEOUT=1800
-            export HCCL_BUFFSIZE=1200
-
-            export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
-
-            export OMP_PROC_BIND=false
-            export OMP_NUM_THREADS=10
-            export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-
-            export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-            export TASK_QUEUE_ENABLE=1
-
-            LOG_DIR="${LOG_DIR:-$PWD/logs}"
-            mkdir -p "$LOG_DIR"
-            export ASCEND_PROCESS_LOG_PATH="$LOG_DIR"
-
-            export VLLM_PP_LAYER_PARTITION="42,36"
-            export VLLM_USE_FASTOKENS=1
-
-            export VLLM_DISABLE_COMPILE_CACHE=1
-
-            export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
-            export VLLM_KV_CACHE_LAYOUT=HND
-
-            vllm serve "$MODEL_PATH" \
-              --host 0.0.0.0 \
-              --port 8000 \
-              --tensor-parallel-size 1 \
-              --prefill-context-parallel-size 8 \
-              --enable-expert-parallel \
-              --pipeline-parallel-size 2 \
-              --distributed-executor-backend mp \
-              --master-addr "$PP_MASTER_IP" \
-              --master-port 7060 \
-              --nnodes 2 \
-              --node-rank 1 \
-              --max-model-len 135000 \
-              --max-num-batched-tokens 16384 \
-              --served-model-name glm \
-              --gpu-memory-utilization 0.95 \
-              --max-num-seqs 500 \
-              --trust-remote-code \
-              --enforce-eager \
-              --quantization ascend \
-              --enable-auto-tool-choice \
-              --tool-call-parser glm47 \
-              --reasoning-parser glm47 \
-              --async-scheduling \
-              --enable-prefix-caching \
-              --speculative-config '{"num_speculative_tokens": 1,"method": "deepseek_mtp", "enforce_eager":true}' \
-              --kv-transfer-config  \
-                '{"kv_connector": "MooncakeConnectorV2",
-                "kv_role": "kv_producer",
-                "engine_id": "1",
-                "kv_port": "29100",
-                "kv_connector_extra_config": {
-                            "prefill": {
-                                    "dp_size": 1,
-                                    "tp_size": 1, "pcp_size": 8,
-                                    "pp_size": 2,
-                                    "pp_layer_partition": "42,36"
-                            },
-                            "decode": {
-                                    "dp_size": 16,
-                                    "tp_size": 1
-                            }
-                    }
-                }'  \
-              --kv-cache-dtype fp8 \
-              --attention_config.indexer_kv_dtype fp8 \
-              --additional-config '{"enable_cpu_binding": true, "enable_fused_mc2": 2, "multistream_overlap_shared_expert": false}' \
-              --headless
-            ```
-
-        5. Decode node 0
+        3. Decode node 0
 
             ```shell
             #!/usr/bin/env bash
@@ -1466,7 +1251,7 @@ layerwise setting and topology.
               --additional-config '{"weight_nz_mode": 1, "enable_cpu_binding": true,"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false, "enable_super_kernel": false}, "scheduler_config": {"recompute_scheduler_enable": true}, "multistream_overlap_shared_expert": true,"finegrained_tp_config": {"lmhead_tensor_parallel_size":8}, "enable_mlapo": true}'
             ```
 
-        6. Decode node 1
+        4. Decode node 1
 
             ```shell
             #!/usr/bin/env bash
@@ -1571,42 +1356,29 @@ layerwise setting and topology.
 
     Export the node-specific `MODEL_PATH`, `LOCAL_IP` and `NIC_NAME`, and the shared
     `D0_IP` address before starting the corresponding node script. Set
-    `PP_MASTER_IP` to P0 on P0/P1 and P2 on P2/P3. Run each command on
-    its named node in a separate terminal.
-    Start both PP ranks of each Prefill instance and both Decode nodes before
+    `PP_MASTER_IP` to P0's address on both P0 and P1. Run each command on
+    its named node in a separate terminal. Start all four nodes before
     waiting for the APIs to become ready.
 
-    1. Prefill node 0 (PP rank 0 of the first instance)
+    1. Prefill node 0
 
         ```shell
         bash run_dp_template.sh
         ```
 
-    2. Prefill node 1 (PP rank 1 of the first instance)
+    2. Prefill node 1
 
         ```shell
         bash run_dp_template.sh
         ```
 
-    3. Prefill node 2 (PP rank 0 of the second instance)
-
-        ```shell
-        bash run_dp_template.sh
-        ```
-
-    4. Prefill node 3 (PP rank 1 of the second instance)
-
-        ```shell
-        bash run_dp_template.sh
-        ```
-
-    5. Decode node 0
+    3. Decode node 0
 
         ```shell
         python launch_online_dp.py --dp-size 16 --tp-size 1 --dp-size-local 8 --dp-rank-start 0 --dp-address "$D0_IP" --dp-rpc-port 16600 --vllm-start-port 8000
         ```
 
-    6. Decode node 1
+    4. Decode node 1
 
         ```shell
         python launch_online_dp.py --dp-size 16 --tp-size 1 --dp-size-local 8 --dp-rank-start 8 --dp-address "$D0_IP" --dp-rpc-port 16600 --vllm-start-port 8000
@@ -1622,18 +1394,17 @@ layerwise setting and topology.
     scenarios simultaneously on the same devices or ports.
 
     Run the proxy on a separate host after all API endpoints are healthy.
-    Register P0 and P2 as the two Prefill endpoints. P1 and P3 are headless
-    and must not be registered as API endpoints. Replace the host placeholders below.
+    Register only P0 for Prefill. P1 runs headless. Replace the host
+    placeholders below.
 
     ```shell
     P0_IP="<P0_IP>"
-    P2_IP="<P2_IP>"
     D0_IP="<D0_IP>"
     D1_IP="<D1_IP>"
 
     python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
         --host 0.0.0.0 --port 8000 \
-        --prefiller-hosts "$P0_IP" "$P2_IP" --prefiller-ports 8000 8000 \
+        --prefiller-hosts "$P0_IP" --prefiller-ports 8000 \
         --decoder-hosts "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" \
             "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" \
             "$D1_IP" "$D1_IP" "$D1_IP" "$D1_IP" \
@@ -1646,14 +1417,12 @@ layerwise setting and topology.
 
     ```shell
     P0_IP="<P0_IP>"
-    P2_IP="<P2_IP>"
     D0_IP="<D0_IP>"
     D1_IP="<D1_IP>"
 
     python3 -m coord \
         --host 0.0.0.0 --port 8000 \
         --prefill "${P0_IP}:8000" \
-        --prefill "${P2_IP}:8000" \
         --decode "${D0_IP}:8000,8001,8002,8003,8004,8005,8006,8007;${D1_IP}:8000,8001,8002,8003,8004,8005,8006,8007"
     ```
 
@@ -1669,11 +1438,9 @@ layerwise setting and topology.
     topology and scripts in the other tabs for A3 or A2 series.
 
     - `--pipeline-parallel-size 2`, `--tensor-parallel-size 1`, and
-      `--prefill-context-parallel-size 8` define
-      each Prefill instance, with `VLLM_PP_LAYER_PARTITION="42,36"` across
-      two nodes. Two instances use four Prefill nodes in total.
-      `PP_MASTER_IP` is P0 for the first instance and P2 for the second.
-      Only PP rank 0 in each instance exposes its Prefill API.
+      `--prefill-context-parallel-size 8` define one Prefill instance across P0/P1.
+      Set `VLLM_PP_LAYER_PARTITION="42,36"` and use P0's address for
+      `PP_MASTER_IP` on both nodes. Only PP rank 0 exposes the Prefill API.
     - The Decode launcher uses `--dp-size 16`, `--tp-size 1`, and
       `--dp-size-local 8`: eight local ranks on each of two nodes.
       `--dp-address` and `--dp-rpc-port` must match across Decode nodes.
@@ -1689,18 +1456,19 @@ layerwise setting and topology.
       draft, with `FULL_DECODE_ONLY` target graph mode.
     - `MooncakeConnectorV2` uses `kv_producer` on Prefill and `kv_consumer`
       on Decode, with base KV ports `29100` and `29200`, respectively.
-      The connector describes each Prefill instance as DP1/PP2/TP1/PCP8 and
-      the shared Decode group as DP16/TP1.
+      The connector describes the Prefill instance as DP1/PP2/TP1/PCP8 and
+      the Decode group as DP16/TP1.
     - Both roles enable prefix caching and use memory utilization 0.95.
-      Prefill uses fused MC2 mode 2. Decode enables MLAPO,
-      `weight_nz_mode: 1`, LM-head TP8, shared-expert multistream overlap
-      and recomputation scheduling through `scheduler_config`.
+      Decode enables MLAPO, `weight_nz_mode: 1`, LM-head TP8 and
+      recomputation scheduling through `scheduler_config`.
     - Both roles use `VLLM_KV_CACHE_LAYOUT=HND`. Prefill sets
-      `HCCL_BUFFSIZE=1200`; Decode sets `HCCL_BUFFSIZE=1800`.
-    - `enable_fused_mc2: 2` selects MegaMoE when `cann_ops_transformer`
-      is installed. In the selected maintenance branch, MTP draft MoE
-      layers with an unsupported quantization layout use the non-fused
-      communication path. Keep the draft model's `enforce_eager: true`.
+      `HCCL_BUFFSIZE=1200` and Decode sets `HCCL_BUFFSIZE=1800`.
+    - Prefill uses `enable_fused_mc2: 3` for MegaMoE with shared-expert
+      fusion. Install `cann_ops_transformer` on P0 and P1. Decode keeps
+      fused MC2 off by default and enables `multistream_overlap_shared_expert`.
+      MTP draft MoE layers with an unsupported quantization layout use
+      the non-fused communication path. Keep the draft model's
+      `enforce_eager: true`.
 
 === "A3 series"
 
@@ -2770,9 +2538,8 @@ Select the tab that matches the deployment hardware and its Prefill topology.
     ###### Prepare MemCache {: #glm53-950-memcache }
 
     Install the [MemCache dependencies](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend).
-    Use the same metadata host for all participating nodes. For this
-    deployment, configure P0, P1, D0 and D1. For [1M pooling](#glm53-950-1m-pool),
-    configure only P0 and P1.
+    For both 135K and [1M pooling](#glm53-950-1m-pool), configure MemCache
+    on P0, P1, D0 and D1 using the same metadata host.
 
     **Two tiers (HBM and DRAM)**
 
@@ -4590,8 +4357,8 @@ Select the tab that matches your deployment hardware.
 
     #### 950DT&950PR products {: #glm52-53-5-2-950dt }
 
-    Use DP2/TP8/DCP8 for ordinary PD or [DP16/TP1 with HiSparse](#glm53-950-1m-pool)
-    for pooled PD. Use a fresh shell for each deployment.
+    Use DP2/TP8/DCP8 Decode for both ordinary PD and [pooled PD](#glm53-950-1m-pool).
+    Use a fresh shell for each deployment.
 
     ##### 1M PD without pooling
 
@@ -5179,15 +4946,17 @@ Select the tab that matches your deployment hardware.
 
     ##### 1M PD with a KV cache pool {: #glm53-950-1m-pool }
 
-    Use GLM-5.3 W8A8C8 MXFP8 weights on all four nodes. Prefill uses
-    PP2/TP1/PCP8 across P0/P1. Complete
-    [MemCache setup](#glm53-950-memcache) on P0/P1. Decode uses DP16/TP1
-    across D0/D1 with eight ranks per node. Each rank reserves 56 GiB of
-    host memory for HiSparse, or 448 GiB per Decode node.
+    Use GLM-5.3 W8A8C8 MXFP8 weights on all four nodes. Prefill runs
+    PP2/TP1/PCP8 on P0/P1 with KVPP disabled. Decode runs DP2/TP8/DCP8
+    with one eight-device rank per node. D0 runs rank 0 and D1 runs rank 1.
+    Both roles use 128-token blocks. Set the Decode KV cache interleave
+    size to 128 tokens.
 
-    Both roles use 128-token blocks and layerwise Mooncake transfer over
-    MemFabric. On Decode, keep `HiSparseConnector` before `MooncakeConnectorV2`.
-    Set `MODEL_PATH`, `LOCAL_IP` and `NIC_NAME` as in
+    Configure `MooncakeConnectorV2` and `AscendStoreConnector` on both roles
+    for layerwise KV transfer and MemCache. Prefill uses fused MC2 mode 3
+    with `cann_ops_transformer`. Decode disables fused MC2 and uses
+    `PIECEWISE` graph mode for layerwise AscendStore. Set `MODEL_PATH`,
+    `LOCAL_IP` and `NIC_NAME` as in
     [preparation for 950DT&950PR products](#glm-950-preparation).
 
     ###### Prepare the Scripts
@@ -5232,14 +5001,12 @@ Select the tab that matches your deployment hardware.
             export VLLM_PP_LAYER_PARTITION="42,36"
             export VLLM_USE_FASTOKENS=1
             export VLLM_DISABLE_COMPILE_CACHE=1
+            export VLLM_KV_CACHE_LAYOUT=HND
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 
             vllm serve "$MODEL_PATH" \
-              --data-parallel-size 1 \
               --host 0.0.0.0 \
               --port 8000 \
-              --data-parallel-address "$P0_IP" \
-              --data-parallel-rpc-port 16600 \
               --tensor-parallel-size 1 \
               --prefill-context-parallel-size 8 \
               --pipeline-parallel-size 2 \
@@ -5281,7 +5048,6 @@ Select the tab that matches your deployment hardware.
                       "kv_role": "kv_producer",
                       "kv_port": 29100,
                       "kv_connector_extra_config": {
-                        "transfer_backend": "memfabric",
                         "use_layerwise": true,
                         "prefill": {
                           "dp_size": 1,
@@ -5291,9 +5057,9 @@ Select the tab that matches your deployment hardware.
                           "pp_layer_partition": "42,36"
                         },
                         "decode": {
-                          "tp_size": 1,
-                          "dp_size": 16,
-                          "dcp_size": 1
+                          "tp_size": 8,
+                          "dp_size": 2,
+                          "dcp_size": 8
                         }
                       }
                     },
@@ -5306,7 +5072,10 @@ Select the tab that matches your deployment hardware.
                         "use_layerwise": true,
                         "layerwise_num_shared_buffers": 4,
                         "layerwise_prefetch_layers": 4,
-                        "layerwise_independent_layers": [0]
+                        "layerwise_independent_layers": [
+                          0,
+                          1
+                        ]
                       }
                     }
                   ]
@@ -5316,7 +5085,9 @@ Select the tab that matches your deployment hardware.
               --attention_config.indexer_kv_dtype fp8 \
               --additional-config '{
                 "enable_cpu_binding": true,
-                "enable_fused_mc2": 2,
+                "enable_flashcomm1": true,
+                "enable_fused_mc2": 3,
+                "enable_shared_expert_dp": true,
                 "multistream_overlap_shared_expert": false,
                 "enable_kvpp": false
               }'
@@ -5356,14 +5127,12 @@ Select the tab that matches your deployment hardware.
             export VLLM_PP_LAYER_PARTITION="42,36"
             export VLLM_USE_FASTOKENS=1
             export VLLM_DISABLE_COMPILE_CACHE=1
+            export VLLM_KV_CACHE_LAYOUT=HND
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 
             vllm serve "$MODEL_PATH" \
-              --data-parallel-size 1 \
               --host 0.0.0.0 \
               --port 8000 \
-              --data-parallel-address "$P0_IP" \
-              --data-parallel-rpc-port 16600 \
               --tensor-parallel-size 1 \
               --prefill-context-parallel-size 8 \
               --pipeline-parallel-size 2 \
@@ -5406,7 +5175,6 @@ Select the tab that matches your deployment hardware.
                       "kv_role": "kv_producer",
                       "kv_port": 29100,
                       "kv_connector_extra_config": {
-                        "transfer_backend": "memfabric",
                         "use_layerwise": true,
                         "prefill": {
                           "dp_size": 1,
@@ -5416,9 +5184,9 @@ Select the tab that matches your deployment hardware.
                           "pp_layer_partition": "42,36"
                         },
                         "decode": {
-                          "tp_size": 1,
-                          "dp_size": 16,
-                          "dcp_size": 1
+                          "tp_size": 8,
+                          "dp_size": 2,
+                          "dcp_size": 8
                         }
                       }
                     },
@@ -5431,7 +5199,10 @@ Select the tab that matches your deployment hardware.
                         "use_layerwise": true,
                         "layerwise_num_shared_buffers": 4,
                         "layerwise_prefetch_layers": 4,
-                        "layerwise_independent_layers": [0]
+                        "layerwise_independent_layers": [
+                          0,
+                          1
+                        ]
                       }
                     }
                   ]
@@ -5441,7 +5212,9 @@ Select the tab that matches your deployment hardware.
               --attention_config.indexer_kv_dtype fp8 \
               --additional-config '{
                 "enable_cpu_binding": true,
-                "enable_fused_mc2": 2,
+                "enable_flashcomm1": true,
+                "enable_fused_mc2": 3,
+                "enable_shared_expert_dp": true,
                 "multistream_overlap_shared_expert": false,
                 "enable_kvpp": false
               }'
@@ -5455,6 +5228,7 @@ Select the tab that matches your deployment hardware.
             : "${MODEL_PATH:?Set the checkpoint path}"
             : "${LOCAL_IP:?Set this node address}"
             : "${NIC_NAME:?Set the matching network interface}"
+            : "${MMC_LOCAL_CONFIG_PATH:?Set the path to mmc-local.conf}"
 
             export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics
             mkdir -p "$PROMETHEUS_MULTIPROC_DIR"
@@ -5478,10 +5252,11 @@ Select the tab that matches your deployment hardware.
             export ASCEND_RT_VISIBLE_DEVICES="$1"
             export VLLM_USE_FASTOKENS=1
             export VLLM_DISABLE_COMPILE_CACHE=1
+            export VLLM_KV_CACHE_LAYOUT=HND
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 
             vllm serve "$MODEL_PATH" \
-              --data-parallel-size 16 \
+              --data-parallel-size 2 \
               --host 0.0.0.0 \
               --port "$2" \
               --data-parallel-rank "$4" \
@@ -5490,8 +5265,8 @@ Select the tab that matches your deployment hardware.
               --tensor-parallel-size "$7" \
               --enable-expert-parallel \
               --pipeline-parallel-size 1 \
-              --prefill-context-parallel-size 1 \
-              --decode-context-parallel-size 1 \
+              --cp-kv-cache-interleave-size 128 \
+              --decode-context-parallel-size 8 \
               --block-size 128 \
               --max-model-len 1048576 \
               --max-num-batched-tokens 240 \
@@ -5506,7 +5281,7 @@ Select the tab that matches your deployment hardware.
               --async-scheduling \
               --enable-prefix-caching \
               --compilation-config '{
-                "cudagraph_mode": "FULL_DECODE_ONLY"
+                "cudagraph_mode": "PIECEWISE"
               }' \
               --speculative-config '{
                 "num_speculative_tokens": 5,
@@ -5518,22 +5293,14 @@ Select the tab that matches your deployment hardware.
                 "kv_role": "kv_consumer",
                 "kv_port": 29200,
                 "engine_id": "3",
+                "kv_load_failure_policy": "fail",
                 "kv_connector_extra_config": {
                   "connectors": [
-                    {
-                      "kv_connector": "HiSparseConnector",
-                      "kv_role": "kv_consumer",
-                      "kv_connector_module_path": "vllm_ascend.hisparse.connector",
-                      "kv_connector_extra_config": {
-                        "host_pool_gib": 56
-                      }
-                    },
                     {
                       "kv_connector": "MooncakeConnectorV2",
                       "kv_role": "kv_consumer",
                       "kv_port": 29200,
                       "kv_connector_extra_config": {
-                        "transfer_backend": "memfabric",
                         "use_layerwise": true,
                         "prefill": {
                           "dp_size": 1,
@@ -5543,23 +5310,26 @@ Select the tab that matches your deployment hardware.
                           "pp_layer_partition": "42,36"
                         },
                         "decode": {
-                          "tp_size": 1,
-                          "dp_size": 16,
-                          "dcp_size": 1
+                          "tp_size": 8,
+                          "dp_size": 2,
+                          "dcp_size": 8
                         }
+                      }
+                    },
+                    {
+                      "kv_connector": "AscendStoreConnector",
+                      "kv_role": "kv_consumer",
+                      "kv_connector_extra_config": {
+                        "backend": "memcache",
+                        "lookup_rpc_port": "520",
+                        "use_layerwise": true
                       }
                     }
                   ]
                 }
               }' \
               --kv-cache-dtype fp8 \
-              --attention-config '{
-                "indexer_kv_dtype": "fp8",
-                "hisparse_config": {
-                  "eager_host_mirror": true,
-                  "device_buffer_size": 14336
-                }
-              }' \
+              --attention_config.indexer_kv_dtype fp8 \
               --additional-config '{
                 "weight_nz_mode": 1,
                 "enable_cpu_binding": true,
@@ -5570,7 +5340,8 @@ Select the tab that matches your deployment hardware.
                 },
                 "scheduler_config": {"recompute_scheduler_enable": true},
                 "multistream_overlap_shared_expert": true,
-                "enable_mlapo": true
+                "enable_mlapo": true,
+                "enable_shared_expert_dp": true
               }'
             ```
 
@@ -5582,6 +5353,7 @@ Select the tab that matches your deployment hardware.
             : "${MODEL_PATH:?Set the checkpoint path}"
             : "${LOCAL_IP:?Set this node address}"
             : "${NIC_NAME:?Set the matching network interface}"
+            : "${MMC_LOCAL_CONFIG_PATH:?Set the path to mmc-local.conf}"
 
             export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics
             mkdir -p "$PROMETHEUS_MULTIPROC_DIR"
@@ -5605,10 +5377,11 @@ Select the tab that matches your deployment hardware.
             export ASCEND_RT_VISIBLE_DEVICES="$1"
             export VLLM_USE_FASTOKENS=1
             export VLLM_DISABLE_COMPILE_CACHE=1
+            export VLLM_KV_CACHE_LAYOUT=HND
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 
             vllm serve "$MODEL_PATH" \
-              --data-parallel-size 16 \
+              --data-parallel-size 2 \
               --host 0.0.0.0 \
               --port "$2" \
               --data-parallel-rank "$4" \
@@ -5617,8 +5390,8 @@ Select the tab that matches your deployment hardware.
               --tensor-parallel-size "$7" \
               --enable-expert-parallel \
               --pipeline-parallel-size 1 \
-              --prefill-context-parallel-size 1 \
-              --decode-context-parallel-size 1 \
+              --cp-kv-cache-interleave-size 128 \
+              --decode-context-parallel-size 8 \
               --block-size 128 \
               --max-model-len 1048576 \
               --max-num-batched-tokens 240 \
@@ -5633,7 +5406,7 @@ Select the tab that matches your deployment hardware.
               --async-scheduling \
               --enable-prefix-caching \
               --compilation-config '{
-                "cudagraph_mode": "FULL_DECODE_ONLY"
+                "cudagraph_mode": "PIECEWISE"
               }' \
               --speculative-config '{
                 "num_speculative_tokens": 5,
@@ -5645,22 +5418,14 @@ Select the tab that matches your deployment hardware.
                 "kv_role": "kv_consumer",
                 "kv_port": 29200,
                 "engine_id": "3",
+                "kv_load_failure_policy": "fail",
                 "kv_connector_extra_config": {
                   "connectors": [
-                    {
-                      "kv_connector": "HiSparseConnector",
-                      "kv_role": "kv_consumer",
-                      "kv_connector_module_path": "vllm_ascend.hisparse.connector",
-                      "kv_connector_extra_config": {
-                        "host_pool_gib": 56
-                      }
-                    },
                     {
                       "kv_connector": "MooncakeConnectorV2",
                       "kv_role": "kv_consumer",
                       "kv_port": 29200,
                       "kv_connector_extra_config": {
-                        "transfer_backend": "memfabric",
                         "use_layerwise": true,
                         "prefill": {
                           "dp_size": 1,
@@ -5670,23 +5435,26 @@ Select the tab that matches your deployment hardware.
                           "pp_layer_partition": "42,36"
                         },
                         "decode": {
-                          "tp_size": 1,
-                          "dp_size": 16,
-                          "dcp_size": 1
+                          "tp_size": 8,
+                          "dp_size": 2,
+                          "dcp_size": 8
                         }
+                      }
+                    },
+                    {
+                      "kv_connector": "AscendStoreConnector",
+                      "kv_role": "kv_consumer",
+                      "kv_connector_extra_config": {
+                        "backend": "memcache",
+                        "lookup_rpc_port": "520",
+                        "use_layerwise": true
                       }
                     }
                   ]
                 }
               }' \
               --kv-cache-dtype fp8 \
-              --attention-config '{
-                "indexer_kv_dtype": "fp8",
-                "hisparse_config": {
-                  "eager_host_mirror": true,
-                  "device_buffer_size": 14336
-                }
-              }' \
+              --attention_config.indexer_kv_dtype fp8 \
               --additional-config '{
                 "weight_nz_mode": 1,
                 "enable_cpu_binding": true,
@@ -5697,13 +5465,15 @@ Select the tab that matches your deployment hardware.
                 },
                 "scheduler_config": {"recompute_scheduler_enable": true},
                 "multistream_overlap_shared_expert": true,
-                "enable_mlapo": true
+                "enable_mlapo": true,
+                "enable_shared_expert_dp": true
               }'
             ```
 
     ###### Start the Engines
 
-    Complete [MemCache setup](#glm53-950-memcache) on P0 and P1 first.
+    Complete [MemCache setup](#glm53-950-memcache) on P0, P1, D0 and D1.
+    Export `MMC_LOCAL_CONFIG_PATH` on each node before starting the engines.
 
     Export the node-specific `MODEL_PATH`, `LOCAL_IP` and `NIC_NAME`, and the shared
     `P0_IP` / `D0_IP` addresses before starting the corresponding node script.
@@ -5723,13 +5493,13 @@ Select the tab that matches your deployment hardware.
     3. Decode node 0
 
         ```shell
-        python launch_online_dp.py --dp-size 16 --tp-size 1 --dp-size-local 8 --dp-rank-start 0 --dp-address "$D0_IP" --dp-rpc-port 16600 --vllm-start-port 8000
+        python launch_online_dp.py --dp-size 2 --tp-size 8 --dp-size-local 1 --dp-rank-start 0 --dp-address "$D0_IP" --dp-rpc-port 16600 --vllm-start-port 8000
         ```
 
     4. Decode node 1
 
         ```shell
-        python launch_online_dp.py --dp-size 16 --tp-size 1 --dp-size-local 8 --dp-rank-start 8 --dp-address "$D0_IP" --dp-rpc-port 16600 --vllm-start-port 8000
+        python launch_online_dp.py --dp-size 2 --tp-size 8 --dp-size-local 1 --dp-rank-start 1 --dp-address "$D0_IP" --dp-rpc-port 16600 --vllm-start-port 8000
         ```
 
     ###### Start the Proxy
@@ -5746,12 +5516,7 @@ Select the tab that matches your deployment hardware.
     python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py \
         --host "$PROXY_IP" --port 8000 \
         --prefiller-hosts "$P0_IP" --prefiller-ports 8000 \
-        --decoder-hosts "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" \
-            "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" \
-            "$D1_IP" "$D1_IP" "$D1_IP" "$D1_IP" \
-            "$D1_IP" "$D1_IP" "$D1_IP" "$D1_IP" \
-        --decoder-ports 8000 8001 8002 8003 8004 8005 8006 8007 \
-            8000 8001 8002 8003 8004 8005 8006 8007
+        --decoder-hosts "$D0_IP" "$D1_IP" --decoder-ports 8000 8000
     ```
 
 === "A3 series"
@@ -6702,11 +6467,9 @@ Sections 5.1 and 5.2. Global DP includes all nodes within one DP group;
 independent instances are listed per instance. Local DP is the number of
 ranks on one node. Scheduler limits are per engine.
 
-For ordinary PD on 950DT&950PR products, the two independent PP2/TP1/PCP8 Prefill instances use
-four Prefill nodes in total (P0/P1 and P2/P3). The Prefill row below gives
-DP1 and scheduler limits per instance; it does not combine them into a DP2
-group. The single DP16/TP1 Decode group spans D0/D1. Pooling and 1M rows
-refer to their own deployment topologies in Sections 5.1.4 and 5.2.
+For ordinary PD on 950DT&950PR products, one PP2/TP1/PCP8 Prefill instance
+runs on P0/P1 and one DP16/TP1 Decode group runs on D0/D1. See Sections
+5.1.4 and 5.2 for the pooling and 1M topologies.
 
 ### 9.1 Recommended Configurations {: #91-detailed-node-configuration }
 
@@ -6718,14 +6481,14 @@ scheduler limits; do not apply the multi-node rows to those examples.
 | Scenario | Hardware | Role | TP | PCP | Global DP | Local DP | PP | DCP | Max Num Seqs | Max Num Batched Tokens | Max Model Len | Speculative Tokens |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Colocated | 950DT | Shared | 8 | 1 | 1 | 1 | 2 | 1 | 500 | 16384 | 135000 | 5 |
-| Ordinary PD | 950DT&950PR products | Prefill (2 instances) | 1 | 8 | 1 | 1 | 2 | 1 | 500 | 16384 | 135000 | 1 |
+| Ordinary PD | 950DT&950PR products | Prefill | 1 | 8 | 1 | 1 | 2 | 1 | 500 | 16384 | 135000 | 1 |
 | Ordinary PD | 950DT&950PR products | Decode | 1 | 1 | 16 | 8 | 1 | 1 | 60 | 360 | 135000 | 5 |
 | Pooled PD | 950DT&950PR products | Prefill | 1 | 8 | 1 | 1 | 2 | 1 | 500 | 16384 | 135000 | 1 |
 | Pooled PD | 950DT&950PR products | Decode | 1 | 1 | 16 | 8 | 1 | 1 | 60 | 360 | 135000 | 5 |
 | 1M PD | 950DT&950PR products | Prefill | 1 | 8 | 1 | 1 | 2 | 1 | 500 | 16384 | 1048576 | 1 |
 | 1M PD | 950DT&950PR products | Decode | 8 | 1 | 2 | 1 | 1 | 8 | 40 | 240 | 1048576 | 5 |
 | 1M pooled PD | 950DT&950PR products | Prefill | 1 | 8 | 1 | 1 | 2 | 1 | 500 | 16384 | 1048576 | 1 |
-| 1M pooled PD | 950DT&950PR products | Decode | 1 | 1 | 16 | 8 | 1 | 1 | 40 | 240 | 1048576 | 5 |
+| 1M pooled PD | 950DT&950PR products | Decode | 8 | 1 | 2 | 1 | 1 | 8 | 40 | 240 | 1048576 | 5 |
 | Colocated | A3 | Shared | 4 | 1 | 8 | 4 | 1 | 1 | 6 | 4096 | 202752 | 3 |
 | Ordinary PD | A3 | Prefill | 1 | 16 | 1 | 1 | 2 | 1 | 64 | 16384 | 135000 | 1 |
 | Pooled PD | A3 | Prefill | 1 | 16 | 1 | 1 | 2 | 1 | 64 | 16384 | 135000 | 1 |
