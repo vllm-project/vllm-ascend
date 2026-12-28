@@ -347,7 +347,7 @@ jobs:
             -o "$source_dir/$CONFIG_FILE"
           echo "A2_RECIPE_SOURCE_DIR=$source_dir" >> "$GITHUB_ENV"
 
-      - name: Prepare multi-node Recipe
+      - name: Prepare PD Recipe
         if: inputs.run_on_recipe
         env:
           CONFIG_FILE: ${{ inputs.config_file_path }}
@@ -358,7 +358,7 @@ jobs:
           recipe_dir="$LOG_PREFIX/recipe"
           mkdir -p "$recipe_dir/external_dp"
           python3 -c 'import regex, yaml' 2>/dev/null || python3 -m pip install -q regex pyyaml
-          echo "Recipe commands will run in CI image: $CI_IMAGE"
+          echo "Recipe P/D commands will run in CI image: $CI_IMAGE"
           python3 .github/workflows/scripts/nightly_recipe.py \
             "${A2_RECIPE_SOURCE_DIR:-$SOURCE_CONFIG_DIR}/$CONFIG_FILE" "$recipe_dir/$CONFIG_FILE"
           cp tests/e2e/common/multi_node/external_dp/{external_dp_config,runtime}.py "$recipe_dir/external_dp/"

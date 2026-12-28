@@ -2,21 +2,19 @@ from __future__ import annotations
 
 import importlib.util
 import os
-import shlex
 import unittest
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import yaml
 
 from tests.e2e.common.glm53flash_comm_res import comm_resource_signature
 from tests.e2e.common.multi_node.external_dp import runtime
 from tests.e2e.common.multi_node.external_dp.external_dp_config import ExternalDPConfigLoader, RankResolver
-from tests.e2e.common.multi_node.internal_dp import multi_node_config
 
 HELPER = Path(__file__).resolve().parents[3] / ".github/workflows/scripts/nightly_recipe.py"
 SPEC = importlib.util.spec_from_file_location("nightly_recipe", HELPER)
@@ -96,7 +94,7 @@ class TestNightlyRecipe(unittest.TestCase):
             nightly_recipe.apply_render(self.config, self.render)
 
     def test_unsupported_deploy_type_is_rejected(self) -> None:
-        self.config["recipe"]["deploy_type"] = "unknown"
+        self.config["recipe"]["deploy_type"] = "multi_node"
         with self.assertRaisesRegex(ValueError, "not validated"):
             nightly_recipe.apply_render(self.config, self.render)
 
@@ -120,126 +118,6 @@ class TestNightlyRecipe(unittest.TestCase):
         with patch.dict(os.environ, {"SOME_PATH": "/opt/x"}):
             envs = nightly_recipe.recipe_envs({"SOME_OTHER": "$SOME_PATH/lib"})
         self.assertEqual(envs["SOME_OTHER"], "$SOME_PATH/lib")
-
-
-class TestColocatedRecipe(unittest.TestCase):
-    def setUp(self) -> None:
-        self.config: dict[str, Any] = {
-            "model": "org/checkpoint",
-            "test_name": "colocated",
-            "num_nodes": 2,
-            "npu_per_node": 8,
-            "dp_load_balancing": "internal",
-            "benchmarks": {"warmup": {"case_type": "performance"}},
-            "recipe": {
-                "hf_id": "org/example",
-                "hardware": "ascend_910b",
-                "variant": "ascend_w8a8",
-                "deploy_type": "multi_node",
-                "preset": "two_node",
-            },
-        }
-        recipe = self.config["recipe"]
-        common = shlex.split(
-            f"vllm serve {self.config['model']} --served-model-name alias --port 8010 "
-            "--data-parallel-size 2 --data-parallel-size-local 1 --tensor-parallel-size 8 "
-            "--data-parallel-address $HEAD_IP --data-parallel-rpc-port 12321"
-        )
-        self.render: dict[str, Any] = {
-            **recipe,
-            "strategy": "multi_node_dep",
-            "node_count": 2,
-            "env": {"NCCL_SOCKET_IFNAME": "$IFACE_NAME", "HCCL_IF_IP": "$NODE_IP"},
-            "head_argv": [*common, "--api-server-count", "1"],
-            "worker_argvs": [[*common, "--headless", "--data-parallel-start-rank", "1"]],
-        }
-
-    def test_rendered_commands_run_as_internal_dp(self) -> None:
-        self.assertEqual(
-            nightly_recipe.recipe_url(self.config["recipe"]),
-            "https://recipes.vllm.ai/org/example/presets/two_node.json",
-        )
-        effective = nightly_recipe.apply_render(self.config, self.render)
-        self.assertEqual(effective["benchmarks"], self.config["benchmarks"])
-        ips = ["192.0.2.10", "192.0.2.11"]
-        with TemporaryDirectory() as directory:
-            path = Path(directory) / "case.yaml"
-            path.write_text(yaml.safe_dump({**effective, "cluster_hosts": ips}), encoding="utf-8")
-            env = {"LOG_PREFIX": directory, "CONFIG_BASE_PATH": f"{directory}/recipe", "LWS_LEADER_ADDRESS": "leader"}
-            for index, ip in enumerate(ips):
-                with (
-                    patch.dict(os.environ, env),
-                    patch.object(multi_node_config, "resolve_current_node_index", return_value=index),
-                    patch.object(multi_node_config, "get_net_interface", return_value=f"eth{index}"),
-                    patch.object(multi_node_config, "get_available_port", return_value=9000),
-                ):
-                    config = multi_node_config.MultiNodeConfigLoader.from_yaml(str(path))
-                    self.assertEqual(config.envs["TORCH_EXTENSIONS_DIR"], f"/tmp/torch_extensions/internal_dp_{index}")
-                    with patch.dict(os.environ, {"CONFIG_BASE_PATH": "/sit"}):
-                        sit = multi_node_config.MultiNodeConfigLoader.from_yaml(str(path))
-                    self.assertNotIn("TORCH_EXTENSIONS_DIR", sit.envs)
-                argv = shlex.split(config.server_cmd)
-                self.assertEqual(argv[argv.index("--data-parallel-address") + 1], ips[0])
-                self.assertEqual(argv[argv.index("--port") + 1], "8010")
-                self.assertNotIn("--served-model-name", argv)
-                self.assertEqual("--headless" in argv, index == 1)
-                self.assertEqual(config.envs["HCCL_IF_IP"], ip)
-                self.assertEqual(config.envs["NCCL_SOCKET_IFNAME"], f"eth{index}")
-
-    def test_headless_waits_for_preparation_then_rpc(self) -> None:
-        worker = MagicMock(cur_index=1, is_master=False, disagg_cfg=None, master_ip="192.0.2.10")
-        worker.nodes = [MagicMock(headless=False), MagicMock(headless=True)]
-        worker.server_cmd = shlex.join(self.render["worker_argvs"][0])
-        with TemporaryDirectory() as prefix:
-            state = Path(prefix) / "internal_dp_startup"
-            env = {"LOG_PREFIX": prefix, "CONFIG_BASE_PATH": f"{prefix}/recipe", "LWS_LEADER_ADDRESS": "leader"}
-            with (
-                patch.dict(os.environ, env),
-                patch.object(
-                    multi_node_config.socket, "create_connection", side_effect=[ConnectionRefusedError, MagicMock()]
-                ) as connect,
-                patch.object(multi_node_config.time, "sleep") as sleep,
-            ):
-
-                def prepare_leader(_: float) -> None:
-                    if not (state / "ready_0").exists():
-                        connect.assert_not_called()
-                        self.assertTrue((state / "ready_1").exists())
-                        (state / "ready_0").touch()
-
-                sleep.side_effect = prepare_leader
-                with multi_node_config.colocated_startup(worker):
-                    self.assertEqual(connect.call_count, 2)
-                    self.assertEqual(connect.call_args.args[0], ("192.0.2.10", 12321))
-
-    def test_missing_worker_times_out_and_notifies_peer(self) -> None:
-        leader = MagicMock(cur_index=0, is_master=True, disagg_cfg=None)
-        leader.nodes = [MagicMock(headless=False), MagicMock(headless=True)]
-        with TemporaryDirectory() as prefix:
-            env = {"LOG_PREFIX": prefix, "CONFIG_BASE_PATH": f"{prefix}/recipe", "LWS_LEADER_ADDRESS": "leader"}
-            with patch.dict(os.environ, env):
-                with (
-                    self.assertRaisesRegex(TimeoutError, "node 1 preparation"),
-                    multi_node_config.colocated_startup(leader, timeout=0),
-                ):
-                    self.fail("Leader started without a worker")
-                self.assertTrue((Path(prefix) / "internal_dp_startup/failed_0").exists())
-                leader.disagg_cfg = object()
-                with multi_node_config.colocated_startup(leader, timeout=0):
-                    pass
-
-    def test_rejects_mismatched_topology(self) -> None:
-        worker = self.render["worker_argvs"][0]
-        for update in (
-            {"node_count": 3},
-            {"preset": "another"},
-            {"worker_argvs": [worker[:-1] + ["0"]]},
-            {"worker_argvs": [worker + ["--data-parallel-external-lb"]]},
-            {"worker_argvs": [["12322" if arg == "12321" else arg for arg in worker]]},
-            {"worker_argvs": [[arg for arg in worker if arg != "--headless"]]},
-        ):
-            with self.subTest(update=update), self.assertRaises(ValueError):
-                nightly_recipe.apply_render(self.config, {**self.render, **update})
 
 
 class TestNightlyPDRecipe(unittest.TestCase):
