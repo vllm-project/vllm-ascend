@@ -401,3 +401,31 @@ def test_invalid_native_view_is_rejected(changes, message):
     config.kv_cache_tensors[-1] = replace(config.kv_cache_tensors[-1], **changes)
     with pytest.raises(ValueError, match=message):
         _plan(config, _runtime(3, 1), {AttentionSpec: True})
+
+
+@pytest.mark.parametrize(
+    ("window_layers", "buffers", "expected"),
+    [
+        ((78, 58, 59, 60, 55), 4, {5: (1,), 78: (55,)}),
+        # The second layer-78 entry cannot overwrite the first, even with an intervening writer.
+        ((78, 55, 78), 1, {2: (1,), 78: (55,)}),
+    ],
+)
+def test_glm54_window_writers_follow_execution_order(window_layers, buffers, expected):
+    # Each native view pairs an early full-attention layer with a later window.
+    full = [f"model.layers.{i + 1}.attn" for i in range(len(window_layers))]
+    window = [f"model.layers.{layer}.window_{i}" for i, layer in enumerate(window_layers)]
+    spec = AscendMLAAttentionSpec(block_size=2, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
+    config = _native_config([_group(full, spec), _group(window, spec)], num_blocks=1)
+    page = spec.page_size_bytes
+    config.kv_cache_tensors = [
+        KVCacheTensor(size=len(full) * page, layers=[name], offset=i * page, layer_stride=0, block_stride=page)
+        for entries in (full, window)
+        for i, name in enumerate(entries)
+    ]
+    layout = plan_layerwise_cache_reuse(config, _runtime(106, buffers, "glm_loop_text"))
+    assert layout is not None
+    assert layout.prefetch_layer_map == expected
+    assert all(src < layer for layer, sources in layout.prefetch_layer_map.items() for src in sources)
+    if window_layers[0] == window_layers[-1]:
+        assert not any({window[0], window[-1]} <= set(t.layers) for t in layout.kv_cache_tensors)

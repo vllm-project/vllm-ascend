@@ -293,22 +293,15 @@ class LayerwiseCachePlanner:
             slot_bytes = num_blocks * block_stride
             # Rotation slot index -> cache entry names assigned to that slot.
             entries_by_slot: dict[int, list[str]] = {}
-            # Rotation slot index -> last entry assigned per cache group.
-            # The inner dict maps group IDs to (global layer ID, cache entry name).
-            slot_last_entries: dict[int, dict[int, tuple[int, str]]] = {}
+            # A native view can pair a late window with an early full-attention layer.
+            # Check all owners, since pack order need not be monotone within a group.
+            slot_owners: dict[int, set[tuple[int, int]]] = defaultdict(set)
             next_slot = 0
             slot_count = num_shared_buffers
             for pack in packs:
                 for distance in range(slot_count):
                     slot_index = (next_slot + distance) % slot_count
-                    last_entry_by_group = slot_last_entries.get(slot_index, {})
-                    # Keep entries from the same layer and group in separate slots.
-                    # In one slot, both would write KV to the same bytes for a block ID.
-                    if not any(
-                        layer == last_entry_by_group[group_id][0]
-                        for group_id, (layer, _) in pack.items()
-                        if group_id in last_entry_by_group
-                    ):
+                    if not any((group, layer) in slot_owners[slot_index] for group, (layer, _) in pack.items()):
                         break
                 else:
                     slot_index = slot_count
@@ -319,18 +312,21 @@ class LayerwiseCachePlanner:
                     rotation_slot_entries = entries_by_slot[slot_index] = []
                     slot_layouts.append((slot_offset, block_stride, rotation_slot_entries))
                     backing_bytes = slot_offset + slot_bytes
-                last_entry_by_group = slot_last_entries.setdefault(slot_index, {})
                 for group_id, (layer, entry_name) in pack.items():
                     rotation_slot_entries.append(entry_name)
-                    previous_entry = last_entry_by_group.get(group_id)
-                    if previous_entry is not None:
-                        # This group already used the slot. The current layer must wait
-                        # for the previous layer to save its KV before overwriting those bytes.
-                        source_layer, source_entry_name = previous_entry
-                        save_dependencies_by_layer[layer].add(source_layer)
-                        rotated_entry_names.update((source_entry_name, entry_name))
-                    last_entry_by_group[group_id] = (layer, entry_name)
+                    slot_owners[slot_index].add((group_id, layer))
                 next_slot = (slot_index + 1) % slot_count
+
+            # Wait for the preceding writer in execution order, not placement order.
+            for entries in entries_by_slot.values():
+                last_by_group: dict[int, str] = {}
+                for name in sorted(entries, key=self.layer_id_by_entry.__getitem__):
+                    group_id = self.group_id_by_entry[name]
+                    previous = last_by_group.get(group_id)
+                    if previous is not None:
+                        save_dependencies_by_layer[self.layer_id_by_entry[name]].add(self.layer_id_by_entry[previous])
+                        rotated_entry_names.update((previous, name))
+                    last_by_group[group_id] = name
         restore_entries = {}
         kv_cache_tensors: tuple[KVCacheTensor, ...] = ()
         if save_dependencies_by_layer:
@@ -347,6 +343,9 @@ class LayerwiseCachePlanner:
                 )
                 for layer, dependencies in wait_layers_before_overwrite.items():
                     save_dependencies_by_layer[layer].update(dependencies)
+            for layer, sources in save_dependencies_by_layer.items():
+                if any(source >= layer for source in sources):
+                    raise ValueError(f"Invalid KV reuse dependency for layer {layer}: {sorted(sources)}")
             kv_cache_tensors = tuple(
                 KVCacheTensor(
                     size=backing_bytes, layers=entry_names, layer_stride=0, block_stride=block_stride, offset=offset
