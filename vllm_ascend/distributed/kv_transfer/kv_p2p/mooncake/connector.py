@@ -311,6 +311,12 @@ class MooncakePullConnector(MooncakeBaseConnector):
             return _MemFabricPullWorker(vllm_config, str(self.engine_id), kv_cache_config)
         return MooncakePullConnectorWorker(vllm_config, str(self.engine_id), kv_cache_config)
 
+    def wait_for_save(self) -> None:
+        if self.connector_worker is None:
+            return
+        assert isinstance(self.connector_worker, MooncakePullConnectorWorker)
+        self.connector_worker.wait_for_save()
+
 
 class MooncakePushConnector(MooncakeBaseConnector):
     """Layerwise Push facade with role-specific initialization."""
