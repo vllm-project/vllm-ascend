@@ -36,7 +36,7 @@ def mock_parallel_groups(monkeypatch):
     group = SimpleNamespace(rank_in_group=0)
     for name in ("get_pp_group", "get_pcp_group", "get_tp_group"):
         monkeypatch.setattr(gpu_worker, name, lambda: group)
-    if not vllm_version_is("0.35.0"):
+    if not vllm_version_is("0.36.0"):
         from vllm.v1.worker import weight_checker  # type: ignore[import-not-found]
 
         for name in ("get_pp_group", "get_pcp_group", "get_tp_group"):
