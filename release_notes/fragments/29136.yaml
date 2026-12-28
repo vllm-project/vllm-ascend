@@ -1,0 +1,4 @@
+pr: 29136
+entries:
+  - category: performance
+    text: On 310P, Model Runner V2 skips a vocabulary-wide target reduction for random-only MTP batches and reads one host decision per draft acceptance check.
