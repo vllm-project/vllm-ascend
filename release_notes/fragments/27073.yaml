@@ -1,0 +1,8 @@
+pr: 27073
+entries:
+  - category: performance
+    text: >-
+      On A3 with FlashInfer Ascend 0.1.0.dev0 and paged V6, users can enable
+      `qfa_fuse_metadata_v6` in `--additional-config` to reduce INT8 QFA
+      preparation time during prefill and decode. The option defaults to
+      false and requires a build with the A3 cache writer.

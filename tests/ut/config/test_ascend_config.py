@@ -704,6 +704,13 @@ class TestAscendConfig(TestBase):
         self.assertTrue(config.is_sparse_li_c8_layer("model.layers.1.self_attn.indexer.k_cache"))
         self.assertTrue(config.is_sparse_li_c8_layer("model.layers.2.self_attn.indexer.k_cache"))
 
+    def test_qfa_fuse_metadata_v6(self):
+        options = dict(sparse_kv_offload_config=SimpleNamespace(enabled=False))
+        self.assertFalse(AscendConfig(**options).qfa_fuse_metadata_v6)
+        self.assertTrue(AscendConfig(**options, qfa_fuse_metadata_v6=True).qfa_fuse_metadata_v6)
+        with self.assertRaises(ValueError):
+            AscendConfig(**options, qfa_fuse_metadata_v6="invalid")
+
     def test_vllm_independent_subconfigs_are_not_required(self):
         config = AscendConfig(sparse_kv_offload_config=SimpleNamespace(enabled=False))
 
