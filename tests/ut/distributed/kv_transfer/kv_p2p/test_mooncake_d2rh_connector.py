@@ -539,7 +539,10 @@ class TestPrefixFingerprint:
         scheduler.kv_cache_config = SimpleNamespace(hash_block_size=2)
         scheduler.need_truncate = True
         scheduler.pcp_size = scheduler.dcp_size = 1
-        scheduler.group_transfer_info = [SimpleNamespace(is_state_group=False, tokens_per_block=2, blocks_per_window=0)]
+        scheduler.kv_cache_groups = [SimpleNamespace(prefix_cacheable=True)]
+        scheduler.group_transfer_info = [
+            SimpleNamespace(is_state_group=False, tokens_per_block=2, blocks_per_window=0, dcp_sharded=True)
+        ]
         ids = ([7, 8],)
         producer = self._request([b"proof-a"], [1, 2, 3, 4])
         consumer = self._request([b"proof-a", b"unproven"], [1, 2, 3, 4, 5])
@@ -589,6 +592,7 @@ class TestGetNumNewMatchedTokens:
         scheduler.listeningthread = SimpleNamespace(
             ready_lock=threading.Lock(),
             ready_request={"req1"} if ready else set(),
+            failed_requests=set(),
             ready_count={"req1": 1},
         )
         scheduler._state_prefill_token_count = lambda num_prompt_tokens: num_prompt_tokens
@@ -602,6 +606,22 @@ class TestGetNumNewMatchedTokens:
             block_hashes=[b"\x01"],
             prompt_token_ids=list(range(100)),
         )
+
+    @pytest.mark.parametrize("failure", ["eviction", "scale"])
+    def test_retry_replays_when_hop1_cannot_supply_the_requested_range(self, failure):
+        scheduler = self._scheduler(ready=False)
+        scheduler._decode_tp_size = 1
+        scheduler._build_start_pull_params = MagicMock(return_value={})
+        scheduler._send_start_pull = MagicMock(return_value=b"ACK")
+        request = self._request()
+        with patch.object(d2rh, "get_d2rh_zmq_port", return_value=38100):
+            assert scheduler.get_num_new_matched_tokens(request, 32) == (None, False)
+            scheduler.listeningthread.ready_request.add(request.request_id)
+            if failure == "scale":
+                scheduler.listeningthread.failed_requests.add(request.request_id)
+            assert scheduler.get_num_new_matched_tokens(request, 0 if failure == "eviction" else 32) == (0, False)
+            assert scheduler.get_num_new_matched_tokens(request, 32) == (0, False)
+        scheduler._send_start_pull.assert_called_once()
 
     def test_ready_request_returns_remaining_tokens_and_publishes_count(self):
         scheduler = self._scheduler()
@@ -748,6 +768,7 @@ class TestUpdateStateAfterAlloc:
         scheduler.listeningthread = SimpleNamespace(
             ready_lock=threading.Lock(),
             ready_request={"req1"},
+            failed_requests=set(),
             ready_count={"req1": 3},
         )
         request = SimpleNamespace(request_id="req1")
@@ -913,9 +934,12 @@ def test_window_checked_before_host_staging(producer_k, local_hit, source):
     s.pcp_size = s.dcp_size = s._decode_tp_size = 1
     s.need_truncate = True
     s.host_cache_hash_source = source
-    s.group_transfer_info = [SimpleNamespace(is_state_group=False, tokens_per_block=2, blocks_per_window=0)]
+    s.kv_cache_groups = [SimpleNamespace(prefix_cacheable=True)]
+    s.group_transfer_info = [
+        SimpleNamespace(is_state_group=False, tokens_per_block=2, blocks_per_window=0, dcp_sharded=True)
+    ]
     s.all_requests = set()
-    s.listeningthread = SimpleNamespace(ready_lock=threading.Lock(), ready_request=set())
+    s.listeningthread = SimpleNamespace(ready_lock=threading.Lock(), ready_request=set(), failed_requests=set())
     s._build_start_pull_params = lambda rid, params, rank: params.copy()
     sent = []
 
@@ -965,8 +989,11 @@ def test_release_only_pull_acknowledges_each_producer_without_copy():
         group_pulls_by_port=[[], []],
         local_block_ids=[],
     )
-    with patch.object(sender, "_send_done_recv_signal") as done:
-        sender._transfer_kv_cache_all_groups(meta)
+    sender.cpu_kvcache_manager = d2rh.D2RHCPUCacheManager(4)
+    sender.send_pull_done = MagicMock()
+    with patch.object(sender, "_send_done_recv_signal", side_effect=[TimeoutError(), None]) as done:
+        sender._handle_request(meta)
+        sender.send_pull_done.assert_called_once_with("req")
         assert done.call_count == 2
         done.assert_any_call("remote-req", "p-host", 30000, None)
         done.assert_any_call("remote-req", "second", 30001, None)
@@ -974,3 +1001,33 @@ def test_release_only_pull_acknowledges_each_producer_without_copy():
     with patch.object(receiver, "_transfer_staged_kv_cache_all_groups") as transfer:
         receiver._transfer_kv_cache_all_groups(meta)
         transfer.assert_not_called()
+
+
+def test_lookahead_host_keys_exclude_private_state_and_respect_replicated_dcp():
+    scheduler = object.__new__(d2rh.MooncakeConnectorScheduler)
+    scheduler.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=1)
+    scheduler.kv_cache_config = SimpleNamespace(hash_block_size=128)
+    scheduler.pcp_size = 1
+    scheduler.dcp_size = 2
+    scheduler.kv_cache_groups = [SimpleNamespace(prefix_cacheable=value) for value in (False, True, True)]
+    scheduler.group_transfer_info = [
+        SimpleNamespace(is_state_group=False, blocks_per_window=0, tokens_per_block=128, dcp_sharded=flag)
+        for flag in (False, False, True)
+    ]
+    keys = scheduler._d2rh_lookahead_hashes(SimpleNamespace(block_hashes=[b"h"]), ([1], [2], [3]), 129)
+    assert keys[0] == [None]
+    assert keys[1][0] is not None
+    assert keys[2] == [None]
+
+
+def test_release_timeout_discards_unfinished_req_socket():
+    sender = object.__new__(d2rh.D2RHThread)
+    sock = MagicMock()
+    sender._get_remote_socket = MagicMock(return_value=sock)
+    sender._return_remote_socket = MagicMock()
+    sender._recv_from_socket = MagicMock(side_effect=TimeoutError())
+    sender.encoder = d2rh.msgspec.msgpack.Encoder()
+    with patch.object(d2rh, "ensure_zmq_send"), pytest.raises(TimeoutError):
+        sender._send_done_recv_signal("req", "127.0.0.1", 1234)
+    sock.close.assert_called_once_with(linger=0)
+    sender._return_remote_socket.assert_not_called()
