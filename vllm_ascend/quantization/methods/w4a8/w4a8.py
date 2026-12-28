@@ -43,6 +43,7 @@ from vllm_ascend.utils import (
 
 from ..base import AscendLinearScheme, AscendMoEScheme, PreparedLinearInput, QuantType
 from ..registry import register_scheme
+from .gmm_tuning import gmm1_tuning_config, gmm2_tuning_config
 
 ACL_FORMAT_FRACTAL_NZ_C0_16 = 50
 _MODELSLIM_SCALE_BIAS_PARTITIONS = 16
@@ -557,6 +558,7 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             dispose_tensor(mlp_compute_input.hidden_states)
             return hidden_states, out_scale
 
+        num_experts = max(1, group_list.numel())
         hidden_states, swiglu_out_scale = torch.ops._C_ascend.grouped_matmul_swiglu_quant_v2(
             x=hidden_states,
             weight=w1,
@@ -566,6 +568,7 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             weight_assist_matrix=bias1,
             dequant_mode=0,
             group_list_type=group_list_type,
+            tuning_config=gmm1_tuning_config(hidden_states.shape[0], num_experts),
             swiglu_limit=mlp_compute_input.swiglu_limit,
         )
         dispose_tensor(mlp_compute_input.hidden_states)
@@ -608,6 +611,7 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         _, _, w2, w2_scale = self._get_mlp_weights(mlp_compute_input.layer)
         _, bias2 = self._get_mlp_scale_bias(mlp_compute_input.layer)
         group_list, group_list_type = self._maybe_convert_group_list(mlp_compute_input)
+        num_experts = max(1, group_list.numel())
         return torch_npu.npu_grouped_matmul(
             x=[hidden_states],
             weight=w2,
@@ -619,6 +623,7 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             group_type=0,
             group_list=group_list,
             output_dtype=torch.bfloat16,
+            tuning_config=gmm2_tuning_config(hidden_states.shape[0], num_experts),
         )[0]
 
     def process_weights_after_loading_modelslim(self, layer):
