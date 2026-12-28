@@ -336,14 +336,14 @@ def test_native_replay_refreshes_qsa_tables(monkeypatch):
             batch.seq_lens_np[0] = seq
             batch.seq_lens[0] = seq
             state.prepare_attn(batch, CUDAGraphMode.FULL, tables, None, groups, None)
-            assert state.uses_captured_rotary_inputs
+            assert state.skip_runner_mrope_slices
             assert pos.item() == seq - 1
         assert prepare.call_count == 2
         assert slot.item() == 9
 
         state.prepare_attn(batch, CUDAGraphMode.NONE, tables, None, groups, None)
         assert prepare.call_args.args[5] is groups
-        assert not state.uses_captured_rotary_inputs
+        assert not state.skip_runner_mrope_slices
         assert main.qsa_310_decode_inputs.use_native
     assert state._native_replay_layout(groups[:-2]) is None
     assert state._native_replay_layout([groups[0], groups[1] * 2, *groups[2:]]) is None
@@ -645,7 +645,6 @@ def test_enforced_eager_preserves_prefill_flags(monkeypatch, initial_limit):
 
     with patch.object(AscendQwen4ExpModelState, "__init__", init):
         state = AscendQwen4Exp310ModelState(config, None, None, torch.device("cpu"))
-    assert not state.qsa_prepared_input_adapter.prepare_rope_rows
     assert state.rope_state.position_limit == 24
     assert state._allow_native_qsa is (initial_limit == 1024)
     config.model_config.max_model_len = 1024

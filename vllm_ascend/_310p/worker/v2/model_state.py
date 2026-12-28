@@ -130,8 +130,8 @@ class _Ascend310PModelStateMixin:
             input_batch.num_tokens_after_padding,
         )
         positions = self.rope_state.get_positions(input_batch.num_tokens_after_padding)
-        # Qwen4 native replay consumes positions directly in the captured QSA graph.
-        if self.model_config.uses_mrope and not getattr(self, "uses_captured_rotary_inputs", False):
+        # Qwen4 native replay uses the QSA adapter instead of the runner-wide slices.
+        if self.model_config.uses_mrope and not getattr(self, "skip_runner_mrope_slices", False):
             prepare_mrope_cos_sin_slices_from_runner(self, positions)
         return {"positions": positions}
 

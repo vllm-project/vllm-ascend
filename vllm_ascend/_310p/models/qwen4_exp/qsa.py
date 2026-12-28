@@ -38,24 +38,6 @@ def use_native_qsa(vllm_config, layers=()):
     )
 
 
-def fp16_construction_config(config):
-    """Pass upstream's BF16 construction check without mutating the runtime config."""
-    from copy import copy
-
-    result = copy(config)
-    result.model_config = copy(config.model_config)
-    result.model_config.dtype = torch.bfloat16
-    return result
-
-
-def restore_fp16_cache_dtypes(layer):
-    layer.kv_cache_torch_dtype = torch.float16
-    if layer._needs_indexer_cache:
-        layer.indexer.indexer_dtype = torch.float16
-        layer.indexer.raw_key_cache.dtype = torch.float16
-        layer.indexer.compressed_key_cache.dtype = torch.float16
-
-
 def configure_paged_qsa(self, vllm_config):
     self._indexer_budget = vllm_config.model_config.hf_text_config.indexer_budget
     speculative = vllm_config.speculative_config

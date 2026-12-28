@@ -41,6 +41,7 @@ def _make_vllm_config(**overrides):
             prefill_context_parallel_size=1,
             enable_expert_parallel=False,
         ),
+        attention_config=SimpleNamespace(hisparse_config=None),
         cache_config=SimpleNamespace(enable_prefix_caching=False),
         speculative_config=None,
         kv_transfer_config=None,
@@ -110,6 +111,12 @@ def test_config_accepts_prefix_caching() -> None:
     config = _make_vllm_config()
     config.cache_config.enable_prefix_caching = True
     NPUModelRunner310V2._validate_config(config)
+
+
+def test_config_rejects_hisparse():
+    config = _make_vllm_config(attention_config=SimpleNamespace(hisparse_config={}))
+    with pytest.raises(NotImplementedError, match="HiSparse"):
+        NPUModelRunner310V2._validate_config(config)
 
 
 def test_config_accepts_tensor_parallelism() -> None:

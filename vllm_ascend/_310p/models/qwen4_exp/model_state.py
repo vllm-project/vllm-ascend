@@ -18,7 +18,6 @@ class AscendQwen4Exp310ModelState(QSAPageState, PLEHistory, AscendQwen4ExpModelS
 
     def __init__(self, vllm_config, model, encoder_cache, device):
         super().__init__(vllm_config, model, encoder_cache, device)
-        self.qsa_prepared_input_adapter.prepare_rope_rows = False
         layers = self.qsa_prepared_input_adapter._layers
         if self.rope_state is not None and layers:
             self.rope_state.position_limit = min(
@@ -52,7 +51,6 @@ class AscendQwen4Exp310ModelState(QSAPageState, PLEHistory, AscendQwen4ExpModelS
     _graph_ple_layers = ()
     _use_native_qsa_decode = False
     _qsa_rows = None
-    uses_captured_rotary_inputs = False
 
     def _resolve_qsa_backend(self):
         config = self.vllm_config
@@ -145,7 +143,7 @@ class AscendQwen4Exp310ModelState(QSAPageState, PLEHistory, AscendQwen4ExpModelS
         if active:
             self._validate_shared_qsa_cache_groups(kv_cache_config)
         groups, tables = self._decode_tables(batch, attn_groups, replay, for_capture)
-        self.uses_captured_rotary_inputs = replay and tables is not None
+        self.skip_runner_mrope_slices = replay and tables is not None
         metadata = super().prepare_attn(
             batch,
             cudagraph_mode,

@@ -91,7 +91,10 @@ class TestAscendW8A8DynamicLinearMethod310(TestBase):
     @patch("torch_npu.npu_quant_matmul")
     def test_reuse_qsa_activation(self, matmul, quant):
         from vllm_ascend._310p.models.qwen4_exp.qsa_sparse import _input_rows
-        from vllm_ascend.models.qwen4_exp.qsa_projection_quant import prepare_qsa_dynamic_quant
+        from vllm_ascend.models.qwen4_exp.qsa_projection_quant import (
+            can_share_qsa_quant_input,
+            prepare_qsa_dynamic_quant,
+        )
         from vllm_ascend.ops.linear import AscendQKVParallelLinear
 
         x = torch.randn(5, 128, dtype=torch.float16)
@@ -103,7 +106,11 @@ class TestAscendW8A8DynamicLinearMethod310(TestBase):
         main.weight, main.weight_scale = side.weight, side.weight_scale
         main.quant_method = MagicMock(quant_method=self.method)
         self.assertIsNone(self.method.prepare_input_for_overlap(side, x))
-        self.assertIsNone(self.method.prepare_input_for_overlap(main, x.t()))
+        self.assertIsNone(self.method.prepare_input_for_overlap(main, x[0]))
+        self.assertTrue(can_share_qsa_quant_input(x, torch.float16))
+        self.assertFalse(can_share_qsa_quant_input(x.t(), torch.float16))
+        self.assertFalse(can_share_qsa_quant_input(x[:0], torch.float16))
+        self.assertFalse(can_share_qsa_quant_input(x, torch.bfloat16))
         prepared = prepare_qsa_dynamic_quant(main, x)
         self.method.apply(main, prepared)
         self.method.apply(side, _input_rows(prepared, slice(2, 4)))

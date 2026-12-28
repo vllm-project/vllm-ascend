@@ -208,12 +208,7 @@ class AscendW8A8DynamicLinearMethod310(AscendW8A8Linear310pScheme):
         from vllm_ascend.ops.linear import AscendQKVParallelLinear
 
         # Keep unrelated projections (including shared experts) on their own path.
-        if (
-            type(layer) is not AscendQKVParallelLinear
-            or x.ndim != 2
-            or x.dtype != torch.float16
-            or not x.is_contiguous()
-        ):
+        if type(layer) is not AscendQKVParallelLinear or x.ndim != 2:
             return None
         values, scale = torch_npu.npu_dynamic_quant(x)
         return PreparedLinearInput(values, scale, x.dtype)

@@ -76,14 +76,15 @@ class _Qwen4ExpPreparedRotaryEmbedding(torch.nn.Module):
     ) -> bool:
         from vllm.triton_utils import HAS_TRITON
 
+        if not HAS_TRITON and not use_qwen4_compatibility_backend():
+            return False
         prepared = self._prepared_cos_sin
-        if not HAS_TRITON or prepared is None or key is None or offsets is not None:
+        if prepared is None or key is None or offsets is not None:
             return False
         if positions.ndim not in (1, 2):
             return False
         if positions.ndim == 2 and (
-            not getattr(self.delegate, "mrope_interleaved", False)
-            or getattr(self.delegate, "mrope_section", None) is None
+            not getattr(self.delegate, "mrope_interleaved", False) or not getattr(self.delegate, "mrope_section", None)
         ):
             return False
         expected_shape = (*positions.shape, self.delegate.cos_sin_cache.shape[-1])
@@ -145,11 +146,13 @@ class _Qwen4ExpPreparedRotaryEmbedding(torch.nn.Module):
         key: torch.Tensor | None = None,
         offsets: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        can_use_prepared = self._can_use_prepared(positions, query, key, offsets)
         if use_qwen4_compatibility_backend():
-            from vllm_ascend._310p.models.qwen4_exp.rope import apply_prepared_rope
+            from vllm_ascend._310p.models.qwen4_exp.rope import apply_310p_rope
 
-            return apply_prepared_rope(self.delegate, positions, query, key, offsets)
-        if self._can_use_prepared(positions, query, key, offsets):
+            rows = self._prepared_cos_sin if can_use_prepared else None
+            return apply_310p_rope(self.delegate, positions, query, key, offsets, rows)
+        if can_use_prepared:
             if key is None:
                 raise RuntimeError("Qwen4Exp prepared RoPE requires a key tensor")
             return self._forward_prepared(positions, query, key)
@@ -163,9 +166,11 @@ class Qwen4ExpPreparedInputAdapter:
 
     def __init__(self, layers: Iterable[torch.nn.Module], *, max_num_tokens: int) -> None:
         self._max_num_tokens = max_num_tokens
-        self.prepare_rope_rows = True
         self._layers: tuple[Any, ...] = ()
         self._rope_buffers: dict[tuple[int, tuple[int, ...], torch.dtype, torch.device], torch.Tensor] = {}
+        self._rope_bindings: list[tuple[Any, Any, torch.Tensor, torch.Tensor]] = []
+        self._rope_gathers: list[tuple[torch.Tensor, torch.Tensor]] = []
+        self._rope_shape: torch.Size | None = None
         self._graph_query_offsets: dict[tuple[torch.device, int, int], torch.Tensor] = {}
         self._metadata_buffers: dict[tuple[object, ...], torch.Tensor] = {}
         self.register_layers(layers)
@@ -177,6 +182,7 @@ class Qwen4ExpPreparedInputAdapter:
         if not added:
             return
         self._layers = (*self._layers, *added)
+        self._rope_shape = None
         for layer in added:
             layer.is_mtp_qsa = is_draft or getattr(layer, "is_mtp_qsa", False) or layer.layer_name.startswith("mtp.")
             rotary = layer.rotary_emb
@@ -202,45 +208,63 @@ class Qwen4ExpPreparedInputAdapter:
             raise ValueError("QSA positions must be one- or two-dimensional")
         if not 0 <= num_tokens <= positions.shape[-1]:
             raise ValueError(f"Invalid QSA token count {num_tokens} for position length {positions.shape[-1]}")
-        # 310P applies RoPE from the original table, including in graph replay.
-        if not self.prepare_rope_rows:
-            return
         positions = positions[..., :num_tokens]
+        # Only the bindings are reusable. Positions change even on consecutive
+        # replays of the same graph, so always refresh each distinct table.
+        if self._rope_shape != positions.shape or any(
+            layer.rotary_emb is not rotary
+            or rotary.cos_sin_cache is not cache
+            or layer.q_norm.weight.dtype != buffer.dtype
+            or layer.q_norm.weight.device != buffer.device
+            for layer, rotary, cache, buffer in self._rope_bindings
+        ):
+            self._bind_rope_rows(positions)
+
+        for cache, rows in self._rope_gathers:
+            indices = positions.clamp(0, cache.shape[0] - 1).reshape(-1)
+            if cache.dtype == rows.dtype and cache.device == rows.device:
+                torch.index_select(cache, 0, indices, out=rows)
+            else:
+                rows.copy_(cache[indices])
+
+    def _bind_rope_rows(self, positions: torch.Tensor) -> None:
         prepared_by_cache: dict[tuple[object, ...], torch.Tensor] = {}
+        bindings = []
+        gathers = []
         layout = tuple(positions.shape[:-1])
         for layer in self._layers:
-            if getattr(layer, "is_mtp_qsa", False) or layer.layer_name.startswith("mtp."):
+            if layer.is_mtp_qsa:
                 continue
-            cache = layer.rotary_emb.cos_sin_cache
+            rotary = layer.rotary_emb
+            cache = rotary.cos_sin_cache
             weight = layer.q_norm.weight
             cache_key = (cache.data_ptr(), (*layout, cache.shape[-1]), weight.dtype, weight.device)
             buffer = prepared_by_cache.get(cache_key)
             if buffer is None:
                 storage = self._rope_buffers.get(cache_key)
                 if storage is None:
-                    # MRV2 prepares dummy inputs before entering ACL graph capture
-                    # and live inputs before replay, so storage lives outside the graph pool.
+                    # Keep addresses stable across capture, replay and batch size changes.
                     storage = weight.new_empty((math.prod(layout) * self._max_num_tokens, cache.shape[-1]))
                     self._rope_buffers[cache_key] = storage
-                # Pack the axes into consecutive rows so short batches keep the
-                # captured address and contiguous strides without padding gaps.
                 rows = storage[: positions.numel()]
-                indices = positions.clamp(0, cache.shape[0] - 1).reshape(-1)
                 # index_select can resize a mismatched out tensor and invalidate the captured address.
-                expected_shape = (indices.numel(), *cache.shape[1:])
+                expected_shape = (positions.numel(), *cache.shape[1:])
                 if rows.shape != expected_shape:
                     raise RuntimeError(f"QSA RoPE gather shape mismatch: expected {expected_shape}, got {rows.shape}")
-                if cache.dtype == rows.dtype and cache.device == rows.device:
-                    torch.index_select(cache, 0, indices, out=rows)
-                else:
-                    rows.copy_(cache[indices])
+                gathers.append((cache, rows))
                 buffer = rows.view(*positions.shape, cache.shape[-1])
                 torch._dynamo.maybe_mark_dynamic(buffer, positions.ndim - 1)
                 prepared_by_cache[cache_key] = buffer
-            if isinstance(layer.rotary_emb, _Qwen4ExpPreparedRotaryEmbedding):
-                layer.rotary_emb.set_prepared_cos_sin(buffer)
+            bindings.append((layer, rotary, cache, buffer))
+
+        for layer, rotary, _, buffer in bindings:
+            if isinstance(rotary, _Qwen4ExpPreparedRotaryEmbedding):
+                rotary.set_prepared_cos_sin(buffer)
             else:
                 layer._qsa_prepared_cos_sin = buffer
+        self._rope_bindings = bindings
+        self._rope_gathers = gathers
+        self._rope_shape = positions.shape
 
     def prepare_attention_metadata(
         self,

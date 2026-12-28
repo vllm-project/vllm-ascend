@@ -196,6 +196,8 @@ class NPUModelRunner310V2(NPUModelRunner):
         model_config = vllm_config.model_config
         # Qwen3-VL (multimodal + MRoPE) and Qwen3.5 (hybrid + GDN + MRoPE) are
         # in scope for 310P MRv2. MLA / sleep remain unsupported.
+        if vllm_config.attention_config.hisparse_config is not None:
+            raise NotImplementedError("HiSparse is not supported by model runner v2 on 310P.")
         if model_config.use_mla:
             raise NotImplementedError("MLA is not supported by model runner v2 on 310P.")
         if getattr(model_config, "enable_sleep_mode", False):

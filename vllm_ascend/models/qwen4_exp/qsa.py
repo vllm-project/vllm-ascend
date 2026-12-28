@@ -502,10 +502,7 @@ def apply_qsa_rope(
     if use_qwen4_compatibility_backend() and positions.ndim == 2 and getattr(rotary_emb, "mrope_interleaved", False):
         from vllm_ascend._310p.models.qwen4_exp.rope import interleaved_rope_table
 
-        schedule = None
-        if is_forward_context_available() and torch.npu.is_current_stream_capturing():
-            schedule = vars(get_forward_context()).setdefault("_qsa_310p_rope", {})
-        cos_sin = interleaved_rope_table(positions, cache, sections, schedule)
+        cos_sin = interleaved_rope_table(cache, sections, positions)
         return _apply_qsa_rotary(rotary_emb, tensor, *cos_sin.chunk(2, dim=-1))
 
     safe_positions = positions.clamp(0, cache.shape[0] - 1).contiguous()
@@ -2426,12 +2423,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             raise NotImplementedError("Qwen4Exp QSA INT8 C8 requires prefill context parallel size 1")
 
         use_310p_fp16 = use_qwen4_compatibility_backend() and vllm_config.model_config.dtype == torch.float16
-        if use_310p_fp16:
-            from vllm_ascend._310p.models.qwen4_exp.qsa import fp16_construction_config, restore_fp16_cache_dtypes
-
-            construction_config = fp16_construction_config(vllm_config)
-        else:
-            construction_config = copy(vllm_config) if kv_format.is_mx or use_pcp else vllm_config
+        construction_config = copy(vllm_config) if kv_format.is_mx or use_pcp else vllm_config
         if use_pcp:
             construction_config.parallel_config = copy(vllm_config.parallel_config)
             construction_config.parallel_config.prefill_context_parallel_size = 1
@@ -2462,17 +2454,13 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         # their independent projections.
         self._reuse_quant_310p = (
             use_310p_fp16
-            and getattr(self, "_needs_indexer_cache", False)
+            and self._needs_indexer_cache
             and not self.is_mtp_qsa
-            and not hisparse
-            and self.attn_output_gate
-            and getattr(vllm_config, "lora_config", None) is None
+            and vllm_config.lora_config is None
             and can_reuse_qsa_dynamic_quant(self.qkv_proj, self.indexer.index_qk_proj, on_310p=True)
         )
         self.qsa_kv_format = kv_format
         self.indexer.configure_cache_format(indexer_format)
-        if use_310p_fp16:
-            restore_fp16_cache_dtypes(self)
         parallel = vllm_config.parallel_config
         kv_role = getattr(getattr(vllm_config, "kv_transfer_config", None), "kv_role", None)
         self.indexer.qli_read64_prefill = kv_role == "kv_producer"
@@ -2592,13 +2580,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             or getattr(self.indexer, "qsa_indexer_format", QSAIndexerFormat.BF16) is not QSAIndexerFormat.BF16
         ):
             return super().forward(positions, hidden_states)
-        reuse_quant_310p = (
-            getattr(self, "_reuse_quant_310p", False)
-            and hidden_states.ndim == 2
-            and hidden_states.dtype == torch.float16
-            and hidden_states.is_contiguous()
-            and hidden_states.numel() > 0
-        )
+        reuse_quant_310p = getattr(self, "_reuse_quant_310p", False)
         projection_eligible = (
             reuse_quant_310p
             or self.fuse_indexer_projection
@@ -2608,7 +2590,8 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             self.hisparse_cache is not None
             or not self.attn_output_gate
             or hidden_states.device.type != "npu"
-            or (not reuse_quant_310p and (not use_qsa_hotpath() or not can_share_qsa_quant_input(hidden_states)))
+            or not (reuse_quant_310p or use_qsa_hotpath())
+            or not can_share_qsa_quant_input(hidden_states, torch.float16 if reuse_quant_310p else torch.bfloat16)
             or not projection_eligible
         ):
             return super().forward(positions, hidden_states)

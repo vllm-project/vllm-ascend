@@ -17,7 +17,6 @@ from vllm_ascend._310p.models.qwen4_exp.native_decode_schedule import (
 from vllm_ascend._310p.models.qwen4_exp.native_qsa_prepare import axis_masks, native_slots, rope_schedule
 from vllm_ascend._310p.models.qwen4_exp.ple import Ascend310PNGramEmbedding
 from vllm_ascend._310p.models.qwen4_exp.ple_embedding import Ascend310PPLEHostEmbedding
-from vllm_ascend._310p.models.qwen4_exp.qsa import fp16_construction_config, restore_fp16_cache_dtypes
 from vllm_ascend._310p.models.qwen4_exp.qsa_inputs import QSADecodeBatch, QSADecodeRow, TorchKVSelection
 from vllm_ascend._310p.models.qwen4_exp.qsa_native import expand_group_pages, native_decode, repacked_page_map
 
@@ -208,8 +207,8 @@ def test_interleaved_rope_reuse_is_scoped_to_capture(monkeypatch):
 
     ctx = SimpleNamespace()
     monkeypatch.setattr(qsa, "use_qwen4_compatibility_backend", lambda: True)
-    monkeypatch.setattr(qsa, "is_forward_context_available", lambda: True)
-    monkeypatch.setattr(qsa, "get_forward_context", lambda: ctx)
+    monkeypatch.setattr(rope, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(rope, "get_forward_context", lambda: ctx)
     monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False)
     table = torch.arange(32, dtype=torch.float32).reshape(4, 8)
     rotary = SimpleNamespace(
@@ -633,18 +632,6 @@ def test_repacked_pages_preserve_request_boundaries(count):
     torch.testing.assert_close(packed[:, :count], pages)
     assert (packed[:, count:] == pages[:, -1:]).all()
     assert torch.equal(table, torch.arange(3 * stride).view(3, -1)[:, : table.shape[1]])
-
-
-def test_fp16_config_does_not_change_runtime_dtype():
-    cfg = SimpleNamespace(model_config=SimpleNamespace(dtype=torch.float16))
-    construction = fp16_construction_config(cfg)
-    assert construction.model_config.dtype == torch.bfloat16
-    assert cfg.model_config.dtype == torch.float16
-    indexer = SimpleNamespace(raw_key_cache=SimpleNamespace(), compressed_key_cache=SimpleNamespace())
-    layer = SimpleNamespace(_needs_indexer_cache=True, indexer=indexer)
-    restore_fp16_cache_dtypes(layer)
-    assert layer.kv_cache_torch_dtype == indexer.indexer_dtype == torch.float16
-    assert indexer.raw_key_cache.dtype == indexer.compressed_key_cache.dtype == torch.float16
 
 
 @pytest.mark.parametrize("rows", [1023, 1024, 1025])

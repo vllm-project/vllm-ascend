@@ -1,33 +1,32 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import torch
+from vllm.forward_context import get_forward_context, is_forward_context_available
 
 from .native_qsa_prepare import axis_masks, rope_schedule
 
 
-def interleaved_rope_table(positions, cache, sections, schedule=None):
-    """Reuse the gather and axis selection within a single captured forward."""
-    if schedule is not None:
+def interleaved_rope_table(cache, sections, positions=None):
+    """Main Q/K supply prepared rows. Indexer positions can refer to earlier groups."""
+    schedule = None
+    if is_forward_context_available() and torch.npu.is_current_stream_capturing():
+        from vllm_ascend.models.qwen4_exp.input_adapter import _tensor_storage_signature
+
+        schedule = vars(get_forward_context()).setdefault("_qsa_310p_rope", {})
         key = (
-            positions.data_ptr(),
-            positions.shape,
-            positions.stride(),
-            positions.dtype,
-            cache.data_ptr(),
-            cache.shape,
-            cache.stride(),
-            cache.dtype,
+            _tensor_storage_signature(cache),
+            _tensor_storage_signature(positions) if positions is not None else None,
             tuple(sections),
         )
         if key in schedule:
             return schedule[key][0]
 
-    cos_sin = cache[positions.clamp(0, cache.shape[0] - 1).contiguous()]
+    rows = cache if positions is None else cache[positions.clamp(0, cache.shape[0] - 1).contiguous()]
     if schedule is None:
-        return merge_interleaved_mrope(cos_sin, sections, positions.device)
+        return merge_interleaved_mrope(rows, sections, cache.device)
 
     with rope_schedule(schedule):
-        table = merge_interleaved_mrope(cos_sin, sections, positions.device)
+        table = merge_interleaved_mrope(rows, sections, cache.device)
     # Keep both source views alive so their addresses cannot be recycled during capture.
     schedule[key] = table, positions, cache
     return table
@@ -41,17 +40,23 @@ def merge_interleaved_mrope(cos_sin, sections, device):
     return cos_sin
 
 
-def apply_prepared_rope(delegate, positions, query, key, offsets):
-    from vllm_ascend.models.qwen4_exp.qsa import apply_qsa_rope
+def apply_310p_rope(delegate, positions, query, key, offsets, rows):
+    from vllm_ascend.models.qwen4_exp.qsa import _apply_qsa_rotary, apply_qsa_rope
 
-    if offsets is not None:
-        positions = positions + offsets
-    if positions.ndim == 2 and not getattr(delegate, "mrope_section", None):
-        # Text-only RoPE may be constructed without an MRoPE section.
-        positions = positions[0]
-    head_size = delegate.head_size
-    q = apply_qsa_rope(delegate, positions, query.unflatten(-1, (-1, head_size))).reshape_as(query)
-    k = None
-    if key is not None:
-        k = apply_qsa_rope(delegate, positions, key.unflatten(-1, (-1, head_size))).reshape_as(key)
-    return q, k
+    if rows is not None:
+        if positions.ndim == 2:
+            rows = interleaved_rope_table(rows, delegate.mrope_section)
+        cos, sin = rows.chunk(2, dim=-1)
+    else:
+        if offsets is not None:
+            positions = positions + offsets
+        if positions.ndim == 2 and not getattr(delegate, "mrope_section", None):
+            positions = positions[0]
+
+    def rotate(x):
+        heads = x.unflatten(-1, (-1, delegate.head_size))
+        if rows is None:
+            return apply_qsa_rope(delegate, positions, heads).reshape_as(x)
+        return _apply_qsa_rotary(delegate, heads, cos, sin).reshape_as(x)
+
+    return rotate(query), rotate(key) if key is not None else None

@@ -103,11 +103,11 @@ def can_fuse_qsa_mxfp8_qkv_indexer_projection(main, side) -> bool:
     return True
 
 
-def can_share_qsa_quant_input(hidden_states: torch.Tensor) -> bool:
+def can_share_qsa_quant_input(hidden_states: torch.Tensor, dtype: torch.dtype = torch.bfloat16) -> bool:
     return (
         hidden_states.ndim == 2
         and hidden_states.numel() > 0
-        and hidden_states.dtype == torch.bfloat16
+        and hidden_states.dtype == dtype
         and hidden_states.is_contiguous()
     )
 
