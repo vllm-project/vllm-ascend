@@ -249,10 +249,6 @@ def test_union_schedule_reuses_gbsa_metadata_config(builder, monkeypatch, spec, 
         builder.prepare_step_metadata(metadata, list(layers), sum(lengths), set())
 
         prepared = main.qsa_request_plan.prepared_union_batches[0]
-        if fmt is QSAKVCacheFormat.MXFP4_C4:
-            schedule.assert_not_called()
-            assert prepared.gbsa_metadata is None
-            continue
         assert resolve.call_count == len(layers)
         assert schedule.call_count == step
         assert prepared.gbsa_metadata is schedule.return_value
@@ -281,16 +277,17 @@ def test_union_schedule_rejects_mixed_formats(second_format):
 
 
 @pytest.mark.parametrize(
-    ("dtype", "mode", "has_prepared_metadata", "reuse"),
+    ("dtype", "mode", "reuse"),
     [
-        (torch.bfloat16, 0, True, True),
-        (torch.int8, 7, True, True),
-        (torch.float8_e4m3fn, 6, True, True),
-        (torch.int8, 7, False, False),
-        (torch.uint8, 4, True, False),
+        (torch.bfloat16, 0, True),
+        (torch.int8, 7, True),
+        (torch.float8_e4m3fn, 6, True),
+        (torch.uint8, 4, True),
+        (torch.int8, 7, False),
+        (torch.uint8, 4, False),
     ],
 )
-def test_union_schedule_keeps_layer_counts(monkeypatch, dtype, mode, has_prepared_metadata, reuse):
+def test_union_schedule_keeps_layer_counts(monkeypatch, dtype, mode, reuse):
     query = torch.empty(8, 4, 256, dtype=torch.bfloat16)
     cache = torch.empty(1, 128, 1, 128 if mode == 4 else 256, dtype=dtype)
     scales = None
@@ -319,7 +316,7 @@ def test_union_schedule_keeps_layer_counts(monkeypatch, dtype, mode, has_prepare
             torch.tensor([[0]]),
             output,
             max_query_length=8,
-            prepared_metadata=shared if has_prepared_metadata else None,
+            prepared_metadata=shared if reuse else None,
             scales=scales,
         )
         args, kwargs = ops.generic_block_sparse_attention.call_args
