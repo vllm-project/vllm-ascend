@@ -3,6 +3,7 @@
 
 """Tests for online quantization of Ascend draft LM heads."""
 
+import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -58,22 +59,26 @@ def _profile(family):
     return SimpleNamespace(device_adaptor_family=family)
 
 
+def test_quantization_plugin_skips_online_import_on_cpu(monkeypatch):
+    monkeypatch.setattr(current_platform, "device_type", "cpu")
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.layers.quantization.online.base", None)
+    vllm_ascend.register_quantization()
+
+
 @pytest.mark.skipif(not hasattr(OnlineQuantizationConfig, "for_draft_lm_head"), reason="Requires vLLM #67908")
 def test_npu_plugin_registers_draft_config():
     from vllm.model_executor.layers.quantization.online.lm_head import lm_head_quant_config
 
     with (
         patch.dict(_CUSTOMIZED_METHOD_TO_QUANT_CONFIG),
-        patch.object(vllm_ascend, "_GLOBAL_PATCH_APPLIED", False),
         patch.object(current_platform, "device_type", "npu"),
-        patch("vllm_ascend.utils.adapt_patch"),
         patch(
             "vllm_ascend.quantization.draft_lm_head.get_current_hardware_profile",
             return_value=_profile(DeviceAdaptorFamily.STANDARD),
         ),
     ):
         _CUSTOMIZED_METHOD_TO_QUANT_CONFIG.pop("online", None)
-        vllm_ascend._ensure_global_patch()
+        vllm_ascend.register_quantization()
         assert get_quantization_config("online") is AscendOnlineQuantizationConfig
         spec = QuantizationConfigArgs(draft_lm_head="int8").draft_lm_head
         method = lm_head_quant_config(spec).get_quant_method(torch.nn.Module(), "lm_head")

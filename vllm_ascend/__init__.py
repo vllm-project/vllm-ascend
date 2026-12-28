@@ -66,16 +66,6 @@ def _ensure_global_patch():
     from vllm_ascend.utils import adapt_patch
 
     adapt_patch(is_global_patch=True)
-
-    from vllm.model_executor.layers.quantization import register_quantization_config
-    from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
-    from vllm.platforms import current_platform
-
-    # General plugins are loaded in workers as well as the launcher.
-    if current_platform.device_type == "npu" and hasattr(OnlineQuantizationConfig, "for_draft_lm_head"):
-        from vllm_ascend.quantization.draft_lm_head import AscendOnlineQuantizationConfig
-
-        register_quantization_config("online")(AscendOnlineQuantizationConfig)
     _GLOBAL_PATCH_APPLIED = True
 
 
@@ -125,6 +115,24 @@ def register_model():
     from .models import register_model
 
     register_model()
+
+
+def register_quantization():
+    """Register the Ascend online quantization config on NPU."""
+    from vllm.platforms import current_platform
+
+    if current_platform.device_type != "npu":
+        return
+
+    from vllm.model_executor.layers.quantization import register_quantization_config
+    from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
+
+    if not hasattr(OnlineQuantizationConfig, "for_draft_lm_head"):
+        return
+
+    from vllm_ascend.quantization.draft_lm_head import AscendOnlineQuantizationConfig
+
+    register_quantization_config("online")(AscendOnlineQuantizationConfig)
 
 
 import vllm_ascend.logger  # noqa: E402, F401
