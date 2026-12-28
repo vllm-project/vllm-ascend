@@ -2,6 +2,6 @@ pr: 28902
 entries:
   - category: performance
     text: >-
-      Compare per-layer cache contents and model outputs on NPU. Measure peak memory,
-      packing cost and launch counts for full and sparse mappings. No speedup is
-      claimed for a particular stack implementation.
+      Qwen3 DFlash skips key normalization and rotary embedding for layers without a
+      cache update. It reserves space for normalized keys only for the layers being
+      updated.

@@ -54,9 +54,11 @@ def precompute_and_store_context_kv(
     if not active:
         return
 
-    # Pack the normalized keys in one stack instead of a separate slice
-    # copy per layer. Keep the fused RoPE call in layer-major order.
-    normalized = torch.stack([self.layers[i].self_attn.k_norm(all_k[i]) for i in active])
+    # Keep one layer's norm result live at a time. Match the projection
+    # dtype and the layer-major order expected by the fused RoPE call.
+    normalized = all_k.new_empty((len(active), num_ctx, nkv, hd))
+    for packed_idx, i in enumerate(active):
+        normalized[packed_idx] = self.layers[i].self_attn.k_norm(all_k[i])
     all_k_flat = normalized.view(len(active) * num_ctx, kv)
     positions_repeated = context_positions.repeat(len(active))
     all_k_flat, _ = self.layers[0].self_attn.rotary_emb(positions_repeated, all_k_flat, None)

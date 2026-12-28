@@ -27,19 +27,22 @@ def test_dflash_packed_context_preserves_layer_slots(active):
 
     written = {}
     normalized = []
-    keys = torch.arange(12, dtype=torch.float32).reshape(3, 2, 1, 2)
+    keys = torch.arange(12, dtype=torch.bfloat16).reshape(3, 2, 1, 2)
     values = keys + 32
     positions = torch.tensor([2, 7])
     slots = [torch.tensor([i, i + 3]) if i in active else None for i in range(3)]
 
     def normalize(i, k):
         normalized.append(i)
-        return k + i
+        # A norm may accumulate in FP32. The packed keys must keep the projection dtype.
+        return k.float() + i
 
     def write(attn, k, v, cache, mapping):
         written[cache] = (k, v, mapping)
 
     def rotate(pos, k, v):
+        assert k.dtype == keys.dtype
+        assert k.shape == (len(active) * len(positions), 2)
         return k + pos[:, None], v
 
     model = SimpleNamespace(
