@@ -670,49 +670,6 @@ def test_int8_c8_pcp_prefill_uses_local_queries_and_global_slots(monkeypatch):
     assert meta.qsa_request_cu_q.tolist() == [0, 512]
 
 
-@pytest.mark.parametrize("union", [False, True])
-def test_int8_c8_pcp_store_defers_row_restore_unless_union_needs_current_kv(monkeypatch, union):
-    layer, _ = _make_qsa(monkeypatch, cache_dtype="int8_c8", pcp_size=2)
-    layer.layer_name = "main"
-    layer.hisparse_cache = None
-    layer.indexer.skip_topk = False
-    layer.indexer.token_topk = 2048
-    layer.topk_indices_buffer = torch.zeros(2, 515, dtype=torch.int32)
-    cache = torch.empty(1, 128, 1, 256, dtype=torch.int8)
-    layer.kv_cache = (cache, cache, torch.ones(1, 1, 128, 1))
-    layer.impl = qsa.AscendQSAImpl(2, 256, 0.0625, 1, "auto")
-    forward = Mock()
-    monkeypatch.setattr(layer.impl, "forward", forward)
-    monkeypatch.setattr(layer.indexer, "forward", Mock(return_value=(layer.topk_indices_buffer, None)))
-    restore = torch.tensor([2, 0, 3, 1])
-    main = SimpleNamespace(
-        num_actual_tokens=2, slot_mapping=torch.arange(4), qsa_request_plan=object() if union else None
-    )
-    side = SimpleNamespace(
-        num_actual_tokens=2,
-        pcp_context=SimpleNamespace(local_num_tokens=2, hidden_restore_idx=restore),
-        token_to_req=torch.zeros(2, dtype=torch.int32),
-        logical_positions=torch.arange(2),
-        seq_lens=torch.tensor([4]),
-    )
-    monkeypatch.setattr(qsa, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"main": main, "raw": side}))
-    monkeypatch.setattr(qsa, "get_pcp_group", lambda: object())
-    monkeypatch.setattr(qsa, "all_gather_async", lambda t, *_a, **_kw: (torch.cat((t, t + 100)), None))
-    store = Mock()
-    monkeypatch.setattr(qsa, "store_qsa_c8_kv_rows", store)
-
-    query = torch.zeros(2, 2, 256, dtype=torch.bfloat16)
-    key = torch.tensor([1, 2], dtype=torch.bfloat16).view(2, 1, 1).expand(2, 1, 256)
-    layer._run_qsa(query.flatten(1), torch.arange(2), query, key, key + 10, torch.empty_like(query))
-    store.assert_called_once()
-    if union:
-        assert store.call_args.kwargs["source_row_map"] is None
-        assert forward.call_args.kwargs["current_kv"][0][:, 0, 0].tolist() == [101, 1, 102, 2]
-    else:
-        torch.testing.assert_close(store.call_args.kwargs["source_row_map"], restore)
-        assert store.call_args.args[4][:, 0, 0].tolist() == [1, 2, 101, 102]
-
-
 @pytest.mark.parametrize("hnd", [False, True])
 def test_c4_union_warmup_uses_bound_page_strides(monkeypatch, hnd):
     from tests.ut.model_executor.warmup.helpers import make_registry

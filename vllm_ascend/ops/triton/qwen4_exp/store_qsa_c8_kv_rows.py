@@ -9,7 +9,6 @@ from vllm_ascend.models.qwen4_exp.c8_formats import (
     INT8_C8_SCALE_MIN,
 )
 from vllm_ascend.ops.triton.qwen4_exp.c8_utils import round_c8_symmetric
-from vllm_ascend.ops.triton.qwen4_exp.qsa import _prepare_qsa_store_source_row_map
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import resolve_qsa_kv_layout
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
 
@@ -33,7 +32,6 @@ _INT8_VALUE_MIN = -128.0
         "ks_token_stride",
         "ks_head_stride",
         "num_rows",
-        "source_rows",
         "capacity",
     )
 )
@@ -41,7 +39,6 @@ def _store_c8_kv_rows(
     keys,
     values,
     slots,
-    source_row_map,
     key_codes,
     value_codes,
     key_scales,
@@ -63,7 +60,6 @@ def _store_c8_kv_rows(
     ks_token_stride,
     ks_head_stride,
     num_rows,
-    source_rows,
     capacity,
     PAGE: tl.constexpr,
     HEADS: tl.constexpr,
@@ -73,7 +69,6 @@ def _store_c8_kv_rows(
     QUANT_MAX: tl.constexpr,
     VALUE_MIN: tl.constexpr,
     SCALE_MIN: tl.constexpr,
-    USE_SOURCE_ROW_MAP: tl.constexpr,
 ):
     dim = tl.arange(0, BLOCK)
     dmask = dim < DIM
@@ -82,16 +77,13 @@ def _store_c8_kv_rows(
         vs_cached = tl.load(v_scale + dim) if EVEN_DIM else tl.load(v_scale + dim, dmask, other=1)
     for idx in range(tl.program_id(0), total, tl.num_programs(0)):
         head = idx % HEADS
-        row = (idx // HEADS).to(tl.int64)
-        slot = tl.load(slots + row * slot_stride).to(tl.int64)
-        src_row = row
-        if USE_SOURCE_ROW_MAP:
-            src_row = tl.load(source_row_map + row).to(tl.int64)
-        if (slot >= 0) & (slot < capacity) & (src_row >= 0) & (src_row < source_rows):
+        row = idx // HEADS
+        slot = tl.load(slots + row.to(tl.int64) * slot_stride).to(tl.int64)
+        if (slot >= 0) & (slot < capacity):
             page = slot // PAGE
             token = slot % PAGE
-            k_src = src_row * k_row_stride + head * k_head_stride
-            v_src = src_row * v_row_stride + head * v_head_stride
+            k_src = row.to(tl.int64) * k_row_stride + head * k_head_stride
+            v_src = row.to(tl.int64) * v_row_stride + head * v_head_stride
             kc_dst = page * kc_page_stride + token * kc_token_stride + head * kc_head_stride
             vc_dst = page * vc_page_stride + token * vc_token_stride + head * vc_head_stride
             if EVEN_DIM:
@@ -134,18 +126,10 @@ def store_qsa_c8_kv_rows(
     keys: torch.Tensor,
     values: torch.Tensor,
     v_scale: torch.Tensor,
-    *,
-    source_row_map: torch.Tensor | None = None,
 ) -> None:
     """Fuse dynamic INT8 K (with FP32 scale) and static per-channel INT8 V cache writes."""
     slots = slots.reshape(-1)
-    source_rows = min(keys.shape[0], values.shape[0])
-    source_row_map, updates = _prepare_qsa_store_source_row_map(
-        source_row_map,
-        logical_rows=slots.shape[0],
-        source_rows=source_rows,
-        device=keys.device,
-    )
+    updates = min(slots.shape[0], keys.shape[0])
     if not updates:
         return
     if key_scales.ndim == 4 and key_scales.shape[-1] == 1:
@@ -155,19 +139,13 @@ def store_qsa_c8_kv_rows(
         key_cache = key_cache.transpose(1, 2)
         value_cache = value_cache.transpose(1, 2)
     scales_view = key_scales.transpose(1, 2)
-    heads = key_cache.shape[2]
     dim = key_cache.shape[-1]
-    if keys.ndim == 2:
-        keys = keys.unflatten(1, (heads, dim))
-    if values.ndim == 2:
-        values = values.unflatten(1, (heads, dim))
     block = triton.next_power_of_2(dim)
-    cores = min(updates * heads, get_vectorcore_num())
+    cores = min(updates * keys.shape[1], get_vectorcore_num())
     _store_c8_kv_rows[(cores,)](
         keys,
         values,
         slots,
-        slots if source_row_map is None else source_row_map,
         key_cache,
         value_cache,
         scales_view,
@@ -179,16 +157,14 @@ def store_qsa_c8_kv_rows(
         *value_cache.stride()[:3],
         *scales_view.stride(),
         updates,
-        source_rows,
         key_cache.shape[0] * key_cache.shape[1],
         PAGE=key_cache.shape[1],
-        HEADS=heads,
+        HEADS=key_cache.shape[2],
         DIM=dim,
         BLOCK=block,
         EVEN_DIM=dim == block,
         QUANT_MAX=float(INT8_C8_QUANT_MAX),
         VALUE_MIN=_INT8_VALUE_MIN,
         SCALE_MIN=INT8_C8_SCALE_MIN,
-        USE_SOURCE_ROW_MAP=source_row_map is not None,
         num_warps=4,
     )
