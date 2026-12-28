@@ -174,13 +174,13 @@ def test_acl_graph_replay_updates_nz_slots(expert_bundle, monkeypatch):
             graph.replay()  # Replay on the default stream, not capture_stream.
             torch.npu.current_stream().synchronize()
             expected_counts = [int(i >= expert_id) for i in range(NUM_EXPERTS)]
-            gate, up = _gemm(x, full["w13_weight"].transpose(1, 2), full["w13_weight_scale"], expected_counts).chunk(
-                2, -1
-            )
+            gate, up = _gemm(
+                x, full["w13_weight"].transpose(1, 2), full["w13_weight_scale"].transpose(1, 2), expected_counts
+            ).chunk(2, -1)
             expected = _gemm(
                 torch.nn.functional.silu(gate) * up,
                 full["w2_weight"].transpose(1, 2),
-                full["w2_weight_scale"],
+                full["w2_weight_scale"].transpose(1, 2),
                 expected_counts,
             )
             torch.testing.assert_close(output, expected, rtol=0, atol=0)
