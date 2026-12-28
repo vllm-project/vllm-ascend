@@ -23,10 +23,7 @@ from vllm_ascend.worker.v2.spec_decode.dspark import speculator as shared
 @pytest.mark.parametrize("fail", [False, True])
 def test_post_process_receives_target_config_after_loading(monkeypatch, fail):
     events: list[tuple[str, object]] = []
-    config = SimpleNamespace(
-        quant_config=object(),
-        parallel_config=SimpleNamespace(pipeline_parallel_size=2),
-    )
+    config = SimpleNamespace(quant_config=object())
     spec = shared.AscendDSparkSpeculator.__new__(shared.AscendDSparkSpeculator)
     spec.vllm_config = config
     spec.draft_model_config = SimpleNamespace(hf_config=SimpleNamespace())
