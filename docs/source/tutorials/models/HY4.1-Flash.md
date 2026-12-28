@@ -2,6 +2,10 @@
 
 ## 1 Introduction
 
+!!! note
+
+    You can also use [vLLM Recipes](https://recipes.vllm.ai/tencent/Hy4.1-flash) to generate launch commands for the same deployment configurations shown in this tutorial.
+
 This release has been validated only on 950DT products. A2 and A3 have not yet been validated; support is planned for future releases.
 
 Hy4.1-Flash is a Mixture-of-Experts model with sliding-window attention, IndexPool sparse attention, iHC, and Engram conditional memory. The checkpoint has 42 language-model layers and an embedded five-layer Fuse012 DFly draft with anchor-based sampling and logit correction for speculative decoding.
