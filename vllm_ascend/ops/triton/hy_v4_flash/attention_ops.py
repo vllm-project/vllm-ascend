@@ -812,10 +812,12 @@ def build_mla_logits(scores, candidates, sink, scale):
     return logits
 
 
-def attend_expanded_window(q_nope, q_rope, cache, meta, weight, sink, scale, *, projection_weights=None):
+def attend_expanded_window(q_nope, q_rope, cache, meta, weight, sink, scale, *, block_size, projection_weights=None):
     """Prefill-only MLA using the checkpoint's 256-wide per-head projections."""
     if (
-        not meta.prefill_reqs
+        block_size <= 0
+        or cache.shape[0] % block_size != 0
+        or not meta.prefill_reqs
         or not all(meta.prefill_reqs)
         or meta.query_start_loc[0] != 0
         or not 512 <= q_nope.shape[0] <= 12288
@@ -837,16 +839,19 @@ def attend_expanded_window(q_nope, q_rope, cache, meta, weight, sink, scale, *, 
     from cann_ops_transformer.ops import flash_attn, flash_attn_metadata
 
     stream = torch.npu.current_stream(q_nope.device)
+    plan_key = (stream.npu_stream, block_size)
     cached = meta.expanded_window_plan
-    if cached is None or cached[0] != stream.npu_stream:
+    if cached is None or cached[0] != plan_key:
+        win_left = 511
         q_lengths, kv_ends, spans = [], [0], []
         for start, end, seq_len in zip(meta.query_start_loc, meta.query_start_loc[1:], meta.seq_lens):
             q_len = end - start
             prefix = seq_len - q_len
-            if q_len <= 0 or prefix < 0 or seq_len > meta.block_table.shape[1] * 64:
+            if q_len <= 0 or prefix < 0 or seq_len > meta.block_table.shape[1] * block_size:
                 return None
-            page_start = max(0, (prefix - 511) // 64)
-            kv_len = seq_len - page_start * 64
+            # Gather whole pages from the first visible token's page. The window mask excludes earlier rows.
+            page_start = max(0, prefix - win_left) // block_size
+            kv_len = seq_len - page_start * block_size
             q_lengths.append(q_len)
             spans.append((page_start, kv_len))
             kv_ends.append(kv_ends[-1] + kv_len)
@@ -862,19 +867,19 @@ def attend_expanded_window(q_nope, q_rope, cache, meta, weight, sink, scale, *, 
             max_seqlen_q=max(q_lengths),
             max_seqlen_kv=max(kv_lengths),
             mask_mode=4,
-            win_left=511,
+            win_left=win_left,
             win_right=0,
             layout_q="TND",
             layout_kv="TND",
             layout_out="TND",
         )
         plan = flash_attn_metadata(64, 64, 256, head_dim_v=256, **attrs)
-        cached = (stream.npu_stream, spans, attrs, plan)
+        cached = (plan_key, spans, attrs, plan)
         meta.expanded_window_plan = cached
     _, spans, attrs, plan = cached
 
     rows = [
-        read_c8_banded(cache, meta.block_table[request, first_page:], 64, kv_len)[0]
+        read_c8_banded(cache, meta.block_table[request, first_page:], block_size, kv_len)[0]
         for request, (first_page, kv_len) in enumerate(spans)
     ]
     packed = rows[0] if len(rows) == 1 else torch.cat(rows)

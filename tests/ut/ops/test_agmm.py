@@ -82,6 +82,84 @@ def test_only_dynamic_int8_projection(layer):
     assert not agmm.is_agmm_supported(layer)
 
 
+@pytest.fixture
+def mx_layer():
+    scheme = SimpleNamespace(input_quant_key=agmm.kMxfp8Dynamic, group_size=32)
+    with patch.object(agmm, "all_gather_quant_matmul"):
+        yield SimpleNamespace(
+            custom_op=None,
+            bias=None,
+            tp_size=4,
+            input_size_per_partition=256,
+            quant_method=SimpleNamespace(quant_method=scheme),
+        )
+
+
+@pytest.mark.parametrize("tp", [1, 2, 3, 4, 8, 16, 32])
+def test_agmm_v3_supported(mx_layer, tp):
+    mx_layer.tp_size = tp
+    assert agmm.is_agmm_v3_supported(mx_layer) == (tp in (2, 4, 8, 16))
+
+
+def test_agmm_v3_projection_requirements(mx_layer):
+    scheme = mx_layer.quant_method.quant_method
+    with patch.object(agmm, "all_gather_quant_matmul", None):
+        assert not agmm.is_agmm_v3_supported(mx_layer)
+    for k in (192, 256, 6176, 65472, 65536):
+        with patch.object(mx_layer, "input_size_per_partition", k):
+            assert agmm.is_agmm_v3_supported(mx_layer) == (k in (256, 65472))
+    for obj, attr, value in (
+        (mx_layer, "bias", object()),
+        (mx_layer, "custom_op", object()),
+        (scheme, "group_size", 64),
+        (scheme, "input_quant_key", None),
+    ):
+        with patch.object(obj, attr, value):
+            assert not agmm.is_agmm_v3_supported(mx_layer), attr
+
+
+@pytest.mark.parametrize("rows,expected", [(511, None), (512, 512), (5213, 5213)])
+def test_init_agmm_v3_context(rows, expected):
+    group = Mock(world_size=4, rank_in_group=1)
+    get_comm = group.device_group._get_backend.return_value.get_hccl_comm_name
+    get_comm.return_value = "group_name_3"
+    with (
+        patch.object(agmm, "get_tp_group", return_value=group),
+        patch.object(agmm, "CommChannelBuilderManager", create=True) as builder,
+    ):
+        manager = builder.return_value
+        manager.get_hccl_buffer_size.return_value = 2 * 1024**2 + 4 * rows * (6144 + 192)
+        assert agmm.init_agmm_v3_context(6144, 512) == expected
+        get_comm.assert_called_once_with(1)
+        builder.assert_called_once_with(get_comm.return_value)
+        if expected is None:
+            manager.create_context.assert_not_called()
+        else:
+            manager.create_context.assert_called_once_with("group_name_3all_gather_matmul")
+
+
+def test_all_gather_matmul_v3():
+    group = Mock()
+    x, weight, x_scale, weight_scale, output = (object() for _ in range(5))
+    with (
+        patch.object(agmm, "get_tp_group", return_value=group),
+        patch.object(agmm, "all_gather_quant_matmul", return_value=(output, None, None)) as mm,
+    ):
+        assert agmm.all_gather_matmul_v3(x, weight, x_scale, weight_scale) is output
+        mm.assert_called_once_with(
+            x,
+            weight,
+            group.device_group,
+            x1_scale=x_scale,
+            x2_scale=weight_scale,
+            group_sizes=[1, 1, 32],
+            x1_scale_dtype=293,
+            x2_scale_dtype=293,
+            y_dtype=15,
+            comm_mode="aiv_urma",
+        )
+
+
 def test_agmm_with_residual_dispatches_by_layer_name():
     layers = {"first": Mock(), "second": Mock()}
     x, residual, positions = torch.ones(2, 8), torch.zeros(2, 8), torch.arange(3)

@@ -9,7 +9,7 @@
   2. Skip invalid or out-of-range `compressed_slots` rows without touching cache memory.
   3. Accumulate 4 raw key taps from the current chunk or `compressor_state_cache` using three 32B-aligned vector segments (`32 + 32 + 64` BF16 elements) to avoid scalar loop lowering on Ascend AIV.
   4. Compute FP32 RMS scale, apply `norm_weight + 1`, load rotary cache rows directly by clamped position, rotate the two 32-channel halves, and store into the paged `compressed_cache` slot.
-- **Supported modes**: Atlas A3 and Atlas A5 (`head_dim = 128`, `compress_ratio = 4`, BF16). Unsupported layouts return `False` and fall back to the existing three-step path.
+- **Supported modes**: Atlas A2, Atlas A3 and Atlas A5 (`head_dim = 128`, `compress_ratio = 4`, BF16). Unsupported layouts return `False` and fall back to the existing three-step path.
 
 ## Parameters
 
@@ -22,13 +22,32 @@
 | `token_to_req`, `query_start_loc`, `logical_positions`, `compressed_slots` | Input | Per-token request/slot metadata | INT32 / INT64 | Contiguous 1D |
 | `norm_weight` | Input | Indexer `k_layernorm` weight `[128]` | BF16 | Contiguous 1D |
 | `rotary_cache` | Input | Cosine/sine lookup table `[max_pos, 64]` | BF16 | Contiguous inner dim |
-| `compressed_cache` | Output (in-place slot write) | Paged compressed key cache `[blocks, page_size, 1, 128]` | BF16 | Contiguous inner dim |
+| `compressed_cache` | Output (in-place slot write) | Paged compressed key cache `[blocks, page_size, 1, 128]` | BF16 or E4M3 | Contiguous inner dim |
+| `compressed_scale_cache` | Optional in-place output | Dequantization scale per slot `[blocks, page_size, 1]` | FP32 | Unit inner stride |
 | `norm_eps` | Attribute | RMSNorm epsilon | `float` | Scalar |
 
 ## Constraints
 
 - Requires `compress_ratio == 4`, `head_dim == 128`, `rotary_cache.shape[1] == 64`, BF16 tensors on NPU, and unit inner stride on `norm_weight`, `rotary_cache`, and `compressed_cache`.
 - Preserves exact BF16 intermediate rounding boundaries of the unfused `_compress_qsa_groups` -> `qsa_rmsnorm_mrope` -> `_store_qsa_cache_rows` pipeline.
+
+## A5 E4M3 cache writes
+
+For a packed E4M3 Indexer cache, the Qwen4Exp model passes the key and
+scale planes returned by `indexer_cache_views`. Packed source payloads and
+remapped rows retain the existing fallback. The original inputs and the
+normalization and rotation boundaries remain BF16. For each valid slot, the
+kernel computes the absolute maximum across all 128 rounded channels,
+divides by 448 and replaces a zero scale with 1. It stores E4M3 codes for
+the values divided by that scale and one FP32 scale in the corresponding
+page and row. Both planes must be writable and non-overlapping. Invalid
+slots leave both planes untouched. The ring state remains read-only.
+
+`QUANTIZE_INDEXER` specializes the existing kernel for the output format.
+Scale page and token strides specialize the memory layout. With fixed page
+geometry they do not depend on the number of scheduled rows. No additional
+launch grid or persistent scratch buffer is introduced. Check both cold
+compilation and replay if adding another cache layout.
 
 ## Origin and Differences
 
@@ -38,6 +57,12 @@
 ## Test Cases
 
 ```bash
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qsa_compress_groups_with_ratio.py -k compressed_indexer_fp8_packet
 pytest -sv tests/ut/ops/test_qsa_compressed_cache.py
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qsa_compress_groups_with_ratio.py -k segmented
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qsa_compress_groups_with_ratio.py -k 'segmented or compressed_indexer_fp8_packet'
 ```
+
+The A5 packet test compares every byte, including unused slots, with the
+unfused compression, RMSNorm/MRoPE, Indexer quantization and scatter path.
+Graph replay changes the input and destination slots across a page boundary
+and checks the unit scale for a zero key.

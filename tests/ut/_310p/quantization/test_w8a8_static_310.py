@@ -27,6 +27,24 @@ class TestAscendW8A8LinearMethod310(TestBase):
     def setUp(self):
         self.method = AscendW8A8LinearMethod310()
 
+    def test_load_fp32_deq_scale(self):
+        loader = MagicMock()
+        param = torch.empty(2, dtype=torch.int64)
+        scales = torch.tensor([3.5762787e-7, 0.014404297], dtype=torch.float32)
+        self.method.wrap_deq_scale_loader(loader)(param, scales, "q")
+        loaded = loader.call_args.args[1]
+        self.assertEqual(loaded.dtype, torch.int64)
+        self.assertTrue(torch.equal(loaded.to(torch.int32).view(torch.float32), scales))
+        self.assertTrue(torch.all(loaded >> 32 == 0))
+        loader.assert_called_once_with(param, loaded, "q")
+
+    def test_load_packed_deq_scale(self):
+        loader = MagicMock()
+        packed = torch.tensor([0x1234567812345678], dtype=torch.int64)
+        self.method.wrap_deq_scale_loader(loader)(None, packed, shard_id=1)
+        loader.assert_called_once_with(None, packed, shard_id=1)
+        self.assertIs(loader.call_args.args[1], packed)
+
     def test_get_weight_310(self):
         weight = self.method.get_weight(10, 20)
         self.assertEqual(weight["weight"].dtype, torch.int8)

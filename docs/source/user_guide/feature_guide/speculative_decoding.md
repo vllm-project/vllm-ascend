@@ -22,7 +22,7 @@ vLLM Ascend follows upstream vLLM's **speculator-verifier** architecture for spe
 | [`eagle`](#eagle) | A matching EAGLE checkpoint |
 | [`eagle3`](#eagle-3) | A matching EAGLE-3 checkpoint |
 | [`mtp`](#mtp) | Multi-Token Prediction weights built into the target or supplied by a matching assistant checkpoint |
-| [`dflash`](#dflash) | A DFlash, [DFlash2](#dflash2), [LiLiCorr](#lilicorr), or [DSpine](#dspine) checkpoint |
+| [`dflash`](#dflash) | A DFlash, [DFlash2](#dflash2), [LiLiCorr](#lilicorr), [DSpine](#dspine), or [XPress](#xpress) checkpoint |
 | [`dspark`](#dspark) | A matching DSpark checkpoint |
 | [`draft_model`](#standalone-draft-model) | A compatible standalone draft LLM with the same vocabulary size |
 | [`extract_hidden_states`](#hidden-state-extraction) | Target hidden states for draft-model training |
@@ -441,6 +441,33 @@ refinement projections in ND format. Fine-grained LM head TP, PCP vocabulary
 weight sharding, QuaRot targets, FP64 Gumbel sampling and batch-sharded draft
 logits are unsupported. The DFlash restrictions on pipeline and context
 parallelism also apply.
+
+##### XPress
+
+To serve Qwen3-8B on Ascend A3, pass the target checkpoint to `vllm serve`
+and the matching Qwen3-8B-XPress-b16 draft checkpoint to `speculative_config.model`.
+Use `"method": "dflash"`. vLLM selects XPress from the draft checkpoint's architecture.
+
+```shell
+vllm serve /path/to/Qwen3-8B \
+  --dtype bfloat16 \
+  --max-model-len 8192 \
+  --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+  --speculative-config '{
+    "method": "dflash",
+    "model": "/path/to/Qwen3-8B-XPress-b16",
+    "num_speculative_tokens": 15,
+    "draft_sample_method": "greedy",
+    "enforce_eager": false,
+    "enable_adaptive_verification": true
+  }'
+```
+
+- **Draft length.** The b16 checkpoint supports 1 to 15 speculative tokens, including shorter settings such as 3 or 7. Slot 0 holds the verified anchor. The draft tokens and anchor must fit the resolved XPress head capacity (`num_speculative_tokens + 1 <= head.block_size`).
+- **Draft sampling.** Set `draft_sample_method` to `greedy`. Draft checkpoints must use the fill-in layout (`sample_from_anchor=false`).
+- **Parallelism.** Prefill context parallelism (PCP) requires upstream vLLM's replicated DFlash draft support, which is unavailable in the vLLM 0.34.0 and 0.35.0 releases. On supported revisions, enable PCP via `--prefill-context-parallel-size` with DCP set to 1 and adaptive verification disabled. Each PCP rank runs a replicated draft eagerly. Fine-grained LM head TP is unsupported. Keep `finegrained_tp_config.lmhead_tensor_parallel_size` at its default of `1`.
+- **Graph mode.** XPress supports full decode ACLGraphs as shown above. Draft capture requires a draft attention backend that supports full graph capture for uniform decode batches.
+- **Adaptive verification.** Set `enable_adaptive_verification` to `true` to let the verifier choose a draft length per request using the final refinement logits. `enable_adaptive_verification` and `use_local_argmax_reduction` cannot both be `true`.
 
 #### DSpark
 
@@ -1003,6 +1030,45 @@ Use DP=1 and DCP=1. With DP greater than 1, the engine falls back to a fixed
 draft length. Ascend rejects DCP greater than 1 when the dynamic schedule is
 active.
 
+#### Draft Temperature Scale
+
+Set `draft_temperature_scale` in `speculative_config` to scale the request
+temperature for draft tokens only. With probabilistic drafting and a scale
+of `0.5`, a request temperature of `0.8` gives a draft temperature of `0.4`.
+
+**Offline inference**
+
+```python
+from vllm import LLM, SamplingParams
+
+llm = LLM(
+    model="Qwen/Qwen3.5-4B",
+    speculative_config={
+        "method": "mtp",
+        "num_speculative_tokens": 3,
+        "draft_sample_method": "probabilistic",
+        "draft_temperature_scale": 0.5,
+    },
+)
+sampling_params = SamplingParams(temperature=0.8, max_tokens=32)
+outputs = llm.generate(["The future of AI is"], sampling_params)
+print(outputs[0].outputs[0].text)
+```
+
+**Online serving**
+
+```shell
+vllm serve Qwen/Qwen3.5-4B \
+  --speculative-config '{
+    "method": "mtp",
+    "num_speculative_tokens": 3,
+    "draft_sample_method": "probabilistic",
+    "draft_temperature_scale": 0.5
+  }'
+```
+
+Ascend 310P does not support draft temperature scaling.
+
 ### Verifying the Feature
 
 For online serving, check the draft-token counter before and after sending a generation request to the same server.
@@ -1023,3 +1089,4 @@ See [vLLM's Prometheus metrics for speculative decoding](https://docs.vllm.ai/en
 | `num_speculative_tokens` | `int` | `None` | When the draft length cannot be inferred | Positive number of draft tokens to generate per step (`K`). Some checkpoints supply it through `n_predict`. |
 | `draft_tensor_parallel_size` | `int` | `None` | No | Tensor parallel size of the draft model. Set to `1` or the target TP size, subject to the drafter's requirements. |
 | `draft_lm_head_quantization` | `str` | `None` | No | Format for the drafter's private copy of a shared LM head in Model Runner V2. Use `mxfp8` on A5 or `int8` on A2/A3. |
+| `draft_temperature_scale` | `float` or `None` | `None` | No | Finite, non-negative scale for model-based drafts. Positive values require probabilistic drafting. Zero selects greedy drafting. See [Draft Temperature Scale](#draft-temperature-scale). |

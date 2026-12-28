@@ -8,26 +8,24 @@ from types import SimpleNamespace
 
 import pytest
 
-from vllm_ascend.utils import vllm_version_is
-
 pytest.importorskip("vllm.transformers_utils.configs.deepseek_v41")
 
 import torch
 from vllm.config import CUDAGraphMode
 from vllm.sequence import IntermediateTensors
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 
 from tests.deepseek_v41_utils import allocate_cache_views, make_cache_config
 from vllm_ascend.attention.dsa_v41 import scatter_cache_sk
+from vllm_ascend.distributed.pp_transport import pp_util as pp_transport
 from vllm_ascend.models.deepseek_v41 import decoder_replay_layers as replay_mod
 from vllm_ascend.models.deepseek_v41 import model as v41_model
 from vllm_ascend.models.deepseek_v41.cache_config import (
-    get_deepseek_v41_kv_cache_config,
     get_deepseek_v41_pool_bytes_per_block,
-    group_cache_specs,
-    make_cache_groups,
+    group_layer_configs,
+    place_deepseek_v41_cache,
 )
 from vllm_ascend.models.deepseek_v41.model import CANDIDATE_LENGTHS, CANDIDATES, TOPK, TOPK_LENGTHS, build_layer_plan
-from vllm_ascend.worker.v2 import pp_transport
 
 
 def _config():
@@ -127,11 +125,9 @@ def runtime(monkeypatch):
     context = SimpleNamespace(attn_metadata=None, no_compile_layers={})
     monkeypatch.setattr(v41_model, "get_forward_context", lambda: context)
     monkeypatch.setattr(pp_transport, "get_forward_context", lambda: context)
-    monkeypatch.setattr(replay_mod, "get_forward_context", lambda: context)
     library = torch.library.Library("vllm", "IMPL", "CPU")
     library.impl("pp_dependency_export", pp_transport._export_dependencies)
     library.impl("pp_dependency_import", pp_transport._import_dependencies)
-    library.impl("dsv41_decoder_replay_forward", replay_mod.dsv41_decoder_replay_forward)
     yield context
     library._destroy()
     torch._dynamo.reset()
@@ -306,13 +302,11 @@ def test_all_dependencies_survive_multiple_stage_forwarding(runtime, monkeypatch
 def test_mirrors_share_global_block_ids_without_local_page_aliases(runtime, monkeypatch, lengths, draft_layers):
     config = make_cache_config(17, head_size=8, index_size=4, draft_layers=draft_layers)
     global_groups = config.kv_cache_groups
-    global_specs = {n: s for g in global_groups for n, s in g.kv_cache_spec.kv_cache_specs.items()}
-    from vllm.v1.kv_cache_interface import KVCacheGroup
-
-    global_groups = [
-        KVCacheGroup(group.kv_cache_specs, group.manager_config, group.block_size, group.dcp_sharded)
+    global_configs = {
+        name: KVCacheLayerConfig(group.manager_config, spec)
         for group in global_groups
-    ]
+        for name, spec in group.kv_cache_specs.items()
+    }
     partitions = _partitions(lengths)
     planner = SimpleNamespace(
         cache_config=SimpleNamespace(num_gpu_blocks_override=None, prefix_cache_retention_interval=None),
@@ -323,23 +317,18 @@ def test_mirrors_share_global_block_ids_without_local_page_aliases(runtime, monk
         transport, layers = _stage(monkeypatch, partitions, rank, _shared())
         mirrors = {name for name, layer in layers.items() if isinstance(layer, v41_model.DeepseekV41CacheLayer)}
         local = {
-            name: spec
-            for name, spec in global_specs.items()
+            name: layer_config
+            for name, layer_config in global_configs.items()
             if name in mirrors
             or (".mtp." in "." + name and end == 40)
             or (".layers." in name and start <= int(name.split(".layers.")[1].split(".")[0]) < end)
         }
-        if vllm_version_is("0.35.0"):
-            from vllm.v1.core.kv_cache_planning import _project_kv_cache_groups_to_worker
-
-            stage_groups = [_project_kv_cache_groups_to_worker(global_groups, local)]
-        else:
-            stage_groups = [[group.for_layers(local) for group in global_groups]]
+        stage_groups = [[group.for_layers(local) for group in global_groups]]
         if not draft_layers:
             # Also cover stage-local backbone grouping used for profiling.
-            stage_groups.append(make_cache_groups(group_cache_specs(local)))
+            stage_groups.append(group_layer_configs(local))
         for groups in stage_groups:
-            planned = get_deepseek_v41_kv_cache_config(
+            planned = place_deepseek_v41_cache(
                 planner, groups, num_blocks=10**7 // get_deepseek_v41_pool_bytes_per_block(groups)
             )
             _, views = allocate_cache_views(planned)
@@ -561,8 +550,6 @@ def test_replay_preserves_pp_states_and_full_source_writes(runtime, monkeypatch,
         runtime.no_compile_layers[transport.name] = transport
         model.pp_cache_transport = transport
         model.decoder_replay_layers = replay_mod.make_decoder_replay(model, settings)
-        model.decoder_replay_layer_name = f"stage_{rank}.replay"
-        runtime.no_compile_layers[model.decoder_replay_layer_name] = model.decoder_replay_layers
         return model
 
     baseline = make_stage(0, 6)

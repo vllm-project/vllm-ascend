@@ -136,7 +136,7 @@ def test_fp8_query_matches_native_bf16_clamp_cast(tokens, q_heads, layout, index
 @pytest.mark.parametrize("q_heads", [8, 16])
 @pytest.mark.parametrize("layout", ["dense", "packed"])
 @torch.inference_mode()
-def test_fp8_query_preserves_nan_and_saturates_infinities(q_heads, layout):
+def test_fp8_query_maps_nan_to_positive_zero_and_saturates_infinities(q_heads, layout):
     require_fp8_device()
     args, kwargs = make_fp8_case(tokens=128, q_heads=q_heads, layout=layout)
     head_dim = args[3].numel()
@@ -151,7 +151,8 @@ def test_fp8_query_preserves_nan_and_saturates_infinities(q_heads, layout):
     main_q[:, :, zero_dim] = 0.0
     main_q[:, :, zero_dim + 1] = -0.0
     baseline_q, baseline_iq = minimax_qknorm_rope_cache(*args, **kwargs)
-    expected = baseline_q.clamp(-448, 448).to(torch.float8_e4m3fn).cpu()
+    clamped = baseline_q.cpu().clamp(-448, 448)
+    expected = clamped.masked_fill(clamped.isnan(), 0.0).to(torch.float8_e4m3fn)
     baseline_heads = baseline_q.cpu().view(-1, q_heads, head_dim)
     # Assert the fixture actually reaches the NaN/Inf conversion boundaries.
     assert torch.isnan(baseline_heads[:, :, rotary_dim]).all()
@@ -166,12 +167,7 @@ def test_fp8_query_preserves_nan_and_saturates_infinities(q_heads, layout):
     saved_caches = [cache.clone() for cache in args[7:10]]
     query, index_query = minimax_qknorm_rope_cache(*args, query_fp8=True, **kwargs)
     torch.npu.synchronize()
-    query = query.cpu()
-    actual_nan, expected_nan = torch.isnan(query.float()), torch.isnan(expected.float())
-    assert torch.equal(actual_nan, expected_nan)
-    # NaN payload/sign is not an arithmetic contract; all other FP8 bits,
-    # including the signs of zero and the saturated +/-448 values, must match.
-    assert torch.equal(query.view(torch.uint8)[~expected_nan], expected.view(torch.uint8)[~expected_nan])
+    assert_same_bytes(query, expected)
     assert_same_bytes(index_query, saved_iq)
     for cache, saved in zip(args[7:10], saved_caches):
         assert_same_bytes(cache, saved)

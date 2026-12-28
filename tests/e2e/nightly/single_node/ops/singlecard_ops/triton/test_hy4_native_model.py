@@ -147,7 +147,7 @@ def test_public_flashmla_window_cache_matches_c8_on_changed_input_replay(
         window=512,
         learnable_sink_param=torch.linspace(-2, 2, 64, device=device),
     )
-    flashmla.initialize_cache(layer, batch, page, device)
+    flashmla.initialize_cache(layer, batch, device)
     ring_page = layer.flashmla_cache.shape[1]
     forward = SimpleNamespace(additional_kwargs={})
     monkeypatch.setattr(flashmla, "get_forward_context", lambda: forward)

@@ -1,7 +1,7 @@
 import math
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import Any, TypeVar
+from typing import TypeVar
 
 import torch
 from vllm.config import VllmConfig
@@ -89,6 +89,11 @@ class AscendSFADCPMetadata(AscendSFAMetadata):
 
 
 M = TypeVar("M", bound=AscendSFAMetadata)
+
+
+def sfa_softmax_lse(softmax_max: torch.Tensor, softmax_sum: torch.Tensor) -> torch.Tensor:
+    lse = softmax_max.float() + softmax_sum.float().log()
+    return lse.masked_fill(softmax_sum <= 0, -torch.inf).transpose(0, 1).flatten(1)
 
 
 def _get_sfa_indexer_output_width(
@@ -352,7 +357,7 @@ class AscendSFADCPMetadataBuilder(
         # DCP-local table and owner-masked write slots in this case.
         use_replicated_view = (
             not model_uses_kpool_indexer(self.vllm_config.model_config)
-            or self.use_pcp
+            or common_attn_metadata.pcp_partitioned
             or self.vllm_config.kv_transfer_config is not None
         )
         if use_replicated_view:
@@ -468,10 +473,12 @@ class AscendSFAPCPDCPMetadataBuilder(AscendSFADCPMetadataBuilder):
     def _build_pcp_ordered_indexer_slot_mapping(
         self,
         common_attn_metadata: AscendCommonAttentionMetadata,
-        pcp_context: Any,
-        pcp_cache_group_idx: int,
     ) -> torch.Tensor:
         """Build this receiver's Indexer addresses in PCP token order."""
+        pcp_context = common_attn_metadata.pcp_context
+        pcp_cache_group_idx = common_attn_metadata.pcp_cache_group_idx
+        if pcp_cache_group_idx is None:
+            raise RuntimeError("PCP+DCP prefill requires the PCP cache-group index.")
         global_common_attn_metadata = get_sfa_pcp_global_metadata(
             common_attn_metadata,
             pcp_context,
@@ -503,24 +510,19 @@ class AscendSFAPCPDCPMetadataBuilder(AscendSFADCPMetadataBuilder):
         fast_build: bool = False,
         **kwargs,
     ) -> AscendSFAMetadata:
-        pcp_context = common_attn_metadata.pcp_context
-        pcp_cache_group_idx = common_attn_metadata.pcp_cache_group_idx
-        if pcp_context is None:
-            # Decode-only graph capture builds dummy metadata without running
-            # PCP's prefill gather, so no PCP context is available or needed.
+        if not common_attn_metadata.pcp_partitioned:
             return super().build(
                 common_prefix_len,
                 common_attn_metadata,
                 fast_build,
                 **kwargs,
             )
+        pcp_context = common_attn_metadata.pcp_context
+        assert pcp_context is not None
+        pcp_cache_group_idx = common_attn_metadata.pcp_cache_group_idx
         pcp_ordered_indexer_slot_mapping = None
         if has_requests_to_run_as_prefill(pcp_context.global_batch):
-            if pcp_cache_group_idx is None:
-                raise RuntimeError("PCP+DCP prefill requires the PCP cache-group index.")
-            pcp_ordered_indexer_slot_mapping = self._build_pcp_ordered_indexer_slot_mapping(
-                common_attn_metadata, pcp_context, pcp_cache_group_idx
-            )
+            pcp_ordered_indexer_slot_mapping = self._build_pcp_ordered_indexer_slot_mapping(common_attn_metadata)
         global_dcp_block_table = None
         global_dcp_num_blocks = None
         if pcp_cache_group_idx is not None:
@@ -532,7 +534,7 @@ class AscendSFAPCPDCPMetadataBuilder(AscendSFADCPMetadataBuilder):
                 global_dcp_num_blocks = pcp_context.global_block_table_num_blocks[pcp_cache_group_idx]
         metadata = self._build_with_metadata_view(
             common_attn_metadata,
-            lambda: self._build(common_attn_metadata, draft_index=None, pcp_context=pcp_context),
+            lambda: self._build(common_attn_metadata),
             global_dcp_block_table=global_dcp_block_table,
             global_dcp_num_blocks=global_dcp_num_blocks,
         )
@@ -583,7 +585,7 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
 
     def _fused_preprocess_type(self) -> PreprocessType | None:
         # K3.1 without PCP writes owner-masked DCP slots directly through PROLOG_V3.
-        if self.is_kimi_k31 and not self.pcp_enabled:
+        if self.is_kimi_k31 and not self.use_pcp:
             return super()._fused_preprocess_type()
         return None
 
@@ -598,17 +600,23 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         *,
         defer_wait: bool = False,
     ) -> tuple | Callable[[], tuple]:
-        if self.pcp_enabled and self._has_prefill(attn_metadata):
-            assert isinstance(attn_metadata, AscendSFADCPMetadata)
+        # Replicated window writes share this implementation but already carry
+        # their own PCP slots. Only the sharded main cache needs DCP addresses.
+        if (
+            attn_metadata.pcp_partitioned
+            and isinstance(attn_metadata, AscendSFADCPMetadata)
+            and self._has_prefill(attn_metadata)
+        ):
             assert attn_metadata.dcp_context is not None
             slots = attn_metadata.dcp_context.slot_mapping
         return super().exec_kv(kv_no_split, cos, sin, kv_cache, slots, attn_metadata, defer_wait=defer_wait)
 
     def _get_sfa_kv_slot_mapping(self, attn_metadata: M) -> torch.Tensor:
-        assert isinstance(attn_metadata, AscendSFADCPMetadata)
+        if not isinstance(attn_metadata, AscendSFADCPMetadata):
+            return super()._get_sfa_kv_slot_mapping(attn_metadata)
         assert attn_metadata.dcp_context is not None
         slots = attn_metadata.dcp_context.slot_mapping
-        if self.pcp_enabled and self._has_prefill(attn_metadata):
+        if attn_metadata.pcp_partitioned and self._has_prefill(attn_metadata):
             return attn_metadata.slot_mapping
         return slots[: attn_metadata.num_input_tokens]
 
@@ -655,7 +663,7 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         assert isinstance(attn_metadata, AscendSFADCPMetadata)
         context = attn_metadata.dcp_context
         assert context is not None
-        if not self.pcp_enabled or context.gather_context is None:
+        if not attn_metadata.pcp_partitioned or context.gather_context is None:
             return
         if context.kv_gather_block_ids is not None or self._sharded_indexer:
             context.gather_context.wait()
@@ -808,7 +816,10 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         sfa_output: torch.Tensor,
         softmax_lse: torch.Tensor,
         softmax_sum: torch.Tensor | None = None,
+        *,
+        return_lse: bool = False,
     ) -> torch.Tensor:
+        options = {"return_lse": True} if return_lse else {}
         # The replicated MTP draft disables logical PCP, but still shares the
         # target's physical PCP ranks and DCP-sharded KV cache.
         if get_pcp_group().world_size > 1:
@@ -823,6 +834,7 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
                 tp_group.unique_name,
                 pcp_group.unique_name,
                 softmax_sum=softmax_sum,
+                **options,
             )
 
         assert self.dcp_group is not None, "DCP output All2All requires dcp_group when dcp_size > 1."
@@ -833,6 +845,7 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
             1,
             self.dcp_group.unique_name,
             softmax_sum=softmax_sum,
+            **options,
         )
 
     def _start_dcp_query_gather(
@@ -952,7 +965,12 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         actual_seq_lengths_query,
         actual_seq_lengths_key,
         block_table=None,
+        *,
+        return_lse: bool = False,
     ):
+        """Optionally keep the global log normalizer for a second, replicated attention bank."""
+        if return_lse and (self.qk_rope_head_dim == 0 or self.enable_sparse_sfa_turboquant):
+            raise ValueError("Returning the global SFA LSE requires RoPE and non-TurboQuant KV")
         assert attn_metadata.dcp_context is not None, "DCP SFA requires attn_metadata.dcp_context."
         assert self.dcp_group is not None, "DCP SFA requires dcp_group when dcp_size > 1."
         dcp_context = attn_metadata.dcp_context
@@ -996,8 +1014,11 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
                 actual_seq_lengths_key,
                 block_table=block_table,
                 sparse_mode=3,
-                return_lse=False,
+                return_lse=return_lse,
             )
+            if return_lse:
+                output, softmax_max, softmax_sum = attn_output
+                return output, sfa_softmax_lse(softmax_max, softmax_sum)
             return self._mask_nope_dcp_padding(attn_output, actual_seq_lengths_query)[0]
 
         gather_context = dcp_context.gather_context
@@ -1070,6 +1091,9 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         softmax_lse = softmax_max
         sum_for_pack = softmax_sum.permute(1, 0, 2).reshape(softmax_sum.shape[1], -1, 1)
         softmax_lse = softmax_lse.permute(1, 0, 2).reshape(softmax_lse.shape[1], -1, 1)
+        if return_lse:
+            merged = self._merge_dcp_outputs(sfa_output.float(), softmax_lse, softmax_sum=sum_for_pack, return_lse=True)
+            return merged[..., :-1], merged[..., -1]
         output_dtype = sfa_output.dtype
         output = self._merge_dcp_outputs(
             sfa_output,

@@ -58,6 +58,7 @@ import os
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
@@ -206,7 +207,7 @@ def _token() -> str:
     raise SystemExit("GH_TOKEN or GITHUB_TOKEN must be set for GitHub API access")
 
 
-def gh_api(endpoint: str, **params: object) -> Any:
+def gh_api(endpoint: str, *, ref: str | None = None, **params: object) -> Any:
     """Paginated GitHub REST call using urllib (no gh CLI dependency).
 
     Self-hosted runners do not ship the gh CLI, so requests go through the
@@ -218,7 +219,10 @@ def gh_api(endpoint: str, **params: object) -> Any:
     path = endpoint.format(owner=repo.split("/")[0], repo=repo.split("/")[1], **params)
     items: list[object] = []
     is_array = False
-    url: str | None = f"https://api.github.com/{path}?per_page=100"
+    query = {"per_page": "100"}
+    if ref is not None:
+        query["ref"] = ref
+    url: str | None = f"https://api.github.com/{path}?{urllib.parse.urlencode(query)}"
     while url:
         request = urllib.request.Request(
             url,

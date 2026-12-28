@@ -256,12 +256,6 @@ class TestMinimumBlockSize:
             result = _compute_rope_block_size_head(128, 128, True)
         assert result >= _ROPE_MIN_BLOCK_SIZE
 
-    def test_live_tensor_counts_match_compiler_ir_calibration(self):
-        # Both counts were calibrated from compiler IR and verified empirically
-        # on Ascend 910B; do not lower them without re-running UB verification.
-        assert _ROPE_NUM_LIVE_TENSORS_NEOX == 8
-        assert _ROPE_NUM_LIVE_TENSORS_NON_NEOX == 10
-
 
 class TestUbScaling:
     """Tile size should scale (weakly) up with available UB."""

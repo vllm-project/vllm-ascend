@@ -21,9 +21,12 @@ from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_forward_context import get_mc2_mask, get_mrv2_in_profile_run
-from vllm_ascend.attention.dsa_v41 import AscendDSAV41Metadata, AscendDSAV41MetadataBuilder
+from vllm_ascend.attention.dsa_v41 import (
+    AscendDSAV41Metadata,
+    AscendDSAV41MetadataBuilder,
+    AscendDSAV41StateMetadataBuilder,
+)
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, apply_prefill_as_decode_mask
-from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
 from vllm_ascend.ops.triton.decoder_replay import gather_replay_batch
 from vllm_ascend.utils import shared_expert_dp_enabled, should_skip_allreduce_across_dp_group
@@ -256,6 +259,7 @@ class DecoderReplayState:
         return replace(
             context,
             global_batch=compact_batch,
+            segments_by_rank=None,  # The original slices no longer index the compact batch.
             # KPool pads each rank's keys to this width before all-gather.
             local_num_tokens=self.num_tokens,
             global_slot_mappings=context.global_slot_mappings.index_select(1, global_rows),
@@ -272,9 +276,9 @@ class DecoderReplayState:
         with set_current_vllm_config(self.config):
             for group_id, groups in enumerate(inputs.attn_groups):
                 for group in groups:
-                    if is_circular_kv_cache_spec(group.kv_cache_spec):
-                        continue
                     builder_cls = group.backend.get_builder_cls()
+                    if issubclass(builder_cls, AscendDSAV41StateMetadataBuilder):
+                        continue
                     if issubclass(builder_cls, AscendDSAV41MetadataBuilder):
                         builder = builder_cls(group.kv_cache_spec, group.layer_names, self.config, self.rows.device)
                         builder.prepare_source_rope()
@@ -675,6 +679,8 @@ class DecoderReplayState:
                 common_v41_batch_metadata=batch_shared,
                 common_v41_metadata=group_shared.setdefault(group_id, {}),
                 rope_views=rope,
+                # PCP replay starts after the last KV source layer.
+                build_compressor_metadata=self.replay_pcp_context is None,
                 smla_plan_ratios=self.layers.smla_plan_ratios,
             )
             build_tasks = builder.take_device_metadata_tasks()

@@ -255,29 +255,31 @@ class TestMooncakeOffload(unittest.TestCase):
                 self.assertEqual(set(store.objects), expected)
                 self.assertFalse(store.complete)
 
-    def test_missing_required_prefix_aborts_before_computation(self):
+    def test_missing_required_prefix_reports_invalid_blocks(self):
         worker, _, _ = self.make_ring()
         metadata = self.make_metadata()
         metadata.add_request(self.request(32, previous=16))
-        with self.assertRaisesRegex(RuntimeError, "refusing incomplete"):
-            worker.prepare_layerwise_step(metadata)
+        worker.prepare_layerwise_step(metadata)
+        self.assertTrue(worker._layer_load_aborted.is_set())
+        self.assertTrue(worker.get_block_ids_with_load_errors())
         self.assertFalse(worker.m_store.open_reads)
 
-    def test_failed_put_start_does_not_enable_reuse(self):
-        worker, _, _ = self.make_ring()
-        worker.m_store.batch_put_start = lambda keys, sizes: [-1] * len(keys)
-        metadata = self.make_metadata()
-        metadata.add_request(self.request(16))
-        with self.assertRaisesRegex(RuntimeError, "required PUT session"):
-            worker.prepare_layerwise_step(metadata)
-
-    def test_failed_range_put_stops_before_next_owner(self):
-        worker, arrays, errors = self.make_ring()
-        worker.m_store.batch_copy_put = lambda keys, *args: [-1] * len(keys)
-        with self.assertRaisesRegex(RuntimeError, "asynchronous transfer"):
-            self.run_step(worker, arrays, self.request(16))
-        self.assertTrue(errors)
-        self.assertFalse(worker.m_store.complete)
+    def test_failed_offload_write_allows_retry(self):
+        for operation, malformed in product(("batch_put_start", "batch_copy_put", "batch_commit"), (False, True)):
+            with self.subTest(operation=operation, malformed=malformed):
+                worker, arrays, errors = self.make_ring()
+                failure = (lambda *_: []) if malformed else lambda keys, *_: [-1] * len(keys)
+                with (
+                    patch.object(worker.m_store, operation, side_effect=failure),
+                    self.assertLogs("vllm", level="ERROR"),
+                ):
+                    self.run_step(worker, arrays, self.request(16))
+                self.assertFalse(worker._put_started_keys)
+                self.assertFalse(worker.m_store.objects)
+                self.assertFalse(worker.m_store.complete)
+                self.run_step(worker, arrays, self.request(16))
+                self.assertTrue(worker.m_store.complete)
+                self.assertFalse(errors)
 
     def test_readmission_with_same_request_id_opens_a_fresh_snapshot(self):
         worker, arrays, _ = self.make_ring()
@@ -300,14 +302,6 @@ class TestMooncakeOffload(unittest.TestCase):
         worker.prepare_layerwise_step(AscendConnectorMetadata(set()))
         self.assertFalse(worker.m_store.objects)
         self.assertTrue(all(not tasks for tasks in worker.layer_save_tasks + worker.layer_load_tasks))
-
-    def test_failed_commit_is_reported_at_step_boundary(self):
-        worker, arrays, errors = self.make_ring()
-        worker.m_store.batch_commit = lambda keys: [-1] * len(keys)
-        with self.assertRaisesRegex(RuntimeError, "asynchronous transfer"):
-            self.run_step(worker, arrays, self.request(16))
-        self.assertTrue(errors)
-        self.assertFalse(worker.m_store.complete)
 
     def test_resident_final_layer_ends_load_state_at_last_actual_transfer(self):
         worker, arrays, _ = self.make_ring()
@@ -430,9 +424,11 @@ class TestMooncakeOffload(unittest.TestCase):
 
     def test_hbm_hit_still_prepares_a_store_load_without_new_blocks(self):
         scheduler = LayerwiseKVPoolScheduler.__new__(LayerwiseKVPoolScheduler)
+        scheduler._prefetched_external_hit = None
         scheduler.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=0)
         scheduler.layerwise_offload = True
         scheduler.enable_lookup = True
+        scheduler.cache_coordinator = None
         scheduler.load_async = False
         scheduler.load_specs = {}
         scheduler.cache_transfer_granularity = 16
@@ -458,6 +454,7 @@ class TestMooncakeOffload(unittest.TestCase):
 
     def test_full_prompt_queries_the_aligned_restart_boundary(self):
         scheduler = LayerwiseKVPoolScheduler.__new__(LayerwiseKVPoolScheduler)
+        scheduler._prefetched_external_hit = None
         scheduler.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=0)
         scheduler.layerwise_offload = True
         scheduler.cache_transfer_granularity = 16
@@ -469,6 +466,21 @@ class TestMooncakeOffload(unittest.TestCase):
         scheduler._get_block_key_layerwise_hit_tokens.assert_called_once_with(request, 16, 0)
         scheduler._get_block_key_layerwise_hit_tokens.return_value = 0
         self.assertEqual(scheduler._lookup_external_hit_tokens(request, 0).hit_length, 0)
+
+    def test_explicit_reuse_limit_bounds_offload_lookup(self):
+        scheduler = LayerwiseKVPoolScheduler.__new__(LayerwiseKVPoolScheduler)
+        scheduler._prefetched_external_hit = None
+        scheduler.use_block_key_layerwise = True
+        scheduler.layerwise_offload = True
+        scheduler.cache_transfer_granularity = 16
+        scheduler.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=2)
+        scheduler._get_block_key_layerwise_hit_tokens = MagicMock(return_value=16)
+        request = SimpleNamespace(prompt_token_ids=list(range(34)))
+
+        # The lookahead leaves 32 tokens, but the caller can only reuse 16.
+        result = scheduler._lookup_external_hit_tokens(request, 0, reuse_limit=16)
+        self.assertEqual(result.hit_length, 16)
+        scheduler._get_block_key_layerwise_hit_tokens.assert_called_once_with(request, 16, 0)
 
     def test_shared_kda_rejects_post_acceptance_decode_commits(self):
         worker, _, _ = self.make_ring(hybrid=True)
@@ -559,6 +571,7 @@ def test_missing_required_compressed_page_fails_closed():
         group_uses_align_state=[False],
         grouped_block_size=[128],
         use_eagle=False,
+        kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(sliding_window_reach=0)]),
         _group_reuses_buffer=lambda group: True,
         _reused_layers_by_group={0: {0}},
         _block_key_snapshots={},
@@ -647,6 +660,7 @@ def test_transfer_suffix_snapshots_match_next_step_keys(endpoint, size, hash_lag
         grouped_block_size=[size],
         group_uses_align_state=[False],
         cache_transfer_granularity=4096,
+        kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(sliding_window_reach=0)]),
         _reused_layers_by_group={0: {0}},
         _is_layerwise_save_owner=lambda group: True,
         _layerwise_save_mask=lambda *_: None,
