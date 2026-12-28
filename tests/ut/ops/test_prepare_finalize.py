@@ -312,7 +312,7 @@ class TestPrepareAndFinalize(unittest.TestCase):
     @patch.object(pf, "get_tensor_model_parallel_world_size")
     @patch.object(pf, "get_tensor_model_parallel_rank")
     def test_all2all_sp_lora_indices(self, mock_tp_rank, mock_tp_size):
-        # The same worker handles a mixed batch, an idle DP step and an active batch again.
+        # Both base-only and idle DP ranks can receive LoRA tokens via EP dispatch.
         for tp_size, mixed_shards in (
             (2, [[0, 1, -1], [1, 0, -1]]),
             (4, [[0, 1], [-1, 1], [0, -1], [-1, -1]]),
@@ -326,13 +326,14 @@ class TestPrepareAndFinalize(unittest.TestCase):
                 for slots, expected in (
                     (None, None),
                     ([0, 1, -1, 1, 0], mixed),
+                    ([-1] * 5, [-1] * len(mixed)),
                     ([-1], [-1]),
                     ([1] * tp_size, [1]),
                 ):
                     with self.subTest(tp_size=tp_size, rank=rank, slots=slots):
                         if slots is not None:
                             wrapper.token_lora_indices = torch.tensor(slots)
-                            wrapper.no_lora = slots == [-1]
+                            wrapper.no_lora = all(slot == -1 for slot in slots)
                             layer.set_lora_context(context)
                         rows = len(expected) if expected is not None else 2
                         hidden = torch.randn(rows, 8)
@@ -340,8 +341,21 @@ class TestPrepareAndFinalize(unittest.TestCase):
                         prepared = layer.prepare(hidden, logits, replace_allreduce=True)
                         self.assertIs(prepared.hidden_states, hidden)
                         self.assertIs(prepared.router_logits, logits)
-                        if expected is not None:
+                        if expected is None:
+                            self.assertIsNone(layer.lora_context)
+                            self.assertIsNone(context.split_lora_indices)
+                        else:
                             torch.testing.assert_close(context.split_lora_indices, torch.tensor(expected))
+
+    @patch.object(pf, "get_tensor_model_parallel_world_size", return_value=2)
+    @patch.object(pf, "get_tensor_model_parallel_rank", return_value=0)
+    def test_all2all_sp_rejects_oversized_lora_mapping(self, mock_tp_rank, mock_tp_size):
+        layer = PrepareAndFinalizeWithAll2All(self.moe_config)
+        wrapper = SimpleNamespace(token_lora_indices=torch.zeros(7, dtype=torch.long), no_lora=False)
+        layer.set_lora_context(SimpleNamespace(punica_wrapper=wrapper, split_lora_indices=None))
+
+        with self.assertRaisesRegex(ValueError, "7 tokens.*capacity 6"):
+            layer.prepare(torch.randn(3, 8), torch.randn(3, 2), replace_allreduce=True)
 
     @patch("vllm_ascend.ops.fused_moe.prepare_finalize.get_tensor_model_parallel_world_size", return_value=2)
     @patch("vllm_ascend.ops.fused_moe.prepare_finalize.get_tensor_model_parallel_rank", return_value=0)

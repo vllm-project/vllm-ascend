@@ -160,12 +160,20 @@ class PrepareAndFinalizeWithAll2All(PrepareAndFinalize):
         padded_hidden_states_shape = hidden_states.shape
         if self.replace_allreduce:
             if self.lora_context is not None:
-                # SP pads to equal TP shards. Punica still holds the full mapping for this DP rank.
+                # Punica keeps the full pre-SP mapping for this DP rank. SP pads the
+                # token axis at the end and splits it into equal, contiguous TP shards.
                 num_tokens = self.lora_context.punica_wrapper.token_lora_indices.numel()
+                padded_tokens = hidden_states.shape[0] * self.tp_size
+                pad_size = padded_tokens - num_tokens
+                if pad_size < 0:
+                    raise ValueError(
+                        f"MoE LoRA mapping has {num_tokens} tokens, exceeding SP capacity {padded_tokens} "
+                        f"({hidden_states.shape[0]} rows per rank, TP={self.tp_size})."
+                    )
                 prepare_lora_indices(
                     self.lora_context,
                     num_tokens=num_tokens,
-                    pad_size=hidden_states.shape[0] * self.tp_size - num_tokens,
+                    pad_size=pad_size,
                     tp_size=self.tp_size,
                     tp_rank=self.tp_rank,
                 )
