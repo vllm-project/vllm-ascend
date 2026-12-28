@@ -48,6 +48,13 @@ class AscendFlashAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
     metadata_cls = AscendFlashAttentionMetadata
     supports_draft_decode_metadata_update = True
 
+    # Slots into self._trimmed_views.
+    _QSL, _SEQ_LENS, _BLOCK_TABLE, _SLOT_MAPPING = range(4)
+    # One cached row-trimmed view per common-metadata buffer, indexed by the
+    # slots above. Created lazily on first trim: builders constructed via
+    # __new__ (graph-capture and test paths) skip __init__.
+    _trimmed_views: list[tuple[tuple, torch.Tensor] | None] | None = None
+
     def __init__(
         self,
         kv_cache_spec: AttentionSpec,
@@ -140,23 +147,56 @@ class AscendFlashAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
     def build_for_cudagraph_capture(self, common_attn_metadata):
         return self.build(0, common_attn_metadata)
 
+    def _trim_rows(self, tensor: torch.Tensor, rows: int, slot: int) -> torch.Tensor:
+        """Return ``tensor[:rows]``, reusing the cached view when nothing changed.
+
+        Slicing an NPU tensor pays one dispatcher round-trip (~5 us of host
+        time) even when the range is full. The runner passes persistent
+        buffers whose address, layout and active row count are unchanged
+        across decode steps, so the trimmed view can be reused while the key
+        matches. The view shares storage with the source, so in-place updates
+        remain visible, and holding it keeps the allocator from reusing the
+        address for a different tensor.
+        """
+        if tensor.shape[0] == rows:
+            return tensor
+        views = self._trimmed_views
+        if views is None:
+            views = self._trimmed_views = [None] * 4
+        view_key = (
+            tensor.data_ptr(),
+            tensor.shape,
+            tensor.stride(),
+            tensor.dtype,
+            tensor.device,
+            rows,
+        )
+        cached = views[slot]
+        if cached is not None and cached[0] == view_key:
+            return cached[1]
+        view = tensor[:rows]
+        views[slot] = (view_key, view)
+        return view
+
     def _build_metadata(self, common_attn_metadata):
         """Build from exact device lengths; CPU mirrors may be stale after rejection."""
         num_tokens = common_attn_metadata.num_actual_tokens
         num_reqs = common_attn_metadata.num_reqs
-        query_start_loc = common_attn_metadata.query_start_loc[: num_reqs + 1]
-        seq_lens = common_attn_metadata.seq_lens[:num_reqs]
+        query_start_loc = self._trim_rows(common_attn_metadata.query_start_loc, num_reqs + 1, self._QSL)
+        seq_lens = self._trim_rows(common_attn_metadata.seq_lens, num_reqs, self._SEQ_LENS)
+        block_table = self._trim_rows(common_attn_metadata.block_table_tensor, num_reqs, self._BLOCK_TABLE)
+        slot_mapping = self._trim_rows(common_attn_metadata.slot_mapping, num_tokens, self._SLOT_MAPPING)
         metadata = self.metadata_cls(
             num_actual_tokens=num_tokens,
             num_decode_tokens=num_tokens,
             num_decodes=num_reqs,
-            block_tables=common_attn_metadata.block_table_tensor[:num_reqs],
+            block_tables=block_table,
             query_start_loc=query_start_loc,
             query_start_loc_gpu=query_start_loc,
             seq_lens=seq_lens,
             seq_lens_gpu=seq_lens,
             max_query_len=common_attn_metadata.max_query_len,
-            slot_mapping=common_attn_metadata.slot_mapping[:num_tokens],
+            slot_mapping=slot_mapping,
             causal=common_attn_metadata.causal,
             attn_state=common_attn_metadata.attn_state,
             model_runner_type=self.model_config.runner_type,
