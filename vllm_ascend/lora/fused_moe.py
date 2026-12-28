@@ -96,16 +96,43 @@ def prepare_lora_indices(
     pad_size: int,
     tp_size: int,
     tp_rank: int,
+    already_sharded: bool = False,
 ) -> None:
     """Truncate, pad, and TP-split the per-token LoRA index tensor,
     storing the result in ``lora_context.split_lora_indices``.
 
+    When ``already_sharded=True`` (sequence-parallel MoE where inputs are
+    already TP-sharded to ``num_tokens`` local rows), slice global rows
+    ``[tp_rank * num_tokens, (tp_rank + 1) * num_tokens)`` and pad any
+    trailing rows beyond the batch's valid tokens with ``-1``.
+
     Caller must ensure ``lora_context`` is not ``None``.
     """
-    token_indices = lora_context.punica_wrapper.token_lora_indices
-    token_indices = token_indices[:num_tokens]
-    if pad_size > 0:
-        token_indices = torch.nn.functional.pad(token_indices, (0, pad_size), value=-1)
+    pw = lora_context.punica_wrapper
+    if already_sharded:
+        start = tp_rank * num_tokens if tp_size > 1 else 0
+        full_indices = getattr(pw, "_token_lora_indices", None)
+        indices_len = getattr(pw, "indices_len", None)
+        valid_tokens = int(indices_len[0]) if indices_len and indices_len[0] is not None else None
+        if isinstance(full_indices, torch.Tensor) and valid_tokens is not None and start + num_tokens <= valid_tokens:
+            lora_context.split_lora_indices = torch.narrow(full_indices, 0, start, num_tokens)
+            return
+        values = pw.token_lora_indices
+        available = int(values.size(0)) - start
+        if available >= num_tokens:
+            lora_context.split_lora_indices = torch.narrow(values, 0, start, num_tokens)
+        elif available <= 0:
+            lora_context.split_lora_indices = values.new_full((num_tokens, *values.shape[1:]), -1)
+        else:
+            rows = torch.narrow(values, 0, start, available)
+            pad = values.new_full((num_tokens - available, *values.shape[1:]), -1)
+            lora_context.split_lora_indices = torch.cat((rows, pad), dim=0)
+        return
+
+    target_tokens = num_tokens + max(pad_size, 0)
+    token_indices = pw.token_lora_indices[:num_tokens]
+    if token_indices.size(0) < target_tokens:
+        token_indices = torch.nn.functional.pad(token_indices, (0, target_tokens - token_indices.size(0)), value=-1)
     if tp_size > 1:
         lora_context.split_lora_indices = torch.tensor_split(token_indices, tp_size, dim=0)[tp_rank]
     else:
@@ -306,6 +333,17 @@ def _assert_ascend_moe_lora_supported(base_layer: nn.Module) -> None:
             "Set additional_config.enable_fused_mc2 to 0."
         )
     parallel = getattr(moe_config, "moe_parallel_config", None)
+    lora_config = getattr(vllm_config, "lora_config", None)
+    if (
+        parallel is not None
+        and getattr(parallel, "tp_size", 1) > 1
+        and not parallel.use_ep
+        and getattr(lora_config, "fully_sharded_loras", False)
+    ):
+        raise ValueError(
+            "Ascend routed-expert MoE LoRA does not support --fully-sharded-loras with TP > 1 "
+            "when expert parallelism is disabled. Disable --fully-sharded-loras or enable --enable-expert-parallel."
+        )
     if parallel is not None and parallel.dp_size > 1:
         # Flattened TP gathers remote activations but only has a local token-to-slot mapping.
         if not parallel.use_ep:
@@ -571,6 +609,20 @@ class AscendFusedMoEWithLoRA(FusedMoEWithLoRA):
     # ------------------------------------------------------------------
     # Mapping
     # ------------------------------------------------------------------
+    def __setattr__(self, name: str, value) -> None:
+        super().__setattr__(name, value)
+        # On vLLM v0.36.0, LoRAModelManager rewires aliases (e.g. mlp.experts.gate)
+        # onto the outer MoERunner LoRA wrapper without unwrapping base_layer.
+        # Upstream vLLM main unwraps parent.base_layer natively.
+        if (
+            vllm_version_is("0.36.0")
+            and name in ("gate", "shared_expert_gate")
+            and isinstance(value, BaseLayerWithLoRA)
+        ):
+            base_layer = self._modules.get("base_layer")
+            if base_layer is not None and name in base_layer._modules:
+                setattr(base_layer, name, value)
+
     def set_mapping(self, punica_wrapper):
         # Upstream FusedMoEWithLoRA.set_mapping (vllm v0.22.0+) chains into
         # ``self._moe_kernel.fused_experts.set_lora_context(...)``, but

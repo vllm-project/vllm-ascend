@@ -39,12 +39,14 @@ from vllm_ascend.attention.utils import mark_fused_preprocess_lora_unsupported
 from vllm_ascend.lora.fused_moe import AscendFusedMoE3DWithLoRA, AscendFusedMoEWithLoRA
 from vllm_ascend.lora.utils import (
     AscendColumnParallelLinearWithLoRA,
+    AscendGateLinearWithLoRA,
     AscendLoRAValidation,
     AscendMergedColumnParallelLinearWithLoRA,
     AscendMergedQKVParallelLinearWithLoRA,
     AscendReplicatedLinearWithLoRA,
     AscendRowParallelLinearWithLoRA,
     AscendUnshardedMergedSubclassWithLoRA,
+    AscendUnshardedVariableSliceWithLoRA,
     AscendVariableSliceWithLoRA,
     refresh_all_lora_classes,
     register_lora_wrappers,
@@ -180,12 +182,14 @@ def test_refresh_all_lora_classes_prepends_ascend_wrappers() -> None:
         expected_prefix = [
             AscendLoRAValidation,
             AscendVariableSliceWithLoRA,
+            AscendUnshardedVariableSliceWithLoRA,
             AscendUnshardedMergedSubclassWithLoRA,
             AscendRowParallelLinearWithLoRA,
             AscendColumnParallelLinearWithLoRA,
             AscendMergedColumnParallelLinearWithLoRA,
             AscendMergedQKVParallelLinearWithLoRA,
             AscendReplicatedLinearWithLoRA,
+            AscendGateLinearWithLoRA,
             AscendFusedMoEWithLoRA,
             AscendFusedMoE3DWithLoRA,
         ]

@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
+import vllm.config
 import vllm.lora.utils
 from torch import nn
 from transformers import PretrainedConfig
@@ -22,6 +23,7 @@ from vllm.lora.layers.fused_moe import FusedMoE3DWithLoRA, FusedMoEWithLoRA
 from vllm.lora.layers.utils import _not_fully_sharded_can_replace
 from vllm.model_executor.custom_op import maybe_get_oot_by_class
 from vllm.model_executor.layers.fused_moe import MoERunner
+from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
@@ -488,6 +490,57 @@ class AscendReplicatedLinearWithLoRA(_SingleLinearLoRAWrapper, ReplicatedLinearW
     base_layer_cls = ReplicatedLinear
 
 
+class AscendUnshardedVariableSliceWithLoRA(MergedColumnParallelLinearVariableSliceWithLoRA):
+    """Allow unsharded (tp_size == 1) 3+-slice merged linears under fully_sharded_loras."""
+
+    @classmethod
+    def can_replace_layer(
+        cls,
+        source_layer: nn.Module,
+        lora_config: LoRAConfig,
+        packed_modules_list: list,
+        model_config: PretrainedConfig | None = None,
+    ) -> bool:
+        return (
+            lora_config.fully_sharded_loras
+            and isinstance(source_layer, maybe_get_oot_by_class(MergedColumnParallelLinear))
+            and getattr(source_layer, "tp_size", None) == 1
+            and len(packed_modules_list) >= 3
+        )
+
+
+class AscendGateLinearWithLoRA(ReplicatedLinearWithLoRA):
+    """Wrap AscendGateLinear (a GateLinear subclass) via ReplicatedLinearWithLoRA."""
+
+    @classmethod
+    def can_replace_layer(
+        cls,
+        source_layer: nn.Module,
+        lora_config: LoRAConfig,
+        packed_modules_list: list,
+        model_config: PretrainedConfig | None = None,
+    ) -> bool:
+        if not isinstance(source_layer, GateLinear):
+            return False
+        # C++ bgmv_expand/sgmv_expand kernels (used on A2 when max_lora_rank < 128)
+        # only support half/bf16 outputs; skip FP32-output routers there so other
+        # MoE models on A2 do not hit TORCH_CHECK when max_loras > 1.
+        out_dtype = getattr(source_layer, "out_dtype", None)
+        if out_dtype not in (torch.float16, torch.bfloat16):
+            from vllm_ascend.device.device_config import get_ascend_device_type
+            from vllm_ascend.device.hardware import AscendDeviceType
+
+            if get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5):
+                return False
+        vllm_config = vllm.config.get_current_vllm_config_or_none()
+        if vllm_config is not None:
+            parallel = vllm_config.parallel_config
+            if parallel.tensor_parallel_size > 1 and parallel.use_sequence_parallel_moe:
+                # SP MoE routers receive TP-local token shards and require TP-shard-aware Punica mapping.
+                return bool(getattr(source_layer, "_ascend_sp_lora_mapped", False))
+        return True
+
+
 def _expand_skipped_module_names(model: nn.Module, adapter_manager, name: str) -> set[str]:
     """Collect module key variants (direct, stripped model., and text-backbone mm aliases)."""
     names = {name}
@@ -579,12 +632,14 @@ def refresh_all_lora_classes():
     ascend_classes = (
         AscendLoRAValidation,
         AscendVariableSliceWithLoRA,
+        AscendUnshardedVariableSliceWithLoRA,
         AscendUnshardedMergedSubclassWithLoRA,
         AscendRowParallelLinearWithLoRA,
         AscendColumnParallelLinearWithLoRA,
         AscendMergedColumnParallelLinearWithLoRA,
         AscendMergedQKVParallelLinearWithLoRA,
         AscendReplicatedLinearWithLoRA,
+        AscendGateLinearWithLoRA,
         AscendFusedMoEWithLoRA,
         AscendFusedMoE3DWithLoRA,
     )
