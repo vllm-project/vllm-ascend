@@ -18,6 +18,7 @@ from __future__ import annotations
 import math
 
 import pytest
+
 from vllm_ascend.observability.runtime_config.schema import (
     ConfigField,
     DetectorSchema,
@@ -42,9 +43,7 @@ def test_coerce_int_rejects_nonfinite(bad_value: float) -> None:
 def test_validate_detector_section_rejects_inf_float_field() -> None:
     detector_schema = DetectorSchema(
         section_key="demo",
-        fields=(
-            ConfigField(name="threshold", default=1.0, kind="float", min_value=0.0),
-        ),
+        fields=(ConfigField(name="threshold", default=1.0, kind="float", min_value=0.0),),
     )
     section = {"threshold": float("inf")}
     with pytest.raises(ValueError, match="finite number"):
