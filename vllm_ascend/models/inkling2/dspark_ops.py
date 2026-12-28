@@ -711,3 +711,185 @@ def block_decode_attention(
         scores = torch.einsum("qhd,khd->hqk", q_req, k_req) * scale
         probs = scores.softmax(dim=-1)
         out_3d[rows] = torch.einsum("hqk,khd->qhd", probs, v_req).to(out_3d.dtype)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "num_tokens",
+        "stride_kt",
+        "stride_kh",
+        "stride_vt",
+        "stride_vh",
+        "stride_kcb",
+        "stride_kcp",
+        "stride_kch",
+        "stride_vcb",
+        "stride_vcp",
+        "stride_vch",
+        "block_size",
+        "num_slots",
+    ]
+)
+def _scatter_kv_cache_kernel(
+    K,
+    V,
+    K_CACHE,
+    V_CACHE,
+    SLOT_MAPPING,
+    num_tokens,
+    stride_kt,
+    stride_kh,
+    stride_vt,
+    stride_vh,
+    stride_kcb,
+    stride_kcp,
+    stride_kch,
+    stride_vcb,
+    stride_vcp,
+    stride_vch,
+    block_size,
+    num_slots,
+    NUM_KV_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    num_progs = tl.num_programs(0)
+    total_work = num_tokens * NUM_KV_HEADS
+    base = total_work // num_progs
+    extra = total_work % num_progs
+    start = pid * base + tl.minimum(pid, extra)
+    count = base + tl.where(pid < extra, 1, 0)
+
+    offs_d = tl.arange(0, BLOCK_D)
+    stride_kt_64 = stride_kt.to(tl.int64)
+    stride_kh_64 = stride_kh.to(tl.int64)
+    stride_vt_64 = stride_vt.to(tl.int64)
+    stride_vh_64 = stride_vh.to(tl.int64)
+    stride_kcb_64 = stride_kcb.to(tl.int64)
+    stride_kcp_64 = stride_kcp.to(tl.int64)
+    stride_kch_64 = stride_kch.to(tl.int64)
+    stride_vcb_64 = stride_vcb.to(tl.int64)
+    stride_vcp_64 = stride_vcp.to(tl.int64)
+    stride_vch_64 = stride_vch.to(tl.int64)
+    block_size_64 = block_size.to(tl.int64)
+    num_slots_64 = num_slots.to(tl.int64)
+
+    for idx in range(count):
+        item = start + idx
+        tok = (item // NUM_KV_HEADS).to(tl.int64)
+        head = (item % NUM_KV_HEADS).to(tl.int64)
+        slot = tl.load(SLOT_MAPPING + tok).to(tl.int64)
+        if (slot >= 0) & (slot < num_slots_64):
+            blk = slot // block_size_64
+            pos = slot % block_size_64
+            k_src = K + tok * stride_kt_64 + head * stride_kh_64
+            v_src = V + tok * stride_vt_64 + head * stride_vh_64
+            k_dst = K_CACHE + blk * stride_kcb_64 + pos * stride_kcp_64 + head * stride_kch_64
+            v_dst = V_CACHE + blk * stride_vcb_64 + pos * stride_vcp_64 + head * stride_vch_64
+            for d0 in range(0, HEAD_DIM, BLOCK_D):
+                cols = d0 + offs_d
+                mask = cols < HEAD_DIM
+                k_val = tl.load(k_src + cols, mask=mask, other=0.0)
+                v_val = tl.load(v_src + cols, mask=mask, other=0.0)
+                if K.dtype.element_ty != K_CACHE.dtype.element_ty:
+                    k_val = k_val.to(tl.float32).to(K_CACHE.dtype.element_ty)
+                if V.dtype.element_ty != V_CACHE.dtype.element_ty:
+                    v_val = v_val.to(tl.float32).to(V_CACHE.dtype.element_ty)
+                tl.store(k_dst + cols, k_val, mask=mask)
+                tl.store(v_dst + cols, v_val, mask=mask)
+
+
+@torch.no_grad()
+def scatter_kv_cache(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+) -> None:
+    """Stride-aware K/V scatter into paged (possibly non-contiguous unified) caches.
+
+    `key_cache` and `value_cache` use token-major logical shape
+    `(num_blocks, block_size, num_kv_heads, head_dim)` and may have arbitrary
+    non-contiguous outer strides (such as unified KV pool component views where
+    `aclnnScatterPaKvCache` rejects non-contiguous `keyCacheRef`/`valueCacheRef`).
+    Tokens with `slot_mapping[i] < 0` or `slot_mapping[i] >= num_blocks * block_size`
+    are skipped.
+    """
+    if k.ndim != 3 or v.shape != k.shape:
+        raise ValueError(f"k and v must be 3D tensors with matching shape, got {tuple(k.shape)} and {tuple(v.shape)}")
+    if key_cache.ndim != 4 or value_cache.shape != key_cache.shape:
+        raise ValueError(
+            "key_cache and value_cache must be 4D tensors with matching shape, "
+            f"got {tuple(key_cache.shape)} and {tuple(value_cache.shape)}"
+        )
+    num_tokens, num_kv_heads, head_dim = k.shape
+    num_blocks, block_size = key_cache.shape[0], key_cache.shape[1]
+    if key_cache.shape[2] != num_kv_heads or key_cache.shape[3] != head_dim:
+        raise ValueError(
+            f"KV cache head shape {tuple(key_cache.shape[2:])} does not match k/v {(num_kv_heads, head_dim)}"
+        )
+    if slot_mapping.ndim != 1 or slot_mapping.shape[0] != num_tokens:
+        raise ValueError(f"slot_mapping must have shape ({num_tokens},), got {tuple(slot_mapping.shape)}")
+    if slot_mapping.dtype not in (torch.int32, torch.int64):
+        raise ValueError(f"slot_mapping must be int32 or int64, got {slot_mapping.dtype}")
+    if not (k.device == v.device == key_cache.device == value_cache.device == slot_mapping.device):
+        raise ValueError(
+            "scatter_kv_cache tensors must reside on the same device, got "
+            f"k={k.device}, v={v.device}, key_cache={key_cache.device}, "
+            f"value_cache={value_cache.device}, slot_mapping={slot_mapping.device}"
+        )
+    if num_tokens == 0 or num_blocks == 0 or num_kv_heads == 0 or head_dim == 0 or block_size == 0:
+        return
+    num_slots = num_blocks * block_size
+
+    _triton_dtypes = (torch.bfloat16, torch.float16, torch.float32)
+    if (
+        _use_npu_triton(k)
+        and key_cache.stride(3) == 1
+        and value_cache.stride(3) == 1
+        and k.dtype in _triton_dtypes
+        and v.dtype == k.dtype
+        and key_cache.dtype in _triton_dtypes
+        and value_cache.dtype == key_cache.dtype
+    ):
+        k_in = k if k.stride(2) == 1 else k.contiguous()
+        v_in = v if v.stride(2) == 1 else v.contiguous()
+        slots_in = slot_mapping if slot_mapping.is_contiguous() else slot_mapping.contiguous()
+        block_d = max(16, min(triton.next_power_of_2(head_dim), 256))
+        grid = (min(num_tokens * num_kv_heads, _num_vector_cores()),)
+        _scatter_kv_cache_kernel[grid](
+            k_in,
+            v_in,
+            key_cache,
+            value_cache,
+            slots_in,
+            num_tokens,
+            k_in.stride(0),
+            k_in.stride(1),
+            v_in.stride(0),
+            v_in.stride(1),
+            key_cache.stride(0),
+            key_cache.stride(1),
+            key_cache.stride(2),
+            value_cache.stride(0),
+            value_cache.stride(1),
+            value_cache.stride(2),
+            block_size,
+            num_slots,
+            NUM_KV_HEADS=num_kv_heads,
+            HEAD_DIM=head_dim,
+            BLOCK_D=block_d,
+            multibuffer=False,
+        )
+        return
+
+    valid = (slot_mapping >= 0) & (slot_mapping < num_slots)
+    slots = slot_mapping[valid].long()
+    if slots.numel() == 0:
+        return
+    blocks = slots // block_size
+    offsets = slots % block_size
+    key_cache[blocks, offsets] = k[valid].to(key_cache.dtype)
+    value_cache[blocks, offsets] = v[valid].to(value_cache.dtype)

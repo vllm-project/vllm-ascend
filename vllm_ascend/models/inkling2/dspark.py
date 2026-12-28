@@ -6,6 +6,7 @@ by a recurrent (`rnn_hidden`) Markov head."""
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable
 from typing import cast
 
@@ -46,8 +47,24 @@ from .dspark_ops import (
     mix_rmsnorm,
     qk_norm_rope_,
     rope_,
+    scatter_kv_cache,
     silu_and_mul,
 )
+
+
+def _is_dense_contiguous_cache(cache: torch.Tensor) -> bool:
+    """Return True only when `cache` has dense, unpadded contiguous strides.
+
+    PyTorch reports `is_contiguous() == True` when a strided axis has size 1
+    (e.g. a 1-block unified KV view or `num_kv_heads == 1` transposed BNSD view),
+    so verify every dimension's stride matches the dense row-major product.
+    """
+    return (
+        cache.ndim >= 1
+        and cache.numel() > 0
+        and cache.is_contiguous()
+        and cache.stride() == tuple(math.prod(cache.shape[d + 1 :]) for d in range(cache.ndim))
+    )
 
 
 class _RMSNorm(nn.Module):
@@ -174,8 +191,34 @@ class AscendInkling2DraftSelfAttention(nn.Module):
         kv_pair = self._kv_cache_pair()
         if kv_pair is None:
             return
-        impl = cast(AscendAttentionBackendImpl, self.attn.impl)
-        impl.do_kv_cache_update(self.attn, k, v, list(kv_pair), slot_mapping.to(torch.int32))
+        num_write = min(k.shape[0], v.shape[0], slot_mapping.shape[0])
+        if num_write == 0:
+            return
+        k = k[:num_write]
+        v = v[:num_write]
+        slot_mapping = slot_mapping[:num_write]
+        key_cache, value_cache = kv_pair
+        use_bnsd = bool(getattr(self.attn.impl, "use_bnsd_kv_cache", False))
+        # Unified KV cache views interleave K and V inside each physical block
+        # stride (`key_cache.is_contiguous() == False`), which `aclnnScatterPaKvCache`
+        # rejects with EZ9999; BNSD backend scatter also requires `_C_ascend`.
+        can_use_backend_scatter = (
+            _is_dense_contiguous_cache(key_cache)
+            and _is_dense_contiguous_cache(value_cache)
+            and (
+                not use_bnsd
+                or key_cache.device.type != "npu"
+                or hasattr(getattr(torch.ops, "_C_ascend", None), "npu_scatter_pa_kv_cache")
+            )
+        )
+        if can_use_backend_scatter:
+            impl = cast(AscendAttentionBackendImpl, self.attn.impl)
+            impl.do_kv_cache_update(self.attn, k, v, list(kv_pair), slot_mapping.to(torch.int32))
+            return
+        if use_bnsd:
+            key_cache = key_cache.transpose(1, 2)
+            value_cache = value_cache.transpose(1, 2)
+        scatter_kv_cache(k, v, key_cache, value_cache, slot_mapping)
 
     def forward(self, positions: torch.Tensor, x: torch.Tensor, cos_sin_cache: torch.Tensor) -> torch.Tensor:
         qkv = F.linear(x, self.qkv_proj.weight)

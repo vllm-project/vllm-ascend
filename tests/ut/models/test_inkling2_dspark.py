@@ -518,6 +518,58 @@ def test_ascend_inkling2_dspark_model_attach_attention_context_and_load_weights(
         with pytest.raises(RuntimeError, match="2-tensor K/V cache"):
             attn_mod._kv_cache_pair()
 
+        # Strided unified KV views (both LBNHC and BNSD, plus 1-block strided view):
+        # `_write_kv` must bypass `do_kv_cache_update` (aclnnScatterPaKvCache rejects
+        # non-contiguous views) and write exact entries readable by `block_decode_attention`.
+        sentinel = -100.0
+        for use_bnsd in (False, True):
+            for num_blocks in (2, 1):
+                attn_mod.attn.impl.do_kv_cache_update.reset_mock()
+                attn_mod.attn.impl.use_bnsd_kv_cache = use_bnsd
+                page_size, nkv, hd = 4, 2, 8
+                comp_elems = page_size * nkv * hd
+                pad_elems = 16
+                block_stride_elems = 2 * comp_elems + pad_elems
+                backing = torch.full((num_blocks * block_stride_elems,), sentinel, dtype=torch.bfloat16)
+                shape = (num_blocks, nkv, page_size, hd) if use_bnsd else (num_blocks, page_size, nkv, hd)
+                inner_strides = (page_size * hd, hd, 1) if use_bnsd else (nkv * hd, hd, 1)
+                k_unified = torch.as_strided(backing, shape, (block_stride_elems, *inner_strides), storage_offset=0)
+                v_unified = torch.as_strided(
+                    backing, shape, (block_stride_elems, *inner_strides), storage_offset=comp_elems
+                )
+                attn_mod.attn.kv_cache = (k_unified, v_unified)
+                ctx_slots = torch.tensor([0, 1, -1], dtype=torch.int32)
+                model.precompute_and_store_context_kv(
+                    ctx_states, torch.tensor([0, 1, 2], dtype=torch.int64), [ctx_slots]
+                )
+                attn_mod.attn.impl.do_kv_cache_update.assert_not_called()
+                # Trailing guard padding inside every physical page must stay untouched.
+                for b in range(num_blocks):
+                    guard_start = b * block_stride_elems + 2 * comp_elems
+                    assert torch.all(backing[guard_start : guard_start + pad_elems] == sentinel)
+                k_tok = k_unified.transpose(1, 2) if use_bnsd else k_unified
+                v_tok = v_unified.transpose(1, 2) if use_bnsd else v_unified
+                assert torch.all(k_tok[0, 2] == sentinel) and torch.all(v_tok[0, 2] == sentinel)
+                assert not torch.all(k_tok[0, 0] == sentinel) and not torch.all(v_tok[0, 0] == sentinel)
+
+                if num_blocks == 2:
+                    md_u = SimpleNamespace(
+                        slot_mapping=torch.tensor([2, 3, 4, 5], dtype=torch.int32),
+                        block_tables=torch.tensor([[0, 1]], dtype=torch.int32),
+                        seq_lens_gpu=torch.tensor([6], dtype=torch.int32),
+                        seq_lens=torch.tensor([6], dtype=torch.int32),
+                    )
+                    with patch.object(
+                        dspark,
+                        "get_forward_context",
+                        return_value=SimpleNamespace(attn_metadata={"model.layers.0.self_attn.attn": md_u}),
+                    ):
+                        out_u = model(torch.tensor([1, 0, 0, 0]), torch.tensor([2, 3, 4, 5]))
+                    attn_mod.attn.impl.do_kv_cache_update.assert_not_called()
+                    assert out_u.shape == (4, 16) and torch.isfinite(out_u.float()).all()
+                    assert not torch.all(k_tok[1, 1] == sentinel) and torch.all(k_tok[1, 2] == sentinel)
+        attn_mod.attn.impl.use_bnsd_kv_cache = False
+
         base = model.compute_base_logits(out[1:4])
         assert base.shape == (3, 32) and base.dtype == torch.bfloat16
         f_rnn = model.compute_f_rnn(torch.ones(1, 32, dtype=torch.bfloat16))
@@ -526,6 +578,98 @@ def test_ascend_inkling2_dspark_model_attach_attention_context_and_load_weights(
         assert logits.shape == (1, 28)
         toks = model.markov_argmax(base[:1], torch.zeros_like(base[:1]))
         assert toks.shape == (1,) and toks.dtype == torch.int64
+
+
+@pytest.mark.parametrize("layout", ["BSHD", "BNSD"])
+@pytest.mark.parametrize("num_blocks", [1, 3])
+def test_scatter_kv_cache_strided_unified_and_negative_slots(layout, num_blocks):
+    """Verify stride-aware KV scatter preserves backing layout, skips out-of-range slots, and handles strided k/v."""
+    g = torch.Generator().manual_seed(855)
+    page_size, num_kv_heads, head_dim = 4, 2, 16
+    comp_elems = page_size * num_kv_heads * head_dim
+    pad_elems = 32
+    block_stride_elems = 2 * comp_elems + pad_elems
+    backing = torch.full((num_blocks * block_stride_elems,), -9.0, dtype=torch.bfloat16)
+
+    if layout == "BNSD":
+        raw_k = torch.as_strided(
+            backing,
+            (num_blocks, num_kv_heads, page_size, head_dim),
+            (block_stride_elems, page_size * head_dim, head_dim, 1),
+            storage_offset=0,
+        )
+        raw_v = torch.as_strided(
+            backing,
+            (num_blocks, num_kv_heads, page_size, head_dim),
+            (block_stride_elems, page_size * head_dim, head_dim, 1),
+            storage_offset=comp_elems,
+        )
+        assert not dspark._is_dense_contiguous_cache(raw_k)
+        assert not dspark._is_dense_contiguous_cache(raw_v)
+        k_cache, v_cache = raw_k.transpose(1, 2), raw_v.transpose(1, 2)
+    else:
+        k_cache = torch.as_strided(
+            backing,
+            (num_blocks, page_size, num_kv_heads, head_dim),
+            (block_stride_elems, num_kv_heads * head_dim, head_dim, 1),
+            storage_offset=0,
+        )
+        v_cache = torch.as_strided(
+            backing,
+            (num_blocks, page_size, num_kv_heads, head_dim),
+            (block_stride_elems, num_kv_heads * head_dim, head_dim, 1),
+            storage_offset=comp_elems,
+        )
+        assert not dspark._is_dense_contiguous_cache(k_cache)
+        assert not dspark._is_dense_contiguous_cache(v_cache)
+
+    # Non-contiguous k/v sliced from a fused QKV projection, plus negative and out-of-range slots.
+    qkv = torch.randn(6, (4 + 2 * num_kv_heads) * head_dim, generator=g).bfloat16()
+    q_sz, kv_sz = 4 * head_dim, num_kv_heads * head_dim
+    k = qkv[:, q_sz : q_sz + kv_sz].view(6, num_kv_heads, head_dim)
+    v = qkv[:, q_sz + kv_sz :].view(6, num_kv_heads, head_dim)
+    cap = num_blocks * page_size
+    slots = (
+        torch.tensor([0, -1, 3, cap, -1, 1], dtype=torch.int32)
+        if num_blocks == 1
+        else torch.tensor([0, -1, 5, cap, -1, 10], dtype=torch.int64)
+    )
+    dspark_ops.scatter_kv_cache(k, v, k_cache, v_cache, slots)
+
+    written = set()
+    for tok, s in enumerate(slots.tolist()):
+        if 0 <= s < cap:
+            blk, pos = divmod(s, page_size)
+            written.add((blk, pos))
+            assert torch.equal(k_cache[blk, pos], k[tok])
+            assert torch.equal(v_cache[blk, pos], v[tok])
+    for blk in range(num_blocks):
+        for pos in range(page_size):
+            if (blk, pos) not in written:
+                assert torch.all(k_cache[blk, pos] == -9.0)
+                assert torch.all(v_cache[blk, pos] == -9.0)
+        guard_start = blk * block_stride_elems + 2 * comp_elems
+        assert torch.all(backing[guard_start : guard_start + pad_elems] == -9.0)
+
+    # All-negative, out-of-range, 0-block, and empty-token calls must be pure no-ops.
+    before = backing.clone()
+    dspark_ops.scatter_kv_cache(k[:2], v[:2], k_cache, v_cache, torch.tensor([-1, cap + 3], dtype=torch.int32))
+    dspark_ops.scatter_kv_cache(k[:0], v[:0], k_cache, v_cache, torch.empty(0, dtype=torch.int32))
+    empty_k_cache = torch.empty((0, page_size, num_kv_heads, head_dim), dtype=torch.bfloat16)
+    empty_v_cache = torch.empty((0, page_size, num_kv_heads, head_dim), dtype=torch.bfloat16)
+    dspark_ops.scatter_kv_cache(k[:2], v[:2], empty_k_cache, empty_v_cache, torch.tensor([0, 1], dtype=torch.int32))
+    assert torch.equal(backing, before)
+
+    # Single-head transposed BNSD view reports is_contiguous()==True in PyTorch
+    # but has non-dense inner stride; `_is_dense_contiguous_cache` must reject it.
+    single_head_bnsd = torch.zeros((2, 1, page_size, head_dim), dtype=torch.bfloat16).transpose(1, 2)
+    assert single_head_bnsd.is_contiguous() and not dspark._is_dense_contiguous_cache(single_head_bnsd)
+
+    # Validation errors on mismatched shapes or slot dtype.
+    with pytest.raises(ValueError, match="slot_mapping"):
+        dspark_ops.scatter_kv_cache(k, v, k_cache, v_cache, slots[:2])
+    with pytest.raises(ValueError, match="int32 or int64"):
+        dspark_ops.scatter_kv_cache(k[:2], v[:2], k_cache, v_cache, torch.tensor([0.0, 1.0], dtype=torch.float32))
 
 
 def test_ascend_inkling2_dspark_speculator_mro_and_vocab_sharding_guards():

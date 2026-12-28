@@ -16,6 +16,7 @@ from vllm_ascend.models.inkling2.dspark_ops import (
     mix_rmsnorm,
     qk_norm_rope_,
     rope_,
+    scatter_kv_cache,
     silu_and_mul,
 )
 
@@ -133,3 +134,83 @@ def test_block_decode_attention_npu(num_heads: int, num_kv_heads: int, page: int
         scores = torch.einsum("qhd,khd->hqk", q[rows].float(), keys) * head_dim**-0.5
         ref = torch.einsum("hqk,khd->qhd", scores.softmax(-1), vals)
         torch.testing.assert_close(out3[rows].float(), ref, atol=2.5e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("page", [16, 128])
+@pytest.mark.parametrize("layout", ["BSHD", "BNSD"])
+@pytest.mark.parametrize("slot_dtype", [torch.int32, torch.int64])
+def test_scatter_kv_cache_strided_unified_npu(page: int, layout: str, slot_dtype: torch.dtype) -> None:
+    g = torch.Generator().manual_seed(856)
+    num_blocks, num_heads, num_kv_heads, head_dim = 3, 24, 8, 128
+    comp_elems = page * num_kv_heads * head_dim
+    pad_elems = 256
+    block_stride_elems = 2 * comp_elems + pad_elems
+    backing = torch.full((num_blocks * block_stride_elems,), -5.0, dtype=torch.bfloat16, device=DEVICE)
+
+    if layout == "BNSD":
+        raw_k = torch.as_strided(
+            backing,
+            (num_blocks, num_kv_heads, page, head_dim),
+            (block_stride_elems, page * head_dim, head_dim, 1),
+            storage_offset=0,
+        )
+        raw_v = torch.as_strided(
+            backing,
+            (num_blocks, num_kv_heads, page, head_dim),
+            (block_stride_elems, page * head_dim, head_dim, 1),
+            storage_offset=comp_elems,
+        )
+        k_cache, v_cache = raw_k.transpose(1, 2), raw_v.transpose(1, 2)
+    else:
+        k_cache = torch.as_strided(
+            backing,
+            (num_blocks, page, num_kv_heads, head_dim),
+            (block_stride_elems, num_kv_heads * head_dim, head_dim, 1),
+            storage_offset=0,
+        )
+        v_cache = torch.as_strided(
+            backing,
+            (num_blocks, page, num_kv_heads, head_dim),
+            (block_stride_elems, num_kv_heads * head_dim, head_dim, 1),
+            storage_offset=comp_elems,
+        )
+
+    cap = num_blocks * page
+    num_tokens = 14
+    qkv = torch.randn(num_tokens, (num_heads + 2 * num_kv_heads) * head_dim, generator=g).bfloat16().to(DEVICE)
+    q_sz, kv_sz = num_heads * head_dim, num_kv_heads * head_dim
+    k = qkv[:, q_sz : q_sz + kv_sz].view(num_tokens, num_kv_heads, head_dim)
+    v = qkv[:, q_sz + kv_sz :].view(num_tokens, num_kv_heads, head_dim)
+    slots = torch.tensor(
+        [0, 1, 2, 3, -1, page - 1, page, page + 3, cap, 2 * page, 2 * page + 5, -1, 4, 5],
+        dtype=slot_dtype,
+        device=DEVICE,
+    )
+    scatter_kv_cache(k, v, k_cache, v_cache, slots)
+
+    written = set()
+    for tok, s in enumerate(slots.cpu().tolist()):
+        if 0 <= s < cap:
+            blk, pos = divmod(s, page)
+            written.add((blk, pos))
+            assert torch.equal(k_cache[blk, pos], k[tok])
+            assert torch.equal(v_cache[blk, pos], v[tok])
+    for blk in range(num_blocks):
+        guard_start = blk * block_stride_elems + 2 * comp_elems
+        assert torch.all(backing[guard_start : guard_start + pad_elems] == -5.0)
+    assert (0, 6) not in written
+    assert torch.all(k_cache[0, 6] == -5.0) and torch.all(v_cache[0, 6] == -5.0)
+
+    # Round-trip: verify `block_decode_attention` reads back the scattered unified KV slots accurately.
+    block = 4
+    q = torch.randn(block, num_heads, head_dim, generator=g).bfloat16().to(DEVICE)
+    out = torch.full((block, num_heads * head_dim), float("nan"), dtype=torch.bfloat16, device=DEVICE)
+    bt = torch.tensor([[0]], dtype=torch.int32, device=DEVICE)
+    seqlens = torch.tensor([6], dtype=torch.int32, device=DEVICE)
+    block_decode_attention(q, k_cache, v_cache, out, block_table=bt, cache_seqlens=seqlens, block=block, window=0)
+    group = num_heads // num_kv_heads
+    keys = k_cache[0, :6].float().repeat_interleave(group, dim=1)
+    vals = v_cache[0, :6].float().repeat_interleave(group, dim=1)
+    scores = torch.einsum("qhd,khd->hqk", q.float(), keys) * head_dim**-0.5
+    ref = torch.einsum("hqk,khd->qhd", scores.softmax(-1), vals)
+    torch.testing.assert_close(out.view(block, num_heads, head_dim).float(), ref, atol=2.5e-2, rtol=2e-2)
