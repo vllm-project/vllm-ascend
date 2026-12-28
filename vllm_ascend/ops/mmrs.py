@@ -31,6 +31,10 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
     MM + ReduceScatter. Both paths return the SP token shard, so the caller
     never branches.
 
+    The lower token bound (min_tokens) is inclusive. A finite upper bound
+    (max_tokens) is exclusive. Setting max_tokens to None removes only
+    the upper bound.
+
     Every gate is evaluated dynamically in _can_fuse, keeping the only
     fused/fallback branch in run(). Facts that cannot change after loading
     (config, hardware capability, layer layout) are cached once at
