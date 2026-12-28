@@ -597,7 +597,14 @@
             "zai-org/GLM-ASR-Nano-2512",
             "zai-org/GLM-OCR",
             "zai-org/chatglm3-6b",
-            "zeroentropy/zerank-2-reranker"
+            "zeroentropy/zerank-2-reranker",
+            "jinaai/jina-embeddings-v3-hf",
+            "rednote-hilab/dots.ocr",
+            "LiquidAI/LFM3-VL-2B",
+            "google/siglip2-base-patch16-naflex",
+            "inclusionAI/Ling-3.0-flash-VL",
+            "ATH-MaaS/Ovis2.5-2B",
+            "OpenGVLab/InternVL3-1B-hf"
         ],
         "a3": [
             "AI-ModelScope/AI21-Jamba-1.5-Mini",
