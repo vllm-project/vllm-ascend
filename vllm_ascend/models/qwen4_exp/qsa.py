@@ -1116,7 +1116,6 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             not fused
             and not packed
             and packed_rows is None
-            and source_row_map is None
             and self._fused_norm_rope_eligible(raw_rows, positions, compressed_cache)
         ):
             # Keep main's existing fusion when the optional cache extension is absent.
@@ -1127,6 +1126,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
                 rotary_cache=rotary_cache,
                 compressed_cache=compressed_cache,
                 norm_eps=self.k_layernorm.variance_epsilon,
+                **compression_kwargs,
             )
             fused = True
         if not fused:
@@ -1388,7 +1388,16 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         if kv_format is QSAKVCacheFormat.INT8_C8:
             if len(kv_cache) != 3:
                 raise ValueError("QSA INT8 C8 cache requires K, V and K scales")
-            store_qsa_c8_kv_rows(key_cache, value_cache, kv_cache[2], slot_mapping, key, value, layer.fa_v.scale)
+            store_qsa_c8_kv_rows(
+                key_cache,
+                value_cache,
+                kv_cache[2],
+                slot_mapping,
+                key,
+                value,
+                layer.fa_v.scale,
+                source_row_map=source_row_map,
+            )
             return
         is_hnd = resolve_qsa_kv_layout(key_cache)[1] == "PA_BNBD"
         if kv_format is QSAKVCacheFormat.MXFP4_C4:
@@ -3200,25 +3209,32 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             main_key_cache = main_value_cache = None
         else:
             main_key_cache, main_value_cache = (_qsa_cache_store_view(cache) for cache in self.kv_cache[:2])
+        kv_format = layer_kv_format(self)
         write_key, write_value = key, value
         source_row_map = None
         if pcp_context is not None:
             local_main_kv = main_kv_payload
             if local_main_kv is None:
                 local_main_kv = torch.stack((key, value), dim=1)
+            # Prefill Union page materialization scatters `current_kv` directly
+            # in logical token order; direct INT8 C8 cache stores remap in-kernel.
+            allow_int8_c8_row_map = (
+                kv_format is QSAKVCacheFormat.INT8_C8 and getattr(main_metadata, "qsa_request_plan", None) is None
+            )
             gathered_main_kv, source_row_map = _gather_pcp_cache_rows_for_store(
                 local_main_kv,
                 pcp_context,
                 main_metadata.slot_mapping.shape[0],
                 allow_source_row_map=(
-                    layer_kv_format(self) is QSAKVCacheFormat.BF16 and _allow_qsa_source_row_map(self.indexer.skip_topk)
+                    (kv_format is QSAKVCacheFormat.BF16 or allow_int8_c8_row_map)
+                    and _allow_qsa_source_row_map(self.indexer.skip_topk)
                 ),
             )
             write_key, write_value = gathered_main_kv.unbind(dim=1)
         can_fuse_main_store = (
             select_rows is None
             and main_key_cache is not None
-            and layer_kv_format(self) is QSAKVCacheFormat.BF16
+            and kv_format is QSAKVCacheFormat.BF16
             and self._can_fuse_main_kv_store(
                 write_key,
                 write_value,

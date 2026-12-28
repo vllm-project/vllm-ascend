@@ -782,6 +782,109 @@ def test_int8_c8_pcp_colocated_gbsa_batching_and_negative_position_mask(monkeypa
     assert torch.all(out[0] == 3.0) and torch.all(out[1] == 0.0)
 
 
+@pytest.mark.parametrize("has_union_plan", [False, True])
+def test_int8_c8_pcp_kv_store_remaps_rows_in_kernel_unless_union_active(monkeypatch, has_union_plan):
+    from vllm_ascend.ops.triton.qwen4_exp import store_qsa_c8_kv_rows as store_c8_kv_mod
+
+    layer, _ = _make_int8_c8_pcp_runtime_layer(monkeypatch)
+    launches: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+    class _Recorder:
+        def __getitem__(self, _grid):
+            return lambda *args, **kwargs: launches.append((args, kwargs))
+
+    monkeypatch.setattr(store_c8_kv_mod, "_store_c8_kv_rows", _Recorder())
+    monkeypatch.setattr(store_c8_kv_mod, "get_vectorcore_num", lambda: 48)
+    monkeypatch.setattr(qsa, "get_pcp_group", lambda: SimpleNamespace(world_size=2))
+    monkeypatch.setattr(qsa, "all_gather_async", lambda t, *_a, **_kw: (torch.cat((t, t + 100), dim=0), None))
+    monkeypatch.setattr(qsa, "wait_for_kv_layer_from_connector", lambda *_a: None)
+    monkeypatch.setattr(qsa, "maybe_save_kv_layer_to_connector", lambda *_a: None)
+
+    restore_idx = torch.tensor([2, 0, 3, 1], dtype=torch.int64)
+    forward_kv: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+    monkeypatch.setattr(layer.impl, "forward", lambda *_a, **kw: forward_kv.update(current_kv=kw["current_kv"]))
+    monkeypatch.setattr(layer.indexer, "forward", lambda _h, _p, selected, **_kw: (selected, None))
+    main_meta = SimpleNamespace(
+        num_actual_tokens=2,
+        slot_mapping=torch.tensor([4, 5, 6, 7], dtype=torch.int64),
+        qsa_request_plan=object() if has_union_plan else None,
+    )
+    side_meta = SimpleNamespace(
+        num_actual_tokens=2,
+        pcp_context=SimpleNamespace(local_num_tokens=2, hidden_restore_idx=restore_idx),
+        token_to_req=torch.zeros(2, dtype=torch.int32),
+        logical_positions=torch.arange(2, dtype=torch.int32),
+        seq_lens=torch.tensor([4], dtype=torch.int32),
+    )
+    monkeypatch.setattr(
+        qsa,
+        "get_forward_context",
+        lambda: SimpleNamespace(
+            attn_metadata={layer.layer_name: main_meta, layer.indexer.raw_key_cache.prefix: side_meta}
+        ),
+    )
+    local_k = torch.tensor([1.0, 2.0], dtype=torch.bfloat16).view(2, 1, 1).expand(2, 1, 256).contiguous()
+    layer._run_qsa(
+        torch.zeros(2, 256, dtype=torch.bfloat16),
+        torch.arange(2, dtype=torch.int64),
+        torch.zeros(2, 2, 256, dtype=torch.bfloat16),
+        local_k,
+        local_k + 10,
+        torch.zeros(2, 2, 256, dtype=torch.bfloat16),
+    )
+    assert len(launches) == 1
+    args, kwargs = launches[0]
+    assert kwargs["USE_SOURCE_ROW_MAP"] is (not has_union_plan)
+    expected_rows = [101, 1, 102, 2] if has_union_plan else [1, 2, 101, 102]
+    assert torch.equal(args[0][:, 0, 0], torch.tensor(expected_rows, dtype=torch.bfloat16))
+    if has_union_plan:
+        assert torch.equal(forward_kv["current_kv"][0][:, 0, 0], torch.tensor([101, 1, 102, 2], dtype=torch.bfloat16))
+    else:
+        assert torch.equal(args[3], restore_idx)
+
+
+def test_int8_c8_pcp_indexer_fuses_compression_and_c8_store(monkeypatch):
+    layer, _ = _make_int8_c8_pcp_runtime_layer(monkeypatch)
+    monkeypatch.setattr(qsa, "get_pcp_group", lambda: SimpleNamespace(world_size=2))
+    monkeypatch.setattr(qsa, "all_gather_async", lambda t, *_a, **_kw: (torch.cat((t, t + 100), dim=0), None))
+    layer.indexer.k_layernorm = SimpleNamespace(weight=torch.ones(128, dtype=torch.bfloat16), variance_epsilon=1e-6)
+    layer.indexer.rotary_emb = SimpleNamespace(
+        rotary_dim=64,
+        is_neox_style=True,
+        _match_cos_sin_cache_dtype=lambda t: torch.ones(64, 64, dtype=t.dtype, device=t.device),
+    )
+    layer.indexer.raw_key_cache.bind_kv_cache((torch.zeros(2, 4, 1, 128, dtype=torch.bfloat16),))
+    comp_cache = torch.zeros(2, 32, 1, 132, dtype=torch.int8)
+    layer.indexer.compressed_key_cache.bind_kv_cache((comp_cache,))
+    fused_calls: list[dict[str, Any]] = []
+    unfused_pool = Mock()
+    monkeypatch.setattr(qsa, "qsa_compress_groups_with_ratio_fused", lambda *_a, **kw: fused_calls.append(kw))
+    monkeypatch.setattr(qsa, "_compress_qsa_groups", unfused_pool)
+    monkeypatch.setattr(qsa, "_store_qsa_cache_rows", lambda *_a, **_kw: None)
+    restore_idx = torch.tensor([2, 0, 3, 1], dtype=torch.int64)
+    pcp_idx_meta = SimpleNamespace(
+        pcp_context=SimpleNamespace(local_num_tokens=2, hidden_restore_idx=restore_idx),
+        write_metadata=SimpleNamespace(
+            num_actual_tokens=4,
+            block_table=torch.zeros(1, 1, dtype=torch.int32),
+            token_to_req=torch.zeros(4, dtype=torch.int32),
+            query_start_loc=torch.tensor([0, 4], dtype=torch.int32),
+            logical_positions=torch.arange(4, dtype=torch.int32),
+            slot_mapping=torch.arange(4, dtype=torch.int64),
+        ),
+    )
+    layer.indexer._update_and_compress(
+        torch.ones(2, 1, 128, dtype=torch.bfloat16),
+        torch.arange(2, dtype=torch.int64),
+        cast(Any, pcp_idx_meta),
+        cast(Any, pcp_idx_meta),
+    )
+    assert len(fused_calls) == 1
+    assert fused_calls[0]["compressed_cache"] is comp_cache
+    assert torch.equal(fused_calls[0]["source_row_map"], restore_idx)
+    unfused_pool.assert_not_called()
+
+
 @pytest.mark.parametrize("hnd", [False, True])
 def test_c4_union_warmup_uses_bound_page_strides(monkeypatch, hnd):
     from tests.ut.model_executor.warmup.helpers import make_registry
