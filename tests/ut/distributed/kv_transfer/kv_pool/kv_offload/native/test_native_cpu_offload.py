@@ -616,24 +616,18 @@ def test_ascend_connector_worker_registers_packed_kernel_page_view(
     object.__setattr__(comp_spec, "page_size_padded", padded_page_bytes)
     assert comp_spec.page_size_bytes == padded_page_bytes
 
-    main_spec = FullAttentionSpec(block_size=4, num_kv_heads=1, head_size=1, dtype=torch.uint8)
+    main_spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=1, dtype=torch.uint8)
     main_page_bytes = main_spec.page_size_bytes
     assert main_page_bytes % 2 == 0
     main_part_bytes = main_page_bytes // 2
 
-    kv_cache_config = SimpleNamespace(
+    kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_groups=[
-            KVCacheGroupSpec([main_layer], main_spec),
-            KVCacheGroupSpec([comp_layer], comp_spec),
+            KVCacheGroup.from_layers({main_layer: FullAttentionManager.layer_config(main_spec)}),
+            KVCacheGroup.from_layers({comp_layer: FullAttentionManager.layer_config(comp_spec)}),
         ],
-        kv_cache_tensors=[
-            # The compressed tensor is packed: its declared block stride is the
-            # unpadded manager page, which is what makes the connector trust stride(0).
-            SimpleNamespace(layers=[comp_layer], block_stride=unpadded_page_bytes),
-        ],
-        prefix_cacheable_group_ids=(0, 1),
-        hisparse_host_num_blocks=None,
+        kv_cache_tensors=[],
     )
     worker = AscendOffloadingConnectorWorker.__new__(AscendOffloadingConnectorWorker)
     worker.kv_cache_config = kv_cache_config
@@ -693,12 +687,10 @@ def test_ascend_connector_worker_adapts_packed_single_tensor_cache(
     assert comp_spec.unpadded_page_size_bytes == unpadded_page_bytes
     object.__setattr__(comp_spec, "page_size_padded", 2 * unpadded_page_bytes)
 
-    kv_cache_config = SimpleNamespace(
+    kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
-        kv_cache_groups=[KVCacheGroupSpec([layer], comp_spec)],
-        kv_cache_tensors=[SimpleNamespace(layers=[layer], block_stride=unpadded_page_bytes)],
-        prefix_cacheable_group_ids=(0,),
-        hisparse_host_num_blocks=None,
+        kv_cache_groups=[KVCacheGroup.from_layers({layer: FullAttentionManager.layer_config(comp_spec)})],
+        kv_cache_tensors=[],
     )
     worker = AscendOffloadingConnectorWorker.__new__(AscendOffloadingConnectorWorker)
     worker.kv_cache_config = kv_cache_config
