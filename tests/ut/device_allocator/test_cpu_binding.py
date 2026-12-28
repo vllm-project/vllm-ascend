@@ -14,8 +14,10 @@
 #
 
 import subprocess
+import tempfile
 import unittest
 from collections import defaultdict
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, mock_open, patch
 
@@ -23,8 +25,13 @@ import vllm_ascend.cpu_binding as cpu_binding_module
 from vllm_ascend.cpu_binding import (
     CpuAlloc,
     DeviceInfo,
+    X86ThreadIsolationPlan,
+    apply_x86_thread_isolation_pass,
     bind_cpus,
+    build_x86_thread_isolation_plan,
     is_arm_cpu,
+    is_x86_cpu,
+    isolate_x86_worker_threads,
     pinned_host_memory_registered,
     register_pinned_host_memory,
 )
@@ -1303,30 +1310,330 @@ class TestCpuBindingSupplemental(unittest.TestCase):
 
 class TestBindingSwitch(unittest.TestCase):
     @patch("vllm_ascend.cpu_binding.platform.machine")
-    def test_is_arm_cpu(self, mock_machine):
-        mock_machine.return_value = "x86_64"
-        self.assertFalse(is_arm_cpu())
-        mock_machine.return_value = "aarch64"
-        self.assertTrue(is_arm_cpu())
-        mock_machine.return_value = "armv8"
-        self.assertTrue(is_arm_cpu())
-        mock_machine.return_value = "mips64"
-        self.assertFalse(is_arm_cpu())
+    def test_is_arm_and_x86_cpu(self, mock_machine):
+        cases = [
+            ("x86_64", False, True),
+            ("AMD64", False, True),
+            ("aarch64", True, False),
+            ("armv8", True, False),
+            ("mips64", False, False),
+        ]
+        for arch, expected_arm, expected_x86 in cases:
+            with self.subTest(arch=arch):
+                mock_machine.return_value = arch
+                self.assertEqual(is_arm_cpu(), expected_arm)
+                self.assertEqual(is_x86_cpu(), expected_x86)
 
+    @patch("vllm_ascend.cpu_binding.isolate_x86_worker_threads")
     @patch("vllm_ascend.cpu_binding.CpuAlloc")
-    @patch("vllm_ascend.cpu_binding.is_arm_cpu")
-    def test_bind_cpus_skip_non_arm(self, mock_is_arm_cpu, mock_cpu_alloc):
-        mock_is_arm_cpu.return_value = False
+    @patch("vllm_ascend.cpu_binding.is_x86_cpu", return_value=False)
+    @patch("vllm_ascend.cpu_binding.is_arm_cpu", return_value=False)
+    def test_bind_cpus_skip_unsupported_arch(
+        self, _mock_is_arm_cpu, _mock_is_x86_cpu, mock_cpu_alloc, mock_isolate_x86
+    ):
         bind_cpus(0, npu_id=0)
         mock_cpu_alloc.assert_not_called()
+        mock_isolate_x86.assert_not_called()
 
+    @patch("vllm_ascend.cpu_binding.isolate_x86_worker_threads")
+    @patch("vllm_ascend.cpu_binding.CpuAlloc")
+    @patch("vllm_ascend.cpu_binding.is_x86_cpu", return_value=True)
+    @patch("vllm_ascend.cpu_binding.is_arm_cpu", return_value=False)
+    def test_bind_cpus_runs_x86_thread_isolation(
+        self, _mock_is_arm_cpu, _mock_is_x86_cpu, mock_cpu_alloc, mock_isolate_x86
+    ):
+        bind_cpus(2, npu_id=4)
+        mock_cpu_alloc.assert_not_called()
+        mock_isolate_x86.assert_called_once_with(2, npu_id=4)
+
+    @patch("vllm_ascend.cpu_binding.isolate_x86_worker_threads")
     @patch("vllm_ascend.cpu_binding.CpuAlloc")
     @patch("vllm_ascend.cpu_binding.is_arm_cpu", return_value=True)
-    def test_bind_cpus_runs_allocator_on_arm(self, _mock_is_arm_cpu, mock_cpu_alloc):
+    def test_bind_cpus_runs_allocator_on_arm(self, _mock_is_arm_cpu, mock_cpu_alloc, mock_isolate_x86):
         bind_cpus(1, npu_id=3)
 
         mock_cpu_alloc.assert_called_once_with(1, npu_id=3)
         mock_cpu_alloc.return_value.run_all.assert_called_once_with(migrate_memory=True)
+        mock_isolate_x86.assert_not_called()
+
+
+def _write_sysfs_siblings(sysfs_root: Path, siblings_map: dict[int, str]) -> None:
+    for cpu, siblings_spec in siblings_map.items():
+        topo_dir = sysfs_root / f"cpu{cpu}" / "topology"
+        topo_dir.mkdir(parents=True, exist_ok=True)
+        (topo_dir / "thread_siblings_list").write_text(f"{siblings_spec}\n", encoding="utf-8")
+
+
+def _write_proc_tasks(proc_task_root: Path, tasks: dict[int, str]) -> None:
+    for tid, comm in tasks.items():
+        task_dir = proc_task_root / str(tid)
+        task_dir.mkdir(parents=True, exist_ok=True)
+        (task_dir / "comm").write_text(f"{comm}\n", encoding="utf-8")
+
+
+class TestX86ThreadIsolation(unittest.TestCase):
+    def test_build_plan_groups_smt_siblings_and_splits_cores(self):
+        cases = [
+            (
+                "split_smt_8_physical_cores",
+                {0, 1, 2, 3, 4, 5, 6, 7, 64, 65, 66, 67, 68, 69, 70, 71},
+                {
+                    **{i: f"{i},{i + 64}" for i in range(8)},
+                    **{i + 64: f"{i},{i + 64}" for i in range(8)},
+                },
+                X86ThreadIsolationPlan(
+                    worker_cpus=frozenset({0, 1, 2, 3, 4, 5}),
+                    housekeeping_cpus=frozenset({6, 7, 70, 71}),
+                    physical_core_count=8,
+                ),
+            ),
+            (
+                "range_smt_4_physical_cores",
+                {0, 1, 2, 3, 4, 5, 6, 7},
+                {0: "0-1", 1: "0-1", 2: "2-3", 3: "2-3", 4: "4-5", 5: "4-5", 6: "6-7", 7: "6-7"},
+                X86ThreadIsolationPlan(
+                    worker_cpus=frozenset({0, 2}),
+                    housekeeping_cpus=frozenset({4, 5, 6, 7}),
+                    physical_core_count=4,
+                ),
+            ),
+            (
+                "non_smt_4_physical_cores",
+                {0, 1, 2, 3},
+                {0: "0", 1: "1", 2: "2", 3: "3"},
+                X86ThreadIsolationPlan(
+                    worker_cpus=frozenset({0, 1}),
+                    housekeeping_cpus=frozenset({2, 3}),
+                    physical_core_count=4,
+                ),
+            ),
+            (
+                "partial_affinity_intersects_sysfs_siblings",
+                {0, 1, 2, 3, 64},
+                {0: "0,64", 1: "1,65", 2: "2,66", 3: "3,67", 64: "0,64"},
+                X86ThreadIsolationPlan(
+                    worker_cpus=frozenset({0, 1}),
+                    housekeeping_cpus=frozenset({2, 3}),
+                    physical_core_count=4,
+                ),
+            ),
+            (
+                "missing_sysfs_falls_back_to_individual_cpus",
+                {10, 11, 12, 13, 14},
+                {},
+                X86ThreadIsolationPlan(
+                    worker_cpus=frozenset({10, 11, 12}),
+                    housekeeping_cpus=frozenset({13, 14}),
+                    physical_core_count=5,
+                ),
+            ),
+        ]
+
+        for name, allowed_cpus, siblings_map, expected in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmpdir:
+                sysfs_root = Path(tmpdir)
+                _write_sysfs_siblings(sysfs_root, siblings_map)
+                plan = build_x86_thread_isolation_plan(allowed_cpus, sysfs_cpu_root=sysfs_root)
+                self.assertEqual(plan, expected)
+                assert plan is not None
+                self.assertTrue(plan.worker_cpus.isdisjoint(plan.housekeeping_cpus))
+                self.assertTrue((plan.worker_cpus | plan.housekeeping_cpus).issubset(allowed_cpus))
+
+    def test_build_plan_skips_when_fewer_than_four_physical_cores(self):
+        cases = [
+            ("empty_mask", set(), {}),
+            (
+                "six_logical_cpus_only_three_physical_cores",
+                {0, 1, 2, 64, 65, 66},
+                {0: "0,64", 1: "1,65", 2: "2,66", 64: "0,64", 65: "1,65", 66: "2,66"},
+            ),
+            ("three_non_smt_cores", {0, 1, 2}, {0: "0", 1: "1", 2: "2"}),
+        ]
+
+        for name, allowed_cpus, siblings_map in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmpdir:
+                sysfs_root = Path(tmpdir)
+                _write_sysfs_siblings(sysfs_root, siblings_map)
+                self.assertIsNone(build_x86_thread_isolation_plan(allowed_cpus, sysfs_cpu_root=sysfs_root))
+
+    def test_apply_isolation_pass_pins_worker_and_cann_housekeeping_threads(self):
+        plan = X86ThreadIsolationPlan(
+            worker_cpus=frozenset({0, 1, 2, 3}),
+            housekeeping_cpus=frozenset({4, 5, 68, 69}),
+            physical_core_count=6,
+        )
+        hk_tasks = {
+            201: "RT_RECYCLE_0",
+            202: "acl_thread",
+            203: "release_thread",
+            204: "PlogThread",
+            205: "drv_wq",
+            206: "AtraceWriter",
+            207: "MONITOR_0",
+            208: "REPORT_0",
+            209: "adx_dump",
+            210: "RT_SNAPSHOT",
+            211: "TraceClient",
+        }
+        other_tasks = {
+            100: "VLLM::Worker",
+            301: "python3",
+            302: "pt_autograd_0",
+            303: "hccl_comm",
+            304: "oracle_helper",
+        }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proc_task_root = Path(tmpdir)
+            _write_proc_tasks(proc_task_root, {**hk_tasks, **other_tasks})
+            (proc_task_root / "non_numeric").mkdir()
+
+            applied: dict[int, frozenset[int]] = {}
+
+            def record_affinity(tid: int, cpus) -> None:
+                applied[tid] = frozenset(cpus)
+
+            with patch("vllm_ascend.cpu_binding.os.sched_setaffinity", side_effect=record_affinity):
+                main_pinned, hk_moved = apply_x86_thread_isolation_pass(
+                    plan,
+                    main_tid=100,
+                    proc_task_root=proc_task_root,
+                )
+
+        self.assertTrue(main_pinned)
+        self.assertEqual(hk_moved, len(hk_tasks))
+        self.assertEqual(applied[100], plan.worker_cpus)
+        for tid in hk_tasks:
+            self.assertEqual(applied[tid], plan.housekeeping_cpus)
+        for tid in (301, 302, 303, 304):
+            self.assertNotIn(tid, applied)
+
+    def test_apply_isolation_pass_handles_race_and_permission_errors(self):
+        plan = X86ThreadIsolationPlan(
+            worker_cpus=frozenset({0, 1}),
+            housekeeping_cpus=frozenset({2, 3}),
+            physical_core_count=4,
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proc_task_root = Path(tmpdir)
+            _write_proc_tasks(
+                proc_task_root,
+                {100: "VLLM::Worker", 201: "RT_RECYCLE_0", 202: "acl_thread", 203: "PlogThread"},
+            )
+            # Simulate a thread directory whose comm disappeared before read.
+            (proc_task_root / "204").mkdir()
+
+            def flaky_affinity(tid: int, _cpus) -> None:
+                if tid == 201:
+                    raise ProcessLookupError("thread exited")
+                if tid == 202:
+                    raise PermissionError("operation not permitted")
+
+            with patch("vllm_ascend.cpu_binding.os.sched_setaffinity", side_effect=flaky_affinity):
+                main_pinned, hk_moved = apply_x86_thread_isolation_pass(
+                    plan,
+                    main_tid=100,
+                    proc_task_root=proc_task_root,
+                )
+            self.assertTrue(main_pinned)
+            self.assertEqual(hk_moved, 1)
+
+            with patch(
+                "vllm_ascend.cpu_binding.os.sched_setaffinity",
+                side_effect=PermissionError("blocked by seccomp"),
+            ):
+                main_pinned_err, hk_moved_err = apply_x86_thread_isolation_pass(
+                    plan,
+                    main_tid=100,
+                    proc_task_root=proc_task_root,
+                )
+            self.assertFalse(main_pinned_err)
+            self.assertEqual(hk_moved_err, 0)
+
+    def test_isolate_x86_worker_threads_skips_small_mask_and_runs_bounded_resweep(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            sysfs_root = root / "sysfs"
+            proc_task_root = root / "task"
+            _write_sysfs_siblings(
+                sysfs_root,
+                {
+                    **{i: f"{i},{i + 64}" for i in range(6)},
+                    **{i + 64: f"{i},{i + 64}" for i in range(6)},
+                },
+            )
+            _write_proc_tasks(proc_task_root, {100: "VLLM::Worker", 201: "RT_RECYCLE_0"})
+
+            # Under 4 physical cores: no affinity changes and no background thread.
+            with (
+                patch("vllm_ascend.cpu_binding.os.sched_getaffinity", return_value={0, 1, 2, 64, 65, 66}),
+                patch("vllm_ascend.cpu_binding.os.sched_setaffinity") as mock_set_affinity,
+            ):
+                thread = isolate_x86_worker_threads(
+                    rank_id=0,
+                    npu_id=0,
+                    sysfs_cpu_root=sysfs_root,
+                    proc_task_root=proc_task_root,
+                )
+            self.assertIsNone(thread)
+            mock_set_affinity.assert_not_called()
+
+            # PermissionError on main thread: skips spawning resweep thread.
+            with (
+                patch(
+                    "vllm_ascend.cpu_binding.os.sched_getaffinity",
+                    return_value={0, 1, 2, 3, 4, 5, 64, 65, 66, 67, 68, 69},
+                ),
+                patch("vllm_ascend.cpu_binding.threading.get_native_id", return_value=100),
+                patch("vllm_ascend.cpu_binding.os.sched_setaffinity", side_effect=PermissionError("denied")),
+            ):
+                thread = isolate_x86_worker_threads(
+                    rank_id=0,
+                    npu_id=0,
+                    sysfs_cpu_root=sysfs_root,
+                    proc_task_root=proc_task_root,
+                    resweep_delays=(0.01,),
+                )
+            self.assertIsNone(thread)
+
+            # >= 4 physical cores: initial pass + bounded resweep catches lazily-spawned CANN thread.
+            calls: list[tuple[int, frozenset[int]]] = []
+            sleep_calls: list[float] = []
+
+            def record_set_affinity(tid: int, cpus) -> None:
+                calls.append((tid, frozenset(cpus)))
+
+            def fake_sleep(delay_s: float) -> None:
+                sleep_calls.append(delay_s)
+                if len(sleep_calls) == 1:
+                    _write_proc_tasks(proc_task_root, {202: "PlogFlush"})
+
+            with (
+                patch(
+                    "vllm_ascend.cpu_binding.os.sched_getaffinity",
+                    return_value={0, 1, 2, 3, 4, 5, 64, 65, 66, 67, 68, 69},
+                ),
+                patch("vllm_ascend.cpu_binding.threading.get_native_id", return_value=100),
+                patch("vllm_ascend.cpu_binding.os.sched_setaffinity", side_effect=record_set_affinity),
+                patch("vllm_ascend.cpu_binding.time.sleep", side_effect=fake_sleep),
+            ):
+                thread = isolate_x86_worker_threads(
+                    rank_id=1,
+                    npu_id=1,
+                    sysfs_cpu_root=sysfs_root,
+                    proc_task_root=proc_task_root,
+                    resweep_delays=(5.0, 15.0),
+                )
+                assert thread is not None
+                self.assertTrue(thread.daemon)
+                thread.join(timeout=5.0)
+                self.assertFalse(thread.is_alive())
+
+            self.assertEqual(sleep_calls, [5.0, 15.0])
+            self.assertIn((100, frozenset({0, 1, 2, 3})), calls)
+            self.assertIn((201, frozenset({4, 5, 68, 69})), calls)
+            self.assertIn((202, frozenset({4, 5, 68, 69})), calls)
 
 
 if __name__ == "__main__":

@@ -4,7 +4,11 @@ import os
 import platform
 import shutil
 import subprocess
+import threading
+import time
 from collections import defaultdict
+from pathlib import Path
+from typing import NamedTuple
 
 import psutil
 import regex as re
@@ -26,6 +30,25 @@ ASCEND_RT_VISIBLE_DEVICES = os.getenv("ASCEND_RT_VISIBLE_DEVICES")
 
 TOPO_AFFINITY_MODE = CPUBindingMode.TOPO_AFFINITY.value
 GLOBAL_SLICE_MODE = CPUBindingMode.GLOBAL_SLICE.value
+
+SYSFS_CPU_ROOT = Path("/sys/devices/system/cpu")
+PROC_SELF_TASK_ROOT = Path("/proc/self/task")
+X86_MIN_PHYSICAL_CORES = 4
+X86_HOUSEKEEPING_PHYSICAL_CORES = 2
+X86_RESWEEP_DELAYS_S: tuple[float, ...] = (5.0, 15.0, 30.0)
+X86_HOUSEKEEPING_THREAD_PREFIXES: tuple[str, ...] = (
+    "RT_RECYCLE",
+    "acl",
+    "release_thread",
+    "Plog",
+    "drv_",
+    "Atrace",
+    "MONITOR",
+    "REPORT",
+    "adx_",
+    "RT_SNAPSHOT",
+    "TraceClient",
+)
 
 # CPU-offload and encoder-cache backends register pinned host memory in this
 # process. A process-wide NUMA page migration must not revisit those regions:
@@ -61,6 +84,230 @@ def is_arm_cpu() -> bool:
         arch,
     )
     return False
+
+
+def is_x86_cpu() -> bool:
+    return platform.machine().lower() in {"x86_64", "amd64"}
+
+
+class X86ThreadIsolationPlan(NamedTuple):
+    worker_cpus: frozenset[int]
+    housekeeping_cpus: frozenset[int]
+    physical_core_count: int
+
+
+def _parse_cpu_list(cpu_list_str: str) -> list[int]:
+    cpus: list[int] = []
+    for part in cpu_list_str.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            bounds = part.split("-", 1)
+            if bounds[0].isdigit() and bounds[1].isdigit():
+                start_cpu, end_cpu = int(bounds[0]), int(bounds[1])
+                if start_cpu <= end_cpu:
+                    cpus.extend(range(start_cpu, end_cpu + 1))
+        elif part.isdigit():
+            cpus.append(int(part))
+    return cpus
+
+
+def _group_physical_cores(
+    allowed_cpus: set[int],
+    sysfs_cpu_root: Path = SYSFS_CPU_ROOT,
+) -> list[list[int]]:
+    """Group allowed logical CPUs into physical cores via sysfs SMT topology."""
+    seen: set[int] = set()
+    physical_cores: list[list[int]] = []
+    for cpu in sorted(allowed_cpus):
+        if cpu in seen:
+            continue
+        siblings_path = sysfs_cpu_root / f"cpu{cpu}" / "topology" / "thread_siblings_list"
+        try:
+            siblings = _parse_cpu_list(siblings_path.read_text(encoding="utf-8").strip())
+        except OSError:
+            siblings = [cpu]
+        group = sorted(((set(siblings) & allowed_cpus) - seen) | {cpu})
+        seen.update(group)
+        physical_cores.append(group)
+    physical_cores.sort(key=lambda core: core[0])
+    return physical_cores
+
+
+def build_x86_thread_isolation_plan(
+    allowed_cpus: set[int],
+    sysfs_cpu_root: Path = SYSFS_CPU_ROOT,
+) -> X86ThreadIsolationPlan | None:
+    """Partition an x86_64 affinity mask into primary worker and housekeeping CPUs.
+
+    Requires at least ``X86_MIN_PHYSICAL_CORES`` distinct physical cores within
+    ``allowed_cpus``; otherwise returns ``None`` so small or tightly constrained
+    containers keep their existing affinity untouched.
+    """
+    physical_cores = _group_physical_cores(allowed_cpus, sysfs_cpu_root=sysfs_cpu_root)
+    if len(physical_cores) < X86_MIN_PHYSICAL_CORES:
+        return None
+
+    worker_cores = physical_cores[:-X86_HOUSEKEEPING_PHYSICAL_CORES]
+    housekeeping_cores = physical_cores[-X86_HOUSEKEEPING_PHYSICAL_CORES:]
+    # Pin the main worker hot-loop thread to one primary logical CPU per
+    # physical core (excluding SMT siblings) to prevent hyperthread contention.
+    worker_cpus = frozenset(core[0] for core in worker_cores)
+    # Place CANN/ACL housekeeping threads on the last two reserved physical
+    # cores together with their SMT siblings.
+    housekeeping_cpus = frozenset(cpu for core in housekeeping_cores for cpu in core)
+    return X86ThreadIsolationPlan(
+        worker_cpus=worker_cpus,
+        housekeeping_cpus=housekeeping_cpus,
+        physical_core_count=len(physical_cores),
+    )
+
+
+def _is_cann_housekeeping_thread(comm: str) -> bool:
+    return comm.startswith(X86_HOUSEKEEPING_THREAD_PREFIXES)
+
+
+def apply_x86_thread_isolation_pass(
+    plan: X86ThreadIsolationPlan,
+    main_tid: int,
+    proc_task_root: Path = PROC_SELF_TASK_ROOT,
+) -> tuple[bool, int]:
+    """Apply worker hot-loop and CANN housekeeping thread affinity for one pass.
+
+    Returns ``(main_pinned, housekeeping_moved)``.
+    """
+    main_pinned = False
+    try:
+        os.sched_setaffinity(main_tid, plan.worker_cpus)
+        main_pinned = True
+    except OSError as exc:
+        # ProcessLookupError and PermissionError are OSError subclasses.
+        logger.debug(
+            "[x86_thread_isolation] Failed to pin worker thread tid=%s: %s",
+            main_tid,
+            exc,
+        )
+
+    housekeeping_moved = 0
+    try:
+        task_entries = sorted(proc_task_root.iterdir(), key=lambda entry: entry.name)
+    except OSError:
+        return main_pinned, housekeeping_moved
+
+    for entry in task_entries:
+        if not entry.name.isdigit():
+            continue
+        tid = int(entry.name)
+        if tid == main_tid:
+            continue
+        try:
+            comm = (entry / "comm").read_text(encoding="utf-8", errors="ignore").strip()
+        except OSError:
+            continue
+        if not _is_cann_housekeeping_thread(comm):
+            continue
+        try:
+            os.sched_setaffinity(tid, plan.housekeeping_cpus)
+            housekeeping_moved += 1
+        except OSError as exc:
+            # Threads may exit between enumeration and sched_setaffinity, or
+            # containers may restrict affinity changes on specific threads.
+            logger.debug(
+                "[x86_thread_isolation] Failed to pin housekeeping thread tid=%s comm=%s: %s",
+                tid,
+                comm,
+                exc,
+            )
+
+    return main_pinned, housekeeping_moved
+
+
+def isolate_x86_worker_threads(
+    rank_id: int,
+    npu_id: int,
+    *,
+    sysfs_cpu_root: Path = SYSFS_CPU_ROOT,
+    proc_task_root: Path = PROC_SELF_TASK_ROOT,
+    resweep_delays: tuple[float, ...] = X86_RESWEEP_DELAYS_S,
+) -> threading.Thread | None:
+    """Isolate the x86_64 worker hot-loop thread from CANN housekeeping threads.
+
+    Operates strictly within the calling process's existing
+    ``os.sched_getaffinity(0)`` mask so cgroup cpusets, ``taskset`` slices, and
+    NUMA-level CPU bindings are always respected. Starts a bounded-lifetime
+    daemon thread to isolate CANN threads spawned lazily during startup.
+    """
+    if not (hasattr(os, "sched_getaffinity") and hasattr(os, "sched_setaffinity")):
+        logger.info("x86_64 thread isolation skipped: CPU affinity syscalls unavailable.")
+        return None
+
+    try:
+        allowed_cpus = set(os.sched_getaffinity(0))
+    except OSError as exc:
+        logger.info("x86_64 thread isolation skipped: failed to query CPU affinity (%s).", exc)
+        return None
+
+    plan = build_x86_thread_isolation_plan(allowed_cpus, sysfs_cpu_root=sysfs_cpu_root)
+    if plan is None:
+        logger.info(
+            "[x86_thread_isolation] Skipped on rank=%s npu=%s: fewer than %d physical cores "
+            "available in current affinity mask (logical_cpus=%d).",
+            rank_id,
+            npu_id,
+            X86_MIN_PHYSICAL_CORES,
+            len(allowed_cpus),
+        )
+        return None
+
+    main_tid = threading.get_native_id()
+    main_pinned, housekeeping_moved = apply_x86_thread_isolation_pass(
+        plan,
+        main_tid=main_tid,
+        proc_task_root=proc_task_root,
+    )
+    logger.info(
+        "[x86_thread_isolation] rank=%s npu=%s physical_cores=%d worker_cpus=%s "
+        "housekeeping_cpus=%s main_tid=%d main_pinned=%s housekeeping_moved=%d",
+        rank_id,
+        npu_id,
+        plan.physical_core_count,
+        sorted(plan.worker_cpus),
+        sorted(plan.housekeeping_cpus),
+        main_tid,
+        main_pinned,
+        housekeeping_moved,
+    )
+
+    if not resweep_delays or not main_pinned:
+        return None
+
+    def _deferred_resweep() -> None:
+        for sweep_idx, delay_s in enumerate(resweep_delays, start=1):
+            if delay_s > 0:
+                time.sleep(delay_s)
+            sweep_main_pinned, sweep_hk_moved = apply_x86_thread_isolation_pass(
+                plan,
+                main_tid=main_tid,
+                proc_task_root=proc_task_root,
+            )
+            logger.debug(
+                "[x86_thread_isolation] resweep=%d/%d rank=%s npu=%s main_pinned=%s housekeeping_moved=%d",
+                sweep_idx,
+                len(resweep_delays),
+                rank_id,
+                npu_id,
+                sweep_main_pinned,
+                sweep_hk_moved,
+            )
+
+    resweep_thread = threading.Thread(
+        target=_deferred_resweep,
+        name=f"vllm-ascend-x86-cpu-isolate-r{rank_id}",
+        daemon=True,
+    )
+    resweep_thread.start()
+    return resweep_thread
 
 
 def execute_command(cmd: list[str]) -> tuple[str, int]:
@@ -823,8 +1070,11 @@ class CpuAlloc:
 
 
 def bind_cpus(rank_id: int, npu_id: int, *, migrate_memory: bool = True) -> None:
-    if not is_arm_cpu():
-        logger.info("CPU binding skipped: non-ARM CPU detected.")
+    if is_arm_cpu():
+        binder = CpuAlloc(rank_id, npu_id=npu_id)
+        binder.run_all(migrate_memory=migrate_memory)
         return
-    binder = CpuAlloc(rank_id, npu_id=npu_id)
-    binder.run_all(migrate_memory=migrate_memory)
+    if is_x86_cpu():
+        isolate_x86_worker_threads(rank_id, npu_id=npu_id)
+        return
+    logger.info("CPU binding skipped: unsupported CPU architecture (%s).", platform.machine())

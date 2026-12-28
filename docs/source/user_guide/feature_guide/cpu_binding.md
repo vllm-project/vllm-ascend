@@ -1,7 +1,10 @@
 # CPU Binding
 
 **Starting from vLLM Ascend v0.18.0rc1, CPU binding is enabled by default on
-ARM-based Ascend servers.**
+ARM-based Ascend servers.** On x86_64 Linux hosts, `enable_cpu_binding` also
+isolates the worker hot-loop thread from CANN runtime housekeeping threads
+within the worker's existing CPU affinity mask when at least 4 physical cores
+are available.
 
 **You usually do not need to configure it manually.** Set `enable_cpu_binding`
 only when you want to disable it or make the default explicit.
@@ -90,6 +93,19 @@ degrade latency or throughput.**
 For optimal locality, use a cpuset that is evenly distributed across NUMA
 nodes. Unbalanced cpusets may reduce the locality benefit of CPU binding.
 
+On x86_64 Linux hosts, thread isolation operates strictly within the process's
+existing CPU affinity mask (`os.sched_getaffinity(0)`), preserving cgroup
+cpusets, `taskset` slices, and host NUMA bindings. When at least 4 distinct
+physical cores are available in that mask (discovered via Linux sysfs
+`thread_siblings_list`), the main worker thread is pinned to one primary
+logical CPU per physical core (excluding SMT siblings) on the first `N - 2`
+physical cores, while CANN/ACL housekeeping threads (such as `RT_RECYCLE*`,
+`acl*`, `release_thread`, `Plog*`, `drv_*`, `Atrace*`, `MONITOR*`, `REPORT*`,
+`adx_*`, `RT_SNAPSHOT`, and `TraceClient`) are pinned to the last 2 physical
+cores and their SMT siblings. A bounded startup re-sweep isolates lazily
+spawned CANN threads and then exits cleanly. When fewer than 4 physical cores
+are available, affinity is left untouched.
+
 On 950PR&950DT Products, CPU binding uses NPU-to-CPU affinity from `npu-smi info -t topo`
 to select the worker's affinity NUMA node. Each worker main process is pinned to
 one CPU cluster from that NUMA node. The cluster size is derived from `lscpu`
@@ -138,7 +154,8 @@ sudo systemctl start irqbalance
 
 | Message | Meaning | Action |
 | --- | --- | --- |
-| `CPU binding skipped: non-ARM CPU detected.` | CPU binding only runs on ARM. | No action needed on x86_64. |
+| `CPU binding skipped: unsupported CPU architecture (...)` | CPU binding supports ARM and x86_64 Linux hosts only. | No action needed on unsupported CPU architectures. |
+| `[x86_thread_isolation] Skipped... fewer than 4 physical cores...` | The x86_64 worker's CPU affinity mask contains fewer than 4 distinct physical cores. | No action needed; affinity is left untouched. Expand the worker cpuset to at least 4 physical cores to enable thread isolation. |
 | `Can not get running npu info.` | No running NPU was found, or `ASCEND_RT_VISIBLE_DEVICES` filtered all NPUs. | Check visible NPU IDs and `npu-smi info`. |
 | `Insufficient CPUs for binding...` | Fewer CPUs are available than the role split requires. Devices with IRQ binding need at least 5 CPUs per logical NPU. 950PR&950DT Products needs one full cluster per worker. | Expand the cpuset or reduce visible NPUs. |
 | `NPU topo affinity not found...` | Topology affinity is unavailable. | On 950PR&950DT Products, worker CPU binding is skipped. On other topo-affinity devices, vLLM Ascend falls back to `global_slice`. Check `npu-smi info -t topo` when topology affinity is expected. |
