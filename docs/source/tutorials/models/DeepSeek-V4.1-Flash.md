@@ -125,12 +125,16 @@ separate images.
       --name deepseek-v41 \
       --net=host \
       --ipc=host \
-      --device /dev/loop0 \
       -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
       -v /etc/hccn.conf:/etc/hccn.conf \
       -v "$MODEL_ROOT:$MODEL_ROOT" \
       "$IMAGE" bash
     ```
+
+    Add `--device /dev/loop0` only for a MemCache SSD backend. A DRAM-only
+    pool does not use loop devices, and a freshly installed host has no
+    `/dev/loopN` until the `loop` module is loaded, so passing the device
+    unconditionally fails container creation there.
 
 === "A2 series"
 

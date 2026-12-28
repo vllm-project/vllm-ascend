@@ -138,7 +138,6 @@ variants:
       ascend_910c:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
         docker_ipc: host
-        docker_devices: [/dev/loop0]
         docker_volumes: [/etc/hccn.conf]
         docker_serve_command: vllm serve
         install:
@@ -212,7 +211,6 @@ variants:
       ascend_910c:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
         docker_ipc: host
-        docker_devices: [/dev/loop0]
         docker_volumes: [/etc/hccn.conf]
         docker_serve_command: vllm serve
         install:
@@ -245,7 +243,6 @@ variants:
       ascend_910c:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
         docker_ipc: host
-        docker_devices: [/dev/loop0]
         docker_volumes: [/etc/hccn.conf]
         docker_serve_command: vllm serve
         install: *core_install
@@ -1410,7 +1407,6 @@ presets:
         - {start: [proxy]}
       container:
         ipc: host
-        devices: [/dev/loop0]
         note: >-
           Set the local W4A8 checkpoint path and writable configuration directory on both hosts.
           Install memfabric-hybrid and memcache-hybrid from the linked backend guide and fastokens>=0.3.5 in each container.
