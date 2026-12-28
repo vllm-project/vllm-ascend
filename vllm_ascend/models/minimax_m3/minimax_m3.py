@@ -172,6 +172,7 @@ from vllm_ascend.utils import (
     AscendDeviceType,
     get_ascend_device_type,
     is_rl_weight_update_enabled,
+    maybe_trans_nz,
 )
 from vllm_ascend.worker.v2.pp_transport import (
     make_empty_intermediate_tensors as make_pp_empty_intermediate_tensors,
@@ -1236,6 +1237,14 @@ class MiniMaxM3MoE(nn.Module):
         self.experts.global_redundant_expert_num = self.n_redundant_experts
         self.experts.moe_config.global_redundant_expert_num = self.n_redundant_experts
 
+    def process_weights_after_loading(self) -> None:
+        # The fused tensors exist only after both shared linears have been rebuilt.
+        fusion = getattr(self.experts.routed_experts, "ascend_megamoe_shared_fusion", None)
+        if fusion is None or fusion.weights is None:
+            return
+        for weight in (*fusion.weights.w1, *fusion.weights.w2):
+            weight.data = maybe_trans_nz(weight.data)
+
     @staticmethod
     def ebias_weight_loader(param: nn.Parameter, loaded_weight: torch.Tensor) -> None:
         assert param.size() == loaded_weight.size()
@@ -2058,6 +2067,10 @@ class MiniMaxM3SparseForCausalLM(
 
         self.make_empty_intermediate_tensors = self.model.make_empty_intermediate_tensors
         self._set_moe_parameters()
+
+    def process_weights_after_loading(self) -> None:
+        if get_pp_group().is_last_rank:
+            self.lm_head.weight.data = maybe_trans_nz(self.lm_head.weight.data)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
