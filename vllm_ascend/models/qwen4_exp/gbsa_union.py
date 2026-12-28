@@ -126,9 +126,8 @@ def _run_union_gbsa(
     """Use the same native attention contract for single and packed requests."""
     kv_heads, layout_kv = resolve_qsa_kv_layout(key_cache)
     q_heads = query.shape[1]
-    max_group = 64 if scales is not None and scales.mode == GBSAQuantMode.MXFP8 else 16
-    if kv_heads < 1 or q_heads < 1 or q_heads % kv_heads or q_heads // kv_heads > max_group:
-        raise ValueError(f"Union GBSA requires evenly sized groups of 1 to {max_group} Q heads per KV head")
+    if kv_heads < 1 or q_heads < 1 or q_heads % kv_heads or q_heads // kv_heads > 16:
+        raise ValueError("Union GBSA requires 1 to 16 Q heads per KV head and evenly sized head groups")
     if kv_heads > 1:
         # The QSA indexer selects the same blocks for all KV heads.
         union_inputs = (
