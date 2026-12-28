@@ -114,7 +114,6 @@ def test_external_forward_reuses_upstream_dcp_prolog(dcp, causal, speculative, h
         qk_rope_head_dim=64,
         v_head_dim=128,
         use_mla_rope=True,
-        enable_kv_nz=False,
         fa_quant_layer=False,
         use_quant_flashmla=False,
         fused_qkv_a_proj=SimpleNamespace(input_size=7168),

@@ -26,7 +26,7 @@ from vllm_ascend.core.kv_cache_placement import create_kvpp_cache_allocation_pla
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_hardware_profile
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
-from vllm_ascend.utils import get_potential_max_tokens, vllm_version_is
+from vllm_ascend.utils import get_potential_max_tokens
 from vllm_ascend.worker import worker as worker_module
 
 init_cached_hf_modules_path = "vllm.utils.import_utils.init_cached_hf_modules"
@@ -861,16 +861,15 @@ class TestNPUWorker(TestBase):
         from requested memory, and a negative profile result is returned as-is."""
         from vllm_ascend.worker.worker import NPUWorker
 
-        is_release = vllm_version_is("0.35.0")
         cases = (
             # (name, non_torch, resident_torch, tracked_peak, raw_peak, gpu_util, init_free, expected)
             ("normal", 1000, 500, 2500, 2500, 0.8, 8000, 4500),
             ("non_torch_allocations", 4000, 500, 1500, 1500, 0.9, 8500, 3500),
             ("negative_result", 1500, 5000, 9000, 9000, 0.8, 8500, -2500),
-            # AOT compilation resets the raw peak on main, but the tracker retains the earlier peak.
-            ("pre_compile_peak", 1000, 500, 3700, 2500, 0.8, 8000, 4500 if is_release else 3300),
+            # Core tracks peaks across compilation on both supported lanes.
+            ("pre_compile_peak", 1000, 500, 3700, 2500, 0.8, 8000, 3300),
             # Of 2400 resident bytes, only 500 were measured during weight loading.
-            ("resident_buffers", 500, 2400, 3800, 2800, 0.8, 8000, 4700 if is_release else 3700),
+            ("resident_buffers", 500, 2400, 3800, 2800, 0.8, 8000, 3700),
         )
         for name, non_torch, resident, tracked_peak, raw_peak, gpu_util, init_free, expected in cases:
             with self.subTest(case=name):
@@ -911,7 +910,7 @@ class TestNPUWorker(TestBase):
                     result = worker.determine_available_memory()
 
                 worker.model_runner.profile_run.assert_called_once()
-                self.assertEqual(worker.peak_activation_memory, (raw_peak if is_release else tracked_peak) - resident)
+                self.assertEqual(worker.peak_activation_memory, tracked_peak - resident)
                 self.assertEqual(result, expected)
                 self.assertEqual(worker._profiled_non_kv_memory, worker.requested_memory - expected)
                 worker._apply_kv_offload_decode_memory_constraints.assert_called_once_with(expected)
@@ -1143,16 +1142,11 @@ class TestNPUWorker(TestBase):
 
             # Verify calls
             mock_allocator_class.get_instance.assert_called_once()
-            if vllm_version_is("0.35.0"):
-                mock_allocator.use_memory_pool.assert_called_once_with(tag="weights")
-                mock_context.__enter__.assert_called_once()
-                worker.model_runner.load_model.assert_called_once_with()
-            else:
-                assert mock_allocator.use_memory_pool.call_args_list == [call(tag="weights"), call(tag="runtime")]
-                mock_context.__enter__.assert_not_called()
-                worker.model_runner.load_model.assert_called_once_with(
-                    weights_allocation_context=mock_context, runtime_allocation_context=runtime_context
-                )
+            assert mock_allocator.use_memory_pool.call_args_list == [call(tag="weights"), call(tag="runtime")]
+            mock_context.__enter__.assert_not_called()
+            worker.model_runner.load_model.assert_called_once_with(
+                weights_allocation_context=mock_context, runtime_allocation_context=runtime_context
+            )
 
     @patch("vllm_ascend.worker.worker.shared_expert_tp_enable", return_value=False)
     def test_load_model_leaves_prewarm_join_to_model_runner(self, _mock_shared_tp):

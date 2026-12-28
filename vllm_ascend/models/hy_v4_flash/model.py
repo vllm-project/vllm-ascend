@@ -253,7 +253,7 @@ class AscendHYV4FlashForCausalLM(_FlashModelHooks, HYV4FlashForCausalLM):
     def _target_weights(self, weights):
         ignored = extra_target_ignored_prefixes(self.config)
         undeclared: tuple[str, ...] = ()
-        if not ignored and not vllm_version_is("0.35.0"):
+        if not ignored and not vllm_version_is("0.36.0"):
             # Main declares logit-correction weights for any dfly layer count;
             # keep Ascend's config-driven declaration authoritative.
             undeclared = (f"{DFLY_CHECKPOINT_PREFIX}logit_correction.",)

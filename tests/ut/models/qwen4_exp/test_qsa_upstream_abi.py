@@ -25,7 +25,7 @@ from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffe
 from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
-if vllm_version_is("0.35.0"):
+if vllm_version_is("0.36.0"):
     from vllm.v1.worker import cp_utils  # type: ignore[import-not-found]
 else:
     from vllm.v1.worker.gpu import cp_utils
@@ -533,6 +533,25 @@ def test_pcp_indexer_row_map_keeps_raw_key_and_position_slots_logical(monkeypatc
     torch.testing.assert_close(store_args[5], row_map)
     torch.testing.assert_close(store_args[2][-2:], torch.tensor([-1, -1]))
     torch.testing.assert_close(compression_args[7][-2:], torch.tensor([-1, -1]))
+
+
+@pytest.mark.parametrize("draft_tokens,expected", [(3, 8), (5, 16)])
+def test_raw_key_ring_covers_drafts_and_divides_cache_block(draft_tokens, expected):
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context={}), num_speculative_tokens=draft_tokens
+    )
+    cache = qsa.upstream_indexer.QSARawKeyCache(
+        vllm_config=config,
+        cache_config=SimpleNamespace(block_size=128),
+        head_size=128,
+        dtype=torch.bfloat16,
+        compress_ratio=4,
+        prefix="raw",
+        cache_rope_positions=True,
+    )
+    spec = cache.get_kv_cache_config(config).spec
+    assert spec.block_size == expected
+    assert spec.head_size == cache.head_size
 
 
 def test_pcp_indexer_replaces_registered_cache_owners() -> None:

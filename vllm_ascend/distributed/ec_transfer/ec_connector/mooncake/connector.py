@@ -20,7 +20,7 @@ from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.worker import (
 )
 from vllm_ascend.utils import vllm_version_is
 
-if TYPE_CHECKING or not vllm_version_is("0.35.0"):
+if TYPE_CHECKING or not vllm_version_is("0.36.0"):
     from vllm.distributed.ec_transfer.ec_connector.mooncake.connector import ECMooncakeConnector
 else:
     from vllm.distributed.ec_transfer.ec_connector.mooncake_ec_connector import ECMooncakeConnector
