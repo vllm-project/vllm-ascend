@@ -282,6 +282,11 @@ def validate_glm54_config(vllm_config):
     cache_dtype = vllm_config.cache_config.cache_dtype
     if cache_dtype not in ("auto", "bfloat16", "fp8", "int8"):
         raise ValueError("GLM-5.4 two-bank attention supports BF16, FP8 and INT8 KV")
+    if getattr(getattr(vllm_config, "attention_config", None), "indexer_kv_dtype", None) == "mxfp8":
+        if get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.FP8_OPTIMIZED:
+            raise ValueError("GLM-5.4 MXFP8 indexer KV requires Ascend 950")
+        if (config.index_n_heads, config.index_head_dim) != (32, 128):
+            raise ValueError("GLM-5.4 MXFP8 indexer KV requires 32 heads of width 128")
     if cache_dtype == "int8":
         if get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.STANDARD:
             raise ValueError("GLM-5.4 INT8 KV requires the standard device adaptor")

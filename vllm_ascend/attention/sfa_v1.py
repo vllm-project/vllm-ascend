@@ -962,6 +962,8 @@ class AscendSFAImpl(MLAAttentionImpl):
     supports_mtp_with_cp_non_trivial_interleave_size: bool = True
 
     _decode_o_proj_out: bool = False
+    # A model may fuse V expansion and O projection into the caller's buffer.
+    project_latent_hook: Callable[[torch.Tensor, torch.Tensor], bool] | None = None
 
     # HIF8 C8 is per-layer (ModelSlim QK_HIF8_PER_TENSOR recipe): the flag is
     # flipped on in process_weights_after_loading once the weights are loaded.
@@ -2496,12 +2498,21 @@ class AscendSFAImpl(MLAAttentionImpl):
                     actual_seq_lengths_key,
                 )
 
+        dst = output[:num_input_tokens]
         if has_local_query:
+            if (
+                self.project_latent_hook is not None
+                and gate_hidden_states is None
+                and finish_gate is None
+                and o_capacity is None
+                and self.project_latent_hook(attn_output, dst)
+            ):
+                maybe_save_kv_layer_to_connector(layer_name, list(kv_cache))
+                return output
             attn_output = self._v_up_proj(attn_output)
         else:
             # The O-proj below still joins its PCP/TP collectives.
             attn_output = hidden_states.new_zeros((ql_nope.shape[0], self.local_num_heads * self.v_head_dim))
-        dst = output[:num_input_tokens]
         if gate_hidden_states is not None:
             if finish_gate is not None:
                 if o_capacity is not None and self._try_fused_post_sfa_gate(attn_output, dst, o_capacity, finish_gate):

@@ -7,10 +7,11 @@ from copy import copy
 
 import torch
 import torch.nn.functional as F
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.forward_context import get_forward_context
 
 import vllm_ascend.models.glm54.qsmla as qsmla
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.context_parallel.sfa_cp import (
     AscendSFADCPImpl,
     AscendSFADCPMetadataBuilder,
@@ -38,7 +39,7 @@ from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability
 from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.c8 import compact_c8_indices
-from vllm_ascend.models.glm54 import catlass
+from vllm_ascend.models.glm54 import catlass, flashinfer
 from vllm_ascend.models.glm54.config import GLM54_MTP_TYPE
 from vllm_ascend.models.glm54.quantization import Glm54MXFP8KVProjection, configure_indexer_wk
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
@@ -141,18 +142,46 @@ class _Glm54RoPEMixin:
         self.use_rope = self.use_rope and not _uses_model_rope(self.vllm_config)
 
 
-class Glm54IndexerMetadataBuilder(_Glm54RoPEMixin, AscendSFAIndexerMetadataBuilder):
-    pass
+class Glm54IndexerMetadataBuilder(AscendSFAIndexerMetadataBuilder):
+    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        self.use_rope = self.use_rope and not _uses_model_rope(vllm_config)
+        # Eager QLI uses the query offsets directly. Keep native plans for
+        # graph fallback when the wheel cannot capture a particular shape.
+        if (
+            getattr(kv_cache_spec, "scale_dtype", None) == torch.float8_e8m0fnu
+            and kv_cache_spec.dtype == torch.float8_e4m3fn
+            and vllm_config.model_config.enforce_eager
+            and flashinfer.enabled(vllm_config, get_ascend_config().ascend_fusion_config, "qli")
+            and flashinfer.load_qli() is not None
+        ):
+            self._qli_metadata_buffers = None
 
 
 class _Glm54IndexerMixin(AscendSFAIndexerBackend):
-    """Keep GLM-5.4 scoring independent of the cache writer and metadata builder."""
+    supports_mxfp8_cache = True
 
     def __init__(self, vllm_indexer, qk_rope_head_dim):
         super().__init__(vllm_indexer, qk_rope_head_dim)
         configure_indexer_wk(vllm_indexer)
         self.is_rope_neox_style = False
         self.use_torch_npu_lightning_indexer = True
+        if self.enable_sparse_li_mxfp8:
+            config = get_current_vllm_config()
+            fusion = get_ascend_config().ascend_fusion_config
+            if flashinfer.enabled(config, fusion, "qli") and flashinfer.load_qli() is not None:
+                self.indexer_select = flashinfer.QliSelector()
+            if flashinfer.enabled(config, fusion, "qli_prolog"):
+                self._qli_config = config
+
+    def process_weights_after_loading(self) -> None:
+        super().process_weights_after_loading()
+        config = getattr(self, "_qli_config", None)
+        if config is not None:
+            from vllm_ascend.models.glm54.qli_prolog import make_prolog
+
+            # Rebuild packed state on reload even if the storage address is unchanged.
+            self.indexer_prolog = make_prolog(self, config)
 
     def _resolve_cache_quantization(self, vllm_config: VllmConfig) -> tuple[bool, bool]:
         quant = vllm_config.quant_config
@@ -237,6 +266,26 @@ class _Glm54SFAMixin(AscendSFAImpl):
         scheme = self._get_layer_quant_method(self.kv_b_proj)
         if isinstance(scheme, AscendW8A8MXFP8DynamicLinearMethod):
             self.kv_b_proj.quant_method = Glm54MXFP8KVProjection(scheme)
+
+    def process_weights_after_loading(self, act_dtype: torch.dtype):
+        super().process_weights_after_loading(act_dtype)
+        fusion = get_ascend_config().ascend_fusion_config
+        if (
+            self.preprocess_type == PreprocessType.PROLOG_V3
+            and self._quant_type is AscendW8A8MXFP8DynamicLinearMethod
+            and flashinfer.enabled(self.vllm_config, fusion, "mla_prolog")
+        ):
+            from vllm_ascend.models.glm54.mla_prolog import wrap_mla_prolog
+
+            self._prolog_v3_op = wrap_mla_prolog(self, self._prolog_v3_op)
+
+        self.project_latent_hook = None
+        if flashinfer.enabled(self.vllm_config, fusion, "atten_epilogue"):
+            from vllm_ascend.models.glm54.atten_epilogue import prepare_epilogue
+
+            epilogue = prepare_epilogue(self)
+            if epilogue is not None:
+                self.project_latent_hook = epilogue.try_project
 
     def retain_loop_topk(self) -> None:
         """Save this anchor's selection for the later passes sharing its buffer."""
@@ -323,7 +372,8 @@ class Glm54SFAImpl(_Glm54SFAMixin):
             )
             if rows > count:
                 latent = F.pad(latent, (0, 0, 0, 0, 0, rows - count))
-        self._finalize_o_proj(self._v_up_proj(latent), output[:rows])
+        if self.project_latent_hook is None or not self.project_latent_hook(latent, output[:rows]):
+            self._finalize_o_proj(self._v_up_proj(latent), output[:rows])
         output[rows:].zero_()
         return output
 

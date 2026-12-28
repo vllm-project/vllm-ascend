@@ -588,6 +588,41 @@ Omitting `quant_dtype` selects MXFP8 on 950DT Products:
 }
 ```
 
+## GLM-5.4 FlashInfer attention on Ascend 950
+
+The following `ascend_fusion_config` keys independently opt into the
+`catlass_dsl` backend of FlashInfer Ascend. They apply to colocated GLM-5.4
+on Ascend 950 with PCP and DCP set to 1. The default path uses native operators.
+
+| Key | Type | Default | When set to `true` |
+| --- | --- | --- | --- |
+| `fusion_ops_catlass_qli` | bool | `false` | Select Top-K 2048 for an MXFP8 indexer with 32 heads of width 128. Prefill tiles contain at most 4096 rows and preserve causal visibility. |
+| `fusion_ops_catlass_qli_prolog` | bool | `false` | Fuse MXFP8 query projection and BF16 key and score projections for the same indexer. Layers reusing Top-K still update keys. Requires static MXFP8 weights and no LoRA. |
+| `fusion_ops_catlass_mla_prolog` | bool | `false` | Fuse MXFP8 MLA projections, normalization, RoPE and writes to the FP8 KV cache. Graph capture requires a warmed binding and a capture-safe implementation. |
+| `fusion_ops_catlass_atten_epilogue` | bool | `false` | Fuse V expansion and MXFP8 output projection for FP8 KV, TP=1 and 64 heads. Keeping packed weights alongside the native projections uses about 99 MiB per eligible physical layer before workspace. |
+
+Install a compatible `flashinfer-ascend-a5` build. The
+`0.1.0.dev20261226+master.ce47a6f` wheel exports QLI and MLA Prolog.
+The other two switches require a build that also exports
+`flashinfer.glm_v5.qli_prolog` and `flashinfer.glm_v5.atten_epilogue`
+with their weight packers. Missing entries keep the corresponding native
+operations. Errors after a kernel launch propagate to the caller.
+
+For a compatible MXFP8 checkpoint, append these options to the launch command.
+
+```bash
+--quantization mxfp8 \
+--kv-cache-dtype fp8 \
+--attention-config '{"indexer_kv_dtype":"mxfp8"}' \
+--additional-config '{"ascend_fusion_config":{"fusion_ops_catlass_qli":true,"fusion_ops_catlass_qli_prolog":true,"fusion_ops_catlass_mla_prolog":true,"fusion_ops_catlass_atten_epilogue":true}}'
+```
+
+The indexer cache format is independent of operator selection. With
+`indexer_kv_dtype=mxfp8`, each key has 128 E4M3 values and four E8M0
+scale bytes. Native QLI uses CANN quantization mode 3 on the same storage.
+Ordinary `fp8` uses a single FP32 scale. Start with a fresh cache when
+changing the indexer dtype.
+
 ## GDN internal prefill checkpoints
 
 Enable with `--additional-config '{"gdn_internal_prefill_checkpoints": true}'`.
