@@ -35,6 +35,25 @@ All public entry-point parameters below are required. `T` is the token count, `K
 | `local_expert_start` | Attribute | Start `s` of the local physical-expert range | Python int | Scalar |
 | Return value | Output | N/A; updates the load in place | None | N/A |
 
+### batched_record_and_clear_triton
+
+| Parameter | Input/Output/Attribute | Description | Data type | Data format |
+| --- | --- | --- | --- | --- |
+| `slab` | Input / Output | Per-layer local expert counts `[L, C]`; zeroed in place | int32 / int64 | Contiguous 2-D |
+| `expert_load_pass` | Input / Output | Target load buffer `[L, P]` or `[P]` | int32 / int64 | 2-D or 1-D |
+| `record_enabled` | Input | Scalar gate tensor or Python bool/int | bool / uint8 | Scalar |
+| `local_expert_start` | Attribute | Start offset `s` into `expert_load_pass` | Python int | Scalar |
+| Return value | Output | N/A; updates `expert_load_pass` and clears `slab` | None | N/A |
+
+### fused_eplb_load_stats_and_zero_triton
+
+| Parameter | Input/Output/Attribute | Description | Data type | Data format |
+| --- | --- | --- | --- | --- |
+| `expert_load_pass` | Input (optional In/Out) | Reduced expert load `[L, P]` | int32 (fallback for others) | Contiguous 2-D |
+| `ep_size` | Attribute | Number of EP ranks dividing `P` | Python int | Scalar |
+| `zero_after` | Attribute | Whether to zero `expert_load_pass` in place | Python bool | Scalar |
+| Return value | Output | `[avg_tokens, max_tokens]` summed over layers | float32 | 1-D `[2]` |
+
 ## Constraints
 
 - Tensors must use contiguous storage on the same NPU. Arbitrary strides and overlapping source/destination buffers are not supported.
