@@ -1,4 +1,6 @@
 import gc
+import subprocess
+import sys
 
 import pytest
 import torch
@@ -150,3 +152,19 @@ def test_l2norm_max_feature_dim_boundary(dtype: torch.dtype):
     x_over = torch.randn(2, 16385, device=device, dtype=dtype)
     with pytest.raises(RuntimeError, match="doesn't support feature dim > 16384"):
         l2norm_fwd(x_over)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
+def test_l2norm_cold_process_standalone():
+    code = (
+        "import torch, torch_npu; "
+        "from vllm_ascend.ops.triton.fla.l2norm import l2norm_fwd; "
+        "x = torch.randn(8, 128, device='npu', dtype=torch.bfloat16); "
+        "y = l2norm_fwd(x); "
+        "torch.npu.synchronize(); "
+        "assert y.shape == (8, 128) and y.dtype == torch.bfloat16"
+    )
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, f"Cold-process call failed:\n{result.stderr}"

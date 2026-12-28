@@ -47,6 +47,7 @@ Source: `vllm_ascend/ops/triton/fla/l2norm.py` (host wrapper: `l2norm_fwd`).
 - `M` is dynamic: combined row and column masks handle arbitrary `T` and non-power-of-two `D`.
 - The reduction is always performed in fp32 regardless of the input dtype; the result is explicitly cast to `Y.dtype.element_ty` on store.
 - Forward only (inference); no backward pass is provided. Graph mode (ACLGraph / NPUGraph): supported — the grid depends only on `num_vectorcore` and tensor shape, with no host synchronization.
+- Standalone cold-process calls are supported: `l2norm_fwd` lazily calls `init_device_properties_triton()` before querying `get_vectorcore_num()`.
 
 ## Origin and Differences
 
@@ -67,6 +68,7 @@ Source: `vllm_ascend/ops/triton/fla/l2norm.py` (host wrapper: `l2norm_fwd`).
 - `test_l2norm_non_contiguous_and_edge_cases`: non-contiguous 2-D slice (`full[:, :128]`), 4-D transposed view, empty tensor with `output_dtype=torch.float32`, and NPUGraph capture/replay.
 - `test_l2norm_small_norm_epsilon`: fp32/bf16/fp16 rows containing a tiny-norm entry (`1e-4`, yielding `~0.0995` under default `eps=1e-6` vs `1.0` from `F.normalize`), an all-zero row, a normal-scale row, and a non-default `eps=1e-4` check.
 - `test_l2norm_max_feature_dim_boundary`: fp32/bf16/fp16 boundary validation confirming `D = 16383` and `D = 16384` (`BD = 16384`) succeed and `D = 16385` (`BD = 32768`) raises `RuntimeError` before Triton compilation.
+- `test_l2norm_cold_process_standalone`: fresh-subprocess standalone call verifying `l2norm_fwd` initializes Triton device properties lazily without prior `init_device_properties_triton()`.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_l2norm.py

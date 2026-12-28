@@ -11,7 +11,7 @@
 import torch
 from vllm.triton_utils import tl, triton
 
-from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
+from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
 
 @triton.jit(do_not_specialize=["eps", "M", "NUM_CHUNKS"])
@@ -65,6 +65,7 @@ def l2norm_fwd(x: torch.Tensor, eps: float = 1e-6, output_dtype: torch.dtype | N
     # comfortably in the 192 KiB VectorCore UB on Atlas A2/A3.
     max_ub_rows = max(1, 32768 // (BD * 4))
     max_ub_rows = 1 << (max_ub_rows.bit_length() - 1)
+    init_device_properties_triton()
     num_core = get_vectorcore_num()
     small_mblock = min(32, max_ub_rows)
     if x.shape[0] <= num_core * small_mblock:
