@@ -344,9 +344,10 @@ class AscendLargeHeadAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
         if for_capture:
             buffers = get_fa4_graph_buffers(**geometry)
         else:
-            buffers = lookup_fa4_graph_buffers(**geometry)
-            if buffers is None:
+            captured_buffers = lookup_fa4_graph_buffers(**geometry)
+            if captured_buffers is None:
                 return False
+            buffers = captured_buffers
         # ``max_seqlen_k`` is a host scalar frozen into the captured launch, so
         # a replay that presented a longer context would have the kernel plan
         # for fewer KV positions instead of failing. Every row's context length
@@ -605,6 +606,7 @@ class AscendLargeHeadAttentionBackendImpl(AscendAttentionBackendImpl):
 
     def _fa4_kv_caches(self) -> tuple[torch.Tensor, torch.Tensor]:
         key_cache, value_cache = self.key_cache, self.value_cache
+        assert key_cache is not None and value_cache is not None
         if self.use_bnsd_kv_cache:
             # HND -> BBND for the paged varlen kernel.
             key_cache = key_cache.transpose(1, 2)
@@ -672,11 +674,12 @@ class AscendLargeHeadAttentionBackendImpl(AscendAttentionBackendImpl):
     def full_graph_pa(
         self,
         query: torch.Tensor,
-        attn_metadata: AscendLargeHeadMetadata,
+        attn_metadata: AscendMetadata,
         output: torch.Tensor | None = None,
     ):
         """Capture the large-head group over the expanded PA view."""
-        block_table, context_lens = _pa_graph_tables(attn_metadata)
+        metadata = cast(AscendLargeHeadMetadata, attn_metadata)
+        block_table, context_lens = _pa_graph_tables(metadata)
         return self._launch_paged_attention(
             query,
             block_table,
