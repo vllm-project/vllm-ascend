@@ -23,6 +23,8 @@ from vllm.distributed import (
 )
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
+from vllm.lora.layers.base_linear import BaseLinearLayerWithLoRA
+from vllm.lora.utils import is_in_target_modules
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -1108,6 +1110,13 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         self.index_kpool: int = vllm_indexer.index_kpool
         self.wq_b = vllm_indexer.wq_b
         self.wk_weights_proj = vllm_indexer.wk_weights_proj
+        # vLLM wraps the packed parent even when only one child was requested.
+        self._lora_key = self._lora_head = False
+        if (lora := getattr(vllm_indexer.vllm_config, "lora_config", None)) is not None:
+            prefix = self.wk_weights_proj.prefix.rsplit(".", 1)[0]
+            packed = {"wk_weights_proj": ["wk", "weights_proj"]}
+            self._lora_key = is_in_target_modules(f"{prefix}.wk", lora.target_modules, packed)
+            self._lora_head = is_in_target_modules(f"{prefix}.weights_proj", lora.target_modules, packed)
         # Linear post-processing runs before the attention backend's hook.
         # Keep the fused source in ND for slicing and FP32 head-weight casts:
         # ACLNN-only devices cannot cast NZ weights to FP32. The key slice is
@@ -1259,6 +1268,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         if self._head_weight_f32 is None:
             self.process_weights_after_loading()
         assert self._head_weight_f32 is not None
+        key_delta, head_delta = self._lora_deltas(hidden, compute_topk)
         q_values = None
         weights = None
         if compute_topk:
@@ -1271,9 +1281,12 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             row_start, row_stop = 0, num_tokens
             if row_shard is not None:
                 row_start, row_stop = row_shard.start, row_shard.stop
-            q_values = self.wq_b(q_c[row_start:row_stop])[0].view(row_stop - row_start, self.n_head, self.head_dim)
-            weights = F.linear(hidden[row_start:row_stop].float(), self._head_weight_f32).to(q_values.dtype)
-            weights = weights * (self.softmax_scale * self.n_head**-0.5)
+            query = self._project_queries(q_c, row_start, row_stop)
+            q_values = query.view(row_stop - row_start, self.n_head, self.head_dim)
+            weights = F.linear(hidden[row_start:row_stop].float(), self._head_weight_f32)
+            if head_delta is not None:
+                weights = weights + head_delta[row_start:row_stop].float()
+            weights = weights.to(q_values.dtype) * (self.softmax_scale * self.n_head**-0.5)
 
         indexer_cache, *scale_caches = self._bound_caches(self.k_cache)
         (tail_cache,) = self._bound_caches(self.tail_cache)
@@ -1289,7 +1302,45 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             tail_metadata,
             compute_topk=compute_topk,
             indexer_scale_cache=indexer_scale_cache,
+            key_delta=key_delta,
         )
+
+    def _lora_deltas(self, hidden: torch.Tensor, compute_topk: bool) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Keep the native key projection and FP32 scoring weights at their original precision."""
+        projection = self.wk_weights_proj
+        if not isinstance(projection, BaseLinearLayerWithLoRA) or projection.punica_wrapper.no_lora:
+            return None, None
+        need_head = self._lora_head and compute_topk
+        if not (self._lora_key or need_head) or hidden.shape[0] == 0:
+            return None, None
+        # The compressor consumes the base weight directly. Use the same
+        # adapter slots as the packed linear, without another base GEMM.
+        delta = hidden.new_zeros((hidden.shape[0], self.head_dim + self.n_head))
+        projection.punica_wrapper.add_lora_linear(
+            delta, hidden, projection.lora_a_stacked, projection.lora_b_stacked, 1.0, projection.output_slices
+        )
+        key = delta[:, : self.head_dim] if self._lora_key else None
+        head = delta[:, self.head_dim :] if need_head else None
+        return key, head
+
+    def _project_queries(self, q_c: torch.Tensor, start: int, stop: int) -> torch.Tensor:
+        projection = self.wq_b
+        if not isinstance(projection, BaseLinearLayerWithLoRA) or (start == 0 and stop == q_c.shape[0]):
+            return projection(q_c[start:stop])[0]
+        # Row sharding changes the token range, not the replicated projection's
+        # weight layout. Use explicit row indices without mutating Punica's
+        # full-step metadata, which other projections still consume.
+        inputs = q_c[start:stop]
+        output = projection.base_layer(inputs)[0]
+        if inputs.shape[0] == 0 or projection.punica_wrapper.no_lora:
+            return output
+        punica = projection.punica_wrapper
+        indices = punica.token_lora_indices[start:stop]
+        a, b = projection.lora_a_stacked[0], projection.lora_b_stacked[0]
+        low_rank = torch.zeros((inputs.shape[0], a.shape[-2]), dtype=torch.float32, device=inputs.device)
+        punica.bgmv_shrink(inputs, a, low_rank, indices, 1.0)
+        punica.bgmv_expand_slice(low_rank, b, output, indices, 0, output.shape[-1], True)
+        return output
 
     def _init_cann_ops(self) -> None:
         try:
@@ -1376,6 +1427,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         *,
         compute_topk: bool,
         indexer_scale_cache: torch.Tensor | None = None,
+        key_delta: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         cache_metadata = indexer_metadata.write_metadata or indexer_metadata
         num_tokens = q_values.shape[0] if q_values is not None else indexer_metadata.positions.shape[0]
@@ -1449,6 +1501,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             indexer_metadata,
             cache_metadata,
             tail_metadata,
+            key_delta=key_delta,
         )
         # Sharing top-k still advances the compressed cache and raw tail.
         if not compute_topk:

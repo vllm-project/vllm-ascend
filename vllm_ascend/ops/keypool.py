@@ -91,6 +91,8 @@ class KeyPoolOp(ABC):
         indexer_metadata: Any,
         cache_metadata: Any,
         tail_metadata: Any,
+        *,
+        key_delta: torch.Tensor | None = None,
     ) -> None:
         """Compute pooled keys and update compressed/tail caches in place."""
 
@@ -198,6 +200,8 @@ class CANNKeyPoolOp(KeyPoolOp):
         indexer_metadata: Any,
         cache_metadata: Any,
         tail_metadata: Any,
+        *,
+        key_delta: torch.Tensor | None = None,
     ) -> None:
         del indexer_metadata
         assert self._prepare_keypool_state is not None
@@ -226,6 +230,22 @@ class CANNKeyPoolOp(KeyPoolOp):
             cmp_ratio=self.pool_size,
             norm_eps=norm_eps,
         )
+        if key_delta is not None:
+            # CANN owns the base GEMM, normalization and pooling. Correct only
+            # the current rows before quantization. The old tail is already adapted.
+            from vllm_ascend.ops.triton.glm5_next_cann_keypool import apply_keypool_lora
+
+            base = F.linear(hidden_states, key_weight)
+            normalized_delta = self.k_norm((base + key_delta).float()) - self.k_norm(base.float())
+            apply_keypool_lora(
+                pooled_key,
+                state,
+                normalized_delta,
+                F.linear(hidden_states, gate_weight).float(),
+                self.compress_ape,
+                cache_metadata,
+                tail_metadata,
+            )
         if indexer_cache.dtype == torch.int8:
             pooled_key, pooled_scales = symmetric_int8(pooled_key)
         else:
@@ -235,6 +255,10 @@ class CANNKeyPoolOp(KeyPoolOp):
             # Re-project the live MTP rollback window missing from CANN state.
             tail_hidden = self._gather_retained_hidden(hidden_states, tail_metadata.cann_inputs.retained_indices)
             tail_key, tail_gate = self._project_tail_key_gate(tail_hidden, norm_weight, norm_bias, norm_eps)
+            if key_delta is not None:
+                tail_key = tail_key + self._gather_retained_hidden(
+                    normalized_delta, tail_metadata.cann_inputs.retained_indices
+                )
         self._write_keypool_caches(
             tail_cache,
             indexer_cache,
@@ -371,6 +395,8 @@ class TritonFusedKeyPoolOp(KeyPoolOp):
         indexer_metadata: Any,
         cache_metadata: Any,
         tail_metadata: Any,
+        *,
+        key_delta: torch.Tensor | None = None,
     ) -> None:
         if not self.is_eligible(hidden_states, indexer_cache, tail_cache, indexer_metadata, tail_metadata):
             self._fallback.update_caches(
@@ -381,6 +407,7 @@ class TritonFusedKeyPoolOp(KeyPoolOp):
                 indexer_metadata,
                 cache_metadata,
                 tail_metadata,
+                key_delta=key_delta,
             )
             return
         assert self._key_gate_weight is not None
@@ -388,6 +415,9 @@ class TritonFusedKeyPoolOp(KeyPoolOp):
         norm_weight, norm_bias = self.k_norm.weight, self.k_norm.bias
         norm_eps = getattr(self.k_norm, "eps", getattr(self.k_norm, "variance_epsilon", 1e-6))
         token_kv = F.linear(hidden_states, self._key_gate_weight)
+        if key_delta is not None:
+            # Short decode exposes the projected keys before normalization.
+            token_kv[:, : self.head_dim].add_(key_delta)
         self._fused_keypool_and_write_caches(
             token_kv,
             tail_cache,

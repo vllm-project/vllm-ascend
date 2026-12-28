@@ -49,6 +49,10 @@
 | `buffers` | Output storage | `history[R,P]`, and `writes`, `state`, `retained`, each with at least `R*W` elements | int64 | Contiguous ND |
 | Return object | Output | `history_indices[R,P]`, `write_indices[R,W]`, `state_indices[R,W]`, `retained_indices[R,W]` and `page_rows`; retained indices are `None` for non-MTP | int64 tensors; int attribute | Views into supplied buffers |
 
+### apply_keypool_lora
+
+For `wk` adapters, the CANN path adds the FP32 difference between the adapted and base normalized keys to the current pool and tail rows before cache encoding. Historical keys already include their adapter. The gate, APE, slot mapping and cache format stay unchanged. Short fused decode adds the raw projection delta before normalization instead.
+
 ### write_keypool_caches
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
@@ -161,4 +165,10 @@ The INT8 NPU tests compare complete managed pages byte-for-byte after valid, inv
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_glm5next_int8_kpool_cache.py
+```
+
+The LoRA test checks zero and nonzero deltas, prior history, padded rows and graph replay.
+
+```bash
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_glm5next_lora_kpool_cache.py
 ```
