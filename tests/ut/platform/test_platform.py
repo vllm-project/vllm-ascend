@@ -1898,11 +1898,7 @@ class TestNPUPlatform(TestBase):
             register_connector()
 
         aliased_names = sorted(
-            {
-                name
-                for name, class_name in recorded
-                if class_name in target_classes and name != "OffloadingConnector"
-            }
+            {name for name, class_name in recorded if class_name in target_classes and name != "OffloadingConnector"}
         )
         self.assertIn("UCMConnectorV1", aliased_names)
         self.assertIn("AscendOffloadingConnector", aliased_names)
