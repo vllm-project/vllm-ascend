@@ -420,6 +420,53 @@ def test_pcp_replicated_draft_decode_writes_cache_locally() -> None:
     write.assert_called_once()
 
 
+@pytest.mark.parametrize("direct", [True, False])
+@pytest.mark.parametrize("decode_tokens", [1, 2])
+def test_split_fia_destinations(monkeypatch, direct, decode_tokens):
+    from vllm_ascend import batch_invariant
+
+    monkeypatch.setattr(attn_module, "DeviceOperator", attn_module.BaseDeviceAdaptor)
+    monkeypatch.setattr(attn_module.envs_vllm, "VLLM_BATCH_INVARIANT", True)
+    monkeypatch.setattr(batch_invariant, "_BI_FIA_MAX_WORKSPACE", (lambda **kw: object()) if direct else None)
+    monkeypatch.setattr(
+        attn_module.torch_npu,
+        "_npu_fused_infer_attention_score_get_max_workspace",
+        batch_invariant._BI_FIA_MAX_WORKSPACE,
+        raising=False,
+    )
+    calls = []
+
+    def compute(**kw):
+        calls.append((kw["actual_seq_lengths"], kw["actual_seq_lengths_kv"], kw["sparse_mode"]))
+        return kw["query"] * 2
+
+    def write(*, out, workspace, **kw):
+        assert workspace is not None
+        out[0].copy_(compute(**kw))
+
+    fia = MagicMock(side_effect=lambda **kw: (compute(**kw), None))
+    fia.out.side_effect = write
+    monkeypatch.setattr(attn_module.torch_npu, "npu_fused_infer_attention_score", fia)
+    n = decode_tokens + 3
+    q = torch.arange(n * 128, dtype=torch.bfloat16).view(n, 1, 128)
+    out = q.new_full((n + 2, 1, 128), -1)
+    table = torch.tensor([[0], [1]], dtype=torch.int32)
+    meta = SimpleNamespace(
+        num_decodes=1,
+        num_decode_tokens=decode_tokens,
+        num_prefills=1,
+        attn_mask=object(),
+        actual_seq_lengths_q=[decode_tokens, n],
+        seq_lens_list=[23, 7],
+    )
+    impl = SimpleNamespace(head_size=128, num_heads=1, num_kv_heads=1, scale=0.125)
+    result = AscendAttentionBackendImpl._forward_fia_chunked_prefill_split(impl, q, q, q, 128, table, meta, out)
+    assert result is out
+    assert torch.equal(result[:n], q * 2)
+    assert (result[n:] == -1).all()
+    assert calls == [([decode_tokens], [23], 0 if decode_tokens == 1 else 3), ([3], [7], 3)]
+
+
 class TestAscendAttentionBackendImpl(TestBase):
     def setUp(self):
         self.mock_event = MagicMock()

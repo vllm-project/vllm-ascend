@@ -61,7 +61,7 @@ from vllm_ascend.compilation.updatable_graph import (
     get_capture_resource,
     register_task,
 )
-from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.device.device_op import BaseDeviceAdaptor, DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.utils import is_qfa_int8_kv_quant
@@ -1189,55 +1189,72 @@ class AscendAttentionBackendImpl(AttentionImpl):
         seq_lens_list = attn_metadata.seq_lens_list
         num_tokens = int(actual_seq_qlen[-1])
 
-        # decode part
-        if num_decode_tokens > 0:
-            # Only skip the explicit mask when every decode request carries
-            # exactly one query token: split_decodes_and_prefills classifies
-            # short extends (query_len <= decode_threshold) and speculative
-            # verification blocks as decodes too, and those multi-token
-            # queries still need the causal mask (issue #16889, cf. #17948).
-            decode_skips_mask = num_decode_tokens == num_decodes
-            decode_out, _ = torch_npu.npu_fused_infer_attention_score(
-                query=query[:num_decode_tokens],
-                key=key,
-                value=value,
-                atten_mask=None if decode_skips_mask else attn_metadata.attn_mask,
-                block_table=block_table[:num_decodes],
-                input_layout="TND",
-                block_size=block_size,
-                # cumulative offset from 0; leading num_decodes entries used as-is
-                actual_seq_lengths=actual_seq_qlen[:num_decodes],
-                actual_seq_lengths_kv=seq_lens_list[:num_decodes],
-                num_key_value_heads=self.num_kv_heads,
-                num_heads=self.num_heads,
-                scale=self.scale,
-                sparse_mode=0 if decode_skips_mask else 3,
-            )
-            output[:num_decode_tokens] = decode_out.view(num_decode_tokens, self.num_heads, self.head_size)
+        # Slices are disjoint in TND order. Leave the padded tail alone.
+        direct = (
+            envs_vllm.VLLM_BATCH_INVARIANT
+            and DeviceOperator is BaseDeviceAdaptor
+            and block_table is not None
+            and self.head_size == 128
+            and query.dtype == output.dtype == torch.bfloat16
+            and query.ndim == output.ndim == 3
+            and output.shape[0] >= num_tokens
+            and output.shape[1:] == query.shape[1:]
+            and output.is_contiguous()
+            and not torch._C._overlaps(query, output)
+        )
+        workspace_query = None
+        if direct:
+            # Older batch_invariant_ops builds do not expose the matching
+            # workspace query. Never size a BI call with the stock FIA op.
+            from vllm_ascend.batch_invariant import _BI_FIA_MAX_WORKSPACE
 
-        # prefill part
-        if attn_metadata.num_prefills > 0:
-            # rebase cumulative q offsets to start at 0 for the prefill slice
-            prefill_seq_qlen = [
-                actual_seq_qlen[i] - num_decode_tokens for i in range(num_decodes, len(actual_seq_qlen))
-            ]
-            prefill_out, _ = torch_npu.npu_fused_infer_attention_score(
-                query=query[num_decode_tokens:num_tokens],
+            if _BI_FIA_MAX_WORKSPACE is getattr(torch_npu, "_npu_fused_infer_attention_score_get_max_workspace", None):
+                workspace_query = _BI_FIA_MAX_WORKSPACE
+
+        def run_phase(tokens: slice, requests: slice, offsets: list[int], skip_mask: bool) -> None:
+            q = query[tokens]
+            destination = output[tokens]
+            kwargs = dict(
+                query=q,
                 key=key,
                 value=value,
-                atten_mask=attn_metadata.attn_mask,
-                block_table=block_table[num_decodes:],
+                atten_mask=None if skip_mask else attn_metadata.attn_mask,
+                block_table=block_table[requests],
                 input_layout="TND",
                 block_size=block_size,
-                actual_seq_lengths=prefill_seq_qlen,
-                actual_seq_lengths_kv=seq_lens_list[num_decodes:],
+                actual_seq_lengths=offsets,
+                actual_seq_lengths_kv=seq_lens_list[requests],
                 num_key_value_heads=self.num_kv_heads,
                 num_heads=self.num_heads,
                 scale=self.scale,
-                sparse_mode=3,
+                sparse_mode=0 if skip_mask else 3,
             )
-            n_prefill = num_tokens - num_decode_tokens
-            output[num_decode_tokens:num_tokens] = prefill_out.view(n_prefill, self.num_heads, self.head_size)
+            if workspace_query is not None:
+                workspace = workspace_query(**kwargs)
+                torch_npu.npu_fused_infer_attention_score.out(
+                    **kwargs, workspace=workspace, out=[destination, q.new_empty(1)]
+                )
+                return
+
+            result, _ = torch_npu.npu_fused_infer_attention_score(**kwargs)
+            destination.copy_(result.view(-1, self.num_heads, self.head_size))
+
+        if num_decode_tokens > 0:
+            # Short extensions and speculative blocks still need the causal mask.
+            run_phase(
+                slice(num_decode_tokens),
+                slice(num_decodes),
+                actual_seq_qlen[:num_decodes],
+                num_decode_tokens == num_decodes,
+            )
+
+        if attn_metadata.num_prefills > 0:
+            run_phase(
+                slice(num_decode_tokens, num_tokens),
+                slice(num_decodes, None),
+                [end - num_decode_tokens for end in actual_seq_qlen[num_decodes:]],
+                False,
+            )
         return output
 
     def forward_paged_attention(
