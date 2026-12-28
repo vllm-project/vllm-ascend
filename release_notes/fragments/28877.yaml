@@ -1,0 +1,8 @@
+pr: 28877
+entries:
+  - category: performance
+    text: >-
+      STAIR plans expert placement faster with redundant experts and
+      unlimited migration budgets. In an Apple M4 replay of DeepSeek-V4-Pro
+      routing with 16 logical ranks and 32 extra slots, mean single-layer
+      planning time fell from 187.9 to 148.6 ms.
