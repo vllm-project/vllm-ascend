@@ -97,10 +97,8 @@ variants:
           docker:
             note: >-
               Use the A5 nightly image with vLLM Ascend commit d49e917a1 or later.
-              Set MODEL_DIR to the converted checkpoint directory on each host.
-              Use the container command in Section 4.1 of the Ascend tutorial
-              for explicit device permissions and mounts, then run the generated
-              vllm serve command inside the container.
+              Each model container starts vLLM directly. Expand the note below
+              the serving command for the checkpoint path and extra mounts.
 
 presets:
   ascend_950dt_w8a8c8_colocated:
@@ -152,12 +150,15 @@ presets:
       TP_SOCKET_IFNAME: $IFACE_NAME
       HCCL_SOCKET_IFNAME: $IFACE_NAME
     runbook: |
-      Use two 950DT hosts with eight NPUs each. Replace the model ID with the
-      local W8A8C8 checkpoint path. Set `HEAD_IP` to node 0's IP on both hosts,
-      and set `NODE_IP` and `IFACE_NAME` locally.
+      Use two 950DT hosts with eight NPUs each. On both hosts, follow the
+      **MXFP8 checkpoint and Docker mounts** note below the generated command.
+      In **Env**, set `HEAD_IP` to node 0's IP. Leave `NODE_IP` and `IFACE_NAME`
+      blank there and set them in each host's shell to its own IP address
+      and communication interface.
 
-      Start both nodes in parallel. Node 1 runs headless. Send requests for
-      `mistral-large-4` to node 0 on port `8000`.
+      Run the **Head** command on node 0 and the **Node 1** command on node 1
+      in parallel. Node 1 joins as DP rank 1 with `--headless`. Send requests
+      for `mistral-large-4` to node 0 on port `8000`.
 
   ascend_950dt_w8a8c8_pd:
     label: 950DT W8A8C8 · 2 Prefill nodes + 2 Decode nodes
@@ -237,32 +238,71 @@ presets:
         json_args:
           --kv-transfer-config: {kv_connector: MooncakeConnectorV2, kv_role: kv_consumer, kv_port: 30100}
     runbook: |
-      Use four 950DT hosts with eight NPUs each. Replace the model ID with the
-      local W8A8C8 checkpoint path. Configure the Prefill and Decode node IPs
-      and set `NODE_IP` and `IFACE_NAME` locally.
+      Use four 950DT hosts with eight NPUs each. On each host, follow the
+      **MXFP8 checkpoint and Docker mounts** note below the worker command.
 
-      Start P0 and P1 in parallel, then start D0 followed by D1. P0 serves HTTP
-      on port `8000`, while P1 runs headless. Each Decode node serves two
-      endpoints on ports `8000` and `8001`.
+      Use the **Node** selector in each tab to copy a separate command for each
+      host. In **Env**, fill in the node IPs as the fields appear. Map
+      `PREFILL_NODE_1` and `PREFILL_NODE_2` to P0 and P1, and `DECODE_NODE_1`
+      and `DECODE_NODE_2` to D0 and D1, respectively.
 
-      Wait for all five endpoints to become ready before starting the Ascend
-      proxy on port `1999`. To use the per-rank Decode launcher and MindIE Motor
-      Coordinator, follow
+      **Env** shares values across nodes. Leave `IFACE_NAME` and `NODE_IP` blank
+      there. In each host's shell, set `IFACE_NAME` to its communication interface.
+
+      **Prefill**
+
+      Start both Prefill commands in parallel. Keep `--data-parallel-address`
+      set to P0 on both hosts.
+
+      - **Node 1 (P0)** serves HTTP on port `8000` as DP rank 0.
+      - **Node 2 (P1)** joins with `--data-parallel-start-rank 1` and
+        `--headless`. The displayed `--host` and `--port` do not start an HTTP server.
+
+      **Decode**
+
+      Set `NODE_IP` in each Decode host's shell to its own IP for `--host`.
+      Keep `--data-parallel-address` set to D0 on both hosts. Run one command
+      per host, starting D0 first. The multi-port supervisor assigns ports
+      `8000` and `8001` to the two local ranks in order.
+
+      - **Node 1 (D0)** starts ranks 0 and 1 with `--data-parallel-start-rank 0`.
+      - **Node 2 (D1)** starts ranks 2 and 3 with `--data-parallel-start-rank 2`.
+
+      **Ascend Router**
+
+      From the router host, check `GET /health` on P0 port `8000` and on both
+      ports of D0 and D1. When all five endpoints are ready, run the
+      **Ascend Router** command once. Send requests to the router on port `1999`.
+
+      To use the per-rank Decode launcher and MindIE Motor Coordinator instead, follow
       [Section 5.2 of the deployment tutorial](https://github.com/vllm-project/vllm-ascend/blob/1ca39e291a76a31f5963fbba22234adb54d588e7/docs/source/tutorials/models/Mistral-Large-4.md#L187-L399).
 
 notes:
-  - title: Replace the FP8 model ID with your local MXFP8 path before serving
+  - title: MXFP8 checkpoint and Docker mounts
     when:
       hardware: [ascend_950dt]
       variants: [ascend_w8a8c8_mxfp8]
     body: |
       1. Download the native FP8 weights from [Hugging Face](https://huggingface.co/mistralai/Mistral-Large-4-1T-A52B) or [ModelScope](https://modelscope.cn/models/mistralai/Mistral-Large-4-1T-A52B).
       2. Convert the weights to MXFP8 with msModelSlim using the [W8A8C8 quantization configuration](https://raw.gitcode.com/Ascend/msmodelslim/raw/master/lab_practice/mistral_large_4/mistral_large_4_w8a8c8.yaml).
-      3. Mount the converted directory on every node. In each generated `vllm serve` command, replace `mistralai/Mistral-Large-4-1T-A52B` with the directory's path inside the container.
+      3. On each model host, set `MODEL_DIR` to the absolute path of the converted checkpoint. Insert these lines immediately before the image name in the generated `docker run` command.
 
-      Follow the [container setup](https://github.com/vllm-project/vllm-ascend/blob/1ca39e291a76a31f5963fbba22234adb54d588e7/docs/source/tutorials/models/Mistral-Large-4.md#L36-L90)
-      on every host. The generated Docker example uses `--privileged` and omits
-      the mounts for the checkpoint, firmware, `/etc/hccn.conf` and NPU logs.
+         ```bash
+         -v "$MODEL_DIR:/models/ml4-mxfp8:ro" \
+         -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware:ro \
+         -v /etc/hccn.conf:/etc/hccn.conf:ro \
+         -v /var/log/npu/:/usr/slog:ro \
+         ```
+
+      4. Replace `mistralai/Mistral-Large-4-1T-A52B` after `vllm serve` with
+         `/models/ml4-mxfp8`. Keep the generated `-e` options and run the
+         complete Docker command on the host.
+
+      The generated command uses `--privileged`. If you already started a container
+      with the [Section 4.1 device permissions and mounts](https://github.com/vllm-project/vllm-ascend/blob/1ca39e291a76a31f5963fbba22234adb54d588e7/docs/source/tutorials/models/Mistral-Large-4.md#L36-L90),
+      set the node variables inside it, convert each `-e KEY=VALUE` to
+      `export KEY=VALUE`, and run only the `vllm serve` portion with the
+      checkpoint path mounted by Section 4.1.
 
 guide_sections:
   ascend: |
