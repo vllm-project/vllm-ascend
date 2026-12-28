@@ -13,7 +13,7 @@ import torch
 import vllm_ascend.ops  # noqa: F401  # Register ops before importing attention/device modules.
 from vllm_ascend.attention import mla_v1
 from vllm_ascend.attention import utils as flashmla
-from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, split_flashmla_requests
+from vllm_ascend.attention.flashmla import FlashMLAConfig, prepare_flashmla_batch_req_state, split_flashmla_requests
 from vllm_ascend.ops import mla as mla_ops
 
 
@@ -62,7 +62,8 @@ def _build_mla_wrapper(
     "quantized,draft,heads,sliding_window,ops_available,flash",
     [
         (False, False, 8, None, True, True),
-        (False, False, 48, None, True, False),
+        (False, False, 48, None, True, True),
+        (False, False, 129, None, True, False),
         (False, False, 8, None, False, False),
         (True, False, 8, None, True, False),
         (True, True, 8, None, True, True),
@@ -97,7 +98,6 @@ def test_wrapper_selects_backend_before_impl(
     monkeypatch.setattr(mla_v1.backends, "model_tag", "dspark_head" if draft else "target")
     monkeypatch.setattr(mla_v1, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: True))
     monkeypatch.setattr(mla_ops, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: True))
-    monkeypatch.setattr(mla_v1, "get_ascend_config", lambda: SimpleNamespace(enable_kv_nz=False))
     monkeypatch.setattr(mla_v1, "get_pcp_group", lambda: SimpleNamespace(world_size=1))
     monkeypatch.setattr(mla_v1, "use_component_major_mla_pd_layout", lambda _: True)
     ops = (_band_flashmla_api, _band_flashmla_api) if ops_available else None
@@ -262,20 +262,18 @@ def test_flashmla_module_precheck_skips_absent_cann_import(monkeypatch):
         flashmla._has_flashmla_module.cache_clear()
 
 
-@pytest.mark.parametrize("num_heads", (16, 32))
-def test_flashmla_selection_requires_operator_and_supported_mla_config(monkeypatch, num_heads):
+@pytest.fixture
+def flashmla_layer(monkeypatch):
     config = SimpleNamespace(
         speculative_config=None,
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="deepseek_v3")),
     )
     config.parallel_config.prefill_context_parallel_size = 1
-    ascend_config = SimpleNamespace(enable_kv_nz=False)
-    monkeypatch.setattr(mla_v1, "get_ascend_config", lambda: ascend_config)
     layer = dict(
         config=config,
         dflash_draft_window=False,
-        num_heads=num_heads,
+        num_heads=16,
         kv_lora_rank=512,
         qk_rope_head_dim=64,
         quantization=mla_v1.MLAQuantization(False, torch.bfloat16, False),
@@ -284,7 +282,13 @@ def test_flashmla_selection_requires_operator_and_supported_mla_config(monkeypat
     monkeypatch.setattr(mla_v1, "use_component_major_mla_pd_layout", lambda _config: True)
     monkeypatch.setattr(mla_v1, "get_flashmla_ops", lambda: (lambda: None, lambda: None))
     monkeypatch.setattr(mla_v1, "get_pcp_group", lambda: SimpleNamespace(world_size=1))
+    monkeypatch.setattr(mla_v1, "enable_sfa", lambda _config: False)
+    return layer
 
+
+def test_flashmla_selection_requires_operator_and_supported_mla_config(monkeypatch, flashmla_layer):
+    layer = flashmla_layer
+    config = layer["config"]
     assert mla_v1.AscendFlashMLABackend.supports_layer(**layer)
 
     monkeypatch.setattr(mla_v1, "enable_sfa", lambda _config: True)
@@ -310,20 +314,36 @@ def test_flashmla_selection_requires_operator_and_supported_mla_config(monkeypat
     config.parallel_config.prefill_context_parallel_size = 1
     layer["quantization"] = mla_v1.MLAQuantization(False, torch.float8_e4m3fn, True)
     assert not mla_v1.AscendFlashMLABackend.supports_layer(**layer)
-    layer["quantization"] = mla_v1.MLAQuantization(False, torch.bfloat16, False)
-    layer["num_heads"] = 48
-    assert not mla_v1.AscendFlashMLABackend.supports_layer(**layer)
 
-    layer["num_heads"] = 8
-    config.parallel_config.decode_context_parallel_size = 2
-    assert mla_v1.AscendFlashMLABackend.supports_layer(**layer)
 
-    config.parallel_config.decode_context_parallel_size = 8
-    assert mla_v1.AscendFlashMLABackend.supports_layer(**layer)
-    layer["num_heads"] = 12
-    assert mla_v1.AscendFlashMLABackend.supports_layer(**layer)
-    config.parallel_config.decode_context_parallel_size = 4
-    assert not mla_v1.AscendFlashMLABackend.supports_layer(**layer)
+@pytest.mark.parametrize(
+    "num_heads,dcp_size,expected",
+    [
+        (1, 1, True),
+        (6, 4, True),
+        (8, 2, True),
+        (8, 8, True),
+        (12, 4, True),
+        (12, 8, True),
+        (16, 8, True),
+        (24, 4, True),
+        (32, 1, True),
+        (48, 1, True),
+        (128, 1, True),
+        (24, 8, False),  # Only the gathered history query exceeds 128 heads.
+        (129, 1, False),
+    ],
+)
+def test_flashmla_selection_checks_local_and_gathered_q_heads(flashmla_layer, num_heads, dcp_size, expected):
+    flashmla_layer["num_heads"] = num_heads
+    flashmla_layer["config"].parallel_config.decode_context_parallel_size = dcp_size
+    assert mla_v1.AscendFlashMLABackend.supports_layer(**flashmla_layer) is expected
+
+
+@pytest.mark.parametrize("num_heads", [0, 129])
+def test_flashmla_config_rejects_out_of_range_q_heads(num_heads):
+    with pytest.raises(ValueError, match="Q heads"):
+        FlashMLAConfig(num_heads, 0.125)
 
 
 @pytest.mark.parametrize("model_type,heads", [("kimi_linear", 8), ("kimi_k3", 8), ("kimi_k31", 96)])
@@ -336,18 +356,16 @@ def test_quant_flashmla_selection_requires_k3_dspark_draft(monkeypatch, model_ty
         ),
         cache_config=SimpleNamespace(cache_dtype="fp8"),
     )
-    ascend_config = SimpleNamespace(enable_kv_nz=False)
-    monkeypatch.setattr(mla_v1, "get_ascend_config", lambda: ascend_config)
     monkeypatch.setattr(mla_v1, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: True))
     monkeypatch.setattr(mla_v1, "use_component_major_mla_pd_layout", lambda _: True)
     monkeypatch.setattr(mla_v1, "get_quant_flashmla_ops", lambda: (object(), object()))
     monkeypatch.setattr(mla_v1, "enable_fa_quant", lambda *args, **kwargs: True)
     monkeypatch.setattr(mla_v1, "kv_cache_dtype_str_to_dtype", lambda *_: torch.float8_e4m3fn)
 
-    def supports_layer():
+    def supports_layer(num_heads=heads):
         return mla_v1.AscendFlashMLABackend.supports_layer(
             config,
-            num_heads=heads,
+            num_heads=num_heads,
             kv_lora_rank=512,
             qk_rope_head_dim=64,
             sliding_window=None,
@@ -361,12 +379,10 @@ def test_quant_flashmla_selection_requires_k3_dspark_draft(monkeypatch, model_ty
     assert not supports_layer()
     config.speculative_config.draft_model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type="k3_dspark"))
     assert supports_layer()
+    assert not supports_layer(7)
     config.parallel_config.prefill_context_parallel_size = 2
     assert not supports_layer()
     config.parallel_config.prefill_context_parallel_size = 1
-    ascend_config.enable_kv_nz = True
-    assert not supports_layer()
-    ascend_config.enable_kv_nz = False
     config.parallel_config.decode_context_parallel_size = 2
     # The full DCP head count is 16 for the 8-head layer and 192 for the 96-head layer.
     assert supports_layer() is (heads == 8)
@@ -398,8 +414,6 @@ def test_flashmla_dspark_target_model_gate(monkeypatch, dcp_size, pcp_size, mode
         ),
     )
     config.parallel_config.prefill_context_parallel_size = 1
-    ascend_config = SimpleNamespace(enable_kv_nz=False)
-    monkeypatch.setattr(mla_v1, "get_ascend_config", lambda: ascend_config)
     layer = dict(
         config=config,
         dflash_draft_window=False,
@@ -438,8 +452,6 @@ def test_flashmla_window_requires_unsharded_kv_and_band_ops(monkeypatch):
         ),
     )
     config.parallel_config.prefill_context_parallel_size = 1
-    ascend_config = SimpleNamespace(enable_kv_nz=False)
-    monkeypatch.setattr(mla_v1, "get_ascend_config", lambda: ascend_config)
     layer = dict(
         config=config,
         dflash_draft_window=False,

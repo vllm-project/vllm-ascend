@@ -28,8 +28,6 @@ from vllm_ascend.ops.triton.hisparse import (
 
 _SORT_MIN_DIRECT_TILES = 64 * 1024
 _SORT_BUFFER_LIMIT_BYTES = 768 * 1024
-# Bound sequential writes per tile on the arch22 decode path.
-_BATCH_INVALIDATE_MAX_WRITES = 64
 _BATCH_INVALIDATE_TILE = 2048
 # Reserve an aligned record for the compact attention bitmap in each plan row.
 HOST_PLAN_BITMAP_WORDS = 8
@@ -420,7 +418,7 @@ class HiSparseNPUOps:
             return
         if region_stride == 0 or num_state_rows == 0 or groups == 0:
             return
-        if not is_950() and num_tokens <= _BATCH_INVALIDATE_MAX_WRITES:
+        if not is_950():
             invalidate_written_slots_batched[(triton.cdiv(region_stride, _BATCH_INVALIDATE_TILE), groups)](
                 group_table,
                 request_state_indices,

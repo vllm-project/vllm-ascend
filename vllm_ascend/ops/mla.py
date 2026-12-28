@@ -56,7 +56,9 @@ class IndexerWrapper(nn.Module):
     ``AscendSFAIndexerBackend`` instance it owns.
     """
 
-    def __init__(self, vllm_indexer: nn.Module, qk_rope_head_dim: int) -> None:
+    def __init__(
+        self, vllm_indexer: nn.Module, qk_rope_head_dim: int, backend_cls: type[nn.Module] | None = None
+    ) -> None:
         super().__init__()
         # Register the indexer weights directly on the wrapper so module-tree
         # paths keep the pre-backend layout ("...indexer.<name>") that weight
@@ -76,10 +78,13 @@ class IndexerWrapper(nn.Module):
             for name, parameter in vllm_indexer.named_parameters(recurse=False):
                 self.register_parameter(name, parameter)
 
-        backend_factory = getattr(type(vllm_indexer), "get_ascend_indexer_backend_cls", None)
-        backend_cls = (
-            backend_factory(vllm_indexer) if backend_factory is not None else vllm_indexer.k_cache.get_attn_backend()
-        )
+        if backend_cls is None:
+            backend_factory = getattr(type(vllm_indexer), "get_ascend_indexer_backend_cls", None)
+            backend_cls = (
+                backend_factory(vllm_indexer)
+                if backend_factory is not None
+                else vllm_indexer.k_cache.get_attn_backend()
+            )
         self.impl = backend_cls(vllm_indexer, qk_rope_head_dim)
 
     # Interface consumed by the SFA impl - delegated to the backend impl.
@@ -255,8 +260,10 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
         hf_config = vllm_config.model_config.hf_text_config
         self.tp_size = get_tensor_model_parallel_world_size()
         self.layers = hf_config.num_hidden_layers
+        get_backends = getattr(type(hf_config), "get_ascend_mla_backends", None)
+        attn_backend, indexer_backend = get_backends() if get_backends is not None else (None, None)
         if mla_modules.indexer is not None:
-            ascend_indexer = IndexerWrapper(mla_modules.indexer, self.qk_rope_head_dim)
+            ascend_indexer = IndexerWrapper(mla_modules.indexer, self.qk_rope_head_dim, indexer_backend)
         else:
             ascend_indexer = None
         q_projection = mla_modules.q_b_proj if q_lora_rank is not None else mla_modules.q_proj
@@ -274,22 +281,25 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
                     self.projections[name] = module
 
         layer_name = f"{prefix}.attn"
-        attn_backend, mla_quantization = self._select_mla_backend(
-            vllm_config,
-            num_heads=num_heads,
-            layer_name=layer_name,
-            cache_config=cache_config,
-            quant_config=quant_config,
-            use_sparse=mla_modules.is_sparse,
-            sliding_window=sliding_window,
-            dflash_draft_window=dflash_draft_window,
-        )
+        mla_quantization = None
+        if attn_backend is None:
+            attn_backend, mla_quantization = self._select_mla_backend(
+                vllm_config,
+                num_heads=num_heads,
+                layer_name=layer_name,
+                cache_config=cache_config,
+                quant_config=quant_config,
+                use_sparse=mla_modules.is_sparse,
+                sliding_window=sliding_window,
+                dflash_draft_window=dflash_draft_window,
+            )
         impl_args = {"mla_quantization": mla_quantization} if mla_quantization is not None else {}
         # AscendMLAAttention opts into upstream's PCP+DCP guard by setting the
         # ``supports_pcp_dcp`` ClassVar on the Ascend backend layer (see
         # vllm_ascend.attention.mla_v1) instead of mutating the shared upstream
         # MLAAttention class.
         self.mla_attn = AscendMLAAttention(
+            attn_backend=attn_backend,
             num_heads=num_heads,
             scale=scale,
             qk_nope_head_dim=self.qk_nope_head_dim,
@@ -301,7 +311,6 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
             cache_config=cache_config,
             quant_config=quant_config,
             prefix=layer_name,
-            attn_backend=attn_backend,
             dcp_q_replicate=self.dcp_q_replicate_enabled,
             sliding_window=sliding_window,
             dflash_draft_window=dflash_draft_window,

@@ -214,7 +214,7 @@ def test_kimi_mla_runtime_views_and_binding(monkeypatch, cache_dtype, fused, ker
     )
     runtime = SimpleNamespace(
         additional_config={},
-        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="kimi_linear")),
+        model_config=SimpleNamespace(use_mla=True, hf_text_config=SimpleNamespace(model_type="kimi_linear")),
     )
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: {name: layer})
@@ -264,20 +264,6 @@ def test_mla_rejects_undersized_cache_head(backend):
     )
     with pytest.raises(ValueError, match="component widths"):
         backend.get_runtime_shapes_and_dtypes(spec, 2)
-
-
-@pytest.mark.parametrize("model_type,is_draft", [("kimi_linear", False), ("glm_moe_dsa", True)])
-def test_nz_uses_layer_dims_only_for_split_allocation(monkeypatch, model_type, is_draft):
-    impl = SimpleNamespace(enable_kv_nz=True, fa_quant_layer=False)
-    layer = _make_owner(impl, AscendMLABackend)
-    spec = _get_owner_spec(monkeypatch, layer, model_type=model_type, is_draft=is_draft)
-    assert spec.kv_lora_rank is None and spec.qk_rope_head_dim is None
-    assert spec.page_size_bytes == 128 * 576 * 2
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: object())
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: {"layer": layer})
-    assert attn_utils._get_attention_kv_cache_dims("layer", spec) == (512, 64)
-    with pytest.raises(ValueError, match="NZ cache layout"):
-        AscendMLABackend.get_runtime_shapes_and_dtypes(spec, 2)
 
 
 def test_mla_backends_bind_distinct_views_for_the_same_spec():

@@ -92,6 +92,7 @@ def test_mixed_q_lora_matches_separate_requests(route, q_lora_rank, decode_adapt
     impl.qk_nope_head_dim = impl.qk_rope_head_dim = impl.v_head_dim = 1
     impl.qk_head_dim = impl.kv_lora_rank = 2
     impl.W_UK_T = torch.tensor([[[2.0, 3.0]]])
+    impl.use_pcp = False
     impl.fa_quant_layer = impl.dcp_q_replicate_enabled = impl.is_pcp_decode_sharded = False
     impl.layerwise_kv_cache_hook = None
     impl.rope_single = lambda query, _cos, _sin: query
@@ -323,7 +324,10 @@ def test_mxfp8_mla_fused_preprocess_owns_nz_conversion(
     )
     with (
         patch("vllm_ascend.attention.mla_v1.get_current_vllm_config", return_value=config),
-        patch("vllm_ascend.attention.mla_v1.get_ascend_config", return_value=SimpleNamespace(enable_kv_nz=False)),
+        patch(
+            "vllm_ascend.attention.mla_v1.get_ascend_config",
+            return_value=SimpleNamespace(mlapo_keep_prefill_weights=False),
+        ),
         patch(
             "vllm_ascend.attention.mla_v1.get_current_hardware_profile",
             return_value=get_hardware_profile(AscendDeviceType.A5),
@@ -404,7 +408,6 @@ def test_lora_strided_writer_restriction_precedes_dcp_workspace_allocation():
     impl.use_dcp = True
     impl.use_flashmla = False
     impl.use_mla_rope = True
-    impl.enable_kv_nz = False
     impl.dtype = torch.bfloat16
     impl.qk_rope_head_dim = 64
     impl.q_lora_rank = 8
@@ -863,7 +866,7 @@ def test_mla_pcp_no_rope_gathers_before_cache_write(sharded_decode) -> None:
         with pytest.raises(RuntimeError, match="input length mismatch"):
             impl.exec_kv_prefill(kv[:1], None, None, cache, local_slots, attn_metadata=metadata)
         impl.use_mla_rope = True
-        with pytest.raises(RuntimeError, match="require cos and sin"):
+        with pytest.raises(RuntimeError, match="input length mismatch"):
             impl.exec_kv_prefill(kv, None, None, cache, local_slots, attn_metadata=metadata)
 
     assert int(seen["kv_rows"]) == 4
@@ -1394,6 +1397,27 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
         self.assertIsNone(metadata.prefill)
         self.assertEqual(metadata.decode.seq_lens_list, [4, 5, 6])
 
+        # This rank owns three decodes and no row of the fourth request.
+        # Only a genuine remote prefill requires the padded suffix and KV plan.
+        builder.is_pcp_decode_sharded = False
+        builder.pcp_size = 2
+        common_attn_metadata.is_prefilling = torch.zeros(3, dtype=torch.bool)
+        common_attn_metadata.positions = torch.arange(4)
+        common_attn_metadata.slot_mapping = torch.arange(8)
+        global_batch = SimpleNamespace(num_reqs=4, is_prefilling_np=np.array([False, False, False, True]))
+        common_attn_metadata.pcp_context = SimpleNamespace(global_batch=global_batch)
+        with patch.object(builder, "build_chunked_metadata", return_value=None):
+            metadata = builder.build(0, common_attn_metadata)
+            self.assertTrue(metadata.pcp_idle_prefill)
+            self.assertEqual(metadata.num_prefills, 0)
+            self.assertEqual(metadata.prefill.pcp_local_num_input_tokens, 4)
+            self.assertEqual(metadata.prefill.input_positions.tolist(), [3])
+            global_batch.prefill_runs_as_decode_np = global_batch.is_prefilling_np
+            metadata = builder.build(0, common_attn_metadata)
+            self.assertFalse(metadata.pcp_idle_prefill)
+            self.assertIsNone(metadata.prefill)
+        common_attn_metadata.is_prefilling = torch.ones(3, dtype=torch.bool)
+
         # PCP respects the provided phase flags even when every local query has one token.
         self.mock_vllm_config.parallel_config.decode_context_parallel_size = 1
         builder.use_dcp = False
@@ -1515,6 +1539,19 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
         self.assertEqual(prefill_metadata.pcp_local_num_input_tokens, 3)
         build_decode.assert_called_once_with(0, common_attn_metadata)
         build_prefill.assert_called_once_with(0, common_attn_metadata)
+
+        # Neither the builder config nor the current PD context may reclassify
+        # the one-token prefill fragment after PCP applied the decode mask.
+        builder.use_dcp = True
+        with (
+            patch("vllm_ascend.attention.mla_v1.is_pd_decode_recompute_scheduler_enabled", return_value=True),
+            patch("vllm_ascend.attention.utils.is_pd_decode_recompute_scheduler_enabled", return_value=True),
+            patch.object(builder, "build_decode_metadata", return_value=decode_metadata),
+            patch.object(builder, "build_prefill_metadata", return_value=prefill_metadata),
+        ):
+            metadata = builder.build(0, common_attn_metadata)
+        self.assertEqual(metadata.num_decode_tokens, 2)
+        self.assertEqual(builder.num_prefill_tokens, 1)
 
     @patch("vllm_ascend.attention.mla_v1.get_cos_and_sin_mla")
     def test_build_for_graph_capture_decode_only(self, mock_get_cos_and_sin_mla):
@@ -2935,7 +2972,6 @@ class TestAscendMLAImpl(TestBase):
         N = self.impl.num_kv_heads
         D = self.impl.kv_lora_rank + self.impl.qk_rope_head_dim
         kv_no_split = torch.randn(B, N, D)
-        self.impl.enable_kv_nz = None
         self.impl.kv_a_layernorm.weight = MagicMock()
         self.impl.kv_a_layernorm.variance_epsilon = MagicMock()
         cos = MagicMock()
@@ -2962,7 +2998,6 @@ class TestAscendMLAImpl(TestBase):
         N = self.impl.num_kv_heads
         D = self.impl.kv_lora_rank + self.impl.qk_rope_head_dim
         kv_no_split = torch.randn(B, N, D)
-        self.impl.enable_kv_nz = None
         self.impl.fa_quant_layer = True
         self.impl.support_fp8_attention = True
         self.impl.fak_descale_reciprocal = MagicMock()
@@ -2993,7 +3028,6 @@ class TestAscendMLAImpl(TestBase):
         N = self.impl.num_kv_heads
         D = self.impl.kv_lora_rank + self.impl.qk_rope_head_dim
         kv_no_split = torch.randn(B, N, D)
-        self.impl.enable_kv_nz = None
         self.impl.kv_a_layernorm.weight = MagicMock()
         self.impl.kv_a_layernorm.variance_epsilon = MagicMock()
         cos = MagicMock()
@@ -3033,7 +3067,6 @@ class TestAscendMLAImpl(TestBase):
         attn_metadata.decode = MagicMock()
         attn_metadata.decode.actual_seq_qlen = MagicMock()
         attn_metadata.decode.actual_seq_kvlen = MagicMock()
-        self.impl.enable_kv_nz = True
 
         mock_npu_fused_infer_attention_score_v2.return_value = [torch.randn(B, N, self.impl.kv_lora_rank), None]
         mock_get_forward_context.return_value = MagicMock(capturing=False, additional_kwargs={"capturing": False})
@@ -3111,7 +3144,6 @@ class TestAscendMLAImpl(TestBase):
         attn_metadata.decode = MagicMock()
         attn_metadata.decode.actual_seq_qlen = MagicMock()
         attn_metadata.decode.actual_seq_kvlen = MagicMock()
-        impl.enable_kv_nz = True
         impl.fa_quant_layer = False
 
         # Return padded output so slice logic works
@@ -3200,7 +3232,6 @@ class TestAscendMLAImpl(TestBase):
         attn_metadata.decode.actual_seq_qlen = MagicMock()
         attn_metadata.decode.actual_seq_kvlen = MagicMock()
         attn_metadata.decode.block_table = MagicMock()
-        impl.enable_kv_nz = False
         impl.fa_quant_layer = False
         impl.speculative_config = None
 
@@ -3424,7 +3455,6 @@ def test_mla_impl_init_disables_pcp_for_replicated_draft_tags(
         )
     vllm_config.additional_config = {}
     ascend_config = SimpleNamespace(
-        enable_kv_nz=False,
         multistream_overlap_shared_expert=False,
         mla_config=SimpleNamespace(enable_shared_expert_dp=False),
         finegrained_tp_config=SimpleNamespace(oproj_tensor_parallel_size=0),

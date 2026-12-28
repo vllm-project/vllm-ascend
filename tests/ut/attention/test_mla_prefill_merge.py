@@ -389,6 +389,16 @@ class TestMLAPrefillMerge(unittest.TestCase):
         idle.build_chunked_metadata = lambda *_: None
         common.query_start_loc = torch.zeros(4, dtype=torch.int32)
         self.assertIsNone(idle.build_prefill_metadata(0, common).flash_attn_plans)
+
+        # A rank with only replicated decodes still joins the global prefill gathers.
+        idle.num_decodes = idle.num_decode_tokens = 3
+        idle.num_prefills = 0
+        idle.query_lens.fill_(1)
+        idle.seq_lens.fill_(1)
+        common.query_start_loc = torch.arange(4, dtype=torch.int32)
+        metadata = idle.build_prefill_metadata(0, common)
+        self.assertEqual(metadata.query_start_loc.tolist(), [0])
+        self.assertIsNone(metadata.flash_attn_plans)
         self.assertEqual(calls, [[0, 1, 3], [0, 2, 3]])
 
     def test_group_dtype_layout_matrix(self):
