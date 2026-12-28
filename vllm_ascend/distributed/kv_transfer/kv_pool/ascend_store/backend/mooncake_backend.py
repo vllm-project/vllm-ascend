@@ -958,7 +958,11 @@ class MooncakeBackend(Backend):
         try:
             _emit_whole_key_debug_event("get", len(keys))
             res = self.store.batch_get_into_multi_buffers(keys, addrs, sizes)
-            res_list = list(res)
+            # A result array must cover every requested key: a missing or
+            # extra entry cannot prove any key's transfer terminal, so the
+            # aligned-result check turns it into the exception path below
+            # (writer state unknown).
+            res_list = require_aligned_batch_results("Mooncake GET", keys, res)
             failed_codes = [int(value) for value in res_list if value < 0]
             failed_count = len(failed_codes)
             error_codes = sorted(set(failed_codes))

@@ -40,6 +40,19 @@ _TRANSFER_SHUTDOWN_POLL_S = 0.1
 _MEMCACHE_GET_DATA_FOR_LAYER_WISE = 1
 
 
+def _aligned_result_codes(ret: Any, expected: int) -> list[int]:
+    """Return one status per requested key, failing every key on a bad shape."""
+    if ret is None:
+        return [1] * expected
+    try:
+        codes = list(ret)
+    except TypeError:
+        return [1] * expected
+    if len(codes) != expected:
+        return [1] * expected
+    return codes
+
+
 def get_bulk_by_memory_location(
     backend: Backend,
     keys: list[str],
@@ -429,7 +442,7 @@ class KVTransferThread(threading.Thread):
             # an attestation if it does not.
             self._fail_closed_uncertain_writer(req_meta, key_list, block_id_list, ret, evidence, elapsed, generation)
             return
-        codes = list(ret) if ret is not None else [1] * len(key_list)
+        codes = _aligned_result_codes(ret, len(key_list))
         failed_blocks = sorted(
             {block_id for block_id, code in zip(block_id_list, codes, strict=True) if code != 0 and block_id > 0}
         )
@@ -488,7 +501,7 @@ class KVTransferThread(threading.Thread):
         uncertain request is excluded from every terminal record.
         """
         req_id = req_meta.req_id
-        codes = list(ret) if ret is not None else [1] * len(key_list)
+        codes = _aligned_result_codes(ret, len(key_list))
         failed_blocks = sorted(
             {block_id for block_id, code in zip(block_id_list, codes, strict=True) if code != 0 and block_id > 0}
         )
@@ -1850,8 +1863,8 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
             else:
                 if ret is not None and len(ret) != len(key_list):
                     logger.error("KV GET count mismatch req=%s expected=%d actual=%d", req_id, len(key_list), len(ret))
-                if ret is None or any(r != 0 for r in ret):
-                    codes = ret if ret is not None else [1] * len(key_list)
+                if ret is None or len(ret) != len(key_list) or any(r != 0 for r in ret):
+                    codes = ret if ret is not None and len(ret) == len(key_list) else [1] * len(key_list)
                     missing_block_ids = record_failed_blocks(block_id_list, codes)
                     with self._invalid_block_ids_lock:
                         self._invalid_block_ids.update(missing_block_ids)
@@ -1875,8 +1888,12 @@ def record_failed_blocks(
     ret_codes: list[int],
 ) -> set[int]:
     failed_blocks: set[int] = set()
-    for block_id, code in zip(block_ids, ret_codes):
-        if code != 0:
+    if ret_codes is None:
+        ret_codes = []
+    for index, block_id in enumerate(block_ids):
+        # A missing per-key mapping (short result array) cannot prove success:
+        # fail that block closed instead of silently dropping it from the zip.
+        if index >= len(ret_codes) or ret_codes[index] != 0:
             failed_blocks.add(block_id)
     if failed_blocks:
         logger.error(

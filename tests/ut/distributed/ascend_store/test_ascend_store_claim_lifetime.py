@@ -425,3 +425,68 @@ def test_real_classifier_releases_only_after_a_proven_terminal(engine_factory, c
     assert engine.free_blocks() == free0 - CLAIM_BLOCKS - live_blocks(engine, request)
     assert_recomputed_locally(engine, request)
     settle(engine, free0 - CLAIM_BLOCKS)
+
+
+def test_uncertain_writer_malformed_cardinality_keeps_claim_and_publishes_no_record(engine_factory, caplog):
+    """A malformed per-key result array from a writer-uncertain GET must not
+    crash the receive thread into publishing a terminal failure record. The
+    claim stays permanently quarantined and the request recomputes locally."""
+    engine = engine_factory("repair")
+    seed_store(engine)
+    free0 = engine.free_blocks()
+    request = engine.request("consumer-a", consumer_tokens(PREFIX_A, 5))
+
+    def get_with_writer_state(self, keys, addrs, sizes, *, memory_location=None):
+        return [], True
+
+    engine.store.get_with_writer_state = MethodType(get_with_writer_state, engine.store)
+    with caplog.at_level(logging.ERROR):
+        engine.step(track=[request])
+    statement_step = engine.last_connector_output
+    assert not statement_step.finished_recving
+    statements = [a for a in statement_step.load_attestations if not a.terminal]
+    assert len(statements) == 1 and statements[0].request_id == request.request_id
+    assert statements[0].expected_objects == CLAIM_BLOCKS
+    assert statements[0].loaded_objects == 0
+    assert statements[0].failed_objects == CLAIM_BLOCKS
+    assert "unknown transport writer state" in caplog.text
+    engine.step(track=[request])
+    claim = parked(engine, request)
+    assert claim.permanent
+    assert len(claim.blocks) == CLAIM_BLOCKS
+    assert engine.free_blocks() == free0 - CLAIM_BLOCKS - live_blocks(engine, request)
+    assert_recomputed_locally(engine, request)
+    settle(engine, free0 - CLAIM_BLOCKS)
+
+
+def test_malformed_cardinality_rank_and_healthy_peer_through_aggregator(engine_factory):
+    """TP=2 shape: rank A's writer-uncertain malformed result cannot be turned
+    into a terminal failure by a thread crash; a healthy rank B record in the
+    same aggregate still leaves rank A's claim quarantined and unreleased."""
+    engine = engine_factory("repair")
+    seed_store(engine)
+    free0 = engine.free_blocks()
+    request = engine.request("consumer-a", consumer_tokens(PREFIX_A, 5))
+
+    def get_with_writer_state(self, keys, addrs, sizes, *, memory_location=None):
+        return [0], True
+
+    engine.store.get_with_writer_state = MethodType(get_with_writer_state, engine.store)
+    peer_calls = {"n": 0}
+
+    def peer_output():
+        peer_calls["n"] += 1
+        if peer_calls["n"] == 1:
+            return healthy_rank_record(engine, request)
+        return None
+
+    peer_rank(engine, peer_output)
+    engine.step(track=[request])
+    engine.step(track=[request])
+    claim = parked(engine, request)
+    assert claim.permanent
+    assert len(claim.blocks) == CLAIM_BLOCKS
+    assert engine.free_blocks() == free0 - CLAIM_BLOCKS - live_blocks(engine, request)
+    assert not engine.scheduler.recovery_plans
+    assert_recomputed_locally(engine, request)
+    settle(engine, free0 - CLAIM_BLOCKS)

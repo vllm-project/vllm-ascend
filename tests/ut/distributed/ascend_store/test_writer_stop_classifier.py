@@ -1,5 +1,7 @@
 # Red/green discriminator for the writer-stop classifier (CPU only).
 # Run from an Ascend tree with VLLM_TARGET_DEVICE=cpu and the lane Core.
+import pytest
+
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import mooncake_backend
 
@@ -51,4 +53,44 @@ def test_terminal_failure_codes_are_terminal():
 def test_mixed_batch_is_unknown():
     codes, uncertain = _backend([-704, -800]).get_with_writer_state(["k", "j"], [[1], [2]], [[8], [8]])
     assert codes == [-704, -800]
+    assert uncertain is True
+
+
+@pytest.mark.parametrize(
+    "codes",
+    [[], [0], [0, 0, 0], [4096, 4096, 4096]],
+    ids=["empty", "short", "long", "long-byte-counts"],
+)
+def test_result_cardinality_mismatch_is_never_terminal(codes):
+    # One result per requested key is required. A missing outcome must never
+    # imply the whole batch completed or that no native writer exists.
+    result, uncertain = _backend(codes).get_with_writer_state(["k1", "k2"], [[1], [2]], [[8], [8]])
+    assert result is None
+    assert uncertain is True
+
+
+def test_byte_count_success_normalizes_to_status_zero():
+    # Mooncake reports a successful key as its transferred byte count; the
+    # classifier and consumers use 0 as success and must not mistake the
+    # positive byte count for a failed result or an unknown writer.
+    codes, uncertain = _backend([4096, 0]).get_with_writer_state(["k1", "k2"], [[1], [2]], [[8], [8]])
+    assert codes == [0, 0]
+    assert uncertain is False
+
+
+def test_byte_count_success_with_unknown_failure_stays_unknown():
+    codes, uncertain = _backend([4096, -800]).get_with_writer_state(["k1", "k2"], [[1], [2]], [[8], [8]])
+    assert codes == [0, -800]
+    assert uncertain is True
+
+
+def test_exact_success_control_is_terminal():
+    codes, uncertain = _backend([0, 0]).get_with_writer_state(["k1", "k2"], [[1], [2]], [[8], [8]])
+    assert codes == [0, 0]
+    assert uncertain is False
+
+
+def test_non_integer_result_is_unknown():
+    codes, uncertain = _backend(["0"]).get_with_writer_state(["k"], [[1]], [[8]])
+    assert codes is None
     assert uncertain is True

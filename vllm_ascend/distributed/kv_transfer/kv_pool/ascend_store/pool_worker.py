@@ -1122,8 +1122,12 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         ):
             self._record_failed_request(request)
             return True
-        if ret is not None and any(r != 0 for r in ret):
-            missing_block_ids = record_failed_blocks(block_ids, ret)
+        if ret is None or len(ret) != len(block_ids):
+            if ret is not None:
+                logger.error(
+                    "KV GET count mismatch req=%s expected=%d actual=%d", request.req_id, len(block_ids), len(ret)
+                )
+            missing_block_ids = record_failed_blocks(block_ids, [1] * len(block_ids))
             if len(request.block_ids_by_group) == 1:
                 self._record_invalid_blocks_ids(missing_block_ids)
             elif missing_block_ids:
@@ -1134,8 +1138,8 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
                     request.req_id,
                     missing_block_ids,
                 )
-        elif ret is None:
-            missing_block_ids = record_failed_blocks(block_ids, [1] * len(block_ids))
+        elif any(r != 0 for r in ret):
+            missing_block_ids = record_failed_blocks(block_ids, ret)
             if len(request.block_ids_by_group) == 1:
                 self._record_invalid_blocks_ids(missing_block_ids)
             elif missing_block_ids:
@@ -2335,12 +2339,14 @@ class KVPoolWorker(BaseKVPoolWorker):
         )
         if self.backend_name == "memcache" and (ret is None or len(ret) != len(keys_c) or any(r != 0 for r in ret)):
             return False
-        if ret is not None and any(r != 0 for r in ret):
-            missing_block_ids = record_failed_blocks(block_ids_c, ret)
+        if ret is None or len(ret) != len(keys_c):
+            if ret is not None:
+                logger.error("KV GET count mismatch for tp-mismatch load: expected=%d actual=%d", len(keys_c), len(ret))
+            missing_block_ids = record_failed_blocks(block_ids_c, [1] * len(block_ids_c))
             with self._invalid_block_ids_lock:
                 self._invalid_block_ids.update(missing_block_ids)
-        elif ret is None:
-            missing_block_ids = record_failed_blocks(block_ids_c, [1] * len(block_ids_c))
+        elif any(r != 0 for r in ret):
+            missing_block_ids = record_failed_blocks(block_ids_c, ret)
             with self._invalid_block_ids_lock:
                 self._invalid_block_ids.update(missing_block_ids)
         logger.debug(

@@ -1028,6 +1028,30 @@ class TestAsyncLoadEvidence(_WorkerHarnessMixin, unittest.TestCase):
         self.assertEqual(att.failed_objects, N_BLOCKS * LAYERS)
         self.assertEqual(att.loaded_objects, 0)
 
+    def test_async_empty_and_long_result_length_fail_all(self):
+        # [3] neither an absent nor an overlong result array may attest any
+        # loaded block: every expected block fails honestly.
+        class RawResultStore:
+            def __init__(self, result):
+                self.result = result
+
+            def set_device(self):
+                pass
+
+            def get(self, keys, addrs, sizes):
+                return self.result
+
+        for result in ([], [0] * (N_BLOCKS + 1)):
+            with self.subTest(result=result):
+                thread, buf = self._make_thread(RawResultStore(result))
+                thread.request_queue.put(self._req())
+                thread._handle_request(self._req())
+                (ev,) = buf.drain_terminal()
+                att = ev.to_attestation()
+                self.assertEqual(att.failed_objects, N_BLOCKS * LAYERS)
+                self.assertEqual(att.loaded_objects, 0)
+                self.assertIsNone(ev.to_failure_report())
+
     def test_async_retry_failure_keeps_generations_separate(self):
         # [2/5] retry -> failure with a fresh generation.
         store = RcStore([0, 0, RC_OBJECT_NOT_FOUND, 0])

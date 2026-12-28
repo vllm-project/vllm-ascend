@@ -218,7 +218,13 @@ def _backend(fake):
     ],
 )
 def test_backend_classifies_a_failed_get_by_result_code_not_duration(fake, expected):
-    assert _backend(fake).get_with_writer_state(["k"], [[1]], [[8]]) == expected
+    # One result per requested key: mixed-outcome scenarios request as many
+    # keys as the fake returns codes for.
+    count = max(1, len(fake.codes))
+    keys = [f"k{index}" for index in range(count)]
+    addrs = [[index + 1] for index in range(count)]
+    sizes = [[8] for _ in range(count)]
+    assert _backend(fake).get_with_writer_state(keys, addrs, sizes) == expected
 
 
 def test_backend_does_not_release_an_unsubmitted_store_as_a_failure():
