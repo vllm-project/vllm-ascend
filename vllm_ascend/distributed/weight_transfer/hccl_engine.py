@@ -390,11 +390,10 @@ class HCCLTrainerWeightTransferEngine(NCCLTrainerWeightTransferEngine):
                     # Keep the receive buffer alive until HCCL has finished writing it.
                     stream.synchronize()
             else:
-                # TODO: vLLM v0.35.0 does not include https://github.com/vllm-project/vllm/pull/73834
-                # (commit: 888a1e1ea84a712458257b6b0030c8da2655f563), so upstream unpacked
-                # _discard still calls torch.cuda.current_stream(). Keep this local NPU
-                # path until all supported vLLM pairings include that commit (and verify
-                # async HCCL storage safety without per-tensor sync before delegating).
+                # Keep this local NPU path instead of delegating to upstream _discard:
+                # synchronizing before `del weight` protects async HCCL writes and
+                # releases each buffer before the next empty(), avoiding 2x peak memory
+                # on adjacent large tensors (upstream _discard does not `del weight`).
                 for m in meta:
                     weight = torch.empty(m.shape, dtype=m.dtype, device=self.device)
                     self.model_update_group.broadcast(weight, src=src, stream=stream)
