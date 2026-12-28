@@ -102,6 +102,16 @@ def test_routed_hif8_gmm(tp, mode):
     assert (scale is None) == (mode == "cast")
     torch.testing.assert_close(scheme.apply_gmm2(inputs, codes, scale).cpu(), second, rtol=0.008, atol=0.001)
 
+    # MC2 reserves more rows than the five routed tokens. Poison both tails
+    # independently so an unmasked per-tensor reduction corrupts the result.
+    inputs.hidden_states = torch.cat([x, x.new_full((27, HIDDEN), float("nan"))])
+    padded_act = torch.cat([act, act.new_full((27, local), 65536.0)])
+    torch.testing.assert_close(scheme.apply_gmm1(inputs)[:5].cpu(), first, rtol=0.008, atol=0.001)
+    padded_codes, padded_scale = scheme.apply_act_quant(inputs, padded_act)
+    torch.testing.assert_close(padded_scale, scale)
+    actual = scheme.apply_gmm2(inputs, padded_codes, padded_scale)
+    torch.testing.assert_close(actual[:5].cpu(), second, rtol=0.008, atol=0.001)
+
     inputs.hidden_states = x[:0]
     inputs.group_list.zero_()
     assert scheme.apply_gmm1(inputs).shape == (0, 2 * local)
