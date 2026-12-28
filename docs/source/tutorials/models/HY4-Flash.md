@@ -185,15 +185,15 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
 
     Set `MODEL_PATH`, `VLLM_PATH`, and `VLLM_ASCEND_PATH` for the serving environment.
 
-    The following configuration uses two hosts for 1P1D. Prefill runs four DP ranks on host P and Decode runs eight DP ranks on host D, both with TP1, so both roles expose one API endpoint per rank. Prefill runs in eager mode; Decode uses shared Engram tables, FULL decode graphs, and five-token DFly. KV cache is transferred from Prefill to Decode through `MooncakeConnectorV2` over MemFabric, and the MindIE Motor Coordinator serves the OpenAI-compatible endpoint on port `18085`. HIXL 9.1.0 or later discovers the UB endpoints automatically; `ASCEND_LOCAL_COMM_RES` in both scripts selects this mode.
+    The following configuration uses two hosts for 1P1D. Prefill runs four DP ranks on host P and Decode runs eight DP ranks on host D, both with TP1, so both roles expose one API endpoint per rank. Prefill runs in eager mode; Decode uses shared Engram tables, FULL decode graphs, and five-token DFly. KV cache is transferred from Prefill to Decode through `MooncakeConnectorV2` over MemFabric, and the MindIE Motor Coordinator serves the OpenAI-compatible endpoint on port `8000`. HIXL 9.1.0 or later discovers the UB endpoints automatically; `ASCEND_LOCAL_COMM_RES` in both scripts selects this mode.
 
     Both roles use the same FP8 checkpoint, which vLLM detects from `config.json`. To try Ascend-quantized weights, mount the W4A4 Prefill and W4A8 Decode checkpoints at separate paths, set each script's `MODEL_PATH` to its own checkpoint and add `--quantization ascend` to both commands. Verify image compatibility, memory capacity and KV transfer on the target host before serving traffic.
 
     | Role | Host / NPUs | TP | DP | API Ports | DP RPC Port | KV Port |
     | --- | --- | ---: | ---: | --- | ---: | ---: |
-    | Prefill | P / 0–3 | 1 | 4 | 19100–19103 | 25644 | 32000–32003 |
-    | Decode | D / 0–7 | 1 | 8 | 19200–19207 | 25645 | 32100–32107 |
-    | Coordinator | D | — | — | 18085 | — | — |
+    | Prefill | P / 0–3 | 1 | 4 | 8100–8103 | 15644 | 30000–30003 |
+    | Decode | D / 0–7 | 1 | 8 | 8200–8207 | 15645 | 30100–30107 |
+    | Coordinator | D | — | — | 8000 | — | — |
 
     The examples use the shared launcher [`examples/external_online_dp/launch_online_dp.py`](https://github.com/vllm-project/vllm-ascend/blob/main/examples/external_online_dp/launch_online_dp.py). It starts one `vllm serve` process per local DP rank and passes the rank-specific device, API port, DP rank, and parallelism values to the role template. Copy the launcher to the working directory, or run the commands below from `examples/external_online_dp`, and save both role templates in that directory.
 
@@ -262,7 +262,7 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
         --kv-transfer-config '{
           "kv_connector": "MooncakeConnectorV2",
           "kv_role": "kv_producer",
-          "kv_port": 32000,
+          "kv_port": 30000,
           "kv_connector_extra_config": {
             "prefill": {
               "tp_size": 1,
@@ -368,7 +368,7 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
         --kv-transfer-config '{
           "kv_connector": "MooncakeConnectorV2",
           "kv_role": "kv_consumer",
-          "kv_port": 32100,
+          "kv_port": 30100,
           "kv_connector_extra_config": {
             "prefill": {
               "tp_size": 1,
@@ -416,23 +416,23 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
 
     Run the following in separate terminals from the directory containing `launch_online_dp.py` and the two role templates. The Prefill and Decode DP groups rendezvous through `127.0.0.1` on their respective hosts on different RPC ports. Set `PREFILL_HOST_IP` and `DECODE_HOST_IP` to reachable data-network addresses. Allow the ports above and the MemFabric configuration store range `42000`–`43000` between hosts.
 
-    Start the Prefill group on host P (NPUs 0–3, API ports 19100–19103):
+    Start the Prefill group on host P (NPUs 0–3, API ports 8100–8103):
 
     ```bash
     export PREFILL_HOST_IP="<PREFILL_HOST_IP>"
     python3 ./launch_online_dp.py --template ./run_prefill.sh \
         --dp-size 4 --dp-size-local 4 --dp-rank-start 0 \
-        --dp-address 127.0.0.1 --dp-rpc-port 25644 --vllm-start-port 19100 \
+        --dp-address 127.0.0.1 --dp-rpc-port 15644 --vllm-start-port 8100 \
         --tp-size 1 --pcp-size 1 --pp-size 1
     ```
 
-    Start the Decode group on host D (NPUs 0–7, API ports 19200–19207):
+    Start the Decode group on host D (NPUs 0–7, API ports 8200–8207):
 
     ```bash
     export DECODE_HOST_IP="<DECODE_HOST_IP>"
     python3 ./launch_online_dp.py --template ./run_decode.sh \
         --dp-size 8 --dp-size-local 8 --dp-rank-start 0 \
-        --dp-address 127.0.0.1 --dp-rpc-port 25645 --vllm-start-port 19200 \
+        --dp-address 127.0.0.1 --dp-rpc-port 15645 --vllm-start-port 8200 \
         --tp-size 1 --pcp-size 1 --pp-size 1
     ```
 
@@ -444,24 +444,14 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
     #!/usr/bin/env bash
     set -euo pipefail
 
-    cat > coord-ports.json <<'JSON'
-    {
-      "api_config": {
-        "coordinator_api_mgmt_port": 18081,
-        "coordinator_obs_port": 18082
-      },
-      "inference_workers_config": {
-        "worker_metaserver_base_port": 18090
-      }
-    }
-    JSON
-
-    exec python3 -m coord --config "$PWD/coord-ports.json" --startup-timeout 1500 \
+    exec python3 -m coord --startup-timeout 1500 \
         --host "${DECODE_HOST_IP}" \
-        --port 18085 \
-        --prefill "${PREFILL_HOST_IP}:19100,19101,19102,19103" \
-        --decode "${DECODE_HOST_IP}:19200,19201,19202,19203,19204,19205,19206,19207"
+        --port 8000 \
+        --prefill "${PREFILL_HOST_IP}:8100,8101,8102,8103" \
+        --decode "${DECODE_HOST_IP}:8200,8201,8202,8203,8204,8205,8206,8207"
     ```
+
+    The Coordinator uses its default management, observability and worker metaserver ports; no JSON configuration file is required unless those ports must be overridden. Bind to `DECODE_HOST_IP` for clients on other hosts. Use `--host 127.0.0.1` only when all inference clients run in the same network namespace as the Coordinator.
 
     Start the Coordinator after all twelve engine endpoints report `Application startup complete`:
 
@@ -473,18 +463,18 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
 
     If MindIE Motor is installed as a package, `python3 -m motor.coord` is equivalent to `python3 -m coord`.
 
-    Send requests to the Coordinator on port `18085`.
+    Send requests to the Coordinator on port `8000`.
 
     Check readiness:
 
     ```bash
-    for port in {19100..19103}; do
+    for port in {8100..8103}; do
         curl --fail "http://${PREFILL_HOST_IP}:${port}/health"
     done
-    for port in {19200..19207}; do
+    for port in {8200..8207}; do
         curl --fail "http://${DECODE_HOST_IP}:${port}/health"
     done
-    curl --fail "http://${DECODE_HOST_IP}:18085/v1/models"
+    curl --fail "http://${DECODE_HOST_IP}:8000/v1/models"
     ```
 
 ## 6 Functional Verification
@@ -493,7 +483,7 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
 
 The serving commands enable the `hy_v4` reasoning and tool call parsers and automatic tool choice.
 
-For the single-node service, set `BASE_URL=http://127.0.0.1:8000`. For PD disaggregation, set `BASE_URL="http://${DECODE_HOST_IP}:18085"` in the client terminal and send requests to the coordinator:
+For the single-node service, set `BASE_URL=http://127.0.0.1:8000`. For PD disaggregation, set `BASE_URL="http://${DECODE_HOST_IP}:8000"` in the client terminal and send requests to the coordinator:
 
 ```bash
 curl "$BASE_URL/v1/chat/completions" \
@@ -570,7 +560,7 @@ Install EvalScope in the evaluation client environment:
 python -m pip install 'evalscope==1.15.0'
 ```
 
-Prepare the AIME2026 and GPQA-Diamond datasets and set their local paths. For PD disaggregation, set `API_URL="http://${DECODE_HOST_IP}:18085/v1"` instead of the single-node URL below. Run each dataset once with concurrency 16:
+Prepare the AIME2026 and GPQA-Diamond datasets and set their local paths. For PD disaggregation, set `API_URL="http://${DECODE_HOST_IP}:8000/v1"` instead of the single-node URL below. Run each dataset once with concurrency 16:
 
 ```bash
 export API_URL=http://127.0.0.1:8000/v1
@@ -626,7 +616,7 @@ The following results use the TP8 + EP service with FP8 weights, BF16 computatio
 
 ### 8.1 Using vLLM Bench
 
-Run the following benchmark against the single-node service on port `8000`. For PD disaggregation, replace `--base-url` with `"http://${DECODE_HOST_IP}:18085"`:
+Run the following benchmark against the single-node service on port `8000`. For PD disaggregation, replace `--base-url` with `"http://${DECODE_HOST_IP}:8000"`:
 
 ```bash
 export MODEL_PATH="/models/Hy4-Flash-FP8"
@@ -668,7 +658,7 @@ vllm bench serve \
 | DFly speculative tokens | 5 | Disabled | 5 |
 | Engram CPU offload | Enabled | Enabled | Enabled |
 
-In the 1P1D configuration, the MindIE Motor Coordinator on host D listens on port `18085` and routes requests to the four Prefill rank endpoints (`19100`–`19103`) on host P and eight Decode rank endpoints (`19200`–`19207`) on host D.
+In the 1P1D configuration, the MindIE Motor Coordinator on host D listens on port `8000` and routes requests to the four Prefill rank endpoints (`8100`–`8103`) on host P and eight Decode rank endpoints (`8200`–`8207`) on host D.
 
 ### 9.2 Tuning Guidelines
 
