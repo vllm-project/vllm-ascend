@@ -180,6 +180,7 @@ class RequestIoSnapshotManager:
 
     def __init__(self) -> None:
         self._cache_lock = threading.Lock()
+        self._cache_generation = 0
         self._cache: dict[str, RequestIoSnapshot] = {}
         RequestGuardStore.get().register_on_clear(self.clear_req_cache)
 
@@ -208,6 +209,7 @@ class RequestIoSnapshotManager:
         Called at the start of each ``begin_wave`` / ``wave_head_sync`` wave.
         """
         with self._cache_lock:
+            self._cache_generation += 1
             self._cache.clear()
 
     def clear_req_cache(self, req_id: str) -> None:
@@ -216,6 +218,7 @@ class RequestIoSnapshotManager:
             return
         # Keys are only ``{req_id}|0`` / ``{req_id}|1`` (see snapshot).
         with self._cache_lock:
+            self._cache_generation += 1
             self._cache.pop(f"{req_id}|0", None)
             self._cache.pop(f"{req_id}|1", None)
 
@@ -289,11 +292,13 @@ class RequestIoSnapshotManager:
         # wave after the first snapshot() call.
         cacheable = use_cache and include_token_ids
         cache_key = f"{req_id}|{int(bool(include_token_ids))}"
+        cache_gen = 0
         if cacheable:
             with self._cache_lock:
                 cached = self._cache.get(cache_key)
-            if cached is not None:
-                return cached
+                if cached is not None:
+                    return cached
+                cache_gen = self._cache_generation
 
         prompt_ids: list[int] | None = None
         output_ids: list[int] | None = None
@@ -333,7 +338,8 @@ class RequestIoSnapshotManager:
         )
         if cacheable:
             with self._cache_lock:
-                self._cache[cache_key] = snap
+                if self._cache_generation == cache_gen:
+                    self._cache[cache_key] = snap
         return snap
 
     def merge_into_detail(
