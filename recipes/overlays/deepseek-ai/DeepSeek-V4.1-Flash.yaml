@@ -1507,7 +1507,7 @@ presets:
         label: DRAM + SSD
         pd_launch:
           container:
-            devices: [/dev/loop0, '${SSD_DEVICE_PATH}:${SSD_DEVICE_PATH}']
+            devices: ['${SSD_DEVICE_PATH}:${SSD_DEVICE_PATH}']
             passthrough_env: [MEMCACHE_CONFIG_DIR, MODEL_PATH, SSD_DEVICE_PATH]
             host_prep: |
               test -d "${MODEL_PATH}" || { echo "Missing mounted model directory" >&2; exit 1; }
