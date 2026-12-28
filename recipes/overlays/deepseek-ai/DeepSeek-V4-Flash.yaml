@@ -414,7 +414,6 @@ presets:
       key: dsv4-a3-w8a8-pd
     image:
       vllm: "quay.io/ascend/vllm-ascend:v0.34.0rc1-a3"
-    # Weight loading uses the variant's multi-thread iterator.
     # The A3 lane runs one DEP pool per node: prefill DP4 x TP4 (16/4) and decode
     # DP16 x TP1 (16/1) derive from the roles, so the single-node DEP flags in
     # the variant's extra_args dedupe to the per-role values below.
@@ -509,8 +508,8 @@ presets:
 
       One prefill node and one decode node, both 16-die Atlas 800T A3 and both on
       `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3` with the ModelSlim W8A8-MTP
-      weights pulled through ModelScope. The prefill pool keeps the 1M context
-      with shared-expert DP and raises
+      weights pulled through ModelScope. The prefill pool enables shared-expert
+      DP and raises
       `HCCL_BUFFSIZE` to 2560; the decode pool caps `--max-num-batched-tokens` at
       120, runs full decode graphs, and enables `recompute_scheduler_enable` so
       the prefill pool rebuilds KV when decode runs out of cache.
