@@ -60,14 +60,14 @@ def hc_gate_mix(
 def hc_combine(
     residual: torch.Tensor,
     block_output: torch.Tensor,
-    injection_logits: torch.Tensor,
+    injection_logits: torch.Tensor | None,
     hc_count: int,
 ) -> torch.Tensor:
-    injection = 2.0 * torch.sigmoid(injection_logits.float() / hc_count)
-    return hc_combine_final(residual, block_output, injection, hc_count)
+    injection = None if injection_logits is None else 2.0 * torch.sigmoid(injection_logits.float() / hc_count)
+    return combine_final(residual, block_output, injection, hc_count)
 
 
-def hc_combine_final(residual, block_output, injection, hc_count):
+def combine_final(residual, block_output, injection, hc_count):
     """Combine using final weights, with no second sigmoid."""
     rows = block_output.shape[0]
     if rows > residual.shape[0] or (injection is not None and injection.shape[0] not in (rows, residual.shape[0])):
@@ -85,7 +85,7 @@ def hc_combine_final(residual, block_output, injection, hc_count):
 def hc_combine_norm(
     residual: torch.Tensor,
     block_output: torch.Tensor,
-    injection_logits: torch.Tensor,
+    injection_logits: torch.Tensor | None,
     norm_weight: torch.Tensor,
     eps: float,
     hc_count: int,

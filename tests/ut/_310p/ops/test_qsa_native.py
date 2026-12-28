@@ -455,21 +455,23 @@ def test_native_prefill_suffix_contract(monkeypatch, union, heads):
         convert.assert_not_called()
 
 
-def test_optional_bindings_use_registered_ops_or_fall_back(monkeypatch):
-    ops = SimpleNamespace(text_gated_residual=Mock())
+def test_qsa_requires_standard_cann_ops(monkeypatch):
+    # Probe isolated package states without changing process-wide bindings.
+    probe = native_ops.transformer_ops.__wrapped__
+    union = native_ops.union_op.__wrapped__
+    ops = SimpleNamespace(lightning_indexer=Mock(), lightning_indexer_metadata=Mock())
     monkeypatch.setattr(torch.ops, "cann_ops_transformer", ops)
-    monkeypatch.delitem(sys.modules, "cann_ops_transformer_qwen4_transformer", raising=False)
-    load = Mock(return_value=None)
-    monkeypatch.setattr(native_ops, "_optional_binding", load)
-    probe = native_ops.transformer_ops
-    assert probe(hc=True)
-    load.assert_not_called()
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer", SimpleNamespace())
     assert not probe()
-    ops.lightning_indexer = ops.generic_block_sparse_attention = Mock()
-    ops.lightning_indexer_metadata = Mock()
+    ops.generic_block_sparse_attention = Mock()
     assert not probe()
     ops.generic_block_sparse_attention_metadata = Mock()
     assert probe()
+
+    monkeypatch.setitem(sys.modules, "cann_ops_nn", None)
+    assert union() is None
+    monkeypatch.setitem(sys.modules, "cann_ops_nn", SimpleNamespace(union_sparse_gen=torch.cat))
+    assert union() is torch.cat
 
 
 @pytest.mark.parametrize("union", [True, False])
@@ -513,16 +515,16 @@ def test_repacked_group_pages_have_private_tails():
 
 
 def test_hc_preserves_inactive_rows():
-    from vllm_ascend.models.qwen4_exp.ops import hc_combine_final
+    from vllm_ascend.models.qwen4_exp.ops import combine_final
 
     x = torch.arange(12, dtype=torch.float16).view(3, 4)
     block = torch.ones(1, 2)
     for gate in (None, torch.ones(1, 2), torch.ones(3, 2)):
-        out = hc_combine_final(x, block, gate, 2)
+        out = combine_final(x, block, gate, 2)
         torch.testing.assert_close(out[0], x[0] + 1)
         torch.testing.assert_close(out[1:], x[1:])
     with pytest.raises(ValueError, match="active residual"):
-        hc_combine_final(x, block, torch.ones(2, 2), 2)
+        combine_final(x, block, torch.ones(2, 2), 2)
 
 
 def test_ple_eager_lookup_keeps_ids_on_host():
@@ -550,45 +552,6 @@ def test_mrope_requires_cached_axes():
         qsa_sparse._rope_cache(indexer)
     indexer.rotary_emb.mrope_section = None
     assert qsa_sparse._rope_cache(indexer) is None
-
-
-def test_native_packages_support_standard_and_experimental(monkeypatch):
-    monkeypatch.setattr(torch.ops, "cann_ops_nn", SimpleNamespace())
-    standard = SimpleNamespace(union_sparse_gen=torch.cat)
-    load = native_ops._optional_binding
-    monkeypatch.setitem(sys.modules, "cann_ops_nn", standard)
-    monkeypatch.delitem(sys.modules, "cann_ops_nn_qwen4_nn", raising=False)
-    assert load("nn") is standard
-    vendor = SimpleNamespace(union_sparse_gen=torch.stack)
-    monkeypatch.setitem(sys.modules, "cann_ops_nn_qwen4_nn", vendor)
-    assert load("nn") is vendor
-    monkeypatch.delitem(sys.modules, "cann_ops_nn_qwen4_nn")
-    monkeypatch.delitem(sys.modules, "cann_ops_nn")
-    monkeypatch.delenv("ASCEND_CUSTOM_OPP_PATH", raising=False)
-    install = Mock(return_value=standard)
-    monkeypatch.setattr(native_ops, "import_module", install)
-    assert load("nn") is None
-    install.assert_not_called()
-    monkeypatch.setenv("ASCEND_CUSTOM_OPP_PATH", "/test/vendors/qwen4_nn_nn/")
-    assert load("nn") is standard
-    install.assert_called_once_with("cann_ops_nn_qwen4_nn")
-    install.side_effect = ModuleNotFoundError(name="missing_dependency")
-    assert load("nn") is None
-
-
-def test_union_can_extend_incomplete_standard_binding(monkeypatch):
-    monkeypatch.setitem(sys.modules, "cann_ops_nn", SimpleNamespace())
-    monkeypatch.delitem(sys.modules, "cann_ops_nn_qwen4_nn", raising=False)
-    monkeypatch.setenv("ASCEND_CUSTOM_OPP_PATH", "/test/vendors/qwen4_nn_nn")
-    ops = SimpleNamespace(union_sparse_gen_launch=Mock())
-    monkeypatch.setattr(torch.ops, "cann_ops_nn", ops)
-    install = Mock(return_value=SimpleNamespace(union_sparse_gen=torch.cat))
-    monkeypatch.setattr(native_ops, "import_module", install)
-    assert native_ops.union_op() is None
-    install.assert_not_called()
-    del ops.union_sparse_gen_launch
-    assert native_ops.union_op() is torch.cat
-    install.assert_called_once_with("cann_ops_nn_qwen4_nn")
 
 
 def test_torch_batch_keeps_gqa_masks_per_request():

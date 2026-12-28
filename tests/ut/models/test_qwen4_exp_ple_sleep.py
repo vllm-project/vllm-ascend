@@ -54,6 +54,9 @@ def _make_textgr_down_projection(use_combine):
 
 @pytest.mark.parametrize("use_combine", [True, False])
 def test_textgr_refills_derived_gamma_in_place_and_reads_live_params(monkeypatch, use_combine):
+    from vllm_ascend.models.qwen4_exp import hc_fused
+
+    monkeypatch.setattr(hc_fused, "_textgr_available", hc_fused._textgr_available.__wrapped__)
     seen: dict[str, Any] = {}
 
     def fake_op(hidden, w_down, w_up, *, w_gate, gamma, **_kwargs):
@@ -192,22 +195,26 @@ def test_textgr_nz_reload_preserves_addresses_without_buffer_backups(monkeypatch
     assert module._textgr_nz_down is None and module._textgr_nz_up is None
 
 
-def test_310p_hc_combines_final_weights_once(monkeypatch):
-    from vllm_ascend.models.qwen4_exp import hc_fused
+def test_310p_hc_applies_sigmoid_only_to_upstream_logits(monkeypatch):
+    from vllm.models.qwen4_exp.amd import hyperconnection
 
-    monkeypatch.setattr(hc_fused, "use_qwen4_compatibility_backend", lambda: True)
+    from vllm_ascend.models.qwen4_exp import hc_fused, ops
+
+    monkeypatch.setattr(hc_fused, "hc_ops", ops)
+    monkeypatch.setattr(hyperconnection, "hc_combine", ops.hc_combine)
     module = AscendTextGatedResidual.__new__(AscendTextGatedResidual)
     torch.nn.Module.__init__(module)
     module.hc_count = 2
-    module._textgr_enabled = False
-    logits = torch.tensor([[0.0, 2.0]])
-    monkeypatch.setattr(hc_fused.GatedResidual, "mix", lambda self, x: (x, x, logits))
     state = torch.zeros(1, 4)
     block = torch.ones(1, 2)
-    _, _, weights = module.mix(state)
-    expected = 2 * torch.sigmoid(logits / 2)
-    torch.testing.assert_close(weights, expected)
-    updated, _, _ = module.combine_and_mix(state, block, weights)
-    torch.testing.assert_close(updated, expected.repeat_interleave(2, dim=1))
+    logits = torch.tensor([[0.0, 2.0]])
+    weights = 2 * torch.sigmoid(logits / 2)
+    expected = weights.repeat_interleave(2, dim=1)
+
+    module._textgr_enabled = False
+    monkeypatch.setattr(hc_fused.GatedResidual, "mix", lambda self, x: (x, x, logits))
+    _, _, injection = module.mix(state)
+    assert injection is logits
+    torch.testing.assert_close(module.combine(state, block, injection), expected)
     module._textgr_enabled = True
-    torch.testing.assert_close(module.combine(state, block, weights), updated)
+    torch.testing.assert_close(module.combine(state, block, weights), expected)

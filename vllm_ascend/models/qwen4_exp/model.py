@@ -53,7 +53,7 @@ from vllm_ascend.utils import vllm_version_is
 from . import (
     ple_embedding,  # noqa: F401 - register the OOT host embedding before model construction
 )
-from .hc_fused import AscendTextGatedResidual, prepare_model_textgr_weights
+from .hc_fused import AscendTextGatedResidual, hc_ops, prepare_model_textgr_weights
 from .ple import AscendPCPPLELayer, AscendPLELayer, patch_upstream_ple_short_conv
 from .ple_embedding import ExternalPLEWeightsMixin, shared_ple_config
 from .topk_buffer import share_target_topk_buffers
@@ -64,10 +64,6 @@ if TYPE_CHECKING:
 # Keep the upstream model and weight loader authoritative. HyperConnection's
 # CUDA glue functions are module globals, so replace them before importing the
 # model classes that instantiate GatedResidual.
-if use_qwen4_compatibility_backend():
-    from . import ops as hc_ops
-else:
-    from vllm_ascend.ops.triton.qwen4_exp import hc as hc_ops
 upstream_hc.grouped_gemma_rmsnorm = hc_ops.grouped_gemma_rmsnorm
 upstream_hc.hc_combine = hc_ops.hc_combine
 upstream_hc.hc_combine_norm = hc_ops.hc_combine_norm
