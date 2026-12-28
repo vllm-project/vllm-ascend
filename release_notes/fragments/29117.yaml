@@ -1,0 +1,8 @@
+pr: 29117
+entries:
+  - category: bugfix
+    text: >-
+      PD decode nodes using speculative decoding and graph-only fine-grained tensor
+      parallelism no longer reject or fail full-context requests when speculative
+      verification reaches the context boundary. Generation still stops at the
+      configured max-model-len.
