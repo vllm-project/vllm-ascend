@@ -47,9 +47,9 @@ permissions:
 jobs:
   run:
     name: Trigger E2E on the latest commit
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     steps:
       - name: Check user authorization
         id: auth
@@ -63,18 +63,27 @@ jobs:
             echo "User $ACTOR is the PR author, authorized."
             echo "authorized=true" >> "$GITHUB_OUTPUT"
           else
-            ROLE_NAME=$(curl -s -H "Authorization: Bearer $GITHUB_TOKEN" \
-              "https://api.github.com/repos/$REPO/collaborators/$ACTOR/permission" | jq -r '.role_name // empty')
+            PERMISSION_JSON=$(curl -s -H "Authorization: Bearer $GITHUB_TOKEN" \
+              "https://api.github.com/repos/$REPO/collaborators/$ACTOR/permission" || echo '{}')
+            ROLE_NAME=$(echo "$PERMISSION_JSON" | jq -r '.role_name // empty')
+            LEGACY_PERMISSION=$(echo "$PERMISSION_JSON" | jq -r '.permission // empty')
+            # The legacy `permission` field also accepts a custom repository
+            # role that grants push (its role_name is the custom role's name
+            # and its `permission` reports write).
+            TRIAGE_PLUS="false"
             case "$ROLE_NAME" in
-              triage|write|maintain|admin)
-                echo "User $ACTOR has $ROLE_NAME role, authorized."
-                echo "authorized=true" >> "$GITHUB_OUTPUT"
-                ;;
-              *)
-                echo "::error::User $ACTOR is not the PR author and does not have triage+ permission."
-                echo "authorized=false" >> "$GITHUB_OUTPUT"
-                ;;
+              triage|write|maintain|admin) TRIAGE_PLUS="true" ;;
             esac
+            case "$LEGACY_PERMISSION" in
+              write|admin) TRIAGE_PLUS="true" ;;
+            esac
+            if [ "$TRIAGE_PLUS" = "true" ]; then
+              echo "User $ACTOR has $ROLE_NAME role, authorized."
+              echo "authorized=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "::error::User $ACTOR is not the PR author and does not have triage+ permission."
+              echo "authorized=false" >> "$GITHUB_OUTPUT"
+            fi
           fi
 
       - name: Post unauthorized comment
@@ -85,8 +94,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-
-            ---
+            ***
             > [!CAUTION]
             > **🤖 vLLM Ascend Bot** · `/ci run` permission denied
             > Only the PR author or users with triage+ permission can trigger `/ci run`.
@@ -138,8 +146,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-
-            ---
+            ***
             > [!WARNING]
             > **🤖 vLLM Ascend Bot** · `/ci run` skipped
             > Skipped because ${{ steps.eligible.outputs.reason }}.
@@ -248,8 +255,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-
-            ---
+            ***
             > [!WARNING]
             > **🤖 vLLM Ascend Bot** · `/ci run` skipped
             > E2E is already queued or running for commit `${{ github.event.client_payload.pull_request.head.sha }}`. Comment `/ci rerun` instead if you only want to retry failed jobs.
@@ -263,8 +269,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-
-            ---
+            ***
             > [!WARNING]
             > **🤖 vLLM Ascend Bot** · `/ci run` awaiting approval
             > An E2E run for commit `${{ github.event.client_payload.pull_request.head.sha }}` is already waiting for a maintainer to approve it ("Approve and run" on the Actions page).
@@ -278,8 +283,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-
-            ---
+            ***
             > [!CAUTION]
             > **🤖 vLLM Ascend Bot** · `/ci run` failed (no E2E run started)
             > - **Reason**: ${{ steps.inflight.outputs.lookup_reason }}
@@ -300,8 +304,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-
-            ---
+            ***
             > [!WARNING]
             > **🤖 vLLM Ascend Bot** · `/ci run` ignored
             > E2E already **passed** on commit `${{ github.event.client_payload.pull_request.head.sha }}`. Push a new commit if the code changed.
@@ -315,8 +318,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-
-            ---
+            ***
             > [!WARNING]
             > **🤖 vLLM Ascend Bot** · `/ci run` ignored
             > E2E already finished on commit `${{ github.event.client_payload.pull_request.head.sha }}` without passing. Comment `/ci rerun` instead to retry only the failed jobs.
@@ -377,8 +379,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-
-            ---
+            ***
             > [!NOTE]
             > **🤖 vLLM Ascend Bot** · `/ci run` accepted
             > - **Commit**: `${{ github.event.client_payload.pull_request.head.sha }}`
@@ -393,8 +394,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-
-            ---
+            ***
             > [!CAUTION]
             > **🤖 vLLM Ascend Bot** · `/ci run` failed to start E2E
             > - **Commit**: `${{ github.event.client_payload.pull_request.head.sha }}`

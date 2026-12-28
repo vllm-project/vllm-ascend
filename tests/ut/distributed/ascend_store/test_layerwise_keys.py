@@ -14,9 +14,9 @@ import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 # isort: split
 import torch
 from vllm.config.model import ModelConfig
-from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager, SlidingWindowManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, MambaSpec
 
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, LegacyMambaSpec, SlidingWindowSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import mooncake_layerwise
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import MemcacheBackend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
@@ -63,11 +63,9 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
         config = self.make_config()
         config.parallel_config.tensor_parallel_size = 1
         cache = self.make_cache_config(2)
-        cache.kv_cache_groups[1].kv_cache_spec = LegacyMambaSpec(
-            block_size=32,
-            shapes=((4,),),
-            dtypes=(torch.float32,),
-            mamba_cache_mode="align",
+        mamba = MambaSpec(block_size=32, shapes=((4,),), dtypes=(torch.float32,))
+        cache.kv_cache_groups[1] = self.make_group(
+            ["model.layers.1.kv"], mamba, MambaManager, enable_prefix_caching=True
         )
         for backend_class in (MooncakeBackend, MemcacheBackend):
             with self.subTest(backend=backend_class.__name__):
@@ -173,10 +171,9 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
 
         num_layers = config.model_config.get_total_num_hidden_layers()
         layer_names = [f"model.layers.{layer}.kv" for layer in range(num_layers)]
-        global_cache = self.make_cache_config(1)
-        global_group = global_cache.kv_cache_groups[0]
-        global_group.layer_names = layer_names
-        block_sizes = [global_group.kv_cache_spec.block_size * dcp_size]
+        spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.uint8)
+        global_cache = SimpleNamespace(pipeline_stages=(), kv_cache_groups=[self.make_group(layer_names, spec)])
+        block_sizes = [spec.block_size * dcp_size]
 
         def bind(vllm_config, kv_cache_config):
             return MooncakeBackend.bind_layerwise_keys(
@@ -196,8 +193,9 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
                 for stage, (start, stop) in enumerate(((0, split), (split, num_layers))):
                     worker_config = deepcopy(config)
                     worker_config.parallel_config.rank = stage * tp_size * parallel.prefill_context_parallel_size
-                    worker_cache = deepcopy(global_cache)
-                    worker_cache.kv_cache_groups[0].layer_names = layer_names[start:stop]
+                    worker_cache = SimpleNamespace(
+                        pipeline_stages=(), kv_cache_groups=[self.make_group(layer_names[start:stop], spec)]
+                    )
                     worker = bind(worker_config, worker_cache)
                     writer_keys.extend(
                         worker.make_full_key(0, "hash", 0, stage, pcp_rank=dcp_rank // tp_size, dcp_rank=dcp_rank)
@@ -227,17 +225,11 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
     def test_dcp_rejects_recurrent_align_state_groups(self):
         config = self.make_config()
         config.parallel_config.decode_context_parallel_size = 2
+        mamba = MambaSpec(block_size=16, shapes=((4,),), dtypes=(torch.uint8,))
         cache = SimpleNamespace(
             kv_cache_groups=[
-                KVCacheGroupSpec(
-                    ["model.layers.0.state"],
-                    LegacyMambaSpec(
-                        block_size=16,
-                        shapes=((4,),),
-                        dtypes=("uint8",),
-                        mamba_cache_mode="align",
-                        num_speculative_blocks=1,
-                    ),
+                self.make_group(
+                    ["model.layers.0.state"], mamba, MambaManager, enable_prefix_caching=True, num_speculative_blocks=1
                 )
             ]
         )
@@ -253,19 +245,9 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
     def test_dcp_rejects_sliding_window_groups(self):
         config = self.make_config()
         config.parallel_config.decode_context_parallel_size = 2
+        swa = AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.uint8)
         cache = SimpleNamespace(
-            kv_cache_groups=[
-                KVCacheGroupSpec(
-                    ["model.layers.0.swa"],
-                    SlidingWindowSpec(
-                        block_size=16,
-                        sliding_window=16,
-                        num_kv_heads=1,
-                        head_size=1,
-                        dtype="uint8",
-                    ),
-                )
-            ]
+            kv_cache_groups=[self.make_group(["model.layers.0.swa"], swa, SlidingWindowManager, sliding_window=16)]
         )
         with self.assertRaisesRegex(ValueError, "sliding-window"):
             MooncakeBackend.bind_layerwise_keys(
@@ -292,18 +274,8 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
     def test_dcp_rejects_non_dcp_sharded_groups(self):
         config = self.make_config()
         config.parallel_config.decode_context_parallel_size = 2
-        cache = SimpleNamespace(
-            kv_cache_groups=[
-                KVCacheGroupSpec(
-                    ["model.layers.0.state"],
-                    MambaSpec(
-                        block_size=16,
-                        shapes=((4,),),
-                        dtypes=("uint8",),
-                    ),
-                )
-            ]
-        )
+        mamba = MambaSpec(block_size=16, shapes=((4,),), dtypes=(torch.uint8,))
+        cache = SimpleNamespace(kv_cache_groups=[self.make_group(["model.layers.0.state"], mamba, MambaManager)])
         with self.assertRaisesRegex(ValueError, "DCP-sharded"):
             MooncakeBackend.bind_layerwise_keys(
                 vllm_config=config,
@@ -348,14 +320,11 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
         config.parallel_config.decode_context_parallel_size = 2
         cache = SimpleNamespace(
             kv_cache_groups=[
-                KVCacheGroupSpec(
-                    ["model.layers.0.kv"],
-                    FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="uint8"),
-                ),
-                KVCacheGroupSpec(
-                    ["model.layers.1.kv"],
-                    FullAttentionSpec(block_size=24, num_kv_heads=1, head_size=1, dtype="uint8"),
-                ),
+                self.make_group(
+                    [f"model.layers.{i}.kv"],
+                    AttentionSpec(block_size=bs, num_kv_heads=1, head_size=1, dtype=torch.uint8),
+                )
+                for i, bs in enumerate((16, 24))
             ]
         )
         with self.assertRaisesRegex(ValueError, "multiple of the smallest block size"):
@@ -440,19 +409,25 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
         )
 
     @staticmethod
-    def make_cache_config(num_groups):
+    def make_group(names, spec, manager_cls=FullAttentionManager, **params):
+        return KVCacheGroup.from_layers({name: manager_cls.layer_config(spec, **params) for name in names})
+
+    @classmethod
+    def make_cache_config(cls, num_groups):
         return SimpleNamespace(
+            pipeline_stages=(),
             kv_cache_groups=[
-                KVCacheGroupSpec(
+                cls.make_group(
                     [f"model.layers.{group}.kv"],
-                    FullAttentionSpec(block_size=16 * (group + 1), num_kv_heads=1, head_size=1, dtype="uint8"),
+                    AttentionSpec(block_size=16 * (group + 1), num_kv_heads=1, head_size=1, dtype=torch.uint8),
                 )
                 for group in range(num_groups)
-            ]
+            ],
         )
 
     def test_pp_pcp_namespace_uses_upstream_stage_ranks(self):
-        reference = mooncake_layerwise.layerwise_topology_namespace(self.make_config(pp_size=2))
+        cache = self.make_cache_config(1)
+        reference = mooncake_layerwise.layerwise_topology_namespace(self.make_config(pp_size=2), cache)
         with patch.dict("os.environ", {"VLLM_PP_LAYER_PARTITION": "3,4"}):
             for pcp_size, rank in product((2, 4), (0, 5, 17)):
                 with self.subTest(pcp_size=pcp_size, rank=rank):
@@ -461,7 +436,7 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
                     config.parallel_config.rank = rank
                     model = config.model_config
                     model.get_layers_start_end_indices = ModelConfig.get_layers_start_end_indices.__get__(model)
-                    self.assertEqual(mooncake_layerwise.layerwise_topology_namespace(config), reference)
+                    self.assertEqual(mooncake_layerwise.layerwise_topology_namespace(config, cache), reference)
                     self.assertEqual(config.parallel_config.rank, rank)
 
     def test_wire_compatibility_and_all_stage_writer_keys(self):
@@ -522,7 +497,9 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
                 # Neither caller-owned lists nor config objects remain live inputs.
                 config.parallel_config.pipeline_parallel_size = 4
                 sizes[1] = 64
-                cache.kv_cache_groups[1].layer_names.append("model.layers.9.kv")
+                cache.kv_cache_groups[1].kv_cache_specs["model.layers.9.kv"] = next(
+                    iter(cache.kv_cache_groups[1].kv_cache_specs.values())
+                )
                 with (
                     patch.object(mooncake_layerwise, "hybrid_layout_id", side_effect=AssertionError("rehash")),
                     patch.object(
@@ -533,7 +510,7 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
 
     def test_mooncake_rejects_empty_pp_groups_at_binding(self):
         cache = self.make_cache_config(2)
-        cache.kv_cache_groups[1].layer_names.clear()
+        cache.kv_cache_groups[1].kv_cache_specs.clear()
         cache.pp_group_owner_stages = {}
         with self.assertRaisesRegex(ValueError, "known PP owner"):
             MooncakeBackend.bind_layerwise_keys(
@@ -548,7 +525,9 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
         config = self.make_config()
         cache = self.make_cache_config(2)
         changed_cache = deepcopy(cache)
-        changed_cache.kv_cache_groups[1].layer_names.append("model.layers.2.kv")
+        changed_cache.kv_cache_groups[1].kv_cache_specs["model.layers.2.kv"] = next(
+            iter(changed_cache.kv_cache_groups[1].kv_cache_specs.values())
+        )
         builders = [
             MooncakeBackend.bind_layerwise_keys(
                 vllm_config=config,

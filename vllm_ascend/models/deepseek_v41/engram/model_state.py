@@ -119,9 +119,12 @@ class EngramModelState(AscendModelState):
         self._replay_start_np[req_index] = int(getattr(new_req_data, "replay_start", 0))
         if self.decoder_replay_state is not None:
             params = new_req_data.sampling_params
-            self.decoder_replay_state.keeps_rows[req_index] = params is not None and (
-                params.prompt_logprobs is not None or params.prompt_logprob_token_ids is not None
-            )
+            aux_output_config = getattr(getattr(self, "vllm_config", None), "aux_output_config", None)
+            self.decoder_replay_state.keeps_rows[req_index] = (
+                params is not None
+                and (params.prompt_logprobs is not None or params.prompt_logprob_token_ids is not None)
+            ) or bool(getattr(aux_output_config, "enable_return_routed_experts", False))
+            self.decoder_replay_state.has_mm_req[req_index] = bool(getattr(new_req_data, "mm_features", None))
 
     def finish_execution(self, *, failed: bool) -> None:
         # Engram owns its lookup buffers and events. Keep their retirement
@@ -150,15 +153,11 @@ class EngramModelState(AscendModelState):
         # this step is only known here; engram overlap dispatch keys off it.
         self._cg_mode = cudagraph_mode
         if self._replay_groups is None:
-            from vllm_ascend.core.kv_cache_compat import get_group_layout
-            from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
-
-            specs = [get_group_layout(group) for group in kv_cache_config.kv_cache_groups]
-            windows = [int(getattr(spec, "prefix_replay_tokens", getattr(spec, "sliding_window", 0))) for spec in specs]
+            groups = kv_cache_config.kv_cache_groups
             self._replay_groups = (
-                max(windows, default=0),
+                max((group.prefix_replay_tokens for group in groups), default=0),
                 torch.tensor(
-                    [i for i, spec in enumerate(specs) if is_prefix_cacheable(spec)],
+                    [i for i, group in enumerate(groups) if group.prefix_cacheable],
                     dtype=torch.int32,
                     device=self.device,
                 ),

@@ -3,6 +3,7 @@
 import json
 import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from typing import TYPE_CHECKING
 
@@ -161,6 +162,13 @@ class WorkerSentinel(GPUWorkerSentinel):
         self._fault_lock = threading.Lock()
         # Set before mutating recovery state; only a fully successful recovery clears it.
         self._requires_restart = False
+        # NPU uses its own backend validation but inherits Core's scale-down
+        # cleanup. vLLM v0.36.0's GPUWorkerSentinel.__init__ owns the
+        # device-cleanup executor used by scale_down's EPLB retirement
+        # (wait_for_eplb and shutdown). Ascend's sentinel intentionally skips
+        # that __init__ because the upstream FT-backend check rejects the
+        # Ascend MC2/MegaMoe backends, so mirror the executor here.
+        self._device_cleanup_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="FTDeviceCleanup")
         _sentinel = self
 
     def query_mask(self, ft_request: FaultToleranceRequest) -> dict:

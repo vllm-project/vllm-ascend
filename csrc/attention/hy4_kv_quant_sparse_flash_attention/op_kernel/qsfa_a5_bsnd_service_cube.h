@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-CANN-Open-Software-License-Agreement-2.0
-// Ascend 950 BSND QSFA. One AIC and two AIVs share a 32-head query.
+// Ascend 950 BSND QSFA. One AIC and two AIVs share the local query heads.
 #pragma once
 #include "kernel_operator.h"
 
@@ -77,38 +77,40 @@ template <pipe_t Pipe> __aicore__ inline void Acquire(int id) { get_buf(Pipe, id
 template <pipe_t Pipe> __aicore__ inline void Release(int id) { rls_buf(Pipe, id, false); }
 
 // Preload five independently laid-out K-panels. Each L0A panel has its own M stride.
-__aicore__ inline void LoadQ(GlobalTensor<BF> gm, int row) {
-    auto l1 = Local<BF, TPosition::A1>(QL1, Heads * KeyDim);
-    CopyToL1Nd2Nz(l1, gm[static_cast<int64_t>(row) * Heads * KeyDim], Heads, KeyDim, KeyDim);
+template <int HeadTile = Heads>
+__aicore__ inline void LoadQ(GlobalTensor<BF> gm, int row, int queryHeads = Heads) {
+    auto l1 = Local<BF, TPosition::A1>(QL1, HeadTile * KeyDim);
+    CopyToL1Nd2Nz(l1, gm[static_cast<int64_t>(row) * queryHeads * KeyDim], queryHeads, KeyDim, KeyDim);
     Fence<HardEvent::MTE2_MTE1>(0);
     // The preceding query drains its readers at the row boundary.
-    fa_base_matmul::MMParam p{Heads, KTile, KeyDim, false, true};
+    fa_base_matmul::MMParam p{HeadTile, KTile, KeyDim, false, true};
 #pragma unroll
     for (int panel = 0; panel < 5; ++panel) {
         const int k = panel == 4 ? 64 : 128;
-        auto l0 = Local<BF, TPosition::A2>(panel * Heads * 128 * 2, Heads * k);
-        fa_base_matmul::LoadDataToL0A(l0, l1, p, panel * Heads * 128, k, Heads);
+        auto l0 = Local<BF, TPosition::A2>(panel * HeadTile * 128 * 2, HeadTile * k);
+        fa_base_matmul::LoadDataToL0A(l0, l1, p, panel * HeadTile * 128, k, HeadTile);
     }
 }
 
-__aicore__ inline void FixTile(LocalTensor<float> src, int dest, int cols) {
+template <int HeadTile = Heads>
+__aicore__ inline void FixTile(LocalTensor<float> src, int dest, int cols, int queryHeads = Heads) {
     FixpipeParamsC310<CO2Layout::ROW_MAJOR> fp{};
-    fp.mSize = Heads;
+    fp.mSize = queryHeads;
     fp.nSize = cols;
-    fp.srcStride = Heads;
+    fp.srcStride = HeadTile;
     fp.dstStride = cols;
     fp.dualDstCtl = 1;
     fp.params.ndNum = 1;
-    auto dst = Local<float>(dest, HalfHeads * cols);
+    auto dst = Local<float>(dest, queryHeads / 2 * cols);
     Fixpipe<float, float, PFA_CFG_ROW_MAJOR_UB>(dst, src, fp);
 }
 
-template <bool QK> __aicore__ inline void MatmulTile(int tile) {
+template <bool QK, int HeadTile = Heads> __aicore__ inline void MatmulTile(int tile, int queryHeads = Heads) {
     constexpr int panels = QK ? 5 : 4;
     auto kv = Local<BF, TPosition::A1>((tile % 3) * KvBytes, KTile * KeyDim);
-    auto p0 = Local<BF, TPosition::A2>(PL0A, Heads * KTile);
-    fa_base_matmul::MMParam shape{Heads, QK ? KTile : ValueDim, QK ? KeyDim : KTile, false, QK};
-    auto c = Local<float, TPosition::CO1>(QK ? 0 : Heads * KTile * 4, Heads * (QK ? KTile : ValueDim));
+    auto p0 = Local<BF, TPosition::A2>(PL0A, HeadTile * KTile);
+    fa_base_matmul::MMParam shape{HeadTile, QK ? KTile : ValueDim, QK ? KeyDim : KTile, false, QK};
+    auto c = Local<float, TPosition::CO1>(QK ? 0 : HeadTile * KTile * 4, HeadTile * (QK ? KTile : ValueDim));
     if constexpr (QK) {
         Receive<PIPE_MTE1>(KvSlot + tile % 3);
     } else {
@@ -123,9 +125,9 @@ template <bool QK> __aicore__ inline void MatmulTile(int tile) {
         Acquire<PIPE_MTE1>(bank);
         if (!QK && panel == 0) {
             // Matmul has consumed the previous P operand before MTE1 installs this tile.
-            auto prob = Local<BF, TPosition::A1>(PL1 + (tile & 1) * Heads * KTile * 2, Heads * KTile);
+            auto prob = Local<BF, TPosition::A1>(PL1 + (tile & 1) * HeadTile * KTile * 2, HeadTile * KTile);
             Acquire<PIPE_MTE1>(4);
-            fa_base_matmul::LoadDataToL0A(p0, prob, shape, 0, KTile, Heads);
+            fa_base_matmul::LoadDataToL0A(p0, prob, shape, 0, KTile, HeadTile);
             Release<PIPE_MTE1>(4);
             Send<PIPE_MTE1>(ProbSlot + (tile & 1));
         }
@@ -137,10 +139,10 @@ template <bool QK> __aicore__ inline void MatmulTile(int tile) {
         Acquire<PIPE_M>(bank);
         if (!QK && panel == 0)
             Acquire<PIPE_M>(4);
-        auto a = QK ? Local<BF, TPosition::A2>(panel * Heads * 128 * 2, Heads * k) : p0;
-        auto cc = QK ? c : c[panel * Heads * 128];
+        auto a = QK ? Local<BF, TPosition::A2>(panel * HeadTile * 128 * 2, HeadTile * k) : p0;
+        auto cc = QK ? c : c[panel * HeadTile * 128];
         MmadParams mm{};
-        mm.m = Heads;
+        mm.m = queryHeads;
         mm.n = 128;
         mm.k = k;
         mm.cmatrixInitVal = (!QK || panel == 0);
@@ -152,7 +154,8 @@ template <bool QK> __aicore__ inline void MatmulTile(int tile) {
     Release<PIPE_M>(QK ? 2 : 3);
     Acquire<PIPE_FIX>(QK ? 2 : 3);
     Receive<PIPE_FIX>(QK ? ScoreSlot + (tile & 1) : ValueSlot);
-    FixTile(c, QK ? Ub::Score + (tile & 1) * HalfHeads * KTile * 4 : Ub::PV, QK ? KTile : ValueDim);
+    FixTile<HeadTile>(c, QK ? Ub::Score + (tile & 1) * HalfHeads * KTile * 4 : Ub::PV,
+                      QK ? KTile : ValueDim, queryHeads);
     Release<PIPE_FIX>(QK ? 2 : 3);
     Send<PIPE_FIX>(QK ? ScoreSlot + (tile & 1) : ValueSlot);
 }

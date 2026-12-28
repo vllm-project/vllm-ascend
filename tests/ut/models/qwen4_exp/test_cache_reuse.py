@@ -32,29 +32,39 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     get_layerwise_kv_cache_specs,
 )
 from vllm_ascend.models.qwen4_exp.cache_config import (
-    build_qwen4_kv_cache_layout,
     get_qwen4_exp_kv_cache_config,
     get_qwen4_exp_pool_bytes_per_block,
-    make_slab_view,
 )
 from vllm_ascend.models.qwen4_exp.cache_reuse import QWEN4_EXP_CACHE_REUSE_POLICY
+from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
 
 
-def _groups():
+def _groups(*, padded: bool = False):
     sources = [f"model.layers.{layer}.self_attn" for layer in range(3, 48, 4)]
+    page_size_padded = 65536 if padded else None
     main = FullAttentionSpec(block_size=256, num_kv_heads=1, head_size=64, head_size_v=64, dtype=torch.bfloat16)
     raw = CircularBufferSpec(
-        block_size=4, num_kv_heads=1, head_size=32, head_size_v=0, dtype=torch.bfloat16, page_size_padded=65536
+        block_size=4,
+        num_kv_heads=1,
+        head_size=32,
+        head_size_v=0,
+        dtype=torch.bfloat16,
+        page_size_padded=page_size_padded,
     )
     compressed = MLAAttentionSpec(
-        block_size=256, num_kv_heads=1, head_size=32, dtype=torch.bfloat16, tokens_per_state=4, page_size_padded=65536
+        block_size=256,
+        num_kv_heads=1,
+        head_size=32,
+        dtype=torch.bfloat16,
+        tokens_per_state=4,
+        page_size_padded=page_size_padded,
     )
     state = LegacyMambaSpec(
         block_size=256,
         shapes=((3, 64), (8, 32, 32)),
         dtypes=(torch.bfloat16, torch.float32),
         mamba_cache_mode="align",
-        page_size_padded=65536,
+        page_size_padded=page_size_padded,
     )
     ple = LegacyMambaSpec(
         block_size=256, shapes=((3, 64),), dtypes=(torch.bfloat16,), mamba_cache_mode="align", tp_replicated=True
@@ -76,6 +86,7 @@ def _groups():
 
 def _runtime(buffers=2, independent=None, model_type="qwen4_exp_text"):
     return SimpleNamespace(
+        additional_config=None,
         cache_config=SimpleNamespace(num_gpu_blocks_override=None, prefix_cache_retention_interval=None),
         model_config=SimpleNamespace(
             hf_config=SimpleNamespace(model_type="qwen4_exp"),
@@ -126,7 +137,6 @@ def test_common_planner_allocates_native_qwen_views_and_accounts_once(buffers):
     native = get_qwen4_exp_kv_cache_config(runtime, groups, 3 * cost)
     specs = get_layerwise_kv_cache_specs(native)
     original_windows = get_cache_views(native, specs)
-    native_layout = build_qwen4_kv_cache_layout(groups, native.num_blocks)
 
     probe_layout = plan_layerwise_cache_reuse(probe, runtime)
     layout = plan_layerwise_cache_reuse(native, runtime)
@@ -157,24 +167,19 @@ def test_common_planner_allocates_native_qwen_views_and_accounts_once(buffers):
     name = "model.layers.4.linear_attn"
     spec = specs[name]
     descriptor = next(tensor for tensor in worker_config.kv_cache_tensors if name in tensor.layers)
-    conv, ssm = [
-        make_slab_view(
-            raw[name],
-            dtype=dtype,
-            num_blocks=native.num_blocks,
-            item_shape=shape,
-            storage_offset=native_layout.region(region).offset - native_layout.region("r1").offset,
-            block_stride=descriptor.block_stride,
-        )
-        for shape, dtype, region in zip(spec.shapes, spec.dtypes, ("r1", "r2"), strict=True)
-    ]
+    conv, ssm = create_cache_component_views(
+        raw[name],
+        tuple((native.num_blocks, *shape) for shape in spec.shapes),
+        spec.dtypes,
+        descriptor.block_stride,
+    )
     conv.fill_(7)
     ssm.fill_(11)
     assert torch.all(conv == 7) and torch.all(ssm == 11)
     assert ssm.dtype == torch.float32
     if buffers == 2:
-        # Pack rotation changes phase at the next GDN group. Main KV and
-        # compressed indexer now require two distinct predecessor completions.
+        # Main KV and compressed indexer rotate in separate compact descriptor
+        # banks with 2-buffer cadence, preserving layer 19's (11, 15) reuse window.
         assert layout.prefetch_layer_map[19] == (11, 15)
 
     assert get_cache_views(native, specs) == original_windows
@@ -246,3 +251,67 @@ def test_unregistered_model_keeps_native_placement():
     original = deepcopy(config.kv_cache_tensors)
     assert plan_layerwise_cache_reuse(config, runtime) is None
     assert config.kv_cache_tensors == original
+
+
+def test_qwen4_layerwise_reuse_allocates_through_unified_path(monkeypatch):
+    from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionBackend
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+
+    from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionBackend
+    from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend, AscendQSAIndexerBackend
+    from vllm_ascend.worker.v2 import attn_utils as attn_utils_v2
+
+    groups = _groups()
+    runtime = _runtime(buffers=2)
+    native = get_qwen4_exp_kv_cache_config(runtime, groups, 3 * get_qwen4_exp_pool_bytes_per_block(groups))
+    layout = plan_layerwise_cache_reuse(native, runtime)
+    assert layout is not None
+    worker_config = apply_layerwise_kv_cache_plan(native, runtime.kv_transfer_config, layout)
+
+    specs = get_layerwise_kv_cache_specs(worker_config)
+    layers = {}
+    for name, spec in specs.items():
+        if isinstance(spec, LegacyMambaSpec):
+            backend = PleShortConvAttentionBackend if spec.tp_replicated else AscendGDNAttentionBackend
+        elif isinstance(spec, (CircularBufferSpec, MLAAttentionSpec)):
+            backend = AscendQSAIndexerBackend
+        else:
+            backend = AscendQSABackend
+        layers[name] = SimpleNamespace(get_attn_backend=lambda backend=backend: backend)
+
+    monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config", lambda: runtime)
+    monkeypatch.setattr(attn_utils_v2, "get_layers_from_vllm_config", lambda *_: layers)
+    monkeypatch.setattr(attn_utils_v2, "get_shared_kv_cache_layers", lambda _: {})
+
+    block_sizes = [
+        128 if isinstance(g.kv_cache_spec, (FullAttentionSpec, UniformTypeKVCacheSpecs)) else g.kv_cache_spec.block_size
+        for g in worker_config.kv_cache_groups
+    ]
+    caches = attn_utils_v2.allocate_kv_cache_main(
+        worker_config,
+        torch.device("cpu"),
+        KVCacheLayout.LBNHC,
+        block_sizes,
+    )
+    assert set(caches) == set(specs)
+
+    def _first_tensor(cache):
+        return cache[0] if isinstance(cache, (list, tuple)) else cache
+
+    # Every layer view must live inside the single unified backing allocation.
+    assert len({_first_tensor(cache).untyped_storage().data_ptr() for cache in caches.values()}) == 1
+
+    # Rotated layers sharing a zero-stride slot must alias the exact same byte window.
+    shared_slot = next(
+        tensor for tensor in worker_config.kv_cache_tensors if len(tensor.layers) >= 2 and tensor.layer_stride == 0
+    )
+    first_t = _first_tensor(caches[shared_slot.layers[0]])
+    second_t = _first_tensor(caches[shared_slot.layers[1]])
+    assert first_t.data_ptr() == second_t.data_ptr()
+    first_t[0].fill_(7)
+    assert torch.all(second_t[0] == 7)
+
+    # Resident caches (PLE / raw) must stay disjoint from rotated slots.
+    ple_t = _first_tensor(caches["model.layers.1.ple"])
+    assert ple_t.data_ptr() != first_t.data_ptr()
+    assert torch.count_nonzero(ple_t) == 0

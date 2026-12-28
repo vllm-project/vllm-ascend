@@ -702,10 +702,10 @@ typedef int (*InitHugeMemThreadLocal)(void *, bool);
 typedef void (*UnInitHugeMemThreadLocal)(void *, bool);
 typedef void (*ReleaseHugeMem)(void *, bool);
 
-#define EXEC_NPU_CMD(aclnn_api, ...) \
-  EXEC_NPU_CMD_WITH_WORKSPACE(aclnn_api, at::Tensor(), __VA_ARGS__)
+#define EXEC_NPU_CMD(aclnn_api, ...)                                          \
+  EXEC_NPU_CMD_IMPL(aclnn_api, nullptr, __VA_ARGS__)
 
-#define EXEC_NPU_CMD_WITH_WORKSPACE(aclnn_api, scratch_arg, ...)                                          \
+#define EXEC_NPU_CMD_IMPL(aclnn_api, scratch_ptr, ...)                        \
   do {                                                                        \
     static const auto getWorkspaceSizeFuncAddr =                              \
         GetOpApiFuncAddr(#aclnn_api "GetWorkspaceSize");                      \
@@ -740,16 +740,22 @@ typedef void (*ReleaseHugeMem)(void *, bool);
                 "call " #aclnn_api " failed, detail:", aclGetRecentErrMsg()); \
     void *workspace_addr = nullptr;                                           \
     /* Keep workspace alive until OpCommand::Run() completes. */              \
-    at::Tensor workspace_tensor = (scratch_arg);                                              \
-    if (workspace_size != 0) {                                                \
+    at::Tensor workspace_tensor;                                              \
+    const at::Tensor* supplied = (scratch_ptr);                               \
+    if (workspace_size && supplied) {                                         \
+      if (supplied->nbytes() < workspace_size) {                              \
+        ReleaseConvertTypes(converted_params);                                \
+        auto release = reinterpret_cast<ReleaseHugeMem>(releaseMemAddr);      \
+        if (release) release(nullptr, false);                                 \
+        if (unInitMemFunc) unInitMemFunc(nullptr, false);                     \
+        TORCH_CHECK(false, "Insufficient workspace for " #aclnn_api);         \
+      }                                                                       \
+      workspace_addr = supplied->data_ptr();                                  \
+    } else if (workspace_size != 0) {                                         \
       at::TensorOptions options =                                             \
           at::TensorOptions(torch_npu::utils::get_npu_device_type());         \
-      if (!workspace_tensor.defined()) {                                      \
-        workspace_tensor = at::empty({workspace_size}, options.dtype(kByte)); \
-      }                                                                       \
-      TORCH_CHECK(workspace_tensor.nbytes() >= workspace_size,                 \
-                  "Insufficient workspace for " #aclnn_api);                  \
-      workspace_addr = workspace_tensor.data_ptr(); \
+      workspace_tensor = at::empty({workspace_size}, options.dtype(kByte));   \
+      workspace_addr = const_cast<void *>(workspace_tensor.storage().data()); \
     }                                                                         \
     auto acl_call = [converted_params, workspace_addr, workspace_size,        \
                      acl_stream, executor]() -> int {                         \

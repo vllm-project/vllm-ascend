@@ -10,6 +10,7 @@ from vllm_ascend.models.qwen4_exp.c8_formats import (
     INT8_C8_QUANT_MAX,
     INT8_C8_SCALE_MIN,
 )
+from vllm_ascend.ops.triton.qwen4_exp.c8_utils import round_c8_symmetric
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
 
 QLI_V2_HEAD_TILES = (4, 8, 16, 32, 64)
@@ -60,10 +61,9 @@ def _quantize_and_pad_qli_query(
                     active[:, None],
                     other=0.0,
                 ).to(tl.float32)
-                # Keep a 2-D tile so Vector-unit FP32 div_rn matches PyTorch
-                # round-to-nearest-even semantics on halfway values.
+                # Round against the FP32 scale before packing it as FP16.
                 scale = tl.maximum(tl.div_rn(tl.max(tl.abs(values), axis=1), QUANT_MAX), SCALE_MIN)
-                rounded = tl.extra.cann.libdevice.nearbyint(tl.div_rn(values, scale[:, None]))
+                rounded = round_c8_symmetric(values, scale[:, None])
                 codes_i8 = tl.minimum(tl.maximum(rounded, -QUANT_MAX), QUANT_MAX).to(tl.int8)
                 dest_rows = dest_base + heads
                 tl.store(

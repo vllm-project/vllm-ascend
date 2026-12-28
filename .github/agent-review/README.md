@@ -38,7 +38,7 @@ The `ai-review` label is a passive authorization label (adding or removing it do
 | Trigger / Command | Who | Effect |
 | --- | --- | --- |
 | `/review [focus note]` (or `/review run [focus note]`) | PR author or users with triage+ | Runs the next review round. The bot responds to any focus note on the same comment before reviewers start. |
-| `/review waive F001 reason` (or `all reason`) | PR author or users with triage+ | Waives open findings immediately and closes their threads without running AI. |
+| `/review waive F001 reason` (or `all reason`) | PR author or users with triage+ | Waives open findings immediately and queues their threads for resolution without running AI. |
 | `/review restart [focus note]` | Users with triage+ | Starts a fresh session with a new summary comment. |
 | `/review clean` | Users with triage+ | Deletes all AI review comments and threads on the PR. |
 | `/review stop` | Users with triage+ | Stops AI review on the PR and removes the `ai-review` and `ai-review-passed` labels. |
@@ -46,16 +46,20 @@ The `ai-review` label is a passive authorization label (adding or removing it do
 - **Pass condition and quota:** Each session allows up to 15 rounds. When a
   round finishes with no open `MUST-FIX` findings (`SHOULD-FIX` and `NIT` do not
   block), CI adds `ai-review-passed` and sets the `ai-review` commit status to
-  `success`. Pushing new commits or removing `ai-review` clears
-  `ai-review-passed`. Removing the label preserves the existing commit status.
+  `success`. On push, the `authorize` job clears a stale `ai-review-passed`
+  label without starting a review. Both pushes and `/review stop` preserve
+  the previous commit's status.
   If the PR changes, closes, or loses the label while a run
   is in progress, that round is discarded. Human approval is still required to
   merge.
 - **Multi-round discussions:** The summary comment links to finding threads, and
   each round publishes new findings in one review on changed lines or files.
   Reply in a finding's thread or push a fix before requesting the next round.
-  Each round reads each finding's full thread history, answers human replies
-  posted after the bot's last reply, and resolves threads for fixed findings.
+  Each round reads each finding's full thread history and answers human replies
+  posted after the bot's last reply. The `authorize` and `review` jobs use
+  `contents: read`. After saving the summary, they pass newly waived or
+  resolved thread IDs to `resolve-threads`, the only job with `contents: write`.
+  A failed attempt to close a thread leaves the summary and gate intact.
 - **Batch waivers:** Put `/review waive` on its own line, then write one
   open ID and its reason per line. All entries are checked before posting.
   Use `/review waive all <reason>` for a single shared reason.

@@ -8,6 +8,7 @@
 
 namespace optiling {
 namespace {
+
 // Input positions follow the registered def order.
 constexpr size_t kLogicalInput = 0;
 constexpr size_t kHotTableInput = 1;
@@ -161,6 +162,34 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
                     countsStride == nullptr || byteMissMask == nullptr,
                 OP_LOGE(context->GetNodeName(), "required attributes are missing."),
                 return ge::GRAPH_FAILED);
+    const bool emitPlan = *byteMissMask == kRefillPlanMode;
+    bool gatherPlan = false;
+    if (emitPlan) {
+        // The overlap compaction reuses the union scratch for two TopK rows.
+        OP_CHECK_IF(arch22 || *attentionCapacity <= 0 || topk > *unionRows,
+                    OP_LOGE(context->GetNodeName(), "overlap requires A5 compact attention and union capacity >= TopK."),
+                    return ge::GRAPH_FAILED);
+        const auto* resolved = context->GetOutputShape(kResolvedOutput);
+        OP_CHECK_IF(resolved == nullptr || resolved->GetOriginShape().GetDimNum() != 2 ||
+                        resolved->GetOriginShape().GetDim(0) != rows,
+                    OP_LOGE(context->GetNodeName(), "overlap plan must have one output row per TopK row."),
+                    return ge::GRAPH_FAILED);
+        const int64_t width = resolved->GetOriginShape().GetDim(1);
+        gatherPlan = is_gather_plan_width(topk, width);
+        OP_CHECK_IF(!gatherPlan && !is_overlap_bitmap_width(topk, width),
+                    OP_LOGE(context->GetNodeName(), "invalid overlap or gather plan width."),
+                    return ge::GRAPH_FAILED);
+        const auto* table = context->GetInputShape(kHotTableInput);
+        const auto requestCount = states ? states->GetOriginShape().GetDim(0) : tagShape.GetDim(0);
+        OP_CHECK_IF(table == nullptr || table->GetOriginShape().GetDimNum() != 2 ||
+                        table->GetOriginShape().GetDim(0) < requestCount ||
+                        table->GetOriginShape().GetDim(1) < (hot - 1) / *hotBlockSize + 1 ||
+                        *hotTableStride < table->GetOriginShape().GetDim(1) ||
+                        *attentionBlockStride > INT32_MAX || *sourceBlockSize > INT32_MAX ||
+                        *residentBlockSize > INT32_MAX,
+                    OP_LOGE(context->GetNodeName(), "invalid overlap block table or stride."),
+                    return ge::GRAPH_FAILED);
+    }
     OP_CHECK_IF(*logicalStride <= 0 || *hotTableStride <= 0 ||
                     *attentionStride < topk || *countsStride <= 0,
                 OP_LOGE(context->GetNodeName(), "invalid input or output strides."),
@@ -233,7 +262,8 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     tiling.set_hotTableStride(*hotTableStride);
     tiling.set_attentionStride(*attentionStride);
     tiling.set_countsStride(*countsStride);
-    tiling.set_byteMissMask(*byteMissMask);
+    tiling.set_byteMissMask(emitPlan ? 0 : *byteMissMask);
+    tiling.set_emitGatherPlan(gatherPlan);
 
     const uint32_t aivNum = ascendcPlatform.GetCoreNumAiv();
     const auto* physical = context->GetOutputShape(kPhysicalOutput);
@@ -245,28 +275,22 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     const bool hasErrors = errors != nullptr && errors->GetOriginShape().GetDimNum() != 0;
     const bool hasAttention = attention != nullptr && attention->GetOriginShape().GetDimNum() != 0;
     const bool hasMissMask = missMask != nullptr && missMask->GetOriginShape().GetDimNum() != 0;
+    OP_CHECK_IF(emitPlan && hasMissMask,
+                OP_LOGE(context->GetNodeName(), "a refill plan cannot be combined with a miss mask."),
+                return ge::GRAPH_FAILED);
     const int64_t srcCols = source ? source->GetOriginShape().GetDim(1) : 0;
     const int64_t resCols = resident ? resident->GetOriginShape().GetDim(1) : 0;
     const int64_t p1ColsAligned = (srcCols + 7) & ~7LL;
     const int64_t resNullBlk = *attrs->GetInt(kResidentNullBlockAttr);
     const uint64_t valsBytes = resolver_arch22_values_bytes(static_cast<uint64_t>(hot), hashSize);
-    const uint64_t legacyOrdW = resolver_arch22_order_words(static_cast<uint64_t>(hot));
-    constexpr uint64_t kCoopMinOrderWords = 9ULL * 1024ULL;  // 9216 int32s: covers Step 1A/1B/2/3/4
-    const uint64_t coopOrdW = std::max<uint64_t>(legacyOrdW, kCoopMinOrderWords);
-    const uint64_t coopUsedB = resolver_arch22_align(hashSize * sizeof(int32_t)) + valsBytes +
-                               coopOrdW * sizeof(int32_t) + 2ULL * kResolverArch22Tile * sizeof(int32_t) +
-                               kResolverDescriptorBytes;
-    const uint64_t safeBudget = 196608ULL - kResolverArch22ReserveBytes;
-    const uint64_t coopExW = coopUsedB < safeBudget ? (((safeBudget - coopUsedB) & ~255ULL) / sizeof(int32_t)) : 0ULL;
-    const uint64_t minCoopExW = std::max<uint64_t>(
-        4224ULL, std::min<uint64_t>(static_cast<uint64_t>(hot), hashSize) / 2ULL);
+    const auto coopGroupStrideBytes = arch22 ? resolver_coop_stride(hot, hashSize, aivNum) : 0;
     const bool compactMode = (*attentionCapacity != 0);
-    const bool coopEligible = arch22 && aivNum >= 2 &&
+    // The cooperative path walks rows in 512-wide tiles whose last tile may be partial. A partial tile is
+    // moved and written back as a whole number of 32-byte blocks, so topk only has to be a multiple of 8.
+    const bool coopEligible = coopGroupStrideBytes != 0 &&
                               rows <= 2 * static_cast<int64_t>(kResolverArch22Tile) &&
-                              topk >= 512 && (topk % 512 == 0) &&
-                              hot >= 512 && (hot % 512 == 0) && hot <= 32766 &&
+                              resolver_coop_topk(topk) &&
                               *hostRows <= (1LL << 24) &&
-                              hashSize >= 8192 && hashSize <= 32768 &&
                               source != nullptr && resident != nullptr &&
                               srcCols > 0 && srcCols == resCols &&
                               srcCols <= static_cast<int64_t>(INT32_MAX) / 128 &&
@@ -277,14 +301,9 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
                               hasPhysical && hasResolved && hasErrors && hasAttention && hasSwapHost && !hasMissMask &&
                               *attentionStride >= topk &&
                               *attentionBlockStride >= 128 && *attentionBlockStride <= (1LL << 24) &&
-                              (!compactMode || (*attentionCapacity > 0 && *attentionCapacity <= (1LL << 30))) &&
-                              coopExW >= minCoopExW;
-    uint32_t coopEnabled = 0;
-    uint64_t coopGroupStrideBytes = 0;
+                              (!compactMode || (*attentionCapacity > 0 && *attentionCapacity <= (1LL << 30)));
     if (coopEligible) {
-        coopGroupStrideBytes = resolver_coop_stride(hot, hashSize, aivNum);
-        coopEnabled = 1;
-        tiling.set_coopEnabled(coopEnabled);
+        tiling.set_coopEnabled(1);
         tiling.set_usedCoreNum(aivNum);
         tiling.set_coopGroupStrideBytes(coopGroupStrideBytes);
         tiling.SaveToBuffer(rawTiling->GetData(), rawTiling->GetCapacity());
@@ -313,7 +332,7 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     tiling.SaveToBuffer(rawTiling->GetData(), rawTiling->GetCapacity());
     rawTiling->SetDataSize(tiling.GetDataSize());
 
-    context->SetTilingKey(reduceStats ? 2 : 0);
+    context->SetTilingKey((reduceStats || emitPlan) ? 2 : 0);
     context->SetBlockDim(blocks);
     workspace[0] = 0;
     return ge::GRAPH_SUCCESS;

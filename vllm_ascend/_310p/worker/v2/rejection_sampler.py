@@ -134,8 +134,11 @@ class RejectionSampler310V2(RejectionSampler):
         self,
         logits: torch.Tensor,
         input_batch: Ascend310PInputBatch,
-        draft_logits: torch.Tensor | None,
+        draft_logits: torch.Tensor | None = None,
+        num_drafts: torch.Tensor | None = None,
     ) -> SamplerOutput:
+        if num_drafts is not None:
+            raise NotImplementedError("310P cannot verify draft_early_exit placeholders.")
         del draft_logits
         num_reqs = input_batch.num_reqs
         idx_mapping_np = input_batch.idx_mapping_np

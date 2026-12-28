@@ -1603,6 +1603,22 @@ class ModelCache:
 model_cache = ModelCache()
 
 
+SPEC_DECODE_HCCL_TIMEOUT_S = "300"
+
+
+@pytest.fixture(autouse=True)
+def _spec_decode_hccl_env(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    marker = request.node.get_closest_marker("spec_decode")
+    if marker is None:
+        return
+
+    # Bound collective waits after a peer fails, while respecting explicit CI settings.
+    if "HCCL_EXEC_TIMEOUT" not in os.environ:
+        monkeypatch.setenv("HCCL_EXEC_TIMEOUT", SPEC_DECODE_HCCL_TIMEOUT_S)
+    if (buffsize := marker.kwargs.get("hccl_buffsize")) is not None:
+        monkeypatch.setenv("HCCL_BUFFSIZE", str(buffsize))
+
+
 @pytest.fixture(scope="session", autouse=True)
 def cleanup_model_cache():
     """Clearing the Model Cache After the Test Session Ends"""

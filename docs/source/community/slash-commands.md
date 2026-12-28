@@ -6,7 +6,7 @@ vLLM Ascend supports slash commands in pull request and issue comments to trigge
 
 ### /ci e2e
 
-Run specific E2E tests under `tests/e2e/pull_request/`. Tests are automatically routed to the appropriate NPU runner based on the test path.
+Run specific E2E tests under `tests/e2e/pull_request/`. Tests are automatically routed to the appropriate NPU runner based on the test path. Requires one of the `ready-precise` or `main2main` labels on the PR.
 
 **Examples:**
 
@@ -44,15 +44,15 @@ Trigger specific nightly test cases on A2 and A3. Supports only PR comments. Tes
 | `/ci nightly <test_cases> --aop_enabled` | Enable AOP hooks (bisect / classify) on failure |
 | `/ci nightly <test_cases> --log-path <path>` | Upload a test file or directory as a downloadable artifact |
 | `/ci nightly <test_cases> --profile` | Capture profiling traces during selected YAML-driven AISBench performance benchmarks |
-| `/ci nightly <test_cases> --vllm-ref <ref>` | Install the given vLLM commit / tag / branch instead of the image-baked vllm |
+| `/ci nightly <test_cases> --vllm-ref <ref>` | Install the given vLLM commit / tag / branch instead of the image-baked vLLM |
 
 Use `--branch <name>` to specify a target branch. Without `--branch`, all arguments are treated as test cases (separated by commas or spaces) and the branch defaults to `main`.
 
-Use `--vllm-ref <ref>` to override the upstream vLLM version. `<ref>` is a vllm commit SHA (full 40-char SHA recommended — GitHub cannot fetch abbreviated SHAs directly), a release tag (e.g. `v0.29.0`), or a branch name (e.g. `main`). The ref is fetched into the image's editable checkout at `/vllm-workspace/vllm` and reinstalled with `VLLM_TARGET_DEVICE=empty` (no kernel compilation), on single-node, multi-node, and accuracy test jobs alike; on multi-node it is installed in every pod. This applies to `/ci weekly` as well. Not specifying `--vllm-ref` keeps the vllm version baked into the nightly image, exactly as before.
+Use `--vllm-ref <ref>` to override the upstream vLLM version. `<ref>` is a vLLM commit SHA (full 40-char SHA recommended — GitHub cannot fetch abbreviated SHAs directly), a release tag (e.g. `v0.29.0`), or a branch name (e.g. `main`). The ref is fetched into the image's editable checkout at `/vllm-workspace/vllm` and reinstalled with `VLLM_TARGET_DEVICE=empty` (no kernel compilation), on single-node, multi-node, and accuracy test jobs alike; on multi-node it is installed in every pod. This applies to `/ci weekly` as well. Not specifying `--vllm-ref` keeps the vLLM version baked into the nightly image, exactly as before.
 
 > **Note**: vLLM derives its version from git tags at build time. A release tag installs the exact version (e.g. `0.29.0+empty`), but a bare SHA or branch name carries no tag information, so the installed version falls back to `0.1.dev1+g<sha>` — a warning is printed in the job log when this happens. Version-gated code paths in vllm-ascend may misbehave under such a fallback version, so prefer release tags for reliable results.
 >
-> **Note**: vllm-ascend only tracks a specific vLLM version per branch (see the `vLLM version:` line auto-maintained in the PR description). Passing an incompatible vllm ref may fail at install time or at the runtime version check; for a dev commit, set the `VLLM_VERSION` env var as described in the [versioning policy](versioning_policy.md) if needed. Also note that with `--aop_enabled`, the bisect pipeline may re-switch vllm to the version expected by each bisected commit.
+> **Note**: vllm-ascend only tracks a specific vLLM version per branch (see the `vLLM version:` line auto-maintained in the PR description). Passing an incompatible vLLM ref may fail at install time or at the runtime version check; for a dev commit, set the `VLLM_VERSION` env var as described in the [versioning policy](versioning_policy.md) if needed. Also note that with `--aop_enabled`, the bisect pipeline may re-switch vLLM to the version expected by each bisected commit.
 
 Use `--aop_enabled` to enable the AOP (Aspect-Oriented Programming) pipeline, which
 automatically captures test results, classifies failures (env vs. code), and triggers
@@ -178,7 +178,7 @@ Build a "pre-merge" smoke image of this PR by dispatching the nightly image-buil
 | `/ci presmoke <chip>...` | Build the selected chips: `a2`, `a3`, `310p`, `a5` |
 | `/ci presmoke all` | Build every chip |
 | `/ci presmoke ... --branch <name>` | Choose the branch whose standard tag is built (default `main`) |
-| `/ci presmoke ... --publish` | Also publish into the standard nightly image repositories (maintain/admin only) |
+| `/ci presmoke ... --publish` | Also publish into the standard nightly image repositories (write+ only) |
 | `/ci presmoke ... --os ubuntu\|openeuler` | Build only the selected OS variant instead of both (`all`, the default) |
 | `/ci presmoke ... --module <name>` | Append a module suffix to the published image tag, e.g. `nightly-ci-main-a2-cann`. `<name>` uses lowercase letters, digits, and hyphens only and must start with a letter or digit; omit the option to keep the standard tag. Names `openeuler` and `openeuler-*` are reserved for the openEuler variant |
 
@@ -191,19 +191,19 @@ Build a "pre-merge" smoke image of this PR by dispatching the nightly image-buil
 # Build every chip
 /ci presmoke all
 
-# Publish into the standard nightly image repositories (maintain/admin only)
+# Publish into the standard nightly image repositories (write+ only)
 /ci presmoke all --publish
 ```
 
-Chip names are the only accepted positional arguments — any other positional value is rejected with a bot reply, and a bare `/ci presmoke` dispatches nothing. The build is full-scale (ubuntu and openEuler on amd64 and arm64) unless `--os` selects a single variant. Pass `--branch <name>` to choose the branch whose standard tag is used (default `main`), so the tag names match the standard nightly images.
+Chip names are the only accepted positional arguments — any other positional value is rejected with a bot reply, and a bare `/ci presmoke` dispatches nothing. The build is full-scale (Ubuntu and openEuler on amd64 and arm64) unless `--os` selects a single variant. Pass `--branch <name>` to choose the branch whose standard tag is used (default `main`), so the tag names match the standard nightly images.
 
-By default the images stay in the isolated `-presmoke` CI repositories — the standard nightly image repositories and the quay.io / cn-north-4 syncs are never touched — so a presmoke build cannot leak into nightly test results. `--publish` overrides that and writes the build into the standard image repositories, which is why it requires maintain/admin on top of the triage+ the command itself needs.
+By default the images stay in the isolated `-presmoke` CI repositories — the standard nightly image repositories and the quay.io / cn-north-4 syncs are never touched — so a presmoke build cannot leak into nightly test results. `--publish` overrides that and writes the build into the standard image repositories, which is why it requires write+ on top of the triage+ the command itself needs (a write member can already merge code, so publishing the image is not a higher risk).
 
 To run nightly tests on top of the presmoke images, add the nightly-only `--presmoke` flag to `/ci nightly` (for example `/ci nightly test_custom_op --presmoke`); the flag only switches the image source, and `/ci presmoke` is the command that builds those images. Add `--module <name>` to both commands to build and test a module-suffixed image tag (for example `/ci presmoke a2 --module cann` followed by `/ci nightly test_custom_op --presmoke --module cann`); on `/ci nightly`, `--module` is only valid together with `--presmoke`.
 
 ### /ci weekly
 
-Trigger specific weekly test cases. The syntax for test case names and the `--branch`, `--aop_enabled`, and `--vllm-ref` options is the same as `/ci nightly`; see the [`/ci nightly`](#nightly) section for that syntax. `--log-path` and `--profile` are not supported by `/ci weekly`. The differences:
+Trigger specific weekly test cases. The syntax for test case names and the `--branch`, `--aop_enabled`, and `--vllm-ref` options is the same as `/ci nightly`; see the [`/ci nightly`](#ci-nightly) section for that syntax. `--log-path` and `--profile` are not supported by `/ci weekly`. The differences:
 
 | `/ci nightly` | `/ci weekly` |
 |---|---|
@@ -290,29 +290,34 @@ Only merged PRs can be reverted. If the revert encounters merge conflicts (e.g. 
 
 ### /ci run
 
-Run the full PR gate (`pr_test.yaml`) on the **latest** commit of this PR. Pushing
-new commits does not start CI on its own, so use `/ci run` when the PR is ready for a
-gate run.
+Test the **latest** commit of this PR with the `PR CI` workflow. Pushing new
+commits does not start CI on its own (the commit then has no `ci-gate` status and the
+PR stays blocked), so use `/ci run` when the PR is ready.
 
 Unlike `/ci rerun`, which only retries jobs that already failed inside an existing run,
-`/ci run` starts a fresh run against the current head commit. The test scope follows the
-labels the PR currently carries (`ready-precise`, `ready-a5`,
-`main2main`); without any of them only `pre-commit` and `cpu-ut` run, which is the
-same scope a push used to get.
+`/ci run` starts a fresh suite run against the current head commit. The suite scope
+follows the labels the PR currently carries: without any of them only the lightweight
+tier (`pre-commit` + `unit-test`, plus advisory `codeql`, skipped when `ci-basic` is already green on this commit)
+runs; `ready-precise` adds the precise NPU E2E;
+`main2main` dispatches the full dual-vLLM suite instead of the precise one. Each mode writes
+its own commit status, and the `ci-gate` bot aggregates them.
 
-`/ci run` only ever starts one gate run per commit. The verdict comes from the newest
-completed E2E run on the head commit:
+`/ci run` refuses to double-start work for a commit, judged from the commit statuses
+and in-flight runs on the head commit:
 
-- If an E2E run for the head commit is already queued or in progress, `/ci run` is a no-op.
-- If that newest run **passed**, `/ci run` refuses to start another one — the commit is
-  already verified, so push a new commit if the code changed.
-- If that newest run **finished without passing**, `/ci run` refuses as well and points
-  to `/ci rerun`, which retries only the failed jobs on that same commit and is much
-  cheaper than the full matrix. A `cancelled` run is not treated as a verdict on the
-  code, so such a commit can still be tested with `/ci run`.
+- If a PR CI run for the head commit is queued or in progress (or a required status is
+  pending), `/ci run` is a no-op.
+- If every suite authorized by the PR's **current** labels already **passed**, `/ci run`
+  refuses — the commit is verified for that scope, so push a new commit if the code
+  changed, or ask for a wider label (`ready-precise` / `main2main`) and
+  comment `/ci run` again.
+- If a suite authorized by the current labels **failed** and none is pending, `/ci run`
+  refuses as well and points to `/ci rerun`, which retries only the failed jobs on that
+  same commit and is much cheaper than the full matrix. A `cancelled` run is not treated
+  as a verdict on the code, so such a commit can still be tested with `/ci run`.
 
-`/ci run` requests tests, so the CODEOWNERS approval gate is not evaluated in its
-runs; it is evaluated when reviews are submitted instead.
+The CODEOWNERS approval gate is not evaluated by `/ci run` itself; it is evaluated by
+the `ci-gate` aggregator after each suite completion and whenever a review is submitted.
 
 **Examples:**
 
@@ -328,9 +333,10 @@ opens from the `submitter-dev` fork. The command only acts on the PR it is
 commented on, and refuses personal `main2main` PRs whose author is not
 `submitter-dev`.
 
-**Permission:** the PR author, a user listed in the repository variable
+**Permission:** a user listed in the repository variable
 `MAIN2MAIN_OPERATORS` (ask a repository admin to be added), or a user with
-triage+ permission.
+triage+ permission. The PR author has no exception — eligible PRs are authored
+by the `submitter-dev` flow account, which never comments.
 
 **Usage:**
 
@@ -346,8 +352,7 @@ Conflict resolution runs the `main2main_flow` agent under deterministic guards
 Python syntax errors survive). A failed resolution aborts and leaves the branch
 untouched. `--resolve-review` pushes a follow-up commit, replies to every item,
 resolves the human threads it fixed, and asks AI review to validate the result.
-Both actions request E2E on the new head, because `pr_test.yaml` does not run on
-`synchronize`.
+Both actions request E2E on the new head, because pushing does not run CI on its own.
 
 `--fix` runs a four-stage chain inside the shared `_main2main_pr_job.yaml`
 reusable workflow (mode `fix`): **scan** collects the
@@ -372,10 +377,43 @@ Both actions also write the fixed branch back to the fork's `main2main_baseline`
 ref when the branch's vLLM level is at least the baseline's, so the next daily
 Main2Main run inherits the fixes instead of re-hitting the same conflicts.
 
-The same rebase runs automatically for conflicting `submitter-dev` `main2main`
-PRs: the project's external scheduler fires a `main2main-patrol`
+A two-hourly patrol maintains the newest open `submitter-dev` `main2main` PR:
+the project's external scheduler fires a `main2main-patrol`
 `repository_dispatch` event at the repository every two hours, and the patrol
-jobs of `pr_main2main_command.yml` (which also hosts this command) pick it up.
+job of `pr_main2main_command.yml` (which also hosts this command) inspects the
+PR and comments at most one slash command — it never runs rebase/fix itself.
+Older open PRs are left alone, and a busy PR (pending AI-review/CI statuses,
+active PR CI or main2main command runs, or a head pushed within 15 minutes)
+is skipped until the next round.
+
+Initial PRs are created with the `main2main` + `ai-review` labels and a
+`/review` comment. The patrol then applies this precedence (each command
+carries a hidden marker so the same head + action is not requested twice):
+
+```mermaid
+flowchart TD
+    A["main2main-patrol (every 2 hours)"] --> B["newest open main2main PR"]
+    B --> C{"busy? (pending status / active run / recent push)"}
+    C -- yes --> Z["do nothing"]
+    C -- no --> D{"open AI-review finding?"}
+    D -- yes --> E["comment /pr main2main --resolve-review"]
+    D -- no --> F{"mergeable_state = dirty?"}
+    F -- yes --> G["comment /pr main2main --rebase"]
+    F -- no --> H{"ci-e2e-main2main failed?"}
+    H -- yes --> I{"failed job classification"}
+    I -- "infra only" --> J["comment /ci rerun"]
+    I -- "content/code" --> K["comment /pr main2main --fix"]
+    I -- "rebase/csrc" --> G
+    I -- "unknown" --> Z
+    H -- no --> L{"AI review cleared and CI not started?"}
+    L -- yes --> M["comment /ci run"]
+    L -- no --> Z
+```
+
+`/pr main2main --resolve-review` pushes fixes and requests AI review
+validation but does not request CI; the patrol comments `/ci run` only after
+the review has no open findings. A successful `--rebase` or `--fix`
+write-back requests `/ci run` itself; `/ci rerun` only retries failed jobs.
 PR selection happens server-side, so the scheduler only supplies the event.
 
 The implementation lives in
@@ -400,13 +438,13 @@ Only jobs that did not complete successfully are re-run (failed, cancelled, time
 
 ### /ci cancel
 
-Force-cancel all workflow runs on the current PR commit. This cancels runs directly triggered on the PR head commit, such as the automatic E2E CI workflow (`pr_test.yaml`). Workflows triggered by slash commands (e.g., `/ci e2e`, `/ci rerun`, `/ci download`, `/ci nightly`) or downstream nightly/weekly workflows are **not** affected, as those run on the `main` branch.
+Force-cancel all workflow runs on the current PR commit. This cancels runs directly triggered on the PR head commit, such as the automatic and `/ci run`-triggered PR CI workflows. Workflows triggered by slash commands (e.g., `/ci e2e`, `/ci rerun`, `/ci download`, `/ci nightly`) or downstream nightly/weekly workflows are **not** affected, as those run on the `main` branch.
 
 **Scope:**
 
 | Cancelled | Not cancelled |
 |---|---|
-| `pr_test.yaml` (E2E) — automatic PR CI | `/ci e2e` command runs |
+| `pr_test.yaml` (`PR CI`) — the basic mode and the `/ci run`-triggered suites | `/ci e2e` command runs |
 | `schedule_doc_getting_started_test.yaml` | `/ci rerun` command runs |
 | `schedule_doc_linkcheck.yaml` | `/ci nightly` / `/ci weekly` command runs |
 | `schedule_image_build_and_push.yaml` (if labeled) | Downstream nightly/weekly test workflows |
@@ -422,7 +460,7 @@ Force-cancel all workflow runs on the current PR commit. This cancels runs direc
 
 ### /ci ignore-owner
 
-Waive files from the [CODEOWNERS approval gate](../developer_guide/contribution/pull_requests.md#codeowners-approval-gate) (the `ci-gate` job). This is a maintainer escape hatch for changes an owner approval would not add value for — for example small docs fixes a maintainer can judge directly — so use it sparingly: a waived file gets no owner review at all.
+Waive files from the [CODEOWNERS approval gate](../developer_guide/contribution/pull_requests.md#codeowners-approval-gate) (part of the `ci-gate` verdict). This is a maintainer escape hatch for changes an owner approval would not add value for — for example small docs fixes a maintainer can judge directly — so use it sparingly: a waived file gets no owner review at all.
 
 **Usage:**
 
@@ -453,10 +491,38 @@ Use a new top-level PR comment with the command on its first line — inline rev
 - Only users with **write** permission or above can use it. Unlike `/ci run`, the PR-author exemption does not apply: an author without write+ cannot waive their own reviewers.
 - The newest valid command replaces earlier ones. A command from a user without write+ is skipped rather than counted, so a drive-by comment can neither grant nor revoke a waiver.
 - The waiver persists for the lifetime of the PR, across pushes, and the commenter's permission is re-validated on every CI run — a waiver never outlives its author's access.
-- The handler re-runs only the gate — normally the single `ci-gate` job, never the NPU UT/E2E matrix — so a finished gate re-judges in both directions: a waiver turns a red gate green, and `/ci ignore-owner clear` or a narrower command turns a stale green gate red again. Failures caused by code or tests stay red.
+- The handler re-evaluates the gate without re-running any CI job: a waiver turns a red `ci-gate` status green, and `/ci ignore-owner clear` or a narrower command turns a stale green gate red again. Failures caused by code or tests stay red.
 - Every waived file is reported as a warning in the gate comment and the job log, so waivers stay visible. The CODEOWNERS health check (entries pointing at deleted paths) is never waivable.
 
-The authoritative decision is made by the `ci-gate` job itself (`.github/workflows/scripts/codeowner_gate.py`), which re-reads the PR comments on every run; the command handler only confirms and triggers the re-run. See the [CODEOWNERS approval gate](../developer_guide/contribution/pull_requests.md#codeowners-approval-gate) section of the testing guide for the full gate rules.
+The authoritative decision is made by the gate evaluator (`.github/workflows/scripts/ci_gate_status.py`, which runs `codeowner_gate.py` from the base-branch checkout), which re-reads the PR comments on every evaluation; the command handler only confirms and triggers the re-evaluation. See the [CODEOWNERS approval gate](../developer_guide/contribution/pull_requests.md#codeowners-approval-gate) section of the testing guide for the full gate rules.
+
+### /ci skip
+
+Grant or revoke the CI waiver for an eligible `[Revert]` pull request. Replaces the old `skip_ci` label triggers: adding the label alone neither starts a workflow run nor grants the waiver — a maintainer (write access or above) must explicitly comment `/ci skip`. The gate re-verifies all conditions live (revert title, `skip_ci` label applied by a write+ user, no protected `.github/` paths touched, and an active `write+` `/ci skip` comment) before writing `ci-gate` as waived.
+
+**Usage:**
+
+| Syntax | Description |
+|---|---|
+| `/ci skip` | Grant the waiver. Requires the `skip_ci` label on the PR. |
+| `/ci skip revoke` | Revoke the waiver (also removes the label) and re-evaluate the gate. |
+
+**Examples:**
+
+```text
+# Grant the CI waiver for this revert PR
+/ci skip
+
+# Revoke it and go back to regular CI
+/ci skip revoke
+```
+
+Semantics:
+
+- Only users with **write** permission or above can use it (the `skip_ci` label itself must also be applied by a user with write access or higher).
+- An eligible revert PR is one whose title is `[Revert] ...` (or GitHub's auto-generated `Revert "..."` form), carries the `skip_ci` label, and does not touch protected `.github/` paths — a verified waiver lets the PR merge without any CI run, but a failed `/ci nightly` still blocks it.
+- The gate re-verifies every condition live before writing the `ci-gate` status: the command cannot grant a waiver the PR does not qualify for, and a later label removal or PR edit re-fails the gate on the next evaluation.
+- `/ci skip revoke` removes the `skip_ci` label and re-evaluates the gate, which then shows the regular CI requirement: comment `/ci run` to test the latest commit.
 
 ### /image build & /image nightly
 
@@ -530,15 +596,16 @@ use the general dispatcher flow:
 
 | Command | Required Label | PR comments | Issue comments |
 |---|---|---|---|
-| `/ci run` | `ready-precise` / `ready-a5` / `main2main` *(for NPU E2E)* | ✅ | ❌ |
+| `/ci run` | `ready-precise` / `main2main` *(for NPU E2E)* | ✅ | ❌ |
 | `/ci rerun` | — | ✅ | ❌ |
 | `/ci cancel` | — | ✅ | ❌ |
-| `/ci e2e` | `ready-precise` / `ready-a5` / `main2main` | ✅ | ❌ |
+| `/ci e2e` | `ready-precise` / `main2main` | ✅ | ❌ |
 | `/ci nightly` | — | ✅ | ❌ |
 | `/ci weekly` | — | ✅ | ❌ |
 | `/ci presmoke` | — | ✅ | ❌ |
 | `/ci download` | — | ✅ | ❌ |
 | `/ci ignore-owner` / `/ci ignore-owner clear` | — | ✅ | ❌ |
+| `/ci skip` / `/ci skip revoke` | `skip_ci` *(for skip)* | ✅ | ❌ |
 | `/image build` | `image-build` | ✅ | ❌ |
 | `/image nightly` | `image-build` | ✅ | ❌ |
 | `/review` / `/review run` | `ai-review` | ✅ | ❌ |
@@ -558,18 +625,19 @@ use the general dispatcher flow:
 | `/ci run` | PR author, or users with triage+ permission on the repository |
 | `/ci rerun` | PR author, or users with triage+ permission on the repository |
 | `/ci cancel` | PR author, or users with triage+ permission on the repository |
-| `/ci e2e` | PR author, or users with triage+ permission (requires `ready-precise` / `ready-a5` / `main2main` label) |
+| `/ci e2e` | PR author, or users with triage+ permission (requires `ready-precise` / `main2main` label) |
 | `/ci nightly` | Users with triage+ permission on the repository only |
 | `/ci weekly` | Users with triage+ permission on the repository only |
 | `/ci presmoke` | Users with triage+ permission on the repository only |
 | `/ci download` | Users with triage+ permission on the repository only |
 | `/ci ignore-owner` / `/ci ignore-owner clear` | Users with write+ permission on the repository only (no PR-author exception) |
+| `/ci skip` / `/ci skip revoke` | Users with write+ permission on the repository only (no PR-author exception) |
 | `/image build` / `/image nightly` | PR author, or users with triage+ permission (requires `image-build` label) |
 | `/review` / `/review waive` | PR author, or users with triage+ permission (requires `ai-review` label) |
 | `/review restart` / `/review clean` / `/review stop` | Users with triage+ permission only (requires `ai-review` label) |
 | `/pr cherry-pick` | PR author, or users with triage+ permission on the repository |
 | `/pr revert` | PR author, or users with triage+ permission on the repository |
-| `/pr main2main` | PR author, users listed in `MAIN2MAIN_OPERATORS`, or users with triage+ permission on the repository |
+| `/pr main2main` | Users listed in `MAIN2MAIN_OPERATORS` or users with triage+ permission on the repository (no PR-author exception) |
 | `/issue wait-feedback` | Allowlisted users only (a fixed list in the handler workflow, not repository roles) |
 
 Commands that require a repository role verify it via the GitHub API (`repos/{owner}/{repo}/collaborators/{user}/permission`).

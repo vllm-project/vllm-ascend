@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Startup guard coverage for the QFA INT8 backend (review findings)."""
+"""Tests for QFA INT8 startup guards and batch metadata."""
 
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -9,7 +9,12 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
-from vllm_ascend.attention.attention_int8_gqa import AscendQFA3Int8Impl, qfa_int8_cache_spec
+from vllm_ascend.attention.attention_int8_gqa import (
+    AscendQFA3Int8Impl,
+    qfa_int8_cache_spec,
+)
+from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionBackendImpl
+from vllm_ascend.compilation import updatable_graph
 from vllm_ascend.quantization.methods.kv_cache.kv_c8 import AscendQFAKVCacheAttentionMethod
 
 PROFILE_PATCH = "vllm_ascend.attention.attention_int8_gqa.get_current_hardware_profile"
@@ -49,6 +54,15 @@ def test_rejects_prefill_context_parallelism():
         _impl_with(_config(pcp=2))._validate_supported_config()
 
 
+@pytest.mark.parametrize("tag", ["dflash_head", "dspark_head"])
+def test_replicated_draft_allows_physical_pcp(tag):
+    from vllm.compilation.backends import set_model_tag
+
+    impl = _impl_with(_config(pcp=4))
+    with set_model_tag(tag), patch(PROFILE_PATCH, return_value=_profile(True)):
+        impl._validate_supported_config()
+
+
 def test_rejects_skip_layers():
     with (
         patch(PROFILE_PATCH, return_value=_profile(True)),
@@ -63,6 +77,56 @@ def test_rejects_unsupported_device():
         pytest.raises(NotImplementedError, match="A2/A3 hardware"),
     ):
         _impl_with(_config())._validate_supported_config()
+
+
+def test_static_kernel_plain_graph_capture_isolates_qfa_step_cache():
+    impl = _impl_with(_config())
+    metadata = SimpleNamespace(
+        query_start_loc_gpu=torch.tensor([0, 1]),
+        seq_lens_gpu=torch.tensor([1]),
+        qfa_int8_step_cache={},
+    )
+
+    # Patch the torch.npu object the implementation reads. String-target patch
+    # resolves sys.modules["torch.npu"], which another test in this xdist worker
+    # may have replaced without updating the attribute on torch.
+    with patch.object(torch.npu, "is_current_stream_capturing", return_value=True) as is_capturing:
+        _, collected = impl._step_lengths(metadata, num_tokens=1)
+        assert metadata.qfa_int8_step_cache == {}
+
+        # The live forward uses the same metadata object as the dump graph.
+        is_capturing.return_value = False
+        metadata.seq_lens_gpu.fill_(5)
+        _, live = impl._step_lengths(metadata, num_tokens=1)
+        _, next_layer = impl._step_lengths(metadata, num_tokens=1)
+
+    assert collected.tolist() == [1]
+    assert live.tolist() == [5]
+    assert next_layer is live
+
+
+def test_updatable_graph_capture_shares_qfa_step_lengths_across_layers():
+    impl = _impl_with(_config())
+    metadata = SimpleNamespace(
+        query_start_loc_gpu=torch.tensor([0, 1]),
+        seq_lens_gpu=torch.tensor([1]),
+        qfa_int8_step_cache={},
+    )
+    graph = SimpleNamespace(capture_resources={})
+    graph.get_capture_resource = lambda key, factory, use_max_workspace=False: (
+        updatable_graph.UpdatableGraph.get_capture_resource(graph, key, factory, use_max_workspace)
+    )
+
+    with (
+        patch.object(torch.npu, "is_current_stream_capturing", return_value=True),
+        patch.object(updatable_graph, "_ACTIVE_GRAPH", SimpleNamespace(get=lambda: graph)),
+    ):
+        first = impl._step_lengths(metadata, num_tokens=1)
+        second = impl._step_lengths(metadata, num_tokens=1)
+
+    assert second is first
+    assert metadata.qfa_int8_step_cache == {}
+    assert "lengths" in next(iter(graph.capture_resources.values()))
 
 
 @dataclass
@@ -102,10 +166,21 @@ class _Layer(torch.nn.Module):
         self.num_kv_heads = num_kv_heads
 
 
-def test_v_cache_scale_parameter_is_fp32():
+@pytest.mark.parametrize(
+    "cache_dtype,expected_impl", [("auto", AscendAttentionBackendImpl), ("int8", AscendQFA3Int8Impl)]
+)
+def test_qfa_recipe_selects_impl_without_replacing_backend(cache_dtype, expected_impl):
+    config = _config()
+    config.cache_config.cache_dtype = cache_dtype
+    config.quant_config = SimpleNamespace(enable_qfa_int8_quant=True)
     method = AscendQFAKVCacheAttentionMethod()
     layer = _Layer(4)
+    layer.attn_backend = AscendAttentionBackend
+    with patch("vllm_ascend.attention.attention_v1.get_current_vllm_config_or_none", return_value=config):
+        layer.impl = object.__new__(layer.attn_backend.get_impl_cls())
     method.create_weights(layer)
+    assert layer.attn_backend is AscendAttentionBackend
+    assert type(layer.impl) is expected_impl
     assert layer.v_cache_scale.dtype == torch.float32
 
 

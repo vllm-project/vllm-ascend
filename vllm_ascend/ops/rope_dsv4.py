@@ -113,6 +113,24 @@ class RopeDataProxy:
             return layer_result
 
 
+# DSpark produces all query tokens in one pass, using the first (one-based) draft slot.
+DSPARK_ROPE_DRAFT_INDEX = 1
+
+
+def get_dspark_rope_views(layer_names: Iterable[str], num_tokens: int) -> tuple[RopeDataProxy, RopeDataProxy]:
+    """Bind SWA metadata to the draft rows that the first query layer fills."""
+    data = {}
+    slot = DSPARK_ROPE_DRAFT_INDEX - 1
+    for name in layer_names:
+        if name.endswith(".swa_cache") and name not in _ROPE_STATE.layer_info:
+            name = f"{name.removesuffix('.swa_cache')}.attn"
+        key, _ = _ROPE_STATE.layer_info[name]
+        if key not in data:
+            cos, sin = _ROPE_STATE.spec_runtime_buffer[key]["default"]
+            data[key] = {"default": (cos[slot][:num_tokens], sin[slot][:num_tokens])}
+    return RopeDataProxy(data, is_cos=True), RopeDataProxy(data, is_cos=False)
+
+
 def get_cos_and_sin_dsa(
     positions: torch.Tensor | dict[str, torch.Tensor],
     use_cache: bool = False,
@@ -323,35 +341,29 @@ class ComplexExpRotaryEmbedding(nn.Module):
                 ).float()
             self.register_buffer("flashmla_rope_table", tables[config_key], persistent=False)
 
-        use_eagle = (
-            vllm_config is not None
-            and vllm_config.speculative_config is not None
-            and speculator_uses_target_hidden_states(vllm_config.speculative_config)
+        spec = vllm_config.speculative_config
+        num_draft_steps = (
+            spec.speculator_config.num_scheduled_spec_tokens
+            if spec is not None and speculator_uses_target_hidden_states(spec)
+            else 0
         )
-        num_speculative_tokens = vllm_config.speculative_config.num_speculative_tokens if use_eagle else None
-
-        if config_key not in _ROPE_STATE.runtime_buffer:
-            _ROPE_STATE.runtime_buffer[config_key] = {}
-            if num_speculative_tokens is not None:
-                _ROPE_STATE.spec_runtime_buffer[config_key] = {}
+        target_buffers = _ROPE_STATE.runtime_buffer.setdefault(config_key, {})
+        draft_buffers = _ROPE_STATE.spec_runtime_buffer.setdefault(config_key, {}) if num_draft_steps else {}
 
         target_device = current_platform.device_type
         max_batch_size = vllm_config.scheduler_config.max_num_batched_tokens
         for grp in rope_groups:
-            if grp not in _ROPE_STATE.runtime_buffer[config_key]:
-                buf_cos = torch.ones(max_batch_size, 1, 1, rotary_dim, dtype=torch.float32, device=target_device)
-                buf_sin = torch.zeros(max_batch_size, 1, 1, rotary_dim, dtype=torch.float32, device=target_device)
-                _ROPE_STATE.runtime_buffer[config_key][grp] = (buf_cos, buf_sin)
-                if num_speculative_tokens is not None:
-                    buf_cos = [
-                        torch.ones(max_batch_size, 1, 1, rotary_dim, dtype=torch.float32, device=target_device)
-                        for _ in range(num_speculative_tokens)
-                    ]
-                    buf_sin = [
-                        torch.zeros(max_batch_size, 1, 1, rotary_dim, dtype=torch.float32, device=target_device)
-                        for _ in range(num_speculative_tokens)
-                    ]
-                    _ROPE_STATE.spec_runtime_buffer[config_key][grp] = (buf_cos, buf_sin)
+            if grp not in target_buffers:
+                target_buffers[grp] = (
+                    torch.ones(max_batch_size, 1, 1, rotary_dim, dtype=torch.float32, device=target_device),
+                    torch.zeros(max_batch_size, 1, 1, rotary_dim, dtype=torch.float32, device=target_device),
+                )
+            if num_draft_steps and grp not in draft_buffers:
+                cos, sin = target_buffers[grp]
+                draft_buffers[grp] = (
+                    [torch.ones_like(cos) for _ in range(num_draft_steps)],
+                    [torch.zeros_like(sin) for _ in range(num_draft_steps)],
+                )
 
     @staticmethod
     def precompute_freqs_cis(

@@ -52,7 +52,11 @@ def test_qsa_v_scale_reload_replays_cache_write(monkeypatch):
         before = row.cpu()
         layer.attn.v_cache_scale.fill_(128)
         layer.process_weights_after_loading()
-        layer.mxfp_v_scale.refresh(kv_resident=True)
+        with pytest.raises(RuntimeError, match="Cannot change QSA MXFP V scales while the KV cache is resident"):
+            layer.mxfp_v_scale.refresh(kv_resident=True)
+        assert torch.all(cache[3].cpu() == 127)
+        layer.mxfp_v_scale.refresh(kv_resident=False)
+        layer.mxfp_v_scale.restore_cache()
         slots.fill_(1)
         graph.replay()
         replay = cache[1][0, 1].view(torch.uint8).cpu()

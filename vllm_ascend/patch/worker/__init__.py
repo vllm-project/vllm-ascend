@@ -29,6 +29,7 @@ if HAS_TRITON:
 
 import vllm_ascend.patch.worker.patch_distributed  # noqa
 import vllm_ascend.patch.worker.patch_dummy_weight  # noqa
+import vllm_ascend.patch.worker.patch_encoder_budget  # noqa
 import vllm_ascend.patch.worker.patch_mamba_utils  # noqa
 import vllm_ascend.patch.worker.patch_step3p5  # noqa
 
@@ -43,6 +44,7 @@ else:
 # the MRv1-only vllm_ascend.sample package, so there is no rejection sampler
 # left to rebind on Ascend.
 
+import vllm_ascend.patch.worker.patch_deepseek_mtp  # noqa
 import vllm_ascend.patch.worker.patch_deepseek_v2  # noqa
 
 import vllm_ascend.patch.worker.patch_fused_moe  # noqa

@@ -29,7 +29,7 @@ from vllm_ascend.ops import head_parallel
 def test_head_parallel_group_uses_global_model_config(
     tp, pcp, hc_sp, moe_sp, has_gdn, local_gdn, build_group, device_type, monkeypatch
 ):
-    build_group = build_group and device_type == AscendDeviceType.A3
+    build_group = build_group and device_type in (AscendDeviceType.A2, AscendDeviceType.A3)
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(
             tensor_parallel_size=tp,

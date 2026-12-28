@@ -1,0 +1,8 @@
+pr: 28073
+entries:
+  - category: feature
+    model: Mistral-5
+    hardware: [A5]
+    text: >-
+      Mistral 5 Nano and Flash can run with `PIECEWISE` or `FULL_AND_PIECEWISE`
+      when `VLLM_USE_BREAKABLE_CUDAGRAPH=1` is set. Disable prefix caching and speculation.
