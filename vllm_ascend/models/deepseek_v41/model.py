@@ -1646,7 +1646,16 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                         torch.device("npu", torch.npu.current_device()),
                     )
                     self.engram_dp_shared_memory = True
-                deep_ep_offload = should_use_deep_ep_host_offload(
+                hot_rows = get_ascend_config().engram_hot_rows
+                self._engram_shard_hot_rows = hot_rows is not None
+                if hot_rows is not None and (
+                    hot_rows.keys() != storage_dtypes.keys()
+                    or any(dtype != torch.float8_e4m3fn for dtype in storage_dtypes.values())
+                ):
+                    raise ValueError("engram_hot_rows requires every local Engram layer to use native MXFP8")
+                # Interleaved owners read global row IDs from one shared Host-UVA table.
+                # DeepEP instead partitions the backing table by row.
+                deep_ep_offload = hot_rows is None and should_use_deep_ep_host_offload(
                     vllm_config,
                     cpu_offload=cpu_offload,
                     dp_shared_memory=self.engram_dp_shared_memory,
@@ -1685,6 +1694,10 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                     if shared_pool_endpoint:
                         rollback.callback(rollback_shared_engram, embed.close_host_offload)
                     embed.bind_checkpoint(self.engram_weight_root, f"layers.{layer_id}.engram.embed.weight")
+                    if hot_rows is not None:
+                        embed.shard_hot_rows(
+                            head_sizes, vllm_config.parallel_config.data_parallel_size, hot_rows[layer_id]
+                        )
                     self.layers[layer_id].engram.embed_tokens = embed
             self.engram_hash = None
             self._engram_input_buffers = None
@@ -1744,12 +1757,15 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                     validate()
 
     def process_weights_after_loading(self) -> None:
-        """Publish row-sharded Engram tables into the DeepEP buffer."""
+        """Publish the loaded tables to DeepEP or initialize empty HBM shards."""
         if self._engram_edp_buffer is not None or not self.has_engram:
             return
         tables = tuple(self.layers[layer_id].engram.embed_tokens for layer_id in self.local_engram_layer_ids)
         row_tables = tuple(table for table in tables if getattr(table, "edp_row_sharded", False))
         if not row_tables:
+            for table in tables:
+                if getattr(table, "hot_row_slots", None):
+                    table.prepare_hot_rows()
             return
         if len(row_tables) != len(tables):
             raise RuntimeError("all local Engram layers must use the same EDP row-sharding mode")
@@ -1893,12 +1909,11 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         # A DP-sharded lookup is collective, so a replica that skips the hash
         # still has to reach it: it participates with no valid rows and no
         # history update (upstream's dummy_hashes branch). Shared host tables
-        # and one-sided DeepEP row-sharded fetches have no per-step collectives.
+        # skip collectives only when no interleaved HBM shards are active.
+        sharded_hot = getattr(self, "_engram_shard_hot_rows", False)
+        local_lookup = self.engram_dp_shared_memory and not sharded_hot
         participates = hashing or (
-            self.engram_hash is not None
-            and not row_sharded
-            and not self.engram_dp_shared_memory
-            and get_engram_dp_size() > 1
+            self.engram_hash is not None and not row_sharded and not local_lookup and get_engram_dp_size() > 1
         )
         # An idle DP rank can still execute a compiled gate on padded hidden
         # rows. Publish neutral packed rows and a blocked mask for that carrier.
@@ -1990,9 +2005,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
             # Row-sharded EDP tables fetch remote rows directly from DeepEP;
             # the ordinary head-sharded path still gathers hashes once for all
             # local layers.
-            gathered = (
-                hashes if row_sharded else gather_engram_hashes(hashes, dp_shared_memory=self.engram_dp_shared_memory)
-            )
+            gathered = hashes if row_sharded else gather_engram_hashes(hashes, dp_shared_memory=local_lookup)
             if len(layer_ids) != len(config.engram_layer_ids):
                 # Hash slots remain global; the reader batches only this stage's tables.
                 slots = [config.engram_layer_ids.index(layer_id) for layer_id in layer_ids]
@@ -2049,7 +2062,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                     batch_values = reader.lookup_layers(tables, gathered, cpu_hashes)
             for slot, (layer_id, table) in enumerate(zip(layer_ids, tables)):
                 lookup_options = {} if cpu_hashes is None else {"cpu_ids": cpu_hashes[:, slot]}
-                direct = output_buffers is not None and table.dp_size == 1 and table.tp_size == 1
+                direct = not sharded_hot and output_buffers is not None and table.dp_size == 1 and table.tp_size == 1
                 if direct:
                     target = output_buffers[layer_id]
                     count = hashes.shape[0]
