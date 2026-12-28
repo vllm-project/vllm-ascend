@@ -255,14 +255,15 @@ def _prepare_dflash_inputs_kernel(
 
     # Share one partition for both request tails. query_start_loc has
     # one extra terminal offset even when all request slots are live.
-    tail_begin, tail_count = _partition_work(max_num_reqs + 1 - num_reqs, global_worker_idx, total_workers)
+    tl.store(out_query_start_loc_ptr + max_num_reqs, last_query_end, mask=global_worker_idx == 0)
+    tail_begin, tail_count = _partition_work(max_num_reqs - num_reqs, global_worker_idx, total_workers)
     tail_begin += num_reqs
     tail_end = tail_begin + tail_count
     for i in range(tail_begin, tail_end, REQUEST_PADDING_BLOCK_SIZE):
         row = i + tl.arange(0, REQUEST_PADDING_BLOCK_SIZE)
         in_tail = row < tail_end
         tl.store(out_query_start_loc_ptr + row, last_query_end, mask=in_tail)
-        tl.store(out_seq_lens_ptr + row, 0, mask=in_tail & (row < max_num_reqs))
+        tl.store(out_seq_lens_ptr + row, 0, mask=in_tail)
 
     # Sample buffers: [num_reqs * steps, max_num_reqs * steps)
     sample_pad_start = num_reqs * num_speculative_steps
