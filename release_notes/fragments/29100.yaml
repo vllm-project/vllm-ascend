@@ -1,0 +1,12 @@
+pr: 29100
+entries:
+  - category: performance
+    text: >-
+      On x86_64 Linux hosts with `enable_cpu_binding` enabled (the default) and
+      at least 4 physical cores in the worker's CPU affinity mask, vLLM Ascend
+      now isolates the main worker thread onto primary logical cores while
+      moving CANN runtime housekeeping threads onto two dedicated physical
+      cores. This reduces host-side CPU and SMT sibling contention during
+      serving while respecting existing cgroup cpusets, `taskset` slices, and
+      NUMA bindings; set `{"enable_cpu_binding": false}` in
+      `--additional-config` to opt out.
