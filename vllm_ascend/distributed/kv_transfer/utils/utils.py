@@ -74,7 +74,9 @@ def remote_prefix_tokens(
         # No current hash covers the unproven draft. D may complete this
         # page during generation, but the imported draft stays private.
         proven = max(0, prefill_tokens - lookahead)
-        params["_ascend_mtp_cache_limit"] = max(local_tokens, proven // hash_block_size * hash_block_size)
+        limit = max(local_tokens, proven // hash_block_size * hash_block_size)
+        previous = params.get("_ascend_mtp_cache_limit")
+        params["_ascend_mtp_cache_limit"] = limit if previous is None else min(previous, limit)
         return count
 
     # The final recurrent state cannot rewind to an earlier checkpoint.

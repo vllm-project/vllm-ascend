@@ -16,14 +16,15 @@ def _verified_prefix(request: Request, scheduled: int, lookahead: int, page_size
     params = request.kv_transfer_params
     if not lookahead or not params:
         return scheduled
+    limit = params.get("_ascend_mtp_cache_limit")
     if params.get("_ascend_defer_mtp_tail_cache"):
-        # allocate_slots can cache a scheduled page before its proof has run.
+        # A retry can import a private tail after an earlier replay decision.
+        # Finishing the in-flight work cannot lift that publication limit.
         processed = request.num_computed_tokens - request.num_in_flight_tokens
-        limit = max(0, processed - lookahead)
-    else:
-        limit = params.get("_ascend_mtp_cache_limit")
-        if limit is None:
-            return scheduled
+        ready = max(0, processed - lookahead)
+        limit = ready if limit is None else min(limit, ready)
+    if limit is None:
+        return scheduled
     if scheduled <= limit:
         return scheduled
     # A publication limit is not a computed Mamba checkpoint. Passing a

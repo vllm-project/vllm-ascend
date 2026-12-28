@@ -259,6 +259,7 @@ def test_mtp_handoff_transfers_draft_history_without_changing_target_keys(monkey
         [[1, 2]],
         hashes,
         cache_tokens=cache_end,
+        handoff_id="test-handoff",
         draft_key_suffixes=suffixes,
         hash_lookahead=lookahead,
     )
@@ -291,6 +292,7 @@ def test_mtp_handoff_transfers_draft_history_without_changing_target_keys(monkey
         [[1, 2]],
         hashes,
         cache_tokens=cache_end,
+        handoff_id="test-handoff",
         draft_key_suffixes=suffixes,
         hash_lookahead=lookahead,
     )
@@ -374,7 +376,10 @@ def test_mtp_suffixes_cover_actual_lookahead_and_side_inputs():
     assert draft_key_suffixes(a, 4, 1) != draft_key_suffixes(b, 4, 1)
 
 
-@pytest.mark.parametrize("protocol", [POOL_PD_PROTOCOL, "ascend_shared_mtp_v1", "ascend_shared_mtp_softpin_v1"])
+@pytest.mark.parametrize(
+    "protocol",
+    [POOL_PD_PROTOCOL, "ascend_shared_mtp_v1", "ascend_shared_mtp_softpin_v1", "ascend_shared_mtp_softpin_v2"],
+)
 def test_mtp_handoff_rejects_incompatible_draft_keys(protocol):
     consumer = PoolPDScheduler(MagicMock(), transfer_mtp=True, mtp_tokens=3)
     req = request(
@@ -1388,3 +1393,48 @@ def test_preempted_pd_request_reads_lookup_layout_and_writes_producer_layout():
         )
     finally:
         common.close()
+
+
+@pytest.mark.parametrize("cache_end", [3, 4])
+def test_private_draft_belongs_to_one_handoff(monkeypatch, cache_end):
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(Event=MagicMock), raising=False)
+    backend = MemoryBackend()
+
+    def handoff(identity):
+        return PoolPDRequest(
+            identity,
+            cache_end + 1,
+            "same",
+            [[1]],
+            [b"h2"],
+            cache_tokens=cache_end,
+            draft_key_suffixes=[2],
+            hash_lookahead=1,
+            handoff_id=identity,
+            handoff_ttl_s=60,
+        )
+
+    for identity, marker in [("A", 11), ("B", 22)]:
+        for rank in range(2):
+            common, caches = transfer(backend, 2, rank, False, True, mtp=True)
+            for value in caches["draft.attn"]:
+                value.fill_(marker)
+            producer = PoolPDWorker(SimpleNamespace(shared_pool=common, tp_rank=rank, tp_size=2))
+            producer.handoff_store_tp = 4
+            metadata = PoolPDMetadata(step(), tails=[handoff(identity)])
+            producer.prepare(metadata)
+            producer.start_load(metadata)
+            producer.finish()
+
+    for rank in range(2):
+        common, dest = transfer(backend, 2, rank, False, False, mtp=True)
+        consumer = PoolPDWorker(SimpleNamespace(shared_pool=common, tp_rank=rank, tp_size=2))
+        consumer.handoff_store_tp = 4
+        for identity, marker in [("B", 22), ("A", 11)]:
+            consumer.start_load(PoolPDMetadata(step(), receives=[handoff(identity)]))
+            assert consumer.take_results().finished_recving == {identity}
+            for value in dest["draft.attn"]:
+                assert (value[2:4].transpose(0, 1).flatten(1, 2)[:, :cache_end] == marker).all()
+    assert not backend.soft_pins
+    with pytest.raises(ValueError, match="handoff ID"):
+        consumer._plans(handoff(None), tail_only=True, writing=True)
