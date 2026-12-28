@@ -147,6 +147,12 @@ These examples require the GLM-5.4 build packaged in the
 image for this experimental deployment. The standard source installation
 procedure does not reproduce these builds.
 
+On A2 and A3, GLM-5.4 automatically uses FlashInfer Ascend C QSMLA for eligible
+Loop attention with `--kv-cache-dtype int8` and a 128-token window. HiSparse
+uses this path for decode-only batches. If the installed FlashInfer package
+lacks the INT8 operator or the cache layout is unsupported, vLLM Ascend keeps
+using native sparse attention. No additional flag is required.
+
 ## 5 Online Service Deployment {: #5-online-service-deployment }
 
 ### 5.1 Single-Node Online Deployment

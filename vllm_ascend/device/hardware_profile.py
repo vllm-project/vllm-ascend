@@ -243,6 +243,8 @@ class HardwareCapability(Enum):
     GMM1_SITU_QUANT_MSD = auto()
     # Enable the custom QSFA route for GLM DSA packed INT8 attention.
     GLM_DSA_PACKED_INT8_QSFA = auto()
+    # FlashInfer Ascend C supports joint attention over two packed INT8 MLA caches.
+    GLM_INT8_QSMLA = auto()
 
 
 class WeightFormat(Enum):
@@ -500,6 +502,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                 HardwareCapability.RMS_NORM_CAST,
                 HardwareCapability.NPU_TOP_K_TOP_P,
                 HardwareCapability.QFA_INT8_PAGED_ATTENTION,
+                HardwareCapability.GLM_INT8_QSMLA,
                 # Atlas A2 provides the CANN MegaMoe operator for the INT
                 # quant paths (arch22 kernel, e.g.
                 # mega_moe_kernel_a2_bf16_w4a8.hpp). CANN_MEGAMOE_MXFP is
@@ -533,6 +536,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                 HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
                 HardwareCapability.FLASH_ATTN_NPU_3,
                 HardwareCapability.GLM_DSA_PACKED_INT8_QSFA,
+                HardwareCapability.GLM_INT8_QSMLA,
                 HardwareCapability.FUSED_CATEGORICAL_SAMPLING,
                 HardwareCapability.MOE_DISPATCH_EXTRA_ARGS,
                 HardwareCapability.NPU_TOP_K_TOP_P,

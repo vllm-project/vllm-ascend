@@ -24,7 +24,7 @@ from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE, PreprocessType, merg
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.c8 import compact_c8_indices
-from vllm_ascend.models.glm54 import catlass
+from vllm_ascend.models.glm54 import catlass, qsmla
 from vllm_ascend.models.glm54.quantization import Glm54MXFP8IndexerProjection, Glm54MXFP8KVProjection
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
 
@@ -238,9 +238,33 @@ class Glm54SFAImpl(_Glm54SFAMixin):
         count = window_metadata.num_actual_tokens
         q_latent, q_rope = self._preprocess_window(hidden_states[:count], window_cache, window_metadata)
         self._prefetch_o_proj_in_preprocess()
+        latent = self._attend_window(
+            q_latent, q_rope, main_cache, window_cache, main_metadata, window_metadata, window_size
+        )
+        self._finalize_o_proj(self._v_up_proj(latent), output[:count])
+        output[count:].zero_()
+        return output
+
+    def _attend_window(self, q_latent, q_rope, main_cache, window_cache, main_metadata, window_metadata, window_size):
         indices = _loop_indices.get() or _LoopIndices()
         selected, local = indices.get(self, window_metadata, window_size)
-        packed_query = torch.cat((q_latent, q_rope), dim=-1) if self.uses_packed_sfa_main_cache else None
+        packed_query = None
+        if self.uses_packed_sfa_main_cache:
+            if main_cache[0].dtype == torch.int8:
+                latent = qsmla.try_window(
+                    self,
+                    q_latent,
+                    q_rope,
+                    selected,
+                    main_cache[0],
+                    window_cache[0],
+                    main_metadata,
+                    window_metadata,
+                    window_size,
+                )
+                if latent is not None:
+                    return latent
+            packed_query = torch.cat((q_latent, q_rope), dim=-1)
 
         def attend_bank(cache, indices, metadata):
             return DeviceOperator.execute_sparse_flash_attention_process(
@@ -259,10 +283,7 @@ class Glm54SFAImpl(_Glm54SFAMixin):
 
         first = attend_bank(main_cache, selected, main_metadata)
         window = attend_bank(window_cache, local, window_metadata)
-        latent = _merge_banks(first, window, window_metadata.cum_query_lens)
-        self._finalize_o_proj(self._v_up_proj(latent), output[:count])
-        output[count:].zero_()
-        return output
+        return _merge_banks(first, window, window_metadata.cum_query_lens)
 
 
 class Glm54HiSparseIndexerMetadataBuilder(_Glm54RoPEMixin, AscendHiSparseIndexerMetadataBuilder):
@@ -292,6 +313,7 @@ class Glm54HiSparseSFABackend(Glm54SFABackend):
 class Glm54HiSparseImpl(_Glm54SFAMixin, AscendHiSparseImpl):
     has_kv_reuse_cache = False
     _loop_decode_kv: tuple[torch.Tensor, torch.Tensor, bool] | None = None
+    _int8_qsmla_op: Callable | None = None
     _qsfa_op: Callable | None = None
     _qsfa_gather: catlass.QSFAGather | None = None
     _qsmla_csa_op: Callable | None = None
@@ -314,14 +336,15 @@ class Glm54HiSparseImpl(_Glm54SFAMixin, AscendHiSparseImpl):
 
     def forward(self, layer_name, hidden_states, kv_cache, attn_metadata, output=None):
         self._loop_decode_kv = None
+        self._int8_qsmla_op = qsmla.decode_op(self, attn_metadata)
         if (
-            (self._qsfa_op is not None or self._qsfa_gather is not None)
+            (self._int8_qsmla_op is not None or self._qsfa_op is not None or self._qsfa_gather is not None)
             and attn_metadata is not None
             and self.index_group_index == 0
             and attn_metadata.c8_overlap
             and (self._qsfa_gather is None or attn_metadata.num_prefills)
         ):
-            # Paged QSFA needs a completed refill. Only pure decode can consume the leader's overlap plan.
+            # Paged kernels need a completed refill. Only FP8 Gather can consume the leader's plan.
             attn_metadata = copy(attn_metadata)
             attn_metadata.c8_overlap = False
         return super().forward(layer_name, hidden_states, kv_cache, attn_metadata, output)
@@ -340,6 +363,11 @@ class Glm54HiSparseImpl(_Glm54SFAMixin, AscendHiSparseImpl):
         # Only C8 decode supplies lengths. Staged prefill can follow in the same batch.
         if self.has_kv_reuse_cache and lengths is not None:
             self._loop_decode_kv = (packed_cache, physical_topk, indices_are_mapped)
+        if self._int8_qsmla_op is not None and lengths is not None and overlap_inputs is None:
+            selection = (packed_cache, physical_topk, indices_are_mapped)
+            result = qsmla.try_decode(self._int8_qsmla_op, query, query_rope, selection, self.scale)
+            if result is not None:
+                return result
         if overlap_inputs is not None and self._qsfa_gather is not None and indices_are_mapped:
             plan, host = overlap_inputs
             result = self._qsfa_gather(query, query_rope, packed_cache, physical_topk, plan, host, self.scale)

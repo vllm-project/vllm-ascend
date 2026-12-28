@@ -146,10 +146,10 @@ class QSFAGather:
         return out.clone(memory_format=torch.contiguous_format)
 
 
-def _history_pages(q, cache, slots, slots_are_mapped):
+def _history_pages(q, cache, slots, slots_are_mapped, *, dtype=torch.float8_e4m3fn):
     if (
         cache.device != q.device
-        or cache.dtype != torch.float8_e4m3fn
+        or cache.dtype != dtype
         or cache.ndim != 3
         or cache.shape[-1] != C8_ROW_BYTES
         or slots.device != q.device
@@ -236,7 +236,7 @@ def try_qsfa_prefill(qsfa_kernel, q, rope, kv, table, logical, metadata, scale):
     return out[:, : q.shape[1]].contiguous()
 
 
-def _window_pages(metadata, table, tokens):
+def _window_pages(metadata, table, tokens, *, rebase_first_page=False):
     starts, lengths = metadata.query_start_loc, metadata.seq_lens
     requests = metadata.req_id_per_token[:tokens]
     rows = torch.arange(tokens, device=table.device, dtype=torch.int32)
@@ -249,11 +249,15 @@ def _window_pages(metadata, table, tokens):
 
     # A 128-token causal window spans at most two pages. The caller has
     # already scaled the window table for interleaved physical pages.
-    page = positions // _PAGE_SIZE
-    logical = torch.stack((page - 1, page), dim=1)
+    first = positions // _PAGE_SIZE - 1
+    if rebase_first_page:
+        # Ascend C reads all pages in the visible interval. Start at page zero
+        # for short sequences so the visible prefix never points to a hole.
+        first = first.clamp_min(0)
+    logical = torch.stack((first, first + 1), dim=1)
     physical = table[safe_request_ids[:, None], logical.clamp(0, table.shape[1] - 1)]
     physical.masked_fill_((logical < 0) | (logical >= table.shape[1]) | ~valid_rows[:, None], -1)
-    ends = (positions.remainder(_PAGE_SIZE) + _PAGE_SIZE + 1).masked_fill_(~valid_rows, 0)
+    ends = (positions - first * _PAGE_SIZE + 1).masked_fill_(~valid_rows, 0)
     return physical, ends, valid_rows
 
 

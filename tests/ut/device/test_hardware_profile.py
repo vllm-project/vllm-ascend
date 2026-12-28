@@ -70,6 +70,7 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.NPU_TOP_K_TOP_P,
         HardwareCapability.FLASH_ATTN_NPU_3,
         HardwareCapability.QFA_INT8_PAGED_ATTENTION,
+        HardwareCapability.GLM_INT8_QSMLA,
         HardwareCapability.FUSED_CATEGORICAL_SAMPLING,
     },
     AscendDeviceType.A3: _STANDARD_CAPABILITIES
@@ -93,6 +94,7 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.RMS_NORM_CAST,
         HardwareCapability.FLASH_ATTN_NPU_3,
         HardwareCapability.GLM_DSA_PACKED_INT8_QSFA,
+        HardwareCapability.GLM_INT8_QSMLA,
         HardwareCapability.QFA_INT8_PAGED_ATTENTION,
         HardwareCapability.MOE_DISPATCH_EXTRA_ARGS,
         HardwareCapability.NPU_TOP_K_TOP_P,
