@@ -296,6 +296,44 @@ class TestMistral5Nano(unittest.TestCase):
             gdn_checkpoint.initialize_gdn_checkpoints(layer)
         return gdn_checkpoint
 
+    def test_prefix_caching_leaves_prefill_splits_to_the_scheduler(self):
+        attention = self._import_nano("attention")
+        config = SimpleNamespace(
+            model_config=SimpleNamespace(enforce_eager=True),
+            compilation_config=CompilationConfig(),
+            cache_config=CacheConfig(enable_prefix_caching=True),
+            parallel_config=ParallelConfig(tensor_parallel_size=1, distributed_executor_backend="mp"),
+            speculative_config=None,
+        )
+        Mistral5NanoConfig.verify_and_update_config(config)
+        self.assertEqual(config.cache_config.mamba_ssm_cache_dtype, "float32")
+        # Every prefill chunk length is exact, so Mistral 5 asks for no chunk
+        # alignment. Without the opt-in flag it takes no internal checkpoint
+        # either: a prefill then stores its state only at the end of its chunk,
+        # and the scheduler has to keep splitting prompts on block boundaries.
+        self.assertEqual(attention.NanoGDP.get_prefill_chunk_alignment(SimpleNamespace()), 1)
+        layer = self._gdp_layer_stub(config.cache_config)
+        self._initialize_checkpoints(layer, enabled=False)
+        self.assertIsNone(attention.NanoGDP.get_cache_checkpoint_alignment(layer))
+        self.assertFalse(getattr(layer, "_ascend_internal_checkpoint_enabled", False))
+        # Prefix caching and native MTP are accepted together; speculation
+        # keeps the checks the shared hook already applies.
+        config.model_config.hf_text_config = SimpleNamespace(hidden_size=3072)
+        config.speculative_config = SimpleNamespace(
+            method="mtp",
+            num_speculative_tokens=2,
+            draft_model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="mistral5_mtp")),
+        )
+        Mistral5NanoConfig.verify_and_update_config(config)
+        # Flash shares the cache path, so prefix caching reaches it too, but it
+        # keeps rejecting speculation.
+        config.model_config.hf_text_config.hidden_size = 5632
+        with self.assertRaisesRegex(ValueError, "Flash requires speculation disabled"):
+            Mistral5NanoConfig.verify_and_update_config(config)
+        config.speculative_config = None
+        Mistral5NanoConfig.verify_and_update_config(config)
+        self.assertTrue(config.cache_config.enable_prefix_caching)
+
     def test_gdp_checkpoints_snapshot_padded_values_and_store_cache_rows(self):
         attention = self._import_nano("attention")
         layer = self._gdp_layer_stub(CacheConfig(enable_prefix_caching=True))

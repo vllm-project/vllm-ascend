@@ -46,8 +46,6 @@ class Mistral5NanoConfig(VerifyAndUpdateConfig):
     def verify_and_update_config(vllm_config):
         cache = vllm_config.cache_config
         parallel = vllm_config.parallel_config
-        if cache.enable_prefix_caching:
-            raise ValueError("Mistral 5 requires --no-enable-prefix-caching")
         spec = vllm_config.speculative_config
         if spec is not None:
             if vllm_config.model_config.hf_text_config.hidden_size != 3072:
