@@ -603,8 +603,8 @@ presets:
     variants: [ascend_w8a8c8]
     default: true
     description: >-
-      For all three points, change engine_id to "1" on P1 and "3" on D1 before launch.
-      Keep "0" on P0 and "2" on D0.
+      For all three points, keep the generated engine_id values of "0" on P0 and P1
+      and "2" on D0 and D1.
     router_port: 8000
     source:
       href: https://github.com/vllm-project/vllm-ascend/blob/ce59f5c5777074c25d0ed974e6c08d40a7748f50/docs/source/tutorials/models/GLM5.2.md#L1719-L2287
@@ -728,14 +728,9 @@ presets:
               --additional-config: {enable_fused_mc2: 2}
     runbook: |
       Run the proxy on a separate host. Send requests to port 8000 with
-      model name `glm5`. The generated commands share an `engine_id` within each role.
-      Save the P1 and D1 commands as `p1.sh` and `d1.sh`. Apply these edits to
-      `--kv-transfer-config` and launch the resulting scripts on their respective hosts.
-
-      ```sh
-      sed 's/"engine_id":"0"/"engine_id":"1"/' p1.sh > p1-ready.sh
-      sed 's/"engine_id":"2"/"engine_id":"3"/' d1.sh > d1-ready.sh
-      ```
+      model name `glm5`. For all three points, keep the generated `engine_id`
+      in `--kv-transfer-config`. The Prefill instance uses `"0"` on P0 and P1,
+      and the Decode instance uses `"2"` on D0 and D1.
 
       The standard point uses graph mode and asynchronous EPLB on Prefill.
       The [4K point](https://github.com/vllm-project/vllm-ascend/blob/ce59f5c5777074c25d0ed974e6c08d40a7748f50/docs/source/tutorials/models/GLM5.2.md#L6345-L6354)
@@ -751,8 +746,8 @@ presets:
     variants: [ascend_w8a8c8_mxfp8]
     default: true
     description: >-
-      For 135K, use engine_id "0" on P0 and "1" on P1.
-      For 1M, keep the generated IDs.
+      Keep the generated engine_id values for both points.
+      At 135K, P0 and P1 share "0".
     router_port: 8000
     source:
       href: https://github.com/vllm-project/vllm-ascend/blob/f53980a6ee6220a9273a72da39e4889b1d58318e/docs/source/tutorials/models/GLM5.2.md#L868-L1462
@@ -875,12 +870,8 @@ presets:
       Register only P0 on port 8000 for Prefill. P1 runs headless.
       Decode uses eight DP ranks on each of D0 and D1.
 
-      The generated Prefill commands share an `engine_id`. Keep "0" on P0.
-      Save the P1 command as `p1.sh` and set its ID to "1" before launch.
-
-      ```sh
-      sed 's/"engine_id":"0"/"engine_id":"1"/' p1.sh > p1-ready.sh
-      ```
+      At 135K, keep the generated `engine_id` in `--kv-transfer-config`.
+      Both Prefill hosts use `"0"`, and both Decode hosts use `"3"`.
 
       At [1M](https://github.com/vllm-project/vllm-ascend/blob/ce59f5c5777074c25d0ed974e6c08d40a7748f50/docs/source/tutorials/models/GLM5.2.md#L4532-L5105),
       keep the generated IDs. The proxy runs on a separate host and routes
