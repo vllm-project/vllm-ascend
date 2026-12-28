@@ -1,0 +1,4 @@
+pr: 29128
+entries:
+  - category: bugfix
+    text: Multi-step speculative decoding with Model Runner V2 now excludes rejected tokens from draft attention lengths on GQA and MLA paths that use CPU lengths. No configuration changes are required.
