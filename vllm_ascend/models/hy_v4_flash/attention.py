@@ -393,7 +393,6 @@ class FlashIndexPool(nn.Module):
             HAS_TRITON
             and _supports_eager_indexpool(self)
             and (raw.dtype == torch.bfloat16 or (group_map is not None and raw.dtype == torch.float32))
-            and raw.device.type == "npu"
             and self.key_norm.weight.dtype == torch.float32
             and self.key_norm.weight.is_contiguous()
             and 128 <= raw.shape[0] <= 1024
