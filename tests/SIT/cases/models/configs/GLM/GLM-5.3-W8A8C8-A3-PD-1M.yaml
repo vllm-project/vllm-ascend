@@ -157,7 +157,7 @@ templates:
       - "--decode-context-parallel-size"
       - "16"
       - "--additional-config"
-      - '{"enable_fused_mc2": 2, "enable_flashcomm1": false, "enable_shared_expert_dp": true}'
+      - '{"enable_fused_mc2": 2, "enable_flashcomm1": true, "enable_shared_expert_dp": true}'
       - "--speculative-config"
       - '{"num_speculative_tokens": 1, "method": "mtp", "enforce_eager": true}'
       - "--kv-transfer-config"
@@ -225,7 +225,7 @@ templates:
       - "--decode-context-parallel-size"
       - "16"
       - "--additional-config"
-      - '{"enable_fused_mc2": 2, "enable_flashcomm1": false, "enable_shared_expert_dp": true}'
+      - '{"enable_fused_mc2": 2, "enable_flashcomm1": true, "enable_shared_expert_dp": true}'
       - "--speculative-config"
       - '{"num_speculative_tokens": 1, "method": "mtp", "enforce_eager": true}'
       - "--kv-transfer-config"
