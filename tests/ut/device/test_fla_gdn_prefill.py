@@ -23,7 +23,8 @@ kernel, verifying the optimized parameter contract:
 * q/k normalization is delegated to the kernel (use_qk_l2norm_in_kernel=True);
 * beta arrives already sigmoided from fused_gdn_gating, so the kernel must not
   apply it again (use_beta_sigmoid_in_kernel=False);
-* the recurrent state keeps its [N, Hv, Dk, Dv] layout (state_v_first=True);
+* the recurrent state is passed to the kernel as [N, Hv, Dk, Dv] (state_v_first=False)
+  and returned to callers in V-first [N, Hv, Dv, Dk] layout;
 * use_exp2=False, disable_recompute=False for the A2/A3 optimized path.
 """
 
@@ -46,12 +47,26 @@ STATE_SLOTS = 2
 CHUNK64_INDICES = (0, 0, 1, 0)
 
 
-def make_meta(cu_seqlens=(0, 32, 64), keep_meta=None, cu_seqlens_kern=None):
+def _build_chunk64_indices(cu_seqlens: tuple[int, ...]) -> tuple[int, ...]:
+    indices: list[int] = []
+    for seq_idx in range(len(cu_seqlens) - 1):
+        seg_len = cu_seqlens[seq_idx + 1] - cu_seqlens[seq_idx]
+        if seg_len <= 0:
+            continue
+        for chunk_idx in range((seg_len + 63) // 64):
+            indices.extend((seq_idx, chunk_idx))
+    return tuple(indices)
+
+
+def make_meta(cu_seqlens=(0, 32, 64), keep_meta=None, cu_seqlens_kern=None, chunk_indices=None):
     """Build the subset of GDNChunkedPrefillMetadata the adaptor reads."""
+    effective = cu_seqlens_kern if cu_seqlens_kern is not None else cu_seqlens
+    if chunk_indices is None:
+        chunk_indices = _build_chunk64_indices(effective)
     return SimpleNamespace(
         cu_seqlens_host=cu_seqlens,
         cu_seqlens_kern=cu_seqlens_kern,
-        chunk_indices_chunk64_host=CHUNK64_INDICES,
+        chunk_indices_chunk64_host=chunk_indices,
         keep_meta=keep_meta,
     )
 
@@ -89,7 +104,7 @@ class TestFlaGdnPrefillAdaptor(TestCase):
             calls.append({"q": q_in, "k": k_in, "v": v_in, "g": g_in, "beta": beta_in, **kwargs})
             return torch.zeros_like(q_in), torch.zeros_like(state)
 
-        BaseDeviceAdaptor.fla_gdn_prefill(q, k, v, g, beta, state, 0.125, make_meta(), fused_fwd)
+        BaseDeviceAdaptor.fla_gdn_prefill(q, k, v, g, beta, state, 0.125, make_meta(cu_seqlens=(0, 512)), fused_fwd)
         call = calls[0]
 
         self.assertEqual(call["chunk_size"], 64)
@@ -99,7 +114,7 @@ class TestFlaGdnPrefillAdaptor(TestCase):
         # kernel would double-sigmoid the values.
         self.assertFalse(call["use_beta_sigmoid_in_kernel"])
         self.assertFalse(call["disable_recompute"])
-        self.assertTrue(call["state_v_first"])
+        self.assertFalse(call["state_v_first"])
         self.assertFalse(call["allow_neg_eigval"])
         self.assertTrue(call["output_final_state"])
         self.assertEqual(call["layout"], "BSND")
@@ -157,25 +172,33 @@ class TestFlaGdnPrefillAdaptor(TestCase):
         self.assertEqual(calls[0]["layout"], "BSND")
 
     # ------------------------------------------------------------------ #
-    # 3. State passthrough: state_v_first=True, no transpose, no copy.   #
+    # 3. Boundary states: transpose into (K, V) and back to caller layout.#
     # ------------------------------------------------------------------ #
-    def test_recurrent_state_is_passed_through_untransposed(self):
-        """initial_state must reach the kernel as-is (state_v_first=True)."""
+    def test_boundary_state_is_transposed_to_and_from_v_first_false(self):
+        """initial_state reaches the kernel in (K, V) and comes back in (V, K)."""
         from vllm_ascend.device.device_op import BaseDeviceAdaptor
 
-        state = make_state(fill=7.0)
-        original_ptr = state.data_ptr()
-
+        state = (
+            torch.arange(STATE_SLOTS * HV * HEAD_DIM * HEAD_DIM)
+            .reshape(STATE_SLOTS, HV, HEAD_DIM, HEAD_DIM)
+            .to(torch.bfloat16)
+        )
+        original_state = state.clone()
         calls = []
 
         def fused_fwd(q_in, k_in, v_in, g_in, beta_in, **kwargs):
             calls.append(kwargs)
-            self.assertEqual(kwargs["initial_state"].data_ptr(), original_ptr)
             return torch.zeros_like(q_in), kwargs["initial_state"].clone()
 
         q, k, v, g, beta = make_inputs()
-        output, final = BaseDeviceAdaptor.fla_gdn_prefill(q, k, v, g, beta, state, 0.125, make_meta(), fused_fwd)
-        self.assertTrue(torch.equal(final, state))
+        output, final = BaseDeviceAdaptor.fla_gdn_prefill(
+            q, k, v, g, beta, state, 0.125, make_meta(cu_seqlens=(0, 512)), fused_fwd
+        )
+        self.assertFalse(calls[0]["state_v_first"])
+        self.assertTrue(calls[0]["initial_state"].is_contiguous())
+        torch.testing.assert_close(calls[0]["initial_state"], state.transpose(-2, -1))
+        torch.testing.assert_close(final, state)
+        torch.testing.assert_close(state, original_state)
 
     # ------------------------------------------------------------------ #
     # 4. keep_meta: scatter kept segments, preserve empty ones.           #
@@ -186,11 +209,14 @@ class TestFlaGdnPrefillAdaptor(TestCase):
 
         keep = torch.tensor([False, True, False, True, False])
         meta = make_meta(
-            cu_seqlens=(0, 0, 33, 33, 98, 98),
+            cu_seqlens=(0, 0, 256, 256, 768, 768),
             keep_meta=keep,
-            cu_seqlens_kern=(0, 33, 98),
+            cu_seqlens_kern=(0, 256, 768),
         )
-        state = make_state(slots=5, fill=3.0)
+        # Use non-uniform rectangular [N, Hv, Dv, Dk] states so removing either
+        # masked transpose fails on shape or values.
+        hv, dv, dk = 2, 4, 6
+        state = torch.arange(5 * hv * dv * dk, dtype=torch.float32).reshape(5, hv, dv, dk)
         original_state = state.clone()
 
         tokens = 98
@@ -200,20 +226,22 @@ class TestFlaGdnPrefillAdaptor(TestCase):
         gate = torch.randn(BATCH, tokens, HV, HEAD_DIM, dtype=torch.bfloat16)
         raw_beta = torch.randn(BATCH, tokens, HV, dtype=torch.bfloat16)
 
-        kernel_final = torch.full_like(state[[1, 3]], 99.0)
+        kernel_final = (torch.arange(2 * hv * dk * dv, dtype=torch.float32) + 1000.0).reshape(2, hv, dk, dv)
 
         def fused_fwd(q_in, k_in, v_in, g_in, beta_in, **kwargs):
-            self.assertEqual(kwargs["cu_seqlens"], (0, 33, 98))
-            self.assertEqual(kwargs["initial_state"].shape[0], 2)
-            torch.testing.assert_close(kwargs["initial_state"], original_state[[1, 3]])
+            self.assertEqual(kwargs["cu_seqlens"], (0, 256, 768))
+            self.assertFalse(kwargs["state_v_first"])
+            self.assertEqual(kwargs["initial_state"].shape, (2, hv, dk, dv))
+            torch.testing.assert_close(kwargs["initial_state"], original_state[[1, 3]].transpose(-2, -1))
             return torch.zeros_like(q_in), kernel_final
 
         output, final = BaseDeviceAdaptor.fla_gdn_prefill(q, k, v, gate, raw_beta, state, 0.125, meta, fused_fwd)
 
         expected = original_state.clone()
-        expected[[1, 3]] = 99.0
+        expected[[1, 3]] = kernel_final.transpose(-2, -1)
         torch.testing.assert_close(final, expected)
-        torch.testing.assert_close(final[~keep], state[~keep])
+        torch.testing.assert_close(final[~keep], original_state[~keep])
+        torch.testing.assert_close(state, original_state)
 
     # ------------------------------------------------------------------ #
     # 5. Dtype casting: g → float32, beta → v.dtype.                     #
@@ -314,6 +342,7 @@ class TestFlaGdnPrefillAdaptor(TestCase):
             for actual in (q, k, v):
                 self.assertTrue(actual.is_contiguous())
             torch.testing.assert_close(beta, raw_beta)
+            self.assertTrue(kwargs["state_v_first"])
             torch.testing.assert_close(kwargs["initial_state"], original_state[[1, 3]])
             self.assertEqual(kwargs["cu_seqlens"], (0, 33, 98))
             return qkv.clone(), kwargs["initial_state"] + 1000
@@ -324,6 +353,29 @@ class TestFlaGdnPrefillAdaptor(TestCase):
         torch.testing.assert_close(output, qkv)
         torch.testing.assert_close(final, expected_state)
         torch.testing.assert_close(state, original_state)
+
+    def test_short_prefill_keeps_state_v_first_true(self):
+        """Short prefills (<8 chunks or <=2 chunks/seq) avoid boundary transposes."""
+        from vllm_ascend.device.device_op import BaseDeviceAdaptor
+
+        state = (
+            torch.arange(STATE_SLOTS * HV * HEAD_DIM * HEAD_DIM)
+            .reshape(STATE_SLOTS, HV, HEAD_DIM, HEAD_DIM)
+            .to(torch.bfloat16)
+        )
+        calls: list[dict[str, Any]] = []
+
+        def fused_fwd(q_in, k_in, v_in, g_in, beta_in, **kwargs):
+            calls.append(kwargs)
+            return torch.zeros_like(q_in), kwargs["initial_state"].clone()
+
+        q, k, v, g, beta = make_inputs()
+        _, final = BaseDeviceAdaptor.fla_gdn_prefill(
+            q, k, v, g, beta, state, 0.125, make_meta(cu_seqlens=(0, 32, 64)), fused_fwd
+        )
+        self.assertTrue(calls[0]["state_v_first"])
+        torch.testing.assert_close(calls[0]["initial_state"], state)
+        torch.testing.assert_close(final, state)
 
 
 if __name__ == "__main__":
