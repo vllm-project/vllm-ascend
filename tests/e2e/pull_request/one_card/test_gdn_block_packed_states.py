@@ -9,9 +9,9 @@ from fla_npu.ops.ascendc import recurrent_gated_delta_rule as native_recurrent_g
 from vllm.third_party.flash_linear_attention.ops.fused_recurrent import fused_recurrent_gated_delta_rule
 
 from vllm_ascend.attention.gdn_attn_builder import _build_actual_seq_lengths
-from vllm_ascend.models.qwen4_exp.cache_config import make_slab_view
 from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varlen
 from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
+from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
 
 
 @pytest.fixture
@@ -26,21 +26,11 @@ def states(request):
     ssm_bytes = 12 * 128 * 128 * torch.empty((), dtype=state_dtype).element_size()
     stride = 896 * 1024
     backing = torch.full((num_blocks * stride,), 90, dtype=torch.int8, device=device)
-    conv = make_slab_view(
+    conv, ssm = create_cache_component_views(
         backing,
-        dtype=torch.bfloat16,
-        num_blocks=num_blocks,
-        item_shape=(state_len, 2560),
-        storage_offset=0,
-        block_stride=stride,
-    )
-    ssm = make_slab_view(
-        backing,
-        dtype=state_dtype,
-        num_blocks=num_blocks,
-        item_shape=(12, 128, 128),
-        storage_offset=conv_bytes,
-        block_stride=stride,
+        ((num_blocks, state_len, 2560), (num_blocks, 12, 128, 128)),
+        (torch.bfloat16, state_dtype),
+        stride,
     )
     conv.copy_(torch.randn(conv.shape, device=device, dtype=conv.dtype) * 0.01)
     ssm.copy_(torch.randn(ssm.shape, device=device, dtype=ssm.dtype) * 0.01)
