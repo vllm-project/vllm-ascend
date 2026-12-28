@@ -70,8 +70,10 @@ def qsa_gbsa_attention(
     if p_scale is not None:
         if k_scale is not None and k_scale.ndim == 4 and k_scale.shape[-1] == 1:
             k_scale = k_scale.squeeze(-1)
-        if query.dtype != torch.bfloat16 or key_cache.dtype != torch.int8 or value_cache.dtype != torch.int8:
-            raise ValueError("QSA INT8 GBSA requires BF16 query and INT8 K/V cache")
+        if query.dtype not in (torch.float16, torch.bfloat16) or output.dtype not in (torch.float16, torch.bfloat16):
+            raise ValueError("QSA INT8 GBSA requires FP16/BF16 query and output")
+        if key_cache.dtype != torch.int8 or value_cache.dtype != torch.int8:
+            raise ValueError("QSA INT8 GBSA requires INT8 K/V cache")
         if (
             k_scale is None
             or k_scale.shape != (key_cache.shape[0], num_kv_heads, GBSA_PAGE_SIZE)
