@@ -295,7 +295,8 @@ def test_pcp_tail_skip_compact_and_floor(state, monkeypatch, q, seq, veto, expec
         torch.zeros(n_seg, dtype=torch.int32),
         pcp_ctx,
     )
-    build_pcp, seen = Mock(return_value=object()), {}
+    build_pcp = Mock(return_value=object())
+    seen: dict[str, Any] = {}
     monkeypatch.setattr(state, "_build_replay_pcp_context", build_pcp)
     if expect_kept is None and expect_floor is not None:
         monkeypatch.setattr(replay_mod, "get_cos_and_sin_dsa", lambda pos, use_cache=False: (pos, pos))
