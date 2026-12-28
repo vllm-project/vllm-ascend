@@ -1152,15 +1152,22 @@ class AscendEplbState(_eplb_state.EplbState):
                     time.sleep(0.001)
 
     def _all_ranks_result_ready(self, model_state: Any) -> bool:
-        """Pipeline readiness reduction behind one foreground iteration."""
+        """Use the upstream error vote under FT and pipeline readiness otherwise."""
         self.raise_if_close_failed()
-        _raise_if_async_worker_stopped(self)
+        ft = getattr(getattr(self, "parallel_config", None), "enable_fault_tolerance", False)
+        # Core records fatal errors before worker exit. A local exception here
+        # would skip the FT vote and strand peers. HIXL must still fail closed.
+        if not ft or self._hixl_session is not None:
+            _raise_if_async_worker_stopped(self)
         model_state._eplb_migration_span_steps = getattr(model_state, "_eplb_migration_span_steps", 0) + 1
-        group = get_ep_group().cpu_group
-        if group.size() <= 1:
-            ready = model_state.pending_result is not None
+        if ft:
+            ready = super()._all_ranks_result_ready(model_state)
         else:
-            ready = self._poll_pipelined_readiness(model_state, group)
+            group = get_ep_group().cpu_group
+            if group.size() <= 1:
+                ready = model_state.pending_result is not None
+            else:
+                ready = self._poll_pipelined_readiness(model_state, group)
         if not ready:
             model_state._eplb_migration_deferred_steps = getattr(model_state, "_eplb_migration_deferred_steps", 0) + 1
         return ready
