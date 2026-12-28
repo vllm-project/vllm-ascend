@@ -1,0 +1,7 @@
+pr: 28941
+entries:
+  - category: feature
+    text: >-
+      `--load-format bigtensorloader` is now accepted together with Ascend
+      Engram configuration; the combination was previously rejected at
+      startup validation.
