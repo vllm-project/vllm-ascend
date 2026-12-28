@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from vllm.config import VllmConfig
 from vllm.logger import logger
+from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
@@ -445,10 +446,44 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
         if self.need_mamba_block_aligned_split and self._draft_slots:
             capacity = self.scheduler_config.max_num_batched_tokens - self._draft_slots
             if capacity < self.cache_config.block_size <= self.max_num_scheduled_tokens:
-                # TODO(upstream): Remove this cap once vLLM's Mamba splitter accounts for draft slots.
-                # Keep the full token budget for queue traversal so KV-only loads can still start.
+                # TODO(upstream): Cap the Mamba split budget because the upstream
+                # splitter ignores draft slots. Remove when supported versions include
+                # vllm-project/vllm#70958 and both split calls pass max_request_tokens.
+                # Keep the full queue budget so KV-only loads can still start.
                 self._original_token_budget = self.max_num_scheduled_tokens
                 self.max_num_scheduled_tokens = capacity
+
+    def _reject_unchunked_mm_for_draft_slots(
+        self,
+        request: Request,
+        num_computed_tokens: int,
+        max_request_tokens: int,
+    ) -> None:
+        # TODO(upstream): The encoder planner retries unchunked MM spans
+        # that draft slots prevent from fitting even in an empty batch.
+        # Reject only that capacity gap until supported versions handle it
+        # upstream (vllm-project/vllm#70112).
+        if not self._draft_slots or self.is_encoder_decoder or not self.scheduler_config.disable_chunked_mm_input:
+            return
+        if not request.mm_features or request.request_id in self.encoder_cache_mismatch_reqs:
+            return
+        lo, hi = get_mm_features_in_window(request.mm_features, num_computed_tokens, num_computed_tokens + 1)
+        if lo >= hi:
+            return
+        span = request.mm_features[lo].mm_position
+        remaining = span.offset + span.length - num_computed_tokens
+        old_capacity = min(
+            self._original_token_budget or self.max_num_scheduled_tokens,
+            self.scheduler_config.max_num_batched_tokens,
+        )
+        if max_request_tokens < remaining <= old_capacity:
+            logger.warning(
+                "Request %s needs %d unchunked MM tokens, but draft slots leave %d.",
+                request.request_id,
+                remaining,
+                max_request_tokens,
+            )
+            self.encoder_cache_mismatch_reqs.add(request.request_id)
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
@@ -575,6 +610,7 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
             if self.need_mamba_block_aligned_split:
                 num_new_tokens = self._mamba_block_aligned_split(request, num_new_tokens)
 
+            had_tokens = num_new_tokens > 0
             # Schedule encoder inputs.
             encoder_inputs_to_schedule = None
             publication_inputs: list[int] | None = [] if self.is_mm_encoder_only else None
@@ -608,6 +644,8 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
             if num_new_tokens == 0:
                 for input_id in new_cache_hits or ():
                     self.encoder_cache_manager.free_encoder_input(request, input_id)
+                if had_tokens and request.has_encoder_inputs:
+                    self._reject_unchunked_mm_for_draft_slots(request, request.num_computed_tokens, max_request_tokens)
                 # The request cannot be scheduled because one of the following
                 # reasons:
                 # 1. No new tokens to schedule. This may happen when
@@ -1082,6 +1120,8 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                     ):
                         # Encoder cache pressure cannot split a prompt that requires full prefill.
                         num_new_tokens = 0
+                    elif num_new_tokens == 0 and request.has_encoder_inputs:
+                        self._reject_unchunked_mm_for_draft_slots(request, num_computed_tokens, max_request_tokens)
                     if num_new_tokens == 0:
                         # Mismatch cleanup owns its references; encoder-decoder inputs have no cache hits.
                         if (

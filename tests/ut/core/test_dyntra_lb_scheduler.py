@@ -8,6 +8,8 @@ import torch
 import vllm.v1.worker.gpu.buffer_utils as buffer_utils
 from vllm.config import SpeculativeConfig, VllmConfig
 from vllm.model_executor.models import ModelRegistry
+from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalKwargsItem, PlaceholderRange
+from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -2216,3 +2218,57 @@ def test_dyntra_lb_priority_preemption_restores_input_budget():
     assert active[0].status == RequestStatus.PREEMPTED
     assert active[0].request_id in step4.preempted_req_ids
     assert step4.num_scheduled_tokens == {active[1].request_id: 6, active[2].request_id: 6}
+
+
+@pytest.mark.parametrize(("budget", "offset", "metadata_only"), [(8, 2, True), (8, 0, False), (9, 0, False)])
+def test_dyntra_lb_unchunked_mm_draft_capacity(budget, offset, metadata_only):
+    img_len = 8
+    scheduler = _create_spec_scheduler(budget=budget, max_num_seqs=4)
+    scheduler.scheduler_config.disable_chunked_mm_input = True
+    scheduler.encoder_cache_manager = EncoderCacheManager(cache_size=budget)
+    scheduler.max_num_encoder_input_tokens = img_len
+    initial_free_blocks = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
+
+    blocker = create_request(1, num_tokens=2, max_tokens=1) if budget > img_len else None
+    if blocker is not None:
+        scheduler.add_request(blocker)
+
+    req = create_request(2, num_tokens=12, max_tokens=4)
+    req.mm_features = [
+        MultiModalFeatureSpec(
+            data=None if metadata_only else MultiModalKwargsItem.dummy(),
+            modality="image",
+            identifier="img-1",
+            mm_position=PlaceholderRange(offset=offset, length=img_len),
+            is_metadata_only=metadata_only,
+        )
+    ]
+    scheduler.add_request(req)
+
+    step = scheduler.schedule()
+    if blocker is not None:
+        assert step.num_scheduled_tokens == {blocker.request_id: 2}
+        assert req.status == RequestStatus.WAITING
+        assert req.request_id not in scheduler.encoder_cache_mismatch_reqs
+        scheduler.update_from_output(step, create_model_runner_output([blocker]))
+        step2 = scheduler.schedule()
+        assert step2.num_scheduled_tokens == {req.request_id: img_len}
+        assert step2.scheduled_encoder_inputs == {req.request_id: [0]}
+        assert req.status == RequestStatus.RUNNING
+        return
+
+    if offset:
+        assert step.num_scheduled_tokens == {req.request_id: offset}
+        assert req.status == RequestStatus.RUNNING
+        feedback = create_model_runner_output([req])
+        feedback.sampled_token_ids = [[]]
+        scheduler.update_from_output(step, feedback)
+        step = scheduler.schedule()
+
+    assert step.num_scheduled_tokens == {}
+    scheduler.update_from_output(step, create_model_runner_output([]))
+    assert req.status == RequestStatus.FINISHED_ERROR
+    assert req.request_id not in scheduler.requests
+    assert not scheduler.running
+    assert not scheduler.waiting
+    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == initial_free_blocks
