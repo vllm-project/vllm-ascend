@@ -373,7 +373,9 @@ class MembPullReadThread(threading.Thread):
             if p_dsa_len != d_dsa_len:
                 raise RuntimeError(
                     f"MembPull indexer layout mismatch for {layer_name}: "
-                    f"P external block bytes={p_dsa_len}, D={d_dsa_len}"
+                    f"P external block bytes={p_dsa_len}, D={d_dsa_len}. "
+                    f"Check that enable_sparse_li_c8 (LI C8) is set the same on "
+                    f"Prefill and Decode: LI C8 must be enabled on both nodes."
                 )
             indexer = {
                 "p_dsa_base": p_base_addrs[indexer_pos],

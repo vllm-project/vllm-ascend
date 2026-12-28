@@ -239,6 +239,28 @@ starting from `kv_port`.
 | `dram_size_per_dp_GB` | Host memory reserved per DP rank. It must hold the full KV cache. TP ranks share this pool. |
 | `keep_device_kv_cache` | Debug-only option that retains the full device KV cache. Keep it `false` in production. |
 
+### LI C8 (Lightning Indexer C8) requirements
+
+When Lightning Indexer C8 is enabled (`enable_sparse_li_c8=true`), both the
+Prefill and the Decode node must enable it, and `c8_enable_reshape_optim` must
+be `false`:
+
+```bash
+--additional-config '{
+    "enable_sparse_li_c8": true,
+    "c8_enable_reshape_optim": false,
+    "sparse_kv_offload_config": {
+        "enabled": true,
+        "topk_buffer_size": 4096,
+        "dram_size_per_dp_GB": 128
+    }
+}'
+```
+
+Enabling LI C8 only on Decode (Prefill stays BF16) fails with
+`MembPull indexer layout mismatch ... P external block bytes=32768, D=16384`.
+
+
 ## 4. Start the P/D Proxy
 
 Start Prefill and Decode with the configurations above. After both nodes are
