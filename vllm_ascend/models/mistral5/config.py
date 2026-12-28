@@ -50,14 +50,12 @@ class Mistral5NanoConfig(VerifyAndUpdateConfig):
             raise ValueError("Mistral 5 requires --no-enable-prefix-caching")
         spec = vllm_config.speculative_config
         if spec is not None:
-            if vllm_config.model_config.hf_text_config.hidden_size != 3072:
-                raise ValueError("Mistral 5 Flash requires speculation disabled")
             if spec.method != "mtp" or not 1 <= spec.num_speculative_tokens <= 3:
-                raise ValueError("Nano supports native MTP with one to three draft tokens")
+                raise ValueError("Mistral 5 supports native MTP with one to three draft tokens")
             draft = getattr(spec, "draft_model_config", None)
             text_config = getattr(draft, "hf_text_config", None)
             if getattr(text_config, "model_type", None) != "mistral5_mtp":
-                raise ValueError("Nano requires its checkpoint's MTP head")
+                raise ValueError("Mistral 5 requires its checkpoint's MTP head")
         if (
             cache.cache_dtype not in ("auto", "bfloat16")
             or cache.mamba_cache_dtype not in ("auto", "bfloat16")

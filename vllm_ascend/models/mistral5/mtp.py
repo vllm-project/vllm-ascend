@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Native sequential MTP for the Nano checkpoint."""
+"""Native sequential MTP for the Mistral 5 preview checkpoints."""
 
 from copy import copy
 from functools import partial
@@ -22,8 +22,8 @@ class NanoMTPBlock(mtp.Mistral5MTPDecoderLayer):
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.self_attn = NanoMQA(draft, f"{prefix}.self_attn", sparse, has_indexer=True)
-        self.has_shortcut = True
-        self.mlp = NanoMoE(config, f"{prefix}.mlp", wide_residual=False)
+        self.has_shortcut = config.latent_moe_shortcut
+        self.mlp = NanoMoE(config, f"{prefix}.mlp", wide_residual=False, has_shortcut=self.has_shortcut)
 
 
 class NanoMTPModel(mtp.Mistral5MTPModel):
@@ -54,10 +54,9 @@ class AscendMistral5NanoMTP(mtp.Mistral5MTP):
         if not (
             config.num_hidden_layers == 1
             and config.mtp_norm_strategy == "megatron"
-            and config.latent_moe_shortcut
             and config.ffn_layer_types == ["moe"]
         ):
-            raise ValueError("Expected Nano's single-layer shortcut MoE draft with Megatron norms")
+            raise ValueError("Expected a single-layer Mistral 5 MoE draft with Megatron norms")
         self.quant_config = draft.quant_config = None
         self.layer_offset = vllm_config.model_config.get_total_num_hidden_layers()
         self.sparse = vllm_config.model_config.max_model_len > config.nano_topk
@@ -70,6 +69,10 @@ class AscendMistral5NanoMTP(mtp.Mistral5MTP):
         self.num_routed_experts = config.n_routed_experts
 
     def load_weights(self, weights):
-        mapper = partial(mtp.map_mistral5_mtp_weight_name, layer_offset=self.layer_offset, latent_moe_shortcut=True)
+        mapper = partial(
+            mtp.map_mistral5_mtp_weight_name,
+            layer_offset=self.layer_offset,
+            latent_moe_shortcut=self.config.latent_moe_shortcut,
+        )
         # Core replaces these placeholders with the target's modules after loading.
         return load_nano_weights(self, weights, mapper, self.sparse, ("model.embed_tokens.weight", "lm_head.weight"))
