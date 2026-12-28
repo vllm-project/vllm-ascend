@@ -188,12 +188,8 @@ msgid ""
 msgstr "| 长上下文 (950DT Products) | 单节点 | 1 | 1 | 1 | 128 | 135168 | 4096 | On | Model Runner V2, full decode ACLGraph, static kernel, MTP, CPU binding |"
 
 msgid ""
-"| Long context (A2 Series) | Single node | 2 | 2 | 1 | 128 | 135168 | 16384 | On | Model Runner V2, `FULL_AND_PIECEWISE` ACLGraph, expert parallelism, shared expert overlap, MTP, CPU binding |"
-msgstr "| 长上下文 (A2 Series) | 单节点 | 2 | 2 | 1 | 128 | 135168 | 16384 | On | Model Runner V2, `FULL_AND_PIECEWISE` ACLGraph, expert parallelism, shared expert overlap, MTP, CPU binding |"
-
-msgid ""
-"| Long context (A3 Series) | Single node | 2 | 2 | 1 | 128 | 135168 | 4096 | On | Model Runner V2, `FULL_AND_PIECEWISE` ACLGraph, expert parallelism, shared expert overlap, MTP, CPU binding |"
-msgstr "| 长上下文 (A3 Series) | 单节点 | 2 | 2 | 1 | 128 | 135168 | 4096 | On | Model Runner V2, `FULL_AND_PIECEWISE` ACLGraph, expert parallelism, shared expert overlap, MTP, CPU binding |"
+"| Long context (A2/A3 Series) | Single node | 2 | 2 | 1 | 128 | 135168 | 4096 | On | Model Runner V2, `FULL_AND_PIECEWISE` ACLGraph, expert parallelism, shared expert overlap, MTP, CPU binding |"
+msgstr "| 长上下文 (A2/A3 Series) | 单节点 | 2 | 2 | 1 | 128 | 135168 | 4096 | On | Model Runner V2, `FULL_AND_PIECEWISE` ACLGraph, expert parallelism, shared expert overlap, MTP, CPU binding |"
 
 msgid ""
 "| High throughput | Single node | 8 or more | 2 | 4 or more | 32 per DP | 65536 | 8192 | On | FullGraph, sequence parallelism, async scheduling, shared expert overlap |"

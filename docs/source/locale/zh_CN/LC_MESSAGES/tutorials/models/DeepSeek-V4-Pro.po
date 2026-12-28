@@ -1612,12 +1612,12 @@ msgid ""
 msgstr "| 长上下文（约 1M 输入，参考） | Decode Pool | 32 (2 A3 nodes) | 16 | 2 | 2 | 16 | 1048576 | 5 | Off | On | Off | PCP=1 |"
 
 msgid ""
-"| Long Context (~1M Input) | Prefill Pool | 32 (4 950DT nodes, 2 instances) | 1 | 1 | 16 | 8192 | 1048576 | 5 | Off | On | Off | PCP=8 |"
-msgstr "| 长上下文（约 1M 输入） | Prefill Pool | 32 (4 950DT nodes, 2 instances) | 1 | 1 | 16 | 8192 | 1048576 | 5 | Off | On | Off | PCP=8 |"
+"| Long Context (~1M Input) | Prefill Pool | 32 (4 950DT nodes, 2 instances) | 1 | 1 | 16 | 8192 | 1048576 | 5 | Off | Off | Off | PCP=8 |"
+msgstr "| 长上下文（约 1M 输入） | Prefill Pool | 32 (4 950DT nodes, 2 instances) | 1 | 1 | 16 | 8192 | 1048576 | 5 | Off | off | Off | PCP=8 |"
 
 msgid ""
-"| Long Context (~1M Input) | Decode Pool | 32 (4 950DT nodes) | 1 | 32 | 32 | 512 | 1048576 | 5 | Off | On | Off | PCP=1 |"
-msgstr "| 长上下文（约 1M 输入） | Decode Pool | 32 (4 950DT nodes) | 1 | 32 | 32 | 512 | 1048576 | 5 | Off | On | Off | PCP=1 |"
+"| Long Context (~1M Input) | Decode Pool | 32 (4 950DT nodes) | 1 | 32 | 32 | 512 | 1048576 | 5 | Off | Off | Off | PCP=1 |"
+msgstr "| 长上下文（约 1M 输入） | Decode Pool | 32 (4 950DT nodes) | 1 | 32 | 32 | 512 | 1048576 | 5 | Off | off | Off | PCP=1 |"
 
 msgid ""
 "> `FC` reports the FlashComm1.\n"
