@@ -475,12 +475,7 @@ class RlConfig:
         updated_configs = ",".join(filtered_configs)
         if updated_configs != npu_alloc_configs:
             os.environ["PYTORCH_NPU_ALLOC_CONF"] = updated_configs
-            logger.info(
-                "Removed expandable_segments from PYTORCH_NPU_ALLOC_CONF for RL compatibility. "
-                "With sleep_mode_extra_cleanup enabled, expandable segments may cause "
-                "ACL graph recapture to fail on wake-up. Remaining settings: %s",
-                updated_configs,
-            )
+            logger.info("RL mode removed expandable_segments from PYTORCH_NPU_ALLOC_CONF.")
 
 
 @config(config=ConfigDict(frozen=True))
