@@ -2055,6 +2055,7 @@ def test_qsa_manager_page_matches_native_kernel_view(fmt, layout, block):
         typ(block_size=block, num_kv_heads=2, head_size=128, head_size_v=128, dtype=dtype)
     )
     resolve = qsa.AscendQSABackend.resolve_allocation_spec
+    assert resolve is not None
     spec = resolve(orig, block)
     assert resolve(spec, block) == spec
     split_spec = resolve(spec, 128)
