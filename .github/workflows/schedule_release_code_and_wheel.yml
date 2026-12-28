@@ -157,7 +157,8 @@ jobs:
 
     runs-on: ${{ matrix.arch.runner }}
     container:
-      image: python:${{ matrix.python-version }}-bookworm
+      # The manylinux Dockerfile selects the target Python. Repair and variant tools run on Python 3.12.
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     steps:
       - name: Checkout vllm-ascend
         uses: actions/checkout@v7

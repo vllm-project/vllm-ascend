@@ -96,6 +96,7 @@ jobs:
 
       - name: Read verified vLLM commit
         id: vllm
+        shell: bash
         run: |
           commit="$(tr -d '[:space:]' < .github/vllm-main-verified.commit)"
           [[ "$commit" =~ ^[0-9a-f]{7,40}$ ]] || { echo '::error::Invalid vLLM commit'; exit 1; }
@@ -105,6 +106,8 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
+          # TODO: Remove the mirror override once the image builders can reach Docker Hub.
+          build-contexts: ascendai/python:3.12-ubuntu22.04=docker-image://mirror.gcr.io/ascendai/python:3.12-ubuntu22.04
           file: .github/workflows/dockerfiles/Dockerfile.lint
           platforms: linux/amd64
           tags: ${{ env.IMAGE_REPOSITORY }}:${{ steps.image.outputs.tag }}

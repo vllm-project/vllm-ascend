@@ -59,6 +59,8 @@ jobs:
         # ai-review only runs on the amd64 CPU pool
         platforms: 'linux/amd64'
         context: .
+        # TODO: Remove the mirror override once the image builders can reach Docker Hub.
+        build-contexts: ubuntu:22.04=docker-image://mirror.gcr.io/library/ubuntu:22.04
         file: .github/workflows/dockerfiles/Dockerfile.ai-review
         push: ${{ github.event_name != 'pull_request' && github.repository_owner == 'vllm-project' }}
         labels: ${{ steps.meta.outputs.labels }}

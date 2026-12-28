@@ -69,6 +69,8 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
+          # TODO: Remove the mirror override once the image builders can reach Docker Hub.
+          build-contexts: ascendai/python:3.12-ubuntu22.04=docker-image://mirror.gcr.io/ascendai/python:3.12-ubuntu22.04
           file: .github/workflows/dockerfiles/dockerfile.tools
           platforms: linux/${{ matrix.arch.name }}
           outputs: type=image,name=${{ env.IMAGE_REPOSITORY }},push-by-digest=true,name-canonical=true,push=${{ github.event_name == 'workflow_dispatch' }}
