@@ -1,5 +1,5 @@
 # TP16 on both roles for the paired APC tests.
-test_name: Kimi-K3.1-Pro-A3-PD-APC-Base
+test_name: Kimi-K3.1-Pro-A3-PD-APC
 model: /root/.cache/modelscope/hub/models/Ares8364/Kimi-K3.1-Pro-w4a8-e256
 num_nodes: 2
 npu_per_node: 16
@@ -184,3 +184,16 @@ templates:
   - --kv-transfer-config
   - '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":30100,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":16,"pp_size":1,"pcp_size":1,"dcp_size":1},"decode":{"dp_size":1,"tp_size":16,"pp_size":1,"pcp_size":1,"dcp_size":16}}}'
 benchmarks: {}
+pd_apc:
+  scenarios:
+    - performance
+    - local-and-transfer
+  performance_args:
+    mode: calibrate
+    input_tokens: 16384
+    prefix_tokens: 13824
+    # Mooncake leaves the last prompt token for Decode on Kimi K3.1 Pro.
+    prefill_truncates_last_token: true
+    output_tokens: 128
+    concurrency: 4
+    request_count: 128

@@ -222,9 +222,9 @@ class ExternalDPConfigLoader:
     ) -> ExternalDPConfig:
         raw_config = cls._load_yaml(yaml_path)
         pd_apc = raw_config.get("pd_apc")
-        if pd_apc is not None:
-            if not isinstance(pd_apc, dict):
-                raise TypeError("pd_apc must be a mapping")
+        if pd_apc is not None and not isinstance(pd_apc, dict):
+            raise TypeError("pd_apc must be a mapping")
+        if pd_apc is not None and "base_config" in pd_apc:
             base_name = pd_apc["base_config"]
             if not isinstance(base_name, str) or not re.fullmatch(r"[A-Za-z0-9._-]+\.yaml", base_name):
                 raise ValueError("pd_apc.base_config must be a YAML filename")

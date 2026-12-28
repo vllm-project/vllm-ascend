@@ -343,6 +343,54 @@ def _run_functional_arm(
     return workload, results, pull_markers
 
 
+async def _run_performance_arm(
+    config: ExternalDPConfig,
+    prefill: ProxyServer,
+    decode: ProxyServer,
+    proxy: ProxyServer,
+    enabled: tuple[bool, bool],
+    performance_args: dict,
+    output_dir: Path,
+) -> dict:
+    perf_args = {**performance_args, "apc_enabled": enabled[0]}
+    with requests.Session() as session:
+        p_geometry = cache_geometry(prefill, session)
+        d_geometry = cache_geometry(decode, session)
+    assert (p_geometry.enabled, d_geometry.enabled) == enabled
+    if enabled[0]:
+        unit = p_geometry.hit_unit
+        min_hits = perf_args["prefix_tokens"] // unit * unit
+        assert min_hits > 0, f"Performance prefix is shorter than P's hit unit {unit}"
+        perf_args["expected_warm_cache_min"] = min_hits
+    return await run_apc_performance_round(
+        perf_args,
+        model=config.model,
+        server_url=proxy.url_root,
+        tokenize_url=prefill.url_root,
+        local_metrics_urls=[prefill.url_root],
+        external_metrics_urls=[decode.url_root],
+        output_dir=output_dir,
+    )
+
+
+def _selected_scenarios(options: dict) -> set[str]:
+    # Keep the original single-scenario form for standalone runs.
+    if "scenario" in options and "scenarios" in options:
+        raise ValueError("Specify either pd_apc.scenario or pd_apc.scenarios")
+    selected = options.get("scenarios", [options.get("scenario")])
+    if (
+        not isinstance(selected, list)
+        or not selected
+        or any(item not in ("performance", "local-and-transfer") for item in selected)
+    ):
+        raise ValueError(f"Invalid pd_apc scenarios: {selected!r}")
+    if len(set(selected)) != len(selected):
+        raise ValueError("Duplicate pd_apc scenarios")
+    if "performance" in selected and not isinstance(options.get("performance_args"), dict):
+        raise ValueError("pd_apc performance requires performance_args")
+    return set(selected)
+
+
 async def run_pd_apc(
     config: ExternalDPConfig,
     ranks: list[RankInfo],
@@ -352,9 +400,9 @@ async def run_pd_apc(
 ) -> None:
     options = config.pd_apc
     assert options is not None
-    scenario = options["scenario"]
-    if scenario not in {"local-and-transfer", "performance"}:
-        raise ValueError(f"Unknown pd_apc scenario {scenario!r}")
+    scenarios = _selected_scenarios(options)
+    performance = "performance" in scenarios
+    functional = "local-and-transfer" in scenarios
     if len(ranks) != 2 or {rank.role for rank in ranks} != {"prefiller", "decoder"} or config.kv_pool is not None:
         raise ValueError("PD APC validation requires 1P1D with local prefix cache and no external cache pool")
     p_rank, d_rank = sorted(ranks, key=lambda rank: rank.node_index)
@@ -364,13 +412,13 @@ async def run_pd_apc(
     prefill = ProxyServer(p_rank.host, p_rank.port)
     decode = ProxyServer(d_rank.host, d_rank.port)
     proxy = ProxyServer(config.routing.proxy_host, config.routing.proxy_port)
-    performance = scenario == "performance"
     log_root = run_dir / "logs"
-    phase_results = {}
+    performance_results = {}
+    functional_results = {}
     output_dir = Path("outputs") / config.test_name
     workload = None
     arms = [("off", (False, False)), ("on", (True, True))]
-    if not performance:
+    if functional:
         # An APC-disabled hybrid model can report max_model_len as its Mamba
         # block size. Build the fixture from the ON arm and replay it unchanged.
         arms.reverse()
@@ -397,28 +445,14 @@ async def run_pd_apc(
                 phase.wait_peer("ready", check_local=manager.check_alive)
                 if current_node == 0:
                     launcher.wait_ready()
+                    # Finish all measured windows before issuing the separately salted functional probes.
+                    pull_markers: dict[str, str] = {}
                     if performance:
-                        perf_args = {**options["performance_args"], "apc_enabled": enabled[0]}
-                        with requests.Session() as session:
-                            p_geometry = cache_geometry(prefill, session)
-                            d_geometry = cache_geometry(decode, session)
-                        assert (p_geometry.enabled, d_geometry.enabled) == enabled
-                        if enabled[0]:
-                            unit = p_geometry.hit_unit
-                            min_hits = perf_args["prefix_tokens"] // unit * unit
-                            assert min_hits > 0, f"Performance prefix is shorter than P's hit unit {unit}"
-                            perf_args["expected_warm_cache_min"] = min_hits
-                        phase_results[name] = await run_apc_performance_round(
-                            perf_args,
-                            model=config.model,
-                            server_url=proxy.url_root,
-                            tokenize_url=prefill.url_root,
-                            local_metrics_urls=[prefill.url_root],
-                            external_metrics_urls=[decode.url_root],
-                            output_dir=output_dir,
+                        performance_results[name] = await _run_performance_arm(
+                            arm, prefill, decode, proxy, enabled, options["performance_args"], output_dir
                         )
-                    else:
-                        workload, phase_results[name], pull_markers = _run_functional_arm(
+                    if functional:
+                        workload, functional_results[name], pull_markers = _run_functional_arm(
                             arm,
                             prefill,
                             decode,
@@ -428,10 +462,10 @@ async def run_pd_apc(
                             workload=workload,
                         )
                     wait_ranks_ready(ranks, timeout=30, check_peer=phase.check_peer)
-                    phase.publish("exercised", "1" if performance else json.dumps(pull_markers))
+                    phase.publish("exercised", json.dumps(pull_markers))
                 else:
                     evidence = phase.wait_peer("exercised", check_local=manager.check_alive)
-                    if not performance:
+                    if functional:
                         # Read on the writer node. The prefiller may still see an older
                         # NFS snapshot of the open rank log after a successful transfer.
                         markers = json.loads(evidence)
@@ -452,12 +486,15 @@ async def run_pd_apc(
     if current_node == 0:
         if performance:
             validate_apc_performance_pair(
-                phase_results["off"], phase_results["on"], options["performance_args"], output_dir=output_dir
+                performance_results["off"],
+                performance_results["on"],
+                options["performance_args"],
+                output_dir=output_dir,
             )
-        else:
-            for name, result in phase_results["on"].items():
+        if functional:
+            for name, result in functional_results["on"].items():
                 try:
-                    assert_same_output(result, phase_results["off"][name])
+                    assert_same_output(result, functional_results["off"][name])
                 except AssertionError as exc:
                     raise AssertionError(f"APC output mismatch for PD scenario {name}: {exc}") from exc
-            logger.info("APC %s passed for %s", scenario, ", ".join(phase_results["on"]))
+            logger.info("APC local-and-transfer passed for %s", ", ".join(functional_results["on"]))
