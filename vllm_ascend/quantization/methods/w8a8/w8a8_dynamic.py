@@ -175,7 +175,7 @@ class AscendW8A8DynamicLmHeadMethod(AscendW8A8DynamicLinearMethod):
     """Quantize a floating-point LM head copy into per-channel INT8.
 
     Instantiated only through the "int8" `draft_lm_head_quantization`
-    format on A2/A3-class devices; loads no quantized checkpoint.
+    format and loads no quantized checkpoint.
     """
 
     def get_weight(self, input_size: int, output_size: int, params_dtype: torch.dtype) -> dict[str, Any]:
@@ -188,8 +188,6 @@ class AscendW8A8DynamicLmHeadMethod(AscendW8A8DynamicLinearMethod):
         return super().get_perchannel_param(output_size, torch.float32)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        if getattr(layer, "_lm_head_quantized", False):
-            return
         weight = layer.weight.data
         if weight.dtype not in (torch.float16, torch.bfloat16):
             raise ValueError("Online LM head quantization requires float16 or bfloat16 weights.")
@@ -206,7 +204,6 @@ class AscendW8A8DynamicLmHeadMethod(AscendW8A8DynamicLinearMethod):
         layer.weight_scale.data = weight_scale
         layer.weight_offset.data.zero_()
         super().process_weights_after_loading(layer)
-        layer._lm_head_quantized = True
 
 
 @register_scheme("W8A8_DYNAMIC", "moe")

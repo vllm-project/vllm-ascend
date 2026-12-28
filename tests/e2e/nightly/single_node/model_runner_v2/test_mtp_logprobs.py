@@ -13,6 +13,7 @@ from vllm import SamplingParams, envs
 from vllm.v1.metrics.reader import Counter
 
 from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
+from vllm_ascend.device.hardware_profile import WeightFormat, get_current_hardware_profile
 
 MODEL = "Qwen/Qwen3.5-0.8B"
 PROMPTS = ["The capital of France is", "1, 2, 3, 4, 5,"]
@@ -89,3 +90,60 @@ def test_mtp_logprobs_match_greedy_reference(enforce_eager: bool) -> None:
         assert logprobs is not None and ref_logprobs is not None
         for token_id, scores, ref_scores in zip(token_ids, logprobs, ref_logprobs, strict=True):
             assert scores[token_id].logprob == pytest.approx(ref_scores[token_id].logprob, abs=0.1)
+
+
+SHARED_HEAD_MODEL = "Qwen/Qwen3.5-2B"
+
+
+def _run_draft_head(model_path: str, fmt: str | None) -> tuple[int, float]:
+    # Use the same short, independently scored completions for every format.
+    pairs = [(a, b) for a in range(2, 6) for b in range(3, 7)]
+    prompts = [f"1 + 2 = 3\n4 + 5 = 9\n{a} + {b} =" for a, b in pairs]
+    with VllmRunner(
+        model_path,
+        dtype="bfloat16",
+        language_model_only=True,
+        max_model_len=256,
+        max_num_seqs=len(prompts),
+        gpu_memory_utilization=0.5,
+        disable_log_stats=False,
+        enable_prefix_caching=False,
+        generation_config="vllm",
+        hf_overrides={"head_dtype": "float32"},
+        speculative_config={"method": "mtp", "num_speculative_tokens": NUM_SPECULATIVE_TOKENS},
+        quantization_config={"draft_lm_head": fmt} if fmt else None,
+        compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [3, 6, 12, 24, 48]},
+    ) as runner:
+        proposed = _spec_decode_count(runner, "vllm:spec_decode_num_draft_tokens")
+        accepted = _spec_decode_count(runner, "vllm:spec_decode_num_accepted_tokens")
+        outputs = runner.generate_w_logprobs(
+            prompts, SamplingParams(temperature=0.0, max_tokens=MAX_TOKENS, ignore_eos=True), use_tqdm=False
+        )
+        proposed = _spec_decode_count(runner, "vllm:spec_decode_num_draft_tokens") - proposed
+        accepted = _spec_decode_count(runner, "vllm:spec_decode_num_accepted_tokens") - accepted
+
+    assert 0 < accepted <= proposed
+    correct = sum(
+        text.strip().partition("\n")[0].strip() == str(a + b)
+        for (_, text, _), (a, b) in zip(outputs, pairs, strict=True)
+    )
+    print(f"{fmt or 'baseline'}: {correct}/{len(pairs)} correct, {accepted}/{proposed} draft tokens accepted")
+    return correct, accepted / proposed
+
+
+@pytest.mark.e2e_model(SHARED_HEAD_MODEL)
+@patch.dict(os.environ, {"VLLM_USE_V2_MODEL_RUNNER": "1"})
+@wait_until_npu_memory_free(target_free_percentage=0.8)
+def test_mtp_quantized_shared_lm_head() -> None:
+    # This checkpoint shares its unquantized target head with MTP.
+    download = ms_snapshot_download if envs.VLLM_USE_MODELSCOPE else hf_snapshot_download
+    model_path = download(SHARED_HEAD_MODEL, local_files_only=HF_HUB_OFFLINE)
+    baseline_correct, baseline_rate = _run_draft_head(model_path, None)
+    assert baseline_correct >= 12
+    formats = ["int8"]
+    if get_current_hardware_profile().supports_weight_format(WeightFormat.MXFP8):
+        formats.append("mxfp8")
+    for fmt in formats:
+        correct, rate = _run_draft_head(model_path, fmt)
+        assert correct >= baseline_correct - 1, (fmt, correct, baseline_correct)
+        assert rate >= baseline_rate - 0.1, (fmt, rate, baseline_rate)
