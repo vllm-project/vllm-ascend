@@ -752,11 +752,15 @@ class TestNdsStagingSizing(unittest.TestCase):
     """The staging buffer is sized by the code: floor from the object layout, growth
     from the bytes a step actually reads, bounded by a KV-cache-derived cap."""
 
-    @staticmethod
-    def _worker(staging_bytes=64, largest_object=32, cap=256):
+    def _worker(self, staging_bytes=64, largest_object=32, cap=256):
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import pool_worker
 
+        # Plenty of free HBM unless a test says otherwise.
+        patcher = patch.object(pool_worker, "_nds_free_device_bytes", return_value=1 << 40)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         worker = pool_worker.LayerwiseKVPoolWorker.__new__(pool_worker.LayerwiseKVPoolWorker)
+        worker._nds_free_keep_bytes = 0  # tests that care patch _nds_free_device_bytes / this
         worker.m_store = MagicMock()
         worker.kv_cache_tensor_ranges = [(0, 1, torch.zeros(1, dtype=torch.uint8))]
         worker._nds_staging_tensor = torch.zeros(staging_bytes, dtype=torch.uint8)
@@ -831,6 +835,35 @@ class TestNdsStagingSizing(unittest.TestCase):
         worker = self._worker(staging_bytes=64, cap=64)
         self.assertIsNone(worker._grow_nds_staging(100))
         worker.m_store.register_buffer.assert_not_called()
+
+    def test_growth_leaves_vllms_free_hbm_margin_alone(self):
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import pool_worker
+
+        worker = self._worker(staging_bytes=64, cap=256)
+        worker._nds_free_keep_bytes = 400  # of 500 free bytes, 400 must stay free
+        with patch.object(pool_worker, "_nds_free_device_bytes", return_value=500):
+            # 64 resident + 128 new = 192 <= 500 - 400? no: 500 - 128 = 372 < 400 -> declined
+            self.assertIsNone(worker._grow_nds_staging(100))
+            self.assertTrue(worker._nds_staging_cap_logged)
+            worker.m_store.register_buffer.assert_not_called()
+        with patch.object(pool_worker, "_nds_free_device_bytes", return_value=1000):
+            self.assertEqual(worker._grow_nds_staging(100).numel(), 128)
+
+    def test_unknown_free_hbm_never_grows(self):
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import pool_worker
+
+        worker = self._worker(staging_bytes=64, cap=256)
+        with patch.object(pool_worker, "_nds_free_device_bytes", return_value=None):
+            self.assertIsNone(worker._grow_nds_staging(100))
+        worker.m_store.register_buffer.assert_not_called()
+
+    def test_free_hbm_query_failure_is_unknown(self):
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import pool_worker
+
+        with patch.object(torch.npu, "mem_get_info", side_effect=RuntimeError("unsupported"), create=True):
+            self.assertIsNone(pool_worker._nds_free_device_bytes(torch.device("cpu")))
+        with patch.object(torch.npu, "mem_get_info", return_value=(4096, 8192), create=True):
+            self.assertEqual(pool_worker._nds_free_device_bytes(torch.device("cpu")), 4096)
 
 
 class TestNdsBackend(unittest.TestCase):
