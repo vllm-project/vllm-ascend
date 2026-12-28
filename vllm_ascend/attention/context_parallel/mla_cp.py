@@ -96,6 +96,7 @@ class AscendMLADCPDecodeMetadata(AscendMLADecodeMetadata):
     cp_seq_len: list[int] | None = None
     dcp_mtp_attn_mask: torch.Tensor = None
     cp_history_seq_len: list[int] | None = None
+    is_ar_draft_decode: bool = False
 
     def update_dcp_seq_lens_cpu(self, full: list[int], history: list[int] | None = None) -> None:
         """Pad history for this group's query layout without modifying shared lengths."""
@@ -298,9 +299,10 @@ class AscendMlaDCPMetadataBuilder(
         assert isinstance(decode_metadata, AscendMLADCPDecodeMetadata)
         # With speculation, step 0 (target verification or draft prefill) can
         # still require split attention even with a single query.
+        decode_metadata.is_ar_draft_decode = common_attn_metadata.draft_index > 0
         full_only = not common_attn_metadata.causal or (
             common_attn_metadata.max_query_len <= 1
-            and (self.speculative_config is None or common_attn_metadata.draft_index > 0)
+            and (self.speculative_config is None or decode_metadata.is_ar_draft_decode)
         )
         key = (self.dcp_size, self.dcp_rank, self.cp_local_block_size, self.num_decodes, full_only)
         local = dcp_lens_cache.get(key) if dcp_lens_cache is not None else None
@@ -462,9 +464,12 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
     def _decode_requires_current_kv(self, attn_metadata: AscendMLAMetadata) -> bool:
         if attn_metadata.external_flashmla is not None:
             return attn_metadata.external_flashmla.current is not None
+        # Eager V2 draft warmup runs before the graph wrapper sets the draft flag.
+        decode = attn_metadata.decode
+        is_ar_decode = isinstance(decode, AscendMLADCPDecodeMetadata) and decode.is_ar_draft_decode
         return use_history_current_split_decode(
             attn_metadata,
-            is_draft_model=_EXTRA_CTX.is_draft_model,
+            is_draft_model=_EXTRA_CTX.is_draft_model or is_ar_decode,
             is_draft_model_prefill=_EXTRA_CTX.is_draft_model_prefill,
             use_spec_decode=self.speculative_config is not None,
         )

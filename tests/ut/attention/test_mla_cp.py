@@ -656,6 +656,43 @@ def test_mla_dcp_split_fia_v2_returns_lse(monkeypatch, fia_v2_boundary, mla_fia_
 
 
 @pytest.mark.parametrize(
+    "draft_index,is_draft,is_prefill,split",
+    [
+        (0, False, False, True),
+        (0, True, True, True),
+        # Eager warmup runs an AR draft before the graph wrapper sets is_draft_model.
+        (1, False, False, False),
+        (1, True, False, False),
+        (2, False, False, False),
+    ],
+)
+def test_mla_dcp_mtp_builder_and_split_policy_agree(draft_index, is_draft, is_prefill, split):
+    from vllm_ascend.attention.context_parallel import mla_cp
+
+    builder = _decode_builder(2, 0, 4)
+    builder.speculative_config = SimpleNamespace(num_speculative_tokens=3)
+    common = create_common_attn_metadata(BatchSpec([9, 20], [1, 1]), 2, torch.device("cpu"))
+    common.draft_index = draft_index
+    builder.num_decodes = builder.num_decode_tokens = builder.num_actual_tokens = 2
+    builder.seq_lens = common.seq_lens
+    builder.query_lens = common.query_start_loc_cpu.diff()
+    builder.block_table = common.block_table_tensor
+    builder.graph_pad_size = -1
+    decode = builder.build_decode_metadata(0, common)
+    impl = AscendMlaDCPImpl.__new__(AscendMlaDCPImpl)
+    impl.speculative_config = builder.speculative_config
+    attn = SimpleNamespace(decode=decode, causal=True, external_flashmla=None)
+    flags = SimpleNamespace(is_draft_model=is_draft, is_draft_model_prefill=is_prefill)
+    with patch.object(mla_cp, "_EXTRA_CTX", flags):
+        needs_history = impl._decode_requires_current_kv(attn)
+    assert needs_history == (decode.cp_history_seq_len is not None)
+    assert needs_history == split
+    assert decode.cp_seq_len == [5, 12]
+    if split:
+        assert decode.cp_history_seq_len == [4, 11]
+
+
+@pytest.mark.parametrize(
     "use_spec_decode,is_draft,is_prefill,query_ends,expected",
     [
         pytest.param(True, False, False, [1, 2], True, id="speculative-target"),
