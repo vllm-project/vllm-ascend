@@ -14,7 +14,6 @@ import torch.distributed as dist
 import torch_npu
 
 TOP_K = 16
-WORLD = 8
 
 
 def decode_sizes(vc) -> tuple[int, ...]:
@@ -57,9 +56,8 @@ def validate_config(vc, cfg):
     if not (
         is_950()
         and is_decode_consumer(vc)
-        and pc.enable_expert_parallel
-        and pc.data_parallel_size == WORLD
-        and pc.data_parallel_size_local == WORLD
+        and (pc.data_parallel_size == 1 or pc.enable_expert_parallel)
+        and pc.data_parallel_size_local == pc.data_parallel_size
         and pc.tensor_parallel_size == pc.pipeline_parallel_size == 1
         and not pc.enable_eplb
         and not pc.enable_elastic_ep
@@ -67,7 +65,8 @@ def validate_config(vc, cfg):
         and not pc.eplb_config.num_redundant_experts
     ):
         raise ValueError(
-            "CatCCOS LatentMoE requires single-node Ascend 950 decode, DP8/EP8, TP1/PP1, linear placement without EPLB"
+            "CatCCOS LatentMoE requires single-node Ascend 950 decode, TP1/PP1, "
+            "expert parallelism for DP > 1 and linear placement without EPLB"
         )
     if (
         getattr(vc.quant_config, "quant_description", {}).get("model_quant_type") != "W4A8_MXFP"
@@ -99,20 +98,27 @@ def _shared_weights(proj):
     return weight.view(torch.float8_e4m3fn).unsqueeze(0), scale.reshape(1, weight.shape[0], -1, 2)
 
 
+def _routed_weights(gmm, weight, scale):
+    # Two FP4 values per byte. CatCCOS pairs the E8M0 scales of adjacent MX groups.
+    expected = (gmm.experts, gmm.n, gmm.k // 2)
+    if tuple(weight.shape) != expected:
+        raise ValueError(f"Expected local MXFP4 weight shape {expected}, got {tuple(weight.shape)}")
+    scales = scale.detach().view(torch.uint8)
+    if scales.shape[:2] != expected[:2] or scales.numel() != gmm.experts * gmm.n * gmm.scale_groups:
+        raise ValueError(f"Invalid MXFP4 scales for {gmm.experts} local experts: {tuple(scales.shape)}")
+    return weight.detach().view(torch.uint8).cpu(), scales.cpu().reshape(gmm.experts, gmm.n, gmm.scale_groups // 2, 2)
+
+
 @torch.no_grad()
 def pack_layer(layout, moe):
     from examples.latent_moe.host.weights import pack_weights
 
     routed = moe.experts.routed_experts
-    if tuple(routed.w13_weight.shape) != (64, 3072, 768) or tuple(routed.w2_weight.shape) != (64, 1536, 768):
-        raise ValueError("Expected 64 local HY4-Flash MXFP4 experts")
     shared = moe.shared_experts
     packed = pack_weights(
         layout,
-        routed.w13_weight.detach().view(torch.uint8).cpu(),
-        routed.w13_weight_scale.detach().view(torch.uint8).cpu().reshape(64, 3072, 24, 2),
-        routed.w2_weight.detach().view(torch.uint8).cpu(),
-        routed.w2_weight_scale.detach().view(torch.uint8).cpu().reshape(64, 1536, 24, 2),
+        *_routed_weights(layout.gmm1, routed.w13_weight, routed.w13_weight_scale),
+        *_routed_weights(layout.gmm2, routed.w2_weight, routed.w2_weight_scale),
         _shared_weights(shared.gate_up_proj),
         _shared_weights(shared.down_proj),
         down_weight=moe.routed_expert_down_proj.weight.detach().cpu(),
@@ -122,10 +128,21 @@ def pack_layer(layout, moe):
     return {name: value.to("npu") for name, value in packed.named_tensors()}
 
 
+def _ep_topology(group, dp_size: int) -> tuple[int, int]:
+    world, rank = dist.get_world_size(group), dist.get_rank(group)
+    if world != dp_size or not 0 <= rank < world:
+        raise ValueError(
+            f"CatCCOS LatentMoE requires EP to match DP under TP1, got DP={dp_size}, EP={world}, rank={rank}"
+        )
+    return world, rank
+
+
 class LatentMoERuntime:
     """Own the SHMEM session and one compiled program per decode size."""
 
-    def __init__(self, group, cache_dir: Path, sizes: tuple[int, ...]):
+    def __init__(self, group, cache_dir: Path, sizes: tuple[int, ...], dp_size: int):
+        world, rank = _ep_topology(group, dp_size)
+        self.rank = rank
         try:
             import shmem
             from catccos import _bc_compile
@@ -140,20 +157,18 @@ class LatentMoERuntime:
                 "CatCCOS LatentMoE requires the CatCCOS PR 388 source tree, Catlass DSL and SHMEM"
             ) from exc
 
-        rank = dist.get_rank(group)
-        if dist.get_world_size(group) != WORLD:
-            raise ValueError("CatCCOS LatentMoE requires eight EP ranks")
         device = torch.npu.current_device()
         self.workers = launcher.get_block_num(-1, device)
+        # The kernel's HY4 layout defines the supported EP sizes and local expert count.
+        layouts = {n: hy4_flash_layout(n, workers=self.workers, world=world) for n in sizes}
         # CatCCOS resolves SHMEM bitcode in the active Catlass cache. Build
         # it once in the same rank-local directory used for every specialization.
-        path = cache_dir / f"ep_{WORLD}_rank_{rank}_workers_{self.workers}"
+        path = cache_dir / f"ep_{world}_rank_{rank}_workers_{self.workers}"
         with set_env_var("CATLASS_DSL_CACHE_DIR", str(path)):
             _bc_compile.autobuild_on_import()
             _bc_compile.get_bitcode("aiv")
             _bc_compile.get_bitcode("mix_aiv")
         self.sizes = sizes
-        layouts = {n: hy4_flash_layout(n, workers=self.workers, world=WORLD) for n in sizes}
         all_specs = {n: launcher.workspace_specs(layout, self.workers) for n, layout in layouts.items()}
         self.programs = {}
         needed = sum(launcher.symmetric_bytes(layout, self.workers) for layout in layouts.values())
@@ -161,9 +176,15 @@ class LatentMoERuntime:
         heap = max(256 * 1024**2, needed + len(sizes) * len(launcher.SYMMETRIC_NAMES) * 2**21)
         # Reuse vLLM's EP CPU group. The standalone launcher manages its own process group.
         ids = [shmem.aclshmem_get_unique_id() if rank == 0 else None]
-        dist.broadcast_object_list(ids, src=dist.get_global_rank(group, 0), group=group)
+        if world > 1:
+            # Symmetric allocations must have identical shapes and ordering on every rank.
+            plans = [None] * world
+            dist.all_gather_object(plans, (sizes, self.workers, heap), group=group)
+            if any(plan != plans[0] for plan in plans):
+                raise ValueError("CatCCOS LatentMoE requires identical workspace plans across EP ranks")
+            dist.broadcast_object_list(ids, src=dist.get_global_rank(group, 0), group=group)
         with ExitStack() as stack:
-            check_shmem(shmem.aclshmem_init_using_unique_id(rank, WORLD, heap, ids[0]), "shmem_init")
+            check_shmem(shmem.aclshmem_init_using_unique_id(rank, world, heap, ids[0]), "shmem_init")
             stack.callback(shmem.aclshmem_finalize)
             # HY4 disallows dual batch overlap. Large local intermediates can
             # alias across graphs, but each protocol keeps its own flags and windows.
@@ -200,7 +221,14 @@ class LatentMoERuntime:
     def bind(self, moe):
         # Weight packing is independent of the batch size. Keep one owning
         # reference per layer for the lifetime of its captured graphs.
-        weights = pack_layer(self.programs[self.sizes[0]].layout, moe)
+        layout = self.programs[self.sizes[0]].layout
+        if (moe.ep_size, moe.ep_rank, moe.n_local_physical_experts) != (
+            layout.world,
+            self.rank,
+            layout.experts_per_rank,
+        ):
+            raise ValueError("HY4-Flash expert mapping does not match the CatCCOS EP group and layout")
+        weights = pack_layer(layout, moe)
         args = {n: program.bind(weights) for n, program in self.programs.items()}
         return LatentMoELayer(self, weights, args)
 
@@ -253,26 +281,28 @@ class LatentMoELayer:
         self.args = args
 
     def forward(self, x, logits, bias, scale, capacity):
-        probs, ids, _ = torch_npu.npu_moe_gating_top_k(
-            logits,
-            k=TOP_K,
-            k_group=1,
-            group_count=1,
-            group_select_mode=1,
-            renorm=1,
-            norm_type=1,
-            out_flag=False,
-            routed_scaling_factor=scale,
-            eps=1e-20,
-            bias=bias,
-        )
         size = x.shape[0]
         program = self.runtime.programs[capacity]
         tensors = program.tensors
-        tensors["x"][:size].copy_(x)
         route = tensors["topk_ids"].view(capacity, TOP_K)
-        route[:size].copy_(ids)
-        tensors["topk_weights"][:size].copy_(probs)
+        # Idle ranks still serve remote experts and must enter the same collective.
+        if size:
+            probs, ids, _ = torch_npu.npu_moe_gating_top_k(
+                logits,
+                k=TOP_K,
+                k_group=1,
+                group_count=1,
+                group_select_mode=1,
+                renorm=1,
+                norm_type=1,
+                out_flag=False,
+                routed_scaling_factor=scale,
+                eps=1e-20,
+                bias=bias,
+            )
+            tensors["x"][:size].copy_(x)
+            route[:size].copy_(ids)
+            tensors["topk_weights"][:size].copy_(probs)
         if size < capacity:
             route[size:].copy_(program.dummy.expand(capacity - size, TOP_K))
             tensors["topk_weights"][size:].zero_()

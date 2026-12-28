@@ -200,7 +200,7 @@ class AscendFlashMoE(HYV4FlashMoE):
             and (capacity := select_size(self.latent_moe.runtime.sizes, _EXTRA_CTX.max_tokens_across_dp)) is not None
         ):
             flat = hidden_states.reshape(-1, hidden_states.shape[-1])
-            logits, _ = self.gate(flat)
+            logits = self.gate(flat)[0] if flat.shape[0] else None
             # LatentMoE includes both projections, the shared expert and the final RMSNorm.
             return self.latent_moe.forward(flat, logits, self.expert_bias, self._router_scale, capacity).view_as(
                 hidden_states

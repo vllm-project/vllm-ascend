@@ -414,6 +414,7 @@ class AscendHYV4FlashModel(HYV4FlashModel):
 
             validate_config(vllm_config, self.config)
             self._latent_moe_sizes = decode_sizes(vllm_config)
+            self._latent_moe_dp_size = vllm_config.parallel_config.data_parallel_size
         self._init_mega_mhc_identity(vllm_config.scheduler_config.max_num_batched_tokens)
         if self.enable_ihc and get_pp_group().is_last_rank:
             self.hc_head = FlashHCHeadLayer(
@@ -516,7 +517,10 @@ class AscendHYV4FlashModel(HYV4FlashModel):
         if any(moe.latent_moe is not None for moe in layers):
             raise RuntimeError("CatCCOS LatentMoE does not support weight reload")
         runtime = LatentMoERuntime(
-            get_ep_group().cpu_group, Path(VLLM_CACHE_ROOT) / "catccos_latent_moe", self._latent_moe_sizes
+            get_ep_group().cpu_group,
+            Path(VLLM_CACHE_ROOT) / "catccos_latent_moe",
+            self._latent_moe_sizes,
+            self._latent_moe_dp_size,
         )
         for moe in layers:
             moe.latent_moe = runtime.bind(moe)

@@ -612,9 +612,17 @@ Validate correctness, quality and performance on the deployment hardware before 
 ## CatCCOS LatentMoE
 
 Set `--additional-config '{"enable_catccos_latent_moe":true}'` on the decode instance only.
-Use a single Ascend 950 node with DP8, EP8, TP1, PP1, linear expert placement and
+Use a single Ascend 950 node with TP1, PP1, linear expert placement and
 a BF16 HY4-Flash ModelSlim W4A8_MXFP checkpoint. Keep EPLB, LoRA, sleep mode
 and fused MC2 disabled. Dummy loading and weight reload are unsupported.
+
+The adapter uses the actual EP group for communication and kernel layout.
+CatCCOS supports groups of 1, 2, 4 or 8 ranks. Set the data parallel size to
+the number of ranks and enable expert parallelism for multi-rank deployments.
+Each rank holds a contiguous shard of the 512 routed experts and a full copy
+of the shared expert. A single rank needs no EP communication but still uses
+SHMEM. Smaller groups increase the per-rank weight footprint, so check that
+the full model fits with both weight layouts before allocating the KV cache.
 
 This experimental option requires the [CatCCOS LatentMoE source](https://gitcode.com/cann/catccos/pull/388)
 at commit `8b612649b156204b37d724adf5bb1499ce7dda30`.
@@ -634,7 +642,7 @@ For example, with 6, 24 and 96 token graphs, a maximum of 25 selects 96 on
 every rank. Shorter inputs are zero-padded. Above the largest size the model
 uses the standard MoE path.
 
-The first load builds SHMEM bitcode and kernels in a rank-local Catlass cache
+The first load builds SHMEM bitcode and kernels in a Catlass cache keyed by EP size, rank and worker count
 under `VLLM_CACHE_ROOT/catccos_latent_moe`. Layers reuse compiled kernels.
 Each layer packs weights once across all sizes. Large local intermediate buffers
 are shared across sizes. Each size keeps separate communication windows and

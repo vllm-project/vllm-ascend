@@ -318,7 +318,8 @@ def test_latent_moe_dispatch_uses_dp_max(monkeypatch, tokens, expected):
     torch.testing.assert_close(result, x * (expected or 1.0))
 
 
-def test_latent_moe_configuration(runtime, monkeypatch):
+@pytest.mark.parametrize("world", [1, 2, 4, 8])
+def test_latent_moe_configuration(runtime, monkeypatch, world):
     from vllm_ascend.models.hy_v4_flash import latent_moe
 
     monkeypatch.setattr("vllm_ascend.device.device_config.is_950", lambda: True)
@@ -326,8 +327,8 @@ def test_latent_moe_configuration(runtime, monkeypatch):
     runtime.load_config = SimpleNamespace(load_format="auto")
     runtime.model_config.enable_sleep_mode = False
     pc = runtime.parallel_config
-    pc.enable_expert_parallel = True
-    pc.data_parallel_size = pc.data_parallel_size_local = 8
+    pc.enable_expert_parallel = world > 1
+    pc.data_parallel_size = pc.data_parallel_size_local = world
     pc.enable_elastic_ep = False
     pc.expert_placement_strategy = "linear"
     pc.eplb_config = SimpleNamespace(num_redundant_experts=0)
@@ -344,6 +345,15 @@ def test_latent_moe_configuration(runtime, monkeypatch):
         rms_norm_eps=1e-5,
     )
     latent_moe.validate_config(runtime, cfg)
+    if world > 1:
+        pc.enable_expert_parallel = False
+        with pytest.raises(ValueError, match="expert parallelism"):
+            latent_moe.validate_config(runtime, cfg)
+        pc.enable_expert_parallel = True
+        pc.data_parallel_size_local = world // 2
+        with pytest.raises(ValueError, match="single-node"):
+            latent_moe.validate_config(runtime, cfg)
+        pc.data_parallel_size_local = world
     pc.enable_eplb = True
     with pytest.raises(ValueError, match="EPLB"):
         latent_moe.validate_config(runtime, cfg)
@@ -383,6 +393,24 @@ def test_latent_moe_padding_and_output_lifetime(monkeypatch):
     tensors["output"].zero_()
     torch.testing.assert_close(output, x)
 
+    # With remote tokens but no local requests, the rank must still launch
+    # the padded kernel to process assignments from other ranks.
+    from vllm_ascend.models.hy_v4_flash import moe
+
+    runtime.sizes = (rows,)
+    monkeypatch.setattr(moe, "_EXTRA_CTX", SimpleNamespace(max_tokens_across_dp=rows))
+    monkeypatch.setattr(dsl.torch_npu, "npu_moe_gating_top_k", lambda *args, **kwargs: pytest.fail("idle top-k"))
+    idle = object.__new__(moe.AscendFlashMoE)
+    torch.nn.Module.__init__(idle)
+    idle.latent_moe = layer
+    idle.gate = lambda x: pytest.fail("idle gate")
+    idle.expert_bias = None
+    idle._router_scale = 1.0
+    tensors["output"].fill_(1)
+    assert idle(x[:0]).shape == (0, 4)
+    assert not tensors["output"].any()
+    assert not tensors["topk_weights"].any()
+
 
 def test_latent_moe_target_sizes(runtime):
     from vllm_ascend.models.hy_v4_flash.latent_moe import decode_sizes
@@ -413,8 +441,41 @@ def test_latent_moe_pack_once_across_sizes(monkeypatch):
 
     monkeypatch.setattr(dsl, "pack_layer", pack)
     sizes = (6, 24, 96)
-    programs = {size: SimpleNamespace(layout=size, bind=lambda w: (w["weight"],)) for size in sizes}
-    runtime = SimpleNamespace(sizes=sizes, programs=programs)
-    layer = dsl.LatentMoERuntime.bind(runtime, "layer")
-    assert calls == ["layer"]
+    layout = SimpleNamespace(world=4, experts_per_rank=128)
+    programs = {size: SimpleNamespace(layout=layout, bind=lambda w: (w["weight"],)) for size in sizes}
+    runtime = SimpleNamespace(sizes=sizes, programs=programs, rank=2)
+    moe = SimpleNamespace(ep_size=4, ep_rank=2, n_local_physical_experts=128)
+    layer = dsl.LatentMoERuntime.bind(runtime, moe)
+    assert calls == [moe]
     assert all(layer.args[size][0] is layer.weights["weight"] for size in sizes)
+
+    moe.ep_rank = 1
+    with pytest.raises(ValueError, match="expert mapping"):
+        dsl.LatentMoERuntime.bind(runtime, moe)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("world", [1, 2, 4, 8])
+def test_latent_moe_ep_shard(monkeypatch, world):
+    from vllm_ascend.models.hy_v4_flash import latent_moe as dsl
+
+    group = object()
+    monkeypatch.setattr(dsl.dist, "get_world_size", lambda g: world if g is group else 0)
+    monkeypatch.setattr(dsl.dist, "get_rank", lambda g: world - 1 if g is group else -1)
+    assert dsl._ep_topology(group, world) == (world, world - 1)
+    with pytest.raises(ValueError, match="EP to match DP"):
+        dsl._ep_topology(group, world * 2)
+
+    # Compact projection dimensions retain the real number of experts per rank.
+    local = 512 // world
+    gmm = SimpleNamespace(experts=local, n=64, k=128, scale_groups=4)
+    weight = torch.zeros(local, 64, 64, dtype=torch.uint8)
+    scales = torch.arange(local * 64 * 4, dtype=torch.uint8).reshape(local, 64, 4)
+    data, packed = dsl._routed_weights(gmm, weight, scales)
+    assert data.shape == weight.shape
+    assert packed.shape == (local, 64, 2, 2)
+    torch.testing.assert_close(packed.flatten(2), scales)
+    with pytest.raises(ValueError, match="weight shape"):
+        dsl._routed_weights(gmm, weight[:-1], scales)
+    with pytest.raises(ValueError, match="scales"):
+        dsl._routed_weights(gmm, weight, scales[:-1])
