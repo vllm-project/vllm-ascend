@@ -5,6 +5,7 @@
 from typing import TYPE_CHECKING
 
 import torch
+import vllm.envs as envs
 from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.ascend_forward_context import get_mrv2_in_profile_run
@@ -78,11 +79,13 @@ def warmup_logits(x, a, z, b, y, scale):
         if rows >= x.size(0):
             break
         lora_shrink.try_lora_shrink(x[:rows], a, z[:rows], ids[:rows], scale)
-    # At 64 rows Expand may switch from vector to dot. The actual profile
-    # covers the larger schedule, so only the vector launch can be missing.
-    if x.size(0) >= 64:
-        width = min(b.size(-2), y.size(1))
+    # Warm the small schedule, plus the bounded slot scratch when the
+    # largest profile is too large to exercise it.
+    width = min(b.size(-2), y.size(1))
+    if x.size(0) >= 64 or (envs.VLLM_BATCH_INVARIANT and x.size(0) >= 32):
         lora_expand.try_lora_expand(z[:1], b, y[:1], ids[:1], 0, width, True)
+    if envs.VLLM_BATCH_INVARIANT and x.size(0) > 32 and z.size(1) >= 16 and width >= 512:
+        lora_expand.try_lora_expand(z[:32], b, y[:32], ids[:32], 0, width, True)
 
 
 def warmup_linear(seen, x, y, weights_a, weights_b, widths, scale, add_inputs, max_seqs):
@@ -100,7 +103,7 @@ def warmup_linear(seen, x, y, weights_a, weights_b, widths, scale, add_inputs, m
     offset = 0
     for a, b, width in zip(weights_a, weights_b, widths):
         z = torch.empty((limit, a.size(-2)), dtype=torch.float32, device=x.device)
-        for rows in (5, 16, 256) if fused else _BGMV_WARMUP_ROWS:
+        for rows in (5, 16, 256) if fused and not envs.VLLM_BATCH_INVARIANT else _BGMV_WARMUP_ROWS:
             if rows > min(limit, max_seqs):
                 break
             lora_shrink.try_lora_shrink(x[:rows], a, z[:rows], ids[:rows], scale)

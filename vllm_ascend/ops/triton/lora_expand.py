@@ -151,6 +151,87 @@ def _expand_sgmv_dot_kernel(
         _write_output(dest, delta, (local[:, None] < size) & (col[None, :] < WIDTH), add_inputs)
 
 
+@triton.jit(do_not_specialize=["rows"])
+def _expand_slot_tiles(
+    z, b, scratch, rows, b_stride, W: tl.constexpr, R: tl.constexpr, M: tl.constexpr, N: tl.constexpr
+):
+    # Write dense tiles first. Masking individual adapter rows in the dot
+    # kernel causes expensive scattered stores on Ascend.
+    p = tl.program_id(0)
+    cols = tl.cdiv(W, N)
+    blocks = tl.cdiv(rows, M)
+    slot = (p // cols) // blocks
+    row = (p // cols) % blocks * M + tl.arange(0, M)
+    col = p % cols * N + tl.arange(0, N)
+    k = tl.arange(0, R)
+    x = tl.load(z + row[:, None] * R + k[None, :], mask=row[:, None] < rows, other=0.0)
+    w = tl.load(b + slot.to(tl.int64) * b_stride + col[:, None] * R + k[None, :], mask=col[:, None] < W, other=0.0)
+    delta = tl.dot(x, tl.trans(w.to(tl.float32)), input_precision="ieee", out_dtype=tl.float32)
+    dest = scratch + (slot * rows + row[:, None]) * W + col[None, :]
+    tl.store(dest, delta, mask=(row[:, None] < rows) & (col[None, :] < W))
+
+
+@triton.jit(do_not_specialize=["rows", "add_inputs"])
+def _select_slot_tiles(scratch, ids, y, rows, slots, stride, offset, W: tl.constexpr, N: tl.constexpr, add_inputs):
+    p = tl.program_id(0)
+    row = p // tl.cdiv(W, N)
+    slot = tl.load(ids + row)
+    if (slot >= 0) & (slot < slots):
+        col = p % tl.cdiv(W, N) * N + tl.arange(0, N)
+        delta = tl.load(scratch + (slot * rows + row) * W + col, mask=col < W, other=0.0)
+        _write_output(y + row.to(tl.int64) * stride + offset + col, delta, col < W, add_inputs)
+
+
+@triton.jit(do_not_specialize=["rows", "tiles", "add_inputs"])
+def _segment_vector_expand(
+    z_ptr,
+    b_ptr,
+    ids_ptr,
+    lengths_ptr,
+    starts_ptr,
+    y_ptr,
+    rows,
+    slots,
+    tiles,
+    stride,
+    offset,
+    b_stride,
+    WIDTH: tl.constexpr,
+    RANK: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    add_inputs,
+):
+    pid = tl.program_id(0)
+    first, size, slot = _segment(ids_ptr, lengths_ptr, starts_ptr, pid // tiles, rows)
+    if (slot < 0) | (slot >= slots) | (size <= 0) | (first >= rows):
+        return
+    cols = tl.cdiv(WIDTH, BLOCK_N)
+    for job in range(pid % tiles, tl.cdiv(size, BLOCK_M) * cols, tiles):
+        local = job // cols * BLOCK_M
+        col = job % cols * BLOCK_N + tl.arange(0, BLOCK_N)
+        k = tl.arange(0, RANK)
+        b = tl.load(
+            b_ptr + slot * b_stride + col[:, None] * RANK + k[None, :], mask=col[:, None] < WIDTH, other=0.0
+        ).to(tl.float32)
+        if RANK == 16:
+            # Keep narrow projections parallel across columns.
+            m = local + tl.arange(0, BLOCK_M)
+            row = first + m
+            z = tl.load(z_ptr + row[:, None] * RANK + k[None, :], mask=m[:, None] < size, other=0.0)
+            delta = tl.sum(z[:, None, :] * b[None, :, :], axis=2)
+            dest = y_ptr + row[:, None] * stride + offset + col[None, :]
+            _write_output(dest, delta, (m[:, None] < size) & (col[None, :] < WIDTH), add_inputs)
+        else:
+            # Reuse one weight tile for consecutive rows of the same adapter.
+            for i in tl.static_range(BLOCK_M):
+                row = first + local + i
+                live = local + i < size
+                z = tl.load(z_ptr + row * RANK + k, mask=live, other=0.0)
+                delta = tl.sum(z[None, :] * b, axis=1)
+                _write_output(y_ptr + row * stride + offset + col, delta, live & (col < WIDTH), add_inputs)
+
+
 @triton.jit
 def _bgmv_linear_kernel(
     x,
@@ -252,9 +333,7 @@ def try_bgmv_linear(x, weights_a, weights_b, y, ids, scale, widths):
     The fused kernel recomputes Shrink for each output tile.
     """
     rows, hidden = x.shape
-    # Fused rank-eight decode uses a vector Shrink, unlike invariant prefill.
-    if envs.VLLM_BATCH_INVARIANT:
-        return False
+    # The rank-eight Shrink tile matches invariant BGMV and SGMV.
     if not 0 < rows <= 4 or ids.shape != (rows,) or not _can_run_linear(x, weights_a, weights_b, y, ids, widths):
         return False
     offset = 0
@@ -352,6 +431,32 @@ def _launch_expand(z, b, y, ids, offset, width, add_inputs, lengths, max_len, st
     # lengths or the grid change. Narrow slices favor the vector kernel.
     invariant = envs.VLLM_BATCH_INVARIANT
     invariant_dot = invariant and rank >= 16 and width >= 512
+    # Limit the FP32 scratch to 32 MiB. Both grids are then below _MAX_GRID.
+    if (
+        invariant_dot
+        and lengths is None
+        and rows >= 32
+        and slots <= 4
+        and slots * rows * width <= 8 * 1024 * 1024
+        and not is_950()
+    ):
+        scratch = torch.empty((slots, rows, width), dtype=torch.float32, device=z.device)
+        m, n = 64, 128 if rank == 64 else 256
+        grid = slots * triton.cdiv(rows, m) * triton.cdiv(width, n)
+        _launch(_expand_slot_tiles, grid, (z, b, scratch), rows, b_stride, width, rank, m, n)
+        _launch(
+            _select_slot_tiles,
+            rows * triton.cdiv(width, 2048),
+            (scratch, ids, y),
+            rows,
+            slots,
+            stride,
+            offset,
+            width,
+            2048,
+            add_inputs,
+        )
+        return True
     if invariant_dot and lengths is None and rows > _MAX_GRID:
         # One implicit segment per token. Split only the launch, never the reduction.
         for start in range(0, rows, _MAX_GRID):
@@ -400,6 +505,27 @@ def _launch_expand(z, b, y, ids, offset, width, add_inputs, lengths, max_len, st
                 block_n,
                 add_inputs,
                 **options,
+            )
+            return True
+        if invariant and rank in (8, 16) and width >= 128:
+            block_m = 8
+            block_n = 64 if rank == 16 else block_n
+            tiles = min(triton.cdiv(hint, block_m) * triton.cdiv(width, block_n), _MAX_GRID // count)
+            _launch(
+                _segment_vector_expand,
+                count * tiles,
+                (z, b, ids, lengths, starts, y),
+                rows,
+                slots,
+                tiles,
+                stride,
+                offset,
+                b_stride,
+                width,
+                rank,
+                block_m,
+                block_n,
+                add_inputs,
             )
             return True
         tiles = min(hint * cols, _MAX_GRID // count)

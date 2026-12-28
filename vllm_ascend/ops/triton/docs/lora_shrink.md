@@ -5,7 +5,7 @@
 - **Function**. Project each token through its selected LoRA A matrix into the existing FP32 buffer. The Punica caller uses [Triton Expand](lora_expand.md) for the B projection.
 - **Formula**. For an active row `t` with slot `s`, compute `out[t, j] = scale * sum_h(x[t, h] * a[s, j, h])`. Inactive rows retain their previous contents.
 - **Algorithm flow**. BGMV uses one reduction per output or a block of rank rows sharing one activation. For sufficiently large batches with one or two slots, it projects a tile through each matrix with FP32 accumulation and selects by device ID. SGMV reuses the segment starts computed by Punica. It uses vector reductions through four tokens and tiled dot products otherwise. Each program owns disjoint output elements.
-- **Batch invariance**. With `VLLM_BATCH_INVARIANT=1`, BGMV and SGMV use FP32 dot accumulation in steps of 256 hidden elements. Decode can treat each token as a one-row segment. The row tile size can still vary because it does not change the reduction over hidden elements.
+- **Batch invariance**. With `VLLM_BATCH_INVARIANT=1`, rank 8 uses a fixed 1024-element FP32 vector reduction across BGMV, segmented SGMV and fused Eager calls. A single token can split the eight output columns across programs while each program still reduces the complete hidden dimension. Other ranks use FP32 dot accumulation in steps of 256 hidden elements. For rank 16 with up to four slots, BGMV can project every slot in a tile and select the active one by device ID.
 - **Supported modes**. A3 and A5 Eager and graph execution. The existing A3 single-slot packed optimization remains available for eligible same-dtype linear projections.
 
 ## Parameters
@@ -50,8 +50,8 @@ options. A launcher cache miss can reuse an existing Triton binary.
 
 For logits, `warmup_logits` probes 1, 4, 16, 32, 33, 64, 129 and 256 rows
 below the profiled batch size. The profile itself covers the actual batch.
-At rank 8, one and two rows use the same vector kernel with 8 and 16 jobs.
-Four rows switch to the row-block kernel. Segmented kernels exclude row and
+With batch invariance disabled, rank 8 uses 8 and 16 vector jobs for one and
+two rows, then switches to row blocks at four rows. Segmented kernels exclude row and
 tile counts from specialization. New dtypes, alignments, shapes or tile
 choices outside the profiled window can still trigger compilation.
 
