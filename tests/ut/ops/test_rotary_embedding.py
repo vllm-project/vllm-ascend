@@ -28,12 +28,15 @@ from vllm.model_executor.layers.rotary_embedding import (
 )
 from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
 
+import vllm_ascend.ops.rotary_embedding as rope_mod
 from vllm_ascend.ops.rotary_embedding import (
     AscendGemma4RotaryEmbedding,
     AscendMRotaryEmbedding,
     AscendRotaryEmbedding,
     AscendYaRNRotaryEmbedding,
+    get_cos_and_sin_slice,
     rope_forward_oot,
+    update_cos_sin,
 )
 
 HEAD_SIZE = 64
@@ -800,3 +803,58 @@ class TestAscendMRotaryEmbeddingRotaryMode:
 
         mock_npu_mrope.assert_called_once()
         assert mock_npu_mrope.call_args.kwargs["rotary_mode"] == expected_mode
+
+
+@pytest.mark.parametrize(
+    "positions",
+    [
+        [3, 1, 4, 1, 5],  # distinct + repeated positions
+        [0],  # single token
+        [7, 7, 7],  # all identical
+        list(range(16)),  # full batch, contiguous
+    ],
+)
+def test_update_cos_sin_matches_per_half_reference(monkeypatch, positions):
+    rope_dim = 64
+    max_tokens = 16
+    cache = torch.arange(max_tokens * rope_dim, dtype=torch.float32).reshape(max_tokens, rope_dim)
+    cos_buf = torch.zeros(1, max_tokens, 1, rope_dim)
+    sin_buf = torch.zeros(1, max_tokens, 1, rope_dim)
+    monkeypatch.setattr(rope_mod, "_cos_sin_cache", cache)
+    monkeypatch.setattr(rope_mod, "_cos", cos_buf)
+    monkeypatch.setattr(rope_mod, "_sin", sin_buf)
+
+    pos = torch.tensor(positions, dtype=torch.long)
+    update_cos_sin(pos)
+    n = pos.numel()
+
+    # Reference: the original per-half gather + expand, computed independently.
+    ref = cache.index_select(0, pos).view(n, 2, -1).repeat(1, 1, 2)
+    ref_cos, ref_sin = ref.chunk(2, dim=-2)
+    torch.testing.assert_close(cos_buf[:, :n], ref_cos.unsqueeze(0))
+    torch.testing.assert_close(sin_buf[:, :n], ref_sin.unsqueeze(0))
+
+    # The slices stay views of the persistent buffers (ACL replay reuses them).
+    cos_slice, sin_slice = get_cos_and_sin_slice()
+    assert cos_slice.data_ptr() == cos_buf.data_ptr()
+    assert sin_slice.data_ptr() == sin_buf.data_ptr()
+    assert cos_slice.shape == (1, n, 1, rope_dim)
+
+
+def test_update_cos_sin_refreshes_in_place_on_new_positions(monkeypatch):
+    rope_dim = 32
+    max_tokens = 8
+    cache = torch.randn(max_tokens, rope_dim)
+    cos_buf = torch.zeros(1, max_tokens, 1, rope_dim)
+    sin_buf = torch.zeros(1, max_tokens, 1, rope_dim)
+    monkeypatch.setattr(rope_mod, "_cos_sin_cache", cache)
+    monkeypatch.setattr(rope_mod, "_cos", cos_buf)
+    monkeypatch.setattr(rope_mod, "_sin", sin_buf)
+
+    update_cos_sin(torch.tensor([2, 5], dtype=torch.long))
+    first_cos = get_cos_and_sin_slice()[0].clone()
+    update_cos_sin(torch.tensor([6, 0, 3], dtype=torch.long))
+    cos_slice, _ = get_cos_and_sin_slice()
+    assert cos_slice.shape == (1, 3, 1, rope_dim)
+    assert cos_slice.data_ptr() == cos_buf.data_ptr()
+    assert not torch.equal(cos_slice[:, :2], first_cos)
