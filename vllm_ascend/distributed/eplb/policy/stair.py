@@ -1265,7 +1265,7 @@ class StairEplbPolicy(AbstractEplbPolicy):
         rank_variances: npt.NDArray[np.float64] = np.zeros(num_ranks, dtype=np.float64)
         rank_variance_scales: npt.NDArray[np.float64] = np.zeros(num_ranks, dtype=np.float64)
         scaled_variances = variances / replicas**2
-        scaled_covariance = 2 * covariance
+        scaled_covariance: npt.NDArray[np.float64] = 2 * covariance
         if not unlimited_single_copy:
             scaled_covariance /= replicas[:, None] * replicas[None, :]
         slot_ids = np.arange(slots_per_rank)
@@ -1390,7 +1390,7 @@ class StairEplbPolicy(AbstractEplbPolicy):
         aligned_ids = cls._align_target_slots(current_placement, placement)
         if unlimited_single_copy:
             # Each expert has exactly one source, including moves across nodes.
-            source = np.empty(num_experts, dtype=np.int64)
+            source: npt.NDArray[np.int64] = np.empty(num_experts, dtype=np.int64)
             source[current_placement.ravel()] = np.arange(num_experts)
             ranks, slots = np.divmod(source[aligned_ids], slots_per_rank)
             return PlacementPlan(aligned_ids, ranks, slots)
