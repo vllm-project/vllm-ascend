@@ -114,6 +114,10 @@ def test_update_seq_lens_skip_sync_keeps_mirror_rows():
     """Skipping the sync must not consume the stale D2H snapshot."""
     mapping = {"a": 0, "b": 1}
     runner = _make_runner(2, mapping, [100, 100], skip_sync=True)
+    runner.input_buffers.post_update_counts = (
+        runner.num_computed_tokens_cpu,
+        runner.num_computed_tokens_event.synchronize,
+    )
     scheduler_output = _make_scheduler_output({"a": 1, "b": 1}, cached_req_ids=["a"])
 
     NPUModelRunner._update_seq_lens_cpu(
@@ -123,6 +127,7 @@ def test_update_seq_lens_skip_sync_keeps_mirror_rows():
     assert runner.req_states.num_computed_tokens_np.tolist() == [0, 0]
     assert runner.input_buffers.seq_lens_cpu.tolist() == [1, 1]
     runner.num_computed_tokens_event.synchronize.assert_not_called()
+    assert runner.input_buffers.post_update_counts is None
 
 
 def test_update_seq_lens_empty_cached_list():

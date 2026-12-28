@@ -64,6 +64,46 @@ def test_get_seq_lens_cpu():
     assert torch.equal(result, expected)
 
 
+def test_mtp_draft_decode_uses_rejection_adjusted_lengths():
+    spec = AscendMTPSpeculator.__new__(AscendMTPSpeculator)
+    spec.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=32))
+    spec.use_dcp = False
+    spec.supports_decode_metadata_update = False
+    spec.num_speculative_steps = 4
+    spec.attn_architecture = "GQA"
+    spec.draft_attn_layer_names = {"draft"}
+    spec._eplb_dummy_run = False
+    buffers = AscendInputBuffers(5, 16, torch.device("cpu"))
+    spec.target_input_buffers = buffers
+    buffers.seq_lens_cpu.copy_(torch.tensor([10, 31, 30, 71, 80]))
+    # The counts are in request-state order. Publish them only after the wait.
+    snapshot = torch.full((5,), -99, dtype=torch.int32)
+    wait = MagicMock(side_effect=lambda: snapshot.copy_(torch.tensor([29, 52, 30, 7, 13])))
+    buffers.post_update_counts = (snapshot, wait)
+    spec.input_batch = SimpleNamespace(num_draft_tokens=9, idx_mapping_np=np.array([3, 0, 2]))
+    metadata = SimpleNamespace(seq_lens_cpu=torch.empty(4, dtype=torch.int32), block_tables=None)
+
+    spec.on_multi_step_decode_begin(3)
+    spec._update_decode_attn_metadata({"draft": metadata}, step=1, num_reqs=3)
+    assert metadata.seq_lens_list == [8, 30, 31, 0]
+    params = spec.build_fia_params(4, {"draft": metadata}, False)
+    for step, expected in enumerate(([8, 30, 31, 0], [9, 31, 32, 0], [10, 32, 32, 0]), 1):
+        spec._update_decode_attn_metadata({"draft": metadata}, step=step, num_reqs=3)
+        assert metadata.seq_lens_list == params[step - 1]["actual_seq_lengths_kv"] == expected
+    spec.on_multi_step_decode_end(3)
+    wait.assert_called_once_with()
+    assert buffers.seq_lens_cpu.tolist() == [10, 31, 30, 71, 80]
+    assert spec._calc_next_seq_lens_cpu(spec._get_seq_lens_cpu(4), 3, 4, 1).tolist() == [11, 32, 31, 0]
+
+    # No stale data or host wait on the following batch without verification.
+    spec.input_batch.num_draft_tokens = 0
+    spec.on_multi_step_decode_begin(2)
+    spec._update_decode_attn_metadata({"draft": metadata}, step=1, num_reqs=2)
+    spec.on_multi_step_decode_end(2)
+    assert metadata.seq_lens_list == [11, 32, 0, 0]
+    wait.assert_called_once_with()
+
+
 def test_dummy_context_lengths_reach_decode_fia():
     """Add the applied dummy context to FIA's CPU mirror without changing Core."""
     buffers = AscendInputBuffers(4, 8, torch.device("cpu"))
