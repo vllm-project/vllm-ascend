@@ -795,8 +795,6 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         index_query_out = None
         index_qk_out = None
         mxfp4_scales = None
-        # TP shards the main KV heads. Indexer CP can replicate the query
-        # heads, but each token still contributes exactly one index key.
         if (
             self.indexer.impl.use_mxfp4
             and key_cache.dtype == torch.float8_e4m3fn
@@ -813,7 +811,8 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             mxfp4_scales = (query_scales, index_pair[1].view(torch.uint8))
             fused_index_cache = index_cache
         elif self.indexer.impl.use_mxfp4:
-            # Preserve fused norm/RoPE/main KV insertion for other cache layouts.
+            # Preserve fused norm/RoPE/main KV insertion. Only the index key
+            # is materialized for the validated FP4 quantization adapter.
             query_rows = qkv.shape[0] * self.num_idx_heads
             index_qk_out = qkv.new_empty((qkv.shape[0] * (self.num_idx_heads + 1), self.idx_head_dim))
             index_query_out = index_qk_out[:query_rows].view(qkv.shape[0], self.num_idx_heads * self.idx_head_dim)
@@ -864,17 +863,17 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         # Window entry can record the last local layer's store event. Enqueue
         # the index key and scale writes before that event covers this layer.
         packed_query = None
-        if mxfp4_scales is not None:
-            actual = index_meta.num_actual_tokens
-            packed = index_query.view(-1, self.num_idx_heads, 64)
-            packed_query = (packed[:actual], mxfp4_scales[0][:actual])
-        elif index_qk_out is not None:
+        if index_qk_out is not None:
             packed_query = pack_mxfp4_query_and_insert_cache(
                 index_pair,
                 index_qk_out,
                 self.num_idx_heads,
                 index_meta.slot_mapping[: index_meta.num_actual_tokens],
             )
+        elif mxfp4_scales is not None:
+            packed = index_query.view(-1, self.num_idx_heads, 64)
+            actual = index_meta.num_actual_tokens
+            packed_query = (packed[:actual], mxfp4_scales[0][:actual])
         with attention_transfer_window():
             topk_idx = self.indexer(index_query) if packed_query is None else self.indexer(index_query, packed_query)
             result = self.impl.forward(self, query, self.kv_cache, topk_idx, attn_output)

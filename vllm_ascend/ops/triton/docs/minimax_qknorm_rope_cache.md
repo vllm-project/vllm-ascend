@@ -1,84 +1,60 @@
-# MiniMax-M3 QK normalization, RoPE and cache insertion
+# MiniMax-M3 QK norm, RoPE and KV cache insertion
 
 ## Description
 
-- **Function**. `minimax_qknorm_rope_cache` prepares main and index queries
-  and inserts main K/V and index K into paged caches. V bypasses normalization
-  and rotation. The operator is specific to MiniMax-M3 sparse attention.
-- **Production caller**. `MiniMaxM3SparseAttention._run_fused_sparse_attention`
-  calls the [Python wrapper](../msa/minimax_qknorm_rope_cache.py) after the
-  projections and before index scoring. The caller waits for transferred
-  caches before writing and orders the writes before the transfer window.
-- **Formula**. For each head of Q, K, index Q and index K, compute
-  `z = BF16(x * rsqrt(sum(x * x) / D + eps) * (1 + weight))` in FP32
-  before the indicated cast. Split the first R lanes of z into equal
-  halves a and b. For the cosine and sine vectors c and s at the row's
-  position, the rotated prefix is `[a*c - b*s, b*c + a*s]`. Copy the
-  remaining lanes unchanged. Round the A5 main Q and K through BF16 before
-  FP8 saturation or compact K encoding.
-- **Supported modes**. The MiniMax-M3 caller accepts BF16 NPU projections,
-  D = 128, matching main and index dimensions, equal norm epsilons, NeoX
-  rotation and at most 262144 rows including padding. The cyclic path
-  supports BF16 and INT8 cache configurations on supported devices,
-  including A3. FP8 with an MXFP4 indexer requires the Ascend 950 family
-  (A5). The indexer checks `DeviceAdaptorFamily.FP8_OPTIMIZED` at construction.
-  A2 support for the A5 path is N/A.
+- **Function**: `minimax_qknorm_rope_cache` applies four Gemma RMSNorms and partial NeoX RoPE, writes the paged caches and returns Q and index Q. The compact prefill path described below batches the main K/V writes across tokens. When `index_scale` is provided, the kernel quantizes index K to INT8 and writes the per-token FP32 dequantization scale in the same launch.
 
-### Algorithm flow
-
-1. Read either one packed projection or two views with separate row strides.
-   Normalize and rotate each query and key. Write Q for all projection rows,
-   including padding. The scorer consumes only the actual index query rows.
-2. Resolve main and index slots independently. A negative slot skips only
-   its own cache write. Never read either map beyond the active prefix.
-3. Write dense K/V or the supplied compact views. A8C4 stores two E2M1
-   values per byte and one BF16 scale per 16 lanes. The scale is
-   `BF16(max(abs(x)) / 6)`, or one for a zero group. Divide in FP32 and
-   round to nearest even. A 128-lane head uses 64 data bytes and 16 scale
-   bytes. Data and scales occupy separate regions of the same physical page.
-4. With MXFP4 scales, encode the BF16-rounded index Q/K in groups of 32
-   lanes using scale algorithm 0. Write E2M1 pairs and E8M0 scale bytes
-   directly. Each row has H local or replicated index queries and **one**
-   index key, independent of the main KV head count. For incompatible index
-   layouts the model materializes BF16 index Q/K and calls the native packing
-   and insertion adapter instead.
-5. The model passes the result to the indexer and sparse attention. The
-   existing `vllm::minimax_m3_fused_sparse_forward` custom op accepts
-   `(qkv, positions, attn_output, layer_name, index_qk=None) -> None`.
-   It declares `attn_output` mutable. The fake implementation returns
-   `None`. Layer-owned cache mutations happen through the forward context
-   inside the opaque call. See the [registration](../../../models/minimax_m3/msa_m3.py)
-   and [model dispatch](../../../models/minimax_m3/minimax_m3.py).
-
-### A3 BF16 and INT8 tiling
-
-On A3, the model enables `tile_decode` for pure decode and `tile_prefill`
-for pure prefill. Eligible batches process multiple rows per program in
-the cyclic kernel. Q uses up to four rows per tile. The grid has
-`min(T // Q_ROWS, vector_core_count)` programs, with `Q_ROWS = 1` on the
-scalar path. The main and index caches use independent slot masks. Mixed
-batches, partial tiles and unsupported layouts keep scalar execution.
+  The optional `index_key_out` mode writes normalized/rotated BF16 index keys
+  to `[T,128]` instead of the index cache. Its caller quantizes those keys and
+  inserts packed FP4 bytes and E8M0 scales. Main K/V follow the cache path described below. This mode requires BF16 normalization weights. Both modes compute
+  `1+weight` in FP32, preserving the ordinary fused prepare's Q/K values before
+  the caller quantizes index Q/K. Materializing index keys does not introduce
+  additional rounding in main Q/K or index Q/K.
+  `index_query_out` optionally supplies the contiguous query region next to
+  `index_key_out`, allowing both to be quantized in one native call without
+  concatenating or quantizing the query a second time.
+- **Location**: [Python wrapper and kernels](../msa/minimax_qknorm_rope_cache.py). [MiniMaxM3SparseAttention](../../../models/minimax_m3/minimax_m3.py) calls the wrapper after projection and before index scoring.
+- **Formula**: For Q, K, index Q and index K, compute `z = BF16(x * rsqrt(mean(x * x) + eps) * (1 + weight))` in FP32 before the cast. Rotate the first R lanes as NeoX halves `[a*cos - b*sin, b*cos + a*sin]`. V bypasses both operations.
+- **Compact A8C4 caches**: `compact_a8c4=True` suppresses
+  the dense FP8 K/V writes. `a8c4_cache` supplies packed data and scale views
+  in the same accounted D80 physical page. Both prefill and decode then
+  use the same FP4 storage. Ordinary FP8 fallback layers keep the dense writes.
+  For single-head compact batches containing prefill and at least 2048
+  active tokens, stage incoming K/V rows in BF16 (4 MiB for 8192 tokens).
+  A second kernel packs 64 rows per program and scatters to the physical
+  page offsets. It uses the same scales, ties-to-even rules and negative
+  slot handling as the fused writer. Pure decode keeps the one-kernel path.
+- **Algorithm flow**:
+  1. The cyclic kernel uses `min(num_tokens // Q_ROWS, vector_core_count)` programs, with `Q_ROWS=1` on the scalar path. Each program handles tokens cyclically and vectorizes Q/K and index Q/K along contiguous head rows. The four normalization weights and Gemma scales are prepared before the token loop and reused across its iterations.
+  2. Cos/sin is loaded from the RoPE cache by `positions`. The RoPE lookup requires no separate gather.
+  3. INT8 index mode (`index_scale` given): the post-RoPE FP32 index K is rounded through BF16 and back — matching the separate A8C8 path, which quantizes the post-Rope BF16 tensor — then the per-token abs-max scale is computed (`max|x| * (1/127)`, zero-amplitude tokens get 1.0), values are rounded to nearest-even (hand-written because Triton's float-to-int cast truncates), clipped to `[-127, 127]`, and the int8 row plus its scale are stored in the same launch.
+  4. INT8 main-cache mode (`k_scale`/`v_scale` given): main K is quantized per (token, head) and V is divided by the static per-channel `v_scale` table in-register, per the GBSA quantType=7 write contract.
+  5. The model calls this through the opaque op `minimax_m3_fused_sparse_forward`, then runs the indexer and sparse attention. The original cache-insertion path is not called again.
+- **Supported modes**: BF16 NPU input, main and index head dimension 128, at most 262144 tokens including graph padding. Packed `[Q | K | V | index Q | index K]` projections and separate QKV/index projections are both supported. The main K/V caches may additionally be INT8 (GBSA quantType=7 KV cache with the `k_scale` ledger and static `v_scale` table), and the index cache may independently be INT8 with its C8 cache-spec FP32 scale companion. Other shapes keep the existing prepare path.
 
 ### A5 MXFP4 tiling
 
-The model selects in-kernel index packing for FP8-backed main caches,
-matching actual main and index lengths, R = 64 and contiguous managed MXFP4
-pages with H in {1, 2, 4}. The tiled kernel requires 128-token main pages
-and 8 or 16 Q heads per local KV head. Decode uses FP8 Q. It accepts
-compact A8C4 views or dense FP8 main K/V with contiguous token, head and
-lane dimensions. Other supported layouts use the cyclic kernel.
+The [indexer](../../../models/minimax_m3/msa_m3.py) requires an Ascend 950
+device for MXFP4. Fused packing requires 128-wide heads, 64 rotary lanes,
+FP8-backed main caches, matching active row counts and contiguous MXFP4
+index pages. The model supplies `mxfp4_scales` when these conditions hold.
+Each token has one index key and 1, 2 or 4 local or replicated index queries.
+The kernel packs BF16-rounded index Q/K in groups of 32 lanes using scale
+algorithm 0. The indexer receives only the active prefix of Q and its scales,
+including on padded prefill. Other index layouts use native packing.
 
-Decode assigns Q tiles per KV group and index tiles once per row range.
-Multi-head KV programs process all local KV heads of a row together.
-The initial KV tile targets eight vectors. The scheduler checks the
-available vector cores and widens Q from four to eight rows, then KV
-to four rows, when that saves a wave within the first two waves.
-Larger grids retain smaller tiles to keep the work balanced.
+The tiled kernel requires 128-token main pages and 8 or 16 Q heads per KV
+head. It accepts compact A8C4 views or dense FP8 pages with contiguous
+token, head and lane dimensions. Other supported layouts use the cyclic kernel.
 
-A single KV group can split off compact V writes or pair Q and index
-work. With one index head, paired programs can use four-row compact KV
-tiles when they fit in a wave. Six-row Q and index tiles with eight-row
-KV tiles can also avoid a second wave.
+- Dense prefill with one KV head, one index head and FP8 Q assigns eight Q
+  rows per tile. KV and index tiles grow from 32 to 64 rows above 32 rows
+  per vector core. The two loops distribute their tails from opposite ends.
+- Prefill with two or four KV heads uses 8 Q, 8 index and 4 KV rows per tile.
+  Non-Union prefill keeps BF16 Q. Only FP8 output uses saturation.
+- Decode uses FP8 Q. The wrapper selects tile sizes from the row count,
+  head counts and vector core count. A single KV group can pair Q with
+  index work or schedule compact V writes separately.
 
 Each token-major KV tile checks the live slots on device. Consecutive valid
 rows can use a bulk write per plane. A C4 tile may not cross a page's
@@ -90,35 +66,10 @@ For compact head-major views, head `h` at slot `s` uses row
 page strides for packed bytes and BF16 scales. With one KV head the two
 orders coincide.
 
-Dense FP8 prefill with one KV head and one index Q head uses a fixed grid.
-Q tiles hold eight rows. Index and KV tiles grow from 32 to 64 rows when
-one 32-row tile per core no longer covers the input. The two cache loops
-distribute their remaining tiles from opposite ends of the grid. With
-wide tiles, each core gets a contiguous range of Q tiles. The core
-processing a partial KV tile gets less Q work to offset masked accesses.
-The kernel checks consecutive positions on each KV tile before loading
-RoPE rows in bulk. Changed positions on replay use the same check.
-Prefill with two or four local KV heads uses the flat grid with 8 query,
-8 index and 4 KV rows per tile. BF16 queries keep their full range.
-Only FP8 output uses the saturation step. Other supported prefill layouts
-use the cyclic kernel.
-
-### Storage and compilation
-
-The tiled call uses one launch and no temporary global workspace. Main Q
-uses `T * Q * D` bytes in FP8. Packed index Q and its caller-provided
-scales use `T * H * (64 + 4)` bytes. These output buffers remain live
-through their consumers. The model owns the cache pages. For single-head
-compact batches containing prefill with at least 2048 active tokens, the
-existing cyclic path stages two BF16 rows of width D per active token,
-then packs in tiles of 64 rows. At 8192 active tokens this costs 4 MiB.
-
-Both entry kernels keep `NUM_TOKENS` and `NUM_SLOTS` as runtime scalars
-with `do_not_specialize`. A grid change alone does not compile a variant.
-The wrapper selects tiles and launch options for warmup and execution.
-There is no separate warmup registration or upstream kernel override.
-Warm each layout and schedule used by a graph bucket before capture.
-A replay can change tensor contents, but captured scalar bounds are fixed.
+The tiled kernel uses a single launch without temporary global workspace.
+FP8 Q and packed index Q with scales occupy `T * Q * D` and `T * H * 68`
+bytes respectively. Warm each layout and schedule before graph capture.
+A replay can change positions and slots but retains captured scalar bounds.
 
 | Tiled compile inputs | Reason |
 | --- | --- |
@@ -129,15 +80,6 @@ A replay can change tensor contents, but captured scalar bounds are fixed.
 | `Q_TILE`, `INDEX_TILE`, `KV_TILE`, `PREFILL`, `SPLIT_V`, `PAIR_QI` | Determine local tensor sizes, loops and program roles |
 | Pointer dtypes, alignment classes and scalar types | Affect the Triton signature even when runtime lengths do not specialize |
 | `enable_fp_fusion=False`, `multibuffer=False`, `hfusion_enable_multiple_consumer_fusion=True` | Preserve rounding and the tested buffer and fusion schedule |
-
-The cyclic kernel also specializes on head and rotary widths, block sizes,
-per-plane strides, materialization, cache and query formats, staging and
-the presence of the MXFP4 scale pair. It disables FP fusion. On A3,
-`ROWS` selects the tile height and multi-row launches disable multibuffering.
-The optional prefill packing launch uses fixed tile and page strides. Changing capacity
-without changing address width or layout does not require a new tiled
-schedule. Changing backend, target or compiler options can invalidate a
-cached binary.
 
 ## Parameters
 
@@ -174,42 +116,26 @@ All tensors belong to the same device. Optional entries state their mode.
 
 ## Constraints
 
-- The wrapper accepts D in {64, 128, 256} and positive even R up to D.
-  MXFP4 requires D = 128 and R = 64. Projection and RoPE rows must have
-  unit inner stride. Main K/V shapes and dtypes must match. Cache page
-  strides may include gaps. The caller supplies in-range positions for
-  every projection row and distinct, in-range nonnegative slots per map.
+- `NUM_SLOTS` and `NUM_TOKENS` are runtime scalars with `do_not_specialize`, so varying the actual token count or loop bound does not create a specialization for each value.
+- Cache capacity can change the tiled kernel's address width. Main and index block sizes may differ on the cyclic path.
+- Cache writes use the actual tensor strides, including block padding.
   On A3, tiled BF16 writes allow interleaved K/V pages. For multi-page
   caches, K and V must share strides `(S, D, D, 1)` with `S >= page_size * D`,
   so rows stay contiguous within each page. `D` is the head dimension.
-- The first A entries of each map control cache writes. Query bounds use T.
-  Masked slot loads return -1. Masked position loads return table row zero.
-  An empty projection returns empty queries before any device launch.
-- `query_fp8=True` requires FP8-backed main caches and a matching explicit
-  dtype if supplied. Decode and Union prefill request FP8 Q on FP8-backed
-  layers. Other prefill consumers keep BF16 Q. GBSA can reuse FP8 Q.
-- Materialized index keys require `index_cache=None` and BF16 weights.
-  An optional `index_query_out` requires `index_key_out`. Neither output
-  buffer can be combined with direct MXFP4 packing.
-- INT8 index K and main K use symmetric per-token scales of
-  `max(abs(x)) / 127` per head, or one for a zero row. Index K first
-  rounds through BF16. Main V uses a positive static per-channel scale.
-  Quotients use FP32 division and nearest-even rounding before clipping
-  to [-127, 127]. Both main scales must be supplied together for INT8.
-- A forward without attention metadata zeroes the attention output and
-  leaves the cache unchanged. No configuration switch is required.
+- Slots outside `num_actual_tokens`, and negative slots, do not update a cache. The caller must keep valid slots in range and must not write the same destination twice in one call.
+- Normalization accumulates in FP32 and rounds back to BF16 before RoPE. Main K is rounded to the model dtype before the cache store. FP8 E4M3 caches are clamped to ±448 before the store.
+- `query_fp8=True` requires FP8 main caches. Decode and Union prefill request FP8 Q on FP8-backed layers. Other prefill consumers keep BF16 Q.
+- The GBSA wrapper reuses an already-FP8 query without another clamp or cast. This is independent of the compiler `fuse_qknorm_rope` pass.
+- INT8 index mode quantizes the post-RoPE index K after an FP32→BF16→FP32 round trip, so its input to quantization is bit-identical to the BF16 cache path. Rounding is round-to-nearest-even: quotients go through `tl.div_rn` (IEEE-correctly-rounded division) and `tl.extra.cann.libdevice.nearbyint` (half-to-even), then clip to `[-127, 127]`; a zero-amplitude token yields a scale of exactly 1.0. The `(int8 value, scale)` pair is self-consistent, which is the contract the scoring op requires.
+- INT8 main caches (`KV_INT8`) follow the GBSA quantType=7 write contract: K is symmetrically quantized per (token, head) with `max|x|/127` scales (zero rows get 1.0), round-to-nearest-even, clipped to `[-127, 127]`; V is divided by the per-channel `v_scale` table with the same rounding. The K-scale entry lands at the `[page, head, token]` address of the slot, matching the eager `npu_scatter_nd_update_sk` fallback bit for bit; the eager `npu_dynamic_quant` truncates ties where the kernel rounds them, and each side stays self-consistent with the scale it writes.
+- A forward without attention metadata only zeroes the attention output and does not touch the cache.
+- No new environment variable. MoE, FlashComm, and speculative-decoding policy are unchanged.
 
 ## Origin and Differences
 
-- **Origin**. The existing Ascend MiniMax-M3 operator follows the fused
-  preparation pattern of vLLM's `fusedMiniMaxQNormRopeKVInsertKernel`.
-  The model calls a local wrapper. It does not replace an upstream Triton
-  symbol or add a public operator.
-- **Differences**. The A5 implementation partitions projection work across
-  vector cores in one tiled launch. It handles separate projections without
-  concatenation, shares one index key across local KV heads and checks page
-  continuity at runtime. The cyclic kernel retains the broader layout and
-  precision support.
+- **Origin**: Ascend PR #15772 and vLLM `fusedMiniMaxQNormRopeKVInsertKernel`. This implementation is independent of #15772 and targets current Ascend main.
+- **Differences**: The operator lives in `ops/triton/msa` with the other MiniMax-M3 Triton kernels. Separate index projections are accepted without a concat or copy. Projection GEMMs stay on the original model path.
+- **A5**: The tiled kernel partitions Q, index and KV work across vector cores. It shares one index key across KV groups and leaves the existing A3 BF16/INT8 tiling in the cyclic kernel.
 
 ## Test Cases
 
@@ -228,16 +154,17 @@ a maximum error of 1. Packed data, index outputs, unchanged regions and the
 A5 differential comparisons above require exact bytes.
 
 ```bash
-TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q tests/ut/models/minimax_m3/test_fused_sparse_prepare.py \
-    tests/ut/ops/triton/msa/test_minimax_qknorm_rope_cache.py
+pytest -q tests/ut/models/minimax_m3
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q tests/ut/ops/triton/msa/test_minimax_qknorm_rope_cache.py
 pytest -q tests/e2e/pull_request/one_card/test_minimax_qknorm_rope_cache.py
 pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_minimax_qknorm_rope_cache_int8.py
-pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_minimax_qknorm_rope_cache_fp8.py
 ```
+
+Unit tests cover the fusion guard, fallback, dummy and fake forwards, separate index projections, and cache-insertion order. NPU tests cover 1 to 8192 tokens, several head layouts, partial and full RoPE, shuffled and negative slots, untouched cache regions, non-contiguous inputs, empty inputs, and graph replay after `positions` or slots change. A3 large-prefill validation additionally samples output/cache correctness and latency at 32768, 65536, 131072, and 262144 tokens. Dynamic-cache cases use 3, 64, 5392, and 8192 blocks. Two FP8 cases are skipped when A5 is not available.
 
 The INT8 tests compare the C8 layouts against a two-step reference: a BF16-mode call of the same kernel provides the post-RoPE index/K rows (the quantization input the separate C8 path also uses), and a CPU `amax * (1/127)` + round-to-nearest-even chain provides the expected `(scale, int8)` pair (the main-cache V entries divide out the static per-channel table first). Scales and untouched-slot behavior (int8 stays 0, ledgers stay at their 1.0 initialization) are compared exactly; int8 entries are compared exactly except for a near-tie tolerance — a `|Δq| ≤ 1` difference is accepted only when the fp64 quotient is within `2^-16` of a `.5` boundary, because the on-device FP32 division is not IEEE-correctly-rounded and can flip the rounding direction of an exact tie (observed once in 64,896 elements; the pair stays self-consistent with the scale it was produced from, which is the scoring-op contract).
 
-### Compilation and performance regression tests
+## Compilation and performance regression tests
 
 The cyclic request-size test uses a fresh real JIT function in a single process. After
 one warmup it independently varies launch token count, `NUM_SLOTS` (including
@@ -278,7 +205,7 @@ negative infinity to +/-448, and compare all non-NaN FP8 bits, including signed
 zero. The `QUERY_FP8` constexpr and query pointer dtype introduce two
 intentional output variants; request counts remain runtime bounds.
 
-### Union prefill integration
+## Union prefill integration
 
 Union prefill can consume the producer's FP8 main query directly. This moves
 its clamp/cast into the existing producer store; it does not change the rounding
