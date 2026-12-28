@@ -1,0 +1,8 @@
+pr: 27793
+entries:
+  - category: performance
+    text: >-
+      Colocated Mistral Large 4 serving with an eager FlashMLA DSpARK draft
+      avoids per-step CPU sequence-length synchronization when PP, PCP, and DCP
+      are all 1 and sparse KV offload, HiSparse, and adaptive verification are disabled.
+    model: mistral-large-4
