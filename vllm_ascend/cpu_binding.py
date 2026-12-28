@@ -185,7 +185,34 @@ class DeviceInfo:
             raise RuntimeError("Failed to get correct chip_logic_id from command 'npu-smi info -m'.")
         return int(chip_logic_id)
 
+    @staticmethod
+    def _visible_npu_fallback() -> list[int] | None:
+        """Return visible/runtime NPU IDs when the mapping table is unavailable."""
+        raw = str(ASCEND_RT_VISIBLE_DEVICES or "")
+        devices: list[int] = []
+        for item in raw.split(","):
+            item = item.strip()
+            if not item:
+                continue
+            if item.isdigit():
+                devices.append(int(item))
+            else:
+                logger.warning("[cpu_bind] ignoring non-integer ASCEND_RT_VISIBLE_DEVICES entry: %r", item)
+        return devices or None
+
     def get_running_npus(self) -> list[int]:
+        if not self.npu_map_info:
+            # 'npu-smi info -m' failed; resolve_logic_id() cannot map process
+            # table rows on an empty map. Fall back to the visible/runtime
+            # device list before resolving the process table so CPU affinity
+            # and NUMA binding can still proceed.
+            visible = self._visible_npu_fallback()
+            if visible:
+                logger.warning(
+                    "[cpu_bind] NPU mapping unavailable; using visible devices %s as the running NPU list.",
+                    visible,
+                )
+                return visible
         npu_message, _ = execute_command(["npu-smi", "info"])
         in_proc_section = False
         proc_npu_field = ""

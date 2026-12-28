@@ -42,3 +42,47 @@ def test_get_npu_map_info_skips_truncated_rows():
 """
     with patch("vllm_ascend.cpu_binding.execute_command", return_value=(output, 0)):
         assert DeviceInfo.get_npu_map_info() == {"0": {"0": "0"}}
+
+
+_PROC_TABLE = (
+    "| NPU ID                    | Process id    | Process name             | Process memory(MB)       |\n"
+    "| 0                          | 2018733       | VLLMWorker_TP            | 30212                   |\n"
+)
+
+
+def _fake_execute_with_failed_map(cmd):
+    if cmd == ["npu-smi", "info", "-m"]:
+        return ("", 1)
+    if cmd == ["npu-smi", "info"]:
+        return (_PROC_TABLE, 0)
+    return ("", 0)
+
+
+def test_device_info_falls_back_to_visible_devices_when_map_query_fails():
+    """A failed -m query must not abort DeviceInfo before the process table is used."""
+    with (
+        patch("vllm_ascend.cpu_binding.execute_command", side_effect=_fake_execute_with_failed_map),
+        patch("vllm_ascend.cpu_binding.ASCEND_RT_VISIBLE_DEVICES", "0"),
+        patch("vllm_ascend.cpu_binding.DeviceInfo.parse_allowed_cpus", return_value=[0, 1]),
+    ):
+        info = DeviceInfo()
+    assert info.npu_map_info == {}
+    assert info.running_npu_list == [0]
+    assert info.all_logic_npus == []
+
+
+def test_device_info_without_visible_devices_raises_when_map_query_fails():
+    with (
+        patch("vllm_ascend.cpu_binding.execute_command", side_effect=_fake_execute_with_failed_map),
+        patch("vllm_ascend.cpu_binding.ASCEND_RT_VISIBLE_DEVICES", None),
+        patch("vllm_ascend.cpu_binding.DeviceInfo.parse_allowed_cpus", return_value=[0, 1]),
+        pytest.raises(RuntimeError),
+    ):
+        DeviceInfo()
+
+
+def test_visible_npu_fallback_skips_invalid_entries():
+    with patch("vllm_ascend.cpu_binding.ASCEND_RT_VISIBLE_DEVICES", "0, , 1"):
+        assert DeviceInfo._visible_npu_fallback() == [0, 1]
+    with patch("vllm_ascend.cpu_binding.ASCEND_RT_VISIBLE_DEVICES", None):
+        assert DeviceInfo._visible_npu_fallback() is None
