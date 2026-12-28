@@ -14,15 +14,36 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-"""[Role] Build cached synthetic MoE routes for performance analysis.
+"""[Role] Build cached synthetic MoE routes for performance analysis and padding redistribution.
 [Invariants] A route contains distinct expert IDs per token under linear placement.
 [Timeouts & Locks] Uses the active forward context without waits or locks.
-[Side-Effect Policy] Allocates route tensors on cache misses and leaves router output untouched.
+[Side-Effect Policy] Allocates route tensors on cache misses; padding redistribution
+rewrites only the padding rows of the router output it is handed, in place.
 """
 
 import torch
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+
+# Padding row counts vary per step, so an unbounded table cache would grow
+# for the life of the process. 64 entries cover the distinct shapes a serving
+# workload cycles through while keeping the retained tables small. Tables a
+# captured graph references are exempt from eviction (see _build_or_get_topk),
+# so the bound is soft by however many distinct shapes get captured.
+_FORCE_EPLB_TOPK_CACHE_MAX_ENTRIES = 64
+
+
+def _is_stream_capturing() -> bool:
+    npu = getattr(torch, "npu", None)
+    if npu is None:
+        return False
+    try:
+        return bool(npu.is_current_stream_capturing())
+    except (AttributeError, RuntimeError):
+        # Fail safe: if capture state cannot be determined, treat the table
+        # as captured and pin it rather than risk evicting storage a graph
+        # still points at.
+        return True
 
 
 def _build_or_get_topk(
@@ -40,6 +61,10 @@ def _build_or_get_topk(
     if cache is None:
         cache = {}
         moe_comm_method._force_eplb_topk_cache = cache
+    pinned_keys = getattr(moe_comm_method, "_force_eplb_topk_pinned_keys", None)
+    if pinned_keys is None:
+        pinned_keys = set()
+        moe_comm_method._force_eplb_topk_pinned_keys = pinned_keys
     ep_size = moe_comm_method.moe_config.ep_size
     ep_rank = moe_comm_method.moe_config.ep_rank
     # AllGather ranks filter a shared token list by local experts. They must
@@ -56,6 +81,15 @@ def _build_or_get_topk(
         device,
         peak_to_mean,
     )
+    # A captured graph holds only the raw pointer of any table it read, with
+    # no Python reference keeping the storage alive. Evicting such a table
+    # would return its storage to the caching allocator for reuse, and graph
+    # replay would then read whatever overwrote it. Pin every key touched
+    # while capturing -- hit or miss, since a graph may capture a table an
+    # earlier eager forward built -- and never evict pinned tables. Pinned
+    # growth is bounded by the distinct shapes actually captured.
+    if _is_stream_capturing():
+        pinned_keys.add(key)
     table = cache.get(key)
     if table is None:
         table = _build_round_robin_topk(
@@ -68,6 +102,15 @@ def _build_or_get_topk(
             dtype=dtype,
             peak_to_mean=peak_to_mean,
         )
+        # FIFO eviction of unpinned tables only: dicts keep insertion order
+        # and a hit does not refresh an entry, so the first unpinned key is
+        # the oldest evictable table. If everything is pinned, the cache
+        # grows past the cap rather than freeing graph-referenced storage.
+        while len(cache) >= _FORCE_EPLB_TOPK_CACHE_MAX_ENTRIES:
+            victim = next((k for k in cache if k not in pinned_keys), None)
+            if victim is None:
+                break
+            cache.pop(victim)
         cache[key] = table
     return table
 
@@ -94,6 +137,62 @@ def get_force_eplb_topk(
         peak_to_mean=peak_to_mean,
         replicated_tokens=replicated_tokens,
     )
+
+
+def redistribute_padding_topk(
+    topk_ids: torch.Tensor,
+    num_source_tokens: int,
+    num_logical_experts: int,
+    *,
+    num_shared_experts: int = 0,
+) -> torch.Tensor:
+    """Spread trailing padding rows across experts, leaving source rows intact.
+
+    DP alignment pads a sequence-parallel shard with zero hidden states and
+    router logits. When the MegaMoE operator cannot consume an active mask
+    (Ascend 950 / A5 takes ``x_active_mask=None``), those identical padding
+    rows route to the same few experts and concentrate dispatch work that
+    finalize then discards. Replacing only the padding rows' routed expert
+    IDs with a round-robin table keeps the uniform shape the operator needs
+    without touching real token routes or routing weights. Shared-expert
+    columns appended by mix placement are preserved as-is.
+
+    The padding rows are rewritten in place and ``topk_ids`` itself is
+    returned, so callers must hand over a tensor they own (the router
+    output qualifies: it is freshly allocated per forward, never a view
+    into a persistent buffer).
+    """
+    if num_source_tokens < 0:
+        raise ValueError(f"num_source_tokens must be non-negative, got {num_source_tokens}")
+    if num_shared_experts < 0 or num_shared_experts >= topk_ids.shape[1]:
+        # Fail open like the other guards below: this is a performance fix on
+        # a path that already runs today, so keep the router's padding routes
+        # instead of failing the forward on an unexpected layout.
+        return topk_ids
+    if num_source_tokens >= topk_ids.shape[0]:
+        return topk_ids
+
+    # This is a performance fix on a path that already runs today; if the
+    # expert layout cannot form a round-robin table, keep the router's
+    # padding routes instead of failing the forward.
+    moe_comm_method = _EXTRA_CTX.moe_comm_method
+    if moe_comm_method is not None:
+        ep_size = moe_comm_method.moe_config.ep_size
+        if ep_size <= 0 or num_logical_experts % ep_size != 0:
+            return topk_ids
+
+    routed_width = topk_ids.shape[1] - num_shared_experts
+    balanced = get_force_eplb_topk(
+        topk_ids[num_source_tokens:, :routed_width],
+        num_logical_experts,
+    )
+    if balanced is None:
+        return topk_ids
+    # In place: only the padding rows' routed columns are overwritten, so
+    # source rows and shared-expert columns keep their router values and
+    # the hot path avoids rebuilding the whole tensor with torch.cat.
+    topk_ids[num_source_tokens:, :routed_width].copy_(balanced)
+    return topk_ids
 
 
 def _build_round_robin_topk(
