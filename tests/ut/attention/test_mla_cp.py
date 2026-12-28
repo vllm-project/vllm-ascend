@@ -865,7 +865,7 @@ class TestMLADCPQReplication(unittest.TestCase):
         impl.v_head_dim = 3
         impl.num_kv_heads = 1
         impl.enable_mlapo = impl.fa_quant_layer = False
-        impl.use_mla_rope = impl.enable_kv_nz = False
+        impl.use_mla_rope = False
         return impl
 
     def test_direct_and_low_rank_preprocess_projects_prefill_and_decode_separately(self):

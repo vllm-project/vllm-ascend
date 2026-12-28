@@ -84,6 +84,7 @@
 #       requests simultaneously in a single scheduling session. This can impact the overall system throughput
 #       and performance in some scenarios.
 #    How：
+#       Use the scheduler's native local prefix lookup before connector loads.
 #       Set --additional-config '{"enable_balance_scheduling": true}' or
 #       set environmental variable VLLM_ASCEND_BALANCE_SCHEDULING=1 (deprecated).
 #    Related PR (if no, explain why):
@@ -282,6 +283,14 @@
 #   Use the native coordinator and manager grouping for prefix lookups.
 #   Align cache hits to compression boundaries of non-cacheable layers, and
 #   disable prefix caching when every group is private to the request.
+#
+# ** 9a. File: platform/patch_single_type_kv_cache_manager.py**
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   Target: AscendKVCacheConfigBuilder.get_kv_cache_groups and KVCacheManager connector lookup on v0.35.0/v0.36.0.
+#   Why: Partial draft hits need window-aware lookup and a common attention boundary.
+#   How: Wrap grouping to select the DFlash window backport only for explicit --prefix-match-unit.
+#   Related PR: https://github.com/vllm-project/vllm/pull/67547 and vllm-project/vllm#66132
+#   Future plan: Drop the connector fix once all supported versions include #66132 and the window patch after #67547.
 #
 # ** 10a. File: platform/patch_mamba_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1168,10 +1177,11 @@
 #      cleared only after a successful copy so failed flushes are retried.
 #    Related PR (if no, explain why):
 #      Upstream vllm#62748 already guarded the Sampler staged-write flush
-#      (removed here per review; arrives via main2main). No upstream PR yet
-#      for the num_blocks flush; follow https://github.com/vllm-project/vllm/pull/65880.
+#      (removed here per review; arrives via main2main). Upstream
+#      https://github.com/vllm-project/vllm/pull/65880 added equivalent dirty
+#      tracking to BlockTables on main; this patch is now release-only.
 #    Future Plan:
-#      Remove when upstream adds dirty tracking to UvaBackedTensor flushes.
+#      Remove when the 0.36.0 release lane is dropped.
 #
 
 # ** 37. File: worker/patch_external_weight_filter.py**
@@ -1221,6 +1231,21 @@
 #    Future Plan:
 #       Remove the override when upstream Kimi respects platform support
 #       for quantization, attention and cache defaults.
+#
+# ** File: platform/patch_glm54_config.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `transformers.AutoConfig`, `vllm.transformers_utils.config`,
+#      `vllm.transformers_utils.model_arch_config_convertor`,
+#      `vllm.model_executor.models.config`
+#    Why:
+#       The pinned vLLM revision does not register GLM Loop checkpoint configs.
+#    How:
+#       Register config types, MLA architecture metadata and model validation.
+#    Related PR:
+#       https://github.com/vllm-project/vllm/pull/77220
+#    Future Plan:
+#       Reuse native GLM Loop config registration once supported vLLM versions
+#       provide it and the Ascend attention, cache and quantization hooks are preserved.
 #
 # ** File: worker/patch_dummy_weight.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

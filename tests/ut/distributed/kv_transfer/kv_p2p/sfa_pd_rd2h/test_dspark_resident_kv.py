@@ -65,7 +65,7 @@ def _prefill_runner(
     connector="SfaRemoteD2HConnector",
 ):
     runner = NPUModelRunner.__new__(NPUModelRunner)
-    runner.debugger = None
+    runner._msprobe = None
     runner.model_state = SimpleNamespace()
     runner.prompt_logprobs_worker = None
     runner.is_pooling_model = False
