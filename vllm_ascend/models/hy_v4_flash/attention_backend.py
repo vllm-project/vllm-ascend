@@ -81,15 +81,59 @@ class FlashAttentionMetadata:
     expanded_window_plan: tuple | None = None
     flashmla_request_slots: torch.Tensor | None = None
     flashmla_request_slots_cpu: tuple[int, ...] = ()
-    flashmla_seed_reqs: tuple[bool, ...] = ()
+    seed_history_reqs: tuple[bool, ...] = ()
     flashmla_seed_flags: torch.Tensor | None = None
-    flashmla_seq_lens: torch.Tensor | None = None
+    device_seq_lens: torch.Tensor | None = None
     # Completed prompt tokens are a guaranteed prefix, even after draft rejection.
     eager_prompt_tokens_cpu: tuple[int, ...] | None = None
     eager_query_rows: tuple[tuple[torch.Tensor, torch.Tensor], ...] = ()
     eager_geometry: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
     eager_window: torch.Tensor | None = None
     eager_flags: torch.Tensor | None = None
+
+
+def prepare_eager_lengths(metadata, input_batch, seeded_requests):
+    """Bind exact prompt progress and device decode geometry, independent of SWA cache storage."""
+    count = input_batch.num_reqs
+    # Adaptive verification can distribute a partial draft budget differently
+    # on device. Right-align each request in its scheduled width, once per step.
+    query_rows: tuple[tuple[torch.Tensor, torch.Tensor], ...] = ()
+    progress = tuple(map(int, input_batch.num_computed_prefill_tokens_np[:count]))
+    drafts = getattr(input_batch, "num_draft_tokens_per_req", None)
+    if drafts is not None and 0 < input_batch.num_draft_tokens < drafts.sum():
+        starts = input_batch.query_start_loc.long()
+        rows = []
+        # Only verification requests (the leading rows) can move.
+        for i, width in enumerate(input_batch.num_scheduled_tokens[:count]):
+            if not drafts[i]:
+                break
+            size = min(int(width), input_batch.num_tokens)
+            token = starts[i + 1 : i + 2] + torch.arange(-size, 0, device=starts.device)
+            # Distinct indices even for leading padding. Masked writes preserve
+            # any neighboring request's rows at those indices.
+            rows.append((token.remainder(input_batch.num_tokens), token >= starts[i : i + 1]))
+        query_rows = tuple(rows)
+    for meta in {id(m): m for m in metadata.values()}.values():
+        if not hasattr(meta, "device_seq_lens"):
+            continue
+        batch = len(meta.seq_lens)
+        prefill = meta.prefill_reqs or (False,) * batch
+        meta.seed_history_reqs = tuple(
+            prefill[i] or req not in seeded_requests for i, req in enumerate(input_batch.req_ids)
+        ) + (False,) * (batch - count)
+        # The builder already bound device_seq_lens and query_start_loc_device.
+        # Prompt progress is exact. Decode lengths on the host are only bounds.
+        meta.prefill_reqs = prefill
+        meta.eager_prompt_tokens_cpu = progress
+        meta.eager_query_rows = query_rows
+        meta.eager_geometry = None
+        meta.eager_window = None
+        meta.eager_flags = None
+        if any(prefill):
+            loc = meta.query_start_loc
+            meta.seq_lens = tuple(
+                progress[i] + loc[i + 1] - loc[i] if prefill[i] else bound for i, bound in enumerate(meta.seq_lens)
+            )
 
 
 def get_flash_attention_metadata(layer_name: str | None = None) -> FlashAttentionMetadata | None:
@@ -170,7 +214,7 @@ class FlashMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetadata]):
             precise_decode_reqs,
             prefill_reqs=prefill_reqs,
             query_start_loc_device=getattr(meta, "query_start_loc", None),
-            flashmla_seq_lens=getattr(meta, "seq_lens", None),
+            device_seq_lens=getattr(meta, "seq_lens", None),
         )
 
     def build_for_cudagraph_capture(self, common_attn_metadata):
@@ -1059,7 +1103,7 @@ def _eager_geometry(layer, meta, cache, block_size, position_ndim, dtype):
     if not 0 < width <= BATCH_VERIFY_MAX_QUERIES or any(v != j * width for j, v in enumerate(meta.query_start_loc)):
         return None
     if meta.eager_geometry is None:
-        lengths = meta.flashmla_seq_lens[:n].long()
+        lengths = meta.device_seq_lens[:n].long()
         visible = lengths[:, None] + torch.arange(-width, 0, device=lengths.device)
         visible.masked_fill_(meta.slot_mapping[: n * width].view(n, width) < 0, -1)
         ends = visible.amax(dim=1) + 1
@@ -1068,11 +1112,11 @@ def _eager_geometry(layer, meta, cache, block_size, position_ndim, dtype):
     visible, ends, history = meta.eager_geometry
     if layer.indexer is not None:
         tables = meta.block_table[:n]
-        if layer.decode_index_pages is not None and any(meta.flashmla_seed_reqs):
+        if layer.decode_index_pages is not None and any(meta.seed_history_reqs):
             from vllm_ascend.ops.triton.hy_v4_flash.indexpool_cache import seed_history
 
             if meta.eager_flags is None:
-                flags = torch.tensor(meta.flashmla_seed_reqs, dtype=torch.int32, device="cpu", pin_memory=True)
+                flags = torch.tensor(meta.seed_history_reqs, dtype=torch.int32, device="cpu", pin_memory=True)
                 meta.eager_flags = flags.to(cache.device, non_blocking=True)
             seed_history(
                 cache,
@@ -1150,7 +1194,7 @@ def _attend_decode_request(
         # Keep Python shape decisions on the host. Never convert the corrected
         # device length to a Python scalar, including in min() or a branch.
         host_bound = min(host_bound, layer.max_model_len)
-        device_end = meta.flashmla_seq_lens[request : request + 1].long()
+        device_end = meta.device_seq_lens[request : request + 1].long()
         visible = device_end + torch.arange(-count, 0, device=query.device)
         if dynamic:
             visible.masked_fill_(~live | (meta.slot_mapping.index_select(0, token_ids) < 0), -1)
@@ -1162,7 +1206,7 @@ def _attend_decode_request(
             # overwrite its scale. An entirely padded row has no history.
             device_end = visible.amax(0, keepdim=True) + 1
             history = torch.minimum(history, device_end)
-            if layer.decode_index_pages is not None and meta.flashmla_seed_reqs[request]:
+            if layer.decode_index_pages is not None and meta.seed_history_reqs[request]:
                 from vllm_ascend.ops.triton.hy_v4_flash.indexpool_cache import seed_history
 
                 seed_history(

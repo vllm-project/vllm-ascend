@@ -1456,6 +1456,7 @@ def test_async_dfly_rejections_do_not_expose_future_kv(monkeypatch, decode_optim
         num_reqs=1,
         query_start_loc_cpu=torch.tensor([0, 6]),
         seq_lens_cpu=lengths,
+        seq_lens=torch.tensor([107], dtype=torch.int32),
         block_table_tensor=torch.tensor([[0, 1]]),
         slot_mapping=torch.arange(6),
         is_prefilling=torch.tensor([False]),
@@ -1464,6 +1465,14 @@ def test_async_dfly_rejections_do_not_expose_future_kv(monkeypatch, decode_optim
         None, ["test.attn"], SimpleNamespace(speculative_config=object()), torch.device("cpu")
     )
     meta = builder.build(0, common)
+    skip = decode_optimizations and uses_dfly
+    assert state.can_skip_spec_cpu_length_sync() == skip
+    if skip:
+        batch.num_reqs = 1
+        batch.num_computed_prefill_tokens_np = np.array([100])
+        attention_backend.prepare_eager_lengths({"target": meta}, batch, set())
+        assert meta.flashmla_request_slots is None
+        assert meta.device_seq_lens is common.seq_lens
     cache = torch.zeros(128, 576)
     layer = SimpleNamespace(
         indexer=None,
@@ -1488,8 +1497,8 @@ def test_async_dfly_rejections_do_not_expose_future_kv(monkeypatch, decode_optim
     # Query position 101 cannot see row 102, but the following query can.
     torch.testing.assert_close(outputs[0][0], outputs[1][0], rtol=0, atol=0)
     assert not torch.equal(outputs[0][1], outputs[1][1])
-    assert meta.seq_lens == (107,)
-    assert runner._sync_num_computed_tokens.call_count == 2
+    assert meta.seq_lens == ((112,) if skip else (107,))
+    assert runner._sync_num_computed_tokens.call_count == (0 if skip else 2)
 
 
 @pytest.mark.parametrize(

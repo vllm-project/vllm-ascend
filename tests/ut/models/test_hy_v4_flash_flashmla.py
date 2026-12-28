@@ -160,7 +160,7 @@ class TestHY4FlashMLA(unittest.TestCase):
             flashmla_request_slots=torch.tensor(requests, dtype=torch.int32),
             flashmla_request_slots_cpu=tuple(requests),
             prefill_reqs=(),
-            flashmla_seq_lens=torch.tensor(lengths, dtype=torch.int32),
+            device_seq_lens=torch.tensor(lengths, dtype=torch.int32),
         )
 
     def test_request_rings_are_bounded_independent_and_keep_capture_addresses(self):
@@ -212,7 +212,7 @@ class TestHY4FlashMLA(unittest.TestCase):
             block_table=table,
             flashmla_request_slots=torch.tensor((2,), dtype=torch.int32),
             flashmla_request_slots_cpu=(2,),
-            flashmla_seq_lens=torch.tensor([650], dtype=torch.int32),
+            device_seq_lens=torch.tensor([650], dtype=torch.int32),
             slot_mapping=torch.ones(1, dtype=torch.int64),
         )
         self.api.seed_cache(layer, raw, admission, 64)
@@ -243,7 +243,7 @@ class TestHY4FlashMLA(unittest.TestCase):
         # A different short request reuses state slot 2 and the same C8 pages.
         raw[:, :512] = 0
         admission.seq_lens = (30,)  # CPU async upper bound exceeds the exact device length.
-        admission.flashmla_seq_lens.fill_(20)
+        admission.device_seq_lens.fill_(20)
         self.api.seed_cache(layer, raw, admission, 64)
         new_slots = (1 + 2 * 6) * 128 + torch.arange(20)
         self.assertEqual(layer.flashmla_cache.view(-1, 576)[new_slots, :512].count_nonzero(), 0)
@@ -306,8 +306,8 @@ class TestHY4FlashMLA(unittest.TestCase):
             block_table=torch.stack((torch.arange(12), torch.arange(12, 24), torch.zeros(12))).int(),
             flashmla_request_slots=torch.tensor((2, 0, -1), dtype=torch.int32),
             flashmla_request_slots_cpu=(2, 0, -1),
-            flashmla_seed_reqs=(False, True, False),
-            flashmla_seq_lens=torch.tensor([700, 600, 0]),
+            seed_history_reqs=(False, True, False),
+            device_seq_lens=torch.tensor([700, 600, 0]),
             slot_mapping=torch.tensor([1, 1, 1, -1, -1, -1, 1]),
         )
         for layer in layers:
@@ -346,9 +346,7 @@ class TestHY4FlashMLA(unittest.TestCase):
                 )
                 expected_flags = [slot != 2 for slot in mapping] + [False] * (3 - len(mapping))
                 seed_flags.copy_(torch.tensor(expected_flags))
-                self.api.prepare_request_slots(
-                    {"a": meta, "b": meta}, batch, buffer, seeded_requests=("2",), seed_flags=seed_flags
-                )
+                self.api.prepare_request_slots({"a": meta, "b": meta}, batch, buffer, seed_flags=seed_flags)
                 self.assertEqual(meta.flashmla_seed_flags.tolist(), expected_flags)
                 self.assertEqual(meta.flashmla_request_slots.data_ptr(), original_ptr)
                 self.assertEqual(meta.flashmla_request_slots_cpu, tuple(mapping) + (-1,) * (3 - len(mapping)))
@@ -383,7 +381,7 @@ class TestHY4FlashMLA(unittest.TestCase):
                     block_table=torch.arange(40, dtype=torch.int32)[None],
                     flashmla_request_slots=torch.tensor((1,), dtype=torch.int32),
                     flashmla_request_slots_cpu=(1,),
-                    flashmla_seq_lens=torch.tensor([ring_tokens], dtype=torch.int32),
+                    device_seq_lens=torch.tensor([ring_tokens], dtype=torch.int32),
                     slot_mapping=torch.ones(1, dtype=torch.int64),
                 )
                 self.api.seed_cache(layer, layer.kv_cache.view(-1, 1000), admission, page)
@@ -418,17 +416,21 @@ class TestHY4FlashMLA(unittest.TestCase):
             "vllm_ascend/models/hy_v4_flash/engram.py",
             "FlashModelState",
             ModelBase,
-            {"prepare_attn", "remove_request"},
+            {"prepare_attn", "remove_request", "can_skip_spec_cpu_length_sync"},
             {
                 "torch": torch,
                 "CUDAGraphMode": mode,
                 "flash_metadata_batch": nullcontext,
+                "prepare_eager_lengths": _top_level_function(
+                    "vllm_ascend/models/hy_v4_flash/attention_backend.py", "prepare_eager_lengths", {"torch": torch}
+                ),
                 "__name__": "vllm_ascend.models.hy_v4_flash.flashmla",
                 "__package__": "vllm_ascend.models.hy_v4_flash",
             },
         )
         model = model_cls()
         model._decode_optimizations = True
+        model._flash_model = SimpleNamespace(uses_dfly=True)
         model._flashmla_request_slots = torch.full((3,), -1, dtype=torch.int32)
         model._pool_refresh = torch.zeros(3, dtype=torch.int32)
         model._pool_requests = set()
@@ -459,21 +461,75 @@ class TestHY4FlashMLA(unittest.TestCase):
         with _no_host_reads():
             model.prepare_attn(batch, mode.NONE)
         self.assertEqual(meta.seq_lens, (890,))
-        self.assertEqual(meta.flashmla_seed_reqs, (True,))
+        self.assertEqual(meta.seed_history_reqs, (True,))
         self.assertEqual(model._pool_refresh.tolist(), [0, 0, 0])
         meta.prefill_reqs = (False,)
         for req, slot, cold in (("request", 2, False), ("other", 2, True), ("other", 2, False), ("other", 0, True)):
             batch.req_ids, batch.idx_mapping_np = [req], [slot]
             batch.idx_mapping.fill_(slot)
             model.prepare_attn(batch, mode.NONE)
-            self.assertEqual(meta.flashmla_seed_reqs, (cold,))
+            self.assertEqual(meta.seed_history_reqs, (cold,))
         model.remove_request("other")
         model.prepare_attn(batch, mode.NONE)
-        self.assertEqual(meta.flashmla_seed_reqs, (True,))
+        self.assertEqual(meta.seed_history_reqs, (True,))
         model.prepare_attn(batch, mode.FULL)
         self.assertEqual(meta.flashmla_seed_flags.tolist(), [True])
         model.prepare_attn(batch, mode.NONE)
-        self.assertEqual(meta.flashmla_seed_reqs, (True,))
+        self.assertEqual(meta.seed_history_reqs, (True,))
+
+    def test_mixed_eager_lengths_without_flashmla_slots(self):
+        meta = SimpleNamespace(
+            device_seq_lens=torch.tensor([107, 21], dtype=torch.int32),
+            seq_lens=(112, 28),
+            prefill_reqs=(False, True),
+            query_start_loc=(0, 6, 10),
+            flashmla_request_slots=None,
+        )
+
+        class ModelBase:
+            def prepare_attn(self, *args, **kwargs):
+                return {"swa": meta, "index": meta}
+
+        mode = SimpleNamespace(FULL=1, NONE=0)
+        model_cls = _class_methods(
+            "vllm_ascend/models/hy_v4_flash/engram.py",
+            "FlashModelState",
+            ModelBase,
+            {"prepare_attn", "can_skip_spec_cpu_length_sync"},
+            {
+                "torch": torch,
+                "CUDAGraphMode": mode,
+                "flash_metadata_batch": nullcontext,
+                "prepare_eager_lengths": _top_level_function(
+                    "vllm_ascend/models/hy_v4_flash/attention_backend.py", "prepare_eager_lengths", {"torch": torch}
+                ),
+            },
+        )
+        model = model_cls()
+        model._decode_optimizations = True
+        model._flash_model = SimpleNamespace(uses_dfly=True)
+        model._flashmla_request_slots = None
+        batch = SimpleNamespace(
+            num_reqs=2,
+            req_ids=["decode", "prompt"],
+            is_dummy=False,
+            has_prefill=True,
+            num_computed_prefill_tokens_np=[100, 17],
+        )
+        with _no_host_reads():
+            assert model.can_skip_spec_cpu_length_sync()
+            model.prepare_attn(batch, mode.NONE)
+        assert meta.seq_lens == (112, 21)
+        assert meta.eager_prompt_tokens_cpu == (100, 17)
+        assert meta.flashmla_request_slots is None
+        assert not hasattr(model, "_eager_request_slots")
+        # A derived IndexPool still needs request ownership without SWA rings.
+        model._pool_refresh = torch.zeros(2, dtype=torch.int32)
+        batch.idx_mapping_np = [1, 0]
+        for expected in [(True, True), (False, True)]:
+            with _no_host_reads():
+                model.prepare_attn(batch, mode.NONE)
+            assert meta.seed_history_reqs == expected
 
     def test_uniform_eager_geometry_masks_rejected_slots_and_batches_layer_reads(self):
         read = Mock(return_value=(torch.empty(4, 3, 8), torch.empty(4, 3, dtype=torch.bool)))
@@ -491,7 +547,7 @@ class TestHY4FlashMLA(unittest.TestCase):
         meta = SimpleNamespace(
             seq_lens=(14, 12),
             query_start_loc=(0, 2, 4),
-            flashmla_seq_lens=torch.tensor([10, 8]),
+            device_seq_lens=torch.tensor([10, 8]),
             slot_mapping=torch.tensor([8, 9, 6, -1]),
             block_table=torch.tensor([[0], [1]]),
             eager_geometry=None,
@@ -528,6 +584,7 @@ class TestHY4FlashMLA(unittest.TestCase):
         }
         for name in ("mla_context", "window_candidates"):
             _top_level_function(ops, name, scope)
+        prepare_lengths = _top_level_function(backend, "prepare_eager_lengths", scope)
         attend = _top_level_function(backend, "_attend_decode_request", scope)
         torch.manual_seed(51)
         cache = torch.randn(3, 32, 576).bfloat16()
@@ -569,17 +626,15 @@ class TestHY4FlashMLA(unittest.TestCase):
                 layer.topk_snapshot = torch.full((16, 8), -1, dtype=torch.int32)
                 out = torch.full((16, 1024), -2.0, dtype=query.dtype)
                 # FlashMetadataBuilder already supplies both NPU views.
-                meta.flashmla_seq_lens = batch.seq_lens
+                meta.device_seq_lens = batch.seq_lens
                 meta.query_start_loc_device = batch.query_start_loc
                 with _no_host_reads():
-                    self.api.prepare_request_slots(
-                        {"a": meta, "b": meta}, batch, torch.empty(3, dtype=torch.int32), eager=True
-                    )
+                    prepare_lengths({"a": meta, "b": meta}, batch, set())
                     for i, bound in enumerate(meta.seq_lens):
                         if not prefill[i]:
                             attend(layer, meta, i, bound, cache, 64, query, None, out, None, None, 1)
                 self.assertIsNone(meta.decode_seq_lens)
-                self.assertIs(meta.flashmla_seq_lens, batch.seq_lens)
+                self.assertIs(meta.device_seq_lens, batch.seq_lens)
                 expected = torch.full_like(out, -2.0)
                 snapshot = torch.full_like(layer.topk_snapshot, -1)
                 for i, (lo, hi) in enumerate(zip(actual, actual[1:])):
@@ -629,7 +684,7 @@ class TestHY4FlashMLA(unittest.TestCase):
         for bound, end, prefix in ((2047, 2047, 100), (2048, 2043, 100), (2048, 2048, 100), (2048, 2048, 2047)):
             with self.subTest(bound=bound, end=end, prefix=prefix):
                 meta.eager_prompt_tokens_cpu = (prefix,)
-                meta.flashmla_seq_lens.fill_(end)
+                meta.device_seq_lens.fill_(end)
                 layer.topk_snapshot.fill_(-1)
                 with _no_host_reads():
                     scope["_attend_decode_request"](layer, meta, 0, bound, None, 64, q, None, out, None, None, 1)
@@ -698,12 +753,12 @@ class TestHY4FlashMLA(unittest.TestCase):
         )
         meta = self.metadata([17], 6, [0])
         meta.eager_prompt_tokens_cpu = (6,)
-        meta.flashmla_seq_lens = torch.tensor([12])
+        meta.device_seq_lens = torch.tensor([12])
         meta.slot_mapping[-1] = -1
         q = torch.randn(6, 8)
         select.return_value = torch.arange(48).view(1, 6, 8)
         for cold in (True, False):
-            meta.flashmla_seed_reqs = (cold,)
+            meta.seed_history_reqs = (cold,)
             with _no_host_reads():
                 scope["_attend_decode_request"](layer, meta, 0, 17, torch.empty(1), 64, q, None, q.clone(), q, q, 1)
         seed.assert_called_once()

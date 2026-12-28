@@ -65,56 +65,18 @@ def initialize_cache(layer, max_num_reqs, device):
     layer.flashmla_plans = {}
 
 
-def prepare_request_slots(metadata, input_batch, slots, *, eager=False, seeded_requests=(), seed_flags=None):
+def prepare_request_slots(metadata, input_batch, slots, *, seed_flags=None):
     """Bind shared admission flags and copy the stable request-slot mapping."""
     slots.fill_(-1)
     count = input_batch.num_reqs
     slots[:count].copy_(input_batch.idx_mapping[:count], non_blocking=True)
     host_slots = tuple(int(slot) for slot in input_batch.idx_mapping_np[:count])
-    # Adaptive verification can distribute a partial draft budget differently
-    # on device. Right-align each request in its scheduled width, once per step.
-    query_rows: tuple[tuple[torch.Tensor, torch.Tensor], ...] = ()
-    progress = tuple(map(int, input_batch.num_computed_prefill_tokens_np[:count])) if eager else ()
-    drafts = getattr(input_batch, "num_draft_tokens_per_req", None) if eager else None
-    if drafts is not None and 0 < input_batch.num_draft_tokens < drafts.sum():
-        starts = input_batch.query_start_loc.long()
-        rows = []
-        # Only verification requests (the leading rows) can move.
-        for i, width in enumerate(input_batch.num_scheduled_tokens[:count]):
-            if not drafts[i]:
-                break
-            size = min(int(width), input_batch.num_tokens)
-            token = starts[i + 1 : i + 2] + torch.arange(-size, 0, device=starts.device)
-            # Distinct indices even for leading padding. Masked writes preserve
-            # any neighboring request's rows at those indices.
-            rows.append((token.remainder(input_batch.num_tokens), token >= starts[i : i + 1]))
-        query_rows = tuple(rows)
-    entries = {id(m): m for m in metadata.values()}.values() if eager else metadata.values()
-    for meta in entries:
+    for meta in metadata.values():
         if hasattr(meta, "flashmla_request_slots"):
             batch = len(meta.seq_lens)
             meta.flashmla_request_slots = slots[:batch]
             meta.flashmla_request_slots_cpu = host_slots + (-1,) * (batch - count)
             meta.flashmla_seed_flags = seed_flags[:batch] if seed_flags is not None else None
-            prefill = meta.prefill_reqs or (False,) * batch
-            meta.flashmla_seed_reqs = tuple(
-                prefill[i] or req not in seeded_requests for i, req in enumerate(input_batch.req_ids)
-            ) + (False,) * (batch - count)
-            if eager:
-                # The builder already bound flashmla_seq_lens and query_start_loc_device.
-                # Prompt progress is exact. Decode lengths on the host are only bounds.
-                meta.prefill_reqs = prefill
-                meta.eager_prompt_tokens_cpu = progress
-                meta.eager_query_rows = query_rows
-                meta.eager_geometry = None
-                meta.eager_window = None
-                meta.eager_flags = None
-                if any(prefill):
-                    loc = meta.query_start_loc
-                    meta.seq_lens = tuple(
-                        progress[i] + loc[i + 1] - loc[i] if prefill[i] else bound
-                        for i, bound in enumerate(meta.seq_lens)
-                    )
 
 
 def window_plan(layer, meta, num_tokens, device):
@@ -224,7 +186,7 @@ def seed_cache(layer, cache, meta, block_size):
     for inactive graph padding. No long prefix is expanded into BF16.
     """
     batch = len(meta.seq_lens)
-    seed = getattr(meta, "flashmla_seed_reqs", ()) or (True,) * batch
+    seed = getattr(meta, "seed_history_reqs", ()) or (True,) * batch
     stream = torch.npu.current_stream(cache.device).npu_stream
     key = (
         meta.query_start_loc,
@@ -254,7 +216,7 @@ def seed_cache(layer, cache, meta, block_size):
         valid = (meta.slot_mapping[: meta.query_start_loc[-1]] >= 0).to(torch.int64)
         prefix = torch.cat((valid.new_zeros(1), valid.cumsum(0)))
         used = prefix[cu[1:]] - prefix[cu[:-1]]
-        end = meta.flashmla_seq_lens[:batch].long() - (cu[1:] - cu[:-1]) + used
+        end = meta.device_seq_lens[:batch].long() - (cu[1:] - cu[:-1]) + used
         owners = meta.flashmla_request_slots[:batch].long()
         if all(n == width for n in counts):
             count = end.clamp(0, width)
