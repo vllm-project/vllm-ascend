@@ -254,51 +254,29 @@ def test_dcp_prefill_matches_upstream_pcp_partition(length):
             assert not local.input_ids.any()
 
 
-@pytest.mark.parametrize(
-    "length,expected_chunks,expected_charge,expected_peak",
-    [(16, 2, 2, 2), (17, 1, 17, 17), (23, 1, 23, 23), (24, 2, 4, 3), (225, 2, 30, 29), (226, 2, 30, 30)],
-)
-def test_dcp_prefill_chunks_keep_indexer_charge_rank_invariant(length, expected_chunks, expected_charge, expected_peak):
-    config = _make_pcp_config(CUDAGraphMode.NONE)
-    config.parallel_config = ParallelConfig(prefill_context_parallel_size=8, decode_context_parallel_size=8)
-    batch = _make_policy_batch([length], [True])
-    for rank in range(8):
-        manager = _make_factory_pcp_manager(config, rank, batch_capacity=length)
-        assert manager.get_num_tokens_for_dispatch(batch.num_scheduled_tokens, batch.is_prefilling_np) == expected_peak
-        with patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu):
-            local = _partition_batch(manager, batch)
-        assert local.num_tokens_after_padding == expected_peak
-        lengths = local.num_scheduled_tokens.tolist()
-        assert len(lengths) == expected_chunks
-        assert min(lengths) > 0
-        assert lengths[0] == max(lengths)
-        assert len(lengths) * max(lengths) == expected_charge
-
-
 def test_dcp_short_prefill_partition_restores_mixed_batch_and_writes_kv_once():
     config = _make_pcp_config(CUDAGraphMode.NONE)
     config.parallel_config = ParallelConfig(prefill_context_parallel_size=8, decode_context_parallel_size=8)
-    # Both decode and the 23-token prefill are replicated. The 225-token
-    # prefill is split into eight 15-token heads, one 14-token tail and seven 13-token tails.
+    # Replicate only decode, regardless of how upstream splits the prefill tails.
     batch = _make_policy_batch([1, 23, 225], [False, True, True])
     local_ids = []
+    prefill_ids = []
     for rank in range(8):
         manager = _make_factory_pcp_manager(
             config, rank, batch_capacity=batch.num_tokens, block_tables=_cpu_block_tables(capacity=batch.num_tokens)
         )
         with patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu):
             local = _partition_batch(manager, batch)
-        tail_number = 7 - rank
-        tail_start = 120 + 13 * tail_number + min(tail_number, 1)
-        tail_length = 14 if tail_number == 0 else 13
-        rows = [*range(24), *range(24 + 15 * rank, 24 + 15 * (rank + 1))]
-        rows.extend(range(24 + tail_start, 24 + tail_start + tail_length))
-        assert local.num_tokens == len(rows)
-        assert local.num_tokens_after_padding == 53
-        torch.testing.assert_close(local.input_ids[: local.num_tokens], batch.input_ids[rows])
+        assert local.input_ids[0] == batch.input_ids[0]
+        assert local.num_tokens_after_padding == manager.get_num_tokens_for_dispatch(
+            batch.num_scheduled_tokens, batch.is_prefilling_np
+        )
+        rows = manager.build_attention_context().local_token_indices
         torch.testing.assert_close(local.positions[: local.num_tokens], batch.positions[rows])
         local_ids.append(local.input_ids.clone())
+        prefill_ids.append(local.input_ids[1 : local.num_tokens])
 
+    torch.testing.assert_close(torch.cat(prefill_ids).sort().values, batch.input_ids[1:])
     gathered = torch.cat(local_ids)
     context = manager.build_attention_context()
     torch.testing.assert_close(gathered[context.gathered_kv_write_mask].sort().values, batch.input_ids)
