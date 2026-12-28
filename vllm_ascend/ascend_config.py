@@ -910,6 +910,8 @@ class AscendConfig:
         )
     )
     enable_prefill_mc2: bool = False
+    # Experimental BF16 TP4/EP4 pure-prefill row-ID dispatch with hidden AG overlap.
+    enable_indexed_prefill_dispatch: bool = False
     multistream_overlap_shared_expert: bool = False
     kv_pool_range_debug: bool = False
     kv_pool_get_merge_layers: int = Field(default=1, ge=1, strict=True)
