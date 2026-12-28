@@ -16,6 +16,7 @@
 #
 
 
+from fnmatch import fnmatchcase
 from typing import Any
 
 import torch
@@ -414,6 +415,14 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
                 "w2_weight": tuple(layer.w2_weight.data.shape),
                 "w2_weight_scale": tuple(layer.w2_weight_scale.data.shape),
             }
+        if not self.use_expert_weight_list and hasattr(layer.w13_weight, "_ckpt"):
+            # Direct reload would repack preserved NZ bytes as checkpoint data.
+            for pattern in get_current_vllm_config().model_config.sleep_preserve_parameter_names:
+                if any(
+                    fnmatchcase(f"{layer.layer_name}.routed_experts.{name}", pattern)
+                    for name in layer._mxfp4_original_shapes
+                ):
+                    raise AssertionError(f"MXFP4 direct reload cannot preserve expert parameters matching {pattern!r}.")
         g, n, k = layer.w13_weight_scale.shape
         layer.w13_weight_scale.data = layer.w13_weight_scale.data.reshape(g, n, k // 2, 2)
         g, n, k = layer.w2_weight_scale.shape

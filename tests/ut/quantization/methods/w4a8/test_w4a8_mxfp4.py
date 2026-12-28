@@ -341,6 +341,19 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
 
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.get_current_vllm_config")
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.use_cann_megamoe", return_value=False)
+    def test_direct_reload_rejects_preserved_experts(self, mock_use_cann_megamoe, mock_vllm):
+        layer = self._make_moe_layer()
+        layer.layer_name = "model.layers.0.mlp.experts"
+        layer.w13_weight._ckpt = object()
+        for pattern in ("*.experts.*", "*.routed_experts.w2_weight_scale"):
+            with self.subTest(pattern=pattern):
+                mock_vllm.return_value.model_config.sleep_preserve_parameter_names = [pattern]
+                with self.assertRaisesRegex(AssertionError, "MXFP4 direct reload cannot preserve"):
+                    self.scheme.process_weights_after_loading(layer)
+        self.mock_nz_npu.npu_format_cast.assert_not_called()
+
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.get_current_vllm_config")
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.use_cann_megamoe", return_value=False)
     def test_direct_reload_reuses_nz_and_gmm_views(self, mock_use_cann_megamoe, mock_vllm):
         # Use a reversible transform so a skipped cast or a stale view is observable.
         self.mock_nz_npu.npu_format_cast.side_effect = lambda x, *a, **kw: x.flip(-1)
