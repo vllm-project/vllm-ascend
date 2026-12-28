@@ -2223,6 +2223,46 @@ def test_prepare_inputs_refreshes_captured_padding_storage(monkeypatch, enabled)
         assert not buffers.positions[valid:padded].count_nonzero()
 
 
+@pytest.mark.parametrize("kimi_dspark", [False, True])
+def test_finegrained_tp_preserves_short_pd_prompt_tail(kimi_dspark):
+    from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
+
+    runner, output, _, desc = _prepare_inputs_runner(full_cg=True)
+    runner._finegrained_tp_requires_graph = True
+    runner.decode_query_len = desc.uniform_token_count = 4
+    runner.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+    if kimi_dspark:
+        runner.model_state = Mock(spec=MambaHybridModelState, num_new_sampled_tokens_per_step=1)
+        runner.model_config.architecture = "KimiK31ForConditionalGeneration"
+        runner.speculative_config = SimpleNamespace(method="dspark")
+        runner.use_fia = False
+
+    # 4094 prompt tokens and max_tokens=2 leave no room for placeholder drafts.
+    state = _make_batch_state([4093, 4093], [1, 1], [4094, 4094])._replace(req_ids=["r0", "r1"])
+    output.num_scheduled_tokens = dict.fromkeys(state.req_ids, 1)
+    output.total_num_scheduled_tokens = 2
+    with patch.object(GPUModelRunner, "gather_batch_req_state", return_value=(state, 1)):
+        gathered, uniform = runner.gather_batch_req_state(output, False)
+    assert (gathered.num_tokens, uniform) == (8, 4)
+    assert gathered.has_prefill
+
+    runner.req_states.all_token_ids.gpu = torch.arange(2 * 4096, dtype=torch.int32).view(2, -1)
+    runner.req_states.num_computed_tokens.gpu = torch.tensor([4093, 4093], dtype=torch.int32)
+    buffers = runner.input_buffers
+    buffers.input_ids.fill_(-1)
+    buffers.seq_lens[:2] = 4094 if kimi_dspark else 4097
+
+    def prepare_prefill(ids, next_tokens, mapping, offsets, all_ids, lengths, computed):
+        assert offsets[:3].tolist() == [0, 1, 2]
+        ids[:2] = all_ids[mapping.long(), computed.long()]
+
+    _, batch = _run_prepare_inputs(runner, output, gathered, desc, prefill_inputs=prepare_prefill)
+    assert buffers.seq_lens[:2].tolist() == [4094, 4094]
+    assert buffers.input_ids[:8][~batch.is_padding].tolist() == [4093, 8189]
+    assert not buffers.input_ids[:8][batch.is_padding].any()
+    assert buffers.query_start_loc[:3].tolist() == ([0, 1, 2] if kimi_dspark else [0, 4, 8])
+
+
 @pytest.mark.parametrize("num_spec_tokens", [0, 1, 5])
 @pytest.mark.parametrize("full_cg", [False, True])
 def test_pd_tail_input_survives_upstream_decode_graph_classification(num_spec_tokens, full_cg):

@@ -1019,9 +1019,6 @@ class NPUModelRunner(GPUModelRunner):
             and uniform_token_count != self.decode_query_len
             and self.decode_query_len > 1
             and batch_state.decode_graph_eligible
-            # A cached PD prompt tail reads all_token_ids at the start of its
-            # row. It can share this batch only when its own row is full.
-            and not np.any(batch_state.is_prefilling_np & (batch_state.num_scheduled_tokens < self.decode_query_len))
             and self.adaptive_verification is None
             and self.pcp_manager is None
             and not self.use_pp
@@ -1265,11 +1262,19 @@ class NPUModelRunner(GPUModelRunner):
                 self.input_buffers.input_ids,
                 self.req_states.next_prefill_tokens,
                 idx_mapping,
-                query_start_loc,
+                cu_num_logits if left_pad else query_start_loc,
                 self.req_states.all_token_ids.gpu,
                 self.req_states.prefill_len.gpu,
                 self.req_states.num_computed_tokens.gpu,
             )
+
+            if left_pad:
+                # Read only scheduled tokens, then move each cached prompt tail
+                # to its first real logit. The combine kernel fills decode rows.
+                input_ids = self.input_buffers.input_ids
+                tails = input_ids.index_select(0, cu_num_logits[:-1])
+                starts = query_start_loc[1 : num_reqs + 1] - cu_num_logits.diff()
+                input_ids.index_copy_(0, starts.long(), tails)
 
         # Prepare positions and seq_lens.
         prepare_pos_seq_lens(
