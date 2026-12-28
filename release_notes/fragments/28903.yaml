@@ -1,0 +1,8 @@
+pr: 28903
+entries:
+  - category: performance
+    hardware: [A2, A3]
+    text: >-
+      Compare disabled versus enabled in eager and ACL graph modes on A2/A3. Check
+      trace overlap, decode latency, throughput, exact outputs and memory. Keep
+      disabled pending measurements.
