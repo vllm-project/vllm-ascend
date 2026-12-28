@@ -2052,7 +2052,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                 reader is None
                 and len(tables) > 1
                 and all(t.dp_size == 1 and t.tp_size > 1 for t in tables)
-                and len({(t.part_n_hash_cols, t.dim, t.n_hash_cols) for t in tables}) == 1
+                and len({(t.tp_size, t.part_n_hash_cols, t.dim, t.n_hash_cols) for t in tables}) == 1
             ):
                 # Merge per-layer Host-UVA lookups into one TP all_gather when dp=1, tp>1.
                 count = hashes.shape[0]
