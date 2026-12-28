@@ -3,6 +3,6 @@ entries:
   - category: performance
     hardware: [A2, A3]
     text: >-
-      Validate the out variant and matching workspace on A2 and A3 using
-      batch-invariant ops. Check numerical equality and profile workspace queries,
-      temporary memory and per-phase copies on mixed batches.
+      Batch-invariant attention can write mixed decode and prefill results directly
+      into the output buffer for eligible BF16 batches. This avoids two output copies
+      when both phases run.

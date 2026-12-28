@@ -616,6 +616,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
         self.hidden_size = self.num_heads * self.head_size
         self.sliding_window = sliding_window
         self._non_causal_swa_attn_mask: torch.Tensor | None = None
+        self._split_fia_scratch: tuple[Any, torch.Tensor] | None = None
         if alibi_slopes is not None:
             alibi_slopes = torch.tensor(alibi_slopes, dtype=torch.float32, device="npu")
         self.alibi_slopes = alibi_slopes
@@ -1204,7 +1205,8 @@ class AscendAttentionBackendImpl(AttentionImpl):
         )
         workspace_query = None
         if direct:
-            # Load optional BI kernels only for the eligible worker path.
+            # Keep worker-only Triton registrations and batch_invariant_ops
+            # out of attention backend discovery in non-worker processes.
             # Older batch_invariant_ops builds do not expose the matching
             # workspace query. Never size a BI call with the stock FIA op.
             from vllm_ascend.batch_invariant import _BI_FIA_MAX_WORKSPACE
@@ -1212,9 +1214,16 @@ class AscendAttentionBackendImpl(AttentionImpl):
             if _BI_FIA_MAX_WORKSPACE is getattr(torch_npu, "_npu_fused_infer_attention_score_get_max_workspace", None):
                 workspace_query = _BI_FIA_MAX_WORKSPACE
 
-        # Both eager calls run on the same stream and do not consume LSE.
-        # Share their scratch output without retaining it across streams.
-        softmax_lse = query.new_empty(1) if workspace_query is not None else None
+        # The direct path is BF16 only. Keep just the last stream's scratch
+        # per layer so concurrent streams never write the same LSE buffer.
+        softmax_lse = None
+        if workspace_query is not None:
+            stream = torch.npu.current_stream(query.device)
+            cached = self._split_fia_scratch
+            if cached is None or cached[0] != stream or cached[1].device != query.device:
+                cached = (stream, query.new_empty(1))
+                self._split_fia_scratch = cached
+            softmax_lse = cached[1]
 
         def run_phase(tokens: slice, requests: slice, offsets: list[int], skip_mask: bool) -> None:
             q = query[tokens]

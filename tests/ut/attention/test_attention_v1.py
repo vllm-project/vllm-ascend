@@ -435,6 +435,9 @@ def test_split_fia_destinations(monkeypatch, direct, decode_tokens):
         raising=False,
     )
     calls = []
+    scratch = []
+    stream = object()
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda device: stream), raising=False)
 
     def compute(**kw):
         calls.append((kw["actual_seq_lengths"], kw["actual_seq_lengths_kv"], kw["sparse_mode"]))
@@ -442,6 +445,7 @@ def test_split_fia_destinations(monkeypatch, direct, decode_tokens):
 
     def write(*, out, workspace, **kw):
         assert workspace is not None
+        scratch.append(out[1])
         out[0].copy_(compute(**kw))
 
     fia = MagicMock(side_effect=lambda **kw: (compute(**kw), None))
@@ -459,12 +463,24 @@ def test_split_fia_destinations(monkeypatch, direct, decode_tokens):
         actual_seq_lengths_q=[decode_tokens, n],
         seq_lens_list=[23, 7],
     )
-    impl = SimpleNamespace(head_size=128, num_heads=1, num_kv_heads=1, scale=0.125)
-    result = AscendAttentionBackendImpl._forward_fia_chunked_prefill_split(impl, q, q, q, 128, table, meta, out)
+    impl = SimpleNamespace(head_size=128, num_heads=1, num_kv_heads=1, scale=0.125, _split_fia_scratch=None)
+
+    def run():
+        return AscendAttentionBackendImpl._forward_fia_chunked_prefill_split(impl, q, q, q, 128, table, meta, out)
+
+    result = run()
     assert result is out
     assert torch.equal(result[:n], q * 2)
     assert (result[n:] == -1).all()
     assert calls == [([decode_tokens], [23], 0 if decode_tokens == 1 else 3), ([3], [7], 3)]
+    if direct:
+        run()
+        assert len(scratch) == 4 and all(t is scratch[0] for t in scratch)
+        stream = object()
+        run()
+        assert scratch[4] is scratch[5] and scratch[4] is not scratch[0]
+    else:
+        assert not scratch
 
 
 class TestAscendAttentionBackendImpl(TestBase):
