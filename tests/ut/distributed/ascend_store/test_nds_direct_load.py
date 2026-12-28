@@ -462,56 +462,6 @@ class TestNdsReceiver(unittest.TestCase):
         self.assertEqual(receiver._nds_pack_wave({"huge": 4096}), [("huge", 4096)])
         self.assertEqual(receiver._nds_pack_wave({}), [])
 
-    def test_step_larger_than_staging_swaps_in_the_grown_buffer(self):
-        receiver = self._make_receiver(staging_bytes=64, block_len=(32, 32), stride=(512, 512), kv_bytes=8192)
-        big = torch.zeros(4096, dtype=torch.uint8)
-        receiver._nds_grow_staging = MagicMock(return_value=big)
-
-        def fill_big(keys, addrs, sizes):
-            base = big.data_ptr()
-            for key, addr, size in zip(keys, addrs, sizes, strict=True):
-                big[addr - base : addr - base + size] = torch.arange(size, dtype=torch.uint8) + 1
-            return [0] * len(keys)
-
-        receiver.m_store.batch_get_into_hbm.side_effect = fill_big
-        a = self._task(7, "a", 64)
-        b = self._task(8, "b", 64)
-        data = LayerLoadTask((), [a, b], 0, step_seq=1)
-
-        with (
-            patch.object(torch.npu, "device", MagicMock(), create=True),
-            patch.object(torch.npu, "stream", MagicMock(), create=True),
-        ):
-            self.assertTrue(receiver._nds_copy_layer(data, [(a, None), (b, None)], 0))
-
-        # 128 bytes wanted, buffer swapped before packing, so one wave into the new buffer.
-        receiver._nds_grow_staging.assert_called_once_with(128)
-        self.assertIs(receiver._nds_staging_flat, big)
-        self.assertEqual(receiver._nds_staging_bytes, 4096)
-        receiver.m_store.batch_get_into_hbm.assert_called_once()
-        base = big.data_ptr()
-        self.assertEqual([a - base for a in receiver.m_store.batch_get_into_hbm.call_args.args[1]], [0, 512])
-        self.assertEqual(receiver.nds_stats["waves"], 1)
-        self.assertGreater(int(big.sum()), 0)
-
-    def test_growth_declined_keeps_reading_in_waves(self):
-        receiver = self._make_receiver(staging_bytes=64, block_len=(32, 32), stride=(512, 512), kv_bytes=8192)
-        receiver._nds_grow_staging = MagicMock(return_value=None)
-        receiver.m_store.batch_get_into_hbm.side_effect = self._fill
-        a = self._task(7, "a", 64)
-        b = self._task(8, "b", 64)
-        data = LayerLoadTask((), [a, b], 0, step_seq=1)
-
-        with (
-            patch.object(torch.npu, "device", MagicMock(), create=True),
-            patch.object(torch.npu, "stream", MagicMock(), create=True),
-        ):
-            self.assertTrue(receiver._nds_copy_layer(data, [(a, None), (b, None)], 0))
-
-        receiver._nds_grow_staging.assert_called_once_with(128)
-        self.assertEqual(receiver._nds_staging_bytes, 64)
-        self.assertEqual(receiver.nds_stats["waves"], 2)
-
 
 class TestNdsObjectPadding(unittest.TestCase):
     """UBSIO only uses the NDS DMA engine for 512-byte aligned object lengths."""
@@ -749,121 +699,24 @@ class TestMemcacheNdsConfig(unittest.TestCase):
 
 
 class TestNdsStagingSizing(unittest.TestCase):
-    """The staging buffer is sized by the code: floor from the object layout, growth
-    from the bytes a step actually reads, bounded by a KV-cache-derived cap."""
+    """The staging buffer is sized by the code from the object layout and never grown."""
 
-    def _worker(self, staging_bytes=64, largest_object=32, cap=256):
-        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import pool_worker
-
-        # Plenty of free HBM unless a test says otherwise.
-        patcher = patch.object(pool_worker, "_nds_free_device_bytes", return_value=1 << 40)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        worker = pool_worker.LayerwiseKVPoolWorker.__new__(pool_worker.LayerwiseKVPoolWorker)
-        worker._nds_free_keep_bytes = 0  # tests that care patch _nds_free_device_bytes / this
-        worker.m_store = MagicMock()
-        worker.kv_cache_tensor_ranges = [(0, 1, torch.zeros(1, dtype=torch.uint8))]
-        worker._nds_staging_tensor = torch.zeros(staging_bytes, dtype=torch.uint8)
-        worker._nds_largest_object_bytes = largest_object
-        worker._nds_staging_cap_bytes = cap
-        worker._nds_staging_cap_logged = False
-        return worker
-
-    def test_target_is_a_power_of_two_within_the_cap_and_never_shrinks(self):
+    def test_size_is_the_floor_or_the_smallest_power_of_two_holding_one_object(self):
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker import (
-            _NDS_STAGING_MAX_BYTES,
             _NDS_STAGING_MIN_BYTES,
             _nds_next_pow2,
-            _nds_staging_target,
+            _nds_staging_size,
         )
 
         self.assertEqual(_nds_next_pow2(1), 1)
         self.assertEqual(_nds_next_pow2(3), 4)
         self.assertEqual(_nds_next_pow2(4), 4)
         self.assertEqual(_nds_next_pow2(5), 8)
-        # Floor for tiny objects, exact power of two for larger ones, capped at the max.
-        self.assertEqual(
-            _nds_staging_target(1024, _NDS_STAGING_MAX_BYTES, _NDS_STAGING_MIN_BYTES), _NDS_STAGING_MIN_BYTES
-        )
-        self.assertEqual(
-            _nds_staging_target(100 * 1024 * 1024, _NDS_STAGING_MAX_BYTES, _NDS_STAGING_MIN_BYTES), 128 * 1024 * 1024
-        )
-        self.assertEqual(
-            _nds_staging_target(10 << 30, _NDS_STAGING_MAX_BYTES, _NDS_STAGING_MIN_BYTES), _NDS_STAGING_MAX_BYTES
-        )
-        # KV-cache-derived cap: 5% of 2 GB = 100 MB -> 128 MB.
-        self.assertEqual(
-            _nds_staging_target(int(2 * 1024**3 * 0.05), _NDS_STAGING_MAX_BYTES, _NDS_STAGING_MIN_BYTES),
-            128 * 1024 * 1024,
-        )
-
-    def test_growth_follows_the_step_and_reregisters_the_buffer(self):
-        worker = self._worker(staging_bytes=64, cap=256)
-        old = worker._nds_staging_tensor
-        new = worker._grow_nds_staging(100)  # -> 128 bytes
-        self.assertEqual(new.numel(), 128)
-        self.assertIs(worker._nds_staging_tensor, new)
-        worker.m_store.register_buffer.assert_called_once()
-        self.assertEqual(worker.m_store.register_buffer.call_args.args[0][0].size_bytes, 128)
-        worker.m_store.unregister_buffer.assert_called_once_with([old.data_ptr()], [64])
-        # Smaller or equal requests never shrink or re-register.
-        worker.m_store.reset_mock()
-        self.assertIsNone(worker._grow_nds_staging(64))
-        self.assertIsNone(worker._grow_nds_staging(10))
-        worker.m_store.register_buffer.assert_not_called()
-
-    def test_growth_stops_at_the_cap_and_logs_once(self):
-        worker = self._worker(staging_bytes=64, cap=256)
-        self.assertEqual(worker._grow_nds_staging(10_000).numel(), 256)  # clamp to the cap
-        worker.m_store.reset_mock()
-        self.assertIsNone(worker._grow_nds_staging(10_000))
-        self.assertTrue(worker._nds_staging_cap_logged)
-        worker.m_store.register_buffer.assert_not_called()
-
-    def test_object_larger_than_the_cap_still_fits(self):
-        worker = self._worker(staging_bytes=64, largest_object=400, cap=256)
-        self.assertEqual(worker._grow_nds_staging(400).numel(), 512)
-
-    def test_allocation_failure_keeps_the_current_buffer(self):
-        worker = self._worker(staging_bytes=64, cap=256)
-        with patch.object(worker, "_alloc_nds_staging", side_effect=RuntimeError("oom")):
-            self.assertIsNone(worker._grow_nds_staging(100))
-        self.assertEqual(worker._nds_staging_tensor.numel(), 64)
-        worker.m_store.unregister_buffer.assert_not_called()
-
-    def test_explicit_size_disables_growth(self):
-        worker = self._worker(staging_bytes=64, cap=64)
-        self.assertIsNone(worker._grow_nds_staging(100))
-        worker.m_store.register_buffer.assert_not_called()
-
-    def test_growth_leaves_vllms_free_hbm_margin_alone(self):
-        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import pool_worker
-
-        worker = self._worker(staging_bytes=64, cap=256)
-        worker._nds_free_keep_bytes = 400  # of 500 free bytes, 400 must stay free
-        with patch.object(pool_worker, "_nds_free_device_bytes", return_value=500):
-            # 64 resident + 128 new = 192 <= 500 - 400? no: 500 - 128 = 372 < 400 -> declined
-            self.assertIsNone(worker._grow_nds_staging(100))
-            self.assertTrue(worker._nds_staging_cap_logged)
-            worker.m_store.register_buffer.assert_not_called()
-        with patch.object(pool_worker, "_nds_free_device_bytes", return_value=1000):
-            self.assertEqual(worker._grow_nds_staging(100).numel(), 128)
-
-    def test_unknown_free_hbm_never_grows(self):
-        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import pool_worker
-
-        worker = self._worker(staging_bytes=64, cap=256)
-        with patch.object(pool_worker, "_nds_free_device_bytes", return_value=None):
-            self.assertIsNone(worker._grow_nds_staging(100))
-        worker.m_store.register_buffer.assert_not_called()
-
-    def test_free_hbm_query_failure_is_unknown(self):
-        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import pool_worker
-
-        with patch.object(torch.npu, "mem_get_info", side_effect=RuntimeError("unsupported"), create=True):
-            self.assertIsNone(pool_worker._nds_free_device_bytes(torch.device("cpu")))
-        with patch.object(torch.npu, "mem_get_info", return_value=(4096, 8192), create=True):
-            self.assertEqual(pool_worker._nds_free_device_bytes(torch.device("cpu")), 4096)
+        self.assertEqual(_nds_staging_size(0), _NDS_STAGING_MIN_BYTES)
+        self.assertEqual(_nds_staging_size(300 * 1024), _NDS_STAGING_MIN_BYTES)
+        self.assertEqual(_nds_staging_size(_NDS_STAGING_MIN_BYTES), _NDS_STAGING_MIN_BYTES)
+        self.assertEqual(_nds_staging_size(_NDS_STAGING_MIN_BYTES + 1), 2 * _NDS_STAGING_MIN_BYTES)
+        self.assertEqual(_nds_staging_size(100 * 1024 * 1024), 128 * 1024 * 1024)
 
 
 class TestNdsBackend(unittest.TestCase):

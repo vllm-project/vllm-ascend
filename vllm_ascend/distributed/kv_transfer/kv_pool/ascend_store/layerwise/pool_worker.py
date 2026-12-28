@@ -136,43 +136,22 @@ def _memcache_nds_enabled() -> bool:
 
 
 # HBM staging buffer for NDS reads (one continuous registered target; SSD objects land
-# there and are scattered into the per-layer KV caches). One step loads the whole cached
-# prefix of every request it schedules, so its size cannot be derived from
-# max_num_batched_tokens or the model's context length: a 1M-token prefix is simply
-# many objects. Objects are read in staging-sized waves, so a buffer that is too small
-# for a step only costs extra NDS calls; the only hard requirement is that one object
-# fits. The buffer therefore starts at the floor, is sized by the code from the object
-# layout and grows with the observed traffic up to a cap tied to the KV cache size.
+# there and are scattered into the per-layer KV caches). Objects are read in staging-sized
+# waves, so the buffer only has to hold one object (the SDK reads whole objects); a step
+# that needs more is simply read in several waves (measured: ~10 ms per extra 64 MB wave).
+# The size is fixed for the life of the worker and taken from the HBM vLLM left free after
+# sizing the KV cache, so it is deliberately small and never grown at runtime: growing
+# into that margin cannot be made safe without knowing what else will claim it later.
 _NDS_STAGING_MIN_BYTES = 64 * 1024 * 1024
-_NDS_STAGING_MAX_BYTES = 512 * 1024 * 1024
-_NDS_STAGING_KV_FRACTION = 0.05
-# Growth may use at most this share of the HBM that vLLM left free after sizing the
-# KV cache (the (1 - gpu_memory_utilization) margin that also absorbs activation
-# peak estimation errors); the rest of the margin is left untouched.
-_NDS_STAGING_FREE_FRACTION = 0.5
-
-
-def _nds_free_device_bytes(device: torch.device) -> int | None:
-    """Free HBM bytes of ``device`` as seen by the process, ``None`` if unknown."""
-    try:
-        free_bytes, _total = torch.npu.mem_get_info(device)
-        return int(free_bytes)
-    except Exception:
-        return None
 
 
 def _nds_next_pow2(bytes_: int) -> int:
     return 1 if bytes_ <= 1 else 1 << (bytes_ - 1).bit_length()
 
 
-def _nds_staging_target(need_bytes: int, cap_bytes: int, min_bytes: int) -> int:
-    """Staging size for a step that wants ``need_bytes`` in one wave.
-
-    Power-of-two size clamped to ``[min_bytes, cap_bytes]``; ``min_bytes`` is the
-    current size (never shrink) and the cap is the KV-cache-derived maximum.
-    """
-    target = min(max(_nds_next_pow2(need_bytes), min_bytes), max(cap_bytes, min_bytes))
-    return max(target, min_bytes)
+def _nds_staging_size(largest_object_bytes: int) -> int:
+    """Fixed staging size: the 64 MB floor or the smallest power of two holding one object."""
+    return max(_NDS_STAGING_MIN_BYTES, _nds_next_pow2(int(largest_object_bytes)))
 
 
 class LayerwiseKVPoolWorker(BaseKVPoolWorker):
@@ -235,16 +214,13 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         # per layer from there, instead of requiring a DRAM rewarm to produce a GVA.
         # Otherwise the rewarm + batch_copy behaviour is unchanged.
         self.nds_direct_load = self.use_layerwise_transfer and backend_name == "memcache" and _memcache_nds_enabled()
-        # 0 (default) = sized by the code (object layout + observed traffic), see
-        # _init_nds_staging / _grow_nds_staging; a positive value pins the size.
+        # 0 (default) = sized by the code from the object layout (see _init_nds_staging);
+        # a positive value overrides it.
         staging_mb = int(self._extra_config.get("memcache_nds_staging_mb", 0))
         self.nds_staging_bytes = max(0, staging_mb) * 1024 * 1024 if self.nds_direct_load else 0
         self._collect_kv_cache_tensor_ranges = self.nds_direct_load
         self._nds_staging_tensor: torch.Tensor | None = None
-        self._nds_staging_cap_bytes = 0
         self._nds_largest_object_bytes = 0
-        self._nds_staging_cap_logged = False
-        self._nds_free_keep_bytes: int | None = None
         self._layerwise_step_seq = 0
         self.block_key_hybrid = self.use_block_key_layerwise and self.use_hybrid
         self._dspark_draft_layer_names = set(getattr(kv_cache_config, "dspark_draft_layer_names", ()))
@@ -711,28 +687,14 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             (sum(lens) for lens in getattr(self, "group_block_len", {}).values()), default=0
         )
         staging_bytes = int(getattr(self, "nds_staging_bytes", 0))
-        if staging_bytes > 0:
-            # Explicitly configured: fixed size, no growth.
-            self._nds_staging_cap_bytes = staging_bytes
-        else:
-            staging_bytes = _nds_staging_target(
-                self._nds_largest_object_bytes, _NDS_STAGING_MAX_BYTES, _NDS_STAGING_MIN_BYTES
-            )
-            kv_cache_bytes = sum(end - start for start, end, _ in ranges)
-            self._nds_staging_cap_bytes = _nds_staging_target(
-                int(kv_cache_bytes * _NDS_STAGING_KV_FRACTION), _NDS_STAGING_MAX_BYTES, staging_bytes
-            )
-        # The hard limit is the HBM vLLM actually left free once the KV cache is
-        # sized: never take more than a share of that margin (unknown -> no growth).
-        free_bytes = _nds_free_device_bytes(ranges[0][2].device)
-        self._nds_free_keep_bytes = (
-            int(free_bytes * (1.0 - _NDS_STAGING_FREE_FRACTION)) if free_bytes is not None else None
-        )
-        if free_bytes is not None:
-            self._nds_staging_cap_bytes = min(
-                self._nds_staging_cap_bytes, max(staging_bytes, int(free_bytes * _NDS_STAGING_FREE_FRACTION))
-            )
-        self._nds_staging_cap_logged = False
+        if staging_bytes <= 0:
+            staging_bytes = _nds_staging_size(self._nds_largest_object_bytes)
+            if staging_bytes < self._nds_largest_object_bytes:
+                logger.warning(
+                    "[NDS] staging buffer %d bytes is smaller than one object (%d bytes); set memcache_nds_staging_mb",
+                    staging_bytes,
+                    self._nds_largest_object_bytes,
+                )
         try:
             staging = self._alloc_nds_staging(staging_bytes)
             # Zeroed source for the 512B-alignment tail of layerwise objects (see
@@ -753,16 +715,12 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                     raise RuntimeError(f"KV cache tensor range mismatch: 0x{start:x}-0x{end:x}")
                 kv_ranges.append((start, end, flat))
             self._nds_staging_tensor = staging
-            self.kv_recv_thread.configure_nds_staging(staging, kv_ranges, grow_staging=self._grow_nds_staging)
+            self.kv_recv_thread.configure_nds_staging(staging, kv_ranges)
             logger.info(
-                "[NDS] staging buffer: %d bytes (largest object %d bytes, grow cap %d bytes, "
-                "free HBM %s bytes, keep %s bytes, configured=%s)",
+                "[NDS] staging buffer: %d bytes (largest object %d bytes, configured=%s)",
                 staging_bytes,
                 self._nds_largest_object_bytes,
-                self._nds_staging_cap_bytes,
-                free_bytes,
-                self._nds_free_keep_bytes,
-                "fixed" if int(getattr(self, "nds_staging_bytes", 0)) > 0 else "auto",
+                "yes" if int(getattr(self, "nds_staging_bytes", 0)) > 0 else "auto",
             )
             send_thread = getattr(self, "kv_send_thread", None)
             if send_thread is not None and hasattr(send_thread, "configure_nds_padding"):
@@ -783,74 +741,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         staging = raw[skip : skip + staging_bytes]
         self.m_store.register_buffer([BufferDescriptor(address=staging.data_ptr(), size_bytes=staging_bytes)])
         return staging
-
-    def _grow_nds_staging(self, need_bytes: int) -> torch.Tensor | None:
-        """Receiving-thread hook: enlarge staging so a step is read in one wave.
-
-        Called between two waves (the previous scatter is synchronized, no I/O is in
-        flight on the old buffer). Grows to the next power of two, never above the cap;
-        an object larger than the cap still gets room because it cannot be split.
-        Returns the new buffer, or ``None`` to keep the current one (cap reached or
-        allocation failed); the caller then continues in waves.
-        """
-        current = self._nds_staging_tensor
-        if current is None or need_bytes <= current.numel():
-            return None
-        # The step's bytes, rounded up and clamped to the cap; one object cannot be
-        # split, so an object larger than the cap still gets a buffer that fits it.
-        cap = int(self._nds_staging_cap_bytes)
-        target = max(
-            min(cap, _nds_next_pow2(need_bytes)),
-            _nds_next_pow2(int(self._nds_largest_object_bytes)),
-            current.numel(),
-        )
-        if target <= current.numel():
-            self._nds_log_staging_capped(need_bytes, current, f"cap {self._nds_staging_cap_bytes}")
-            return None
-        free_bytes = _nds_free_device_bytes(current.device)
-        keep_bytes = getattr(self, "_nds_free_keep_bytes", None)
-        if free_bytes is None or keep_bytes is None:
-            self._nds_log_staging_capped(need_bytes, current, "free HBM unknown")
-            return None
-        # The old buffer is still resident while the new one is allocated, and the
-        # margin vLLM relies on must stay intact afterwards.
-        if free_bytes - target < keep_bytes:
-            self._nds_log_staging_capped(need_bytes, current, f"free HBM {free_bytes} bytes, keep {keep_bytes}")
-            return None
-        try:
-            new = self._alloc_nds_staging(target)
-        except Exception:
-            logger.warning(
-                "[NDS] staging growth to %d bytes failed (step wants %d); reading in waves",
-                target,
-                need_bytes,
-                exc_info=True,
-            )
-            return None
-        self._nds_staging_tensor = new
-        try:
-            self.m_store.unregister_buffer([current.data_ptr()], [current.numel()])
-        except Exception:
-            logger.warning("[NDS] old staging buffer 0x%x could not be unregistered", current.data_ptr(), exc_info=True)
-        self._nds_staging_cap_logged = False
-        logger.info(
-            "[NDS] staging buffer grown %d -> %d bytes (cap %d bytes)",
-            current.numel(),
-            target,
-            self._nds_staging_cap_bytes,
-        )
-        return new
-
-    def _nds_log_staging_capped(self, need_bytes: int, current: torch.Tensor, reason: str) -> None:
-        """Log once per size why a step is read in waves instead of one (never an error)."""
-        if not self._nds_staging_cap_logged:
-            self._nds_staging_cap_logged = True
-            logger.info(
-                "[NDS] step wants %d bytes, staging stays at %d bytes (%s): reading in waves",
-                need_bytes,
-                current.numel(),
-                reason,
-            )
 
     def _register_dspark_prefix_cache(self, draft_caches: dict[str, torch.Tensor]) -> None:
         prefix_keys: DSparkPrefixKeys | None = getattr(self, "_dspark_prefix_keys", None)
