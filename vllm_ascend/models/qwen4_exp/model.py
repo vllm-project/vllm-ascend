@@ -15,7 +15,7 @@
 """Ascend wrappers for the upstream Qwen4Exp model implementation."""
 
 from bisect import bisect_left
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from itertools import islice
 from typing import TYPE_CHECKING
 
@@ -24,6 +24,7 @@ from typing_extensions import Self
 from vllm.config import VllmConfig
 from vllm.distributed import get_pcp_group, get_pp_group, get_tp_group
 from vllm.forward_context import get_forward_context
+from vllm.logger import logger
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from vllm.model_executor.models.interfaces import EagleModelMixin, SupportsEagle3
 from vllm.model_executor.models.qwen3_vl import Qwen3VLDummyInputsBuilder
@@ -157,14 +158,19 @@ def _dflash2_aux_source(vllm_config: VllmConfig) -> str | None:
         return None
     hf_config = getattr(draft, "hf_config", None)
     source = getattr(hf_config, "aux_hidden_state", None)
-    if source == "block_input":
-        raise ValueError("Invalid DFlash2 aux_hidden_state: block_input. Use hc_mix or hc_mean.")
-    artifact = getattr(hf_config, "specforge_artifact", None)
-    if source == "hc_mix" or (
-        source in (None, "") and isinstance(artifact, dict) and artifact.get("format") == "sglang"
-    ):
-        return "hc_mix"
-    return "hc_mean"
+    # vLLM 0.35.0 forwards only RoPE overrides to the draft.
+    overrides = getattr(getattr(vllm_config, "model_config", None), "hf_overrides", None)
+    if isinstance(overrides, Mapping):
+        source = overrides.get("aux_hidden_state", source)
+    if source not in (None, "", "hc_mean", "hc_mix"):
+        raise ValueError(f"Invalid DFlash2 aux_hidden_state: {source!r}. Use hc_mix or hc_mean.")
+    if source in (None, ""):
+        logger.info_once(
+            "Qwen4 DFlash2 aux_hidden_state is unset. Defaulting to hc_mean. "
+            'For drafts that require hc_mix, pass --hf-overrides \'{"aux_hidden_state":"hc_mix"}\'.'
+        )
+        return "hc_mean"
+    return source
 
 
 class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
