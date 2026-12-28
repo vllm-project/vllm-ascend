@@ -9,7 +9,6 @@ import torch
 import torch.nn.functional as F
 from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context
-from vllm.model_executor.layers.quantization.dequant_linear import DequantLinearMethod
 
 import vllm_ascend.models.glm54.qsmla as qsmla
 from vllm_ascend.attention.context_parallel.sfa_cp import (
@@ -41,7 +40,7 @@ from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.c8 import compact_c8_indices
 from vllm_ascend.models.glm54 import catlass
 from vllm_ascend.models.glm54.config import GLM54_MTP_TYPE
-from vllm_ascend.models.glm54.quantization import Glm54MXFP8IndexerProjection, Glm54MXFP8KVProjection
+from vllm_ascend.models.glm54.quantization import Glm54MXFP8KVProjection, configure_indexer_wk
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
 from vllm_ascend.utils import ASCEND_QUANTIZATION_METHOD
 
@@ -151,11 +150,7 @@ class _Glm54IndexerMixin(AscendSFAIndexerBackend):
 
     def __init__(self, vllm_indexer, qk_rope_head_dim):
         super().__init__(vllm_indexer, qk_rope_head_dim)
-        wk = getattr(vllm_indexer, "wk", None)
-        method = getattr(wk, "quant_method", None)
-        if wk is not None and type(method) is DequantLinearMethod and getattr(wk, "weight_scale", None) is not None:
-            if wk.weight_scale.dtype == torch.uint8:
-                wk.quant_method = Glm54MXFP8IndexerProjection(method.base)
+        configure_indexer_wk(vllm_indexer)
         self.is_rope_neox_style = False
         self.use_torch_npu_lightning_indexer = True
 

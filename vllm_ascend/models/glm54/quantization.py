@@ -31,19 +31,37 @@ class Glm54MXFP8IndexerProjection(DequantLinearMethod):
             scale.data = encoded
 
 
-class Glm54MXFP8KVProjection(AscendLinearMethod):
-    """Restore the local kv_b_proj shard before SFA absorbs it into W_UK and W_UV."""
+class _Glm54MXFP8Projection(AscendLinearMethod):
+    """Restore a BF16 projection before the MXFP8 matmul path packs the checkpoint."""
 
     quant_method: AscendW8A8MXFP8DynamicLinearMethod
+
+    def dequantize_weight(self, layer: torch.nn.Module) -> torch.Tensor:
+        # TODO: Use Core's conversion once the NPU supports E8M0 -> FP32.
+        # Decode the exponent bytes on device. UE8M0 reserves 0xff for NaN.
+        exponents = layer.weight_scale.view(torch.uint8)
+        scales = torch.exp2(exponents.float() - 127)
+        scales.masked_fill_(exponents == 255, torch.nan)
+        return resolve_block_scales(layer.weight, scales, 1, self.quant_method.group_size, torch.bfloat16)
+
+
+def configure_indexer_wk(indexer: torch.nn.Module) -> None:
+    """Keep Core's BF16 wk/weights_proj storage and reload hooks intact."""
+    method = getattr(getattr(indexer, "wk", None), "quant_method", None)
+    if not isinstance(method, DequantLinearMethod) or type(method.base) is not AscendLinearMethod:
+        return
+    scheme = method.base.quant_method
+    if isinstance(scheme, AscendW8A8MXFP8DynamicLinearMethod):
+        method.base = _Glm54MXFP8Projection(scheme)
+
+
+class Glm54MXFP8KVProjection(_Glm54MXFP8Projection):
+    """Restore the local kv_b_proj shard before SFA absorbs it into W_UK and W_UV."""
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if layer.weight.dtype == torch.bfloat16:
             return
-        # The loader stores UE8M0 exponent bytes. SFA needs the original [out, in]
-        # orientation, before the MXFP8 matmul path transposes and packs the scales.
-        scales = torch.exp2(layer.weight_scale.float() - 127)
-        weight = resolve_block_scales(layer.weight, scales, 1, self.quant_method.group_size, torch.bfloat16)
-        replace_parameter(layer, "weight", weight)
+        replace_parameter(layer, "weight", self.dequantize_weight(layer))
         retire_parameter(layer, "weight_scale")
 
 
