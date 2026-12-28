@@ -1,0 +1,12 @@
+pr: 29074
+entries:
+  - category: performance
+    text: >-
+      On Atlas A2/A3, Qwen4 and Qwen3.8-Flash prefill with
+      `gdn_internal_prefill_checkpoints` enabled can use the CANN builtin
+      `ChunkGatedDeltaRule` segmented path for internal prefix-cache checkpoints,
+      reducing single-request TTFT by 18%-40% for 8K/16K/128K inputs at about
+      90% prefix-cache hit and by 27% for 16K input with 1K output at
+      concurrency 8 compared with disabling the option. The existing FLA and
+      Triton checkpoint paths remain as fallbacks when the CANN path is
+      unavailable.

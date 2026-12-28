@@ -6,10 +6,12 @@ from functools import lru_cache
 
 import torch
 from vllm.logger import logger
+from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
+from vllm_ascend.models.qwen4_exp.recoverssm_config import is_qwen4_exp_gdn_model
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule_checkpoint
 from vllm_ascend.utils import get_mamba_cache_mode, vllm_version_is
 
@@ -78,6 +80,9 @@ def initialize_gdn_checkpoints(layer) -> None:
 
     layer._ascend_internal_checkpoint_enabled = True
     layer._ascend_checkpoint_chunk32 = chunk32
+    # Only the Qwen4Exp/Qwen3.8 path on the standard A2/A3 adaptor opts into
+    # the CANN builtin segmented prefill; other GDN models keep FLA/Triton.
+    layer._ascend_cann_gdn_prefill = not chunk32 and is_qwen4_exp_gdn_model(config)
     layer.register_buffer("_ascend_checkpoint_workspace", None, persistent=False)
     layer._checkpoint_alignment = GDN_CHECKPOINT_ALIGNMENT
     layer._max_num_batched_tokens = config.scheduler_config.max_num_batched_tokens
@@ -120,23 +125,54 @@ def _segment_metadata(lengths: tuple[int, ...]):
     return _build_non_spec_chunked_prefill_metadata(None, starts, starts.device, build_device_metadata=False)
 
 
-def _run_fla_prefill(inputs, initial_state, chunk, checkpoint, states, cache_dtype, fused_fwd):
-    scale = inputs[1].shape[-1] ** -0.5
-
-    def run(tensors, state, meta):
-        return DeviceOperator.fla_gdn_prefill(
-            q=tensors[0],
-            k=tensors[1],
-            v=tensors[2],
-            g=tensors[3],
-            beta=tensors[4],
-            initial_state=state,
-            scale=scale,
-            prebuilt_meta=meta,
-            fused_fwd=fused_fwd,
-            disable_recompute=True,
+def _actual_seq_lengths(meta, device: torch.device) -> torch.Tensor:
+    """Return device-side segment lengths cached on the shared metadata."""
+    lengths = getattr(meta, "_ascend_actual_seq_lengths", None)
+    if lengths is None or lengths.device != device:
+        cu_seqlens = meta.cu_seqlens_host
+        lengths = torch.tensor(
+            [end - start for start, end in zip(cu_seqlens, cu_seqlens[1:])],
+            dtype=torch.int32,
+            device=device,
         )
+        meta._ascend_actual_seq_lengths = lengths
+    return lengths
 
+
+def _cache_rounding_needed(final_dtype: torch.dtype, cache_dtype: torch.dtype) -> bool:
+    """Whether a cache-dtype round trip can change the exported state values."""
+    if final_dtype == cache_dtype:
+        return False
+    # An FP32 cache represents every BF16/FP16 value exactly; writing the
+    # lower-precision state into the FP32 workspace is already lossless.
+    return not (cache_dtype == torch.float32 and final_dtype in (torch.bfloat16, torch.float16))
+
+
+def _copy_checkpoint_states(checkpoint, offsets, final, states, cache_dtype) -> list[int] | None:
+    """Store prefix states in the FP32 workspace with cache-dtype rounding."""
+    if not _cache_rounding_needed(final.dtype, cache_dtype):
+        states.copy_(final)
+        return None
+    # The checkpoint metadata is shared by all GDN layers in the batch.
+    # Materialize this host view only on the mixed-dtype path and retain it
+    # for subsequent layers instead of synchronizing every layer.
+    valid_offsets = getattr(checkpoint, "valid_offsets", None)
+    if valid_offsets is None:
+        valid_state_mask = getattr(checkpoint, "valid_state_mask", None)
+        if valid_state_mask is not None:
+            valid_offsets = [
+                offset if valid else 0 for offset, valid in zip(offsets, valid_state_mask.detach().cpu().tolist())
+            ]
+        else:
+            valid_offsets = checkpoint.checkpoint_offsets.detach().cpu().tolist()
+        checkpoint.valid_offsets = valid_offsets
+    valid = checkpoint.checkpoint_offsets.to(device=final.device).view(-1, 1, 1, 1) > 0
+    states.copy_(torch.where(valid, final.to(cache_dtype).to(final.dtype), final))
+    return valid_offsets
+
+
+def _run_checkpoint_prefill(inputs, initial_state, chunk, checkpoint, states, cache_dtype, run):
+    """Run prefix/suffix segmented prefill around one exported checkpoint offset."""
     if checkpoint is None or not any(checkpoint.offsets):
         return run(inputs, initial_state, chunk)
 
@@ -161,32 +197,10 @@ def _run_fla_prefill(inputs, initial_state, chunk, checkpoint, states, cache_dty
     output, final = run(segments(prefixes), initial_state, _segment_metadata(lengths))
     # Continue from the same rounded state that a prefix-cache hit restores.
     # The builder masks offsets for rows without a reserved cache page.
-    valid_offsets: list[int] | None = None
-    if final.dtype != cache_dtype:
-        # The checkpoint metadata is shared by all GDN layers in the batch.
-        # Materialize this host view only on the mixed-dtype path and retain it
-        # for subsequent layers instead of synchronizing every layer.
-        valid_offsets = getattr(checkpoint, "valid_offsets", None)
-        if valid_offsets is None:
-            valid_state_mask = getattr(checkpoint, "valid_state_mask", None)
-            if valid_state_mask is not None:
-                valid_offsets = [
-                    offset if valid else 0 for offset, valid in zip(offsets, valid_state_mask.detach().cpu().tolist())
-                ]
-            else:
-                valid_offsets = checkpoint.checkpoint_offsets.detach().cpu().tolist()
-            checkpoint.valid_offsets = valid_offsets
-        valid = checkpoint.checkpoint_offsets.to(device=final.device).view(-1, 1, 1, 1) > 0
-        states.copy_(torch.where(valid, final.to(cache_dtype).to(final.dtype), final))
-    else:
-        states.copy_(final)
+    valid_offsets = _copy_checkpoint_states(checkpoint, offsets, final, states, cache_dtype)
     suffix_lengths = tuple(end - start for start, end in suffixes)
     suffix_state = states if len(rows) == len(offsets) else states[rows]
-    if final.dtype == cache_dtype:
-        all_valid_offsets = True
-    else:
-        assert valid_offsets is not None
-        all_valid_offsets = all(valid_offsets[row] > 0 for row in rows)
+    all_valid_offsets = valid_offsets is None or all(valid_offsets[row] > 0 for row in rows)
     if all_valid_offsets:
         tail, tail_final = run(
             segments(suffixes), suffix_state.to(initial_state.dtype), _segment_metadata(suffix_lengths)
@@ -211,7 +225,7 @@ def _run_fla_prefill(inputs, initial_state, chunk, checkpoint, states, cache_dty
             for index, part in zip(selected, selected_tail.split(selected_lengths, dim=1)):
                 tail_parts[index] = part
             for index, state in zip(selected, selected_final.unbind(0)):
-                tail_states[index] = state.float()
+                tail_states[index] = state.to(final.dtype)
         assert all(part is not None for part in tail_parts)
         assert all(state is not None for state in tail_states)
         tail = torch.cat([part for part in tail_parts if part is not None], dim=1)
@@ -227,6 +241,57 @@ def _run_fla_prefill(inputs, initial_state, chunk, checkpoint, states, cache_dty
             parts.append(next(tails))
     final[rows] = tail_final
     return torch.cat(parts, dim=1), final
+
+
+def _run_fla_prefill(inputs, initial_state, chunk, checkpoint, states, cache_dtype, fused_fwd):
+    """Run checkpointed prefill with the FLA NPU fused kernel."""
+    scale = inputs[1].shape[-1] ** -0.5
+
+    def run(tensors, state, meta):
+        return DeviceOperator.fla_gdn_prefill(
+            q=tensors[0],
+            k=tensors[1],
+            v=tensors[2],
+            g=tensors[3],
+            beta=tensors[4],
+            initial_state=state,
+            scale=scale,
+            prebuilt_meta=meta,
+            fused_fwd=fused_fwd,
+            disable_recompute=True,
+        )
+
+    return _run_checkpoint_prefill(inputs, initial_state, chunk, checkpoint, states, cache_dtype, run)
+
+
+def _run_cann_prefill(inputs, initial_state, chunk, checkpoint, states, cache_dtype):
+    """Run checkpointed prefill with the CANN builtin ChunkGatedDeltaRule."""
+    q, k, v, g, beta = inputs
+    # Normalize the whole batch once so prefix and suffix segments do not
+    # repeat the L2 normalization. The builtin operator has no norm inside.
+    # l2norm_fwd returns a contiguous tensor for contiguous input.
+    q = l2norm_fwd(q.contiguous())
+    k = l2norm_fwd(k.contiguous())
+    # Copy once up front so prefix/suffix slices remain contiguous views.
+    v = v.contiguous()
+    g = g.to(torch.float32).contiguous()
+    beta = beta.to(v.dtype).contiguous()
+    prepared = (q, k, v, g, beta)
+    scale = k.shape[-1] ** -0.5
+
+    def run(tensors, state, meta):
+        return DeviceOperator.cann_gdn_prefill(
+            q=tensors[0],
+            k=tensors[1],
+            v=tensors[2],
+            g=tensors[3],
+            beta=tensors[4],
+            initial_state=state,
+            scale=scale,
+            actual_seq_lengths=_actual_seq_lengths(meta, tensors[0].device),
+        )
+
+    return _run_checkpoint_prefill(prepared, initial_state, chunk, checkpoint, states, cache_dtype, run)
 
 
 def project_checkpoint_output(out_proj, hidden_states, metadata):
@@ -254,20 +319,34 @@ def run_gdn_checkpoint_prefill(layer, metadata, raw_qkv, q, k, v, g, beta, initi
     states = None if checkpoint is None else layer._ascend_checkpoint_workspace[: initial_state.shape[0]]
     chunk = metadata.non_spec_prefill_metadata.chunk
     profile = get_current_hardware_profile()
+    has_offsets = checkpoint is None or getattr(checkpoint, "offsets", None) is not None
+    npu_bf16 = q.device.type == "npu" and q.dtype == torch.bfloat16
+    use_cann = (
+        npu_bf16
+        and has_offsets
+        and profile.device_adaptor_family == DeviceAdaptorFamily.STANDARD
+        and getattr(layer, "_ascend_cann_gdn_prefill", False)
+    )
+    if use_cann:
+        from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention
+
+        use_cann = AscendGatedDeltaNetAttention._probe_fused_chunk()
+        if use_cann:
+            logger.info_once("GDN internal checkpoint prefill uses the CANN builtin segmented path.")
+
     fused_fwd = None
-    if (
-        q.device.type == "npu"
-        and q.dtype == torch.bfloat16
-        and profile.supports(HardwareCapability.FLA_GDN_PREFILL)
-        and (checkpoint is None or getattr(checkpoint, "offsets", None) is not None)
-    ):
+    if not use_cann and npu_bf16 and has_offsets and profile.supports(HardwareCapability.FLA_GDN_PREFILL):
         from vllm_ascend.attention.gdn import _get_fla_gdn_prefill_op
 
         fused_fwd = _get_fla_gdn_prefill_op()
 
-    if fused_fwd is None and getattr(layer, "_ascend_checkpoint_chunk32", False):
+    if not use_cann and fused_fwd is None and getattr(layer, "_ascend_checkpoint_chunk32", False):
         raise RuntimeError("GDN checkpoint prefill with raw beta requires the chunk32 FLA kernel and host offsets")
-    if fused_fwd is not None:
+    if use_cann:
+        output, final_state = _run_cann_prefill(
+            (q, k, v, g, beta), initial_state, chunk, checkpoint, states, layer.kv_cache[1].dtype
+        )
+    elif fused_fwd is not None:
         output, final_state = _run_fla_prefill(
             (q, k, v, g, beta), initial_state, chunk, checkpoint, states, layer.kv_cache[1].dtype, fused_fwd
         )
