@@ -829,7 +829,7 @@ class TestAscendLogitsProcessor(unittest.TestCase):
         processor.use_all_gather = True
         head = MagicMock(tp_size=8)
         for dtype in (torch.bfloat16, torch.float32):
-            for rows in (1, 8, 9, 136):
+            for rows in (1, 8, 9, 16, 32, 64, 128, 136):
                 shard = torch.arange(rows * 4).view(rows, 4).to(dtype)
 
                 def gather(x):

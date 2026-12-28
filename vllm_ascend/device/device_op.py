@@ -47,6 +47,9 @@ ACL_HOST_REG_PINNED = 0x10000000
 INT64_MAX = torch.iinfo(torch.int64).max
 _SFA_MAX_GENERIC_QUERY_GROUP_SIZE = 64
 _SFA_PADDED_QUERY_GROUP_SIZE = 128
+# Private QSFA mode for explicitly padded W16 tree rows. The SDK and
+# ordinary custom-op calls keep their original sparse mode (0 or 3).
+_QSFA_TREE_CAUSAL_MODE = 16
 
 
 if HAS_TRITON:
@@ -913,10 +916,20 @@ class BaseDeviceAdaptor:
         )
         use_kimi_path = sfa_impl.is_kimi_k31 or packed_query is not None
         use_glm_path = getattr(sfa_impl, "use_glm_int8_qsfa", False) is True
+        # Only explicit tree metadata opts into the A5 paged FP8 specialization.
+        if (
+            trim_tree_padding
+            and sparse_mode == 3
+            and not return_lse
+            and not use_kimi_path
+            and rope_head_dim == 64
+            and query.dtype == torch.bfloat16
+            and kv.dtype == torch.float8_e4m3fn
+        ):
+            kwargs["sparse_mode"] = _QSFA_TREE_CAUSAL_MODE
         if use_kimi_path or return_lse or rope_head_dim == 0 or use_glm_path or trim_tree_padding:
-            # On A5 the custom op trims trailing -1 indices even without LSE.
             # Native QSFA infers the row length from the linear causal position.
-            # Kimi still requires the LSE path on older hardware.
+            # The custom op trims trailing -1 indices even without LSE on A5.
             return torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
                 **kwargs, return_softmax_lse=use_kimi_path or return_lse
             )

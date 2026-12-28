@@ -628,6 +628,9 @@ Top-2048 indexer, a matching DFlash2 draft, and the original unrotated BF16
 `lm_head.weight`. The file must contain the unmodified projection before
 folding the target's final normalization. Set TP8, synchronous scheduling,
 128-token pages, at most eight sequences, and a context limit of 16384.
+Set `--attention_config.indexer_kv_dtype fp8` explicitly. The tree path
+requires FP8 at startup and rejects `auto`. Rebuild the Ascend custom
+operators with the plugin to enable the tree-specific sparse attention mode.
 
 ```json
 {
@@ -650,14 +653,18 @@ transfer. Pipeline and context parallel sizes must be 1.
 
 To run the linear DFlash2 candidate walk with the same original projection,
 omit `tree_spec_config` and set `dflash2_draft_lm_head` to the same file.
-Keep `method=dflash` and `num_speculative_tokens=15`. This uses the native
-chain verifier without MegaTree, private branch pages or tree commits.
-Omitting both keys preserves the default loader for existing configurations.
+Use pipeline parallel size 1 for this option. Keep `method=dflash` and
+`num_speculative_tokens=15` for a W16 comparison. Only the draft head
+loading changes. The linear chain keeps its original verifier, target logits
+gather, graph capture sizes and sampling options. Omitting both keys preserves
+the default loader for existing configurations.
 
 ### Sampling
 
 MegaTree supports greedy decoding (`temperature=0`) and temperature sampling.
 For a positive temperature, set `top_k` to 0 or -1, `top_p` to 1 and `min_p`
 to 0. The verifier follows the branch matching each target token. Output
-logprobs, logit processors, structured outputs and sampling penalties are
-unsupported.
+logprobs, structured outputs and sampling penalties are unsupported.
+Tree engines reject custom logits processors configured on the model or
+discovered through the `vllm.logits_processors` entry point. These sampling
+restrictions apply only to the engine that enables MegaTree.

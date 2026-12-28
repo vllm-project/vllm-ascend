@@ -49,6 +49,7 @@ def _linear_config(path):
     return NS(
         speculative_config=NS(method="dflash", draft_model_config=NS(architectures=["DFlash2DraftModel"])),
         model_config=NS(architectures=["GlmMoeDsaForCausalLM"]),
+        parallel_config=NS(pipeline_parallel_size=1),
         additional_config={"dflash2_draft_lm_head": str(path)},
     )
 
@@ -76,6 +77,10 @@ def test_chain_key_rejects_other_proposers_and_ambiguous_tree():
     config = _linear_config("head")
     with pytest.raises(ValueError, match="tree_spec_config"):
         validate_dflash2_draft_head(config, NS(budget=15))
+    config.parallel_config.pipeline_parallel_size = 2
+    with pytest.raises(ValueError, match="pipeline"):
+        validate_dflash2_draft_head(config, None)
+    config.parallel_config.pipeline_parallel_size = 1
     config.speculative_config.method = "mtp"
     with pytest.raises(ValueError, match="DFlash2"):
         validate_dflash2_draft_head(config, None)
@@ -102,3 +107,17 @@ def test_proposal_graph_view_shares_storage_and_hides_padding():
     assert slots.num_nodes.tolist() == [0, 15, 0, 0, 0, 15, 0, 0]
     assert slots.visibility[1].all() and slots.visibility[5].all() and not slots.visibility[2].any()
     assert not slots.tokens.any()  # vLLM publishes token IDs separately.
+
+
+def test_decode_prep_warms_request_state_token_types():
+    from vllm.v1.worker.gpu import states
+
+    from vllm_ascend.ops.triton.spec_decode.tree.input_prep import fused_tree_spec_prep
+
+    # Only UVA buffers require a device. Keep the two real token allocations.
+    with patch.object(states, "StagedWriteTensor"), patch.object(states, "UvaBackedTensor"):
+        state = states.RequestState(8, 16384, 128, 15, 32, torch.device("cpu"))
+    [key] = fused_tree_spec_prep.get_warmup_keys(state.draft_tokens.stride(0), 15, 8, 1, 16)
+    args = fused_tree_spec_prep.warmup_inputs(key)
+    assert args["last_sampled_tokens_ptr"].dtype == state.last_sampled_tokens.dtype
+    assert args["draft_tokens_ptr"].dtype == state.draft_tokens.dtype

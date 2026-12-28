@@ -2,7 +2,7 @@
 
 ## Description
 
-- **Function**: [`_fused_tree_commit_kernel`](../spec_decode/tree/tree_commit.py) compacts accepted KV and query rows. Call [TreeCommitCoordinator.commit](../../../worker/v2/tree_spec_manager.py) to launch `_fused_tree_commit_kernel`.
+- **Function**: [`fused_tree_commit`](../spec_decode/tree/tree_commit.py) compacts accepted KV and query rows in place. [TreeCommitCoordinator.commit](../../../worker/v2/tree_spec_manager.py) binds the cache and query tables. The public wrapper validates the request shape, builds the grid and launches the kernel.
 - **Formula**: For accepted child `path[j]`, copy logical KV position `prefix+path[j]` to `prefix+j+1`. Query rows use the request start in place of the prefix.
 - **Algorithm flow**: Translate logical positions through the block table. Gather all accepted sources for each chunk before overwriting any destination.
 - **Supported modes**: Ascend NPU, FULL target replay, packed GLM eager and PIECEWISE outputs, separate query moves for other eager layouts, and deferred KV updates without a batch.

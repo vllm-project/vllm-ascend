@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Greedy tree verification and accepted-path commits."""
 
+import torch
 from vllm.triton_utils import tl, triton
 
 
@@ -238,3 +239,104 @@ def _fused_tree_commit_kernel(
                 for j in tl.static_range(K):
                     val, dst, valid = rows[j]
                     tl.store(positions_ptr + dst, base_pos + (j + 1), mask=valid)
+
+
+# One tile covers the largest GLM KV record (656 bytes as INT32 words).
+_COMMIT_BLOCK_WORDS = 256
+
+
+def fused_tree_commit(
+    idx_mapping: torch.Tensor,
+    path: torch.Tensor,
+    active: torch.Tensor,
+    num_computed: torch.Tensor,
+    kv: dict,
+    *,
+    max_model_len: int,
+    query: dict | None = None,
+    query_start_loc: torch.Tensor | None = None,
+    positions: torch.Tensor | None = None,
+    num_tokens: int = 0,
+) -> None:
+    """Compact accepted paged KV and optional packed query rows in place.
+
+    The caller binds KV and query address tables for the lifetime of the
+    step. Validation only inspects tensor metadata, including during capture.
+    """
+    if path.ndim != 2 or path.shape[1] == 0:
+        raise ValueError("Expected a nonempty tree width per request")
+    num_reqs = path.shape[0]
+    if not num_reqs:
+        return
+    if idx_mapping.numel() < num_reqs or active.numel() < num_reqs:
+        raise ValueError("Missing request slots or active flags for tree commit")
+    if max_model_len <= 0 or kv["layers"] <= 0 or kv["max_row"] <= 0:
+        raise ValueError("Tree commit requires a nonempty KV layout")
+    device = path.device
+    if query is not None:
+        if query_start_loc is None or positions is None or num_tokens <= 0:
+            raise ValueError("Fused tree query commit requires offsets, positions and a positive token count")
+        if query_start_loc.numel() < num_reqs + 1 or positions.numel() < num_tokens:
+            raise ValueError("Tree query offsets or positions are too short for this step")
+        qsl = query_start_loc
+        last_row = num_tokens - 1
+        q_bases, q_strides, q_widths = (
+            query["bases"],
+            query["strides"],
+            query["widths"],
+        )
+        max_row = max(kv["max_row"], query["max_row"])
+    else:
+        qsl = torch.empty(0, dtype=torch.int32, device=device)
+        positions = torch.empty(0, dtype=torch.int64, device=device)
+        last_row = 0
+        q_bases = torch.empty(0, dtype=torch.int64, device=device)
+        q_strides = q_bases
+        q_widths = torch.empty(0, dtype=torch.int32, device=device)
+        max_row = kv["max_row"]
+    num_states = num_computed.shape[0]
+    num_tensors = q_bases.shape[0]
+    # Each packed W16 MLA key, index key or scale fits in one tile.
+    # Allocate extra tiles only for the wide hidden states, without
+    # replicating every KV layer across the hidden-state tile count.
+    tiles = max(1, triton.cdiv(max_row, _COMMIT_BLOCK_WORDS))
+    query_tiles = tiles if num_tensors and kv["max_row"] <= _COMMIT_BLOCK_WORDS else 0
+    if query_tiles:
+        grid = (num_reqs, kv["layers"] + num_tensors * query_tiles, 1)
+    else:
+        grid = (num_reqs, kv["layers"] + num_tensors, tiles)
+    _fused_tree_commit_kernel[grid](
+        idx_mapping,
+        path,
+        path.stride(0),
+        path.stride(1),
+        active,
+        num_computed,
+        qsl,
+        positions,
+        kv["bases"],
+        kv["stride0"],
+        kv["stride1"],
+        kv["widths"],
+        kv["capacity"],
+        kv["group"],
+        kv["bt_bases"],
+        kv["bt_strides"],
+        kv["bt_block_size"],
+        kv["bt_kernel_block_size"],
+        kv["bt_width"],
+        q_bases,
+        q_strides,
+        q_widths,
+        num_reqs,
+        num_states,
+        max_model_len - 1,
+        last_row,
+        int(query is not None),
+        K=path.shape[1],
+        L=kv["layers"],
+        T=num_tensors,
+        BLOCK=_COMMIT_BLOCK_WORDS,
+        DTYPE=tl.int32,
+        QUERY_TILES=query_tiles,
+    )

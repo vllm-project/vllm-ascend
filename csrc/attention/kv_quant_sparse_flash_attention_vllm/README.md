@@ -37,6 +37,12 @@ A3/A5 的量化 DCP 统一保留完整 packed query，由 adaptor 处理连续�
     其中$\tilde{K},\tilde{V}$为基于某种选择算法（如`LightningIndexer`）得到的重要性较高的Key和Value，一般具有稀疏或分块稀疏的特征，$d_k$为$Q,\tilde{K}$每一个头的维度，$\text{Dequant}(\cdot,\cdot)$为反量化函数。
 本次公布的`kv_quant_sparse_flash_attention_vllm`是面向Sparse Attention的全新算子，针对离散访存进行了指令缩减及搬运聚合的细致优化。
 
+## Ascend 950 MegaTree 稀疏注意力
+
+常规调用保留原有的 `sparse_mode=0` 和 `sparse_mode=3` 路径。即使张量形状与树验证相同，也不会启用树专用的 KV 搬运策略。
+插件内部仅在树验证的 BF16 查询、FP8 KV、TND/PA_BSND 布局、64 维 RoPE 且无需返回 LSE 时使用模式 16。
+该模式保留模式 3 的右下因果掩码语义，内核再根据头数、页长和 Top-K 选择搬运方式。更新插件后需同步重新编译自定义算子。
+
 ## 参数说明
 
 > **说明：**<br>

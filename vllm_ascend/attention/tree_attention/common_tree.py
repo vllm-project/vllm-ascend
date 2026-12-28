@@ -42,6 +42,10 @@ class TreeSpecConfig:
         if "GlmMoeDsaForCausalLM" not in target.architectures:
             raise ValueError("MegaTree requires a GLM DSA target")
         self._validate_dsa(vllm_config)
+        # Keep the V2 logits processor interface out of ordinary platform imports.
+        from vllm_ascend.attention.tree_attention.sampling import check_tree_processors
+
+        check_tree_processors(target)
         if spec.num_speculative_tokens != 15:
             raise ValueError("MegaTree requires num_speculative_tokens=15")
         if (
@@ -67,8 +71,8 @@ class TreeSpecConfig:
             raise ValueError("GLM MegaTree requires --no-enable-prefix-caching for branch-local KV writes")
         if config.cache_config.block_size != 128:
             raise ValueError("GLM MegaTree requires 128-token cache blocks")
-        if config.attention_config.indexer_kv_dtype not in ("auto", "fp8"):
-            raise ValueError("GLM MegaTree requires an FP8 indexer")
+        if config.attention_config.indexer_kv_dtype != "fp8":
+            raise ValueError("GLM MegaTree requires --attention-config.indexer_kv_dtype fp8")
         if config.kv_transfer_config is not None:
             raise ValueError("GLM MegaTree uses local branch pages and does not support KV transfer")
         if config.parallel_config.tensor_parallel_size != 8:
@@ -76,7 +80,8 @@ class TreeSpecConfig:
         if config.scheduler_config.max_num_seqs > 8 or target.max_model_len > 16384:
             raise ValueError("GLM MegaTree supports up to 8 requests and 16384 tokens")
 
-    def validate_sampling_params(self, params: SamplingParams) -> None:
+    @staticmethod
+    def validate_sampling_params(params: SamplingParams) -> None:
         """Reject unsupported tree sampling before the request reaches EngineCore."""
         if (
             params.logprobs is not None
@@ -99,18 +104,8 @@ class TreeSpecConfig:
 _TREE_SPEC_CONFIG_ADAPTER = TypeAdapter(TreeSpecConfig)
 
 
-def get_tree_spec_config(vllm_config: VllmConfig | None = None) -> TreeSpecConfig | None:
-    """Read the Tree option before platform initialization or from the active config."""
-    if vllm_config is None:
-        # Lazy: ascend_config imports this module for the field type, so the
-        # active-config fallback must not import ascend_config at module scope.
-        from vllm_ascend.ascend_config import get_ascend_config
-
-        try:
-            return get_ascend_config().tree_spec_config
-        except RuntimeError:
-            return None
-
+def get_tree_spec_config(vllm_config: VllmConfig) -> TreeSpecConfig | None:
+    """Read only the owning engine's configuration, including during early platform setup."""
     additional_config = getattr(vllm_config, "additional_config", None) or {}
     if "tree_spec_config" not in additional_config:
         return None
@@ -158,11 +153,14 @@ class TreeShape:
 
 
 def ensure_tree_capture_sizes(vllm_config: VllmConfig) -> None:
+    shape = TreeShape.from_config(vllm_config)
+    if shape is None:
+        return
+
     from vllm.config.compilation import CUDAGraphMode
 
     compilation = vllm_config.compilation_config
-    shape = TreeShape.from_config(vllm_config)
-    if shape is not None and compilation.cudagraph_capture_sizes and compilation.cudagraph_mode != CUDAGraphMode.NONE:
+    if compilation.cudagraph_capture_sizes and compilation.cudagraph_mode != CUDAGraphMode.NONE:
         # Include W16 when reusing an explicit capture list from a different draft.
         # An explicitly configured ceiling and the scheduler limit still apply.
         limit = vllm_config.scheduler_config.max_num_batched_tokens

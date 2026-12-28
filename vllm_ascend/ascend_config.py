@@ -24,7 +24,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from statistics import NormalDist
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, get_args
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal, get_args
 from urllib.parse import urlparse
 
 from pydantic import ConfigDict, Field, TypeAdapter, field_validator, model_validator
@@ -738,6 +738,10 @@ class ExpertOffloadConfig:
         return self
 
 
+_DraftHeadPath = Annotated[str, Field(min_length=1)]
+_DRAFT_HEAD_ADAPTER = TypeAdapter(_DraftHeadPath)
+
+
 @config
 class AscendConfig:
     """Configuration Object for additional_config from vllm.configs.
@@ -981,7 +985,7 @@ class AscendConfig:
     quantized_all_reduce_config: QuantizedAllReduceConfig = dataclasses.field(default_factory=QuantizedAllReduceConfig)
     tree_spec_config: TreeSpecConfig | None = None
     # Optional original BF16 draft projection for linear DFlash2 on QuaRot targets.
-    dflash2_draft_lm_head: str | None = Field(default=None, min_length=1)
+    dflash2_draft_lm_head: _DraftHeadPath | None = None
 
     # ---- sub-configs declared later in this module ----
     # Lambdas defer class lookup until construction, after module initialization.
@@ -2313,6 +2317,16 @@ def _is_ascend_config_initialized(config: AscendConfig | None) -> bool:
     return hasattr(config, "ascend_compilation_config") and hasattr(config, "eplb_config")
 
 
+def get_dflash2_draft_lm_head(vllm_config: VllmConfig) -> str | None:
+    """Select the original BF16 projection from this engine's typed settings."""
+    tree = get_tree_spec_config(vllm_config)
+    if tree is not None:
+        return tree.draft_lm_head
+    extra = getattr(vllm_config, "additional_config", None) or {}
+    path = extra.get("dflash2_draft_lm_head")
+    return None if path is None else _DRAFT_HEAD_ADAPTER.validate_python(path)
+
+
 def validate_dflash2_draft_head(vllm_config: VllmConfig, tree: TreeSpecConfig | None) -> None:
     """Keep linear DFlash2 on its native path when it needs a separate projection."""
     spec = vllm_config.speculative_config
@@ -2325,6 +2339,8 @@ def validate_dflash2_draft_head(vllm_config: VllmConfig, tree: TreeSpecConfig | 
         or "GlmMoeDsaForCausalLM" not in vllm_config.model_config.architectures
     ):
         raise ValueError("dflash2_draft_lm_head requires GLM DSA and a DFlash2 draft model")
+    if vllm_config.parallel_config.pipeline_parallel_size != 1:
+        raise ValueError("dflash2_draft_lm_head requires pipeline_parallel_size=1")
 
 
 def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
@@ -2522,6 +2538,10 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         new_config.tree_spec_config.validate_runtime(vllm_config)
     if new_config.dflash2_draft_lm_head is not None:
         validate_dflash2_draft_head(vllm_config, new_config.tree_spec_config)
+    if new_config.tree_spec_config is not None:
+        from vllm_ascend.attention.tree_attention.sampling import register_tree_sampling_guard
+
+        register_tree_sampling_guard(vllm_config)
     if _is_ascend_config_initialized(new_config):
         _ASCEND_CONFIG = new_config
         _INIT_VLLM_CONFIG = vllm_config

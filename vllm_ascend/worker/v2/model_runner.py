@@ -79,7 +79,7 @@ from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.attention.mxfp_v_scale import MXFPScalePages
-from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config
+from vllm_ascend.attention.tree_attention.common_tree import TreeShape, get_tree_spec_config
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
@@ -158,7 +158,6 @@ from vllm_ascend.worker.v2.kvpp import KVPPRuntime
 from vllm_ascend.worker.v2.model_states import get_runner_model_state_cls
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.spec_decode import can_reuse_speculator, init_speculator
-from vllm_ascend.worker.v2.tree_spec_manager import AscendTreeSpecManager
 from vllm_ascend.worker.v2.utils import (
     AscendV2KVBlockZeroer,
     MXFPVScaleBlockZeroer,
@@ -169,6 +168,8 @@ from vllm_ascend.worker.v2.utils import (
 
 if TYPE_CHECKING:
     from vllm.v1.worker.utils import AttentionGroup
+
+    from vllm_ascend.worker.v2.tree_spec_manager import AscendTreeSpecManager
 
 
 def _should_skip_dp_metadata_sync(config: VllmConfig, collective_draft: bool) -> bool:
@@ -216,14 +217,11 @@ class NPUModelRunner(GPUModelRunner):
     kv_connector: KVConnector
     max_num_reqs: int
     max_num_tokens: int
-    tree_spec_manager: AscendTreeSpecManager | None = None
+    tree_spec_manager: "AscendTreeSpecManager | None" = None
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         # Ascend-specific configurations
         self.ascend_config = get_ascend_config()
-        self._linear_dflash2_batches: set[tuple[int, bool]] | None = (
-            set() if isinstance(getattr(self.ascend_config, "dflash2_draft_lm_head", None), str) else None
-        )
         state_cls = get_runner_model_state_cls(vllm_config)
         self.sparse_kv_offload_manager = None
         self.kvpp = KVPPRuntime()
@@ -310,8 +308,11 @@ class NPUModelRunner(GPUModelRunner):
         self.pd_dspark_aux_layer_ids: tuple[int, ...] = ()
         self._dspark_prefill_progress: dict[str, tuple[str, int]] = {}
 
-        tree_shape = AscendTreeSpecManager.resolve_shape(self.vllm_config)
-        self.tree_spec_manager = AscendTreeSpecManager.maybe_create(self, tree_shape)
+        tree_shape = TreeShape.from_config(self.vllm_config)
+        if tree_shape is not None:
+            from vllm_ascend.worker.v2.tree_spec_manager import AscendTreeSpecManager
+
+            self.tree_spec_manager = AscendTreeSpecManager(self, tree_shape)
 
         self.speculator: Any
         if self.speculator is not None:
@@ -395,17 +396,6 @@ class NPUModelRunner(GPUModelRunner):
                             logger.exception("Failed to release host offload after model loading failed")
                     self._shared_engram_shutdown_pending = pending
                     raise
-            if getattr(self, "_linear_dflash2_batches", None) is not None:
-                # The full-vocabulary chain sampler also sees wide verification
-                # batches. Bound each TP gather as in AscendTreeDSAModelState.
-                self.model.logits_processor.max_gather_rows = 8
-                self.speculator._reported_chain_replays = set()
-                logger.info(
-                    "GLM linear DFlash2: proposer=%s verifier=%s draft_sample_method=%s",
-                    type(self.speculator).__name__,
-                    type(self.rejection_sampler).__name__,
-                    self.vllm_config.speculative_config.draft_sample_method,
-                )
             self.pd_dspark_aux_layer_ids = aux_layers
         finally:
             # Join even when weight loading fails: these threads touch the NPU
@@ -472,14 +462,13 @@ class NPUModelRunner(GPUModelRunner):
         state = self.execute_model_state
         self._lmhead_pad_size = self._get_lmhead_pad_size(state) if state is not None and lmhead_tp_enable() else None
         tree_spec = self.tree_spec_manager
-        try:
-            with (
-                self.model_state.tree_sampling(state) if tree_spec is not None and state is not None else nullcontext()
-            ):
+        if tree_spec is not None and state is not None:
+            with self.model_state.tree_sampling(state):
                 output = super().sample_tokens(grammar_output)
-            d2h_record_source_ready(self)
-        finally:
-            self._lmhead_pad_size = None
+        else:
+            output = super().sample_tokens(grammar_output)
+        d2h_record_source_ready(self)
+        self._lmhead_pad_size = None
         if tree_spec is not None:
             tree_spec.publish_proposal(state)
         # Close the per-step msprobe dump cycle on the normal last-PP-rank
@@ -1285,13 +1274,6 @@ class NPUModelRunner(GPUModelRunner):
             async_copy_to_gpu(query_start_loc_np, out=query_start_loc)
 
         tree_spec = self.tree_spec_manager
-        reported = getattr(self, "_linear_dflash2_batches", None)
-        if reported is not None and total_num_draft_tokens and not batch_req_state.has_prefill:
-            if total_num_draft_tokens == self.vllm_config.speculative_config.num_speculative_tokens * num_reqs:
-                key = (num_reqs, batch_desc.cg_mode == CUDAGraphMode.FULL)
-                if key not in reported:
-                    logger.info("GLM linear DFlash2 verification: %d requests, FULL=%s", *key)
-                    reported.add(key)
         use_fused_spec_prep = tree_spec is not None and total_num_draft_tokens > 0 and not batch_req_state.has_prefill
         if num_draft_tokens_per_req is not None and not use_fused_spec_prep:
             expanded_idx_mapping, expanded_local_pos = expand_idx_mapping(

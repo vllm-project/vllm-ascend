@@ -446,16 +446,9 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
     def post_process(self, vllm_config: VllmConfig) -> None:
         from pathlib import Path
 
-        from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config
+        from vllm_ascend.ascend_config import get_dflash2_draft_lm_head
 
-        tree = get_tree_spec_config(vllm_config)
-        # The chain uses its own config key so loading the same original
-        # head does not opt it into tree proposal or verification.
-        draft_head = (
-            tree.draft_lm_head
-            if tree
-            else (getattr(vllm_config, "additional_config", None) or {}).get("dflash2_draft_lm_head")
-        )
+        draft_head = get_dflash2_draft_lm_head(vllm_config)
         if get_rotation_path(vllm_config) is None:
             if draft_head:
                 raise ValueError("An original DFlash2 draft LM head requires a ModelSlim global_rotation")

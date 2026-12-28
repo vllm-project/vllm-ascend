@@ -15,7 +15,6 @@
 # This file is a part of the vllm-ascend project.
 #
 
-from vllm.logger import logger
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.sample.gumbel import _DRAFT_NOISE_SALT, _log1p_neg_stable, spec_step_seed, tl_rand32
 from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
@@ -127,15 +126,3 @@ class AscendDFlash2Speculator(DFlash2Speculator, AscendDFlashSpeculator):
     # The model's compute_candidates aligns DP rows and exchanges TopK
     # candidates directly, without going through sample_draft.
     _lmhead_tp_sample_draft_supported = True
-    _reported_chain_replays: set[int] | None = None
-
-    def _prepare_graph_replay(
-        self, input_batch, num_graph_reqs, last_hidden_states, aux_hidden_states, num_rejected, dummy_run
-    ) -> None:
-        super()._prepare_graph_replay(
-            input_batch, num_graph_reqs, last_hidden_states, aux_hidden_states, num_rejected, dummy_run
-        )
-        reported = self._reported_chain_replays
-        if not dummy_run and reported is not None and input_batch.num_reqs not in reported:
-            logger.info("GLM linear DFlash2 proposal: %d requests, graph=True", input_batch.num_reqs)
-            reported.add(input_batch.num_reqs)

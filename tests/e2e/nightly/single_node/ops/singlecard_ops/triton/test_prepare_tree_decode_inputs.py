@@ -16,7 +16,7 @@ def test_decode_inputs_with_reordered_requests_and_short_logits(sampled):
     kv_positions = torch.full_like(positions, -1)
     seq_lens = i32([-1] * 4)
     inputs = i32([-1] * 10)
-    drafts = i32([[10, 11, 12, 13, 14], [-1] * 5, [30, 31, 32, 33, 34]])
+    drafts = torch.tensor([[10, 11, 12, 13, 14], [-1] * 5, [30, 31, 32, 33, 34]], dtype=torch.int64, device="npu")
     # Row 2 has two pairs of siblings. Row 0 only requests its last two logits.
     depths = i32([[1, 1, 2, 2, 3], [-1] * 5, [1, 1, 2, 2, 3]])
     expanded, local, logits = prepare_tree_decode_inputs(
@@ -25,7 +25,7 @@ def test_decode_inputs_with_reordered_requests_and_short_logits(sampled):
         i32([0, 5, 8]),
         i32([3, 0, 9]),
         i32([3, 0, 8]),
-        i32([7, 8, 9]),
+        torch.tensor([[7], [8], [9]], dtype=torch.int64, device="npu"),
         drafts,
         depths,
         positions,

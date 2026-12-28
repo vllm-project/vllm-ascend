@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """W16 routing checks without initializing an NPU."""
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
@@ -117,3 +118,39 @@ class TestShortTree(TestCase):
         with self.assertRaises(RuntimeError):
             select(self.other)
         self.assertIs(select(self.desc), self.desc)
+
+
+def test_non_tree_w16_uses_only_the_original_target_graph():
+    from vllm_ascend.worker.v2 import aclgraph_utils as graphs
+
+    class OrdinaryState:
+        attn_metadata = {}
+
+        def select_tree_index_graph(self, desc):
+            raise AssertionError("unexpected tree graph selection")
+
+        def capture_tree_index_graphs(self, manager, capture_pass):
+            raise AssertionError("unexpected extra graph capture")
+
+    desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, 32, 2, 16)
+    for options in ({}, {"dflash2_draft_lm_head": "head.safetensors"}):
+        manager = graphs.ModelAclGraphManager.__new__(graphs.ModelAclGraphManager)
+        manager.model_runner = SimpleNamespace(model_state=OrdinaryState())
+        manager.vllm_config = SimpleNamespace(additional_config=options)
+        manager._capture_descs = {CUDAGraphMode.FULL: [desc]}
+        manager.update_stream = object()
+        manager.graphs = {desc: SimpleNamespace(tasks=[])}
+        manager.recovery_replayed_graphs = None
+        with (
+            patch.object(graphs.ModelCudaGraphManager, "_init_candidates") as init,
+            patch.object(graphs.ModelCudaGraphManager, "capture") as capture,
+            patch.object(graphs.ModelCudaGraphManager, "run_fullgraph") as replay,
+            patch.object(graphs, "communicator_switch", return_value=nullcontext()),
+        ):
+            manager._init_candidates()
+            manager.capture(torch.nn.Identity(), manager.model_runner.model_state, None, None, None, [], None)
+            assert manager._capture_descs == {CUDAGraphMode.FULL: [desc]}
+            assert manager.run_fullgraph(desc) is replay.return_value
+            init.assert_called_once()
+            capture.assert_called_once()
+            replay.assert_called_once_with(desc)

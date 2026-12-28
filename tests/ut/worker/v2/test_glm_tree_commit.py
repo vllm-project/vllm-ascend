@@ -66,3 +66,29 @@ def test_unpacked_eager_or_non_word_view_uses_reference_once(monkeypatch, layout
     assert old.call_count == send.call_count == 1
     assert send.call_args.args[-1] is None
     assert torch.equal(before, hidden)
+
+
+def test_commit_wrapper_validates_metadata_before_launch():
+    from vllm_ascend.ops.triton.spec_decode.tree.tree_commit import fused_tree_commit
+
+    rows = torch.arange(2)
+    path = torch.zeros((2, 15), dtype=torch.int32)
+    active = torch.ones(2, dtype=torch.bool)
+    kv = {"layers": 1, "max_row": 128}
+    # A padded capture bucket may legitimately have zero live requests.
+    fused_tree_commit(rows, path[:0], active, rows, kv, max_model_len=128)
+    with pytest.raises(ValueError, match="request slots"):
+        fused_tree_commit(rows[:1], path, active, rows, kv, max_model_len=128)
+    with pytest.raises(ValueError, match="offsets"):
+        fused_tree_commit(
+            rows,
+            path,
+            active,
+            rows,
+            kv,
+            max_model_len=128,
+            query={},
+            query_start_loc=rows,
+            positions=rows,
+            num_tokens=2,
+        )

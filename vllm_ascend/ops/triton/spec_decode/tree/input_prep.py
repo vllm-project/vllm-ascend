@@ -22,8 +22,8 @@ def _prepare_tree_decode_inputs_kernel(
     query_start_loc_ptr,  # [num_reqs + 1] int32
     num_computed_tokens_ptr,  # [num_req_states] req_states.num_computed_tokens.gpu
     prefill_len_ptr,  # [num_req_states] req_states.prefill_len.gpu
-    last_sampled_tokens_ptr,  # [num_req_states] int32
-    draft_tokens_ptr,  # [num_req_states, S] int32
+    last_sampled_tokens_ptr,  # [num_req_states, 1] int64
+    draft_tokens_ptr,  # [num_req_states, S] int64
     draft_tokens_stride,
     tree_depths_ptr,  # [num_req_states, S] int32
     tree_depths_stride,
@@ -132,8 +132,8 @@ class PrepareTreeDecodeInputsKernel(AscendTritonJitKernel["PrepareTreeDecodeInpu
             query_start_loc_ptr=i32,
             num_computed_tokens_ptr=i32,
             prefill_len_ptr=i32,
-            last_sampled_tokens_ptr=i32,
-            draft_tokens_ptr=i32,
+            last_sampled_tokens_ptr=i64,
+            draft_tokens_ptr=i64,
             draft_tokens_stride=compile_key.draft_tokens_stride,
             tree_depths_ptr=i32,
             tree_depths_stride=compile_key.tree_depths_stride,

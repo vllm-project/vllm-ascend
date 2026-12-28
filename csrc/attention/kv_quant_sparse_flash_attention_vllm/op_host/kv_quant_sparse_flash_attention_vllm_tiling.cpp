@@ -894,9 +894,14 @@ ge::graphStatus QSFATilingCheck::CheckSingleParaKvHeadNums() const
 
 ge::graphStatus QSFATilingCheck::CheckSingleParaSparseMode() const
 {
-    OP_CHECK_IF((*opParamInfo_.sparseMode != 3 && *opParamInfo_.sparseMode != 0),
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(opName_, "sparseMode",
-            std::to_string(*opParamInfo_.sparseMode).c_str(), "sparseMode must be 0 or 3."),
+    const int64_t mode = *opParamInfo_.sparseMode;
+    const bool treeCausal = mode == qsfa_a5::kTreeCausalMode && isA5_ &&
+        qLayout_ == QSFALayout::TND && kvLayout_ == QSFALayout::PA_BSND &&
+        inputQType_ == ge::DT_BF16 && inputKvType_ == ge::DT_FLOAT8_E4M3FN &&
+        ropeHeadDim_ == MLA_ROPE_HEAD_DIM && !qsfaInfo_.returnSoftmaxLse;
+    OP_CHECK_IF(mode != 3 && mode != 0 && !treeCausal,
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(opName_, "sparseMode", std::to_string(mode).c_str(),
+            "Use 0 or 3, or 16 for A5 TND paged BF16/FP8 tree rows with RoPE and no LSE."),
         return ge::GRAPH_FAILED);
     return ge::GRAPH_SUCCESS;
 }

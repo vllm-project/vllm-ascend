@@ -6413,9 +6413,10 @@ with the following option so that the same unrotated BF16 draft head is loaded.
 --additional-config '{"dflash2_draft_lm_head":"/models/glm53/head.safetensors","ascend_compilation_config":{"enable_npugraph_ex":false}}'
 ```
 
-Check for `AscendDFlash2Speculator` and the linear verification logs.
-The native chain follows one candidate per position and uses the standard
-vLLM verification sampler.
+Use pipeline parallel size 1 for the standalone draft head. This option
+changes only the draft projection loaded by DFlash2. The linear path uses
+the standard vLLM verification sampler and the original target logits
+gather. Tree proposal and KV commit messages should be absent.
 
 ## 6 Functional Verification {: #6-functional-verification }
 

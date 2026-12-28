@@ -370,3 +370,44 @@ def test_dsa_tree_short_slots_match_qli_before_threshold():
             slots = short_tree_topk_(output, plan)
             assert torch.equal(slots[:tokens].cpu(), expected.view(tokens, 1, 2048).cpu()), (widths, starts)
             assert (slots[tokens:].cpu() == -1).all()
+
+
+@torch.inference_mode()
+def test_non_tree_fp8_lse_on_matching_w16_geometry():
+    """Ordinary causal rows can match every W16 dimension and still require LSE."""
+    torch.npu.set_device(0)
+    assert enable_custom_op()
+    prefix = 2048 - WIDTH // 2
+    pages = (prefix + WIDTH + PAGE - 1) // PAGE
+    rng = torch.Generator().manual_seed(173)
+    table = torch.randperm(pages, generator=rng, dtype=torch.int32)
+    # Zero queries make the attention uniform. Each physical page has its
+    # own constant value so an incorrect page-table lookup changes the mean.
+    values = 1 + torch.arange(pages) % 4
+    key = values[:, None, None, None].expand(pages, PAGE, 1, 512).to(torch.float8_e4m3fn).contiguous()
+    rope = torch.zeros(pages, PAGE, 1, 64, dtype=torch.bfloat16)
+    scales = torch.ones(pages, PAGE, 1, 4, dtype=torch.float32)
+    raw = torch.cat([part.view(torch.uint8) for part in (key, rope, scales)], dim=-1)
+    ids = torch.full((WIDTH, 1, 2048), -1, dtype=torch.int32)
+    expected = torch.empty(WIDTH)
+    counts = torch.empty(WIDTH)
+    for i in range(WIDTH):
+        valid = torch.randperm(prefix + i + 1, generator=rng)[:2048]
+        ids[i, 0, : len(valid)] = valid
+        expected[i] = values[table[valid // PAGE].long()].float().mean()
+        counts[i] = len(valid)
+    query = torch.zeros((WIDTH, 8, 576), dtype=torch.bfloat16, device="npu")
+    out, maximum, denominator = DeviceOperator.execute_sparse_flash_attention_process(
+        SimpleNamespace(qk_rope_head_dim=64, scale=256**-0.5, is_kimi_k31=False, use_glm_int8_qsfa=False),
+        query[..., :512],
+        query[..., 512:],
+        (raw.view(torch.float8_e4m3fn).npu(),),
+        ids.npu(),
+        SimpleNamespace(block_table=table[None].npu()),
+        torch.tensor([WIDTH], dtype=torch.int32, device="npu"),
+        torch.tensor([prefix + WIDTH], dtype=torch.int32, device="npu"),
+        return_lse=True,
+    )
+    torch.testing.assert_close(out.cpu().float(), expected[:, None, None].expand(WIDTH, 8, 512), atol=0.016, rtol=0)
+    assert torch.equal(maximum.cpu(), torch.zeros(1, WIDTH, 8))
+    assert torch.equal(denominator.cpu(), counts[None, :, None].expand(1, WIDTH, 8))

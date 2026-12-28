@@ -3757,3 +3757,32 @@ def test_glm_tree_reuses_request_tokens_and_resets_only_readmitted_slots():
     runner.req_states.draft_tokens = tokens[:, :7]
     with pytest.raises(ValueError, match="draft node"):
         AscendTreeSpecManager(runner, shape)
+
+
+@pytest.mark.parametrize("additional_config", [{}, {"dflash2_draft_lm_head": "head.safetensors"}])
+def test_linear_dflash2_keeps_target_logits_and_upstream_sampling(additional_config):
+    runner = _make_dump_runner()
+    runner.device = torch.device("cpu")
+    runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE)
+    runner.vllm_config = SimpleNamespace(
+        additional_config=additional_config,
+        speculative_config=SimpleNamespace(method="dflash", draft_sample_method="greedy"),
+    )
+    runner.speculator = SimpleNamespace()
+    processor = SimpleNamespace(max_gather_rows=None)
+    runner.model.logits_processor = processor
+    with patch.object(GPUModelRunner, "load_model"):
+        runner.load_model()
+    assert runner.tree_spec_manager is None
+    assert runner.model.logits_processor is processor
+    assert processor.max_gather_rows is None
+    batch = object()
+    with (
+        patch.object(GPUModelRunner, "prepare_attn") as prepare,
+        patch.object(GPUModelRunner, "sample") as sample,
+        patch("vllm_ascend.worker.v2.model_runner.lmhead_tp_enable", return_value=False),
+    ):
+        assert runner.prepare_attn(batch) is prepare.return_value
+        assert runner.sample(batch, batch, None) is sample.return_value
+        prepare.assert_called_once()
+        sample.assert_called_once()

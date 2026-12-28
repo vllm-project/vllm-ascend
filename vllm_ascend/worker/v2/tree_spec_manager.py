@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import logger
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import triton
 from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
 from vllm.v1.kv_cache_interface import MLAAttentionSpec, SparseCacheRole
 
@@ -21,6 +21,7 @@ from vllm_ascend.ops.triton.spec_decode.tree.input_prep import (
     prepare_tree_decode_inputs,
     prepare_tree_spec_pos_seq_lens,
 )
+from vllm_ascend.ops.triton.spec_decode.tree.tree_commit import fused_tree_commit
 from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeLayout
 from vllm_ascend.worker.v2.spec_decode.tree.speculator import AscendDFlash2TreeSpeculator
 
@@ -36,16 +37,6 @@ if TYPE_CHECKING:
 
 class AscendTreeSpecManager:
     """Connect tree speculation to the v2 model runner lifecycle."""
-
-    @staticmethod
-    def resolve_shape(vllm_config) -> TreeShape | None:
-        return TreeShape.from_config(vllm_config)
-
-    @classmethod
-    def maybe_create(cls, runner, tree_shape) -> AscendTreeSpecManager | None:
-        if tree_shape is None:
-            return None
-        return cls(runner, tree_shape)
 
     def __init__(self, runner: NPUModelRunner, shape: TreeShape) -> None:
         self.runner = runner
@@ -170,9 +161,6 @@ class AscendTreeSpecManager:
             self.tree_layout.publish(state.input_batch.idx_mapping, runner.speculator.tree)
 
 
-_BLOCK = 256
-
-
 class TreeCommitCoordinator:
     """Compact accepted KV, positions and hidden states before the next draft.
 
@@ -238,78 +226,17 @@ class TreeCommitCoordinator:
         )
 
     def _launch(self, idx_mapping, acceptance, input_batch, query) -> None:
-        from vllm_ascend.ops.triton.spec_decode.tree.tree_commit import _fused_tree_commit_kernel
-
-        kv = self._kv()
-        path = acceptance.path_node_ids
-        num_reqs = path.shape[0]
-        if num_reqs == 0:
-            return
-        num_computed = self.runner.req_states.num_computed_tokens.gpu
-        device = path.device
-        if query is not None:
-            qsl = input_batch.query_start_loc
-            positions = input_batch.positions
-            last_row = input_batch.num_tokens - 1
-            q_bases, q_strides, q_widths = (
-                query["bases"],
-                query["strides"],
-                query["widths"],
-            )
-            max_row = max(kv["max_row"], query["max_row"])
-        else:
-            qsl = torch.empty(0, dtype=torch.int32, device=device)
-            positions = torch.empty(0, dtype=torch.int64, device=device)
-            last_row = 0
-            q_bases = torch.empty(0, dtype=torch.int64, device=device)
-            q_strides = q_bases
-            q_widths = torch.empty(0, dtype=torch.int32, device=device)
-            max_row = kv["max_row"]
-        num_states = num_computed.shape[0]
-        num_tensors = q_bases.shape[0]
-        # Each packed W16 MLA key, index key or scale fits in one tile.
-        # Allocate extra tiles only for the wide hidden states, without
-        # replicating every KV layer across the hidden-state tile count.
-        tiles = max(1, triton.cdiv(max_row, _BLOCK))
-        query_tiles = tiles if num_tensors and kv["max_row"] <= _BLOCK else 0
-        if query_tiles:
-            grid = (num_reqs, kv["layers"] + num_tensors * query_tiles, 1)
-        else:
-            grid = (num_reqs, kv["layers"] + num_tensors, tiles)
-        _fused_tree_commit_kernel[grid](
+        fused_tree_commit(
             idx_mapping,
-            path,
-            path.stride(0),
-            path.stride(1),
+            acceptance.path_node_ids,
             acceptance.active,
-            num_computed,
-            qsl,
-            positions,
-            kv["bases"],
-            kv["stride0"],
-            kv["stride1"],
-            kv["widths"],
-            kv["capacity"],
-            kv["group"],
-            kv["bt_bases"],
-            kv["bt_strides"],
-            kv["bt_block_size"],
-            kv["bt_kernel_block_size"],
-            kv["bt_width"],
-            q_bases,
-            q_strides,
-            q_widths,
-            num_reqs,
-            num_states,
-            self.runner.max_model_len - 1,
-            last_row,
-            int(query is not None),
-            K=self.runner.num_speculative_steps,
-            L=kv["layers"],
-            T=num_tensors,
-            BLOCK=_BLOCK,
-            DTYPE=kv["triton_dtype"],
-            QUERY_TILES=query_tiles,
+            self.runner.req_states.num_computed_tokens.gpu,
+            self._kv(),
+            max_model_len=self.runner.max_model_len,
+            query=query,
+            query_start_loc=input_batch.query_start_loc if query is not None else None,
+            positions=input_batch.positions if query is not None else None,
+            num_tokens=input_batch.num_tokens if query is not None else 0,
         )
 
     def _kv(self):
@@ -453,9 +380,6 @@ def _build_kv_tables(runner):
         "bt_width": torch.tensor([bt.shape[1] for bt, _, _ in groups], dtype=torch.int32, device=device),
         "layers": len(layers),
         "max_row": width,
-        # Resolve once when the tree runner binds its caches. CPU-only imports
-        # use a Triton stub without device dtypes.
-        "triton_dtype": tl.int32,
     }
 
 
@@ -562,10 +486,9 @@ def _compact_accepted_query_rows(
     return True
 
 
-def remap_graph_capture_candidates(graph_manager) -> None:
+def remap_graph_capture_candidates(graph_manager, tree_shape: TreeShape) -> None:
     """Restrict FULL replay to uniform tree rows and keep token-keyed PIECEWISE graphs."""
-    tree_shape = TreeShape.from_config(graph_manager.vllm_config)
-    if tree_shape is None or CUDAGraphMode.FULL not in graph_manager._capture_descs:
+    if CUDAGraphMode.FULL not in graph_manager._capture_descs:
         return
 
     query_len = tree_shape.target_verification_width

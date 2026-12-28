@@ -16,8 +16,9 @@
 | `idx_mapping` | Input | Request slot per batch row | INT64 | `[R]` |
 | `cu_num_logits`, `query_start_loc` | Input | Exclusive logit and token offsets | INT32 | `[R+1]` each |
 | `num_computed_tokens`, `prefill_len` | Input | Cached token counts and prompt boundaries | INT32 | `[M]` each |
-| `last_sampled_tokens` | Input | Most recent sampled ID per slot | INT32 | One ID per slot |
-| `draft_tokens`, `tree_depths` | Input | Proposed IDs and depths without the root | INT32 | `[M,B]` each |
+| `last_sampled_tokens` | Input | Most recent sampled ID per slot | INT64 | `[M,1]` |
+| `draft_tokens` | Input | Proposed IDs without the root | INT64 | `[M,B]` |
+| `tree_depths` | Input | Depths without the root | INT32 | `[M,B]` |
 | `positions`, `kv_cache_positions` | Output | Depth-based RoPE and distinct cache positions | INT64 | `[T]` each |
 | `seq_lens` | Output | Updated lengths, padded with zeros | INT32 | `[N]` |
 | `input_ids` | Input/Output | Packed tokens with prompt slots preserved | INT32 | `[T]` |

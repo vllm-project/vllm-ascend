@@ -260,10 +260,16 @@ class TestAscendSFADeviceOperator(TestBase):
         self.assertTrue(mock_sfa.call_args.kwargs["return_softmax_lse"])
 
     def test_tree_c8_trims_invalid_indices_without_lse(self):
-        impl, nope, rope, indices, meta, qlen, klen = self._make_common_inputs()
+        impl, _, _, _, meta, _, _ = self._make_common_inputs()
         impl.is_kimi_k31 = False
         impl.use_glm_int8_qsfa = False
-        cache = (torch.empty(4, 1, 1, 656, dtype=torch.float8_e4m3fn),)
+        impl.qk_rope_head_dim = 64
+        nope = torch.zeros(16, 8, 512, dtype=torch.bfloat16)
+        rope = torch.zeros(16, 8, 64, dtype=torch.bfloat16)
+        indices = torch.full((16, 1, 2048), -1, dtype=torch.int32)
+        qlen = torch.tensor([16], dtype=torch.int32)
+        klen = torch.tensor([143], dtype=torch.int32)
+        cache = (torch.empty(4, 128, 1, 656, dtype=torch.float8_e4m3fn),)
         expected = torch.empty_like(nope)
         with (
             patch.object(
@@ -286,8 +292,19 @@ class TestAscendSFADeviceOperator(TestBase):
                 self.assertIs(result, expected)
                 self.assertEqual(tree.call_count, int(trim))
                 self.assertEqual(linear.call_count, 1)
-        self.assertFalse(tree.call_args.kwargs["return_softmax_lse"])
-        self.assertIs(tree.call_args.kwargs["sparse_indices"], indices)
+            # An ordinary custom-op call must keep the original causal mode
+            # even when the same paged FP8 geometry is used.
+            tree_params = tree.call_args.kwargs
+            meta.trim_tree_padding = False
+            DeviceOperator.execute_sparse_flash_attention_process(
+                impl, nope, rope, cache, indices, meta, qlen, klen, return_lse=True
+            )
+            self.assertEqual(tree.call_args.kwargs["sparse_mode"], 3)
+            self.assertTrue(tree.call_args.kwargs["return_softmax_lse"])
+        self.assertEqual(linear.call_args.kwargs["sparse_mode"], 3)
+        self.assertEqual(tree_params["sparse_mode"], 16)
+        self.assertFalse(tree_params["return_softmax_lse"])
+        self.assertIs(tree_params["sparse_indices"], indices)
 
     def test_execute_sparse_flash_attention_c8_returns_softmax_components(self):
         (

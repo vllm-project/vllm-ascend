@@ -1073,8 +1073,8 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::InitLocalBuffer(TPipe *
     // G=8, one TND query per Cube task. Each AIV updates exactly four
     // vectors, leaving the capacity for two 32-record staging buffers.
     // Including both MM result buffers, the FP8 branch uses 244512 B of UB.
-    pack32 = treeFp8 && constInfo.gSize == 8 && constInfo.n2Size == 1 &&
-        constInfo.sparseMode == 3 && constInfo.oriBlockSize == 128 &&
+    pack32 = treeFp8 && this->tilingData->baseParams.sparseMode == qsfa_a5::kTreeCausalMode &&
+        constInfo.gSize == 8 && constInfo.n2Size == 1 && constInfo.oriBlockSize == 128 &&
         constInfo.sparseBlockCount == 2048 && constInfo.sparseBlockSize == 1;
     const uint32_t records = pack32 ? 32 : 16;
     if (pack32) {
@@ -1107,7 +1107,10 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>
     sharedParams.gSize = sparseAttnSharedkvBaseParams.nNumOfQInOneGroup;
 
     sharedParams.sparseBlockCount = sparseAttnSharedkvBaseParams.sparseBlockCount;
-    sharedParams.oriMaskMode = sparseAttnSharedkvBaseParams.sparseMode;
+    // The explicit tree mode changes only KV staging. The mask and
+    // split logic on both Cube and Vector still use causal mode 3.
+    const auto sparseMode = sparseAttnSharedkvBaseParams.sparseMode;
+    sharedParams.oriMaskMode = sparseMode == qsfa_a5::kTreeCausalMode ? 3U : sparseMode;
     sharedParams.returnSoftmaxLse = sparseAttnSharedkvBaseParams.returnSoftmaxLse;
     sharedParams.layoutType = sparseAttnSharedkvBaseParams.outputLayout;
     sharedParams.dSizeRope = NO_ROPE ? 0 : 64;
