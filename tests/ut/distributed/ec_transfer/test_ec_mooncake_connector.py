@@ -6,7 +6,7 @@ import torch
 from vllm.config import ECTransferConfig
 from vllm.distributed.ec_transfer.ec_connector.factory import ECConnectorFactory
 
-from tests.ut.distributed.ec_transfer.test_mooncake_async_store_get import pool_get as pool_get
+from tests.ut.distributed.ec_transfer.test_mooncake_loading import pool_get as pool_get
 from vllm_ascend.distributed import ec_transfer as ec_transfer_module
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake import connector as connector_module
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.connector import AscendECMooncakeConnector

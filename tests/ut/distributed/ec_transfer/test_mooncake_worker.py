@@ -7,7 +7,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
-from tests.ut.distributed.ec_transfer.test_mooncake_async_store_get import pool_get as pool_get
+from tests.ut.distributed.ec_transfer.test_mooncake_loading import pool_get as pool_get
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake import (
     worker as worker_module,
 )

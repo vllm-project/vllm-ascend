@@ -12,7 +12,7 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.store.store_client impor
 
 from tests.ut.distributed.ec_transfer.test_mooncake_store_client import _client
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake import store_client as client_module
-from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.async_store_get import AscendStoreLoadWorker
+from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.loading import AscendStoreLoadWorker
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.store_backend import AscendDeferredStoreBackend
 
 

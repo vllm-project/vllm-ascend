@@ -44,7 +44,7 @@ from vllm.logger import logger
 from vllm.utils.math_utils import round_up
 from vllm.utils.network_utils import get_ip
 
-from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.async_store_get import AscendStoreLoadWorker
+from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.loading import AscendStoreLoadWorker
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.memory import (
     AscendConsumerMemoryPool,
     AscendContiguousAllocator,
