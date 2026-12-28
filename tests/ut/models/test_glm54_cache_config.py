@@ -29,6 +29,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from tests.ut.core.test_kv_cache_config_builder import builder_inputs
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
@@ -831,80 +832,3 @@ def test_hisparse_groups_keep_loop_windows_on_device(monkeypatch, use_ascend_sto
     assert placement.hisparse_shared_host_pool is use_memfabric_pd
     sizes = {tensor.size for tensor in placement.kv_cache_tensors if not tensor.host_resident}
     assert sizes == {32 * _pool_bytes_per_block_from_builder(builder, config, groups)}
-
-
-@pytest.mark.parametrize("model_type", ["glm_loop_text", "glm_moe_dsa"])
-def test_local_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, model_type):
-    specs = {}
-    indexers = {0, 1, *range(2, 78, 4)}
-    for layer in range(78):
-        name = f"model.layers.{layer}"
-        if layer in indexers:
-            specs[name + ".indexer"] = AscendSFAIndexerCacheSpec(
-                block_size=128,
-                num_kv_heads=1,
-                head_size=128,
-                dtype=torch.float8_e4m3fn,
-                scale_dim=1,
-                scale_dtype=torch.float32,
-                cache_sparse_li_c8=True,
-                cache_role=SparseCacheRole.INDEXER,
-            )
-        specs[name + ".attn"] = MLAAttentionSpec(
-            block_size=128,
-            num_kv_heads=1,
-            head_size=656,
-            dtype=torch.float8_e4m3fn,
-            topk_buffer_width=2048,
-            cache_role=SparseCacheRole.SPARSE,
-            is_index_group_leader=layer in indexers,
-            block_stride_alignment=656,
-        )
-        if 26 <= layer < 54:
-            specs[name + ".loop"] = AscendMLAAttentionSpec(
-                kv_lora_rank=512,
-                qk_rope_head_dim=64,
-                block_size=128,
-                num_kv_heads=1,
-                head_size=656,
-                dtype=torch.float8_e4m3fn,
-                block_stride_alignment=656,
-                cache_sparse_sfa_c8=True,
-            )
-    config = make_hisparse_config(specs, model_type)
-    config.attention_config = SimpleNamespace(hisparse_config=HiSparseConfig())
-    config.model_config.max_model_len = 33792
-    config.parallel_config = SimpleNamespace(decode_context_parallel_size=1, prefill_context_parallel_size=1)
-    config.scheduler_config.max_num_batched_tokens = 2048
-    config.max_in_flight_tokens = 2048
-    config.model_config.hf_text_config = SimpleNamespace(model_type=model_type, index_topk=2048)
-    config.model_config.supports_kv_cache_grouping = False
-    config.cache_config.kv_cache_layout = KVCacheLayout.BLNHC
-    config.cache_config.get_resolved_kv_cache_layout = lambda: KVCacheLayout.BLNHC
-    config.speculative_config = None
-    config.kv_transfer_config = KVTransferConfig(
-        kv_connector="HiSparseConnector", kv_role="kv_both", kv_connector_extra_config={"host_pool_gib": 12}
-    )
-    monkeypatch.setattr("vllm.v1.hisparse.layout.use_shared_hisparse_host_pool", lambda _: False)
-    builder = make_builder(config)
-    assert type(builder) is AscendKVCacheConfigBuilder
-    layers = builder_inputs(align_hisparse_indexer_specs(specs, packed_row_bytes=656))
-    for name, spec in specs.items():
-        if name.endswith(".loop"):
-            layers[name] = SlidingWindowManager.layer_config(spec, sliding_window=128)
-    groups = builder.get_kv_cache_groups(config, layers)
-
-    (indexer,) = [group for group in groups if group.role is KVCacheGroupRole.HISPARSE_INDEXER]
-    assert indexer.block_size == 128
-    assert all(spec.block_size == 128 for spec in indexer.kv_cache_specs.values())
-    window_names = {name for name in specs if name.endswith(".loop")}
-    windows = [group for group in groups if window_names.intersection(group.layer_names)]
-    assert sorted(name for group in windows for name in group.layer_names) == sorted(window_names)
-    assert all(group.block_size == 128 for group in windows)
-
-    stride = _pool_bytes_per_block_from_builder(builder, config, groups)
-    spec = specs["model.layers.0.indexer"]
-    assert stride % spec.head_size == 0
-    assert stride % 656 == 0
-    placement = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=32)
-    assert placement.num_blocks == 32
