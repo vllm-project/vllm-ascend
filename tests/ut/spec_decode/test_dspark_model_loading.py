@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 from vllm.config.vllm import set_current_vllm_config
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
 from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
@@ -22,10 +23,7 @@ from vllm_ascend.worker.v2.spec_decode.dspark import speculator as shared
 @pytest.mark.parametrize("fail", [False, True])
 def test_post_process_receives_target_config_after_loading(monkeypatch, fail):
     events: list[tuple[str, object]] = []
-    config = SimpleNamespace(
-        quant_config=object(),
-        parallel_config=SimpleNamespace(pipeline_parallel_size=2),
-    )
+    config = SimpleNamespace(quant_config=object())
     spec = shared.AscendDSparkSpeculator.__new__(shared.AscendDSparkSpeculator)
     spec.vllm_config = config
     spec.draft_model_config = SimpleNamespace(hf_config=SimpleNamespace())
@@ -78,6 +76,7 @@ def test_post_process_aligns_weights_without_modifying_target(
     torch.nn.Module.__init__(draft)
     draft.model = torch.nn.Module()
     projection = torch.nn.Linear(2 * num_aux_layers, 2, bias=False, dtype=torch.float64)
+    projection.quant_method = MagicMock(spec=UnquantizedLinearMethod)
     # Distinct, exactly representable weights keep this basis check independent
     # of the helper's intentional float32 conversion and random cancellation.
     with torch.no_grad():
@@ -109,14 +108,13 @@ def test_post_process_aligns_weights_without_modifying_target(
         created.append(layer)
         return layer
 
-    def load_layer(layer, path, names, matrix, label, *, fallback_weight_names=()):
-        assert not fallback_weight_names
-        source = target_embed_before if "embed_tokens" in label else target_head_before
+    def load_layer(layer, path, names, matrix):
+        source = target_embed_before if names == quarot_utils.TARGET_EMBED_WEIGHT_NAMES else target_head_before
         layer.weight.copy_(source @ matrix.T if matrix is not None else source)
 
     monkeypatch.setattr(quarot_utils, "VocabParallelEmbedding", make_layer)
     monkeypatch.setattr(quarot_utils, "ParallelLMHead", make_layer)
-    monkeypatch.setattr(quarot_utils, "load_quarot_target_layer", load_layer)
+    monkeypatch.setattr(quarot_utils, "load_target_vocab_shard", load_layer)
     draft.post_process(config)
     assert projection.weight is original_parameter
 

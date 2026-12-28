@@ -20,6 +20,14 @@ from vllm_ascend.models.config import _MINIMAX_M3_ARCHITECTURES
 if TYPE_CHECKING:
     from vllm.config import SpeculativeConfig, VllmConfig
 
+_STEP3P5_ARCHITECTURES = frozenset(
+    {
+        "Step3p5ForCausalLM",
+        "Step3p7ForConditionalGeneration",
+        "Step3p5MTP",
+    }
+)
+
 QWEN_FA3_TARGETS = frozenset(
     {
         "Qwen3NextForCausalLM",
@@ -82,9 +90,11 @@ def _validate_flash_attn_backend(backend_key, selector) -> bool:
         "DSparkMiniMaxDraftModel",
     }.intersection(spec.draft_model_config.architectures or ()):
         return _validate_minimax_dspark_flash_attn(config, selector)
-    if "Qwen3ForCausalLM" not in (
-        config.model_config.hf_config.architectures or ()
-    ) and not _is_supported_flash_attn_draft(spec, model_tag):
+    if (
+        "Qwen3ForCausalLM" not in (config.model_config.hf_config.architectures or ())
+        and not _is_step3p5_architecture(config)
+        and not _is_supported_flash_attn_draft(spec, model_tag)
+    ):
         return False
 
     from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
@@ -103,6 +113,17 @@ def _validate_flash_attn_backend(backend_key, selector) -> bool:
             or selector.use_per_head_quant_scales
         )
     )
+
+
+def _is_step3p5_architecture(config) -> bool:
+    """Match Step3.5/Step3.7 targets, inner text configs, and MTP drafts."""
+    # TODO: Remove this function once attention_v1 can be safely removed.
+    hf_config = config.model_config.hf_config
+    architectures = set(getattr(hf_config, "architectures", None) or ())
+    text_config = getattr(hf_config, "text_config", None)
+    if text_config is not None:
+        architectures.update(getattr(text_config, "architectures", None) or ())
+    return not _STEP3P5_ARCHITECTURES.isdisjoint(architectures)
 
 
 def _validate_minimax_dspark_flash_attn(config, selector) -> bool:

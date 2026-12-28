@@ -9,10 +9,11 @@ import os
 import socket
 import subprocess
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import asdict, dataclass
 from heapq import heapify, heappop, heappush
 from multiprocessing.connection import Connection
+from typing import NamedTuple
 
 import numpy as np
 import numpy.typing as npt
@@ -99,8 +100,8 @@ _ReplicaSearchState = tuple[npt.NDArray[np.int64], int]
 # (replica counts, unallocated extra slots)
 _MigrationFeasibilityCache = dict[tuple[tuple[int, int], ...], bool]
 _VARIANCE_ROUNDOFF_SAFETY_FACTOR = 8
-_FLOAT64_EPS = np.finfo(np.float64).eps
-_FLOAT64_TINY = np.finfo(np.float64).tiny
+_FLOAT64_EPS: float = float(np.finfo(np.float64).eps)
+_FLOAT64_TINY: float = float(np.finfo(np.float64).tiny)
 
 
 def _variance_roundoff_tolerance(num_experts: int | np.ndarray, scale: float | np.ndarray) -> float | np.ndarray:
@@ -156,6 +157,95 @@ class _MigrationConstraints:
             last_demand = self.incoming_demands.pop()
             assert last_demand == (rank_id, expert)
             self.incoming_counts[rank_id] -= 1
+
+
+class _CrossNodeBudget:
+    """Share directional transfer limits across all passes of one candidate."""
+
+    def __init__(self, nodes: np.ndarray, limit: int) -> None:
+        self.nodes = nodes
+        self.limit = limit
+        self.outgoing, self.incoming = np.full((2, int(nodes.max()) + 1), limit)
+        self.local = nodes[:, None] == nodes
+        self.allowed = np.ones_like(self.local)
+
+    def eligible_pairs(self, redirect: bool) -> np.ndarray:
+        """Require one open direction for copies and both for swaps."""
+        if redirect:
+            return self.allowed | self.allowed.T
+        return self.allowed & self.allowed.T
+
+    def record(self, src: int, dst: int) -> None:
+        """Charge one transfer, keeping local moves available at zero budget."""
+        sender, receiver = self.nodes[src], self.nodes[dst]
+        if sender == receiver:
+            return
+        self.outgoing[sender] -= 1
+        self.incoming[receiver] -= 1
+        if self.outgoing[sender] == 0:
+            rows = self.nodes == sender
+            self.allowed[rows] = self.local[rows]
+        if self.incoming[receiver] == 0:
+            columns = self.nodes == receiver
+            self.allowed[:, columns] = self.local[:, columns]
+
+
+class _PairSide(NamedTuple):
+    """Original slots and traces for one rank, with a send mask for its current peer."""
+
+    rank: int
+    experts: np.ndarray
+    traces: np.ndarray
+    transferable: np.ndarray
+
+
+class _Exchange(NamedTuple):
+    """Replace retire_slot at src with return_slot from dst.
+
+    A one-way copy uses send_slot = -1. A swap sends the retired slot back,
+    while a replica change can send a different slot.
+    """
+
+    gain: float
+    src: int
+    dst: int
+    send_slot: int
+    return_slot: int
+    retire_slot: int
+
+    def apply(
+        self,
+        current: np.ndarray,
+        plan: PlacementPlan,
+        blocked: np.ndarray,
+        budget: _CrossNodeBudget | None,
+        owners: np.ndarray | None,
+    ) -> tuple[int, int]:
+        """Update the plan, blocked experts, budget and owners. Return the removed and incoming IDs at src."""
+
+        def put(dst: int, slot: int, src: int, src_slot: int) -> None:
+            """Record a transfer from the original placement and charge it."""
+            expert = current[src, src_slot]
+            plan.rank_expert_ids[dst, slot] = expert
+            plan.source_rank_ids[dst, slot] = src
+            plan.source_slot_ids[dst, slot] = src_slot
+            blocked[dst, expert] = True
+            if budget is not None:
+                budget.record(src, dst)
+
+        src, dst = self.src, self.dst
+        removed = int(current[src, self.retire_slot])
+        incoming = int(current[dst, self.return_slot])
+        put(src, self.retire_slot, dst, self.return_slot)
+        if self.send_slot >= 0:
+            put(dst, self.return_slot, src, self.send_slot)
+        if owners is not None:
+            owners[src, removed] = False
+            owners[src, incoming] = True
+            if self.send_slot >= 0:
+                owners[dst, incoming] = False
+                owners[dst, current[src, self.send_slot]] = True
+        return removed, incoming
 
 
 class StairEplbPolicy(AbstractEplbPolicy):
@@ -434,16 +524,17 @@ class StairEplbPolicy(AbstractEplbPolicy):
         counts = counts.astype(np.int64, copy=False)
         placement = np.asarray(rank_expert_ids)
         replica_counts = cls.placement_replica_counts(placement, values.shape[1])
-        rank_loads = np.stack(
-            [np.sum(values[:, rank_experts] / replica_counts[rank_experts], axis=1) for rank_experts in placement],
-            axis=1,
-        )
+        # Gather [ranks, slots, bins] and reduce slots in the original order.
+        per_copy = values.T / replica_counts[:, None]
+        rank_loads = np.ascontiguousarray(per_copy[placement].sum(axis=1).T)
         sample_total_loads = rank_loads.sum(axis=1)
         imbalance_ratios = np.ones(values.shape[0], dtype=np.float64)
         nonzero_load_samples = sample_total_loads > 0
         imbalance_ratios[nonzero_load_samples] = rank_loads[nonzero_load_samples].max(axis=1) / (
             sample_total_loads[nonzero_load_samples] / placement.shape[0]
         )
+        # Roundoff on equal loads must not produce an invalid anchor for the next window.
+        np.maximum(imbalance_ratios, 1.0, out=imbalance_ratios)
         imbalance_order = np.argsort(imbalance_ratios, kind="stable")
         cumulative_sample_counts = np.cumsum(counts[imbalance_order])
         p95_rank = max(1, int(np.ceil(0.95 * int(cumulative_sample_counts[-1]))))
@@ -750,6 +841,71 @@ class StairEplbPolicy(AbstractEplbPolicy):
         return max(float(updated_variance), 0.0), updated_scale
 
     @staticmethod
+    def _match_local_sources(
+        choices: list[tuple[int, ...]], num_ranks: int, limit: int, *, ordered: bool
+    ) -> list[int] | None:
+        """Find a feasible sender for each demand, or return None.
+
+        Feasibility checks can use any matching. Final plans preserve the original DFS order.
+        """
+        remaining = [limit] * num_ranks
+        matched = [-1] * len(choices)
+        flexible = []
+        # Reserve forced sends first. Even a late demand can rule out a sender.
+        for index, sources in enumerate(choices):
+            if not sources:
+                return None
+            if len(sources) == 1:
+                src = sources[0]
+                remaining[src] -= 1
+                if remaining[src] < 0:
+                    return None
+                matched[index] = src
+            else:
+                flexible.append(index)
+        if not flexible:
+            return matched
+
+        owners: list[list[int]] = [[] for _ in remaining]
+
+        def augment(index: int, seen: set[int]) -> bool:
+            # Move only provisional assignments. Visit each sender at most once per search.
+            for src in choices[index]:
+                if src in seen or not remaining[src]:
+                    continue
+                seen.add(src)
+                assigned = owners[src]
+                if len(assigned) < remaining[src]:
+                    assigned.append(index)
+                else:
+                    for pos, other in enumerate(assigned):
+                        if augment(other, seen):
+                            assigned[pos] = index
+                            break
+                    else:
+                        continue
+                matched[index] = src
+                return True
+            return False
+
+        # A feasibility check can stop at any complete matching.
+        for index in flexible:
+            if not augment(index, set()):
+                return None
+        if not ordered:
+            return matched
+
+        # Freeze one choice at a time. Reassign only the still-flexible suffix.
+        for index in flexible:
+            owners[matched[index]].remove(index)
+            if not augment(index, set()):
+                return None
+            src = matched[index]
+            owners[src].remove(index)
+            remaining[src] -= 1
+        return matched
+
+    @staticmethod
     def _has_feasible_migration_sources(
         constraints: _MigrationConstraints,
         rank_transfer_limit: int,
@@ -763,11 +919,18 @@ class StairEplbPolicy(AbstractEplbPolicy):
             return cached
         compact_node_ids = constraints.compact_node_ids
         num_nodes = constraints.num_nodes
+        candidates = [constraints.source_candidates[dst_rank][expert] for dst_rank, expert in demands]
+        if num_nodes == 1 and rank_transfer_limit > 0:
+            # lpt_placement already enforces the receiver limit.
+            sources = StairEplbPolicy._match_local_sources(
+                candidates, len(compact_node_ids), rank_transfer_limit, ordered=False
+            )
+            constraints.feasibility_cache[migration_key] = sources is not None
+            return sources is not None
         if rank_transfer_limit == -1:
             rank_transfer_limit = len(demands)
         if cross_node_transfer_limit == -1:
             cross_node_transfer_limit = len(demands)
-        candidates = [constraints.source_candidates[dst_rank][expert] for dst_rank, expert in demands]
         source_usage = [0] * len(compact_node_ids)
         cross_out = [0] * num_nodes
         cross_in = [0] * num_nodes
@@ -853,12 +1016,22 @@ class StairEplbPolicy(AbstractEplbPolicy):
                 source_rank_ids[dst_rank, slot] = src_rank
                 source_usage[src_rank] += 1
             return source_rank_ids
+        bounded_single_node = rank_transfer_limit > 0 and len(unique_nodes) == 1
         if rank_transfer_limit == -1:
             rank_transfer_limit = len(demands)
         if cross_node_transfer_limit == -1:
             cross_node_transfer_limit = len(demands)
         if np.any(incoming > rank_transfer_limit):
             return None
+        if bounded_single_node:
+            choices = [tuple(sorted(expert_sources[expert])) for _, _, expert in demands]
+            matched = StairEplbPolicy._match_local_sources(
+                choices, len(current_placement), rank_transfer_limit, ordered=True
+            )
+            if matched is None:
+                return None
+            source_rank_ids[incoming_mask] = matched
+            return source_rank_ids
 
         source_usage = np.zeros(current_placement.shape[0], dtype=np.int64)
         cross_out: npt.NDArray[np.int64] = np.zeros(len(unique_nodes), dtype=np.int64)
@@ -1311,31 +1484,310 @@ class StairEplbPolicy(AbstractEplbPolicy):
 
         return placement, dead_end
 
+    @staticmethod
+    def _risk_traces(values: np.ndarray, counts: np.ndarray, z_score: float) -> np.ndarray:
+        """Encode each expert as its mean followed by scaled, centered bin loads.
+
+        Traces add linearly. Taking the norm after summing a rank's deviations
+        includes the covariance terms without constructing an expert covariance
+        matrix. Use the same frequency weights and sample variance as LPT.
+        """
+        total = int(counts.sum())
+        means = np.sum(values * counts[:, None], axis=0, dtype=np.float64) / total
+        scale = z_score * np.sqrt(counts / max(total - 1, 1))
+        return np.column_stack((means, (values.T - means[:, None]) * scale))
+
+    @staticmethod
+    def _rank_risk(traces: np.ndarray) -> np.ndarray:
+        """Return the mean plus the norm of each trace's scaled deviations."""
+        deviations = traces[..., 1:]
+        squared = np.einsum("...i,...i->...", deviations, deviations)
+        return traces[..., 0] + np.sqrt(squared)
+
+    @staticmethod
+    def _combined_risk(left: np.ndarray, right: np.ndarray) -> np.ndarray:
+        """Pair each row of left (optionally batched) with the same set of right rows."""
+        left_dev, right_dev = left[..., 1:], right[:, 1:]
+        left_sq = np.einsum("...i,...i->...", left_dev, left_dev)
+        right_sq = np.einsum("ij,ij->i", right_dev, right_dev)
+        squares = left_sq[..., None] + right_sq
+        variance = squares + 2 * (left_dev @ right_dev.T)
+
+        # Opposite deviations can cancel in the dot product expansion.
+        # Recompute only pairs within the roundoff margin of zero.
+        margin = 8 * left_dev.shape[-1] * np.finfo(float).eps * squares
+        indices = np.nonzero((squares > 0) & (variance <= margin))
+        if indices[-1].size:
+            residual = left_dev[indices[:-1]] + right_dev[indices[-1]]
+            variance[indices] = np.einsum("ij,ij->i", residual, residual)
+        return left[..., 0, None] + right[:, 0] + np.sqrt(variance)
+
     @classmethod
-    def plan_layer(
+    def _replica_move(
+        cls,
+        source: _PairSide,
+        destination: _PairSide,
+        retire_slots: np.ndarray,
+        owners: np.ndarray,
+        copies: np.ndarray,
+        loads: np.ndarray,
+        risks: np.ndarray,
+    ) -> _Exchange:
+        """Score direct copies and return transfers for a batch of retirement choices."""
+        src, dst = source.rank, destination.rank
+        retired_ids = source.experts[retire_slots]
+        retired = source.traces[retire_slots]
+        # Each batch row retires just one copy and redistributes its load independently.
+        extra = retired / (copies[retired_ids, None] - 1)
+        retired_holders = owners[:, retired_ids].T
+        adjusted = loads + retired_holders[..., None] * extra[:, None, :]
+        adjusted[:, src] = loads[src] - retired
+        src_load = adjusted[:, src, None, :]
+        dst_load = adjusted[:, dst, None, :]
+
+        # Score other holders once for both kinds of transfer. The first half of
+        # the columns splits a destination expert, the second splits a source expert.
+        width = len(destination.experts)
+        ids = np.concatenate((destination.experts, source.experts))
+        traces = np.concatenate((destination.traces, source.traces))
+        drop = traces / (copies[ids, None] + 1)
+        before = np.full((len(retire_slots), len(ids)), max(risks[src], risks[dst]))
+        after = np.zeros_like(before)
+        holders = owners[:, ids]
+        absorbing = retired_holders & (retired[:, 0, None] > 0)
+        affected = absorbing[:, :, None] | (holders & (traces[:, 0] > 0))
+        affected[:, [src, dst]] = False
+        batch, ranks, slots = np.nonzero(affected)
+        if ranks.size:
+            reduction = holders[ranks, slots, None] * drop[slots]
+            other = adjusted[batch, ranks] - reduction
+            np.maximum.at(before, (batch, slots), risks[ranks])
+            np.maximum.at(after, (batch, slots), cls._rank_risk(other))
+
+        # Copy the peer's expert directly into the vacant slot.
+        src_risk = cls._rank_risk(src_load + destination.traces - drop[:width])
+        dst_risk = cls._rank_risk(dst_load - drop[:width])
+        direct = before[:, :width] - np.maximum(after[:, :width], np.maximum(src_risk, dst_risk))
+
+        # Or move that expert and send a different copy back to the peer.
+        src_risk = cls._combined_risk(src_load - drop[width:], destination.traces)
+        dst_risk = cls._combined_risk(dst_load + source.traces - drop[width:], -destination.traces)
+        pair_risk = np.maximum(src_risk, dst_risk)
+        scores = before[:, width:, None] - np.maximum(after[:, width:, None], pair_risk)
+        scores[:, ~source.transferable] = -np.inf
+        scores[np.arange(len(retire_slots)), retire_slots] = -np.inf
+
+        # On ties, prefer the earlier retirement, then a direct copy (send_slot = -1).
+        gains = np.concatenate((direct[:, None, :], scores), axis=1)
+        gains[:, :, ~destination.transferable] = -np.inf
+        batch, send, receive = np.unravel_index(gains.argmax(), gains.shape)
+        gain = float(gains[batch, send, receive])
+        return _Exchange(gain, src, dst, int(send) - 1, int(receive), int(retire_slots[batch]))
+
+    @classmethod
+    def _swap_gains(cls, x: np.ndarray, y: np.ndarray, left: np.ndarray, right: np.ndarray, peak: float) -> np.ndarray:
+        """Return the drop in peak risk for each swap of x[i] and y[j].
+
+        Transpose the second matrix so both risks use row i for x and column j for y.
+        """
+        left_risk = cls._combined_risk(left - x, y)
+        right_risk = cls._combined_risk(right - y, x).T
+        return peak - np.maximum(left_risk, right_risk)
+
+    @staticmethod
+    def _pair_distances(loads: np.ndarray) -> np.ndarray:
+        """Return pairwise distances in mean load and fluctuations."""
+        means, deviations = loads[:, 0], loads[:, 1:]
+        squares = np.einsum("ij,ij->i", deviations, deviations)
+        variance = squares[:, None] + squares - 2 * (deviations @ deviations.T)
+        mean_gap = np.abs(means[:, None] - means)
+        return mean_gap + np.sqrt(np.maximum(variance, 0.0))
+
+    @classmethod
+    def _best_exchange(
+        cls,
+        left: _PairSide,
+        right: _PairSide,
+        target: np.ndarray,
+        owners: np.ndarray | None,
+        copies: np.ndarray,
+        loads: np.ndarray,
+        risks: np.ndarray,
+        peak: float,
+    ) -> _Exchange:
+        """Score both directions, preferring swaps on equal gain."""
+        gains = cls._swap_gains(left.traces, right.traces, loads[left.rank], loads[right.rank], peak)
+        gains[~left.transferable, :] = gains[:, ~right.transferable] = -np.inf
+        send, receive = divmod(int(gains.argmax()), gains.shape[1])
+        best = _Exchange(gains[send, receive], left.rank, right.rank, send, receive, send)
+        if owners is None:
+            return best
+        for src, dst in ((left, right), (right, left)):
+            if not dst.transferable.any():
+                continue
+            slots = np.flatnonzero((target[src.rank] == src.experts) & (copies[src.experts] > 1))
+            # Other holders absorb the retired load. Use copy risk only to break ties.
+            if slots.size > 1:
+                copy_risks = cls._rank_risk(src.traces[slots])
+                slots = slots[np.argsort(copy_risks, kind="stable")]
+            # Bound temporary storage for the [retirements, sends, receives] scores.
+            batch_size = 8
+            for start in range(0, len(slots), batch_size):
+                batch = slots[start : start + batch_size]
+                option = cls._replica_move(src, dst, batch, owners, copies, loads, risks)
+                if option.gain > best.gain:
+                    best = option
+        return best
+
+    @classmethod
+    def _exchange_pairs(
+        cls,
+        current: np.ndarray,
+        plan: PlacementPlan,
+        traces: np.ndarray,
+        copies: np.ndarray,
+        blocked: np.ndarray,
+        redirect: bool,
+        budget: _CrossNodeBudget | None,
+    ) -> tuple[bool, bool]:
+        """Apply disjoint exchanges in place, reserving ranks only after a gain.
+
+        Update the plan, blocked experts, replica counts and shared transfer budget.
+        Return whether any exchange succeeded and whether replica counts changed.
+        """
+        target = plan.rank_expert_ids
+        unit = traces / copies[:, None]
+        loads = unit[target].sum(axis=1)
+        if redirect and np.all(loads == loads[0]):
+            return False, False
+        risks = cls._rank_risk(loads)
+        distances = cls._pair_distances(loads)
+        np.fill_diagonal(distances, -np.inf)
+        if budget is not None and budget.limit == 0:
+            distances[~budget.local] = -np.inf
+            budget = None  # Only local pairs remain.
+
+        def pair_side(rank: int, peer: int) -> _PairSide:
+            """Exclude forwarded copies and experts already held by the peer."""
+            experts = current[rank]
+            valid = (experts == target[rank]) & ~blocked[peer, experts]
+            if budget is not None:
+                valid &= budget.allowed[rank, peer]
+            return _PairSide(rank, experts, unit[experts], valid)
+
+        owners = None
+        if redirect:
+            owners = np.zeros_like(blocked)
+            owners[np.arange(len(target))[:, None], target] = True
+        moved = redirected = False
+        while True:
+            if budget is not None:
+                distances[~budget.eligible_pairs(redirect)] = -np.inf
+            left, right = divmod(int(distances.argmax()), len(loads))
+            # Even an equal-load pair can reduce the peak on a third holder.
+            distance = distances[left, right]
+            if distance == -np.inf or (not redirect and distance <= 1e-14):
+                break
+            peak = float(max(risks[left], risks[right]))
+            move = cls._best_exchange(
+                pair_side(left, right), pair_side(right, left), target, owners, copies, loads, risks, peak
+            )
+            if move.gain <= 1e-14 * max(1.0, peak):
+                # Reject only this pair. Both ranks can try other partners.
+                distances[left, right] = distances[right, left] = -np.inf
+                continue
+            distances[[left, right], :] = distances[:, [left, right]] = -np.inf
+            removed, incoming = move.apply(current, plan, blocked, budget, owners)
+            moved = True
+            if owners is None:
+                # A swap leaves every unpaired rank's load unchanged.
+                continue
+            src, dst = move.src, move.dst
+            if move.send_slot != move.retire_slot:
+                added = incoming if move.send_slot < 0 else current[src, move.send_slot]
+                copies[removed] -= 1
+                copies[added] += 1
+                unit[removed] = traces[removed] / copies[removed]
+                unit[added] = traces[added] / copies[added]
+                loads = unit[target].sum(axis=1)
+                risks = cls._rank_risk(loads)
+                # Other holders may still be waiting for a partner.
+                # Refresh their priorities without reviving masked pairs.
+                updated = cls._pair_distances(loads)
+                distances = np.where(np.isfinite(distances), updated, -np.inf)
+                redirected = True
+            else:
+                loads[src] += unit[incoming] - unit[removed]
+                loads[dst] += unit[removed] - unit[incoming]
+                risks[[src, dst]] = cls._rank_risk(loads[[src, dst]])
+        return moved, redirected
+
+    @classmethod
+    def _bounded_candidates(
+        cls,
+        values: np.ndarray,
+        counts: np.ndarray,
+        current: np.ndarray,
+        node_ids: np.ndarray,
+        config: StairConfig,
+    ) -> Iterator[PlacementPlan]:
+        """Yield a snapshot after each successful pass.
+
+        With extra copies, also try a single swap-only pass from the original placement.
+        """
+        ranks, width = current.shape
+        copies = cls.placement_replica_counts(current, values.shape[1])
+        traces = cls._risk_traces(values, counts, config.z_score)
+        has_extras = current.size > len(copies)
+        limit = min(config.rank_transfer_limit, width)
+        cross_limit = config.cross_node_transfer_limit
+        if cross_limit >= 0:
+            _, node_ids, sizes = np.unique(node_ids, return_inverse=True, return_counts=True)
+            # Each pair uses one rank on either side of a node boundary per pass.
+            max_pairs = np.minimum(sizes, ranks - sizes).max()
+            if cross_limit >= limit * max_pairs:
+                cross_limit = -1
+        modes = (False, True) if has_extras else (False,)
+        for redirect in modes:
+            budget = _CrossNodeBudget(node_ids, cross_limit) if cross_limit >= 0 else None
+            replicas = copies.copy()
+            plan = PlacementPlan(current.copy(), *np.indices(current.shape))
+            blocked = np.zeros((ranks, len(copies)), dtype=bool)
+            blocked[plan.source_rank_ids, current] = True
+            passes = 1 if has_extras and not redirect else limit
+            for depth in range(passes):
+                moved, redirected = cls._exchange_pairs(current, plan, traces, replicas, blocked, redirect, budget)
+                if not moved:
+                    break
+                yield PlacementPlan(
+                    plan.rank_expert_ids.copy(), plan.source_rank_ids.copy(), plan.source_slot_ids.copy()
+                )
+                # After the first few passes, refine placement without further copy churn.
+                redirect = redirected and depth < 2
+
+    @classmethod
+    def _placement_candidates(
         cls,
         load_samples: np.ndarray,
         sample_counts: np.ndarray,
-        current_rank_expert_ids: np.ndarray,
-        rank_node_ids: np.ndarray,
+        current_placement: np.ndarray,
+        node_ids: np.ndarray,
         config: StairConfig,
-    ) -> LayerPlan | None:
-        """Return the best mean- and p95-non-regressing placement for one layer.
+        *,
+        stop_lpt: Callable[[], bool],
+    ) -> Iterator[tuple[np.ndarray, PlacementPlan | None]]:
+        """Yield aligned targets and their sources. Batched LPT defers source selection."""
+        num_ranks, slots_per_rank = current_placement.shape
+        if config.rank_transfer_limit > 0:
+            values = np.asarray(load_samples, dtype=np.float64)
+            for plan in cls._bounded_candidates(values, np.asarray(sample_counts), current_placement, node_ids, config):
+                yield plan.rank_expert_ids, plan
+            if config.rank_transfer_limit < slots_per_rank:
+                return
 
-        Candidates may not regress mean or p95 imbalance. The lowest predicted
-        mean ratio wins; ratios within the internal absolute tolerance are tied.
-        Ties minimize cross-node migrations, same-node remote migrations,
-        target expert IDs, source rank IDs, then source slot IDs. Return ``None``
-        when no candidate is accepted or the winner keeps the current placement.
-        """
-        current_placement = np.asarray(current_rank_expert_ids)
-        current_imbalance = cls.placement_imbalance(load_samples, sample_counts, current_placement)
         means, variances, covariance = cls.weighted_moments(load_samples, sample_counts)
         z_score = config.z_score
         risks = cls.expert_risk(means, variances, z_score)
-        node_ids = np.asarray(rank_node_ids)
-        current_placement = current_placement.astype(np.int64, copy=False)
-        num_ranks, slots_per_rank = current_placement.shape
 
         max_replica_changes = current_placement.size - len(risks)
         if config.rank_transfer_limit != -1:
@@ -1354,13 +1806,6 @@ class StairEplbPolicy(AbstractEplbPolicy):
         migration_feasibility_cache: _MigrationFeasibilityCache | None = None if unlimited_transfers else {(): True}
         batched_result = None
         if unlimited_transfers and len(replica_candidates) > 1:
-            cls._validate_lpt_controls(
-                num_ranks,
-                node_ids,
-                config.rank_transfer_limit,
-                config.cross_node_transfer_limit,
-                config.placement_search_backtrack_limit,
-            )
             batched_result = cls._batched_lpt_placements_unlimited(
                 means,
                 variances,
@@ -1373,10 +1818,10 @@ class StairEplbPolicy(AbstractEplbPolicy):
             if batched_result is not None:
                 batched_placements, dead_end = batched_result
 
-        # Scalar placement already resolves sources. Successful batched candidates
-        # only need aligned target slots until they compete for the best mean.
-        accepted: list[tuple[PlacementImbalance, np.ndarray, PlacementPlan | None]] = []
         for idx, replicas in enumerate(replica_candidates):
+            # Always try the first global candidate, even if an exchange already met the target.
+            if idx and stop_lpt():
+                break
             if batched_result is not None and not dead_end[idx]:
                 placement = None
                 aligned_ids = cls._align_target_slots(current_placement, batched_placements[idx])
@@ -1398,16 +1843,71 @@ class StairEplbPolicy(AbstractEplbPolicy):
                 if placement is None:
                     continue
                 aligned_ids = placement.rank_expert_ids
+            yield aligned_ids, placement
+
+    @classmethod
+    def plan_layer(
+        cls,
+        load_samples: np.ndarray,
+        sample_counts: np.ndarray,
+        current_rank_expert_ids: np.ndarray,
+        rank_node_ids: np.ndarray,
+        config: StairConfig,
+        current_imbalance: PlacementImbalance | None = None,
+    ) -> LayerPlan | None:
+        """Return the best mean- and p95-non-regressing placement for one layer.
+
+        Candidates may not regress mean or p95 imbalance. The lowest predicted
+        mean ratio wins; ratios within the internal absolute tolerance are tied.
+        Ties minimize cross-node migrations, same-node remote migrations,
+        target expert IDs, source rank IDs, then source slot IDs. Return ``None``
+        when no candidate is accepted or the winner keeps the current placement.
+        A positive rank limit requires a strict mean improvement.
+        If a positive budget covers all slots, try at least one global placement
+        after incremental exchanges. Stop once an accepted plan exceeds the
+        absolute balance threshold. Unlimited ranks keep the full LPT search.
+        Batched LPT requires both limits to be unlimited.
+        """
+        current_placement = np.asarray(current_rank_expert_ids)
+        if current_imbalance is None:
+            current_imbalance = cls.placement_imbalance(load_samples, sample_counts, current_placement)
+        node_ids = np.asarray(rank_node_ids)
+        current_placement = current_placement.astype(np.int64, copy=False)
+        num_ranks = current_placement.shape[0]
+        cls._validate_lpt_controls(
+            num_ranks,
+            node_ids,
+            config.rank_transfer_limit,
+            config.cross_node_transfer_limit,
+            config.placement_search_backtrack_limit,
+        )
+        bounded = config.rank_transfer_limit > 0
+        target_met = False
+        accepted: list[tuple[PlacementImbalance, np.ndarray, PlacementPlan | None]] = []
+        candidates = cls._placement_candidates(
+            load_samples, sample_counts, current_placement, node_ids, config, stop_lpt=lambda: target_met
+        )
+        for aligned_ids, placement in candidates:
             predicted_imbalance = cls.placement_imbalance(load_samples, sample_counts, aligned_ids)
-            if (
+            if bounded:
+                # Require an actual gain. Ignore roundoff on mathematically tied p95 values.
+                if predicted_imbalance.mean_ratio >= current_imbalance.mean_ratio - _MEAN_RATIO_TIE_TOLERANCE:
+                    continue
+                if predicted_imbalance.p95_ratio > current_imbalance.p95_ratio + 1e-12:
+                    continue
+            elif (
                 predicted_imbalance.mean_ratio > current_imbalance.mean_ratio
                 or predicted_imbalance.p95_ratio > current_imbalance.p95_ratio
             ):
                 continue
             accepted.append((predicted_imbalance, aligned_ids, placement))
+            if bounded and 1.0 / predicted_imbalance.mean_ratio > config.absolute_balance_threshold:
+                target_met = True
 
         if not accepted:
             return None
+
+        # Batched candidates only need sources when they can still win the mean-ratio tie.
         minimum_mean_ratio = min(imbalance.mean_ratio for imbalance, _, _ in accepted)
         tie_limit = minimum_mean_ratio + _MEAN_RATIO_TIE_TOLERANCE
         tied = (candidate for candidate in accepted if candidate[0].mean_ratio <= tie_limit)
@@ -1416,7 +1916,10 @@ class StairEplbPolicy(AbstractEplbPolicy):
         for imbalance, aligned_ids, placement in tied:
             if placement is None:
                 if expert_sources is None:
-                    expert_sources = [np.where(current_placement == expert)[0].tolist() for expert in range(means.size)]
+                    num_experts = np.asarray(load_samples).shape[1]
+                    expert_sources = [
+                        np.where(current_placement == expert)[0].tolist() for expert in range(num_experts)
+                    ]
                 placement = cls._resolve_placement_sources(
                     current_placement,
                     aligned_ids,
@@ -1444,7 +1947,7 @@ class StairEplbPolicy(AbstractEplbPolicy):
                 tuple(placement.source_slot_ids.ravel()),
             )
 
-        selected_plan = min(tied_plans, key=migration_key)
+        selected_plan = tied_plans[0] if len(tied_plans) == 1 else min(tied_plans, key=migration_key)
         if np.array_equal(selected_plan.placement.rank_expert_ids, current_placement):
             return None
         return selected_plan
@@ -1531,10 +2034,14 @@ class StairEplbPolicy(AbstractEplbPolicy):
             relative_deterioration = (
                 0.0 if np.isnan(anchors[layer_id]) else gated_imbalance.mean_ratio / anchors[layer_id] - 1.0
             )
-            layer_priority_keys.append((-gated_imbalance.mean_ratio, -relative_deterioration, layer_id))
+            layer_priority_keys.append(
+                (-gated_imbalance.mean_ratio, -relative_deterioration, layer_id, gated_imbalance)
+            )
 
-        for _, _, layer_id in sorted(layer_priority_keys):
-            layer_plan = cls.plan_layer(load_bins[:, layer_id], bin_sample_counts, current[layer_id], node_ids, config)
+        for _, _, layer_id, current_imbalance in sorted(layer_priority_keys):
+            layer_plan = cls.plan_layer(
+                load_bins[:, layer_id], bin_sample_counts, current[layer_id], node_ids, config, current_imbalance
+            )
             if layer_plan is None:
                 continue
             rank_expert_ids[layer_id] = layer_plan.placement.rank_expert_ids
@@ -1718,43 +2225,79 @@ class StairEplbPolicy(AbstractEplbPolicy):
         ):
             raise ValueError("STAIR plan contains an out-of-range source coordinate")
 
-        for layer_id, target_layer in enumerate(target):
-            current_layer = current[layer_id]
-            cls.placement_replica_counts(current_layer, num_experts)
-            cls.placement_replica_counts(target_layer, num_experts)
-            changed = not np.array_equal(target_layer, current_layer)
-            has_candidate = not np.isnan(ratios[layer_id])
-            if changed != has_candidate:
-                raise ValueError("predicted_mean_ratios must be finite for changed layers and NaN for unchanged layers")
+        num_layers, num_ranks, num_slots = current.shape
+        layer_idx = np.arange(num_layers)[:, None, None]
+        rank_idx = np.arange(num_ranks)[None, :, None]
+        slot_idx = np.arange(num_slots)[None, None, :]
 
-            outgoing = np.zeros(current.shape[1], dtype=np.int64)
-            incoming = np.zeros(current.shape[1], dtype=np.int64)
-            cross_out: dict[int, int] = {}
-            cross_in: dict[int, int] = {}
-            for dst_rank, target_experts in enumerate(target_layer):
-                current_slots = {int(expert): slot for slot, expert in enumerate(current_layer[dst_rank])}
-                for dst_slot, expert in enumerate(target_experts):
-                    src_rank = int(source_ranks[layer_id, dst_rank, dst_slot])
-                    src_slot = int(source_slots[layer_id, dst_rank, dst_slot])
-                    if current_layer[src_rank, src_slot] != expert:
-                        raise ValueError("STAIR source does not own the target expert")
-                    retained_slot = current_slots.get(int(expert))
-                    if retained_slot is not None:
-                        if (src_rank, src_slot, dst_slot) != (dst_rank, retained_slot, retained_slot):
-                            raise ValueError("retained experts must keep their current rank and slot")
-                        continue
-                    outgoing[src_rank] += 1
-                    incoming[dst_rank] += 1
-                    if rank_transfer_limit != -1 and (
-                        outgoing[src_rank] > rank_transfer_limit or incoming[dst_rank] > rank_transfer_limit
-                    ):
-                        raise ValueError("STAIR plan exceeds a per-rank transfer limit")
-                    src_node, dst_node = int(node_ids[src_rank]), int(node_ids[dst_rank])
-                    if src_node != dst_node:
-                        cross_out[src_node] = cross_out.get(src_node, 0) + 1
-                        cross_in[dst_node] = cross_in.get(dst_node, 0) + 1
-                        if cross_node_transfer_limit != -1 and (
-                            cross_out[src_node] > cross_node_transfer_limit
-                            or cross_in[dst_node] > cross_node_transfer_limit
-                        ):
-                            raise ValueError("STAIR plan exceeds a per-node cross-node transfer limit")
+        # Vectorized placement_replica_counts for current and target.
+        for placement, label in ((current, "current"), (target, "target")):
+            if np.any(placement < 0) or np.any(placement >= num_experts):
+                raise ValueError("rank_expert_ids contains an out-of-range expert")
+            placement = placement.astype(np.int64, copy=False)
+            counts = np.bincount(
+                (placement.reshape(num_layers, -1) + np.arange(num_layers)[:, None] * num_experts).ravel(),
+                minlength=num_layers * num_experts,
+            ).reshape(num_layers, num_experts)
+            if np.any(counts == 0):
+                raise ValueError("rank_expert_ids must cover every expert without rank-local duplicates")
+            sorted_placement = np.sort(placement, axis=2)
+            if np.any(sorted_placement[:, :, 1:] == sorted_placement[:, :, :-1]):
+                raise ValueError("rank_expert_ids must cover every expert without rank-local duplicates")
+
+        # Changed-layer / ratio consistency.
+        changed = np.any(target != current, axis=(1, 2))
+        has_candidate = ~np.isnan(ratios)
+        if np.any(changed != has_candidate):
+            raise ValueError("predicted_mean_ratios must be finite for changed layers and NaN for unchanged layers")
+
+        # Source ownership: current[src_rank, src_slot] must equal target[dst_rank, dst_slot].
+        source_owned = current[layer_idx, source_ranks, source_slots] == target
+        if not np.all(source_owned):
+            raise ValueError("STAIR source does not own the target expert")
+
+        # Retained experts: if the expert already sits on dst_rank, it must keep its rank and slot.
+        slot_map = np.full((num_layers, num_ranks, num_experts), -1, dtype=np.int64)
+        slot_map[layer_idx, rank_idx, current] = slot_idx
+        retained_slot = slot_map[layer_idx, rank_idx, target]
+        is_retained = retained_slot >= 0
+        retained_ok = (source_ranks == rank_idx) & (source_slots == retained_slot) & (slot_idx == retained_slot)
+        if np.any(is_retained & ~retained_ok):
+            raise ValueError("retained experts must keep their current rank and slot")
+
+        # Transfer accounting (moved entries only).
+        is_moved = ~is_retained
+        dst_ranks = np.broadcast_to(rank_idx, current.shape)
+        moved_layer = np.broadcast_to(layer_idx, current.shape)[is_moved]
+        moved_src = source_ranks[is_moved].astype(np.int64)
+        moved_dst = dst_ranks[is_moved].astype(np.int64)
+
+        outgoing = np.bincount(moved_layer * num_ranks + moved_src, minlength=num_layers * num_ranks).reshape(
+            num_layers, num_ranks
+        )
+        incoming = np.bincount(moved_layer * num_ranks + moved_dst, minlength=num_layers * num_ranks).reshape(
+            num_layers, num_ranks
+        )
+        if rank_transfer_limit != -1 and (
+            np.any(outgoing > rank_transfer_limit) or np.any(incoming > rank_transfer_limit)
+        ):
+            raise ValueError("STAIR plan exceeds a per-rank transfer limit")
+
+        unique_nodes, compact_node_ids = np.unique(node_ids, return_inverse=True)
+        num_nodes = unique_nodes.size
+        moved_src_node = compact_node_ids[moved_src]
+        moved_dst_node = compact_node_ids[moved_dst]
+        cross_mask = moved_src_node != moved_dst_node
+        if np.any(cross_mask):
+            cross_out = np.bincount(
+                moved_layer[cross_mask] * num_nodes + moved_src_node[cross_mask],
+                minlength=num_layers * num_nodes,
+            ).reshape(num_layers, num_nodes)
+            cross_in = np.bincount(
+                moved_layer[cross_mask] * num_nodes + moved_dst_node[cross_mask],
+                minlength=num_layers * num_nodes,
+            ).reshape(num_layers, num_nodes)
+            if cross_node_transfer_limit != -1 and (
+                np.any(cross_out > cross_node_transfer_limit) or np.any(cross_in > cross_node_transfer_limit)
+            ):
+                raise ValueError("STAIR plan exceeds a per-node cross-node transfer limit")

@@ -1,0 +1,7 @@
+pr: 27377
+entries:
+  - category: bugfix
+    text: >-
+      Fixed an issue where models such as Kimi-K3 could generate repeated
+      exclamation marks during chunked MLA prefill when requests in the
+      same batch had different amounts of cached history.
