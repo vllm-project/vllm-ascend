@@ -1,0 +1,13 @@
+pr: 29039
+entries:
+  - category: feature
+    text: >-
+      GLM-5.4 on Ascend 950 can now load MXFP8 indexer weights and use
+      FlashInfer Ascend for four attention operations. Enable
+      `fusion_ops_catlass_qli` and `fusion_ops_catlass_qli_prolog` under
+      `ascend_fusion_config` with `indexer_kv_dtype=mxfp8`, or enable
+      `fusion_ops_catlass_mla_prolog` and `fusion_ops_catlass_atten_epilogue`
+      with FP8 KV. All four switches default to false and require a
+      FlashInfer build with the corresponding operators.
+    model: GLM-5.4
+    hardware: [A5]
