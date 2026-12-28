@@ -5,7 +5,7 @@
 - **Function**: Pool token keys within compression groups and compute RMS normalization or reusable inverse statistics.
 - **Location and callers**: [implementation](../hy_v4_flash/pool_norm.py), used by the model-specific [HY4 adapter](../../../models/hy_v4_flash/attention_backend.py). Utility re-exports and other module users are visible in the [inventory](../README.md#hy4-flash-operators). This is not a framework-wide override.
 - **Formula**: `values=linear(raw,value_weight); p=softmax(linear(raw,gate_weight)+APE) over group tokens; pooled=sum(p*values); normalized=pooled*rsqrt(mean(pooled^2)+epsilon)*gamma.`
-- **Algorithm flow**: The general entry reuses upstream gated_pool. The projected fused entry performs the group softmax and normalized reduction in Triton. Separate fixed-width entries compute per-token inverse RMS or four-token weighted pooled values plus inverse RMS.
+- **Algorithm flow**: FlashInfer KeyPoolNorm handles eligible groups. Decode otherwise uses a combined FP32 projection and upstream gated pooling. Prefill can reuse the inverse-RMS kernel after either native pooling or the four-lane weighted sum.
 - **Supported modes**: The deployed HY4 native path targets Ascend 950PR/950DT (A5). A2/A3 numerical qualification is N/A in the retained evidence; this document does not extend hardware support. Use only the model/caller dispatch and operator layout supported by the selected backend.
 
 ## Parameters
@@ -33,15 +33,13 @@ The table groups parameters shared by the interfaces above; a parameter belongs 
 
 ## Constraints
 
-The statistics kernels fix D=128; the weighted-statistics entry fixes four 128-channel token lanes per row. It preserves the CANN pairing (p0+p2)+(p1+p3), which must not be replaced by a different reduction. The fused projected entry specializes ratio, width and epsilon; it requires complete compression groups. Inputs are read-only, outputs fresh. The tensor reference and Triton fast path retain their distinct reduction/rounding implementations.
+The inverse-RMS kernel uses 128 channels. The four-token fallback preserves the CANN pairing (p0+p2)+(p1+p3). Decode uses one FP32 gate/value projection and the shared gated pooling reference when FlashInfer cannot handle the input.
 
 ### JIT specialization and graph lifetime
 
 | Kernel/helper | Explicit compile-time arguments | Decorator controls |
 | --- | --- | --- |
-| `_pool_norm_kernel` | `ratio`, `width`, `epsilon` | `triton.jit` |
 | `_index_pool_mean_square` | `TILE` | `triton.jit(do_not_specialize=['rows', 'epsilon'])` |
-| `_index_pool_weighted_stats` | `TILE` | `triton.jit(do_not_specialize=['rows', 'epsilon'])` |
 
 Tensor pointer dtypes, optional-Tensor presence and effective compiler options also contribute to compilation. Runtime scalar alignment/value classes retain Triton's normal behavior unless explicitly suppressed by the decorators above. A grid change alone is not a new specialization; dimensions/strides passed as constexpr are. Source/compiler changes invalidate old cached artifacts. N/A for observed cold-compile counts: no new measurement was made for this documentation patch.
 
@@ -50,7 +48,6 @@ There is no new standalone warmup registration in this file. Use the same public
 ## Origin and Differences
 
 - **Origin**: The existing HY4 adaptation split from #24524 and the retained target operator implementation described in [the integration overview](hy4_flash_cache.md). Upstream HY4 reference mathematics are reused where imported by the source; internal helpers and CANN composition remain Ascend-specific.
-- **Differences**: The interfaces and constraints above describe the existing implementation, not a replacement kernel. This patch changes documentation only. No arithmetic, dispatch guard, allocation, JIT key, launch option, dtype, mutation or output layout is changed.
 - **Temporary override/removal**: N/A; these model-owned wrappers are not entries replacing an upstream Triton symbol. Follow the model integration retirement plan if a matching upstream implementation becomes reusable.
 
 ## Test Cases

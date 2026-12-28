@@ -2237,6 +2237,41 @@ def test_nested_and_failed_scopes_reset():
     assert attention_backend._metadata_batch_fields.get() is None
 
 
+def test_partial_prefill_fallback_keeps_sorted_history_and_causal_tail():
+    layer = SimpleNamespace(indexer=SimpleNamespace(ratio=4, budget=511))
+    positions = torch.tensor([2, 8, 32767])
+    keys = torch.zeros(8192, 128)
+    keys[:, 0] = torch.arange(len(keys))
+    query = torch.ones(3, 16, 128)
+    weights = torch.ones(3, 16)
+    actual, _ = attention_backend._select_sparse_prefill_fallback(
+        layer, query, weights, keys, None, None, len(keys), positions, 2, use_cann_sparse=True, can_store_bf16=False
+    )
+    expected = torch.full((3, 2048), -1, dtype=torch.int64)
+    for row, position in enumerate(positions.tolist()):
+        cutoff = position // 4
+        history = torch.arange(max(0, cutoff - 511) * 4, cutoff * 4)
+        expected[row, : len(history)] = history
+        expected[row, 2044 : 2045 + position % 4] = torch.arange(cutoff * 4, position + 1)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_decode_keypool_reference_preserves_projection_order_and_dtype():
+    from vllm_ascend.ops.triton.hy_v4_flash.pool_norm import pooled_projection
+
+    generator = torch.Generator().manual_seed(7)
+    raw = torch.randn(5, 4, 128, generator=generator).bfloat16()
+    projection = torch.randn(256, 128, generator=generator) * 0.05
+    ape = torch.randn(4, 128, generator=generator)
+    gain = torch.randn(128, generator=generator)
+    value_weight, gate_weight = projection.chunk(2, dim=0)
+    values = raw.float() @ value_weight.T
+    gates = raw.float() @ gate_weight.T + ape
+    pooled = (values * gates.softmax(dim=1)).sum(dim=1)
+    expected = (pooled * torch.rsqrt(pooled.square().mean(-1, keepdim=True) + 1e-6) * gain).bfloat16()
+    torch.testing.assert_close(pooled_projection(raw, projection, ape, gain, 1e-6), expected)
+
+
 def _decode_rope_layer(monkeypatch):
     monkeypatch.setattr(attention, "get_flash_attention_metadata", lambda name: None)
     monkeypatch.setattr(attention, "is_decode_batch", lambda meta: True)

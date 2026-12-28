@@ -5,7 +5,7 @@
 - **Function**: Prepare native LightningIndexerV2 lengths, select recalled groups from BF16/FP8 pages and append the causal tail.
 - **Location and callers**: [implementation](../hy_v4_flash/select_indexpool.py), used by the model-specific [HY4 adapter](../../../models/hy_v4_flash/attention_backend.py). Utility re-exports and other module users are visible in the [inventory](../README.md#hy4-flash-operators). This is not a framework-wide override.
 - **Formula**: `Valid groups satisfy g < floor(visible/ratio); sparse history selects top budget groups, expands each to ratio tokens, and appends only current-group positions <= visible.`
-- **Algorithm flow**: Prepare device length/visibility state, run the supported native IndexPool selector or partial-Prefill scorer, mask/sort group IDs and expand to logical token IDs. Device helper kernels implement the geometry/postprocessing around the CANN selector.
+- **Algorithm flow**: Eligible C8 inputs use FlashInfer PKI. The paged LightningIndexer paths compute lengths and expand group IDs where needed. Partial prefill outside native coverage uses the shared tensor scorer.
 - **Supported modes**: The deployed HY4 native path targets Ascend 950PR/950DT (A5). A2/A3 numerical qualification is N/A in the retained evidence; this document does not extend hardware support. Use only the model/caller dispatch and operator layout supported by the selected backend.
 
 ## Parameters
@@ -40,8 +40,6 @@ Production fixed geometry is 16 heads, D=128, ratio=4 and budget=511. Native bat
 | Kernel/helper | Explicit compile-time arguments | Decorator controls |
 | --- | --- | --- |
 | `_expand_paged_c8_positions` | `TILE`, `BUDGET`, `RATIO` | `triton.jit(do_not_specialize=['rows'])` |
-| `_fuse_partial_index_scores` | `TILE` | `triton.jit(do_not_specialize=['key_rows', 'key_tiles', 'query_rows'])` |
-| `_mask_partial_topk_indices` | `TILE` | `triton.jit(do_not_specialize=['count', 'sentinel'])` |
 | `_paged_indexer_lengths` | `BATCH`, `QUERIES`, `ROW_STRIDE`, `COLUMN_STRIDE`, `RATIO`, `LOG2_RATIO`, `MIN_USED`, `BLOCK`, `QUERY_BLOCK` | `triton.jit` |
 | `_mask_paged_indexer_groups` | `ROWS`, `QUERIES`, `VISIBLE_ROW_STRIDE`, `VISIBLE_COLUMN_STRIDE`, `BUDGET`, `LOG2_RATIO`, `SENTINEL`, `BLOCK` | `triton.jit` |
 | `_expand_paged_indexer_groups` | `QUERIES`, `VISIBLE_ROW_STRIDE`, `VISIBLE_COLUMN_STRIDE`, `BUDGET`, `RATIO`, `LOG2_RATIO`, `SENTINEL`, `WIDTH`, `BLOCK` | `triton.jit` |
@@ -54,7 +52,6 @@ There is no new standalone warmup registration in this file. Use the same public
 ## Origin and Differences
 
 - **Origin**: The existing HY4 adaptation split from #24524 and the retained target operator implementation described in [the integration overview](hy4_flash_cache.md). Upstream HY4 reference mathematics are reused where imported by the source; internal helpers and CANN composition remain Ascend-specific.
-- **Differences**: The interfaces and constraints above describe the existing implementation, not a replacement kernel. This patch changes documentation only. No arithmetic, dispatch guard, allocation, JIT key, launch option, dtype, mutation or output layout is changed.
 - **Temporary override/removal**: N/A; these model-owned wrappers are not entries replacing an upstream Triton symbol. Follow the model integration retirement plan if a matching upstream implementation becomes reusable.
 
 ## Test Cases

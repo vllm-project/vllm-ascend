@@ -400,31 +400,31 @@ class FlashIndexPool(nn.Module):
         if not groups:
             return raw.new_empty((0, INDEX_DIM), dtype=torch.float32)
         decode_pool = is_decode_batch(get_flash_attention_metadata(self.metadata_layer_name))
+        value_weight, gate_weight = self.key_projection.weight.split(INDEX_DIM, dim=0)
         if decode_pool:
-            if (
-                self.rope_dim == 64
-                and group_map is None
-                and supports_decode_keypool(raw, self.key_projection.weight, self.intra_group_ape, self.key_norm.weight)
-            ):
-                # Each completed group uses its first token's position, including all MRoPE axes.
-                group_positions = positions[..., : groups * self.ratio : self.ratio]
-                factors = self._get_position_factors(
-                    group_positions, head_axis=False, decode=True, decode_factor_cache=decode_factor_cache
-                )
-                wk, gate = self.key_projection.weight.split(INDEX_DIM, dim=0)
+            if supports_decode_keypool(raw, self.key_projection.weight, self.intra_group_ape, self.key_norm.weight):
+                factors = None
+                if self.rope_dim == 64 and group_map is None:
+                    # Each completed group uses its first token's position, including all MRoPE axes.
+                    group_positions = positions[..., : groups * self.ratio : self.ratio]
+                    factors = self._get_position_factors(
+                        group_positions, head_axis=False, decode=True, decode_factor_cache=decode_factor_cache
+                    )
                 pooled = pool_complete_groups(
-                    raw, wk, gate, self.intra_group_ape, gamma=self.key_norm.weight, eps=self.eps, rope=factors
+                    raw,
+                    value_weight,
+                    gate_weight,
+                    self.intra_group_ape,
+                    gamma=self.key_norm.weight,
+                    eps=self.eps,
+                    rope=factors,
                 )
-                return self._encode_fp8(pooled, full_graph=full_graph)
-            pooled = pool_norm_ops.pool_norm(
-                raw,
-                self.key_projection.weight,
-                self.intra_group_ape,
-                self.key_norm.weight,
-                self.eps,
-            )
-        else:
-            value_weight, gate_weight = self.key_projection.weight.split(INDEX_DIM, dim=0)
+                if factors is not None:
+                    return self._encode_fp8(pooled, full_graph=full_graph)
+            else:
+                pooled = pool_norm_ops.pooled_projection(
+                    raw, self.key_projection.weight, self.intra_group_ape, self.key_norm.weight, self.eps
+                )
         normalization = None
         if (
             not decode_pool

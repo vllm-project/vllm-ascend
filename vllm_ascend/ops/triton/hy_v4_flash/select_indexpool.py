@@ -3,7 +3,7 @@
 """HY4 Flash select indexpool."""
 
 import torch
-from vllm.triton_utils import HAS_TRITON, tl, triton
+from vllm.triton_utils import tl, triton
 
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import (
@@ -14,7 +14,6 @@ from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import (
     RATIO,
 )
 from vllm_ascend.ops.triton.hy_v4_flash.build_indexpool_candidates import (
-    expand_decode_candidates,
     mask_group_ids,
     sparse_candidates,
 )
@@ -235,101 +234,7 @@ def _expand_paged_c8_candidates(groups, visible, max_groups, ratio, budget):
     return output
 
 
-@triton.jit(do_not_specialize=["key_rows", "key_tiles", "query_rows"])
-def _fuse_partial_index_scores(
-    per_head,
-    weights,
-    positions,
-    output,
-    key_rows,
-    key_tiles,
-    query_rows,
-    TILE: tl.constexpr,
-):
-    program = tl.program_id(0)
-    query = program // key_tiles
-    key = (program % key_tiles) * TILE + tl.arange(0, TILE)
-    head = tl.arange(0, 16)
-    live = key < key_rows
-    head_scores = tl.load(
-        per_head + (head[:, None] * query_rows + query) * key_rows + key[None, :],
-        live[None, :],
-        other=0,
-    )
-    head_weight = tl.load(weights + query * 16 + head)
-    scores = tl.sum(tl.maximum(head_scores, 0.0) * head_weight[:, None], axis=0)
-    visible_group = tl.load(positions + query).to(tl.int32) >> 2
-    scores = tl.where(key < visible_group, scores, -float("inf"))
-    tl.store(output + query * key_rows + key, scores, live)
-
-
-@triton.jit(do_not_specialize=["count", "sentinel"])
-def _mask_partial_topk_indices(values, selected, masked, count, sentinel, TILE: tl.constexpr):
-    index = tl.program_id(0) * TILE + tl.arange(0, TILE)
-    live = index < count
-    score = tl.load(values + index, live, other=0)
-    group = tl.load(selected + index, live, other=0)
-    tl.store(masked + index, tl.where(score == -float("inf"), sentinel, group), live)
-
-
-def _select_partial_candidates(scores, positions, num_keys):
-    values, selected = scores.topk(511, dim=-1)
-    masked = torch.empty_like(selected)
-    rows, budget = selected.shape
-    tile = 512
-    count = rows * budget
-    _mask_partial_topk_indices[(triton.cdiv(count, tile),)](
-        values,
-        selected,
-        masked,
-        count,
-        num_keys,
-        tile,
-    )
-    ordered = masked.sort(dim=-1).values
-    return expand_decode_candidates(ordered, positions)
-
-
 def select_partial_prefill_pool(query, weights, keys, positions, ratio, budget):
-    """Select candidates for a partial Prefill chunk with the native TopK and Sort."""
-    if (
-        HAS_TRITON
-        and query.device.type == "npu"
-        and is_950()
-        and ratio == 4
-        and budget == 511
-        and query.dtype == weights.dtype == keys.dtype == torch.float32
-        and query.shape[1:] == (16, INDEX_DIM)
-        and 2 <= query.shape[0] < 16
-        and query.is_contiguous()
-        and weights.shape == query.shape[:2]
-        and weights.is_contiguous()
-        and keys.shape[1:] == (INDEX_DIM,)
-        and keys.shape[0] >= 8192
-        and keys.is_contiguous()
-        and positions.shape == (query.shape[0],)
-        and positions.is_contiguous()
-        and positions.dtype in (torch.int32, torch.int64)
-        and query.device == weights.device == keys.device == positions.device
-    ):
-        rows, num_keys = query.shape[0], keys.shape[0]
-        per_head = torch.matmul(query.transpose(0, 1), keys.T)
-        if per_head.is_contiguous():
-            scores = torch.empty((rows, num_keys), device=query.device, dtype=torch.float32)
-            tile = 512
-            tiles = triton.cdiv(num_keys, tile)
-            _fuse_partial_index_scores[(rows * tiles,)](
-                per_head,
-                weights,
-                positions,
-                scores,
-                num_keys,
-                tiles,
-                rows,
-                tile,
-                enable_fp_fusion=False,
-            )
-            return _select_partial_candidates(scores, positions, num_keys)
     return sparse_candidates(query, weights, keys, positions, ratio, budget)
 
 

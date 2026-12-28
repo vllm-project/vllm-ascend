@@ -332,14 +332,9 @@ def _select_sparse_prefill_fallback(
         if fallback_pool is None:
             fallback_pool = pooled_history.float()
         score_pool = fallback_pool[:groups]
-    select_candidates = sparse_candidates
-    if use_cann_sparse:
-        from vllm_ascend.ops.triton.hy_v4_flash.select_indexpool import select_partial_prefill_pool
-
-        select_candidates = select_partial_prefill_pool
     if use_cann_sparse or can_store_bf16:
         q_index = q_index.float()
-    selected = select_candidates(
+    selected = sparse_candidates(
         q_index,
         w_index,
         score_pool,
