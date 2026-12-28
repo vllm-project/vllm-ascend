@@ -9,6 +9,8 @@ import vllm.config as vllm_config_module
 
 import vllm_ascend.attention.indexer_kpool as backend_module
 import vllm_ascend.platform as platform
+from vllm_ascend.attention import backend_selector
+from vllm_ascend.attention.context_parallel.generic_dcp import validate_dcp_kv_interleave
 from vllm_ascend.attention.indexer_kpool import Glm5NextKPoolIndexerBackend
 from vllm_ascend.device.hardware_profile import AttentionBackendFamily, DeviceAdaptorFamily
 from vllm_ascend.utils import enable_sfa, enable_sfa_dcp, enable_sfa_dcp_replicated_indexer, model_uses_sfa_sparse
@@ -27,14 +29,14 @@ def test_sparse_models_select_shared_sfa(monkeypatch, kpool, fp8_device):
         lambda: vllm_config,
     )
     monkeypatch.setattr(
-        platform,
+        backend_selector,
         "get_current_hardware_profile",
         lambda: SimpleNamespace(
             attention_backend_family=AttentionBackendFamily.STANDARD,
             device_adaptor_family=DeviceAdaptorFamily.FP8_OPTIMIZED if fp8_device else None,
         ),
     )
-    monkeypatch.setattr(platform, "_validate_fa3_backend", lambda *args: False)
+    monkeypatch.setattr(backend_selector, "_validate_fa3_backend", lambda *args: False)
     selector = SimpleNamespace(use_mla=True, use_sparse=enable_sfa(vllm_config), use_pcp=False)
     assert enable_sfa(vllm_config)
     assert model_uses_sfa_sparse(vllm_config.model_config) == (not kpool)
@@ -56,7 +58,7 @@ def test_kpool_without_sparse_main_attention_is_not_sfa(has_index_topk, has_comp
     )
     assert not enable_sfa(vllm_config)
     assert not enable_sfa_dcp_replicated_indexer(vllm_config)
-    platform.validate_dcp_kv_interleave(vllm_config, vllm_config.cache_config.block_size)
+    validate_dcp_kv_interleave(vllm_config, vllm_config.cache_config.block_size)
     assert vllm_config.parallel_config.cp_kv_cache_interleave_size == 32
 
 

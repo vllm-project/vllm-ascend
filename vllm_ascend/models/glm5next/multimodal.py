@@ -17,7 +17,7 @@ from vllm.distributed import (
     parallel_state,
 )
 from vllm.distributed import utils as dist_utils
-from vllm.model_executor.layers.activation import SiluAndMulWithClamp
+from vllm.model_executor.layers.activation import SiluAndMul, SiluAndMulWithClamp
 from vllm.model_executor.layers.attention import MMEncoderAttention
 from vllm.model_executor.layers.conv import Conv2dLayer, Conv3dLayer
 from vllm.model_executor.layers.fusion.mm_input_norm import IdentityInputNorm
@@ -110,7 +110,7 @@ class Glm5NextVisionMLP(nn.Module):
         self,
         in_features: int,
         hidden_features: int,
-        swiglu_limit: float,
+        swiglu_limit: float | None,
         bias: bool = True,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
@@ -136,7 +136,7 @@ class Glm5NextVisionMLP(nn.Module):
         self._gate_up_2d = _requires_2d_nz_input(self.gate_up_proj)
         self._down_2d = _requires_2d_nz_input(self.down_proj)
         # GLM-5.3-Flash clamps the vision SwiGLU gate/up unlike GLM-OCR/GLM-4V.
-        self.act_fn = SiluAndMulWithClamp(swiglu_limit=swiglu_limit)
+        self.act_fn = SiluAndMul() if swiglu_limit is None else SiluAndMulWithClamp(swiglu_limit=swiglu_limit)
 
     def forward(self, x: torch.Tensor):
         x, _ = _vision_projection(self.gate_up_proj, x, True) if self._gate_up_2d else self.gate_up_proj(x)
@@ -153,6 +153,8 @@ class Glm5NextVisionAttention(nn.Module):
         projection_size: int,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        *,
+        attention_bias: bool = True,
     ) -> None:
         super().__init__()
         use_data_parallel = is_vit_use_data_parallel()
@@ -172,7 +174,7 @@ class Glm5NextVisionAttention(nn.Module):
             head_size=self.hidden_size_per_attention_head,
             total_num_heads=num_heads,
             total_num_kv_heads=num_heads,
-            bias=True,
+            bias=attention_bias,
             quant_config=quant_config,
             prefix=f"{prefix}.qkv_proj" if quant_config else f"{prefix}.qkv",
             disable_tp=use_data_parallel,
@@ -182,7 +184,7 @@ class Glm5NextVisionAttention(nn.Module):
             output_size=embed_dim,
             quant_config=quant_config,
             prefix=f"{prefix}.proj",
-            bias=True,
+            bias=attention_bias,
             disable_tp=use_data_parallel,
         )
 
@@ -262,10 +264,12 @@ class Glm5NextVisionBlock(nn.Module):
         dim: int,
         num_heads: int,
         mlp_hidden_dim: int,
-        swiglu_limit: float,
+        swiglu_limit: float | None,
         norm_layer: partial[nn.Module] | None = None,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        *,
+        attention_bias: bool = True,
     ) -> None:
         super().__init__()
         if norm_layer is None:
@@ -276,6 +280,7 @@ class Glm5NextVisionBlock(nn.Module):
             embed_dim=dim,
             num_heads=num_heads,
             projection_size=dim,
+            attention_bias=attention_bias,
             quant_config=quant_config,
             prefix=f"{prefix}.attn",
         )
@@ -313,7 +318,7 @@ class Glm5NextPatchMerger(nn.Module):
         self,
         d_model: int,
         context_dim: int,
-        swiglu_limit: float,
+        swiglu_limit: float | None,
         quant_config: QuantizationConfig | None = None,
         bias: bool = False,
         prefix: str = "",
@@ -348,7 +353,7 @@ class Glm5NextPatchMerger(nn.Module):
             disable_tp=use_data_parallel,
         )
         # GLM-5.3-Flash also clamps the merger SwiGLU.
-        self.act_fn = SiluAndMulWithClamp(swiglu_limit=swiglu_limit)
+        self.act_fn = SiluAndMul() if swiglu_limit is None else SiluAndMulWithClamp(swiglu_limit=swiglu_limit)
         self.extra_activation_func = nn.GELU()
 
     def forward(self, x: torch.Tensor):
@@ -361,6 +366,8 @@ class Glm5NextPatchMerger(nn.Module):
 
 
 class Glm5NextVisionTransformer(nn.Module):
+    _ROPE_MAX_POSITION = _VISION_ROPE_MAX_POSITION
+
     # Stacked-weight remap for the GLM-OCR/GLM-4V vision checkpoint layout.
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_stacked={
@@ -380,6 +387,9 @@ class Glm5NextVisionTransformer(nn.Module):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
         input_norm: nn.Module | None = None,
+        *,
+        apply_swiglu_limit: bool = True,
+        attention_bias: bool = True,
     ) -> None:
         super().__init__()
         self.input_norm = input_norm if input_norm is not None else IdentityInputNorm()
@@ -397,10 +407,12 @@ class Glm5NextVisionTransformer(nn.Module):
         self.spatial_merge_size = vision_config.spatial_merge_size
         self.out_hidden_size = vision_config.out_hidden_size
 
-        swiglu_limit = vision_config.swiglu_limit
-        if swiglu_limit is None:
-            swiglu_limit = text_config.swiglu_limit
-        assert swiglu_limit is not None, "GLM-5.3-Flash vision requires swiglu_limit (vision_config or text_config)"
+        swiglu_limit = None
+        if apply_swiglu_limit:
+            swiglu_limit = vision_config.swiglu_limit
+            if swiglu_limit is None:
+                swiglu_limit = text_config.swiglu_limit
+            assert swiglu_limit is not None, "GLM-5.3-Flash vision requires swiglu_limit (vision_config or text_config)"
 
         # Single construction pass — no abs-pos embeddings / post-conv norm (OCR delta).
         self.patch_embed = Glm5NextVisionPatchEmbed(
@@ -414,7 +426,7 @@ class Glm5NextVisionTransformer(nn.Module):
         head_dim = self.hidden_size // self.num_heads
         self.rotary_pos_emb = get_rope(
             head_size=head_dim,
-            max_position=_VISION_ROPE_MAX_POSITION,
+            max_position=self._ROPE_MAX_POSITION,
             is_neox_style=True,
             rope_parameters={"partial_rotary_factor": 0.5},
         )
@@ -426,6 +438,7 @@ class Glm5NextVisionTransformer(nn.Module):
                     mlp_hidden_dim=vision_config.intermediate_size,
                     swiglu_limit=swiglu_limit,
                     norm_layer=norm_layer,
+                    attention_bias=attention_bias,
                     quant_config=quant_config,
                     prefix=f"{prefix}.blocks.{layer_idx}",
                 )
@@ -463,6 +476,9 @@ class Glm5NextVisionTransformer(nn.Module):
     def device(self) -> torch.device:
         return self.patch_embed.proj.weight.device
 
+    def _rotary_cos_sin(self, max_grid_size: int) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.rotary_pos_emb.get_cos_sin(max_grid_size)
+
     def rot_pos_emb(self, grid_thw: list[list[int]]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         pos_ids_per_grid = []
         for t, h, w in grid_thw:
@@ -492,7 +508,7 @@ class Glm5NextVisionTransformer(nn.Module):
         pos_ids = torch.cat(pos_ids_per_grid, dim=0)
         max_grid_size = max(max(h, w) for _, h, w in grid_thw)
 
-        cos, sin = self.rotary_pos_emb.get_cos_sin(max_grid_size)
+        cos, sin = self._rotary_cos_sin(max_grid_size)
 
         pos_ids = pos_ids.to(cos.device, non_blocking=True)
         cos_combined = cos[pos_ids].flatten(1)
@@ -641,17 +657,18 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
     def _glm5_next_hf_processor(self):
         from vllm_ascend.models.glm5next.processor import Glm5NextProcessor
 
-        return Glm5NextProcessor.from_pretrained(self.ctx.model_config.model)
+        config = self.ctx.model_config
+        return Glm5NextProcessor.from_pretrained(config.model, revision=config.revision, tokenizer=self.ctx.tokenizer)
 
     def get_hf_processor(self, **kwargs: object):
         return self._glm5_next_hf_processor
 
-    def _processor_pixel_budget(self, proc) -> tuple[int, int]:
+    def _processor_pixel_budget(self, proc, max_tokens: int | None = None) -> tuple[int, int]:
         from vllm_ascend.models.glm5next.processor import _pixel_budget
 
         return _pixel_budget(
             proc.min_image_tokens,
-            proc.max_image_tokens,
+            proc.max_image_tokens if max_tokens is None else max_tokens,
             proc.patch_size,
             proc.merge_size,
             proc.temporal_patch_size,
@@ -678,10 +695,14 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
         return self._processor_pixel_budget(self.get_hf_processor().image_processor)[1]
 
     def _get_video_max_pixels(self) -> int:
-        mm_kwargs = self.ctx.get_merged_mm_kwargs({})
-        if (override := mm_kwargs.get("max_pixels")) is not None:
-            return int(override)
-        return self._processor_pixel_budget(self.get_hf_processor().video_processor)[1]
+        proc = self.get_video_processor()
+        kwargs = self.ctx.get_merged_mm_kwargs({})
+        videos = kwargs.get("videos_kwargs") or {}
+        max_tokens = videos.get("max_image_tokens", kwargs.get("max_image_tokens"))
+        if max_tokens is not None and videos.get("do_resize", kwargs.get("do_resize", proc.do_resize)):
+            # Requests can raise a smaller startup default up to the checkpoint budget.
+            return self._processor_pixel_budget(proc, max(proc.max_image_tokens, int(max_tokens)))[1]
+        return self._processor_pixel_budget(proc)[1]
 
     def get_image_size_with_most_features(self) -> ImageSize:
         # A square probe leaves valid tokens unused, e.g. 89 x 89 instead of 80 x 100.
@@ -701,10 +722,13 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
         return ImageSize(width=best_width * factor, height=best_height * factor)
 
     def _get_max_video_frames(self, max_tokens: int) -> int:
-        proc = self.get_image_processor()
+        proc = self.get_video_processor()
         step = proc.temporal_patch_size
         factor = proc.patch_size * proc.merge_size * proc.patch_expand_factor
         max_pixels = self._get_video_max_pixels()
+        # max_pixels only limits the dummy canvas. The video processor ignores it.
+        if (probe_limit := self.ctx.get_merged_mm_kwargs({}).get("max_pixels")) is not None:
+            max_pixels = min(max_pixels, int(probe_limit))
         # Every temporal group needs at least one aligned spatial cell.
         max_frames = min(
             _MAX_FRAMES_PER_VIDEO, max_pixels // factor**2, max_tokens * step // proc.patch_expand_factor**2
@@ -724,7 +748,7 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
     def _get_video_second_idx_glm46v(
         self,
         metadata: dict[str, Any],
-        total_frames: int,
+        total_frames: int | None,
         *,
         video_kwargs: Mapping[str, Any] | None = None,
     ) -> list[int]:
@@ -737,17 +761,18 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
             raise ValueError("Video metadata must contain a finite, positive fps.")
 
         if not metadata.get("do_sample_frames", True):
-            frame_indices = [int(index) for index in metadata.get("frames_indices", [])]
-            num_frames = total_frames
-            if len(frame_indices) != num_frames:
+            indices = metadata.get("frames_indices")
+            if indices is None or (total_frames is not None and len(indices) != total_frames):
                 raise ValueError("Pre-sampled video frames and frame indices must have the same length.")
+            frame_indices = [int(index) for index in indices]
+            num_frames = len(frame_indices)
         else:
             # BaseVideoProcessor.preprocess fills omitted kwargs from the
             # processor before calling sample_frames. Match that resolution,
             # including an explicitly supplied fps=None / target_fps pair.
             sampling_kwargs = {
                 key: video_kwargs.get(key, getattr(video_processor, key, None))
-                for key in ("fps", "target_fps", "max_frames")
+                for key in ("fps", "target_fps", "max_frames", "max_frame_count_dynamic")
             }
             frame_indices = video_processor.sample_frames(
                 VideoMetadata(**{key: value for key, value in metadata.items() if key != "do_sample_frames"}),
@@ -811,13 +836,11 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
         """
         from vllm_ascend.models.glm5next.processor import smart_resize
 
-        vision_config = self.get_hf_config().vision_config
-        patch_size = vision_config.patch_size
-        merge_size = vision_config.spatial_merge_size
-        temporal_patch_size = vision_config.temporal_patch_size
-
-        image_processor = self.get_hf_processor().image_processor
-        factor = patch_size * merge_size * image_processor.patch_expand_factor
+        proc = self.get_image_processor() if num_frames == 1 else self.get_video_processor()
+        patch_size = proc.patch_size
+        merge_size = proc.merge_size
+        temporal_patch_size = proc.temporal_patch_size
+        factor = patch_size * merge_size * proc.patch_expand_factor
         # Keep the profiling search viable when the caller's budget is below
         # one aligned canvas of the requested duration.
         max_image_pixels = max(max_image_pixels, temporal_patch_size * factor * factor)
@@ -855,6 +878,21 @@ class Glm5NextMultiModalProcessor(Glm4vMultiModalProcessor):
     (image token repeat, video frame/timestamp structure) is owned by vLLM's
     prompt-update machinery. Video updates carry request-local sampling
     parameters; image updates retain the inherited behavior."""
+
+    def _with_video_timestamps(self, processed, mm_items, metadata_overrides=None):
+        if not metadata_overrides or "timestamps" in processed:
+            return super()._with_video_timestamps(processed, mm_items, metadata_overrides)
+
+        timestamps = []
+        for i, sampled in enumerate(metadata_overrides):
+            video, metadata = mm_items["video"].get(i)
+            # Only HF sampling pairs a full-length video with a shorter index list.
+            if sampled is not None and metadata.get("do_sample_frames", True):
+                timestamps.append(self.info._get_video_second_idx_glm46v(sampled, None))
+            else:
+                timestamps.append(self.info._video_timestamps(video, metadata))
+        processed["timestamps"] = timestamps
+        return processed
 
     def _get_prompt_updates(
         self,

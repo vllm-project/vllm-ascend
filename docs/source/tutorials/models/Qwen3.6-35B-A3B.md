@@ -26,14 +26,22 @@ Refer to [Feature Guide](../../user_guide/feature_guide/index.md) to get feature
 
 ### 3.1 Model Weight
 
-|  Weight Version  | Hardware Requirements | Download Links |
-|------------------|-----------------------|----------------|
+|  Weight Version  | Hardware Requirements (compatible node types) | Download Links |
+|------------------|------------------------------------------------|----------------|
 | `Qwen3.6-35B-A3B` (BF16 version) | 1 950DT Products (96GB x 8) node, 1 A3 Series (64GB x 16) node, 1 A2 Series (64GB x 8) node, or Atlas 300I Duo | [ModelScope](https://www.modelscope.cn/models/Qwen/Qwen3.6-35B-A3B) |
 | `Qwen3.6-35B-A3B-w8a8` (quantized version) | 1 A3 Series (64GB x 16) node, 1 A2 Series (64GB x 8) node, or Atlas 300I Duo | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w8a8) |
 | `Qwen3.6-35B-A3B-w4a8c8` (quantized version) | 1 A3 Series (64GB x 16) node | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w4a8c8) |
 | `Qwen3.6-35B-A3B-w8a8-mxfp8` (quantized version) | 1 950DT Products (96GB x 8) node | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8) |
 | `Qwen3.6-35B-A3B-w8a8c8-mxfp8` (quantized version) | 1 950DT Products (96GB x 8) node | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w8a8c8-mxfp8) |
 | `Qwen3.6-35B-A3B-w4a8-mxfp` (quantized version) | 1 950DT Products (96GB x 8) node | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w4a8-mxfp) |
+
+!!! note
+
+    The hardware requirements in the table above describe compatible node types, not the number of NPUs that one deployment must occupy. Only the NPUs selected by `ASCEND_RT_VISIBLE_DEVICES` are used.
+
+    - The A2/A3 W8A8 example in [Section 5.1](#51-single-node-online-deployment) uses 2 NPUs with TP=2 and DP=1; it does not require all 8 NPUs of an A2 node or all 16 NPUs of an A3 node.
+    - The 950DT Products example uses 1 NPU with TP=1 and DP=1.
+    - Remaining NPUs on the node can be used by other model instances or workloads.
 
 It is recommended to download the model weight to the shared directory of multiple nodes, such as `/root/.cache/`.
 
@@ -48,6 +56,10 @@ It is recommended to download the model weight to the shared directory of multip
 {% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
 
 Refer to [using Docker](../../getting_started/installation.md#installation-ascend-docker-runtime) for the complete installation guide.
+
+!!! note
+
+    The 950DT Products container command exposes all eight NPU devices on the host to the container so that the examples can select any devices. It does not mean that a deployment must use all eight NPUs. The actual NPUs are selected with `ASCEND_RT_VISIBLE_DEVICES`. The A2 Series command exposes devices 0 and 1, matching the two-NPU example in [Section 5.1](#51-single-node-online-deployment).
 
 === "950DT Products"
 
@@ -174,9 +186,9 @@ You can also build and install `vllm-ascend` from source. Refer to [set up using
 
 ## 5 Online Service Deployment {: #5-online-service-deployment }
 
-### 5.1 Single-Node Online Deployment
+### 5.1 Single-Node Online Deployment {: #51-single-node-online-deployment }
 
-Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-35B-A3B-w8a8` can be deployed on 1 A3 Series (64GB x 16) or 1 A2 Series (64GB x 8), or Atlas 300I Duo. `Qwen3.6-35B-A3B-w8a8-mxfp8` can be deployed on a single NPU of a 950DT Products (96GB x 8) node. The quantized versions need `--quantization ascend`.
+Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-35B-A3B-w8a8` can be deployed on a node of type A3 Series (64GB x 16), A2 Series (64GB x 8), or Atlas 300I Duo. The A2/A3 example below uses two NPUs with TP=2 and DP=1, not the full node. `Qwen3.6-35B-A3B-w8a8-mxfp8` can be deployed on a single NPU of a 950DT Products (96GB x 8) node. The quantized versions need `--quantization ascend`.
 
 === "950DT Products"
 
@@ -194,6 +206,8 @@ Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-3
     export TASK_QUEUE_ENABLE=1
 
     vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8 \
+      --enable-auto-tool-choice \
+      --tool-call-parser qwen3_xml \
       --host 0.0.0.0 \
       --port 8000 \
       --distributed-executor-backend mp \
@@ -238,6 +252,7 @@ Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-3
     - `--additional-config` enables Ascend-native CPU binding with `enable_cpu_binding`. Its `ascend_compilation_config` enables npugraph_ex and static kernel generation; `enable_super_kernel:false` keeps Super Kernel disabled instead of inheriting the static kernel setting.
     - `--enable-prefix-caching` enables reuse of cached KV blocks for requests with shared prefixes. Monitor KV cache usage for long-context workloads.
     - For the C8 weight version, `--kv-cache-dtype mxfp8` selects MXFP8 KV cache storage.
+    - `--enable-auto-tool-choice` and `--tool-call-parser qwen3_xml` enable automatic tool selection and parse Qwen tool calls into OpenAI-compatible `tool_calls` responses.
 
 === "A2 Series"
 
@@ -266,6 +281,8 @@ Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-3
 
     # Ensure the model path matches the directory recorded during download
     vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8 \
+      --enable-auto-tool-choice \
+      --tool-call-parser qwen3_xml \
       --host 0.0.0.0 \
       --port 8000 \
       --distributed-executor-backend mp \
@@ -276,7 +293,7 @@ Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-3
       --served-model-name qwen3.6 \
       --max-num-seqs 128 \
       --max-model-len 135168 \
-      --max-num-batched-tokens 4096 \
+      --max-num-batched-tokens 16384 \
       --trust-remote-code \
       --safetensors-load-strategy lazy \
       --gpu-memory-utilization 0.90 \
@@ -288,7 +305,7 @@ Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-3
 
     **Key parameters:**
 
-    - `ASCEND_RT_VISIBLE_DEVICES=0,1`, `--tensor-parallel-size 2`, and `--data-parallel-size 1` run one model instance across the two selected NPUs with tensor parallelism and one data-parallel group.
+    - `ASCEND_RT_VISIBLE_DEVICES=0,1`, `--tensor-parallel-size 2`, and `--data-parallel-size 1` run one model instance across two selected NPUs with tensor parallelism and one data-parallel group. This example occupies only 2 NPUs on the node; adjust `ASCEND_RT_VISIBLE_DEVICES`, `--tensor-parallel-size`, and `--data-parallel-size` according to the NPUs you want to allocate.
     - `VLLM_USE_V2_MODEL_RUNNER=1` selects Model Runner V2 for this deployment example.
     - `HCCL_BUFFSIZE=1024` sets the HCCL communication buffer size for this example.
     - `--enable-expert-parallel` enables expert parallelism for MoE layers.
@@ -296,13 +313,14 @@ Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-3
     - The example keeps the model's native `bfloat16` dtype (from the model config, no `--dtype` override is needed).
     - `--max-model-len 135168` sets the maximum input plus output length for a single request. Ensure enough KV cache is available for the required context length.
     - `--max-num-seqs 128` sets the maximum number of active requests scheduled concurrently. Reduce it if KV cache or graph capture memory is insufficient.
-    - `--max-num-batched-tokens 4096` limits the number of tokens processed in one scheduler step. Increase it only after checking prefill throughput and activation memory usage.
+    - `--max-num-batched-tokens 16384` limits the number of tokens processed in one scheduler step. Increase it only after checking prefill throughput and activation memory usage.
     - `--gpu-memory-utilization 0.90` sets the fraction of device memory available to the model executor when calculating KV cache capacity. Reduce it if startup or runtime requests report OOM.
     - `--speculative-config '{"method":"mtp","num_speculative_tokens":3}'` enables MTP speculative decoding with three draft tokens per step.
     - `--additional-config '{"enable_cpu_binding":true, "multistream_overlap_shared_expert": true}'` enables Ascend-native CPU binding and shared-expert computation overlap.
     - `--enable-prefix-caching` enables prefix caching. For long-context serving, monitor memory usage because prefix caching can increase KV cache pressure.
     - `--quantization ascend` enables Ascend quantization for the W8A8 model used in this example.
     - `--compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE"}'` enables the hybrid full and piecewise ACLGraph mode.
+    - `--enable-auto-tool-choice` and `--tool-call-parser qwen3_xml` enable automatic tool selection and parse Qwen tool calls into OpenAI-compatible `tool_calls` responses.
 === "A3 Series"
 
     ```shell
@@ -330,6 +348,8 @@ Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-3
 
     # Ensure the model path matches the directory recorded during download
     vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8 \
+      --enable-auto-tool-choice \
+      --tool-call-parser qwen3_xml \
       --host 0.0.0.0 \
       --port 8000 \
       --distributed-executor-backend mp \
@@ -352,7 +372,7 @@ Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-3
 
     **Key parameters:**
 
-    - `ASCEND_RT_VISIBLE_DEVICES=0,1`, `--tensor-parallel-size 2`, and `--data-parallel-size 1` run one model instance across the two selected NPUs with tensor parallelism and one data-parallel group.
+    - `ASCEND_RT_VISIBLE_DEVICES=0,1`, `--tensor-parallel-size 2`, and `--data-parallel-size 1` run one model instance across two selected NPUs with tensor parallelism and one data-parallel group. This example occupies only 2 NPUs on the node; adjust `ASCEND_RT_VISIBLE_DEVICES`, `--tensor-parallel-size`, and `--data-parallel-size` according to the NPUs you want to allocate.
     - `VLLM_USE_V2_MODEL_RUNNER=1` selects Model Runner V2 for this deployment example.
     - `HCCL_BUFFSIZE=1024` sets the HCCL communication buffer size for this example.
     - `--enable-expert-parallel` enables expert parallelism for MoE layers.
@@ -367,6 +387,7 @@ Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-3
     - `--enable-prefix-caching` enables prefix caching. For long-context serving, monitor memory usage because prefix caching can increase KV cache pressure.
     - `--quantization ascend` enables Ascend quantization for the W8A8 model used in this example.
     - `--compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE"}'` enables the hybrid full and piecewise ACLGraph mode.
+    - `--enable-auto-tool-choice` and `--tool-call-parser qwen3_xml` enable automatic tool selection and parse Qwen tool calls into OpenAI-compatible `tool_calls` responses.
 
 === "Atlas 300I Duo"
 
@@ -376,6 +397,8 @@ Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-3
 
     # Ensure the model path matches the directory recorded during download
     vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8 \
+      --enable-auto-tool-choice \
+      --tool-call-parser qwen3_xml \
       --host 127.0.0.1 \
       --port 8080 \
       --distributed-executor-backend mp \
@@ -402,6 +425,7 @@ Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-3
     - `--no-enable-prefix-caching` is the default recommendation for this Atlas 300I Duo example to reduce memory pressure.
     - `--quantization ascend` enables Ascend quantization for the W8A8 model. Remove this option when deploying the BF16 model.
     - To enable MTP speculative decoding, use `--speculative-config '{"method": "mtp", "num_speculative_tokens": 1}'`. We recommend setting `num_speculative_tokens` to 1. If your usage scenario involves fewer than two concurrent requests, it is recommended to enable MTP. Otherwise, it is recommended not to enable MTP.
+    - `--enable-auto-tool-choice` and `--tool-call-parser qwen3_xml` enable automatic tool selection and parse Qwen tool calls into OpenAI-compatible `tool_calls` responses.
 
 Common Issues Tip: If the service fails to start, HBM is insufficient, or requests are not scheduled as expected, refer to [Public FAQs](../../faqs.md) first, and then check the model-specific FAQ in [Section 10](#10-faq).
 
@@ -452,6 +476,8 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
     nic_name="<SERVICE_NIC>"
     local_ip="<LOCAL_SERVICE_IP>"
 
+    export VLLM_SERVER_DEV_MODE=1
+    export VLLM_USE_FASTOKENS=1
     export VLLM_USE_MODELSCOPE=True
     export ASCEND_RT_VISIBLE_DEVICES=0
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
@@ -470,7 +496,7 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
     export TP_SOCKET_IFNAME="$nic_name"
     export HCCL_SOCKET_IFNAME="$nic_name"
     export HCCL_BUFFSIZE=1024
-    export HCCL_EXEC_TIMEOUT=204
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=120
     export VLLM_HOST_IP="$local_ip"
     export VLLM_KV_CACHE_LAYOUT=HND
@@ -482,6 +508,8 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
     export LD_LIBRARY_PATH="${mooncake_dir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 
     vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8 \
+      --enable-auto-tool-choice \
+      --tool-call-parser qwen3_xml \
       --host "$local_ip" \
       --port 30060 \
       --distributed-executor-backend mp \
@@ -549,6 +577,8 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
     nic_name="<SERVICE_NIC>"
     local_ip="<LOCAL_SERVICE_IP>"
 
+    export VLLM_SERVER_DEV_MODE=1
+    export VLLM_USE_FASTOKENS=1
     export VLLM_USE_MODELSCOPE=True
     export ASCEND_RT_VISIBLE_DEVICES=1
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
@@ -567,7 +597,7 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
     export TP_SOCKET_IFNAME="$nic_name"
     export HCCL_SOCKET_IFNAME="$nic_name"
     export HCCL_BUFFSIZE=1024
-    export HCCL_EXEC_TIMEOUT=204
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=120
     export VLLM_HOST_IP="$local_ip"
     export VLLM_KV_CACHE_LAYOUT=HND
@@ -579,6 +609,8 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
     export LD_LIBRARY_PATH="${mooncake_dir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 
     vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8 \
+      --enable-auto-tool-choice \
+      --tool-call-parser qwen3_xml \
       --host "$local_ip" \
       --port 30050 \
       --distributed-executor-backend mp \
@@ -744,7 +776,7 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
     export TP_SOCKET_IFNAME="$nic_name"
     export HCCL_SOCKET_IFNAME="$nic_name"
     export HCCL_BUFFSIZE=1024
-    export HCCL_EXEC_TIMEOUT=204
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=120
     export VLLM_HOST_IP="$local_ip"
     export VLLM_KV_CACHE_LAYOUT=HND
@@ -862,7 +894,7 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
     export TP_SOCKET_IFNAME="$nic_name"
     export HCCL_SOCKET_IFNAME="$nic_name"
     export HCCL_BUFFSIZE=1024
-    export HCCL_EXEC_TIMEOUT=204
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=120
     export VLLM_HOST_IP="$local_ip"
     export VLLM_KV_CACHE_LAYOUT=HND
@@ -1031,6 +1063,8 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
     esac
 
     unset http_proxy https_proxy ftp_proxy HTTP_PROXY HTTPS_PROXY FTP_PROXY ALL_PROXY all_proxy
+    export VLLM_SERVER_DEV_MODE=1
+    export VLLM_USE_FASTOKENS=1
     export no_proxy="$local_ip,localhost,127.0.0.1"
     export NO_PROXY="$no_proxy"
     export VLLM_USE_MODELSCOPE=True
@@ -1061,6 +1095,8 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
     )
 
     vllm serve "$model" \
+      --enable-auto-tool-choice \
+      --tool-call-parser qwen3_xml \
       --host "$local_ip" \
       --port "$http_port" \
       --served-model-name qwen3.6-35b \
@@ -1108,6 +1144,8 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
     esac
 
     unset http_proxy https_proxy ftp_proxy HTTP_PROXY HTTPS_PROXY FTP_PROXY ALL_PROXY all_proxy
+    export VLLM_SERVER_DEV_MODE=1
+    export VLLM_USE_FASTOKENS=1
     export no_proxy="$local_ip,localhost,127.0.0.1"
     export NO_PROXY="$no_proxy"
     export VLLM_USE_MODELSCOPE=True
@@ -1138,6 +1176,8 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
     )
 
     vllm serve "$model" \
+      --enable-auto-tool-choice \
+      --tool-call-parser qwen3_xml \
       --host "$local_ip" \
       --port "$http_port" \
       --served-model-name qwen3.6-35b \
@@ -1339,16 +1379,16 @@ export PYTHONHASHSEED=0
     ock.mmc.log_level = info
     ock.mmc.local_service.world_size = 256
     ock.mmc.local_service.protocol = device_urma
-    ock.mmc.local_service.dram.size = 1GB
+    ock.mmc.local_service.dram.size = 128GB
     ock.mmc.local_service.max.dram.size = 1024GB
     ock.mmc.local_service.storage.enabled = false
     ```
 
-    This example allocates `1GB` of host DRAM per LocalService instance. Size the pool for the prefix lengths under test and the total host memory available after reserving memory for both serving processes.
+    This example allocates `128GB` of host DRAM per LocalService instance. Size the pool for the prefix lengths under test and the total host memory available after reserving memory for both serving processes.
 
     ##### Update the P and D launchers
 
-    Reuse `run_p.sh` and `run_d.sh` from Section 5.2, including their device assignments, parallelism, service endpoints, and local prefix caching. Remove `--use-replayssm` from both scripts before replacing `--kv-transfer-config` with `MultiConnector`. In both scripts, add the following after the existing runtime and library setup and before `vllm serve`:
+    Reuse `run_p.sh` and `run_d.sh` from Section 5.2, including their device assignments, parallelism, service endpoints, and local prefix caching. Keep `VLLM_SERVER_DEV_MODE=1` and `VLLM_USE_FASTOKENS=1` in both scripts. Remove `--use-replayssm` from both scripts before replacing `--kv-transfer-config` with `MultiConnector`. In both scripts, add the following after the existing runtime and library setup and before `vllm serve`:
 
     ```bash
     source "<MEMCACHE_CONFIG_DIR>/memcache-env.sh"
@@ -1615,7 +1655,8 @@ export PYTHONHASHSEED=0
     esac
 
     unset http_proxy https_proxy ftp_proxy HTTP_PROXY HTTPS_PROXY FTP_PROXY ALL_PROXY all_proxy
-    export VLLM_USE_FASTOKENS=0
+    export VLLM_SERVER_DEV_MODE=1
+    export VLLM_USE_FASTOKENS=1
     export no_proxy="$local_ip,localhost,127.0.0.1"
     export NO_PROXY="$no_proxy"
     export VLLM_USE_MODELSCOPE=True
@@ -1687,6 +1728,8 @@ export PYTHONHASHSEED=0
 
     # Start the Prefill server.
     vllm serve "$model" \
+      --enable-auto-tool-choice \
+      --tool-call-parser qwen3_xml \
       --host "$local_ip" \
       --port "$http_port" \
       --served-model-name qwen3.6-35b \
@@ -1732,7 +1775,8 @@ export PYTHONHASHSEED=0
     esac
 
     unset http_proxy https_proxy ftp_proxy HTTP_PROXY HTTPS_PROXY FTP_PROXY ALL_PROXY all_proxy
-    export VLLM_USE_FASTOKENS=0
+    export VLLM_SERVER_DEV_MODE=1
+    export VLLM_USE_FASTOKENS=1
     export no_proxy="$local_ip,localhost,127.0.0.1"
     export NO_PROXY="$no_proxy"
     export VLLM_USE_MODELSCOPE=True
@@ -1804,6 +1848,8 @@ export PYTHONHASHSEED=0
 
     # Start the Decode server.
     vllm serve "$model" \
+      --enable-auto-tool-choice \
+      --tool-call-parser qwen3_xml \
       --host "$local_ip" \
       --port "$http_port" \
       --served-model-name qwen3.6-35b \
@@ -1921,7 +1967,8 @@ For each workload, benchmark Prefill and Decode separately and use the results t
 | -------- | --------------- | ---------- | -------------- | ------------------ |
 | Long context | Single-node online serving | 2 or more NPUs | W8A8 | Use larger `--max-model-len` and reserve enough KV cache. Lower `--max-num-seqs` if OOM occurs. |
 | Long context | Single-node online serving | 1 950DT Products NPU | W8A8 MXFP8 | [Section 5.1](#51-single-node-online-deployment) uses TP=1, DP=1, `--max-model-len 135168`, `--max-num-batched-tokens 4096`, static kernel generation, and MTP with 3 speculative tokens. |
-| Long context | Single-node online serving | 2 A2/A3 Series NPUs | W8A8 | [Section 5.1](#51-single-node-online-deployment) uses TP=2, DP=1, `--max-model-len 135168`, `--max-num-batched-tokens 4096`, and MTP with 3 speculative tokens. |
+| Long context | Single-node online serving | 2 A2 Series NPUs | W8A8 | [Section 5.1](#51-single-node-online-deployment) uses TP=2, DP=1, `--max-model-len 135168`, `--max-num-batched-tokens 16384`, and MTP with 3 speculative tokens. |
+| Long context | Single-node online serving | 2 A3 Series NPUs | W8A8 | [Section 5.1](#51-single-node-online-deployment) uses TP=2, DP=1, `--max-model-len 135168`, `--max-num-batched-tokens 4096`, and MTP with 3 speculative tokens. |
 | High throughput | Single-node online serving | 8 or more NPUs | W8A8 | Increase local DP groups within one node and tune `--max-num-batched-tokens`. |
 | Low latency | Single-node online serving | 2 or more NPUs | W8A8 | Use smaller `--max-num-batched-tokens`, full decode ACLGraph, and disable speculative decoding by default. |
 
@@ -1929,7 +1976,8 @@ For each workload, benchmark Prefill and Decode separately and use the results t
 | -------- | --------- | ---- | -- | -- | ------------ | ------------- | ---------------------- | ------------ | ------------------ |
 | Long context | Single node | 2 or more | 2 | 1 | 128 | 262144 | 16384 | On | FullGraph, sequence parallelism, shared expert overlap, CPU binding |
 | Long context (950DT Products) | Single node | 1 | 1 | 1 | 128 | 135168 | 4096 | On | Model Runner V2, full decode ACLGraph, static kernel, MTP, CPU binding |
-| Long context (A2/A3 Series) | Single node | 2 | 2 | 1 | 128 | 135168 | 4096 | On | Model Runner V2, `FULL_AND_PIECEWISE` ACLGraph, expert parallelism, shared expert overlap, MTP, CPU binding |
+| Long context (A2 Series) | Single node | 2 | 2 | 1 | 128 | 135168 | 16384 | On | Model Runner V2, `FULL_AND_PIECEWISE` ACLGraph, expert parallelism, shared expert overlap, MTP, CPU binding |
+| Long context (A3 Series) | Single node | 2 | 2 | 1 | 128 | 135168 | 4096 | On | Model Runner V2, `FULL_AND_PIECEWISE` ACLGraph, expert parallelism, shared expert overlap, MTP, CPU binding |
 | High throughput | Single node | 8 or more | 2 | 4 or more | 32 per DP | 65536 | 8192 | On | FullGraph, sequence parallelism, async scheduling, shared expert overlap |
 | Low latency | Single node | 2 or more | 2 | 1 | Tune by concurrency | 32768 or 65536 | 1024 to 4096 | Workload dependent | FullGraph, CPU binding, speculative decoding disabled |
 
@@ -1987,3 +2035,11 @@ For common environment, installation, and general parameter issues, refer to [Pu
 ### 10.3 Container Start Fails with a glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
+
+### 10.4 Does Qwen3.6-35B-A3B require a full 8-card or 16-card node?
+
+**Phenomenon:** The hardware table lists an A2 node with 8 NPUs or an A3 node with 16 NPUs, which may look like all NPUs are required.
+
+**Cause:** The table describes supported node types, not the minimum number of NPUs that must be allocated to one service instance.
+
+**Solution:** No. On A2/A3, the W8A8 example uses 2 NPUs with TP=2 and DP=1; on 950DT Products, the W8A8 MXFP8 example uses 1 NPU with TP=1 and DP=1. Select the devices with `ASCEND_RT_VISIBLE_DEVICES` and adjust TP/DP as needed. Other NPUs on the node remain available for additional instances or workloads.

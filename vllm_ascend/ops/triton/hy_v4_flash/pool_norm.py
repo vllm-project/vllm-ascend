@@ -31,7 +31,13 @@ def _pool_norm_kernel(projected, ape, gamma, output, ratio: tl.constexpr, width:
 
 
 def pool_norm(raw, projection, ape, gamma, epsilon):
+    from vllm_ascend.models.hy_v4_flash.hy4_keypool import pool_complete_groups, supports_decode_keypool
+
     groups, ratio, width = raw.shape
+    if supports_decode_keypool(raw, projection, ape, gamma):
+        wk, gate = projection.split(width, dim=0)
+        return pool_complete_groups(raw, wk, gate, ape, gamma=gamma, eps=epsilon)
+
     projected = torch.nn.functional.linear(raw.flatten(0, 1).float(), projection)
     output = torch.empty((groups, width), device=raw.device, dtype=raw.dtype)
     _pool_norm_kernel[(groups,)](

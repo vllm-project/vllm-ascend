@@ -44,6 +44,7 @@ DepthWiseSeperableConv1d = "DepthWiseSeperableConv1d"
 depthwise_seperable_CNN = "depthwise_seperable_CNN"
 
 [default.extend-words]
+clos = "clos"
 mata = "mata"
 iy = "iy"
 tendencias = "tendencias"

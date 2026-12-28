@@ -45,19 +45,19 @@ def test_private_put_conflict_leaves_key_unowned(put_worker):
     worker._queue_layerwise_revoke_keys.assert_not_called()
 
 
-def test_put_rejection_revokes_only_owned_sessions(put_worker):
+def test_put_rejection_keeps_only_owned_sessions(put_worker):
     worker = put_worker
     worker.m_store.batch_put_start.return_value = [0, -705, -1]
     request = NS(
         req_id="r", layerwise_request_id="inc", target_token_len=128, transfer=NS(save_block_keys=[None, None, None])
     )
-    with pytest.raises(RuntimeError):
-        block_key_offload._open_puts(
-            worker, [(request, "owned", 0, 128), (request, "competing", 1, 128), (request, "failed", 2, 128)]
-        )
+    block_key_offload._open_puts(
+        worker, [(request, "owned", 0, 128), (request, "competing", 1, 128), (request, "failed", 2, 128)]
+    )
     worker.m_store.batch_put_start.assert_called_once_with(["owned", "competing", "failed"], [128] * 3)
-    revoked = {key for call in worker._queue_layerwise_revoke_keys.call_args_list for key in call.args[0]}
-    assert revoked == {"owned"}
+    assert worker._put_started_keys == {"owned"}
+    assert request.transfer.save_block_keys == ["owned", None, None]
+    worker._queue_layerwise_revoke_keys.assert_not_called()
 
 
 def test_window_continuation_keeps_public_key_after_conflict(put_worker):
@@ -79,7 +79,7 @@ def test_window_continuation_keeps_public_key_after_conflict(put_worker):
         group_uses_align_state=[False],
         group_block_len=[[128]],
         group_num_layers={0: 1},
-        kv_cache_config=NS(kv_cache_groups=[NS(kv_cache_spec=NS(num_retained_tokens=127))]),
+        kv_cache_config=NS(kv_cache_groups=[NS(sliding_window_reach=127)]),
     )
     request = NS(
         req_id="r",

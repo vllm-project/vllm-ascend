@@ -2,7 +2,7 @@
 
 This document explains how the nightly and weekly CI system works and how to
 trigger nightly hardware CI tests against your own PR code on the supported
-Ascend CI platforms and resource pools (A2, A3, A3-560T, 310P, and A5), without
+Ascend CI platforms and resource pools (A2, A3, A3-560T, Atlas 300I Duo, and 950PR&950DT products), without
 waiting for the scheduled nightly run. For how CI works in general, see
 [How CI works](./ci.md).
 
@@ -18,6 +18,9 @@ by posting a `/ci nightly` command in the PR comments. No label is required.
     `schedule:` (cron) trigger; they are dispatched by external automation through
     `workflow_dispatch`. See
     [The schedule_ prefix](./ci.md#the-schedule_-prefix).
+
+For the smaller set of cases run during the day, see
+[How the daily subset runs](#how-the-daily-subset-runs).
 
 ### Test matrix data source
 
@@ -43,20 +46,19 @@ main.
 
 ### Differences between PR and scheduled runs
 
-| | Scheduled / Manual Dispatch | PR-triggered |
-|---|----------------------------|---|
-| Trigger | External scheduler or manual `workflow_dispatch` | `/ci nightly` comment |
-| Code tested | Pre-built nightly image | Your PR's HEAD commit (source installed fresh) |
-| Test scope | Scheduled: all; manual: defaults to all and can filter | Configurable via `/ci nightly <names>` |
-| vLLM + vllm-ascend | From image | Checked out and installed from source |
-| Test matrix | From main branch's matrix YAML | From PR branch's matrix YAML |
+For single-node tests, the request ID determines whether the job replaces
+vLLM Ascend in the test container. Reusing an image and reusing its source
+checkout are separate decisions.
 
-When a PR run is detected (`is_pr_test: true`), the workflow additionally:
+| Trigger | `request_id` | vLLM Ascend source | Test selection |
+|---------|--------------|--------------------|----------------|
+| Scheduled or ordinary manual run | Empty | From the test image | Regular suite or named cases |
+| Daily subset | `daily-<run_id>-<run_attempt>` | Fresh checkout of `main` | [Daily selection](#how-the-daily-subset-runs) |
+| PR comment | PR number | Fresh checkout of the PR head | `/ci nightly <names>` or `/ci nightly all` |
 
-1. Uninstalls any existing vLLM packages in the container.
-2. Checks out the specific vllm version and your PR's vllm-ascend commit from source.
-3. Installs all dependencies from source.
-4. Installs the `aisbench` benchmark suite.
+With a nonempty `request_id`, the single-node job checks out `vllm_ascend_ref`
+and reinstalls vLLM Ascend. It keeps the image's vLLM by default. To override
+vLLM, use `--vllm-ref` in a PR comment or the `vllm_ref` workflow input.
 
 ## Merge Blocking
 
@@ -127,12 +129,12 @@ Post one of the following comments in the PR to specify which tests to run:
 
 | Comment | Effect |
 |---------|--------|
-| `/ci nightly all` | Run the regular nightly matrices on A2, A3, 310P, and A5. A3-560T is separate. |
+| `/ci nightly all` | Run the regular nightly matrices on A2, A3, Atlas 300I Duo, and 950PR&950DT products. A3-560T is separate. |
 | `/ci nightly all --a3-560t` | Run all A3-560T nightly tests |
 | `/ci nightly test1 test2 ...` | Run only the **named** tests |
 | `/ci nightly <tests> --a3-560t` | Run only the named A3-560T tests |
 | `/ci nightly <tests> --aop_enabled` | Run named tests with AOP bisect / classify enabled |
-| `/ci presmoke <chips>` | Build only the nightly images for `a2`, `a3`, `310p`, `a5`, or `all`; no tests are run |
+| `/ci presmoke <chips>` | Build isolated runtime and test images from the PR for `a2`, `a3`, `310p`, `a5`, or `all` without running tests |
 | `/ci presmoke <chips> --os ubuntu\|openeuler` | Build only the selected OS variant instead of both (`all`, the default) |
 | `/ci presmoke <chips> --module <name>` | Append a module suffix to the published image tag, e.g. `nightly-ci-main-a2-cann`. `<name>` uses lowercase letters, digits, and hyphens only and must start with a letter or digit; omit the option to keep the standard tag. Names `openeuler` and `openeuler-*` are reserved for the openEuler variant |
 | `/ci nightly <tests> --presmoke` | Run the tests on the images previously published by `/ci presmoke` instead of the standard nightly images |
@@ -140,6 +142,11 @@ Post one of the following comments in the PR to specify which tests to run:
 
 `/ci nightly` without arguments does not dispatch tests. Use `/ci nightly all` or
 provide at least one test name.
+
+For example, to verify a Dockerfile change before merging, comment
+`/ci presmoke a2 --os ubuntu` on the PR. Wait for the image build to succeed,
+then post `/ci nightly gemma4 --presmoke` on the same PR. Without
+`--presmoke`, the test uses the standard nightly image.
 
 Commonly used flags beyond the table above:
 
@@ -190,7 +197,7 @@ runs are dispatched, the bot replies to your comment with the workflow run links
 
 ### Examples
 
-Run the regular nightly matrices on A2, A3, 310P, and A5:
+Run the regular nightly matrices on A2, A3, Atlas 300I Duo, and 950PR&950DT products:
 
 ```text
 /ci nightly all
@@ -375,6 +382,217 @@ The workflow will:
 
 ## For maintainers: scheduling and operations
 
+### Rebuild images after a dependency change
+
+Once the [dependency pins](./dependency_version_management.md#change-a-version)
+have landed on the target branch, rebuild the runtime image first. Its
+Dockerfile copies the repository into the image. The test image then installs
+dependencies from that copy of `requirements-nightly.txt`. A change to this
+file requires rebuilding **both images**, even if no runtime package changed.
+
+The examples below use the GitHub CLI from a checkout of the upstream repository
+with permission to dispatch workflows. In the Actions UI, select the same workflow
+and choose **Run workflow**. Use `main` for the workflow definition (`--ref`) and
+set `vllm_ascend_branch` to the branch whose code you want to build and test.
+For a PR that has yet to merge, see [Trigger tests from your PR](#trigger-tests-from-your-pr).
+
+1. **Build both images.** This example targets A2 on Ubuntu. Each chip and OS pair
+   builds its runtime image before its test image. Omitting `chips` and `os`
+   selects all supported pairs.
+
+    ```bash
+    gh workflow run schedule_nightly_image_build_with_base.yaml --ref main \
+      -f vllm_ascend_branch=main -f chips='["a2"]' -f os=ubuntu
+    ```
+
+    If only the installation steps in `.github/workflows/dockerfiles/Dockerfile.nightly.a2`
+    changed and the runtime image is current, add `-f skip_base=true` to rebuild
+    just the test image for the selected pair.
+    To publish runtime images for all platforms independently of the test
+    images, [run the two builds separately](#build-runtime-and-test-images-separately).
+
+2. **Verify the published image.** Wait for the build to finish in Actions.
+   For A2 on Ubuntu, the runtime tag is `nightly-main` and the test image tag
+   is `nightly-ci-main-a2`.
+   Release branch tags replace `/` with `-`, and openEuler tags append
+   `-openeuler`. Each build can overwrite the same tag. Pull the new test image,
+   then [check the installed versions and source commits](#inspecting-image-build-versions).
+
+3. **Run a test against that image.** Choose a case from the
+   [test matrix](#test-matrix-data-source) for the same platform and branch.
+   This dispatch reuses the published image.
+
+    ```bash
+    gh workflow run schedule_nightly_test_a2.yaml --ref main \
+      -f vllm_ascend_branch=main -f test_cases=gemma4 -f skip_build_image=true
+    ```
+
+    Use comma-separated case names for a subset. The default `test_cases=all`
+    runs the regular suite. On A2 it excludes the `pr_only` accuracy groups,
+    which require explicit names. Omitting `skip_build_image` rebuilds the test
+    image from the existing runtime. Leave `drain_pr_runs` disabled for manual
+    runs to avoid cancelling active PR tests.
+
+    To test a different upstream vLLM revision, append `-f vllm_ref=main` or
+    replace `main` with a tag or full commit SHA. This installs vLLM in the
+    test container and leaves the published image unchanged. Omit the override
+    when verifying the vLLM version shipped in the image.
+
+### Build runtime and test images separately
+
+Use **Actions → Image Build and Push → Run workflow** to publish only the
+runtime images. Select `main` under **Use workflow from** and choose the source
+branch under `docker_ref`. This builds runtime images for all four platforms on Ubuntu and
+openEuler. This workflow has no chip or OS filter.
+
+Run the equivalent command for `main` from the repository root.
+
+```bash
+gh workflow run schedule_image_build_and_push.yaml --ref main -f docker_ref=main
+```
+
+Stop here if you only need runtime images. To refresh the Ubuntu arm64 test
+images for all four chips, wait for the runtime images to be published, then
+run **Nightly Image Build Schedule**.
+
+```bash
+gh workflow run nightly_image_build.yaml --ref main -f vllm_ascend_branch=main
+```
+
+For a release, choose a branch listed in both workflows. Their branch lists
+can differ. Keep `--ref main` and enter the full branch name including the
+slash. Run both commands in the same Bash session.
+
+```bash
+read -r -p 'Release branch (releases/...) ' branch
+gh workflow run schedule_image_build_and_push.yaml --ref main -f docker_ref="$branch"
+```
+
+Wait until the runtime build succeeds before starting the test image build.
+
+```bash
+gh workflow run nightly_image_build.yaml --ref main -f vllm_ascend_branch="$branch"
+```
+
+For openEuler or a single chip, use the [combined workflow](#rebuild-images-after-a-dependency-change)
+with `skip_base=true` after publishing the runtime images.
+
+### How the daily subset runs
+
+**Schedule Daily Tests** (`schedule_daily_test.yaml`) accepts a manual
+`workflow_dispatch` or a `repository_dispatch` event of type
+`daily-nightly-dispatch`. The [external scheduler](./ci.md#the-schedule_-prefix)
+controls the timing. The workflow runs its regular test selection separately
+from the nightly subset, so filtering the subset does not limit the entire run.
+
+The `daily-select-tests` job resolves names for A2, A3, A3-560T, and 950PR&950DT products.
+The `daily_test_cases` input determines how it selects cases.
+
+- **Empty input** uses `.github/workflows/configs/daily_config.yaml` or the
+  inline `daily_config_yaml` override. The resolver checks names against the
+  union of all four platforms in `nightly_config.yaml`, then keeps the platform
+  from the daily list. Verify each name under its intended platform. A name
+  that exists only on another platform can pass this check.
+- **Explicit names** bypass the daily list. A JSON mapping such as
+  `{"a2":["gemma4"]}` checks the name under A2 only. A comma-separated list
+  of names selects every supported platform where each name appears.
+- **Platform shortcuts** also bypass the daily list. `daily-a2` expands to all
+  A2 names and `daily-all` expands to all names across the four platforms.
+  Both include A2's `pr_only` accuracy groups, which a regular A2 dispatch
+  with `test_cases=all` skips.
+
+Each `daily-dispatch-*` job with selected names starts a separate run marked
+`(Daily)` in Actions. The parent sets both `vllm_ascend_branch` and `vllm_ascend_ref` to
+`main`. It reuses the published image (`skip_build_image=true`), but the
+[single-node job](#differences-between-pr-and-scheduled-runs) installs the
+current vLLM Ascend source from `main` because the request ID is nonempty.
+
+Preview the selection from the repository root with Python and PyYAML.
+This prints the selected names and skipped entries without dispatching CI.
+
+```bash
+python3 .github/workflows/scripts/resolve_daily_tests.py \
+  --daily-config .github/workflows/configs/daily_config.yaml \
+  --nightly-config .github/workflows/configs/nightly_config.yaml
+```
+
+To check an explicit selection, append `--test-cases '{"a2":["gemma4"]}'`.
+If a platform is missing, check the resolver warnings for renamed or removed
+cases. A platform with no remaining matches has no downstream run.
+
+### Match a test workflow to its image
+
+The standard test workflows use Ubuntu images. These are the stable tags for
+`main`. A3-560T has its own test workflow and shares the A3 images.
+
+| Actions workflow | File under `.github/workflows/` | Runtime tag | Test tag |
+|------------------|--------------------------------|-------------|----------|
+| `Nightly-A2` | `schedule_nightly_test_a2.yaml` | `nightly-main` | `nightly-ci-main-a2` |
+| `Nightly-A3` | `schedule_nightly_test_a3.yaml` | `nightly-main-a3` | `nightly-ci-main-a3` |
+| `Nightly-A3-560T` | `schedule_nightly_test_a3_560t.yaml` | `nightly-main-a3` | `nightly-ci-main-a3` |
+| `Nightly-310P` | `schedule_nightly_test_310p.yaml` | `nightly-main-310p` | `nightly-ci-main-310p` |
+| `Nightly-A5` | `schedule_nightly_test_a5.yaml` | `nightly-main-a5` | `nightly-ci-main-a5` |
+
+For standard builds on `swr.cn-north-12.myhuaweicloud.com`, runtime images
+use `ascend/vllm-ascend`. The combined workflow publishes a full build for
+each selected chip and OS. Its Ubuntu test images go to both
+`base_image/ascend-ci/vllm-ascend` and `atlas_inference/vllm-ascend`.
+The test workflows pull from the first repository. For openEuler, append
+`-openeuler` to both tags and pull the test image from
+`atlas_inference/vllm-ascend` only.
+
+Full builds publish a second test image tag for each build. Use it to identify
+an earlier image after the stable tag moves. The date is in UTC.
+
+```text
+nightly-ci-<branch>-<target>[-openeuler]-cann<cann_version>-<YYYYMMDD>-r<run_number>
+```
+
+The standalone `nightly_image_build.yaml` workflow uses the `release` build
+type even on `main`. It publishes only the stable Ubuntu arm64 test image
+tag in the CI repository.
+
+### Troubleshoot nightly images
+
+**An image pull fails with `manifest unknown`.**
+
+Check the [repository and tag](#match-a-test-workflow-to-its-image) for the
+branch, OS and architecture. If the test image build cannot pull the runtime,
+rebuild both images. If only the test tag is missing, use `skip_base=true` in
+the combined build after confirming the runtime image is current.
+
+**A test still uses an old dependency or source revision.**
+
+Compare the [image snapshot](#inspecting-image-build-versions) with the
+[dependency pins](./dependency_version_management.md#where-each-pin-lives) on
+the target branch. [Rebuild both images](#rebuild-images-after-a-dependency-change)
+if the source, `requirements.txt` or `requirements-nightly.txt` in the runtime
+is stale. Setting `skip_build_image=false` rebuilds only the test image.
+For a PR or daily run, also check the checkout log for the actual commit.
+The snapshot records the source at image build time.
+
+**Where does the CANN version in a full build's history tag come from?**
+
+`_nightly_image_build.yaml` reads the CANN tag from the `FROM` line in the
+target chip's Dockerfiles. If the version cannot be read, check both the
+Ubuntu and openEuler files. There is no CANN version input to the dispatch.
+
+**A package is missing on Atlas 300I Duo.**
+
+Check `Dockerfile.310p` or `Dockerfile.310p.openEuler` and the shared package
+requirements separately. The Dockerfiles for Atlas 300I Duo omit the chip-specific FLA
+installation used in the other runtime images. Check the installed versions of
+`memcache-hybrid` and `memfabric-hybrid` in the snapshot before diagnosing a
+missing shared dependency.
+
+**An FLA wheel fails to install or a checksum check fails.**
+
+Check the failing branch's Dockerfile for the chip-specific package and
+`FLA_VERSION`. On `main`, pip installs the wheel from the Ascend package index.
+If an older branch runs `sha256sum --check`, verify the release tag and compare
+the downloaded wheel with the published checksum for that chip and CPU
+architecture before updating the pinned digest.
+
 ### Maintenance window
 
 Maintainers can pause PR-triggered commands during a maintenance window by setting
@@ -410,16 +628,20 @@ timeouts — are described in
 ### Inspecting image build versions
 
 The Base and Nightly Dockerfiles save the installed versions in the image and
-print the same snapshot in the build log. Read the saved snapshot without
-starting vLLM or attaching an NPU:
+print the same snapshot in the build log. With access to the CI registry,
+you can inspect the A2 example without starting vLLM or attaching an NPU.
+Use a host that supports the image architecture.
 
 ```bash
-docker run --rm --entrypoint cat <image> /usr/share/vllm-ascend/build-info.json
+image=swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend:nightly-ci-main-a2
+docker pull "$image"
+docker run --rm --entrypoint cat "$image" /usr/share/vllm-ascend/build-info.json
 ```
 
 The snapshot includes CANN, PyTorch, TorchNPU (`framework_pt_adapter`), vLLM,
-vLLM Ascend, Triton Ascend, Mooncake, memfabric, memcache, and FLA NPU. A2,
-A3, and A5 images also report the `flash_attn_npu` version. vLLM and vLLM
+vLLM Ascend, Triton Ascend, Mooncake, memfabric, memcache, and FLA NPU. The
+snapshot also reports the `flash_attn_npu` version for all platforms except
+Atlas 300I Duo. vLLM and vLLM
 Ascend include their source commit SHA alongside the installed version.
 Nightly images include the same fields for AISBench. Each architecture reports
 its own installed versions. Individual fields show their values directly,

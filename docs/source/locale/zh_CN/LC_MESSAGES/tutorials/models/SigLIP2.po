@@ -564,6 +564,6 @@ msgstr ""
 "版本错误](#docker-runtime-glibc-faq) 中描述的容器启动错误。"
 
 msgid ""
-"### Container Start Fails with a Glibc Version Error {: #docker-runtime-"
+"### Container Start Fails with a glibc Version Error {: #docker-runtime-"
 "glibc-faq }"
-msgstr "### 容器启动失败并提示 Glibc 版本错误 {: #docker-runtime-glibc-faq }"
+msgstr "### 容器启动失败并报 glibc 版本错误 {: #docker-runtime-glibc-faq }"

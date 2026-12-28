@@ -48,6 +48,8 @@ def make_request(
     return SimpleNamespace(
         request_id=request_id,
         num_prompt_tokens=prompt_len,
+        num_tokens=prompt_len + num_output_tokens,
+        arrival_time=1.0,
         num_computed_tokens=computed,
         status=status,
         num_output_tokens=num_output_tokens,
@@ -65,6 +67,22 @@ def test_installs_queue_on_empty_fcfs_scheduler():
 
     assert isinstance(queue, ShortRequestFirstRequestQueue)
     assert scheduler.waiting is queue
+
+
+@pytest.mark.parametrize("policy,window,expected", [("sjf", 3, 0), ("fcfs", 3, 3), ("sjf", 0, 0)])
+def test_cache_aware_admission_window(policy, window, expected):
+    scheduler = make_scheduler()
+    scheduler.cache_aware_window = window
+    scheduler.cache_config = SimpleNamespace(enable_prefix_caching=True)
+
+    with patch("vllm_ascend.core.short_request_first_scheduler.logger.warning") as warning:
+        install_short_request_first_waiting_queue(
+            scheduler, threshold=256, long_max_wait_ms=100, short_queue_policy=policy
+        )
+
+    assert scheduler.cache_aware_window == expected
+    assert scheduler.cache_config.enable_prefix_caching
+    assert warning.called == (window != expected)
 
 
 def test_install_is_idempotent():
@@ -108,8 +126,8 @@ def test_rejects_installation_after_request_admission():
         )
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_async_scheduler_only_installs_queue_when_enabled(enabled):
+@pytest.mark.parametrize("enabled,policy", [(False, "sjf"), (True, "fcfs"), (True, "sjf")])
+def test_async_scheduler_only_installs_queue_when_enabled(enabled, policy):
     vllm_config = SimpleNamespace()
     ascend_config = SimpleNamespace(
         scheduler_config=SimpleNamespace(
@@ -117,6 +135,7 @@ def test_async_scheduler_only_installs_queue_when_enabled(enabled):
                 enabled=enabled,
                 threshold=256,
                 long_max_wait_ms=0.0,
+                short_queue_policy=policy,
             )
         )
     )
@@ -133,6 +152,9 @@ def test_async_scheduler_only_installs_queue_when_enabled(enabled):
         scheduler = ShortRequestFirstAsyncScheduler(vllm_config=vllm_config)
 
     assert isinstance(scheduler.waiting, ShortRequestFirstRequestQueue) is enabled
+    scheduler.waiting.add_request(make_request("first", 32))
+    scheduler.waiting.add_request(make_request("tiny", 4))
+    assert scheduler.waiting.pop_request().request_id == ("tiny" if enabled and policy == "sjf" else "first")
 
 
 @pytest.mark.parametrize(

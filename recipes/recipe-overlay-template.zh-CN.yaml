@@ -49,7 +49,9 @@
 # 已有 supported_hardware 白名单时才追加硬件。
 # 原变体未限定硬件时，删去这一行。
 # 若原 tp 是标量，请用 C02 的预设指定 TP，保留原字段类型。
-# default_variant 按硬件选择初始变体。
+# supported_variants 只限制列出的硬件，只有一个变体时自动选中该变体。
+# 新增变体时，同步更新对应硬件的列表并用 default_variant 指定默认变体。
+# 预设中的 variants 必须是该列表的子集。未列出的硬件沿用原有选择规则。
 # hardware_opt_in_features 列出的特性默认关闭，用户可手动开启。
 # 删去基础配方没有的特性。
 # 提示仅在三个条件同时满足时显示。
@@ -59,9 +61,9 @@ meta:
   hardware:
     ascend_910b: supported
     ascend_910c: supported
-  default_variant:
-    ascend_910b: default
-    ascend_910c: default
+  supported_variants:
+    ascend_910b: [default]
+    ascend_910c: [default]
 
 variants:
   default:
@@ -162,6 +164,13 @@ guide_sections:
 # 将下方字段合入 B04 的 W4A8 变体。
 # docker_shm_size 和 docker_ipc 仅放在精确硬件 ID 下，每种硬件二选一。
 # host 模式共享宿主机 IPC 命名空间，使用前确认环境允许。
+# 在精确的 Ascend 硬件 ID 下只声明模型所需的额外资源。
+# 仅在宿主机提供专用回环设备时使用 docker_devices: [/dev/loop0]。
+# docker_volumes: [/etc/hccn.conf] 将该文件只读挂载到所有工作容器。
+# docker_pd_volumes: [/etc/hixlep] 只为 PD 工作容器及池化部署增加挂载。
+# 如果只有一个 KV 池预设需要某项挂载，请在该预设的 pd_launch.container.volumes 中配置。
+# 宿主机允许时，可用 docker_memlock: unlimited 解除锁页内存限制。
+# 可用路径及硬件默认挂载见 vllm-project/recipes 的 SCHEMA.md。
 # BEGIN A04
 # variants:
 #   ascend_w4a8:
@@ -1754,7 +1763,7 @@ guide_sections:
 # 在宿主机上设置 HOST_PD 和绝对路径 MEMCACHE_CONFIG_DIR。
 # 默认的 pool_mode=existing 会检查已有配置文件与服务端点。
 # 使用 pool_mode=new 时选择新目录，核实镜像内的模板和各角色传输参数。
-# 每份文件都指定了 memcache_template，Pool Config 可展示对应的 INI 覆盖项。
+# 每份文件都指定了 memcache_template，Pool Config 可展示对应的 INI 覆盖项（MemCache 1.5 已统一为 mmc.conf 模板）。
 # 提供完整 INI 时将 memcache_template 设为 false。
 # 本例使用 DRAM，保持 SSD 存储关闭。
 # 本地权重场景中，将 WEIGHTS_DIR 设为 example-checkpoint 目录的父目录。
@@ -1795,7 +1804,7 @@ guide_sections:
 #         - id: meta
 #           host: pd
 #           path: "$MEMCACHE_CONFIG_DIR/mmc-meta.conf"
-#           memcache_template: mmc-meta.conf
+#           memcache_template: mmc.conf
 #           text: |
 #             ock.mmc.meta_service_url = tcp://$HOST_PD:5000
 #             ock.mmc.meta_service.config_store_url = tcp://$HOST_PD:6000
@@ -1803,9 +1812,10 @@ guide_sections:
 #         - id: local-p
 #           roles: [prefill]
 #           path: "$MEMCACHE_CONFIG_DIR/p.conf"
-#           memcache_template: mmc-local.conf
+#           memcache_template: mmc.conf
 #           text: |
 #             ock.mmc.meta_service_url = tcp://$HOST_PD:5000
+#             ock.mmc.meta_service.config_store_url = tcp://$HOST_PD:6000
 #             ock.mmc.local_service.config_store_url = tcp://$HOST_PD:6000
 #             ock.mmc.local_service.hcom_url = tcp://$HOST_PD:27000
 #             ock.mmc.local_service.protocol = device_rdma
@@ -1814,9 +1824,10 @@ guide_sections:
 #         - id: local-d
 #           roles: [decode]
 #           path: "$MEMCACHE_CONFIG_DIR/d.conf"
-#           memcache_template: mmc-local.conf
+#           memcache_template: mmc.conf
 #           text: |
 #             ock.mmc.meta_service_url = tcp://$HOST_PD:5000
+#             ock.mmc.meta_service.config_store_url = tcp://$HOST_PD:6000
 #             ock.mmc.local_service.config_store_url = tcp://$HOST_PD:6000
 #             ock.mmc.local_service.hcom_url = tcp://$HOST_PD:28000
 #             ock.mmc.local_service.protocol = device_rdma
@@ -2187,9 +2198,10 @@ guide_sections:
 #       pool_config:
 #         - id: client
 #           path: "$MEMCACHE_CONFIG_DIR/client.conf"
-#           memcache_template: mmc-local.conf
+#           memcache_template: mmc.conf
 #           text: |
 #             ock.mmc.meta_service_url = tcp://$HOST_PD:5000
+#             ock.mmc.meta_service.config_store_url = tcp://$HOST_PD:6000
 #             ock.mmc.local_service.config_store_url = tcp://$HOST_PD:6000
 #             ock.mmc.local_service.protocol = device_sdma
 #             ock.mmc.local_service.dram.size = 0GB
@@ -2197,9 +2209,10 @@ guide_sections:
 #             ock.mmc.local_service.storage.enabled = false
 #         - id: provider
 #           path: "$MEMCACHE_CONFIG_DIR/provider.conf"
-#           memcache_template: mmc-local.conf
+#           memcache_template: mmc.conf
 #           text: |
 #             ock.mmc.meta_service_url = tcp://$HOST_PD:5000
+#             ock.mmc.meta_service.config_store_url = tcp://$HOST_PD:6000
 #             ock.mmc.local_service.config_store_url = tcp://$HOST_PD:6000
 #             ock.mmc.local_service.protocol = device_sdma
 #             ock.mmc.local_service.dram.size = 1GB
