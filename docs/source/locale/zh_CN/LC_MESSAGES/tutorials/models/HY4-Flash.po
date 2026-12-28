@@ -310,8 +310,10 @@ msgstr ""
 msgid "The single-node and PD Decode commands use `FULL_DECODE_ONLY`. The PD Decode command sets capture sizes up to 128 requests and a 768-token limit."
 msgstr "单节点和 PD Decode 命令均使用 `FULL_DECODE_ONLY`。PD Decode 命令将图捕获大小设置为最多 128 个请求，token 上限为 768。"
 
-msgid "Set `MODEL_PATH`, `PREFILL_HOST_IP`, and `DECODE_HOST_IP` for the serving environment. The runtime must include MemFabric and device URMA support."
-msgstr "为服务环境设置 `MODEL_PATH`、`PREFILL_HOST_IP` 和 `DECODE_HOST_IP`。运行环境必须包含 MemFabric 并支持 device URMA。"
+msgid ""
+"Set `MODEL_PATH`, `VLLM_PATH`, and `VLLM_ASCEND_PATH` for the serving "
+"environment."
+msgstr "为服务环境设置 `MODEL_PATH`、`VLLM_PATH` 和 `VLLM_ASCEND_PATH`。"
 
 msgid ""
 "Both roles use the same FP8 checkpoint, which vLLM detects from "

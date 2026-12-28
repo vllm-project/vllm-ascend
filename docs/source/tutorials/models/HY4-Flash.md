@@ -183,7 +183,7 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
 
 === "950DT products"
 
-    Set `MODEL_PATH`, `PREFILL_HOST_IP`, and `DECODE_HOST_IP` for the serving environment. The runtime must include MemFabric and device URMA support.
+    Set `MODEL_PATH`, `VLLM_PATH`, and `VLLM_ASCEND_PATH` for the serving environment.
 
     The following configuration uses two hosts for 1P1D. Prefill runs four DP ranks on host P and Decode runs eight DP ranks on host D, both with TP1, so both roles expose one API endpoint per rank. Prefill runs in eager mode; Decode uses shared Engram tables, FULL decode graphs, and five-token DFly. KV cache is transferred from Prefill to Decode through `MooncakeConnectorV2` over MemFabric, and the MindIE Motor Coordinator serves the OpenAI-compatible endpoint on port `18085`. HIXL 9.1.0 or later discovers the UB endpoints automatically; `ASCEND_LOCAL_COMM_RES` in both scripts selects this mode.
 
