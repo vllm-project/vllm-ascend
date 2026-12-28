@@ -66,3 +66,15 @@ entries:
       BigTensorLoader now publishes a snapshot in one step, so engines that
       save the same rank into one snapshot directory can no longer pair a
       manifest with a snapshot written by another engine.
+  - category: bugfix
+    text: >-
+      With `--load-format bigtensorloader`, a rank whose own snapshot
+      restore failed now loads from the checkpoint like its peers instead of
+      aborting startup before the fresh load could begin.
+  - category: bugfix
+    text: >-
+      With `--load-format bigtensorloader`, a snapshot that cannot encode
+      every tensor slot (a dictionary key that cannot be serialized) is no
+      longer published, so those models keep loading from the checkpoint
+      instead of restoring a snapshot that silently serves the fresh-load
+      values of the dropped slots.

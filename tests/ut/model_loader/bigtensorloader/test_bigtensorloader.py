@@ -226,6 +226,17 @@ class TestPublishedSnapshotIsReplacedAtomically(_SnapshotTestCase):
             json.dump({"blob": os.path.join("..", "0.snapshot")}, f)
         self.assertFalse(self._finds_snapshot(_model_config(self.weights)))
 
+    def test_manifest_with_an_invalid_blob_field_counts_as_no_snapshot(self):
+        # An invalid manifest must read as "no snapshot" -- a rank that
+        # crashed on it would skip the group-wide decision and leave its
+        # peers inside the collective.
+        for blob in (123, ["0.snapshot"], {"name": "0.snapshot"}):
+            with self.subTest(blob=blob):
+                with open(self.manifest_path, "w") as f:
+                    json.dump({"blob": blob}, f)
+                self._write(self.legacy_blob, b"weights")
+                self.assertFalse(self._finds_snapshot(_model_config(self.weights)))
+
     def test_unreadable_manifest_counts_as_no_snapshot(self):
         self._write(self.manifest_path, b'{"tensors": ')
         self._write(self.legacy_blob, b"weights")
@@ -260,11 +271,13 @@ class TestLoadPathIsChosenByTheWholeEngine(_SnapshotTestCase):
         # Every rank has its snapshot files, so the existence check passes on all.
         self._save_placeholder_snapshot(_model_config(self.weights))
 
-    def _load_model(self, local_restore_fails: bool, peer_flags: list[int]):
+    def _load_model(self, local_restore_fails: bool, peer_flags: list[int], save_manifest: dict | None = None):
         """Run ``load_model`` as one rank among simulated peers.
 
         ``peer_flags`` is the peers' answer to each collective in call order:
         first "my snapshot files exist", then "my restore succeeded".
+        ``save_manifest`` is the manifest ``save_snapshot`` reports on the
+        fresh path (an empty manifest by default).
         """
         created: list[torch.nn.Module] = []
         offload_closes: list[Mock] = []
@@ -292,8 +305,8 @@ class TestLoadPathIsChosenByTheWholeEngine(_SnapshotTestCase):
             patch.object(bigtensorloader_module, "process_weights_after_loading"),
             patch.object(self.loader, "restore_snapshot", restore),
             patch.object(self.loader, "load_weights") as load_weights,
-            patch.object(self.loader, "save_snapshot", return_value=(0, {})),
-            patch.object(self.loader, "_make_snapshot_writer"),
+            patch.object(self.loader, "save_snapshot", return_value=(0, save_manifest or {})),
+            patch.object(self.loader, "_make_snapshot_writer") as make_writer,
             patch("torch.distributed.is_initialized", return_value=True),
             patch("torch.distributed.get_world_size", return_value=1),
             patch("torch.distributed.get_rank", return_value=0),
@@ -301,7 +314,7 @@ class TestLoadPathIsChosenByTheWholeEngine(_SnapshotTestCase):
             patch("torch.distributed.all_reduce", fake_all_reduce),
         ):
             returned = self.loader.load_model(self.vllm_config, _model_config(self.weights))
-        return returned, created, load_weights.called, offload_closes
+        return returned, created, load_weights.called, offload_closes, make_writer.return_value
 
     def test_every_rank_takes_the_fresh_path_when_one_restore_fails(self):
         # (this rank's restore fails, peers' flags, this rank's restored model is returned)
@@ -312,7 +325,7 @@ class TestLoadPathIsChosenByTheWholeEngine(_SnapshotTestCase):
         ]
         for local_restore_fails, peer_flags, expect_restored in cases:
             with self.subTest(local_restore_fails=local_restore_fails, peer_flags=peer_flags):
-                model, created, fresh_path_taken, _ = self._load_model(local_restore_fails, peer_flags)
+                model, created, fresh_path_taken, _, _ = self._load_model(local_restore_fails, peer_flags)
                 self.assertEqual(len(created), 1 if expect_restored else 2)
                 self.assertIs(model, created[0] if expect_restored else created[1])
                 self.assertEqual(fresh_path_taken, not expect_restored)
@@ -325,13 +338,25 @@ class TestLoadPathIsChosenByTheWholeEngine(_SnapshotTestCase):
         ]
         for local_restore_fails, peer_flags in cases:
             with self.subTest(local_restore_fails=local_restore_fails):
-                _, _, _, offload_closes = self._load_model(local_restore_fails, peer_flags)
+                _, _, _, offload_closes, _ = self._load_model(local_restore_fails, peer_flags)
                 # The abandoned model closes its tables once; the model that
                 # is returned keeps them.
                 self.assertEqual([close.call_count for close in offload_closes], [1, 0])
 
-        _, _, _, offload_closes = self._load_model(False, [1, 1])
+        _, _, _, offload_closes, _ = self._load_model(False, [1, 1])
         self.assertEqual([close.call_count for close in offload_closes], [0])
+
+    def test_a_snapshot_that_dropped_unencodable_slots_is_not_published(self):
+        # Restore would serve the fresh-load values of the dropped slots, so
+        # the load path aborts the writer instead of publishing the manifest.
+        _, _, _, _, writer = self._load_model(False, [1, 0], save_manifest={"unencodable_slots": 3})
+        writer.abort.assert_called_once()
+        writer.finish.assert_not_called()
+
+    def test_a_snapshot_without_dropped_slots_is_published(self):
+        _, _, _, _, writer = self._load_model(False, [1, 0], save_manifest={})
+        writer.abort.assert_not_called()
+        writer.finish.assert_called_once()
 
 
 class TestSaveSnapshotKeepsSlotsWhoseNamesCollide(_SnapshotTestCase):
@@ -344,6 +369,16 @@ class TestSaveSnapshotKeepsSlotsWhoseNamesCollide(_SnapshotTestCase):
         slots = [e for e in manifest["tensors"].values() if e.get("attr") == "tables"]
         self.assertEqual(len(slots), 2)
         self.assertNotEqual(slots[0]["path"], slots[1]["path"])
+
+    def test_slots_under_unencodable_keys_mark_the_manifest_unpublishable(self):
+        model = torch.nn.Module()
+        model.tables = {object(): torch.ones(2)}
+        with _single_rank():
+            _, manifest = self.loader.save_snapshot(model)
+
+        self.assertEqual(manifest["unencodable_slots"], 1)
+        slots = [e for e in manifest["tensors"].values() if e.get("attr") == "tables"]
+        self.assertEqual(len(slots), 0)
 
 
 if __name__ == "__main__":

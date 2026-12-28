@@ -498,9 +498,18 @@ class BigTensorLoader(BigTensorDefaultLoader):
         try:
             with open(manifest_path) as f:
                 manifest = json.load(f)
-            return isinstance(manifest, dict) and os.path.exists(self._snapshot_blob_path(manifest_path, manifest))
-        except (OSError, ValueError):
-            # No manifest, or one that is unreadable or not JSON.
+            return (
+                isinstance(manifest, dict)
+                # A manifest that dropped unencodable slots is not restorable;
+                # its keys are served by a fresh load instead.
+                and not manifest.get("unencodable_slots")
+                and os.path.exists(self._snapshot_blob_path(manifest_path, manifest))
+            )
+        except (OSError, ValueError, TypeError, RuntimeError):
+            # No manifest, or one that is unreadable, not JSON, or names a
+            # blob that is not a plain file name in its own directory. A rank
+            # with such a snapshot still joins the group-wide decision below
+            # instead of exiting before the collective.
             return False
 
     @staticmethod
@@ -512,9 +521,10 @@ class BigTensorLoader(BigTensorDefaultLoader):
         """
         stem = os.path.basename(manifest_path)[: -len(".json")]
         name = manifest.get("blob") or f"{stem}.snapshot"
-        if os.path.basename(name) != name:
+        if not isinstance(name, str) or os.path.basename(name) != name:
             raise RuntimeError(
-                f"snapshot restore: manifest {manifest_path} names blob {name!r} outside its own directory; "
+                f"snapshot restore: manifest {manifest_path} names blob {name!r}, "
+                f"which is not a plain file name in its own directory; "
                 f"the snapshot is invalid and will be regenerated from a fresh load."
             )
         return os.path.join(os.path.dirname(manifest_path), name)
@@ -890,6 +900,11 @@ class BigTensorLoader(BigTensorDefaultLoader):
             "removed_params": removed_params or [],
             "scalar_attrs": scalar_attrs or {},
         }
+        if skipped_keys:
+            # Slots the walker cannot address keep their fresh-load value after
+            # a restore, so a manifest that dropped them must never be
+            # published as restorable; save's caller aborts the publish.
+            manifest["unencodable_slots"] = len(skipped_keys)
         n_spot = sum(1 for e in entries.values() if "sha256" in e)
         if skipped_host_bytes:
             logger.info(
@@ -2004,9 +2019,11 @@ class BigTensorLoader(BigTensorDefaultLoader):
                 return model.eval()
 
             # A peer failed, so this rank's restored model is abandoned too.
-            assert model is not None
-            self._release_abandoned_model(vllm_config, model, offload_owners, context_baseline, target_device)
-            model = None
+            # Its own restore already failed, its model is released above and
+            # must fall through to the fresh path instead of asserting here.
+            if model is not None:
+                self._release_abandoned_model(vllm_config, model, offload_owners, context_baseline, target_device)
+                model = None
             # fall through to the fresh path below
 
         with set_default_torch_dtype(model_config.dtype):
@@ -2038,8 +2055,23 @@ class BigTensorLoader(BigTensorDefaultLoader):
                     except BaseException:
                         writer.abort()
                         raise
-                    writer.finish(manifest)
-                    logger.info("snapshot save dispatched to background thread; startup continues without waiting")
+                    if manifest.get("unencodable_slots"):
+                        # A restore would silently serve the fresh-load values
+                        # of the dropped slots: refuse to publish, keep starting
+                        # from the checkpoint until the keys become encodable.
+                        writer.abort(
+                            "tensor slots under unencodable dict keys were dropped; "
+                            "publishing would let a later restore serve stale fresh-load values"
+                        )
+                        logger.warning(
+                            "bigtensorloader: snapshot not published because %d tensor slot(s) "
+                            "sit under dict keys that cannot be encoded; every start re-loads "
+                            "and re-processes from the checkpoint",
+                            manifest["unencodable_slots"],
+                        )
+                    else:
+                        writer.finish(manifest)
+                        logger.info("snapshot save dispatched to background thread; startup continues without waiting")
                 except Exception:
                     logger.exception(
                         "bigtensorloader: snapshot save FAILED; continuing with the freshly loaded model. "
