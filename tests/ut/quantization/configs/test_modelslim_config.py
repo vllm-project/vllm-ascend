@@ -884,6 +884,13 @@ class TestGetRotationPath(TestBase):
 
 
 class TestApplyVllmMapper(TestBase):
+    def test_repeated_rename_mapper_does_not_remap_expert_keys(self):
+        config = AscendModelSlimConfig({"expert.weight": "W4A8"})
+        mapper = WeightsMapper(orig_to_new_prefix={"": "model."})
+        config.apply_vllm_mapper(mapper.get_rename_mapper())
+        config.apply_vllm_mapper(mapper.get_rename_mapper())
+        self.assertEqual(config.quant_description, {"model.expert.weight": "W4A8"})
+
     def test_apply_mapper_with_populated_quant_description(self):
         config = AscendModelSlimConfig({"old_key.weight": "INT8"})
         mock_mapper = MagicMock()

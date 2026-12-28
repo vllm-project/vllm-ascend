@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
-"""Level-2 sleep discards parameters and reload restores the output."""
+"""Verify reload and live weight preservation across sleep transitions."""
 
 from __future__ import annotations
 
@@ -81,3 +81,53 @@ def test_level2_discard_reload_restores_output():
 def test_level2_discard_and_weight_refresh_restore_c8_v_scale():
     """Level-2 discard restores C8_MXFP kv_cache[3] before reload, and refresh updates subsequent wakes."""
     run_in_spawned_process(run_level2_discard_and_refresh)
+
+
+@torch.inference_mode()
+def _checkpoint_marker(worker, update=False):
+    # A reload from disk would lose this in-place update. Use one scalar
+    # in an unused embedding row so the prompt remains unchanged.
+    weight = worker.get_model().model.embed_tokens.weight
+    if update:
+        weight[0, 0].fill_(1 if float(weight[0, 0].cpu()) != 1 else -1)
+    return os.getpid(), float(weight[0, 0].cpu())
+
+
+def test_checkpoint_sleep_restarts_workers_and_preserves_only_level1_updates():
+    llm = LLM(
+        model=MODEL_NAME,
+        dtype="bfloat16",
+        max_model_len=128,
+        max_num_seqs=1,
+        gpu_memory_utilization=0.3,
+        enable_sleep_mode=True,
+        enforce_eager=True,
+        distributed_executor_backend="vllm_ascend.device_allocator.checkpoint_executor.NPUCheckpointExecutor",
+        additional_config={"weight_nz_mode": 0, "rl_config": {"enabled": True, "sleep_mode_extra_cleanup": True}},
+    )
+    sampling = SamplingParams(temperature=0, max_tokens=8)
+    prompt = "The capital of France is"
+    golden = llm.generate([prompt], sampling)[0].outputs[0].token_ids
+    original_pid, original = llm.collective_rpc(_checkpoint_marker)[0]
+    llm.sleep(level=0)
+    llm.release_kv_cache_memory()
+    assert llm.wake_up(tags=["kv_cache"])
+    assert llm.collective_rpc(_checkpoint_marker)[0] == (original_pid, original)
+
+    _, updated = llm.collective_rpc(_checkpoint_marker, args=(True,))[0]
+    assert updated != original
+    updated_golden = llm.generate([prompt], sampling)[0].outputs[0].token_ids
+
+    llm.sleep(level=1)
+    assert llm.llm_engine.is_sleeping()
+    assert llm.wake_up()
+    new_pid, restored = llm.collective_rpc(_checkpoint_marker)[0]
+    assert new_pid != original_pid and restored == updated
+    assert llm.generate([prompt], sampling)[0].outputs[0].token_ids == updated_golden
+
+    llm.sleep(level=2)
+    assert not llm.wake_up(tags=["weights"])
+    last_pid, reloaded = llm.collective_rpc(_checkpoint_marker)[0]
+    assert last_pid != new_pid and reloaded == original
+    assert llm.wake_up(tags=["kv_cache"])
+    assert llm.generate([prompt], sampling)[0].outputs[0].token_ids == golden

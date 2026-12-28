@@ -385,6 +385,12 @@ class HardwareProfile:
     # First row count where the integrated Qwen4Exp HC gate-mix wrapper is
     # faster than the one-row kernel on this hardware family.
     qwen4exp_hc_gate_mix_row_block_min_rows: int = 2048
+    # Trigger normal-page reclamation after unmapping checkpoint storage.
+    requires_checkpoint_page_reclaim: bool = False
+    # Worker imports and ModelSlim metadata preparation leave HBM untouched.
+    supports_checkpoint_preload: bool = False
+    # Prefer a shared mapping as the host source for Level 1 H2D copies.
+    prefers_shared_checkpoint_restore: bool = False
 
     def supports(self, capability: HardwareCapability) -> bool:
         """Return whether the exact documented ``capability`` contract is available."""
@@ -503,6 +509,8 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
         ),
         AscendDeviceType.A3: HardwareProfile(
             _device_type=AscendDeviceType.A3,
+            requires_checkpoint_page_reclaim=True,
+            supports_checkpoint_preload=True,
             flash_attn_npu_3_models=frozenset(
                 {FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN, FlashAttentionNpu3Model.QWEN3}
             ),
@@ -558,6 +566,8 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
         ),
         AscendDeviceType.A5: HardwareProfile(
             _device_type=AscendDeviceType.A5,
+            supports_checkpoint_preload=True,
+            prefers_shared_checkpoint_restore=True,
             # A5 uses CANN flash_attn by default. Step5 temporarily uses the
             # ecosystem FA3 operator because CANN flash_attn does not support it.
             # TODO: Route Step5 back to CANN flash_attn and remove this exception
