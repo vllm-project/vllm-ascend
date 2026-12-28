@@ -74,11 +74,15 @@ def prepare_request_slots(metadata, input_batch, slots, *, eager=False, seeded_r
     # Adaptive verification can distribute a partial draft budget differently
     # on device. Right-align each request in its scheduled width, once per step.
     query_rows = ()
-    drafts = getattr(input_batch, "num_draft_tokens_per_req", None)
-    if eager and drafts is not None and 0 < input_batch.num_draft_tokens < int(drafts.sum()):
+    progress = tuple(map(int, input_batch.num_computed_prefill_tokens_np[:count])) if eager else ()
+    drafts = getattr(input_batch, "num_draft_tokens_per_req", None) if eager else None
+    if drafts is not None and 0 < input_batch.num_draft_tokens < drafts.sum():
         starts = input_batch.query_start_loc.long()
         rows = []
+        # Only verification requests (the leading rows) can move.
         for i, width in enumerate(input_batch.num_scheduled_tokens[:count]):
+            if not drafts[i]:
+                break
             size = min(int(width), input_batch.num_tokens)
             token = starts[i + 1 : i + 2] + torch.arange(-size, 0, device=starts.device)
             # Distinct indices even for leading padding. Masked writes preserve
@@ -97,19 +101,15 @@ def prepare_request_slots(metadata, input_batch, slots, *, eager=False, seeded_r
                 prefill[i] or req not in seeded_requests for i, req in enumerate(input_batch.req_ids)
             ) + (False,) * (batch - count)
             if eager:
-                meta.flashmla_seq_lens = input_batch.seq_lens[:count]
+                # The builder already bound flashmla_seq_lens and query_start_loc_device.
+                # Prompt progress is exact. Decode lengths on the host are only bounds.
                 meta.prefill_reqs = prefill
-                meta.eager_decode_lens = meta.flashmla_seq_lens
+                meta.eager_prompt_tokens_cpu = progress
                 meta.eager_query_rows = query_rows
-                if query_rows:
-                    meta.query_start_loc_device = input_batch.query_start_loc
-                # Prompt progress is exact before generation. Decode entries
-                # remain allocation bounds only, never valid KV positions.
                 if any(prefill):
-                    progress = input_batch.num_computed_prefill_tokens_np
-                    starts = meta.query_start_loc
+                    loc = meta.query_start_loc
                     meta.seq_lens = tuple(
-                        int(progress[i]) + starts[i + 1] - starts[i] if prefill[i] else bound
+                        progress[i] + loc[i + 1] - loc[i] if prefill[i] else bound
                         for i, bound in enumerate(meta.seq_lens)
                     )
 
@@ -232,7 +232,9 @@ def seed_cache(layer, cache, meta, block_size):
     if plan is None:
         queries = tuple(b - a for a, b in zip(meta.query_start_loc, meta.query_start_loc[1:]))
         adaptive = getattr(meta, "eager_query_rows", ())
-        counts = tuple(layer.window if cold or adaptive else min(q, layer.window) for cold, q in zip(seed, queries))
+        if adaptive:
+            queries = tuple(ids.numel() for ids, _ in adaptive) + queries[len(adaptive) :]
+        counts = tuple(layer.window if cold else min(q, layer.window) for cold, q in zip(seed, queries))
         width = max(counts, default=0)
         if not width:
             return

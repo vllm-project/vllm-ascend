@@ -6,7 +6,7 @@ import ast
 import runpy
 import sys
 import unittest
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
@@ -15,10 +15,27 @@ import numpy as np
 import pytest
 import torch
 from torch.nn.functional import pad
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from tests.ut.attention.test_flashmla_dcp import runtime
 
 ROOT = Path(__file__).resolve().parents[3]
+
+
+class _NoScalarReads(TorchDispatchMode):
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        # Includes Python if, min/max and integer indexing with a device scalar.
+        if func is torch.ops.aten._local_scalar_dense.default:
+            raise AssertionError("unexpected scalar read")
+        return func(*args, **(kwargs or {}))
+
+
+@contextmanager
+def _no_host_reads():
+    with pytest.MonkeyPatch.context() as patch, _NoScalarReads():
+        for name in ("cpu", "numpy", "tolist"):
+            patch.setattr(torch.Tensor, name, Mock(side_effect=AssertionError(f"unexpected {name}")))
+        yield
 
 
 def _module(monkeypatch, name, **attrs):
@@ -436,8 +453,7 @@ class TestHY4FlashMLA(unittest.TestCase):
         # A prompt chunk ends at the completed prefix plus the query width.
         meta.prefill_reqs = (True,)
         batch.num_computed_prefill_tokens_np = [884]
-        with self.patch.context() as patch:
-            patch.setattr(torch.Tensor, "cpu", Mock(side_effect=AssertionError("unexpected D2H")))
+        with _no_host_reads():
             model.prepare_attn(batch, mode.NONE)
         self.assertEqual(meta.seq_lens, (890,))
         self.assertEqual(meta.flashmla_seed_reqs, (True,))
@@ -507,9 +523,10 @@ class TestHY4FlashMLA(unittest.TestCase):
                 )
                 layer.topk_snapshot = torch.full((16, 8), -1, dtype=torch.int32)
                 out = torch.full((16, 1024), -2.0, dtype=query.dtype)
-                with self.patch.context() as patch:
-                    for name in ("cpu", "numpy", "tolist", "item", "__bool__", "__int__", "__index__"):
-                        patch.setattr(torch.Tensor, name, Mock(side_effect=AssertionError(f"unexpected {name}")))
+                # FlashMetadataBuilder already supplies both NPU views.
+                meta.flashmla_seq_lens = batch.seq_lens
+                meta.query_start_loc_device = batch.query_start_loc
+                with _no_host_reads():
                     self.api.prepare_request_slots(
                         {"a": meta, "b": meta}, batch, torch.empty(3, dtype=torch.int32), eager=True
                     )
@@ -517,7 +534,7 @@ class TestHY4FlashMLA(unittest.TestCase):
                         if not prefill[i]:
                             attend(layer, meta, i, bound, cache, 64, query, None, out, None, None, 1)
                 self.assertIsNone(meta.decode_seq_lens)
-                self.assertEqual(meta.eager_decode_lens.data_ptr(), batch.seq_lens.data_ptr())
+                self.assertIs(meta.flashmla_seq_lens, batch.seq_lens)
                 expected = torch.full_like(out, -2.0)
                 snapshot = torch.full_like(layer.topk_snapshot, -1)
                 for i, (lo, hi) in enumerate(zip(actual, actual[1:])):
@@ -533,6 +550,48 @@ class TestHY4FlashMLA(unittest.TestCase):
                     expected[lo:hi] = context.flatten(1)
                 torch.testing.assert_close(out, expected, rtol=0, atol=0)
                 torch.testing.assert_close(layer.topk_snapshot, snapshot)
+
+    def test_q1_compact_result_follows_device_length_at_2048(self):
+        backend = "vllm_ascend/models/hy_v4_flash/attention_backend.py"
+        q = torch.zeros(1, 32, 576, dtype=torch.bfloat16)
+        out = torch.empty(1, 32, 512, dtype=q.dtype)
+        compact = Mock(return_value=torch.full_like(out, 2))
+        dense = Mock(return_value=torch.full_like(out, 1))
+        scope = {
+            "torch": torch,
+            "_can_gather_decode_rows": lambda *_: False,
+            "_compact_c8_context": compact,
+            "mla_context": dense,
+            "_head_bmm": lambda x, _: x,
+        }
+        for name in ("_attend_decode_request", "_can_use_single_query_compact_c8", "_dense_decode_candidates"):
+            _top_level_function(backend, name, scope)
+        layer = SimpleNamespace(
+            use_pd_decode=True,
+            native_decode_attention=True,
+            use_fp8_cache=True,
+            max_model_len=4096,
+            indexer=SimpleNamespace(ratio=4, budget=511),
+            incremental_index_pool=False,
+            decode_index_scales=None,
+            learnable_sink_param=torch.zeros(32),
+            scale=1,
+            _gather_attention_rows=Mock(),
+            topk_snapshot=torch.empty(1, 2048, dtype=torch.long),
+        )
+        meta = self.metadata([2048], 1, [0])
+        meta.precise_decode_reqs = (True,)
+        for bound, end, prefix in ((2047, 2047, 100), (2048, 2043, 100), (2048, 2048, 100), (2048, 2048, 2047)):
+            with self.subTest(bound=bound, end=end, prefix=prefix):
+                meta.eager_prompt_tokens_cpu = (prefix,)
+                meta.flashmla_seq_lens.fill_(end)
+                layer.topk_snapshot.fill_(-1)
+                with _no_host_reads():
+                    scope["_attend_decode_request"](layer, meta, 0, bound, None, 64, q, None, out, None, None, 1)
+                self.assertTrue(torch.all(out == (2 if end >= 2048 else 1)))
+                self.assertEqual(layer.topk_snapshot.max().item(), end - 1)
+        self.assertEqual(dense.call_count, 3)
+        self.assertEqual(compact.call_count, 3)
 
     def test_device_lengths_bound_both_indexpool_reads_and_writes(self):
         backend = "vllm_ascend/models/hy_v4_flash/attention_backend.py"
@@ -552,9 +611,7 @@ class TestHY4FlashMLA(unittest.TestCase):
         )
         # The scheduled upper bound would allow four groups. Only two are valid.
         end = torch.tensor([11])
-        with self.patch.context() as patch:
-            for name in ("cpu", "numpy", "tolist", "item", "__bool__", "__int__", "__index__"):
-                patch.setattr(torch.Tensor, name, Mock(side_effect=AssertionError(f"unexpected {name}")))
+        with _no_host_reads():
             scope["_update_decode_pool"](layer, cache, table, 64, end, 6, 1, history_len=end - 6)
             pool = scope["_read_decode_pool"](layer, cache, table, 64, 16, 1, full_graph=False, device_end=end)
         self.assertEqual(pool.shape, (4, 128))
@@ -595,14 +652,15 @@ class TestHY4FlashMLA(unittest.TestCase):
             scale=1,
         )
         meta = self.metadata([17], 6, [0])
-        meta.flashmla_seed_reqs = (True,)
-        meta.eager_decode_lens = torch.tensor([12])
+        meta.eager_prompt_tokens_cpu = (6,)
+        meta.flashmla_seq_lens = torch.tensor([12])
         meta.slot_mapping[-1] = -1
         q = torch.randn(6, 8)
         select.return_value = torch.arange(48).view(1, 6, 8)
         for cold in (True, False):
             meta.flashmla_seed_reqs = (cold,)
-            scope["_attend_decode_request"](layer, meta, 0, 17, torch.empty(1), 64, q, None, q.clone(), q, q, 1)
+            with _no_host_reads():
+                scope["_attend_decode_request"](layer, meta, 0, 17, torch.empty(1), 64, q, None, q.clone(), q, q, 1)
         seed.assert_called_once()
         self.assertEqual(seed.call_args.args[3].tolist(), [6])
         self.assertIs(seed.call_args.kwargs["scales"], scales)
