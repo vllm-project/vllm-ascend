@@ -346,8 +346,12 @@ def resolve_mla_quantization(config: VllmConfig, layer_name: str | None, layer_q
     fa_quant_layer = enable_fa_quant(
         config, layer_name, draft_quant_config=layer_quant_config if is_k3_dspark_draft else None
     )
-    dtype = kv_cache_dtype_str_to_dtype(config.cache_config.cache_dtype, config.model_config)
-    return MLAQuantization(fa_quant_layer, dtype if fa_quant_layer else config.model_config.dtype, is_k3_dspark_draft)
+    dtype = (
+        kv_cache_dtype_str_to_dtype(config.cache_config.cache_dtype, config.model_config)
+        if fa_quant_layer
+        else config.model_config.dtype
+    )
+    return MLAQuantization(fa_quant_layer, dtype, is_k3_dspark_draft)
 
 
 class AscendMLAAttention(MLAAttention):
@@ -414,7 +418,7 @@ class AscendMLAAttention(MLAAttention):
         speculative_config = getattr(vllm_config, "speculative_config", None)
         draft_config = getattr(speculative_config, "draft_model_config", None)
         if (
-            (is_draft or self.is_draft_layer)
+            is_draft
             and getattr(speculative_config, "method", None) == "dspark"
             and getattr(getattr(draft_config, "hf_config", None), "model_type", None) == "k3_dspark"
             and not (use_sfa_turboquant or use_sfa_c8 or use_sfa_hif8 or getattr(self.impl, "fa_quant_layer", False))
@@ -445,7 +449,7 @@ class AscendMLAAttention(MLAAttention):
                 # device-resident; an MTP head under another method has no
                 # DSPARK_DRAFT_KV path and must ride the host pipeline (the
                 # blanket is_draft exclusion broke non-dspark MTP PD).
-                not ((is_draft or self.is_draft_layer) and uses_sfa_dspark_kv_transfer(vllm_config))
+                not (is_draft and uses_sfa_dspark_kv_transfer(vllm_config))
                 and getattr(self.impl, "store_kv_cache_on_host", False)
             ),
             head_size=head_size,
@@ -695,15 +699,6 @@ class AscendMLAMetadata:
     # None means native processing. Zero means this rank still publishes local KV.
     pcp_prolog_decode_rows: int | None = None
     external_flashmla: FlashMLADecode | None = None
-
-    def __post_init__(self):
-        pass
-        # supported_head_sizes = AscendMLABackendBase.get_supported_head_sizes()
-        # if self.head_dim is not None and self.head_dim \
-        #         not in supported_head_sizes:
-        #     raise ValueError(
-        #         f"Only {supported_head_sizes} are supported for head_dim,",
-        #         f"received {self.head_dim}.")
 
 
 M = TypeVar("M", bound=AscendMLAMetadata)
@@ -1190,9 +1185,9 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
             [] if self.prefill_flash_attn is not None else self.cu_seq_lens_cpu[:, 1:].tolist()
         )
         return ChunkedContextMetadata(
-            cu_seq_lens=self.cu_seq_lens_cpu.pin_memory().to(self.device, non_blocking=True),
+            cu_seq_lens=self.cu_seq_lens_cpu.to(self.device, non_blocking=True),
             starts=chunk_starts.pin_memory().to(self.device, non_blocking=True),
-            seq_tot=self.chunk_seq_lens.sum(dim=1).tolist(),
+            seq_tot=self.cu_seq_lens_cpu[:, -1].tolist(),
             max_seq_lens=self.chunk_seq_lens.max(dim=1).values.tolist() if self.num_prefills else [0] * len(plans),
             chunk_seq_lens=self.chunk_seq_lens,
             chunk_seq_lens_npu=self.chunk_seq_lens.npu(),
@@ -4251,13 +4246,17 @@ class AscendMLAImpl(MLAAttentionImpl):
         # The runner stores a fused MLA cache as one tensor, while the legacy
         # MLA implementation still expects separate NoPE/RoPE logical tensors.
         # Split it here as zero-copy views.
-        fused_mla_cache = isinstance(kv_cache, torch.Tensor)
-        external_flash_cache = kv_cache if fused_mla_cache or getattr(self, "use_a3_mla_sink", False) else None
+        external_flash_cache: torch.Tensor | tuple[torch.Tensor, ...] | None
         if isinstance(kv_cache, torch.Tensor):
+            fused_mla_cache = True
+            external_flash_cache = kv_cache
             kv_cache = (
                 kv_cache[..., : self.kv_lora_rank],
                 kv_cache[..., self.kv_lora_rank :],
             )
+        else:
+            fused_mla_cache = False
+            external_flash_cache = kv_cache if getattr(self, "use_a3_mla_sink", False) else None
 
         # Inputs and outputs may be padded for CUDA graphs
         output_padded = output
