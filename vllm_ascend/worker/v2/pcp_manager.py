@@ -41,9 +41,7 @@ from vllm_ascend.utils import (
 from vllm_ascend.worker.v2.attn_utils import build_attn_state
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 
-if vllm_version_is("0.36.0"):
-    from vllm.v1.worker.gpu.pcp_manager import RankSegment
-else:
+if TYPE_CHECKING or not vllm_version_is("0.36.0"):
 
     @dataclass(frozen=True, slots=True)
     class RankSegment:
@@ -56,6 +54,8 @@ else:
         @property
         def num_tokens(self) -> int:
             return self.global_batch_slice.stop - self.global_batch_slice.start
+else:
+    from vllm.v1.worker.gpu.pcp_manager import RankSegment
 
 
 if TYPE_CHECKING:
