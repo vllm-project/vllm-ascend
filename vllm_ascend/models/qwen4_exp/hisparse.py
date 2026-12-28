@@ -104,7 +104,8 @@ class AscendQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
 
 
 class AscendQSAHiSparseBackend(AscendQSABackend):
-    uses_qsa_page_major_kv_view = False
+    requires_manager_block_kv_view = False
+    requires_padded_graph_tokens = False
 
     @staticmethod
     def get_builder_cls() -> type[AscendQSAHiSparseMetadataBuilder]:

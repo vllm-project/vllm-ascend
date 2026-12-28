@@ -823,7 +823,7 @@ def _plan_qsa_runtime_cache(monkeypatch, text_model_type, outer_model_type, mana
     from vllm.model_executor.models.extract_hidden_states import CacheOnlyAttentionBackend
     from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionBackend
     from vllm.v1.kv_cache_layout import KVCacheLayout
-    from vllm.v1.worker.utils import prepare_kernel_block_sizes
+    from vllm.v1.worker.gpu.attn_utils import prepare_kernel_block_sizes
 
     from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionBackend
     from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend, AscendQSAIndexerBackend
@@ -1171,7 +1171,8 @@ def test_qsa_hisparse_dense_mtp_draft_preserves_blnhc_layout():
     [(256, 128), (384, 128), (768, 128), (512, 512)],
 )
 def test_compressed_qsa_builder_and_cache_use_matching_pages(monkeypatch, manager_block_size, kernel_block_size):
-    from vllm.v1.worker.utils import AttentionGroup, prepare_kernel_block_sizes
+    from vllm.v1.worker.gpu.attn_utils import prepare_kernel_block_sizes
+    from vllm.v1.worker.utils import AttentionGroup
 
     from vllm_ascend.models.qwen4_exp import qsa
 
@@ -1378,7 +1379,8 @@ def test_qsa_raw_ring_keeps_native_capacity_through_grouping_and_kernel_selectio
 
 
 def _allocate_qsa_composite_cache(monkeypatch, groups, runtime_config, compressed_cache_cls):
-    from vllm.v1.worker.utils import AttentionGroup, prepare_kernel_block_sizes
+    from vllm.v1.worker.gpu.attn_utils import prepare_kernel_block_sizes
+    from vllm.v1.worker.utils import AttentionGroup
 
     from vllm_ascend.models.qwen4_exp import qsa
 
@@ -1929,7 +1931,7 @@ def test_qsa_indexer_uses_contiguous_components_only_for_quantized_compressed() 
 def test_unified_allocation_materializes_three_state_gdn_views_without_aliasing(monkeypatch) -> None:
     from vllm.model_executor.models.extract_hidden_states import CacheOnlyAttentionBackend
     from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionBackend
-    from vllm.v1.worker.utils import prepare_kernel_block_sizes
+    from vllm.v1.worker.gpu.attn_utils import prepare_kernel_block_sizes
 
     from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionBackend
     from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend, AscendQSAIndexerBackend

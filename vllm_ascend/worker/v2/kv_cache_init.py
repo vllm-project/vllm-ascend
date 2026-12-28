@@ -35,6 +35,7 @@ class _ScopedCacheInit:
         return self.original(*args, **kwargs)
 
 
+# TODO: Drop the scoped override when the runner forwards an allocator for aligned transfers.
 @contextmanager
 def ascend_kv_cache_init(vllm_model_runner: Any, vllm_config: VllmConfig, kv_cache_config: KVCacheConfig, device: Any):
     """Inject aligned allocation into upstream init_kv_cache without altering bindings or connector signatures."""

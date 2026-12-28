@@ -816,7 +816,24 @@
 #
 # ** 22. File: worker/patch_attn_utils.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   The Transformers attention registration handles non-contiguous layouts.
+#   Target: Transformers attention registration
+#   Why: The vLLM attention forward assumes a view-compatible Q/K/V layout.
+#   How: Materialize inputs at the Transformers boundary.
+#   Related PR: vLLM #63384
+#   Future plan: Remove when the Transformers forward accepts strided inputs.
+#
+#   Target: vllm.v1.worker.gpu.attn_utils.prepare_kernel_block_sizes
+#   Why: A single common kernel size can lose the logical block size when
+#       attention backends select different kernel sizes within a cache group.
+#   How: Keep the manager block size for opted-in groups at the MRv2 call site.
+#   Related PR: vllm-ascend #28062
+#   Future plan: Remove when Core negotiates per-attention-group kernel sizes.
+#
+#   Target: vllm.v1.worker.utils.AttentionGroup.map_kv_cache_to_kernel_blocks
+#   Why: Reshaping before binding can split a manager page needed by a backend.
+#   How: Preserve manager pages only for requires_manager_block_kv_view backends.
+#   Related PR: vllm-ascend #28062
+#   Future plan: Remove when upstream delegates cache mapping to the backend.
 #
 # ** 23. File: worker/patch_block_table.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -978,25 +995,21 @@
 #
 # ** 32. File: worker/patch_model_runner.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.v1.worker.gpu.model_runner.GPUModelRunner.initialize_kv_cache`
-#    Why:
-#       Upstream filters per-layer cache values by `cache.device`, but Ascend
-#       allocates K/V tuples and Conv/SSM lists. Returning only the first tensor
-#       avoids that error but drops V/SSM from the dictionary given to connectors.
-#    How:
-#       Adapt the upstream initializer to flatten only the runner's cache list
-#       before device filtering. Preserve the original dictionary and container
-#       types for model bindings and connector registration.
-#       Preserve #55688's ReplaySSM tracker collection for inherited scheduler
-#       block copies when the supported upstream exports that collector.
-#    Related PR (if no, explain why):
-#       No upstream PR linked; this adapts Ascend multi-tensor allocations.
-#    Future Plan:
-#       Remove this override when upstream supports multi-tensor allocations
-#       during device filtering without truncating connector cache entries.
-#       Until then, keep the copied initializer aligned with supported vLLM.
+#   Target: vllm.v1.worker.gpu.model_runner.copy_kv_cache_blocks_inplace
+#   Why: Segmented caches can hold separate planes for the same logical block.
+#   How: Copy each physical segment, including all kernel blocks in a page.
+#   Related PR: vllm-ascend #28062
+#   Future plan: Remove when Core supports segmented block copies.
 #
-#   2. `vllm.v1.worker.gpu.model_runner.dispatch_cg_and_sync_dp`
+#   Target: vllm.v1.worker.gpu.model_runner.init_kv_cache (worker/v2/kv_cache_init.py)
+#   Why: Transfer buffers require alignment and the runner does not expose allocate.
+#   How: Supply a context-local allocator during transfer initialization unless
+#       HiSparse AscendStore is active. Preserve explicit allocators and restore
+#       the original function when the last active scope exits.
+#   Related PR: vllm-ascend #28062
+#   Future plan: Remove when the runner forwards a caller-provided allocator.
+#
+#   Target: vllm.v1.worker.gpu.model_runner.dispatch_cg_and_sync_dp
 #    Why:
 #       With sharded PCP decode, the dispatch token count is rank-local, but
 #       the runner still passes the global request count, so no uniform decode

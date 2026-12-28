@@ -143,7 +143,7 @@ def _attach_transfer_and_speculation_metadata(
     """Declare scheduler metadata on every placement path.
 
     Core either copies the worker config or builds a separate scheduler
-    config. In the latter case patch_kv_cache_owner_map forwards the named
+    config. In the latter case patch_kv_cache_planning forwards the named
     fields after placement, including any layerwise reuse budget.
     """
     kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)

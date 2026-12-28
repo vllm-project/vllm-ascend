@@ -33,5 +33,6 @@ def dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_tok
     return _dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_token_count, *args, **kwargs)
 
 
+# TODO: Copy each segment locally until upstream supports segmented block copies.
 upstream.copy_kv_cache_blocks_inplace = copy_kv_cache_blocks_inplace
 upstream.dispatch_cg_and_sync_dp = dispatch_cg_and_sync_dp

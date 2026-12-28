@@ -57,7 +57,9 @@ if _VLLM_ATTENTION_IMPL in ALL_ATTENTION_FUNCTIONS:
     ALL_ATTENTION_FUNCTIONS.register(_VLLM_ATTENTION_IMPL, ALL_ATTENTION_FUNCTIONS[_VLLM_ATTENTION_IMPL])
 
 
-_orig_prepare_kernel_block_sizes = _worker_utils.prepare_kernel_block_sizes
+# TODO: MRv2 imports this symbol by value. Override only that call site until
+# upstream can retain the logical size for groups with per-backend kernel sizes.
+_orig_prepare_kernel_block_sizes = _gpu_attn_utils.prepare_kernel_block_sizes
 
 
 def _prepare_kernel_block_sizes(kv_cache_config, attn_groups):
@@ -68,14 +70,15 @@ def _prepare_kernel_block_sizes(kv_cache_config, attn_groups):
     return block_sizes
 
 
-_worker_utils.prepare_kernel_block_sizes = _prepare_kernel_block_sizes
 _gpu_attn_utils.prepare_kernel_block_sizes = _prepare_kernel_block_sizes
 
+# TODO: Skip upstream reshaping for backends that bind directly from manager
+# pages until AttentionGroup supports a backend mapping hook.
 if hasattr(_worker_utils.AttentionGroup, "map_kv_cache_to_kernel_blocks"):
     _orig_map_kv_cache_to_kernel_blocks = _worker_utils.AttentionGroup.map_kv_cache_to_kernel_blocks
 
     def _map_kv_cache_to_kernel_blocks(self, kv_cache: torch.Tensor) -> torch.Tensor:
-        if getattr(self.backend, "uses_qsa_page_major_kv_view", False):
+        if getattr(self.backend, "requires_manager_block_kv_view", False):
             return kv_cache
         return _orig_map_kv_cache_to_kernel_blocks(self, kv_cache)
 

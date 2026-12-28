@@ -1853,7 +1853,8 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
 
 
 class AscendQSABackend(KVCacheViewMixin, UpstreamQSABackend):  # type: ignore[valid-type, misc]
-    uses_qsa_page_major_kv_view = True
+    requires_manager_block_kv_view = True
+    requires_padded_graph_tokens = True
 
     @classmethod
     def bind_kv_cache(cls, layer, page, spec, config=None):

@@ -348,8 +348,8 @@ def build_attn_metadata(
                     query_start_loc_cpu=layer_common.query_start_loc_cpu[: num_actual_reqs + 1],
                 )
             backend = getattr(attn_group, "backend", None)
-            is_qsa_group = is_qsa_indexer or getattr(backend, "uses_qsa_page_major_kv_view", False)
-            if is_qsa_group:
+            needs_padded_tokens = is_qsa_indexer or getattr(backend, "requires_padded_graph_tokens", False)
+            if needs_padded_tokens:
                 if pcp_context is not None and (full_graph_mode or for_cudagraph_capture):
                     layer_common = layer_common.replace(graph_pad_size=num_input_tokens)
                 elif full_graph_mode and num_input_tokens > num_actual_tokens:
