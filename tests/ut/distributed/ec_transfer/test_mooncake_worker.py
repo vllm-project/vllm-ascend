@@ -544,7 +544,9 @@ def test_shutdown_drains_lookup_before_retiring_shared_lease(outcome):
                 assert pool._allocator._free == [(512, 512)]
             finally:
                 finish_lookup.set()
-            if outcome in ("fatal_error", "malformed"):
+            # Main treats lookup failures as recoverable because the lookup
+            # never borrows payload buffers. The lease still spans the lookup.
+            if vllm_version_is("0.36.0") and outcome in ("fatal_error", "malformed"):
                 with pytest.raises((RuntimeError, EmbeddingStoreError)):
                     closing.result(timeout=3)
                 assert pool._poisoned and client._unsafe_owners
@@ -553,6 +555,7 @@ def test_shutdown_drains_lookup_before_retiring_shared_lease(outcome):
                     client._check_healthy()
             else:
                 closing.result(timeout=3)
+                assert not client._unsafe_owners
                 assert not pool._poisoned
                 assert pool._allocator._free == [(0, 1024)]
                 assert backend._pending == {} and backend._pending_bytes == 0
