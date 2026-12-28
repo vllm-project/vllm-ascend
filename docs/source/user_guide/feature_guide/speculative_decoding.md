@@ -965,7 +965,8 @@ Validated scope (Ascend A2 / 910B3) and restrictions:
   kernel (its next power-of-two block size); it does not guarantee that every
   model fits in device memory at 512 requests. `max_model_len`, draft layers,
   and K also affect graph memory, so size the deployment for the actual model.
-- A3/A5 and multi-card TP validation are not included in this first version.
+- A3/A5, 310P, and multi-card TP validation are not included in this first
+  version; non-A2 devices are rejected at startup.
 
 How to interpret performance:
 
@@ -976,15 +977,20 @@ How to interpret performance:
 - K=15 with low acceptance is the observed benefit region on A2: the average
   draft length falls, and EAGLE3 showed stable improvements over the original
   multi-shape early-exit-off path at c=1/8/32; MTP showed a clear gain at c=32.
-  This was measured on synthetic short workloads; validate your own requests,
-  concurrency, and model.
+  MTP performance outside c=32 was sensitive to the sampling seed in the final
+  repeat tests. This was measured on synthetic short workloads; validate your
+  own requests, concurrency, and model.
 - K=15 is the validated upper bound for this A2 path, not a universal best
   setting. Choose K from the checkpoint and measured workload acceptance.
 - Early-exit draft decode captures only the largest FULL decode graph and pads
   smaller batches to it. This avoids per-shape conditional graph memory growth
   on the current torch_npu, but low-concurrency latency can be worse than
-  all-shape graphs; use adaptive verification alone when memory permits and
-  that latency matters.
+  all-shape graphs. On A2 with MTP K=15 and low acceptance, early exit versus
+  the original multi-shape OFF path measured about -33%/-32% at c=1/8 when
+  `max_num_seqs=512`, and about -15%/-14% at `max_num_seqs=128`, while at
+  `max_num_seqs=32` c=1/c=8 were about -10%/+2%. Size `max_num_seqs` to the
+  expected concurrency; use adaptive verification alone when memory permits
+  and low-concurrency latency matters.
 
 Check the `Mean draft length` and `Mean acceptance length` in `SpecDecoding`
 metrics to verify that the drafter is stopping early on your workload. See the

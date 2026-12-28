@@ -10,6 +10,8 @@ from vllm_ascend.attention.context_parallel.generic_dcp import (
     get_producer_dcp_validator,
     validate_producer_dcp_config,
 )
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.utils import (
     enable_sfa_dcp,
@@ -194,6 +196,11 @@ def _validate_draft_early_exit_config(vllm_config: VllmConfig) -> None:
         return
     if not getattr(spec, "enable_adaptive_verification", False):
         raise ValueError("draft_early_exit on Ascend requires enable_adaptive_verification.")
+    if get_ascend_device_type() is not AscendDeviceType.A2:
+        raise ValueError(
+            "draft_early_exit on Ascend is currently validated only on A2 (910B); "
+            f"got {get_ascend_device_type().name}. A3/A5/310P are not supported in this version."
+        )
     if not has_aclgraph_if_node_binding():
         raise ValueError(
             "draft_early_exit on Ascend requires torch_npu ACL Graph if-node bindings "

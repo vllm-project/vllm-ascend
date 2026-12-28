@@ -554,6 +554,7 @@ def _early_exit_config(
 
 @pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Draft early exit was introduced in vLLM #63030")
 def test_validate_draft_early_exit_accepts_supported_single_device(monkeypatch):
+    monkeypatch.setattr("vllm_ascend.feature_validation.get_ascend_device_type", lambda: AscendDeviceType.A2)
     monkeypatch.setattr("vllm_ascend.feature_validation.has_aclgraph_if_node_binding", lambda: True)
     _validate_draft_early_exit_config(_early_exit_config())
     _validate_draft_early_exit_config(_early_exit_config(max_num_seqs=512))
@@ -565,12 +566,29 @@ def test_validate_draft_early_exit_off_does_not_probe(monkeypatch):
     def fail():
         raise AssertionError("the disabled feature must not probe NPU if-node support")
 
+    def fail_device():
+        raise AssertionError("the disabled feature must not inspect the device type")
+
+    monkeypatch.setattr("vllm_ascend.feature_validation.get_ascend_device_type", fail_device)
     monkeypatch.setattr("vllm_ascend.feature_validation.has_aclgraph_if_node_binding", fail)
     _validate_draft_early_exit_config(_early_exit_config(draft_early_exit=False))
 
 
+@pytest.mark.parametrize(
+    "device_type",
+    [AscendDeviceType.A3, AscendDeviceType.A5, AscendDeviceType._310P],
+)
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Draft early exit was introduced in vLLM #63030")
+def test_validate_draft_early_exit_rejects_non_a2(monkeypatch, device_type):
+    monkeypatch.setattr("vllm_ascend.feature_validation.get_ascend_device_type", lambda: device_type)
+    monkeypatch.setattr("vllm_ascend.feature_validation.has_aclgraph_if_node_binding", lambda: True)
+    with pytest.raises(ValueError, match="only on A2"):
+        _validate_draft_early_exit_config(_early_exit_config())
+
+
 @pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Draft early exit was introduced in vLLM #63030")
 def test_validate_draft_early_exit_requires_conditional_support(monkeypatch):
+    monkeypatch.setattr("vllm_ascend.feature_validation.get_ascend_device_type", lambda: AscendDeviceType.A2)
     monkeypatch.setattr("vllm_ascend.feature_validation.has_aclgraph_if_node_binding", lambda: False)
     with pytest.raises(ValueError, match="torch_npu ACL Graph if-node bindings"):
         _validate_draft_early_exit_config(_early_exit_config())
@@ -588,6 +606,7 @@ def test_validate_draft_early_exit_requires_conditional_support(monkeypatch):
 )
 @pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Draft early exit was introduced in vLLM #63030")
 def test_validate_draft_early_exit_rejects_multi_device(monkeypatch, parallel_size):
+    monkeypatch.setattr("vllm_ascend.feature_validation.get_ascend_device_type", lambda: AscendDeviceType.A2)
     monkeypatch.setattr("vllm_ascend.feature_validation.has_aclgraph_if_node_binding", lambda: True)
     with pytest.raises(ValueError, match="single-device"):
         _validate_draft_early_exit_config(_early_exit_config(**parallel_size))
@@ -596,6 +615,7 @@ def test_validate_draft_early_exit_rejects_multi_device(monkeypatch, parallel_si
 @pytest.mark.parametrize("max_num_seqs", [513, 1024])
 @pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Draft early exit was introduced in vLLM #63030")
 def test_validate_draft_early_exit_rejects_batch_beyond_capacity(monkeypatch, max_num_seqs):
+    monkeypatch.setattr("vllm_ascend.feature_validation.get_ascend_device_type", lambda: AscendDeviceType.A2)
     monkeypatch.setattr("vllm_ascend.feature_validation.has_aclgraph_if_node_binding", lambda: True)
     with pytest.raises(ValueError, match="captured batch sizes"):
         _validate_draft_early_exit_config(_early_exit_config(max_num_seqs=max_num_seqs))
@@ -603,6 +623,7 @@ def test_validate_draft_early_exit_rejects_batch_beyond_capacity(monkeypatch, ma
 
 @pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Draft early exit was introduced in vLLM #63030")
 def test_validate_draft_early_exit_rejects_k_beyond_capacity(monkeypatch):
+    monkeypatch.setattr("vllm_ascend.feature_validation.get_ascend_device_type", lambda: AscendDeviceType.A2)
     monkeypatch.setattr("vllm_ascend.feature_validation.has_aclgraph_if_node_binding", lambda: True)
     with pytest.raises(ValueError, match="num_speculative_tokens"):
         _validate_draft_early_exit_config(_early_exit_config(num_speculative_tokens=16))

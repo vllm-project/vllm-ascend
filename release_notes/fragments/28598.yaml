@@ -13,5 +13,8 @@ entries:
       16 (K+1 <= 16). The merged GQA/MLA path is supported and the A2 validation
       uses GQA models. Draft decode keeps one largest full graph and pads smaller
       batches; K=4/7 high-acceptance workloads can be slower while K=15
-      low-acceptance workloads showed gains. A3/A5, fused attention, TP
-      multi-card, and dynamic K are not validated.
+      low-acceptance workloads showed gains on EAGLE3 and at MTP c=32. Large
+      `max_num_seqs` values can make low-concurrency padding expensive; size it
+      to expected concurrency. A3/A5, 310P, fused attention, TP multi-card, and
+      dynamic K are not supported by this version; non-A2 devices are rejected
+      at startup.
