@@ -1596,6 +1596,7 @@ class TestSubconfigPydanticTypeValidation(TestBase):
                 tensor_parallel_size=1,
                 data_parallel_size=8,
                 prefill_context_parallel_size=prefill_context_parallel_size,
+                pipeline_parallel_size=1,
             ),
             compilation_config=SimpleNamespace(
                 cudagraph_mode=cudagraph_mode,
@@ -1665,6 +1666,16 @@ class TestSubconfigPydanticTypeValidation(TestBase):
         config = FinegrainedTPConfig(oproj_tensor_parallel_size=2)
         with self.assertRaisesRegex(AssertionError, "not supported with prefill_context_parallel_size"):
             config._validate_preconditions(self._oproj_tp_vllm_config(prefill_context_parallel_size=2))
+
+    def test_graph_only_tp_rejects_pp(self):
+        vc = self._oproj_tp_vllm_config()
+        vc.parallel_config.pipeline_parallel_size = 2
+        for config in (
+            FinegrainedTPConfig(oproj_tensor_parallel_size=2),
+            FinegrainedTPConfig(mlp_tensor_parallel_size=2),
+        ):
+            with self.assertRaisesRegex(AssertionError, "pipeline parallelism"):
+                config._validate_preconditions(vc)
 
     def test_oproj_tp_size_one_skips_the_checks(self):
         # Size 1 requests no split: no exchange groups to align, so the preconditions do not apply.

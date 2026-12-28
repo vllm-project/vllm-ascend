@@ -1018,36 +1018,26 @@ class NPUModelRunner(GPUModelRunner):
         if self.pcp_manager is not None:
             self.pcp_manager.set_dispatch_batch_req_state(batch_state)
         expert_offload.prepare_batch(self, batch_state)
-        if (
-            batch_state is not None
-            and self._finegrained_tp_requires_graph
-            and self.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
-            and uniform_token_count != self.decode_query_len
-            and self.decode_query_len > 1
-            and batch_state.decode_graph_eligible
-            and self.adaptive_verification is None
-            and self.pcp_manager is None
-            and not self.use_pp
-            and (
-                not isinstance(self.model_state, MambaHybridModelState)
-                or (
-                    self.model_config.architecture == "KimiK31ForConditionalGeneration"
-                    and self.speculative_config.method == "dspark"
-                    and not self.use_fia
-                )
-            )
-            and batch_state.num_scheduled_tokens.max() <= self.decode_query_len
-            # Recomputed history can contain more inputs than sampled logits.
-            and np.all(
-                batch_state.num_scheduled_tokens - 1
-                == (batch_state.num_draft_tokens_np if batch_state.num_draft_tokens_np is not None else 0)
-            )
-        ):
-            # A short verification still needs the same graph as its DP peers.
-            # Keep per-request counts intact for sequence lengths and sampling.
+        if batch_state is not None and self._should_pad_short_verify(batch_state):
+            # Dispatch full rows but keep real per-request counts for sampling.
             uniform_token_count = self.decode_query_len
             batch_state = batch_state._replace(num_tokens=len(batch_state.req_ids) * uniform_token_count)
         return batch_state, uniform_token_count
+
+    def _should_pad_short_verify(self, batch: BatchReqState) -> bool:
+        if not self._finegrained_tp_requires_graph or not batch.decode_graph_eligible:
+            return False
+        if (
+            self.compilation_config.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY
+            or self.adaptive_verification is not None
+        ):
+            return False
+        if batch.num_tokens >= len(batch.req_ids) * self.decode_query_len:
+            return False
+
+        # Recomputed history can contain more inputs than sampled logits.
+        drafts = batch.num_draft_tokens_np
+        return bool(np.all(batch.num_scheduled_tokens - 1 == (drafts if drafts is not None else 0)))
 
     def _check_finegrained_tp_graph_step(self, cg_mode: CUDAGraphMode) -> None:
         # Eager dispatch keeps per-rank token counts; the cross-DP o_proj/MLP exchanges would desync.

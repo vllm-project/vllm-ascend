@@ -2133,21 +2133,22 @@ def test_prepare_inputs_common_path():
     np.testing.assert_array_equal(runner.input_buffers.seq_lens_cpu[:2], np.array([3, 4], dtype=np.int32))
 
 
-@pytest.mark.parametrize("width", [1, 2, 3])
-@pytest.mark.parametrize("backend", ["mla", "fia", "kimi_dspark"])
-def test_finegrained_tp_pads_short_verification(width, backend):
+@pytest.fixture(params=["attention", "hybrid"])
+def short_verify_runner(request):
     from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 
     runner, output, _, desc = _prepare_inputs_runner(full_cg=True)
     runner._finegrained_tp_requires_graph = True
     runner.decode_query_len = desc.uniform_token_count = 4
     runner.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
-    runner.use_fia = backend != "kimi_dspark"
-    runner.model_config.use_mla = backend == "mla"
-    if backend == "kimi_dspark":
+    if request.param == "hybrid":
         runner.model_state = Mock(spec=MambaHybridModelState, num_new_sampled_tokens_per_step=1)
-        runner.model_config.architecture = "KimiK31ForConditionalGeneration"
-        runner.speculative_config = SimpleNamespace(method="dspark")
+    return runner, output, desc
+
+
+@pytest.mark.parametrize("width", [1, 2, 3])
+def test_finegrained_tp_pads_short_verification(width, short_verify_runner):
+    runner, output, desc = short_verify_runner
     state = _make_batch_state([80, 99 - width], [4, width], [10, 10])._replace(
         req_ids=["r0", "r1"], num_draft_tokens_np=np.array([3, width - 1], dtype=np.int32)
     )
@@ -2222,20 +2223,8 @@ def test_prepare_inputs_refreshes_captured_padding_storage(monkeypatch, enabled)
         assert not buffers.positions[valid:padded].count_nonzero()
 
 
-@pytest.mark.parametrize("backend", ["mla", "fia", "kimi_dspark"])
-def test_finegrained_tp_preserves_short_pd_prompt_tail(backend):
-    from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
-
-    runner, output, _, desc = _prepare_inputs_runner(full_cg=True)
-    runner._finegrained_tp_requires_graph = True
-    runner.decode_query_len = desc.uniform_token_count = 4
-    runner.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
-    runner.use_fia = backend != "kimi_dspark"
-    runner.model_config.use_mla = backend == "mla"
-    if backend == "kimi_dspark":
-        runner.model_state = Mock(spec=MambaHybridModelState, num_new_sampled_tokens_per_step=1)
-        runner.model_config.architecture = "KimiK31ForConditionalGeneration"
-        runner.speculative_config = SimpleNamespace(method="dspark")
+def test_finegrained_tp_preserves_short_pd_prompt_tail(short_verify_runner):
+    runner, output, desc = short_verify_runner
 
     # 4094 prompt tokens and max_tokens=2 leave no room for placeholder drafts.
     state = _make_batch_state([4093, 4093], [1, 1], [4094, 4094])._replace(req_ids=["r0", "r1"])
