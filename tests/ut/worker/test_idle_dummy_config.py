@@ -12,7 +12,6 @@ from vllm_ascend.worker.worker import NPUWorker
 
 @pytest.mark.parametrize("fails", [False, True])
 def test_idle_dummy_batch_scopes_and_restores_config(fails):
-    print("plugin-verify: test_idle_dummy_batch_scopes_and_restores_config")
     config = VllmConfig()
     outer_config = VllmConfig()
 
