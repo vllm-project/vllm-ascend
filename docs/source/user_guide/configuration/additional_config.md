@@ -613,11 +613,11 @@ For a BF16 Qwen3.5 hybrid target and a DFlash2 draft on Model Runner V2,
 add the following options to the target server command. Replace the draft path
 with the DFlash2 checkpoint that includes the transition codebooks.
 
-~~~bash
+```bash
 --speculative-config '{"method":"dflash","model":"/path/to/dflash2","num_speculative_tokens":15}' \
 --additional-config '{"tree_spec_config":{"budget":32}}' \
 --no-enable-prefix-caching
-~~~
+```
 
 DFlash2 uses 15 prediction positions. The example selects up to 32 non-root
 nodes across those positions, so the target verifies up to 33 tokens per
