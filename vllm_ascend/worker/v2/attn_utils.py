@@ -424,6 +424,7 @@ def build_attn_metadata(
             is_dsa_builder = isinstance(attn_metadata_builder, AscendDSAMetadataBuilder)
             is_v41_builder = isinstance(attn_metadata_builder, AscendDSAV41MetadataBuilder)
             is_sfa_builder = isinstance(attn_metadata_builder, AscendSFAMetadataBuilder)
+            is_mla_builder = isinstance(attn_metadata_builder, AscendMLAMetadataBuilder)
             is_qsa_indexer = isinstance(attn_metadata_builder, QSAMetadataBuilder)
             layer_common = common_attn_metadata
             if is_qsa_indexer and num_reqs > num_actual_reqs:
@@ -474,10 +475,7 @@ def build_attn_metadata(
                 )
                 if formatted_slot_mappings is not None:
                     attn_metadata_extra_kwargs["formatted_slot_mapping"] = formatted_slot_mappings[i]
-            elif (
-                isinstance(attn_metadata_builder, AscendMLAMetadataBuilder)
-                and attn_metadata_builder.needs_dcp_lens_cache
-            ):
+            elif is_mla_builder and attn_metadata_builder.needs_dcp_lens_cache:
                 if mla_dcp_lens_cache is None:
                     mla_dcp_lens_cache = {}
                 attn_metadata_extra_kwargs["dcp_lens_cache"] = mla_dcp_lens_cache
