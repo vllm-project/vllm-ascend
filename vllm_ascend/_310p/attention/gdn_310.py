@@ -196,12 +196,11 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
             )
 
         export_checkpoint = None
-        if attn_metadata.checkpoint is not None:
-            # A scheduled checkpoint must have gone through the 310P builder.
-            # Only a plan with no allocated pages may skip the cache writes.
-            plan = attn_metadata.checkpoint_310
-            if plan is not None:
-                export_checkpoint = partial(plan.export, raw_qkv=mixed_qkv_non_spec, conv=conv_state, ssm=ssm_state)
+        # A scheduled checkpoint or block-boundary plan must have gone through
+        # the 310P builder. Only a plan with no allocated pages may skip writes.
+        plan = getattr(attn_metadata, "checkpoint_310", None)
+        if plan is not None:
+            export_checkpoint = partial(plan.export, raw_qkv=mixed_qkv_non_spec, conv=conv_state, ssm=ssm_state)
 
         # 1.2: Process the remaining part
         if attn_metadata.num_prefills > 0:
