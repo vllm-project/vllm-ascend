@@ -14,7 +14,7 @@ from vllm.model_executor.warmup.jit_warmup_tilelang_helper import kernel_launche
 
 from tests.ut.model_executor.warmup.helpers import make_mock_worker, make_registry
 from vllm_ascend.ops.tilelang import ascend_jit_warmup as jit
-from vllm_ascend.ops.triton import rms_norm
+from vllm_ascend.ops.triton import flash_attention_output as gate_ops
 
 kw = importlib.import_module("vllm_ascend.model_executor.warmup.kernel_warmup")
 
@@ -188,13 +188,16 @@ def test_worker_filters_unavailable_backends(tilelang_first, has_triton, has_til
     worker = make_mock_worker()
     registry = worker.model_runner.jit_warmup_registry
     tilelang_kernel = CopyKernel()
-    triton_kernel = rms_norm._TRITON_Q_RMS_KERNEL
-    registrations = [(triton_kernel, (worker.vllm_config,)), (tilelang_kernel, ([128],))]
+    triton_kernel = gate_ops._FLASH_ATTENTION_GATE_KERNEL
+    registrations = [
+        (triton_kernel, lambda: gate_ops.register_flash_attention_gate_warmup(torch.bfloat16, 1536)),
+        (tilelang_kernel, lambda: tilelang_kernel.register_warmup([128])),
+    ]
     if tilelang_first:
         registrations.reverse()
     with registry.activate():
-        for kernel, args in registrations:
-            kernel.register_warmup(*args)
+        for _, register in registrations:
+            register()
     registry._registrations[object()] = [((), {})]
     registry.warmup = MagicMock()
     with (

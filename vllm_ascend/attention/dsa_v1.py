@@ -83,20 +83,17 @@ if TYPE_CHECKING:
         build_dspark_swa_slot_indices_triton,
         dspark_swa_indices_supported,
     )
-    from vllm_ascend.ops.triton.rms_norm import triton_q_rms
 
 if HAS_TRITON:
     from vllm_ascend.ops.triton.dspark_swa_indices import (  # noqa: F811
         build_dspark_swa_slot_indices_triton,
         dspark_swa_indices_supported,
     )
-    from vllm_ascend.ops.triton.rms_norm import triton_q_rms  # noqa: F811
     from vllm_ascend.ops.triton.spec_decode.dspark_swa_indices import (
         build_dspark_swa_indices_triton,
     )
 else:
     build_dspark_swa_slot_indices_triton = None  # type: ignore
-    triton_q_rms = None  # type: ignore
     build_dspark_swa_indices_triton = None  # type: ignore
     dspark_swa_indices_supported = None  # type: ignore
 
@@ -813,12 +810,6 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         self.metadata_cls = metadata_cls if metadata_cls is not None else AscendDSAMetadata
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
-        # Declarative JIT warmup for the fused Q-RMS kernel (upstream-style
-        # registry window is held open by the model runner while builders are
-        # constructed; no-op elsewhere).
-        from vllm_ascend.ops.triton.rms_norm import _TRITON_Q_RMS_KERNEL
-
-        _TRITON_Q_RMS_KERNEL.register_warmup(vllm_config)
         self.device = device
         self._sas_variant_buffers: dict = {}
         # Keep target RoPE at builder-owned addresses when DSpark is enabled.

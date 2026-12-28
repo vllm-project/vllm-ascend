@@ -13,6 +13,20 @@ from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 
 
+def test_dsa_q_rms_uses_model_norm():
+    q = torch.randn(2, 4, 8)
+    norm = torch.nn.Identity()
+    assert BaseDeviceAdaptor.apply_dsa_q_rms(q, 1e-6, norm) is q
+
+
+@pytest.mark.parametrize("adapter", [BaseDeviceAdaptor, A5DeviceAdaptor])
+def test_dsa_q_rms_without_model_norm(adapter):
+    q = torch.full((1, 2, 512), 16.0, dtype=torch.float16)
+    q[0, 1, 0] = 300.0
+    expected = torch.nn.functional.rms_norm(q.float(), (512,), eps=1e-6)
+    torch.testing.assert_close(adapter.apply_dsa_q_rms(q, 1e-6), expected.half())
+
+
 @pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
 @pytest.mark.parametrize("shape", [(2, 8), (2, 3, 8), (2, 1, 3, 8)])
 @pytest.mark.parametrize("inverse", [False, True])
