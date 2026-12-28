@@ -1478,7 +1478,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
         rows = batch * slots
         if rows > 768 or query.dtype != torch.bfloat16:
             return None
-        if block_size not in range(64, 4097, 64) or not 0 < cache.size(0) <= 2**31 - 1:
+        if block_size not in range(64, 4097, 64):
             return None
         if not cache.is_contiguous() or not 0 < table.size(1) <= 16384 or table.dtype != torch.int32:
             return None
