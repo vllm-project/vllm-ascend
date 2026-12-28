@@ -1,7 +1,12 @@
 import logging
 import os
+import socket
 import subprocess
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import regex as re
@@ -14,6 +19,7 @@ from tests.e2e.common.multi_node.utils import (
     resolve_current_node_index,
     setup_logger,
 )
+from tests.e2e.common.spec_decode import extract_flag_value
 
 setup_logger()
 logger = logging.getLogger(__name__)
@@ -88,6 +94,8 @@ class DistEnvBuilder:
 
     def build(self) -> dict:
         envs = dict(self.base_envs)
+        if envs.get("NCCL_SOCKET_IFNAME") == "$IFACE_NAME":
+            envs["NCCL_SOCKET_IFNAME"] = self.nic_name
 
         envs.update(
             {
@@ -205,6 +213,10 @@ class MultiNodeConfig:
             cur_node=self.cur_node,
             master_ip=master_ip,
         ).build()
+        if _colocated_recipe_prefix(self):
+            # Both pods mount /root/.cache from the same PVC. Keep JIT locks and
+            # build products local while sharing model weights and startup markers.
+            self.envs["TORCH_EXTENSIONS_DIR"] = f"/tmp/torch_extensions/internal_dp_{self.cur_index}"
         logger.info("Node %d envs: %s", self.cur_index, self.envs)
 
         self.server_cmd = self._expand_env(self.cur_node.server_cmd)
@@ -247,6 +259,69 @@ class MultiNodeConfig:
         if self.disagg_cfg:
             return master_ip, self.proxy_port
         return master_ip, server_port
+
+
+def _colocated_recipe_prefix(config: MultiNodeConfig) -> str | None:
+    prefix = os.getenv("LOG_PREFIX")
+    if (
+        not prefix
+        or os.getenv("CONFIG_BASE_PATH") != f"{prefix}/recipe"
+        or not os.getenv("LWS_LEADER_ADDRESS")
+        or config.disagg_cfg
+        or len(config.nodes) != 2
+        or config.nodes[0].headless
+        or not config.nodes[1].headless
+    ):
+        return None
+    return prefix
+
+
+@contextmanager
+def colocated_startup(config: MultiNodeConfig, timeout: float = 1800) -> Iterator[None]:
+    """Synchronize two LWS pods after installation, before the headless handshake starts."""
+    prefix = _colocated_recipe_prefix(config)
+    if not prefix:
+        yield
+        return
+
+    # LOG_PREFIX is shared on the PVC and unique to this LWS invocation.
+    directory = Path(prefix) / "internal_dp_startup"
+    directory.mkdir(parents=True, exist_ok=True)
+    rank = config.cur_index
+    peer = 1 - rank
+
+    def wait_for_peer(stage: str, deadline: float) -> None:
+        if (directory / f"failed_{peer}").exists():
+            raise RuntimeError(f"Node {peer} failed while node {rank} waited for {stage}")
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Node {rank} timed out waiting for {stage} in {directory}")
+        time.sleep(1)
+
+    try:
+        (directory / f"ready_{rank}").touch()
+        logger.info("Node %d ready, waiting for node %d in %s", rank, peer, directory)
+        deadline = time.monotonic() + timeout
+        while not (directory / f"ready_{peer}").exists():
+            wait_for_peer(f"node {peer} preparation", deadline)
+
+        # HTTP health depends on DP1 joining. Only wait for the frontend's RPC listener.
+        if not config.is_master:
+            port = extract_flag_value(config.server_cmd, "--data-parallel-rpc-port")
+            if port:
+                address = (config.master_ip, int(port))
+                logger.info("Waiting for leader DP RPC at %s", address)
+                deadline = time.monotonic() + timeout
+                while True:
+                    try:
+                        with socket.create_connection(address, timeout=2):
+                            break
+                    except OSError:
+                        wait_for_peer(f"leader DP RPC {address}", deadline)
+        logger.info("Node %d released from internal DP startup barrier", rank)
+        yield
+    except Exception:
+        (directory / f"failed_{rank}").touch()
+        raise
 
 
 class MultiNodeConfigLoader:
