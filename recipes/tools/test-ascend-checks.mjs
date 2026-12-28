@@ -190,3 +190,18 @@ test("parallel sizes follow decimal integer token syntax rather than Number coer
     assert.ok(codes(scenario({ workers: [{ role: "server", env: {}, argv: ["--pipeline-parallel-size", token] }] })).includes("ASC025"), token);
   }
 });
+test("trailing parallelism flag without a value reports an error instead of defaulting to 1", () => {
+  for (const argv of [
+    ["--tensor-parallel-size"],
+    ["-tp"],
+    ["--pipeline-parallel-size"],
+    ["--tensor-parallel-size", "4", "--tensor-parallel-size"],
+  ]) {
+    const findings = checkScenario(scenario({ workers: [{ role: "server", env: {}, argv }] }));
+    assert.ok(findings.some((f) => f.code === "ASC025" && f.severity === "error"), JSON.stringify(argv));
+  }
+});
+test("trailing --kv-transfer-config without a value reports ASC012", () => {
+  const value = scenario({ deployType: "pd_cluster", workers: [{ role: "prefill", argv: ["--kv-transfer-config"], env: {} }] });
+  assert.ok(codes(value).includes("ASC012"));
+});

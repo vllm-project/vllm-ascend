@@ -42,7 +42,7 @@ function flagValue(argv, name) {
     const equal = argv[i].indexOf("=");
     const rawKey = equal < 0 ? argv[i] : argv[i].slice(0, equal);
     const key = rawKey.startsWith("--") ? rawKey.replaceAll("_", "-") : aliases[rawKey] || rawKey;
-    if (key === name) found = equal < 0 ? argv[i + 1] : argv[i].slice(equal + 1);
+    if (key === name) found = equal < 0 ? (i + 1 < argv.length ? argv[i + 1] : "") : argv[i].slice(equal + 1);
   }
   return found;
 }
