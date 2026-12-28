@@ -1,0 +1,7 @@
+pr: 28900
+entries:
+  - category: performance
+    text: >-
+      Compile and run the existing shape matrix and the guard test on supported
+      A2/A3/A5 hardware. Compare kernel time on full and partially padded draft
+      batches.
