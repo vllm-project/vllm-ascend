@@ -765,10 +765,11 @@ class StairEplbPolicy(AbstractEplbPolicy):
             )
             if candidate is not None:
                 final_candidates_by_counts[_replica_key(candidate)] = candidate
-        return sorted(
-            final_candidates_by_counts.values(),
-            key=lambda candidate: (candidate_score(candidate), _replica_key(candidate)),
-        )[:beam_size]
+        ordered = sorted(
+            final_candidates_by_counts.items(),
+            key=lambda item: (candidate_score(item[1]), item[0]),
+        )
+        return [candidate for _, candidate in ordered[:beam_size]]
 
     @classmethod
     def incremental_replica_candidates(
@@ -808,8 +809,8 @@ class StairEplbPolicy(AbstractEplbPolicy):
                 candidate[receiver] += 1
                 candidate[donor] -= 1
                 candidates[_replica_key(candidate)] = candidate
-        ordered = sorted(candidates.values(), key=lambda replicas: (score(replicas), _replica_key(replicas)))
-        selected = ordered[:beam_size]
+        ordered = sorted(candidates.items(), key=lambda item: (score(item[1]), item[0]))
+        selected = [replicas for _, replicas in ordered[:beam_size]]
         if not any(np.array_equal(candidate, current) for candidate in selected):
             selected[-1] = current
         return selected
