@@ -19,7 +19,6 @@ from tests.e2e.common.rlhf.weight_transfer.npu_ipc import (
 @pytest.mark.parametrize(
     ("case", "packed", "reload_mode"),
     pytest_model_cases(
-        backend="npu_ipc",
         model_cases=(MINIMAX_M3_CASE, MINIMAX_M31_FLASH_CASE),
         packed_modes=(False,),
         reload_modes=("auto",),
