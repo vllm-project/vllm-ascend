@@ -33,11 +33,15 @@ class TestImageProcessorConfig(unittest.TestCase):
             downloader = Mock()
             downloader.snapshot_download.return_value = path
             with patch.dict(sys.modules, {"modelscope.hub.snapshot_download": downloader}):
-                self.assertEqual(model_config.get_hf_image_processor_config(Path(path)), expected)
+                with patch.object(
+                    config, "get_image_processor_config", wraps=config.get_image_processor_config
+                ) as read:
+                    self.assertEqual(model_config.get_hf_image_processor_config(Path(path)), expected)
+                    self.assertEqual(read.call_args.args[0], path)
                 downloader.snapshot_download.assert_not_called()
                 self.assertEqual(config.get_hf_image_processor_config("org/model", revision="v1"), expected)
                 downloader.snapshot_download.assert_called_once_with(
-                    model_id="org/model", revision="v1", allow_patterns=["*config*.json"]
+                    model_id="org/model", revision="v1", allow_file_pattern=["*config*.json"]
                 )
                 downloader.snapshot_download.side_effect = OSError("offline")
                 with patch.object(config, "get_image_processor_config") as read:

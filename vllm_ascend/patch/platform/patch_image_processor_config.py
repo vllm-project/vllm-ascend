@@ -28,8 +28,8 @@ def get_hf_image_processor_config(
             # ModelScope is optional and only needed for remote IDs.
             from modelscope.hub.snapshot_download import snapshot_download
 
-            local_dir = snapshot_download(model_id=str(model), revision=revision, allow_patterns=["*config*.json"])
-        return config.get_image_processor_config(local_dir, token=hf_token, revision=revision, **kwargs)
+            local_dir = snapshot_download(model_id=str(model), revision=revision, allow_file_pattern=["*config*.json"])
+        return config.get_image_processor_config(str(local_dir), token=hf_token, revision=revision, **kwargs)
     except Exception:
         logger.warning("Failed to load image processor config for ModelScope model %s", model, exc_info=True)
         return {}

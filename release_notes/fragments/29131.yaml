@@ -1,0 +1,8 @@
+pr: 29131
+entries:
+  - category: bugfix
+    text: >-
+      With `VLLM_USE_MODELSCOPE=True`, vision models such as Qwen4-VL now
+      normalize images correctly when the normalization settings are stored
+      separately in `preprocessor_config.json`. Previously, these models could
+      misidentify image content.
