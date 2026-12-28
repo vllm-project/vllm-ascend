@@ -7,6 +7,8 @@ from unittest import mock
 from unittest.mock import MagicMock, patch
 
 import torch
+from vllm.config import ParallelGroup
+from vllm.distributed import ProjectionGroup
 from vllm.model_executor.model_loader.utils import process_weights_after_loading
 
 from tests.ut.base import TestBase
@@ -38,9 +40,8 @@ class BaseLinearTest(unittest.TestCase):
         self.mock_group.world_size = 2
         self.mock_group.rank_in_group = 0
 
-        self.original_groups = (parallel_state._MLP_TP, parallel_state._OTP)
+        self.original_mlp = parallel_state._MLP_TP
         parallel_state._MLP_TP = self.mock_group
-        parallel_state._OTP = self.mock_group
 
         self.mock_ascend_config = MagicMock()
         self.mock_ascend_config.finegrained_tp_config.oproj_tensor_parallel_size = 2
@@ -49,7 +50,7 @@ class BaseLinearTest(unittest.TestCase):
 
         self.patches = [
             patch("vllm_ascend.ascend_config.get_ascend_config", return_value=self.mock_ascend_config),
-            patch("vllm_ascend.distributed.parallel_state.get_otp_group", return_value=self.mock_group),
+            patch("vllm_ascend.ops.linear_op.get_otp_group", return_value=self.mock_group),
             patch("vllm_ascend.distributed.parallel_state.get_mlp_tp_group", return_value=self.mock_group),
             patch("vllm_ascend.ops.linear_op.get_tp_group", return_value=self.mock_group),
             patch(
@@ -67,7 +68,7 @@ class BaseLinearTest(unittest.TestCase):
         ascend_config._ASCEND_CONFIG = self._previous_ascend_config
         for p in self.patches:
             p.stop()
-        parallel_state._MLP_TP, parallel_state._OTP = self.original_groups
+        parallel_state._MLP_TP = self.original_mlp
 
 
 class TestAscendUnquantizedLinearMethod(TestBase):
@@ -229,6 +230,34 @@ class TestShouldReshapeWoATo3d(unittest.TestCase):
 
 class TestAscendRowParallelLinear(BaseLinearTest):
     @torch.inference_mode()
+    def test_o_projection_combines_tp_and_context_ranks(self):
+        tokens = SimpleNamespace(world_size=2, rank_in_group=1, all_reduce=lambda x: x * 2)
+        tp = SimpleNamespace(world_size=2, rank_in_group=1, all_reduce=lambda x: x * 2)
+        layout = ProjectionGroup(tokens, tp_rank=3, tp_size=4, dp_size=1)
+        config = SimpleNamespace(parallel_config=SimpleNamespace(pcp_shard_decode_requests=False))
+        with (
+            patch.object(linear, "get_parallel_op", return_value=(None, 1, 2)),
+            patch.object(linear, "get_projection_group", return_value=layout) as get_layout,
+            patch.object(linear, "get_tp_group", return_value=tp),
+            patch.object(linear, "get_current_vllm_config", return_value=config),
+            patch(
+                "vllm_ascend.weight_switch.o_proj.get_forward_context",
+                return_value=SimpleNamespace(o_proj_prefill=False),
+            ),
+            patch.object(torch.ops.vllm, "unquantized_gemm", torch.nn.functional.linear, create=True),
+        ):
+            layer = AscendRowParallelLinear(
+                8, 3, bias=False, params_dtype=torch.float32, prefix="attn.o_proj", parallel_group=ParallelGroup.O_PROJ
+            )
+            get_layout.assert_called_once_with(ParallelGroup.O_PROJ)
+            weight = torch.arange(24.0).reshape(3, 8)
+            layer.weight.weight_loader(layer.weight, weight)
+            torch.testing.assert_close(layer.weight, weight[:, 6:])
+            x = torch.arange(8.0).reshape(2, 4)
+            y, _ = layer(x)
+            torch.testing.assert_close(y, 4 * torch.nn.functional.linear(x[:, 2:], weight[:, 6:]))
+
+    @torch.inference_mode()
     def test_try_forward_into(self):
         with patch("vllm_ascend.ops.linear.get_parallel_op", return_value=(None, 0, 1)):
             layer = AscendRowParallelLinear(input_size=4, output_size=8, bias=False, params_dtype=torch.bfloat16)
@@ -269,7 +298,7 @@ class TestAscendRowParallelLinear(BaseLinearTest):
         # matching finegrained_tp_config tensor-parallel size is enabled.
         cases = [
             ("mlp_tensor_parallel_size", "down_proj", parallel_state._MLP_TP),
-            ("oproj_tensor_parallel_size", "o_proj", parallel_state._OTP),
+            ("oproj_tensor_parallel_size", "o_proj", self.mock_group),
         ]
         for config_key, prefix, expected_group in cases:
             with self.subTest(prefix=prefix):

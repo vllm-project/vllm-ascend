@@ -28,8 +28,8 @@ AscendRowParallelLinear and AscendColumnParallelLinear.
 import torch
 import torch.nn as nn
 from torch.nn.parameter import Parameter
-from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
-from vllm.distributed import divide, get_tensor_model_parallel_rank
+from vllm.config import ParallelGroup, get_current_vllm_config, get_current_vllm_config_or_none
+from vllm.distributed import divide, get_projection_group, get_tensor_model_parallel_rank, get_tp_group
 from vllm.model_executor.layers.linear import (  # noqa
     WEIGHT_LOADER_V2_SUPPORTED,
     ColumnParallelLinear,
@@ -59,7 +59,7 @@ from vllm_ascend.utils import (
     is_internal_npu_format,
     maybe_trans_nz,
 )
-from vllm_ascend.weight_switch import WeightSwitchGatherSpec, WeightSwitchMixin
+from vllm_ascend.weight_switch import ParallelOProjection, WeightSwitchConfig, WeightSwitchGatherSpec, WeightSwitchMixin
 
 
 def unquantized_gemm(
@@ -347,6 +347,9 @@ class AscendMergedColumnParallelLinear(MergedColumnParallelLinear):
         return super().forward(input_)
 
 
+_O_PROJ_POOLS: dict = {}
+
+
 class AscendRowParallelLinear(RowParallelLinear):
     """Linear layer with row parallelism.
     Use the MLP tensor parallelism group in the MLP module,
@@ -368,7 +371,9 @@ class AscendRowParallelLinear(RowParallelLinear):
         *,
         return_bias: bool = True,
         disable_tp: bool = False,
+        parallel_group: ParallelGroup | None = None,
     ):
+        self.o_projection = None
         self.custom_op, self.tp_rank, self.tp_size = get_parallel_op(disable_tp, prefix, self, "row")
         # TODO(realliujiaxu): Replace the initialization code below with super().__init__ after
         # linear of vllm supports custom comm group
@@ -422,8 +427,30 @@ class AscendRowParallelLinear(RowParallelLinear):
         else:
             self.register_parameter("bias", None)
 
+        self.ascend_o_proj = None
+        layout = get_projection_group(parallel_group)
         if self.custom_op is not None:
             self.custom_op.update_attrs()
+        elif layout is not None:
+            if disable_tp or not input_is_parallel:
+                raise ValueError("Extended O projection requires TP-local input.")
+            vc = get_current_vllm_config()
+            self.ascend_o_proj = ParallelOProjection(
+                self.input_size_per_partition,
+                self,
+                config=WeightSwitchConfig.from_group(layout.tokens, shard_axis="input"),
+                tp_group=get_tp_group(),
+                pool=_O_PROJ_POOLS,
+                pool_key="attention.o_proj",
+                project_full=self._project_full,
+                decode_sharded=vc.parallel_config.pcp_shard_decode_requests,
+                layout=layout,
+            )
+            self.ascend_o_proj.prepare_weight_load(vc)
+
+    def _project_full(self, x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+        result = super().forward(x)
+        return out.copy_(result[0] if self.return_bias else result)
 
     def forward(
         self,
@@ -432,6 +459,10 @@ class AscendRowParallelLinear(RowParallelLinear):
     ) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
         if self.custom_op is not None:
             return self.custom_op.apply(input_)
+        if getattr(self, "ascend_o_proj", None) is not None:
+            out = input_.new_empty((input_.shape[0], self.output_size))
+            self.ascend_o_proj.project_rows(input_, out)
+            return (out, self.bias if self.skip_bias_add else None) if self.return_bias else out
 
         if _is_prequantized_input(input_):
             return apply_prequantized_row(self, input_)
@@ -447,6 +478,7 @@ class AscendRowParallelLinear(RowParallelLinear):
         """
         if (
             type(self) is not AscendRowParallelLinear
+            or getattr(self, "ascend_o_proj", None) is not None
             or type(self.quant_method) is not AscendUnquantizedLinearMethod
             or self.custom_op is not None
             or not self.input_is_parallel

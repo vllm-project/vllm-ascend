@@ -166,6 +166,8 @@ if TYPE_CHECKING:
 
 
 def _should_skip_dp_metadata_sync(config: VllmConfig, collective_draft: bool) -> bool:
+    if config.parallel_config.o_proj_dp_size > 1:
+        return False
     if collective_draft:
         spec = config.speculative_config
         assert spec is not None

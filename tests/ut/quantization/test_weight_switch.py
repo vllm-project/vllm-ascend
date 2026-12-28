@@ -388,7 +388,9 @@ def _projection_config():
     )
 
 
-def _parallel_projection(*, pool=None, decode_sharded=True, tp_size=1, tp_rank=0, pcp_rank=0, prepare=True):
+def _parallel_projection(
+    *, pool=None, decode_sharded=True, tp_size=1, tp_rank=0, pcp_rank=0, prepare=True, layout=None
+):
     layer = torch.nn.Module()
     layer.input_size = 4 * tp_size
     layer.input_size_per_partition = 4
@@ -429,6 +431,7 @@ def _parallel_projection(*, pool=None, decode_sharded=True, tp_size=1, tp_rank=0
         pool_key="test_o_proj",
         project_full=project_full,
         decode_sharded=decode_sharded,
+        layout=layout,
     )
     if prepare:
         projection.prepare_weight_load(_projection_config())
@@ -737,3 +740,43 @@ def test_parallel_projection_can_enable_cloned_legacy_weights_without_load_shard
     assert base.o_proj.weight.data_ptr() == state.gather_parts["weight"].local_tensor.data_ptr()
     projection.enable()
     assert projection._weight_switch_states[0][2] is state
+
+
+@pytest.mark.parametrize("capacity", [4, 6])
+def test_o_projection_dp_exchange_and_prefill_vote(capacity):
+    layout = SimpleNamespace(tp_size=2, tp_rank=0, dp_size=2, token_capacity=lambda _: capacity)
+    projection = _parallel_projection(layout=layout, decode_sharded=False)
+    inputs = torch.arange(8.0).view(2, 4)
+    weight = torch.arange(6.0).view(3, 2)
+    pointers = []
+
+    def exchange(destination, source, *, group):
+        assert group is projection.config.group.device_group
+        packed = source.view(2, capacity, 2)
+        torch.testing.assert_close(packed[:, :2], inputs.view(2, 2, 2).transpose(0, 1))
+        assert not packed[:, 2:].count_nonzero()
+        destination.view(2, capacity, 2)[0].copy_(packed[0])
+        destination.view(2, capacity, 2)[1].fill_(17)
+        pointers.append((source.data_ptr(), destination.data_ptr()))
+
+    def scatter(destination, source, *, group):
+        assert group is projection.config.group.device_group
+        destination[:2].copy_(source[:2] + torch.nn.functional.linear(inputs[:, 2:], weight))
+
+    with (
+        patch("vllm_ascend.weight_switch.o_proj.get_forward_context") as context,
+        patch("vllm_ascend.weight_switch.o_proj.dist.all_to_all_single", side_effect=exchange),
+        patch("vllm_ascend.weight_switch.o_proj.dist.reduce_scatter_tensor", side_effect=scatter),
+    ):
+        context.return_value.o_proj_prefill = False
+        with projection.batch(needs_global_metadata=False, has_prefill=False):
+            assert projection.mode is OProjectionMode.ALL_TO_ALL
+            for _ in range(2):
+                output = projection.forward(inputs, torch.empty(2, 3))
+                torch.testing.assert_close(output, torch.nn.functional.linear(inputs, weight.repeat(1, 2)))
+            if capacity <= projection.token_capacity:
+                assert pointers[0] == pointers[1]
+        context.return_value.o_proj_prefill = True
+        with projection.batch(needs_global_metadata=False, has_prefill=False):
+            assert projection.uses_full_weight
+        assert not projection.uses_full_weight
