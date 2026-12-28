@@ -1204,12 +1204,17 @@ class AscendAttentionBackendImpl(AttentionImpl):
         )
         workspace_query = None
         if direct:
+            # Load optional BI kernels only for the eligible worker path.
             # Older batch_invariant_ops builds do not expose the matching
             # workspace query. Never size a BI call with the stock FIA op.
             from vllm_ascend.batch_invariant import _BI_FIA_MAX_WORKSPACE
 
             if _BI_FIA_MAX_WORKSPACE is getattr(torch_npu, "_npu_fused_infer_attention_score_get_max_workspace", None):
                 workspace_query = _BI_FIA_MAX_WORKSPACE
+
+        # Both eager calls run on the same stream and do not consume LSE.
+        # Share their scratch output without retaining it across streams.
+        softmax_lse = query.new_empty(1) if workspace_query is not None else None
 
         def run_phase(tokens: slice, requests: slice, offsets: list[int], skip_mask: bool) -> None:
             q = query[tokens]
@@ -1232,7 +1237,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
             if workspace_query is not None:
                 workspace = workspace_query(**kwargs)
                 torch_npu.npu_fused_infer_attention_score.out(
-                    **kwargs, workspace=workspace, out=[destination, q.new_empty(1)]
+                    **kwargs, workspace=workspace, out=[destination, softmax_lse]
                 )
                 return
 
