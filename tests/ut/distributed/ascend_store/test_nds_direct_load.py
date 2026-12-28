@@ -687,15 +687,19 @@ class TestMemcacheNdsConfig(unittest.TestCase):
             self.assertFalse(pool_worker._memcache_nds_enabled())
 
     def test_worker_flag_follows_the_memcache_config(self):
-        import tempfile
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import pool_worker
 
-        for text, expected in (("ubsio.nds.enabled = true\n", True), ("ubsio.nds.enabled = false\n", False)):
-            with self.subTest(text=text), tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False) as handle:
-                handle.write(text)
-                with patch.dict("os.environ", {"MMC_LOCAL_CONFIG_PATH": handle.name}):
-                    worker = self._make_gva_worker()
-                    self.assertEqual(worker.nds_direct_load, expected)
-                    self.assertEqual(worker._collect_kv_cache_tensor_ranges, expected)
+        # make_worker() pins MMC_LOCAL_CONFIG_PATH to its own memcache settings file, so
+        # drive the detector itself; the file parsing is covered by the tests above.
+        for enabled in (True, False):
+            with (
+                self.subTest(enabled=enabled),
+                patch.object(pool_worker, "_memcache_nds_enabled", return_value=enabled),
+            ):
+                worker = self._make_gva_worker()
+                self.assertEqual(worker.nds_direct_load, enabled)
+                self.assertEqual(worker._collect_kv_cache_tensor_ranges, enabled)
+                self.assertEqual(worker.nds_staging_bytes, 0)  # 0 = sized by the code later
 
 
 class TestNdsStagingSizing(unittest.TestCase):

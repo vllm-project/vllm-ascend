@@ -208,6 +208,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._snapshot_keys: dict[str, dict[int, dict[int, str]]] = {}
         self._snapshot_batch_id: str | None = None
         self._block_key_snapshots: dict[str, dict[int, dict[int, BlockKeySnapshot]]] = {}
+        super()._init_kv_transfer_config(vllm_config, extra_config, use_layerwise, kv_cache_config)
         # NDS direct load (memcache GVA plane only): follows the memcache LocalService
         # config. When UBSIO NDS is enabled there (``ubsio.nds.enabled``), SSD-only
         # layerwise keys are read straight into a per-step HBM staging buffer and copied
