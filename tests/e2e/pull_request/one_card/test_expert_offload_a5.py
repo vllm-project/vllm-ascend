@@ -25,7 +25,7 @@ from vllm_ascend.distributed.expert_transfer.expert_offload_manager import (
 from vllm_ascend.distributed.expert_transfer.expert_offload_method import ExpertOffloadMoEMethod
 from vllm_ascend.distributed.expert_transfer.expert_offload_utils import ExpertMapBuffer, get_manager
 from vllm_ascend.distributed.expert_transfer.lrc_policy import LRCExpertCachePolicy
-from vllm_ascend.distributed.expert_transfer.vmm_graph import VMMGraph
+from vllm_ascend.distributed.expert_transfer.vmm_graph import VMMWeights
 from vllm_ascend.ops.fused_moe.moe_comm_method import FusedExpertsResult
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
     AscendW4A8MXFPDSDynamicFusedMoEMethod,
@@ -111,7 +111,7 @@ def _setup_binding(expert_bundle, slots, *, top_k=1, routes=2):
     binding = object.__new__(LayerOffloadBinding)
     binding.__dict__.update(
         manager=manager,
-        borrow_weights=None,
+        _uses_dspark_expert_pool=False,
         adapter=adapter,
         host_store=store,
         resident=resident,
@@ -182,27 +182,42 @@ def test_acl_graph_replay_updates_nz_slots(expert_bundle, monkeypatch):
 
 @pytest.mark.parametrize("expert_bundle", [384], indirect=True)
 @pytest.mark.parametrize(
-    "rows,counts", [(6, (24, 36)), (12, (48, 72, 32)), (18, (48, 49, 108, 32)), (24, (48, 129, 144, 32))]
+    "replay,rows,counts",
+    [
+        (True, 6, (24, 36)),
+        (True, 12, (48, 72, 32)),
+        (True, 18, (48, 49, 108, 32)),
+        (True, 24, (48, 129, 144, 32)),
+        (False, 24, (48, 129, 144, 32)),
+    ],
 )
 @torch.inference_mode()
-def test_vmm_replay_decode_batches(expert_bundle, rows, counts):
-    """Replay one graph per DSpark batch, including overflow beyond the tensor-list limit."""
+def test_vmm_decode_batches(expert_bundle, monkeypatch, replay, rows, counts):
+    """Compare eager and graph routes with the same full-weight reference."""
     routes = rows * 6
     binding, full = _setup_binding(expert_bundle, 48, top_k=6, routes=routes)
     manager, device = binding.manager, binding.device
-    # Two layers exercise a shared scratch mapping and a fixed final buffer.
+    # DSpark reserves the final layer. Eager can borrow even for a single layer.
     layer = torch.nn.Module()
     layer._expert_offload_binding = binding
     for name, value in binding.resident.items():
         layer.register_parameter(name, torch.nn.Parameter(value, requires_grad=False))
-    last = object.__new__(LayerOffloadBinding)
-    last.__dict__.update(binding.__dict__, layer_name="last")
-    last.resident = binding.adapter.allocate_weights(binding.host_store, 48, device)
-    manager.bindings["last"] = last
-    manager.vmm_graph = vmm = VMMGraph(manager, layer)
+    layer.moe_config = None
+    monkeypatch.setattr(manager, "get_comm", lambda *_: None)
     try:
-        manager.full_pool.allocate(manager.bindings.values(), prefill=vmm.prefill)
-        view = vmm.views[binding]
+        if replay:
+            last = object.__new__(LayerOffloadBinding)
+            last.__dict__.update(binding.__dict__, layer_name="last")
+            last.resident = binding.adapter.allocate_weights(binding.host_store, 48, device)
+            manager.bindings["last"] = last
+            manager.vmm_candidate = True
+            manager.vmm = VMMWeights(manager, layer)
+            manager.full_pool.allocate(manager.bindings.values(), prefill=manager.vmm.prefill)
+        else:
+            manager.eager_borrow = True
+            manager.initialize(layer)
+            assert manager.vmm_graph is None
+        view = manager.vmm.views[binding]
         x = torch.randn(routes, HIDDEN_SIZE, generator=torch.Generator().manual_seed(7)).to(
             device, dtype=torch.bfloat16
         )
@@ -214,59 +229,71 @@ def test_vmm_replay_decode_batches(expert_bundle, rows, counts):
         def apply(weights, indices):
             indices = indices.flatten()
             order = indices.argsort()
-            counts = (experts >= indices).sum(dim=1, dtype=torch.int64)
+            counts = (experts[: len(weights["w13_weight"])] >= indices).sum(dim=1, dtype=torch.int64)
             gate, up = _gemm(x[order], weights["w13_weight"], weights["w13_weight_scale"], counts).chunk(2, -1)
             hidden = torch.nn.functional.silu(gate) * up
             result = _gemm(hidden, weights["w2_weight"], weights["w2_weight_scale"], counts)
             return result[order.argsort()]
 
-        stream = torch.npu.Stream(device=device)
-        with torch.npu.stream(stream):
-            manager.capture_stream(None)
-        apply(full, ids)
-        torch.npu.synchronize()
-        graph = torch.npu.NPUGraph()
-        with torch.npu.graph(graph, stream=stream):
-            output = apply(view, binding.prepare_graph(ids, scores))
+        if replay:
+            stream = torch.npu.Stream(device=device)
+            with torch.npu.stream(stream):
+                manager.capture_stream(None)
+            apply(full, ids)
+            torch.npu.synchronize()
+            graph = torch.npu.NPUGraph()
+            with torch.npu.graph(graph, stream=stream):
+                output = apply(view, binding.prepare_graph(ids, scores))
         for count in counts:
             manager.prepare_cache_observation(rows, has_prefill=False)
             ids.copy_(route_ids % count)
-            graph.replay()
+            if replay:
+                graph.replay()
+            else:
+                weights, mapped_ids, _, _ = binding.prepare(layer, ids, scores, allow_borrow=True)
+                if count > binding.num_slots:
+                    assert weights.w13_weight is view["w13_weight"]
+                output = apply(vars(weights), mapped_ids)
             torch.npu.synchronize()
             torch.testing.assert_close(output, apply(full, ids), rtol=0, atol=0)
-        assert vmm.stats[rows]["fit"] == sum(n <= 48 for n in counts)
-        assert vmm.stats[rows]["borrow"] == sum(48 < n <= 128 for n in counts)
-        assert vmm.stats[rows]["wide"] == sum(n > 128 for n in counts)
+            # Only misses beyond the resident prefix should occupy scratch slots.
+            mapped = binding.mapping.host_map[:count]
+            assert (mapped >= 0).all()
+            assert (mapped >= binding.num_slots).sum().item() == max(0, count - binding.num_slots)
+        if rows == 24:
+            # A non-captured eager batch can reuse the same mapping after replay.
+            ids.copy_((route_ids + 192) % 384)
+            weights, mapped_ids, _, _ = binding.prepare(layer, ids, scores, allow_borrow=True)
+            assert weights.w13_weight is view["w13_weight"]
+            expected = apply(full, ids)
+            torch.testing.assert_close(apply(vars(weights), mapped_ids), expected, rtol=0, atol=0)
+            manager.has_prefill = True
+            restored, _ = manager.full_pool.load_layer(binding)
+            torch.testing.assert_close(apply(restored, ids), expected, rtol=0, atol=0)
     finally:
         manager.shutdown()
 
 
-@pytest.mark.parametrize("groups", [2, 3])
+@pytest.mark.parametrize("rows", [2, 3])
 @torch.inference_mode()
-def test_eager_split_matches_full_experts(expert_bundle, monkeypatch, groups):
+def test_eager_overflow_without_vmm_uses_full_layer(expert_bundle, monkeypatch, rows):
     binding, full_weights = _setup_binding(expert_bundle, 1)
     manager, device = binding.manager, binding.device
-    manager.prepare_cache_observation(groups, has_prefill=False)
+    manager.full_pool.allocate(manager.bindings.values())
+    manager.prepare_cache_observation(rows, has_prefill=False)
     monkeypatch.setattr(manager, "get_comm", lambda *_: None)
     monkeypatch.setattr(expert_offload_method, "_EXTRA_CTX", SimpleNamespace(moe_comm_method=None))
     layer = SimpleNamespace(
         _expert_offload_binding=binding, moe_config=None, ascend_pertoken_scale=None, ascend_mc2_mask=None
     )
-    x = torch.randn(groups, HIDDEN_SIZE, generator=torch.Generator().manual_seed(7)).to(device, dtype=torch.bfloat16)
-    weights = torch.ones((groups, 1), device=device, dtype=x.dtype)
-    ids = torch.arange(1, groups + 1, device=device, dtype=torch.int32).view(-1, 1)
-    loaded = []
-    load_resident = binding.load_resident
-
-    def record_loads(slots, loads):
-        loaded.append(loads)
-        load_resident(slots, loads)
-
-    monkeypatch.setattr(binding, "load_resident", record_loads)
+    x = torch.randn(rows, HIDDEN_SIZE, generator=torch.Generator().manual_seed(7)).to(device, dtype=torch.bfloat16)
+    weights = torch.ones((rows, 1), device=device, dtype=x.dtype)
+    ids = torch.arange(1, rows + 1, device=device, dtype=torch.int32).view(-1, 1)
 
     def apply_mxfp(layer, x, topk_weights, topk_ids, **_kwargs):
-        # Each token has one route, in expert order for both the full reference
-        # and the single-slot resident groups.
+        # Overflow must keep the whole batch and its original expert IDs.
+        assert topk_ids is ids and x.shape[0] == rows
+        assert layer.w13_weight.shape[0] == binding.num_experts
         experts = torch.arange(layer.w13_weight.shape[0], device=x.device).unsqueeze(1)
         counts = (experts >= topk_ids.reshape(1, -1)).sum(dim=1)
         gate, up = _gemm(x, layer.w13_weight, layer.w13_weight_scale, counts).chunk(2, -1)
@@ -278,9 +305,10 @@ def test_eager_split_matches_full_experts(expert_bundle, monkeypatch, groups):
     method.quant_method = SimpleNamespace(apply=apply_mxfp)
     expected = apply_mxfp(SimpleNamespace(**full_weights), x, weights, ids).routed_out
     actual = method.apply(layer, x, weights, ids).routed_out
-    assert loaded == [((expert, 0),) for expert in range(1, groups + 1)]
-    assert binding.lrc.layer_step(0) == groups
-    torch.testing.assert_close(actual, expected, rtol=1e-3, atol=1e-3)
+    assert manager.full_pool.owners == [binding, None]
+    assert binding.slot_to_expert == (0,)
+    assert binding.lrc.layer_step(0) == rows
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 class _ExpertOffloadAudit(TypedDict):
@@ -525,8 +553,8 @@ def test_checkpoint_prefill_graph_decode_capacity_fallback_and_cleanup(tiny_chec
         _stop(reference)
     _assert_generations_match(actual, expected)
 
-    # Two slots fit one token. A multi-request decode must exercise a borrowed
-    # expert list and the next prefill must safely reuse the same storage.
+    # Two slots fit one token. A multi-request decode must borrow through
+    # a VMM view and the next prefill must safely reuse the same storage.
     borrowed = LLM(
         **common,
         enforce_eager=True,

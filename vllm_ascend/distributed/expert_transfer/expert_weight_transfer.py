@@ -10,8 +10,8 @@ ACL_MEMCPY_DEVICE_TO_DEVICE = 3
 class LocalExpertCopyPlan:
     """Validated native row addresses for one fixed VMM view and pinned local store.
 
-    The graph owns the plan and drops it before unmapping the view. Only the
-    expert-to-slot assignment changes between replays.
+    The VMM owner holds the plan and drops it before unmapping the view. Only the
+    expert-to-slot assignment changes between decode steps.
     """
 
     def __init__(self, host_store, weights):
@@ -25,18 +25,20 @@ class LocalExpertCopyPlan:
         for name, tensor in weights.items():
             field = host_store.prepared[name]
             size = field.expert_bytes
-            if field.num_experts != self.num_experts or tensor.shape[0] != self.num_slots:
-                raise ValueError("inconsistent expert counts in copy plan")
+            if tensor.shape[0] != self.num_slots:
+                raise ValueError("inconsistent destination slot counts in copy plan")
             if size <= 0 or tensor.storage_offset() or tensor.untyped_storage().nbytes() != self.num_slots * size:
                 raise ValueError("incompatible destination expert layout")
             base = tensor.data_ptr()
             destinations = tuple(base + i * size for i in range(self.num_slots))
             sources = []
-            for i in range(self.num_experts):
-                chunk, row = field.source_chunk(i)
-                if not chunk.is_pinned() or not chunk.is_contiguous() or chunk[row].nbytes != size:
+            for chunk in (field.data, *field.extra_data):
+                if not chunk.is_pinned() or not chunk.is_contiguous() or chunk.nbytes != len(chunk) * size:
                     raise ValueError("VMM expert H2D requires pinned native rows matching the field layout")
-                sources.append((chunk.data_ptr() + row * size, chunk))
+                start = chunk.data_ptr()
+                sources.extend((start + row * size, chunk) for row in range(len(chunk)))
+            if len(sources) != self.num_experts:
+                raise ValueError("inconsistent source expert count in copy plan")
             self.fields.append((name, tensor, field, size, destinations, sources))
 
     def matches(self, host_store, weights):

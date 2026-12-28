@@ -103,8 +103,8 @@ def validate_expert_offload_config(
         is_glm_mtp = (
             speculative_method in ("mtp", "deepseek_mtp")
             and getattr(vllm_config.model_config.hf_text_config, "model_type", None) == "glm5_next_text"
-            and getattr(draft_hf_config, "model_type", None) == "glm5_next_mtp"
-            and getattr(draft_hf_config, "architectures", None) == ["Glm5NextMTPModel"]
+            and draft_type == "glm5_next_mtp"
+            and architectures == ["Glm5NextMTPModel"]
         )
         if (
             draft_model_config is None

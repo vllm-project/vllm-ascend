@@ -56,10 +56,7 @@ class PreparedExpertTensor:
 class ExpertWeightView:
     """Pass one consistent weight bundle to both GEMMs without rebinding Parameters."""
 
-    ascend_pertoken_scale: torch.Tensor | None
-    ascend_mc2_mask: torch.Tensor | None
-
-    def __init__(self, layer, tensors: dict[str, torch.Tensor] | dict[str, list[torch.Tensor]]):
+    def __init__(self, layer, tensors: dict[str, torch.Tensor]):
         self._layer = layer
         self.__dict__.update(tensors)
         self.ascend_expert_map = None

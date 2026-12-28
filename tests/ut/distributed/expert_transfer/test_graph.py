@@ -11,10 +11,8 @@ import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, CudaGraphManager
 
-from vllm_ascend.distributed.expert_transfer.decode_groups import DecodeSplitPlan
 from vllm_ascend.distributed.expert_transfer.expert_offload_manager import ExpertOffloadManager
 from vllm_ascend.distributed.expert_transfer.expert_weight_transfer import ACL_MEMCPY_HOST_TO_DEVICE
-from vllm_ascend.distributed.expert_transfer.prefill_borrow import BorrowedExpertView
 
 
 def test_graph_capacity_includes_speculative_and_padding_rows():
@@ -151,11 +149,7 @@ def test_graph_padding_does_not_load_experts_or_change_real_outputs(
         "ExpertOffloadMoEMethod",
         {"apply"},
         ReferenceMoEMethod,
-        {
-            "_EXTRA_CTX": SimpleNamespace(moe_comm_method=None),
-            "DecodeSplitPlan": DecodeSplitPlan,
-            "BorrowedExpertView": BorrowedExpertView,
-        },
+        {"_EXTRA_CTX": SimpleNamespace(moe_comm_method=None)},
     )()
 
     real_ids = torch.stack([torch.arange(84, 90).roll(row) for row in range(6)])

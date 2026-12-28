@@ -1,17 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Single-worker DSpark verification. One static graph per batch size."""
+"""Shared VMM weights for eager decode and single-worker DSpark graph replay."""
 
 from __future__ import annotations
 
-from collections import Counter
-
 import torch
 from vllm.config.compilation import CUDAGraphMode
-from vllm.logger import logger
 
-from .decode_groups import plan_borrow
+from vllm_ascend.quantization.quant_type import QuantType
+
 from .expert_weight_transfer import LocalExpertCopyPlan, TorchExpertTransfer
-from .prefill_borrow import _supports_lists
 from .vmm_storage import VMMExpertStorage
 
 # The verified single-worker DSpark shapes have one anchor and five draft tokens.
@@ -22,7 +19,7 @@ CAPTURE_ROWS = tuple(n * VERIFY_WIDTH for n in CAPTURE_REQUESTS)
 
 def supports_vmm_runner(runner) -> bool:
     spec = getattr(runner, "speculative_config", None)
-    if spec is None or getattr(spec, "method", None) != "dspark" or spec.num_speculative_tokens != VERIFY_WIDTH - 1:
+    if getattr(spec, "method", None) != "dspark" or spec.num_speculative_tokens != VERIFY_WIDTH - 1:
         return False
     from vllm_ascend.utils import is_deepseek_v41
 
@@ -35,23 +32,34 @@ def supports_vmm_runner(runner) -> bool:
         and cfg.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
         and not cfg.scheduler_config.async_scheduling
         and offload.protected_positions is None
-        and offload.suffix_experts is None
     )
 
 
-def supports_vmm_layers(bindings) -> bool:
-    if len(bindings) != 40:
-        return False
+def _supports_weights(binding) -> bool:
+    scheme = binding.adapter.quant_scheme
+    activation = binding.adapter.activation
+    return (
+        binding.device.type == "npu"
+        and bool(binding.host_store.prepared)
+        and scheme.quant_type == QuantType.W4A8MXFP
+        and getattr(scheme, "group_size", None) == 32
+        and getattr(activation, "value", activation) == "silu"
+        and getattr(scheme, "use_expert_weight_list", True) is False
+    )
+
+
+def supports_vmm_layers(bindings, *, graph: bool) -> bool:
     first = bindings[0]
-    if first.num_slots not in (48, 52, 56):
+    if graph and (
+        len(bindings) != 40
+        or first.num_slots not in (48, 52, 56)
+        or first.num_experts != 384
+        or any(b.top_k != 6 for b in bindings)
+    ):
         return False
+    # The split between private and shared pages must match for every layer.
     if not all(
-        b.num_slots == first.num_slots
-        and b.num_experts == 384
-        and b.top_k == 6
-        and _supports_lists(b)
-        and b.host_store.prepared
-        for b in bindings
+        b.num_slots == first.num_slots and b.num_experts == first.num_experts and _supports_weights(b) for b in bindings
     ):
         return False
     import acl  # type: ignore[import-not-found]
@@ -74,34 +82,35 @@ def supports_vmm_layers(bindings) -> bool:
     )
 
 
-class VMMGraph:
-    """Own graph views, pinned copy plans and scratch residency for one model."""
+class VMMWeights:
+    """Share the first prefill buffer with private resident prefixes."""
 
     def __init__(self, manager, model):
         bindings = list(manager.bindings.values())
         layers = {
-            id(layer._expert_offload_binding): layer
+            layer._expert_offload_binding: layer
             for layer in model.modules()
-            if getattr(layer, "_expert_offload_binding", None) is not None
+            if hasattr(layer, "_expert_offload_binding")
         }
         self.manager = manager
-        self.last = bindings[-1]
-        self.stats: dict[int, Counter] = {rows: Counter() for rows in CAPTURE_ROWS}
+        # Only DSpark replay pins the final layer in prefill buffer 1.
+        self.last = bindings[-1] if manager.vmm_candidate else None
         first = bindings[0]
         torch.npu.synchronize(first.device)
         torch.npu.empty_cache()
         # The model config can carry an unindexed "npu". ACL physical
         # allocations and native tensors must use the actual indexed device.
         device = next(iter(first.resident.values())).device
-        logger.info("[VMM] configured=%s resident=%s", first.device, device)
         self.storage = VMMExpertStorage(device)
         self.views: dict = {}
         self.copy_plans: dict = {}
         self.prefill: dict[str, torch.Tensor] = {}
         try:
-            self.prefill = self.storage.bind(first.resident, first.num_experts)
-            for i, b in enumerate(bindings[:-1]):
-                self.views[b] = self.storage.bind(b.resident, b.num_experts, layers[id(b)])
+            self.prefill = self.storage.bind(first)
+            for i, b in enumerate(bindings):
+                if b is self.last:
+                    break
+                self.views[b] = self.storage.bind(b, layers[b])
                 self.copy_plans[b] = LocalExpertCopyPlan(b.host_store, self.views[b])
                 if i % 4 == 3:
                     torch.npu.empty_cache()
@@ -109,14 +118,6 @@ class VMMGraph:
         except BaseException:
             self.close()
             raise
-        logger.info("[VMM] prepared local H2D address tables for %d layers", len(self.copy_plans))
-        logger.info(
-            "[VMM] layers=%d slots=%d/384 prefill0_alias=True last=buffer1 grain=%d physical=%d",
-            len(self.views),
-            first.num_slots,
-            self.storage.grain,
-            self.storage.physical_bytes,
-        )
 
     def close(self):
         self.copy_plans.clear()
@@ -146,7 +147,6 @@ class VMMGraph:
         observed = self._observe(b, routes, n) if n and not defer_observe else None
         torch.npu.set_device(b.device)
         stream = self.manager.graph_load_stream
-        stats = self.stats[rows]
         with torch.npu.stream(stream):
             if b is self.last:
                 # The fixed final layer always reads the second full buffer.
@@ -155,45 +155,57 @@ class VMMGraph:
                 if pool.owners[1] is not b:
                     host_loads = pool._load(b, 1, stream=stream)
                     stream.synchronize()
-                b.record_cache_stats(observed, b.slot_to_expert, host_loads, full_pool=True)
-                if n:
-                    stats["steps"] += 1
-                    if stats["steps"] == 1 or stats["steps"] % 128 == 0:
-                        logger.debug("[VMM] replay rows=%d total=%s", rows, dict(stats))
+                if b.cache_stats_log_interval:
+                    b.record_cache_stats(observed, b.slot_to_expert, host_loads, full_pool=True)
                 return
-            slots, fill, extra = self.plan(b, selected)
-            if extra:
-                pool.owners[0] = None
-            # Start the borrowed copies while the host prepares the resident descriptors.
-            borrowed = tuple((e, b.num_slots + offset) for e, offset in extra)
-            for loads in (borrowed, fill):
-                if not loads:
-                    continue
-                TorchExpertTransfer.copy_experts(
-                    b.adapter,
-                    b.host_store,
-                    self.views[b],
-                    loads,
-                    b.device,
-                    stream=stream,
-                    copy_plan=self.copy_plans.get(b),
-                )
-            if defer_observe:
-                # Both batches are enqueued. Observe while DMA is running.
-                observed = self._observe(b, routes, n)
-            if borrowed or fill:
-                stream.synchronize()
-            b.record_cache_stats(observed, b.slot_to_expert, len(borrowed) + len(fill))
-            b.slot_to_expert = slots
-            b.mapping.update(slots + tuple(e for e, _ in extra))
-            if n:
-                stats["fit" if not extra else "wide" if len(selected) > 128 else "borrow"] += 1
-                stats["h2d"] += len(borrowed) + len(fill)
+            self.load(
+                b, selected, stream, replay=True, observed=observed, deferred=(routes, n) if defer_observe else None
+            )
+
+    def load(self, b, selected, stream, *, replay=False, observed=None, deferred=None):
+        """Eager copies, remap and GMM share one stream. Only callbacks need a fence."""
+        slots, fill, borrowed = self.plan(b, selected)
+        if borrowed:
+            self.manager.full_pool.owners[0] = None
+        # Start the borrowed copies while the host prepares the resident descriptors.
+        for loads in (borrowed, fill):
+            if not loads:
+                continue
+            TorchExpertTransfer.copy_experts(
+                b.adapter,
+                b.host_store,
+                self.views[b],
+                loads,
+                b.device,
+                stream=stream,
+                copy_plan=self.copy_plans.get(b),
+            )
+        if deferred is not None:
+            # Both batches are enqueued. Observe while DMA is running.
+            observed = self._observe(b, *deferred)
+        if replay and (borrowed or fill):
+            stream.synchronize()
+        if b.cache_stats_log_interval:
+            b.record_cache_stats(observed if replay else selected, b.slot_to_expert, len(borrowed) + len(fill))
+        b.slot_to_expert = slots
+        b.mapping.update(slots + tuple(e for e, _ in borrowed))
 
     @staticmethod
     def plan(b, selected):
         if len(selected) <= b.num_slots:
             slots, fill = b.plan_expert_loads(selected)
             return slots, fill, ()
-        resident, extra = plan_borrow(b.slot_to_expert, selected, lrc=b.lrc)
-        return resident.slots, resident.loads, extra
+
+        # Keep hits and admit the hottest misses into unused resident slots.
+        slots = list(b.slot_to_expert)
+        missing = sorted(selected.difference(slots))
+        free = [i for i, expert in enumerate(slots) if expert not in selected]
+        if free:
+            # Stable ties prefer lower IDs. Restore address order within each batch.
+            missing.sort(key=lambda expert: b.lrc.hotness(0, expert), reverse=True)
+            missing = sorted(missing[: len(free)]) + sorted(missing[len(free) :])
+        fill = tuple(zip(missing[: len(free)], free, strict=True))
+        for expert, slot in fill:
+            slots[slot] = expert
+        borrowed = tuple((expert, i) for i, expert in enumerate(missing[len(free) :], start=b.num_slots))
+        return tuple(slots), fill, borrowed
