@@ -240,6 +240,13 @@ class AscendCompilationConfig:
     fuse_norm_quant: bool = True
     fuse_qknorm_rope: bool = True
     fuse_muls_add: bool = True
+    # Prefill piecewise ACL-graph coverage for Qwen4 short-prefill requests.
+    # When prefill_cudagraph_capture_token_sizes is None, the platform appends
+    # the exact 39-token prefill bucket to the configured shared buckets.
+    enable_prefill_piecewise_cudagraph: bool = True
+    prefill_cudagraph_capture_token_sizes: list[int] | None = None
+    prefill_piecewise_preserve_triton_block_batching: bool = True
+    prefill_piecewise_preserve_block_batching_sizes: list[int] | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -800,7 +807,11 @@ class AscendConfig:
                 "enable_static_kernel": false,
                 "fuse_norm_quant": true,
                 "fuse_qknorm_rope": true,
-                "fuse_muls_add": true
+                "fuse_muls_add": true,
+                "enable_prefill_piecewise_cudagraph": true,
+                "prefill_cudagraph_capture_token_sizes": null,
+                "prefill_piecewise_preserve_triton_block_batching": true,
+                "prefill_piecewise_preserve_block_batching_sizes": null
             },
             "ascend_fusion_config": {
                 "fusion_ops_gmmswigluquant": true

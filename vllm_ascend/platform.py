@@ -649,6 +649,7 @@ class NPUPlatform(Platform):
             vllm_config,
             compile_backend=cls.get_compile_backend(),
             enable_shared_expert_dp=ascend_config.enable_shared_expert_dp,
+            ascend_config=ascend_config,
         )
         _setup_worker_and_scheduler(vllm_config, ascend_config)
 
@@ -1626,6 +1627,7 @@ def _setup_compile_backend(
     compile_backend: str,
     *,
     enable_shared_expert_dp: bool = False,
+    ascend_config: Any = None,
 ) -> None:
     """Recompute cudagraph sizes and setup the compile backend.
 
@@ -1677,6 +1679,43 @@ def _setup_compile_backend(
         scheduler_config.max_num_batched_tokens = max_num_tokens
 
     compilation_config.cudagraph_num_of_warmups = 1
+    prefill_piecewise_cfg = getattr(
+        getattr(ascend_config, "ascend_compilation_config", None),
+        "enable_prefill_piecewise_cudagraph",
+        False,
+    )
+    if prefill_piecewise_cfg:
+        prefill_capture_sizes = getattr(
+            ascend_config.ascend_compilation_config,
+            "prefill_cudagraph_capture_token_sizes",
+            None,
+        )
+        if prefill_capture_sizes is None:
+            # Keep already-configured prefill buckets and add the exact
+            # 39-token Qwen4 main-example bucket.
+            shared_sizes = list(compilation_config.cudagraph_capture_sizes or [])
+            prefill_capture_sizes = sorted({*shared_sizes, 39})
+        if prefill_capture_sizes is not None:
+            if not compilation_config.cudagraph_mode.has_piecewise_cudagraphs():
+                logger.warning_once(
+                    "enable_prefill_piecewise_cudagraph ignores prefill sizes because "
+                    "cudagraph_mode=%s does not include PIECEWISE.",
+                    compilation_config.cudagraph_mode,
+                )
+            else:
+                sizes = sorted({int(size) for size in prefill_capture_sizes})
+                if sizes and all(size > 0 for size in sizes):
+                    compilation_config.prefill_cudagraph_capture_token_sizes = sizes
+                    compilation_config.max_prefill_cudagraph_capture_tokens = sizes[-1]
+                    logger.info(
+                        "Prefill piecewise cudagraph enabled: prefill_capture_token_sizes=%s",
+                        sizes,
+                    )
+                else:
+                    logger.warning(
+                        "Invalid prefill_cudagraph_capture_token_sizes=%s; keeping defaults.",
+                        prefill_capture_sizes,
+                    )
     vllm_config._set_cudagraph_sizes()
     if compilation_config.cudagraph_mode != CUDAGraphMode.NONE and not vllm_config.model_config.enforce_eager:
         prefill_sizes = compilation_config.prefill_cudagraph_capture_token_sizes
