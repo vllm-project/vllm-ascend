@@ -26,7 +26,11 @@ on:
 defaults:
   run:
     shell: bash -el {0}
-
+  pull_request:
+    branches:
+      - 'main'
+      - '*-dev'
+      - 'releases/v*'
 # only cancel in-progress runs of the same workflow
 # and ignore the lint / 1 card / 4 cards test type
 concurrency:
@@ -85,7 +89,8 @@ jobs:
         strategy:
           fail-fast: false
           matrix:
-            part: [0, 1, 2, 3, 4, 5, 6, 7]
+            part: [0, 1, 2, 3, 4, 5, 6]
+            #part: [0, 1, 2, 3, 4, 5, 6, 7]
             num_npus: [1]
         container:
           image: ${{ fromJSON(needs.ensure-csrc-cache.outputs.images)['a2-arm64-ubuntu'] }}
@@ -187,6 +192,7 @@ jobs:
               uv pip install --no-deps mhc==0.5.5
               uv pip install "smg-grpc-servicer==0.16.0"
               uv pip install --no-deps botocore boto3 s3transfer
+              uv pip install azure-core azure-storage-blob azure-identity
 
           - name: Install FLA NPU and FlashInfer Ascend for A2 upstream tests
             run: |
@@ -206,11 +212,12 @@ jobs:
               python3 ../.github/workflows/scripts/run_suite.py \
                 --suite e2e-upstream_singlecard \
                 --auto-partition-id "${{ matrix.part }}" \
-                --auto-partition-size 8 \
+                --auto-partition-size 7 \
                 --continue-on-error
 
     e2e-upstream_multicard:
-        runs-on: linux-aarch64-a2b3-${{ matrix.num_npus }}
+        runs-on: linux-aarch64-a2b3-0
+        #runs-on: linux-aarch64-a2b3-${{ matrix.num_npus }}
         needs: [resolve-tag, ensure-csrc-cache]
         strategy:
           fail-fast: false
@@ -324,7 +331,8 @@ jobs:
                 --continue-on-error
               
     e2e-upstream_online:
-        runs-on: linux-aarch64-a2b3-${{ matrix.num_npus }}
+        runs-on: linux-aarch64-a2b3-0
+        #runs-on: linux-aarch64-a2b3-${{ matrix.num_npus }}
         needs: [resolve-tag, ensure-csrc-cache]
         strategy:
           fail-fast: false
