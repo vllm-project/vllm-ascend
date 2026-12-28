@@ -149,7 +149,7 @@
 /vllm_ascend/ops/activation.py @zzzzwwjj
 /vllm_ascend/ops/agmm.py @z00995494
 /vllm_ascend/ops/bailing_moe_linear_attn.py @zzzzwwjj
-/vllm_ascend/ops/bailing_moe_v3_kda.py @ghphotoframe
+/vllm_ascend/ops/bailing_moe_v3_kda.py @ghphotoframe @zzzzwwjj
 /vllm_ascend/ops/cann_keypool.py @Biuapha @lijiahang226
 /vllm_ascend/ops/causal_conv1d.py @shaopeng-666
 /vllm_ascend/ops/conv.py @shaopeng-666
@@ -276,7 +276,7 @@
 /vllm_ascend/worker/v2/utils.py @zzzzwwjj
 
 # Models
-/vllm_ascend/models/bailing_moe_v3.py @ghphotoframe
+/vllm_ascend/models/bailing_moe_v3.py @ghphotoframe @hust17yixuan @Dawn952
 /vllm_ascend/models/config.py @wxsIcey @Tflowers-0129 @Ronald1995 @zhenwenqi2024 @pisceskkk @zzzzwwjj @linfeng-yuan
 # /vllm_ascend/models/__init__.py
 # /vllm_ascend/models/common/
