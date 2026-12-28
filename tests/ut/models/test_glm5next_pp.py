@@ -16,6 +16,7 @@ import torch
 from torch import nn
 from vllm.config.compilation import CompilationMode
 from vllm.distributed import parallel_state
+from vllm.model_executor.model_loader import utils as model_loader_utils
 from vllm.model_executor.models.utils import PPMissingLayer
 from vllm.sequence import IntermediateTensors
 from vllm.v1.worker.gpu.pp_utils import PPHandler
@@ -48,6 +49,19 @@ def _stub_model(*, mhc: bool) -> Glm5NextModel:
 
 def _pp_group(*, is_first_rank: bool, is_last_rank: bool):
     return lambda: SimpleNamespace(is_first_rank=is_first_rank, is_last_rank=is_last_rank, world_size=2)
+
+
+def test_pp_skips_nonlocal_fp8_indexer_weights():
+    model = _stub_model(mhc=False)
+    model.config.n_routed_experts = None
+    model.layers = nn.ModuleList([nn.Identity(), PPMissingLayer()])
+    prefix = "layers.1.self_attn.indexer.wk."
+    weights = [
+        (prefix + "weight", torch.zeros(128, 128, dtype=torch.float8_e4m3fn)),
+        (prefix + "weight_scale_inv", torch.ones(1, 1)),
+    ]
+
+    assert model.load_weights(weights) == set()
 
 
 class _DeferredStateLayer(nn.Module):
@@ -86,9 +100,7 @@ def test_spec_decode_pp_embedding_is_loaded_by_target(monkeypatch, pp_rank, draf
     group = SimpleNamespace(is_first_rank=pp_rank == 0, is_last_rank=pp_rank == 2, world_size=3)
     monkeypatch.setattr(glm5next_model, "get_pp_group", lambda: group)
     monkeypatch.setattr(parallel_state, "get_pp_group", lambda: group)
-    # v0.33.0 imports this helper directly; newer vLLM uses in_single_pp_stage.
-    if hasattr(eagle_utils, "get_pp_group"):
-        monkeypatch.setattr(eagle_utils, "get_pp_group", lambda: group)
+    monkeypatch.setattr(model_loader_utils, "get_model_cls", lambda _: SimpleNamespace(has_own_embed_tokens=False))
     monkeypatch.setattr(glm5next_model, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(glm5next_model, "make_layers", lambda *args, **kwargs: (0, 0, nn.ModuleList()))
     monkeypatch.setattr(glm5next_model, "RMSNorm", lambda *args, **kwargs: nn.Identity())
@@ -111,7 +123,6 @@ def test_spec_decode_pp_embedding_is_loaded_by_target(monkeypatch, pp_rank, draf
         parallel_config=SimpleNamespace(use_sequence_parallel_moe=False),
         compilation_config=SimpleNamespace(mode=CompilationMode.NONE),
         speculative_config=(
-            # v0.33.0 checks the method; the main pin checks these capabilities.
             SimpleNamespace(
                 method="dflash",
                 uses_target_hidden_states=True,

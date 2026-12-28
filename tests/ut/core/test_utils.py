@@ -27,28 +27,10 @@ import torch_npu
 from tests.ut.base import TestBase
 from vllm_ascend import ascend_forward_context, utils
 from vllm_ascend.ascend_config import FinegrainedTPConfig
+from vllm_ascend.core.decoder_append_prefill_scheduler import AsyncDecoderAppendPrefillRecomputeScheduler
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.ops.fused_moe.moe_comm_method import MoECommType
-
-
-def test_use_updatable_graph_does_not_require_current_vllm_config():
-    from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
-    from vllm_ascend.attention.mla_v1 import AscendMLABackend
-
-    with (
-        mock.patch(
-            "vllm_ascend.attention.utils.get_current_vllm_config",
-            side_effect=AssertionError("Current vLLM config is not set"),
-        ),
-        mock.patch("vllm.distributed.get_dcp_group") as get_dcp_group,
-    ):
-        get_dcp_group.return_value.world_size = 1
-        assert utils.use_updatable_graph(AscendMLABackend)
-        get_dcp_group.return_value.world_size = 2
-        assert utils.use_updatable_graph(AscendMLABackend)
-        assert utils.use_updatable_graph(AscendAttentionBackend)
-        assert not utils.use_updatable_graph(None)
 
 
 @pytest.mark.parametrize("device_type", list(AscendDeviceType))
@@ -823,6 +805,10 @@ def test_projection_tp_dp_coordination_for_moe_target_and_draft(
         not is_moe or (not ft_enabled and qkv_size == 1 and (is_draft or shared_size == 1))
     )
     assert utils.should_skip_allreduce_across_dp_group(config, is_draft_model=is_draft) is expect_skip
+    if is_moe and expect_skip:
+        assert utils.should_skip_allreduce_across_dp_group(
+            config, is_draft_model=is_draft, require_fused_mc2_for_decode=True
+        ) is (comm_type == MoECommType.FUSED_MC2)
 
 
 @pytest.mark.parametrize("layer_routes", [{}, {"fused": MoECommType.FUSED_MC2, "fallback": MoECommType.ALLTOALL}])
@@ -847,6 +833,68 @@ def test_moe_draft_keeps_dp_sync_for_non_mc2_route(monkeypatch, layer_routes):
     assert not utils.should_skip_allreduce_across_dp_group(config, is_draft_model=True)
 
 
+@pytest.fixture
+def recompute_dp_config(monkeypatch):
+    config = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(is_kv_consumer=True),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=4096, scheduler_cls=None),
+        compilation_config=SimpleNamespace(cudagraph_mode=SimpleNamespace(separate_routine=lambda: True)),
+    )
+    ascend = SimpleNamespace(
+        get_mc2_comm_alg=lambda: "fullmesh",
+        scheduler_config=SimpleNamespace(recompute_scheduler_enable=True, decoder_append_prefill_enable=False),
+        finegrained_tp_config=FinegrainedTPConfig(),
+    )
+    monkeypatch.setattr(utils, "get_ascend_config", lambda: ascend)
+    monkeypatch.setattr(utils, "is_moe_model", lambda _: True)
+    monkeypatch.setattr(utils, "get_potential_max_tokens", lambda: 8)
+    return config, ascend.scheduler_config
+
+
+@pytest.mark.parametrize(
+    "device, requires_sync",
+    [
+        (AscendDeviceType.A2, True),
+        (AscendDeviceType.A3, True),
+        (AscendDeviceType.A5, False),
+    ],
+)
+@pytest.mark.parametrize(
+    "enable_fused_mc2, megamoe, shared_fusion",
+    [
+        (1, True, True),
+        (1, True, False),
+        (1, False, False),
+        (0, True, False),
+    ],
+)
+def test_megamoe_dp_sync(
+    monkeypatch, recompute_dp_config, device, requires_sync, enable_fused_mc2, megamoe, shared_fusion
+):
+    config, _ = recompute_dp_config
+    config.parallel_config = SimpleNamespace(
+        data_parallel_size=16, enable_expert_parallel=True, decode_context_parallel_size=1
+    )
+    ascend = utils.get_ascend_config()
+    ascend.enable_fused_mc2 = enable_fused_mc2
+    ascend.megamoe_shared_expert_fusion = shared_fusion
+    monkeypatch.setattr("vllm_ascend.ascend_config._MEGA_MOE_SUPPORTED", megamoe)
+    monkeypatch.setattr(utils, "get_current_hardware_profile", lambda: get_hardware_profile(device))
+    monkeypatch.setattr(utils, "is_drafter_moe_model", lambda _: True)
+    monkeypatch.setattr(ascend_forward_context, "select_moe_comm_method", lambda *_: MoECommType.FUSED_MC2)
+    monkeypatch.setattr(ascend_forward_context, "select_draft_moe_comm_routes", lambda *_: (MoECommType.FUSED_MC2, {}))
+
+    # Active MegaMoE on A2/A3 must keep DP sync; downgraded/disabled fused MC2 and A5 can skip.
+    expected_skip = not (requires_sync and bool(enable_fused_mc2) and megamoe)
+    assert utils.should_skip_allreduce_across_dp_group(config) is expected_skip
+    assert utils.should_skip_allreduce_across_dp_group(config, is_draft_model=True) is expected_skip
+    assert utils.should_skip_allreduce_across_dp_group(config, require_fused_mc2_for_decode=True) is expected_skip
+
+    # A dense drafter also observes the worker-wide active MegaMoE guard.
+    monkeypatch.setattr(utils, "is_drafter_moe_model", lambda _: False)
+    assert utils.should_skip_allreduce_across_dp_group(config, is_draft_model=True) is expected_skip
+
+
 @pytest.mark.parametrize(
     "recompute, producer, decode_route, expected",
     [
@@ -856,24 +904,43 @@ def test_moe_draft_keeps_dp_sync_for_non_mc2_route(monkeypatch, layer_routes):
         (True, False, MoECommType.ALLTOALL, False),
     ],
 )
-def test_recompute_skips_dp_sync_on_decode_mc2_only(monkeypatch, recompute, producer, decode_route, expected):
-    config = SimpleNamespace(
-        kv_transfer_config=SimpleNamespace(is_kv_consumer=not producer),
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=1024),
-        compilation_config=SimpleNamespace(cudagraph_mode=SimpleNamespace(separate_routine=lambda: True)),
-    )
-    ascend = SimpleNamespace(
-        get_mc2_comm_alg=lambda: "fullmesh",
-        scheduler_config=SimpleNamespace(recompute_scheduler_enable=recompute),
-        finegrained_tp_config=FinegrainedTPConfig(),
-    )
-    monkeypatch.setattr(utils, "get_ascend_config", lambda: ascend)
-    monkeypatch.setattr(utils, "is_moe_model", lambda _: True)
-    monkeypatch.setattr(utils, "get_potential_max_tokens", lambda: 128)
+def test_recompute_skips_dp_sync_on_decode_mc2_only(
+    monkeypatch, recompute_dp_config, recompute, producer, decode_route, expected
+):
+    config, scheduler = recompute_dp_config
+    config.kv_transfer_config.is_kv_consumer = not producer
+    scheduler.recompute_scheduler_enable = recompute
     monkeypatch.setattr(
-        ascend_forward_context,
-        "select_moe_comm_method",
-        lambda n, _: decode_route if n == 128 else MoECommType.ALLTOALL,
+        ascend_forward_context, "select_moe_comm_method", lambda n, _: decode_route if n == 8 else MoECommType.ALLTOALL
+    )
+    assert utils.should_skip_allreduce_across_dp_group(config) is expected
+
+
+@pytest.mark.parametrize(
+    "append_enabled, scheduler_cls, prefill_route, separate_graphs, expected",
+    [
+        (True, None, MoECommType.ALLTOALL, True, False),
+        (True, None, MoECommType.MC2, True, False),
+        (True, None, MoECommType.MC2, False, True),
+        (
+            False,
+            "vllm_ascend.core.decoder_append_prefill_scheduler.DecoderAppendPrefillRecomputeScheduler",
+            MoECommType.ALLTOALL,
+            False,
+            False,
+        ),
+        (False, AsyncDecoderAppendPrefillRecomputeScheduler, MoECommType.ALLTOALL, True, False),
+    ],
+)
+def test_recompute_append_prefill_requires_compatible_dp_routes(
+    monkeypatch, recompute_dp_config, append_enabled, scheduler_cls, prefill_route, separate_graphs, expected
+):
+    config, scheduler = recompute_dp_config
+    scheduler.decoder_append_prefill_enable = append_enabled
+    config.scheduler_config.scheduler_cls = scheduler_cls
+    config.compilation_config.cudagraph_mode.separate_routine = lambda: separate_graphs
+    monkeypatch.setattr(
+        ascend_forward_context, "select_moe_comm_method", lambda n, _: MoECommType.MC2 if n == 8 else prefill_route
     )
     assert utils.should_skip_allreduce_across_dp_group(config) is expected
 

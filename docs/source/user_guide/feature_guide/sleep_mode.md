@@ -8,19 +8,28 @@ Since the generation and training phases may employ different model parallelism 
 
 ## Getting started
 
-With `enable_sleep_mode=True`, the way we manage memory (malloc, free) in vLLM is under a specific memory pool. During model loading and KV cache initialization, we tag the memory as a map: `{"weight": data, "kv_cache": data}`.
+With `enable_sleep_mode=True`, the way we manage memory (malloc, free) in vLLM is under a specific memory pool. Memory allocated during model loading, model-runner construction, and KV cache initialization is tagged as follows:
+
+| Tag | Contents | Sleep | Wake |
+| --- | --- | --- | --- |
+| `weights` | Model parameters | Level 1 backs up all weights; level 2 discards parameter-only allocations and backs up mixed/non-parameter ones | Restored from CPU, or reloaded after level 2 |
+| `runtime` | Persistent model-runner construction state | Backed up at both levels | Restored in place |
+| `kv_cache` | KV cache blocks | Discarded | Remapped empty; contents are undefined |
+| `workspace` | Per-step scratch | Discarded | Remapped empty and reallocated lazily |
+
+ACL graph memory is not allocated through a CaMem tag; it is managed by the optional extra cleanup path described below.
 
 The engine (v0/v1) supports two sleep levels to manage memory during idle periods:
 
 - Level 1 Sleep
-    - Action: Offloads model weights and discards the KV cache.
-    - Memory: Model weights are moved to CPU memory; KV cache is forgotten.
+    - Action: Offloads model weights and runtime state; discards KV cache and workspace scratch.
+    - Memory: Weights and runtime state are moved to CPU memory; KV cache and workspace contents are forgotten.
     - Use Case: Suitable when reusing the same model later.
-    - Note: Ensure sufficient CPU memory is available to hold the model weights.
+    - Note: Ensure sufficient CPU memory is available to hold the weights and runtime backups.
 
 - Level 2 Sleep
-    - Action: Discards both model weights and KV cache.
-    - Memory: The content of both the model weights and KV cache is forgotten.
+    - Action: Discards parameter-only weights allocations, backs up mixed/non-parameter weights and runtime state, and discards KV cache/workspace.
+    - Memory: Parameters rewritten by the following weight update are forgotten; other weights and runtime state are backed up.
     - Use Case: Ideal when switching to a different model or updating the current one.
 
 Since this feature uses the low-level API [AscendCL](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/82RC1alpha002/API/appdevgapi/appdevgapi_07_0000.html), in order to use sleep mode, you should follow the [installation guide](https://docs.vllm.ai/projects/ascend/en/latest/installation.html) and build from source. If you are using < v0.12.0rc1, remember to set `export COMPILE_CUSTOM_KERNELS=1`.

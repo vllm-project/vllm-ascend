@@ -5,15 +5,15 @@ import inspect
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import Any, Literal
 
 import torch
 from typing_extensions import Self
 from vllm.config import CacheConfig, VllmConfig
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
+    KVCacheGroup,
     KVCacheSpec,
     KVCacheTensor,
     MambaSpec,
@@ -23,15 +23,25 @@ from vllm.v1.kv_cache_interface import (
 from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
     FullAttentionSpec,
-    KVCacheSpecRegistry,
     SlidingWindowMLASpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
+    legacy_allocation_blocks,
+    legacy_block_table_width,
 )
-from vllm_ascend.utils import vllm_version_is
 
-if not vllm_version_is("0.34.0"):
-    from vllm_ascend.core.kv_cache_compat import legacy_allocation_blocks, legacy_block_table_width
+
+@dataclass(frozen=True)
+class KVCacheBackingLayout:
+    """Logical block span and the physical owner of each independently scheduled layer."""
+
+    block_size: int
+    backing_layers: dict[str, str]
+
+
+def get_shared_backing_layers(groups: list[KVCacheGroup]) -> dict[str, str]:
+    """The draft group follows its target and shares pages, but not block IDs."""
+    return getattr(groups[-1], "backing_layers", {}) if groups else {}
 
 
 @dataclass(kw_only=True)
@@ -232,6 +242,12 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
     num_query_heads: int = 1
     kv_lora_rank: int | None = None
     qk_rope_head_dim: int | None = None
+    # TODO(#23913): Remove this field once FIA and FlashMLA have separate backends.
+    mla_cache_layout: Literal["component_major", "token_interleaved"] | None = None
+    # True stores each component across all blocks, e.g. [L0 L1][R0 R1].
+    # False keeps components within a page or interleaves them per token.
+    # TODO: Remove this flag once GLM DSA supports non-contiguous SFA cache components.
+    contiguous_cache_components: bool = True
     scale_dim: int = 0
     scale_dtype: torch.dtype = torch.int8
     # Sparse C8 changes the main cache into one packed byte tensor. Keep that
@@ -303,6 +319,8 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
                 spec.num_query_heads,
                 spec.kv_lora_rank,
                 spec.qk_rope_head_dim,
+                spec.mla_cache_layout,
+                spec.contiguous_cache_components,
                 spec.scale_dtype,
                 spec.cache_sparse_sfa_c8,
                 spec.cache_sparse_sfa_turboquant,
@@ -323,33 +341,13 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
             "Causal target layers and non-causal multi-token draft layers must use separate KV cache groups."
         )
         first_spec = specs[0]
-        if vllm_version_is("0.34.0"):
-            merged = super().merge(specs)
-        else:
-            assert all(spec == first_spec for spec in specs), "All MLA layers must use the same cache layout."
-            merged = first_spec
-        return replace(
-            merged,
-            scale_dim=first_spec.scale_dim,
-            num_query_heads=first_spec.num_query_heads,
-            kv_lora_rank=first_spec.kv_lora_rank,
-            qk_rope_head_dim=first_spec.qk_rope_head_dim,
-            scale_dtype=first_spec.scale_dtype,
-            alignment=first_spec.alignment,
-            cache_sparse_sfa_c8=first_spec.cache_sparse_sfa_c8,
-            cache_sparse_sfa_turboquant=first_spec.cache_sparse_sfa_turboquant,
-            cache_sparse_sfa_hif8=first_spec.cache_sparse_sfa_hif8,
-            store_on_host=first_spec.store_on_host,
-            indexes_kv_by_block_stride=first_spec.indexes_kv_by_block_stride,
-            # A merged mixed group must remain in the target lookup. Per-layer
-            # draft ownership is retained by UniformTypeKVCacheSpecs where
-            # target and draft have distinct physical layouts.
-            is_draft=all(spec.is_draft for spec in specs),
-        )
+        assert all(spec == first_spec for spec in specs), "All MLA layers must use the same cache layout."
+        # A merged mixed group must remain in the target lookup. Per-layer
+        # draft ownership is retained by UniformTypeKVCacheSpecs where
+        # target and draft have distinct physical layouts.
+        return replace(first_spec, is_draft=all(spec.is_draft for spec in specs))
 
     def max_num_blocks_per_req(self, vllm_config: VllmConfig, max_len: int) -> int:
-        if vllm_version_is("0.34.0"):
-            return super().max_num_blocks_per_req(vllm_config, max_len)
         return legacy_block_table_width(self, vllm_config, max_len)
 
     def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
@@ -360,6 +358,11 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
         if self.dcp_sharded and dcp_world_size > 1:
             max_model_len = cdiv(max_model_len, dcp_world_size)
         return cdiv(max_model_len, self.block_size) * self.page_size_bytes
+
+
+@dataclass(frozen=True, kw_only=True)
+class AscendIndexerKPoolSpec(AscendMLAAttentionSpec):
+    """Compressed indexer history with the same DCP token owners as MLA."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -376,6 +379,13 @@ class AscendPackedAttentionSpec(FullAttentionSpec, ABC):
 @dataclass(frozen=True, kw_only=True)
 class AscendMiniMaxM3Int8CacheSpec(AscendPackedAttentionSpec):
     """INT8 K/V with one FP32 GBSA K scale per token and head."""
+
+    @staticmethod
+    def get_backing_layout(specs: dict[str, KVCacheSpec]) -> KVCacheBackingLayout | None:
+        # Loading the model package eagerly would import the model on unrelated workers.
+        from vllm_ascend.models.minimax_m3.cache_config import get_dspark_backing_layout
+
+        return get_dspark_backing_layout(specs)
 
     @property
     def state_content_size_bytes(self) -> int:
@@ -408,6 +418,9 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
     scale_dtype: torch.dtype = torch.int8
     cache_sparse_li_c8: bool = False
     cache_sparse_li_c4: bool = False
+    # True stores [K0 K1][S0 S1]. False stores [K0 S0][K1 S1].
+    # TODO: Remove this flag once GLM DSA supports non-contiguous Indexer cache components.
+    contiguous_cache_components: bool = True
     cache_dtype_str: str | None = None
     sfa_dcp_replicated_indexer_size: int = 1
     # Each TP rank stores block_size / indexer_cp_size tokens per logical block.
@@ -416,13 +429,9 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
     block_table_block_size: int | None = None
 
     def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
-        if vllm_version_is("0.34.0"):
-            return super().max_memory_usage_bytes(vllm_config)
         return legacy_allocation_blocks(self, vllm_config) * self.page_size_bytes
 
     def max_num_blocks_per_req(self, vllm_config: VllmConfig, max_len: int) -> int:
-        if vllm_version_is("0.34.0"):
-            return super().max_num_blocks_per_req(vllm_config, max_len)
         return legacy_block_table_width(self, vllm_config, max_len)
 
     def copy_with_new_block_size(self, block_size: int) -> Self:
@@ -434,8 +443,7 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
     @property
     def state_content_size_bytes(self) -> int:
         # The V2 layout planner derives strides from stored row bytes. Include
-        # replicated K/scale regions so its descriptors cover the full page;
-        # the indexer reshape still exposes component-major K/scale views.
+        # replicated K/scale regions so its descriptors cover the full page.
         return self.sfa_dcp_replicated_indexer_size * (
             self.head_size * get_dtype_size(self.dtype) + self.scale_dim * get_dtype_size(self.scale_dtype)
         )
@@ -473,11 +481,8 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
         )
         # Preserve Core's role, padding and stride alignment, and reuse its
         # standard-field validation before restoring the Ascend-only fields.
-        if vllm_version_is("0.34.0"):
-            merged = super().merge(specs)
-        else:
-            merged = specs[0]
-            assert all(spec == merged for spec in specs), "All SFA indexer layers must use the same cache layout."
+        merged = specs[0]
+        assert all(spec == merged for spec in specs), "All SFA indexer layers must use the same cache layout."
         return replace(
             merged,
             scale_dim=scale_dim_set.pop(),
@@ -519,20 +524,14 @@ class AscendSlidingWindowMLASpec(SlidingWindowMLASpec):
         )
         assert len({spec.alignment for spec in specs}) == 1
         assert len({spec.indexes_kv_by_block_stride for spec in specs}) == 1
-        if not vllm_version_is("0.34.0"):
-            assert len({spec.bounded_replay for spec in specs}) == 1, (
-                "All sliding-window layers must use the same replay policy."
-            )
-            assert len({spec.extra_retained_tokens for spec in specs}) == 1, (
-                "All sliding-window layers must use the same retained token count."
-            )
-            assert all(spec == specs[0] for spec in specs), "All sliding-window layers must use the same cache layout."
-            return specs[0]
-        return replace(
-            super().merge(specs),
-            alignment=specs[0].alignment,
-            indexes_kv_by_block_stride=specs[0].indexes_kv_by_block_stride,
+        assert len({spec.bounded_replay for spec in specs}) == 1, (
+            "All sliding-window layers must use the same replay policy."
         )
+        assert len({spec.extra_retained_tokens for spec in specs}) == 1, (
+            "All sliding-window layers must use the same retained token count."
+        )
+        assert all(spec == specs[0] for spec in specs), "All sliding-window layers must use the same cache layout."
+        return specs[0]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -584,8 +583,6 @@ class AscendIndexerKPoolTailSpec(SlidingWindowSpec):
     @classmethod
     def merge(cls, specs: list[Self]) -> Self:
         assert all(isinstance(spec, cls) for spec in specs)
-        if vllm_version_is("0.34.0"):
-            return super().merge(specs)
         first = specs[0]
         assert all(spec == first for spec in specs), "All indexer tails must use the same cache layout."
         return replace(first)
@@ -616,41 +613,3 @@ class AscendCircularBufferSpec(CircularBufferSpec):
 
     def is_uniform_with_collection(self, kv_cache_specs: dict[str, KVCacheSpec]) -> bool:
         return all(isinstance(spec, AscendCircularBufferSpec) for spec in kv_cache_specs.values())
-
-
-def register_ascend_kv_cache_specs() -> None:
-    from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferManager
-    from vllm_ascend.models.glm5next.kv_cache import KpoolTailManager
-
-    KVCacheSpecRegistry.register(
-        kvcache_spec_cls=AscendCircularBufferSpec,
-        manager_class=AscendCircularBufferManager,
-        uniform_type_base_spec=AscendCircularBufferSpec,
-    )
-
-    KVCacheSpecRegistry.register(
-        kvcache_spec_cls=AscendMLAAttentionSpec,
-        manager_class=FullAttentionManager,
-        uniform_type_base_spec=FullAttentionSpec,
-    )
-    KVCacheSpecRegistry.register(
-        kvcache_spec_cls=AscendMiniMaxM3Int8CacheSpec,
-        manager_class=FullAttentionManager,
-        uniform_type_base_spec=FullAttentionSpec,
-    )
-    KVCacheSpecRegistry.register(
-        kvcache_spec_cls=AscendSFAIndexerCacheSpec,
-        manager_class=FullAttentionManager,
-        uniform_type_base_spec=FullAttentionSpec,
-    )
-    KVCacheSpecRegistry.register(
-        kvcache_spec_cls=AscendSlidingWindowMLASpec,
-        manager_class=SlidingWindowManager,
-        uniform_type_base_spec=SlidingWindowMLASpec,
-    )
-
-    KVCacheSpecRegistry.register(
-        kvcache_spec_cls=AscendIndexerKPoolTailSpec,
-        manager_class=KpoolTailManager,
-        uniform_type_base_spec=AscendIndexerKPoolTailSpec,
-    )

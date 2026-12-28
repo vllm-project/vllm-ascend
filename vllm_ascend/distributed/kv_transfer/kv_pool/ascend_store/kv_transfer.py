@@ -5,16 +5,19 @@ import queue
 import threading
 import time
 from collections.abc import Callable
+from enum import Enum
 from typing import Any
 
 import numpy as np
 from vllm.distributed.kv_events import BlockStored
 from vllm.logger import logger
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import AttentionLoadGate
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
     Backend,
+    BatchResultShapeError,
     require_aligned_batch_results,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import MemoryLocation
@@ -65,6 +68,117 @@ def get_bulk_by_memory_location(
         for i, code in zip(indices, require_aligned_batch_results("Bulk GET", batch_keys, codes), strict=True):
             results[i] = code
     return results
+
+
+def dcp_write_layout(
+    tp_rank: int,
+    tp_size: int,
+    pcp_rank: int,
+    pcp_size: int,
+    dcp_size: int,
+    put_step: int,
+    align_state: bool = False,
+) -> tuple[int, int, int]:
+    """Return (shard_rank, shard_size, block_stored_factor) for DCP block writes.
+
+    DCP stores a block as ``dcp_size`` interleaved context shards, and a
+    lookup counts a hit only when all shards exist. Ranks are grouped by
+    transposing the PCP/TP dims and chunking ``tp_size * pcp_size`` ranks by
+    ``dcp_size`` ("DCP spans PCP first, then TP"), so one group covers every
+    shard of a block, while different groups are full replicas of each other
+    when all TP ranks hold identical KV (``put_step == tp_size``, e.g. MLA
+    with a single KV head). Block ownership then rotates across the replica
+    groups: every shard key gets exactly one writer, and ``factor = groups``
+    closes the BlockStored quorum exactly when the duty group's ``dcp_size``
+    members have each reported (``count * factor >= num_workers`` with
+    ``num_workers = tp*pcp*pp`` ⟺ ``count >= dcp*pp``).
+
+    Align-state groups key by ``tp_rank``, and models with
+    ``put_step < tp_size`` have per-rank-unique keys (or only a pre-existing
+    non-DCP replication overlap for ``1 < put_step < tp_size``): all ranks
+    write every block and the factor is 1.
+    """
+    if not align_state and put_step == tp_size:
+        assert (tp_size * pcp_size) % dcp_size == 0, (
+            f"dcp_size={dcp_size} must divide tp_size*pcp_size={tp_size * pcp_size}"
+        )
+        groups = (tp_size * pcp_size) // dcp_size
+        my_group = (tp_rank * pcp_size + pcp_rank) // dcp_size
+        return my_group, groups, groups
+    return 0, 1, 1
+
+
+class KeyHeadMode(Enum):
+    """How a cache group's ``head_or_tp_rank`` key field derives from a rank.
+
+    The write side (key metadata) and the lookup expansion must share this
+    single mapping: expanding the key fields independently of it invents
+    coordinates no rank ever writes.
+    """
+
+    # Regular attention: tp_rank // put_step (MLA collapses to 0 because
+    # put_step == tp_size).
+    TP_STEP = "tp_step"
+    # Align-state groups and layerwise sharded Mamba: tp_rank.
+    TP_RANK = "tp_rank"
+    # Head-sharded Mamba/KDA: the flattened TP-major index
+    # tp_rank * pcp_size + pcp_rank.
+    TP_PCP_IDX = "tp_pcp_idx"
+    # KVPP: the flattened PCP-major index pcp_rank * tp_size + tp_rank.
+    PCP_TP_IDX = "pcp_tp_idx"
+
+
+def key_head_or_tp_rank(
+    mode: KeyHeadMode,
+    tp_rank: int,
+    pcp_rank: int,
+    tp_size: int,
+    pcp_size: int,
+    put_step: int = 1,
+) -> int:
+    """Return one rank's ``head_or_tp_rank`` key field for a group."""
+    if mode is KeyHeadMode.TP_PCP_IDX:
+        return tp_rank * pcp_size + pcp_rank
+    if mode is KeyHeadMode.PCP_TP_IDX:
+        return pcp_rank * tp_size + tp_rank
+    if mode is KeyHeadMode.TP_RANK:
+        return tp_rank
+    return tp_rank // put_step
+
+
+def group_lookup_key_coordinates(
+    mode: KeyHeadMode,
+    tp_size: int,
+    pcp_size: int,
+    dcp_size: int,
+    put_step: int = 1,
+) -> list[tuple[int, int]]:
+    """Return the ``(head_or_tp_rank, dcp_rank)`` pairs ranks actually write.
+
+    A rank's DCP shard is ``idx % dcp_size`` with the same flattened index
+    ``idx = tp_rank * pcp_size + pcp_rank`` that DCP group creation uses
+    ("DCP spans PCP first, then TP"). For head-sharded Mamba/KDA both key
+    fields derive from that one index, so only the diagonal of the
+    head x dcp grid ever exists in the pool -- e.g. TP2/PCP2/DCP4 writes
+    exactly (0, 0), (1, 1), (2, 2), (3, 3). Lookup must check exactly this
+    set: the hit check requires every variant to exist, and a cross-product
+    expansion invents phantom pairs whose permanent absence structurally
+    zeroes the prefix hit rate.
+
+    Pairs are sorted by ``(dcp_rank, head_or_tp_rank)`` so the expansion
+    keeps the legacy shard ordering whenever the sets coincide.
+    """
+    pairs: set[tuple[int, int]] = set()
+    for tp_rank in range(tp_size):
+        for pcp_rank in range(pcp_size):
+            idx = tp_rank * pcp_size + pcp_rank
+            pairs.add(
+                (
+                    key_head_or_tp_rank(mode, tp_rank, pcp_rank, tp_size, pcp_size, put_step),
+                    idx % dcp_size,
+                )
+            )
+    return sorted(pairs, key=lambda pair: (pair[1], pair[0]))
 
 
 class KVTransferThread(threading.Thread):
@@ -120,7 +234,7 @@ class KVTransferThread(threading.Thread):
                 if len(request.block_ids_by_group) == 1
                 for group in request.block_ids_by_group
                 for block_id in group
-                if block_id > 0
+                if block_id != NULL_BLOCK_ID
             )
 
     def get_and_clear_failed_requests(self) -> set[str]:
@@ -251,9 +365,14 @@ class KVTransferThread(threading.Thread):
         if not (len(all_buffers) == len(all_sizes) == len(all_offsets) == len(keys)):
             raise ValueError("Layerwise range metadata must contain one buffer/size/offset row per key")
         has_zero_size = False
+        previous_sizes = None
         for buffers, sizes, offsets in zip(all_buffers, all_sizes, all_offsets, strict=True):
             if not (len(buffers) == len(sizes) == len(offsets)):
                 raise ValueError("Layerwise range rows must align buffers, sizes, and offsets")
+            # Shared layouts need one size scan, but still check every row's shape.
+            if sizes is previous_sizes:
+                continue
+            previous_sizes = sizes
             if sizes:
                 smallest = min(sizes)
                 if smallest < 0:
@@ -348,16 +467,53 @@ class KVTransferThread(threading.Thread):
             )
             return [False] * len(keys)
 
-    def _get_missing_indices(self, keys: list[str], require_exists_check: bool = False) -> list[int]:
+    def check_keys_exist(self, keys: list[str], req_id: str | None = None) -> list[int] | None:
+        """Return validated 0/1 statuses or None to skip this save on any failed check."""
+        if not keys:
+            return []
+        req_id = req_id or "unknown"
+        store = self.m_store
+        has_save_check = callable(getattr(type(store), "exists_for_save", None))
+        exists_fn = store.exists_for_save if has_save_check else store.exists
+        try:
+            raw = exists_fn(keys)
+        except Exception as exc:
+            error_type = type(exc).__name__
+            logger.warning("KV store existence check failed for request %s: type=%s, error=%s", req_id, error_type, exc)
+            return None
+        try:
+            results = require_aligned_batch_results("exists", keys, raw)
+        except BatchResultShapeError as exc:
+            logger.warning("KV store existence check returned malformed results for request %s: %s", req_id, exc)
+            return None
+        failed = [code for code in results if code not in (0, 1)]
+        if failed:
+            logger.warning(
+                "KV store existence check failed for request %s: %d/%d keys failed (codes=%s)",
+                req_id,
+                len(failed),
+                len(keys),
+                sorted(set(failed)),
+            )
+            return None
+        return results
+
+    def _get_missing_indices(
+        self,
+        keys: list[str],
+        require_exists_check: bool = False,
+        req_id: str | None = None,
+    ) -> list[int] | None:
         """Filter existing keys unless the backend can do so during put.
 
         Callers that need the exact newly stored key set, such as KV event
-        publishers, can force connector-side filtering.
+        publishers, can force connector-side filtering. Return None when the
+        existence check fails so callers skip the optional save.
         """
         if not require_exists_check and not self.m_store.requires_exists_before_put:
             return list(range(len(keys)))
-        exists_states = self.lookup(keys)
-        return [index for index, exists in enumerate(exists_states) if not exists]
+        exists_states = self.check_keys_exist(keys, req_id=req_id)
+        return None if exists_states is None else [index for index, exists in enumerate(exists_states) if not exists]
 
     def update_kv_event(self, event: list[BlockStored]) -> None:
         with self.kv_event_lock:
@@ -368,13 +524,6 @@ class KVTransferThread(threading.Thread):
             events = self.kv_events.copy()
             self.kv_events.clear()
         return events
-
-    @staticmethod
-    def _skip_null_blocks(req_meta: ReqMeta, group_id: int, cache_role: str = "kv") -> bool:
-        if cache_role != "kv":
-            return False
-        skip_flags = req_meta.skip_null_blocks_by_group
-        return group_id < len(skip_flags) and skip_flags[group_id] if skip_flags else False
 
     def _prepare_value(
         self,
@@ -443,6 +592,7 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         token_database: ChunkedTokenDatabase,
         block_size: int | list[int],
         tp_rank: int,
+        tp_size: int = 1,
         pcp_rank: int = 0,
         pcp_size: int = 1,
         dcp_size: int = 1,
@@ -466,6 +616,7 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             name="KVCacheSendingThread",
         )
         self.host_memory_group_ids = host_memory_group_ids
+        self.tp_size = tp_size
         self.pcp_rank = pcp_rank
         self.pcp_size = pcp_size
         self.put_step = put_step
@@ -492,18 +643,25 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         # the normal Decode path.
         self._retry_token_ids: dict[str, tuple[int, list[int]]] = {}
 
-    def lookup_store_keys(self, keys: list[str], kv_cache_group_id: int = 0) -> list[bool] | None:
+    def lookup_store_keys(
+        self,
+        keys: list[str],
+        kv_cache_group_id: int = 0,
+        req_id: str | None = None,
+    ) -> list[bool] | None:
         """Return existence in the logical Decode-key domain.
 
         A Decode consumer may expand one logical block into one key per
         Prefill PP rank. The block is reusable only when every expanded key is
         present; checking only ``@pp_rank:0`` would turn a partial PUT into a
         false hit and permanently skip the missing partitions on retry.
-        Return None after logging malformed results; callers must fail the job.
+        Return None after logging failed or malformed results; callers must
+        skip the save and fail the job.
         """
         partitions = getattr(self.token_database, "partitions", None)
         if self.kv_role != "kv_consumer" or not keys or partitions is None or len(partitions) <= 1:
-            return [bool(value) for value in self.lookup(keys)]
+            results = self.check_keys_exist(keys, req_id=req_id)
+            return None if results is None else [bool(value) for value in results]
 
         empty_buffers: list[list[int]] = [[] for _ in keys]
         expanded_keys, _, _ = self._decode_adaptor_prefill_pp(
@@ -521,10 +679,12 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         if partitions_per_key == 0:
             logger.error("Prefill-PP key adaptor returned no store keys")
             return None
-        expanded_exists = self.lookup(expanded_keys)
-        if len(expanded_exists) != len(expanded_keys):
+        expanded_exists = self.check_keys_exist(expanded_keys, req_id=req_id)
+        if expanded_exists is None:
             logger.error(
-                "KV store returned %s lookup results for %s Prefill-PP keys", len(expanded_exists), len(expanded_keys)
+                "KV store existence check failed for %s logical (%s physical) Prefill-PP keys",
+                len(keys),
+                len(expanded_keys),
             )
             return None
         return [
@@ -757,8 +917,6 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         current_event = req_meta.current_event
         # A boundary value is a complete physical page/checkpoint, keyed by
         # its logical hash boundary. Never slice a head-major page by bytes.
-        if current_event is not None:
-            current_event.synchronize()
         boundary_values = {}
         assert req_meta.boundary_puts is not None
         for group, block, boundary in req_meta.boundary_puts:
@@ -774,13 +932,20 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
                 raise ValueError("Boundary state has no transferable buffers")
             boundary_values[key] = (addrs, sizes)
         keys = list(boundary_values)
-        missing_indices = self._get_missing_indices(keys)
+        missing_indices = self._get_missing_indices(keys, req_id=req_meta.req_id)
+        if missing_indices is None:
+            return False
         if not missing_indices:
             return True
+        if current_event is not None:
+            current_event.synchronize()
         keys = [keys[index] for index in missing_indices]
         adds = [boundary_values[key][0] for key in keys]
         sizes = [boundary_values[key][1] for key in keys]
-        result = self.m_store.put(keys, adds, sizes)
+        # Boundary keys belong to the same conversation as normal saves,
+        # so keep session affinity for their placement as well.
+        session_ids = [req_meta.affinity_session_id] * len(keys)
+        result = self.m_store.put(keys, adds, sizes, session_ids)
         if isinstance(result, list):
             if len(result) != len(keys) or not all(result):
                 return False
@@ -878,6 +1043,43 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             return 1
         return self.put_step
 
+    def block_write_sharding(self, group_id: int = 0) -> tuple[int, int]:
+        """Return (shard_rank, shard_size) selecting the blocks this rank publishes.
+
+        With DCP the mapping is shared with the BlockStored quorum (see
+        dcp_write_layout): when all TP ranks hold identical KV
+        (put_step == tp_size, e.g. MLA), block ownership rotates across the
+        DCP replica groups so every @dcp shard key has exactly one writer and
+        no two ranks race on the same key; otherwise every rank writes every
+        block under its own unique keys.
+
+        Without DCP, blocks are distributed across PCP ranks and KV-head TP
+        replicas (put_step) so that each block is written exactly once.
+        Ownership keys on the absolute block index (see _iter_token_chunks),
+        so it cannot shift when ranks' save frontiers diverge:
+            PCP=2, TP=4, KV heads=2, tp_replicas=2:
+            PCP  TP (KV 0 / KV 1)  shard_rank  owned block indices
+             0        0 / 2            0      0, 4, ...
+             0        1 / 3            1      1, 5, ...
+             1        0 / 2            2      2, 6, ...
+             1        1 / 3            3      3, 7, ...
+        """
+        if self.dcp_size > 1:
+            align_state_group = group_id < len(self.group_uses_align_state) and self.group_uses_align_state[group_id]
+            shard_rank, shard_size, _ = dcp_write_layout(
+                self.tp_rank,
+                self.tp_size,
+                self.pcp_rank,
+                self.pcp_size,
+                self.dcp_size,
+                self.put_step,
+                align_state=align_state_group,
+            )
+            return shard_rank, shard_size
+        tp_replicas = self._tp_replicas(group_id)
+        shard_rank = self.pcp_rank * tp_replicas + self.tp_rank % tp_replicas
+        return shard_rank, self.pcp_size * tp_replicas
+
     def _handle_stored_request(self, req_meta: ReqMeta) -> bool:
         """Store missing KV chunks; log validation/PUT failures and return False."""
         if req_meta.can_save is False:
@@ -894,15 +1096,7 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             store_masks = None
         load_spec = req_meta.load_spec
         skip_start = load_spec.vllm_cached_tokens if load_spec is not None else 0
-        skip_end = (
-            (
-                load_spec.kvpool_store_skip_tokens
-                if load_spec.kvpool_store_skip_tokens is not None
-                else load_spec.kvpool_cached_tokens
-            )
-            if load_spec is not None
-            else 0
-        )
+        skip_end = load_spec.store_skip_tokens if load_spec is not None else 0
         save_start_token = self.get_saved_offset(req_id)
 
         def should_skip(start: int, end: int, group_save_start: int) -> bool:
@@ -930,7 +1124,6 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             keys: list[str] = []
             key_block_ids: list[int] = []
             block_ids = req_meta.block_ids_by_group[group_id]
-            skip_null_blocks = self._skip_null_blocks(req_meta, group_id)
             align_state_group = group_id < len(self.group_uses_align_state) and self.group_uses_align_state[group_id]
             # Align-state slots below the saved extent can become valid later.
             save_start = 0 if align_state_group else save_start_token
@@ -942,36 +1135,22 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             ) -> bool:
                 return not should_skip(start, start + group_block_size, save_start)
 
-            tp_replicas = self._tp_replicas(group_id)
-            # PCP=2, TP=4, KV heads=2, tp_replicas=2:
-            # PCP  TP (KV 0 / KV 1)  shard_rank  filtered candidates
-            #  0        0 / 2            0      0, 4, ...
-            #  0        1 / 3            1      1, 5, ...
-            #  1        0 / 2            2      2, 6, ...
-            #  1        1 / 3            3      3, 7, ...
             if group_id in self.sharded_mamba_group_ids:
                 # Each TP/PCP rank saves its own head shard for every candidate checkpoint.
                 shard_rank, shard_size = 0, 1
             else:
-                shard_rank = self.pcp_rank * tp_replicas + self.tp_rank % tp_replicas
-                shard_size = self.pcp_size * tp_replicas
+                shard_rank, shard_size = self.block_write_sharding(group_id)
             iterator = self.token_database.process_token_key_strings_with_block_ids(
                 token_len,
                 req_meta.block_hashes,
                 block_ids,
                 kv_cache_group_id=group_id,
-                skip_null_blocks=skip_null_blocks,
                 chunk_filter=chunk_filter,
                 shard_rank=shard_rank,
                 shard_size=shard_size,
                 chunk_mask=group_store_mask,
             )
             for start, end, key, _block_hash, block_id in iterator:
-                # SWA may have freed an older block before this asynchronous
-                # save runs. Its slot is then the null block (id 0), whose
-                # address must never be published under the old key.
-                if block_id <= 0:
-                    continue
                 starts.append(start)
                 ends.append(end)
                 keys.append(key)
@@ -980,16 +1159,21 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             if not keys:
                 continue
             partitions = getattr(self.token_database, "partitions", None)
+            missing_indices: list[int] | None
             if self.kv_role == "kv_consumer" and partitions is not None and len(partitions) > 1:
                 # Decode consumers split one logical block across Prefill PP
                 # ranks. A partial prior PUT must be retried, so require every
                 # partition key to exist before skipping the logical block.
-                exists_states = self.lookup_store_keys(keys, kv_cache_group_id=group_id)
+                exists_states = self.lookup_store_keys(keys, kv_cache_group_id=group_id, req_id=req_id)
                 if exists_states is None:
                     return False
                 missing_indices = [index for index, exists in enumerate(exists_states) if not exists]
             else:
-                missing_indices = self._get_missing_indices(keys, require_exists_check=self.enable_kv_event)
+                missing_indices = self._get_missing_indices(
+                    keys, require_exists_check=self.enable_kv_event, req_id=req_id
+                )
+            if missing_indices is None:
+                return False
             if not missing_indices:
                 continue
             starts = [starts[index] for index in missing_indices]
@@ -1071,17 +1255,23 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
                 current_event.synchronize()
                 # This request's readiness event covers all subsequent group PUTs.
                 current_event = None
+            # Session-affinity placement: all keys in this batch belong to the
+            # same request/conversation. Prefer the vLLM session id so different
+            # turns of one conversation co-locate; fall back to req_id for
+            # legacy callers that do not provide a session.
+            affinity_id = req_meta.affinity_session_id
+            session_ids = [affinity_id] * len(keys)
             put_result: bool | list[bool] | None
             if self.host_memory_group_ids:
                 memory_location = (
                     MemoryLocation.HOST if group_id in self.host_memory_group_ids else MemoryLocation.DEVICE
                 )
-                put_result = self.m_store.put(keys, addrs, sizes, memory_location=memory_location)
+                put_result = self.m_store.put(keys, addrs, sizes, session_ids, memory_location=memory_location)
                 if put_result is None:
                     logger.error("KV store returned no bulk PUT status for request %s", req_id)
                     return False
             else:
-                put_result = self.m_store.put(keys, addrs, sizes)
+                put_result = self.m_store.put(keys, addrs, sizes, session_ids)
             if isinstance(put_result, list):
                 if len(put_result) != len(keys):
                     logger.error("KV store backend returned %s results for %s keys", len(put_result), len(keys))
@@ -1224,7 +1414,6 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
                     block_ids,
                     mask_num,
                     kv_cache_group_id=group_id,
-                    skip_null_blocks=self._skip_null_blocks(req_meta, group_id),
                     chunk_filter=chunk_filter,
                     tail_key_boundary=tail_boundaries.get(group_id),
                 )
@@ -1290,10 +1479,14 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
                 if ret is None or len(ret) != len(key_list) or any(r != 0 for r in ret):
                     self._finish_failed_receives([req_meta])
                     return
-            elif ret is None or any(r != 0 for r in ret):
-                missing_block_ids = record_failed_blocks(block_id_list, ret if ret is not None else [1] * len(key_list))
-                with self._invalid_block_ids_lock:
-                    self._invalid_block_ids.update(missing_block_ids)
+            else:
+                if ret is not None and len(ret) != len(key_list):
+                    logger.error("KV GET count mismatch req=%s expected=%d actual=%d", req_id, len(key_list), len(ret))
+                if ret is None or any(r != 0 for r in ret):
+                    codes = ret if ret is not None else [1] * len(key_list)
+                    missing_block_ids = record_failed_blocks(block_id_list, codes)
+                    with self._invalid_block_ids_lock:
+                        self._invalid_block_ids.update(missing_block_ids)
             logger.debug(
                 "KV pool async recv backend get returned request=%s token_len=%d groups=%s keys=%d",
                 req_id,
@@ -1302,6 +1495,9 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
                 len(key_list),
             )
             self.set_finished_request(req_id)
+        except BatchResultShapeError as exc:
+            logger.error("Invalid KV GET results for request %s: %s", req_meta.req_id, exc)
+            self._finish_failed_receives([req_meta])
         finally:
             self.request_queue.task_done()
 

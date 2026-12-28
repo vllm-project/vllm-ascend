@@ -19,14 +19,13 @@ import vllm_ascend.attention.mla_v1 as mla_v1
 from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPImpl
 from vllm_ascend.attention.mla_v1 import AscendMLAImpl
 from vllm_ascend.attention.utils import supports_strided_mla_cache
-from vllm_ascend.core.kv_cache_compat import SlidingWindowMLASpec
 from vllm_ascend.model_executor.offloader.prefetch import AscendPrefetchOffloader
 from vllm_ascend.quantization.methods import (
     AscendW8A8DynamicLinearMethod,
     AscendW8A8FP8DynamicLinearMethod,
     AscendW8A8LinearMethod,
 )
-from vllm_ascend.utils import enable_sfa, vllm_version_is
+from vllm_ascend.utils import enable_sfa
 
 NOPE_DIM = 512
 ROPE_DIM = 64
@@ -129,7 +128,6 @@ def _make_impl(layer_index=0) -> AscendMLAImpl:
     impl.use_mla_rope = True
     impl.qk_rope_head_dim = ROPE_DIM
     impl.dtype = torch.bfloat16
-    impl.enable_kv_nz = False
     impl.fa_quant_layer = False
     impl.support_fp8_attention = False
     impl.num_kv_heads = 1
@@ -185,7 +183,6 @@ def _construct_impl(pcp_size: int, dcp_size: int) -> AscendMLAImpl:
             "get_current_hardware_profile",
             return_value=SimpleNamespace(supports=lambda _capability: False),
         ),
-        patch.object(mla_v1, "get_ascend_config", return_value=SimpleNamespace(enable_kv_nz=False)),
         patch.object(mla_v1, "enabling_mlapo", return_value=False),
         patch.object(mla_v1, "enable_fa_quant", return_value=False),
     ):
@@ -322,12 +319,9 @@ def test_post_load_prepares_sliding_window_prolog_weights(monkeypatch):
     config = impl.vllm_config
     owner = config.compilation_config.static_forward_context[impl.layer_name]
     owner.sliding_window = BLOCK_SIZE
-    if vllm_version_is("0.34.0"):
-        assert isinstance(owner.get_kv_cache_spec(config), SlidingWindowMLASpec)
-    else:
-        from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+    from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
-        assert owner.get_kv_cache_config(config).manager_cls is SlidingWindowManager
+    assert owner.get_kv_cache_config(config).manager_cls is SlidingWindowManager
 
     impl.process_weights_after_loading(torch.bfloat16)
 
@@ -449,7 +443,6 @@ def test_post_load_offloader_keeps_prolog_weights_lazy(monkeypatch, offloader_ty
         "fp16",
         "no_rope",
         "pcp",
-        "nz",
         "indexer",
         "sparse_offload",
         "compress",
@@ -470,8 +463,6 @@ def test_post_load_skips_unused_prolog_weights(monkeypatch, excluded_path):
         impl.use_mla_rope = False
     elif excluded_path == "pcp":
         impl.use_pcp = True
-    elif excluded_path == "nz":
-        impl.enable_kv_nz = True
     elif excluded_path == "indexer":
         owner.indexer = nn.Identity()
     elif excluded_path == "sparse_offload":
@@ -521,9 +512,7 @@ def test_post_load_generic_spec_uses_same_layout_exclusions(monkeypatch, field, 
     impl = _make_post_load_impl(monkeypatch)
     config = impl.vllm_config
     owner = config.compilation_config.static_forward_context[impl.layer_name]
-    cache_spec = (
-        owner.get_kv_cache_spec(config) if vllm_version_is("0.34.0") else owner.get_kv_cache_config(config).spec
-    )
+    cache_spec = owner.get_kv_cache_config(config).spec
     assert supports_strided_mla_cache(config, owner, cache_spec)
     object.__setattr__(cache_spec, field, value)
 
@@ -861,7 +850,6 @@ def test_dcp_post_load_allocates_only_consumed_workspaces(use_dcp, use_pcp, deco
     impl.enable_mlapo = True
     impl.fa_quant_layer = False
     impl.use_mla_rope = use_rope
-    impl.enable_kv_nz = False
     impl.num_kv_heads = 1
     impl.kv_lora_rank = NOPE_DIM
     impl.qk_rope_head_dim = ROPE_DIM
@@ -1536,7 +1524,7 @@ def test_prolog_writer_checks_projection_input_instead_of_model_hidden_size(inpu
     assert impl.supports_prolog_v3_writer() is (input_size in (7168, 8192))
 
 
-@pytest.mark.parametrize("excluded", ["use_pcp", "use_dcp", "enable_kv_nz", "fa_quant_layer"])
+@pytest.mark.parametrize("excluded", ["use_pcp", "use_dcp", "fa_quant_layer"])
 def test_wide_draft_adapter_preserves_existing_exclusions(excluded):
     impl = _make_wide_draft_impl()
     setattr(impl, excluded, True)

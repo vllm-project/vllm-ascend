@@ -15,7 +15,7 @@ SWAGroup = tuple[Any, Any, tuple[torch.Tensor, ...], torch.Tensor]
 
 @triton.jit(do_not_specialize=["tokens", "requests"])
 def _batch_swa(
-    ends,
+    query_start_loc,
     positions,
     pointers,
     tokens,
@@ -42,8 +42,8 @@ def _batch_swa(
     long_lens = tl.load(record + 5).to(tl.pointer_type(tl.int32))
     write = tl.load(record + 6).to(tl.pointer_type(tl.int32))
     req_ids = tl.arange(0, ReqBlock)
-    limits = tl.load(ends + req_ids, req_ids < requests, 0).to(tl.int32)
-    last = tl.load(ends + requests - 1).to(tl.int32)
+    limits = tl.load(query_start_loc + 1 + req_ids, req_ids < requests, 0).to(tl.int32)
+    last = tl.load(query_start_loc + requests).to(tl.int32)
     cols = tl.arange(0, Width)
     for tile in range(tl.program_id(0), tl.cdiv(tokens, TileRows), tl.num_programs(0)):
         row = tile * TileRows + tl.arange(0, TileRows)
@@ -141,7 +141,7 @@ def flush_swa_groups(entries: list[SWAGroup]) -> None:
             descriptor = cached[1]
         tokens = first.num_input_tokens
         _batch_swa[(min(MAX_MAPPING_PROGRAMS, triton.cdiv(tokens, 16)), len(batch))](
-            first.query_start_loc[1:],
+            first.query_start_loc,
             first.positions,
             descriptor,
             tokens,

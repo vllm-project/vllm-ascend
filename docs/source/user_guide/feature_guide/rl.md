@@ -1,5 +1,7 @@
 # vLLM-Ascend for RL
 
+This document describes how to use vLLM-Ascend as the rollout engine in RL and post-training workflows, covering RL mode and deployment mode selection, engine lifecycle (sleep mode, weight transfer, pause/resume), and the training data returned by the engine, for developers deploying RL rollout on Ascend NPUs.
+
 ## Overview
 
 vLLM is commonly used as the rollout engine in reinforcement learning (RL) and
@@ -245,8 +247,8 @@ weight-update support is:
 
 | Transfer backend | Deployment | Draft weight updates | NZ mode |
 | --- | --- | --- | --- |
-| `hccl` | Trainer and rollout server use separate NPUs | Supported; E2E coverage for MTP, EAGLE3, DFlash and DSpark | Unsupported |
-| NPU IPC (`ipc` in server configuration) | Trainer and rollout server share NPUs | Not validated | Unsupported |
+| `hccl` | Trainer and rollout engine use separate NPUs | Supported; E2E coverage for MTP, EAGLE3, DFlash and DSpark | Unsupported |
+| NPU IPC (`ipc` in server configuration) | Trainer and rollout engine share NPUs | Not validated | Unsupported |
 
 Draft updates require `--pipeline-parallel-size 1` and `weight_nz_mode=0`.
 RL mode disables NZ automatically. Use HCCL for the workflow below.

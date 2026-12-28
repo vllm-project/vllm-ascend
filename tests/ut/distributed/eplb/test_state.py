@@ -21,8 +21,8 @@ from vllm_ascend.distributed.eplb.eplb_state import (
     AscendEplbLayerState,
     AscendEplbState,
 )
+from vllm_ascend.distributed.eplb.placement import PlacementExporter
 from vllm_ascend.distributed.eplb.policy.stair import StairEplbPolicy
-from vllm_ascend.utils import vllm_version_is
 
 
 def test_update_mapping_refreshes_ascend_routing_without_replacing_state():
@@ -92,16 +92,11 @@ def test_result_readiness_defers_incomplete_transfer(monkeypatch):
     assert model_state._eplb_migration_deferred_steps == 2
 
 
-def test_configured_upstream_policy_registration_is_scoped():
+def test_configured_policy_keeps_upstream_registry_unchanged():
     policy = StairEplbPolicy(StairConfig())
-    assert "stair" not in upstream_eplb_state.EPLB_POLICIES
-
-    with eplb_state._configured_upstream_policy("stair", policy):
-        if vllm_version_is("0.34.0"):
-            assert upstream_eplb_state.EPLB_POLICIES["stair"] is policy
-        else:
-            assert "stair" not in upstream_eplb_state.EPLB_POLICIES
-
+    state = AscendEplbState.__new__(AscendEplbState)
+    state._configured_policy = policy
+    assert state.create_policy() is policy
     assert "stair" not in upstream_eplb_state.EPLB_POLICIES
 
 
@@ -466,9 +461,8 @@ def test_init_sets_cuda_device_index_for_npu(monkeypatch):
     state = AscendEplbState(parallel_config, torch.device("cpu"))
 
     assert state.device_index == 5
-    if not vllm_version_is("0.34.0"):
-        assert isinstance(state.policy, StairEplbPolicy)
-        assert state._stop_async is state.async_worker_stop
+    assert isinstance(state.policy, StairEplbPolicy)
+    assert state._stop_async is state.async_worker_stop
 
 
 def _shutdown_state():
@@ -633,13 +627,6 @@ def test_placement_export_setup_and_pp_stitching(monkeypatch, tmp_path: Path):
         s0.enable_placement_export(str(rank0_path))
 
     monkeypatch.setattr(eplb_state, "get_ip", lambda: "127.0.0.1")
-    same_node_calls: list[int] = []
-
-    def _same_node(_g, src):
-        same_node_calls.append(src)
-        return [True, True]
-
-    monkeypatch.setattr(eplb_state, "in_the_same_node_as", _same_node)
     stages: list[AscendEplbState] = []
     for pp_rank, local_path in ((0, rank0_path), (1, rank2_path)):
         monkeypatch.setattr(eplb_state, "_get_pp_topology", lambda r=pp_rank: (r, 2, object()))
@@ -680,8 +667,27 @@ def test_placement_export_setup_and_pp_stitching(monkeypatch, tmp_path: Path):
         for pp_rank, st in enumerate(stages):
             monkeypatch.setattr(eplb_state, "_get_pp_topology", lambda r=pp_rank: (r, 2, object()))
             st.setup_pp_placement_export()
-        assert same_node_calls == [0, 0]
         assert stages[0]._exporter is not None and stages[1]._exporter is not None
+        # The same-node probe was removed: the listener binds the concrete
+        # peer address, so a follower connects to the writer's endpoint as-is.
+        writer_endpoint = gathered[0]["endpoint"]
+        assert stages[0]._exporter._listener.getsockname()[:2] == (writer_endpoint[0], writer_endpoint[1])
+        # A non-loopback endpoint is kept as-is instead of being rewritten to
+        # loopback, which pins the removal of the same-node shortcut. Use a
+        # detached exporter so the live stage-1 exporter still reports to the
+        # stage-0 listener in the assertions below.
+        probe = PlacementExporter(ep_size=1, pp_rank=1, pp_size=2, is_stage_leader=True, path=None)
+        probe.configure_pp_stages(
+            [
+                {
+                    "pp_rank": 0,
+                    "target": None,
+                    "draft": None,
+                    "endpoint": ("10.0.0.5", writer_endpoint[1], writer_endpoint[2]),
+                }
+            ]
+        )
+        assert probe._endpoint == ("10.0.0.5", writer_endpoint[1])
 
         def eval_stage(idx: int, target_ratio: float, draft_ratio: float | None = None) -> None:
             def fake_stats(ms, _steps=None):

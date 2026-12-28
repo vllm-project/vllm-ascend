@@ -19,12 +19,6 @@ fp4_cache_kernel_kwargs = cache_common.fp4_cache_kernel_kwargs
 split_kv_cache = cache_common.split_kv_cache
 
 
-def idle_dp_step():
-    from vllm_ascend.worker.v2.attn_utils import ring_state_update_skipped
-
-    return ring_state_update_skipped()
-
-
 def layout(cache):
     if cache.dtype != torch.uint8 or cache.ndim != 4 or cache.shape[-2] != 1:
         raise ValueError("FlashMLA cache must be [pages, rows, 1, bytes] in uint8")
@@ -36,8 +30,9 @@ def layout(cache):
 
 
 def write(cache, slots, values):
-    if values.shape[0] == 0 or idle_dp_step():
+    if values.shape[0] == 0:
         return
+    # The write kernel masks PAD_SLOT_ID (-1) on device.
     fmt = layout(cache)
     store_kv_cache_tl(fmt, cache.shape[1])(
         values.reshape(-1, fmt.num_elements).contiguous(),
@@ -107,3 +102,20 @@ def gather(cache, segments, output):
         parts.quantized_data,
         parts.sf_data,
     )
+
+
+@memoize
+def _index_loader(rows, batch):
+    return load_paged_kv_cache_tl(cache_common.FP4_INDEX_KV_FORMAT, rows, index_batch_size=batch)
+
+
+def gather_index(cache, segments, total):
+    """Load FP4 index keys and packed UE8M0 scales without dequantizing them."""
+    fmt = cache_common.FP4_INDEX_KV_FORMAT
+    rows, parts = split_kv_cache(cache, fmt)
+    keys = cache.new_empty((total, fmt.quantized_bytes), dtype=torch.int8)
+    scales = cache.new_empty((total,), dtype=torch.int32)
+    # DeepInfer can merge four adjacent 64-row segments in a single transfer.
+    batch = 4 if rows == 64 and total >= 16384 else 1
+    _index_loader(rows, batch)(segments, keys, scales, parts.quantized_data, parts.sf_data.view(torch.int32))
+    return keys, scales.view(torch.int16).view(total, 2).t().contiguous().t()

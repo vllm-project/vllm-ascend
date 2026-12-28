@@ -75,7 +75,9 @@ def test_missing_session_and_user_message_has_no_affinity(req_data):
 
 def test_cli_affinity_is_opt_in(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["proxy"])
-    assert not proxy.parse_args().enable_prefill_affinity
+    args = proxy.parse_args()
+    assert args.port == 9000
+    assert not args.enable_prefill_affinity
     monkeypatch.setattr(sys, "argv", ["proxy", "--enable-prefill-affinity"])
     assert proxy.parse_args().enable_prefill_affinity
 

@@ -8,7 +8,6 @@ from unittest.mock import Mock, patch
 
 import pytest
 import torch
-from vllm.config import KVTransferConfig
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import KVConnectorBlockState
 
@@ -19,7 +18,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.in_flight_save_blo
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVCacheStoreSendingThread
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import KVPoolScheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
-from vllm_ascend.utils import vllm_version_is
 
 try:
     importlib.import_module("vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.coordinator")
@@ -47,14 +45,13 @@ def test_same_group_hits_as_upstream(eagle):
     # Start with a shared prefix, then leave different holes in each group.
     exists = {(g, bytes(h)) for g in range(2) for i, h in enumerate(hashes) if i not in (12 + g, 21 + g)}
     cache_groups = groups()
-    if not vllm_version_is("0.34.0"):
-        from vllm.v1.kv_cache_interface import KVCacheGroup
+    from vllm.v1.kv_cache_interface import KVCacheGroup
 
-        cache_groups = [
-            KVCacheGroup(group.kv_cache_specs, group.manager_config, group.block_size) for group in cache_groups
-        ]
+    cache_groups = [
+        KVCacheGroup(group.kv_cache_specs, group.manager_config, group.block_size) for group in cache_groups
+    ]
     lookahead_tokens = 4 if eagle else 0
-    policy = {"use_eagle": eagle} if vllm_version_is("0.34.0") else {"num_hash_lookahead_tokens": lookahead_tokens}
+    policy = {"num_hash_lookahead_tokens": lookahead_tokens}
     results = []
     for module, cls in [
         (coordinator, coordinator.AscendStoreCoordinator),
@@ -67,10 +64,9 @@ def test_same_group_hits_as_upstream(eagle):
         )
         coord = cls(cache_groups, 16, 4, enable_partial_hash_hits=True, **policy, **geometry)
         pool = module.ExternalCachedBlockPool(4, exists)
-        if not vllm_version_is("0.34.0"):
-            # Both native coordinators pass the hash lookahead through the
-            # block pool to the allocation managers.
-            pool.num_hash_lookahead_tokens = lookahead_tokens
+        # Both native coordinators pass the hash lookahead through the
+        # block pool to the allocation managers.
+        pool.num_hash_lookahead_tokens = lookahead_tokens
         results.append([coord.find_longest_cache_hit(hashes, end, pool)[1] for end in range(4, 129, 4)])
     assert results[0] == results[1]
 
@@ -138,7 +134,7 @@ class ByteStore:
     def exists(self, keys):
         return [int(key in self.values) for key in keys]
 
-    def put(self, keys, addresses, sizes):
+    def put(self, keys, addresses, sizes, session_ids=None):
         for key, ptrs, lengths in zip(keys, addresses, sizes, strict=True):
             self.values[key] = b"".join(ctypes.string_at(p, n) for p, n in zip(ptrs, lengths, strict=True))
         return [True] * len(keys)
@@ -154,75 +150,36 @@ def bare_worker(coord, db, store, kv_role="kv_both"):
     return worker
 
 
-@pytest.fixture
-def legacy_mtp_prefix_in_pool():
+@pytest.mark.parametrize(("prompt_len", "local", "expected_hit"), [(29, 0, 28), (29, 16, 28), (17, 16, 16)])
+def test_partial_lookup_queries_only_nonlocal_hashes(prompt_len, local, expected_hit):
     coord = coordinator.AscendStoreCoordinator(
-        groups(),
-        16,
-        4,
-        group_block_sizes=[16, 16],
-        group_cache_families=["default", "default"],
-        use_eagle=True,
-        enable_partial_hash_hits=True,
-        num_hash_lookahead_tokens=0,
+        groups(), 16, 4, group_block_sizes=[16, 16], group_cache_families=["default"] * 2, enable_partial_hash_hits=True
     )
-    hashes = [BlockHash(bytes([i + 1]) * 8) for i in range(5)]
+    hashes = [BlockHash(bytes([i + 1]) * 8) for i in range(prompt_len // 4)]
     db = metadata.ChunkedTokenDatabase(
         [metadata.KeyMetadata("model", 0, 0, 0, g) for g in range(2)], [16, 16], None, hash_block_size=4
     )
     store = ByteStore()
-    # Attention has a full page at 16 and a tail at 20. The recurrent
-    # checkpoint exists only at 20 and cannot restore the state at 16.
-    for group, hash_index in ((0, 3), (0, 4), (1, 4)):
-        key = db._get_key_prefix(group) + metadata.block_hash_to_str(hashes[hash_index])
-        store.values[key] = b"cached"
-    return coord, hashes, db, store
+    # The first page can be absent from the store when it is already local.
+    for group in range(2):
+        for end in [16, 28] if not local else [28]:
+            if end <= prompt_len:
+                store.values[db._get_key_prefix(group) + metadata.block_hash_to_str(hashes[end // 4 - 1])] = b"kv"
+    worker = bare_worker(coord, db, store)
+    with patch.object(store, "exists", wraps=store.exists) as exists:
+        result = worker._lookup_with_coordinator(prompt_len, hashes, [0, 1], True, hbm_hit_tokens=local)
 
-
-@pytest.mark.skipif(not vllm_version_is("0.34.0"), reason="legacy EAGLE drop is specific to vLLM 0.34.0")
-@pytest.mark.parametrize(
-    "kv_role, prompt_length, expected_hit",
-    [
-        pytest.param("kv_producer", 21, 20, id="prefill-reuses-checkpoint"),
-        pytest.param("kv_producer", 20, 0, id="prefill-reserves-last-token"),
-        pytest.param("kv_consumer", 21, 0, id="consumer-keeps-eagle-drop"),
-        pytest.param("kv_both", 21, 0, id="mixed-role-keeps-eagle-drop"),
-    ],
-)
-def test_legacy_mtp_external_lookup_uses_prefill_checkpoint(
-    kv_role, prompt_length, expected_hit, legacy_mtp_prefix_in_pool
-):
-    coord, hashes, db, store = legacy_mtp_prefix_in_pool
-    worker = bare_worker(coord, db, store, kv_role)
-    result = worker.lookup_scheduler(prompt_length, hashes, [0, 1], hbm_hit_tokens=0)
-
-    assert result.hit_length == expected_hit
-    assert result.tail_key_boundaries == (((0, 20), (1, 20)) if expected_hit else ())
-
-
-@pytest.mark.skipif(not vllm_version_is("0.34.0"), reason="legacy EAGLE drop is specific to vLLM 0.34.0")
-def test_legacy_mtp_multi_connector_uses_child_role_for_external_lookup(legacy_mtp_prefix_in_pool):
-    from vllm_ascend.patch.platform.patch_kv_cache_coordinator import _skips_eagle_block_drop
-
-    pool_config = KVTransferConfig(kv_connector="AscendStoreConnector", kv_role="kv_producer")
-    connector = KVTransferConfig(
-        kv_connector="MultiConnector",
-        kv_role="kv_both",
-        kv_connector_extra_config={
-            "connectors": [
-                {"kv_connector": pool_config.kv_connector, "kv_role": pool_config.kv_role},
-                {"kv_connector": "MooncakeHybridConnector", "kv_role": "kv_consumer"},
-            ]
-        },
-    )
-    assert connector.is_kv_producer and connector.is_kv_consumer
-    assert not _skips_eagle_block_drop(connector)
-
-    coord, hashes, db, store = legacy_mtp_prefix_in_pool
-    worker = bare_worker(coord, db, store, pool_config.kv_role)
-    result = worker.lookup_scheduler(21, hashes, [0, 1], hbm_hit_tokens=0)
-    assert result.hit_length == 20
-    assert result.tail_key_boundaries == ((0, 20), (1, 20))
+    assert result is not None and result.hit_length == expected_hit
+    assert result.tail_key_boundaries == (((0, 28), (1, 28)) if expected_hit > local else ())
+    expected_keys = [
+        db._get_key_prefix(group) + metadata.block_hash_to_str(value)
+        for group in range(2)
+        for value in hashes[local // 4 :]
+    ]
+    if expected_keys:
+        exists.assert_called_once_with(expected_keys)
+    else:
+        exists.assert_not_called()
 
 
 @pytest.mark.parametrize("store_job_id", [None, 99])
@@ -323,9 +280,9 @@ def test_partial_tail_non_mamba_puts_follow_upstream_prompt_checkpoint(
         mamba_group_ids=[1],
         hash_block_size=4,
         lcm_block_size=16,
-        use_eagle=vllm_version_is("0.34.0"),
-        num_hash_lookahead_tokens=0 if vllm_version_is("0.34.0") else 7,
-        eagle_proof_margin_by_group={0: 4} if vllm_version_is("0.34.0") else {},
+        use_eagle=False,
+        num_hash_lookahead_tokens=7,
+        eagle_proof_margin_by_group={},
     )
     scheduler.grouped_block_size = [4, 16]
     scheduler.cacheable_group_ids = [0, 1]
@@ -339,9 +296,7 @@ def test_partial_tail_non_mamba_puts_follow_upstream_prompt_checkpoint(
         boundary_puts=[metadata.BoundaryPut(1, 60 + i, n) for i, n in enumerate(mamba_tails)],
         publish_partial_tail=publish,
     )
-    assert scheduler._partial_tail_non_mamba_puts(req_meta) == (
-        release_puts if vllm_version_is("0.34.0") else main_puts
-    )
+    assert scheduler._partial_tail_non_mamba_puts(req_meta) == main_puts
 
 
 @pytest.mark.parametrize("blocks, expected", [([1, 2, 0], []), ([1, 2], []), ([1, 2, 3], [(0, 3, 44)])])
@@ -353,8 +308,8 @@ def test_partial_tail_non_mamba_puts_follow_upstream_eagle_drop(blocks, expected
         mamba_group_ids=[1],
         hash_block_size=4,
         lcm_block_size=16,
-        use_eagle=vllm_version_is("0.34.0"),
-        num_hash_lookahead_tokens=0 if vllm_version_is("0.34.0") else 5,
+        use_eagle=False,
+        num_hash_lookahead_tokens=5,
         eagle_proof_margin_by_group={},
     )
     scheduler.grouped_block_size = [16, 16]
@@ -590,11 +545,30 @@ def test_boundary_put_reuses_backend_exists_policy_and_deduplicates(requires_exi
     )
     assert send._store_boundary_puts(req) is True
     if expected_keys:
-        actual_keys, addrs, sizes = send.m_store.put.call_args.args
+        actual_keys, addrs, sizes, session_ids = send.m_store.put.call_args.args
         assert actual_keys == expected_keys
         assert addrs == ([[200]] if requires_exists else [[100], [200]])
         assert sizes == [[16]] * len(expected_keys)
+        # No session id on this meta: affinity falls back to the request id.
+        assert session_ids == ["boundary"] * len(expected_keys)
     else:
         send.m_store.put.assert_not_called()
     if not requires_exists:
         send.m_store.exists.assert_not_called()
+
+
+def test_boundary_put_keeps_session_affinity():
+    send = object.__new__(KVCacheStoreSendingThread)
+    send.token_database = SimpleNamespace(hash_block_size=4, _get_key_prefix=lambda group: f"g{group}-")
+    send.m_store = SimpleNamespace(requires_exists_before_put=False, put=Mock(return_value=True))
+    send._get_block_size = Mock(return_value=16)
+    send._prepare_value = Mock(side_effect=lambda *args, block_id, **kwargs: ([block_id * 100], [16], block_id))
+    req = metadata.ReqMeta(
+        "turn-2",
+        session_id="conversation-A",
+        block_hashes=[BlockHash(bytes([1]) * 8), BlockHash(bytes([2]) * 8)],
+        boundary_puts=[metadata.BoundaryPut(0, 1, 4), metadata.BoundaryPut(1, 2, 8)],
+    )
+    assert send._store_boundary_puts(req) is True
+    _, _, _, session_ids = send.m_store.put.call_args.args
+    assert session_ids == ["conversation-A", "conversation-A"]
