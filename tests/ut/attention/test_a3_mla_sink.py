@@ -139,7 +139,6 @@ def selection_impl():
         qk_rope_head_dim=64,
         fa_quant_layer=False,
         dtype=torch.bfloat16,
-        enable_kv_nz=False,
         use_dcp=False,
         use_pcp=False,
         vllm_config=SimpleNamespace(
@@ -205,7 +204,6 @@ def test_dflash_window_rejects_dcp_with_split_provider(monkeypatch):
         "page",
         "quant",
         "dtype",
-        "nz",
         "pcp",
         "pp",
         "pd",
@@ -228,8 +226,6 @@ def test_unsupported_config_retains_fia(reason):
         impl.fa_quant_layer = True
     elif reason == "dtype":
         impl.dtype = torch.float32
-    elif reason == "nz":
-        impl.enable_kv_nz = True
     elif reason == "pcp":
         impl.use_pcp = True
     elif reason == "pp":

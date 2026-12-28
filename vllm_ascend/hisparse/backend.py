@@ -13,7 +13,7 @@ import torch
 from vllm.logger import logger
 from vllm.v1.hisparse.backend import HiSparseBackend
 
-from vllm_ascend.utils import get_aux_stream, vllm_version_is
+from vllm_ascend.utils import get_aux_stream
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -48,7 +48,7 @@ def _allocate_resolver_workspace(runtime: HiSparseRuntime):
 
     return ResolverWorkspace(
         max_rows=runtime.max_swap_rows,
-        hot_size=runtime.region_stride if vllm_version_is("0.35.0") else runtime.hot_buffer_stride,
+        hot_size=runtime.hot_buffer_stride,
         max_union_rows=runtime.max_union_rows,
         device=runtime.device,
         max_topk=runtime.index_group.shared_topk.device_topk_rows.shape[1],
@@ -315,9 +315,6 @@ class AscendHiSparseBackend(HiSparseBackend):
         from .cache_ops import gather_resident_rows
 
         gather_resident_rows(source, destination, row_ids)
-
-    if vllm_version_is("0.35.0"):
-        gather_resident_rows = gather_device_rows
 
     def swap_blocks_batch(self, src: torch.Tensor, dst: torch.Tensor, sizes: torch.Tensor) -> None:
         if self._failed_dma_batches:

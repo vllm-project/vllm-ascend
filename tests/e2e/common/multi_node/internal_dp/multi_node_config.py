@@ -18,7 +18,7 @@ from tests.e2e.common.multi_node.utils import (
 setup_logger()
 logger = logging.getLogger(__name__)
 
-DEFAULT_CONFIG_BASE_PATH = "tests/SIT/cases/models/configs/DeepSeek/"
+DEFAULT_CONFIG_BASE_PATH = "tests/SIT/cases/models/configs/GLM/"
 DEFAULT_SERVER_PORT = 8080
 
 
@@ -252,7 +252,7 @@ class MultiNodeConfig:
 class MultiNodeConfigLoader:
     """Load MultiNodeConfig from yaml file."""
 
-    DEFAULT_CONFIG_NAME = "DeepSeek-V3.yaml"
+    DEFAULT_CONFIG_NAME = "GLM5_3-W8A8-A3-dual-nodes.yaml"
 
     @classmethod
     def from_yaml(cls, yaml_path: str | None = None) -> MultiNodeConfig:
