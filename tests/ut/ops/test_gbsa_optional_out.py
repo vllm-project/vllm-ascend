@@ -82,16 +82,19 @@ def test_gbsa_optional_output_abi(python_out, native_out):
     assert calls == (["out"] if python_out and native_out else ["allocated"] if python_out else ["legacy"])
 
 
-@pytest.mark.parametrize("python_out", [False, True])
-@pytest.mark.parametrize("native_out", [False, True])
-def test_union_gbsa_optional_output_abi(python_out, native_out):
-    source = Path(__file__).resolve().parents[3] / "vllm_ascend/models/qwen4_exp/gbsa_union.py"
-    module = ast.parse(source.read_text())
-    module.body = [
-        node
-        for node in module.body
-        if isinstance(node, ast.FunctionDef) and node.name in {"_run_union_gbsa", "_build_union_gbsa_kwargs"}
-    ]
+@pytest.mark.parametrize(
+    ("python_out", "native_out", "int8", "expected"),
+    [
+        (False, False, False, "legacy"),
+        (False, True, False, "legacy"),
+        (True, False, False, "allocated"),
+        (True, True, False, "out"),
+        (True, True, True, "allocated"),
+    ],
+)
+def test_union_gbsa_optional_output_abi(python_out, native_out, int8, expected, monkeypatch):
+    from vllm_ascend.models.qwen4_exp import gbsa_union
+
     calls = []
 
     def legacy(query, *args, **kwargs):
@@ -101,7 +104,9 @@ def test_union_gbsa_optional_output_abi(python_out, native_out):
 
     def modern(query, *args, out=None, **kwargs):
         calls.append("out" if out is not None else "allocated")
-        return (out.fill_(7) if out is not None else torch.full_like(query, 7)), None
+        if int8:
+            assert kwargs["attention_out_dtype"] == output.dtype
+        return (out.fill_(7) if out is not None else torch.full_like(output, 7)), None
 
     class TorchProxy:
         ops = SimpleNamespace(
@@ -111,23 +116,19 @@ def test_union_gbsa_optional_output_abi(python_out, native_out):
         def __getattr__(self, name):
             return getattr(torch, name)
 
-    namespace = {
-        "torch": TorchProxy(),
-        "ModuleType": object,
-        "UNION_SIZE": 8,
-        "BLOCK_Y": 4,
-        "GBSA_PAGE_SIZE": GBSA_PAGE_SIZE,
-        "resolve_qsa_kv_layout": resolve_qsa_kv_layout,
-    }
-    exec(compile(module, str(source), "exec"), namespace)
-    query = torch.zeros((1, 2, 128), dtype=torch.bfloat16)
-    cache = torch.zeros((1, 128, 1, 128), dtype=query.dtype)
+    monkeypatch.setattr(gbsa_union, "torch", TorchProxy())
+    query = torch.zeros((1, 2, 256), dtype=torch.float16)
+    cache = torch.zeros((1, 128, 1, 256), dtype=torch.int8 if int8 else query.dtype)
+    scales = None
+    if int8:
+        scales = gbsa_union.UnionScales(torch.ones(1, 1, 128), torch.ones(1, 256), torch.ones(1))
+        monkeypatch.setattr(gbsa_union, "quantize_qsa_query", lambda q: (q.to(torch.int8), torch.ones(1, 2)))
     output = torch.empty_like(query)
     ops = SimpleNamespace(
         generic_block_sparse_attention=modern if python_out else legacy,
         generic_block_sparse_attention_metadata=lambda *args, **kwargs: torch.empty(0),
     )
-    result = namespace["_run_union_gbsa"](
+    result = gbsa_union._run_union_gbsa(
         ops,
         query,
         cache,
@@ -138,7 +139,8 @@ def test_union_gbsa_optional_output_abi(python_out, native_out):
         torch.zeros((1, 1)),
         output,
         max_query_length=1,
+        scales=scales,
     )
     assert result is output
     assert torch.equal(output, torch.full_like(output, 7))
-    assert calls == (["out"] if python_out and native_out else ["allocated"] if python_out else ["legacy"])
+    assert calls == [expected]
