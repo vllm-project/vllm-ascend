@@ -610,15 +610,10 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         config = vllm_config.model_config.hf_text_config
         _validate_supported_config(config)
         if (lora_config := getattr(vllm_config, "lora_config", None)) is not None:
-            # KDA uses an ordinary TP wrapper. The indexer needs one adapter
-            # mapping shared by the query rows and the cache-write rows.
-            parallel = vllm_config.parallel_config
             if lora_config.fully_sharded_loras:
                 raise NotImplementedError("GLM-5.3 KDA LoRA does not support fully sharded adapters.")
-            if parallel.use_sequence_parallel_moe:
+            if vllm_config.parallel_config.use_sequence_parallel_moe:
                 raise NotImplementedError("GLM-5.3 LoRA requires sequence parallelism disabled.")
-            if parallel.prefill_context_parallel_size > 1 or parallel.decode_context_parallel_size > 1:
-                raise NotImplementedError("GLM-5.3 LoRA requires PCP=DCP=1.")
         self.config = config
 
         self.vocab_size = config.vocab_size
@@ -978,10 +973,10 @@ class Glm5NextForCausalLM(
         "gate_up_proj": ["gate_proj", "up_proj"],
         "in_proj_qkvbfg_a": ["q_proj", "k_proj", "v_proj", "b_proj", "f_a_proj", "g_a_proj"],
         "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"],
-        "wk_weights_proj": ["wk", "weights_proj"],
-        "qkv": ["qkv"],
     }
-    embedding_modules = {"embed_tokens": "input_embeddings", "lm_head": "output_embeddings"}
+    embedding_modules = {"lm_head": "output_embeddings"}
+    # KPool reads packed key weights directly and shards query rows independently.
+    excluded_lora_module_suffixes = frozenset({"wq_b", "wk_weights_proj"})
 
     supports_replayssm: ClassVar[Literal[True]] = True
 
@@ -1094,6 +1089,7 @@ class Glm5NextForCausalLM(
 class Glm5NextForConditionalGeneration(Glm4vForConditionalGeneration, HasInnerState, IsHybrid, SupportsEagle3):
     packed_modules_mapping = Glm5NextForCausalLM.packed_modules_mapping
     embedding_modules = Glm5NextForCausalLM.embedding_modules
+    excluded_lora_module_suffixes = Glm5NextForCausalLM.excluded_lora_module_suffixes
 
     def get_mm_mapping(self) -> MultiModelKeys:
         # The CausalLM prefix includes both the decoder and its sibling LM head.

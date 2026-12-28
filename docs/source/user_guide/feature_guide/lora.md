@@ -61,11 +61,9 @@ For unquantized models, eager, `NONE` and `PIECEWISE` retain their existing AllT
 
 ### GLM-5.3-Flash
 
-Use `--enable-lora` for text adapters. The KDA input projection accepts `q_proj`, `k_proj`, `v_proj`, `b_proj`, `f_a_proj` and `g_a_proj`. The MLA input projection accepts `q_a_proj` and `kv_a_proj_with_mqa`. Absorbed `kv_b_proj` adapters are unsupported.
+Use `--enable-lora` for KDA, MLA and MLP text projections, including shared experts. KDA packs `q_proj`, `k_proj`, `v_proj`, `b_proj`, `f_a_proj` and `g_a_proj`. MLA packs `q_a_proj` and `kv_a_proj_with_mqa`. To include `lm_head`, explicitly select it in `--lora-target-modules` or use `--enable-lora-embedding-modules` with unrestricted targets.
 
-For the KPool indexer, `wq_b` adapts queries, `wk` changes the keys written to the cache and `weights_proj` changes the scoring weights. To limit wrapping to those projections, pass `--lora-target-modules wq_b wk weights_proj`. To adapt `embed_tokens` or `lm_head`, explicitly include the desired module in the target list or use `--enable-lora-embedding-modules` with unrestricted targets.
-
-Use PCP and DCP sizes of 1. Disable fully sharded LoRA, sequence parallelism and the separate KDA input-projection TP group. The indexer can still shard query rows across TP ranks.
+Exclude `embed_tokens`, absorbed `kv_b_proj` and the KPool indexer (`wq_b`, `wk`, `weights_proj`) from the adapter. Disable fully sharded LoRA, MoE sequence parallelism and the separate KDA input-projection TP group.
 
 ## LoRA Parameters
 

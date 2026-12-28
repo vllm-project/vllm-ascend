@@ -39,6 +39,15 @@ def finalize_mla_lora(model: nn.Module, *, pp_group: "GroupCoordinator | None") 
     from vllm_ascend.ops.mla import AscendMultiHeadLatentAttention
 
     manager = cast("LoRAModelManager", model.lora_manager)
+    # vLLM discovers all linear layers, including projections that the model
+    # executes outside the normal LoRA path. Exclude them from payload validation
+    # on every PP rank and restore the base projection on every shared alias.
+    if excluded := getattr(model, "excluded_lora_module_suffixes", ()):
+        manager.supported_lora_modules = [s for s in manager.supported_lora_modules if s not in excluded]
+        for name, layer in model.named_modules(remove_duplicate=False):
+            if name.rsplit(".", 1)[-1] in excluded and isinstance(layer, BaseLayerWithLoRA):
+                vllm.lora.utils.replace_submodule(model, name, layer.base_layer)
+                manager.modules.pop(name, None)
     # Adapter switches update the existing wrappers' weight slots in place.
     wrappers = {id(layer.base_layer): layer for layer in manager.modules.values() if hasattr(layer, "base_layer")}
     # Include absorbed KV-B layers excluded by the deployment target filter.
