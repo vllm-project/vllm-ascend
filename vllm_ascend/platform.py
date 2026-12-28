@@ -739,6 +739,7 @@ class NPUPlatform(Platform):
         _validate_sequence_parallelism(vllm_config)
         _validate_full_graph_ep_lora(vllm_config, ascend_config)
         _validate_hisparse_graph_mode(vllm_config)
+        _validate_layer_pruned_kv_prefill(vllm_config)
         _set_pytorch_npu_alloc_env(vllm_config)
 
     @classmethod
@@ -1987,3 +1988,100 @@ def _validate_preload_config(vllm_config: VllmConfig) -> None:
     load_config = getattr(vllm_config, "load_config", None)
     if getattr(load_config, "load_format", None) == "ipc_cache":
         check_preload_supported()
+
+
+_LAYER_PRUNED_UNSUPPORTED_LOAD_FORMATS = frozenset(
+    {"sharded_state", "runai_streamer_sharded", "tensorizer", "ipc_cache", "bigtensorloader"}
+)
+
+
+def validate_layer_pruned_kv_prefill_config(vllm_config: VllmConfig) -> None:
+    """Validate domain, topology, scheduler, hardware, and loader constraints for layer_pruned_kv_prefill."""
+    from vllm_ascend.ascend_config import (
+        is_layer_pruned_kv_prefill_producer,
+        uses_layer_pruned_kv_prefill_handoff,
+    )
+    from vllm_ascend.core.kv_cache_interface import (
+        BOUNDED_REPLAY_ARCHITECTURES,
+        resolve_bounded_replay,
+        supports_bounded_replay,
+    )
+    from vllm_ascend.models.deepseek_v41.cache_config import validate_global_kv_prefill_config
+
+    if not uses_layer_pruned_kv_prefill_handoff(vllm_config):
+        return
+
+    model_config = getattr(vllm_config, "model_config", None)
+    if model_config is None or not supports_bounded_replay(model_config):
+        raise ValueError(
+            "additional_config.layer_pruned_kv_prefill is only supported for "
+            f"{sorted(BOUNDED_REPLAY_ARCHITECTURES)}, got architectures="
+            f"{getattr(model_config, 'architectures', None)!r}."
+        )
+
+    kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+    if kv_transfer_config is None:
+        raise ValueError("additional_config.layer_pruned_kv_prefill requires kv_transfer_config.")
+    is_producer = bool(getattr(kv_transfer_config, "is_kv_producer", False))
+    is_consumer = bool(getattr(kv_transfer_config, "is_kv_consumer", False))
+    if is_producer == is_consumer:
+        raise ValueError(
+            "additional_config.layer_pruned_kv_prefill requires a dedicated kv_producer or kv_consumer role, "
+            f"got kv_role={getattr(kv_transfer_config, 'kv_role', None)!r}."
+        )
+    kv_connector = getattr(kv_transfer_config, "kv_connector", None)
+    if kv_connector != "MooncakeConnectorV2":
+        raise ValueError(
+            "additional_config.layer_pruned_kv_prefill requires direct kv_connector='MooncakeConnectorV2', "
+            f"got kv_connector={kv_connector!r}."
+        )
+    extra_config = getattr(kv_transfer_config, "kv_connector_extra_config", None)
+    if extra_config is not None and not isinstance(extra_config, dict):
+        raise ValueError(
+            "additional_config.layer_pruned_kv_prefill requires kv_connector_extra_config to be a mapping or None, "
+            f"got {type(extra_config).__name__}."
+        )
+    transfer_backend = extra_config.get("transfer_backend") if isinstance(extra_config, dict) else None
+    if isinstance(transfer_backend, str) and transfer_backend.strip().lower() == "memfabric":
+        raise ValueError("additional_config.layer_pruned_kv_prefill does not support transfer_backend='memfabric'.")
+
+    cache_config = getattr(vllm_config, "cache_config", None)
+    if not resolve_bounded_replay(vllm_config, cache_config):
+        raise ValueError("additional_config.layer_pruned_kv_prefill requires SWA bounded replay to be enabled.")
+
+    parallel_config = getattr(vllm_config, "parallel_config", None)
+    if getattr(parallel_config, "pipeline_parallel_size", 1) > 1:
+        raise ValueError("additional_config.layer_pruned_kv_prefill requires pipeline_parallel_size == 1.")
+    if getattr(parallel_config, "prefill_context_parallel_size", 1) > 1:
+        raise ValueError("additional_config.layer_pruned_kv_prefill requires prefill_context_parallel_size == 1.")
+    if getattr(parallel_config, "enable_dbo", False):
+        raise ValueError("additional_config.layer_pruned_kv_prefill does not support enable_dbo=True.")
+
+    scheduler_config = getattr(vllm_config, "scheduler_config", None)
+    if getattr(scheduler_config, "async_scheduling", False):
+        raise ValueError("additional_config.layer_pruned_kv_prefill does not support async_scheduling.")
+
+    if getattr(vllm_config, "speculative_config", None) is not None:
+        raise ValueError("additional_config.layer_pruned_kv_prefill does not support speculative decoding.")
+
+    if is_layer_pruned_kv_prefill_producer(vllm_config):
+        load_format = getattr(getattr(vllm_config, "load_config", None), "load_format", None)
+        if load_format in _LAYER_PRUNED_UNSUPPORTED_LOAD_FORMATS:
+            raise ValueError(f"additional_config.layer_pruned_kv_prefill does not support load_format={load_format!r}.")
+
+    validate_global_kv_prefill_config(vllm_config)
+
+
+def _validate_layer_pruned_kv_prefill(vllm_config: VllmConfig) -> None:
+    """Fail-closed startup gate for additional_config.layer_pruned_kv_prefill."""
+    from vllm_ascend.ascend_config import uses_layer_pruned_kv_prefill_handoff
+
+    if not uses_layer_pruned_kv_prefill_handoff(vllm_config):
+        return
+    validate_layer_pruned_kv_prefill_config(vllm_config)
+    # TODO(layer-pruned-kv-prefill): Remove this guard once the follow-up
+    # handoff PR wires runner global_kv_prefill=True dispatch and the
+    # connector cut-layer save hook.
+    raise NotImplementedError(
+        "layer_pruned_kv_prefill runtime handoff is not yet wired in this PR; follow-up handoff PR required."
+    )
