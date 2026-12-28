@@ -283,6 +283,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         # Preserve the planned layouts and split only the affected full groups.
         if (
             getattr(vllm_config.speculative_config, "method", None) == "dflash"
+            and not any(getattr(group, "split_window", False) for group in groups)
             and vllm_config.cache_config.cache_dtype == "mxfp8"
         ):
             import torch

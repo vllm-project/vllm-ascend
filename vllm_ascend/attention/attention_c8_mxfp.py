@@ -26,7 +26,6 @@ shared by the backend and the model runner.
 """
 
 import math
-import os
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -48,6 +47,7 @@ from vllm_ascend.attention.attention_v1 import (
 )
 from vllm_ascend.attention.context_parallel.common_cp import get_pcp_num_replicated_tokens
 from vllm_ascend.attention.utils import (
+    QFA_VERIFY_LAYOUT,
     KVCacheRuntimeShapes,
     is_dcp_enabled,
     notify_kv_cache_written,
@@ -491,7 +491,6 @@ QFA_LAYOUT_PA_NZ = "PA_NZ"
 # this value. Both layouts hold the same scales, so the split is a performance
 # choice, not a correctness one.
 QFA_QSCALE_N2TGD_MAX_G_TIMES_QS = 80
-_QFA_VERIFY_LAYOUT = os.getenv("VLLM_ASCEND_QFA_VERIFY_LAYOUT", "default")
 
 
 class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
@@ -668,7 +667,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         group_size = query_scale.shape[1] // self.num_kv_heads
         # Opt in only on the A5 16:1 GQA six-row verification geometry.
         direct = (
-            _QFA_VERIFY_LAYOUT == "direct"
+            QFA_VERIFY_LAYOUT == "direct"
             and group_size == 16
             and max_seqlen_q == 6
             and self.num_kv_heads == 1
