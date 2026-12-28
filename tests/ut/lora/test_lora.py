@@ -1,11 +1,13 @@
+import ast
 import os
 import subprocess
 import sys
 import textwrap
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import fields, replace
-from functools import partial
+from importlib.machinery import PathFinder
+from importlib.util import resolve_name
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -559,50 +561,93 @@ def _run_fresh_python(code: str, *args: str) -> subprocess.CompletedProcess[str]
     )
 
 
-def _check_standalone_imports(code: str) -> None:
-    # A shared interpreter would let earlier imports mask an eager dependency on ops.
-    # Keep the two groups bounded even if pytest-xdist schedules them together.
-    limit = 2 if os.environ.get("PYTEST_XDIST_WORKER") else 5
-    workers = min(limit, os.cpu_count() or 1)
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        results = pool.map(partial(_run_fresh_python, code), _LORA_MODULES)
-        failures = [
-            f"Failed importing {module} (exit {result.returncode}):\n{result.stderr}"
-            for module, result in zip(_LORA_MODULES, results)
-            if result.returncode
-        ]
-    assert not failures, "\n".join(failures)
+class _EagerImports(ast.NodeVisitor):
+    """Collect imports executed at module or class definition time."""
+
+    def __init__(self, package: str):
+        self.package = package
+        self.modules: set[str] = set()
+
+    def visit_FunctionDef(self, node):
+        # Function bodies contain the deferred imports this test protects.
+        for expr in (*node.decorator_list, node.args):
+            self.visit(expr)
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+    def visit_If(self, node):
+        if isinstance(node.test, (ast.Name, ast.Attribute)) and ast.unparse(node.test) in (
+            "TYPE_CHECKING",
+            "typing.TYPE_CHECKING",
+        ):
+            for stmt in node.orelse:
+                self.visit(stmt)
+        else:
+            self.generic_visit(node)
+
+    def visit_Import(self, node):
+        self.modules.update(alias.name for alias in node.names)
+
+    def visit_ImportFrom(self, node):
+        base = resolve_name("." * node.level + (node.module or ""), self.package)
+        self.modules.add(base)
+        self.modules.update(f"{base}.{alias.name}" for alias in node.names)
+
+    def visit_Call(self, node):
+        if isinstance(node.func, (ast.Name, ast.Attribute)) and ast.unparse(node.func) in (
+            "import_module",
+            "importlib.import_module",
+            "__import__",
+        ):
+            if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                self.modules.add(resolve_name(node.args[0].value, self.package))
+        self.generic_visit(node)
 
 
-def test_lora_modules_import_without_preloading_ops_cpu_stub() -> None:
-    """CPU-stubbed fresh-process import must not cycle through vllm_ascend.ops."""
-    code = """
-        import importlib, importlib.util, sys, types
+def test_lora_eager_imports_do_not_reach_ops() -> None:
+    """Check all five entry points without running imports in pytest's populated module cache."""
+    root = Path(__file__).resolve().parents[3]
+    pending = [(module,) for module in _LORA_MODULES]
+    visited = set()
+    while pending:
+        chain = pending.pop()
+        module = chain[-1]
+        if module in visited or module.split(".")[0] != "vllm_ascend":
+            continue
+        visited.add(module)
+        assert module != "vllm_ascend.ops" and not module.startswith("vllm_ascend.ops."), " -> ".join(chain)
 
-        stub = types.ModuleType("torch_npu")
-        stub.__spec__ = importlib.util.spec_from_loader("torch_npu", loader=None)
-        stub.__path__ = []
-        sys.modules["torch_npu"] = stub
-
-        assert "vllm_ascend.ops" not in sys.modules
-        importlib.import_module(sys.argv[1])
-        assert "vllm_ascend.ops" not in sys.modules
-    """
-    _check_standalone_imports(code)
+        # Importing a submodule also runs each parent package's initializer.
+        parent = module.rpartition(".")[0]
+        if parent:
+            pending.append((*chain, parent))
+        path = root.joinpath(*module.split("."))
+        is_package = path.is_dir()
+        source = path / "__init__.py" if is_package else path.with_suffix(".py")
+        if not source.is_file():
+            # A from-import can name an attribute instead of a submodule.
+            assert module not in _LORA_MODULES, f"Missing LoRA module: {module}"
+            continue
+        imports = _EagerImports(module if is_package else parent)
+        imports.visit(ast.parse(source.read_text(encoding="utf-8-sig"), filename=str(source)))
+        pending.extend((*chain, name) for name in sorted(imports.modules))
 
 
 def test_lora_modules_import_without_preloading_ops_real_torch_npu() -> None:
-    """Real-torch_npu fresh-process import must not cycle through vllm_ascend.ops."""
-    if _run_fresh_python("import torch_npu").returncode != 0:
+    """Exercise the real backend in a clean interpreter, independent of conftest's stub."""
+    # PathFinder ignores the synthetic torch_npu entry that CPU tests install in sys.modules.
+    if PathFinder.find_spec("torch_npu") is None:
         pytest.skip("real torch_npu runtime is unavailable")
     code = """
         import importlib, sys
 
         assert "vllm_ascend.ops" not in sys.modules
-        importlib.import_module(sys.argv[1])
-        assert "vllm_ascend.ops" not in sys.modules
+        for module in sys.argv[1:]:
+            importlib.import_module(module)
+            assert "vllm_ascend.ops" not in sys.modules, module
     """
-    _check_standalone_imports(code)
+    result = _run_fresh_python(code, *_LORA_MODULES)
+    assert result.returncode == 0, f"Standalone LoRA import failed with real torch_npu:\n{result.stderr}"
 
 
 def test_lora_deferred_imports_usable_after_standalone_import_and_ops_init() -> None:
@@ -659,6 +704,7 @@ def test_lora_deferred_imports_usable_after_standalone_import_and_ops_init() -> 
 
         # 1. Standalone LoRA imports must not pull in vllm_ascend.ops.
         import vllm_ascend.lora.fused_moe as lora_fused_moe
+        import vllm_ascend.lora.lora_ops  # noqa: F401
         import vllm_ascend.lora.punica_npu  # noqa: F401
         import vllm_ascend.lora.quant_moe as lora_quant_moe
         import vllm_ascend.lora.utils as lora_utils
