@@ -463,6 +463,22 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             else:
                 model_type = vllm_config.model_config.hf_text_config.model_type
                 needs_per_layer_sum = model_type in _PER_LAYER_MULTI_GROUP_MODEL_TYPES
+                if not needs_per_layer_sum:
+                    get_layout = getattr(
+                        getattr(vllm_config, "cache_config", None), "get_resolved_kv_cache_layout", None
+                    )
+                    layout = get_layout() if get_layout is not None else None
+                    if layout is not None and not (layout.is_layer_compact and layout.is_block_compact):
+                        specs = [spec for group in device_groups for spec in get_group_layer_layouts(group).values()]
+                        if (
+                            sum(bool(group.layer_names) for group in device_groups) > 1
+                            and all(type(spec) in (FullAttentionSpec, SlidingWindowSpec) for spec in specs)
+                            and len({spec.page_size_bytes for spec in specs}) == 1
+                        ):
+                            raise ValueError(
+                                "Shared multi-group dense attention KV cache requires a "
+                                f"layer-compact and block-compact layout (LBNHC or LBHNC), got {layout.name}."
+                            )
             if needs_per_layer_sum:
                 return sum(
                     spec.page_size_bytes for group in device_groups for spec in get_group_layer_layouts(group).values()

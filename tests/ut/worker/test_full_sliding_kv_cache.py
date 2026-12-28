@@ -386,3 +386,34 @@ def test_gemma4_unified_kv_cache_rejects_blhnc_layout(monkeypatch):
 
     _, _, attn_groups = attn_utils._resolve_cache_attention_groups(config, cache, [2] * len(cache.kv_cache_groups))
     assert not attn_utils._can_use_unified_kv_cache(config, cache, KVCacheLayout.BLHNC, attn_groups)
+
+
+@pytest.mark.parametrize("layout", [KVCacheLayout.BLHNC, KVCacheLayout.BLNHC])
+def test_shared_dense_multi_group_budget_rejects_block_outer_layout(monkeypatch, layout):
+    from vllm_ascend.core import kv_cache_config_builder as builder_module
+    from vllm_ascend.device.hardware import AscendDeviceType
+    from vllm_ascend.device.hardware_profile import get_hardware_profile
+
+    monkeypatch.setattr(
+        builder_module,
+        "get_current_hardware_profile",
+        lambda: get_hardware_profile(AscendDeviceType.A3),
+    )
+    builder = builder_module.AscendKVCacheConfigBuilder()
+    cache = _cache_config(head_size=512)
+    groups = _native_groups(cache)
+
+    config = _config()
+    config.cache_config.get_resolved_kv_cache_layout = lambda: layout
+    with pytest.raises(ValueError, match=f"layer-compact and block-compact layout.*{layout.name}"):
+        builder._get_pool_bytes_per_block(config, groups)
+
+    # Multi-group models that budget per-layer sums remain unaffected under block-outer layouts.
+    config.model_config.hf_text_config.model_type = "muse_glimmer_text"
+    expected_sum = sum(spec.page_size_bytes for spec in _specs(cache).values())
+    assert builder._get_pool_bytes_per_block(config, groups) == expected_sum
+
+    # A PP stage with only one nonempty group does not trigger the multi-group guard.
+    config.model_config.hf_text_config.model_type = "gemma4_text"
+    single_nonempty_groups = [groups[0], replace(groups[1], kv_cache_specs={})]
+    assert builder._get_pool_bytes_per_block(config, single_nonempty_groups) is None
