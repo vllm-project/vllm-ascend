@@ -24,7 +24,6 @@ from vllm_ascend.core import kv_cache_config_builder
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
-    KVCacheSpecRegistry,
     LegacyMambaSpec,
     SlidingWindowMLASpec,
     UniformTypeKVCacheSpecs,
@@ -35,13 +34,16 @@ from vllm_ascend.core.kv_cache_config_builder import (
     _get_kimi_k3_dspark_mixed_kv_cache_groups,
     _get_kv_cache_config_deepseek_v4_main,
     get_ascend_kv_cache_config_from_groups,
-    group_and_unify_kv_cache_specs,
 )
 from vllm_ascend.core.kv_cache_interface import (
     AscendCircularBufferSpec,
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
+)
+from vllm_ascend.models.deepseek_v4.cache_config import (
+    _get_kv_cache_groups_uniform_groups,
+    group_and_unify_kv_cache_specs,
 )
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
     AscendHybridKVCacheCoordinator,
@@ -50,7 +52,6 @@ from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
     get_kv_cache_coordinator as _get_kv_cache_coordinator,
 )
 from vllm_ascend.patch.platform.patch_mamba_manager import AscendMambaManager
-from vllm_ascend.utils import vllm_version_is
 
 # vLLM #60043 removed the leftover `mamba_cache_mode="all"` path and now asserts
 # that prefix caching requires `mamba_cache_mode="align"` in both supported lanes.
@@ -119,8 +120,7 @@ def test_packed_cache_reuses_global_capacity_and_records_recycled_state_pages():
         kv_cache_tensors=[],
         kv_cache_groups=[KVCacheGroupSpec([f"group{i}"], spec) for i, spec in enumerate(specs)],
     )
-    if not vllm_version_is("0.35.0"):
-        cfg.needs_kv_cache_zeroing = cfg.has_mamba_layers or cfg.has_mixed_precision_kv_cache
+    cfg.needs_kv_cache_zeroing = cfg.has_mamba_layers or cfg.has_mixed_precision_kv_cache
     assert cfg.needs_kv_cache_zeroing
     coordinator = get_kv_cache_coordinator(
         cfg,
@@ -763,12 +763,7 @@ def test_glm5_next_hashes_exclude_private_tail_after_engine_min_block_update(
         ],
     )
     worker_config.kv_cache_groups = _native_groups_from_layouts(worker_config.kv_cache_groups)
-    if vllm_version_is("0.35.0"):
-        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
-
-        scheduler_config = generate_scheduler_kv_cache_config([worker_config])
-    else:
-        scheduler_config = replace(worker_config, kv_cache_tensors=[])
+    scheduler_config = replace(worker_config, kv_cache_tensors=[])
     full_group = scheduler_config.kv_cache_groups[0]
     assert full_group.kv_cache_specs == {"layer.main": main_spec, "layer.indexer": indexer_spec}
     scheduler_full_spec = full_group.kv_cache_specs["layer.main"]
@@ -893,10 +888,9 @@ def test_deepseek_v4_groups_use_logical_sizes_and_full_attention_manager() -> No
     )
 
     assert grouped_specs is not None
-    assert [group.block_size for group in grouped_specs[:2]] == [512, 16384]
-    for group in grouped_specs[:2]:
-        spec = next(iter(group.kv_cache_specs.values()))
-        assert KVCacheSpecRegistry.get_manager_class(spec) is FullAttentionManager
+    groups = _get_kv_cache_groups_uniform_groups(grouped_specs)
+    assert [group.block_size for group in groups[:2]] == [512, 16384]
+    assert all(group.manager_cls is FullAttentionManager for group in groups[:2])
 
 
 @pytest.mark.parametrize(
@@ -929,7 +923,7 @@ def test_kimi_k3_dspark_uses_four_mixed_kv_groups(block_size, page_size, draft_u
 
 @pytest.mark.parametrize("wrapped", [False, True])
 @pytest.mark.parametrize("group_kind", ["empty", "attention", "mamba", "mixed"])
-def test_native_mamba_detection_and_zeroing(wrapped, group_kind) -> None:
+def test_native_mamba_detection(wrapped, group_kind) -> None:
     attention = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=16, dtype=torch.float32)
     mamba = LegacyMambaSpec(block_size=16, shapes=((2, 3),), dtypes=(torch.float32,))
     groups = []
@@ -945,11 +939,8 @@ def test_native_mamba_detection_and_zeroing(wrapped, group_kind) -> None:
         groups.append(KVCacheGroupSpec(layer_names=list(specs), kv_cache_spec=group_spec))
     config = KVCacheConfig(num_blocks=3, kv_cache_tensors=[], kv_cache_groups=groups)
 
-    if not vllm_version_is("0.35.0"):
-        config.needs_kv_cache_zeroing = config.has_mamba_layers or config.has_mixed_precision_kv_cache
     assert KVCacheConfig.has_mamba_layers.fget.__module__ == "vllm.v1.kv_cache_interface"
     assert config.has_mamba_layers is (group_kind in ("mamba", "mixed"))
-    assert config.needs_kv_cache_zeroing is config.has_mamba_layers
 
 
 @pytest.mark.parametrize("dcp", [1, 4])
@@ -1010,10 +1001,7 @@ def test_kimi_k3_gqa_mixed_groups_preserve_scheduler_and_mamba_contracts() -> No
         kv_cache_groups=groups,
     )
 
-    if not vllm_version_is("0.35.0"):
-        worker_config.needs_kv_cache_zeroing = (
-            worker_config.has_mamba_layers or worker_config.has_mixed_precision_kv_cache
-        )
+    worker_config.needs_kv_cache_zeroing = worker_config.has_mamba_layers or worker_config.has_mixed_precision_kv_cache
     assert worker_config.has_mamba_layers
     assert worker_config.needs_kv_cache_zeroing
     worker_mamba_widths = {
@@ -1022,12 +1010,7 @@ def test_kimi_k3_gqa_mixed_groups_preserve_scheduler_and_mamba_contracts() -> No
     assert worker_mamba_widths == {354}
 
     worker_config.kv_cache_groups = _native_groups_from_layouts(groups)
-    if vllm_version_is("0.35.0"):
-        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
-
-        scheduler_config = generate_scheduler_kv_cache_config([worker_config])
-    else:
-        scheduler_config = replace(worker_config, kv_cache_tensors=[])
+    scheduler_config = replace(worker_config, kv_cache_tensors=[])
     full_group, *mamba_groups = scheduler_config.kv_cache_groups
     from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 

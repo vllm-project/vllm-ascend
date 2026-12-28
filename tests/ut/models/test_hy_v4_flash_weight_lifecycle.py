@@ -150,6 +150,37 @@ def test_stage_engram_initialization_satisfies_upstream_checkpoint_verifier(star
     model.verify_loaded_parts()
 
 
+@pytest.mark.parametrize("static", [False, True])
+def test_flash_shard_audit_uses_local_expert_placement(static):
+    from vllm_ascend.models.hy_v4_flash.native_model import AscendHYV4FlashModel
+
+    model = AscendHYV4FlashModel.__new__(AscendHYV4FlashModel)
+    torch.nn.Module.__init__(model)
+    model.local_engram_layer_ids = []
+    model.loaded_parts = {}
+    model._static_eplb = static
+    model.num_local_physical_experts = 2
+    model.experts = torch.nn.Module()
+    model.experts.ep_rank = 1
+    model.experts.expert_map_manager = SimpleNamespace(expert_map=torch.tensor([-1, -1, 0, 1]))
+    if static:
+        # Rank 1 owns physical IDs 2 and 3 but loads logical experts 3 and 0.
+        model.experts._static_logical_to_local_slot = {3: 0, 0: 1}
+    first, second = (3, 0) if static else (2, 3)
+    name = "experts.w13_weight"
+    model._record_part(name, (first, "w1"))
+    model._record_part(name, (first, "w3"))
+    model._record_part(name, (second, "w1"))
+    with pytest.raises(ValueError, match="Incomplete Flash checkpoint shards"):
+        model.verify_loaded_parts()
+    model._record_part(name, (second, "w3"))
+    for expert in (first, second):
+        model._record_part("experts.w2_weight", (expert, "w2"))
+    model.verify_loaded_parts()
+    with pytest.raises(ValueError, match="Duplicate Flash checkpoint"):
+        model._record_part(name, (first, "w1"))
+
+
 @pytest.mark.parametrize("projection", ["q_a_proj", "kv_a_proj_with_mqa"])
 def test_ascend_checkpoint_mapper_keeps_separate_mla_projections(projection):
     from vllm_ascend.models.hy_v4_flash.native_model import AscendHYV4FlashForCausalLM

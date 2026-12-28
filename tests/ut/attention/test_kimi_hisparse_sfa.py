@@ -13,7 +13,6 @@ pytest.importorskip("vllm.v1.hisparse.backend")
 from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl  # noqa: E402
 from vllm_ascend.models.kimi_k3.model_state import AscendKimiModelState  # noqa: E402
 from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers  # noqa: E402
-from vllm_ascend.utils import vllm_version_is  # noqa: E402
 from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState  # noqa: E402
 
 
@@ -113,6 +112,7 @@ def test_cold_mixed_prefill_masks_padded_topk_during_capture():
     impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
     impl.ascend_hisparse_cache_handle = None
     impl.enable_sparse_sfa_c8 = True
+    impl.qk_rope_head_dim = 64
     impl.index_group_index = 0
     impl.index_group = SimpleNamespace(
         set_logical_topk_ready=lambda layer_index: None,
@@ -129,12 +129,8 @@ def test_cold_mixed_prefill_masks_padded_topk_during_capture():
         ),
     )
     host_block_table = torch.zeros((3, 1), dtype=torch.int32)
-    if vllm_version_is("0.35.0"):
-        impl.hisparse_cache.source_block_table = host_block_table
-        impl.hisparse_cache.swap_in = lambda *args, **kwargs: physical_decode
-    else:
-        impl.hisparse_cache.host_block_table = host_block_table
-        impl.hisparse_cache.resolve_residency = lambda *args, **kwargs: physical_decode
+    impl.hisparse_cache.host_block_table = host_block_table
+    impl.hisparse_cache.resolve_residency = lambda *args, **kwargs: physical_decode
     impl._attention_physical = read_physical_indices
 
     query = torch.empty((num_input_tokens, 12, 512), dtype=torch.bfloat16)
