@@ -141,6 +141,14 @@ a3:
         config_file_path: DS-V4-flash-w8a8-PD-prefix-weekly.yaml
         config_base_path: tests/SIT/cases/models/configs/DeepSeek
         size: 2
+      - name: DeepSeek-V4-flash-w8a8-PD-prefix-MTP-acceptance
+        config_file_path: DeepSeek-V4-flash-w8a8-PD-prefix.yaml
+        config_base_path: tests/SIT/cases/models/configs/DeepSeek
+        size: 2
+      - name: DeepSeek-V4-flash-w8a8-PD-prefix-MRV2
+        config_file_path: DeepSeek-V4-flash-w8a8-PD-prefix-MRV2.yaml
+        config_base_path: tests/SIT/cases/models/configs/DeepSeek
+        size: 2
       - name: DeepSeek-V4-Flash-Memcache-PD-acc
         config_file_path: DeepSeek-V4-Flash-Memcache-PD-acc.yaml
         config_base_path: tests/SIT/cases/features/kv_pool
@@ -177,6 +185,11 @@ a3:
         config_file_path: GLM-5.3-Flash-W8A8C8-A3-1P1D-1M.yaml
         config_base_path: tests/SIT/cases/models/configs/GLM
         size: 2
+      - name: Qwen3.8-27B-w8a8-A3-PD
+        config_file_path: Qwen3.8-27B-w8a8-A3-PD.yaml
+        config_base_path: tests/SIT/cases/models/configs/Qwen
+        size: 2
+
   single_node:
     test_config:
       # pytest-driven tests

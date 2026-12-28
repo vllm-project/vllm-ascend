@@ -512,7 +512,6 @@ def test_block_verification_keeps_greedy_results(has_draft_logits):
     torch.testing.assert_close(sampled[valid], expected[valid])
 
 
-@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="The release lacks independent draft temperature")
 @pytest.mark.parametrize("use_block_verification", [False, True])
 @torch.inference_mode()
 def test_independent_draft_temperature(use_block_verification):
@@ -705,11 +704,18 @@ def test_rejection_sample_zero_residual_and_trailing_zero_mass_block():
     draft_logits[0, 0, 54321] = 20.0
     draft_logits[0, 0, 77777] = 6.0
 
-    # Request 1: positive FP32 subnormal residual mass in block 124 with
+    # Request 1: positive FP32 residual mass in block 124 with
     # trailing all-(-inf) blocks 125..126; unmocked Philox u = 1 - 2^-24 rounds
     # u * total_mass == total_mass so block_prefix > global_threshold is empty.
     target_logits[2, 7] = 0.0
-    target_logits[2, 124 * 1024 + 42] = -95.0
+    tail_token = 124 * 1024 + 42
+    if get_ascend_device_type() == AscendDeviceType.A5:
+        # exp(-95) can vanish on A5. These two normal FP32 probabilities
+        # differ by 2**-126, so the same draw still rounds back to the full mass.
+        target_logits[2, tail_token] = -81.50222
+        draft_logits[1, 0, tail_token] = -81.50515
+    else:
+        target_logits[2, tail_token] = -95.0
     target_logits[3, 7] = 0.0
     draft_logits[1, 0, 7] = 0.0
     draft_logits[1, 0, 19] = -18.0
@@ -732,7 +738,7 @@ def test_rejection_sample_zero_residual_and_trailing_zero_mass_block():
     assert sampled[:, 0].cpu().tolist() == [54321, 124 * 1024 + 42]
 
 
-@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="NaN draft-logit fallback is main-only")
+@pytest.mark.skipif(vllm_version_is("0.36.0"), reason="NaN draft-logit fallback is main-only")
 @pytest.mark.skipif(
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
     reason="Requires Ascend A2/A3/A5",
