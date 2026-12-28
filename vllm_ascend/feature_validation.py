@@ -189,13 +189,13 @@ def _validate_adaptive_verification_config(vllm_config: VllmConfig) -> None:
     parallel = vllm_config.parallel_config
     pcp_size = parallel.prefill_context_parallel_size
     dcp_size = parallel.decode_context_parallel_size
-    # Adaptive verification can change query boundaries on device after
-    # the host has computed the lengths used for context parallelism.
-    if pcp_size > 1 or dcp_size > 1:
+    # PCP applies the admitted lengths before dispatch or restores the
+    # replicated decode prefix for PCP+DCP. DCP alone lacks that adapter.
+    if pcp_size == 1 and dcp_size > 1:
         raise ValueError(
-            "Adaptive verification on Ascend does not support "
-            f"context parallelism (PCP={pcp_size}, DCP={dcp_size}). "
-            "Set --prefill-context-parallel-size 1 and --decode-context-parallel-size 1, "
+            "Adaptive verification on Ascend does not support standalone "
+            f"decode context parallelism (PCP={pcp_size}, DCP={dcp_size}). "
+            "Set --decode-context-parallel-size 1, "
             "or set enable_adaptive_verification=false in --speculative-config."
         )
 

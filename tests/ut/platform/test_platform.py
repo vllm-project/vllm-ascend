@@ -521,8 +521,17 @@ def test_validate_draft_early_exit_rejects_enabled():
         _validate_draft_early_exit_config(config)
 
 
-@pytest.mark.parametrize("pcp_size,dcp_size", [(2, 1), (1, 2)])
-def test_validate_adaptive_rejects_cp(pcp_size, dcp_size):
+@pytest.mark.parametrize("pcp_size,dcp_size", [(2, 1), (2, 2), (4, 1)])
+def test_validate_adaptive_allows_pcp(pcp_size, dcp_size):
+    config = SimpleNamespace(
+        speculative_config=SimpleNamespace(enable_adaptive_verification=True),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size, decode_context_parallel_size=dcp_size),
+    )
+    _validate_adaptive_verification_config(config)
+
+
+def test_validate_adaptive_rejects_standalone_dcp():
+    pcp_size, dcp_size = 1, 2
     config = SimpleNamespace(
         speculative_config=SimpleNamespace(enable_adaptive_verification=True),
         parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size, decode_context_parallel_size=dcp_size),
@@ -530,7 +539,6 @@ def test_validate_adaptive_rejects_cp(pcp_size, dcp_size):
     with pytest.raises(ValueError, match=rf"Adaptive verification.*PCP={pcp_size}, DCP={dcp_size}") as exc:
         _validate_adaptive_verification_config(config)
     assert "enable_adaptive_verification=false" in str(exc.value)
-    assert "--prefill-context-parallel-size 1" in str(exc.value)
     assert "--decode-context-parallel-size 1" in str(exc.value)
 
 

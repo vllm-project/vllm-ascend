@@ -162,6 +162,8 @@ from vllm_ascend.worker.v2.utils import (
 if TYPE_CHECKING:
     from vllm.v1.worker.utils import AttentionGroup
 
+    from vllm_ascend.worker.v2.pcp_manager import DraftAllocation
+
 
 def _should_skip_dp_metadata_sync(config: VllmConfig, collective_draft: bool) -> bool:
     if collective_draft:
@@ -1048,8 +1050,33 @@ class NPUModelRunner(GPUModelRunner):
                 manager._batch_budget = (drafts, batch_state.num_scheduled_tokens - drafts, budget)
         if self.pcp_manager is not None:
             self.pcp_manager.set_dispatch_batch_req_state(batch_state)
+            self.pcp_manager.clear_adaptive_dispatch()
+            if (
+                self.adaptive_verification is not None
+                and batch_state is not None
+                and batch_state.num_draft_tokens_np is not None
+            ):
+                if self.pcp_manager.shard_decode_requests:
+                    # The graph must cover the largest actual shard. Allocate in
+                    # final batch order, then reuse the result in prepare_inputs.
+                    idx_mapping = async_copy_to_gpu(batch_state.idx_mapping_np, device=self.device)
+                    allocation = self._reallocate_drafts(batch_state, idx_mapping)
+                    self.pcp_manager.set_sharded_adaptive_dispatch(batch_state, idx_mapping, allocation)
+                else:
+                    self.pcp_manager.set_adaptive_dispatch(
+                        num_tokens_after_av=batch_state.num_tokens,
+                        num_scheduled_tokens=batch_state.num_scheduled_tokens,
+                        num_draft_tokens=batch_state.num_draft_tokens_np,
+                        is_prefilling=batch_state.is_prefilling_np,
+                    )
         expert_offload.prepare_batch(self, batch_state)
         return batch_state, uniform_token_count
+
+    def _reallocate_drafts(self, state: BatchReqState, idx_mapping: torch.Tensor) -> "DraftAllocation":
+        manager = self.adaptive_verification
+        assert manager is not None
+        self._log_adaptive_verification_costs(manager, state.idx_mapping_np)
+        return manager.reallocate_drafts(idx_mapping)
 
     def _check_finegrained_tp_graph_step(self, cg_mode: CUDAGraphMode) -> None:
         # Eager dispatch keeps per-rank token counts; the cross-DP o_proj/MLP exchanges would desync.
@@ -1103,12 +1130,12 @@ class NPUModelRunner(GPUModelRunner):
         num_tokens = batch_req_state.num_tokens
         num_tokens_after_padding = max(num_tokens, batch_desc.num_tokens)
         graph_num_reqs = batch_desc.num_reqs
-        global_graph_num_reqs = (
-            self.pcp_manager.get_global_graph_num_reqs(batch_desc) if self.pcp_manager is not None else None
+        global_graph_shape = (
+            self.pcp_manager.get_global_graph_shape(batch_desc) if self.pcp_manager is not None else None
         )
-        if global_graph_num_reqs is not None:
-            graph_num_reqs = global_graph_num_reqs
-            num_tokens_after_padding = global_graph_num_reqs * batch_desc.uniform_token_count
+        if global_graph_shape is not None:
+            graph_num_reqs, num_tokens_after_padding = global_graph_shape
+            assert num_tokens_after_padding >= num_tokens
         assert num_tokens > 0
 
         req_ids = batch_req_state.req_ids
@@ -1117,7 +1144,14 @@ class NPUModelRunner(GPUModelRunner):
 
         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
         idx_mapping_np = batch_req_state.idx_mapping_np
-        idx_mapping = async_copy_to_gpu(idx_mapping_np, device=self.device)
+        sharded_av = (
+            self.pcp_manager.sharded_av
+            if self.pcp_manager is not None and batch_req_state.num_draft_tokens_np is not None
+            else None
+        )
+        idx_mapping = (
+            sharded_av.idx_mapping if sharded_av is not None else async_copy_to_gpu(idx_mapping_np, device=self.device)
+        )
         num_reqs = len(req_ids)
 
         # The batch state already assembled the per-request draft counts in
@@ -1151,7 +1185,8 @@ class NPUModelRunner(GPUModelRunner):
             cu_num_logits_np = np.empty(num_reqs + 1, dtype=np.int32)
             cu_num_logits_np[0] = 0
             np.cumsum(num_logits, out=cu_num_logits_np[1:])
-            cu_num_logits = async_copy_to_gpu(cu_num_logits_np, device=self.device)
+            if sharded_av is None:
+                cu_num_logits = async_copy_to_gpu(cu_num_logits_np, device=self.device)
 
         adaptive_verification_manager = self.adaptive_verification
         adaptive_verification_active = (
@@ -1159,7 +1194,13 @@ class NPUModelRunner(GPUModelRunner):
         )
         num_scheduled_tokens_upper_bound = num_scheduled_tokens_np
         num_admitted_draft_tokens = None
-        if adaptive_verification_active:
+        if sharded_av is not None:
+            # The sampler still receives the original CPU upper bounds, just
+            # like compact_batch. PCP needs exact offsets, not a placeholder.
+            num_scheduled_tokens_np = sharded_av.query_lens
+            if sharded_av.allocation[2] == 0:
+                cu_num_logits_np = np.arange(num_reqs + 1, dtype=np.int32) * num_bonus_tokens
+        elif adaptive_verification_active:
             num_scheduled_tokens_np, cu_num_logits_np = adaptive_verification_manager.compact_batch(
                 num_draft_tokens_per_req, num_scheduled_tokens_np, cu_num_logits_np
             )
@@ -1188,12 +1229,16 @@ class NPUModelRunner(GPUModelRunner):
             )
 
         query_start_loc = self.input_buffers.query_start_loc
-        async_copy_to_gpu(query_start_loc_np, out=query_start_loc)
+        if sharded_av is None:
+            async_copy_to_gpu(query_start_loc_np, out=query_start_loc)
 
         if adaptive_verification_active:
             num_scheduled_draft_tokens = total_num_draft_tokens
-            self._log_adaptive_verification_costs(adaptive_verification_manager, idx_mapping_np)
-            reallocated = adaptive_verification_manager.reallocate_drafts(idx_mapping)
+            reallocated = (
+                sharded_av.allocation
+                if sharded_av is not None
+                else self._reallocate_drafts(batch_req_state, idx_mapping)
+            )
             cu_num_logits, query_start_loc, total_num_draft_tokens, num_admitted_draft_tokens = reallocated
             total_num_logits = num_reqs * num_bonus_tokens + total_num_draft_tokens
             logger.debug(
@@ -1207,7 +1252,7 @@ class NPUModelRunner(GPUModelRunner):
             )
 
             # Non-fia backends skip padding query boundary when using adaptive verification
-            if self.use_fia:
+            if self.use_fia and sharded_av is None:
                 self._sync_adaptive_fia_query_start_loc(
                     query_start_loc_np,
                     query_start_loc,
@@ -1216,7 +1261,8 @@ class NPUModelRunner(GPUModelRunner):
                     total_num_draft_tokens,
                 )
 
-        if self.use_fia and adaptive_verification_manager:
+        # A sharded AV graph pads only its local input in partition_batch.
+        if self.use_fia and adaptive_verification_manager and global_graph_shape is None and sharded_av is None:
             if batch_desc.cg_mode == CUDAGraphMode.FULL:
                 query_start_loc_np, num_reqs_padded = self._pad_adaptive_query_start_loc_for_fia(
                     num_tokens_after_padding,
@@ -1261,8 +1307,17 @@ class NPUModelRunner(GPUModelRunner):
             self.input_buffers.seq_lens,
         )
         seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
-        if adaptive_verification_active and self.use_fia:
+        if (
+            adaptive_verification_active
+            and self.use_fia
+            and (sharded_av is None or self._can_skip_spec_cpu_length_sync())
+        ):
+            # Some device-only backends keep optimistic computed counts on the host.
             self.input_buffers.seq_lens_np[:num_reqs] = seq_lens[:num_reqs].cpu().numpy()
+        elif sharded_av is not None:
+            # Reuse the computed counts in _update_seq_lens_cpu, adjusting only
+            # the scheduled widths. FIA has exact counts on this path.
+            self.input_buffers.seq_lens_np[:num_reqs] += sharded_av.query_lens - num_scheduled_tokens_upper_bound
 
         # Pad for full CUDA graph mode.
         self.input_buffers.seq_lens_np[num_reqs:] = 0

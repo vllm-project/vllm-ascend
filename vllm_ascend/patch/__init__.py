@@ -1059,6 +1059,9 @@
 #       first-tensor wrapper in patch_attn_utils.py.
 #       Preserve #55688's ReplaySSM tracker collection for inherited scheduler
 #       block copies when the supported upstream exports that collector.
+#       For sharded PCP decode, request upstream's admitted draft counts on
+#       the host. Partial AV budgets need them to plan local request widths.
+#       Batch-sharded sampling continues to use the same transfer.
 #    Related PR (if no, explain why):
 #       No upstream PR linked; this adapts Ascend multi-tensor allocations.
 #    Future Plan:
@@ -1088,12 +1091,51 @@
 #       the runner still passes the global request count, so no uniform decode
 #       graph matches.
 #    How:
-#       When `parallel_config.pcp_shard_decode_requests` holds, derive the request
-#       count from the local tokens and the uniform query length.
+#       For fixed-width decode, derive the request count from local tokens and
+#       query length. For variable AV widths, the runner partitions requests
+#       using the agreed counts and passes the busiest rank's token count.
+#       Dispatch with at most ceil(requests / PCP size) requests per rank.
 #    Related PR (if no, explain why):
 #       No upstream PR yet; vLLM #52162 still passes the global request count.
 #    Future Plan:
 #       Remove once upstream dispatches sharded PCP decode with local counts.
+#
+# ** File: platform/patch_adaptive_verification.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.v1.core.sched.scheduler.Scheduler.__init__`
+#    Why:
+#       CP+AV cannot treat a prompt tail's synthetic draft placeholders as a
+#       real verification request. Upstream's uniform admission adds them.
+#    How:
+#       After normal construction, install a constant per-batch draft lookup
+#       for CP+AV only. Upstream's explicit draft-policy admission omits fake
+#       placeholders while the constant limit preserves real draft scheduling
+#       and lookahead. Existing user policies and non-CP/non-AV are unchanged.
+#       Register before the BalanceScheduler alias so AsyncScheduler and other
+#       subclasses inherit the same constructor. Do not fork schedule().
+#    Related PR (if no, explain why):
+#       Ascend-only adaptation to unmodified vLLM main; no upstream PR yet.
+#    Future Plan:
+#       Remove once supported vLLM versions omit synthetic admission under AV.
+#
+# ** File: worker/patch_adaptive_verification.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.v1.worker.gpu.spec_decode.adaptive_verification.get_tp_group`
+#    Why:
+#       All ranks need the same budget and request boundaries before PCP
+#       partitions the batch, including when requests have different widths.
+#    How:
+#       Rebind only the AV module's getter to broadcast first within TP and
+#       then across PCP. Pass through upstream's cost and budget payloads,
+#       including KV costs and early-exit thresholds when present. On partial
+#       admission, broadcast device counts before upstream computes offsets
+#       and copies counts to the host. PCP size one keeps the original TP group.
+#    Related PR (if no, explain why):
+#       vLLM #62769 provides the TP agreement hooks. PCP needs both groups.
+#    Future Plan:
+#       Remove the group adapter when upstream AV agreement includes PCP.
+#       Keep regression tests
+#       guarding all three synchronization points until then.
 #
 # ** 34. File: worker/patch_worker_profiler.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

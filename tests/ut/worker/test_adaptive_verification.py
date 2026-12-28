@@ -20,10 +20,12 @@ from vllm.v1.worker.gpu.spec_decode.dflash import speculator as upstream_dflash
 
 import vllm_ascend.worker.v2.spec_decode.dspark.speculator as dspark_module
 from vllm_ascend.ascend_forward_context import get_mrv2_in_profile_run
+from vllm_ascend.attention.context_parallel.dsa_cp import AscendDSAPCPMetadataBuilder
 from vllm_ascend.attention.dsa_v1 import AscendDSABackend, AscendDSAMetadataBuilder
 from vllm_ascend.attention.dsa_v41 import DeepseekV41StateBackend
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend, AscendSFAIndexerMetadataBuilder
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAMetadataBuilder
+from vllm_ascend.patch.worker import patch_adaptive_verification as adaptive_patch
 from vllm_ascend.patch.worker import patch_model_runner
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 from vllm_ascend.worker.v2.spec_decode.dflash import speculator as dflash_module
@@ -34,7 +36,7 @@ from vllm_ascend.worker.v2.spec_decode.mtp.speculator import AscendMTPSpeculator
 
 @pytest.mark.parametrize(
     "builder_cls",
-    [AscendDSAMetadataBuilder, AscendSFAIndexerMetadataBuilder, AscendSFAMetadataBuilder],
+    [AscendDSAMetadataBuilder, AscendSFAIndexerMetadataBuilder, AscendSFAMetadataBuilder, AscendDSAPCPMetadataBuilder],
 )
 @pytest.mark.parametrize(
     "method,adaptive,num_speculative_tokens,expected_bound",
@@ -190,6 +192,13 @@ def test_adaptive_draft_uses_its_own_request_count(monkeypatch, local_reqs, dp_r
 @pytest.fixture
 def cpu_manager_resources(monkeypatch):
     # Replace only device resources so the real manager and budget logic still run.
+    empty = torch.empty
+
+    def unpinned_empty(*args, **kwargs):
+        kwargs.pop("pin_memory", None)
+        return empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", unpinned_empty)
     monkeypatch.setattr(adaptive, "new_d2h_stream", Mock())
     monkeypatch.setattr(torch, "Event", Mock())
     monkeypatch.setattr(torch.accelerator, "current_stream", Mock())
@@ -260,6 +269,7 @@ def _adaptive_manager_kwargs(groups, enabled=True, steps=3):
         prefill_len=SimpleNamespace(np=np.zeros(2, dtype=np.int32)),
     )
     config = SimpleNamespace(
+        use_v2_model_runner=True,
         max_concurrent_batches=2,
         speculative_config=SimpleNamespace(
             method="mtp", num_speculative_tokens=3, parallel_drafting=False, max_num_new_slots_for_drafting=0
@@ -308,8 +318,13 @@ def test_adaptive_verification_admission(cpu_manager_resources, monkeypatch, ena
             assert manager is None
 
 
+@pytest.mark.parametrize(
+    "pcp_size,dcp_size,shard_sampling", [(1, 1, False), (1, 1, True), (2, 1, False), (2, 2, False)]
+)
 @pytest.mark.parametrize("enabled", [False, True])
-def test_adaptive_verification_manager_initialization(cpu_manager_resources, monkeypatch, enabled):
+def test_adaptive_verification_manager_initialization(
+    cpu_manager_resources, monkeypatch, enabled, pcp_size, dcp_size, shard_sampling
+):
     kwargs = _adaptive_manager_kwargs([_attn_group(AscendSFABackend, AscendSFAMetadataBuilder)], enabled=enabled)
     group = kwargs["attn_groups"][0][0]
     group.layer_names = ["target"]
@@ -326,7 +341,12 @@ def test_adaptive_verification_manager_initialization(cpu_manager_resources, mon
         max_num_blocks_per_req=lambda *args: 1,
     )
     runner = SimpleNamespace(
-        parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=1),
+        parallel_config=SimpleNamespace(
+            cp_kv_cache_interleave_size=1,
+            prefill_context_parallel_size=pcp_size,
+            decode_context_parallel_size=dcp_size,
+            pcp_shard_decode_requests=pcp_size > 1 and dcp_size == 1,
+        ),
         is_encoder_decoder=False,
         max_model_len=128,
         speculator=speculator,
@@ -342,9 +362,9 @@ def test_adaptive_verification_manager_initialization(cpu_manager_resources, mon
         vocab_size=128,
         max_num_reqs=2,
         max_num_tokens=16,
-        dcp_size=1,
+        dcp_size=dcp_size,
         dcp_rank=0,
-        batch_sharder=None,
+        batch_sharder=object() if shard_sampling else None,
     )
     upstream = patch_model_runner.upstream
     monkeypatch.setattr(
@@ -377,8 +397,10 @@ def test_adaptive_verification_manager_initialization(cpu_manager_resources, mon
         GPUModelRunner.initialize_kv_cache(runner, cache_config)
     manager_call.assert_called_once()
     assert manager_call.call_args.kwargs["enable_adaptive_verification"] is enabled
-    assert manager_call.call_args.kwargs["copy_admitted_drafts_to_host"] is False
+    copy_counts = shard_sampling or runner.parallel_config.pcp_shard_decode_requests
+    assert manager_call.call_args.kwargs["copy_admitted_drafts_to_host"] is copy_counts
     assert manager_call.call_args.kwargs["target_layer_names"] == {"target"}
+    assert "pcp_group" not in manager_call.call_args.kwargs
     assert (runner.adaptive_verification is not None) is enabled
     if enabled:
         assert isinstance(runner.adaptive_verification, adaptive.AdaptiveVerificationManager)
@@ -474,6 +496,10 @@ def test_adaptive_verification_estimator_lifecycle(monkeypatch, speculator_cls, 
         assert speculator.acceptance_estimator._steps_since_refit == 1
 
 
+def _budget_inputs():
+    return (np.array([4, 4]), np.array([3, 3]), np.array([0, 1]))
+
+
 def test_adaptive_verification_budget(cpu_manager_resources, monkeypatch):
     kwargs = _adaptive_manager_kwargs([_attn_group(AscendSFABackend, AscendSFAMetadataBuilder)])
     manager = adaptive.maybe_create_adaptive_verification_manager(**kwargs)
@@ -481,7 +507,7 @@ def test_adaptive_verification_budget(cpu_manager_resources, monkeypatch):
     monkeypatch.setattr(adaptive, "get_tp_group", lambda: tp_group)
     # Supply a deterministic profile through the real cost-table builder.
     manager.set_cost_curves([(1, 1.0), (2, 1.0)], [(n, float(n)) for n in range(1, 17)])
-    budget_inputs = (np.array([4, 4]), np.array([3, 3]), np.array([0, 1]))
+    budget_inputs = _budget_inputs()
     batch = SimpleNamespace(num_reqs=2, idx_mapping=torch.tensor([1, 0]))
     high = torch.full((2, 3), 0.99)
     low = torch.tensor([[0.01, 0.02, 0.03], [0.02, 0.01, 0.03]])
@@ -500,3 +526,58 @@ def test_adaptive_verification_budget(cpu_manager_resources, monkeypatch):
     descriptor = SimpleNamespace(cg_mode=CUDAGraphMode.FULL, num_tokens=5, max_query_len=4)
     assert manager.refill_draft_budget(descriptor, SimpleNamespace(), 2, decode_graph_eligible=True) == 5
     assert manager._batch_budget[2] == 3
+
+
+@pytest.mark.parametrize("budget", [0, 3, 6])
+def test_adaptive_verification_pcp_consensus(cpu_manager_resources, monkeypatch, budget):
+    """Rank-local estimates and rankings must yield the PCP leader's boundaries."""
+    kwargs = _adaptive_manager_kwargs([_attn_group(AscendSFABackend, AscendSFAMetadataBuilder)])
+    leader_curves = ([(1, 1.0), (2, 1.0)], [(n, float(n)) for n in range(1, 17)])
+    tp_group = Mock()
+    tp_group.broadcast_object.side_effect = lambda value, src: value
+    pcp_group = Mock()
+    pcp_group.world_size = 2
+    pcp_group.broadcast_object.side_effect = [(*leader_curves, 0.25), (budget, 0.5)]
+
+    def receive_leader_counts(capacities, src):
+        capacities.copy_(torch.tensor([1, 2], dtype=torch.int32))
+
+    pcp_group.broadcast.side_effect = receive_leader_counts
+    monkeypatch.setattr(adaptive_patch, "get_tp_group", lambda: tp_group)
+    monkeypatch.setattr(adaptive_patch, "get_pcp_group", lambda: pcp_group)
+    manager = adaptive.maybe_create_adaptive_verification_manager(**kwargs, copy_admitted_drafts_to_host=True)
+    manager.set_cost_curves([(1, 100.0), (2, 200.0)], [(1, 200.0), (16, 300.0)])
+    expected = adaptive.build_cost_tables_from_curves(*leader_curves, 2, 16)
+    for actual_table, expected_table in zip(manager.cost_tables, expected):
+        np.testing.assert_array_equal(actual_table, expected_table)
+
+    assert manager.get_num_tokens(*_budget_inputs()) == 2 + budget
+    assert tp_group.broadcast_object.call_count == pcp_group.broadcast_object.call_count == 2
+    assert manager.kv_cost_ms_per_token == 0.25
+    assert manager._draft_stop_threshold == 0.5
+
+    # Substitute only the device-ranking kernel and async transfer. The real
+    # reallocation method must broadcast counts before building both offsets.
+    rank_drafts = Mock(
+        side_effect=lambda probs, stride, mapping, counts, *args, **kwargs: counts.copy_(torch.tensor([3, 0]))
+    )
+    monkeypatch.setattr(adaptive, "_assign_draft_token_budget_kernel", Mock(__getitem__=Mock(return_value=rank_drafts)))
+    monkeypatch.setattr(adaptive, "async_tensor_h2d", lambda value, out: out.copy_(torch.as_tensor(value)))
+    mapping = torch.tensor([0, 1])
+    logits, queries, actual_budget, admitted = manager.reallocate_drafts(mapping)
+    expected_offsets = {0: [0, 1, 2], 3: [0, 2, 5], 6: [0, 4, 8]}[budget]
+    torch.testing.assert_close(queries, torch.tensor(expected_offsets, dtype=torch.int32))
+    torch.testing.assert_close(logits, queries)
+    assert actual_budget == budget
+    if budget == 3:
+        np.testing.assert_array_equal(admitted.wait(), [1, 2])
+    else:
+        assert admitted is None
+    assert rank_drafts.call_count == tp_group.broadcast.call_count == pcp_group.broadcast.call_count == int(budget == 3)
+
+
+def test_adaptive_verification_without_pcp_preserves_tp_group(monkeypatch):
+    tp_group = Mock()
+    monkeypatch.setattr(adaptive_patch, "get_tp_group", lambda: tp_group)
+    monkeypatch.setattr(adaptive_patch, "get_pcp_group", lambda: SimpleNamespace(world_size=1))
+    assert adaptive_patch.get_adaptive_verification_group() is tp_group

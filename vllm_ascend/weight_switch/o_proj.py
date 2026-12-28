@@ -236,6 +236,11 @@ class ParallelOProjection:
             compilation.max_cudagraph_capture_size or 0,
             max(compilation.cudagraph_capture_sizes or [0]),
         )
+        # AV also profiles eager batches beyond the largest captured graph.
+        # Sharded decode exchanges those activations during profiling.
+        spec = getattr(vllm_config, "speculative_config", None)
+        if self.decode_sharded and getattr(spec, "enable_adaptive_verification", False):
+            capacity = max(capacity, vllm_config.scheduler_config.max_num_batched_tokens)
         self.token_capacity = capacity
         shapes = {
             "all_gather_input": (capacity, self.input_size),

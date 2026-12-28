@@ -109,6 +109,77 @@ def _make_runner():
     return runner
 
 
+@pytest.mark.parametrize("next_step", ["dummy", "inactive", "no-drafts"])
+def test_adaptive_pcp_dispatch_keeps_host_counts_and_clears_next_step(next_step):
+    runner = _make_runner()
+    runner.vllm_config.parallel_config = ParallelConfig(prefill_context_parallel_size=2)
+    runner.vllm_config.speculative_config = SimpleNamespace(enable_adaptive_verification=True)
+    runner.pcp_manager = AscendPCPManager(2, 0, torch.device("cpu"), shard_decode_requests=False)
+    runner.pcp_manager.vllm_config = runner.vllm_config
+    runner.adaptive_verification = Mock()
+    scheduled = np.array([8, 8, 1], dtype=np.int32)
+    drafts = np.array([7, 7, 0], dtype=np.int32)
+    prefilling = np.array([False, False, True])
+    state = BatchReqState(
+        req_ids=["a", "b", "c"],
+        num_tokens=9,
+        num_draft_tokens_np=drafts,
+        num_scheduled_tokens=scheduled,
+        is_prefilling_np=prefilling,
+        idx_mapping_np=np.arange(3, dtype=np.int32),
+        prefill_len_np=np.ones(3, dtype=np.int32),
+        num_computed_prefill_tokens_np=np.array([1, 1, 0], dtype=np.int32),
+        max_seq_len_np=None,
+        has_prefill=True,
+        prefill_runs_as_decode_np=None,
+        decode_graph_eligible=False,
+    )
+    with patch.object(GPUModelRunner, "gather_batch_req_state", return_value=(state, None)):
+        result, _ = runner.gather_batch_req_state(SimpleNamespace(), False)
+    assert result is state
+    np.testing.assert_array_equal(scheduled, [8, 8, 1])
+    assert runner.pcp_manager.get_num_tokens_for_dispatch(scheduled, prefilling) == 9
+    runner.adaptive_verification.compact_batch.assert_not_called()
+    if next_step == "inactive":
+        runner.adaptive_verification = None
+    elif next_step == "no-drafts":
+        state = state._replace(num_draft_tokens_np=None)
+    with patch.object(
+        GPUModelRunner, "gather_batch_req_state", return_value=(None if next_step == "dummy" else state, None)
+    ):
+        runner.gather_batch_req_state(SimpleNamespace(), next_step == "dummy")
+    assert runner.pcp_manager.get_num_tokens_for_dispatch(scheduled, prefilling) == 17
+
+
+def test_sharded_av_allocates_once_before_dispatch_and_expires_on_dummy():
+    runner = _make_runner()
+    runner.device = torch.device("cpu")
+    runner.pcp_manager = AscendPCPManager(2, 0, runner.device, shard_decode_requests=True)
+    runner.adaptive_verification = Mock()
+    state = _make_batch_state([8] * 4, [6] * 4, [8] * 4, draft_tokens=5)._replace(num_tokens=14)
+    admitted = Mock()
+    admitted.wait.return_value = np.array([5, 0, 5, 0], dtype=np.int32)
+    allocation = (torch.arange(5), torch.tensor([0, 6, 7, 13, 14]), 10, admitted)
+    runner.adaptive_verification.reallocate_drafts.return_value = allocation
+    mapping = torch.from_numpy(state.idx_mapping_np)
+    with (
+        patch.object(GPUModelRunner, "gather_batch_req_state", side_effect=[(state, None), (None, None)]),
+        patch("vllm_ascend.worker.v2.model_runner.async_copy_to_gpu", return_value=mapping) as upload,
+        patch.object(runner, "_log_adaptive_verification_costs"),
+    ):
+        runner.gather_batch_req_state(SimpleNamespace(), False)
+        manager = runner.pcp_manager
+        assert manager.get_num_tokens_for_dispatch(state.num_scheduled_tokens, state.is_prefilling_np) == 7
+        assert manager.sharded_av.allocation is allocation
+        assert manager.sharded_av.idx_mapping is mapping
+        runner.gather_batch_req_state(SimpleNamespace(), True)
+    assert manager.sharded_av is None
+    admitted.wait.assert_called_once_with()
+    upload.assert_called_once()
+    runner.adaptive_verification.reallocate_drafts.assert_called_once_with(mapping)
+    runner.adaptive_verification.compact_batch.assert_not_called()
+
+
 # Original suite cross-multiplied the hand-enumerated (dummy, profile, fail)
 # tuples (6) x lmhead_tp (2) x dcp_size (2) x base_can_skip (2) into 48
 # identical-body cases; the boolean axes keep dedicated sweeps over a fixed
@@ -724,9 +795,14 @@ def test_prepare_inputs_preserves_pcp_tokens_and_forwards_graph_padding():
     # prepare_inputs keeps the real global PCP batch when it is larger than the
     # graph descriptor, and forwards the whole descriptor through the retained
     # PCPManager API (vLLM #57980).
-    assert len(padding_assignments) == 2
+    assert len(padding_assignments) == 1
     assert ast.unparse(padding_assignments[0].value) == "max(num_tokens, batch_desc.num_tokens)"
-    assert ast.unparse(padding_assignments[1].value) == "global_graph_num_reqs * batch_desc.uniform_token_count"
+    assert any(
+        isinstance(node, ast.Assign)
+        and ast.unparse(node.targets[0]) == "(graph_num_reqs, num_tokens_after_padding)"
+        and ast.unparse(node.value) == "global_graph_shape"
+        for node in ast.walk(tree)
+    )
 
     assert len(partition_calls) == 1
     partition_call = partition_calls[0]

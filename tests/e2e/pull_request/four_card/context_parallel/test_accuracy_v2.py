@@ -389,6 +389,142 @@ def test_dsv3_2_sfa_pcp_dcp_model_runner_v2_graph_accuracy() -> None:
     assert texts in DSV3_2_SFA_DCP_GOLDENS
 
 
+class AdaptivePCPWorker:
+    """Observe the target batch after allocation and PCP partitioning."""
+
+    model_runner: Any
+
+    def configure_adaptive_regression(self, dcp_size: int, adaptive: bool) -> None:
+        runner = self.model_runner
+        pcp = runner.pcp_manager
+        sharded = dcp_size == 1
+        assert pcp.pcp_world_size == 2 and pcp.dcp_world_size == dcp_size
+        assert pcp.shard_decode_requests is sharded
+        manager = runner.adaptive_verification
+        assert (manager is not None) is adaptive
+        self.allocations = 0
+        self.av_steps = 0
+        if adaptive:
+            from vllm.v1.worker.gpu.spec_decode import adaptive_verification
+
+            from vllm_ascend.patch.worker.patch_adaptive_verification import AdaptiveVerificationGroup
+
+            assert isinstance(adaptive_verification.get_tp_group(), AdaptiveVerificationGroup)
+            reallocate = manager.reallocate_drafts
+
+            # v0.35.0 also passes request IDs. Main allocates in batch order.
+            def count_allocation(*args, **kwargs):
+                self.allocations += 1
+                return reallocate(*args, **kwargs)
+
+            manager.reallocate_drafts = count_allocation
+
+        partition = pcp.partition_batch
+
+        def observe_partition(input_batch, batch_desc):
+            local = partition(input_batch, batch_desc)
+            drafts = input_batch.num_draft_tokens_per_req
+            if input_batch.is_dummy or drafts is None:
+                return local
+            if adaptive:
+                self.av_steps += 1
+                plan = pcp.sharded_av
+                assert (plan is not None) is sharded
+                if plan is not None:
+                    assert input_batch.idx_mapping is plan.idx_mapping
+                    assert input_batch.num_admitted_draft_tokens is plan.allocation[3]
+            if input_batch.has_prefill or input_batch.num_reqs != self.expected_reqs:
+                return local
+            if sharded:
+                assert 0 < local.num_tokens < input_batch.num_tokens
+                assert local.num_reqs == 1
+            else:
+                assert local.num_tokens == input_batch.num_tokens
+                assert local.num_reqs == input_batch.num_reqs
+            if not adaptive or input_batch.num_draft_tokens == self.expected_budget < int(drafts.sum()):
+                self.matching_steps += 1
+                if adaptive and sharded and self.expected_budget:
+                    assert input_batch.num_admitted_draft_tokens is not None
+            return local
+
+        pcp.partition_batch = observe_partition
+
+    def set_adaptive_test_budget(self, num_reqs: int, budget: int) -> None:
+        self.expected_reqs = num_reqs
+        self.expected_budget = budget
+        self.matching_steps = 0
+        manager = self.model_runner.adaptive_verification
+        if manager is not None:
+            # Flat cost through the anchors plus the requested drafts, then
+            # a steep increase. The real AV allocator still picks the winner.
+            limit = num_reqs + budget
+            manager.set_cost_curves([(1, 1.0)], [(limit, 1.0), (limit + 1, 100.0)])
+
+    def get_adaptive_matching_steps(self) -> int:
+        # A sharded step must reuse its pre-dispatch allocation in prepare_inputs.
+        assert self.allocations == self.av_steps
+        return self.matching_steps
+
+
+@pytest.mark.parametrize("dcp_size", [1, 2], ids=["sharded", "replicated"])
+@pytest.mark.e2e_model(DSV3_2_MODEL)
+@pytest.mark.e2e_coverage(
+    arch="moe",
+    feature="sfa_pcp,mtp,chunked_prefill,prefix_caching",
+    parallel="TP,EP,PCP,DCP",
+    deploy="pd_mix",
+    hardware="A3",
+    quantization="W8A8",
+    graph_mode="full_decode_only",
+)
+@patch.dict(
+    os.environ,
+    {
+        "VLLM_BATCH_INVARIANT": "1",
+        "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
+        "HCCL_BUFFSIZE": "768",
+        "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
+    },
+)
+@wait_until_npu_memory_free(target_free_percentage=0.8)
+def test_sfa_pcp_adaptive_verification(dcp_size: int) -> None:
+    """Compare actual AV OFF/ON generation, including cached prompt tails."""
+    prompts = [ACCURACY_PROMPTS[0], "Explain context parallel attention. " * 48]
+    results = []
+    for adaptive in (False, True):
+        kwargs = {
+            **DSV3_2_SFA_PCP_DCP_CASE.runner_kwargs,
+            "decode_context_parallel_size": dcp_size,
+            "max_num_batched_tokens": 128,
+            "worker_extension_cls": f"{__name__}.AdaptivePCPWorker",
+            "seed": 0,
+            "speculative_config": {
+                "method": "mtp",
+                "num_speculative_tokens": 5,
+                "enable_adaptive_verification": adaptive,
+            },
+        }
+        with VllmRunner(DSV3_2_MODEL, **kwargs) as runner:
+            runner.model.collective_rpc("configure_adaptive_regression", args=(dcp_size, adaptive))
+            generations = []
+            # The cached pass admits one draft across two decode requests,
+            # forcing different widths on the two owners when DCP is off.
+            for budget in (0, 1):
+                runner.model.collective_rpc("set_adaptive_test_budget", args=(len(prompts), budget))
+                # Keep both requests alive while the longer prompt finishes
+                # chunked prefill, even when the shorter request samples EOS.
+                sampling = SamplingParams(temperature=0.0, max_tokens=16, ignore_eos=True)
+                outputs = runner.model.generate(prompts, sampling)
+                token_ids = [output.outputs[0].token_ids for output in outputs]
+                assert len(token_ids) == len(prompts) and all(len(ids) == sampling.max_tokens for ids in token_ids)
+                generations.append(token_ids)
+                counts = runner.model.collective_rpc("get_adaptive_matching_steps")
+                assert len(counts) == 4 and min(counts) > 0
+                assert len(set(counts)) == 1
+            results.append(generations)
+    assert results[0] == results[1]
+
+
 MTP_PCP_CASE = AccuracyCase(
     name="mtp_mla_pcp",
     model=MTP_PCP_MODEL,

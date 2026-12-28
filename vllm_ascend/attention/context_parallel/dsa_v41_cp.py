@@ -527,7 +527,9 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
                 )
                 if full_graph_mode:
                     global_common = AscendDSAPCPMetadataBuilder._build_graph_common_attn_metadata(
-                        global_common, pcp_context.global_batch.num_reqs
+                        global_common,
+                        pcp_context.global_batch.num_reqs,
+                        uniform_query_len=pcp_context.graph_uniform_query_len,
                     )
                 shared["global_common"] = global_common
             else:
@@ -545,7 +547,9 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
             offsets = shared.get("local_graph_offsets")
             if offsets is None:
                 local_common = AscendDSAPCPMetadataBuilder._build_graph_common_attn_metadata(
-                    local_common, num_actual_reqs
+                    local_common,
+                    num_actual_reqs,
+                    uniform_query_len=pcp_context.graph_uniform_query_len,
                 )
                 offsets = (local_common.query_start_loc, local_common.query_start_loc_cpu)
                 shared["local_graph_offsets"] = offsets

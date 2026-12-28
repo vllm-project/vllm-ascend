@@ -1,0 +1,8 @@
+pr: 28923
+entries:
+  - category: feature
+    text: >-
+      Users can now enable adaptive verification with prefill context parallelism (PCP)
+      on supported SFA and DeepSeek-V4 DSA models in Model Runner V2.
+      Set `enable_adaptive_verification` to `true` in `--speculative-config`
+      and use `FULL_DECODE_ONLY` graphs.

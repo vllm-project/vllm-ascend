@@ -253,6 +253,15 @@ def test_dispatch_pads_only_non_pcp_eager(mode, pcp_size, expected_num_tokens):
         pad.assert_not_called()
 
 
+@pytest.mark.parametrize("varlen,max_query_len,expected", [(True, 6, 3), (True, None, 5), (False, 6, 5)])
+def test_sharded_pcp_dispatch_uses_local_request_bound_only_for_varlen_decode(varlen, max_query_len, expected):
+    parallel = SimpleNamespace(pcp_shard_decode_requests=True, prefill_context_parallel_size=2)
+    manager = SimpleNamespace(vllm_config=SimpleNamespace(parallel_config=parallel), varlen_decode=varlen)
+    with patch.object(patch_model_runner, "_dispatch_cg_and_sync_dp") as parent:
+        patch_model_runner.dispatch_cg_and_sync_dp(manager, 5, 4, None, 1, 0, max_query_len=max_query_len)
+    assert parent.call_args.args[:4] == (manager, expected, 4, None)
+
+
 def test_dispatch_preserves_sharded_pcp_request_count():
     config = SimpleNamespace(
         compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE),
