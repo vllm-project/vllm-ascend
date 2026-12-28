@@ -38,7 +38,6 @@ from vllm_ascend.quantization.methods import (
     AscendW8A8MXFP8DynamicLinearMethod,
 )
 from vllm_ascend.weight_switch import (
-    WeightSwitchConfig,
     WeightSwitchGatherSpec,
     WeightSwitchLoadState,
     WeightSwitchMixin,
@@ -267,6 +266,7 @@ class _PCPOProjLinearMethod(WeightSwitchMixin):
 
 def _make_pcp_o_proj_impl(
     *,
+    pcp_group=None,
     sharded_decode=False,
     activation_dtype=torch.float32,
     weight_dtype=torch.float32,
@@ -288,7 +288,8 @@ def _make_pcp_o_proj_impl(
             cudagraph_capture_sizes=capture_sizes,
         ),
     )
-    pcp_group = SimpleNamespace(world_size=2, rank_in_group=1)
+    if pcp_group is None:
+        pcp_group = SimpleNamespace(world_size=2, rank_in_group=1)
     load_state = WeightSwitchLoadState(
         input_size_per_partition_before=4,
         input_size_per_partition_after=2,
@@ -479,7 +480,7 @@ def test_sfa_pcp_weight_switch_uses_config_for_target_and_mtp(enabled, is_mtp_la
             return_value=enabled,
         ),
         patch("vllm_ascend.attention.sfa_v1.get_pcp_group", return_value=pcp_group),
-        patch("vllm_ascend.attention.sfa_v1.get_tp_group", return_value=SimpleNamespace()),
+        patch("vllm_ascend.attention.sfa_v1.get_tp_group", return_value=SimpleNamespace(world_size=1, rank_in_group=0)),
         patch.object(ParallelOProjection, "prepare_weight_load") as prepare_load,
     ):
         impl._initialize_pcp_o_proj()
@@ -1300,8 +1301,7 @@ def test_sfa_pcp_prefill_gathers_weight_and_restores_local_view() -> None:
 
 def test_sfa_pcp_decode_projects_local_weight_then_reduces_pcp_and_tp() -> None:
     pcp_group = SimpleNamespace(world_size=2, rank_in_group=0)
-    impl = _make_pcp_o_proj_impl()
-    impl._parallel_o_proj.config = WeightSwitchConfig.from_group(pcp_group, shard_axis="input")
+    impl = _make_pcp_o_proj_impl(pcp_group=pcp_group)
     impl._parallel_o_proj.enable()
 
     full_weight = torch.arange(12, dtype=torch.float32).view(3, 4)
@@ -1323,8 +1323,7 @@ def test_sfa_pcp_decode_projects_local_weight_then_reduces_pcp_and_tp() -> None:
 @pytest.mark.parametrize("num_speculative_tokens", [0, 2])
 def test_sfa_pcp_sharded_decode_preserves_token_owners(rank, tp_size, padding, quantized, num_speculative_tokens):
     group = SimpleNamespace(world_size=2, rank_in_group=rank, device_group=object(), all_reduce=Mock())
-    impl = _make_pcp_o_proj_impl(sharded_decode=True, num_speculative_tokens=num_speculative_tokens)
-    impl._parallel_o_proj.config = WeightSwitchConfig.from_group(group, shard_axis="input")
+    impl = _make_pcp_o_proj_impl(pcp_group=group, sharded_decode=True, num_speculative_tokens=num_speculative_tokens)
     weight = torch.arange(12, dtype=torch.float32).view(3, 4)
     impl.o_proj.weight = torch.nn.Parameter(weight[:, rank * 2 : (rank + 1) * 2].clone(), requires_grad=False)
     impl._parallel_o_proj.enable()
@@ -1373,8 +1372,8 @@ def test_sfa_pcp_sharded_decode_preserves_token_owners(rank, tp_size, padding, q
         impl._parallel_o_proj.set_mode(use_full_weight=False, exchange_tokens=True)
         impl._parallel_o_proj.tp_group = tp_group
         with (
-            patch("vllm_ascend.weight_switch.o_proj.dist.all_gather_into_tensor", side_effect=gather),
-            patch("vllm_ascend.weight_switch.o_proj.dist.reduce_scatter_tensor", side_effect=scatter),
+            patch("torch.distributed.all_gather_into_tensor", side_effect=gather),
+            patch("torch.distributed.reduce_scatter_tensor", side_effect=scatter),
         ):
             actual = impl._finalize_o_proj(inputs[rank], torch.empty_like(expected))
         torch.testing.assert_close(actual, expected)
@@ -1400,7 +1399,8 @@ def test_sfa_pcp_ordinary_bias_is_added_once_when_tp_reduction_is_deferred(
     owner_outputs: dict[int, list[torch.Tensor]] = {0: [], 1: []}
     for pcp_rank in range(2):
         for tp_rank in range(tp_size):
-            impl = _make_pcp_o_proj_impl(sharded_decode=sharded_decode)
+            pcp_group = SimpleNamespace(world_size=2, rank_in_group=pcp_rank, device_group=object())
+            impl = _make_pcp_o_proj_impl(pcp_group=pcp_group, sharded_decode=sharded_decode)
             layer = impl.o_proj
             layer.input_size = 4 * tp_size
             layer.reduce_results = reduce_results
@@ -1460,20 +1460,17 @@ def test_sfa_pcp_ordinary_bias_is_added_once_when_tp_reduction_is_deferred(
                 torch.testing.assert_close(partial, expected)
                 return reduced.clone()
 
-            pcp_group = SimpleNamespace(
-                world_size=2, rank_in_group=pcp_rank, device_group=object(), all_reduce=Mock(side_effect=reduce_pcp)
-            )
+            pcp_group.all_reduce = Mock(side_effect=reduce_pcp)
             tp_group = SimpleNamespace(
                 world_size=tp_size, rank_in_group=tp_rank, all_reduce=Mock(side_effect=reduce_tp)
             )
             executor = impl._parallel_o_proj
-            executor.config = WeightSwitchConfig.from_group(pcp_group, shard_axis="input")
             executor.tp_group = tp_group
             executor.enable()
             executor.set_mode(use_full_weight=False, exchange_tokens=sharded_decode)
             with (
-                patch("vllm_ascend.weight_switch.o_proj.dist.all_gather_into_tensor", side_effect=gather),
-                patch("vllm_ascend.weight_switch.o_proj.dist.reduce_scatter_tensor", side_effect=scatter),
+                patch("torch.distributed.all_gather_into_tensor", side_effect=gather),
+                patch("torch.distributed.reduce_scatter_tensor", side_effect=scatter),
             ):
                 actual = impl._finalize_o_proj(local_inputs, torch.empty(num_rows, 3))
             assert events == (["gather", "pcp"] if sharded_decode else ["pcp"]) + (

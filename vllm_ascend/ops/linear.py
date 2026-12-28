@@ -59,7 +59,7 @@ from vllm_ascend.utils import (
     is_internal_npu_format,
     maybe_trans_nz,
 )
-from vllm_ascend.weight_switch import ParallelOProjection, WeightSwitchConfig, WeightSwitchGatherSpec, WeightSwitchMixin
+from vllm_ascend.weight_switch import ParallelOProjection, WeightSwitchGatherSpec, WeightSwitchMixin
 
 
 def unquantized_gemm(
@@ -438,7 +438,6 @@ class AscendRowParallelLinear(RowParallelLinear):
             self.ascend_o_proj = ParallelOProjection(
                 self.input_size_per_partition,
                 self,
-                config=WeightSwitchConfig.from_group(layout.tokens, shard_axis="input"),
                 tp_group=get_tp_group(),
                 pool=_O_PROJ_POOLS,
                 pool_key="attention.o_proj",

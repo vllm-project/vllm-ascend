@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from vllm.distributed import ProjectionGroup
 
 from vllm_ascend.weight_switch import (
     OProjectionMode,
@@ -388,9 +389,7 @@ def _projection_config():
     )
 
 
-def _parallel_projection(
-    *, pool=None, decode_sharded=True, tp_size=1, tp_rank=0, pcp_rank=0, prepare=True, layout=None
-):
+def _parallel_projection(*, pool=None, decode_sharded=True, tp_size=1, tp_rank=0, pcp_rank=0, prepare=True, dp_size=1):
     layer = torch.nn.Module()
     layer.input_size = 4 * tp_size
     layer.input_size_per_partition = 4
@@ -425,13 +424,12 @@ def _parallel_projection(
     projection = ParallelOProjection(
         4,
         layer,
-        config=WeightSwitchConfig.from_group(pcp_group, shard_axis="input"),
+        layout=ProjectionGroup.from_groups(tp_group, pcp_group, dp_size),
         tp_group=tp_group,
         pool={} if pool is None else pool,
         pool_key="test_o_proj",
         project_full=project_full,
         decode_sharded=decode_sharded,
-        layout=layout,
     )
     if prepare:
         projection.prepare_weight_load(_projection_config())
@@ -483,8 +481,8 @@ def test_parallel_projection_local_and_exchanged_tokens_match_global_linear(pcp_
 
     with (
         projection.batch(needs_global_metadata=False, has_prefill=False),
-        patch("vllm_ascend.weight_switch.o_proj.dist.all_gather_into_tensor", side_effect=gather),
-        patch("vllm_ascend.weight_switch.o_proj.dist.reduce_scatter_tensor", side_effect=scatter),
+        patch("torch.distributed.all_gather_into_tensor", side_effect=gather),
+        patch("torch.distributed.reduce_scatter_tensor", side_effect=scatter),
     ):
         projection.set_mode(use_full_weight=False, exchange_tokens=exchange_tokens)
         assert projection.forward(inputs, output) is output
@@ -707,7 +705,7 @@ def test_parallel_projection_rejects_wrong_input_width_before_communication() ->
     projection = _parallel_projection()
     with projection.batch(needs_global_metadata=False, has_prefill=False):
         projection.set_mode(use_full_weight=False, exchange_tokens=True)
-        with patch("vllm_ascend.weight_switch.o_proj.dist.all_gather_into_tensor") as gather:
+        with patch("torch.distributed.all_gather_into_tensor") as gather:
             with pytest.raises(RuntimeError):
                 projection.forward(torch.empty(2, 3), torch.empty(2, 3))
             gather.assert_not_called()
@@ -744,8 +742,7 @@ def test_parallel_projection_can_enable_cloned_legacy_weights_without_load_shard
 
 @pytest.mark.parametrize("capacity", [4, 6])
 def test_o_projection_dp_exchange_and_prefill_vote(capacity):
-    layout = SimpleNamespace(tp_size=2, tp_rank=0, dp_size=2, token_capacity=lambda _: capacity)
-    projection = _parallel_projection(layout=layout, decode_sharded=False)
+    projection = _parallel_projection(dp_size=2, decode_sharded=False)
     inputs = torch.arange(8.0).view(2, 4)
     weight = torch.arange(6.0).view(3, 2)
     pointers = []
@@ -764,9 +761,10 @@ def test_o_projection_dp_exchange_and_prefill_vote(capacity):
         destination[:2].copy_(source[:2] + torch.nn.functional.linear(inputs[:, 2:], weight))
 
     with (
-        patch("vllm_ascend.weight_switch.o_proj.get_forward_context") as context,
-        patch("vllm_ascend.weight_switch.o_proj.dist.all_to_all_single", side_effect=exchange),
-        patch("vllm_ascend.weight_switch.o_proj.dist.reduce_scatter_tensor", side_effect=scatter),
+        patch("vllm.model_executor.layers.o_projection.get_forward_context") as context,
+        patch.object(ProjectionGroup, "token_capacity", return_value=capacity),
+        patch("torch.distributed.all_to_all_single", side_effect=exchange),
+        patch("torch.distributed.reduce_scatter_tensor", side_effect=scatter),
     ):
         context.return_value.o_proj_prefill = False
         with projection.batch(needs_global_metadata=False, has_prefill=False):

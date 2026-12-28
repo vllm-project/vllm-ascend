@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 from vllm.config import ParallelGroup, VllmConfig
-from vllm.distributed import get_pcp_group, get_projection_group, get_tp_group
+from vllm.distributed import ProjectionGroup, get_pcp_group, get_projection_group, get_tp_group
 from vllm.logger import logger
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.kv_cache_interface import AttentionSpec
@@ -32,10 +32,6 @@ from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.deepseek_v4.compressor import AscendCompressorMetadata
 from vllm_ascend.models.deepseek_v4.indexer import AscendIndexerMetadata
 from vllm_ascend.utils import enable_pcp_o_proj_weight_sharding
-from vllm_ascend.weight_switch import (
-    ParallelOProjection,
-    WeightSwitchConfig,
-)
 from vllm_ascend.worker.device_metadata import (
     DeviceMetadataStage,
     DeviceMetadataTask,
@@ -516,9 +512,6 @@ class AscendDSAPCPImpl(AscendDSAImpl):
 
     supports_pcp: ClassVar[bool] = True
 
-    o_proj_full_pools: ClassVar[dict[Any, torch.Tensor]] = {}
-    o_proj_weight_switch_pool_key = "dsa_pcp_o_proj"
-
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
 
@@ -529,20 +522,8 @@ class AscendDSAPCPImpl(AscendDSAImpl):
 
         layout = get_projection_group(ParallelGroup.O_PROJ)
         self.enable_pcp_o_proj_weight_sharding = enable_pcp_o_proj_weight_sharding()
-        self._parallel_o_proj = ParallelOProjection(
-            self.n_local_heads * self.head_dim,
-            self.wo_b,
-            config=WeightSwitchConfig.from_group(layout.tokens if layout else get_pcp_group(), shard_axis="input"),
-            layout=layout,
-            tp_group=get_tp_group(),
-            pool=self.o_proj_full_pools,
-            pool_key=self.o_proj_weight_switch_pool_key,
-            project_full=super()._forward_o_proj,
-            decode_sharded=self.vllm_config.parallel_config.pcp_shard_decode_requests,
-            input_layer=self.wo_a,
-            input_projection=self._wo_a_bmm,
-            num_input_groups=self.n_local_groups,
-        )
+        tp = get_tp_group()
+        self._parallel_o_proj = self._make_o_projection(layout or ProjectionGroup.from_groups(tp, get_pcp_group()), tp)
         if self.enable_pcp_o_proj_weight_sharding:
             try:
                 self._parallel_o_proj.prepare_weight_load(self.vllm_config)

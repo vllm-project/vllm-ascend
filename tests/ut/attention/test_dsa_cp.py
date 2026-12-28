@@ -140,8 +140,7 @@ def test_pcp_query_overlap_honors_config(overlap_enabled):
     with (
         patch.object(dsa_cp.dsa_v1.AscendDSAImpl, "__init__", init_base),
         patch.object(dsa_cp, "enable_pcp_o_proj_weight_sharding", return_value=False),
-        patch.object(dsa_cp, "ParallelOProjection"),
-        patch.object(dsa_cp, "WeightSwitchConfig"),
+        patch.object(AscendDSAPCPImpl, "_make_o_projection"),
         patch.object(dsa_cp, "get_pcp_group"),
         patch.object(dsa_cp, "get_tp_group"),
     ):

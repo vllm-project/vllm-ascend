@@ -11,7 +11,7 @@ import torch.nn as nn
 import torch_npu
 from vllm.config import CUDAGraphMode, ParallelGroup, VllmConfig
 from vllm.config.cache import CacheDType
-from vllm.distributed import get_projection_group, get_tensor_model_parallel_world_size, get_tp_group
+from vllm.distributed import ProjectionGroup, get_projection_group, get_tensor_model_parallel_world_size, get_tp_group
 from vllm.forward_context import get_forward_context
 from vllm.triton_utils import HAS_TRITON
 from vllm.v1.attention.backend import (
@@ -72,7 +72,7 @@ from vllm_ascend.utils import (
     npu_stream_switch,
     oproj_tp_enable,
 )
-from vllm_ascend.weight_switch import ParallelOProjection, WeightSwitchConfig
+from vllm_ascend.weight_switch import ParallelOProjection
 from vllm_ascend.worker.device_metadata import (
     DeviceMetadataStage,
     DeviceMetadataTask,
@@ -2139,7 +2139,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
 
     enable_pcp_o_proj_weight_sharding = False
     _dp_o_projection: ParallelOProjection | None = None
-    _dp_o_buffers: ClassVar[dict[Any, torch.Tensor]] = {}
+    o_proj_full_pools: ClassVar[dict[Any, torch.Tensor]] = {}
 
     _oproj_send_buf: torch.Tensor
     turboquant: TurboQuantLatent | None = None
@@ -2227,21 +2227,23 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         if not getattr(self, "supports_pcp", False):
             layout = get_projection_group(ParallelGroup.O_PROJ)
             if layout is not None and not oproj_tp_enable():
-                self._dp_o_projection = ParallelOProjection(
-                    self.n_local_heads * self.head_dim,
-                    self.wo_b,
-                    config=WeightSwitchConfig.from_group(layout.tokens, shard_axis="input"),
-                    tp_group=get_tp_group(),
-                    pool=self._dp_o_buffers,
-                    pool_key="dsa_dp_o_proj",
-                    project_full=self._project_full_o,
-                    decode_sharded=False,
-                    layout=layout,
-                    input_layer=self.wo_a,
-                    input_projection=self._wo_a_bmm,
-                    num_input_groups=self.n_local_groups,
-                )
+                self._dp_o_projection = self._make_o_projection(layout, get_tp_group())
                 self._dp_o_projection.prepare_weight_load(self.vllm_config)
+
+    def _make_o_projection(self, layout: ProjectionGroup, tp_group) -> ParallelOProjection:
+        return ParallelOProjection(
+            self.n_local_heads * self.head_dim,
+            self.wo_b,
+            layout=layout,
+            tp_group=tp_group,
+            pool=self.o_proj_full_pools,
+            pool_key="dsa_o_proj",
+            project_full=self._project_full_o,
+            decode_sharded=self.vllm_config.parallel_config.pcp_shard_decode_requests,
+            input_layer=self.wo_a,
+            input_projection=self._wo_a_bmm,
+            num_input_groups=self.n_local_groups,
+        )
 
     def _write_kv_cache(self, cache, kv, slot_mapping, *, quantize: bool):
         if self.turboquant is not None:

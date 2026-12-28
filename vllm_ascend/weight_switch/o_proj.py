@@ -6,10 +6,9 @@ from contextlib import contextmanager, suppress
 from typing import TYPE_CHECKING, Any
 
 import torch
-import torch.distributed as dist
 from vllm.distributed import ProjectionGroup
 from vllm.forward_context import get_forward_context
-from vllm.model_executor.layers.o_projection import OProjectionMode, projection_mode
+from vllm.model_executor.layers.o_projection import OProjectionExchange, OProjectionMode
 
 from .linear import (
     WeightLoadPartition,
@@ -22,7 +21,7 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 
-class ParallelOProjection:
+class ParallelOProjection(OProjectionExchange):
     """Own O-projection loading, temporary weights, communication and bias.
 
     A single linear projection uses the default adapter. A grouped projection
@@ -35,7 +34,7 @@ class ParallelOProjection:
         input_size: int,
         output_layer: torch.nn.Module,
         *,
-        config: WeightSwitchConfig,
+        config: WeightSwitchConfig | None = None,
         tp_group: Any,
         pool: dict[Any, torch.Tensor],
         pool_key: str,
@@ -54,9 +53,14 @@ class ParallelOProjection:
         self.input_projection = input_projection
         self.num_input_groups = num_input_groups
         self.tp_group = tp_group
+        if layout is None:
+            # Implicit PCP sharding reuses the existing PCP communicator.
+            assert config is not None
+            layout = ProjectionGroup.from_groups(tp_group, config.group)
+        else:
+            config = WeightSwitchConfig.from_group(layout.tokens, shard_axis="input")
+        super().__init__(layout)
         self.config = config
-        self.layout = layout
-        self.dp_size = 1 if layout is None else layout.dp_size
         self.decode_sharded = decode_sharded
         self.o_proj_full_pools = pool
         self.o_proj_weight_switch_pool_key = pool_key
@@ -65,10 +69,6 @@ class ParallelOProjection:
         self.enabled = False
         self.mode = OProjectionMode.LOCAL_WEIGHT
         self.token_capacity = 0
-        self.all_gather_input: torch.Tensor | None = None
-        self.all_gather_output: torch.Tensor | None = None
-        self.reduce_scatter_input: torch.Tensor | None = None
-        self.reduce_scatter_output: torch.Tensor | None = None
         self._weight_switch_states: tuple[tuple[torch.nn.Module, WeightSwitchMixin, WeightSwitchState], ...] | None = (
             None
         )
@@ -98,11 +98,7 @@ class ParallelOProjection:
         if self.input_layer is not None and (groups is None or self.input_projection is None):
             raise ValueError("A grouped O projection requires its group count and projection kernel.")
         if not self._load_prepared:
-            partition = (
-                WeightLoadPartition(self.layout.tp_size, self.layout.tp_rank)
-                if self.layout is not None
-                else WeightLoadPartition.from_nested_groups(self.tp_group, self.config.group)
-            )
+            partition = WeightLoadPartition(self.layout.tp_size, self.layout.tp_rank)
             for name, layer, method in self._layers():
                 if name == "output_projection":
                     method.prepare_layer_for_parallel_weight_load(layer, self.config, partition)
@@ -149,9 +145,7 @@ class ParallelOProjection:
 
     def set_mode(self, *, use_full_weight: bool, exchange_tokens: bool) -> None:
         if self._weight_switch_enabled:
-            self.mode = projection_mode(
-                has_prefill=use_full_weight, decode_sharded=exchange_tokens, dp_size=self.dp_size
-            )
+            self.mode = self.projection_mode(has_prefill=use_full_weight, decode_sharded=exchange_tokens)
         else:
             self.mode = OProjectionMode.LOCAL_WEIGHT
 
@@ -173,14 +167,9 @@ class ParallelOProjection:
     def batch(self, *, needs_global_metadata: bool, has_prefill: bool) -> Iterator[None]:
         with self.forward_context():
             self.enable()
-            if self.dp_size > 1:
-                # Even a locally idle or decode-only peer must join the same
-                # weight gathers when another DP owner is prefilling.
-                has_prefill = get_forward_context().o_proj_prefill
-                needs_global_metadata = has_prefill
-            exchange_tokens = needs_global_metadata and self.decode_sharded and not has_prefill
             self.set_mode(
-                use_full_weight=needs_global_metadata and not exchange_tokens, exchange_tokens=exchange_tokens
+                use_full_weight=needs_global_metadata and (has_prefill or not self.decode_sharded),
+                exchange_tokens=needs_global_metadata and self.decode_sharded,
             )
             yield
 
@@ -266,56 +255,6 @@ class ParallelOProjection:
                 self.o_proj_full_pools[key] = buffer
             setattr(self, name, buffer)
 
-    def _exchange_groups(self, inputs: torch.Tensor) -> tuple[torch.Tensor, int]:
-        """Exchange the destination's input groups in graph-stable HCCL buffers."""
-        assert self.layout is not None
-        assert self.all_gather_input is not None and self.all_gather_output is not None
-        rows = inputs.shape[0]
-        capacity = self.layout.token_capacity(rows)
-        if rows > capacity:
-            raise ValueError(f"O projection rows={rows} exceed DP capacity={capacity}")
-        size = self.config.world_size
-        width = self.input_size // size
-        if capacity > self.token_capacity:
-            # Eager profiling can exceed the largest captured decode batch.
-            send = inputs.new_empty(size, capacity, width)
-            recv = inputs.new_empty(size * capacity, width)
-        else:
-            send = self.all_gather_input[:capacity].view(size, capacity, width)
-            recv = self.all_gather_output[: size * capacity]
-        send.zero_()
-        send[:, :rows].copy_(inputs.view(rows, size, width).transpose(0, 1))
-        dist.all_to_all_single(recv.view(-1), send.view(-1), group=self.config.group.device_group)
-        return recv, capacity
-
-    def _gather_tokens(self, inputs: torch.Tensor) -> torch.Tensor:
-        config = self.config
-        num_tokens = inputs.shape[0]
-        if num_tokens > self.token_capacity:
-            raise ValueError("Parallel O-proj rows exceed the configured token/graph capacity.")
-        if self.all_gather_input is None or self.all_gather_output is None:
-            raise RuntimeError("Parallel O-proj exchange buffers must be prepared before forward.")
-        local_rows = self.all_gather_input[:num_tokens]
-        local_rows.copy_(inputs)
-        global_rows = self.all_gather_output[: config.world_size * num_tokens]
-        # Rank-major padded rows preserve the matching ReduceScatter owners.
-        dist.all_gather_into_tensor(global_rows, local_rows, group=config.group.device_group)
-        return global_rows
-
-    def _scatter_tokens(self, partial_output: torch.Tensor, num_tokens: int) -> torch.Tensor:
-        config = self.config
-        if self.reduce_scatter_input is None or self.reduce_scatter_output is None:
-            raise RuntimeError("Parallel O-proj exchange buffers must be prepared before forward.")
-        if num_tokens > self.token_capacity:
-            local_output = partial_output.new_empty((num_tokens, self.output_size))
-            dist.reduce_scatter_tensor(local_output, partial_output.contiguous(), group=config.group.device_group)
-            return local_output
-        scatter_input = self.reduce_scatter_input[: config.world_size * num_tokens]
-        scatter_input.copy_(partial_output)
-        local_output = self.reduce_scatter_output[:num_tokens]
-        dist.reduce_scatter_tensor(local_output, scatter_input, group=config.group.device_group)
-        return local_output
-
     def _finalize_output(self, partial_output: torch.Tensor) -> torch.Tensor:
         layer = self.o_proj
         if layer.reduce_results and self.tp_group.world_size > 1:
@@ -330,12 +269,7 @@ class ParallelOProjection:
             partial_output = partial_output + layer.bias
         return partial_output
 
-    def _project_local(self, inputs: torch.Tensor) -> torch.Tensor:
-        local_input = inputs
-        if self.mode is not OProjectionMode.ALL_TO_ALL:
-            local_input = WeightSwitchMixin.split_tensor_for_parallel(
-                inputs, self.config.world_size, self.config.rank, dim=-1
-            )
+    def _project_local(self, local_input: torch.Tensor) -> torch.Tensor:
         if self.input_projection is not None:
             assert self.num_input_groups is not None
             local_groups = self.num_input_groups // self.config.world_size
@@ -373,15 +307,7 @@ class ParallelOProjection:
 
         num_tokens = inputs.shape[0]
         inputs = inputs.reshape(num_tokens, self.input_size)
-        if self.mode is OProjectionMode.ALL_TO_ALL:
-            inputs, capacity = self._exchange_groups(inputs)
-            partial_output = self._scatter_tokens(self._project_local(inputs), capacity)[:num_tokens]
-        elif self.exchanges_tokens:
-            inputs = self._gather_tokens(inputs)
-            partial_output = self._project_local(inputs)
-            partial_output = self._scatter_tokens(partial_output, num_tokens)
-        else:
-            partial_output = self._project_local(inputs)
-            partial_output = self.config.group.all_reduce(partial_output)
+        local = self.exchange_input(inputs, self.mode, self.layout.token_capacity(num_tokens))
+        partial_output = self.reduce_output(self._project_local(local), self.mode, num_tokens)
         output.copy_(self._finalize_output(partial_output))
         return output
