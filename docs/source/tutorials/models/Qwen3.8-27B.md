@@ -404,7 +404,7 @@ Before starting the service:
         --mm-processor-cache-type shm \
         --enable-prefix-caching \
         --gpu-memory-utilization 0.9 \
-        --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3}' \
+        --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
         --compilation-config '{"cudagraph_capture_sizes":[4,8,16,32,64,128],"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{"enable_cpu_binding":true,"weight_nz_mode":2}'
     ```
@@ -419,7 +419,7 @@ Before starting the service:
     - `--quantization ascend` indicates that quantization is used. To disable quantization, remove this option.
     - `--enable-prefix-caching` enables prefix caching, which is the default behavior. To disable it, use `--no-enable-prefix-caching`.
     - `--enable-auto-tool-choice` and `--tool-call-parser qwen3_coder` enable automatic tool selection and parse Qwen tool calls into OpenAI-compatible `tool_calls` responses.
-    - `--speculative-config` uses `qwen3_5_mtp` for `Qwen3.8-27B` because it shares the same MTP head design as `Qwen3.5-27B`. On A2 the validated deployment uses `num_speculative_tokens: 3`.
+    - `--speculative-config` enables the MTP head shipped with `Qwen3.8-27B` via the `mtp` method; earlier releases spelled this method `qwen3_5_mtp`. On A2 the validated deployment uses `num_speculative_tokens: 3`.
     - `--compilation-config` contains configurations related to the aclgraph graph mode. `cudagraph_mode` is set to `FULL_DECODE_ONLY`, which is recommended. On A2 the validated deployment sets `cudagraph_capture_sizes` to `[4,8,16,32,64,128]`: with `num_speculative_tokens = 3`, each capture size is a multiple of `num_speculative_tokens + 1 = 4`, so the actual decode batch size hits a captured graph.
     - `--additional-config` contains Ascend-specific optimization options:
         - `"enable_cpu_binding": true` enables Ascend-native CPU binding, which pins the worker process, key runtime threads, memory pages, and NPU IRQs to CPU ranges close to the driven NPU, reducing cross-NUMA traffic and thread preemption and improving latency stability. It is enabled by default starting from vllm-ascend v0.18.0rc1.
@@ -1014,7 +1014,7 @@ Each hardware profile has its own tab below.
         --gpu-memory-utilization 0.90 \
         --enforce-eager \
         --enable-prefix-caching \
-        --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":4}' \
+        --speculative-config '{"method":"mtp","num_speculative_tokens":4}' \
         --trust-remote-code --async-scheduling \
         --allowed-local-media-path / \
         --quantization ascend \
@@ -1084,10 +1084,10 @@ Each hardware profile has its own tab below.
         --max-model-len 262144 \
         --max-num-batched-tokens 512 \
         --max-num-seqs 32 \
-        --gpu-memory-utilization 0.92 \
+        --gpu-memory-utilization 0.9 \
         --compilation-config '{"cudagraph_capture_sizes":[5,10,15,20,25,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100,105,110,115,120,125,130,135,140,145,150,155,160,180,200],"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --enable-prefix-caching \
-        --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":4}' \
+        --speculative-config '{"method":"mtp","num_speculative_tokens":4}' \
         --trust-remote-code --async-scheduling \
         --allowed-local-media-path / \
         --quantization ascend --dtype bfloat16 \
