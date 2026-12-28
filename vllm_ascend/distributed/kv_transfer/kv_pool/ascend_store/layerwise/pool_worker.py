@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import threading
 import zlib
 from collections.abc import Callable, Iterable, Sequence
@@ -100,6 +101,38 @@ _MAX_FIRST_GET_KEYS = 2048
 _FIRST_MERGED_GET_LAYER = 2
 
 
+# memcache LocalService config key that switches UBSIO NDS on (same ``key = value``
+# file as the rest of the memcache configuration).
+_MEMCACHE_NDS_ENABLED_KEY = "ubsio.nds.enabled"
+_MEMCACHE_LOCAL_CONFIG_ENV = "MMC_LOCAL_CONFIG_PATH"
+
+
+def _memcache_nds_enabled() -> bool:
+    """Whether the memcache local config enables UBSIO NDS.
+
+    UBSIO reads ``ubsio.nds.enabled`` from the memcache config file pointed to by
+    ``MMC_LOCAL_CONFIG_PATH`` (the file the LocalService of this process uses). The
+    layerwise worker follows that switch instead of a second vLLM-side flag, so the
+    two sides can never disagree. Any read/parse problem counts as disabled.
+    """
+    path = os.environ.get(_MEMCACHE_LOCAL_CONFIG_ENV)
+    if not path:
+        return False
+    try:
+        with open(path, encoding="utf-8") as handle:
+            lines = handle.readlines()
+    except OSError as exc:
+        logger.warning("[NDS] cannot read memcache config %s: %s", path, exc)
+        return False
+    for raw in lines:
+        key, sep, value = raw.split("#", 1)[0].partition("=")
+        if sep and key.strip() == _MEMCACHE_NDS_ENABLED_KEY:
+            enabled = value.strip().lower() in ("true", "1", "yes", "on")
+            logger.info("[NDS] memcache config %s: %s = %r -> %s", path, key.strip(), value.strip(), enabled)
+            return enabled
+    return False
+
+
 class LayerwiseKVPoolWorker(BaseKVPoolWorker):
     pcp_size: int = 1
 
@@ -154,16 +187,12 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._snapshot_keys: dict[str, dict[int, dict[int, str]]] = {}
         self._snapshot_batch_id: str | None = None
         self._block_key_snapshots: dict[str, dict[int, dict[int, BlockKeySnapshot]]] = {}
-        super()._init_kv_transfer_config(vllm_config, extra_config, use_layerwise, kv_cache_config)
-        # NDS direct load (memcache GVA plane only, opt-in): SSD-only layerwise keys are
-        # read straight into a per-step HBM staging buffer and copied per layer from
-        # there, instead of requiring a DRAM rewarm to produce a GVA. Disabled by
-        # default so non-NDS deployments keep the rewarm + batch_copy behaviour.
-        self.nds_direct_load = (
-            self.use_layerwise_transfer
-            and backend_name == "memcache"
-            and bool(self._extra_config.get("memcache_nds_direct_load", False))
-        )
+        # NDS direct load (memcache GVA plane only): follows the memcache LocalService
+        # config. When UBSIO NDS is enabled there (``ubsio.nds.enabled``), SSD-only
+        # layerwise keys are read straight into a per-step HBM staging buffer and copied
+        # per layer from there, instead of requiring a DRAM rewarm to produce a GVA.
+        # Otherwise the rewarm + batch_copy behaviour is unchanged.
+        self.nds_direct_load = self.use_layerwise_transfer and backend_name == "memcache" and _memcache_nds_enabled()
         staging_mb = int(self._extra_config.get("memcache_nds_staging_mb", 64))
         self.nds_staging_bytes = max(0, staging_mb) * 1024 * 1024 if self.nds_direct_load else 0
         self._collect_kv_cache_tensor_ranges = self.nds_direct_load
@@ -661,16 +690,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             send_thread = getattr(self, "kv_send_thread", None)
             if send_thread is not None and hasattr(send_thread, "configure_nds_padding"):
                 send_thread.configure_nds_padding(self._nds_pad_tensor.data_ptr())
-            if send_thread is not None and hasattr(send_thread, "configure_host_put"):
-                try:
-                    # Host-assembled writes replace the per-row HBM->DRAM copies (each
-                    # costs ~2-10 ms on this platform). One rank must own the whole
-                    # object, so DCP keeps the native path.
-                    host_put = bool(getattr(self, "_extra_config", {}).get("memcache_nds_host_put", True))
-                    if host_put and getattr(self, "dcp_size", 1) == 1:
-                        send_thread.configure_host_put(kv_ranges)
-                except Exception:
-                    logger.exception("[NDS] host-assembled object writes disabled for this worker")
         except Exception:
             logger.exception("[NDS] staging allocation/registration failed; direct load disabled for this worker")
             self.nds_direct_load = False

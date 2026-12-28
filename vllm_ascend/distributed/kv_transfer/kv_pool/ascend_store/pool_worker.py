@@ -846,7 +846,9 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
                         continue
                     seen_storages.add(start)
                     self.kv_cache_tensor_ranges.append((start, start + storage.nbytes(), cache))
-            logger.info("[NDS] %d KV cache storage range(s) registered for direct load", len(self.kv_cache_tensor_ranges))
+            logger.info(
+                "[NDS] %d KV cache storage range(s) registered for direct load", len(self.kv_cache_tensor_ranges)
+            )
 
         if self.use_hybrid:
             for group_id, group_spec in enumerate(self.kv_cache_config.kv_cache_groups):

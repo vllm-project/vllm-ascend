@@ -1,8 +1,8 @@
 """NDS direct load: SSD-only layerwise keys are read into an HBM staging buffer.
 
-Feature switch: ``kv_connector_extra_config["memcache_nds_direct_load"]`` (default
-off). Every test therefore also asserts that the legacy path is untouched when the
-switch is off.
+The feature follows the memcache LocalService config: it is active when
+``ubsio.nds.enabled`` is true in ``MMC_LOCAL_CONFIG_PATH``. Every test therefore also
+asserts that the legacy path is untouched when ``nds_direct_load`` is off.
 """
 
 import threading
@@ -636,187 +636,64 @@ class TestZeroGvaRowsNeverReachTheSdk(unittest.TestCase):
         gvas = receiver._batch_copy.call_args.args[0]
         # One cache entry per layer here -> the zero-GVA block's row is gone.
         self.assertEqual(gvas.tolist(), [4096])
-        receiver.m_store.batch_get_into_hbm.assert_not_called()
 
 
-class TestHostAssembledObjectWrite(unittest.TestCase):
-    """Layerwise saves gather each layer D2H into a host copy of the object and write
-    the finished object with a single H2G row instead of one native copy per row."""
+class TestMemcacheNdsConfig(unittest.TestCase):
+    """``_memcache_nds_enabled`` parses the same ``key = value`` file as UBSIO."""
 
-    @staticmethod
-    def _sender():
-        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
-            KVCacheStoreLayerSendingThread,
-        )
+    def _enabled(self, text):
+        import tempfile
 
-        tensors = [torch.arange(100, 100 + 256, dtype=torch.uint8) for _ in range(4)]
-        for index, tensor in enumerate(tensors):
-            tensor += index  # distinguish cache entries
-        database = SimpleNamespace(
-            group_block_len={0: [4, 4, 4, 4]},
-            group_kv_caches_base_addr={0: [t.data_ptr() for t in tensors]},
-            group_block_stride={0: [8, 8, 8, 8]},
-            group_layer_cache_entry_offsets={0: [0, 2, 4]},
-        )
-        builder = LayerBatchBuilder(database, 16, 2)
-        sender = KVCacheStoreLayerSendingThread.__new__(KVCacheStoreLayerSendingThread)
-        sender.group_builders = [builder]
-        sender.layer_batch_builder = builder
-        sender._batch_copy = MagicMock(return_value=0)
-        sender.nds_pad_stats = {}
-        sender.host_put_stats = {"objects": 0, "layers": 0, "d2h_rows": 0, "flush_ms": 0.0}
-        sender._host_objects = {}
-        sender._host_staged_bytes = 0
-        sender._host_stream = None
-        sender._host_put = False
-        sender.configure_host_put(sorted(((t.data_ptr(), t.data_ptr() + 256, t) for t in tensors), key=lambda i: i[0]))
-        return sender, builder, tensors
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import pool_worker
 
-    @staticmethod
-    def _task(builder, gvas, layer_id, finish=(), block_ids=(3, 5)):
-        request = SimpleNamespace(req_id="r", transfer=SimpleNamespace(load_ssd_keys_by_group=None))
-        request.get_block_ids_array = lambda group_id: None  # noqa: E731
-        shared = SharedBlockData(
-            np.asarray(block_ids, dtype=np.int64),
-            np.asarray(gvas, dtype=np.int64),
-            ["r"] * len(block_ids),
-            [False] * len(block_ids),
-        )
-        return LayerTransferTask(
-            layer_id,
-            [LayerBlockRange(request, 0, 2)],
-            shared_block_data=shared,
-            layer_idx_in_group=layer_id,
-            write_finish_keys=list(finish),
-        )
+        with tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False, encoding="utf-8") as handle:
+            handle.write(text)
+            path = handle.name
+        with patch.dict("os.environ", {"MMC_LOCAL_CONFIG_PATH": path}):
+            return pool_worker._memcache_nds_enabled()
 
-    def test_layers_are_gathered_and_flushed_as_whole_objects(self):
-        import ctypes
+    def test_true_values_and_comment_lines(self):
+        for text in (
+            "ock.mmc.local_service.dram.size = 32MB\nubsio.nds.enabled = true\n",
+            "## comment\n  ubsio.nds.enabled = True   # trailing comment\n",
+            "ubsio.nds.enabled=1\n",
+            "ubsio.nds.enabled = yes\n",
+        ):
+            with self.subTest(text=text):
+                self.assertTrue(self._enabled(text))
 
-        sender, builder, tensors = self._sender()
-        self.assertTrue(sender._host_put)
-        self.assertEqual(sender._host_object_bytes(builder), 16)
-        base = [1000, 2000]
-        for layer_id in (0, 1):
-            task = self._task(builder, base, layer_id)
-            self.assertEqual(sender._host_put_layer([task]), 0)
-        # Object layout: layer 0 = entries 0,1 ; layer 1 = entries 2,3 (4 B each).
-        for row, block_id in enumerate((3, 5)):
-            host = sender._host_objects[base[row]]
-            expected = b"".join(tensors[e][block_id * 8 : block_id * 8 + 4].numpy().tobytes() for e in range(4))
-            self.assertEqual(host.tobytes(), expected)
-        self.assertEqual(sender.host_put_stats["d2h_rows"], 8)
+    def test_false_missing_or_commented_out(self):
+        for text in (
+            "ubsio.nds.enabled = false\n",
+            "ubsio.nds.enabled = 0\n",
+            "# ubsio.nds.enabled = true\n",
+            "ock.mmc.local_service.storage.enabled = true\n",
+            "",
+        ):
+            with self.subTest(text=text):
+                self.assertFalse(self._enabled(text))
 
-        captured = {}
+    def test_missing_env_or_unreadable_file_is_disabled(self):
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import pool_worker
 
-        def fake_copy(gvas, addrs, sizes, direction):
-            captured["rows"] = [
-                (int(g), int(s), (ctypes.c_char * int(s)).from_address(int(a)).raw)
-                for g, a, s in zip(gvas, addrs, sizes, strict=True)
-            ]
-            captured["direction"] = direction
-            return 0
+        with patch.dict("os.environ", {}, clear=False):
+            import os
 
-        sender._batch_copy = MagicMock(side_effect=fake_copy)
-        final = self._task(builder, base, 1, finish=["k0", "k1"])
-        self.assertTrue(sender._host_put_flush([final]))
-        self.assertEqual(captured["direction"], 3)  # H2G
-        self.assertEqual([(g, s) for g, s, _ in captured["rows"]], [(1000, 16), (2000, 16)])
-        for (_, _, payload), block_id in zip(captured["rows"], (3, 5)):
-            self.assertEqual(payload[:4], tensors[0][block_id * 8 : block_id * 8 + 4].numpy().tobytes())
-        self.assertEqual(sender._host_objects, {})  # flushed objects are released
-        self.assertEqual(sender._host_staged_bytes, 0)
-        self.assertEqual(sender.host_put_stats["objects"], 2)
-        # Nothing left to flush: a second final task is a no-op.
-        sender._batch_copy.reset_mock()
-        self.assertTrue(sender._host_put_flush([final]))
-        sender._batch_copy.assert_not_called()
+            os.environ.pop("MMC_LOCAL_CONFIG_PATH", None)
+            self.assertFalse(pool_worker._memcache_nds_enabled())
+        with patch.dict("os.environ", {"MMC_LOCAL_CONFIG_PATH": "/nonexistent/mmc-local.conf"}):
+            self.assertFalse(pool_worker._memcache_nds_enabled())
 
-    def test_unallocated_rows_are_skipped_and_layout_errors_fail(self):
-        sender, builder, _tensors = self._sender()
-        task = self._task(builder, [0, 2000], 0)
-        self.assertEqual(sender._host_put_layer([task]), 0)
-        self.assertEqual(list(sender._host_objects), [2000])
-        self.assertEqual(sender.host_put_stats["d2h_rows"], 2)  # one object x two entries
-        self.assertEqual(sender._host_staged_bytes, 16)
-        sender._host_drop_objects()
-        self.assertEqual(sender._host_staged_bytes, 0)
+    def test_worker_flag_follows_the_memcache_config(self):
+        import tempfile
 
-    def test_addresses_outside_the_registered_ranges_fail_the_layer(self):
-        # A GVA outside its object or an HBM address outside the registered KV
-        # ranges must fail the layer instead of writing garbage into the pool.
-        sender, builder, tensors = self._sender()
-        ranges = sorted(((t.data_ptr(), t.data_ptr() + 256, t) for t in tensors[:2]), key=lambda i: i[0])
-        sender.configure_host_put(ranges)  # only entries 0,1 are known
-        self.assertEqual(sender._host_put_layer([self._task(builder, [1000, 2000], 0)]), 0)
-        self.assertEqual(sender._host_put_layer([self._task(builder, [1000, 2000], 1)]), -1)  # entries 2,3
-        sender.configure_host_put([(t.data_ptr(), t.data_ptr() + 256, t) for t in tensors])
-        sender._host_drop_objects()
-        # An object shorter than its layers (layout mismatch) must not be written
-        # past its end.
-        sender._host_drop_objects()
-        sender._host_object_bytes = lambda _builder: 8  # noqa: E731
-        self.assertEqual(sender._host_put_layer([self._task(builder, [1000, 2000], 1)]), -1)
-
-    def test_multi_group_objects_are_flushed_together_and_dcp_keeps_the_native_path(self):
-        sender, builder, tensors = self._sender()
-        second = LayerBatchBuilder(
-            SimpleNamespace(
-                group_block_len={0: [4, 4]},
-                group_kv_caches_base_addr={0: [t.data_ptr() for t in tensors[:2]]},
-                group_block_stride={0: [8, 8]},
-                group_layer_cache_entry_offsets={0: [0, 1, 2]},
-            ),
-            8,
-            2,
-        )
-        sender.group_builders = [builder, second]  # every group owns its objects
-        sender.configure_host_put(sorted(((t.data_ptr(), t.data_ptr() + 256, t) for t in tensors), key=lambda i: i[0]))
-        self.assertTrue(sender._host_put)
-        self.assertEqual(sender._host_put_layer([self._task(builder, [1000, 2000], 1)]), 0)
-        group1 = self._task(second, [3000], 1, block_ids=(3,))
-        group1.group_id = 1
-        self.assertEqual(sender._host_put_layer([group1]), 0)
-        self.assertEqual(sorted(sender._host_objects), [1000, 2000, 3000])
-        self.assertEqual(sender._host_objects[3000].size, 8)
-        # Only the last task of the step carries the finish keys; the flush must
-        # still write the objects of every group staged in this step.
-        final = self._task(second, [3000], 1, finish=["k9"], block_ids=(3,))
-        final.group_id = 1
-        sender._batch_copy = MagicMock(return_value=0)
-        self.assertTrue(sender._host_put_flush([final]))
-        self.assertEqual(sorted(int(g) for g in sender._batch_copy.call_args.args[0]), [1000, 2000, 3000])
-        self.assertEqual(sender._batch_copy.call_args.args[3], 3)
-        self.assertEqual(sender._host_objects, {})
-        # DCP shards (layer_byte_offset != 0) keep the native per-row copies.
-        sender.group_builders = None
-        sender.layer_batch_builder = builder
-        builder.layer_byte_offset = 8
-        sender.configure_host_put([(0, 1, torch.zeros(1, dtype=torch.uint8))])
-        self.assertFalse(sender._host_put)
-
-    def test_empty_tasks_are_routine_and_gather_errors_never_kill_the_thread(self):
-        sender, builder, _tensors = self._sender()
-        empty = self._task(builder, [], 0, block_ids=())
-        self.assertEqual(empty.shared_block_data.block_gvas_arr.size, 0)
-        none_task = self._task(builder, [1000], 0, block_ids=(3,))
-        none_task.shared_block_data = None
-        self.assertEqual(sender._host_put_layer([empty, none_task]), 0)
-        self.assertEqual(sender._host_objects, {})
-        # An unexpected error inside the gather fails the layer (-1) and switches
-        # back to the native copies instead of raising in the sending thread.
-        sender.layer_batch_builder.build_addrs = MagicMock(side_effect=RuntimeError("boom"))
-        sender.group_builders = None
-        self.assertEqual(sender._host_put_layer([self._task(builder, [1000], 0, block_ids=(3,))]), -1)
-        self.assertFalse(sender._host_put)
-
-    def test_staging_cap_fails_instead_of_growing_without_bound(self):
-        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import kv_transfer
-
-        sender, builder, _tensors = self._sender()
-        with patch.object(kv_transfer, "_HOST_OBJECT_CAP", 1):
-            self.assertEqual(sender._host_put_layer([self._task(builder, [1000, 2000], 0)]), -1)
-        self.assertEqual(list(sender._host_objects), [1000])  # the first object was staged
+        for text, expected in (("ubsio.nds.enabled = true\n", True), ("ubsio.nds.enabled = false\n", False)):
+            with self.subTest(text=text), tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False) as handle:
+                handle.write(text)
+                with patch.dict("os.environ", {"MMC_LOCAL_CONFIG_PATH": handle.name}):
+                    worker = _tpw.TestKVPoolWorkerProcessLayerData._make_gva_worker()
+                    self.assertEqual(worker.nds_direct_load, expected)
+                    self.assertEqual(worker._collect_kv_cache_tensor_ranges, expected)
 
 
 class TestNdsBackend(unittest.TestCase):

@@ -70,12 +70,6 @@ def positive_gva_rows(
 
 
 _SLOW_COPY_LOG_SECS = 2.0
-# memcache smem_bm_copy_type: host memory -> pool object (see MmcClientDefault::BatchCopy).
-_MEMCACHE_COPY_H2G = 3
-# Safety valves for the per-step host object staging: one cold 131k-token request
-# holds ~2048 objects of ~500 KB, a step schedules up to max_num_seqs requests.
-_HOST_OBJECT_CAP = 32768
-_HOST_STAGING_BYTES_CAP = 16 * 1024**3
 
 
 def _log_slow_native_copy(direction: str, layer_id: int, rows: int, started: float) -> None:
@@ -753,19 +747,6 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
         # of layerwise objects; 0 disables the pad writes.
         self._nds_pad_src_addr = 0
         self.nds_pad_stats: dict[str, int] = {}
-        # Host-assembled object writes: instead of one native HBM->DRAM copy per
-        # (object, cache entry, layer) row, every layer is gathered D2H into a host
-        # copy of the object and the finished object is written to the pool with a
-        # single H2G row. The native copy costs ~1.7-10 ms per row regardless of size
-        # (measured on 128), so 384 rows x 38 layers take minutes; one row per object
-        # takes milliseconds. Only valid for objects written by one rank (dcp_size 1).
-        self._host_put = False
-        self._host_kv_ranges: list[tuple[int, int, torch.Tensor]] = []
-        self._host_range_starts: list[int] = []
-        self._host_objects: dict[int, np.ndarray] = {}
-        self._host_staged_bytes = 0
-        self._host_stream: torch.npu.Stream | bool | None = None  # False: use the current stream
-        self.host_put_stats = {"objects": 0, "layers": 0, "d2h_rows": 0, "flush_ms": 0.0}
         self.group_builders: list[LayerBatchBuilder] | None = group_builders
         if group_builders:
             self.layer_batch_builder = group_builders[0]
@@ -969,201 +950,6 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
         """Enable the padding writes; ``pad_src_addr`` is a registered zeroed HBM buffer."""
         self._nds_pad_src_addr = int(pad_src_addr)
 
-    def configure_host_put(self, kv_ranges: list[tuple[int, int, torch.Tensor]]) -> None:
-        """Enable host-assembled object writes (see ``_host_put``).
-
-        ``kv_ranges`` are (start, end, flat uint8 view) of every registered KV cache
-        tensor, as handed to the receiver for NDS staging.
-        """
-        self._host_put = False
-        self._host_drop_objects()
-        builders = list(self.group_builders) if self.group_builders else [self.layer_batch_builder]
-        # Every KV cache group allocates its own objects (base GVA, size); only DCP
-        # splits one object into per-rank shards (layer_byte_offset != 0), which a
-        # per-rank host copy would overwrite at flush time.
-        offsets = sorted({builder.layer_byte_offset for builder in builders})
-        if kv_ranges and offsets != [0]:
-            logger.warning(
-                "[NDS] host-assembled object writes disabled: groups=%d layer_byte_offset=%s", len(builders), offsets
-            )
-            return
-        self._host_kv_ranges = sorted(kv_ranges, key=lambda item: item[0])
-        self._host_range_starts = [start for start, _, _ in self._host_kv_ranges]
-        self._host_put = bool(self._host_kv_ranges)
-        if self._host_put:
-            logger.info(
-                "[NDS] host-assembled object writes enabled: kv_ranges=%d (one H2G row per object)",
-                len(self._host_kv_ranges),
-            )
-
-    def _host_drop_objects(self) -> None:
-        """Forget every staged object (failed/aborted step: nothing was published)."""
-        self._host_objects.clear()
-        self._host_staged_bytes = 0
-
-    def _host_kv_slice(self, addr: int, length: int) -> torch.Tensor | None:
-        index = bisect.bisect_right(self._host_range_starts, addr) - 1
-        if index < 0:
-            return None
-        start, end, flat = self._host_kv_ranges[index]
-        if addr + length > end:
-            return None
-        return flat[addr - start : addr - start + length]
-
-    @staticmethod
-    def _host_object_bytes(builder: LayerBatchBuilder) -> int:
-        return builder.layer_byte_offset + builder.shard_bytes + builder.nds_pad_bytes
-
-    def _host_put_layer(self, transfer_tasks: list[LayerTransferTask]) -> int:
-        """Gather this layer's slices of every allocated object into host object copies."""
-        copies: list[tuple[torch.Tensor, torch.Tensor]] = []
-        try:
-            return self._host_gather_layer(transfer_tasks, copies)
-        except Exception:
-            # Never let the new path kill the sending thread: fail this layer like a
-            # failed batch_copy and keep the native path for the rest of the run.
-            logger.exception("[NDS] host object gather failed; falling back to native copies")
-            self._host_put = False
-            self._host_drop_objects()
-            return -1
-
-    def _host_gather_layer(
-        self, transfer_tasks: list[LayerTransferTask], copies: list[tuple[torch.Tensor, torch.Tensor]]
-    ) -> int:
-        """Body of ``_host_put_layer``: fill ``copies`` with (host view, HBM view) pairs."""
-        for task in transfer_tasks:
-            shared = task.shared_block_data
-            # Tasks with nothing allocated this layer are routine (every block
-            # already in the pool); the native path skips them via empty arrays.
-            if shared is None or shared.block_gvas_arr is None or shared.block_gvas_arr.size == 0:
-                continue
-            builder = self.group_builders[task.group_id] if self.group_builders else self.layer_batch_builder
-            req_meta = builder.build_addrs(shared, task.layer_idx_in_group)
-            if not isinstance(req_meta, LayerBatchReqMeta):
-                raise TypeError(f"Expected GVA layer metadata, got {type(req_meta).__name__}")
-            if req_meta.gvas_array.size == 0:
-                continue
-            object_bytes = self._host_object_bytes(builder)
-            gvas = np.asarray(req_meta.gvas_array).reshape(len(shared.block_gvas_arr), -1)
-            addrs = np.asarray(req_meta.addr_array).reshape(gvas.shape)
-            sizes = np.asarray(req_meta.size_array).reshape(gvas.shape)
-            for row, base in enumerate(shared.block_gvas_arr.tolist()):
-                if base <= 0:
-                    continue
-                host = self._host_objects.get(base)
-                if host is None:
-                    if (
-                        len(self._host_objects) >= _HOST_OBJECT_CAP
-                        or self._host_staged_bytes + object_bytes > _HOST_STAGING_BYTES_CAP
-                    ):
-                        logger.error(
-                            "[NDS] host object staging full: objects=%d bytes=%d; step fails",
-                            len(self._host_objects),
-                            self._host_staged_bytes,
-                        )
-                        return -1
-                    host = self._host_objects[base] = np.zeros(object_bytes, dtype=np.uint8)
-                    self._host_staged_bytes += object_bytes
-                for entry in range(gvas.shape[1]):
-                    offset = int(gvas[row, entry]) - base
-                    size = int(sizes[row, entry])
-                    if size <= 0 or offset < 0 or offset + size > host.size:
-                        logger.error(
-                            "[NDS] host object layout mismatch: base=%d offset=%d size=%d object=%d",
-                            base,
-                            offset,
-                            size,
-                            host.size,
-                        )
-                        return -1
-                    source = self._host_kv_slice(int(addrs[row, entry]), size)
-                    if source is None:
-                        logger.error(
-                            "[NDS] HBM address 0x%x (%d B) is outside the registered KV ranges",
-                            int(addrs[row, entry]),
-                            size,
-                        )
-                        return -1
-                    copies.append((torch.from_numpy(host[offset : offset + size]), source))
-        if copies:
-            # A dedicated stream: a copy on the worker's current stream would wait
-            # for the compute already queued there and serialize compute and save.
-            stream = self._host_copy_stream()
-            if stream is None:
-                for destination, source in copies:
-                    destination.copy_(source)
-            else:
-                try:
-                    with torch.npu.stream(stream):
-                        for destination, source in copies:
-                            destination.copy_(source, non_blocking=True)
-                    stream.synchronize()
-                except Exception:
-                    # e.g. the runtime rejects async copies into pageable memory:
-                    # redo this layer synchronously and never use the stream again.
-                    logger.exception("[NDS] async D2H gather failed; falling back to synchronous copies")
-                    self._host_stream = False
-                    for destination, source in copies:
-                        destination.copy_(source)
-        gathered = len(copies)
-        self.host_put_stats["layers"] += 1
-        self.host_put_stats["d2h_rows"] += gathered
-        return 0
-
-    def _host_copy_stream(self) -> torch.npu.Stream | None:
-        """The dedicated D2H stream, ``None`` for host tensors or when creation failed."""
-        if self._host_stream is None:
-            device = self._host_kv_ranges[0][2].device
-            if device.type == "npu":
-                try:
-                    with torch.npu.device(device):
-                        self._host_stream = torch.npu.Stream(device=device)
-                except Exception:
-                    logger.exception("[NDS] D2H stream creation failed; gathering on the current stream")
-                    self._host_stream = False
-            else:
-                self._host_stream = False
-        return self._host_stream or None
-
-    def _host_put_flush(self, transfer_tasks: list[LayerTransferTask]) -> bool:
-        """Write every finished host object into its pool object with one H2G row each.
-
-        Runs once per step, in the final layer's call: every object staged so far
-        (all KV cache groups) has all of its layers gathered by now.
-        """
-        if not any(task.write_finish_keys for task in transfer_tasks):
-            return True
-        bases = list(self._host_objects)
-        if not bases:
-            return True
-        objects = [self._host_objects.pop(base) for base in bases]
-        self._host_staged_bytes -= sum(obj.size for obj in objects)
-        started = time.perf_counter()
-        try:
-            res = self._batch_copy(
-                np.asarray(bases, dtype=np.int64),
-                np.asarray([obj.ctypes.data for obj in objects], dtype=np.int64),
-                np.asarray([obj.size for obj in objects], dtype=np.int64),
-                _MEMCACHE_COPY_H2G,
-            )
-        except Exception:
-            logger.exception("[NDS] host object write raised; objects not published")
-            return False
-        self.host_put_stats["objects"] += len(objects)
-        self.host_put_stats["flush_ms"] += (time.perf_counter() - started) * 1000.0
-        self._log_slow_copy("host-put(H2G)", -1, len(objects), started)
-        if res != 0:
-            logger.error("[NDS] host object write failed: objects=%d res=%d", len(objects), res)
-            return False
-        if not self.nds_pad_stats.get("logged") and objects:
-            self.nds_pad_stats["logged"] = 1
-            logger.info(
-                "[NDS] host-assembled object write: first batch of %d object(s) (%d B each)",
-                len(objects),
-                objects[0].size,
-            )
-        return True
-
     def _copy_nds_padding(self, transfer_tasks: list[LayerTransferTask]) -> bool:
         """Zero the 512B-alignment tail of every object published in this step.
 
@@ -1235,38 +1021,24 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
             gvas_array = np.concatenate(all_gvas) if len(all_gvas) > 1 else all_gvas[0]
             addr_array = np.concatenate(all_addrs) if len(all_addrs) > 1 else all_addrs[0]
             size_array = np.concatenate(all_sizes) if len(all_sizes) > 1 else all_sizes[0]
-            if getattr(self, "_host_put", False):
+            rows = positive_gva_rows(gvas_array, addr_array, size_array)
+            if rows is not None:
                 started = time.perf_counter()
-                res = self._host_put_layer(transfer_tasks)
-                self._log_slow_copy("save(D2H gather)", physical_layer, 0, started)
-                if res != 0:
-                    self._host_put = False  # fall back to the native per-row copies
-                    self._host_drop_objects()
+                res = self._batch_copy(rows[0], rows[1], rows[2], 0)
+                self._log_slow_copy("save(L2G)", physical_layer, len(rows[0]), started)
             else:
-                rows = positive_gva_rows(gvas_array, addr_array, size_array)
-                if rows is not None:
-                    started = time.perf_counter()
-                    res = self._batch_copy(rows[0], rows[1], rows[2], 0)
-                    self._log_slow_copy("save(L2G)", physical_layer, len(rows[0]), started)
-                else:
-                    # Every row is unallocated (nothing to store this layer).
-                    res = 0
+                # Every row is unallocated (nothing to store this layer).
+                res = 0
             if res != 0:
                 return False
             if self.save_disabled.is_set():
-                self._host_drop_objects()
                 return False
             if all_save_keys:
                 save_keys = list(dict.fromkeys(all_save_keys))
                 for key in save_keys:
                     self.write_results[key] = self.write_results.get(key, 0) or res
-            if write_finish_keys:
-                # Host-assembled objects are already padded with zeros in host memory.
-                if getattr(self, "_host_put", False):
-                    if not self._host_put_flush(transfer_tasks):
-                        return False
-                elif not self._copy_nds_padding(transfer_tasks):
-                    return False
+            if write_finish_keys and not self._copy_nds_padding(transfer_tasks):
+                return False
             if write_finish_keys:
                 finish_keys = list(dict.fromkeys(write_finish_keys))
                 if any(self.write_results.pop(key, None) != 0 for key in finish_keys):

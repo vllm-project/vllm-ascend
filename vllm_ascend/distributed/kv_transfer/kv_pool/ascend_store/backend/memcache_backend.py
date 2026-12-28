@@ -687,7 +687,8 @@ class MemcacheBackend(Backend):
         misaligned = [i for i, (addr, size) in enumerate(zip(addrs, sizes, strict=True)) if addr % 512 or size <= 0]
         if misaligned:
             logger.error(
-                "batch_get_into_hbm: %d/%d entries have a non-512-byte-aligned address or a non-positive size (first=%s)",
+                "batch_get_into_hbm: %d/%d entries have a non-512-byte-aligned address or a "
+                "non-positive size (first=%s)",
                 len(misaligned),
                 len(keys),
                 misaligned[:3],
