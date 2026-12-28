@@ -28,18 +28,31 @@ def _decode_scope():
     return found
 
 
-def initialize(device, package_root):
+def initialize(device, package_root, *, lookahead2=False, min_rows=768):
     index = device if isinstance(device, int) else device.index
     if index is None:
         raise ValueError("Select an explicit NPU device before Union initialization")
     with _LOCK:
         if index not in _CORES:
             native = NativeAssets(package_root)
-            core = UnionCore(native, registry={"decode_scope": _decode_scope})
+            prefill = None
+            if lookahead2:
+                from .prefill import Prefill
+
+                prefill = Prefill(native, min_rows=min_rows)
+            core = UnionCore(native, prefill=prefill, registry={"decode_scope": _decode_scope})
             core.initialize(index)
+            if lookahead2:
+                native.handle("P_Lookahead2", index)
+                native.handle("P_metadata_logical_R5", index)
             _CORES[index] = core
         elif str(_CORES[index].native.root) != str(__import__("pathlib").Path(package_root).resolve()):
             raise RuntimeError("Cannot change a live Union native asset owner")
+        current = _CORES[index]
+        if (current.prefill is not None) != lookahead2:
+            raise RuntimeError("Cannot change the Prefill reader after native initialization")
+        if current.prefill is not None and current.prefill.min_rows != min_rows:
+            raise RuntimeError("Cannot change the Prefill dispatch threshold in a live worker")
     return _CORES[index]
 
 

@@ -79,12 +79,25 @@ def validate_schema(manifest):
         ),
         "qwen4_g1_attention_r1_private": ("G1_host", {"G1": ["G1_split", "G1_merge"]}),
     }
+    optional = {
+        "qwen4_union_meta_pieces_only_private": (
+            "P_metadata_host",
+            {"P_metadata_logical_R5": ["P_metadata_logical_R5"]},
+        ),
+        "qwen4_union_n128_pieces_private": (
+            "P_Lookahead2_host",
+            {"P_Lookahead2": ["P_Lookahead2", "P_builder_load_dependency"]},
+        ),
+    }
+    namespaces = {family["namespace"] for family in manifest.get("families", [])}
+    if namespaces.intersection(optional):
+        expected.update(optional)
     actual = {f["namespace"]: (f["host"], f["loads"]) for f in manifest.get("families", [])}
     if (
         manifest.get("schema_version") != 1
         or manifest.get("arch") != "dav-2201"
         or actual != expected
-        or len(manifest.get("families", [])) != 3
+        or len(manifest.get("families", [])) != len(expected)
     ):
         raise ValueError("native family/schema mismatch")
     required = set()
@@ -92,9 +105,18 @@ def validate_schema(manifest):
         required.add(host)
         for roles in loads.values():
             required.update(roles)
-    if set(manifest.get("files", {})) != required or len(required) != 9:
+    if set(manifest.get("files", {})) != required or len(required) not in (9, 14):
         raise ValueError("native resource roles mismatch")
-    for role, abi in {"D_metadata_R5": 120, "D_logical_fast_R2": 120, "G1_split": 120, "G1_merge": 32}.items():
+    for role, abi in {
+        "P_metadata_logical_R5": 128,
+        "P_Lookahead2": 136,
+        "D_metadata_R5": 120,
+        "D_logical_fast_R2": 120,
+        "G1_split": 120,
+        "G1_merge": 32,
+    }.items():
+        if role not in manifest["files"]:
+            continue
         if manifest["files"][role].get("abi_bytes") != abi:
             raise ValueError("native ABI mismatch: " + role)
 

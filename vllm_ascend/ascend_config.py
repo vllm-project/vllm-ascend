@@ -995,6 +995,8 @@ class AscendConfig:
     # Source-built A3 BF16 KKVV Union backend; select before the first cache write.
     enable_qsa_union_bf16: bool = False
     qsa_union_bf16_assets: str = ""
+    enable_qsa_union_bf16_lookahead2: bool = False
+    qsa_union_bf16_prefill_min_rows: int = 768
 
     enable_shared_expert_dp: bool = False
     # Kept for compatibility after vLLM removed the sequence-parallel compilation pass.

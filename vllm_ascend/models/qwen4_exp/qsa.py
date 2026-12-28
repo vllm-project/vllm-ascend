@@ -2417,6 +2417,8 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         hisparse = is_qsa_hisparse_enabled(vllm_config)
         use_dcp = vllm_config.parallel_config.decode_context_parallel_size > 1
         self.use_bf16_union_attention = get_ascend_config().enable_qsa_union_bf16
+        if get_ascend_config().enable_qsa_union_bf16_lookahead2 and not self.use_bf16_union_attention:
+            raise ValueError("Lookahead2 requires the native BF16 Union backend")
         if self.use_bf16_union_attention:
             from vllm_ascend.device.device_config import get_ascend_device_type
             from vllm_ascend.device.hardware import AscendDeviceType
@@ -2672,7 +2674,13 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         if self.use_bf16_union_attention:
             from .union_bf16.api import initialize
 
-            initialize(next(self.parameters()).device, get_ascend_config().qsa_union_bf16_assets)
+            ascend = get_ascend_config()
+            initialize(
+                next(self.parameters()).device,
+                ascend.qsa_union_bf16_assets,
+                lookahead2=ascend.enable_qsa_union_bf16_lookahead2,
+                min_rows=ascend.qsa_union_bf16_prefill_min_rows,
+            )
         kv_format = layer_kv_format(self)
         if kv_format.is_mx:
             # Once bound, the worker validates residency before publishing a

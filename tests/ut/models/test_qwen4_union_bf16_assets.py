@@ -130,5 +130,40 @@ class CaptureDiagnosticsTests(unittest.TestCase):
         self.assertEqual(core.d_capture_counts, {(4, "D_metadata_R5"): 1})
 
 
+class PrefillAssetsTests(unittest.TestCase):
+    def test_optional_build_roles_match_runtime_schema(self):
+        hosts, devices, families = builder.resource_plan(True)
+        files = {name: {"path": "assets/" + name, "sha256": "0" * 64} for name in hosts}
+        files.update(
+            {
+                name: {"path": "assets/" + name, "sha256": "0" * 64, "abi_bytes": size}
+                for name, (_, size) in devices.items()
+            }
+        )
+        manifest = dict(schema_version=1, arch="dav-2201", files=files, families=families)
+        native.validate_schema(manifest)
+        self.assertEqual(len(files), 14)
+        self.assertEqual(len(families), 5)
+        bad = copy.deepcopy(manifest)
+        bad["files"]["P_Lookahead2"]["abi_bytes"] = 135
+        with self.assertRaisesRegex(ValueError, "ABI mismatch"):
+            native.validate_schema(bad)
+        # Optional configuration must not mutate the baseline plan.
+        self.assertEqual(len(builder.resource_plan(False)[0]), 3)
+        self.assertTrue(all((ROOT / "csrc/qwen4_union_bf16" / source).is_file() for source in hosts.values()))
+        self.assertTrue(all((ROOT / "csrc/qwen4_union_bf16" / source).is_file() for source, _ in devices.values()))
+
+    def test_prefill_reader_selection_preserves_capture_fallback(self):
+        from types import SimpleNamespace
+
+        prefill = source_module("union_bf16_prefill_test", ROOT / "vllm_ascend/models/qwen4_exp/union_bf16/prefill.py")
+        implementation = prefill.Prefill(SimpleNamespace(is_capturing=lambda: False), min_rows=768)
+        self.assertFalse(implementation.eligible(None, SimpleNamespace(shape=(767, 512))))
+        self.assertTrue(implementation.eligible(None, SimpleNamespace(shape=(768, 512))))
+        self.assertFalse(implementation.eligible(None, SimpleNamespace(shape=(15000, 512)), capturing=True))
+        with self.assertRaises(ValueError):
+            prefill.Prefill(None, min_rows=0)
+
+
 if __name__ == "__main__":
     unittest.main()
