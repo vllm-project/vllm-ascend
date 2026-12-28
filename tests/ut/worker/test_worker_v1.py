@@ -318,11 +318,17 @@ class TestNPUWorker(TestBase):
         self.assertEqual(mock_mem_get_info.call_count, 2)
 
     @patch("vllm_ascend.worker.worker.NPUWorker.synchronize_device")
-    @patch("vllm_ascend.worker.worker.torch.npu.mem_get_info", return_value=(100, 200))
+    @patch("torch.accelerator.synchronize")
+    @patch("torch.accelerator.get_memory_info", return_value=(100, 200))
     @patch("vllm_ascend.device_allocator.sleep_mode_backend.CaMemAllocator")
     @patch("vllm_ascend.worker.worker.get_ascend_config")
     def test_sleep_skips_extra_cleanup_only_for_active_graph_offload(
-        self, mock_get_config, mock_allocator_class, _mem_get_info, _synchronize_device
+        self,
+        mock_get_config,
+        mock_allocator_class,
+        _mem_get_info,
+        _accelerator_synchronize,
+        _synchronize_device,
     ):
         from vllm_ascend.worker.worker import CUDAGraphMode, NPUWorker
 
