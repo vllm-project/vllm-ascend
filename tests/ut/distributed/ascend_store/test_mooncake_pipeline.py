@@ -28,6 +28,7 @@ from vllm_ascend.core.kv_cache_compat import (
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import create_kv_pool_scheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import mooncake_layerwise as protocol
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import resolve_pp_group_owners
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVTransferThread
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import _LayerRevokeTask
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import AscendConnectorMetadata, LoadSpec, ReqMeta
@@ -448,9 +449,7 @@ class TestMooncakePipeline(unittest.TestCase):
         group = copy(worker.kv_cache_config.kv_cache_groups[0])
         group.layer_names = []
         with self.assertRaisesRegex(ValueError, "known PP owner"):
-            protocol.validate_pp_groups(
-                SimpleNamespace(kv_cache_groups=[group]), worker.vllm_config.parallel_config, {}
-            )
+            resolve_pp_group_owners(SimpleNamespace(kv_cache_groups=[group]), worker.vllm_config.parallel_config)
 
     def test_empty_last_layer_waits_for_earlier_put(self):
         store = MemoryRangeStore()

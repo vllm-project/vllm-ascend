@@ -254,6 +254,7 @@ class GvaDataPlane(LayerwiseDataPlane):
         hash_strings: dict[BlockHash | str, str] = {}
         # A request can allocate a public key before the key is published.
         public_allocated: set[str] = set()
+        local_groups = set(worker.local_cache_group_ids)
         for request in requests:
             if worker._save_disabled.is_set():
                 break
@@ -263,7 +264,7 @@ class GvaDataPlane(LayerwiseDataPlane):
                 request.load_spec is None or not request.load_spec.layerwise_previous_step
             ):
                 worker._snapshot_keys.pop(request.req_id, None)
-            if self._alloc_gvas_for_save_for_request([request], hash_strings, public_allocated) is False:
+            if self._alloc_gvas_for_save_for_request([request], hash_strings, public_allocated, local_groups) is False:
                 logger.error("Memcache save preparation failed for %s", request.req_id)
                 worker._save_disabled.set()
         if worker._save_disabled.is_set():
@@ -277,7 +278,11 @@ class GvaDataPlane(LayerwiseDataPlane):
                 request.transfer.save_keys = []
 
     def _alloc_gvas_for_save_for_request(
-        self, requests: list[ReqMeta], hash_strings: dict[BlockHash | str, str], public_allocated: set[str]
+        self,
+        requests: list[ReqMeta],
+        hash_strings: dict[BlockHash | str, str],
+        public_allocated: set[str],
+        local_groups: set[int],
     ) -> bool | None:
         """Allocate per-group GVA on the worker side right before batch_copy.
 
@@ -308,8 +313,10 @@ class GvaDataPlane(LayerwiseDataPlane):
                 block_ids_by_group = request.get_block_ids_array(group_id)
                 if block_ids_by_group is None:
                     raise RuntimeError(f"Block IDs are not initialized for request {request.req_id}")
-                save_owner = worker._is_layerwise_save_owner(group_id)
-                if group_id not in worker.cacheable_group_ids or (not save_owner and not worker.layerwise_offload):
+                local = group_id in local_groups
+                save_owner = local and worker._is_layerwise_save_owner(group_id)
+                if not local or (not save_owner and not worker.layerwise_offload):
+                    # Requests keep global group IDs, including empty PP projections.
                     all_group_gvas.append(np.zeros(len(block_ids_by_group), dtype=np.int64))
                     all_group_block_ids.append(np.asarray(block_ids_by_group, dtype=np.int64))
                     continue
@@ -505,11 +512,12 @@ class GvaDataPlane(LayerwiseDataPlane):
         if not self._worker.use_layerwise_transfer:
             return
 
+        local_groups = set(self._worker.local_cache_group_ids)
         plans: list[_LoadPlan] = []
         for request in requests:
             if request.load_spec is None or not request.load_spec.can_load:
                 continue
-            plan = self._plan_load_gvas_for_request(request)
+            plan = self._plan_load_gvas_for_request(request, local_groups)
             if plan is None:
                 self._fail_load_preparation(request)
                 continue
@@ -674,7 +682,9 @@ class GvaDataPlane(LayerwiseDataPlane):
                         gvas[index] = next((addr for addr in info.gva_list() if 0 < addr < MEMCACHE_SSD_HIT_GVA), 0)
         return gvas
 
-    def _plan_load_gvas_for_request(self, request: ReqMeta) -> tuple[list[_LoadGroup], dict[str, None]] | None:
+    def _plan_load_gvas_for_request(
+        self, request: ReqMeta, local_groups: set[int]
+    ) -> tuple[list[_LoadGroup], dict[str, None]] | None:
         worker = self._worker
         assert request.load_spec is not None
         cached_tokens = request.load_spec.kvpool_cached_tokens
@@ -697,7 +707,7 @@ class GvaDataPlane(LayerwiseDataPlane):
         public_keys: dict[str, None] = {}
         restore_previous_step = worker.layerwise_offload and request.load_spec.layerwise_previous_step
         for group_id in range(worker.num_kv_cache_groups):
-            if group_id not in worker.cacheable_group_ids:
+            if group_id not in local_groups:
                 groups.append(_LoadGroup(np.zeros(0, dtype=np.int64), [], [], False, {}))
                 continue
             group_block_size = worker.grouped_block_size[group_id]

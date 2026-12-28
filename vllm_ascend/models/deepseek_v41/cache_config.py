@@ -61,8 +61,7 @@ def uses_a5_packed_cache() -> bool:
 
 
 def validate_topology(parallel: ParallelConfig) -> None:
-    if parallel.pipeline_parallel_size != 1:
-        raise ValueError("V4.1 producer DCP requires PP=1.")
+    """ParallelConfig validates PCP/DCP sizes. The model validates the PP partition."""
 
 
 def validate_kv_interleave(model_config: ModelConfig, interleave: int) -> None:

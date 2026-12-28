@@ -35,7 +35,7 @@ import torch.distributed
 import torch_npu
 from torch_npu.op_plugin.atb._atb_ops import _register_atb_extensions
 from torch_npu.profiler import dynamic_profile as dp
-from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
+from vllm.config import CUDAGraphMode, VllmConfig, get_layers_from_vllm_config, set_current_vllm_config
 from vllm.config.profiler import validate_profile_prefix
 from vllm.distributed import ensure_model_parallel_initialized, get_pcp_group, init_distributed_environment
 from vllm.distributed.ec_transfer import (
@@ -277,6 +277,7 @@ class NPUWorker(GPUWorker):
 
         # Ascend's worker still owns the HCCL pipeline sends and their handles.
         self._pp_send_work: list[Handle] = []
+        self._pp_all_gather: dict[str, bool] = {}
 
         if self.cache_config.cache_dtype == "auto":
             self.cache_dtype = self.model_config.dtype
@@ -891,7 +892,8 @@ class NPUWorker(GPUWorker):
             else:
                 all_gather_group = get_tp_group()
             tensor_dict, comm_handles, comm_postprocess = get_pp_group().irecv_tensor_dict(
-                all_gather_group=all_gather_group
+                all_gather_group=all_gather_group,
+                all_gather_tensors=self._pp_all_gather,
             )
             assert tensor_dict is not None
             intermediate_tensors = AsyncIntermediateTensors(
@@ -919,6 +921,7 @@ class NPUWorker(GPUWorker):
         self._pp_send_work = get_pp_group().isend_tensor_dict(
             output.tensors,
             all_gather_group=all_gather_group,
+            all_gather_tensors=self._pp_all_gather,
         )
 
         # Model Runner V2 has no kv_connector_output to propagate from
@@ -963,6 +966,19 @@ class NPUWorker(GPUWorker):
             else:
                 with context:
                     self.model_runner.load_model()
+
+        parallel = self.vllm_config.parallel_config
+        if (
+            parallel.pipeline_parallel_size > 1
+            and parallel.decode_context_parallel_size > parallel.prefill_context_parallel_size
+        ):
+            from vllm_ascend.worker.v2.pp_transport import PPDependencyTransport
+
+            # Only DCP spanning TP gives TP peers different cache rows.
+            handlers = get_layers_from_vllm_config(self.vllm_config, PPDependencyTransport).values()
+            self._pp_all_gather = {
+                spec.name: False for handler in handlers for spec in handler.incoming_caches + handler.outgoing_caches
+            }
 
         if shared_expert_tp_enable():
             from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner

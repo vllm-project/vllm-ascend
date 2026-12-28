@@ -35,7 +35,10 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
     MemoryLocation,
     buffer_arrays,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import get_sharded_mamba_group_ids
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
+    get_sharded_mamba_group_ids,
+    resolve_pp_group_owners,
+)
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.kv_transfer.utils.utils import QOS_KEY
 from vllm_ascend.distributed.parallel_state import get_global_rank
@@ -357,8 +360,7 @@ class MooncakeBackend(Backend):
             if getattr(cache_config, "prefix_match_unit", None) is not None:
                 raise ValueError("Mooncake layerwise DCP does not support prefix_match_unit.")
         pp_size = parallel.pipeline_parallel_size
-        owner_stages = mooncake_layerwise.get_pp_group_owner_stages(kv_cache_config, pp_size)
-        mooncake_layerwise.validate_pp_groups(kv_cache_config, parallel, owner_stages)
+        owner_stages = resolve_pp_group_owners(kv_cache_config, parallel)
         if stacked_cp:
             namespace = mooncake_layerwise.stacked_cp_layout_namespace(vllm_config, kv_cache_config, grouped_block_size)
         else:

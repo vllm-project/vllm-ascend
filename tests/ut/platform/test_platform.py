@@ -590,10 +590,10 @@ def _layerwise_pd_transfer_config(
 
 
 @pytest.mark.parametrize(
-    "pp,eager,speculation,valid",
-    [(1, True, False, True), (2, True, False, False), (1, False, False, True), (1, True, True, True)],
+    "pp,eager,speculation",
+    [(1, True, False), (2, True, False), (1, False, False), (1, True, True)],
 )
-def test_validate_target_dcp_config_v41_producer(pp, eager, speculation, valid, monkeypatch):
+def test_validate_target_dcp_config_v41_producer(pp, eager, speculation, monkeypatch):
     from vllm_ascend.models.deepseek_v41 import cache_config
 
     monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: True)
@@ -621,14 +621,10 @@ def test_validate_target_dcp_config_v41_producer(pp, eager, speculation, valid, 
             else None
         ),
     )
-    if valid:
-        _validate_target_dcp_config(config)
-        _validate_adaptive_verification_config(config)
-        _validate_draft_decode_context_parallel_config(config)
-        assert config.cache_config.kv_cache_layout == "LBNHC"
-    else:
-        with pytest.raises(ValueError, match="V4.1 producer DCP requires PP=1"):
-            _validate_target_dcp_config(config)
+    _validate_target_dcp_config(config)
+    _validate_adaptive_verification_config(config)
+    _validate_draft_decode_context_parallel_config(config)
+    assert config.cache_config.kv_cache_layout == "LBNHC"
 
 
 @pytest.mark.parametrize(

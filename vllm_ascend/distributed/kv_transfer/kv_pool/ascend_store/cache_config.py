@@ -8,7 +8,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from vllm.config import VllmConfig
+from vllm.config import ParallelConfig, VllmConfig
 from vllm.logger import logger
 from vllm.v1.core.kv_cache_utils import resolve_dcp_kv_block_size
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
@@ -265,6 +265,32 @@ def infer_group_block_sizes(
         return [cache_block_size * dcp_size]
 
     return [resolve_dcp_kv_block_size(group, dcp_size) for group in kv_cache_groups]
+
+
+def resolve_pp_group_owners(
+    kv_cache_config: KVCacheConfig,
+    parallel_config: ParallelConfig,
+) -> dict[int, tuple[int, ...]]:
+    """Resolve PP owners from the global cache layout shared by the scheduler and workers."""
+    pp_size = parallel_config.pipeline_parallel_size
+    if pp_size == 1:
+        return {}
+    stages = getattr(kv_cache_config, "pipeline_stages", ())
+    if stages and len(stages) != pp_size:
+        raise ValueError(f"Layerwise PP expected {pp_size} stages, got {len(stages)}")
+
+    owners: dict[int, list[int]] = {}
+    for rank, stage in enumerate(stages):
+        for group_id, group in enumerate(kv_cache_config.stage_groups(stage.layers)):
+            if group.kv_cache_specs:
+                owners.setdefault(group_id, []).append(rank)
+    owner_stages = {group_id: tuple(ranks) for group_id, ranks in owners.items()}
+
+    # Only an unprojected, fully populated layout can default to all stages.
+    for group_id, group in enumerate(kv_cache_config.kv_cache_groups):
+        if not owner_stages.get(group_id) and (stages or not group.kv_cache_specs):
+            raise ValueError(f"Layerwise cache group {group_id} has no known PP owner")
+    return owner_stages
 
 
 def get_sharded_mamba_group_ids(kv_cache_config: KVCacheConfig) -> set[int]:

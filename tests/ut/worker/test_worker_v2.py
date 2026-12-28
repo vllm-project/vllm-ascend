@@ -144,6 +144,8 @@ class TestNPUWorkerV2(TestBase):
         worker._static_kernel_runtime_initialized = False
         worker.model_runner = MagicMock()
         worker.vllm_config = MagicMock()
+        worker._pp_all_gather = {}
+        worker.vllm_config.parallel_config.pipeline_parallel_size = 1
         worker.vllm_config.model_config.enable_sleep_mode = False
         worker.vllm_config.weight_transfer_config = None
         worker.worker_sentinel = None
@@ -256,6 +258,8 @@ class TestNPUWorkerV2(TestBase):
         mock_kv_shutdown.assert_called_once_with()
         mock_ec_shutdown.assert_called_once_with()
 
+    @patch("vllm_ascend.worker.worker.has_ec_transfer", new=lambda: False)
+    @patch("vllm_ascend.worker.worker.shared_expert_tp_enable", new=lambda: False)
     @patch("vllm_ascend.worker.worker.get_ascend_config")
     @patch("vllm_ascend.worker.worker.enable_sp", return_value=False)
     @patch("vllm_ascend.worker.worker.get_pp_group")
@@ -264,29 +268,32 @@ class TestNPUWorkerV2(TestBase):
         self, mock_get_tp_group, mock_get_pp_group, mock_enable_sp, mock_get_ascend_config
     ):
         """MRV2 PP middle ranks send intermediate tensors and return None."""
-        from vllm_ascend.worker.worker import NPUWorker
+        from vllm_ascend.worker.v2.pp_transport import PPDependencyTransport, PPTransportTensorSpec
 
-        mock_ascend_config = MagicMock()
-        mock_ascend_config.msmonitor_use_daemon = False
-        mock_get_ascend_config.return_value = mock_ascend_config
-
-        with patch.object(NPUWorker, "__init__", lambda self, **kwargs: None):
-            worker = NPUWorker()
-            worker.model_runner = MagicMock()
-            worker.vllm_config = MagicMock()
-            worker.vllm_config.parallel_config = MagicMock()
-            worker.vllm_config.parallel_config.distributed_executor_backend = "ray"
+        mock_get_ascend_config.return_value.msmonitor_use_daemon = False
+        handler = PPDependencyTransport()
+        handler.incoming_caches = (PPTransportTensorSpec("cache_in", (1,), torch.float16),)
+        handler.outgoing_caches = (PPTransportTensorSpec("cache_out", (1,), torch.float16),)
+        for dcp, expected in ((2, {}), (4, {"cache_in": False, "cache_out": False})):
+            worker = self._make_worker_for_lifecycle_test()
+            parallel = worker.vllm_config.parallel_config
+            parallel.distributed_executor_backend = "ray"
+            parallel.pipeline_parallel_size = 3
+            parallel.tensor_parallel_size = parallel.prefill_context_parallel_size = 2
+            parallel.decode_context_parallel_size = dcp
+            worker.vllm_config.compilation_config.static_forward_context = {"pp": handler}
+            worker.load_model()
             worker.profiler = None
             worker._pp_send_work = []
 
             mock_pp_group = MagicMock()
             mock_pp_group.is_first_rank = False
             mock_pp_group.is_last_rank = False
-            mock_pp_group.irecv_tensor_dict.return_value = ({"tensor": "data"}, None, None)
+            mock_pp_group.irecv_tensor_dict.return_value = ({"cache_in": "data"}, None, None)
             mock_pp_group.isend_tensor_dict.return_value = []
             mock_get_pp_group.return_value = mock_pp_group
 
-            intermediate_output = IntermediateTensors({"output_tensor": "data"})
+            intermediate_output = IntermediateTensors({"cache_out": "data"})
             worker.model_runner.execute_model.return_value = intermediate_output
 
             scheduler_output = MagicMock()
@@ -294,11 +301,14 @@ class TestNPUWorkerV2(TestBase):
 
             result = worker.execute_model(scheduler_output)
 
-            mock_pp_group.irecv_tensor_dict.assert_called_once_with(all_gather_group=mock_get_tp_group.return_value)
+            mock_pp_group.irecv_tensor_dict.assert_called_once_with(
+                all_gather_group=mock_get_tp_group.return_value, all_gather_tensors=expected
+            )
             worker.model_runner.execute_model.assert_called_once()
             mock_pp_group.isend_tensor_dict.assert_called_once_with(
                 intermediate_output.tensors,
                 all_gather_group=mock_get_tp_group.return_value,
+                all_gather_tensors=expected,
             )
             self.assertIsNone(result)
 

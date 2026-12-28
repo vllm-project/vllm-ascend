@@ -9,6 +9,7 @@ import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 
 # isort: split
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes import block_key_offload
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker import LayerwiseKVPoolWorker
 
 
 @pytest.fixture
@@ -23,13 +24,18 @@ def put_worker():
     )
 
 
-def test_offload_skips_groups_without_local_layers():
-    worker = NS(cacheable_group_ids=[0, 1], group_num_layers={0: 2, 1: 0})
-    assert list(block_key_offload._local_cache_groups(worker)) == [0]
+@pytest.mark.parametrize("use_gva", [False, True])
+def test_pp_skips_groups_without_local_layers(use_gva):
+    worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
+    worker.use_layerwise_transfer = use_gva
+    worker.pp_size = 2
+    worker.cacheable_group_ids = [0, 1, 2]
+    worker.group_num_layers = {0: 2, 1: 0, 2: 1}
+    assert worker.local_cache_group_ids == [0, 2]
 
-    worker.group_num_layers = {0: 2}
+    del worker.group_num_layers[1]
     with pytest.raises(RuntimeError, match="missing group_num_layers"):
-        list(block_key_offload._local_cache_groups(worker))
+        _ = worker.local_cache_group_ids
 
 
 def test_private_put_conflict_leaves_key_unowned(put_worker):
@@ -72,13 +78,12 @@ def test_window_continuation_keeps_public_key_after_conflict(put_worker):
         _compute_reachable_load_masks=lambda request, aligned: None,
         _open_layerwise_get_sessions=Mock(),
         _check_hybrid_load_errors=Mock(),
-        cacheable_group_ids=[0],
+        local_cache_group_ids=[0],
         cache_transfer_granularity=128,
         grouped_block_size=[128],
         hash_block_size=128,
         group_uses_align_state=[False],
         group_block_len=[[128]],
-        group_num_layers={0: 1},
         kv_cache_config=NS(kv_cache_groups=[NS(sliding_window_reach=127)]),
     )
     request = NS(

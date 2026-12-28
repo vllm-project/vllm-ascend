@@ -44,6 +44,12 @@ def test_transfer_max_workers() -> None:
             MooncakeBaseConnectorWorker._get_transfer_max_workers(config)
 
 
+@pytest.fixture(autouse=True)
+def _default_pp_size(monkeypatch):
+    # Registration tests construct single-stage workers without calling __init__.
+    monkeypatch.setattr(MooncakeBaseConnectorWorker, "pp_size", 1, raising=False)
+
+
 @pytest.mark.parametrize(
     ("pcp_rank", "tp_rank", "target_index"),
     [(0, 0, 0), (0, 1, 1), (1, 0, 2), (1, 1, 3)],
@@ -771,6 +777,23 @@ def sharing_registration(monkeypatch, request):
     transfer_engine = MagicMock()
     monkeypatch.setattr(base_worker, "global_te", transfer_engine)
     return worker, caches, transfer_engine
+
+
+@pytest.mark.parametrize("producer", [True, False])
+def test_only_pp_producer_hides_mirror_from_transfer(sharing_registration, producer):
+    from vllm_ascend.worker.v2.pp_transport import PPDependencyTransport
+
+    worker, caches, engine = sharing_registration
+    worker.pp_size = 2
+    worker.kv_transfer_config = SimpleNamespace(is_kv_producer=producer)
+    handler = PPDependencyTransport()
+    handler.mirror_layer_names = ("layer.1",)
+    worker.vllm_config.compilation_config.static_forward_context["pp"] = handler
+    worker.register_kv_caches(caches)
+
+    assert worker.transfer_metadata.layer_names == (["layer.3"] if producer else list(caches))
+    registered, _ = engine.register_buffer.call_args.args
+    assert all(cache.data_ptr() in registered for cache in base_worker.as_kv_cache_tensors(caches["layer.1"]))
 
 
 @pytest.mark.parametrize("new_views", [False, True])

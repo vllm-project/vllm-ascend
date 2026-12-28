@@ -291,6 +291,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
         and masks for the reachable state at each boundary.
         """
         worker = self._worker
+        local_groups = worker.local_cache_group_ids
         result: dict[int, list[ReqMeta]] = {group: [] for group in range(worker.num_kv_cache_groups)}
         get_slots: list[tuple[ReqMeta, str, int, int | None]] = []
         tracker = worker._layerwise_session_tracker
@@ -308,13 +309,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                 and 0 < cached_tokens <= request.computed_prefix_tokens
             )
             load_masks = None if resident_prefix else worker._compute_reachable_load_masks(request, cached_tokens)
-            for group in worker.cacheable_group_ids:
-                if group not in worker.group_num_layers:
-                    raise RuntimeError(f"Mooncake layerwise: missing group_num_layers entry for cache group {group}")
-                if worker.group_num_layers[group] == 0:
-                    # PP projects global groups onto this stage; empty groups
-                    # have no local cache object to save or load.
-                    continue
+            for group in local_groups:
                 # Skip private rings before deriving token hashes: their physical
                 # capacity need not even be divisible by the hash block size.
                 block_size = worker.grouped_block_size[group]

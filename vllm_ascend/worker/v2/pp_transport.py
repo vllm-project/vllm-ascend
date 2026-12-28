@@ -397,6 +397,10 @@ class PPDependencyTransport(torch.nn.Module):
     the same object is registered in static_forward_context for the custom ops.
     """
 
+    mirror_layer_names: tuple[str, ...] = ()
+    incoming_caches: tuple[PPTransportTensorSpec, ...]
+    outgoing_caches: tuple[PPTransportTensorSpec, ...]
+
     def copy_cache_rows(self, context, rows: Sequence[torch.Tensor], *, receive: bool) -> None:
         specs = self.incoming_caches if receive else self.outgoing_caches
         for spec, values in zip(specs, rows):

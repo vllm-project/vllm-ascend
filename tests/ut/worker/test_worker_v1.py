@@ -58,6 +58,7 @@ class TestPPSequenceParallelTransport(unittest.TestCase):
                     )
                     worker.log_memory_stats = MagicMock()
                     worker._pp_send_work = []
+                    worker._pp_all_gather = {}
                     worker.profiler = None
                     output = IntermediateTensors({"hidden_states": torch.ones(2, 4)})
                     output.kv_connector_output = None
@@ -69,11 +70,13 @@ class TestPPSequenceParallelTransport(unittest.TestCase):
 
                     group = None if sp_enabled else tp_group.return_value
                     if forward_pass:
-                        pp_group.return_value.irecv_tensor_dict.assert_called_once_with(all_gather_group=group)
+                        pp_group.return_value.irecv_tensor_dict.assert_called_once_with(
+                            all_gather_group=group, all_gather_tensors={}
+                        )
                     else:
                         pp_group.return_value.irecv_tensor_dict.assert_not_called()
                     pp_group.return_value.isend_tensor_dict.assert_called_once_with(
-                        output.tensors, all_gather_group=group
+                        output.tensors, all_gather_group=group, all_gather_tensors={}
                     )
 
 
@@ -1032,6 +1035,7 @@ class TestNPUWorker(TestBase):
             worker.vllm_config.parallel_config.distributed_executor_backend = "ray"
             worker.profiler = None
             worker._pp_send_work = []
+            worker._pp_all_gather = {}
 
             # Set as middle rank (not first, not last)
             mock_pp_group = MagicMock()
@@ -1124,6 +1128,7 @@ class TestNPUWorker(TestBase):
             worker.model_runner = MagicMock()
             worker.vllm_config = MagicMock()
             worker.vllm_config.model_config = MagicMock()
+            worker.vllm_config.parallel_config.pipeline_parallel_size = 1
             worker.vllm_config.model_config.enable_sleep_mode = True
             worker.vllm_config.weight_transfer_config = None
             worker.vllm_config.kv_transfer_config = None
@@ -1157,6 +1162,7 @@ class TestNPUWorker(TestBase):
             worker = NPUWorker()
             worker.model_runner = MagicMock()
             worker.vllm_config = MagicMock()
+            worker.vllm_config.parallel_config.pipeline_parallel_size = 1
             worker.vllm_config.model_config.enable_sleep_mode = False
             worker.vllm_config.weight_transfer_config = None
             worker.worker_sentinel = None

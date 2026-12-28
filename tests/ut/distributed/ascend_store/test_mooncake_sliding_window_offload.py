@@ -154,7 +154,7 @@ def make_shared_window_worker(page_tokens, *, window, transfer_granularity=None)
         grouped_block_size=[page_tokens],
         group_uses_align_state=[False],
         cache_transfer_granularity=page_tokens if transfer_granularity is None else transfer_granularity,
-        group_num_layers={0: 1},
+        local_cache_group_ids=[0],
         kv_cache_config=NS(kv_cache_groups=[NS(sliding_window_reach=window - 1)]),
         vllm_config=NS(speculative_config=NS(method="mtp")),
         _reused_layers_by_group={0: {0}},
@@ -202,7 +202,6 @@ def test_window_continuation_reuses_committed_private_key_across_three_chunks(mo
     open_puts = MagicMock()
     monkeypatch.setattr(block_key_offload, "_open_puts", open_puts)
     worker = make_shared_window_worker(32, window=64)
-    worker.cacheable_group_ids = [0]
     worker.hash_block_size = 32
     worker.group_block_len = [[64]]
     worker.layerwise_offload = True
@@ -261,7 +260,6 @@ def test_pcp_replica_tracks_same_private_snapshot_without_puts(monkeypatch):
     for owner, block_ids in ((True, [10, 11]), (False, [20, 21])):
         worker = make_shared_window_worker(32, window=64)
         worker._is_layerwise_save_owner = lambda group, owner=owner: owner
-        worker.cacheable_group_ids = [0]
         worker.hash_block_size = 32
         worker.group_block_len = [[64]]
         worker._compute_reachable_load_masks = lambda *_: None

@@ -142,6 +142,7 @@ def make_worker(
 ) -> MooncakeBaseConnectorWorker:
     worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
     worker.vllm_config = make_vllm_config(sharing_targets)
+    worker.pp_size = 1
     worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
     worker.pcp_rank, worker.tp_rank, worker.tp_size = 0, 0, 1
     worker.dcp_size = 1

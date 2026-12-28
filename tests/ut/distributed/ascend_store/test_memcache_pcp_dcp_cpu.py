@@ -89,7 +89,7 @@ def _load_production():
         code = "from __future__ import annotations\n" + ast.unparse(ast.Module(body=nodes, type_ignores=[]))
         exec(compile(code, str(_STORE / path), "exec"), namespace)
 
-    load("cache_config.py", {"get_sharded_mamba_group_ids", "infer_group_block_sizes"})
+    load("cache_config.py", {"get_sharded_mamba_group_ids", "infer_group_block_sizes", "resolve_pp_group_owners"})
     load("backend/memcache_backend.py", {"make_full_key"})
     tree = ast.parse((_STORE / "backend/memcache_backend.py").read_text(encoding="utf-8"))
     constants: list[ast.stmt] = [

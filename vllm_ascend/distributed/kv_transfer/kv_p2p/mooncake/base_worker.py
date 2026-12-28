@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 import torch_npu  # noqa: F401
 from vllm import envs as envs_vllm
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.distributed import get_dcp_group, get_pcp_group
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorHandshakeMetadata,
@@ -627,6 +627,16 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
             ):
                 raise ValueError(f"KV sharing layer {layer_name!r} must bind to the same cache as {target_name!r}.")
 
+    def _get_local_only_layers(self) -> set[str]:
+        if self.pp_size == 1 or not self.kv_transfer_config.is_kv_producer:
+            return set()
+
+        from vllm_ascend.worker.v2.pp_transport import PPDependencyTransport
+
+        # PP mirrors serve local attention. Only the generating stage advertises each cache to D.
+        handlers = get_layers_from_vllm_config(self.vllm_config, PPDependencyTransport)
+        return {name for handler in handlers.values() for name in handler.mirror_layer_names}
+
     def register_kv_caches(
         self,
         kv_caches: dict[str, torch.Tensor | list[torch.Tensor]],
@@ -661,6 +671,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         indexer_replication_sizes: list[int] = []
         nhd_layers: list[str] = []
         configured_layer_names: set[str] = set()
+        local_only_layers = self._get_local_only_layers()
         # Prefer the allocator's resolved layout over the environment requested at startup.
         layout = getattr(self.kv_cache_config, "kv_cache_layout", None)
         if layout is None:
@@ -681,6 +692,8 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                     raise ValueError(f"No KV cache was registered for configured layer {layer_name!r}.")
 
                 configured_layer_names.add(layer_name)
+                if layer_name in local_only_layers:
+                    continue
                 # Foreign target layers alias scratch. Publish persistent owners
                 # only; MTP caches are absent from owners and remain replicated.
                 owner = self.kvpp_layer_owners.get(layer_name)
@@ -772,6 +785,9 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                 indexer_replication_sizes.append(
                     spec.sfa_dcp_replicated_indexer_size if isinstance(spec, AscendSFAIndexerCacheSpec) else 0
                 )
+
+        if missing := local_only_layers - configured_layer_names:
+            raise ValueError(f"Mooncake local-only layers are missing from kv_cache_tensors: {sorted(missing)}")
 
         register_regions = collect_configured_register_regions(self.kv_cache_config, kv_caches)
         validate_register_region_count(register_regions)

@@ -188,6 +188,19 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             self.use_block_key_layerwise and len(kv_cache_groups) > 1
         )
 
+    @property
+    def local_cache_group_ids(self) -> list[int]:
+        """Keep global group IDs in order, skipping groups with no layers on this stage."""
+        if self.use_layerwise_transfer and self.pp_size == 1:
+            return self.cacheable_group_ids
+        groups = []
+        for group_id in self.cacheable_group_ids:
+            if group_id not in self.group_num_layers:
+                raise RuntimeError(f"Layerwise: missing group_num_layers entry for cache group {group_id}")
+            if self.group_num_layers[group_id] > 0:
+                groups.append(group_id)
+        return groups
+
     def _get_num_local_layers(self) -> int:
         if not self.use_block_key_layerwise and self.pp_size > 1:
             return self.layerwise_key_layers or self.num_layers
@@ -279,6 +292,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         }
         incoming_mirrors = set()
         if getattr(self, "has_shared_kv", False):
+            # Keep off-stage sources as window boundaries. The queue clamps to the last local layer.
+            self._source_layer_offsets = tuple(
+                layer - self.layerwise_key_layer_offset for layer in self.hf_config.kv_source_layer_ids
+            )
             if self.pp_size > 1 and self.pp_layer_end is not None:
                 start = self.pp_layer_offset
                 incoming_mirrors = {layer for layer in physical_layers if layer < start}
@@ -780,16 +797,17 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
 
     def _is_layerwise_save_leader(self) -> bool:
         """Elect the writer for the backend's KV layout."""
+        if self.pcp_size > 1 and self.dcp_size > 1 and (self.use_block_key_layerwise or self.use_mla):
+            # DCP over PCP replicates each shard across TP. Full PCP x TP has no replicas.
+            if self.dcp_size == self.pcp_size:
+                return self.tp_rank % self.put_step == self.dcp_rank % self.put_step
+            return True
         if self.use_block_key_layerwise:
-            if self.dcp_size > 1 and self.pcp_size > 1:
-                if self.dcp_size == self.pcp_size:
-                    return self.tp_rank % self.put_step == self.dcp_rank % self.put_step
-                return True
             return self.tp_rank % self.put_step < self.dcp_size
 
         if self.dcp_size <= 1:
             return self.tp_rank % self.put_step == 0
-        # GVA writers share a region per head and keep the existing TP peer election.
+        # GVA writers sharing a head elect one TP peer per DCP shard.
         head = self.tp_rank // self.put_step
         peers = [
             t for t in range(head * self.put_step, (head + 1) * self.put_step) if t % self.dcp_size == self.dcp_rank
@@ -1838,8 +1856,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             return True
 
         if getattr(self, "has_shared_kv", False):
-            assert self.hf_config is not None
-            source_layers = self.hf_config.kv_source_layer_ids
+            source_layers = self._source_layer_offsets
             window_end = self.current_layer
             if self.current_layer >= source_layers[-1]:
                 # Keep tail SWA and draft loads one layer ahead.

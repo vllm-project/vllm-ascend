@@ -107,40 +107,6 @@ def layerwise_topology_namespace(vllm_config: Any, kv_cache_config: KVCacheConfi
     return f"mooncake_pp_v4:{digest}"
 
 
-def get_pp_group_owner_stages(kv_cache_config: KVCacheConfig, pp_size: int) -> dict[int, tuple[int, ...]]:
-    """Resolve the same group owners on the scheduler and every PP worker."""
-    if pp_size == 1:
-        return {}
-
-    owners: dict[int, list[int]] = {}
-    for stage_id, stage in enumerate(kv_cache_config.pipeline_stages):
-        for group_id, group in enumerate(kv_cache_config.stage_groups(stage.layers)):
-            if group.layer_names:
-                owners.setdefault(group_id, []).append(stage_id)
-    return {group_id: tuple(stages) for group_id, stages in owners.items()}
-
-
-def validate_pp_groups(
-    kv_cache_config: KVCacheConfig,
-    parallel_config: Any,
-    owner_stages: dict[int, tuple[int, ...]] | None = None,
-) -> None:
-    """Fail closed when an empty projected group has no known PP owner."""
-    if parallel_config.pipeline_parallel_size == 1:
-        return
-    owned = {group_id for group_id, stages in (owner_stages or {}).items() if stages}
-    empty = [
-        index
-        for index, group in enumerate(kv_cache_config.kv_cache_groups)
-        if not group.layer_names and index not in owned
-    ]
-    if empty:
-        raise ValueError(
-            f"Mooncake layerwise PP has empty cache groups without a known PP owner: {empty}. "
-            "Use a partition covering all groups, provide group ownership metadata, or disable layerwise pooling."
-        )
-
-
 def validate_dcp_groups(kv_cache_config: KVCacheConfig) -> None:
     """Reject cache groups that cannot be sharded across DCP ranks."""
     groups: Sequence[KVCacheGroup] = kv_cache_config.kv_cache_groups

@@ -833,6 +833,8 @@ class V41PPCacheHandler(PPDependencyTransport):
                     self.remote_caches[f"{source}_folded"] = DeepseekV41CacheLayer(
                         vllm_config, index_prefix + "_folded", make_folded_index_cache_spec(block_size=block_size)
                     )
+
+        self.mirror_layer_names = tuple(cache.prefix for cache in self.remote_caches.values())
         self.incoming_caches = tuple(spec for source in incoming.cache_sources for spec in cache_specs[source])
         self.outgoing_caches = tuple(spec for source in outgoing.cache_sources for spec in cache_specs[source])
 

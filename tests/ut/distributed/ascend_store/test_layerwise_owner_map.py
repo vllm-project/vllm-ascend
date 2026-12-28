@@ -14,12 +14,18 @@ import torch
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup, KVCacheStage
 
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import MemcacheBackend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import infer_group_block_sizes
 
 
 class TestLayerwiseOwnerMapBinding(unittest.TestCase):
     def test_global_unique_group_uses_its_real_pp_stage(self):
+        for backend, stage_tag in ((MooncakeBackend, "@pp_rank:2@"), (MemcacheBackend, "@pp2@")):
+            with self.subTest(backend=backend.__name__):
+                self._check_owner_keys(backend, stage_tag)
+
+    def _check_owner_keys(self, backend, stage_tag):
         config = self.make_config(4)
         spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.uint8)
         cfg = FullAttentionManager.config()
@@ -49,7 +55,7 @@ class TestLayerwiseOwnerMapBinding(unittest.TestCase):
         for cache in caches:
             sizes = infer_group_block_sizes(8, cache.kv_cache_groups)
             self.assertEqual(sizes, [16, 16])
-            builder = MooncakeBackend.bind_layerwise_keys(
+            builder = backend.bind_layerwise_keys(
                 vllm_config=config,
                 kv_cache_config=cache,
                 model_name="model",
@@ -59,7 +65,7 @@ class TestLayerwiseOwnerMapBinding(unittest.TestCase):
             self.assertEqual(builder.owner_stages, owners)
             keys = builder.make_hit_check_keys(1, "hash", 2)
             self.assertEqual(keys, [builder.make_full_key(1, "hash", head, 2) for head in range(2)])
-            self.assertIn("@pp_rank:2@", keys[0])
+            self.assertIn(stage_tag, keys[0])
             self.assertEqual(len(builder.make_hit_check_keys(0, "hash", 2)), 8)
             lookups.append(keys)
         for keys in lookups[1:]:

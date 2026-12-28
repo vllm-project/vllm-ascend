@@ -438,9 +438,6 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         for remote_pp_rank, pp_metadata in sorted(remote_metadata.metadata_by_pp_rank.items()):
             layer_index_pairs: list[tuple[int, int]] = []
             groups_by_layer_pair: dict[tuple[int, int], list[list[int]]] = {}
-            remote_layer_index_by_name = {
-                layer_name: layer_index for layer_index, layer_name in enumerate(pp_metadata.layer_names)
-            }
             # remote_layer_index -> TP-major/PCP-minor flattened worker ranks
             # that physically own this layer.
             owner_worker_ranks_by_layer_index: list[set[int]] = [set() for _ in pp_metadata.layer_names]
@@ -452,10 +449,12 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                             owner_worker_ranks_by_layer_index[owned_remote_layer_index].add(worker_rank)
 
             for local_layer_index, layer_name in enumerate(self.layer_names):
-                remote_layer_index = remote_layer_index_by_name.get(layer_name)
+                remote_layer_index = pp_metadata.layer_name_to_index.get(layer_name)
                 if remote_layer_index is None:
                     continue
 
+                if local_layer_index in matched_local_layer_indices:
+                    raise ValueError(f"Mooncake duplicate PP source for {layer_name!r} on PP {remote_pp_rank}")
                 layer_pair = (local_layer_index, remote_layer_index)
                 layer_index_pairs.append(layer_pair)
                 matched_local_layer_indices.add(local_layer_index)

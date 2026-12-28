@@ -337,6 +337,8 @@ class TestMooncakeWorkerSessionPreparation(unittest.TestCase):
         worker.independent_layers = []
         worker.page_size_bytes = 60
         worker.group_block_len = {0: [10, 20, 30]}
+        worker.group_num_layers = {0: 3}
+        worker.use_layerwise_transfer = False
         worker.use_eagle = False
         worker._put_started_keys = set()
         worker._put_started_keys_lock = threading.Lock()

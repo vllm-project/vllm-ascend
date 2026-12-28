@@ -32,9 +32,10 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
     MemoryLocation,
     buffer_arrays,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
     get_sharded_mamba_group_ids,
     infer_group_block_sizes,
+    resolve_pp_group_owners,
 )
 
 _MEMCACHE_PROTOCOL_KEY = "ock.mmc.local_service.protocol"
@@ -356,6 +357,7 @@ class MemcacheBackend(Backend):
             dcp_sharded_group_ids=set(range(num_groups)) - pcp_sharded_group_ids if separate_dcp_shards else None,
             # Old objects may contain overwritten shards; never reuse them.
             namespace=namespace,
+            owner_stages=resolve_pp_group_owners(kv_cache_config, parallel),
         )
 
     def __init__(
