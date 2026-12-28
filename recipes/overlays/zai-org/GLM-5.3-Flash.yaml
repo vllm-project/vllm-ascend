@@ -1248,6 +1248,7 @@ presets:
         name: glm53-flash-950dt
         shm_size: 1g
         volumes:
+          - /etc/hccn.conf:/etc/hccn.conf:ro
           - ${MODEL_PATH}:${MODEL_PATH}:ro
           - ${MEMCACHE_CONFIG_DIR}:${MEMCACHE_CONFIG_DIR}
         passthrough_env: [MODEL_PATH, MEMCACHE_CONFIG_DIR]
