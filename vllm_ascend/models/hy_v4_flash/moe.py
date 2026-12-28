@@ -26,7 +26,7 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8Dyna
 
 from .attention_backend import get_flash_attention_metadata
 from .config import uses_prefill_ops
-from .latent_moe import LatentMoELayer, select_size
+from .latent_moe import LatentMoELayer
 
 ROUTER_TILE_ROWS = 64
 
@@ -195,16 +195,14 @@ class AscendFlashMoE(HYV4FlashMoE):
             _use_clamped_experts(routed)
 
     def forward(self, hidden_states):
-        if (
-            self.latent_moe is not None
-            and (capacity := select_size(self.latent_moe.runtime.sizes, _EXTRA_CTX.max_tokens_across_dp)) is not None
-        ):
+        if self.latent_moe is not None:
             flat = hidden_states.reshape(-1, hidden_states.shape[-1])
             logits = self.gate(flat)[0] if flat.shape[0] else None
-            # LatentMoE includes both projections, the shared expert and the final RMSNorm.
-            return self.latent_moe.forward(flat, logits, self.expert_bias, self._router_scale, capacity).view_as(
-                hidden_states
+            # Captured and eager forwards share the same packed weights.
+            result = self.latent_moe.forward(
+                flat, logits, self.expert_bias, self._router_scale, _EXTRA_CTX.max_tokens_across_dp
             )
+            return result.view_as(hidden_states)
 
         if (
             not is_decode_batch(get_flash_attention_metadata(self.metadata_layer_name))

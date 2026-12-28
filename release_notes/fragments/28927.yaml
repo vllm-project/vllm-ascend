@@ -2,8 +2,9 @@ pr: 28927
 entries:
   - category: feature
     text: >-
-      HY4-Flash W4A8_MXFP decode on a single Ascend 950 node
-      can now use experimental CatCCOS LatentMoE across the configured decode ACLGraph sizes.
-      Install the CatCCOS LatentMoE source and set `enable_catccos_latent_moe`
-      to `true` in `--additional-config` on the decode instance.
-      The option is off by default, follows the expert parallel group size and retains both weight layouts in NPU memory.
+      HY4-Flash W4A8_MXFP decode on a single Ascend 950 node can now use
+      experimental CatCCOS LatentMoE with one expert weight layout for both
+      ACLGraph and eager execution. Batches larger than the largest kernel
+      run in chunks. To opt in, install the CatCCOS LatentMoE source and
+      set `enable_catccos_latent_moe` to `true` in `--additional-config`
+      on the decode instance.

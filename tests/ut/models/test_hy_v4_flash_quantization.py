@@ -296,26 +296,100 @@ class TestModelOwnedQuantization(TestCase):
 
 
 @pytest.mark.parametrize(
-    "tokens, expected", [(None, None), (0, None), (1, 6), (6, 6), (7, 24), (24, 24), (49, 96), (96, 96), (97, None)]
+    "tokens,local,expected",
+    [
+        (None, 7, [24]),
+        (0, 0, []),
+        (1, 1, [6]),
+        (6, 6, [6]),
+        (7, 7, [24]),
+        (24, 9, [24]),
+        (49, 49, [96]),
+        (96, 96, [96]),
+        (97, 97, [96, 6]),
+        (193, 7, [96, 96, 6]),
+        (192, 0, [96, 96]),
+        (513, 513, [96] * 6),
+    ],
 )
-def test_latent_moe_dispatch_uses_dp_max(monkeypatch, tokens, expected):
+def test_latent_moe_dispatch_uses_dp_max(monkeypatch, tokens, local, expected):
     from vllm_ascend.models.hy_v4_flash import moe
 
     monkeypatch.setattr(moe, "_EXTRA_CTX", SimpleNamespace(max_tokens_across_dp=tokens))
-    monkeypatch.setattr(moe, "get_flash_attention_metadata", lambda _: None)
-    monkeypatch.setattr(moe, "is_decode_batch", lambda _: False)
-    monkeypatch.setattr(moe.HYV4FlashMoE, "forward", lambda self, x: x)
+    monkeypatch.setattr(moe.HYV4FlashMoE, "forward", lambda *args: pytest.fail("unexpected native MoE"))
     layer = object.__new__(moe.AscendFlashMoE)
     torch.nn.Module.__init__(layer)
-    layer.gate = lambda x: (x, None)
-    layer.latent_moe = SimpleNamespace(
-        runtime=SimpleNamespace(sizes=(6, 24, 96)), forward=lambda x, logits, bias, scale, capacity: x * capacity
-    )
+    layer.gate = lambda x: (x + 1, None)
+    runtime = SimpleNamespace(sizes=(6, 24, 96), world=1)
+    layer.latent_moe = moe.LatentMoELayer(runtime, {}, {})
+    calls = []
+
+    def launch(x, logits, bias, scale, capacity):
+        assert len(x) <= capacity
+        if x.numel():
+            torch.testing.assert_close(logits, x + 1)
+        calls.append(capacity)
+        return x + 2
+
+    monkeypatch.setattr(layer.latent_moe, "_launch", launch)
     layer.expert_bias = None
     layer._router_scale = 3.998
-    x = torch.ones(1, 1, 4)
-    result = layer(x)
-    torch.testing.assert_close(result, x * (expected or 1.0))
+    x = torch.arange(local * 4, dtype=torch.float32).reshape(1, local, 4)
+    torch.testing.assert_close(layer(x), x + 2)
+    assert calls == expected
+
+
+def test_latent_moe_workspace_bound():
+    from vllm_ascend.models.hy_v4_flash.latent_moe import _program_sizes
+
+    layout = SimpleNamespace(max_output=8 * 16, intermediate=1536)
+    sizes = _program_sizes((6, 96, 8192, 16384), layout)
+    assert sizes[:2] == (6, 96)
+    assert len(sizes) == 3
+    assert sizes[-1] * 128 * 3072 < 2**31 <= (sizes[-1] + 1) * 128 * 3072
+
+
+def test_latent_moe_owns_only_packed_storage():
+    from vllm_ascend.models.hy_v4_flash.latent_moe import install_weights
+
+    def module(*names):
+        m = torch.nn.Module()
+        m.quant_method = object()
+        for name in names:
+            m.register_parameter(name, torch.nn.Parameter(torch.ones(2), requires_grad=False))
+        return m
+
+    routed = module("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale")
+    shared = SimpleNamespace(gate_up_proj=module("weight", "weight_scale"), down_proj=module("weight", "weight_scale"))
+    moe = SimpleNamespace(
+        experts=SimpleNamespace(routed_experts=routed),
+        shared_experts=shared,
+        gate=module("weight"),
+        routed_expert_down_proj=module("weight"),
+        routed_expert_up_proj=module("weight"),
+        combine_output_norm=module("weight"),
+    )
+    names = (
+        "weights",
+        "weight_scales",
+        "weight2",
+        "weight_scales2",
+        "shared_weight1",
+        "shared_scale1",
+        "shared_weight2",
+        "shared_scale2",
+        "down_weight",
+        "up_weight",
+        "norm_weight",
+    )
+    packed = {name: torch.full((3,), i, dtype=torch.uint8) for i, name in enumerate(names)}
+    modules = [routed, shared.gate_up_proj, shared.down_proj, moe.routed_expert_down_proj, moe.routed_expert_up_proj]
+    params = [p for m in [*modules, moe.combine_output_norm] for p in m.parameters()]
+    install_weights(moe, packed)
+    assert all(m.quant_method is None for m in modules)
+    assert moe.gate.quant_method is not None
+    for param, name in zip(params, names, strict=True):
+        assert param.data_ptr() == packed[name].data_ptr()
 
 
 @pytest.mark.parametrize("world", [1, 2, 4, 8])
@@ -379,7 +453,7 @@ def test_latent_moe_padding_and_output_lifetime(monkeypatch):
         dummy=dummy,
         artifact=lambda block_num: tensors["output"].copy_(tensors["x"]),
     )
-    runtime = SimpleNamespace(programs={rows: program}, workers=32)
+    runtime = SimpleNamespace(programs={rows: program}, workers=32, sizes=(rows,))
     layer = dsl.LatentMoELayer(runtime, {}, {rows: ()})
     probs = torch.full((1, k), 1 / k)
     ids = dummy.flip(0).unsqueeze(0)

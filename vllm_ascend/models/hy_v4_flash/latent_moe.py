@@ -24,8 +24,9 @@ def decode_sizes(vc) -> tuple[int, ...]:
     cc = vc.compilation_config
     query = vc.uniform_decode_query_len
     scheduler = vc.scheduler_config
+    eager_size = min(scheduler.max_num_batched_tokens, scheduler.max_num_seqs * query)
     if cc.cudagraph_mode == CUDAGraphMode.NONE:
-        return (min(scheduler.max_num_batched_tokens, scheduler.max_num_seqs * query),)
+        return (eager_size,)
     if vc.speculative_config and vc.speculative_config.enable_adaptive_verification:
         sizes = set(vc.get_varlen_decode_cudagraph_token_sizes(query))
     else:
@@ -34,17 +35,14 @@ def decode_sizes(vc) -> tuple[int, ...]:
             cc.decode_cudagraph_capture_request_sizes or [], limits, decode_cudagraph_capture_max_tokens(cc)
         )
         sizes = {n * q for n, q in shapes}
-    if not sizes:
-        raise ValueError("CatCCOS LatentMoE requires at least one decode graph size")
-    return tuple(sorted(sizes))
+    return tuple(sorted(sizes)) or (eager_size,)
 
 
-def select_size(sizes: tuple[int, ...], max_tokens: int | None) -> int | None:
-    # All EP ranks must select the same kernel and symmetric windows.
-    if max_tokens is None or max_tokens <= 0:
-        return None
-    index = bisect_left(sizes, max_tokens)
-    return sizes[index] if index < len(sizes) else None
+def _program_sizes(sizes, layout):
+    # CatCCOS addresses the worst-case GMM1 gate/up output with signed int32
+    # indices. Larger graphs use multiple launches of a legal specialization.
+    limit = torch.iinfo(torch.int32).max // (layout.max_output * 2 * layout.intermediate)
+    return tuple(sorted({min(n, limit) for n in sizes}))
 
 
 def validate_config(vc, cfg):
@@ -121,11 +119,40 @@ def pack_layer(layout, moe):
         *_routed_weights(layout.gmm2, routed.w2_weight, routed.w2_weight_scale),
         _shared_weights(shared.gate_up_proj),
         _shared_weights(shared.down_proj),
-        down_weight=moe.routed_expert_down_proj.weight.detach().cpu(),
-        up_weight=moe.routed_expert_up_proj.weight.detach().cpu(),
-        norm_weight=moe.combine_output_norm.weight.detach().cpu(),
+        down_weight=moe.routed_expert_down_proj.weight.detach(),
+        up_weight=moe.routed_expert_up_proj.weight.detach(),
+        norm_weight=moe.combine_output_norm.weight.detach(),
     )
     return {name: value.to("npu") for name, value in packed.named_tensors()}
+
+
+def install_weights(moe, weights):
+    """Transfer each parameter to the storage used by all DSL launch arguments."""
+    routed = moe.experts.routed_experts
+    shared = moe.shared_experts
+    # Keep the parameters registered and update the original leaves in place:
+    # the runner and static forward context can both reference those leaves.
+    routed.w13_weight.data = weights["weights"]
+    routed.w13_weight_scale.data = weights["weight_scales"]
+    routed.w2_weight.data = weights["weight2"]
+    routed.w2_weight_scale.data = weights["weight_scales2"]
+    shared.gate_up_proj.weight.data = weights["shared_weight1"]
+    shared.gate_up_proj.weight_scale.data = weights["shared_scale1"]
+    shared.down_proj.weight.data = weights["shared_weight2"]
+    shared.down_proj.weight_scale.data = weights["shared_scale2"]
+    moe.routed_expert_down_proj.weight.data = weights["down_weight"]
+    moe.routed_expert_up_proj.weight.data = weights["up_weight"]
+    moe.combine_output_norm.weight.data = weights["norm_weight"]
+    # vLLM runs quantization post-processing after checkpoint verification.
+    # These projections have their final layout already. The router is untouched.
+    for module in (
+        routed,
+        shared.gate_up_proj,
+        shared.down_proj,
+        moe.routed_expert_down_proj,
+        moe.routed_expert_up_proj,
+    ):
+        module.quant_method = None
 
 
 def _ep_topology(group, dp_size: int) -> tuple[int, int]:
@@ -143,6 +170,8 @@ class LatentMoERuntime:
     def __init__(self, group, cache_dir: Path, sizes: tuple[int, ...], dp_size: int):
         world, rank = _ep_topology(group, dp_size)
         self.rank = rank
+        self.group = group
+        self.world = world
         try:
             import shmem
             from catccos import _bc_compile
@@ -160,6 +189,7 @@ class LatentMoERuntime:
         device = torch.npu.current_device()
         self.workers = launcher.get_block_num(-1, device)
         # The kernel's HY4 layout defines the supported EP sizes and local expert count.
+        sizes = _program_sizes(sizes, hy4_flash_layout(1, workers=self.workers, world=world))
         layouts = {n: hy4_flash_layout(n, workers=self.workers, world=world) for n in sizes}
         # CatCCOS resolves SHMEM bitcode in the active Catlass cache. Build
         # it once in the same rank-local directory used for every specialization.
@@ -280,7 +310,33 @@ class LatentMoELayer:
         self.weights = weights
         self.args = args
 
-    def forward(self, x, logits, bias, scale, capacity):
+    def forward(self, x, logits, bias, scale, max_tokens):
+        runtime = self.runtime
+        if max_tokens is None:
+            # A direct eager caller may have no forward metadata.
+            count = torch.tensor(x.shape[0], device="cpu")
+            if runtime.world > 1:
+                dist.all_reduce(count, op=dist.ReduceOp.MAX, group=runtime.group)
+            max_tokens = int(count)
+        if max_tokens < x.shape[0]:
+            raise ValueError("LatentMoE received a DP maximum below the local token count")
+        if not max_tokens:
+            return x
+        sizes = runtime.sizes
+        if max_tokens <= sizes[-1]:
+            return self._launch(x, logits, bias, scale, sizes[bisect_left(sizes, max_tokens)])
+
+        # Drive every rank from the same global row count, even when its
+        # local shard is exhausted. Preserve the full-batch gate projection.
+        parts = []
+        for start in range(0, max_tokens, sizes[-1]):
+            end = min(start + sizes[-1], max_tokens)
+            capacity = sizes[bisect_left(sizes, end - start)]
+            scores = logits[start:end] if logits is not None else None
+            parts.append(self._launch(x[start:end], scores, bias, scale, capacity))
+        return torch.cat(parts, dim=0)
+
+    def _launch(self, x, logits, bias, scale, capacity):
         size = x.shape[0]
         program = self.runtime.programs[capacity]
         tensors = program.tensors

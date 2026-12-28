@@ -621,8 +621,14 @@ CatCCOS supports groups of 1, 2, 4 or 8 ranks. Set the data parallel size to
 the number of ranks and enable expert parallelism for multi-rank deployments.
 Each rank holds a contiguous shard of the 512 routed experts and a full copy
 of the shared expert. A single rank needs no EP communication but still uses
-SHMEM. Smaller groups increase the per-rank weight footprint, so check that
-the full model fits with both weight layouts before allocating the KV cache.
+SHMEM. Smaller groups increase the per-rank weight footprint. Check that
+the full model fits before sizing the KV cache.
+
+The option selects the DSL for both ACLGraph and eager execution. During
+checkpoint loading each MoE layer replaces its planar weights with the packed
+DSL layout. This uses temporary memory while packing a layer. The model keeps
+one expert layout across all sizes. Disable the option and restart the worker
+to use the standard MoE implementation.
 
 This experimental option requires the [CatCCOS LatentMoE source](https://gitcode.com/cann/catccos/pull/388)
 at commit `8b612649b156204b37d724adf5bb1499ce7dda30`.
@@ -637,15 +643,18 @@ token limits. Adaptive verification uses the variable-length decode grid. In eag
 mode the single capacity is the smaller of the scheduler token budget and the
 maximum request count times the decode query length.
 
-The maximum token count across DP ranks selects the smallest fitting kernel.
-For example, with 6, 24 and 96 token graphs, a maximum of 25 selects 96 on
-every rank. Shorter inputs are zero-padded. Above the largest size the model
-uses the standard MoE path.
+Workers coordinate the maximum token count across DP ranks. Large batches
+run as consecutive chunks using the largest compiled kernel and the smallest
+fitting kernel for the last chunk. For example, with 6 and 48 token kernels,
+a maximum of 97 rows runs as 48, 48 and 1 row padded to 6. Every rank
+participates in all three launches, including ranks with no local rows.
+This also covers profiling, graph warmup and batches without a matching graph.
+Graph sizes beyond the kernel's indexing limit use the same chunking rule.
 
 The first load builds SHMEM bitcode and kernels in a Catlass cache keyed by EP size, rank and worker count
 under `VLLM_CACHE_ROOT/catccos_latent_moe`. Layers reuse compiled kernels.
 Each layer packs weights once across all sizes. Large local intermediate buffers
 are shared across sizes. Each size keeps separate communication windows and
 synchronization state. More sizes increase startup time and memory usage.
-Budget for both weight layouts and at least 256 MiB of SHMEM per worker
-before sizing the KV cache.
+Budget for at least 256 MiB of SHMEM per worker in addition to the kernel
+workspace and packed weights.

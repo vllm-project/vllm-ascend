@@ -509,7 +509,7 @@ class AscendHYV4FlashModel(HYV4FlashModel):
         from vllm.distributed import get_ep_group
         from vllm.envs import VLLM_CACHE_ROOT
 
-        from .latent_moe import LatentMoERuntime
+        from .latent_moe import LatentMoERuntime, install_weights
 
         # Weight streams may be interleaved. Pack once after the complete
         # checkpoint audit, before ModelSlim transforms the planar weights.
@@ -524,6 +524,7 @@ class AscendHYV4FlashModel(HYV4FlashModel):
         )
         for moe in layers:
             moe.latent_moe = runtime.bind(moe)
+            install_weights(moe, moe.latent_moe.weights)
 
     def load_weights(self, weights):
         if self.pipeline_parallel:
