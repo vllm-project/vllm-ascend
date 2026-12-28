@@ -1956,7 +1956,6 @@ class TestAscendSFATurboQuantLatentCache(TestBase):
         self.assertTrue(torch.equal(result, torch.zeros(2, 4)))
 
 
-
 def test_mask_unwritten_query_rows_only_rewrites_invalid_rows():
     # Production rows are 3-D [tokens, heads, dim]; a 2-D input broadcasts the
     # [rows, 1, 1] mask into an extra dimension.

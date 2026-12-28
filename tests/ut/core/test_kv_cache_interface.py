@@ -22,7 +22,6 @@ from vllm_ascend.core import kv_cache_dtype_handlers as _kv_cache_dtype_handlers
 from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
     KVCacheGroupSpec,
-    KVCacheSpecRegistry,
     UniformTypeKVCacheSpecs,
     is_kv_cache_spec_uniform,
     legacy_manager_config,
