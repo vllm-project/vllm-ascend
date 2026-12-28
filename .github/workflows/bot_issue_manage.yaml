@@ -18,7 +18,11 @@ jobs:
       startsWith(github.event.issue.title, '[Usage]') ||
       startsWith(github.event.issue.title, '[Doc]') ||
       startsWith(github.event.issue.title, '[Misc]') ||
-      startsWith(github.event.issue.title, '[RFC]')
+      startsWith(github.event.issue.title, '[RFC]') ||
+      startsWith(github.event.issue.title, '[Feature]') ||
+      startsWith(github.event.issue.title, '[New Model]') ||
+      startsWith(github.event.issue.title, '[Performance]') ||
+      startsWith(github.event.issue.title, '[Perf]')
     steps:
     - uses: github/issue-labeler@v3.4
       with:
