@@ -66,6 +66,11 @@ def _normalize_encoder_schedule_result(
 @dataclass
 class RecomputeSchedulerConfig(SchedulerConfig):
     scheduler_cls: str | type[object] = "vllm_ascend.core.recompute_scheduler.RecomputeScheduler"
+    # Internal release-branch fields. They are populated only in the PD decode
+    # engine process when graph-only fine-grained TP needs verification rows
+    # past the public context limit. The public model limit is unchanged.
+    public_max_model_len: int | None = None
+    decode_verification_capacity: int | None = None
 
     @classmethod
     def initialize_from_config(cls, vllm_config: VllmConfig):
@@ -106,6 +111,19 @@ class RecomputeScheduler(Scheduler):
     """
 
     prefill_capacity_bound: bool
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        capacity = getattr(self.scheduler_config, "decode_verification_capacity", None)
+        public_limit = getattr(self.scheduler_config, "public_max_model_len", None)
+        if capacity is not None and public_limit is not None:
+            # The KV manager was constructed with the internal storage limit.
+            # Stopping and request admission stay at the public context limit;
+            # only decode verification may use the extra rows.
+            self.verification_capacity = int(capacity)
+            self.max_model_len = int(public_limit)
+        else:
+            self.verification_capacity = self.max_model_len
 
     def _allocate_encoder_inputs(self, request: Request, input_ids: list[int], duplicate_input_ids: list[int]) -> None:
         allocate = getattr(super(), "_allocate_encoder_inputs", None)
@@ -280,7 +298,7 @@ class RecomputeScheduler(Scheduler):
                 # tokens, so that we can be sure no further steps are needed even if
                 # they are all rejected.
                 and request.num_computed_tokens + 2 - request.num_output_placeholders
-                >= request.num_prompt_tokens + request.max_tokens
+                >= min(request.num_prompt_tokens + request.max_tokens, self.max_model_len)
             ):
                 # Async scheduling: Avoid scheduling an extra step when we are sure that
                 # the previous step has reached request.max_tokens. We don't schedule
@@ -322,7 +340,7 @@ class RecomputeScheduler(Scheduler):
             # This is necessary when using spec decoding.
             num_new_tokens = min(
                 num_new_tokens,
-                self.max_model_len - request.num_computed_tokens - self.num_sampled_tokens_per_step,
+                self.verification_capacity - request.num_computed_tokens - self.num_sampled_tokens_per_step,
             )
 
             # Apply Mamba alignment before encoder caps.
@@ -655,7 +673,7 @@ class RecomputeScheduler(Scheduler):
                         # Pad only when there is room for the sampled token(s).
                         if (
                             num_computed_tokens + padded_num_tokens + self.num_sampled_tokens_per_step
-                            <= self.max_model_len
+                            <= self.verification_capacity
                         ):
                             if padded_num_tokens > request_token_budget:
                                 # Prefer to not schedule than schedule un-padded.

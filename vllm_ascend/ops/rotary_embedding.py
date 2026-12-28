@@ -65,6 +65,19 @@ _cos_slice: torch.Tensor = None
 _sin_slice: torch.Tensor = None
 
 
+def clamp_rope_positions(positions: torch.Tensor, table_rows: int) -> torch.Tensor:
+    """Keep a verification-only tail row inside the model's declared table.
+
+    Tail verification rows are never delivered. Using the last declared RoPE
+    row keeps the declared positional limit (and its scaling frequencies)
+    authoritative while still allowing attention metadata to use the real
+    sequence position for causal ordering and KV addressing.
+    """
+    if table_rows <= 0:
+        return positions
+    return positions.clamp(max=table_rows - 1)
+
+
 def set_cos_and_sin(vllm_config, max_num_reqs, decode_token_per_req, dtype, device):
     global _cos_mla
     global _sin_mla
@@ -120,6 +133,7 @@ def get_cos_and_sin_mla(positions, use_cache=False, *, use_rope=True):
         # gather from the strided per-half views would make aclnnIndex
         # materialize the whole cache table on every lookup; the flat base is
         # contiguous, so this is a plain row copy.
+        positions = clamp_rope_positions(positions, _cos_sin_flat.shape[0] // 2)
         even_positions = positions * 2
         cos = _cos_sin_flat[even_positions]
         sin = _cos_sin_flat[even_positions + 1]
@@ -127,6 +141,7 @@ def get_cos_and_sin_mla(positions, use_cache=False, *, use_rope=True):
         # Contiguous registration (AscendDeepseekScalingRotaryEmbedding):
         # the per-half tables are already contiguous, so indexing them
         # directly is a plain row gather with no materialization.
+        positions = clamp_rope_positions(positions, _cos_cache.shape[0])
         cos = _cos_cache[positions]
         sin = _sin_cache[positions]
     cos = cos.unsqueeze(1).unsqueeze(2)
@@ -167,6 +182,8 @@ def try_gather_mla_rope_into(positions: torch.Tensor, cos: torch.Tensor, sin: to
         or cos_table.shape[1:] != (cos.shape[-1],)
     ):
         return False
+    table_rows = cos_table.shape[0] if flat is None else cos_table.shape[0] // 2
+    positions = clamp_rope_positions(positions, table_rows)
     cos_rows = positions if flat is None else positions * 2
     sin_rows = positions if flat is None else cos_rows + 1
     torch.index_select(cos_table, 0, cos_rows, out=cos.flatten(1))
@@ -248,6 +265,7 @@ def update_cos_sin(positions):
     if _cos_sin_cache is None or _cos is None or _sin is None:
         return
 
+    positions = clamp_rope_positions(positions, _cos_sin_cache.shape[0])
     num_tokens = positions.size(0)
     _cos[:, :num_tokens] = (
         _cos_sin_cache.index_select(0, positions).view(num_tokens, 2, -1).repeat(1, 1, 2).chunk(2, dim=-2)[0]
@@ -274,6 +292,7 @@ def rope_forward_oot(
     offsets: torch.Tensor | None = None,
     out_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    positions = clamp_rope_positions(positions, cos_sin_cache.shape[0])
     if out_dtype == torch.float8_e4m3fn and key is None:
         raise ValueError("float8_e4m3fn RoPE output requires a key tensor")
     query_shape, key_shape = query.shape, key.shape
@@ -689,7 +708,8 @@ class AscendMRotaryEmbedding(MRotaryEmbedding):
         self.cos = None
         self.sin = None
         if self.cos is None and self.sin is None:
-            cos_sin = self.cos_sin_cache[positions]  # type: ignore
+            safe_positions = clamp_rope_positions(positions, self.cos_sin_cache.shape[0])
+            cos_sin = self.cos_sin_cache[safe_positions]  # type: ignore
             cos, sin = cos_sin.chunk(2, dim=-1)
             self.cos = cos.contiguous()
             self.sin = sin.contiguous()

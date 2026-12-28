@@ -10,6 +10,7 @@ from vllm.config import VllmConfig
 from vllm.platforms import current_platform
 
 
+
 class RopeGlobalState:
     def __init__(self):
         self.full_rope_cache: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
@@ -110,6 +111,8 @@ def get_cos_and_sin_dsa(
     draft_index: int | None = None,
     layer_names: str | Iterable[str] | None = None,
 ):
+    from vllm_ascend.ops.rotary_embedding import clamp_rope_positions
+
     if isinstance(positions, torch.Tensor):
         pos_map = {"default": positions}
     else:
@@ -135,6 +138,7 @@ def get_cos_and_sin_dsa(
         if config_key not in _ROPE_STATE.full_rope_cache:
             continue
         full_rope_cos, full_rope_sin = _ROPE_STATE.full_rope_cache[config_key]
+        table_rows = full_rope_cos.shape[0]
 
         batch_result[config_key] = {}
 
@@ -152,6 +156,7 @@ def get_cos_and_sin_dsa(
                 if group_buffers is None:
                     continue
 
+                pos_tensor = clamp_rope_positions(pos_tensor, table_rows)
                 buf_cos, buf_sin = group_buffers
                 num_tokens = pos_tensor.size(0)
 
@@ -182,6 +187,7 @@ def get_cos_and_sin_dsa(
                         buf_sin[draft_index - 1][:num_tokens],
                     )
             else:
+                pos_tensor = clamp_rope_positions(pos_tensor, table_rows)
                 curr_cos = full_rope_cos[pos_tensor]
                 curr_sin = full_rope_sin[pos_tensor]
                 batch_result[config_key][group_name] = (curr_cos, curr_sin)
