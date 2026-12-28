@@ -1,0 +1,82 @@
+name: Merge queue CPU checks
+
+on:
+  merge_group:
+    types: [checks_requested]
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  check:
+    runs-on: linux-cpu-8
+    timeout-minutes: 15
+    container:
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lint-main
+    defaults:
+      run:
+        shell: bash
+    env:
+      BASE_SHA: ${{ github.event.merge_group.base_sha }}
+    outputs:
+      vllm: ${{ steps.pin.outputs.vllm }}
+      has_ut: ${{ steps.select.outputs.has_ut }}
+      groups: ${{ steps.select.outputs.ut_test_groups }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: pin
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          vllm=$(cat .github/vllm-main-verified.commit)
+          [[ "$vllm" =~ ^[0-9a-f]{40}$ ]]
+          echo "vllm=$vllm" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+        with:
+          repository: vllm-project/vllm
+          ref: ${{ steps.pin.outputs.vllm }}
+          path: vllm-empty
+          persist-credentials: false
+      - name: Check changed Python files and type-check the merged tree
+        run: |
+          python3 -m pip install --no-deps 'ruff==0.14.0' 'msgspec==0.22.0' pyyaml regex
+          git diff --no-renames --name-only --diff-filter=AM -z "$BASE_SHA" HEAD -- '*.py' '*.pyi' > "$RUNNER_TEMP/paths"
+          xargs -0 -r ruff check --output-format github -- < "$RUNNER_TEMP/paths"
+          xargs -0 -r ruff format --check -- < "$RUNNER_TEMP/paths"
+          PYTHONPATH="$GITHUB_WORKSPACE/vllm-empty:${PYTHONPATH:-}" python3 .github/workflows/scripts/run_mypy_parallel.py
+      - name: Select CPU tests for the combined diff
+        id: select
+        run: |
+          git diff --no-renames --name-only -z "$BASE_SHA" HEAD |
+            python3 .github/workflows/scripts/select_merge_group_ut.py > "$RUNNER_TEMP/ut.txt"
+          python3 .github/workflows/scripts/select_tests.py --test-list-file "$RUNNER_TEMP/ut.txt" --separate-cpu-ut
+
+  unit-test:
+    needs: check
+    if: needs.check.outputs.has_ut == 'true'
+    uses: ./.github/workflows/_selected_tests.yaml
+    with:
+      vllm: ${{ needs.check.outputs.vllm }}
+      ref: ${{ github.sha }}
+      test_groups: ${{ needs.check.outputs.groups }}
+
+  # PR checks, including any required NPU suites, run before enqueue.
+  ci-gate:
+    needs: [check, unit-test]
+    if: always()
+    runs-on: linux-cpu-1
+    steps:
+      - name: Require all selected checks to pass
+        env:
+          HAS_UT: ${{ needs.check.outputs.has_ut }}
+          UT_RESULT: ${{ needs.unit-test.result }}
+        run: |
+          test "${{ needs.check.result }}" = success
+          case "$HAS_UT:$UT_RESULT" in
+            true:success|false:skipped) exit 0 ;;
+            *) exit 1 ;;
+          esac
