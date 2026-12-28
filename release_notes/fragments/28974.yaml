@@ -1,0 +1,9 @@
+pr: 28974
+entries:
+  - category: bugfix
+    text: >-
+      Long hidden-state exports can exhaust NPU memory or fail to allocate a
+      full pinned host tensor. Select `AscendHiddenStatesConnector` in
+      `--kv-transfer-config` to stage the export in chunks. Each writer uses
+      up to 512 MiB of pinned buffers and still needs pageable host memory for
+      the full output.
