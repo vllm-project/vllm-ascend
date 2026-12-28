@@ -263,6 +263,35 @@ def expand_minimax_m3_params(name: str, shape: tuple[int, ...]) -> list[tuple[st
     return expand_fused_expert_params(name, shape)
 
 
+def build_glm53_flash_meta_model(config: Any) -> torch.nn.Module:
+    # Transformers exposes the text backbone without an AutoModelForCausalLM entry.
+    from transformers import Glm5NextTextModel
+
+    model = torch.nn.Module()
+    model.model = Glm5NextTextModel(config)
+    model.lm_head = torch.nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+    for layer in model.model.layers:
+        attn = layer.self_attn
+        if hasattr(attn, "conv1d"):
+            # HF fuses the KDA convolution; checkpoint loaders expect q/k/v.
+            for projection, weight in zip(("q", "k", "v"), attn.conv1d.weight.chunk(3, dim=0)):
+                conv = torch.nn.Module()
+                conv.register_parameter("weight", torch.nn.Parameter(weight))
+                setattr(attn, f"{projection}_conv1d", conv)
+            del attn.conv1d
+    return model
+
+
+def glm53_flash_checkpoint_name(name: str) -> str:
+    for source, target in (
+        (".attn_hc.", ".hc_attn_"),
+        (".ffn_hc.", ".hc_ffn_"),
+        (".forget_gate.", "."),
+    ):
+        name = name.replace(source, target)
+    return name
+
+
 def _kimi_k3_attention_shapes(config: Any, layer: int, attention: str) -> Iterator[tuple[str, tuple[int, ...]]]:
     hidden = config.hidden_size
     linear = config.linear_attn_config

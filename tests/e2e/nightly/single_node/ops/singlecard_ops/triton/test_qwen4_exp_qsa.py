@@ -46,7 +46,6 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa import (
     store_qsa_mxfp8_kv,
 )
 from vllm_ascend.ops.triton.qwen4_exp.qsa_hisparse import expand_qsa_decode_indices
-from vllm_ascend.utils import vllm_version_is
 
 pytestmark = pytest.mark.skipif(not HAS_TRITON, reason="Triton is not available")
 requires_a5 = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5")
@@ -143,11 +142,11 @@ def test_qsa_indexer_fp8_rounding(tokens, heads):
 @requires_a5
 @pytest.mark.parametrize(("heads", "hnd"), [(1, False), (1, True), (2, False), (2, True)])
 def test_qsa_mxfp8_store_across_pages(heads, hnd):
-    # Keep different K/V page pitches and check untouched padding as well.
+    # Keep different K/V/scale page pitches and check untouched padding as well.
     rows = [torch.randint(1, 255, (4, heads, width), dtype=torch.uint8) for width in (256, 256, 8)]
     backing = [
         torch.zeros((2, size, heads, width), dtype=torch.uint8, device="npu")
-        for size, width in ((129, 256), (130, 256), (128, 8))
+        for size, width in ((129, 256), (130, 256), (131, 8))
     ]
     axes = (heads, 128) if hnd else (128, heads)
     caches = [x[:, :128].view(2, *axes, x.shape[-1]) for x in backing]
@@ -312,11 +311,11 @@ def test_qsa_decode_across_residency_changes():
         indexer=SimpleNamespace(token_topk=groups * GBSA_COMPRESS_RATIO),
         num_kv_heads=1,
     )
-    resolve = cache.swap_in if vllm_version_is("0.35.0") else cache.resolve_residency
+    resolve = cache.resolve_residency
     for block, resident in ((1, True), (0, False), (2, True)):
         update = SimpleNamespace(pages=[0], block_ids=([block],))
         update_hisparse_residency(residency, {"r": update}, ["r"], states)
-        cache.all_context_pages_resident = cache.all_context_pages_on_device = resident
+        cache.all_context_pages_on_device = resident
         packed.fill_(float("nan"))
         if resident:
             packed[block].copy_(host[1])

@@ -1,3 +1,4 @@
+import copy
 import math
 from dataclasses import replace
 from typing import Any, Literal, get_args
@@ -273,5 +274,34 @@ def _install_qwen4_exp_speculative_patch() -> None:
     )
 
 
-if vllm_version_is("0.35.0"):
+_DRAFT_AUX_HIDDEN_STATE_OVERRIDE_KEY = "aux_hidden_state"
+_SELECT_DRAFT_HF_OVERRIDES_PATCH_MARK = "_ascend_select_draft_hf_overrides_patch"
+
+
+def _install_draft_aux_hidden_state_forwarding() -> None:
+    """Forward ``aux_hidden_state`` to the draft on v0.36.0.
+
+    v0.36.0's ``_select_draft_hf_overrides`` keeps only RoPE keys, so a DFlash2
+    checkpoint that selects its aux tap through ``--hf-overrides`` never sees
+    the value. Pinned main forwards the key as part of vllm-project/vllm#72364;
+    mirror only that forwarding here and leave every other key upstream-owned.
+    """
+
+    current = SpeculativeConfig._select_draft_hf_overrides
+    if getattr(current, _SELECT_DRAFT_HF_OVERRIDES_PATCH_MARK, False):
+        return
+
+    def _ascend_select_draft_hf_overrides(overrides, _upstream=current):
+        selected = _upstream(overrides)
+        value = overrides.get(_DRAFT_AUX_HIDDEN_STATE_OVERRIDE_KEY)
+        if value is not None:
+            selected[_DRAFT_AUX_HIDDEN_STATE_OVERRIDE_KEY] = copy.deepcopy(value)
+        return selected
+
+    setattr(_ascend_select_draft_hf_overrides, _SELECT_DRAFT_HF_OVERRIDES_PATCH_MARK, True)
+    SpeculativeConfig._select_draft_hf_overrides = staticmethod(_ascend_select_draft_hf_overrides)
+
+
+if vllm_version_is("0.36.0"):
     _install_qwen4_exp_speculative_patch()
+    _install_draft_aux_hidden_state_forwarding()

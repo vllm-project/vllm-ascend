@@ -22,7 +22,6 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_scheduler import (
     MooncakePushConnectorScheduler,  # noqa: E402
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import MooncakePushConnectorWorker  # noqa: E402
-from vllm_ascend.utils import vllm_version_is  # noqa: E402
 
 
 @pytest.mark.parametrize(
@@ -579,7 +578,6 @@ def _make_connector(*, requires_full_blocks: bool = False):
     )
 
 
-@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Range loading was introduced by vLLM #54240")
 def test_range_load_retains_exclusive_provider_and_async_completion():
     chosen, sibling = _make_connector(), _make_connector()
     chosen.get_num_new_matched_tokens = MagicMock(return_value=(32, True))
@@ -600,7 +598,6 @@ def test_range_load_retains_exclusive_provider_and_async_completion():
     assert connector._async_load_connectors_to_send == {"range": (1,)}
 
 
-@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Range loading was introduced by vLLM #54240")
 def test_range_load_observer_sees_adopted_prefix_without_joining_async_loads():
     from vllm.distributed.kv_transfer.kv_connector.v1.base import KVLoadRange
     from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import ConnectorLoad, RequestLoadPlan
@@ -740,10 +737,7 @@ def test_update_state_after_alloc_tracks_offloading_blocks_when_sibling_chosen()
     offloading_scheduler = OffloadingConnectorScheduler.__new__(OffloadingConnectorScheduler)
     recorded_block_ids: set[int] = set()
     # vLLM #68860 renamed the write set on the verified vLLM main pin.
-    if vllm_version_is("0.35.0"):
-        offloading_scheduler._current_batch_allocated_block_ids = recorded_block_ids
-    else:
-        offloading_scheduler._current_batch_write_candidate_block_ids = recorded_block_ids
+    offloading_scheduler._current_batch_write_candidate_block_ids = recorded_block_ids
     sibling = SimpleNamespace(update_state_after_alloc=offloading_scheduler.update_state_after_alloc)
 
     chosen = _make_connector()
@@ -752,16 +746,13 @@ def test_update_state_after_alloc_tracks_offloading_blocks_when_sibling_chosen()
     connector._range_load = False
     connector._requests_to_connector = {"req-0": 0}
     request = SimpleNamespace(request_id="req-0")
-    if vllm_version_is("0.35.0"):
-        status = SimpleNamespace(num_locally_computed_tokens=0, req_context=object())
-    else:
-        from vllm.v1.kv_offload.base import ReqContext
+    from vllm.v1.kv_offload.base import ReqContext
 
-        status = SimpleNamespace(
-            num_locally_computed_tokens=0,
-            load_sources={},
-            make_req_context=lambda: ReqContext(req_id=request.request_id),
-        )
+    status = SimpleNamespace(
+        num_locally_computed_tokens=0,
+        load_sources={},
+        make_req_context=lambda: ReqContext(req_id=request.request_id),
+    )
     offloading_scheduler._req_status = {request.request_id: status}
     offloading_scheduler._groups_sharing_offload_pool = frozenset({0, 1})
     offloading_scheduler._group_configs_by_id = {
