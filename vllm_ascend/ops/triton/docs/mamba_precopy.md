@@ -17,9 +17,11 @@
 ## 生产路径
 
 - 生产入口：upstream 符号 `vllm.v1.worker.mamba_utils.precopy_mamba_align_fused_kernel` 由
-  `vllm_ascend/triton_kernel_overrides.py` 注册表重绑到本实现，upstream 与 NPU 侧 mamba 状态
+  `vllm_ascend/triton_kernel_overrides.py` 注册的 launch adapter
+  `launch_precopy_mamba_align_fused_kernel` 转发到本实现；adapter 忽略 upstream 的 16-tile grid，
+  统一按 `(num_reqs, num_states, 1)`、`TEMPORAL_TILES=1` 启动。upstream 与 NPU 侧 mamba 状态
   管理器（`vllm_ascend/worker/v2/model_states/mamba_hybrid.py`）的调用均经此路由。
-- 本文调用示例即生产调用形态（raw kernel `[grid]` 直调）。
+- 本文调用示例为 kernel 的 `[grid]` 直调形态；生产路径经 adapter 启动，grid 第三维恒为 1。
 
 ## 参数说明
 

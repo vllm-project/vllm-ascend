@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
 import inspect
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -11,30 +10,35 @@ import torch
 from vllm_ascend.ops.triton.mamba import aligned_indices
 
 
-def _context(output):
-    return SimpleNamespace(
-        is_initialized=True,
-        aligned_state_indices=output,
-        block_table_ptrs=torch.zeros(output.shape[0], dtype=torch.int64),
-        block_table_stride_req=64,
-        block_size=16,
+def _launch(table_ptrs, seq_lens, output, num_reqs):
+    aligned_indices.launch_get_aligned_state_indices_multi_group_kernel(
+        table_ptrs,
+        seq_lens,
+        output,
+        64,
+        seq_lens.stride(0),
+        output.stride(0),
+        output.stride(1),
+        output.stride(2),
+        num_reqs,
+        CACHE_BLOCK_SIZE=16,
+        NUM_GROUPS=output.shape[0],
+        BLOCK_GROUPS=32,
+        NUM_STATE_SLOTS=output.shape[2],
+        BLOCK_STATE_SLOTS=4,
+        BLOCK_ROWS=32,
+        num_warps=1,
     )
 
 
-@pytest.mark.parametrize("num_reqs,separate_tables", [(0, False), (17, False), (17, True), (32, True)])
-def test_gather_uses_existing_output(monkeypatch, num_reqs, separate_tables):
+@pytest.mark.parametrize("num_reqs", [0, 17, 32])
+def test_gather_launcher_uses_one_program_per_group(monkeypatch, num_reqs):
     kernel = MagicMock()
     monkeypatch.setattr(aligned_indices, "_aligned_indices_kernel", kernel)
     seq_lens = torch.ones(66, dtype=torch.int32)[::2]
     output = torch.full((24, 33, 3), -99, dtype=torch.int32)
-    ctx = _context(output)
-    table_ptrs = ctx.block_table_ptrs
-    if separate_tables:
-        ctx.aligned_index_block_table_ptrs = table_ptrs.clone()
-        table_ptrs = ctx.aligned_index_block_table_ptrs
-    actual = aligned_indices.compute_aligned_state_indices(ctx, seq_lens, num_reqs)
-    assert actual.shape == (24, num_reqs, 3)
-    assert actual.untyped_storage().data_ptr() == output.untyped_storage().data_ptr()
+    table_ptrs = torch.zeros(24, dtype=torch.int64)
+    _launch(table_ptrs, seq_lens, output, num_reqs)
     if not num_reqs:
         kernel.__getitem__.assert_not_called()
         return
@@ -60,7 +64,7 @@ def test_kernel_has_no_pointer_tensors():
     assert "tl.static_range" in source
 
 
-def test_npu_gather_rejects_non_contiguous_output():
+def test_gather_launcher_rejects_non_contiguous_output():
     output = torch.empty((24, 64, 8), dtype=torch.int32)[:, :, ::2]
     with pytest.raises(AssertionError):
-        aligned_indices.compute_aligned_state_indices(_context(output), torch.ones(64, dtype=torch.int32), 1)
+        _launch(torch.zeros(24, dtype=torch.int64), torch.ones(64, dtype=torch.int32), output, 1)

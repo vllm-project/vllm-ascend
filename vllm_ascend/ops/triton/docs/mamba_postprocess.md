@@ -3,7 +3,7 @@
 ## Description
 
 - **Location**: `vllm_ascend/ops/triton/mamba/postprocess.py` — `postprocess_mamba_fused_kernel`
-- **Function**: Fused device-side post-processing for Mamba speculative decoding. For each request it recomputes the accepted-token decision (which Mamba cache block holds the running state and whether a state copy is needed) and performs the conv/temporal state block-to-block copy, entirely on device — removing the CPU-GPU synchronization of the Python reference implementation. It replaces vllm's upstream CUDA kernel globally via `vllm_ascend/patch/worker/patch_mamba_utils.py`; the production entries are vllm's `MambaSpecDecodeGPUContext.run_fused_postprocess()` and, on the V2 model runner, `MambaSpecDecodeGPUContext.run_fused_postprocess_align()`.
+- **Function**: Fused device-side post-processing for Mamba speculative decoding. For each request it recomputes the accepted-token decision (which Mamba cache block holds the running state and whether a state copy is needed) and performs the conv/temporal state block-to-block copy, entirely on device — removing the CPU-GPU synchronization of the Python reference implementation. It replaces vllm's upstream CUDA kernel globally via `vllm_ascend/triton_kernel_overrides.py`; the production entry is upstream `MambaSpecDecodeGPUContext.run_fused_postprocess_align()`, used by the V2 model runner.
 - **Indexing**: For active batch row `b`, resolve the persistent request-state slot as `r = idx_mapping[b]` when `HAS_IDX_MAPPING=True`, otherwise `r = b`. All decision arrays, per-group block-table rows, and accepted-token updates use this same slot `r`. A mapping of `-1` skips the batch row.
 - **Formula** (per request-state slot `r`; mirrors the `postprocess_mamba` Python reference):
     - `num_tokens_running_state = num_computed + num_scheduled - num_draft` (or `new_num_computed - num_accepted + 1` when `PRECOMPUTED_NEW_COMPUTED`)
@@ -74,7 +74,7 @@
 
 ## Test Cases
 
-The test drives the patched `run_fused_postprocess` path against an independent Python reference for 4 requests and 2 layers, covering conv and temporal state types, combinations of scheduled/draft/accepted tokens, cache-block copies, and the `src == dst` accepted-token update.
+The test drives the upstream `run_fused_postprocess_align` path through the NPU kernel override table against an independent Python reference for 4 requests and 2 layers, covering conv and temporal state types, combinations of scheduled/draft/accepted tokens, cache-block copies, and the `src == dst` accepted-token update.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_postprocess_mamba.py
