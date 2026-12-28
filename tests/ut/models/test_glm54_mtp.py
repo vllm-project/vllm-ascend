@@ -31,6 +31,8 @@ from vllm_ascend.models.glm54.mtp import Glm54MTP
 from vllm_ascend.ops import mla
 from vllm_ascend.ops.layernorm import AscendRMSNorm
 from vllm_ascend.patch.platform import patch_glm54_config, patch_speculative_config  # noqa: F401
+from vllm_ascend.quantization.configs.fp8_config import AscendFp8Config
+from vllm_ascend.quantization.configs.modelopt_mxfp8_config import AscendModelOptMxFp8Config
 from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimConfig
 
 
@@ -85,10 +87,10 @@ def test_transformers_mtp_overrides_take_precedence():
     assert draft.model_type == "glm_loop"
 
 
-@pytest.mark.parametrize("predictors", [0, -1, True])
-def test_mtp_requires_a_trained_predictor(predictors):
+@pytest.mark.parametrize("predictors", [0, -1, True, 2])
+def test_mtp_requires_one_trained_predictor(predictors):
     config = GlmLoopConfig(text_config={"num_hidden_layers": 78, "num_nextn_predict_layers": predictors})
-    with pytest.raises(ValueError, match="num_nextn_predict_layers > 0"):
+    with pytest.raises(ValueError, match="num_nextn_predict_layers == 1"):
         SpeculativeConfig.hf_config_override(config)
 
 
@@ -183,6 +185,29 @@ def test_mtp_indexer_uses_physical_layer_cache_policy(
     if quant_type is not None:
         description[f"{prefix}.quant_type"] = quant_type
     draft = make_draft(AscendModelSlimConfig(description), num_hidden_layers=78)
+    check_indexer_cache(draft, device, requested, target_quantized, expected)
+
+
+@pytest.mark.parametrize(
+    "quant,requested,expected",
+    [
+        (None, "int8", torch.int8),
+        (AscendFp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128]), "fp8", torch.float8_e4m3fn),
+        (
+            AscendModelOptMxFp8Config(
+                is_checkpoint_mxfp8_serialized=True, kv_cache_quant_algo=None, exclude_modules=[]
+            ),
+            "mxfp4",
+            torch.uint8,
+        ),
+    ],
+)
+def test_mtp_indexer_uses_global_cache_policy_without_modelslim(quant, requested, expected):
+    device = AscendDeviceType.A3 if requested == "int8" else AscendDeviceType.A5
+    check_indexer_cache(make_draft(quant), device, requested, True, expected)
+
+
+def check_indexer_cache(draft, device, requested, target_quantized, expected):
     config = draft.vllm_config
     config.model_config.dtype = torch.bfloat16
     config.attention_config.indexer_kv_dtype = requested
@@ -206,8 +231,9 @@ def test_mtp_indexer_uses_physical_layer_cache_policy(
         target.return_value.is_sparse_li_c8_layer.return_value = target_quantized and requested != "mxfp4"
         target.return_value.is_sparse_li_c4_layer.return_value = target_quantized and requested == "mxfp4"
         backend = backend_cls(indexer, qk_rope_head_dim=64)
-        target.return_value.is_sparse_li_c8_layer.assert_not_called()
-        target.return_value.is_sparse_li_c4_layer.assert_not_called()
+        if isinstance(draft.quant_config, AscendModelSlimConfig):
+            target.return_value.is_sparse_li_c8_layer.assert_not_called()
+            target.return_value.is_sparse_li_c4_layer.assert_not_called()
     spec = backend.k_cache.get_kv_cache_spec(config)
     assert backend.enable_sparse_li_c8 == spec.cache_sparse_li_c8 == (expected in (torch.int8, torch.float8_e4m3fn))
     assert backend.enable_sparse_li_c4 == spec.cache_sparse_li_c4 == (expected == torch.uint8)

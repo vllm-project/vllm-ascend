@@ -197,8 +197,8 @@ def get_glm54_mtp_config(config: PreTrainedConfig) -> GlmLoopTextConfig:
     """Keep the MTP checkpoint offset physical, even after the target expands its loop."""
     text = deepcopy(config.get_text_config())
     n_predict = getattr(text, "num_nextn_predict_layers", 0)
-    if type(n_predict) is not int or n_predict < 1:
-        raise ValueError("GLM-5.4 MTP requires num_nextn_predict_layers > 0")
+    if type(n_predict) is not int or n_predict != 1:
+        raise ValueError("GLM-5.4 MTP requires num_nextn_predict_layers == 1")
     quant = getattr(config, "quantization_config", None) or getattr(text, "quantization_config", None)
     if hasattr(text, "loop_physical_num_hidden_layers"):
         if quant:

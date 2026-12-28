@@ -30,6 +30,7 @@ from vllm_ascend.models.glm54 import catlass
 from vllm_ascend.models.glm54.config import GLM54_MTP_TYPE
 from vllm_ascend.models.glm54.quantization import Glm54MXFP8IndexerProjection, Glm54MXFP8KVProjection
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
+from vllm_ascend.utils import ASCEND_QUANTIZATION_METHOD
 
 
 def _bank_state(
@@ -143,10 +144,15 @@ class _Glm54IndexerMixin(AscendSFAIndexerBackend):
         self.use_torch_npu_lightning_indexer = True
 
     def _resolve_cache_quantization(self, vllm_config: VllmConfig) -> tuple[bool, bool]:
-        if vllm_config.model_config.hf_config.model_type != GLM54_MTP_TYPE:
+        quant = vllm_config.quant_config
+        if (
+            vllm_config.model_config.hf_config.model_type != GLM54_MTP_TYPE
+            or quant is None
+            or quant.get_name() != ASCEND_QUANTIZATION_METHOD
+        ):
             return super()._resolve_cache_quantization(vllm_config)
         # The target's expanded layer IDs cannot identify the physical predictor.
-        description = getattr(vllm_config.quant_config, "quant_description", None)
+        description = getattr(quant, "quant_description", None)
         if not isinstance(description, dict):
             return False, False
         prefix = self.k_cache.prefix.removesuffix(".k_cache")
@@ -192,6 +198,9 @@ class Glm54SFABackend(AscendSFABackend):
 class _Glm54SFAMixin(AscendSFAImpl):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        hf_config = self.vllm_config.model_config.hf_config
+        if hf_config.model_type == GLM54_MTP_TYPE and getattr(hf_config, "index_share_for_mtp_iteration", False):
+            self.retain_loop_topk()
         scheme = self._get_layer_quant_method(self.kv_b_proj)
         if isinstance(scheme, AscendW8A8MXFP8DynamicLinearMethod):
             self.kv_b_proj.quant_method = Glm54MXFP8KVProjection(scheme)
