@@ -183,7 +183,7 @@ _MAX_FUSED_QKNORM_ROPE_CACHE_INSERT_TOKENS = 262144
 # Minimum prefill rows for O-projection MM + ReduceScatter fusion.
 _MMRS_MIN_TOKENS = 256
 _MMRS_MAX_TOKENS = None
-_A3_PREFILL_MAX_TOKENS = 32768
+_A3_AGMM_MAX_TOKENS = 32768
 _BF16_AGMM_MIN_LOCAL_TOKENS = 1024
 # Padded rows per rank before AllGather. A3 TP4 NZ prefill measurements
 # showed 4.16% lower projection latency at 512 rows and 22.16% at 1024.
@@ -927,7 +927,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
                 and batch.num_prefills > 0
                 and batch.num_decodes == 0
                 and x.shape[0] >= _BF16_AGMM_MIN_LOCAL_TOKENS
-                and full_num_tokens == x.shape[0] * proj.tp_size <= _A3_PREFILL_MAX_TOKENS
+                and full_num_tokens == x.shape[0] * proj.tp_size <= _A3_AGMM_MAX_TOKENS
                 and proj.weight.dtype == torch.bfloat16
                 and torch_npu.get_npu_format(proj.weight) == ACL_FORMAT_FRACTAL_ND
             ):
