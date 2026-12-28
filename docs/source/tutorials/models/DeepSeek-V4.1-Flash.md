@@ -530,12 +530,12 @@ configuration:
 
 | Maximum outer prefill graph width | Recommended threshold | A2 joint-validation evidence |
 | --- | --- | --- |
-| 512 | Keep the default `768` | A 512-token graph breaks at `160` and measured about 7-17% slower; `768` keeps it whole. |
-| 768 or 1024 | Set to `1280` | Breaking these graphs at `160` measured a 768-token graph about 10-16% slower and a 1024-token graph about 2-4% slower. `1280` keeps both whole. |
-| 1280 | Start at `1536` | Breaking a 1280-token graph at `160` measured only about 2-5% faster, with overlapping repeat ranges. Keep it whole unless target-hardware tests show a repeatable gain. |
-| 1536 | Set to `1536` | Breaking a 1536-token graph measured about 18-23% faster. This is the first clearly favorable width between 768 and 1536. |
-| 1792 or 2048 | Set to `1536` | Breaking 1792- and 2048-token graphs measured about 17-32% faster. `1536` also preserves the measured 2048-token gain on the default power-of-two capture list. |
-| 3072 or 4096 | Start with `1536`, then tune on target hardware | Breaking 3072- and 4096-token graphs measured about 30-39% faster. No threshold sweep above 2048 was run, so this is an initial value, not a proven optimum. |
+| 512 | Keep the default `768` | A 512-token graph breaks at `160`; four-request cases measured about 12% slower and single-request cases varied from flat to about 20% slower. `768` keeps it whole. |
+| 768 or 1024 | Set to `1280` | Breaking a 768-token graph measured about 6-10% slower in single-request cases, with mixed small changes in four-request cases; a 1024-token graph measured about 2-4% slower. `1280` keeps both whole. |
+| 1280 | Set to `1280` only when the deployment is single-request/long-prompt heavy; otherwise start at `1536` | Breaking 1280-token graphs improved single-request cases by about 5-17%, but four-request cases improved only about 2-9% with overlapping repeat ranges. The gain is real in the median but not uniformly robust. |
+| 1536 | Set to `1536` | Breaking a 1536-token graph measured about 14-24% faster in both single- and four-request cases. This is the first robustly favorable width in the 768-1536 range. |
+| 1792 or 2048 | Set to `1536` | Breaking 1792- and 2048-token graphs measured about 17-30% faster. `1536` also preserves the measured 2048-token gain on the default power-of-two capture list. |
+| 3072 or 4096 | Start with `1536`, then tune on target hardware | Breaking 3072- and 4096-token graphs measured about 28-40% faster. No threshold sweep above 2048 was run, so this is an initial value, not a proven optimum. |
 | A3 series / 950DT&950PR | Measure on target hardware | Validate the Engram producer and hardware behavior first. |
 
 Add the threshold to the existing `--compilation-config` JSON, for example:
@@ -547,12 +547,13 @@ Add the threshold to the existing `--compilation-config` JSON, for example:
 For workloads dominated by short prompts or small prefill batches, raise the
 threshold above the largest captured graph width. `1536` is the recommended
 starting point for captured graphs 1536 tokens and wider: it avoids breaking
-the 768- and 1024-token graphs where the A2 sweep showed regressions, leaves the
-inconclusive 1280-token width whole, and captures the measured 1536-token gain.
-`2048` is a more conservative alternative that also preserves the measured
-2048-token gain but forgoes the measured 1536-token gain if that capture size is
-configured. Whether a larger threshold is better on an even wider capture needs
-target-hardware tuning.
+the 768- and 1024-token graphs where the A2 measurements showed regressions,
+leaves the mixed 1280-token width whole unless its single-request/long-prompt
+gain has been confirmed on the target workload, and captures the measured
+1536-token gain. `2048` is a more conservative alternative that also preserves
+the measured 2048-token gain but forgoes the measured 1536-token gain if that
+capture size is configured. Whether a larger threshold is better on an even
+wider capture needs target-hardware tuning.
 
 Batches that cannot be trimmed (for example `prompt_logprobs` requests that keep
 every row) still break out of the graph when above the threshold, but can fall
