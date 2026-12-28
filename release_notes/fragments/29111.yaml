@@ -1,0 +1,6 @@
+pr: 29111
+entries:
+  - category: performance
+    text: >-
+      On Ascend 950, models that use Gemma RMSNorm now prepare normalization scales when loading weights.
+      This removes repeated additions during inference, including 96 per decode step per rank in a Qwen3.6-35B run with 31 requests per rank.
