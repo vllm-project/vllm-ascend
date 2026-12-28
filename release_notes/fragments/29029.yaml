@@ -1,0 +1,5 @@
+pr: 29029
+entries:
+  - category: bugfix
+    text: >-
+      Fixed avoidable recomputation during HiSparse decode when new requests would otherwise consume the last Host KV pages needed by requests already in flight.
