@@ -17,21 +17,18 @@ from tests.e2e.common.rlhf.weight_transfer.hccl import run_hccl_weight_transfer_
     ("case", "packed", "reload_mode", "update_sequence"),
     [
         *pytest_model_cases(
-            backend="hccl",
             model_cases=(QWEN35_CASE,),
             packed_modes=(False,),
             reload_modes=("layerwise",),
             update_sequence=(0, 0),
         ),
         *pytest_model_cases(
-            backend="hccl",
             model_cases=(QWEN35_CASE,),
             packed_modes=(False,),
             reload_modes=("direct",),
             update_sequence=(0, 1, 0),
         ),
         *pytest_model_cases(
-            backend="hccl",
             model_cases=(QWEN35_CASE,),
             packed_modes=(True,),
             reload_modes=("layerwise",),

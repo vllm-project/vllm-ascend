@@ -703,7 +703,6 @@ DEEPSEEK_V4_MTP_CASE = DraftWeightUpdateCase(
 
 def pytest_model_cases(
     *,
-    backend: str,
     model_cases: tuple[WeightUpdateModelCase, ...],
     packed_modes: tuple[bool, ...],
     reload_modes: tuple[Literal["auto", "layerwise", "direct"], ...],
@@ -714,9 +713,6 @@ def pytest_model_cases(
     Each offset is relative to the initial seed. For example, (0, 1, 0) sends A, B, then A again.
     """
     import pytest
-
-    if backend not in ("npu_ipc", "hccl"):
-        raise ValueError(f"Unsupported weight transfer backend: {backend}")
 
     parameters = []
     for packed, case, mode in product(packed_modes, model_cases, reload_modes):

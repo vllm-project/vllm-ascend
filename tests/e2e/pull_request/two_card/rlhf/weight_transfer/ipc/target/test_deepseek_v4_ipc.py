@@ -11,7 +11,6 @@ from tests.e2e.common.rlhf.weight_transfer.npu_ipc import run_npu_ipc_weight_tra
 @pytest.mark.parametrize(
     ("case", "packed", "reload_mode", "update_sequence"),
     pytest_model_cases(
-        backend="npu_ipc",
         model_cases=(DEEPSEEK_V4_CASE,),
         packed_modes=(False,),
         reload_modes=("direct",),
