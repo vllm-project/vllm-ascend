@@ -787,7 +787,18 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
             raise ValueError("Ascend ECMooncake source tensor must be on NPU")
         ready_event = torch.npu.Event()
         ready_event.record(torch.npu.current_stream(tensor.device))
-        self._producer_pushes.bind_source(mm_hash, tensor, ready_event)
+        if not vllm_version_is("0.36.0") and self.is_consumer:
+            # An ec_both worker can forward an input held by the receive pool.
+            # Pin it per bound push until the producer releases the source.
+            def acquire():
+                lease = self._consumer_memory.acquire_resident_lease(mm_hash, tensor)
+                if lease is None:
+                    return None
+                return partial(self._consumer_memory.release_cached, lease)
+
+            self._producer_pushes.bind_source(mm_hash, tensor, ready_event, acquire)
+        else:
+            self._producer_pushes.bind_source(mm_hash, tensor, ready_event)
 
     def save_caches(
         self,

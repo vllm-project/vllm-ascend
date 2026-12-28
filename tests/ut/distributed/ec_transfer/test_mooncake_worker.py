@@ -64,6 +64,7 @@ def _make_writable_shard(
 def _make_lifecycle_worker() -> AscendECMooncakeWorker:
     worker = object.__new__(AscendECMooncakeWorker)
     worker.is_producer = True
+    worker.is_consumer = False
     if vllm_version_is("0.36.0"):
         worker._store_config = ("namespace", 4, 1024, 256)
     else:
@@ -334,6 +335,7 @@ def test_resolve_ascend_config_rejects_incompatible_protocol_or_device(protocol,
 
 def test_bind_push_source_uses_npu_event():
     worker = object.__new__(AscendECMooncakeWorker)
+    worker.is_consumer = False
     worker._producer_pushes = MagicMock()
     tensor = MagicMock()
     tensor.device.type = "npu"
@@ -350,6 +352,25 @@ def test_bind_push_source_uses_npu_event():
     current_stream.assert_called_once_with(tensor.device)
     event.record.assert_called_once_with(stream)
     worker._producer_pushes.bind_source.assert_called_once_with("image-hash", tensor, event)
+
+    if not vllm_version_is("0.36.0"):
+        worker.is_consumer = True
+        worker._consumer_memory = MagicMock()
+        with (
+            patch.object(worker_module.torch.npu, "current_stream", return_value=stream),
+            patch.object(worker_module.torch.npu, "Event", return_value=event),
+        ):
+            worker._bind_push_source(tensor, "image-hash")
+        acquire = worker._producer_pushes.bind_source.call_args.args[3]
+        pool = worker._consumer_memory
+        pool.acquire_resident_lease.assert_not_called()
+        release = acquire()
+        pool.acquire_resident_lease.assert_called_once_with("image-hash", tensor)
+        pool.release_cached.assert_not_called()
+        release()
+        pool.release_cached.assert_called_once_with(pool.acquire_resident_lease.return_value)
+        pool.acquire_resident_lease.return_value = None
+        assert acquire() is None
 
 
 def _make_capacity_worker(capacity, independent):
