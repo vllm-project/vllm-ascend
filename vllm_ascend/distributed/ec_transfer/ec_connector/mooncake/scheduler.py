@@ -1,30 +1,39 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Keep group capacity accounting while downstream owns NPU receive leases."""
+"""Use core demand admission with Worker-owned NPU pool receive addresses."""
 
 from __future__ import annotations
 
-from dataclasses import replace
 from typing import Any
 
 from vllm.distributed.ec_transfer.ec_connector.mooncake.config import MooncakeECConfig
 from vllm.distributed.ec_transfer.ec_connector.mooncake.scheduler import ECMooncakeScheduler
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.loading import StoreLoadScheduler
+from vllm.distributed.ec_transfer.ec_connector.mooncake.store.data import StoreLoadSpec
+from vllm.distributed.ec_transfer.ec_connector.mooncake.store.loading import StoreLoadScheduler
+from vllm.utils.math_utils import round_up
 
 
 class _PoolStoreLoadScheduler(StoreLoadScheduler):
-    def _dispatch(self) -> None:
-        """Dispatch FIFO tasks without assigning a CPU or NPU memory address."""
-        for entry in self._entries.values():
-            if entry.spec.offset < 0:
-                # A nonnegative marker distinguishes dispatched tasks from
-                # cancellable queued tasks; the pool alone chooses addresses.
-                entry.spec = replace(entry.spec, offset=0)
-                self._starts[entry.load_id] = entry.spec
+    _pool_bytes: int
+
+    def select_loads(self, identifiers: list[str]) -> set[str]:
+        """Reject objects which cannot fit one aligned NPU pool lease."""
+        return {
+            key
+            for key in super().select_loads(identifiers)
+            if round_up(24 + self._specs[key].nbytes, 256) <= self._pool_bytes
+        }
+
+    def metadata(self) -> dict[str, StoreLoadSpec]:
+        """Dispatch admitted hits; the Worker pool alone chooses real addresses."""
+        return {
+            entry.load_id: StoreLoadSpec(entry.identifier, self._specs[entry.identifier], 0, entry.request_id)
+            for entry in self.take_loads()
+        }
 
 
 class AscendECMooncakeScheduler(ECMooncakeScheduler):
-    """Reuse shared-group admission; let the existing pool provide receive space."""
+    """Keep Manager reservations and core lookup; dispatch to the NPU pool."""
 
     _store_loading: StoreLoadScheduler | None
 
@@ -32,6 +41,8 @@ class AscendECMooncakeScheduler(ECMooncakeScheduler):
         super().__init__(vllm_config)
         config = MooncakeECConfig.from_vllm_config(vllm_config)
         if self._store_loading is not None:
-            self._store_loading = _PoolStoreLoadScheduler(
-                min(config.store_read_buffer_bytes, config.pool_size), config.store_max_pending_items
+            loading = _PoolStoreLoadScheduler(
+                config.store_read_buffer_bytes, self._describe_store_input, self._lookup_store
             )
+            loading._pool_bytes = config.pool_size
+            self._store_loading = loading

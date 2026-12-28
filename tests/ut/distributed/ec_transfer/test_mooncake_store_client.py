@@ -3,7 +3,7 @@ from unittest.mock import MagicMock, call, patch
 
 import pytest
 import torch
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.store_client import EmbeddingStoreError
+from vllm.distributed.ec_transfer.ec_connector.mooncake.store.store_client import EmbeddingStoreError
 
 from tests.ut.distributed.ec_transfer.test_mooncake_memory import _make_pool
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake import store_client as module

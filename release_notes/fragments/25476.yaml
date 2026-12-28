@@ -8,3 +8,7 @@ entries:
       feature requires a vLLM build with the matching Store-loading APIs.
       Multi-image Store hits use batched reads within the configured read
       limit and NPU pool capacity.
+      Store queries and cache reservations follow core demand loading;
+      remove legacy store_prefetch options, including store_prefetch=false.
+      Optional store_max_pending_items and store_max_put_pool_bytes limit
+      publication backlog and shared-pool retention respectively.

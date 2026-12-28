@@ -6,14 +6,13 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import TensorSpec, make_embedding_key
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.loading import StoreLoadSpec
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.store_client import EmbeddingStoreOperationError
+from vllm.distributed.ec_transfer.ec_connector.mooncake.store.data import TensorSpec, make_embedding_key
+from vllm.distributed.ec_transfer.ec_connector.mooncake.store.loading import StoreLoadSpec
+from vllm.distributed.ec_transfer.ec_connector.mooncake.store.store_client import EmbeddingStoreOperationError
 from vllm.logger import logger
 
 if TYPE_CHECKING:
@@ -50,28 +49,16 @@ class AsyncStoreGetExecutor:
         expected: dict[str, TensorSpec],
         *,
         on_payloads: _GetPayloadCallback | None = None,
-        lookup_hints: Mapping[str, bool] | None = None,
     ) -> _StoreGetResult:
-        """Check existence and load hits with a callback scoped to this job."""
+        """Load Scheduler-admitted hits with a callback scoped to this job."""
         identifiers = {make_embedding_key(store.namespace, identifier): identifier for identifier in expected}
         client = store.store_client
         try:
-            hints = {} if lookup_hints is None else lookup_hints
-            unknown = [key for key, identifier in identifiers.items() if identifier not in hints]
-            fresh = dict(zip(unknown, client.batch_exists(unknown), strict=True))
-            exists = [
-                hints[identifier] if identifier in hints else fresh[key] for key, identifier in identifiers.items()
-            ]
-            hits = {
-                pool_key: expected[identifier]
-                for (pool_key, identifier), hit in zip(identifiers.items(), exists, strict=True)
-                if hit
-            }
-            # Each background job carries its own callback while waiting for
-            # pool space; a foreground operation cannot replace that callback.
-            callback_scope = client.pool_get_scope(on_payloads) if hits and on_payloads is not None else nullcontext()
-            with callback_scope:
-                loaded = client.load_tensors_ready(hits, self._device)
+            # Scheduler queried and admitted these hits. GET may still miss
+            # after eviction; report the completed result without another query.
+            expected_keys = {key: expected[identifier] for key, identifier in identifiers.items()}
+            with client.pool_get_scope(on_payloads):
+                loaded = client.load_tensors_ready(expected_keys, self._device)
         except (EmbeddingStoreOperationError, OSError):
             logger.warning(
                 "Asynchronous Store GET failed; falling back to encoder",
@@ -88,7 +75,6 @@ class AsyncStoreGetExecutor:
         loads: Mapping[str, StoreLoadSpec],
         *,
         on_payloads: _GetPayloadCallback | None = None,
-        lookup_hints: Mapping[str, bool] | None = None,
     ) -> None:
         """Submit capacity-bounded FIFO batches while retaining per-image load IDs."""
         if not loads:
@@ -113,11 +99,6 @@ class AsyncStoreGetExecutor:
                 store,
                 batch,
                 on_payloads=on_payloads,
-                lookup_hints={
-                    identifier: lookup_hints[identifier] for identifier in batch if identifier in lookup_hints
-                }
-                if lookup_hints
-                else None,
             )
             for identifier in batch:
                 load_id, spec = fresh[identifier]

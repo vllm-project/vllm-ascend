@@ -74,7 +74,7 @@ def _make_lifecycle_worker() -> AscendECMooncakeWorker:
 
 def test_core_loaded_hit_binds_an_earlier_push_without_repeating_spec(request):
     from vllm.distributed.ec_transfer.ec_connector.mooncake.metadata import ECMooncakeConnectorMetadata
-    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.loading import StoreLoadSpec
+    from vllm.distributed.ec_transfer.ec_connector.mooncake.store.loading import StoreLoadSpec
 
     executor, store, _, _, _, source, spec, _ = request.getfixturevalue("pool_get")
     worker = _make_lifecycle_worker()
@@ -121,16 +121,20 @@ def _make_capacity_worker(capacity):
     ]
     store.batch_is_exist.side_effect = lambda keys: [0] * len(keys)
     store.batch_put_from_multi_buffers.side_effect = lambda keys, *args: [0] * len(keys)
-    worker._output_store = backend = AscendDeferredStoreBackend(
-        client, "namespace", max_pending_items=8, max_pending_bytes=8192
-    )
+    worker._output_store = backend = AscendDeferredStoreBackend(client, "namespace", max_pending_bytes=8192)
     return worker, backend, store
 
 
-def _admit_outputs(backend, pushes):
+def _admit_outputs(worker, backend, pushes):
     backend.set_step_candidates({push.spec.mm_hash for push in pushes})
+
+    def bind(tensor, identifier):
+        assert identifier in backend._pending, "PUT admission must precede source publication"
+        assert backend._pending[identifier][1].tensor is tensor
+
+    worker._bind_push_source = bind
     for push in pushes:
-        backend.save_output(push.spec.mm_hash, push.source_tensor)
+        worker.save_caches({push.spec.mm_hash: push.source_tensor}, push.spec.mm_hash)
 
 
 def test_capacity_boundaries_preserve_delivery_and_reclaim_budgets():
@@ -139,7 +143,7 @@ def test_capacity_boundaries_preserve_delivery_and_reclaim_budgets():
     pushes = [_make_push(str(i), nbytes) for i in range(count)]
     for i, push in enumerate(pushes):
         push.source_tensor = torch.full((1, nbytes // 4), i + 1, dtype=torch.float32)
-    _admit_outputs(backend, pushes)
+    _admit_outputs(worker, backend, pushes)
     sent = []
     worker._transfer.write.side_effect = lambda session, addresses, destinations, sizes: sent.append(
         (session, [ctypes.string_at(address, size) for address, size in zip(addresses, sizes, strict=True)])

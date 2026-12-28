@@ -11,7 +11,7 @@ from vllm.distributed.ec_transfer.ec_connector.base import (
     ECConnectorBase,
     ECConnectorRole,
 )
-from vllm.distributed.ec_transfer.ec_connector.mooncake_ec_connector import (
+from vllm.distributed.ec_transfer.ec_connector.mooncake.connector import (
     ECMooncakeConnector,
 )
 

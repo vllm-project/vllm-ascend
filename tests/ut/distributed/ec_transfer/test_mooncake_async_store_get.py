@@ -4,11 +4,11 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import TensorSpec
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.loading import (
+from vllm.distributed.ec_transfer.ec_connector.mooncake.store.data import TensorSpec
+from vllm.distributed.ec_transfer.ec_connector.mooncake.store.loading import (
     StoreLoadSpec,
 )
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.store_client import EmbeddingStoreError
+from vllm.distributed.ec_transfer.ec_connector.mooncake.store.store_client import EmbeddingStoreError
 
 from tests.ut.distributed.ec_transfer.test_mooncake_store_client import _client
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake import store_client as client_module
@@ -35,7 +35,7 @@ def pool_get():
         return list(sizes)
 
     native.batch_get_into.side_effect = get
-    backend = AscendDeferredStoreBackend(client, "namespace", max_pending_items=8, max_pending_bytes=4096)
+    backend = AscendDeferredStoreBackend(client, "namespace", max_pending_bytes=4096)
     executor = AsyncStoreGetExecutor(enabled=True, device="npu:0")
     empty = torch.empty
     with patch.object(torch, "empty", side_effect=lambda *a, **kw: empty(*a, **{**kw, "device": "cpu"})):
@@ -108,7 +108,7 @@ def test_fifo_batches_obey_read_limit_and_aligned_pool_capacity(pool_get, read_l
     for _, future in executor._pending.values():
         future.result(timeout=3)
     assert [len(call.args[0]) for call in native.batch_get_into.call_args_list] == batch_sizes
-    assert [len(call.args[0]) for call in native.batch_is_exist.call_args_list] == batch_sizes
+    native.batch_is_exist.assert_not_called()
     assert [len(batch) for batch in sent_batches] == batch_sizes
     assert received == ["namespace@id:a", "namespace@id:b", "namespace@id:c"]
     cache = {}
@@ -119,7 +119,7 @@ def test_fifo_batches_obey_read_limit_and_aligned_pool_capacity(pool_get, read_l
     assert pool._allocator._free == [(0, pool.capacity)]
 
 
-def test_batched_get_keeps_per_image_hints_and_partial_miss_results(pool_get):
+def test_batched_get_reports_partial_misses_without_repeating_scheduler_lookup(pool_get):
     executor, backend, client, pool, native, source, spec, received = pool_get
     original_get = native.batch_get_into.side_effect
 
@@ -129,12 +129,12 @@ def test_batched_get_keeps_per_image_hints_and_partial_miss_results(pool_get):
 
     native.batch_get_into.side_effect = get
     loads = {str(i): StoreLoadSpec(key, spec, 0) for i, key in enumerate(("a", "b", "c"))}
-    executor.dispatch(backend, loads, lookup_hints={"a": True, "c": False})
+    executor.dispatch(backend, loads)
     for _, future in executor._pending.values():
         future.result(timeout=3)
-    native.batch_is_exist.assert_called_once_with(["namespace@id:b"])
-    native.batch_get_into.assert_called_once()
-    assert received == ["namespace@id:a", "namespace@id:b"]
+    native.batch_is_exist.assert_not_called()
+    assert [len(call.args[0]) for call in native.batch_get_into.call_args_list] == [2, 1]
+    assert received == ["namespace@id:a", "namespace@id:b", "namespace@id:c"]
     cache = {}
     assert executor.poll(cache) == ({"1": False, "2": False}, {"0"})
     assert set(cache) == {"a"} and torch.equal(cache["a"], source)
@@ -178,7 +178,6 @@ def test_pool_get_safe_rejection_releases_but_unknown_completion_retains(pool_ge
     executor.dispatch(
         backend,
         {"0": StoreLoadSpec("image", spec, 0), "1": StoreLoadSpec("other", spec, 0)},
-        lookup_hints={"image": True, "other": True},
     )
     future = executor._pending["0"][1]
     if status == -900:

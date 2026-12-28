@@ -13,14 +13,14 @@ from enum import Enum, auto
 from typing import Any
 
 import torch
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.backend import (
+from vllm.distributed.ec_transfer.ec_connector.mooncake.store.backend import (
     MooncakeEmbeddingStoreBackend,
     _StoreSave,
 )
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import (
+from vllm.distributed.ec_transfer.ec_connector.mooncake.store.data import (
     make_embedding_key,
 )
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.store_client import (
+from vllm.distributed.ec_transfer.ec_connector.mooncake.store.store_client import (
     EmbeddingStoreError,
     EmbeddingStoreOperationError,
 )
@@ -193,6 +193,7 @@ class _DeferredSave(_StoreSave):
     pool_key: str
     state: _SaveState = _SaveState.DEFERRED
     future: Future[Any] | None = None
+    pool_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -241,7 +242,7 @@ class AscendDeferredStoreBackend(MooncakeEmbeddingStoreBackend):
         super()._save(pool_key, save)
 
     def _admit(self, identifier: str, tensor: torch.Tensor) -> bool:
-        """Reserve item and shared-storage budgets for a contiguous output."""
+        """Charge each retained contiguous storage once against the byte budget."""
         if not tensor.is_contiguous():
             return False
         storage = tensor.untyped_storage()
@@ -251,12 +252,11 @@ class AscendDeferredStoreBackend(MooncakeEmbeddingStoreBackend):
                 raise EmbeddingStoreError("Store publisher has failed") from self._fatal_error
             if self._closed or identifier in self._pending:
                 return False
+            if self.max_pending_items is not None and len(self._pending) >= self.max_pending_items:
+                return False
             _, ref_count = self._pending_storages.get(storage_ptr, (storage, 0))
             budget_bytes = 0 if ref_count else storage.nbytes()
-            if (
-                len(self._pending) >= self.max_pending_items
-                or self._pending_bytes + budget_bytes > self.max_pending_bytes
-            ):
+            if self._pending_bytes + budget_bytes > self.max_pending_bytes:
                 return False
             save = _DeferredSave(
                 identifier=identifier,
@@ -288,6 +288,36 @@ class AscendDeferredStoreBackend(MooncakeEmbeddingStoreBackend):
                     save.state = _SaveState.PREPARED
                     prepared[identifier] = PreparedStoreSave(identifier, save.pool_key, tensor, save)
         return prepared
+
+    def reserve_put_pool(self, ticket: PreparedStoreSave, nbytes: int) -> bool:
+        """Charge queued and active PUT readers for aligned shared-pool bytes."""
+        with self._pending_lock:
+            if ticket.save.pool_bytes:
+                raise RuntimeError("PUT pool bytes already reserved")
+            if self.max_put_pool_bytes is not None and self._put_pool_bytes + nbytes > self.max_put_pool_bytes:
+                return False
+            self._put_pool_bytes += nbytes
+            ticket.save.pool_bytes = nbytes
+            return True
+
+    def submit_fallback(self, ticket: PreparedStoreSave) -> None:
+        """Keep the original output while queued; acquire staging only on execution."""
+        with self._pending_lock:
+            if ticket.save.state is not _SaveState.PREPARED:
+                raise RuntimeError("Store save is not prepared")
+            accepted: Future[bool] = Future()
+            try:
+                future = self._executor.submit(
+                    lambda: self._save(ticket.pool_key, ticket.save) if accepted.result() else None
+                )
+            except BaseException as error:
+                accepted.set_result(False)
+                if isinstance(error, RuntimeError):
+                    raise EmbeddingStoreOperationError("Could not submit Store publication") from error
+                raise
+            ticket.save.future = future
+            ticket.save.state = _SaveState.SUBMITTED
+            accepted.set_result(True)
 
     def submit_prepared_batch(
         self,
@@ -377,6 +407,8 @@ class AscendDeferredStoreBackend(MooncakeEmbeddingStoreBackend):
         if current is None or current[1] is not save:
             return
         del self._pending[identifier]
+        self._put_pool_bytes -= save.pool_bytes
+        save.pool_bytes = 0
         storage, ref_count = self._pending_storages[save.storage_ptr]
         if ref_count == 1:
             del self._pending_storages[save.storage_ptr]

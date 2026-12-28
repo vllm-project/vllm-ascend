@@ -469,7 +469,10 @@ Store reuse is an optional producer-side feature. Configure it only on the
 Encoders; PD keeps its EC consumer configuration. For independently managed
 capacity, prefer [standalone Store mode](#standalone-store-mode), following the
 [Upstream cross-Encoder cache guide](https://github.com/vllm-project/vllm/blob/main/docs/features/cross_encoder_cache.md).
-The embedded example below keeps storage in the Encoder processes.
+The embedded example below keeps storage in the Encoder processes. This adapter
+requires the current vLLM Store-loading APIs, including cache-capacity prefix
+admission. Ascend uses batched Worker GET into its registered NPU pool; the
+core Scheduler's CPU memfd payload prefetch is not supported on this path.
 
 ### Start a RAM Store
 
@@ -551,8 +554,11 @@ in step 2, replacing its entire `--ec-transfer-config` value with:
 }
 ```
 
-The async GET budget defaults to 2 GiB; `ascend_store_get_async_bytes` is
-optional and is omitted here. Set it only to change that budget.
+Keep `--mm-processor-cache-gb` positive so content identifiers remain stable
+across Encoders. Store hits use Worker-owned NPU pool GET. Remove legacy
+`store_prefetch`, `store_prefetch_buffer_bytes`, and `store_prefetch_workers`
+options, including `store_prefetch: false`; the matching core rejects these
+removed options.
 
 For a 2E + 1PD deployment, keep E0 and PD running. In another terminal,
 use the same serving and Store environment, then run the Encoder command from
@@ -700,28 +706,32 @@ These options belong in each producer's `ec_connector_extra_config`:
 | `cross_encoder_cache` | `false` | Enable Store reuse and background GET admission. |
 | `embedding_cache_prefix` | Empty string | Shared namespace; use the same value on participating Encoders. |
 | `embedding_model_identity` | Configured model path | Override the key's model field; matching content identifiers are still required. |
-| `store_max_pending_items` | `32` | Maximum pending publications per Encoder; must be positive. |
 | `store_max_pending_bytes` | `2147483648` (2 GiB) | Retained tensor-storage budget for pending publications; must be positive. |
-| `store_read_buffer_bytes` | `134217728` (128 MiB) | Maximum bytes per read chunk, including object headers; must be positive. Individual objects exceeding it fall back to encoding. |
-| `ascend_store_get_async_bytes` | `2147483648` (2 GiB) | Expected payload bytes admitted to background GETs until consumed or discarded. Zero admits no background GETs. |
+| `store_read_buffer_bytes` | `134217728` (128 MiB) | GET batch byte limit including headers, without allocating a CPU payload slab on Ascend. |
+| `store_max_pending_items` | `None` | Optional positive limit on pending publications, in addition to the storage byte budget. |
+| `store_max_put_pool_bytes` | `None` | Optional positive limit on aligned shared-pool regions retained by queued or active PUTs. Excess publications retain their original tensors and acquire staging in the publisher thread. |
 
-Background GETs run whenever shared reuse is enabled and budget is available.
-The scheduler holds affected requests until results are available; misses and
-recoverable read errors follow normal encoding. Objects beyond the remaining
-async budget use the synchronous Store path.
+Core encoder planning selects the current step's images. The Scheduler
+batch-queries Store synchronously for these inputs; misses remain eligible for
+local encoding. Hits reserve normal EncoderCacheManager capacity, sharing
+pending reads across requests. The Manager owns pending state, references and
+rollback. Future images do not independently start reads or reserve capacity.
+Worker GETs load admitted hits in FIFO batches without repeating the existence
+query. Safe GET misses return to normal encoding; there is no synchronous GET
+fallback.
 
-The async byte budget is an admission limit, **not an extra allocation**.
-Ascend Store PUT and GET lease regions from the producer's registered NPU
-staging pool. GET chunks must also fit its aligned available capacity; lack
-of a lease can cause a hit candidate to fall back to encoding. Loaded outputs
-need local-cache storage, and a GET staging lease remains live until cache
-copies and P2P readers finish. Size the EC pool for concurrent P2P, PUT, and
-GET work, independently of Store storage segments.
+PUT and GET share the registered NPU staging pool. Batches account for headers,
+the read-size limit and pool alignment. Temporary pool pressure waits on the
+background thread, outside the native I/O lock. GET leases remain live until
+cache copies and P2P readers finish. PUTs retain individual object regions;
+completed P2P releases unrelated regions without waiting for Store. Cache tensors publish only after copies
+complete. Objects exceeding the read limit or pool capacity fall back to encoding.
 
-Pending-publication bytes, read-chunk bytes, and async-admission bytes control
-different resources. Increasing one does not enlarge the EC pool or Store
-capacity. Publication is best-effort and can be skipped when its budget or
-staging space is unavailable.
+Pending-publication bytes and read-size limits control different resources;
+neither enlarges the EC pool or Store segments. `store_max_put_pool_bytes`
+limits shared staging retention, not every tensor retained by pending PUTs.
+Use `store_read_buffer_bytes` instead of the obsolete `store_cpu_buffer_bytes`
+name. Publication remains best-effort under byte or staging pressure.
 
 ## Separate prefill and decode
 

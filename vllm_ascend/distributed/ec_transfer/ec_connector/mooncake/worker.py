@@ -28,6 +28,10 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.producer import (
 from vllm.distributed.ec_transfer.ec_connector.mooncake.reservation import (
     ConsumerReservationManager,
 )
+from vllm.distributed.ec_transfer.ec_connector.mooncake.store.data import make_embedding_key
+from vllm.distributed.ec_transfer.ec_connector.mooncake.store.store_client import (
+    EmbeddingStoreOperationError,
+)
 from vllm.distributed.ec_transfer.ec_connector.mooncake.transfer import (
     ensure_mooncake_available,
 )
@@ -35,10 +39,6 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.worker import (
     _MAX_CANCELLED_TRANSFER_IDS,
     _RESERVATION_REFRESH_SECONDS,
     ECMooncakeWorker,
-)
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import make_embedding_key
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.store_client import (
-    EmbeddingStoreOperationError,
 )
 from vllm.logger import logger
 from vllm.utils.math_utils import round_up
@@ -126,16 +126,19 @@ class AscendProducerPushManager(ProducerPushManager):
                 records.extend(claimed)
             if not records:
                 return None
+            accepted: Future[bool] = Future()
             try:
-                future = executor.submit(run_batch, records)
+                future = executor.submit(lambda: run_batch(records) if accepted.result() else None)
+                for record in records:
+                    record.batch_future = future
+                    self._batch_ids[record.spec.transfer_id] = None
             except BaseException:
+                accepted.set_result(False)
                 for record in records:
                     record.source_tensor = None
                     self._source_waiters.setdefault(record.spec.mm_hash, {})[record.spec.transfer_id] = None
                 raise
-            for record in records:
-                record.batch_future = future
-                self._batch_ids[record.spec.transfer_id] = None
+            accepted.set_result(True)
             return future
 
 
@@ -208,7 +211,6 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
             store,
             metadata.store_loads,
             on_payloads=self._get_payload_callback(store.namespace, identifiers),
-            lookup_hints=metadata.store_lookup_hints,
         )
         self._store_read_results, self._store_copy_done = self._async_store_get.poll(
             encoder_cache, self._bind_push_source
@@ -308,6 +310,7 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
                 namespace,
                 max_pending_items=max_items,
                 max_pending_bytes=max_bytes,
+                max_put_pool_bytes=self._max_put_pool_bytes,
             )
         except BaseException:
             store_client.close()
@@ -399,9 +402,8 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         ready: list[tuple[ProducerPushRecord, dict[str, Any]]],
         staged: AscendStagedSources,
         store_puts: list[PreparedStorePut],
-        store_futures: list[Future[None]],
     ) -> bool:
-        """Submit Store work and wait only for EC writes, retaining PUT futures."""
+        """Submit Store work with selective leases and wait only for EC writes."""
         source_index = {push.spec.transfer_id: index for index, push in enumerate(pushes)}
         shared_index = {push.spec.mm_hash: index for index, push in enumerate(pushes)}
         independent = getattr(self, "_use_store_independent_te", False)
@@ -440,10 +442,19 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
             if store_puts:
                 assert deferred_store is not None
                 try:
-                    store_futures.append(deferred_store.submit_prepared_batch(store_puts))
+                    future = deferred_store.submit_prepared_batch(store_puts)
+                    for put in store_puts:
+                        lease = put.owners[0]
+                        self._producer_memory.release_after(
+                            lease,
+                            [future],
+                            retain=partial(self._retain_transfer_owners, [lease]),
+                            safe_errors=(EmbeddingStoreOperationError, OSError),
+                        )
                 except EmbeddingStoreOperationError as error:
                     for put in store_puts:
                         deferred_store.abort_prepared(put.ticket)
+                        self._producer_memory.release(put.owners[0])
                     logger.warning("Store publication skipped before submission: %s", error)
             sessions = list(by_session.items())
 
@@ -459,17 +470,6 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
                 deferred_store.store_client._poison(owners)
             return False
         return True
-
-    def _release_after_store(self, staged: AscendStagedSources, store_futures: list[Future[None]]) -> None:
-        """EC writes are settled; only PUT readers still own the slab."""
-        futures = tuple(store_futures)
-        store_futures.clear()
-        self._producer_memory.release_after(
-            staged,
-            futures,
-            retain=partial(self._retain_transfer_owners, [staged]),
-            safe_errors=(EmbeddingStoreOperationError, OSError),
-        )
 
     def _resolve_writable_pushes(
         self,
@@ -518,21 +518,36 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         store_saves: dict[str, PreparedStoreSave],
     ) -> list[PreparedStorePut]:
         """Pair each prepared Store save with its staged header and payload."""
-        staged_by_hash: dict[str, tuple[torch.Tensor, torch.Tensor | None]] = {}
-        for push, tensor, header in zip(stage_pushes, staged.tensors, staged.headers, strict=True):
-            staged_by_hash.setdefault(push.spec.mm_hash, (tensor, header))
+        staged_by_hash: dict[str, int] = {}
+        for index, push in enumerate(stage_pushes):
+            staged_by_hash.setdefault(push.spec.mm_hash, index)
+        store = cast(AscendDeferredStoreBackend, self._output_store)
         store_puts = []
-        for identifier, ticket in store_saves.items():
-            payload, header = staged_by_hash[identifier]
-            assert header is not None
-            store_puts.append(
-                PreparedStorePut(
-                    ticket=ticket,
-                    addresses=[header.data_ptr(), payload.data_ptr()],
-                    sizes=[header.nbytes, payload.nbytes],
-                    owners=[staged],
+        try:
+            for identifier, ticket in store_saves.items():
+                index = staged_by_hash[identifier]
+                payload, header = staged.tensors[index], staged.headers[index]
+                assert header is not None
+                if not store.reserve_put_pool(ticket, staged.regions[index][1]):
+                    try:
+                        store.submit_fallback(ticket)
+                    except EmbeddingStoreOperationError as error:
+                        store.abort_prepared(ticket)
+                        logger.warning("Store fallback skipped before submission: %s", error)
+                    continue
+                lease = self._producer_memory.retain(staged, [index])
+                store_puts.append(
+                    PreparedStorePut(
+                        ticket=ticket,
+                        addresses=[header.data_ptr(), payload.data_ptr()],
+                        sizes=[header.nbytes, payload.nbytes],
+                        owners=[lease],
+                    )
                 )
-            )
+        except BaseException:
+            for put in store_puts:
+                self._producer_memory.release(put.owners[0])
+            raise
         return store_puts
 
     def _push_staged_sources(
@@ -543,15 +558,16 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         store_saves: dict[str, PreparedStoreSave],
     ) -> None:
         """Notify EC independently; retain staged bytes through Store completion."""
-        store_futures: list[Future[None]] = []
         submitted = False
         reusable = False
         try:
             store_puts = self._prepare_store_puts(pushes, staged, store_saves)
             submitted = True
-            if not self._write_staged_sources(pushes, ready, staged, store_puts, store_futures):
+            if not self._write_staged_sources(pushes, ready, staged, store_puts):
                 raise RuntimeError("EC/Store staging completion is unconfirmed")
-            self._release_after_store(staged, store_futures)
+            # PUT readers own selective child leases; settled P2P can retire
+            # the original wave without retaining unrelated object regions.
+            self._producer_memory.release(staged)
             reusable = True
         finally:
             if not submitted:
@@ -686,7 +702,7 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
                 # From this handoff onward, assume native readers may exist
                 # until every write has returned with confirmed completion.
                 reads_settled = False
-                if not self._write_staged_sources(pushes, ready, loaded_sources, [], []):
+                if not self._write_staged_sources(pushes, ready, loaded_sources, []):
                     raise RuntimeError("GET P2P completion is unconfirmed")
                 reads_settled = True
             elif deferred_store is not None:
@@ -721,23 +737,22 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
             raise ValueError("Ascend ECMooncake source tensor must be on NPU")
         ready_event = torch.npu.Event()
         ready_event.record(torch.npu.current_stream(tensor.device))
-        self._producer_pushes.bind_source(mm_hash, tensor, ready_event)
+        acquire_release = None
+        if self.is_consumer:
 
-    def save_caches(
-        self,
-        encoder_cache: dict[str, torch.Tensor],
-        mm_hash: str,
-        **kwargs: Any,
-    ) -> None:
-        """Bind a computed output for P2P and admit it for Store publication."""
-        if self._output_store is None:
-            super().save_caches(encoder_cache, mm_hash, **kwargs)
-            return
-        if not self.is_producer:
-            return
-        tensor = encoder_cache[mm_hash]
-        self._bind_push_source(tensor, mm_hash)
-        self._output_store.save_output(mm_hash, tensor)
+            def acquire() -> Callable[[], None] | None:
+                lease = self._consumer_memory.acquire_resident_lease(mm_hash, tensor)
+                return None if lease is None else partial(self._consumer_memory.release_cached, lease)
+
+            acquire_release = acquire
+        bound = self._producer_pushes.bind_source(mm_hash, tensor, ready_event, acquire_release)
+        if not bound and self._output_store is not None:
+            for ticket in self._output_store.claim_saves([mm_hash]).values():
+                try:
+                    self._output_store.submit_fallback(ticket)
+                except EmbeddingStoreOperationError as error:
+                    self._output_store.abort_prepared(ticket)
+                    logger.warning("Store publication skipped before submission: %s", error)
 
     def build_connector_worker_meta(self) -> ECMooncakeWorkerMetadata | None:
         """Attach asynchronous GET outcomes to upstream worker metadata."""

@@ -97,6 +97,8 @@ class AscendConsumerMemoryPool(ConsumerMemoryPool):
 class AscendProducerMemoryPool(ProducerMemoryPool):
     """Copy producer tensors into registered memory on an NPU stream."""
 
+    _pool_ready: torch.Event | None
+
     def __init__(
         self,
         capacity: int,
@@ -128,6 +130,10 @@ class AscendProducerMemoryPool(ProducerMemoryPool):
             self._allocator.prepare(device, self._transfer)
             if self.tensor is None:
                 raise RuntimeError("Could not initialize the fixed Ascend Mooncake pool")
+            if self.tensor.device.type == "npu" and self._pool_ready is None:
+                event = torch.npu.Event()
+                event.record(torch.npu.current_stream(self.tensor.device))
+                self._pool_ready = event
 
     def _allocate_bytes_locked(
         self,
@@ -193,6 +199,8 @@ class AscendProducerMemoryPool(ProducerMemoryPool):
         stream = getattr(self._local, "stream", None)
         if stream is None:
             stream = torch.npu.Stream(device=pool.device)
+            if self._pool_ready is not None:
+                stream.wait_event(self._pool_ready)
             self._local.stream = stream
         with torch.npu.stream(stream):
             for destination, source in zip(staged, tensors, strict=True):
@@ -262,14 +270,33 @@ class AscendProducerMemoryPool(ProducerMemoryPool):
         """Wait for enough staging space to copy the complete payload batch."""
         return self.stage_with_headers(tensors, [None] * len(tensors), wait=True)
 
+    def retain(self, staged: AscendStagedSources, indices: list[int] | None = None) -> AscendStagedSources:
+        """Borrow selected object regions independently of the P2P owner."""
+        with self._space_available:
+            if self._poisoned or not staged.regions:
+                raise RuntimeError("Cannot retain an unavailable producer lease")
+            selected = list(range(len(staged.regions))) if indices is None else list(dict.fromkeys(indices))
+            regions = [staged.regions[i] for i in selected]
+            tensors = [staged.tensors[i] for i in selected]
+            headers = [staged.headers[i] if staged.headers else None for i in selected]
+            for offset, _ in regions:
+                self._readers[offset] = self._readers.get(offset, 1) + 1
+            return AscendStagedSources(tensors, regions, headers)
+
     def release(self, staged: StagedSources) -> None:
-        """Recycle confirmed regions unless uncertain completion poisoned the pool."""
-        if not staged.regions:
-            return
+        """Recycle each object only after its final confirmed reader retires."""
         with self._space_available:
             if self._poisoned:
                 return
-            self._free_regions(staged.regions)
+            retired = []
+            for offset, size in staged.regions:
+                readers = self._readers.get(offset, 1) - 1
+                if readers:
+                    self._readers[offset] = readers
+                else:
+                    self._readers.pop(offset, None)
+                    retired.append((offset, size))
+            self._free_regions(retired)
             staged.regions.clear()
             self._space_available.notify_all()
 

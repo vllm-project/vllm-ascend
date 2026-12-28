@@ -12,10 +12,10 @@ from functools import partial
 from typing import Any
 
 import torch
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import (
+from vllm.distributed.ec_transfer.ec_connector.mooncake.store.data import (
     TensorSpec,
 )
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.store_client import (
+from vllm.distributed.ec_transfer.ec_connector.mooncake.store.store_client import (
     _MOONCAKE_TENSOR_HEADER,
     _SAFE_PUT_REJECTIONS,
     EmbeddingStoreError,

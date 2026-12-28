@@ -67,3 +67,14 @@ def test_poison_wakes_waiters_without_recycling_live_memory():
             waiting.result(timeout=2)
     pool.release(first)
     assert pool._allocator._free == []
+
+
+def test_selective_put_lease_releases_unrelated_p2p_regions():
+    pool = _make_pool(512)
+    staged = pool.stage_wait([torch.ones(16), torch.ones(16)])
+    put = pool.retain(staged, [1])
+    pool.release(staged)
+    assert pool._allocator._free == [(0, 256)]
+    assert torch.equal(put.tensors[0], torch.ones(16))
+    pool.release(put)
+    assert pool._allocator._free == [(0, 512)]
