@@ -20,6 +20,7 @@ copy_prefill_pool_keys(cache, block_table, keys, first_group, block_size, ratio,
 supports_c8_page_layout(block_size, ratio)
 refresh_pages(cache, pages, table, block_size, sequence_length, *, scales=None, ratio=RATIO)
 write_pages(keys, pages, table, first, end, block_size)
+seed_history(cache, pages, tables, lengths, flags, block_size, num_queries, ratio, *, scales=None)
 read_index_history(cache, table, block_size, first_token, count, key_offset, position_ndim)
 assemble_index_pool_groups(cache, block_table, block_size, key_offset, keys, positions_ndim, segments)
 ```
@@ -36,6 +37,17 @@ The table groups parameters shared by the interfaces above; a parameter belongs 
 | block_size, ratio, key_offset | Attribute | Page geometry, compression ratio and byte/word sidecar location expected by entry | Host int | N/A |
 | write | Attribute | True writes keys into cache; False reads into keys | bool | N/A |
 | return / supplied destinations | Output | Copied keys/positions or updated scoring pages; address helper returns device addresses | Tensor / tuple / None | ND |
+
+On graph admission, seed_history restores complete groups before the query
+window from the transferable BF16 cache. For C8 pages, it regenerates both
+E4M3 codes and FP32 scales using the eager refresh conversion. Warm requests
+skip the copy. The normal decode update owns groups completed in this step.
+
+History refresh stripes disjoint 16-group tiles across up to 64 programs per
+request. With ratio 4 and page sizes divisible by 64, each tile reads one page
+ID and loads the key lanes as a strided 64-by-32 BF16 tile. Partial final tiles
+may read the rest of an allocated page, but only complete historical groups
+are written. Other page geometries retain the existing address helper.
 
 ## Constraints
 
@@ -59,12 +71,19 @@ retains its fixed64-token read contract.
 | `_copy_pool_keys` | `ROW_WIDTH`, `BLOCK_SIZE`, `RATIO`, `LANES_PER_ROW`, `WIDTH`, `GROUPS`, `WRITE`, `DEVICE_START`, `DEVICE_END`, `WRITE_C8` | `triton.jit(do_not_specialize=['first_group', 'num_groups'])` |
 | `_refresh_pages` | `ROW_WIDTH`, `PAGE_SIZE`, `QUANTIZED`, `COPY_GROUPS`, `WIDTH`, `RATIO` | `triton.jit(do_not_specialize=['end_group'])` |
 | `_write_pages` | `PAGE_SIZE`, `COPY_GROUPS`, `WIDTH`, `RATIO` | `triton.jit(do_not_specialize=['count'])` |
+| `_seed_history` | `STRIDE`, `ROW`, `BLOCK`, `Q`, `R`, `SPLITS`, `QUANTIZED` | `triton.jit` |
 | `_read_index_history` | `PAGE_ROWS`, `ROW_WORDS`, `KEY_OFFSET`, `KEY_WORDS` | `triton.jit(do_not_specialize=['first_token'])` |
 | `_assemble_index_pool_groups` | `PAGE_ROWS`, `KEY_ROW`, `POSITION_ROW`, `KEY_START`, `POSITION_START`, `AXES`, `WITH_HISTORY`, `TILE` | `triton.jit(do_not_specialize=['First', 'Past', 'Current', 'Rows', 'Destination', 'HistoryIndex'])` |
 
 Tensor pointer dtypes, optional-Tensor presence and effective compiler options also contribute to compilation. Runtime scalar alignment/value classes retain Triton's normal behavior unless explicitly suppressed by the decorators above. A grid change alone is not a new specialization; dimensions/strides passed as constexpr are. Source/compiler changes invalidate old cached artifacts. First-dispatch times, including compilation, are recorded separately in the validation probes. Full-model cold compilation and cache restoration have not been benchmarked for this candidate.
 
 There is no new standalone warmup registration in this file. Use the same public wrapper during dummy/capture and runtime execution, preserving the selected branch, layout and persistent buffers. An eager allocation is not by itself evidence that arbitrary changed shapes or addresses are safe during replay.
+
+The history-refresh split count depends on host-visible table capacity and
+page geometry, not device lengths or refresh flags. Those device values can
+change during replay without changing the launch shape. `SPLITS` is a new
+compile-time specialization; warmup and capture must use the same wrapper and
+capacity as runtime. The change adds no extra graph capture.
 
 ## Origin and Differences
 

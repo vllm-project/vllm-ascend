@@ -261,11 +261,11 @@ def runtime(monkeypatch):
     }
     # Transport and sharding use the repository implementations, including
     # multi-dimensional residuals and zero-length token tensors.
-    transport = ast.parse((ROOT / "vllm_ascend/worker/v2/pp_transport.py").read_text())
+    transport = ast.parse((ROOT / "vllm_ascend/distributed/pp_transport/pp_util.py").read_text())
     enum_node = next(node for node in transport.body if getattr(node, "name", None) == "PPTransportDataType")
     exec(compile(ast.Module(body=[enum_node], type_ignores=[]), "pp_transport.py", "exec"), namespace)
     load_definitions(
-        "vllm_ascend/worker/v2/pp_transport.py",
+        "vllm_ascend/distributed/pp_transport/pp_util.py",
         {
             "_get_transport_key_prefix",
             "get_pp_transport_tensors",

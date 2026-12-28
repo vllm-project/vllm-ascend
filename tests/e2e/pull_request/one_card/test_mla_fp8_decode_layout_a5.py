@@ -134,7 +134,6 @@ def _case(monkeypatch, num_tokens, speculative, fp8):
     impl.qk_rope_head_dim = ROPE_DIM
     impl.v_head_dim = VALUE_DIM
     impl.scale = (LATENT_DIM + ROPE_DIM) ** -0.5
-    impl.enable_kv_nz = False
     impl.sliding_window = None
     impl.support_fp8_attention = True
     impl.fa_quant_layer = fp8
@@ -436,6 +435,7 @@ def test_quant_flashmla_prefill_reads_fp8_history_across_pages(monkeypatch):
         _reorg_kvcache=lambda k, v, **_: (k, v),
         kv_b_proj=project,
     )
+    impl._load_context_chunk = AscendMLAImpl._load_context_chunk.__get__(impl)
     q_nope = torch.randn(2, heads, head_dim, generator=generator).bfloat16().to(device)
     q_pe = torch.randn(2, heads, rope_dim, generator=generator).bfloat16().to(device)
     prefix = torch.zeros_like(q_nope)

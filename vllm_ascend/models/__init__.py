@@ -28,6 +28,8 @@ def register_model():
         from .mistral5.config import register_mistral5_config
 
         register_mistral5_config()
+        if "Mistral5MTP" in ModelRegistry.get_supported_archs():
+            ModelRegistry.register_model("Mistral5MTP", "vllm_ascend.models.mistral5.mtp:AscendMistral5NanoMTP")
         # The upstream Pixtral wrapper resolves its text decoder through ModelRegistry.
         ModelRegistry.register_model(
             "Mistral5ForCausalLM", "vllm_ascend.models.mistral5.model:AscendMistral5NanoForCausalLM"
@@ -43,6 +45,7 @@ def register_model():
         "HYV4FlashVLForConditionalGeneration",
         "vllm_ascend.models.hy_v4_flash.model:AscendHYV4FlashVLForConditionalGeneration",
     )
+    ModelRegistry.register_model("ErgoForCausalLM", "vllm_ascend.models.ergo:AscendErgoForCausalLM")
     ModelRegistry.register_model(
         "Inkling2LoopForConditionalGeneration",
         "vllm_ascend.models.inkling2.loop:AscendInkling2LoopForConditionalGeneration",
@@ -160,6 +163,10 @@ def register_model():
     ModelRegistry.register_model("DeepSeekMTPModel", "vllm_ascend.models.deepseek_mtp:AscendDeepSeekMTP")
     ModelRegistry.register_model("DeepseekV32MTPModel", "vllm_ascend.models.deepseek_mtp:AscendDeepSeekMTP")
     ModelRegistry.register_model("GlmMoeDsaForCausalLM", "vllm_ascend.models.deepseek_mtp:AscendGlmMoeDsaForCausalLM")
+    ModelRegistry.register_model("GlmLoopForCausalLM", "vllm_ascend.models.glm54.model:Glm54ForCausalLM")
+    ModelRegistry.register_model(
+        "GlmLoopForConditionalGeneration", "vllm_ascend.models.glm54.multimodal:Glm54ForConditionalGeneration"
+    )
     # Ascend Qwen3.5-VL: NPU-side image preprocessing (resize/patchify +
     # fused rescale/normalize); overwrites the upstream architecture mapping,
     # same pattern as AscendDeepseekV4ForConditionalGeneration (see PR #15457).

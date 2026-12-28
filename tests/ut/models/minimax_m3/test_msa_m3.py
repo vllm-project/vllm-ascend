@@ -2305,7 +2305,10 @@ def test_indexer_cp_validates_before_text_model_loading(monkeypatch, field, valu
 
 @pytest.mark.parametrize("tp,rank", [(tp, rank) for tp in (2, 4) for rank in range(tp)])
 @pytest.mark.parametrize("packed", [False, True])
-def test_indexer_cp_weight_loaders_preserve_main_shards_and_full_index_query(monkeypatch, tp, rank, packed):
+@pytest.mark.parametrize("checkpoint_dtype", [torch.int64, torch.uint8, torch.float8_e8m0fnu])
+def test_indexer_cp_weight_loaders_preserve_main_shards_and_full_index_query(
+    monkeypatch, tp, rank, packed, checkpoint_dtype
+):
     monkeypatch.setattr(msa_m3_module, "get_tensor_model_parallel_world_size", lambda: tp)
     monkeypatch.setattr(msa_m3_module, "get_parallel_op", lambda *args: (None, None, None))
     monkeypatch.setattr(
@@ -2313,21 +2316,26 @@ def test_indexer_cp_weight_loaders_preserve_main_shards_and_full_index_query(mon
     )
     if packed:
         layer = msa_m3_module.AscendMiniMaxM3QKVParallelLinearWithIndexer(8, 4, 8, 4, 4, 4, replicate_index_query=True)
-        parts = [torch.arange(n * 8).view(n, 8) for n in (32, 16, 16, 16, 4)]
-        local = [part.chunk(tp)[rank] for part in parts[:3]] + parts[3:]
+        rows: tuple[int, ...] = (32, 16, 16, 16, 4)
     else:
         layer = AscendMiniMaxM3IndexerLinear(8, 4, 128, replicate_index_query=True)
-        parts = [torch.arange(n * 8).view(n, 8) for n in (512, 128)]
-        local = parts
+        rows = (512, 128)
+
+    # At TP=4 the smallest Q shard has 8 rows. Width 33 covers all bytes without repeating at rank boundaries.
+    width = 8 if checkpoint_dtype == torch.int64 else 33
+    storage_dtype = torch.uint8 if checkpoint_dtype == torch.float8_e8m0fnu else checkpoint_dtype
+    parts = [(torch.arange(n * width) + i).to(storage_dtype).reshape(n, width) for i, n in enumerate(rows)]
+    local = [part.chunk(tp)[rank] for part in parts[:3]] + parts[3:] if packed else parts
     layer.tp_size, layer.tp_rank = tp, rank
     expected, offset = torch.cat(local), 0
     param = torch.nn.Parameter(torch.empty_like(expected), requires_grad=False)
     param.output_dim = 0
     shard_ids = layer.shard_ids if packed else ("index_q", "index_k")
     for shard, weight, piece in zip(shard_ids, parts, local):
-        layer.weight_loader(param, weight, shard)
+        checkpoint = weight.view(checkpoint_dtype)
+        layer.weight_loader(param, checkpoint, shard)
         v2 = MagicMock()
-        layer.weight_loader_v2(v2, weight, shard)
+        layer.weight_loader_v2(v2, checkpoint, shard)
         args = v2.load_qkv_weight.call_args.kwargs
         assert (args["shard_offset"], args["shard_size"], args["tp_rank"]) == (offset, len(piece), rank)
         source_rank = rank if shard == "q" else rank // args["num_heads"]

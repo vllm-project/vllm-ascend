@@ -12,13 +12,12 @@ import torch.nn.functional as F
 from vllm_ascend import ascend_forward_context
 from vllm_ascend.models.glm5next import kda as model_kda
 from vllm_ascend.models.glm5next import kda_input_projection_tp
-from vllm_ascend.ops import linear_op
+from vllm_ascend.ops import head_parallel, linear_op
 
 
 @pytest.mark.parametrize("size", [2, 4, 8])
 @pytest.mark.parametrize("explicit_group", [False, True])
-@pytest.mark.parametrize("direction", ["column", "row"])
-def test_projection_selects_explicit_group_without_forwarding_it(monkeypatch, size, explicit_group, direction):
+def test_column_projection_selects_group_without_forwarding_it(monkeypatch, size, explicit_group):
     pcp_group = SimpleNamespace(world_size=2, rank_in_group=1)
     tp_group = SimpleNamespace(world_size=2, rank_in_group=1)
     kda_group = SimpleNamespace(world_size=size, rank_in_group=size - 1)
@@ -28,27 +27,20 @@ def test_projection_selects_explicit_group_without_forwarding_it(monkeypatch, si
 
     def linear_init(self, input_size, output_size, **kwargs):
         torch.nn.Module.__init__(self)
-        self.update_param_tp_status = lambda: None
         seen.update(input_size=input_size, output_size=output_size, **kwargs)
 
-    monkeypatch.setattr(model_kda, "get_pcp_group", lambda: pcp_group)
-    monkeypatch.setattr(model_kda, "get_tp_group", lambda: tp_group)
-    base = model_kda.ColumnParallelLinear if direction == "column" else model_kda.RowParallelLinear
-    cls = model_kda.PCPColumnParallelLinear if direction == "column" else model_kda.PCPRowParallelLinear
-    monkeypatch.setattr(base, "__init__", linear_init)
-    layer = cls(4 * size, 8 * size, tp_group=kda_group if explicit_group else None)
+    monkeypatch.setattr(head_parallel, "get_pcp_group", lambda: pcp_group)
+    monkeypatch.setattr(head_parallel, "get_tp_group", lambda: tp_group)
+    monkeypatch.setattr(model_kda.ColumnParallelLinear, "__init__", linear_init)
+    layer = head_parallel.HeadParallelColumnLinear(4 * size, 8 * size, tp_group=kda_group if explicit_group else None)
     assert layer.tp_group is (kda_group if explicit_group else tp_group)
     assert layer.pcp_group is (None if explicit_group else pcp_group)
-    if direction == "column":
-        assert seen == {
-            "input_size": 4 * size,
-            "output_size": 8 * size,
-            "tp_rank": expected_rank,
-            "tp_size": expected_size,
-        }
-    else:
-        assert seen == {"input_size": 4 * size // expected_size, "output_size": 8 * size, "disable_tp": True}
-        assert layer.tp_rank == expected_rank and layer.tp_size == expected_size
+    assert seen == {
+        "input_size": 4 * size,
+        "output_size": 8 * size,
+        "tp_rank": expected_rank,
+        "tp_size": expected_size,
+    }
 
 
 class CollectiveReference:
