@@ -61,9 +61,8 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     LAYERWISE_REUSE_BACKING_BYTES,
     get_layerwise_reuse_backing_bytes,
 )
-from vllm_ascend.hisparse.c8 import restore_c8_indexer_pages
-from vllm_ascend.hisparse.dspark import select_hisparse_groups_for_dspark
-from vllm_ascend.hisparse.layout import get_hybrid_sfa_hisparse_groups
+from vllm_ascend.hisparse.layout import get_hisparse_layout
+from vllm_ascend.hisparse.utils import is_hisparse_enabled
 from vllm_ascend.models.deepseek_v4.cache_config import (
     _get_kv_cache_groups_uniform_groups,
     get_deepseek_v4_cache_layout,
@@ -113,7 +112,6 @@ from vllm_ascend.models.step5.cache_config import (
     is_step5_kv_cache_spec,
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
-from vllm_ascend.utils import vllm_version_is
 
 
 @dataclass
@@ -122,11 +120,6 @@ class _DSparkKVCacheGroup(KVCacheGroup):
     draft_prefix_only: bool = field(default=False, compare=False)
     resident_context: bool = field(default=False, compare=False)
     backing_layers: dict[str, str] = field(default_factory=dict, compare=False)
-
-
-def _is_hisparse_enabled(vllm_config: VllmConfig) -> bool:
-    attention = getattr(vllm_config, "attention_config", None)
-    return getattr(attention, "hisparse_config", None) is not None
 
 
 def _get_shared_backing_groups(
@@ -167,7 +160,7 @@ def _plan_shared_backing(
     # Preserve the draft window here, before generic grouping promotes it
     # to full attention. The producer keeps its unified block table.
     if (
-        _is_hisparse_enabled(config)
+        is_hisparse_enabled(config)
         or config.parallel_config.pipeline_parallel_size != 1
         or KVPPConfig.from_vllm_config(config).size != 1
         or not get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
@@ -227,6 +220,22 @@ def _plan_shared_backing(
     return groups
 
 
+# Supported multi-group models that still allocate separate per-layer KV buffers
+# instead of sharing one backing pool across groups.
+_PER_LAYER_MULTI_GROUP_MODEL_TYPES = (
+    "cohere_asr",
+    # Exercised by tests/e2e/models/configs/gemma-3-4b-it.yaml.
+    "gemma3_text",
+    "minimax_m3",
+    "minimax_m3_text",
+    "minimax_m3_vl_text",
+    "muse_glimmer",
+    "muse_glimmer_text",
+    # Still exercised by PR E2E tests/e2e/pull_request/one_card/test_vlm.py.
+    "whisper",
+)
+
+
 class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
     """Build Ascend cache layouts with vLLM's cross-worker planning flow."""
 
@@ -257,16 +266,11 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         return groups
 
     def _get_native_groups(self, vllm_config, configs):
-        if _is_hisparse_enabled(vllm_config):
-            hisparse_groups = get_hybrid_sfa_hisparse_groups(vllm_config, configs)
-            if hisparse_groups is None:
-                hisparse_groups = restore_c8_indexer_pages(super().get_kv_cache_groups(vllm_config, configs), configs)
-                speculative = getattr(vllm_config, "speculative_config", None)
-                if speculative is not None and speculative.method == "dspark":
-                    hisparse_groups = select_hisparse_groups_for_dspark(
-                        vllm_config, configs, hisparse_groups, builder=self
-                    )
+        if is_hisparse_enabled(vllm_config):
+            layout = get_hisparse_layout(tuple(config.spec for config in configs.values()))
+            hisparse_groups = layout.make_groups(vllm_config, configs, builder=self)
             return _apply_hisparse_ascendstore_admission(vllm_config, hisparse_groups)
+
         specs = {name: config.spec for name, config in configs.items()}
         if is_deepseek_v41_cache(specs):
             return group_layer_configs(configs)
@@ -310,7 +314,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             config.scheduler_metadata_fields = ()
             return config
         host_pool_plan: AbstractContextManager[None] = nullcontext()
-        hisparse_enabled = _is_hisparse_enabled(vllm_config)
+        hisparse_enabled = is_hisparse_enabled(vllm_config)
         if hisparse_enabled:
             from vllm_ascend.hisparse.host_pool import plan_shared_host_pool
 
@@ -387,7 +391,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         kv_cache_groups,
     ) -> int | None:
         """Return the pool cost used to build the native descriptors."""
-        if _is_hisparse_enabled(vllm_config):
+        if is_hisparse_enabled(vllm_config):
             return super()._get_pool_bytes_per_block(vllm_config, kv_cache_groups)
         if get_shared_backing_layers(kv_cache_groups):
             return _upstream_pool_bytes_per_block(vllm_config, kv_cache_groups[:1])
@@ -413,6 +417,29 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         hy4_bytes = get_hy4_kv_cache_bytes_per_block(vllm_config, native_groups)
         if hy4_bytes is not None:
             return hy4_bytes
+        device_groups = [group for group in native_groups if not getattr(group, "host_resident", False)]
+        if len(device_groups) > 1:
+            needs_per_layer_sum = False
+            if not get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PATCHES):
+                from vllm_ascend._310p.kv_cache_sharing import get_310p_shared_cache_slots
+
+                layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+                needs_per_layer_sum = not get_310p_shared_cache_slots(device_groups, layout)
+            else:
+                model_type = vllm_config.model_config.hf_text_config.model_type
+                if model_type in _PER_LAYER_MULTI_GROUP_MODEL_TYPES:
+                    needs_per_layer_sum = True
+                elif model_type == "gemma4_text":
+                    from vllm_ascend.worker.v2.attn_utils import can_share_full_and_sliding_kv_cache
+
+                    per_layer_specs = [
+                        spec for group in device_groups for spec in get_group_layer_layouts(group).values()
+                    ]
+                    needs_per_layer_sum = not can_share_full_and_sliding_kv_cache(vllm_config, per_layer_specs)
+            if needs_per_layer_sum:
+                return sum(
+                    spec.page_size_bytes for group in device_groups for spec in get_group_layer_layouts(group).values()
+                )
         return super()._get_pool_bytes_per_block(vllm_config, native_groups)
 
 
@@ -423,10 +450,7 @@ def _apply_hisparse_ascendstore_admission(vllm_config, groups):
     if transfer_config is None or not transfer_config.has_connector("AscendStoreConnector"):
         return groups
 
-    if vllm_version_is("0.35.0"):
-        from vllm.v1.core.single_type_kv_cache_manager import HiSparseResidentManager as HiSparseDeviceManager
-    else:
-        from vllm.v1.core.single_type_kv_cache_manager import HiSparseDeviceManager
+    from vllm.v1.core.single_type_kv_cache_manager import HiSparseDeviceManager
 
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.admission import (
         AscendStoreHiSparseResidentManager,

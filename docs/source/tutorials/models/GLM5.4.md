@@ -8,7 +8,7 @@
 
     2. The "PD Separation Deployment" mentioned in this document is provided only as an example/reference design to demonstrate the basic process of deploying Prefill and Decode in separated mode. It is not recommended for use in the production environment.
 
-        **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM-Ascend is recommended.**
+        **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM Ascend is recommended.**
 
 GLM-5.4 is the first flagship model in the GLM-5 series built on the Loop Transformer architecture. A Loop Transformer runs the same group of layers repeatedly, reusing their weights on each pass. This allows GLM-5.4 to reason more deeply without increasing its parameter count and achieve results comparable to those of a larger model.
 
@@ -161,7 +161,7 @@ Select your hardware tab and follow the steps on each node.
 All three platforms use Mooncake for layerwise KV transfer, MemCache on
 Prefill and HiSparse on Decode.
 
-Run either the vLLM Ascend layerwise proxy or the MindIE-Motor Coordinator
+Run either the vLLM Ascend layerwise proxy or the MindIE Motor Coordinator
 on port `8000`. Set `<PROXY_IP>` to an IPv4 address reachable from all
 Decode nodes. The layerwise proxy rejects `0.0.0.0`.
 
@@ -1094,7 +1094,7 @@ if __name__ == "__main__":
             8000 8001 8002 8003 8004 8005 8006 8007
     ```
 
-    Alternatively, use the MindIE-Motor Coordinator. D0 and D1 form one
+    Alternatively, use the MindIE Motor Coordinator. D0 and D1 form one
     DP16 group, so list both nodes in a single quoted `--decode` argument.
 
     ```shell

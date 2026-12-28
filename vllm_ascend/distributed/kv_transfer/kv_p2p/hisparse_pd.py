@@ -16,10 +16,10 @@ import torch
 from typing_extensions import override
 from vllm.config import ModelConfig, VllmConfig
 from vllm.utils.math_utils import cdiv
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, MambaManager
 from vllm.v1.hisparse.binding import _largest_exact_kernel_block_size
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheSpec, MambaSpec, MLAAttentionSpec
 
-from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, FullAttentionSpec, get_group_layer_layouts
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakePullConnector, MooncakePushConnector
@@ -337,7 +337,7 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
                         "HiSparse Pull requires local kernel block size == Host Source page size "
                         f"(local_scale must be 1, got {local_scale})"
                     )
-                host_source_page_size: int = self.kv_cache_specs[self.spec_indices[local_index]].block_size
+                host_source_page_size = kv_cache_group.block_size
                 remote_layer_block_size: int = pp_metadata.layer_block_sizes[remote_index]
                 # K and V share one page ID, so each component must span the same tokens.
                 scales = pp_metadata.block_size_scales[remote_index]
@@ -706,11 +706,19 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
     _qsa: bool
 
     @staticmethod
-    def _get_transfer_block_layout(spec, cache, kv_cache_layout=None, *, tp_size=None):
+    def _get_transfer_block_layout(
+        spec: KVCacheSpec,
+        cache: torch.Tensor,
+        kv_cache_layout: str | None = None,
+        *,
+        tp_size: int | None = None,
+        is_circular: bool = False,
+    ) -> tuple[tuple[int, ...], bool]:
         shape = tuple(cache.shape[1:])
         if (
-            isinstance(spec, FullAttentionSpec)
+            isinstance(spec, AttentionSpec)
             and not isinstance(spec, MLAAttentionSpec)
+            and not is_circular
             and spec.num_kv_heads > 1
             and len(shape) == 3
             # Host retains its allocator's HND logical view over token-major bytes.
@@ -722,7 +730,9 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
             if cache.stride(0) < cache[0].numel():
                 raise ValueError("HiSparse attention pages must not overlap")
             return shape, False
-        return MooncakeBaseConnectorWorker._get_transfer_block_layout(spec, cache, kv_cache_layout, tp_size=tp_size)
+        return MooncakeBaseConnectorWorker._get_transfer_block_layout(
+            spec, cache, kv_cache_layout, tp_size=tp_size, is_circular=is_circular
+        )
 
     def _register_transfer_buffers(self, ptrs: list[int], lengths: list[int]) -> None:
         # URMA is communication-based: both P sources and D Host/Indexer destinations need MRs.
@@ -841,7 +851,7 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
                 if indexer_page_size is None:
                     # Repeat Core's page selection before packing. One Indexer page
                     # can span several Host pages, even with the same P/D block size.
-                    specs = get_group_layer_layouts(config.kv_cache_groups[group_id])
+                    specs = config.kv_cache_groups[group_id].kv_cache_specs
                     context = self.vllm_config.compilation_config.static_forward_context
                     indexer_page_size = _largest_exact_kernel_block_size(
                         config.kv_cache_groups[config.host_group_ids[0]].block_size,
@@ -937,7 +947,7 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
                 raise ValueError("HiSparse Push requires one Host Source and one or two P components")
             # Separate GQA K/V planes use the same component contract as MLA;
             # the component descriptor retains the head stride for Host rows.
-            if isinstance(spec, FullAttentionSpec) and len(local_bases) != 2:
+            if not isinstance(spec, MLAAttentionSpec) and len(local_bases) != 2:
                 raise ValueError("HiSparse Push requires separate K and V planes for full attention")
             row_bytes, components = _mla_components(
                 kernel_block_size,
@@ -1098,10 +1108,10 @@ def _validate_qsa_state_transfer(kv_cache_config: KVCacheConfig) -> None:
     # The handshake only sees registered layers, so check every state owner before filtering.
     has_ring = has_gdn = False
     for group in kv_cache_config.kv_cache_groups:
-        for name, spec in get_group_layer_layouts(group).items():
-            if isinstance(spec, CircularBufferSpec):
+        for name, spec in group.kv_cache_specs.items():
+            if issubclass(group.manager_cls, CircularBufferManager):
                 has_ring = True
-            elif isinstance(spec, MambaSpec) and len(spec.shapes) == 2:
+            elif issubclass(group.manager_cls, MambaManager) and isinstance(spec, MambaSpec) and len(spec.shapes) == 2:
                 has_gdn = True
             else:
                 continue
