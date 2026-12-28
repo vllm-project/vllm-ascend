@@ -1,0 +1,7 @@
+pr: 29044
+entries:
+  - category: bugfix
+    text: >-
+      Kimi K3.1 DSpark decode nodes using the recompute scheduler and fine-grained
+      tensor parallelism can reserve internal verification space when both models
+      have position headroom. The configured context limit still caps generation.
