@@ -210,12 +210,14 @@ class AscendIndexerOps:
         key_cache: torch.Tensor,
         full_cache: torch.Tensor | None,
         slot_mapping: torch.Tensor,
+        scale_cache: torch.Tensor | None = None,
     ):
         return self.device_operator.indexer_quant_scatter_part1(
             key,
             key_cache,
             full_cache,
             slot_mapping,
+            indexer_scale_cache=scale_cache,
         )
 
     def update_scale_cache(
@@ -240,7 +242,7 @@ class AscendIndexerOps:
         metadata: typing.Any,
     ) -> torch.Tensor:
         wait_for_device_metadata(DeviceMetadataStage.INDEXER, id(metadata.qli_metadata))
-        topk_idxs, _ = torch.ops._C_ascend.npu_quant_lightning_indexer_v2(
+        topk_idxs, _ = self.device_operator.get_dsa_lightning_indexer_op()(
             query=query,
             key=key_cache,
             weights=self.device_operator.prepare_dsa_indexer_weights(weights),
@@ -401,6 +403,7 @@ class DeepseekV4Indexer(nn.Module):
             key_cache,
             full_cache,
             slot_mapping,
+            scale_cache=scale_cache,
         )
         if key_scale is not None:
             self.ops.update_scale_cache(
@@ -553,6 +556,7 @@ class DeepseekV4Indexer(nn.Module):
                     indexer_k_cache,
                     indexer_full_cache,
                     slot_mapping_indexer,
+                    scale_cache=indexer_scale_cache,
                 )
 
         # Main: matmul q from qr (directly submit, V/C different engines dispatch naturally)
@@ -574,12 +578,12 @@ class DeepseekV4Indexer(nn.Module):
         q = q.view(-1, self.n_heads, self.head_dim)
 
         # ===== Part2: rope[V] (main only) =====
-        torch.ops._C_ascend.inplace_partial_rotary_mul(  # rope
-            q.unsqueeze(1),
+        self.ops.device_operator.apply_partial_rotary_inplace(  # rope
+            q,
             cos,
             sin,
-            rotary_mode="interleave",
-            partial_slice=[self.head_dim - self.rope_head_dim, self.head_dim],
+            start=self.head_dim - self.rope_head_dim,
+            end=self.head_dim,
         )
 
         # Wait for aux_stream kv_scatter to complete before proceeding
@@ -686,12 +690,12 @@ class DeepseekV4Indexer(nn.Module):
             q = self.wq_b(qr)
         q = q.view(-1, self.n_heads, self.head_dim)  # [T, N, D]
 
-        torch.ops._C_ascend.inplace_partial_rotary_mul(
-            q.unsqueeze(1),
+        self.ops.device_operator.apply_partial_rotary_inplace(
+            q,
             cos,
             sin,
-            rotary_mode="interleave",
-            partial_slice=[self.head_dim - self.rope_head_dim, self.head_dim],
+            start=self.head_dim - self.rope_head_dim,
+            end=self.head_dim,
         )
 
         q = rotate_activation(q, hadamard)

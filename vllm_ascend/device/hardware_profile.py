@@ -243,6 +243,19 @@ class HardwareCapability(Enum):
     GMM1_SITU_QUANT_MSD = auto()
     # Enable the custom QSFA route for GLM DSA packed INT8 attention.
     GLM_DSA_PACKED_INT8_QSFA = auto()
+    # Route DeepSeek-V4 compressor through CANN cann_ops_transformer.compressor
+    # followed by RMSNorm and partial RoPE.
+    COMPRESSOR_DELIVERED = auto()
+    # Route FP8 indexer cache quant+scatter and QLI through CANN cann_ops_transformer.ops.
+    INDEXER_QUANT_CACHE_DELIVERED = auto()
+    # Route partial RoPE through CANN cann_ops_transformer.inplace_partial_rotary_mul
+    # with npu_rotary_mul fallback.
+    INPLACE_PARTIAL_ROTARY_MUL_DELIVERED = auto()
+    # Route mHC pre/post operators through CANN cann_ops_transformer (mhc_pre_sinkhorn / mhc_post).
+    MHC_DELIVERED = auto()
+    # Route text-only DeepSeek-V4 hash gating through PyTorch Adapter (PTA)
+    # torch_npu.npu_moe_gating_top_k while keeping VL/EPLB on the custom op.
+    MOE_GATING_TOP_K_HASH_PTA = auto()
 
 
 class WeightFormat(Enum):
