@@ -467,7 +467,10 @@ def test_ple_checkpoint_requires_non_spec_query_starts(monkeypatch: pytest.Monke
     updates: list[bool] = []
     monkeypatch.setattr(ple, "_set_allow_internal_format", updates.append)
     monkeypatch.setattr(ple, "wait_for_kv_layer_from_connector", Mock())
-    layer = _make_ple_layer(torch.randn(3, 14, 4), Mock())
+    dispatch = Mock()
+    exporter = Mock()
+    layer = _make_ple_layer(torch.randn(3, 14, 4), dispatch)
+    layer._checkpoint_exporter = exporter
     metadata = _DummyPLEMetadata()
     metadata.checkpoint = object()
     metadata.non_spec_query_start_loc = None
@@ -476,6 +479,8 @@ def test_ple_checkpoint_requires_non_spec_query_starts(monkeypatch: pytest.Monke
 
     with pytest.raises(ValueError, match="non_spec_query_start_loc"):
         ple._wrap_ple_short_conv(Mock())(layer, torch.randn(2, 4), torch.zeros(2, 4), None)
+    dispatch.assert_not_called()
+    exporter.export.assert_not_called()
     assert updates == [False, True]
 
 

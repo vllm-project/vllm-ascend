@@ -347,6 +347,13 @@ def _wrap_ple_short_conv(original: Callable[..., Any]) -> Callable[..., Any]:
             use_pcp = local_metadata is not None or global_pcp
             conv_residual = torch.zeros_like(conv_inputs) if use_pcp else residual
             checkpoint = layer_attn_metadata.checkpoint
+            cu_seqlens = None
+            if checkpoint is not None and not use_pcp:
+                # Checkpoint rows include regular decodes but exclude spec
+                # decodes. Validate the non-spec starts before writing state.
+                cu_seqlens = layer_attn_metadata.non_spec_query_start_loc
+                if cu_seqlens is None:
+                    raise ValueError("non_spec_query_start_loc is required for PLE checkpoints")
             # Upstream main can export inside its dispatcher, which expects DS
             # state. Ascend dispatches with SD state and exports the DS view below.
             dispatch_metadata = (
@@ -366,12 +373,7 @@ def _wrap_ple_short_conv(original: Callable[..., Any]) -> Callable[..., Any]:
                 residual.add_(conv_residual)
                 if outer_residual is not None:
                     residual.add_(outer_residual)
-            if not use_pcp and checkpoint is not None:
-                # Checkpoint rows include regular decodes but exclude spec
-                # decodes. Use the whole non-spec token map, including decodes.
-                cu_seqlens = layer_attn_metadata.non_spec_query_start_loc
-                if cu_seqlens is None:
-                    raise ValueError("non_spec_query_start_loc is required for PLE checkpoints")
+            if checkpoint is not None and cu_seqlens is not None:
                 self._checkpoint_exporter.export(
                     checkpoint,
                     raw_qkv=inputs,
