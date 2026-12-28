@@ -399,6 +399,7 @@ class AscendHYV4FlashModel(HYV4FlashModel):
     engram_hash: Any
     _engram_prefetch_stream: Any
     _static_eplb = False
+    _use_latent_moe = False
     decoder_layer_cls = AscendHYV4FlashDecoderLayer
     engram_cls = FlashEngram
     engram_hash_cls = FlashNgramHashState
@@ -407,6 +408,11 @@ class AscendHYV4FlashModel(HYV4FlashModel):
         pipeline_parallel = vllm_config.parallel_config.pipeline_parallel_size > 1
         HYV4Model.__init__(self, vllm_config=vllm_config, prefix=prefix)
         self._static_eplb = vllm_config.parallel_config.enable_eplb and get_ascend_config().eplb_config.mode == "static"
+        self._use_latent_moe = get_ascend_config().enable_catccos_latent_moe
+        if self._use_latent_moe:
+            from .latent_moe import validate_config
+
+            validate_config(vllm_config, self.config)
         self._init_mega_mhc_identity(vllm_config.scheduler_config.max_num_batched_tokens)
         if self.enable_ihc and get_pp_group().is_last_rank:
             self.hc_head = FlashHCHeadLayer(
@@ -490,6 +496,27 @@ class AscendHYV4FlashModel(HYV4FlashModel):
                 offset = cast(int, module.ep_rank) * self.num_local_physical_experts
                 part = (offset + slots[logical_id], shard)
         super()._record_part(name, part)
+
+    def verify_loaded_parts(self) -> None:
+        super().verify_loaded_parts()
+        if not self._use_latent_moe:
+            return
+
+        from pathlib import Path
+
+        from vllm.distributed import get_ep_group
+        from vllm.envs import VLLM_CACHE_ROOT
+
+        from .latent_moe import LatentMoERuntime
+
+        # Weight streams may be interleaved. Pack once after the complete
+        # checkpoint audit, before ModelSlim transforms the planar weights.
+        layers = [layer.mlp for layer in self.layers if isinstance(layer.mlp, AscendFlashMoE)]
+        if any(moe.latent_moe is not None for moe in layers):
+            raise RuntimeError("CatCCOS LatentMoE does not support weight reload")
+        runtime = LatentMoERuntime(get_ep_group().cpu_group, Path(VLLM_CACHE_ROOT) / "catccos_latent_moe")
+        for moe in layers:
+            moe.latent_moe = runtime.bind(moe)
 
     def load_weights(self, weights):
         if self.pipeline_parallel:

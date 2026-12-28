@@ -12,6 +12,7 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.models.hy_v4_flash.nvidia.moe import HYV4FlashMoE
 
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.fused_moe.moe_mlp import _unified_apply_activation
 from vllm_ascend.ops.fused_moe.moe_utils import cumsum_group_list, maybe_normalize_mxfp_scale_layout
@@ -25,6 +26,7 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8Dyna
 
 from .attention_backend import get_flash_attention_metadata
 from .config import uses_prefill_ops
+from .latent_moe import LatentMoELayer, supports_batch
 
 ROUTER_TILE_ROWS = 64
 
@@ -167,6 +169,7 @@ class FlashGateLinear(GateLinear):
 
 
 class AscendFlashMoE(HYV4FlashMoE):
+    latent_moe: LatentMoELayer | None = None
     metadata_layer_name: str | None = None
 
     def __init__(self, config, quant_config, prefix):
@@ -185,12 +188,19 @@ class AscendFlashMoE(HYV4FlashMoE):
         if (mixed_serving or eager_producer) and is_950() and not envs.VLLM_BATCH_INVARIANT:
             self.gate.enable_prefill_router(mixed_serving=mixed_serving)
 
+        self._router_scale = getattr(config, "router_scaling_factor", 1.0)
         runner = self.experts
         routed = runner.routed_experts
         if (getattr(config, "swiglu_limit", None) or 0) > 0:
             _use_clamped_experts(routed)
 
     def forward(self, hidden_states):
+        if self.latent_moe is not None and supports_batch(_EXTRA_CTX.max_tokens_across_dp):
+            flat = hidden_states.reshape(-1, hidden_states.shape[-1])
+            logits, _ = self.gate(flat)
+            # LatentMoE includes both projections, the shared expert and the final RMSNorm.
+            return self.latent_moe.forward(flat, logits, self.expert_bias, self._router_scale).view_as(hidden_states)
+
         if (
             not is_decode_batch(get_flash_attention_metadata(self.metadata_layer_name))
             or not is_950()

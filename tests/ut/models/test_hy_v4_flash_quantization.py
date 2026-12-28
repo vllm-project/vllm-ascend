@@ -293,3 +293,88 @@ class TestModelOwnedQuantization(TestCase):
         self.assertFalse(method.use_mxfp8)
         self.assertFalse(hasattr(layer, "weight_scale_inv"))
         torch.testing.assert_close(layer.weight, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("tokens, expected", [(None, False), (0, False), (1, True), (48, True), (49, False)])
+def test_latent_moe_dispatch_uses_dp_max(monkeypatch, tokens, expected):
+    from vllm_ascend.models.hy_v4_flash import moe
+
+    monkeypatch.setattr(moe, "_EXTRA_CTX", SimpleNamespace(max_tokens_across_dp=tokens))
+    monkeypatch.setattr(moe, "get_flash_attention_metadata", lambda _: None)
+    monkeypatch.setattr(moe, "is_decode_batch", lambda _: False)
+    monkeypatch.setattr(moe.HYV4FlashMoE, "forward", lambda self, x: x)
+    layer = object.__new__(moe.AscendFlashMoE)
+    torch.nn.Module.__init__(layer)
+    layer.gate = lambda x: (x, None)
+    layer.latent_moe = SimpleNamespace(forward=lambda x, logits, bias, scale: x * scale)
+    layer.expert_bias = None
+    layer._router_scale = 3.998
+    x = torch.ones(1, 1, 4)
+    result = layer(x)
+    torch.testing.assert_close(result, x * (3.998 if expected else 1.0))
+
+
+def test_latent_moe_configuration(runtime, monkeypatch):
+    from vllm_ascend.models.hy_v4_flash import latent_moe
+
+    monkeypatch.setattr("vllm_ascend.device.device_config.is_950", lambda: True)
+    runtime.kv_transfer_config = SimpleNamespace(kv_role="kv_consumer")
+    runtime.load_config = SimpleNamespace(load_format="auto")
+    runtime.model_config.enable_sleep_mode = False
+    pc = runtime.parallel_config
+    pc.enable_expert_parallel = True
+    pc.data_parallel_size = pc.data_parallel_size_local = 8
+    pc.enable_elastic_ep = False
+    pc.expert_placement_strategy = "linear"
+    pc.eplb_config = SimpleNamespace(num_redundant_experts=0)
+    cfg = SimpleNamespace(
+        hidden_size=3072,
+        routed_expert_hidden_size=1536,
+        expert_hidden_dim=1536,
+        num_experts=512,
+        num_shared_experts=1,
+        num_experts_per_tok=16,
+        route_norm=True,
+        swiglu_limit=10,
+        sandwich_norm=True,
+        rms_norm_eps=1e-5,
+    )
+    latent_moe.validate_config(runtime, cfg)
+    pc.enable_eplb = True
+    with pytest.raises(ValueError, match="EPLB"):
+        latent_moe.validate_config(runtime, cfg)
+    pc.enable_eplb = False
+    cfg.num_experts_per_tok = 8
+    with pytest.raises(ValueError, match="layout"):
+        latent_moe.validate_config(runtime, cfg)
+
+
+def test_latent_moe_padding_and_output_lifetime(monkeypatch):
+    from vllm_ascend.models.hy_v4_flash import latent_moe as dsl
+
+    rows, k = dsl.CAPACITY, dsl.TOP_K
+    tensors = {
+        "x": torch.ones(rows, 4),
+        "topk_ids": torch.full((rows * k,), -1, dtype=torch.int32),
+        "topk_weights": torch.ones(rows, k),
+        "output": torch.zeros(rows, 4),
+    }
+    dummy = torch.arange(k, dtype=torch.int32)
+    runtime = SimpleNamespace(
+        tensors=tensors,
+        dummy=dummy,
+        workers=32,
+        artifact=lambda block_num: tensors["output"].copy_(tensors["x"]),
+    )
+    layer = dsl.LatentMoELayer(runtime, {}, ())
+    probs = torch.full((1, k), 1 / k)
+    ids = dummy.flip(0).unsqueeze(0)
+    monkeypatch.setattr(dsl.torch_npu, "npu_moe_gating_top_k", lambda logits, **kwargs: (probs, ids, None))
+    x = torch.full((1, 4), 2.0)
+    output = layer.forward(x, torch.ones(1, 512), None, 3.998)
+    torch.testing.assert_close(tensors["topk_ids"].view(rows, k), torch.cat((ids, dummy.expand(rows - 1, k))))
+    torch.testing.assert_close(tensors["topk_weights"][:1], probs)
+    assert not tensors["topk_weights"][1:].any()
+    assert not tensors["x"][1:].any()
+    tensors["output"].zero_()
+    torch.testing.assert_close(output, x)
