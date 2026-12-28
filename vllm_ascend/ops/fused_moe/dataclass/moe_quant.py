@@ -26,7 +26,7 @@ from vllm_ascend.quantization.quant_type import QuantType
 
 @dataclass(frozen=True, slots=True)
 class MoEMxfpParams:
-    """Internal MXFP-only precision settings used by fused_moe runtime."""
+    """Internal precision settings shared by MXFP and HiFloat4 MoE leaves."""
 
     act_quant_type: torch.dtype | None = None
     weight_quant_type: torch.dtype | None = None
@@ -50,13 +50,18 @@ class MoEQuantParams:
 
     @property
     def is_mxfp(self) -> bool:
+        """Whether the layer uses an MXFP format rather than HiFloat4."""
         return self.quant_type in (
             QuantType.W8A8MXFP,
             QuantType.W4A4MXFP,
             QuantType.W4A8MXFP,
             QuantType.W4A16MXFP,
-            QuantType.W4A4HIF4,
         )
+
+    @property
+    def has_mxfp_leaf_params(self) -> bool:
+        """Whether ``mxfp`` carries this layer's shared leaf parameters."""
+        return self.is_mxfp or self.is_hif4
 
     @property
     def is_w4a4_mxfp(self) -> bool:
@@ -128,6 +133,7 @@ def _build_mxfp_params(
     mxfp_per_token_scale_dtype: torch.dtype | None = None,
     mxfp_use_bf16: bool | None = None,
 ) -> MoEMxfpParams | None:
+    # HiFloat4 reuses the MXFP leaf parameter payload but is not an MXFP format.
     if quant_type not in [
         QuantType.W8A8MXFP,
         QuantType.W4A4MXFP,

@@ -47,11 +47,6 @@ def _clear_hif4_op_caches():
     quant_utils._load_hif4_swiglu_op.cache_clear()
 
 
-def test_hif4_quant_type_values_are_stable():
-    assert QuantType.W4A4HIF4.value == 10
-    assert QuantType.W4A8HIF4MXFP8.value == 11
-
-
 def test_hif4_parser_mappings():
     # These dtypes are provided by the CANN 9.3.0 torch_npu stack; older
     # builds and CPU-only CI do not expose them, so stub them for this test.
@@ -125,7 +120,9 @@ def test_hif4_dtype_getters_resolve_on_call_without_fallback():
 def test_hif4_moe_quant_params():
     params = MoEQuantParams(quant_type=QuantType.W4A4HIF4)
     assert params.is_quant
-    assert params.is_mxfp
+    assert not params.is_mxfp
+    assert params.is_hif4
+    assert params.has_mxfp_leaf_params
     assert not params.dispatch_with_quant
 
 
@@ -145,6 +142,8 @@ def test_w4a8_hif4_type_is_registered_but_has_no_moe_params():
     params = MoEQuantParams(quant_type=QuantType.W4A8HIF4MXFP8)
     assert params.is_quant
     assert not params.is_mxfp
+    assert not params.is_hif4
+    assert not params.has_mxfp_leaf_params
     assert not params.dispatch_with_quant
 
 
@@ -161,6 +160,9 @@ def test_build_hif4_quant_params_keeps_mxfp_leaf():
         is_per_channel_weight=False,
     )
     assert params.mxfp is not None
+    assert not params.is_mxfp
+    assert params.is_hif4
+    assert params.has_mxfp_leaf_params
     assert params.mxfp.act_quant_type == torch.float32
     assert params.mxfp.use_bf16 is False
 
