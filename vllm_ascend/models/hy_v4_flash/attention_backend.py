@@ -1143,24 +1143,6 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
     live, seq_lens, offsets, logical = layout
     snapshot = layer.topk_snapshot
     window = min(layer.window, layer.max_model_len)
-    shared_positions = None
-    if (
-        layer.share_swa_c8_reads
-        and layer.indexer is None
-        and num_queries == BATCH_VERIFY_MAX_QUERIES
-        and window == BATCH_VERIFY_SWA_SHAPE[1]
-        and (layer.use_pd_decode or layer.local_heads == BATCH_VERIFY_SWA_SHAPE[0])
-        and cache.shape[-1] % torch.int32.itemsize == 0
-    ):
-        key = ("window_positions", window)
-        shared_positions = geometry.get(key)
-        if shared_positions is None:
-            # The union of consecutive windows has window + num_queries - 1 rows.
-            history_offsets = torch.arange(1 - window - num_queries, 0, device=query.device)
-            shared_positions = seq_lens[:, None] + history_offsets
-            shared_positions.masked_fill_(shared_positions > logical.amax(dim=1, keepdim=True), -1)
-            geometry[key] = shared_positions
-
     batch_size = seq_lens.shape[0]
     if (
         layer.use_pd_decode
@@ -1183,7 +1165,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
             selected.masked_fill_(lane >= lengths[..., None], -1)
             metadata = None
         context = _compact_c8_context(
-            layer, query, cache, meta.block_table[:batch_size], block_size, selected, metadata, seq_lens=seq_lens
+            layer, query, cache, meta.block_table[:batch_size], block_size, selected, metadata
         )
         selected = selected.flatten(0, 1)
         value = _head_bmm(context, wv)
@@ -1193,6 +1175,24 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
             snapshot[:num_tokens, :window].copy_(selected)
         logger.info_once("HYV4 Flash uses compact CANN C8 attention for sliding-window Decode.")
         return
+    shared_positions = None
+    if (
+        layer.share_swa_c8_reads
+        and layer.indexer is None
+        and num_queries == BATCH_VERIFY_MAX_QUERIES
+        and window == BATCH_VERIFY_SWA_SHAPE[1]
+        and (layer.use_pd_decode or layer.local_heads == BATCH_VERIFY_SWA_SHAPE[0])
+        and cache.shape[-1] % torch.int32.itemsize == 0
+    ):
+        key = ("window_positions", window)
+        shared_positions = geometry.get(key)
+        if shared_positions is None:
+            # The union of consecutive windows has window + num_queries - 1 rows.
+            history_offsets = torch.arange(1 - window - num_queries, 0, device=query.device)
+            shared_positions = seq_lens[:, None] + history_offsets
+            shared_positions.masked_fill_(shared_positions > logical.amax(dim=1, keepdim=True), -1)
+            geometry[key] = shared_positions
+
     if (
         shared_positions is not None
         and layer.use_pd_decode

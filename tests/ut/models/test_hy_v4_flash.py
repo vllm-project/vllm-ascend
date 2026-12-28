@@ -413,7 +413,8 @@ def test_pd_sliding_decode_defaults_to_cann_and_masks_inactive_queries(monkeypat
     arange = torch.arange
     monkeypatch.setattr(torch, "arange", lambda *args, device=None, **kwargs: arange(*args, device="cpu", **kwargs))
     monkeypatch.setattr(torch.npu, "current_stream", lambda *args: SimpleNamespace(npu_stream=0))
-    monkeypatch.setattr(attention_backend, "get_forward_context", lambda: SimpleNamespace(additional_kwargs={}))
+    context = SimpleNamespace(additional_kwargs={})
+    monkeypatch.setattr(attention_backend, "get_forward_context", lambda: context)
     calls = []
 
     def compact(query, packed, selected, sink, scale, **kwargs):
@@ -427,7 +428,8 @@ def test_pd_sliding_decode_defaults_to_cann_and_masks_inactive_queries(monkeypat
     layer.use_pd_decode = True
     layer.native_decode_attention = True
     layer.use_fp8_cache = True
-    layer.share_swa_c8_reads = False
+    layer.share_swa_c8_reads = True
+    monkeypatch.setattr(layer, "attend_paged_c8", lambda *args: pytest.fail("SWA has no IndexPool pages"))
     layer.indexer = None
     layer.decode_index_scales = None
     layer.window = window
@@ -448,6 +450,8 @@ def test_pd_sliding_decode_defaults_to_cann_and_masks_inactive_queries(monkeypat
     out = torch.empty(3 * queries, heads * 2, dtype=torch.bfloat16)
     attention_backend._forward_decode_graph(layer, meta, cache, 64, None, None, None, NativeQuery(), wv, out)
 
+    (geometry,) = context.additional_kwargs["hy4_decode_geometry"].values()
+    assert ("window_positions", window) not in geometry
     assert len(calls) == 1
     torch.testing.assert_close(layer.topk_snapshot, calls[0])
     assert torch.count_nonzero(out[~live.flatten()]) == 0
