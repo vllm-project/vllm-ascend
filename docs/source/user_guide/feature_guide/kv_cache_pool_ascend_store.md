@@ -735,7 +735,7 @@ With whole-block Memcache pooling (`use_layerwise: false`), MTP can reuse HBM bl
 
 ### Choose a transport for Memcache
 
-Set `ock.mmc.local_service.protocol` in `mmc-local.conf`. Use the same value for all clients and any standalone providers in the pool. HIXL settings for Mooncake transfers do not select the Memcache transport.
+Set `ock.mmc.local_service.protocol` in `mmc.conf` (or a custom `mmc-local.conf`). Use the same value for all clients and any standalone providers in the pool. HIXL settings for Mooncake transfers do not select the Memcache transport.
 
 | Hardware and network | Memcache protocol | Requirements |
 | --- | --- | --- |
@@ -744,9 +744,9 @@ Set `ock.mmc.local_service.protocol` in `mmc-local.conf`. Use the same value for
 | A3 with RoCE | `device_rdma` | All participating NPUs need RoCE connectivity. |
 | A5 with UB, including Atlas 950 SuperPoD | `device_urma` | Verify UB connectivity within the SuperPoD. |
 | A5 with UBoE on Atlas 850(E) or 650(E) | `device_uboe` or `device_urma` | In the MemFabric 1.3 series, use `device_uboe` starting with 1.3.1. For 1.5.0 or later, use `device_urma` and export `MF_DEVICE_URMA_ENABLE_UBOE=1` before starting each LocalService. |
-| Atlas 850(E), Atlas 650(E) or A5 UBX with 1825 RoCE | `device_rdma` | Verify the 1825 RoCE network on each host. |
+| Atlas 850(E), Atlas 650(E) or A5 UBX with 1825 RoCE | `device_rdma` | Verify the 1825 RoCE network on each host. On MemFabric 1.5.0 or later, export `MF_HYBM_RDMA_USE_HCOMM=1`. |
 
-For host transports, use `host_rdma` with a CX NIC, `host_tcp` over TCP/IP or `host_shm` for a single host. Check the [MemFabric hardware support table](https://memfabric-hybrid.readthedocs.io/zh-cn/latest/wiki/user_guide/basic_configuration/hardware_support/#a5) for the exact server model, driver and network requirements.
+For host transports, use `host_rdma` with a CX NIC, `host_tcp` over TCP/IP or `host_shm` for a single host. On MemCache 1.5.0 or later, colon-separated layered protocols such as `device_sdma:device_rdma` can combine intra-node and inter-node transports. Check the [MemFabric hardware support table](https://memfabric-hybrid.readthedocs.io/zh-cn/latest/wiki/user_guide/basic_configuration/hardware_support/#a5) for the exact server model, driver and network requirements.
 
 ### Configuration Examples
 
@@ -858,14 +858,21 @@ Find the installation path:
 pip show memcache_hybrid
 ```
 
-Replace `{INSTALL_PATH}` in the launchers with the `Location` from `pip show`. For example, if `Location` is `/opt/venv/lib/python3.12/site-packages`, the launchers look for `mmc-meta.conf` and `mmc-local.conf` in `/opt/venv/lib/python3.12/site-packages/memcache_hybrid/config`.
+Replace `{INSTALL_PATH}` in the launchers with the `Location` from `pip show`. MemCache 1.5+ ships a unified `mmc.conf` template in `{INSTALL_PATH}/memcache_hybrid/config/mmc.conf` (replacing the separate `mmc-meta.conf` and `mmc-local.conf` templates shipped in 1.3.x); custom separated configuration files remain supported.
 
-For standalone deployments or a custom configuration directory, copy and edit the templates, then export the appropriate path before starting each process. If the templates are unavailable, skip `cp` and create the two files from the examples below.
+For standalone deployments or a custom configuration directory, copy the packaged template (or create separate `mmc-meta.conf` and `mmc-local.conf` files directly from the examples below), edit the keys, and export the appropriate path before starting each process. If you copy from unified `mmc.conf` on MemCache 1.5+, make sure `ock.mmc.meta_service.config_store_url` and `ock.mmc.local_service.config_store_url` stay identical because MemCache 1.5 prefers the MetaService key when both are present.
 
 ```bash
 cfg=/opt/kvpool/conf
 mkdir -p "$cfg"
-cp -n /opt/venv/lib/python3.12/site-packages/memcache_hybrid/config/mmc-{meta,local}.conf "$cfg/"
+# MemCache 1.5+ ships unified mmc.conf; MemCache 1.3.x ships mmc-meta.conf and mmc-local.conf.
+src=/opt/venv/lib/python3.12/site-packages/memcache_hybrid/config
+if [ -f "$src/mmc.conf" ]; then
+    cp -n "$src/mmc.conf" "$cfg/mmc-meta.conf"
+    cp -n "$src/mmc.conf" "$cfg/mmc-local.conf"
+else
+    cp -n "$src/mmc-meta.conf" "$src/mmc-local.conf" "$cfg/"
+fi
 export MMC_META_CONFIG_PATH="$cfg/mmc-meta.conf"    # MetaService
 export MMC_LOCAL_CONFIG_PATH="$cfg/mmc-local.conf"  # vLLM
 ```
@@ -899,6 +906,8 @@ ock.mmc.evict_threshold_low = 60
 | `ock.mmc.meta_service.config_store_url` | str | tcp://127.0.0.1:6000 | Yes | tcp://<host>:<port>, port [1025, 65535] | Config store URL. |
 | `ock.mmc.meta_service.metrics_url` | str | `http://127.0.0.1:8000` | Yes | http(s)://<host>:<port>, port [1025, 65535] | Metrics URL. |
 | `ock.mmc.log_level` | str | info | Yes | debug / info / warn / error | Log level; shared by MetaService and LocalService. |
+| `ock.mmc.log_output_target` | str | both | No | file / screen / both | Log output destination; shared by MetaService and LocalService. Defaults to `both` in MemCache 1.5 (was `file` in 1.3); set `file` to keep file-only logging. |
+| `ock.mmc.local_service.world_size` | int | 256 | No | [1, 1024] | Maximum number of LocalServices supported by MetaService. Clusters exceeding 256 ranks must set this on MetaService as well. |
 | `ock.mmc.evict_threshold_high` | int | 90 | No | [1, 99] (percentage) | Eviction starts only when L2 memory usage exceeds this percentage. With SSD enabled, 70 is recommended to improve the SSD cache hit rate. |
 | `ock.mmc.evict_threshold_low` | int | 80 | No | [1, 98] (percentage) | Low watermark of the secondary (L2) pool; eviction stops at this watermark. When SSD is enabled, 60 is recommended. |
 
@@ -932,9 +941,9 @@ For standalone mode, adapt this template as shown in [Step 6](#Memcache-and-vLLM
 | `Parameter` | Type | Default | Required | Value Range | Description |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `ock.mmc.meta_service_url` | str | tcp://127.0.0.1:5000 | No | tcp://<host>:<port>, port [1025, 65535] | Must match mmc-meta.conf (host is cluster-ip or domain in HA deployments). |
-| `ock.mmc.local_service.config_store_url` | str | tcp://127.0.0.1:6000 | No | tcp://<host>:<port>, port [1025, 65535] | Must match `ock.mmc.meta_service.config_store_url` in mmc-meta.conf. |
-| `ock.mmc.local_service.world_size` | int | 256 | No | [1, 1024] | Maximum number of LocalServices supported (including future additions). Once ranks are connected, no further modifications are allowed — a meta restart is required. |
-| `ock.mmc.local_service.protocol` | str | host_rdma | Yes | host_rdma / host_urma / host_tcp / host_shm / device_sdma / device_rdma / device_urma / device_uboe | Use the same protocol across the pool. |
+| `ock.mmc.local_service.config_store_url` | str | tcp://127.0.0.1:6000 | No | tcp://<host>:<port>, port [1025, 65535] | Must match `ock.mmc.meta_service.config_store_url`. When both keys appear in the same config file (such as unified `mmc.conf`), `meta_service.config_store_url` takes precedence. |
+| `ock.mmc.local_service.world_size` | int | 256 | No | [1, 1024] | Maximum number of LocalServices supported (including future additions). Clusters exceeding 256 ranks must configure the same value on MetaService as well. Once ranks are connected, no further modifications are allowed — a meta restart is required. |
+| `ock.mmc.local_service.protocol` | str | host_rdma | Yes | host_rdma / host_urma / host_tcp / host_shm / device_sdma / device_rdma / device_urma (or layered, e.g. `device_sdma:device_rdma`); `device_uboe` on MemFabric 1.3.x only | Use the same protocol across the pool. |
 | `ock.mmc.local_service.dram.size` | size | 1GB | Yes | 0 to `max.dram.size`, auto-aligned to 2MB (`host_*`) or 1GB (`device_*`) | Per-worker DRAM contribution in embedded mode. Set `0GB` for vLLM workers in standalone mode. |
 | `ock.mmc.local_service.hbm.size` | size | 0 | No | 0 to `max.hbm.size` | Optional per-worker HBM contribution in embedded mode. Keep `0GB` for vLLM workers in standalone mode. |
 | `ock.mmc.local_service.max.dram.size` | size | Local `dram.size` in Memcache 1.3.0 and 1.3.1 | Set for unequal contributions | `dram.size` to 16TB in the configuration parser | Common upper bound per LocalService. |
@@ -957,7 +966,7 @@ In both deployment modes, all LocalServices in a pool must agree on `max.dram.si
 
 The `ubsio.*` defaults above follow [UBS IO release/1.3](https://gitcode.com/openeuler/ubs-io/blob/4f34d2af4d51d0b3b8b6a95c2434245aa2619c82/ubsio-boostio/src/config/bio_config_instance.h#L63-L75). Check the version bundled with your package.
 
-- `host_rdma` uses host RDMA NICs for low-latency transfers across hosts. `host_urma` uses host UB on URMA-capable systems such as Kunpeng K5. `host_tcp` works over TCP/IP without RDMA hardware. All three require HCOM.
+- `host_rdma` uses host RDMA NICs for low-latency transfers across hosts. `host_urma` uses host UB on URMA-capable systems such as Kunpeng K5. `host_tcp` works over TCP/IP without RDMA hardware. All three require HCOM, whose port must satisfy `1025 <= port` and `port + world_size - 1 <= 65535`.
 - `host_shm` uses shared memory on one host without HCOM. It requires DRAM > 0 and HBM = 0.
 - For device protocols and version-specific UBoE settings, see [Choose a transport for Memcache](#choose-a-transport-for-memcache).
 
@@ -966,7 +975,8 @@ The `ubsio.*` defaults above follow [UBS IO release/1.3](https://gitcode.com/ope
 #### Step 4: Run MetaService
 
 ```shell
-export MMC_META_CONFIG_PATH=${MMC_META_CONFIG_PATH:-"{INSTALL_PATH}/memcache_hybrid/config/mmc-meta.conf"}
+# MemCache 1.5+ packages unified mmc.conf (on 1.3.x, use mmc-meta.conf instead).
+export MMC_META_CONFIG_PATH=${MMC_META_CONFIG_PATH:-"{INSTALL_PATH}/memcache_hybrid/config/mmc.conf"}
 
 python -c "from memcache_hybrid import MetaService; MetaService.main()"
 ```
@@ -1003,7 +1013,8 @@ In standalone mode, [start the providers](#Memcache-and-vLLM-Separated-Deploymen
 
     # parameters required for kv pool and memcache
     export PYTHONHASHSEED=0
-    export MMC_LOCAL_CONFIG_PATH=${MMC_LOCAL_CONFIG_PATH:-"{INSTALL_PATH}/memcache_hybrid/config/mmc-local.conf"}
+    # MemCache 1.5+ packages unified mmc.conf (on 1.3.x, use mmc-local.conf instead).
+    export MMC_LOCAL_CONFIG_PATH=${MMC_LOCAL_CONFIG_PATH:-"{INSTALL_PATH}/memcache_hybrid/config/mmc.conf"}
     export LD_LIBRARY_PATH={INSTALL_PATH}/memcache_hybrid/lib:${PYTHON_LIB_DIR}:${LD_LIBRARY_PATH}
 
     if [ "$ROLE" == "prefill" ]; then
@@ -1130,7 +1141,8 @@ In standalone mode, [start the providers](#Memcache-and-vLLM-Separated-Deploymen
 
     # parameters required for kv pool and memcache
     export PYTHONHASHSEED=0
-    export MMC_LOCAL_CONFIG_PATH=${MMC_LOCAL_CONFIG_PATH:-"{INSTALL_PATH}/memcache_hybrid/config/mmc-local.conf"}
+    # MemCache 1.5+ packages unified mmc.conf (on 1.3.x, use mmc-local.conf instead).
+    export MMC_LOCAL_CONFIG_PATH=${MMC_LOCAL_CONFIG_PATH:-"{INSTALL_PATH}/memcache_hybrid/config/mmc.conf"}
     export LD_LIBRARY_PATH={INSTALL_PATH}/memcache_hybrid/lib:${PYTHON_LIB_DIR}:${LD_LIBRARY_PATH}
 
     echo "Starting vLLM on Series: $HARDWARE_SERIES"

@@ -2,10 +2,10 @@
 # Extracted with vllm-project/recipes@4cfcfcd36d439dbc1e61bea4e3e86f43efd9a00f.
 meta:
   date_updated: 2026-12-23
-  default_variant:
-    ascend_910b: ascend_w4a8_a2
-    ascend_910c: ascend_w4a8
-    ascend_950dt_8x: ascend_w4a4
+  supported_variants:
+    ascend_910b: [ascend_w4a8_a2]
+    ascend_910c: [ascend_w4a8]
+    ascend_950dt_8x: [ascend_w4a4]
   hardware:
     ascend_910c: verified
     ascend_950dt_8x: verified
@@ -52,6 +52,12 @@ strategy_hardware:
     ascend_910c: supported
     ascend_950dt_8x: supported
     ascend_910b: supported
+strategy_overrides:
+  single_node_tp:
+    hardware_overrides:
+      ascend_910c:
+        # Keep the 16-NPU layout when preset=baseline skips the tuned preset.
+        extra_args: [--data-parallel-size, '4', --enable-expert-parallel]
 features:
   spec_decoding:
     # Presets can replace this default for a specific role or disable DSpark.
@@ -89,10 +95,10 @@ variants:
     install:
       pip: false
       docker:
-        command: docker pull quay.io/ascend/vllm-ascend:nightly-releases-v0.35.0rc-a3-openeuler
+        command: docker pull quay.io/ascend/vllm-ascend:v0.35.0rc1-a3-openeuler
     hardware_overrides:
       ascend_910c:
-        docker_image: quay.io/ascend/vllm-ascend:nightly-releases-v0.35.0rc-a3-openeuler
+        docker_image: quay.io/ascend/vllm-ascend:v0.35.0rc1-a3-openeuler
         docker_shm_size: 100g
         docker_serve_command: vllm serve
         install: {pip: false}
@@ -121,7 +127,7 @@ variants:
   ascend_w4a8_a2:
     hub: modelscope
     model_id: Eco-Tech/MiniMax-M3.1-Flash-w4a8c8
-    label: W4A8 (ASCEND A2)
+    label: A2 W4A8
     precision: int4
     # spec_decoding is not listed: DSpark ships inside the checkpoint and this
     # variant's extra_args carry the tutorial's --speculative-config, so the
@@ -180,6 +186,9 @@ variants:
 presets:
   ascend_a3_w4a8_agg:
     label: A3 W4A8 single node (TP4, DP4)
+    description: >-
+      The tutorial's A3 W4A8 single-node baseline uses TP4 and DP4 with
+      expert parallelism across 16 NPUs.
     hardware: ascend_910c
     strategy: single_node_tp
     tp: 4
@@ -213,7 +222,7 @@ presets:
       HCCL_IF_BASE_PORT: '61000'
     points:
       rc:
-        label: 128K (0.35 RC image)
+        label: 128K (v0.35.0rc1)
         default: true
   ascend_a5_w4a4_agg:
     label: 950DT W4A4 single node (TP4, DP2)
@@ -1654,10 +1663,15 @@ guide_sections:
 
     #### Atlas 800I A3
 
-    The [W4A8 checkpoint](https://www.modelscope.cn/models/Eco-Tech/MiniMax-M3.1-Flash-w4a8c8)
-    runs on 16 logical NPUs per host. Set LOCAL_IP for the single-node preset.
-    Four TP4 replicas fill the host and share the API on port 11223.
-    Use the [0.35 RC nightly image](https://github.com/vllm-project/vllm-ascend/blob/9c03c106a77848d01c42ac461d162c5c139d126e/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L82-L103) on all A3 hosts.
+    Use the [W4A8 checkpoint](https://www.modelscope.cn/models/Eco-Tech/MiniMax-M3.1-Flash-w4a8c8)
+    and `quay.io/ascend/vllm-ascend:v0.35.0rc1-a3-openeuler` on every A3 host.
+
+    The single-node baseline for A3 W4A8 uses four TP4 replicas (DP4) with
+    expert parallelism across 16 logical NPUs. Select **Baseline** (`preset=baseline`)
+    for the untuned command. To use the tutorial's tuning with the same layout,
+    keep the default **A3 W4A8 single node (TP4, DP4)** preset and set `LOCAL_IP`.
+    The default preset serves the API on port 11223.
+
     For regular PD, select INT8 KV with or without the MemCache pool.
     For a 1M context, select the dedicated BF16 KV preset.
 
@@ -1761,16 +1775,23 @@ guide_sections:
 
     #### Atlas 950DT (A5)
 
-    Use the [950DT image](https://github.com/vllm-project/vllm-ascend/blob/9c03c106a77848d01c42ac461d162c5c139d126e/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L105-L126) and the [W4A4 checkpoint](https://www.modelscope.cn/models/Eco-Tech/MiniMax-M3.1-Flash-w4a4-mxfp4).
+    Use the [950DT image](https://github.com/vllm-project/vllm-ascend/blob/9c03c106a77848d01c42ac461d162c5c139d126e/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L110) and the [W4A4 checkpoint](https://www.modelscope.cn/models/Eco-Tech/MiniMax-M3.1-Flash-w4a4-mxfp4).
     Each TP4 replica uses four NPUs. One host fits two replicas and serves
     single-node requests on 11223. Check `cann_ops_transformer` for MegaMoE
     and `msa_index_score` for the MXFP4 Indexer on both regular PD roles.
     Indexer DCP on Decode also requires `return_choice=2`.
-    The generated 950DT containers use host IPC. Check the host's `/dev/shm`
-    capacity before launch. The builder emits `--ipc=host` and omits the
-    separate `--shm-size=100g` option shown in section 4.1. The MemCache
-    container commands include the `/etc/hixlep` mount. For single-node
-    serving and direct PD, use the mount from section 4.1.
+
+    The 950DT model containers use `--ipc=host` to share the host's
+    `/dev/shm`. The `--shm-size` option has no effect in this mode.
+    Before starting the containers, run this command on each 950DT host.
+    Check that the `Avail` column shows enough shared memory for your workload.
+
+    ```bash
+    df -h /dev/shm
+    ```
+
+    The MemCache container commands include the `/etc/hixlep` mount.
+    For single-node serving and direct PD, use the mount from section 4.1.
 
     | Hardware and weights | Deployment | Input profile |
     | --- | --- | --- |

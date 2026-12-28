@@ -65,19 +65,6 @@ def _stub_ascend_config(monkeypatch):
     )
 
 
-def _fake_config_replace(config, **changes):
-    values = vars(config).copy()
-    values.update(changes)
-    return SimpleNamespace(**values)
-
-
-def _config(additional_config, pp_size=2):
-    return SimpleNamespace(
-        parallel_config=SimpleNamespace(pipeline_parallel_size=pp_size),
-        additional_config=additional_config,
-    )
-
-
 @pytest.fixture
 def eplb_worker_config(tmp_path):
     # Exercise real config validation without downloading metadata or weights.
@@ -477,6 +464,7 @@ def test_pcp_draft_metadata_preserves_other_attention_paths():
 @pytest.mark.parametrize("query_ends", [[2, 4, 6, 8], [2]])
 def test_non_pcp_propose_handles_target_graph_padding(mode, query_ends):
     speculator = object.__new__(AscendMTPSpeculator)
+    speculator.enable_adaptive_verification = False
     speculator.pcp_manager = None
     speculator.draft_attn_layer_names = {"mtp"}
     speculator.dp_size = 1
@@ -527,6 +515,7 @@ def test_non_pcp_propose_handles_target_graph_padding(mode, query_ends):
     replay = speculator.prefill_cudagraph_manager.run_fullgraph
     if mode == CUDAGraphMode.FULL:
         replay.assert_called_once_with(batch_desc)
+        assert speculator.draft_graph_replay_metadata == {"mtp": target}
         parent.assert_not_called()
         return
 
@@ -537,6 +526,7 @@ def test_non_pcp_propose_handles_target_graph_padding(mode, query_ends):
     draft = passed_metadata["mtp"]
     expected = [2] * len(query_ends)
     assert draft.decode.actual_seq_lengths_q == expected
+    assert draft.seq_lens_cpu is target.seq_lens_cpu
     assert draft.slot_mapping is target.slot_mapping
     assert draft.decode.seq_lens_list is target.decode.seq_lens_list
     assert parent.call_args.args[0:2] == (1, 8)
@@ -560,6 +550,7 @@ def test_propose_renegotiates_pcp_draft_dp_sync(pcp_enabled, mismatch, dummy_run
     )
     speculator.dp_size = 2
     speculator.pcp_manager = object() if pcp_enabled else None
+    speculator.draft_graph_replay_metadata = {"previous": object()}
     input_batch = object()
     attn_metadata = {"mtp": _mla_pcp_decode_metadata(4, [4, 8])}
     dp_sync = DPSyncState(
@@ -596,8 +587,11 @@ def test_propose_renegotiates_pcp_draft_dp_sync(pcp_enabled, mismatch, dummy_run
     assert parent.call_args.args[11] is (None if pcp_enabled else dp_sync)
     assert speculator.input_batch is input_batch
     passed_metadata = parent.call_args.args[1]["mtp"]
-    assert passed_metadata.decode.actual_seq_lengths_q == [4, 4]
-    assert attn_metadata["mtp"].decode.actual_seq_lengths_q == [4, 8]
+    # Parent propose is mocked here, so its metadata hook has not run yet.
+    # The real propose path is exercised by the padded-query test above.
+    assert passed_metadata is attn_metadata["mtp"]
+    assert passed_metadata.decode.actual_seq_lengths_q == [4, 8]
+    assert speculator.draft_graph_replay_metadata is None
 
 
 @pytest.mark.parametrize("speculator_cls", [AscendMTPSpeculator, AscendEagleSpeculator])

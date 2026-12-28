@@ -138,9 +138,6 @@ msgstr ""
 "当使用 pip 从源码重新安装 vllm-ascend 时，可能会遇到 C/C++ 编译失败的问题。如果安装失败，建议使用 `python "
 "setup.py install` 进行安装，或者使用 `python setup.py clean` 清除缓存。"
 
-msgid "There are several factors that affect output determinism:"
-msgstr "有几个因素会影响输出的确定性："
-
 msgid "Recommended mitigation strategies:"
 msgstr "建议的缓解策略："
 
@@ -210,9 +207,6 @@ msgid ""
 msgstr ""
 "- Atlas 200I A2（Ascend-cann-kernels-310b）尚未规划\n"
 "- Ascend 910、Ascend 910 Pro B（Ascend-cann-kernels-910）尚未规划"
-
-msgid "#### Load Docker Images for offline environment"
-msgstr "#### 为离线环境加载 Docker 镜像"
 
 msgid "### 4. How to get in touch with our community?"
 msgstr "### 4. 如何与我们的社区取得联系？"
@@ -301,11 +295,6 @@ msgstr "### 14. 卸载 vllm-ascend 后从源码重新安装失败"
 
 msgid "### 15. How to generate deterministic results when using vllm-ascend?"
 msgstr "### 15. 使用 vllm-ascend 时如何生成确定性结果？"
-
-msgid ""
-"1. Sampler method: using **greedy sampling** by setting `temperature=0` in "
-"`SamplingParams`, e.g.:"
-msgstr "1. 采样器方法：通过在 `SamplingParams` 中设置 `temperature=0` 使用**贪婪采样**，例如："
 
 msgid "2. Set the following environment parameters:"
 msgstr "2. 设置以下环境参数："
@@ -771,3 +760,31 @@ msgid ""
 msgstr ""
 "请在不同的端口上逐个启动实例。在启动下一个实例之前，使用 `npu-smi info` "
 "检查空闲的片上内存。如果启动时空闲的片上内存低于新实例的预算，请降低每个实例的利用率预算，或减少运行的实例数量。"
+
+msgid ""
+"#### Load Docker Images for offline environment {: #load-docker-images-for-"
+"offline-environment }"
+msgstr ""
+"#### 为离线环境加载 Docker 镜像 {: #load-docker-images-for-offline-environment }"
+
+msgid ""
+"**Setting `temperature=0` alone does not guarantee identical outputs.** "
+"Greedy decoding selects the highest-scoring token at each step. When the "
+"scheduler groups a prompt with different requests, small floating-point "
+"differences can change which token wins a close comparison. Later tokens "
+"then depend on that choice."
+msgstr ""
+"**仅设置 `temperature=0` 并不能保证输出完全一致。** 贪心解码会在每一步选择得分最高的 "
+"token。当调度器将提示与不同请求分到同一批次时，微小的浮点差异可能会改变在接近比较中胜出的 token。后续 token 将依赖于该选择。"
+
+msgid ""
+"If results vary with batch size or request order, check the [Batch "
+"Invariance guide](user_guide/feature_guide/batch_invariance.md) for tested "
+"models, required operators, and scheduling limitations. This feature is in "
+"beta."
+msgstr ""
+"如果结果随批大小或请求顺序而变化，请查看[批不变性指南](user_guide/feature_guide/batch_invariance.md)，了解经过测试的模型、所需算子以及调度限制。此功能目前处于"
+" beta 阶段。"
+
+msgid "1. To use greedy decoding, set `temperature=0` in `SamplingParams`."
+msgstr "1. 要使用贪心解码，请在 `SamplingParams` 中设置 `temperature=0`。"

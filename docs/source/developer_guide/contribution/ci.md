@@ -71,7 +71,7 @@ Test files that the pull request adds or changes are always selected, even befor
 The rules live in the `runner_mapping` section of `configs/test_config.yaml`. This is the only copy of them in the documentation. `select_tests.py` applies them in this order:
 
 1. The most specific pattern wins. Patterns are sorted longest first.
-2. A few individual files are pinned to a partition by a pattern of their own, for example A5-only tests to the `a5-4` partition.
+2. File-specific patterns take precedence over directory defaults. A5-only tests use the smallest registered A5 partition that fits the test.
 3. The directory decides the default partition. Unit tests do not go through these rules: every file under `tests/ut/` is collected into one group that runs in the `unit-test` job on a CPU runner.
 
 | Test path | Partition | Hardware |
@@ -80,7 +80,9 @@ The rules live in the `runner_mapping` section of `configs/test_config.yaml`. Th
 | `tests/e2e/pull_request/two_card/ops/` | `a3-2-ops`, plus `also: a5-1` | Generic A3, two cards, and A5, one card |
 | `tests/e2e/pull_request/two_card/` | `a3-2` | A3, two cards |
 | `tests/e2e/pull_request/four_card/` | `a3-4` | A3, four cards |
-| A pinned A5 test | `a5-4` | A5, four cards |
+| A pinned A5 test using one card | `a5-1` | A5, one card |
+| A pinned A5 test using two cards | `a5-2` | A5, two cards |
+| A pinned A5 test using four cards | `a5-4` | A5, four cards |
 
 4. A file whose name contains `_310p` uses the `310p` entry of the directory it is in, when that entry exists:
 
