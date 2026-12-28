@@ -309,19 +309,19 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
                 shared_w2_scale=shared.w2_scale if shared else None,
             )
         return MoEWeights(
-            w1=self._gmm_weight(layer.w13_weight),
-            w2=self._gmm_weight(layer.w2_weight),
-            w1_scale=layer.w13_weight_scale,
-            w2_scale=layer.w2_weight_scale,
+            w1=self._gmm_view(layer.w13_weight),
+            w2=self._gmm_view(layer.w2_weight),
+            w1_scale=self._gmm_view(layer.w13_weight_scale),
+            w2_scale=self._gmm_view(layer.w2_weight_scale),
             w1_scale_bias=None,
             w2_scale_bias=None,
         )
 
     @staticmethod
-    def _gmm_weight(weight: torch.Tensor) -> torch.Tensor:
-        # Only direct reload has a stable NZ allocation behind an ND parameter.
-        view = getattr(weight, "_mxfp4_gmm", None)
-        return view if view is not None else weight.transpose(1, 2)
+    def _gmm_view(tensor: torch.Tensor) -> torch.Tensor:
+        """Keep batched weights and scales contiguous for reload and transpose only the GMM view."""
+        view = getattr(tensor, "_mxfp4_gmm", None)
+        return view if view is not None else tensor.transpose(1, 2)
 
     @staticmethod
     def _is_situ(layer: torch.nn.Module) -> bool:
@@ -384,8 +384,8 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         return [
             getattr(layer.w13_weight, "_mxfp4_nz", layer.w13_weight),
             getattr(layer.w2_weight, "_mxfp4_nz", layer.w2_weight),
-            layer.w13_weight_scale.transpose(1, 2),
-            layer.w2_weight_scale.transpose(1, 2),
+            layer.w13_weight_scale,
+            layer.w2_weight_scale,
         ]
 
     def process_weights_after_loading(self, layer):
@@ -469,15 +469,12 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         else:
             self._prepare_batched_weight_layout(layer.w13_weight, self._w13_cast_spec(layer))
             self._prepare_batched_weight_layout(layer.w2_weight, fp4_packed_nz())
-            layer.w13_weight_scale.data = layer.w13_weight_scale.data.transpose(-3, -2)
-            layer.w2_weight_scale.data = layer.w2_weight_scale.data.transpose(-3, -2)
         layer._already_called_process_weights_after_loading = True
 
     def restore_weights_for_rl_loading(self, layer):
         """Undo the NZ/scale transform so the weight loader can reload ND weights.
 
-        Casts the expert weights back to ND, reverses the scale transpose,
-        and restores the scales' original shapes.
+        Casts the expert weights back to ND and restores the scales' original shapes.
         """
         if not getattr(layer, "_already_called_process_weights_after_loading", False):
             return
@@ -490,11 +487,9 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         self._restore_batched_weight_layout(layer.w2_weight)
 
         orig_shapes = layer._mxfp4_original_shapes
-        layer.w13_weight_scale.data = layer.w13_weight_scale.data.transpose(-3, -2).reshape(
-            orig_shapes["w13_weight_scale"]
-        )
+        layer.w13_weight_scale.data = layer.w13_weight_scale.data.reshape(orig_shapes["w13_weight_scale"])
         orig_w2_scale_shape = orig_shapes["w2_weight_scale"]
-        w2_scale = layer.w2_weight_scale.data.transpose(-3, -2).reshape(*orig_w2_scale_shape[:-1], -1)
+        w2_scale = layer.w2_weight_scale.data.flatten(2)
         # process_weights_after_loading may have appended one zero scale group to
         # reach an even count (see the k % 2 != 0 branch above); drop it here so
         # the reloaded weight matches the checkpoint's real, possibly-odd shape.
@@ -510,10 +505,10 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
                 [scale.transpose(0, 1) for scale in layer.w2_weight_scale_list],
             )
         return (
-            [self._gmm_weight(layer.w13_weight)],
-            [layer.w13_weight_scale],
-            [self._gmm_weight(layer.w2_weight)],
-            [layer.w2_weight_scale],
+            [self._gmm_view(layer.w13_weight)],
+            [self._gmm_view(layer.w13_weight_scale)],
+            [self._gmm_view(layer.w2_weight)],
+            [self._gmm_view(layer.w2_weight_scale)],
         )
 
     def apply_gmm1_act_quant(self, mlp_compute_input: MoEMlpComputeInput):
@@ -531,8 +526,8 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
                 w1 = layer.w13_weight_list
                 w1_scale = layer.w13_weight_scale_list
             else:
-                w1 = self._gmm_weight(layer.w13_weight)
-                w1_scale = layer.w13_weight_scale
+                w1 = self._gmm_view(layer.w13_weight)
+                w1_scale = self._gmm_view(layer.w13_weight_scale)
             hidden_states, out_scale, _ = DeviceOperator.npu_grouped_matmul_situ_quant(
                 x=hidden_states,
                 weight=w1,
