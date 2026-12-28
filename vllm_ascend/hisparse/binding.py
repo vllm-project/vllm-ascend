@@ -5,6 +5,7 @@
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import Any
 
 import torch
@@ -237,6 +238,29 @@ def hisparse_indexer_transfer_views(caches: Sequence[torch.Tensor], layer: Any) 
             (stride * kernel_bytes, 1),
         ),
     )
+
+
+def prepare_hisparse_zero_views(groups, layers):
+    """Expose expanded C8 blocks to the zeroer without changing attention bindings."""
+    context = layers.copy()
+    zero_groups = []
+    for group in groups:
+        expanded = []
+        for name in group.layer_names:
+            layer = layers[name]
+            manager_size = getattr(layer, "hisparse_manager_block_size", None)
+            if manager_size is not None and manager_size > layer.kv_cache[0].shape[1]:
+                expanded.append(name)
+                context[name] = SimpleNamespace(kv_cache=hisparse_indexer_transfer_views(layer.kv_cache, layer))
+        if not expanded:
+            zero_groups.append(group)
+            continue
+        # Manager views already span the full payload. Core must not remap them again.
+        zero_groups.append(replace(group, layer_names=expanded, kernel_block_stride=0))
+        remaining = [name for name in group.layer_names if name not in expanded]
+        if remaining:
+            zero_groups.append(replace(group, layer_names=remaining))
+    return zero_groups, context
 
 
 def _validate_indexer_spec(spec: AscendSFAIndexerCacheSpec) -> None:

@@ -499,9 +499,14 @@ class NPUModelRunner(GPUModelRunner):
         all_groups = (*self.attn_groups, *(getattr(self.speculator, "attn_groups", None) or ()))
         layers = self.compilation_config.static_forward_context
         num_blocks = self.kv_cache_config.num_blocks
+        groups = [g for batch in all_groups for g in batch]
+        if getattr(self.kv_cache_config, "hisparse_host_num_blocks", None) is not None:
+            from vllm_ascend.hisparse.binding import prepare_hisparse_zero_views
+
+            groups, layers = prepare_hisparse_zero_views(groups, layers)
         zeroer = AscendV2KVBlockZeroer(
             self.device,
-            attn_groups_iter=(g for groups in all_groups for g in groups),
+            attn_groups_iter=groups,
             kernel_block_sizes=self.kernel_block_sizes,
             static_forward_context=layers,
             num_blocks=num_blocks,
