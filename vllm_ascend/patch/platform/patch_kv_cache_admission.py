@@ -27,6 +27,12 @@ def get_num_blocks_to_allocate(
     prefill_end: int = 0,
 ) -> int:
     """Reserve capacity using only held blocks that this request can recycle."""
+    if self.defers_hit(new_computed_blocks):
+        # Preserve SlidingWindowManager's backstop for direct allocate_slots
+        # callers that bypass the scheduler's defers_hit check, and never let
+        # admission capping clamp the deferral sentinel.
+        return self.block_pool.num_gpu_blocks + 1
+
     cap = self.max_admission_blocks_per_request
     remaining_admission_blocks = None
     if apply_admission_cap and cap is not None:
