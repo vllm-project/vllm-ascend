@@ -11,7 +11,7 @@ from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule_checkpoint
-from vllm_ascend.utils import get_mamba_cache_mode
+from vllm_ascend.utils import get_mamba_cache_mode, vllm_version_is
 
 GDN_CHECKPOINT_ALIGNMENT = 64
 
@@ -256,6 +256,12 @@ def run_gdn_checkpoint_prefill(layer, metadata, raw_qkv, q, k, v, g, beta, initi
     if checkpoint is not None:
         # Ascend's conv state is [page, history, channel]; the shared exporter
         # accepts [page, channel, history]. Preserve its padded page strides.
+        # TODO(vllm-ascend): Remove this version gate when v0.36.0 support ends;
+        # upstream vllm commit 60d79086 added the optional `trackers` argument to
+        # MambaPrefillCheckpointExporter.export on main.
+        # Ascend's GDN kv_cache is (conv_state, ssm_state), plus an FP32
+        # RecoverSSM state when enabled (use_replayssm is forced False there).
+        # No ReplaySSM trackers are allocated, so never pass ssm_state as one.
         layer._checkpoint_exporter.export(
             checkpoint,
             raw_qkv=raw_qkv,
@@ -263,5 +269,10 @@ def run_gdn_checkpoint_prefill(layer, metadata, raw_qkv, q, k, v, g, beta, initi
             recurrent_checkpoint=states,
             recurrent_state=layer.kv_cache[1],
             cu_seqlens=cu_seqlens,
+            **(
+                {}
+                if vllm_version_is("0.36.0")
+                else {"trackers": layer.kv_cache[-1] if (layer.use_replayssm and len(layer.kv_cache) > 2) else None}
+            ),
         )
     return output, final_state

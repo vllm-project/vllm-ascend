@@ -12,6 +12,7 @@ from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.ops import gdn_checkpoint
 from vllm_ascend.ops.triton.fla import chunk
+from vllm_ascend.utils import vllm_version_is
 
 
 def chunk_metadata():
@@ -63,7 +64,8 @@ def test_checkpoint_normalizes_inputs_preserving_write_buffer(monkeypatch):
 
 
 @pytest.mark.parametrize("creates_checkpoint", [False, True])
-def test_checkpoint_export_uses_metadata_and_cache_dtype(monkeypatch, creates_checkpoint):
+@pytest.mark.parametrize("use_replayssm", [False, True])
+def test_checkpoint_export_uses_metadata_and_cache_dtype(monkeypatch, creates_checkpoint, use_replayssm):
     initial = torch.zeros(1, 2, 8, 4)
     final = torch.zeros(1, 2, 4, 8)
     output = torch.empty(1)
@@ -74,16 +76,29 @@ def test_checkpoint_export_uses_metadata_and_cache_dtype(monkeypatch, creates_ch
         prefill_query_start_loc=torch.tensor([0, 128]),
         non_spec_prefill_metadata=SimpleNamespace(chunk=chunk_metadata()),
     )
+    kv_cache: tuple = (torch.empty(2, 3, 4), torch.empty(2, 2, 8, 4, dtype=torch.bfloat16))
+    trackers = torch.zeros(2, 2, dtype=torch.int32) if use_replayssm else None
+    if trackers is not None:
+        kv_cache = kv_cache + (trackers,)
     layer = SimpleNamespace(
         _ascend_checkpoint_workspace=workspace,
-        kv_cache=(torch.empty(2, 3, 4), torch.empty(2, 2, 8, 4, dtype=torch.bfloat16)),
+        use_replayssm=use_replayssm,
+        kv_cache=kv_cache,
         _checkpoint_exporter=SimpleNamespace(export=Mock()),
     )
     backend = Mock(return_value=(output, final))
     monkeypatch.setattr(gdn_checkpoint, "chunk_gated_delta_rule_checkpoint", backend)
     raw = torch.empty(128, 4)
     result, state = gdn_checkpoint.run_gdn_checkpoint_prefill(
-        layer, metadata, raw, *(torch.empty(1) for _ in range(5)), initial
+        layer,
+        metadata,
+        raw,
+        torch.empty(1),
+        torch.empty(1),
+        torch.empty(1),
+        torch.empty(1),
+        torch.empty(1),
+        initial,
     )
     assert result is output
     torch.testing.assert_close(state, final.transpose(-1, -2))
@@ -94,7 +109,14 @@ def test_checkpoint_export_uses_metadata_and_cache_dtype(monkeypatch, creates_ch
     assert (args[8] is None) == (checkpoint is None)
     assert layer._checkpoint_exporter.export.call_count == int(creates_checkpoint)
     if creates_checkpoint:
-        assert layer._checkpoint_exporter.export.call_args.kwargs["raw_qkv"] is raw
+        export_kwargs = layer._checkpoint_exporter.export.call_args.kwargs
+        assert export_kwargs["raw_qkv"] is raw
+        if vllm_version_is("0.36.0"):
+            assert "trackers" not in export_kwargs
+        elif use_replayssm:
+            assert export_kwargs["trackers"] is trackers
+        else:
+            assert export_kwargs["trackers"] is None
 
 
 def producer_config():
