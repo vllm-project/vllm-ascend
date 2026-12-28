@@ -372,6 +372,10 @@ class AscendPCPManager(PCPManager):
         query_start_loc_np: np.ndarray,
         padded_num_tokens: int | None = None,
     ):
+        if not vllm_version_is("0.36.0"):
+            # Main sizes hidden_restore_idx from the last offset. Ascend graph
+            # padding extends the offsets beyond the requests being partitioned.
+            query_start_loc_np = query_start_loc_np[: len(num_scheduled_tokens) + 1]
         segments, counts = super()._build_batch_layout(
             num_scheduled_tokens, num_computed_tokens, is_prefilling, query_start_loc_np, padded_num_tokens
         )
