@@ -14,6 +14,7 @@ import torch
 import torch_npu
 from vllm.config import get_current_vllm_config
 from vllm.distributed import get_ep_group, get_tensor_model_parallel_world_size
+from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 
 from vllm_ascend.ascend_config import get_ascend_config, is_optimized_deepgemm_mega_moe_requested
@@ -139,6 +140,14 @@ class DeepGemmExperts:
         self._mode_kwargs = {"low_latency": True} if decode_only and self.max_tokens < _LOW_LATENCY_TOKEN_LIMIT else {}
         deep_gemm = load_deepgemm()
         self.use_activation_4bit = is_optimized_deepgemm_mega_moe_requested(config)
+        self._use_replay_mode = (
+            transfer is not None
+            and transfer.kv_role == "kv_producer"
+            and getattr(getattr(config, "cache_config", None), "swa_bounded_replay", False)
+            and group.world_size == config.parallel_config.data_parallel_size
+            and group.world_size > 1
+            and not self.use_activation_4bit
+        )
         moe_runtime = deep_gemm
         if self.use_activation_4bit:
             try:
@@ -244,18 +253,20 @@ class DeepGemmExperts:
         try:
             deep_gemm._C.set_dry_run(True)
             out = torch.empty((0, self.hidden), dtype=torch.bfloat16, device=w2[0].device)
-            self.kernel(
-                out,
-                w13,
-                w2,
-                buffer,
-                shared_l1_weights=shared_l1,
-                shared_l2_weights=shared_l2,
-                cumulative_local_expert_recv_stats=self.expert_tokens,
-                activation_clamp=self.activation_clamp,
-                **self._mode_kwargs,
-                **({"y_fp4": buffer.x_A4[:0]} if self.use_activation_4bit else {}),
-            )
+            modes = (self._mode_kwargs, {"low_latency": True}) if self._use_replay_mode else (self._mode_kwargs,)
+            for mode in modes:
+                self.kernel(
+                    out,
+                    w13,
+                    w2,
+                    buffer,
+                    shared_l1_weights=shared_l1,
+                    shared_l2_weights=shared_l2,
+                    cumulative_local_expert_recv_stats=self.expert_tokens,
+                    activation_clamp=self.activation_clamp,
+                    **mode,
+                    **({"y_fp4": buffer.x_A4[:0]} if self.use_activation_4bit else {}),
+                )
         finally:
             deep_gemm._C.set_dry_run(dry_run)
         torch.npu.synchronize()
@@ -453,6 +464,13 @@ class DeepGemmExperts:
         if self.expert_tokens is not None:
             # The native counter accumulates. Clear it on the launch stream for each forward.
             self.expert_tokens.copy_(self.zero_expert_tokens, non_blocking=True)
+        mode = self._mode_kwargs
+        if self._use_replay_mode:
+            # Only switch for short SWA tails. Local row counts can differ
+            # across EP ranks and must never drive this collective decision.
+            replay_max = get_forward_context().additional_kwargs.get("decoder_replay_max_tokens")
+            if replay_max is not None and 0 < replay_max <= 512:
+                mode = {"low_latency": True}
         self.kernel(
             out,
             (layer.w13_weight, layer.w13_weight_scale),
@@ -462,7 +480,7 @@ class DeepGemmExperts:
             shared_l2_weights=self.shared_l2_weights,
             cumulative_local_expert_recv_stats=self.expert_tokens,
             activation_clamp=self.activation_clamp,
-            **self._mode_kwargs,
+            **mode,
             **fp4_args,
         )
         # Shared experts execute inside this kernel, so no side-stream
