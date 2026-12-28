@@ -275,8 +275,6 @@ QWEN35_W4A8_MXFP_CASE = replace(
     weight_source_factory=_mxfp4_weight_source,
 )
 
-QWEN_QUANT_CASES = (QWEN35_W8A8_MXFP_CASE,)
-
 
 DEEPSEEK_V4_CASE = WeightUpdateModelCase(
     id="deepseek-v4-flash-bf16",
@@ -779,10 +777,8 @@ def pytest_qwen_reload_cases(backend: str) -> list[Any]:
     return cases
 
 
-def pytest_qwen_mxfp_reload_cases(
-    backend: str, *, model_cases: tuple[WeightUpdateModelCase, ...] = QWEN_QUANT_CASES
-) -> list[Any]:
-    """Exercise direct reload for Qwen MXFP with the shared transfer marks."""
+def pytest_mxfp_reload_cases(backend: str, *, model_cases: tuple[WeightUpdateModelCase, ...]) -> list[Any]:
+    """Exercise direct reload for the supplied MXFP cases with the shared transfer marks."""
     import pytest
 
     return [
