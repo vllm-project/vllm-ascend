@@ -195,17 +195,9 @@ def test_budget_covers_actual_pcp_partitions(pcp, requests, query, lens, prefill
     manager.pcp_world_size = pcp
     manager.dcp_world_size = dcp
     manager.shard_decode_requests = shard_decode
-    per_rank_tokens = [
-        sum(
-            count
-            for _, _, count in manager._iter_rank_chunks(
-                rank, np.array(lens, dtype=np.int64), np.array(prefills, dtype=np.bool_)
-            )
-        )
-        for rank in range(pcp)
-    ]
+    peak = manager.get_num_tokens_for_dispatch(np.array(lens, dtype=np.int64), np.array(prefills, dtype=np.bool_))
     budget = get_pcp_profile_num_tokens(runner.vllm_config, runner.max_num_tokens, runner.max_num_reqs)
-    assert max(per_rank_tokens) <= budget <= runner.max_num_tokens
+    assert peak <= budget <= runner.max_num_tokens
     if requests == 2:
         assert budget < runner.max_num_tokens
 

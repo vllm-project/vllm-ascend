@@ -45,9 +45,27 @@ from vllm_ascend.utils import (
 )
 
 if TYPE_CHECKING:
+    from vllm.v1.attention.ops.pcp import QuerySegment
     from vllm.v1.worker.gpu.input_batch import InputBatch
 
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
+
+
+def iter_pcp_segment_rows(
+    segments: list["QuerySegment"], query_start_loc: np.ndarray
+) -> Iterator[tuple[int, int, int, int]]:
+    """Yield request index, global start, rank-local start and length in partition order."""
+    # TODO: Drop the slice-based layout once all supported vLLM versions include #71466.
+    if segments and hasattr(segments[0], "global_batch_slice"):
+        for s in segments:
+            yield s.global_batch_req_idx, s.global_batch_slice.start, s.rank_local_batch_slice.start, s.num_tokens
+        return
+
+    local_start = 0
+    for segment in segments:
+        req = segment.request_index
+        yield req, int(query_start_loc[req]) + segment.offset, local_start, segment.length
+        local_start += segment.length
 
 
 def apply_prefill_as_decode_mask(
