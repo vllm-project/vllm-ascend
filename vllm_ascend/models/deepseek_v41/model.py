@@ -2062,7 +2062,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                 stacked_view = stacked.view(len(tables), count, part_cols, dim)
                 for slot, table in enumerate(tables):
                     table.lookup(gathered[:count, slot], stacked_view[slot])
-                gathered_all = tensor_model_parallel_all_gather(stacked, dim=1).view(len(tables), count, -1, dim)
+                gathered_all = tensor_model_parallel_all_gather(stacked, dim=1).unflatten(0, (len(tables), count))
                 for slot, (layer_id, table) in enumerate(zip(layer_ids, tables)):
                     values = gathered_all[slot, :, : table.n_hash_cols].flatten(1)
                     if output_buffers is None:

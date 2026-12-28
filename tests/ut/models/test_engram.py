@@ -1143,7 +1143,8 @@ def test_update_payload_must_be_the_full_table(monkeypatch):
 
 
 @pytest.mark.parametrize("use_output_buffers", [False, True])
-def test_prepare_engram_batches_host_uva_tp_all_gather(monkeypatch, use_output_buffers):
+@pytest.mark.parametrize("num_local_tokens", [0, 1, 3])
+def test_prepare_engram_batches_host_uva_tp_all_gather(monkeypatch, use_output_buffers, num_local_tokens):
     """Multi-layer Host-UVA with dp=1, tp>1 merges per-layer TP all_gather into one call."""
     import vllm_ascend.models.deepseek_v41.model as dsv41_model
 
@@ -1209,29 +1210,34 @@ def test_prepare_engram_batches_host_uva_tp_all_gather(monkeypatch, use_output_b
     ready_events = {lid: SimpleNamespace(record=lambda stream, lid=lid: recorded.append(lid)) for lid in (1, 14)}
     monkeypatch.setattr(torch.npu, "current_stream", lambda: "stream", raising=False)
 
+    token_indices = torch.arange(num_local_tokens, dtype=torch.int64) if num_local_tokens < 3 else None
     lookups, mask = model.prepare_engram(
         torch.tensor([1, 2, 3], dtype=torch.int64),
         positions=torch.arange(3, dtype=torch.int64),
         lookback_token_ids=torch.full((1, 2), -1, dtype=torch.int64),
         query_start_loc=torch.tensor([0, 3], dtype=torch.int32),
+        token_indices=token_indices,
         output_buffers=output_buffers,
         output_tokens=5 if use_output_buffers else None,
         ready_events=ready_events,
     )
 
-    assert ag_calls == [((6, 2, 4), 1)]
+    assert ag_calls == [((2 * num_local_tokens, 2, 4), 1)]
     assert all(t.lookup_calls == 1 and t.embed_calls == 0 for t in tables.values())
     assert recorded == [1, 14]
-    assert mask.shape == (3,)
+    assert mask.shape == (num_local_tokens,)
+    full_hashes = torch.arange(3 * 2 * 4, dtype=torch.int64).view(3, 2, 4)
+    local_hashes = full_hashes if token_indices is None else full_hashes.index_select(0, token_indices)
     for slot, lid in enumerate((1, 14)):
-        ids = torch.arange(3 * 2 * 4, dtype=torch.int64).view(3, 2, 4)[:, slot, :2].to(torch.bfloat16).unsqueeze(-1)
-        part = ids.expand(3, 2, 4) + tables[lid].layer_scale
+        ids = local_hashes[:, slot, :2].to(torch.bfloat16).unsqueeze(-1)
+        part = ids.expand(num_local_tokens, 2, 4) + tables[lid].layer_scale
         expected = torch.cat([part, part + 100.0], dim=1).flatten(1)
         if use_output_buffers:
             assert lookups[lid] is output_buffers[lid]
-            torch.testing.assert_close(lookups[lid][:3], expected)
-            assert torch.all(lookups[lid][3:] == 0)
+            torch.testing.assert_close(lookups[lid][:num_local_tokens], expected)
+            assert torch.all(lookups[lid][num_local_tokens:] == 0)
         else:
+            assert lookups[lid].shape == (num_local_tokens, 16)
             torch.testing.assert_close(lookups[lid], expected)
 
 
