@@ -1,0 +1,8 @@
+pr: 28918
+entries:
+  - category: feature
+    text: >-
+      On Ascend A3, enable SDMA follower prefetch for HiSparse INT8 C8 FULL
+      decode graphs by setting hisparse_sdma_prefetch to true in the
+      HiSparseConnector options for colocated serving or MemFabric P/D Decode.
+      This option defaults to false and requires a complete Host pool per TP rank.
