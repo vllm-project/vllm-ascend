@@ -667,6 +667,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             not self.moe_config.is_sequence_parallel
             and not self._should_reduce_routed_before_combine()
             and self.moe_config.tp_group.world_size > 1
+            and not self.moe_config.skip_final_all_reduce
         )
 
     def _maybe_reduce_final_output(  # type: ignore[misc]

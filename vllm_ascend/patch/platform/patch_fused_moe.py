@@ -36,7 +36,10 @@ from typing import Any
 import torch
 import vllm.model_executor.layers.fused_moe as _fused_moe_pkg
 import vllm.model_executor.layers.fused_moe.layer as _fused_moe_layer
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.router.fused_moe_router import FusedMoERouter
+from vllm.platforms import current_platform
 
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbLayerState
 from vllm_ascend.ops.fused_moe.eplb import use_allgather_eplb
@@ -46,6 +49,21 @@ _EPLB_ROUTER_ADAPTED = "_vllm_ascend_eplb_router_adapted"
 
 # Capture the real original before fused_moe.py's module-level code runs.
 _original_FusedMoE = _fused_moe_layer.FusedMoEFactory
+
+
+class AscendNonGatedMoEConfig(FusedMoEConfig):
+    def __post_init__(self):
+        try:
+            super().__post_init__()
+        except NotImplementedError as exc:
+            # Upstream's final platform check rejects non-gated activations
+            # before Ascend can select its supported ReLU-squared experts.
+            if (
+                current_platform.device_type != "npu"
+                or self.activation != MoEActivation.RELU2_NO_MUL
+                or not str(exc).startswith("is_act_and_mul=False is supported only for ")
+            ):
+                raise
 
 
 @cache
@@ -172,6 +190,12 @@ def _ascend_FusedMoE(
     routed_experts_cls = _adapt_routed_experts_cls(routed_experts_cls)
     routed_experts_args = dict(routed_experts_args) if routed_experts_args is not None else {}
     routed_experts_args["n_shared_experts"] = n_shared_experts
+    if (
+        current_platform.device_type == "npu"
+        and kwargs.get("activation") == MoEActivation.RELU2_NO_MUL.value
+        and kwargs.get("moe_config_cls") is None
+    ):
+        kwargs["moe_config_cls"] = AscendNonGatedMoEConfig
     runner = _original_FusedMoE(
         *args,
         num_experts=num_experts,

@@ -26,7 +26,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     get_layerwise_reuse_backing_bytes,
     get_layerwise_reuse_layout,
 )
-from vllm_ascend.utils import vllm_version_is
 
 
 def make_layout(model="flash", *, block_size=32, cache_format="a3", buffers=2, independent=None, mtp=False):
@@ -303,21 +302,16 @@ def test_core_converges_worker_budgets_using_the_reused_physical_cost(monkeypatc
     assert budget < required // block_cost * builder._get_native_pool_bytes_per_block(runtime, groups)
     layer_configs = make_layer_cache_configs(specs)
     budgets = [budget + 2 * block_cost, budget]
-    if vllm_version_is("0.35.0"):
-        with pytest.raises(ValueError, match="KV cache"):
-            kv_cache_planning.get_kv_cache_configs(runtime, [layer_configs], [budget - 1], groups)
-        plans = kv_cache_planning.get_kv_cache_configs(runtime, [layer_configs, layer_configs], budgets, groups)
-    else:
-        from vllm.v1.engine.core import plan_kv_cache
-        from vllm.v1.kv_cache_layout import KVCacheLayout
+    from vllm.v1.engine.core import plan_kv_cache
+    from vllm.v1.kv_cache_layout import KVCacheLayout
 
-        runtime.cache_config.kv_cache_layout = KVCacheLayout.LBNHC
-        with pytest.raises(ValueError, match="KV cache"):
-            plan_kv_cache(runtime, [layer_configs], [budget - 1], groups)
-        scheduler, plans = plan_kv_cache(runtime, [layer_configs, layer_configs], budgets, groups)
-        assert scheduler.kv_cache_tensors == []
-        assert scheduler.kv_transfer_config.is_kv_producer
-        assert get_layerwise_reuse_backing_bytes(scheduler) == get_layerwise_reuse_backing_bytes(plans[0])
+    runtime.cache_config.kv_cache_layout = KVCacheLayout.LBNHC
+    with pytest.raises(ValueError, match="KV cache"):
+        plan_kv_cache(runtime, [layer_configs], [budget - 1], groups)
+    scheduler, plans = plan_kv_cache(runtime, [layer_configs, layer_configs], budgets, groups)
+    assert scheduler.kv_cache_tensors == []
+    assert scheduler.kv_transfer_config.is_kv_producer
+    assert get_layerwise_reuse_backing_bytes(scheduler) == get_layerwise_reuse_backing_bytes(plans[0])
     expected = min(budgets) // builder._get_pool_bytes_per_block(runtime, groups)
     assert [plan.num_blocks for plan in plans] == [expected, expected]
     assert plans[0].kv_cache_tensors == plans[1].kv_cache_tensors

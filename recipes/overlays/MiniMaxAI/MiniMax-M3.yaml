@@ -143,6 +143,9 @@ meta:
   default_variant:
     ascend_910c: ascend_w8a8
     ascend_950dt_8x: ascend_mxfp8
+  supported_variants:
+    ascend_910c: [ascend_w8a8, ascend_bf16]
+    ascend_950dt_8x: [ascend_mxfp8]
   hardware:
     ascend_910c: verified
     ascend_950dt_8x: verified
