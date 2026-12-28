@@ -204,9 +204,8 @@ class HcclSleepWakeupManager:
             self._hccl_teardown_planned = False
             return False
 
-        for handle in getattr(self.worker, "_pp_send_work", []):
-            handle.wait()
-        self.worker._pp_send_work = []
+        if (transport := getattr(self.worker, "_pp_transport", None)) is not None:
+            transport.wait_sends()
         torch.npu.synchronize()
 
         if not self._ensure_lifecycle_anchor() or not self.prepare_moe_hccl_teardown():

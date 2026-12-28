@@ -157,7 +157,7 @@ def test_hccl_lifecycle_anchor_is_physically_initialized_once_and_reused():
 
 
 def test_hccl_lifecycle_anchor_skipped_for_single_rank():
-    manager = HcclSleepWakeupManager(MagicMock(), SimpleNamespace(_pp_send_work=[]))
+    manager = HcclSleepWakeupManager(MagicMock(), MagicMock())
     tp_group = MagicMock(group_name="tp")
 
     with (
