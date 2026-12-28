@@ -1,0 +1,10 @@
+pr: 29010
+entries:
+  - category: performance
+    text: >-
+      Qwen3.5-397B with MXFP8 KV cache and a BF16 DFlash draft on Ascend A5
+      can keep sliding-window KV pages in a separate pool during decode
+      with prefix caching disabled. Each window page then uses only the
+      memory needed by the draft window layers.
+    model: Qwen3.5-397B
+    hardware: [A5]

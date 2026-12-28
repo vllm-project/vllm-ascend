@@ -7,19 +7,90 @@ Window IDs are local to a smaller pool with independent admission.
 """
 
 from collections import defaultdict
-from dataclasses import replace
+from dataclasses import dataclass, fields, replace
 from math import gcd, lcm
 
 import torch
 from vllm.config import VllmConfig
 from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backend import MultipleOf
+from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager, FullAttentionManager
-from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheSpec, MambaSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheSpec, MambaSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, SlidingWindowSpec
+
+
+class SplitWindowManager(DFlashSlidingWindowManager):
+    """Use a private pool but keep the native DFlash tail and recycling rules."""
+
+    def __init__(self, kv_cache_group, *, block_pool, **kwargs):
+        if kwargs["enable_caching"] or kv_cache_group.window_blocks < 2:
+            raise ValueError("Split DFlash windows require uncached decode and a materialized pool")
+        self.main_capacity = block_pool.num_gpu_blocks
+        self.zero_offset = kv_cache_group.zero_offset
+        pool = BlockPool(kv_cache_group.window_blocks, False, kv_cache_group.block_size)
+        super().__init__(kv_cache_group, block_pool=pool, **kwargs)
+
+    def _main_charge(self, need):
+        # Core sums manager charges against the main pool. A window shortage
+        # must fail admission even if every main block happens to be free.
+        return 0 if need <= self.block_pool.get_num_free_blocks() else self.main_capacity + 1
+
+    def get_num_blocks_to_reserve(self, request_id, num_tokens):
+        return self._main_charge(super().get_num_blocks_to_reserve(request_id, num_tokens))
+
+    def get_num_blocks_to_allocate(self, *args, **kwargs):
+        return self._main_charge(super().get_num_blocks_to_allocate(*args, **kwargs))
+
+    def take_new_block_ids(self):
+        # Only the flat zeroing queue needs tagged IDs. Attention uses local IDs.
+        return [self.zero_offset + bid for bid in super().take_new_block_ids()]
+
+
+@dataclass
+class SplitWindowGroup(KVCacheGroup):
+    split_window = True
+    window_blocks: int = 0
+    zero_offset: int = 0
+
+
+@dataclass
+class SplitCacheConfig(KVCacheConfig):
+    window_blocks: int = 0
+    window_layers: frozenset[str] = frozenset()
+
+    def num_blocks_of(self, tensor):
+        if not self.window_layers.isdisjoint(tensor.layers):
+            return self.window_blocks
+        return super().num_blocks_of(tensor)
+
+
+class SplitFreeRouter:
+    """Route the scheduler's deferred frees only after its async fence fires."""
+
+    def __init__(self, main, window):
+        self.main = main
+        self.window = window
+
+    def __getattr__(self, name):
+        return getattr(self.main, name)
+
+    def free_blocks(self, blocks):
+        main, window = [], []
+        for block in blocks:
+            bid = block.block_id
+            # Block numbers overlap, so identify the owner by object identity.
+            if 0 <= bid < len(self.window.blocks) and self.window.blocks[bid] is block:
+                window.append(block)
+            else:
+                main.append(block)
+        if main:
+            self.main.free_blocks(main)
+        if window:
+            self.window.free_blocks(window)
 
 
 def _supports_dflash_pools(config: VllmConfig) -> bool:
@@ -86,13 +157,6 @@ def _pools_by_page_size(groups: list[KVCacheGroup]) -> list[list[KVCacheGroup]]:
     return list(pools.values())
 
 
-def get_dflash_pools(config: VllmConfig, groups: list[KVCacheGroup]) -> list[list[KVCacheGroup]] | None:
-    if not _target_specs(config, groups):
-        return None
-    pools = _pools_by_page_size(groups)
-    return pools if len(pools) > 1 else None
-
-
 def _target_alignment(spec: KVCacheSpec) -> int:
     if isinstance(spec, MambaSpec):
         # v0.35 aligns states, newer vLLM aligns individual components.
@@ -108,87 +172,17 @@ def _target_alignment(spec: KVCacheSpec) -> int:
     return spec.get_block_stride_alignment()
 
 
-def _resize_window(group: KVCacheGroup, target_bytes: int, prefix_unit: int | None) -> KVCacheGroup:
-    """Keep a whole number of kernel pages and preserve the scheduler block size."""
-    specs = set(group.kv_cache_specs.values())
-    if len(specs) != 1:
-        return group
-    spec = specs.pop()
-    if not isinstance(spec, SlidingWindowSpec) or not isinstance(spec.block_stride_alignment, MultipleOf):
-        return group
-    # A sub-kernel hash unit can only be a partial hit. Keep it as an
-    # alignment constraint and let vLLM validate the final manager's support.
-    kernel = spec.block_stride_alignment.base
-    unit = lcm(kernel, prefix_unit or 1)
-    limit = min(group.block_size, target_bytes * group.block_size // spec.real_page_size_bytes)
-    if prefix_unit is not None and prefix_unit >= kernel:
-        limit = prefix_unit
-    for span in range(limit // unit * unit, 0, -unit):
-        if group.block_size % span == 0:
-            resized = replace(spec, block_size=span, page_size_padded=None)
-            # Pad only the window to join the uniform target pool. Each kernel
-            # page must still start on a whole BF16 element after the split.
-            kernel_pages = span // kernel
-            if (
-                resized.real_page_size_bytes <= target_bytes
-                and target_bytes % (kernel_pages * spec.dtype.itemsize) == 0
-            ):
-                resized = replace(resized, page_size_padded=target_bytes)
-            return replace(group, block_size=span, kv_cache_specs=dict.fromkeys(group.layer_names, resized))
-    return group
-
-
 def _bytes_per_block(groups: list[KVCacheGroup]) -> int:
     return sum(max(g.page_size_bytes for g in pool) for pool in _pools_by_page_size(groups))
 
 
-def compact_dflash_pages(config: VllmConfig, groups: list[KVCacheGroup], layers) -> list[KVCacheGroup]:
-    targets = _target_specs(config, groups, layers)
-    if not targets:
-        return groups
-    pages = {s.page_size_bytes for group in groups for s in group.kv_cache_specs.values()}
-    target_bytes = round_up(max(s.real_page_size_bytes for s in targets), lcm(4096, *map(_target_alignment, targets)))
-    if len(pages) != 1 or target_bytes >= pages.pop():
-        return groups
-
-    padded = {spec: replace(spec, page_size_padded=target_bytes) for spec in targets}
-    prefix_unit = getattr(config.cache_config, "prefix_match_unit", None)
-    compact = []
-    for group in groups:
-        if issubclass(group.manager_cls, DFlashSlidingWindowManager):
-            group = _resize_window(group, target_bytes, prefix_unit)
-        else:
-            layers = {name: padded.get(spec, spec) for name, spec in group.kv_cache_specs.items()}
-            group = replace(group, kv_cache_specs=layers)
-        if any(s.page_size_bytes % s.get_block_stride_alignment() for s in group.kv_cache_specs.values()):
-            return groups
-        compact.append(group)
-
-    # A separate full draft region may cost more than padding on small models.
-    size = _bytes_per_block(compact)
-    if prefix_unit is not None:
-        # Compare the block IDs needed to cover one original block per group.
-        # Very short windows can erase the savings from smaller pages.
-        unsplit = compact.copy()
-        blocks = len(groups)
-        for i, (old, new) in enumerate(zip(groups, compact)):
-            if prefix_unit < new.block_size < old.block_size:
-                unsplit[i] = old
-                blocks += old.block_size // new.block_size - 1
-        if blocks > len(groups):
-            unsplit_size = _bytes_per_block(unsplit)
-            if blocks * size >= len(groups) * unsplit_size:
-                compact, size = unsplit, unsplit_size
-    return compact if size < max(g.page_size_bytes for g in groups) else groups
-
-
-def share_full_block_table(config, groups, layers):
+def share_full_block_table(config, groups, layers, *, window_span=640):
     """Retain the group budget while sharing dense draft and target block IDs."""
     if len(groups) != 6 or config.cache_config.enable_prefix_caching:
         return groups
     original = groups
-    groups = compact_dflash_pages(config, groups, layers)
-    if not get_dflash_pools(config, groups) or config.cache_config.enable_prefix_caching:
+    targets = _target_specs(config, groups, layers)
+    if not targets:
         return original
     states = [g for g in groups if all(isinstance(s, MambaSpec) for s in g.kv_cache_specs.values())]
     full = [g for g in groups if issubclass(g.manager_cls, FullAttentionManager)]
@@ -203,7 +197,9 @@ def share_full_block_table(config, groups, layers):
     if not all(g.manager_config == states[0].manager_config and g.block_size == states[0].block_size for g in states):
         return original
     sample = next(iter(target.kv_cache_specs.values()))
-    page = sample.page_size_bytes
+    page = round_up(max(s.real_page_size_bytes for s in targets), lcm(4096, *map(_target_alignment, targets)))
+    if page > sample.page_size_bytes:
+        return original
     unit = lcm(512, 128)
     span = (page * sample.block_size // sample.real_page_size_bytes) // unit * unit
     if span < unit:
@@ -222,19 +218,28 @@ def share_full_block_table(config, groups, layers):
         replace(g, kv_cache_specs={n: replace(s, page_size_padded=page) for n, s in g.kv_cache_specs.items()})
         for g in states
     ]
-    # Apply the PR window rule to the new full span, not the old 1536-token span.
-    resized = []
-    for g in windows:
-        win = replace(
-            g,
-            block_size=span,
-            kv_cache_specs={n: replace(s, block_size=span, page_size_padded=None) for n, s in g.kv_cache_specs.items()},
+    # Independent of the full page byte size. Retain the validated logical
+    # window span, with the BF16 backend still using its own kernel pages.
+    window = windows[0]
+    if (
+        window_span <= 0
+        or span % window_span
+        or any(
+            not isinstance(spec.block_stride_alignment, MultipleOf) or window_span % spec.block_stride_alignment.base
+            for spec in window.kv_cache_specs.values()
         )
-        win = _resize_window(win, page, None)
-        if win.block_size >= span or not all(s.page_size_bytes == page for s in win.kv_cache_specs.values()):
-            return original
-        resized.append(win)
-    windows = resized
+    ):
+        return original
+    windows = [
+        replace(
+            window,
+            block_size=window_span,
+            kv_cache_specs={
+                n: replace(spec, block_size=window_span, page_size_padded=None)
+                for n, spec in window.kv_cache_specs.items()
+            },
+        )
+    ]
     names = [(n, s) for g in states for n, s in g.kv_cache_specs.items()]
     count = len(states) + 1
     q, r = divmod(len(names), count)
@@ -251,14 +256,10 @@ def share_full_block_table(config, groups, layers):
         n for g in groups for n in g.layer_names
     )
     # Restrict this draft to the geometry covered by the allocation replay.
-    if [g.block_size for g in result] != [133120] * 4 + [2560, 640]:
+    if [g.block_size for g in result] != [133120] * 4 + [2560, window_span]:
         return original
     sw = result[-1]
-    result[-1] = replace(
-        sw,
-        split_window=True,
-        kv_cache_specs={k: replace(spec, page_size_padded=None) for k, spec in sw.kv_cache_specs.items()},
-    )
+    result[-1] = SplitWindowGroup(**{f.name: getattr(sw, f.name) for f in fields(KVCacheGroup) if f.init})
     return result
 
 

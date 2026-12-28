@@ -278,11 +278,8 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             if speculative is not None and speculative.method == "dspark":
                 groups = _annotate_dspark_groups(groups, kv_cache_spec)
 
-        # Only opt in with the companion vLLM scheduler and descriptor support.
         if (
-            hasattr(KVCacheGroup, "split_window")
-            and hasattr(KVCacheTensor, "window_blocks")
-            and getattr(vllm_config.speculative_config, "method", None) == "dflash"
+            getattr(vllm_config.speculative_config, "method", None) == "dflash"
             and vllm_config.cache_config.cache_dtype == "mxfp8"
             and not vllm_config.cache_config.enable_prefix_caching
         ):
@@ -291,7 +288,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             original = groups
             import torch
 
-            separate = []
+            separate: list[KVCacheGroup] = []
             for group in groups:
                 specs = group.kv_cache_specs
                 if issubclass(group.manager_cls, FullAttentionManager):
@@ -371,7 +368,13 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             return config
         host_pool_plan: AbstractContextManager[None] = nullcontext()
         if kv_cache_groups and getattr(kv_cache_groups[-1], "split_window", False):
-            from .dflash_kv_cache import _pools_by_page_size, split_cost
+            from .dflash_kv_cache import (
+                SplitCacheConfig,
+                SplitWindowGroup,
+                SplitWindowManager,
+                _pools_by_page_size,
+                split_cost,
+            )
 
             _, _, main_count, window_count = split_cost(vllm_config, kv_cache_groups)
             win = num_blocks * window_count // main_count
@@ -385,12 +388,24 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             window = place(kv_cache_groups[-1:], win)
             offset = main.kv_cache_tensors[0].size
             size = offset + window.kv_cache_tensors[0].size
-            main.kv_cache_tensors = [replace(t, size=size) for t in main.kv_cache_tensors] + [
-                replace(t, size=size, offset=t.offset + offset, window_blocks=win) for t in window.kv_cache_tensors
-            ]
-            main.kv_cache_groups = kv_cache_groups
-            main.window_blocks = win
-            return _attach_transfer_and_speculation_metadata(vllm_config, main)
+            sw = kv_cache_groups[-1]
+            assert isinstance(sw, SplitWindowGroup)
+            placed_window = replace(
+                sw,
+                window_blocks=win,
+                zero_offset=num_blocks,
+                manager_config=replace(sw.manager_config, manager_cls=SplitWindowManager),
+            )
+            config = SplitCacheConfig(
+                num_blocks=num_blocks,
+                kv_cache_tensors=[replace(t, size=size) for t in main.kv_cache_tensors]
+                + [replace(t, size=size, offset=t.offset + offset) for t in window.kv_cache_tensors],
+                kv_cache_groups=[*kv_cache_groups[:-1], placed_window],
+                prefix_cache_retention_interval=main.prefix_cache_retention_interval,
+                window_blocks=win,
+                window_layers=frozenset(sw.layer_names),
+            )
+            return _attach_transfer_and_speculation_metadata(vllm_config, config)
         hisparse_enabled = is_hisparse_enabled(vllm_config)
         if hisparse_enabled:
             from vllm_ascend.hisparse.host_pool import plan_shared_host_pool

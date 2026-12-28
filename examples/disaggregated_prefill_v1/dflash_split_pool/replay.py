@@ -132,7 +132,7 @@ def replay(tp=2, *, replay=True, prefix=False, block_size=1536):
     config.model_config.max_model_len = 133120
     config.max_in_flight_tokens = 600
 
-    from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator
+    from vllm_ascend.patch.platform.patch_kv_cache_coordinator import get_kv_cache_coordinator
 
     gs = share_full_block_table(config, groups, layers)
     assert [len(g.layer_names) for g in gs] == [12, 11, 11, 11, 16, 5]
@@ -150,17 +150,38 @@ def replay(tp=2, *, replay=True, prefix=False, block_size=1536):
     assert max(t.size for t in cfg.kv_cache_tensors) <= budget
     assert cfg.window_blocks == 316
     co = get_kv_cache_coordinator(cfg, 133120, 600, False, False, 1, 133120, 128)
+    window = co.single_type_managers[-1]
+    assert cfg.num_blocks_of(cfg.kv_cache_tensors[-1]) == 316
+    assert cfg.num_blocks_of(cfg.kv_cache_tensors[0]) == n
+    for span, expected in ((128, 1331), (256, 701), (640, 316)):
+        variant = share_full_block_table(config, groups, layers, window_span=span)
+        cost = split_cost(config, variant)
+        assert cost == (main, 5 * 2048 * span, m, expected)
+        print("window", span, cost)
+    assert share_full_block_table(config, groups, layers, window_span=127) is groups
+    config.cache_config.enable_prefix_caching = True
+    assert share_full_block_table(config, groups, layers) is groups
+    config.cache_config.enable_prefix_caching = False
     for i in range(35):
         req = str(i)
         need = co.get_num_blocks_to_allocate(req, 132101, ([],) * 6, 0, 0, 0, 132096, True)
         assert need <= co.block_pool.get_num_free_blocks(), need
         for m in co.single_type_managers:
             m.allocate_new_blocks(req, 132101, 132096)
-    for i in range(35):
+    assert co.block_pool.get_num_free_blocks() == n - 1961
+    ids = window.take_new_block_ids()
+    assert ids and all(n <= bid < n + cfg.window_blocks for bid in ids)
+    held = window.block_pool.get_new_blocks(window.block_pool.get_num_free_blocks())
+    for cap in (False, True):
+        assert co.get_num_blocks_to_allocate("overflow", 132101, ([],) * 6, 0, 0, 0, 132096, cap) > n
+    window.block_pool.free_blocks(held)
+    deferred = co.pop_blocks_for_free(SimpleNamespace(request_id="0"))
+    co.block_pool.free_blocks(reversed(deferred))
+    for i in range(1, 35):
         for manager in co.single_type_managers:
             manager.free(str(i))
     assert co.block_pool.get_num_free_blocks() == n - 1
-    assert co.window_pool.get_num_free_blocks() == cfg.window_blocks - 1
+    assert window.block_pool.get_num_free_blocks() == cfg.window_blocks - 1
     print("35 requests admitted and released")
 
 

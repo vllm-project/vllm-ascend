@@ -499,7 +499,7 @@ class NPUModelRunner(GPUModelRunner):
         all_groups = (*self.attn_groups, *(getattr(self.speculator, "attn_groups", None) or ()))
         layers = self.compilation_config.static_forward_context
         num_blocks = self.kv_cache_config.num_blocks
-        windows = {n for t in self.kv_cache_config.kv_cache_tensors if getattr(t, "window_blocks", 0) for n in t.layers}
+        windows = getattr(self.kv_cache_config, "window_layers", frozenset())
         zeroer = AscendV2KVBlockZeroer(
             self.device,
             attn_groups_iter=(g for groups in all_groups for g in groups if not windows.intersection(g.layer_names)),
@@ -512,7 +512,8 @@ class NPUModelRunner(GPUModelRunner):
         self.kv_block_zeroer = MXFPVScaleBlockZeroer(zeroer, scale_pages) if scale_pages.layouts else zeroer
 
         if windows:
-            window_blocks = max(t.window_blocks for t in self.kv_cache_config.kv_cache_tensors)
+            window_blocks = self.kv_cache_config.window_blocks
+            zero_offset = self.kv_cache_config.kv_cache_groups[-1].zero_offset
             sw = AscendV2KVBlockZeroer(
                 self.device,
                 attn_groups_iter=[g for groups in all_groups for g in groups if windows.intersection(g.layer_names)],
@@ -525,8 +526,8 @@ class NPUModelRunner(GPUModelRunner):
 
             class SeparateZero:
                 def zero_block_ids(self, ids):
-                    main.zero_block_ids([b for b in ids if b < num_blocks])
-                    sw.zero_block_ids([b - num_blocks if b else 0 for b in ids if b >= num_blocks or b == 0])
+                    main.zero_block_ids([b for b in ids if b < zero_offset])
+                    sw.zero_block_ids([b - zero_offset if b else 0 for b in ids if b >= zero_offset or b == 0])
 
                 def warmup(self, n):
                     main.warmup(n)
