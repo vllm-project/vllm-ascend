@@ -107,6 +107,10 @@ def _encode_prefill_indexpool_fp8(vectors, *, output_dtype=torch.float32):
     return encode_indexpool_fp8_ops.round_prefill_fp8_rows(transformed, output_dtype=output_dtype).view_as(vectors)
 
 
+def _supports_indexpool_rope_positions(positions, sections):
+    return positions.ndim == 1 or (positions.ndim == 2 and positions.shape[0] == 3 and bool(sections))
+
+
 class FlashIndexPool(nn.Module):
     _decode_inverse_frequency: torch.Tensor | None
     _decode_rope_axis: torch.Tensor | None
@@ -196,8 +200,7 @@ class FlashIndexPool(nn.Module):
             and vectors.shape[-1] == INDEX_DIM
             and self.rope_dim == 64
             and 0 < vectors.shape[0] <= 4096
-            and positions.ndim in (1, 2)
-            and (positions.ndim == 1 or (positions.shape[0] == 3 and self.sections))
+            and _supports_indexpool_rope_positions(positions, self.sections)
         ):
             stream = torch.npu.current_stream(vectors.device).npu_stream
             sections = tuple(self.sections) if self.sections else None
@@ -428,11 +431,10 @@ class FlashIndexPool(nn.Module):
             and eager_prefill
             and self.use_eager_fp8_encoding
             and not full_graph
-            and (group_map is not None or raw.dtype == torch.bfloat16)
+            and (raw.dtype == torch.bfloat16 or (group_map is not None and raw.dtype == torch.float32))
             and self.ratio == 4
             and self.rope_dim == 64
             and raw.device.type == "npu"
-            and raw.dtype in (torch.bfloat16, torch.float32)
             and self.key_norm.weight.dtype == torch.float32
             and self.key_norm.weight.is_contiguous()
             and 128 <= groups <= 1024
@@ -1584,7 +1586,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
 
         _, _, first_past, first_new, _ = segments[0]
         shared = eager_prefill and len(segments) == 1 and first_past == 0
-        if (
+        assemble = (
             # Limit the mapped path to partial groups. Computing a full shared
             # factor table on a cache miss can add latency to a no-history batch.
             eager_prefill
@@ -1592,25 +1594,19 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             and indexer.use_eager_fp8_encoding
             and ratio == 4
             and indexer.rope_dim == 64
-            and keys.shape[1] == INDEX_DIM
-            and keys.dtype is torch.bfloat16
             and keys.is_contiguous()
             and keys.device == cache.device == positions.device
             and positions.dtype == torch.int64
-            and positions.ndim in (1, 2)
-            and (positions.ndim == 1 or (positions.shape[0] == 3 and indexer.sections))
+            and _supports_indexpool_rope_positions(positions, indexer.sections)
             and sum(count // ratio for _, _, _, _, count in segments) <= 4096
-            and self.kv_storage_width % 8 == 0
             and cache.storage_offset() % 8 == 0
             and all(
                 new + count - past <= min(keys.shape[0], positions.shape[-1])
                 and (not past or first + past <= meta.block_table.shape[-1] * block_size)
                 for _, first, past, new, count in segments
             )
-        ):
-            assemble = supports_paged_cache_copy(cache, meta.block_table[segments[0][0]], block_size)
-        else:
-            assemble = False
+            and supports_paged_cache_copy(cache, meta.block_table[segments[0][0]], block_size)
+        )
 
         if assemble:
             from vllm_ascend.ops.triton.hy_v4_flash.indexpool_cache import assemble_index_pool_groups
