@@ -1,10 +1,11 @@
-import functools
 import os
 import subprocess
 import sys
 import textwrap
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import fields, replace
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -558,14 +559,22 @@ def _run_fresh_python(code: str, *args: str) -> subprocess.CompletedProcess[str]
     )
 
 
-@functools.lru_cache(maxsize=1)
-def _has_importable_real_torch_npu() -> bool:
-    result = _run_fresh_python("import torch_npu")
-    return result.returncode == 0
+def _check_standalone_imports(code: str) -> None:
+    # A shared interpreter would let earlier imports mask an eager dependency on ops.
+    # Keep the two groups bounded even if pytest-xdist schedules them together.
+    limit = 2 if os.environ.get("PYTEST_XDIST_WORKER") else 5
+    workers = min(limit, os.cpu_count() or 1)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        results = pool.map(partial(_run_fresh_python, code), _LORA_MODULES)
+        failures = [
+            f"Failed importing {module} (exit {result.returncode}):\n{result.stderr}"
+            for module, result in zip(_LORA_MODULES, results)
+            if result.returncode
+        ]
+    assert not failures, "\n".join(failures)
 
 
-@pytest.mark.parametrize("module_name", _LORA_MODULES)
-def test_lora_modules_import_without_preloading_ops_cpu_stub(module_name: str) -> None:
+def test_lora_modules_import_without_preloading_ops_cpu_stub() -> None:
     """CPU-stubbed fresh-process import must not cycle through vllm_ascend.ops."""
     code = """
         import importlib, importlib.util, sys, types
@@ -579,14 +588,12 @@ def test_lora_modules_import_without_preloading_ops_cpu_stub(module_name: str) -
         importlib.import_module(sys.argv[1])
         assert "vllm_ascend.ops" not in sys.modules
     """
-    result = _run_fresh_python(code, module_name)
-    assert result.returncode == 0, f"Failed importing {module_name} with CPU stub:\n{result.stderr}"
+    _check_standalone_imports(code)
 
 
-@pytest.mark.parametrize("module_name", _LORA_MODULES)
-def test_lora_modules_import_without_preloading_ops_real_torch_npu(module_name: str) -> None:
+def test_lora_modules_import_without_preloading_ops_real_torch_npu() -> None:
     """Real-torch_npu fresh-process import must not cycle through vllm_ascend.ops."""
-    if not _has_importable_real_torch_npu():
+    if _run_fresh_python("import torch_npu").returncode != 0:
         pytest.skip("real torch_npu runtime is unavailable")
     code = """
         import importlib, sys
@@ -595,8 +602,7 @@ def test_lora_modules_import_without_preloading_ops_real_torch_npu(module_name: 
         importlib.import_module(sys.argv[1])
         assert "vllm_ascend.ops" not in sys.modules
     """
-    result = _run_fresh_python(code, module_name)
-    assert result.returncode == 0, f"Failed importing {module_name} with real torch_npu:\n{result.stderr}"
+    _check_standalone_imports(code)
 
 
 def test_lora_deferred_imports_usable_after_standalone_import_and_ops_init() -> None:

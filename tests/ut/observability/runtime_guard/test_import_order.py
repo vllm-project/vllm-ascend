@@ -35,8 +35,10 @@ The fix rests on two pinned invariants (both asserted below):
 """
 
 import ast
+import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
@@ -89,15 +91,29 @@ def _runtime_config_import_offences(tree: ast.AST) -> list[str]:
     return offences
 
 
+def _import_first(module: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-c", f"import {module}"],
+        capture_output=True,
+        text=True,
+        cwd=REPO_ROOT,
+        timeout=120,
+    )
+
+
 def test_modules_importable_as_first_vllm_ascend_entry():
-    for mod in _first_entry_modules():
-        r = subprocess.run(
-            [sys.executable, "-c", f"import {mod}"],
-            capture_output=True,
-            text=True,
-            cwd=REPO_ROOT,
-        )
-        assert r.returncode == 0, f"direct import of {mod} failed:\n{r.stderr[-2000:]}"
+    # Each module must be the first import in a clean interpreter, even when launches overlap.
+    modules = _first_entry_modules()
+    # Under pytest-xdist several workers can import torch concurrently.
+    limit = 2 if os.environ.get("PYTEST_XDIST_WORKER") else 8
+    workers = min(limit, os.cpu_count() or 1)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        failures = [
+            f"direct import of {module} failed (exit {result.returncode}):\n{result.stderr[-2000:]}"
+            for module, result in zip(modules, pool.map(_import_first, modules))
+            if result.returncode
+        ]
+    assert not failures, "\n".join(failures)
 
 
 def test_constants_module_is_dependency_free():
