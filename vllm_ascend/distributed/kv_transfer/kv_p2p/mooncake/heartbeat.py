@@ -24,13 +24,14 @@ class _Peer:
     socket: Any
     pending: deque[tuple[bytes, int]] = field(default_factory=deque)
     ack_deadline: float = 0.0
+    pending_first_only: bool = False
 
 
 class MooncakeHeartbeatThread(threading.Thread):
     """Renew outstanding requests even when the scheduler waits on a worker.
 
     Only this thread owns sockets. The scheduler changes the request registry
-    in O(1); snapshots and network work happen once per heartbeat interval.
+    in O(1). Between periodic snapshots, send only newly admitted requests.
     Each producer has at most one unacknowledged message, independently of
     other producers. Failed sockets are retried at the next interval.
     """
@@ -39,19 +40,25 @@ class MooncakeHeartbeatThread(threading.Thread):
         super().__init__(daemon=True, name="MooncakeHeartbeatThread")
         self.interval = interval
         self.requests: dict[str, tuple[str, int, str]] = {}
+        self._new_requests: set[str] = set()
         self.state_lock = threading.Lock()
         self.stop_event = threading.Event()
         self.wake_event = threading.Event()
 
     def add_request(self, local_id: str, host: str, port: int, remote_id: str) -> None:
         with self.state_lock:
-            was_empty = not self.requests
-            self.requests[local_id] = (host, port, remote_id)
-        if was_empty:
+            request = (host, port, remote_id)
+            if self.requests.get(local_id) == request:
+                return
+            self.requests[local_id] = request
+            wake = not self._new_requests
+            self._new_requests.add(local_id)
+        if wake:
             self.wake_event.set()
 
     def remove_request(self, local_id: str) -> tuple[str, int, str] | None:
         with self.state_lock:
+            self._new_requests.discard(local_id)
             return self.requests.pop(local_id, None)
 
     def shutdown(self) -> None:
@@ -61,6 +68,27 @@ class MooncakeHeartbeatThread(threading.Thread):
             self.join()
         with self.state_lock:
             self.requests.clear()
+            self._new_requests.clear()
+
+    def _take_snapshot(self, peers: dict[tuple[str, int], _Peer], periodic: bool) -> list[tuple[str, int, str]]:
+        if periodic:
+            # A full renewal covers all live first heartbeats. Never let a
+            # blocked incremental send postpone renewals for older requests.
+            for peer in peers.values():
+                if peer.pending_first_only:
+                    peer.pending.clear()
+        with self.state_lock:
+            requests = list(self.requests.values()) if periodic else []
+            for local_id in tuple(self._new_requests):
+                request = self.requests[local_id]
+                peer = peers.get(request[:2])
+                if peer is not None and peer.pending:
+                    # This peer cannot accept a new snapshot until its tail drains.
+                    continue
+                self._new_requests.remove(local_id)
+                if not periodic:
+                    requests.append(request)
+            return requests
 
     def run(self) -> None:
         peers: dict[tuple[str, int], _Peer] = {}
@@ -71,14 +99,16 @@ class MooncakeHeartbeatThread(threading.Thread):
             try:
                 while not self.stop_event.is_set():
                     now = time.monotonic()
-                    if now >= next_send:
-                        with self.state_lock:
-                            requests = list(self.requests.values())
+                    periodic = now >= next_send
+                    requests = self._take_snapshot(peers, periodic)
+                    if periodic or requests:
                         groups: dict[tuple[str, int], set[str]] = defaultdict(set)
                         for host, port, remote_id in requests:
                             groups[host, port].add(remote_id)
-                        for endpoint in peers.keys() - groups.keys():
-                            self._close_peer(peers.pop(endpoint), poller)
+                        if periodic:
+                            next_send = now + self.interval
+                            for endpoint in peers.keys() - groups.keys():
+                                self._close_peer(peers.pop(endpoint), poller)
                         for endpoint, ids in groups.items():
                             peer = peers.get(endpoint)
                             if peer is None:
@@ -90,6 +120,7 @@ class MooncakeHeartbeatThread(threading.Thread):
                             # slow ACKs must not repeatedly discard its tail.
                             if not peer.pending:
                                 ids_list = tuple(ids)
+                                peer.pending_first_only = not periodic
                                 peer.pending = deque(
                                     (
                                         encoder.encode((HEARTBEAT_MSG, ids_list[i : i + MAX_HEARTBEAT_REQUESTS])),
@@ -97,7 +128,6 @@ class MooncakeHeartbeatThread(threading.Thread):
                                     )
                                     for i in range(0, len(ids_list), MAX_HEARTBEAT_REQUESTS)
                                 )
-                        next_send = now + self.interval
                     for endpoint, peer in list(peers.items()):
                         try:
                             if peer.ack_deadline:
@@ -138,7 +168,8 @@ class MooncakeHeartbeatThread(threading.Thread):
                             idle = not self.requests
                         self.wake_event.wait(None if idle else max(0.0, next_send - time.monotonic()))
                         self.wake_event.clear()
-                        next_send = 0.0
+                        if idle:
+                            next_send = 0.0
             except Exception:
                 logger.exception("Mooncake heartbeat thread failed")
             finally:

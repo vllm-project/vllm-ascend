@@ -1866,6 +1866,39 @@ def test_lease_finish_logs_once_outside_state_lock(monkeypatch, finish, renewed)
     assert logger.warning.call_count == (1 if finish == "done" else 2)
 
 
+@pytest.mark.parametrize("blocked", [False, True])
+def test_first_heartbeat_joins_active_peer_before_periodic_refresh(monkeypatch, blocked) -> None:
+    heartbeat = MooncakeHeartbeatThread(20)
+    heartbeat.add_request("a", "127.0.0.1", 6000, "remote-a")
+    socket = MagicMock()
+    socket.recv.return_value = ACK_MSG
+    if blocked:
+        # An unsent first heartbeat must not suppress the next full renewal.
+        socket.send.side_effect = [None, zmq.Again(), None]  # type: ignore[attr-defined]
+    poller = MagicMock()
+    clock = MagicMock(return_value=10.0)
+
+    def poll(timeout):
+        if poller.poll.call_count == 1:
+            clock.return_value = 10.1
+            heartbeat.add_request("b", "127.0.0.1", 6000, "remote-b")
+            heartbeat.add_request("c", "127.0.0.1", 6000, "remote-c")
+            heartbeat.remove_request("c")
+        elif poller.poll.call_count == 2:
+            clock.return_value = 30.0  # Original periodic deadline.
+        else:
+            heartbeat.stop_event.set()
+
+    poller.poll.side_effect = poll
+    monkeypatch.setattr(heartbeat_module.zmq, "Poller", lambda: poller)
+    monkeypatch.setattr(heartbeat_module, "make_zmq_socket", lambda *args, **kwargs: socket)
+    monkeypatch.setattr(heartbeat_module.time, "monotonic", clock)
+    heartbeat.run()
+
+    batches = [set(msgspec.msgpack.decode(args[0])[1]) for args, _ in socket.send.call_args_list]
+    assert batches == [{"remote-a"}, {"remote-b"}, {"remote-a", "remote-b"}]
+
+
 def test_heartbeat_logs_only_successfully_sent_batches(monkeypatch) -> None:
     heartbeat = MooncakeHeartbeatThread(20)
     for index in range(513):
