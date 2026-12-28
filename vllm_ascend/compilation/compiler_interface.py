@@ -34,7 +34,6 @@ from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.config.utils import Range
 from vllm.logger import logger
-from vllm.utils.math_utils import round_up
 
 from vllm_ascend.ascend_config import AscendCompilationConfig, get_ascend_config
 from vllm_ascend.compilation.static_kernel import initialize_static_kernel_runtime
@@ -95,7 +94,7 @@ def _target_decode_token_sizes(vllm_config: VllmConfig) -> list[int] | None:
     ):
         return None
 
-    # Older vLLM versions with a unified capture grid use the legacy path above.
+    # Only split grids need the target shapes separated from the shared token list.
     from vllm.config.compilation import decode_cudagraph_capture_max_tokens, decode_cudagraph_capture_shapes
 
     query_len = vllm_config.uniform_decode_query_len
@@ -116,19 +115,10 @@ def _compute_decode_cudagraph_batch_sizes(
     num_spec_tokens = vllm_config.speculative_config.num_speculative_tokens if vllm_config.speculative_config else 0
     uniform_decode_query_len = num_spec_tokens + 1
     max_num_tokens = vllm_config.scheduler_config.max_num_seqs * uniform_decode_query_len
-    compilation_config = vllm_config.compilation_config
-    capture_sizes = set(compilation_config.cudagraph_capture_sizes)
-    if compilation_config.cudagraph_mode.separate_routine():
-        # V2 uniform decode capture rounds token counts up to the query length.
-        # With MTP5, for example, configured size 56 captures 60 tokens. Keep
-        # the raw sizes as well for routines that do not perform this rounding.
-        max_capture_size = compilation_config.max_cudagraph_capture_size
-        capture_sizes.update(
-            rounded
-            for size in compilation_config.cudagraph_capture_sizes
-            if (rounded := round_up(size, uniform_decode_query_len)) <= max_capture_size
-        )
-    return sorted(x for x in capture_sizes if max_num_tokens >= x >= uniform_decode_query_len)
+    # vLLM already resolved these token counts. Rounding a one-token draft grid
+    # to the target query length can add uncaptured sizes (e.g. 10 -> 12 for MTP3).
+    capture_sizes = vllm_config.compilation_config.cudagraph_capture_sizes
+    return sorted({size for size in capture_sizes if uniform_decode_query_len <= size <= max_num_tokens})
 
 
 def _configure_backend(
@@ -298,6 +288,9 @@ class AscendCompiler(CompilerInterface):
         }
         self._target_grid = None
         if ascend_compilation_config.enable_npugraph_ex and ascend_compilation_config.enable_static_kernel:
+            # The model prefix is supplied after hashing, so include both possible ranges.
+            if not vllm_config.compilation_config.cudagraph_mode.requires_piecewise_compilation():
+                factors["decode_token_sizes"] = _compute_decode_cudagraph_batch_sizes(vllm_config)
             self._target_grid = _target_decode_token_sizes(vllm_config)
             if self._target_grid is not None:
                 factors["target_decode_token_sizes"] = self._target_grid

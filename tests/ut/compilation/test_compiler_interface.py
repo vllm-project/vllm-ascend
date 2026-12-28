@@ -29,7 +29,12 @@ except ImportError:
         "npugraph_ex._acl_concrete_graph.static_kernel"
     )
 
-from vllm_ascend.compilation.compiler_interface import AscendCompiler, _configure_backend, npugraph_ex_compile  # noqa: E402
+from vllm_ascend.compilation.compiler_interface import (  # noqa: E402
+    AscendCompiler,
+    _compute_decode_cudagraph_batch_sizes,
+    _configure_backend,
+    npugraph_ex_compile,
+)
 
 for _name in _installed_stub_names:
     # Drop the temporary stubs again so importlib.util.find_spec() keeps
@@ -105,23 +110,28 @@ def test_sym_range_uses_decode_batch_sizes_otherwise(mode):
     [
         ("backbone", {4: 8}, 32, [4, 8, 16, 32]),
         ("eagle_head", {4: 8}, 32, [4, 5, 6, 8, 16, 32]),
+        ("eagle_head", {4: 10}, 32, [4, 5, 6, 8, 10, 16, 32]),
+        ("eagle_head", {4: 12}, 32, [4, 5, 6, 8, 10, 12, 16, 32]),
+        ("backbone", {4: 12}, 32, [4, 8, 16, 32]),
         ("backbone", {4: 8}, 13, [4, 8, 12]),
         ("backbone", {4: 2, 2: 3}, 32, [2, 4, 6, 8]),
     ],
 )
 def test_split_decode_static_kernel_grid(monkeypatch, prefix, query_lens, budget, expected):
-    """MTP3 draft sizes 5 and 6 must only enter the target grid if captured."""
+    """A 12-token draft size is valid only when vLLM actually includes it."""
     from vllm_ascend.compilation import compiler_interface as ci
 
+    max_num_seqs = max(query_lens.values())
+    draft_sizes = [n for n in (1, 2, 3, 4, 5, 6, 8, 10, 12) if n <= max_num_seqs]
     config = SimpleNamespace(
         compilation_config=SimpleNamespace(
             cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
-            cudagraph_capture_sizes=[1, 2, 3, 4, 5, 6, 8, 16, 32],
+            cudagraph_capture_sizes=sorted(set(draft_sizes) | {4, 8, 16, 32}),
             decode_cudagraph_capture_request_sizes=[1, 2, 4, 8],
             max_cudagraph_capture_size=32,
             max_decode_cudagraph_capture_tokens=budget,
         ),
-        scheduler_config=SimpleNamespace(max_num_seqs=8),
+        scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
         speculative_config=SimpleNamespace(num_speculative_tokens=3, enable_adaptive_verification=False),
         uniform_decode_query_len=4,
         get_decode_cudagraph_query_lens=lambda q: query_lens,
@@ -135,6 +145,8 @@ def test_split_decode_static_kernel_grid(monkeypatch, prefix, query_lens, budget
 
     if prefix == "backbone":
         assert factors["target_decode_token_sizes"] == expected
+    else:
+        assert factors["decode_token_sizes"] == expected
 
     options = {}
 
@@ -151,6 +163,20 @@ def test_split_decode_static_kernel_grid(monkeypatch, prefix, query_lens, budget
     options.clear()
     compiler.load(("key", None), MagicMock(), [], 0, MagicMock())
     assert options["_vllm_aclnn_static_kernel_sym_range"] == expected
+
+
+def test_mtp5_uses_resolved_token_sizes():
+    """vLLM already resolved the legacy 56-token slot to 60. Keep it without rounding 16 to 18."""
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+            cudagraph_capture_sizes=[1, 6, 8, 10, 12, 14, 16, 48, 56, 60, 64],
+            max_cudagraph_capture_size=64,
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=16),
+        speculative_config=SimpleNamespace(num_speculative_tokens=5),
+    )
+    assert _compute_decode_cudagraph_batch_sizes(config) == [6, 8, 10, 12, 14, 16, 48, 56, 60, 64]
 
 
 def test_target_decode_grid_uses_varlen_capture_sizes():
