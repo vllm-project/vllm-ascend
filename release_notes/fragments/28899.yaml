@@ -1,0 +1,6 @@
+pr: 28899
+entries:
+  - category: performance
+    text: >-
+      Compare startup, memory, padding and serving latency for adaptive verification
+      in interactivity mode. Retest the default mode as a control.
