@@ -102,15 +102,11 @@ class Glm54IndexerBackend(AscendSFAIndexerBackend):
         self.is_rope_neox_style = False
         self.use_torch_npu_lightning_indexer = True
         self.indexer_select = None
-        self.indexer_prolog = None
-        self._qli_config = None
         if self.enable_sparse_li_mxfp8:
             config = get_current_vllm_config()
             fusion = get_ascend_config().ascend_fusion_config
             if flashinfer.enabled(config, fusion, "qli") and flashinfer.load_qli() is not None:
                 self.indexer_select = flashinfer.QliSelector()
-            if flashinfer.enabled(config, fusion, "qli_prolog"):
-                self._qli_config = config
 
     @property
     def enable_sparse_li_quant(self) -> bool:
@@ -131,38 +127,12 @@ class Glm54IndexerBackend(AscendSFAIndexerBackend):
         values, scales = torch_npu.npu_dynamic_mx_quant(x.view(-1, self.head_dim), dst_type=torch.float8_e4m3fn)
         return values, scales.view(*x.shape[:-1], 2, 2).view(torch.float8_e8m0fnu)
 
-    def process_weights_after_loading(self) -> None:
-        super().process_weights_after_loading()
-        if self._qli_config is not None:
-            from vllm_ascend.models.glm54.qli_prolog import make_prolog
-
-            # A reload may reuse the storage address with different weights.
-            self.indexer_prolog = make_prolog(self, self._qli_config)
-
     def forward(self, hidden_states, q_c, k_hidden_states, indexer_metadata, compute_topk=True):
         # Metadata is shared by a group. A stateless selector uses the
         # consuming layer's cache and leaves any caller-supplied selector intact.
         if self.enable_sparse_li_mxfp8 and compute_topk and indexer_metadata.topk_selector is None:
             indexer_metadata.topk_selector = _select_mxfp8
-
-        fused = None
-        if (
-            self.indexer_prolog is not None
-            and compute_topk
-            and indexer_metadata.num_actual_tokens > 0
-            and hidden_states is k_hidden_states
-            and not indexer_metadata.pcp_partitioned
-            and indexer_metadata.kv_gather_block_ids is None
-        ):
-            fused = self.indexer_prolog(self, hidden_states, q_c, indexer_metadata.cos, indexer_metadata.sin)
-        if fused is None:
-            return super().forward(hidden_states, q_c, k_hidden_states, indexer_metadata, compute_topk)
-
-        # GLM-5.4 validates PCP=DCP=1. Prolog writes dense scratch rows,
-        # then the standard writer scatters each row to its physical slot.
-        (query, query_scale, _), key, key_scale, weights = fused
-        self.write_cache(key, key_scale, indexer_metadata.slot_mapping, indexer_metadata.cache_scatter_indices)
-        return indexer_metadata.topk_selector(query, weights, self, indexer_metadata, query_scale)
+        return super().forward(hidden_states, q_c, k_hidden_states, indexer_metadata, compute_topk)
 
     @classmethod
     def supports_fused_cache_store(cls) -> bool:

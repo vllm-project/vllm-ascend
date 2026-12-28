@@ -257,14 +257,6 @@ class _Glm54SFAMixin(AscendSFAImpl):
 
             self._prolog_v3_op = wrap_mla_prolog(self, self._prolog_v3_op)
 
-        self.project_latent_hook = None
-        if flashinfer.enabled(self.vllm_config, fusion, "atten_epilogue"):
-            from vllm_ascend.models.glm54.atten_epilogue import prepare_epilogue
-
-            epilogue = prepare_epilogue(self)
-            if epilogue is not None:
-                self.project_latent_hook = epilogue.try_project
-
     def retain_loop_topk(self) -> None:
         """Save this anchor's selection for the later passes sharing its buffer."""
         self.use_index_cache = True
@@ -350,8 +342,7 @@ class Glm54SFAImpl(_Glm54SFAMixin):
             )
             if rows > count:
                 latent = F.pad(latent, (0, 0, 0, 0, 0, rows - count))
-        if self.project_latent_hook is None or not self.project_latent_hook(latent, output[:rows]):
-            self._finalize_o_proj(self._v_up_proj(latent), output[:rows])
+        self._finalize_o_proj(self._v_up_proj(latent), output[:rows])
         output[rows:].zero_()
         return output
 

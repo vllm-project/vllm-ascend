@@ -289,9 +289,7 @@ class AscendFusionConfig:
 
     fusion_ops_gmmswigluquant: bool = True
     fusion_ops_catlass_qli: bool = False
-    fusion_ops_catlass_qli_prolog: bool = False
     fusion_ops_catlass_mla_prolog: bool = False
-    fusion_ops_catlass_atten_epilogue: bool = False
 
 
 @config(config=ConfigDict(frozen=True))
@@ -810,9 +808,7 @@ class AscendConfig:
             "ascend_fusion_config": {
                 "fusion_ops_gmmswigluquant": true,
                 "fusion_ops_catlass_qli": false,
-                "fusion_ops_catlass_qli_prolog": false,
-                "fusion_ops_catlass_mla_prolog": false,
-                "fusion_ops_catlass_atten_epilogue": false
+                "fusion_ops_catlass_mla_prolog": false
             },
             "ascend_warmup_config": {
                 "enable_early_kernel_warmup": false,

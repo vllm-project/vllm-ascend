@@ -21,7 +21,7 @@ def _indexer():
     impl.n_head, impl.head_dim, impl.topk_tokens = 32, 128, 2048
     impl.enable_sparse_li_c4 = impl.enable_sparse_li_c8 = False
     impl.enable_sparse_li_mxfp8 = True
-    impl.indexer_select = impl.indexer_prolog = None
+    impl.indexer_select = None
     impl.wk_weights_proj = impl.wq_b = Mock()
     impl.pcp_size = 1
     return impl
@@ -48,62 +48,7 @@ def _metadata(slots):
 
 
 class TestFlashInferGLM54(unittest.TestCase):
-    def test_epilogue_only_captures_warmed_output_shapes(self):
-        from vllm_ascend.models.glm54.atten_epilogue import AttentionEpilogue
-
-        def launch(x, uv, weight, scale, *, out, backend):
-            self.assertEqual(backend, "catlass_dsl")
-            self.assertEqual(x.shape, (2, 64, 512))
-            out.copy_(x.flatten(1)[:, :6144])
-            return out
-
-        op = Mock(side_effect=launch)
-        latent = torch.arange(2 * 64 * 512, dtype=torch.float32).bfloat16().view(2, -1)
-        dst = torch.full((3, 6144), -1.0, dtype=torch.bfloat16)
-        with patch("vllm_ascend.models.glm54.atten_epilogue.can_capture", return_value=True):
-            bound = AttentionEpilogue(op, latent, None, None)
-        with patch.object(torch, "npu", create=True) as npu:
-            npu.is_current_stream_capturing.return_value = True
-            self.assertFalse(bound.try_project(latent, dst[:2]))
-            self.assertTrue((dst == -1).all())
-            npu.is_current_stream_capturing.return_value = False
-            self.assertFalse(bound.try_project(latent.float(), dst[:2]))
-            self.assertFalse(bound.try_project(latent[:, :-1], dst[:2]))
-            self.assertTrue(bound.try_project(latent, dst[:2]))
-            npu.is_current_stream_capturing.return_value = True
-            self.assertFalse(bound.try_project(latent[:1], dst[:1]))
-            self.assertTrue(bound.try_project(-latent, dst[:2]))
-            torch.testing.assert_close(dst[:2], -latent[:, :6144])
-            self.assertTrue((dst[2] == -1).all())
-            self.assertEqual(op.call_count, 2)
-            op.side_effect = RuntimeError("launch failed")
-            with self.assertRaisesRegex(RuntimeError, "launch failed"):
-                bound.try_project(latent, dst[:2])
-
-    def test_epilogue_uses_logical_checkpoint_order_and_skips_shards(self):
-        from vllm_ascend.models.glm54.atten_epilogue import _pack_weights
-
-        weight = torch.empty(16384, 6144, device="meta", dtype=torch.float8_e4m3fn)
-        scale = torch.arange(256 * 6144 * 2, dtype=torch.int32).to(torch.uint8).view(256, 6144, 2)
-        pack = Mock(return_value=("nz", "scale"))
-        self.assertIsNone(_pack_weights(NS(weight=weight[:2048], weight_scale=scale), pack))
-        pack.assert_not_called()
-        self.assertEqual(_pack_weights(NS(weight=weight, weight_scale=scale), pack), ("nz", "scale"))
-        logical, pairs = pack.call_args.args
-        self.assertEqual(logical.shape, (6144, 16384))
-        self.assertTrue(pairs.is_contiguous())
-        torch.testing.assert_close(pairs, scale.transpose(0, 1))
-
-    def test_qli_prolog_split_rope_matches_interleaved_hadamard(self):
-        from vllm_ascend.models.glm54.qli_prolog import _hadamard_for_split_rope
-
-        rng = torch.Generator().manual_seed(242)
-        matrix = torch.randn(128, 128, generator=rng)
-        rotated = torch.randn(6, 128, generator=rng)
-        split = torch.cat((rotated[:, :64:2], rotated[:, 1:64:2], rotated[:, 64:]), dim=1)
-        torch.testing.assert_close(split @ _hadamard_for_split_rope(matrix), rotated @ matrix, atol=2e-5, rtol=1e-5)
-
-    def test_qli_prolog_scatters_before_topk_and_skips_shared_queries(self):
+    def test_mxfp8_scatters_before_topk_and_skips_shared_queries(self):
         hidden = torch.zeros(2, 6144, dtype=torch.bfloat16)
         q = torch.empty(2, 32, 128, dtype=torch.float8_e4m3fn)
         qs = torch.empty(2, 32, 2, 2, dtype=torch.float8_e8m0fnu)
@@ -137,24 +82,21 @@ class TestFlashInferGLM54(unittest.TestCase):
                     key, ks = key.contiguous(), ks.contiguous()
                 impl.k_cache = NS(kv_cache=(key, ks))
                 impl.indexer_select = select
-                impl.indexer_prolog = Mock(return_value=((q, qs, q.shape), local, scales, weights))
+                impl._forward_q = Mock(return_value=(q.flatten(0, 1), qs, q.shape, weights))
                 impl.forward_k = Mock(return_value=(local, scales, weights))
                 self.assertIs(impl(hidden, (q, qs), hidden, meta), key)
                 ks.view(torch.uint8).zero_()
                 self.assertIsNone(impl(hidden, None, hidden, meta, compute_topk=False))
                 self.assertEqual(ks[0, 127].view(torch.uint8).tolist(), [[4, 5, 6, 7]])
-                impl.indexer_prolog.assert_called_once()
-                impl.indexer_prolog.side_effect = RuntimeError("prolog failed")
-                with self.assertRaisesRegex(RuntimeError, "prolog failed"):
-                    impl(hidden, (q, qs), hidden, meta)
-                impl.forward_k.assert_called_once()
+                impl._forward_q.assert_called_once()
+                self.assertEqual(impl.forward_k.call_count, 2)
                 self.assertEqual(device.scatter_cache.call_count, 4)
 
     def test_routes_require_explicit_opt_in_and_matching_cache(self):
         from vllm_ascend.ascend_config import AscendFusionConfig
 
         config = NS(attention_config=NS(indexer_kv_dtype="mxfp8"), cache_config=NS(cache_dtype="fp8"), lora_config=None)
-        names = ("qli", "qli_prolog", "mla_prolog", "atten_epilogue")
+        names = ("qli", "mla_prolog")
         with patch.object(fi, "is_950", return_value=True) as a5:
             for name in names:
                 with self.subTest(name=name):
@@ -169,13 +111,12 @@ class TestFlashInferGLM54(unittest.TestCase):
             fusion = AscendFusionConfig(**{"fusion_ops_catlass_" + key: True for key in names})
             self.assertFalse(any(fi.enabled(config, fusion, key) for key in names))
 
-    def test_wheel_without_glm_v5_keeps_native_projections(self):
-        from vllm_ascend.models.glm54 import atten_epilogue, qli_prolog
-
-        for loader in (qli_prolog._load_prolog, atten_epilogue._load_kernel):
+    def test_missing_wheel_entries_keep_native_operators(self):
+        loaders = ((fi.load_qli, "flashinfer.attention"), (mla._load_kernel, "flashinfer.attention.mla_prolog_opt"))
+        for loader, module in loaders:
             loader.cache_clear()
             self.addCleanup(loader.cache_clear)
-            with patch.dict(sys.modules, {"flashinfer.glm_v5": None}):
+            with patch.dict(sys.modules, {module: None}):
                 self.assertIsNone(loader())
 
     def test_mxfp8_cache_keeps_flat_scales_and_delegates_scalar_fp8(self):
@@ -277,7 +218,6 @@ class TestFlashInferGLM54(unittest.TestCase):
         meta = _metadata([128])
         impl = _indexer()
         impl.indexer_select = fi.select_indices
-        impl.indexer_prolog = Mock(return_value=None)
         impl.k_cache = NS(kv_cache=(key, ks))
         impl.forward_k = Mock(return_value=(None, None, weights))
         impl.write_cache = Mock()
@@ -341,7 +281,9 @@ class TestFlashInferGLM54(unittest.TestCase):
         impl.indexer_select = Mock(return_value=None)
         q = torch.empty(1, 32, 128, dtype=spec.dtype)
         qs = torch.empty(1, 32, 2, 2, dtype=spec.scale_dtype)
-        impl.indexer_prolog = Mock(return_value=((q, qs, q.shape), None, None, torch.ones(1, 32)))
+        weights = torch.ones(1, 32)
+        impl.forward_k = Mock(return_value=(None, None, weights))
+        impl._forward_q = Mock(return_value=(q.flatten(0, 1), qs, q.shape, weights))
         impl.write_cache = Mock()
         expected = torch.zeros(1, 1, 2048, dtype=torch.int32)
         native = Mock(return_value=(expected, None))

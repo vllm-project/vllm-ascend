@@ -19,9 +19,9 @@ def enabled(config, fusion, name):
     """Only the GLM-5.4 backend calls this after model validation."""
     if getattr(fusion, "fusion_ops_catlass_" + name, False) is not True or not is_950():
         return False
-    if name in ("qli", "qli_prolog"):
+    if name == "qli":
         return config.attention_config.indexer_kv_dtype == "mxfp8"
-    return config.cache_config.cache_dtype == "fp8" and config.lora_config is None
+    return name == "mla_prolog" and config.cache_config.cache_dtype == "fp8" and config.lora_config is None
 
 
 @lru_cache(maxsize=1)
@@ -34,7 +34,7 @@ def load_qli():
     return quant_lightning_indexer
 
 
-@lru_cache(maxsize=4)
+@lru_cache(maxsize=2)
 def can_capture(path):
     try:
         from flashinfer.npu import GraphCapability, graph_requirements
