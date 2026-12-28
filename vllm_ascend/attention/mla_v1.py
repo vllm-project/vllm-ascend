@@ -245,12 +245,7 @@ class AscendMLAAttention(MLAAttention):
         query_heads = spec.num_heads if is_kimi else self.num_heads
         # Only dense MLA declares a FlashMLA/FIA choice. Paired SFA sets its own page layout.
         use_flashmla = getattr(self.impl, "use_flashmla", None)
-        if getattr(self.impl, "enable_kv_nz", False):
-            # The NZ kernel tiles each dense component after binding.
-            if use_flashmla is not None:
-                values["mla_cache_layout"] = "component_major"
-                values["contiguous_cache_components"] = getattr(vllm_config, "kv_transfer_config", None) is None
-        elif use_flashmla is not None:
+        if use_flashmla is not None:
             values["mla_cache_layout"] = "token_interleaved" if use_flashmla else "component_major"
             # Native offload copies one raw manager page per block. Keep its
             # NoPE and RoPE together, as for Kimi, instead of in global planes.

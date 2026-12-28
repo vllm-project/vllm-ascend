@@ -86,6 +86,9 @@ from vllm_ascend.attention.mxfp_v_scale import MXFPVScale
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAMetadataBuilder
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.offloading_connector import (
+    _canonicalize_split_cache,
+)
 from vllm_ascend.distributed.kv_transfer.utils import utils as transfer_utils
 from vllm_ascend.models.deepseek_v4 import compressor as deepseek_v4_compressor
 from vllm_ascend.models.deepseek_v4 import indexer as deepseek_v4_indexer
@@ -1878,8 +1881,13 @@ def test_mrv2_native_offload_coalesces_reported_interleaved_kv_geometry():
     component_bytes = 128 * 1024
     page_bytes = splits * 2 * component_bytes
     raw = torch.arange(num_blocks * splits * 2, dtype=torch.int8).repeat_interleave(component_bytes)
-    key, value = attn_utils._reshape_combined_attention_kv_cache(
-        raw, (2, num_blocks * splits, *kernel_shape), torch.bfloat16, page_bytes, splits
+    shape = (num_blocks * splits, *kernel_shape)
+    key, value = create_cache_component_views(
+        raw,
+        (shape, shape),
+        (torch.bfloat16, torch.bfloat16),
+        page_bytes,
+        dense_kv_blocks_per_page=splits,
     )
     assert key.stride(0) * key.element_size() == 2 * component_bytes
     assert key[0].numel() * key.element_size() == component_bytes

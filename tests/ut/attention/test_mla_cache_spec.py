@@ -324,19 +324,6 @@ def test_mla_rejects_undersized_cache_head(layout):
         spec.split(raw)
 
 
-@pytest.mark.parametrize("model_type,is_draft", [("kimi_linear", False), ("glm_moe_dsa", True)])
-def test_mla_nz_tiles_core_components(monkeypatch, model_type, is_draft):
-    impl = SimpleNamespace(enable_kv_nz=True, use_flashmla=False, fa_quant_layer=False)
-    layer = _make_owner(impl, AscendMLABackend)
-    spec = _get_owner_spec(monkeypatch, layer, model_type=model_type, is_draft=is_draft)
-    assert spec.mla_cache_layout == "component_major"
-    assert spec.contiguous_cache_components
-    raw = torch.empty(2 * spec.page_size_bytes, dtype=torch.int8)
-    views = spec.split(raw)
-    assert [v.shape[-1] for v in views] == [512, 64]
-    assert tuple(v.dtype for v in views) == (spec.dtype, spec.dtype)
-
-
 def test_mla_binding_keeps_packed_sfa_tuple_and_legacy_flashmla_tensor():
     packed = (torch.empty(2, 128, 1, 656, dtype=torch.int8),)
     fused = torch.empty(2, 128, 1, 576)
