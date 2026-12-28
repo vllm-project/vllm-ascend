@@ -438,8 +438,14 @@ def _select_capacity_and_world_size_moe_comm_method(
     is_draft_model: bool = False,
     draft_moe_quant_type: QuantType = QuantType.NONE,
 ) -> MoECommType:
-    if is_deepgemm_mega_moe_requested(vllm_config) and getattr(get_ep_group(), "_deepgemm_supported", False) is True:
-        if not is_draft_model or draft_moe_quant_type == QuantType.W4A8MXFP:
+    if is_deepgemm_mega_moe_requested(vllm_config) and (
+        not is_draft_model or draft_moe_quant_type == QuantType.W4A8MXFP
+    ):
+        ep_group = get_ep_group()
+        if (
+            getattr(ep_group, "_mega_moe_experts_cls", None) is not None
+            or getattr(ep_group, "_deepgemm_supported", False) is True
+        ):
             return MoECommType.FUSED_MC2
     if get_ascend_config().enable_fused_mc2 == 1:
         if is_mega_moe_supported():

@@ -8,7 +8,7 @@ fused dispatch/GEMM/SwiGLU/combine operation, including the shared FP8 experts.
 Each EP rank owns a contiguous range of physical expert slots.
 """
 
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import torch
 import torch_npu
@@ -17,6 +17,7 @@ from vllm.distributed import get_ep_group, get_tensor_model_parallel_world_size
 from vllm.logger import logger
 
 from vllm_ascend.ascend_config import get_ascend_config, is_optimized_deepgemm_mega_moe_requested
+from vllm_ascend.device.device_config import get_npu_cube_core_num, is_28_cube_core_device
 from vllm_ascend.ops.fused_moe.eplb import map_to_physical_for_ascend
 from vllm_ascend.ops.fused_moe.force_eplb import get_force_eplb_topk
 
@@ -51,25 +52,31 @@ def load_deepgemm():
     return runtime
 
 
+def ep_cube_counts(group) -> tuple[int | None, ...]:
+    """Use the same per-rank device snapshot to select both MegaMoE backends."""
+    cached = getattr(group, "_megamoe_cube_counts", None)
+    if cached is not None:
+        return cached
+    cores = get_npu_cube_core_num()
+    # All peers must select the same collective, including peers whose driver
+    # does not expose the Cube count. Query only the device bound to this worker.
+    counts = [None] * group.world_size
+    torch.distributed.all_gather_object(counts, cores, group=group.cpu_group)
+    group._megamoe_cube_counts = tuple(counts)
+    return group._megamoe_cube_counts
+
+
 def deepgemm_device_supported(group):
     """Resolve the native collective once per EP group, before packing weights."""
     supported = getattr(group, "_deepgemm_supported", None)
     if supported is not None:
         return supported
 
-    try:
-        cores = getattr(torch.npu.get_device_properties(torch.npu.current_device()), "cube_core_num", None)
-    except (AttributeError, RuntimeError):
-        cores = None
-    # All peers must select the same collective, including peers whose driver
-    # does not expose the Cube count. Query only the device bound to this worker.
-    counts = [None] * group.world_size
-    torch.distributed.all_gather_object(counts, cores, group=group.cpu_group)
+    counts = ep_cube_counts(group)
     supported = not any(n and n > 0 and n not in _SUPPORTED_DEEPGEMM_CUBE_COUNTS for n in counts)
     if not supported:
         logger.warning_once(
-            "Disabling deepgemm_mega_moe: supported Cube counts are %s, EP ranks report %s. "
-            "Using the standard enable_fused_mc2=3 selection.",
+            "Disabling native DeepGEMM MegaMoE: supported Cube counts are %s, EP ranks report %s.",
             _SUPPORTED_DEEPGEMM_CUBE_COUNTS,
             tuple(counts),
         )
@@ -89,18 +96,45 @@ class DeepGemmPackedWeights(NamedTuple):
     num_shared_experts: int
 
 
-class DeepGemmExperts:
-    """One layer's weights over process-group-owned symmetric scratch."""
+class _BaseMegaMoEExperts:
+    """Shared layer contract for backends that own symmetric activation and routing buffers."""
+
+    _gate_ids_i64: torch.Tensor | None = None
+    buffer: Any
+    input_fp8: torch.Tensor
+    input_scale: torch.Tensor
+    topk_ids: torch.Tensor
+    topk_weights: torch.Tensor
+    mega_gate: Any
 
     def __init__(self, layer):
         config = get_current_vllm_config()
         moe = layer.moe_config
+        self._group = get_ep_group()
+        eplb_enabled = self._validate_layer(layer, config, moe)
+        self.num_shared_experts = moe.deepgemm_packed_weights.num_shared_experts
+        self.use_activation_4bit = is_optimized_deepgemm_mega_moe_requested(config)
+        self.expert_tokens = (
+            torch.empty(moe.num_local_experts, dtype=torch.int32, device=layer.w2_weight.device)
+            if eplb_enabled
+            else None
+        )
+
+        self.hidden = layer.w2_weight.shape[1]
+        self.intermediate = layer.w13_weight.shape[1] // 2
+        self.num_experts = moe.num_experts
+        self.num_logical_experts = moe.num_logical_experts
+        self.topk = moe.experts_per_token
+        self.activation_clamp = moe.swiglu_limit
+        self.max_tokens = config.scheduler_config.max_num_batched_tokens
+
+    @staticmethod
+    def _validate_layer(layer, config, moe):
         packed_weights = getattr(moe, "deepgemm_packed_weights", None)
         if packed_weights is None:
             raise ValueError("DeepGEMM MegaMoE requires a packed-weight declaration")
         if get_tensor_model_parallel_world_size() != 1:
             raise ValueError("DeepGEMM MegaMoE requires TP1")
-        group = get_ep_group()
         if getattr(config.parallel_config, "expert_placement_strategy", "linear") != "linear":
             raise ValueError("DeepGEMM requires linear expert placement")
         if config.parallel_config.use_ubatching:
@@ -119,147 +153,17 @@ class DeepGemmExperts:
         eplb_enabled = layer.router is not None and layer.router.eplb_state is not None
         if moe.num_experts != moe.num_logical_experts and not eplb_enabled:
             raise ValueError("DeepGEMM MegaMoE expert replicas require an EPLB router")
-        self.expert_tokens = (
-            torch.empty(moe.num_local_experts, dtype=torch.int32, device=layer.w2_weight.device)
-            if eplb_enabled
-            else None
-        )
-        self.zero_expert_tokens = torch.zeros_like(self.expert_tokens) if self.expert_tokens is not None else None
+        return eplb_enabled
 
-        self.hidden = layer.w2_weight.shape[1]
-        self.intermediate = layer.w13_weight.shape[1] // 2
-        self.num_experts = moe.num_experts
-        self.num_logical_experts = moe.num_logical_experts
-        self.topk = moe.experts_per_token
-        self.activation_clamp = moe.swiglu_limit
-        self.max_tokens = config.scheduler_config.max_num_batched_tokens
-        transfer = config.kv_transfer_config
-        # Select one mode for the EP group from its configured role and capacity.
-        decode_only = transfer is not None and transfer.kv_role == "kv_consumer"
-        self._mode_kwargs = {"low_latency": True} if decode_only and self.max_tokens < _LOW_LATENCY_TOKEN_LIMIT else {}
-        deep_gemm = load_deepgemm()
-        self.use_activation_4bit = is_optimized_deepgemm_mega_moe_requested(config)
-        moe_runtime = deep_gemm
-        if self.use_activation_4bit:
-            try:
-                import deep_gemm_pod  # type: ignore[import-not-found]
-            except ModuleNotFoundError as exc:
-                if exc.name != "deep_gemm_pod":
-                    raise
-                raise RuntimeError(
-                    f"{DEEPGEMM_MEGA_MOE_OPT_BACKEND} requires a compatible deep_gemm_pod wheel"
-                ) from exc
-            moe_runtime = deep_gemm_pod
-        self.kernel = moe_runtime.fp8_fp4_mega_moe
-        self.mega_gate = deep_gemm.bf16_mega_gate
-        self.num_shared_experts = packed_weights.num_shared_experts
-        if not self.use_activation_4bit:
-            w13, w2, shared, shared_l1, shared_l2 = self._pack_weights(layer, deep_gemm.transform_weights_for_mega_moe)
-        # The target loads before DSpark. All layers with the same shape use
-        # one view; draft layouts reuse the target allocation through the
-        # dependency's public base= API, which checks group and capacity.
-        key = (self.num_experts, self.topk, self.hidden, self.intermediate, self.max_tokens, self.num_shared_experts)
-        cache_name = "_pod_a4w4_buffers" if self.use_activation_4bit else "_deepgemm_mega_moe_buffers"
-        buffers = getattr(group, cache_name, None)
-        if buffers is None:
-            buffers = {}
-            setattr(group, cache_name, buffers)
-        new_buffer = key not in buffers
-        if new_buffer:
-            base = next(iter(buffers.values()), None)
-            if self.use_activation_4bit and base is None:
-                # Match the existing 32-block DeepGEMM launch grid.
-                moe_runtime.set_num_sms(32)
-            options = {"input_dtype": torch.int8} if self.use_activation_4bit and base is None else {}
-            buffer = moe_runtime.SymmBuffer(
-                group.device_group,
-                self.num_experts,
-                self.max_tokens,
-                self.topk,
-                self.hidden,
-                self.intermediate,
-                num_shared_experts=self.num_shared_experts,
-                base=base,
-                **options,
-            )
-        else:
-            buffer = buffers[key]
-        if self.use_activation_4bit:
-            w13, w2, shared, shared_l1, shared_l2 = self._pack_weights(layer, buffer.transform_weights)
-        if new_buffer:
-            self._compile_kernel(w13, w2, moe_runtime, group, buffer, shared_l1, shared_l2)
-            buffers[key] = buffer
-            logger.info(
-                "DeepGEMM MegaMoE: experts=%d topk=%d shared=%d H=%d I=%d capacity=%d bytes=%d shared_base=%s",
-                self.num_experts,
-                self.topk,
-                self.num_shared_experts,
-                self.hidden,
-                self.intermediate,
-                self.max_tokens,
-                buffers[key].buffer.nbytes,
-                base is not None,
-            )
-            if self.use_activation_4bit:
-                logger.info("POD A4W4 URMA V0 buffer ready: experts=%d topk=%d", self.num_experts, self.topk)
-        self.buffer = buffers[key]
-        self.input_fp8 = self.buffer.x
-        self.input_scale = self.buffer.x_sf
-        self.topk_ids = self.buffer.topk_idx
-        self.topk_weights = self.buffer.topk_weights
-        # Publish only after the kernel and all packed weights are usable.
-        layer.w13_weight.data, layer.w13_weight_scale.data = w13
-        layer.w2_weight.data, layer.w2_weight_scale.data = w2
-        self.shared_l1_weights: tuple[torch.Tensor, torch.Tensor] | None = None
-        self.shared_l2_weights: tuple[torch.Tensor, torch.Tensor] | None = None
-        if shared is not None:
-            gate_up, down = shared.layer.gate_up_proj, shared.layer.down_proj
-            gate_up.weight.data, gate_up.weight_scale.data = shared_l1
-            down.weight.data, down.weight_scale.data = shared_l2
-            self.shared_l1_weights = (gate_up.weight, gate_up.weight_scale)
-            self.shared_l2_weights = (down.weight, down.weight_scale)
-            shared.megamoe_shared_weights_ready = True
-
-    def _pack_weights(self, layer, transform):
-        shared, shared_l1, shared_l2 = self._prepare_shared_weights(layer, transform)
-        # Byte-paired UE8M0 is packed along K, not the NZ-transposed layout
-        # used by the existing CANN grouped matmul backend.
-        w13, w2 = transform(
-            (
-                layer.w13_weight.data.contiguous().view(torch.int8),
-                layer.w13_weight_scale.data.contiguous().view(torch.uint8).view(torch.int16),
-            ),
-            (
-                layer.w2_weight.data.contiguous().view(torch.int8),
-                layer.w2_weight_scale.data.contiguous().view(torch.uint8).view(torch.int16),
-            ),
-        )
-        return w13, w2, shared, shared_l1, shared_l2
-
-    def _compile_kernel(self, w13, w2, deep_gemm, group, buffer, shared_l1, shared_l2):
-        # Cold JIT completion can differ across ranks by more than the device
-        # barrier watchdog. Compile each layout before publishing it, then join
-        # on the CPU group before any rank launches the distributed kernel.
-        dry_run = deep_gemm._C.get_dry_run()
-        try:
-            deep_gemm._C.set_dry_run(True)
-            out = torch.empty((0, self.hidden), dtype=torch.bfloat16, device=w2[0].device)
-            self.kernel(
-                out,
-                w13,
-                w2,
-                buffer,
-                shared_l1_weights=shared_l1,
-                shared_l2_weights=shared_l2,
-                cumulative_local_expert_recv_stats=self.expert_tokens,
-                activation_clamp=self.activation_clamp,
-                **self._mode_kwargs,
-                **({"y_fp4": buffer.x_A4[:0]} if self.use_activation_4bit else {}),
-            )
-        finally:
-            deep_gemm._C.set_dry_run(dry_run)
-        torch.npu.synchronize()
-        torch.distributed.barrier(group=group.cpu_group)
+    @staticmethod
+    def _bind_shared_experts(shared, shared_l1, shared_l2):
+        if shared is None:
+            return None, None
+        gate_up, down = shared.layer.gate_up_proj, shared.layer.down_proj
+        gate_up.weight.data, gate_up.weight_scale.data = shared_l1[:2]
+        down.weight.data, down.weight_scale.data = shared_l2[:2]
+        shared.megamoe_shared_weights_ready = True
+        return (gate_up.weight, gate_up.weight_scale), (down.weight, down.weight_scale)
 
     @staticmethod
     def _shared_weight_pair(linear):
@@ -376,10 +280,7 @@ class DeepGemmExperts:
             return quant["y_fp8"], quant["y_fp8_routed_sf"], quant["y_fp4"], quant["y_routed_sf"]
         return activation, scale
 
-    def apply(self, layer, x, topk_weights, topk_ids, *, gate=None, prequantized_mx=None, image_token_mask=None):
-        from vllm_ascend.ops.fused_moe.moe_comm_method import FusedExpertsResult
-
-        count = x.shape[0]
+    def _stage_activations(self, x, count, prequantized_mx, gate=None):
         activation = self.input_fp8[:count]
         scale = self.input_scale[:count]
         fp4_args = {}
@@ -392,7 +293,7 @@ class DeepGemmExperts:
                 or not _is_same_view(prequantized_mx[2], packed)
                 or not _is_same_view(prequantized_mx[3], packed_scale)
             ):
-                raise RuntimeError("POD MegaMoE received A4 activation outside its symmetric buffer")
+                raise RuntimeError("MegaMoE received A4 activation outside its symmetric buffer")
             if count and prequantized_mx is None:
                 # Hash/owner routing and other standalone MoE callers have no fused mHC producer.
                 dst = torch_npu.float4_e2m1fn_x2
@@ -409,47 +310,185 @@ class DeepGemmExperts:
             # Copy FP8 values and packed E8M0 scales without converting their dtypes.
             activation.view(torch.uint8).copy_(quantized.view(torch.uint8))
             scale.view(torch.uint8).copy_(mx_scale.view(torch.uint8).reshape(count, self.hidden // 32))
+        return fp4_args
+
+    def _stage_routing(self, layer, x: torch.Tensor, count: int, topk_weights, topk_ids, gate, image_token_mask):
         routed_ids = self.topk_ids[:count]
         routed_weights = self.topk_weights[:count]
-        # Shared experts have their own kernel path and do not use this factor.
         routed_scale = getattr(layer, "ascend_megamoe_fold_scale", 1.0)
-        out = torch.empty((count, self.hidden), dtype=torch.bfloat16, device=x.device)
-        if gate is not None:
-            # Quantize before routing so the gate and experts run back-to-back.
-            image_bias = layer.router.bias_vl
-            self.mega_gate(
-                x,
-                gate.weight,
-                self.topk,
-                False,
-                0,
-                layer.router.routed_scaling_factor * routed_scale,
-                0,
-                bias=gate.e_score_correction_bias,
-                image_bias=image_bias,
-                image_token_mask=image_token_mask if image_bias is not None else None,
-                out=(routed_ids, routed_weights),
-            )
-            ascend_config = get_ascend_config()
-            if ascend_config.enable_force_eplb:
-                # Profiling only. Keep the real gate weights and replace expert IDs
-                # in the symmetric input used by the immediately following dispatch.
-                synthetic_ids = get_force_eplb_topk(
-                    routed_ids, self.num_logical_experts, peak_to_mean=ascend_config.force_eplb_peak_to_mean
-                )
-                if synthetic_ids is None:
-                    raise RuntimeError("Force EPLB requires the active MoE communication context")
-                routed_ids.copy_(synthetic_ids)
-            if layer.router.eplb_state is not None:
-                # MRV2 updates this table in place after migration.
-                table = layer.router.eplb_state.expert_replica_routing_table
-                routed_ids.copy_(map_to_physical_for_ascend(routed_ids, table))
-        else:
+        if gate is None:
             routed_ids.copy_(topk_ids)
             if routed_scale == 1.0:
                 routed_weights.copy_(topk_weights)
             else:
                 torch.mul(topk_weights, routed_scale, out=routed_weights)
+            return
+
+        image_bias = layer.router.bias_vl
+        gate_ids = routed_ids if self._gate_ids_i64 is None else self._gate_ids_i64[:count]
+        self.mega_gate(
+            x,
+            gate.weight,
+            self.topk,
+            False,
+            0,
+            layer.router.routed_scaling_factor * routed_scale,
+            0,
+            bias=gate.e_score_correction_bias,
+            image_bias=image_bias,
+            image_token_mask=image_token_mask if image_bias is not None else None,
+            out=(gate_ids, routed_weights),
+        )
+        ascend_config = get_ascend_config()
+        if ascend_config.enable_force_eplb:
+            synthetic_ids = get_force_eplb_topk(
+                gate_ids, self.num_logical_experts, peak_to_mean=ascend_config.force_eplb_peak_to_mean
+            )
+            if synthetic_ids is None:
+                raise RuntimeError("Force EPLB requires the active MoE communication context")
+            gate_ids.copy_(synthetic_ids)
+        if layer.router.eplb_state is not None:
+            table = layer.router.eplb_state.expert_replica_routing_table
+            gate_ids = map_to_physical_for_ascend(gate_ids, table)
+        if gate_ids is not routed_ids:
+            routed_ids.copy_(gate_ids)
+
+
+class DeepGemmExperts(_BaseMegaMoEExperts):
+    """One layer's weights over process-group-owned symmetric scratch."""
+
+    def __init__(self, layer):
+        super().__init__(layer)
+        self.zero_expert_tokens = torch.zeros_like(self.expert_tokens) if self.expert_tokens is not None else None
+        config = get_current_vllm_config()
+        group = self._group
+        if any(n is not None and is_28_cube_core_device(n) for n in getattr(group, "_megamoe_cube_counts", ())):
+            raise RuntimeError("28-core MegaMoE requires DeepEP")
+        transfer = config.kv_transfer_config
+        # Select one mode for the EP group from its configured role and capacity.
+        decode_only = transfer is not None and transfer.kv_role == "kv_consumer"
+        self._mode_kwargs = {"low_latency": True} if decode_only and self.max_tokens < _LOW_LATENCY_TOKEN_LIMIT else {}
+        deep_gemm = load_deepgemm()
+        moe_runtime = deep_gemm
+        if self.use_activation_4bit:
+            try:
+                import deep_gemm_pod  # type: ignore[import-not-found]
+            except ModuleNotFoundError as exc:
+                if exc.name != "deep_gemm_pod":
+                    raise
+                raise RuntimeError(
+                    f"{DEEPGEMM_MEGA_MOE_OPT_BACKEND} requires a compatible deep_gemm_pod wheel"
+                ) from exc
+            moe_runtime = deep_gemm_pod
+        self.kernel = moe_runtime.fp8_fp4_mega_moe
+        self.mega_gate = deep_gemm.bf16_mega_gate
+        if not self.use_activation_4bit:
+            w13, w2, shared, shared_l1, shared_l2 = self._pack_weights(layer, deep_gemm.transform_weights_for_mega_moe)
+        # The target loads before DSpark. All layers with the same shape use
+        # one view; draft layouts reuse the target allocation through the
+        # dependency's public base= API, which checks group and capacity.
+        key = (self.num_experts, self.topk, self.hidden, self.intermediate, self.max_tokens, self.num_shared_experts)
+        cache_name = "_pod_a4w4_buffers" if self.use_activation_4bit else "_deepgemm_mega_moe_buffers"
+        buffers = getattr(group, cache_name, None)
+        if buffers is None:
+            buffers = {}
+            setattr(group, cache_name, buffers)
+        new_buffer = key not in buffers
+        if new_buffer:
+            base = next(iter(buffers.values()), None)
+            if self.use_activation_4bit and base is None:
+                # Match the existing 32-block DeepGEMM launch grid.
+                moe_runtime.set_num_sms(32)
+            options = {"input_dtype": torch.int8} if self.use_activation_4bit and base is None else {}
+            buffer = moe_runtime.SymmBuffer(
+                group.device_group,
+                self.num_experts,
+                self.max_tokens,
+                self.topk,
+                self.hidden,
+                self.intermediate,
+                num_shared_experts=self.num_shared_experts,
+                base=base,
+                **options,
+            )
+        else:
+            buffer = buffers[key]
+        if self.use_activation_4bit:
+            w13, w2, shared, shared_l1, shared_l2 = self._pack_weights(layer, buffer.transform_weights)
+        if new_buffer:
+            self._compile_kernel(w13, w2, moe_runtime, group, buffer, shared_l1, shared_l2)
+            buffers[key] = buffer
+            logger.info(
+                "DeepGEMM MegaMoE: experts=%d topk=%d shared=%d H=%d I=%d capacity=%d bytes=%d shared_base=%s",
+                self.num_experts,
+                self.topk,
+                self.num_shared_experts,
+                self.hidden,
+                self.intermediate,
+                self.max_tokens,
+                buffers[key].buffer.nbytes,
+                base is not None,
+            )
+            if self.use_activation_4bit:
+                logger.info("POD A4W4 URMA V0 buffer ready: experts=%d topk=%d", self.num_experts, self.topk)
+        self.buffer = buffers[key]
+        self.input_fp8 = self.buffer.x
+        self.input_scale = self.buffer.x_sf
+        self.topk_ids = self.buffer.topk_idx
+        self.topk_weights = self.buffer.topk_weights
+        # Publish only after the kernel and all packed weights are usable.
+        layer.w13_weight.data, layer.w13_weight_scale.data = w13
+        layer.w2_weight.data, layer.w2_weight_scale.data = w2
+        self.shared_l1_weights, self.shared_l2_weights = self._bind_shared_experts(shared, shared_l1, shared_l2)
+
+    def _pack_weights(self, layer, transform):
+        shared, shared_l1, shared_l2 = self._prepare_shared_weights(layer, transform)
+        # Byte-paired UE8M0 is packed along K, not the NZ-transposed layout
+        # used by the existing CANN grouped matmul backend.
+        w13, w2 = transform(
+            (
+                layer.w13_weight.data.contiguous().view(torch.int8),
+                layer.w13_weight_scale.data.contiguous().view(torch.uint8).view(torch.int16),
+            ),
+            (
+                layer.w2_weight.data.contiguous().view(torch.int8),
+                layer.w2_weight_scale.data.contiguous().view(torch.uint8).view(torch.int16),
+            ),
+        )
+        return w13, w2, shared, shared_l1, shared_l2
+
+    def _compile_kernel(self, w13, w2, deep_gemm, group, buffer, shared_l1, shared_l2):
+        # Cold JIT completion can differ across ranks by more than the device
+        # barrier watchdog. Compile each layout before publishing it, then join
+        # on the CPU group before any rank launches the distributed kernel.
+        dry_run = deep_gemm._C.get_dry_run()
+        try:
+            deep_gemm._C.set_dry_run(True)
+            out = torch.empty((0, self.hidden), dtype=torch.bfloat16, device=w2[0].device)
+            self.kernel(
+                out,
+                w13,
+                w2,
+                buffer,
+                shared_l1_weights=shared_l1,
+                shared_l2_weights=shared_l2,
+                cumulative_local_expert_recv_stats=self.expert_tokens,
+                activation_clamp=self.activation_clamp,
+                **self._mode_kwargs,
+                **({"y_fp4": buffer.x_A4[:0]} if self.use_activation_4bit else {}),
+            )
+        finally:
+            deep_gemm._C.set_dry_run(dry_run)
+        torch.npu.synchronize()
+        torch.distributed.barrier(group=group.cpu_group)
+
+    def apply(self, layer, x, topk_weights, topk_ids, *, gate=None, prequantized_mx=None, image_token_mask=None):
+        from vllm_ascend.ops.fused_moe.moe_comm_method import FusedExpertsResult
+
+        count = x.shape[0]
+        fp4_args = self._stage_activations(x, count, prequantized_mx, gate)
+        out = torch.empty((count, self.hidden), dtype=torch.bfloat16, device=x.device)
+        self._stage_routing(layer, x, count, topk_weights, topk_ids, gate, image_token_mask)
         if self.expert_tokens is not None:
             # The native counter accumulates. Clear it on the launch stream for each forward.
             self.expert_tokens.copy_(self.zero_expert_tokens, non_blocking=True)

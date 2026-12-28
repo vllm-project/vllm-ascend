@@ -27,7 +27,7 @@ from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_ma
 
 from vllm_ascend.ascend_config import get_ascend_config, is_deepgemm_mega_moe_requested, is_mega_moe_supported
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
-from vllm_ascend.device.device_config import is_950
+from vllm_ascend.device.device_config import is_28_cube_core_device, is_950
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.ops.fused_moe import moe_utils
@@ -35,7 +35,13 @@ from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEFusedExpertsInp
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput, build_mlp_compute_input
 from vllm_ascend.ops.fused_moe.dataclass.prepare_finalize import MoEPrepareOutput
 from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import build_token_dispatch_input
-from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmPackedWeights, deepgemm_device_supported
+from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import (
+    DeepGemmExperts,
+    DeepGemmPackedWeights,
+    _BaseMegaMoEExperts,
+    deepgemm_device_supported,
+    ep_cube_counts,
+)
 from vllm_ascend.ops.fused_moe.moe_mlp import apply_moe_mlp, maybe_record_event
 from vllm_ascend.ops.fused_moe.prepare_finalize import (
     PrepareAndFinalize,
@@ -69,6 +75,33 @@ def get_moe_comm_method(
     return _MoECommMethods.get(_moe_config_key(moe_comm_type, moe_config))
 
 
+_UNSET = object()
+
+
+def resolve_mega_moe_experts_cls(group):
+    """Resolve the collective once for all layers sharing an EP group."""
+    cached = getattr(group, "_mega_moe_experts_cls", _UNSET)
+    if cached is not _UNSET:
+        return cached
+
+    backend: type[_BaseMegaMoEExperts] | None = None
+    if deepgemm_device_supported(group):
+        if get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MOE):
+            backend = DeepGemmExperts
+    else:
+        counts = ep_cube_counts(group)
+        if any(n is not None and is_28_cube_core_device(n) for n in counts):
+            if len(set(counts)) != 1:
+                raise RuntimeError(f"DeepEP MegaMoE requires a homogeneous 28-core EP group, got {counts}")
+            from vllm_ascend.ops.fused_moe.deepep_mega_moe import DeepEpMegaMoEExperts, require_deepep_mega_moe
+
+            require_deepep_mega_moe(group)
+            backend = DeepEpMegaMoEExperts
+    if hasattr(group, "__dict__"):
+        group._mega_moe_experts_cls = backend
+    return backend
+
+
 def setup_moe_comm_method(
     moe_config, quant_type=QuantType.NONE, *, packed_weights: DeepGemmPackedWeights | None = None
 ):
@@ -79,8 +112,7 @@ def setup_moe_comm_method(
         and quant_type == QuantType.W4A8MXFP
         and packed_weights is not None
         and is_deepgemm_mega_moe_requested()
-        and get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MOE)
-        and deepgemm_device_supported(moe_config.ep_group)
+        and resolve_mega_moe_experts_cls(moe_config.ep_group) is not None
     )
     if moe_config.ep_size > 1:
         _MoECommMethods[_moe_config_key(MoECommType.ALLTOALL, moe_config)] = AlltoAllCommImpl(moe_config)

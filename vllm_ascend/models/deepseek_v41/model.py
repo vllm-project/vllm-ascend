@@ -1382,6 +1382,10 @@ class DeepseekV41DecoderLayer(nn.Module):
         x, post, comb, pre = self.hc_pre(hidden_states, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, pre_mix)
         return self.input_layernorm(x), MHCMixes(pre=pre, post=post, comb=comb)
 
+    def _uses_flashinfer_3op(self) -> bool:
+        dsa = getattr(getattr(self.self_attn, "dsa_attn", None), "dsa_attn", None)
+        return bool(getattr(getattr(dsa, "impl", None), "_use_flashinfer_3op", False))
+
     def _prepare_cross_layer_input(self, x, residual, ffn_mixes: MHCMixes, mhc_state: DecoderMHCState, hc_post):
         outputs, _, packed_qkv = DeviceOperator.megamhc(
             x,
@@ -1398,6 +1402,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             is_disaggregated=self._is_disaggregated_pd,
             deepgemm_enabled=self.use_deepgemm_mega_mhc,
             can_pack_qkv=self._can_emit_packed_attention_input,
+            qkv_row_scale=self._uses_flashinfer_3op(),
         )
         residual, hidden, post, comb, pre = outputs
         if hidden is not None:
@@ -1406,11 +1411,12 @@ class DeepseekV41DecoderLayer(nn.Module):
         return residual
 
     def _can_emit_packed_attention_input(self, x):
+        use_fi3op = self._uses_flashinfer_3op()
         if (
             self.use_sequence_parallel
             or self.use_pcp
             or x.dtype != torch.bfloat16
-            or not hasattr(self.self_attn, "packed_qkv_weight")
+            or not (use_fi3op or hasattr(self.self_attn, "packed_qkv_weight"))
             or not is_forward_context_available()
         ):
             return False
@@ -1419,7 +1425,11 @@ class DeepseekV41DecoderLayer(nn.Module):
             return False
         impl = self.self_attn.v41_impl
         metadata = impl._get_layer_metadata(context.attn_metadata)
-        return 0 < metadata.swa.num_actual_tokens <= x.shape[0] and impl._pure_decode(metadata.swa)
+        if not (0 < metadata.swa.num_actual_tokens <= x.shape[0]):
+            return False
+        if use_fi3op:
+            return bool(impl._can_use_flashinfer_3op(self.self_attn, metadata.swa, x.dtype))
+        return impl._pure_decode(metadata.swa)
 
     def write_kv(self, hidden_states, pre_mix, positions, input_ids=None):
         """Project the attention input and write this layer's cache only."""
