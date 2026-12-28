@@ -530,6 +530,22 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         self._checkpoint_path = model_path
         self._checkpoint_key = key
 
+    def has_bound_checkpoint(self) -> bool:
+        """Return whether this table can stream from a bound checkpoint."""
+        return (
+            getattr(self, "_checkpoint_path", None) is not None and getattr(self, "_checkpoint_key", None) is not None
+        )
+
+    def load_bound_checkpoint(self) -> None:
+        """Stream the table from the checkpoint selected by bind_checkpoint.
+
+        Call after the weight reload transaction when initializing a frozen
+        table omitted from the transfer. All ranks sharing the table must participate.
+        """
+        if not self.has_bound_checkpoint():
+            raise RuntimeError("No checkpoint is bound to this Engram table")
+        self.load_checkpoint(self._checkpoint_path, self._checkpoint_key)
+
     def _validate_weight_update_storage(self) -> None:
         """Reject Engram storage backends a weight update cannot write into."""
         if getattr(self, "local_vmm", False):
@@ -576,7 +592,7 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         if param is self.weight:
             # The shared pool goes through load_checkpoint, which validates the key and
             # leaves the rows to the external owner.
-            self.load_checkpoint(self._checkpoint_path, self._checkpoint_key)
+            self.load_bound_checkpoint()
 
     def _remember_update_payload(self, loaded_weight) -> None:
         """Remember a tensor an update installed; the replay hands the same object back.

@@ -911,8 +911,7 @@ def _loader_embedding():
     table._remote_reader = None
     table._shared_group = None
     table._update_payloads = weakref.WeakValueDictionary()
-    table._checkpoint_path = "/checkpoint"
-    table._checkpoint_key = "layers.0.engram.embed.weight"
+    table.bind_checkpoint("/checkpoint", "layers.0.engram.embed.weight")
     table.streamed = None
 
     def load_checkpoint(*args, **kwargs):
@@ -920,6 +919,25 @@ def _loader_embedding():
 
     setattr(table, "load_checkpoint", load_checkpoint)  # noqa: B010 - instance-level stub
     return table
+
+
+def test_load_bound_checkpoint_uses_latest_binding(tmp_path):
+    table = _loader_embedding()
+    key = "layers.1.engram.embed.weight"
+    table.bind_checkpoint(tmp_path, key)
+
+    assert table.has_bound_checkpoint()
+    table.load_bound_checkpoint()
+    assert table.streamed == (tmp_path, key)
+
+
+def test_load_bound_checkpoint_requires_binding():
+    table = object.__new__(embedding_mod.AscendParallelEngramEmbedding)
+    torch.nn.Module.__init__(table)
+
+    assert not table.has_bound_checkpoint()
+    with pytest.raises(RuntimeError, match="No checkpoint is bound"):
+        table.load_bound_checkpoint()
 
 
 def _loader_payload(rows: int = 6, width: int = LOADER_WIDTH, dtype: torch.dtype = torch.float32):
