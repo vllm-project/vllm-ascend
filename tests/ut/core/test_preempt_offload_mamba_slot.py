@@ -115,6 +115,7 @@ def _install_capturing_hook(sched):
         return True
 
     sched.connector.update_state_before_preempt = hook
+    sched._track_mamba_preempt_state = sched._should_track_mamba_preempt_state()
     return seen
 
 
@@ -298,7 +299,7 @@ def test_cleanup_on_finish_cancel_and_stale_output(monkeypatch, tmp_path):
 
     sched.update_draft_token_ids(DraftTokenIds([rid], [[1011, 1012, 1013]]))
     o3 = sched.schedule()
-    sched._preempt_or_recompute(req, time.monotonic(), drop_stale_output=True)
+    super(RecomputeScheduler, sched)._preempt_request(req, time.monotonic(), drop_stale_output=True)
     sched.update_from_output(o3, _out([req], [[1019]]))
     assert sched._last_mamba_accepted_tokens.get(rid) == 2
 
@@ -453,7 +454,6 @@ def test_real_connector_forwarding_chain(monkeypatch, tmp_path, accepted_arg, in
         return True
 
     ps._preempted_req_states["req-1"].req_id = "req-1"
-    monkeypatch.setattr(ps, "_create_preempt_state", fake_create_preempt_state)
     # Remove req-1 briefly so update_state_before_preempt invokes _create_preempt_state
     saved_st = ps._preempted_req_states.pop("req-1")
 
@@ -483,7 +483,7 @@ def test_real_connector_forwarding_chain(monkeypatch, tmp_path, accepted_arg, in
     multi._connectors = [LegacyThreeArgConnector(), PartialOneExtraArgConnector(), po_conn]
 
     req = SimpleNamespace(request_id="req-1", num_tokens=22 if inflight_arg == 0 else 23)
-    computed = 21 if inflight_arg == 0 else (22 if inflight_arg == 1 else 22)
+    computed = 21 if inflight_arg == 0 else 22
     ok = multi.update_state_before_preempt(
         req,
         ([50, 51, 52, 53],),
@@ -503,3 +503,119 @@ def test_real_connector_forwarding_chain(monkeypatch, tmp_path, accepted_arg, in
     )
     assert restored is True
     assert ps._preempted_req_states["req-1"].load_transfer_meta.cpu_block_ids == expected_cpu
+
+
+def test_mamba_tracking_disabled_without_preempt_hook(monkeypatch, tmp_path):
+    from vllm_ascend.distributed.kv_transfer.ascend_multi_connector import AscendMultiConnector
+
+    sched = _make_hybrid_sched(monkeypatch, tmp_path, RecomputeScheduler)
+    # Default mock connector has spec=KVConnectorBase_V1 without update_state_before_preempt.
+    assert sched._track_mamba_preempt_state is False
+
+    # AscendMultiConnector with no sub-connector supporting update_state_before_preempt.
+    multi = AscendMultiConnector.__new__(AscendMultiConnector)
+    multi._connectors = [SimpleNamespace()]
+    sched.connector = multi
+    assert sched._should_track_mamba_preempt_state() is False
+
+    # Adding a sub-connector with update_state_before_preempt enables tracking.
+    multi._connectors = [SimpleNamespace(), SimpleNamespace(update_state_before_preempt=lambda *a, **kw: False)]
+    assert sched._should_track_mamba_preempt_state() is True
+
+
+def test_stale_output_dropped_while_readmitted_running(monkeypatch, tmp_path):
+    sched = _make_hybrid_sched(monkeypatch, tmp_path, AsyncRecomputeScheduler)
+    _install_capturing_hook(sched)
+    req = create_request(1, num_tokens=20, block_size=16)
+    sched.add_request(req)
+
+    # Prefill + first verify accepting 2 drafts -> _last_mamba_accepted_tokens == 2.
+    o1 = sched.schedule()
+    sched.update_from_output(o1, _out([req], [[1000]]))
+    sched.update_draft_token_ids(DraftTokenIds([req.request_id], [[10, 11, 12]]))
+    o2 = sched.schedule()
+    sched.update_from_output(o2, _out([req], [[10, 11, 1001]]))
+    assert sched._last_mamba_accepted_tokens[req.request_id] == 2
+
+    # Schedule an in-flight verify step, then preempt locally with drop_stale_output=True.
+    sched.update_draft_token_ids(DraftTokenIds([req.request_id], [[20, 21, 22]]))
+    o_stale = sched.schedule()
+    super(RecomputeScheduler, sched)._preempt_request(req, time.perf_counter(), drop_stale_output=True)
+    assert req.num_stale_output_tokens > 0
+    assert req.drop_stale_output is True
+
+    # Re-admit request into RUNNING before the stale output arrives.
+    o_new = sched.schedule()
+    assert req.status == RequestStatus.RUNNING
+    assert len(sched._inflight_spec_draft_counts[req.request_id]) == 2
+
+    # Stale output arrives while request is RUNNING: upstream drops it, so
+    # _last_mamba_accepted_tokens must remain 2 (not overwritten to 0) and only
+    # the stale step is popped from the in-flight deque.
+    sched.update_from_output(o_stale, _out([req], [[9999]]))
+    assert sched._last_mamba_accepted_tokens[req.request_id] == 2
+    assert len(sched._inflight_spec_draft_counts[req.request_id]) == 1
+
+    # Complete the new step cleanly.
+    sched.update_from_output(o_new, _out([req], [[2000]]))
+
+
+def test_finished_request_delayed_free_not_reinserted(monkeypatch, tmp_path):
+    sched = _make_hybrid_sched(monkeypatch, tmp_path, AsyncRecomputeScheduler)
+    _install_capturing_hook(sched)
+    req = create_request(1, num_tokens=20, block_size=16)
+    sched.add_request(req)
+    o1 = sched.schedule()
+    sched.update_from_output(o1, _out([req], [[1000]]))
+    sched.update_draft_token_ids(DraftTokenIds([req.request_id], [[10, 11, 12]]))
+    o2 = sched.schedule()
+
+    # Simulate abort with delayed block free: request is finished but still in self.requests.
+    req.status = RequestStatus.FINISHED_ABORTED
+    sched._last_mamba_accepted_tokens.pop(req.request_id, None)
+    sched._inflight_spec_draft_counts.pop(req.request_id, None)
+    assert req.request_id in sched.requests and req.is_finished()
+
+    sched.update_from_output(o2, _out([req], [[10, 1001]]))
+    assert req.request_id not in sched._last_mamba_accepted_tokens
+    assert req.request_id not in sched._inflight_spec_draft_counts
+
+
+def test_drop_stale_output_inflight_skips_offload(monkeypatch, tmp_path):
+    sched = _make_hybrid_sched(monkeypatch, tmp_path, AsyncRecomputeScheduler)
+    seen = _install_capturing_hook(sched)
+    monkeypatch.setattr(sched, "_connector_finished", lambda req: (False, None))
+    req = create_request(1, num_tokens=20, block_size=16)
+    sched.add_request(req)
+
+    o1 = sched.schedule()
+    sched.update_from_output(o1, _out([req], [[1000]]))
+    sched.update_draft_token_ids(DraftTokenIds([req.request_id], [[10, 11, 12]]))
+    sched.schedule()
+    assert req.num_output_placeholders > 0
+
+    # Preempting an in-flight verify with drop_stale_output=True must skip offload
+    # (avoiding accept_token_idx == -1 on restore) and fall back to recompute.
+    locally_preempted = sched._preempt_or_recompute(req, time.perf_counter(), drop_stale_output=True)
+    assert locally_preempted is False
+    assert seen == []
+
+
+def test_multiple_inflight_steps_skips_offload(monkeypatch, tmp_path):
+    sched = _make_hybrid_sched(monkeypatch, tmp_path, AsyncRecomputeScheduler)
+    seen = _install_capturing_hook(sched)
+    monkeypatch.setattr(sched, "_connector_finished", lambda req: (False, None))
+    req = create_request(1, num_tokens=20, block_size=16)
+    sched.add_request(req)
+
+    o1 = sched.schedule()
+    sched.update_from_output(o1, _out([req], [[1000]]))
+    sched.update_draft_token_ids(DraftTokenIds([req.request_id], [[10, 11, 12]]))
+    sched.schedule()
+    assert req.num_output_placeholders > 0
+
+    # Simulate >1 verify steps simultaneously in flight.
+    sched._inflight_spec_draft_counts[req.request_id].append(1)
+    locally_preempted = sched._preempt_or_recompute(req, time.perf_counter(), drop_stale_output=False)
+    assert locally_preempted is False
+    assert seen == []
