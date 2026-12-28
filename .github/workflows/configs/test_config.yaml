@@ -64,6 +64,7 @@ curated_tests:
   a5:
     - tests/e2e/pull_request/one_card/aclgraph/test_qli_metadata_a5.py
     - tests/e2e/pull_request/one_card/aclgraph/test_qsa_v_scale_reload_a5.py
+    - tests/e2e/pull_request/one_card/test_qwen4_exp_mxfp8.py
     - tests/e2e/pull_request/one_card/test_tilelang_integration.py
     - tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_step5_ipc.py
     - tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/target/mxfp/test_qwen_hccl_mxfp8.py
@@ -170,6 +171,8 @@ runner_mapping:
     default: a5-1
   # MXFP8 QSA cache writes require the A5 device adaptor.
   tests/e2e/pull_request/one_card/aclgraph/test_qsa_v_scale_reload_a5\.py$:
+    default: a5-1
+  tests/e2e/pull_request/one_card/test_qwen4_exp_mxfp8\.py$:
     default: a5-1
   tests/e2e/pull_request/one_card/test_tilelang_integration\.py$:
     default: a5-1

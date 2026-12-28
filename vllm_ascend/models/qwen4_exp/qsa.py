@@ -949,6 +949,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             rope_position_cache,
         )
         fused = False
+        commit_state = fuse_fp8 and pcp_context is None and rope_position_cache is not None
         compression_kwargs = {} if source_row_map is None else {"source_row_map": source_row_map}
         if (
             use_qsa_hotpath()
@@ -967,6 +968,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
                 rotary_cache,
                 keys,
                 norm.variance_epsilon,
+                **({"raw_slots": raw_metadata.slot_mapping} if commit_state else {}),
                 **({"compressed_scale_cache": scales} if scales is not None else {}),
                 **({"packed_payload": packed_rows} if packed_rows is not None else {}),
                 **compression_kwargs,
@@ -1016,6 +1018,8 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
                 store_qsa_c8_rows(compressed_cache, compressed_slots, normalized)
             else:
                 _store_qsa_cache_rows(compressed_cache, compressed_slots, normalized)
+        if fused and commit_state:
+            return
         if use_qsa_hotpath() and rope_position_cache is not None:
             if packed_rows is not None:
                 packed_store_args = (
@@ -1156,7 +1160,8 @@ def _can_fuse_c8_output_gate(layer: Any) -> bool:
     width = int(getattr(layer, "num_heads", 0)) * int(getattr(layer, "head_dim", 0))
     return (
         use_qsa_hotpath()
-        and layer_kv_format(layer, getattr(impl, "kv_cache_dtype", "auto")) is QSAKVCacheFormat.INT8_C8
+        and layer_kv_format(layer, getattr(impl, "kv_cache_dtype", "auto"))
+        in (QSAKVCacheFormat.INT8_C8, QSAKVCacheFormat.MXFP8_C8)
         and getattr(layer, "hisparse_cache", None) is None
         and getattr(layer, "o_rot", None) is None
         and 0 < width <= _MAX_FUSED_GATE_WIDTH
@@ -2915,7 +2920,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         ]
         | None
     ):
-        """Run fused INT8 C8 pre-QLI and main C8 Q/KV cache preparation when eligible."""
+        """Run fused INT8 C8 / A5 MXFP8 pre-QLI and main C8 Q/KV cache preparation when eligible."""
         comp_meta = metadata.get(self.indexer.compressed_key_cache.prefix)
         comp_cache = self.indexer.compressed_key_cache.kv_cache
         native_idx = type(self.indexer) is AscendQSAIndexer and "forward" not in getattr(self.indexer, "__dict__", {})
@@ -2923,28 +2928,53 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         native_impl = (
             type(self.impl) is AscendQSAImpl and "forward" not in impl_d and "do_kv_cache_update" not in impl_d
         )
+        kv_kind = layer_kv_format(self)
+        idx_kind = getattr(self.indexer, "qsa_indexer_format", None)
+        fp8 = kv_kind is QSAKVCacheFormat.MXFP8_C8 and idx_kind is QSAIndexerFormat.FP8_E4M3
+        int8 = kv_kind is QSAKVCacheFormat.INT8_C8 and idx_kind is QSAIndexerFormat.INT8_DYNAMIC
+        plan = getattr(main_metadata, "qsa_request_plan", None)
         if (
             comp_meta is None
-            or not isinstance(comp_cache, torch.Tensor)
             or select_rows is not None
             or not native_idx
             or not use_qsa_hotpath()
             or self.hisparse_cache is not None
             or getattr(self, "q_rot", None) is not None
-            or layer_kv_format(self) is not QSAKVCacheFormat.INT8_C8
-            or getattr(self.indexer, "qsa_indexer_format", None) is not QSAIndexerFormat.INT8_DYNAMIC
+            or not (fp8 or int8)
+            or (
+                fp8
+                and (
+                    not native_impl
+                    or self.is_mtp_qsa
+                    or self.indexer.skip_topk
+                    or plan is None
+                    or plan.decode_spans
+                    or plan.covered_rows != num_tokens
+                    or self.indexer.index_n_heads != 4
+                    or self.num_heads != 16
+                    or self.num_kv_heads != 2
+                    or getattr(comp_meta, "qsa_score_weights", None) is None
+                )
+            )
             or getattr(main_metadata, "qsa_dcp_batches", None) is not None
             or getattr(side_metadata, "pcp_context", None) is not None
             or not self._fused_prepare_rope_eligible(positions)
         ):
             return None
+        fp8_scales = None
+        if fp8:
+            comp_cache, fp8_scales = indexer_cache_views(comp_cache)
+        if not isinstance(comp_cache, torch.Tensor):
+            return None
         store_kv = (
-            native_impl
+            int8
+            and native_impl
             and self.kv_cache is not None
             and len(self.kv_cache) == 3
             and getattr(self, "fa_v", None) is not None
         )
-        fuse_q = getattr(main_metadata, "qsa_request_plan", None) is None and store_kv
+        # Native INT8 C8 Union GBSA and Decode GBSA both consume INT8 (q_codes, q_scales) directly.
+        fuse_q = store_kv
         prepared = try_qsa_c8_prepare(
             fused_projection,
             index_projection=index_projection,
@@ -2964,6 +2994,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             compressed_slots=comp_meta.slot_mapping,
             k_work_metadata=getattr(comp_meta, "k_work_metadata", None),
             compressed_cache=comp_cache,
+            fp8_scale_cache=fp8_scales,
             num_live_tokens=num_tokens,
             num_q_heads=self.num_heads,
             num_kv_heads=self.num_kv_heads,

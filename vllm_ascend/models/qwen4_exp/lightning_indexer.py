@@ -371,7 +371,12 @@ def _prepare_request_batched_lightning_v2(
             weights = weights[:rows, : query.shape[1]]
         if quant_mode:
             compressed_key_cache, key_scale = indexer_cache_views(compressed_key_cache)
-            query, query_scale = quantize_indexer_rows(query, quant_mode)
+            if prequantized_qli_query is not None and quant_mode == QSAIndexerFormat.FP8_E4M3.quant_mode:
+                query, query_scale, _ = prequantized_qli_query
+                if query.dtype != torch.float8_e4m3fn or query_scale.shape != query.shape[:2]:
+                    raise ValueError("Invalid FP8 QLI query or scale layout")
+            else:
+                query, query_scale = quantize_indexer_rows(query, quant_mode)
             quant_args = (
                 query_scale.squeeze(-1) if quant_mode == QSAIndexerFormat.FP8_E4M3.quant_mode else query_scale,
                 key_scale,
