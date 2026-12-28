@@ -55,12 +55,11 @@ from vllm_ascend.worker.v2.spec_decode.dflash import speculator as ascend_dflash
 from vllm_ascend.worker.v2.spec_decode.dspark import speculator as ascend_dspark
 
 
-def _make_runner(*args, **kwargs):
+def _make_runner():
     runner = NPUModelRunner.__new__(NPUModelRunner)
     runner.model = torch.nn.Module()
     runner._is_diffusion_gemma = False
     runner.ascend_config = SimpleNamespace(
-        scheduler_config=SimpleNamespace(),
         sparse_kv_offload_config=SimpleNamespace(enabled=False),
         kvpp_config=SimpleNamespace(size=1),
     )
@@ -125,7 +124,7 @@ _SKIP_SCOPES_FULL_TUPLES = [
 
 
 def _run_metadata_and_dp_skip_scopes(monkeypatch, dummy, profile, fail, lmhead_tp, dcp_size, base_can_skip):
-    runner = _make_runner(need_timing=False)
+    runner = _make_runner()
     runner.dcp_size = dcp_size
     runner.vllm_config.speculative_config = SimpleNamespace(
         method="dspark", uses_dynamic_speculative_decoding=lambda: False
@@ -458,19 +457,9 @@ def test_flashmla_reorders_adaptive_budget_with_requests():
         num_tokens=9,  # Seven base tokens plus two of the four scheduled drafts.
         num_draft_tokens_np=np.array([3, 1, 0, 0], dtype=np.int32),
     )
-    if vllm_version_is("0.35.0"):
-        # Release looks up each count by request ID after sorting.
-        runner.adaptive_verification = SimpleNamespace(
-            _batch_budget=(
-                {"req-0": 3, "req-1": 1, "req-2": 0, "req-3": 0},
-                {"req-0": 1, "req-1": 1, "req-2": 4, "req-3": 1},
-                2,
-            )
-        )
-    else:
-        runner.adaptive_verification = SimpleNamespace(
-            _batch_budget=(batch.num_draft_tokens_np, np.array([1, 1, 4, 1], dtype=np.int32), 2)
-        )
+    runner.adaptive_verification = SimpleNamespace(
+        _batch_budget=(batch.num_draft_tokens_np, np.array([1, 1, 4, 1], dtype=np.int32), 2)
+    )
 
     with patch.object(GPUModelRunner, "gather_batch_req_state", return_value=(batch, None)):
         gathered, _ = runner.gather_batch_req_state(SimpleNamespace(), False)
@@ -478,9 +467,6 @@ def test_flashmla_reorders_adaptive_budget_with_requests():
     assert gathered.req_ids == ["req-1", "req-3", "req-0", "req-2"]
     scheduled, base, budget = runner.adaptive_verification._batch_budget
     assert budget == 2
-    if vllm_version_is("0.35.0"):
-        scheduled = [scheduled[req_id] for req_id in gathered.req_ids]
-        base = [base[req_id] for req_id in gathered.req_ids]
     np.testing.assert_array_equal(scheduled, [1, 0, 3, 0])
     np.testing.assert_array_equal(base, [1, 1, 1, 4])
 
@@ -614,10 +600,8 @@ def test_pd_recompute_preserves_decode_graph_eligible_prefill(prefill_runs_as_de
 
 
 def test_execute_model_skips_dp_coordination_when_safe():
-    runner = _make_runner(need_timing=False)
-    scheduler_output = SimpleNamespace(
-        disable_profiling_timing=True, total_num_scheduled_tokens=0, num_scheduled_tokens={}
-    )
+    runner = _make_runner()
+    scheduler_output = SimpleNamespace(total_num_scheduled_tokens=0, num_scheduled_tokens={})
     coordination_context = MagicMock()
 
     with (
@@ -752,7 +736,7 @@ def test_prepare_inputs_preserves_pcp_tokens_and_forwards_graph_padding():
 
 
 def _make_dump_runner(debugger=None):
-    runner = _make_runner(need_timing=False)
+    runner = _make_runner()
     runner.debugger = debugger
     runner.model = Mock()
     runner.prompt_logprobs_worker = None
@@ -826,7 +810,6 @@ def test_execute_model_opens_dump_window_for_real_step(stub_dp_skip_gate):
     debugger = Mock(spec=["start", "step"])
     runner = _make_dump_runner(debugger)
     scheduler_output = SimpleNamespace(
-        disable_profiling_timing=False,
         total_num_scheduled_tokens=4,
         num_scheduled_tokens={0: 4},
     )
@@ -844,7 +827,6 @@ def test_execute_model_skips_dump_when_no_tokens_scheduled(stub_dp_skip_gate):
     debugger = Mock(spec=["start", "step"])
     runner = _make_dump_runner(debugger)
     scheduler_output = SimpleNamespace(
-        disable_profiling_timing=False,
         total_num_scheduled_tokens=0,
         num_scheduled_tokens={},
     )
@@ -860,7 +842,6 @@ def test_execute_model_skips_eager_dump_for_dummy_run(stub_dp_skip_gate):
     debugger = Mock(spec=["start", "stop", "step"])
     runner = _make_dump_runner(debugger)
     scheduler_output = SimpleNamespace(
-        disable_profiling_timing=False,
         total_num_scheduled_tokens=4,
         num_scheduled_tokens={"_dummy_req_0": 4},
     )
@@ -878,7 +859,6 @@ def test_execute_model_closes_graph_dummy_run_without_writing(stub_dp_skip_gate)
     # Graph dumping starts in load_model() before capture/profile dummy runs.
     runner._debugger_started = True
     scheduler_output = SimpleNamespace(
-        disable_profiling_timing=False,
         total_num_scheduled_tokens=4,
         num_scheduled_tokens={"_dummy_req_0": 4},
     )
@@ -897,7 +877,6 @@ def test_pp_decoding_dump_finalizes_once_per_sampled_step(graph_dump, stub_dp_sk
     runner.pcp_manager = None
     runner._debugger_started = graph_dump
     scheduler_output = SimpleNamespace(
-        disable_profiling_timing=False,
         total_num_scheduled_tokens=4,
         num_scheduled_tokens={0: 4},
     )
@@ -923,7 +902,6 @@ def test_execute_model_finalizes_dump_for_pooling_pp_non_last_rank(stub_dp_skip_
     runner = _make_dump_runner(debugger)
     runner.is_pooling_model = True
     scheduler_output = SimpleNamespace(
-        disable_profiling_timing=False,
         total_num_scheduled_tokens=4,
         num_scheduled_tokens={0: 4},
     )
@@ -1008,7 +986,7 @@ def test_load_model_skips_dump_in_eager_mode():
 def test_load_model_joins_warmups_when_weight_loading_fails():
     # The background warmup threads touch the NPU device, so a failed load must
     # not leave them running.
-    runner = _make_runner(need_timing=False)
+    runner = _make_runner()
 
     with (
         patch.object(GPUModelRunner, "load_model", side_effect=RuntimeError("OOM")),
@@ -1025,7 +1003,7 @@ def test_load_model_joins_warmups_when_weight_loading_fails():
 
 @pytest.mark.parametrize("with_draft", [False, True])
 def test_load_model_original_profiler_counts_post_load_weights(monkeypatch, with_draft):
-    runner = _make_runner(need_timing=False)
+    runner = _make_runner()
     runner.device = torch.device("cpu")
     runner.load_config = SimpleNamespace(load_format="auto")
     runner.pp_handler = None
@@ -1323,7 +1301,7 @@ def test_pcp_dummy_refreshes_captured_buffers_after_real_batch(num_reqs, num_tok
         dummy = AscendInputBatch.make_dummy(num_reqs, num_tokens, runner.input_buffers)
 
     # execute_model stages dummy inputs before preparing attention metadata.
-    if vllm_version_is("0.35.0"):
+    if vllm_version_is("0.36.0"):
         staged = manager.prepare_inputs_for_capture_or_profile(dummy)
     else:
         assert not manager.should_partition_profile(is_profile=True)
@@ -1407,7 +1385,7 @@ def test_kvpp_history_ignores_padding_and_dummy_work(
 ):
     from vllm_ascend.worker.v2.model_states import default
 
-    runner = _make_runner(need_timing=False)
+    runner = _make_runner()
     events: list[object] = []
     runner.kvpp = SimpleNamespace(
         scheduler=object() if enabled else None,
@@ -1473,16 +1451,23 @@ def test_pcp_manager_cls():
 
 
 def _pp_handler_with_group(group):
-    if vllm_version_is("0.35.0"):
-        return SimpleNamespace(broadcast_group=group)
-
     from vllm.distributed.pp_transport import NcclBroadcast
 
     device = torch.device("cpu")
+    sampled = {"tokens": (torch.int64, 4), "counts": (torch.int32, 4)}
+    drafts = {"drafts": (torch.int64, 4)}
+    if vllm_version_is("0.36.0"):
+        # v0.36.0 binds every broadcast to the PP broadcast device group and source rank.
+        return SimpleNamespace(
+            broadcasts={
+                "sampled": NcclBroadcast(group, 1, sampled, device),
+                "drafts": NcclBroadcast(group, 1, drafts, device),
+            },
+        )
     return SimpleNamespace(
         broadcasts={
-            "sampled": NcclBroadcast({"tokens": (torch.int64, 4), "counts": (torch.int32, 4)}, device),
-            "drafts": NcclBroadcast({"drafts": (torch.int64, 4)}, device),
+            "sampled": NcclBroadcast(sampled, device),
+            "drafts": NcclBroadcast(drafts, device),
         },
     )
 
@@ -1622,13 +1607,9 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
         if use_pp:
             self.pp_handler = pp_handler
 
-    def destroy_old_group(group):
-        assert group is old_group
-        assert pp_handler.broadcast_group is new_group
-
     get_backend = Mock(return_value=backend_name)
     new_subgroups = Mock(return_value=(new_group, [new_group, torch.distributed.GroupMember.NON_GROUP_MEMBER]))
-    destroy_group = Mock(side_effect=destroy_old_group)
+    destroy_group = Mock()
     broadcast = Mock()
     monkeypatch.setattr(torch.distributed, "get_backend", get_backend)
     monkeypatch.setattr(torch.distributed, "new_subgroups_by_enumeration", new_subgroups)
@@ -1672,30 +1653,42 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
     assert runner.sync_spec_pp_cpu_counts is False
     assert runner.decode_query_len == 1
     broadcast.assert_not_called()
-    if vllm_version_is("0.35.0") and backend_name == "hccl":
+    if vllm_version_is("0.36.0") and backend_name == "hccl":
+        # v0.36.0 builds pp_broadcast outside Ascend's GroupCoordinator patch,
+        # so the runner re-creates it with the HCCL options.
         options = new_subgroups.call_args.kwargs["pg_options"]
         new_subgroups.assert_called_once_with(
             group_ranks, timeout=timeout, backend="hccl", pg_options=options, group_desc="pp_broadcast"
         )
         assert options.hccl_config == {"group_name": "pp_broadcast", "hccl_buffer_size": 200}
         destroy_group.assert_called_once_with(old_group)
-        assert runner.pp_handler.broadcast_group is new_group
+        assert pp_handler.broadcasts["sampled"].group is new_group
     else:
+        # Main creates pp_broadcast through a GroupCoordinator that already
+        # applies the Ascend HCCL options, so nothing is rebuilt.
         new_subgroups.assert_not_called()
         destroy_group.assert_not_called()
-        if vllm_version_is("0.35.0"):
-            assert pp_handler.broadcast_group is old_group
-    if use_pp and vllm_version_is("0.35.0"):
+        if vllm_version_is("0.36.0"):
+            assert pp_handler.broadcasts["sampled"].group is old_group
+    if use_pp and vllm_version_is("0.36.0"):
         get_backend.assert_called_once_with(old_group)
     else:
         get_backend.assert_not_called()
     assert runner.pp_handler is (pp_handler if use_pp else None)
-    if use_pp and not vllm_version_is("0.35.0"):
-        coordinator = Mock(world_size=2)
+    if use_pp:
         tokens = torch.tensor([1])
-        with patch("vllm.distributed.parallel_state.get_pp_broadcast_group", return_value=coordinator):
-            runner.pp_handler.broadcasts["sampled"].send({"tokens": tokens})
-        coordinator.broadcast.assert_called_once_with(tokens, src=1)
+        if vllm_version_is("0.36.0"):
+            # Release broadcasts over the sibling device group bound at build time,
+            # which the runner swaps for the HCCL-optioned one under PP.
+            expected_group = new_group if backend_name == "hccl" else old_group
+            with patch("torch.distributed.broadcast") as dist_broadcast:
+                runner.pp_handler.broadcasts["sampled"].send({"tokens": tokens})
+            dist_broadcast.assert_called_once_with(tokens, src=1, group=expected_group)
+        else:
+            coordinator = Mock(world_size=2)
+            with patch("vllm.distributed.parallel_state.get_pp_broadcast_group", return_value=coordinator):
+                runner.pp_handler.broadcasts["sampled"].send({"tokens": tokens})
+            coordinator.broadcast.assert_called_once_with(tokens, src=1)
 
 
 @pytest.mark.parametrize(
@@ -1809,10 +1802,7 @@ def test_init_spec_pp_full_graph_and_speculator(method, scheduled_tokens):
         runner.postprocess_num_computed_tokens(SimpleNamespace())
     assert copy_counts.call_count == int(scheduled_tokens > 0)
     assert runner.pp_handler is pp_handler
-    if vllm_version_is("0.35.0"):
-        assert runner.pp_handler.broadcast_group is broadcast_group
-    else:
-        assert set(runner.pp_handler.broadcasts) == {"sampled", "drafts"}
+    assert set(runner.pp_handler.broadcasts) == {"sampled", "drafts"}
     assert runner.update_stream is not None
     assert runner.decode_query_len == 2
 
@@ -2256,10 +2246,7 @@ def _run_prepare_inputs(
     ):
         prepared = runner.prepare_inputs(scheduler_output, batch_req_state, batch_desc, 0)
         batch.is_padding = make_batch.call_args.kwargs["is_padding"]
-        if vllm_version_is("0.35.0"):
-            assert "mamba_prefill_checkpoints" not in make_batch.call_args.kwargs
-        else:
-            batch.mamba_prefill_checkpoints = make_batch.call_args.kwargs["mamba_prefill_checkpoints"]
+        batch.mamba_prefill_checkpoints = make_batch.call_args.kwargs["mamba_prefill_checkpoints"]
         assert make_batch.call_args.kwargs["decode_graph_eligible"] == batch_req_state.decode_graph_eligible
         assert make_batch.call_args.kwargs["prefill_runs_as_decode_np"] is batch_req_state.prefill_runs_as_decode_np
         assert make_batch.call_args.kwargs["max_seq_len_np"] is batch_req_state.max_seq_len_np
@@ -2273,8 +2260,7 @@ def test_prepare_inputs_common_path():
     batch_req_state.max_seq_len_np = np.array([8, 8], dtype=np.int32)
     out, partitioned = _run_prepare_inputs(runner, scheduler_output, batch_req_state, batch_desc)
     assert out is partitioned
-    if not vllm_version_is("0.35.0"):
-        assert out.mamba_prefill_checkpoints == {1: {1: (2, 7)}}
+    assert out.mamba_prefill_checkpoints == {1: {1: (2, 7)}}
     runner.eplb.set_batch_phase.assert_called_once_with(True)
     np.testing.assert_array_equal(runner.input_buffers.seq_lens_cpu[:2], np.array([3, 4], dtype=np.int32))
 
@@ -2639,38 +2625,54 @@ def test_zero_block_ids_validates_ids_before_writes(block_ids, bad_id):
     assert torch.equal(raw, before)
 
 
-@pytest.mark.parametrize("with_dense", [False, True])
-def test_init_kv_zero_meta_refills_only_shared_mxfp8_pages(with_dense):
+@pytest.mark.parametrize("with_shared", [False, True])
+def test_init_kv_zero_meta_refills_only_shared_mxfp8_pages(with_shared):
+    class DedicatedMXFPVScale(MXFPVScale):
+        shared_pages = False
+
     _, views, layer, _, _ = _c8_packet(ratio=1)
     key, value, key_scale, dense = views
     dedicated = torch.zeros_like(dense)
-    owner = torch.nn.Module()
-    owner.attn = layer
-    owner._v_scale_view = lambda cache: cache[3]
-    QSAMXFPVScale.bind(owner, (key, value, key_scale, dedicated))
+    dedicated_layer = torch.nn.Module()
+    dedicated_layer.v_cache_scale = layer.v_cache_scale
+    DedicatedMXFPVScale.bind(dedicated_layer, (key, value, key_scale, dedicated))
     assert torch.equal(dedicated, dense)
     dedicated.fill_(37)
 
-    layers = {"qsa": owner}
-    if with_dense:
+    qsa_scales = torch.zeros_like(dense)
+    owner = torch.nn.Module()
+    owner.attn = layer
+    owner._v_scale_view = lambda cache: cache[3]
+    QSAMXFPVScale.bind(owner, (key, value, key_scale, qsa_scales))
+    assert owner.mxfp_v_scale.shared_pages is True
+    assert torch.equal(qsa_scales, dense)
+
+    layers = {"dedicated": dedicated_layer}
+    if with_shared:
         layers["dense"] = layer
+        layers["qsa"] = owner
     runner = _c8_mxfp_runner(layers)
     delegate = _init_c8_zeroer(runner)
-    if not with_dense:
+    if not with_shared:
         assert runner.kv_block_zeroer is delegate
 
-    expected = dense[1].clone() if with_dense else torch.zeros_like(dense[1])
+    expected = dense[1].clone() if with_shared else torch.zeros_like(dense[1])
     dense.zero_()
+    qsa_scales.zero_()
     runner.kv_block_zeroer.warmup(2)
     delegate.warmup.assert_called_once_with(2)
     runner.kv_block_zeroer.zero_block_ids([1])
     assert torch.equal(dense[1], expected)
+    assert torch.equal(qsa_scales[1], expected)
     assert not dense[0].any()
+    assert not qsa_scales[0].any()
     assert torch.all(dedicated == 37)
     runner._zero_null_block()
     delegate.zero_block_ids.assert_called_with([0])
     assert torch.equal(dense[0], expected)
     assert torch.equal(dense[1], expected)
+    assert torch.equal(qsa_scales[0], expected)
+    assert torch.equal(qsa_scales[1], expected)
     assert torch.all(dedicated == 37)
 
 
@@ -3522,11 +3524,7 @@ def test_adaptive_fia_syncs_only_partial_budget(scheduled, admitted, host, devic
 
 def test_adaptive_cost_diagnostics_reads_only_cpu_budget_inputs():
     manager = SimpleNamespace(
-        _batch_budget=(
-            ({"a": 2, "b": 1}, {"a": 1, "b": 4}, 1)
-            if vllm_version_is("0.35.0")
-            else (np.array([2, 1]), np.array([1, 4]), 1)
-        ),
+        _batch_budget=(np.array([2, 1]), np.array([1, 4]), 1),
         req_states=SimpleNamespace(req_id_to_index={"a": 1, "b": 0}),
         _stale_confidences=[SimpleNamespace(np=np.array([[0.5, 0.01], [0.9, 0.8]]))],
         _stale_idx=0,
@@ -3562,7 +3560,7 @@ def test_lmhead_padding_reads_versioned_dp_sync_state(dcp_size, tokens, expected
 @pytest.mark.parametrize("lmhead_tp", [False, True])
 @pytest.mark.parametrize("first_call_fails", [False, True])
 def test_sample_tokens_refreshes_lmhead_padding_each_step(monkeypatch, lmhead_tp, first_call_fails):
-    runner = _make_runner(need_timing=False)
+    runner = _make_runner()
     runner.pcp_manager = None
     runner.max_num_reqs = 16
     runner.decode_query_len = 1

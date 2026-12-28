@@ -14,11 +14,12 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
+from typing import Any
+
 import torch
 from vllm.config import VllmConfig, replace
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.models.utils import get_draft_quant_config
-from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import load_eagle_model
 from vllm.v1.worker.gpu.spec_decode.multi_module_mtp.speculator import (
@@ -51,6 +52,9 @@ class AscendMultiModuleMTPSpeculator(MultiModuleMTPSpeculator):
     metadata construction and the CUDA-graph manager (ACL FULL graphs with
     UpdatableGraph attention-parameter updates on replay).
     """
+
+    # Cache builder metadata for FIA parameter updates during UpdatableGraph replay.
+    draft_graph_replay_metadata: dict[str, Any] | None = None
 
     def supports_batch_sharded_draft_logits(self) -> bool:
         # NPU draft-logits kernels index the cache by request state.
@@ -126,9 +130,7 @@ class AscendMultiModuleMTPSpeculator(MultiModuleMTPSpeculator):
             decode_query_lens,
             is_draft_model_prefill=True,
         )
-        # The Ascend manager needs this speculator to rebuild draft metadata
-        # and FIA graph-update params on replay (mirrors
-        # AscendTargetDependentARSpeculator.init_cudagraph_manager).
+        # The shared manager consumes this speculator's cached replay metadata.
         self.cudagraph_manager.speculator = self
         self.cudagraph_manager.update_stream = self.update_stream
         # Backend class used to select the replay parameter-update path.
@@ -155,41 +157,12 @@ class AscendMultiModuleMTPSpeculator(MultiModuleMTPSpeculator):
 
     def propose(self, input_batch: InputBatch, *args, **kwargs):
         self.input_batch = input_batch
+        self.draft_graph_replay_metadata = None
         with (
             build_attn_metadata_wrapper(),
             torch_gather_wrapper(),
         ):
             return super().propose(input_batch, *args, **kwargs)
-
-    def build_draft_attn_metadatas(
-        self,
-        num_reqs_padded: int,
-        num_tokens_padded: int,
-        is_draft_model_prefill: bool,
-    ) -> list[dict]:
-        """Replay hook for AutoRegressiveAclGraphManager.run_fullgraph.
-
-        The multi-module draft loop shares a single attention metadata
-        across all module forwards (upstream contract: one metadata built at
-        step 0), so the metadata propose() just built for the dispatched
-        padded batch covers the whole graph -- no per-step copies needed.
-        """
-        assert self.input_batch is not None
-        batch_desc = BatchExecutionDescriptor(
-            cg_mode=CUDAGraphMode.FULL,
-            num_tokens=num_tokens_padded,
-            num_reqs=num_reqs_padded,
-        )
-        with build_attn_metadata_wrapper():
-            attn_metadata = self._build_attn_metadata(
-                num_reqs=self.input_batch.num_reqs,
-                batch_desc=batch_desc,
-                query_start_loc_np=self.input_batch.query_start_loc_np,
-                seq_lens_cpu_upper_bound=self.input_batch.seq_lens_cpu_upper_bound,
-                step=0,
-            )
-        assert attn_metadata is not None
-        return [{name: metadata for name, metadata in attn_metadata.items() if name in self.draft_attn_layer_names}]
 
     def build_param_source(
         self,
@@ -206,7 +179,7 @@ class AscendMultiModuleMTPSpeculator(MultiModuleMTPSpeculator):
     def build_fia_params(
         self,
         num_reqs_padded: int,
-        draft_attn_metadata: dict | list[dict],
+        draft_attn_metadata: dict,
         is_draft_model_prefill: bool,
         *,
         num_tokens: int | None = None,
@@ -219,11 +192,6 @@ class AscendMultiModuleMTPSpeculator(MultiModuleMTPSpeculator):
         layer. All layers share the same batch-level values because the
         three module forwards reuse one metadata.
         """
-        # AutoRegressiveAclGraphManager passes every draft step's metadata,
-        # while the 310P replay override passes only the first step's dict.
-        # All modules reuse one metadata, so either way the first step works.
-        if isinstance(draft_attn_metadata, list):
-            draft_attn_metadata = draft_attn_metadata[0]
         fia_params = []
         for layer_name, metadata in draft_attn_metadata.items():
             decode_metadata = getattr(metadata, "decode", None)
@@ -282,4 +250,8 @@ class AscendMultiModuleMTPSpeculator(MultiModuleMTPSpeculator):
                 dcp_local_seq_lens,
                 slot_mappings,
             )
+        if batch_desc.cg_mode == CUDAGraphMode.FULL and attn_metadata is not None:
+            self.draft_graph_replay_metadata = {
+                name: metadata for name, metadata in attn_metadata.items() if name in self.draft_attn_layer_names
+            }
         return attn_metadata

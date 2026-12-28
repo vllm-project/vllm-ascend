@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, call
 
 import pytest
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa import staging
@@ -180,11 +181,12 @@ def test_private_sfa_sizing_reuses_layout_helpers(monkeypatch, kind, expected):
     worker.pcp_rank = worker.tp_rank = 0
     worker.tp_size = 1
     worker.layer_name_to_spec_index = {"local": 0, "foreign": 0}
+    worker.layer_name_to_group_index = {"local": 0, "foreign": 0}
+    worker.kv_cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(manager_cls=FullAttentionManager)])
     worker.kvpp_layer_owners = {"foreign": 1}
     worker.kv_cache_specs = [spec]
     worker.kv_caches = {"local": cache, "foreign": cache}
     monkeypatch.setattr(sfa_worker, "as_kv_cache_tensors", lambda value: (value,))
     worker._get_shared_page_metadata = MagicMock(return_value=(0, 2048, 1536, (128, 8), 1))
-    worker._get_transfer_block_shape = lambda _spec, value: value.shape[1:]
     assert worker._get_sfa_staging_block_lens() == [[expected]]
     assert worker._get_shared_page_metadata.call_count == int(kind == "mla")

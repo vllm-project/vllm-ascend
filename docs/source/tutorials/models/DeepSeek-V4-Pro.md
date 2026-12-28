@@ -310,7 +310,7 @@ All three examples use internal DP load balancing. Send requests to Node0, which
     export HCCL_EXEC_TIMEOUT=3600
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export ASCEND_CONNECT_TIMEOUT=10000
-    export ASCEND_TRANSFER_TIMEOUT=20000
+    export ASCEND_TRANSFER_TIMEOUT=10000
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export OMP_PROC_BIND=false
     export OMP_NUM_THREADS=10
@@ -372,7 +372,7 @@ All three examples use internal DP load balancing. Send requests to Node0, which
     export HCCL_EXEC_TIMEOUT=3600
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export ASCEND_CONNECT_TIMEOUT=10000
-    export ASCEND_TRANSFER_TIMEOUT=20000
+    export ASCEND_TRANSFER_TIMEOUT=10000
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export OMP_PROC_BIND=false
     export OMP_NUM_THREADS=10
@@ -449,7 +449,7 @@ All three examples use internal DP load balancing. Send requests to Node0, which
 
     export HCCL_CONNECT_TIMEOUT=7200
     export ASCEND_CONNECT_TIMEOUT=10000
-    export ASCEND_TRANSFER_TIMEOUT=20000
+    export ASCEND_TRANSFER_TIMEOUT=10000
 
     # Ensure the model path matches the directory recorded during download
     vllm serve /root/.cache/modelscope/hub/models/vllm-ascend/DeepSeek-V4-Pro-w4a8-mtp \
@@ -538,7 +538,7 @@ All three examples use internal DP load balancing. Send requests to Node0, which
 
     export HCCL_CONNECT_TIMEOUT=7200
     export ASCEND_CONNECT_TIMEOUT=10000
-    export ASCEND_TRANSFER_TIMEOUT=20000
+    export ASCEND_TRANSFER_TIMEOUT=10000
 
     # Ensure the model path matches the directory recorded during download
     vllm serve /root/.cache/modelscope/hub/models/vllm-ascend/DeepSeek-V4-Pro-w4a8-mtp \
@@ -1508,7 +1508,14 @@ Select the tab that matches the deployment hardware.
     ock.mmc.local_service.max.dram.size = 2048GB
     ```
 
-    Use `device_urma` for 950DT products Device UB; for UBOE, replace it with `device_uboe`. `world_size` is the maximum number of LocalServices supported by the pool, not the number of NPUs used by this example; changing it after LocalServices connect requires restarting MetaService. `max.dram.size` must be at least the largest `dram.size` contributed by any LocalService. Because this example uses the embedded LocalService mode, `dram.size` must be greater than `0GB`, and no standalone LocalService process is started.
+    Use `device_urma` for Device UB. For UBoE, check the
+    [MemFabric hardware support table](https://memfabric-hybrid.readthedocs.io/zh-cn/latest/wiki/user_guide/basic_configuration/hardware_support/#a5)
+    for your server model. On supported UBoE systems, use `device_uboe` with
+    MemFabric 1.3.x starting at 1.3.1. With MemFabric 1.5.0 or later, keep
+    `device_urma` and run `export MF_DEVICE_URMA_ENABLE_UBOE=1` before
+    starting vLLM on both Prefill and Decode nodes.
+
+    `world_size` is the maximum number of LocalServices supported by the pool, not the number of NPUs used by this example; changing it after LocalServices connect requires restarting MetaService. `max.dram.size` must be at least the largest `dram.size` contributed by any LocalService. Because this example uses the embedded LocalService mode, `dram.size` must be greater than `0GB`, and no standalone LocalService process is started.
 
     Start MetaService with `mmc-meta.conf`:
 
@@ -1517,7 +1524,7 @@ Select the tab that matches the deployment hardware.
     python -c "from memcache_hybrid import MetaService; MetaService.main()"
     ```
 
-    The startup scripts below export `PYTHONHASHSEED=0` and `MMC_LOCAL_CONFIG_PATH`. `PYTHONHASHSEED=0` must match across all engines. `MMC_LOCAL_CONFIG_PATH` points to the absolute path of `mmc-local.conf`, for example `/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc-local.conf`; change it to the actual path in your environment.
+    The startup scripts below export `PYTHONHASHSEED=0` and `MMC_LOCAL_CONFIG_PATH`. `PYTHONHASHSEED=0` must match across all engines. `MMC_LOCAL_CONFIG_PATH` points to the absolute path of `mmc-local.conf` (or a unified `mmc.conf`), for example `<MEMCACHE_CONFIG_DIR>/mmc-local.conf`; change it to the actual path in your environment.
 
     ##### Prepare the Prefill Startup Scripts
 
@@ -1558,7 +1565,7 @@ Select the tab that matches the deployment hardware.
         # Parameters required by the Memcache KV Cache Pool. Change the config
         # path to the actual path of mmc-local.conf in your environment.
         export PYTHONHASHSEED=0
-        export MMC_LOCAL_CONFIG_PATH=/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc-local.conf
+        export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
 
         vllm serve /root/.cache/DeepSeek-V4-Pro-0813 \
             --host 0.0.0.0 \
@@ -1658,7 +1665,7 @@ Select the tab that matches the deployment hardware.
     # Parameters required by the Memcache KV Cache Pool. Change the config
     # path to the actual path of mmc-local.conf in your environment.
     export PYTHONHASHSEED=0
-    export MMC_LOCAL_CONFIG_PATH=/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc-local.conf
+    export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
 
     vllm serve /root/.cache/DeepSeek-V4-Pro-0813 \
         --host 0.0.0.0 \
@@ -2294,7 +2301,7 @@ Select the tab that matches the deployment hardware.
     export HCCL_INTRA_ROCE_ENABLE=1
     export PYTHONHASHSEED=0
     export ASCEND_CONNECT_TIMEOUT=16000
-    export ASCEND_TRANSFER_TIMEOUT=20000
+    export ASCEND_TRANSFER_TIMEOUT=10000
     export HCCL_RDMA_TIMEOUT=17
     export OMP_PROC_BIND=false
     export OMP_NUM_THREADS=10
@@ -2409,7 +2416,7 @@ Select the tab that matches the deployment hardware.
     export HCCL_INTRA_ROCE_ENABLE=1
     export PYTHONHASHSEED=0
     export ASCEND_CONNECT_TIMEOUT=16000
-    export ASCEND_TRANSFER_TIMEOUT=20000
+    export ASCEND_TRANSFER_TIMEOUT=10000
     export HCCL_RDMA_TIMEOUT=17
     export OMP_PROC_BIND=false
     export OMP_NUM_THREADS=10

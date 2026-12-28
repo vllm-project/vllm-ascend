@@ -80,7 +80,7 @@ def test_ascend_rms_norm_keeps_learned_weight_as_parameter(default_vllm_config):
     assert "weight" in layer.state_dict()
 
 
-@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="enforce_enable is only supported on vLLM main")
+@pytest.mark.skipif(vllm_version_is("0.36.0"), reason="enforce_enable is only supported on vLLM main")
 def test_ascend_rms_norm_forwards_enforce_enable(default_vllm_config):
     default_vllm_config.quant_config = None
     layer = AscendRMSNorm(hidden_size=8, enforce_enable=True)
