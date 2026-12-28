@@ -17,7 +17,7 @@
 import torch
 from vllm.triton_utils import tl, triton
 
-from vllm_ascend.ops.triton.triton_utils import get_ub_size_bytes, get_vectorcore_num, extract_slice, insert_slice
+from vllm_ascend.ops.triton.triton_utils import extract_slice, get_ub_size_bytes, get_vectorcore_num, insert_slice
 
 _FP8_E4M3_MAX = 448.0
 
@@ -370,7 +370,7 @@ def _triton_rope_siso(
         if USE_COS_SIN:
             pos_idx = tl.load(pos_ptr + row_idx).to(tl.int64)
             cos_start_ptr = cos_sin_ptr + pos_idx * cos_sin_row_stride
-            cos_sin_row = tl.load(cos_start_ptr + cos_sin_offsets, mask = cos_sin_mask, other=0).to(tl.float32)
+            cos_sin_row = tl.load(cos_start_ptr + cos_sin_offsets, mask=cos_sin_mask, other=0).to(tl.float32)
             cos_row = extract_slice(cos_sin_row, [0], [pad_rope_dim // 2], [1])
             sin_row = extract_slice(cos_sin_row, [rope_dim // 2], [pad_rope_dim // 2], [1])
         else:

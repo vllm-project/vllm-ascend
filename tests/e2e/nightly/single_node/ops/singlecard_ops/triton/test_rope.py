@@ -476,3 +476,75 @@ def test_glm54_siso_rope_graph_replay(multimodal):
     graph.replay()
     torch.npu.synchronize()
     check(captured)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize(
+    "num_q_heads,head_size,rotary_dim",
+    [
+        # single-head K, partial rotation (indexer lightweight K projection)
+        (1, 128, 64),
+        # multi-head Q, partial rotation (indexer Q projection)
+        (64, 128, 64),
+    ],
+)
+@pytest.mark.parametrize("num_tokens", [1, 4, 16])
+@pytest.mark.parametrize("is_neox_style", [True, False])
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("seed", SEEDS)
+@pytest.mark.parametrize("device", DEVICES)
+@torch.inference_mode()
+def test_rotary_embedding_triton_kernel_siso_inplace_tail_preservation(
+    num_tokens: int,
+    num_q_heads: int,
+    head_size: int,
+    rotary_dim: int,
+    is_neox_style: bool,
+    dtype: torch.dtype,
+    seed: int,
+    device: str,
+) -> None:
+    torch.manual_seed(seed)
+    torch.set_default_device(device)
+    if rotary_dim > head_size:
+        pytest.skip(f"rotary_dim {rotary_dim} > head_size {head_size}")
+
+    # Pre-selected coefficients (indexer path feeds the kernel a pre-rotated cos/sin row).
+    cos = torch.randn(num_tokens, rotary_dim // 2, dtype=dtype, device=device)
+    sin = torch.randn(num_tokens, rotary_dim // 2, dtype=dtype, device=device)
+
+    # --- contiguous input is rotated in place across successive calls ---
+    src = torch.randn(num_tokens, num_q_heads, head_size, dtype=dtype, device=device)
+    inp = src.clone()
+    expected = _rope_siso_pytorch_native(src.clone(), cos, sin, rotary_dim, is_neox_style)
+
+    out = rope_forward_triton_siso(inp, cos=cos, sin=sin, rope_dim=rotary_dim, is_neox_style=is_neox_style)
+    torch.testing.assert_close(out, expected, atol=DEFAULT_ATOL, rtol=DEFAULT_RTOL)
+    # In-place contract: the returned tensor aliases the contiguous input, so the
+    # caller's original input is mutated (previous tests re-bind q_trt and would
+    # still pass if the kernel returned a correct copy while leaving input intact).
+    assert out.data_ptr() == inp.data_ptr()
+    # The unrotated tail must be preserved exactly.
+    if rotary_dim < head_size:
+        torch.testing.assert_equal(out[..., rotary_dim:], src[..., rotary_dim:])
+
+    # Second call on the already-rotated buffer is deterministic and stays aliased.
+    out2 = rope_forward_triton_siso(inp, cos=cos, sin=sin, rope_dim=rotary_dim, is_neox_style=is_neox_style)
+    torch.testing.assert_close(out2, expected, atol=DEFAULT_ATOL, rtol=DEFAULT_RTOL)
+    assert out2.data_ptr() == inp.data_ptr()
+
+    # --- non-contiguous input is copied; the caller's view stays unchanged ---
+    wide = torch.randn(num_tokens, num_q_heads, head_size + 16, dtype=dtype, device=device)
+    noncontig = wide[..., :head_size]  # non-contiguous view
+    noncontig_snapshot = noncontig.clone()
+    out3 = rope_forward_triton_siso(noncontig, cos=cos, sin=sin, rope_dim=rotary_dim, is_neox_style=is_neox_style)
+    expected3 = _rope_siso_pytorch_native(noncontig_snapshot, cos, sin, rotary_dim, is_neox_style)
+    torch.testing.assert_close(out3, expected3, atol=DEFAULT_ATOL, rtol=DEFAULT_RTOL)
+    # The wrapper must not mutate the caller's non-contiguous view.
+    torch.testing.assert_equal(noncontig, noncontig_snapshot)
+    # The returned (contiguous copy) keeps the unrotated tail exactly.
+    if rotary_dim < head_size:
+        torch.testing.assert_equal(out3[..., rotary_dim:], noncontig_snapshot[..., rotary_dim:])
