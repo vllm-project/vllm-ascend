@@ -30,6 +30,21 @@ def _fa_quant_weight_loader(param: torch.Tensor, loaded_weight: torch.Tensor):
 
 @register_scheme("FAKQuant", "attention")
 class AscendFAQuantAttentionMethod:
+    def __init__(self):
+        vllm_config = get_current_vllm_config()
+        # Only the legacy INT8 C8 path is being retired. The FP8 branch uses
+        # QuantFlashMLA (tiling-sinking operators) and is still supported, e.g.
+        # by Kimi DSpark C8 drafts.
+        if vllm_config.cache_config.cache_dtype == "int8":
+            logger.warning_once(
+                "Legacy MLA INT8 C8 (FAKQuant) KV cache quantization is deprecated and will be "
+                "removed in the next vLLM Ascend release, as vLLM main no longer maintains the "
+                "DeepSeek V3/R1 series models. The FP8 QuantFlashMLA path is not affected."
+            )
+        config = vllm_config.model_config.hf_config
+        self.kv_lora_rank = getattr(config, "kv_lora_rank", 0)
+        self.qk_rope_head_dim = getattr(config, "qk_rope_head_dim", 0)
+
     def create_weights(self, layer: torch.nn.Module) -> None:
         extra_module_names = ["fa_q", "fa_k", "fa_v"]
         for name in extra_module_names:
@@ -61,6 +76,9 @@ class AscendFAQuantAttentionMethod:
             refill_derived(layer, "fak_descale_reciprocal", 1.0 / fa_k_scale)
         fa_k_offset = torch.squeeze(layer.fa_k.offset).unsqueeze(0)
         replace_parameter(layer, "fak_offset", fa_k_offset.to(layer.fak_descale.dtype).clone())
+
+        repeated_quant_kscale = fa_k_scale.repeat(self.kv_lora_rank).view(1, self.kv_lora_rank)
+        refill_derived(layer, "quant_kscale", 1.0 / repeated_quant_kscale.to(torch.float))
 
 
 @register_scheme("INT8_DYNAMIC", "attention")

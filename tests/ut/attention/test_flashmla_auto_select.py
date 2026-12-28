@@ -62,6 +62,7 @@ def _build_mla_wrapper(
     "quantized,draft,heads,sliding_window,ops_available,flash",
     [
         (False, False, 8, None, True, True),
+        (False, False, 24, None, True, True),  # Kimi K3 TP4 target
         (False, False, 48, None, True, True),
         (False, False, 129, None, True, False),
         (False, False, 8, None, False, False),
@@ -344,14 +345,12 @@ def test_flashmla_config_rejects_out_of_range_q_heads(num_heads):
         FlashMLAConfig(num_heads, 0.125)
 
 
-@pytest.mark.parametrize("model_type,heads", [("kimi_linear", 8), ("kimi_k3", 8), ("kimi_k31", 96)])
-def test_quant_flashmla_selection_requires_k3_dspark_draft(monkeypatch, model_type, heads):
+@pytest.mark.parametrize("heads", [8, 96])
+def test_quant_flashmla_selection_requires_k3_dspark_draft(monkeypatch, heads):
     config = SimpleNamespace(
         speculative_config=None,
         parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=1),
-        model_config=SimpleNamespace(
-            runner_type="generate", dtype=torch.bfloat16, hf_config=SimpleNamespace(model_type=model_type)
-        ),
+        model_config=SimpleNamespace(runner_type="generate", dtype=torch.bfloat16),
         cache_config=SimpleNamespace(cache_dtype="fp8"),
     )
     monkeypatch.setattr(mla_v1, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: True))
@@ -389,24 +388,17 @@ def test_quant_flashmla_selection_requires_k3_dspark_draft(monkeypatch, model_ty
     assert not supports_layer()
 
 
+# K3.1 has 12 local heads at TP8 and 96 at TP1. Replicated PCP ranks share the same draft heads.
 @pytest.mark.parametrize("dcp_size", [1, 8])
-@pytest.mark.parametrize("pcp_size", [1, 8])
-@pytest.mark.parametrize(
-    "model_type", ["kimi_k31", "glm4_moe", "glm4_moe_lite", "deepseek_v3", "kimi_k3", "kimi_linear"]
-)
-def test_flashmla_dspark_target_model_gate(monkeypatch, flashmla_layer, dcp_size, pcp_size, model_type):
+@pytest.mark.parametrize("pcp_size,heads", [(1, 8), (1, 12), (8, 8), (8, 96)])
+def test_flashmla_dspark_with_sfa_target(monkeypatch, flashmla_layer, dcp_size, pcp_size, heads):
     layer = flashmla_layer
     config = layer["config"]
     config.speculative_config = SimpleNamespace(method="dspark")
     config.parallel_config.decode_context_parallel_size = dcp_size
-    config.model_config.hf_config.model_type = model_type
-    config.model_config.hf_text_config = SimpleNamespace(model_type="kimi_linear", index_topk=2048)
-    layer["num_heads"] = 8
+    config.model_config.hf_text_config = SimpleNamespace(index_topk=2048)
+    layer["num_heads"] = heads
     monkeypatch.setattr(mla_v1, "get_pcp_group", lambda: SimpleNamespace(world_size=pcp_size))
-    if model_type == "kimi_k31":
-        # K3.1 has 96 global Q heads: TP8 yields 12 local heads, and
-        # DCP8 consumes all 96 for history attention.
-        layer["num_heads"] = 96 if pcp_size > 1 else 12
     assert mla_v1.AscendFlashMLABackend.supports_layer(**layer)
     if pcp_size > 1:
         config.parallel_config.prefill_context_parallel_size = pcp_size

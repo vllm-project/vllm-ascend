@@ -102,11 +102,65 @@ class TestWeightLoader(unittest.TestCase):
         self.assertEqual(param.dtype, torch.float32)
 
 
+class TestAscendFAQuantAttentionMethodInit(unittest.TestCase):
+    """Test cases for AscendFAQuantAttentionMethod initialization"""
+
+    def setUp(self):
+        """Set up test environment"""
+        # Mock vllm_config
+        self.config_patch = patch("vllm_ascend.quantization.methods.kv_cache.kv_c8.get_current_vllm_config")
+        self.mock_get_config = self.config_patch.start()
+
+        # Create mock config with attributes
+        self.mock_config = Mock()
+        self.mock_hf_config = Mock()
+        self.mock_hf_config.kv_lora_rank = 128
+        self.mock_hf_config.qk_rope_head_dim = 64
+        self.mock_config.model_config.hf_config = self.mock_hf_config
+        self.mock_get_config.return_value = self.mock_config
+
+        # Import the class after patching
+        from vllm_ascend.quantization.methods.kv_cache.kv_c8 import AscendFAQuantAttentionMethod
+
+        self.method_class = AscendFAQuantAttentionMethod
+
+    def tearDown(self):
+        """Clean up after each test"""
+        self.config_patch.stop()
+
+    def test_init_with_full_config(self):
+        """Test initialization when config has all attributes"""
+        method = self.method_class()
+        self.assertEqual(method.kv_lora_rank, 128)
+        self.assertEqual(method.qk_rope_head_dim, 64)
+
+    def test_init_without_both_attributes(self):
+        """Test initialization when config lacks both attributes"""
+        delattr(self.mock_hf_config, "kv_lora_rank")
+        delattr(self.mock_hf_config, "qk_rope_head_dim")
+
+        method = self.method_class()
+        self.assertEqual(method.kv_lora_rank, 0)
+        self.assertEqual(method.qk_rope_head_dim, 0)
+
+
 class TestAscendFAQuantAttentionMethodCreateWeights(unittest.TestCase):
     """Test cases for create_weights method"""
 
     def setUp(self):
         """Set up test environment"""
+        # Mock vllm_config
+        self.config_patch = patch("vllm_ascend.quantization.methods.kv_cache.kv_c8.get_current_vllm_config")
+        self.mock_get_config = self.config_patch.start()
+
+        self.mock_config = Mock()
+        self.mock_hf_config = Mock()
+        self.mock_hf_config.kv_lora_rank = 128
+        self.mock_hf_config.qk_rope_head_dim = 64
+        self.mock_config.model_config.hf_config = self.mock_hf_config
+        self.mock_get_config.return_value = self.mock_config
+
+        # Import the class
         from vllm_ascend.quantization.methods.kv_cache.kv_c8 import AscendFAQuantAttentionMethod
 
         self.method_class = AscendFAQuantAttentionMethod
@@ -122,6 +176,7 @@ class TestAscendFAQuantAttentionMethodCreateWeights(unittest.TestCase):
 
     def tearDown(self):
         """Clean up after each test"""
+        self.config_patch.stop()
         self.default_dtype_patch.stop()
 
     def test_create_weights_adds_submodules(self):
@@ -206,10 +261,58 @@ class TestAscendFAQuantAttentionMethodCreateWeights(unittest.TestCase):
 
 
 class TestAscendFAQuantAttentionMethodProcessWeights(unittest.TestCase):
+    """Test cases for process_weights_after_loading method"""
+
     def setUp(self):
+        """Set up test environment"""
+        # Mock vllm_config
+        self.config_patch = patch("vllm_ascend.quantization.methods.kv_cache.kv_c8.get_current_vllm_config")
+        self.mock_get_config = self.config_patch.start()
+
+        self.mock_config = Mock()
+        self.mock_hf_config = Mock()
+        self.mock_hf_config.kv_lora_rank = 64
+        self.mock_hf_config.qk_rope_head_dim = 32
+        self.mock_config.model_config.hf_config = self.mock_hf_config
+        self.mock_get_config.return_value = self.mock_config
+
+        # Import the class
         from vllm_ascend.quantization.methods.kv_cache.kv_c8 import AscendFAQuantAttentionMethod
 
-        self.method = AscendFAQuantAttentionMethod()
+        self.method_class = AscendFAQuantAttentionMethod
+
+        # Create method instance with real layer
+        self.method = self.method_class()
+
+        # Create a real nn.Module for testing
+        self.layer = nn.Module()
+
+        # Create real tensors for fa_k
+        self.fa_k_scale = torch.tensor([[2.0, 3.0, 4.0]], dtype=torch.float16)  # Shape (1,3)
+        self.fa_k_offset = torch.tensor([[1, 2, 3]], dtype=torch.int8)  # Shape (1,3)
+
+        # Create fa_k module with parameters
+        self.layer.fa_k = nn.Module()
+        self.layer.fa_k.scale = nn.Parameter(self.fa_k_scale, requires_grad=False)
+        self.layer.fa_k.offset = nn.Parameter(self.fa_k_offset, requires_grad=False)
+
+    def tearDown(self):
+        """Clean up after each test"""
+        self.config_patch.stop()
+
+    def test_process_weights_with_single_value_scale(self):
+        """Test process_weights with single value scale"""
+        # Create new layer with single value scale
+        layer = nn.Module()
+        layer.fa_k = nn.Module()
+        layer.fa_k.scale = nn.Parameter(torch.tensor([[2.0]], dtype=torch.float16), requires_grad=False)
+        layer.fa_k.offset = nn.Parameter(torch.tensor([[1]], dtype=torch.int8), requires_grad=False)
+
+        self.method.kv_lora_rank = 4
+        self.method.process_weights_after_loading(layer)
+
+        self.assertEqual(layer.quant_kscale.shape, (1, 4))
+        self.assertEqual(layer.quant_kscale.dtype, torch.float32)
 
     def test_process_weights_reuses_parameters_and_derived_tensors_on_reload(self):
         for fp8_attn in (False, True):
@@ -218,6 +321,7 @@ class TestAscendFAQuantAttentionMethodProcessWeights(unittest.TestCase):
                 layer.fa_k = nn.Module()
                 layer.fa_k.scale = nn.Parameter(torch.tensor([[2.0]], dtype=torch.float16), requires_grad=False)
                 layer.fa_k.offset = nn.Parameter(torch.tensor([[1]], dtype=torch.int8), requires_grad=False)
+                self.method.kv_lora_rank = 4
                 profile = Mock(supports=Mock(return_value=fp8_attn))
 
                 with patch(
@@ -226,16 +330,17 @@ class TestAscendFAQuantAttentionMethodProcessWeights(unittest.TestCase):
                 ):
                     self.method.process_weights_after_loading(layer)
                     param_names = ("fak_descale_float", "fak_descale", "fak_offset")
+                    derived_names = ("fak_descale_reciprocal", "quant_kscale")
                     orig_params = {name: getattr(layer, name) for name in param_names}
-                    orig_ptrs = {
-                        name: getattr(layer, name).data_ptr() for name in (*param_names, "fak_descale_reciprocal")
-                    }
+                    orig_ptrs = {name: getattr(layer, name).data_ptr() for name in (*param_names, *derived_names)}
 
                     named_params = dict(layer.named_parameters())
                     for name in param_names:
                         self.assertIsInstance(orig_params[name], nn.Parameter, name)
                         self.assertIn(name, named_params)
-                    self.assertNotIn("fak_descale_reciprocal", named_params)
+                    for name in derived_names:
+                        self.assertNotIsInstance(getattr(layer, name), nn.Parameter, name)
+                        self.assertNotIn(name, named_params)
                     self.assertNotEqual(orig_ptrs["fak_descale"], layer.fa_k.scale.data_ptr())
 
                     layer.fa_k.scale.data.fill_(4.0)
@@ -245,7 +350,8 @@ class TestAscendFAQuantAttentionMethodProcessWeights(unittest.TestCase):
                 for name in param_names:
                     self.assertIs(getattr(layer, name), orig_params[name], name)
                     self.assertEqual(getattr(layer, name).data_ptr(), orig_ptrs[name], name)
-                self.assertEqual(layer.fak_descale_reciprocal.data_ptr(), orig_ptrs["fak_descale_reciprocal"])
+                for name in derived_names:
+                    self.assertEqual(getattr(layer, name).data_ptr(), orig_ptrs[name], name)
                 torch.testing.assert_close(layer.fak_descale_float.data, torch.tensor([4.0], dtype=torch.float32))
                 torch.testing.assert_close(layer.fak_descale.data, torch.tensor([4.0], dtype=torch.float16))
                 torch.testing.assert_close(layer.fak_offset.data, torch.tensor([3.0], dtype=torch.float16))
@@ -253,6 +359,7 @@ class TestAscendFAQuantAttentionMethodProcessWeights(unittest.TestCase):
                 torch.testing.assert_close(
                     layer.fak_descale_reciprocal, torch.tensor([0.25], dtype=expected_recip_dtype)
                 )
+                torch.testing.assert_close(layer.quant_kscale, torch.full((1, 4), 0.25, dtype=torch.float32))
 
 
 class TestIntegration(unittest.TestCase):
@@ -260,6 +367,17 @@ class TestIntegration(unittest.TestCase):
 
     def setUp(self):
         """Set up test environment"""
+        # Mock vllm_config
+        self.config_patch = patch("vllm_ascend.quantization.methods.kv_cache.kv_c8.get_current_vllm_config")
+        self.mock_get_config = self.config_patch.start()
+
+        self.mock_config = Mock()
+        self.mock_hf_config = Mock()
+        self.mock_hf_config.kv_lora_rank = 64
+        self.mock_hf_config.qk_rope_head_dim = 32
+        self.mock_config.model_config.hf_config = self.mock_hf_config
+        self.mock_get_config.return_value = self.mock_config
+
         # Mock distributed functions
         self.tp_rank_patch = patch("vllm_ascend.quantization.methods.kv_cache.kv_c8.get_tensor_model_parallel_rank")
         self.tp_size_patch = patch(
@@ -270,6 +388,7 @@ class TestIntegration(unittest.TestCase):
 
     def tearDown(self):
         """Clean up after each test"""
+        self.config_patch.stop()
         self.tp_rank_patch.stop()
         self.tp_size_patch.stop()
 
@@ -334,7 +453,7 @@ class TestIntegration(unittest.TestCase):
         # Verify processed parameters
         self.assertTrue(hasattr(layer, "fak_descale"))
         self.assertTrue(hasattr(layer, "fak_offset"))
-        self.assertTrue(hasattr(layer, "fak_descale_reciprocal"))
+        self.assertTrue(hasattr(layer, "quant_kscale"))
 
 
 class TestC8KVScaleWeightLoader(TestBase):

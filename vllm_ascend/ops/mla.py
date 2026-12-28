@@ -381,7 +381,9 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
         sliding_window: int | None,
         dflash_draft_window: bool,
     ) -> tuple[type[AttentionBackend] | None, MLAQuantization | None]:
-        # Only specialize the default dense MLA backend on FlashMLA hardware.
+        # Choose the decode backend before KV allocation because it determines the cache layout.
+        # Preserve model and platform overrides. Only the default dense MLA candidate can switch
+        # to FlashMLA. The metadata builder selects prefill independently.
         if use_sparse or not get_current_hardware_profile().supports(HardwareCapability.MLA_FLASH):
             return None, None
 
@@ -405,8 +407,8 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
         if attn_backend is not AscendMLABackend:
             return attn_backend, None
 
-        # Prefer FlashMLA for floating-point layers and QuantFlashMLA for quantized layers.
-        # FIA does not support quantized MLA, so only floating-point layers can fall back to it.
+        # Prefer FlashMLA when the layer shape, parallelism, KV transfer and installed ops allow it.
+        # Floating-point layers can fall back to FIA. Quantized layers require QuantFlashMLA.
         quantization = resolve_mla_quantization(vllm_config, layer_name, quant_config)
         if AscendFlashMLABackend.supports_layer(
             vllm_config,
