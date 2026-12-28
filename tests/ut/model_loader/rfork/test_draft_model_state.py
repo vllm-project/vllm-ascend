@@ -120,7 +120,9 @@ def deepseek_dspark(request, monkeypatch, eagle_utils, tmp_path):
             index.write_text(json.dumps({"weight_map": dict.fromkeys(names, "a.safetensors")}))
             shard = str(tmp_path / "a.safetensors")
             save_file({k: torch.zeros(1) for k in names}, shard)
-            self.has_own_embed_tokens, self.has_own_lm_head = metadata["_inspect_vocab"]([shard], index, layers)
+            inspect_vocab = metadata["_inspect_vocab"]
+            assert callable(inspect_vocab)
+            self.has_own_embed_tokens, self.has_own_lm_head = inspect_vocab([shard], index, layers)
             self.model.embed_tokens = torch.nn.Embedding(2, 2) if self.has_own_embed_tokens else None
             self.lm_head = torch.nn.Linear(2, 2, bias=False) if self.has_own_lm_head else None
 
