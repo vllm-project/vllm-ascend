@@ -2,7 +2,9 @@
 meta:
   date_updated: 2026-12-26
   hardware:
-    ascend_950dt: supported
+    ascend_950dt: verified
+  supported_variants:
+    ascend_950dt: [ascend_w8a8c8_mxfp8]
   default_variant:
     ascend_950dt: ascend_w8a8c8_mxfp8
 
@@ -91,14 +93,14 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:nightly-main-a5
         docker_serve_command: vllm serve
         docker_shm_size: 100g
-        docker_ub: true
+        docker_volumes: [/etc/hixlep, /usr/local/Ascend/firmware, /etc/hccn.conf, /var/log/npu]
         install:
           pip: false
           docker:
             note: >-
               Use the A5 nightly image with vLLM Ascend commit d49e917a1 or later.
               Each model container starts vLLM directly. Expand the note below
-              the serving command for the checkpoint path and extra mounts.
+              the serving command for the local MXFP8 checkpoint mount.
 
 presets:
   ascend_950dt_w8a8c8_colocated:
@@ -188,6 +190,7 @@ presets:
       - '13389'
     env:
       ASCEND_RT_VISIBLE_DEVICES: 0,1,2,3,4,5,6,7
+      ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
       GLOO_SOCKET_IFNAME: $IFACE_NAME
       TP_SOCKET_IFNAME: $IFACE_NAME
       HCCL_SOCKET_IFNAME: $IFACE_NAME
@@ -285,30 +288,25 @@ notes:
     body: |
       1. Download the native FP8 weights from [Hugging Face](https://huggingface.co/mistralai/Mistral-Large-4-1T-A52B) or [ModelScope](https://modelscope.cn/models/mistralai/Mistral-Large-4-1T-A52B).
       2. Convert the weights to MXFP8 with msModelSlim using the [W8A8C8 quantization configuration](https://raw.gitcode.com/Ascend/msmodelslim/raw/master/lab_practice/mistral_large_4/mistral_large_4_w8a8c8.yaml).
-      3. On each model host, set `MODEL_DIR` to the absolute path of the converted checkpoint. Insert these lines immediately before the image name in the generated `docker run` command.
-
-         ```bash
-         -v "$MODEL_DIR:/models/ml4-mxfp8:ro" \
-         -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware:ro \
-         -v /etc/hccn.conf:/etc/hccn.conf:ro \
-         -v /var/log/npu/:/usr/slog:ro \
-         ```
-
+      3. On each model host, set `MODEL_DIR` to the absolute path of the converted
+         checkpoint. Add `-v "$MODEL_DIR:/models/ml4-mxfp8:ro"` immediately before
+         the image name in the generated `docker run` command.
       4. Replace `mistralai/Mistral-Large-4-1T-A52B` after `vllm serve` with
          `/models/ml4-mxfp8`. Keep the generated `-e` options and run the
          complete Docker command on the host.
 
-      The generated command uses `--privileged`. If you already started a container
-      with the [Section 4.1 device permissions and mounts](https://github.com/vllm-project/vllm-ascend/blob/1ca39e291a76a31f5963fbba22234adb54d588e7/docs/source/tutorials/models/Mistral-Large-4.md#L36-L90),
-      set the node variables inside it, convert each `-e KEY=VALUE` to
-      `export KEY=VALUE`, and run only the `vllm serve` portion with the
-      checkpoint path mounted by Section 4.1.
+      If you already started a container using Section 4.1 of the deployment
+      tutorial, set the node variables inside it, convert each `-e KEY=VALUE`
+      to `export KEY=VALUE`, and run only the `vllm serve` portion with the
+      checkpoint path you mounted.
 
 guide_sections:
   ascend: |
     ## Mistral Large 4 on Ascend 950DT
 
     Support for Mistral Large 4 on Ascend is experimental and limited to 950DT products.
+    The [Ascend validation](https://github.com/vllm-project/vllm-ascend/pull/21014)
+    covers distributed serving and reports accuracy results for W8A8C8 (MXFP8).
     Both presets use eight 96 GB NPUs per node and the `quay.io/ascend/vllm-ascend:nightly-main-a5` image.
 
     ### Model weights

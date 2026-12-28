@@ -65,12 +65,10 @@ interfaces, and the service ports must not be blocked.
         -v /usr/local/sbin:/usr/local/sbin:ro \
         -v /usr/local/dcmi:/usr/local/dcmi:ro \
         -v /var/log/npu/:/usr/slog:ro \
-        -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json:ro \
         -v /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi:ro \
         -v /etc/hixlep:/etc/hixlep:ro \
         -v /etc/ascend_install.info:/etc/ascend_install.info:ro \
         -v /usr/bin/urma_admin:/usr/bin/urma_admin:ro \
-        -v /lib/route.conf:/lib/route.conf:ro \
         -v /etc/hccn.conf:/etc/hccn.conf:ro \
         -v "$MODEL_DIR:$MODEL_DIR" \
         "$IMAGE" \
@@ -196,6 +194,8 @@ vLLM Ascend revision.
 
     The MindIE Motor Coordinator listens on port `1999` and schedules requests across one Prefill endpoint and four Decode endpoints. `MooncakeConnectorV2` transfers the KV cache directly from Prefill to Decode.
 
+    Both Prefill and Decode set `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'` for [automatic UB endpoint discovery](../features/pd_disaggregation_mooncake_multi_node.md#950pr950dt-products-communication-configuration). This requires HIXL 9.1.0 or later.
+
     All nodes use the same Mistral Large 4 W8A8C8 (MXFP8) checkpoint and software build. Set the local IP, network interface and checkpoint path in each script.
 
     #### Prepare the DP Launcher {: #prepare-the-dp-launcher }
@@ -218,6 +218,7 @@ vLLM Ascend revision.
     MODEL_PATH="<YOUR_MODEL_PATH>"
 
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+    export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
     export HCCL_IF_IP="$LOCAL_IP"
     export GLOO_SOCKET_IFNAME="$NIC_NAME"
     export TP_SOCKET_IFNAME="$NIC_NAME"
@@ -302,6 +303,7 @@ vLLM Ascend revision.
     MODEL_PATH="<YOUR_MODEL_PATH>"
 
     export ASCEND_RT_VISIBLE_DEVICES="$1"
+    export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
     export HCCL_IF_IP="$LOCAL_IP"
     export GLOO_SOCKET_IFNAME="$NIC_NAME"
     export TP_SOCKET_IFNAME="$NIC_NAME"
