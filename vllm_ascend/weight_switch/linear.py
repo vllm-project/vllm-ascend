@@ -288,7 +288,10 @@ class WeightSwitchMixin:
         wrapped_params = 0
         for _, param in layer.named_parameters(recurse=False):
             shard_dim = getattr(param, dim_attr, None)
-            original_loader = getattr(param, "weight_loader", None)
+            # Replace only the partition step when a scheme adapts the checkpoint
+            # dtype before sharding. The outer loader must still see every shard.
+            loader_attr = "_shard_weight_loader" if hasattr(param, "_shard_weight_loader") else "weight_loader"
+            original_loader = getattr(param, loader_attr, None)
             if shard_dim is None:
                 continue
             if original_loader is None:
@@ -317,8 +320,9 @@ class WeightSwitchMixin:
                 and hasattr(param, "tp_rank")
             )
 
+            # Layerwise replay replaces the meta tensor by the argument name "param".
             def weight_loader(
-                target_param: torch.nn.Parameter,
+                param: torch.nn.Parameter,
                 loaded_weight: torch.Tensor,
                 *args: Any,
                 _original_loader=original_loader,
@@ -326,6 +330,7 @@ class WeightSwitchMixin:
                 _physical_shape=tuple(physical_shape),
                 **kwargs: Any,
             ) -> Any:
+                target_param = param
                 target_shard_dim = getattr(target_param, dim_attr, None)
                 if target_shard_dim is None:
                     return _original_loader(target_param, loaded_weight, *args, **kwargs)
@@ -379,7 +384,7 @@ class WeightSwitchMixin:
                 copy_weight_(param_data, loaded_weight)
                 return None
 
-            param.weight_loader = weight_loader
+            setattr(param, loader_attr, weight_loader)
             wrapped_params += 1
 
         if wrapped_params == 0:
