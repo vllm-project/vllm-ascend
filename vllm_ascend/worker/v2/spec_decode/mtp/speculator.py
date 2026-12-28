@@ -29,14 +29,17 @@ class AscendMTPSpeculator(AscendTargetDependentARSpeculator, MTPSpeculator):
     use_local_argmax_reduction: bool
 
     def _validate_local_argmax_reduction(self) -> None:
-        if (
-            not self.use_local_argmax_reduction
-            and getattr(self.model, "prefers_local_argmax_reduction", False)
-            and not lmhead_tp_enable()
-            and self.vllm_config.parallel_config.prefill_context_parallel_size == 1
-            and self.draft_vllm_config.parallel_config.tensor_parallel_size > 1
-            and self.speculative_config.draft_sample_method != "probabilistic"
-            and not self.enable_adaptive_verification
-        ):
-            self.use_local_argmax_reduction = True
+        if self.speculative_config.use_local_argmax_reduction is None:
+            if (
+                not self.use_local_argmax_reduction
+                and getattr(self.model, "prefers_local_argmax_reduction", False)
+                and not lmhead_tp_enable()
+                and self.vllm_config.parallel_config.prefill_context_parallel_size == 1
+                and self.draft_vllm_config.parallel_config.tensor_parallel_size > 1
+                and self.speculative_config.draft_sample_method != "probabilistic"
+                and not self.enable_adaptive_verification
+            ):
+                self.use_local_argmax_reduction = True
+            else:
+                self.use_local_argmax_reduction = bool(self.use_local_argmax_reduction)
         super()._validate_local_argmax_reduction()

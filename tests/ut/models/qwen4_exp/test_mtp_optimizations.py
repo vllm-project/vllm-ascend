@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -268,28 +269,34 @@ def test_mtp_entry_projection_collectives(monkeypatch, rank, fused, hc_sp):
 
 
 @pytest.mark.parametrize(
-    "opt_in,tp,pcp,head_tp,method,adaptive,expected",
+    "configured,opt_in,tp,pcp,head_tp,method,adaptive,expected",
     [
-        (True, 2, 1, False, "greedy", False, True),
-        (False, 2, 1, False, "greedy", False, False),
-        (True, 1, 1, False, "greedy", False, False),
-        (True, 2, 2, False, "greedy", False, False),
-        (True, 2, 1, True, "greedy", False, False),
-        (True, 2, 1, False, "probabilistic", False, False),
-        (True, 2, 1, False, "greedy", True, False),
+        (None, True, 2, 1, False, "greedy", False, True),
+        (False, True, 2, 1, False, "greedy", False, False),
+        (True, False, 1, 1, False, "greedy", False, True),
+        (None, False, 2, 1, False, "greedy", False, False),
+        (None, True, 1, 1, False, "greedy", False, False),
+        (None, True, 2, 2, False, "greedy", False, False),
+        (None, True, 2, 1, True, "greedy", False, False),
+        (None, True, 2, 1, False, "probabilistic", False, False),
+        (None, True, 2, 1, False, "greedy", True, False),
     ],
 )
 def test_mtp_auto_argmax_requires_model_capability_and_compatible_sampling(
-    monkeypatch, opt_in, tp, pcp, head_tp, method, adaptive, expected
+    monkeypatch, configured, opt_in, tp, pcp, head_tp, method, adaptive, expected
 ):
     from vllm_ascend.worker.v2.spec_decode.mtp import speculator
 
     spec = object.__new__(speculator.AscendMTPSpeculator)
-    spec.model = SimpleNamespace(prefers_local_argmax_reduction=True, get_top_tokens=Mock()) if opt_in else object()
-    spec.use_local_argmax_reduction = False
+    spec.model = (
+        SimpleNamespace(prefers_local_argmax_reduction=opt_in, get_top_tokens=Mock())
+        if opt_in or configured
+        else object()
+    )
+    spec.use_local_argmax_reduction = False if configured is None else configured
     spec.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp))
     spec.draft_vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(tensor_parallel_size=tp))
-    spec.speculative_config = SimpleNamespace(draft_sample_method=method)
+    spec.speculative_config = SimpleNamespace(draft_sample_method=method, use_local_argmax_reduction=configured)
     spec.enable_adaptive_verification = adaptive
     monkeypatch.setattr(speculator, "lmhead_tp_enable", lambda: head_tp)
     spec._validate_local_argmax_reduction()
@@ -384,25 +391,121 @@ def test_mtp_entry_all_to_all_matches_all_gather_plus_sp_shard(monkeypatch, tp_s
 
 
 def test_mtp_load_hook_preserves_entry_weights(monkeypatch):
-    from vllm_ascend.models.qwen4_exp import hc_fused, mtp
+    import torch_npu
+
+    from vllm_ascend import utils
+    from vllm_ascend.models.qwen4_exp import hc_fused, model, mtp
+
+    def _mock_npu_weight(dtype: torch.dtype) -> Any:
+        weight = Mock(spec=torch.Tensor, dtype=dtype, ndim=2, shape=(32, 32), is_meta=False)
+        weight.device = SimpleNamespace(type="npu")
+        weight.data = torch.empty((32, 32), dtype=dtype)
+        weight.detach.return_value.contiguous.return_value = weight
+        return weight
+
+    profile = SimpleNamespace(weight_layout_policy=utils.WeightLayoutPolicy.CONFIGURABLE)
+    monkeypatch.setattr(utils, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr(utils, "get_ascend_config", lambda: SimpleNamespace(weight_nz_mode=2))
+
+    nz_tensors: list[torch.Tensor] = []
+
+    def _get_npu_format(tensor: torch.Tensor) -> int:
+        if any(tensor is item for item in nz_tensors):
+            return utils.ACL_FORMAT_FRACTAL_NZ
+        return utils.ACL_FORMAT_FRACTAL_ND
+
+    def _npu_format_cast(tensor: torch.Tensor, acl_format: int) -> torch.Tensor:
+        converted = torch.empty((32, 32), dtype=tensor.dtype)
+        if acl_format == utils.ACL_FORMAT_FRACTAL_NZ:
+            nz_tensors.append(converted)
+        return converted
+
+    monkeypatch.setattr(torch_npu, "get_npu_format", _get_npu_format)
+    monkeypatch.setattr(torch_npu, "npu_format_cast", _npu_format_cast)
 
     wrapper = mtp.AscendQwen4ExpMTP.__new__(mtp.AscendQwen4ExpMTP)
     nn.Module.__init__(wrapper)
-    fc_embedding = nn.Linear(32, 32, bias=False, dtype=torch.float16)
-    fc_hidden = nn.Linear(32, 32, bias=False, dtype=torch.bfloat16)
-    wrapper.model = SimpleNamespace(fc_embedding=fc_embedding, fc_hidden=fc_hidden)
-    entry_weights = (fc_embedding.weight, fc_hidden.weight)
-    hooks = Mock()
-    monkeypatch.setattr(mtp.upstream_mtp.Qwen4ExpMTP, "process_weights_after_loading", hooks.parent, raising=False)
-    monkeypatch.setattr(hc_fused, "prepare_model_textgr_weights", hooks.hc)
-    monkeypatch.setattr(mtp, "_prepare_lm_head_nz", hooks.lm_head)
+    predictor: Any = nn.Module()
+    fc_embedding: Any = nn.Module()
+    fc_embedding.weight = _mock_npu_weight(torch.float16)
+    fc_hidden: Any = nn.Module()
+    fc_hidden.weight = _mock_npu_weight(torch.bfloat16)
+    textgr = hc_fused.AscendTextGatedResidual.__new__(hc_fused.AscendTextGatedResidual)
+    nn.Module.__init__(textgr)
+    textgr_hook = Mock()
+    textgr.prepare_textgr_weights = textgr_hook
+    textgr.prepare_textgr_nz_weights = Mock(return_value=False)
+    predictor.fc_embedding = fc_embedding
+    predictor.fc_hidden = fc_hidden
+    predictor.textgr = textgr
+    wrapper.model = predictor
+
+    head = model.ParallelLMHead.__new__(model.ParallelLMHead)
+    nn.Module.__init__(head)
+    head.quant_method = model.UnquantizedEmbeddingMethod()
+    head.weight = _mock_npu_weight(torch.bfloat16)
+    wrapper.lm_head = head
+
+    emb_nd_data = fc_embedding.weight.data
+    hid_nd_data = fc_hidden.weight.data
+    parent_hook = Mock()
+    monkeypatch.setattr(mtp.upstream_mtp.Qwen4ExpMTP, "process_weights_after_loading", parent_hook, raising=False)
 
     wrapper.process_weights_after_loading()
 
-    assert fc_embedding.weight is entry_weights[0]
-    assert fc_hidden.weight is entry_weights[1]
-    for hook in (hooks.parent, hooks.hc, hooks.lm_head):
-        hook.assert_called_once()
+    parent_hook.assert_called_once()
+    textgr_hook.assert_called_once()
+    assert torch_npu.get_npu_format(head.weight.data) == utils.ACL_FORMAT_FRACTAL_NZ
+    assert fc_embedding.weight.data is emb_nd_data
+    assert fc_hidden.weight.data is hid_nd_data
+    assert torch_npu.get_npu_format(fc_embedding.weight.data) == utils.ACL_FORMAT_FRACTAL_ND
+    assert torch_npu.get_npu_format(fc_hidden.weight.data) == utils.ACL_FORMAT_FRACTAL_ND
+
+
+def test_mtp_hc_forward_omits_aux_keyword_without_aux_taps(monkeypatch):
+    from vllm.forward_context import ForwardContext, override_forward_context
+
+    from vllm_ascend.models.qwen4_exp import model as qwen4_model
+
+    lib = torch.library.Library("vllm", "FRAGMENT")
+    if not torch._C._dispatch_has_kernel_for_dispatch_key("vllm::qwen4_exp_record_mtp_hidden", "CPU"):
+        lib.impl("qwen4_exp_record_mtp_hidden", qwen4_model._record_mtp_hidden, "CPU")
+
+    class StrictDecoderLayer(nn.Module):
+        def forward(
+            self,
+            hidden_states: torch.Tensor,
+            prev_block_output: torch.Tensor | None,
+            prev_injection: torch.Tensor | None,
+            positions: torch.Tensor,
+            *,
+            input_ids: torch.Tensor | None,
+            query_start_loc: torch.Tensor | None,
+            ngram_context: torch.Tensor | None,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            del prev_block_output, prev_injection, positions, input_ids, query_start_loc, ngram_context
+            return hidden_states + 1, hidden_states[:, :4], torch.ones((hidden_states.shape[0], 2))
+
+    monkeypatch.setattr(qwen4_model, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True))
+    m = qwen4_model.AscendQwen4ExpModel.__new__(qwen4_model.AscendQwen4ExpModel)
+    nn.Module.__init__(m)
+    m.config = SimpleNamespace(hc_count=2, hidden_size=4, num_hidden_layers=1)
+    m.use_hc_sequence_parallel = False
+    m.aux_hidden_state_layers = ()
+    m._aux_hidden_state_source = "hc_mix"
+    m.start_layer = 0
+    m.end_layer = 1
+    m.layers = nn.ModuleList([StrictDecoderLayer()])
+    m.hyper_connection_mixer = SimpleNamespace(combine_and_mix=lambda h, b, injection: (h + 2, b + 3, injection))
+    m._mtp_hidden_buffer = torch.zeros((4, 8), dtype=torch.float32)
+    m._mtp_buffer_name = "model.mtp_hidden_buffer"
+
+    context = ForwardContext(no_compile_layers={m._mtp_buffer_name: m}, attn_metadata={}, slot_mapping={})
+    with override_forward_context(context):
+        out = m.forward(input_ids=None, positions=torch.arange(2), inputs_embeds=torch.ones((2, 4)))
+
+    assert torch.equal(out, torch.full((2, 4), 5.0))
+    assert torch.equal(m._mtp_hidden_buffer[:2], torch.full((2, 8), 4.0))
 
 
 def test_target_model_can_fuse_vocab_embedding(monkeypatch) -> None:

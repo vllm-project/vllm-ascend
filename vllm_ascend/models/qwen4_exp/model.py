@@ -596,21 +596,28 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         for layer_idx, layer in islice(enumerate(self.layers), self.start_layer, self.end_layer):
             last_layer = layer
             capture_here = use_hc_mix and layer_idx in self.aux_hidden_state_layers
-            layer_out = layer(
-                hidden_states=hidden_states,
-                prev_block_output=block_output,
-                prev_injection=injection,
-                positions=positions,
-                input_ids=input_ids,
-                query_start_loc=query_start_loc,
-                ngram_context=ngram_context,
-                return_aux_hidden_state=capture_here,
-            )
             if capture_here:
-                hidden_states, block_output, injection, aux_state = layer_out
+                hidden_states, block_output, injection, aux_state = layer(
+                    hidden_states=hidden_states,
+                    prev_block_output=block_output,
+                    prev_injection=injection,
+                    positions=positions,
+                    input_ids=input_ids,
+                    query_start_loc=query_start_loc,
+                    ngram_context=ngram_context,
+                    return_aux_hidden_state=True,
+                )
                 aux_hidden_states.append(aux_state)
             else:
-                hidden_states, block_output, injection = layer_out
+                hidden_states, block_output, injection = layer(
+                    hidden_states=hidden_states,
+                    prev_block_output=block_output,
+                    prev_injection=injection,
+                    positions=positions,
+                    input_ids=input_ids,
+                    query_start_loc=query_start_loc,
+                    ngram_context=ngram_context,
+                )
             if deepstack_input_embeds is not None and layer_idx < len(deepstack_input_embeds):
                 deepstack_embed = deepstack_input_embeds[f"deepstack_input_embeds_{layer_idx}"]
                 if self.use_hc_sequence_parallel:
