@@ -117,7 +117,7 @@ class DFlyLayer(nn.Module):
 
 class DFlyFusion(HYV4DFlyFusion):
     def forward(self, anchor: torch.Tensor, hidden: torch.Tensor) -> torch.Tensor:
-        if vllm_version_is("0.35.0"):
+        if vllm_version_is("0.36.0"):
             fused, _ = self.eh_proj(dual_rms_concat(anchor, hidden, self.enorm, self.hnorm))
             return gated_residual(anchor, fused, self.gate)
         anchors = anchor[:, 0]
@@ -145,7 +145,7 @@ class FlashDFlyDraft(nn.Module):
 
     def __init__(self, vllm_config: VllmConfig) -> None:
         super().__init__()
-        if not vllm_version_is("0.35.0"):
+        if not vllm_version_is("0.36.0"):
             # Main's HYV4DFlyQueryModel.__init__ checks this attribute.
             self.logit_correction: nn.Module | None = None
         self._vllm_config = vllm_config
@@ -183,7 +183,7 @@ class FlashDFlyDraft(nn.Module):
 
     def create_query_model(self, target, draft_tokens, sample_fn, confidence=None):
         adapter = FlashDFlyQueryAdapter(self, target)
-        if vllm_version_is("0.35.0"):
+        if vllm_version_is("0.36.0"):
             return HYV4DFlyQueryModel(adapter, draft_tokens, sample_fn)
         num_speculative_steps = self.query_width - (0 if self.sample_from_anchor else 1)
         return HYV4DFlyQueryModel(adapter, draft_tokens, sample_fn, num_speculative_steps)
@@ -216,7 +216,7 @@ class FlashDFlyDraft(nn.Module):
 
     @staticmethod
     def is_unused_checkpoint_weight(name: str) -> bool:
-        if vllm_version_is("0.35.0"):
+        if vllm_version_is("0.36.0"):
             return HYV4DFlyForCausalLM.is_unused_checkpoint_weight(name)
         if not name.startswith(CHECKPOINT_PREFIX):
             return True
