@@ -14,6 +14,10 @@ Synthetic model sources share the seeding scheme and tensor sampler:
     because Transformers has no ``deepseek_v41`` to enumerate; see the class
     docstring and ``_dsv41_fetch_header``.
 
+``MXFPWeightSource``
+    Exports selected random projections as ModelSlim W8A8-MXFP8 weights and
+    E8M0 scales for the HCCL and IPC senders and the startup checkpoint.
+
 ``Step5WeightSource``
     Generates the Step5 VL tensors from the reduced model configuration.
 """
@@ -28,9 +32,11 @@ import shutil
 import struct
 import sys
 import tempfile
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ProcessPoolExecutor
+from copy import copy
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from functools import cache, cached_property
 from importlib import import_module
 from pathlib import Path
@@ -282,7 +288,10 @@ class FixedRandomWeightSource(WeightSource):
             persistent_state_names = set()
         else:
             with torch.device("meta"):
-                meta_model = AutoModelForCausalLM.from_config(meta_config, trust_remote_code=case.trust_remote_code)
+                if case.meta_model_builder is not None:
+                    meta_model = case.meta_model_builder(meta_config)
+                else:
+                    meta_model = AutoModelForCausalLM.from_config(meta_config, trust_remote_code=case.trust_remote_code)
             named_shapes = ((name, tuple(param.shape)) for name, param in meta_model.named_parameters())
             named_buffers = meta_model.named_buffers()
             persistent_state_names = set(meta_model.state_dict())
@@ -329,7 +338,7 @@ class FixedRandomWeightSource(WeightSource):
         assert parameters, f"{case.id}: reduced meta model contains no parameters"
         names = [name for name, _, _ in parameters]
         assert len(set(names)) == len(names), f"{case.id}: generated checkpoint parameter names are not unique"
-        self._parameters = parameters
+        self._metadata = [ParamMeta(name, dtype, shape) for name, shape, dtype in parameters]
         self._device = device
         self.seed = seed
         # Keep the two checkpoint namespaces separate. A draft session sends
@@ -378,12 +387,12 @@ class FixedRandomWeightSource(WeightSource):
 
     @cached_property
     def metadata(self) -> list[ParamMeta]:
-        return [ParamMeta(name, dtype, shape) for name, shape, dtype in self._parameters]
+        return self._metadata
 
     def __iter__(self):
         with torch.no_grad():
-            for name, shape, dtype in self._parameters:
-                yield name, self._make_tensor(name, shape, dtype)
+            for meta in self.metadata:
+                yield meta.name, self._make_tensor(meta.name, meta.shape, meta.dtype)
 
     def iter_full(self) -> Iterator[tuple[str, torch.Tensor]]:
         """vLLM drives updates through `iter_full()`."""
@@ -478,6 +487,135 @@ class Qwen38WeightSource(FixedRandomWeightSource):
         return values
 
 
+MX_GROUP_SIZE = 32
+
+
+def _mxfp8_dynamic_quant(tensor: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize along the input dimension to FP8, one E8M0 scale per group."""
+    import torch_npu
+
+    return torch_npu.npu_dynamic_mx_quant(tensor, axis=-1, dst_type=torch.float8_e4m3fn)
+
+
+@dataclass(frozen=True)
+class MXQuantScheme:
+    """Keep the ModelSlim recipe, transfer metadata and sender quantizer in sync."""
+
+    quant_type: str
+    """ModelSlim quantization type used for the selected projections."""
+
+    weight_dtype: torch.dtype
+    """Storage dtype of the exported weight tensor."""
+
+    weight_pack_factor: int
+    """Weight elements stored per element of ``weight_dtype``."""
+
+    quantize: Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]]
+    """Quantize one BF16 projection into ``(packed weight, E8M0 scales)``."""
+
+
+MXFP8_SCHEME = MXQuantScheme(
+    quant_type="W8A8_MXFP8",
+    weight_dtype=torch.float8_e4m3fn,
+    weight_pack_factor=1,
+    quantize=_mxfp8_dynamic_quant,
+)
+
+
+class MXFPWeightSource(WeightSource):
+    """Simulate a trainer exporting BF16 master weights as MX weights/scales.
+
+    The case selects the export scheme. The same iterator writes the
+    fresh-load checkpoint and supplies the HCCL and IPC trainers.
+    """
+
+    def __init__(
+        self,
+        case: WeightUpdateModelCase,
+        device: torch.device,
+        *,
+        seed: int = FIXED_WEIGHT_SEED,
+        scheme: MXQuantScheme = MXFP8_SCHEME,
+    ) -> None:
+        self._case = case
+        self.case_id = case.id
+        self.seed = seed
+        self._scheme = scheme
+        self._bf16 = FixedRandomWeightSource(case, device, seed=seed)
+        self.quantized_weights: set[str] = set()
+        if not case.quantized_modules:
+            raise ValueError(f"{case.id}: specify the checkpoint modules to quantize")
+        for pattern in case.quantized_modules:
+            matches = [p for p in self._bf16.metadata if fnmatchcase(p.name, f"{pattern}.weight")]
+            if not matches:
+                raise ValueError(f"{case.id}: no checkpoint weights matched {pattern!r}")
+            for param in matches:
+                if len(param.shape) != 2:
+                    raise ValueError(f"{case.id}: expected a projection matrix for {param.name}, got {param.shape}")
+                self.quantized_weights.add(param.name)
+
+    @cached_property
+    def metadata(self) -> list[ParamMeta]:
+        result = []
+        for param in self._bf16.metadata:
+            name, shape = param.name, param.shape
+            if name not in self.quantized_weights:
+                result.append(param)
+                continue
+            if shape[-1] % self._scheme.weight_pack_factor:
+                raise ValueError(f"{name}: input dimension is not divisible by {self._scheme.weight_pack_factor}")
+            groups = math.ceil(shape[-1] / MX_GROUP_SIZE)
+            weight_shape = (*shape[:-1], shape[-1] // self._scheme.weight_pack_factor)
+            result.append(ParamMeta(name, self._scheme.weight_dtype, weight_shape))
+            result.append(ParamMeta(name + "_scale", torch.uint8, (*shape[:-1], groups)))
+        return result
+
+    def __iter__(self) -> Iterator[tuple[str, torch.Tensor]]:
+        # IPC can shallow-copy the exporter for B. Keep each iterator's seed independent.
+        source = copy(self._bf16)
+        source.seed = self.seed
+        with torch.no_grad():
+            for name, tensor in source.iter_full():
+                if name not in self.quantized_weights:
+                    yield name, tensor
+                    continue
+                weight, scale = self._scheme.quantize(tensor.to(torch.bfloat16).contiguous())
+                groups = math.ceil(tensor.shape[-1] / MX_GROUP_SIZE)
+                shape = (*tensor.shape[:-1], tensor.shape[-1] // self._scheme.weight_pack_factor)
+                yield name, weight.view(self._scheme.weight_dtype).reshape(shape).contiguous()
+                yield name + "_scale", scale.view(torch.uint8).flatten(-2, -1)[..., :groups].contiguous()
+
+    def iter_full(self) -> Iterator[tuple[str, torch.Tensor]]:
+        return iter(self)
+
+    def write_model_config(self, directory: str | Path) -> None:
+        """Use the same inline quantization config for cold and dummy startup."""
+        target = Path(directory)
+        target.mkdir(parents=True, exist_ok=True)
+        asset_dir = _resolve_checkpoint_asset_dir(self._case.model)
+        config = json.loads((asset_dir / "config.json").read_text(encoding="utf-8"))
+        # The Ascend loader also needs explicit FLOAT entries for unquantized fused shards.
+        config["quantization_config"] = {
+            "quant_method": "ascend",
+            "model_quant_type": self._scheme.quant_type,
+            "group_size": MX_GROUP_SIZE,
+            **{
+                p.name: self._scheme.quant_type if p.name in self.quantized_weights else "FLOAT"
+                for p in self._bf16.metadata
+                if p.name.endswith(".weight")
+            },
+        }
+        (target / "config.json").write_text(json.dumps(config), encoding="utf-8")
+
+    def write_checkpoint(self, directory: str | Path) -> None:
+        from safetensors.torch import save_file
+
+        target = Path(directory)
+        self.write_model_config(target)
+        state = {name: tensor.detach().cpu().contiguous() for name, tensor in self}
+        save_file(state, str(target / "model.safetensors"), metadata={"format": "pt"})
+
+
 # ---------------------------------------------------------------------------
 # DeepSeek-V4.1: geometry from the published checkpoint's safetensors headers
 # ---------------------------------------------------------------------------
@@ -487,8 +625,7 @@ class Qwen38WeightSource(FixedRandomWeightSource):
 # then the public mirror, then huggingface.co.
 _DSV41_HEADER_CACHE = Path(os.environ.get("DSV41_HEADER_CACHE", "/tmp/dsv41_safetensors_headers"))
 _DSV41_HF_REPO = os.environ.get("DSV41_HF_REPO", "deepseek-ai/DeepSeek-V4.1-Flash")
-# The layout comes from the V4.1 export the cluster already synced, resolved the way
-# `kv_pool/test_deepseek_v41_flash_kv_pool_ab_a2.py` resolves its model: a local
+# The layout comes from the V4.1 export the cluster already synced: a local
 # directory (DSV41_HF_REPO pointing at one, or the shared export), else the released
 # ModelScope id (whose snapshot the runner caches offline), else the published repo.
 # The export is quantized; only its index and shard headers are read - the payload is
@@ -541,15 +678,6 @@ _DSV41_GATE_TENSOR = re.compile(r"^layers\.\d+\.ffn\.gate\.(weight|bias|bias_vl)
 _DSV41_LAYER_INDEX = re.compile(r"^layers\.(\d+)\.")
 _DSV41_VISION_BLOCK = re.compile(r"^vision\.blocks\.(\d+)\.")
 _DSV41_ENGRAM_EMBED = re.compile(r"^layers\.(\d+)\.engram\.embed\.weight$")
-
-
-@dataclass(frozen=True)
-class TensorSpec:
-    """One payload tensor: checkpoint-facing name, torch dtype, logical shape."""
-
-    name: str
-    dtype: torch.dtype
-    shape: tuple[int, ...]
 
 
 def _modelscope_cache_dirs(model: str) -> list[Path]:
@@ -862,7 +990,7 @@ class DeepseekV41WeightSource(WeightSource):
         self._num_vision_blocks = int(
             _read_model_config(case.model).get("vision_config", {}).get("num_hidden_layers", 2)
         )
-        self._specs = self._read_layout()
+        self._metadata = self._read_layout()
 
     # -- layout -------------------------------------------------------------
 
@@ -938,7 +1066,7 @@ class DeepseekV41WeightSource(WeightSource):
             return _DSV41_TORCH_DTYPES[dtype], (self._num_experts, *shape[1:])
         return _DSV41_TORCH_DTYPES[dtype], shape
 
-    def _read_layout(self) -> list[TensorSpec]:
+    def _read_layout(self) -> list[ParamMeta]:
         model = _dsv41_layout_model()
         weight_map = _dsv41_fetch_weight_map(model)
         # ``weight_offset``/``scale_bias`` belong to an Ascend quantized export; the
@@ -953,13 +1081,13 @@ class DeepseekV41WeightSource(WeightSource):
         for name, shard in weight_map.items():
             if self._in_reduced_lane(name):
                 needed.setdefault(shard, set()).add(name)
-        specs: list[TensorSpec] = []
+        specs: list[ParamMeta] = []
         for shard, names in sorted(needed.items()):
             for name, entry in _dsv41_fetch_header(shard, model).items():
                 if name not in names:
                     continue
                 dtype, shape = self._payload_spec(name, entry["dtype"], tuple(entry["shape"]), dense_quant)
-                specs.append(TensorSpec(name, dtype, shape))
+                specs.append(ParamMeta(name, dtype, shape))
         specs.sort(key=lambda spec: spec.name)
         assert specs, (
             f"{self._case.id}: no tensors survived the reduced filter "
@@ -974,9 +1102,9 @@ class DeepseekV41WeightSource(WeightSource):
     # and never change. Same contract as ``FixedRandomWeightSource``.
     @cached_property
     def metadata(self) -> list[ParamMeta]:
-        return [ParamMeta(spec.name, spec.dtype, spec.shape) for spec in self._specs]
+        return self._metadata
 
-    def _make_tensor(self, spec: TensorSpec) -> torch.Tensor:
+    def _make_tensor(self, spec: ParamMeta) -> torch.Tensor:
         return _sampled_tensor(
             spec.name,
             spec.shape,
@@ -991,7 +1119,7 @@ class DeepseekV41WeightSource(WeightSource):
 
     def __iter__(self) -> Iterator[tuple[str, torch.Tensor]]:
         with torch.no_grad():
-            for spec in self._specs:
+            for spec in self.metadata:
                 yield spec.name, self._make_tensor(spec)
 
     def iter_full(self) -> Iterator[tuple[str, torch.Tensor]]:
@@ -1001,9 +1129,6 @@ class DeepseekV41WeightSource(WeightSource):
     @property
     def case_id(self) -> str:
         return self._case.id
-
-    def max_tensor_bytes(self) -> int:
-        return max(int(torch.tensor(spec.shape).prod()) * spec.dtype.itemsize for spec in self._specs)
 
     def write_checkpoint(self, directory: str | Path) -> None:
         """Materialise this source's payload as a normally-loadable checkpoint.
@@ -1075,13 +1200,13 @@ class Step5WeightSource(WeightSource):
         # Isolate the reference implementation's absolute sibling imports from the trainer.
         with ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn")) as pool:
             metadata = pool.submit(_step5_meta_layout, backbone_dir, self.config).result()
-        self.specs = [TensorSpec(name, getattr(torch, dtype), tuple(shape)) for name, shape, dtype in metadata]
+        self._metadata = [ParamMeta(name, getattr(torch, dtype), tuple(shape)) for name, shape, dtype in metadata]
 
     @cached_property
     def metadata(self) -> list[ParamMeta]:
-        return [ParamMeta(spec.name, spec.dtype, spec.shape) for spec in self.specs]
+        return self._metadata
 
-    def _make_tensor(self, spec: TensorSpec) -> torch.Tensor:
+    def _make_tensor(self, spec: ParamMeta) -> torch.Tensor:
         cpu = torch.device("cpu")
         for suffix, value in ((".gamma", 0.1), (".ssmax_s", 1.0), (".bias", 0.0)):
             if spec.name.endswith(suffix):
@@ -1099,7 +1224,7 @@ class Step5WeightSource(WeightSource):
         )
 
     def _cpu_tensors(self) -> Iterator[tuple[str, torch.Tensor]]:
-        for spec in self.specs:
+        for spec in self.metadata:
             yield spec.name, self._make_tensor(spec)
 
     def iter_full(self) -> Iterator[tuple[str, torch.Tensor]]:
@@ -1130,15 +1255,24 @@ def packed_buffer_size_for(source: WeightSource) -> int:
 def make_weight_source(case: WeightUpdateModelCase, device: torch.device) -> WeightSource:
     """Build the payload source a case declares, or the default random one.
 
-    Cases whose architecture Transformers can enumerate use
-    ``FixedRandomWeightSource``. DeepSeek-V4.1 cannot - ``AutoConfig`` raises
-    ``KeyError: 'deepseek_v41'`` - so it names the header-driven source that
-    lives in this module too. ``packed_buffer_size_for`` works on either, because
-    both answer ``metadata()`` with the same ``ParamMeta``.
+    All sources expose an ordered list of ``ParamMeta`` objects through the
+    ``metadata`` property, so ``packed_buffer_size_for`` works across layouts.
     """
     if case.weight_source_factory is not None:
         return case.weight_source_factory(case, device)
     return FixedRandomWeightSource(case, device)
+
+
+@contextlib.contextmanager
+def dummy_startup_config(source: WeightSource) -> Iterator[str | None]:
+    """Expose any extra loader configuration without generating checkpoint tensors."""
+    write_config = getattr(source, "write_model_config", None)
+    if write_config is None:
+        yield None
+        return
+    with tempfile.TemporaryDirectory(prefix=f"dummy-{source.case_id}-") as directory:
+        write_config(directory)
+        yield directory
 
 
 @contextlib.contextmanager

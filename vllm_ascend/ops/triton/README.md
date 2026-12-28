@@ -85,7 +85,6 @@ calls shared normalization, activation and attention-gate operators directly.
 | [mistral/mla_q.py](mistral/mla_q.py) | Mistral MLA query preparation; [operator document](docs/mistral_mla_q.md) |
 | [mistral/mla_k_rope.py](mistral/mla_k_rope.py) | Mistral MLA key RoPE; [operator document](docs/mistral_mla_k_rope.md) |
 | [mistral/indexer_q.py](mistral/indexer_q.py) | Mistral Indexer query/weight preparation; [operator document](docs/mistral_indexer_q.md) |
-| [hy_v4_flash/compact_draft_c8_rows.py](hy_v4_flash/compact_draft_c8_rows.py) | HY4 DFly; [operator contract](docs/hy4_compact_draft_c8_rows.md) |
 | [hy_v4_flash/build_dfly_reuse_indices.py](hy_v4_flash/build_dfly_reuse_indices.py) | HY4 DFly; [operator contract](docs/hy4_build_dfly_reuse_indices.md) |
 | [hy_v4_flash/gated_residual.py](hy_v4_flash/gated_residual.py) | HY4 DFly; [operator contract](docs/hy4_gated_residual.md) |
 | [activation/swiglu_quant.py](activation/swiglu_quant.py) | Activation/quantization |
@@ -132,7 +131,7 @@ calls shared normalization, activation and attention-gate operators directly.
 | [fused_gdn_gating.py](fused_gdn_gating.py) | Model/attention primitive or shared utility |
 | [gdn/gdn_recoverssm_commit.py](gdn/gdn_recoverssm_commit.py) | GDN RecoverSSM commit. [Operator documentation](docs/gdn_recoverssm_commit.md) |
 | [gdn/gdn_recoverssm_verify.py](gdn/gdn_recoverssm_verify.py) | GDN RecoverSSM verify. [Operator documentation](docs/gdn_recoverssm_verify.md) |
-| [glm5_next_cann_keypool.py](glm5_next_cann_keypool.py) | Model/attention primitive or shared utility |
+| [glm5_next_cann_keypool.py](glm5_next_cann_keypool.py) | GLM-5.3-Flash pooled-indexer metadata, cache updates and index packing. [Operator documentation](docs/glm5_next_cann_keypool.md). |
 | [pad_rows.py](pad_rows.py) | [Row padding and cropping](docs/pad_rows.md) |
 | [kda/chunk_delta_h.py](kda/chunk_delta_h.py) | KDA computation |
 | [kda/chunked_verify.py](kda/chunked_verify.py) | GLM KDA RecoverSSM chunked verification. [Operator documentation](docs/kda_chunked_verify.md) |
@@ -147,7 +146,7 @@ calls shared normalization, activation and attention-gate operators directly.
 | [kda/recoverssm.py](kda/recoverssm.py) | KDA RecoverSSM operators and commit context; [operator documentation](docs/kda_recoverssm.md) |
 | [kda/solve_tril.py](kda/solve_tril.py) | KDA computation |
 | [kda/utils.py](kda/utils.py) | KDA computation |
-| [hisparse.py](hisparse.py) | HiSparse mapped-Host refill, Resident gather, KV packing and invalidation; see [operator documentation](docs/hisparse.md). |
+| [hisparse.py](hisparse.py) | HiSparse mapped-Host refill, URMA descriptor generation, Resident gather, KV packing and invalidation; see [operator documentation](docs/hisparse.md). |
 | [layernorm_gated.py](layernorm_gated.py) | Model/attention primitive or shared utility |
 | [linearnorm/fused_eh_norm.py](linearnorm/fused_eh_norm.py) | Normalization/rotary fusion |
 | [linearnorm/qsa_rmsnorm_mrope.py](linearnorm/qsa_rmsnorm_mrope.py) | Model/attention primitive or shared utility |

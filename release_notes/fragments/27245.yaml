@@ -1,0 +1,4 @@
+pr: 27245
+entries:
+  - category: bugfix
+    text: Fixed incorrect attention outputs when causal sliding-window FIA included one extra key beyond the configured window during prefill or decode.

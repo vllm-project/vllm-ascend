@@ -10,6 +10,7 @@ import regex as re
 import torch
 from vllm.config import ParallelConfig
 from vllm.logger import logger
+from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
     QOS_DEFAULT,
@@ -44,7 +45,7 @@ _ZERO_SIZE = re.compile(r"(?:0+(?:\.0*)?|\.0+)\s*(?:b|[kmgt]b?)?", re.IGNORECASE
 _PCP_DCP_KEY_NAMESPACE = "memcache-cp-v2"
 
 
-def _cp_layout_namespace(vllm_config: Any, kv_cache_config: Any, block_sizes: list[int]) -> str:
+def _cp_layout_namespace(vllm_config: Any, kv_cache_config: KVCacheConfig, block_sizes: list[int]) -> str:
     digest = layerwise_cp_layout_digest(vllm_config, kv_cache_config, block_sizes)
     return f"{_PCP_DCP_KEY_NAMESPACE}:{digest}"
 
@@ -70,6 +71,20 @@ def read_memcache_local_settings(*keys: str, reject_duplicates: bool = True) -> 
             if not reject_duplicates and len(settings) == len(keys):
                 break
     return settings
+
+
+def memcache_meta_prefetch_configured() -> bool:
+    if not (path := os.getenv("MMC_META_CONFIG_PATH")):
+        return False
+    try:
+        with open(path, encoding="utf-8") as config:
+            for line in config:
+                key, _, value = line.partition("=")
+                if key.strip() == "ock.mmc.storage.prefetch.enabled":
+                    return value.split("#", 1)[0].strip().lower() == "true"
+    except OSError:
+        return False
+    return False
 
 
 def validate_standalone_memcache_worker_config() -> None:
@@ -100,15 +115,6 @@ def _get_memcache_protocol(*, reject_duplicates: bool = False) -> str | None:
     return read_memcache_local_settings(_MEMCACHE_PROTOCOL_KEY, reject_duplicates=reject_duplicates).get(
         _MEMCACHE_PROTOCOL_KEY
     )
-
-
-def require_hisparse_host_tcp() -> None:
-    protocol = _get_memcache_protocol(reject_duplicates=True)
-    if protocol != "host_tcp":
-        raise ValueError(
-            f"HiSparse with AscendStore requires {_MEMCACHE_PROTOCOL_KEY}=host_tcp "
-            f"in MMC_LOCAL_CONFIG_PATH, got {protocol!r}."
-        )
 
 
 MEMCACHE_THREAD_START_WAIT_S = 0.1
@@ -303,13 +309,14 @@ def _call_with_session_placement(session_ids: list[str], func: Callable[..., Any
 
 class MemcacheBackend(Backend):
     layerwise_data_plane = "gva"
+    resident_only = False
 
     @classmethod
     def bind_layerwise_keys(
         cls,
         *,
         vllm_config: Any,
-        kv_cache_config: Any,
+        kv_cache_config: KVCacheConfig,
         model_name: str,
         use_hybrid: bool,
         grouped_block_size: list[int],
@@ -326,9 +333,9 @@ class MemcacheBackend(Backend):
         # of the shared-region layout used by standalone TP+DCP. Recurrent
         # states already have separate PCP head-shard keys, not DCP token shards.
         separate_dcp_shards = parallel.tensor_parallel_size == 1 and pcp_size == dcp_size and dcp_size > 1
-        groups = kv_cache_config.kv_cache_groups if kv_cache_config is not None else None
+        groups = kv_cache_config.kv_cache_groups
         raw_block_sizes = infer_group_block_sizes(1, groups)
-        corrected_state_spans = groups is not None and infer_group_block_sizes(1, groups, dcp_size=dcp_size) != [
+        corrected_state_spans = infer_group_block_sizes(1, groups, dcp_size=dcp_size) != [
             size * dcp_size for size in raw_block_sizes
         ]
         namespace = (
@@ -476,10 +483,20 @@ class MemcacheBackend(Backend):
         torch.npu.set_device(self.device_id)
 
     strict_get_results = True
+    # Only workers have the runtime topology and local MemCache protocol.
+    hisparse_validation_worker_only = True
 
     @classmethod
     def validate_hisparse_colocated_config(cls) -> None:
-        require_hisparse_host_tcp()
+        from vllm.distributed.parallel_state import get_node_count
+
+        protocol = _get_memcache_protocol(reject_duplicates=True)
+        allowed = ("host_tcp", "device_sdma", "device_urma") if get_node_count() > 1 else ("host_tcp",)
+        if protocol not in allowed:
+            raise ValueError(
+                f"HiSparse with AscendStore requires {_MEMCACHE_PROTOCOL_KEY}={' or '.join(allowed)} "
+                f"in MMC_LOCAL_CONFIG_PATH, got {protocol!r}."
+            )
 
     def _get_registered(
         self, keys: list[str], addrs: list[list[int]], sizes: list[list[int]], *, memory_location: MemoryLocation
@@ -590,7 +607,9 @@ class MemcacheBackend(Backend):
             )
             return []
         assert self.store is not None
-        # The default layerwise query waits for SSD-to-DRAM rewarm.
+        # Only the prefetch scheduler skips synchronous SSD rewarming.
+        if self.resident_only:
+            return self.store.batch_get_key_info(keys, 0)
         return self.store.batch_get_key_info(keys)
 
     def batch_get_into_buffers(

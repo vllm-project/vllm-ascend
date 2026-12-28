@@ -48,7 +48,7 @@ class AscendDFlyTargetReuse:
         self.unique_index_layers = tuple(dict.fromkeys(self.index_layers))
         self.snapshots = torch.empty(
             (len(self.unique_index_layers), max_num_tokens, draft.config.target_index_topk),
-            dtype=torch.int64,
+            dtype=torch.int32,
             device=device,
         )
         slots = {source: index for index, source in enumerate(self.unique_index_layers)}
