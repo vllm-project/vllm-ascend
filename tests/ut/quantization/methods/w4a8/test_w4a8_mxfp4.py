@@ -467,6 +467,65 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
                 self.scheme.process_weights_after_loading(layer)
                 self.assertEqual(self.mock_nz_npu.npu_format_cast.call_count, 2 * self.num_experts)
 
+    def test_mc2_getter_refreshes_each_expert_list_independently(self):
+        self.scheme.use_expert_weight_list = True
+        layer = torch.nn.Module()
+        fields = {
+            "w13_weight_list": "w1",
+            "w13_weight_scale_list": "w1_scale",
+            "w2_weight_scale_list": "w2_scale",
+        }
+        for field in (*fields, "w2_weight_list"):
+            setattr(layer, field, [torch.zeros(8, dtype=torch.uint8)])
+        with patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4._EXTRA_CTX") as context:
+            context.use_mega_moe = True
+            layer.w13_weight_list[0].data = torch.ones(8, dtype=torch.uint8)
+            before = self.scheme.get_fused_mc2_weights(layer)
+            self.assertEqual(before.w1[0].data_ptr(), layer.w13_weight_list[0].data_ptr())
+            for field, name in fields.items():
+                with self.subTest(field=field):
+                    replacement = torch.full((8,), 7, dtype=torch.uint8)
+                    setattr(layer, field, [replacement])
+                    after = self.scheme.get_fused_mc2_weights(layer)
+                    self.assertIs(after.w2, layer.w2_weight_list)
+                    self.assertEqual(getattr(after, name)[0].data_ptr(), replacement.data_ptr())
+                    for other in fields.values():
+                        if other != name:
+                            self.assertIs(getattr(after, other), getattr(before, other))
+                    before = after
+
+    def test_mc2_views_bypass_cache_during_compilation(self):
+        layer = torch.nn.Module()
+        layer.scales = [torch.zeros(8, dtype=torch.uint8)]
+
+        def read():
+            return self.scheme._megamoe_views(layer, "scales", torch.float8_e8m0fnu)
+
+        cached = read()
+        with patch("torch.compiler.is_compiling", return_value=True):
+            compiled = read()
+            self.assertIsNot(compiled, cached)
+            self.assertIsNot(compiled[0], cached[0])
+        self.assertIs(read(), cached)
+
+    def test_mc2_views_follow_slot_replacement_and_inplace_updates(self):
+        layer = torch.nn.Module()
+        layer.scales = [torch.zeros(8, dtype=torch.uint8) for _ in range(2)]
+
+        def read():
+            return self.scheme._megamoe_views(layer, "scales", torch.float8_e8m0fnu)
+
+        first = read()
+        layer.scales[0].fill_(127)
+        self.assertIs(first, read())
+        self.assertTrue((first[0].view(torch.uint8) == 127).all())
+        layer.scales[1] = torch.full_like(layer.scales[1], 9)
+        second = read()
+        self.assertIsNot(first, second)
+        self.assertEqual(second[1].data_ptr(), layer.scales[1].data_ptr())
+        layer.scales[0].data = torch.full_like(layer.scales[0], 3)
+        self.assertEqual(read()[0].data_ptr(), layer.scales[0].data_ptr())
+
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.get_current_vllm_config")
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.use_cann_megamoe", return_value=False)
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.torch_npu")

@@ -20,7 +20,7 @@
   3. Load the temporal, height, and width cosine/sine cache rows contiguously.
   4. Select the required MRoPE axis in registers with `tl.where`.
   5. Slice both rotary halves from the normalized BF16 tile, preserving the BF16 rounding of each product and sum/difference. Insert the rotated halves and store the completed tile once; non-rotary lanes retain the normalized values.
-- **Supported modes**: Atlas A3 and 950DT (A5) Qwen3.8-Next inference, covering the model-shaped prefill and decode inputs below.
+- **Supported modes**: Atlas A2, Atlas A3 and 950DT (A5) QSA inference, covering the model-shaped prefill and decode inputs below.
 
 ## Parameters
 
@@ -100,7 +100,7 @@ non-contiguous query rows, strided positions and Norm weights, position clamping
 and NPUGraph replay after updating positions. The compressed-key fallback test
 compares the published cache against a PyTorch reference using the same logical
 strided weights, and against the contiguous fused-compression path, with and
-without the position ring. The A3 device regressions cover strided weights, cache publication and graph
+without the position ring. The A2 and A3 device regressions cover strided weights, cache publication and graph
 replay. The reference test also covers padded head tiles (three heads) and
 multiple head tiles (eight heads).
 

@@ -66,7 +66,7 @@ jobs:
     if: >-
       ${{ !startsWith(github.event.workflow_run.display_title, 'E2E (ignored label): ') &&
         contains(fromJSON('["success", "failure"]'), github.event.workflow_run.conclusion) }}
-    runs-on: linux-amd64-cpu-1-hk
+    runs-on: linux-cpu-1
     steps:
       - name: Download gate result artifact
         # May legitimately not exist: a "CI Gate Refresh" run that concluded
@@ -396,13 +396,11 @@ jobs:
                   warned_at = datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M UTC+8")
                   warning = (
                       f"{marker}\n"
-                      f"*Last updated: {warned_at} for commit "
-                      f"`{head_sha[:7]}`.*\n\n"
-                      "**Warning: the ci-gate could not read the PR labels.** The "
-                      "`nightly-failure` gate was not enforced by this run, so the "
-                      "check may pass while a nightly run is still failing. See the "
-                      f"[workflow run]({run_url}) for the API error; re-run the gate "
-                      "once the GitHub API recovers."
+                      f"> [!WARNING]\n"
+                      f"> **🤖 vLLM Ascend Bot · `ci-gate` label check bypassed** "
+                      f"(`{head_sha[:7]}` · {warned_at})\n"
+                      "> Could not read the PR labels, so the `nightly-failure` gate was not enforced. "
+                      f"See the [workflow run]({run_url}) for the API error; re-run the gate once the GitHub API recovers."
                   )
                   if old_id:
                       if warning == old_body:
@@ -427,12 +425,11 @@ jobs:
                   resolved_at = datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M UTC+8")
                   resolved = (
                       f"{marker}\n"
-                      f"*Last updated: {resolved_at} for commit "
-                      f"`{head_sha[:7]}`.*\n\n"
-                      f"~~ci-gate failed~~ **Resolved: the ci-gate passed** for "
-                      f"commit {head_sha[:7]}. Keeping this comment so the "
-                      "history stays visible; it will be updated again if a "
-                      "later run on this commit fails."
+                      f"> [!TIP]\n"
+                      f"> **🤖 vLLM Ascend Bot · `ci-gate` passed** "
+                      f"(`{head_sha[:7]}` · {resolved_at})\n"
+                      f"> ~~ci-gate failed~~ Resolved for commit `{head_sha[:7]}`. "
+                      "This comment is kept for history and will update in place if a later run fails."
                   )
                   if resolved == old_body:
                       print("passed state unchanged; existing comment already up to date")
@@ -444,42 +441,32 @@ jobs:
                   print("gate passed; no failure comment to update")
               sys.exit(0)
 
-          # The gate aggregates every problem before failing, so the reason
-          # is often multi-line. Render it inside a code fence sized to
-          # outlast any backtick run inside the text, so it renders
-          # literally.
-          longest_backticks = 0
-          run = 0
-          for ch in reason:
-              run = run + 1 if ch == "`" else 0
-              longest_backticks = max(longest_backticks, run)
-          fence = "`" * max(3, longest_backticks + 1)
-          fenced_reason = f"{fence}text\n{reason}\n{fence}"
+          # Render each gate failure line as a wrapped bullet inside the
+          # alert card instead of a code fence so long messages wrap cleanly
+          # without horizontal scrollbars.
+          reason_lines = [line.strip() for line in reason.splitlines() if line.strip()]
+          bullet_reason = "\n".join(
+              f"> - {line.replace('<', '&lt;').replace('>', '&gt;')}"
+              for line in reason_lines
+          )
           # Freshness stamp: the comment is updated in place (edits are
           # silent and sink down the timeline), so the reader needs to see
           # at a glance whether it describes the current head or a stale
           # verdict from an older push.
           updated_at = datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M UTC+8")
-          freshness = (
-              f"*Last updated: {updated_at} for commit "
-              f"`{head_sha[:7]}`.*"
-          )
           body = (
               f"{marker}\n"
-              f"{freshness}\n\n"
-              f"**{title}** Reason:\n\n"
-              f"{fenced_reason}\n\n"
-              f"See the [workflow run]({run_url}) for full logs. This "
-              "comment is updated in place on each new failure and "
-              "marked as passed once the gate passes (it is kept for "
-              "history, not deleted)."
+              f"> [!CAUTION]\n"
+              f"> **🤖 vLLM Ascend Bot · {title}** (`{head_sha[:7]}` · {updated_at})\n"
+              f"> See [workflow run]({run_url}) for full logs. This comment updates in place and turns green once resolved.\n"
+              ">\n"
+              f"{bullet_reason}"
           )
           if label_check_failed:
               body += (
-                  "\n\n**Warning:** this run could not read the PR labels, so the "
-                  "`nightly-failure` gate was not enforced; the check may pass "
-                  "while a nightly run is still failing. Re-run it once the "
-                  "GitHub API recovers."
+                  "\n\n> [!WARNING]\n"
+                  "> **🤖 vLLM Ascend Bot** · `nightly-failure` label check bypassed\n"
+                  "> Could not read the PR labels in this run; re-run the gate once the GitHub API recovers."
               )
           # Per-file CODEOWNERS details: files still missing owner
           # approvals (with the exact owners to ask) and files with no
@@ -493,52 +480,82 @@ jobs:
               except OSError:
                   return []
 
+          def render_collapsible(summary_label, items, *, threshold=5):
+              listing = "\n".join(items)
+              if len(items) > threshold:
+                  return (
+                      f"\n\n<details>\n<summary>{summary_label}</summary>\n\n"
+                      f"{listing}\n\n</details>"
+                  )
+              return f"\n\n{listing}"
+
           coverage_errors = read_detail("coverage_errors.txt")
           if coverage_errors:
-              listing = "\n".join(f"- {line}" for line in coverage_errors)
+              items = [f"- {line}" for line in coverage_errors]
               body += (
-                  "\n\n**CODEOWNERS health issues** (these block every "
-                  "PR until fixed):\n"
-                  f"{listing}"
+                  "\n\n**CODEOWNERS health issues** (block every PR until fixed):"
+                  + render_collapsible(f"View all {len(items)} CODEOWNERS health issues", items)
               )
           approval_failures = read_detail("approval_failures.txt")
           if approval_failures:
-              listing = "\n".join(f"- {line}" for line in approval_failures)
+              # Group files by (status, reviewer set) so both pending change
+              # requests and missing approvals are visible at a glance.
+              approval_groups = {}
+              changes_sep = ": changes requested by "
+              waiting_sep = ": waiting for approval from one of: "
+              for line in approval_failures:
+                  if changes_sep in line:
+                      rest = line.split(changes_sep, 1)[1]
+                      reviewers = rest.split(";", 1)[0].strip()
+                      key = (0, "❌ Changes requested", reviewers)
+                  elif waiting_sep in line:
+                      reviewers = line.split(waiting_sep, 1)[1].strip()
+                      key = (1, "⏳ Waiting for approval", reviewers)
+                  else:
+                      key = (2, "⚠️ Action required", "See file details")
+                  approval_groups[key] = approval_groups.get(key, 0) + 1
+              rows = "\n".join(
+                  f"| {status} | {reviewers} | {count} file{'s' if count != 1 else ''} |"
+                  for (_, status, reviewers), count in sorted(
+                      approval_groups.items(), key=lambda kv: (kv[0][0], -kv[1], kv[0][2])
+                  )
+              )
               body += (
-                  "\n\n**Missing owner approvals.** Every changed file "
-                  "needs one approval from its CODEOWNERS owner(s):\n"
-                  f"{listing}"
+                  "\n\n**Owner approval status** (every changed file needs owner approval "
+                  "and no unresolved change requests):\n\n"
+                  "| Status | Reviewer(s) | Files |\n"
+                  "|---|---|---|\n"
+                  f"{rows}"
+              )
+              items = [f"- {line}" for line in approval_failures]
+              body += render_collapsible(
+                  f"View all {len(items)} file{'s' if len(items) != 1 else ''} requiring owner review",
+                  items,
               )
           self_owned = read_detail("self_owned_files.txt")
           if self_owned:
-              listing = "\n".join(f"- `{path}`" for path in self_owned)
+              items = [f"- `{path}`" for path in self_owned]
               body += (
-                  "\n\n**Self-owned modules touched.** The only CODEOWNERS "
-                  "owner of these files is the PR author, so no additional "
-                  "approval is required; consider adding a co-owner:\n"
-                  f"{listing}"
+                  "\n\n**Self-owned modules touched** (no extra approval required; consider adding a co-owner):"
+                  + render_collapsible(f"View all {len(items)} self-owned files", items)
               )
           unclaimed = read_detail("unclaimed_files.txt")
           if unclaimed:
-              listing = "\n".join(f"- `{path}`" for path in unclaimed)
+              items = [f"- `{path}`" for path in unclaimed]
               plural = "s" if len(unclaimed) != 1 else ""
               body += (
-                  f"\n\n**Unclaimed module{plural} touched "
-                  f"({len(unclaimed)} file{plural}).** These files have no "
-                  "CODEOWNERS owner yet, so no approval is required for "
-                  "them; maintainers will handle claiming:\n"
-                  f"{listing}"
+                  f"\n\n**Unclaimed module{plural} touched ({len(unclaimed)} file{plural})** "
+                  "(no approval required; maintainers will handle claiming):"
+                  + render_collapsible(f"View all {len(items)} unclaimed files", items)
               )
           ignored = read_detail("ignored_files.txt")
           if ignored:
-              listing = "\n".join(f"- `{path}`" for path in ignored)
+              items = [f"- `{path}`" for path in ignored]
               plural = "s" if len(ignored) != 1 else ""
               body += (
-                  f"\n\n**Codeowner approval ignored "
-                  f"({len(ignored)} file{plural}).** A maintainer waived "
-                  "these files from the approval gate with /ignore-owner; "
-                  "the waiver stays until /ignore-owner-clear replaces it:\n"
-                  f"{listing}"
+                  f"\n\n**Codeowner approval ignored ({len(ignored)} file{plural})** "
+                  "(waived via `/ci ignore-owner`; stays until `/ci ignore-owner clear`):"
+                  + render_collapsible(f"View all {len(items)} ignored files", items)
               )
 
           # First failure of this streak: post a fresh comment so it lands at

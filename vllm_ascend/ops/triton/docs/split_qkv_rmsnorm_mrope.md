@@ -12,8 +12,7 @@
   heads and norm weights, select rotary values, compute Q/K and write outputs.
 - **Caller**: the QSA `AscendQwen4ExpQSAAttention._project_qkv_gate` uses the new
   direct-position mode. Other shared callers may retain the legacy mode.
-- **Supported modes**: NPU shared operator; new QSA-mode tests select A3 only.
-  No new cross-device or cross-model validation is claimed by this document.
+- **Supported modes**: NPU shared operator. QSA direct-position tests target A2, A3 and A5.
 
 ## Parameters
 
@@ -98,7 +97,7 @@ BF16/FP32 weights, Q heads 2/12, KV heads 1, head size 256, partial width 64,
 and graph replay. These cases target direct-position mode and do not validate
 every shared caller.
 
-Additional A3/A5 device tests cover caller-owned gate output and explicit unit
+Additional A2/A3/A5 device tests cover caller-owned gate output and explicit unit
 offset in gathered/direct-position modes at 0/1/32/129/3584 tokens, using local
 12-head QSA geometry. These compare all Q/K/V/gate outputs exactly against the
 legacy gathered-cache launch with materialized effective weights. The tests
@@ -109,7 +108,7 @@ the current PR revision.
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_split_qkv_rmsnorm_mrope.py
 ```
 
-## Qwen4Exp separate-projection Indexer preparation
+## Qwen4Exp joint QKV and Indexer preparation
 
 `triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out` also accepts an optional
 `index_projection` BF16 tensor. When supplied, the first input contains only main
@@ -118,7 +117,7 @@ contiguous, on the same device and have equal token counts. No projection inputs
 or weights are concatenated in this path. Without the optional input the existing
 packed INT8 projection caller is unchanged.
 
-The kernel writes main Q, interleaved K/V, normalized/rotated Indexer Q, raw
+The kernel writes main Q, K/V, normalized/rotated Indexer Q, raw
 Indexer K, the caller's gate buffer, and an INT32 PCP payload. Its first 64 INT32
 columns bit-pack 128 BF16 K elements; the last three columns store RoPE positions.
 Consumers may gather the payload once and restore its row mapping, rather than
@@ -128,6 +127,21 @@ path for compatible MXFP8 projections, including eager MTP. MTP graph capture
 retains the existing rotary-workspace fallback; a single operator replay test
 does not validate the complete model's captured workspace lifetime.
 
+The Qwen4Exp target can merge projections for eligible MXFP8 C8 layers
+with an E4M3 Indexer, no PCP, no LoRA and no HiSparse. After merging, fallback
+uses the merged weights because the separate Indexer projection no longer
+exists. The model passes `planar_kv=True` for MXFP8 C8 at the joint wrapper
+boundary. Other callers retain the default interleaved output.
+
+Both layouts expose KV shape `[T, 2, D]`, where `D = num_kv_heads * head_size`.
+Planar storage uses a transposed view of `[2, T, D]` so the K and V slices are
+individually contiguous. The fake implementation mirrors the real strides.
+Only the gate buffer is mutated. The planar test uses 129 rows because at one
+row both layouts have contiguous slices.
+
+The token strides of the two outputs are constexpr values. At fixed geometry
+they change from `2 * D` to `D` together, so using both layouts can add one
+variant per existing configuration. Neither stride depends on token count.
 Input widths and head counts remain JIT specializations. Token counts and rotary
 strides keep the existing non-specialization controls; the optional input adds one
 static packed/separate variant. No new warmup registry or runtime switch is added.
@@ -136,3 +150,11 @@ CPU wrapper contracts are covered in `tests/ut/ops/test_rope_cache_specializatio
 For NPU checks of gate output, packed and separate Indexer projections,
 and PCP payloads, run
 `pytest tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_split_qkv_rmsnorm_mrope.py`.
+
+### Optional Indexer payload
+
+The joint operator defaults to writing the PCP payload. Non-PCP callers set
+`write_index_payload=False` and receive an empty INT32 tensor of shape
+`[tokens, 0]` in the same output slot. The zero compile-time payload width
+removes both packing and stores while preserving raw Indexer K. At D128 this
+avoids 268 bytes of output per token. This flag is independent of KV layout.

@@ -34,9 +34,9 @@ permissions:
 jobs:
   authorize:
     name: Check user authorization
-    runs-on: linux-amd64-cpu-4-hk
+    runs-on: linux-cpu-4
     container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     outputs:
       test_cases: ${{ steps.resolve.outputs.test_cases }}
       branch: ${{ steps.resolve.outputs.branch }}
@@ -66,6 +66,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           token: ${{ secrets.PAT_TOKEN }}
           sparse-checkout: |
             .github/workflows/scripts/resolve_nightly_tests.py
@@ -82,51 +83,75 @@ jobs:
           REPO: ${{ github.event.client_payload.github.payload.repository.full_name }}
           PUBLISH_ALLOWED_USERS: ${{ vars.PRESMOKE_PUBLISH_ALLOWED_USERS }}
         run: |
-          ROLE_NAME=$(gh api "repos/$REPO/collaborators/$ACTOR/permission" --jq '.role_name')
+          PERMISSION_JSON=$(gh api "repos/$REPO/collaborators/$ACTOR/permission" 2>/dev/null || echo '{}')
+          ROLE_NAME=$(echo "$PERMISSION_JSON" | jq -r '.role_name // empty')
+          # The legacy `permission` field also accepts a custom repository
+          # role that grants push (its role_name is the custom role's name
+          # and its `permission` reports write); the triage+ check below and
+          # the write+ checks use it.
+          LEGACY_PERMISSION=$(echo "$PERMISSION_JSON" | jq -r '.permission // empty')
+          TRIAGE_PLUS="false"
           case "$ROLE_NAME" in
-            triage|write|maintain|admin)
-              echo "User $ACTOR has $ROLE_NAME role, authorized."
-              echo "is_authorized=true" >> "$GITHUB_OUTPUT"
-              ;;
-            *)
-              echo "::error::User $ACTOR does not have triage+ permission and is not authorized to trigger nightly tests."
-              echo "is_authorized=false" >> "$GITHUB_OUTPUT"
-              ;;
+            triage|write|maintain|admin) TRIAGE_PLUS="true" ;;
           esac
+          case "$LEGACY_PERMISSION" in
+            write|admin) TRIAGE_PLUS="true" ;;
+          esac
+          if [ "$TRIAGE_PLUS" = "true" ]; then
+            echo "User $ACTOR has $ROLE_NAME role, authorized."
+            echo "is_authorized=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::User $ACTOR does not have triage+ permission and is not authorized to trigger nightly tests."
+            echo "is_authorized=false" >> "$GITHUB_OUTPUT"
+          fi
 
           # --publish writes the presmoke build into the standard nightly
           # repositories, so it requires more than the triage+ needed to
           # trigger the command. write is included because a write member can
           # already merge code; publishing the image is not a higher risk.
+          # A custom repository role that grants push reports "write" in the
+          # legacy `permission` field (its role_name is the custom name), so
+          # that field is accepted for the write+ tier as well.
           # PRESMOKE_PUBLISH_ALLOWED_USERS is a comma- or space-separated
           # allowlist of GitHub logins that may use --publish regardless of
           # role (for example a triage member). Matching is exact and
           # case-insensitive; invalid entries are ignored. The variable is
           # unset by default, which keeps the role-based behavior.
-          PUBLISH_ROLE_OK="false"
+          WRITE_PLUS="false"
           case "$ROLE_NAME" in
             write|maintain|admin)
-              PUBLISH_ROLE_OK="true"
-              ;;
-            *)
-              PUBLISH_ACTOR="$(echo "$ACTOR" | tr '[:upper:]' '[:lower:]')"
-              for ALLOWED_USER in $(echo "$PUBLISH_ALLOWED_USERS" | tr ',' ' '); do
-                case "$ALLOWED_USER" in
-                  *[!A-Za-z0-9-]*)
-                    echo "::warning::Ignoring invalid entry in PRESMOKE_PUBLISH_ALLOWED_USERS: $ALLOWED_USER"
-                    continue
-                    ;;
-                esac
-                if [ "$(echo "$ALLOWED_USER" | tr '[:upper:]' '[:lower:]')" = "$PUBLISH_ACTOR" ]; then
-                  echo "User $ACTOR is listed in PRESMOKE_PUBLISH_ALLOWED_USERS; --publish authorized."
-                  PUBLISH_ROLE_OK="true"
-                  break
-                fi
-              done
+              WRITE_PLUS="true"
               ;;
           esac
-          echo "publish_role_ok=$PUBLISH_ROLE_OK" >> "$GITHUB_OUTPUT"
-          echo "role_name=$ROLE_NAME" >> "$GITHUB_OUTPUT"
+          case "$LEGACY_PERMISSION" in
+            write|admin)
+              WRITE_PLUS="true"
+              ;;
+          esac
+          PUBLISH_ROLE_OK="false"
+          if [ "$WRITE_PLUS" = "true" ]; then
+            PUBLISH_ROLE_OK="true"
+          else
+            PUBLISH_ACTOR="$(echo "$ACTOR" | tr '[:upper:]' '[:lower:]')"
+            for ALLOWED_USER in $(echo "$PUBLISH_ALLOWED_USERS" | tr ',' ' '); do
+              case "$ALLOWED_USER" in
+                *[!A-Za-z0-9-]*)
+                  echo "::warning::Ignoring invalid entry in PRESMOKE_PUBLISH_ALLOWED_USERS: $ALLOWED_USER"
+                  continue
+                  ;;
+              esac
+              if [ "$(echo "$ALLOWED_USER" | tr '[:upper:]' '[:lower:]')" = "$PUBLISH_ACTOR" ]; then
+                echo "User $ACTOR is listed in PRESMOKE_PUBLISH_ALLOWED_USERS; --publish authorized."
+                PUBLISH_ROLE_OK="true"
+                break
+              fi
+            done
+          fi
+          {
+            echo "publish_role_ok=$PUBLISH_ROLE_OK"
+            echo "role_name=$ROLE_NAME"
+            echo "legacy_permission=$LEGACY_PERMISSION"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Post unauthorized comment
         if: steps.auth.outputs.is_authorized == 'false'
@@ -136,7 +161,10 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-            [Bot]: nightly command failed: you do not have permission. Only users with triage+ permission can trigger /nightly.
+            ***
+            > [!CAUTION]
+            > **🤖 vLLM Ascend Bot** · `/ci nightly` permission denied
+            > Only users with triage+ permission can trigger `/ci nightly` / `/ci weekly` / `/ci presmoke`.
           reactions: confused
 
       - name: Fail if unauthorized
@@ -149,9 +177,10 @@ jobs:
       # for example "true 22:00-08:00", "false 22:00-08:00" or just
       # "22:00-08:00". Switch aliases: true/1/yes/on and false/0/no/off
       # (case-insensitive); space or comma separators are accepted. When enabled
-      # and the current Beijing time falls inside the window, the /nightly and
-      # /weekly comment triggers are blocked. Unset, explicitly disabled or
-      # malformed values disable the gate (fail-open).
+      # and the current Beijing time falls inside the window, the /nightly,
+      # /weekly and /presmoke comment triggers are blocked (write+ bypasses
+      # the gate for /nightly and /presmoke, never for /weekly). Unset,
+      # explicitly disabled or malformed values disable the gate (fail-open).
       - name: Check command block window
         id: block_window
         if: steps.auth.outputs.is_authorized == 'true'
@@ -213,14 +242,24 @@ jobs:
               fi
             fi
           fi
-          # Maintainers/admins can run /nightly and /presmoke during the
-          # maintenance window; the window protects shared CI capacity from
-          # routine triggers, not incident handling. /weekly keeps the gate.
+          # Maintainers (write access or above, see governance.md) can run
+          # /nightly and /presmoke during the maintenance window; the window
+          # protects shared CI capacity from routine triggers, not incident
+          # handling. A custom repository role that grants push reports
+          # "write" in the legacy permission field. /weekly keeps the gate.
           ROLE_NAME='${{ steps.auth.outputs.role_name }}'
+          LEGACY_PERMISSION='${{ steps.auth.outputs.legacy_permission }}'
           COMMAND_NAME="${COMMAND%-command}"
-          if { [ "$ROLE_NAME" = "maintain" ] || [ "$ROLE_NAME" = "admin" ]; } &&
+          MAINTAINER="false"
+          case "$ROLE_NAME" in
+            write|maintain|admin) MAINTAINER="true" ;;
+          esac
+          case "$LEGACY_PERMISSION" in
+            write|admin) MAINTAINER="true" ;;
+          esac
+          if [ "$MAINTAINER" = "true" ] &&
             { [ "$COMMAND_NAME" = "nightly" ] || [ "$COMMAND_NAME" = "presmoke" ]; }; then
-            echo "Maintainer/admin ($ROLE_NAME) bypasses the maintenance window for /$COMMAND_NAME."
+            echo "Maintainer (write+) bypasses the maintenance window for /$COMMAND_NAME."
             BLOCKED="false"
           fi
           {
@@ -239,7 +278,10 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-            [Bot]: `/${{ steps.block_window.outputs.command }}` is temporarily disabled during the maintenance window (Beijing time `${{ steps.block_window.outputs.window }}`). Please retry after the window ends.
+            ***
+            > [!WARNING]
+            > **🤖 vLLM Ascend Bot** · `/ci ${{ steps.block_window.outputs.command }}` paused
+            > Temporarily disabled during the maintenance window (Beijing time `${{ steps.block_window.outputs.window }}`). Please retry after the window ends.
           reactions: confused
 
       - name: Resolve test cases and branch
@@ -260,7 +302,7 @@ jobs:
           ALL_ARGS=$(echo "$ALL_ARGS" | xargs)
           if [ -z "$ALL_ARGS" ]; then
             gh api "repos/${REPO}/issues/${ISSUE_NUMBER}/comments" \
-              -f body="[Bot]: \`/$COMMAND\` without test names will not dispatch. Please specify test names, e.g. \`/$COMMAND all\` or \`/$COMMAND test_custom_op\`." \
+              -f body="$(printf -- "***\n> [!CAUTION]\n> **🤖 vLLM Ascend Bot** · \`/ci %s\` missing test names\n> Please specify test names, e.g. \`/ci %s all\` or \`/ci %s test_custom_op\`." "$COMMAND" "$COMMAND" "$COMMAND")" \
               --silent
             exit 1
           fi
@@ -517,7 +559,7 @@ jobs:
 
           if [ -z "$TEST_CASES" ]; then
             gh api "repos/${REPO}/issues/${ISSUE_NUMBER}/comments" \
-              -f body="[Bot]: \`/$COMMAND\` without test names will not dispatch. Please specify test names, e.g. \`/$COMMAND all\` or \`/$COMMAND test_custom_op\`." \
+              -f body="$(printf -- "***\n> [!CAUTION]\n> **🤖 vLLM Ascend Bot** · \`/ci %s\` missing test names\n> Please specify test names, e.g. \`/ci %s all\` or \`/ci %s test_custom_op\`." "$COMMAND" "$COMMAND" "$COMMAND")" \
               --silent
             exit 1
           fi
@@ -585,7 +627,7 @@ jobs:
                     ;;
                   *)
                     gh api "repos/${REPO}/issues/${ISSUE_NUMBER}/comments" \
-                      -f body="[Bot]: \`/presmoke\` accepts chip names only: a2, a3, 310p, a5 (or \`all\`). Got: \`$CHIP\`." \
+                      -f body="$(printf -- "***\n> [!CAUTION]\n> **🤖 vLLM Ascend Bot** · \`/ci presmoke\` invalid chip\n> Accepts chip names only: \`a2\`, \`a3\`, \`310p\`, \`a5\` (or \`all\`). Got: \`%s\`." "$CHIP")" \
                       --silent
                     exit 1
                     ;;
@@ -640,7 +682,7 @@ jobs:
           if [ "${{ steps.auth.outputs.publish_role_ok }}" = "true" ]; then
             echo "publish_authorized=true" >> "$GITHUB_OUTPUT"
           else
-            echo "::error::--publish requires maintain/admin permission."
+            echo "::error::--publish requires write+ permission."
             echo "publish_authorized=false" >> "$GITHUB_OUTPUT"
           fi
 
@@ -652,7 +694,10 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-            [Bot]: `--publish` requires maintain/admin permission; the image was not published.
+            ***
+            > [!CAUTION]
+            > **🤖 vLLM Ascend Bot** · `/ci presmoke --publish` permission denied
+            > `--publish` requires write+ permission (or the `PRESMOKE_PUBLISH_ALLOWED_USERS` allowlist); the image was not published.
           reactions: confused
 
       - name: Fail if publish unauthorized
@@ -716,9 +761,9 @@ jobs:
     # consumed by post-links (matrix job outputs are not reliable across legs).
     needs: [authorize]
     if: needs.authorize.outputs.is_authorized == 'true' && needs.authorize.outputs.blocked != 'true'
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     strategy:
       fail-fast: false
       max-parallel: 2
@@ -875,7 +920,7 @@ jobs:
     name: Post workflow links
     needs: [authorize, dispatch]
     if: always() && needs.authorize.outputs.is_authorized == 'true' && needs.authorize.outputs.blocked != 'true'
-    runs-on: linux-amd64-cpu-1-hk
+    runs-on: linux-cpu-1
     steps:
       # Legs publish link-<target>.md artifacts. Tolerate download errors so
       # the comment is still posted when no target was dispatched at all.

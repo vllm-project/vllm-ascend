@@ -57,9 +57,13 @@ def state(monkeypatch):
     }
     page_view = _load("vllm_ascend/attention/sfa_v1.py", "_view_cache_as_operator_pages", {"torch": torch})
     scope["_view_cache_as_operator_pages"] = page_view
+    _load("vllm_ascend/attention/utils.py", "mark_fused_preprocess_lora_unsupported", scope)
     _load("vllm_ascend/attention/sfa_v1.py", "_int64_kv_slots", scope)
+    _load("vllm_ascend/attention/sfa_v1.py", "needs_pcp_kv_gather", scope)
     impl = SimpleNamespace(
         qk_rope_head_dim=0,
+        use_pcp=False,
+        is_pcp_decode_sharded=False,
         use_rope=True,
         qk_nope_head_dim=256,
         q_lora_rank=1536,
@@ -119,6 +123,7 @@ def test_nope_automatically_resolves_and_prepares_weights(state):
     assert state.impl._resolve_preprocess_type(torch.bfloat16) == state.types.PROLOG_V3
     state.impl._process_weights_for_fused_prolog_v3.assert_called_once()
     state.impl._fused_preprocess_type.assert_called_once()
+    assert state.impl.indexer.wq_b._fused_preprocess_lora_unsupported == "SFA PROLOG_V3"
 
 
 @pytest.mark.parametrize("is_kv_consumer", [False, True])
@@ -304,6 +309,7 @@ def test_nope_preserves_bf16_indexer_query(state):
     impl.indexer.wq_b = SimpleNamespace()
     assert impl._resolve_preprocess_type(torch.bfloat16) == state.types.PROLOG_V3
     assert impl._nope_native_indexer_query
+    assert not hasattr(impl.indexer.wq_b, "_fused_preprocess_lora_unsupported")
     projected = torch.randn(4, 2048, dtype=torch.bfloat16)
     expected = torch.randn(4, 1536, dtype=torch.bfloat16)
     impl.fused_qkv_a_proj = Mock(return_value=(projected, None))
@@ -327,7 +333,7 @@ def test_nope_empty_eager_batch_does_not_call_prolog(state):
     state.scope["CUDAGraphMode"] = SimpleNamespace(FULL="full")
     state.scope["get_forward_context"] = lambda: SimpleNamespace(cudagraph_runtime_mode="none")
     output = torch.ones(4, 8)
-    metadata = SimpleNamespace(slot_mapping=torch.arange(4), num_actual_tokens=0)
+    metadata = SimpleNamespace(pcp_partitioned=False, slot_mapping=torch.arange(4), num_actual_tokens=0)
     result = state.impl.forward("sfa", torch.ones(4, 8), (), metadata, output)
     assert result is output
     assert output.count_nonzero() == 0

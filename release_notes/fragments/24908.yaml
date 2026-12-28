@@ -1,0 +1,4 @@
+pr: 24908
+entries:
+  - category: bugfix
+    text: Fixed startup out-of-memory errors when automatic KV cache sizing overlooked resident model runtime buffers.

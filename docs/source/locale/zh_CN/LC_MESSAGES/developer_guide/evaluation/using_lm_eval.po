@@ -45,12 +45,6 @@ msgstr "输出格式如下所示："
 msgid "## Offline Server"
 msgstr "## 离线服务器"
 
-msgid "### 1. Run docker container"
-msgstr "### 1. 运行 Docker 容器"
-
-msgid "You can run docker container on a single NPU:"
-msgstr "您可以在单个 NPU 上运行 Docker 容器："
-
 msgid "### 2. Run GSM8K using lm-eval for accuracy testing"
 msgstr "### 2. 使用 lm-eval 运行 GSM8K 进行精度测试"
 
@@ -67,9 +61,6 @@ msgstr "将 [gsm8k.yaml][3] 设置如下："
 
 msgid "Set [_default_template_yaml][4] as follows:"
 msgstr "将 [_default_template_yaml][4] 设置如下："
-
-msgid "You can see more usage on [Lm-eval Docs][5]."
-msgstr "更多用法请参阅 [Lm-eval 文档][5]。"
 
 msgid ""
 "[1]: https://github.com/EleutherAI/lm-evaluation-harness\n"
@@ -120,3 +111,12 @@ msgstr "30 分钟后，输出如下所示："
 
 msgid "After 1 to 2 min, the output is shown below:"
 msgstr "1 到 2 分钟后，输出如下所示："
+
+msgid "### 1. Run Docker container"
+msgstr "### 1. 运行 Docker 容器"
+
+msgid "You can run Docker container on a single NPU:"
+msgstr "您可以在单张 NPU 上运行 Docker 容器："
+
+msgid "You can see more usage on [lm-eval Docs][5]."
+msgstr "更多用法请参见 [lm-eval 文档][5]。"

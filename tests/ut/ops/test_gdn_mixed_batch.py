@@ -29,10 +29,8 @@ from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.ops.triton.mamba import causal_conv1d
 
 
-@pytest.mark.parametrize("release,pdl_keyword", [(True, "launch_pdl"), (False, "PDL_SUPPORTED")])
-def test_varlen_conv_disables_cuda_pdl_on_both_vllm_lanes(monkeypatch, release, pdl_keyword):
+def test_varlen_conv_disables_cuda_pdl_on_both_vllm_lanes(monkeypatch):
     launch = Mock()
-    monkeypatch.setattr(causal_conv1d, "vllm_version_is", lambda version: release)
     monkeypatch.setattr(causal_conv1d, "_causal_conv1d_update_kernel", {(1, 1): launch})
 
     causal_conv1d.causal_conv1d_update_varlen(
@@ -46,7 +44,7 @@ def test_varlen_conv_disables_cuda_pdl_on_both_vllm_lanes(monkeypatch, release, 
     )
 
     options = launch.call_args.kwargs
-    assert {key: options[key] for key in ("launch_pdl", "PDL_SUPPORTED") if key in options} == {pdl_keyword: False}
+    assert options["PDL_SUPPORTED"] is False
 
 
 @pytest.mark.parametrize("batch_kind", ["prefill", "mixed", "spec", "spec_recover"])

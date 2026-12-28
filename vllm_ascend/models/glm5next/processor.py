@@ -4,7 +4,6 @@
 
 import json
 import math
-import os
 
 import numpy as np
 import torch
@@ -34,7 +33,7 @@ from transformers.processing_utils import (
     VideosKwargs,
 )
 from transformers.tokenization_utils_base import PreTokenizedInput, TextInput
-from transformers.utils import TensorType, logging
+from transformers.utils import TensorType, cached_file, logging
 from transformers.video_processing_utils import BaseVideoProcessor
 from transformers.video_utils import (
     VideoInput,
@@ -593,12 +592,13 @@ class Glm5NextVideoProcessor(BaseVideoProcessor):
         target_fps = fps if fps is not None else kwargs.get("target_fps")
         if target_fps is None:
             target_fps = self.fps_interval
+        max_frames = kwargs.get("max_frames") or kwargs.get("max_frame_count_dynamic")
         indices = glm_sample_frame_indices(
             metadata.total_num_frames,
             metadata.fps,
             metadata.duration or 0,
             target_fps=target_fps,
-            max_frame_count=kwargs.get("max_frames") or self.max_frame_count_dynamic,
+            max_frame_count=max_frames or self.max_frame_count_dynamic,
             temporal_patch_size=self.temporal_patch_size,
         )
         return np.array(indices)
@@ -625,7 +625,7 @@ class Glm5NextVideoProcessor(BaseVideoProcessor):
         return_tensors: str | TensorType | None = None,
         **kwargs,
     ) -> BatchFeature:
-        patch_expand_factor = self.patch_expand_factor
+        patch_expand_factor = patch_expand_factor if patch_expand_factor is not None else self.patch_expand_factor
         patch_size = patch_size if patch_size is not None else self.patch_size
         temporal_patch_size = temporal_patch_size if temporal_patch_size is not None else self.temporal_patch_size
         merge_size = merge_size if merge_size is not None else self.merge_size
@@ -775,7 +775,7 @@ class Glm5NextProcessor(ProcessorMixin):
         )
 
     @classmethod
-    def from_pretrained(cls, pretrained_model_name_or_path, **kwargs):
+    def from_pretrained(cls, pretrained_model_name_or_path, *, tokenizer=None, **kwargs):
         """Build the processor directly from the checkpoint config.
 
         GLM-5.3-Flash stores nested image/video configs in
@@ -785,7 +785,9 @@ class Glm5NextProcessor(ProcessorMixin):
         from transformers import AutoTokenizer
 
         model_path = pretrained_model_name_or_path
-        tokenizer = AutoTokenizer.from_pretrained(model_path, **kwargs)
+        # The engine may have resolved a different revision for the tokenizer.
+        if tokenizer is None:
+            tokenizer = AutoTokenizer.from_pretrained(model_path, **kwargs)
 
         def _cap_cfg(cfg: dict, *, is_video: bool) -> dict:
             # Video keeps a serving token cap (the checkpoint's 240k-token
@@ -796,11 +798,11 @@ class Glm5NextProcessor(ProcessorMixin):
                 cfg["max_image_tokens"] = min(cfg["max_image_tokens"], _MAX_VIDEO_TOKENS)
             return cfg
 
-        ip_cfg = _cap_cfg(dict(get_image_processor_config(model_path)), is_video=False)
+        ip_cfg = _cap_cfg(get_image_processor_config(model_path, **kwargs), is_video=False)
         image_processor = Glm5NextImageProcessor(**{k: v for k, v in ip_cfg.items() if k != "image_processor_type"})
 
-        with open(os.path.join(model_path, "processor_config.json")) as f:
-            vp_cfg = _cap_cfg(dict(json.load(f)["video_processor"]), is_video=True)
+        with open(cached_file(model_path, "processor_config.json", **kwargs)) as f:
+            vp_cfg = _cap_cfg(json.load(f)["video_processor"], is_video=True)
         video_processor = Glm5NextVideoProcessor(**{k: v for k, v in vp_cfg.items() if k != "video_processor_type"})
 
         return cls(

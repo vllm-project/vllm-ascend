@@ -26,12 +26,12 @@ from vllm_ascend.observability.runtime_guard.dump import (
     REQUEST_FINISHED_AT_DUMP_KEY,
     KvCacheReader,
     group0_pages,
-    kv_dump_wave_dirname,
     parse_dump_arm_wave,
     request_manager_blocks,
     write_kv_dump_request_info,
     write_kv_dump_skipped,
 )
+from vllm_ascend.observability.runtime_guard.paths import kv_dump_wave_dir, kv_dump_wave_dirname
 from vllm_ascend.observability.runtime_guard.rank_gate import (
     dump_rank_tag,
     runner_tp_rank,
@@ -250,8 +250,9 @@ class RuntimeGuardDumpMixin:
                     continue
                 seen.add(dump_key)
                 incident_type = str(job.get("incident_type") or "unknown")
-                wave_dir = kv_dump_wave_dirname(wave_i)
-                out_dir = dump_root / incident_type / req_id / wave_dir / rank_tag
+                out_dir = kv_dump_wave_dir(
+                    dump_root, incident_type=incident_type, req_id=req_id, wave=wave_i, rank_tag=rank_tag
+                )
 
                 def _skip(
                     reason: str,
@@ -475,7 +476,7 @@ class RuntimeGuardDumpMixin:
                     "[runtime_guard dump_kv] dumped req_id=%s wave=%s rank=%s tensors=%d "
                     "dir=%s request_finished_at_dump=%s",
                     req_id,
-                    wave_dir,
+                    kv_dump_wave_dirname(wave_i),
                     rank_tag,
                     produced,
                     out_dir,
