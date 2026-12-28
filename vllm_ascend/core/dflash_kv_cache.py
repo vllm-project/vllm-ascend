@@ -56,9 +56,7 @@ def _supports_hybrid_layout(config: VllmConfig, method: str) -> bool:
     )
 
 
-def _target_specs(
-    config: VllmConfig, groups: list[KVCacheGroup], *, method: str = "dflash"
-) -> set[KVCacheSpec] | None:
+def _target_specs(config: VllmConfig, groups: list[KVCacheGroup], *, method: str = "dflash") -> set[KVCacheSpec] | None:
     """Recognize the same QFA/state and draft layout before and after compaction."""
     if not _supports_hybrid_layout(config, method):
         return None
@@ -94,9 +92,7 @@ def resize_dspark_window(config: VllmConfig, groups: list[KVCacheGroup]) -> list
     return result
 
 
-def _try_dspark_window(
-    config: VllmConfig, groups: list[KVCacheGroup], span: int
-) -> list[KVCacheGroup] | None:
+def _try_dspark_window(config: VllmConfig, groups: list[KVCacheGroup], span: int) -> list[KVCacheGroup] | None:
     targets = _target_specs(config, groups, method="dspark")
     if not targets or config.model_config.hf_config.model_type not in ("qwen3_5_moe", "qwen3_5_moe_text"):
         return None
