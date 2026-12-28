@@ -1,5 +1,7 @@
 # UCM Store Deployment Guide
 
+This document introduces UCM (Unified Cache Manager), the external KV-cache storage layer for vLLM/vLLM-Ascend prefix caching, covering the three-tier cache architecture, key capabilities, and PD disaggregation and PD-Mixed deployment steps; it is intended for engineers who deploy UCM on Ascend NPU clusters.
+
 ## Why Use UCM
 
 Unified Cache Manager (UCM) provides an external KV-cache storage layer designed for prefix-caching scenarios in vLLM/vLLM-Ascend. Unlike KV Pooling, which expands prefix-cache capacity only by aggregating device memory and therefore remains limited by HBM/DRAM size and lacks persistence, UCM decouples compute from storage and adopts a tiered design. Each node uses local DRAM as a fast cache, while a shared backend—such as NFS, 3FS, or enterprise-grade storage—serves as the persistent KV store.

@@ -32,27 +32,35 @@ if TYPE_CHECKING:
         resolve_runtime_report_dir,
     )
 
-# ``.config`` pulls ``_defaults`` -> ``detector_catalog`` -> detector classes,
-# and those import ``runtime_config.schema`` / ``._internal`` at module scope.
-# Resolving these re-exports lazily (PEP 562) keeps a submodule import such as
-# ``from ...runtime_config.schema import DetectorSchema`` cycle-free when a
-# runtime_guard detector module happens to be imported first.
-_LAZY_CONFIG_EXPORTS = (
-    "RuntimeConfig",
-    "resolve_runtime_config_path",
-    "resolve_runtime_report_dir",
-)
+_LAZY_CONFIG_EXPORTS = ("RuntimeConfig", "resolve_runtime_config_path", "resolve_runtime_report_dir")
 
 
 def __getattr__(name: str) -> Any:
+    """Lazily re-export ``config.py`` names (PEP 562).
+
+    The previous eager ``from ...config import RuntimeConfig, ...`` pulled
+    ``config.py`` — and transitively ``_defaults`` → ``detector_catalog`` →
+    every detector — into ANY import of this package, including a detector
+    module importing the dependency-free ``_constants`` leaf. That made
+    detector modules impossible to import directly as a process's first
+    ``vllm_ascend`` module (circular import: the catalog re-imported the
+    partially-initialized detector). Deferring the config import to first
+    attribute access keeps the public façade intact while breaking the cycle.
+    """
     if name in _LAZY_CONFIG_EXPORTS:
         from vllm_ascend.observability.runtime_config import config as _config
 
-        value = getattr(_config, name)
-        # Cache in globals so later lookups skip __getattr__.
-        globals()[name] = value
-        return value
+        # Cache in globals() so __getattr__ runs only once per name (PEP 562
+        # convention): repeated attribute access and runtime introspection
+        # tools (typing.get_type_hints) go through the plain module dict.
+        val = getattr(_config, name)
+        globals()[name] = val
+        return val
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
 
 
 # Keys consumed here; must be stripped before AscendConfig pydantic construction.
@@ -93,9 +101,6 @@ class RuntimeConfigBootstrap:
 
 def build_runtime_config_from_additional(additional_config: dict[str, Any]) -> RuntimeConfigBootstrap:
     """Validate runtime_* keys, construct :class:`RuntimeConfig`, start non-worker reload."""
-    # Local import: keeps this module's import side-effect free (cycle-safe).
-    from vllm_ascend.observability.runtime_config.config import RuntimeConfig
-
     raw_path = additional_config.get("runtime_config_path")
     if raw_path is not None and not isinstance(raw_path, str):
         raise ValueError(f"additional_config.runtime_config_path must be a string, got {type(raw_path).__name__}.")
@@ -114,7 +119,11 @@ def build_runtime_config_from_additional(additional_config: dict[str, Any]) -> R
     if raw_dump_dir is not None and not isinstance(raw_dump_dir, str):
         raise ValueError(f"additional_config.runtime_dump_dir must be a string, got {type(raw_dump_dir).__name__}.")
 
-    runtime_cfg = RuntimeConfig(
+    # Deferred to call time (see __getattr__ docstring): importing config.py
+    # at module level would re-create the detector import cycle.
+    from vllm_ascend.observability.runtime_config.config import RuntimeConfig as _RuntimeConfig
+
+    runtime_cfg = _RuntimeConfig(
         raw_path,
         report_dir=raw_report_dir,
         hot_reload=hot_reload,

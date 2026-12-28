@@ -77,7 +77,6 @@ class TestRoleMetadata:
                     common_v41_metadata=group_caches.setdefault(group, {}),
                     common_v41_batch_metadata=batch_cache,
                     full_graph_mode=batch.graph,
-                    skip_ring_state_update=batch.context.global_batch.is_dummy,
                     rope_views=rope,
                 )
                 for task in owner.take_device_metadata_tasks():
@@ -239,7 +238,7 @@ class TestSharedPCPMetadata:
         del config.num_attention_heads
         del config.index_topk
         batch = _batch(2, 0, "prefill")
-        metadata = state.build(0, batch.local, pcp_context=batch.context, pcp_cache_group_idx=0)
+        metadata = state.build(0, batch.local)
         assert metadata.c2_ring_metadata is not None
         assert metadata.global_metadata.c2_ring_metadata is not None
         assert metadata.global_metadata.smla_metadata is None
@@ -260,7 +259,7 @@ class TestSharedPCPMetadata:
             monkeypatch.setattr(consumer, "_build_cache_slots", forbidden)
             monkeypatch.setattr(consumer, "_prepare_cache_lengths", forbidden)
         batch = _batch(2, 0, scenario)
-        metadata = builder.build(0, batch.local, pcp_context=batch.context, pcp_cache_group_idx=0)
+        metadata = builder.build(0, batch.local)
         for plane in (metadata, metadata.global_metadata):
             if plane is not None:
                 assert plane.cache_kind == "index_k_folded"
@@ -337,8 +336,6 @@ class TestSharedPCPMetadata:
                 builder.build(
                     0,
                     batch.local,
-                    pcp_context=batch.context,
-                    pcp_cache_group_idx=0,
                     num_actual_reqs=batch.local.num_reqs,
                     common_v41_metadata={},
                     common_v41_batch_metadata=shared,
@@ -371,7 +368,7 @@ class TestSharedPCPMetadata:
     def test_direct_build_without_batch_cache(self, builders):
         builder = builders(specialized=True)["swa"]
         batch = _batch(2, 0, "prefill")
-        metadata = builder.build(0, batch.local, pcp_context=batch.context, pcp_cache_group_idx=0)
+        metadata = builder.build(0, batch.local)
         assert metadata.slot_mapping.numel() == 0
         slots = metadata.global_metadata.flat_slot_mapping
         torch.testing.assert_close(slots[: len(batch.slots)], batch.slots)
@@ -441,8 +438,6 @@ class TestSharedPCPMetadata:
         batch = _batch(2, 0, "prefill")
         shared: dict[tuple[str, int, int | None], Any] = {}
         kwargs = dict(
-            pcp_context=batch.context,
-            pcp_cache_group_idx=0,
             common_v41_batch_metadata=shared,
             num_actual_reqs=batch.local.num_reqs,
         )
@@ -452,7 +447,7 @@ class TestSharedPCPMetadata:
         if "signature" not in cache:
             raise AssertionError("Batch signature was not recorded")
         try:
-            builder.build(0, batch.local, skip_ring_state_update=True, **kwargs)
+            builder.build(0, batch.local, full_graph_mode=True, **kwargs)
         except ValueError as exc:
             if "matching batch signatures" not in str(exc):
                 raise

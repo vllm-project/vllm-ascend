@@ -8,11 +8,16 @@ import pytest
 import torch
 
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNHostMetadataBuilder
-from vllm_ascend.models.glm5next.kda import Glm5NextGDNHostMetadataBuilder, Glm5NextPCPMetadataMixin
+from vllm_ascend.models.glm5next.kda import (
+    Glm5NextGDNHostMetadataBuilder,
+    Glm5NextPCPMetadataMixin,
+    get_kda_parallel_size,
+)
 from vllm_ascend.models.glm5next.recoverssm_metadata import (
     AscendKDARecoverSSMMetadataBuilder,
     Glm5NextRecoverSSMMetadataBuilder,
 )
+from vllm_ascend.ops.triton.kda.kda import _packed_bfg_row_width
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
 
@@ -61,6 +66,29 @@ def test_glm_metadata_refreshes_capture_indices_without_mutating_pcp(local_token
     assert indices.data_ptr() != source.data_ptr()
     torch.testing.assert_close(indices, source)
     assert live_context.padded_gather_idx is source
+
+
+@pytest.mark.parametrize("local_tokens", [16_384, 24_576])
+def test_glm_pcp16_indexed_norm_fits_int32(local_tokens):
+    """Exercise the full PCP permutation without allocating the attention and gate tensors."""
+    parallel = SimpleNamespace(tensor_parallel_size=1, prefill_context_parallel_size=16, pcp_shard_decode_requests=True)
+    config = SimpleNamespace(
+        parallel_config=parallel, scheduler_config=SimpleNamespace(max_num_batched_tokens=local_tokens)
+    )
+    builder = Glm5NextPCPMetadataMixin()
+    builder._init_pcp_permutation(config, device="cpu", decode_cudagraph_max_bs=0)
+    global_tokens = local_tokens * parallel.prefill_context_parallel_size
+    context = _make_permutation_context(local_tokens, global_tokens)
+    metadata = builder._attach_pcp_permutation(SimpleNamespace(pcp_context=context))
+    indices = metadata.pcp_context.padded_gather_idx
+    max_token = int(indices.max())
+    assert max_token == global_tokens - 1
+
+    # GLM-5.3-Flash shards its 64 KDA heads across TP x PCP.
+    heads, dim = 64 // get_kda_parallel_size(parallel), 128
+    max_dense_offset = indices.numel() * heads * dim - 1
+    max_gate_offset = max_token * _packed_bfg_row_width(heads, dim) + heads * dim - 1
+    assert max(max_token, max_dense_offset, max_gate_offset) <= torch.iinfo(torch.int32).max
 
 
 @pytest.mark.parametrize("invalid", ["missing-layout", "short-layout", "capacity", "empty-local", "empty-global"])

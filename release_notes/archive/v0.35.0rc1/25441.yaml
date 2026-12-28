@@ -1,0 +1,12 @@
+pr: 25441
+entries:
+  - category: feature
+    text: >-
+      Added INT8 C8 KV cache and Mooncake disaggregated P/D transfer support
+      for ModelSlim INT8 C8 `Qwen4Exp` (`Qwen3.8-Flash-Next`) checkpoints on
+      Ascend A2 and A3 (`--kv-cache-dtype auto`). Pass
+      `--kv-cache-dtype-skip-layers 48` on the 48-layer configuration to keep
+      MTP draft KV in BF16 while target QSA layers and their compressed
+      indexers run in INT8.
+    model: Qwen3.8-Flash-Next
+    hardware: [A2, A3]

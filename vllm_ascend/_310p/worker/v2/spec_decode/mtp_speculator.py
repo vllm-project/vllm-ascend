@@ -23,8 +23,10 @@ import torch.nn as nn
 from vllm.config import VllmConfig, replace
 from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import logger
+from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import load_eagle_model
 from vllm.v1.worker.gpu.spec_decode.mtp.speculator import MTPSpeculator
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
@@ -37,6 +39,7 @@ from vllm_ascend._310p.worker.v2.spec_utils import (
     prepare_decode_inputs_cpu,
     set_async_mtp_commit,
     set_draft_step_host,
+    update_draft_inputs_cpu,
 )
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata_factory
@@ -260,6 +263,10 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
     ) -> None:
         """Override upstream Triton _prepare_decode_inputs_kernel for 310P."""
         del skip_attn
+        idx_np = getattr(input_batch, "idx_mapping_np", None)
+        seq_np = getattr(input_batch, "seq_lens_np", None)
+        self._last_decode_idx_mapping_np = np.asarray(idx_np[:num_reqs], dtype=np.int64) if idx_np is not None else None
+        self._last_decode_target_seq_np = np.asarray(seq_np[:num_reqs], dtype=np.int64) if seq_np is not None else None
         prepare_decode_inputs_cpu(
             self.draft_tokens[:num_reqs, 0],
             input_batch.seq_lens,
@@ -279,21 +286,55 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
             self.input_buffers.input_ids[num_reqs:num_tokens_padded].zero_()
 
     @torch.inference_mode()
-    def propose(self, *args, **kwargs):  # type: ignore[no-untyped-def]
-        if get_async_mtp_commit() is not None:
-            # Async MTP step 0 prepares inputs on device; skip pre-step0 host D2H.
-            return super().propose(*args, **kwargs)
-        num_rejected = kwargs.get("num_rejected")
-        if num_rejected is None and len(args) >= 7:
-            num_rejected = args[6]
-        # Prefer host mirror published by postprocess_sampled (already synced).
-        # Avoid an extra device→host copy on every MTP propose.
-        if getattr(self, "_last_num_rejected_cpu", None) is None and isinstance(num_rejected, torch.Tensor):
-            if num_rejected.device.type == "cpu":
-                self._last_num_rejected_cpu = num_rejected
-            else:
-                self._last_num_rejected_cpu = num_rejected.detach().to("cpu")
-        return super().propose(*args, **kwargs)
+    def propose(
+        self,
+        input_batch: InputBatch,
+        attn_metadata: dict[str, Any],
+        slot_mappings: dict[str, torch.Tensor],
+        last_hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None,
+        num_sampled: torch.Tensor,
+        num_rejected: torch.Tensor,
+        last_sampled: torch.Tensor,
+        next_prefill_tokens: torch.Tensor,
+        temperature: torch.Tensor,
+        seeds: torch.Tensor,
+        dp_sync_state: Any = None,
+        dummy_run: bool = False,
+        skip_attn_for_dummy_run: bool = False,
+        mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
+        is_profile: Any = None,
+        num_speculative_tokens: int | None = None,
+    ) -> torch.Tensor:
+        # Dummy runs bypass postprocess_sampled and receive zero rejections.
+        if dummy_run:
+            self._last_num_rejected_cpu = torch.zeros_like(num_rejected, device="cpu")
+        elif get_async_mtp_commit() is None and getattr(self, "_last_num_rejected_cpu", None) is None:
+            # Normal steps reuse the ready mirror from postprocess_sampled.
+            # Async step 0 needs no host mirror until the deferred commit.
+            self._last_num_rejected_cpu = num_rejected.detach().to("cpu")
+        try:
+            return super().propose(
+                input_batch=input_batch,
+                attn_metadata=attn_metadata,
+                slot_mappings=slot_mappings,
+                last_hidden_states=last_hidden_states,
+                aux_hidden_states=aux_hidden_states,
+                num_sampled=num_sampled,
+                num_rejected=num_rejected,
+                last_sampled=last_sampled,
+                next_prefill_tokens=next_prefill_tokens,
+                temperature=temperature,
+                seeds=seeds,
+                dp_sync_state=dp_sync_state,
+                dummy_run=dummy_run,
+                skip_attn_for_dummy_run=skip_attn_for_dummy_run,
+                mm_inputs=mm_inputs,
+                is_profile=is_profile,
+                num_speculative_tokens=num_speculative_tokens,
+            )
+        finally:
+            self._last_num_rejected_cpu = None
 
     def _generate_draft(
         self,
@@ -330,6 +371,103 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
     # #60989 invokes _decode through the new shared AR loop.
     _decode = _generate_draft
 
+    def _precompute_decode_steps_310p(
+        self,
+        num_reqs: int,
+        num_reqs_padded: int,
+        num_tokens_padded: int,
+        num_speculative_steps: int,
+        idx_mapping_np: np.ndarray,
+        base_pos_np: np.ndarray,
+        seq_ub_np: np.ndarray,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Precompute slot_mappings and seq_lens for steps 1..K-1 in ONE packed H2D."""
+        n_steps = num_speculative_steps - 1
+        bt = self.block_tables
+        n_groups = bt.num_kv_cache_groups
+        # Double-buffered flat 1D pinned host + device staging buffers with explicit
+        # per-slot completion events so host writes never race with an in-flight H2D,
+        # and reshaped prefixes are 100% contiguous (no pageable clone).
+        slot_idx = getattr(self, "_p1_buf_idx", 0)
+        self._p1_buf_idx = 1 - slot_idx
+        if getattr(self, "_p1_h2d_events", None) is None:
+            self._p1_h2d_events: list[torch.npu.Event | None] = [None, None]
+        prev_ev = self._p1_h2d_events[slot_idx]
+        if prev_ev is not None:
+            prev_ev.synchronize()
+
+        need_slots = n_steps * n_groups * num_tokens_padded
+        pin_memory = self.device.type == "npu" and is_pin_memory_available()
+        if getattr(self, "_p1_slots_pins", None) is None:
+            cap_slots = max(need_slots, n_steps * n_groups * self.max_num_reqs)
+            self._p1_slots_pins = [
+                torch.empty((cap_slots,), dtype=bt.slot_mappings.dtype, pin_memory=pin_memory) for _ in range(2)
+            ]
+            self._p1_slots_devs = [
+                torch.empty((cap_slots,), dtype=bt.slot_mappings.dtype, device=self.device) for _ in range(2)
+            ]
+        elif self._p1_slots_pins[slot_idx].numel() < need_slots:
+            cap_slots = max(need_slots, n_steps * n_groups * self.max_num_reqs)
+            self._p1_slots_pins[slot_idx] = torch.empty(
+                (cap_slots,), dtype=bt.slot_mappings.dtype, pin_memory=pin_memory
+            )
+            self._p1_slots_devs[slot_idx] = torch.empty((cap_slots,), dtype=bt.slot_mappings.dtype, device=self.device)
+        need_seqs = n_steps * num_reqs_padded
+        if getattr(self, "_p1_seqs_pins", None) is None:
+            cap_seqs = max(need_seqs, n_steps * self.max_num_reqs)
+            self._p1_seqs_pins = [torch.empty((cap_seqs,), dtype=torch.int32, pin_memory=pin_memory) for _ in range(2)]
+            self._p1_seqs_devs = [torch.empty((cap_seqs,), dtype=torch.int32, device=self.device) for _ in range(2)]
+        elif self._p1_seqs_pins[slot_idx].numel() < need_seqs:
+            cap_seqs = max(need_seqs, n_steps * self.max_num_reqs)
+            self._p1_seqs_pins[slot_idx] = torch.empty((cap_seqs,), dtype=torch.int32, pin_memory=pin_memory)
+            self._p1_seqs_devs[slot_idx] = torch.empty((cap_seqs,), dtype=torch.int32, device=self.device)
+
+        slots_pin_flat = self._p1_slots_pins[slot_idx][:need_slots]
+        seqs_pin_flat = self._p1_seqs_pins[slot_idx][:need_seqs]
+        slots_np = slots_pin_flat.view(n_steps, n_groups, num_tokens_padded).numpy()
+        seqs_np = seqs_pin_flat.view(n_steps, num_reqs_padded).numpy()
+        slots_np.fill(-1)
+        seqs_np.fill(0)
+
+        active = idx_mapping_np >= 0
+        all_active = bool(active.all())
+        rows = idx_mapping_np if all_active else np.where(active, idx_mapping_np, 0)
+
+        for s_idx in range(n_steps):
+            step = s_idx + 1
+            if self.advance_draft_positions:
+                pos_s = np.minimum(base_pos_np + s_idx, self.max_model_len - 1)
+                seq_s = np.minimum(seq_ub_np + step, self.max_model_len)
+            else:
+                pos_s = base_pos_np
+                seq_s = np.minimum(seq_ub_np, self.max_model_len)
+            seqs_np[s_idx, :num_reqs] = seq_s
+            for g, (btable, bsize) in enumerate(zip(bt.block_tables_cpu, bt.kernel_block_sizes)):
+                if not bt._slot_mapping_enabled[g]:
+                    continue
+                bnums = btable[rows, pos_s // bsize]
+                sl = bnums * bsize + (pos_s % bsize)
+                if all_active:
+                    slots_np[s_idx, g, :num_reqs] = sl
+                else:
+                    slots_np[s_idx, g, :num_reqs][active] = sl[active]
+
+        # Two packed contiguous non_blocking H2D transfers (slots + seqs) covering all K-1 steps.
+        slots_dev_flat = self._p1_slots_devs[slot_idx][:need_slots]
+        slots_dev_flat.copy_(slots_pin_flat, non_blocking=True)
+        seqs_dev_flat = self._p1_seqs_devs[slot_idx][:need_seqs]
+        seqs_dev_flat.copy_(seqs_pin_flat, non_blocking=True)
+        if self.device.type == "npu":
+            ev = self._p1_h2d_events[slot_idx]
+            if ev is None:
+                ev = torch.npu.Event()
+                self._p1_h2d_events[slot_idx] = ev
+            ev.record()
+        return (
+            slots_dev_flat.view(n_steps, n_groups, num_tokens_padded),
+            seqs_dev_flat.view(n_steps, num_reqs_padded),
+        )
+
     def _multi_step_decode(
         self,
         num_reqs: int,
@@ -339,16 +477,15 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
         seq_lens_cpu_upper_bound: torch.Tensor | None = None,
         num_speculative_steps: int | None = None,
     ) -> None:
-        """K>1 draft decode: per-step FULL replay or eager CPU slot mappings."""
+        """K>1 draft decode: zero-D2H precomputed FULL replay or eager CPU slot mappings."""
         commit = get_async_mtp_commit()
         if commit is not None:
+            # Waits ONLY on Main Graph rejection event while Draft Step 0 runs on NPU!
             commit()
             set_async_mtp_commit(None)
 
         assert seq_lens_cpu_upper_bound is not None
-        positions = self.input_buffers.positions[:num_reqs]
-        query_start_loc = self.input_buffers.query_start_loc[: num_reqs + 1]
-        idx_mapping = self.idx_mapping[:num_reqs]
+        assert num_speculative_steps is not None
         seq_ub = seq_lens_cpu_upper_bound
         rejected = getattr(self, "_last_num_rejected_cpu", None)
         if rejected is not None and rejected.numel() >= num_reqs:
@@ -356,16 +493,90 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
             seq_ub[:num_reqs] = seq_ub[:num_reqs] - rejected[:num_reqs].to(seq_ub.dtype)
 
         assert num_speculative_steps is not None
-        # The captured single-step decode graph writes only to draft_tokens[:, 1]
-        # and does not advance inputs between steps, so keep K>2 draft decode eager.
-        use_full = batch_desc.cg_mode == CUDAGraphMode.FULL and num_speculative_steps <= 2
+        use_full = batch_desc.cg_mode == CUDAGraphMode.FULL
         draft_cg_mode = CUDAGraphMode.FULL if use_full else CUDAGraphMode.NONE
+        num_reqs_padded = batch_desc.num_reqs or num_reqs
+        idx_np = getattr(self, "_last_decode_idx_mapping_np", None)
+        target_seq_np = getattr(self, "_last_decode_target_seq_np", None)
+
+        # Fast path: FULL graph + CPU host mirrors -> precompute ALL K-1 steps in 1 packed H2D,
+        # zero D2H syncs inside the loop!
+        if (
+            use_full
+            and not skip_attn
+            and idx_np is not None
+            and target_seq_np is not None
+            and idx_np.shape[0] == num_reqs
+            and target_seq_np.shape[0] == num_reqs
+            and num_speculative_steps > 1
+        ):
+            assert self.decode_cudagraph_manager is not None
+            rej_np = (
+                rejected[:num_reqs].numpy().astype(np.int64, copy=False)
+                if rejected is not None and rejected.numel() >= num_reqs
+                else np.zeros(num_reqs, dtype=np.int64)
+            )
+            kept_seq_np = np.maximum(target_seq_np - rej_np, 1)
+            base_pos_np = (
+                np.minimum(kept_seq_np, self.max_model_len - 1)
+                if self.advance_draft_positions
+                else np.maximum(kept_seq_np - 1, 0)
+            )
+            slots_dev, seqs_dev = self._precompute_decode_steps_310p(
+                num_reqs=num_reqs,
+                num_reqs_padded=num_reqs_padded,
+                num_tokens_padded=batch_desc.num_tokens,
+                num_speculative_steps=num_speculative_steps,
+                idx_mapping_np=idx_np,
+                base_pos_np=base_pos_np,
+                seq_ub_np=kept_seq_np,
+            )
+            # Build attn_metadata ONCE (for block_tables binding); seq_lens updated via D2D per step!
+            attn_metadata = self._build_draft_attn_metadata(
+                num_reqs=num_reqs,
+                num_reqs_padded=num_reqs_padded,
+                num_tokens_padded=batch_desc.num_tokens,
+                seq_lens_cpu_upper_bound=seq_ub,
+                step=1,
+                cg_mode=batch_desc.cg_mode,
+            )
+            for s_idx, step in enumerate(range(1, num_speculative_steps)):
+                # Pure D2D on compute stream: ZERO host sync, ZERO host race!
+                self.block_tables.slot_mappings[:, : batch_desc.num_tokens].copy_(slots_dev[s_idx])
+                if attn_metadata is not None:
+                    step_seq = seqs_dev[s_idx]
+                    for meta in attn_metadata.values():
+                        if meta is None:
+                            continue
+                        if getattr(meta, "seq_lens", None) is not None:
+                            meta.seq_lens = step_seq[: meta.seq_lens.shape[0]]
+                self._set_draft_step(step)
+                self._pending_draft_attn_metadata = attn_metadata
+                draft_tokens, hidden_states = self.decode_cudagraph_manager.run_fullgraph(batch_desc)
+                update_draft_inputs_cpu(
+                    draft_tokens,
+                    self.current_draft_step,
+                    hidden_states,
+                    self.draft_tokens,
+                    self.hidden_states,
+                    self.input_buffers,
+                    self.sample_src_positions,
+                    num_reqs,
+                    self.max_model_len,
+                    num_speculative_steps,
+                    advance_draft_positions=self.advance_draft_positions,
+                    num_tokens_padded=batch_desc.num_tokens,
+                )
+            return
+
+        # Fallback path (eager / skip_attn / missing host mirrors)
+        positions = self.input_buffers.positions[:num_reqs]
+        query_start_loc = self.input_buffers.query_start_loc[: num_reqs + 1]
+        idx_mapping = self.idx_mapping[:num_reqs]
         attn_metadata = None
         slot_mappings_by_layer = None
-        # vLLM #60335 passes the per-batch step count on main.
         for step in range(1, num_speculative_steps):
             if not skip_attn and (self.advance_draft_positions or step == 1):
-                # Host slot_mapping + attn metadata must run outside capture.
                 slot_mappings_by_layer = self._compute_draft_slot_mappings(
                     idx_mapping,
                     query_start_loc,
@@ -374,7 +585,7 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
                 )
                 attn_metadata = self._build_draft_attn_metadata(
                     num_reqs=num_reqs,
-                    num_reqs_padded=batch_desc.num_reqs or num_reqs,
+                    num_reqs_padded=num_reqs_padded,
                     num_tokens_padded=batch_desc.num_tokens,
                     seq_lens_cpu_upper_bound=seq_ub,
                     step=step,
@@ -386,13 +597,27 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
                             continue
                         seq_lens = getattr(meta, "seq_lens", None)
                         if seq_lens is not None and seq_lens.device != self.device:
-                            meta.seq_lens = seq_lens.to(device=self.device, non_blocking=False)
+                            meta.seq_lens = seq_lens.to(device=self.device, non_blocking=True)
 
             self._set_draft_step(step)
             if use_full:
                 assert self.decode_cudagraph_manager is not None
                 self._pending_draft_attn_metadata = attn_metadata
-                self.decode_cudagraph_manager.run_fullgraph(batch_desc)
+                draft_tokens, hidden_states = self.decode_cudagraph_manager.run_fullgraph(batch_desc)
+                update_draft_inputs_cpu(
+                    draft_tokens,
+                    self.current_draft_step,
+                    hidden_states,
+                    self.draft_tokens,
+                    self.hidden_states,
+                    self.input_buffers,
+                    self.sample_src_positions,
+                    num_reqs,
+                    self.max_model_len,
+                    num_speculative_steps,
+                    advance_draft_positions=self.advance_draft_positions,
+                    num_tokens_padded=batch_desc.num_tokens,
+                )
                 if attn_metadata is not None:
                     self._update_decode_attn_metadata(attn_metadata, 1, num_reqs)
             else:

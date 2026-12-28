@@ -5,11 +5,12 @@ import sys
 from copy import copy
 from importlib.machinery import ModuleSpec
 from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from torch import nn
 from transformers import Qwen3MoeConfig
-from vllm.config import DeviceConfig, ModelConfig, SpeculativeConfig, VllmConfig, replace
+from vllm.config import DeviceConfig, ModelConfig, SpeculativeConfig, VllmConfig
 from vllm.config.parallel import ParallelConfig
 from vllm.model_executor import model_loader
 from vllm.platforms import current_platform
@@ -20,12 +21,12 @@ from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
 from vllm_ascend import ascend_config, ascend_forward_context, utils
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.models import qwen3_dflash
 from vllm_ascend.patch.worker import patch_dspark
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpeculator
 from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import AscendDFlash2Speculator
 from vllm_ascend.worker.v2.spec_decode.dspark.speculator import AscendDSparkSpeculator
 from vllm_ascend.worker.v2.spec_decode.mtp.speculator import AscendMTPSpeculator
-from vllm_ascend.worker.v2.spec_decode.pcp_utils import build_dspark_draft_config
 
 
 @pytest.fixture
@@ -126,11 +127,7 @@ def test_draft_loading_preserves_target_megamoe(monkeypatch, megamoe_target, met
     target.model = nn.Module()
     draft = nn.Module()
     draft.model = nn.Module()
-    draft_config = copy(build_dspark_draft_config(target_config) if method == "dspark" else target_config)
-    if method != "mtp":
-        # Upstream DFlash initialization replicates DFlash, DFlash2 and DSpark
-        # drafts across target PCP ranks. Start at the loader to avoid GPU buffers.
-        draft_config.parallel_config = replace(draft_config.parallel_config, prefill_context_parallel_size=1)
+    draft_config = copy(target_config)
 
     calls = []
 
@@ -140,19 +137,21 @@ def test_draft_loading_preserves_target_megamoe(monkeypatch, megamoe_target, met
         assert not utils.lmhead_tp_enable()
         assert model_config is target_config.speculative_config.draft_model_config
         assert vllm_config is not target_config
-        assert vllm_config.parallel_config.prefill_context_parallel_size == (8 if method == "mtp" else 1)
-        # The replica's EP=1 downgrade belongs to the draft configuration.
+        assert vllm_config.parallel_config.prefill_context_parallel_size == 8
+        # Replicated attention still uses the physical expert-parallel group.
         assert initialized[-1] is not initialized[0]
-        assert initialized[-1].enable_fused_mc2 == (1 if method == "mtp" else 0)
+        assert initialized[-1].enable_fused_mc2 == 1
         calls.append("get_model")
         return draft
 
     def post_process(config):
         assert config is draft_config
+        if speculator_cls is AscendDFlashSpeculator:
+            assert config.model_config is target_config.model_config
         assert_target_active()
         calls.append("post_process")
 
-    has_post_process = speculator_cls is AscendDFlash2Speculator
+    has_post_process = speculator_cls in (AscendDFlashSpeculator, AscendDFlash2Speculator)
     if has_post_process:
         draft.post_process = post_process
 
@@ -163,13 +162,16 @@ def test_draft_loading_preserves_target_megamoe(monkeypatch, megamoe_target, met
 
     spec = speculator_cls.__new__(speculator_cls)
     spec.vllm_config = draft_config
+    spec.draft_model_config = draft_config.speculative_config.draft_model_config
     if method == "dspark":
+        spec.context_kv_only = draft_config.speculative_config.prefill_context_kv_only
         spec.use_draft_logits = False
         spec.draft_logits = None
         spec.enable_adaptive_verification = False
     if method == "mtp":
         spec.method = method
-        spec.draft_model_config = target_config.speculative_config.draft_model_config
+        spec.use_draft_logits = False
+        spec.use_acceptance_estimator = False
         # Trigger a second reconstruction inside the real MTP weight loader.
         target_config.speculative_config.moe_backend = "auto"
         spec.draft_vllm_config = spec._create_draft_vllm_config()
@@ -181,3 +183,21 @@ def test_draft_loading_preserves_target_megamoe(monkeypatch, megamoe_target, met
     assert calls == (["get_model", "post_process"] if has_post_process else ["get_model"])
     assert not ascend_config.is_draft_config_context()
     assert_target_active()
+
+
+def test_dflash_rejects_quantized_fc_only_with_quarot(monkeypatch):
+    cls = qwen3_dflash.AscendDFlashQwen3ForCausalLM
+    draft = cls.__new__(cls)
+    nn.Module.__init__(draft)
+    draft.model = nn.Module()
+    monkeypatch.setattr(qwen3_dflash, "get_rotation_path", lambda config: config.rotation_path)
+    align = Mock()
+    monkeypatch.setattr(qwen3_dflash, "align_draft_weights", align)
+
+    config = SimpleNamespace(rotation_path="rotation.safetensors")
+    draft.post_process(config)  # No auxiliary FC.
+    draft.model.fc = SimpleNamespace(quant_method=object())
+    with pytest.raises(ValueError, match="unquantized DFlash FC"):
+        draft.post_process(config)
+    draft.post_process(SimpleNamespace(rotation_path=None))
+    align.assert_not_called()

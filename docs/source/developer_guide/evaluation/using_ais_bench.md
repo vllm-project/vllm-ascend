@@ -219,7 +219,7 @@ ais_bench --models vllm_api_general_chat --datasets gsm8k_gen_0_shot_cot_chat_pr
 
 After each dataset execution, you can get the result from saved files such as `outputs/default/20250628_151326`. There is an example as follows:
 
-```shell
+```output
 20250628_151326/
 ├── configs # Combined configuration file for model tasks, dataset tasks, and result presentation tasks
 │   └── 20250628_151326_29317.py
@@ -278,7 +278,7 @@ ais_bench --models vllm_api_stream_chat --datasets textvqa_gen_base64 --summariz
 
 After execution, you can get the result from saved files. There is an example as follows:
 
-```shell
+```output
 20251031_070226/
 |-- configs # Combined configuration file for model tasks, dataset tasks, and result presentation tasks
 |   `-- 20251031_070226_122485.py
@@ -314,7 +314,7 @@ mv textvqa/*.jsonl textvqa/textvqa_json/
 
 you may encounter the following error:
 
-```bash
+```output
 AISBench - ERROR - /vllm-workspace/benchmark/ais_bench/benchmark/clients/base_client.py - raise_error - 35 - [AisBenchClientException] Request failed: HTTP status 400. Server response: {"error":{"message":"1 validation error for ChatCompletionContentPartImageParam\nimage_url\n  Input should be a valid dictionary [type=dict_type, input_value='data/textvqa/train_images/b2ae0f96dfbea5d8.jpg', input_type=str]\n    For further information visit https://errors.pydantic.dev/2.12/v/dict_type None","type":"BadRequestError","param":null,"code":400}}
 ```
 

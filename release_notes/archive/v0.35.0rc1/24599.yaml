@@ -1,0 +1,15 @@
+pr: 24599
+entries:
+  - category: feature
+    text: >-
+      DeepSeek V4.1 Flash on Ascend 950 can opt into native FlashMLA attention with packed SWA and C1/C2
+      KV caches, batch-wide sparse Prefill, and noncausal DSpark SWA. Select `--attention-backend
+      FLASHMLA_MEGA_ATTN_DSV41`. The deployment image provides the external FlashMLA and DeepGEMM
+      wheels, TileLang and TileKernels runtime dependencies, and the matching projection cache.
+  - category: performance
+    text: >-
+      The FlashMLA backend calls the native Q-A/SWA KV and C2 score/KV projections directly. PD Decode
+      workers with recompute scheduling enabled submit fused WoA/WoB in one native call and keep one
+      Wo weight layout. Deploy the single- and multi-tile WoA/WoB cache variants before startup. Decode prepares SWA slots and positions in the metadata builder
+      and reuses C1/C2 slot mappings across compatible attention layers.
+      Prefill uses the standard two-stage output projection.

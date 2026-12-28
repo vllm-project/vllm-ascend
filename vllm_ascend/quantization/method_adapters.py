@@ -23,7 +23,7 @@ from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.linear import LinearMethodBase, RowParallelLinear
 from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
 from vllm.model_executor.parameter import BlockQuantScaleParameter, PerTensorScaleParameter
-from vllm.model_executor.utils import set_weight_attrs
+from vllm.model_executor.utils import copy_weight_, set_weight_attrs
 
 from vllm_ascend.distributed.parallel_state import get_mlp_tp_group, get_otp_group
 from vllm_ascend.utils import mlp_tp_enable, oproj_tp_enable
@@ -53,7 +53,7 @@ def _make_mx_scale_weight_loader(
         # exact local shape before applying any global TP offset to avoid
         # slicing the same shard twice.
         if loaded_weight.shape == param.shape:
-            param.data.copy_(loaded_weight)
+            copy_weight_(param.data, loaded_weight)
             return None
 
         input_dim = getattr(param, "input_dim", None)
@@ -64,7 +64,7 @@ def _make_mx_scale_weight_loader(
             scale_start = global_start // group_size
             scale_count = param.shape[input_dim]
             loaded_weight = loaded_weight.narrow(input_dim, scale_start, scale_count)
-            param.data.copy_(loaded_weight)
+            copy_weight_(param.data, loaded_weight)
             return None
         return weight_loader(param, loaded_weight)
 

@@ -133,6 +133,7 @@ class ExternalDPConfig:
     acceptance_rate: dict[str, Any] = field(default_factory=dict)
     api_keyword_args: dict[str, Any] | list | None = None
     expected_response: dict[str, Any] = field(default_factory=dict)
+    data_parallel_multi_port: bool = False
 
     @property
     def is_disaggregated_prefill(self) -> bool:
@@ -197,7 +198,7 @@ def resolve_current_node_index(config: ExternalDPConfig) -> int:
 
 
 class ExternalDPConfigLoader:
-    """Load, normalize, and validate external DP YAML files."""
+    """Load, normalize, and validate external DP configs."""
 
     @classmethod
     def from_yaml(
@@ -207,6 +208,18 @@ class ExternalDPConfigLoader:
         cluster_ips: list[str] | None = None,
     ) -> ExternalDPConfig:
         raw_config = cls._load_yaml(yaml_path)
+        return cls.from_mapping(raw_config, cluster_ips=cluster_ips)
+
+    @classmethod
+    def from_mapping(
+        cls,
+        raw_config: dict[str, Any],
+        *,
+        cluster_ips: list[str] | None = None,
+    ) -> ExternalDPConfig:
+        """Build the deployment config from an already parsed mapping."""
+        if not isinstance(raw_config, dict):
+            raise TypeError(f"config must be a mapping, got {type(raw_config).__name__}")
         cls._validate_root(raw_config)
 
         num_nodes = int(raw_config["num_nodes"])
@@ -237,6 +250,7 @@ class ExternalDPConfigLoader:
             acceptance_rate=dict(raw_config.get("acceptance_rate", {})),
             api_keyword_args=raw_config.get("api_keyword_args"),
             expected_response=dict(raw_config.get("expected_response", {})),
+            data_parallel_multi_port=raw_config.get("data_parallel_multi_port", False),
         )
         cls._validate_config(config)
         return config

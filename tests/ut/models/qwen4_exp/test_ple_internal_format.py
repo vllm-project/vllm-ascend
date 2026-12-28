@@ -19,7 +19,18 @@ from unittest.mock import Mock
 import pytest
 import torch
 import torch.nn.functional as F
+from vllm.config.compilation import CUDAGraphMode
+from vllm.v1.kv_cache_interface import MambaSpec
 
+from tests.ut.ops.test_gdn_attn_builder import BatchSpec, _make_vllm_config, create_common_attn_metadata
+from tests.ut.worker.test_pcp_manager_v2 import (
+    _cpu_block_tables,
+    _make_factory_pcp_manager,
+    _make_pcp_config,
+    _make_policy_batch,
+    _mock_async_copy_to_cpu,
+    _partition_batch,
+)
 from vllm_ascend.models.qwen4_exp import ple
 
 
@@ -54,68 +65,6 @@ def test_compact_prefill_output_matches_dense_reference() -> None:
     torch.testing.assert_close(output, expected)
     torch.testing.assert_close(conv_output, F.silu(source))
     assert conv_output.untyped_storage().data_ptr() == storage
-
-
-def test_compact_prefill_path_matches_upstream_state_semantics() -> None:
-    from vllm.models.qwen4_exp.amd.ple_layer import Qwen4ExpPLELayer
-
-    torch.manual_seed(1)
-    num_prefills = 2
-    num_prefill_tokens = 5
-    hidden_size = 4
-    conv_state_len = 9
-    metadata = SimpleNamespace(
-        query_start_loc_p=torch.tensor([0, 2, 5], dtype=torch.int32),
-        non_spec_query_start_loc=torch.tensor([0, 2, 5], dtype=torch.int32),
-        has_initial_states_p=torch.tensor([False, True]),
-        max_prefill_query_len=3,
-    )
-    layer = SimpleNamespace(
-        conv_state_len=conv_state_len,
-        short_conv_dilation=3,
-    )
-    x_p = torch.randn(num_prefill_tokens, hidden_size)
-    conv_weights = torch.randn(hidden_size, 4)
-    state_indices = torch.tensor([0, 2], dtype=torch.int32)
-    reference_state = torch.randn(4, hidden_size, conv_state_len)
-    compact_state = reference_state.clone()
-
-    original_attr = "_ascend_original_short_conv_dilated_prefill_batched"
-    original = getattr(Qwen4ExpPLELayer, original_attr, None)
-    if original is None:
-        original = getattr(
-            Qwen4ExpPLELayer,
-            "_short_conv_dilated_prefill_batched",
-            None,
-        )
-    if original is None:
-        pytest.skip("upstream uses the fused PLE prefill dispatcher")
-    assert original is not None
-    expected = original(
-        layer,
-        x_p,
-        metadata,
-        reference_state,
-        conv_weights,
-        state_indices,
-        num_prefills,
-        0,
-        num_prefill_tokens,
-    )
-    actual = ple._short_conv_dilated_prefill_batched(
-        layer,
-        x_p,
-        metadata,
-        compact_state,
-        conv_weights,
-        state_indices,
-        num_prefills,
-        0,
-        num_prefill_tokens,
-    )
-
-    torch.testing.assert_close(actual, expected)
-    torch.testing.assert_close(compact_state, reference_state)
 
 
 def test_compact_prefill_path_bounds_convolution_batch(
@@ -234,6 +183,122 @@ def _make_ple_layer(state: torch.Tensor, dispatch: object) -> SimpleNamespace:
         conv1d=SimpleNamespace(weight=torch.randn(4, 1, 4)),
         _short_conv_dilated_dispatch=dispatch,
     )
+
+
+def _ple_pcp_batches(monkeypatch, layer, lengths, pcp, dcp=1):
+    device = torch.device("cpu")
+    config = _make_pcp_config(CUDAGraphMode.NONE)
+    config.parallel_config.prefill_context_parallel_size = pcp
+    config.parallel_config.decode_context_parallel_size = dcp
+    batch = _make_policy_batch(lengths, [n > 1 for n in lengths])
+    monkeypatch.setattr("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", _mock_async_copy_to_cpu)
+    cfg = _make_vllm_config(num_speculative_tokens=3)
+    cfg.cache_config.replayssm_buffer_len = 0
+    cfg.parallel_config = config.parallel_config
+    cfg.compilation_config.static_forward_context[layer.prefix] = layer
+    spec = MambaSpec(block_size=16, shapes=((12, 4),), dtypes=(torch.float32,))
+    seq_lens = [n + (10 if i != 1 else 0) for i, n in enumerate(lengths)]
+    common = create_common_attn_metadata(BatchSpec(seq_lens, lengths), 16, device)
+    common.block_table_tensor[:, 0] = torch.tensor([2, 1, 3, 0][: len(lengths)])
+    for rank in range(pcp):
+        manager = _make_factory_pcp_manager(
+            config, rank, batch_capacity=batch.num_tokens, block_tables=_cpu_block_tables(capacity=batch.num_tokens)
+        )
+        _partition_batch(manager, batch)
+        common.pcp_context = manager.build_attention_context()
+        group = SimpleNamespace(rank_in_group=rank)
+        monkeypatch.setattr("vllm_ascend.ops.recurrent_pcp.get_pcp_group", Mock(return_value=group))
+        builder = ple.AscendPCPPLEMetadataBuilder(spec, [layer.prefix], cfg, device)
+        yield common.pcp_context, builder.build(0, common)
+
+
+@pytest.mark.parametrize("dcp", [1, 2])
+def test_pcp_prefill_matches_global_convolution(monkeypatch, dcp):
+    torch.manual_seed(0)
+    # Long dual chunks, short new and resumed requests, and a null block.
+    lengths = [97, 7, 5, 4]
+    state = torch.randn(4, 12, 4)
+    layer: SimpleNamespace = _make_ple_layer(
+        state.clone(), lambda **kw: ple.Qwen4ExpPLELayer._short_conv_dilated_dispatch(layer, **kw)
+    )
+    layer.short_conv_dilation = 3
+    inputs = torch.randn(sum(lengths), 4)
+    writebacks = []
+
+    def prefill(inputs, residual, conv_state, conv_weights, state_indices, outer_residual, **kwargs):
+        # Fusing the residuals in the kernel changes BF16 rounding.
+        assert outer_residual is None
+        write_back = kwargs.get("write_back", True)
+        writebacks.append(write_back)
+        for i, slot in enumerate(state_indices):
+            if slot == ple.NULL_BLOCK_ID:
+                continue
+            start, end = kwargs["query_start_loc"][i : i + 2]
+            history = conv_state[slot, :9] if kwargs["has_initial_states"][i] else inputs.new_zeros(9, 4)
+            x = torch.cat((history, inputs[start:end]))
+            y = F.conv1d(x.T.unsqueeze(0), conv_weights[:, None], groups=4, dilation=kwargs["dilation"])
+            # CPU SiLU can round differently for different segment lengths in FP32.
+            residual[start:end].copy_(F.silu(y.squeeze(0).T.double()))
+            if write_back:
+                conv_state[slot, :9] = x[-9:]
+
+    monkeypatch.setattr("vllm.models.qwen4_exp.amd.ple_layer.ple_conv", ple._ple_conv_ascend)
+    monkeypatch.setattr(ple, "ple_conv_prefill", prefill)
+    monkeypatch.setattr(ple, "_get_allow_internal_format", lambda: True)
+    monkeypatch.setattr(ple, "_set_allow_internal_format", Mock())
+    monkeypatch.setattr(ple, "wait_for_kv_layer_from_connector", Mock())
+    monkeypatch.setattr("vllm.model_executor.layers.mamba.mamba_utils.is_conv_state_dim_first", lambda: False)
+    forward = SimpleNamespace(attn_metadata={})
+    monkeypatch.setattr("vllm.forward_context.get_forward_context", lambda: forward)
+    wrapped = ple._wrap_ple_short_conv(Mock())
+    batches = list(_ple_pcp_batches(monkeypatch, layer, lengths, 2, dcp))
+    # Run the upstream dispatcher once on the original, unpartitioned batch.
+    expected = torch.zeros_like(inputs)
+    expected_state = state.clone()
+    ple.Qwen4ExpPLELayer._short_conv_dilated_dispatch(
+        layer, inputs, expected, None, batches[0][1], expected_state, layer.conv1d.weight[:, 0]
+    )
+    local_inputs, sends = [], []
+    for context, metadata in batches:
+        local = inputs.new_full((context.local_num_tokens, 4), float("nan"))
+        local[: context.local_token_indices.numel()] = inputs[context.local_token_indices]
+        local_inputs.append(local)
+        sends.append(local[metadata.pcp_send_rows])
+    assert len({len(s) for s in sends}) == 1
+    assert len(sends[0]) < len(local_inputs[0])
+    group = Mock()
+    group.all_gather.return_value = torch.cat(sends)
+    monkeypatch.setattr(ple, "get_pcp_group", lambda: group)
+    for (context, metadata), local, send in zip(batches, local_inputs, sends, strict=True):
+        layer.kv_cache[0].copy_(state)
+        forward.attn_metadata[layer.prefix] = metadata
+        output, outer = torch.randn_like(local), torch.randn_like(local)
+        reference = output.clone()
+        ids = context.local_token_indices
+        reference[: ids.numel()] += expected[ids]
+        wrapped(layer, local, output, outer)
+        torch.testing.assert_close(group.all_gather.call_args.args[0], send, equal_nan=True)
+        torch.testing.assert_close(output, reference + outer, rtol=0, atol=0)
+        torch.testing.assert_close(layer.kv_cache[0], expected_state, rtol=0, atol=0)
+    assert group.all_gather.call_count == 2
+    assert writebacks == [True, False, False]  # Global reference, then the two local ranks.
+
+
+# [5, 49] needs 45 window rows on rank 0 and 54 on rank 1. Both must fall back.
+@pytest.mark.parametrize("lengths", [[1, 50], [32], [5, 49]])
+def test_pcp_prefill_keeps_global_layout_for_mixed_or_short_batch(monkeypatch, lengths):
+    layer = _make_ple_layer(torch.empty(3, 12, 4), Mock())
+    for context, metadata in _ple_pcp_batches(monkeypatch, layer, lengths, 2):
+        assert torch.equal(metadata.pcp_restore_idx[: sum(lengths)], context.hidden_restore_idx)
+
+
+# With [127, 5], rank 0 owns the replicated request but has one padding row.
+@pytest.mark.parametrize("lengths,dcp,send_rows,local_tokens", [([256], 1, 18, 32), ([127, 5], 2, 20, 21)])
+def test_pcp_prefill_gathers_only_boundary_rows(monkeypatch, lengths, dcp, send_rows, local_tokens):
+    layer = _make_ple_layer(torch.empty(3, 12, 4), Mock())
+    for _, metadata in _ple_pcp_batches(monkeypatch, layer, lengths, 8, dcp):
+        assert metadata.pcp_send_rows.numel() == send_rows
+        assert metadata.pcp_local.num_prefill_tokens == local_tokens
 
 
 def test_ple_wrap_dispatches_sd_state(monkeypatch: pytest.MonkeyPatch) -> None:

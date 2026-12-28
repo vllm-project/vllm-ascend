@@ -2,7 +2,9 @@
 # Extracted with vllm-project/recipes@cb7c0e949bcb2bf580fcbd0d1d4e2e69ebf502ee.
 
 meta:
-  date_updated: "2026-11-27"
+  default_variant:
+    ascend_910b: ascend_w4a8
+  date_updated: "2026-12-23"
   hardware:
     # verified: the four-node DP4/TP8 pool came up completely, /health returned
     # 200, and both a single request and 8 concurrent requests returned 200.
@@ -12,8 +14,16 @@ meta:
     # v0.23.0 line the stable tag below pins; accuracy run planned for
     # December (companion Ascend recipe vllm-ascend/vllm-ascend-recipes#130).
     ascend_910c: supported
+    ascend_950dt: supported
 
 hardware_notes:
+  ascend_950dt:
+    title: DeepSeek-V4-Pro-0813 on Ascend 950DT
+    body: |
+      Use the FP8 (0813) variant with eight 96 GB NPUs per host. The
+      co-located preset uses two hosts, Mooncake 2P1D uses eight, and
+      Memcache 1P1D uses six. The checkpoint includes DSpark.
+      These configurations follow the tutorial and await hardware validation.
   ascend_910b:
     title: W4A8 multi-node co-located deployment on Atlas 800I A2 (910B4)
     body: |
@@ -47,7 +57,7 @@ hardware_notes:
       href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/DeepSeek-V4-Pro.html
 
   ascend_910c:
-    title: "Verified topology is 2-node DP2×TP16"
+    title: "Verified co-located topology is 2-node DP2×TP16"
     body: |
       First-party verified 2026-10-28 on 2x Atlas 800 A3 with the v0.23.0rc1
       pre-release image: DP2xTP16 + MTP with a FULL_DECODE_ONLY compilation
@@ -82,45 +92,43 @@ strategy_hardware:
   multi_node_tep:
     npu: unsupported
   pd_cluster:
-    # npu: unsupported keeps the brand-level default off (the base lists
-    # pd_cluster, so absence would fail open); the specific ascend_910b key
-    # overrides it for the A2 preset lane.
+    # Select a preset for the hardware-specific router and transfer settings.
     npu: unsupported
-    # The A2 4P+4D lane is offered through the `ascend_pd_a2` preset below
-    # (tutorial §5.2 "A2 series" tab); the plain pools stay selectable on
-    # ascend_910b without a preset (schema caveat: the floor does not gate
-    # connector choice and `unsupported` would disable the preset too), so
-    # the notes direct users to the preset.
-    # ascend_910c PD stays with the tutorial for now: the external-DP PCP
-    # preset shape renders, but the vLLM v0.32.0 supervisor in the pinned
-    # image splits devices by TP x PP only, so a multi-port PCP pool cannot
-    # actually start (fixed upstream in 0.34.0) — see the PD note.
     ascend_910b: supported
-  # Validated topology is a co-located multi-node pool, not prefill/decode
-  # disaggregation: all four nodes form one DP group with one local DP rank
-  # each, so this declares the cross-node DEP combination.
+    ascend_910c: supported
+    ascend_950dt: supported
   multi_node_dep:
     npu: unsupported
     ascend_910b: supported
+    ascend_950dt: supported
 
 strategy_min_gpus:
-  # On ascend_910c the verified deployment needs two 16-NPU nodes; single-node
-  # strategies cannot clear this floor and drop out on that hardware. The
-  # A2 PD lane (ascend_910b) needs four nodes per pool.
+  # A3 uses two 16-device hosts for co-located serving or two per PD pool.
+  # A2 PD needs four hosts per pool.
   ascend_910c:
     multi_node_tp_dp: 32
+    pd_cluster: 64
   ascend_910b:
     pd_cluster: 64
+  ascend_950dt:
+    multi_node_dep: 16
+    pd_cluster: 48
 
 variants:
   # Variants inherited from the base recipe (default / fp8 / dspark) are also
-  # visible on Ascend and must pin an Ascend installation explicitly on both
-  # A2 (910B) and A3 (910C); leaving any Ascend hardware unpinned makes the
+  # visible on Ascend and must pin an Ascend installation explicitly on every
+  # Ascend profile. Leaving any Ascend hardware unpinned makes the
   # renderer fall back to model.docker_image and the generic pip default,
   # which the Ascend configuration check reports as ASC001 (NVIDIA image)
   # and ASC002 (generic pip fallback).
   default:
     hardware_overrides:
+      ascend_950dt: &pro_950dt_image
+        docker_ub: true
+        docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
+        docker_shm_size: "512g"
+        docker_serve_command: "vllm serve"
+        install: {pip: false}
       ascend_910b:
         docker_image: quay.io/ascend/vllm-ascend:v0.32.0rc1
         install:
@@ -132,6 +140,7 @@ variants:
           pip: false
   fp8:
     hardware_overrides:
+      ascend_950dt: *pro_950dt_image
       ascend_910b:
         docker_image: quay.io/ascend/vllm-ascend:v0.32.0rc1
         install:
@@ -143,6 +152,7 @@ variants:
           pip: false
   dspark:
     hardware_overrides:
+      ascend_950dt: *pro_950dt_image
       ascend_910b:
         docker_image: quay.io/ascend/vllm-ascend:v0.32.0rc1
         install:
@@ -324,6 +334,46 @@ variants:
           pip: false
     description: "ModelSlim W4A8+MTP (weights on ModelScope: Eco-Tech/DeepSeek-V4-Pro-w4a8-mtp) — 2x Atlas 800 A3 multi-node DP2xTP16 + MTP (first-party verified 2026-10-28 on the v0.23.0rc1 pre-release from this line, 390 tok/s; pinned to the v0.23.0.post1 stable tag; also fits 2x A3 128G / 4x A2 per the upstream tutorial). Node orchestration args (--data-parallel-address / --data-parallel-rpc-port / --data-parallel-start-rank) are per-node; see the companion Ascend recipe."
 
+  ascend_w4a8_0813_a3:
+    hub: modelscope
+    model_id: Eco-Tech/DeepSeek-V4-Pro-0813-w4a8
+    label: W4A8 0813 (Ascend A3 PD)
+    precision: int4
+    vram_minimum_gb: 1045
+    supported_hardware:
+      - ascend_910c
+    supported_frontends:
+      - python
+    supported_features:
+      - tool_calling
+      - reasoning
+    min_vllm_version: 0.34.0
+    hardware_overrides:
+      ascend_910c:
+        docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
+        docker_serve_command: vllm serve
+        docker_shm_size: 512g
+        install:
+          pip: false
+    extra_args:
+      - --quantization
+      - ascend
+      - --max-model-len
+      - '150000'
+      - --block-size
+      - '32'
+      - --no-disable-hybrid-kv-cache-manager
+      - --attention_config.indexer_kv_dtype
+      - int8
+      - --trust-remote-code
+      - --seed
+      - '1024'
+      - --model-loader-extra-config
+      - '{"enable_multithread_load":true,"num_threads":128}'
+      - --speculative-config
+      - '{"method":"dspark","num_speculative_tokens":5}'
+      - --enable-chunked-prefill
+
 presets:
   ascend_a2_w4a8_multinode_dep:
     label: Ascend A2 W4A8 multi-node DP4/TP8 (4 nodes)
@@ -487,9 +537,8 @@ presets:
       lane uses MooncakeHybridConnector per the tutorial. Note that the
       tutorial §5.1 A2 tab currently shows the w4a8-mtp checkpoint for the
       co-located lane, while this PD lane (and the co-located preset above)
-      documents the 0813-w4a8 checkpoint. The 950DT PD lane of §5.2 and the
-      §5.3 KV-Cache-Pool variants are outside this overlay's hardware scope
-      and are not preset-rendered here.
+      documents the 0813-w4a8 checkpoint. The 950DT presets below use the
+      original 0813 checkpoint.
 
       ## Startup order
 
@@ -626,8 +675,483 @@ presets:
                 dp_size: '{decode_dp_size}'
                 tp_size: 8
 
+  ascend_a3_pd:
+    label: A3 W4A8 0813 PD
+    hardware: ascend_910c
+    strategy: pd_cluster
+    variants:
+      - ascend_w4a8_0813_a3
+    default: false
+    description: Two A3 Prefill nodes (DP1/TP2/PCP8/PP2) and two A3 Decode nodes (DP16/TP2).
+    source:
+      label: DeepSeek-V4-Pro §5.2 (A3 series)
+      href: https://github.com/vllm-project/vllm-ascend/blob/045f9af07bb078760506cf026f9f49286df5cbea/docs/source/tutorials/models/DeepSeek-V4-Pro.md#L884-L1079
+    image:
+      vllm: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
+    select:
+      pd_router: ascend
+      pd_connector: mooncake_ascend
+      frontend: python
+      kv_offload: 'off'
+    runbook: |
+      Stage Eco-Tech/DeepSeek-V4-Pro-0813-w4a8 from ModelScope on all four
+      hosts. Use the same checkpoint path in each container and set NODE_IP
+      and IFACE_NAME to the local service IP and interface on each host.
+
+      Start both pools in parallel. Prefill rank 0 serves HTTP and rank 1
+      joins it as a headless worker. Both use KV port 30000 on their own
+      hosts. Decode uses 30100. The builder launches eight Decode ranks per
+      host with external load balancing in place of the tutorial launcher.
+
+      Use the generated model ID in requests. This preset has been checked
+      for command generation only. Four-node inference is unverified.
+    env:
+      VLLM_USE_V2_MODEL_RUNNER: '1'
+      HCCL_OP_EXPANSION_MODE: AIV
+      HCCL_CONNECT_TIMEOUT: '1200'
+      HCCL_EXEC_TIMEOUT: '3600'
+      VLLM_RPC_TIMEOUT: '3600000'
+      VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
+      PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+      HCCL_IF_IP: $NODE_IP
+      VLLM_HOST_IP: $NODE_IP
+      HCCL_SOCKET_IFNAME: $IFACE_NAME
+      GLOO_SOCKET_IFNAME: $IFACE_NAME
+      TP_SOCKET_IFNAME: $IFACE_NAME
+    roles:
+      prefill:
+        nodes: 2
+        parallelism: tep
+        tp: 2
+        pp: 2
+        pcp: 8
+        env:
+          HCCL_BUFFSIZE: '1024'
+          VLLM_PP_LAYER_PARTITION: 32,29
+        args:
+          - --max-num-batched-tokens
+          - '4096'
+          - --max-num-seqs
+          - '16'
+          - --gpu-memory-utilization
+          - '0.92'
+          - --enable-prefix-caching
+          - --enforce-eager
+          - --master-port
+          - '12321'
+        json_args:
+          --speculative-config:
+            enforce_eager: true
+          --additional-config:
+            enable_cpu_binding: true
+            enable_flashcomm1: true
+            enable_fused_mc2: 1
+          --kv-transfer-config:
+            kv_connector: MooncakeConnectorV2
+            kv_port: 30000
+      decode:
+        nodes: 2
+        parallelism: dep
+        tp: 2
+        pp: 1
+        data_parallel_lb: external
+        env:
+          HCCL_BUFFSIZE: '1800'
+        args:
+          - --max-num-batched-tokens
+          - '180'
+          - --max-num-seqs
+          - '30'
+          - --gpu-memory-utilization
+          - '0.95'
+          - --async-scheduling
+          - --no-enable-prefix-caching
+        json_args:
+          --compilation-config:
+            cudagraph_mode: FULL_DECODE_ONLY
+          --additional-config:
+            ascend_compilation_config:
+              enable_npugraph_ex: true
+              enable_static_kernel: false
+            enable_cpu_binding: true
+            multistream_overlap_shared_expert: true
+            scheduler_config:
+              recompute_scheduler_enable: true
+          --kv-transfer-config:
+            kv_connector: MooncakeConnectorV2
+            kv_port: 30100
+    remove_args:
+      - --kv-cache-dtype
+      - --enable-sleep-mode
+      - --max-cudagraph-capture-size
+      - --data-parallel-hybrid-lb
+
+  ascend_950dt_colocated:
+    label: 950DT two-node DP2 × PCP8 (1M)
+    hardware: ascend_950dt
+    strategy: multi_node_dep
+    variants: [default]
+    default: true
+    source:
+      label: DeepSeek-V4-Pro §5.1 · 950DT (v0.34.0)
+      href: https://github.com/vllm-project/vllm-ascend/blob/d10a1ff47d7ddc62627d3913524b2a49c0dcda46/docs/source/tutorials/models/DeepSeek-V4-Pro.md#L141-L285
+    select:
+      nodes: 2
+      frontend: python
+      features: &pro_950dt_features {spec_decoding: dspark, tool_calling: true, reasoning: true}
+      kv_offload: 'off'
+    dp: 2
+    tp: 1
+    pcp: 8
+    data_parallel_lb: internal
+    args:
+      - --host
+      - 0.0.0.0
+      - --port
+      - '8000'
+      - --served-model-name
+      - dsv4
+      - --data-parallel-rpc-port
+      - '6987'
+      - --seed
+      - '1024'
+      - --max-model-len
+      - '1048576'
+      - --max-num-batched-tokens
+      - '2048'
+      - --max-num-seqs
+      - '16'
+      - --async-scheduling
+      - --no-disable-hybrid-kv-cache-manager
+      - --model-loader-extra-config
+      - '{"enable_multithread_load":true,"num_threads":128}'
+      - --block-size
+      - '32'
+      - --attention_config.indexer_kv_dtype
+      - fp8
+      - --gpu-memory-utilization
+      - '0.95'
+    json_args:
+      --speculative-config: {num_speculative_tokens: 5, draft_sample_method: null}
+      --compilation-config: {cudagraph_mode: FULL_DECODE_ONLY, custom_ops: null}
+      --additional-config:
+        ascend_compilation_config: {enable_npugraph_ex: true, enable_static_kernel: false}
+        enable_cpu_binding: true
+        enable_fused_mc2: 0
+        enable_shared_expert_dp: true
+        multistream_overlap_shared_expert: true
+    remove_env: [NCCL_SOCKET_IFNAME]
+    env:
+      <<: &pro_950dt_common_env
+        GLOO_SOCKET_IFNAME: $IFACE_NAME
+        TP_SOCKET_IFNAME: $IFACE_NAME
+        HCCL_SOCKET_IFNAME: $IFACE_NAME
+        OMP_PROC_BIND: 'false'
+        OMP_NUM_THREADS: '10'
+        PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+        TASK_QUEUE_ENABLE: '1'
+        VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
+        HCCL_EXEC_TIMEOUT: '3600'
+        HCCL_CONNECT_TIMEOUT: '1200'
+        VLLM_USE_V2_MODEL_RUNNER: '1'
+        VLLM_USE_FASTOKENS: '1'
+      HCCL_IF_IP: $NODE_IP
+      VLLM_HOST_IP: $NODE_IP
+      HCCL_BUFFSIZE: '1024'
+      HCCL_OP_EXPANSION_MODE: CCU_SCHED
+    runbook: |
+      Use two 950DT hosts with eight 96 GB NPUs each. Each host runs one
+      DP rank with PCP8 and handles both Prefill and Decode. Set `NODE_IP`
+      and `IFACE_NAME` locally on each host. Set `HEAD_IP` to the first
+      host’s service IP on both nodes and allow DP RPC on port 6987.
+      Start the API host first, then the headless rank on the second host.
+      Send a completion for `dsv4` to port 8000 on the first host.
+
+  ascend_950dt_pd:
+    label: 950DT 2P1D with Mooncake (1M)
+    hardware: ascend_950dt
+    strategy: pd_cluster
+    variants: [default]
+    default: true
+    source:
+      label: DeepSeek-V4-Pro §5.2 · 950DT (v0.34.0)
+      href: https://github.com/vllm-project/vllm-ascend/blob/d10a1ff47d7ddc62627d3913524b2a49c0dcda46/docs/source/tutorials/models/DeepSeek-V4-Pro.md#L650-L880
+    select: &pro_950dt_select
+      pd_router: ascend
+      pd_connector: mooncake_ascend
+      frontend: python
+      features: *pro_950dt_features
+      kv_offload: 'off'
+    # Drop GPU defaults inherited from the base PD strategy.
+    remove_args: &pro_950dt_remove [--enable-sleep-mode, --max-cudagraph-capture-size]
+    args: &pro_950dt_args
+      - --host
+      - 0.0.0.0
+      - --served-model-name
+      - dsv4
+      - --seed
+      - '1024'
+      - --max-model-len
+      - '1048576'
+      - --block-size
+      - '32'
+      - --attention_config.indexer_kv_dtype
+      - fp8
+      - --no-disable-hybrid-kv-cache-manager
+      - --enable-expert-parallel
+      - --model-loader-extra-config
+      - '{"enable_multithread_load":true,"num_threads":128}'
+    env: &pro_950dt_env
+      <<: *pro_950dt_common_env
+      ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
+    roles:
+      prefill:
+        # Two hosts per independent PP2 instance, four Prefill hosts in total.
+        nodes: 2
+        parallelism: tep
+        dp: 1
+        tp: 1
+        pp: 2
+        pcp: 8
+        instances:
+          - engine_id: '0'
+          - engine_id: '2'
+            json_args:
+              --kv-transfer-config:
+                kv_port: '30200'
+                MooncakeConnectorV2: {kv_port: '30200'}
+        args: [--port, '8000', --max-num-batched-tokens, '8192', --max-num-seqs, '16',
+               --gpu-memory-utilization, '0.94', --enforce-eager]
+        env:
+          HCCL_IF_IP: $PREFILL_NODE_1
+          VLLM_HOST_IP: $PREFILL_NODE_1
+          HCCL_BUFFSIZE: '1024'
+          HCCL_OP_EXPANSION_MODE: CCU_SCHED
+          VLLM_PP_LAYER_PARTITION: '32,29'
+        json_args: &pro_950dt_prefill_json
+          --speculative-config: {num_speculative_tokens: 5, draft_sample_method: null, enforce_eager: true}
+          --additional-config:
+            enable_cpu_binding: true
+            enable_fused_mc2: 0
+            multistream_overlap_shared_expert: true
+            enable_shared_expert_dp: true
+          --kv-transfer-config:
+            kv_port: '30000'
+            kv_connector_extra_config: &pro_950dt_transfer
+              prefill: {dp_size: 1, tp_size: 1, pp_size: 2, pp_layer_partition: '32,29'}
+              decode: {dp_size: 32, tp_size: 1}
+      decode:
+        nodes: 4
+        parallelism: dep
+        data_parallel_lb: external
+        dp: 32
+        tp: 1
+        instances: [{engine_id: '1'}]
+        args: [--port, '8000', --data-parallel-rpc-port, '12321', --max-num-batched-tokens, '512',
+               --max-num-seqs, '32', --async-scheduling, --no-enable-prefix-caching,
+               --gpu-memory-utilization, '0.92']
+        env:
+          HCCL_IF_IP: $DECODE_NODE_1
+          VLLM_HOST_IP: $DECODE_NODE_1
+          HCCL_BUFFSIZE: '2048'
+        json_args: &pro_950dt_decode_json
+          --speculative-config: {num_speculative_tokens: 5, draft_sample_method: null, enforce_eager: false}
+          --compilation-config: {cudagraph_mode: FULL_DECODE_ONLY}
+          --additional-config:
+            ascend_compilation_config: {enable_npugraph_ex: true, enable_static_kernel: false}
+            enable_cpu_binding: true
+            multistream_overlap_shared_expert: true
+            scheduler_config: {recompute_scheduler_enable: true}
+            enable_shared_expert_dp: true
+            combine_quant_mode: 4
+          --kv-transfer-config:
+            kv_port: '30100'
+            kv_connector_extra_config: *pro_950dt_transfer
+    runbook: |
+      Use eight hosts with eight 96 GB NPUs each. Each pair of Prefill hosts forms one PP2
+      engine with PCP8. Only the first host of each pair serves HTTP on
+      port 8000. The two engines use KV ports 30000 and 30200.
+      The four Decode hosts form one DP32 group on KV port 30100.
+      Set `IFACE_NAME` to the service interface on each host and choose
+      a free `ROUTER_PORT` on the proxy host.
+      The renderer uses the external-DP supervisor in place of the tutorial's
+      per-rank launcher. Check ports 8000–8007 on each Decode host and both
+      Prefill heads before starting the proxy. Send a completion for `dsv4`
+      through the proxy and check that Decode receives the transferred KV.
+
+  # pd_launch currently accepts only one model-parallel replica per role.
+  # Keep one complete PP2 engine and the tutorial's full DP32 Decode group.
+  ascend_950dt_memcache:
+    label: 950DT 1P1D with Mooncake and Memcache (1M)
+    hardware: ascend_950dt
+    strategy: pd_cluster
+    variants: [default]
+    description: >-
+      One PP2 Prefill engine on two hosts and one DP32 Decode group on four hosts.
+      The runbook explains how to add the tutorial's second Prefill engine.
+    source:
+      label: DeepSeek-V4-Pro §5.3 · 950DT (v0.34.0)
+      href: https://github.com/vllm-project/vllm-ascend/blob/d10a1ff47d7ddc62627d3913524b2a49c0dcda46/docs/source/tutorials/models/DeepSeek-V4-Pro.md#L1477-L1791
+    select: {<<: *pro_950dt_select, kv_offload: ascend_store_memcache}
+    router_port: 1999
+    pd_launch:
+      hosts: [p0, p1, d0, d1, d2, d3]
+      proxy: {host: p0}
+      setup_url: https://github.com/vllm-project/vllm-ascend/blob/d10a1ff47d7ddc62627d3913524b2a49c0dcda46/docs/source/tutorials/models/DeepSeek-V4-Pro.md#L1477-L1523
+      model_path: ${MODEL_PATH}
+      memcache_storage: dram
+      container:
+        name: deepseek-v4pro-950dt
+        shm_size: 512g
+        volumes:
+          - ${MODEL_PATH}:${MODEL_PATH}:ro
+          - /lib/route.conf:/lib/route.conf:ro
+          - /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json:ro
+          - /usr/bin/urma_admin:/usr/bin/urma_admin:ro
+          - /etc/hccn.conf:/etc/hccn.conf:ro
+          - /usr/local/sbin:/usr/local/sbin:ro
+          - /etc/hixlep:/etc/hixlep:ro
+          - /var/log/npu:/usr/slog
+          - ${MEMCACHE_CONFIG_DIR}:${MEMCACHE_CONFIG_DIR}
+        devices: [/dev/ummu, /dev/uburma]
+        passthrough_env: [MODEL_PATH, MEMCACHE_CONFIG_DIR]
+        host_prep: mkdir -p "${MEMCACHE_CONFIG_DIR}"
+        reuse_host_prep: test -d "${MEMCACHE_CONFIG_DIR}" || { echo "Missing existing Memcache config directory" >&2; exit 1; }
+        note: >-
+          Prepare the 950DT host routes, HDK and kernel. Install memfabric-hybrid and memcache-hybrid in each container.
+          Verify that npu-smi info lists eight NPUs and the checkpoint is readable at the mounted path. This example uses Device UB.
+      pool_config:
+        - id: meta
+          label: mmc-meta.conf
+          roles: [prefill]
+          memcache_template: false
+          path: ${MEMCACHE_CONFIG_DIR}/mmc-meta.conf
+          text: |
+            ock.mmc.meta_service_url = tcp://${HOST_P0}:5000
+            ock.mmc.meta_service.config_store_url = tcp://${HOST_P0}:6000
+            ock.mmc.meta_service.metrics_url = http://${HOST_P0}:18000
+            ock.mmc.log_level = info
+        - id: local
+          label: mmc-local.conf
+          memcache_template: false
+          path: ${MEMCACHE_CONFIG_DIR}/mmc-local.conf
+          note: Each of this host's eight workers contributes 40 GB of DRAM through its embedded LocalService.
+          text: |
+            ock.mmc.meta_service_url = tcp://${HOST_P0}:5000
+            ock.mmc.local_service.config_store_url = tcp://${HOST_P0}:6000
+            ock.mmc.local_service.world_size = 256
+            ock.mmc.local_service.protocol = device_urma
+            ock.mmc.local_service.dram.size = 40GB
+            ock.mmc.local_service.max.dram.size = 2048GB
+            ock.mmc.log_level = info
+      pool_service:
+        - id: metaservice
+          label: Memcache MetaService
+          host: p0
+          description: Start one MetaService on P0 and keep it running in a separate terminal.
+          ready_when: Both roles can reach the MetaService and ConfigStore on ports 5000 and 6000.
+          command: |-
+            export MMC_META_CONFIG_PATH="${MEMCACHE_CONFIG_DIR}/mmc-meta.conf"
+            python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
+    remove_args: *pro_950dt_remove
+    args: *pro_950dt_args
+    env:
+      <<: *pro_950dt_env
+      PYTHONHASHSEED: '0'
+      MMC_LOCAL_CONFIG_PATH: ${MEMCACHE_CONFIG_DIR}/mmc-local.conf
+    roles:
+      prefill:
+        parallelism: tep
+        tp: 1
+        pp: 2
+        pcp: 8
+        env:
+          HCCL_BUFFSIZE: '1024'
+          HCCL_OP_EXPANSION_MODE: CCU_SCHED
+          VLLM_PP_LAYER_PARTITION: '32,29'
+        processes:
+          - {id: p0, host: p0, group: pp, dp_start: 0, local_dp: 1, node_rank: 0,
+             devices: &pro_devices [0, 1, 2, 3, 4, 5, 6, 7], http_port: 8000}
+          - {id: p1, host: p1, group: pp, dp_start: 0, local_dp: 1, node_rank: 1,
+             devices: *pro_devices, http_port: 8000, headless: true}
+        args: [--max-num-batched-tokens, '8192', --max-num-seqs, '16',
+               --gpu-memory-utilization, '0.94', --enforce-eager, --enable-prefix-caching]
+        json_args:
+          <<: *pro_950dt_prefill_json
+          --kv-transfer-config:
+            kv_connector: MultiConnector
+            kv_role: kv_producer
+            engine_id: '0'
+            kv_port: '30000'
+            kv_connector_extra_config:
+              prefill: null
+              decode: null
+              connectors:
+                - kv_connector: MooncakeConnectorV2
+                  kv_role: kv_producer
+                  kv_port: '30000'
+                  kv_connector_extra_config: *pro_950dt_transfer
+                - kv_connector: AscendStoreConnector
+                  kv_role: kv_producer
+                  kv_connector_extra_config: {backend: memcache, use_layerwise: true, layerwise_prefetch_layers: 3}
+      decode:
+        parallelism: dep
+        tp: 1
+        rank_arg: start_rank
+        args: [--data-parallel-rpc-port, '12321', --max-num-batched-tokens, '512',
+               --max-num-seqs, '32', --async-scheduling, --no-enable-prefix-caching,
+               --gpu-memory-utilization, '0.92']
+        env: {HCCL_BUFFSIZE: '2048'}
+        processes:
+          - &pro_decode_host
+            id: d0
+            host: d0
+            devices: *pro_devices
+            dp_start: 0
+            local_dp: 8
+            http_port: 8000
+            http_ports: [8000, 8001, 8002, 8003, 8004, 8005, 8006, 8007]
+          - {<<: *pro_decode_host, id: d1, host: d1, dp_start: 8}
+          - {<<: *pro_decode_host, id: d2, host: d2, dp_start: 16}
+          - {<<: *pro_decode_host, id: d3, host: d3, dp_start: 24}
+        json_args:
+          <<: *pro_950dt_decode_json
+          --kv-transfer-config:
+            kv_connector: MultiConnector
+            kv_role: kv_consumer
+            engine_id: '1'
+            kv_port: '30100'
+            kv_connector_extra_config:
+              prefill: null
+              decode: null
+              connectors:
+                - kv_connector: MooncakeConnectorV2
+                  kv_role: kv_consumer
+                  kv_port: '30100'
+                  kv_connector_extra_config: *pro_950dt_transfer
+                - kv_connector: AscendStoreConnector
+                  kv_role: kv_consumer
+                  kv_connector_extra_config: {backend: memcache}
+    runbook: |
+      The pool launcher supports one PP2 Prefill engine. This six-host
+      configuration keeps the tutorial's PCP8, DP32 Decode group and
+      connector settings. Use absolute paths for `MODEL_PATH` and
+      `MEMCACHE_CONFIG_DIR` on every host. Reserve 320 GB of DRAM per host
+      for the eight embedded LocalServices. MetaService metrics use port
+      18000 on P0 to avoid the API on 8000.
+
+      For the tutorial's eight-host 2P1D setup, prepare a second Prefill
+      pair with the same pool endpoint. Give the pair its own master
+      address, engine ID 2 and KV port 30200 on both MultiConnector and
+      MooncakeConnectorV2. Register its head on port 8000 with the proxy.
+
+      After the Prefill head and all 32 Decode endpoints are ready, send
+      two requests with the same long prefix for `dsv4` through the proxy.
+      Check Prefill logs for Memcache puts and hits and Decode logs for
+      successful Mooncake transfers.
+
 notes:
-  - title: "Ascend 910C: use the W4A8-MTP (ASCEND) variant"
+  - title: "Ascend 910C: use W4A8-MTP for co-located serving"
     when: { hardware: [ascend_910c] }
     body: |
       The `default` / `fp8` / `dspark` checkpoints are NVIDIA FP8/FP4 builds
@@ -656,15 +1180,7 @@ notes:
       `pd_cluster` pool renders the base recipe's generic topology, which
       is not the validated Ascend route.
 
-      On Atlas 800 A3 (`ascend_910c`), follow the tutorial's §5.2
-      "A3 series" commands for now (2P+2D, one PP2 engine with PCP8 over
-      two nodes, Mooncake). A preset for this lane was prepared and
-      renders through the official builder (external-DP Prefill ranks
-      with `--prefill-context-parallel-size 8`, recipes PR #1276), but it
-      is **held back**: the vLLM v0.32.0 supervisor in the pinned image
-      splits devices by TP x PP only and cannot start a multi-port PCP
-      pool (fixed upstream in vLLM 0.34.0). The preset will be restored
-      once a 0.34.0-based image is available.
-
-      The tutorial also documents a 950DT PD lane (outside this overlay's
-      hardware scope) and §5.3 KV-cache-pool variants.
+      On Atlas 800I A3, select **A3 W4A8 0813 PD** for the two-node
+      Prefill engine and two Decode nodes in §5.2. Only the Prefill
+      master serves HTTP. The worker joins the same engine with
+      `--headless` and uses the same Mooncake port on its own host.

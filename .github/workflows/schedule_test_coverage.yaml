@@ -58,9 +58,9 @@ jobs:
       contents: read
       issues: read
       pull-requests: read
-    runs-on: linux-amd64-cpu-4-hk
+    runs-on: linux-cpu-4
     container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend:lint
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     outputs:
       has_tests: ${{ steps.plan.outputs.has_tests }}
       targets: ${{ steps.plan.outputs.targets }}
@@ -89,7 +89,6 @@ jobs:
         run: |
           set -euo pipefail
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          pip install regex pyyaml
           python3 - << 'PY'
           import importlib.util
           import json
@@ -101,7 +100,7 @@ jobs:
           workspace = os.environ["GITHUB_WORKSPACE"]
           release_branch = re.compile(r"^releases/v[0-9][0-9A-Za-z._-]*$")
           commit_re = re.compile(r"^[0-9a-f]{7,40}$")
-          tag_re = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+([.-].*)?$")
+          tag_re = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+(rc[0-9]+)?([.-].*)?$")
 
           spec = importlib.util.spec_from_file_location(
               "resolve_latest_release_branch",
@@ -158,8 +157,14 @@ jobs:
                   base_sha = git(root, "rev-parse", "FETCH_HEAD")
                   suffix = ""
               main_commit, release_tag = read_pin(root)
+              # Match PR CI: main uses the verified vLLM main commit, and a
+              # releases/v* branch uses that branch's pinned vLLM release tag.
+              vllm = release_tag if release_branch.fullmatch(base_ref) else main_commit
               selected = select_tests(root)
-              print(f"Planned {branch_name or base_ref}: suffix={suffix or '(none)'} has_tests={selected.get('has_tests')}", file=sys.stderr)
+              print(
+                  f"Planned {base_ref}: vllm={vllm} suffix={suffix or '(none)'} has_tests={selected.get('has_tests')}",
+                  file=sys.stderr,
+              )
               return {
                   "base_ref": base_ref,
                   "base_sha": base_sha,
@@ -167,6 +172,7 @@ jobs:
                   "coverage_file_suffix": suffix,
                   "main_commit": main_commit,
                   "release_tag": release_tag,
+                  "vllm": vllm,
                   "has_tests": selected.get("has_tests", "false"),
                   "test_groups": selected.get("test_groups", "[]"),
                   "csrc_cache_target_ids": selected.get("csrc_cache_target_ids", "[]"),
@@ -200,7 +206,10 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
               handle.write(f"has_tests={'true' if runnable else 'false'}\n")
               handle.write(f"targets={payload}\n")
-          print(f"Coverage targets: {[plan['base_ref'] for plan in runnable]}", file=sys.stderr)
+          print(
+              f"Coverage targets: {[(plan['base_ref'], plan['vllm']) for plan in runnable]}",
+              file=sys.stderr,
+          )
           PY
 
   ensure-csrc-cache:
@@ -224,14 +233,14 @@ jobs:
   run-full-tests:
     needs: [select-full-tests, ensure-csrc-cache]
     if: ${{ needs.select-full-tests.outputs.has_tests == 'true' }}
-    name: run-full-tests (${{ matrix.target.base_ref }})
+    name: run-full-tests (${{ matrix.target.base_ref }}, vllm@${{ matrix.target.vllm }})
     strategy:
       fail-fast: false
       matrix:
         target: ${{ fromJSON(needs.select-full-tests.outputs.targets) }}
     uses: ./.github/workflows/_selected_tests.yaml
     with:
-      vllm: ${{ matrix.target.main_commit }}
+      vllm: ${{ matrix.target.vllm }}
       ref: ${{ matrix.target.vllm_ascend_ref }}
       base_ref: ${{ matrix.target.base_ref }}
       base_sha: ${{ matrix.target.base_sha }}

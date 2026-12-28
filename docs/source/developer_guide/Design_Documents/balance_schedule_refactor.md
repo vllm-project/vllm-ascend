@@ -1,4 +1,4 @@
-# Balance Schedule Refactor
+# Balance Scheduling Refactor
 
 !!! warning "Balance scheduling sunset"
 
@@ -537,7 +537,7 @@ first inside `schedule()`, then inside `_process_engine_step`; now after
    group and a hand-set `balance_queue`, drive `schedule()` under several
    representative states (leader-at-cap freeze, lagging rank not full, disabled,
    empty waiting), and assert the `SchedulerOutput` is identical (contract item
-   2). Reuse the balance test scaffolding in `tests/ut/test_platform.py`.
+   2). Reuse the balance test scaffolding in `tests/ut/platform/test_platform.py`.
 3. **Gather cadence test.** Mock `torch.distributed.all_gather` (note: inside
    `balance_gather`, `dist = torch.distributed`, so the mock target must be
    `torch.distributed.all_gather`, not `vllm.distributed.all_gather`); assert

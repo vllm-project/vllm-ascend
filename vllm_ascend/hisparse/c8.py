@@ -1,14 +1,43 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""C8 payload packing, shared-slab views and physical index conversion."""
+"""C8 indexer grouping, packed cache views and physical index conversion."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from typing import TYPE_CHECKING
 
 import torch
+
+if TYPE_CHECKING:
+    from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheLayerConfig
 
 _LATENT = 512
 _ROPE_BYTES = 128
 _SCALE_BYTES = 16
 C8_ROW_BYTES = _LATENT + _ROPE_BYTES + _SCALE_BYTES
 _INT32_MAX = 2**31 - 1
+
+
+def restore_c8_indexer_pages(
+    groups: list[KVCacheGroup], layer_configs: dict[str, KVCacheLayerConfig], *, force: bool = False
+) -> list[KVCacheGroup]:
+    """Keep one original indexer page per block ID for the native C8 writer."""
+    from vllm.v1.kv_cache_interface import KVCacheGroupRole
+
+    from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+
+    groups = list(groups)
+    for index, group in enumerate(groups):
+        if group.role is not KVCacheGroupRole.HISPARSE_INDEXER:
+            continue
+        specs = {name: layer_configs[name].spec for name in group.layer_names}
+        block_size = next(iter(specs.values())).block_size
+        if (force or group.block_size != block_size) and any(
+            isinstance(spec, AscendSFAIndexerCacheSpec) and spec.cache_sparse_li_c8 for spec in specs.values()
+        ):
+            groups[index] = replace(group, kv_cache_specs=specs, block_size=block_size)
+    return groups
 
 
 def pack_c8_components(nope: torch.Tensor, rope: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:

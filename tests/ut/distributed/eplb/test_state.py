@@ -22,7 +22,6 @@ from vllm_ascend.distributed.eplb.eplb_state import (
     AscendEplbState,
 )
 from vllm_ascend.distributed.eplb.policy.stair import StairEplbPolicy
-from vllm_ascend.utils import vllm_version_is
 
 
 def test_update_mapping_refreshes_ascend_routing_without_replacing_state():
@@ -52,17 +51,6 @@ def test_update_mapping_refreshes_ascend_routing_without_replacing_state():
     refresh.assert_called_once_with(model_state)
     assert events == ["update", "refresh"]
     assert state.model_states["target"] is model_state
-
-
-def test_uses_upstream_policy_and_async_worker_lifecycle():
-    state = AscendEplbState.__new__(AscendEplbState)
-    state._hixl_session = None
-    state._close_error = None
-    state._suspended = False
-    state.model_states = {}
-    with patch.object(upstream_eplb_state.EplbState, "start_async_loop") as start:
-        state.start_async_loop()
-    start.assert_called_once_with()
 
 
 def test_result_readiness_defers_incomplete_transfer(monkeypatch):
@@ -103,16 +91,11 @@ def test_result_readiness_defers_incomplete_transfer(monkeypatch):
     assert model_state._eplb_migration_deferred_steps == 2
 
 
-def test_configured_upstream_policy_registration_is_scoped():
+def test_configured_policy_keeps_upstream_registry_unchanged():
     policy = StairEplbPolicy(StairConfig())
-    assert "stair" not in upstream_eplb_state.EPLB_POLICIES
-
-    with eplb_state._configured_upstream_policy("stair", policy):
-        if vllm_version_is("0.34.0"):
-            assert upstream_eplb_state.EPLB_POLICIES["stair"] is policy
-        else:
-            assert "stair" not in upstream_eplb_state.EPLB_POLICIES
-
+    state = AscendEplbState.__new__(AscendEplbState)
+    state._configured_policy = policy
+    assert state.create_policy() is policy
     assert "stair" not in upstream_eplb_state.EPLB_POLICIES
 
 
@@ -477,9 +460,8 @@ def test_init_sets_cuda_device_index_for_npu(monkeypatch):
     state = AscendEplbState(parallel_config, torch.device("cpu"))
 
     assert state.device_index == 5
-    if not vllm_version_is("0.34.0"):
-        assert isinstance(state.policy, StairEplbPolicy)
-        assert state._stop_async is state.async_worker_stop
+    assert isinstance(state.policy, StairEplbPolicy)
+    assert state._stop_async is state.async_worker_stop
 
 
 def _shutdown_state():

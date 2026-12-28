@@ -23,11 +23,10 @@ from __future__ import annotations
 
 from typing import Any
 
-# Internal knobs live in the leaf module ``_internal`` (no runtime_config /
-# runtime_guard imports) so detector modules can import them without
-# triggering this module's catalog import at module scope. Re-exported here
-# for existing consumers.
-from vllm_ascend.observability.runtime_config._internal import (  # noqa: F401
+# Startup-only / internal knobs live in the dependency-free _constants module
+# (see its docstring for the import-cycle rationale). Re-exported here so all
+# existing ``from ..._defaults import <CONST>`` consumers keep working.
+from vllm_ascend.observability.runtime_config._constants import (  # noqa: F401
     ACTION_QUEUE_MAX_SIZE,
     DUMP_FREE_HEADROOM_BYTES,
     HOT_RELOAD_INTERVAL_SECONDS,
@@ -36,7 +35,12 @@ from vllm_ascend.observability.runtime_config._internal import (  # noqa: F401
 )
 
 # Detector catalog (imports detector classes; only needs constants above).
-from vllm_ascend.observability.runtime_config.detector_catalog import (  # noqa: E402
+# INVARIANT: detector modules must NOT import this module at module level —
+# they import `_constants` / `schema` only. A detector importing `_defaults`
+# would re-create the cycle detector -> _defaults -> detector_catalog ->
+# detector(partial). This is pinned by tests/ut/observability/runtime_guard/
+# test_import_order.py (AST guard + first-entry import checks).
+from vllm_ascend.observability.runtime_config.detector_catalog import (  # noqa: E402,F401
     build_detector_defaults,
     detector_param_keys,
 )

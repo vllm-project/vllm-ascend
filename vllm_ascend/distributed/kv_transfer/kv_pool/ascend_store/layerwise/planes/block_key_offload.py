@@ -12,8 +12,13 @@ from __future__ import annotations
 from copy import copy
 from typing import TYPE_CHECKING, NamedTuple
 
-from vllm_ascend.core.kv_cache_compat import UniformTypeKVCacheSpecs, get_group_layout
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import require_aligned_batch_results
+from vllm.logger import logger
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
+    BatchResultShapeError,
+    require_aligned_batch_results,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
     get_partial_block_index,
     sliding_window_pages,
@@ -48,11 +53,8 @@ def _num_retained_tokens(worker, group: int) -> int | None:
     config = getattr(worker, "kv_cache_config", None)
     if config is None or group not in worker._reused_layers_by_group:
         return None
-    cache_group = config.kv_cache_groups[group]
-    spec = get_group_layout(cache_group)
-    if isinstance(spec, UniformTypeKVCacheSpecs):
-        spec = spec.kv_cache_specs[cache_group.layer_names[0]]
-    return getattr(spec, "num_retained_tokens", None)
+    reach = config.kv_cache_groups[group].sliding_window_reach
+    return reach if reach > 0 else None
 
 
 def _continuation_window(worker, group, endpoint, page_tokens, request) -> slice | None:
@@ -84,7 +86,7 @@ def _load_entries(worker, request, group, hashes, mask):
     if running and worker.group_uses_align_state[group] and end:
         index = end - 1
         snapshot = snapshots.get(index)
-        if ids[index] == 0 or snapshot is None or snapshot.endpoint != tokens:
+        if ids[index] == NULL_BLOCK_ID or snapshot is None or snapshot.endpoint != tokens:
             raise ValueError("Mooncake recurrent restore requires its exact saved snapshot endpoint")
         return [(snapshot.key, index)]
 
@@ -97,7 +99,7 @@ def _load_entries(worker, request, group, hashes, mask):
                 continue
         elif index not in snapshots and not selected(mask, index):
             continue
-        if ids[index] == 0:
+        if ids[index] == NULL_BLOCK_ID:
             if live_window:
                 continue
             raise ValueError("Mooncake offload restore selected a null block")
@@ -140,14 +142,14 @@ def _save_entries(worker, request, view, group, hashes, snapshots, snapshot_scop
     if load_spec is not None and not load_spec.layerwise_previous_step:
         start = load_spec.clamp_save_start(start, size)
     start = min(start, end)
-    view.save_key_block_offset = start
-    view.save_block_keys = [None] * (end - start)
+    view.transfer.save_key_block_offset = start
+    view.transfer.save_block_keys = [None] * (end - start)
     view.partial_block_index = partial
 
     ids = request.block_ids_by_group[group]
-    if end > len(ids) or (partial is not None and (partial >= len(ids) or ids[partial] == 0)):
+    if end > len(ids) or (partial is not None and (partial >= len(ids) or ids[partial] == NULL_BLOCK_ID)):
         raise ValueError("Mooncake offload save has no allocated checkpoint or block")
-    mask = request.store_masks[group] if request.store_masks is not None else None
+    mask = request.transfer.store_masks[group] if request.transfer.store_masks is not None else None
     snapshot_start = None
     transfer_size = getattr(worker, "cache_transfer_granularity", size)
     if not recurrent and size < transfer_size:
@@ -158,7 +160,7 @@ def _save_entries(worker, request, view, group, hashes, snapshots, snapshot_scop
 
     entries = []
     for index in range(start, end):
-        if ids[index] == 0:
+        if ids[index] == NULL_BLOCK_ID:
             continue
         private = index >= len(hashes) or (snapshot_start is not None and index >= snapshot_start)
         masked = mask is not None and index < len(mask) and not mask[index]
@@ -179,7 +181,12 @@ def _save_entries(worker, request, view, group, hashes, snapshots, snapshot_scop
     if partial is not None:
         snapshot = snapshots[partial] = _make_snapshot(worker, group, partial, tokens, snapshot_scope)
         entries.append((snapshot.key, None))
-    return entries if worker._is_layerwise_save_owner(group) else []
+    if not worker._is_layerwise_save_owner(group):
+        return []
+    save_mask = worker._layerwise_save_mask((key for key, _ in entries), group)
+    if save_mask is not None:
+        return [entry for entry, owned in zip(entries, save_mask, strict=True) if owned]
+    return entries
 
 
 def _open_puts(worker, slots):
@@ -204,8 +211,12 @@ def _open_puts(worker, slots):
         # Like the layerwise path, leave an existing PUT to its owner.
         # The competing writer may still be in flight during an existence probe.
         rejected = [key for key, code in zip(missing, codes, strict=True) if code not in (0, _OBJECT_ALREADY_EXISTS)]
-        if rejected and worker._filter_pool_existing_keys(rejected):
-            raise RuntimeError("Mooncake offload could not open a required PUT session")
+        if rejected and (failed := worker._filter_pool_existing_keys(rejected)):
+            logger.error("Mooncake offload could not open a required PUT session, failed=%d", len(failed))
+    except BatchResultShapeError as exc:
+        worker._queue_layerwise_revoke_keys(list(started))
+        logger.error("Invalid offload PUT results: %s", exc)
+        return
     except Exception:
         worker._queue_layerwise_revoke_keys(list(started))
         raise
@@ -214,9 +225,18 @@ def _open_puts(worker, slots):
             # Use one request's source pages for a deduplicated public write.
             started.remove(key)
             if slot is None:
-                view.save_last_block_key = key
+                view.transfer.save_last_block_key = key
             else:
-                view.save_block_keys[slot] = key
+                view.transfer.save_block_keys[slot] = key
+
+
+def _local_cache_groups(worker: LayerwiseKVPoolWorker):
+    """Cache groups that have at least one locally owned layer."""
+    for group in worker.cacheable_group_ids:
+        if group not in worker.group_num_layers:
+            raise RuntimeError(f"Mooncake layerwise: missing group_num_layers entry for cache group {group}")
+        if worker.group_num_layers[group]:
+            yield group
 
 
 def prepare_offload_sessions(
@@ -226,7 +246,7 @@ def prepare_offload_sessions(
     worker._layer_load_aborted.clear()
     worker._current_layerwise_request_ids = {request.req_id for request in requests}
     worker._current_layerwise_last_chunk_req_ids = {request.req_id for request in requests if request.is_last_chunk}
-    groups: dict[int, list[ReqMeta]] = {group: [] for group in worker.cacheable_group_ids}
+    groups: dict[int, list[ReqMeta]] = {group: [] for group in _local_cache_groups(worker)}
     get_slots = []
     put_slots: list[tuple[ReqMeta, str, int | None, int]] = []
     next_snapshots: dict[str, dict[int, dict[int, BlockKeySnapshot]]] = {}
@@ -242,23 +262,23 @@ def prepare_offload_sessions(
         # window for its full pages and let private snapshots cover the tail.
         aligned = cached // worker.cache_transfer_granularity * worker.cache_transfer_granularity
         masks = worker._compute_reachable_load_masks(request, aligned)
-        for group in worker.cacheable_group_ids:
+        for group in groups:
             view = copy(request)
-            view.load_block_keys = []
-            view.load_keys = []
-            view.save_block_keys = []
+            view.transfer.load_block_keys = []
+            view.transfer.load_keys = []
+            view.transfer.save_block_keys = []
             view.partial_block_index = None
-            view.save_last_block_key = view.load_last_block_key = None
-            view.load_key_block_offset = 0
+            view.transfer.save_last_block_key = view.transfer.load_last_block_key = None
+            view.transfer.load_key_block_offset = 0
             hashes = get_block_hashes(request.block_hashes, worker.grouped_block_size[group], worker.hash_block_size)
             mask = masks[group] if masks is not None else None
             has_live_window = _num_retained_tokens(worker, group) is not None
             if cached != aligned and running and not has_live_window:
                 mask = None
             entries = _load_entries(worker, request, group, hashes, mask)
-            view.load_block_keys = [None] * (max((index for _, index in entries), default=-1) + 1)
+            view.transfer.load_block_keys = [None] * (max((index for _, index in entries), default=-1) + 1)
             for key, index in entries:
-                view.load_block_keys[index] = key
+                view.transfer.load_block_keys[index] = key
                 get_slots.append((view, key, request.block_ids_by_group[group][index], index))
             group_snapshots = snapshots.setdefault(group, previous.get(group, {}).copy())
             saves = _save_entries(worker, request, view, group, hashes, group_snapshots, snapshot_scope)
@@ -270,8 +290,8 @@ def prepare_offload_sessions(
         _open_puts(worker, put_slots)
         for views in groups.values():
             for view in views:
-                if not any(view.save_block_keys):
-                    view.save_block_keys = []
+                if not any(view.transfer.save_block_keys):
+                    view.transfer.save_block_keys = []
     except Exception:
         worker._layer_load_aborted.set()
         worker._data_plane.finish_sessions()

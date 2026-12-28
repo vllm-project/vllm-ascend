@@ -93,7 +93,7 @@ jobs:
     name: Parse trigger and determine test scope
     if: >-
       github.event_name == 'workflow_dispatch'
-    runs-on: linux-amd64-cpu-1-hk
+    runs-on: linux-cpu-1
     outputs:
       run: ${{ steps.parse.outputs.run }}
       filter: ${{ steps.parse.outputs.filter }}
@@ -122,7 +122,9 @@ jobs:
   setup-vars:
     name: Export global env vars as job outputs
     needs: parse-trigger
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
+    container:
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     outputs:
       vllm_ascend_branches: ${{ steps.export.outputs.vllm_ascend_branches }}
       single_node: ${{ steps.set-matrix.outputs.single_node }}
@@ -197,18 +199,12 @@ jobs:
           sparse-checkout: .github/workflows/configs/
           path: ./pr
 
-      - name: Setup Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-
       - name: Read A3 560T test matrix config
         id: set-matrix
         env:
           MATRIX_FILE: ${{ inputs.vllm_ascend_ref != '' && './pr/.github/workflows/configs/weekly_config.yaml' || '.github/workflows/configs/weekly_config.yaml' }}
           MATRIX_OUTPUTS: '{"single_node":"a3-560t.single_node.test_config","multi_card":"a3-560t.multi_card.test_config"}'
         run: |
-          python3 -m pip install pyyaml -q
           python3 .github/workflows/scripts/resolve_nightly_tests.py --mode=matrix
 
   build-image:
@@ -333,7 +329,7 @@ jobs:
       always() &&
       github.event_name == 'workflow_dispatch' &&
       needs.parse-trigger.result == 'success'
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     steps:
       - name: Merge all benchmark result artifacts
         continue-on-error: true

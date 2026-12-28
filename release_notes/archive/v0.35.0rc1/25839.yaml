@@ -1,0 +1,8 @@
+pr: 25839
+entries:
+  - category: performance
+    text: >-
+      Qwen3.8 Flash Next W8A8 serving with DFlash2 on four Atlas A5 NPUs
+      delivered 13.7% to 31.5% higher output throughput on GSM8K at
+      concurrency 1, 8 and 32 with three draft tokens per step.
+      No configuration change is required.

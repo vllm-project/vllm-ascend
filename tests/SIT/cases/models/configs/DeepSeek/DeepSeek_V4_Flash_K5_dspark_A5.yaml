@@ -92,10 +92,18 @@ test_cases:
       <<: *envs
     server_cmd: *server_cmd
     server_cmd_extra:
+      - "--enable-prefix-caching"
+      - "--enable-prompt-tokens-details"
       - "--speculative-config"
       - '{"method":"dspark","num_speculative_tokens":5,"enforce_eager":false,"enable_adaptive_verification": true}'
     test_content:
       - chat_completion
+      - prefix_cache
+    prefix_cache_args:
+      prefix_tokens: 16384
+      spec_tokens: 5
+      dp_rank: 0
+      min_cache_hit_ratio: 0.99
     prompts:
       - seed: "x "
         target_tokens: 200

@@ -14,6 +14,8 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.worker import (
 )
 from vllm.distributed.ec_transfer.ec_connector.cpu.worker.descriptor_buffers import DescriptorBuffers
 
+from vllm_ascend.cpu_binding import register_pinned_host_memory
+
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
@@ -73,6 +75,9 @@ class AscendECCPUWorker(ECCPUWorker):
             )
         _register_pinned_host_mmap(self._region.blocks)
         self._mmap_pinned = True
+        # The EC shared mmap is pinned now: a later process-wide migratepages
+        # must leave it alone (see cpu_binding.bind_memory).
+        register_pinned_host_memory()
 
     def _acquire_event(self) -> torch.npu.Event:
         if self._event_pool:

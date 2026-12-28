@@ -72,7 +72,7 @@ def test_rejection_stops_at_first_grammar_invalid_draft():
         num_draft_tokens=num_drafts,
     )
     logits = torch.ones(num_drafts + 1, 3)
-    masks = np.full((num_drafts + 1, 1), 2, dtype=np.int32)
+    masks: np.ndarray = np.full((num_drafts + 1, 1), 2, dtype=np.int32)
     masks[limit] = 4
     masks[limit + 1 :] = -1
     apply_grammar_bitmask(logits, batch, GrammarOutput(["grammar"], masks))

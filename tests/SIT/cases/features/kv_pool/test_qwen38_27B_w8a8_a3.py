@@ -59,6 +59,7 @@ MEMCACHE_ENV = {
 
 def _build_memcache_config() -> MemcacheKVPoolConfig:
     return MemcacheKVPoolConfig(
+        standalone_dram_size=f"{QWEN_TP_SIZE * 15}GB",
         meta_service_port=get_open_port(),
         config_store_port=get_open_port(),
         config=MEMCACHE_ENV,
@@ -78,7 +79,6 @@ def _qwen_leg(use_pool: bool, case_name: str):
             gpu_memory_utilization=0.9,
             quantization="ascend",
             enable_prefix_caching=True,
-            mamba_cache_mode="align",
             disable_log_stats=False,
             enable_chunked_prefill=True,
             async_scheduling=True,

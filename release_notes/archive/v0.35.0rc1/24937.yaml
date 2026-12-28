@@ -1,0 +1,12 @@
+pr: 24937
+entries:
+  - category: bugfix
+    text: >-
+      Fixed online weight reload issues on affected Ascend models using
+      block-wise or native FP8, W4A4 FlatQuant, or W8A8 MXFP8 MoE, including
+      stale weights during graph replay after native FP8 reloads.
+      Fixed BigTensorLoader snapshot restores that could lose weight aliases
+      or accept inconsistent alias metadata.
+      If BigTensorLoader `fast_restore` is enabled, the next startup rebuilds
+      existing v3 snapshots as v4 from the original checkpoint without
+      requiring configuration changes.

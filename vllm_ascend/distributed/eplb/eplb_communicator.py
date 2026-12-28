@@ -4,6 +4,7 @@
 """Ascend communicators for asynchronous EPLB."""
 
 import contextlib
+import json
 import time
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
@@ -24,13 +25,24 @@ from vllm.logger import logger
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.network_utils import get_ip, get_open_port, join_host_port
 
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.quantization.nz import NzCastSpec
-from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, is_internal_npu_format
+from vllm_ascend.utils import (
+    ACL_FORMAT_FRACTAL_ND,
+    ACL_FORMAT_FRACTAL_NZ,
+    empty_like_preserving_npu_format,
+    is_internal_npu_format,
+)
 
 _HIXL_MEMORY_ALIGNMENT = 2 * 1024 * 1024
 _HIXL_MAX_REGISTERED_REGIONS = 4000
 _TRANSFER_TIMEOUT_SECONDS = 300
 _STATUS_POLL_SECONDS = 0.0005
+# Disable the HIXL relay buffer pool (default "4:8"): EPLB transfers large
+# registered expert-weight blocks, which gain nothing from the relay path and
+# only pay extra registration and teardown for the pool segments. Requires the
+# same value on all engines, so it must be a fixed module-level option.
+_HIXL_INIT_OPTIONS = {"BufferPool": "0:0"}
 
 _ExpertMetadata = dict[tuple[int, int], tuple[tuple[int, ...], int]]
 
@@ -45,67 +57,216 @@ class _HixlTransferTiming:
 
 
 def _resolve_hixl_module() -> Any:
-    """Prefer the official CANN hixl package; fall back to the ctypes binding.
+    """Return the official ``hixl`` Python package shipped with CANN.
 
-    The fallback drives ``libcann_hixl.so`` directly so environments that ship
-    the toolkit library without the Python package (for example CANN 9.1.0)
-    keep the default HIXL transfer path.
+    Ranks without it are degraded to torch_gloo by the group consensus in
+    ``patch_eplb`` before any HIXL session is built.
     """
     try:
         import hixl  # type: ignore[import-not-found]
-    except ImportError:
-        pass
-    else:
-        return hixl
+    except ImportError as error:
+        raise RuntimeError("HIXL EPLB requires the official hixl Python package shipped with CANN") from error
+    return hixl
 
-    from vllm_ascend.distributed.eplb import hixl_compat
 
+def _derive_hixl_init_options(device: torch.device) -> dict[str, str]:
+    """Auto-derive HIXL engine ``initialize`` options for this hardware.
+
+    Starts from ``_HIXL_INIT_OPTIONS`` (which disables the relay buffer pool).
+    On Ascend 950, also prefers ``PEER2PEER`` (fullmesh direct links) via
+    ``GlobalResourceConfig``: CANN 9.3.0 flipped the HIXL default D2D link
+    preference to ``PEER2NET`` (switch-fabric routing through the switch
+    plane), and single-node Ascend 950 systems may leave that switch plane
+    unprovisioned. In that case the auto-generated switch-plane edge still
+    matches at the config level, but its link never comes up, so every
+    cross-device ``connect`` hangs in CONNECTING and times out with error
+    103901 while same-device HCCS links keep working. Preferring ``PEER2PEER``
+    restores the pre-9.3.0 behaviour and stays safe on 950 multi-node
+    superpods because the endpoint matcher falls back to switch-plane edges
+    when no direct edge exists. See vllm-ascend PR #22496 for the same finding
+    on Atlas 850.
+    """
+    options = dict(_HIXL_INIT_OPTIONS)
     try:
-        hixl_compat.ensure_available()
-    except Exception as error:
-        raise RuntimeError(
-            "HIXL EPLB requires the official hixl Python package or a CANN toolkit providing libcann_hixl.so"
-        ) from error
-    return hixl_compat
+        if not is_950():
+            return options
+    except Exception:
+        return options
+    options["GlobalResourceConfig"] = json.dumps({"comm_resource_config.link_priority": "PEER2PEER"})
+    logger.info("HIXL EPLB derived init options for Ascend 950 (device %s): %s", device, options)
+    return options
 
 
 def _view_cast_specs(views: Sequence[Any]) -> list[NzCastSpec | None]:
     return [getattr(view, "nz_cast_spec", None) for view in views]
 
 
-def _map_buffer_cast_specs(
+def _npu_storage_format(tensor: Any) -> int | None:
+    """Return the NPU format used to compare EPLB transfer layouts.
+
+    CPU-only runs (unit tests) and non-NPU tensors have no format identity;
+    ``None`` then keeps the layout key purely structural.
+    """
+    device = getattr(tensor, "device", None)
+    if device is None or device.type != "npu":
+        return None
+    try:
+        fmt = torch_npu.get_npu_format(tensor)
+    except (RuntimeError, TypeError) as error:
+        logger.debug("Cannot query the NPU storage format of %s: %s", tensor, error)
+        return None
+
+    # Flattened expert weights can retain NCHW (0) or NCDHW (30) even
+    # though their contiguous rows match an ND receive buffer.
+    if fmt in (0, 30) and tensor.ndim == 2 and tensor.is_contiguous() and tensor.storage_offset() == 0:
+        return ACL_FORMAT_FRACTAL_ND
+    return fmt
+
+
+def _view_layout(view: Any) -> tuple[Any, ...]:
+    """Describe the schema one weight view transfers each expert in.
+
+    Strides and the NPU storage format are part of the identity: layers whose
+    views differ only in strides or ACL format must not share a receive buffer.
+    HIXL reads and ``copy_`` into the raw storage, so a cross-format or
+    cross-stride buffer would silently corrupt the moved weights.
+    """
+    tensors = (view,) if hasattr(view, "data_ptr") else tuple(view)
+    if not tensors:
+        raise ValueError("an expert weight view must expose at least one tensor")
+    first = tensors[0]
+    for tensor in tensors[1:]:
+        if (
+            tuple(tensor.shape) != tuple(first.shape)
+            or tuple(tensor.stride()) != tuple(first.stride())
+            or tensor.dtype != first.dtype
+        ):
+            raise ValueError(
+                "per-expert tensors in one expert weight view must share the "
+                "shape, stride and dtype of the first tensor"
+            )
+    return (
+        len(tensors),
+        tuple(first.shape),
+        tuple(first.stride()),
+        first.dtype,
+        getattr(view, "nz_cast_spec", None),
+        _npu_storage_format(first),
+    )
+
+
+def _allocate_receive_buffer(layer_views: Sequence[Any]) -> list[Any]:
+    """Return a receive buffer that keeps the layout of every view.
+
+    ``empty_like`` of an ``EplbExpertTensorList`` goes through its
+    ``__torch_function__``, which keeps the ACL storage format and the NZ cast
+    spec of the source. Plain stacked tensors take the explicit NPU allocator
+    instead: ACLNN-only devices force ``allow_internal_format=False`` and a
+    bare ``empty_like`` silently converts internal formats to ND. The layout
+    check below turns a silent mismatch into an error at registration.
+    """
+    buffer = [
+        empty_like_preserving_npu_format(view) if hasattr(view, "data_ptr") else torch.empty_like(view)
+        for view in layer_views
+    ]
+    allocated = tuple(_view_layout(tensor) for tensor in buffer)
+    source = tuple(_view_layout(tensor) for tensor in layer_views)
+    if allocated != source:
+        raise RuntimeError(f"EPLB receive buffer does not keep the expert layout of its layer: {allocated} vs {source}")
+    return buffer
+
+
+def _group_receive_buffers(
     expert_buffer: Sequence[Any],
     all_expert_weights: Sequence[Sequence[Any]],
+) -> tuple[list[Sequence[Any]], list[Sequence[Any]]]:
+    """Return the receive buffer of every layer, and every distinct buffer.
+
+    ``all_expert_weights`` is dense over the MoE layers and indexed by the MoE
+    layer index, the same index upstream uses for ``expert_weights[layer_idx]``.
+    ``expert_buffer`` must describe the first of them, and the layers sharing
+    that expert layout reuse it. A model mixing quantization formats across MoE
+    layers exports views of other shapes, and each further layout gets a buffer
+    allocated from its first layer; every further layout thus costs one more
+    full set of receive buffers for all local experts.
+
+    Raises:
+        ValueError: If the expert buffer does not describe the first MoE layer,
+            which would let a layer receive into a buffer of another layout.
+    """
+    if not all_expert_weights:
+        # No layer views describe the expected layout; the caller owns it.
+        return [], [expert_buffer] if expert_buffer else []
+    if not expert_buffer:
+        raise ValueError("EPLB needs an expert receive buffer for the first MoE layer")
+    buffer_layout = tuple(_view_layout(view) for view in expert_buffer)
+    first_layout = tuple(_view_layout(view) for view in all_expert_weights[0])
+    if buffer_layout != first_layout:
+        raise ValueError(
+            "EPLB expert receive buffer does not match the expert layout of the first MoE layer: "
+            f"{buffer_layout} vs {first_layout}"
+        )
+
+    buffers_by_layer: list[Sequence[Any]] = []
+    group_buffers: list[Sequence[Any]] = [expert_buffer]
+    layouts: dict[tuple[Any, ...], Sequence[Any]] = {first_layout: expert_buffer}
+    for layer_views in all_expert_weights:
+        layout = tuple(_view_layout(view) for view in layer_views)
+        if layout not in layouts:
+            layouts[layout] = _allocate_receive_buffer(layer_views)
+            group_buffers.append(layouts[layout])
+        buffers_by_layer.append(layouts[layout])
+    return buffers_by_layer, group_buffers
+
+
+def _map_buffer_cast_specs(
+    expert_buffers: Sequence[Sequence[Any]],
 ) -> tuple[dict[int, NzCastSpec], list[torch.Tensor]]:
     """Associate every parameterized receive buffer tensor with its cast.
 
-    The buffers are allocated as ``empty_like`` of one layer's weight views, so
-    a view cast with parameters hands its cast down to the buffer that receives
+    The buffers are allocated as ``empty_like`` of a layer's weight views, so a
+    view cast with parameters hands its cast down to the buffer that receives
     into it. ``add_recv`` is given those exact tensor objects, which is what
     lets the receive path look the cast up by identity instead of tracking
     positions. The buffers are kept alive here so an identity cannot be reused
     by a later allocation.
     """
-    buffer_specs = _view_cast_specs(expert_buffer)
-    for layer_views in all_expert_weights:
-        layer_specs = _view_cast_specs(layer_views)
-        if layer_specs != buffer_specs:
-            raise ValueError(
-                "Gloo EPLB receives into buffers shared by every layer, so each layer's NZ cast layout has to "
-                f"match theirs, but got {layer_specs} against {buffer_specs}."
-            )
     specs: dict[int, NzCastSpec] = {}
     retained: list[torch.Tensor] = []
-    for view, spec in zip(expert_buffer, buffer_specs):
-        if spec is None:
-            continue
-        for tensor in view:
-            specs[id(tensor)] = spec
-            retained.append(tensor)
+    for expert_buffer in expert_buffers:
+        for view, spec in zip(expert_buffer, _view_cast_specs(expert_buffer)):
+            if spec is None:
+                continue
+            for tensor in view:
+                specs[id(tensor)] = spec
+                retained.append(tensor)
     return specs, retained
 
 
-class AscendGlooEplbCommunicator(TorchDistGlooStagedEplbCommunicator):
+class _LayoutReceiveBuffers:
+    """Receive buffers selected by the expert layout of the layer being moved."""
+
+    _expert_buffers_by_layer: list[Sequence[Any]]
+
+    def _init_receive_buffers(
+        self,
+        expert_buffer: Sequence[Any],
+        all_expert_weights: Sequence[Sequence[Any]],
+    ) -> list[Sequence[Any]]:
+        self._expert_buffers_by_layer, group_buffers = _group_receive_buffers(expert_buffer, all_expert_weights)
+        return group_buffers
+
+    def expert_buffer_for_layer(self, layer_idx: int) -> Sequence[Any]:
+        """Return the receive buffer matching the expert layout of ``layer_idx``."""
+        if not 0 <= layer_idx < len(self._expert_buffers_by_layer):
+            raise RuntimeError(
+                f"EPLB has no receive buffer for MoE layer {layer_idx}: "
+                f"{len(self._expert_buffers_by_layer)} layers were registered"
+            )
+        return self._expert_buffers_by_layer[layer_idx]
+
+
+class AscendGlooEplbCommunicator(_LayoutReceiveBuffers, TorchDistGlooStagedEplbCommunicator):
     """Gloo CPU-staging EPLB communicator for async mode on Ascend.
 
     Gloo uses CPU-side P2P and does not require the NCCL/HCCL buffer
@@ -127,7 +288,9 @@ class AscendGlooEplbCommunicator(TorchDistGlooStagedEplbCommunicator):
         self._pinned_staging_buffers: dict[tuple[torch.dtype, tuple[int, ...]], list[torch.Tensor]] = {}
         # Keyed by the identity of the buffer tensors add_recv() receives, and
         # holding those buffers so no later allocation can reuse an identity.
-        self._buffer_cast_specs, self._retained_buffers = _map_buffer_cast_specs(expert_buffer, all_expert_weights)
+        self._buffer_cast_specs, self._retained_buffers = _map_buffer_cast_specs(
+            self._init_receive_buffers(expert_buffer, all_expert_weights)
+        )
 
     def set_stream(self, stream: torch.Stream | None) -> None:
         self._stream = stream
@@ -239,6 +402,7 @@ class _HixlSession:
         self._error: Exception | None = None
         self._engine: Any | None = None
         self._acl_context: Any = None
+        self._init_options: dict[str, str] = {}
         self._registered_handles: list[int] = []
         self._storage_refs: list[Any] = []
         self._requests: list[int] = []
@@ -260,6 +424,7 @@ class _HixlSession:
             self._device = next(iter(communicators.values()))._device
             if any(c._device != self._device for c in communicators.values()):
                 raise ValueError("HIXL EPLB models must share one NPU device")
+            self._init_options = _derive_hixl_init_options(self._device)
 
         def initialize_engine() -> None:
             import acl  # type: ignore[import-not-found, import-untyped]  # NPU worker runtime.
@@ -270,7 +435,7 @@ class _HixlSession:
             self._check_status(status, "get ACL context")
             self._engine = self._hixl.Hixl()
             local_engine = join_host_port(get_ip(), get_open_port())
-            self._check_status(self._engine.initialize(local_engine, {}), "initialize")
+            self._check_status(self._engine.initialize(local_engine, self._init_options), "initialize")
 
         self._initializing = True
         for communicator in communicators.values():
@@ -292,7 +457,7 @@ class _HixlSession:
             self._usable = True
             self._initializing = False
             for communicator in communicators.values():
-                # The session now pins storage; model states own the tensors.
+                # The session now pins storage; model states and communicators own the tensors.
                 communicator._all_expert_weights = ()
                 communicator._expert_buffer = ()
                 communicator._log_initialized()
@@ -534,7 +699,7 @@ class _HixlSession:
         self._remote_engines.clear()
 
 
-class AscendHixlEplbCommunicator(EplbCommunicator):
+class AscendHixlEplbCommunicator(_LayoutReceiveBuffers, EplbCommunicator):
     """Keep model-specific READ metadata while the state owns HIXL resources."""
 
     receiver_initiated = True
@@ -549,7 +714,9 @@ class AscendHixlEplbCommunicator(EplbCommunicator):
         self._rank = cpu_group.rank()
         self._world_size = cpu_group.size()
         self._all_expert_weights = all_expert_weights
-        self._expert_buffer = expert_buffer
+        # HIXL READs land in the buffer of every layout, so the session has to register all of them.
+        group_buffers = self._init_receive_buffers(expert_buffer, all_expert_weights)
+        self._expert_buffer = tuple(view for group in group_buffers for view in group)
         self._stream: torch.Stream | None = None
         self._consumed_event: torch.Event | None = None
         self._session: _HixlSession | None = None
@@ -659,6 +826,8 @@ class AscendHixlEplbCommunicator(EplbCommunicator):
             self._world_size,
             self._num_local_experts,
         )
+        # A logical expert may appear in several slots of one rank (redundant
+        # experts); keep the last one, they all hold the same weights.
         self._expert_to_src_row = [
             {int(expert_id): slot for slot, expert_id in enumerate(rank_experts) if expert_id != -1}
             for rank_experts in placement

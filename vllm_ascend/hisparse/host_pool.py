@@ -92,6 +92,7 @@ class MemFabricSharedHostRegion:
         config.world_size = group.world_size if group is not None else 1
         config.rank_id = rank
         config.scene = offload.Scene.SHARED
+        config.flags = offload.OFFLOAD_FLAG_HOST_SHM
         config.store_url = f"tcp://127.0.0.1:{port}"
         # The SDK owns both the shared storage and its per-device mappings.
         try:
@@ -257,6 +258,7 @@ def allocate_mapped_host(shape: tuple[int, ...], dtype: torch.dtype, *, memfabri
         config.world_size = 1
         config.rank_id = 0
         config.scene = offload.Scene.SHARED
+        config.flags = offload.OFFLOAD_FLAG_HOST_SHM
         config.store_url = f"tcp://127.0.0.1:{get_open_port()}"
         with ExitStack() as cleanup:
             # SDK 1.3.0 exposes only a process-wide allocator.

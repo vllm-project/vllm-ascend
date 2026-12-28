@@ -43,6 +43,69 @@ def test_full_rope_lookup_resolves_exact_layer_config(monkeypatch):
         get_full_cos_and_sin_dsa_for_layer("missing")
 
 
+def test_rope_runtime_views_reuse_alternating_row_counts(monkeypatch):
+    state = rope_dsv4.RopeGlobalState()
+    monkeypatch.setattr(rope_dsv4, "_ROPE_STATE", state)
+    table = torch.arange(32, dtype=torch.float32).view(8, 1, 1, 4)
+    state.full_rope_cache["base"] = (table, -table)
+    state.registry_summary["base"] = {"default"}
+    state.layer_info["layer"] = ("base", ["default"])
+    state.runtime_buffer["base"] = {"default": (torch.empty_like(table), torch.empty_like(table))}
+
+    first, _ = get_cos_and_sin_dsa(torch.tensor([1, 2]), use_cache=True)
+    second, _ = get_cos_and_sin_dsa(torch.tensor([0, 1, 2, 3]), use_cache=True)
+    repeat, sine = get_cos_and_sin_dsa(torch.tensor([4, 5]), use_cache=True)
+
+    assert first["layer"] is repeat["layer"]
+    assert second["layer"].shape[0] == 4
+    torch.testing.assert_close(repeat["layer"], table[4:6])
+    torch.testing.assert_close(sine["layer"], -table[4:6])
+
+
+def test_rope_runtime_views_reuse_draft_list_buffers(monkeypatch):
+    state = rope_dsv4.RopeGlobalState()
+    monkeypatch.setattr(rope_dsv4, "_ROPE_STATE", state)
+    monkeypatch.setattr(rope_dsv4, "current_platform", SimpleNamespace(device_type="cpu"))
+    draft = SimpleNamespace(num_scheduled_spec_tokens=0)
+    cfg = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            uses_target_hidden_states=True, num_speculative_tokens=3, speculator_config=draft
+        ),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
+        num_scheduled_spec_tokens=0,
+    )
+
+    def register(name):
+        ComplexExpRotaryEmbedding(cfg, name, 8, 8, 16, 10000, 1, apply_yarn_scaling=False)
+
+    register("prefill")
+    key, _ = state.layer_info["prefill"]
+    target = state.runtime_buffer[key]["default"]
+    assert not state.spec_runtime_buffer.get(key)
+    positions = torch.tensor([1, 2])
+    target_views = get_cos_and_sin_dsa(positions, use_cache=True)
+    for view, table in zip(target_views, state.full_rope_cache[key], strict=True):
+        torch.testing.assert_close(view["prefill"], table[positions])
+
+    # A drafter can register the same RoPE config after a context-only worker.
+    draft.num_scheduled_spec_tokens = 3
+    register("decode")
+    buffers = state.spec_runtime_buffer[key]["default"]
+    register("decode.1")
+    assert state.runtime_buffer[key]["default"] is target
+    assert state.spec_runtime_buffer[key]["default"] is buffers
+    first = get_cos_and_sin_dsa(positions, use_cache=True, draft_index=1)
+    last = get_cos_and_sin_dsa(positions, use_cache=True, draft_index=3)
+    repeat = get_cos_and_sin_dsa(torch.tensor([4, 5]), use_cache=True, draft_index=1)
+    for i, table in enumerate(state.full_rope_cache[key]):
+        assert len(buffers[i]) == 3
+        assert first[i]["decode"] is repeat[i]["decode"]
+        assert first[i]["decode"] is not target_views[i]["prefill"]
+        assert last[i]["decode"].data_ptr() == buffers[i][2].data_ptr()
+        torch.testing.assert_close(last[i]["decode"], table[positions])
+        torch.testing.assert_close(repeat[i]["decode"], table[4:6])
+
+
 def test_plain_rope_disables_yarn_explicitly():
     dim = 8
     base = 10000

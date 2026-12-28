@@ -1,0 +1,149 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Cover the fused KPool tail key/gate projection.
+
+The cases pin the two properties the module itself has to keep: the stacked
+weight preserves the ``[key; gate]`` row order, and a reload refreshes it in
+place. The Triton write-back layout is covered by the one-card e2e case instead
+of being re-implemented here.
+"""
+
+from types import SimpleNamespace
+
+import torch
+from torch import nn
+
+import vllm_ascend.attention.indexer_kpool as backend_module
+from vllm_ascend.attention.indexer_kpool import Glm5NextKPoolIndexerBackend
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
+
+HEAD_DIM = 4
+HIDDEN = 8
+LAYERNORM_EPS = 1e-6
+
+
+def _backend(monkeypatch, speculative_tokens: int = 1) -> Glm5NextKPoolIndexerBackend:
+    profile = get_hardware_profile(AscendDeviceType.A5)
+    monkeypatch.setattr(backend_module, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr(Glm5NextKPoolIndexerBackend, "_init_cann_ops", lambda self: None)
+    torch.manual_seed(0)
+    source = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=1)
+        ),
+        n_head=2,
+        head_dim=HEAD_DIM,
+        topk_tokens=8,
+        q_lora_rank=4,
+        index_kpool=4,
+        wq_b=nn.Linear(4, 2 * HEAD_DIM, bias=False),
+        wk_weights_proj=nn.Linear(HIDDEN, 2 * HEAD_DIM, bias=False),
+        k_norm=nn.LayerNorm(HEAD_DIM, eps=LAYERNORM_EPS, dtype=torch.float32),
+        softmax_scale=0.5,
+        index_kpool_compress_ape=nn.Parameter(torch.zeros(4, HEAD_DIM)),
+        index_kpool_compress_gate=nn.Parameter(torch.randn(HEAD_DIM, HIDDEN)),
+        k_cache=SimpleNamespace(prefix="indexer.k_cache", dtype=torch.bfloat16),
+        tail_cache=SimpleNamespace(prefix="indexer.tail", compress_ratio=4, ring_capacity=4 + speculative_tokens),
+        topk_indices_buffer=None,
+    )
+    backend = Glm5NextKPoolIndexerBackend(source, qk_rope_head_dim=0)
+    backend.process_weights_after_loading()
+    return backend
+
+
+def test_weight_stacking_matches_two_projection_reference(monkeypatch):
+    backend = _backend(monkeypatch)
+    expected = torch.cat(
+        (backend.wk_weights_proj.weight[:HEAD_DIM].detach(), backend.index_kpool_compress_gate.detach()), dim=0
+    )
+    assert backend._kg_weight is not None
+    assert backend._kg_weight.shape == (2 * HEAD_DIM, HIDDEN)
+    torch.testing.assert_close(backend._kg_weight, expected)
+
+
+def test_plain_decode_skips_stacked_weight(monkeypatch):
+    backend = _backend(monkeypatch, speculative_tokens=0)
+    assert backend._kg_weight is None
+
+
+def test_fused_single_gemm_matches_two_projection_reference(monkeypatch):
+    backend = _backend(monkeypatch)
+    tail_hidden = torch.randn(6, HIDDEN)
+
+    reference_linear = torch.nn.functional.linear
+    calls = []
+
+    def counting_linear(input, weight, bias=None):
+        calls.append(weight)
+        return reference_linear(input, weight, bias)
+
+    monkeypatch.setattr(backend_module.F, "linear", counting_linear)
+    tail_key, tail_gate = backend._project_tail_key_gate(tail_hidden, None, None, LAYERNORM_EPS)
+
+    assert len(calls) == 1
+    assert calls[0] is backend._kg_weight
+    assert tail_key is not tail_gate
+    assert tail_key.shape == (6, 2 * HEAD_DIM)
+    assert tail_key.is_contiguous()
+    # The tail write adds `cols - head_dim` to the gate pointer, so the gate
+    # must start at the second half of the fused buffer.
+    assert tail_gate.data_ptr() == tail_key.data_ptr() + HEAD_DIM * tail_key.element_size()
+    torch.testing.assert_close(tail_gate, tail_key[:, HEAD_DIM:])
+    assert tail_gate.stride(0) == 2 * HEAD_DIM
+    expected = torch.cat(
+        (
+            reference_linear(tail_hidden, backend.wk_weights_proj.weight[:HEAD_DIM]),
+            reference_linear(tail_hidden, backend.index_kpool_compress_gate),
+        ),
+        dim=-1,
+    ).float()
+    torch.testing.assert_close(tail_key, expected)
+
+
+def test_fused_with_norm_returns_contiguous_key_and_strided_gate(monkeypatch):
+    backend = _backend(monkeypatch)
+    tail_hidden = torch.randn(6, HIDDEN)
+    norm_weight, norm_bias = backend.k_norm.weight, backend.k_norm.bias
+
+    tail_key, tail_gate = backend._project_tail_key_gate(tail_hidden, norm_weight, norm_bias, LAYERNORM_EPS)
+
+    fused = torch.nn.functional.linear(tail_hidden, backend._kg_weight).float()
+    expected_key = torch.nn.functional.layer_norm(
+        fused[:, :HEAD_DIM], (HEAD_DIM,), norm_weight, norm_bias, LAYERNORM_EPS
+    )
+    torch.testing.assert_close(tail_key, expected_key)
+    torch.testing.assert_close(tail_gate, fused[:, HEAD_DIM:])
+    assert tail_key.is_contiguous() and tail_key.stride(0) == HEAD_DIM
+    # The gate stays a strided view of the fused buffer instead of a copy.
+    assert tail_gate.stride(0) == 2 * HEAD_DIM
+    assert not tail_gate.is_contiguous()
+
+
+def test_reload_refreshes_fused_weight_in_place(monkeypatch):
+    backend = _backend(monkeypatch)
+    captured = backend._kg_weight
+    assert captured is not None
+    assert "_kg_weight" not in dict(backend.named_buffers(recurse=False))
+    assert "_kg_weight" not in dict(backend.named_parameters(recurse=False))
+    pointer = captured.data_ptr()
+
+    for value, replace_storage in ((1.0, False), (2.0, True)):
+        key_rows = backend.wk_weights_proj.weight[:HEAD_DIM]
+        gate = backend.index_kpool_compress_gate
+        # The fixtures keep the loaded weights as leaf parameters that require
+        # grad, so the in-place refill has to run outside autograd.
+        with torch.no_grad():
+            if replace_storage:
+                backend.wk_weights_proj.weight.data = torch.full_like(backend.wk_weights_proj.weight, value)
+                gate.data = torch.full_like(gate, value + 1)
+            else:
+                key_rows.copy_(torch.full_like(key_rows, value))
+                gate.copy_(torch.full_like(gate, value + 1))
+        backend.process_weights_after_loading()
+        assert backend._kg_weight is captured
+        assert captured.data_ptr() == pointer
+        torch.testing.assert_close(
+            captured,
+            torch.cat((backend.wk_weights_proj.weight[:HEAD_DIM].detach(), gate.detach()), dim=0),
+        )

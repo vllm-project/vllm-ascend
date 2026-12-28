@@ -1,16 +1,15 @@
 # Mirror the models and datasets a PR adds into the CI cluster caches.
 #
 # Triggers:
-#   - the `model-dataset-download` label on a PR (pull_request);
 #   - a maintainer commenting `/download` on a PR (repository_dispatch, gated by
 #     slash_command_dispatch at triage+);
 #   - a manual run with explicit items and cluster (workflow_dispatch).
 #
-# The first two download only what the PR adds to model_dataset_list.json, and
-# only for the clusters that actually receive something: a PR touching
-# `models.a2` produces one request, not four. `a3` and `a3-560t` are the two
-# disks of the a3 cluster and are requested separately; the 310p tests mount the
-# a3 volume, so models.310p travels with a3.
+# The `/download` path downloads only what the PR adds to
+# model_dataset_list.json, and only for the clusters that actually receive
+# something: a PR touching `models.a2` produces one request, not four. `a3` and
+# `a3-560t` are the two disks of the a3 cluster and are requested separately;
+# the 310p tests mount the a3 volume, so models.310p travels with a3.
 #
 # The download is delegated to the ascend-gha-runners/sync-tools model-library
 # pipeline, which routes every request to the right cluster disks (idempotent,
@@ -21,11 +20,6 @@
 name: 'model downloader'
 
 on:
-  pull_request:
-    paths:
-      - '.github/workflows/misc/model_dataset_list.json'
-      - '.github/workflows/pr_download_command.yml'
-    types: [labeled, synchronize]
   repository_dispatch:
     types: [download-command]
   workflow_dispatch:
@@ -49,16 +43,12 @@ defaults:
     shell: bash -el {0}
 
 concurrency:
-  # Label and push requests share a PR waiter. Keep /download in its own PR
-  # group so a fork push without secrets cannot cancel its fallback download.
-  # Unrelated labels and manual downloads each get an isolated run group.
+  # Repeated /download requests for the same PR replace the previous run: the
+  # new run recomputes the plan and re-dispatches every cluster, and sync-tools
+  # requests are idempotent, so cancelling the older run loses no cluster.
+  # Manual downloads each get an isolated run group.
   group: >-
     model-downloader-${{
-      (github.event_name == 'pull_request' &&
-        (github.event.label.name == 'model-dataset-download' ||
-          (github.event.action == 'synchronize' &&
-            contains(github.event.pull_request.labels.*.name, 'model-dataset-download'))) &&
-        format('pr-{0}', github.event.pull_request.number)) ||
       (github.event_name == 'repository_dispatch' &&
         format('dispatch-pr-{0}', github.event.client_payload.pull_request.number)) ||
       format('run-{0}', github.run_id) }}
@@ -72,14 +62,9 @@ permissions:
 jobs:
   download:
     name: Download models and datasets
-    if: >-
-      github.event_name != 'pull_request' ||
-      github.event.label.name == 'model-dataset-download' ||
-      (github.event.action == 'synchronize' &&
-       contains(github.event.pull_request.labels.*.name, 'model-dataset-download'))
-    runs-on: linux-amd64-cpu-1-hk
+    runs-on: linux-cpu-1
     container:
-      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/act-environments-ubuntu:act-22.04
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     # The wait below is capped at 3h; this only protects against a stuck step.
     timeout-minutes: 210
     steps:
@@ -114,7 +99,7 @@ jobs:
           CLUSTERS='a2|linux-aarch64-a2b3-0|a2
           a3|linux-aarch64-a3-800t-0|a3,310p
           a3-560t|linux-aarch64-a3-800i-2|a3,310p
-          a5|linux-aarch64-a5-0|a5'
+          a5|linux-a5-0|a5'
 
           split_ids() {
             tr ',' '\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
@@ -143,7 +128,7 @@ jobs:
               printf '  %s\n' "${bad:-${ids}}"
               # Hint when the value is a path instead of an id.
               if printf '%s\n' "${ids}" | grep -qE '^(/|[A-Za-z]:)'; then
-                echo "::notice::'models' and 'datasets' take ModelScope ids, not a filesystem path: the job runs on a CI runner and cannot read a file from your machine. The JSON list is only read by the label and /download paths."
+                echo "::notice::'models' and 'datasets' take ModelScope ids, not a filesystem path: the job runs on a CI runner and cannot read a file from your machine. The JSON list is only read by the /download path."
               fi
               exit 1
             fi
@@ -210,7 +195,7 @@ jobs:
             exit 0
           fi
           if [ -z "${MODEL_SYNC_PAT:-}" ]; then
-            echo "::error::MODEL_SYNC_PAT is empty: a label-triggered run from a fork cannot read the repository secrets. Use /download instead."
+            echo "::error::MODEL_SYNC_PAT is empty: set the repository secret so the request can be dispatched to sync-tools."
             exit 1
           fi
 
@@ -249,7 +234,10 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-            [Bot]: /download accepted, downloading for: `${{ steps.plan.outputs.clusters }}`. This comment is updated as each cluster finishes.
+            ***
+            > [!NOTE]
+            > **🤖 vLLM Ascend Bot** · `/ci download` accepted
+            > Downloading for: `${{ steps.plan.outputs.clusters }}`. This comment updates as each cluster finishes.
           reactions: eyes
 
       - name: Wait for the downloads to land
@@ -278,13 +266,13 @@ jobs:
                 failed) mark="❌" ;;
                 *) mark="⏳" ;;
               esac
-              out="${out}- \`${k#*-}\` ${mark} ${url_of[$k]:-no sync-tools job yet}"$'\n'
+              out="${out}> - \`${k#*-}\` ${mark} ${url_of[$k]:-no sync-tools job yet}"$'\n'
             done
             printf '%s' "$out"
           }
           push_progress() {
             [ -n "${COMMENT_ID:-}" ] || return 0
-            body=$(printf '[Bot]: /download %s\n\n%s\nRun: %s/%s/actions/runs/%s\n' \
+            body=$(printf -- "***\n> [!NOTE]\n> **🤖 vLLM Ascend Bot** · \`/ci download\` %s\n%s> - **Run**: %s/%s/actions/runs/%s\n" \
               "$1" "$(render)" "${GITHUB_SERVER_URL}" "${GITHUB_REPOSITORY}" "${GITHUB_RUN_ID}")
             jq -n --arg b "$body" '{body: $b}' \
               | curl -sf -X PATCH -H "Authorization: Bearer ${PAT_TOKEN}" \
@@ -370,27 +358,30 @@ jobs:
           CLUSTERS: ${{ steps.plan.outputs.clusters }}
         run: |
           set -uo pipefail
+          level="TIP"
           case "${STATUS}" in
             success)
               if [ -z "${CLUSTERS}" ]; then
+                level="NOTE"
                 msg="found nothing new to download: model_dataset_list.json at the PR head adds no model or dataset."
               else
                 msg="finished, downloaded for: \`${CLUSTERS}\`."
               fi ;;
             *)
+              level="CAUTION"
               msg="failed (${STATUS}), see the run log." ;;
           esac
           {
-            echo "[Bot]: /download ${msg}"
-            echo ""
+            echo "***"
+            echo "> [!${level}]"
+            echo "> **🤖 vLLM Ascend Bot** · \`/ci download\` ${msg}"
             if [ -s /tmp/matches.txt ]; then
-              echo "Downloads:"
+              echo "> **Downloads:**"
               while read -r rid url; do
-                echo "- \`${rid#*-}\`: ${url}"
+                echo "> - \`${rid#*-}\`: ${url}"
               done < /tmp/matches.txt
-              echo ""
             fi
-            echo "Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo "> - **Run**: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           } > /tmp/comment.md
           cat /tmp/comment.md >> "$GITHUB_STEP_SUMMARY"
 

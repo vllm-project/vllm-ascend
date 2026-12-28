@@ -245,23 +245,22 @@ class TestRopeDimFallback:
 class TestMinimumBlockSize:
     """Extreme small UB should still yield at least _ROPE_MIN_BLOCK_SIZE."""
 
-    def test_tiny_ub_returns_minimum(self):
-        """With a 1 KB UB, no realistic tile fits — should return 1."""
+    @pytest.mark.parametrize(
+        ("ub_bytes", "desc"), [(1024, "a 1 KB UB fits no realistic tile"), (0, "a zero UB must not crash")]
+    )
+    def test_degenerate_ub_returns_minimum(self, ub_bytes, desc):
         with patch(
             "vllm_ascend.ops.triton.rope.get_ub_size_bytes",
-            return_value=1024,
+            return_value=ub_bytes,
         ):
             result = _compute_rope_block_size_head(128, 128, True)
         assert result >= _ROPE_MIN_BLOCK_SIZE
 
-    def test_zero_ub_returns_minimum(self):
-        """With a zero UB, the function must not crash and return >= 1."""
-        with patch(
-            "vllm_ascend.ops.triton.rope.get_ub_size_bytes",
-            return_value=0,
-        ):
-            result = _compute_rope_block_size_head(128, 128, True)
-        assert result >= _ROPE_MIN_BLOCK_SIZE
+    def test_live_tensor_counts_match_compiler_ir_calibration(self):
+        # Both counts were calibrated from compiler IR and verified empirically
+        # on Ascend 910B; do not lower them without re-running UB verification.
+        assert _ROPE_NUM_LIVE_TENSORS_NEOX == 8
+        assert _ROPE_NUM_LIVE_TENSORS_NON_NEOX == 10
 
 
 class TestUbScaling:
@@ -291,17 +290,11 @@ class TestLiveTensorRegression:
     would cause UB overflow at the original BLOCK_SIZE_HEAD=64.
     """
 
-    def test_neox_live_tensor_count(self):
-        assert _ROPE_NUM_LIVE_TENSORS_NEOX == 8, (
-            "NeoX live-tensor count was calibrated to 8 from compiler IR; "
-            "do not lower without re-running UB overflow verification."
-        )
-
-    def test_non_neox_live_tensor_count(self):
-        assert _ROPE_NUM_LIVE_TENSORS_NON_NEOX == 10, (
-            "Non-NeoX live-tensor count was calibrated to 10 from compiler "
-            "IR; do not lower without re-running UB overflow verification."
-        )
+    def test_live_tensor_counts_match_compiler_ir_calibration(self):
+        # Both counts were calibrated from compiler IR and verified empirically
+        # on Ascend 910B; do not lower them without re-running UB verification.
+        assert _ROPE_NUM_LIVE_TENSORS_NEOX == 8
+        assert _ROPE_NUM_LIVE_TENSORS_NON_NEOX == 10
 
     def test_neox_count_higher_than_original_undercount(self):
         """The original code had 4/6 — the fix raises to 8/10."""
