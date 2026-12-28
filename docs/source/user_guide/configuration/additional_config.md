@@ -173,10 +173,10 @@ For the algorithm, input constraints, and tests, see the
 
 Resident-expert substitution keeps exact offload, and logs that it has, on any layer whose
 router does not rank every expert on one shared score — hash routing, a vision bias, an
-unsupported scoring function, group-selected routing, or checkpoint-level
-`expert_substitution` — and on rows whose experts the DSpark pool restricted. It is
-unrelated to vLLM's `expert_substitution`, which replaces checkpoint experts with constant
-outputs.
+unsupported scoring function, group-selected routing, a custom routing function, expert
+remapping, or checkpoint-level `expert_substitution` — and on rows whose experts the DSpark
+pool restricted. It is unrelated to vLLM's `expert_substitution`, which replaces checkpoint
+experts with constant outputs.
 
 <span id="engram_config"></span>**engram_config: local storage and shared pools**
 

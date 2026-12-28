@@ -306,6 +306,17 @@ class ResidentSubstitution:
         if (getattr(router, "topk_group", None) or 1) < (getattr(router, "num_expert_group", None) or 1):
             logger.info_once("resident-expert substitution is disabled for group-selected routing")
             return None
+        # A custom routing function chooses the routes itself, so the scores computed here never
+        # ranked them and cannot say which route a resident expert is close enough to serve.
+        if getattr(router, "custom_routing_function", None) is not None:
+            logger.info_once("resident-expert substitution is disabled for custom routing functions")
+            return None
+        # Expert remapping renumbers routes into physical positions, which no longer index the
+        # scores a stand-in is chosen by. Offload already rejects EPLB when the config is
+        # validated; these keep the rule exact for any layer that reaches it another way.
+        if getattr(layer, "log2phy", None) is not None or getattr(router, "eplb_state", None) is not None:
+            logger.info_once("resident-expert substitution is disabled for remapped experts")
+            return None
         # A captured decode step has at most num_slots // top_k rows.
         return cls(router, threshold, num_experts, top_k, num_slots // top_k, device)
 

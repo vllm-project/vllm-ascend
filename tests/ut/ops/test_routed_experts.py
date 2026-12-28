@@ -745,3 +745,56 @@ def test_pluggable_routers_keep_routed_experts_fast_paths(_oot_moe_config):
     ):
         assert not routed_experts_module._is_native_fused_router(router)
         assert type(router) not in routed_experts_module._ASCEND_BUILTIN_ROUTERS
+
+
+def _logit_scoping_layer(apply):
+    routed_experts = AscendRoutedExperts.__new__(AscendRoutedExperts)
+    routed_experts.ascend_pertoken_scale = None
+    routed_experts.ascend_mc2_mask = None
+    routed_experts.ascend_router_logits = None
+    routed_experts.quant_method = SimpleNamespace(apply=apply)
+    return routed_experts
+
+
+def test_apply_routed_experts_scopes_the_router_logits_to_the_apply():
+    """Expert offload reads the gate's logits off the layer, so they are published for the apply only."""
+    logits = torch.zeros(2, 8)
+    seen: dict[str, torch.Tensor | None] = {}
+
+    def apply(**kwargs):
+        seen["router_logits"] = kwargs["layer"].ascend_router_logits
+        return "result"
+
+    layer = _logit_scoping_layer(apply)
+
+    assert layer.apply_routed_experts(torch.ones(2, 64), None, None, router_logits=logits) == "result"
+    assert seen["router_logits"] is logits
+    assert layer.ascend_router_logits is None
+
+
+def test_apply_routed_experts_clears_the_router_logits_when_the_apply_raises():
+    def apply(**kwargs):
+        raise RuntimeError("apply failed")
+
+    layer = _logit_scoping_layer(apply)
+
+    with pytest.raises(RuntimeError, match="apply failed"):
+        layer.apply_routed_experts(torch.ones(2, 64), None, None, router_logits=torch.zeros(2, 8))
+    assert layer.ascend_router_logits is None
+
+
+def test_apply_routed_experts_publishes_no_router_logits_when_a_caller_omits_them():
+    """Callers that route without the gate's logits leave the attribute unset rather than stale."""
+    seen: dict[str, torch.Tensor | None] = {}
+
+    def apply(**kwargs):
+        seen["router_logits"] = kwargs["layer"].ascend_router_logits
+        return "result"
+
+    layer = _logit_scoping_layer(apply)
+    # A previous step's logits must not survive into a call that routes without them.
+    layer.ascend_router_logits = torch.ones(2, 8)
+    layer.apply_routed_experts(torch.ones(2, 64), None, None)
+
+    assert seen["router_logits"] is None
+    assert layer.ascend_router_logits is None

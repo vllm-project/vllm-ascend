@@ -211,6 +211,11 @@ def test_only_globally_ranked_learned_routing_substitutes():
         SimpleNamespace(router=learned_router(scoring_func="custom")),
         # Selecting fewer groups than exist ranks a row against a subset of the experts.
         SimpleNamespace(router=learned_router(num_expert_group=8, topk_group=4)),
+        # A custom routing function picks routes the scores here never ranked.
+        SimpleNamespace(router=learned_router(custom_routing_function=lambda *args, **kwargs: None)),
+        # Remapped experts route through physical positions, which do not index the scores.
+        SimpleNamespace(router=learned_router(), log2phy=torch.zeros(8, dtype=torch.int32)),
+        SimpleNamespace(router=learned_router(eplb_state=SimpleNamespace())),
         # Constant-substituted experts route through compact physical rows.
         SimpleNamespace(router=learned_router(), expert_substitution=SimpleNamespace(substituted_expert_ids=(1,))),
         SimpleNamespace(),
