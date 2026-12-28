@@ -196,6 +196,35 @@ def test_initialize_gdn_checkpoints(monkeypatch, producer):
     assert layer._checkpoint_exporter.state_len == 3
 
 
+@pytest.mark.parametrize(
+    ("value_dim", "prefill_value_dim", "enabled"),
+    [(128, None, True), (64, None, False), (64, 128, True)],
+)
+def test_initialize_gdn_checkpoints_value_dim_gate(monkeypatch, value_dim, prefill_value_dim, enabled):
+    config = SimpleNamespace(gdn_internal_prefill_checkpoints=True)
+    monkeypatch.setattr(gdn_checkpoint, "get_ascend_config", lambda: config)
+    monkeypatch.setattr(
+        gdn_checkpoint, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A2)
+    )
+    layer = torch.nn.Module()
+    layer.vllm_config = producer_config()
+    layer.vllm_config.kv_transfer_config = None
+    layer.head_k_dim = 128
+    layer.head_v_dim = value_dim
+    # Narrow value heads qualify only once the prefill pads them to the tile
+    # width the output kernel schedules.
+    if prefill_value_dim is not None:
+        layer.prefill_state_v_dim = prefill_value_dim
+    layer.conv_kernel_size = 4
+
+    gdn_checkpoint.initialize_gdn_checkpoints(layer)
+
+    assert getattr(layer, "_ascend_internal_checkpoint_enabled", False) is enabled
+    if enabled:
+        assert layer._checkpoint_alignment == 64
+        assert layer._checkpoint_exporter.state_len == 3
+
+
 @pytest.mark.parametrize("tp_size", [1, 2])
 @pytest.mark.parametrize("available", [True, False])
 def test_chunk32_checkpoint_requires_fla_on_producer(monkeypatch, available, tp_size):
