@@ -1,0 +1,9 @@
+pr: 27348
+entries:
+  - category: performance
+    text: >-
+      With `--enable-prefix-caching` and a compatible FlashInfer-Ascend build,
+      GLM-5.3-Flash automatically processes eligible prompt tails without an
+      extra prefill pass. On Ascend A3 with 4K/1 input/output tokens,
+      tail-block fusion increased throughput from 6.44 to 12.07 QPS while
+      keeping mean TTFT at or below 1 second.
