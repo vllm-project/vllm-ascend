@@ -1015,11 +1015,12 @@ def test_flashmla_configure_output_projection_rejects_bad_local_layout(
 
 
 @pytest.mark.parametrize(("tp", "local_heads", "local_groups"), [(1, 64, 8), (2, 32, 4), (4, 16, 2), (8, 8, 1)])
-def test_flashmla_call_fused_pads_q_pads_sink_and_slices_groups(tp, local_heads, local_groups):
+def test_flashmla_call_fused_pads_q_pads_sink_and_slices_groups(monkeypatch, tp, local_heads, local_groups):
     impl = object.__new__(dsa_v41_flashmla.AscendDSAV41FlashMLAImpl)
     captured = {}
     padded_heads = dsa_v41_flashmla.get_padded_num_q_heads(local_heads)
     padded_groups = padded_heads // 8
+    assert local_heads % 8 == 0 and padded_heads in (64, 128)
 
     def kernel(**kwargs):
         captured.update(kwargs)
@@ -1031,7 +1032,16 @@ def test_flashmla_call_fused_pads_q_pads_sink_and_slices_groups(tp, local_heads,
         scale = torch.arange(groups, dtype=torch.int16).view(1, groups, 1).expand(q.shape[0], groups, 64).clone()
         return raw.view(torch.float8_e4m3fn), scale
 
-    sink = torch.arange(padded_heads, dtype=torch.float32)
+    # Load the padded sink through the TP loader so TP>1 covers the exact
+    # -inf padding that the fused kernel and group slicing rely on.
+    monkeypatch.setattr(model, "get_tensor_model_parallel_world_size", lambda: tp)
+    monkeypatch.setattr(model, "get_tensor_model_parallel_rank", lambda: tp - 1)
+    sink = model.make_flashmla_attention_sink(padded_heads)
+    global_sink = torch.arange(padded_heads, dtype=torch.float32)
+    sink.weight_loader(sink, global_sink)
+    if local_heads < padded_heads:
+        assert torch.all(torch.isneginf(sink.data[local_heads:]))
+        assert torch.equal(sink.data[:local_heads], global_sink[(tp - 1) * local_heads : tp * local_heads])
     attn = SimpleNamespace(
         rope_head_dim=64,
         rotary_emb=SimpleNamespace(flashmla_rope_table=torch.zeros(16, 64)),
@@ -1061,36 +1071,54 @@ def test_flashmla_call_fused_pads_q_pads_sink_and_slices_groups(tp, local_heads,
         assert torch.all(scale[:, group] == group)
 
 
-def test_flashmla_call_fused_rejects_unpadded_q():
+@pytest.mark.parametrize(
+    ("local_heads", "local_groups", "q_heads", "fake_padded_heads", "match"),
+    [
+        (32, 4, 32, None, "padded Q heads"),
+        (12, 1, 64, None, "multiple of 8"),
+        (32, 8, 64, None, "local groups"),
+        (32, 4, 96, 96, "64 or 128"),
+    ],
+)
+def test_flashmla_call_fused_rejects_invalid_layout(
+    monkeypatch, local_heads, local_groups, q_heads, fake_padded_heads, match
+):
     impl = object.__new__(dsa_v41_flashmla.AscendDSAV41FlashMLAImpl)
+    if fake_padded_heads is not None:
+        monkeypatch.setattr(dsa_v41_flashmla, "get_padded_num_q_heads", lambda _: fake_padded_heads)
     attn = SimpleNamespace(
         rope_head_dim=64,
         rotary_emb=SimpleNamespace(flashmla_rope_table=torch.zeros(16, 64)),
-        n_local_heads=32,
-        n_local_groups=4,
+        n_local_heads=local_heads,
+        n_local_groups=local_groups,
         softmax_scale=0.5,
-        attn_sink=torch.zeros(64),
+        attn_sink=torch.zeros(fake_padded_heads or 64),
     )
-    with pytest.raises(ValueError, match="padded Q heads"):
-        impl._call_fused(lambda **_: None, attn, torch.zeros(1, 32, 512), torch.zeros(1, dtype=torch.int32))
+    with pytest.raises(ValueError, match=match):
+        impl._call_fused(lambda **_: None, attn, torch.zeros(1, q_heads, 512), torch.zeros(1, dtype=torch.int32))
 
 
-@pytest.mark.parametrize(("tp", "rank"), [(1, 0), (2, 0), (2, 1), (4, 3), (8, 7)])
+@pytest.mark.parametrize(("tp", "rank"), [(tp, rank) for tp in (1, 2, 4, 8) for rank in range(tp)])
 def test_flashmla_padded_sink_loader_splits_global_and_fills_neg_inf(monkeypatch, tp, rank):
     monkeypatch.setattr(model, "get_tensor_model_parallel_world_size", lambda: tp)
     monkeypatch.setattr(model, "get_tensor_model_parallel_rank", lambda: rank)
-    sink = model.make_flashmla_attention_sink(64)
-    assert sink.shape == (64,)
+    local_heads = 64 // tp
+    assert local_heads % 8 == 0
+    padded_heads = dsa_v41_flashmla.get_padded_num_q_heads(local_heads)
+    assert padded_heads == 64
+    sink = model.make_flashmla_attention_sink(padded_heads)
+    assert sink.shape == (padded_heads,)
     assert torch.all(torch.isneginf(sink.data))
     assert getattr(sink, "_vllm_flashmla_padded_sink", False) is True
 
     weight = torch.arange(64, dtype=torch.float32)
     sink.weight_loader(sink, weight)
 
-    local_heads = 64 // tp
-    expected = torch.full((64,), -float("inf"))
+    expected = torch.full((padded_heads,), -float("inf"))
     expected[:local_heads] = weight[rank * local_heads : (rank + 1) * local_heads]
     torch.testing.assert_close(sink.data, expected)
+    assert torch.all(torch.isneginf(sink.data[local_heads:]))
+    assert torch.equal(sink.data[:local_heads], weight[rank * local_heads : (rank + 1) * local_heads])
 
 
 @pytest.mark.parametrize(

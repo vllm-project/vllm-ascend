@@ -625,7 +625,16 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
         write(attn.long_kv_cache.kv_cache, metadata.flat_slot_mapping[: latent.shape[0]], latent)
 
     def _call_fused(self, kernel, attn, q, positions, **cache):
-        padded_heads = get_padded_num_q_heads(attn.n_local_heads)
+        local_heads = attn.n_local_heads
+        if local_heads % _WV_GROUP_SIZE != 0:
+            raise ValueError(f"FlashMLA local Q heads ({local_heads}) must be a multiple of {_WV_GROUP_SIZE}")
+        if attn.n_local_groups != local_heads // _WV_GROUP_SIZE:
+            raise ValueError(
+                f"FlashMLA local groups ({attn.n_local_groups}) must match local Q heads // {_WV_GROUP_SIZE}"
+            )
+        padded_heads = get_padded_num_q_heads(local_heads)
+        if padded_heads not in (64, 128):
+            raise ValueError(f"FlashMLA padded Q heads must be 64 or 128, got {padded_heads}")
         padded_groups = padded_heads // _WV_GROUP_SIZE
         if q.shape[1] != padded_heads:
             raise ValueError(f"FlashMLA fused kernel expects {padded_heads} padded Q heads, got {q.shape[1]}")
