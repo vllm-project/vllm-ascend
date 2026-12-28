@@ -54,19 +54,22 @@ def targets(tmp_path):
 
 
 @pytest.mark.parametrize("shell", [False, True])
-def test_profiler_configuration_preserves_options_and_node_directories(tmp_path, targets, shell):
+@pytest.mark.parametrize("inline", [False, True])
+def test_profiler_configuration_preserves_options_and_node_directories(tmp_path, targets, shell, inline):
     path = tmp_path / "serve_manifest.json"
     capture.ServeManifest(targets).write(path)
     assert capture.ServeManifest.read(path).instances == targets
-    command = ["vllm", "serve", "model with spaces", "--profiler-config", '{"torch_profiler_with_memory":true}']
+    config = '{"torch_profiler_with_memory":true}'
+    profiler_args = [f"--profiler-config={config}"] if inline else ["--profiler-config", config]
+    command = ["vllm", "serve", "model with spaces", *profiler_args]
     directories = []
     for target in targets:
         configured = capture.configure_profiler_command(
             shlex.join(command) if shell else command, target, capture.ProfileSpec(with_stack=True)
         )
         args = shlex.split(configured) if shell else configured
-        assert args[:3] == command[:3] and args.count("--profiler-config") == 1
-        options = json.loads(args[args.index("--profiler-config") + 1])
+        assert args[:-1] == [*command[:3], "--profiler-config"]
+        options = json.loads(args[-1])
         assert options["torch_profiler_with_memory"] is options["torch_profiler_with_stack"] is True
         directories.append(options["torch_profiler_dir"])
     assert len(set(directories)) == 3
