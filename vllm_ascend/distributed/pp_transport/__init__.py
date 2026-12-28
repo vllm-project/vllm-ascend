@@ -54,4 +54,5 @@ if vllm_version_is("0.35.0"):
 else:
     from vllm.distributed import pp_transport
 
+    AsyncIntermediateTensors = pp_transport.AsyncIntermediateTensors
     create_pp_transport = pp_transport.create_pp_transport

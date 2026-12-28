@@ -5,11 +5,13 @@ from copy import copy
 import torch
 from torch import nn
 from vllm.compilation.decorators import ignore_torch_compile
-from vllm.distributed import tensor_model_parallel_all_gather
+from vllm.distributed import parallel_state, tensor_model_parallel_all_gather
+from vllm.model_executor import offloader
 from vllm.model_executor.models import deepseek_v2
 from vllm.model_executor.models.deepseek_v2 import DeepseekV2DecoderLayer, DeepseekV2Model, DeepseekV2MoE
 from vllm.model_executor.models.interfaces import SupportsMRoPE
-from vllm.model_executor.models.utils import extract_layer_index
+from vllm.model_executor.models.utils import PPMissingLayer, extract_layer_index
+from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilder, get_sparse_mla_index_group_max_rows
 
 from vllm_ascend.hisparse.utils import is_hisparse_enabled
@@ -55,6 +57,26 @@ def expand_loop_moe_calls(compilation_config, first_owned_entry, layout):
     registered[first_owned_entry:] = prelude + repeated * layout.cycles + coda
 
 
+def _make_hetero_layers(layout, rank, build_slot, prefix):
+    # The middle ranks divide tokens and experts across the same logical slots.
+    # vLLM's make_layers partitions slots into disjoint ranges.
+    if rank == 0:
+        start, end = 0, layout.start
+    elif rank == 3:
+        start, end = layout.coda_start, layout.effective_layers
+    else:
+        start, end = layout.start, layout.coda_start
+    local = (build_slot(prefix=f"{prefix}.{i}") for i in range(start, end))
+    # Shared weights must stay resident for every pass through the loop.
+    owned = list(local) if rank in (1, 2) else offloader.get_offloader().wrap_modules(local)
+    layers = nn.ModuleList(
+        [PPMissingLayer() for _ in range(start)]
+        + owned
+        + [PPMissingLayer() for _ in range(end, layout.effective_layers)]
+    )
+    return start, end, layers
+
+
 @ignore_torch_compile
 class Glm54Model(DeepseekV2Model):
     def __init__(self, *, vllm_config, prefix=""):
@@ -63,7 +85,7 @@ class Glm54Model(DeepseekV2Model):
         self.compilation_config = vllm_config.compilation_config
         self._allow_aot_compile = False
         self.do_not_compile = True
-        self.loop_layout = layout = validate_glm54_config(vllm_config)
+        self.loop_layout = layout = validate_glm54_config(vllm_config, worker=True)
         # Ascend finalizes MoE sequence parallelism after the model config hook.
         if vllm_config.parallel_config.use_sequence_parallel_moe:
             raise ValueError("GLM-5.4 does not support MoE sequence parallelism. Disable FlashComm1.")
@@ -75,8 +97,12 @@ class Glm54Model(DeepseekV2Model):
         self.is_v32 = True
         self.use_mha = False
         self.num_redundant_experts = vllm_config.parallel_config.eplb_config.num_redundant_experts
-        self.embed_tokens = deepseek_v2.VocabParallelEmbedding(
-            self.vocab_size, self.hidden_size, prefix=f"{prefix}.embed_tokens"
+        pipelined = vllm_config.parallel_config.pipeline_parallel_size == 4
+        rank = parallel_state.get_pp_group().rank_in_group if pipelined else 0
+        self.embed_tokens = (
+            deepseek_v2.VocabParallelEmbedding(self.vocab_size, self.hidden_size, prefix=f"{prefix}.embed_tokens")
+            if rank == 0
+            else PPMissingLayer()
         )
         buffer = torch.empty(
             vllm_config.scheduler_config.max_num_batched_tokens,
@@ -126,21 +152,31 @@ class Glm54Model(DeepseekV2Model):
         first_moe_entry = len(vllm_config.compilation_config.static_all_moe_layers)
         context = self.compilation_config.static_forward_context
         previous_layers = set(context)
-        self.start_layer, self.end_layer, self.layers = deepseek_v2.make_layers(
-            layout.effective_layers, build_slot, prefix=f"{prefix}.layers"
-        )
+        if pipelined:
+            self.start_layer, self.end_layer, self.layers = _make_hetero_layers(
+                layout, rank, build_slot, prefix=f"{prefix}.layers"
+            )
+        else:
+            self.start_layer, self.end_layer, self.layers = deepseek_v2.make_layers(
+                layout.effective_layers, build_slot, prefix=f"{prefix}.layers"
+            )
         # Other models may register SFA metadata in the same forward context.
         self.rope_layer_names = tuple(name for name in context if name not in previous_layers)
         self.fused_shared_expert_layers = deepseek_v2.get_fused_shared_expert_layers(
             self, DeepseekV2MoE, enable_eplb=vllm_config.parallel_config.enable_eplb
         )
-        self.norm = deepseek_v2.RMSNorm(self.hidden_size, eps=self.config.rms_norm_eps)
+        self.norm = (
+            deepseek_v2.RMSNorm(self.hidden_size, eps=self.config.rms_norm_eps)
+            if not pipelined or rank == 3
+            else PPMissingLayer()
+        )
         self.make_empty_intermediate_tensors = deepseek_v2.make_empty_intermediate_tensors_factory(
-            ["hidden_states", "residual"], self.hidden_size
+            ["hidden_states"], self.hidden_size
         )
         self.aux_hidden_state_layers = ()
         expand_loop_moe_calls(vllm_config.compilation_config, first_moe_entry, layout)
-        self.damp_gates = nn.ModuleList(DampGate(self.hidden_size) for _ in range(layout.cycles))
+        cycles = layout.cycles if not pipelined or rank in (1, 2) else 0
+        self.damp_gates = nn.ModuleList(DampGate(self.hidden_size) for _ in range(cycles))
         register_mrope(self, self.config, self.device)
 
     def _run_layers(self, positions, hidden_states, residual, start, end):
@@ -157,9 +193,10 @@ class Glm54Model(DeepseekV2Model):
         return hidden_states
 
     def forward(self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None):
-        if intermediate_tensors is not None:
-            raise ValueError("GLM-5.4 does not support pipeline intermediate tensors")
-        hidden_states = self.embed_input_ids(input_ids) if inputs_embeds is None else inputs_embeds
+        if self.start_layer == 0:
+            hidden_states = self.embed_input_ids(input_ids) if inputs_embeds is None else inputs_embeds
+        else:
+            hidden_states = intermediate_tensors["hidden_states"]
         layout = self.loop_layout
         start, end = layout.start, layout.first_loop_end
         with (
@@ -168,14 +205,17 @@ class Glm54Model(DeepseekV2Model):
         ):
             positions = positions[0] if positions.ndim == 2 else positions
             num_tokens = positions.shape[0]
-            hidden_states, residual = self._run_layers(positions, hidden_states, None, 0, start)
-            hidden_states = self._finish_region(hidden_states, residual, num_tokens)
+            if self.start_layer == 0:
+                hidden_states, residual = self._run_layers(positions, hidden_states, None, 0, start)
+                hidden_states = self._finish_region(hidden_states, residual, num_tokens)
             for pass_idx, gate in enumerate(self.damp_gates):
                 inputs = hidden_states
                 offset = pass_idx * layout.loop_layers
                 candidate, residual = self._run_layers(positions, inputs.clone(), None, start + offset, end + offset)
                 candidate = self._finish_region(candidate, residual, num_tokens)
                 hidden_states = gate(inputs, candidate)
+            if self.end_layer < layout.effective_layers:
+                return IntermediateTensors({"hidden_states": hidden_states})
             hidden_states, residual = self._run_layers(
                 positions, hidden_states, None, layout.coda_start, self.end_layer
             )
@@ -214,6 +254,8 @@ class Glm54ForCausalLM(AscendGlmMoeDsaForCausalLM, SupportsMRoPE):
                 if name is None:
                     continue
                 if name.startswith("loop_region_gate_1_"):
+                    if not self.model.damp_gates:
+                        continue
                     gate, parameter = name.split(".", 1)
                     cycle = int(gate.rsplit("_", 1)[1])
                     name = f"model.damp_gates.{cycle}.proj.{parameter}"
@@ -237,7 +279,7 @@ class Glm54ForCausalLM(AscendGlmMoeDsaForCausalLM, SupportsMRoPE):
         self._loaded_cycle_gates = None
         required = {
             f"model.damp_gates.{cycle}.proj.{parameter}"
-            for cycle in range(self.model.loop_layout.cycles)
+            for cycle in range(len(self.model.damp_gates))
             for parameter in ("weight", "bias")
         }
         if missing := required - loaded:

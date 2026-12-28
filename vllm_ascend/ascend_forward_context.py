@@ -400,9 +400,7 @@ def _select_capacity_and_expert_density_moe_comm_method(
     elif get_ascend_config().enable_fused_mc2 == 1 and get_ep_group().world_size <= 32:
         return MoECommType.FUSED_MC2
     num_experts = vllm_config.model_config.get_num_experts()
-    ep_world_size = (
-        vllm_config.parallel_config.world_size_across_dp // vllm_config.parallel_config.pipeline_parallel_size
-    )
+    ep_world_size = get_ep_group().world_size
     num_experts_per_device = num_experts // ep_world_size
     if (
         num_experts_per_device <= 24
@@ -462,12 +460,8 @@ def _select_capacity_and_world_size_moe_comm_method(
         "num_experts_per_tok",
         getattr(text_config, "num_experts_per_token", None) or getattr(text_config, "top_k_experts", 1),
     )
-    # The EP group spans DP x PCP x TP ranks and never includes PP (each PP
-    # stage owns different layers), so divide out pipeline_parallel_size to get
-    # the real EP group size.
-    ep_world_size = (
-        vllm_config.parallel_config.world_size_across_dp // vllm_config.parallel_config.pipeline_parallel_size
-    )
+    # Pipeline stages can have different numbers of query and expert shards.
+    ep_world_size = get_ep_group().world_size
     if (num_tokens is None or num_tokens <= mc2_tokens_capacity) and ep_world_size > 1:
         return MoECommType.MC2
     if ep_world_size <= num_experts_per_tok:

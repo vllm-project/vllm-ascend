@@ -14,6 +14,8 @@ from vllm.distributed import parallel_state
 from vllm.forward_context import override_forward_context
 from vllm.model_executor import offloader
 from vllm.model_executor.models import deepseek_v2
+from vllm.model_executor.models.utils import PPMissingLayer
+from vllm.sequence import IntermediateTensors
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
 from vllm_ascend.attention import indexer as indexer_module
@@ -39,7 +41,7 @@ from vllm_ascend.models.glm54.loop import (
     mrope_axis_map,
     use_model_rope,
 )
-from vllm_ascend.models.glm54.model import Glm54Model, expand_loop_moe_calls
+from vllm_ascend.models.glm54.model import Glm54ForCausalLM, Glm54Model, expand_loop_moe_calls
 from vllm_ascend.ops import mla
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.ops.mla import mla_forward
@@ -132,6 +134,37 @@ def test_text_model_rejects_unsupported_runtime_modes(mode):
         value.speculative_config = SimpleNamespace(method="mtp")
     else:
         value.kv_transfer_config = SimpleNamespace(kv_connector="MooncakeConnectorV2")
+    with pytest.raises(ValueError, match="GLM-5.4"):
+        validate_glm54_config(value)
+
+
+@pytest.mark.parametrize("invalid", ["ep", "dp", "pcp", "dcp", "cycles", "indexer", "experts", "graph", "hisparse"])
+def test_hetero_pp_rejects_incompatible_layouts(invalid):
+    value = config()
+    parallel = value.parallel_config
+    parallel.pipeline_parallel_size = 4
+    parallel.enable_expert_parallel = True
+    text = value.model_config.hf_config
+    validate_glm54_config(value)
+    if invalid == "ep":
+        parallel.enable_expert_parallel = False
+    elif invalid == "dp":
+        parallel.data_parallel_size = 2
+    elif invalid == "pcp":
+        parallel.prefill_context_parallel_size = 2
+    elif invalid == "dcp":
+        parallel.decode_context_parallel_size = 2
+    elif invalid == "cycles":
+        text.loop_cycles = 3
+    elif invalid == "indexer":
+        text.indexer_types[text.loop_prelude_layers] = "shared"
+    elif invalid == "experts":
+        text.n_routed_experts = 3
+    elif invalid == "graph":
+        value.model_config.enforce_eager = False
+        value.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+    else:
+        value.attention_config.hisparse_config = object()
     with pytest.raises(ValueError, match="GLM-5.4"):
         validate_glm54_config(value)
 
@@ -355,7 +388,9 @@ def test_window_reuses_first_pass_prolog(loop_sfa, method_cls, has_indexer):
 
     hidden = torch.zeros(2, 4)
     cache = (torch.empty(1),)
-    metadata = SimpleNamespace(slot_mapping=torch.arange(3), cos=torch.ones(3, 2), sin=torch.zeros(3, 2))
+    metadata = SimpleNamespace(
+        slot_mapping=torch.arange(3), cos=torch.ones(3, 2), sin=torch.zeros(3, 2), pcp_prolog_local_slots=None
+    )
     latent, rope = torch.ones(2, 2), torch.zeros(2, 2)
     impl._sfa_preprocess_prolog_v3 = Mock(return_value=(hidden, latent, rope, hidden if has_indexer else None))
     query, rotary = impl._preprocess_window(hidden, cache, metadata)
@@ -384,7 +419,9 @@ def test_window_keeps_first_pass_native_fallback(loop_sfa, fallback):
     impl.preprocess_type = impl._resolve_preprocess_type(torch.bfloat16)
     assert impl.preprocess_type == PreprocessType.NATIVE
 
-    metadata = SimpleNamespace(slot_mapping=torch.arange(2), cos=torch.ones(2, 2), sin=torch.zeros(2, 2))
+    metadata = SimpleNamespace(
+        slot_mapping=torch.arange(2), cos=torch.ones(2, 2), sin=torch.zeros(2, 2), pcp_partitioned=False
+    )
     cache = (torch.empty(1),)
     impl.exec_kv = Mock(return_value=(qkv, qkv))
     impl._store_packed_kv_cache = Mock()
@@ -471,6 +508,7 @@ def test_loop_dispatch_uses_distinct_page_tables_and_combines_softmax_mass(monke
         seq_lens=main.seq_lens,
         positions=torch.tensor([4, 0, 1]),
         num_actual_tokens=3,
+        pcp_partitioned=False,
         slot_mapping=torch.tensor([0, 1, 2]),
         cos=q,
         sin=q,
@@ -595,12 +633,13 @@ def test_model_rope_shares_group_metadata_without_overwriting_runner_buffers():
     assert ctx.moe_layer_index == 2
 
 
-@pytest.mark.parametrize("cycles", [2, 3])
-@pytest.mark.parametrize("hisparse", [False, True])
-@pytest.mark.parametrize("anchor", [1, 2])
-def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkeypatch, cycles, anchor, hisparse):
+def _make_cpu_model(monkeypatch, cycles=2, anchor=2, hisparse=False, pp_rank=None):
     value = config()
     text = value.model_config.hf_config
+    if pp_rank is not None:
+        value.parallel_config.pipeline_parallel_size = 4
+        value.parallel_config.enable_expert_parallel = True
+        value.parallel_config.prefill_context_parallel_size = 2 if pp_rank in (1, 2) else 1
     if hisparse:
         value.cache_config.cache_dtype = "fp8"
         value.attention_config = SimpleNamespace(hisparse_config=object())
@@ -621,7 +660,7 @@ def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkey
         def __init__(self, *, vllm_config, prefix, topk_indices_buffer, index_group_builder, config=None):
             super().__init__()
             config = config if config is not None else vllm_config.model_config.hf_config
-            slot = int(prefix.rsplit(".", 1)[-1])
+            self.layer_idx = slot = int(prefix.rsplit(".", 1)[-1])
             if not _should_skip_indexer_init(config, f"{prefix}.self_attn", should_reuse_topk(config, slot)):
                 indexer_slots.append(slot)
             self.hidden_size, self.use_mha, self.use_sequence_parallel_moe = 4, False, False
@@ -646,7 +685,8 @@ def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkey
             vllm_config.compilation_config.static_all_moe_layers.append(f"{prefix}.mlp.experts")
 
     monkeypatch.setattr(glm54_model, "DeepseekV2DecoderLayer", PhysicalLayer)
-    monkeypatch.setattr(parallel_state, "get_pp_group", lambda: SimpleNamespace(rank_in_group=0, world_size=1))
+    pp_group = SimpleNamespace(rank_in_group=pp_rank or 0, world_size=value.parallel_config.pipeline_parallel_size)
+    monkeypatch.setattr(parallel_state, "get_pp_group", lambda: pp_group)
     monkeypatch.setattr(offloader, "get_offloader", lambda: SimpleNamespace(wrap_modules=list))
     monkeypatch.setattr(deepseek_v2, "current_platform", SimpleNamespace(device_type="cpu"))
     monkeypatch.setattr(deepseek_v2, "VocabParallelEmbedding", lambda *args, **kwargs: nn.Identity())
@@ -654,12 +694,20 @@ def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkey
     monkeypatch.setattr(deepseek_v2, "RMSNorm", lambda *args, **kwargs: nn.Identity())
     model = Glm54Model(vllm_config=value, prefix="model")
     assert set(model.rope_layer_names) == set(value.compilation_config.static_forward_context) - {"unrelated.attn"}
+    return model, indexer_slots, PhysicalLayer
+
+
+@pytest.mark.parametrize("cycles", [2, 3])
+@pytest.mark.parametrize("hisparse", [False, True])
+@pytest.mark.parametrize("anchor", [1, 2])
+def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkeypatch, cycles, anchor, hisparse):
+    model, indexer_slots, physical_layer = _make_cpu_model(monkeypatch, cycles, anchor, hisparse)
     assert len(model.layers) == 4 + 2 * cycles
     assert model.layers[4].mlp is model.layers[2].mlp
     assert model.layers[5].mlp is model.layers[3].mlp
     assert model.layers[4].input_layernorm is model.layers[2].input_layernorm
     assert len(list(model.layers.parameters())) == 6
-    implementations = [layer.self_attn.mla_attn.impl for layer in model.layers if isinstance(layer, PhysicalLayer)]
+    implementations = [layer.self_attn.mla_attn.impl for layer in model.layers if isinstance(layer, physical_layer)]
     assert len(implementations) == 6
     if hisparse:
         assert implementations[2].index_group_builder is implementations[3].index_group_builder
@@ -687,9 +735,87 @@ def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkey
     torch.testing.assert_close(implementations[anchor].topk_indices_buffer[:1, :4], retained)
     coda = model.loop_layout.coda_start
     assert indexer_slots == [0, anchor, coda]
-    assert len(text.indexer_types) == 6
+    assert len(model.config.indexer_types) == 6
     order = [0, 1] + [2, 3] * cycles + [coda, coda + 1]
-    assert value.compilation_config.static_all_moe_layers == [f"model.layers.{index}.mlp.experts" for index in order]
+    assert model.compilation_config.static_all_moe_layers == [f"model.layers.{index}.mlp.experts" for index in order]
+
+
+@pytest.mark.parametrize(
+    "rank, start, end, calls",
+    [(0, 0, 2, [0, 1]), (1, 2, 6, [2, 3, 2, 3]), (2, 2, 6, [2, 3, 2, 3]), (3, 6, 8, [6, 7])],
+)
+def test_hetero_pp_owns_local_slots_indexers_and_weights(monkeypatch, rank, start, end, calls):
+    # Core caches missing layers by id(model). Each simulated worker needs
+    # its own cache because Python can reuse ids between parameterized cases.
+    monkeypatch.setattr("vllm.model_executor.models.utils._model_to_pp_missing_layer_names", {})
+    model, indexers, _ = _make_cpu_model(monkeypatch, pp_rank=rank)
+    assert (model.start_layer, model.end_layer) == (start, end)
+    owned = [i for i, layer in enumerate(model.layers) if not isinstance(layer, PPMissingLayer)]
+    assert owned == list(range(start, end))
+    assert isinstance(model.embed_tokens, PPMissingLayer) == (rank != 0)
+    assert isinstance(model.norm, PPMissingLayer) == (rank != 3)
+    assert indexers == [start]
+    assert model.compilation_config.static_all_moe_layers == [f"model.layers.{i}.mlp.experts" for i in calls]
+    assert len(model.damp_gates) == (2 if rank in (1, 2) else 0)
+    if rank in (1, 2):
+        anchor = model.layers[2].self_attn.mla_attn.impl
+        assert anchor.use_index_cache
+        for i in (2, 3):
+            source = model.layers[i].self_attn.mla_attn.mla_attn
+            assert model.layers[i + 2].self_attn.mla_attn.impl.source is source
+            assert source.impl.topk_indices_buffer is anchor.topk_indices_buffer
+            assert model.layers[i + 2].mlp is model.layers[i].mlp
+
+    # Exercise the inherited DeepSeek loader on a complete physical checkpoint.
+    monkeypatch.setattr(deepseek_v2, "fused_moe_make_expert_params_mapping", lambda *args, **kwargs: [])
+    lm = Glm54ForCausalLM.__new__(Glm54ForCausalLM)
+    nn.Module.__init__(lm)
+    lm.config = model.config
+    lm.model = model
+    weights = [(f"model.layers.{i}.mlp.weight", torch.full((4, 4), float(i))) for i in range(6)]
+    for i in range(2):
+        weights.append((f"loop_region_gate_1_{i}.weight", torch.ones(1, 4)))
+        weights.append((f"loop_region_gate_1_{i}.bias", torch.ones(1)))
+    loaded = lm.load_weights(iter(weights))
+    lm.process_weights_after_loading()
+    assert loaded == {f"model.layers.{i}.mlp.weight" for i in calls} | {
+        f"model.damp_gates.{i}.proj.{param}" for i in range(len(model.damp_gates)) for param in ("weight", "bias")
+    }
+    for i in range(start, end):
+        assert torch.all(model.layers[i].mlp.weight == model.loop_layout.physical_layer(i))
+
+
+def test_hetero_pp_matches_local_loop_with_split_activations(monkeypatch):
+    def build(rank):
+        model, _, physical_layer = _make_cpu_model(monkeypatch, pp_rank=rank)
+
+        def forward(layer, positions, hidden, residual, scaling):
+            value = hidden if residual is None else hidden + residual
+            delta = model.loop_layout.physical_layer(layer.layer_idx) + 1
+            return value + delta * (positions[:, None] + 1), None
+
+        monkeypatch.setattr(physical_layer, "forward", forward)
+        monkeypatch.setattr(glm54_model.Glm54LaterCycleLayer, "forward", forward)
+        for gate in model.damp_gates:
+            nn.init.zeros_(gate.proj.weight)
+            nn.init.zeros_(gate.proj.bias)
+        return model
+
+    inputs = torch.randn(5, 4)
+    positions = torch.arange(5)
+    reference = build(None)(None, positions, inputs_embeds=inputs)
+    prelude = build(0)(None, positions, inputs_embeds=inputs)
+    assert set(prelude.tensors) == {"hidden_states"}
+    coda = build(3)
+    merged = coda.make_empty_intermediate_tensors(len(inputs), inputs.dtype, inputs.device)
+    assert set(merged.tensors) == {"hidden_states"}
+    for rank in (1, 2):
+        rows = slice(rank - 1, None, 2)
+        local = IntermediateTensors({"hidden_states": prelude["hidden_states"][rows]})
+        output = build(rank)(None, positions[rows], intermediate_tensors=local)
+        assert set(output.tensors) == {"hidden_states"}
+        merged["hidden_states"][rows] = output["hidden_states"]
+    torch.testing.assert_close(coda(None, positions, intermediate_tensors=merged), reference)
 
 
 @pytest.mark.parametrize("fail_second_pass", [False, True])
@@ -697,7 +823,7 @@ def test_loop_reuses_layers_materializes_residuals_and_clears_step_state(fail_se
     model = Glm54Model.__new__(Glm54Model)
     nn.Module.__init__(model)
     model.loop_layout = Glm54Layout(2, 2, 2, 6)
-    model.end_layer = 8
+    model.start_layer, model.end_layer = 0, 8
     metadata, _ = make_metadata(3)
     original = {"layer": metadata}
     ctx = SimpleNamespace(attn_metadata=original)
@@ -752,7 +878,7 @@ def test_cycle_input_is_preserved_when_decoder_updates_its_input_in_place():
     model.rope_frequency = model.rope_axes = None
     model.rope_layer_names = ()
     model.loop_layout = Glm54Layout(0, 1, 2, 1)
-    model.end_layer = 2
+    model.start_layer, model.end_layer = 0, 2
 
     class Layer(nn.Module):
         use_sequence_parallel_moe = False

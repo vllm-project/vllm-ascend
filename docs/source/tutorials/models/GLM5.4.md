@@ -22,6 +22,28 @@ Refer to the [Supported Features List](../../user_guide/support_matrix/supported
 
 Refer to [Feature Guide](../../user_guide/feature_guide/index.md) to get the feature's configuration.
 
+### Experimental heterogeneous pipeline for text generation
+
+The [Fireworks heterogeneous layout](https://fireworks.ai/research/pipeline-parallelism-for-looped-transformers#hetero-one-two-gpu-loop-stage) maps three computation stages to four physical pipeline ranks. With tensor parallel size `T`, launch `4 * T` workers. Use the following options on the main branch with the matching vLLM revision, an Ascend-compatible checkpoint and enough memory for resident weights.
+
+```bash
+vllm serve "$MODEL_PATH" \
+  --language-model-only --dtype bfloat16 --enforce-eager \
+  --tensor-parallel-size 4 --pipeline-parallel-size 4 \
+  --enable-expert-parallel --enable-chunked-prefill \
+  --max-model-len 16384 --max-num-batched-tokens 4096 --block-size 128
+```
+
+| Physical PP ranks | Physical layers (zero-based) | Query shards | Expert group size |
+| --- | --- | --- | --- |
+| 0 | 0–25 | 1 | T |
+| 1 and 2 together | 26–53, twice | 2 | 2T |
+| 3 | 54–77 | 1 | T |
+
+Keep global DP, PCP and DCP at 1. The loop workers split each batch using PCP, retain the first pass's Top-K for their own queries and synchronize KV writes within the pair. Both hold the loop KV history. The second worker restores the original token order for the final stage. Budget for both KV replicas and the prelude's full expert weights when choosing `T`.
+
+Use eager, colocated inference. Disable FlashComm1, speculative decoding, HiSparse, EPLB, LoRA and dual batch overlap. The PD examples below use separate configurations. Hardware capacity, accuracy and throughput for this experimental layout still need validation.
+
 ## 3 Prerequisites
 
 ### 3.1 Model Weight

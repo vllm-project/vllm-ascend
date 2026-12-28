@@ -2175,6 +2175,13 @@ class AscendSFAImpl(MLAAttentionImpl):
             AscendAttentionState.SpecDecoding,
         }
 
+    def _pcp_o_proj_batch(self, attn_metadata: M | None):
+        assert self._parallel_o_proj is not None
+        partitioned = attn_metadata is not None and attn_metadata.pcp_partitioned
+        has_prefill = partitioned and self._has_pcp_prefill_for_o_proj(attn_metadata)
+        needs_global_metadata = partitioned and (has_prefill or self.is_pcp_decode_sharded)
+        return self._parallel_o_proj.batch(needs_global_metadata=needs_global_metadata, has_prefill=has_prefill)
+
     def forward(
         self,
         layer_name,
@@ -2186,10 +2193,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         assert output is not None, "Output tensor must be provided."
         if self._parallel_o_proj is None:
             return self._forward_impl(layer_name, hidden_states, kv_cache, attn_metadata, output)
-        pcp_partitioned = attn_metadata is not None and attn_metadata.pcp_partitioned
-        has_prefill = pcp_partitioned and self._has_pcp_prefill_for_o_proj(attn_metadata)
-        needs_global_metadata = pcp_partitioned and (has_prefill or self.is_pcp_decode_sharded)
-        with self._parallel_o_proj.batch(needs_global_metadata=needs_global_metadata, has_prefill=has_prefill):
+        with self._pcp_o_proj_batch(attn_metadata):
             return self._forward_impl(layer_name, hidden_states, kv_cache, attn_metadata, output)
 
     def _forward_impl(

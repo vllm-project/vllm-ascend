@@ -134,6 +134,9 @@ def get_glm54_kv_cache_config(
     plan = place(vllm_config, kv_cache_groups[:1], num_blocks)
     tensors = list(plan.kv_cache_tensors)
     for group in kv_cache_groups[1:]:
+        # The prelude and coda keep the global window group ID without owning any window tensors.
+        if not group.kv_cache_specs:
+            continue
         windows = place(vllm_config, [group], num_blocks)
         tensors.extend(replace(t, size=tensors[0].size) for t in windows.kv_cache_tensors)
     return replace(plan, kv_cache_groups=kv_cache_groups, kv_cache_tensors=tensors)

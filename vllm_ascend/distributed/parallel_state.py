@@ -1,3 +1,4 @@
+from contextlib import ExitStack
 from typing import TYPE_CHECKING
 
 import torch
@@ -61,9 +62,50 @@ class ReplicatedGroup:
 _REPLICATED = ReplicatedGroup()
 
 
+def _merge_middle_stages(parallel_config: ParallelConfig, stages: list[list[int]], backend: str) -> GroupCoordinator:
+    """Join the two middle TP groups for computation, preserving the physical PP lanes."""
+    first, left, right, last = stages
+    # Pair matching TP lanes for query sharding. EP flattens PCP then TP,
+    # so both the expert loader and MC2 see rank = pcp_rank * TP + tp_rank.
+    pcp_ranks = [[r] for r in first] + [[a, b] for a, b in zip(left, right)] + [[r] for r in last]
+    ep_ranks = [first, left + right, last]
+    local_rank = get_world_group().local_rank
+    old_pcp = vllm_parallel_state.get_pcp_group()
+    old_ep = vllm_parallel_state.get_ep_group()
+
+    # Every rank creates the groups in the same order, including the singleton
+    # PCP groups at the ends. Keep the original coordinators live until all
+    # replacements exist so the HCCL registry can reuse shared process groups.
+    with ExitStack() as rollback:
+        pcp = init_model_parallel_group(pcp_ranks, local_rank, backend, group_name="pcp")
+        rollback.callback(pcp.destroy)
+        ep = init_model_parallel_group(
+            ep_ranks,
+            local_rank,
+            backend,
+            group_name="ep",
+            use_all2all=parallel_config.use_all2all or pcp.world_size > 1,
+        )
+        rollback.callback(ep.destroy)
+        mc2 = init_model_parallel_group(ep_ranks, local_rank, backend, group_name="mc2")
+        rollback.callback(mc2.destroy)
+
+        # TODO: Remove the coordinator swap when upstream can build stage-local
+        # PCP and EP groups. Only the MP worker's config changes, after the
+        # physical world size and the PP broadcast group have been fixed.
+        parallel_config.prefill_context_parallel_size = pcp.world_size
+        vllm_parallel_state._PCP, vllm_parallel_state._EP = pcp, ep
+        rollback.pop_all()
+    old_ep.destroy()
+    old_pcp.destroy()
+    return mc2
+
+
 def init_ascend_model_parallel(
     parallel_config: ParallelConfig,
     engram_config: "EngramConfig | None" = None,
+    *,
+    merge_middle_stages: bool = False,
 ):
     if model_parallel_initialized():
         return
@@ -193,7 +235,10 @@ def init_ascend_model_parallel(
     group_ranks = [x.tolist() for x in group_ranks]
 
     global _MC2
-    _MC2 = init_model_parallel_group(group_ranks, get_world_group().local_rank, backend, group_name="mc2")
+    if merge_middle_stages:
+        _MC2 = _merge_middle_stages(parallel_config, group_ranks, backend)
+    else:
+        _MC2 = init_model_parallel_group(group_ranks, get_world_group().local_rank, backend, group_name="mc2")
 
     # Components with the same local TP size reuse the same group along the DP axis.
     _group_cache = {}

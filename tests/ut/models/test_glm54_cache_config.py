@@ -310,6 +310,43 @@ def test_projected_groups_reuse_the_selected_layout_policy(monkeypatch):
     assert {tensor.size for tensor in plan.kv_cache_tensors} == {8 * cost}
 
 
+@pytest.mark.skipif(not hasattr(KVCacheGroup, "for_layers"), reason="Requires per-stage KV cache projection")
+def test_hetero_pp_projects_windows_only_onto_both_loop_ranks(monkeypatch):
+    config = make_config()
+    config.parallel_config.pipeline_parallel_size = 4
+    config.parallel_config.tensor_parallel_size = 1
+    config.kv_transfer_config = None
+    config.cache_config.kv_cache_layout = KVCacheLayout.LBNHC.name
+    config.cache_config.enable_extensible_kv_cache = False
+    config.num_reprefillable_tokens = 0
+    config.max_in_flight_tokens = 256
+    config.model_config.original_max_model_len = config.model_config.max_model_len
+    monkeypatch.setattr(
+        current_platform, "get_kv_cache_config_builder_cls", NPUPlatform.get_kv_cache_config_builder_cls
+    )
+    specs = make_specs()
+    layers = make_layer_configs(specs)
+    workers = [
+        {name: layer for name, layer in layers.items() if int(name.split(".")[2]) in indices}
+        for indices in ((0, 1), (2, 3), (2, 3), (4, 5))
+    ]
+    groups = kv_cache_planning.get_global_kv_cache_groups(config, workers)
+    cost = sum(spec.page_size_bytes for name, spec in specs.items() if name in workers[0])
+    scheduler, plans = kv_cache_planning.plan_kv_cache(config, workers, [n * cost for n in (22, 18, 16, 20)], groups)
+    assert scheduler.num_blocks == 16
+    assert [len(group.layer_names) for group in scheduler.kv_cache_groups] == [9, 2]
+    for rank, plan in enumerate(plans):
+        full, window = plan.kv_cache_groups
+        assert len(full.layer_names) == 3
+        assert len(window.layer_names) == (2 if rank in (1, 2) else 0)
+        offsets = layer_offsets(plan)
+        assert set(offsets) == set(workers[rank])
+        assert {tensor.size for tensor in plan.kv_cache_tensors} == {16 * cost}
+        for name in window.layer_names:
+            assert full.source_layers[name] in full.layer_names
+            assert offsets[name] == offsets[full.source_layers[name]]
+
+
 def test_later_cycles_in_one_group_do_not_share_an_allocation():
     layers = make_layer_configs(make_specs(layers=3, loop_layers=(2,)))
     window = layers.pop("model.layers.2.loop_kv")
