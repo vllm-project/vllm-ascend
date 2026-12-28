@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Any
 from vllm.logger import logger
 from vllm.triton_utils import HAS_TRITON
 
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.tilelang import HAS_TILELANG
 
 if TYPE_CHECKING:
@@ -185,9 +186,9 @@ def _register_dspark_request_warmup(worker: NPUWorker) -> None:
     if getattr(hf_config, "model_type", None) != "deepseek_v4":
         return
 
-    from vllm_ascend.device.device_config import is_950
-
-    if not is_950() or not hasattr(runner, "block_tables"):
+    if not get_current_hardware_profile().supports(HardwareCapability.DSPARK_REQUEST_WARMUP):
+        return
+    if getattr(runner, "block_tables", None) is None:
         return
 
     # The worker runs a generic dummy prefill/decode after registry warmup.

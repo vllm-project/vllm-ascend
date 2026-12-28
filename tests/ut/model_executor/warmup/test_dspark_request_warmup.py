@@ -11,6 +11,8 @@ import torch
 from vllm.triton_utils import HAS_TRITON
 
 from tests.ut.model_executor.warmup.helpers import make_registry
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 
 if HAS_TRITON:
     from vllm_ascend.ops.triton import dspark_request_warmup as ops
@@ -45,9 +47,9 @@ class TestDSparkRequestWarmup(TestCase):
         )
         self.worker = SimpleNamespace(model_runner=self.runner)
 
-    def register(self, enabled=True, auto=True):
+    def register(self, device_type=AscendDeviceType.A5, auto=True):
         with (
-            patch("vllm_ascend.device.device_config.is_950", return_value=enabled),
+            patch.object(kw, "get_current_hardware_profile", return_value=get_hardware_profile(device_type)),
             patch.object(kw, "find_spec", return_value=object() if auto else None),
         ):
             kw._register_dspark_request_warmup(self.worker)
@@ -55,7 +57,10 @@ class TestDSparkRequestWarmup(TestCase):
     def test_scope(self):
         ops.register_dspark_request_kernels(self.runner)
         self.assertEqual(len(self.registry), 0)
-        self.register(enabled=False)
+        for device_type in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType._310P):
+            with self.subTest(device_type=device_type):
+                self.register(device_type=device_type)
+                self.assertEqual(len(self.registry), 0)
         self.runner.speculative_config.method = "ngram"
         self.register()
         self.assertEqual(len(self.registry), 0)
@@ -72,6 +77,11 @@ class TestDSparkRequestWarmup(TestCase):
 
     def test_backend_without_block_auto(self):
         self.register(auto=False)
+        self.assertEqual(len(self.registry), 0)
+
+    def test_missing_block_tables(self):
+        self.runner.block_tables = None
+        self.register()
         self.assertEqual(len(self.registry), 0)
 
     def test_block_table_capacity(self):
