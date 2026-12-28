@@ -88,7 +88,7 @@ def make_hisparse_runtime(model_type="mixed_sparse_model", layout=None):
     runtime.speculative_config = None
     runtime.kv_transfer_config = None
     runtime.max_in_flight_tokens = 1024
-    runtime.parallel_config = SimpleNamespace(decode_context_parallel_size=1)
+    runtime.parallel_config = SimpleNamespace(decode_context_parallel_size=1, nnodes_within_dp=1)
     runtime.cache_config = SimpleNamespace(
         kv_cache_layout=layout,
         mamba_cache_mode="align",
@@ -648,11 +648,15 @@ def test_hisparse_placement_uses_the_core_device_block_stride(monkeypatch, model
     )
 
 
-@pytest.mark.parametrize(("model_type", "shared"), [("kimi_k31", True), ("qwen4_exp", False)])
-def test_core_placement_uses_selected_host_pool(monkeypatch, model_type, shared):
+@pytest.mark.parametrize(
+    ("model_type", "nnodes_within_dp", "shared"),
+    [("kimi_k31", 1, True), ("kimi_k31", 2, False), ("qwen4_exp", 1, False)],
+)
+def test_core_placement_uses_selected_host_pool(monkeypatch, model_type, nnodes_within_dp, shared):
     from vllm_ascend.hisparse.host_pool import share_host_pool_for_planning
 
     runtime = make_hisparse_runtime(model_type)
+    runtime.parallel_config.nnodes_within_dp = nnodes_within_dp
     runtime.kv_transfer_config = KVTransferConfig(
         kv_connector="MultiConnector",
         kv_role="kv_both",

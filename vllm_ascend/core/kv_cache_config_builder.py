@@ -336,7 +336,9 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             return config
         host_pool_plan: AbstractContextManager[None] = nullcontext()
         hisparse_enabled = is_hisparse_enabled(vllm_config)
-        if hisparse_enabled:
+        # MemFabric uses one loopback store for the entire TP group. Keep
+        # per-rank pools when a replica spans nodes, before Core sizes the cache.
+        if hisparse_enabled and vllm_config.parallel_config.nnodes_within_dp == 1:
             from vllm_ascend.hisparse.host_pool import plan_shared_host_pool
 
             host_pool_plan = plan_shared_host_pool(vllm_config.kv_transfer_config)
