@@ -254,8 +254,22 @@ class Glm54ModelConfig(VerifyAndUpdateConfig):
         validate_glm54_config(vllm_config)
 
 
-def _validate_glm54_transfer(transfer: KVTransferConfig) -> None:
-    connector = transfer.kv_connector
+def _validate_glm54_transfer(transfer: KVTransferConfig | None, cache_dtype: str, hisparse: bool) -> None:
+    # Core infers HiSparse from the connector after the model hook.
+    connector = transfer.kv_connector if transfer is not None else None
+    if transfer is not None and connector == "HiSparseConnector" and transfer.kv_role != "kv_both":
+        raise ValueError("GLM-5.4 local HiSparse requires kv_both")
+    has_hisparse = connector == "HiSparseConnector" or (
+        transfer is not None and connector == "MultiConnector" and transfer.has_connector("HiSparseConnector")
+    )
+    if hisparse or has_hisparse:
+        if transfer is not None and not has_hisparse:
+            raise ValueError("GLM-5.4 local HiSparse or PD decode requires HiSparseConnector")
+        if cache_dtype not in ("int8", "fp8"):
+            raise ValueError("GLM-5.4 HiSparse requires packed C8 KV")
+        return
+    if transfer is None:
+        return
     if connector in ("MultiConnector", "AscendStoreConnector", "MooncakeConnectorStoreV1"):
         return
     if connector not in ("MooncakeConnectorV2", "MooncakePullConnector"):
@@ -295,11 +309,13 @@ def validate_glm54_config(vllm_config):
     transfer = vllm_config.kv_transfer_config
     # Core infers HiSparseConfig from a local connector after the model hook.
     local_hisparse = (
-        transfer is not None and transfer.kv_connector == "HiSparseConnector" and transfer.kv_role == "kv_both"
+        transfer is not None and (transfer.kv_connector == "HiSparseConnector" or (transfer.kv_connector == "MultiConnector" and transfer.has_connector("HiSparseConnector")))
     )
     if local_hisparse or is_hisparse_enabled(vllm_config):
         if transfer is not None and not transfer.has_connector("HiSparseConnector"):
-            raise ValueError("GLM-5.4 supports only local HiSparse KV transfer")
+            raise ValueError("GLM-5.4 local HiSparse or PD decode requires HiSparseConnector")
+        if transfer is not None:
+            _validate_glm54_transfer(transfer, cache_dtype, True)
         # With prefix caching, Core adds Indexer offload after this hook
         # without restoring the corresponding loop window.
         if (
@@ -314,7 +330,7 @@ def validate_glm54_config(vllm_config):
         if cache_dtype not in ("int8", "fp8"):
             raise ValueError("GLM-5.4 HiSparse requires packed C8 KV")
     elif transfer is not None and transfer.kv_connector is not None:
-        _validate_glm54_transfer(transfer)
+        _validate_glm54_transfer(transfer, cache_dtype, False)
     elif transfer is not None:
         raise ValueError("GLM-5.4 text generation requires colocated KV cache")
     if parallel.prefill_context_parallel_size != 1 or parallel.decode_context_parallel_size != 1:

@@ -144,6 +144,51 @@ def test_mtp_is_supported():
     assert validate_glm54_config(value) == Glm54Layout(2, 2, 2, 6)
 
 
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("cache_dtype", ["int8", "fp8"])
+def test_local_hisparse_transfer(explicit, cache_dtype):
+    value = config()
+    value.cache_config.cache_dtype = cache_dtype
+    value.attention_config = SimpleNamespace(hisparse_config=object() if explicit else None)
+    value.kv_transfer_config = KVTransferConfig(
+        kv_connector="HiSparseConnector", kv_role="kv_both", kv_connector_extra_config={"host_pool_gib": 8}
+    )
+    validate_glm54_config(value)
+    value.kv_transfer_config.kv_role = "kv_producer"
+    with pytest.raises(ValueError, match="kv_both"):
+        validate_glm54_config(value)
+
+
+def test_explicit_hisparse_requires_packed_kv_and_matching_connector():
+    value = config()
+    value.attention_config = SimpleNamespace(hisparse_config=object())
+    with pytest.raises(ValueError, match="packed C8"):
+        validate_glm54_config(value)
+    value.cache_config.cache_dtype = "int8"
+    validate_glm54_config(value)
+    value.kv_transfer_config = KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role="kv_consumer")
+    with pytest.raises(ValueError, match="requires HiSparseConnector"):
+        validate_glm54_config(value)
+
+
+def test_hisparse_pd_consumer_requires_packed_kv():
+    value = config()
+    value.kv_transfer_config = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_consumer",
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": "HiSparseConnector", "kv_role": "kv_consumer"},
+                {"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer"},
+            ]
+        },
+    )
+    with pytest.raises(ValueError, match="packed C8"):
+        validate_glm54_config(value)
+    value.cache_config.cache_dtype = "int8"
+    validate_glm54_config(value)
+
+
 @pytest.mark.parametrize("connector", ["MooncakePullConnector", "MooncakeConnectorV2"])
 @pytest.mark.parametrize("cache_dtype", ["auto", "bfloat16", "fp8", "int8"])
 @pytest.mark.parametrize(("producer", "consumer"), [(True, False), (False, True)])

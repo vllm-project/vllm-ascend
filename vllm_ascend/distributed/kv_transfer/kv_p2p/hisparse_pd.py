@@ -278,6 +278,16 @@ def _is_compressed_indexer(spec: KVCacheSpec) -> bool:
     )
 
 
+def _physical_indexer_pages(
+    page_ids: np.ndarray, pages_per_block: int, manager_strides: Sequence[int], page_bytes: int
+) -> np.ndarray:
+    """Map expanded C8 kernel IDs across gaps between Decode manager blocks."""
+    stride, remainder = divmod(manager_strides[0], page_bytes)
+    if remainder or stride < pages_per_block or any(s != manager_strides[0] for s in manager_strides):
+        raise ValueError("HiSparse Indexer manager page does not contain whole K/scale pages")
+    return page_ids // pages_per_block * stride + page_ids % pages_per_block
+
+
 def _packed_indexer_addresses(
     page_ids: Sequence[int] | npt.NDArray[np.uint64],
     base: int,
@@ -410,6 +420,34 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
             group = self.kv_cache_config.kv_cache_groups[self.group_indices[local_index]]
             if group.host_resident:
                 host_layers[pair] = entries
+            elif (
+                isinstance(spec, AscendSFAIndexerCacheSpec)
+                and spec.cache_sparse_li_c8
+                and self.block_size_scales[local_index][0] > 1
+            ):
+                # K and scale have separate bases but advance together by one packed page.
+                sizes = self.block_lens[local_index]
+                if sizes != remote_metadata.block_lens[remote_index]:
+                    raise ValueError("HiSparse Pull Indexer component sizes differ between P and D")
+                page_bytes = sum(sizes)
+                for _, local_ids, remote_ids in entries:
+                    pages = _physical_indexer_pages(
+                        as_uint64_transfer_array(local_ids),
+                        self.block_size_scales[local_index][0],
+                        self.block_strides[local_index],
+                        page_bytes,
+                    )
+                    remote_pages = as_uint64_transfer_array(remote_ids)
+                    for base, remote_base, remote_stride, size in zip(
+                        self.kv_caches_base_addr[local_index],
+                        peer.kv_caches_base_addr[remote_index],
+                        remote_metadata.block_strides[remote_index],
+                        sizes,
+                        strict=True,
+                    ):
+                        src_list.append(_BlockRegion(base, page_bytes).block_addrs(pages))
+                        dst_list.append(_BlockRegion(remote_base, remote_stride).block_addrs(remote_pages))
+                        length_list.append(np.full(len(pages), size, dtype=np.uint64))
             elif _is_compressed_indexer(spec) and self.block_size_scales[local_index][0] > 1:
                 size = remote_metadata.block_lens[remote_index][0]
                 base = self.kv_caches_base_addr[local_index][0]
@@ -1090,20 +1128,13 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
         destination_regions = component_regions(pp, remote_index, remote_bases)
         remote_scale = pp.block_size_scales[remote_index][0]
         if remote_scale > 1:
-            manager_stride = destination_regions[0].block_stride_bytes
-            physical_pages, remainder = divmod(manager_stride, packed_block_bytes)
-            if (
-                remainder
-                or physical_pages < remote_scale
-                or any(region.block_stride_bytes != manager_stride for region in destination_regions)
-            ):
-                raise ValueError("HiSparse Push Indexer manager page does not contain whole K/scale pages")
-            # Map logical kernel pages across the gaps between manager pages.
+            manager_strides = tuple(region.block_stride_bytes for region in destination_regions)
             requests = tuple(
                 replace(
                     req,
-                    remote_block_ids=req.remote_block_ids // remote_scale * physical_pages
-                    + req.remote_block_ids % remote_scale,
+                    remote_block_ids=_physical_indexer_pages(
+                        req.remote_block_ids, remote_scale, manager_strides, packed_block_bytes
+                    ),
                 )
                 for req in requests
             )

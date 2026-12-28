@@ -237,7 +237,7 @@ def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, model_type,
                 num_kv_heads=1,
                 head_size=656,
                 dtype=dtype,
-                block_stride_alignment=656,
+                block_stride_alignment=128 * 656,
                 cache_sparse_sfa_c8=True,
             )
     config = make_config()
@@ -312,6 +312,12 @@ def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, model_type,
         assert stride == _pool_bytes_per_block_from_builder(builder, config, native_groups)
     if manager_size > spec.block_size:
         assert stride % spec.page_size_bytes == 0
+    if window_names and push:
+        # Compare the entire 1M request with the Indexer alone at the native page size.
+        request_bytes = kv_cache_planning._max_memory_usage_bytes_from_groups(builder, config, groups)
+        native_blocks = config.model_config.max_model_len // spec.block_size
+        native_stride = sum(specs[name].page_size_bytes for name in window_names)
+        assert request_bytes < native_blocks * native_stride
     placement = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=32)
     assert placement.num_blocks == 32
 

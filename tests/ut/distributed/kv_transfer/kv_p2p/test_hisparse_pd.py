@@ -757,19 +757,20 @@ def test_memfabric_accepts_packed_c8_window_as_extra_transfer_group(dtype):
         validate_hisparse_pd_config(consumer, config)
 
 
-@pytest.mark.parametrize("indexer", [False, True])
+@pytest.mark.parametrize("indexer, pages", [(False, 1), (True, 1), (True, 2)])
 @pytest.mark.parametrize("dtype,scale_dtype", [(torch.float8_e4m3fn, torch.float32), (torch.int8, torch.float16)])
-def test_pull_c8_pages_preserves_shared_slab_padding(indexer, dtype, scale_dtype):
+def test_pull_c8_pages_preserves_shared_slab_padding(indexer, pages, dtype, scale_dtype):
     thread, remote = pull_layout()
     thread.kv_cache_config.kv_cache_groups[0].host_resident = False
     thread.layer_names = ["layer"]
     tokens = 128
     width = 128 + scale_dtype.itemsize if indexer else C8_ROW_BYTES
-    backing = torch.full((4, 2, tokens * width), 255, dtype=torch.uint8)
-    cache = backing[:, 0].view(dtype)
+    backing = torch.full((4, pages + 1, tokens * width), 255, dtype=torch.uint8)
+    cache = backing[:, :pages].view(dtype)
+    thread.block_size_scales = [[1]]
     if indexer:
         spec = AscendSFAIndexerCacheSpec(
-            block_size=tokens,
+            block_size=tokens * pages,
             num_kv_heads=1,
             head_size=128,
             dtype=cache.dtype,
@@ -777,8 +778,13 @@ def test_pull_c8_pages_preserves_shared_slab_padding(indexer, dtype, scale_dtype
             scale_dim=1,
             cache_sparse_li_c8=True,
         )
-        caches = {"layer": cache.view(4, 1, tokens, width)}
-        _bind_indexer_views(caches, {"layer": spec}, {"layer": NS()})
+        caches = {"layer": cache.view(4, 1, tokens * pages, width)}
+        context = {"layer": NS()}
+        _bind_indexer_views(caches, {"layer": spec}, context)
+        worker = _HiSparsePDWorker.__new__(_HiSparsePDWorker)
+        worker._indexer_pages_per_block = {}
+        worker._bind_indexer_caches(caches, [NS(role="hisparse_indexer", layer_names=["layer"])], context)
+        thread.block_size_scales = [[worker._indexer_pages_per_block.get("layer", 1)] * 2]
         destination = caches["layer"]
     else:
         spec = AscendMLAAttentionSpec(
@@ -808,8 +814,9 @@ def test_pull_c8_pages_preserves_shared_slab_padding(indexer, dtype, scale_dtype
     for dst, src, size in zip(*_flatten_chunks(local, peer_addrs, sizes), strict=True):
         ctypes.memmove(dst, src, size)
     expected = torch.full_like(backing, 255)
-    expected[1, 0] = torch.cat([part[2] for part in source])
-    expected[2, 0] = torch.cat([part[4] for part in source])
+    # The read crosses a manager boundary. Leave the padding page untouched.
+    expected[divmod(1, pages)] = torch.cat([part[2] for part in source])
+    expected[divmod(2, pages)] = torch.cat([part[4] for part in source])
     torch.testing.assert_close(backing, expected)
 
 
