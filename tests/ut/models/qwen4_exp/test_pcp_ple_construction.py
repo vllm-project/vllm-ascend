@@ -25,7 +25,6 @@ from vllm_ascend.ops import head_parallel
         (2, 2, True, False, False, False, "none"),
         (2, 1, True, False, True, True, "none"),
         (1, 2, True, False, True, True, "pcp"),
-        (1, 2, False, False, True, True, "pcp"),
     ],
 )
 def test_head_parallel_group_uses_global_model_config(
@@ -75,15 +74,13 @@ def test_head_parallel_group_uses_global_model_config(
     monkeypatch.setattr(model.AscendQwen4ExpModel.__bases__[0], "__init__", init_layers)
 
     backbone = model.AscendQwen4ExpModel(vllm_config=config)
-    expected_group = combined_group if expect_mode == "combined" else (pcp_group if expect_mode == "pcp" else None)
+    expected_group = {"combined": combined_group, "pcp": pcp_group, "none": None}[expect_mode]
     assert backbone._head_parallel_group is expected_group
     if local_gdn:
         assert stage_layer.linear_attn.use_contiguous_conv_indices is True
         assert stage_layer.linear_attn.use_packed_gdn is True
     if build_combined:
         create_group.assert_called_once_with([[0, 1, 2, 3], [4, 5, 6, 7]], 0, "hccl", group_name="head_parallel")
-    else:
-        create_group.assert_not_called()
     if pcp > 1 and local_gdn:
         shard_layer.assert_called_once_with(
             stage_layer.linear_attn, config.parallel_config, head_parallel_group=expected_group

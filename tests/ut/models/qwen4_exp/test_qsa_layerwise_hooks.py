@@ -565,9 +565,17 @@ def test_idle_pcp_rank_writes_gathered_global_kv(monkeypatch):
     assert indexer.call_args.kwargs["main_key"] is None
 
 
-@pytest.mark.parametrize("position_dims", [1, 2])
-@pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.int8])
-def test_standalone_compression_retains_existing_fused_store(monkeypatch, position_dims, cache_dtype):
+@pytest.mark.parametrize(
+    ("position_dims", "cache_dtype", "pcp"),
+    [
+        (1, torch.bfloat16, False),
+        (2, torch.bfloat16, False),
+        (1, torch.int8, False),
+        (2, torch.int8, False),
+        (1, torch.int8, True),
+    ],
+)
+def test_standalone_compression_retains_existing_fused_store(monkeypatch, position_dims, cache_dtype, pcp):
     layer = qsa.AscendQSAIndexer.__new__(qsa.AscendQSAIndexer)
     torch.nn.Module.__init__(layer)
     layer.compress_ratio, layer.index_head_dim = 4, 128
@@ -594,7 +602,7 @@ def test_standalone_compression_retains_existing_fused_store(monkeypatch, positi
         slot_mapping=torch.tensor([-1, -1, -1, 0]),
     )
     events = []
-    monkeypatch.setattr(qsa, "use_qsa_hotpath", lambda: False)
+    monkeypatch.setattr(qsa, "use_qsa_hotpath", lambda: pcp)
     monkeypatch.setattr(
         qsa,
         "try_qsa_compress_groups_norm_rope_store",
@@ -602,13 +610,23 @@ def test_standalone_compression_retains_existing_fused_store(monkeypatch, positi
     )
     fused = Mock(side_effect=lambda *_a, **_kw: events.append("fused"))
     monkeypatch.setattr(qsa, "qsa_compress_groups_with_ratio_fused", fused)
-    monkeypatch.setattr(qsa, "_store_qsa_cache_rows", lambda *_a: events.append("ring"))
+    monkeypatch.setattr(qsa, "_store_qsa_cache_rows", lambda *_a, **_kw: events.append("ring"))
     layer.normalize_compressed_keys = Mock(side_effect=AssertionError("unnecessary decomposition"))
-    positions = torch.arange(4)
+    if pcp:
+        layer.skip_topk = False
+        layer.raw_key_cache.rope_position_cache = None
+        context = SimpleNamespace(local_num_tokens=2, hidden_restore_idx=torch.tensor([2, 0, 3, 1]))
+        metadata = SimpleNamespace(pcp_context=context, write_metadata=metadata)
+        monkeypatch.setattr(qsa, "get_pcp_group", lambda: object())
+        monkeypatch.setattr(qsa, "all_gather_async", lambda x, *_a, **_kw: (torch.cat((x, x)), None))
+    rows = 2 if pcp else 4
+    positions = torch.arange(rows)
     if position_dims == 2:
         positions = positions.repeat(3, 1)
-    layer._update_and_compress(torch.zeros(4, 1, 128, dtype=torch.bfloat16), positions, metadata, metadata)
-    assert events == ["fused", "ring", "ring"]
+    layer._update_and_compress(torch.zeros(rows, 1, 128, dtype=torch.bfloat16), positions, metadata, metadata)
+    if pcp:
+        torch.testing.assert_close(fused.call_args.kwargs["source_row_map"], context.hidden_restore_idx)
+    assert events == (["fused", "ring"] if pcp else ["fused", "ring", "ring"])
     assert fused.call_args.kwargs["compressed_cache"] is compressed
     layer.normalize_compressed_keys.assert_not_called()
 

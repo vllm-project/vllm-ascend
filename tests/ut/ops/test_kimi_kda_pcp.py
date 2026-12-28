@@ -331,6 +331,20 @@ def test_pcp_metadata_refresh_preserves_captured_addresses():
     assert first.pcp_local_mask.tolist() == [True, False]
 
 
+def test_replicated_decode_scatter_pads_each_rank_to_graph_width():
+    context = SimpleNamespace(
+        local_num_tokens=4,
+        global_batch=SimpleNamespace(num_tokens=2),
+        hidden_restore_idx=torch.arange(2),
+        local_token_indices=torch.arange(2),
+        padded_gather_idx=torch.tensor([0, 1, 0, 1]),
+        segments_by_rank=[[SimpleNamespace(rank_local_batch_slice=slice(0, 2))]] * 2,
+    )
+    meta = make_builder(1)._attach_pcp(SimpleNamespace(), context)
+    assert meta.pcp_scatter_idx.tolist() == [0, 1, 0, 0] * 2
+    assert meta.pcp_scatter_mask.tolist() == [True, True, False, False] * 2
+
+
 def test_pcp_scatter_extent_pads_to_combined_group_without_valid_rows():
     builder = make_builder(0)
     context = SimpleNamespace(
