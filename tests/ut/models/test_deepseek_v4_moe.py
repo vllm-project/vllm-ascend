@@ -15,6 +15,8 @@ from vllm.model_executor.layers.fused_moe.router.router_factory import (
 )
 
 from vllm_ascend.models.deepseek_v4 import model as deepseek_v4_module
+from vllm_ascend.models.deepseek_v4 import mtp as mtp_module
+from vllm_ascend.models.deepseek_v41 import model as deepseek_v41_module
 from vllm_ascend.models.deepseek_v41.model import DeepseekV41MoE
 from vllm_ascend.ops.fused_moe.router.fused_topk_router import (
     select_deepseek_v4_vision_experts,
@@ -354,3 +356,89 @@ def test_hash_layer_router_bias_is_skipped_when_unused(monkeypatch):
     assert "model.layers.0.mlp.gate.e_score_correction_bias" not in loaded_params
     assert "model.layers.1.mlp.gate.e_score_correction_bias" in loaded_params
     assert torch.allclose(dense_layer.mlp.gate.e_score_correction_bias, dense_bias)
+
+
+@pytest.fixture(
+    params=[
+        (deepseek_v4_module, deepseek_v4_module.AscendDeepseekV4ForCausalLM),
+        (mtp_module, mtp_module.DeepSeekV4MTP),
+        (deepseek_v41_module, deepseek_v41_module.AscendDeepseekV41LLMForCausalLM),
+    ],
+    ids=["v4", "v4-mtp", "v4.1"],
+)
+def weight_loader_case(request, monkeypatch):
+    module, model_cls = request.param
+    config = SimpleNamespace(mix_placement=False)
+    monkeypatch.setattr(module, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(module, "get_ascend_config", lambda: config)
+    model = model_cls.__new__(model_cls)
+    nn.Module.__init__(model)
+    model.config = SimpleNamespace(n_routed_experts=2, n_shared_experts=2, num_attention_heads=8)
+    model.num_redundant_experts = 0
+    model.quant_config = None
+    model.use_flashmla = False
+    model.model = nn.Module()
+    model.model.has_engram = False
+    layer = nn.Module()
+    model.model.layers = nn.ModuleList([layer])
+    prefix = "layers.0"
+    if module is mtp_module:
+        prefix = "mtp.0"
+        layer.mtp_block = nn.Module()
+        layer = layer.mtp_block
+    layer.mlp = nn.Module()
+    return model, layer.mlp, f"{prefix}.ffn", config
+
+
+def test_load_weights_reports_only_local_experts(weight_loader_case):
+    model, mlp, prefix, config = weight_loader_case
+    mlp.experts = nn.Module()
+    routed = mlp.experts.routed_experts = nn.Module()
+    routed.w13_weight = nn.Parameter(torch.zeros(1), requires_grad=False)
+    local_ids = {0}
+
+    def load_expert(param, value, name, *, expert_id, shard_id, return_success):
+        assert return_success and shard_id == "w1"
+        if expert_id not in local_ids:
+            return False
+        param.copy_(value.reshape_as(param))
+        return True
+
+    routed.w13_weight.weight_loader = load_expert
+    local = (f"{prefix}.experts.0.w1.weight", torch.tensor([1.0]))
+    remote = (f"{prefix}.experts.1.w1.weight", torch.tensor([2.0]))
+    expected = set(dict(model.named_parameters()))
+    assert model.load_weights([remote]) == set()
+    assert model.load_weights([local, remote]) == expected
+    torch.testing.assert_close(routed.w13_weight, local[1])
+    assert model.load_weights([remote, local]) == expected
+
+    config.mix_placement = True
+    shared = (f"{prefix}.shared_experts.w1.weight", torch.tensor([[3.0], [4.0]]))
+    assert model.load_weights([shared]) == set()
+    local_ids.add(3)
+    assert model.load_weights([shared]) == expected
+    torch.testing.assert_close(routed.w13_weight, shared[1][1])
+
+    routed.w13_weight.weight_loader = MagicMock(side_effect=RuntimeError("expert load failed"))
+    with pytest.raises(RuntimeError, match="expert load failed"):
+        model.load_weights([local])
+
+
+def test_load_weights_reports_plain_and_stacked_weights(weight_loader_case):
+    model, mlp, prefix, _ = weight_loader_case
+    mlp.down_proj = nn.Linear(1, 1, bias=False).requires_grad_(False)
+    mlp.gate_up_proj = nn.Linear(1, 2, bias=False).requires_grad_(False)
+
+    def load_shard(param, value, shard_id):
+        param[shard_id].copy_(value[0])
+
+    mlp.gate_up_proj.weight.weight_loader = load_shard
+    plain = (f"{prefix}.down_proj.weight", torch.tensor([[3.0]]))
+    stacked = (f"{prefix}.w3.weight", torch.tensor([[7.0]]))
+    extra_bias = (f"{prefix}.down_proj.bias", torch.ones(1))
+    assert model.load_weights([extra_bias]) == set()
+    assert model.load_weights([plain, stacked]) == set(dict(model.named_parameters()))
+    torch.testing.assert_close(mlp.down_proj.weight, plain[1])
+    torch.testing.assert_close(mlp.gate_up_proj.weight[1], stacked[1][0])
