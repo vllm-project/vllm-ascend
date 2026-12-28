@@ -11,7 +11,6 @@ from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context
 
 import vllm_ascend.models.glm54.qsmla as qsmla
-from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.context_parallel.sfa_cp import (
     AscendSFADCPImpl,
     AscendSFADCPMetadataBuilder,
@@ -38,7 +37,7 @@ from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability
 from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.c8 import compact_c8_indices
-from vllm_ascend.models.glm54 import catlass, flashinfer
+from vllm_ascend.models.glm54 import catlass
 from vllm_ascend.models.glm54.config import GLM54_MTP_TYPE
 from vllm_ascend.models.glm54.indexer import Glm54IndexerBackend as _BaseGlm54IndexerBackend
 from vllm_ascend.models.glm54.indexer import Glm54IndexerMetadataBuilder, uses_model_rope
@@ -247,12 +246,7 @@ class _Glm54SFAMixin(AscendSFAImpl):
 
     def process_weights_after_loading(self, act_dtype: torch.dtype):
         super().process_weights_after_loading(act_dtype)
-        fusion = get_ascend_config().ascend_fusion_config
-        if (
-            self.preprocess_type == PreprocessType.PROLOG_V3
-            and self._quant_type is AscendW8A8MXFP8DynamicLinearMethod
-            and flashinfer.enabled(self.vllm_config, fusion, "mla_prolog")
-        ):
+        if self.preprocess_type == PreprocessType.PROLOG_V3 and self._quant_type is AscendW8A8MXFP8DynamicLinearMethod:
             from vllm_ascend.models.glm54.mla_prolog import wrap_mla_prolog
 
             self._prolog_v3_op = wrap_mla_prolog(self, self._prolog_v3_op)

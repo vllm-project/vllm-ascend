@@ -7,9 +7,8 @@ import torch
 import torch_npu
 from vllm.logger import logger
 
-from vllm_ascend.device.device_config import is_950
 from vllm_ascend.hisparse.c8 import c8_storage_view
-from vllm_ascend.models.glm54.flashinfer import can_capture
+from vllm_ascend.models.glm54.flashinfer import can_capture, catlass_available
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
 
 _KV_DIM = 512
@@ -49,15 +48,22 @@ def prepare_mla_scales(owner):
         return None
     if not SUPPORTS_PREPACKED_MX_SCALES:
         return None
-    fused = owner.fused_qkv_a_proj.weight_scale.detach()
-    uq = owner.q_proj.weight_scale.detach()
+    fused_scale = getattr(getattr(owner, "fused_qkv_a_proj", None), "weight_scale", None)
+    uq_scale = getattr(getattr(owner, "q_proj", None), "weight_scale", None)
+    sources = (
+        getattr(owner, "weight_dq_scale", None),
+        getattr(owner, "weight_uq_qr_scale", None),
+        getattr(owner, "weight_dkv_kr_scale", None),
+    )
+    if fused_scale is None or uq_scale is None or any(scale is None for scale in sources):
+        return None
+    fused = fused_scale.detach()
+    uq = uq_scale.detach()
     if fused.ndim != 3 or uq.ndim != 3 or fused.shape[-1] != 2 or uq.shape[-1] != 2:
         return None
-    # Split once per physical layer, before disposal. A detached view keeps
-    # UQ storage alive even if the load parameter is subsequently cleared.
+    # Split once per physical layer. The detached UQ view retains its storage.
     rank = owner.q_lora_rank
     packed = tuple(t.contiguous().view(torch.float8_e8m0fnu) for t in (fused[:, :rank], uq, fused[:, rank:]))
-    sources = (owner.weight_dq_scale, owner.weight_uq_qr_scale, owner.weight_dkv_kr_scale)
     return tuple(_storage(t.view(torch.float8_e8m0fnu)) for t in sources), packed
 
 
@@ -88,7 +94,7 @@ def glm54_query_layout(heads: int) -> int:
 def _load_kernel():
     try:
         from flashinfer.attention.mla_prolog_opt import mla_prolog_opt
-    except (ImportError, AttributeError):
+    except (ImportError, AttributeError, OSError):
         return None
     return mla_prolog_opt
 
@@ -129,8 +135,7 @@ def try_mla(owner, token_x, sin, cos, slots, cache, common, scales):
 def checked_mla_call(token_x, sin, cos, cache_index, cache, common, scales):
     """Decline unsupported calls before any KV slot is written."""
     if (
-        not is_950()
-        or token_x.ndim != 2
+        token_x.ndim != 2
         or token_x.dtype != torch.float8_e4m3fn
         or cache.ndim != 4
         or cache.shape[2:] != (1, _PACKED_BYTES)
@@ -253,11 +258,14 @@ def launch_mla(run, args, query_layout):
 def wrap_mla_prolog(owner, native):
     """Adapt the optional seven-output operator to SFA's five-output API."""
     if (
-        owner.rl_weight_update_enabled
+        owner.kv_cache_dtype != "fp8"
+        or owner.vllm_config.lora_config is not None
+        or owner.rl_weight_update_enabled
         or not owner.enable_sparse_sfa_c8
         or not owner.use_rope
         or owner.sfa_qsfa_tile_size != 128
         or owner.sfa_qsfa_k_nope_clip_alpha is not None
+        or not catlass_available()
         or _load_kernel() is None
     ):
         return native

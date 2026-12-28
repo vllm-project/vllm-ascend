@@ -2,11 +2,12 @@
 """Optional FlashInfer Ascend QLI for the GLM-5.4 MXFP8 indexer."""
 
 from functools import lru_cache
+from importlib import import_module
 
 import torch
 from vllm.logger import logger
 
-from vllm_ascend.device.device_config import is_950
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
 PAGE_SIZE = 128
 TOPK = 2048
@@ -15,20 +16,28 @@ INDEX_DIM = 128
 MAX_QLI_ROWS = 4096
 
 
-def enabled(config, fusion, name):
-    """Only the GLM-5.4 backend calls this after model validation."""
-    if getattr(fusion, "fusion_ops_catlass_" + name, False) is not True or not is_950():
+@lru_cache(maxsize=1)
+def catlass_available() -> bool:
+    if not get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION):
         return False
-    if name == "qli":
-        return config.attention_config.indexer_kv_dtype == "mxfp8"
-    return name == "mla_prolog" and config.cache_config.cache_dtype == "fp8" and config.lora_config is None
+    # The wheel exports both Python entry points even without the optional DSL.
+    # Check before selecting a kernel, since retrying after a KV write is unsafe.
+    try:
+        if import_module("flashinfer.config").jit_disabled():
+            return False
+        import_module("catlass.tla")
+    except (ImportError, AttributeError, OSError):
+        return False
+    return True
 
 
 @lru_cache(maxsize=1)
 def load_qli():
+    if not catlass_available():
+        return None
     try:
         from flashinfer.attention import quant_lightning_indexer
-    except ImportError:
+    except (ImportError, AttributeError, OSError):
         logger.warning_once("FlashInfer lacks quant_lightning_indexer. Using native MXFP8 Top-K.")
         return None
     return quant_lightning_indexer

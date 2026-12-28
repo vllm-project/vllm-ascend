@@ -2,10 +2,9 @@ pr: 29039
 entries:
   - category: feature
     text: >-
-      GLM-5.4 on Ascend 950 can now load MXFP8 indexer weights and use
-      FlashInfer Ascend for QLI and MLA Prolog. Under `ascend_fusion_config`,
-      enable `fusion_ops_catlass_qli` with `indexer_kv_dtype=mxfp8` or
-      `fusion_ops_catlass_mla_prolog` with FP8 KV. Both switches default
-      to false and require a FlashInfer build with the corresponding operators.
+      GLM-5.4 on Ascend 950 now loads MXFP8 indexer weights and automatically
+      uses FlashInfer Ascend CATLASS QLI for MXFP8 indexer KV and MLA Prolog
+      for compatible MXFP8 projections with FP8 KV. Each operator falls back
+      to the native implementation when unavailable.
     model: GLM-5.4
     hardware: [A5]

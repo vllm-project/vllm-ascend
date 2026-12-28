@@ -27,6 +27,25 @@ def _indexer():
     return impl
 
 
+def _mla_owner():
+    return NS(
+        kv_cache_dtype="fp8",
+        vllm_config=NS(lora_config=None),
+        rl_weight_update_enabled=False,
+        use_rope=True,
+        is_kv_consumer=False,
+        enable_sparse_sfa_c8=True,
+        sfa_qsfa_tile_size=128,
+        sfa_qsfa_k_nope_clip_alpha=None,
+        fused_qkv_a_proj=NS(weight_scale=torch.arange(48, dtype=torch.uint8).view(3, 8, 2)),
+        q_proj=NS(weight_scale=torch.ones(2, 5, 2, dtype=torch.uint8)),
+        q_lora_rank=6,
+        weight_dq_scale=torch.ones(6, 6, dtype=torch.uint8),
+        weight_dkv_kr_scale=torch.ones(2, 6, dtype=torch.uint8),
+        weight_uq_qr_scale=torch.ones(5, 4, dtype=torch.uint8),
+    )
+
+
 def _metadata(slots):
     rows = len(slots)
     ends = torch.tensor([rows], dtype=torch.int32)
@@ -92,31 +111,70 @@ class TestFlashInferGLM54(unittest.TestCase):
                 self.assertEqual(impl.forward_k.call_count, 2)
                 self.assertEqual(device.scatter_cache.call_count, 4)
 
-    def test_routes_require_explicit_opt_in_and_matching_cache(self):
-        from vllm_ascend.ascend_config import AscendFusionConfig
+    def test_catlass_requires_fp8_attention_jit_and_dsl(self):
+        self.addCleanup(fi.catlass_available.cache_clear)
+        config = NS(jit_disabled=Mock(return_value=False))
+        with (
+            patch.object(fi, "get_current_hardware_profile") as profile,
+            patch.dict(sys.modules, {"flashinfer.config": config, "catlass.tla": NS()}),
+        ):
+            for supported, disabled, installed in (
+                (True, False, True),
+                (False, False, True),
+                (True, True, True),
+                (True, False, False),
+            ):
+                with self.subTest(supported=supported, disabled=disabled, installed=installed):
+                    profile.return_value.supports.return_value = supported
+                    config.jit_disabled.return_value = disabled
+                    sys.modules["catlass.tla"] = NS() if installed else None
+                    fi.catlass_available.cache_clear()
+                    self.assertEqual(fi.catlass_available(), supported and not disabled and installed)
 
-        config = NS(attention_config=NS(indexer_kv_dtype="mxfp8"), cache_config=NS(cache_dtype="fp8"), lora_config=None)
-        names = ("qli", "mla_prolog")
-        with patch.object(fi, "is_950", return_value=True) as a5:
-            for name in names:
-                with self.subTest(name=name):
-                    self.assertFalse(fi.enabled(config, AscendFusionConfig(), name))
-                    fusion = AscendFusionConfig(**{"fusion_ops_catlass_" + name: True})
-                    self.assertEqual([key for key in names if fi.enabled(config, fusion, key)], [name])
-                    a5.return_value = False
-                    self.assertFalse(fi.enabled(config, fusion, name))
-                    a5.return_value = True
-            config.attention_config.indexer_kv_dtype = "fp8"
-            config.cache_config.cache_dtype = "auto"
-            fusion = AscendFusionConfig(**{"fusion_ops_catlass_" + key: True for key in names})
-            self.assertFalse(any(fi.enabled(config, fusion, key) for key in names))
+    def test_qli_is_automatic_only_for_mxfp8_with_catlass(self):
+        def init(backend, source, rope_dim):
+            torch.nn.Module.__init__(backend)
+            backend.enable_sparse_li_mxfp8 = source.mxfp8
+
+        self.addCleanup(fi.load_qli.cache_clear)
+        with (
+            patch.object(indexer.AscendSFAIndexerBackend, "__init__", init),
+            patch.object(fi, "catlass_available", return_value=True) as available,
+            patch.object(fi, "can_capture", return_value=False),
+            patch.dict(sys.modules, {"flashinfer.attention": NS(quant_lightning_indexer=Mock())}),
+        ):
+            fi.load_qli.cache_clear()
+            self.assertIsInstance(Glm54IndexerBackend(NS(mxfp8=True), 64).indexer_select, fi.QliSelector)
+            self.assertIsNone(Glm54IndexerBackend(NS(mxfp8=False), 64).indexer_select)
+            available.return_value = False
+            fi.load_qli.cache_clear()
+            self.assertIsNone(Glm54IndexerBackend(NS(mxfp8=True), 64).indexer_select)
+
+    def test_mla_is_automatic_only_for_compatible_layers(self):
+        owner = _mla_owner()
+        native = Mock()
+        with (
+            patch.object(mla, "catlass_available", return_value=True) as available,
+            patch.object(mla, "_load_kernel", return_value=Mock()) as load,
+            patch.object(mla, "prepare_mla_scales", return_value=None),
+        ):
+            self.assertIsNot(mla.wrap_mla_prolog(owner, native), native)
+            available.return_value = False
+            self.assertIs(mla.wrap_mla_prolog(owner, native), native)
+            available.return_value = True
+            owner.kv_cache_dtype = "int8"
+            self.assertIs(mla.wrap_mla_prolog(owner, native), native)
+            owner.kv_cache_dtype = "fp8"
+            owner.vllm_config.lora_config = NS()
+            self.assertIs(mla.wrap_mla_prolog(owner, native), native)
+            load.assert_called_once_with()
 
     def test_missing_wheel_entries_keep_native_operators(self):
         loaders = ((fi.load_qli, "flashinfer.attention"), (mla._load_kernel, "flashinfer.attention.mla_prolog_opt"))
         for loader, module in loaders:
             loader.cache_clear()
             self.addCleanup(loader.cache_clear)
-            with patch.dict(sys.modules, {module: None}):
+            with patch.object(fi, "catlass_available", return_value=True), patch.dict(sys.modules, {module: None}):
                 self.assertIsNone(loader())
 
     def test_mxfp8_cache_keeps_flat_scales_and_delegates_scalar_fp8(self):
@@ -295,23 +353,24 @@ class TestFlashInferGLM54(unittest.TestCase):
         self.assertIs(native.call_args.kwargs["cu_seqlens_q"], meta.qli_inputs.query_start_loc)
         self.assertEqual(native.call_args.kwargs["quant_mode"], 3)
 
+    def test_mla_skips_prepacking_when_projections_or_scales_are_missing(self):
+        owner = _mla_owner()
+        with patch.dict(sys.modules, {"flashinfer.attention.mla_prolog_opt": NS(SUPPORTS_PREPACKED_MX_SCALES=True)}):
+            for name in ("fused_qkv_a_proj", "q_proj", "weight_dq_scale", "weight_uq_qr_scale", "weight_dkv_kr_scale"):
+                with self.subTest(missing=name):
+                    incomplete = NS(**vars(owner))
+                    delattr(incomplete, name)
+                    self.assertIsNone(mla.prepare_mla_scales(incomplete))
+                    setattr(incomplete, name, None)
+                    self.assertIsNone(mla.prepare_mla_scales(incomplete))
+            for name in ("fused_qkv_a_proj", "q_proj"):
+                for projection in (NS(), NS(weight_scale=None)):
+                    with self.subTest(layer=name, projection=projection), patch.object(owner, name, projection):
+                        self.assertIsNone(mla.prepare_mla_scales(owner))
+
     def test_mla_scale_layout_is_capability_gated_and_invalidated(self):
-        fused = torch.arange(48, dtype=torch.uint8).view(3, 8, 2)
-        uq = torch.ones(2, 5, 2, dtype=torch.uint8)
-        config = NS(model_config=NS(hf_text_config=NS(model_type="glm_loop_text")))
-        owner = NS(
-            vllm_config=config,
-            rl_weight_update_enabled=False,
-            is_kv_consumer=False,
-            use_rope=True,
-            enable_sparse_sfa_c8=True,
-            fused_qkv_a_proj=NS(weight_scale=fused),
-            q_proj=NS(weight_scale=uq),
-            q_lora_rank=6,
-            weight_dq_scale=torch.ones(6, 6, dtype=torch.uint8),
-            weight_dkv_kr_scale=torch.ones(2, 6, dtype=torch.uint8),
-            weight_uq_qr_scale=torch.ones(5, 4, dtype=torch.uint8),
-        )
+        owner = _mla_owner()
+        fused, uq = owner.fused_qkv_a_proj.weight_scale, owner.q_proj.weight_scale
         with patch.dict(sys.modules, {"flashinfer.attention.mla_prolog_opt": NS()}):
             self.assertIsNone(mla.prepare_mla_scales(owner))
         with patch.dict(sys.modules, {"flashinfer.attention.mla_prolog_opt": NS(SUPPORTS_PREPACKED_MX_SCALES=True)}):
@@ -370,16 +429,11 @@ class TestFlashInferGLM54(unittest.TestCase):
             self.assertIsNone(run())
 
     def test_mla_fallback_precedes_kv_write_and_never_retries_a_failure(self):
-        owner = NS(
-            rl_weight_update_enabled=False,
-            use_rope=True,
-            enable_sparse_sfa_c8=True,
-            sfa_qsfa_tile_size=128,
-            sfa_qsfa_k_nope_clip_alpha=None,
-        )
+        owner = _mla_owner()
         native = Mock(return_value="native")
         kwargs = dict(token_x=1, rope_cos=2, rope_sin=3, cache_index=4, kv_cache=5)
         with (
+            patch.object(mla, "catlass_available", return_value=True),
             patch.object(mla, "_load_kernel", return_value=Mock()),
             patch.object(mla, "prepare_mla_scales", return_value=None),
             patch.object(mla, "try_mla", side_effect=[None, (1, 2, 3, 4), RuntimeError("launch failed")]),

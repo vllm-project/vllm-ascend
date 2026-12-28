@@ -5,9 +5,7 @@ from dataclasses import replace
 
 import torch
 import torch_npu
-from vllm.config import get_current_vllm_config
 
-from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.indexer import (
     AscendSFAIndexerBackend,
     AscendSFAIndexerMetadataBuilder,
@@ -38,11 +36,7 @@ class Glm54IndexerMetadataBuilder(AscendSFAIndexerMetadataBuilder):
             return
         # In eager mode a rare fallback can build its plan inline. Graph
         # replay needs the shared, address-stable buffers refreshed each step.
-        if (
-            vllm_config.model_config.enforce_eager
-            and flashinfer.enabled(vllm_config, get_ascend_config().ascend_fusion_config, "qli")
-            and flashinfer.load_qli() is not None
-        ):
+        if vllm_config.model_config.enforce_eager and flashinfer.load_qli() is not None:
             self._qli_metadata_buffers = None
         else:
             self._qli_metadata_buffers = QLIMetadataBuffers(_MXFP8_QLI, self._max_num_reqs)
@@ -102,11 +96,8 @@ class Glm54IndexerBackend(AscendSFAIndexerBackend):
         self.is_rope_neox_style = False
         self.use_torch_npu_lightning_indexer = True
         self.indexer_select = None
-        if self.enable_sparse_li_mxfp8:
-            config = get_current_vllm_config()
-            fusion = get_ascend_config().ascend_fusion_config
-            if flashinfer.enabled(config, fusion, "qli") and flashinfer.load_qli() is not None:
-                self.indexer_select = flashinfer.QliSelector()
+        if self.enable_sparse_li_mxfp8 and flashinfer.load_qli() is not None:
+            self.indexer_select = flashinfer.QliSelector()
 
     @property
     def enable_sparse_li_quant(self) -> bool:
