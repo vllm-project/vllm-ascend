@@ -2282,20 +2282,23 @@ def test_encode_keys_fallback_preserves_pooling_dtype_and_rotation(monkeypatch, 
     layer = _decode_rope_layer(monkeypatch)
     monkeypatch.setattr(attention, "is_decode_batch", lambda meta: decode_pool)
     monkeypatch.setattr(attention, "supports_decode_keypool", lambda *args: False)
-    monkeypatch.setattr(attention, "keypool_enabled", lambda: False)
+    monkeypatch.setattr(attention, "HAS_TRITON", True)
+    keypool_enabled = Mock(return_value=False)
+    monkeypatch.setattr(attention, "keypool_enabled", keypool_enabled)
     monkeypatch.setattr(attention, "pool_complete_groups", lambda *args, **kwargs: pytest.fail("KP is unavailable"))
     layer.use_eager_fp8_encoding = True
     layer.key_projection = nn.Linear(128, 256, bias=False)
     layer.key_norm = nn.RMSNorm(128, eps=1e-6)
     layer.eps = 1e-6
     generator = torch.Generator().manual_seed(7)
-    raw = torch.randn(20, 128, generator=generator).to(dtype)
+    groups = 5 if decode_pool else 128
+    raw = torch.randn(groups * layer.ratio, 128, generator=generator).to(dtype)
     projection = torch.randn(256, 128, generator=generator) * 0.05
     layer.key_projection.weight.data.copy_(projection)
     layer.intra_group_ape = torch.randn(4, 128, generator=generator)
     layer.key_norm.weight.data.copy_(torch.randn(128, generator=generator))
     positions = torch.arange(len(raw))
-    group_map = torch.arange(5) if mapped else None
+    group_map = torch.arange(groups) if mapped else None
     trace = []
     pooled_keys = attention.pool_norm_ops.pooled_keys
 
@@ -2320,7 +2323,7 @@ def test_encode_keys_fallback_preserves_pooling_dtype_and_rotation(monkeypatch, 
     monkeypatch.setattr(layer, "_encode_fp8", encode)
     actual = layer.encode_keys(raw, positions, eager_prefill=not decode_pool, group_map=group_map)
     value_weight, gate_weight = projection.chunk(2, dim=0)
-    grouped = raw.float().reshape(5, 4, 128)
+    grouped = raw.float().reshape(groups, layer.ratio, 128)
     values = grouped @ value_weight.T
     gates = grouped @ gate_weight.T + layer.intra_group_ape
     pooled = (values * gates.softmax(dim=1)).sum(dim=1)
@@ -2328,6 +2331,7 @@ def test_encode_keys_fallback_preserves_pooling_dtype_and_rotation(monkeypatch, 
     expected = expected.to(torch.bfloat16 if mapped and not decode_pool else dtype) + 1
     torch.testing.assert_close(actual, expected)
     assert trace == ["pool", "rotate", "encode"]
+    assert keypool_enabled.call_count == (0 if decode_pool else 1)
 
 
 def _decode_rope_layer(monkeypatch):
