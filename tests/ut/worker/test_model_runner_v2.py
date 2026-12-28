@@ -1102,6 +1102,7 @@ def test_load_model_original_profiler_counts_post_load_weights(monkeypatch, with
     runner.load_model()
 
     if with_draft:
+        assert runner.speculator is not None
         assert runner.model_state.draft_idx_mapping is runner.speculator.idx_mapping
     assert set(layers) == ({"target.attn", "draft.attn"} if with_draft else {"target.attn"})
     assert profile_count == 1
