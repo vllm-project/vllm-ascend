@@ -18,6 +18,8 @@ _SMALL_TILE = 64
 _MEDIUM_TILE = 128
 _LARGE_TILE = 1024
 _MAX_RECORD_BLOCK_SIZE = 256
+_MAX_REFRESH_PROGS = 64
+_REFRESH_ROW_BLOCK_SIZE = 256
 
 
 def _mapping_block_size(numel: int) -> int:
@@ -196,4 +198,117 @@ def record_expert_tokens_triton(
         local_expert_start,
         group_list_type=group_list_type,
         BLOCK_SIZE=block_size,
+    )
+
+
+@triton.jit(do_not_specialize=["num_cols", "ep_rank"])
+def _refresh_replica_routing_table_kernel(
+    routing_table_ptr,
+    logical_to_physical_ptr,
+    replica_counts_ptr,
+    changed_cols_ptr,
+    ep_rank,
+    num_cols,
+    num_logical_experts,
+    l2p_stride_e,
+    l2p_stride_r,
+    routing_table_rows,
+    HAS_CHANGED_COLS: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    NUM_PROGS: tl.constexpr,
+):
+    """Refresh periodic routing-table columns in place (full or changed-column)."""
+    pid = tl.program_id(0).to(tl.int64)
+    col_prog = pid
+    while col_prog < num_cols:
+        lid = tl.load(changed_cols_ptr + col_prog).to(tl.int64) if HAS_CHANGED_COLS else col_prog
+        valid_col = (lid >= 0) & (lid < num_logical_experts)
+        safe_lid = tl.where(valid_col, lid, 0)
+        cnt = tl.load(replica_counts_ptr + safe_lid, mask=valid_col, other=1).to(tl.int64)
+        cnt_safe = tl.maximum(cnt, 1)
+        r_base = tl.zeros((), dtype=tl.int64)
+        while r_base < routing_table_rows:
+            r_offs = r_base + tl.arange(0, BLOCK_R).to(tl.int64)
+            r_mask = valid_col & (r_offs < routing_table_rows)
+            rep_idx = (r_offs + ep_rank + safe_lid) % cnt_safe
+            phys = tl.load(
+                logical_to_physical_ptr + safe_lid * l2p_stride_e + rep_idx * l2p_stride_r,
+                mask=r_mask,
+                other=-1,
+            ).to(tl.int32)
+            tl.store(
+                routing_table_ptr + r_offs * num_logical_experts + safe_lid,
+                phys,
+                mask=r_mask,
+            )
+            r_base += BLOCK_R
+        col_prog += NUM_PROGS
+
+
+def refresh_replica_routing_table_triton(
+    routing_table: torch.Tensor,
+    logical_to_physical_map: torch.Tensor,
+    logical_replica_count: torch.Tensor,
+    ep_rank: int = 0,
+    changed_experts: torch.Tensor | None = None,
+) -> None:
+    """Refresh periodic replica routing-table columns in place in one Triton launch.
+
+    When ``changed_experts`` is provided, only those logical-expert columns are
+    recomputed; otherwise every logical-expert column is refreshed.
+    """
+    if routing_table.ndim != 2 or logical_to_physical_map.ndim != 2 or logical_replica_count.ndim != 1:
+        raise ValueError("routing_table, logical_to_physical_map and logical_replica_count have invalid rank")
+    if not routing_table.is_contiguous():
+        raise ValueError("routing_table must be contiguous")
+    rows, num_logical = map(int, routing_table.shape)
+    if logical_to_physical_map.shape[0] != num_logical or logical_replica_count.shape[0] != num_logical:
+        raise ValueError("logical_to_physical_map and logical_replica_count must match routing_table columns")
+    if rows == 0 or num_logical == 0:
+        return
+
+    has_changed = changed_experts is not None
+    if routing_table.device.type != "npu":
+        if has_changed:
+            assert changed_experts is not None
+            cols = changed_experts.to(device=routing_table.device, dtype=torch.int64).reshape(-1)
+            cols = cols[(cols >= 0) & (cols < num_logical)]
+            if cols.numel() == 0:
+                return
+        else:
+            cols = torch.arange(num_logical, dtype=torch.int64, device=routing_table.device)
+        row_ids = torch.arange(rows, dtype=torch.int64, device=routing_table.device)[:, None]
+        counts = logical_replica_count.index_select(0, cols).to(torch.int64).clamp_min(1)[None, :]
+        rep_idx = (row_ids + int(ep_rank) + cols[None, :]) % counts
+        phys = logical_to_physical_map.index_select(0, cols).gather(1, rep_idx.T).T.to(routing_table.dtype)
+        routing_table[:, cols] = phys
+        return
+
+    if has_changed:
+        assert changed_experts is not None
+        cols_t = changed_experts.to(device=routing_table.device, dtype=torch.int32).reshape(-1).contiguous()
+        num_cols = int(cols_t.numel())
+        if num_cols == 0:
+            return
+    else:
+        cols_t = routing_table
+        num_cols = num_logical
+
+    block_r = _REFRESH_ROW_BLOCK_SIZE if rows >= _REFRESH_ROW_BLOCK_SIZE else triton.next_power_of_2(rows)
+    num_progs = min(_MAX_REFRESH_PROGS, num_cols)
+    _refresh_replica_routing_table_kernel[(num_progs,)](
+        routing_table,
+        logical_to_physical_map,
+        logical_replica_count,
+        cols_t,
+        int(ep_rank),
+        num_cols,
+        num_logical,
+        int(logical_to_physical_map.stride(0)),
+        int(logical_to_physical_map.stride(1)),
+        rows,
+        HAS_CHANGED_COLS=has_changed,
+        BLOCK_R=block_r,
+        NUM_PROGS=num_progs,
+        multibuffer=True,
     )

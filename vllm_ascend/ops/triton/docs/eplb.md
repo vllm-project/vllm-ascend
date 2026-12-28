@@ -2,10 +2,11 @@
 
 ## Description
 
-- **Function**: Model Runner V2 EPLB uses `map_to_physical_triton` from the Ascend MoE router to map logical expert IDs to physical IDs. The EPLB layer state calls `record_expert_tokens_triton` after MoE execution to accumulate local expert counts.
+- **Function**: Model Runner V2 EPLB uses `map_to_physical_triton` from the Ascend MoE router to map logical expert IDs to physical IDs, `record_expert_tokens_triton` after MoE execution to accumulate local expert counts, and `refresh_replica_routing_table_triton` to rebuild the periodic routing table in place on NPU after expert migration commits.
 - **Formula**:
     - Mapping: `physical_ids[t,j] = routing_table[t % R, topk_ids[t,j]]` for `0 <= topk_ids[t,j] < E`; otherwise output `-1`. `R` and `E` are the routing-table row count and logical expert count.
     - Recording: let `C = expert_tokens.numel()` and `s = local_expert_start`. For `group_list_type=1`, `count[i] = expert_tokens[i]`. For type 0, `count[0] = expert_tokens[0]` and `count[i] = expert_tokens[i] - expert_tokens[i-1]`. When `record_enabled != 0`, `expert_load_view[s+i] += count[i]`; otherwise load is unchanged. Integer-width semantics are described below.
+    - Table refresh: for each logical expert column `e` (all `0 <= e < E`, or only those listed in `changed_experts`) and row `0 <= r < R`, `routing_table[r, e] = logical_to_physical_map[e, (r + ep_rank + e) % max(logical_replica_count[e], 1)]`.
 - **Algorithm flow**:
     1. Each program maps one contiguous tile of flattened token and top-k assignments. For up to 2048 assignments the tile size is 64, for up to 8192 it is 128, and for larger inputs it is 1024.
     2. Each lane derives the routing row from its token index, masks invalid logical expert IDs, and writes one physical ID. The last tile masks assignments beyond the end of the input.
@@ -34,6 +35,17 @@ All public entry-point parameters below are required. `T` is the token count, `K
 | `group_list_type` | Attribute | `1` for counts; `0` for cumulative counts | Python int | Scalar |
 | `local_expert_start` | Attribute | Start `s` of the local physical-expert range | Python int | Scalar |
 | Return value | Output | N/A; updates the load in place | None | N/A |
+
+### refresh_replica_routing_table_triton
+
+| Parameter | Input/Output/Attribute | Description | Data type | Data format |
+| --- | --- | --- | --- | --- |
+| `routing_table` | Input / Output | Periodic routing table `[R, E]` updated in place | int32 | Contiguous ND |
+| `logical_to_physical_map` | Input | Per-logical-expert physical slot IDs `[E, M]` | int32 / int64 | 2-D |
+| `logical_replica_count` | Input | Active replica count per logical expert `[E]` | int32 / int64 | 1-D |
+| `ep_rank` | Attribute | EP rank offset applied to periodic row selection | Python int | Scalar |
+| `changed_experts` | Optional Input | Logical expert column IDs to refresh incrementally `[N]` | int32 / int64 | 1-D |
+| Return value | Output | N/A; mutates `routing_table` in place | None | N/A |
 
 ## Constraints
 
