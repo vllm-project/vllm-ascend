@@ -14,6 +14,8 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
     PoolKey,
+    block_hash_to_str,
+    get_block_hashes,
 )
 
 if TYPE_CHECKING:
@@ -92,6 +94,54 @@ class LayerPoolKey(PoolKey):
             f"@layer_id:{self.layer_id}"
             f"@{self.chunk_hash}"
         )
+
+
+def public_hash(value, end: int, page: int, namespace: str) -> str:
+    """Keep full pages wire-compatible. Never alias an interior key with a complete page."""
+    digest = block_hash_to_str(value)
+    return digest if end % page == 0 else f"{digest}@pmu1:{namespace}:{page}:{end % page}"
+
+
+def load_hashes(request: ReqMeta, group: int, page: int, unit: int, cached: int, namespace: str):
+    """Select the stored key K for the page containing R, including K > R."""
+    hashes = get_block_hashes(request.block_hashes, page, unit)
+    spec = request.load_spec
+    if spec is None or not spec.tail_key_boundaries:
+        return hashes, min(cached // page, len(hashes))
+    index = (cached - 1) // page
+    end = dict(spec.tail_key_boundaries)[group]
+    if cached <= 0 or end < cached or end > (index + 1) * page or end % unit:
+        raise ValueError(f"Invalid layerwise tail key {end} for group {group} at {cached}")
+    value = request.block_hashes[end // unit - 1]
+    return [*hashes[:index], public_hash(value, end, page, namespace)], index + 1
+
+
+def boundary_save_view(request: ReqMeta, pages: list[int], unit: int, namespace: str) -> ReqMeta:
+    """Pack exact (key, source block) pairs into the normal per-layer batch builder.
+
+    Rows here are transfer slots, not logical page indices. This keeps a standalone
+    Mamba checkpoint separate from the running state and from simultaneous GETs.
+    """
+    ids: list[list[int]] = [[] for _ in pages]
+    hashes: list[list[str]] = [[] for _ in pages]
+    tokens: list[list[int]] = [[] for _ in pages]
+    for group, block, end in dict.fromkeys(request.boundary_puts or ()):
+        if block <= 0 or end <= 0 or end % unit or end // unit > len(request.block_hashes):
+            raise ValueError(f"Invalid layerwise save source for group {group} at {end}")
+        value = request.block_hashes[end // unit - 1]
+        hashes[group].append(public_hash(value, end, pages[group], namespace))
+        ids[group].append(block)
+        tokens[group].append(end)
+    return ReqMeta(
+        request.req_id,
+        session_id=request.session_id,
+        can_save=True,
+        is_last_chunk=request.is_last_chunk,
+        block_ids_by_group=ids,
+        ids_source=ids,
+        boundary_hashes=hashes,
+        boundary_tokens=tokens,
+    )
 
 
 def get_partial_block_index(
@@ -197,6 +247,8 @@ class SharedBlockData:
     block_keys: list[str] | None = None
     save_keys: list[str] = field(default_factory=list)
     load_keys: list[str] = field(default_factory=list)
+    # Row in the deduplicated transfer batch -> valid tokens in the final KV page.
+    tail_rows: dict[int, int] = field(default_factory=dict)
 
 
 @dataclass

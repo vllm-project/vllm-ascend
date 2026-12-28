@@ -9,8 +9,8 @@ Two session protocols live here, both ending in the same worker store I/O:
   object per block plus a request-scoped trailing partial-block key. The
   requests themselves carry the session slots.
 * Hybrid (multi-group): per-group request views isolate each group's key
-  slots while preserving real request ownership; only complete blocks are
-  published, and reachability masks gate both load and save entries.
+  slots while preserving real request ownership. Reachability masks select
+  full pages and Core supplies standalone checkpoint sources.
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, RSWA
 
 from vllm_ascend.core.kv_cache_interface import supports_bounded_replay
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import BatchResultShapeError
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import load_hashes
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.base import (
     LayerwiseDataPlane,
 )
@@ -286,9 +287,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
     def _prepare_group_sessions(self, requests: list[ReqMeta]) -> dict[int, list[ReqMeta]]:
         """Views isolate per-group key slots while preserving real request ownership.
 
-        Hybrid pooling publishes only complete blocks. Partial compressor/SWA state
-        is not a portable snapshot: the shared coordinator supplies aligned extents
-        and masks for the reachable state at each boundary.
+        Boundary views carry explicit source rows independent of live block tables.
         """
         worker = self._worker
         result: dict[int, list[ReqMeta]] = {group: [] for group in range(worker.num_kv_cache_groups)}
@@ -329,26 +328,43 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                 result[group].append(view)
                 view.transfer.load_key_block_offset = 0
                 ids = request.block_ids_by_group[group]
-                hashes = get_block_hashes(request.block_hashes, block_size, worker.hash_block_size)
+                boundary_hashes = request.transfer.boundary_hashes
+                hashes = (
+                    boundary_hashes[group]
+                    if boundary_hashes is not None
+                    else get_block_hashes(request.block_hashes, block_size, worker.hash_block_size)
+                )
                 load_mask = load_masks[group] if load_masks is not None else None
                 store_mask = request.transfer.store_masks[group] if request.transfer.store_masks is not None else None
 
                 def key(index, group=group, hashes=hashes):
                     return worker._make_layerwise_full_key(group, block_hash_to_str(hashes[index]))
 
-                if not resident_prefix:
+                if not resident_prefix and boundary_hashes is None:
                     start = request.load_spec.vllm_cached_tokens // block_size if request.load_spec is not None else 0
-                    load_end = min(len(ids), cached_tokens // block_size)
+                    load_values, load_end = hashes, cached_tokens // block_size
+                    if request.load_spec is not None and request.load_spec.tail_key_boundaries:
+                        load_values, load_end = load_hashes(
+                            request, group, block_size, worker.hash_block_size, cached_tokens, worker.pmu_namespace
+                        )
+                        if any(
+                            i >= len(ids) or ids[i] == NULL_BLOCK_ID
+                            for i in range(start, load_end)
+                            if selected(load_mask, i)
+                        ):
+                            raise RuntimeError("Layerwise PMU restore requires allocated destination blocks")
+                    load_end = min(len(ids), load_end)
                     entries = (
                         [
-                            (key(index), index)
-                            for index in range(start, min(load_end, len(hashes)))
+                            (key(index, hashes=load_values), index)
+                            for index in range(start, min(load_end, len(load_values)))
                             if selected(load_mask, index)
                         ]
                         if request.load_spec is not None and request.load_spec.can_load
                         else []
                     )
-                    entries = tracker.prepare_load_entries(request.req_id, entries, group_id=group)
+                    if not getattr(worker, "layerwise_pmu", False):
+                        entries = tracker.prepare_load_entries(request.req_id, entries, group_id=group)
                     entries = [
                         (name, index)
                         for name, index in entries
@@ -360,7 +376,11 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                         get_slots.append((view, name, ids[index], index))
 
                 start = request.save_start_token // block_size
-                end = min(request.save_end_token // block_size, len(hashes), len(ids))
+                end = (
+                    len(hashes)
+                    if boundary_hashes is not None
+                    else min(request.save_end_token // block_size, len(hashes), len(ids))
+                )
                 if request.load_spec is not None:
                     start = request.load_spec.clamp_save_start(start, block_size)
                 view.save_end_token = end * block_size
@@ -435,8 +455,11 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                 for name, index in key_indices:
                     if name in started:
                         view.transfer.save_block_keys[index - start] = name
-                tracker.register_put_keys(
-                    request.req_id, ((name, index) for name, index in key_indices if name in started), group_id=group
-                )
+                if not getattr(worker, "layerwise_pmu", False):
+                    tracker.register_put_keys(
+                        request.req_id,
+                        ((name, index) for name, index in key_indices if name in started),
+                        group_id=group,
+                    )
         worker._open_layerwise_get_sessions(get_slots)
         return result

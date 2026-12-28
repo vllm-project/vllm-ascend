@@ -401,7 +401,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         partial_tail_offloads: list[tuple[int, int, int]],
     ) -> bool:
         assert self.connector_scheduler is not None
-        if self.connector_scheduler.use_layerwise:
+        if self.connector_scheduler.use_layerwise and not self.connector_scheduler.layerwise_pmu:
             return False
         return self.connector_scheduler.register_finished_partial_tail(request, block_ids, partial_tail_offloads)
 
@@ -610,7 +610,10 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             assert self.connector_worker is not None
             worker = cast(LayerwiseKVPoolWorker, self.connector_worker)
             if self.has_connector_metadata():
-                worker.save_dflash_draft_kv(self._get_connector_metadata())
+                meta = self._get_connector_metadata()
+                worker.save_dflash_draft_kv(meta)
+                if worker.layerwise_pmu:
+                    worker.finish_boundary_saves(meta)
             return
 
         assert self.connector_worker is not None
@@ -647,6 +650,8 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_worker is not None
         invalid_blocks = self.connector_worker.get_block_ids_with_load_errors()
         if invalid_blocks and self.use_layerwise and self.connector_worker.num_kv_cache_groups > 1:
+            if self.connector_worker.layerwise_pmu:
+                raise RuntimeError("Incomplete Layerwise PMU restore across cache groups")
             # The scheduler rejects flat block IDs because IDs can repeat across KV cache groups.
             logger.error(
                 "Layerwise KV load failed for %d block IDs in a multi-group cache. "

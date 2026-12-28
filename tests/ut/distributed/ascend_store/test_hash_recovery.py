@@ -6,6 +6,7 @@ import importlib
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import numpy as np
 import pytest
 import torch
 from vllm.v1.core.kv_cache_utils import BlockHash
@@ -16,6 +17,16 @@ from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import coordinator, metadata
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.in_flight_save_blocks import InFlightSaveBlockTracker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVCacheStoreSendingThread
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import LayerBatchBuilder
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
+    LayerBlockRange,
+    LayerTransferTask,
+    boundary_save_view,
+    load_hashes,
+    public_hash,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_scheduler import LayerwiseKVPoolScheduler
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker import LayerwiseKVPoolWorker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import KVPoolScheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
 
@@ -36,6 +47,148 @@ def groups():
             ["mamba"], LegacyMambaSpec(block_size=16, shapes=((2,),), dtypes=(torch.float32,), mamba_cache_mode="align")
         ),
     ]
+
+
+@pytest.mark.parametrize("backend", ["memcache", "mooncake"])
+@pytest.mark.parametrize("method,enabled", [(None, True), ("mtp", True), ("dspark", False)])
+def test_layerwise_pmu_capability(backend, method, enabled):
+    scheduler = object.__new__(LayerwiseKVPoolScheduler)
+    scheduler.use_layerwise = True
+    scheduler.num_hash_lookahead_tokens = 1
+    config = SimpleNamespace(kv_cache_groups=groups(), hash_block_size=4, cache_hit_alignment_tokens=4)
+    scheduler.vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(enable_prefix_caching=True, prefix_match_unit=4),
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=1, prefill_context_parallel_size=1, decode_context_parallel_size=1
+        ),
+        kv_transfer_config=SimpleNamespace(kv_connector_extra_config={"backend": backend}),
+        speculative_config=SimpleNamespace(method=method, num_speculative_tokens=3) if method else None,
+        additional_config={},
+    )
+    scheduler._init_cache_blocks(config, 16, 1, hisparse=False)
+    assert scheduler.enable_partial_hash_hits is enabled
+    scheduler.vllm_config.parallel_config.pipeline_parallel_size = 4
+    scheduler._init_cache_blocks(config, 16, 1, hisparse=False)
+    assert not scheduler.enable_partial_hash_hits
+    scheduler.vllm_config.parallel_config.pipeline_parallel_size = 1
+    scheduler.vllm_config.cache_config.prefix_match_unit = None
+    scheduler._init_cache_blocks(config, 16, 1, hisparse=False)
+    assert not scheduler.enable_partial_hash_hits
+
+
+@pytest.mark.parametrize("block_key", [False, True])
+def test_layerwise_tail_lookup_restores_shorter_exact_state(block_key):
+    scheduler = object.__new__(LayerwiseKVPoolScheduler)
+    scheduler.layerwise_offload = False
+    scheduler.layerwise_pmu = True
+    scheduler.use_block_key_layerwise = block_key
+    scheduler.use_layerwise_transfer = not block_key
+    scheduler.pmu_namespace = "4:1:mtp3"
+    scheduler.kv_role = "kv_both"
+    scheduler.hash_block_size = 4
+    scheduler.grouped_block_size = [16, 16]
+    scheduler.cache_coordinator = coordinator.AscendStoreCoordinator(
+        groups(), 16, 4, [16, 16], ["default"] * 2, enable_partial_hash_hits=True, num_hash_lookahead_tokens=1
+    )
+    hashes = [BlockHash(bytes([i]) * 8) for i in range(1, 4)]
+    request = SimpleNamespace(prompt_token_ids=list(range(13)), block_hashes=hashes)
+    scheduler._make_layerwise_hit_check_keys = lambda group, value: [(group, value, rank) for rank in range(2)]
+    keys = [public_hash(hashes[i], (i + 1) * 4, 16, scheduler.pmu_namespace) for i in range(3)]
+    present = {(group, keys[i], rank) for group, i in [(0, 2), (1, 1)] for rank in range(2)}
+    scheduler.store_scheduler = SimpleNamespace(exists=lambda values: [int(key in present) for key in values])
+    result = scheduler._lookup_external_hit_tokens(request, 0)
+    assert result.hit_length == 8
+    assert result.tail_key_boundaries == ((0, 12), (1, 8))
+    request.load_spec = metadata.LoadSpec(0, 8, True, tail_key_boundaries=result.tail_key_boundaries)
+    assert load_hashes(request, 0, 16, 4, 8, scheduler.pmu_namespace) == ([keys[2]], 1)
+    present.remove((1, keys[1], 1))
+    assert scheduler._lookup_external_hit_tokens(request, 0).hit_length == 0
+
+
+@pytest.mark.parametrize("block_key", [False, True])
+@pytest.mark.parametrize("is_save", [True, False])
+def test_layerwise_pmu_transfer_bounds_and_exact_sources(block_key, is_save):
+    hashes = [BlockHash(bytes([i])) for i in range(1, 4)]
+    request = metadata.ReqMeta(
+        "tail",
+        block_hashes=hashes,
+        block_ids_by_group=[[2], [3]],
+        ids_source=[[2], [3]],
+        boundary_puts=[metadata.BoundaryPut(0, 2, 12), metadata.BoundaryPut(1, 9, 8)],
+    )
+    if is_save:
+        request = boundary_save_view(request, [16, 16], 4, "4:1:mtp3")
+    else:
+        request.load_spec = metadata.LoadSpec(0, 8, True, tail_key_boundaries=((0, 12), (1, 8)))
+    transfer = request.transfer
+    transfer.load_block_keys = transfer.save_block_keys = ["key"]
+    transfer.block_gvas_by_group_np = transfer.load_block_gvas_by_group_np = [np.array([100]), np.array([200])]
+    db = metadata.ChunkedTokenDatabase([], [16, 16], None, hash_block_size=4)
+    db.cache_coordinator = SimpleNamespace(
+        enable_partial_hash_hits=True, mamba_group_ids={1}, group_effective_block_sizes=[16, 16]
+    )
+    db.set_group_buffers({0: [1000, 2000], 1: [3000]}, {0: [64, 32], 1: [128]})
+    for group in range(2):
+        builder = LayerBatchBuilder(db, 128, 1, group)
+        task = LayerTransferTask(0, [LayerBlockRange(request, 0, 1)], group_id=group, use_key_major_ranges=block_key)
+        plan = builder.build(task, is_save=is_save)
+        sizes = plan.all_sizes[0] if block_key else plan.size_array.tolist()
+        addresses = plan.all_buffers[0] if block_key else plan.addr_array.tolist()
+        if group == 0:
+            assert sizes == ([48, 24] if is_save else [32, 16])
+            assert addresses == [1128, 2064]
+            assert (plan.all_offsets[0] if block_key else plan.gvas_array.tolist()) == (
+                [0, 64] if block_key else [100, 164]
+            )
+        else:
+            assert sizes == [128]
+            assert addresses == [3000 + (9 if is_save else 3) * 128]
+
+
+@pytest.mark.parametrize("block_key", [False, True])
+def test_layerwise_hnd_tail_preserves_kernel_gaps(block_key):
+    worker = object.__new__(LayerwiseKVPoolWorker)
+    worker.layerwise_pmu = worker.use_layerwise = True
+    worker.kv_cache_config = SimpleNamespace(kv_cache_layout="LBHNC")
+    worker.group_uses_align_state = [False]
+    worker.cacheable_group_ids = [0]
+    worker.grouped_block_size = [16]
+    worker.num_blocks = 4
+    worker._get_host_num_blocks = lambda _: None
+    worker._extract_physical_layer_index = lambda _: 0
+    worker._global_to_local_layer = {}
+    for attr in (
+        "group_kv_caches_base_addr",
+        "group_block_len",
+        "group_block_stride",
+        "group_layer_cache_entry_offsets",
+        "group_cache_entry_segments",
+        "group_num_layers",
+    ):
+        setattr(worker, attr, {})
+    # Two 8-token kernel pages with two heads, plus four bytes of padding per page.
+    cache = torch.empty_strided((8, 2, 8, 1), (20, 8, 1, 1), dtype=torch.uint8)
+    worker.kv_caches = {"attn": (cache,)}
+    worker._infer_cache_group_metadata(0, ["attn"])
+    db = metadata.ChunkedTokenDatabase([], [16], None, hash_block_size=4)
+    db.cache_coordinator = SimpleNamespace(enable_partial_hash_hits=True, mamba_group_ids=set())
+    db.set_group_buffers(
+        worker.group_kv_caches_base_addr,
+        worker.group_block_len,
+        worker.group_block_stride,
+        group_cache_entry_segments=worker.group_cache_entry_segments,
+    )
+    req = metadata.ReqMeta(
+        "tail", block_hashes=[bytes([i]) for i in range(3)], boundary_puts=[metadata.BoundaryPut(0, 2, 12)]
+    )
+    view = boundary_save_view(req, [16], 4, "4:0:mtp0")
+    view.transfer.save_block_keys = ["key"]
+    view.transfer.block_gvas_by_group_np = [np.array([100])]
+    task = LayerTransferTask(0, [LayerBlockRange(view, 0, 1)], group_id=0, use_key_major_ranges=block_key)
+    plan = LayerBatchBuilder(db, 32, 1, 0).build(task, is_save=True)
+    assert (plan.all_sizes[0] if block_key else plan.size_array.tolist()) == [8, 8, 4, 4]
+    addresses = plan.all_buffers[0] if block_key else plan.addr_array.tolist()
+    assert [a - cache.data_ptr() for a in addresses] == [80, 88, 100, 108]
 
 
 @pytest.mark.parametrize("eagle", [False, True])
@@ -572,3 +725,56 @@ def test_boundary_put_keeps_session_affinity():
     assert send._store_boundary_puts(req) is True
     _, _, _, session_ids = send.m_store.put.call_args.args
     assert session_ids == ["conversation-A", "conversation-A"]
+
+
+def test_layerwise_aligned_chunk_uses_current_source_and_prefers_core(finishing_tail):
+    base, request = finishing_tail
+    scheduler = object.__new__(LayerwiseKVPoolScheduler)
+    scheduler.__dict__.update(vars(base))
+    scheduler.hash_block_size = 4
+    req = metadata.ReqMeta(
+        "tail",
+        token_len_chunk=32,
+        completed_token_len=32,
+        can_save=True,
+        num_prompt_tokens=49,
+        block_hashes=request.block_hashes,
+    )
+    meta = metadata.AscendConnectorMetadata(preempted_req_ids=set())
+    meta.add_request(req)
+    output = SimpleNamespace(
+        kv_connector_block_state=SimpleNamespace(get_block_ids=lambda _: ([1, 2], [0, 5, 9])),
+        scheduled_spec_decode_tokens={},
+    )
+    scheduler._apply_current_save_block_ids(meta, output)
+    assert req.boundary_puts == [(1, 5, 32)]
+    req.boundary_puts = [metadata.BoundaryPut(1, 7, 32)]
+    scheduler._apply_current_save_block_ids(meta, output)
+    assert req.boundary_puts == [(1, 7, 32)]
+    req.boundary_puts = None
+    output.scheduled_spec_decode_tokens = {"tail": [33]}
+    scheduler._apply_current_save_block_ids(meta, output)
+    assert not req.boundary_puts
+
+
+def test_layerwise_finish_filters_interior_states_and_separates_read_events(finishing_tail):
+    base, request = finishing_tail
+    scheduler = object.__new__(LayerwiseKVPoolScheduler)
+    scheduler.__dict__.update(vars(base))
+    scheduler.use_scheduler_lookup = False
+    scheduler.hash_block_size = 4
+    scheduler.num_hash_lookahead_tokens = 5
+    tables = ([1, 2, 3, 4], [50])
+    scheduler.register_finished_partial_tail(request, tables, [(1, 51, 36)])
+    assert not scheduler.has_pending_push_work()
+    scheduler.register_finished_partial_tail(request, tables, [(1, 50, 44)])
+    event = scheduler._finished_partial_tail_metas["tail"].event_id
+    assert scheduler.has_pending_push_work()
+    completion = metadata.AscendStoreKVConnectorWorkerMetadata({event: 1}, {event: 1})
+    assert completion.aggregate(completion).completed_save_events == {event: 2}
+    output = SimpleNamespace(finished_recving=None, kv_connector_worker_meta=completion)
+    scheduler.update_connector_output(output)
+    scheduler._block_pool.free_blocks.assert_not_called()
+    scheduler.update_connector_output(output)
+    scheduler._block_pool.free_blocks.assert_called_once_with([50, 3])
+    assert not scheduler.has_pending_push_work()

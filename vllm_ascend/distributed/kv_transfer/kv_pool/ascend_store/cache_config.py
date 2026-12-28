@@ -10,9 +10,13 @@ from typing import Any
 
 from vllm.config import VllmConfig
 from vllm.logger import logger
-from vllm.v1.core.kv_cache_utils import resolve_dcp_kv_block_size
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.core.kv_cache_utils import partial_hash_hits_enabled, resolve_dcp_kv_block_size
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, MambaSpec
+
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
+    get_layerwise_reuse_backing_bytes,
+)
 
 
 def is_kv_save_role(kv_role: str, save_decode_cache: bool) -> bool:
@@ -38,6 +42,11 @@ class PoolCachePolicy:
     """Shared transfer settings and block layout for the pool scheduler and worker."""
 
     capacity_only = False
+    vllm_config: VllmConfig
+    use_layerwise = False
+    enable_partial_hash_hits = False
+    layerwise_pmu = False
+    pmu_namespace = ""
 
     def _init_transfer_policy(self, vllm_config: VllmConfig, use_layerwise: bool) -> None:
         transfer = vllm_config.kv_transfer_config
@@ -81,12 +90,55 @@ class PoolCachePolicy:
         for group_id in self.cacheable_group_ids:
             group_block_size = self.grouped_block_size[group_id]
             assert group_block_size % self.hash_block_size == 0, "block_size must be divisible by hash_block_size"
-        self.enable_partial_hash_hits = (
-            not self.use_layerwise
-            and prefix_groups is None
-            and not hisparse
-            and kv_cache_config.cache_hit_alignment_tokens < self.lcm_block_size
+        fine_grained = (
+            prefix_groups is None and not hisparse and kv_cache_config.cache_hit_alignment_tokens < self.lcm_block_size
         )
+        self.layerwise_pmu = self.use_layerwise and fine_grained and self._supports_layerwise_pmu(kv_cache_config)
+        self.enable_partial_hash_hits = fine_grained and (not self.use_layerwise or self.layerwise_pmu)
+
+    def _supports_layerwise_pmu(self, config: KVCacheConfig) -> bool:
+        # Both roles resolve this before constructing the coordinator. Offload
+        # and worker topology fields are not initialized yet.
+        engine = self.vllm_config
+        cache = engine.cache_config
+        if getattr(cache, "prefix_match_unit", None) != self.hash_block_size:
+            return False
+        parallel = engine.parallel_config
+        extra = engine.kv_transfer_config.kv_connector_extra_config
+        spec = engine.speculative_config
+        groups = [config.kv_cache_groups[g] for g in self.cacheable_group_ids]
+        managers = [g.manager_cls for g in groups]
+        supported = (
+            cache.enable_prefix_caching
+            and config.cache_hit_alignment_tokens == self.hash_block_size
+            and set(managers) == {FullAttentionManager, MambaManager}
+            and partial_hash_hits_enabled(groups, self.hash_block_size, manager_classes=managers)
+            and getattr(cache, "cache_dtype", "auto") in ("auto", "bfloat16", "bf16")
+            and (spec is None or spec.method == "mtp")
+            and parallel.pipeline_parallel_size == 1
+            and parallel.prefill_context_parallel_size == 1
+            and parallel.decode_context_parallel_size == 1
+            and extra.get("backend", "mooncake").lower() in ("memcache", "mooncake")
+            and "store_tp_size" not in extra
+            and not (engine.additional_config or {}).get("enable_kvpp", False)
+            and get_layerwise_reuse_backing_bytes(config) is None
+        )
+        if supported:
+            steps = spec.num_speculative_tokens if spec is not None else 0
+            self.pmu_namespace = f"{self.hash_block_size}:{self.num_hash_lookahead_tokens}:mtp{steps}"
+            logger.info(
+                "Layerwise PMU enabled: unit=%d, pages=%s, lookahead=%d, MTP steps=%d",
+                self.hash_block_size,
+                self.grouped_block_size,
+                self.num_hash_lookahead_tokens,
+                steps,
+            )
+        else:
+            logger.warning_once(
+                "Layerwise PMU requires resident Full Attention + Mamba caches, PP=PCP=DCP=1 "
+                "and optional MTP. Using block-aligned pool hits."
+            )
+        return supported
 
 
 @dataclass(frozen=True)

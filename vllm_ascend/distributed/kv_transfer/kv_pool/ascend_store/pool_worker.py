@@ -53,7 +53,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config impor
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import (
     AscendStoreCoordinator,
-    ExternalCachedBlockPool,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import (
     HiSparseTransferLayout,
@@ -84,14 +83,13 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendStoreKVConnectorWorkerMetadata,
     ReqMeta,
     StoreLookupResult,
-    TailKeyBoundary,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metrics import (
     AscendStoreKVConnectorStats,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.partial_hits import lookup_partial_hit
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
     KeyMetadata,
-    block_hash_to_bytes,
     block_hash_to_str,
     get_block_hashes,
 )
@@ -651,7 +649,36 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
                     if combined is not None
                     else [self._get_cache_transfer_segments(cache, num_blocks=num_blocks) for cache in caches]
                 )
-                for segments in cache_segments:
+                for cache_index, segments in enumerate(cache_segments):
+                    if (
+                        self.layerwise_pmu
+                        and group_id in self.cacheable_group_ids
+                        and not self.group_uses_align_state[group_id]
+                    ):
+                        cache = caches[cache_index]
+                        layout = getattr(self.kv_cache_config, "kv_cache_layout", None) or envs.VLLM_KV_CACHE_LAYOUT
+                        scale = cache.shape[0] // (num_blocks or self.num_blocks)
+                        page = self.grouped_block_size[group_id]
+                        if not cache[0].is_contiguous():
+                            raise ValueError("Layerwise PMU requires contiguous rows within each kernel page")
+                        # Compressed indices retain their token-major view even with HND main KV.
+                        if (
+                            layout in ("HND", "LBHNC", "BLHNC")
+                            and cache.ndim == 4
+                            and cache.shape[2] * scale == page
+                            and cache.shape[1] > 1
+                        ):
+                            # A prefix spans one interval per head per kernel page.
+                            # Preserve the full object's physical order and byte offsets.
+                            stride = cache.stride(0) * cache.element_size()
+                            head_bytes = cache.stride(1) * cache.element_size()
+                            for kernel in range(scale):
+                                for head in range(cache.shape[1]):
+                                    group_cache_entry_segments.append((kernel, scale))
+                                    group_addrs.append(cache.data_ptr() + kernel * stride + head * head_bytes)
+                                    group_block_lens.append(head_bytes)
+                                    group_block_strides.append(stride * scale)
+                            continue
                     for segment_index, (base_addr, block_len, block_stride) in enumerate(segments):
                         group_cache_entry_segments.append((segment_index, len(segments)))
                         group_addrs.append(base_addr)
@@ -1232,29 +1259,6 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
                 yield index
             offset = end
 
-    def _tail_key_boundaries(
-        self,
-        coordinator: AscendStoreCoordinator,
-        hashes: Sequence[BlockHash],
-        hit: int,
-        pool: ExternalCachedBlockPool,
-    ) -> tuple[TailKeyBoundary, ...]:
-        """Find the stored key for each group's last recoverable physical page."""
-        boundaries = []
-        hit_index = hit // self.hash_block_size - 1
-        for group in coordinator.cacheable_group_ids:
-            page = coordinator.group_effective_block_sizes[group]
-            # A later key in this page can contain all Attention bytes
-            # needed at hit. Mamba managers require an exact state key.
-            page_end = min(((hit - 1) // page + 1) * page // self.hash_block_size, len(hashes))
-            for index in range(hit_index, page_end):
-                if pool.contains(group, hashes[index]):
-                    boundaries.append(TailKeyBoundary(group, (index + 1) * self.hash_block_size))
-                    break
-            else:
-                raise ValueError(f"No recoverable tail value for group {group} at {hit}")
-        return tuple(boundaries)
-
     def _lookup_with_coordinator(
         self,
         token_len: int,
@@ -1269,44 +1273,21 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
             return None
         coordinator = self.cache_coordinator
         if coordinator.enable_partial_hash_hits:
-            # Query hash keys, then let Core's cache managers arbitrate a joint
-            # recoverable boundary. IO later restores the containing pages.
-            keys, candidates, variant_counts = [], [], []
-            hashes = block_hashes[: token_len // self.hash_block_size]
-            if not hashes:
-                return StoreLookupResult(0)
-            # Keep absolute hash positions for Core and tail keys. Core marks
-            # the local prefix as present even when no external keys remain.
-            num_hbm_hashes = hbm_hit_tokens // self.hash_block_size
-            for group in coordinator.cacheable_group_ids:
-                prefix = self.token_database._get_key_prefix(group)
-                for index in range(num_hbm_hashes, len(hashes)):
-                    value = hashes[index]
+
+            def query(candidates):
+                keys, counts = [], []
+                prefixes = {g: self.token_database._get_key_prefix(g) for g in coordinator.cacheable_group_ids}
+                for group, _, value in candidates:
                     variants = self._expand_lookup_key_variants(
-                        prefix + block_hash_to_str(value),
-                        group,
-                        include_all_ranks,
+                        prefixes[group] + block_hash_to_str(value), group, include_all_ranks
                     )
                     keys.extend(variants)
-                    candidates.append((group, block_hash_to_bytes(value)))
-                    variant_counts.append(len(variants))
-            present = {candidates[index] for index in self._iter_present_lookup_candidates(keys, variant_counts)}
-            pool = ExternalCachedBlockPool(
-                self.hash_block_size, present, num_hash_lookahead_tokens=coordinator.num_hash_lookahead_tokens
+                    counts.append(len(variants))
+                return self._iter_present_lookup_candidates(keys, counts)
+
+            return lookup_partial_hit(
+                coordinator, block_hashes, token_len, hbm_hit_tokens, self.kv_role != "kv_producer", query
             )
-            # Match _skips_eagle_block_drop for dedicated Prefill so the GDN
-            # checkpoint stays recoverable. Under MultiConnector, HBM/GDN use
-            # the process-wide roles and this worker sees the AscendStore child role.
-            hit = coordinator.find_partial_hit_tokens(
-                hashes,
-                token_len,
-                pool,
-                hbm_hit_tokens=hbm_hit_tokens,
-                apply_eagle=self.kv_role != "kv_producer",
-            )
-            if hit <= hbm_hit_tokens:
-                return StoreLookupResult(hit)
-            return StoreLookupResult(hit, self._tail_key_boundaries(coordinator, hashes, hit, pool))
 
         def query_group_hits(
             group_id: int,

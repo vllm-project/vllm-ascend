@@ -23,6 +23,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata
     LAYERWISE_READ_LEASE_TTL_MS,
     MEMCACHE_SSD_HIT_GVA,
     get_partial_block_index,
+    load_hashes,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.base import (
     LayerwiseDataPlane,
@@ -324,13 +325,22 @@ class GvaDataPlane(LayerwiseDataPlane):
                     if endpoint_block >= len(block_ids_by_group) or block_ids_by_group[endpoint_block] == NULL_BLOCK_ID:
                         raise ValueError("Recurrent cache endpoint has no allocated state page")
                 alloc_size, _ = self.group_object_layout(group_id)
-                group_block_hashes = get_block_hashes(block_hashes, effective_block_size, worker.hash_block_size)
+                boundary_hashes = request.transfer.boundary_hashes
+                group_block_hashes = (
+                    boundary_hashes[group_id]
+                    if boundary_hashes is not None
+                    else get_block_hashes(block_hashes, effective_block_size, worker.hash_block_size)
+                )
 
                 save_start_block = request.save_start_token // effective_block_size
                 partial_block_index = get_partial_block_index(
                     request.target_token_len, effective_block_size, len(group_block_hashes), worker.layerwise_offload
                 )
-                save_end_block = worker._layerwise_save_full_end(request, effective_block_size, partial_block_index)
+                save_end_block = (
+                    len(group_block_hashes)
+                    if boundary_hashes is not None
+                    else worker._layerwise_save_full_end(request, effective_block_size, partial_block_index)
+                )
                 if request.load_spec is not None and not request.load_spec.layerwise_previous_step:
                     save_start_block = request.load_spec.clamp_save_start(save_start_block, effective_block_size)
                 group_store_mask = (
@@ -690,7 +700,6 @@ class GvaDataPlane(LayerwiseDataPlane):
                 "Reqid: %s full-hit tail recompute path, tail block will be re-stored",
                 request.req_id,
             )
-        block_hashes = request.block_hashes
         request.transfer.load_masks = worker._compute_reachable_load_masks(request, cached_tokens)
 
         groups: list[_LoadGroup] = []
@@ -703,12 +712,17 @@ class GvaDataPlane(LayerwiseDataPlane):
             group_block_size = worker.grouped_block_size[group_id]
             effective_block_size = group_block_size
 
-            group_block_hashes = get_block_hashes(block_hashes, effective_block_size, worker.hash_block_size)
+            group_block_hashes, full_blocks = load_hashes(
+                request,
+                group_id,
+                effective_block_size,
+                worker.hash_block_size,
+                cached_tokens,
+                getattr(worker, "pmu_namespace", ""),
+            )
             load_start_block = (
                 0 if worker.layerwise_offload else request.load_spec.vllm_cached_tokens // effective_block_size
             )
-            cached_full_blocks = cached_tokens // effective_block_size
-            full_blocks = min(cached_full_blocks, len(group_block_hashes))
             get_saved_key = None
             partial_block_index = None
             if restore_previous_step:
@@ -755,6 +769,10 @@ class GvaDataPlane(LayerwiseDataPlane):
                 else None
             )
             candidates = _select_block_indices(load_start_block, full_blocks, group_load_mask)
+            if request.load_spec.tail_key_boundaries and any(
+                i >= full_len or block_ids_by_group[i] == NULL_BLOCK_ID for i in candidates
+            ):
+                raise RuntimeError("Layerwise PMU restore requires allocated destination blocks")
             if any(block_idx >= full_len for block_idx in candidates):
                 logger.error(
                     "Memcache load range exceeds allocated blocks: req=%s group=%d "
