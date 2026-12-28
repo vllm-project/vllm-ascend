@@ -158,8 +158,9 @@ def test_core_pool_plan_selects_memfabric_allocator(
 
     use_private_memfabric = connector == "ascendstore_memfabric"
     if connector == "pd_sdma":
-        child = config.kv_transfer_config.kv_connector_extra_config["connectors"][0]
-        child["kv_connector_extra_config"] = {"hisparse_sdma_prefetch": True}
+        host, mooncake = config.kv_transfer_config.kv_connector_extra_config["connectors"]
+        host["kv_connector_extra_config"] = {"hisparse_sdma_prefetch": True}
+        mooncake["kv_connector_extra_config"]["memfabric_transfer_protocol"] = "sdma"
     elif connector in ("pd_shared_urma", "pd_shared_fallback"):
         child = config.kv_transfer_config.kv_connector_extra_config["connectors"][1]
         child["kv_connector_extra_config"]["hisparse_shared_urma"] = True
@@ -183,7 +184,7 @@ def test_core_pool_plan_selects_memfabric_allocator(
     config.parallel_config.tensor_parallel_size = config.parallel_config.world_size = tp_size
     config.model_config = NS(max_model_len=128, enforce_eager=False)
     config.attention_config = NS(hisparse_config=NS(auto_total_host_mem_gib=None))
-    if connector in ("pd_auto_urma", "pd_auto_zero_groups", "pd_auto_fallback"):
+    if connector in ("pd_sdma", "pd_auto_urma", "pd_auto_zero_groups", "pd_auto_fallback"):
         rt = NS()
         bank = None if connector == "pd_auto_zero_groups" else object()
         rt.index_group = NS(leader=rt, _ascend_urma_profiled=True, _ascend_urma_bank=bank)
@@ -214,7 +215,7 @@ def test_core_pool_plan_selects_memfabric_allocator(
     backing = torch.full((256,), -1, dtype=torch.int8)
     backing._hisparse_registration = NS(tensor=backing, nbytes=256)
     region = NS(base_tensor=backing)
-    tp_group = NS(rank_in_group=0)
+    tp_group = NS(rank_in_group=tp_size - 1 if connector == "pd_sdma" else 0)
 
     def allocate_shared(sizes, *, group):
         assert shared or connector in ("pd_memfabric", "pd_memfabric_false", "pd_auto_zero_groups", "pd_auto_fallback")
@@ -261,7 +262,8 @@ def test_core_pool_plan_selects_memfabric_allocator(
     monkeypatch.setattr(host_pool, "MemFabricSharedHostRegion", mte)
     monkeypatch.setattr(host_pool, "allocate_mapped_host", allocate_private)
     monkeypatch.setattr(runtime, "check_hisparse_host_memory", lambda size: None)
-    monkeypatch.setattr(distributed, "get_tp_group", lambda: tp_group)
+    get_tp_group = Mock(return_value=tp_group)
+    monkeypatch.setattr(distributed, "get_tp_group", get_tp_group)
     monkeypatch.setattr(runtime.HiSparseHostPool, "allocate", runtime.HiSparseHostPool.allocate)
     monkeypatch.setattr(runtime, "allocate_pinned_host_pool", runtime.allocate_pinned_host_pool)
     host_pool.install()
@@ -277,7 +279,11 @@ def test_core_pool_plan_selects_memfabric_allocator(
         assert not owners and pool.backing is None and pool.registered is None
         return
     source = pool.allocate(64)
-    if connector == "pd_auto_zero_groups":
+    if connector == "pd_sdma":
+        get_tp_group.assert_not_called()
+        assert alloc_mock is not None
+        alloc_mock.assert_called_once_with(64, sdma=True)
+    elif connector == "pd_auto_zero_groups":
         assert alloc_mock is not None
         alloc_mock.assert_not_called()
         mte.assert_called_once()

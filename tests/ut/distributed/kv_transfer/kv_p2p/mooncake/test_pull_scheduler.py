@@ -296,6 +296,37 @@ def test_sending_thread_uses_configured_kvpp_when_worker_layers_match() -> None:
     assert decoded.use_kv_pp
 
 
+@pytest.mark.parametrize("tp_size", [1, 2, 8])
+def test_private_hisparse_host_preserves_each_rank_address(tp_size):
+    workers = {
+        rank: replace(
+            make_transfer_metadata(
+                layer_names=["main", "index"], base_addrs=[[100 + rank], [200 + rank]], te_rpc_port=9000 + rank
+            ),
+            hisparse_host_layers=("main",),
+        )
+        for rank in range(tp_size)
+    }
+    thread = make_sending_thread(workers, tp_size=tp_size)
+    decoded = msgspec.msgpack.decode(thread.encoded_metadata, type=MooncakeTransferMetadataGroups)
+    pp = decoded.metadata_by_pp_rank[0]
+    for rank in range(tp_size):
+        peer = pp.metadata_by_pcp_rank[0].metadata_by_tp_rank[rank]
+        assert peer.te_rpc_port == 9000 + rank
+        assert peer.kv_caches_base_addr[pp.layer_name_to_index["main"]] == [100 + rank]
+        assert peer.kv_caches_base_addr[pp.layer_name_to_index["index"]] == [200 + rank]
+
+
+@pytest.mark.parametrize("missing", ["all", "nonzero", "null"])
+def test_private_hisparse_host_requires_a_destination_on_every_rank(missing):
+    full = replace(make_transfer_metadata(layer_names=["main", "index"]), hisparse_host_layers=("main",))
+    partial = replace(make_transfer_metadata(layer_names=["index"]), hisparse_host_layers=("main",))
+    rank0 = partial if missing == "all" else full
+    rank1 = replace(full, kv_caches_base_addr=[[0], [30]]) if missing == "null" else partial
+    with pytest.raises(ValueError, match="private HiSparse Host.*main"):
+        make_sending_thread({0: rank0, 1: rank1}, tp_size=2, use_kv_pp=missing == "nonzero")
+
+
 def test_shared_host_only_rank_zero_publishes_main():
     common = dict(hisparse_host_layers=("main",), hisparse_shared_host=True)
     rank0 = replace(make_transfer_metadata(layer_names=["index", "main"], base_addrs=[[10], [20]]), **common)

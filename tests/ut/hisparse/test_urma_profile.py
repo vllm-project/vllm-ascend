@@ -85,6 +85,7 @@ class TestUrmaProfile(TestCase):
         self._pd(omit=True)
         self.config.parallel_config.tensor_parallel_size = 4
         children = self.config.kv_transfer_config.kv_connector_extra_config["connectors"]
+        children[0]["kv_connector_extra_config"]["memfabric_transfer_protocol"] = "sdma"
         children.insert(
             0, {"kv_connector": "HiSparseConnector", "kv_connector_extra_config": {"hisparse_sdma_prefetch": True}}
         )
@@ -127,6 +128,13 @@ class TestUrmaProfile(TestCase):
         with self.assertRaisesRegex(ValueError, "Remove hisparse_shared_urma"):
             urma_group.resolve_prefetch_mode(self.config)
         children[1]["kv_connector_extra_config"].pop("hisparse_shared_urma")
+        options = children[1]["kv_connector_extra_config"]
+        for protocol in (None, "device_urma"):
+            if protocol:
+                options["memfabric_transfer_protocol"] = protocol
+            with self.assertRaisesRegex(ValueError, "memfabric_transfer_protocol"):
+                urma_group.resolve_prefetch_mode(self.config)
+        options["memfabric_transfer_protocol"] = "device_rdma"
         opt["hisparse_sdma_prefetch"] = "true"
         with self.assertRaisesRegex(ValueError, "JSON boolean"):
             urma_group.resolve_prefetch_mode(self.config)

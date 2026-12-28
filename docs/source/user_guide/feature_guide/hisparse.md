@@ -427,8 +427,9 @@ on Decode to use these options
 {"host_pool_gib": 56, "hisparse_sdma_prefetch": true}
 ```
 
-Keep the MemFabric MooncakeConnectorV2 transfer protocol matched on both
-ends. This protocol controls P/D transfer independently of the local refill.
+Set `memfabric_transfer_protocol` in MooncakeConnectorV2 to `sdma` or
+`device_rdma` on **both** A3 endpoints. Omitting it selects `device_urma`.
+This protocol controls P/D transfer independently of the local refill.
 Omit `hisparse_shared_urma`. No change is required on Prefill or on A5.
 
 Each TP rank and each DP replica owns a complete Host pool, including with

@@ -566,6 +566,8 @@ def install() -> None:
             raise ValueError("hisparse_sdma_prefetch=true requires a private Host pool per rank")
         if mode.enabled:
             profiled, total_groups, ready_groups = profiled_urma_bank_state(pool.vllm_config)
+            if mode.is_sdma and not profiled:
+                raise RuntimeError("hisparse_sdma_prefetch=true requires profiled HiSparse decode groups")
             if profiled and ready_groups == 0:
                 if mode.explicit:
                     raise RuntimeError(f"{mode.option}=true has no AICPU-ready HiSparse decode groups")
@@ -581,6 +583,8 @@ def install() -> None:
                         total_groups,
                     )
                     mode = PrefetchMode.DISABLED
+        if not shared and mode is PrefetchMode.DISABLED:
+            return original(pool, size)
         if not shared and mode in (PrefetchMode.COLLOCATED, PrefetchMode.SDMA):
             try:
                 registration = allocate_urma_host(size, sdma=mode.is_sdma)
@@ -597,20 +601,14 @@ def install() -> None:
                 )
                 return original(pool, size)
             registered = registration.tensor
-            registered._hisparse_registration = registration
-            pool.registered = registered
-            pool.pinned = [registered]
-            pool.backing = registered[:size]
-            return pool.backing
-        if not shared and mode is PrefetchMode.DISABLED:
-            return original(pool, size)
-        manager = AscendHiSparseOffloadManager(size, shared=shared, mode=mode)
-        registration = manager.source._hisparse_registration
-        registered = registration.tensor.view(torch.int8)
+        else:
+            manager = AscendHiSparseOffloadManager(size, shared=shared, mode=mode)
+            registration = manager.source._hisparse_registration
+            registered = registration.tensor.view(torch.int8)
+            pool.shared_region = manager.shared_region
         registered._hisparse_registration = registration
         pool.registered = registered
         pool.pinned = [registered]
-        pool.shared_region = manager.shared_region
         pool.backing = registered[:size]
         return pool.backing
 

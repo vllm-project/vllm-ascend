@@ -138,10 +138,14 @@ def test_collocated_uses_one_arena_per_worker(local_pool, monkeypatch, tp, sdma)
         prefill_context_parallel_size=1,
         decode_context_parallel_size=1,
     )
+    monkeypatch.setattr(torch.npu, "current_device", lambda: tp - 1)
     if sdma:
         pool.vllm_config.kv_transfer_config = NS(
             kv_connector="HiSparseConnector", kv_connector_extra_config={"hisparse_sdma_prefetch": True}
         )
+        rt = NS()
+        rt.index_group = NS(leader=rt, _ascend_urma_profiled=True, _ascend_urma_bank=object())
+        pool.vllm_config.compilation_config.static_forward_context = {"0": NS(hisparse_cache=NS(runtime=rt))}
     storage = ctypes.create_string_buffer(4 * host_pool.mmap.PAGESIZE)
     arena.malloc.return_value = ctypes.addressof(storage)
     arena.get_dva.side_effect = lambda ptr: ptr + 8192
@@ -152,6 +156,7 @@ def test_collocated_uses_one_arena_per_worker(local_pool, monkeypatch, tp, sdma)
     )
     source = pool.allocate(31)
     cfg = arena.initialize.call_args.args[0]
+    assert cfg.device_id == tp - 1
     if sdma:
         assert (cfg.scene, cfg.executor, cfg.flags) == (3, 1, 0)
         assert not hasattr(cfg, "store_url")
@@ -168,6 +173,28 @@ def test_collocated_uses_one_arena_per_worker(local_pool, monkeypatch, tp, sdma)
     registration.close()
     arena.free.assert_called_once_with(ctypes.addressof(storage))
     arena.uninitialize.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("shared", "error", "message"), [(True, ValueError, "private Host pool"), (False, RuntimeError, "profiled")]
+)
+def test_sdma_rejects_shared_or_unprofiled_pool_before_allocation(local_pool, shared, error, message):
+    pool, arena, check, mapped = local_pool
+    pool.kv_cache_config.hisparse_shared_host_pool = shared
+    pool.vllm_config.parallel_config = NS(
+        tensor_parallel_size=8,
+        pipeline_parallel_size=1,
+        prefill_context_parallel_size=1,
+        decode_context_parallel_size=1,
+    )
+    pool.vllm_config.kv_transfer_config = NS(
+        kv_connector="HiSparseConnector", kv_connector_extra_config={"hisparse_sdma_prefetch": True}
+    )
+    with pytest.raises(error, match=message):
+        pool.allocate(31)
+    check.assert_not_called()
+    arena.initialize.assert_not_called()
+    mapped.assert_not_called()
 
 
 def test_pd_local_invalid_dva_releases_owner_without_mte_retry(local_pool, monkeypatch):

@@ -14,7 +14,9 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.hisparse.cache_ops import _cache_layout
+from vllm_ascend.hisparse.urma_layout import NUM_FOLLOWERS
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -44,54 +46,69 @@ class PrefetchMode(Enum):
         return "hisparse_sdma_prefetch" if self.is_sdma else "hisparse_shared_urma"
 
     def accepts(self, runtime, width: int) -> bool:
-        if self.is_sdma:
-            return width == 656 and runtime.kv_dtype == torch.int8 and getattr(runtime, "rows_per_unit", 1) == 1
-        return width == 656 and runtime.kv_dtype == torch.float8_e4m3fn
+        dtype = torch.int8 if self.is_sdma else torch.float8_e4m3fn
+        return (
+            width == C8_ROW_BYTES
+            and runtime.kv_dtype == dtype
+            and (not self.is_sdma or getattr(runtime, "rows_per_unit", 1) == 1)
+        )
+
+
+def _requested_mode(transfer) -> PrefetchMode:
+    from .host_pool import memfabric_pd_options, sdma_prefetch_requested
+
+    pd, extra = memfabric_pd_options(transfer)
+    if pd and extra is None:
+        return PrefetchMode.DISABLED  # No Decode-side follower pool on the producer.
+    if sdma_prefetch_requested(transfer):
+        if extra is None:
+            if transfer.kv_connector == "MultiConnector":
+                raise ValueError("hisparse_sdma_prefetch=true requires MemFabric PD with MultiConnector")
+            return PrefetchMode.SDMA
+        if "hisparse_shared_urma" in extra:
+            raise ValueError("Remove hisparse_shared_urma when enabling hisparse_sdma_prefetch")
+        # Mooncake defaults to device_urma independently of the local refill.
+        protocol = extra.get("memfabric_transfer_protocol")
+        if not isinstance(protocol, str) or protocol.strip().lower() not in ("sdma", "device_rdma"):
+            raise ValueError("Set memfabric_transfer_protocol to sdma or device_rdma on both A3 P/D endpoints")
+        return PrefetchMode.PD_SDMA
+
+    if extra is None:
+        return PrefetchMode.COLLOCATED
+    if "hisparse_shared_urma" not in extra:
+        return PrefetchMode.PD_URMA_AUTO
+    requested = extra["hisparse_shared_urma"]
+    if not isinstance(requested, bool):
+        raise ValueError("MooncakeConnectorV2 hisparse_shared_urma must be a JSON boolean")
+    return PrefetchMode.PD_URMA if requested else PrefetchMode.PD_MTE
 
 
 def resolve_prefetch_mode(config) -> PrefetchMode:
     """Share the deployment decision across layer construction, profiling and allocation."""
-    from .host_pool import memfabric_pd_options, sdma_prefetch_requested
-
     if config is None:
         return PrefetchMode.DISABLED
-    transfer = getattr(config, "kv_transfer_config", None)
-    pd, extra = memfabric_pd_options(transfer)
-    if pd and extra is None:
-        return PrefetchMode.DISABLED  # No Decode-side follower pool on the producer.
-    mode = PrefetchMode.COLLOCATED
-    if sdma_prefetch_requested(transfer):
-        if transfer.kv_connector == "MultiConnector" and extra is None:
-            raise ValueError("hisparse_sdma_prefetch=true requires MemFabric PD with MultiConnector")
-        if extra is not None and "hisparse_shared_urma" in extra:
-            raise ValueError("Remove hisparse_shared_urma when enabling hisparse_sdma_prefetch")
-        mode = PrefetchMode.PD_SDMA if pd else PrefetchMode.SDMA
-    elif extra is not None:
-        mode = PrefetchMode.PD_URMA_AUTO
-        if "hisparse_shared_urma" in extra:
-            requested = extra["hisparse_shared_urma"]
-            if not isinstance(requested, bool):
-                raise ValueError("MooncakeConnectorV2 hisparse_shared_urma must be a JSON boolean")
-            if not requested:
-                return PrefetchMode.PD_MTE
-            mode = PrefetchMode.PD_URMA
-
+    mode = _requested_mode(getattr(config, "kv_transfer_config", None))
+    if not mode.enabled:
+        return mode
     if config.attention_config.hisparse_config is None:
         if mode.explicit:
             raise ValueError(f"{mode.option}=true requires HiSparse")
         return PrefetchMode.DISABLED
     if mode is not PrefetchMode.COLLOCATED:
         p = config.parallel_config
-        cp = (p.pipeline_parallel_size, p.prefill_context_parallel_size, p.decode_context_parallel_size)
-        if mode.is_sdma:
-            if cp != (1, 1, 1):
-                raise ValueError(f"hisparse_sdma_prefetch=true requires PP=PCP=DCP=1, got {cp}")
-        elif (p.tensor_parallel_size, *cp) != (1, 1, 1, 1):
-            if mode.explicit:
-                raise ValueError(
-                    f"hisparse_shared_urma=true requires TP=PP=PCP=DCP=1, got {(p.tensor_parallel_size, *cp)}"
-                )
-            return PrefetchMode.PD_MTE
+        parallel: tuple[int, ...] = (
+            p.pipeline_parallel_size,
+            p.prefill_context_parallel_size,
+            p.decode_context_parallel_size,
+        )
+        # LOCAL has no cross-rank communicator. Only SHARED+AICPU PD requires TP=1.
+        if not mode.is_sdma:
+            parallel = (p.tensor_parallel_size, *parallel)
+        if any(size != 1 for size in parallel):
+            if not mode.explicit:
+                return PrefetchMode.PD_MTE
+            axes = "PP=PCP=DCP" if mode.is_sdma else "TP=PP=PCP=DCP"
+            raise ValueError(f"{mode.option}=true requires {axes}=1, got {parallel}")
 
     graph = config.compilation_config.cudagraph_mode
     full_graph = graph is not None and graph.has_full_cudagraphs() and not config.model_config.enforce_eager
@@ -187,8 +204,8 @@ def prepare_urma_descriptor_banks(leaders, vllm_config, manager) -> None:
         group = runtime.index_group
         if (
             getattr(group, "_ascend_urma_producer_failed", False)
-            or len(group.followers) != 3
-            or len(leader.index_group_caches) != 4
+            or len(group.followers) != NUM_FOLLOWERS
+            or len(leader.index_group_caches) != NUM_FOLLOWERS + 1
             or any(member.draft_layer for member in leader.index_group_caches)
             or any(not mode.accepts(layer, layer.row_width) for layer in (runtime, *group.followers))
             or group.shared_topk.swap_host_physical_rows.numel() >= 2**31
@@ -411,8 +428,8 @@ class UrmaGroup:
         followers = group.followers
         members = cache.index_group_caches
         return (
-            len(followers) == 3
-            and len(members) == 4
+            len(followers) == NUM_FOLLOWERS
+            and len(members) == NUM_FOLLOWERS + 1
             and cache is members[0]
             and not any(getattr(member, "draft_layer", False) for member in members)
             and all(follower.cache_ops.urma_group is self for follower in followers)

@@ -218,8 +218,21 @@ class MooncakeMetadataThread(threading.Thread):
             #                block-size scales, indexer replication size).
             layer_signature_by_name: dict[str, tuple[object, ...]] = {}
             reference_layer_names: set[str] | None = None
+            # A private Source must be populated on every D rank. Comparing
+            # ranks alone misses a layer omitted by all workers or by KVPP.
+            private_host = () if reference.hisparse_shared_host else reference.hisparse_host_layers
             for pcp_rank, workers_by_tp_rank in sorted(workers_by_pcp_rank.items()):
                 for tp_rank, worker_metadata in sorted(workers_by_tp_rank.items()):
+                    if private_host:
+                        by_name = dict(
+                            zip(worker_metadata.layer_names, worker_metadata.kv_caches_base_addr, strict=True)
+                        )
+                        for name in private_host:
+                            addresses = by_name.get(name)
+                            if not addresses or min(addresses) <= 0:
+                                raise ValueError(
+                                    f"TP rank {tp_rank} lacks a private HiSparse Host address for {name!r}"
+                                )
                     worker_layer_names = set(worker_metadata.layer_names)
                     if len(worker_layer_names) != len(worker_metadata.layer_names):
                         raise ValueError(
