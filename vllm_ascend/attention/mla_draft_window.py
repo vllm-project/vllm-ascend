@@ -4,6 +4,7 @@
 from dataclasses import dataclass
 
 import torch
+from vllm.utils.torch_utils import async_tensor_h2d
 
 
 # Graph providers key this mutable replay state by identity.
@@ -43,8 +44,8 @@ class MLADraftWindow:
             start_pages = [start // self.block_size for start in starts]
             prefix_lengths = [start % self.block_size for start in starts]
             visible_lens = [length - page * self.block_size for length, page in zip(seq_lens, start_pages)]
-            first_pages = torch.tensor(start_pages, dtype=torch.long, device=block_table.device)
-            prefix = torch.tensor(prefix_lengths, dtype=torch.long, device=block_table.device)
+            first_pages = async_tensor_h2d(start_pages, dtype=torch.long, device=block_table.device)
+            prefix = async_tensor_h2d(prefix_lengths, dtype=torch.long, device=block_table.device)
 
         page_offsets = torch.arange(num_pages, device=block_table.device)
         columns = (first_pages[:, None] + page_offsets).clamp_max(block_table.shape[1] - 1)

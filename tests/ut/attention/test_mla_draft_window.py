@@ -51,3 +51,26 @@ def test_mla_draft_window_rebuilds_replay_inputs_and_keeps_their_addresses():
     torch.testing.assert_close(updated_table, table[:, :3])
     assert lengths == [4]
     assert not updated_mask.any()
+
+
+@pytest.mark.parametrize(
+    "lengths",
+    [
+        [2050, 2051, 2052],  # window boundary: partial / exact / spilling page
+        [3, 47, 128],  # shorter than a page / exactly one page
+        [4096, 137, 0],  # long / partial page / empty request
+    ],
+)
+def test_mla_draft_window_replay_matches_eager(lengths):
+    window_size, block_size, query_width = 2051, 128, 3
+    num_reqs = len(lengths)
+    num_pages = max(1, (max(lengths) + block_size - 1) // block_size + 1)
+    table = torch.arange(1, num_reqs * num_pages + 1, dtype=torch.int32).reshape(num_reqs, num_pages)
+    window = MLADraftWindow(window_size, block_size, query_width)
+
+    eager_table, eager_mask, eager_lens = window.prepare(table, lengths, num_reqs)
+    replay_table, replay_mask, replay_lens = window.prepare(table, lengths, num_reqs, replay=True)
+
+    torch.testing.assert_close(replay_table, eager_table)
+    torch.testing.assert_close(replay_mask, eager_mask)
+    assert replay_lens == eager_lens
