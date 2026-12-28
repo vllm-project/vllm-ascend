@@ -50,6 +50,8 @@
 #include "attention/fused_scatter_copy_sparse_flash_attention/fused_scatter_copy_sparse_flash_attention_torch_adpt.h"
 #include "attention/fused_quant_lightning_indexer_manage/fused_quant_lightning_indexer_manage_torch_adpt.h"
 #include "attention/indexer_region_score/indexer_region_score_torch_adpt.h"
+#include "moe/lplb_count_hist/lplb_count_hist_torch_adpt.h"
+#include "moe/lplb_route_map_multi_hist/lplb_route_map_multi_hist_torch_adpt.h"
 #include "moe/causal_conv1d_v310/causal_conv1d_310_torch_adpt.h"
 #include "attention/attn_res_fwd/attn_res_fwd_torch_adpt.h"
 #include "attention/causal_conv1d_update_packed_qkv_beta/causal_conv1d_update_packed_qkv_beta_torch_adpt.h"
@@ -3097,6 +3099,19 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.def("swap_blocks(Tensor! x, Tensor! y, Tensor z) -> ()");
     ops.impl("swap_blocks", torch::kPrivateUse1, &vllm_ascend::swap_blocks);
 #endif
+
+    // LPLB routing-time load balancing ops. The AscendC kernels are
+    // packaged for Atlas A2 (ascend910b) and Atlas A3 (ascend910_93); the
+    // torch registrations exist on every SoC, and the Python planner gates
+    // them on kernel availability with a static-replica fallback elsewhere.
+    ops.def("lplb_count_hist(Tensor ids, Tensor(a!) hist, int experts) -> ()");
+    ops.impl("lplb_count_hist", torch::kPrivateUse1, &vllm_ascend::lplb::countHist);
+
+    ops.def(
+        "lplb_relief_finish_v5(Tensor ids, Tensor hist, Tensor hist_zero, Tensor table, "
+        "Tensor plan, Tensor(a!) weights, Tensor(a!) avail, int ep_size, int n_weights, "
+        "int entries, int moves, int passes, Tensor meta) -> Tensor");
+    ops.impl("lplb_relief_finish_v5", torch::kPrivateUse1, &vllm_ascend::lplb::ReliefFinishV5Npu);
 
     // swap_blocks_batch takes CPU tensors (int64 pointer/size arrays), not NPU
     // tensors, so dispatch must be registered on the CPU backend. The function

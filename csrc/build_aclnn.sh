@@ -131,6 +131,9 @@ elif [[ "$SOC_VERSION" =~ ^ascend910b ]]; then
         "fused_lightning_indexer_manage"
         "fused_quant_lightning_indexer_manage"
         "fused_scatter_copy_sparse_flash_attention"
+        "lplb_count_hist"
+        "lplb_relief_solve_multi"
+        "lplb_route_map_multi_hist"
     )
 
     CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")
@@ -184,6 +187,9 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
         "fused_lightning_indexer_manage"
         "fused_quant_lightning_indexer_manage"
         "fused_scatter_copy_sparse_flash_attention"
+        "lplb_count_hist"
+        "lplb_relief_solve_multi"
+        "lplb_route_map_multi_hist"
     )
 
     CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")
