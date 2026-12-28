@@ -413,11 +413,11 @@ def test_quant_flashmla_prefill_reads_fp8_history_across_pages(monkeypatch, use_
     fused = fp8.view(torch.int8).to(device).view(fp8.dtype)
     cache = fused[..., :latent_dim], fused[..., latent_dim:]
     table = torch.tensor([[2, 0]], device=device, dtype=torch.int32)
-    lengths = torch.tensor([4], device=device, dtype=torch.int32)
     starts = torch.tensor([126], device=device, dtype=torch.int32)
     context = SimpleNamespace(
         seq_tot=[4],
         starts=[starts],
+        chunk_seq_lens_npu=torch.tensor([[4]], device=device, dtype=torch.int32),
         max_seq_lens=[4],
         cu_seq_lens=torch.tensor([[0, 4]], device=device, dtype=torch.int32),
         chunk_actual_seq_lengths_kv_list=[] if use_flash_attn else [[4]],
@@ -426,7 +426,7 @@ def test_quant_flashmla_prefill_reads_fp8_history_across_pages(monkeypatch, use_
     def project(latent):
         return (latent[:, : 2 * head_dim].repeat(1, heads),)
 
-    impl = AscendMLAImpl.__new__(AscendMLAImpl)
+    impl = mla_v1.AscendFlashMLAImpl.__new__(mla_v1.AscendFlashMLAImpl)
     impl.__dict__.update(
         num_heads=heads,
         head_padding=0,
@@ -439,12 +439,8 @@ def test_quant_flashmla_prefill_reads_fp8_history_across_pages(monkeypatch, use_
         fa_quant_layer=True,
         support_fp8_attention=True,
         fak_descale_float=torch.tensor([0.5], device=device),
-        get_context_block_table=lambda _: table,
-        get_context_seq_len_npu=lambda *_: lengths,
-        _reorg_kvcache=lambda k, v, **_: (k, v),
         kv_b_proj=project,
     )
-    impl._load_context_chunk = AscendMLAImpl._load_context_chunk.__get__(impl)
     q_nope = torch.randn(2, heads, head_dim, generator=generator).bfloat16().to(device)
     q_pe = torch.randn(2, heads, rope_dim, generator=generator).bfloat16().to(device)
     plans = None
@@ -456,6 +452,7 @@ def test_quant_flashmla_prefill_reads_fp8_history_across_pages(monkeypatch, use_
         plans = builder._build_prefill_plans(cu_q, 2, context)
     metadata = SimpleNamespace(
         prefill=SimpleNamespace(
+            block_table=table,
             chunked_context=context,
             attn_mask=AttentionMaskBuilder(torch.device(device)).get_splitfuse_attn_mask(),
             actual_seq_lengths_q=None if use_flash_attn else [2],
