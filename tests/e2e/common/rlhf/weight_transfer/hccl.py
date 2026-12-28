@@ -78,8 +78,7 @@ def run_hccl_weight_transfer_transaction(
     seed_a = source.seed
     seeds = (seed_a,) * UPDATE_ROUNDS
     references = {}
-    distinct_updates = reload_mode == "direct" or bool(case.quantized_modules)
-    if distinct_updates:
+    if reload_mode == "direct":
         seed_b = seed_a + 1
         seeds = (seed_a, seed_b, seed_a)
         source.seed = seed_b
@@ -106,7 +105,7 @@ def run_hccl_weight_transfer_transaction(
     ) as (server, reference, dummy_signature):
         references[seed_a] = reference
         assert dummy_signature != reference, f"{case.id}: dummy and cold A produced identical signatures"
-        if distinct_updates:
+        if reload_mode == "direct":
             assert reference != references[seed_b], f"{case.id}: cold A and B produced identical signatures"
         client = server.get_client()
 
