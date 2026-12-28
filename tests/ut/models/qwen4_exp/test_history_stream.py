@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from contextlib import contextmanager
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import numpy as np
 import pytest
@@ -205,3 +205,41 @@ def test_fused_history_on_npu(capacity, history, width, dtype, graph_mode):
             graph.replay()
         torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
         assert actual.data_ptr() == pointer
+
+
+@pytest.mark.parametrize("rows,history,num_reqs,request_stride", [(1, 1, 1, 1), (4, 3, 2, 1), (17, 7, 17, 2)])
+def test_history_launch_wrapper(monkeypatch, rows, history, num_reqs, request_stride):
+    from vllm_ascend.ops.triton import ngram_history
+
+    kernel = MagicMock()
+    monkeypatch.setattr(ngram_history, "_ngram_history_kernel", kernel)
+    tokens = torch.empty((rows, 129), dtype=torch.int32)
+    committed = torch.zeros(rows, dtype=torch.int32)
+    requests = torch.arange(rows * request_stride)[::request_stride]
+    context = torch.empty((rows, history), dtype=torch.int32)
+    pointer = context.data_ptr()
+    result = ngram_history.build_ngram_history(tokens, committed, requests, context, num_reqs, -1)
+    assert result is context and result.data_ptr() == pointer
+    kernel.__getitem__.assert_called_once_with(((rows * history + 63) // 64,))
+    args = kernel.__getitem__.return_value.call_args.args
+    assert args[0] is tokens and args[1] is committed
+    assert args[2] is requests and args[3] is context
+    assert args[4:] == (num_reqs, rows, tokens.stride(0), request_stride, -1, history, 64)
+
+
+def test_history_model_delegates_to_triton_wrapper(monkeypatch):
+    from vllm_ascend.models.qwen4_exp import model_state
+
+    state = object.__new__(AscendQwen4ExpModelState)
+    state.ngram_eos_token_id = -1
+    context = SimpleNamespace(device=SimpleNamespace(type="npu"))
+    state.ngram_context = context
+    tokens, committed, mapping = object(), object(), object()
+    requests = SimpleNamespace(
+        all_token_ids=SimpleNamespace(gpu=tokens), num_computed_tokens=SimpleNamespace(gpu=committed)
+    )
+    batch = SimpleNamespace(pcp=None, num_reqs=2, idx_mapping=mapping)
+    launch = Mock(return_value=context)
+    monkeypatch.setattr(model_state, "build_ngram_history", launch)
+    assert state._build_history(batch, requests) is context
+    launch.assert_called_once_with(tokens, committed, mapping, context, 2, -1)
