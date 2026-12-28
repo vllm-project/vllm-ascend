@@ -33,17 +33,20 @@ def make_builder(ring, ratio, capacity):
 
 
 @pytest.mark.parametrize(
-    "query_lens,lengths,padding,ring,ratio",
+    "query_lens,lengths,padding,ring,ratio,columns,owners",
     [
-        ([1, 1, 1], [4, 7, 128], 5, 768, 4),
-        ([0, 133, 0, 8, 1], [0, 135, 0, 131, 16], 3, 8, 4),
-        ([4, 0, 3], [16, 0, 127], 0, 768, 1),
-        ([4096], [131072], 0, 768, 4),
-        ([0], [0], 8, 768, 4),
-        ([0], [0], 0, 768, 4),
+        ([1, 1, 1], [4, 7, 128], 5, 768, 4, 4, "paired"),
+        ([0, 133, 0, 8, 1], [0, 135, 0, 131, 16], 3, 8, 4, 4, "paired"),
+        ([4, 0, 3], [16, 0, 127], 0, 768, 1, 4, "paired"),
+        pytest.param([4096], [131072], 0, 768, 4, 4, "paired", id="128k-out-of-range"),
+        pytest.param([4096], [131072], 0, 768, 4, 1024, "paired", id="128k-valid"),
+        ([0], [0], 8, 768, 4, 4, "paired"),
+        ([0], [0], 0, 768, 4, 4, "paired"),
+        pytest.param([1, 1], [128, 132], 2, 768, 4, 4, "raw", id="raw-only"),
+        pytest.param([1, 1], [128, 260], 2, 768, 4, 4, "compressed", id="compressed-only"),
     ],
 )
-def test_paired_build_matches_torch(query_lens, lengths, padding, ring, ratio):
+def test_fused_build_matches_torch(query_lens, lengths, padding, ring, ratio, columns, owners):
     starts = torch.tensor([0, *query_lens], dtype=torch.int32).cumsum(0, dtype=torch.int32)
     live = int(starts[-1])
     rows = live + padding
@@ -54,7 +57,7 @@ def test_paired_build_matches_torch(query_lens, lengths, padding, ring, ratio):
     req = torch.cat((req, torch.zeros(padding, dtype=torch.int32)))
     common_slots = torch.arange(rows, dtype=torch.int64)
     common_slots[::7] = -1
-    tables = torch.arange(seq.numel() * 8, dtype=torch.int32).view(-1, 8)
+    tables = torch.arange(seq.numel() * columns * 2, dtype=torch.int32).view(-1, columns * 2)
     tables[1, 2] = -1
     finalizers = StepMetadataFinalizers()
     tensors = SimpleNamespace(
@@ -72,7 +75,9 @@ def test_paired_build_matches_torch(query_lens, lengths, padding, ring, ratio):
     )
     results = []
     # Enqueue compressed first. Both builders use their own strided kernel table.
-    for ring_size, compress_ratio, column in [(0, ratio, 0), (ring, 1, 1)]:
+    for owner, ring_size, compress_ratio, column in (("compressed", 0, ratio, 0), ("raw", ring, 1, 1)):
+        if owners not in ("paired", owner):
+            continue
         table = tables.clone()
         table[0, column] = 0
         if ring_size:
@@ -99,10 +104,19 @@ def test_paired_build_matches_torch(query_lens, lengths, padding, ring, ratio):
             compress_ratio=compress_ratio,
             circular_buffer_size=ring_size,
         )
+        if owner == "compressed" and columns == 1024:
+            expected_slots = expected[3]
+            # The valid writes come from logical compressed blocks 992–1023.
+            assert (expected_slots >= table[0, 2 * 992].item() * 32).any()
+        if owners != "paired":
+            assert (expected[3] >= 0).any()
         results.append((builder, actual, expected))
     with patch.object(op, "build_qsa_indexer_metadata", wraps=op.build_qsa_indexer_metadata) as launch:
         finalizers.finalize()
         assert launch.call_count == int(rows > 0)
+        if rows:
+            assert (launch.call_args.args[2] is not None) == (owners != "compressed")
+            assert (launch.call_args.args[3] is not None) == (owners != "raw")
     for builder, actual, expected in results:
         for got, want in zip(
             (actual.token_to_req, actual.logical_positions, actual.slot_mapping),
@@ -277,7 +291,7 @@ def test_finalize_shared_work_before_step_preparation(capture):
             max_seq_len=1,
             block_tables=[offsets[None], offsets[None]],
             slot_mappings=torch.zeros(2, 2, dtype=torch.int64),
-            kv_cache_config=SimpleNamespace(kv_cache_groups=[None, None]),
+            kv_cache_config=SimpleNamespace(kv_cache_groups=[None, None], global_kv_cache_groups=None),
             for_cudagraph_capture=capture,
         )
 

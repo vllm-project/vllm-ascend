@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
-"""Compare Torch and fused Triton construction of the two QSA side caches.
+"""Compare QSA side-cache metadata builders for one or two cache owners.
 
 Eager event timings include gaps between operator submissions. Graph timings
 cover replay after warmup and capture. Both exclude runner orchestration, input
@@ -94,11 +94,17 @@ def make_benchmark(
         slot_mapping=slots,
     )
     compressed_common = replace(raw_common, block_table_tensor=compressed_table)
-    raw = make_cache(raw_common, ring_size=args.ring_size, ratio=1, storage_block_size=args.ring_size)
-    compressed = make_cache(compressed_common, ring_size=0, ratio=ratio, storage_block_size=storage_size)
+    raw: QSAIndexerCacheOutput | None = None
+    compressed: QSAIndexerCacheOutput | None = None
+    if args.owners != "compressed":
+        raw = make_cache(raw_common, ring_size=args.ring_size, ratio=1, storage_block_size=args.ring_size)
+    if args.owners != "raw":
+        compressed = make_cache(compressed_common, ring_size=0, ratio=ratio, storage_block_size=storage_size)
 
     owners = []
     for common, output in ((raw_common, raw), (compressed_common, compressed)):
+        if output is None:
+            continue
         reference = make_cache(
             common,
             ring_size=output.ring_size,
@@ -109,13 +115,14 @@ def make_benchmark(
         # Same work-buffer size as the original QSAIndexerMetadataBuilder.
         work_rows = (rows + (ratio - 1) * total_requests) // ratio
         work = None if output.ring_size else torch.empty((work_rows, 2), dtype=torch.int32, device=device)
-        owners.append((common, reference, visible, work))
+        owners.append((common, output, reference, visible, work))
 
-    def torch_pair():
-        for common, output, visible, work in owners:
-            # A real step gets fresh common metadata for each cache group.
-            common._token_to_req_indices_cache = None
-            _build_qsa_metadata_torch(
+    def build_per_owner(build: Callable):
+        for common, _, output, visible, work in owners:
+            if build is _build_qsa_metadata_torch:
+                # A real step gets fresh common metadata for each cache group.
+                common._token_to_req_indices_cache = None
+            build(
                 common,
                 output.token_to_req,
                 output.logical_positions,
@@ -128,15 +135,50 @@ def make_benchmark(
                 request_capacity=total_requests if work is not None else None,
             )
 
-    def fused_pair():
-        build_qsa_indexer_metadata(raw_common, live, raw, compressed)
+    def torch_build():
+        build_per_owner(_build_qsa_metadata_torch)
 
-    torch_pair()
-    fused_pair()
-    for actual, (_, expected, _, _) in zip((raw, compressed), owners):
-        for field in ("token_to_req", "logical_positions", "slot_mapping"):
+    def ascend_build():
+        common = raw_common if raw is not None else compressed_common
+        build_qsa_indexer_metadata(common, live, raw, compressed)
+
+    baseline = torch_build
+    if args.baseline == "core-triton":
+        from vllm.models.qwen4_exp.common.qsa_indexer import build_qsa_metadata_triton
+
+        def core_build():
+            build_per_owner(build_qsa_metadata_triton)
+
+        baseline = core_build
+    elif args.baseline == "ascend-unpaired":
+
+        def ascend_unpaired_build():
+            for common, _, output, _, _ in owners:
+                if output.ring_size:
+                    build_qsa_indexer_metadata(common, live, output, None)
+                else:
+                    build_qsa_indexer_metadata(common, live, None, output)
+
+        baseline = ascend_unpaired_build
+
+    fields = ("token_to_req", "logical_positions", "slot_mapping")
+    torch_build()
+    for _, actual, _, _, _ in owners:
+        for field in fields:
+            getattr(actual, field).fill_(-99)
+    ascend_build()
+    for _, actual, expected, _, _ in owners:
+        for field in fields:
             torch.testing.assert_close(getattr(actual, field), getattr(expected, field), rtol=0, atol=0)
-    return torch_pair, fused_pair
+    if baseline is not torch_build:
+        for _, _, reference, _, _ in owners:
+            for field in fields:
+                getattr(reference, field).fill_(-99)
+        baseline()
+        for _, expected, reference, _, _ in owners:
+            for field in fields:
+                torch.testing.assert_close(getattr(reference, field), getattr(expected, field), rtol=0, atol=0)
+    return baseline, ascend_build
 
 
 def capture(fn: Callable, count: int) -> torch.npu.NPUGraph:
@@ -147,13 +189,13 @@ def capture(fn: Callable, count: int) -> torch.npu.NPUGraph:
     return graph
 
 
-def time_pair(torch_pair: Callable, fused_pair: Callable, args: argparse.Namespace) -> tuple[float, float]:
+def time_pair(baseline: Callable, ascend_build: Callable, args: argparse.Namespace) -> tuple[float, float]:
     for _ in range(args.warmup):
-        torch_pair()
-        fused_pair()
+        baseline()
+        ascend_build()
     torch.npu.synchronize()
 
-    calls = (torch_pair, fused_pair)
+    calls = (baseline, ascend_build)
     ops_per_call = 1
     if args.mode == "graph":
         # Amplify small kernels per replay and exclude graph construction.
@@ -194,6 +236,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ring-size", type=positive_int, default=768)
     parser.add_argument("--compress-ratio", type=positive_int, default=4)
     parser.add_argument("--storage-block-size", type=positive_int, default=32, help="compressed keys per kernel page")
+    parser.add_argument(
+        "--baseline",
+        choices=("torch", "core-triton", "ascend-unpaired"),
+        default="torch",
+        help="reference path, run once per cache owner",
+    )
+    parser.add_argument("--owners", choices=("paired", "raw", "compressed"), default="paired")
     parser.add_argument("--mode", choices=("eager", "graph"), default="eager")
     parser.add_argument("--graph-batch", type=positive_int, default=8, help="metadata builds recorded per graph")
     parser.add_argument("--device", type=int, default=0)
@@ -205,7 +254,9 @@ def parse_args() -> argparse.Namespace:
     if min(args.context_tokens, args.pad_requests, args.device) < 0:
         parser.error("--context-tokens, --pad-requests and --device must be nonnegative")
     if args.compress_ratio == 1:
-        parser.error("--compress-ratio must be greater than one for this two-cache benchmark")
+        parser.error("--compress-ratio must be greater than one")
+    if args.baseline == "ascend-unpaired" and args.owners != "paired":
+        parser.error("--baseline ascend-unpaired requires --owners paired")
     return args
 
 
@@ -218,6 +269,8 @@ def main():
     setup = {
         "device": torch.npu.get_device_name(args.device),
         "mode": args.mode,
+        "baseline": args.baseline,
+        "owners": args.owners,
         "context_tokens": args.context_tokens,
         "pad_requests": args.pad_requests,
         "ring_size": args.ring_size,
@@ -229,15 +282,22 @@ def main():
     }
     if args.mode == "graph":
         setup["graph_batch"] = args.graph_batch
+    baseline_label, baseline_key = {
+        "torch": ("Torch", "torch_us"),
+        "core-triton": ("Core Triton", "core_triton_us"),
+        "ascend-unpaired": ("Ascend Triton, separate", "ascend_unpaired_us"),
+    }[args.baseline]
     if not args.json:
         print("Setup", json.dumps(setup))
-        print("| Requests | Query tokens/request | Output rows | Torch (µs) | Triton (µs) | Speedup |")
+        print(
+            f"| Requests | Query tokens/request | Output rows | {baseline_label} (µs) | Ascend Triton (µs) | Speedup |"
+        )
         print("| ---: | ---: | ---: | ---: | ---: | ---: |")
     for requests, query_tokens in args.cases:
-        torch_pair, fused_pair = make_benchmark(requests, query_tokens, args, device)
-        torch_us, triton_us = time_pair(torch_pair, fused_pair, args)
+        baseline, ascend_build = make_benchmark(requests, query_tokens, args, device)
+        baseline_us, triton_us = time_pair(baseline, ascend_build, args)
         rows = (requests + args.pad_requests) * query_tokens
-        speedup = torch_us / triton_us
+        speedup = baseline_us / triton_us
         if args.json:
             print(
                 json.dumps(
@@ -246,7 +306,7 @@ def main():
                         "requests": requests,
                         "query_tokens_per_request": query_tokens,
                         "output_rows": rows,
-                        "torch_us": torch_us,
+                        baseline_key: baseline_us,
                         "triton_us": triton_us,
                         "speedup": speedup,
                     }
@@ -255,7 +315,7 @@ def main():
             )
         else:
             print(
-                f"| {requests} | {query_tokens} | {rows} | {torch_us:.3f} | {triton_us:.3f} | {speedup:.2f}× |",
+                f"| {requests} | {query_tokens} | {rows} | {baseline_us:.3f} | {triton_us:.3f} | {speedup:.2f}× |",
                 flush=True,
             )
 
