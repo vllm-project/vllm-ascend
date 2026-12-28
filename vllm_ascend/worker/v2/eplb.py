@@ -24,6 +24,7 @@ from vllm.v1.worker.gpu.eplb_utils import (
 
 from vllm_ascend.ascend_config import EplbConfig
 from vllm_ascend.device.hardware_profile import MoECommPolicy, get_current_hardware_profile
+from vllm_ascend.distributed.eplb.config import _clear_auto_selected, resolve_ascend_eplb_communicator
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState, _get_pp_topology
 from vllm_ascend.distributed.eplb.placement import (
     ACTIVE_STATIC_CONTROLLER,
@@ -33,7 +34,6 @@ from vllm_ascend.distributed.eplb.placement import (
     verify_static_draft_bound,
 )
 from vllm_ascend.distributed.eplb.policy.factory import create_eplb_policy
-from vllm_ascend.patch.platform.patch_eplb import _clear_auto_selected, resolve_ascend_eplb_communicator
 from vllm_ascend.utils import vllm_version_is
 
 

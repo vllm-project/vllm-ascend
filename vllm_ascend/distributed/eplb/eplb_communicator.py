@@ -67,7 +67,7 @@ def _resolve_hixl_module() -> Any:
     """Return the official ``hixl`` Python package shipped with CANN.
 
     Ranks without it are degraded to torch_gloo by the group consensus in
-    ``patch_eplb`` before any HIXL session is built.
+    ``vllm_ascend.distributed.eplb.config`` before any HIXL session is built.
     """
     try:
         import hixl  # type: ignore[import-not-found]

@@ -13,22 +13,25 @@ from vllm.config import EPLBConfig, ParallelConfig, VllmConfig
 from vllm.config import parallel as parallel_module
 from vllm.distributed.eplb.eplb_communicator import EplbCommunicator
 from vllm.distributed.eplb.eplb_utils import CpuGpuEvent
-from vllm.platforms import current_platform
 from vllm.v1.executor.multiproc_executor import WorkerProc
 
 from tests.ut.distributed.eplb.test_hixl_communicator import _shared_models
 from vllm_ascend.ascend_config import EplbConfig
-from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
+from vllm_ascend.distributed.eplb import config as eplb_config_module
+from vllm_ascend.distributed.eplb import eplb_state as ascend_state_module
+from vllm_ascend.distributed.eplb.eplb_communicator import (
+    AscendGlooEplbCommunicator,
+    AscendHixlEplbCommunicator,
+)
+from vllm_ascend.distributed.eplb.eplb_state import (
+    AscendEplbModelState,
+    AscendEplbState,
+    _AscendAsyncLayerResult,
+)
+from vllm_ascend.distributed.eplb.policy import AscendEplbStats
 from vllm_ascend.ops.fused_moe.routed_experts import EplbExpertTensorList
 from vllm_ascend.patch.platform import patch_eplb
 from vllm_ascend.platform import NPUPlatform
-
-
-class _FakeNpuPlatform:
-    device_type = "npu"
-
-    def __getattr__(self, name):
-        return getattr(current_platform, name)
 
 
 @contextmanager
@@ -53,7 +56,7 @@ def test_parallel_and_vllm_config_keep_upstream_validation():
         patch("vllm.distributed.nixl_utils.is_nixl_available", return_value=False),
         # Stub the local probe: whether this container happens to ship a
         # usable hixl binding must not change the assertion.
-        patch.object(patch_eplb, "_probe_local_hixl_binding", return_value=("none", "stubbed")),
+        patch.object(eplb_config_module, "_probe_local_hixl_binding", return_value=("none", "stubbed")),
     ):
         parallel_config = ParallelConfig(
             tensor_parallel_size=2,
@@ -69,7 +72,7 @@ def test_parallel_and_vllm_config_keep_upstream_validation():
     assert vllm_config.parallel_config.eplb_config.communicator == "torch_gloo"
     assert getattr(
         vllm_config.parallel_config.eplb_config,
-        patch_eplb._AUTO_SELECTED_ATTRIBUTE,
+        eplb_config_module._AUTO_SELECTED_ATTRIBUTE,
         False,
     )
 
@@ -107,15 +110,17 @@ def _resolver_fixtures(communicator=None, auto_selected=False, additional_config
     parallel_config = MagicMock()
     parallel_config.eplb_config.communicator = communicator
     vllm_config = MagicMock()
-    vllm_config.additional_config = additional_config or {}
+    vllm_config.additional_config = additional_config if additional_config is not None else {}
     raw_eplb_config = vllm_config.additional_config.get("eplb_config", {})
-    ascend_eplb_config = EplbConfig(**raw_eplb_config) if raw_eplb_config else EplbConfig()
+    ascend_eplb_config = (
+        EplbConfig(**raw_eplb_config) if isinstance(raw_eplb_config, dict) and raw_eplb_config else EplbConfig()
+    )
     if auto_selected:
-        patch_eplb._mark_auto_selected(parallel_config.eplb_config)
+        eplb_config_module._mark_auto_selected(parallel_config.eplb_config)
     else:
         # MagicMock auto-creates truthy attributes on getattr; the marker
         # must be explicitly False to simulate "not auto-selected".
-        setattr(parallel_config.eplb_config, patch_eplb._AUTO_SELECTED_ATTRIBUTE, False)
+        setattr(parallel_config.eplb_config, eplb_config_module._AUTO_SELECTED_ATTRIBUTE, False)
     return parallel_config, ascend_eplb_config, vllm_config
 
 
@@ -125,10 +130,10 @@ def test_resolve_ascend_communicator_selects_hixl_when_group_agrees():
             communicator=provisional, auto_selected=True
         )
         with (
-            patch.object(patch_eplb, "_group_hixl_binding_consensus", return_value="official"),
-            patch("vllm_ascend.patch.platform.patch_eplb.get_current_vllm_config", return_value=vllm_config),
+            patch.object(eplb_config_module, "_group_hixl_binding_consensus", return_value="official"),
+            patch("vllm_ascend.distributed.eplb.config.get_current_vllm_config", return_value=vllm_config),
         ):
-            stair_config = patch_eplb.resolve_ascend_eplb_communicator(parallel_config, ascend_eplb_config)
+            stair_config = eplb_config_module.resolve_ascend_eplb_communicator(parallel_config, ascend_eplb_config)
 
         assert parallel_config.eplb_config.communicator == "hixl"
         assert stair_config is ascend_eplb_config.stair_config
@@ -142,10 +147,10 @@ def test_resolve_ascend_communicator_falls_back_to_gloo_and_clamps_unset_limits(
         additional_config={"eplb_config": {"stair_config": {"load_window_bins": 32}}},
     )
     with (
-        patch.object(patch_eplb, "_group_hixl_binding_consensus", return_value="none"),
-        patch("vllm_ascend.patch.platform.patch_eplb.get_current_vllm_config", return_value=vllm_config),
+        patch.object(eplb_config_module, "_group_hixl_binding_consensus", return_value="none"),
+        patch("vllm_ascend.distributed.eplb.config.get_current_vllm_config", return_value=vllm_config),
     ):
-        stair_config = patch_eplb.resolve_ascend_eplb_communicator(parallel_config, ascend_eplb_config)
+        stair_config = eplb_config_module.resolve_ascend_eplb_communicator(parallel_config, ascend_eplb_config)
 
     assert parallel_config.eplb_config.communicator == "torch_gloo"
     assert vllm_config.additional_config["eplb_config"]["stair_config"] == {
@@ -157,6 +162,26 @@ def test_resolve_ascend_communicator_falls_back_to_gloo_and_clamps_unset_limits(
     assert stair_config.load_window_bins == 32
 
 
+def test_resolve_ascend_communicator_handles_non_dict_eplb_config_on_gloo_fallback():
+    parallel_config, ascend_eplb_config, vllm_config = _resolver_fixtures(
+        communicator="hixl",
+        auto_selected=True,
+        additional_config={"eplb_config": None},
+    )
+    with (
+        patch.object(eplb_config_module, "_group_hixl_binding_consensus", return_value="none"),
+        patch("vllm_ascend.distributed.eplb.config.get_current_vllm_config", return_value=vllm_config),
+    ):
+        stair_config = eplb_config_module.resolve_ascend_eplb_communicator(parallel_config, ascend_eplb_config)
+
+    assert parallel_config.eplb_config.communicator == "torch_gloo"
+    assert vllm_config.additional_config["eplb_config"]["stair_config"] == {
+        "rank_transfer_limit": 1,
+        "cross_node_transfer_limit": 1,
+    }
+    assert (stair_config.rank_transfer_limit, stair_config.cross_node_transfer_limit) == (1, 1)
+
+
 def test_resolve_ascend_communicator_keeps_explicit_limits_on_gloo_fallback():
     parallel_config, ascend_eplb_config, vllm_config = _resolver_fixtures(
         communicator="hixl",
@@ -166,11 +191,11 @@ def test_resolve_ascend_communicator_keeps_explicit_limits_on_gloo_fallback():
         },
     )
     with (
-        patch.object(patch_eplb, "_group_hixl_binding_consensus", return_value="none"),
-        patch("vllm_ascend.patch.platform.patch_eplb.get_current_vllm_config", return_value=vllm_config),
-        patch.object(patch_eplb.logger, "warning") as warning,
+        patch.object(eplb_config_module, "_group_hixl_binding_consensus", return_value="none"),
+        patch("vllm_ascend.distributed.eplb.config.get_current_vllm_config", return_value=vllm_config),
+        patch.object(eplb_config_module.logger, "warning") as warning,
     ):
-        stair_config = patch_eplb.resolve_ascend_eplb_communicator(parallel_config, ascend_eplb_config)
+        stair_config = eplb_config_module.resolve_ascend_eplb_communicator(parallel_config, ascend_eplb_config)
 
     assert parallel_config.eplb_config.communicator == "torch_gloo"
     assert vllm_config.additional_config["eplb_config"]["stair_config"] == {
@@ -184,11 +209,11 @@ def test_resolve_ascend_communicator_keeps_explicit_limits_on_gloo_fallback():
 def test_resolve_ascend_communicator_skips_consensus_for_explicit_communicator():
     parallel_config, ascend_eplb_config, _ = _resolver_fixtures(communicator="hixl")
     with patch.object(
-        patch_eplb,
+        eplb_config_module,
         "_group_hixl_binding_consensus",
         side_effect=AssertionError("consensus must not run for an explicit communicator"),
     ):
-        stair_config = patch_eplb.resolve_ascend_eplb_communicator(parallel_config, ascend_eplb_config)
+        stair_config = eplb_config_module.resolve_ascend_eplb_communicator(parallel_config, ascend_eplb_config)
 
     assert parallel_config.eplb_config.communicator == "hixl"
     assert stair_config is ascend_eplb_config.stair_config
@@ -197,11 +222,11 @@ def test_resolve_ascend_communicator_skips_consensus_for_explicit_communicator()
 def test_group_hixl_binding_consensus_combines_rank_bindings(monkeypatch):
     def consensus_with_rank_bindings(bindings):
         monkeypatch.setattr(
-            patch_eplb,
+            eplb_config_module,
             "_probe_local_hixl_binding",
             lambda: (bindings[0], None if bindings[0] != "none" else "no hixl here"),
         )
-        ranks = [patch_eplb._BINDING_CONSENSUS_RANK[binding] for binding in bindings]
+        ranks = [eplb_config_module._BINDING_CONSENSUS_RANK[binding] for binding in bindings]
 
         def fake_all_reduce(flag, *, group, op):
             if op == torch.distributed.ReduceOp.MIN:
@@ -210,8 +235,8 @@ def test_group_hixl_binding_consensus_combines_rank_bindings(monkeypatch):
                 flag[0] = max(ranks)
 
         monkeypatch.setattr(torch.distributed, "all_reduce", fake_all_reduce)
-        monkeypatch.setattr(patch_eplb, "get_eplb_group", lambda: SimpleNamespace(cpu_group=MagicMock()))
-        return patch_eplb._group_hixl_binding_consensus()
+        monkeypatch.setattr(eplb_config_module, "get_eplb_group", lambda: SimpleNamespace(cpu_group=MagicMock()))
+        return eplb_config_module._group_hixl_binding_consensus()
 
     assert consensus_with_rank_bindings(["official", "official", "official"]) == "official"
     assert consensus_with_rank_bindings(["official", "none"]) == "none"
@@ -219,39 +244,35 @@ def test_group_hixl_binding_consensus_combines_rank_bindings(monkeypatch):
 
 def test_group_hixl_binding_consensus_degrades_when_probe_fails(monkeypatch):
     with _without_any_hixl_binding():
-        monkeypatch.setattr(patch_eplb, "get_eplb_group", lambda: SimpleNamespace(cpu_group=MagicMock()))
+        monkeypatch.setattr(eplb_config_module, "get_eplb_group", lambda: SimpleNamespace(cpu_group=MagicMock()))
         monkeypatch.setattr(torch.distributed, "all_reduce", lambda flag, *, group, op: flag.fill_(0))
-        assert patch_eplb._group_hixl_binding_consensus() == "none"
+        assert eplb_config_module._group_hixl_binding_consensus() == "none"
 
 
-def test_parallel_config_platform_patch_is_idempotent():
-    proxy = parallel_module.current_platform
-
+def test_parallel_config_platform_hook_is_idempotent():
     assert NPUPlatform.supports_eplb()
     config = SimpleNamespace(eplb_config=EPLBConfig(policy=None))
-    with patch.object(patch_eplb, "_probe_local_hixl_binding", return_value=("official", None)) as probe:
+    with patch.object(eplb_config_module, "_probe_local_hixl_binding", return_value=("official", None)) as probe:
         NPUPlatform.check_and_update_eplb_config(config)
         NPUPlatform.check_and_update_eplb_config(config)
     probe.assert_called_once_with()
     assert config.eplb_config.communicator == "hixl"
-    assert not isinstance(proxy, patch_eplb._CudaAlikeEplbPlatformProxy)
-
-    assert parallel_module.current_platform is proxy
 
 
-def test_communicator_factory_creates_ascend_gloo_communicator(monkeypatch):
+def test_create_model_communicator_creates_ascend_gloo_communicator(monkeypatch):
     communicator = object()
     gloo_cls = MagicMock(return_value=communicator)
-    monkeypatch.setattr(patch_eplb, "AscendGlooEplbCommunicator", gloo_cls)
+    monkeypatch.setattr(ascend_state_module, "AscendGlooEplbCommunicator", gloo_cls)
     coordinator = MagicMock()
     weights = [[object()]]
     buffer = [object()]
+    state = AscendEplbState.__new__(AscendEplbState)
+    state.parallel_config = SimpleNamespace(eplb_config=SimpleNamespace(communicator="torch_gloo"))
 
-    result = patch_eplb._eplb_communicator.create_eplb_communicator(
-        coordinator,
-        "torch_gloo",
-        weights,
+    result = state.create_model_communicator(
+        SimpleNamespace(expert_weights=weights),
         buffer,
+        coordinator,
     )
 
     assert result is communicator
@@ -262,19 +283,20 @@ def test_communicator_factory_creates_ascend_gloo_communicator(monkeypatch):
     )
 
 
-def test_communicator_factory_creates_ascend_hixl_communicator(monkeypatch):
+def test_create_model_communicator_creates_ascend_hixl_communicator(monkeypatch):
     communicator = object()
     hixl_cls = MagicMock(return_value=communicator)
-    monkeypatch.setattr(patch_eplb, "AscendHixlEplbCommunicator", hixl_cls)
+    monkeypatch.setattr(ascend_state_module, "AscendHixlEplbCommunicator", hixl_cls)
     coordinator = MagicMock()
     weights = [[object()]]
     buffer = [object()]
+    state = AscendEplbState.__new__(AscendEplbState)
+    state.parallel_config = SimpleNamespace(eplb_config=SimpleNamespace(communicator="hixl"))
 
-    result = patch_eplb._eplb_communicator.create_eplb_communicator(
-        coordinator,
-        "hixl",
-        weights,
+    result = state.create_model_communicator(
+        SimpleNamespace(expert_weights=weights),
         buffer,
+        coordinator,
     )
 
     assert result is communicator
@@ -285,47 +307,21 @@ def test_communicator_factory_creates_ascend_hixl_communicator(monkeypatch):
     )
 
 
-def test_communicator_factory_accepts_additive_parameters(monkeypatch):
-    communicator = object()
-    gloo_cls = MagicMock(return_value=communicator)
-    monkeypatch.setattr(patch_eplb, "AscendGlooEplbCommunicator", gloo_cls)
-
-    def original_factory(
-        group_coordinator,
-        backend,
-        expert_weights,
-        expert_buffer,
-        *,
-        transport_options=None,
-    ):
-        raise AssertionError("The upstream factory should not be called on Ascend.")
-
-    wrapped_factory = patch_eplb._wrap_communicator_factory(original_factory)
+def test_create_model_communicator_delegates_other_backends_to_upstream(monkeypatch):
+    upstream_comm = object()
+    upstream_hook = MagicMock(return_value=upstream_comm)
+    monkeypatch.setattr(ascend_state_module._eplb_state.EplbState, "create_model_communicator", upstream_hook)
     coordinator = MagicMock()
-    weights = [[object()]]
+    model = SimpleNamespace(expert_weights=[[object()]])
     buffer = [object()]
-    result = wrapped_factory(
-        group_coordinator=coordinator,
-        backend="torch_gloo",
-        expert_weights=weights,
-        expert_buffer=buffer,
-        transport_options={"mode": "future"},
-    )
+    prev = object()
+    state = AscendEplbState.__new__(AscendEplbState)
+    state.parallel_config = SimpleNamespace(eplb_config=SimpleNamespace(communicator="torch_nccl"))
 
-    assert result is communicator
-    gloo_cls.assert_called_once_with(
-        cpu_group=coordinator.cpu_group,
-        expert_buffer=buffer,
-        all_expert_weights=weights,
-    )
+    result = state.create_model_communicator(model, buffer, coordinator, prev_communicator=prev)
 
-
-def test_communicator_factory_requires_group_coordinator_parameter():
-    def original_factory(backend, expert_weights, expert_buffer):
-        raise AssertionError("The upstream factory should not be called on Ascend.")
-
-    with pytest.raises(RuntimeError, match="group_coordinator"):
-        patch_eplb._wrap_communicator_factory(original_factory)
+    assert result is upstream_comm
+    upstream_hook.assert_called_once_with(model, buffer, coordinator, prev_communicator=prev)
 
 
 def _explicit_target():
@@ -335,85 +331,105 @@ def _explicit_target():
     return target
 
 
-def test_async_rebalance_wrapper_stashes_explicit_target_on_communicator():
-    target = _explicit_target()
-    communicator = SimpleNamespace()
-    current_values = torch.ones((1, 2))
-    model_state = SimpleNamespace(
-        communicator=communicator,
-        eplb_stats=SimpleNamespace(global_expert_load_window=current_values),
-    )
-
-    def original_rebalance(model_state, eplb_state, physical_to_logical_map_cpu, stream):
-        return target
-
-    wrapped = patch_eplb._wrap_async_rebalance(original_rebalance)
-
-    assert wrapped(model_state, object(), torch.tensor([[0, 1]]), object()) is target
-    assert getattr(communicator, patch_eplb._EXPLICIT_TRANSFER_TARGET_ATTR) is target
-
-
-def test_async_rebalance_passes_current_prepared_stats_to_policy():
+def test_run_group_policy_rebalance_passes_cpu_stats_copy_to_policy():
     worker_stream = MagicMock()
     cpu_values = torch.tensor([[[1, 2]], [[3, 4]]])
     device_values = MagicMock()
     device_values.cpu.return_value = cpu_values
+    rank_node_ids = np.array([0, 1])
 
-    stats = SimpleNamespace(
+    eplb_stats = AscendEplbStats(
         global_expert_load_window=device_values,
         num_replicas=2,
         num_groups=1,
         num_nodes=2,
         num_gpus=2,
+        sample_counts=np.array([1, 3]),
+        last_committed_mean_ratios=np.array([1.2]),
+        rank_node_ids=rank_node_ids,
     )
-    model_state = SimpleNamespace(
-        communicator=SimpleNamespace(),
-        eplb_stats=stats,
-        _policy_load_stats=patch_eplb.PreparedLoadStats(device_values, np.array([1, 3])),
-        _last_committed_mean_ratios=np.array([1.2]),
-    )
+    model_state = SimpleNamespace(eplb_stats=eplb_stats)
     target = _explicit_target()
     policy = MagicMock()
     policy.rebalance_experts.return_value = target
-    rank_node_ids = np.array([0, 1])
-    eplb_state = SimpleNamespace(
-        policy=policy,
-        get_rank_node_ids=MagicMock(return_value=rank_node_ids),
-    )
-
-    def original_rebalance(
-        model_state,
-        eplb_state,
-        physical_to_logical_map_cpu,
-        cuda_stream,
-    ):
-        raise AssertionError("prepared statistics must bypass the legacy runner")
-
+    eplb_state = SimpleNamespace(policy=policy)
     physical_map = torch.tensor([[0, 1]])
-    result = patch_eplb._wrap_async_rebalance(original_rebalance)(
-        model_state,
-        eplb_state,
-        physical_map,
-        worker_stream,
-    )
+
+    result = patch_eplb._run_group_policy_rebalance(model_state, eplb_state, physical_map, worker_stream)
 
     assert result is target
     worker_stream.__enter__.assert_called_once_with()
     worker_stream.__exit__.assert_called_once()
-    np.testing.assert_array_equal(result.rank_node_ids, rank_node_ids)
-    planned_stats = policy.rebalance_experts.call_args.args[0]
-    assert isinstance(planned_stats, patch_eplb.PreparedLoadStats)
-    assert planned_stats.values is cpu_values
-    np.testing.assert_array_equal(planned_stats.sample_counts, [1, 3])
-    assert policy.rebalance_experts.call_args.args[1:] == (2, 1, 2, 2, physical_map)
-    np.testing.assert_array_equal(
-        policy.rebalance_experts.call_args.kwargs["last_committed_mean_ratios"],
-        [1.2],
+    passed_stats, passed_map = policy.rebalance_experts.call_args.args
+    assert isinstance(passed_stats, AscendEplbStats)
+    assert passed_stats.global_expert_load_window is cpu_values
+    assert eplb_stats.global_expert_load_window is device_values
+    np.testing.assert_array_equal(passed_stats.sample_counts, [1, 3])
+    np.testing.assert_array_equal(passed_stats.last_committed_mean_ratios, [1.2])
+    np.testing.assert_array_equal(passed_stats.rank_node_ids, rank_node_ids)
+    assert passed_map is physical_map
+
+
+def test_async_worker_dispatches_group_policy_directly_and_stashes_explicit_target(monkeypatch):
+    old_mapping = torch.tensor([[0, 1]])
+    target = _explicit_target()
+    communicator = MagicMock(spec=EplbCommunicator)
+    model_state = SimpleNamespace(
+        communicator=communicator,
+        physical_to_logical_map=old_mapping,
+        logical_to_physical_map=torch.empty((1, 2, 1), dtype=torch.int32),
+        model=SimpleNamespace(expert_weights=[[object()]]),
+        expert_buffer=[object()],
+        rebalanced=True,
+        pending_result=None,
+        eplb_stats=AscendEplbStats(
+            global_expert_load_window=torch.ones((1, 1, 2)),
+            num_replicas=2,
+            num_groups=1,
+            num_nodes=1,
+            num_gpus=2,
+        ),
     )
-    np.testing.assert_array_equal(
-        policy.rebalance_experts.call_args.kwargs["rank_node_ids"],
-        rank_node_ids,
+    policy = SimpleNamespace(uses_eplb_group=True, rebalance_experts=MagicMock(return_value=target))
+    cycles = iter([True, False])
+    stashed_during_transfer: list[object] = []
+
+    def transfer_layer(**kwargs):
+        stashed_during_transfer.append(getattr(kwargs["communicator"], patch_eplb._EXPLICIT_TRANSFER_TARGET_ATTR, None))
+        return object()
+
+    def consume_result(*, stream):
+        model_state.rebalanced = False
+        model_state.pending_result = None
+
+    monkeypatch.setattr(patch_eplb, "AscendEplbState", SimpleNamespace)
+    monkeypatch.setattr(
+        patch_eplb._async_worker,
+        "get_eplb_group",
+        lambda: SimpleNamespace(device_group=MagicMock(), cpu_group=MagicMock(size=lambda: 1)),
     )
+    monkeypatch.setattr(
+        patch_eplb._async_worker,
+        "run_rebalance_experts",
+        MagicMock(side_effect=AssertionError("group-collective policies must bypass EplbPolicyProcess")),
+    )
+    monkeypatch.setattr(patch_eplb._async_worker, "CpuGpuEvent", lambda: SimpleNamespace(wait=consume_result))
+    monkeypatch.setattr(patch_eplb._async_worker, "transfer_layer", transfer_layer)
+    monkeypatch.setattr(patch_eplb.torch.distributed, "all_reduce", MagicMock())
+    state = SimpleNamespace(
+        policy=policy,
+        wait_for_rearrangement=lambda stream: next(cycles),
+        model_states={"model": model_state},
+        _hixl_session=None,
+    )
+
+    def original_worker(state, cuda_stream, is_profile=False):
+        raise AssertionError("Ascend state must use the patched worker")
+
+    patch_eplb._wrap_async_worker(original_worker)(state=state, cuda_stream=MagicMock())
+
+    policy.rebalance_experts.assert_called_once()
+    assert stashed_during_transfer == [target]
 
 
 def test_async_transfer_wrapper_executes_explicit_sources(monkeypatch):
@@ -556,7 +572,7 @@ def _mixed_layout_communicator():
         [EplbExpertTensorList([torch.ones(2, 4, dtype=torch.int8) for _ in range(2)])],
     ]
     shared = [torch.empty_like(view) for view in layers[0]]
-    communicator = patch_eplb.AscendGlooEplbCommunicator(
+    communicator = AscendGlooEplbCommunicator(
         cpu_group=MagicMock(),
         expert_buffer=shared,
         all_expert_weights=layers,
@@ -881,12 +897,47 @@ def test_hixl_async_failure_outside_execute_exits_rpc_and_retains_shared_storage
     assert not engine.deregistered and not engine.finalized
 
 
+def _workspace_model_state(
+    *,
+    pending_result,
+    communicator=None,
+    layers=None,
+    expert_buffer=None,
+    num_layers=3,
+    num_physical=2,
+    model_name="model",
+    extra=None,
+):
+    """Build a minimal AscendEplbModelState for workspace commit unit tests."""
+    if layers is None:
+        layers = [[object()] for _ in range(num_layers)]
+    state = AscendEplbModelState.__new__(AscendEplbModelState)
+    state.pending_result = pending_result
+    state.rebalanced = True
+    state.communicator = communicator
+    state.model = SimpleNamespace(
+        expert_weights=layers,
+        moe_layers=[SimpleNamespace(eplb_state=None) for _ in range(len(layers))],
+        num_moe_layers=len(layers),
+    )
+    state.model_name = model_name
+    state.expert_buffer = expert_buffer if expert_buffer is not None else [object()]
+    state.physical_to_logical_map = torch.zeros((len(layers), num_physical), dtype=torch.int32)
+    state.logical_to_physical_map = torch.zeros((len(layers), num_physical, 1), dtype=torch.int32)
+    state.logical_replica_count = torch.zeros((len(layers), num_physical), dtype=torch.int32)
+    state.num_committed_layers = 0
+    state._last_committed_mean_ratios = np.full(len(layers), np.nan)
+    for key, value in (extra or {}).items():
+        setattr(state, key, value)
+    return state
+
+
 def test_async_noop_result_finishes_without_moving_weights(monkeypatch):
     move_from_buffer = MagicMock()
-    monkeypatch.setattr(patch_eplb._eplb_state, "move_from_buffer", move_from_buffer)
+    monkeypatch.setattr(ascend_state_module._eplb_state, "move_from_buffer", move_from_buffer)
     consumed_event = MagicMock()
-    model_state = SimpleNamespace(
-        pending_result=patch_eplb._AscendAsyncLayerResult(
+    model_state = _workspace_model_state(
+        pending_result=_AscendAsyncLayerResult(
             layer_idx=None,
             new_physical_to_logical_map=None,
             new_logical_to_physical_map=None,
@@ -895,10 +946,9 @@ def test_async_noop_result_finishes_without_moving_weights(monkeypatch):
             consumed_event=consumed_event,
             is_last_result=True,
         ),
-        rebalanced=True,
     )
 
-    patch_eplb._move_changed_layer_to_workspace(model_state, 0)
+    model_state._move_to_workspace(0)
 
     assert not model_state.rebalanced
     assert model_state.pending_result is None
@@ -909,8 +959,8 @@ def test_async_noop_result_finishes_without_moving_weights(monkeypatch):
 def test_async_workspace_moves_a_layer_out_of_the_buffer_of_its_layout(monkeypatch):
     """The staged experts are copied back out of the buffer they were received into."""
     communicator, layers, shared = _mixed_layout_communicator()
-    model_state = SimpleNamespace(
-        pending_result=patch_eplb._AscendAsyncLayerResult(
+    model_state = _workspace_model_state(
+        pending_result=_AscendAsyncLayerResult(
             layer_idx=1,
             new_physical_to_logical_map=torch.tensor([1, 0]),
             new_logical_to_physical_map=torch.tensor([[1], [0]]),
@@ -919,21 +969,18 @@ def test_async_workspace_moves_a_layer_out_of_the_buffer_of_its_layout(monkeypat
             consumed_event=MagicMock(),
             is_last_result=True,
         ),
-        rebalanced=True,
         communicator=communicator,
-        model=SimpleNamespace(expert_weights=layers),
+        layers=layers,
         expert_buffer=shared,
-        physical_to_logical_map=torch.zeros((3, 2), dtype=torch.int32),
-        logical_to_physical_map=torch.zeros((3, 2, 1), dtype=torch.int32),
-        logical_replica_count=torch.zeros((3, 2), dtype=torch.int32),
     )
     move_from_buffer = MagicMock()
-    monkeypatch.setattr(patch_eplb._eplb_state, "move_from_buffer", move_from_buffer)
+    monkeypatch.setattr(ascend_state_module._eplb_state, "move_from_buffer", move_from_buffer)
 
-    patch_eplb._move_changed_layer_to_workspace(model_state, 0)
+    model_state._move_to_workspace(0)
 
     assert move_from_buffer.call_args.kwargs["expert_weights"] is layers[1]
     assert move_from_buffer.call_args.kwargs["expert_weights_buffers"] is communicator.expert_buffer_for_layer(1)
+    assert model_state.num_committed_layers == 2
 
 
 def test_async_workspace_copies_a_packed_layer_out_of_its_own_buffer():
@@ -942,8 +989,8 @@ def test_async_workspace_copies_a_packed_layer_out_of_its_own_buffer():
     for view in communicator.expert_buffer_for_layer(1):
         for tensor in view:
             tensor.fill_(7)
-    model_state = SimpleNamespace(
-        pending_result=patch_eplb._AscendAsyncLayerResult(
+    model_state = _workspace_model_state(
+        pending_result=_AscendAsyncLayerResult(
             layer_idx=1,
             new_physical_to_logical_map=torch.tensor([1, 0]),
             new_logical_to_physical_map=torch.tensor([[1], [0]]),
@@ -959,16 +1006,12 @@ def test_async_workspace_copies_a_packed_layer_out_of_its_own_buffer():
             consumed_event=MagicMock(),
             is_last_result=True,
         ),
-        rebalanced=True,
         communicator=communicator,
-        model=SimpleNamespace(expert_weights=layers),
+        layers=layers,
         expert_buffer=shared,
-        physical_to_logical_map=torch.zeros((3, 2), dtype=torch.int32),
-        logical_to_physical_map=torch.zeros((3, 2, 1), dtype=torch.int32),
-        logical_replica_count=torch.zeros((3, 2), dtype=torch.int32),
     )
 
-    patch_eplb._move_changed_layer_to_workspace(model_state, 0)
+    model_state._move_to_workspace(0)
 
     assert all(torch.equal(tensor, torch.full_like(tensor, 7)) for view in layers[1] for tensor in view)
     assert all(torch.equal(tensor, torch.ones_like(tensor)) for view in layers[0] for tensor in view)
@@ -978,8 +1021,8 @@ def test_async_workspace_keeps_the_shared_buffer_for_upstream_communicators(monk
     """A communicator without per-layout buffers keeps using the shared one, as upstream does."""
     shared = [object()]
     layers = [[object()] for _ in range(3)]
-    model_state = SimpleNamespace(
-        pending_result=patch_eplb._AscendAsyncLayerResult(
+    model_state = _workspace_model_state(
+        pending_result=_AscendAsyncLayerResult(
             layer_idx=1,
             new_physical_to_logical_map=torch.tensor([1, 0]),
             new_logical_to_physical_map=torch.tensor([[1], [0]]),
@@ -988,18 +1031,14 @@ def test_async_workspace_keeps_the_shared_buffer_for_upstream_communicators(monk
             consumed_event=MagicMock(),
             is_last_result=True,
         ),
-        rebalanced=True,
         communicator=MagicMock(spec=EplbCommunicator),
-        model=SimpleNamespace(expert_weights=layers),
+        layers=layers,
         expert_buffer=shared,
-        physical_to_logical_map=torch.zeros((3, 2), dtype=torch.int32),
-        logical_to_physical_map=torch.zeros((3, 2, 1), dtype=torch.int32),
-        logical_replica_count=torch.zeros((3, 2), dtype=torch.int32),
     )
     move_from_buffer = MagicMock()
-    monkeypatch.setattr(patch_eplb._eplb_state, "move_from_buffer", move_from_buffer)
+    monkeypatch.setattr(ascend_state_module._eplb_state, "move_from_buffer", move_from_buffer)
 
-    patch_eplb._move_changed_layer_to_workspace(model_state, 0)
+    model_state._move_to_workspace(0)
 
     assert move_from_buffer.call_args.kwargs["expert_weights_buffers"] is shared
 
@@ -1007,23 +1046,21 @@ def test_async_workspace_keeps_the_shared_buffer_for_upstream_communicators(monk
 def test_receive_buffer_for_layer_falls_back_to_the_shared_buffer():
     shared = [object()]
     upstream_state = SimpleNamespace(communicator=MagicMock(spec=EplbCommunicator), expert_buffer=shared)
-    assert patch_eplb._receive_buffer_for_layer(upstream_state, 0) is shared
+    assert ascend_state_module._receive_buffer_for_layer(upstream_state, 0) is shared
 
     per_layer = [object()]
     ascend_state = SimpleNamespace(communicator=SimpleNamespace(expert_buffer_for_layer=lambda _layer_idx: per_layer))
-    assert patch_eplb._receive_buffer_for_layer(ascend_state, 0) is per_layer
+    assert ascend_state_module._receive_buffer_for_layer(ascend_state, 0) is per_layer
 
 
 def test_receive_buffer_for_layer_refuses_an_ascend_communicator_without_layer_buffers():
     """An Ascend communicator must not silently share one buffer between layouts."""
-    from vllm_ascend.distributed.eplb.eplb_communicator import AscendGlooEplbCommunicator
-
     communicator = MagicMock(spec=[])
     communicator.__class__ = AscendGlooEplbCommunicator
     state = SimpleNamespace(communicator=communicator, expert_buffer=[object()])
 
     with pytest.raises(RuntimeError, match="must implement expert_buffer_for_layer"):
-        patch_eplb._receive_buffer_for_layer(state, 0)
+        ascend_state_module._receive_buffer_for_layer(state, 0)
 
 
 @pytest.mark.parametrize(("layer_idx", "is_last_layer"), [(2, False), (3, True)])
@@ -1036,40 +1073,37 @@ def test_async_workspace_refreshes_layer_and_clears_target_after_last(monkeypatc
     target.changed_layer_count = 1
     target.rank_node_ids = np.array([0, 1])
     consumed_event = MagicMock()
-    consumed_event.record.side_effect = lambda _stream=None: call_order.append("ack")
-    pending_result = SimpleNamespace(
+    consumed_event.record.side_effect = lambda: call_order.append("ack")
+    pending_result = _AscendAsyncLayerResult(
         layer_idx=layer_idx,
         new_physical_to_logical_map=torch.tensor([1, 0]),
+        new_logical_to_physical_map=torch.tensor([[1], [0]]),
+        new_logical_replica_count=torch.tensor([1, 1]),
         transfer_metadata=object(),
         consumed_event=consumed_event,
+        is_last_result=is_last_layer,
     )
-    model_state = SimpleNamespace(
+    model_state = _workspace_model_state(
         pending_result=pending_result,
-        rebalanced=True,
         communicator=SimpleNamespace(**{patch_eplb._EXPLICIT_TRANSFER_TARGET_ATTR: target}),
-        model=SimpleNamespace(num_moe_layers=4),
-        model_name="model",
-        _last_committed_mean_ratios=np.full(4, np.nan),
-        _placement_export_map=torch.zeros((4, 2), dtype=torch.int64),
-        _on_placement_layer_committed=lambda: call_order.append("mark_committed"),
+        num_layers=4,
+        extra={
+            "_placement_export_map": torch.zeros((4, 2), dtype=torch.int64),
+            "_on_placement_layer_committed": lambda: call_order.append("mark_committed"),
+        },
+    )
+    monkeypatch.setattr(
+        ascend_state_module._eplb_state,
+        "move_from_buffer",
+        MagicMock(side_effect=lambda **_kwargs: call_order.append("move")),
     )
     refresh = MagicMock(side_effect=lambda *_args: call_order.append("refresh"))
-    monkeypatch.setattr(patch_eplb, "refresh_model_routing_tables", refresh)
+    monkeypatch.setattr(ascend_state_module, "refresh_model_routing_tables", refresh)
     log_info = MagicMock()
-    monkeypatch.setattr(patch_eplb.logger, "info", log_info)
+    monkeypatch.setattr(ascend_state_module.logger, "info", log_info)
 
-    def original_move(model_state, ep_rank, *, future_option=None):
-        assert ep_rank == 0
-        assert future_option == "future"
-        call_order.append("move")
-        model_state.pending_result.consumed_event.record()
-        model_state.pending_result = None
-        return "moved"
+    model_state._move_to_workspace(0)
 
-    wrapped_move = patch_eplb._wrap_move_to_workspace(original_move)
-    result = wrapped_move(model_state, 0, future_option="future")
-
-    assert result == "moved"
     refresh.assert_called_once_with(model_state, layer_idx)
     assert model_state._last_committed_mean_ratios[layer_idx] == 1.2
     assert model_state._placement_export_map[layer_idx].tolist() == [1, 0]
@@ -1080,7 +1114,7 @@ def test_async_workspace_refreshes_layer_and_clears_target_after_last(monkeypatc
 
 def test_hixl_workspace_logs_background_transfer_span(monkeypatch):
     call_order: list[str] = []
-    communicator = object.__new__(patch_eplb.AscendHixlEplbCommunicator)
+    communicator = object.__new__(AscendHixlEplbCommunicator)
     communicator._eplb_hixl_phase_timings = [
         SimpleNamespace(
             launch_ms=1.0,
@@ -1093,8 +1127,8 @@ def test_hixl_workspace_logs_background_transfer_span(monkeypatch):
     expert_buffer = [object()]
     communicator._expert_buffers_by_layer = [expert_buffer]
     consumed_event = MagicMock()
-    model_state = SimpleNamespace(
-        pending_result=patch_eplb._AscendAsyncLayerResult(
+    model_state = _workspace_model_state(
+        pending_result=_AscendAsyncLayerResult(
             layer_idx=0,
             new_physical_to_logical_map=torch.tensor([0]),
             new_logical_to_physical_map=torch.tensor([[0]]),
@@ -1103,37 +1137,34 @@ def test_hixl_workspace_logs_background_transfer_span(monkeypatch):
             consumed_event=consumed_event,
             is_last_result=True,
         ),
-        rebalanced=True,
         communicator=communicator,
-        model=SimpleNamespace(num_moe_layers=1, expert_weights=[[object()]]),
+        num_layers=1,
+        num_physical=1,
         expert_buffer=expert_buffer,
-        physical_to_logical_map=torch.full((1, 1), -1, dtype=torch.int32),
-        logical_to_physical_map=torch.full((1, 1, 1), -1, dtype=torch.int32),
-        logical_replica_count=torch.zeros((1, 1), dtype=torch.int32),
-        model_name="model",
-        _eplb_migration_span_steps=7,
-        _eplb_migration_deferred_steps=2,
-        _eplb_foreground_wait_ms=0.25,
+        extra={
+            "_eplb_migration_span_steps": 7,
+            "_eplb_migration_deferred_steps": 2,
+            "_eplb_foreground_wait_ms": 0.25,
+        },
     )
+    model_state.physical_to_logical_map.fill_(-1)
+    model_state.logical_to_physical_map.fill_(-1)
     monkeypatch.setattr(
-        patch_eplb._eplb_state,
+        ascend_state_module._eplb_state,
         "move_from_buffer",
         MagicMock(side_effect=lambda **_kwargs: call_order.append("move")),
     )
-    monkeypatch.setattr(patch_eplb, "refresh_model_routing_tables", MagicMock())
+    monkeypatch.setattr(ascend_state_module, "refresh_model_routing_tables", MagicMock())
     log_info = MagicMock()
-    monkeypatch.setattr(patch_eplb.logger, "info", log_info)
+    monkeypatch.setattr(ascend_state_module.logger, "info", log_info)
 
-    def original_move(model_state, ep_rank):
-        raise AssertionError("Ascend results must use the patched move path")
-
-    patch_eplb._wrap_move_to_workspace(original_move)(model_state, 0)
+    model_state._move_to_workspace(0)
 
     assert call_order == ["move"]
     assert model_state.physical_to_logical_map.tolist() == [[0]]
     assert model_state.logical_to_physical_map.tolist() == [[[0]]]
     assert model_state.logical_replica_count.tolist() == [[1]]
-    consumed_event.record.assert_called_once_with(None)
+    consumed_event.record.assert_called_once_with()
     assert "_eplb_hixl_phase_timings" not in communicator.__dict__
     assert not hasattr(model_state, "_eplb_migration_span_steps")
     assert not hasattr(model_state, "_eplb_migration_deferred_steps")
@@ -1146,31 +1177,30 @@ def test_hixl_workspace_logs_background_transfer_span(monkeypatch):
 def test_async_workspace_refresh_failure_keeps_target_and_defers_ack(monkeypatch):
     target = _explicit_target()
     consumed_event = MagicMock()
-    pending_result = SimpleNamespace(
+    pending_result = _AscendAsyncLayerResult(
         layer_idx=0,
+        new_physical_to_logical_map=torch.tensor([1, 0]),
+        new_logical_to_physical_map=torch.tensor([[1], [0]]),
+        new_logical_replica_count=torch.tensor([1, 1]),
         transfer_metadata=object(),
         consumed_event=consumed_event,
+        is_last_result=True,
     )
     communicator = SimpleNamespace(**{patch_eplb._EXPLICIT_TRANSFER_TARGET_ATTR: target})
-    model_state = SimpleNamespace(
+    model_state = _workspace_model_state(
         pending_result=pending_result,
         communicator=communicator,
-        model=SimpleNamespace(num_moe_layers=1),
-        model_name="model",
+        num_layers=1,
     )
+    monkeypatch.setattr(ascend_state_module._eplb_state, "move_from_buffer", MagicMock())
     monkeypatch.setattr(
-        patch_eplb,
+        ascend_state_module,
         "refresh_model_routing_tables",
         MagicMock(side_effect=RuntimeError("refresh failed")),
     )
 
-    def original_move(model_state, ep_rank):
-        model_state.pending_result.consumed_event.record()
-        model_state.pending_result = None
-
-    wrapped_move = patch_eplb._wrap_move_to_workspace(original_move)
     with pytest.raises(RuntimeError, match="refresh failed"):
-        wrapped_move(model_state, 0)
+        model_state._move_to_workspace(0)
 
     assert getattr(communicator, patch_eplb._EXPLICIT_TRANSFER_TARGET_ATTR) is target
     consumed_event.record.assert_not_called()
