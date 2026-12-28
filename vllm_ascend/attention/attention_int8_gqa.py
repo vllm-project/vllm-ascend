@@ -45,7 +45,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence im
     attention_transfer_window,
 )
 from vllm_ascend.ops.triton.qfa_kv_scatter import _is_pow2
-from vllm_ascend.worker.utils import make_page_strided_cache_view
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import AttentionSpec
@@ -57,28 +56,17 @@ QFA_MASK_CAUSAL = 3
 QFA_INT8_NZ_DIM_FRAG = 32
 
 
-def qfa_int8_packet_section_sizes(num_kv_heads: int, block_size: int, head_dim: int) -> tuple[int, int, int]:
-    """Element counts per paged packet in physical order: K, K_descale, V.
-
-    K/V payloads live in the operator's PA_NZ 5-D shape
-    ``(Bn, N, D//32, Bs, 32)``; the K descale is a ``(Bn, N, Bs)`` FP32
-    section. All three are strided views over one raw allocation per layer.
-    """
+def _validate_qfa_int8_packet(head_dim: int, block_size: int) -> None:
     if head_dim % QFA_INT8_NZ_DIM_FRAG:
         raise ValueError(f"QFA INT8 packet requires head_dim divisible by {QFA_INT8_NZ_DIM_FRAG}, got {head_dim}.")
     if block_size <= 0:
         raise ValueError("QFA INT8 packet requires a positive block size.")
-    kv_elems = num_kv_heads * block_size * head_dim
-    kd_elems = num_kv_heads * block_size
-    return kv_elems, kd_elems, kv_elems
 
 
 def qfa_int8_page_size_bytes(num_kv_heads: int, block_size: int, head_dim: int) -> int:
-    """Bytes per paged packet: K + V INT8 payloads plus the FP32 K descale."""
-
-    k_elems, kd_elems, v_elems = qfa_int8_packet_section_sizes(num_kv_heads, block_size, head_dim)
-    # INT8 payload = 1 byte/elem; FP32 descale = 4 bytes/elem.
-    return k_elems + v_elems + 4 * kd_elems
+    """Each token and head stores INT8 K and V plus one FP32 K descale."""
+    _validate_qfa_int8_packet(head_dim, block_size)
+    return num_kv_heads * block_size * (2 * head_dim + 4)
 
 
 def qfa_int8_cache_spec(spec: "AttentionSpec") -> "AttentionSpec":
@@ -108,57 +96,15 @@ def qfa_int8_cache_spec(spec: "AttentionSpec") -> "AttentionSpec":
     return replace(spec, dtype=torch.int8, state_content_bytes=content_bytes)
 
 
-def qfa_int8_packet_shapes(
+def qfa_int8_packet_shapes_and_dtypes(
     num_kernel_blocks: int, num_kv_heads: int, head_dim: int, block_size: int
-) -> KVCacheRuntimeShapes:
+) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+    """Describe PA_NZ components in physical packet order (K, K_descale, V)."""
+    _validate_qfa_int8_packet(head_dim, block_size)
     nz_shape = (num_kernel_blocks, num_kv_heads, head_dim // QFA_INT8_NZ_DIM_FRAG, block_size, QFA_INT8_NZ_DIM_FRAG)
+    # MooncakeConnectorV2 expects three dimensions per block for HND dispatch.
     descale_shape = (num_kernel_blocks, num_kv_heads, block_size, 1)
-    return nz_shape, descale_shape, nz_shape
-
-
-def qfa_int8_paged_cache_views(
-    raw_tensor: torch.Tensor,
-    num_kernel_blocks: int,
-    num_kv_heads: int,
-    head_dim: int,
-    block_size: int,
-    *,
-    page_stride_bytes: int | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Three strided views over one raw INT8 allocation, PA_NZ contract.
-
-    Returns ``(k_nz, k_descale, v_nz)``:
-    - ``k_nz``/``v_nz``: ``(Bn, N, D//32, Bs, 32)`` INT8 (QFA layout_kv PA_NZ)
-    - ``k_descale``: ``(Bn, N, Bs, 1)`` FP32 (trailing singleton keeps the
-      per-block shape 3-D for MooncakeConnectorV2's standard HND dispatch)
-    """
-    if raw_tensor.ndim != 1 or raw_tensor.dtype != torch.int8 or raw_tensor.stride(0) != 1:
-        raise ValueError("QFA INT8 raw cache must be a contiguous 1-D int8 view.")
-    if num_kernel_blocks <= 0:
-        raise ValueError("QFA INT8 cache requires at least one kernel block.")
-
-    k_elems, kd_elems, v_elems = qfa_int8_packet_section_sizes(num_kv_heads, block_size, head_dim)
-    payload_bytes = k_elems + 4 * kd_elems + v_elems
-    pitch = payload_bytes if page_stride_bytes is None else page_stride_bytes
-    if pitch < payload_bytes or raw_tensor.numel() < num_kernel_blocks * pitch:
-        raise ValueError("QFA INT8 raw cache or physical page pitch is smaller than the packet.")
-    # FP32 section alignment: k_elems is a multiple of head_dim (>=32), and the
-    # pitch is a sum of 4-byte-multiple sections, so both divide by 4 exactly.
-    if k_elems % 4 or pitch % 4:
-        raise ValueError("QFA INT8 packet sections must be 4-byte aligned for the FP32 descale view.")
-    # The raw cache can be a narrow view into a bigger group-packed storage
-    # (vLLM #51718 packs all group layers into one tensor), so the base offset
-    # may be nonzero; the FP32 descale view needs it 4-byte aligned.
-    base_offset = raw_tensor.storage_offset()
-    if base_offset % 4:
-        raise ValueError("QFA INT8 raw cache base offset must be 4-byte aligned for the FP32 descale view.")
-
-    k_shape, kd_shape, v_shape = qfa_int8_packet_shapes(num_kernel_blocks, num_kv_heads, head_dim, block_size)
-    return (
-        make_page_strided_cache_view(raw_tensor, k_shape, torch.int8, pitch, 0),
-        make_page_strided_cache_view(raw_tensor, kd_shape, torch.float32, pitch, k_elems),
-        make_page_strided_cache_view(raw_tensor, v_shape, torch.int8, pitch, k_elems + 4 * kd_elems),
-    )
+    return (nz_shape, descale_shape, nz_shape), (torch.int8, torch.float32, torch.int8)
 
 
 class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
@@ -169,8 +115,7 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
     precedent). Structure mirrors the C8-MXFP backend with INT8 semantics:
 
     - Cache: one raw INT8 allocation per layer, packet-packed
-      ``[K(PA_NZ) | K_descale(FP32, (Bn,N,Bs)) | V(PA_NZ)]`` built by
-      :func:`qfa_int8_paged_cache_views`.
+      ``[K(PA_NZ) | K_descale(FP32, (Bn,N,Bs,1)) | V(PA_NZ)]``.
     - Write path (reshape_and_cache): Q/K per-token-head dynamic
       quantization (``npu_dynamic_quant``), V static per-head
       (layer.v_cache_scale, the fa_v.scale calibration channel), scattered

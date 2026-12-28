@@ -53,6 +53,7 @@ from vllm_ascend.attention.utils import (
     get_tq_packed_bytes,
     has_requests_to_run_as_prefill,
     is_pcp_enabled,
+    mark_fused_preprocess_lora_unsupported,
     maybe_save_kv_layer_to_connector,
     notify_kv_cache_written,
     split_decodes_and_prefills,
@@ -316,6 +317,17 @@ def sparse_mla(
             attention_mode=2,
             return_softmax_lse=return_lse,
         )
+    # The kernel writes only the actual query rows. Rows past
+    # ``num_actual_tokens`` (graph padding / empty shard) keep allocator residue
+    # and can be NaN. Mask from ``smla_valid_mask`` (built from
+    # ``num_actual_tokens`` in ``SparseMLAMetadataState.prepare``) rather than
+    # ``query_start_loc[-1]``: under FULL-graph replay ``query_start_loc`` is
+    # padded up to the capture size, so ``query_start_loc[-1] == query.shape[0]``
+    # would make the mask a no-op. Applied once so both the ``return_lse`` and
+    # plain returns get a clean tail; the DCP branch below keeps its own mask.
+    if not dcp:
+        # In place so the plain return still hands back the kernel buffer.
+        result[0].masked_fill_(~metadata.smla_valid_mask[: query.shape[0]].unsqueeze(-1), 0)
     if return_lse:
         has_local_keys = (indices >= 0).any(dim=-1, keepdim=True)
         if dcp or metadata.smla_metadata is not None:
@@ -373,12 +385,13 @@ class SparseMLAMetadataState:
             max_num_reqs *= 2
         table_rows = max([max_num_reqs + 1, *capture_sizes])
         self.block_table_buffer = torch.empty(table_rows, table_width, dtype=torch.int32, device=device)
-        self.valid_mask_buffer = None
-        if self.use_smla or dcp_size > 1:
-            # Captured DCP padding rows can still contain valid-looking sparse indices.
-            self.valid_mask_buffer = torch.empty(
-                (vllm_config.scheduler_config.max_num_batched_tokens, 1), dtype=torch.bool, device=device
-            )
+        # Every SFA path masks the graph-padding tail from ``num_actual_tokens``
+        # (see ``sparse_mla``), so the valid-mask buffer is always allocated, not
+        # only for SMLA / DCP. Captured padding rows can still contain
+        # valid-looking sparse indices, so the mask is built on every forward.
+        self.valid_mask_buffer = torch.empty(
+            (vllm_config.scheduler_config.max_num_batched_tokens, 1), dtype=torch.bool, device=device
+        )
         if self.use_smla:
             config = vllm_config.model_config.hf_text_config
             self.num_heads = (
@@ -423,15 +436,14 @@ class SparseMLAMetadataState:
             torch.div(expanded[:, :: self.table_stride], self.table_stride, rounding_mode="floor", out=table)
         metadata.block_table = table
         metadata.block_size = self.block_size
-        if self.valid_mask_buffer is not None:
-            positions = metadata.positions
-            if positions.numel() > self.valid_mask_buffer.shape[0]:
-                raise ValueError("Sparse MLA token count exceeds its persistent top-k buffer.")
-            mask = self.valid_mask_buffer[: positions.numel()]
-            mask.fill_(True)
-            if metadata.num_actual_tokens < positions.numel():
-                mask[metadata.num_actual_tokens :].zero_()
-            metadata.smla_valid_mask = mask
+        positions = metadata.positions
+        if positions.numel() > self.valid_mask_buffer.shape[0]:
+            raise ValueError("Sparse MLA token count exceeds its persistent top-k buffer.")
+        mask = self.valid_mask_buffer[: positions.numel()]
+        mask.fill_(True)
+        if metadata.num_actual_tokens < positions.numel():
+            mask[metadata.num_actual_tokens :].zero_()
+        metadata.smla_valid_mask = mask
         if self.use_smla:
             metadata.smla_topk_length = self.length_buffer[: metadata.positions.numel()]
             metadata.smla_metadata = self.metadata_buffer
@@ -1245,6 +1257,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         return getattr(getattr(layer, "quant_method", None), "quant_method", None)
 
     def _resolve_preprocess_type(self, act_dtype: torch.dtype) -> PreprocessType:
+        mark_fused_preprocess_lora_unsupported(self, None, indexer_wq_b=getattr(self.indexer, "wq_b", None))
         quant_method = self._get_layer_quant_method(self.fused_qkv_a_proj)
         self._quant_type = type(quant_method) if quant_method is not None else None
 
@@ -1283,6 +1296,13 @@ class AscendSFAImpl(MLAAttentionImpl):
             return False
         self._nope_native_indexer_query = (
             self.qk_rope_head_dim == 0 and self.has_indexer and not hasattr(self.indexer.wq_b, "weight_scale")
+        )
+        # Quantized indexer queries read wq_b.weight directly in npu_quant_matmul.
+        # NoPE's native BF16 query still calls the projection module.
+        mark_fused_preprocess_lora_unsupported(
+            self,
+            "SFA PROLOG_V3",
+            indexer_wq_b=self.indexer.wq_b if self.has_indexer and not self._nope_native_indexer_query else None,
         )
         self._process_weights_for_fused_prolog_v3()
         return True

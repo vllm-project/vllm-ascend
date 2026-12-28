@@ -34,7 +34,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout im
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import get_bulk_by_memory_location
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
 from vllm_ascend.hisparse.binding import prepare_hisparse_cache_views
-from vllm_ascend.utils import vllm_version_is
 
 SLAB_ALIGNMENT = 2 * 1024 * 1024
 
@@ -71,10 +70,11 @@ def test_hisparse_pool_keys_track_checkpoint_identity():
 
     original = key()
     assert original.startswith("hisparse-ascendstore-v1:")
+    plain_cache = KVCacheConfig(2, [], [])
     for model, revision in [("team-b/glm", "v1"), ("team-a/glm", "v2")]:
         config.model_config = _checkpoint(model, revision)
         assert key() != original
-        assert build_pool_key_namespace(config, None, 1, 128) == "glm"
+        assert build_pool_key_namespace(config, plain_cache, 1, 128) == "glm"
 
     # Object-store staging directories and public serving aliases can change on each rank or restart.
     config.model_config = _checkpoint("/tmp/worker-1", "v1", model_weights="s3://weights/glm")
@@ -185,7 +185,7 @@ def test_hisparse_pool_keys_track_effective_model_config(model_role, config_attr
     config_values[field] = override
 
     assert build_pool_key_namespace(config, cache, 1, 128) != before
-    assert build_pool_key_namespace(config, None, 1, 128) == "glm"
+    assert build_pool_key_namespace(config, KVCacheConfig(2, [], []), 1, 128) == "glm"
 
 
 def test_hisparse_pool_keys_ignore_hf_config_metadata_and_field_order():
@@ -514,10 +514,7 @@ def test_buffer_descriptor_rejects_invalid_geometry(overrides, message):
 
 def test_register_hisparse_views_requires_sized_host_pool():
     spec = AscendMLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
-    if vllm_version_is("0.35.0"):
-        from vllm.v1.core.single_type_kv_cache_manager import HiSparseSourceManager as HiSparseHostManager
-    else:
-        from vllm.v1.core.single_type_kv_cache_manager import HiSparseHostManager
+    from vllm.v1.core.single_type_kv_cache_manager import HiSparseHostManager
 
     source = KVCacheGroup.from_layers({"source": HiSparseHostManager.layer_config(spec)}, host_resident=True)
     worker = KVPoolWorker.__new__(KVPoolWorker)

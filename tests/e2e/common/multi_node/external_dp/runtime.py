@@ -5,7 +5,7 @@ import socket
 import subprocess
 import sys
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
@@ -504,6 +504,8 @@ class ExternalDPServerManager:
         extra_envs: dict[str, str] | None = None,
         startup_diagnostics: bool = False,
         kill_process_group: bool = False,
+        log_subdir: str | None = None,
+        check_peer: Callable[[], None] | None = None,
     ):
         self.config = config
         self.ranks = ranks
@@ -512,6 +514,8 @@ class ExternalDPServerManager:
         self.extra_envs = dict(extra_envs or {})
         self.startup_diagnostics = startup_diagnostics
         self.kill_process_group = kill_process_group
+        self.log_subdir = log_subdir
+        self.check_peer = check_peer
         self.command_builder = ServerCommandBuilder(config)
         self.dist_envs = build_dist_envs(
             config.cluster_ips[current_node_index],
@@ -553,6 +557,7 @@ class ExternalDPServerManager:
                 timeout=SERVER_READY_TIMEOUT_SECONDS,
                 rank_processes=self.rank_processes,
                 startup_diagnostics=self.startup_diagnostics,
+                check_peer=self.check_peer,
             )
         except Exception:
             self.cleanup()
@@ -564,6 +569,9 @@ class ExternalDPServerManager:
 
     def __exit__(self, exc_type, exc_value, traceback):
         self.cleanup()
+
+    def check_alive(self) -> None:
+        _raise_if_rank_process_exited(self.rank_processes)
 
     def cleanup(self) -> None:
         for process, rank, _log_file in reversed(self.rank_processes):
@@ -577,7 +585,14 @@ class ExternalDPServerManager:
         self.rank_processes.clear()
 
     def _rank_log_file(self, rank: RankInfo) -> Path:
-        return self.log_root / f"node-{rank.node_index}" / f"rank-{rank.local_rank}.log"
+        return rank_log_file(self.log_root, rank, self.log_subdir)
+
+
+def rank_log_file(log_root: Path, rank: RankInfo, log_subdir: str | None = None) -> Path:
+    node_dir = log_root / f"node-{rank.node_index}"
+    if log_subdir is not None:
+        node_dir /= log_subdir
+    return node_dir / f"rank-{rank.local_rank}.log"
 
 
 class ExternalDPProxyLauncher:
@@ -591,12 +606,14 @@ class ExternalDPProxyLauncher:
         current_node_index: int,
         log_root: Path,
         kill_process_group: bool = False,
+        log_subdir: str | None = None,
     ):
         self.config = config
         self.ranks = ranks
         self.current_node_index = current_node_index
         self.log_root = log_root
         self.kill_process_group = kill_process_group
+        self.log_subdir = log_subdir
         self.pid: int | None = None
 
     def start(self) -> None:
@@ -607,7 +624,10 @@ class ExternalDPProxyLauncher:
         if self.config.data_parallel_multi_port:
             wait_ranks_ready(self.ranks, timeout=SERVER_READY_TIMEOUT_SECONDS)
         cmd = build_proxy_server_cmd(self.config, self.ranks)
-        log_file = self.log_root / f"node-{self.current_node_index}" / "proxy.log"
+        log_file = self.log_root / f"node-{self.current_node_index}"
+        if self.log_subdir is not None:
+            log_file /= self.log_subdir
+        log_file /= "proxy.log"
         process = start_logged_process(cmd, {}, log_file)
         self.pid = process.pid
         logger.info("External DP proxy launched: %s", proxy_server_health_url(self.config))
@@ -795,6 +815,7 @@ def wait_ranks_ready(
     rank_processes: list[RankProcess] | None = None,
     *,
     startup_diagnostics: bool = False,
+    check_peer: Callable[[], None] | None = None,
 ) -> None:
     ranks = list(ranks)
     rank_ready = {rank: rank.is_headless for rank in ranks}
@@ -816,6 +837,8 @@ def wait_ranks_ready(
 
     while True:
         _raise_if_rank_process_exited(rank_processes, startup_diagnostics=startup_diagnostics)
+        if check_peer is not None:
+            check_peer()
 
         all_ready = True
         unhealthy_after_ready = []

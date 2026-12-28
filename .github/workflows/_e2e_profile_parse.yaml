@@ -47,8 +47,10 @@ jobs:
         # can never run here.
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           ref: ${{ github.sha }}
           path: profile-source
+          sparse-checkout: tools/profiling
 
       - name: Identify profiling artifacts
         id: profile_id
@@ -86,8 +88,10 @@ jobs:
       - name: Checkout profiling tools
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           ref: ${{ github.sha }}
           path: profile-source
+          sparse-checkout: tools/profiling
 
       - name: Identify profiling artifacts
         id: profile_id
@@ -136,8 +140,10 @@ jobs:
       - name: Checkout profiling tools
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           ref: ${{ github.sha }}
           path: profile-source
+          sparse-checkout: tools/profiling
 
       - name: Identify profiling artifacts
         id: profile_id

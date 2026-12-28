@@ -11,12 +11,12 @@ from vllm_ascend.attention.gdn_attn_builder import AscendGDNHostMetadataBuilder
 from vllm_ascend.models.glm5next.kda import (
     Glm5NextGDNHostMetadataBuilder,
     Glm5NextPCPMetadataMixin,
-    get_kda_parallel_size,
 )
 from vllm_ascend.models.glm5next.recoverssm_metadata import (
     AscendKDARecoverSSMMetadataBuilder,
     Glm5NextRecoverSSMMetadataBuilder,
 )
+from vllm_ascend.ops.head_parallel import get_head_parallel_size
 from vllm_ascend.ops.triton.kda.kda import _packed_bfg_row_width
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
@@ -85,7 +85,7 @@ def test_glm_pcp16_indexed_norm_fits_int32(local_tokens):
     assert max_token == global_tokens - 1
 
     # GLM-5.3-Flash shards its 64 KDA heads across TP x PCP.
-    heads, dim = 64 // get_kda_parallel_size(parallel), 128
+    heads, dim = 64 // get_head_parallel_size(parallel), 128
     max_dense_offset = indices.numel() * heads * dim - 1
     max_gate_offset = max_token * _packed_bfg_row_width(heads, dim) + heads * dim - 1
     assert max(max_token, max_dense_offset, max_gate_offset) <= torch.iinfo(torch.int32).max
