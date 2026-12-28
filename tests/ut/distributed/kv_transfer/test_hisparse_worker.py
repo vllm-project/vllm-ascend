@@ -10,6 +10,7 @@ import torch
 
 pytest.importorskip("vllm.v1.hisparse.backend")
 from vllm_ascend.hisparse.backend import AscendHiSparseBackend  # noqa: E402
+from vllm_ascend.hisparse.host_pool import MemFabricSharedHostRegion  # noqa: E402
 
 
 @pytest.mark.parametrize("extra_position", [None, "before", "between", "after"])
@@ -181,7 +182,8 @@ def test_worker_inherits_core_step_dma_and_finish():
         assert getattr(AscendHiSparseConnectorWorker, name) is getattr(HiSparseConnectorWorker, name)
 
 
-def test_worker_uses_h2d_for_restore_and_resets_direction_on_failure(monkeypatch):
+@pytest.mark.parametrize("region", [None, object()], ids=["private", "mmap"])
+def test_worker_uses_h2d_for_restore_and_resets_direction_on_failure(monkeypatch, region):
     from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker import HiSparseConnectorWorker
 
     from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker
@@ -198,7 +200,8 @@ def test_worker_uses_h2d_for_restore_and_resets_direction_on_failure(monkeypatch
     monkeypatch.setattr(HiSparseConnectorWorker, "_restore_pages", restore)
     worker = AscendHiSparseConnectorWorker.__new__(AscendHiSparseConnectorWorker)
     worker.backend = AscendHiSparseBackend()
-    worker.shared_host_region = None
+    worker.shared_host_region = region
+    worker.is_host_writer = False
 
     worker._restore_pages([object()])
     with pytest.raises(RuntimeError, match="restore failed"):
@@ -245,7 +248,7 @@ def test_follower_restores_from_local_device_mapping(monkeypatch, device_base, d
     worker.backend = AscendHiSparseBackend()
     worker.is_host_writer = False
     mapping = NS(host_address=4096, device_ptr=device_base, device=torch.device("cpu"))
-    worker.shared_host_region = NS(base_tensor=NS(_hisparse_registration=mapping))
+    worker.shared_host_region = Mock(spec=MemFabricSharedHostRegion, base_tensor=NS(_hisparse_registration=mapping))
 
     worker._restore_pages([object()])
 
@@ -264,28 +267,32 @@ def test_follower_restores_from_local_device_mapping(monkeypatch, device_base, d
     assert submit.call_args.args[3] == 1
 
 
-def test_worker_reuses_core_local_events(monkeypatch):
+@pytest.mark.parametrize("rank,leader,expected", [(None, 0, True), (0, 0, True), (1, 0, False), (4, 4, False)])
+def test_worker_reuses_core_local_events(monkeypatch, rank, leader, expected):
     from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker import HiSparseConnectorWorker
 
     from vllm_ascend.hisparse import worker
 
     events = (object(), object())
-    manager = NS(is_host_writer=False, shared_region=None)
-    monkeypatch.setattr(worker, "uses_memfabric_pd", lambda transfer: True)
-    monkeypatch.setattr(worker.AscendHiSparseOffloadManager, "from_host_pool", lambda pool: manager)
+    region = Mock(spec=MemFabricSharedHostRegion) if rank is not None else None
 
     def initialize(state, *args, **kwargs):
         assert kwargs["shared_host_region"] is None
-        assert kwargs["is_host_writer"] is False
+        assert kwargs["is_host_writer"] is expected
+        assert kwargs["host_leader_rank"] == leader
         state.host_write_events = events
         state.host_write_event = events[1]
 
     monkeypatch.setattr(HiSparseConnectorWorker, "initialize", initialize)
     state = worker.AscendHiSparseConnectorWorker.__new__(worker.AscendHiSparseConnectorWorker)
-    state.kv_cache_config = object()
-    state.initialize([NS(runtime=NS(host_pool=NS(vllm_config=NS(kv_transfer_config=None))))], [], 1, 1, "cpu", [])
+    writer = region is None or rank == leader
+    state.initialize(
+        [object()], [], 1, 1, "cpu", [], shared_host_region=region, is_host_writer=writer, host_leader_rank=leader
+    )
     assert state.host_write_events is events
     assert state.host_write_event is events[1]
+    assert state.shared_host_region is region
+    assert (state._host_write_sync is not None) == (region is not None)
 
 
 @pytest.mark.parametrize("source_first", [True, False])

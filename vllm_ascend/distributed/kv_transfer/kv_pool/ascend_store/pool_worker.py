@@ -766,6 +766,7 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
                 self.vllm_config.compilation_config.static_forward_context,
                 self._as_cache_tuple,
                 self._get_storage_key,
+                tp_rank=self.tp_rank,
             )
         self.num_blocks = self.kv_cache_config.num_blocks
         self._register_kv_caches(kv_caches, excluded_layer_names=excluded_layer_names)
@@ -1567,11 +1568,14 @@ class KVPoolWorker(BaseKVPoolWorker):
     def _start_kv_transfer_threads(self) -> None:
         if self._transfer_threads_started:
             return
-        host_memory_group_ids: frozenset[int] = (
-            self._transfer_layout.host_memory_group_ids if self._transfer_layout is not None else frozenset()
-        )
+        layout = self._transfer_layout
+        host_memory_group_ids = layout.host_memory_group_ids if layout is not None else frozenset()
 
         if self.can_put:
+            # Only the leader registers shared Host pages and it must save every one.
+            full_write_groups = self.sharded_mamba_group_ids
+            if host_memory_group_ids and self.kv_cache_config.hisparse_shared_host_pool:
+                full_write_groups = full_write_groups | host_memory_group_ids
             self.kv_send_thread = KVCacheStoreSendingThread(
                 self.m_store,
                 self.token_database,
@@ -1588,7 +1592,7 @@ class KVPoolWorker(BaseKVPoolWorker):
                 enable_kv_event=self.enable_kv_events,
                 num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
                 worker=self if self.tp_mismatch else None,
-                sharded_mamba_group_ids=self.sharded_mamba_group_ids,
+                full_write_group_ids=full_write_groups,
                 host_memory_group_ids=host_memory_group_ids,
             )
         if self.load_async:
@@ -1602,7 +1606,7 @@ class KVPoolWorker(BaseKVPoolWorker):
                 invalid_block_ids_lock=self._invalid_block_ids_lock,
                 worker=self if self.tp_mismatch else None,
                 record_operation=self._record_kv_connector_operation,
-                host_memory_group_ids=host_memory_group_ids,
+                host_memory_group_ids=host_memory_group_ids if layout is not None else None,
             )
         try:
             for thread in (self.kv_send_thread, self.kv_recv_thread):

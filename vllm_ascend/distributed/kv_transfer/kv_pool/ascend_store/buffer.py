@@ -23,6 +23,7 @@ class BufferDescriptor:
     size_bytes: int
     memory_location: MemoryLocation = MemoryLocation.DEVICE
     alignment_bytes: int = 1
+    strict_registration: bool = False
 
     def __post_init__(self) -> None:
         alignment = self.alignment_bytes

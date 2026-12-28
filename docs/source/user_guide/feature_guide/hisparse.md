@@ -110,6 +110,12 @@ Set `MODEL_PATH` to a checkpoint that supports 1M tokens (1,048,576 tokens). The
 examples use a 56 GiB host pool as a starting point.
 Adjust `host_pool_gib` for your model, KV cache format, and concurrency.
 
+For colocated MLA with PCP=1, TP ranks on one node share a Host pool per
+replica. Each rank keeps its own Indexer cache. Reserve `host_pool_gib` in
+`/dev/shm` per replica for the default mmap pool. TP groups spanning nodes
+and mmap pools above the single-registration limit (currently 256 GiB)
+use private pools per rank.
+
 === "A3"
 
     Use a model that supports INT8 C8 for both KV caches.
@@ -192,8 +198,7 @@ MemCache protocol and other requirements.
 }
 ```
 
-Omit `transfer_backend` from the HiSparse child to use native ACL registration
-for a private pool.
+Omit `transfer_backend` from the HiSparse child to use native ACL registration.
 See [Monitoring AscendStore prefix reuse](#monitoring-ascendstore-prefix-reuse)
 for the metrics to check after startup.
 

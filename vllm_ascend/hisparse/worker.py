@@ -12,7 +12,7 @@ import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import worker as _core
 
 from vllm_ascend.hisparse.backend import initialize_worker_dma
-from vllm_ascend.hisparse.host_pool import AscendHiSparseOffloadManager, uses_memfabric_pd
+from vllm_ascend.hisparse.host_pool import MemFabricSharedHostRegion
 
 
 class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
@@ -32,12 +32,9 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
         is_host_writer=True,
         host_leader_rank=0,
     ):
-        pool = cache_handles[0].runtime.host_pool
-        manager = None
-        if shared_host_region is not None or uses_memfabric_pd(pool.vllm_config.kv_transfer_config):
-            manager = AscendHiSparseOffloadManager.from_host_pool(pool)
-            is_host_writer = manager.is_host_writer
-        host_leader_kwargs = {"host_leader_rank": host_leader_rank}
+        if isinstance(shared_host_region, MemFabricSharedHostRegion):
+            # Core selects a writer per node. MemFabric uses a single writer at TP rank 0.
+            is_host_writer = is_host_writer and host_leader_rank == 0
         super().initialize(
             cache_handles,
             cache_layer_names,
@@ -47,10 +44,10 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
             pinned_host_pools,
             shared_host_region=None,
             is_host_writer=is_host_writer,
-            **host_leader_kwargs,
+            host_leader_rank=host_leader_rank,
         )
         self.cache_layer_names = tuple(cache_layer_names)
-        self.shared_host_region = manager.shared_region if manager is not None else None
+        self.shared_host_region = shared_host_region
         self._host_write_sync = (
             torch.zeros(1, dtype=torch.int32, device=device) if self.shared_host_region is not None else None
         )
@@ -111,7 +108,7 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
 
     def _copy_pages(self, transfers):
         mapping = None
-        if self.shared_host_region is not None and not self.is_host_writer:
+        if isinstance(self.shared_host_region, MemFabricSharedHostRegion) and not self.is_host_writer:
             mapping = self.shared_host_region.base_tensor._hisparse_registration
         with self.backend.host_to_device_dma(mapping):
             super()._restore_pages(transfers)

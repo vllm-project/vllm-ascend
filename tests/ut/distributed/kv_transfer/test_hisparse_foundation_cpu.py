@@ -231,6 +231,7 @@ def shared_offload_sdk(monkeypatch):
         Scene=NS(SHARED="shared"),
         OFFLOAD_FLAG_HOST_SHM=1,
         initialize=initialize,
+        uninitialize=Mock(),
         empty=allocate,
         get_dva=get_dva,
     )
@@ -254,6 +255,19 @@ def test_single_rank_memfabric_offload_uses_shared_scene(shared_offload_sdk):
     assert region.base_tensor.data_ptr() % 4096 == 0
 
 
+def test_colocated_host_pool_releases_once_without_retaining_the_owner(shared_offload_sdk, monkeypatch):
+    from vllm_ascend import cpu_binding
+
+    monkeypatch.setattr(cpu_binding, "_PINNED_HOST_MEMORY_REGISTERED", False)
+    sdk, group, *_ = shared_offload_sdk
+    region = host_pool.MemFabricSharedHostRegion([32], group=group, retain_until_exit=False)
+    assert cpu_binding.pinned_host_memory_registered()
+    assert not host_pool._shared_owners
+    region.cleanup()
+    region.cleanup()
+    sdk.uninitialize.assert_called_once_with()
+
+
 def test_shared_offload_contributes_once_and_exposes_real_zero_copy_views(shared_offload_sdk):
     sdk, group, configs, allocations, dva_queries = shared_offload_sdk
     leader = host_pool.MemFabricSharedHostRegion([32, 64], group=group)
@@ -274,7 +288,8 @@ def test_shared_offload_contributes_once_and_exposes_real_zero_copy_views(shared
     torch.testing.assert_close(follower.base_tensor[32:96], second)
     assert second.data_ptr() == first.data_ptr() + 32
     leader.cleanup()
-    leader.cleanup()
+    follower.abort_startup_cleanup()
+    sdk.uninitialize.assert_not_called()
 
 
 def test_shared_offload_resolves_distinct_device_mapping_per_rank(shared_offload_sdk):
@@ -290,10 +305,9 @@ def test_shared_offload_resolves_distinct_device_mapping_per_rank(shared_offload
         assert mapping.address_of(region.base_tensor[:32]) == mapping.device_ptr
 
 
-@pytest.mark.parametrize("raises", [False, True], ids=["nonzero-status", "exception"])
-def test_shared_offload_follower_init_failure_stops_all_ranks(shared_offload_sdk, monkeypatch, raises):
-    sdk, _, _, _, _ = shared_offload_sdk
-    bound = []
+@pytest.mark.parametrize("failure", ["status", "exception", "mapping"])
+def test_shared_offload_follower_failure_stops_all_ranks(shared_offload_sdk, monkeypatch, failure):
+    sdk, _, _, allocations, _ = shared_offload_sdk
     barriers = []
     rank = threading.local()
     sync = threading.Barrier(2)
@@ -327,25 +341,33 @@ def test_shared_offload_follower_init_failure_stops_all_ranks(shared_offload_sdk
     monkeypatch.setattr(torch.npu, "current_device", lambda: rank.value)
 
     def initialize(config):
-        if config.rank_id == 1 and raises:
+        if config.rank_id == 1 and failure == "exception":
             raise RuntimeError("follower SDK failure")
-        return int(config.rank_id == 1)
+        return int(config.rank_id == 1 and failure == "status")
 
     sdk.initialize = initialize
-    monkeypatch.setattr(host_pool.MemFabricSharedHostRegion, "_bind_host_pool", lambda *args, **kwargs: bound.append(1))
+    sdk.get_dva = lambda ptr: ptr + 4096 if rank.value == 0 else 0
+    released = []
+    sdk.uninitialize = lambda: released.append(rank.value)
 
     def initialize_rank(rank_id):
         rank.value = rank_id
         try:
-            host_pool.MemFabricSharedHostRegion([32], group=group)
+            host_pool.MemFabricSharedHostRegion([32], group=group, retain_until_exit=False)
         except RuntimeError as exc:
             return str(exc)
         return None
 
     with ThreadPoolExecutor(max_workers=2) as executor:
         errors = list(executor.map(initialize_rank, (0, 1)))
-    assert all(error and "initialization failed" in error for error in errors)
-    assert bound == barriers == []
+    if failure == "mapping":
+        assert errors[0] and "another TP rank" in errors[0]
+        assert errors[1] and "device address" in errors[1]
+        assert sorted(released) == [0, 1]
+    else:
+        assert all(error and "initialization failed" in error for error in errors)
+        assert allocations == barriers == []
+        assert released == [0]
 
 
 def test_shared_offload_checks_rounded_capacity_before_initialization(monkeypatch, shared_offload_sdk):
@@ -359,12 +381,14 @@ def test_shared_offload_checks_rounded_capacity_before_initialization(monkeypatc
         raise ValueError("insufficient host memory")
 
     monkeypatch.setattr(runtime, "check_hisparse_host_memory", reject)
+    with pytest.raises(RuntimeError, match="insufficient host memory"):
+        host_pool.allocate_mapped_host((32,), torch.int8, memfabric=True)
     for rank in (0, 1):
         group.rank_in_group = rank
         with pytest.raises(RuntimeError, match="insufficient host memory"):
             host_pool.MemFabricSharedHostRegion([32], group=group)
 
-    assert checked == [1024**3]
+    assert checked == [1024**3, 1024**3]
     assert configs == allocations == []
 
 
@@ -375,11 +399,13 @@ def test_shared_offload_allocation_error_reaches_followers(shared_offload_sdk):
         raise RuntimeError("allocation failed")
 
     sdk.empty = fail
+    sdk.uninitialize.side_effect = RuntimeError("cleanup failed")
     with pytest.raises(RuntimeError, match="allocation failed"):
         host_pool.MemFabricSharedHostRegion([32], group=group)
     group.rank_in_group = 1
     with pytest.raises(RuntimeError, match="allocation failed"):
         host_pool.MemFabricSharedHostRegion([32], group=group)
+    assert sdk.uninitialize.call_count == 2
 
 
 def test_shared_offload_mapping_error_reaches_followers(shared_offload_sdk):
@@ -411,7 +437,6 @@ def test_private_host_allocator_keeps_other_backends_on_core_path(monkeypatch):
     monkeypatch.setattr(core_backend, "get_hisparse_backend", lambda: backend)
     # Restore the process-wide binding when this test exits.
     monkeypatch.setattr(runtime.HiSparseHostPool, "allocate", runtime.HiSparseHostPool.allocate)
-    monkeypatch.setattr(runtime, "allocate_pinned_host_pool", runtime.allocate_pinned_host_pool)
     monkeypatch.setattr(runtime, "allocate_hisparse_host_pools", runtime.allocate_hisparse_host_pools)
     install()
     installed = runtime.HiSparseHostPool.allocate
@@ -424,55 +449,6 @@ def test_private_host_allocator_keeps_other_backends_on_core_path(monkeypatch):
     assert payload.numel() == 1001 and registered.data_ptr() % 4096 == 0
     payload.fill_(17)
     torch.testing.assert_close(registered[:1001], payload)
-
-
-@pytest.mark.parametrize(
-    "connector, transfer_backend, active_config, nested, expected",
-    [
-        ("HiSparseConnector", "memfabric", True, False, True),
-        ("HiSparseConnector", "memfabric", False, False, True),
-        ("HiSparseConnector", "memfabric", False, True, True),
-        ("HiSparseConnector", None, False, False, False),
-        ("MooncakeConnectorV2", "memfabric", False, True, False),
-        ("MooncakeConnectorV2", "memfabric", False, False, False),
-    ],
-)
-def test_private_host_allocator_selects_explicit_memfabric(
-    monkeypatch, connector, transfer_backend, active_config, nested, expected
-):
-    from vllm import config
-    from vllm.v1.hisparse import backend as core_backend
-    from vllm.v1.hisparse import runtime
-
-    from vllm_ascend import ascend_config
-
-    transfer = NS(
-        kv_connector=connector,
-        kv_connector_extra_config={"transfer_backend": transfer_backend},
-    )
-    if nested:
-        transfer = NS(kv_connector="MultiConnector", kv_connector_extra_config={"connectors": [vars(transfer)]})
-    vllm_config = NS(kv_transfer_config=transfer)
-    monkeypatch.setattr(config, "get_current_vllm_config_or_none", lambda: vllm_config if active_config else None)
-    monkeypatch.setattr(ascend_config, "_INIT_VLLM_CONFIG", None if active_config else vllm_config)
-    monkeypatch.setattr(core_backend, "get_hisparse_backend", AscendHiSparseBackend)
-    monkeypatch.setattr(runtime, "allocate_pinned_host_pool", runtime.allocate_pinned_host_pool)
-    allocation = torch.empty(32, dtype=torch.int8)
-    registration = NS(tensor=allocation)
-    allocation._hisparse_registration = registration
-
-    def allocate_mapped_host(shape, dtype, *, memfabric=False):
-        assert (shape, dtype) == ((17,), torch.int8)
-        assert memfabric is expected
-        return allocation
-
-    monkeypatch.setattr(host_pool, "allocate_mapped_host", allocate_mapped_host)
-    host_pool.install()
-    payload, registered = runtime.allocate_pinned_host_pool(17)
-    payload.fill_(7)
-    assert registered.numel() == 32
-    assert registered._hisparse_registration is registration
-    torch.testing.assert_close(registered[:17], torch.full((17,), 7, dtype=torch.int8))
 
 
 @pytest.mark.parametrize("device_address", [0, 4096])
@@ -508,9 +484,11 @@ def test_memfabric_host_pool_releases_arena(monkeypatch, device_address, legacy)
         with pytest.raises(RuntimeError, match="device address"):
             host_pool.allocate_mapped_host((128,), torch.uint8, memfabric=True)
     else:
-        tensor = host_pool.allocate_mapped_host((128,), torch.uint8, memfabric=True)
+        tensor = host_pool.allocate_mapped_host((4, 16), torch.bfloat16, memfabric=True)
         mapping = tensor._hisparse_registration
-        assert mapping.address_of(tensor[16:]) == device_address + 16
+        assert tensor.shape == (4, 16) and tensor.dtype == torch.bfloat16
+        assert mapping.nbytes == mmap.PAGESIZE
+        assert mapping.address_of(tensor[1:]) == device_address + 32
         if legacy:
             with pytest.raises(RuntimeError, match="one HiSparse Host pool"):
                 host_pool.allocate_mapped_host((128,), torch.uint8, memfabric=True)
