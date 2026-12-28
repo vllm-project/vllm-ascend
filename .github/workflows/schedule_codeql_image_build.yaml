@@ -83,9 +83,13 @@ jobs:
           ref: ${{ inputs.release_branch && format('refs/heads/{0}', inputs.release_branch) || '' }}
           persist-credentials: false
 
+      - name: Exercise overlay-base generation on this PR without uploading results
+        if: github.event_name == 'pull_request'
+        run: echo "CODEQL_OVERLAY_DATABASE_MODE=overlay-base" >> "$GITHUB_ENV"
+
       - name: Initialize overlay-base CodeQL database
         if: >-
-          github.event_name != 'pull_request' &&
+          github.event_name == 'pull_request' ||
           github.ref == 'refs/heads/main'
         uses: github/codeql-action/init@v4
         with:
@@ -97,7 +101,7 @@ jobs:
 
       - name: Build overlay-base CodeQL database
         if: >-
-          github.event_name != 'pull_request' &&
+          github.event_name == 'pull_request' ||
           github.ref == 'refs/heads/main'
         uses: github/codeql-action/analyze@v4
         with:
@@ -110,7 +114,7 @@ jobs:
 
       - name: Stage overlay-base database in build context
         if: >-
-          github.event_name != 'pull_request' &&
+          github.event_name == 'pull_request' ||
           github.ref == 'refs/heads/main'
         shell: bash
         run: |
@@ -121,7 +125,7 @@ jobs:
 
       - name: Create empty overlay-base build context directory
         if: >-
-          github.event_name == 'pull_request' ||
+          github.event_name != 'pull_request' &&
           github.ref != 'refs/heads/main'
         shell: bash
         run: |
