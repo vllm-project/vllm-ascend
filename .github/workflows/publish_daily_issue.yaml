@@ -23,7 +23,7 @@ permissions:
 
 jobs:
   resolve-daily-run:
-    runs-on: ubuntu-latest
+    runs-on: linux-cpu-1
     timeout-minutes: 5
     outputs:
       run_id: ${{ steps.identity.outputs.run_id }}
@@ -47,7 +47,9 @@ jobs:
       group: daily-issue-${{ needs.resolve-daily-run.outputs.run_id }}
       cancel-in-progress: false
       queue: max
-    runs-on: ubuntu-latest
+    runs-on: linux-cpu-2
+    container:
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
@@ -57,9 +59,6 @@ jobs:
           sparse-checkout: |
             .github/workflows/scripts/update_daily_issue.py
           sparse-checkout-cone-mode: false
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
       - name: Create or incrementally update the Daily Issue
         env:
           GH_TOKEN: ${{ github.token }}

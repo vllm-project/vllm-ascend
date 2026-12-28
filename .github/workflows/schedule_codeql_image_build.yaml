@@ -48,7 +48,10 @@ jobs:
       startsWith(github.ref, 'refs/heads/releases/v') ||
       (github.event_name != 'create' && github.ref == 'refs/heads/main')
     name: vllm-ascend CodeQL image build
-    runs-on: ubuntu-24.04
+    runs-on: linux-amd64-cpu-4
+    container:
+      # Overlay analysis needs Git 2.38+ for repositories with submodules.
+      image: python:3.12-bookworm
     timeout-minutes: 60
     steps:
       - name: Resolve build branch and image tag
@@ -133,8 +136,6 @@ jobs:
           username: ${{ vars.QUAY_ASCEND_CI_USERNAME }}
           password: ${{ secrets.QUAY_ASCEND_CI_PASSWORD }}
 
-      - uses: docker/setup-buildx-action@v4
-
       - name: Build image
         uses: docker/build-push-action@v7
         with:
@@ -145,7 +146,7 @@ jobs:
           push: ${{ github.event_name != 'pull_request' }}
           provenance: false
           cache-from: type=gha,scope=codeql
-          cache-to: type=gha,mode=max,scope=codeql
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=codeql' || '' }}
           labels: |
             org.opencontainers.image.revision=${{ steps.checkout.outputs.commit }}
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
