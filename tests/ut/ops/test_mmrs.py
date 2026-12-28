@@ -531,18 +531,25 @@ def test_apply_into_delegates_to_previous_custom_op(harness):
     h.reduce_scatter.assert_not_called()
 
 
+def make_int8_layer(h, tp_size, k, n):
+    h.group.world_size = tp_size
+    layer = torch.nn.Module()
+    for name, value in vars(h.layer).items():
+        setattr(layer, name, value)
+    layer.tp_size = tp_size
+    layer.input_size_per_partition = k
+    layer.output_size = n
+    layer.quant_method = mmrs.AscendLinearMethod(mmrs.AscendW8A8DynamicLinearMethod())
+    layer.weight = torch.nn.Parameter(torch.empty(n, k, dtype=torch.int8, device="meta"), requires_grad=False)
+    layer.weight_scale = torch.arange(1, n + 1, dtype=torch.float32).reshape(n, 1)
+    layer.weight_offset = torch.zeros(n, 1)
+    return layer
+
+
 @pytest.mark.parametrize("transposed", [False, True])
 @pytest.mark.parametrize(("tp_size", "tokens", "k", "n"), [(4, 8192, 256, 32), (2, 16384, 4096, 6144)])
 def test_a3_int8_overlap_requires_transposed_nd_weight(harness, transposed, tp_size, tokens, k, n):
-    h = harness
-    h.group.world_size = tp_size
-    h.layer.tp_size = tp_size
-    h.layer.input_size_per_partition = k
-    h.layer.output_size = n
-    h.layer.quant_method = mmrs.AscendLinearMethod(mmrs.AscendW8A8DynamicLinearMethod())
-    # The checkpoint stores [N, K]. ModelSlim exposes its transpose for MMRS.
-    loaded = torch.zeros(n, k, dtype=torch.int8, device="meta")
-    h.layer.weight = loaded
+    layer = make_int8_layer(harness, tp_size, k, n)
     x = torch.zeros(tokens, k, dtype=torch.bfloat16, device="meta")
     with (
         patch.object(mmrs, "get_ascend_device_type", return_value=mmrs.AscendDeviceType.A3),
@@ -550,27 +557,121 @@ def test_a3_int8_overlap_requires_transposed_nd_weight(harness, transposed, tp_s
         patch.object(mmrs.torch_npu, "npu_dynamic_quant", create=True) as quantize,
     ):
         op = mmrs.SequenceParallelMMReduceScatterOp(
-            h.layer, ATTENTION_LAYER_NAME, min_tokens=256, max_tokens=16384, enable_int8_overlap=True
+            layer, ATTENTION_LAYER_NAME, min_tokens=256, max_tokens=16385, enable_int8_overlap=True
         )
         assert op.keep_transposed_nd_weight
-        weight = loaded.t()
-        h.layer.weight = weight if transposed else weight.contiguous()
-        h.layer.weight_scale_fp32 = torch.ones(n, dtype=torch.float32, device="meta")
-        assert op._can_fuse(x) is transposed
-        if tp_size == 2:
-            assert not op._can_fuse(x[:8192])
-            config = make_config(scheduler_config=SimpleNamespace(max_num_batched_tokens=16383))
-            with patch.object(mmrs, "get_current_vllm_config", return_value=config):
-                capped_op = mmrs.SequenceParallelMMReduceScatterOp(
-                    h.layer, ATTENTION_LAYER_NAME, min_tokens=256, max_tokens=16384, enable_int8_overlap=True
-                )
-            assert not capped_op.keep_transposed_nd_weight
-            assert not capped_op._can_fuse(x)
-        if transposed:
-            quantize.return_value = (torch.zeros_like(x, dtype=torch.int8), torch.ones(tokens, device="meta"))
-            expected = torch.zeros(tokens // tp_size, n, dtype=torch.bfloat16, device="meta")
-            fused.return_value = (expected, None)
-            assert op.run(x) is expected
-            assert fused.call_args.args[1] is weight
-            assert fused.call_args.args[3] == tp_size
-            assert weight.stride() == (1, k)
+        layer.custom_op = op
+        layer.quant_method.process_weights_after_loading(layer)
+        if not transposed:
+            layer.mmrs_weight = layer.mmrs_weight.contiguous()
+            assert not op._can_fuse(x)
+            return
+        assert not op._can_fuse(x[:-1])
+        assert op._can_fuse(x)
+        quantize.return_value = (torch.zeros_like(x, dtype=torch.int8), torch.ones(tokens, device="meta"))
+        expected = torch.zeros(tokens // tp_size, n, dtype=torch.bfloat16, device="meta")
+        fused.return_value = (expected, None)
+        assert op.run(x) is expected
+        assert fused.call_args.args[1] is layer.mmrs_weight
+        assert fused.call_args.args[3] == tp_size
+        assert layer.mmrs_weight.stride() == (1, k)
+        torch.testing.assert_close(fused.call_args.kwargs["x2_scale"], torch.arange(1, n + 1).float().reshape(1, n))
+
+
+@pytest.mark.parametrize(
+    "tokens,expected",
+    [(999, False), (1000, True), (4000, True), (8000, True), (16383, True), (16384, False), (32769, False)],
+)
+def test_tp4_int8_fallback_keeps_packed_weight(harness, tokens, expected):
+    h = harness
+    layer = make_int8_layer(h, 4, 2048, 6144)
+    scheme = layer.quant_method
+    loaded = layer.weight.detach()
+    x = torch.empty(tokens, 2048, dtype=torch.bfloat16, device="meta")
+    packed = loaded.t().contiguous()
+    with (
+        patch.object(mmrs, "get_ascend_device_type", return_value=mmrs.AscendDeviceType.A3),
+        patch.object(mmrs.torch_npu, "npu_quant_mm_reduce_scatter", create=True) as fused,
+        patch.object(mmrs.torch_npu, "npu_dynamic_quant", create=True) as quantize,
+        patch.object(mmrs.torch_npu, "npu_quant_matmul", create=True) as matmul,
+        patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.maybe_trans_nz", return_value=packed) as pack,
+    ):
+        op = mmrs.SequenceParallelMMReduceScatterOp(
+            layer, ATTENTION_LAYER_NAME, min_tokens=256, max_tokens=16384, enable_int8_overlap=True
+        )
+        layer.custom_op = op
+        assert not op._can_fuse(x)
+        scheme.process_weights_after_loading(layer)
+        pack.assert_called_once()
+        assert layer.weight.is_contiguous()
+        assert layer.mmrs_weight.stride() == (1, 2048)
+        assert "mmrs_weight" not in layer.state_dict()
+        assert op._can_fuse(x) is expected
+        quantize.return_value = (x.to(torch.int8), torch.ones(tokens, device="meta"))
+        matmul.return_value = torch.empty(tokens, 6144, dtype=x.dtype, device="meta")
+        for prefills in (0, 1):
+            h.metadata.num_prefills = prefills
+            h.metadata.num_decodes = 1
+            op.run(x)
+            assert matmul.call_args.args[1] is layer.weight
+            with patch.object(op, "_can_direct_reduce_scatter", return_value=False):
+                op.apply_into(x, h.scatter(matmul.return_value))
+            assert matmul.call_args.args[1] is layer.weight
+        fused.assert_not_called()
+        h.metadata.num_decodes = 0
+        layer.weight.add_(1)
+        assert not op._can_fuse(x)
+        layer.weight = torch.nn.Parameter(loaded.clone(), requires_grad=False)
+        scheme.process_weights_after_loading(layer)
+        assert op._can_fuse(x) is expected
+        layer.weight = torch.nn.Parameter(packed.clone(), requires_grad=False)
+        assert not op._can_fuse(x)
+
+
+@pytest.mark.parametrize(
+    ("tp_size", "k", "budget", "limit"),
+    [
+        (4, 2048, 999, 32769),
+        (4, 3072, 16384, 32769),
+        (4, 256, 4096, 32769),
+        (2, 4096, 16383, 16385),
+        (2, 4096, 16384, 16384),
+    ],
+)
+def test_unreachable_int8_mmrs_keeps_only_default_weight(harness, tp_size, k, budget, limit):
+    h = harness
+    layer = make_int8_layer(h, tp_size, k, 6144)
+    config = make_config(scheduler_config=SimpleNamespace(max_num_batched_tokens=budget))
+    with (
+        patch.object(mmrs, "get_current_vllm_config", return_value=config),
+        patch.object(mmrs, "get_ascend_device_type", return_value=mmrs.AscendDeviceType.A3),
+        patch.object(mmrs.torch_npu, "npu_quant_mm_reduce_scatter", create=True),
+    ):
+        op = mmrs.SequenceParallelMMReduceScatterOp(
+            layer, ATTENTION_LAYER_NAME, min_tokens=256, max_tokens=limit, enable_int8_overlap=True
+        )
+    assert not op.keep_transposed_nd_weight
+    layer.custom_op = op
+    layer.quant_method.process_weights_after_loading(layer)
+    assert not hasattr(layer, "mmrs_weight")
+    assert layer.weight.is_contiguous()
+
+
+def test_tp4_int8_model_interval_and_full_chunk(harness):
+    layer = make_int8_layer(harness, 4, 2048, 6144)
+    config = make_config(scheduler_config=SimpleNamespace(max_num_batched_tokens=32768))
+    with (
+        patch.object(mmrs, "get_current_vllm_config", return_value=config),
+        patch.object(mmrs, "get_ascend_device_type", return_value=mmrs.AscendDeviceType.A3),
+        patch.object(mmrs.torch_npu, "npu_quant_mm_reduce_scatter", create=True),
+    ):
+        op = mmrs.SequenceParallelMMReduceScatterOp(
+            layer, ATTENTION_LAYER_NAME, min_tokens=2000, max_tokens=32769, enable_int8_overlap=True
+        )
+        layer.custom_op = op
+        layer.quant_method.process_weights_after_loading(layer)
+        x = torch.empty(32769, 2048, dtype=torch.bfloat16, device="meta")
+        assert not op._can_fuse(x[:1999])
+        assert op._can_fuse(x[:2000])
+        assert op._can_fuse(x[:32768])
+        assert not op._can_fuse(x)

@@ -1384,6 +1384,9 @@ class MiniMaxM3DecoderLayer(nn.Module):
             if self.self_attn.o_proj.tp_size == 4 and get_ascend_device_type() == AscendDeviceType.A3:
                 # MMRS treats max_tokens as exclusive. Include the full 32K chunk.
                 max_tokens = _A3_PREFILL_MAX_TOKENS + 1
+            elif self.self_attn.o_proj.tp_size == 2 and self.self_attn.o_proj.weight.dtype == torch.int8:
+                # The validated TP2 INT8 prefill is exactly 16K. The upper bound is exclusive.
+                max_tokens = SequenceParallelMMReduceScatterOp.TP2_INT8_PREFILL_TOKENS + 1
             self.self_attn.o_proj.custom_op = SequenceParallelMMReduceScatterOp(
                 self.self_attn.o_proj,
                 attention_layer_name=f"{prefix}.self_attn.attn",

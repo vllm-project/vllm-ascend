@@ -42,10 +42,8 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
     fused/fallback branch in run(). Facts that cannot change after loading
     (config, hardware capability, layer layout) are cached once at
     construction; the weight layout is re-checked per forward (a cheap
-    metadata read) and passed as a fresh transposed view. The backend
-    targets BF16 MMRS with BF16 output and requires ND weights (the
-    production BF16 configuration, weight_nz_mode=1); any other weight
-    format stays on the fallback.
+    metadata read). BF16 uses a fresh transposed view. INT8 keeps a
+    separate ND view for MMRS so fallback retains its regular layout.
     """
 
     SUPPORTED_TP_SIZES = (2, 4, 8)
@@ -53,6 +51,9 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
     # as the Kimi O-projection backend.
     MIN_K = 256
     MAX_K = 65535
+    TP4_INT8_MIN_TOKENS = 1000
+    TP4_INT8_DEFAULT_MIN_TOKENS = 8192
+    TP4_INT8_MAX_TOKENS = 32768
     TP2_INT8_PREFILL_TOKENS = 16384
 
     def __init__(
@@ -84,6 +85,16 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
             and type(method.quant_method) is AscendW8A8DynamicLinearMethod
             and callable(getattr(torch_npu, "npu_quant_mm_reduce_scatter", None))
         )
+        if self.int8_overlap:
+            if self.tp_size == 2:
+                lower = upper = self.TP2_INT8_PREFILL_TOKENS
+            else:
+                # Only MiniMax M3.1 TP4 was qualified for short prefill.
+                short = (layer.input_size_per_partition, layer.output_size) == (2048, 6144)
+                lower = self.TP4_INT8_MIN_TOKENS if short else self.TP4_INT8_DEFAULT_MIN_TOKENS
+                upper = self.TP4_INT8_MAX_TOKENS
+            self.min_tokens = max(min_tokens, lower)
+            self.max_tokens = min(max_tokens, upper + 1)
         self._static_reason = self._find_static_reason()
         self.keep_transposed_nd_weight = self.int8_overlap and self._static_reason is None
         if self._static_reason is None:
@@ -109,14 +120,17 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         weight = getattr(layer, "weight", None)
         expected_dtype = torch.int8 if self.int8_overlap else torch.bfloat16
         if weight is None or weight.ndim != 2 or weight.dtype != expected_dtype:
-            return "requires INT8 projection weights" if self.int8_overlap else "requires unquantized BF16 projection weights"
+            return (
+                "requires INT8 projection weights"
+                if self.int8_overlap
+                else "requires unquantized BF16 projection weights"
+            )
         config = get_current_vllm_config()
-        if (
-            self.int8_overlap
-            and self.tp_size == 2
-            and config.scheduler_config.max_num_batched_tokens < self.TP2_INT8_PREFILL_TOKENS
-        ):
-            return "the scheduler token budget cannot reach the TP2 INT8 prefill shape"
+        if self.int8_overlap:
+            if self.tp_size == 4 and not self.MIN_K <= layer.input_size_per_partition <= 2560:
+                return "unsupported TP4 INT8 projection width"
+            if self.min_tokens >= self.max_tokens or config.scheduler_config.max_num_batched_tokens < self.min_tokens:
+                return "the model or scheduler token limits exclude INT8 MMRS"
         # MegaMoe holds the device AI CPU (KFC) comm resources; a second MC2
         # operator in this process fails HcclAllocComResourceByTiling (507018).
         if get_ascend_config().enable_fused_mc2 and is_mega_moe_supported():
@@ -218,16 +232,22 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
             return False
         # The model gates the token count to the range where fusion pays
         # off; TP ranks see the same count after the SP all-gather.
-        if self.int8_overlap:
-            # Follow the overlap kernel's validated prefill shapes.
-            if self.tp_size == 2:
-                if x.shape[0] != self.TP2_INT8_PREFILL_TOKENS or x.shape[1] != 4096:
-                    return False
-            elif not 8192 <= x.shape[0] <= 32768 or x.shape[1] > 2560:
-                return False
-        elif not self.min_tokens <= x.shape[0] < self.max_tokens:
+        if not self.min_tokens <= x.shape[0] < self.max_tokens:
+            return False
+        if self.int8_overlap and x.shape[1] != self.layer.input_size_per_partition:
             return False
         return self._weight_supported(x)
+
+    @staticmethod
+    def _weight_key(weight: torch.Tensor) -> tuple[int, int, int | None]:
+        # Inference tensors have no version counter. Reloads refresh the buffer
+        # in process_weights_after_loading, including repeated loads.
+        return id(weight), weight.data_ptr(), None if weight.is_inference() else weight._version
+
+    def prepare_mmrs_weight(self, weight: torch.Tensor) -> None:
+        """Retain the checkpoint view separately from QuantMatmul's packed weight."""
+        self.layer.register_buffer("mmrs_weight", weight, persistent=False)
+        self._mmrs_source = self._weight_key(self.layer.weight)
 
     def _weight_supported(self, x: torch.Tensor) -> bool:
         """Check the weight layout for the fused kernel, per forward.
@@ -239,6 +259,10 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         """
         weight = self.layer.weight
         if self.int8_overlap:
+            cached = getattr(self.layer, "mmrs_weight", None)
+            if cached is None or self._weight_key(weight) != self._mmrs_source:
+                return False
+            weight = cached
             return (
                 weight.dtype == torch.int8
                 and weight.shape == (x.shape[1], self.layer.output_size)
@@ -282,7 +306,7 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
             quantized, token_scale = torch_npu.npu_dynamic_quant(input_.contiguous())
             output, _ = torch_npu.npu_quant_mm_reduce_scatter(
                 quantized,
-                self.layer.weight,
+                self.layer.mmrs_weight,
                 self.hcom,
                 self.tp_size,
                 x1_scale=token_scale.reshape(-1, 1),
@@ -296,7 +320,7 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
                 input_.shape[1],
                 output.shape[1],
                 self.tp_size,
-                self.layer.weight.stride(),
+                self.layer.mmrs_weight.stride(),
             )
             return output
         # comm_mode is left to the device adaptor's per-platform default
