@@ -814,6 +814,7 @@ class AscendSharedExperts:
             if (
                 self.in_dtype == torch.float16
                 and integrated_out.dtype == split_out.dtype == torch.float16
+                and getattr(self.layer, "expert_gate", None) is not None
                 and get_current_hardware_profile().supports(HardwareCapability.FUSED_MOE_COMPATIBILITY)
                 and torch.allclose(integrated_out, split_out, rtol=1e-3, atol=8e-6)
             ):
