@@ -1,0 +1,6 @@
+pr: 25613
+entries:
+  - category: performance
+    text: >-
+      Optimized DSpark probabilistic speculative decoding with a fused
+      sampling operator.
