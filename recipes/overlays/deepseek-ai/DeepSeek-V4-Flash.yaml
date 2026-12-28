@@ -56,6 +56,7 @@ variants:
     hardware_overrides:
       ascend_910c:
         docker_image: quay.io/ascend/vllm-ascend:v0.30.0rc2-a3
+        docker_volumes: [/etc/hccn.conf]
         docker_serve_command: vllm serve
         install:
           pip: false
@@ -121,6 +122,7 @@ variants:
     hardware_overrides:
       ascend_910b:
         docker_image: quay.io/ascend/vllm-ascend:v0.32.0rc1
+        docker_volumes: [/etc/hccn.conf]
         docker_shm_size: '512g'
         docker_serve_command: vllm serve
         install:
@@ -382,7 +384,7 @@ presets:
     hardware: ascend_910c
     strategy: pd_cluster
     variants: [ascend_w8a8]
-    default: false
+    default: true
     description: "Two Atlas 800T A3 nodes: one prefill node (DP4 x TP4 with expert parallelism) and one decode node (DP16 x TP1) exchanging KV cache over Mooncake behind the Ascend proxy."
     select:
       pd_router: ascend

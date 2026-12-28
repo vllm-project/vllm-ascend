@@ -4,9 +4,12 @@ variants:
     hub: modelscope
     precision: bf16
     tp: 1
-    label: BF16 · Ascend A2 graph
+    label: BF16 (Ascend)
     vram_minimum_gb: 3
-    description: Pinned 0.9B BF16 graph configuration on one Ascend 910B4 (32 GB HBM). Historical 910B3 evidence is documented separately; stable 910B3 serving is not claimed. Context uses the checkpoint default; 16384 is the batch-token budget. Long-context inputs are not validated.
+    description: >-
+      Native BF16 checkpoint of the 0.9B PaddleOCR-VL model, pinned with decode graph capture for one Ascend 910B4 (32
+      GB HBM). Context uses the checkpoint default; 16384 is the batch-token budget, so long-context inputs are not
+      covered.
     supported_hardware:
       - ascend_910b4
     hardware_overrides:

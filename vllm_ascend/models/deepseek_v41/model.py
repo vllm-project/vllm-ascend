@@ -96,7 +96,6 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_reduce_scatter,
     sp_shard,
 )
-from vllm_ascend.models.deepseek_v41.mega_mhc import mega_mhc, mega_mhc_qkv
 from vllm_ascend.models.deepseek_v41.mega_mhc_moe import mega_mhc_moe
 from vllm_ascend.ops.dsa import AscendDeepseekSparseAttention, DSAModules
 from vllm_ascend.ops.fused_moe.router.fused_topk_router import (
@@ -419,23 +418,39 @@ class DeepseekV41MoE(nn.Module):
             image_token_mask,
         )
 
+    @property
+    def needs_fp32_router_input(self) -> bool:
+        # The internal runner only consumes a pre-cast activation with a pre-cast gate.
+        if self.experts.is_internal_router:
+            return hasattr(self.gate, "weight_fp32")
+        return self.gate.weight.dtype == torch.float32
+
     def forward(
         self,
         hidden_states: torch.Tensor,
         input_ids: torch.Tensor | None = None,
         already_sequence_parallel: bool = False,
+        *,
+        hidden_states_fp32: torch.Tensor | None = None,
     ) -> torch.Tensor:
         num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
+        if hidden_states_fp32 is not None and self.needs_fp32_router_input:
+            hidden_states_fp32 = hidden_states_fp32.view(-1, hidden_dim)
+        else:
+            hidden_states_fp32 = None
         # Chunk the hidden states so they aren't replicated across TP ranks.
         # This avoids duplicate computation in self.experts.
         # TODO: We can replace the all_reduce at the end of attn with a
         # reduce_scatter instead of chunking here.
         if self.is_sequence_parallel and not already_sequence_parallel:
             hidden_states = sp_shard(hidden_states)
+            if hidden_states_fp32 is not None:
+                hidden_states_fp32 = sp_shard(hidden_states_fp32)
 
         # An internal router applies the gate inside the MoE runner.
-        router_logits = hidden_states if self.experts.is_internal_router else self.gate(hidden_states)
+        router_input = hidden_states if hidden_states_fp32 is None else hidden_states_fp32
+        router_logits = router_input if self.experts.is_internal_router else self.gate(router_input)
         fused_moe_out = self.experts(
             hidden_states=hidden_states,
             router_logits=router_logits,
@@ -1147,6 +1162,17 @@ def prepare_mega_gate_image_mask(input_ids: torch.Tensor | None, config) -> torc
     return deepseek_v4_image_token_mask(input_ids.reshape(-1), base)
 
 
+def _is_disaggregated_pd(transfer) -> bool:
+    if transfer is None:
+        return False
+    pd_roles = ("kv_producer", "kv_consumer")
+    if transfer.kv_role in pd_roles or transfer.kv_connector == "DecodeBenchConnector":
+        return True
+    return transfer.kv_connector == "MultiConnector" and any(
+        child.get("kv_role") in pd_roles for child in (transfer.kv_connector_extra_config or {}).get("connectors", [])
+    )
+
+
 def _uses_masked_mc2_graph(vllm_config, moe_config, is_draft_layer: bool) -> bool:
     from vllm_ascend.ascend_forward_context import use_cann_megamoe
     from vllm_ascend.ops.fused_moe.moe_comm_method import get_moe_comm_method
@@ -1218,6 +1244,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             prefix=f"{prefix}.mlp",
             is_draft_layer=is_draft_layer,
         )
+        self._is_disaggregated_pd = _is_disaggregated_pd(getattr(vllm_config, "kv_transfer_config", None))
         self.use_deepgemm_mega_mhc = (
             config.hc_mult == 4
             and config.hidden_size % 1024 == 0
@@ -1294,85 +1321,89 @@ class DeepseekV41DecoderLayer(nn.Module):
             comb.unsqueeze(0),
         ).squeeze(0)
 
-    def _supports_deepgemm_mega_mhc(self, x, residual, norm):
-        return self.use_deepgemm_mega_mhc and x.dtype == residual.dtype == norm.weight.dtype == torch.bfloat16
+    def _forward_ffn(self, x, residual, attn_mixes: MHCMixes, input_ids, image_token_mask=None):
+        # MegaMoE writes directly into expert buffers and requires an unchanged local token layout.
+        if (
+            self.use_deepgemm_mega_mhc
+            and not self.use_sequence_parallel
+            and not self.use_pcp
+            and x.shape[0] > 0
+            and x.dtype == residual.dtype == self.post_attention_layernorm.weight.dtype == torch.bfloat16
+            and (fused_ffn := getattr(self.mlp, "forward_after_mega_mhc", None)) is not None
+            and self.mlp.tp_size == 1
+        ):
+            outputs = fused_ffn(
+                x,
+                residual,
+                attn_mixes.pre,
+                attn_mixes.post,
+                attn_mixes.comb,
+                self.hc_ffn_fn,
+                self.hc_ffn_scale,
+                self.hc_ffn_base,
+                self.post_attention_layernorm.weight,
+                self.norm_eps,
+                self.hc_eps,
+                self.hc_sinkhorn_iters,
+                input_ids=input_ids,
+                image_token_mask=image_token_mask,
+            )
+            if outputs is not None:
+                residual, x, post, comb, pre = outputs
+                return residual, x, MHCMixes(pre=pre, post=post, comb=comb)
 
-    def _mega_mhc_args(self, x, residual, mixes: MHCMixes, *, projection, scale, base, norm):
-        """Pack one boundary's inputs for MegaMHC and the optional fused MoE consumer."""
-        return (
+        outputs, fp32, _ = DeviceOperator.megamhc(
             x,
             residual,
-            mixes.pre,
-            mixes.post,
-            mixes.comb,
-            projection,
-            scale,
-            base,
-            norm.weight,
+            attn_mixes,
+            self.hc_ffn_fn,
+            self.hc_ffn_scale,
+            self.hc_ffn_base,
+            self.post_attention_layernorm,
             self.norm_eps,
             self.hc_eps,
             self.hc_sinkhorn_iters,
+            hc_post=self.hc_post,
+            hc_pre=self.hc_pre,
+            is_disaggregated=self._is_disaggregated_pd,
+            deepgemm_enabled=self.use_deepgemm_mega_mhc,
+            return_fp32=not self.use_deepgemm_mega_mhc and self.mlp.needs_fp32_router_input,
         )
-
-    def _forward_ffn(self, x, residual, attn_mixes: MHCMixes, input_ids, image_token_mask=None):
-        norm = self.post_attention_layernorm
-        if self._supports_deepgemm_mega_mhc(x, residual, norm):
-            args = self._mega_mhc_args(
-                x,
-                residual,
-                attn_mixes,
-                projection=self.hc_ffn_fn,
-                scale=self.hc_ffn_scale,
-                base=self.hc_ffn_base,
-                norm=norm,
-            )
-            # A direct write into the expert buffer needs the unchanged local token layout.
-            fused_ffn = getattr(self.mlp, "forward_after_mega_mhc", None)
-            if (
-                fused_ffn is not None
-                and not self.use_sequence_parallel
-                and not self.use_pcp
-                and self.mlp.tp_size == 1
-                and x.shape[0] > 0
-            ):
-                outputs = fused_ffn(*args, input_ids=input_ids, image_token_mask=image_token_mask)
-                if outputs is not None:
-                    residual, x, post, comb, pre = outputs
-                    return residual, x, MHCMixes(pre=pre, post=post, comb=comb)
-            residual, x, post, comb, pre = mega_mhc(*args)
-        else:
-            residual = self.hc_post(x, residual, attn_mixes.post, attn_mixes.comb)
-            x, post, comb, pre = self.hc_pre(
-                residual, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base, attn_mixes.pre
-            )
-            x = norm(x)
-        x = self.mlp(x, input_ids=input_ids, already_sequence_parallel=self.use_sequence_parallel)
+        residual, x, post, comb, pre = outputs
+        x = self.mlp(
+            x,
+            input_ids=input_ids,
+            already_sequence_parallel=self.use_sequence_parallel,
+            hidden_states_fp32=fp32,
+        )
         return residual, x, MHCMixes(pre=pre, post=post, comb=comb)
 
     def _prepare_attention_input(self, hidden_states, pre_mix):
         x, post, comb, pre = self.hc_pre(hidden_states, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, pre_mix)
         return self.input_layernorm(x), MHCMixes(pre=pre, post=post, comb=comb)
 
-    def _try_fuse_attention_input(self, x, residual, ffn_mixes: MHCMixes, mhc_state: DecoderMHCState):
-        norm = self.input_layernorm
-        # Engram must update the materialized residual before attention.
-        if self.engram is not None or not self._supports_deepgemm_mega_mhc(x, residual, norm):
-            return None
-        args = self._mega_mhc_args(
+    def _prepare_cross_layer_input(self, x, residual, ffn_mixes: MHCMixes, mhc_state: DecoderMHCState, hc_post):
+        outputs, _, packed_qkv = DeviceOperator.megamhc(
             x,
             residual,
             ffn_mixes,
-            projection=self.hc_attn_fn,
-            scale=self.hc_attn_scale,
-            base=self.hc_attn_base,
-            norm=norm,
+            self.hc_attn_fn,
+            self.hc_attn_scale,
+            self.hc_attn_base,
+            self.input_layernorm,
+            self.norm_eps,
+            self.hc_eps,
+            self.hc_sinkhorn_iters,
+            hc_post=hc_post,
+            is_disaggregated=self._is_disaggregated_pd,
+            deepgemm_enabled=self.use_deepgemm_mega_mhc,
+            can_pack_qkv=self._can_emit_packed_attention_input,
         )
-        if self._can_emit_packed_attention_input(x):
-            residual, x, post, comb, pre, activation, scale = mega_mhc_qkv(*args)
-            mhc_state.attention_qkv = (activation, scale)
-        else:
-            residual, x, post, comb, pre = mega_mhc(*args)
-        return residual, (x, MHCMixes(pre=pre, post=post, comb=comb))
+        residual, hidden, post, comb, pre = outputs
+        if hidden is not None:
+            mhc_state.attention_inputs = hidden, MHCMixes(pre=pre, post=post, comb=comb)
+            mhc_state.attention_qkv = packed_qkv
+        return residual
 
     def _can_emit_packed_attention_input(self, x):
         if (
@@ -1425,13 +1456,11 @@ class DeepseekV41DecoderLayer(nn.Module):
             x = sp_reduce_scatter(x)
         image_token_mask = mhc_state.image_token_mask if mhc_state is not None else None
         residual, x, ffn_mixes = self._forward_ffn(x, hidden_states, attn_mixes, input_ids, image_token_mask)
-        if mhc_state is not None and next_layer is not None:
-            prepared = next_layer._try_fuse_attention_input(x, residual, ffn_mixes, mhc_state)
-            if prepared is not None:
-                # Aux heads still read the materialized residual.
-                hidden_states, mhc_state.attention_inputs = prepared
-                return hidden_states, ffn_mixes.pre
-        hidden_states = self.hc_post(x, residual, ffn_mixes.post, ffn_mixes.comb)
+        # Engram must update the materialized residual before attention.
+        if mhc_state is not None and next_layer is not None and next_layer.engram is None:
+            hidden_states = next_layer._prepare_cross_layer_input(x, residual, ffn_mixes, mhc_state, self.hc_post)
+        else:
+            hidden_states = self.hc_post(x, residual, ffn_mixes.post, ffn_mixes.comb)
         return hidden_states, ffn_mixes.pre
 
 
