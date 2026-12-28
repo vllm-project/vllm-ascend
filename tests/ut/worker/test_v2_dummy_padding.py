@@ -1,4 +1,5 @@
 from contextlib import contextmanager, nullcontext
+from inspect import signature
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -7,7 +8,7 @@ import pytest
 import torch
 from vllm.config import CUDAGraphMode
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp
-from vllm.v1.worker.gpu.input_batch import set_dummy_context
+from vllm.v1.worker.gpu.input_batch import InputBatch, set_dummy_context
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.utils import get_uniform_decode_token_count
 
@@ -127,6 +128,18 @@ def test_capture_without_dummy_scope_keeps_existing_layout(buffers):
         batch = AscendInputBatch.make_dummy(1, 16, buffers)
     assert batch.num_tokens == batch.num_tokens_after_padding == 16
     assert batch.num_scheduled_tokens.tolist() == [16]
+
+
+@pytest.mark.skipif(
+    "num_reqs_after_padding" not in signature(InputBatch.make_dummy).parameters,
+    reason="This vLLM runner uses one request count for dummy batches",
+)
+def test_dummy_batch_preserves_separate_graph_request_capacity(buffers):
+    with patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"):
+        batch = AscendInputBatch.make_dummy(2, 6, buffers, max_query_len=3, num_reqs_after_padding=5)
+    assert (batch.num_reqs, batch.num_reqs_after_padding) == (2, 5)
+    np.testing.assert_array_equal(batch.query_start_loc_np, [0, 3, 6, 6, 6, 6])
+    np.testing.assert_array_equal(batch.seq_lens_np, [3, 3, 0, 0, 0])
 
 
 def test_dummy_batch_uses_upstream_active_rows_and_preserves_padding(buffers):

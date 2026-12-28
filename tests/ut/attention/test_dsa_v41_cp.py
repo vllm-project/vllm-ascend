@@ -531,6 +531,12 @@ def _batch(world, rank, scenario, *, decode_sharded=False):
         rows = [[0]] + [[] for _ in range(world - 1)]
         lengths, computed, flags = [1], [3], [True]
         local_lengths = [1, 0] if rank == 0 else [0, 0]
+    elif scenario == "adaptive":
+        assert world == 2 and decode_sharded
+        # One rank verifies two drafts and the other only the anchor.
+        lengths, computed, flags = [3, 1], [7, 8], [False, False]
+        rows = [[0, 1, 2], [3]]
+        local_lengths = [lengths[rank], 0, 0, 0]
     else:
         assert scenario in {"decode", "dummy"}
         if decode_sharded:
@@ -544,13 +550,15 @@ def _batch(world, rank, scenario, *, decode_sharded=False):
             lengths, computed, flags = [6], [8], [False]
             local_lengths = [6, 0, 0, 0]
 
-    graph = scenario in {"decode", "dummy"} and not decode_sharded
+    graph = scenario == "adaptive" or (scenario in {"decode", "dummy"} and not decode_sharded)
     positions = torch.cat([torch.arange(start, start + length) for start, length in zip(computed, lengths)])
     num_tokens = len(positions)
     num_reqs = len(lengths)
     global_reqs = 4 if graph else num_reqs
     global_padded = 24 if graph else num_tokens + 2
     local_padded = 24 if graph else max(map(len, rows)) + 2
+    if scenario == "adaptive":
+        global_padded, local_padded = 8, 4
     offsets = np.array([0, *np.cumsum(lengths), *([num_tokens] * (global_reqs - num_reqs))], dtype=np.int32)
     seq_lens = torch.tensor(
         [start + length for start, length in zip(computed, lengths)] + [0] * (global_reqs - num_reqs), dtype=torch.int32
@@ -597,6 +605,7 @@ def _batch(world, rank, scenario, *, decode_sharded=False):
     for peer, ids in enumerate(rows):
         gathered_slots[peer, : len(ids)] = slots[ids]
     context = AscendPCPAttentionContext(
+        graph_uniform_query_len=lengths[0] if scenario in {"decode", "dummy"} else None,
         global_batch=global_batch,
         segments_by_rank=_rank_segments(global_batch, world, decode_sharded=decode_sharded),
         global_block_tables=(tables, tables if scenario == "dummy" else tables + 16),
@@ -614,7 +623,11 @@ def _batch(world, rank, scenario, *, decode_sharded=False):
         dtype=torch.int32,
     )
     local_tables = tables.repeat_interleave(2, dim=0)[: len(local_lengths)]
-    if scenario in {"decode", "dummy"}:
+    if scenario == "adaptive":
+        local_flags = [False] * len(local_lengths)
+        local_tables = torch.zeros_like(tables)
+        local_tables[0] = tables[rank]
+    elif scenario in {"decode", "dummy"}:
         local_flags = [False] * len(local_lengths)
         if decode_sharded:
             local_tables = tables[local_ids] if local_ids else torch.zeros_like(tables[:1])
@@ -679,6 +692,25 @@ def _build_planes(builders, batch):
 
 
 class TestPCPMetadata:
+    @pytest.mark.parametrize("rank", [0, 1])
+    def test_sharded_variable_graph_preserves_query_and_ring_boundaries(self, builders, rank):
+        owners = builders(2, rank, max_seqs=4, specialized=True, decode_sharded=True)
+        batch = _batch(2, rank, "adaptive", decode_sharded=True)
+        # The scheduler retains the unpruned widths for speculative sampling.
+        batch.context.global_batch.num_scheduled_tokens[:] = 6
+        metadata = _build_planes(owners, batch)
+        width = batch.lengths[rank]
+        for prefix in PREFIXES.values():
+            local = metadata[prefix]
+            assert local.query_start_loc.tolist() == [0, width, width, width, width]
+            assert local.global_metadata.query_start_loc.tolist() == [0, 3, 4, 4, 4]
+            assert local.global_metadata.max_query_len == 3
+        state = metadata[PREFIXES["compressor_state"]]
+        assert state.c2_ring_metadata[1].tolist() == [width, 0, 0, 0]
+        assert state.global_metadata.c2_ring_metadata[1].tolist() == [3, 1, 0, 0]
+        assert state.c2_metadata.send_valid_mask.sum() == width
+        assert state.c2_metadata.ring_request_indices.tolist() == [0, 0, 0, 1, -1, -1, -1, -1]
+
     def test_compact_replay_skips_c2_metadata(self, builders):
         batch = _batch(2, 0, "prefill")
         common = batch.local.replace(pcp_context=replace(batch.context, segments_by_rank=None))

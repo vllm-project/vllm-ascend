@@ -5,12 +5,11 @@
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, ClassVar
 
+import numpy as np
 import torch
 from vllm.config import VllmConfig
 from vllm.distributed import get_pcp_group, get_tp_group
 from vllm.logger import logger
-from vllm.v1.attention.backend import AttentionCGSupport
-from vllm.v1.kv_cache_interface import AttentionSpec
 
 from vllm_ascend.attention import dsa_v1
 from vllm_ascend.attention.dsa_attn_kv_plan import (
@@ -117,14 +116,6 @@ class AscendDSAPCPMetadataBuilder(AscendDSAMetadataBuilder):
         )
         self._global_rope_buffers: dict[tuple[str, str], tuple[torch.Tensor, torch.Tensor]] = {}
 
-    @classmethod
-    def get_cudagraph_support(
-        cls: type["AscendDSAPCPMetadataBuilder"],
-        vllm_config: VllmConfig,
-        kv_cache_spec: AttentionSpec,
-    ) -> AttentionCGSupport:
-        return AttentionCGSupport.UNIFORM_BATCH
-
     def _prepare_graph_pcp_context(
         self,
         pcp_context: "AscendPCPAttentionContext",
@@ -158,13 +149,15 @@ class AscendDSAPCPMetadataBuilder(AscendDSAMetadataBuilder):
     def _build_graph_common_attn_metadata(
         common_attn_metadata: AscendCommonAttentionMetadata,
         num_actual_reqs: int | None,
+        uniform_query_len: int | None = None,
     ) -> AscendCommonAttentionMetadata:
         """Restore DSA graph request metadata after PCP partitioning.
 
-        PCP preserves the fixed graph token shape, but represents the padded
-        local rows as zero-token requests. DSA requires the query offsets to
-        cover every decode graph token, so expand the padded query offsets in
-        both the NPU and CPU metadata views. A regular decode has one query
+        PCP represents padded local rows as zero-token requests. A selected
+        uniform FULL graph requires those slots to keep its captured query
+        width. Expand only that graph's padding in both NPU and CPU metadata;
+        variable graphs and eager batches retain the supplied offsets.
+        A regular uniform decode has one query
         token per request, while MTP verification has a fixed K+1 query
         length. Padded slot mappings are invalidated separately.
 
@@ -187,7 +180,9 @@ class AscendDSAPCPMetadataBuilder(AscendDSAMetadataBuilder):
         ``num_actual_reqs`` remains 2, and the two padded slot mappings remain
         invalid.
         """
-        if num_actual_reqs is None:
+        # Equal runtime lengths (including zero drafts) cannot distinguish a
+        # variable graph from a fixed-width graph. Use the selected descriptor.
+        if uniform_query_len is None or num_actual_reqs is None:
             return common_attn_metadata
         num_reqs = common_attn_metadata.num_reqs
         if num_reqs <= num_actual_reqs:
@@ -197,8 +192,7 @@ class AscendDSAPCPMetadataBuilder(AscendDSAMetadataBuilder):
         if is_prefilling is not None and bool(is_prefilling.any()):
             return common_attn_metadata
 
-        # FULL_DECODE_ONLY uses the same query length for every request.
-        query_len = common_attn_metadata.num_input_tokens // num_reqs
+        query_len = uniform_query_len
         padded_offsets = slice(num_actual_reqs + 1, num_reqs + 1)
         padding_start = (num_actual_reqs + 1) * query_len
         padding_end = (num_reqs + 1) * query_len
@@ -238,16 +232,20 @@ class AscendDSAPCPMetadataBuilder(AscendDSAMetadataBuilder):
     ) -> AscendCommonAttentionMetadata:
         global_batch = pcp_context.global_batch
         num_reqs = global_batch.num_reqs_after_padding
+        # After adaptive verification the scheduler still reports the original
+        # draft widths. Only the live offsets describe the cache update rows.
+        query_start_loc_np = global_batch.query_start_loc_np
+        query_lens = np.diff(query_start_loc_np[: global_batch.num_reqs + 1])
         return AscendCommonAttentionMetadata(
             query_start_loc=global_batch.query_start_loc,
-            query_start_loc_cpu=torch.from_numpy(global_batch.query_start_loc_np),
+            query_start_loc_cpu=torch.from_numpy(query_start_loc_np),
             seq_lens=global_batch.seq_lens[:num_reqs],
             seq_lens_cpu=torch.from_numpy(global_batch.seq_lens_np)[:num_reqs],
             seq_lens_cpu_upper_bound=global_batch.seq_lens_cpu_upper_bound[:num_reqs],
             num_computed_tokens_cpu=torch.from_numpy(global_batch.num_computed_tokens_np),
             num_reqs=num_reqs,
             num_actual_tokens=global_batch.num_tokens,
-            max_query_len=int(global_batch.num_scheduled_tokens.max()),
+            max_query_len=int(query_lens.max(initial=0)),
             max_seq_len=local_common_attn_metadata.max_seq_len,
             block_table_tensor=pcp_context.global_block_tables[cache_group_idx],
             slot_mapping=pcp_context.global_slot_mappings[cache_group_idx],
@@ -387,6 +385,7 @@ class AscendDSAPCPMetadataBuilder(AscendDSAMetadataBuilder):
                 global_common_attn_metadata = self._build_graph_common_attn_metadata(
                     global_common_attn_metadata,
                     pcp_context.global_batch.num_reqs,
+                    uniform_query_len=pcp_context.graph_uniform_query_len,
                 )
                 shared["pcp_global_common"] = global_common_attn_metadata
             # Physical cache addresses and causality remain group-specific.
@@ -439,6 +438,7 @@ class AscendDSAPCPMetadataBuilder(AscendDSAMetadataBuilder):
             local_common_attn_metadata = self._build_graph_common_attn_metadata(
                 local_common_attn_metadata,
                 num_actual_reqs,
+                uniform_query_len=pcp_context.graph_uniform_query_len,
             )
             shared["pcp_local_offsets"] = (
                 local_common_attn_metadata.query_start_loc,

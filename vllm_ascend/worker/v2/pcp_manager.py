@@ -17,6 +17,7 @@
 # This file is a part of the vllm-ascend project.
 #
 
+from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
@@ -42,7 +43,21 @@ from vllm_ascend.worker.v2.attn_utils import build_attn_state
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 
 if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.model_runner import BatchReqState
+    from vllm.v1.worker.gpu.spec_decode.adaptive_verification import AdmittedDraftCounts
     from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
+
+    DraftAllocation = tuple[torch.Tensor, torch.Tensor, int, AdmittedDraftCounts | None]
+
+
+@dataclass(frozen=True)
+class ShardedAVDispatch:
+    """One allocation shared by graph dispatch, target preparation and PCP partitioning."""
+
+    idx_mapping: torch.Tensor
+    allocation: "DraftAllocation"
+    query_lens: np.ndarray
+    chunks_by_rank: list[list[tuple[int, int, int]]] | None
 
 
 @dataclass(frozen=True)
@@ -62,6 +77,8 @@ class AscendPCPAttentionContext:
     local_to_global_req_indices: tuple[int, ...] | None = None
     # Actual local tokens in the unpartitioned batch, excluding padding.
     local_token_indices: torch.Tensor | None = None
+    # Width of the selected uniform FULL graph; None preserves AV offsets.
+    graph_uniform_query_len: int | None = None
     # Padded tensor width consumed by each rank's model forward.
     local_num_tokens: int | None = None
     # Local request order, including dual-chunk duplicates and graph padding.
@@ -142,6 +159,9 @@ class AscendPCPManager(PCPManager):
     # publishes this before graph dispatch; partition_batch later receives the
     # same mask on AscendInputBatch and keeps the original request phase intact.
     _dispatch_prefill_runs_as_decode_np: np.ndarray | None = None
+    _adaptive_global_num_tokens: int | None = None
+    sharded_av: ShardedAVDispatch | None = None
+    _graph_uniform_query_len: int | None = None
 
     def __init__(
         self,
@@ -230,6 +250,153 @@ class AscendPCPManager(PCPManager):
         # size is shared by all drafts and says nothing about their aux rows.
         self._is_draft_prefill_sharded = isinstance(speculator, TargetDependentARSpeculator)
 
+    def clear_adaptive_dispatch(self) -> None:
+        """Clear the previous step's budget before dummy or non-AV execution."""
+        self._adaptive_global_num_tokens = None
+        self.sharded_av = None
+
+    def set_adaptive_dispatch(
+        self,
+        *,
+        num_tokens_after_av: int,
+        num_scheduled_tokens: np.ndarray,
+        num_draft_tokens: np.ndarray,
+        is_prefilling: np.ndarray,
+    ) -> None:
+        """Save a replicated AV budget. No per-request host transfer is needed."""
+        self.clear_adaptive_dispatch()
+        verification = num_draft_tokens > 0
+        num_verify_reqs = int(np.count_nonzero(verification))
+        if not verification[:num_verify_reqs].all():
+            raise ValueError("Adaptive PCP requires verification requests to form a contiguous prefix.")
+        if self.shard_decode_requests:
+            raise ValueError("Sharded PCP requires per-request draft allocation before dispatch.")
+        if is_prefilling[:num_verify_reqs].any():
+            raise ValueError("Adaptive PCP requires the scheduler to disable prefill draft placeholders.")
+        removed = int(num_scheduled_tokens.sum()) - num_tokens_after_av
+        if not 0 <= removed <= int(num_draft_tokens.sum()):
+            raise ValueError("Adaptive PCP budget must retain all non-draft input rows.")
+        self._adaptive_global_num_tokens = num_tokens_after_av
+
+    def set_sharded_adaptive_dispatch(
+        self,
+        batch_state: "BatchReqState",
+        idx_mapping: torch.Tensor,
+        allocation: "DraftAllocation",
+    ) -> None:
+        """Materialize exact widths once, before selecting a rank-local graph."""
+        self.clear_adaptive_dispatch()
+        drafts = batch_state.num_draft_tokens_np
+        assert self.shard_decode_requests and drafts is not None
+        scheduled = batch_state.num_scheduled_tokens
+        if np.any(batch_state.is_prefilling_np & (drafts > 0)):
+            raise ValueError("Adaptive PCP requires the scheduler to disable prefill draft placeholders.")
+        _, _, budget, admitted = allocation
+        if budget == 0:
+            widths = scheduled - drafts
+        elif budget == int(drafts.sum()):
+            widths = scheduled
+        else:
+            if admitted is None:
+                raise RuntimeError("Sharded PCP requires admitted draft counts for partial verification.")
+            kept = admitted.wait()
+            if kept.shape != drafts.shape or np.any((kept < 0) | (kept > drafts)):
+                raise ValueError("Invalid per-request PCP draft allocation.")
+            widths = scheduled - drafts + kept
+        if int(widths.sum()) != batch_state.num_tokens or np.any(widths <= 0):
+            raise ValueError("PCP query lengths do not match the adaptive verification budget.")
+        prefilling = apply_prefill_as_decode_mask(
+            batch_state.is_prefilling_np, self._dispatch_prefill_runs_as_decode_np
+        )
+        chunks = None if prefilling.any() else self._balance_decode_chunks(widths)
+        self.sharded_av = ShardedAVDispatch(idx_mapping, allocation, widths, chunks)
+
+    def _balance_decode_chunks(self, widths: np.ndarray) -> list[list[tuple[int, int, int]]] | None:
+        """Improve on round-robin without increasing the maximum requests per rank.
+
+        Assign a wave of P requests in descending width to the P least-loaded
+        ranks in order. Keep the original batch order within each shard, and
+        retain upstream ownership on ties. All ranks use the same admitted widths.
+        """
+        size = self.pcp_world_size
+        if len(widths) <= size:
+            return None
+        peak = max(int(widths[rank::size].sum()) for rank in range(size))
+        if peak <= max(int(widths.max()), (int(widths.sum()) + size - 1) // size):
+            return None
+
+        lengths = widths.tolist()
+        order = sorted(range(len(lengths)), key=lengths.__getitem__, reverse=True)
+        loads = [0] * size
+        owners = [0] * len(lengths)
+        for start in range(0, len(order), size):
+            ranks = sorted(range(size), key=loads.__getitem__)
+            for idx, rank in zip(order[start : start + size], ranks):
+                owners[idx] = rank
+                loads[rank] += lengths[idx]
+        if max(loads) >= peak:
+            return None
+        chunks: list[list[tuple[int, int, int]]] = [[] for _ in range(size)]
+        for idx, rank in enumerate(owners):
+            chunks[rank].append((idx, 0, lengths[idx]))
+        return chunks
+
+    def _uses_adaptive_layout(self, batch: AscendInputBatch) -> bool:
+        return (
+            self._adaptive_global_num_tokens is not None
+            and batch.num_draft_tokens_per_req is not None
+            and not batch.is_dummy
+        )
+
+    def _build_batch_layout(
+        self,
+        num_scheduled_tokens: np.ndarray,
+        num_computed_tokens: np.ndarray,
+        is_prefilling: np.ndarray,
+        query_start_loc_np: np.ndarray,
+        padded_num_tokens: int | None = None,
+    ) -> tuple[list[list[RankSegment]], list[int]]:
+        # Parent partition_batch sets _global_batch before this call. Only the
+        # partition counts change: the global scheduling bounds stay intact.
+        batch = self._global_batch
+        partition_num_tokens = num_scheduled_tokens
+        if self.sharded_av is not None and batch is not None and not batch.is_dummy:
+            partition_num_tokens = self.sharded_av.query_lens
+        elif batch is not None and self._uses_adaptive_layout(batch):
+            # CPU offsets preserve the total verification prefix, not individual
+            # AV lengths. Every rank copies this entire prefix in the same order.
+            partition_num_tokens = np.diff(query_start_loc_np[: batch.num_reqs + 1])
+        segments, counts = super()._build_batch_layout(
+            partition_num_tokens,
+            num_computed_tokens,
+            is_prefilling,
+            query_start_loc_np,
+            padded_num_tokens=padded_num_tokens,
+        )
+        self._segments_by_rank = segments
+        return segments, counts
+
+    def _restore_adaptive_metadata(self, global_batch: AscendInputBatch, local_batch: AscendInputBatch) -> None:
+        """Restore device lengths and host bounds after partitioning and padding.
+
+        Parent partition_batch creates local metadata from placeholder counts
+        and clears local draft metadata. Use the untouched global batch to
+        identify the replicated prefix; keep local CPU offsets as placeholders.
+        """
+        verification = global_batch.num_draft_tokens_per_req > 0
+        num_verify_reqs = int(np.count_nonzero(verification))
+        # sort_batch_req_ids places verification requests first; they are never
+        # split or reordered when decode is replicated.
+        # Prefix continuity and replication were checked once before dispatch.
+        local_batch.query_start_loc[: num_verify_reqs + 1].copy_(global_batch.query_start_loc[: num_verify_reqs + 1])
+        local_batch.seq_lens[:num_verify_reqs].copy_(global_batch.seq_lens[:num_verify_reqs])
+        # Keep host lengths as scheduling bounds, as in ordinary AV preparation.
+        local_batch.num_scheduled_tokens[:num_verify_reqs] = global_batch.num_scheduled_tokens[:num_verify_reqs]
+        local_batch.seq_lens_cpu_upper_bound[:num_verify_reqs].copy_(
+            global_batch.seq_lens_cpu_upper_bound[:num_verify_reqs]
+        )
+        local_batch.seq_lens_np[:num_verify_reqs] = global_batch.seq_lens_np[:num_verify_reqs]
+
     # TODO(vllm-project/vllm#69512): Remove the local short-prefill
     # classification, dispatch sizing, and PCP partitioning overrides
     # once all supported vLLM versions provide equivalent behavior.
@@ -282,6 +449,15 @@ class AscendPCPManager(PCPManager):
         # replicated queries.
         return ~np.asarray(is_prefilling, dtype=np.bool_)
 
+    def _iter_rank_chunks(
+        self, rank: int, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray
+    ) -> Iterator[tuple[int, int, int]]:
+        dispatch = self.sharded_av
+        if dispatch is not None and dispatch.chunks_by_rank is not None and num_scheduled_tokens is dispatch.query_lens:
+            yield from dispatch.chunks_by_rank[rank]
+            return
+        yield from super()._iter_rank_chunks(rank, num_scheduled_tokens, is_prefilling)
+
     def get_num_tokens_for_dispatch(
         self,
         num_scheduled_tokens: np.ndarray,
@@ -289,7 +465,15 @@ class AscendPCPManager(PCPManager):
     ) -> int:
         """Size dispatch from the same phase classification as partitioning."""
         effective_is_prefilling = apply_prefill_as_decode_mask(is_prefilling, self._dispatch_prefill_runs_as_decode_np)
-        return super().get_num_tokens_for_dispatch(num_scheduled_tokens, effective_is_prefilling)
+        if self.sharded_av is not None:
+            num_scheduled_tokens = self.sharded_av.query_lens
+        num_tokens = super().get_num_tokens_for_dispatch(num_scheduled_tokens, effective_is_prefilling)
+        if self._adaptive_global_num_tokens is None:
+            return num_tokens
+        removed = int(num_scheduled_tokens.sum()) - self._adaptive_global_num_tokens
+        if not 0 <= removed <= num_tokens:
+            raise ValueError("Adaptive PCP dispatch requires a valid replicated token budget.")
+        return num_tokens - removed
 
     @staticmethod
     def validate_config(
@@ -318,25 +502,31 @@ class AscendPCPManager(PCPManager):
         if cudagraph_mode == CUDAGraphMode.FULL:
             raise NotImplementedError("MRV2 PCP does not support FULL CUDA graphs.")
 
-    def get_global_graph_num_reqs(self, batch_desc: BatchExecutionDescriptor) -> int | None:
-        """Global request capacity of a sharded FULL decode graph, if any.
-
-        Dispatch sizes the graph for the largest rank-local batch, while the
-        global batch keeps every request for cache updates and sampling.
-        """
+    def get_global_graph_shape(self, batch_desc: BatchExecutionDescriptor) -> tuple[int, int] | None:
+        """Global (requests, tokens) needed by graph-stable cache and restore buffers."""
         if not self.shard_decode_requests or batch_desc.cg_mode != CUDAGraphMode.FULL:
             return None
-        # FULL graphs are dispatched only for uniform decode batches.
-        assert batch_desc.num_reqs is not None and batch_desc.uniform_token_count is not None
-        return self._get_global_graph_num_reqs(batch_desc.num_reqs, batch_desc.uniform_token_count)
-
-    def _get_global_graph_num_reqs(self, num_local_reqs: int, query_len: int) -> int:
-        assert self.global_input_buffers is not None
-        return min(
-            num_local_reqs * self.pcp_world_size,
-            self.global_input_buffers.max_num_reqs,
-            self.global_input_buffers.max_num_tokens // query_len,
+        assert batch_desc.num_reqs is not None
+        return self._global_graph_shape(
+            batch_desc.num_reqs, batch_desc.num_tokens, batch_desc.uniform_token_count, batch_desc.max_query_len
         )
+
+    def _global_graph_shape(
+        self, local_reqs: int, local_tokens: int, uniform_width: int | None, max_width: int | None
+    ) -> tuple[int, int]:
+        """Use the same capacities during dummy capture and real replay."""
+        buffers = self.global_input_buffers
+        assert buffers is not None
+        reqs = min(local_reqs * self.pcp_world_size, buffers.max_num_reqs)
+        if uniform_width is not None:
+            reqs = min(reqs, buffers.max_num_tokens // uniform_width)
+            return reqs, reqs * uniform_width
+
+        # A varlen graph fixes token and request capacities independently.
+        # The average width of its dummy batch is not a per-request limit.
+        assert max_width is not None
+        tokens = min(local_tokens * self.pcp_world_size, buffers.max_num_tokens, reqs * max_width)
+        return reqs, tokens
 
     def _full_decode_requests_are_token_sized(self, global_batch: AscendInputBatch) -> bool:
         """Whether a FULL_DECODE_ONLY graph replays exactly one token per padded request.
@@ -349,12 +539,8 @@ class AscendPCPManager(PCPManager):
             not has_requests_to_run_as_prefill(global_batch)
             and self.vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
             and global_batch.num_draft_tokens == 0
+            and not getattr(self.vllm_config.speculative_config, "enable_adaptive_verification", False)
         )
-
-    def _build_batch_layout(self, *args, **kwargs):
-        segments, counts = super()._build_batch_layout(*args, **kwargs)
-        self._segments_by_rank = segments
-        return segments, counts
 
     def partition_batch(
         self,
@@ -362,6 +548,9 @@ class AscendPCPManager(PCPManager):
         batch_desc: BatchExecutionDescriptor,
     ) -> AscendInputBatch:
         """Partition the batch and update Ascend-specific local metadata."""
+        self._graph_uniform_query_len = (
+            batch_desc.uniform_token_count if batch_desc.cg_mode == CUDAGraphMode.FULL else None
+        )
         prefill_runs_as_decode = getattr(input_batch, "prefill_runs_as_decode_np", None)
         effective_is_prefilling = apply_prefill_as_decode_mask(input_batch.is_prefilling_np, prefill_runs_as_decode)
         partition_input = input_batch
@@ -410,6 +599,8 @@ class AscendPCPManager(PCPManager):
         # local requests. Replicated decode graphs are padded below instead.
         padded_num_reqs = batch_desc.num_reqs if batch_desc.cg_mode == CUDAGraphMode.FULL else None
         local_batch = self._finalize_partition(input_batch, local_batch, padded_num_reqs)
+        if self._uses_adaptive_layout(input_batch):
+            self._restore_adaptive_metadata(input_batch, local_batch)
         # Upstream draft prefill reuses _local_batch; keep it the exact batch the
         # target ran, including Ascend FIA/graph padding, so the draft input
         # length equals the target metadata's last query offset.
@@ -428,7 +619,10 @@ class AscendPCPManager(PCPManager):
         if not self.shard_decode_requests:
             local_batch = self._pad_replicated_decode_graph(global_batch, local_batch)
         elif padded_num_reqs is not None:
-            self._pad_uniform_query_start_loc(global_batch, local_batch)
+            if self._graph_uniform_query_len is None:
+                self._pad_sharded_varlen_query_start_loc(local_batch)
+            else:
+                self._pad_uniform_query_start_loc(local_batch, self._graph_uniform_query_len)
 
         if local_batch.num_tokens == 0:
             # An empty rank keeps one zero-token placeholder request whose
@@ -465,17 +659,32 @@ class AscendPCPManager(PCPManager):
         self._hidden_restore_idx = restore_idx
 
     @staticmethod
-    def _pad_uniform_query_start_loc(global_batch: AscendInputBatch, local_batch: AscendInputBatch) -> None:
+    def _pad_sharded_varlen_query_start_loc(local_batch: AscendInputBatch) -> None:
+        """Preserve admitted widths; assign all extra rows to dummy requests."""
+        tokens = local_batch.num_tokens
+        extra = local_batch.num_tokens_after_padding - tokens
+        if not extra:
+            return
+        # The upstream placeholder on an idle rank is a dummy row too.
+        actual = local_batch.num_reqs if tokens else 0
+        padding = local_batch.num_reqs_after_padding - actual
+        if padding <= 0 or extra < 0:
+            raise ValueError("PCP variable-length decode graph cannot hold this shard.")
+        offsets = local_batch.query_start_loc_np
+        offsets[actual + 1 :] = tokens + np.arange(1, padding + 1, dtype=np.int32) * extra // padding
+        async_tensor_h2d(offsets, out=local_batch.query_start_loc)
+
+    @staticmethod
+    def _pad_uniform_query_start_loc(local_batch: AscendInputBatch, query_len: int | None) -> None:
         """Give every row of a uniform FULL graph the captured query width.
 
         FIA needs query offsets that cover the whole padded input, including
         padding rows and the placeholder of an empty rank. Their sequence
         lengths and slots stay invalid.
         """
-        num_reqs = local_batch.num_reqs_after_padding
-        query_len = local_batch.num_tokens_after_padding // num_reqs
-        if np.any(global_batch.num_scheduled_tokens != query_len):
+        if query_len is None:
             return
+        num_reqs = local_batch.num_reqs_after_padding
         local_batch.query_start_loc_np[:] = np.arange(num_reqs + 1, dtype=np.int32) * query_len
         async_tensor_h2d(local_batch.query_start_loc_np, out=local_batch.query_start_loc)
 
@@ -487,8 +696,6 @@ class AscendPCPManager(PCPManager):
         """Pad a replicated decode batch to the fixed FULL-graph layout."""
         graph_num_tokens = global_batch.num_tokens_after_padding
         is_decode_only = not has_requests_to_run_as_prefill(global_batch)
-        # FULL_DECODE_ONLY graphs capture one token for every padded request.
-        # Other graph modes may pad tokens without padding request metadata.
         is_full_decode_graph = self._full_decode_requests_are_token_sized(global_batch)
         graph_num_reqs = (
             global_batch.num_tokens_after_padding if is_full_decode_graph else global_batch.num_reqs_after_padding
@@ -708,23 +915,21 @@ class AscendPCPManager(PCPManager):
     def _build_sharded_dummy_attention_context(
         self,
         input_batch: AscendInputBatch,
-        query_len: int,
+        query_len: int | None,
     ) -> AscendPCPAttentionContext:
-        """Mirror the global view that prepare_inputs builds for a uniform graph.
-
-        ``make_dummy`` spreads tokens evenly, so a dummy batch is uniform
-        exactly when its tokens divide by its requests.
-        """
+        """Mirror the full global graph extent, including varlen token buckets."""
         assert self.global_input_buffers is not None
         assert self._block_tables is not None
         assert self._global_batch_slot_mappings is not None
-        num_reqs = self._get_global_graph_num_reqs(input_batch.num_reqs_after_padding, query_len)
-        num_tokens = num_reqs * query_len
+        max_width = query_len or input_batch.max_query_len
+        num_reqs, num_tokens = self._global_graph_shape(
+            input_batch.num_reqs_after_padding, input_batch.num_tokens_after_padding, query_len, max_width
+        )
         global_batch = AscendInputBatch.make_dummy(
             num_reqs,
             num_tokens,
             self.global_input_buffers,
-            max_query_len=query_len,
+            max_query_len=max_width,
         )
         # make_dummy refreshes the shared RoPE tables from the global
         # positions, but the model consumes the rank-local ones.
@@ -756,8 +961,27 @@ class AscendPCPManager(PCPManager):
             assert slot_mappings is not None
             num_tokens = input_batch.num_tokens_after_padding
             query_len, remainder = divmod(num_tokens, input_batch.num_reqs_after_padding)
-            if self.shard_decode_requests and remainder == 0:
-                return self._build_sharded_dummy_attention_context(input_batch, query_len)
+            if self.shard_decode_requests:
+                spec = getattr(self.vllm_config, "speculative_config", None)
+                if getattr(spec, "enable_adaptive_verification", False) and input_batch.max_query_len is not None:
+                    return self._build_sharded_dummy_attention_context(input_batch, query_len=None)
+                if remainder == 0:
+                    return self._build_sharded_dummy_attention_context(input_batch, query_len)
+            global_block_table_num_blocks = None
+            if self.dcp_world_size > 1:
+                assert self._block_tables is not None
+                # Match set_dummy_context's initialized spans, including its
+                # promised query width and per-group table capacity. Dummy runs
+                # have no allocated request-state rows to gather counts from.
+                dummy_query_len = input_batch.max_query_len or int(input_batch.num_scheduled_tokens.max())
+                seq_lens = input_batch.num_computed_tokens_np[: input_batch.num_reqs] + dummy_query_len
+                num_blocks = np.stack(
+                    [
+                        np.minimum((seq_lens + block_size - 1) // block_size, block_table.shape[1])
+                        for block_table, block_size in zip(block_tables, self._block_tables.block_sizes)
+                    ]
+                )
+                global_block_table_num_blocks = torch.from_numpy(num_blocks).to(device=self.device, non_blocking=True)
             restore_start = self.pcp_rank * num_tokens
             return AscendPCPAttentionContext(
                 global_batch=input_batch,
@@ -766,6 +990,7 @@ class AscendPCPManager(PCPManager):
                 _kernel_block_table_groups=self._kernel_block_table_groups,
                 local_to_global_req_indices=tuple(range(input_batch.num_reqs)),
                 global_block_tables=block_tables,
+                global_block_table_num_blocks=global_block_table_num_blocks,
                 global_slot_mappings=slot_mappings.view(slot_mappings.shape[0], self.pcp_world_size, num_tokens)[
                     :, self.pcp_rank
                 ],
@@ -810,4 +1035,5 @@ class AscendPCPManager(PCPManager):
             padded_gather_idx=self._padded_gather_idx,
             gathered_kv_write_mask=self._gathered_kv_write_mask,
             global_block_table_num_blocks=global_block_table_num_blocks,
+            graph_uniform_query_len=self._graph_uniform_query_len,
         )

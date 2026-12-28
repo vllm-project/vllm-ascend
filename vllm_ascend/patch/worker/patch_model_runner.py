@@ -19,10 +19,15 @@ from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
 def dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_token_count, *args, **kwargs):
     vllm_config = getattr(cudagraph_manager, "vllm_config", None)
     parallel_config = vllm_config.parallel_config if vllm_config is not None else None
-    if uniform_token_count and parallel_config is not None and parallel_config.pcp_shard_decode_requests:
-        # num_tokens is already the largest rank-local count, and each sharded
-        # decode request stays whole on one rank.
-        num_reqs = num_tokens // uniform_token_count
+    if parallel_config is not None and parallel_config.pcp_shard_decode_requests:
+        if uniform_token_count:
+            # num_tokens is already the largest rank-local count.
+            num_reqs = num_tokens // uniform_token_count
+        elif getattr(cudagraph_manager, "varlen_decode", False) and kwargs.get("max_query_len") is not None:
+            # Both round-robin and width-balanced decode give each rank at most
+            # ceil(N / P) requests. Global N can exceed the local token bucket.
+            size = parallel_config.prefill_context_parallel_size
+            num_reqs = (num_reqs + size - 1) // size
     if (
         vllm_config is not None
         and parallel_config.prefill_context_parallel_size == 1
@@ -113,10 +118,9 @@ def initialize_kv_cache(
         vllm_config=self.vllm_config,
         target_layer_names=target_attn_layer_names,
         additional_attn_cg_support=additional_attn_cg_support,
-        # Batch-sharded sampling builds its host-side all-to-all plan from
-        # per-request logit counts, so it needs the device-side admitted draft
-        # split whenever the adaptive budget binds.
-        copy_admitted_drafts_to_host=self.batch_sharder is not None,
+        # Both the sampling exchange and PCP graph dispatch need exact
+        # per-request counts when only part of the draft budget is admitted.
+        copy_admitted_drafts_to_host=self.batch_sharder is not None or self.parallel_config.pcp_shard_decode_requests,
     )
 
     # V2 block tables now hold manager blocks. AttentionGroup maps each

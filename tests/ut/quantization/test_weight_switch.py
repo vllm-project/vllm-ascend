@@ -440,6 +440,17 @@ def _parallel_projection(*, pool=None, decode_sharded=True, tp_size=1, tp_rank=0
     return projection
 
 
+@pytest.mark.parametrize("adaptive,expected_capacity", [(False, 4), (True, 16)])
+def test_sharded_projection_covers_adaptive_eager_profile(adaptive, expected_capacity):
+    projection = _parallel_projection(prepare=False)
+    config = _projection_config()
+    config.speculative_config = SimpleNamespace(enable_adaptive_verification=adaptive)
+    config.scheduler_config.max_num_batched_tokens = 16
+    projection.prepare_weight_load(config)
+    assert projection.token_capacity == expected_capacity
+    assert projection.all_gather_input.shape[0] == expected_capacity
+
+
 def test_parallel_projection_reuses_graph_stable_buffers_and_separates_groups() -> None:
     pool: dict[Any, torch.Tensor] = {}
     first = _parallel_projection(pool=pool)

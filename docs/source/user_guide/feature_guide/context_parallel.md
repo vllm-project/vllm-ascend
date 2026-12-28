@@ -90,10 +90,12 @@ local ranks in the order you want them assigned.
 
 For supported models, decode requests are sharded when
 `--prefill-context-parallel-size` is greater than 1 and
-`--decode-context-parallel-size` is 1. Each decode request in a batch is
-assigned to one PCP rank in round-robin order, including during speculative
-target verification. When `--decode-context-parallel-size` is greater than 1,
-decode requests remain replicated across PCP ranks.
+`--decode-context-parallel-size` is 1. Each decode request stays on one PCP
+rank during target verification, including when adaptive verification is
+enabled. Fixed-width batches use round-robin assignment. Adaptive batches
+can use the admitted query lengths to balance work across ranks.
+When `--decode-context-parallel-size` is greater than 1, decode requests
+remain replicated across PCP ranks.
 
 When PCP size is greater than 1, PCP stores embedding and LM Head weights as TP × PCP resident shards by default for every supported attention backend. Set `enable_pcp_embedding_lmhead_weight_sharding` to `false` to disable this behavior.
 
@@ -140,6 +142,48 @@ For either method, remove `--enforce-eager` and add the following option to use 
 --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}'
 ```
 
+##### Adaptive verification with PCP
+
+Model Runner V2 can retain a different number of draft tokens per verification
+request. Set `enable_adaptive_verification` in the speculative configuration of
+a supported SFA or DeepSeek-V4 DSA model, and use `FULL_DECODE_ONLY` graphs:
+
+```bash
+--speculative-config '{"method": "mtp", "num_speculative_tokens": 5, "enable_adaptive_verification": true}' \
+--compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}'
+```
+
+TP and PCP ranks agree on the cost model, total draft budget and per-request
+admitted draft counts. The scheduler keeps real drafts and avoids adding
+synthetic drafts to prompt tails. The original scheduling limits remain
+available for capacity planning and sampling.
+
+With PCP alone, each rank verifies only its assigned decode requests. A
+partially admitted batch uses one host copy of the per-request counts before
+graph selection. Full and zero budgets already determine the lengths.
+On decode-only steps the runner tries to reduce the largest rank-local token
+count while keeping request counts within one of each other. It retains
+round-robin assignment if the peak would stay the same or increase.
+
+For example, four requests with query lengths `[6, 1, 6, 1]` would give two
+ranks 12 and 2 tokens in round-robin order. Assigning requests A and D to one
+rank and B and C to the other gives each rank 7 tokens. The largest local
+token count determines the graph size. Graph padding uses unused request
+slots, preserving each real query boundary. Sampling sees the original
+global request order.
+
+With PCP and DCP together, each PCP rank verifies the entire compacted decode
+prefix. Long prefills still use the usual PCP partitioning in both modes.
+The attention backend and speculative method must support variable query
+lengths. Pipeline parallelism with AV and dynamic draft lengths remain
+outside the validated scope.
+
+The four-card regression is
+`tests/e2e/pull_request/four_card/context_parallel/test_accuracy_v2.py::test_sfa_pcp_adaptive_verification`.
+It compares outputs with AV disabled and enabled, exercises zero and partial
+draft budgets, and checks request ownership and repeated generation with prefix
+caching. The forced budgets are used only for correctness testing.
+
 #### Constraints
 
 - In P/D disaggregation, enable PCP only on the prefill (`kv_producer`) engine; the decode (`kv_consumer`) engine must use `prefill_context_parallel_size=1`.
@@ -153,7 +197,8 @@ For either method, remove `--enforce-eager` and add the following option to use 
 - Encoder-decoder models and LoRA are not supported with PCP.
 - PCP and DCP can be stacked for MLA, SFA, and DSA V4.1 producers on Ascend 950. GQA does not support DCP. See
   [Combining PCP and DCP](#combining-pcp-and-dcp) for the supported sizes.
-- Adaptive verification is not supported with PCP speculative decoding.
+- Adaptive verification requires an attention backend that supports variable
+  query lengths. DCP without PCP remains unsupported for adaptive verification.
 - Dynamic draft lengths are outside the currently validated scope.
 
 ### Decode Context Parallel { #dcp-usage }
