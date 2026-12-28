@@ -308,7 +308,7 @@ def test_core_pool_plan_selects_memfabric_allocator(
     assert cache_config.hisparse_shared_host_pool is shared
     assert pool.allocate(64) is source
     assert pool.registered.data_ptr() == backing.data_ptr()
-    expected_bytes = 64 if connector in ("pd_shared_urma", "pd_auto_urma") and not shared else 256
+    expected_bytes = 64 if connector in ("pd_sdma", "pd_shared_urma", "pd_auto_urma") and not shared else 256
     assert pool.registered.numel() == expected_bytes and source.numel() == 64
     source.fill_(7)
     assert backing[:64].eq(7).all() and backing[64:].eq(-1).all()
