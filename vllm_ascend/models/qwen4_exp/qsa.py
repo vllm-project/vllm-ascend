@@ -1151,6 +1151,37 @@ def _prepare_step_union_layout(
     )
 
 
+_MAX_FUSED_GATE_WIDTH = 8192
+
+
+def _apply_qsa_gate_out(
+    output: torch.Tensor, gate_out: torch.Tensor | None, num_tokens: int, *, src: torch.Tensor | None = None
+) -> None:
+    if gate_out is None:
+        return
+    rows = output.shape[0]
+    live = min(max(int(num_tokens), 0), rows)
+    sep = src is not None and (live == 0 or src.data_ptr() != output.data_ptr())
+    if output.device.type == "npu" and not sep:
+        torch.ops.vllm.qwen4_exp_ascend_qsa_sigmoid_mul_(output.view(rows, -1), gate_out.view(rows, -1), live)
+        return
+    s = src if (sep and src is not None) else output
+    _qsa_gate.qsa_sigmoid_mul_out(s.view(s.shape[0], -1), gate_out.view(rows, -1), output.view(rows, -1), live)
+
+
+def _can_fuse_c8_output_gate(layer: Any) -> bool:
+    impl = getattr(layer, "impl", None)
+    width = int(getattr(layer, "num_heads", 0)) * int(getattr(layer, "head_dim", 0))
+    return (
+        use_qsa_hotpath()
+        and layer_kv_format(layer, getattr(impl, "kv_cache_dtype", "auto")) is QSAKVCacheFormat.INT8_C8
+        and getattr(layer, "hisparse_cache", None) is None
+        and getattr(layer, "o_rot", None) is None
+        and 0 < width <= _MAX_FUSED_GATE_WIDTH
+        and (impl is None or (type(impl) is AscendQSAImpl and "forward" not in getattr(impl, "__dict__", {})))
+    )
+
+
 class AscendQSAImpl(AttentionImplBase[Any]):
     """Minimal QSA attention implementation independent of FlashAttention."""
 
@@ -1244,6 +1275,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         seq_lens: torch.Tensor | None = None,
         current_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
         dcp_topk: DCPTopK | None = None,
+        gate_out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if logical_positions is None or seq_lens is None:
             raise NotImplementedError(
@@ -1260,6 +1292,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
             seq_lens,
             current_kv,
             dcp_topk,
+            gate_out=gate_out,
         )
 
     def _dispatch_qsa(
@@ -1274,15 +1307,26 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         seq_lens: torch.Tensor,
         current_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
         dcp_topk: DCPTopK | None = None,
+        *,
+        gate_out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run Union for planned prefill batches and format-specific GBSA otherwise."""
         num_tokens = attn_metadata.num_actual_tokens
         request_plan = getattr(attn_metadata, "qsa_request_plan", None)
+        batches = getattr(attn_metadata, "qsa_dcp_batches", None)
+        kv_format = layer_kv_format(layer, getattr(self, "kv_cache_dtype", "auto"))
+        fused_c8_gate = (
+            gate_out is not None
+            and batches is None
+            and (
+                (kv_format is QSAKVCacheFormat.INT8_C8 and request_plan is None)
+                or (request_plan is not None and getattr(request_plan, "covered_rows", -1) == num_tokens)
+            )
+        )
         if request_plan is not None and getattr(request_plan, "covered_rows", -1) != num_tokens:
             output.zero_()
-        elif output.shape[0] > num_tokens:
+        elif output.shape[0] > num_tokens and not fused_c8_gate:
             output[num_tokens:].zero_()
-        batches = getattr(attn_metadata, "qsa_dcp_batches", None)
         if num_tokens == 0 and batches is None:
             output.zero_()
             return output
@@ -1324,8 +1368,8 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                             query_start_loc=None if layer.indexer.skip_topk else view.query_start_loc,
                             max_query_len=attn_metadata.max_query_len,
                         )
+            _apply_qsa_gate_out(output, gate_out, num_tokens)
             return output
-        kv_format = layer_kv_format(layer, getattr(self, "kv_cache_dtype", "auto"))
 
         if request_plan is not None:
             table = attn_metadata.block_table
@@ -1349,7 +1393,14 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                     logger.info_once("QSA Union prefill uses step-local BF16 pages from the C4 cache.")
                 else:
                     logger.info_once("QSA Union prefill uses step-local BF16 pages from the C8 cache.")
-            return dispatch_qsa_attention(
+            allow_separate_result = bool(
+                gate_out is not None
+                and len(request_plan.union_batches) == 1
+                and not request_plan.decode_spans
+                and getattr(request_plan, "covered_rows", -1) == num_tokens
+            )
+            dispatch_kwargs: dict[str, Any] = {"allow_separate_result": True} if allow_separate_result else {}
+            result = dispatch_qsa_attention(
                 query[:num_tokens],
                 key_cache,
                 value_cache,
@@ -1360,7 +1411,12 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                 seq_lens,
                 output[:num_tokens],
                 request_plan,
+                **dispatch_kwargs,
             )
+            if gate_out is not None:
+                _apply_qsa_gate_out(output, gate_out, num_tokens, src=result if allow_separate_result else None)
+                return output[:num_tokens]
+            return result
 
         if kv_format is QSAKVCacheFormat.INT8_C8:
             if len(kv_cache) != 3:
@@ -1381,6 +1437,8 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                 prefill_kv_length=getattr(attn_metadata, "c8_prefill_kv_length", None),
                 layer=layer,
                 attn_metadata=attn_metadata,
+                gate_out=gate_out,
+                full_output=output if gate_out is not None else None,
             )
         query = query[:num_tokens]
         metadata: dict[str, Any] = {}
@@ -1442,6 +1500,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                 logger.info_once("MTP QSA executed ordinary GBSA with MXFP8 KV, mode 6.")
             elif kv_format is QSAKVCacheFormat.MXFP4_C4:
                 logger.info_once("MTP QSA executed ordinary GBSA with MXFP4 KV, mode 4.")
+        _apply_qsa_gate_out(output, gate_out, num_tokens)
         return result
 
 
@@ -2520,10 +2579,11 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
 
     def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
         # A merged C8 layer no longer owns an independent index_qk_proj.
-        # Keep the original fallback for all unmerged quantized layouts.
+        # Keep the original fallback for all unmerged quantized layouts except INT8 C8.
         if not self.fuse_indexer_projection and (
-            layer_kv_format(self) is not QSAKVCacheFormat.BF16
-            or getattr(self.indexer, "qsa_indexer_format", QSAIndexerFormat.BF16) is not QSAIndexerFormat.BF16
+            layer_kv_format(self) not in (QSAKVCacheFormat.BF16, QSAKVCacheFormat.INT8_C8)
+            or getattr(self.indexer, "qsa_indexer_format", QSAIndexerFormat.BF16)
+            not in (QSAIndexerFormat.BF16, QSAIndexerFormat.INT8_DYNAMIC)
         ):
             return super().forward(positions, hidden_states)
         projection_eligible = self.fuse_indexer_projection or can_reuse_qsa_dynamic_quant(
@@ -2548,6 +2608,9 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         else:
             _qsa_shared_dynamic_quant_with_output(hidden_states, positions, output, gate, layer_name)
         flat_output = output.view(rows, -1)
+        if _can_fuse_c8_output_gate(self):
+            result, _ = self.o_proj(flat_output)
+            return result
         if use_qsa_hotpath():
             torch.ops.vllm.qwen4_exp_ascend_qsa_sigmoid_mul_(
                 flat_output,
@@ -3089,19 +3152,17 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         # `impl` is the class patched onto the upstream module, so its method
         # name and signature follow the tree's upstream ABI.
         impl: Any = self.impl
+        impl_kwargs: dict[str, Any] = dict(
+            token_to_req=side_metadata.token_to_req,
+            logical_positions=side_metadata.logical_positions,
+            seq_lens=side_metadata.seq_lens,
+            current_kv=(write_key, write_value),
+            dcp_topk=dcp_topk,
+        )
+        if gate is not None and not hisparse and select_rows is None and _can_fuse_c8_output_gate(self):
+            impl_kwargs["gate_out"] = gate
         with attention_transfer_window():
-            impl.forward(
-                self,
-                query,
-                self.kv_cache,
-                main_metadata,
-                output,
-                token_to_req=side_metadata.token_to_req,
-                logical_positions=side_metadata.logical_positions,
-                seq_lens=side_metadata.seq_lens,
-                current_kv=(write_key, write_value),
-                dcp_topk=dcp_topk,
-            )
+            impl.forward(self, query, self.kv_cache, main_metadata, output, **impl_kwargs)
         restore_oscar_output_(self, output)
         if select_rows is not None:
             # Upstream compact_topk_indices still gathers the original row IDs.
@@ -3183,7 +3244,7 @@ def _qsa_shared_dynamic_quant_with_output(
         value = v.view(rows, layer.num_kv_heads, layer.head_dim)
         assert projected_gate is not None
         gate.copy_(projected_gate.view_as(gate))
-        layer._run_qsa(hidden_states, positions, query, key, value, output, prepared_input=prepared)
+        layer._run_qsa(hidden_states, positions, query, key, value, output, gate=gate, prepared_input=prepared)
 
 
 def _qsa_shared_dynamic_quant_fake(
