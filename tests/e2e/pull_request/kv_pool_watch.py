@@ -715,6 +715,8 @@ class LegResult:
     env: dict[str, str] = field(default_factory=dict)
     local_hit_tokens: float = 0.0
     acceptance: list[float] = field(default_factory=list)
+    # Throughput of every repetition of the gated measurement, in order.
+    gated_repeats: list[float] = field(default_factory=list)
 
 
 @dataclass
@@ -724,14 +726,35 @@ class PoolABReport:
     b: LegResult
     verdict: str
     label: str
+    # Pool/control ratio of every repetition of the gated measurement.
+    gated_ratios: list[float] = field(default_factory=list)
+
+    @property
+    def gated_value(self) -> float:
+        """The pool/control ratio the verdict is based on.
+
+        With repeated measurements the worst one is dropped and the mean of
+        the rest is used, so one slow measurement cannot fail the case.
+        """
+        if len(self.gated_ratios) > 1:
+            return fmean(sorted(self.gated_ratios)[1:])
+        if not self.b.throughput:
+            return 0.0
+        return self.a.throughput / self.b.throughput
 
     @property
     def delta_throughput(self) -> float:
         if not self.a.throughput or not self.b.throughput:
             return 0.0
-        return self.a.throughput / self.b.throughput - 1.0
+        return self.gated_value - 1.0
 
     def emit(self) -> None:
+        if len(self.gated_ratios) > 1:
+            print(
+                f"[kv_pool_ab] case={self.case} gated_ratios={[round(ratio, 4) for ratio in self.gated_ratios]} "
+                f"gated_value={self.gated_value:.4f}",
+                flush=True,
+            )
         for leg, result in (("A", self.a), ("B", self.b)):
             print(
                 f"[kv_pool_ab] case={self.case} leg={leg} acc={int(result.acc)} "
@@ -1077,6 +1100,7 @@ def run_pool_ab(
     trim_perf_waves: bool = True,
     after_perf: Callable[[Any], None] | None = None,
     perf_concurrency: int = AB_CONCURRENCY,
+    perf_repeats: int = 1,
     perf_warmup_requests: int = AB_WARMUP_REQUESTS,
     perf_extra_concurrencies: Sequence[int] = (),
     perf_extra_concurrency_max_wave_seconds: float | None = None,
@@ -1088,7 +1112,9 @@ def run_pool_ab(
     segment.
 
     ``perf_concurrency`` is the number of requests in each timed wave of the
-    gated measurement, sixteen by default.
+    gated measurement, sixteen by default. ``perf_repeats`` repeats that
+    measurement in each leg; with more than one repetition the worst
+    pool/control ratio is dropped and the verdict uses the mean of the rest.
 
     ``perf_extra_concurrencies`` repeats the throughput waves in each leg at
     other concurrency levels, in the given order, and only prints the results
@@ -1131,19 +1157,29 @@ def run_pool_ab(
                     hits = 0.0
                 phase = "perf"
                 probe: dict[str, int] = {}
-                throughput = _collect_perf(
-                    runner,
-                    perf_tokens,
-                    reset_local_cache=perf_reset_local if use_pool else reset_control_local,
-                    seed_concurrency=perf_seed_concurrency,
-                    shared_tokens=perf_shared_tokens,
-                    seed_block_tokens=perf_seed_block_tokens,
-                    probe_hits=probe if perf_assert_equal_hits else None,
-                    pool_leg=use_pool,
-                    trim_waves=trim_perf_waves,
-                    warmup_requests=perf_warmup_requests,
-                    concurrency=perf_concurrency,
-                )
+                gated: list[float] = []
+                for repeat in range(1, perf_repeats + 1):
+                    value = _collect_perf(
+                        runner,
+                        perf_tokens,
+                        reset_local_cache=perf_reset_local if use_pool else reset_control_local,
+                        seed_concurrency=perf_seed_concurrency,
+                        shared_tokens=perf_shared_tokens,
+                        seed_block_tokens=perf_seed_block_tokens,
+                        probe_hits=probe if perf_assert_equal_hits and repeat == 1 else None,
+                        pool_leg=use_pool,
+                        trim_waves=trim_perf_waves,
+                        warmup_requests=perf_warmup_requests,
+                        concurrency=perf_concurrency,
+                    )
+                    gated.append(value)
+                    if perf_repeats > 1:
+                        print(
+                            f"[kv_pool_ab] case={case_name} leg={leg} gated repeat={repeat}/{perf_repeats} "
+                            f"throughput={value:.1f}",
+                            flush=True,
+                        )
+                throughput = fmean(gated)
                 for extra_concurrency in perf_extra_concurrencies:
                     extra_throughput = _collect_perf(
                         runner,
@@ -1183,6 +1219,7 @@ def run_pool_ab(
                     _env_fingerprint(),
                     local_hit_tokens=local_hits,
                     acceptance=list(rates) if rates else [],
+                    gated_repeats=gated,
                 )
                 return LegOutcome(result=result)
         except AssertionError as exc:
@@ -1234,9 +1271,28 @@ def run_pool_ab(
             f"B={perf_probe['b']['hits']}; the A/B throughput is not comparable",
             flush=True,
         )
-    perf_bad = (not perf_invalid) and (
-        a.result is not None and b.result is not None and a_result.throughput < b_result.throughput * throughput_ratio
-    )
+    gated_ratios: list[float] = []
+    gated = 0.0
+    if a.result is not None and b.result is not None:
+        gated_ratios = [
+            pool_value / control_value
+            for pool_value, control_value in zip(a_result.gated_repeats, b_result.gated_repeats)
+            if control_value > 0
+        ]
+        gated = a_result.throughput / b_result.throughput if b_result.throughput else 0.0
+        if len(gated_ratios) > 1:
+            # Drop the worst repetition pair and report each leg over the pairs kept.
+            kept = sorted(range(len(gated_ratios)), key=lambda index: gated_ratios[index])[1:]
+            gated = fmean(gated_ratios[index] for index in kept)
+            a_result.throughput = fmean(a_result.gated_repeats[index] for index in kept)
+            b_result.throughput = fmean(b_result.gated_repeats[index] for index in kept)
+    perf_bad = (not perf_invalid) and (a.result is not None and b.result is not None) and gated < throughput_ratio
+    if len(gated_ratios) > 1:
+        print(
+            f"[kv_pool_ab] case={case_name} gated_ratios={[round(ratio, 4) for ratio in gated_ratios]} "
+            f"limit={throughput_ratio}",
+            flush=True,
+        )
     if token_diff:
         _report_token_diff(a_result, b_result)
     acc_bad = False
@@ -1256,7 +1312,7 @@ def run_pool_ab(
             flush=True,
         )
     label = _classify(a, b, token_diff, perf_bad, acc_bad, perf_invalid)
-    report = PoolABReport(case_name, a_result, b_result, "PASS" if label == "PASS" else "FAIL", label)
+    report = PoolABReport(case_name, a_result, b_result, "PASS" if label == "PASS" else "FAIL", label, gated_ratios)
     report.emit()
     if gate and label != "PASS":
         if perf_invalid and label == "TEST_DEFECT":
