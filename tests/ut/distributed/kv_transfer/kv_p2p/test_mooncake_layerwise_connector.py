@@ -1035,6 +1035,20 @@ class TestMooncakeLayerwiseConnectorScheduler_More(unittest.TestCase):
         self.assertEqual(tokens, 16)
         self.assertTrue(async_flag)
 
+    def test_replay_reports_no_transfer_without_receive(self):
+        req = MockRequest(
+            "cmpl-parent-0-12345678",
+            prompt_token_ids=list(range(17)),
+            kv_transfer_params={"do_remote_prefill": True, "_ascend_defer_mtp_tail_cache": True, "metaserver": "proxy"},
+        )
+        with patch.object(self.scheduler.executor, "submit") as submit:
+            self.scheduler.update_state_after_alloc(req, None, 0)
+            self.assertEqual(submit.call_count, 1)
+            message = submit.call_args.kwargs["message"]
+            self.assertEqual(message["request_id"], "cmpl-parent-0")
+            self.assertFalse(message["do_remote_decode"])
+            self.assertNotIn(req.request_id, self.scheduler._reqs_need_recv)
+
     def test_update_state_after_alloc_prefill_records_and_resets_flag(self):
         req = MockRequest("req_u1", prompt_token_ids=list(range(24)), kv_transfer_params={"do_remote_prefill": True})
         req.num_computed_tokens = 0

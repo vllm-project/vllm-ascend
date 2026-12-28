@@ -38,6 +38,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     get_global_kv_cache_groups,
     get_group_distinct_specs,
     get_spec_dcp_size,
+    select_batch_transfer_params,
     truncate_request_for_prefill,
     zmq_ctx,
 )
@@ -552,6 +553,7 @@ class MooncakeBaseConnectorScheduler:
         return num_prompt_tokens
 
     def on_new_request(self, request: "Request") -> None:
+        select_batch_transfer_params(request)
         # Truncate before local prefix-cache lookup so its hit count stays
         # consistent with the prompt length used by the scheduler.
         params = request.kv_transfer_params

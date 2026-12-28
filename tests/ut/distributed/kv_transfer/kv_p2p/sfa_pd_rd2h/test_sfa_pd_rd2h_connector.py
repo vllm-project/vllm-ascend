@@ -1986,5 +1986,18 @@ def test_sfa_pd_only_requests_pages_with_available_proof():
     assert scheduler.get_num_new_matched_tokens(request, 0) == (17, True)
     scheduler.vllm_config.num_hash_lookahead_tokens = 2
     assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
-    scheduler.update_state_after_alloc(request, None, 0)
-    assert not request.kv_transfer_params["do_remote_prefill"]
+    request.request_id = "cmpl-parent-0-12345678"
+    request.kv_transfer_params["metaserver"] = "proxy"
+    scheduler._cancelled_metaserver_requests = set()
+    scheduler._metaserver_lock = threading.Lock()
+    with patch.object(scheduler, "_submit_metaserver_request") as submit:
+        scheduler.update_state_after_alloc(request, None, 0)
+        assert not request.kv_transfer_params["do_remote_prefill"]
+        message = submit.call_args.kwargs["message"]
+        assert message["request_id"] == "cmpl-parent-0"
+        assert message["do_remote_decode"] is False
+    producer = SFAPDRD2HProducerScheduler.__new__(SFAPDRD2HProducerScheduler)
+    producer._reqs_need_send_layerwise = {}
+    request.kv_transfer_params = {"do_remote_decode": True, BATCH_KV_TRANSFER_PARAMS: {"cmpl-parent-0": message}}
+    producer.update_state_after_alloc(request, None, 0)
+    assert not producer._reqs_need_send_layerwise

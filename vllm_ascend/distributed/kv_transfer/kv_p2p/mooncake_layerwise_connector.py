@@ -58,7 +58,10 @@ from vllm_ascend.core.kv_cache_compat import (
     UniformTypeKVCacheSpecs,
     get_group_layout,
 )
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import truncate_request_for_prefill
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
+    select_batch_transfer_params,
+    truncate_request_for_prefill,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import GET_META_MSG
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
@@ -753,7 +756,6 @@ class MooncakeLayerwiseConnector(KVConnectorBase_V1, SupportsHMA):
     def supports_lookahead_block_hashes(cls, kv_transfer_config: KVTransferConfig) -> bool:
         return True
 
-    requires_full_blocks_on_update_after_alloc = True
     supports_layerwise_buffer_reuse = True
 
     def __init__(self, vllm_config: VllmConfig, role: KVConnectorRole, kv_cache_config: KVCacheConfig | None = None):
@@ -761,6 +763,7 @@ class MooncakeLayerwiseConnector(KVConnectorBase_V1, SupportsHMA):
         assert vllm_config.kv_transfer_config is not None
         self._is_kv_producer = vllm_config.kv_transfer_config.is_kv_producer
         self.is_producer = self._is_kv_producer
+        self.requires_full_blocks_on_update_after_alloc = role == KVConnectorRole.SCHEDULER and self.is_producer
         self.engine_id = vllm_config.kv_transfer_config.engine_id
         self._connector_metadata = MooncakeLayerwiseConnectorMetadata()
 
@@ -950,6 +953,7 @@ class MooncakeLayerwiseConnectorScheduler:
         return num_prompt_tokens
 
     def on_new_request(self, request: "Request") -> None:
+        select_batch_transfer_params(request)
         # P's local lookup and all pool children must see the shortened chain.
         params = request.kv_transfer_params
         if self.need_truncate and params is not None and params.get("do_remote_decode"):
@@ -1022,8 +1026,18 @@ class MooncakeLayerwiseConnectorScheduler:
 
         if params is not None and params.get("do_remote_prefill"):
             if not num_external_tokens and params.get("_ascend_defer_mtp_tail_cache"):
-                # D drives the push. No producer work is needed for local replay.
                 params["do_remote_prefill"] = False
+                if params.get("metaserver") and not params.get("do_virtual"):
+                    self.executor.submit(
+                        self._access_metaserver,
+                        url=params["metaserver"],
+                        message=dict(
+                            request_id=get_external_request_id(request.request_id),
+                            do_remote_prefill=False,
+                            do_remote_decode=False,
+                            remote_num_external_tokens=0,
+                        ),
+                    )
                 return
             do_virtual = params.get("do_virtual", False)
             local_block_ids = (blocks.get_block_ids()) if num_external_tokens > 0 else []
