@@ -175,6 +175,24 @@ reuse vLLM's `EngramConfig` defaults and validation. For example,
 `{"engram_config":{"cpu_offload":true}}` retains Host UVA, while
 `cpu_offload=false` selects HBM. Neither form creates a shared pool.
 
+| Engram option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `host_encoding` | `"plain"` or `"pair79"` | `"plain"` | Keep the standard layout or pack compatible INT8 tables in private host memory on Atlas A2. |
+
+For DeepSeek V4.1 on A2, select `pair79` with
+`--additional-config '{"engram_config":{"cpu_offload":true,"dp_shared_memory":false,"host_encoding":"pair79"}}'`.
+The registered table uses 224 instead of 288 bytes per row. The checkpoint stays unchanged.
+CPU packing adds startup work and the Triton lookup requires a build with the CPU packer.
+Use this option to reduce host memory use. HBM and KV cache budgets are unchanged.
+
+Use indexed safetensors with 256 INT8 values and eight E8M0 scales per row.
+The permitted magnitudes are 0–15, 16–30 in steps of 2, 32–60 in steps of 4 and 64–120 in steps of 8.
+Raw scale exponents must lie in [113, 136]. Invalid values stop loading. Restart with `plain` to use
+the original layout. Use DP=1 and PCP=1. Leave `peer_group_size` at 0. Shared tables, pools,
+sleep mode and online weight updates are unsupported.
+Leave `--safetensors-load-strategy` unset or use `lazy` for memory-mapped loading. The `eager`
+strategy is rejected because each worker would read the entire shard into RAM before packing.
+
 Choose at most one pool, with `cpu_offload=true`:
 
 - `embedded_pool`: serving workers contribute table shards directly. Its fields

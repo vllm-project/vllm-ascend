@@ -1,0 +1,10 @@
+pr: 27546
+entries:
+  - category: feature
+    text: >-
+      On Atlas A2, DeepSeek V4.1 users can set `engram_config.host_encoding` to
+      `pair79` with private CPU offload to reduce compatible INT8 Engram host rows
+      from 288 to 224 bytes. The default remains `plain`. Restart the model to
+      change checkpoints when using pair79.
+    model: DeepSeek-V4.1
+    hardware: [A2]

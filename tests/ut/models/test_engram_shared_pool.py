@@ -459,6 +459,7 @@ def test_model_construction_rolls_back_first_layer_when_second_attach_fails(pool
         engram_layout=types.SimpleNamespace(primes=[[[32]], [[32]]]),
         engram_weight_root="unused",
         engram_dp_shared_memory=False,
+        engram_pair79=False,
         layers=[layer, layer],
         engram_offload_pool=None,
         local_engram_layer_ids=(0, 1),
@@ -478,7 +479,7 @@ def test_model_construction_rolls_back_first_layer_when_second_attach_fails(pool
         cpu_offload=True,
         torch=torch,
         AscendParallelEngramEmbedding=Embedding,
-        preflight_engram_checkpoint=lambda *args: None,
+        preflight_engram_checkpoint=lambda *args, pair79_rows: None,
         engram_storage_dtype=lambda *args: torch.int8,
         get_current_hardware_profile=lambda: types.SimpleNamespace(supports=lambda _: False),
         HardwareCapability=types.SimpleNamespace(ENGRAM_MXFP8=object()),
@@ -517,6 +518,7 @@ def test_no_pool_model_uses_uva_and_initializes_replay(dp_shared_memory):
         engram_weight_root="unused",
         engram_root="unused",
         engram_dp_shared_memory=dp_shared_memory,
+        engram_pair79=False,
         layers=[layer],
         engram_offload_pool=None,
         local_engram_layer_ids=(0,),
@@ -560,7 +562,7 @@ def test_no_pool_model_uses_uva_and_initializes_replay(dp_shared_memory):
         cpu_offload=True,
         torch=torch,
         AscendParallelEngramEmbedding=Embedding,
-        preflight_engram_checkpoint=lambda *args: None,
+        preflight_engram_checkpoint=lambda *args, pair79_rows: None,
         engram_storage_dtype=lambda *args: torch.int8,
         get_current_hardware_profile=lambda: types.SimpleNamespace(
             supports=lambda capability: capability == "host_vmm"
@@ -826,6 +828,7 @@ def test_embedding_constructor_failure_after_mapping_releases_lease(pool_module,
 
     ns = dict(
         self=embedding,
+        pair79=False,
         weight=torch.empty(1),
         scales=torch.empty(1),
         nn=torch.nn,

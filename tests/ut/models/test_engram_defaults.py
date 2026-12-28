@@ -342,17 +342,19 @@ def test_unified_engram_is_resolved_before_upstream_defaults(cpu_offload):
 
 
 @pytest.mark.parametrize(
-    "options,message",
+    "additional,message",
     [
-        ({"unknown": True}, "unexpected_keyword_argument"),
-        ({"embedded_pool": {}}, "Field required"),
-        ({"standalone_pool": {"endpoints": []}}, "must not be empty"),
-        ({"standalone_pool": {"endpoints": ["owner:0"]}}, "host:port"),
-        ({"standalone_pool": {"endpoints": ["owner:1"], "timeout_seconds": 0}}, "must be positive"),
+        ({"engram_config": {"unknown": True}}, "unexpected_keyword_argument"),
+        ({"engram_config": {"host_encoding": "int6"}}, "pair79"),
+        ({"engram_config": {"host_encoding": "plain"}, "engram_host_encoding": "pair79"}, "Conflicting"),
+        ({"engram_config": {"embedded_pool": {}}}, "Field required"),
+        ({"engram_config": {"standalone_pool": {"endpoints": []}}}, "must not be empty"),
+        ({"engram_config": {"standalone_pool": {"endpoints": ["owner:0"]}}}, "host:port"),
+        ({"engram_config": {"standalone_pool": {"endpoints": ["owner:1"], "timeout_seconds": 0}}}, "must be positive"),
     ],
 )
-def test_unified_engram_rejects_invalid_inputs(options, message):
-    vc = SimpleNamespace(additional_config={"engram_config": options}, engram_config=None)
+def test_unified_engram_rejects_invalid_inputs(additional, message):
+    vc = SimpleNamespace(additional_config=additional, engram_config=None)
     with pytest.raises(ValueError, match=message):
         normalize_engram_config(vc)
 
@@ -408,3 +410,52 @@ def test_unified_engram_rejects_multiple_pools(pools):
     vc = SimpleNamespace(additional_config=additional, engram_config=None)
     with pytest.raises(ValueError, match="only one shared pool"):
         normalize_engram_config(vc)
+
+
+@pytest.mark.parametrize(
+    "case,reason",
+    [
+        ("chip", "Atlas A2"),
+        ("shared", "dp_shared_memory"),
+        ("hbm", "cpu_offload"),
+        ("pool", "without a pool"),
+        ("peer", "peer_group_size"),
+        ("eager", "eager"),
+        ("sleep", "sleep mode"),
+        ("dummy", "indexed safetensors"),
+        ("transfer", "weight transfer"),
+    ],
+)
+def test_pair79_rejects_incompatible_storage_before_loading(monkeypatch, case, reason):
+    from vllm.config.engram import EngramConfig
+    from vllm.config.load import LoadConfig
+    from vllm.config.weight_transfer import WeightTransferConfig
+
+    device = AscendDeviceType.A3 if case == "chip" else AscendDeviceType.A2
+    monkeypatch.setattr("vllm_ascend.ascend_config.get_current_hardware_profile", lambda: get_hardware_profile(device))
+    vc = SimpleNamespace(
+        model_config=SimpleNamespace(
+            architecture="DeepseekV41ForCausalLM",
+            hf_text_config=SimpleNamespace(engram_layer_ids=[1]),
+            enable_sleep_mode=case == "sleep",
+        ),
+        speculative_config=None,
+        engram_config=EngramConfig(
+            cpu_offload=case != "hbm",
+            dp_shared_memory=case == "shared",
+            peer_group_size=2 if case == "peer" else 0,
+            peer_group_store="peer.store" if case == "peer" else None,
+        ),
+        weight_transfer_config=WeightTransferConfig(backend="ipc") if case == "transfer" else None,
+        load_config=LoadConfig(
+            load_format="dummy" if case == "dummy" else "auto",
+            safetensors_load_strategy="eager" if case == "eager" else None,
+        ),
+    )
+    config = AscendConfig(
+        engram_host_encoding="pair79",
+        shared_engram={"backend": "a3", "endpoints": ["owner:29500"]} if case == "pool" else None,
+        sparse_kv_offload_config=SimpleNamespace(enabled=False),
+    )
+    with pytest.raises(ValueError, match=reason):
+        config.derive_and_validate(vc)
