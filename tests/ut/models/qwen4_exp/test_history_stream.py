@@ -15,6 +15,26 @@ from vllm_ascend.models.qwen4_exp.model_state import (
 )
 
 
+@pytest.fixture
+def history_streams(monkeypatch):
+    streams = SimpleNamespace(main=Mock(), side=Mock())
+    streams.current = streams.main
+
+    @contextmanager
+    def use_stream(stream):
+        previous, streams.current = streams.current, stream
+        try:
+            yield
+        finally:
+            streams.current = previous
+
+    monkeypatch.setattr(torch.npu, "Stream", lambda: streams.side)
+    monkeypatch.setattr(torch.npu, "current_stream", lambda: streams.current)
+    monkeypatch.setattr(torch.npu, "stream", use_stream)
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False)
+    return streams
+
+
 @pytest.mark.parametrize(
     "case,widths",
     [
@@ -31,7 +51,7 @@ from vllm_ascend.models.qwen4_exp.model_state import (
         ("failed_step", [4, 4]),
     ],
 )
-def test_history_stream_order(monkeypatch, case, widths):
+def test_history_stream_order(monkeypatch, history_streams, case, widths):
     state = object.__new__(AscendQwen4ExpModelState)
     state.uses_ngram_embedding = True
     batch = SimpleNamespace(
@@ -44,35 +64,20 @@ def test_history_stream_order(monkeypatch, case, widths):
     )
     req = object()
     order = []
-    main = Mock()
-    side = Mock()
-    current = main
+    main, side = history_streams.main, history_streams.side
     main.wait_stream.side_effect = lambda stream: order.append("join")
     side.wait_stream.side_effect = lambda stream: order.append("fork")
     monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: case == "capture")
-    monkeypatch.setattr(torch.npu, "Stream", lambda: side)
-    monkeypatch.setattr(torch.npu, "current_stream", lambda: current)
-
-    @contextmanager
-    def use_stream(stream):
-        nonlocal current
-        previous, current = current, stream
-        try:
-            yield
-        finally:
-            current = previous
-
-    monkeypatch.setattr(torch.npu, "stream", use_stream)
 
     def embed(*args):
-        assert current is main
+        assert history_streams.current is main
         order.append("embed")
         if case == "exception":
             raise ValueError("embedding error")
 
     def history(batch, req):
         synchronous = case in ("prefill", "capture", "dummy") or (case == "different_batch" and "join" in order)
-        assert current is (main if synchronous else side)
+        assert history_streams.current is (main if synchronous else side)
         order.append("history")
         return batch
 
@@ -82,11 +87,11 @@ def test_history_stream_order(monkeypatch, case, widths):
         with pytest.raises(ValueError, match="embedding error"):
             state.prepare_inputs_embeds({}, batch, req)
         assert state._pending_history is None
-        assert current is main
+        assert history_streams.current is main
         assert order == ["fork", "history", "embed", "join"]
         return
     state.prepare_inputs_embeds({}, batch, req)
-    assert current is main
+    assert history_streams.current is main
     if case == "failed_step":
         finish = Mock()
         monkeypatch.setattr(AscendMambaHybridModelState, "finish_execution", finish)
@@ -108,7 +113,7 @@ def test_history_stream_order(monkeypatch, case, widths):
         assert order == ["embed", "history"]
 
 
-def test_stream_history_matches_synchronous_steps(monkeypatch):
+def test_stream_history_matches_synchronous_steps(monkeypatch, history_streams):
     state = object.__new__(AscendQwen4ExpModelState)
     state.uses_ngram_embedding = True
     state.ngram_eos_token_id = -1
@@ -119,22 +124,7 @@ def test_stream_history_matches_synchronous_steps(monkeypatch):
         num_computed_tokens=SimpleNamespace(gpu=torch.tensor([1, 3, 5])),
         all_token_ids=SimpleNamespace(gpu=torch.arange(24).view(3, 8)),
     )
-    main, side = Mock(), Mock()
-    current = main
-
-    @contextmanager
-    def use_stream(stream):
-        nonlocal current
-        previous, current = current, stream
-        try:
-            yield
-        finally:
-            current = previous
-
-    monkeypatch.setattr(torch.npu, "Stream", lambda: side)
-    monkeypatch.setattr(torch.npu, "current_stream", lambda: current)
-    monkeypatch.setattr(torch.npu, "stream", use_stream)
-    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False)
+    main = history_streams.main
     monkeypatch.setattr(Qwen4ExpModelState, "prepare_inputs_embeds", lambda *args: None)
     for slots, lengths, history in [
         ([0, 1, 2], [1, 3, 5], [[-1, -1, 0], [8, 9, 10], [18, 19, 20]]),
@@ -151,7 +141,7 @@ def test_stream_history_matches_synchronous_steps(monkeypatch):
         result = state._prepare_ngram_context(batch, requests)
         torch.testing.assert_close(result, expected)
         assert result.data_ptr() == pointer
-        assert current is main and state._pending_history is None
+        assert history_streams.current is main and state._pending_history is None
     torch.testing.assert_close(result, torch.tensor([[20, 21, 22], [1, 2, 3], [-1, -1, -1]]))
 
 
