@@ -122,7 +122,7 @@ def allocate_cache(
         names = dict.fromkeys(name for group in config.kv_cache_groups for name in group.layer_names)
         names.update(dict.fromkeys(shared_layers))
         for name in names:
-            layer = SimpleNamespace(get_attn_backend=lambda: None)
+            layer = SimpleNamespace(layer_name=name, get_attn_backend=lambda: None)
             layer.bind_kv_cache = AttentionLayerBase.bind_kv_cache.__get__(layer)
             layer.kv_sharing_target_layer_name = shared_layers.get(name)
             context[name] = layer

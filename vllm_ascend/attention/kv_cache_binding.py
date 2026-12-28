@@ -238,7 +238,7 @@ def bound_component_planes(
 
 
 def _incompatible_plane_overlaps(config, overlapping_layers, bindings) -> frozenset[str]:
-    """Gemma full and sliding layers can share the same K/V halves.
+    """Share planes only when all owners agree on their component boundaries.
 
     Kernel block counts and head shapes may differ. Every owner must put the
     same manager block at the same byte range in each plane.
@@ -253,7 +253,15 @@ def _incompatible_plane_overlaps(config, overlapping_layers, bindings) -> frozen
         if name not in bindings:
             return None
         layer, page, backend, spec = bindings[name]
-        if not getattr(spec, "supports_shared_planes", False) or getattr(spec, "store_on_host", False):
+        if getattr(spec, "store_on_host", False):
+            return None
+        if getattr(spec, "supports_shared_planes", False):
+            planes = ("gqa",)
+        elif (signature_fn := getattr(backend, "shared_plane_signature", None)) is not None:
+            planes = signature_fn(spec)
+            if planes is None:
+                return None
+        else:
             return None
         layout = describe_cache_layout(backend, spec, page, config)
         if layout is None or not layout.request_planes:
@@ -261,7 +269,7 @@ def _incompatible_plane_overlaps(config, overlapping_layers, bindings) -> frozen
         pages, _ = manager_cache_pages(spec, page, config)
         if not tightly_packed_pages(pages):
             return None
-        return pages.device, pages.data_ptr(), pages.shape
+        return pages.device, pages.data_ptr(), pages.shape, planes
 
     blocked = set()
     for owners in slots.values():
