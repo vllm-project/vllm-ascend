@@ -55,7 +55,7 @@ class TestCgroupOmpConfig(unittest.TestCase):
             p.stop()
         self.tmp.cleanup()
 
-    def test_v1_quota_sets_omp_threads(self):
+    def test_v1_quota_records_budget_without_publishing_env(self):
         cg = self.root / "sys" / "cpu,cpuacct" / "kubepods" / "pod1" / "ctr1"
         _write(cg / "cpu.cfs_quota_us", "1600000\n")
         _write(cg / "cpu.cfs_period_us", "100000\n")
@@ -63,7 +63,7 @@ class TestCgroupOmpConfig(unittest.TestCase):
 
         self.assertEqual(omp_config.cgroup_cpu_limit(), 16.0)
         self.assertEqual(omp_config.configure_omp_threads_from_cgroup(), 16)
-        self.assertEqual(os.environ[omp_config.OMP_NUM_THREADS], "16")
+        self.assertNotIn(omp_config.OMP_NUM_THREADS, os.environ)
         self.assertEqual(omp_config.auto_configured_omp_threads(), 16)
 
     def test_v2_cpu_max_and_hierarchy_tightest_quota(self):
@@ -75,7 +75,8 @@ class TestCgroupOmpConfig(unittest.TestCase):
 
         self.assertEqual(omp_config.cgroup_cpu_limit(), 16.0)
         self.assertEqual(omp_config.configure_omp_threads_from_cgroup(), 16)
-        self.assertEqual(os.environ[omp_config.OMP_NUM_THREADS], "16")
+        self.assertNotIn(omp_config.OMP_NUM_THREADS, os.environ)
+        self.assertEqual(omp_config.auto_configured_omp_threads(), 16)
 
     def test_missing_or_unlimited_quota_does_not_modify_env(self):
         cases = {
@@ -121,3 +122,30 @@ class TestCgroupOmpConfig(unittest.TestCase):
         ):
             omp_config.apply_auto_omp_threads_to_torch()
         fake_torch.set_num_threads.assert_called_once_with(16)
+
+    def test_core_published_omp_threads_not_overridden_in_torch(self):
+        """Core's per-worker OMP_NUM_THREADS must not be overwritten by the plugin."""
+        cg = self.root / "sys" / "cpu,cpuacct" / "ctr1"
+        _write(cg / "cpu.cfs_quota_us", "1600000\n")
+        _write(cg / "cpu.cfs_period_us", "100000\n")
+        _write(self.proc_cgroup, "1:cpu,cpuacct:/ctr1\n")
+        os.environ[omp_config.OMP_NUM_THREADS] = "2"
+        os.environ["VLLM_OMP_NUM_THREADS_SET_BY_VLLM"] = "1"
+        fake_torch = SimpleNamespace(set_num_threads=MagicMock())
+
+        with patch.dict(sys.modules, {"torch": fake_torch}):
+            self.assertIsNone(omp_config.configure_omp_threads_from_cgroup())
+            self.assertIsNone(omp_config.auto_configured_omp_threads())
+            omp_config.apply_auto_omp_threads_to_torch()
+        fake_torch.set_num_threads.assert_not_called()
+        self.assertEqual(os.environ[omp_config.OMP_NUM_THREADS], "2")
+
+    def test_explicit_omp_threads_not_overridden_in_torch(self):
+        fake_torch = SimpleNamespace(set_num_threads=MagicMock())
+        os.environ[omp_config.OMP_NUM_THREADS] = "4"
+        with (
+            patch.object(omp_config.OmpConfigState, "auto_configured_threads", 16),
+            patch.dict(sys.modules, {"torch": fake_torch}),
+        ):
+            omp_config.apply_auto_omp_threads_to_torch()
+        fake_torch.set_num_threads.assert_not_called()

@@ -15,13 +15,21 @@
 # limitations under the License.
 #
 
-"""Derive OpenMP thread count from the process's cgroup CPU quota.
+"""Derive an OpenMP thread budget from the process's cgroup CPU quota.
 
 When a container is limited by ``--cpus`` (or a Kubernetes CPU limit),
 ``os.cpu_count()`` and ``/proc/self/status`` ``Cpus_allowed_list`` still report
 the host's CPU topology. OpenMP / PyTorch therefore spawn one thread per host
 core, causing severe preemption when the actual CPU quota is much smaller.
-Setting ``OMP_NUM_THREADS`` to the cgroup quota avoids that contention.
+
+This module records the cgroup-derived budget and applies it to an already
+loaded PyTorch runtime in the current process. It deliberately does **not**
+publish ``OMP_NUM_THREADS``: vLLM Core's ``set_multiprocessing_worker_envs``
+already computes ``startup_omp_num_threads(num_local_procs)`` from affinity and
+cgroup quota, divides it across local workers, and marks the value with
+``VLLM_OMP_NUM_THREADS_SET_BY_VLLM`` so workers can drop it for steady-state
+serving. Publishing ``OMP_NUM_THREADS`` here would look like an explicit user
+override to Core and bypass that per-worker budget.
 
 This module only uses the Python standard library so it can run at plugin
 import time, before ``torch`` (or ``vllm``) initializes the OpenMP runtime.
@@ -114,14 +122,12 @@ def cgroup_cpu_limit() -> float | None:
 
 
 def configure_omp_threads_from_cgroup() -> int | None:
-    """Set ``OMP_NUM_THREADS`` from the cgroup CPU quota when appropriate.
+    """Record the cgroup-derived thread budget without publishing ``OMP_NUM_THREADS``.
 
-    ``OMP_NUM_THREADS`` is left untouched if the user already set it, or if no
-    usable CPU quota can be read. Otherwise it is set to the floor of the
-    effective quota (at least 1).
-
-    Returns the configured thread count, or ``None`` if the environment was
-    not modified.
+    Returns ``None`` when ``OMP_NUM_THREADS`` is already set (by the user or by
+    vLLM Core) or when no usable CPU quota can be read. Otherwise records the
+    floor of the effective quota (at least 1) for ``apply_auto_omp_threads_to_torch``
+    and returns it.
     """
     if os.environ.get(OMP_NUM_THREADS, "").strip():
         return None
@@ -129,7 +135,6 @@ def configure_omp_threads_from_cgroup() -> int | None:
     if limit is None:
         return None
     threads = max(1, int(limit))
-    os.environ[OMP_NUM_THREADS] = str(threads)
     OmpConfigState.auto_configured_threads = threads
     return threads
 
@@ -140,16 +145,19 @@ def auto_configured_omp_threads() -> int | None:
 
 
 def apply_auto_omp_threads_to_torch() -> None:
-    """Sync the auto-configured thread count to an already-loaded torch.
+    """Sync the cgroup-derived thread budget to an already-loaded torch.
 
     ``import vllm`` loads ``torch`` before out-of-tree plugins are discovered,
     so libgomp has already read ``OMP_NUM_THREADS`` by the time this plugin
     runs. Calling ``torch.set_num_threads`` makes the quota effective in the
-    current process (and in forked engine-core/worker children). If torch has
-    not been imported yet, the environment variable alone is sufficient.
+    current process. If ``OMP_NUM_THREADS`` is set by the user or by vLLM Core
+    (which accounts for all local workers), its value takes precedence and
+    torch is left untouched.
     """
     threads = OmpConfigState.auto_configured_threads
     if threads is None or "torch" not in sys.modules:
+        return
+    if os.environ.get(OMP_NUM_THREADS, "").strip():
         return
     import torch
 

@@ -25,8 +25,10 @@ from vllm_ascend.omp_config import (
     configure_omp_threads_from_cgroup,
 )
 
-# Cap OpenMP threads by the cgroup CPU quota before engine/worker processes
-# start. No-op when no usable quota is found or OMP_NUM_THREADS is already set.
+# Record the cgroup-derived OpenMP thread budget for the current process.
+# OMP_NUM_THREADS is left to vLLM Core, which divides its per-worker budget
+# across all local workers. No-op when no usable quota is found or
+# OMP_NUM_THREADS is already set.
 configure_omp_threads_from_cgroup()
 
 _triton_available = importlib.util.find_spec("triton") is not None
@@ -87,7 +89,10 @@ def register():
     if threads is not None:
         from vllm.logger import logger
 
-        logger.info("OMP_NUM_THREADS auto-configured to %d from cgroup CPU quota", threads)
+        logger.info(
+            "cgroup CPU quota derived OpenMP thread budget: %d (OMP_NUM_THREADS is managed by vLLM Core)",
+            threads,
+        )
     return "vllm_ascend.platform.NPUPlatform"
 
 
