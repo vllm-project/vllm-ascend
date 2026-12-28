@@ -906,12 +906,12 @@ class Glm5NextMultiModalProcessor(Glm4vMultiModalProcessor):
         if "video" not in mm_items or isinstance(mm_items["video"], DictEmbeddingItems):
             return list(updates)
         hf_processor = self.info.get_hf_processor()
-        # Resolve flat and videos_kwargs overrides exactly as the pixel path
-        # does. Keep this request-local: the HF processor is shared and cached.
+        # call_hf_processor merges engine defaults before sampling the pixels.
+        # Use the same settings here so timestamps follow the sampled frames.
         video_kwargs = hf_processor._merge_kwargs(
             Glm5NextProcessorKwargs,
             tokenizer_init_kwargs=hf_processor.tokenizer.init_kwargs,
-            **hf_processor_mm_kwargs,
+            **self.info.ctx.get_merged_mm_kwargs(hf_processor_mm_kwargs),
         )["videos_kwargs"]
 
         def get_video_replacement(item_idx: int):
