@@ -1,6 +1,0 @@
-pr: 29102
-entries:
-  - category: dependency
-    text: >-
-      New A2, A3 and A5 Docker images use the December 17, 2026 CANN
-      ops-transformer packages for both aarch64 and x86_64 on Ubuntu and openEuler.
