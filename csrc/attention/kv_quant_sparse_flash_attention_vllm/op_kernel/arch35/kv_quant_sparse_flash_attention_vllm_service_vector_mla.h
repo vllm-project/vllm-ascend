@@ -43,8 +43,20 @@ using namespace matmul;
 
 namespace BaseApi {
 
+// The ordinary vector service must not construct a tree scratch buffer.
+template <QSFATemplateMode Mode>
+struct TreeKvStaging {};
+
+constexpr auto TREE_KV_MODE = static_cast<QSFATemplateMode>(QSFA_TREE_V_TEMPLATE);
+
+template <>
+struct TreeKvStaging<TREE_KV_MODE> {
+    uint32_t orderedHistory = 0;
+    TBuf<> historyMismatch;
+};
+
 TEMPLATES_DEF
-class QSFAVectorService {
+class QSFAVectorService : private TreeKvStaging<TEMPLATE_MODE> {
 public:
     // BUFFER的字节数
     static constexpr uint32_t BUFFER_SIZE_BYTE_32B = 32;
@@ -55,9 +67,11 @@ public:
     static constexpr uint32_t dVTemplateType = 512;
     static constexpr uint32_t qsfaDTemplateAlign64 = Align64Func(dVTemplateType);
     static constexpr uint32_t dVTemplateTypeInput = NO_ROPE ? 544 : 672;
-    static constexpr bool treeFp8 = isPa && !IS_VEC_S2PHYADDR && !IS_SPLIT_G && !NO_ROPE &&
+    static constexpr bool treePack32 = TEMPLATE_MODE == TREE_KV_MODE &&
+        isPa && !IS_VEC_S2PHYADDR && !IS_SPLIT_G && !NO_ROPE &&
         LAYOUT_T == QSFA_LAYOUT::TND && IsSameType<Q_T, bfloat16_t>::value &&
         IsSameType<KV_T, fp8_e4m3fn_t>::value;
+    static constexpr uint32_t kvBatchRows = treePack32 ? 32 : 16;
     static constexpr float R0 = 1.0f;
     static constexpr uint64_t SYNC_SINKS_BUF_FLAG = 6;
 
@@ -180,9 +194,6 @@ private:
     TQue<QuePosition::VECIN, 2> stage0InQue; // for v0 input, 2份表示可能存在pingpong
     TQue<QuePosition::VECOUT, 2> stage0OutQue; // for v0 output, 2份表示可能存在pingpong
     TBuf<> stage2OutBuf;
-    bool pack32 = false;
-    uint32_t orderedHistory = 0;
-    TBuf<> historyMismatch;
     TEventID mte3ToVId[2]; // 存放MTE3_V的eventId, 2份表示可能存在pingpong
     TEventID vToMte3Id[2]; // 存放V_MTE3的eventId, 2份表示可能存在pingpong
     TBuf<> softmaxMaxBuf[2];
@@ -317,7 +328,7 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline uint32_t QSFAVectorService<TEMPLATE_A
     DataCopy(raw.template ReinterpretCast<int32_t>(), SparseIndicesGm[row], count);
     stage0InQue.EnQue(raw);
     raw = stage0InQue.DeQue<KV_T>();
-    LocalTensor<uint32_t> mismatch = historyMismatch.Get<uint32_t>();
+    LocalTensor<uint32_t> mismatch = this->historyMismatch.template Get<uint32_t>();
     CheckHistoryVF((__ubuf__ int32_t *)raw.GetPhyAddr(), (__ubuf__ uint32_t *)mismatch.GetPhyAddr(), count / 64);
     stage0InQue.FreeTensor(raw);
     event_t done = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::V_S));
@@ -329,7 +340,7 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline uint32_t QSFAVectorService<TEMPLATE_A
 TEMPLATES_DEF_NO_DEFAULT __aicore__ inline bool QSFAVectorService<TEMPLATE_ARGS>::CopyHistory32(
     LocalTensor<KV_T> dst, int64_t first, const RunInfo &info, ConstInfo &ci)
 {
-    if (first + 32 > orderedHistory || (first & 127) > 96) {
+    if (first + 32 > this->orderedHistory || (first & 127) > 96) {
         return false;
     }
     const int64_t offset = GetkeyOffset(first, info, ci);
@@ -547,13 +558,11 @@ __aicore__ inline void AntiquantVFFp8D448(LocalTensor<Q_T>& outputUb, LocalTenso
 TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::DequantKv(LocalTensor<Q_T> antiKvTensorAsB16,
     LocalTensor<KV_T> srcTensor, int64_t dealRow, ConstInfo &constInfo)
 {
-    if constexpr (treeFp8) {
-        if (pack32) {
-            __ubuf__ int8_t *input = (__ubuf__ int8_t *)srcTensor.GetPhyAddr();
-            __ubuf__ Q_T *output = (__ubuf__ Q_T *)antiKvTensorAsB16.GetPhyAddr();
-            AntiquantVFImplFp8D448<Q_T, KV_T, 672, 33>(input, output, (__ubuf__ float *)(input + 640), dealRow);
-            return;
-        }
+    if constexpr (treePack32) {
+        __ubuf__ int8_t *input = (__ubuf__ int8_t *)srcTensor.GetPhyAddr();
+        __ubuf__ Q_T *output = (__ubuf__ Q_T *)antiKvTensorAsB16.GetPhyAddr();
+        AntiquantVFImplFp8D448<Q_T, KV_T, 672, kvBatchRows + 1>(input, output, (__ubuf__ float *)(input + 640), dealRow);
+        return;
     }
     // External rows contain NoPE, optional RoPE, then four FP32 scales.
     AntiquantVFFp8D448<Q_T, KV_T, NO_ROPE>(antiKvTensorAsB16, srcTensor, dealRow);
@@ -585,7 +594,7 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::CopyOutKvUb2L1(
     DataCopyParams dataCopyParams;
     dataCopyParams.blockCount = (NO_ROPE ? 512 : 576) / blockElementNum;
     dataCopyParams.blockLen = dealRow;
-    dataCopyParams.srcGap = (pack32 ? 33 : 17) - dealRow;
+    dataCopyParams.srcGap = kvBatchRows + 1 - dealRow;
     dataCopyParams.dstGap = Align16Func(runInfo.s2RealSize) - dealRow;
 
     LocalTensor<Q_T> dst = outputL1.GetTensor<Q_T>();
@@ -602,7 +611,7 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::CopyOutKvUb2Gm(
     DataCopyParams dataCopyParams;
     dataCopyParams.blockCount = (NO_ROPE ? 512 : 576) / blockElementNum;
     dataCopyParams.blockLen = dealRow;
-    dataCopyParams.srcGap = (pack32 ? 33 : 17) - dealRow;
+    dataCopyParams.srcGap = kvBatchRows + 1 - dealRow;
     dataCopyParams.dstGap = Align16Func(runInfo.s2RealSize) - dealRow;
     DataCopy(v0ResGmTensor[s2StartIdx * blockElementNum], antiKvTensorAsB16, dataCopyParams);
 }
@@ -695,10 +704,10 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::ProcessSparseKv(
                      qsfaRunInfo.s1oIdx * qsfaConstInfo.sparseBlockCount; // B, S1, N2(1), K
     }
     int64_t s2LoopOffset = qsfaRunInfo.s2LoopCount * qsfaConstInfo.s2BaseSize;
-    int64_t maxDealRow = Min(pack32 ? 32 : 16, qsfaSparseCalSize);
-    if constexpr (treeFp8) {
-        if (pack32 && qsfaRunInfo.s2LoopCount == 0) {
-            orderedHistory = CheckOrderedHistory(topkBS1Idx, qsfaRunInfo);
+    int64_t maxDealRow = Min(static_cast<int64_t>(kvBatchRows), qsfaSparseCalSize);
+    if constexpr (treePack32) {
+        if (qsfaRunInfo.s2LoopCount == 0) {
+            this->orderedHistory = CheckOrderedHistory(topkBS1Idx, qsfaRunInfo);
         }
     }
     DataCopyExtParams kvParams{1, NO_ROPE ? 528U : 656U, 0, 0, 0};
@@ -709,8 +718,8 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::ProcessSparseKv(
         int64_t dealRow = 0;
         // 1、copy kv in, gm ->ub
         LocalTensor<KV_T> kvInUb = stage0InQue.AllocTensor<KV_T>();
-        if constexpr (treeFp8) {
-            if (pack32 && s2 + 32 <= sparseS2End &&
+        if constexpr (treePack32) {
+            if (s2 + 32 <= sparseS2End &&
                 CopyHistory32(kvInUb, s2LoopOffset + s2, qsfaRunInfo, qsfaConstInfo)) {
                 dealRow = 32;
                 s2 += 32;
@@ -1073,19 +1082,15 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::InitLocalBuffer(TPipe *
     // G=8, one TND query per Cube task. Each AIV updates exactly four
     // vectors, leaving the capacity for two 32-record staging buffers.
     // Including both MM result buffers, the FP8 branch uses 244512 B of UB.
-    pack32 = treeFp8 && this->tilingData->baseParams.sparseMode == qsfa_a5::kTreeCausalMode &&
-        constInfo.gSize == 8 && constInfo.n2Size == 1 && constInfo.oriBlockSize == 128 &&
-        constInfo.sparseBlockCount == 2048 && constInfo.sparseBlockSize == 1;
-    const uint32_t records = pack32 ? 32 : 16;
-    if (pack32) {
-        tPipe->InitBuffer(historyMismatch, BUFFER_SIZE_BYTE_32B);
+    if constexpr (treePack32) {
+        tPipe->InitBuffer(this->historyMismatch, BUFFER_SIZE_BYTE_32B);
     }
-    tPipe->InitBuffer(stage0InQue, 2, dVTemplateTypeInput * records * sizeof(KV_T));
-    tPipe->InitBuffer(stage0OutQue, 2, (NO_ROPE ? 512 : 576) * (records + 1) * sizeof(Q_T));
+    tPipe->InitBuffer(stage0InQue, 2, dVTemplateTypeInput * kvBatchRows * sizeof(KV_T));
+    tPipe->InitBuffer(stage0OutQue, 2, (NO_ROPE ? 512 : 576) * (kvBatchRows + 1) * sizeof(Q_T));
 
     tPipe->InitBuffer(stage1OutQue[0], 1, vec1Srcstride * s2BaseSize * sizeof(Q_T));
     tPipe->InitBuffer(stage1OutQue[1], 1, vec1Srcstride * s2BaseSize * sizeof(Q_T));
-    tPipe->InitBuffer(stage2OutBuf, (pack32 ? 4 : s1BaseSize / CV_RATIO) * qsfaDTemplateAlign64 * sizeof(T));
+    tPipe->InitBuffer(stage2OutBuf, (treePack32 ? 4 : s1BaseSize / CV_RATIO) * qsfaDTemplateAlign64 * sizeof(T));
 
     mte3ToVId[0] = GetTPipePtr()->AllocEventID<HardEvent::MTE3_V>();
     mte3ToVId[1] = GetTPipePtr()->AllocEventID<HardEvent::MTE3_V>();
@@ -1107,10 +1112,7 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>
     sharedParams.gSize = sparseAttnSharedkvBaseParams.nNumOfQInOneGroup;
 
     sharedParams.sparseBlockCount = sparseAttnSharedkvBaseParams.sparseBlockCount;
-    // The explicit tree mode changes only KV staging. The mask and
-    // split logic on both Cube and Vector still use causal mode 3.
-    const auto sparseMode = sparseAttnSharedkvBaseParams.sparseMode;
-    sharedParams.oriMaskMode = sparseMode == qsfa_a5::kTreeCausalMode ? 3U : sparseMode;
+    sharedParams.oriMaskMode = sparseAttnSharedkvBaseParams.sparseMode;
     sharedParams.returnSoftmaxLse = sparseAttnSharedkvBaseParams.returnSoftmaxLse;
     sharedParams.layoutType = sparseAttnSharedkvBaseParams.outputLayout;
     sharedParams.dSizeRope = NO_ROPE ? 0 : 64;

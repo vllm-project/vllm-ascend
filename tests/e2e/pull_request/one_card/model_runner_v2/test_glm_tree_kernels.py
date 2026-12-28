@@ -397,7 +397,7 @@ def test_non_tree_fp8_lse_on_matching_w16_geometry():
         expected[i] = values[table[valid // PAGE].long()].float().mean()
         counts[i] = len(valid)
     query = torch.zeros((WIDTH, 8, 576), dtype=torch.bfloat16, device="npu")
-    out, maximum, denominator = DeviceOperator.execute_sparse_flash_attention_process(
+    args = (
         SimpleNamespace(qk_rope_head_dim=64, scale=256**-0.5, is_kimi_k31=False, use_glm_int8_qsfa=False),
         query[..., :512],
         query[..., 512:],
@@ -406,8 +406,14 @@ def test_non_tree_fp8_lse_on_matching_w16_geometry():
         SimpleNamespace(block_table=table[None].npu()),
         torch.tensor([WIDTH], dtype=torch.int32, device="npu"),
         torch.tensor([prefix + WIDTH], dtype=torch.int32, device="npu"),
-        return_lse=True,
     )
-    torch.testing.assert_close(out.cpu().float(), expected[:, None, None].expand(WIDTH, 8, 512), atol=0.016, rtol=0)
+    # Without tree metadata the usual GLM case uses the SDK. Asking for
+    # softmax statistics selects the ordinary causal custom kernel.
+    native = DeviceOperator.execute_sparse_flash_attention_process(*args)
+    out, maximum, denominator = DeviceOperator.execute_sparse_flash_attention_process(*args, return_lse=True)
+    for result in (native, out):
+        torch.testing.assert_close(
+            result.cpu().float(), expected[:, None, None].expand(WIDTH, 8, 512), atol=0.016, rtol=0
+        )
     assert torch.equal(maximum.cpu(), torch.zeros(1, WIDTH, 8))
     assert torch.equal(denominator.cpu(), counts[None, :, None].expand(1, WIDTH, 8))

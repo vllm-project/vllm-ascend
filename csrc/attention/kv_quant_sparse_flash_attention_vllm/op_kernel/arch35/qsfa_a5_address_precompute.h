@@ -9,9 +9,6 @@
 #include <cstdint>
 namespace qsfa_a5 {
 inline constexpr uint32_t kNoRopePackedBytes = 528;
-// Private sparse mode for W16 tree rows with explicit -1 padding.
-// Use the existing mode field so the ACLNN and tiling data ABIs stay unchanged.
-inline constexpr uint32_t kTreeCausalMode = 16;
 
 #if defined(__CCE_AICORE__)
 __aicore__

@@ -168,6 +168,7 @@ constexpr uint32_t MLA_ROPE_HEAD_DIM = 64;
 constexpr uint32_t MLA_QUANT_SCALE_BYTES = 4 * sizeof(float);
 constexpr uint32_t BLOCK_TABLE_ELEM_BYTE = 4;
 constexpr int32_t SPARSE_MODE_BAND = 4;
+constexpr uint32_t SPARSE_MODE_TREE_CAUSAL = 16;
 
 static const std::string QUERY_NAME = "query";
 static const std::string KEY_NAME = "key";
@@ -392,8 +393,14 @@ void QSFAMlaTiling::GenTilingKey()
         pageAttention = 1U;
     }
 
-    tilingKey_ = GET_TPL_TILING_KEY(0U, pageAttention, layoutQuery, layoutKV, \
-        perfMode_ == QSFAPerfMode::V_TEMPLATE_MODE, static_cast<uint32_t>(qsfaInfo_->gSize > 64)); // G大于64时核间切G
+    // Only the private sparse mode may select the W16 binary. For any other
+    // geometry, including split-G, keep the existing causal template.
+    const auto &info = *qsfaInfo_;
+    const bool treePack32 = info.sparseMode == SPARSE_MODE_TREE_CAUSAL && info.gSize == 8 &&
+        info.n2Size == 1 && info.blockSize == 128 && info.sparseBlockCount == 2048 && info.sparseBlockSize == 1;
+    const uint32_t mode = treePack32 ? QSFA_TREE_V_TEMPLATE : static_cast<uint32_t>(perfMode_);
+    tilingKey_ = GET_TPL_TILING_KEY(0U, pageAttention, layoutQuery, layoutKV, mode,
+        static_cast<uint32_t>(info.gSize > 64));
 
     OP_LOGI(qsfaInfo_->opName, "QSFA tilingKey_: %lu.", tilingKey_);
 }
@@ -508,7 +515,9 @@ void QSFAMlaTiling::FillTilingBaseParamsMla()
     tilingData_.baseParams.set_actualLenDimsQ(qsfaInfo_->actualLenDimsQ);
     tilingData_.baseParams.set_actualLenDimsKV(qsfaInfo_->actualLenDimsKV);
     tilingData_.baseParams.set_outputLayout(static_cast<uint32_t>(qsfaInfo_->outLayout));
-    tilingData_.baseParams.set_sparseMode(qsfaInfo_->sparseMode);
+    // The private selector never reaches the device. Both variants use
+    // the original right-aligned causal mask and split logic.
+    tilingData_.baseParams.set_sparseMode(info.sparseMode == SPARSE_MODE_TREE_CAUSAL ? 3U : info.sparseMode);
     tilingData_.baseParams.set_sparseBlockSize(qsfaInfo_->sparseBlockSize);
     tilingData_.baseParams.set_sparseBlockCount(qsfaInfo_->sparseBlockCount);
     tilingData_.baseParams.set_dSizeVInput(qsfaInfo_->dSizeVInput);
@@ -895,7 +904,7 @@ ge::graphStatus QSFATilingCheck::CheckSingleParaKvHeadNums() const
 ge::graphStatus QSFATilingCheck::CheckSingleParaSparseMode() const
 {
     const int64_t mode = *opParamInfo_.sparseMode;
-    const bool treeCausal = mode == qsfa_a5::kTreeCausalMode && isA5_ &&
+    const bool treeCausal = mode == SPARSE_MODE_TREE_CAUSAL && isA5_ &&
         qLayout_ == QSFALayout::TND && kvLayout_ == QSFALayout::PA_BSND &&
         inputQType_ == ge::DT_BF16 && inputKvType_ == ge::DT_FLOAT8_E4M3FN &&
         ropeHeadDim_ == MLA_ROPE_HEAD_DIM && !qsfaInfo_.returnSoftmaxLse;
