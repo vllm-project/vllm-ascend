@@ -489,6 +489,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             quant_config=self.quant_config,
             prefix=f"{prefix}.o_proj",
             pcp_output_layer_name=prefix,
+            pcp_shard_decode_requests=vllm_config.parallel_config.pcp_shard_decode_requests,
         )
 
     def _head_weight_loader(self, param, loaded_weight) -> None:

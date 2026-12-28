@@ -1685,11 +1685,6 @@ class AscendGDNAttentionBackend(GDNAttentionBackend):
 
 
 class AscendGDNPCPMetadataBuilder(PCPProjectionMetadataBuilderMixin, AscendGDNAttentionMetadataBuilder):
-    def _init_pcp_buffers(self, capacity: int, device: torch.device) -> None:
-        super()._init_pcp_buffers(capacity, device)
-        if self._is_pcp_decode_sharded:
-            self._pcp_scatter_mask = torch.empty(capacity * self.pcp_size, device=device, dtype=torch.bool)
-
     def _attach_pcp(self, metadata, context):
         metadata = super()._attach_pcp(metadata, context)
         if context is not None and self.pcp_size > 1 and self._is_pcp_decode_sharded:
@@ -1697,11 +1692,6 @@ class AscendGDNPCPMetadataBuilder(PCPProjectionMetadataBuilderMixin, AscendGDNAt
             # the PCP reduction. Each live row has one owner in this layout.
             metadata.pcp_local_idx = metadata.pcp_local_output_indices
             metadata.pcp_scatter_idx = metadata.pcp_output_indices
-            mask = self._pcp_scatter_mask[: metadata.pcp_scatter_idx.numel()]
-            mask.zero_()
-            restore = context.hidden_restore_idx[: context.global_batch.num_tokens]
-            mask.index_fill_(0, restore, True)
-            metadata.pcp_scatter_mask = mask
         return metadata
 
 

@@ -67,11 +67,11 @@ def test_real_builder_pcp8_context_restores_and_scatters(rank, for_capture, monk
         patch.object(recurrent_pcp, "get_forward_context", return_value=forward),
     ):
         local = gathered[2 * rank : 2 * rank + 2]
-        output = torch.empty_like(local)
         hidden = recurrent_pcp.pcp_gather_tokens(local, 8, "kda")
         torch.testing.assert_close(hidden[:15, 0], torch.arange(15).float())
         assert hidden[15, 0] == 0
-        recurrent_pcp.recurrent_pcp_reduce_output(hidden * 10 + 1, output, False, "kda")
+        packed = recurrent_pcp.pcp_scatter_tokens(hidden * 10 + 1, 8, "kda", packed=True)
+        output = recurrent_pcp.reduce_recurrent_pcp_projection(packed, group, slice(None))
     expected = layout.chunk(8)[rank].float() * 10 + 1
     if rank == 7:
         expected[1] = 0

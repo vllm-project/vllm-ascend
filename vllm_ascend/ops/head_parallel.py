@@ -130,9 +130,11 @@ class HeadParallelRowLinear(RowParallelLinear):
         *,
         head_parallel_group: GroupCoordinator | None = None,
         pcp_output_layer_name: str | None = None,
+        pcp_shard_decode_requests: bool = False,
         **kwargs,
     ) -> None:
         self.pcp_output_layer_name = pcp_output_layer_name
+        self.pcp_shard_decode_requests = pcp_shard_decode_requests
         self.pcp_group = get_pcp_group()
         self.tp_group = get_tp_group()
         size = self.tp_group.world_size * self.pcp_group.world_size
@@ -182,16 +184,15 @@ class HeadParallelRowLinear(RowParallelLinear):
 
         # Sequence parallelism defers only TP reduction to the decoder.
         reduce_tp = self.reduce_results and self.tp_group.world_size > 1
-        if self.pcp_output_layer_name is not None:
-            # Kimi and Qwen project the gathered rows before returning local tokens.
-            local_rows = output.shape[0] // self.pcp_group.world_size
-            local_output = output.new_empty((local_rows, output.shape[1]))
-            torch.ops.vllm.recurrent_pcp_reduce_output(output, local_output, reduce_tp, self.pcp_output_layer_name)
-            output = local_output
-        else:
-            output = reduce_recurrent_pcp_projection(
-                output, self.pcp_group, pcp_output_indices, tp_group=self.tp_group if reduce_tp else None
-            )
+        layer_name = self.pcp_output_layer_name
+        if layer_name is not None and self.pcp_shard_decode_requests:
+            output = torch.ops.vllm.pcp_scatter_tokens(output, self.pcp_group.world_size, layer_name, True)
+            pcp_output_indices = slice(None)  # Already in rank order, as with GLM's indexed norm.
+        output = reduce_recurrent_pcp_projection(
+            output, self.pcp_group, pcp_output_indices, tp_group=self.tp_group if reduce_tp else None
+        )
+        if layer_name is not None and not self.pcp_shard_decode_requests:
+            output = torch.ops.vllm.pcp_scatter_tokens(output, self.pcp_group.world_size, layer_name)
         return output
 
     def forward(

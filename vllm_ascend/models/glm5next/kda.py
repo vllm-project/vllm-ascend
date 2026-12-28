@@ -79,6 +79,7 @@ class Glm5NextPCPMetadataMixin(PCPProjectionMetadataBuilderMixin):
     """GLM uses only the scheduled token rows in eager mode."""
 
     _skip_replicated_decode_gather = True
+    _uses_scatter_op = False
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)

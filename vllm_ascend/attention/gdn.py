@@ -259,6 +259,7 @@ def shard_gdn_heads_over_pcp(
         quant_config=layer.quant_config,
         prefix=f"{prefix}.out_proj",
         pcp_output_layer_name=prefix,
+        pcp_shard_decode_requests=parallel_config.pcp_shard_decode_requests,
         head_parallel_group=head_parallel_group,
     )
 

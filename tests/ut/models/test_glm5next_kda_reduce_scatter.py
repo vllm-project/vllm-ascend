@@ -69,6 +69,7 @@ def test_pcp_projection_metadata_matches_explicit_glm_mapping(rank, use_mapping,
     local_mask = torch.tensor([True, rank == 0])
     metadata = SimpleNamespace(
         pcp_output_indices=mapping if use_mapping else None,
+        pcp_scatter_mask=torch.tensor([True, True, True, False]),
         pcp_local_output_indices=local_indices,
         pcp_local_padding=~local_mask,
     )
@@ -77,6 +78,7 @@ def test_pcp_projection_metadata_matches_explicit_glm_mapping(rank, use_mapping,
     torch.nn.Module.__init__(layer)
     layer.pcp_group, layer.tp_group = pcp, tp
     layer.pcp_output_layer_name = "kda"
+    layer.pcp_shard_decode_requests = use_mapping
     layer.input_is_parallel = True
     layer.tp_rank = rank
     layer.skip_bias_add = False
@@ -87,9 +89,7 @@ def test_pcp_projection_metadata_matches_explicit_glm_mapping(rank, use_mapping,
     partial = torch.arange(8, dtype=torch.float32).view(4, 2)
     with (
         patch.object(recurrent_pcp, "get_forward_context", return_value=forward_context),
-        patch.object(recurrent_pcp, "get_pcp_group", return_value=pcp),
-        patch.object(recurrent_pcp, "get_tp_group", return_value=tp),
-        patch.object(torch.ops.vllm, "recurrent_pcp_reduce_output", recurrent_pcp.recurrent_pcp_reduce_output),
+        patch.object(torch.ops.vllm, "pcp_scatter_tokens", recurrent_pcp.pcp_scatter_tokens),
     ):
         output = layer(partial)
     expected = (partial[local_indices] * (6 if reduce_tp else 2)).masked_fill(~local_mask[:, None], 0)
