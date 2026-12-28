@@ -1055,11 +1055,11 @@ class AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
         vc = vllm_config
-        if self.enable_dflash_prompt_lookup:
+        if getattr(self, "enable_dflash_prompt_lookup", False) is True:
             spec = vc.speculative_config
             if (
                 spec is None
-                or spec.speculator_config.speculator_class
+                or getattr(getattr(spec, "speculator_config", None), "speculator_class", None)
                 != "vllm.v1.worker.gpu.spec_decode.dflash.speculator.DFlashSpeculator"
             ):
                 raise ValueError("enable_dflash_prompt_lookup requires a standard DFlash draft model")
@@ -1077,12 +1077,13 @@ class AscendConfig:
             parallel = vc.parallel_config
             if (
                 parallel.pipeline_parallel_size > 1
+                or parallel.data_parallel_size > 1
                 or parallel.prefill_context_parallel_size > 1
                 or parallel.decode_context_parallel_size > 1
                 or vc.kv_transfer_config is not None
             ):
                 raise ValueError(
-                    "enable_dflash_prompt_lookup requires colocated inference without PP or context parallelism"
+                    "enable_dflash_prompt_lookup requires colocated inference without DP, PP or context parallelism"
                 )
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         shared_config = self.shared_engram

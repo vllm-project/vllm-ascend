@@ -86,21 +86,24 @@ def test_dflash_spec_decoding(
 
 
 def test_dflash_prompt_lookup_greedy_parity():
-    """Repetition should change proposal opportunities, never target decisions."""
+    """Compare output token IDs for batched copies and a fresh standalone request."""
     prompts = [
-        "Continue the sequence: " + "one two three four five six seven eight nine ten " * 6,
-        "The capital of France is",
+        "Repeat the following code exactly, without commentary.\n"
+        + "".join(f"{name}_{i} = {i} + {i + 1}\n" for i in range(20))
+        for name in ("red", "blue")
     ]
-    params = SamplingParams(temperature=0.0, max_tokens=32)
+    params = SamplingParams(temperature=0.0, max_tokens=96)
     results = []
     for enabled in (False, True):
         with VllmRunner(
             DFLASH_MAIN_MODEL[0],
             max_model_len=1024,
             async_scheduling=True,
+            enable_prefix_caching=False,
             additional_config={"enable_dflash_prompt_lookup": enabled},
             speculative_config={"method": "dflash", "model": DFLASH_MODELS[0], "num_speculative_tokens": 7},
         ) as runner:
             outputs = runner.model.generate(prompts, params)
+            outputs.extend(runner.model.generate(prompts[:1], params))
             results.append([list(output.outputs[0].token_ids) for output in outputs])
     assert results[0] == results[1]
