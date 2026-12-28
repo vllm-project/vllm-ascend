@@ -35,6 +35,10 @@ def grouped_wo_a_projection(
             perm_x2=(0, 1, 2),
             perm_y=(1, 0, 2),
         )
+    if n_local_groups == 1 and weight_scale is None and weight.ndim == 2:
+        # Single-group BF16 weights packed as 2D FRACTAL_NZ run through plain
+        # matmul and avoid the 3D TransposeBatchMatMulWeightNz fixed overhead.
+        return torch.matmul(x.squeeze(1), weight).unsqueeze(1)
     if (
         n_local_groups == 1
         and x.shape[0] <= WO_A_SMALL_M_LIMIT
