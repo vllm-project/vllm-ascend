@@ -7,6 +7,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 from vllm.config.compilation import CUDAGraphMode
+from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, CudaGraphManager
 
 from vllm_ascend.distributed.expert_transfer.expert_offload_manager import ExpertOffloadManager, LayerOffloadBinding
 from vllm_ascend.distributed.expert_transfer.expert_offload_utils import ExpertMapBuffer
@@ -21,7 +22,7 @@ def setup_graph(monkeypatch):
     graph.last = object()
     manager.graph_load_stream = stream = Mock()
     manager.full_pool.owners = [object(), graph.last]
-    graph.stats = {6: Counter(), 12: Counter(), 24: Counter()}
+    graph.stats = {rows: Counter() for rows in (6, 12, 18, 24)}
     monkeypatch.setattr(torch.npu, "set_device", lambda _: None)
     monkeypatch.setattr(torch.npu, "stream", lambda _: nullcontext())
     b = object.__new__(LayerOffloadBinding)
@@ -46,7 +47,7 @@ def setup_graph(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "rows,distinct", [(6, 32), (12, 32), (12, 48), (12, 49), (12, 72), (24, 128), (24, 129), (24, 144)]
+    "rows,distinct", [(6, 32), (12, 32), (12, 48), (12, 49), (12, 72), (18, 108), (24, 128), (24, 129), (24, 144)]
 )
 def test_dynamic_routes_use_one_stable_view(monkeypatch, rows, distinct):
     graph, b, stream = setup_graph(monkeypatch)
@@ -148,11 +149,27 @@ def test_failed_transfer_invalidates_shared_owner_without_committing(monkeypatch
     assert graph.manager.full_pool.owners == [None, graph.last]
 
 
-def test_graph_capture_buckets(monkeypatch):
-    graph, _, _ = setup_graph(monkeypatch)
-    for rows, width in [(12, 6), (24, 6), (6, 6), (12, 1), (30, 6)]:
-        desc = SimpleNamespace(uniform_token_count=width, num_tokens=rows)
-        assert graph.manager._supports_graph_descriptor(desc) == (width == 6 and rows in (6, 12, 24))
+def test_vmm_capture_and_dispatch_preserve_request_indices(monkeypatch):
+    vmm, _, _ = setup_graph(monkeypatch)
+    manager = vmm.manager
+    manager.has_prefill = False
+    descs = [
+        BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=n * 6, num_reqs=n, uniform_token_count=6)
+        for n in range(1, 6)
+    ]
+    graph = object.__new__(CudaGraphManager)
+    graph._capture_descs = {CUDAGraphMode.FULL: descs}
+    graph._candidates = {}
+    graph._decode_descs = {(6, 0, 1): [descs[0], *descs]}
+    graph._graphs_captured = True
+    graph._lora_dispatch_map = {}
+    manager.prepare_graph_capture(graph, lambda: False)
+
+    assert graph._capture_descs[CUDAGraphMode.FULL] == descs[:4]
+    assert not manager._supports_graph_descriptor(SimpleNamespace(uniform_token_count=1, num_tokens=12))
+    for n in range(1, 5):
+        assert graph.dispatch(n, n * 6, 6, 0) == descs[n - 1]
+    assert graph.dispatch(5, 30, 6, 0).cg_mode == CUDAGraphMode.NONE
 
 
 @pytest.mark.parametrize("kind", ["mxfp4", "mxfp8"])
@@ -214,7 +231,7 @@ def test_full_buffer_keeps_last_layer_across_replays(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "reqs,rows,width,prefill", [(3, 18, 6, False), (2, 12, 6, True), (2, 11, 6, False), (4, 4, 1, False)]
+    "reqs,rows,width,prefill", [(5, 30, 6, False), (2, 12, 6, True), (2, 11, 6, False), (4, 4, 1, False)]
 )
 def test_dispatch_rejects_mixed_or_unsupported_batches(monkeypatch, reqs, rows, width, prefill):
     graph, _, _ = setup_graph(monkeypatch)

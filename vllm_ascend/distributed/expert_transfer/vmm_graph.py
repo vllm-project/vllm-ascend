@@ -16,7 +16,7 @@ from .vmm_storage import VMMExpertStorage
 
 # The verified single-worker DSpark shapes have one anchor and five draft tokens.
 VERIFY_WIDTH = 6
-CAPTURE_REQUESTS = (1, 2, 4)
+CAPTURE_REQUESTS = (1, 2, 3, 4)
 CAPTURE_ROWS = tuple(n * VERIFY_WIDTH for n in CAPTURE_REQUESTS)
 
 

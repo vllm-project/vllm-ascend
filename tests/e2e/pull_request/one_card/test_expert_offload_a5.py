@@ -181,10 +181,14 @@ def test_acl_graph_replay_updates_nz_slots(expert_bundle, monkeypatch):
 
 
 @pytest.mark.parametrize("expert_bundle", [384], indirect=True)
+@pytest.mark.parametrize(
+    "rows,counts", [(6, (24, 36)), (12, (48, 72, 32)), (18, (48, 49, 108, 32)), (24, (48, 129, 144, 32))]
+)
 @torch.inference_mode()
-def test_vmm_replay_crosses_tensor_list_limit(expert_bundle):
-    """Replay one captured graph with both resident and overflow top-6 routes."""
-    binding, full = _setup_binding(expert_bundle, 48, top_k=6, routes=144)
+def test_vmm_replay_decode_batches(expert_bundle, rows, counts):
+    """Replay one graph per DSpark batch, including overflow beyond the tensor-list limit."""
+    routes = rows * 6
+    binding, full = _setup_binding(expert_bundle, 48, top_k=6, routes=routes)
     manager, device = binding.manager, binding.device
     # Two layers exercise a shared scratch mapping and a fixed final buffer.
     layer = torch.nn.Module()
@@ -199,8 +203,11 @@ def test_vmm_replay_crosses_tensor_list_limit(expert_bundle):
     try:
         manager.full_pool.allocate(manager.bindings.values(), prefill=vmm.prefill)
         view = vmm.views[binding]
-        x = torch.randn(144, HIDDEN_SIZE, generator=torch.Generator().manual_seed(7)).to(device, dtype=torch.bfloat16)
-        ids = torch.arange(144, dtype=torch.int32, device=device).view(24, 6) % 48
+        x = torch.randn(routes, HIDDEN_SIZE, generator=torch.Generator().manual_seed(7)).to(
+            device, dtype=torch.bfloat16
+        )
+        route_ids = torch.arange(routes, dtype=torch.int32, device=device).view(rows, 6)
+        ids = route_ids % 48
         scores = torch.ones_like(ids, dtype=torch.float32)
         experts = torch.arange(384, dtype=torch.int32, device=device).view(-1, 1)
 
@@ -221,13 +228,15 @@ def test_vmm_replay_crosses_tensor_list_limit(expert_bundle):
         graph = torch.npu.NPUGraph()
         with torch.npu.graph(graph, stream=stream):
             output = apply(view, binding.prepare_graph(ids, scores))
-        for count in (48, 129, 144, 32):
-            manager.prepare_cache_observation(24, has_prefill=False)
-            ids.copy_((torch.arange(144, device=device, dtype=torch.int32) % count).view(24, 6))
+        for count in counts:
+            manager.prepare_cache_observation(rows, has_prefill=False)
+            ids.copy_(route_ids % count)
             graph.replay()
             torch.npu.synchronize()
             torch.testing.assert_close(output, apply(full, ids), rtol=0, atol=0)
-        assert vmm.stats[24]["wide"] == 2
+        assert vmm.stats[rows]["fit"] == sum(n <= 48 for n in counts)
+        assert vmm.stats[rows]["borrow"] == sum(48 < n <= 128 for n in counts)
+        assert vmm.stats[rows]["wide"] == sum(n > 128 for n in counts)
     finally:
         manager.shutdown()
 
