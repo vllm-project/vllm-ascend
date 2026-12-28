@@ -186,7 +186,10 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
             return False
         # The model gates the token count to the range where fusion pays
         # off; TP ranks see the same count after the SP all-gather.
-        if x.shape[0] < self.min_tokens or (self.max_tokens is not None and x.shape[0] >= self.max_tokens):
+        num_tokens = x.shape[0]
+        if num_tokens < self.min_tokens:
+            return False
+        if self.max_tokens is not None and num_tokens >= self.max_tokens:
             return False
         return self._weight_supported(x)
 
