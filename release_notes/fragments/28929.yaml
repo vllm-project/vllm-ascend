@@ -1,0 +1,10 @@
+pr: 28929
+entries:
+  - category: performance
+    text: >-
+      On Ascend 950, users can enable MegaGDN V4 with
+      `ascend_fusion_config.qwen_gdn_mega_v4=true` for Qwen3.6-35B-A3B
+      with TP1, BF16 model and SSM cache, three MTP draft tokens, ReplaySSM
+      and JIT warmup. Fusing convolution and reading packed projections directly
+      reduced GDN layer latency by 10.9–11.5% in isolated decode graph replays
+      with 43–45 active requests on one Ascend 950DT. The option defaults to off.
