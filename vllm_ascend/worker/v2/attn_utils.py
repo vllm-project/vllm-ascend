@@ -1504,6 +1504,8 @@ def allocate_kv_cache_main(
 
     if get_kvpp_allocation_plan(kv_cache_config) is not None:
         raise ValueError("KVPP requires unified KV cache allocation.")
+    if get_layerwise_reuse_layout(kv_cache_config) is not None:
+        raise ValueError("Layerwise KV cache reuse requires unified KV cache allocation.")
 
     raw_tensors = _allocate_kv_cache(
         kv_cache_config,

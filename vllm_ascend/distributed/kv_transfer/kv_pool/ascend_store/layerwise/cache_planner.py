@@ -386,6 +386,15 @@ def plan_layerwise_cache_reuse(
     policy = get_cache_reuse_policy(vllm_config)
     if policy is None:
         return None
+    # Layerwise reuse slices each layer as a contiguous [num_blocks, block_stride]
+    # slab and relies on unified_allocate_kv_cache, which only admits
+    # layer-compact, block-compact layouts (LBNHC / LBHNC).
+    resolved_layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+    if not (resolved_layout.is_layer_compact and resolved_layout.is_block_compact):
+        raise ValueError(
+            "Layerwise shared-buffer offload requires a layer-compact, block-compact "
+            f"KV cache layout, got {resolved_layout.name}."
+        )
     planner = LayerwiseCachePlanner(
         kv_cache_config,
         vllm_config,

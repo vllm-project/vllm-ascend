@@ -59,6 +59,7 @@ def make_layout(model="flash", *, block_size=32, cache_format="a3", buffers=2, i
             prefix_cache_retention_interval=None,
             enable_extensible_kv_cache=False,
             gpu_memory_utilization=0.9,
+            get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC,
         ),
         kv_transfer_config=KVTransferConfig(
             kv_connector="AscendStoreConnector", kv_role="kv_producer", kv_connector_extra_config=extra

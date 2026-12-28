@@ -7,6 +7,7 @@ import pytest
 import torch
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup, KVCacheTensor
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import plan_layerwise_cache_reuse
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
@@ -44,6 +45,7 @@ def test_deepseek_v4_native_groups_keep_every_cache_entry(components):
             )
     config = KVCacheConfig(num_blocks=1, kv_cache_tensors=tensors, kv_cache_groups=groups)
     vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC),
         model_config=SimpleNamespace(
             hf_text_config=SimpleNamespace(model_type="deepseek_v4"),
             get_total_num_hidden_layers=lambda: 4,
