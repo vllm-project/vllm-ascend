@@ -2,8 +2,7 @@ pr: 23481
 entries:
   - category: performance
     text: >-
-      On Ascend 950, eligible W4A8-MXFP layers can reuse prefill storage for
-      overflow experts in a single eager decode pass, reducing host-to-device
-      weight transfers. On a single Ascend 950, DeepSeek-V4.1-Flash with five
-      DSpark draft tokens can also replay full decode graphs beyond the resident
-      slot count using the same virtual memory mappings. No new flags are needed.
+      On a single Ascend 950, eligible W4A8-MXFP and W8A8-MXFP layers can reuse
+      prefill storage for overflow experts in one eager decode pass. Full decode
+      graphs can use the same virtual memory mappings with synchronous or
+      asynchronous scheduling. No new flags are needed.

@@ -7,7 +7,6 @@ import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, CudaGraphManager
 
-from vllm_ascend.distributed.expert_transfer import vmm_graph
 from vllm_ascend.distributed.expert_transfer.expert_offload_manager import ExpertOffloadManager, LayerOffloadBinding
 from vllm_ascend.distributed.expert_transfer.expert_offload_utils import ExpertMapBuffer
 from vllm_ascend.distributed.expert_transfer.expert_weight_transfer import LocalExpertCopyPlan, TorchExpertTransfer
@@ -18,7 +17,6 @@ from vllm_ascend.distributed.expert_transfer.vmm_graph import VMMWeights, suppor
 def vmm_layer(native_runtime):
     graph = object.__new__(VMMWeights)
     graph.manager = manager = ExpertOffloadManager()
-    manager.vmm_candidate = True
     manager.vmm = graph
     graph.last = object()
     manager.graph_load_stream = stream = Mock()
@@ -119,31 +117,33 @@ def test_failed_transfer_invalidates_shared_owner_without_committing(vmm_layer, 
     assert graph.manager.full_pool.owners == [None, graph.last]
 
 
-def test_vmm_capture_and_dispatch_preserve_request_indices():
-    manager = ExpertOffloadManager()
-    manager.vmm_candidate = True
+def test_vmm_capture_and_dispatch_preserve_request_indices(expert_factory, manager_factory, native_runtime):
+    layer, _ = expert_factory(experts=16, slots=4, top_k=2)
+    binding = layer._expert_offload_binding
+    manager = manager_factory(layer)
     manager.vmm = Mock()
     manager.has_prefill = False
     descs = [
-        BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=n * 6, num_reqs=n, uniform_token_count=6)
-        for n in range(1, 6)
+        BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=n * 4, num_reqs=n, uniform_token_count=4)
+        for n in (1, 2, 4, 8)
     ]
     graph = object.__new__(CudaGraphManager)
+    graph.device = binding.device
     graph._capture_descs = {CUDAGraphMode.FULL: descs}
     graph._candidates = {}
-    graph._decode_descs = {(6, 0, 1): [descs[0], *descs]}
+    padded = [descs[0], descs[0], descs[1]] + [descs[2]] * 2 + [descs[3]] * 4
+    graph._decode_descs = {(4, 0, 1): padded}
     graph._graphs_captured = True
     graph._lora_dispatch_map = {}
-    manager.prepare_graph_capture(graph, lambda: False)
+    manager.prepare_graph_capture(graph, lambda: True)
 
-    assert graph._capture_descs[CUDAGraphMode.FULL] == descs[:4]
-    assert not manager._supports_graph_descriptor(SimpleNamespace(uniform_token_count=1, num_tokens=12))
-    for n in range(1, 5):
-        assert graph.dispatch(n, n * 6, 6, 0) == descs[n - 1]
-    for reqs, rows, width in [(5, 30, 6), (2, 11, 6), (4, 4, 1)]:
+    assert binding.topk_ids_cpu.numel() == binding.topk_weights_cpu.numel() == 8 * 4 * binding.top_k
+    for n in range(1, 9):
+        assert graph.dispatch(n, n * 4, 4, 0) == padded[n]
+    for reqs, rows, width in [(9, 36, 4), (2, 7, 4), (4, 4, 1)]:
         assert graph.dispatch(reqs, rows, width, 0).cg_mode == CUDAGraphMode.NONE
     manager.has_prefill = True
-    assert graph.dispatch(2, 12, 6, 0).cg_mode == CUDAGraphMode.NONE
+    assert graph.dispatch(2, 8, 4, 0).cg_mode == CUDAGraphMode.NONE
 
 
 def test_cached_local_copies_match_native_plan(expert_factory, manager_factory, native_runtime, monkeypatch):
@@ -173,56 +173,44 @@ def test_cached_local_copies_match_native_plan(expert_factory, manager_factory, 
         LocalExpertCopyPlan(b.host_store, b.resident)
 
 
-def test_full_buffer_keeps_last_layer_across_replays(vmm_layer):
+def test_full_buffer_keeps_last_layer_across_replays(vmm_layer, monkeypatch):
     graph, b, stream = vmm_layer
     graph.last = b
     b.topk_ids_cpu = torch.arange(36)
     b.observation_tokens_cpu[0] = 6
     pool = graph.manager.full_pool
 
-    def load(binding, index, *, stream):
-        pool.owners[index] = binding
-        return 336
-
-    pool._load = Mock(side_effect=load)
+    b.num_experts = 384
+    b.resident = {}
+    pool.buffers = [{}, {}]
+    copy = Mock()
+    monkeypatch.setattr(TorchExpertTransfer, "copy_experts", copy)
     graph.update(b, 6)
     graph.update(b, 6)
-    pool._load.assert_called_once_with(b, 1, stream=stream)
+    assert pool.owners[1] is b
+    copy.assert_called_once()
+    assert copy.call_args.args[2] is pool.buffers[1]
     stream.synchronize.assert_called_once()
     assert b.lrc.observe.call_count == 2
 
 
-def test_layers_require_uniform_slots_and_vmm_apis(monkeypatch):
+@pytest.mark.parametrize("kind", ["mxfp4", "mxfp8"])
+def test_layers_require_uniform_slots_and_vmm_apis(expert_factory, monkeypatch, kind):
     import sys
 
-    monkeypatch.setattr(vmm_graph, "_supports_weights", lambda b: b.supported)
+    layer, scheme = expert_factory(kind)
+    binding = layer._expert_offload_binding
+    binding.device = SimpleNamespace(type="npu")
     rt = Mock()
     monkeypatch.setitem(sys.modules, "acl", SimpleNamespace(rt=rt))
     monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(_C=Mock()))
-    layer = SimpleNamespace(
-        num_slots=48, num_experts=384, top_k=6, supported=True, host_store=SimpleNamespace(prepared={"w": True})
-    )
-    layers = [layer] * 40
-    assert supports_vmm_layers(layers, graph=True)
-    assert not supports_vmm_layers(layers[:-1], graph=True)
-    assert not supports_vmm_layers([*layers[:-1], SimpleNamespace(num_slots=52, top_k=6)], graph=True)
-    layer.num_slots = 128
-    assert supports_vmm_layers([layer], graph=False)
-    assert not supports_vmm_layers(layers, graph=True)
-    layer.num_slots = 48
+    assert supports_vmm_layers([binding] * 3)
+    assert not supports_vmm_layers([binding, SimpleNamespace(num_slots=binding.num_slots + 1)])
+    scheme.use_expert_weight_list = True
+    assert not supports_vmm_layers([binding])
+    scheme.use_expert_weight_list = False
     rt.map_mem = None
-    assert not supports_vmm_layers([layer], graph=False)
-    assert not supports_vmm_layers(layers, graph=True)
-
-
-@pytest.mark.parametrize(("kind", "slots", "activation"), [("mxfp8", 2, "silu"), ("mxfp4", 2, "situ")])
-def test_unsupported_layers_cannot_borrow(expert_factory, kind, slots, activation):
-    layer, _ = expert_factory(kind, experts=slots + 1, slots=slots)
-    binding = layer._expert_offload_binding
-    binding.adapter.activation = activation
-    binding.device = SimpleNamespace(type="npu")
-    binding.host_store.prepared = {"w": True}
-    assert not vmm_graph._supports_weights(binding)
+    assert not supports_vmm_layers([binding])
 
 
 @pytest.fixture
@@ -247,18 +235,16 @@ def borrow_layers(expert_factory, manager_factory, native_runtime):
     return manager, first, second, target, layers[2]
 
 
-@pytest.mark.parametrize("guard", ["no_vmm", "restricted", "unobserved", "padded"])
+@pytest.mark.parametrize("guard", ["no_vmm", "unobserved", "padded"])
 def test_ineligible_borrow_reloads_full_layer(borrow_layers, guard):
     manager, _, second, target, layer = borrow_layers
     if guard == "no_vmm":
         manager.vmm = None
-    elif guard == "restricted":
-        target._uses_dspark_expert_pool = True
     else:
         manager.prepare_cache_observation(int(guard == "padded"), has_prefill=False)
     ids = torch.tensor([[1, 2], [3, 4]])
     weights = torch.ones(2, 2)
-    view, physical, actual, _ = target.prepare(layer, ids, weights, allow_borrow=True)
+    view, physical, actual, _ = target.prepare(layer, ids, weights)
     assert physical is ids and actual is weights
     assert target.slot_to_expert == (0, 1)
     assert manager.full_pool.owners == [target, second]
@@ -277,7 +263,7 @@ def test_failed_borrow_invalidates_only_scratch_and_propagates(borrow_layers, mo
 
     monkeypatch.setattr(TorchExpertTransfer, "copy_experts", fail_copy)
     with pytest.raises(RuntimeError, match="copy failed"):
-        target.prepare(layer, torch.tensor([[1, 2], [3, 4]]), torch.ones(2, 2), allow_borrow=True)
+        target.prepare(layer, torch.tensor([[1, 2], [3, 4]]), torch.ones(2, 2))
     assert target.slot_to_expert == (0, 1)
     assert pool.owners == [None, second]
 
@@ -289,7 +275,7 @@ def test_borrow_maps_full_view_and_invalidates_only_first_buffer(borrow_layers):
     weights = torch.ones(2, 2)
     for routes in ([[1, 2], [3, 4]], [[1, 3], [5, 3]]):
         ids = torch.tensor(routes)
-        view, mapped, actual, _ = target.prepare(layer, ids, weights, allow_borrow=True)
+        view, mapped, actual, _ = target.prepare(layer, ids, weights)
         assert actual is weights
         assert pool.owners == [None, second]
         assert not target.adapter.quant_scheme.use_expert_weight_list

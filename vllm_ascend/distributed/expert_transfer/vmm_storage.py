@@ -8,46 +8,10 @@ See vllm-project/vllm-ascend#26729 for the related static prefill design.
 
 from __future__ import annotations
 
-import weakref
-
 import torch
+from vllm.utils.math_utils import round_up
 
-from .expert_weight_transfer import ACL_MEMCPY_DEVICE_TO_DEVICE
-
-
-def native_storage_view(base, addr, size, shape):
-    """Wrap a non-owning packed allocation with an independent NPU storage descriptor."""
-    import torch_npu
-
-    metadata = dict(
-        size=shape,
-        stride=base.stride(),
-        dtype=base.dtype,
-        data_ptr=addr,
-        device=base.device,
-        nbytes=size,
-        storage_offset=0,
-        npu_format=torch_npu.get_npu_format(base),
-        layout=base.layout,
-        memory_format=torch.contiguous_format,
-        requires_grad=False,
-    )
-    storage = torch_npu._C._construct_storage_from_data_pointer(addr, base.device, size)
-    return torch_npu._C._construct_NPU_Tensor_From_Storage_And_Metadata(metadata, storage)
-
-
-def _native_layout(tensor, rows, device):
-    """Compare physical expert rows, including NZ padding and transposed scale strides."""
-    import torch_npu
-
-    size = tensor.untyped_storage().nbytes()
-    if tensor.device != device or tensor.shape[0] != rows or tensor.storage_offset() or not size or size % rows:
-        raise ValueError("invalid native expert storage")
-    fmt = torch_npu.get_npu_format(tensor)
-    per_expert = size // rows
-    if fmt in (0, 2) and tensor.stride(0) * tensor.element_size() != per_expert:
-        raise ValueError("expert weights must be storage-major along dimension zero")
-    return tuple(tensor.shape[1:]), tuple(tensor.stride()), tensor.dtype, fmt, per_expert
+from .expert_weight_transfer import ACL_MEMCPY_DEVICE_TO_DEVICE, expert_row_bytes, tensor_layout
 
 
 def _acl(op, *args):
@@ -59,14 +23,13 @@ def _acl(op, *args):
 
 
 class VMMExpertStorage:
-    """Own all mappings for one model, including partially initialized layers."""
+    """Own the model mappings. All weight views expire at close()."""
 
-    def __init__(self, device):
+    def __init__(self, device, layout):
         import acl  # type: ignore[import-not-found]
 
         self.rt = acl.rt
         self.device = device
-        self.device_context = torch.npu.device
         # aclrtPhysicalMemProp: NONE, PINNED, ACL_HBM_MEM_HUGE, DEVICE.
         self.prop = dict(handleType=0, allocationType=0, memAttr=4, location=dict(id=device.index, type=1), reserve=0)
         self.grain = _acl(self.rt.mem_get_allocation_granularity, self.prop, 0)
@@ -76,10 +39,8 @@ class VMMExpertStorage:
         self.handles: list[int] = []
         self.mappings: list[int] = []
         self.tails: dict[str, int] = {}
-        self.params: list[tuple] = []
-        self.layout: dict[str, tuple] | None = None
-        self.aliases = 0
-        self.closed = False
+        self.params: list[tuple[torch.nn.Parameter, dict[str, torch.Tensor], str]] = []
+        self.layout = layout
 
     def _allocate(self, size):
         # ACL cannot reclaim the caching allocator's retired staging tensors.
@@ -107,38 +68,49 @@ class VMMExpertStorage:
             raise ValueError("unsupported strided expert weight layout")
         # torch_npu assigns NCHW when constructing a 4D tensor. Recreate the
         # original 3D ND storage of MXFP scales before restoring their view.
-        fmt = torch_npu.get_npu_format(base)
+        *_, fmt, row_bytes = layout
         scale_shape = base.shape[2:] if base.ndim == 4 and fmt == torch_npu.Format.ND else None
         if scale_shape:
             base = base.flatten(2)
-        view = native_storage_view(base, addr, rows * layout[-1], torch.Size((rows, *base.shape[1:])))
-        # A detached Parameter or a saved operator input can outlive the pool.
-        weakref.finalize(view.untyped_storage(), self._drop_alias).atexit = False
-        self.aliases += 1
+        size = rows * row_bytes
+        metadata = dict(
+            size=torch.Size((rows, *base.shape[1:])),
+            stride=base.stride(),
+            dtype=base.dtype,
+            data_ptr=addr,
+            device=self.device,
+            nbytes=size,
+            storage_offset=0,
+            npu_format=fmt,
+            layout=base.layout,
+            memory_format=torch.contiguous_format,
+            requires_grad=False,
+        )
+        storage = torch_npu._C._construct_storage_from_data_pointer(addr, self.device, size)
+        view = torch_npu._C._construct_NPU_Tensor_From_Storage_And_Metadata(metadata, storage)
         if scale_shape:
             view = view.unflatten(2, scale_shape)
         if transposed:
             view = view.transpose(1, 2)
-        if view.data_ptr() != addr or _native_layout(view, rows, self.device) != layout:
+        if view.data_ptr() != addr or tensor_layout(view, expert_row_bytes(view, rows)) != layout:
             raise ValueError("expert VMM view changed the native weight layout")
         return view
 
     def bind(self, binding, layer=None):
-        # VMM admission fixes the counts. Check physical layouts before sharing pages.
         resident, rows, count = binding.resident, binding.num_slots, binding.num_experts
-        layout = {name: _native_layout(t, rows, self.device) for name, t in resident.items()}
-        if self.layout is None:
-            self.layout = layout
-        elif self.layout != layout:
-            raise ValueError("shared expert slots require identical layouts")
         weights = {}
-        g = self.grain
         for name, prefix in resident.items():
-            stride = layout[name][-1]
+            layout = self.layout[name]
+            *_, fmt, row_bytes = layout
+            if prefix.device != self.device or expert_row_bytes(prefix, rows) != row_bytes:
+                raise ValueError("resident expert storage does not match the prepared host weights")
+            if fmt in (0, 2) and prefix.stride(0) * prefix.element_size() != row_bytes:
+                raise ValueError("expert weights must be storage-major along dimension zero")
             # Round up the private prefix. Any padding before the shared
             # tail is temporary too, so invalidate the pool on every borrow.
-            cut = (rows * stride + g - 1) // g * g
-            size = (count * stride + g - 1) // g * g
+            nbytes = rows * row_bytes
+            cut = round_up(nbytes, self.grain)
+            size = round_up(count * row_bytes, self.grain)
             addr = _acl(self.rt.reserve_mem_address, size, 0, 0, 0)
             self.addresses.append(addr)
             self._map(addr, cut, self._allocate(cut))
@@ -146,36 +118,30 @@ class VMMExpertStorage:
                 if name not in self.tails:
                     self.tails[name] = self._allocate(size - cut)
                 self._map(addr + cut, size - cut, self.tails[name])
-            weights[name] = self._view(addr, prefix, count, layout[name])
+            weights[name] = self._view(addr, prefix, count, layout)
             if layer is not None:
-                # Both views start at storage offset zero. The validated native stride
-                # includes NZ padding, and the private prefix spans at least this many bytes.
-                nbytes = rows * stride
+                # Copy the resident weights including NZ padding, excluding page alignment.
                 _acl(self.rt.memcpy, addr, nbytes, prefix.data_ptr(), nbytes, ACL_MEMCPY_DEVICE_TO_DEVICE)
                 param = getattr(layer, name)
-                param.data = self._view(addr, prefix, rows, layout[name])
-                self.params.append((weakref.ref(param), addr))
-                resident[name] = param.data
+                view = self._view(addr, prefix, rows, layout)
+                param.data = view
+                resident[name] = view
+                self.params.append((param, resident, name))
         return weights
 
-    def _drop_alias(self):
-        self.aliases -= 1
-        if self.closed and not self.aliases:
-            self._release()
-
     def close(self):
-        for ref, addr in self.params:
-            param = ref()
-            if param is not None and param.data_ptr() == addr:
+        """Release the model's mappings after all graph and eager work has stopped."""
+        # Track individual bindings so a partially loaded layer is cleaned up too.
+        while self.params:
+            param, resident, name = self.params[-1]
+            if param.data_ptr() == resident[name].data_ptr():
                 param.data = torch.empty(0, device=param.device, dtype=param.dtype)
-        self.params.clear()
-        self.closed = True
-        if not self.aliases:
-            self._release()
+            del resident[name]
+            self.params.pop()
 
-    def _release(self):
-        # All aliases must be unmapped before freeing any shared handle.
-        with self.device_context(self.device):
+        # Unmap every alias before freeing the shared physical pages.
+        self.tails.clear()
+        with torch.npu.device(self.device):
             for op, items in (
                 (self.rt.unmap_mem, self.mappings),
                 (self.rt.free_physical, self.handles),

@@ -137,20 +137,23 @@ def make_runner(load_hook_class, *, manager=None, has_prefill=False):
 
 def test_load_preserves_parent_contract_and_accounts_pool_memory(load_hook_class, warmups):
     manager = Mock()
-    manager.initialize.side_effect = lambda _model: warmups.nz_warmup.join_nz_warm_thread.assert_called_once()
+    manager.initialize.side_effect = lambda _model, **kw: warmups.nz_warmup.join_nz_warm_thread.assert_called_once()
     runner, events = make_runner(load_hook_class, manager=manager)
     with patch(
         "vllm_ascend.distributed.expert_transfer.expert_offload_manager.ExpertOffloadManager", return_value=manager
     ):
         runner.load_model(False, "extra", reload=False)
     assert events == [("parent_load", False, ("extra",), {"reload": False})]
-    manager.initialize.assert_called_once_with(runner.model)
+    manager.initialize.assert_called_once_with(runner.model, runner=runner)
     assert runner.model_memory_usage == 1064
     assert runner.pd_dspark_aux_layer_ids == [9]
+    runner.cudagraph_manager = Mock()
     manager.unsubscribe_graph_streams.side_effect = lambda: events.append("unsubscribe_reports")
-    manager.shutdown.side_effect = lambda: manager.unsubscribe_graph_streams()
+    runner.cudagraph_manager.release_graphs.side_effect = lambda: events.append("release_graphs")
+    manager.vmm.close.side_effect = lambda: events.append("close_vmm")
+    manager.shutdown.side_effect = lambda graphs: ExpertOffloadManager.shutdown(manager, graphs)
     runner.shutdown()
-    assert events[-2:] == ["unsubscribe_reports", "parent_shutdown"]
+    assert events[-4:] == ["unsubscribe_reports", "release_graphs", "close_vmm", "parent_shutdown"]
     assert expert_offload.get_manager(runner.model) is None
     assert not hasattr(runner, "expert_offload_manager")
 
@@ -328,6 +331,7 @@ def test_offload_layer_preserves_native_resolution_and_draft(quant_methods, monk
 
 def test_quantized_execution_uses_slot_weights_ids_and_comm(load_hook_class):
     original_comm, slot_comm, view = object(), object(), object()
+    shared = object()
     context = SimpleNamespace(moe_comm_method=original_comm)
     logical, physical = torch.tensor([[4, 5]]), torch.tensor([[0, 1]])
     logical_weights = torch.ones(1, 2)
@@ -337,6 +341,7 @@ def test_quantized_execution_uses_slot_weights_ids_and_comm(load_hook_class):
     class Parent:
         def apply(self, **kwargs):
             assert kwargs["layer"] is view
+            assert kwargs["shared_experts"] is shared and kwargs["shared_experts_input"] is x
             assert torch.equal(kwargs["topk_ids"], physical)
             assert kwargs["topk_weights"] is execution_weights
             assert context.moe_comm_method is slot_comm
@@ -352,6 +357,6 @@ def test_quantized_execution_uses_slot_weights_ids_and_comm(load_hook_class):
     binding = Mock()
     binding.prepare.return_value = view, physical, execution_weights, slot_comm
     layer = SimpleNamespace(_expert_offload_binding=binding)
-    assert cls().apply(layer, x, logical_weights, logical) is x
-    binding.prepare.assert_called_once_with(layer, logical, logical_weights, allow_borrow=True)
+    assert cls().apply(layer, x, logical_weights, logical, shared_experts=shared, shared_experts_input=x) is x
+    binding.prepare.assert_called_once_with(layer, logical, logical_weights)
     assert context.moe_comm_method is original_comm

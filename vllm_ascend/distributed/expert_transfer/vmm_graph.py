@@ -1,65 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Shared VMM weights for eager decode and single-worker DSpark graph replay."""
+"""Shared VMM weights for eager decode and single-worker graph replay."""
 
 from __future__ import annotations
 
 import torch
-from vllm.config.compilation import CUDAGraphMode
-
-from vllm_ascend.quantization.quant_type import QuantType
 
 from .expert_weight_transfer import LocalExpertCopyPlan, TorchExpertTransfer
 from .vmm_storage import VMMExpertStorage
 
-# The verified single-worker DSpark shapes have one anchor and five draft tokens.
-VERIFY_WIDTH = 6
-CAPTURE_REQUESTS = (1, 2, 3, 4)
-CAPTURE_ROWS = tuple(n * VERIFY_WIDTH for n in CAPTURE_REQUESTS)
 
-
-def supports_vmm_runner(runner) -> bool:
-    spec = getattr(runner, "speculative_config", None)
-    if getattr(spec, "method", None) != "dspark" or spec.num_speculative_tokens != VERIFY_WIDTH - 1:
-        return False
-    from vllm_ascend.utils import is_deepseek_v41
-
-    cfg = runner.vllm_config
-    offload = runner.ascend_config.expert_offload_config
-    return (
-        is_deepseek_v41(cfg.model_config.hf_text_config)
-        and cfg.model_config.dtype == torch.bfloat16
-        and not cfg.model_config.enforce_eager
-        and cfg.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
-        and not cfg.scheduler_config.async_scheduling
-        and offload.protected_positions is None
-    )
-
-
-def _supports_weights(binding) -> bool:
-    scheme = binding.adapter.quant_scheme
-    activation = binding.adapter.activation
-    return (
-        binding.device.type == "npu"
-        and bool(binding.host_store.prepared)
-        and scheme.quant_type == QuantType.W4A8MXFP
-        and getattr(scheme, "group_size", None) == 32
-        and getattr(activation, "value", activation) == "silu"
-        and getattr(scheme, "use_expert_weight_list", True) is False
-    )
-
-
-def supports_vmm_layers(bindings, *, graph: bool) -> bool:
-    first = bindings[0]
-    if graph and (
-        len(bindings) != 40
-        or first.num_slots not in (48, 52, 56)
-        or first.num_experts != 384
-        or any(b.top_k != 6 for b in bindings)
-    ):
-        return False
+def supports_vmm_layers(bindings) -> bool:
+    first = next(iter(bindings))
     # The split between private and shared pages must match for every layer.
     if not all(
-        b.num_slots == first.num_slots and b.num_experts == first.num_experts and _supports_weights(b) for b in bindings
+        b.num_slots == first.num_slots
+        and b.num_experts == first.num_experts
+        and b.device.type == "npu"
+        and not b.adapter.quant_scheme.use_expert_weight_list
+        for b in bindings
     ):
         return False
     import acl  # type: ignore[import-not-found]
@@ -85,32 +43,28 @@ def supports_vmm_layers(bindings, *, graph: bool) -> bool:
 class VMMWeights:
     """Share the first prefill buffer with private resident prefixes."""
 
-    def __init__(self, manager, model):
-        bindings = list(manager.bindings.values())
-        layers = {
-            layer._expert_offload_binding: layer
-            for layer in model.modules()
-            if hasattr(layer, "_expert_offload_binding")
-        }
+    def __init__(self, manager, layers, *, graph: bool):
         self.manager = manager
-        # Only DSpark replay pins the final layer in prefill buffer 1.
-        self.last = bindings[-1] if manager.vmm_candidate else None
-        first = bindings[0]
+        # Prefill alternates buffers starting at 0. Only an even layer count
+        # leaves the final layer in buffer 1, outside the shared scratch pages.
+        self.last = next(reversed(layers)) if graph and len(layers) % 2 == 0 else None
+        first = next(iter(layers))
         torch.npu.synchronize(first.device)
         torch.npu.empty_cache()
         # The model config can carry an unindexed "npu". ACL physical
         # allocations and native tensors must use the actual indexed device.
         device = next(iter(first.resident.values())).device
-        self.storage = VMMExpertStorage(device)
+        _, _, fields = manager.full_pool.validate_layouts(layers)
+        self.storage = VMMExpertStorage(device, fields)
         self.views: dict = {}
         self.copy_plans: dict = {}
         self.prefill: dict[str, torch.Tensor] = {}
         try:
             self.prefill = self.storage.bind(first)
-            for i, b in enumerate(bindings):
+            for i, (b, layer) in enumerate(layers.items()):
                 if b is self.last:
                     break
-                self.views[b] = self.storage.bind(b, layers[b])
+                self.views[b] = self.storage.bind(b, layer)
                 self.copy_plans[b] = LocalExpertCopyPlan(b.host_store, self.views[b])
                 if i % 4 == 3:
                     torch.npu.empty_cache()
@@ -121,8 +75,6 @@ class VMMWeights:
 
     def close(self):
         self.copy_plans.clear()
-        for binding in self.views:
-            binding.resident.clear()
         self.views.clear()
         self.prefill.clear()
         self.storage.close()
@@ -151,12 +103,10 @@ class VMMWeights:
             if b is self.last:
                 # The fixed final layer always reads the second full buffer.
                 # Keep the Prefill hit, including during repeated Decode steps.
-                host_loads = 0
-                if pool.owners[1] is not b:
-                    host_loads = pool._load(b, 1, stream=stream)
+                host_loads = pool._load(b, 1, stream=stream)
+                if host_loads:
                     stream.synchronize()
-                if b.cache_stats_log_interval:
-                    b.record_cache_stats(observed, b.slot_to_expert, host_loads, full_pool=True)
+                b.record_cache_stats(observed, b.slot_to_expert, host_loads, full_pool=True)
                 return
             self.load(
                 b, selected, stream, replay=True, observed=observed, deferred=(routes, n) if defer_observe else None
@@ -185,8 +135,7 @@ class VMMWeights:
             observed = self._observe(b, *deferred)
         if replay and (borrowed or fill):
             stream.synchronize()
-        if b.cache_stats_log_interval:
-            b.record_cache_stats(observed if replay else selected, b.slot_to_expert, len(borrowed) + len(fill))
+        b.record_cache_stats(observed if replay else selected, b.slot_to_expert, len(borrowed) + len(fill))
         b.slot_to_expert = slots
         b.mapping.update(slots + tuple(e for e, _ in borrowed))
 

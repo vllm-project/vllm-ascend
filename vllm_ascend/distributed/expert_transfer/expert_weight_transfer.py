@@ -7,6 +7,24 @@ ACL_MEMCPY_HOST_TO_DEVICE = 1
 ACL_MEMCPY_DEVICE_TO_DEVICE = 3
 
 
+def expert_row_bytes(tensor: torch.Tensor, rows: int) -> int:
+    """Physical bytes per expert, including NZ padding."""
+    size = tensor.untyped_storage().nbytes()
+    if rows <= 0 or tensor.shape[0] != rows or tensor.storage_offset() or not size or size % rows:
+        raise ValueError("invalid native expert storage")
+    return size // rows
+
+
+def tensor_layout(tensor: torch.Tensor, row_bytes: int | None) -> tuple:
+    """Compare the native layout independently of the number of expert slots."""
+    fmt = None
+    if tensor.device.type == "npu":
+        import torch_npu
+
+        fmt = torch_npu.get_npu_format(tensor)
+    return tensor.shape[1:], tensor.stride(), tensor.dtype, tensor.device, fmt, row_bytes
+
+
 class LocalExpertCopyPlan:
     """Validated native row addresses for one fixed VMM view and pinned local store.
 
@@ -25,9 +43,7 @@ class LocalExpertCopyPlan:
         for name, tensor in weights.items():
             field = host_store.prepared[name]
             size = field.expert_bytes
-            if tensor.shape[0] != self.num_slots:
-                raise ValueError("inconsistent destination slot counts in copy plan")
-            if size <= 0 or tensor.storage_offset() or tensor.untyped_storage().nbytes() != self.num_slots * size:
+            if expert_row_bytes(tensor, self.num_slots) != size:
                 raise ValueError("incompatible destination expert layout")
             base = tensor.data_ptr()
             destinations = tuple(base + i * size for i in range(self.num_slots))

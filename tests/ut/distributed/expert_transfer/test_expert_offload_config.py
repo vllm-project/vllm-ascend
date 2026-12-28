@@ -2,9 +2,7 @@
 from types import SimpleNamespace
 
 import pytest
-import torch
 from pydantic import TypeAdapter
-from vllm.config.compilation import CUDAGraphMode
 
 from vllm_ascend.ascend_config import AscendConfig, ExpertOffloadConfig
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily
@@ -12,7 +10,6 @@ from vllm_ascend.distributed.expert_transfer.expert_offload_config import (
     validate_expert_offload_config,
     validate_expert_offload_layer,
 )
-from vllm_ascend.distributed.expert_transfer.vmm_graph import supports_vmm_runner
 
 
 @pytest.fixture(autouse=True)
@@ -210,27 +207,3 @@ def test_pool_validation_runs_during_config_derivation():
 def test_cache_tuning_is_not_public_config(field, value):
     with pytest.raises(ValueError, match=field):
         TypeAdapter(ExpertOffloadConfig).validate_python({field: value})
-
-
-def test_v41_dspark_validation_and_vmm_eligibility():
-    config, vc, ac = make_pool_configs(protected=None, suffix=None)
-    draft = vc.speculative_config.draft_model_config.hf_config
-    draft.model_type = "deepseek_v41"
-    draft.architectures = ["DeepseekV41DSparkModel"]
-    with pytest.raises(ValueError, match="checkpoint-native"):
-        validate_expert_offload_config(config, vc, ac)
-    vc.model_config.hf_text_config.model_type = "deepseek_v41_text"
-    validate_expert_offload_config(config, vc, ac)
-
-    vc.model_config.dtype = torch.bfloat16
-    vc.model_config.enforce_eager = False
-    vc.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY)
-    runner = SimpleNamespace(vllm_config=vc, ascend_config=ac, speculative_config=vc.speculative_config)
-    assert supports_vmm_runner(runner)
-    vc.scheduler_config.async_scheduling = True
-    assert not supports_vmm_runner(runner)
-    vc.scheduler_config.async_scheduling = False
-    ac.expert_offload_config = ExpertOffloadConfig(
-        enabled=True, num_device_experts=48, protected_positions=1, suffix_experts=2
-    )
-    assert not supports_vmm_runner(runner)

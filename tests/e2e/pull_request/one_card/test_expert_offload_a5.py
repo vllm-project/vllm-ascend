@@ -111,7 +111,6 @@ def _setup_binding(expert_bundle, slots, *, top_k=1, routes=2):
     binding = object.__new__(LayerOffloadBinding)
     binding.__dict__.update(
         manager=manager,
-        _uses_dspark_expert_pool=False,
         adapter=adapter,
         host_store=store,
         resident=resident,
@@ -197,26 +196,26 @@ def test_vmm_decode_batches(expert_bundle, monkeypatch, replay, rows, counts):
     routes = rows * 6
     binding, full = _setup_binding(expert_bundle, 48, top_k=6, routes=routes)
     manager, device = binding.manager, binding.device
-    # DSpark reserves the final layer. Eager can borrow even for a single layer.
+    # Even-depth graphs reserve the final layer. Eager can borrow for every layer.
     layer = torch.nn.Module()
     layer._expert_offload_binding = binding
     for name, value in binding.resident.items():
         layer.register_parameter(name, torch.nn.Parameter(value, requires_grad=False))
     layer.moe_config = None
     monkeypatch.setattr(manager, "get_comm", lambda *_: None)
+    graph = None
     try:
         if replay:
             last = object.__new__(LayerOffloadBinding)
             last.__dict__.update(binding.__dict__, layer_name="last")
             last.resident = binding.adapter.allocate_weights(binding.host_store, 48, device)
             manager.bindings["last"] = last
-            manager.vmm_candidate = True
-            manager.vmm = VMMWeights(manager, layer)
+            manager.vmm = VMMWeights(manager, {binding: layer, last: torch.nn.Module()}, graph=True)
+            assert manager.vmm.last is last
             manager.full_pool.allocate(manager.bindings.values(), prefill=manager.vmm.prefill)
         else:
-            manager.eager_borrow = True
             manager.initialize(layer)
-            assert manager.vmm_graph is None
+            assert manager.vmm.last is None
         view = manager.vmm.views[binding]
         x = torch.randn(routes, HIDDEN_SIZE, generator=torch.Generator().manual_seed(7)).to(
             device, dtype=torch.bfloat16
@@ -250,7 +249,7 @@ def test_vmm_decode_batches(expert_bundle, monkeypatch, replay, rows, counts):
             if replay:
                 graph.replay()
             else:
-                weights, mapped_ids, _, _ = binding.prepare(layer, ids, scores, allow_borrow=True)
+                weights, mapped_ids, _, _ = binding.prepare(layer, ids, scores)
                 if count > binding.num_slots:
                     assert weights.w13_weight is view["w13_weight"]
                 output = apply(vars(weights), mapped_ids)
@@ -263,7 +262,7 @@ def test_vmm_decode_batches(expert_bundle, monkeypatch, replay, rows, counts):
         if rows == 24:
             # A non-captured eager batch can reuse the same mapping after replay.
             ids.copy_((route_ids + 192) % 384)
-            weights, mapped_ids, _, _ = binding.prepare(layer, ids, scores, allow_borrow=True)
+            weights, mapped_ids, _, _ = binding.prepare(layer, ids, scores)
             assert weights.w13_weight is view["w13_weight"]
             expected = apply(full, ids)
             torch.testing.assert_close(apply(vars(weights), mapped_ids), expected, rtol=0, atol=0)
@@ -271,6 +270,9 @@ def test_vmm_decode_batches(expert_bundle, monkeypatch, replay, rows, counts):
             restored, _ = manager.full_pool.load_layer(binding)
             torch.testing.assert_close(apply(restored, ids), expected, rtol=0, atol=0)
     finally:
+        if graph is not None:
+            torch.npu.synchronize(device)
+            del graph
         manager.shutdown()
 
 
@@ -342,7 +344,7 @@ class ExpertOffloadAuditWorker:
         if action == "borrows":
             return manager.full_pool.test_borrows
         if action == "install":
-            assert manager.bindings
+            assert manager.vmm is not None
             audit: _ExpertOffloadAudit = {"steps": [], "replays": 0, "prefetches": 0, "prefetch_after_replay": 0}
             runner._expert_offload_test_audit = audit
             pool = manager.full_pool
@@ -496,7 +498,7 @@ def _generate_batches(llm, batches):
     return result
 
 
-def test_checkpoint_prefill_graph_decode_capacity_fallback_and_cleanup(tiny_checkpoint):
+def test_checkpoint_prefill_async_vmm_decode_and_cleanup(tiny_checkpoint):
     """A different model name must pass the same loader/layout contract end to end."""
     prompts = [[2 + (offset + index) % 200 for index in range(40)] for offset in range(3)]
     batches = [[prompts[0]], prompts[:2], prompts, [prompts[1]]]
@@ -527,7 +529,7 @@ def test_checkpoint_prefill_graph_decode_capacity_fallback_and_cleanup(tiny_chec
         actual += _generate_batches(llm, batches[1:])
         after = llm.collective_rpc("expert_offload_test_audit", args=("snapshot",))[0]
         assert before["loaded"] and len(before["layer_names"]) == 3
-        assert set(before["capture_sizes"]) == {1, 2}
+        assert set(before["capture_sizes"]) == {1, 2, 4}
         assert after["addresses"] == before["addresses"]
         assert len(before["pool_addresses"]) == 2
         assert before["pool_addresses"][0] != before["pool_addresses"][1]
@@ -540,8 +542,11 @@ def test_checkpoint_prefill_graph_decode_capacity_fallback_and_cleanup(tiny_chec
         decode_tokens = sum(step["real"] for step in after["steps"] if not step["prefill"])
         assert set(after["policy_steps"].values()) == {decode_tokens}
         assert any(step["prefill"] for step in after["steps"])
-        assert any(not step["prefill"] and step["mode"] == "FULL" for step in after["steps"])
-        assert any(not step["prefill"] and step["mode"] == "NONE" and step["tokens"] > 2 for step in after["steps"])
+        # Three real tokens use a four-row graph even with only four resident slots and TopK 2.
+        assert any(
+            not step["prefill"] and step["mode"] == "FULL" and step["real"] == 3 and step["tokens"] == 4
+            for step in after["steps"]
+        )
         closed = llm.collective_rpc("expert_offload_test_audit", args=("close",))[0]
         assert closed["released"]
     finally:

@@ -48,10 +48,9 @@ class ExpertOffloadMoEMethod(AscendFusedMoEMethod):
         shared_experts_input: torch.Tensor | None = None,
     ) -> FusedExpertsResult:
         original_comm = _EXTRA_CTX.moe_comm_method
-        binding = layer._expert_offload_binding
         try:
-            execution_layer, physical_topk_ids, execution_weights, execution_comm = binding.prepare(
-                layer, topk_ids, topk_weights, allow_borrow=shared_experts is None and shared_experts_input is None
+            execution_layer, physical_topk_ids, execution_weights, execution_comm = (
+                layer._expert_offload_binding.prepare(layer, topk_ids, topk_weights)
             )
             _EXTRA_CTX.moe_comm_method = execution_comm
             return super().apply(
