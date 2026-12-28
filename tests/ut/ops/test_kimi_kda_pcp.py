@@ -10,6 +10,7 @@ import torch
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization.modelopt import ModelOptMixedPrecisionConfig
 from vllm.model_executor.parameter import BlockQuantScaleParameter
+from vllm.v1.utils import CpuGpuBuffer
 
 from vllm_ascend.attention.gdn_attn_builder import (
     AscendGDNAttentionMetadataBuilder,
@@ -252,6 +253,7 @@ def make_builder(pcp_rank, capacity=16, builder_cls=KimiKDAHostMetadataBuilder):
     builder._pcp_scatter_idx = torch.zeros(capacity * 2, dtype=torch.long)
     builder._pcp_scatter_mask = torch.zeros(capacity * 2, dtype=torch.bool)
     builder._pcp_logical_idx = torch.arange(capacity * 2, dtype=torch.long)
+    builder._pcp_rank_counts = CpuGpuBuffer(2, dtype=torch.long, device="cpu", pin_memory=False)
     return builder
 
 
@@ -274,6 +276,8 @@ def test_pcp_causal_order_decode_sharding_and_padding(rank_inputs, restore, loca
             global_batch=SimpleNamespace(num_tokens=len(restore)),
             hidden_restore_idx=torch.tensor(restore),
             local_token_indices=torch.tensor(local_indices[rank], dtype=torch.long),
+            padded_gather_idx=None,
+            segments_by_rank=None,
         )
         metadata = builder._attach_pcp(SimpleNamespace(), context)
         group = SimpleNamespace(all_gather=lambda x, dim: gathered)
@@ -305,6 +309,8 @@ def test_pcp_metadata_refresh_preserves_captured_addresses():
         global_batch=SimpleNamespace(num_tokens=3),
         hidden_restore_idx=torch.tensor([0, 2, 1, 0]),
         local_token_indices=torch.tensor([0, 2]),
+        padded_gather_idx=None,
+        segments_by_rank=None,
     )
     first = builder._attach_pcp(SimpleNamespace(), context)
     addresses = [
@@ -332,6 +338,8 @@ def test_pcp_scatter_extent_pads_to_combined_group_without_valid_rows():
         global_batch=SimpleNamespace(num_tokens=5),
         hidden_restore_idx=torch.tensor([0, 1, 3, 4, 5]),
         local_token_indices=torch.tensor([0, 1, 3]),
+        padded_gather_idx=None,
+        segments_by_rank=None,
     )
 
     metadata = builder._attach_pcp(SimpleNamespace(), context)
@@ -355,6 +363,8 @@ def test_pcp_builder_consumes_common_metadata_context(for_capture, builder_cls, 
         global_batch=SimpleNamespace(num_tokens=3),
         hidden_restore_idx=torch.tensor([0, 2, 1, 0]),
         local_token_indices=None if for_capture else torch.tensor([0, 2]),
+        padded_gather_idx=None,
+        segments_by_rank=None,
     )
     common = SimpleNamespace(pcp_context=context)
 

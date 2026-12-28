@@ -79,6 +79,8 @@ def test_recoverssm_pcp_build_attaches_permutations_and_padding_masks():
         hidden_restore_idx=torch.tensor([0, 2, 1]),
         local_token_indices=torch.tensor([0, 2]),
         global_batch=SimpleNamespace(num_tokens=3),
+        padded_gather_idx=None,
+        segments_by_rank=None,
     )
     common = SimpleNamespace(pcp_context=context)
     metadata = SimpleNamespace(pcp_context=context)
@@ -126,6 +128,8 @@ def test_recoverssm_real_builder_propagates_pcp_context(for_capture):
         hidden_restore_idx=torch.tensor([0, 2, 1, 3]),
         local_token_indices=None if for_capture else torch.tensor([1, 3]),
         global_batch=SimpleNamespace(num_tokens=4),
+        padded_gather_idx=None,
+        segments_by_rank=None,
     )
     common.pcp_context = context
 

@@ -46,6 +46,8 @@ def test_real_builder_pcp8_context_restores_and_scatters(rank, for_capture, monk
             global_batch=SimpleNamespace(num_tokens=15),
             hidden_restore_idx=restore,
             local_token_indices=local_indices,
+            padded_gather_idx=None,
+            segments_by_rank=None,
         )
         common.pcp_context = context
         if for_capture:

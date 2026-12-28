@@ -172,7 +172,10 @@ class HeadParallelRowLinear(RowParallelLinear):
                     "Pre-scattered head-parallel token count must be divisible "
                     f"by the combined group size: {output.shape[0]} vs {group.world_size}"
                 )
-            return group.reduce_scatter(output, dim=0)
+            output = group.reduce_scatter(output, dim=0)
+            if self.reduce_results and self.tp_group.world_size > 1:
+                output = self.tp_group.all_reduce(output)
+            return output
 
         # The decoder can defer TP reduction to sequence-parallel reduce-scatter.
         # It does not reduce over PCP, so always combine those shards here.

@@ -8,7 +8,9 @@ from typing import TYPE_CHECKING
 import torch
 from vllm.distributed import get_pcp_group
 from vllm.forward_context import get_forward_context
+from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.utils.torch_utils import direct_register_custom_op
+from vllm.v1.utils import CpuGpuBuffer
 
 from vllm_ascend.ops.triton.recurrent_pcp import pcp_index_mask
 
@@ -55,6 +57,8 @@ class PCPRecurrentMetadataBuilderMixin(_RecurrentMetadataBuilder):
         self._pcp_scatter_idx = torch.zeros(scatter_capacity, dtype=torch.long, device=device)
         self._pcp_scatter_mask = torch.zeros(scatter_capacity, dtype=torch.bool, device=device)
         self._pcp_logical_idx = torch.arange(capacity * self.pcp_size, dtype=torch.long, device=device)
+        pin_memory = torch.device(device).type != "cpu" and is_pin_memory_available()
+        self._pcp_rank_counts = CpuGpuBuffer(self.pcp_size, dtype=torch.long, device=device, pin_memory=pin_memory)
 
     def _attach_pcp(self, metadata, context):
         if context is None:
@@ -79,19 +83,33 @@ class PCPRecurrentMetadataBuilderMixin(_RecurrentMetadataBuilder):
         restore_idx[: restore.numel()].copy_(restore)
         restore_mask.zero_()
         restore_mask[: restore.numel()].fill_(True)
-        # Invert logical->rank-major restoration once per step. Splitting this
-        # vector first by PCP and then TP matches the combined group's rank order.
-        # The decoder already pads an unaligned SP extent before its TP
-        # reduce-scatter. Materialize the same zero rows here so GDN can use
-        # one TP x PCP reduce-scatter for every extent instead of falling back
-        # to PCP all-reduce, local permutation, and a second TP collective.
+        # Map each rank-major slot back to its global logical slot once per
+        # step (`padded_gathered = global[padded_gather_idx]`). Splitting this
+        # vector first by PCP and then TP matches the combined group's rank order,
+        # covering both sharded and replicated PCP rows uniformly.
         scatter_idx = self._pcp_scatter_idx[:scatter_tokens]
         scatter_mask = self._pcp_scatter_mask[:scatter_tokens]
         scatter_idx.zero_()
         scatter_mask.zero_()
-        logical_idx = self._pcp_logical_idx[: restore.numel()]
-        scatter_idx.scatter_(0, restore, logical_idx)
-        scatter_mask.scatter_(0, restore, torch.ones_like(restore, dtype=torch.bool))
+        padded_gather_idx = context.padded_gather_idx
+        segments_by_rank = context.segments_by_rank
+        if padded_gather_idx is not None and segments_by_rank is not None:
+            gather_stride = padded_gather_idx.numel() // self.pcp_size
+            copy_tokens = min(gather_stride, local_tokens)
+            scatter_idx[:global_tokens].view(self.pcp_size, local_tokens)[:, :copy_tokens].copy_(
+                padded_gather_idx.view(self.pcp_size, gather_stride)[:, :copy_tokens]
+            )
+            for rank, segments in enumerate(segments_by_rank):
+                self._pcp_rank_counts.np[rank] = segments[-1].rank_local_batch_slice.stop if segments else 0
+            torch.lt(
+                self._pcp_logical_idx[:local_tokens].unsqueeze(0),
+                self._pcp_rank_counts.copy_to_gpu().unsqueeze(1),
+                out=scatter_mask[:global_tokens].view(self.pcp_size, local_tokens),
+            )
+        else:
+            logical_idx = self._pcp_logical_idx[: restore.numel()]
+            scatter_idx.scatter_(0, restore, logical_idx)
+            scatter_mask.scatter_(0, restore, torch.ones_like(restore, dtype=torch.bool))
         local_idx = self._pcp_local_idx[:local_tokens]
         local_mask = self._pcp_local_mask[:local_tokens]
         local_idx.zero_()
