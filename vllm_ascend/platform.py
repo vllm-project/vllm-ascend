@@ -130,6 +130,11 @@ class NPUPlatform(Platform):
     ]
 
     @classmethod
+    def supports_non_gated_moe(cls) -> bool:
+        # AscendRoutedExperts validates each activation against the selected quantization scheme.
+        return True
+
+    @classmethod
     def supports_eplb(cls) -> bool:
         return True
 
