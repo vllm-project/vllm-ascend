@@ -33,21 +33,29 @@ if TYPE_CHECKING:
     from vllm.lora.model_manager import LoRAModelManager
 
 
+def _remove_excluded_lora_modules(model: nn.Module, manager: "LoRAModelManager") -> None:
+    """Reject adapters for projections that consume base weights outside the LoRA forward path."""
+    excluded = getattr(model, "excluded_lora_module_suffixes", ())
+    if not excluded:
+        return
+
+    # Each pipeline stage validates the full checkpoint, even for projections on other stages.
+    manager.supported_lora_modules = [suffix for suffix in manager.supported_lora_modules if suffix not in excluded]
+    # vLLM registers only the canonical path but replaces every alias of a shared projection.
+    for name, layer in model.named_modules(remove_duplicate=False):
+        if isinstance(layer, BaseLayerWithLoRA) and name.rsplit(".", 1)[-1] in excluded:
+            vllm.lora.utils.replace_submodule(model, name, layer.base_layer)
+            manager.modules.pop(name, None)
+
+
 def finalize_mla_lora(model: nn.Module, *, pp_group: "GroupCoordinator | None") -> None:
     """Bind MLA/SFA projections and register KV-B exclusions before the first adapter load."""
     from vllm_ascend.attention.projection_binding import rebind_mla_projections
     from vllm_ascend.ops.mla import AscendMultiHeadLatentAttention
 
     manager = cast("LoRAModelManager", model.lora_manager)
-    # vLLM discovers all linear layers, including projections that the model
-    # executes outside the normal LoRA path. Exclude them from payload validation
-    # on every PP rank and restore the base projection on every shared alias.
-    if excluded := getattr(model, "excluded_lora_module_suffixes", ()):
-        manager.supported_lora_modules = [s for s in manager.supported_lora_modules if s not in excluded]
-        for name, layer in model.named_modules(remove_duplicate=False):
-            if name.rsplit(".", 1)[-1] in excluded and isinstance(layer, BaseLayerWithLoRA):
-                vllm.lora.utils.replace_submodule(model, name, layer.base_layer)
-                manager.modules.pop(name, None)
+    _remove_excluded_lora_modules(model, manager)
+
     # Adapter switches update the existing wrappers' weight slots in place.
     wrappers = {id(layer.base_layer): layer for layer in manager.modules.values() if hasattr(layer, "base_layer")}
     # Include absorbed KV-B layers excluded by the deployment target filter.
