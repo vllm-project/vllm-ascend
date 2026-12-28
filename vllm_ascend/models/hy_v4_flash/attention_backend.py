@@ -1195,13 +1195,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
             shared_positions.masked_fill_(shared_positions > logical.amax(dim=1, keepdim=True), -1)
             geometry[key] = shared_positions
 
-    if (
-        shared_positions is not None
-        and layer.use_pd_decode
-        and layer.use_fp8_cache
-        and layer.local_heads == 64
-        and query.shape[-1] == 576
-    ):
+    if shared_positions is not None and layer.use_pd_decode and layer.local_heads == 64 and query.shape[-1] == 576:
         logger.info_once("HYV4 Flash batches sliding-window Decode attention across requests.")
         if batch_size == 8:
             logger.info_once("HYV4 Flash batches sliding-window Decode attention for eight requests.")

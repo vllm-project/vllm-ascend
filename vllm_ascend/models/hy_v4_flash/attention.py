@@ -194,7 +194,7 @@ class FlashIndexPool(nn.Module):
             and vectors.device.type == "npu"
             and (vectors.dtype == torch.bfloat16 or normalization is not None)
             and vectors.is_contiguous()
-            and vectors.shape[-1] == INDEX_DIM == 128
+            and vectors.shape[-1] == INDEX_DIM
             and self.rope_dim == 64
             and 0 < vectors.shape[0] <= 4096
             and positions.ndim in (1, 2)
@@ -1027,13 +1027,8 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
                 use_eager_fp8_encoding=(self.use_cann_prefill and use_a5_c8 and vllm_config.model_config.enforce_eager),
             )
         )
-        self.use_paged_qsfa = (
-            is_a5
-            and self.use_pd_decode
-            and self.native_decode_attention
-            and self.use_fp8_cache
-            and self.indexer is not None
-        )
+        # Batched sparse decode supplies FP8 KV and a 32-head IndexPool layer.
+        self.use_paged_qsfa = self.native_decode_attention and self.cache_width == 1000
         requested_decode_li = (
             self.use_pd_decode
             and self.indexer is not None
@@ -1488,38 +1483,27 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
         return keys
 
     def attend_paged_c8(self, query, cache, table, block_size, selected):
-        """Read 656-byte records directly from IndexPool pages or defer to compact attention."""
-        if selected.ndim != 3 or selected.dtype not in (torch.int32, torch.int64):
-            return None
+        """Try the raw-page kernel for the batch produced by batched sparse decode."""
         batch, slots, width = selected.shape
         rows = batch * slots
+        # Raw-page tiling accepts only single-token and six-position verification.
         if slots not in (1, 6) or not 0 < rows <= 768 or width != 2048:
             return None
-        if query.shape != (rows, 32, 576) or query.dtype != torch.bfloat16 or query.device.type != "npu":
+        if not 64 <= block_size <= 4096 or block_size % 64 or not 0 < cache.size(0) <= 2**31 - 1:
             return None
-
-        # Paged QSFA takes complete pages of 1000-byte records and INT32 page IDs.
-        if not 64 <= block_size <= 4096 or block_size % 64:
-            return None
-        if cache.ndim != 2 or cache.shape[1] != 1000 or cache.dtype != torch.uint8 or not cache.is_contiguous():
-            return None
-        if not 0 < cache.shape[0] <= 2**31 - 1 or cache.shape[0] % block_size:
-            return None
-        if table.ndim != 2 or table.shape[0] != batch or not 0 < table.shape[1] <= 16384 or table.dtype != torch.int32:
+        if not cache.is_contiguous() or not 0 < table.size(1) <= 16384 or table.dtype != torch.int32:
             return None
         sink = self.learnable_sink_param
-        if sink is None or sink.shape != (32,) or sink.dtype != torch.float32:
+        if query.dtype != torch.bfloat16 or query.device.type != "npu":
             return None
         if not query.device == cache.device == table.device == selected.device == sink.device:
             return None
-        # select_pages already encoded causal visibility and padding in the IDs. Passing
-        # sequence lengths as compact lengths would incorrectly discard live slots after holes.
-        if selected.dtype == torch.int64:  # Legacy selection only. PKI already returns INT32.
-            selected = selected.int()
+        # PKI produces INT32 directly. Legacy integer selections may need a cast.
+        # IDs already encode visibility, including holes within a selected row.
         context = torch.ops._C_ascend.npu_hy4_kv_quant_sparse_flash_attention(
             query.reshape(batch, slots, 32, 576),
-            cache.view(-1, block_size, 1, 1000),
-            selected.unsqueeze(2),
+            cache.view(-1, block_size, 1, self.cache_width),
+            selected.int().unsqueeze(2),
             sink,
             self.scale,
             None,
@@ -1620,10 +1604,9 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             eager_prefill
             and any(past for _, _, past, _, _ in segments)
             and indexer.use_eager_fp8_encoding
-            and self.use_fp8_cache
             and ratio == 4
             and indexer.rope_dim == 64
-            and keys.shape[1] == INDEX_DIM == 128
+            and keys.shape[1] == INDEX_DIM
             and keys.dtype is torch.bfloat16
             and keys.is_contiguous()
             and keys.device == cache.device == positions.device
@@ -1825,7 +1808,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             assert self._decode_value_projection is not None
             self._decode_key_projection.copy_(wk)
             self._decode_value_projection.copy_(wv)
-        if self.use_pd_decode and self.native_decode_attention and self.is_window_layer and is_950():
+        if self.use_pd_decode and self.native_decode_attention and self.is_window_layer:
             from .quant_mla_prolog import prepare
 
             self._hy4_quant_prolog = prepare(self, self._hy4_quant_prolog)
