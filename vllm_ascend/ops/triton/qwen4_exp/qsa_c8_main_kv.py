@@ -14,6 +14,7 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa_c8_main_q_gate import (
     QSA_ROPE_DIM,
     QSA_VALUE_MIN,
     _load_mrope_cos_sin_bm,
+    _mrope_cos_sin_scalar,
     _rmsnorm_neox_mrope,
 )
 
@@ -115,6 +116,7 @@ def _qsa_main_kv_c8_kernel(
     zero64 = tl.full((), 0, tl.int64)
     m_offs = tl.arange(0, BM_KV)
     d_offs = tl.arange(0, HEAD_SIZE)
+    one_off = tl.arange(0, 1)
 
     k_w = tl.load(k_weight_ptr + d_offs)
     k_w = (k_w.to(tl.float32) + 1.0).to(k_w.dtype)
@@ -126,57 +128,56 @@ def _qsa_main_kv_c8_kernel(
         tok_base = (tile + zero64) * BM_KV
         tok_ids = tok_base + m_offs
         tok_mask = tok_ids < total_rows
-        c_m, s_m = _load_mrope_cos_sin_bm(
-            tok_ids,
-            tok_mask,
-            positions_ptr,
-            cos_sin_ptr,
-            pos_stride_axis,
-            rotary_rows,
-            rotary_stride,
-            HALF_ROPE,
-            SINGLE_POS_AXIS,
-        )
         if FUSE_KV_STORE:
             store_mask = tok_ids < num_store_rows
             slots_m = tl.load(slots_ptr + tok_ids, mask=store_mask, other=-1).to(tl.int64)
-            slot_valid = store_mask & (slots_m >= 0) & (slots_m < main_cap)
             slot0 = tl.load(slots_ptr + tok_base, mask=tok_base < num_store_rows, other=-1).to(tl.int64)
-            same_page = (
+            fast_tile = (
                 (tok_base + BM_KV <= num_store_rows)
                 & (slot0 >= 0)
                 & (slot0 + BM_KV <= main_cap)
                 & ((slot0 // MAIN_PAGE_SIZE) == ((slot0 + BM_KV - 1) // MAIN_PAGE_SIZE))
                 & (tl.sum((slots_m != (slot0 + m_offs)).to(tl.int32), axis=0) == 0)
             )
+        else:
+            slot0 = zero64
+            fast_tile = True
+
+        if fast_tile:
+            c_m, s_m = _load_mrope_cos_sin_bm(
+                tok_ids,
+                tok_mask,
+                positions_ptr,
+                cos_sin_ptr,
+                pos_stride_axis,
+                rotary_rows,
+                rotary_stride,
+                HALF_ROPE,
+                SINGLE_POS_AXIS,
+            )
             page0 = slot0 // MAIN_PAGE_SIZE
             ptoks_c = (slot0 % MAIN_PAGE_SIZE) + m_offs
-            safe_slots = tl.where(slot_valid, slots_m, 0)
-            pages_g = safe_slots // MAIN_PAGE_SIZE
-            ptoks_g = safe_slots % MAIN_PAGE_SIZE
+            for kv_h in range(NUM_KV_HEADS):
+                h_off = kv_h * HEAD_SIZE
+                row_base = tok_ids[:, None] * INPUT_ROW_SIZE + (2 * Q_SIZE + h_off) + d_offs[None, :]
+                in_k_h = tl.load(in_qkv_ptr + row_base, mask=tok_mask[:, None], other=0.0).to(tl.float32)
+                in_v_h = tl.load(in_qkv_ptr + KV_SIZE + row_base, mask=tok_mask[:, None], other=0.0)
+                k_norm_h = _rmsnorm_neox_mrope(in_k_h, k_w, c_m, s_m, BM_KV, HEAD_SIZE, HALF_ROPE, MAIN_EPS)
 
-        for kv_h in range(NUM_KV_HEADS):
-            h_off = kv_h * HEAD_SIZE
-            row_base = tok_ids[:, None] * INPUT_ROW_SIZE + (2 * Q_SIZE + h_off) + d_offs[None, :]
-            in_k_h = tl.load(in_qkv_ptr + row_base, mask=tok_mask[:, None], other=0.0).to(tl.float32)
-            in_v_h = tl.load(in_qkv_ptr + KV_SIZE + row_base, mask=tok_mask[:, None], other=0.0)
-            k_norm_h = _rmsnorm_neox_mrope(in_k_h, k_w, c_m, s_m, BM_KV, HEAD_SIZE, HALF_ROPE, MAIN_EPS)
+                if WRITE_BF16_QKV:
+                    kv_off = tok_ids[:, None] * KV_SIZE + h_off + d_offs[None, :]
+                    tl.store(out_k_ptr + kv_off, k_norm_h, mask=tok_mask[:, None])
+                    tl.store(out_v_ptr + kv_off, in_v_h, mask=tok_mask[:, None])
 
-            if WRITE_BF16_QKV:
-                kv_off = tok_ids[:, None] * KV_SIZE + h_off + d_offs[None, :]
-                tl.store(out_k_ptr + kv_off, k_norm_h, mask=tok_mask[:, None])
-                tl.store(out_v_ptr + kv_off, in_v_h, mask=tok_mask[:, None])
-
-            if FUSE_KV_STORE:
-                vs_h = (
-                    (vs_0 if kv_h == 0 else vs_1)
-                    if NUM_KV_HEADS <= 2
-                    else tl.load(v_scale_ptr + h_off + d_offs).to(tl.float32)
-                )
-                k_q_h, v_q_h, k_sc_h = _quantize_c8_kv_tile(
-                    k_norm_h, in_v_h, vs_h[None, :], QUANT_MAX, VALUE_MIN, SCALE_MIN
-                )
-                if same_page:
+                if FUSE_KV_STORE:
+                    vs_h = (
+                        (vs_0 if kv_h == 0 else vs_1)
+                        if NUM_KV_HEADS <= 2
+                        else tl.load(v_scale_ptr + h_off + d_offs).to(tl.float32)
+                    )
+                    k_q_h, v_q_h, k_sc_h = _quantize_c8_kv_tile(
+                        k_norm_h, in_v_h, vs_h[None, :], QUANT_MAX, VALUE_MIN, SCALE_MIN
+                    )
                     if KV_CONTIG_HEAD_PAGE:
                         ptok0 = slot0 % MAIN_PAGE_SIZE
                         flat_kv_offs = tl.arange(0, BM_KV * HEAD_SIZE)
@@ -201,13 +202,56 @@ def _qsa_main_kv_c8_kernel(
                         tl.store(ks_ptr + page0 * s_ks_p + kv_h * s_ks_h + ptoks_c, k_sc_h)
                     else:
                         tl.store(ks_ptr + page0 * s_ks_p + kv_h * s_ks_h + ptoks_c * s_ks_t, k_sc_h)
-                else:
-                    kc_r = pages_g * s_kc_p + kv_h * s_kc_h + ptoks_g * s_kc_t
-                    vc_r = pages_g * s_vc_p + kv_h * s_vc_h + ptoks_g * s_vc_t
-                    ks_r = pages_g * s_ks_p + kv_h * s_ks_h + ptoks_g * s_ks_t
-                    tl.store(kc_ptr + kc_r[:, None] + d_offs[None, :], k_q_h, mask=slot_valid[:, None])
-                    tl.store(vc_ptr + vc_r[:, None] + d_offs[None, :], v_q_h, mask=slot_valid[:, None])
-                    tl.store(ks_ptr + ks_r, k_sc_h, mask=slot_valid)
+        else:
+            # Cross-page or partial tail tile: loop over rows with 1D 256B contiguous DMA bursts
+            # to avoid BiShengIR per-byte DiscreteMemAccess scatter stores and unrolled CFG blowup.
+            t_end = tl.minimum(tok_base + BM_KV, total_rows + zero64)
+            for tok in range(tok_base, t_end):
+                tid = tok + zero64
+                pbase = positions_ptr + tid
+                p0 = tl.load(pbase)
+                p1 = p0 if SINGLE_POS_AXIS else tl.load(pbase + pos_stride_axis)
+                p2 = p0 if SINGLE_POS_AXIS else tl.load(pbase + 2 * pos_stride_axis)
+                c1d, s1d = _mrope_cos_sin_scalar(
+                    p0, p1, p2, cos_sin_ptr, rotary_rows, rotary_stride, HALF_ROPE, SINGLE_POS_AXIS
+                )
+                ch = c1d.reshape(1, HALF_ROPE)
+                sh = s1d.reshape(1, HALF_ROPE)
+                sl_i = tl.load(slots_ptr + tid, mask=tid < num_store_rows, other=-1).to(tl.int64)
+                can_store = (tid < num_store_rows) & (sl_i >= 0) & (sl_i < main_cap)
+                pg_i = sl_i // MAIN_PAGE_SIZE
+                pt_i = sl_i % MAIN_PAGE_SIZE
+                for kv_h in range(NUM_KV_HEADS):
+                    h_off = kv_h * HEAD_SIZE
+                    rb = tid * INPUT_ROW_SIZE + (2 * Q_SIZE + h_off) + d_offs
+                    in_k_1 = tl.load(in_qkv_ptr + rb).to(tl.float32).reshape(1, HEAD_SIZE)
+                    in_v_1 = tl.load(in_qkv_ptr + KV_SIZE + rb).reshape(1, HEAD_SIZE)
+                    k_norm_1 = _rmsnorm_neox_mrope(in_k_1, k_w, ch, sh, 1, HEAD_SIZE, HALF_ROPE, MAIN_EPS)
+                    if WRITE_BF16_QKV:
+                        kv_off_1 = tid * KV_SIZE + h_off + d_offs
+                        tl.store(out_k_ptr + kv_off_1, k_norm_1.reshape(HEAD_SIZE))
+                        tl.store(out_v_ptr + kv_off_1, in_v_1.reshape(HEAD_SIZE))
+                    if can_store:
+                        vs_h = (
+                            (vs_0 if kv_h == 0 else vs_1)
+                            if NUM_KV_HEADS <= 2
+                            else tl.load(v_scale_ptr + h_off + d_offs).to(tl.float32)
+                        )
+                        kq_1, vq_1, ksc_1 = _quantize_c8_kv_tile(
+                            k_norm_1, in_v_1, vs_h[None, :], QUANT_MAX, VALUE_MIN, SCALE_MIN
+                        )
+                        tl.store(
+                            kc_ptr + pg_i * s_kc_p + kv_h * s_kc_h + pt_i * s_kc_t + d_offs,
+                            kq_1.reshape(HEAD_SIZE),
+                        )
+                        tl.store(
+                            vc_ptr + pg_i * s_vc_p + kv_h * s_vc_h + pt_i * s_vc_t + d_offs,
+                            vq_1.reshape(HEAD_SIZE),
+                        )
+                        tl.store(
+                            ks_ptr + pg_i * s_ks_p + kv_h * s_ks_h + pt_i * s_ks_t + one_off,
+                            ksc_1.reshape(1),
+                        )
 
 
 def launch_qsa_main_kv_c8(
