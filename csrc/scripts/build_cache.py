@@ -1133,8 +1133,11 @@ def _validate_entry(entry: Path, final_key: str, domain: str) -> dict | None:
     if not manifest_path.is_file() or not artifact_root.is_dir():
         return None
 
-    manifest = _load_json(manifest_path, {})
-    if manifest.get("schema") != SCHEMA_VERSION:
+    try:
+        manifest = _load_json(manifest_path, {})
+    except UnicodeDecodeError:
+        return None
+    if not isinstance(manifest, dict) or manifest.get("schema") != SCHEMA_VERSION:
         return None
     if manifest.get("final_key") != final_key:
         return None
@@ -1540,11 +1543,12 @@ def run(args: argparse.Namespace) -> int:
         "soc": args.soc,
     }
 
-    def build_outputs() -> tuple[int, float, list[Path]]:
+    def build_outputs() -> tuple[int, float, list[str]]:
+        before: dict[str, tuple] = {}
         if args.domain == "custom_operator":
             _reset_private_output(output_dir)
-            before: dict[str, tuple] = {}
-        else:
+        elif not args.artifact_include:
+            # Explicit product filters (e.g. protoc and *.a) never use a diff.
             before = _snapshot(output_dir)
         returncode, elapsed = _run_build_command(args, command)
         paths = _collect_artifacts(output_dir, before, args.artifact_include) if returncode == 0 else []

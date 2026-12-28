@@ -828,7 +828,10 @@ def test_operator_text_hash_is_identity_namespace_not_action_key(tmp_path: Path)
     assert len(_find_entries(cache_root, "custom_operator", key)) == 2
 
 
-def test_active_corrupted_artifact_rebuilds_repairs_then_hits(tmp_path: Path):
+@pytest.mark.parametrize(
+    "malformation", ["bytes", "encoding", "non-object", "parent", "absolute", "missing-path", "wrong-shape"]
+)
+def test_corrupt_entry_rebuilds_repairs_then_hits(tmp_path: Path, malformation: str):
     source, prepared = _make_operator_inputs(tmp_path)
     output = tmp_path / "output"
     output.mkdir()
@@ -836,7 +839,7 @@ def test_active_corrupted_artifact_rebuilds_repairs_then_hits(tmp_path: Path):
     counter = tmp_path / "counter"
     builder = _write_builder(tmp_path)
 
-    first = _run_cache(
+    inputs = dict(
         cache_root=cache_root,
         prepared_inputs=[prepared],
         operator_source=source,
@@ -844,27 +847,43 @@ def test_active_corrupted_artifact_rebuilds_repairs_then_hits(tmp_path: Path):
         builder=builder,
         counter=counter,
     )
+    first = _run_cache(**inputs)
     _assert_success(first)
     key = _extract_key(first)
     entry = _only_entry(cache_root, "custom_operator", key)
 
-    artifact_meta, cached_artifact = _first_file_artifact(entry)
-    expected_sha = artifact_meta["sha256"]
-    assert _sha256_file(cached_artifact) == expected_sha
+    manifest_path = entry / "manifest.json"
+    manifest = _manifest(entry)
+    outside = tmp_path / "outside-artifact"
+    outside.write_text("outside", encoding="utf-8")
 
-    cached_artifact.write_bytes(cached_artifact.read_bytes() + b"\nCORRUPTED\n")
-    assert _sha256_file(cached_artifact) != expected_sha
+    if malformation == "bytes":
+        meta, cached = _first_file_artifact(entry)
+        assert _sha256_file(cached) == meta["sha256"]
+        cached.write_bytes(cached.read_bytes() + b"CORRUPTED")
+    elif malformation == "encoding":
+        manifest_path.write_bytes(b"\xff")
+    elif malformation == "non-object":
+        manifest_path.write_text("[]")
+    else:
+        if malformation == "parent":
+            manifest["artifacts"][0]["path"] = "../../outside-artifact"
+        elif malformation == "absolute":
+            manifest["artifacts"] = [
+                {
+                    "path": str(outside),
+                    "kind": "file",
+                    "sha256": _sha256_file(outside),
+                }
+            ]
+        elif malformation == "missing-path":
+            manifest["artifacts"] = [{"kind": "file", "sha256": "0" * 64}]
+        else:
+            manifest["artifacts"] = {"path": "kernel.o"}
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
     _fresh_dir(output)
-
-    rebuilt = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        operator_source=source,
-        output_dir=output,
-        builder=builder,
-        counter=counter,
-    )
+    rebuilt = _run_cache(**inputs)
     _assert_success(rebuilt)
     assert _extract_key(rebuilt) == key
     assert "[build-cache] MISS" in rebuilt.stdout
@@ -877,75 +896,10 @@ def test_active_corrupted_artifact_rebuilds_repairs_then_hits(tmp_path: Path):
 
     _fresh_dir(output)
 
-    warm = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        operator_source=source,
-        output_dir=output,
-        builder=builder,
-        counter=counter,
-    )
+    warm = _run_cache(**inputs)
     _assert_success(warm)
     assert "[build-cache] HIT" in warm.stdout
     assert _extract_key(warm) == key
-    assert counter.read_text() == "2"
-
-
-@pytest.mark.parametrize(
-    "malformation",
-    ["parent", "absolute", "missing-path", "wrong-shape"],
-)
-def test_untrusted_artifact_manifest_is_a_cache_miss(tmp_path: Path, malformation: str):
-    source, prepared = _make_operator_inputs(tmp_path)
-    output = tmp_path / "output"
-    output.mkdir()
-    cache_root = tmp_path / "cache"
-    counter = tmp_path / "counter"
-    builder = _write_builder(tmp_path)
-
-    cold = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        operator_source=source,
-        output_dir=output,
-        builder=builder,
-        counter=counter,
-    )
-    _assert_success(cold)
-    entry = _only_entry(cache_root, "custom_operator", _extract_key(cold))
-    manifest_path = entry / "manifest.json"
-    manifest = _manifest(entry)
-    outside = tmp_path / "outside-artifact"
-    outside.write_text("outside", encoding="utf-8")
-
-    if malformation == "parent":
-        manifest["artifacts"][0]["path"] = "../../outside-artifact"
-    elif malformation == "absolute":
-        manifest["artifacts"] = [
-            {
-                "path": str(outside),
-                "kind": "file",
-                "sha256": _sha256_file(outside),
-            }
-        ]
-    elif malformation == "missing-path":
-        manifest["artifacts"] = [{"kind": "file", "sha256": "0" * 64}]
-    else:
-        manifest["artifacts"] = {"path": "kernel.o"}
-    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-
-    _fresh_dir(output)
-    rebuilt = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        operator_source=source,
-        output_dir=output,
-        builder=builder,
-        counter=counter,
-    )
-    _assert_success(rebuilt)
-    assert "[build-cache] MISS" in rebuilt.stdout
-    assert "[build-cache] SAVED" in rebuilt.stdout
     assert counter.read_text() == "2"
     assert outside.read_text(encoding="utf-8") == "outside"
 
