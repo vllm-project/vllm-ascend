@@ -154,7 +154,11 @@ def test_topk_topp_target_is_the_symbol_the_worker_calls():
     assert target is worker_states.apply_top_k_top_p
 
 
-def test_registered_topk_topp_override_dispatches_from_sampling_states(monkeypatch):
+@pytest.mark.parametrize(
+    ("k_dtype", "expect_same_k"),
+    [(torch.int32, True), (torch.int64, False)],
+)
+def test_registered_topk_topp_override_dispatches_from_sampling_states(monkeypatch, k_dtype, expect_same_k):
     """Call the sampler the way the worker does after registration.
 
     ``SamplingStates.apply_top_k_top_p`` is the path that runs for top-p
@@ -181,11 +185,15 @@ def test_registered_topk_topp_override_dispatches_from_sampling_states(monkeypat
     replacement = getattr(host, attr)
     try:
         logits = torch.randn(2, 8)
-        k = torch.tensor([2, 2])
+        k = torch.tensor([2, 2], dtype=k_dtype)
         p = torch.full((2,), 0.9, dtype=logits.dtype)
         assert worker_states.apply_top_k_top_p(logits, k, p) is logits
         assert len(calls) == 1
-        assert calls[0][1] is k and calls[0][2] is p
+        forwarded_k = calls[0][1]
+        assert forwarded_k.dtype == torch.int32
+        assert torch.equal(forwarded_k, k.to(dtype=torch.int32))
+        assert (forwarded_k is k) is expect_same_k
+        assert calls[0][2] is p
     finally:
         # Undo the dispatcher's defining-attribute swap and the identity
         # sweep over every module that imported the symbol.
