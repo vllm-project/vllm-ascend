@@ -1,0 +1,4 @@
+pr: 28978
+entries:
+  - category: performance
+    text: Mistral 5 on Ascend 950 now fuses clamped squared ReLU for eligible BF16 feed-forward layers to reduce prefill latency.
