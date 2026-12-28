@@ -148,7 +148,9 @@ public:
                 cubeCompute_.SetBL1Mte1ToMte2Flag();
                 b1Prefetched = preloadNextB1;
                 a1Prefetched = preloadNextB1;
-                CrossCoreSetFlag<SYNC_MODE2, PIPE_FIX>(SYNC_AIC_TO_AIV_FLAG);
+                // The vector cores may overwrite this slot once MTE2 has read it.
+                // Only the last K tile issues a FIX transfer.
+                CrossCoreSetFlag<SYNC_MODE2, PIPE_MTE2>(SYNC_AIC_TO_AIV_FLAG);
             } else {
                 CrossCoreWaitFlag(SYNC_AIC_TO_AIV_FLAG);
                 // vec.compute();
@@ -189,9 +191,9 @@ public:
     __aicore__ inline void Process()
     {
         if ASCEND_IS_AIC{
-            // 初始设置
-            CrossCoreSetFlag<SYNC_MODE2, PIPE_FIX>(SYNC_AIC_TO_AIV_FLAG);
-            CrossCoreSetFlag<SYNC_MODE2, PIPE_FIX>(SYNC_AIC_TO_AIV_FLAG);
+            // Seed both slots on the same pipeline as the reuse signals.
+            CrossCoreSetFlag<SYNC_MODE2, PIPE_MTE2>(SYNC_AIC_TO_AIV_FLAG);
+            CrossCoreSetFlag<SYNC_MODE2, PIPE_MTE2>(SYNC_AIC_TO_AIV_FLAG);
         }
 
         uint64_t mGmBaseOffset = 0;
