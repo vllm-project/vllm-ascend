@@ -625,7 +625,7 @@ class NPUPlatform(Platform):
             logger.warning("Model config is missing. Skipping Ascend-specific config updates.")
             return
 
-        if not vllm_version_is("0.35.0") and vllm_config.cache_config.kv_cache_host_pinned:
+        if not vllm_version_is("0.36.0") and vllm_config.cache_config.kv_cache_host_pinned:
             raise ValueError("kv_cache_host_pinned is not supported on Ascend.")
 
         # 2. Complete config prerequisites and initialize AscendConfig
@@ -1287,7 +1287,7 @@ def _fix_upstream_eplb_config(vllm_config: VllmConfig, ascend_config: AscendConf
         if load_format in ("sharded_state", "runai_streamer_sharded", "tensorizer", "ipc_cache", "bigtensorloader"):
             raise ValueError(f"Static EPLB does not support load_format={load_format!r}.")
         return
-    if not vllm_version_is("0.35.0") and not upstream_eplb_config.rebalance:
+    if not upstream_eplb_config.rebalance:
         raise ValueError(
             "Dynamic EPLB on Ascend requires eplb_config.rebalance=True. "
             "For fixed placement, set additional_config.eplb_config.mode='static' "
@@ -1735,6 +1735,7 @@ def _setup_compile_backend(
         compilation_config.splitting_ops.extend(
             [
                 "vllm::mla_forward",
+                "vllm::ascend_qsa_shared_dynamic_quant",
                 "vllm::minimax_m3_sparse_forward",
                 "vllm::minimax_m3_fused_sparse_forward",
                 "vllm::qwen_gdn_attention_core_norm_with_output",

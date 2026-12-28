@@ -84,9 +84,7 @@ def _exec_nodes(nodes, scope):
 def _fa4_buffers(capture_size=2, max_qlen=1, block_table_width=4):
     """Stand-in for the capture-time FA4 buffers of one geometry."""
     return SimpleNamespace(
-        cu_seqlens_q=torch.arange(
-            0, (capture_size + 1) * max_qlen, max_qlen, dtype=torch.int32
-        ),
+        cu_seqlens_q=torch.arange(0, (capture_size + 1) * max_qlen, max_qlen, dtype=torch.int32),
         page_table=torch.zeros((capture_size, block_table_width), dtype=torch.int32),
         seqused_k=torch.zeros((capture_size,), dtype=torch.int32),
         max_seqlen_k=4096,
@@ -141,11 +139,7 @@ def _load_scope():
 
     utils_tree = ast.parse(UTILS_SOURCE.read_text())
     _exec_nodes(
-        [
-            node
-            for node in utils_tree.body
-            if isinstance(node, ast.FunctionDef) and node.name in UTILS_HELPERS
-        ],
+        [node for node in utils_tree.body if isinstance(node, ast.FunctionDef) and node.name in UTILS_HELPERS],
         scope,
     )
     # Keep the real helper under a stable name; the builder checks substitute a
@@ -1073,11 +1067,7 @@ def _load_fa4_buffer_update():
     tree = ast.parse(FA4_SOURCE.read_text())
     scope = {"torch": torch, "Fa4GraphBuffers": SimpleNamespace}
     _exec_nodes(
-        [
-            node
-            for node in tree.body
-            if isinstance(node, ast.FunctionDef) and node.name == "update_fa4_graph_buffers"
-        ],
+        [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "update_fa4_graph_buffers"],
         scope,
     )
     return scope["update_fa4_graph_buffers"]
@@ -1435,9 +1425,7 @@ def _fake_module(name, **attrs):
 def _install_selector_fakes(monkeypatch, vllm_config, *, full_decode_only=False, fa4_available=True):
     fakes = {
         "vllm": _fake_module("vllm"),
-        "vllm.config": _fake_module(
-            "vllm.config", get_current_vllm_config_or_none=lambda: vllm_config
-        ),
+        "vllm.config": _fake_module("vllm.config", get_current_vllm_config_or_none=lambda: vllm_config),
         "vllm.v1": _fake_module("vllm.v1"),
         "vllm.v1.attention": _fake_module("vllm.v1.attention"),
         "vllm.v1.attention.backend": _fake_module(
@@ -1462,9 +1450,7 @@ def _install_selector_fakes(monkeypatch, vllm_config, *, full_decode_only=False,
 def test_selector_rejects_fa4_with_full_decode_only(monkeypatch):
     tree = ast.parse(SELECTOR_SOURCE.read_text())
     node = next(
-        item
-        for item in tree.body
-        if isinstance(item, ast.FunctionDef) and item.name == "_want_large_head_paged_verify"
+        item for item in tree.body if isinstance(item, ast.FunctionDef) and item.name == "_want_large_head_paged_verify"
     )
     scope = {"logger": Mock(), "ValueError": ValueError}
     _exec_nodes([node], scope)
@@ -1506,9 +1492,7 @@ def test_selector_warns_when_v2_model_runner_is_missing(monkeypatch):
     # on the shared FIA path, where they fail much later with 561002.
     tree = ast.parse(SELECTOR_SOURCE.read_text())
     node = next(
-        item
-        for item in tree.body
-        if isinstance(item, ast.FunctionDef) and item.name == "_want_large_head_paged_verify"
+        item for item in tree.body if isinstance(item, ast.FunctionDef) and item.name == "_want_large_head_paged_verify"
     )
     logger = Mock()
     scope = {"logger": logger, "ValueError": ValueError}

@@ -72,7 +72,7 @@ def finish_hisparse_kv_update(cache, metadata) -> None:
     elif (
         (
             not cache.dummy_batch
-            if vllm_version_is("0.35.0")
+            if vllm_version_is("0.36.0")
             else not cache.forward.dummy_batch and not cache.forward.microbatch
         )
         and metadata.pcp_has_global_prefill
@@ -134,15 +134,16 @@ def build_hisparse_prefill_staging_plan(
     staging_block_capacity: int,
     first_request: int = 0,
 ) -> AscendHiSparsePrefillStagingPlan:
-    request_offset = {} if vllm_version_is("0.35.0") else {"first_request": first_request}
-    plan = build_core_prefill_plan(block_table, seq_lens, block_size, staging_block_capacity, **request_offset)
+    plan = build_core_prefill_plan(
+        block_table, seq_lens, block_size, staging_block_capacity, first_request=first_request
+    )
     return AscendHiSparsePrefillStagingPlan(
         block_table=plan.block_table,
         row_ids=plan.row_ids,
         dst_rows=plan.dst_rows,
         miss_mask=plan.miss_mask,
         block_size=plan.block_size,
-        **request_offset,
+        first_request=first_request,
     )
 
 
@@ -426,7 +427,9 @@ class AscendHiSparseImpl(AscendSFAImpl):
             scope[key] = cached
         return cached[1]
 
-    def _sfa_preprocess_prolog_v3(self, hidden_states, kv_cache, cos, sin, slot_mapping, *, attn_metadata=None):
+    def _sfa_preprocess_prolog_v3(
+        self, hidden_states, kv_cache, cos, sin, slot_mapping, *, attn_metadata=None, use_indexer: bool = True
+    ):
         if attn_metadata is None:
             raise ValueError("HiSparse Prolog requires current row-validity metadata")
         rows = hidden_states.shape[0]
@@ -441,6 +444,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 sin,
                 local_slots[:rows],
                 attn_metadata=attn_metadata,
+                use_indexer=use_indexer,
             )
         cache = self.hisparse_cache
         destination, mapping, _ = hisparse_write_target(cache, attn_metadata, rows, slot_mapping.numel())
@@ -451,6 +455,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
             sin,
             self._prolog_slot_mapping(mapping, rows),
             attn_metadata=attn_metadata,
+            use_indexer=use_indexer,
         )
         finish_hisparse_kv_update(cache, attn_metadata)
         return result
@@ -778,12 +783,10 @@ class AscendHiSparseImpl(AscendSFAImpl):
         cache = self.hisparse_cache
         view = cache.view
         state_indices = cache.runtime.request_state_indices
-        all_context_pages_on_device = (
-            cache.all_context_pages_resident if vllm_version_is("0.35.0") else cache.all_context_pages_on_device
-        )
+        all_context_pages_on_device = cache.all_context_pages_on_device
         if (
             not all_context_pages_on_device
-            or (cache.dummy_batch if vllm_version_is("0.35.0") else cache.forward.dummy_batch)
+            or (cache.dummy_batch if vllm_version_is("0.36.0") else cache.forward.dummy_batch)
             or cache.draft_layer
             or view is None
             or cache.block_table is None
@@ -882,7 +885,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 if overlap is not None:
                     staged = (
                         cache.runtime._swap_staged
-                        if vllm_version_is("0.35.0")
+                        if vllm_version_is("0.36.0")
                         else cache.runtime._swap_staged.get(hisparse_runtime._ubatch_key(), False)
                     )
                     if not staged:

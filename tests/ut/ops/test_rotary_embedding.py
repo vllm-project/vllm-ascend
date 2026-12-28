@@ -35,7 +35,6 @@ from vllm_ascend.ops.rotary_embedding import (
     AscendYaRNRotaryEmbedding,
     rope_forward_oot,
 )
-from vllm_ascend.utils import vllm_version_is
 
 HEAD_SIZE = 64
 ROTARY_DIM = 64
@@ -747,7 +746,6 @@ class TestAscendGemma4RotaryEmbedding:
         torch.testing.assert_close(cos[:, rope_angles:], torch.ones_like(cos[:, rope_angles:]))
         torch.testing.assert_close(sin[:, rope_angles:], torch.zeros_like(sin[:, rope_angles:]))
 
-    @pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Proportional frequency scaling is available on main")
     def test_proportional_scaling_halves_rotary_frequencies(self):
         config = MagicMock()
         config.compilation_config.custom_ops = ["all"]
@@ -766,7 +764,7 @@ class TestAscendGemma4RotaryEmbedding:
         check_parent_init_signature_has_not_changed(
             Gemma4RotaryEmbedding.__init__,
             AscendGemma4RotaryEmbedding.__init__,
-            allowed_child_extra=("scaling_factor",) if vllm_version_is("0.35.0") else (),
+            allowed_child_extra=(),
         )
 
 

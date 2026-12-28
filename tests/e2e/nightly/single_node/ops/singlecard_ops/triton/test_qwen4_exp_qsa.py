@@ -46,7 +46,6 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa import (
     store_qsa_mxfp8_kv,
 )
 from vllm_ascend.ops.triton.qwen4_exp.qsa_hisparse import expand_qsa_decode_indices
-from vllm_ascend.utils import vllm_version_is
 
 pytestmark = pytest.mark.skipif(not HAS_TRITON, reason="Triton is not available")
 requires_a5 = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5")
@@ -312,11 +311,11 @@ def test_qsa_decode_across_residency_changes():
         indexer=SimpleNamespace(token_topk=groups * GBSA_COMPRESS_RATIO),
         num_kv_heads=1,
     )
-    resolve = cache.swap_in if vllm_version_is("0.35.0") else cache.resolve_residency
+    resolve = cache.resolve_residency
     for block, resident in ((1, True), (0, False), (2, True)):
         update = SimpleNamespace(pages=[0], block_ids=([block],))
         update_hisparse_residency(residency, {"r": update}, ["r"], states)
-        cache.all_context_pages_resident = cache.all_context_pages_on_device = resident
+        cache.all_context_pages_on_device = resident
         packed.fill_(float("nan"))
         if resident:
             packed[block].copy_(host[1])

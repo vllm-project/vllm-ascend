@@ -198,12 +198,12 @@ def test_local_compressor_boundaries_preserve_request_tails_and_predecessors(wor
                 assert predecessor == -1
 
 
+@pytest.mark.parametrize("dcp", [1, 2])
 @pytest.mark.parametrize(
-    "dcp,segments",
+    "segments",
     [
-        (1, [[(0, 2)], [(2, 4), (4, 6)]]),
-        (2, [[(0, 2), (5, 6)], [(2, 4), (4, 5)]]),
-        (2, [[(0, 3), (8, 9)], [(3, 6), (6, 8)]]),
+        [[(0, 2)], [(2, 4), (4, 6)]],
+        [[(0, 3)], [(3, 6), (6, 9)]],
     ],
 )
 def test_c2_indices_follow_runtime_tail_ownership(dcp, segments):

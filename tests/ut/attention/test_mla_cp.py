@@ -35,7 +35,7 @@ from vllm_ascend.attention.mla_v1 import (
 from vllm_ascend.ops.linear import AscendDCPGroupColumnParallelLinear
 from vllm_ascend.utils import vllm_version_is
 
-if vllm_version_is("0.35.0"):
+if vllm_version_is("0.36.0"):
     from vllm.v1.worker import cp_utils  # type: ignore[import-not-found]
 else:
     from vllm.v1.worker.gpu import cp_utils
@@ -865,7 +865,7 @@ class TestMLADCPQReplication(unittest.TestCase):
         impl.v_head_dim = 3
         impl.num_kv_heads = 1
         impl.enable_mlapo = impl.fa_quant_layer = False
-        impl.use_mla_rope = impl.enable_kv_nz = False
+        impl.use_mla_rope = False
         return impl
 
     def test_direct_and_low_rank_preprocess_projects_prefill_and_decode_separately(self):
