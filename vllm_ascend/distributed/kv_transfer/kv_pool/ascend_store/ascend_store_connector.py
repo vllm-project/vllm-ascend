@@ -45,9 +45,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout im
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     has_shared_kv_sources,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.gva import (
-    MemCacheLayerwiseKVPoolScheduler,
-)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_scheduler import (
     LayerwiseKVPoolScheduler,
 )
@@ -68,6 +65,8 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler imp
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import BaseKVPoolWorker, KVPoolWorker
 
+from .layerwise.readiness import ReadinessScheduler
+
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorHandshakeMetadata
 
@@ -81,10 +80,19 @@ def create_kv_pool_scheduler(
         # Shared objects have ordinary block ownership even when their copies
         # are submitted per layer. Do not enable shared-HBM offload scheduling.
         return KVPoolScheduler(vllm_config, False, kv_cache_config)
-    if use_layerwise:
-        extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
-        if str(extra_config.get("backend", "mooncake")).lower() == "memcache":
-            return MemCacheLayerwiseKVPoolScheduler(vllm_config, True, kv_cache_config)
+    extra = vllm_config.kv_transfer_config.kv_connector_extra_config
+    if use_layerwise and extra.get("use_scheduler_lookup") is True:
+        backend = str(extra.get("backend", "mooncake")).lower()
+        if backend == "mooncake":
+            from .backend.mooncake_backend import MooncakeStoreConfig
+
+            if MooncakeStoreConfig.load_from_env().enable_ssd_prefetch:
+                return ReadinessScheduler(vllm_config, True, kv_cache_config)
+        elif backend == "memcache":
+            from .backend.memcache_backend import memcache_meta_prefetch_configured
+
+            if memcache_meta_prefetch_configured():
+                return ReadinessScheduler(vllm_config, True, kv_cache_config)
     scheduler_class = LayerwiseKVPoolScheduler if use_layerwise else KVPoolScheduler
     return scheduler_class(vllm_config, use_layerwise, kv_cache_config)
 
@@ -331,6 +339,8 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         """Stop store users before closing the backend's native resources."""
         try:
             if self.connector_scheduler is not None:
+                if isinstance(self.connector_scheduler, ReadinessScheduler):
+                    self.connector_scheduler.stop_prefetch()
                 client = self.connector_scheduler.client
                 try:
                     if client is not None:

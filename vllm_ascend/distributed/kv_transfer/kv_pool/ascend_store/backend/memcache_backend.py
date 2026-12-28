@@ -586,6 +586,16 @@ class MemcacheBackend(Backend):
         finally:
             self._pending_buffers = None
 
+    def prefetch_reader(self, scheduler_lookup):
+        if not scheduler_lookup or not memcache_meta_prefetch_configured():
+            return None
+        self.resident_only = True
+        return getattr(self.store, "batch_get_prefetch_status", None)
+
+    def prefetch_selected(self, keys):
+        # BatchExist schedules asynchronous rewarm on SSD-only hits.
+        self.store.batch_is_exist(keys)
+
     def exists(self, keys: list[str]) -> list[int]:
         if self._lazy_init and not self._store_initialized:
             logger.debug(
@@ -594,6 +604,12 @@ class MemcacheBackend(Backend):
             )
             return [0] * len(keys)
         assert self.store is not None
+        if self.resident_only:
+            # Flag zero includes SSD metadata without rewarming or adding leases.
+            infos = self.store.batch_get_key_info(keys, 0)
+            if infos is None or len(infos) != len(keys):
+                return [-1] * len(keys)
+            return [int(info is not None and info.size() > 0) for info in infos]
         return self.store.batch_is_exist(keys)
 
     def batch_get_key_info(self, keys: list[str]) -> list[Any] | None:

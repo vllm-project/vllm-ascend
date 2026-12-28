@@ -706,6 +706,17 @@ class MooncakeBackend(Backend):
                 raise RuntimeError(f"Mooncake register_buffer failed for {ptr:#x} with code {ret}")
             self._released_regions.remove(ptr)
 
+    def prefetch_reader(self, scheduler_lookup):
+        if not scheduler_lookup or not self._prefetch_conf.enabled or self._contribute_memory:
+            return None
+        # The scheduler's initial probe is independent of ExistOptions.
+        self._prefetch_conf.options.grant_read_lease = False
+        self._prefix_probe = self.store.batch_probe_key
+        return getattr(self.store, "batch_get_prefetch_status", None)
+
+    def prefetch_selected(self, keys):
+        self.store.batch_is_exist(keys, self._prefetch_conf.options)
+
     def exists(self, keys: list[str]) -> list[int]:
         if self._lazy_init and not self._store_initialized:
             logger.debug(
@@ -716,6 +727,8 @@ class MooncakeBackend(Backend):
         with self._store_init_lock:
             if self.store is None:
                 return [0] * len(keys)
+            if probe := getattr(self, "_prefix_probe", None):
+                return probe(keys, "none")
             if self._prefetch_conf.enabled and self._prefetch_conf.options is not None:
                 return self.store.batch_is_exist(keys, self._prefetch_conf.options)
             return self.store.batch_is_exist(keys)

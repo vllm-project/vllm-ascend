@@ -1,158 +1,193 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-
 from types import SimpleNamespace
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, patch
 
 import pytest
 
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import LAYERWISE_READ_LEASE_TTL_MS
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.gva import (
-    MemCacheLayerwiseKVPoolScheduler,
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import ascend_store_connector as connector
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import memcache_backend as mm
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import mooncake_backend as mc
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.readiness import (
+    LayerwiseKVPoolScheduler,
+    ReadinessScheduler,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_scheduler import LayerwiseKVPoolScheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import LoadSpec
 
 
-def _info(*media):
-    return Mock(**{"size.return_value": len(media), "type_list.return_value": list(media)})
-
-
 @pytest.fixture
-def scheduler():
-    scheduler = object.__new__(MemCacheLayerwiseKVPoolScheduler)
-    scheduler._wait_for_ssd_prefetch = scheduler.enable_lookup = True
-    scheduler._ssd_pending, scheduler.load_specs = {}, {}
-    scheduler._scheduler_read_keys = Mock(return_value=["a", "b"])
-    store = scheduler.store_scheduler = Mock()
-    store.batch_get_key_info.return_value = [_info(2), _info(2)]
-    store.batch_add_lease.return_value = [0, -3101]
-    store.batch_remove_lease.return_value = 0
-    return scheduler
+def gate():
+    store = Mock()
 
+    def init(obj, *args):
+        obj.store_scheduler = store
+        obj.use_scheduler_lookup = True
+        obj.load_specs = {}
 
-@pytest.fixture
-def probe(scheduler):
-    req = SimpleNamespace(request_id="r", block_hashes=[b"a", b"b"])
+    with patch.object(LayerwiseKVPoolScheduler, "__init__", init):
+        obj = ReadinessScheduler()
+    obj._interval = 0
+    obj._scheduler_read_keys = Mock(return_value=["a", "b"])
 
-    def lookup(req, local):
-        if req.hit_tokens:
-            scheduler.load_specs[req.request_id] = LoadSpec(local, req.hit_tokens, False)
-        return max(0, req.hit_tokens - local), False
+    def lookup(req, n):
+        obj.load_specs["r"] = LoadSpec(n, 64, False)
+        return 64 - n, False
 
-    def step(now, local=0, hit_tokens=64):
-        clock.return_value = now
-        req.hit_tokens = hit_tokens
-        return scheduler.get_num_new_matched_tokens(req, local)
-
-    with (
-        patch("time.monotonic", return_value=0) as clock,
-        patch.object(LayerwiseKVPoolScheduler, "get_num_new_matched_tokens", side_effect=lookup) as base,
-    ):
-        yield SimpleNamespace(step=step, req=req, lookup=base, clock=clock)
-
-
-@pytest.mark.parametrize("local", [0, 32], ids=["block_hashes", "local_tokens"])
-def test_prefix_change_rebuilds_keys_without_enabling_load(scheduler, probe, local):
-    del scheduler._scheduler_read_keys  # Exercise the real planner before allocation.
-    scheduler.use_eagle = scheduler.layerwise_offload = False
-    scheduler.cacheable_group_ids = [0]
-    scheduler.grouped_block_size, scheduler.hash_block_size = [32], 32
-    scheduler.cache_coordinator = None
-    scheduler._make_layerwise_hit_check_keys = lambda group, key: [bytes.fromhex(key).decode()]
-    store = scheduler.store_scheduler
-    assert probe.step(0) == (None, False)
-    assert "r" not in scheduler.load_specs
-    if not local:
-        probe.req.block_hashes[0] = b"c"
-    expected = ["b"] if local else ["b", "c"]
-    store.batch_get_key_info.return_value = [_info(2)] * len(expected)
-    store.batch_add_lease.return_value = [0] * len(expected)
-    assert probe.step(0, local) == (64 - local, False)
-    assert probe.lookup.call_count == 2
-    store.batch_remove_lease.assert_called_with(expected)
-    assert not scheduler.load_specs["r"].can_load
-    assert not scheduler._ssd_pending
-
-
-def test_timeout_survives_prefix_change_and_allocation_retry(scheduler, probe):
-    assert probe.step(0) == (None, False)
-    assert probe.step(29.999, local=32) == (None, False)
-    for _ in range(2):
-        assert probe.step(30, local=32) == (32, False)
-    assert scheduler.load_specs["r"].vllm_cached_tokens == 32
-    assert scheduler.store_scheduler.batch_add_lease.call_count == 2
-
-
-def test_cancel_discards_pending_probe(scheduler, probe):
-    assert probe.step(0) == (None, False)
-    with patch.object(LayerwiseKVPoolScheduler, "request_finished"):
-        scheduler.request_finished(probe.req, [])
-    assert not scheduler._ssd_pending
-    scheduler.store_scheduler.batch_remove_lease.assert_called_once_with(["a"])
-
-
-@pytest.mark.parametrize("scheduler_lookup, enabled", [(True, True), (True, False), (False, True)])
-def test_prefetch_gate_reuses_scheduler_client(scheduler, scheduler_lookup, enabled):
-    scheduler.use_scheduler_lookup = scheduler_lookup
-    scheduler.layerwise_backend = Mock()
-    scheduler.store_scheduler.resident_only = False
-    target = f"{MemCacheLayerwiseKVPoolScheduler.__module__}.memcache_meta_prefetch_configured"
-    with patch.object(LayerwiseKVPoolScheduler, "__init__", return_value=None), patch(target, return_value=enabled):
-        scheduler.__init__(Mock(), True)
-    scheduler.layerwise_backend.create_scheduler_client.assert_not_called()
-    assert scheduler.store_scheduler.resident_only == (scheduler_lookup and enabled)
-
-
-def test_inflight_retry_reuses_keys_and_skips_dram(scheduler, probe):
-    store = scheduler.store_scheduler
-    store.batch_add_lease.side_effect = [[0, -3101], [-3101], [0]]
-    assert probe.step(0) == (None, False)
-    assert probe.step(0.019) == (None, False)
-    store.batch_get_key_info.return_value = [_info(1), _info(2, 1)]
-    assert probe.step(0.02) == (None, False)
-    store.batch_add_lease.assert_called_with(["b"], LAYERWISE_READ_LEASE_TTL_MS)
-    assert probe.step(0.04) == (64, False)
-    probe.lookup.assert_called_once()
-    scheduler._scheduler_read_keys.assert_called_once()
-    assert store.batch_get_key_info.call_count == store.batch_add_lease.call_count == 3
-    assert store.batch_remove_lease.call_args_list == [call(["a"]), call(["b"])]
-
-
-@pytest.mark.parametrize("missing", [None, _info()])
-def test_evicted_public_key_invalidates_deferred_hit(scheduler, probe, missing):
-    store = scheduler.store_scheduler
-    assert probe.step(0) == (None, False)
-    store.batch_remove_lease.assert_called_once_with(["a"])
-    store.batch_get_key_info.return_value = [missing, _info(2, 1)]
-    store.batch_add_lease.return_value = [0]
-    assert probe.step(0.02) == (None, False)
-    assert "r" not in scheduler.load_specs
-    assert probe.step(0.02, hit_tokens=0) == (0, False)
-    assert not scheduler.load_specs and not scheduler._ssd_pending
-
-
-@pytest.mark.parametrize("remaining, retry_at", [(32, 0.02), (0, 0.02), (0, 29.999)])
-def test_ssd_only_retry_refreshes_prefix(scheduler, probe, remaining, retry_at):
-    store = scheduler.store_scheduler
-    assert probe.step(0) == (None, False)
-
-    def finish_probe(keys, ttl):
-        probe.clock.return_value = retry_at + 0.001  # Last case crosses the deadline during the probe.
-        return [0, -3101]
-
-    store.batch_add_lease.side_effect = finish_probe
-    assert probe.step(retry_at) == (None, False)
+    with patch.object(LayerwiseKVPoolScheduler, "get_num_new_matched_tokens", side_effect=lookup) as base:
+        obj.base = base
+        yield obj
+    obj.stop_prefetch()
+    store.batch_add_lease.assert_not_called()
+    store.batch_get_replica_desc.assert_not_called()
     store.exists.assert_not_called()
-    scheduler._scheduler_read_keys.return_value = ["a"]
-    store.batch_get_key_info.return_value = [_info(2)]
-    store.batch_add_lease.side_effect = [[-3101]]
-    result = probe.step(retry_at + 0.001, hit_tokens=remaining)
-    assert probe.lookup.call_count == 2
-    assert "r" not in scheduler.load_specs
-    assert result == (None if remaining else 0, False)
-    if remaining:
-        assert scheduler._ssd_pending["r"].probe_keys == ["a"]
-        assert probe.step(30) == (32, False)
+
+
+@pytest.mark.parametrize(
+    "states,expected,triggers",
+    [
+        (["READY"], 64, 0),
+        (["BYPASS", "BYPASS"], 64, 1),
+        (["BYPASS", "READY"], 64, 1),
+        (["BYPASS", "PENDING"], None, 1),
+        (["PENDING", "PENDING"], None, 0),
+        (["PENDING", "READY"], 64, 0),
+        (["PENDING", "BYPASS"], 64, 0),
+        (["BYPASS", "STALE"], None, 1),
+        (["BYPASS", RuntimeError()], 64, 1),
+        ([RuntimeError()], 64, 0),
+    ],
+)
+def test_sequence(gate, states, expected, triggers):
+    req = SimpleNamespace(request_id="r", block_hashes=[b"a"])
+    gate._status.side_effect = states
+    step = gate.get_num_new_matched_tokens
+    result = step(req, 0)
+    if len(states) > 1:
+        assert result == (None, False)
+        gate._pool.submit(lambda: None).result()
+        result = step(req, 0)
+    assert result == (expected, False)
+    if expected:
+        assert step(req, 0) == result
+        assert "r" in gate.load_specs
+    assert gate.base.call_count == 1
+    assert gate.store_scheduler.prefetch_selected.call_count == triggers
+    if triggers:
+        gate.store_scheduler.prefetch_selected.assert_called_once_with(["a", "b"])
+    gate._finish("r")
+    assert not gate._checks and not gate._deadlines
+
+
+def test_timeout(gate):
+    assert gate._budget == 30
+    req = SimpleNamespace(request_id="r", block_hashes=[b"a"])
+    gate._status.return_value = "PENDING"
+    assert gate.get_num_new_matched_tokens(req, 0) == (None, False)
+    gate._deadlines["r"] = 0
+    assert gate.get_num_new_matched_tokens(req, 0) == (64, False)
+    gate.store_scheduler.prefetch_selected.assert_not_called()
+
+
+@pytest.mark.parametrize("backend", ["memcache", "mooncake"])
+@pytest.mark.parametrize("lookup", [True, False])
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("executor", ["mp", "ray"])
+def test_factory(executor, backend, lookup, enabled, monkeypatch):
+    extra = dict(backend=backend, use_scheduler_lookup=lookup)
+    config = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(kv_connector_extra_config=extra),
+        parallel_config=SimpleNamespace(distributed_executor_backend=executor),
+    )
+    monkeypatch.setattr(mc.MooncakeStoreConfig, "load_from_env", lambda: SimpleNamespace(enable_ssd_prefetch=enabled))
+    monkeypatch.setattr(mm, "memcache_meta_prefetch_configured", lambda: enabled)
+    monkeypatch.setattr(connector, "ReadinessScheduler", lambda *a: True)
+    monkeypatch.setattr(connector, "LayerwiseKVPoolScheduler", lambda *a: False)
+    assert connector.create_kv_pool_scheduler(config, True) == (enabled and lookup)
+
+
+@pytest.mark.parametrize("backend", [mc.MooncakeBackend, mm.MemcacheBackend])
+def test_probe(backend, monkeypatch):
+    import threading
+
+    obj = object.__new__(backend)
+    obj._contribute_memory = False
+    obj._lazy_init = False
+    obj._store_init_lock = threading.RLock()
+    obj._prefetch_conf = SimpleNamespace(enabled=True, options=Mock())
+    obj.store = Mock()
+    monkeypatch.setattr(mm, "memcache_meta_prefetch_configured", lambda: True)
+    assert obj.prefetch_reader(True)
+    keys = ["local", "remote", "missing"]
+    obj.store.batch_probe_key.return_value = [1, 1, 0]
+    obj.store.batch_get_key_info.return_value = [Mock(size=lambda: 8), Mock(size=lambda: 8), None]
+    assert obj.exists(keys) == [1, 1, 0]
+    obj.store.batch_is_exist.assert_not_called()
+    if backend is mc.MooncakeBackend:
+        assert obj._prefetch_conf.options.grant_read_lease is False
+        obj.store.batch_probe_key.assert_called_once_with(keys, "none")
     else:
-        assert not scheduler._ssd_pending
+        obj.store.batch_get_key_info.assert_called_once_with(keys, 0)
+    obj.prefetch_selected(["remote"])
+    assert obj.store.batch_is_exist.call_count == 1
+    assert obj.store.batch_is_exist.call_args.args[0] == ["remote"]
+
+
+@pytest.mark.parametrize("holder", [True, False])
+def test_native_defaults(holder, monkeypatch):
+    monkeypatch.setattr(mc, "_mooncake_supports_exist_prefetch", lambda: True)
+    monkeypatch.setattr(mc, "_mooncake_setup_has_config_dict", lambda: True)
+    monkeypatch.setattr(mc, "_mooncake_exist_options_class", lambda: SimpleNamespace)
+    conf = mc._resolve_ssd_prefetch(SimpleNamespace(enable_ssd_prefetch=True, enable_ssd_offload=True), holder)
+    assert conf.knobs == {} and conf.options.prefetch_to_memory
+
+
+def test_mooncake_binding():
+    MooncakeDistributedStore = pytest.importorskip("mooncake.store").MooncakeDistributedStore
+    for name in ("batch_probe_key", "batch_get_prefetch_status", "batch_is_exist"):
+        assert hasattr(MooncakeDistributedStore, name)
+
+
+def test_stale_rechecks_without_extending_timeout(gate):
+    req = SimpleNamespace(request_id="r", block_hashes=[b"a"])
+    gate._status.side_effect = ["STALE", "READY"]
+    assert gate.get_num_new_matched_tokens(req, 0) == (None, False)
+    deadline = gate._deadlines["r"]
+    assert "r" not in gate._checks and "r" not in gate.load_specs
+    assert gate.get_num_new_matched_tokens(req, 0) == (64, False)
+    assert gate._deadlines["r"] == deadline
+    assert gate.base.call_count == 2
+
+
+def test_submit_failure_falls_back_once(gate):
+    req = SimpleNamespace(request_id="r", block_hashes=[b"a"])
+    gate._status.return_value = "BYPASS"
+    gate.store_scheduler.prefetch_selected.side_effect = RuntimeError("unavailable")
+    for _ in range(2):
+        assert gate.get_num_new_matched_tokens(req, 0) == (64, False)
+    gate.store_scheduler.prefetch_selected.assert_called_once_with(["a", "b"])
+
+
+def test_changed_prefix_discards_old_result(gate):
+    req = SimpleNamespace(request_id="r", block_hashes=[b"a"])
+    gate._status.side_effect = ["PENDING", "STALE", "READY"]
+    assert gate.get_num_new_matched_tokens(req, 0) == (None, False)
+    gate._checks["r"].future.result()
+    req.block_hashes = [b"b"]
+    assert gate.get_num_new_matched_tokens(req, 32) == (32, False)
+    assert gate.base.call_count == 2
+
+
+def test_cancel_pending(gate):
+    req = SimpleNamespace(request_id="r", block_hashes=[b"a"])
+    gate._status.return_value = "PENDING"
+    assert gate.get_num_new_matched_tokens(req, 0) == (None, False)
+    with patch.object(LayerwiseKVPoolScheduler, "request_finished", create=True):
+        gate.request_finished(req, [])
+    assert not gate._checks and not gate._deadlines and not gate._bounds
+    assert not gate.load_specs
+
+
+def test_no_worker_keys_skips_status_and_prefetch(gate):
+    req = SimpleNamespace(request_id="r", block_hashes=[b"a"])
+    gate._scheduler_read_keys.return_value = []
+    assert gate.get_num_new_matched_tokens(req, 0) == (64, False)
+    gate._status.assert_not_called()
+    gate.store_scheduler.prefetch_selected.assert_not_called()
