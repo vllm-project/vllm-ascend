@@ -1168,10 +1168,11 @@
 #      cleared only after a successful copy so failed flushes are retried.
 #    Related PR (if no, explain why):
 #      Upstream vllm#62748 already guarded the Sampler staged-write flush
-#      (removed here per review; arrives via main2main). No upstream PR yet
-#      for the num_blocks flush; follow https://github.com/vllm-project/vllm/pull/65880.
+#      (removed here per review; arrives via main2main). Upstream
+#      https://github.com/vllm-project/vllm/pull/65880 added equivalent dirty
+#      tracking to BlockTables on main; this patch is now release-only.
 #    Future Plan:
-#      Remove when upstream adds dirty tracking to UvaBackedTensor flushes.
+#      Remove when the 0.36.0 release lane is dropped.
 #
 
 # ** 37. File: worker/patch_external_weight_filter.py**
