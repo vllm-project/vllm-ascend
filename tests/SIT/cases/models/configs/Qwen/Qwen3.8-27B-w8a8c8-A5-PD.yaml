@@ -4,8 +4,8 @@ test_cases:
     service_mode: "pd"
     envs:
       ASCEND_RT_VISIBLE_DEVICES: "0,1,2"
+      SERVER_PORT: "DEFAULT_PORT"
       PREFILL_PORT: "DEFAULT_PORT"
-      PREFILL_PORT_2: "DEFAULT_PORT"
       DECODE_PORT: "DEFAULT_PORT"
       PROXY_PORT: "DEFAULT_PORT"
       VLLM_USE_MODELSCOPE: "true"
@@ -20,7 +20,7 @@ test_cases:
         - --host
         - "0.0.0.0"
         - --port
-        - $PREFILL_PORT
+        - $SERVER_PORT
         - --master-port
         - "29601"
         - --tensor-parallel-size
@@ -57,7 +57,7 @@ test_cases:
         - --host
         - "0.0.0.0"
         - --port
-        - $PREFILL_PORT_2
+        - $SERVER_PORT
         - --master-port
         - "29602"
         - --tensor-parallel-size
