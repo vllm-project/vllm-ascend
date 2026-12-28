@@ -244,7 +244,7 @@ class TestPublishedSnapshotIsReplacedAtomically(_SnapshotTestCase):
 
 
 class TestAgreementFlagLivesWhereTheBackendRuns(_SnapshotTestCase):
-    def _flag_device(self, backend: str) -> str:
+    def _flag_device(self, backend: str, target: torch.device) -> str:
         seen = []
 
         def fake_all_reduce(flag, **_kwargs):
@@ -255,14 +255,19 @@ class TestAgreementFlagLivesWhereTheBackendRuns(_SnapshotTestCase):
             patch("torch.distributed.get_backend", return_value=backend),
             patch("torch.distributed.all_reduce", fake_all_reduce),
         ):
-            BigTensorLoader._group_agrees(True, torch.device("meta"))
+            # The flag is read back after the reduction, so the target must
+            # be a device with storage (a meta flag cannot be item()'d).
+            agrees = BigTensorLoader._group_agrees(True, target)
+        self.assertTrue(agrees)
         return seen[0]
 
     def test_device_group_reduces_on_the_target_device(self):
-        self.assertEqual(self._flag_device("hccl"), "meta")
+        if not torch.npu.is_available():
+            self.skipTest("needs an NPU device to hold the agreement flag")
+        self.assertEqual(self._flag_device("hccl", torch.device("npu")), "npu")
 
     def test_cpu_group_reduces_on_the_cpu(self):
-        self.assertEqual(self._flag_device("cpu:gloo,cuda:nccl"), "cpu")
+        self.assertEqual(self._flag_device("cpu:gloo,cuda:nccl", torch.device("cpu")), "cpu")
 
 
 class TestLoadPathIsChosenByTheWholeEngine(_SnapshotTestCase):
