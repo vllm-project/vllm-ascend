@@ -20,6 +20,7 @@ from vllm_ascend.attention.mla_v1 import (
     AscendMLAImpl,
     AscendMLAMetadata,
     AscendMLAMetadataBuilder,
+    _ChunkedContextPlan,
 )
 # isort: on
 
@@ -75,7 +76,6 @@ class MLADCPParamProvider:
 class DCPChunkedContextMetadata(ChunkedContextMetadata):
     """MLA chunk metadata for DCP-local context shards."""
 
-    padded_chunk_seq_lens_npu: torch.Tensor = None
     # One device index per chunk, shared across all MLA layers in this step.
     reorg_indices: tuple[torch.Tensor, ...] = ()
     pcp_global_block_table: torch.Tensor | None = None
@@ -209,13 +209,14 @@ class AscendMlaDCPMetadataBuilder(
 
     def _build_reorg_indices(
         self,
+        plan: _ChunkedContextPlan,
         padded_lens: torch.Tensor,
         local_rows: list[int] | None,
     ) -> tuple[torch.Tensor, ...]:
         """Map rank-major DCP gathers to local fragment, rank, token order."""
         # Only expand nonempty fragments. A global row may feed multiple
         # PCP fragments with different history lengths, or none on this rank.
-        chunk, row = self.chunk_seq_lens.nonzero(as_tuple=True)
+        chunk, row = plan.chunk_seq_lens.nonzero(as_tuple=True)
         source = row if local_rows is None else torch.as_tensor(local_rows, dtype=torch.long, device="cpu")[row]
         ends = padded_lens.cumsum(dim=1)
         offsets = ends[chunk, source] - padded_lens[chunk, source]
@@ -225,7 +226,7 @@ class AscendMlaDCPMetadataBuilder(
         # Chunk boundaries are aligned to the full DCP interleave cycle.
         # Each rank contributes a contiguous prefix of its padded send row.
         rank_lens = get_dcp_local_seq_lens(
-            self.chunk_seq_lens[chunk, row],
+            plan.chunk_seq_lens[chunk, row],
             dcp_size=self.dcp_size,
             cp_kv_cache_interleave_size=self.cp_local_block_size,
         )
@@ -235,8 +236,7 @@ class AscendMlaDCPMetadataBuilder(
         output_starts = np.cumsum(lengths) - lengths
         indices: np.ndarray = np.repeat(starts.flatten().numpy() - output_starts, lengths)
         indices += np.arange(indices.size)
-        sizes = self.cu_seq_lens_cpu[:, -1].tolist()
-        return torch.from_numpy(indices).pin_memory().to(self.device, non_blocking=True).split(sizes)
+        return torch.from_numpy(indices).pin_memory().to(self.device, non_blocking=True).split(plan.local_seq_tot)
 
     def build_chunked_metadata(
         self,
@@ -248,11 +248,6 @@ class AscendMlaDCPMetadataBuilder(
         chunk_request_indices: list[int] | None = None,
         chunk_alignment: int | None = None,
     ):
-        context_lens_cpu = (self.seq_lens - self.query_lens)[self.num_decodes : common_attn_metadata.num_reqs]
-        gather_lens = context_lens_cpu if chunk_plan_lens_cpu is None else chunk_plan_lens_cpu
-        use_default_chunk_workspace = chunk_workspace_size is None
-        if chunk_workspace_size is None:
-            chunk_workspace_size = self.chunked_prefill_workspace_size
         local_rows = chunk_request_indices
         block_table = None
         if self.use_dcp and common_attn_metadata.pcp_partitioned:
@@ -261,40 +256,35 @@ class AscendMlaDCPMetadataBuilder(
                 local_rows = pcp_local_rows
             if pcp_gather_lens is not None:
                 if chunk_plan_lens_cpu is None:
-                    gather_lens = pcp_gather_lens
+                    chunk_plan_lens_cpu = pcp_gather_lens
                 # A global PCP request may expand into two local attention rows.
-                if use_default_chunk_workspace:
-                    chunk_workspace_size //= 2
-        chunked_context_metadata = super().build_chunked_metadata(
-            common_prefix_len,
-            common_attn_metadata,
-            chunk_plan_lens_cpu=gather_lens,
+                if chunk_workspace_size is None:
+                    chunk_workspace_size = self.chunked_prefill_workspace_size // 2
+        plan = self._plan_chunked_context(
+            common_attn_metadata.num_reqs,
+            chunk_plan_lens_cpu=chunk_plan_lens_cpu,
             chunk_workspace_size=chunk_workspace_size,
             chunk_request_indices=local_rows,
             chunk_alignment=(
                 lcm(self.block_size, self.cp_virtual_block_size) if chunk_alignment is None else chunk_alignment
             ),
         )
-        if chunked_context_metadata is None:
+        if plan is None:
             return None
 
-        # PCP sends use global request rows; attention retains local histories.
-        local_chunk_starts = self.context_plan_starts // self.cp_virtual_block_size * self.cp_local_block_size
-        padded_local_chunk_seq_lens = (
-            cdiv(self.context_plan_lens, self.cp_virtual_block_size) * self.cp_local_block_size
-        )
-        seq_tot = padded_local_chunk_seq_lens.sum(dim=1).tolist()
+        # Load in global request order, then reassemble each local fragment's history.
+        local_starts = plan.starts // self.cp_virtual_block_size * self.cp_local_block_size
+        load_lens = cdiv(plan.lengths, self.cp_virtual_block_size) * self.cp_local_block_size
+        starts_npu, load_lens_npu = self._upload_chunk_load_tensors(local_starts, load_lens)
         return DCPChunkedContextMetadata(
-            cu_seq_lens=chunked_context_metadata.cu_seq_lens,
-            starts=local_chunk_starts.pin_memory().to(self.device, non_blocking=True),
-            seq_tot=seq_tot,
-            max_seq_lens=chunked_context_metadata.max_seq_lens,
-            chunk_seq_lens=self.chunk_seq_lens,
-            chunk_seq_lens_npu=chunked_context_metadata.chunk_seq_lens_npu,
-            chunk_actual_seq_lengths_kv_list=chunked_context_metadata.chunk_actual_seq_lengths_kv_list,
-            workspace=chunked_context_metadata.workspace,
-            padded_chunk_seq_lens_npu=padded_local_chunk_seq_lens.to(self.device, non_blocking=True),
-            reorg_indices=self._build_reorg_indices(padded_local_chunk_seq_lens, local_rows),
+            starts=starts_npu,
+            seq_tot=load_lens.sum(dim=1).tolist(),
+            max_seq_lens=plan.max_seq_lens,
+            chunk_seq_lens=plan.chunk_seq_lens,
+            chunk_seq_lens_npu=load_lens_npu,
+            chunk_actual_seq_lengths_kv_list=plan.kv_ends,
+            workspace=self.chunked_prefill_workspace,
+            reorg_indices=self._build_reorg_indices(plan, load_lens, local_rows),
             pcp_global_block_table=block_table,
         )
 
@@ -443,16 +433,6 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
         assert isinstance(prefill_metadata.chunked_context, DCPChunkedContextMetadata)
         assert prefill_metadata.chunked_context.pcp_global_block_table is not None
         return prefill_metadata.chunked_context.pcp_global_block_table
-
-    def get_context_seq_len_npu(self, index: int, attn_metadata: AscendMLAMetadata):
-        prefill_metadata = attn_metadata.prefill
-        assert prefill_metadata is not None
-        assert prefill_metadata.chunked_context is not None
-        assert isinstance(prefill_metadata.chunked_context, DCPChunkedContextMetadata)
-        assert prefill_metadata.chunked_context.padded_chunk_seq_lens_npu is not None
-        iters = len(prefill_metadata.chunked_context.seq_tot)
-        assert 0 <= index < iters
-        return prefill_metadata.chunked_context.padded_chunk_seq_lens_npu[index]
 
     def reorg_decode_q(self, decode_q_nope, decode_q_pe):
         if getattr(self, "dcp_q_replicate_enabled", False):
