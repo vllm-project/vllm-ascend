@@ -1025,7 +1025,14 @@ class NPUModelRunner(GPUModelRunner):
             and self.adaptive_verification is None
             and self.pcp_manager is None
             and not self.use_pp
-            and not isinstance(self.model_state, MambaHybridModelState)
+            and (
+                not isinstance(self.model_state, MambaHybridModelState)
+                or (
+                    self.model_config.architecture == "KimiK31ForConditionalGeneration"
+                    and self.speculative_config.method == "dspark"
+                    and not self.use_fia
+                )
+            )
             and batch_state.num_scheduled_tokens.max() <= self.decode_query_len
             # Recomputed history can contain more inputs than sampled logits.
             and np.all(
@@ -1157,7 +1164,13 @@ class NPUModelRunner(GPUModelRunner):
             adaptive_verification_manager is not None and num_draft_tokens_per_req is not None
         )
         num_scheduled_tokens_upper_bound = num_scheduled_tokens_np
-        left_pad = self._finegrained_tp_requires_graph and num_tokens > scheduler_output.total_num_scheduled_tokens
+        short_verify = self._finegrained_tp_requires_graph and num_tokens > scheduler_output.total_num_scheduled_tokens
+        # Kimi KDA advances recurrent state for every token in each query.
+        # Keep queries packed and pad only the graph buffer after the last query.
+        packed_verify = short_verify and isinstance(self.model_state, MambaHybridModelState)
+        if packed_verify:
+            num_tokens = scheduler_output.total_num_scheduled_tokens
+        left_pad = short_verify and not packed_verify
         if left_pad:
             num_scheduled_tokens_np = np.full_like(num_scheduled_tokens_np, self.decode_query_len)
         num_admitted_draft_tokens = None
@@ -1177,7 +1190,7 @@ class NPUModelRunner(GPUModelRunner):
         # Some attention backends like FA3 require query_start_loc to be non-decreasing.
         query_start_loc_np[num_reqs + 1 :] = num_tokens
 
-        if batch_desc.cg_mode == CUDAGraphMode.FULL and not adaptive_verification_manager:
+        if batch_desc.cg_mode == CUDAGraphMode.FULL and not adaptive_verification_manager and not packed_verify:
             # This is only required for vllm-ascend.
             query_start_loc_np, num_reqs_padded = self._pad_query_start_loc_for_fia(
                 num_tokens_after_padding,

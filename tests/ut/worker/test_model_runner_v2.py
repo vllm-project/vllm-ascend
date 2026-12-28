@@ -2134,11 +2134,19 @@ def test_prepare_inputs_common_path():
 
 
 @pytest.mark.parametrize("width", [1, 2, 3])
-def test_finegrained_tp_left_pads_short_verification(width):
+@pytest.mark.parametrize("kimi_dspark", [False, True])
+def test_finegrained_tp_pads_short_verification(width, kimi_dspark):
+    from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
+
     runner, output, _, desc = _prepare_inputs_runner(full_cg=True)
     runner._finegrained_tp_requires_graph = True
     runner.decode_query_len = desc.uniform_token_count = 4
     runner.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+    if kimi_dspark:
+        runner.model_state = Mock(spec=MambaHybridModelState, num_new_sampled_tokens_per_step=1)
+        runner.model_config.architecture = "KimiK31ForConditionalGeneration"
+        runner.speculative_config = SimpleNamespace(method="dspark")
+        runner.use_fia = False
     state = _make_batch_state([80, 99 - width], [4, width], [10, 10])._replace(
         req_ids=["r0", "r1"], num_draft_tokens_np=np.array([3, width - 1], dtype=np.int32)
     )
@@ -2156,6 +2164,18 @@ def test_finegrained_tp_left_pads_short_verification(width):
     # Seed the output of the mocked position kernel with the physical layout.
     buffers = runner.input_buffers
     start = 99 - width
+    if kimi_dspark:
+        buffers.seq_lens[:2] = torch.tensor([84, 99])
+        buffers.input_ids.fill_(7)
+        desc.num_tokens = 8
+        _, batch = _run_prepare_inputs(runner, output, gathered, desc)
+        assert buffers.query_start_loc[:3].tolist() == [0, 4, 4 + width]
+        assert buffers.seq_lens[:2].tolist() == [84, 99]
+        assert batch.is_padding.tolist() == [False] * (4 + width) + [True] * (4 - width)
+        assert not buffers.input_ids[4 + width : 8].any()
+        assert runner._unpadded_query_start_loc is None
+        return
+
     buffers.seq_lens[:2] = torch.tensor([84, start + 4])
     buffers.positions[:8] = torch.tensor([80, 81, 82, 83, *range(start, start + 4)])
     buffers.input_ids.fill_(7)
