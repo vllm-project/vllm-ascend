@@ -73,7 +73,7 @@ CPU_UT_ALIAS = "cpu-ut"
 
 
 def has_no_run_label(env: Mapping[str, str]) -> bool:
-    """No main2main / ready-precise / ready-a5 anywhere on the PR.
+    """No main2main / ready-precise anywhere on the PR.
 
     The fact is defined once as the pre-commit ``has_no_run_label`` output
     and passed through the step environment; other labels (module, ci-run,
@@ -91,8 +91,7 @@ def decide(env: Mapping[str, str], coverage_paths: list[str]) -> tuple[str, list
     consumes via --test-list-file (the cpu-ut alias appended here when
     ut_relevant). Exits non-zero instead of falling back to the full
     suite when the recommendation failed, and when no label branch
-    matches (ready-a5 alone) - the latter is a workflow bug, not a
-    selection mode.
+    matches - the latter is a workflow bug, not a selection mode.
     """
     forced_ut = False
     if env.get("HAS_MAIN2MAIN") == "true":

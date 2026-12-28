@@ -1,5 +1,7 @@
 # Source: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/HY4-Flash.html
 meta:
+  supported_variants:
+    ascend_950dt: [ascend_w4a4_w4a8_950dt]
   hardware:
     ascend_950dt: supported
   default_variant:
@@ -40,6 +42,7 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:nightly-main-a5
         docker_ipc: host
         docker_ub: true
+        docker_volumes: [/etc/hccn.conf, /usr/local/Ascend/firmware]
         docker_serve_command: vllm serve
         extra_env:
           VLLM_USE_V2_MODEL_RUNNER: '1'

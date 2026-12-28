@@ -2,6 +2,7 @@
 
 ## Version Specific FAQs
 
+- [[v0.35.0rc1] FAQ & Feedback](https://github.com/vllm-project/vllm-ascend/issues/26650)
 - [[v0.34.0rc1] FAQ & Feedback](https://github.com/vllm-project/vllm-ascend/issues/23465)
 - [[v0.32.0rc1] FAQ & Feedback](https://github.com/vllm-project/vllm-ascend/issues/19888)
 - [[v0.30.0rc1] FAQ & Feedback](https://github.com/vllm-project/vllm-ascend/issues/17748)
@@ -48,7 +49,7 @@ docker pull m.daocloud.io/quay.io/ascend/vllm-ascend:$TAG
 docker pull quay.nju.edu.cn/ascend/vllm-ascend:$TAG
 ```
 
-#### Load Docker Images for offline environment
+#### Load Docker Images for offline environment {: #load-docker-images-for-offline-environment }
 
 If you want to use container image for offline environments (no internet connection), you need to download container image in an environment with internet access:
 
@@ -164,11 +165,15 @@ OOM errors typically occur when the model exceeds the memory capacity of a singl
 
 In scenarios where NPUs have limited high bandwidth memory (on-chip memory) capacity, dynamic memory allocation/deallocation during inference can exacerbate memory fragmentation, leading to OOM. To address this:
 
-- **Limit `--max-model-len`**: It can save the on-chip memory usage for KV cache initialization step.
+- **Limit `--max-model-len`**: Reduce the context length if a single request at the configured maximum length cannot fit in the KV cache. This does not guarantee a proportional reduction in reserved on-chip memory.
 
-- **Adjust `--gpu-memory-utilization`**: If unspecified, the default value is `0.9`. You can decrease this value to reserve more memory to reduce fragmentation risks. See details in: [vLLM - Inference and Serving - Engine Arguments](https://docs.vllm.ai/en/latest/cli/serve/#-gpu-memory-utilization).
+- **Adjust `--gpu-memory-utilization`**: Lower this fraction to leave more on-chip memory available for other processes. See details in: [vLLM - Inference and Serving - Engine Arguments](https://docs.vllm.ai/en/latest/cli/serve/#-gpu-memory-utilization).
 
 - **Configure `PYTORCH_NPU_ALLOC_CONF`**: Set this environment variable to optimize NPU memory management. For example, you can use `export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True` to enable virtual memory feature to mitigate memory fragmentation caused by frequent dynamic memory size adjustments during runtime. See details in [PYTORCH_NPU_ALLOC_CONF](https://www.hiascend.com/document/detail/zh/Pytorch/700/comref/Envvariables/Envir_012.html).
+
+When multiple instances share a single NPU, set `--gpu-memory-utilization` for each instance as a fraction of **total** on-chip memory, not the memory left by the first instance. For example, on a 64 GiB NPU, two instances at `0.4` each budget 25.6 GiB, leaving 12.8 GiB outside those budgets for overhead and other processes. The 25.6 GiB covers the entire instance. With automatic KV cache sizing, vLLM subtracts model weights, peak activations and other profiled non-KV allocations from this budget. Only the remainder is available for the KV cache.
+
+Start the instances one at a time on distinct ports. Check free on-chip memory with `npu-smi info` before starting the next instance. If free on-chip memory is below the new instance's budget at startup, lower the per-instance utilization budgets or run fewer instances.
 
 ### 13. Failed to enable NPU graph mode when running DeepSeek
 
@@ -187,9 +192,11 @@ You may encounter the problem of C/C++ compilation failure when reinstalling vll
 
 ### 15. How to generate deterministic results when using vllm-ascend?
 
-There are several factors that affect output determinism:
+**Setting `temperature=0` alone does not guarantee identical outputs.** Greedy decoding selects the highest-scoring token at each step. When the scheduler groups a prompt with different requests, small floating-point differences can change which token wins a close comparison. Later tokens then depend on that choice.
 
-1. Sampler method: using **greedy sampling** by setting `temperature=0` in `SamplingParams`, e.g.:
+If results vary with batch size or request order, check the [Batch Invariance guide](user_guide/feature_guide/batch_invariance.md) for tested models, required operators, and scheduling limitations. This feature is in beta.
+
+1. To use greedy decoding, set `temperature=0` in `SamplingParams`.
 
     ```python
     from vllm import LLM, SamplingParams

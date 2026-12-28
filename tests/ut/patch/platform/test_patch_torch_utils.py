@@ -6,26 +6,19 @@ import pytest
 import torch
 from vllm.utils import torch_utils as upstream_torch_utils
 
-from vllm_ascend.patch.platform import patch_torch_utils  # noqa: F401
 from vllm_ascend.platform import NPUPlatform
-from vllm_ascend.utils import vllm_version_is
 
 
 def test_upstream_uva_helper_uses_npu_platform(monkeypatch) -> None:
-    if vllm_version_is("0.35.0"):
-        assert upstream_torch_utils.get_accelerator_view_from_cpu_tensor == (
-            NPUPlatform.get_accelerator_view_from_cpu_tensor
-        )
-    else:
-        import vllm.platforms
+    import vllm.platforms
 
-        platform = Mock(spec=NPUPlatform)
-        tensor = torch.empty(1)
-        monkeypatch.setattr(vllm.platforms, "current_platform", platform)
-        assert upstream_torch_utils.get_accelerator_view_from_cpu_tensor(tensor) is (
-            platform.get_accelerator_view_from_cpu_tensor.return_value
-        )
-        platform.get_accelerator_view_from_cpu_tensor.assert_called_once_with(tensor)
+    platform = Mock(spec=NPUPlatform)
+    tensor = torch.empty(1)
+    monkeypatch.setattr(vllm.platforms, "current_platform", platform)
+    assert upstream_torch_utils.get_accelerator_view_from_cpu_tensor(tensor) is (
+        platform.get_accelerator_view_from_cpu_tensor.return_value
+    )
+    platform.get_accelerator_view_from_cpu_tensor.assert_called_once_with(tensor)
 
 
 def test_npu_uva_helper_requires_pinned_memory() -> None:

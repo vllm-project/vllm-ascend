@@ -39,7 +39,7 @@ _INDEXER_LARGE_TILE_ROWS = 32
 _INDEXER_LARGE_TILE_THRESHOLD = 1024
 
 
-@triton.jit
+@triton.jit(do_not_specialize=("num_requests",))
 def _pack_qsa_group_indices_kernel(
     block_indices_ptr,
     query_positions_ptr,
@@ -144,7 +144,7 @@ def _store_qsa_rows_kernel(
         tl.store(cache_ptr + base_cache + h * stride_cache_head, values, mask=mask)
 
 
-@triton.jit(do_not_specialize=("stride_compressed_slots",))
+@triton.jit(do_not_specialize=("stride_compressed_slots", "num_requests"))
 def _compress_qsa_groups_kernel(
     raw_keys_ptr,
     raw_positions_ptr,
@@ -856,7 +856,7 @@ def qsa_compress_groups_with_ratio(
     return None if fuse_norm_store else (pooled, first_positions)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=("num_requests",))
 def _pack_qsa_group_indices_and_store_kv_kernel(
     block_indices_ptr,
     query_positions_ptr,
@@ -977,7 +977,7 @@ def _pack_qsa_group_indices_and_store_kv_kernel(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=("num_requests",))
 def _compress_qsa_groups_norm_mrope_store_kernel(
     raw_keys_ptr,
     raw_positions_ptr,
@@ -1797,6 +1797,7 @@ def _store_qsa_mxfp8_kv_kernel(
     capacity: tl.constexpr,
     K_PAGE: tl.constexpr,
     V_PAGE: tl.constexpr,
+    SCALE_PAGE: tl.constexpr,
     HEADS: tl.constexpr,
     HND: tl.constexpr,
     PAGE_SIZE: tl.constexpr = GBSA_PAGE_SIZE,
@@ -1818,7 +1819,7 @@ def _store_qsa_mxfp8_kv_kernel(
     tl.store(key_cache + page * K_PAGE + offset + dims, tl.load(key + src, valid, 0), valid)
     tl.store(value_cache + page * V_PAGE + offset + dims, tl.load(value + src, valid, 0), valid)
     scales = tl.load(scale + row * K_SCALES_PER_HEAD + scale_dims, valid, 0)
-    tl.store(scale_cache + (page * PAGE_SIZE * HEADS + index) * K_SCALES_PER_HEAD + scale_dims, scales, valid)
+    tl.store(scale_cache + page * SCALE_PAGE + index * K_SCALES_PER_HEAD + scale_dims, scales, valid)
 
 
 def store_qsa_mxfp8_kv(
@@ -1841,14 +1842,14 @@ def store_qsa_mxfp8_kv(
         or scale.shape != (key.shape[0], heads, _MXFP8_K_SCALES_PER_HEAD)
         or key_cache.ndim != 4
         or key_cache.shape[-1] != MXFP8_HEAD_DIM
-        or any(not t[:1].is_contiguous() for t in (key_cache, value_cache))
+        or any(not t[:1].is_contiguous() for t in (key_cache, value_cache, scale_cache))
         or value_cache.shape != key_cache.shape
         or scale_cache.shape != (*key_cache.shape[:3], _MXFP8_K_SCALES_PER_HEAD)
-        or not all(t.is_contiguous() for t in (key, value, scale, scale_cache))
+        or not all(t.is_contiguous() for t in (key, value, scale))
     ):
         raise ValueError(
             f"QSA MXFP8 requires D{MXFP8_HEAD_DIM} KV heads, "
-            f"packed {GBSA_PAGE_SIZE}-token pages and contiguous K scales"
+            f"packed {GBSA_PAGE_SIZE}-token pages and page-contiguous K scales"
         )
     slots = slots.reshape(-1).contiguous()
     updates = min(slots.numel(), key.shape[0])
@@ -1864,6 +1865,7 @@ def store_qsa_mxfp8_kv(
             key_cache.shape[0] * GBSA_PAGE_SIZE,
             key_cache.stride(0),
             value_cache.stride(0),
+            scale_cache.stride(0),
             heads,
             layout == "PA_BNBD",
             num_warps=1,

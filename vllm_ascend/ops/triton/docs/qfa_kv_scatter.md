@@ -98,13 +98,15 @@ This example uses the service geometry `D=256`, `H=2`, kernel block size 128, wi
 import torch
 import torch_npu  # noqa: F401
 
-from vllm_ascend.attention.attention_int8_gqa import qfa_int8_paged_cache_views
+from vllm_ascend.attention.attention_int8_gqa import qfa_int8_packet_shapes_and_dtypes, qfa_int8_page_size_bytes
 from vllm_ascend.ops.triton.qfa_kv_scatter import scatter_kv_payload
+from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
 
 blocks, heads, dim, block_size = 4, 2, 256, 128
-raw = torch.zeros(blocks * (2 * heads * block_size * dim + 4 * heads * block_size),
-                  dtype=torch.int8, device="npu")
-k_nz, _, _ = qfa_int8_paged_cache_views(raw, blocks, heads, dim, block_size)
+pitch = qfa_int8_page_size_bytes(heads, block_size, dim)
+raw = torch.zeros(blocks * pitch, dtype=torch.int8, device="npu")
+shapes, dtypes = qfa_int8_packet_shapes_and_dtypes(blocks, heads, dim, block_size)
+k_nz, _, _ = create_cache_component_views(raw, shapes, dtypes, pitch)
 slots = torch.tensor([128, 129, 257, 383], dtype=torch.int64, device="npu")
 pages, pos = slots // block_size, slots % block_size
 payload = torch.randint(-127, 128, (4, heads, dim), dtype=torch.int8, device="npu")

@@ -139,7 +139,6 @@ def selection_impl():
         qk_rope_head_dim=64,
         fa_quant_layer=False,
         dtype=torch.bfloat16,
-        enable_kv_nz=False,
         use_dcp=False,
         use_pcp=False,
         vllm_config=SimpleNamespace(
@@ -205,7 +204,6 @@ def test_dflash_window_rejects_dcp_with_split_provider(monkeypatch):
         "page",
         "quant",
         "dtype",
-        "nz",
         "pcp",
         "pp",
         "pd",
@@ -228,8 +226,6 @@ def test_unsupported_config_retains_fia(reason):
         impl.fa_quant_layer = True
     elif reason == "dtype":
         impl.dtype = torch.float32
-    elif reason == "nz":
-        impl.enable_kv_nz = True
     elif reason == "pcp":
         impl.use_pcp = True
     elif reason == "pp":
@@ -403,6 +399,7 @@ def test_a3_builder_normalizes_once_and_reuses_schedule_storage(monkeypatch, cau
         "FLASHMLA_V_DIM",
         "FLASHMLA_BLOCK_SIZE",
         "FlashMLACurrent",
+        "FlashMLADraftWindow",
         "FlashMLADecode",
         "FlashMLAMetadataBuilder",
         "FLASHMLA_NON_CAUSAL_MASK_MODE",
@@ -519,6 +516,7 @@ def test_a3_callers_forward_the_matching_output_mask(monkeypatch, path):
         used_q=torch.tensor([2], dtype=torch.int32),
         schedule=torch.zeros(32, dtype=torch.uint8),
         attn_mask=None,
+        draft_window=None,
         output_mask=torch.ones(2, dtype=torch.bool),
     )
     flash.current = SimpleNamespace(

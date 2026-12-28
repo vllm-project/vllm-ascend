@@ -12,7 +12,38 @@ import pytest
 SOURCE = Path(__file__).resolve().parents[6] / "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake"
 
 
-class FullAttentionSpec(SimpleNamespace):
+class FullAttentionManager:
+    pass
+
+
+class CircularBufferManager:
+    pass
+
+
+class SlidingWindowManager:
+    class Params:
+        pass
+
+
+class MambaManager:
+    class Params:
+        pass
+
+
+def full_group(sharded):
+    return SimpleNamespace(
+        manager_cls=FullAttentionManager,
+        manager_config=SimpleNamespace(params=None),
+        block_size=16,
+        dcp_sharded=sharded,
+    )
+
+
+class AttentionSpec(SimpleNamespace):
+    pass
+
+
+class FullAttentionSpec(AttentionSpec):
     pass
 
 
@@ -20,7 +51,7 @@ class MLAAttentionSpec(FullAttentionSpec):
     pass
 
 
-class SlidingWindowSpec(SimpleNamespace):
+class SlidingWindowSpec(AttentionSpec):
     pass
 
 
@@ -47,7 +78,6 @@ def load_class(filename, name, methods, dependencies=None):
         math=math,
         prod=math.prod,
         dataclass=dataclass,
-        is_circular_kv_cache_spec=lambda spec: False,
         cdiv=lambda a, b: -(-a // b),
     )
     scope.update(dependencies or {})
@@ -62,7 +92,7 @@ def load_helper(filename, name):
     path = SOURCE / filename
     tree = ast.parse(path.read_text())
     node = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name)
-    scope = dict(globals(), is_circular_kv_cache_spec=lambda spec: False)
+    scope = dict(globals())
     exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), scope)
     return scope[node.name]
 
@@ -126,6 +156,7 @@ def worker():
         {
             "_get_attention_dcp_sizes",
             "_get_layer_remote_tp_rank_groups",
+            "_is_circular_layer",
             "_infer_total_num_kv_heads",
             "_get_attention_remote_tp_rank_groups",
             "_get_head_interval",
@@ -139,7 +170,12 @@ def worker():
             "get_spec_dcp_rank": load_helper("utils.py", "get_spec_dcp_rank"),
         },
     )
+    mixin = load_class("base_worker.py", "MooncakeTransferAddressMixin", {"_validate_nhd_tp"})
+    cls._validate_nhd_tp = mixin._validate_nhd_tp
     worker = cls()
+    worker.layer_names = ["attention"]
+    worker.group_indices = [0]
+    worker.kv_cache_config = SimpleNamespace(kv_cache_groups=[full_group(True)])
     worker.tp_size = 4
     worker.tp_rank = 0
     worker.pcp_size = 1
@@ -179,6 +215,7 @@ def test_routing_and_block_mapping_follow_layout(
     spec = FullAttentionSpec(dcp_sharded=local_sharded)
     worker.block_shapes = [[(local_heads, 16, 4)]]
     remote = SimpleNamespace(layer_dcp_sizes=[2 if remote_sharded else 1], block_shapes=[[(remote_heads, 16, 4)]])
+    remote.layer_names, remote.nhd_layers = ["attention"], ()
     groups = worker._get_layer_remote_tp_rank_groups(0, 0, spec, remote, 1, 4, 2)
     assert groups == expected
     local_size, remote_size = worker._get_attention_dcp_sizes(spec, 0, remote)
@@ -210,13 +247,20 @@ def test_routing_and_block_mapping_follow_layout(
         assert result == [(0, [10, 11], [20, 21])]
 
 
+def test_circular_policy_overrides_sharded_attention_layout(worker):
+    spec = AttentionSpec(dcp_sharded=True)
+    remote = SimpleNamespace(layer_dcp_sizes=[1], block_shapes=[[(1, 16, 4)]])
+    worker.block_shapes = [[(1, 16, 4)]]
+    worker.kv_cache_config.kv_cache_groups[0].manager_cls = CircularBufferManager
+    assert worker._get_layer_remote_tp_rank_groups(0, 0, spec, remote, 1, 4, 1) == [[0, 1, 2, 3]]
+
+
 @pytest.mark.parametrize("sharded,expected", [(False, [0, 1, 2, 3]), (True, [0, 1])])
 def test_scheduler_prompt_blocks_follow_layout(sharded, expected):
     cls = load_class("base_scheduler.py", "MooncakeBaseConnectorScheduler", {"_get_transfer_block_ids"})
     scheduler = cls()
     scheduler.dcp_size = 2
-    scheduler.group_unique_specs = [[FullAttentionSpec(dcp_sharded=sharded)]]
-    scheduler.group_block_size = [16]
+    scheduler.kv_cache_groups = [full_group(sharded)]
     assert scheduler._get_transfer_block_ids(([0, 1, 2, 3, 4],), 64) == (expected,)
 
 
