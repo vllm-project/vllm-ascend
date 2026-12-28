@@ -66,6 +66,35 @@ def test_ihc_rms_uses_global_query_boundaries_on_sequence_shards(monkeypatch):
     torch.testing.assert_close(torch.cat(shards), expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize(
+    "cores, eager, rows, tiles",
+    [(32, True, 24, [16, 8]), (32, True, 71, [64, 4, 2, 1]), (28, True, 6, []), (32, False, 6, [])],
+)
+def test_ihc_mean_tiles_only_for_supported_eager_decode(monkeypatch, cores, eager, rows, tiles):
+    class NpuTensor(torch.Tensor):
+        @property
+        def device(self):
+            return torch.device("npu:0")
+
+    batch = SimpleNamespace(
+        query_start_loc=(0, rows),
+        precise_decode_reqs=(True,),
+        prefill_reqs=(False,),
+        eager_prompt_tokens_cpu=(1,) if eager else None,
+    )
+    monkeypatch.setattr(ihc, "get_flash_attention_metadata", lambda _: batch)
+    monkeypatch.setattr(ihc, "is_950", lambda: True)
+    monkeypatch.setattr(torch.npu, "get_device_properties", lambda _: SimpleNamespace(cube_core_num=cores))
+    x = torch.ones(rows, 12288).as_subclass(NpuTensor)
+    with (
+        patch.object(torch, "empty", return_value=torch.empty(rows, 1)),
+        patch.object(torch, "mean", wraps=torch.mean) as mean,
+    ):
+        result = ihc._inverse_rms(x, 0.0)
+    assert [call.args[0].shape[0] for call in mean.call_args_list] == tiles
+    assert torch.equal(result, torch.ones(rows, 1))
+
+
 class TestDecodeMean(TestCase):
     def test_precise_mean_preserves_unselected_rows_and_stream_dependencies(self):
         for contiguous, count, supplied in [(True, 6, True), (True, 192, False), (False, 6, True), (False, 192, True)]:
