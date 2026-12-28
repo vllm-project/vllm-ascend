@@ -758,6 +758,19 @@ def test_attention_block_view_padded_nonpacked_tensor_uses_real_stride() -> None
         assert torch.equal(view[block], raw[block * padded_stride : block * padded_stride + page_bytes])
 
 
+def test_attention_block_view_padded_page_spans_real_stride() -> None:
+    num_blocks, unpadded_bytes, padded_page, padded_stride = 3, 64, 88, 96
+    raw = torch.empty(num_blocks * padded_stride, dtype=torch.int8)
+    cache = raw.as_strided((num_blocks, unpadded_bytes), (padded_stride, 1))
+
+    view = _attention_block_view(cache, num_blocks, unpadded_bytes, page_size_bytes=padded_page)
+
+    assert view.shape == (num_blocks, padded_page)
+    assert view.stride() == (padded_stride, 1)
+    view = _attention_block_view(cache, num_blocks, unpadded_bytes, page_size_bytes=128)
+    assert view.shape == (num_blocks, padded_stride)
+
+
 def test_attention_block_view_rejects_non_tiling_shape() -> None:
     raw = torch.empty(10 * 8, dtype=torch.int8)
     cache = raw.as_strided((5, 8), (8, 1))

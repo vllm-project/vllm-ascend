@@ -146,14 +146,20 @@ def _attention_block_view(
     layer_cache: torch.Tensor,
     num_blocks: int,
     unpadded_page_size_bytes: int,
+    *,
+    page_size_bytes: int | None = None,
 ) -> torch.Tensor:
-    """Zero-copy ``[num_blocks, unpadded_page]`` view over one attention cache tensor.
+    """Zero-copy ``[num_blocks, page]`` view over one attention cache tensor.
 
     Dim 0 may count *kernel* pages rather than manager blocks (Qwen4 QSA):
     ``kernel_pages = shape[0] // num_blocks`` adjacent kernel pages make one
     manager block, so the real manager-block stride is
-    ``stride(0) * element_size * kernel_pages``. The row width is the unpadded
-    page payload; a padded hybrid page only widens the stride between blocks.
+    ``stride(0) * element_size * kernel_pages``. The row width spans the
+    physical manager page when the tensor reserves one (``page_size_bytes``,
+    e.g. a padded hybrid page), capped by the real block stride and backing
+    storage so rows never overlap; packed kernel pages without per-block
+    padding keep the unpadded payload width. Copy sizes still come from
+    ``unpadded_page_size_bytes``.
     """
     if layer_cache.ndim < 1 or num_blocks <= 0:
         raise ValueError(
@@ -190,19 +196,21 @@ def _attention_block_view(
             f"unpadded_page_size_bytes={unpadded_page_size_bytes}"
         )
     byte_offset = layer_cache.storage_offset() * element_size
-    if byte_offset + (num_blocks - 1) * manager_stride_bytes + unpadded_page_size_bytes > (
-        layer_cache.untyped_storage().nbytes()
-    ):
+    storage_bytes = layer_cache.untyped_storage().nbytes()
+    last_block_available = storage_bytes - byte_offset - (num_blocks - 1) * manager_stride_bytes
+    if last_block_available < unpadded_page_size_bytes:
         raise ValueError(
             "Ascend KV cache view exceeds its backing storage: "
             f"byte_offset={byte_offset}, stride_bytes={manager_stride_bytes}, "
             f"num_blocks={num_blocks}, page_bytes={unpadded_page_size_bytes}, "
-            f"storage_bytes={layer_cache.untyped_storage().nbytes()}"
+            f"storage_bytes={storage_bytes}"
         )
+    capacity_bytes = unpadded_page_size_bytes if page_size_bytes is None else page_size_bytes
+    page_bytes = min(capacity_bytes, manager_stride_bytes, last_block_available)
     raw = torch.empty(0, dtype=torch.int8, device=layer_cache.device).set_(layer_cache.untyped_storage())
     return torch.as_strided(
         raw,
-        (num_blocks, unpadded_page_size_bytes),
+        (num_blocks, page_bytes),
         (manager_stride_bytes, 1),
         byte_offset,
     )
@@ -469,16 +477,17 @@ class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
 
                 if isinstance(layer_spec, AttentionSpec):
                     if isinstance(layer_cache, torch.Tensor):
-                        page_size_bytes = layer_spec.unpadded_page_size_bytes
+                        unpadded_page_size_bytes = layer_spec.unpadded_page_size_bytes
                         view = _attention_block_view(
                             layer_cache,
                             num_blocks,
-                            page_size_bytes,
+                            unpadded_page_size_bytes,
+                            page_size_bytes=layer_spec.page_size_bytes,
                         )
                         add_view(
                             layer_name,
                             view,
-                            page_size_bytes,
+                            unpadded_page_size_bytes,
                             mappings.get(layer_name),
                         )
                     elif isinstance(layer_cache, (tuple, list)):
