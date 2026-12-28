@@ -97,14 +97,18 @@ def test_qwen4_gdn_one_token_tail(vllm_runner):
 
 def assert_gdn_and_moe_bindings(config, expected_route):
     """Check the instantiated GDN layers and the route selected for both token counts."""
+    from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention
+
     from vllm_ascend import ascend_forward_context as context
-    from vllm_ascend.attention.batch_invariant.gdn import BatchInvariantQwenGDN
+    from vllm_ascend.attention.batch_invariant.gdn import prefill_core
     from vllm_ascend.attention.gdn import AscendGDNFusedAttentionBackend
     from vllm_ascend.ops.fused_moe.moe_comm_method import get_moe_comm_method
 
     layers = config.compilation_config.static_forward_context.values()
-    gdns = [layer for layer in layers if isinstance(layer, BatchInvariantQwenGDN)]
-    assert gdns and all(layer.get_prefill_chunk_alignment() == 1 for layer in gdns)
+    gdns = [layer for layer in layers if isinstance(layer, QwenGatedDeltaNetAttention)]
+    assert gdns and all(type(layer)._forward_core is prefill_core for layer in gdns)
+    if hasattr(QwenGatedDeltaNetAttention, "get_prefill_chunk_alignment"):
+        assert all(layer.get_prefill_chunk_alignment() == 1 for layer in gdns)
     assert all(layer.get_attn_backend() is AscendGDNFusedAttentionBackend for layer in gdns)
     for tokens in (1, 256):
         route = context.select_moe_comm_method(tokens, config)

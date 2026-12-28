@@ -1,10 +1,9 @@
 pr: 26956
 entries:
   - category: feature
-    model: Qwen4-35B-A3B
     hardware: [A5]
     text: >-
-      Qwen4-35B-A3B has experimental batch invariance for unquantized BF16
-      inference on Ascend 950. Set VLLM_BATCH_INVARIANT=1 to use recurrent
-      prefill and packed attention across batch changes, prefix reuse and
-      recomputation. Packing can increase latency and temporary memory usage.
+      VLLM_BATCH_INVARIANT=1 now selects stable communication for ordinary
+      unquantized experts across models and recurrent prefill for compatible
+      Gated DeltaNet layers. Qwen4-35B-A3B also uses packed BF16 sparse
+      attention. Packing can increase latency and temporary memory usage.

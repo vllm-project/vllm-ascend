@@ -3,7 +3,6 @@
 
 import torch
 from fla_npu.ops.ascendc import recurrent_gated_delta_rule
-from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention
 
 from vllm_ascend.attention import gdn
 from vllm_ascend.attention.batch_invariant import validate_attention_config
@@ -92,6 +91,7 @@ def _prefill_suffix(layer, metadata, mixed, a, b, weights, fusion):
     ).squeeze(0)
 
 
+@use_batch_invariant_impl("gdn", "_forward_core")
 def prefill_core(
     self,
     mixed_qkv,
@@ -167,25 +167,21 @@ def prefill_core(
     gdn.maybe_save_kv_layer_to_connector(self.prefix, [])
 
 
-@use_batch_invariant_impl("decoder", "QwenGatedDeltaNetAttention")
-class BatchInvariantQwenGDN(QwenGatedDeltaNetAttention):
-    """Keep the kernel, backend and cache boundary contract on one layer."""
+@use_batch_invariant_impl("gdn", "get_prefill_chunk_alignment")
+def prefill_chunk_alignment(self) -> int:
+    # Recurrent prefill persists state at every scheduled token boundary.
+    return 1
 
-    # Inherit Qwen's patched constructor and forward without replacing either registry entry.
-    _forward_core = prefill_core
 
-    def get_prefill_chunk_alignment(self) -> int:
-        # The decode recurrence persists state at every scheduled boundary.
-        # There is no FLA chunk grid or need for intra-chunk checkpoints.
-        return 1
-
-    def get_attn_backend(self):
-        if get_current_hardware_profile() is not get_hardware_profile(AscendDeviceType.A5):
-            raise ValueError("GDN batch invariance requires Ascend 950")
-        validate_attention_config(self.vllm_config, "GDN")
-        if getattr(self, "_ascend_internal_checkpoint_enabled", False):
-            raise ValueError("GDN batch invariance requires gdn_internal_prefill_checkpoints=False")
-        backend = gdn.AscendGatedDeltaNetAttention.get_attn_backend(self)
-        if backend is not gdn.AscendGDNFusedAttentionBackend:
-            raise ValueError("GDN batch invariance requires the fused GDN backend")
-        return backend
+@use_batch_invariant_impl("gdn", "get_attn_backend")
+def recurrent_backend(self):
+    """Check the layer's actual state and backend before enabling recurrent prefill."""
+    if get_current_hardware_profile() is not get_hardware_profile(AscendDeviceType.A5):
+        raise ValueError("GDN batch invariance requires Ascend 950")
+    validate_attention_config(self.vllm_config, "GDN")
+    if getattr(self, "_ascend_internal_checkpoint_enabled", False):
+        raise ValueError("GDN batch invariance requires gdn_internal_prefill_checkpoints=False")
+    backend = gdn.AscendGatedDeltaNetAttention.get_attn_backend(self)
+    if backend is not gdn.AscendGDNFusedAttentionBackend:
+        raise ValueError("GDN batch invariance requires the fused GDN backend")
+    return backend

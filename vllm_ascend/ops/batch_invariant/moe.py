@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Keep the collective independent of token count for unquantized Qwen4 workers."""
+"""Choose a stable collective for ordinary, unquantized expert communication."""
 
 from vllm_ascend import ascend_forward_context as context
 from vllm_ascend.batch_invariant import use_batch_invariant_impl
-from vllm_ascend.models.qwen4_exp.recoverssm_config import is_qwen4_exp_gdn_model
 
 
 @use_batch_invariant_impl("moe", "select_moe_comm_method", factory=True)
@@ -15,17 +14,18 @@ def make_moe_selector(original):
         draft_moe_quant_type=context.QuantType.NONE,
         cudagraph_runtime_mode=None,
     ):
-        # A packed expert backend owns its weight layout. Never redirect it to
-        # generic AllGather/AllToAll, even if the graph mode would prefer one.
+        # Preserve native eligibility (including dense layers) and dedicated
+        # weight/communication pairs. Never redirect an unknown collective.
+        route = original(num_tokens, vllm_config, is_draft_model, draft_moe_quant_type, cudagraph_runtime_mode)
         if (
-            is_draft_model
-            or not is_qwen4_exp_gdn_model(vllm_config)
+            route not in (context.MoECommType.MC2, context.MoECommType.ALLGATHER, context.MoECommType.ALLTOALL)
+            or is_draft_model
             or vllm_config.model_config.quantization is not None
             or vllm_config.speculative_config is not None
+            or getattr(vllm_config, "lora_config", None) is not None
             or context.is_deepgemm_mega_moe_requested(vllm_config)
-            or not context.is_moe_model(vllm_config)
         ):
-            return original(num_tokens, vllm_config, is_draft_model, draft_moe_quant_type, cudagraph_runtime_mode)
+            return route
 
         # EP groups do not exist yet when init_batch_invariance runs.
         if not vllm_config.parallel_config.enable_expert_parallel or context.get_ep_group().world_size == 1:

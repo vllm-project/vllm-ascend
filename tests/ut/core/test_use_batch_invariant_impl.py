@@ -11,7 +11,7 @@ from vllm_ascend import batch_invariant as bi
 
 def test_disabled_preserves_model_objects_and_skips_install(monkeypatch):
     monkeypatch.setattr(bi.envs, "VLLM_BATCH_INVARIANT", False)
-    for name in ("_target_config", "_install_model_batch_invariance", "enable_batch_invariant_mode"):
+    for name in ("_install_interface_bindings", "enable_batch_invariant_mode"):
         monkeypatch.setattr(bi, name, Mock(side_effect=AssertionError(name)))
     bi.init_batch_invariance()
 

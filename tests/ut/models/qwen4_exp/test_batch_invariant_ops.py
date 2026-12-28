@@ -224,26 +224,13 @@ def test_indexer_routes_only_unquantized_prefill(quantized):
         isolated.assert_called_once()
 
 
-def test_gdn_registration_preserves_concrete_layer_and_native_decode(monkeypatch):
-    from vllm.model_executor.custom_op import op_registry_oot
-    from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention
-
-    monkeypatch.setattr(bi.envs, "VLLM_BATCH_INVARIANT", True)
+def test_gdn_native_decode_and_recurrent_alignment():
     native = gdn.gdn.AscendGatedDeltaNetAttention
-    concrete = gdn.BatchInvariantQwenGDN
-    monkeypatch.setitem(op_registry_oot, "GatedDeltaNetAttention", native)
-    instance = concrete.__new__(concrete)
-    assert type(instance) is concrete
-    assert isinstance(instance, QwenGatedDeltaNetAttention)
-    assert concrete.forward is QwenGatedDeltaNetAttention.forward
-    assert concrete.__init__ is QwenGatedDeltaNetAttention.__init__
-    assert instance.get_prefill_chunk_alignment() == 1
-    assert concrete._forward_core is gdn.prefill_core
-    assert QwenGatedDeltaNetAttention._forward_core is not gdn.prefill_core
+    assert gdn.prefill_chunk_alignment(None) == 1
     assert native._forward_core is not gdn.prefill_core
 
     class Worker:
-        _forward_core = concrete._forward_core
+        _forward_core = gdn.prefill_core
         prefix = "linear"
 
     layer = Worker()
@@ -270,10 +257,10 @@ def test_gdn_backend_capabilities(monkeypatch, field):
     backend = object() if field == "recover" else gdn.gdn.AscendGDNFusedAttentionBackend
     with patch.object(gdn.gdn.AscendGatedDeltaNetAttention, "get_attn_backend", return_value=backend):
         if field == "supported":
-            assert gdn.BatchInvariantQwenGDN.get_attn_backend(layer) is backend
+            assert gdn.recurrent_backend(layer) is backend
         else:
             with pytest.raises(ValueError, match="GDN batch invariance"):
-                gdn.BatchInvariantQwenGDN.get_attn_backend(layer)
+                gdn.recurrent_backend(layer)
 
 
 @pytest.mark.parametrize("field", ["cache", "quantized", "dtype", "pcp", "dcp", "speculative", "hisparse"])
@@ -303,7 +290,7 @@ def test_unsupported_attention_configuration_fails_explicitly(monkeypatch, field
         with pytest.raises(ValueError, match="PLE batch invariance"):
             BatchInvariantPLELayer(None, vllm_config=cfg)
         with pytest.raises(ValueError, match="GDN batch invariance"):
-            gdn.BatchInvariantQwenGDN.get_attn_backend(SimpleNamespace(vllm_config=cfg))
+            gdn.recurrent_backend(SimpleNamespace(vllm_config=cfg))
 
 
 @pytest.mark.parametrize("capture", [False, True])

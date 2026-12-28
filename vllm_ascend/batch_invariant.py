@@ -222,37 +222,24 @@ def init_batch_invariance():
             )
             override_envs_for_invariance()
             enable_batch_invariant_mode()
-            _install_model_batch_invariance()
+            _install_interface_bindings()
         else:
-            if _target_config() is not None:
-                raise RuntimeError("Qwen4 batch invariance requires a deterministic operator backend")
             logger.warning(
                 "Batch-invariant mode requested but Triton or AscendC batch-invariant "
                 "ops is not available.skipping batch-invariant initialization."
             )
 
 
-def _target_config():
-    # The worker wrapper sets the config before init_device. Standalone callers
-    # of init_batch_invariance may not have a config or a model at all.
+def _install_interface_bindings():
     from vllm.config import get_current_vllm_config_or_none
 
-    config = get_current_vllm_config_or_none()
-    if config is None:
-        return None
-    from vllm_ascend.models.qwen4_exp.recoverssm_config import is_qwen4_exp_gdn_model
-
-    return config if is_qwen4_exp_gdn_model(config) else None
-
-
-def _install_model_batch_invariance():
-    config = _target_config()
-    if config is None:
+    # Standalone operator initialization can run before worker interfaces exist.
+    if get_current_vllm_config_or_none() is None:
         return
 
-    from vllm_ascend.models.qwen4_exp.bi_bindings import install
+    from vllm_ascend.ops.batch_invariant.bindings import install_worker_bindings
 
-    install(config)
+    install_worker_bindings().verify()
 
 
 def use_batch_invariant_impl(target: str, name: str, *, factory: bool = False):

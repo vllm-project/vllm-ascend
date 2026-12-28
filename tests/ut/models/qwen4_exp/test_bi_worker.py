@@ -12,13 +12,12 @@ import vllm.config
 from vllm_ascend import ascend_forward_context as context
 from vllm_ascend import batch_invariant as bi
 from vllm_ascend.models.qwen4_exp import bi_bindings
+from vllm_ascend.ops.batch_invariant import bindings
 
 
 def _config():
     return SimpleNamespace(
         model_config=SimpleNamespace(
-            architecture="Qwen4MoeForConditionalGeneration",
-            hf_text_config=SimpleNamespace(model_type="qwen4_moe_text"),
             dtype=torch.bfloat16,
             quantization=None,
         ),
@@ -29,14 +28,14 @@ def _config():
     )
 
 
-def test_model_selection_after_config_parsing(monkeypatch):
+def test_interface_selection_after_config_parsing(monkeypatch):
     config = _config()
     monkeypatch.setattr(vllm.config, "get_current_vllm_config_or_none", lambda: config)
     monkeypatch.setattr(bi, "HAS_TRITON", True)
     monkeypatch.setattr(bi, "enable_batch_invariant_mode", Mock())
     monkeypatch.setattr(bi, "override_envs_for_invariance", Mock())
     install = Mock()
-    monkeypatch.setattr(bi_bindings, "install", install)
+    monkeypatch.setattr(bindings, "install_worker_bindings", install)
     from vllm_ascend.ascend_config import RlConfig
 
     monkeypatch.setattr("vllm_ascend.platform._disable_expandable_segments", Mock())
@@ -50,35 +49,39 @@ def test_model_selection_after_config_parsing(monkeypatch):
     RlConfig(enabled=True, enable_batch_invariant=True).apply(SimpleNamespace(weight_nz_mode=0))
     assert bi.envs.VLLM_BATCH_INVARIANT
     bi.init_batch_invariance()
-    install.assert_called_once_with(config)
-    config.model_config.architecture = "Unrelated"
-    bi.init_batch_invariance()
-    assert install.call_count == 1
-    assert bi.enable_batch_invariant_mode.call_count == 2
+    install.assert_called_once_with()
+    install.return_value.verify.assert_called_once_with()
+    assert bi.enable_batch_invariant_mode.call_count == 1
 
 
-@pytest.mark.parametrize("mode", ["no_config", "wrong_arch", "wrong_text", "draft"])
-def test_other_modes_keep_common_setup_without_model_bindings(monkeypatch, mode):
-    config = _config()
-    if mode == "no_config":
-        config = None
-    elif mode == "wrong_arch":
-        config.model_config.architecture = "Unrelated"
-    elif mode == "wrong_text":
-        config.model_config.hf_text_config.model_type = "unrelated_text"
-    else:
-        config.speculative_config = SimpleNamespace(draft_model_config=config.model_config)
-
-    monkeypatch.setattr(vllm.config, "get_current_vllm_config_or_none", lambda: config)
+def test_standalone_init_only_sets_up_operators(monkeypatch):
+    monkeypatch.setattr(vllm.config, "get_current_vllm_config_or_none", lambda: None)
     monkeypatch.setattr(bi.envs, "VLLM_BATCH_INVARIANT", True)
     monkeypatch.setattr(bi, "HAS_TRITON", True)
     monkeypatch.setattr(bi, "override_envs_for_invariance", Mock())
     monkeypatch.setattr(bi, "enable_batch_invariant_mode", Mock())
-    monkeypatch.setattr(bi_bindings, "install", Mock(side_effect=AssertionError("unexpected model binding")))
-    native = context.select_moe_comm_method
+    monkeypatch.setattr(bindings, "install_worker_bindings", Mock(side_effect=AssertionError))
     bi.init_batch_invariance()
     bi.enable_batch_invariant_mode.assert_called_once_with()
-    assert context.select_moe_comm_method is native
+
+
+def test_lazy_binding_waits_for_the_native_export(monkeypatch):
+    from vllm_ascend.models import qwen4_exp as exports
+
+    monkeypatch.delattr(exports, "model", raising=False)
+    install = Mock()
+    monkeypatch.setattr(bi_bindings, "_bind_interfaces", install)
+    bi_bindings.bind_loaded_interfaces(exports)
+    install.assert_not_called()
+    adapter = object()
+
+    def resolve(name):
+        monkeypatch.setattr(exports, "model", adapter, raising=False)
+        return name
+
+    assert bi_bindings.make_lazy_exports(resolve)("Layer") == "Layer"
+    install.assert_called_once_with(adapter)
+    install.return_value.verify.assert_called_once_with()
 
 
 def _check_worker_routes(monkeypatch, config, aliases, get_ep_group):
@@ -86,7 +89,6 @@ def _check_worker_routes(monkeypatch, config, aliases, get_ep_group):
     get_ep_group.assert_not_called()
     config.parallel_config.enable_expert_parallel = True
     monkeypatch.setattr(context, "is_deepgemm_mega_moe_requested", lambda _: False)
-    monkeypatch.setattr(context, "is_moe_model", lambda _: True)
     monkeypatch.setattr(
         context,
         "get_current_hardware_profile",
@@ -105,17 +107,30 @@ def _check_worker_routes(monkeypatch, config, aliases, get_ep_group):
 def test_worker_publishes_same_route_and_preserves_native_registry(monkeypatch):
     from vllm.model_executor.custom_op import op_registry_oot
 
-    from vllm_ascend.attention.batch_invariant.gdn import BatchInvariantQwenGDN
+    from vllm_ascend.attention.batch_invariant import gdn
     from vllm_ascend.attention.batch_invariant.qsa import BatchInvariantQSAAttention
+    from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention
     from vllm_ascend.models.qwen4_exp import hc_fused, lightning_indexer, model, qsa
     from vllm_ascend.ops.batch_invariant import lightning_indexer as bi_indexer
     from vllm_ascend.ops.batch_invariant.gbsa import batch_invariant_gbsa
     from vllm_ascend.ops.triton.qwen4_exp.hc import _fallback_hc_combine
 
     aliases = []
-    native = context.select_moe_comm_method
+
+    def native(
+        num_tokens,
+        vllm_config,
+        is_draft_model=False,
+        draft_moe_quant_type=context.QuantType.NONE,
+        cudagraph_runtime_mode=None,
+    ):
+        return context.MoECommType.MC2
+
+    monkeypatch.setattr(context, "select_moe_comm_method", native)
     native_gdn = model.upstream_model.QwenGatedDeltaNetAttention
-    assert native_gdn is not BatchInvariantQwenGDN
+    native_forward = native_gdn.forward
+    monkeypatch.setattr(native_gdn, "_forward_core", AscendGatedDeltaNetAttention._forward_core)
+    monkeypatch.setattr(native_gdn, "get_attn_backend", AscendGatedDeltaNetAttention.get_attn_backend)
     get_ep_group = Mock(return_value=SimpleNamespace(world_size=4))
     monkeypatch.setattr(context, "get_ep_group", get_ep_group)
     for path in ("vllm_ascend.worker.v2.model_runner", "vllm_ascend.worker.sentinel.npu_worker_sentinel"):
@@ -125,8 +140,8 @@ def test_worker_publishes_same_route_and_preserves_native_registry(monkeypatch):
         aliases.append(alias)
     native_select = lightning_indexer.qsa_select_paged_tokens_lightning_v2
     registry = dict(op_registry_oot)
-    monkeypatch.setattr(bi_bindings, "HAS_TRITON", True)
-    monkeypatch.setattr(bi_bindings, "is_950", lambda: True)
+    monkeypatch.setattr(bindings, "HAS_TRITON", True)
+    monkeypatch.setattr(bindings, "is_950", lambda: True)
     install = bi.BatchInvariantBindings.install
 
     def track(group):
@@ -137,18 +152,22 @@ def test_worker_publishes_same_route_and_preserves_native_registry(monkeypatch):
         install(group)
 
     monkeypatch.setattr(bi.BatchInvariantBindings, "install", track)
-    bi_bindings._install_worker_bindings.cache_clear()
+    bindings.install_worker_bindings.cache_clear()
+    bi_bindings._bind_interfaces.cache_clear()
     try:
         config = _config()
-        bi_bindings.install(config)
+        bindings.install_worker_bindings().verify()
         selected = context.select_moe_comm_method
         assert selected is not native
         assert all(alias.select_moe_comm_method is selected for alias in aliases)
         _check_worker_routes(monkeypatch, config, aliases, get_ep_group)
         bound_gdn = model.upstream_model.QwenGatedDeltaNetAttention
-        assert bound_gdn is BatchInvariantQwenGDN
-        assert bound_gdn.forward is native_gdn.forward
-        assert bound_gdn._forward_core is not native_gdn._forward_core
+        assert bound_gdn is native_gdn
+        assert bound_gdn.forward is native_forward
+        assert bound_gdn._forward_core is gdn.prefill_core
+        assert bound_gdn.get_attn_backend is gdn.recurrent_backend
+        if hasattr(bound_gdn, "get_prefill_chunk_alignment"):
+            assert bound_gdn.get_prefill_chunk_alignment(None) == 1
         assert model.upstream_model.GatedResidual is model.upstream_hc.GatedResidual is hc_fused.GatedResidual
         assert model.upstream_hc.hc_combine is _fallback_hc_combine
         assert model.upstream_model.Qwen4ExpQSAAttention is BatchInvariantQSAAttention
@@ -158,12 +177,13 @@ def test_worker_publishes_same_route_and_preserves_native_registry(monkeypatch):
         assert bound_select.__module__ == bi_indexer.__name__
         assert lightning_indexer.qsa_select_paged_tokens_lightning_v2 is native_select
         assert op_registry_oot == registry
-        bi_bindings.install(config)
+        bindings.install_worker_bindings().verify()
         assert model.upstream_model.QwenGatedDeltaNetAttention is bound_gdn
         assert context.select_moe_comm_method is selected
         assert qsa.qsa_select_paged_tokens_lightning_v2 is bound_select
         aliases[0].select_moe_comm_method = native
         with pytest.raises(RuntimeError, match="replaced"):
-            bi_bindings.install(config)
+            bindings.install_worker_bindings().verify()
     finally:
-        bi_bindings._install_worker_bindings.cache_clear()
+        bindings.install_worker_bindings.cache_clear()
+        bi_bindings._bind_interfaces.cache_clear()
