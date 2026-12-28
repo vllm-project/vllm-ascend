@@ -888,7 +888,9 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             return True
 
         if group_id in self.dcp_replicated_group_ids:
-            return self.tp_rank % self.put_step == 0
+            # PCP replicas were handled above. Align-state keys are per TP rank,
+            # while replicated windows share a key across ranks of the same head.
+            return self.group_uses_align_state[group_id] or self.tp_rank % self.put_step == 0
 
         return self._is_layerwise_save_leader() or self.group_uses_align_state[group_id]
 
