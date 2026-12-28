@@ -15,10 +15,11 @@ entries:
       unsupported EP MoE selections, and vision inputs with MegaMoE image-mask
       replay, and requires PP=1 when Engram is present. Tune
       `decoder_replay_trim_threshold` to the outer prefill graph width: on the
-      A2 joint validation stack, trimming 512- or 1024-token graphs regressed
-      while 2048-token graphs gained. Keep the default 768 for 512-token
-      captures and set 2048 for 1024/2048-token captures; for larger captured
-      graphs, start at 2048 and validate on target hardware. Raising the
+      A2 joint validation stack, trimming 512-, 768-, or 1024-token graphs
+      regressed and 1280 was inconclusive, while 1536- to 4096-token graphs
+      gained. Keep the default 768 for 512-token captures, set 1280 for
+      768/1024-token captures, and start at 1536 for captured graphs of 1536
+      tokens or wider; 2048 remains a conservative alternative. Raising the
       threshold does not disable inner replay for eager prefills beyond the
       capture range; use `cudagraph_decoder_replay=false` to disable. These A2
       joint-validation results are not a production guarantee; the formal A2

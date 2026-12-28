@@ -508,8 +508,8 @@ feature gates.
 The optimization targets prefill-heavy workloads whose captured PIECEWISE
 prefill graphs are wide enough for the saved tail work to exceed the cost of
 the graph break and the inner replay graph. Short prompts or small prefill
-batches can regress, and trimming a 512- or 1024-token graph at an aggressive
-threshold also regressed on the A2 joint-validation stack. The recommendations
+batches can regress, and trimming a 512-, 768-, or 1024-token graph at an
+aggressive threshold also regressed on the A2 joint-validation stack. The recommendations
 below come from A2 (8 x 910B3) joint validation of this path with the Engram
 refresh fix and a test-only Engram gate relaxation; they are tuning guidance
 for a validated deployment, not a statement that the formal A2 TP=8
@@ -530,10 +530,12 @@ configuration:
 
 | Maximum outer prefill graph width | Recommended threshold | A2 joint-validation evidence |
 | --- | --- | --- |
-| 512 | Keep the default `768` | A 512-token graph breaks at `160` and measured about 9-11% slower; `768` keeps it whole. |
-| 1024 | Set to `2048` | With `160`, `768`, or `1024`, a 1024-token graph breaks and single-request prompts measured up to about 11% slower; `2048` keeps it whole. |
-| 2048 | Set to `2048` | A 2048-token graph breaks at `2048` and measured about 20-22% faster at the median on 1790 x 1 and 482 x 4 workloads. |
-| Larger than `2048` | Start with `2048`, then tune on target hardware | 2048 preserves the measured 2048-token gains and avoids the below-2048 breaks. A representative 3072/4096-capture check confirmed the captured width, Graph Break and inner-graph replay; no threshold sweep above 2048 was run, so 2048 is an initial value, not a proven optimum. |
+| 512 | Keep the default `768` | A 512-token graph breaks at `160` and measured about 7-17% slower; `768` keeps it whole. |
+| 768 or 1024 | Set to `1280` | Breaking these graphs at `160` measured a 768-token graph about 10-16% slower and a 1024-token graph about 2-4% slower. `1280` keeps both whole. |
+| 1280 | Start at `1536` | Breaking a 1280-token graph at `160` measured only about 2-5% faster, with overlapping repeat ranges. Keep it whole unless target-hardware tests show a repeatable gain. |
+| 1536 | Set to `1536` | Breaking a 1536-token graph measured about 18-23% faster. This is the first clearly favorable width between 768 and 1536. |
+| 1792 or 2048 | Set to `1536` | Breaking 1792- and 2048-token graphs measured about 17-32% faster. `1536` also preserves the measured 2048-token gain on the default power-of-two capture list. |
+| 3072 or 4096 | Start with `1536`, then tune on target hardware | Breaking 3072- and 4096-token graphs measured about 30-39% faster. No threshold sweep above 2048 was run, so this is an initial value, not a proven optimum. |
 | A3 series / 950DT&950PR | Measure on target hardware | Validate the Engram producer and hardware behavior first. |
 
 Add the threshold to the existing `--compilation-config` JSON, for example:
@@ -543,11 +545,14 @@ Add the threshold to the existing `--compilation-config` JSON, for example:
 ```
 
 For workloads dominated by short prompts or small prefill batches, raise the
-threshold above the largest captured graph width. `2048` is the recommended
-starting point for captured graphs wider than 2048 because it avoids breaking
-the below-2048 graphs where the A2 sweep showed regressions and preserves the
-measured 2048-token gain; whether a larger threshold is better on a wider
-capture needs target-hardware tuning.
+threshold above the largest captured graph width. `1536` is the recommended
+starting point for captured graphs 1536 tokens and wider: it avoids breaking
+the 768- and 1024-token graphs where the A2 sweep showed regressions, leaves the
+inconclusive 1280-token width whole, and captures the measured 1536-token gain.
+`2048` is a more conservative alternative that also preserves the measured
+2048-token gain but forgoes the measured 1536-token gain if that capture size is
+configured. Whether a larger threshold is better on an even wider capture needs
+target-hardware tuning.
 
 Batches that cannot be trimmed (for example `prompt_logprobs` requests that keep
 every row) still break out of the graph when above the threshold, but can fall
