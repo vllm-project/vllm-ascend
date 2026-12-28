@@ -330,14 +330,16 @@ def make_sfa_impl(monkeypatch, vllm_config, kv_b_proj, *, hisparse=False):
     return glm54_attention.Glm54HiSparseSFABackend.get_impl_cls()() if hisparse else Glm54SFAImpl()
 
 
-@pytest.mark.parametrize("draft,share", [(True, True), (True, False), (False, True)])
-def test_only_mtp_retains_topk_for_iteration_sharing(monkeypatch, draft, share):
+@pytest.mark.parametrize(
+    "draft,share,hisparse", [(True, True, False), (True, True, True), (True, False, False), (False, True, False)]
+)
+def test_only_mtp_retains_topk_for_iteration_sharing(monkeypatch, draft, share, hisparse):
     cfg = config()
     text = cfg.model_config.hf_config
     text.index_share_for_mtp_iteration = share
     if draft:
         cfg.model_config.hf_config = glm54_config.get_glm54_mtp_config(text)
-    impl = make_sfa_impl(monkeypatch, cfg, nn.Module())
+    impl = make_sfa_impl(monkeypatch, cfg, nn.Module(), hisparse=hisparse)
     assert impl.use_index_cache == (draft and share)
 
 

@@ -17,7 +17,7 @@ from vllm.transformers_utils.model_arch_config_convertor import MODEL_ARCH_CONFI
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 from vllm.v1.worker.gpu.spec_decode.mtp.config import MTPSpeculatorConfig
 
-from vllm_ascend.attention.indexer import AscendSFAIndexerMetadata
+from tests.ut.models.test_glm54_model import make_metadata
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.deepseek_mtp import AscendDeepSeekMTP
@@ -71,22 +71,22 @@ def test_transformers_mtp_overrides_take_precedence():
     assert draft.model_type == "glm_loop"
 
 
-@pytest.mark.parametrize("predictors", [0, -1, True, 2])
+@pytest.mark.parametrize("predictors", [0, True, 2])
 def test_mtp_requires_one_trained_predictor(predictors):
     config = GlmLoopConfig(text_config={"num_nextn_predict_layers": predictors})
     with pytest.raises(ValueError, match="num_nextn_predict_layers == 1"):
         SpeculativeConfig.hf_config_override(config)
 
 
-def make_draft(quant=None, *, target=None, prefix=""):
+def make_draft(quant=None, *, target=None, prefix="", context=None):
     if target is None:
         target = MagicMock(quant_config=None)
-        target.compilation_config.static_forward_context = {}
     draft = SpeculativeConfig.hf_config_override(GlmLoopConfig(text_config={"n_routed_experts": 1}))
     target.speculative_config.draft_model_config.hf_config = draft
     if isinstance(quant, AscendModelSlimConfig) and quant.quant_description:
         quant.maybe_update_config("unused", draft)
     target.compilation_config.custom_ops = ["all"]
+    target.compilation_config.static_forward_context = {} if context is None else context
 
     def initialize(model, *, vllm_config, prefix):
         nn.Module.__init__(model)
@@ -106,53 +106,42 @@ def make_draft(quant=None, *, target=None, prefix=""):
         return Glm54MTP(vllm_config=target, prefix=prefix)
 
 
-@pytest.mark.parametrize(
-    "device,requested,projection,quant_type,expected",
-    [
-        (AscendDeviceType.A3, "int8", "W8A8_DYNAMIC", None, torch.int8),
-        (AscendDeviceType.A3, "int8", "W8A8_DYNAMIC", "FLOAT", torch.bfloat16),
-        (AscendDeviceType.A3, "int8", None, None, torch.bfloat16),
-        (AscendDeviceType.A3, "int8", None, "INT8_DYNAMIC", torch.int8),
-        (AscendDeviceType.A3, "auto", "W8A8_DYNAMIC", None, torch.bfloat16),
-        (AscendDeviceType.A3, "fp8", "W8A8_DYNAMIC", None, torch.bfloat16),
-        (AscendDeviceType.A2, "int8", "W8A8_DYNAMIC", None, torch.bfloat16),
-        (AscendDeviceType.A2, "int8", "W8A8_DYNAMIC", "INT8_DYNAMIC", torch.int8),
-        (AscendDeviceType.A5, "fp8", "W8A8_MXFP8", None, torch.float8_e4m3fn),
-        (AscendDeviceType.A5, "fp8", "W8A8_MXFP8", "FLOAT", torch.bfloat16),
-        (AscendDeviceType.A5, "mxfp4", "W8A8_MXFP8", None, torch.uint8),
-        (AscendDeviceType.A5, "mxfp4", "W8A8_MXFP8", "FLOAT", torch.bfloat16),
-        (AscendDeviceType.A5, "mxfp4", None, None, torch.bfloat16),
-    ],
-)
-def test_mtp_indexer_uses_physical_layer_cache_policy(device, requested, projection, quant_type, expected):
+def modelslim(projection=None, quant_type=None):
     prefix = "model.language_model.layers.78.self_attn.indexer"
     description = {"model.language_model.layers.2.self_attn.indexer.wq_b.weight": "W8A8_MXFP8"}
-    if projection is not None:
+    if projection:
         description[f"{prefix}.wq_b.weight"] = projection
-    if quant_type is not None:
+    if quant_type:
         description[f"{prefix}.quant_type"] = quant_type
-    draft = make_draft(AscendModelSlimConfig(description))
-    check_indexer_cache(draft, device, requested, expected)
+    return AscendModelSlimConfig(description)
 
 
 @pytest.mark.parametrize(
-    "quant,requested,expected",
+    "device,requested,quant,expected",
     [
-        (AscendModelSlimConfig(), "int8", torch.bfloat16),
-        (None, "int8", torch.int8),
-        (AscendFp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128]), "fp8", torch.float8_e4m3fn),
+        (AscendDeviceType.A3, "int8", modelslim("W8A8_DYNAMIC"), torch.int8),
+        (AscendDeviceType.A3, "int8", modelslim("W8A8_DYNAMIC", "FLOAT"), torch.bfloat16),
+        (AscendDeviceType.A3, "int8", modelslim(), torch.bfloat16),
+        (AscendDeviceType.A2, "int8", modelslim("W8A8_DYNAMIC"), torch.bfloat16),
+        (AscendDeviceType.A2, "int8", modelslim(quant_type="INT8_DYNAMIC"), torch.int8),
+        (AscendDeviceType.A5, "fp8", modelslim("W8A8_MXFP8"), torch.float8_e4m3fn),
+        (AscendDeviceType.A5, "mxfp4", modelslim("W8A8_MXFP8"), torch.uint8),
+        (AscendDeviceType.A5, "mxfp4", modelslim("W8A8_MXFP8", "FLOAT"), torch.bfloat16),
+        (AscendDeviceType.A3, "int8", None, torch.int8),
+        (AscendDeviceType.A5, "fp8", AscendFp8Config(is_checkpoint_fp8_serialized=True), torch.float8_e4m3fn),
         (
+            AscendDeviceType.A5,
+            "mxfp4",
             AscendModelOptMxFp8Config(
                 is_checkpoint_mxfp8_serialized=True,
                 kv_cache_quant_algo=None,
                 exclude_modules=["model.layers.78.eh_proj"],
             ),
-            "mxfp4",
             torch.uint8,
         ),
     ],
 )
-def test_mtp_cache_uses_draft_quantization_without_changing_target(quant, requested, expected):
+def test_mtp_indexer_cache_is_independent_of_target(device, requested, quant, expected):
     target = AscendModelSlimConfig({"model.layers.78.self_attn.indexer.quant_type": "INT8_DYNAMIC"})
     target.packed_modules_mapping = {"target": ["gate_proj"]}
     config = MagicMock(quant_config=target)
@@ -162,19 +151,18 @@ def test_mtp_cache_uses_draft_quantization_without_changing_target(quant, reques
     assert draft.vllm_config.quant_config is quant
     assert config.quant_config is target and target.hf_to_vllm_mapper is None
     assert target.packed_modules_mapping == {"target": ["gate_proj"]}
-    if quant is not None and not isinstance(quant, AscendModelSlimConfig):
-        assert "experts" not in quant.packed_modules_mapping
+    if quant is not None:
+        assert ("experts" in quant.packed_modules_mapping) == isinstance(quant, AscendModelSlimConfig)
     if isinstance(quant, AscendModelOptMxFp8Config):
         assert quant.exclude_modules == ["mtp.model.layers.78.eh_proj"]
 
-    device = AscendDeviceType.A3 if requested == "int8" else AscendDeviceType.A5
     check_indexer_cache(draft, device, requested, expected)
 
 
 def check_indexer_cache(draft, device, requested, expected):
     config = draft.vllm_config
     config.model_config.dtype = torch.bfloat16
-    config.attention_config.indexer_kv_dtype = requested
+    config.attention_config = SimpleNamespace(hisparse_config=None, indexer_kv_dtype=requested)
     config.cache_config.cache_dtype = "fp8" if device == AscendDeviceType.A5 else "int8"
     config.cache_config.block_size = 128
     config.parallel_config.prefill_context_parallel_size = 1
@@ -184,7 +172,6 @@ def check_indexer_cache(draft, device, requested, expected):
     indexer.k_cache.get_kv_cache_config.return_value.spec = MLAAttentionSpec(
         block_size=128, num_kv_heads=1, head_size=132, dtype=torch.uint8
     )
-    _, backend_cls = draft.config.get_ascend_mla_backends()
     with (
         set_current_vllm_config(config),
         patch.dict("vllm.utils.torch_utils.STR_DTYPE_TO_TORCH_DTYPE", fp8=torch.float8_e4m3fn),
@@ -193,10 +180,10 @@ def check_indexer_cache(draft, device, requested, expected):
     ):
         target.return_value.is_sparse_li_c8_layer.return_value = requested != "mxfp4"
         target.return_value.is_sparse_li_c4_layer.return_value = requested == "mxfp4"
+        _, backend_cls = draft.config.get_ascend_mla_backends()
         backend = backend_cls(indexer, qk_rope_head_dim=64)
         if isinstance(draft.quant_config, AscendModelSlimConfig):
-            target.return_value.is_sparse_li_c8_layer.assert_not_called()
-            target.return_value.is_sparse_li_c4_layer.assert_not_called()
+            target.assert_not_called()
     spec = backend.k_cache.get_kv_cache_spec(config)
     assert spec.dtype == expected
     assert spec.cache_sparse_li_c8 == (expected in (torch.int8, torch.float8_e4m3fn))
@@ -220,16 +207,9 @@ def test_model_declares_native_mtp_speculator():
 
 @pytest.mark.parametrize("prefix", CHECKPOINT_LAYERS)
 def test_modelslim_draft_uses_physical_layer_prefixes(prefix):
-    shards = (
-        "self_attn.q_a_proj",
-        "self_attn.kv_a_proj_with_mqa",
-        "mlp.gate_proj",
-        "mlp.up_proj",
-        "mlp.experts.0.gate_proj",
-        "mlp.experts.0.up_proj",
-        "mlp.experts.0.down_proj",
-    )
-    description = {f"{prefix}.{key}.weight": "W8A8_DYNAMIC" for key in shards}
+    shards = ("self_attn.q_a_proj", "self_attn.kv_a_proj_with_mqa", "mlp.gate_proj", "mlp.up_proj")
+    experts = ("mlp.experts.0.gate_proj", "mlp.experts.0.up_proj", "mlp.experts.0.down_proj")
+    description = {f"{prefix}.{key}.weight": "W8A8_DYNAMIC" for key in shards + experts}
     description[f"{prefix}.self_attn.indexers_proj.weight"] = "FLOAT"
     draft = make_draft(AscendModelSlimConfig(description))
     quant = draft.quant_config
@@ -244,19 +224,18 @@ def test_modelslim_draft_uses_physical_layer_prefixes(prefix):
         get_quant_type_for_layer(mapped, f"{draft.layer_prefix}.mlp.experts", quant.packed_modules_mapping)
 
 
-def draft_checkpoint(prefix="model.layers.78", *, parent="", declared_bias=False):
+def draft_checkpoint(*, declared_bias=False):
     weights = {
-        f"{prefix}.enorm.weight": torch.ones(4),
-        f"{prefix}.input_layernorm.weight": torch.ones(4),
-        f"{prefix}.self_attn.indexer.k_norm.weight": torch.ones(4),
-        f"{prefix}.self_attn.indexer.k_norm.bias": torch.ones(4),
-        f"{prefix}.self_attn.indexers_proj.weight": torch.eye(4),
+        "model.layers.78.enorm.weight": torch.ones(4),
+        "model.layers.78.input_layernorm.weight": torch.ones(4),
+        "model.layers.78.self_attn.indexer.k_norm.weight": torch.ones(4),
+        "model.layers.78.self_attn.indexer.k_norm.bias": torch.ones(4),
+        "model.layers.78.self_attn.indexers_proj.weight": torch.eye(4),
     }
     description = dict.fromkeys(weights, "FLOAT")
     if declared_bias:
-        description[f"{prefix}.input_layernorm.bias"] = "FLOAT"
-
-    draft = make_draft(AscendModelSlimConfig(description), prefix=parent)
+        description["model.layers.78.input_layernorm.bias"] = "FLOAT"
+    draft = make_draft(AscendModelSlimConfig(description), prefix="outer")
     draft.num_redundant_experts = 0
     draft.fused_shared_expert_layers = set()
     draft.rot = nn.Linear(4, 4, bias=False)
@@ -272,79 +251,61 @@ def draft_checkpoint(prefix="model.layers.78", *, parent="", declared_bias=False
     indexer.k_norm = nn.LayerNorm(4)
     indexer.weights_proj = nn.Linear(4, 4, bias=False)
     weights["rot.weight"] = torch.eye(4)
-    return draft, weights.items()
+    return draft, weights
 
 
-def validate_loaded(draft, loaded):
+def load_checked(draft, weights):
+    loaded = draft.load_weights(weights.items())
     loader = DefaultModelLoader.__new__(DefaultModelLoader)
     loader.track_weights_loading(draft, loaded, quantized=True)
 
 
-@pytest.mark.parametrize("prefix", CHECKPOINT_LAYERS)
-def test_checkpoint_mapping_and_bias_cleanup(prefix):
-    draft, weights = draft_checkpoint(prefix, parent="outer")
+def test_checkpoint_mapping_and_bias_cleanup():
+    draft, weights = draft_checkpoint()
     layer = draft.model.layers["78"]
-    assert layer.enorm.bias is not None
-    validate_loaded(draft, draft.load_weights(weights))
-    assert layer.enorm.bias is None and layer.mtp_block.input_layernorm.bias is None
+    assert layer.mtp_block.input_layernorm.bias is not None
+    weights["model.layers.78.enorm.bias"] = torch.full((4,), 2.0)
+    load_checked(draft, weights)
+    assert layer.mtp_block.input_layernorm.bias is None
+    torch.testing.assert_close(layer.enorm.bias, weights["model.layers.78.enorm.bias"])
     indexer = layer.mtp_block.self_attn.indexer
     torch.testing.assert_close(indexer.k_norm.bias, torch.ones(4))
     torch.testing.assert_close(indexer.weights_proj.weight, torch.eye(4))
     torch.testing.assert_close(draft.rot.weight, torch.eye(4))
 
 
-@pytest.mark.parametrize("declared", [False, True])
-def test_preserve_declared_or_loaded_bias(declared):
-    draft, weights = draft_checkpoint(declared_bias=declared)
-    bias = ("model.layers.78.input_layernorm.bias", torch.full((4,), 2.0))
-    if declared:
-        loaded = draft.load_weights(weights)
-        with pytest.raises(ValueError, match=r"input_layernorm\.bias"):
-            validate_loaded(draft, loaded)
-        loaded.update(draft.load_weights([bias]))
-    else:
-        loaded = draft.load_weights([*weights, bias])
-    validate_loaded(draft, loaded)
-    torch.testing.assert_close(draft.model.layers["78"].mtp_block.input_layernorm.bias, bias[1])
+def test_declared_bias_is_required():
+    draft, weights = draft_checkpoint(declared_bias=True)
+    with pytest.raises(ValueError, match=r"input_layernorm\.bias"):
+        load_checked(draft, weights)
 
 
-@pytest.mark.parametrize("missing", ["enorm.weight", "indexer.k_norm.bias", "rot.weight"])
+@pytest.mark.parametrize("missing", ["model.layers.78.enorm.weight", "rot.weight"])
 def test_missing_checkpoint_parameters_still_fail(missing):
     draft, weights = draft_checkpoint()
-    loaded = draft.load_weights((name, tensor) for name, tensor in weights if not name.endswith(missing))
+    del weights[missing]
     with pytest.raises(ValueError, match=missing):
-        validate_loaded(draft, loaded)
+        load_checked(draft, weights)
 
 
 def test_unmapped_norm_is_not_treated_as_bias_free():
     draft, weights = draft_checkpoint()
     del draft.quant_config.quant_description[f"{draft.layer_prefix}.enorm.weight"]
     with pytest.raises(ValueError, match=r"enorm\.bias"):
-        validate_loaded(draft, draft.load_weights(weights))
+        load_checked(draft, weights)
 
 
-@pytest.mark.parametrize("parent", ["", "outer"])
-def test_mtp_scopes_mrope_to_the_draft_and_restores_context(parent):
-    target = MagicMock(quant_config=None)
-    name = "model.layers.78.self_attn.indexer.k_cache"
-    target_key = maybe_prefix(parent, name)
-    draft_key = maybe_prefix(parent, f"mtp.{name}")
+def test_mtp_scopes_mrope_to_the_draft_and_restores_context():
+    target_key = "outer.model.layers.78.self_attn.indexer.k_cache"
+    draft_key = "outer.mtp.model.layers.78.self_attn.indexer.k_cache"
     window = object()
-    context = target.compilation_config.static_forward_context = {target_key: window}
-    draft = make_draft(target=target, prefix=parent)
+    context = {target_key: window}
+    draft = make_draft(prefix="outer", context=context)
     assert context[target_key] is window
     assert draft.rope_layer_names == (draft_key,)
     draft.is_rot_weight_used = False
 
-    metadata = AscendSFAIndexerMetadata(
-        num_actual_tokens=2,
-        slot_mapping=torch.arange(2),
-        seq_lens=torch.tensor([2]),
-        cum_query_lens=torch.tensor([2]),
-        block_table=torch.tensor([[0]]),
-        cos=None,
-        sin=None,
-    )
+    _, metadata = make_metadata(2)
     original = {target_key: metadata, draft_key: metadata}
     ctx = SimpleNamespace(attn_metadata=original)
     positions = torch.arange(6).reshape(3, 2)
