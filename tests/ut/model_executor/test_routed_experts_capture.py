@@ -65,8 +65,12 @@ def capture_runtime(tmp_path, monkeypatch):
     monkeypatch.setattr(routed_experts_capture, "get_tp_group", lambda: tp_group)
     monkeypatch.setattr(prepare_finalize, "get_tensor_model_parallel_world_size", lambda: tp_group.world_size)
     monkeypatch.setattr(prepare_finalize, "get_tensor_model_parallel_rank", lambda: tp_group.rank_in_group)
+
     # No expert kernels or NPU communication objects are needed for capture.
-    monkeypatch.setattr(fused_moe, "setup_moe_comm_method", lambda _: None)
+    def setup_moe_comm_method_for_capture(config, _quant_type, *, packed_weights):
+        config.deepgemm_mega_moe = False
+
+    monkeypatch.setattr(fused_moe, "setup_moe_comm_method", setup_moe_comm_method_for_capture)
     monkeypatch.setattr(fused_moe, "get_moe_comm_method", lambda *args: None)
     experts = SimpleNamespace(quant_type=QuantType.NONE, quant_method=SimpleNamespace(is_monolithic=False))
     with set_current_vllm_config(config):

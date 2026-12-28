@@ -8,6 +8,7 @@ from itertools import compress
 from typing import Any
 
 from vllm.utils.math_utils import cdiv
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.kv_cache_utils import BlockHash, BlockHashList
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
@@ -310,7 +311,6 @@ class ChunkedTokenDatabase:
         cache_role: str = "kv",
         cache_family: str | None = None,
         block_ids: list[int] | None = None,
-        skip_null_blocks: bool = False,
         chunk_filter: Callable[[int], bool] | None = None,
         shard_rank: int | None = None,
         shard_size: int | None = None,
@@ -338,7 +338,6 @@ class ChunkedTokenDatabase:
             # Unlike transfer-range masks, a short lookup/store mask excludes
             # chunks beyond its end. compress stops at the shorter iterator.
             chunk_ids = compress(chunk_ids, chunk_mask[first_chunk:num_logical_blocks])
-        candidate_index = 0
 
         for chunk_id in chunk_ids:
             start_idx = chunk_id * logical_block_size
@@ -353,15 +352,16 @@ class ChunkedTokenDatabase:
                 if block_idx < 0 or block_idx >= len(block_ids):
                     continue
                 block_id = block_ids[block_idx]
-                if skip_null_blocks and block_id <= 0:
+                if block_id == NULL_BLOCK_ID:
                     continue
+            # Shard ownership keys on the absolute chunk index, which every
+            # rank derives identically from the request. A post-filter
+            # candidate counter would shift on a rank whose save frontier
+            # lags (e.g. after a failed store step), reassigning the block's
+            # duty rank and potentially leaving a shard unwritten.
             shard_allows = (
-                shard_rank is None
-                or shard_size is None
-                or shard_size <= 1
-                or candidate_index % shard_size == shard_rank
+                shard_rank is None or shard_size is None or shard_size <= 1 or chunk_id % shard_size == shard_rank
             )
-            candidate_index += 1
             if not shard_allows:
                 continue
             if partial:
@@ -435,7 +435,6 @@ class ChunkedTokenDatabase:
         block_ids: list[int],
         mask_num: int = 0,
         kv_cache_group_id: int = 0,
-        skip_null_blocks: bool = False,
         chunk_filter: Callable[[int], bool] | None = None,
         shard_rank: int | None = None,
         shard_size: int | None = None,
@@ -450,7 +449,6 @@ class ChunkedTokenDatabase:
             mask_num,
             kv_cache_group_id,
             block_ids=block_ids,
-            skip_null_blocks=skip_null_blocks,
             chunk_filter=chunk_filter,
             shard_rank=shard_rank,
             shard_size=shard_size,

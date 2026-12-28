@@ -20,7 +20,14 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, call, mock_open, patch
 
 import vllm_ascend.cpu_binding as cpu_binding_module
-from vllm_ascend.cpu_binding import CpuAlloc, DeviceInfo, bind_cpus, is_arm_cpu
+from vllm_ascend.cpu_binding import (
+    CpuAlloc,
+    DeviceInfo,
+    bind_cpus,
+    is_arm_cpu,
+    pinned_host_memory_registered,
+    register_pinned_host_memory,
+)
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.utils import AscendDeviceType
 
@@ -693,34 +700,27 @@ class TestCpuBindingSupplemental(unittest.TestCase):
         mock_bind.assert_not_called()
 
     @patch("vllm_ascend.cpu_binding.logger.warning")
-    @patch("vllm_ascend.cpu_binding.execute_command", return_value=("100 101 ? 00:00:01 worker_thread", 0))
-    def test_bind_uvb_poll_window_threads_logs_pid_host_when_thread_missing(
-        self, _mock_execute_command, mock_logger_warning
-    ):
-        cpu_alloc = make_cpu_alloc()
-        cpu_alloc.numa_to_cpu_map = {0: [0, 1]}
-        cpu_alloc.device_info.allowed_cpus = [0, 1]
+    @patch("vllm_ascend.cpu_binding.execute_command")
+    def test_bind_uvb_poll_window_threads_warns_with_pid_host(self, mock_execute_command, mock_logger_warning):
+        """A missing thread or a failed bind both warn with a --pid=host hint."""
+        for thread_line, bind_raises in (
+            ("100 101 ? 00:00:01 worker_thread", False),
+            ("100 101 ? 00:00:01 uvb_poll_window_thread", True),
+        ):
+            with self.subTest(thread_line=thread_line, bind_raises=bind_raises):
+                mock_logger_warning.reset_mock()
+                mock_execute_command.return_value = (thread_line, 0)
+                cpu_alloc = make_cpu_alloc()
+                cpu_alloc.numa_to_cpu_map = {0: [0, 1]}
+                cpu_alloc.device_info.allowed_cpus = [0, 1]
 
-        cpu_alloc.bind_uvb_poll_window_threads()
+                if bind_raises:
+                    with patch.object(cpu_alloc, "bind", side_effect=RuntimeError("failed")):
+                        cpu_alloc.bind_uvb_poll_window_threads()
+                else:
+                    cpu_alloc.bind_uvb_poll_window_threads()
 
-        self.assertIn("--pid=host", mock_logger_warning.call_args[0][0])
-
-    @patch("vllm_ascend.cpu_binding.logger.warning")
-    @patch(
-        "vllm_ascend.cpu_binding.execute_command",
-        return_value=("100 101 ? 00:00:01 uvb_poll_window_thread", 0),
-    )
-    def test_bind_uvb_poll_window_threads_logs_pid_host_when_bind_fails(
-        self, _mock_execute_command, mock_logger_warning
-    ):
-        cpu_alloc = make_cpu_alloc()
-        cpu_alloc.numa_to_cpu_map = {0: [0, 1]}
-        cpu_alloc.device_info.allowed_cpus = [0, 1]
-
-        with patch.object(cpu_alloc, "bind", side_effect=RuntimeError("failed")):
-            cpu_alloc.bind_uvb_poll_window_threads()
-
-        self.assertIn("--pid=host", mock_logger_warning.call_args[0][0])
+                self.assertIn("--pid=host", mock_logger_warning.call_args[0][0])
 
     @patch("vllm_ascend.cpu_binding.execute_command")
     def test_build_cpu_node_map_skips_blank_and_header_rows(self, mock_execute_command):
@@ -918,62 +918,53 @@ class TestCpuBindingSupplemental(unittest.TestCase):
         with patch.object(cpu_alloc, "get_ascend_950_cluster_size", return_value=16):
             self.assertFalse(cpu_alloc.build_ascend_950_cpu_pools())
 
-    @patch(
-        "vllm_ascend.cpu_binding.get_current_hardware_profile", return_value=get_hardware_profile(AscendDeviceType.A2)
-    )
     @patch("vllm_ascend.cpu_binding.logger.info")
-    def test_print_plan_handles_empty_release_assignment(self, mock_logger_info, _mock_get_device_type):
-        cpu_alloc = make_cpu_alloc()
-        cpu_alloc.device_info.running_npu_list = [1]
-        cpu_alloc.current_npu = 1
-        cpu_alloc.rank_id = 0
-        cpu_alloc.assign_main = {1: [2, 3]}
-        cpu_alloc.assign_acl = {1: [4]}
-        cpu_alloc.assign_rel = {1: []}
+    def test_print_plan_messages(self, mock_logger_info):
+        """Default and Ascend 950 layouts log exactly one plan line; an empty
+        release assignment renders as empty instead of being dropped."""
+        cases = [
+            (
+                AscendDeviceType.A2,
+                {1: []},
+                [
+                    call("The CPU allocation plan is as follows:"),
+                    call("NPU%s: main=[%s]  acl=[%s]  release=[%s]", 1, "2 3", "4", ""),
+                ],
+            ),
+            (
+                AscendDeviceType.A2,
+                {1: [5]},
+                [
+                    call("The CPU allocation plan is as follows:"),
+                    call("NPU%s: main=[%s]  acl=[%s]  release=[%s]", 1, "2 3", "4", "[5]"),
+                ],
+            ),
+            (
+                AscendDeviceType.A5,
+                {1: []},
+                [
+                    call("The CPU allocation plan is as follows:"),
+                    call("Ascend 950 NPU%s: worker=[%s]", 1, "2 3"),
+                ],
+            ),
+        ]
+        for device_type, assign_rel, expected in cases:
+            with self.subTest(device_type=device_type, assign_rel=assign_rel):
+                mock_logger_info.reset_mock()
+                with patch(
+                    "vllm_ascend.cpu_binding.get_current_hardware_profile",
+                    return_value=get_hardware_profile(device_type),
+                ):
+                    cpu_alloc = make_cpu_alloc()
+                    cpu_alloc.device_info.running_npu_list = [1]
+                    cpu_alloc.current_npu = 1
+                    cpu_alloc.rank_id = 0
+                    cpu_alloc.assign_main = {1: [2, 3]}
+                    cpu_alloc.assign_acl = {1: [4]}
+                    cpu_alloc.assign_rel = assign_rel
+                    cpu_alloc.print_plan()
 
-        cpu_alloc.print_plan()
-
-        self.assertEqual(mock_logger_info.call_count, 2)
-
-    @patch(
-        "vllm_ascend.cpu_binding.get_current_hardware_profile", return_value=get_hardware_profile(AscendDeviceType.A5)
-    )
-    @patch("vllm_ascend.cpu_binding.logger.info")
-    def test_print_plan_uses_ascend_950_worker_log(self, mock_logger_info, _mock_get_device_type):
-        cpu_alloc = make_cpu_alloc()
-        cpu_alloc.device_info.running_npu_list = [1]
-        cpu_alloc.current_npu = 1
-        cpu_alloc.rank_id = 0
-        cpu_alloc.assign_main = {1: [2, 3]}
-        cpu_alloc.assign_acl = {1: []}
-        cpu_alloc.assign_rel = {1: []}
-
-        cpu_alloc.print_plan()
-
-        self.assertEqual(
-            mock_logger_info.call_args_list,
-            [
-                call("The CPU allocation plan is as follows:"),
-                call("Ascend 950 NPU%s: worker=[%s]", 1, "2 3"),
-            ],
-        )
-
-    @patch(
-        "vllm_ascend.cpu_binding.get_current_hardware_profile", return_value=get_hardware_profile(AscendDeviceType.A2)
-    )
-    @patch("vllm_ascend.cpu_binding.logger.info")
-    def test_print_plan_handles_non_empty_release_assignment(self, mock_logger_info, _mock_get_device_type):
-        cpu_alloc = make_cpu_alloc()
-        cpu_alloc.device_info.running_npu_list = [1]
-        cpu_alloc.current_npu = 1
-        cpu_alloc.rank_id = 0
-        cpu_alloc.assign_main = {1: [2, 3]}
-        cpu_alloc.assign_acl = {1: [4]}
-        cpu_alloc.assign_rel = {1: [5]}
-
-        cpu_alloc.print_plan()
-
-        self.assertEqual(mock_logger_info.call_count, 2)
+                self.assertEqual(mock_logger_info.call_args_list, expected)
 
     @patch("vllm_ascend.cpu_binding.shutil.which", return_value=None)
     @patch("vllm_ascend.cpu_binding.execute_command")
@@ -1008,6 +999,27 @@ class TestCpuBindingSupplemental(unittest.TestCase):
         cpu_alloc.bind_memory("1000", 0)
 
         mock_execute_command.assert_called_once_with(["migratepages", "1000", "0,1", "1"])
+
+    def test_register_pinned_host_memory_sets_process_flag(self):
+        with patch.object(cpu_binding_module, "_PINNED_HOST_MEMORY_REGISTERED", False):
+            self.assertFalse(pinned_host_memory_registered())
+
+            register_pinned_host_memory()
+
+            self.assertTrue(pinned_host_memory_registered())
+
+    @patch("vllm_ascend.cpu_binding.shutil.which", return_value="/usr/bin/migratepages")
+    @patch("vllm_ascend.cpu_binding.execute_command")
+    def test_bind_memory_skips_after_pinned_host_memory_registered(self, mock_execute_command, _mock_which):
+        cpu_alloc = make_cpu_alloc()
+        cpu_alloc.npu_cpu_pool = {0: [8, 9]}
+        cpu_alloc.cpu_node = {8: 1}
+        cpu_alloc.numa_to_cpu_map = {0: [0], 1: [8, 9]}
+
+        with patch.object(cpu_binding_module, "_PINNED_HOST_MEMORY_REGISTERED", True):
+            cpu_alloc.bind_memory("1000", 0)
+
+        mock_execute_command.assert_not_called()
 
     @patch("vllm_ascend.cpu_binding.psutil.Process")
     @patch(

@@ -157,7 +157,7 @@ def test_profiled_workspace_rebind_preserves_prior_length_graphs(pages, stride_r
         owner = SimpleNamespace(
             index_group=group,
             max_swap_rows=4,
-            region_stride=128,
+            hot_buffer_stride=128,
             max_union_rows=64,
             device=device,
             kv_dtype=torch.float8_e4m3fn,

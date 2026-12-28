@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from typing import Any, NamedTuple, TypeVar, cast
 
 import numpy as np
+import numpy.typing as npt
 import torch
 import torch_npu
 from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config
@@ -438,7 +439,7 @@ class AscendSFAKVOffloadMetadataBuilder(AscendSFAMetadataBuilder):
             metadata.copy_sfa_copy_count = upload("copy_count", [descriptor_count])
 
         tokens = common_attn_metadata.num_input_tokens
-        positions_np = np.arange(tokens, dtype=np.int64)
+        positions_np: npt.NDArray[np.int64] = np.arange(tokens, dtype=np.int64)
         rows_np = np.searchsorted(ends_np, positions_np, side="right").clip(max=count - 1)
         token_rows = upload("token_rows", rows_np)
         token_offsets = upload("token_offsets", positions_np - starts_np[rows_np])
@@ -881,6 +882,7 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         slot_mapping: torch.Tensor,
         *,
         attn_metadata: M | None = None,
+        use_indexer: bool = True,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -897,6 +899,7 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             sin=sin,
             slot_mapping=slot_mapping,
             attn_metadata=attn_metadata,
+            use_indexer=use_indexer,
         )
 
     def exec_kv(

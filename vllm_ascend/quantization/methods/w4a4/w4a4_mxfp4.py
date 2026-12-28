@@ -30,10 +30,13 @@ from vllm_ascend.device.hardware_profile import WeightFormat
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.moe_utils import cumsum_group_list, maybe_normalize_mxfp_scale_layout
-from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts  # noqa: F401
+from vllm_ascend.ops.fused_moe.routed_experts import (
+    AscendRoutedExperts,  # noqa: F401
+    EplbExpertTensorList,
+)
 from vllm_ascend.quantization.nz import cast_mxfp4_swiglu_oai_weight, fp4_packed_nz
 from vllm_ascend.quantization.utils import can_use_gmm_swiglu_oai_mx_quant
-from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, COMPRESSED_TENSORS_METHOD, dispose_tensor
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, COMPRESSED_TENSORS_METHOD, dispose_tensor, maybe_trans_nz
 
 from ..base import (
     AscendLinearScheme,
@@ -326,7 +329,15 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
             )
 
     @staticmethod
-    def get_eplb_weight_views(layer: torch.nn.Module) -> list[torch.Tensor]:
+    def get_eplb_weight_views(layer: torch.nn.Module) -> list:
+        if hasattr(layer, "cann_mega_moe_w13_weight_list"):
+            # EPLB must migrate the same tensors MegaMoe reads after the batched weights are released.
+            return [
+                layer.cann_mega_moe_w13_weight_list,
+                EplbExpertTensorList(layer.cann_mega_moe_w2_weight_list, fp4_packed_nz()),
+                layer.cann_mega_moe_w13_weight_scale_list,
+                layer.cann_mega_moe_w2_weight_scale_list,
+            ]
         return [
             layer.w13_weight.transpose(1, 2),
             layer.w2_weight.transpose(1, 2),
@@ -401,6 +412,10 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
             else:
                 layer.w13_weight.data = layer.w13_weight.data.transpose(1, 2)
                 layer.w13_weight_scale.data = layer.w13_weight_scale.data.transpose(1, 2)
+            # EPLB copies flattened expert rows, which Ascend 950 cannot do with batched NZ views.
+            # Avoid NZ padding when the packed FP4 K dimension is not 32-byte aligned.
+            if not vllm_config.parallel_config.enable_eplb and layer.w2_weight.shape[-1] % 32 == 0:
+                layer.w2_weight.data = maybe_trans_nz(layer.w2_weight.data)
             layer.w2_weight.data = layer.w2_weight.data.transpose(1, 2)
             layer.w2_weight_scale.data = layer.w2_weight_scale.data.transpose(1, 2)
 

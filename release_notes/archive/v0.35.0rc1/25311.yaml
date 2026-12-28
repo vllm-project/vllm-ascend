@@ -1,0 +1,10 @@
+pr: 25311
+entries:
+  - category: feature
+    text: >-
+      Mooncake layerwise KV pooling now supports `DCP = PCP` and `DCP = TP × PCP` for MLA
+      models with `use_mla=True`, including sparse MLA models that use SFA. To enable it,
+      set `backend` to `mooncake` and `use_layerwise` to `true` in `kv_connector_extra_config`,
+      then configure `--prefill-context-parallel-size` and `--decode-context-parallel-size`.
+      Instances sharing layerwise KV objects must match TP, PP, PCP, DCP, PP layer partitions,
+      and KV interleave size.

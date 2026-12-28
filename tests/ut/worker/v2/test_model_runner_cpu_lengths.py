@@ -3,9 +3,9 @@
 
 """Unit tests for the CPU length mirrors used by MRv2 input preparation.
 
-``_update_seq_lens_cpu`` writes two CPU buffers per step. Both are pinned CPU
-memory and the previous implementation touched them element by element through
-torch, which cost ~8 us per access. These tests pin the vectorized behavior to
+``_update_seq_lens_cpu`` writes two CPU buffers per step. The previous
+implementation touched them element by element through torch, which cost
+~8 us per access. These tests pin the vectorized behavior to
 the same update semantics so the rewrite cannot change which rows are updated.
 """
 
@@ -25,7 +25,6 @@ def _make_runner(
     d2h_values: list[int] | None = None,
     skip_sync: bool = False,
 ):
-    num_computed_tokens_cpu = torch.from_numpy(np.zeros(max_num_reqs, dtype=np.int32))
     seq_lens_cpu = torch.zeros(max_num_reqs, dtype=torch.int32)
     # The D2H staging buffer only holds valid data once the event sync
     # completes, so publish it from synchronize(). A gather that ran before
@@ -39,7 +38,7 @@ def _make_runner(
     runner = SimpleNamespace(
         req_states=SimpleNamespace(
             req_id_to_index=req_id_to_index,
-            num_computed_tokens_cpu=num_computed_tokens_cpu,
+            num_computed_tokens_np=np.zeros(max_num_reqs, dtype=np.int32),
         ),
         num_computed_tokens_cpu=d2h_staging,
         input_buffers=SimpleNamespace(
@@ -93,7 +92,7 @@ def test_update_seq_lens_matches_loop_semantics():
     runner.num_computed_tokens_event.synchronize.assert_called_once()
     # Cached requests refreshed from the D2H snapshot; b is not cached so its
     # mirror keeps the old value even though the D2H buffer carries one.
-    assert runner.req_states.num_computed_tokens_cpu.tolist()[:4] == [10, 0, 30, 0]
+    assert runner.req_states.num_computed_tokens_np.tolist()[:4] == [10, 0, 30, 0]
     # seq_lens = mirror + scheduled tokens, in batch order.
     assert runner.input_buffers.seq_lens_cpu.tolist() == [3, 13, 1, 0, 0, 0]
 
@@ -121,7 +120,7 @@ def test_update_seq_lens_skip_sync_keeps_mirror_rows():
         runner, scheduler_output, _make_batch_state(runner, scheduler_output, ["a", "b"])
     )
 
-    assert runner.req_states.num_computed_tokens_cpu.tolist() == [0, 0]
+    assert runner.req_states.num_computed_tokens_np.tolist() == [0, 0]
     assert runner.input_buffers.seq_lens_cpu.tolist() == [1, 1]
     runner.num_computed_tokens_event.synchronize.assert_not_called()
 
@@ -151,10 +150,10 @@ def test_update_seq_lens_randomized_expected_values(seed):
     NPUModelRunner._update_seq_lens_cpu(runner, scheduler_output, _make_batch_state(runner, scheduler_output, req_ids))
 
     # Only cached rows are refreshed; every other slot keeps its zero mirror.
-    expected_counts = np.zeros(num_reqs, dtype=np.int32)
+    expected_counts: np.ndarray = np.zeros(num_reqs, dtype=np.int32)
     for req_id in cached:
         expected_counts[mapping[req_id]] = d2h[mapping[req_id]]
-    np.testing.assert_array_equal(runner.req_states.num_computed_tokens_cpu.numpy(), expected_counts)
+    np.testing.assert_array_equal(runner.req_states.num_computed_tokens_np, expected_counts)
 
     expected_seq_lens = np.array(
         [expected_counts[mapping[req_id]] + num_scheduled[req_id] for req_id in req_ids], dtype=np.int32

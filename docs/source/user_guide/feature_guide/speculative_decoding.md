@@ -1,5 +1,7 @@
 # Speculative Decoding Guide
 
+This guide shows how to use Speculative Decoding with vLLM Ascend, covering the speculator-verifier principle, supported methods, sampling and verification settings, configuration parameters, and feature verification; it applies to users deploying LLM inference on Ascend NPUs.
+
 ## Feature Introduction
 
 This guide shows how to use Speculative Decoding with vLLM Ascend. Speculative decoding is a technique which improves inter-token latency in memory-bound LLM inference.
@@ -16,10 +18,11 @@ vLLM Ascend follows upstream vLLM's **speculator-verifier** architecture for spe
 | `method` | Draft source or purpose |
 | --- | --- |
 | [`ngram`](#n-gram) | Prompt n-gram matches on the NPU |
+| [`suffix`](#suffix-decoding) | Matches from request history and completed responses |
 | [`eagle`](#eagle) | A matching EAGLE checkpoint |
 | [`eagle3`](#eagle-3) | A matching EAGLE-3 checkpoint |
 | [`mtp`](#mtp) | Multi-Token Prediction weights built into the target or supplied by a matching assistant checkpoint |
-| [`dflash`](#dflash) | A DFlash, [DFlash2](#dflash2), [LiLiCorr](#lilicorr), or [DSpine](#dspine) checkpoint |
+| [`dflash`](#dflash) | A DFlash, [DFlash2](#dflash2), [LiLiCorr](#lilicorr), [DSpine](#dspine), or [XPress](#xpress) checkpoint |
 | [`dspark`](#dspark) | A matching DSpark checkpoint |
 | [`draft_model`](#standalone-draft-model) | A compatible standalone draft LLM with the same vocabulary size |
 | [`extract_hidden_states`](#hidden-state-extraction) | Target hidden states for draft-model training |
@@ -72,6 +75,148 @@ print(outputs[0].outputs[0].text)
 vllm serve Qwen/Qwen3-1.7B \
   --speculative-config '{"method":"ngram","num_speculative_tokens":3,"prompt_lookup_min":2,"prompt_lookup_max":5}'
 ```
+
+#### Suffix Decoding
+
+This NPU suffix decoding implementation is available only with Model Runner V2.
+It differs from the earlier Model Runner V1 CPU implementation based on Arctic
+Inference and does not require Arctic Inference.
+
+Suffix decoding generates draft tokens by matching repeated token sequences,
+without loading an additional draft model. Like n-gram decoding, it searches
+within a request's prompt and generated output. It can also reuse completed
+responses from other requests and use frequency counts to choose continuations.
+
+The following examples use `Qwen2.5-7B-Instruct` on one NPU. Replace
+`/path/to/Qwen2.5-7B-Instruct` with your local model directory. The examples use
+four draft tokens and a reduced corpus of 65,536 tokens for a small setup.
+
+- Offline inference
+
+    ```python
+    import os
+
+    from vllm import LLM, SamplingParams
+
+
+    if __name__ == "__main__":
+        os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
+
+        llm = LLM(
+            model="/path/to/Qwen2.5-7B-Instruct",
+            tensor_parallel_size=1,
+            max_model_len=2048,
+            max_num_seqs=8,
+            max_num_batched_tokens=1024,
+            gpu_memory_utilization=0.5,
+            enforce_eager=True,
+            enable_prefix_caching=False,
+            speculative_config={
+                "method": "suffix",
+                "num_speculative_tokens": 4,
+                "suffix_decoding_corpus_tokens": 65536,
+            },
+        )
+        sampling_params = SamplingParams(temperature=0, max_tokens=128)
+        prompts = ["Continue the sequence: red blue green red blue green red blue"]
+
+        for output in llm.generate(prompts, sampling_params):
+            print(output.outputs[0].text)
+    ```
+
+- Online inference
+
+    ```shell
+    export ASCEND_RT_VISIBLE_DEVICES=0
+
+    vllm serve /path/to/Qwen2.5-7B-Instruct \
+      --served-model-name qwen \
+      --tensor-parallel-size 1 \
+      --max-model-len 2048 \
+      --max-num-seqs 8 \
+      --max-num-batched-tokens 1024 \
+      --gpu-memory-utilization 0.5 \
+      --no-enable-prefix-caching \
+      --async-scheduling \
+      --enforce-eager \
+      --speculative-config '{"method":"suffix","num_speculative_tokens":4,"suffix_decoding_corpus_tokens":65536}'
+    ```
+
+##### Configuration
+
+Set these options inside `speculative_config`:
+
+- **`num_speculative_tokens`**: Set explicitly. Number of draft slots per request
+  per step; the examples use `4`.
+- **`suffix_decoding_max_tree_depth`**: Default `24`. Maximum suffix match length.
+  A value of `1` uses request history only; corpus matching requires at least `2`.
+- **`suffix_decoding_corpus_tokens`**: Default `1048576`. Token capacity of the
+  shared corpus. Set to `0` to disable cross-request retrieval.
+- **`suffix_decoding_max_cached_requests`**: Default `10000`. Set to `0` to disable
+  the corpus. Positive values do not limit the number of cached requests in this
+  implementation.
+- **`enable_adaptive_verification`**: Default `false`. Supply per-slot acceptance
+  estimates for adaptive verification; see below for requirements.
+
+`suffix_decoding_max_spec_factor` and `suffix_decoding_min_token_prob` are
+upstream deprecated options and have no effect on this implementation.
+For common speculative decoding options, see [Configuration Parameters](#configuration-parameters).
+
+##### How it works
+
+Suffix decoding combines two sources of draft tokens:
+
+1. **Request history:** Search the request's own prompt and generated tokens for
+   the longest matching suffix, up to `suffix_decoding_max_tree_depth` tokens.
+2. **Shared corpus:** Store completed responses, together with up to three
+   preceding prompt tokens, in an NPU-resident ring buffer. Hash indexes based
+   on two-token and four-token contexts locate candidate positions. Matches
+   are extended, and prefix-consistent frequency voting selects continuations.
+
+##### Memory usage
+
+With the default capacity, corpus and index storage consume approximately
+**36 MiB** on the NPU. Suffix decoding also uses dense request token history:
+
+```text
+history bytes = max_num_seqs * max_model_len * 4
+```
+
+Scratch buffers require additional memory. These allocations are separate from
+the KV cache. Reducing `suffix_decoding_corpus_tokens` reduces corpus storage.
+Reducing `max_num_seqs` or `max_model_len` reduces dense history storage.
+Disabling the corpus leaves request-local matching and its history allocation
+in place.
+
+##### Shared corpus and reproducibility
+
+!!! warning "The corpus is shared across requests"
+
+    Completed responses can be used by other requests, including requests with
+    different `cache_salt` values or LoRA adapters. Set
+    `suffix_decoding_corpus_tokens` to `0` where requests must not influence
+    each other's drafting.
+
+A fixed sampling seed alone does not make outputs reproducible with a shared
+corpus or adaptive verification. For reproducible seeded sampling, disable the
+corpus and leave adaptive verification off.
+
+##### Adaptive Verification with Suffix Decoding
+
+Adaptive verification is optional and disabled by default. It learns acceptance
+statistics by draft source, match length and draft position, then supplies
+per-slot confidence estimates to help select the verification budget.
+
+To enable it, add `"enable_adaptive_verification": true` to
+`speculative_config`. It requires full decode graphs and an Ascend target
+attention backend that supports variable query lengths; it cannot be combined
+with the eager examples above without changing the graph configuration.
+
+At higher concurrency, verifying every draft slot can increase compute cost.
+Evaluate latency and throughput with your workload before choosing the draft
+length and enabling adaptive verification. See the
+[upstream adaptive verification guide](https://github.com/vllm-project/vllm/blob/main/docs/features/speculative_decoding/adaptive_verification.md)
+for the general mechanism.
 
 #### EAGLE
 
@@ -177,7 +322,7 @@ vllm serve Qwen/Qwen3.5-4B \
 ```
 
 For a target that uses an assistant, such as Gemma 4, set `model` in the
-speculative config to the matching assistant checkpoint. See the
+`speculative_config` to the matching assistant checkpoint. See the
 [Gemma 4 tutorial](../../tutorials/models/Gemma4.md) for deployment.
 
 !!! note "Single-layer MTP"
@@ -274,6 +419,33 @@ refinement projections in ND format. Fine-grained LM head TP, PCP vocabulary
 weight sharding, QuaRot targets, FP64 Gumbel sampling and batch-sharded draft
 logits are unsupported. The DFlash restrictions on pipeline and context
 parallelism also apply.
+
+##### XPress
+
+To serve Qwen3-8B on Ascend A3, pass the target checkpoint to `vllm serve`
+and the matching Qwen3-8B-XPress-b16 draft checkpoint to `speculative_config.model`.
+Use `"method": "dflash"`. vLLM selects XPress from the draft checkpoint's architecture.
+
+```shell
+vllm serve /path/to/Qwen3-8B \
+  --dtype bfloat16 \
+  --max-model-len 8192 \
+  --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+  --speculative-config '{
+    "method": "dflash",
+    "model": "/path/to/Qwen3-8B-XPress-b16",
+    "num_speculative_tokens": 15,
+    "draft_sample_method": "greedy",
+    "enforce_eager": false,
+    "enable_adaptive_verification": true
+  }'
+```
+
+- **Draft length.** The b16 checkpoint supports 1 to 15 speculative tokens, including shorter settings such as 3 or 7. Slot 0 holds the verified anchor. The draft tokens and anchor must fit the resolved XPress head capacity (`num_speculative_tokens + 1 <= head.block_size`).
+- **Draft sampling.** Set `draft_sample_method` to `greedy`. Draft checkpoints must use the fill-in layout (`sample_from_anchor=false`).
+- **Parallelism.** Prefill context parallelism (PCP) requires upstream vLLM's replicated DFlash draft support, which is unavailable in the vLLM 0.34.0 and 0.35.0 releases. On supported revisions, enable PCP via `--prefill-context-parallel-size` with DCP set to 1 and adaptive verification disabled. Each PCP rank runs a replicated draft eagerly. Fine-grained LM head TP is unsupported. Keep `finegrained_tp_config.lmhead_tensor_parallel_size` at its default of `1`.
+- **Graph mode.** XPress supports full decode ACLGraphs as shown above. Draft capture requires a draft attention backend that supports full graph capture for uniform decode batches.
+- **Adaptive verification.** Set `enable_adaptive_verification` to `true` to let the verifier choose a draft length per request using the final refinement logits. `enable_adaptive_verification` and `use_local_argmax_reduction` cannot both be `true`.
 
 #### DSpark
 
@@ -417,7 +589,7 @@ vllm serve Qwen/Qwen3-8B \
 
 #### Draft Sampling
 
-Draft sampling is greedy by default. For drafters that support probabilistic
+Draft sampling is greedy by default. For draft models that support probabilistic
 sampling, add this to `speculative_config` to sample at the request temperature.
 
 ```json
@@ -459,8 +631,7 @@ vllm serve Qwen/Qwen3-8B \
 
 #### Block Verification
 
-Add this to `speculative_config` to verify draft tokens as a block while
-preserving the target sampling distribution.
+Add this to `speculative_config` to verify draft tokens as a block.
 
 ```json
 {
@@ -499,16 +670,17 @@ vllm serve Qwen/Qwen3-8B \
   }'
 ```
 
-Greedy requests retain greedy verification. Use Block Verification separately
-from Entropy Verify and synthetic rejection sampling.
+Greedy requests retain greedy verification. Block Verification preserves the
+target distribution when Entropy Verify is disabled. Synthetic rejection
+sampling uses a separate verification method.
 
 #### Entropy Verify
 
 Entropy Verify changes the acceptance threshold for
 non-greedy requests to improve throughput.
 
-Keep `rejection_sample_method` at its default, `"standard"`, and add this to
-`additional_config` (`--additional-config` for online serving).
+Set `rejection_sample_method` to `"standard"` (the default) or `"block"` and add
+the following to `additional_config` (`--additional-config` for online serving).
 
 ```json
 {
@@ -567,10 +739,18 @@ vllm serve Qwen/Qwen3-8B \
 The threshold per position is `min(exp(-entropy * posterior_alpha), posterior_threshold)`,
 using entropy computed after request sampling settings.
 
+To combine the two features, change `"rejection_sample_method": "standard"` to
+`"rejection_sample_method": "block"` in either example above. Each draft
+prefix uses the entropy at its last position. Rejected tokens still use
+block verification's recovery distribution.
+
 !!! warning
 
-    Changing the acceptance threshold can change generated tokens. Evaluate
-    output quality on your workload before using Entropy Verify in production.
+    Entropy Verify can change the sampling distribution in both standard and
+    block verification. Increasing `posterior_alpha` can lower the acceptance
+    threshold for high-entropy tokens. This may improve throughput but reduce
+    output quality. Evaluate both on your workload before using Entropy Verify
+    in production.
 
 #### Synthetic Rejection Sampling
 
@@ -763,7 +943,6 @@ vllm serve Qwen/Qwen3.6-35B-A3B \
   --dtype bfloat16 \
   --max-model-len 4096 \
   --no-enable-prefix-caching \
-  --mamba-cache-mode none \
   --mamba-ssm-cache-dtype float32 \
   --use-replayssm \
   --speculative-config '{"method":"mtp","num_speculative_tokens":4}'
@@ -840,7 +1019,7 @@ curl -fsS http://127.0.0.1:8000/metrics | grep '^vllm:spec_decode_num_draft_toke
 An increase in the counter confirms that speculative decoding generated draft tokens.
 See [vLLM's Prometheus metrics for speculative decoding](https://docs.vllm.ai/en/latest/features/speculative_decoding/acceptance_metrics/#relationship-to-prometheus-metrics).
 
-## Configuration Parameters
+## Configuration Parameters {: #configuration-parameters}
 
 | Parameter | Type | Default | Required | Allowed values and meaning |
 | --- | --- | --- | --- | --- |

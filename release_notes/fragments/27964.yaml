@@ -1,0 +1,9 @@
+pr: 27964
+entries:
+  - category: documentation
+    model: Qwen4-35B-A3B
+    hardware: [A2, A3]
+    text: >-
+      Added the Qwen4-35B-A3B-w4a8 checkpoint (quantized, experimental; MTP
+      unquantized) to the Qwen4-35B-A3B tutorial and switched the A2 series
+      deployment examples from Qwen4-35B-A3B-w4a8-mtp to Qwen4-35B-A3B-w4a8.

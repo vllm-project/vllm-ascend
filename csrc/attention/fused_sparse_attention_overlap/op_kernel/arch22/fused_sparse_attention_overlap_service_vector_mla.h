@@ -3912,6 +3912,13 @@ __aicore__ inline void FusedSparseAttentionOverlapVectorService<FusedSparseAtten
             pipe_barrier(PIPE_ALL);
         }
 
+        // Zero-valid-KV rows have dSum == 0 and accUb == 0; guard the
+        // denominator so the merged row is 0 instead of 0 / 0 = NaN.
+        LocalTensor<uint8_t> cmpMaskUb = wTmp.template ReinterpretCast<uint8_t>();
+        CompareScalar(cmpMaskUb, dSum, ConstInfo::FLOAT_ZERO, CMPMODE::NE, lseLen);
+        pipe_barrier(PIPE_V);
+        Select(dSum, cmpMaskUb, dSum, static_cast<T>(1.0f), SELMODE::VSEL_TENSOR_SCALAR_MODE, lseLen);
+        pipe_barrier(PIPE_V);
         RowDivs(partUb, accUb, dSum, rows, hd, hd);
         pipe_barrier(PIPE_V);
         if constexpr (IsSameType<OUT_T, bfloat16_t>::value) {

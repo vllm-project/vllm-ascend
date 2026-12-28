@@ -28,6 +28,7 @@ def _impl(manager_block_size, capacity, quant=True):
         W_UV=torch.empty(1),
         kv_a_layernorm=SimpleNamespace(weight=torch.ones(mla_v1.FLASHMLA_V_DIM), variance_epsilon=1e-5),
         _validate_mla_cache_layout=MagicMock(),
+        _should_use_strided_kv_writer=MagicMock(return_value=False),
         vllm_config=SimpleNamespace(
             scheduler_config=SimpleNamespace(max_num_batched_tokens=capacity),
             cache_config=SimpleNamespace(block_size=manager_block_size),

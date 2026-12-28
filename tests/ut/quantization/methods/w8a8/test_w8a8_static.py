@@ -129,7 +129,6 @@ class TestAscendW8A8LinearMethod(TestBase):
         torch.testing.assert_close(layer.weight_scale.data, torch.full((128,), 0.25))
         self.assertEqual(layer.weight_offset.data.shape, (128,))
         mock_npu_format_cast.assert_called_once()
-        self.assertTrue(isinstance(layer.deq_scale, MagicMock))
 
     @patch("vllm_ascend.utils.get_ascend_config")
     @patch("torch_npu.npu_format_cast")
@@ -157,7 +156,6 @@ class TestAscendW8A8LinearMethod(TestBase):
         self.assertEqual(layer.weight_scale.data.shape, (128,))
         self.assertEqual(layer.weight_offset.data.shape, (128,))
         mock_npu_format_cast.assert_called_once()
-        self.assertFalse(isinstance(layer.deq_scale, MagicMock))
 
     @patch("vllm_ascend.quantization.methods.w8a8.w8a8_static.maybe_trans_nz", side_effect=identity)
     def test_recover_modelslim_weight_scale_without_checkpoint_tensor(self, _mock_trans_nz):

@@ -137,10 +137,6 @@ static aclnnStatus CheckDtype(ChunkGatedDeltaRuleFwdHVllmParams params)
     auto gateDtype = params.gOptional != nullptr ? params.gOptional->GetDataType() : params.gkOptional->GetDataType();
     CHECK_COND(gateDtype == DataType::DT_FLOAT || gateDtype == inputDtype,
                ACLNN_ERR_PARAM_INVALID, "g/gk dtype must be float32 or match k dtype.");
-    if (params.gOptional != nullptr && params.gkOptional != nullptr) {
-        CHECK_COND(params.gOptional->GetDataType() == params.gkOptional->GetDataType(),
-                   ACLNN_ERR_PARAM_INVALID, "g and gk must have the same dtype when both are provided.");
-    }
     if (params.outputFinalState) {
         CHECK_COND(params.finalStateOut != nullptr, ACLNN_ERR_PARAM_NULLPTR,
                    "finalStateOut must be provided when outputFinalState is true.");

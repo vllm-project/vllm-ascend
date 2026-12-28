@@ -16,7 +16,11 @@ The subclass retains upstream history allocation and lifecycle. Its hash
 launch is split into request search and hashing for the Ascend compiler.
 """
 
+from itertools import product
+from typing import Any
+
 import torch
+from vllm.model_executor.warmup.jit_warmup_triton_helper import TritonWarmupTensor
 
 # Upstream #56741 normalized the V4.1 model package name.
 from vllm.models.deepseek_v41.common.engram import (
@@ -25,6 +29,43 @@ from vllm.models.deepseek_v41.common.engram import (
     NgramHashState,
 )
 from vllm.triton_utils import triton
+
+from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
+from vllm_ascend.ops.triton.engram_hash import _engram_req_index_kernel, _hash_ids_kernel
+
+_HASH_BLOCK_TOKENS = 32
+
+
+class _EngramJitKernel(AscendTritonJitKernel[tuple[tuple[str, Any], ...]]):
+    """Compile the same launch arguments used by Engram forward."""
+
+    def __init__(self, kernel):
+        self.kernel = kernel
+        super().__init__()
+
+    def get_warmup_keys(self, cases):
+        return [tuple(launch_args.items()) for launch_args in cases]
+
+    def warmup_inputs(self, compile_key):
+        return {"launch_args": dict(compile_key)}
+
+    def __call__(self, launch_args, grid=(1,)):
+        return self.launch((grid, launch_args), {})
+
+
+_REQUEST_INDEX = _EngramJitKernel(_engram_req_index_kernel)
+_HASH_IDS = _EngramJitKernel(_hash_ids_kernel)
+
+
+def _request_index_args(query_start_loc, req_ids, num_tokens):
+    return dict(
+        query_start_loc=query_start_loc,
+        req_ids=req_ids,
+        num_tokens=num_tokens,
+        num_query_rows=query_start_loc.shape[0] - 1,
+        query_stride=query_start_loc.stride(0),
+        BLOCK_T=_HASH_BLOCK_TOKENS,
+    )
 
 
 class AscendEngramSlotCache:
@@ -61,11 +102,25 @@ def engram_dead_mask(
     return (token_ids == image_token_id) | (token_ids == image_pad_token_id)
 
 
-def create_engram_hash_state(vllm_config, config, swa_cache_layer) -> NgramHashState:
+def create_engram_hash_state(
+    vllm_config,
+    config,
+    swa_cache_layer,
+    *,
+    row_sharded: bool,
+    layer_first: bool,
+) -> NgramHashState:
     """Bind the upstream hash state to the Ascend SWA cache."""
     layout = EngramLayout.from_config(config)
     assert layout is not None, "Engram hash state needs at least one Engram layer"
-    return AscendNgramHashState(vllm_config, layout, AscendEngramSlotCache(swa_cache_layer))
+    state = AscendNgramHashState(vllm_config, layout, AscendEngramSlotCache(swa_cache_layer))
+    state.register_hash_warmup(
+        image_token_id=config.image_token_id,
+        image_pad_token_id=getattr(config, "image_pad_token_id", config.image_token_id + 1),
+        row_sharded=row_sharded,
+        layer_first=layer_first,
+    )
+    return state
 
 
 class AscendNgramHashState(NgramHashState):
@@ -87,59 +142,143 @@ class AscendNgramHashState(NgramHashState):
         input_ids: torch.Tensor,
         positions: torch.Tensor,
         query_start_loc: torch.Tensor,
-        dead_mask: torch.Tensor,
+        dead_mask: torch.Tensor | None,
         lookback_token_ids: torch.Tensor,
-        lookback_dead_mask: torch.Tensor,
+        lookback_dead_mask: torch.Tensor | None,
         slot_mapping: torch.Tensor | None = None,
         block_table: torch.Tensor | None = None,
+        *,
+        image_token_id: int = -1,
+        image_pad_token_id: int = -1,
+        valid_token_count: torch.Tensor | None = None,
+        mask_out: torch.Tensor | None = None,
+        blocked_mask: bool = False,
+        layer_first: bool = False,
     ) -> torch.Tensor:
-        """Compute [tokens, layers, hash columns] int32 n-gram hashes.
+        """Compute [tokens, layers, hash columns] (or layer-first) int32 hashes.
 
-        History comes from the current chunk, then the runner's lookback
-        window, then the optional V1 slot cache.
+        When ``dead_mask`` is None, image-sentinel and valid-token masking plus
+        keep-mask emission are fused into ``_hash_ids_kernel``.
         """
         cache = self._cache if self.use_slot_cache else None
         num_tokens = input_ids.shape[0]
         num_layers, max_ngram = self.multipliers.shape
         num_heads = self.primes.shape[-1]
-        output = input_ids.new_empty((num_tokens, num_layers, (max_ngram - 1) * num_heads), dtype=torch.int32)
+        num_cols = (max_ngram - 1) * num_heads
+        out_shape = (num_layers, num_tokens, num_cols) if layer_first else (num_tokens, num_layers, num_cols)
+        output = input_ids.new_empty(out_shape, dtype=torch.int32)
         if num_tokens == 0:
             return output
         # Ascend needs the request search out of the hash body (E3); one launch
         # still covers every layer.
         req_ids = input_ids.new_empty(num_tokens, dtype=torch.int32)
-        from vllm_ascend.ops.triton.engram_hash import _engram_req_index_kernel
-
-        _engram_req_index_kernel[(triton.cdiv(num_tokens, 32),)](
-            query_start_loc,
-            req_ids,
-            num_tokens,
-            query_start_loc.numel() - 1,
-            query_start_loc.stride(0),
-            BLOCK_T=32,
+        grid = triton.cdiv(num_tokens, _HASH_BLOCK_TOKENS)
+        _REQUEST_INDEX(_request_index_args(query_start_loc, req_ids, num_tokens), (grid,))
+        _HASH_IDS(
+            self._hash_launch_args(
+                input_ids,
+                positions,
+                query_start_loc,
+                dead_mask,
+                lookback_token_ids,
+                lookback_dead_mask,
+                req_ids,
+                output,
+                cache=cache,
+                block_table=block_table,
+                image_token_id=image_token_id,
+                image_pad_token_id=image_pad_token_id,
+                valid_token_count=valid_token_count,
+                mask_out=mask_out,
+                blocked_mask=blocked_mask,
+                layer_first=layer_first,
+            ),
+            (grid, num_layers),
         )
-        from vllm_ascend.ops.triton.engram_hash import _hash_ids_kernel
+        return output
 
-        _hash_ids_kernel[(triton.cdiv(num_tokens, 32), num_layers)](
-            input_ids,
-            self.token_map,
-            dead_mask,
-            positions,
-            block_table,
-            query_start_loc,
-            req_ids,
-            self.multipliers,
-            self.primes,
-            self.offsets,
-            cache,
-            lookback_token_ids,
-            lookback_dead_mask,
-            output,
-            num_tokens,
-            cache.shape[0] if cache is not None else 0,
-            self.pad_id,
+    def register_hash_warmup(
+        self, *, image_token_id: int, image_pad_token_id: int, row_sharded: bool, layer_first: bool
+    ) -> None:
+        # MRV2 uses contiguous input and lookback buffers. Token and request
+        # counts are dynamic, but masking and the output layout specialize.
+        i32 = TritonWarmupTensor(torch.int32)
+        i64 = TritonWarmupTensor(torch.int64)
+        boolean = TritonWarmupTensor(torch.bool)
+        query = TritonWarmupTensor(torch.int32, shape=(2,))
+        lookback = TritonWarmupTensor(torch.int32, shape=(1, self.lookback_depth))
+        lookback_mask = TritonWarmupTensor(torch.bool, shape=lookback.shape)
+
+        _REQUEST_INDEX.register_warmup((_request_index_args(query, i32, 1),))
+        cases = [self._hash_launch_args(i32, i64, query, boolean, lookback, lookback_mask, i32, i32)]
+        if row_sharded:
+            # FULL capture uses an extra count pointer. The packed gate
+            # consumes the blocked mask, and the ordinary gate the active mask.
+            for has_valid_count, blocked_mask in product((False, True), repeat=2):
+                cases.append(
+                    self._hash_launch_args(
+                        i32,
+                        i64,
+                        query,
+                        None,
+                        lookback,
+                        None,
+                        i32,
+                        i32,
+                        image_token_id=image_token_id,
+                        image_pad_token_id=image_pad_token_id,
+                        valid_token_count=i32 if has_valid_count else None,
+                        mask_out=boolean,
+                        blocked_mask=blocked_mask,
+                        layer_first=layer_first,
+                    )
+                )
+        _HASH_IDS.register_warmup(tuple(cases))
+
+    def _hash_launch_args(
+        self,
+        input_ids,
+        positions,
+        query_start_loc,
+        dead_mask,
+        lookback_token_ids,
+        lookback_dead_mask,
+        req_ids,
+        output,
+        *,
+        cache=None,
+        block_table=None,
+        image_token_id=-1,
+        image_pad_token_id=-1,
+        valid_token_count=None,
+        mask_out=None,
+        blocked_mask=False,
+        layer_first=False,
+    ):
+        num_heads = self.primes.shape[-1]
+        # Compile-only inputs need pointer dtypes, while forward uses the
+        # actual buffers owned by this hash state.
+        warming = isinstance(input_ids, TritonWarmupTensor)
+        return dict(
+            input_ids=input_ids,
+            token_map=TritonWarmupTensor(self.token_map.dtype) if warming else self.token_map,
+            dead_mask=dead_mask,
+            positions=positions,
+            block_table=block_table,
+            query_start_loc=query_start_loc,
+            req_ids=req_ids,
+            multipliers=TritonWarmupTensor(self.multipliers.dtype) if warming else self.multipliers,
+            primes=TritonWarmupTensor(self.primes.dtype) if warming else self.primes,
+            offsets=TritonWarmupTensor(self.offsets.dtype) if warming else self.offsets,
+            cache=cache,
+            lookback_token_ids=lookback_token_ids,
+            lookback_dead_mask=lookback_dead_mask,
+            output=output,
+            num_tokens=input_ids.shape[0],
+            num_slots=cache.shape[0] if cache is not None else 0,
+            pad_id=self.pad_id,
             input_stride=input_ids.stride(0),
-            mask_stride=dead_mask.stride(0),
+            mask_stride=0 if dead_mask is None else dead_mask.stride(0),
             position_stride=positions.stride(0),
             table_stride=block_table.stride(0) if block_table is not None else 0,
             table_col_stride=block_table.stride(1) if block_table is not None else 0,
@@ -147,16 +286,24 @@ class AscendNgramHashState(NgramHashState):
             num_table_rows=block_table.shape[0] if block_table is not None else 0,
             max_blocks=block_table.shape[1] if block_table is not None else 0,
             cache_block_size=self.block_size,
-            MAX_NGRAM=max_ngram,
+            MAX_NGRAM=self.multipliers.shape[-1],
             num_heads=num_heads,
-            BLOCK_T=32,
+            BLOCK_T=_HASH_BLOCK_TOKENS,
             BLOCK_H=triton.next_power_of_2(num_heads),
             dead_id=DEAD_ID,
             lookback_depth=lookback_token_ids.shape[1],
             lookback_row_stride=lookback_token_ids.stride(0),
             lookback_col_stride=lookback_token_ids.stride(1),
-            lookback_mask_row_stride=lookback_dead_mask.stride(0),
-            lookback_mask_col_stride=lookback_dead_mask.stride(1),
+            lookback_mask_row_stride=0 if lookback_dead_mask is None else lookback_dead_mask.stride(0),
+            lookback_mask_col_stride=0 if lookback_dead_mask is None else lookback_dead_mask.stride(1),
+            valid_token_count_ptr=valid_token_count,
+            mask_out=mask_out,
+            image_token_id=image_token_id,
+            image_pad_token_id=image_pad_token_id,
+            FUSED_DEAD_MASK=dead_mask is None,
+            HAS_VALID_COUNT=valid_token_count is not None,
+            WRITE_MASK=mask_out is not None,
+            BLOCKED_MASK=blocked_mask,
+            LAYER_FIRST=layer_first,
             num_warps=4,
         )
-        return output

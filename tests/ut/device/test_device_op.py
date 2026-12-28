@@ -13,6 +13,51 @@ from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 
 
+@pytest.mark.parametrize("registered", [True, False])
+@pytest.mark.parametrize("adapter", [BaseDeviceAdaptor, Ascend310PDeviceAdaptor])
+def test_megamhc_custom_op_availability(registered, adapter, monkeypatch):
+    monkeypatch.setattr(BaseDeviceAdaptor, "_hc_post_pre_norm", None)
+    enabled = registered and adapter is BaseDeviceAdaptor
+    ops = SimpleNamespace()
+    x = torch.empty(1, 5120, dtype=torch.bfloat16)
+    residual = x[:, None].expand(-1, 4, -1)
+    op = mock.Mock(return_value=(x, None, residual, None, None, None))
+    if registered:
+        ops.npu_hc_post_pre_norm = op
+    hc_post = mock.Mock(return_value=residual)
+    with (
+        mock.patch.object(torch.ops, "_C_ascend", ops),
+        mock.patch("vllm_ascend.utils.enable_custom_op", return_value=True) as enable,
+    ):
+        args = (
+            x,
+            residual,
+            SimpleNamespace(post=None, comb=None, pre=None),
+            None,
+            None,
+            None,
+            SimpleNamespace(weight=x[0], variance_epsilon=1e-6),
+            1e-6,
+            1e-6,
+            3,
+        )
+        outputs, fp32, packed_qkv = adapter.megamhc(*args, hc_post=hc_post)
+        # A missing registration must not prevent a later call from finding the op.
+        ops.npu_hc_post_pre_norm = op
+        adapter.megamhc(*args, hc_post=hc_post)
+        if adapter is Ascend310PDeviceAdaptor:
+            enable.assert_not_called()
+        else:
+            assert enable.call_count == (1 if registered else 2)
+    updated, hidden, _, _, _ = outputs
+    assert updated is residual
+    assert fp32 is None and packed_qkv is None
+    assert (hidden is x) == enabled
+    expected_calls = (1 + int(registered)) if adapter is BaseDeviceAdaptor else 0
+    assert op.call_count == expected_calls
+    assert hc_post.call_count == 2 - expected_calls
+
+
 @pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
 @pytest.mark.parametrize("shape", [(2, 8), (2, 3, 8), (2, 1, 3, 8)])
 @pytest.mark.parametrize("inverse", [False, True])
@@ -368,9 +413,9 @@ def test_a5_forward_unpacks_cache_without_indexer(compress_ratio):
     compressed, swa, state = (torch.empty(0) for _ in range(3))
     layer = SimpleNamespace(
         compress_ratio=compress_ratio,
-        swa_cache_layer=SimpleNamespace(kv_cache=[swa]),
-        compressor=SimpleNamespace(state_cache=SimpleNamespace(kv_cache=[state])),
-        dsa_attn=SimpleNamespace(kv_cache=[compressed]),
+        swa_cache_layer=SimpleNamespace(kv_cache=(swa,)),
+        compressor=SimpleNamespace(state_cache=SimpleNamespace(kv_cache=(state,))),
+        dsa_attn=SimpleNamespace(kv_cache=(compressed,)),
     )
     with mock.patch(
         "vllm_ascend.device.hardware_profile._CURRENT_HARDWARE_PROFILE",
@@ -397,12 +442,12 @@ def test_a5_indexer_reconstructs_combined_cache_from_shared_components():
     state = torch.empty(0)
     layer = SimpleNamespace(
         compress_ratio=4,
-        swa_cache_layer=SimpleNamespace(kv_cache=[torch.empty(0)]),
-        compressor=SimpleNamespace(state_cache=SimpleNamespace(kv_cache=[torch.empty(0)])),
-        dsa_attn=SimpleNamespace(kv_cache=[torch.empty(0)]),
+        swa_cache_layer=SimpleNamespace(kv_cache=(torch.empty(0),)),
+        compressor=SimpleNamespace(state_cache=SimpleNamespace(kv_cache=(torch.empty(0),))),
+        dsa_attn=SimpleNamespace(kv_cache=(torch.empty(0),)),
         indexer=SimpleNamespace(
-            compressor=SimpleNamespace(state_cache=SimpleNamespace(kv_cache=[state])),
-            k_cache=SimpleNamespace(kv_cache=[data, scales]),
+            compressor=SimpleNamespace(state_cache=SimpleNamespace(kv_cache=(state,))),
+            k_cache=SimpleNamespace(kv_cache=(data, scales)),
         ),
     )
     with mock.patch(

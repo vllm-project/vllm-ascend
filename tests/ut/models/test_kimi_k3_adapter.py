@@ -102,6 +102,16 @@ def test_kimi_moe_constructs_routed_gmm_projections(monkeypatch, use_latent_moe)
         output_transform.assert_not_called()
 
 
+def test_kimi_routed_overlap_uses_the_quantization_scheme_hook():
+    activation = torch.empty(3, 8, dtype=torch.bfloat16)
+    prepared = object()
+    scheme = SimpleNamespace(prepare_input_for_overlap=MagicMock(return_value=prepared))
+    projection = SimpleNamespace(quant_method=SimpleNamespace(quant_method=scheme))
+
+    assert kimi_k3.AscendKimiK3RoutedLinear.prepare_moe_overlap_input(projection, activation) is prepared
+    scheme.prepare_input_for_overlap.assert_called_once_with(projection, activation)
+
+
 @pytest.mark.parametrize("runtime_mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE])
 @pytest.mark.parametrize("capturing", [False, True])
 @pytest.mark.parametrize("nz_layout", [False, True])
@@ -684,6 +694,7 @@ def test_kimi_model_allocates_attention_residual_after_sp_shard(monkeypatch):
     model = AscendKimiLinearModel.__new__(AscendKimiLinearModel)
     nn.Module.__init__(model)
     model.config = SimpleNamespace(attn_res_block_size=12)
+    model._can_defer_shared_add = False
     model.start_layer = 0
     model.end_layer = 1
     layer = RecordingLayer()
@@ -767,6 +778,7 @@ def test_kimi_model_selects_materialized_or_raw_dspark_aux_stream(monkeypatch):
     model = AscendKimiLinearModel.__new__(AscendKimiLinearModel)
     nn.Module.__init__(model)
     model.config = SimpleNamespace(attn_res_block_size=1)
+    model._can_defer_shared_add = False
     model.start_layer = 0
     model.end_layer = 2
     model.layers = nn.ModuleList([RecordingLayer(0), RecordingLayer(1)])

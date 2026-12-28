@@ -1,6 +1,6 @@
 # vLLM Ascend Plugin documents
 
-Live doc: <https://docs.vllm.ai/projects/ascend>
+Live doc: [vLLM Ascend](https://docs.vllm.ai/projects/ascend)
 
 ## Build the docs
 

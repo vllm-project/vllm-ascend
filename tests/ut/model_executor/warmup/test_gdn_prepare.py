@@ -11,7 +11,6 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 from vllm.config.compilation import CUDAGraphMode
-from vllm.model_executor.layers.mamba import mamba_mixer2
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention
 from vllm.model_executor.warmup.jit_warmup_triton_helper import TritonWarmupTensor
 from vllm.v1.kv_cache_interface import MambaSpec
@@ -22,6 +21,7 @@ from vllm_ascend.attention import gdn_attn_builder as builders
 from vllm_ascend.attention.gdn_recoverssm_metadata import AscendGDNRecoverSSMMetadataBuilder
 from vllm_ascend.ops import head_parallel
 from vllm_ascend.ops.triton.fla import fused_gdn_prepare as ops
+from vllm_ascend.ops.triton.qwen4_exp import fused_gdn_prepare as packed_ops
 
 kw = importlib.import_module("vllm_ascend.model_executor.warmup.kernel_warmup")
 
@@ -33,6 +33,7 @@ def layer(tp=2, maximum=4096, dtype=torch.bfloat16, ba_dtype=None):
     config.cache_config = SimpleNamespace(enable_prefix_caching=False, mamba_cache_mode="none", use_replayssm=False)
     config.num_hash_lookahead_tokens = 0
     config.num_speculative_tokens = 0
+    config.num_spec_tokens_for_verification = 0
     config.additional_config = None
     config.parallel_config.prefill_context_parallel_size = 1
     config.parallel_config.decode_context_parallel_size = 1
@@ -295,8 +296,46 @@ def assert_compile_metadata_matches_runtime_launches(owner, keys, tokens_to_chec
         assert launch["num_tokens"] == tokens
 
 
-@pytest.mark.parametrize("tp,pcp,model_type", [(1, 2, "qwen4_exp"), (2, 4, "qwen4_exp_text")])
-def test_qwen4_pcp_registers_final_layout_and_matches_runtime_launches(tp, pcp, model_type, monkeypatch):
+def test_builder_registers_packed_prepare_for_opted_in_layer():
+    model = layer()
+    model.use_packed_gdn = True
+    worker, registry = worker_for_layers(model)
+    with (
+        patch.object(ops, "register_gdn_prepare_warmup") as shared_register,
+        patch.object(packed_ops, "register_packed_gdn_prepare_warmup") as packed_register,
+        registry.activate(),
+    ):
+        build_metadata(worker.vllm_config, ["0"])
+    packed_register.assert_called_once_with(descriptor())
+    shared_register.assert_not_called()
+
+
+@pytest.mark.parametrize("max_tokens", [31, 32, 3584])
+def test_packed_prepare_warmup_uses_runtime_kernel(monkeypatch, max_tokens):
+    owner = packed_ops.PackedGdnPrepareKernel()
+    kernel = Mock()
+    monkeypatch.setattr(owner, "kernel", kernel)
+    monkeypatch.setattr(packed_ops, "init_device_properties_triton", Mock())
+    monkeypatch.setattr(packed_ops, "get_vectorcore_num", lambda: 48)
+    keys = owner.get_warmup_keys(
+        ops.GdnPrepareWarmupDescriptor(5120, 24, 128, torch.bfloat16, torch.float32, max_tokens)
+    )
+    assert len(keys) == 1
+    with patch.object(torch, "empty", side_effect=AssertionError("warmup must not allocate payloads")):
+        for key in keys:
+            owner.compile(key)
+    kernel.warmup.assert_called_once()
+    assert kernel.warmup.call_args.kwargs["grid"] == (5,)
+    assert kernel.warmup.call_args.args[6:] == (1, 5, 8192, 48, 5120, 24, 3072, 5, 8, 1024)
+
+
+@pytest.mark.parametrize(
+    "tp,pcp,tp_rank,pcp_rank,head_rank,model_type",
+    [(1, 2, 0, 1, 1, "qwen4_exp"), (2, 4, 1, 0, 4, "qwen4_exp_text")],
+)
+def test_qwen4_pcp_registers_final_layout_and_matches_runtime_launches(
+    tp, pcp, tp_rank, pcp_rank, head_rank, model_type, monkeypatch
+):
     model = layer(tp=tp, maximum=4096)
     model.vllm_config.model_config.hf_text_config.model_type = model_type
     parallel = model.vllm_config.parallel_config
@@ -314,25 +353,34 @@ def test_qwen4_pcp_registers_final_layout_and_matches_runtime_launches(tp, pcp, 
     owner = ops.GdnPrepareKernel()
     worker, registry = worker_for_layers(model)
 
+    tp_group = SimpleNamespace(world_size=tp, rank_in_group=tp_rank)
+    pcp_group = SimpleNamespace(world_size=pcp, rank_in_group=pcp_rank)
+
     def projection(*args, **kwargs):
         return SimpleNamespace(
             weight=SimpleNamespace(data=torch.empty(1, 1)),
             params_dtype=torch.bfloat16,
-            pcp_group=SimpleNamespace(world_size=pcp),
+            pcp_group=pcp_group,
         )
 
-    monkeypatch.setattr(head_parallel, "get_head_parallel_size", lambda _: tp * pcp)
-    monkeypatch.setattr(head_parallel, "get_head_parallel_rank", lambda: 0)
+    monkeypatch.setattr(head_parallel, "get_tp_group", lambda: tp_group)
+    monkeypatch.setattr(head_parallel, "get_pcp_group", lambda: pcp_group)
     for name in ("HeadParallelColumnLinear", "HeadParallelMergedColumnLinear", "HeadParallelRowLinear"):
         monkeypatch.setattr(head_parallel, name, projection)
-    monkeypatch.setattr(mamba_mixer2, "mamba_v2_sharded_weight_loader", lambda *args: Mock())
     monkeypatch.setattr(gdn, "initialize_packed_conv_weight", Mock())
     monkeypatch.setattr(ops, "_GDN_PREPARE_KERNEL", owner)
-    monkeypatch.setattr("vllm_ascend.ops.recurrent_pcp.get_pcp_group", lambda: SimpleNamespace(rank_in_group=0))
+    monkeypatch.setattr("vllm_ascend.ops.recurrent_pcp.get_pcp_group", lambda: pcp_group)
     with registry.activate():
         assert len(registry) == 0
         gdn.shard_gdn_heads_over_pcp(model, parallel)
         assert len(registry) == 0
+    assert model.tp_size == tp * pcp
+    assert model.tp_rank == head_rank
+    checkpoint = torch.arange(model.num_v_heads, dtype=torch.float32)
+    for param, weight in ((model.dt_bias, checkpoint), (model.A_log, checkpoint[:, None])):
+        param.weight_loader(param, weight)
+        torch.testing.assert_close(param, checkpoint.chunk(tp * pcp)[head_rank])
+
     # KV-cache initialization constructs the PCP builder after model loading.
     with registry.activate():
         build_metadata(worker.vllm_config, ["0"], builders.AscendGDNPCPMetadataBuilder)
