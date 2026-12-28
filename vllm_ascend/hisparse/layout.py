@@ -62,8 +62,11 @@ class HiSparseLayout:
     _align_c8_to_qsfa_tile = False
     _strip_mamba_padding = False
 
+    def __init__(self, configs: Mapping[str, KVCacheLayerConfig] | None = None):
+        self.configs = configs or {}
+
     @classmethod
-    def matches(cls, specs: Collection[KVCacheSpec]) -> bool:
+    def matches(cls, specs: Collection[KVCacheSpec], configs: Mapping[str, KVCacheLayerConfig] | None = None) -> bool:
         return True
 
     def adapt_groups(self, vllm_config, groups):
@@ -147,8 +150,12 @@ class HiSparseLayout:
 class Glm54HiSparseLayout(HiSparseLayout):
     """Plan GLM-5.4 window groups and retain the history needed by PD consumers."""
 
-    def __init__(self, window_names: set[str]):
-        self.window_names = window_names
+    @classmethod
+    def matches(cls, specs: Collection[KVCacheSpec], configs: Mapping[str, KVCacheLayerConfig] | None = None) -> bool:
+        return any(isinstance(config, Glm54WindowLayerConfig) for config in (configs or {}).values())
+
+    def _is_window_layer(self, name: str) -> bool:
+        return isinstance(self.configs.get(name), Glm54WindowLayerConfig)
 
     def finalize_specs(self, vllm_config, aligned_specs):
         # Core excludes the Indexer when sizing its spread-pages candidate.
@@ -166,7 +173,7 @@ class Glm54HiSparseLayout(HiSparseLayout):
         result = aligned_specs.copy()
         for name, spec in aligned_specs.items():
             if (
-                name in self.window_names
+                self._is_window_layer(name)
                 and isinstance(spec, AscendMLAAttentionSpec)
                 and spec.uses_packed_sfa_main_cache
             ):
@@ -176,8 +183,8 @@ class Glm54HiSparseLayout(HiSparseLayout):
 
     def adapt_groups(self, vllm_config, groups):
         def is_window(group):
-            return issubclass(group.manager_cls, SlidingWindowManager) and self.window_names.issuperset(
-                group.layer_names
+            return issubclass(group.manager_cls, SlidingWindowManager) and all(
+                self._is_window_layer(name) for name in group.layer_names
             )
 
         device_bytes = max(
@@ -260,7 +267,7 @@ class HybridSFAHiSparseLayout(HiSparseLayout):
         return isinstance(spec, MLAAttentionSpec) and spec.cache_role is SparseCacheRole.SPARSE
 
     @classmethod
-    def matches(cls, specs: Collection[KVCacheSpec]) -> bool:
+    def matches(cls, specs: Collection[KVCacheSpec], configs: Mapping[str, KVCacheLayerConfig] | None = None) -> bool:
         return (
             any(cls._is_native_indexer(spec) for spec in specs)
             and any(isinstance(spec, MambaSpec) for spec in specs)
@@ -374,7 +381,7 @@ class PooledSFAHiSparseLayout(HiSparseLayout):
     _strip_mamba_padding = True
 
     @classmethod
-    def matches(cls, specs: Collection[KVCacheSpec]) -> bool:
+    def matches(cls, specs: Collection[KVCacheSpec], configs: Mapping[str, KVCacheLayerConfig] | None = None) -> bool:
         return any(is_pooled_hisparse_indexer(spec) for spec in specs)
 
     def make_groups(
@@ -462,12 +469,9 @@ class PooledSFAHiSparseLayout(HiSparseLayout):
 def get_hisparse_layout(
     specs: Collection[KVCacheSpec], configs: Mapping[str, KVCacheLayerConfig] | None = None
 ) -> HiSparseLayout:
-    for layout_cls in (PooledSFAHiSparseLayout, HybridSFAHiSparseLayout):
-        if layout_cls.matches(specs):
-            return layout_cls()
-    windows = {name for name, config in (configs or {}).items() if isinstance(config, Glm54WindowLayerConfig)}
-    if windows:
-        return Glm54HiSparseLayout(windows)
+    for layout_cls in (PooledSFAHiSparseLayout, HybridSFAHiSparseLayout, Glm54HiSparseLayout):
+        if layout_cls.matches(specs, configs):
+            return layout_cls(configs)
     return HiSparseLayout()
 
 

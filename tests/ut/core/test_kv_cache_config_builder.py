@@ -787,6 +787,8 @@ def test_glm54_pd_expands_window_retention_without_changing_page_layout(mode):
         )
         for i in range(capacity + 1)
     }
+    assert not Glm54HiSparseLayout.matches([spec, expanded])
+    assert Glm54HiSparseLayout.matches([spec, expanded], windows)
     planner = get_hisparse_layout([spec, expanded], windows)
     assert isinstance(planner, Glm54HiSparseLayout)
     groups = [
