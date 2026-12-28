@@ -15,7 +15,6 @@ Public host interfaces, including optional defaults and keyword-only controls:
 ```text
 prepare_paged_indexpool_selection(visible, max_groups, *, quantized, num_heads=16, head_dim=INDEX_DIM, ratio=RATIO, budget=BUDGET, fuse_postprocess=False)
 select_pages(query, weights, pages, table, visible, max_groups, *, scales=None, selection_state=None, ratio=RATIO, budget=BUDGET, fuse_postprocess=False)
-select_partial_prefill_pool(query, weights, keys, positions, ratio, budget)
 paged_indexer_lengths(visible)
 paged_indexer_candidates(groups, visible, max_groups)
 ```

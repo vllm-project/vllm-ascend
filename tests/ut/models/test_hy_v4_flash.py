@@ -2256,8 +2256,8 @@ def test_partial_prefill_fallback_keeps_sorted_history_and_causal_tail():
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
-def test_decode_keypool_reference_preserves_projection_order_and_dtype():
-    from vllm_ascend.ops.triton.hy_v4_flash.pool_norm import pooled_projection
+def test_pooled_keys_fallback_matches_weighted_pool_and_dtype():
+    from vllm_ascend.ops.triton.hy_v4_flash.pool_norm import pooled_keys
 
     generator = torch.Generator().manual_seed(7)
     raw = torch.randn(5, 4, 128, generator=generator).bfloat16()
@@ -2269,7 +2269,7 @@ def test_decode_keypool_reference_preserves_projection_order_and_dtype():
     gates = raw.float() @ gate_weight.T + ape
     pooled = (values * gates.softmax(dim=1)).sum(dim=1)
     expected = (pooled * torch.rsqrt(pooled.square().mean(-1, keepdim=True) + 1e-6) * gain).bfloat16()
-    torch.testing.assert_close(pooled_projection(raw, projection, ape, gain, 1e-6), expected)
+    torch.testing.assert_close(pooled_keys(raw, value_weight, gate_weight, ape, gain, 1e-6), expected)
 
 
 def _decode_rope_layer(monkeypatch):

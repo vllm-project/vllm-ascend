@@ -401,70 +401,57 @@ class FlashIndexPool(nn.Module):
             return raw.new_empty((0, INDEX_DIM), dtype=torch.float32)
         decode_pool = is_decode_batch(get_flash_attention_metadata(self.metadata_layer_name))
         value_weight, gate_weight = self.key_projection.weight.split(INDEX_DIM, dim=0)
-        if decode_pool:
-            if supports_decode_keypool(raw, self.key_projection.weight, self.intra_group_ape, self.key_norm.weight):
-                factors = None
-                if self.rope_dim == 64 and group_map is None:
-                    # Each completed group uses its first token's position, including all MRoPE axes.
-                    group_positions = positions[..., : groups * self.ratio : self.ratio]
-                    factors = self._get_position_factors(
-                        group_positions, head_axis=False, decode=True, decode_factor_cache=decode_factor_cache
-                    )
-                pooled = pool_complete_groups(
-                    raw,
-                    value_weight,
-                    gate_weight,
-                    self.intra_group_ape,
-                    gamma=self.key_norm.weight,
-                    eps=self.eps,
-                    rope=factors,
-                )
-                if factors is not None:
-                    return self._encode_fp8(pooled, full_graph=full_graph)
-            else:
-                pooled = pool_norm_ops.pooled_projection(
-                    raw, self.key_projection.weight, self.intra_group_ape, self.key_norm.weight, self.eps
-                )
         normalization = None
-        if (
+        if decode_pool and supports_decode_keypool(
+            raw, self.key_projection.weight, self.intra_group_ape, self.key_norm.weight
+        ):
+            factors = None
+            if self.rope_dim == 64 and group_map is None:
+                # Each completed group uses its first token's position, including all MRoPE axes.
+                group_positions = positions[..., : groups * self.ratio : self.ratio]
+                factors = self._get_position_factors(
+                    group_positions, head_axis=False, decode=True, decode_factor_cache=decode_factor_cache
+                )
+            pooled = pool_complete_groups(
+                raw,
+                value_weight,
+                gate_weight,
+                self.intra_group_ape,
+                gamma=self.key_norm.weight,
+                eps=self.eps,
+                rope=factors,
+            )
+            if factors is not None:
+                return self._encode_fp8(pooled, full_graph=full_graph)
+        elif (
             not decode_pool
             and HAS_TRITON
             and eager_prefill
             and self.use_eager_fp8_encoding
             and not full_graph
+            and (group_map is not None or raw.dtype == torch.bfloat16)
             and self.ratio == 4
             and self.rope_dim == 64
             and raw.device.type == "npu"
-            and (raw.dtype == torch.bfloat16 or (group_map is not None and raw.dtype == torch.float32))
+            and raw.dtype in (torch.bfloat16, torch.float32)
             and self.key_norm.weight.dtype == torch.float32
             and self.key_norm.weight.is_contiguous()
             and 128 <= groups <= 1024
+            and keypool_enabled()
+            and self.key_projection.weight.is_contiguous()
+            and self.intra_group_ape.is_contiguous()
         ):
-            if (
-                keypool_enabled()
-                and self.key_projection.weight.is_contiguous()
-                and self.intra_group_ape.is_contiguous()
-            ):
-                pooled = pool_complete_groups(raw, value_weight, gate_weight, self.intra_group_ape)
-                inverse_norm = pool_norm_ops.token_key_norm_inverse(pooled, self.eps)
-                normalization = (self.key_norm.weight, inverse_norm)
-            else:
-                raw_fp32 = raw.float()
-                values = F.linear(raw_fp32, value_weight)
-                probabilities = (F.linear(raw_fp32, gate_weight) + self.intra_group_ape).softmax(dim=1)
-                if values.is_contiguous() and probabilities.is_contiguous():
-                    pooled, inverse_norm = pool_norm_ops.pool_with_inverse_norm(values, probabilities, self.eps)
-                    normalization = (self.key_norm.weight, inverse_norm)
-        if not decode_pool and normalization is None:
-            # Both projections consume the same FP32 input. Materialize it once in prefill.
+            pooled = pool_complete_groups(raw, value_weight, gate_weight, self.intra_group_ape)
+            normalization = (self.key_norm.weight, pool_norm_ops.token_key_norm_inverse(pooled, self.eps))
+        else:
             pooled = pool_norm_ops.pooled_keys(
-                raw.float() if eager_prefill else raw,
+                raw.float() if eager_prefill and not decode_pool else raw,
                 value_weight,
                 gate_weight,
                 self.intra_group_ape,
                 self.key_norm.weight,
                 self.eps,
-            ).to(torch.bfloat16 if group_map is not None else raw.dtype)
+            ).to(torch.bfloat16 if group_map is not None and not decode_pool else raw.dtype)
         if group_map is None:
             positions = positions[..., : groups * self.ratio : self.ratio]
         pooled = self.rotate(

@@ -13,10 +13,7 @@ from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import (
     INDEX_DIM,
     RATIO,
 )
-from vllm_ascend.ops.triton.hy_v4_flash.build_indexpool_candidates import (
-    mask_group_ids,
-    sparse_candidates,
-)
+from vllm_ascend.ops.triton.hy_v4_flash.build_indexpool_candidates import mask_group_ids
 from vllm_ascend.ops.triton.hy_v4_flash.encode_indexpool_fp8 import pack_c8_queries
 
 
@@ -232,10 +229,6 @@ def _expand_paged_c8_candidates(groups, visible, max_groups, ratio, budget):
         num_warps=1,
     )
     return output
-
-
-def select_partial_prefill_pool(query, weights, keys, positions, ratio, budget):
-    return sparse_candidates(query, weights, keys, positions, ratio, budget)
 
 
 @triton.jit
