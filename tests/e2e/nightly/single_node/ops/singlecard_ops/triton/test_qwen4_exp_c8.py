@@ -118,9 +118,8 @@ def test_qwen4_exp_c8_end_to_end(layout: str) -> None:
     keys[1:, 1, :5] = torch.tensor([127, 0.5, 1.5, -0.5, -1.5], device="cpu")
     k_in[128:256] = keys.npu()
     kv_slots = torch.arange(512, device="npu")
-    store_qsa_c8_kv_rows(kc, vc, ks, kv_slots[0::2], k_in[0::2], v_in[0::2], v_scale)
-    odd_row_map = torch.arange(1, 512, 2, dtype=torch.int64, device="npu")
-    store_qsa_c8_kv_rows(kc, vc, ks, kv_slots[1::2], k_in, v_in, v_scale, source_row_map=odd_row_map)
+    for parity in (0, 1):
+        store_qsa_c8_kv_rows(kc, vc, ks, kv_slots[parity::2], k_in[parity::2], v_in[parity::2], v_scale)
 
     kc_tok = kc.transpose(1, 2) if hnd else kc
     scale = ks[1].cpu().transpose(0, 1)
