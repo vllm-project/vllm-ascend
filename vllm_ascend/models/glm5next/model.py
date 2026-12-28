@@ -609,11 +609,11 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
 
         config = vllm_config.model_config.hf_text_config
         _validate_supported_config(config)
-        if (lora_config := getattr(vllm_config, "lora_config", None)) is not None:
-            if lora_config.fully_sharded_loras:
-                raise NotImplementedError("GLM-5.3 KDA LoRA does not support fully sharded adapters.")
-            if vllm_config.parallel_config.use_sequence_parallel_moe:
-                raise NotImplementedError("GLM-5.3 LoRA requires sequence parallelism disabled.")
+        if (
+            getattr(vllm_config, "lora_config", None) is not None
+            and vllm_config.parallel_config.use_sequence_parallel_moe
+        ):
+            raise NotImplementedError("GLM-5.3 LoRA requires sequence parallelism disabled.")
         self.config = config
 
         self.vocab_size = config.vocab_size
@@ -979,6 +979,8 @@ class Glm5NextForCausalLM(
     hf_to_vllm_mapper = WeightsMapper(orig_to_new_substr={".forget_gate.": "."})
     # KDA reads prepacked convolution weights. KPool also bypasses the standard LoRA path.
     excluded_lora_module_suffixes = frozenset({"conv1d", "wq_b", "wk_weights_proj"})
+    # TODO: Remove once vLLM supports fully sharded LoRA for variable-slice projections.
+    unsupported_fully_sharded_lora_modules = frozenset({"in_proj_qkvbfg_a"})
 
     supports_replayssm: ClassVar[Literal[True]] = True
 
@@ -1092,6 +1094,7 @@ class Glm5NextForConditionalGeneration(Glm4vForConditionalGeneration, HasInnerSt
     packed_modules_mapping = Glm5NextForCausalLM.packed_modules_mapping
     embedding_modules = Glm5NextForCausalLM.embedding_modules
     excluded_lora_module_suffixes = Glm5NextForCausalLM.excluded_lora_module_suffixes
+    unsupported_fully_sharded_lora_modules = Glm5NextForCausalLM.unsupported_fully_sharded_lora_modules
 
     def get_mm_mapping(self) -> MultiModelKeys:
         # The CausalLM prefix includes both the decoder and its sibling LM head.
