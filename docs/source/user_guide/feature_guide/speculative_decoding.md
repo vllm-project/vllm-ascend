@@ -629,65 +629,6 @@ vllm serve Qwen/Qwen3-8B \
   }'
 ```
 
-#### Draft Temperature Scale
-
-For model-based speculative decoding, `draft_temperature_scale` controls the
-temperature used to propose draft tokens. It leaves the target sampling
-parameters unchanged. Use a vLLM revision that supports this option.
-
-Draft sampling defaults to `greedy`. To sample drafts at the request
-temperature, select `probabilistic` and omit `draft_temperature_scale`.
-For example, an MTP checkpoint that supports five draft tokens can use
-this `--speculative-config` value.
-
-```json
-{
-  "method": "mtp",
-  "num_speculative_tokens": 5,
-  "draft_sample_method": "probabilistic"
-}
-```
-
-To try another temperature, add `draft_temperature_scale` at the top level
-of the same configuration.
-
-- **Unset** leaves the draft sampling method unchanged. With probabilistic
-  drafting, the draft inherits the target temperature, as with scale `1.0`.
-- **Positive values** require probabilistic drafting. For a positive target
-  temperature, the draft temperature is `max(0.01, target_temperature * scale)`.
-  For example, scale `0.5` at target temperature `0.8` gives a draft
-  temperature of `0.4`.
-- **Zero** selects greedy drafting. A request with target temperature `0`
-  remains greedy regardless of the scale.
-
-**Recommendation for Ascend A3**
-
-For probabilistic drafting, leave `draft_temperature_scale` unset for the
-configurations below.
-In a sweep on 128 GSM8K prompts at concurrency 32 with fixed verification
-and target temperature `1.0`, scale `0.5` lowered draft acceptance for all
-three configurations. No other scale showed a reproducible improvement
-over the default.
-
-| Target and drafting method | K | Unset | Scale 0.5 |
-| --- | ---: | ---: | ---: |
-| GLM-5.3 W8A8C8 with MTP | 5 | 65.53% | 64.61% |
-| GLM-5.3 with DFlash2 | 8 | 55.28%, 56.50% | 51.18% |
-| DeepSeek-V4-Flash BF16 with DSpark BF16 | 5 | 57.75% | 55.19% |
-
-Acceptance is the fraction of drafted tokens accepted by the target.
-The two DFlash2 values are separate baseline runs. DFlash2 used a different
-software stack, so compare each row with its own baseline.
-The MTP and DSpark rates are provisional because the finish counters
-sum to 129 for 128 prompts.
-
-When tuning another workload, keep the target sampling parameters, prompts,
-draft length, verification mode and generation lengths fixed. Repeat the
-comparison and check output token throughput, time per output token and
-output distributions before adopting a different scale.
-See [the A3 calibration results](https://github.com/vllm-project/vllm-ascend/issues/26248#issuecomment-8059221153)
-for the full sweep.
-
 #### Block Verification
 
 Add this to `speculative_config` to verify draft tokens as a block.
@@ -1066,6 +1007,38 @@ vllm serve Qwen/Qwen3-8B \
 Use DP=1 and DCP=1. With DP greater than 1, the engine falls back to a fixed
 draft length. Ascend rejects DCP greater than 1 when the dynamic schedule is
 active.
+
+#### Draft Temperature Scale
+
+For model-based speculative decoding, set `draft_temperature_scale` in
+`speculative_config` to scale the request temperature for draft tokens only.
+
+- If you omit the scale, drafting is greedy by default. With
+  `draft_sample_method="probabilistic"`, drafts inherit the request temperature.
+- A positive scale requires probabilistic drafting. For a positive request
+  temperature, the draft temperature is `max(0.01, request_temperature * scale)`.
+- A scale of `0` selects greedy drafting. Requests with temperature `0` stay greedy.
+
+Use a vLLM revision that supports this option. On Ascend 310P, model runner v2
+does not support positive scales for [MTP](#mtp).
+
+**Online serving**
+
+```shell
+vllm serve Qwen/Qwen3.5-4B \
+  --dtype float16 \
+  --mamba-ssm-cache-dtype float16 \
+  --max-model-len 4096 \
+  --speculative-config '{
+    "method": "mtp",
+    "num_speculative_tokens": 1,
+    "draft_sample_method": "probabilistic",
+    "draft_temperature_scale": 0.8
+  }'
+```
+
+See [#26248](https://github.com/vllm-project/vllm-ascend/issues/26248#issuecomment-8059221153)
+for the Ascend A3 sweep, caveats and tuning methodology.
 
 ### Verifying the Feature
 
