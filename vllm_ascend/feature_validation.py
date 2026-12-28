@@ -173,7 +173,12 @@ def _validate_speculative_watermarking(vllm_config: VllmConfig) -> None:
         )
 
 
+# The stop predicate's BLOCK_R is next_power_of_2(num_reqs), and the A2 kernel
+# was verified up to 512 rows. Graph memory for a given model still has to fit
+# independently; this is a kernel-row bound, not a capture-memory guarantee.
 _EARLY_EXIT_MAX_CAPTURE_BATCH = 512
+# Current A2 FIA TND verification width is 16, so K + 1 must stay within it.
+# This is a validated A2 path limit, not a property of every Ascend backend.
 _EARLY_EXIT_MAX_SPEC_TOKENS = 15
 
 
@@ -216,14 +221,15 @@ def _validate_draft_early_exit_config(vllm_config: VllmConfig) -> None:
     if max_num_reqs is not None and _next_power_of_two(max_num_reqs) > _EARLY_EXIT_MAX_CAPTURE_BATCH:
         raise ValueError(
             "draft_early_exit on Ascend supports captured batch sizes up to "
-            f"{_EARLY_EXIT_MAX_CAPTURE_BATCH} requests (next power of two); "
-            f"max_num_seqs={max_num_reqs} exceeds the verified capacity."
+            f"{_EARLY_EXIT_MAX_CAPTURE_BATCH} requests (next power of two of the "
+            f"stop-predicate row count); max_num_seqs={max_num_reqs} exceeds this limit."
         )
     num_spec_tokens = getattr(spec, "num_speculative_tokens", None)
     if num_spec_tokens is not None and num_spec_tokens > _EARLY_EXIT_MAX_SPEC_TOKENS:
         raise ValueError(
             "draft_early_exit on Ascend supports num_speculative_tokens up to "
-            f"{_EARLY_EXIT_MAX_SPEC_TOKENS}; got {num_spec_tokens}."
+            f"{_EARLY_EXIT_MAX_SPEC_TOKENS} with the current A2 FIA TND verification "
+            f"width (K + 1 <= 16); got {num_spec_tokens}."
         )
 
 

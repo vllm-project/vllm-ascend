@@ -518,9 +518,9 @@ def test_speculative_watermarking_preserves_other_configs(draft_method, watermar
 
 
 @pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Draft early exit was introduced in vLLM #63030")
-def test_validate_draft_early_exit_rejects_enabled():
+def test_validate_draft_early_exit_rejects_missing_adaptive_verification():
     config = SimpleNamespace(speculative_config=SimpleNamespace(draft_early_exit=True))
-    with pytest.raises(ValueError, match="draft_early_exit"):
+    with pytest.raises(ValueError, match="requires enable_adaptive_verification"):
         _validate_draft_early_exit_config(config)
 
 
@@ -556,7 +556,17 @@ def _early_exit_config(
 def test_validate_draft_early_exit_accepts_supported_single_device(monkeypatch):
     monkeypatch.setattr("vllm_ascend.feature_validation.has_aclgraph_if_node_binding", lambda: True)
     _validate_draft_early_exit_config(_early_exit_config())
+    _validate_draft_early_exit_config(_early_exit_config(max_num_seqs=512))
     _validate_draft_early_exit_config(_early_exit_config(num_speculative_tokens=15))
+
+
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Draft early exit was introduced in vLLM #63030")
+def test_validate_draft_early_exit_off_does_not_probe(monkeypatch):
+    def fail():
+        raise AssertionError("the disabled feature must not probe NPU if-node support")
+
+    monkeypatch.setattr("vllm_ascend.feature_validation.has_aclgraph_if_node_binding", fail)
+    _validate_draft_early_exit_config(_early_exit_config(draft_early_exit=False))
 
 
 @pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Draft early exit was introduced in vLLM #63030")
@@ -583,11 +593,12 @@ def test_validate_draft_early_exit_rejects_multi_device(monkeypatch, parallel_si
         _validate_draft_early_exit_config(_early_exit_config(**parallel_size))
 
 
+@pytest.mark.parametrize("max_num_seqs", [513, 1024])
 @pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Draft early exit was introduced in vLLM #63030")
-def test_validate_draft_early_exit_rejects_batch_beyond_capacity(monkeypatch):
+def test_validate_draft_early_exit_rejects_batch_beyond_capacity(monkeypatch, max_num_seqs):
     monkeypatch.setattr("vllm_ascend.feature_validation.has_aclgraph_if_node_binding", lambda: True)
     with pytest.raises(ValueError, match="captured batch sizes"):
-        _validate_draft_early_exit_config(_early_exit_config(max_num_seqs=1024))
+        _validate_draft_early_exit_config(_early_exit_config(max_num_seqs=max_num_seqs))
 
 
 @pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Draft early exit was introduced in vLLM #63030")

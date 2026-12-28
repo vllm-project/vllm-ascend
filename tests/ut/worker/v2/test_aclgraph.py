@@ -548,11 +548,20 @@ def test_collapse_decode_graphs_to_largest_keeps_one_decode_shape():
     )
     manager._capture_descs = {CUDAGraphMode.FULL: [small, large, token_keyed]}
     manager._decode_descs = {(1, 0, 1): [small, small, small, large, large]}
+    manager._candidates = {(8, 0): [token_keyed]}
+    manager._graphs_captured = True
+    manager._lora_dispatch_map = {}
+    manager._max_lora_case = 0
 
     manager.collapse_decode_graphs_to_largest()
 
     assert manager._capture_descs[CUDAGraphMode.FULL] == [large, token_keyed]
     assert manager._decode_descs[(1, 0, 1)] == [large] * 5
+    assert manager._candidates == {(8, 0): [token_keyed]}
+    # Every uniform decode request count resolves to the retained FULL graph,
+    # while token-keyed candidates for other graph modes remain reachable.
+    assert manager.dispatch(1, 1, uniform_token_count=1, num_active_loras=0) == large
+    assert manager.dispatch(1, 8, uniform_token_count=None, num_active_loras=0) == token_keyed
 
 
 @pytest.mark.parametrize("is_prefill", [False, True])

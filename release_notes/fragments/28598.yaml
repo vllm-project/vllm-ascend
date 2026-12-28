@@ -2,10 +2,16 @@ pr: 28598
 entries:
   - category: feature
     text: >-
-      Added draft early exit for Model Runner V2 autoregressive drafters
-      (single-module EAGLE/EAGLE3/MTP) on Ascend. Enable it with
-      `draft_early_exit: true` together with adaptive verification, FULL decode
-      graphs and a torch_npu build with ACL Graph if-node support. This first
-      version requires a single device, supports at most 512 requests in the
-      captured decode batch and at most 15 speculative tokens; TP multi-card
-      support is a follow-up.
+      Added opt-in draft early exit for Model Runner V2 autoregressive drafters
+      (single-module EAGLE/EAGLE3/MTP) on Ascend. The feature is off by default;
+      enable it with `draft_early_exit: true` together with adaptive verification,
+      FULL decode graphs, a single device (TP=DP=PP=PCP=DCP=1), and a torch_npu
+      build with ACL Graph if-node support. This first version supports at most
+      512 requests (the stop-predicate
+      kernel row capacity; model graph memory still has to fit) and at most 15
+      speculative tokens, bounded by the current A2 FIA TND verification width of
+      16 (K+1 <= 16). The merged GQA/MLA path is supported and the A2 validation
+      uses GQA models. Draft decode keeps one largest full graph and pads smaller
+      batches; K=4/7 high-acceptance workloads can be slower while K=15
+      low-acceptance workloads showed gains. A3/A5, fused attention, TP
+      multi-card, and dynamic K are not validated.

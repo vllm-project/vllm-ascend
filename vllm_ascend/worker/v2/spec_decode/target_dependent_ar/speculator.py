@@ -256,14 +256,10 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         self.prefill_cudagraph_manager.update_stream = self.update_stream
         self.decode_cudagraph_manager.update_stream = self.update_stream
         if early_exit is not None:
-            if not supports_aclgraph_if_node():
-                raise ValueError(
-                    "draft_early_exit on Ascend requires runtime ACL Graph if-node support; "
-                    "this torch_npu/driver combination does not provide it."
-                )
             parallel = self.vllm_config.parallel_config
             early_exit.validate(
                 supports_decode_metadata_update=self.supports_decode_metadata_update,
+                attention_architecture=self.attn_architecture,
                 full_decode_graphs=self.decode_cudagraph_manager.needs_capture(),
                 has_acceptance_estimator=self.acceptance_estimator is not None,
                 advances_draft_positions=self.advance_draft_positions,
@@ -275,6 +271,11 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
                     and getattr(parallel, "decode_context_parallel_size", 1) == 1
                 ),
             )
+            if not supports_aclgraph_if_node():
+                raise ValueError(
+                    "draft_early_exit on Ascend requires runtime ACL Graph if-node support; "
+                    "this torch_npu/driver combination does not provide it."
+                )
             self.decode_cudagraph_manager.collapse_decode_graphs_to_largest()
 
     def set_eplb_state(self, eplb_state: Any) -> None:

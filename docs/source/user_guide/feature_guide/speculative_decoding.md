@@ -903,6 +903,94 @@ Adaptive verification on hybrid GDN targets requires triton-ascend and is
 unsupported on 310P. See the
 [upstream adaptive verification guide](https://docs.vllm.ai/en/latest/features/speculative_decoding/adaptive_verification/).
 
+#### Draft Early Exit
+
+Draft early exit is an optional extension of adaptive verification for
+autoregressive drafters. It lets the drafter stop after the next draft position
+is no longer worth its drafting cost, instead of always producing the full
+`num_speculative_tokens`. The decision is made on the NPU once per step for the
+whole batch, and at least one draft token is always produced. The feature is
+off by default; `num_speculative_tokens` becomes the maximum draft length.
+
+Enable it together with adaptive verification and FULL decode ACLGraphs:
+
+```python
+from vllm import LLM, SamplingParams
+
+llm = LLM(
+    model="Qwen/Qwen3-4B",
+    compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY"},
+    speculative_config={
+        "method": "eagle3",
+        "model": "AngelSlim/Qwen3-4B_eagle3",
+        "num_speculative_tokens": 15,
+        "enable_adaptive_verification": True,
+        "draft_early_exit": True,
+    },
+)
+sampling_params = SamplingParams(temperature=0.0, max_tokens=32)
+outputs = llm.generate(["The future of AI is"], sampling_params)
+print(outputs[0].outputs[0].text)
+```
+
+For online serving, pass the same settings:
+
+```shell
+vllm serve Qwen/Qwen3-4B \
+  --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+  --speculative-config '{
+    "method":"eagle3",
+    "model":"AngelSlim/Qwen3-4B_eagle3",
+    "num_speculative_tokens":15,
+    "enable_adaptive_verification":true,
+    "draft_early_exit":true
+  }'
+```
+
+Validated scope (Ascend A2 / 910B3) and restrictions:
+
+- Model Runner V2 with single-module EAGLE, EAGLE3, or MTP, using the merged
+  GQA/MLA multi-step draft decode path. The current A2 validation uses GQA
+  models. Runtime ACL Graph if-node support is required; platform validation
+  checks the Python binding and the worker performs the runtime probe.
+- Adaptive verification and FULL decode graphs are required. `num_speculative_tokens`
+  must be between 2 and 15. The upper bound comes from the current A2 FIA TND
+  verification width of 16 (K + 1 <= 16), not from a device-wide NPU limit;
+  revalidate other attention backends and hardware separately.
+- Single-device only: TP=DP=PP=PCP=DCP=1. Dynamic speculative decoding
+  (`num_speculative_tokens_per_batch_size`), LoRA, multi-module MTP, and the
+  fused attention path (including FA v1/FA3/DSA and other unverified merged
+  backends) are not supported. Unsupported configurations fail at startup.
+- `max_num_seqs` at most 512. This is the row capacity of the stop-predicate
+  kernel (its next power-of-two block size); it does not guarantee that every
+  model fits in device memory at 512 requests. `max_model_len`, draft layers,
+  and K also affect graph memory, so size the deployment for the actual model.
+- A3/A5 and multi-card TP validation are not included in this first version.
+
+How to interpret performance:
+
+- K=4/7 high-acceptance workloads are usually neutral or slower: the conditional
+  graph and predicate overhead, together with the reduced acceptance, can cost
+  more than the skipped draft positions. Keep `draft_early_exit` off when draft
+  acceptance is already high.
+- K=15 with low acceptance is the observed benefit region on A2: the average
+  draft length falls, and EAGLE3 showed stable improvements over the original
+  multi-shape early-exit-off path at c=1/8/32; MTP showed a clear gain at c=32.
+  This was measured on synthetic short workloads; validate your own requests,
+  concurrency, and model.
+- K=15 is the validated upper bound for this A2 path, not a universal best
+  setting. Choose K from the checkpoint and measured workload acceptance.
+- Early-exit draft decode captures only the largest FULL decode graph and pads
+  smaller batches to it. This avoids per-shape conditional graph memory growth
+  on the current torch_npu, but low-concurrency latency can be worse than
+  all-shape graphs; use adaptive verification alone when memory permits and
+  that latency matters.
+
+Check the `Mean draft length` and `Mean acceptance length` in `SpecDecoding`
+metrics to verify that the drafter is stopping early on your workload. See the
+[upstream adaptive verification guide](https://docs.vllm.ai/en/latest/features/speculative_decoding/adaptive_verification/)
+for the shared cost-model and stopping-rule limitations.
+
 #### RecoverSSM
 
 RecoverSSM reconstructs

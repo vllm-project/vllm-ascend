@@ -31,12 +31,18 @@ class AscendDraftEarlyExit(DraftEarlyExit):
     def validate(
         *,
         supports_decode_metadata_update: bool,
+        attention_architecture: str | None,
         full_decode_graphs: bool,
         has_acceptance_estimator: bool,
         advances_draft_positions: bool,
         single_device: bool,
     ) -> None:
         """Validate the Ascend single-device merged-graph implementation."""
+        if attention_architecture not in ("GQA", "MLA"):
+            raise ValueError(
+                "draft_early_exit on Ascend currently supports only the merged "
+                f"GQA/MLA draft decode path; got attention architecture {attention_architecture!r}."
+            )
         if supports_decode_metadata_update:
             raise ValueError(
                 "draft_early_exit on Ascend currently supports the merged "
