@@ -57,10 +57,11 @@ def _auto_wire_pages(config: "VllmConfig") -> int:
     return max(request_pages + 1, min(budget, scheduler.max_num_seqs * chunk_pages + 1))
 
 
-def needs_head_views(config: "VllmConfig") -> bool:
+def needs_head_views(config: "VllmConfig", extra: dict | None = None) -> bool:
     """Split each plane only when D collects multiple single-head P shards."""
     transfer = config.kv_transfer_config
-    extra = transfer.kv_connector_extra_config
+    if extra is None:
+        extra = transfer.kv_connector_extra_config
     heads = config.model_config.hf_text_config.num_key_value_heads
     tp = config.parallel_config.tensor_parallel_size
     producer = transfer.kv_role == "kv_producer"
@@ -97,8 +98,7 @@ def _eligible(config: "VllmConfig") -> bool:
     kv_heads = getattr(text, "num_key_value_heads", None)
     consumer = config.kv_transfer_config.kv_role == "kv_consumer"
     return (
-        (consumer or model.enforce_eager)
-        and model.dtype == torch.bfloat16
+        model.dtype == torch.bfloat16
         and getattr(text, "head_dim", None) == 128
         and block_size == PAGE_SIZE
         and cache.cache_dtype in ("fp8", "fp8_e4m3")
@@ -133,10 +133,6 @@ def configure(config: "VllmConfig") -> None:
     if transfer.kv_connector == "MooncakeConnectorV2":
         target = extra
     elif transfer.kv_connector == "MultiConnector":
-        if WIRE_PAGES in extra:
-            if extra[WIRE_PAGES]:
-                raise ValueError("Set minimax_fp8_wire_pages on the MooncakeConnectorV2 child")
-            return
         target = _pooled_wire_config(extra, default=True)
         if target is None:
             return
@@ -147,16 +143,20 @@ def configure(config: "VllmConfig") -> None:
     if target.get("use_layerwise"):
         wire_capacity(transfer)  # Reject an explicit nonzero override for push.
         return
-    if WIRE_PAGES in target:
-        capacity = wire_capacity(transfer)
-        if not capacity:
-            return
-        if not _eligible(config):
+    # The consumer selects four components from the TP pair before it sees P's registration.
+    eligible = _eligible(config)
+    eager = config.model_config.enforce_eager
+    capacity = wire_capacity(transfer) if WIRE_PAGES in target or WIRE_PAGES in extra else None
+    if eligible and needs_head_views(config, target) and (not eager or capacity == 0):
+        raise ValueError("MiniMax multi-head Pull requires eager prefill and a nonzero minimax_fp8_wire_pages pool")
+    if not (eligible and eager):
+        if capacity:
             raise ValueError("MiniMax FP8 wire pages require an eligible A5 FP8 eager producer")
-    elif _eligible(config):
-        capacity = _auto_wire_pages(config)
-    else:
         return
+    if capacity == 0:
+        return
+    if capacity is None:
+        capacity = _auto_wire_pages(config)
     resolved: dict = {**target, WIRE_PAGES: capacity}
     if transfer.kv_connector == "MultiConnector":
         pull, store = extra["connectors"]

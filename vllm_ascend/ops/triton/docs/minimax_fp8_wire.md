@@ -46,13 +46,29 @@ The platform resolves the window before constructing either side of the
 producer. For an eligible configuration it sets `kv_connector_module_path`
 on the pull entry only. The model's [producer wrapper](../../../models/minimax_m3/fp8_wire_connector.py)
 passes a shallow copy of the cache dictionary to native pull registration.
-For layers 4 through 55, each slot contains a 10,240-byte K page followed
-by a 10,240-byte V page. Both views have a 20,480-byte page stride.
-Within each page the first 8,192 bytes hold codes and the last 2,048 bytes
-hold scales. When Decode has the same layout, V2 can merge the pair and
-then combine consecutive slots if the destination pages are also adjacent.
-The runner and a sibling store keep the original FP8 tensors. The outer layers
-and indexer keep their original bindings in both views.
+The runner and a sibling store keep the original FP8 tensors. The indexer
+keeps its original binding.
+
+For layers 4 through 55, each producer slot contains a 10,240-byte K page
+followed by a 10,240-byte V page. Each page holds 8,192 bytes of FP4 codes
+followed by 2,048 bytes of BF16 scales. All producer views advance by
+20,480 bytes per slot, regardless of how the TP pair registers them.
+
+- With one KV head per rank on both sides, the producer registers K and V
+  as two views. When Decode has the same layout, V2 can merge the pair and
+  combine consecutive slots if the destination pages are also adjacent.
+- For single-head P shards feeding a multi-head D rank (for example,
+  TP4 to TP1 or TP2), both peers register **K codes, K scales, V codes,
+  V scales** in that order. Each Decode page stores all heads' codes before
+  all heads' scales. The Decode views retain their own backing page strides.
+  The eight outer FP8 layers register K and V only. Multi-head decode uses
+  `PA_BNBD` and `softmax_precision=0` for these layers, which can change
+  numerical results. The producer's attention still reads native FP8.
+
+Configure matching `prefill.tp_size` and `decode.tp_size` on both peers
+and set `use_layerwise=false`. Upgrade both peers together. TP1 and TP2
+compact pages have changed from token-major to head-major order even
+without Mooncake. Use a new namespace for any persisted multi-head pages.
 
 Native registration derives addresses, byte lengths and strides from the
 supplied tensors. Before publishing the handshake the wrapper assigns the
@@ -97,8 +113,12 @@ When the window fills, new requests wait for in-flight transfers to finish.
 
 Set `minimax_fp8_wire_pages` in the producer's
 `kv_transfer_config.kv_connector_extra_config` to override this policy.
-Use zero for compact prefill or an integer greater than the maximum number
-of pages in one request. Restart the producer after a change.
+An explicit pool must exceed `ceil(max_model_len / 128)`, including the
+reserved slot. For example, 8,192 tokens require at least 65 slots.
+Multi-head Pull requires eager prefill and an enabled pool. A producer
+configured for this TP pair rejects zero slots or non-eager prefill at
+startup. Other supported configurations can use zero for compact prefill.
+Restart the producer after a change.
 
 ### Layerwise pool
 
@@ -113,7 +133,7 @@ For a pooled producer, configure `MultiConnector` with two built-in
    memory to the pool.
 
 Before upgrading a compact producer, use a fresh pool or a separate
-namespace, or explicitly keep zero pages until the pool can be migrated.
+namespace.
 The store restores FP8 pages before attention. The compact transfer window
 is local to the producer. A restored prefix on a new physical page still
 needs packing, even if it was a complete hit in the external store.
