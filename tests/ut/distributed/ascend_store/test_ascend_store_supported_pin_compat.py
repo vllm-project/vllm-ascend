@@ -223,7 +223,9 @@ def test_backend_classifies_a_failed_get_by_result_code_not_duration(fake, expec
     count = max(1, len(fake.codes))
     keys = [f"k{index}" for index in range(count)]
     addrs = [[index + 1] for index in range(count)]
-    sizes = [[8] for _ in range(count)]
+    # A positive result is a byte count: give it a destination of that size so
+    # it is a complete read, not a short read.
+    sizes = [[code if code > 0 else 8] for code in fake.codes] or [[8]]
     assert _backend(fake).get_with_writer_state(keys, addrs, sizes) == expected
 
 

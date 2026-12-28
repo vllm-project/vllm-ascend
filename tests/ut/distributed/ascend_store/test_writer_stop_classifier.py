@@ -73,15 +73,32 @@ def test_byte_count_success_normalizes_to_status_zero():
     # Mooncake reports a successful key as its transferred byte count; the
     # classifier and consumers use 0 as success and must not mistake the
     # positive byte count for a failed result or an unknown writer.
-    codes, uncertain = _backend([4096, 0]).get_with_writer_state(["k1", "k2"], [[1], [2]], [[8], [8]])
+    codes, uncertain = _backend([4096, 0]).get_with_writer_state(["k1", "k2"], [[1], [2]], [[4096], [8]])
     assert codes == [0, 0]
     assert uncertain is False
 
 
 def test_byte_count_success_with_unknown_failure_stays_unknown():
-    codes, uncertain = _backend([4096, -800]).get_with_writer_state(["k1", "k2"], [[1], [2]], [[8], [8]])
+    codes, uncertain = _backend([4096, -800]).get_with_writer_state(["k1", "k2"], [[1], [2]], [[4096], [8]])
     assert codes == [0, -800]
     assert uncertain is True
+
+
+def test_short_byte_count_is_a_failed_load_not_writer_unknown():
+    # A file-backed (DISK) replica can return the object's size when the object
+    # is smaller than the destination buffers. The transfer completed, so this
+    # is a terminal failed load (positive != 0 reaches the consumers' failure
+    # checks), not a successful read and not an unknown writer.
+    codes, uncertain = _backend([2048, 4096]).get_with_writer_state(["k1", "k2"], [[1], [2]], [[4096], [4096]])
+    assert codes == [2048, 0]
+    assert uncertain is False
+
+
+def test_oversized_byte_count_is_not_success():
+    # More bytes than the destination can hold cannot prove a complete load.
+    codes, uncertain = _backend([4097]).get_with_writer_state(["k"], [[1]], [[4096]])
+    assert codes == [4097]
+    assert uncertain is False
 
 
 def test_exact_success_control_is_terminal():

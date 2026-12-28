@@ -326,6 +326,48 @@ MOONCAKE_NEVER_SUBMITTED_ERROR_CODES = frozenset({-600, -702, -704, -710})
 MOONCAKE_TERMINAL_FAILURE_ERROR_CODES = frozenset({-707, -801})
 
 
+def normalize_get_result_codes(
+    result: list[int],
+    sizes: list[list[int]],
+) -> tuple[list[int], list[tuple[int, int, int]]]:
+    """Normalize Mooncake GET byte counts without accepting short reads.
+
+    ``batch_get_into_multi_buffers`` returns one integer per key: a positive
+    value is the object's byte count, ``0`` is the status-only success used by
+    older bindings and test doubles, and a negative value is the ErrorCode.
+    The pinned source validates only that the destination is large enough and
+    then returns the object's size for MEMORY, NOF, LOCAL_DISK and DISK
+    replicas (mooncake-store/src/real_client.cpp:8746
+    ``batch_get_into_multi_buffers_internal``; the single-key path around
+    real_client.cpp:5000-5147). An object smaller than the destination
+    therefore returns a positive value smaller than the total requested size:
+    a short read, whose transfer completed and whose remaining bytes are
+    stale. It must fail the load, not count as a successful read and not be
+    classified as an unknown writer. Core #78265 applies the same size check
+    in ``MooncakeStoreService.get``. A same-size schema mismatch is #78020 and
+    is not detected here.
+
+    Returns the normalized codes and the ``(index, returned, expected)``
+    short-read records. A positive value is normalized to 0 only when it
+    equals the key's total destination size; any other positive value is left
+    positive so every consumer's ``code != 0`` check fails that block closed.
+    ``0`` stays 0 and negative ErrorCodes stay unchanged.
+    """
+    if len(result) != len(sizes):
+        raise BatchResultShapeError(f"Mooncake GET returned {len(result)} results for {len(sizes)} size vectors")
+    normalized = list(result)
+    short_reads: list[tuple[int, int, int]] = []
+    for index, (value, key_sizes) in enumerate(zip(result, sizes, strict=True)):
+        if value <= 0:
+            continue
+        expected = sum(key_sizes)
+        if value == expected:
+            normalized[index] = 0
+        else:
+            short_reads.append((index, value, expected))
+    return normalized, short_reads
+
+
 def writer_state_unknown(result: list[int] | None) -> bool:
     """Whether a failed GET may still have a native writer running.
 
@@ -963,6 +1005,11 @@ class MooncakeBackend(Backend):
             # aligned-result check turns it into the exception path below
             # (writer state unknown).
             res_list = require_aligned_batch_results("Mooncake GET", keys, res)
+            # Classify the writer state on the transport results before any
+            # normalization: a positive byte count proves that key's transfer
+            # completed, whether or not the bytes cover the whole destination.
+            writer_unknown = writer_state_unknown(res_list)
+            res_list, short_reads = normalize_get_result_codes(res_list, sizes)
             failed_codes = [int(value) for value in res_list if value < 0]
             failed_count = len(failed_codes)
             error_codes = sorted(set(failed_codes))
@@ -974,10 +1021,19 @@ class MooncakeBackend(Backend):
                     error_codes,
                 )
                 logger.debug("Failed to get key details. keys=%s, result=%s", keys, res_list)
-            for i, value in enumerate(res_list):
-                if value > 0:
-                    res_list[i] = 0
-            return res_list, writer_state_unknown(res_list)
+            if short_reads:
+                logger.error(
+                    "Mooncake GET returned %d short read(s) out of %d keys: "
+                    "returned_bytes=%s expected_bytes=%s. The transfer completed but "
+                    "did not fill the destination; treating the affected blocks as failed "
+                    "loads (not as an unknown writer).",
+                    len(short_reads),
+                    len(keys),
+                    [value for _, value, _ in short_reads],
+                    [expected for _, _, expected in short_reads],
+                )
+                logger.debug("Short-read key details. keys=%s, result=%s", keys, res_list)
+            return res_list, writer_unknown
         except Exception as e:
             logger.error(
                 "Failed to get %d keys out of %d. type=%s, error=%s. Check store state and network.",
