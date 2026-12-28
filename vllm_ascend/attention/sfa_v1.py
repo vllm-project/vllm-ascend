@@ -1118,13 +1118,16 @@ class AscendSFAImpl(MLAAttentionImpl):
             self.c8_cache_dtype = kv_cache_dtype_str_to_dtype(self.kv_cache_dtype, self.vllm_config.model_config)
 
         if self.enable_sparse_sfa_fp4:
-            rotary_emb = kwargs.get("rotary_emb")
-            if (
-                self.use_rope
-                and self.qk_rope_head_dim
-                and (getattr(rotary_emb, "is_neox_style", True) or getattr(rotary_emb, "mrope_section", None))
-            ):
-                raise ValueError("FP4 sparse KV requires interleaved RoPE for layers with RoPE.")
+            # The writer and the absorbed KV projection must use the same latent
+            # scale, which is derived from this layer's norm at weight load.
+            if self.kv_sharing_target_layer_name is not None or self.kv_a_layernorm is None:
+                raise ValueError("FP4 sparse KV requires a local kv_a_layernorm and does not support KV sharing.")
+            if self.use_rope and self.qk_rope_head_dim:
+                rotary_emb = kwargs.get("rotary_emb")
+                if rotary_emb is None:
+                    raise ValueError("FP4 sparse KV cannot verify the layout of external RoPE at initialization.")
+                if getattr(rotary_emb, "is_neox_style", True) or getattr(rotary_emb, "mrope_section", None):
+                    raise ValueError("FP4 sparse KV requires interleaved RoPE for layers with RoPE.")
             self.sfa_qsfa_tile_size = FP4_KV_GROUP_SIZE
             self.sfa_qsfa_packed_kv_head_dim = fp4_sfa_packed_head_dim(self.kv_lora_rank, self.qk_rope_head_dim)
             DeviceOperator.validate_fp4_sfa_ops()

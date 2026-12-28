@@ -74,6 +74,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_layerwise_connector imp
     string_to_int64_hash,
     zmq_ctx,
 )
+from vllm_ascend.quantization.methods.kv_cache.sfa_fp4 import fp4_sfa_cache_identity  # noqa: E402
 
 # Restore the mocked modules so other test files still work correctly.
 # For keys that our real import loaded, overwrite with the saved mock.
@@ -1674,9 +1675,13 @@ class TestMooncakeLayerwiseConnectorWorker(unittest.TestCase):
         self.assertIsNone(worker.kv_recv_layer_thread)
 
     def test_layerwise_fp4_producer_checks_decoder_identity_before_transfer(self):
-        worker, layer_name = self._make_packed_sfa_worker()
-        expected = ("fp4_352", "scale")
-        worker.layer_metadata = {layer_name: _make_layer_metadata(fp4_cache_identity=expected)}
+        worker, layer_name = self._make_packed_sfa_worker(cache_dtype="fp4", head_size=352)
+        layer = SimpleNamespace(impl=SimpleNamespace(fp4_latent_scale=8.0))
+        worker.vllm_config.compilation_config = SimpleNamespace(static_forward_context={layer_name: layer})
+        worker.register_kv_caches({layer_name: torch.empty((10, 16, 1, 352), dtype=torch.uint8)})
+        expected = fp4_sfa_cache_identity(352, 8.0)
+        self.assertEqual(worker.sparse_sfa_packed_layers, {layer_name})
+        self.assertEqual(worker.layer_metadata[layer_name].fp4_cache_identity, expected)
         worker.remote_layer_metadata = defaultdict(dict)
         worker.remote_te_port = defaultdict(dict)
         worker.pd_head_ratio = 2
@@ -1732,7 +1737,7 @@ class TestMooncakeLayerwiseConnectorWorker(unittest.TestCase):
         self.assertTrue(worker.use_mla)
         self.assertEqual(len(worker.layer_metadata["encoder.layer.0"].block_len), 2)
 
-    def _make_packed_sfa_worker(self, *, c8=True):
+    def _make_packed_sfa_worker(self, *, cache_dtype="fp8", head_size=656):
         layer_name = "model.layers.0.self_attn.attn"
         group = MagicMock()
         group.kv_cache_spec = UniformTypeKVCacheSpecs(
@@ -1741,10 +1746,11 @@ class TestMooncakeLayerwiseConnectorWorker(unittest.TestCase):
                 layer_name: AscendMLAAttentionSpec(
                     block_size=16,
                     num_kv_heads=1,
-                    head_size=656,
-                    dtype=torch.float8_e4m3fn,
-                    cache_sparse_sfa_c8=c8,
-                    cache_sparse_sfa_turboquant=not c8,
+                    head_size=head_size,
+                    dtype=torch.float8_e4m3fn if cache_dtype == "fp8" else torch.uint8,
+                    cache_sparse_sfa_c8=cache_dtype == "fp8",
+                    cache_sparse_sfa_fp4=cache_dtype == "fp4",
+                    cache_sparse_sfa_turboquant=cache_dtype == "turboquant_4bit_nc",
                 )
             },
         )
@@ -1821,7 +1827,7 @@ class TestMooncakeLayerwiseConnectorWorker(unittest.TestCase):
         self.assertEqual(worker.sparse_sfa_packed_layers, {layer_name})
 
     def test_register_kv_caches_still_rejects_turboquant_main_cache(self):
-        worker, layer_name = self._make_packed_sfa_worker(c8=False)
+        worker, layer_name = self._make_packed_sfa_worker(cache_dtype="turboquant_4bit_nc")
 
         with self.assertRaisesRegex(NotImplementedError, "does not support TurboQuant SFA main KV caches"):
             worker.register_kv_caches({layer_name: (MagicMock(),)})

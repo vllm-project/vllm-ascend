@@ -1271,6 +1271,7 @@ class AscendConfig:
         # nodes.
         from vllm_ascend.utils import (
             is_hif8_c8_kv_quant,
+            model_uses_kimi_kda,
             model_uses_kpool_indexer,
             model_uses_sfa_sparse,
         )
@@ -1291,6 +1292,10 @@ class AscendConfig:
                 raise ValueError("--kv-cache-dtype fp4 requires Ascend 950PR or 950DT.")
             if not use_sparse_sfa:
                 raise ValueError("--kv-cache-dtype fp4 requires sparse MLA.")
+            # TODO: Remove this guard once paired MLA/KDA block sizing uses the
+            # packed FP4 row width and still fits a full recurrent checkpoint.
+            if model_uses_kimi_kda(vc.model_config):
+                raise ValueError("--kv-cache-dtype fp4 does not support paired Kimi KDA and sparse MLA pages.")
             model_dtype = getattr(vc.model_config, "dtype", None)
             if (
                 model_dtype is not None

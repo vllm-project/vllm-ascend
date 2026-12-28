@@ -295,7 +295,7 @@ def test_shared_fp4_mla_layout_requires_and_hashes_latent_identity(monkeypatch):
     transfer.regions = {}
     layouts: dict[int, SharedPoolLayout] = {}
     monkeypatch.setattr(
-        "vllm.config.get_layers_from_vllm_config",
+        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer.get_layers_from_vllm_config",
         lambda _cfg, _cls: {"layer.0": SimpleNamespace(impl=SimpleNamespace(fp4_latent_scale=8.0))},
     )
     transfer._register_group(0, 4, {"layer.0": spec}, {"layer.0": cache}, layouts, {})

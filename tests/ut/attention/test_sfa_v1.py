@@ -51,10 +51,20 @@ from vllm_ascend.quantization.methods.kv_cache.sfa_fp4 import update_fp4_sfa_nor
 def test_fp4_norm_weights_refresh_without_rebinding_graph_buffers():
     unloaded = torch.nn.Module()
     unloaded.weight = torch.nn.Parameter(torch.ones(8))
-    unloaded.bias = torch.nn.Parameter(torch.zeros(8))
+    unloaded.bias = torch.nn.Parameter(torch.full((8,), 0.25))
     unloaded.bias_loaded = False
     update_fp4_sfa_norm_buffers(unloaded, 2.0)
     assert not hasattr(unloaded, "_fp4_kv_bias") and unloaded.fp4_latent_scale == 2.0
+
+    # RL may load a real bias only after the first graph capture.
+    update_fp4_sfa_norm_buffers(unloaded, 2.0, reserve_bias=True)
+    reserved = unloaded._fp4_kv_bias
+    address = reserved.data_ptr()
+    torch.testing.assert_close(reserved, torch.zeros_like(reserved))
+    unloaded.bias_loaded = True
+    update_fp4_sfa_norm_buffers(unloaded, 4.0, reserve_bias=True)
+    assert unloaded._fp4_kv_bias is reserved and reserved.data_ptr() == address
+    torch.testing.assert_close(reserved, torch.ones_like(reserved))
 
     norm = torch.nn.Module()
     norm.weight = torch.nn.Parameter(torch.full((8,), 0.125, dtype=torch.bfloat16))
@@ -1393,8 +1403,8 @@ class TestAscendSFAImpl(TestBase):
     def test_fp4_init_validates_rope_and_custom_ops(self, _tp_size):
         writer, reader = "npu_kv_fp4_352_quant_scatter_vllm", "npu_kv_quant_sparse_flash_attention_vllm"
         ops = {writer: MagicMock(), reader: MagicMock()}
-        nope_args = self.impl_kwargs | dict(kv_lora_rank=512, qk_rope_head_dim=0, kv_cache_dtype="fp4")
-        rope_args = nope_args | dict(qk_rope_head_dim=64, rotary_emb=SimpleNamespace(is_neox_style=True))
+        nope_args = self.impl_kwargs | dict(kv_lora_rank=512, qk_rope_head_dim=0, kv_cache_dtype="fp4", rotary_emb=None)
+        rope_args = nope_args | dict(qk_rope_head_dim=64, rotary_emb=SimpleNamespace(is_neox_style=False))
         with (
             patch("vllm_ascend.attention.sfa_v1.get_ascend_config", return_value=self.mock_ascend_config),
             patch("vllm_ascend.attention.sfa_v1.get_current_vllm_config", return_value=self.impl.vllm_config),
@@ -1402,8 +1412,16 @@ class TestAscendSFAImpl(TestBase):
             patch("vllm_ascend.attention.sfa_v1.DeviceOperator", A5DeviceAdaptor),
             patch("vllm_ascend.utils.enable_custom_op") as enabled,
         ):
-            with self.assertRaisesRegex(ValueError, "FP4 sparse KV requires interleaved RoPE"):
-                AscendSFAImpl(**rope_args)
+            for overrides, error in (
+                (dict(rotary_emb=SimpleNamespace(is_neox_style=True)), "interleaved RoPE"),
+                (dict(rotary_emb=SimpleNamespace(is_neox_style=False, mrope_section=[16, 16])), "interleaved RoPE"),
+                (dict(rotary_emb=None), "external RoPE"),
+                (dict(kv_sharing_target_layer_name="model.layers.0.attn"), "KV sharing"),
+                (dict(kv_sharing_target_layer_name="owner", kv_a_layernorm=None, rotary_emb=None), "KV sharing"),
+                (dict(kv_a_layernorm=None), "kv_a_layernorm"),
+            ):
+                with self.subTest(overrides=overrides), self.assertRaisesRegex(ValueError, error):
+                    AscendSFAImpl(**(rope_args | overrides))
             enabled.return_value = False
             with (
                 patch.object(torch.ops, "_C_ascend", SimpleNamespace(**ops)),
@@ -1421,7 +1439,11 @@ class TestAscendSFAImpl(TestBase):
                 ):
                     AscendSFAImpl(**nope_args)
             with patch.object(torch.ops, "_C_ascend", SimpleNamespace(**ops)):
-                self.assertEqual(AscendSFAImpl(**nope_args).sfa_qsfa_packed_kv_head_dim, 288)
+                for args, width in ((nope_args, 288), (rope_args, 352)):
+                    with self.subTest(width=width):
+                        impl = AscendSFAImpl(**args)
+                        self.assertEqual(impl.sfa_qsfa_packed_kv_head_dim, width)
+                        self.assertEqual(impl.sfa_qsfa_tile_size, 16)
                 with (
                     patch("vllm_ascend.attention.sfa_v1.DeviceOperator", BaseDeviceAdaptor),
                     self.assertRaisesRegex(NotImplementedError, "FP4"),
@@ -1471,6 +1493,22 @@ class TestAscendSFAImpl(TestBase):
             self.assertIsNone(impl._fused_preprocess_type())
             impl.kv_a_layernorm._fp4_kv_gamma = torch.ones(512)
             self.assertIs(impl._fused_preprocess_type(), PreprocessType.PROLOG_V3)
+            parallel = impl.vllm_config.parallel_config
+            for owner, field, value in (
+                (impl, "qk_rope_head_dim", 0),
+                (impl, "use_rope", False),
+                (impl, "qk_nope_head_dim", 64),
+                (impl, "q_lora_rank", 512),
+                (impl, "kv_a_layernorm", None),
+                (parallel, "prefill_context_parallel_size", 2),
+                (parallel, "decode_context_parallel_size", 2),
+            ):
+                with self.subTest(field=field), patch.object(owner, field, value):
+                    self.assertIsNone(impl._fused_preprocess_type())
+            with patch.object(
+                impl, "_get_layer_quant_method", return_value=object.__new__(AscendW8A8DynamicLinearMethod)
+            ):
+                self.assertIsNone(impl._fused_preprocess_type())
             impl.kv_a_layernorm.bias_loaded = True
             self.assertIsNone(impl._fused_preprocess_type())
             impl.kv_a_layernorm.bias_loaded = False
