@@ -365,7 +365,8 @@ class OnlineReplicas:
         self.rank = group.rank()
         self.table = np.asarray(rows, dtype=np.int64).reshape(len(rows), group.size(), -1)
         self.base = model_state.model.num_logical_experts // group.size()
-        # Report local setup errors before any peer can enter a transfer.
+        # _init_views includes the mandatory receive buffers. Gather any
+        # setup error (including OOM) before voting on optional pool growth.
         try:
             schema: tuple[Any, ...] | str = self._init_views()
         except (AttributeError, TypeError, ValueError, RuntimeError) as exc:
@@ -630,12 +631,19 @@ class OnlineReplicas:
         staged = self._stage(move, *others)
         if staged is None:
             return False
-        staged.transport.execute()
-        self._sync()
-        dist.barrier(group=self.group)
-        return self._commit(staged)
+        error = None
+        try:
+            staged.transport.execute()
+            self._sync()
+        except Exception as exc:
+            error = exc
+        return self._commit(staged, error)
 
-    def _commit(self, staged: _Staged) -> bool:
+    def _commit(self, staged: _Staged, transfer_error: BaseException | None) -> bool:
+        # Both installation and online transfers must succeed on every rank
+        # before any rank can reuse the transport or change a live slot.
+        if not self._agree(transfer_error is None):
+            raise RuntimeError("Cross-layer weight transfer failed") from transfer_error
         self._transport, table, changed, target, incoming, before = staged
         applied = False
         try:
@@ -736,11 +744,7 @@ class OnlineReplicas:
                 pending.poll_ms += (time.monotonic() - started) * 1000
                 return False
             # Only the foreground enters collectives or changes a live slot.
-            # A broken transport cannot safely be reused, even after rollback.
-            error = pending.future.exception()
-            if not self._agree(error is None):
-                raise RuntimeError("Cross-layer weight transfer failed") from error
-            committed = self._commit(pending.staged)
+            committed = self._commit(pending.staged, pending.future.exception())
             self.pending = None
         if self.rank == 0:
             logger.info(

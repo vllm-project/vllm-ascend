@@ -76,14 +76,50 @@ def _pool(monkeypatch, rank=1, ep=2, budget=1, warmup=None, num_layers=2, allow_
     )
 
 
+def _vote_on_publication(monkeypatch, pool, accepted):
+    # Accept preparation and transfer, then vote on the first publication.
+    # A subsequent retry succeeds on all ranks.
+    votes = iter([True, True, accepted])
+    monkeypatch.setattr(pool, "_agree", lambda ok: ok and next(votes, True))
+
+
+@pytest.mark.parametrize("failure", ["execute", "sync", "peer"])
+def test_install_votes_on_transfer_failure_before_publication(monkeypatch, failure):
+    pool = _pool(monkeypatch, ep=4)
+    pool._initial_batches = [[(0, 1, 0)]]
+    original = pool.state.physical_to_logical_map.clone()
+    suffix = pool.views[0][0][-1]
+    error = RuntimeError("injected failure")
+    votes = []
+
+    def fail():
+        raise error
+
+    def agree(ok):
+        votes.append(ok)
+        return ok and not (len(votes) == 2 and failure == "peer")
+
+    monkeypatch.setattr(pool, "_agree", agree)
+    if failure == "execute":
+        pool._transport = SimpleNamespace(add_recv=lambda *args: None, execute=fail)
+    elif failure == "sync":
+        monkeypatch.setattr(pool, "_sync", fail)
+    with pytest.raises(RuntimeError, match="weight transfer failed") as exc:
+        pool.install()
+    assert exc.value.__cause__ is (None if failure == "peer" else error)
+    assert votes == [True, failure == "peer"]
+    assert pool.generation == 0 and pool._transport is None
+    assert pool.views[0][0][-1] is suffix
+    assert torch.equal(pool.state.physical_to_logical_map, original)
+
+
 @pytest.mark.parametrize("accepted", [True, False])
 def test_collective_commit_or_rollback(monkeypatch, accepted):
     pool = _pool(monkeypatch)
     old = pool.state.physical_to_logical_map.clone()
     original = [[t.data_ptr() for t in group[0]] for group in pool.views]
     scratch = pool.spares[-1][0].data_ptr()
-    votes = iter([True, accepted])
-    monkeypatch.setattr(pool, "_agree", lambda ok: ok and next(votes))
+    _vote_on_publication(monkeypatch, pool, accepted)
     assert pool._apply(ReplicaMove(1, 0, 1, 0)) is accepted
     assert pool.generation == int(accepted)
     if accepted:
@@ -136,8 +172,7 @@ def test_primary_exchange_preserves_addresses_and_replica_owners(monkeypatch, gr
         tensors[0].fill_(10)
 
     pool._transport = SimpleNamespace(add_send=send, add_recv=recv, execute=lambda: None)
-    votes = iter([True, accepted])
-    monkeypatch.setattr(pool, "_agree", lambda ok: ok and next(votes))
+    _vote_on_publication(monkeypatch, pool, accepted)
     assert pool._apply(PrimarySwap(1, 0, 2)) is accepted
     assert sent == [(12, 0, 2)]
     assert pool.generation == int(accepted)
@@ -222,8 +257,7 @@ def test_replace_an_obsolete_replica_in_the_same_layer(monkeypatch, accept):
     monkeypatch.setattr(
         online, "AscendGlooEplbCommunicator", lambda g: SimpleNamespace(add_recv=recv, execute=lambda: None)
     )
-    votes = iter([True, accept])
-    monkeypatch.setattr(pool, "_agree", lambda ok: ok and next(votes))
+    _vote_on_publication(monkeypatch, pool, accept)
     if not accept:
         assert not pool._apply(move)
         assert pool.views[0][0][-1] is retired
@@ -240,15 +274,27 @@ def test_replace_an_obsolete_replica_in_the_same_layer(monkeypatch, accept):
     assert pool.generation == 1
 
 
-def test_init_propagates_peer_error(monkeypatch):
+def test_init_propagates_base_oom_to_peer(monkeypatch):
     pool = _pool(monkeypatch)
-    monkeypatch.setattr(
-        online.dist,
-        "all_gather_object",
-        lambda items, obj, group: items.__setitem__(slice(None), ["invalid view", obj]),
-    )
-    with pytest.raises(ValueError, match="rank 0: invalid view"):
-        OnlineReplicas(pool.state, pool.table.reshape(2, -1).tolist(), pool.group)
+    rows = pool.table.reshape(2, -1).tolist()
+    schemas: list[object] = [None, None]
+
+    def oom(sample):
+        raise torch.OutOfMemoryError("base allocation failed")
+
+    def gather(items, obj, group):
+        schemas[group.rank()] = obj
+        items[:] = schemas
+
+    monkeypatch.setattr(online.dist, "all_gather_object", gather)
+    with monkeypatch.context() as local:
+        local.setattr(online, "_allocate_receive_buffer", oom)
+        with pytest.raises(ValueError, match="rank 1: base allocation failed"):
+            OnlineReplicas(pool.state, rows, pool.group)
+    # Replay the gathered failure on the rank whose own allocation succeeds.
+    pool.group.rank = lambda: 0
+    with pytest.raises(ValueError, match="rank 1: base allocation failed"):
+        OnlineReplicas(pool.state, rows, pool.group)
 
 
 def test_invalid_counts_still_broadcast_skip(monkeypatch):
@@ -311,9 +357,9 @@ def test_gloo_staging_reuse_and_cancel(monkeypatch):
     assert pool._apply(ReplicaMove(1, 1, 1, 1))
     assert len(transports) == 1
     # A peer declines after add_recv. Do not execute this stale receive later.
-    votes = iter([False, True, True])
-    monkeypatch.setattr(pool, "_agree", lambda ok: ok and next(votes))
-    assert not pool._apply(ReplicaMove(1, 1, 0, 0))
+    with monkeypatch.context() as peer:
+        peer.setattr(pool, "_agree", lambda ok: False)
+        assert not pool._apply(ReplicaMove(1, 1, 0, 0))
     assert pool.generation == 2
     assert pool._apply(ReplicaMove(1, 1, 0, 1))
     assert len(transports) == 2
@@ -352,8 +398,7 @@ def test_initial_batch_rejects_conflicts_and_rolls_back_both_layers(monkeypatch)
     assert not pool._apply(first, ReplicaMove(3, -1, 1, 1))  # reused source
     assert not pool._apply(first, ReplicaMove(3, -1, 0, 4))  # reused layer
     assert not pool._apply(first, ReplicaMove(3, -1, 1, 2))  # receiver becomes sender
-    votes = iter([True, False, True, True])
-    monkeypatch.setattr(pool, "_agree", lambda ok: ok and next(votes))
+    _vote_on_publication(monkeypatch, pool, False)
     assert not pool._apply(first, second)
     assert pool.generation == 0
     assert pool.views[0][0][-1] is suffix
@@ -403,8 +448,7 @@ def test_graph_pool_keeps_captured_addresses_across_commit_and_rollback(monkeypa
     assert not pool._apply(ReplicaMove(1, 1, 2, 0))
     assert [t.item() for t in suffixes] == [10, 20, 10, 20]
     before = pool.state.physical_to_logical_map.clone()
-    votes = iter([True, False, True, True])
-    monkeypatch.setattr(pool, "_agree", lambda ok: ok and next(votes))
+    _vote_on_publication(monkeypatch, pool, False)
     move = ReplicaMove(1, 0, 2, 0)
     assert not pool._apply(move)
     assert torch.equal(pool.state.physical_to_logical_map, before)
@@ -642,8 +686,7 @@ def test_mixed_batch_keeps_local_swap_and_checks_donor(monkeypatch, accepted):
     pool.table[0, 3, -1] = 4
     assert pool._stage(swap, ReplicaMove(3, 0, 2, 4)) is None
     pool.table[0, 3, -1] = -1
-    votes = iter([True, accepted])
-    monkeypatch.setattr(pool, "_agree", lambda ok: ok and next(votes))
+    _vote_on_publication(monkeypatch, pool, accepted)
     assert pool._apply(swap, PrimarySwap(1, 4, 6)) is accepted
     assert pool.views[0][0][0].item() == (0 if accepted else 2)
     assert pool.table[1, 2, 0] == (6 if accepted else 4)
