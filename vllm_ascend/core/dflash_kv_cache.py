@@ -18,20 +18,21 @@ from math import gcd, lcm
 
 import torch
 from vllm.config import VllmConfig
+from vllm.logger import logger
 from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
 from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheSpec, MambaSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_ascend.ascend_config import KVPPConfig
+from vllm_ascend.ascend_config import KVPPConfig, get_dspark_swa_block_size
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, SlidingWindowSpec
 from vllm_ascend.utils import is_qfa_int8_kv_quant
 
 
-def _supports_dflash_pools(config: VllmConfig) -> bool:
+def _supports_hybrid_layout(config: VllmConfig, method: str) -> bool:
     speculative = getattr(config, "speculative_config", None)
-    if speculative is None or speculative.method != "dflash" or not is_qfa_int8_kv_quant(config):
+    if speculative is None or speculative.method != method or not is_qfa_int8_kv_quant(config):
         return False
     if config.cache_config.get_resolved_kv_cache_layout() is not KVCacheLayout.LBHNC:
         return False
@@ -55,9 +56,11 @@ def _supports_dflash_pools(config: VllmConfig) -> bool:
     )
 
 
-def _target_specs(config: VllmConfig, groups: list[KVCacheGroup]) -> set[KVCacheSpec] | None:
+def _target_specs(
+    config: VllmConfig, groups: list[KVCacheGroup], *, method: str = "dflash"
+) -> set[KVCacheSpec] | None:
     """Recognize the same QFA/state and draft layout before and after compaction."""
-    if not _supports_dflash_pools(config):
+    if not _supports_hybrid_layout(config, method):
         return None
     states: set[KVCacheSpec] = set()
     attention: set[KVCacheSpec] = set()
@@ -77,6 +80,65 @@ def _target_specs(config: VllmConfig, groups: list[KVCacheGroup]) -> set[KVCache
     if not (states and attention and has_draft) or len({s.page_size_bytes for s in targets}) != 1:
         return None
     return targets
+
+
+def resize_dspark_window(config: VllmConfig, groups: list[KVCacheGroup]) -> list[KVCacheGroup]:
+    """Pack more draft tokens into an existing shared page without changing pool placement."""
+    span = get_dspark_swa_block_size(config)
+    if span is None:
+        return groups
+    result = _try_dspark_window(config, groups, span)
+    if result is None:
+        logger.warning_once("Incompatible DSpark KV layout for dspark_swa_block_size=%d. Keeping native blocks.", span)
+        return groups
+    return result
+
+
+def _try_dspark_window(
+    config: VllmConfig, groups: list[KVCacheGroup], span: int
+) -> list[KVCacheGroup] | None:
+    targets = _target_specs(config, groups, method="dspark")
+    if not targets or config.model_config.hf_config.model_type not in ("qwen3_5_moe", "qwen3_5_moe_text"):
+        return None
+    # Use the full-attention span. A GDN state may span the whole model length.
+    full = {s.block_size for s in targets if isinstance(s, FullAttentionSpec)}
+    if len(full) != 1 or full.pop() % span or config.cache_config.prefix_match_unit not in (None, span):
+        return None
+    page = next(iter(targets)).page_size_bytes
+    drafts = [g for g in groups if any(getattr(s, "is_draft", False) for s in g.kv_cache_specs.values())]
+    if len(drafts) != 1 or not issubclass(drafts[0].manager_cls, DFlashSlidingWindowManager):
+        return None
+    window = drafts[0]
+    if span < window.block_size or span % window.block_size:
+        return None
+
+    layers: dict[str, KVCacheSpec] = {}
+    for name, spec in window.kv_cache_specs.items():
+        if (
+            not isinstance(spec, SlidingWindowSpec)
+            or not spec.is_draft
+            or spec.block_size != window.block_size
+            or spec.page_size_bytes != page
+            or span > spec.sliding_window
+            or not isinstance(spec.block_stride_alignment, MultipleOf)
+        ):
+            return None
+        kernel = spec.block_stride_alignment.base
+        if span % kernel or page % ((span // kernel) * spec.dtype.itemsize):
+            return None
+        # Each kernel page must have an integral BF16 stride. Keep all padding
+        # within the original layer slot so the global block budget is unchanged.
+        resized = replace(spec, block_size=span, page_size_padded=None)
+        if resized.real_page_size_bytes > page:
+            return None
+        resized = replace(resized, page_size_padded=page)
+        if page % resized.get_block_stride_alignment():
+            return None
+        layers[name] = resized
+
+    updated = replace(window, kv_cache_specs=layers, block_size=span)
+    logger.info_once("DSpark SWA manager block %d -> %d tokens, %d bytes per layer.", window.block_size, span, page)
+    return [updated if group is window else group for group in groups]
 
 
 def _pools_by_page_size(groups: list[KVCacheGroup]) -> list[list[KVCacheGroup]]:

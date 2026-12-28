@@ -29,7 +29,7 @@ BLOCK = 4608
 REPLAY_PAGE = 2_392_848  # TP2 GDN state rounded to 36 FP32-aligned kernel pages.
 
 
-def _hybrid(monkeypatch, tp=2, *, replay=True, prefix=True, block_size=BLOCK):
+def _hybrid_config(tp, replay, prefix):
     config = SimpleNamespace(
         model_config=SimpleNamespace(
             supports_kv_cache_grouping=False,
@@ -69,6 +69,11 @@ def _hybrid(monkeypatch, tp=2, *, replay=True, prefix=True, block_size=BLOCK):
         quant_config=SimpleNamespace(enable_qfa_int8_quant=True),
         attention_config=SimpleNamespace(hisparse_config=None),
     )
+    return config
+
+
+def _hybrid(monkeypatch, tp=2, *, replay=True, prefix=True, block_size=BLOCK):
+    config = _hybrid_config(tp, replay, prefix)
     target = AttentionSpec(
         block_size=block_size, num_kv_heads=1, head_size=256, dtype=torch.int8, kv_quant_mode=KVQuantMode.CUSTOM
     )
@@ -91,6 +96,10 @@ def _hybrid(monkeypatch, tp=2, *, replay=True, prefix=True, block_size=BLOCK):
         "draft": FullAttentionManager.layer_config(draft),
         **{f"swa{i}": window_config for i in range(5)},
     }
+    return _collect_layers(monkeypatch, config, layers)
+
+
+def _collect_layers(monkeypatch, config, layers):
     modules = {
         name: SimpleNamespace(
             is_draft_layer=name.startswith(("draft", "swa")),
@@ -113,6 +122,101 @@ def _plan(config, layers, num_blocks=2):
     budget = _pool_bytes_per_block_from_builder(builder, config, groups)
     assert {t.size for t in plan.kv_cache_tensors} == {num_blocks * budget}
     return plan
+
+
+def _dspark_35b(monkeypatch, prefix=False):
+    config = _hybrid_config(tp=1, replay=True, prefix=prefix)
+    config.model_config.hf_text_config.linear_num_value_heads = 32
+    config.speculative_config = SimpleNamespace(method="dspark", num_speculative_tokens=7)
+    state = MambaSpec(
+        block_size=4096 if prefix else 262144,
+        shapes=gdn_mamba_state_shape_from_config(config),
+        dtypes=gdn_mamba_state_dtype_from_config(config),
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+        page_size_padded=4 * MIB,
+    )
+    full = AttentionSpec(
+        block_size=4096, num_kv_heads=2, head_size=256, dtype=torch.int8, kv_quant_mode=KVQuantMode.CUSTOM
+    )
+    window = AttentionSpec(block_size=128, num_kv_heads=2, head_size=256, dtype=torch.bfloat16)
+    draft = DFlashSlidingWindowManager.layer_config(
+        window, sliding_window=2048, num_speculative_tokens=7, max_in_flight_steps=2, num_lookahead_tokens=7
+    )
+    layers = {
+        **{f"state{i}": MambaManager.layer_config(state, enable_prefix_caching=prefix) for i in range(30)},
+        **{f"target{i}": FullAttentionManager.layer_config(full) for i in range(10)},
+        **{f"swa{i}": draft for i in range(5)},
+    }
+    return _collect_layers(monkeypatch, config, layers)
+
+
+@pytest.mark.parametrize("prefix", [False, True])
+def test_dspark_preserves_budget_and_kernel_views(monkeypatch, prefix):
+    config, layers = _dspark_35b(monkeypatch, prefix)
+    native = _plan(config, layers)
+    config.additional_config["dspark_swa_block_size"] = 2048
+    plan = _plan(config, layers)
+    state_block = 4096 if prefix else 262144
+    sizes = [state_block] * 3 + [4096]
+    assert [g.block_size for g in native.kv_cache_groups] == sizes + [128]
+    assert [g.block_size for g in plan.kv_cache_groups] == sizes + [2048]
+    assert plan.dspark_draft_only_group_ids == native.dspark_draft_only_group_ids == (4,)
+    assert plan.kv_cache_groups[-1].manager_config == native.kv_cache_groups[-1].manager_config
+    assert plan.kv_cache_tensors[0].size == native.kv_cache_tensors[0].size == 2 * 10 * 4096 * 1032
+    assert resolve_kv_cache_block_sizes(plan, config) == (state_block, 2048 if prefix else state_block)
+    kernels = [state_block] * 3 + [128, 128]
+    caches = attn_utils.allocate_kv_cache_main(plan, torch.device("cpu"), KVCacheLayout.LBHNC, kernels)
+    for view in caches["swa0"]:
+        assert view.shape[0] == 2 * 16
+        assert view.stride(0) * view.element_size() == 264192
+    # The final draft kernel page in block 0 must not touch the next target block.
+    for view in caches["target0"]:
+        view[32].fill_(1)
+    for view in caches["swa0"]:
+        view[15].zero_()
+    for view in caches["target0"]:
+        assert torch.all(view[32] == 1)
+
+
+@pytest.mark.parametrize("context", [65536, 131072])
+def test_dspark_window_reduces_live_blocks(monkeypatch, context):
+    config, layers = _dspark_35b(monkeypatch)
+    budget = 64
+    for span, expected in [(128, 18), (2048, 3)]:
+        config.additional_config["dspark_swa_block_size"] = span
+        plan = _plan(config, layers, num_blocks=budget)
+        scheduler, hashing = resolve_kv_cache_block_sizes(plan, config)
+        manager = KVCacheManager(
+            plan, max_model_len=262144, scheduler_block_size=scheduler, hash_block_size=hashing, enable_caching=False
+        )
+        manager.coordinator.allocate_new_blocks("tail", context + 7, context)
+        blocks = manager.coordinator.get_blocks("tail")
+        assert sum(not b.is_null for b in blocks[-1]) == expected
+        target_blocks = context // 4096 + 1
+        assert manager.block_pool.get_num_free_blocks() == budget - 1 - 3 - target_blocks - expected
+
+
+@pytest.mark.parametrize("value", [0, -128, True, "2048", 2048.0])
+def test_dspark_block_size_requires_positive_integer(monkeypatch, value):
+    config, layers = _dspark_35b(monkeypatch)
+    config.additional_config["dspark_swa_block_size"] = value
+    with pytest.raises(ValueError):
+        _plan(config, layers)
+
+
+def test_dspark_native_layout_fallback(monkeypatch):
+    config, layers = _dspark_35b(monkeypatch, prefix=True)
+    config.cache_config.kv_cache_layout = "LBNHC"
+    config.additional_config["dspark_swa_block_size"] = 2048
+    assert _plan(config, layers).kv_cache_groups[-1].block_size == 128
+
+
+@pytest.mark.parametrize("span,unit", [(192, None), (4096, None), (2048, 128)])
+def test_dspark_incompatible_span_keeps_original_groups(monkeypatch, span, unit):
+    config, layers = _dspark_35b(monkeypatch)
+    config.additional_config["dspark_swa_block_size"] = span
+    config.cache_config.prefix_match_unit = unit
+    assert _plan(config, layers).kv_cache_groups[-1].block_size == 128
 
 
 @pytest.mark.parametrize("tp,window", [(2, 1152), (4, 2304)])
