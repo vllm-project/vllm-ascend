@@ -3,7 +3,7 @@
 import numpy as np
 import torch
 
-from .native_decode_schedule import GBSA_PAGE, GROUP_SIZE, MAX_NATIVE_CONTEXT
+from .native_decode_schedule import GBSA_PAGE, GROUP_SIZE
 from .qsa_cache import _page_major_index_cache, _supports_direct_main_pages
 from .qsa_inputs import QSADecodeBatch, TorchKVSelection, allocate_decode_rows, stage_device_rows
 
@@ -116,10 +116,6 @@ class QSAPageState:
             return
         # Native LI needs a full TopK extent even for short contexts.
         max_len = max(max_len, budget)
-        if self._use_native_qsa_decode and self._graph_query_len != 1:
-            raise ValueError("310P long QSA graph requires one query per request")
-        if self._use_native_qsa_decode and max_len > MAX_NATIVE_CONTEXT:
-            raise ValueError("310P native QSA context exceeds 65537 tokens")
         group_count = max_len // self._qsa_compress_ratio
         layers = self._graph_qsa_layers
         self._compact_main_pages = (
@@ -269,7 +265,7 @@ class QSAPageState:
             return groups, None
         if getattr(batch, "is_dummy", False):
             # Dummy batches bypass the runner's single-token classification.
-            eligible = replay and batch.pcp is None and not batch.is_prefilling_np.any()
+            eligible = replay and not batch.is_prefilling_np.any()
         else:
             eligible = getattr(batch, "is_single_token_decode", False)
         if not eligible or not (

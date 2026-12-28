@@ -528,13 +528,10 @@ def test_hc_preserves_inactive_rows():
 def test_ple_eager_lookup_keeps_ids_on_host():
     embedding = Mock(spec=Ascend310PPLEHostEmbedding)
     embedding.use_310p_graph_rows = False
-    embedding.etp_data_parallel_size = 1
-    embedding.reduce_results = True
     embedding.lookup_host_rows.return_value = torch.ones(2, 1, 4)
     embedding._reduce_etp_embeddings.return_value = torch.full((2, 1, 4), 2.0)
     layer = SimpleNamespace(
         ngram_embedding=embedding,
-        use_sequence_parallel=False,
         hash_constants_cpu=(torch.tensor([1, 2]), torch.tensor([17]), torch.tensor([3])),
         eos_token_id=0,
         heads_per_ngram=1,

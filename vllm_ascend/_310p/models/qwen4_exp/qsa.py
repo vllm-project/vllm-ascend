@@ -39,33 +39,23 @@ def use_native_qsa(vllm_config, layers=()):
 
 
 def configure_paged_qsa(self, vllm_config):
-    self._indexer_budget = vllm_config.model_config.hf_text_config.indexer_budget
-    speculative = vllm_config.speculative_config
-    exceeds_budget = vllm_config.model_config.max_model_len > self._indexer_budget
-    self._needs_indexer_cache = exceeds_budget or use_native_qsa(vllm_config)
-    # The upstream projections validate TP, and vLLM sizes the KV cache
-    # for the requested context. The Torch path uses the local head counts.
-    parallel = vllm_config.parallel_config
-    single_replica_and_stage = parallel.data_parallel_size == parallel.pipeline_parallel_size == 1
-    supported_spec = speculative is None or (
-        speculative.method == "mtp" and 1 <= speculative.num_speculative_tokens <= 3
-    )
-    if exceeds_budget and (vllm_config.model_config.dtype != torch.float16 or not single_replica_and_stage):
-        raise ValueError("310P long QSA requires FP16, DP1 and PP1.")
     from vllm.config.compilation import CUDAGraphMode
 
-    graph_decode = (
-        vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY and single_replica_and_stage
-    )
-    if (
-        vllm_config.cache_config.cache_dtype not in ("auto", "float16")
-        or parallel.prefill_context_parallel_size != 1
-        or parallel.decode_context_parallel_size != 1
-        or not supported_spec
-        or (not vllm_config.model_config.enforce_eager and not graph_decode)
-        or vllm_config.kv_transfer_config is not None
-    ):
-        raise ValueError("310P Qwen4 requires local KV. Use eager or FULL_DECODE_ONLY with at most three MTP drafts.")
+    model = vllm_config.model_config
+    self._indexer_budget = model.hf_text_config.indexer_budget
+    exceeds_budget = model.max_model_len > self._indexer_budget
+    self._needs_indexer_cache = exceeds_budget or use_native_qsa(vllm_config)
+
+    # The 310P runner validates parallelism, local KV and the speculative method.
+    if exceeds_budget and model.dtype != torch.float16:
+        raise ValueError("310P long QSA requires FP16.")
+    if vllm_config.cache_config.cache_dtype not in ("auto", "float16"):
+        raise ValueError("310P QSA requires FP16 KV cache.")
+    spec = vllm_config.speculative_config
+    if spec is not None and not 1 <= spec.num_speculative_tokens <= 3:
+        raise ValueError("310P Qwen4 supports one to three MTP drafts.")
+    if not model.enforce_eager and vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY:
+        raise ValueError("310P Qwen4 requires eager or FULL_DECODE_ONLY.")
 
 
 def run_paged_qsa(self, hidden_states, positions, query, key, value, output, metadata, main_metadata, side_metadata):

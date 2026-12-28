@@ -307,7 +307,6 @@ def test_native_replay_refreshes_qsa_tables(monkeypatch):
         num_reqs_after_padding=1,
         is_prefilling_np=np.array([False]),
         is_single_token_decode=True,
-        pcp=None,
         seq_lens=torch.tensor([9]),
     )
     main = SimpleNamespace(block_table=torch.tensor([[4, 2, 6]]), slot_mapping=torch.tensor([24]))
@@ -759,29 +758,22 @@ def test_decode_context_skip_requires_staged_local_rows(n):
     assert torch.equal(state._prepare_ngram_context(batch, states), states.all_token_ids.cpu)
 
 
-@pytest.mark.parametrize(("reduce_results", "sequence_parallel"), [(True, False), (True, True), (False, True)])
-def test_310p_ple_graph_skips_host_hash_and_preserves_reduction(reduce_results, sequence_parallel):
+def test_310p_ple_graph_skips_host_hash_and_preserves_reduction():
     layer = Ascend310PNGramEmbedding.__new__(Ascend310PNGramEmbedding)
     torch.nn.Module.__init__(layer)
     rows = torch.arange(24).reshape(4, 2, 3)
     layer.ngram_embedding = SimpleNamespace(
         use_310p_graph_rows=True,
         graph_rows_310p=rows,
-        etp_data_parallel_size=1,
-        reduce_results=reduce_results,
         _reduce_etp_embeddings=Mock(side_effect=lambda x: x + 1),
     )
-    layer.use_sequence_parallel = sequence_parallel
-    layer._sp_shard_embeddings = Mock(side_effect=lambda x: x[::2])
     args = (torch.tensor([[7, 8]]), torch.tensor([0, 2]), torch.tensor([[5, 6]]))
     with patch.object(Qwen4ExpNGramEmbedding, "forward") as eager:
         for _ in range(2):
-            expected = rows[:2].flatten(-2) + int(reduce_results)
-            torch.testing.assert_close(layer(*args), expected[::2] if sequence_parallel else expected)
+            torch.testing.assert_close(layer(*args), rows[:2].flatten(-2) + 1)
             rows.add_(100)
         eager.assert_not_called()
-        assert layer.ngram_embedding._reduce_etp_embeddings.call_count == 2 * reduce_results
-        assert layer._sp_shard_embeddings.call_count == 2 * sequence_parallel
+        assert layer.ngram_embedding._reduce_etp_embeddings.call_count == 2
         layer.ngram_embedding.use_310p_graph_rows = False
         assert layer(*args) is eager.return_value
         eager.assert_called_once_with(*args)

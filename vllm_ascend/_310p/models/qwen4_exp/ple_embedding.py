@@ -89,6 +89,8 @@ class Ascend310PPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
         register_host_offload_owner(self)
         try:
             Qwen4ExpPLEEmbedding.__init__(self, *args, **kwargs)
+            if self.etp_data_parallel_size != 1:
+                raise ValueError("310P PLE host lookup requires ETP=TP")
             if self._cpu_checkpoint.width != self.embedding_dim:
                 raise ValueError("310P PLE checkpoint does not match embedding width")
             shard = self.shard_indices

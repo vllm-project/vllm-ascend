@@ -62,18 +62,11 @@ def _qsa_config(drafts=0, *, limit=4096, budget=2048, ratio=4, eager=True):
             max_model_len=limit,
             enforce_eager=eager,
         ),
-        parallel_config=SimpleNamespace(
-            data_parallel_size=1,
-            pipeline_parallel_size=1,
-            prefill_context_parallel_size=1,
-            decode_context_parallel_size=1,
-        ),
         compilation_config=SimpleNamespace(
             cudagraph_mode=CUDAGraphMode.NONE if eager else CUDAGraphMode.FULL_DECODE_ONLY
         ),
-        speculative_config=SimpleNamespace(method="mtp", num_speculative_tokens=drafts) if drafts else None,
-        cache_config=SimpleNamespace(cache_dtype="auto", block_size=384),
-        kv_transfer_config=None,
+        speculative_config=SimpleNamespace(num_speculative_tokens=drafts) if drafts else None,
+        cache_config=SimpleNamespace(cache_dtype="auto"),
     )
 
 

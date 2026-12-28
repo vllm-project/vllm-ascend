@@ -370,13 +370,11 @@ class Ascend310PNGramEmbedding(Qwen4ExpNGramEmbedding):
     def forward(self, input_ids, query_start_loc, ngram_context):
         embedding = self.ngram_embedding
         if getattr(embedding, "use_310p_graph_rows", False):
-            if embedding.etp_data_parallel_size != 1:
-                raise RuntimeError("310P PLE graph rows require a DP-local embedding table")
             rows = embedding.graph_rows_310p[: input_ids.numel()]
         else:
             from .ple_embedding import Ascend310PPLEHostEmbedding
 
-            if not isinstance(embedding, Ascend310PPLEHostEmbedding) or embedding.etp_data_parallel_size != 1:
+            if not isinstance(embedding, Ascend310PPLEHostEmbedding):
                 return super().forward(input_ids, query_start_loc, ngram_context)
             # Keep IDs on the host from hashing through local lookup. Only the
             # resulting local embeddings need to reach the device for ETP.
@@ -390,10 +388,7 @@ class Ascend310PNGramEmbedding(Qwen4ExpNGramEmbedding):
                 return_cpu=True,
             )
             rows = embedding.lookup_host_rows(ids).to(input_ids.device)
-        if embedding.reduce_results:
-            rows = embedding._reduce_etp_embeddings(rows)
-        output = rows.flatten(-2)
-        return self._sp_shard_embeddings(output) if self.use_sequence_parallel else output
+        return embedding._reduce_etp_embeddings(rows).flatten(-2)
 
 
 class Ascend310PPLELayer(Qwen4ExpPLELayer):
