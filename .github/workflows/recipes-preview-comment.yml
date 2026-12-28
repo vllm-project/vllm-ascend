@@ -11,7 +11,7 @@ on:
   pull_request_target:
     types: [opened, synchronize, reopened, closed]
   workflow_run:
-    workflows: [PR Create]
+    workflows: [PR Labeler]
     types: [completed]
   schedule:
     - cron: '23 * * * *'
@@ -34,7 +34,7 @@ jobs:
          contains(github.event.pull_request.labels.*.name, 'recipe'))) ||
        (github.event_name == 'workflow_run' && github.ref == 'refs/heads/main' &&
         github.event.workflow_run.event == 'pull_request_target' &&
-        github.event.workflow_run.path == '.github/workflows/bot_pr_create.yaml') ||
+        github.event.workflow_run.path == '.github/workflows/bot_pr_labeler.yaml') ||
        ((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
         github.ref == 'refs/heads/main'))
     runs-on: linux-cpu-1
@@ -68,8 +68,7 @@ jobs:
               candidates = openPrs.filter(hasRecipeLabel);
             } else if (context.eventName === 'workflow_run') {
               // GITHUB_TOKEN label changes do not trigger labeled/unlabeled runs.
-              // PR Create may fail after updating labels, so read current state
-              // on every completion, regardless of its conclusion.
+              // Recheck the live recipe label after each PR label sync, even if the workflow failed.
               const run = context.payload.workflow_run;
               candidates = [];
               for (const pr of run.pull_requests ?? []) {

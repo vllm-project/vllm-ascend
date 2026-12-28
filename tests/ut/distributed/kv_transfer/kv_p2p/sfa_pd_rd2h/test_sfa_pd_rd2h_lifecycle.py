@@ -23,7 +23,6 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.worker import (
     SFAPDRD2HProducerWorker,
 )
 from vllm_ascend.distributed.kv_transfer.utils.memfabric_transfer_engine import BACKEND_MEMFABRIC
-from vllm_ascend.utils import vllm_version_is
 
 # The deferred-finalize hook only exists on the newer connector API; the
 # release lane finalizes inside post_forward().
@@ -55,8 +54,7 @@ def _runner_connector(connector, multi):
         return connector
     combined = object.__new__(AscendMultiConnector)
     combined._connectors = [connector]
-    if not vllm_version_is("0.35.0"):
-        combined._range_load = False
+    combined._range_load = False
     combined._draft_host_mirror_save_hook = None
     combined._extra_async_saves = {}
     combined._connector_metadata = None
@@ -79,8 +77,6 @@ def _make_active_connector():
         model_config=None,
         parallel_config=SimpleNamespace(pipeline_parallel_size=1),
     )
-    if vllm_version_is("0.35.0"):
-        return ActiveKVConnector(config, {})
     return ActiveKVConnector(config, MagicMock(), {}, MagicMock())
 
 

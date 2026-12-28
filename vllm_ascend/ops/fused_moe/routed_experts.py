@@ -24,9 +24,10 @@ from vllm.config import get_current_vllm_config
 from vllm.distributed.utils import is_weak_contiguous
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
-from vllm.model_executor.layers.fused_moe import FusedMoERouter, RoutedExperts
+from vllm.model_executor.layers.fused_moe import FusedMoEMethodBase, FusedMoERouter, RoutedExperts
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import UnquantizedFusedMoEMethod
+from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.model_executor.utils import replace_parameter
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -425,6 +426,21 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             draft_model_config = vllm_config.speculative_config.draft_model_config
             draft_model_config.draft_moe_quant_type = self.quant_type
 
+    def _get_quant_method(
+        self,
+        prefix: str,
+        quant_config: QuantizationConfig | None,
+        moe_config: FusedMoEConfig,
+    ) -> FusedMoEMethodBase:
+        method = super()._get_quant_method(prefix, quant_config, moe_config)
+        if not moe_config.is_act_and_mul:
+            scheme = getattr(method, "quant_method", method)
+            if moe_config.activation.value not in getattr(scheme, "supported_non_gated_activations", ()):
+                raise NotImplementedError(
+                    f"{type(scheme).__name__} does not support non-gated activation {moe_config.activation.value}."
+                )
+        return method
+
     def get_expert_weights(self) -> Iterable[torch.Tensor | EplbExpertTensorList]:
         try:
             get_weight_views = self.quant_method.get_eplb_weight_views
@@ -599,7 +615,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             and isinstance(moe_comm_method, AllGatherCommImpl)
             and isinstance(moe_comm_method.prepare_finalize, PrepareAndFinalizeWithAllGather)
             and not self.moe_config.is_sequence_parallel
-            and moe_comm_method.prepare_finalize.can_use_flat_ep()
+            and moe_comm_method.prepare_finalize.can_use_owner_routes()
             and type(self.router) is AscendFusedTopKRouter
             and self.router.eplb_state is None
             and self.router.capture_fn is None
