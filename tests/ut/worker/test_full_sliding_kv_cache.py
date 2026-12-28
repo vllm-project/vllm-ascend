@@ -152,9 +152,9 @@ def test_memory_budget_sources_preserve_physical_capacity(monkeypatch, budget_so
     assert memory_profiling.call_count == (budget_source == "profiled")
 
 
-def _allocate_shared(monkeypatch, cache, allocate, kernel_block_size=2):
+def _allocate_shared(monkeypatch, cache, allocate, kernel_block_size=2, model_type="unregistered_dense_model"):
     config = _config()
-    config.model_config.hf_text_config.model_type = "unregistered_dense_model"
+    config.model_config.hf_text_config.model_type = model_type
     backend = AscendAttentionBackend
     owners = {
         name: SimpleNamespace(get_attn_backend=lambda: backend) for g in cache.kv_cache_groups for name in g.layer_names
@@ -165,7 +165,7 @@ def _allocate_shared(monkeypatch, cache, allocate, kernel_block_size=2):
         cache,
         torch.device("cpu"),
         KVCacheLayout.LBNHC,
-        [kernel_block_size] * len(cache.kv_cache_groups),
+        [kernel_block_size or group.block_size for group in cache.kv_cache_groups],
         attn_groups=cache_groups(cache, owners),
         shared_layers={"shared_layer": cache.kv_cache_groups[0].layer_names[0]},
     )
@@ -236,3 +236,25 @@ def test_core_rejects_inconsistent_pool_sizes_before_allocating(monkeypatch):
     with pytest.raises(AssertionError, match="share one backing allocation"):
         _allocate_shared(monkeypatch, cache, allocate)
     allocate.assert_not_called()
+
+
+@pytest.mark.parametrize("model_type", ["step3p5", "step3p7"])
+def test_step3p5_and_step3p7_unified_full_and_sliding_cache(monkeypatch, model_type):
+    cache = _cache_config(sliding_groups=3)
+    allocate = Mock(side_effect=lambda size: torch.zeros(size, dtype=torch.int8))
+    caches = _allocate_shared(monkeypatch, cache, allocate, kernel_block_size=None, model_type=model_type)
+    allocate.assert_called_once_with(cache.kv_cache_tensors[0].size)
+    # Full and sliding layers overlay the same slots, but own distinct live block IDs.
+    for group_id, group in enumerate(cache.kv_cache_groups):
+        spec = group.kv_cache_specs[group.layer_names[0]]
+        for slot, name in enumerate(group.layer_names):
+            k, v = caches[name]
+            assert k.shape == v.shape == (cache.num_blocks, spec.block_size, spec.num_kv_heads, spec.head_size)
+            assert k.data_ptr() == caches[cache.kv_cache_groups[0].layer_names[slot]][0].data_ptr()
+            k[group_id].fill_(group_id + slot + 1)
+            v[group_id].fill_(-group_id - slot - 1)
+    for group_id, group in enumerate(cache.kv_cache_groups):
+        for slot, name in enumerate(group.layer_names):
+            k, v = caches[name]
+            assert torch.all(k[group_id] == group_id + slot + 1)
+            assert torch.all(v[group_id] == -group_id - slot - 1)
