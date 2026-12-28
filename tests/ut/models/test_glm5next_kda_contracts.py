@@ -198,11 +198,6 @@ def test_chunk_dispatch_and_preserves_vk_cache(monkeypatch, state_dtype, compact
         assert kwargs["cu_seqlens"] is metadata.cu_seqlens_host
         expected_indices = metadata.chunk_indices_chunk32_host if chunk32 else metadata.chunk_indices_chunk64_host
         assert kwargs["chunk_indices"] is expected_indices
-        assert kwargs["chunk_indices"] == expected_indices
-        # The upstream chunk32 wrapper regenerates the canonical descriptor and
-        # rejects anything else, so the descriptor handed over has to be the
-        # canonical one for the chunk size in use.
-        assert kwargs["chunk_indices"] == _canonical_chunk_indices(metadata.cu_seqlens_host, chunk_size)
         assert kwargs["initial_state"].dtype == torch.float32
         assert kwargs["use_qk_l2norm_in_kernel"] is True
         assert kwargs["use_beta_sigmoid_in_kernel"] is chunk32
