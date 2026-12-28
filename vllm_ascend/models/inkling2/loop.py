@@ -5,11 +5,13 @@ import math
 
 import torch
 import torch.nn.functional as F
-from vllm.forward_context import get_forward_context
 from vllm.ir.ops import rms_norm
+from vllm.triton_utils import HAS_TRITON
+
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
 from .model import AscendInkling2ForConditionalGeneration, AscendInkling2Model
-from .sconv import SplitVisitCache, request_read_indices, request_write_indices, static_conv
+from .sconv import VisitCache, prepare_batch
 
 
 def block_mix(blocks, query):
@@ -37,6 +39,11 @@ class AscendInkling2LoopModel(AscendInkling2Model):
         if not config.attn_res_normalize_values or not config.use_value_norm_no_gamma:
             raise ValueError("Inkling Mini requires normalized AttnRes values and unweighted value normalization")
         super().__init__(config, quant_config)
+        self.use_paged_conv = (
+            HAS_TRITON
+            and config.head_dim == config.swa_head_dim == 128
+            and get_current_hardware_profile().supports(HardwareCapability.INKLING2_PAGED_SHORT_CONV)
+        )
         self.core_layers = config.loop_core_layers
         visits = {
             visit: (i, p) for i in range(config.num_hidden_layers) for p, visit in enumerate(config.layer_visit_ids(i))
@@ -45,13 +52,11 @@ class AscendInkling2LoopModel(AscendInkling2Model):
 
         for visit_id, (layer_id, _) in enumerate(self.layer_visits):
             self.layers[layer_id].register_visit(config, visit_id)
-        self.cache_names = tuple(
-            name
-            for i, p in self.layer_visits
-            for name in (self.layers[i].attn.cache_layers[p].layer_name, self.layers[i].conv_states[p].prefix)
-        )
+        self.cache_names = tuple(self.layers[i].attn.cache_layers[p].layer_name for i, p in self.layer_visits)
+        if not self.use_paged_conv:
+            self.cache_names += tuple(self.layers[i].conv_states[p].prefix for i, p in self.layer_visits)
 
-    def _run_layer(self, i, blocks, bank, cache, offset, tau):
+    def _run_layer(self, i, blocks, bank, cache, tau):
         layer = self.layers[i]
         c, w, cfg = self.common, layer.weights, self.cfg
         local = layer.is_local
@@ -68,8 +73,8 @@ class AscendInkling2LoopModel(AscendInkling2Model):
         for j, stream in enumerate(("attn", "k", "v")):
             value = dest[j] if messages is None else blend(dest[j], messages[j], w, stream)
             inputs.append(rms_norm(value.float(), w[norm_keys[j] + ".weight"].float(), cfg["rms_norm_eps"]).bfloat16())
-        projected = layer.attn(inputs, w, cache, offset, tau)
-        attn = static_conv(projected, w["attn_sconv.weight"], cache, "attention_output")
+        projected = layer.attn(inputs, w, cache, tau)
+        attn = cache.conv(projected, w["attn_sconv.weight"][:, 0], "attention_output")
         new_block = i % cfg["n_layers_per_attn_res_block"] == 0
         prev = blocks if new_block else blocks[:-1]
         partial = attn.float() if new_block else blocks[-1].float() + attn.float()
@@ -78,13 +83,14 @@ class AscendInkling2LoopModel(AscendInkling2Model):
             mlp = blend(mlp, messages[3], w, "mlp")
         x = rms_norm(mlp.float(), w["mlp_norm.weight"].float(), cfg["rms_norm_eps"]).bfloat16()
         moe = layer.mlp(x, w["mlp.gate.weight"], w["mlp.gate.bias"])
-        moe = static_conv(moe, w["mlp_sconv.weight"], cache, "moe_output")
+        moe = cache.conv(moe, w["mlp_sconv.weight"][:, 0], "moe_output")
         return [*prev, (partial + moe.float()).bfloat16()]
 
-    def _run_visits(self, inputs_embeds, cache, offset):
+    def forward(self, positions, inputs_embeds):
+        positions = positions.contiguous()
+        prepare_batch(self.cache_names, positions, self.use_paged_conv)
         cfg = self.cfg
-        pos = torch.arange(offset, offset + len(inputs_embeds), device=inputs_embeds.device)
-        tau = 1 + cfg["log_scaling_alpha"] * ((pos.float() + 1) / cfg["log_scaling_n_floor"]).clamp_min(1).log()
+        tau = 1 + cfg["log_scaling_alpha"] * ((positions.float() + 1) / cfg["log_scaling_n_floor"]).clamp_min(1).log()
         blocks = [inputs_embeds]
         prelude, bank = blocks, None
         for i, p in self.layer_visits:
@@ -94,41 +100,11 @@ class AscendInkling2LoopModel(AscendInkling2Model):
                 else:
                     bank = blocks[len(prelude) :]
                     blocks = prelude
-            blocks = self._run_layer(i, blocks, bank if p else None, cache(i, p), offset, tau)
+            layer = self.layers[i]
+            cache = VisitCache(layer.attn.cache_layers[p], layer.conv_states[p], positions)
+            blocks = self._run_layer(i, blocks, bank if p else None, cache, tau)
         last = block_mix(blocks, self.common["attn_res.output_query"])[0]
         return rms_norm(last.float(), self.common["norm.weight"].float(), self.cfg["rms_norm_eps"]).bfloat16()
-
-    def forward(self, positions, inputs_embeds):
-        meta = get_forward_context().attn_metadata
-        first = self.layers[0].attn.cache_layers[0]
-        md = meta.get(first.layer_name) if meta else None
-        mappings = [meta[name].slot_mapping for name in self.cache_names] if md is not None else []
-        boundaries = md.actual_seq_lengths_q if md is not None else [len(inputs_embeds)]
-        outputs = []
-        start = 0
-        for request, end in enumerate(boundaries):
-            if md is not None:
-                end = min(end, md.num_actual_tokens)
-            if end <= start:
-                continue
-            offset = md.seq_lens_list[request] - (end - start) if md else 0
-
-            indices = request_write_indices(mappings, start, end) if mappings else {}
-
-            reads = request_read_indices(request, offset)
-
-            def visit_cache(i, p, reads=reads, indices=indices, offset=offset):
-                layer = self.layers[i]
-                owner, state = layer.attn.cache_layers[p], layer.conv_states[p]
-                attn_md = meta[owner.layer_name] if md else None
-                conv_md = meta[state.prefix] if md else None
-                return SplitVisitCache(owner, attn_md, state, conv_md, reads, indices, offset)
-
-            outputs.append(self._run_visits(inputs_embeds[start:end], visit_cache, offset))
-            start = end
-        if start < len(inputs_embeds):
-            outputs.append(inputs_embeds.new_zeros((len(inputs_embeds) - start, self.cfg["hidden_size"])))
-        return torch.cat(outputs)
 
 
 class AscendInkling2LoopForConditionalGeneration(AscendInkling2ForConditionalGeneration):
