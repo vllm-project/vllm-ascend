@@ -1,0 +1,8 @@
+pr: 28424
+entries:
+  - category: performance
+    text: >-
+      On Ascend 950, eligible W4A4 MXFP4 MoE prefill workers now select experts
+      and quantize tokens locally before AllGather. This reduces traffic between
+      NPUs and avoids repeated expert selection in disaggregated eager prefill
+      with data parallelism and expert parallelism.
