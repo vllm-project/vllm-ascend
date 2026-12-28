@@ -1034,8 +1034,8 @@ def test_main_and_indexer_slots_preserve_independent_layouts():
 def test_pool_ownership_survives_compaction_and_dummy_run():
     import numpy as np
 
-    slots = np.zeros(4, dtype=np.int32)
-    active = np.zeros(4, dtype=np.bool_)
+    slots: np.ndarray = np.zeros(4, dtype=np.int32)
+    active: np.ndarray = np.zeros(4, dtype=np.bool_)
     states = CopySfaRequestStates()
 
     def prepare(req_ids, *, dummy=False):

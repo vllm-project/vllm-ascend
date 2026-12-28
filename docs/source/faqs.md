@@ -2,6 +2,9 @@
 
 ## Version Specific FAQs
 
+- [[v0.35.0rc1] FAQ & Feedback](https://github.com/vllm-project/vllm-ascend/issues/26650)
+- [[v0.34.0rc1] FAQ & Feedback](https://github.com/vllm-project/vllm-ascend/issues/23465)
+- [[v0.32.0rc1] FAQ & Feedback](https://github.com/vllm-project/vllm-ascend/issues/19888)
 - [[v0.30.0rc1] FAQ & Feedback](https://github.com/vllm-project/vllm-ascend/issues/17748)
 - [[v0.26.0rc1] FAQ & Feedback](https://github.com/vllm-project/vllm-ascend/issues/14766)
 - [[v0.23.0] FAQ & Feedback](https://github.com/vllm-project/vllm-ascend/issues/12916)
@@ -16,14 +19,14 @@
 
 ### 1. What devices are currently supported?
 
-Currently, **ONLY** Atlas A2 series (Ascend-cann-kernels-910b), Atlas A3 series (Atlas-A3-cann-kernels) and Atlas 300I (Ascend-cann-kernels-310p) series are supported:
+The following devices are supported. See
+[Installation > Environment requirements](getting_started/installation.md#installation-environment-requirements)
+for the validated hardware and software stack of each release:
 
-- Atlas A2 Training series (Atlas 800T A2, Atlas 900 A2 PoD, Atlas 200T A2 Box16, Atlas 300T A2)
-- Atlas 800I A2 Inference series (Atlas 800I A2)
-- Atlas A3 Training series (Atlas 800T A3, Atlas 900 A3 SuperPoD, Atlas 9000 A3 SuperPoD)
-- Atlas 800I A3 Inference series (Atlas 800I A3)
-- [Experimental] Atlas 300I Inference series (Atlas 300I Duo).
-- [Experimental] Currently for 310I Duo the stable version is vllm-ascend v0.10.0rc1.
+- Atlas A2 Products: Atlas 800T A2, Atlas 900 A2 PoD, Atlas 200T A2 Box16, Atlas 300T A2, Atlas 800I A2, and others
+- Atlas A3 Products: Atlas 800T A3, Atlas 900 A3 SuperPoD, Atlas 9000 A3 SuperPoD, Atlas 800I A3, and others
+- 950PR & 950DT Products: Atlas 850E, Atlas 650E, Atlas 850, Atlas 650, and others
+- [Experimental] Atlas Inference Series Products: Atlas 300I Duo and Atlas 200I Pro
 
 Below series are NOT supported yet:
 
@@ -32,7 +35,7 @@ Below series are NOT supported yet:
 
 From a technical view, vllm-ascend supports devices if TorchNPU is supported. Otherwise, we have to implement it by using custom ops. We also welcome you to join us to improve together.
 
-### 2. How to get our docker containers?
+### 2. How to get our Docker containers?
 
 You can get our containers at `Quay.io`, e.g., [<u>vllm-ascend</u>](https://quay.io/repository/ascend/vllm-ascend?tab=tags) and [<u>CANN</u>](https://quay.io/repository/ascend/cann?tab=tags).
 
@@ -46,7 +49,7 @@ docker pull m.daocloud.io/quay.io/ascend/vllm-ascend:$TAG
 docker pull quay.nju.edu.cn/ascend/vllm-ascend:$TAG
 ```
 
-#### Load Docker Images for offline environment
+#### Load Docker Images for offline environment {: #load-docker-images-for-offline-environment }
 
 If you want to use container image for offline environments (no internet connection), you need to download container image in an environment with internet access:
 
@@ -87,7 +90,7 @@ There are many channels that you can communicate with our community developers /
 
 ### 5. What features does vllm-ascend V1 support?
 
-Find more details on [<u>supported features</u>](https://docs.vllm.ai/projects/ascend/en/latest/user_guide/support_matrix/supported_features.html).
+Find more details on [supported features](https://docs.vllm.ai/projects/ascend/en/latest/user_guide/support_matrix/supported_features.html).
 
 ### 6. How to solve the problem of "Failed to infer device type" or "libatb.so: cannot open shared object file"?
 
@@ -120,8 +123,8 @@ first initialization error, correct its cause, and restart the affected process.
 The shared transfer engine is published only after initialization succeeds. Once
 native construction or initialization fails, further attempts in that process
 are rejected because Mooncake `0.3.11.post1` can leak native transport resources
-on failure. This guard prevents repeated failures from accumulating resources;
-it does not reclaim resources leaked by the first failure.
+on failure. This guard prevents repeated failures from accumulating resources.
+It does not reclaim resources leaked by the first failure.
 
 The upstream cleanup fix, [Mooncake #2332](https://github.com/kvcache-ai/Mooncake/pull/2332),
 is included in the `v0.3.12` source. Retrying remains disabled until the minimum
@@ -162,11 +165,15 @@ OOM errors typically occur when the model exceeds the memory capacity of a singl
 
 In scenarios where NPUs have limited high bandwidth memory (on-chip memory) capacity, dynamic memory allocation/deallocation during inference can exacerbate memory fragmentation, leading to OOM. To address this:
 
-- **Limit `--max-model-len`**: It can save the on-chip memory usage for KV cache initialization step.
+- **Limit `--max-model-len`**: Reduce the context length if a single request at the configured maximum length cannot fit in the KV cache. This does not guarantee a proportional reduction in reserved on-chip memory.
 
-- **Adjust `--gpu-memory-utilization`**: If unspecified, the default value is `0.9`. You can decrease this value to reserve more memory to reduce fragmentation risks. See details in: [vLLM - Inference and Serving - Engine Arguments](https://docs.vllm.ai/en/latest/cli/serve/#-gpu-memory-utilization).
+- **Adjust `--gpu-memory-utilization`**: Lower this fraction to leave more on-chip memory available for other processes. See details in: [vLLM - Inference and Serving - Engine Arguments](https://docs.vllm.ai/en/latest/cli/serve/#-gpu-memory-utilization).
 
 - **Configure `PYTORCH_NPU_ALLOC_CONF`**: Set this environment variable to optimize NPU memory management. For example, you can use `export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True` to enable virtual memory feature to mitigate memory fragmentation caused by frequent dynamic memory size adjustments during runtime. See details in [PYTORCH_NPU_ALLOC_CONF](https://www.hiascend.com/document/detail/zh/Pytorch/700/comref/Envvariables/Envir_012.html).
+
+When multiple instances share a single NPU, set `--gpu-memory-utilization` for each instance as a fraction of **total** on-chip memory, not the memory left by the first instance. For example, on a 64 GiB NPU, two instances at `0.4` each budget 25.6 GiB, leaving 12.8 GiB outside those budgets for overhead and other processes. The 25.6 GiB covers the entire instance. With automatic KV cache sizing, vLLM subtracts model weights, peak activations and other profiled non-KV allocations from this budget. Only the remainder is available for the KV cache.
+
+Start the instances one at a time on distinct ports. Check free on-chip memory with `npu-smi info` before starting the next instance. If free on-chip memory is below the new instance's budget at startup, lower the per-instance utilization budgets or run fewer instances.
 
 ### 13. Failed to enable NPU graph mode when running DeepSeek
 
@@ -185,9 +192,11 @@ You may encounter the problem of C/C++ compilation failure when reinstalling vll
 
 ### 15. How to generate deterministic results when using vllm-ascend?
 
-There are several factors that affect output determinism:
+**Setting `temperature=0` alone does not guarantee identical outputs.** Greedy decoding selects the highest-scoring token at each step. When the scheduler groups a prompt with different requests, small floating-point differences can change which token wins a close comparison. Later tokens then depend on that choice.
 
-1. Sampler method: using **greedy sampling** by setting `temperature=0` in `SamplingParams`, e.g.:
+If results vary with batch size or request order, check the [Batch Invariance guide](user_guide/feature_guide/batch_invariance.md) for tested models, required operators, and scheduling limitations. This feature is in beta.
+
+1. To use greedy decoding, set `temperature=0` in `SamplingParams`.
 
     ```python
     from vllm import LLM, SamplingParams
@@ -247,7 +256,7 @@ Recommended mitigation strategies:
 Root cause analysis:
 ACL graph capture can still fail when the runtime resources required by the selected graph sizes exceed what the current software/hardware stack can provide. This is most visible in `PIECEWISE` scenarios because the number of captured graphs scales with model depth and capture-size coverage. vLLM Ascend applies capture-size pruning for selected hardware profiles. If capture still fails, upgrade the matching HDK/CANN stack or reduce the configured graph sizes explicitly. The runtime guidance is intentionally narrow: it is only added when capture fails with the confirmed stream-resource signature above.
 
-### 18. How to install custom version of torch_npu?
+### 18. How to install custom version of TorchNPU?
 
 TorchNPU will be overridden when installing vllm-ascend. If you need to install a specific version of TorchNPU, you can manually install the specified version of TorchNPU after vllm-ascend is installed.
 
@@ -276,7 +285,7 @@ This is often due to system compatibility issues. You can resolve this by using 
 
 2. Transfer the image archive
 
-   Copy the `vllm_ascend_<tag>.tar` file (where `<tag>` is the image tag you used) to your target machine
+   Copy the `vllm_ascend_<tag>.tar` file (where `<tag>` is the image tag you used) to your target machine.
 
 ### 20. Why am I getting an error when executing the script to start a Docker container? The error message is: "operation not permitted"
 
@@ -324,7 +333,7 @@ Single-node deployment is recommended when the model fits within the memory of a
 
 ### 25. What is the difference between FIA and PA operators for attention?
 
-FIA (Fused Infer Attention) is the default attention operator in vLLM-Ascend. In some batch-size settings (particularly medium concurrency), FIA may exhibit suboptimal performance. The PA (Page Attention) operator can be manually enabled via `pa_shape_list` in `--additional-config`. When the runtime batch size matches a value in `pa_shape_list`, the framework switches to PA. This is a temporary tuning knob — future FIA optimizations will make this parameter obsolete.
+FIA (Fused Infer Attention) is the default attention operator in vLLM Ascend. In some batch-size settings (particularly medium concurrency), FIA may exhibit suboptimal performance. The PA (Page Attention) operator can be manually enabled via `pa_shape_list` in `--additional-config`. When the runtime batch size matches a value in `pa_shape_list`, the framework switches to PA. This is a temporary tuning knob — future FIA optimizations will make this parameter obsolete.
 
 ### 26. Why do host pinned memory allocations fail with 207001 / EL0018 "out of memory" when the host still has free memory? {: #faq-host-pinned-memory-207001 }
 
@@ -339,7 +348,7 @@ torch.OutOfMemoryError: allocate_host_memory_slowpath:
   reason=driver error: out of memory
 ```
 
-`207001` (torch_npu) and `EL0018` (CANN runtime) report the same failed host
+`207001` (TorchNPU) and `EL0018` (CANN runtime) report the same failed host
 pinned allocation.
 
 **Root cause:** the Ascend driver backs host pinned memory with 2 MB compound
@@ -411,3 +420,19 @@ from storage again.
 Steps 2 and 3 are most effective right before a (re)start, because weight
 loading fills the page cache again and compaction recovers the blocks only for a
 short while.
+
+### 27. Why is prefix cache reuse low when requests share a long prefix?
+
+For hybrid GDN and KDA models with prefix caching enabled, reuse requires a
+recurrent-state checkpoint within the shared prefix. With the default retention
+interval of `0`, a cold request may leave its replay checkpoint in its unique
+suffix. A later request with a different suffix may then recompute the shared prefix.
+
+For this workload, try adding [`--prefix-cache-retention-interval None`](https://docs.vllm.ai/en/latest/configuration/engine_args/#-prefix-cache-retention-interval)
+to the serving command (Prefill in a PD deployment). Denser retention can
+increase cache use. Compare against the default using fresh prefixes in each
+run. Record prefix-cache hits, time to first token (TTFT), and cache usage.
+
+### 28. Why does the container fail to start with a Glibc version error? {: #faq-glibc-version-error }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

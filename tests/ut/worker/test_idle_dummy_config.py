@@ -18,7 +18,15 @@ def test_idle_dummy_batch_scopes_and_restores_config(fails):
     def dummy(num_tokens, **kwargs):
         assert get_current_vllm_config() is config
         assert num_tokens == 2
-        assert kwargs == {"uniform_decode": True, "skip_gdn_state_update": True}
+        # The idle dummy forward keeps the EPLB record gate alive so the
+        # tokens its experts execute for the busy ranks reach the window.
+        expected = {
+            "uniform_decode": True,
+            "is_idle_dp": True,
+            "num_active_loras": 0,
+            "allow_skip_drafts": True,
+        }
+        assert kwargs == expected
         if fails:
             raise RuntimeError("dummy failed")
 

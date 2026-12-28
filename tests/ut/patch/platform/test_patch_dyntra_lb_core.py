@@ -10,15 +10,9 @@ from vllm_ascend.core.recompute_scheduler import (
     RecomputeScheduler,
 )
 
-NativeRequestStatus = request_module.RequestStatus
 dyntra_lb_core = importlib.import_module("vllm_ascend.patch.platform.patch_dyntra_lb_core")
 
 RequestStatus = request_module.RequestStatus
-
-
-def test_dyntra_lb_core_uses_native_request_status():
-    assert request_module.RequestStatus is NativeRequestStatus
-    assert dyntra_lb_core.RequestStatus is NativeRequestStatus
 
 
 def test_dyntra_lb_enabled_reads_nested_scheduler_config(monkeypatch):

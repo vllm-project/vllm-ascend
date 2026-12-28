@@ -1,0 +1,8 @@
+pr: 25398
+entries:
+  - category: performance
+    text: >-
+      GLM-5.3-Flash with HIF8 C8 KV cache now builds the sparse-MLA metadata
+      plan once per forward instead of once per sparse layer. Decode does
+      ~0.9 ms/step less redundant AI_CPU work (14 to 4 plan operator calls
+      with MTP x3) with byte-identical outputs. No configuration change.

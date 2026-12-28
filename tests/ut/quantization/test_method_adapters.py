@@ -1,5 +1,6 @@
 from unittest.mock import MagicMock, patch
 
+import pytest
 import torch
 from vllm.model_executor.layers.fused_moe import FusedMoeWeightScaleSupported
 from vllm.model_executor.layers.linear import ColumnParallelLinear
@@ -17,40 +18,36 @@ from vllm_ascend.quantization.methods.base import AscendAttentionScheme, AscendL
 MODULE = "vllm_ascend.quantization.method_adapters"
 
 
-def test_mx_scale_weight_loader_preserves_group_phase():
-    weight_loader = MagicMock()
-    param = torch.nn.Parameter(torch.empty(2, 17), requires_grad=False)
+def _make_layer(tp_rank=0, tp_size=1):
+    """Bare layer stand-in that carries the TP fields the loaders read."""
+    layer = torch.nn.Module()
+    layer.tp_rank = tp_rank
+    layer.tp_size = tp_size
+    return layer
+
+
+@pytest.mark.parametrize("pre_sharded", [False, True])
+@pytest.mark.parametrize("checkpoint_dtype", [torch.float32, torch.uint8, torch.float8_e8m0fnu])
+def test_mx_scale_weight_loader_preserves_group_phase(pre_sharded, checkpoint_dtype):
+    fallback = MagicMock()
+    loader = _make_mx_scale_weight_loader(fallback, tp_rank=3, input_size_per_partition=528, group_size=32)
+    # Rank 3 starts halfway through group 49 and needs groups 49..65. Cover all 256 byte values.
+    storage_dtype = torch.uint8 if checkpoint_dtype == torch.float8_e8m0fnu else checkpoint_dtype
+    expected = torch.arange(16 * 17).reshape(16, 17).to(storage_dtype)
+    if pre_sharded:
+        source = expected.clone()
+    else:
+        source = torch.full((16, 66), 0xA5, dtype=storage_dtype)
+        source[:, 49:66] = expected
+
+    param = torch.nn.Parameter(torch.empty_like(expected), requires_grad=False)
     param.input_dim = 1
-    loader = _make_mx_scale_weight_loader(
-        weight_loader,
-        tp_rank=3,
-        input_size_per_partition=528,
-        group_size=32,
-    )
-    loaded_weight = torch.arange(2 * 66, dtype=torch.float32).reshape(2, 66)
+    ptr = param.data_ptr()
+    loader(param, source.view(checkpoint_dtype))
 
-    loader(param, loaded_weight)
-
-    weight_loader.assert_not_called()
-    torch.testing.assert_close(param, loaded_weight[:, 49:66])
-
-
-def test_mx_scale_weight_loader_accepts_pre_sharded_scale():
-    weight_loader = MagicMock()
-    param = torch.nn.Parameter(torch.empty(2, 17), requires_grad=False)
-    param.input_dim = 1
-    loader = _make_mx_scale_weight_loader(
-        weight_loader,
-        tp_rank=3,
-        input_size_per_partition=528,
-        group_size=32,
-    )
-    loaded_weight = torch.arange(2 * 17, dtype=torch.float32).reshape(2, 17)
-
-    loader(param, loaded_weight)
-
-    weight_loader.assert_not_called()
-    torch.testing.assert_close(param, loaded_weight)
+    torch.testing.assert_close(param, expected)
+    assert param.data_ptr() == ptr
+    fallback.assert_not_called()
 
 
 class TestAscendLinearMethod(TestBase):
@@ -125,7 +122,7 @@ class TestAscendLinearMethod(TestBase):
             "weight_scale_inv": torch.empty(21, 48, dtype=torch.float32),
             "_block_quant_scale": (128, 128),
         }
-        layer = torch.nn.Module()
+        layer = _make_layer()
         weight_loader = MagicMock()
 
         # vLLM's typed parameters read the TP rank while constructing, which is
@@ -149,6 +146,36 @@ class TestAscendLinearMethod(TestBase):
         self.assertEqual(layer.weight_scale_inv.output_dim, 0)
         self.assertEqual(layer.weight_scale_inv.input_dim, 1)
         self.assertNotIn("_block_quant_scale", dict(layer.named_parameters()))
+
+    def test_block_quant_scale_prefers_the_v2_weight_loader(self):
+        # The plain loaders narrow a scale by the weight shard size and would
+        # read past its end for a shard smaller than one tile; the v2 loaders
+        # round the bound up to whole tiles.
+        self.mock_scheme.get_pergroup_param.return_value = {
+            "weight_scale_inv": torch.empty(1, 1, dtype=torch.float32),
+            "_block_quant_scale": (128, 128),
+        }
+        layer = _make_layer()
+        v2_loader = MagicMock()
+        layer.weight_loader_v2 = v2_loader
+        plain_loader = MagicMock()
+
+        with (
+            patch("vllm.model_executor.parameter.get_tensor_model_parallel_rank", return_value=0),
+            patch("vllm.model_executor.parameter.get_tensor_model_parallel_world_size", return_value=1),
+        ):
+            self.method.create_weights(
+                layer,
+                input_size_per_partition=64,
+                output_partition_sizes=[64],
+                input_size=512,
+                output_size=512,
+                params_dtype=torch.bfloat16,
+                weight_loader=plain_loader,
+            )
+
+        self.assertEqual(layer.weight_scale_inv.weight_loader, v2_loader)
+        self.assertEqual(layer.weight.weight_loader, plain_loader)
 
     def test_process_weights_after_loading_delegates(self):
         layer = torch.nn.Module()

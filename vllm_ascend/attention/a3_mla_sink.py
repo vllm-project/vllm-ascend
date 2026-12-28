@@ -41,6 +41,17 @@ def get_a3_mla_ops():
         if exc.name == OPERATOR_MODULE:
             return None
         raise
+    except ImportError as exc:
+        from vllm_ascend.logger import init_logger_ascend
+
+        init_logger_ascend(__name__).warning_once(
+            "flash-attn-npu is installed but its native module failed to "
+            "import (%s); falling back to the default MLA attention path. "
+            "Rebuild flash-attn-npu against the installed torch-npu to "
+            "restore the A3 split-Q MLA fast path.",
+            exc,
+        )
+        return None
     attention = getattr(module, "flash_attn_with_kvcache", None)
     metadata = getattr(module, "get_scheduler_metadata", None)
     if callable(attention) and callable(metadata):
@@ -99,7 +110,7 @@ def supports_a3_mla(
         return False
     if impl.num_kv_heads != 1 or impl.kv_lora_rank != LATENT_DIM or impl.qk_rope_head_dim != ROPE_DIM:
         return False
-    if impl.fa_quant_layer or impl.dtype not in (torch.float16, torch.bfloat16) or impl.enable_kv_nz:
+    if impl.fa_quant_layer or impl.dtype not in (torch.float16, torch.bfloat16):
         return False
     # Split DCP must understand the provider's separate Q/KV components and
     # normalize empty local rows before merging their LSE contributions.
@@ -280,9 +291,9 @@ class A3MLAAdapter:
             return_softmax_lse=return_softmax_lse,
         )
         if return_softmax_lse:
-            if not isinstance(result, (tuple, list)) or len(result) != 4:
-                raise ValueError("A3 MLA must return (out, lse, out_accum, lse_accum)")
-            output, lse, _, _ = result
+            if not isinstance(result, (tuple, list)) or len(result) != 2:
+                raise ValueError("A3 MLA must return (out, lse)")
+            output, lse = result
             if lse.shape != (cfg.num_heads, tokens) or lse.dtype != torch.float32 or lse.device != device:
                 raise ValueError("A3 provider LSE must be FP32 [H,T] on the Query device")
         else:

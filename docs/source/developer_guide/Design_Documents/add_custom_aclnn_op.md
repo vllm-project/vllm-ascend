@@ -1,6 +1,6 @@
 # Adding a custom aclnn operation
 
-This document describes how to add a custom aclnn operation to vllm-ascend.
+This document describes how to add a custom aclnn operation to vllm-ascend: how custom aclnn operations are built and bound to `torch.ops._C_ascend`, the steps for adding a new operation under `csrc`, and the cache identity requirements the new operation must satisfy for the cached generated-kernel build. It is intended for developers who extend the custom operator library of vllm-ascend.
 
 ## How custom aclnn operation works in vllm-ascend?
 

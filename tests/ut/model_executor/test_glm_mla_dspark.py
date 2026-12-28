@@ -32,8 +32,11 @@ def test_registered_glm_draft_uses_glm_module(monkeypatch):
         registry=ModelRegistry,
         _get_transformers_backend_cls=lambda: "TransformersForCausalLM",
     )
-    assert get_model_cls(config) is Glm5DSparkForCausalLM
-    assert Glm5DSparkForCausalLM.__module__ == "vllm_ascend.models.glm5_dspark"
+    cls = get_model_cls(config)
+    assert cls is Glm5DSparkForCausalLM
+    assert cls.__module__ == "vllm_ascend.models.glm5_dspark"
+    draft = cls.__new__(cls)
+    assert draft.context_kv_modules() == [draft]
 
 
 @pytest.mark.parametrize("sliding_window_non_causal", [False, True])
@@ -119,6 +122,7 @@ def context_model():
 @pytest.mark.parametrize("mapping_type", ["shared", "list", "tuple"])
 def test_context_kv_uses_draft_rope_and_each_mla_projection(mapping_type):
     model, context = context_model()
+    Glm5DSparkForCausalLM.process_weights_after_loading(SimpleNamespace(model=model))
     positions = torch.tensor([0, 2, 3])
     slots = torch.tensor([5, 6, 7])
     mapping = slots if mapping_type == "shared" else [slots, slots + 10]
@@ -208,7 +212,9 @@ def test_speculators_conversion_restores_only_glm_mla(monkeypatch, architecture)
     )
     draft = SimpleNamespace(hf_config=config, model="/test/local-draft", model_arch_config=Arch())
     spec = SimpleNamespace(draft_model_config=draft, update_arch_=MagicMock())
-    monkeypatch.setattr(SpeculatorsConfig, "get_config_dict", lambda *_: ({"architectures": [architecture]}, {}))
+    monkeypatch.setattr(
+        SpeculatorsConfig, "get_config_dict", lambda model, *, revision=None: ({"architectures": [architecture]}, {})
+    )
     patch_speculative_config._normalize_glm_mla_dspark(spec)
     is_mla = architecture == "Glm5DSparkForCausalLM"
     assert draft.hf_config.architectures == [architecture]
@@ -220,7 +226,9 @@ def test_glm_architecture_with_gqa_weights_is_rejected(monkeypatch):
     config = SpeculatorsConfig(architectures=["Qwen3DSparkModel"])
     spec = SimpleNamespace(draft_model_config=SimpleNamespace(hf_config=config, model="/test/gqa"))
     monkeypatch.setattr(
-        SpeculatorsConfig, "get_config_dict", lambda *_: ({"architectures": ["Glm5DSparkForCausalLM"]}, {})
+        SpeculatorsConfig,
+        "get_config_dict",
+        lambda model, *, revision=None: ({"architectures": ["Glm5DSparkForCausalLM"]}, {}),
     )
     with pytest.raises(ValueError, match="cannot use GQA"):
         patch_speculative_config._normalize_glm_mla_dspark(spec)

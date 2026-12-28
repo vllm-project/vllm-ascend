@@ -1,0 +1,9 @@
+pr: 24129
+entries:
+  - category: bugfix
+    text: >-
+      DeepSeek V4.1 services on Model Runner V2 now report a startup error
+      if CPU-offloaded Engram tables are configured with `dp_shared_memory=false`
+      and the data parallel or prefill context parallel size exceeds one.
+      Earlier versions silently enabled sharing. Set `dp_shared_memory=true`
+      or omit it to keep the shared-table default.
