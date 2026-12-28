@@ -1,0 +1,11 @@
+pr: 16012
+entries:
+  - category: performance
+    text: >-
+      For Qwen3.8-27B on Atlas A2, a reference operator benchmark with a
+      7680-token prefill and a 100000-token KV cache measured 13.1% lower
+      median attention latency with BNSD than with TND.
+  - category: config
+    text: >-
+      Set `enable_prefill_bnsd` to true in `--additional-config` to opt in
+      to BNSD attention for eligible long cached prefills. It defaults to false.
