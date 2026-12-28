@@ -1430,7 +1430,7 @@ class StairEplbPolicy(AbstractEplbPolicy):
         rank_ids_2d = np.arange(num_ranks)[None, :]
         # Cache the flat gather index when a slot is filled. The last element
         # supplies zero for empty slots, so expert 0 remains a valid expert.
-        row_offsets = candidate_ids * num_experts
+        row_offsets: npt.NDArray[np.intp] = candidate_ids * num_experts
         covariance_buffer = np.empty(replicas.size + 1, dtype=np.float64)
         covariance_buffer[-1] = 0.0
         scaled_covariance_rows = covariance_buffer[:-1].reshape(replicas.shape)
