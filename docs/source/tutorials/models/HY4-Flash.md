@@ -22,11 +22,11 @@ Hy4-Flash is supported on 950DT products. Prefill-decode (PD) disaggregation rem
 
 DFly 5 uses the checkpoint's embedded draft model to propose up to five tokens per decode step. Set `--speculative-config '{"method":"dfly","num_speculative_tokens":5}'` on the single-node service or the separate Decode service. The Prefill service does not run DFly.
 
-The following table compares the feature combinations in the deployment examples. In the P4D4 setup, MindIE Motor routes requests to four Prefill ranks and four Decode ranks on the same host.
+The following table compares the feature combinations in the deployment examples. The 1P1D setup uses one Prefill instance with DP4 and one Decode instance with DP8 across two hosts. MindIE Motor routes requests to their four Prefill and eight Decode rank endpoints.
 
-| Feature | Single-node PD aggregation | P4D4 Prefill | P4D4 Decode |
+| Feature | Single-node PD aggregation | 1P1D Prefill | 1P1D Decode |
 | --- | --- | --- | --- |
-| Parallelism | TP8, DP1, EP | TP1, DP4, EP | TP1, DP4, EP |
+| Parallelism | TP8, DP1, EP | TP1, DP4, EP | TP1, DP8, EP |
 | Execution | `FULL_DECODE_ONLY` | Eager | `FULL_DECODE_ONLY` |
 | Speculative decoding | DFly 5 | Disabled | DFly 5 |
 | Prefix caching | Enabled | Enabled | Enabled |
@@ -49,7 +49,7 @@ Download the complete checkpoint to a local directory on each deployment host. I
 
 The validation reported here covers the FP8 checkpoint on the dedicated `hy4-flash-a5-openeuler` image. Use the images in [Section 4.1](#41-docker-image-installation) for the FP8 examples.
 
-The [quantized Hy4-Flash recipe](https://github.com/vllm-project/vllm-ascend/blob/f5fed6b293ca7dc8a61757d1165f67f4152228fa/recipes/overlays/tencent/Hy4-flash.yaml) uses `nightly-main-a5` for single-host W4A8 (DP8) or two-host W4A4 Prefill and W4A8 Decode (P4D8). This tutorial does not validate that image or those checkpoints on TP8 or single-host P4D4.
+The [quantized Hy4-Flash recipe](https://github.com/vllm-project/vllm-ascend/blob/f5fed6b293ca7dc8a61757d1165f67f4152228fa/recipes/overlays/tencent/Hy4-flash.yaml) uses `nightly-main-a5` for single-host W4A8 (DP8) or two-host W4A4 Prefill (DP4) and W4A8 Decode (DP8) in a 1P1D deployment. The FP8 examples below do not validate that image or those quantized checkpoints.
 
 ### 3.2 Verify Multi-node Communication
 
@@ -183,45 +183,57 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
 
 === "950DT products"
 
-    Set `MODEL_PATH`, `VLLM_PATH`, and `VLLM_ASCEND_PATH` for the serving environment.
+    Use two 950DT hosts for one Prefill instance and one Decode instance (1P1D). Prefill runs DP4 on host P (NPUs 0–3), and Decode runs DP8 on host D (NPUs 0–7). Both roles use TP1 and EP, with one API endpoint per DP rank. The numbers four and eight refer to DP ranks, not separate Prefill or Decode instances.
 
-    The following configuration uses eight NPUs on one host. Prefill and Decode each run four DP ranks with TP1, so both roles expose one API endpoint per rank. Prefill runs in eager mode; Decode uses shared Engram tables, FULL decode graphs, and five-token DFly. KV cache is transferred from Prefill to Decode through `MooncakeConnectorV2`, and the MindIE Motor Coordinator serves the OpenAI-compatible endpoint on port `8000`. HIXL 9.1.0 or later discovers the UB endpoints automatically; `ASCEND_LOCAL_COMM_RES` in both scripts selects this mode.
+    The scripts align with the [Hy4.1-Flash deployment](HY4.1-Flash.md#51-prefill-decode-disaggregation-with-kv-cache-pool-1p1d), with the KV cache pool settings omitted: Prefill runs eagerly; Decode uses shared Engram tables, `FULL_DECODE_ONLY` graphs, and five-token DFly. `MooncakeConnectorV2` transfers KV cache directly between the roles. This example does not require MemCache services or `AscendStoreConnector`.
 
-    Both roles use the same FP8 checkpoint, which vLLM detects from `config.json`. To try Ascend-quantized weights, mount the W4A4 Prefill and W4A8 Decode checkpoints at separate paths, set each script's `MODEL_PATH` to its own checkpoint and add `--quantization ascend` to both commands. Verify image compatibility, memory capacity and KV transfer on the target host before serving traffic.
+    Both roles use the native FP8 checkpoint mounted at `/models/Hy4-Flash-FP8` in [Section 4.1](#41-docker-image-installation), so the scripts let vLLM detect quantization from `config.json`. For role-specific Ascend-quantized weights, mount the W4A4 Prefill and W4A8 Decode checkpoints at separate paths, set each script's `MODEL_PATH` and add `--quantization ascend` to both commands. Verify the image, checkpoints, memory capacity and KV transfer on the target hosts before serving traffic.
 
-    | Role | NPUs | TP | DP | API Ports | DP RPC Port | KV Port |
-    | --- | --- | ---: | ---: | --- | ---: | ---: |
-    | Prefill | 0–3 | 1 | 4 | 8100–8103 | 15644 | 30000 |
-    | Decode | 4–7 | 1 | 4 | 8200–8203 | 15645 | 30100 |
-    | Coordinator | — | — | — | 8000 | — | — |
+    Set `PREFILL_HOST_IP` and `DECODE_HOST_IP` to reachable data-network addresses in each terminal. The runtime must include MemFabric and device URMA support for direct KV transfer. Allow the API, DP RPC and per-rank KV ports below, plus the MemFabric configuration store range `42000`–`43000`, between hosts. HIXL 9.1.0 or later discovers UB endpoints automatically with `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'`.
 
-    The examples use the shared launcher [`examples/external_online_dp/launch_online_dp.py`](https://github.com/vllm-project/vllm-ascend/blob/main/examples/external_online_dp/launch_online_dp.py). It starts one `vllm serve` process per local DP rank and passes the rank-specific device, API port, DP rank, and parallelism values to the role template. Copy the launcher to the working directory, or run the commands below from `examples/external_online_dp`, and save both role templates in that directory.
+    | Role | Host / NPUs | TP / DP | API Ports | DP RPC Port | KV Port |
+    | --- | --- | --- | --- | ---: | ---: |
+    | Prefill | P / 0–3 | 1 / 4 | 19100–19103 | 25644 | 32000–32003 |
+    | Decode | D / 0–7 | 1 / 8 | 19200–19207 | 25645 | 32100–32107 |
+    | Coordinator | D | — | 18085 | — | — |
 
-    **Prefill Node (P)**
+    Use [`launch_online_dp.py`](https://github.com/vllm-project/vllm-ascend/blob/main/examples/external_online_dp/launch_online_dp.py) from `examples/external_online_dp`. Work from that directory, or copy the launcher into the same working directory on both hosts. Save `env.sh` and each role's script beside the launcher.
 
-    Save the following as `run_prefill.sh`:
+    **1. Common environment — both hosts**
+
+    Save `env.sh` on both hosts. Each role script sets the local IP and visible devices before sourcing it. On multi-NIC hosts, set `HCCL_SOCKET_IFNAME` and `GLOO_SOCKET_IFNAME` to the local data interface.
+
+    ```bash
+    export ASCEND_ENABLE_USE_FABRIC_MEM=1
+    export MF_CONFIG_STORE_PORT_START=42000 MF_CONFIG_STORE_PORT_END=43000
+    export MF_DEVICE_URMA_ENABLE_UBOE=1
+    export HCCL_IF_IP="$VLLM_HOST_IP"
+    export HCCL_BUFFSIZE=1024
+    export HCCL_CONNECT_TIMEOUT=180
+    export HCCL_OP_EXPANSION_MODE=CCU_MS HCCL_USE_NET_LAYER=0
+    export ACL_OP_INIT_MODE=2
+    export VLLM_USE_FASTOKENS=1
+    export PYTHONHASHSEED=0
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
+    ```
+
+    **2. Prefill template — host P**
+
+    Save `run_prefill.sh` on host P:
 
     ```bash
     #!/usr/bin/env bash
     set -euo pipefail
 
-    # Set these paths for the serving environment.
     MODEL_PATH="/models/Hy4-Flash-FP8"
-    VLLM_PATH="<VLLM_SOURCE_DIRECTORY>"
-    VLLM_ASCEND_PATH="<VLLM_ASCEND_SOURCE_DIRECTORY>"
-
-    export PYTHONPATH="${VLLM_PATH}:${VLLM_ASCEND_PATH}${PYTHONPATH:+:${PYTHONPATH}}"
+    export VLLM_HOST_IP="${PREFILL_HOST_IP}"
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
-    export VLLM_HOST_IP=127.0.0.1
-    export HCCL_BUFFSIZE=1024
-    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    export VLLM_LOGGING_LEVEL=INFO
-    export VLLM_USE_V2_MODEL_RUNNER=1
-    export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
-    export HCCL_IF_BASE_PORT=$((48600 + ${4:-0} * 100))
+    export HCCL_IF_BASE_PORT=$((48600 + 100 * $4))
+    source ./env.sh
 
     exec vllm serve "$MODEL_PATH" \
-        --host 127.0.0.1 \
+        --host "$VLLM_HOST_IP" \
         --port "$2" \
         --tensor-parallel-size "$7" \
         --prefill-context-parallel-size "$8" \
@@ -247,6 +259,7 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
         --max-num-batched-tokens 4096 \
         --enable-expert-parallel \
         --trust-remote-code \
+        --limit-mm-per-prompt '{"image":1,"video":0}' \
         --dtype bfloat16 \
         --kv-cache-dtype fp8 \
         --attention_config.indexer_kv_dtype fp8 \
@@ -257,63 +270,56 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
         --compilation-config '{"mode":0,"cudagraph_mode":"NONE"}' \
         --seed 1024 \
         --kv-transfer-config '{
-            "kv_connector": "MooncakeConnectorV2",
-            "kv_role": "kv_producer",
-            "kv_port": 30000,
-            "engine_id": "hy4-flash-prefill",
-            "kv_connector_extra_config": {
-                "prefill": {
-                    "tp_size": 1,
-                    "dp_size": 4,
-                    "pp_size": 1,
-                    "pcp_size": 1,
-                    "dcp_size": 1
-                },
-                "decode": {
-                    "tp_size": 1,
-                    "dp_size": 4,
-                    "pp_size": 1,
-                    "pcp_size": 1,
-                    "dcp_size": 1
-                }
-            }
+          "kv_connector": "MooncakeConnectorV2",
+          "kv_role": "kv_producer",
+          "kv_port": 32000,
+          "kv_connector_extra_config": {
+            "prefill": {
+              "tp_size": 1,
+              "dp_size": 4,
+              "pp_size": 1,
+              "pcp_size": 1,
+              "dcp_size": 1
+            },
+            "decode": {
+              "tp_size": 1,
+              "dp_size": 8,
+              "pcp_size": 1,
+              "dcp_size": 1
+            },
+            "transfer_backend": "memfabric",
+            "memfabric_transfer_protocol": "device_urma"
+          },
+          "kv_buffer_device": "npu",
+          "engine_id": "hy4-flash-prefill",
+          "kv_load_failure_policy": "fail"
         }' \
         --additional-config '{
             "enable_mlapo": false,
             "enable_fused_mc2": 0,
             "multistream_overlap_shared_expert": true,
             "enable_flashcomm1": false,
-            "ascend_compilation_config": {"enable_npugraph_ex": false}
+            "ascend_compilation_config": {"enable_npugraph_ex": false},
+            "enable_shared_expert_dp": true
         }'
     ```
 
-    **Decode Node (D)**
+    **3. Decode template — host D**
 
-    Save the following as `run_decode.sh`:
+    Save `run_decode.sh` on host D:
 
     ```bash
     #!/usr/bin/env bash
     set -euo pipefail
 
-    # Set these paths for the serving environment.
     MODEL_PATH="/models/Hy4-Flash-FP8"
-    VLLM_PATH="<VLLM_SOURCE_DIRECTORY>"
-    VLLM_ASCEND_PATH="<VLLM_ASCEND_SOURCE_DIRECTORY>"
-
-    export PYTHONPATH="${VLLM_PATH}:${VLLM_ASCEND_PATH}${PYTHONPATH:+:${PYTHONPATH}}"
-    export ASCEND_RT_VISIBLE_DEVICES=4,5,6,7
-    export VLLM_HOST_IP=127.0.0.1
-    export HCCL_BUFFSIZE=1024
-    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    export VLLM_LOGGING_LEVEL=INFO
-    export VLLM_USE_V2_MODEL_RUNNER=1
-    export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
-    export HCCL_OP_EXPANSION_MODE=AIV
-    export PYTHONHASHSEED=0
-    export HCCL_IF_BASE_PORT=$((47600 + ${4:-0} * 100))
+    export VLLM_HOST_IP="${DECODE_HOST_IP}"
+    export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+    export HCCL_IF_BASE_PORT=$((47600 + 100 * $4))
+    source ./env.sh
 
     exec vllm serve "$MODEL_PATH" \
-        --host 127.0.0.1 \
+        --host "$VLLM_HOST_IP" \
         --port "$2" \
         --tensor-parallel-size "$7" \
         --prefill-context-parallel-size "$8" \
@@ -339,6 +345,7 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
         --max-num-batched-tokens 4096 \
         --enable-expert-parallel \
         --trust-remote-code \
+        --limit-mm-per-prompt '{"image":1,"video":0}' \
         --dtype bfloat16 \
         --kv-cache-dtype fp8 \
         --attention_config.indexer_kv_dtype fp8 \
@@ -349,33 +356,38 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
         --cudagraph-metrics \
         --compilation-config '{
             "mode": 0,
-            "cudagraph_mode": "FULL_DECODE_ONLY"
+            "cudagraph_mode": "FULL_DECODE_ONLY",
+            "decode_cudagraph_capture_request_sizes": [1,2,3,4,5,6,7,8,10,12,14,16,20,24,28,32,40,48,56,64,80,96,112,128],
+            "max_decode_cudagraph_capture_tokens": 768
         }' \
         --speculative-config '{
             "method": "dfly",
             "num_speculative_tokens": 5
         }' \
         --kv-transfer-config '{
-            "kv_connector": "MooncakeConnectorV2",
-            "kv_role": "kv_consumer",
-            "kv_port": 30100,
-            "engine_id": "hy4-flash-decode",
-            "kv_connector_extra_config": {
-                "prefill": {
-                    "tp_size": 1,
-                    "dp_size": 4,
-                    "pp_size": 1,
-                    "pcp_size": 1,
-                    "dcp_size": 1
-                },
-                "decode": {
-                    "tp_size": 1,
-                    "dp_size": 4,
-                    "pp_size": 1,
-                    "pcp_size": 1,
-                    "dcp_size": 1
-                }
-            }
+          "kv_connector": "MooncakeConnectorV2",
+          "kv_role": "kv_consumer",
+          "kv_port": 32100,
+          "kv_connector_extra_config": {
+            "prefill": {
+              "tp_size": 1,
+              "dp_size": 4,
+              "pp_size": 1,
+              "pcp_size": 1,
+              "dcp_size": 1
+            },
+            "decode": {
+              "tp_size": 1,
+              "dp_size": 8,
+              "pcp_size": 1,
+              "dcp_size": 1
+            },
+            "transfer_backend": "memfabric",
+            "memfabric_transfer_protocol": "device_urma"
+          },
+          "kv_buffer_device": "npu",
+          "engine_id": "hy4-flash-decode",
+          "kv_load_failure_policy": "fail"
         }' \
         --additional-config '{
             "enable_mlapo": false,
@@ -391,69 +403,98 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
         }'
     ```
 
-    Check the resolved graph sizes in the engine startup log. With five DFly draft tokens, a full decode step can use six tokens per request. Capturing 128 requests in one graph would require at least 768 tokens.
+    With five draft tokens, a full verification batch of 128 requests per Decode rank requires 128 × 6 = 768 tokens. Intermediate graph sizes reduce padding but increase capture time and HBM use. Check the captured shapes and available KV capacity at startup. For smaller batches, lower the largest request size and token cap together.
 
-    **KV transfer and tuning**
+    #### Start the Engines
 
-    - `MooncakeConnectorV2` supports hybrid KV cache management. Keep the cache dtypes, hybrid cache settings and topology declarations consistent across Prefill and Decode.
-    - Both roles disable fused MC2 and FlashComm1. Shared expert DP requires expert parallelism and TP greater than one, so `enable_shared_expert_dp` has no effect on these TP1 ranks.
-    - Decode uses `HCCL_OP_EXPANSION_MODE=AIV`, `PYTHONHASHSEED=0` and recompute scheduling as optional tuning settings. The image defaults have not been validated for W4A8 Decode on P4D4.
+    Run the launcher from the directory containing the scripts. Each host forms its own DP group through `127.0.0.1`.
 
-    **Start the services**
-
-    Run the following in separate terminals from the directory containing `launch_online_dp.py` and the two role templates. The Prefill and Decode DP groups rendezvous through `127.0.0.1` on different RPC ports.
-
-    Start the Prefill group (NPUs 0–3, API ports 8100–8103):
+    On the Prefill host, start the Prefill group (NPUs 0–3, API ports 19100–19103):
 
     ```bash
+    export PREFILL_HOST_IP="<PREFILL_HOST_IP>"
     python3 ./launch_online_dp.py --template ./run_prefill.sh \
         --dp-size 4 --dp-size-local 4 --dp-rank-start 0 \
-        --dp-address 127.0.0.1 --dp-rpc-port 15644 --vllm-start-port 8100 \
+        --dp-address 127.0.0.1 --dp-rpc-port 25644 --vllm-start-port 19100 \
         --tp-size 1 --pcp-size 1 --pp-size 1
     ```
 
-    Start the Decode group (NPUs 4–7, API ports 8200–8203):
+    On the Decode host, start the Decode group (NPUs 0–7, API ports 19200–19207):
 
     ```bash
+    export DECODE_HOST_IP="<DECODE_HOST_IP>"
     python3 ./launch_online_dp.py --template ./run_decode.sh \
-        --dp-size 4 --dp-size-local 4 --dp-rank-start 0 \
-        --dp-address 127.0.0.1 --dp-rpc-port 15645 --vllm-start-port 8200 \
+        --dp-size 8 --dp-size-local 8 --dp-rank-start 0 \
+        --dp-address 127.0.0.1 --dp-rpc-port 25645 --vllm-start-port 19200 \
         --tp-size 1 --pcp-size 1 --pp-size 1
     ```
 
-    **Coordinator**
+    Wait for all four Prefill and eight Decode endpoints to report `Application startup complete` and return HTTP 200 from `/health` before starting the coordinator.
 
-    PD disaggregation uses the MindIE Motor Coordinator to route requests across the Prefill and Decode DP groups. The `mindie-motor-coord` package, which provides `python3 -m coord`, is installed as a vllm-ascend dependency; verify it with `python3 -m coord --help`. See [Deploy vLLM Ascend with MindIE Motor](../../user_guide/deployment_guide/using_mindie_motor.md) for the deployment overview. Save the following as `run_coordinator.sh`:
+    #### Start the Coordinator
+
+    Run the MindIE Motor coordinator on host D after all workers are healthy. Verify that `python3 -m coord --help` works in the container; see [Deploy vLLM Ascend with MindIE Motor](../../user_guide/deployment_guide/using_mindie_motor.md). Clients connect to `http://<DECODE_HOST_IP>:18085`.
+
+    Save the port configuration as `coord-ports.json` on host D.
+
+    ```json
+    {
+      "api_config": {
+        "coordinator_api_mgmt_port": 18081,
+        "coordinator_obs_port": 18082
+      },
+      "inference_workers_config": {
+        "worker_metaserver_base_port": 18090
+      }
+    }
+    ```
+
+    Save the following as `run_coordinator.sh`:
 
     ```bash
     #!/usr/bin/env bash
     set -euo pipefail
 
-    exec python3 -m coord \
-        --host 127.0.0.1 \
-        --port 8000 \
-        --prefill 127.0.0.1:8100,8101,8102,8103 \
-        --decode 127.0.0.1:8200,8201,8202,8203
+    exec python3 -m coord --config "$PWD/coord-ports.json" --startup-timeout 1500 \
+        --host "${DECODE_HOST_IP}" \
+        --port 18085 \
+        --prefill "${PREFILL_HOST_IP}:19100,19101,19102,19103" \
+        --decode "${DECODE_HOST_IP}:19200,19201,19202,19203,19204,19205,19206,19207"
     ```
 
-    Start the Coordinator after all eight engine endpoints report `Application startup complete`:
+    Start the coordinator after all twelve engine endpoints report `Application startup complete` and pass their `/health` checks:
 
     ```bash
+    export PREFILL_HOST_IP="<PREFILL_HOST_IP>"
+    export DECODE_HOST_IP="<DECODE_HOST_IP>"
     bash run_coordinator.sh
     ```
 
-    If MindIE Motor is installed as a package, `python3 -m motor.coord` is equivalent to `python3 -m coord`.
+    #### Key Parameter Descriptions
 
-    Send requests to the Coordinator on port `8000`.
+    | Parameter | Purpose |
+    | --- | --- |
+    | `--no-disable-hybrid-kv-cache-manager`, `--enable-prefix-caching` | Enable hybrid KV cache management and prefix reuse on both roles. |
+    | `--kv-cache-dtype fp8`, `--attention_config.indexer_kv_dtype fp8` | Use FP8 KV and indexer caches. Keep the cache formats and topology declarations consistent across roles. |
+    | `--engram-config` | Offload Engram tables to CPU memory and share them across local DP ranks. |
+    | `MooncakeConnectorV2` | Transfer KV cache directly from Prefill to Decode over MemFabric with `device_urma`, without a KV cache pool. |
+    | `--speculative-config` | Enable five-token DFly on Decode. Prefill does not run DFly. |
+    | `--compilation-config` | Use eager execution on Prefill and `FULL_DECODE_ONLY` on Decode. Check the resolved capture sizes and token cap in the startup log; five draft tokens can require six verification rows per request. |
+    | `--additional-config` | Disable fused MC2 and FlashComm1; enable shared expert DP on Prefill and recompute scheduling on Decode. |
 
-    Check readiness:
+    Both roles use CCU_MS communication and `PYTHONHASHSEED=0`. Confirm that the runtime accepts the arguments before launching all ranks. After startup, check all workers and the coordinator:
 
     ```bash
-    for port in 8100 8101 8102 8103 8200 8201 8202 8203; do
-        curl --fail "http://127.0.0.1:${port}/health"
+    for port in {19100..19103}; do
+        curl --fail "http://${PREFILL_HOST_IP}:${port}/health"
     done
-    curl --fail http://127.0.0.1:8000/v1/models
+    for port in {19200..19207}; do
+        curl --fail "http://${DECODE_HOST_IP}:${port}/health"
+    done
+    curl --fail "http://${DECODE_HOST_IP}:18085/v1/models"
     ```
+
+    Follow [Section 6](#6-functional-verification) to send a request through the coordinator.
 
 ## 6 Functional Verification
 
@@ -461,10 +502,10 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
 
 The serving commands enable the `hy_v4` reasoning and tool call parsers and automatic tool choice.
 
-Send requests to port `8000` for either the single-node service or the PD Coordinator:
+For the single-node service, set `BASE_URL=http://127.0.0.1:8000`. For PD disaggregation, set `BASE_URL="http://${DECODE_HOST_IP}:18085"` in the client terminal and send requests to the coordinator:
 
 ```bash
-curl http://127.0.0.1:8000/v1/chat/completions \
+curl "$BASE_URL/v1/chat/completions" \
     -H 'Content-Type: application/json' \
     -d '{
         "model":"hy4-flash",
@@ -538,7 +579,7 @@ Install EvalScope in the evaluation client environment:
 python -m pip install 'evalscope==1.15.0'
 ```
 
-Prepare the AIME2026 and GPQA-Diamond datasets and set their local paths. Run each dataset once with concurrency 16:
+Prepare the AIME2026 and GPQA-Diamond datasets and set their local paths. For PD disaggregation, set `API_URL="http://${DECODE_HOST_IP}:18085/v1"` instead of the single-node URL below. Run each dataset once with concurrency 16:
 
 ```bash
 export API_URL=http://127.0.0.1:8000/v1
@@ -594,7 +635,7 @@ The following results use the TP8 + EP service with FP8 weights, BF16 computatio
 
 ### 8.1 Using vLLM Bench
 
-Run the following benchmark against the service on port `8000`:
+Run the following benchmark against the single-node service on port `8000`. For PD disaggregation, replace `--base-url` with `"http://${DECODE_HOST_IP}:18085"`:
 
 ```bash
 export MODEL_PATH="/models/Hy4-Flash-FP8"
@@ -624,7 +665,7 @@ vllm bench serve \
 
 | Configuration | Single Node | Prefill | Decode |
 | --- | --- | --- | --- |
-| TP / DP | 8 / 1 | 1 / 4 | 1 / 4 |
+| TP / DP | 8 / 1 | 1 / 4 | 1 / 8 |
 | max-model-len | 1048576 | 1048576 | 1048576 |
 | max-num-seqs | 32 | 128 | 128 |
 | max-num-batched-tokens | 4096 | 4096 | 4096 |
@@ -636,11 +677,11 @@ vllm bench serve \
 | DFly speculative tokens | 5 | Disabled | 5 |
 | Engram CPU offload | Enabled | Enabled | Enabled |
 
-In the PD configuration, the MindIE Motor Coordinator listens on port `8000` and routes requests to the four Prefill endpoints (`8100`–`8103`) and four Decode endpoints (`8200`–`8203`).
+In the 1P1D configuration, the MindIE Motor Coordinator on host D listens on port `18085` and routes requests to the four Prefill rank endpoints (`19100`–`19103`) on host P and eight Decode rank endpoints (`19200`–`19207`) on host D.
 
 ### 9.2 Tuning Guidelines
 
-Keep the `prefill` and `decode` topology declarations consistent in both roles' `--kv-transfer-config`; the declarations must match the four-rank DP layout on each side. PD aggregation runs both phases in one engine and has no KV transfer to tune. For general tuning methods, refer to [Optimization and Tuning](../../developer_guide/performance_and_debug/optimization_and_tuning.md).
+Keep the `prefill` and `decode` topology declarations consistent in both roles' `--kv-transfer-config`; the declarations must match Prefill DP4 and Decode DP8. PD aggregation runs both phases in one engine and has no KV transfer to tune. For general tuning methods, refer to [Optimization and Tuning](../../developer_guide/performance_and_debug/optimization_and_tuning.md).
 
 ## 10 FAQ
 
@@ -648,12 +689,12 @@ For common environment and installation issues, refer to the [Public FAQs](../..
 
 ### 10.1 Engram Tables Are Replicated Across DP Ranks
 
-**Symptom:** Host-memory use increases when starting DP4 on either role.
+**Symptom:** Host-memory use increases when starting Prefill DP4 or Decode DP8.
 
-**Resolution:** Keep `"cpu_offload":true` and `"dp_shared_memory":true` in both roles' `--engram-config`. Prefill and Decode both run DP4, so both roles share the Engram tables across their local DP ranks, as shown in [Section 5.2](#52-pd-disaggregation-1p1d).
+**Resolution:** Keep `"cpu_offload":true` and `"dp_shared_memory":true` in both roles' `--engram-config`. Prefill runs DP4 and Decode runs DP8, so both roles share the Engram tables across their local DP ranks, as shown in [Section 5.2](#52-pd-disaggregation-1p1d).
 
 ### 10.2 Model Loading Is Still in Progress or Startup Fails
 
-Follow the Prefill and Decode launcher output while weights load and Decode graphs are captured. Start the Coordinator after all eight engine endpoints report `Application startup complete` and their `/health` endpoints return `200`.
+Follow the Prefill and Decode launcher output while weights load and Decode graphs are captured. Start the Coordinator after all twelve engine endpoints report `Application startup complete` and their `/health` endpoints return `200`.
 
 If a service exits, inspect its first error and check the model/source paths, visible NPUs, Engram configuration, and the HIXL settings in the corresponding role script. Automatic endpoint discovery requires HIXL 9.1.0 or later and `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'`; `ascend_local_comm_res_path` applies only when you use manual endpoint files.

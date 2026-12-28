@@ -16,9 +16,9 @@ The deployment configuration targets 950DT products. The examples in Section 5 u
 
 DFly 5 uses the checkpoint's embedded five-layer Fuse012 draft model with anchor-based sampling and logit correction to propose up to five tokens per decode step. Set `--speculative-config '{"method":"dfly","num_speculative_tokens":5}'` on the Decode service. The Prefill service does not run DFly.
 
-The following table summarizes the deployment configuration. In the 4P8D configuration, MindIE Motor routes requests to four Prefill ranks and eight Decode ranks across two hosts.
+The following table summarizes the deployment configuration. The 1P1D configuration has one Prefill instance and one Decode instance across two hosts. Prefill uses DP4 (four ranks) and Decode uses DP8 (eight ranks); these numbers describe the DP ranks, not the number of Prefill or Decode instances. MindIE Motor routes requests to the per-rank API endpoints.
 
-| Feature | 4P8D Prefill | 4P8D Decode |
+| Feature | 1P1D Prefill | 1P1D Decode |
 | --- | --- | --- |
 | Parallelism  | TP1, DP4, EP | TP1, DP8, EP |
 | Execution  | Eager | `FULL_DECODE_ONLY` |
@@ -112,7 +112,7 @@ Run the serving commands in Section 5 inside the container. For the remaining en
 
 For standard arguments, see [Serving Arguments](https://docs.vllm.ai/en/latest/cli/serve/#arguments). For Ascend options, see [Additional Configuration](../../user_guide/configuration/additional_config.md) and [Environment Variables](../../user_guide/configuration/env_vars.md).
 
-### 5.1 Prefill-Decode Disaggregation with KV Cache Pool (4P8D)
+### 5.1 Prefill-Decode Disaggregation with KV Cache Pool (1P1D)
 
 Select the hardware tab and follow the steps in order. Run the commands inside the containers prepared in Section 4.1. Both roles accept text and up to one image per request. Video input is disabled. Use checkpoints that include the vision encoder and processor configuration.
 
@@ -548,7 +548,7 @@ curl -fsS "http://${DECODE_HOST_IP}:18085/v1/chat/completions" \
     }'
 ```
 
-Example response from the 4P8D coordinator:
+Example response from the 1P1D coordinator:
 
 ```json
 {
@@ -570,7 +570,7 @@ Use the request ID in the full response to locate the KV transfer from host P in
 
 ### 6.2 Single Image
 
-Use the 4P8D coordinator from Section 5.1. Set `IMAGE_PATH` to a local PNG or JPEG of a single color. The client encodes the image as a data URL, so the model workers do not need access to the file.
+Use the 1P1D coordinator from Section 5.1. Set `IMAGE_PATH` to a local PNG or JPEG of a single color. The client encodes the image as a data URL, so the model workers do not need access to the file.
 
 ```bash
 export BASE_URL="http://${DECODE_HOST_IP}:18085"
