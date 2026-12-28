@@ -494,18 +494,29 @@
 #    Future Plan:
 #       Remove when all vLLM versions supported by this branch include #71191.
 #
-# ** 17b. File: platform/patch_token_budget.py**
+# ** 17b. File: platform/patch_spec_stop_boundary.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.renderers.online_renderer.OnlineRenderer.{__init__,render_chat,render_completion,render_responses}`
+#   1. `vllm.v1.core.sched.scheduler.Scheduler._update_request_with_output`
 #    Why:
-#       Clamping output to the remaining context can leave no room for drafts.
+#       Under FULL_DECODE_ONLY with speculative decoding and graph-only
+#       fine-grained TP (e.g. mlp_tensor_parallel_size > 1), scheduling near
+#       max_model_len clips num_new_tokens below 1 + num_spec_tokens, breaking
+#       uniform_decode, triggering eager fallback, and crashing DP-aligned
+#       graph execution.
 #    How:
-#       Apply the v0.31 input limit after rendering. Reserve draft slots for
-#       the current step and, with async scheduling, one pending verification.
-#    Related PR:
-#       https://github.com/vllm-project/vllm/pull/57035
+#       When speculative decoding, FULL_DECODE_ONLY, and
+#       finegrained_tp_config.requires_graph(vllm_config) are all enabled,
+#       reserve num_spec_tokens + num_sampled_tokens_per_step - 1 tokens (or
+#       2 * num_spec_tokens + num_sampled_tokens_per_step with async_scheduling)
+#       during _update_request_with_output so check_stop finishes the request
+#       cleanly with FINISHED_LENGTH_CAPPED before schedule() clips
+#       verification width.
+#    Related PR (if no, explain why):
+#       No upstream opt-in stop-boundary hook exists; supersedes #27480 on
+#       releases/v0.34.0.
 #    Future Plan:
-#       Drop after 0.34.0 and propose opt-in validation upstream if needed.
+#       Remove once graph-only fine-grained TP supports eager fallback or
+#       internal verification headroom is adopted.
 #
 # ** 18. File: platform/patch_speculative_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
