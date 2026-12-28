@@ -66,7 +66,7 @@ def test_preserves_same_shape_dtype_view_bitcast(target_dtype):
 
     # Verify runtime execution also preserves the reinterpreted dtype.
     gm = fx.GraphModule(torch.nn.Module(), graph)
-    inp = torch.randn(4, 8, dtype=torch.float16)
+    inp = torch.randn(4, 8).to(dtype=torch.float16)
     result = gm(inp)
     assert result.dtype == target_dtype
     assert torch.equal(result, inp.view(target_dtype))
