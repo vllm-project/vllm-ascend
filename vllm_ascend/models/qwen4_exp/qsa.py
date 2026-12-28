@@ -58,6 +58,7 @@ from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, Ful
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, MLAAttentionSpec, SparseCacheRole
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import get_sfa_pcp_global_metadata
 from vllm_ascend.attention.mxfp_v_scale import QSAMXFPVScale
 from vllm_ascend.attention.utils import (
@@ -1079,6 +1080,8 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         keys = self.compressed_key_cache.kv_cache
         indexer_format = getattr(self, "qsa_indexer_format", None)
         kwargs: dict[str, Any] = {}
+        if getattr(self, "use_bf16_union_attention", False):
+            kwargs["groups_only"] = True
         if indexer_format is not None:
             kwargs["indexer_format"] = indexer_format
             if getattr(self, "use_qli_read64", False):
@@ -1208,6 +1211,14 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                 raise ValueError("QSA INT8 C8 cache requires K, V and K scales")
             store_qsa_c8_kv_rows(key_cache, value_cache, kv_cache[2], slot_mapping, key, value, layer.fa_v.scale)
             return
+        if getattr(layer, "use_bf16_union_attention", False):
+            from vllm_ascend.ops.triton.qwen4_exp.union_bf16 import store_bf16_kkvv
+
+            if source_row_map is not None:
+                raise ValueError("BF16 Union cache writes do not support PCP source maps")
+            rows = slot_mapping.numel()
+            store_bf16_kkvv(key[:rows], value[:rows], slot_mapping, key_cache, value_cache)
+            return
         is_hnd = resolve_qsa_kv_layout(key_cache)[1] == "PA_BNBD"
         if kv_format is QSAKVCacheFormat.MXFP4_C4:
             store_qsa_mxfp4_kv(
@@ -1244,6 +1255,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         seq_lens: torch.Tensor | None = None,
         current_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
         dcp_topk: DCPTopK | None = None,
+        union_blocks: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if logical_positions is None or seq_lens is None:
             raise NotImplementedError(
@@ -1260,6 +1272,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
             seq_lens,
             current_kv,
             dcp_topk,
+            union_blocks,
         )
 
     def _dispatch_qsa(
@@ -1274,6 +1287,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         seq_lens: torch.Tensor,
         current_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
         dcp_topk: DCPTopK | None = None,
+        union_blocks: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run Union for planned prefill batches and format-specific GBSA otherwise."""
         num_tokens = attn_metadata.num_actual_tokens
@@ -1288,6 +1302,26 @@ class AscendQSAImpl(AttentionImplBase[Any]):
             return output
         compact_indices = _compact_qsa_indices(layer, num_tokens)
         key_cache, value_cache = kv_cache[:2]
+        if getattr(layer, "use_bf16_union_attention", False):
+            from .union_bf16.api import attention_from_raw
+
+            if union_blocks is None or batches is not None:
+                raise RuntimeError("Native Union requires fresh raw LI groups and local pages")
+            if self.scale != 0.0625:
+                raise ValueError("Native BF16 Union requires standard D256 scaling")
+            attention_from_raw(
+                query[:num_tokens],
+                key_cache,
+                value_cache,
+                union_blocks,
+                logical_positions[:num_tokens],
+                token_to_req[:num_tokens],
+                seq_lens,
+                attn_metadata.block_table,
+                output=output[:num_tokens],
+            )
+            return output
+
         key_cache = canonicalize_singleton_dim_strides(key_cache)
         value_cache = canonicalize_singleton_dim_strides(value_cache)
         if batches is not None:
@@ -1533,6 +1567,9 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         prepared_metadata_ids: set[int],
     ) -> None:
         """Prepare shared QSA inputs after all cache metadata has been built."""
+        if get_ascend_config().enable_qsa_union_bf16:
+            # The native backend produces Union metadata inside its opaque op.
+            return
         from vllm_ascend.models.qwen4_exp.attention_dispatch import prepare_qsa_union_batches
 
         try:
@@ -1762,6 +1799,10 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         if has_prefill and not full_graph_mode and all(phase_flags):
             metadata.mtp_prefill_reqs = common_attn_metadata.num_reqs
         metadata.qsa_qli_decode = not has_prefill
+        if get_ascend_config().enable_qsa_union_bf16:
+            # Native Union builds its own device metadata from fresh LI rows.
+            # Never construct CANN schedules against the KKVV cache views.
+            return metadata
         quantized = self.uses_quantized_cache()
         if has_prefill and (not quantized or self.uses_prefill_union()):
             metadata.qsa_request_plan = build_qsa_request_plan(
@@ -1886,6 +1927,12 @@ class AscendQSABackend(UpstreamQSABackend):  # type: ignore[valid-type, misc]
             raise ValueError("QSA page-major K/V slots require symmetric head sizes")
         pages = spec.block_size // block_size
         runtime_blocks = num_blocks * pages
+        if get_ascend_config().enable_qsa_union_bf16:
+            if spec.dtype != torch.bfloat16 or spec.num_kv_heads != 1 or spec.head_size != 256:
+                raise ValueError("Native BF16 Union requires one D256 KV head per local shard")
+            shape = (runtime_blocks, 1, 16, 128, 16)
+            return (shape, shape), (torch.bfloat16, torch.bfloat16)
+
         if layout is KVCacheLayout.LBHNC:
 
             def _view_shape(tokens: int, width: int) -> tuple[int, ...]:
@@ -2369,6 +2416,30 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         self._write_index_payload = use_pcp
         hisparse = is_qsa_hisparse_enabled(vllm_config)
         use_dcp = vllm_config.parallel_config.decode_context_parallel_size > 1
+        self.use_bf16_union_attention = get_ascend_config().enable_qsa_union_bf16
+        if self.use_bf16_union_attention:
+            from vllm_ascend.device.device_config import get_ascend_device_type
+            from vllm_ascend.device.hardware import AscendDeviceType
+
+            if (
+                get_ascend_device_type() != AscendDeviceType.A3
+                or use_pcp
+                or use_dcp
+                or hisparse
+                or kv_format is not QSAKVCacheFormat.BF16
+                or indexer_format is not QSAIndexerFormat.BF16
+                or vllm_config.speculative_config is not None
+                or vllm_config.lora_config is not None
+                or vllm_config.quant_config is not None
+                or vllm_config.kv_transfer_config is not None
+                or getattr(vllm_config.parallel_config, "use_ubatching", False)
+            ):
+                raise ValueError(
+                    "Native Union currently requires A3 BF16, local pages, no quantization/LoRA/speculation/ubatching"
+                )
+            if not get_ascend_config().qsa_union_bf16_assets:
+                raise ValueError("Build native assets and set qsa_union_bf16_assets before enabling Union")
+
         if use_dcp and kv_format.is_mx:
             raise NotImplementedError(
                 f"QSA DCP gather does not support the separate {effective_cache_dtype.upper()} K/V scale caches"
@@ -2407,8 +2478,23 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         if use_dcp and self.indexer.compress_ratio != GBSA_COMPRESS_RATIO:
             raise ValueError(f"QSA DCP GBSA requires compression ratio {GBSA_COMPRESS_RATIO}")
         self.is_mtp_qsa = "mtp" in prefix.split(".")
+        if self.use_bf16_union_attention and self.is_mtp_qsa:
+            raise ValueError("Native BF16 Union does not support MTP selection reuse")
+
         self.qsa_kv_format = kv_format
         self.indexer.configure_cache_format(indexer_format)
+        self.indexer.use_bf16_union_attention = self.use_bf16_union_attention
+        if self.use_bf16_union_attention and self.indexer.skip_topk:
+            raise ValueError("Native BF16 Union does not support top-k selection reuse")
+
+        if self.use_bf16_union_attention and (
+            self.num_kv_heads != 1
+            or self.head_dim != 256
+            or self.indexer.compress_ratio != 4
+            or self.indexer.token_topk != 2048
+        ):
+            raise ValueError("Native BF16 Union requires local KV-head=1, D256, ratio=4 and token_topk=2048")
+
         parallel = vllm_config.parallel_config
         kv_role = getattr(getattr(vllm_config, "kv_transfer_config", None), "kv_role", None)
         self.indexer.qli_read64_prefill = kv_role == "kv_producer"
@@ -2583,6 +2669,10 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
     def process_weights_after_loading(self) -> None:
         super().process_weights_after_loading()
         validate_oscar_rotations(self)
+        if self.use_bf16_union_attention:
+            from .union_bf16.api import initialize
+
+            initialize(next(self.parameters()).device, get_ascend_config().qsa_union_bf16_assets)
         kv_format = layer_kv_format(self)
         if kv_format.is_mx:
             # Once bound, the worker validates residency before publishing a
@@ -2766,6 +2856,21 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         )
 
     def bind_kv_cache(self, kv_cache: QSAKVCache | torch.Tensor) -> None:
+        if self.use_bf16_union_attention:
+            if not isinstance(kv_cache, tuple) or len(kv_cache) != 2:
+                raise ValueError("Native Union needs page-major tuple cache views")
+            canonical = []
+            for cache in kv_cache:
+                if cache.ndim != 5 or tuple(cache.shape[1:]) != (1, 16, 128, 16):
+                    raise ValueError("Native Union received an incompatible cache view")
+                # Singleton head stride is semantically free; use the K+V head
+                # payload stride expected by both reader and writer ABIs.
+                canonical.append(cache.as_strided(cache.shape, (cache.stride(0), 65536, 2048, 16, 1)))
+            key, value = canonical
+            if value.data_ptr() != key.data_ptr() + 65536:
+                raise ValueError("Native Union requires adjacent K/V payloads in each physical page")
+            self.kv_cache = key, value
+            return
         if layer_kv_format(self).is_mx:
             QSAMXFPVScale.bind(self, kv_cache)
             return
@@ -2896,6 +3001,8 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         projected_index_key: torch.Tensor | None = None,
         select_rows: torch.Tensor | None = None,
     ) -> None:
+        if self.use_bf16_union_attention and self.indexer.skip_topk:
+            raise ValueError("Native BF16 Union requires fresh raw LI selections on every call")
         metadata = get_forward_context().attn_metadata
         if isinstance(metadata, list):
             metadata = metadata[0]
@@ -2970,7 +3077,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             main_kv_payload = None
         # DCP gathers read the main cache before the deferred indexer can store it.
         use_dcp = getattr(main_metadata, "qsa_dcp_batches", None) is not None
-        if hisparse or use_dcp:
+        if hisparse or use_dcp or self.use_bf16_union_attention:
             main_key_cache = main_value_cache = None
         else:
             main_key_cache, main_value_cache = (_qsa_cache_store_view(cache) for cache in self.kv_cache[:2])
@@ -3061,7 +3168,8 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 projected_index_key=projected_index_key,
                 indexer_pcp_payload=indexer_pcp_payload,
             )[0]
-        if selected.shape != (out_rows, self.indexer.output_width):
+        expected_width = 512 if self.use_bf16_union_attention else self.indexer.output_width
+        if selected.shape != (out_rows, expected_width):
             raise RuntimeError("QSA indexer returned an invalid selection shape")
         if rotated is not None:
             main_stream.wait_stream(aux_stream)
@@ -3101,6 +3209,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 seq_lens=side_metadata.seq_lens,
                 current_kv=(write_key, write_value),
                 dcp_topk=dcp_topk,
+                union_blocks=selected if self.use_bf16_union_attention else None,
             )
         restore_oscar_output_(self, output)
         if select_rows is not None:

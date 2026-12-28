@@ -992,6 +992,10 @@ class AscendConfig:
     # This switches the prefill recurrence; keep opt-in until cold/cache-hit
     # numerical equivalence and performance are qualified on supported NPUs.
     gdn_internal_prefill_checkpoints: bool = False
+    # Source-built A3 BF16 KKVV Union backend; select before the first cache write.
+    enable_qsa_union_bf16: bool = False
+    qsa_union_bf16_assets: str = ""
+
     enable_shared_expert_dp: bool = False
     # Kept for compatibility after vLLM removed the sequence-parallel compilation pass.
     enable_sp_by_pass: bool = False
