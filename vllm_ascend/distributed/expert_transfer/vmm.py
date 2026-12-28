@@ -63,7 +63,7 @@ class VMMExpertStorage:
         _acl(self.rt.map_mem, address, size, 0, handle, 0)
         self.mappings.append(address)
 
-    def _view(self, addr, template, rows, row_bytes):
+    def _view(self, addr, template, rows, layout):
         import torch_npu
 
         transposed = not template.is_contiguous()
@@ -75,7 +75,7 @@ class VMMExpertStorage:
         scale_shape = base.shape[2:] if base.ndim == 4 and fmt == torch_npu.Format.ND else None
         if scale_shape:
             base = base.flatten(2)
-        size = rows * row_bytes
+        size = rows * layout[-1]
         metadata = dict(
             size=torch.Size((rows, *base.shape[1:])),
             stride=base.stride(),
@@ -98,21 +98,21 @@ class VMMExpertStorage:
             view = view.unflatten(2, scale_shape)
         if transposed:
             view = view.transpose(1, 2)
-        if view.data_ptr() != addr or view.shape[0] != rows or native_layout(view) != native_layout(template):
+        if view.data_ptr() != addr or view.shape[0] != rows or native_layout(view) != layout:
             raise ValueError("expert VMM view changed the native weight layout")
         return view
 
-    def bind(self, layer, resident, count):
+    def bind(self, layer, layout, rows, count):
         """Move the resident rows once, before releasing this layer's Torch allocations."""
-        rows = next(iter(resident.values())).shape[0]
-        layout = {k: native_layout(t) for k, t in resident.items()}
         if self.layout is not None and self.layout != (rows, count, layout):
             raise ValueError("shared expert slots require identical device and native layouts")
 
         self.layout = (rows, count, layout)
         weights: tuple[dict, dict] = ({}, {})
-        for name, prefix in resident.items():
-            stride = layout[name][-1]
+        for name, spec in layout.items():
+            param = getattr(layer, name)
+            prefix = param.detach()
+            stride = spec[-1]
             cut = round_up(rows * stride, self.grain)
             size = round_up(count * stride, self.grain)
             # Keep the first suffix bytes in the last private page to avoid padding between rows.
@@ -125,10 +125,9 @@ class VMMExpertStorage:
                 self._map(addr, cut, private)
                 if size > cut:
                     self._map(addr + cut, size - cut, self.tails[name][slot])
-                bundle[name] = self._view(addr, prefix, count, stride)
+                bundle[name] = self._view(addr, prefix, count, spec)
             copy_physical(weights[0][name], prefix, rows * stride, ACL_MEMCPY_DEVICE_TO_DEVICE)
-            param = getattr(layer, name)
-            param.data = self._view(weights[0][name].data_ptr(), prefix, rows, stride)
+            param.data = self._view(weights[0][name].data_ptr(), prefix, rows, spec)
             self.params.append((weakref.ref(param), param.data_ptr()))
         return weights
 

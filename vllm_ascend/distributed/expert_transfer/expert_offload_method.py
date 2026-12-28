@@ -7,7 +7,6 @@ import torch
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.quantization.method_adapters import AscendFusedMoEMethod
-from vllm_ascend.quantization.quant_type import QuantType
 
 
 class ExpertOffloadMoEMethod(AscendFusedMoEMethod):
@@ -15,18 +14,6 @@ class ExpertOffloadMoEMethod(AscendFusedMoEMethod):
 
     # Prevent the loader from moving the complete CPU layer to the NPU.
     requires_device_loading: bool = False
-
-    def __init__(self, native_method, moe_config, *, prefill: bool = False) -> None:
-        if not prefill and not isinstance(native_method, AscendFusedMoEMethod):
-            raise ValueError(
-                "selected quantization method does not support expert offload; "
-                "a supported Ascend quantized routed-expert scheme is required"
-            )
-        if not prefill and native_method.quant_method.quant_type not in (QuantType.W4A8MXFP, QuantType.W8A8MXFP):
-            raise ValueError(
-                f"expert offload supports only W4A8-MXFP and W8A8-MXFP; got {native_method.quant_method.quant_type}"
-            )
-        super().__init__(getattr(native_method, "quant_method", native_method), moe_config)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         layer._expert_offload_binding.initialize_storage(layer)
@@ -42,11 +29,10 @@ class ExpertOffloadMoEMethod(AscendFusedMoEMethod):
     ) -> torch.Tensor:
         binding = layer._expert_offload_binding
         original_comm = _EXTRA_CTX.moe_comm_method
-        execution_layer, physical_topk_ids, execution_weights, execution_comm = binding.prepare(
-            layer, topk_ids, topk_weights
-        )
-        completed = False
         try:
+            execution_layer, physical_topk_ids, execution_weights, execution_comm = binding.prepare(
+                layer, topk_ids, topk_weights
+            )
             _EXTRA_CTX.moe_comm_method = execution_comm
             result = super().apply(
                 layer=execution_layer,
@@ -56,8 +42,7 @@ class ExpertOffloadMoEMethod(AscendFusedMoEMethod):
                 shared_experts=shared_experts,
                 shared_experts_input=shared_experts_input,
             )
-            completed = True
-            return result
         finally:
             _EXTRA_CTX.moe_comm_method = original_comm
-            binding.manager.full_pool.finish_layer(binding, completed=completed)
+        binding.manager.full_pool.finish_layer(binding)
+        return result

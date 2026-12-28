@@ -98,8 +98,6 @@ class TorchExpertTransfer:
                 )
             previous_source = None
             for slot, source, direction, allocation in copies:
-                if not 0 <= slot < destination_weights[name].shape[0]:
-                    raise ValueError(f"invalid destination row for {name}")
                 destination_ptr = destination + slot * expert_bytes
                 # Merge only adjacent slots within one source allocation and tensor.
                 if (

@@ -150,10 +150,20 @@ The following example reserves 84 slots per layer.
 --additional-config '{"expert_offload_config":{"enabled":true,"num_device_experts":84}}'
 ```
 
-For W4A8 MXFP prefill workers, set `prefill_host_allocator` to `"memfabric"`
-if Torch cannot allocate enough pinned memory. Reserve 2 MiB HugeTLB pages
-on the host before startup. Each worker sizes its pool from its local offloaded
-weights and scales. Startup fails if any part of the pool uses ordinary pages.
+If Torch cannot allocate enough pinned memory, startup stops. On W4A8 MXFP
+prefill workers you can switch to `prefill_host_allocator="memfabric"`.
+Install the memfabric LOCAL/AICPU runtime and its AICPU kernels on each worker.
+Before starting the workers, reserve 2 MiB HugeTLB pages on each host for all
+local ranks and set `MF_HYBM_ENABLE_4K_PAGE=0` in the worker environment.
+Each rank sizes its pool from its offloaded weights and scales. Check the free
+page count on the host and allow for any pages already reserved by other jobs.
+
+```bash
+grep -E 'HugePages_(Free|Rsvd)|Hugepagesize' /proc/meminfo
+export MF_HYBM_ENABLE_4K_PAGE=0
+```
+
+Pass the following option to the dedicated prefill worker.
 
 ```bash
 --additional-config '{"expert_offload_config":{"enabled":true,"num_device_experts":40,"prefill_host_allocator":"memfabric"}}'
@@ -190,8 +200,7 @@ On Ascend 950, modes 0 and 1 use regular weights. Mode 2 selects the CANN MegaMo
 For MegaMoE, the host waits for the previous reader of each slot before submitting more work to limit temporary memory use. H2D prefetch remains asynchronous.
 Shared-expert fusion (mode 3) is unsupported with prefill offload.
 
-Memfabric requires W4A8 MXFP weights with byte-compatible storage, the LOCAL/AICPU runtime, `MF_HYBM_ENABLE_4K_PAGE=0` and 2 MiB HugeTLB pages.
-Workers verify memfabric allocations in `/proc/self/smaps` before loading.
+Workers check the full memfabric allocation in `/proc/self/smaps` and stop if any part uses ordinary pages.
 
 <span id="engram_config"></span>**engram_config: local storage and shared pools**
 

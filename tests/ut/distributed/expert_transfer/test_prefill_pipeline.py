@@ -4,11 +4,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from vllm_ascend.ascend_config import AscendConfig, ExpertOffloadConfig
-from vllm_ascend.ascend_forward_context import MoECommType
+from vllm_ascend.ascend_config import ExpertOffloadConfig
 from vllm_ascend.distributed.expert_transfer import expert_offload_manager as mod
 from vllm_ascend.distributed.expert_transfer import static_policy
 from vllm_ascend.distributed.expert_transfer.expert_offload_utils import prepare_batch
+from vllm_ascend.models.host_offload import track_host_offload_owners
 
 
 class Task:
@@ -117,7 +117,9 @@ def make_pool(monkeypatch, layers=4):
 
 def submit_compute(pool, binding, state):
     if pool.static_policy:
-        static_policy.StaticLayerBinding.prepare(binding, None, None, None)
+        layer = SimpleNamespace(ascend_expert_map=object())
+        view, *_ = static_policy.StaticLayerBinding.prepare(binding, layer, None, None)
+        assert view.ascend_expert_map is layer.ascend_expert_map
         weights = binding.weights[pool.owners.index(binding)]
     else:
         weights, _ = pool.load_layer(binding)
@@ -305,35 +307,33 @@ def test_native_allocation_always_uses_two_buffers(monkeypatch, layers, device_t
     assert (pool.load_stream is not None) == (enabled and device_type == "npu")
 
 
-@pytest.mark.parametrize("mode", [1, 2])
-def test_normalized_mc2_weight_layout(monkeypatch, mode):
-    monkeypatch.setattr("vllm_ascend.ascend_config.importlib.util.find_spec", lambda name: object())
-    config = AscendConfig(sparse_kv_offload_config=SimpleNamespace(enabled=False), enable_fused_mc2=mode)
-    assert config.enable_fused_mc2 == 1
-    assert static_policy.StaticExpertPolicy(config).mega_mode is (mode == 2)
-
-
 @pytest.mark.parametrize("layers", [1, 2, 3, 4])
 @pytest.mark.parametrize("mode", [None, 0, 2])
 def test_wrap_prefetch(monkeypatch, layers, mode):
     manager, pool, bindings, state, load, calls = make_pool(monkeypatch, layers)
     if mode is not None:
-        mega = mode == 2
-        comm = MoECommType.FUSED_MC2 if mega else MoECommType.MC2
-        ctx = SimpleNamespace(capturing=False, moe_comm_type=comm, use_mega_moe=mega, moe_comm_method=None)
-        monkeypatch.setattr("vllm_ascend.ascend_forward_context._EXTRA_CTX", ctx)
+        monkeypatch.setattr("vllm_ascend.ascend_forward_context._EXTRA_CTX", SimpleNamespace(moe_comm_method=None))
+        monkeypatch.setattr(static_policy, "get_current_vllm_config", lambda: mode)
+        monkeypatch.setattr(static_policy, "use_cann_megamoe", lambda m: m == 2)
         opts = ExpertOffloadConfig(enabled=True, num_device_experts=2)
-        config = SimpleNamespace(expert_offload_config=opts, enable_fused_mc2=int(mega), _megamoe_supported=mega)
-        policy = static_policy.StaticExpertPolicy(config)
+        with track_host_offload_owners():
+            policy = static_policy.StaticExpertPolicy.for_current_load(SimpleNamespace(expert_offload_config=opts))
         policy.bindings = bindings
         for i, b in enumerate(bindings):
             b.static_policy, b.moe_instance_id = policy, i
             b.num_static, b.num_rotating, b.weights, b.plans = 2, 2, pool.buffers, []
             b.host_store = i
         copy = mod.TorchExpertTransfer.copy_experts
-        monkeypatch.setattr(mod.TorchExpertTransfer, "_copy_parameters", lambda i, dst, *_: (i, dst))
+
+        def plan(i, dst, loads, *_):
+            assert loads == ((0, 2), (1, 3))
+            return i, dst
+
+        monkeypatch.setattr(mod.TorchExpertTransfer, "_copy_parameters", plan)
         monkeypatch.setattr(static_policy, "submit_acl", lambda p, s: copy(p[0], None, p[1], (), None, stream=s))
-        pool.allocate(bindings)
+        pool.allocate(reversed(bindings))
+        assert pool.bindings is policy.bindings
+        manager.prepare_graph_capture(None, lambda: pytest.fail("eager prefill must skip graph setup"))
 
     for epoch in range(3):
         manager.prepare_batch(None)

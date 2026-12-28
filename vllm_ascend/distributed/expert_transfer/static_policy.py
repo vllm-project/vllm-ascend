@@ -34,16 +34,14 @@ class StaticLayerBinding:
         self.static_policy = policy
         self.pool: FullExpertPool
         self.moe_instance_id = len(policy.bindings)
-        policy.bindings.append(self)
         self.weights: tuple[dict, ...] = ()
         self.plans: list = []
         moe_config = layer.moe_config
         self.native = native
         self.quant_type = layer.quant_method.quant_method.quant_type
-        if self.quant_type not in WEIGHT_NAMES:
-            raise ValueError(f"unsupported static offload quantization: {self.quant_type}")
         if (policy.mega_mode or policy.memfabric) and self.quant_type != QuantType.W4A8MXFP:
             raise ValueError("CANN MegaMoE and memfabric require W4A8 MXFP weights")
+        self.host_store = HostExpertStore(layer, WEIGHT_NAMES[self.quant_type])
         weight_loader = layer.weight_loader
         self.layer_name = layer.layer_name
         self.num_experts = moe_config.num_local_experts
@@ -55,13 +53,12 @@ class StaticLayerBinding:
         names: dict[int, str] = {}
 
         def load(param, loaded_weight, weight_name, shard_id, expert_id, *args, **attrs):
-            if self.moe_instance_id not in policy._staging_modules:
-                raise RuntimeError("static expert weights cannot be reloaded in place")
+            staging = policy._staging_modules[self.moe_instance_id]
             if policy.memfabric and policy._reuse is None:
                 policy._reuse = policy.memfabric.bind_staging(policy._staging_modules)
             local = local_ids[expert_id] if 0 <= expert_id < len(local_ids) else -1
             if local >= self.num_static:
-                param = getattr(policy._staging_modules[self.moe_instance_id], names[id(param)])
+                param = getattr(staging, names[id(param)])
                 expert_id = inverse[local - self.num_static]
             return weight_loader(param, loaded_weight, weight_name, shard_id, expert_id, *args, **attrs)
 
@@ -84,6 +81,7 @@ class StaticLayerBinding:
             prefix.weight_loader = load
             names[id(prefix)] = name
         policy._staging_modules[self.moe_instance_id] = staging
+        policy.bindings.append(self)
 
     @staticmethod
     def prepare_mega_weights(layer):
@@ -102,12 +100,9 @@ class StaticLayerBinding:
         policy = self.static_policy
         index = self.moe_instance_id
         staging = policy._staging_modules.pop(index)
-        self.host_store = HostExpertStore(layer, WEIGHT_NAMES[self.quant_type])
         staging.activation = layer.activation
         prepare = self.native.process_weights_after_loading
         if policy.mega_mode:
-            if not use_cann_megamoe(get_current_vllm_config()):
-                raise ValueError("static CANN MegaMoE is unavailable for this EP configuration")
             layer.quant_method.quant_method.use_expert_weight_list = True
             prepare = self.prepare_mega_weights
         prepare(layer)
@@ -118,20 +113,14 @@ class StaticLayerBinding:
             self.host_store.names += ("w13_scale_bias", "w2_scale_bias")
         torch.npu.current_stream().synchronize()  # Finish NZ conversions before D2H.
         reuse = policy._reuse.pop(index) if policy.memfabric else None
-        resident = self.host_store.prepare_suffix(layer, staging, self.num_static, reuse=reuse)
+        layout = self.host_store.prepare_suffix(layer, staging, self.num_static, reuse=reuse)
         del staging
-        self.device = next(iter(resident.values())).device
+        self.device = layer.w13_weight.device
         policy.storage = policy.storage or VMMExpertStorage(self.device)
-        self.weights = policy.storage.bind(layer, resident, self.num_experts)
+        self.weights = policy.storage.bind(layer, layout, self.num_static, self.num_experts)
 
     def prepare(self, layer, topk_ids, topk_weights):
-        from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
-
-        if _EXTRA_CTX.capturing or torch.npu.is_current_stream_capturing():
-            raise RuntimeError("static expert offload requires eager execution")
-        fused = _EXTRA_CTX.moe_comm_type == MoECommType.FUSED_MC2
-        if fused != self.static_policy.mega_mode or (fused and not _EXTRA_CTX.use_mega_moe):
-            raise RuntimeError("MoE communication method does not match the static weight layout")
+        from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 
         pool = self.pool
         tensors, _ = pool.load_layer(self)
@@ -143,22 +132,21 @@ class StaticLayerBinding:
             state.slot_free.synchronize()
             tensors = {**tensors, **{name + "_list": [value] for name, value in tensors.items()}}
         view = ExpertWeightView(layer, tensors)
-        view.ascend_expert_map = getattr(layer, "ascend_expert_map", None)
+        view.ascend_expert_map = layer.ascend_expert_map
         return view, topk_ids, topk_weights, _EXTRA_CTX.moe_comm_method
 
 
 class StaticExpertPolicy:
     """Model-local staging and stream dependencies for FullExpertPool."""
 
-    def __init__(self, ascend_config):
-        self.options = cfg = ascend_config.expert_offload_config
-        # A5 mode 1 uses regular weights. Only mode 2 with CANN available selects MegaMoE.
-        self.mega_mode = bool(ascend_config.enable_fused_mc2 and ascend_config._megamoe_supported)
+    def __init__(self, options, mega_mode):
+        self.options = options
+        self.mega_mode = mega_mode
         self.bindings: list[StaticLayerBinding] = []
         self.storage: VMMExpertStorage | None = None
         self._staging_modules: dict[int, torch.nn.Module] = {}
         self._reuse = None
-        self.memfabric = MemfabricPool() if cfg.prefill_host_allocator == "memfabric" else None
+        self.memfabric = MemfabricPool() if options.prefill_host_allocator == "memfabric" else None
         self.slot_states = []
 
     @classmethod
@@ -170,7 +158,7 @@ class StaticExpertPolicy:
         for owner in owners:
             if isinstance(owner, cls):
                 return owner
-        policy = cls(ascend_config)
+        policy = cls(ascend_config.expert_offload_config, use_cann_megamoe(get_current_vllm_config()))
         register_host_offload_owner(policy)
         return policy
 
@@ -202,7 +190,10 @@ class StaticExpertPolicy:
                 del layer._replace_quant_method
                 layer._replace_quant_method(native)
                 del layer.quant_method
-            layer.quant_method = ExpertOffloadMoEMethod(native, layer.moe_config, prefill=True)
+                scheme = native
+            else:
+                scheme = native.quant_method
+            layer.quant_method = ExpertOffloadMoEMethod(scheme, layer.moe_config)
             layer._expert_offload_binding = StaticLayerBinding(self, layer, native)
 
         if layer.quant_config is None:
@@ -211,12 +202,11 @@ class StaticExpertPolicy:
             attach(layer.quant_method)
 
     def initialize_pool(self, pool):
-        pool.bindings.sort(key=lambda b: b.moe_instance_id)
-        if pool.bindings != self.bindings:
-            raise ValueError("missing or duplicate expert layer in the static pool")
+        pool.bindings = self.bindings
         for binding in self.bindings:
             binding.pool = pool
-            host = tuple((i, i) for i in range(binding.num_static, binding.num_experts))
+            # The host stores only the suffix. Host row zero goes to local slot S.
+            host = tuple(enumerate(range(binding.num_static, binding.num_experts)))
             for weights in binding.weights:
                 plan = TorchExpertTransfer._copy_parameters(binding.host_store, weights, host, None, ())
                 if self.memfabric:
@@ -231,17 +221,13 @@ class StaticExpertPolicy:
     def submit(self, binding, slot, stream):
         state = self.slot_states[slot]
         upload = stream if stream is not None else torch.npu.current_stream(binding.device)
-        try:
-            with torch.npu.stream(upload):
-                upload.wait_event(state.slot_free)
-                if self.memfabric:
-                    self.memfabric.submit(binding.plans[slot], binding.device)
-                else:
-                    submit_acl(binding.plans[slot], upload)
-                state.copy_done.record(upload)
-        except BaseException:
-            upload.synchronize()
-            raise
+        with torch.npu.stream(upload):
+            upload.wait_event(state.slot_free)
+            if self.memfabric:
+                self.memfabric.submit(binding.plans[slot], binding.device)
+            else:
+                submit_acl(binding.plans[slot], upload)
+            state.copy_done.record(upload)
 
     def close_host_offload(self) -> None:
         self._staging_modules.clear()
@@ -249,8 +235,7 @@ class StaticExpertPolicy:
         for binding in self.bindings:
             binding.plans.clear()
             binding.weights = ()
-            if hasattr(binding, "host_store"):
-                binding.host_store.prepared.clear()
+            binding.host_store.prepared.clear()
         self.bindings.clear()
         self.slot_states.clear()
         if self.storage:

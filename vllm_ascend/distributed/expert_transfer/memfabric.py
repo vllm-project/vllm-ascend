@@ -89,10 +89,8 @@ class MemfabricPool:
         layout = []
         offset = 0
         for mid, module in modules.items():
-            params = dict(module.named_parameters())
-            if params.keys() != set(MXFPExpertAdapter.tensor_names):
-                raise ValueError(f"unexpected MXFP staging layout for layer {mid}")
-            for name, param in params.items():
+            for name in MXFPExpertAdapter.tensor_names:
+                param = getattr(module, name)
                 layout.append((mid, name, param, offset))
                 offset += round_up(param.nbytes, 512)
 

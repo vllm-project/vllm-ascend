@@ -24,7 +24,7 @@ from vllm_ascend.distributed.expert_transfer.expert_offload_manager import (
 from vllm_ascend.distributed.expert_transfer.expert_offload_utils import ExpertMapBuffer, get_manager
 from vllm_ascend.distributed.expert_transfer.expert_weight_transfer import TorchExpertTransfer
 from vllm_ascend.distributed.expert_transfer.lrc_policy import LRCExpertCachePolicy
-from vllm_ascend.distributed.expert_transfer.vmm import VMMExpertStorage
+from vllm_ascend.distributed.expert_transfer.vmm import VMMExpertStorage, native_layout
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
     AscendW4A8MXFPDSDynamicFusedMoEMethod,
     maybe_normalize_mxfp_scale_layout,
@@ -117,7 +117,10 @@ def test_static_dual_va_nz_gmm(expert_bundle):
     torch.npu.current_stream().synchronize()
     storage = VMMExpertStorage(device)
     try:
-        views = [storage.bind(SimpleNamespace(**prefix), prefix, count) for prefix in prefixes]
+        views = [
+            storage.bind(SimpleNamespace(**prefix), {k: native_layout(v) for k, v in prefix.items()}, len(ids), count)
+            for prefix, ids in zip(prefixes, groups)
+        ]
         for slots in ((0, 1), (1, 0)):
             for i, slot in enumerate(slots):
                 loads = [(groups[i][-1] + 1, row) for row in range(2, count)]

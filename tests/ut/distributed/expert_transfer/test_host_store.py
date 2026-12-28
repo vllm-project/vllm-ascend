@@ -64,7 +64,7 @@ def test_nz_transfer_counts_physical_padding_and_slot_offset(native_runtime, fir
         layer = SimpleNamespace(local_num_experts=3, weight=torch.zeros(2, 2, 6)[..., :3])
         store = HostExpertStore(layer, ("weight",))
         store.prepare_suffix(layer, SimpleNamespace(weight=source), first)
-    TorchExpertTransfer.copy_experts(adapter, store, {"weight": destination}, ((first, 2),), "cpu")
+    TorchExpertTransfer.copy_experts(adapter, store, {"weight": destination}, ((0, 2),), "cpu")
     assert not destination[:2].count_nonzero()
     torch.testing.assert_close(destination[2].reshape(-1), torch.arange(12, dtype=torch.float32))
 
