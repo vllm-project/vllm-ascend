@@ -7,7 +7,7 @@ from vllm.distributed import get_dcp_group, get_pcp_group, get_tp_group
 from vllm.logger import logger
 
 import vllm_ascend.ops.triton.dcp.dcp_a2a  # noqa: F401
-from vllm_ascend.utils import enable_sfa
+from vllm_ascend.utils import enable_sfa, vllm_version_is
 
 
 def get_cp_max_num_reqs(vllm_config: Any) -> int:
@@ -24,7 +24,16 @@ def use_dcp_q_replicate(vllm_config) -> bool:
         if envs.is_set("VLLM_DCP_Q_REPLICATE")
         else bool(getattr(parallel, "dcp_q_replicate", False))
     )
-    if not requested or parallel.decode_context_parallel_size <= 1 or parallel.prefill_context_parallel_size > 1:
+    if parallel.decode_context_parallel_size <= 1 or parallel.prefill_context_parallel_size > 1:
+        return False
+    if not vllm_version_is("0.36.0"):
+        from vllm.config import ParallelGroup
+
+        # vLLM resolves both -tp.q_proj and the legacy flag into this group.
+        # Look it up as the upstream MLA constructor does so model-load validation sees the consumer.
+        if ParallelGroup.Q_PROJ in parallel.tensor_parallel_group_sizes:
+            requested = get_tp_group(ParallelGroup.Q_PROJ).world_size < parallel.tensor_parallel_size
+    if not requested:
         return False
     if enable_sfa(vllm_config):
         logger.warning_once("Ascend dcp_q_replicate is not supported for SFA; disabling Q replication.")
