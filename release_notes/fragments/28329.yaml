@@ -1,0 +1,6 @@
+pr: 28329
+entries:
+  - category: dependency
+    text: >-
+      Building or installing vLLM Ascend now requires triton-ascend
+      3.6.0.post3 in place of 3.6.0+dev20261215.
