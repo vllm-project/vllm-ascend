@@ -1059,6 +1059,8 @@ class AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
         vc = vllm_config
+        if self.enable_qwen4_hc_prefill_window and getattr(vc, "lora_config", None) is not None:
+            raise ValueError("HC Prefill window weights do not include LoRA adapters")
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         shared_config = self.shared_engram
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None
