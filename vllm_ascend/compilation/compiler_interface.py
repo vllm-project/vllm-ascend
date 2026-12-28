@@ -46,7 +46,7 @@ def compile_fx(graph: GraphModule, example_inputs: list, inner_compile: Callable
     # backend does not produce. vLLM's own backends turn the option off for the compile
     # (see vllm/compilation/compiler_interface.py); do the same here. Only the caching of
     # the compiled graph changes, not the computation.
-    with torch._functorch.config.patch("bundled_autograd_cache", False):
+    with torch._functorch.config.patch(bundled_autograd_cache=False):
         return aot_autograd(fw_compiler=inner_compile)(graph, example_inputs)
 
 

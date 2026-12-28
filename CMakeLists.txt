@@ -26,7 +26,7 @@ run_python(TORCH_VERSION
   "import torch; print(torch.__version__)" "Failed to locate torch path")
 # check torch version is 2.10.0
 # torch 2.11 build: accept 2.10.0 .. <2.12.0 instead of exactly 2.10.0
-if(${TORCH_VERSION} VERSION_LESS "2.10.0" OR ${TORCH_VERSION} VERSION_GREATER_EQUAL "2.12.0")
+if("${TORCH_VERSION}" VERSION_LESS "2.10.0" OR "${TORCH_VERSION}" VERSION_GREATER_EQUAL "2.12.0")
   message(FATAL_ERROR "Expected PyTorch version 2.10.0 up to below 2.12.0, but found ${TORCH_VERSION}")
 endif()
 
