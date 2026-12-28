@@ -5,15 +5,13 @@ from torch import nn
 from vllm.distributed import get_tensor_model_parallel_world_size, tensor_model_parallel_all_reduce
 from vllm.models.mistral.mistral5.nvidia.mlp import ClampedReLU2FeedForward  # type: ignore[import-not-found]
 
-from .ops import combine_tokens, route_tokens, routed_clamped_relu2
+from .ops import clamped_relu2, combine_tokens, route_tokens
 
 
 class NanoFFN(ClampedReLU2FeedForward):
     def forward(self, hidden_states):
         x, _ = self.w1(hidden_states)
-        # Dense and shared FFNs cast after squaring. Routed experts round before ReLU.
-        clamped = self.clamp_scale * torch.tanh(x.float() / self.clamp_scale)
-        output, _ = self.w2(torch.relu(clamped).square().to(x.dtype))
+        output, _ = self.w2(clamped_relu2(x, self.clamp_scale, routed=False))
         return output
 
 
@@ -50,7 +48,7 @@ class NanoExperts(nn.Module):
         hidden = torch_npu.npu_grouped_matmul(
             x=[grouped], weight=[self.w1], group_list=ends, group_list_type=0, split_item=2, group_type=0
         )[0]
-        activated = routed_clamped_relu2(hidden, self.limit)
+        activated = clamped_relu2(hidden, self.limit, routed=True)
         output = torch_npu.npu_grouped_matmul(
             x=[activated], weight=[self.w2], group_list=ends, group_list_type=0, split_item=2, group_type=0
         )[0]

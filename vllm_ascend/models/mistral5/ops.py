@@ -6,14 +6,30 @@ import torch.nn.functional as F
 from vllm.model_executor.layers.quantization.utils.mxfp4_utils import dequantize_mxfp4_e8m0
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, PAD_SLOT_ID
 
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.triton.kda.conv_state import copy_conv_state
 from vllm_ascend.ops.triton.kda.fused_recurrent_kda import fused_recurrent_gated_delta_rule_fwd_kernel
 
+_MIN_FUSED_ELEMENTS = 8192
 
-def routed_clamped_relu2(x, limit):
-    # Match vLLM's CLAMPED_RELU2_NO_MUL rounding point for routed experts.
-    clamped = (limit * torch.tanh(x.float() / limit)).to(x.dtype)
-    return F.relu(clamped).square()
+
+def clamped_relu2(x: torch.Tensor, limit: float, *, routed: bool) -> torch.Tensor:
+    if (
+        x.device.type == "npu"
+        and x.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and limit == 16.0
+        and _MIN_FUSED_ELEMENTS <= x.numel() < 2**31
+        and is_950()
+    ):
+        from vllm_ascend.ops.triton.activation.clamped_relu2 import fused_clamped_relu2
+
+        return fused_clamped_relu2(x, routed=routed)
+
+    clamped = limit * torch.tanh(x.float() / limit)
+    if routed:
+        clamped = clamped.to(x.dtype)
+    return F.relu(clamped).square().to(x.dtype)
 
 
 def causal_conv(x, history, weight):
