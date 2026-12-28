@@ -114,6 +114,38 @@ def test_hif8_moe_mlp(config, monkeypatch, mode):
         method.apply_gmm1(inputs)
 
 
+@pytest.mark.parametrize("mode", ["cast", "dynamic_pertensor"])
+@pytest.mark.parametrize("group_type,groups,valid", [(0, [1, 1, 3], 3), (1, [1, 0, 2], 3), (0, [0, 0, 0], 0)])
+def test_hif8_moe_padded_rows(config, monkeypatch, mode, group_type, groups, valid):
+    runtime, _ = config
+    runtime.quant_config.quant_description["hif8_act_quant_mode"] = mode
+    method = w8a8_hif8.AscendW8A8HIF8FusedMoEMethod()
+    x = torch.full((32, 8), float("nan"), dtype=torch.bfloat16)
+    x[:valid] = 1
+    act = torch.full((32, 4), 65536.0, dtype=torch.bfloat16)
+    act[:valid] = 2
+    inputs = SimpleNamespace(
+        hidden_states=x,
+        layer=SimpleNamespace(w13_weight=None, w13_weight_scale_fp32=None),
+        group_list=torch.tensor(groups),
+        group_list_type=group_type,
+    )
+    monkeypatch.setattr(torch_npu, "npu_dynamic_quant", lambda t, **kw: (t, t.abs().amax()), raising=False)
+    monkeypatch.setattr(torch_npu, "npu_dtype_cast", lambda t, dtype: t, raising=False)
+    monkeypatch.setattr(method, "_gmm", lambda inputs, codes, weight, scale, act_scale: (codes, act_scale))
+    first = method.apply_gmm1(inputs)
+    second = method.apply_act_quant(inputs, act)
+    for original, (quant_input, scale) in ((x, first), (act, second)):
+        if mode == "cast":
+            assert quant_input is original and scale is None
+        else:
+            expected = torch.zeros_like(original)
+            expected[:valid] = original[:valid]
+            torch.testing.assert_close(quant_input, expected)
+            torch.testing.assert_close(scale, expected.abs().amax())
+    assert torch.isnan(x[valid:]).all() and (act[valid:] == 65536).all()
+
+
 @pytest.mark.parametrize("option", ["enable_eplb", "enable_fused_mc2", "combine_quant_mode"])
 def test_hif8_rejects_unsupported_paths(config, option):
     runtime, ascend = config
