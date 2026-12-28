@@ -176,6 +176,10 @@ class TestAscendCompressedTensorsQuanType(TestBase):
         get_scheme_class.assert_called_once_with("W4A8_MXFP", "moe")
         self.assertIs(result, get_scheme_class.return_value.return_value)
         self.assertEqual(parsed.quant_description["group_size"], 32)
+        self.assertNotIn("group_size", config)
+
+        parsed.ignore.append("model.layers.0.mlp")
+        self.assertEqual(config["ignore"], ["lm_head"])
 
     @patch("vllm_ascend.quantization.configs.compressed_tensors_config.get_current_vllm_config_or_none")
     @patch("vllm_ascend.quantization.methods.get_scheme_class")
