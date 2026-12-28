@@ -298,11 +298,13 @@ def test_unregister_memory_region_releases_registered_tensor_owners():
     backend.registered_weight_blocks = [(tensor.data_ptr(), tensor.numel() * tensor.element_size())]
     backend.registered_memory_addresses = [tensor.data_ptr()]
     backend._registered_transferable_tensors = [("weight", tensor)]
+    backend.excluded_weight_blocks = [(tensor.data_ptr(), 8)]
 
     assert backend.unregister_memory_region()
     assert backend._registered_transferable_tensors is None
     assert backend.weight_manifest is None
     assert backend.registered_weight_blocks == []
+    assert backend.excluded_weight_blocks == []
 
 
 def test_unregister_memory_region_failure_preserves_state_for_retry():
