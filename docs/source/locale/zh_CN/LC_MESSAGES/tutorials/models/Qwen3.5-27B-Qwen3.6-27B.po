@@ -239,6 +239,30 @@ msgstr ""
 "|"
 
 msgid ""
+"| High Throughput (128k) | Single-Node (A2) | 8 | 2 | 4 | 32 | 16384 | 133120 | 3 | On |"
+msgstr "| 高吞吐 (128k) | 单节点 (A2) | 8 | 2 | 4 | 32 | 16384 | 133120 | 3 | On |"
+
+msgid ""
+"| High Throughput (128k) | Single-Node (A3) | 16 | 2 | 8 | 32 | 16384 | 133120 | 3 | On |"
+msgstr "| 高吞吐 (128k) | 单节点 (A3) | 16 | 2 | 8 | 32 | 16384 | 133120 | 3 | On |"
+
+msgid ""
+"| Low Latency (128k) | Single-Node (A3) | 16 | 2 | 8 | 4 | 4096 | 133120 | 3 | On |"
+msgstr "| 低延迟 (128k) | 单节点 (A3) | 16 | 2 | 8 | 4 | 4096 | 133120 | 3 | On |"
+
+msgid ""
+"| Long Context (256k+) | Single-Node (A3) | 16 | 8 | 2 | 8 | 8192 | 262144 | 3 | On |"
+msgstr "| 长上下文 (256k+) | 单节点 (A3) | 16 | 8 | 2 | 8 | 8192 | 262144 | 3 | On |"
+
+msgid ""
+"| High Throughput (128k) | Single-Node (950DT Products) | 8 | 1 | 8 | 32 | 16384 | 133120 | 3 | On |"
+msgstr "| 高吞吐 (128k) | 单节点 (950DT Products) | 8 | 1 | 8 | 32 | 16384 | 133120 | 3 | On |"
+
+msgid ""
+"| Long Context (256k+) | Single-Node (950DT Products) | 8 | 1 | 8 | 32 | 16384 | 262144 | 3 | On |"
+msgstr "| 长上下文 (256k+) | 单节点 (950DT Products) | 8 | 1 | 8 | 32 | 16384 | 262144 | 3 | On |"
+
+msgid ""
 "| High Throughput<br>(128k context) | Single-Node (A2) | 8 (A2) | "
 "Qwen3.5-27B-w8a8 / Qwen3.6-27B-w8a8 | TP=2 + DP=4 fully utilizes all 8 NPUs "
 "for parallel request batches |"
