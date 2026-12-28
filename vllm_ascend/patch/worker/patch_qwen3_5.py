@@ -363,11 +363,9 @@ def _qwen3_5_decoder_layer_init_with_dense_sp(
     if layer_type == "linear_attention":
         gdn = self.linear_attn
         if isinstance(self.mlp, Qwen3NextSparseMoeBlock):
-            if not hasattr(gdn, "use_packed_gdn"):
-                # Packed GDN consumes local BA heads directly, without slicing a replicated projection.
-                gdn.use_packed_gdn = not (getattr(gdn, "disable_tp_for_ba_proj", False) and gdn.tp_size > 1)
             if is_pcp_enabled(vllm_config):
                 shard_gdn_heads_over_pcp(gdn, vllm_config.parallel_config)
+            gdn.use_packed_gdn = True
         projection = gdn.out_proj
     else:
         projection = self.self_attn.o_proj

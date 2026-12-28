@@ -247,6 +247,8 @@ def shard_gdn_heads_over_pcp(
         quant_config=layer.quant_config,
         prefix=f"{prefix}.in_proj_ba",
     )
+    # The replacement BA projection already produces rank-local heads.
+    layer.disable_tp_for_ba_proj = False
     loader = mamba_v2_sharded_weight_loader([(layer.num_v_heads, 0, False)], layer.tp_size, layer.tp_rank)
     local_heads = layer.num_v_heads // layer.tp_size
     for name in ("dt_bias", "A_log"):

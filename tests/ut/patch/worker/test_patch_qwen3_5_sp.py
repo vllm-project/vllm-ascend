@@ -127,25 +127,16 @@ def _run_layer_init(layer, vllm_config, layer_type, dense_sp: bool):
 
 
 class TestDenseSpLayerInit:
-    @pytest.mark.parametrize(
-        "tp,pcp,overrides,packed",
-        [
-            (4, 1, {}, True),
-            (1, 4, {}, True),
-            (4, 1, {"disable_tp_for_ba_proj": True}, False),
-            (1, 4, {"use_packed_gdn": False}, False),
-        ],
-    )
-    def test_moe_gdn_without_sp(self, tp, pcp, overrides, packed):
+    @pytest.mark.parametrize("tp,pcp", [(4, 1), (1, 4), (2, 2)])
+    def test_moe_gdn_without_sp(self, tp, pcp):
         config = _make_vllm_config(model_type="qwen3_5_moe_text", tensor_parallel_size=tp, enable_flashcomm1=False)
         config.parallel_config.prefill_context_parallel_size = pcp
         layer = _make_layer("linear_attention", mlp=MagicMock(spec=patch_qwen3_5.Qwen3NextSparseMoeBlock))
         gdn = layer.linear_attn
-        gdn.tp_size = tp
-        vars(gdn).update(overrides)
+        gdn.use_packed_gdn = False
         with patch.object(patch_qwen3_5, "shard_gdn_heads_over_pcp") as shard:
             _run_layer_init(layer, config, "linear_attention", dense_sp=False)
-        assert gdn.use_packed_gdn is packed
+        assert gdn.use_packed_gdn is True
         if pcp > 1:
             shard.assert_called_once_with(gdn, config.parallel_config)
         else:

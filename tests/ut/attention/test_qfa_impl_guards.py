@@ -157,44 +157,56 @@ def test_pcp_cache_rows_preserve_local_query_metadata(pcp, kv_heads, dim, actual
     slots = torch.arange(pcp * rows)
     slots[actual:rows] = -1
     meta = SimpleNamespace(
-        pcp_local_num_input_tokens=rows, num_actual_tokens=actual, num_decode_tokens=decode, slot_mapping=slots
+        pcp_partitioned=True,
+        pcp_local_num_input_tokens=rows,
+        num_actual_tokens=actual,
+        num_decode_tokens=decode,
+        slot_mapping=slots,
     )
+    k8, v8 = key.round().to(torch.int8), value.round().to(torch.int8)
+    scales = torch.rand(rows, kv_heads)
+    cache = (torch.empty(1, kv_heads, 1, 4, 32), None, None)
     group = MagicMock(world_size=pcp)
-    group.all_gather.side_effect = lambda x, dim: x.repeat(pcp)
-    # Use the real allocation and slicing logic, substituting only the device launches.
+    # Give each remote rank distinct rows to catch packet and slot ordering errors.
+    remote = torch.arange(1, pcp, dtype=torch.int8).repeat_interleave(rows - prefix)
+    group.all_gather.side_effect = lambda x, dim: torch.cat((x, remote[:, None].expand(-1, x.size(1))), dim=dim)
     module = "vllm_ascend.attention.attention_int8_gqa"
+    scatter = "vllm_ascend.ops.triton.qfa_kv_scatter"
     with (
-        patch(f"{module}.get_pcp_group", return_value=group),
-        patch("vllm_ascend.ops.triton.qfa_pcp._pcp_grid", return_value=(1,)),
-        patch("vllm_ascend.ops.triton.qfa_pcp._quantize_pcp_kv_kernel") as quant,
-        patch("vllm_ascend.ops.triton.qfa_pcp.scatter_pcp_kv") as scatter,
+        patch("vllm.v1.attention.ops.pcp.get_pcp_group", return_value=group),
+        patch(f"{module}.torch_npu.npu_dynamic_quant", return_value=(k8, scales)),
+        patch(f"{module}.torch_npu.npu_quantize", return_value=v8),
+        patch(f"{scatter}.scatter_kv_payload") as payload,
+        patch(f"{scatter}.scatter_k_descale") as descale,
         patch(f"{module}.notify_kv_cache_written") as notify,
     ):
-        wrote = impl._write_pcp_cache(key, value, (), meta, torch.ones(kv_heads))
+        impl.reshape_and_cache(None, key, value, cache, meta, v_scale=torch.ones(kv_heads))
 
     assert meta.num_actual_tokens == actual and meta.slot_mapping is slots
-    assert wrote == (prefix < rows)
-    assert group.all_gather.call_count == notify.call_count == int(wrote)
-    if not wrote:
-        quant.__getitem__.assert_not_called()
-        scatter.assert_not_called()
-        return
-    send = group.all_gather.call_args.args[0]
-    received, local, mapping, _, n, replicated = scatter.call_args.args
-    packet = quant.__getitem__.return_value.call_args.args[3]
-    assert send.dtype == received.dtype == torch.int8
-    assert send.data_ptr() == packet.data_ptr()
-    assert send.numel() == (rows - prefix) * kv_heads * (2 * dim + 4)
-    assert local.numel() == prefix * kv_heads * (2 * dim + 4)
-    assert received.numel() == pcp * send.numel()
-    assert mapping is slots and (n, replicated) == (rows, prefix)
+    assert group.all_gather.call_count == int(prefix < rows)
+    if prefix < rows:
+        send = group.all_gather.call_args.args[0]
+        assert send.dtype == torch.int8 and send.numel() == (rows - prefix) * kv_heads * (2 * dim + 4)
+    notify.assert_called_once_with()
+    expected = torch.cat((slots[:prefix], slots.view(pcp, rows)[:, prefix:].flatten())).clamp_min(0)
+    assert payload.call_count == 2 and descale.call_count == 1
+    for call, source in zip([*payload.call_args_list, descale.call_args], (k8, v8, scales)):
+        data, _, (pages, pos) = call.args
+        assert torch.equal(data[:rows], source)
+        remote_bytes = data[rows:].view(torch.int8).flatten(1)
+        assert torch.equal(remote_bytes, remote[:, None].expand_as(remote_bytes))
+        assert torch.equal(pages * 4 + pos, expected)
 
 
 @pytest.mark.parametrize("key_rows,value_rows", [(2, 3), (3, 2)])
 def test_pcp_rejects_incomplete_cache_inputs(key_rows, value_rows):
     meta = SimpleNamespace(
-        pcp_local_num_input_tokens=3, num_actual_tokens=2, num_decode_tokens=0, slot_mapping=torch.arange(12)
+        pcp_partitioned=True,
+        pcp_local_num_input_tokens=3,
+        num_actual_tokens=2,
+        num_decode_tokens=0,
+        slot_mapping=torch.arange(12),
     )
     impl = _impl_with(_config(pcp=4))
     with pytest.raises(ValueError, match="padded K/V"):
-        impl._write_pcp_cache(torch.zeros(key_rows, 2), torch.ones(value_rows, 2), (), meta, torch.ones(1))
+        impl.reshape_and_cache(None, torch.zeros(key_rows, 2), torch.ones(value_rows, 2), (), meta)
