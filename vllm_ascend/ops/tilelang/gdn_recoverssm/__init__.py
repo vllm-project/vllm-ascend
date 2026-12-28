@@ -120,7 +120,9 @@ def resolve_tilelang_ops(contract: GDNRecoverSSMContract, *, device_index: int =
     from .verify import (
         ChunkedVerifyKey,
         _default_chunked_kernel,
+        _default_simd_chunked_kernel,
         can_use_chunked_verify,
+        can_use_simd_verify,
         supports_chunked_verify,
         verify,
     )
@@ -128,6 +130,7 @@ def resolve_tilelang_ops(contract: GDNRecoverSSMContract, *, device_index: int =
     # Warmup and direct execution must use the same JIT instances on this device.
     # Only immutable, model-specific launch parameters are bound to the callables below.
     chunked_kernel = _default_chunked_kernel(device_index)
+    simd_kernel = _default_simd_chunked_kernel(device_index)
     plan_kernel, state_kernel, compact_kernel, generic_kernel = _default_commit_kernels(device_index)
 
     commit_kwargs: dict[str, Any] = {
@@ -138,7 +141,12 @@ def resolve_tilelang_ops(contract: GDNRecoverSSMContract, *, device_index: int =
     }
     if contract.max_vector_blocks != DEFAULT_VECTOR_BLOCKS:
         commit_kwargs["block_cap"] = contract.max_vector_blocks
-    bound_verify = partial(verify, chunked_kernel=chunked_kernel, cube_block_cap=contract.max_cube_blocks)
+    bound_verify = partial(
+        verify,
+        chunked_kernel=chunked_kernel,
+        simd_kernel=simd_kernel,
+        cube_block_cap=contract.max_cube_blocks,
+    )
     worker_commit = partial(commit, **commit_kwargs)
 
     def register_warmup(
@@ -198,37 +206,41 @@ def resolve_tilelang_ops(contract: GDNRecoverSSMContract, *, device_index: int =
             )
         )
         if supports_chunked_verify(window, state_dt, hv // hk, checkpoint_stride, checkpoint_offset):
-            chunked_kernel.register_warmup(
-                [
-                    ChunkedVerifyKey(
-                        al_dt,
-                        bias_dt,
-                        off_dt,
-                        idx_dt,
-                        (1,),
-                        (hv, 1),
-                        (hv, 1),
-                        (1,),
-                        qs,
-                        ks,
-                        vs,
-                        tuple(checkpoint_stride),
-                        tuple(replay_stride),
-                        (1,),
-                        index_stride,
-                        (hv * HEAD_DIM, HEAD_DIM, 1),
-                        hk,
-                        hv,
-                        window,
-                        cube_block_cap,
-                        bool(use_qk_l2norm_in_kernel),
-                        scale_val,
-                        float(softplus_beta),
-                        float(softplus_threshold),
-                    )
-                    for qs, ks, vs in qkv_layouts
-                ]
-            )
+            verify_keys = [
+                ChunkedVerifyKey(
+                    al_dt,
+                    bias_dt,
+                    off_dt,
+                    idx_dt,
+                    (1,),
+                    (hv, 1),
+                    (hv, 1),
+                    (1,),
+                    qs,
+                    ks,
+                    vs,
+                    tuple(checkpoint_stride),
+                    tuple(replay_stride),
+                    (1,),
+                    index_stride,
+                    (hv * HEAD_DIM, HEAD_DIM, 1),
+                    hk,
+                    hv,
+                    window,
+                    cube_block_cap,
+                    bool(use_qk_l2norm_in_kernel),
+                    scale_val,
+                    float(softplus_beta),
+                    float(softplus_threshold),
+                )
+                for qs, ks, vs in qkv_layouts
+            ]
+            simd_keys = [k for k in verify_keys if can_use_simd_verify(k)]
+            simt_keys = [k for k in verify_keys if not can_use_simd_verify(k)]
+            if simd_keys:
+                simd_kernel.register_warmup(simd_keys)
+            if simt_keys:
+                chunked_kernel.register_warmup(simt_keys)
 
         # Plan warmup across unique block sizes and mapping modes.
         # Table width and row stride are runtime T.int32 scalars so sliced
