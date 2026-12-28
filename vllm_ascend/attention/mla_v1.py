@@ -1,6 +1,6 @@
 from copy import copy
 from dataclasses import dataclass, fields, replace
-from typing import Any, ClassVar, NamedTuple, TypeVar
+from typing import Any, ClassVar, NamedTuple, Protocol, TypeVar
 
 import numpy as np
 import torch
@@ -447,6 +447,7 @@ class AscendMLADecodeMetadata:
     # Owned by the metadata builder, so it is None for every model that does
     # not need it.
     nope_zero_rope_cache: dict[tuple, torch.Tensor] | None = None
+    draft_index: int = 0
 
 
 @dataclass
@@ -511,6 +512,12 @@ class AscendMLAMetadata:
         #     raise ValueError(
         #         f"Only {supported_head_sizes} are supported for head_dim,",
         #         f"received {self.head_dim}.")
+
+
+class MLARotaryUpdater(Protocol):
+    """Refresh model-specific cos/sin in the MLA buffers before this layer reads them."""
+
+    def update(self, attn_metadata: AscendMLAMetadata) -> None: ...
 
 
 M = TypeVar("M", bound=AscendMLAMetadata)
@@ -905,7 +912,7 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         self, positions: torch.Tensor, *, kind: str, use_cache: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if self.model_writes_cos_sin:
-            # The model fills these views in prepare_inputs, after attention metadata is built.
+            # The model fills these views before MLA consumes them.
             cos, sin = get_mla_rotary_buffers()
             start = self.num_decode_tokens if kind == "prefill" else 0
             end = start + positions.size(0)
@@ -1125,6 +1132,7 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
             cos = sin = None
         decode_metadata = self.decode_metadata_cls(
             input_positions=input_positions,
+            draft_index=common_attn_metadata.draft_index,
             block_table=self.block_table,
             seq_lens=self.seq_lens,
             seq_lens_list=seq_lens_list,
@@ -1259,6 +1267,7 @@ class AscendMLAImpl(MLAAttentionImpl):
     W_UK_T: torch.Tensor
     _dcp_current_kv_buffers: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
     model_writes_cos_sin: bool = False
+    rotary_updater: MLARotaryUpdater | None = None
 
     def __init__(
         self,
@@ -4089,6 +4098,9 @@ class AscendMLAImpl(MLAAttentionImpl):
         if attn_metadata is None:
             # Profiling run.
             return output.fill_(0)
+
+        if self.rotary_updater is not None:
+            self.rotary_updater.update(attn_metadata)
 
         num_actual_tokens = self.get_num_actual_tokens(attn_metadata)
         assert (

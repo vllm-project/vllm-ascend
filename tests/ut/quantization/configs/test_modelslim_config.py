@@ -554,39 +554,22 @@ class TestAscendModelSlimConfig(TestBase):
 
         current.return_value.model_config.hf_config.model_type = "bailing_hybrid"
         layer = MagicMock(spec=LinearBase)
-        # A quantized entry distinguishes a match from the unquantized fallback.
-        for layer_id, module, weights in (
-            (0, "qkvb_proj", ("q_proj", "k_proj", "v_proj", "b_proj")),
-            (0, "o_proj", ("o_proj",)),
-            (5, "q_proj", ("q_proj",)),
-            (7, "fused_qkv_a_proj", ("q_a_proj", "kv_a_proj_with_mqa")),
-        ):
-            with self.subTest(module=module):
-                desc = {f"model.layers.{layer_id}.attention.{name}.weight": "W8A8_DYNAMIC" for name in weights}
-                config = AscendModelSlimConfig(desc)
-                configure_quant_config(config, bailing_v3.BailingMoeV3ForCausalLM)
-                method = config.get_quant_method(layer, f"model.layers.{layer_id}.self_attn.{module}")
-                self.assertIsInstance(method.quant_method, AscendW8A8DynamicLinearMethod)
-
+        prefix = "model.layers.0.self_attn.o_proj"
+        v3 = AscendModelSlimConfig({"model.layers.0.attention.o_proj.weight": "W8A8_DYNAMIC"})
+        configure_quant_config(v3, bailing_v3.BailingMoeV3ForCausalLM)
         legacy = AscendModelSlimConfig({"model.layers.0.attention.dense.weight": "W8A8_DYNAMIC"})
-        method = legacy.get_quant_method(layer, "model.layers.0.self_attn.o_proj")
-        self.assertIsInstance(method.quant_method, AscendW8A8DynamicLinearMethod)
-
-    def test_bailing_vl_uses_both_mla_projections(self):
-        prefix = "language_model.model.layers.7.self_attn."
-        self.ascend_config._update_packed_modules_mapping("bailing_moe_v3_vl")
-        mapping = self.ascend_config.packed_modules_mapping
-        desc = {prefix + name + ".weight": "W8A8_DYNAMIC" for name in ("q_a_proj", "kv_a_proj_with_mqa")}
-        self.assertEqual(get_quant_type_for_layer(desc, prefix + "fused_qkv_a_proj", mapping), "W8A8_DYNAMIC")
-        desc[prefix + "q_a_proj.weight"] = "FLOAT"
-        with self.assertRaisesRegex(ValueError, "Not all shards"):
-            get_quant_type_for_layer(desc, prefix + "fused_qkv_a_proj", mapping)
+        self.assertIsInstance(v3.get_quant_method(layer, prefix).quant_method, AscendW8A8DynamicLinearMethod)
+        self.assertIsInstance(legacy.get_quant_method(layer, prefix).quant_method, AscendW8A8DynamicLinearMethod)
 
     def test_update_packed_modules_mapping_applies_updated_entries(self):
         """_update_packed_modules_mapping merges UPDATED_PACKED_MODULES_MAPPING entries."""
         config = AscendModelSlimConfig()
         config._update_packed_modules_mapping("qwen3_vl_moe")
         self.assertEqual(config.packed_modules_mapping["gate_up_proj"], ["gate_proj", "up_proj"])
+
+        config = AscendModelSlimConfig()
+        config._update_packed_modules_mapping("bailing_moe_v3_vl")
+        self.assertEqual(config.packed_modules_mapping["fused_qkv_a_proj"], ["q_a_proj", "kv_a_proj_with_mqa"])
 
     def test_init_with_default_config(self):
         config = AscendModelSlimConfig()

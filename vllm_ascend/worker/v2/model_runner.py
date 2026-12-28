@@ -418,6 +418,9 @@ class NPUModelRunner(GPUModelRunner):
         if self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
             self._start_dump_data()
         self.model_state.prompt_logprobs_worker = self.prompt_logprobs_worker
+        if isinstance(self.speculator, DraftModelSpeculator):
+            # The drafter updates this tensor in place before each proposal, including graph padding.
+            self.model_state.draft_idx_mapping = self.speculator.idx_mapping
         # TODO(vllm-project/vllm#71940): [PATCH] Drop when vLLM installs NPU-compatible tree inputs and sampler.
         # Non-tree speculators may also define spec_tree_parents with value None.
         if getattr(self.speculator, "spec_tree_parents", None) is not None:

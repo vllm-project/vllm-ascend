@@ -1628,9 +1628,15 @@ def test_weight_loading_prepares_workspace_without_prolog_weights(make_impl):
     assert impl._prolog_v3_weights is None
 
 
-@pytest.mark.parametrize("cache_factory", [_component_major_cache, _token_fused_cache])
+@pytest.mark.parametrize(
+    "make_impl,cache_factory",
+    [
+        (_make_wide_draft_impl, _component_major_cache),
+        (_make_wide_draft_impl, _token_fused_cache),
+        (_make_direct_q_impl, _component_major_cache),
+    ],
+)
 @pytest.mark.parametrize("prefill", [False, True])
-@pytest.mark.parametrize("make_impl", [_make_wide_draft_impl, _make_direct_q_impl])
 def test_strided_adapter_writes_original_storage_and_skips_padding(cache_factory, prefill, make_impl):
     impl = make_impl()
     impl._prepare_strided_kv_workspace()

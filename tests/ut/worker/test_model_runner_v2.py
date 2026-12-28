@@ -1067,6 +1067,7 @@ def test_load_model_original_profiler_counts_post_load_weights(monkeypatch, with
     if runner.speculator:
         # vLLM main reads the draft-logits cache while loading the model.
         runner.speculator.draft_logits = None
+        runner.speculator.idx_mapping = torch.zeros(1, dtype=torch.int32)
         runner.speculator.model = torch.nn.Module()
         runner.speculator.load_model.side_effect = lambda _target: load_attention("draft.attn")
 
@@ -1100,6 +1101,8 @@ def test_load_model_original_profiler_counts_post_load_weights(monkeypatch, with
 
     runner.load_model()
 
+    if with_draft:
+        assert runner.model_state.draft_idx_mapping is runner.speculator.idx_mapping
     assert set(layers) == ({"target.attn", "draft.attn"} if with_draft else {"target.attn"})
     assert profile_count == 1
     assert runner.model_memory_usage == 1024 + 32 * len(layers)

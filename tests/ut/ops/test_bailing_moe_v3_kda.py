@@ -43,7 +43,6 @@ def layer(monkeypatch):
     monkeypatch.setattr(kda, "get_current_vllm_config", lambda: config)
     monkeypatch.setattr(BailingMoeV3KimiDeltaAttention, "__init__", init)
     layer = AscendBailingMoeV3KimiDeltaAttention()
-    layer.prefix = "model.layers.0.self_attn"
     layer.A_log = layer.dt_bias = torch.zeros(1)
     layer.lower_bound = -5.0
     layer.model_config = SimpleNamespace(dtype=torch.bfloat16)
@@ -52,22 +51,19 @@ def layer(monkeypatch):
     return layer
 
 
-def test_reload_preserves_graph_addresses(layer):
+def test_reload_preserves_packed_weight_address(layer):
     packed = layer._conv_weight
-    rows = layer._spec_token_rows
-    assert dict(layer.named_buffers())["_spec_token_rows"] is rows
-    assert "_spec_token_rows" not in layer.state_dict()
+    address = packed.data_ptr()
     assert packed.is_contiguous()
     torch.testing.assert_close(packed, layer.conv1d.weight.squeeze(1).T.bfloat16())
     layer.conv1d.weight[4:].add_(7)
     layer.process_weights_after_loading()
-    assert layer._conv_weight is packed
-    assert layer._spec_token_rows is rows
-    torch.testing.assert_close(rows, torch.arange(6, dtype=torch.int32))
-    torch.testing.assert_close(packed, layer.conv1d.weight.squeeze(1).T.bfloat16())
+    assert layer._conv_weight.data_ptr() == address
+    torch.testing.assert_close(layer._conv_weight, layer.conv1d.weight.squeeze(1).T.bfloat16())
 
 
 def test_mtp_and_prefill_share_one_connector_transfer(layer):
+    layer.prefix = "model.layers.0.self_attn"
     layer.kv_cache = (torch.zeros(5, 5, 6), torch.zeros(5, 1, 2, 2))
     m = GDNAttentionMetadata(
         num_prefills=1,
@@ -84,21 +80,17 @@ def test_mtp_and_prefill_share_one_connector_transfer(layer):
     g = torch.arange(10.0).reshape(1, 5, 1, 2)
     output = torch.empty_like(g)
 
-    def group(metadata, qkv, gate, beta, *, speculative):
-        return gate + (10 if speculative else 0)
-
     with (
         override_forward_context(SimpleNamespace(attn_metadata={layer.prefix: m})),
         patch.object(kda, "wait_for_kv_layer_from_connector") as wait,
         patch.object(kda, "maybe_save_kv_layer_to_connector") as save,
-        patch.object(layer, "_run_group", side_effect=group),
+        patch.object(layer, "_run_group", side_effect=lambda m, qkv, g, b, speculative: -g if speculative else g),
     ):
         layer._forward(torch.zeros(5, 6), g, torch.zeros(1, 5, 1), output)
     wait.assert_called_once_with(layer.prefix)
     save.assert_called_once_with(layer.prefix, list(layer.kv_cache))
-    expected = g.clone()
-    expected[:, 2:] += 10
-    torch.testing.assert_close(output, expected)
+    torch.testing.assert_close(output[:, :2], g[:, :2])
+    torch.testing.assert_close(output[:, 2:], -g[:, 2:])
 
 
 @pytest.mark.parametrize("dim_first", [False, True])
