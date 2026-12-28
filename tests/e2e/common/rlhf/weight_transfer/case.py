@@ -289,6 +289,30 @@ DEEPSEEK_V4_CASE = WeightUpdateModelCase(
 )
 
 
+DEEPSEEK_V4_W8A8_MXFP_CASE = replace(
+    DEEPSEEK_V4_CASE,
+    id="deepseek-v4-flash-mxfp8",
+    # Keep the inline Ascend quantization config written by MXFPWeightSource.
+    hf_overrides={k: v for k, v in DEEPSEEK_V4_CASE.hf_overrides.items() if k != "quantization_config"},
+    weight_source_factory=_mxfp8_weight_source,
+    extra_server_args=(*DEEPSEEK_V4_CASE.extra_server_args, "--quantization", "ascend"),
+    # ModelSlim W8A8_MXFP8 keeps wo_a, compressor projections and the router in FLOAT.
+    quantized_modules=(
+        "model.layers.*.self_attn.wq_a",
+        "model.layers.*.self_attn.wq_b",
+        "model.layers.*.self_attn.wkv",
+        "model.layers.*.self_attn.wo_b",
+        "model.layers.*.self_attn.indexer.wq_b",
+        "model.layers.*.mlp.experts.*.w1",
+        "model.layers.*.mlp.experts.*.w2",
+        "model.layers.*.mlp.experts.*.w3",
+        "model.layers.*.mlp.shared_experts.gate_proj",
+        "model.layers.*.mlp.shared_experts.down_proj",
+        "model.layers.*.mlp.shared_experts.up_proj",
+    ),
+)
+
+
 DEEPSEEK_CASES = (DEEPSEEK_V4_CASE,)
 
 
