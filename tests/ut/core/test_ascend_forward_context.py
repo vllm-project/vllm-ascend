@@ -1,9 +1,11 @@
 import sys
 from contextlib import contextmanager
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 from vllm.config import CUDAGraphMode
+from vllm.model_executor.model_loader import utils as model_loader_utils
 
 from vllm_ascend import ascend_forward_context as afc
 from vllm_ascend.ascend_forward_context import MoECommType
@@ -174,7 +176,7 @@ def test_set_mc2_tokens_capacity_prefill_mc2_uses_max_num_batched_tokens(monkeyp
 def test_mc2_capacity_excludes_independent_draft_capture_grid(
     monkeypatch, prefill_tokens, decode_sizes, query_lens, token_cap, tp_size, expected
 ):
-    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: False)
+    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _, **_kwargs: False)
     vllm_config = _make_vllm_config(
         tensor_parallel_size=tp_size,
         cudagraph_capture_sizes=[4, 8, 12, 16, 1024],
@@ -376,7 +378,7 @@ def test_select_moe_comm_method_a2_cann_megamoe_selection(monkeypatch, cann_mega
         ep_world_size=48,
         enable_fused_mc2=1,
     )
-    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: cann_megamoe_available)
+    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _, **_kwargs: cann_megamoe_available)
     vllm_config = _make_vllm_config(world_size=48, num_experts=128, quant_type="w4a8", max_num_seqs=8192)
 
     expected = MoECommType.FUSED_MC2 if cann_megamoe_available else MoECommType.ALLGATHER
@@ -402,7 +404,7 @@ def test_select_moe_comm_method_a2_token_gate(monkeypatch, num_tokens, ep_world_
         ep_world_size=ep_world_size,
         enable_fused_mc2=1,
     )
-    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: True)
+    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _, **_kwargs: True)
     vllm_config = _make_vllm_config(world_size=ep_world_size, num_experts=128, quant_type="w4a8", max_num_seqs=256)
 
     assert afc.select_moe_comm_method(num_tokens, vllm_config) == expected
@@ -419,7 +421,7 @@ def test_select_moe_comm_method_a2_plain_dispatch_above_token_bound(monkeypatch)
         ep_world_size=8,
         enable_fused_mc2=1,
     )
-    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: False)
+    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _, **_kwargs: False)
     vllm_config = _make_vllm_config(world_size=8, num_experts=128, quant_type="w4a8", max_num_seqs=256)
 
     assert afc.select_moe_comm_method(4097, vllm_config) == MoECommType.FUSED_MC2
@@ -437,7 +439,7 @@ def test_select_moe_comm_method_a2_shared_expert_fusion_ignores_token_gate(monke
         enable_fused_mc2=1,
         megamoe_shared_expert_fusion=True,
     )
-    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: True)
+    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _, **_kwargs: True)
     vllm_config = _make_vllm_config(world_size=48, num_experts=128, quant_type="w4a8", max_num_seqs=256)
 
     assert afc.select_moe_comm_method(4097, vllm_config) == MoECommType.FUSED_MC2
@@ -445,7 +447,7 @@ def test_select_moe_comm_method_a2_shared_expert_fusion_ignores_token_gate(monke
 
 def test_should_run_megamoe_for_batch_token_gate(monkeypatch):
     # Bound is max_num_seqs without speculation and max_num_seqs * (1 + k) with MTP.
-    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: True)
+    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _, **_kwargs: True)
     monkeypatch.setattr(afc, "get_ascend_device_type", lambda: AscendDeviceType.A2)
     vllm_config = _make_vllm_config(max_num_seqs=256)
 
@@ -472,7 +474,7 @@ def test_should_run_megamoe_for_batch_token_gate(monkeypatch):
 def test_should_run_megamoe_for_batch_shared_expert_fusion(monkeypatch):
     # Shared-expert fusion (enable_fused_mc2=3) bypasses the token gate so the
     # compiled graph keeps a single shared-expert code path across batches.
-    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: True)
+    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _, **_kwargs: True)
     monkeypatch.setattr(afc, "get_ascend_device_type", lambda: AscendDeviceType.A2)
     monkeypatch.setattr(
         afc,
@@ -575,6 +577,54 @@ def test_select_moe_comm_method_a5(monkeypatch, num_tokens, world_size, top_k_ex
     vllm_config = _make_vllm_config(world_size=world_size, top_k_experts=top_k_experts)
 
     assert afc.select_moe_comm_method(num_tokens, vllm_config) == expected
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "enable_fused_mc2", "regular_comm_type"),
+    [(1, 0, MoECommType.MC2), (256, 0, MoECommType.ALLTOALL), (1, 1, MoECommType.FUSED_MC2)],
+)
+@pytest.mark.parametrize("staged_draft", [False, True])
+def test_model_post_gemm2_requirement_keeps_staged_dispatch(
+    monkeypatch, num_tokens, enable_fused_mc2, regular_comm_type, staged_draft
+):
+    _patch_select_moe_comm_method_deps(monkeypatch, device_type=AscendDeviceType.A5, enable_fused_mc2=enable_fused_mc2)
+    monkeypatch.setattr(afc, "is_mega_moe_supported", lambda: True)
+    config = _make_vllm_config(world_size=8, top_k_experts=4)
+    monkeypatch.setattr(afc, "is_drafter_moe_model", lambda _: True)
+    target = config.model_config
+    draft = _make_vllm_config().model_config
+    target.hf_config = target.hf_text_config
+    draft.hf_config = draft.hf_text_config
+    config.speculative_config = SimpleNamespace(draft_model_config=draft)
+    staged_config = draft if staged_draft else target
+
+    class PostGemm2Model:
+        requires_per_route_post_gemm2 = True
+
+    resolve = MagicMock(side_effect=lambda model_config: PostGemm2Model if model_config is staged_config else object)
+    monkeypatch.setattr(model_loader_utils, "get_model_cls", resolve)
+
+    for is_draft in (False, True):
+        needs_staged_dispatch = is_draft == staged_draft
+        expected = MoECommType.ALLGATHER if needs_staged_dispatch else regular_comm_type
+        assert (
+            afc.select_moe_comm_method(
+                num_tokens, config, is_draft_model=is_draft, draft_moe_quant_type=QuantType.W8A8MXFP
+            )
+            == expected
+        )
+        assert afc.use_cann_megamoe(config, is_draft_model=is_draft) == (
+            bool(enable_fused_mc2) and not needs_staged_dispatch
+        )
+        assert afc.should_run_megamoe_for_batch(num_tokens, config, is_draft_model=is_draft) == (
+            bool(enable_fused_mc2) and not needs_staged_dispatch
+        )
+
+    config.lora_config = object()
+    with pytest.raises(NotImplementedError, match="per-route post-GEMM2"):
+        afc.select_moe_comm_method(num_tokens, config, is_draft_model=staged_draft)
+    assert afc.select_moe_comm_method(num_tokens, config, is_draft_model=not staged_draft) == MoECommType.ALLTOALL
+    assert resolve.call_count == 2
 
 
 @pytest.mark.parametrize("draft", [False, True], ids=["target", "bf16_draft"])
@@ -796,7 +846,7 @@ def test_prefill_mc2_capacity_reuses_profile_budget(
     monkeypatch.setattr(
         afc, "get_ascend_config", lambda: SimpleNamespace(enable_prefill_mc2=prefill_mc2, enable_fused_mc2=1)
     )
-    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: True)
+    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _, **_kwargs: True)
     config = _make_vllm_config(tensor_parallel_size=tp, max_num_batched_tokens=tokens)
     config.parallel_config.prefill_context_parallel_size = pcp
     config.parallel_config.decode_context_parallel_size = dcp
@@ -816,7 +866,7 @@ def test_decode_mc2_capacity_keeps_local_graph_and_request_budget(monkeypatch, p
             enable_prefill_mc2=False, enable_fused_mc2=int(mega_moe), megamoe_shared_expert_fusion=False
         ),
     )
-    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: mega_moe)
+    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _, **_kwargs: mega_moe)
     monkeypatch.setattr(afc, "_is_decode_only_node", lambda _: True)
     config = _make_vllm_config(
         tensor_parallel_size=8,
@@ -873,7 +923,7 @@ def test_prefill_mc2_capacity_keeps_per_rank_operator_limit(monkeypatch, fused, 
     monkeypatch.setattr(
         afc, "get_ascend_config", lambda: SimpleNamespace(enable_prefill_mc2=True, enable_fused_mc2=fused)
     )
-    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: mega_moe)
+    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _, **_kwargs: mega_moe)
     config = _make_vllm_config(tensor_parallel_size=2, max_num_batched_tokens=524288)
     config.parallel_config.prefill_context_parallel_size = 8
     config.speculative_config = None

@@ -160,7 +160,7 @@ class Fuse012DFlyQueryModel(HYV4DFlyQueryModel):
         sample_fn: Callable[[int, torch.Tensor | LocalHeadInputs], torch.Tensor],
         confidence: torch.Tensor | None,
     ) -> None:
-        if vllm_version_is("0.35.0"):
+        if vllm_version_is("0.36.0"):
             super().__init__(model, draft_tokens, sample_fn)
         else:
             num_speculative_steps = model.model.query_width - (0 if model.model.sample_from_anchor else 1)
