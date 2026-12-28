@@ -4,7 +4,7 @@
 import unittest
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p import mooncake_d2rh_connector as d2rh
 
@@ -112,6 +112,29 @@ class PlannerTests(unittest.TestCase):
                 for rank in (0, 1)
             ],
         }
+
+    def test_second_stage_scale_mismatch_precedes_all_reads(self):
+        req = self.prepare_transfer()
+        self.worker.remote_block_size_scale["e"][11] = [[2]]
+        with self.assertRaisesRegex(ValueError, "P scale 2 differs from host scale 1"):
+            d2rh.D2RHThread._transfer_kv_cache_all_groups(self.worker, req)
+        self.assertEqual(self.calls, [])
+
+    def test_mismatched_stage_reports_failure_and_releases_sources(self):
+        req = self.prepare_transfer()
+        worker = object.__new__(d2rh.D2RHThread)
+        worker.__dict__.update(vars(self.worker))
+        worker.remote_block_size_scale["e"][11] = [[2]]
+        worker.cpu_kvcache_manager = MagicMock()
+        worker.send_pull_done = MagicMock()
+        worker.transfer_workers = 1
+        worker._handle_request_logged(req)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(len(self.releases), 2)
+        worker.cpu_kvcache_manager.free_block_map.assert_called_once()
+        worker.cpu_kvcache_manager.commit_block_map.assert_not_called()
+        worker.send_pull_done.assert_called_once_with("r", failed=True)
+        self.assertFalse(worker.remote_local_block_map)
 
     def test_full_hop1_uses_remote_stage_stride(self):
         d2rh.D2RHThread._transfer_kv_cache_all_groups(self.worker, self.prepare_transfer())
