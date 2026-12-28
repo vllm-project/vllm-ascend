@@ -2,9 +2,9 @@ pr: 28898
 entries:
   - category: feature
     text: >-
-      When `finegrained_tp_config` in `--additional-config` enables local TP across
-      data-parallel ranks and requires graph replay, vLLM Ascend automatically checks
-      that the rendered prompt, requested output and speculative draft tokens fit
-      within `max_model_len`. Requests that exceed this budget return HTTP 400.
-      Other deployments, including those without local TP, retain vLLM's default
-      behavior of capping the requested output length at the remaining context space.
+      When local TP configured through `finegrained_tp_config` requires a fixed-width
+      speculative decode graph, requests that cannot fit another full step finish
+      with `finish_reason="length"`. They return the tokens generated so far or an
+      empty result if no tokens were generated, while other requests continue.
+      Deployments without fine-grained TP retain vLLM's default output truncation
+      at the context limit.

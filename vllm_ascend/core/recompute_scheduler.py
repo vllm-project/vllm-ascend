@@ -23,6 +23,7 @@ from dataclasses import dataclass, fields
 from typing import Any
 
 from vllm.config import SchedulerConfig, VllmConfig
+from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorMetadata
 from vllm.logger import logger
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -94,6 +95,7 @@ class RecomputeReqInfo:
 @dataclass
 class RecomputeSchedulerOutput(SchedulerOutput):
     recomputed_reqs: list[RecomputeReqInfo] | None = None
+    graph_tail_outputs: list[tuple[int, EngineCoreOutput]] | None = None
 
 
 class RecomputeScheduler(Scheduler):
@@ -106,6 +108,17 @@ class RecomputeScheduler(Scheduler):
     """
 
     prefill_capacity_bound: bool
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        spec = self.vllm_config.speculative_config
+        self._requires_fixed_decode_graph = (
+            spec is not None
+            and self.vllm_config.parallel_config.data_parallel_size > 1
+            and not spec.enable_adaptive_verification
+            and self.vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+            and get_ascend_config().finegrained_tp_config.requires_graph(self.vllm_config)
+        )
 
     def _allocate_encoder_inputs(self, request: Request, input_ids: list[int], duplicate_input_ids: list[int]) -> None:
         allocate = getattr(super(), "_allocate_encoder_inputs", None)
@@ -205,6 +218,18 @@ class RecomputeScheduler(Scheduler):
             request.client_index,
         )
 
+    def _finish_graph_tail(self, request: Request) -> tuple[int, EngineCoreOutput]:
+        # The output processor already holds any generated tokens. An empty
+        # final delta also completes requests that never got a decode step.
+        self.finish_requests(request.request_id, RequestStatus.FINISHED_LENGTH_CAPPED)
+        return request.client_index, EngineCoreOutput(
+            request_id=request.request_id,
+            new_token_ids=[],
+            finish_reason=FinishReason.LENGTH,
+            events=request.take_events(),
+            trace_headers=request.trace_headers,
+        )
+
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
         # NOTE(woosuk) on the scheduling algorithm:
@@ -230,6 +255,7 @@ class RecomputeScheduler(Scheduler):
         ):
             iteration_details = IterationDetails()
         self._recomputed_reqs: list[RecomputeReqInfo] = []
+        graph_tail_outputs: list[tuple[int, EngineCoreOutput]] = []
 
         self._apply_load_balance_modifications()
 
@@ -238,6 +264,13 @@ class RecomputeScheduler(Scheduler):
         token_budget = self.max_num_scheduled_tokens
         spec = self.vllm_config.speculative_config
         draft_slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
+        max_input_len = self.max_model_len - self.num_sampled_tokens_per_step
+        padded_num_tokens = 1 + self.num_spec_tokens
+        last_full_start = max_input_len - padded_num_tokens
+        pad_decode = (
+            self.num_spec_tokens > 0 and self.dynamic_sd_lookup is None and self.num_sampled_tokens_per_step > 0
+        )
+        fixed_graph = pad_decode and self._requires_fixed_decode_graph
         input_budget = self.scheduler_config.max_num_batched_tokens
         if self._pause_state == PauseState.PAUSED_ALL:
             # Do not schedule any requests when paused.
@@ -318,12 +351,14 @@ class RecomputeScheduler(Scheduler):
                 num_new_tokens = self.scheduler_config.long_prefill_token_threshold
             num_new_tokens = min(num_new_tokens, token_budget, input_budget - draft_slots)
 
-            # Make sure the input position does not exceed the max model len.
-            # This is necessary when using spec decoding.
-            num_new_tokens = min(
-                num_new_tokens,
-                self.max_model_len - request.num_computed_tokens - self.num_sampled_tokens_per_step,
-            )
+            if fixed_graph and request.num_computed_tokens > last_full_start and not request.is_prefill_chunk:
+                if request.num_in_flight_tokens:
+                    # Draft rejection can restore enough room for a full step.
+                    req_index += 1
+                else:
+                    graph_tail_outputs.append(self._finish_graph_tail(request))
+                continue
+            num_new_tokens = min(num_new_tokens, max_input_len - request.num_computed_tokens)
 
             # Apply Mamba alignment before encoder caps.
             if self.need_mamba_block_aligned_split:
@@ -645,23 +680,16 @@ class RecomputeScheduler(Scheduler):
                     # Not for diffusion where draft tokens can't be padded.
                     # No scheduled_running_reqs check: disaggregated D nodes never mix long prefills, so padding
                     # always pays off; that check only helps colocated P/D, where prefill_scheduled still guards us.
-                    if (
-                        (self.num_spec_tokens > 0 and self.dynamic_sd_lookup is None)
-                        and self.num_sampled_tokens_per_step > 0
-                        and num_new_tokens == 1
-                        and not prefill_scheduled
-                    ):
-                        padded_num_tokens = 1 + self.num_spec_tokens
-                        # Pad only when there is room for the sampled token(s).
-                        if (
-                            num_computed_tokens + padded_num_tokens + self.num_sampled_tokens_per_step
-                            <= self.max_model_len
-                        ):
+                    if pad_decode and num_new_tokens == 1 and not prefill_scheduled:
+                        if num_computed_tokens <= last_full_start:
                             if padded_num_tokens > request_token_budget:
                                 # Prefer to not schedule than schedule un-padded.
                                 break
                             num_new_tokens = padded_num_tokens
                             pad_spec_decode = True
+                        elif fixed_graph:
+                            graph_tail_outputs.append(self._finish_graph_tail(request))
+                            continue
 
                     threshold = self.scheduler_config.long_prefill_token_threshold
                     if 0 < threshold < num_new_tokens:
@@ -691,7 +719,7 @@ class RecomputeScheduler(Scheduler):
                         )
                         if num_new_tokens == 0:
                             break
-                        if pad_spec_decode and num_new_tokens != 1 + self.num_spec_tokens:
+                        if pad_spec_decode and num_new_tokens != padded_num_tokens:
                             # Alignment clipped the placeholder rows. The split
                             # aligns prefill chunks, but the padded tail rows are
                             # speculative positions, not prefill tokens. A padded
@@ -855,7 +883,7 @@ class RecomputeScheduler(Scheduler):
                 request.status = RequestStatus.RUNNING
                 request.num_computed_tokens = num_computed_tokens
                 if pad_spec_decode:
-                    assert num_new_tokens == 1 + self.num_spec_tokens
+                    assert num_new_tokens == padded_num_tokens
                     scheduled_spec_decode_tokens[request_id] = [-1] * self.num_spec_tokens
                 # Only track requests that will still be prefilling after this chunk.
                 if num_computed_tokens + num_new_tokens < request.num_tokens:
@@ -982,6 +1010,7 @@ class RecomputeScheduler(Scheduler):
             new_block_ids_to_zero=self._get_new_block_ids_to_zero(),
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
             recomputed_reqs=self._recomputed_reqs or None,
+            graph_tail_outputs=graph_tail_outputs or None,
             has_sync_kv_loads=has_sync_kv_loads,
             kv_connector_block_state=kv_connector_block_state,
         )
@@ -1022,6 +1051,8 @@ class RecomputeScheduler(Scheduler):
             scheduler_output,
             model_runner_output,
         )
+        for client_index, tail_output in getattr(scheduler_output, "graph_tail_outputs", None) or ():
+            outputs.setdefault(client_index, EngineCoreOutputs()).outputs.append(tail_output)
         recomputed_by_client: dict[int, list[EngineCoreOutput]] = {}
         for req_info in getattr(scheduler_output, "recomputed_reqs", None) or []:
             logger.warning(
