@@ -88,4 +88,16 @@ namespace vllm_ascend {
         uint32_t slice_offset,
         uint32_t output_full_dim);
 
+    extern void add_rms_norm_qkv_impl(
+        void* stream,
+        void* x,
+        void* residual,
+        void* gamma,
+        void* weight,
+        void* residual_out,
+        void* qkv_out,
+        uint32_t hidden,
+        uint32_t total_out,
+        float eps);
+
 }
