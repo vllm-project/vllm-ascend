@@ -633,7 +633,7 @@ def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypat
 
     sizes = [get_group_layout(group).block_size for group in config.kv_cache_groups]
     caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, sizes)
-    if vllm_version_is("0.35.0"):
+    if vllm_version_is("0.36.0"):
         assert caches is legacy.return_value
     else:
         from vllm.v1.kv_cache_interface import KVCacheViews
@@ -864,10 +864,18 @@ def test_sfa_indexer_dsa_backends_accept_explicit_hnd_layout(monkeypatch):
     for backend in (
         AscendDSABackend,
         DeepseekV41CacheBackend,
+    ):
+        assert backend.supported_kv_cache_layouts() == (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
+
+    for backend in (
         AscendIndexerKPoolBackend,
         AscendIndexerKPoolTailBackend,
     ):
-        assert backend.supported_kv_cache_layouts() == (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
+        assert backend.supported_kv_cache_layouts() == (
+            KVCacheLayout.LBNHC,
+            KVCacheLayout.LBHNC,
+            KVCacheLayout.BLHNC,
+        )
 
     main_spec = AscendMLAAttentionSpec(
         block_size=4,
@@ -962,11 +970,10 @@ def test_sfa_indexer_dsa_backends_accept_explicit_hnd_layout(monkeypatch):
             )
         ]
     ]
-    assert kpool_worker_layouts == [["LBNHC", "LBHNC"]]
-    for unsupported_layout in ("BLNHC", "BLHNC"):
-        monkeypatch.setattr(vllm_envs, "VLLM_KV_CACHE_LAYOUT", unsupported_layout)
-        with pytest.raises(ValueError, match="does not satisfy every supported set"):
-            resolve_kv_cache_layout(_make_glm_runtime(model_type="glm5_next_text"), kpool_worker_layouts, ())
+    assert kpool_worker_layouts == [["LBNHC", "LBHNC", "BLHNC"]]
+    monkeypatch.setattr(vllm_envs, "VLLM_KV_CACHE_LAYOUT", "BLNHC")
+    with pytest.raises(ValueError, match="does not satisfy every supported set"):
+        resolve_kv_cache_layout(_make_glm_runtime(model_type="glm5_next_text"), kpool_worker_layouts, ())
 
 
 def test_ascend_store_asymmetric_kvpp_prefill_matches_unified_decode_segments():
