@@ -22,7 +22,7 @@ from vllm.distributed import get_eplb_group
 from vllm.distributed.eplb.policy import AbstractEplbPolicy, EplbStats
 
 from vllm_ascend.ascend_config import StairConfig
-from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
+from vllm_ascend.distributed.eplb.policy import AscendEplbStats, PreparedLoadStats, RoundRobinLayers
 from vllm_ascend.distributed.eplb.policy._stair_process import receive_planner_response, send_planner_request
 
 _MEAN_RATIO_TIE_TOLERANCE = 1e-9
@@ -82,6 +82,41 @@ class StairPlan:
     source_slot_ids: np.ndarray
     predicted_mean_ratios: np.ndarray
     imbalance_ratios: np.ndarray | None = None
+
+
+@dataclass(frozen=True)
+class _PlanLayout:
+    """One int64 row per layer, with float64 metrics preserved bit for bit."""
+
+    shape: tuple[int, int]
+    placements = ("rank_expert_ids", "source_rank_ids", "source_slot_ids")
+    metrics = (("predicted_mean_ratios", 1), ("imbalance_ratios", 4))
+
+    @property
+    def split(self) -> int:
+        return len(self.placements) * self.shape[0] * self.shape[1]
+
+    def pack(self, plan: StairPlan | None, layers: int) -> torch.Tensor:
+        row = torch.empty((layers, self.split + sum(width for _, width in self.metrics)), dtype=torch.int64)
+        if plan is not None:
+            if plan.imbalance_ratios is None:
+                raise RuntimeError("STAIR planner returned no layer imbalance ratios")
+            fields = np.stack([getattr(plan, name) for name in self.placements], axis=1)
+            row[:, : self.split].copy_(torch.from_numpy(fields.reshape(layers, self.split)))
+            metrics = np.column_stack([getattr(plan, name).reshape(layers, width) for name, width in self.metrics])
+            row[:, self.split :].view(torch.float64).copy_(torch.from_numpy(metrics))
+        return row
+
+    def unpack(self, packed: torch.Tensor) -> StairPlan:
+        rows = packed.numpy()
+        integers = rows[:, : self.split].reshape(len(rows), len(self.placements), *self.shape)
+        fields = {name: integers[:, i] for i, name in enumerate(self.placements)}
+        metrics = rows[:, self.split :].view(np.float64)
+        offset = 0
+        for name, width in self.metrics:
+            fields[name] = metrics[:, offset] if width == 1 else metrics[:, offset : offset + width]
+            offset += width
+        return StairPlan(**fields)
 
 
 _RankChoice = tuple[float, int, float, float, float]  # risk, rank, mean, variance, variance scale
@@ -251,6 +286,8 @@ class _Exchange(NamedTuple):
 class StairEplbPolicy(AbstractEplbPolicy):
     """STAIR load statistics and placement planning."""
 
+    layer_assignment = RoundRobinLayers
+
     def __init__(self, config: StairConfig) -> None:
         self.config = config
         self._planner_process: subprocess.Popen[bytes] | None = None
@@ -368,7 +405,14 @@ class StairEplbPolicy(AbstractEplbPolicy):
         last_committed_mean_ratios: np.ndarray | None = None,
         rank_node_ids: np.ndarray | None = None,
     ) -> torch.Tensor:
-        """Plan from upstream EPLB stats or Ascend's prepared load samples."""
+        """Plan from upstream EPLB stats or Ascend's prepared load samples.
+
+        Only the caller's round-robin layer shard reaches the planner. Full
+        windows are sliced and tagged with their owned layer indices. An
+        explicit prepared shard is accepted only when its layer indices match
+        this rank exactly.
+        """
+        cpu_group = None
         if isinstance(stats, EplbStats):
             if old_global_expert_indices is None:
                 assert num_replicas is None or isinstance(num_replicas, torch.Tensor)
@@ -379,7 +423,13 @@ class StairEplbPolicy(AbstractEplbPolicy):
                 stats.num_nodes,
                 stats.num_gpus,
             )
-            stats = stats.global_expert_load_window
+            if isinstance(stats, AscendEplbStats):
+                last_committed_mean_ratios = stats.last_committed_mean_ratios
+                cpu_group = stats.cpu_group
+                rank_node_ids = stats.rank_node_ids
+                stats = stats.prepared()
+            else:
+                stats = stats.global_expert_load_window
         assert (
             isinstance(num_replicas, int) and num_nodes is not None and num_ranks is not None and num_groups is not None
         )
@@ -392,18 +442,35 @@ class StairEplbPolicy(AbstractEplbPolicy):
         current_map = old_global_expert_indices.cpu()
         if current_map.ndim != 2 or current_map.shape[1] != num_replicas:
             raise ValueError("current expert placement must be [layers, num_replicas]")
-        if isinstance(stats, PreparedLoadStats):
-            if stats.values.device.type != "cpu" or stats.sample_counts is None:
-                raise ValueError("prepared STAIR statistics require CPU values and sample counts")
-            logical_load_values = stats.values.to(dtype=torch.float64).numpy()
-            sample_counts = stats.sample_counts
+        if cpu_group is None:
+            cpu_group = get_eplb_group().cpu_group
+        group_size = cpu_group.size()
+        if group_size != num_ranks:
+            raise RuntimeError("STAIR topology does not match the stage-local EPLB group")
+        if isinstance(stats, PreparedLoadStats) and stats.layer_indices is not None:
+            # Validate ownership inside the planner's collective error handling.
+            load_shard = stats
         else:
-            logical_load_values = stats.to(device="cpu", dtype=torch.float64).numpy()
+            rank = cpu_group.rank()
+            owned_layers: np.ndarray = self.layer_assignment.indices(rank, group_size, current_map.shape[0])
+            if isinstance(stats, PreparedLoadStats):
+                if stats.values.device.type != "cpu" or stats.sample_counts is None:
+                    raise ValueError("prepared STAIR statistics require CPU values and sample counts")
+                logical_load_values = stats.values
+                sample_counts = stats.sample_counts
+            else:
+                logical_load_values = stats
+                sample_counts = None
             if logical_load_values.ndim == 2:
                 logical_load_values = logical_load_values[None, ...]
-            sample_counts = None
-        if logical_load_values.ndim != 3 or logical_load_values.shape[1] != current_map.shape[0]:
-            raise ValueError("weight must be [samples, layers, logical_experts] and match the placement")
+            if logical_load_values.ndim != 3 or logical_load_values.shape[1] != current_map.shape[0]:
+                raise ValueError("weight must be [samples, layers, logical_experts] covering every layer")
+            load_shard = PreparedLoadStats.shard(
+                self.layer_assignment.select(logical_load_values, rank, group_size).cpu().contiguous(),
+                owned_layers,
+                current_map.shape[0],
+                sample_counts,
+            )
 
         current_placement = current_map.numpy().reshape(current_map.shape[0], num_ranks, num_replicas // num_ranks)
         if last_committed_mean_ratios is None:
@@ -418,27 +485,18 @@ class StairEplbPolicy(AbstractEplbPolicy):
                 raise ValueError("rank_node_ids must contain one non-negative integer per rank")
             if len(np.unique(node_ids)) != num_nodes:
                 raise ValueError("num_nodes must match the distinct rank_node_ids")
-        cpu_group = get_eplb_group().cpu_group
-        if cpu_group.size() != num_ranks:
-            raise RuntimeError("STAIR topology does not match the stage-local EPLB group")
-
         plan = self.plan_sharded_rebalance(
-            logical_load_values=logical_load_values,
+            load_shard=load_shard,
             current_rank_expert_ids=current_placement,
             last_committed_mean_ratios=last_committed_mean_ratios,
             rank_node_ids=node_ids,
             config=self.config,
-            sample_counts=sample_counts,
             cpu_group=cpu_group,
         )
         target = torch.from_numpy(plan.rank_expert_ids.reshape(current_map.shape)).to(dtype=current_map.dtype)
-        target.source_rank_ids = plan.source_rank_ids
-        target.source_slot_ids = plan.source_slot_ids
-        target.predicted_mean_ratios = plan.predicted_mean_ratios
-
-        if plan.imbalance_ratios is None:
-            raise RuntimeError("STAIR planner returned no imbalance summary")
-        target.predicted_imbalance_summary = tuple(np.mean(plan.imbalance_ratios, axis=0).tolist())
+        # The upstream policy API returns a tensor. Unwrap its plan before
+        # pinning or slicing the tensor, which can discard Python attributes.
+        target.stair_plan = plan
         return target
 
     @staticmethod
@@ -452,12 +510,31 @@ class StairEplbPolicy(AbstractEplbPolicy):
     def prepare_local_load_stats(self, load_samples: torch.Tensor) -> PreparedLoadStats:
         """Compress local temporal samples into weighted STAIR bins."""
         boundaries, samples_per_bin = self._load_bin_boundaries(load_samples.shape[0], self.config.load_window_bins)
-        load_sums_per_bin = torch.stack(
-            [
-                load_samples[start:end].sum(dim=0, dtype=load_samples.dtype)
-                for start, end in zip(boundaries[:-1], boundaries[1:])
-            ]
-        )
+        num_samples = load_samples.shape[0]
+        num_bins = len(samples_per_bin)
+        if num_bins == num_samples:
+            load_sums_per_bin = load_samples.clone()
+        elif num_samples % num_bins == 0:
+            load_sums_per_bin = load_samples.reshape(
+                num_bins,
+                num_samples // num_bins,
+                *load_samples.shape[1:],
+            ).sum(dim=1, dtype=load_samples.dtype)
+        elif not load_samples.is_floating_point():
+            prefix = load_samples.cumsum(dim=0, dtype=torch.int64)
+            end_indices = (
+                torch.arange(1, num_bins + 1, dtype=torch.int64, device=load_samples.device) * num_samples // num_bins
+                - 1
+            )
+            ends = prefix.index_select(0, end_indices)
+            load_sums_per_bin = torch.cat((ends[:1], ends[1:] - ends[:-1]), dim=0).to(dtype=load_samples.dtype)
+        else:
+            load_sums_per_bin = torch.stack(
+                [
+                    load_samples[start:end].sum(dim=0, dtype=load_samples.dtype)
+                    for start, end in zip(boundaries[:-1], boundaries[1:])
+                ]
+            )
         return PreparedLoadStats(load_sums_per_bin, samples_per_bin)
 
     @staticmethod
@@ -2061,43 +2138,45 @@ class StairEplbPolicy(AbstractEplbPolicy):
             imbalance_ratios=imbalance_ratios,
         )
 
-    @staticmethod
-    def _gather_layer_shard(local_values: torch.Tensor, num_layers: int, cpu_group) -> torch.Tensor:
+    @classmethod
+    def _gather_layer_shard(cls, local_values: torch.Tensor, num_layers: int, cpu_group) -> torch.Tensor:
         """Gather round-robin layer shards into stage-local layer order."""
         group_size = cpu_group.size()
         if group_size == 1:
             return local_values.clone()
-        shard_capacity = (num_layers + group_size - 1) // group_size
+        shard_capacity = cls.layer_assignment.capacity(num_layers, group_size)
         padded = local_values.new_zeros((shard_capacity, *local_values.shape[1:]))
         padded[: local_values.shape[0]].copy_(local_values)
         shards = [torch.empty_like(padded) for _ in range(group_size)]
         torch.distributed.all_gather(shards, padded, group=cpu_group)
         merged = local_values.new_empty((num_layers, *local_values.shape[1:]))
-        for owner_rank, shard in enumerate(shards):
-            merged[owner_rank::group_size].copy_(shard[: len(range(owner_rank, num_layers, group_size))])
+        cls.layer_assignment.merge(merged, shards)
         return merged
 
     def plan_sharded_rebalance(
         self,
-        logical_load_values: np.ndarray,
+        load_shard: PreparedLoadStats,
         current_rank_expert_ids: np.ndarray,
         last_committed_mean_ratios: np.ndarray,
         rank_node_ids: np.ndarray,
         config: StairConfig,
         cpu_group: torch.distributed.ProcessGroup,
-        sample_counts: np.ndarray | None = None,
     ) -> StairPlan:
         """Plan round-robin layer shards and gather one stage-local plan.
 
-        Every rank in ``cpu_group`` must call this method with identical model
-        inputs and configuration. The group must contain only the current PP
-        stage's EPLB ranks. All ranks receive and validate the same complete
-        plan; no coordinator rank assembles the result. Input and result shapes
-        follow :meth:`plan_rebalance` and :class:`StairPlan`.
+        Every rank in ``cpu_group`` must call this method with identical
+        placement, configuration and topology inputs. ``load_shard`` holds the
+        caller's round-robin layer shard and its explicit global layer indices
+        (layers ``rank, rank + group_size, ...``), which is what the
+        reduce-scatter of the collected load leaves on each rank. The group
+        must contain only the current PP stage's EPLB ranks. All ranks receive
+        and validate the same complete plan; no coordinator rank assembles the
+        result. The result covers every layer, like :meth:`plan_rebalance` and
+        :class:`StairPlan`.
         """
         group_size = cpu_group.size()
         local_error: Exception | None = None
-        local_plan_fields: tuple[torch.Tensor, ...] | None = None
+        local_plan_fields: torch.Tensor | None = None
         current: np.ndarray | None = None
         try:
             current_array = np.asarray(current_rank_expert_ids)
@@ -2105,38 +2184,43 @@ class StairEplbPolicy(AbstractEplbPolicy):
                 raise ValueError("current_rank_expert_ids must be a [layers, ranks, slots] array")
             current = current_array
             num_layers = current_array.shape[0]
-            owned_indices = np.arange(cpu_group.rank(), num_layers, group_size)
+            owned_indices: np.ndarray = self.layer_assignment.indices(cpu_group.rank(), group_size, num_layers)
+            if load_shard.num_layers != num_layers:
+                raise ValueError("STAIR shard layer count must match the placement")
+            layer_indices = np.asarray(load_shard.layer_indices)
+            if (
+                layer_indices.ndim != 1
+                or not np.issubdtype(layer_indices.dtype, np.integer)
+                or not np.array_equal(layer_indices, owned_indices)
+            ):
+                raise ValueError("logical load shard must contain exactly the layers owned by this rank")
+            if load_shard.generation is not None and load_shard.sample_counts is None:
+                raise ValueError("prepared STAIR shards require sample counts")
+            if load_shard.values.device.type != "cpu":
+                raise ValueError("logical load shard values must be on CPU")
+            try:
+                load_values = load_shard.values.numpy()
+            except TypeError:
+                # NumPy cannot represent some torch dtypes (for example
+                # bfloat16). Keep the legacy float64 fallback for those inputs
+                # while avoiding the parent-process cast for int32/int64.
+                load_values = load_shard.values.to(dtype=torch.float64).numpy()
+            if load_values.ndim != 3 or load_values.shape[1] != owned_indices.size:
+                raise ValueError("logical load shard values must be [samples, owned layers, logical_experts]")
             if owned_indices.size:
                 local_plan = self._plan_in_subprocess(
-                    np.asarray(logical_load_values)[:, owned_indices],
+                    load_values,
                     current_array[owned_indices],
                     np.asarray(last_committed_mean_ratios)[owned_indices],
                     rank_node_ids,
                     config,
-                    sample_counts=sample_counts,
-                )
-                if local_plan.imbalance_ratios is None:
-                    raise RuntimeError("STAIR planner returned no layer imbalance ratios")
-                local_plan_fields = (
-                    torch.from_numpy(
-                        np.stack(
-                            (
-                                local_plan.rank_expert_ids,
-                                local_plan.source_rank_ids,
-                                local_plan.source_slot_ids,
-                            ),
-                            axis=1,
-                        )
-                    ),
-                    torch.from_numpy(np.column_stack((local_plan.predicted_mean_ratios, local_plan.imbalance_ratios))),
+                    sample_counts=load_shard.sample_counts,
                 )
             else:
-                layer_shape = current_array.shape[1:]
-                local_plan_fields = (
-                    torch.empty((0, 3, *layer_shape), dtype=torch.int64),
-                    torch.empty((0, 5), dtype=torch.float64),
-                )
-            num_experts = np.asarray(logical_load_values).shape[2]
+                local_plan = None
+            layout = _PlanLayout((current_array.shape[1], current_array.shape[2]))
+            local_plan_fields = layout.pack(local_plan, owned_indices.size)
+            num_experts = load_values.shape[2]
         except Exception as error:
             local_error = error
 
@@ -2154,15 +2238,7 @@ class StairEplbPolicy(AbstractEplbPolicy):
         if current is None or local_plan_fields is None:
             raise RuntimeError("STAIR layer shard planning produced no local plan")
 
-        integer_fields = self._gather_layer_shard(local_plan_fields[0], num_layers, cpu_group).numpy()
-        float_fields = self._gather_layer_shard(local_plan_fields[1], num_layers, cpu_group).numpy()
-        plan = StairPlan(
-            rank_expert_ids=integer_fields[:, 0],
-            source_rank_ids=integer_fields[:, 1],
-            source_slot_ids=integer_fields[:, 2],
-            predicted_mean_ratios=float_fields[:, 0],
-            imbalance_ratios=float_fields[:, 1:],
-        )
+        plan = layout.unpack(self._gather_layer_shard(local_plan_fields, num_layers, cpu_group))
         self.validate_plan(
             current,
             plan,
