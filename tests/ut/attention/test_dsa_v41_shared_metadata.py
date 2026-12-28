@@ -605,3 +605,71 @@ class TestCachedSentinelsAndConfig:
         )
         torch.testing.assert_close(meta.c2_ring_metadata[4], expected_ring4.to(meta.c2_ring_metadata.dtype))
         torch.testing.assert_close(meta.c2_source_positions, expected_src_pos)
+
+    def test_init_preallocates_common_sentinels(self, builders):
+        builder = builders(world=1, max_seqs=4)["swa"]
+        cpu = torch.device("cpu")
+        for value in (0, -1):
+            for dtype in (torch.int32, torch.int64):
+                key = (value, dtype, cpu)
+                assert key in builder._sentinel_tensors
+                tensor = builder._sentinel_tensors[key]
+                assert tensor.shape == ()
+                assert tensor.dtype == dtype
+                assert tensor.item() == value
+
+    def test_sentinel_skips_caching_during_npu_graph_capture(self, builders, monkeypatch):
+        builder = builders(world=1, max_seqs=4)["swa"]
+        fake_npu = type("FakeNpu", (), {"is_current_stream_capturing": staticmethod(lambda: True)})()
+        monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
+
+        class _FakeDevice:
+            type = "npu"
+
+            def __init__(self, spec):
+                self.spec = spec
+
+            def __eq__(self, other):
+                return isinstance(other, _FakeDevice) and self.spec == other.spec
+
+            def __hash__(self):
+                return hash(("npu", self.spec))
+
+        real_full = torch.full
+        created = []
+
+        def _fake_full(shape, fill_value, *, dtype=None, device=None):
+            t = real_full(shape, fill_value, dtype=dtype)
+            created.append(t)
+            return t
+
+        monkeypatch.setattr(torch, "device", _FakeDevice)
+        monkeypatch.setattr(torch, "full", _fake_full)
+        key = (7, torch.int32, _FakeDevice("npu:0"))
+        first = builder._sentinel(7, torch.int32, _FakeDevice("npu:0"))
+        second = builder._sentinel(7, torch.int32, _FakeDevice("npu:0"))
+        assert len(created) == 2
+        assert first is not second
+        assert key not in builder._sentinel_tensors
+
+    def test_get_text_config_and_compress_ratios_memoize_on_stub(self, builders, monkeypatch):
+        template = builders(world=1, max_seqs=4, ratio=2)["swa"]
+        config = template.vllm_config.model_config.hf_text_config
+        config.compress_ratios = [1, 2]
+        spy = Mock(wraps=dsa_v41.get_config_value)
+        monkeypatch.setattr(dsa_v41, "get_config_value", spy)
+
+        stub = dsa_v41.AscendDSAV41SWAMetadataBuilder.__new__(dsa_v41.AscendDSAV41SWAMetadataBuilder)
+        stub.vllm_config = template.vllm_config
+        assert stub._get_text_config() is config
+        assert stub._compress_ratios() == (1, 2)
+        assert stub._compress_ratios() == (1, 2)
+        assert spy.call_count == 1
+
+        none_config = type("Cfg", (), {})()
+        none_stub = dsa_v41.AscendDSAV41SWAMetadataBuilder.__new__(dsa_v41.AscendDSAV41SWAMetadataBuilder)
+        none_stub._text_config = none_config
+        spy.reset_mock()
+        assert none_stub._compress_ratios() is None
+        assert none_stub._compress_ratios() is None
+        assert spy.call_count == 1

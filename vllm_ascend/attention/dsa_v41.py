@@ -1191,10 +1191,30 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         # HF config attribute lookups on every build() call.
         self._text_config = text_config
         self._build_consts: dict[tuple[str, int | None], int] = {}
-        # Reuse 0-d sentinel tensors instead of materializing Python scalars
-        # into temporary device tensors inside torch.where on every step.
-        self._sentinel_tensors: dict[tuple[int, torch.dtype, torch.device], torch.Tensor] = {}
+        self._compress_ratios_loaded = False
+        self._cached_compress_ratios: tuple[int, ...] | None = None
+        # Pre-allocate common 0-d sentinel tensors outside ACLGraph capture so
+        # lazy misses cannot leak graph-pool allocations into the builder cache.
         self._device = device
+        self._sentinel_tensors: dict[tuple[int, torch.dtype, torch.device], torch.Tensor] = {
+            (value, dtype, torch.device(device)): torch.full((), value, dtype=dtype, device=device)
+            for value in (0, -1)
+            for dtype in (torch.int32, torch.int64)
+        }
+
+    def _get_text_config(self):
+        text_config = getattr(self, "_text_config", None)
+        if text_config is None:
+            text_config = self.vllm_config.model_config.hf_text_config
+            self._text_config = text_config
+        return text_config
+
+    def _compress_ratios(self) -> tuple[int, ...] | None:
+        if not getattr(self, "_compress_ratios_loaded", False):
+            raw = get_config_value(self._get_text_config(), "compress_ratios")
+            self._cached_compress_ratios = None if raw is None else tuple(int(r) for r in raw)
+            self._compress_ratios_loaded = True
+        return self._cached_compress_ratios
 
     def _sentinel(self, value: int, dtype: torch.dtype, device: torch.device | None = None) -> torch.Tensor:
         cache = getattr(self, "_sentinel_tensors", None)
@@ -1206,7 +1226,10 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         tensor = cache.get(key)
         if tensor is None:
             tensor = torch.full((), value, dtype=dtype, device=target_device)
-            cache[key] = tensor
+            npu = getattr(torch, "npu", None)
+            is_capturing = bool(target_device.type == "npu" and npu is not None and npu.is_current_stream_capturing())
+            if not is_capturing:
+                cache[key] = tensor
         return tensor
 
     def _where_into(self, cond: torch.Tensor, x: torch.Tensor, sentinel_value: int, out: torch.Tensor) -> None:
@@ -1224,11 +1247,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         key = (name, default)
         value = consts.get(key)
         if value is None:
-            text_config = getattr(self, "_text_config", None)
-            if text_config is None:
-                text_config = self.vllm_config.model_config.hf_text_config
-                self._text_config = text_config
-            raw = get_config_value(text_config, name, default)
+            raw = get_config_value(self._get_text_config(), name, default)
             value = int(raw)
             consts[key] = value
         return value
@@ -1861,7 +1880,6 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
         n_local_heads = self._n_local_heads() if num_query_heads is None else int(num_query_heads)
         head_dim = self._index_const("head_dim")
         index_topk = self._index_const("index_topk")
-        text_config = self._text_config
         operator_ratio = 0 if req.cache_kind == "swa" else req.compress_ratio
         metadata_tokens = req.num_input_tokens if self._device_metadata_in_graph else req.num_actual_tokens
         if (
@@ -1876,7 +1894,7 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
             # for dense causal TopK (or a candidate pool with enough coverage).
             ratios = kwargs.get("smla_plan_ratios")
             if ratios is None:
-                ratios = tuple(dict.fromkeys((0, *(get_config_value(text_config, "compress_ratios", ()) or ()))))
+                ratios = tuple(dict.fromkeys((0, *(self._compress_ratios() or ()))))
             noncausal = not bool(getattr(common, "causal", True))
             if noncausal:
                 ratios = (0,)  # DSpark uses noncausal SWA, no compressed KV.
@@ -2102,17 +2120,16 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
 
     def _build_qli_metadata(self, common, req: AscendDSAV41Metadata, **kwargs) -> None:
         index_topk = self._index_const("index_topk")
-        text_config = self._text_config
         if self._supports_device_ops and req.cache_kind == "index_k":
             residual = req.cmp_residual
 
             if self._uses_a5_packed_cache:
                 candidate_source = self._index_const("candidate_source_layer_id", -1)
-                ratios = get_config_value(text_config, "compress_ratios")
+                ratios = self._compress_ratios()
                 emits_candidates = (
                     ratios is not None
                     and 0 <= candidate_source < len(ratios)
-                    and int(ratios[candidate_source]) == req.compress_ratio
+                    and ratios[candidate_source] == req.compress_ratio
                 )
                 candidate_blocks = self._index_const("candidate_topk_blocks") if emits_candidates else -1
                 candidate_block_size = self._index_const("candidate_block_size") if emits_candidates else -1
