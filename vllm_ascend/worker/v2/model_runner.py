@@ -40,6 +40,7 @@ from vllm.lora.worker_manager import LRUCacheWorkerLoRAManager
 from vllm.model_executor.offloader.base import set_offloader
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
+from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 from vllm.v1.worker.dp_utils import skip_dp_coordination
@@ -170,6 +171,8 @@ class NPUModelRunner(GPUModelRunner):
 
     has_routed_expert_lora: bool | None = None
     _defer_idle_lora_mapping: bool = False
+    # Only the request-state update needs logical offsets after a left-padded forward.
+    _unpadded_query_start_loc: torch.Tensor | None = None
 
     # The base runner initializes this using self.pcp_manager_cls.
     pcp_manager: AscendPCPManager | None
@@ -1009,6 +1012,31 @@ class NPUModelRunner(GPUModelRunner):
         if self.pcp_manager is not None:
             self.pcp_manager.set_dispatch_batch_req_state(batch_state)
         expert_offload.prepare_batch(self, batch_state)
+        if (
+            batch_state is not None
+            and self._finegrained_tp_requires_graph
+            and self.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+            and uniform_token_count != self.decode_query_len
+            and self.decode_query_len > 1
+            and batch_state.decode_graph_eligible
+            # A cached PD prompt tail reads all_token_ids at the start of its
+            # row. It can share this batch only when its own row is full.
+            and not np.any(batch_state.is_prefilling_np & (batch_state.num_scheduled_tokens < self.decode_query_len))
+            and self.adaptive_verification is None
+            and self.pcp_manager is None
+            and not self.use_pp
+            and not isinstance(self.model_state, MambaHybridModelState)
+            and batch_state.num_scheduled_tokens.max() <= self.decode_query_len
+            # Recomputed history can contain more inputs than sampled logits.
+            and np.all(
+                batch_state.num_scheduled_tokens - 1
+                == (batch_state.num_draft_tokens_np if batch_state.num_draft_tokens_np is not None else 0)
+            )
+        ):
+            # A short verification still needs the same graph as its DP peers.
+            # Keep per-request counts intact for sequence lengths and sampling.
+            uniform_token_count = self.decode_query_len
+            batch_state = batch_state._replace(num_tokens=len(batch_state.req_ids) * uniform_token_count)
         return batch_state, uniform_token_count
 
     def _check_finegrained_tp_graph_step(self, cg_mode: CUDAGraphMode) -> None:
@@ -1129,6 +1157,9 @@ class NPUModelRunner(GPUModelRunner):
             adaptive_verification_manager is not None and num_draft_tokens_per_req is not None
         )
         num_scheduled_tokens_upper_bound = num_scheduled_tokens_np
+        left_pad = self._finegrained_tp_requires_graph and num_tokens > scheduler_output.total_num_scheduled_tokens
+        if left_pad:
+            num_scheduled_tokens_np = np.full_like(num_scheduled_tokens_np, self.decode_query_len)
         num_admitted_draft_tokens = None
         if adaptive_verification_active:
             num_scheduled_tokens_np, cu_num_logits_np = adaptive_verification_manager.compact_batch(
@@ -1236,6 +1267,13 @@ class NPUModelRunner(GPUModelRunner):
             self.input_buffers.seq_lens,
         )
         seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
+        is_padding = self.prepare_padding_mask(num_tokens, num_tokens_after_padding)
+        self._unpadded_query_start_loc = None
+        if left_pad:
+            # Decode has one logit per real input. combine_sampled_and_draft_tokens
+            # writes those inputs at query_end - num_logits, leaving a prefix.
+            self._unpadded_query_start_loc = cu_num_logits
+            self._left_pad_decode(seq_lens[:num_reqs], is_padding[:num_tokens], cu_num_logits)
         if adaptive_verification_active and self.use_fia:
             self.input_buffers.seq_lens_np[:num_reqs] = seq_lens[:num_reqs].cpu().numpy()
 
@@ -1291,7 +1329,7 @@ class NPUModelRunner(GPUModelRunner):
             idx_mapping_np=idx_mapping_np,
             expanded_idx_mapping=expanded_idx_mapping,
             expanded_local_pos=expanded_local_pos,
-            num_scheduled_tokens=num_scheduled_tokens_upper_bound,
+            num_scheduled_tokens=num_scheduled_tokens_np if left_pad else num_scheduled_tokens_upper_bound,
             num_tokens=num_tokens,
             num_tokens_after_padding=num_tokens_after_padding,
             num_draft_tokens=total_num_draft_tokens,
@@ -1312,7 +1350,7 @@ class NPUModelRunner(GPUModelRunner):
             max_seq_len_np=batch_req_state.max_seq_len_np,
             input_ids=self.input_buffers.input_ids[:num_tokens_after_padding],
             positions=self.input_buffers.positions[:num_tokens_after_padding],
-            is_padding=self.prepare_padding_mask(num_tokens, num_tokens_after_padding),
+            is_padding=is_padding,
             logits_indices=logits_indices,
             cu_num_logits=cu_num_logits,
             cu_num_logits_np=cu_num_logits_np,
@@ -1346,6 +1384,25 @@ class NPUModelRunner(GPUModelRunner):
             # Preserve upstream canvas allocation and its zero bonus tokens.
             return super().prepare_inputs(scheduler_output, batch_req_state, batch_desc, num_active_loras)
         return self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
+
+    def _left_pad_decode(self, seq_lens: torch.Tensor, is_padding: torch.Tensor, cu_num_logits: torch.Tensor):
+        """Right-align real tokens in each graph row without extending the KV sequence."""
+        width = self.decode_query_len
+        padding = width - cu_num_logits.diff()
+        seq_lens.sub_(padding)
+        offsets = torch.arange(width, device=self.device)
+        mask = is_padding.view(-1, width)
+        torch.lt(offsets, padding[:, None], out=mask)
+        positions = self.input_buffers.positions[: is_padding.numel()].view(-1, width)
+        positions.sub_(padding[:, None]).masked_fill_(mask, 0)
+        self.input_buffers.input_ids[: is_padding.numel()].masked_fill_(is_padding, 0)
+
+    def prepare_attn(self, input_batch: InputBatch) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
+        block_tables, slot_mappings = super().prepare_attn(input_batch)
+        if self._unpadded_query_start_loc is not None:
+            # A left pad must never overwrite an earlier cached token.
+            slot_mappings.masked_fill_(input_batch.is_padding, PAD_SLOT_ID)
+        return block_tables, slot_mappings
 
     def prepare_dummy_attn(
         self, input_batch: AscendInputBatch, valid_state_slots: bool = False
@@ -1708,6 +1765,10 @@ class NPUModelRunner(GPUModelRunner):
             # Restore its rows before Mamba aligns the accepted recurrent state.
             # Postprocess skips -1 (freed/unsampled) rows; gather needs valid indices.
             self.block_tables.gather_block_tables(idx_mapping.clamp_min(0), idx_mapping.shape[0])
+        if self._unpadded_query_start_loc is not None:
+            # post_update advances by query length minus rejected drafts.
+            query_start_loc = self._unpadded_query_start_loc
+            self._unpadded_query_start_loc = None
         with early_num_computed_tokens_copy(self):
             super().postprocess_sampled(
                 idx_mapping,

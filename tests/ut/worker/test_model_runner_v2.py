@@ -2133,6 +2133,51 @@ def test_prepare_inputs_common_path():
     np.testing.assert_array_equal(runner.input_buffers.seq_lens_cpu[:2], np.array([3, 4], dtype=np.int32))
 
 
+@pytest.mark.parametrize("width", [1, 2, 3])
+def test_finegrained_tp_left_pads_short_verification(width):
+    runner, output, _, desc = _prepare_inputs_runner(full_cg=True)
+    runner._finegrained_tp_requires_graph = True
+    runner.decode_query_len = desc.uniform_token_count = 4
+    runner.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+    state = _make_batch_state([80, 99 - width], [4, width], [10, 10])._replace(
+        req_ids=["r0", "r1"], num_draft_tokens_np=np.array([3, width - 1], dtype=np.int32)
+    )
+    output.num_scheduled_tokens = {"r0": 4, "r1": width}
+    output.total_num_scheduled_tokens = 4 + width
+    output.scheduled_spec_decode_tokens = {"r0": [1, 2, 3]}
+    if width > 1:
+        output.scheduled_spec_decode_tokens["r1"] = [1, 2][: width - 1]
+
+    with patch.object(GPUModelRunner, "gather_batch_req_state", return_value=(state, None)):
+        gathered, uniform = runner.gather_batch_req_state(output, False)
+    assert (gathered.num_tokens, uniform) == (8, 4)
+    assert gathered.num_scheduled_tokens.tolist() == [4, width]
+
+    # Seed the output of the mocked position kernel with the physical layout.
+    buffers = runner.input_buffers
+    start = 99 - width
+    buffers.seq_lens[:2] = torch.tensor([84, start + 4])
+    buffers.positions[:8] = torch.tensor([80, 81, 82, 83, *range(start, start + 4)])
+    buffers.input_ids.fill_(7)
+    _, batch = _run_prepare_inputs(runner, output, gathered, desc)
+    assert buffers.query_start_loc[:3].tolist() == [0, 4, 8]
+    assert buffers.seq_lens[:2].tolist() == [84, 99]
+    assert batch.is_padding.tolist() == [False] * 4 + [True] * (4 - width) + [False] * width
+    assert buffers.positions[8 - width : 8].tolist() == list(range(start, 99))
+    assert not buffers.input_ids[:8][batch.is_padding].any()
+
+    slots = torch.arange(8).repeat(2, 1)
+    with patch.object(GPUModelRunner, "prepare_attn", return_value=((), slots)):
+        runner.prepare_attn(batch)
+    assert slots.tolist() == [[0, 1, 2, 3] + [-1] * (4 - width) + list(range(8 - width, 8))] * 2
+    with patch.object(GPUModelRunner, "postprocess_sampled") as update:
+        runner.postprocess_sampled(None, None, None, None, buffers.query_start_loc)
+        assert update.call_args.args[4].tolist() == [0, 4, 4 + width]
+        update.reset_mock()
+        runner.postprocess_sampled(None, None, None, None, buffers.query_start_loc)
+        assert update.call_args.args[4] is buffers.query_start_loc
+
+
 @pytest.mark.parametrize("enabled", [True, False])
 def test_prepare_inputs_refreshes_captured_padding_storage(monkeypatch, enabled):
     monkeypatch.setattr(envs, "VLLM_MOE_SKIP_PADDING", enabled)

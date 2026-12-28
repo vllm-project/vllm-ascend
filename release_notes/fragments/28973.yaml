@@ -1,0 +1,7 @@
+pr: 28973
+entries:
+  - category: bugfix
+    text: >-
+      Restored native vLLM output limits for speculative decoding. The V2 runner
+      pads short verification steps near the context limit so attention-only models
+      using fine-grained tensor parallelism can keep using fixed-width decode graphs.
