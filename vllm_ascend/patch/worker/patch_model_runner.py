@@ -70,7 +70,11 @@ def initialize_kv_cache(
         dcp_sharded.append(spec.dcp_sharded)
         # Let each cache type account for CP. Attention KV is DCP-sharded,
         # while Mamba/GDN recurrent state is replicated across DCP ranks.
-        max_num_blocks = spec.max_num_blocks_per_req(self.vllm_config, block_table_max_model_len)
+        table_len = block_table_max_model_len
+        if self._finegrained_tp_requires_graph and layer_spec.uses_slot_mapping:
+            # Reserve page-table entries for right padding, without allocating KV.
+            table_len += self.decode_query_len - 1
+        max_num_blocks = spec.max_num_blocks_per_req(self.vllm_config, table_len)
         # Preserve each cache type's alignment requirements after applying
         # its topology-aware block-table width.
         max_num_blocks = upstream.get_block_table_width(

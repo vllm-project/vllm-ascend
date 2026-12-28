@@ -2133,6 +2133,71 @@ def test_prepare_inputs_common_path():
     np.testing.assert_array_equal(runner.input_buffers.seq_lens_cpu[:2], np.array([3, 4], dtype=np.int32))
 
 
+@pytest.fixture(params=["attention", "hybrid"])
+def short_verify_runner(request):
+    from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
+
+    runner, output, _, desc = _prepare_inputs_runner(full_cg=True)
+    runner._finegrained_tp_requires_graph = True
+    runner.decode_query_len = desc.uniform_token_count = 4
+    runner.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+    if request.param == "hybrid":
+        runner.model_state = Mock(spec=MambaHybridModelState, num_new_sampled_tokens_per_step=1)
+    return runner, output, desc
+
+
+@pytest.mark.parametrize("width", [1, 2, 3])
+def test_finegrained_tp_pads_short_verification(width, short_verify_runner):
+    runner, output, desc = short_verify_runner
+    state = _make_batch_state([80, 99 - width], [4, width], [10, 10])._replace(
+        req_ids=["r0", "r1"], num_draft_tokens_np=np.array([3, width - 1], dtype=np.int32)
+    )
+    output.num_scheduled_tokens = {"r0": 4, "r1": width}
+    output.total_num_scheduled_tokens = 4 + width
+    output.scheduled_spec_decode_tokens = {"r0": [1, 2, 3]}
+    if width > 1:
+        output.scheduled_spec_decode_tokens["r1"] = [1, 2][: width - 1]
+
+    with patch.object(GPUModelRunner, "gather_batch_req_state", return_value=(state, None)):
+        gathered, uniform = runner.gather_batch_req_state(output, False)
+    assert (gathered.num_tokens, uniform) == (8, 4)
+    assert gathered.num_scheduled_tokens.tolist() == [4, width]
+
+    # Seed the output of the mocked position kernel with the physical layout.
+    buffers = runner.input_buffers
+    start = 99 - width
+    buffers.seq_lens[:2] = torch.tensor([84, start + 4])
+    buffers.positions[:8] = torch.tensor([80, 81, 82, 83, *range(start, start + 4)])
+    buffers.input_ids.fill_(7)
+
+    def combine(ids, mapping, last, ends, lengths, *args):
+        assert ends.tolist() == [0, 4, 4 + width]
+        assert lengths.tolist() == [84, 99]
+        return torch.arange(4 + width)
+
+    _, batch = _run_prepare_inputs(runner, output, gathered, desc, combine_tokens=combine)
+    assert buffers.query_start_loc[:3].tolist() == [0, 4, 8]
+    assert buffers.seq_lens[:2].tolist() == [84, start + 4]
+    assert batch.is_padding.tolist() == [False] * (4 + width) + [True] * (4 - width)
+    assert buffers.positions[4 : 4 + width].tolist() == list(range(start, 99))
+    assert not buffers.input_ids[:8][batch.is_padding].any()
+
+    batch.num_reqs = 2
+    table = torch.full((3, 2), 17)
+    runner.block_tables = SimpleNamespace(input_block_tables=[table])
+    slots = torch.arange(8).repeat(2, 1)
+    with patch.object(GPUModelRunner, "prepare_attn", return_value=((), slots)):
+        runner.prepare_attn(batch)
+    assert table.tolist() == [[0, 0], [0, 0], [17, 17]]
+    assert slots.tolist() == [list(range(4 + width)) + [-1] * (4 - width)] * 2
+    with patch.object(GPUModelRunner, "postprocess_sampled") as update:
+        runner.postprocess_sampled(None, None, None, None, buffers.query_start_loc)
+        assert update.call_args.args[4].tolist() == [0, 4, 4 + width]
+        update.reset_mock()
+        runner.postprocess_sampled(None, None, None, None, buffers.query_start_loc)
+        assert update.call_args.args[4] is buffers.query_start_loc
+
+
 @pytest.mark.parametrize("enabled", [True, False])
 def test_prepare_inputs_refreshes_captured_padding_storage(monkeypatch, enabled):
     monkeypatch.setattr(envs, "VLLM_MOE_SKIP_PADDING", enabled)
@@ -2156,6 +2221,43 @@ def test_prepare_inputs_refreshes_captured_padding_storage(monkeypatch, enabled)
         torch.testing.assert_close(captured[:padded], torch.arange(padded) >= valid)
         assert not buffers.input_ids[valid:padded].count_nonzero()
         assert not buffers.positions[valid:padded].count_nonzero()
+
+
+def test_finegrained_tp_preserves_short_pd_prompt_tail(short_verify_runner):
+    runner, output, desc = short_verify_runner
+
+    # 4094 prompt tokens and max_tokens=2 leave no room for placeholder drafts.
+    state = _make_batch_state([4093, 4093], [1, 1], [4094, 4094])._replace(req_ids=["r0", "r1"])
+    output.num_scheduled_tokens = dict.fromkeys(state.req_ids, 1)
+    output.total_num_scheduled_tokens = 2
+    with patch.object(GPUModelRunner, "gather_batch_req_state", return_value=(state, 1)):
+        gathered, uniform = runner.gather_batch_req_state(output, False)
+    assert (gathered.num_tokens, uniform) == (8, 4)
+    assert gathered.has_prefill
+
+    runner.req_states.all_token_ids.gpu = torch.arange(2 * 4096, dtype=torch.int32).view(2, -1)
+    runner.req_states.num_computed_tokens.gpu = torch.tensor([4093, 4093], dtype=torch.int32)
+    buffers = runner.input_buffers
+    buffers.input_ids.fill_(-1)
+    buffers.seq_lens[:2] = 4097
+
+    def prepare_prefill(ids, next_tokens, mapping, offsets, all_ids, lengths, computed):
+        assert offsets[:3].tolist() == [0, 1, 2]
+        ids[:2] = all_ids[mapping.long(), computed.long()]
+
+    def combine(ids, mapping, last, ends, lengths, *args):
+        assert ends.tolist() == [0, 1, 5]
+        assert lengths.tolist() == [4094, 4094]
+        return torch.tensor([0, 4])
+
+    _, batch = _run_prepare_inputs(
+        runner, output, gathered, desc, prefill_inputs=prepare_prefill, combine_tokens=combine
+    )
+    assert buffers.seq_lens[:2].tolist() == [4097, 4097]
+    assert batch.is_padding.tolist() == [False, True, True, True] * 2
+    assert buffers.input_ids[:8][~batch.is_padding].tolist() == [4093, 8189]
+    assert not buffers.input_ids[:8][batch.is_padding].any()
+    assert buffers.query_start_loc[:3].tolist() == [0, 4, 8]
 
 
 @pytest.mark.parametrize("num_spec_tokens", [0, 1, 5])

@@ -1586,6 +1586,8 @@ class FinegrainedTPConfig:
                 )
             if vc.kv_transfer_config is None or not vc.kv_transfer_config.is_kv_consumer:
                 raise AssertionError("The selected graph-only fine-grained TP settings require a PD decode node.")
+            if vc.parallel_config.pipeline_parallel_size > 1:
+                raise AssertionError("Graph-only fine-grained TP does not support pipeline parallelism.")
             # PCP's dispatch recomputes num_tokens per rank, breaking the group-uniform step size.
             if not (kimi_projection_tp or shared_tp) and vc.parallel_config.prefill_context_parallel_size > 1:
                 raise AssertionError(
