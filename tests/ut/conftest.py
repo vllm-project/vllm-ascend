@@ -376,11 +376,12 @@ def pytest_terminal_summary(terminalreporter):
         reports = [
             report
             for group in terminalreporter.stats.values()
+            if isinstance(group, (list, tuple))
             for report in group
             if getattr(report, "nodeid", "").startswith(path + "::")
             and getattr(report, "when", None) in ("setup", "call", "teardown")
         ]
-        durations = {}
+        durations: dict[str, float] = {}
         for report in reports:
             durations[report.nodeid] = durations.get(report.nodeid, 0.0) + report.duration
         passed = sum(r.when == "call" and r.passed for r in reports)

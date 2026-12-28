@@ -607,7 +607,7 @@ class _EagerImports(ast.NodeVisitor):
 def test_lora_eager_imports_do_not_reach_ops() -> None:
     """Check all five entry points without running imports in pytest's populated module cache."""
     root = Path(__file__).resolve().parents[3]
-    pending = [(module,) for module in _LORA_MODULES]
+    pending: list[tuple[str, ...]] = [(module,) for module in _LORA_MODULES]
     visited = set()
     while pending:
         chain = pending.pop()
