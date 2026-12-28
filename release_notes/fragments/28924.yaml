@@ -1,0 +1,7 @@
+pr: 28924
+entries:
+  - category: bugfix
+    text: >-
+      With MooncakeConnectorV2, requests that spent most of their KV lease queued
+      at a router now start renewing the lease as soon as the decode side can
+      send a heartbeat, reducing the risk of premature KV cache release.
