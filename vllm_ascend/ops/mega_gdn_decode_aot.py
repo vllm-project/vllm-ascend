@@ -38,6 +38,11 @@ def _get_decode_op():
 def get_mega_gdn_decode(config):
     from vllm_ascend.models.qwen_gdn_recoverssm import _uses_gdn_recoverssm
 
+    # Skip binding on prefill workers so profiling never packs decode weights there.
+    transfer = config.kv_transfer_config
+    if transfer is not None and transfer.is_kv_producer and not transfer.is_kv_consumer:
+        return None
+
     if (
         config.lora_config is not None
         or config.parallel_config.tensor_parallel_size != 1

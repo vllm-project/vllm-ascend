@@ -30,6 +30,7 @@ def config(monkeypatch):
     )
     yield NS(
         lora_config=None,
+        kv_transfer_config=None,
         recover=True,
         parallel_config=NS(tensor_parallel_size=1),
         cache_config=NS(mamba_ssm_cache_dtype="float32"),
@@ -51,6 +52,8 @@ def test_missing_flashinfer(config, monkeypatch):
 @pytest.mark.parametrize("invalid", ["{", "{}", "null", None])
 @pytest.mark.parametrize("has_valid", [False, True])
 def test_invalid_manifest_does_not_block_discovery(config, monkeypatch, invalid, has_valid):
+    warning = Mock()
+    monkeypatch.setattr(aot.logger, "warning", warning)
     bad, valid, kernel = Mock(), Mock(), Mock()
     bad.read_text.side_effect = PermissionError() if invalid is None else None
     bad.read_text.return_value = invalid
@@ -60,6 +63,19 @@ def test_invalid_manifest_does_not_block_discovery(config, monkeypatch, invalid,
     monkeypatch.setitem(sys.modules, "flashinfer._resources", NS(data_root=lambda: root))
     monkeypatch.setitem(sys.modules, "flashinfer.qwen", NS(mega_gdn_decode=kernel))
     assert aot.get_mega_gdn_decode(config) is (kernel if has_valid else None)
+    assert "Skipping invalid" in warning.call_args_list[0].args[0]
+    if not has_valid:
+        assert "Falling back" in warning.call_args.args[0]
+
+
+def test_kv_producer_skips_decode_even_after_consumer(config, monkeypatch):
+    resolve = Mock()
+    monkeypatch.setattr(aot, "_get_decode_op", resolve)
+    config.kv_transfer_config = NS(is_kv_producer=False, is_kv_consumer=True)
+    assert aot.get_mega_gdn_decode(config) is resolve.return_value
+    config.kv_transfer_config = NS(is_kv_producer=True, is_kv_consumer=False)
+    assert aot.get_mega_gdn_decode(config) is None
+    resolve.assert_called_once_with()
 
 
 @pytest.mark.parametrize("reason", ["lora", "tp", "cache", "geometry", "recover"])
@@ -138,6 +154,48 @@ def test_decode_reuses_recover_buffers(batch, monkeypatch):
     gdn.maybe_save_kv_layer_to_connector.assert_called_once_with("gdn", [])
 
 
+@pytest.mark.parametrize("missing, message", [("metadata", "attention metadata"), ("weights", "Profile MegaGDN")])
+def test_capture_requires_metadata_and_packed_weights(batch, monkeypatch, missing, message):
+    _, kernel = batch
+    ctx = gdn.get_forward_context()
+    if missing == "metadata":
+        ctx.attn_metadata = None
+    else:
+        del ctx.no_compile_layers["gdn"]._mega_gdn_weights
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: True)
+    pack = Mock()
+    monkeypatch.setattr(gdn, "pack_mega_gdn_weights", pack)
+    with pytest.raises(RuntimeError, match=message):
+        gdn._dispatch_gdn_forward(torch.randn(5, 4), "gdn")
+    pack.assert_not_called()
+    kernel.assert_not_called()
+
+
+@pytest.mark.parametrize("profiling", [True, False])
+def test_pack_once_before_capture(batch, monkeypatch, profiling):
+    meta, kernel = batch
+    ctx = gdn.get_forward_context()
+    layer = ctx.no_compile_layers["gdn"]
+    weights = layer._mega_gdn_weights
+    del layer._mega_gdn_weights
+    pack = Mock(side_effect=lambda layer: setattr(layer, "_mega_gdn_weights", weights))
+    monkeypatch.setattr(gdn, "pack_mega_gdn_weights", pack)
+    native = Mock()
+    monkeypatch.setattr(gdn.AscendGatedDeltaNetAttention, "forward", native)
+    x = torch.randn(5, 4)
+    if profiling:
+        ctx.attn_metadata = None
+        assert gdn._dispatch_gdn_forward(x, "gdn") is native.return_value
+        kernel.assert_not_called()
+        ctx.attn_metadata = {"gdn": meta}
+    else:
+        torch.testing.assert_close(gdn._dispatch_gdn_forward(x, "gdn"), x + 1)
+        native.assert_not_called()
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: True)
+    torch.testing.assert_close(gdn._dispatch_gdn_forward(x, "gdn"), x + 1)
+    pack.assert_called_once_with(layer)
+
+
 @pytest.mark.parametrize(
     "field,value", [("num_prefills", 1), ("num_decodes", 1), ("num_spec_decodes", 0), ("num_spec_decode_tokens", 4)]
 )
@@ -175,8 +233,8 @@ def _int8_projection(weight, scale, key=kInt8DynamicTokenSym):
     return NS(weight=weight, weight_scale=scale, quant_method=NS(quant_method=scheme))
 
 
-@pytest.mark.parametrize("name", ["in_proj_qkvz", "in_proj_ba", "out_proj"])
-def test_projection_selection_before_weight_loading(name):
+@pytest.fixture
+def eligible_layer():
     with torch.device("meta"):
         layer = NS(
             tp_size=1,
@@ -193,8 +251,42 @@ def test_projection_selection_before_weight_loading(name):
         for attr, rows, cols in (("in_proj_qkvz", 12288, 2048), ("in_proj_ba", 64, 2048), ("out_proj", 2048, 4096)):
             proj = NS(weight=torch.empty(rows, cols, dtype=torch.bfloat16), quant_method=UnquantizedLinearMethod())
             setattr(layer, attr, proj)
-        assert gdn.supports_mega_gdn(layer)
+    assert gdn.supports_mega_gdn(layer)
+    return layer
 
+
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("tp_size", 2),
+        ("hidden_size", 4096),
+        ("num_k_heads", 8),
+        ("num_v_heads", 16),
+        ("head_k_dim", 64),
+        ("head_v_dim", 64),
+        ("conv_kernel_size", 2),
+        ("gqa_interleaved_layout", True),
+        ("in_proj_qkv", object()),
+        ("out_proj.pcp_group", object()),
+    ],
+)
+def test_incompatible_layer_skips_decode(eligible_layer, field, value):
+    if field == "out_proj.pcp_group":
+        eligible_layer.out_proj.pcp_group = value
+    else:
+        setattr(eligible_layer, field, value)
+    assert not gdn.supports_mega_gdn(eligible_layer)
+
+
+def test_missing_qkvz_skips_decode(eligible_layer):
+    del eligible_layer.in_proj_qkvz
+    assert not gdn.supports_mega_gdn(eligible_layer)
+
+
+@pytest.mark.parametrize("name", ["in_proj_qkvz", "in_proj_ba", "out_proj"])
+def test_projection_selection_before_weight_loading(eligible_layer, name):
+    layer = eligible_layer
+    with torch.device("meta"):
         # Both schemes start in [out, in] layout with unflattened scales.
         weight = torch.empty_like(getattr(layer, name).weight, dtype=torch.int8)
         scale = torch.empty(weight.size(0), 1)
