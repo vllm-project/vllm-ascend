@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Any
 
 API_VERSION = "2022-11-28"
-READY_LABELS = ("ready-precise", "ready-a5", "main2main")
+READY_LABELS = ("ready-precise", "main2main")
 
 
 @dataclass(frozen=True)

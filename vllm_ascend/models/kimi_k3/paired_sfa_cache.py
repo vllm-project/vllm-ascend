@@ -217,7 +217,9 @@ def _paired_sfa_target_cache_groups(config, specs):
     indexer = sorted((n for n, s in specs.items() if isinstance(s, AscendSFAIndexerCacheSpec)), key=extract_layer_index)
     if not main or [extract_layer_index(n) for n in main] != [extract_layer_index(n) for n in indexer]:
         raise ValueError("Every sparse MLA layer must own one matching indexer cache.")
-    paired = {n: specs[n] for pair in zip(main, indexer) for n in pair}
+    # GLM DSA still needs contiguous SFA and Indexer components, so both specs default to True.
+    # TODO: Remove this override with both layout flags once GLM DSA supports page-strided views.
+    paired = {n: replace(specs[n], contiguous_cache_components=False) for pair in zip(main, indexer) for n in pair}
     if len({s.block_size for s in paired.values()}) != 1:
         raise ValueError("Paired MLA and indexer must use the same local token block size.")
     recurrent = {n: s for n, s in specs.items() if isinstance(s, MambaSpec)}
@@ -327,7 +329,7 @@ def paired_sfa_cache_config(
         offset += draft_layer_size
     return KVCacheConfig(
         num_blocks=num_blocks,
-        kv_cache_tensors=tensors,
+        kv_cache_tensors=[t for t in tensors if t.layers],
         kv_cache_groups=kv_cache_groups,
         prefix_cache_retention_interval=vllm_config.cache_config.prefix_cache_retention_interval,
     )

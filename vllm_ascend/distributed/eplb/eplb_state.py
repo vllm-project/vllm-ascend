@@ -45,7 +45,6 @@ from vllm_ascend.distributed.eplb.tensor_ops import (
     count_allgather_tokens,
     make_allgather_mask,
 )
-from vllm_ascend.utils import vllm_version_is
 
 ASYNC_EPLB_CYCLE_COMMITTED_LOG = "Ascend async EPLB cycle committed"
 _EPLB_CLOSE_TIMEOUT_SECONDS = 300
@@ -239,6 +238,12 @@ def refresh_model_routing_tables(
         layer_state = layer.eplb_state
         if isinstance(layer_state, AscendEplbLayerState):
             layer_state.refresh_expert_replica_routing_table()
+    # xlite: re-pack migrated deq scales (per-layer for async commits).
+    if callable(
+        _xlite_eplb_refresh := getattr(model_state, "_xlite_eplb_refresh", None)
+        or getattr(model_state.model, "_xlite_eplb_refresh", None)
+    ):
+        _xlite_eplb_refresh(layer_idx)
     if hasattr(model_state, "_allgather_physical_map"):
         current_map = model_state.physical_to_logical_map
         # Async layer refreshes follow changed-layer commits. Comparing the
@@ -316,10 +321,9 @@ class AscendEplbState(_eplb_state.EplbState):
         model_name: str | None = None,
     ) -> None:
         self.static_mode, self.is_async = True, False
-        if not vllm_version_is("0.35.0"):
-            # Main initializes the dynamic window in __init__. Static logging
-            # samples only on log steps and always reuses its single buffer slot.
-            self.expert_load_window_size = 0
+        # Main initializes the dynamic window in __init__. Static logging
+        # samples only on log steps and always reuses its single buffer slot.
+        self.expert_load_window_size = 0
         self.expert_rearrangement_step_interval = sys.maxsize
         ubatches = max(1, int(getattr(self.parallel_config, "num_ubatches", 1) or 1))
         unpadded = [torch.zeros((), dtype=torch.int32, device=self.device) for _ in range(ubatches)]
@@ -447,11 +451,7 @@ class AscendEplbState(_eplb_state.EplbState):
         }
         gathered: list[Any] = [None] * pp_size
         all_gather_object(gathered, local_stage, group=pp_cpu_group)
-        same_node = False
-        with suppress(Exception):
-            same_node_flags = in_the_same_node_as(pp_cpu_group, 0)
-            same_node = pp_rank != 0 and bool(same_node_flags[pp_rank])
-        exporter.configure_pp_stages(gathered, same_node)
+        exporter.configure_pp_stages(gathered)
 
     def _compute_model_window_ratio_stats(
         self,

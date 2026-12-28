@@ -18,7 +18,7 @@ the CI maintainers (see CODEOWNERS). Entries cite stable IDs (`L2-ci#slug`).
   unfiltered PR/push events). Filter at the job `if:` level — never allocate a runner only to
   skip its steps.
 - `L2-ci#self-hosted-bot-jobs` [Default: SHOULD-FIX]: Bot/orchestration jobs run on the self-hosted
-  CPU pool (`linux-amd64-cpu-2-hk` and friends). Never place bot jobs on
+  CPU pool (`linux-cpu-2` and friends). Never place bot jobs on
   GitHub-hosted runners, and never let them consume NPU machines.
 - `L2-ci#container-contract` [Default: SHOULD-FIX]: Jobs that need tooling must declare a
   `container:` image; do not assume tools exist on the runner host. Images

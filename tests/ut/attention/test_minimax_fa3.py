@@ -146,7 +146,7 @@ def selection(monkeypatch, profiles):
         "_validate_fa3_backend": lambda *args: False,
         "_validate_flash_attn_backend": lambda *args: False,
     }
-    path = ROOT / "vllm_ascend/platform.py"
+    path = ROOT / "vllm_ascend/attention/backend_selector.py"
     execute_nodes(
         path,
         {
@@ -157,14 +157,11 @@ def selection(monkeypatch, profiles):
             "_uses_step5_fa3",
             "_uses_qwen_fa3",
             "_is_supported_flash_attn_draft",
+            "_select_attn_backend_cls",
         },
         namespace,
     )
-    cls = next(n for n in ast.parse(path.read_text()).body if isinstance(n, ast.ClassDef) and n.name == "NPUPlatform")
-    method = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "_select_attn_backend_cls")
-    method.decorator_list = []
-    exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"), namespace)
-    runtime.select = lambda: namespace["_select_attn_backend_cls"](None, runtime.selector)
+    runtime.select = lambda: namespace["_select_attn_backend_cls"](runtime.selector)
     runtime.profiles = profiles
     return runtime
 
@@ -354,6 +351,7 @@ def test_fa3_pcp_reorder_threshold(fa3, pcp_size, expected):
     )
     builder = fa3.AscendFlashAttentionMetadataBuilder(NS(block_size=128), [], config, torch.device("cpu"))
     assert builder.reorder_batch_threshold == expected
+    assert builder.supports_draft_decode_metadata_update is True
 
 
 @pytest.mark.parametrize("sharded, replicated", [(False, 1), (True, 0)])
@@ -796,6 +794,40 @@ def test_minimax_fa3_scheduler_api(fa3, causal, padded, softcap):
     assert metadata.scheduler_metadata[spec].tolist() == [1]
     assert metadata.query_start_loc.numel() == (2 if padded else 3)
     assert metadata.block_tables.shape[0] == (1 if padded else 2)
+
+
+def test_fa3_draft_decode_updates_captured_tiling_in_place(fa3):
+    builder = object.__new__(fa3.AscendFlashAttentionMetadataBuilder)
+    builder.block_size = 128
+    spec = (4, 1, 128, torch.bfloat16, 0.1, 30.0, 4096)
+    captured = torch.zeros(1, dtype=torch.int32)
+    metadata = NS(
+        scheduler_metadata={spec: captured},
+        seq_lens=torch.tensor([127], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
+        block_tables=torch.zeros((1, 2), dtype=torch.int32),
+        max_query_len=1,
+        causal=True,
+    )
+
+    def scheduler(**kwargs):
+        assert kwargs["cache_seqlens"] is metadata.seq_lens
+        assert kwargs["cu_seqlens_q"] is metadata.query_start_loc
+        assert kwargs["batch_size"] == 1
+        assert kwargs["max_seqlen_q"] == 1
+        assert kwargs["max_seqlen_k"] == 256
+        assert kwargs["page_size"] == 128
+        assert kwargs["causal"] is True
+        assert kwargs["has_softcap"] is True
+        assert kwargs["window_size"] == (4095, 0)
+        return kwargs["cache_seqlens"].clone()
+
+    fa3.get_scheduler_metadata.side_effect = scheduler
+    for length in (128, 129):
+        metadata.seq_lens.fill_(length)
+        builder.update_draft_decode_metadata(metadata)
+        assert metadata.scheduler_metadata[spec] is captured
+        assert captured.item() == length
 
 
 def test_fa3_draft_capture_registers_actual_token_bucket(fa3):

@@ -1,0 +1,8 @@
+pr: 25258
+entries:
+  - category: feature
+    text: >-
+      DeepSeek V4.1 Flash prefill producers can reuse Memcache layerwise
+      KV pool entries with PCP and DCP enabled. Bounded decoder replay requires
+      --enforce-eager, TP=1, PP=1 and equal PCP and DCP sizes greater than one.
+      Pools populated by earlier development builds may need to warm up again.

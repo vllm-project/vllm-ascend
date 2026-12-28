@@ -39,7 +39,6 @@ def test_actual_ascend_spec_builder_preserves_module_ownership(monkeypatch, kind
             get_supported_kernel_block_sizes=lambda spec: [],
             get_supported_kernel_block_sizes_for_layers=lambda spec, names: [],
         ),
-        align_kv_cache_with_mamba=True,
     )
     config = SimpleNamespace(
         model_config=SimpleNamespace(use_mla=False, dtype=torch.bfloat16, get_total_num_kv_heads=lambda: 1),

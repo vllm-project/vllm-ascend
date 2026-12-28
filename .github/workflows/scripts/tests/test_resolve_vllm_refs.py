@@ -46,6 +46,16 @@ def test_main2main_widens_npu_jobs_to_both_versions(repo):
     assert json.loads(outputs["cpu_ut_versions"]) == [MAIN_COMMIT, RELEASE_TAG]
 
 
+def test_rc_release_tag_is_accepted(repo):
+    # vLLM pre-release tags are PEP 440 style with no separator (v0.36.0rc0).
+    (repo / ".github/vllm-release-tag.commit").write_text("v0.36.0rc0\n")
+    outputs = resolve(repo, base_ref="main")
+    assert outputs["target"] == "main"
+    assert json.loads(outputs["cpu_ut_versions"]) == [MAIN_COMMIT, "v0.36.0rc0"]
+    # Without the main2main label the NPU jobs keep the main commit only.
+    assert json.loads(outputs["vllm_versions"]) == [MAIN_COMMIT]
+
+
 def test_release_branch_tests_only_the_pinned_tag(repo):
     outputs = resolve(repo, base_ref="releases/v0.33.0")
     assert outputs["target"] == "release"

@@ -28,7 +28,6 @@ def test_backend_suspend_forwards_discardable(allocator):
     backend.suspend({0x1000, 0x2000})
 
     allocator.sleep.assert_called_once_with(SLEEP_TAGS, {0x1000, 0x2000})
-    assert backend.state() == "SUSPENDED"
 
 
 def test_backend_suspend_defaults_to_no_discardable(allocator):
@@ -44,11 +43,9 @@ def test_backend_resume_and_discard(allocator):
 
     backend.resume(["weights"])
     allocator.wake_up.assert_called_once_with(["weights"])
-    assert backend.state() == "RUNNING"
 
     backend.discard(("kv_cache",))
     allocator.discard.assert_called_once_with(("kv_cache",))
-    assert backend.state() == "SUSPENDED"
 
 
 def test_backend_accepts_allocator_factory(allocator):

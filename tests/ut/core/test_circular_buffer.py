@@ -61,12 +61,12 @@ def test_ring_lifetime_reuse_and_external_tokens():
     # vLLM main moved the prefix-block query up to ``KVCacheManager`` and
     # dropped it from single-type managers, so check the ring's own view.
     assert manager.get_num_skipped_tokens(65536) == 0
-    manager.free("a")  # Finish or preempt, then resume under a new allocation.
-    manager.free("b")
+    pool.free_blocks(manager.pop_blocks_for_free("a"))  # Finish or preempt, then resume under a new allocation.
+    pool.free_blocks(manager.pop_blocks_for_free("b"))
     assert pool.get_num_free_blocks() == free
     manager.allocate_external_computed_blocks("a", 0, 65536)
     assert len(manager.req_to_blocks["a"]) == 1
-    manager.free("a")
+    pool.free_blocks(manager.pop_blocks_for_free("a"))
     assert pool.get_num_free_blocks() == free
 
 

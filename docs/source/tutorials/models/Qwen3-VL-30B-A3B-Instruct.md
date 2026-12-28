@@ -238,6 +238,7 @@ Key Parameter Descriptions:
 - `--limit-mm-per-prompt.video 0` disables video inputs and saves memory for image-only serving.
 - `--allowed-local-media-path /media` allows requests to use local files such as `file:///media/test.mp4`.
 - `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'` enables full decode ACLGraph replay to reduce dispatch overhead.
+- The vLLM recipe for this vision-language model does not configure a tool-call parser, so the launch commands above do not set `--enable-auto-tool-choice` or `--tool-call-parser`. If your client sends `tools` with `tool_choice: "auto"`, add `--enable-auto-tool-choice` and a compatible `--tool-call-parser` to the serving command; otherwise vLLM rejects the request with HTTP 400.
 
 Common Issues Tip: If you encounter issues, please refer to the [Public FAQs](../../faqs.md) for troubleshooting.
 
@@ -431,6 +432,6 @@ For common environment, installation, and general parameter issues, refer to [Pu
 
 **Solution:** Enable chat template application in the evaluation configuration. For lm_eval-based multimodal tasks, set `apply_chat_template` to true.
 
-### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
+### Container Start Fails with a glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

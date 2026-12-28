@@ -14,7 +14,7 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm.logger import logger
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 
-from vllm_ascend.ascend_config import get_ascend_config, is_mega_moe_supported
+from vllm_ascend.ascend_forward_context import use_cann_megamoe
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.sequence_parallel import sp_reduce_scatter
@@ -96,11 +96,21 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
             self.min_tokens = max(min_tokens, lower)
             self.max_tokens = min(max_tokens, upper + 1)
         self._static_reason = self._find_static_reason()
-        self.keep_transposed_nd_weight = self.int8_overlap and self._static_reason is None
+        # MegaMoe owns the device AI CPU (KFC) comm resources; the fused MM+RS
+        # kernel must not run in the same process (507018). The op stays
+        # installed so aligned decode batches keep the sharded direct write.
+        self._block_fused_kernel = self._static_reason is None and use_cann_megamoe(get_current_vllm_config())
+        self.keep_transposed_nd_weight = (
+            self.int8_overlap and self._static_reason is None and not self._block_fused_kernel
+        )
         if self._static_reason is None:
             logger.info_once("Layer MMRS enabled for %s", self.prefix)
         else:
             logger.info_once("Layer MMRS disabled for %s: %s", self.prefix, self._static_reason)
+        if self._block_fused_kernel:
+            logger.info_once(
+                "Layer MMRS fused kernel blocked for %s: MegaMoe owns the AI CPU communication resources", self.prefix
+            )
 
     def _find_static_reason(self) -> str | None:
         """Collect the facts fixed after loading; None leaves fusion possible."""
@@ -131,10 +141,6 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
                 return "unsupported TP4 INT8 projection width"
             if self.min_tokens >= self.max_tokens or config.scheduler_config.max_num_batched_tokens < self.min_tokens:
                 return "the model or scheduler token limits exclude INT8 MMRS"
-        # MegaMoe holds the device AI CPU (KFC) comm resources; a second MC2
-        # operator in this process fails HcclAllocComResourceByTiling (507018).
-        if get_ascend_config().enable_fused_mc2 and is_mega_moe_supported():
-            return "the fused MC2 MoE operator owns the AI CPU communication resources"
         # Pure decode nodes (PD-disaggregated kv_consumer) never see a
         # prefill batch, so the fused path could never fire.
         transfer = config.kv_transfer_config
@@ -215,7 +221,7 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         return self._run_fused(input_)
 
     def _can_fuse(self, x: torch.Tensor) -> bool:
-        if self._static_reason is not None:
+        if self._static_reason is not None or self._block_fused_kernel:
             return False
         if not is_forward_context_available():
             return False
@@ -265,6 +271,7 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
             weight = cached
             return (
                 weight.dtype == torch.int8
+                and weight.device == x.device
                 and weight.shape == (x.shape[1], self.layer.output_size)
                 and weight.t().is_contiguous()
                 and not is_internal_npu_format(weight)

@@ -172,6 +172,8 @@ if not _npu_available:
     # Use the mock class so NPUGraph subclasses retain their Python methods.
     torch.npu.NPUGraph = MagicMock
     torch.npu.is_available = MagicMock(return_value=False)
+    # FakeTensor must not use the CPU allocation fallback as an NPU index.
+    torch.npu.is_initialized = MagicMock(return_value=False)
     torch.npu.Stream = _NpuStreamStub
     torch.npu.Event = MagicMock
     torch.npu.current_stream = MagicMock(return_value=_default_npu_stream)
