@@ -372,6 +372,7 @@ class AscendRotaryEmbedding(RotaryEmbedding):
         is_neox_style_override: bool | None = None,
         out_dtype: torch.dtype | None = None,
     ):
+        positions = clamp_rope_positions(positions, self.cos_sin_cache.shape[0])
         is_neox_style = self.is_neox_style
         if is_neox_style_override is not None:
             is_neox_style = is_neox_style_override
@@ -673,6 +674,7 @@ class AscendDeepseekScalingRotaryEmbedding(DeepseekScalingRotaryEmbedding):
     def forward(
         self, positions: torch.Tensor, query: torch.Tensor, key: torch.Tensor, offsets: torch.Tensor | None = None
     ):
+        positions = clamp_rope_positions(positions, self.cos_sin_cache.shape[0])
         if len(key.shape) == 2:
             key = key[:, None, :]
         # Note: we implement the non neox_style method with shuffle the last dim and neox style
@@ -743,6 +745,7 @@ class AscendMRotaryEmbedding(MRotaryEmbedding):
         query: torch.Tensor,
         key: torch.Tensor | None = None,
     ):
+        positions = clamp_rope_positions(positions, self.cos_sin_cache.shape[0])
         if positions.ndim == 1 and key is None:
             # DFlash rotates fused context keys through the query argument.
             # For text positions M-RoPE equals RoPE; avoid a dummy key tensor.

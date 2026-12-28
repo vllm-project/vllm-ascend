@@ -80,14 +80,12 @@ def test_prefix_caching_keeps_its_mamba_granularity(config):
 @pytest.mark.parametrize(
     "change",
     [
-        lambda c: setattr(c.speculative_config, "method", "mtp"),
         lambda c: setattr(c, "kv_transfer_config", None),
         lambda c: c.kv_transfer_config.__setattr__("kv_role", "kv_producer"),
         lambda c: c.speculative_config.__setattr__("num_speculative_tokens", 0),
         lambda c: c.parallel_config.__setattr__("data_parallel_size", 1),
         lambda c: c.parallel_config.__setattr__("pipeline_parallel_size", 2),
         lambda c: c.model_config.__setattr__("enforce_eager", True),
-        lambda c: c.model_config.__setattr__("architecture", "OtherForCausalLM"),
         lambda c: c.model_config.__setattr__("original_max_model_len", -1),
         lambda c: c.speculative_config.__setattr__("enable_adaptive_verification", True),
         lambda c: c.compilation_config.__setattr__("cudagraph_mode", CUDAGraphMode.NONE),
@@ -109,6 +107,18 @@ def test_capacity_requires_graph_only_fine_grained_tp(config, monkeypatch):
         lambda: NS(finegrained_tp_config=NS(requires_graph=lambda _config: False)),
     )
     assert capacity.compute_verification_capacity(config) is None
+
+
+@pytest.mark.parametrize("method", ["eagle", "mtp", "dflash", "standalone_ar"])
+def test_capacity_does_not_depend_on_speculative_method(config, method):
+    config.speculative_config.method = method
+    assert capacity.compute_verification_capacity(config) == 4102
+
+
+@pytest.mark.parametrize("architecture", ["Qwen3MoeForCausalLM", "DeepseekV3ForCausalLM", "Glm4MoeForCausalLM"])
+def test_capacity_does_not_depend_on_model_architecture(config, architecture):
+    config.model_config.architecture = architecture
+    assert capacity.compute_verification_capacity(config) == 4102
 
 
 def test_renderer_entry_guard_is_reverted():

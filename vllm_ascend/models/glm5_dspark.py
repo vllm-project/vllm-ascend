@@ -149,6 +149,7 @@ class Glm5DSparkModel(nn.Module):
         # Use the draft's own RoPE cache, not the target's global cache: the
         # target and this checkpoint need not have identical RoPE parameters.
         rotary = self.layers[0].self_attn.rotary_emb
+        context_positions = context_positions.clamp(max=rotary.cos_sin_cache.shape[0] - 1)
         cos, sin = rotary.cos_sin_cache.chunk(2, dim=-1)
         cos = cos.repeat(1, 2)[context_positions].unsqueeze(1).unsqueeze(2)
         sin = sin.repeat(1, 2)[context_positions].unsqueeze(1).unsqueeze(2)

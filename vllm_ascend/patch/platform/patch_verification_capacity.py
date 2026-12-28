@@ -20,12 +20,6 @@ from vllm.utils.math_utils import round_up
 
 logger = init_logger(__name__)
 
-# Start with the model whose target and DSpark position paths were exercised
-# end to end on this release branch.  Extend this set only together with the
-# matching RoPE/tail-position coverage.
-_AUDITED_TARGET_ARCHITECTURES = frozenset({"KimiK31ForConditionalGeneration"})
-
-
 def _decode_graph_is_full(config: Any) -> bool:
     from vllm.config import CUDAGraphMode
 
@@ -44,7 +38,7 @@ def compute_verification_capacity(config: Any) -> int | None:
     cudagraph-mode selection).
     """
     spec = getattr(config, "speculative_config", None)
-    if spec is None or getattr(spec, "method", None) != "dspark":
+    if spec is None:
         return None
     if getattr(spec, "num_speculative_tokens", 0) <= 0:
         return None
@@ -55,8 +49,6 @@ def compute_verification_capacity(config: Any) -> int | None:
         return None
 
     target = config.model_config
-    if getattr(target, "architecture", None) not in _AUDITED_TARGET_ARCHITECTURES:
-        return None
     if getattr(target, "enforce_eager", False):
         return None
     if getattr(target, "original_max_model_len", None) == -1:
@@ -89,8 +81,10 @@ def compute_verification_capacity(config: Any) -> int | None:
     if not get_ascend_config().finegrained_tp_config.requires_graph(config):
         return None
 
-    # K > 0.  Async scheduling can keep one verification step in flight; its
-    # drafts must remain schedulable until rejection rolls them back.
+    # K > 0.  This is independent of the speculative method: any fixed
+    # verification width near the context limit can miss the captured graph.
+    # Async scheduling can keep one verification step in flight; its drafts
+    # must remain schedulable until rejection rolls them back.
     num_spec = int(spec.num_speculative_tokens)
     in_flight = 2 if scheduler.async_scheduling else 1
     return int(target.max_model_len) + num_spec * in_flight
