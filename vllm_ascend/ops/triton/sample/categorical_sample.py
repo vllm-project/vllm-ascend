@@ -3,12 +3,18 @@
 """Triton categorical sampling operator for Ascend NPU."""
 
 from collections.abc import Callable
+from dataclasses import dataclass
+from itertools import product
+from typing import Any
 
 import torch
+from vllm.model_executor.warmup.jit_warmup import kernel_launcher
+from vllm.model_executor.warmup.jit_warmup_triton_helper import LaunchSpec, TritonWarmupTensor
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.sample.gumbel import spec_step_seed
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
 # Hierarchical sampling: prepare 8K coarse-block masses once, then sample
@@ -705,6 +711,141 @@ def _fused_sample_greedy_kernel(
         tl.store(sampled_ptr + token_idx, greedy_token)
 
 
+class FusedGreedyCategoricalKernel(AscendTritonJitKernel["FusedGreedyCategoricalKernel.CompileKey"]):
+    kernel = _fused_sample_greedy_kernel
+
+    @dataclass(frozen=True)
+    class CompileKey:
+        num_blocks: int
+        apply_temperature: bool
+        is_drafting: bool
+        cache_kind: str
+        mapping_dtype: torch.dtype
+        pos_dtype: torch.dtype
+
+    def dispatch(
+        self,
+        *,
+        num_blocks: int,
+        apply_temperature: bool,
+        is_drafting: bool,
+        cache_kind: str,
+        mapping_dtype: torch.dtype,
+        pos_dtype: torch.dtype,
+    ) -> CompileKey:
+        return self.CompileKey(
+            num_blocks=num_blocks,
+            apply_temperature=apply_temperature,
+            is_drafting=is_drafting,
+            cache_kind=cache_kind,
+            mapping_dtype=mapping_dtype,
+            pos_dtype=pos_dtype,
+        )
+
+    def get_warmup_keys(self, vllm_config: Any) -> list[CompileKey]:
+        configs = [vllm_config.model_config]
+        speculative_config = getattr(vllm_config, "speculative_config", None)
+        draft_config = getattr(speculative_config, "draft_model_config", None)
+        if draft_config is not None:
+            configs.append(draft_config)
+        block_counts = set()
+        for config in configs:
+            vocab_size = config.get_vocab_size()
+            if vocab_size > 0:
+                blocks = triton.next_power_of_2(triton.cdiv(vocab_size, _COARSE_BLOCK_SIZE))
+                if blocks <= _FUSED_MAX_NUM_BLOCKS:
+                    block_counts.add(blocks)
+        # Cache and drafting variants are only used with speculative decoding.
+        drafting_values = (False, True) if speculative_config is not None else (False,)
+        cache_kinds = ("none", "cache", "scalar", "vector") if speculative_config is not None else ("none",)
+        # Pointer types and None arguments also specialize Triton kernels.
+        return [
+            self.dispatch(
+                num_blocks=blocks,
+                apply_temperature=apply_temperature,
+                is_drafting=is_drafting,
+                cache_kind=cache_kind,
+                mapping_dtype=mapping_dtype,
+                pos_dtype=pos_dtype,
+            )
+            for blocks, apply_temperature, is_drafting, cache_kind, mapping_dtype, pos_dtype in product(
+                sorted(block_counts),
+                (False, True),
+                drafting_values,
+                cache_kinds,
+                (torch.int32, torch.int64),
+                (torch.int32, torch.int64),
+            )
+        ]
+
+    def warmup_inputs(self, compile_key: CompileKey) -> dict[str, Any]:
+        vocab_size = compile_key.num_blocks * _COARSE_BLOCK_SIZE
+        cache_kind = compile_key.cache_kind
+        cache = TritonWarmupTensor(torch.float32, shape=(1, 1, vocab_size)) if cache_kind != "none" else None
+        col = None
+        if cache_kind in ("scalar", "vector"):
+            col = TritonWarmupTensor(torch.int32, shape=() if cache_kind == "scalar" else (1,))
+        return dict(
+            sampled_ptr=TritonWarmupTensor(torch.int64),
+            logits_ptr=TritonWarmupTensor(torch.float32, shape=(1, vocab_size)),
+            expanded_idx_mapping_ptr=TritonWarmupTensor(compile_key.mapping_dtype),
+            temp_ptr=TritonWarmupTensor(torch.float32),
+            seeds_ptr=TritonWarmupTensor(torch.int64),
+            pos_ptr=TritonWarmupTensor(compile_key.pos_dtype),
+            logits_cache_ptr=cache,
+            logits_cache_col_ptr=col,
+            num_tokens=1,
+            vocab_size=vocab_size,
+            num_blocks=compile_key.num_blocks,
+            padded_num_blocks=compile_key.num_blocks,
+            apply_temperature=compile_key.apply_temperature,
+            is_drafting=compile_key.is_drafting,
+            per_token_col=cache_kind == "vector",
+        )
+
+    @kernel_launcher
+    def __call__(
+        self,
+        sampled_ptr,
+        logits_ptr,
+        expanded_idx_mapping_ptr,
+        temp_ptr,
+        seeds_ptr,
+        pos_ptr,
+        logits_cache_ptr,
+        logits_cache_col_ptr,
+        num_tokens,
+        vocab_size,
+        num_blocks,
+        padded_num_blocks,
+        apply_temperature,
+        is_drafting,
+        per_token_col,
+    ) -> LaunchSpec:
+        return (num_tokens,), dict(
+            logits_stride=logits_ptr.stride(0),
+            logits_cache_stride_0=logits_cache_ptr.stride(0) if logits_cache_ptr is not None else 0,
+            logits_cache_stride_1=logits_cache_ptr.stride(1) if logits_cache_ptr is not None else 0,
+            COARSE_BLOCK_SIZE=_COARSE_BLOCK_SIZE,
+            FINE_BLOCK_SIZE=_FINE_BLOCK_SIZE,
+            NUM_FINE_BLOCKS=_NUM_FINE_BLOCKS,
+            NUM_SUB_BLOCKS=_NUM_SUB_BLOCKS,
+            SUB_BLOCK_SIZE=_SUB_BLOCK_SIZE,
+            NUM_BLOCKS=padded_num_blocks,
+            APPLY_TEMPERATURE=apply_temperature,
+            IS_DRAFTING=is_drafting,
+            PER_TOKEN_COL=per_token_col,
+        )
+
+
+_FUSED_GREEDY_CATEGORICAL_KERNEL = FusedGreedyCategoricalKernel()
+
+
+def register_fused_greedy_categorical_warmup(vllm_config: Any) -> None:
+    if get_current_hardware_profile().supports(HardwareCapability.FUSED_CATEGORICAL_SKIP_GREEDY_MASS):
+        _FUSED_GREEDY_CATEGORICAL_KERNEL.register_warmup(vllm_config)
+
+
 def _categorical_sample(
     logits: torch.Tensor,
     expanded_idx_mapping: torch.Tensor,
@@ -750,20 +891,36 @@ def _categorical_sample(
     if profile.supports(HardwareCapability.FUSED_CATEGORICAL_SAMPLING) and padded_f <= _FUSED_MAX_NUM_BLOCKS:
         sampled = torch.empty(num_tokens, dtype=torch.int64, device=logits.device)
         grid = (min(vectorcore_num, num_tokens),)
-        kernel = _fused_sample_kernel
         if (
             profile.supports(HardwareCapability.FUSED_CATEGORICAL_SKIP_GREEDY_MASS)
             and num_tokens <= vectorcore_num
             and logits.dtype == torch.float32
             and (logits_cache is None or logits_cache.dtype == torch.float32)
         ):
-            kernel = _fused_sample_greedy_kernel
-            grid = (num_tokens,)
+            draft_step = logits_cache_col if logits_cache is not None else None
+            _FUSED_GREEDY_CATEGORICAL_KERNEL(
+                sampled_ptr=sampled,
+                logits_ptr=logits,
+                expanded_idx_mapping_ptr=expanded_idx_mapping,
+                temp_ptr=temperature,
+                seeds_ptr=seed,
+                pos_ptr=pos,
+                logits_cache_ptr=logits_cache,
+                logits_cache_col_ptr=draft_step,
+                num_tokens=num_tokens,
+                vocab_size=vocab_size,
+                num_blocks=num_blocks_f,
+                padded_num_blocks=padded_f,
+                apply_temperature=apply_temperature,
+                is_drafting=is_drafting,
+                per_token_col=draft_step is not None and draft_step.dim() > 0,
+            )
+            return sampled
         # Mirror the two-kernel dispatch: the draft step is bound only when
         # the logits cache is present, so sampling is invariant to batch
         # size and path selection for cache-absent calls.
         draft_step = logits_cache_col if logits_cache is not None else None
-        kernel[grid](
+        _fused_sample_kernel[grid](
             sampled,
             logits,
             logits.stride(0),
