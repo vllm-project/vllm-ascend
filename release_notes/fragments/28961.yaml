@@ -1,0 +1,10 @@
+pr: 28961
+entries:
+  - category: feature
+    text: >-
+      When `finegrained_tp_config` enables local TP across data-parallel ranks
+      that requires graph replay, speculative decoding automatically caps each
+      prompt's output length to leave room for draft tokens. If no full step fits,
+      Chat Completions and Completions return an empty result with
+      `finish_reason="length"`, and Responses reports an incomplete result.
+      Deployments without fine-grained TP retain native vLLM output truncation.
