@@ -330,6 +330,32 @@ def test_factory_uses_effective_renormalize_for_router(extra_args, extra_kwargs,
     assert original_factory.call_args.kwargs["router"] is router
 
 
+def test_factory_follows_reordered_upstream_parameters():
+    router = _Router()
+
+    def reordered_factory(num_experts, top_k, renormalize, *extra_args, hidden_size, router, **kwargs):
+        return SimpleNamespace(
+            router=router,
+            renormalize=renormalize,
+            extra_args=extra_args,
+            hidden_size=hidden_size,
+            extra_keyword=kwargs["extra_args"],
+        )
+
+    with (
+        patch.object(patch_fused_moe, "_original_FusedMoE", reordered_factory),
+        patch.object(patch_fused_moe, "_FACTORY_SIGNATURE", signature(reordered_factory)),
+        patch.object(patch_fused_moe, "create_ascend_fused_moe_router", return_value=router) as router_factory,
+    ):
+        result = patch_fused_moe._ascend_FusedMoE(8, 2, False, 128, hidden_size=64, extra_args="metadata")
+
+    assert result.router is router
+    assert result.renormalize is router_factory.call_args.kwargs["renormalize"] is False
+    assert result.hidden_size == 64
+    assert result.extra_args == (128,)
+    assert result.extra_keyword == "metadata"
+
+
 def test_ling_routed_experts_use_swiglustep_only_for_a_configured_limit():
     # Build the real Ling MoE block. vLLM 0.33.0 passes activation="silu" and the
     # Ascend factory moves a layer with a limit to swiglustep (vllm#65088); later

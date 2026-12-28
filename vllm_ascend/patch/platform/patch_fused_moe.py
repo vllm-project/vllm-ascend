@@ -49,11 +49,7 @@ _EPLB_ROUTER_ADAPTED = "_vllm_ascend_eplb_router_adapted"
 
 # Capture the real original before fused_moe.py's module-level code runs.
 _original_FusedMoE = _fused_moe_layer.FusedMoEFactory
-_FACTORY_POSITIONAL_NAMES = tuple(
-    name
-    for name, param in signature(_original_FusedMoE).parameters.items()
-    if param.kind in (Parameter.POSITIONAL_ONLY, Parameter.POSITIONAL_OR_KEYWORD)
-)
+_FACTORY_SIGNATURE = signature(_original_FusedMoE)
 
 
 class AscendNonGatedMoEConfig(FusedMoEConfig):
@@ -160,9 +156,15 @@ def _ascend_FusedMoE(
     image_sentinel_lo: int = 129257,
     **kwargs,
 ):
-    # The wrapper makes renormalize keyword-only, but upstream also accepts it
-    # positionally. The router must see the same value as the upstream factory.
-    positional_values = dict(zip(_FACTORY_POSITIONAL_NAMES[2:], args))
+    # Bind only positional arguments so we can remove colliding keywords before
+    # forwarding. A variadic positional parameter does not consume a keyword.
+    bound = _FACTORY_SIGNATURE.bind_partial(num_experts, top_k, *args)
+    positional_values = {
+        name: value
+        for name, value in bound.arguments.items()
+        if _FACTORY_SIGNATURE.parameters[name].kind != Parameter.VAR_POSITIONAL
+    }
+    # The router must use the same renormalize value as the upstream factory.
     renormalize = positional_values.get("renormalize", renormalize)
 
     # Ascend-owned model callers retain the release booleans; native main
@@ -227,14 +229,11 @@ def _ascend_FusedMoE(
         "routed_experts_args": routed_experts_args,
         **kwargs,
     }
-    # Drop keyword arguments already supplied by num_experts, top_k, and *args so
-    # callers forwarding positional parameters never bind them twice.
-    positional_names = _FACTORY_POSITIONAL_NAMES[: 2 + len(args)]
     runner = _original_FusedMoE(
         num_experts,
         top_k,
         *args,
-        **{k: v for k, v in forward_kwargs.items() if k not in positional_names},
+        **{k: v for k, v in forward_kwargs.items() if k not in positional_values},
     )
     _adapt_eplb_router(runner.router, enable_eplb)
     if enable_eplb:
