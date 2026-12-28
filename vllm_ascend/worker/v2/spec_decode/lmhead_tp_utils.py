@@ -95,3 +95,27 @@ class LmheadTPDraftSamplingMixin:
         # Keep every original row (including DFlash's multiple rows per request),
         # but remove the extra LM-head TP rows before any sampler/cache access.
         return logits[:num_logits]
+
+
+def validate_local_argmax_lm_head_mode(
+    draft_model: torch.nn.Module | None,
+    use_local_argmax_reduction: bool,
+) -> None:
+    """Reject unsupported Ascend LM-head sharding modes for local argmax."""
+    if not use_local_argmax_reduction or draft_model is None:
+        return
+    from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+
+    from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
+
+    for module in draft_model.modules():
+        if not isinstance(module, ParallelLMHead):
+            continue
+        parallel_mode = getattr(module, "parallel_mode", None)
+        if parallel_mode in (VocabParallelMode.PCP_X_TP, VocabParallelMode.FINE_GRAINED):
+            raise ValueError(
+                "use_local_argmax_reduction=True is not supported when the draft "
+                f"LM head uses {parallel_mode.name} vocabulary sharding; "
+                "disable speculative_config.use_local_argmax_reduction "
+                "(standard TP sharding with PCP enabled remains supported)."
+            )

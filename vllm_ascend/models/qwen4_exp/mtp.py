@@ -347,5 +347,16 @@ class AscendQwen4ExpMTP(upstream_mtp.Qwen4ExpMTP):
         del multimodal_embeddings, is_multimodal
         return self.model.embed_input_ids(input_ids)
 
+    def get_top_tokens(
+        self,
+        hidden_states: torch.Tensor,
+        spec_step_idx: int = 0,
+    ) -> torch.Tensor:
+        # Vocab-parallel argmax for greedy MTP drafting: per-rank LM-head
+        # projection + local argmax + O(2*tp) (value, index) reduction instead
+        # of materializing and all-gathering full [N, vocab] logits.
+        del spec_step_idx
+        return self.logits_processor.get_top_tokens(self.lm_head, hidden_states)
+
 
 __all__ = ["AscendQwen4ExpMTP", "AscendQwen4ExpMultiTokenPredictor"]
