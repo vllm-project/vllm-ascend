@@ -1,0 +1,284 @@
+# DeepSeek-V4.1-Flash W4A8 1P1D on two Atlas 800I A2 nodes (ascend_910b).
+# Binds to the published Recipe preset `ascend_a2_w4a8_pd`:
+#   https://recipes.vllm.ai/deepseek-ai/DeepSeek-V4.1-Flash (pd_cluster, ascend_w4a8)
+# Topology: Prefill DP2/TP1/PCP4 on node 0 + Decode DP8/TP1 on node 1,
+# KV transfer via MooncakeConnectorV2 in batch pull mode (ports 30000/30100).
+# nightly_recipe.py replaces config/templates with the rendered Recipe;
+# the commands and envs below are the local-run fallback baseline.
+test_name: "DeepSeek-V4.1-Flash-w4a8-A2-PD"
+model: "Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8" # must match the ascend_w4a8 checkpoint
+num_nodes: 2
+npu_per_node: 8
+dp_load_balancing: external
+
+recipe:
+  hf_id: deepseek-ai/DeepSeek-V4.1-Flash
+  hardware: ascend_910b
+  variant: ascend_w4a8
+  deploy_type: pd_cluster
+  preset: ascend_a2_w4a8_pd
+  # Same cold-compile guards as DeepSeek-V4.1-Flash-w4a8-PD-MRV2; injected
+  # into both roles after rendering to avoid stale torch-extension caches.
+  extra_env:
+    TORCH_EXTENSIONS_DIR: "/tmp/te_fresh"
+    CANN_OP_BUIDER_NO_FREINT_CACHE: "1"
+
+routing:
+  type: "disaggregated_prefill"
+  groups:
+    prefiller: [0]
+    decoder: [1]
+
+# Node parameters mirror the rendered Recipe (overwritten at render time).
+config:
+  - node_index: 0
+    port_start: 7100
+    dp_rpc_port: 12321
+    dp_size: 2
+    dp_size_local: 2
+    dp_rank_start: 0
+    tp_size: 1
+    cp_size: 4
+    pp_size: 1
+    dp_address: "${NODE_0_IP}"
+
+  - node_index: 1
+    port_start: 7100
+    dp_rpc_port: 12321
+    dp_size: 8
+    dp_size_local: 8
+    dp_rank_start: 0
+    tp_size: 1
+    cp_size: 1
+    pp_size: 1
+    dp_address: "${NODE_1_IP}"
+
+# The renderer keeps only proxy/LD_LIBRARY_PATH keys from these templates and
+# takes the rest from the Recipe env: HCCL_BUFFSIZE 1024 (prefill) / 1800
+# (decode), HCCL_OP_EXPANSION_MODE=AIV, HCCL_CONNECT_TIMEOUT=1200,
+# VLLM_ENGINE_READY_TIMEOUT_S=36000, VLLM_USE_V2_MODEL_RUNNER=1,
+# HCCL_IF_IP=${NODE_x_IP}, HCCL/GLOO/TP_SOCKET_IFNAME=$NIC_NAME.
+env_common: &env_common
+  VLLM_USE_MODELSCOPE: "true"
+  SERVER_PORT: "${PORT}"
+  ASCEND_RT_VISIBLE_DEVICES: "${VISIBLE_DEVICES}"
+  VLLM_RPC_TIMEOUT: "3600000"
+  VLLM_ENGINE_READY_TIMEOUT_S: "360000"
+  VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: "30000"
+  HCCL_EXEC_TIMEOUT: "204"
+  HCCL_CONNECT_TIMEOUT: "120"
+  OMP_PROC_BIND: "false"
+  OMP_NUM_THREADS: "10"
+  PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
+  LD_LIBRARY_PATH: "$LD_LIBRARY_PATH:/usr/local/lib/"
+  https_proxy: ""
+  http_proxy: ""
+  all_proxy: ""
+  HTTPS_PROXY: ""
+  HTTP_PROXY: ""
+  ALL_PROXY: ""
+  no_proxy: "127.0.0.1,localhost,${LOCAL_IP},${MASTER_IP}"
+  NO_PROXY: "127.0.0.1,localhost,${LOCAL_IP},${MASTER_IP}"
+
+env_prefill: &env_prefill
+  <<: *env_common
+  TORCH_EXTENSIONS_DIR: "/tmp/torch_extensions/deepseek-v41"
+  HCCL_BUFFSIZE: "1024"
+  TASK_QUEUE_ENABLE: "1"
+  HCCL_OP_EXPANSION_MODE: "AIV"
+
+env_decode: &env_decode
+  <<: *env_common
+  HCCL_BUFFSIZE: "1800"
+
+templates:
+  - node_index: 0
+    envs:
+      <<: *env_prefill
+    # Fallback baseline: Prefill DP2/TP1/PCP4, eager + prefix caching.
+    server_cmd_template:
+      - --host
+      - "0.0.0.0"
+      - --port
+      - $SERVER_PORT
+      - --data-parallel-size
+      - ${DP_SIZE}
+      - --data-parallel-rank
+      - ${DP_RANK}
+      - --data-parallel-address
+      - ${DP_ADDRESS}
+      - --data-parallel-rpc-port
+      - ${DP_RPC_PORT}
+      - --tensor-parallel-size
+      - ${TP_SIZE}
+      - --prefill-context-parallel-size
+      - ${CP_SIZE}
+      - --pipeline-parallel-size
+      - "1"
+      - --tokenizer-mode
+      - "deepseek_v41"
+      - --reasoning-parser
+      - "deepseek_v41"
+      - --tool-call-parser
+      - "deepseek_v41"
+      - --enable-auto-tool-choice
+      - --quantization
+      - "ascend"
+      - --trust-remote-code
+      - --block-size
+      - "128"
+      - --max-model-len
+      - "1048576"
+      - --safetensors-load-strategy
+      - "lazy"
+      - --seed
+      - "1024"
+      - --engram-config
+      - '{"cpu_offload": true, "dp_shared_memory": true}'
+      - --enable-expert-parallel
+      - --gpu-memory-utilization
+      - "0.97"
+      - --max-num-batched-tokens
+      - "4096"
+      - --max-num-seqs
+      - "16"
+      - --enforce-eager
+      - --swa-bounded-replay
+      - --enable-prefix-caching
+      - --kv-cache-memory-bytes
+      - "4900000000"
+      - --additional-config
+      - '{"enable_cpu_binding": true, "enable_flashcomm1": false, "enable_shared_expert_dp": true}'
+      - --kv-transfer-config
+      - '{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_producer", "kv_port": "30000", "kv_connector_extra_config": {"prefill": {"dp_size": 2, "tp_size": 1, "pp_size": 1}, "decode": {"dp_size": 8, "tp_size": 1, "pp_size": 1}, "pull_transfer_mode": "batch"}}'
+      - --speculative-config
+      - '{"num_speculative_tokens": 5, "method": "dspark"}'
+
+  - node_index: 1
+    envs:
+      <<: *env_decode
+    # Fallback baseline: Decode DP8/TP1, FULL_DECODE_ONLY + npugraph_ex,
+    # prefix caching disabled.
+    server_cmd_template:
+      - --host
+      - "0.0.0.0"
+      - --port
+      - $SERVER_PORT
+      - --data-parallel-size
+      - ${DP_SIZE}
+      - --data-parallel-rank
+      - ${DP_RANK}
+      - --data-parallel-address
+      - ${DP_ADDRESS}
+      - --data-parallel-rpc-port
+      - ${DP_RPC_PORT}
+      - --tensor-parallel-size
+      - ${TP_SIZE}
+      - --prefill-context-parallel-size
+      - ${CP_SIZE}
+      - --pipeline-parallel-size
+      - "1"
+      - --tokenizer-mode
+      - "deepseek_v41"
+      - --reasoning-parser
+      - "deepseek_v41"
+      - --tool-call-parser
+      - "deepseek_v41"
+      - --enable-auto-tool-choice
+      - --quantization
+      - "ascend"
+      - --trust-remote-code
+      - --block-size
+      - "128"
+      - --max-model-len
+      - "1048576"
+      - --safetensors-load-strategy
+      - "lazy"
+      - --seed
+      - "1024"
+      - --engram-config
+      - '{"cpu_offload": true, "dp_shared_memory": true}'
+      - --enable-expert-parallel
+      - --gpu-memory-utilization
+      - "0.97"
+      - --max-num-batched-tokens
+      - "512"
+      - --max-num-seqs
+      - "72"
+      - --async-scheduling
+      - --no-enable-prefix-caching
+      - --no-swa-bounded-replay
+      - --kv-cache-memory-bytes
+      - "4600000000"
+      - --compilation-config
+      - '{"cudagraph_mode": "FULL_DECODE_ONLY"}'
+      - --additional-config
+      - '{"ascend_compilation_config": {"enable_npugraph_ex": true, "enable_static_kernel": false}, "enable_flashcomm1": false, "enable_cpu_binding": true, "multistream_overlap_shared_expert": true, "recompute_scheduler_enable": true}'
+      - --kv-transfer-config
+      - '{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer", "kv_port": "30100", "kv_connector_extra_config": {"prefill": {"dp_size": 2, "tp_size": 1, "pp_size": 1}, "decode": {"dp_size": 8, "tp_size": 1, "pp_size": 1}, "pull_transfer_mode": "batch"}}'
+      - --speculative-config
+      - '{"num_speculative_tokens": 5, "method": "dspark", "enforce_eager": true}'
+
+benchmarks:
+  acc-gpqa:
+    case_type: accuracy
+    dataset_path: vllm-ascend/gpqa
+    request_conf: vllm_api_general_chat
+    dataset_conf: gpqa/gpqa_gen_0_shot_cot_chat_prompt
+    max_out_len: 65536
+    batch_size: 32
+    # Model-level accuracy of the same w4a8 checkpoint; carried over from
+    # DeepSeek-V4.1-Flash-w4a8-PD-MRV2.
+    baseline: 89.39
+    threshold: 5
+    temperature: 1
+    thinking: true
+    reasoning_effort: low
+
+  # 128k/1k single-prefix (prefix90) steady-state throughput, backfilled from
+  # the 1226 delivery sheet row for preset ascend_a2_w4a8_pd (1P1D
+  # DP2/PCP4 + DP8/TP1, v0.34.0rc1, 1017-w4a8 checkpoint), measured with a
+  # closed-loop concurrency of 32 (rate 0):
+  #   TTFT mean 8493.5 ms  (card gate 10 s; the framework has no TTFT gate
+  #                         field, so it is not asserted here)
+  #   TPOT mean 18.3 ms    (card gate 20 ms -> tpot_threshold: 20)
+  #   Total output throughput 1117.24 tps = 69.83 tps per NPU x 16
+  # Conditions are replicated exactly (c32, rate 0, out 1000, prefix90).
+  perf_TPOT20_128k_1_prefix90_warmup:
+    case_type: performance
+    dataset_path: vllm-ascend/GSM8K-in128k-bs512-prefix90-ds
+    request_conf: vllm_api_stream_chat
+    dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+    num_prompts: 4
+    max_out_len: 1
+    batch_size: 4
+    request_rate: 0
+    baseline: 1
+    threshold: 0.95
+
+  perf_TPOT20_128k_1_prefix90:
+    case_type: performance
+    dataset_path: vllm-ascend/GSM8K-in128k-bs512-prefix90-ds
+    request_conf: vllm_api_stream_chat
+    dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+    num_prompts: 224
+    max_out_len: 1000
+    batch_size: 32
+    request_rate: 0
+    # Fixed 1k output per request ("128k/1k" scenario card); keeps the
+    # throughput gate deterministic against EOS-length variance, matching the
+    # upstream DeepSeek-V4.1-Flash-A5-PD.yaml pattern.
+    ignore_eos: True
+    baseline: 1117.24
+    threshold: 0.95
+    tpot_threshold: 20
+
+test_content:
+  - spec_decode_acceptance
+
+# Model-level acceptance rates for dspark num_speculative_tokens=5; carried
+# over from DeepSeek-V4.1-Flash-w4a8-PD-MRV2.
+acceptance_rate:
+  baseline: [0.627, 0.395, 0.247, 0.152, 0.094]
+  tolerance: 0.05
+  benchmark: acc-gpqa
