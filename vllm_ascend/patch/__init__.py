@@ -1285,6 +1285,21 @@
 #       to it and remove this guard. Verify preserved bytes and owner/follower
 #       initialization, including when dummy_weight_value is also set.
 #
+# ** File: worker/patch_reload_meta.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   Target:
+#       `vllm.model_executor.model_loader.reload.meta.materialize_meta_tensor`
+#   Why:
+#       Ascend 950 rejects E8M0 zero_() with aclnnInplaceZero EZ1001 during reload.
+#   How:
+#       Clear the strided allocation through a uint8 view for E8M0 on NPU.
+#       Preserve the parameter class and loader attributes. Delegate other cases to vLLM.
+#   Related PR:
+#       https://github.com/vllm-project/vllm/pull/64352 introduced zero initialization.
+#       https://github.com/verl-project/verl/pull/9513 works around the NPU limitation.
+#   Future plan:
+#       Remove when torch_npu/CANN supports E8M0 zero_() or vLLM uses a compatible initialization.
+#
 # ** File: platform/patch_qwen4_config.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.transformers_utils.config._CONFIG_REGISTRY` (`"qwen4_moe"`)
