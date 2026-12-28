@@ -280,19 +280,20 @@ class MXFPScalePages:
 
     def refill(self, block_ids: list[int]) -> None:
         for (device, ratio), states in self.layouts.items():
-            if device.type == "npu" and len(block_ids) * ratio <= 4096:
+            expand = ratio != 1
+            if device.type == "npu":
                 from vllm.utils.torch_utils import async_tensor_h2d
 
-                ids = (
-                    block_ids
-                    if ratio == 1
-                    else [page for block in block_ids for page in range(block * ratio, (block + 1) * ratio)]
-                )
+                # Keep large refills asynchronous, but expand large ID lists on device.
+                ids = block_ids
+                if expand and len(block_ids) * ratio <= 4096:
+                    ids = [page for block in block_ids for page in range(block * ratio, (block + 1) * ratio)]
+                    expand = False
                 indices = async_tensor_h2d(ids, device=device, dtype=torch.long)
             else:
                 indices = torch.tensor(block_ids, dtype=torch.long, device=device)
-                if ratio != 1:
-                    indices = (indices[:, None] * ratio + torch.arange(ratio, device=device)).flatten()
+            if expand:
+                indices = (indices[:, None] * ratio + torch.arange(ratio, device=device)).flatten()
             # Each call writes the complete page. For aliasing layers only the
             # final write survives. Keep the original order for distinct views.
             if (

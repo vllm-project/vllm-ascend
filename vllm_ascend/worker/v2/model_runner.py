@@ -705,26 +705,45 @@ class NPUModelRunner(GPUModelRunner):
 
                     targets = [g for groups in self.attn_groups for g in groups if g.layer_names]
                     backends = {g.backend for g in targets}
+                    replay = getattr(self.cache_config, "use_replayssm", False)
+                    # Older RecoverSSM builders require host lengths. Opt in only if
+                    # every non-QFA group can commit directly from device metadata.
+                    recurrent = [g for g in targets if g.backend is not AscendC8MXFPAttentionBackend]
+                    device_replay = (
+                        replay
+                        and bool(recurrent)
+                        and all(
+                            callable(check := getattr(g.backend, "supports_device_commit_lengths", None))
+                            and all(check(builder, self.cache_config) for builder in g.metadata_builders)
+                            and bool(g.metadata_builders)
+                            for g in recurrent
+                        )
+                    )
                     parallel = self.parallel_config
                     transfer = self.vllm_config.kv_transfer_config
                     if (
                         owned == set(draft_layer_names)
                         and AscendC8MXFPAttentionBackend in backends
-                        and all(
-                            g.backend is AscendC8MXFPAttentionBackend
+                        and (
+                            device_replay
                             or (
-                                g.backend
-                                in (
-                                    AscendGDNAttentionBackend,
-                                    AscendGDNHostMetadataBackend,
-                                    AscendGDNFusedAttentionBackend,
+                                not replay
+                                and all(
+                                    g.backend is AscendC8MXFPAttentionBackend
+                                    or (
+                                        g.backend
+                                        in (
+                                            AscendGDNAttentionBackend,
+                                            AscendGDNHostMetadataBackend,
+                                            AscendGDNFusedAttentionBackend,
+                                        )
+                                        and type(g.get_metadata_builder(0))
+                                        in (AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder)
+                                    )
+                                    for g in targets
                                 )
-                                and type(g.get_metadata_builder(0))
-                                in (AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder)
                             )
-                            for g in targets
                         )
-                        and not getattr(self.cache_config, "use_replayssm", False)
                         and (
                             not getattr(self.model_state, "supports_mm_inputs", True)
                             or getattr(self.model_config.multimodal_config, "language_model_only", False)
@@ -749,7 +768,7 @@ class NPUModelRunner(GPUModelRunner):
                         self._device_draft_qfa_lengths = True
                         logger.info_once("DFlash QFA and draft use device lengths")
                     else:
-                        logger.info_once("Keeping host counts: %s", backends)
+                        logger.info_once("Keeping host counts: %s", str(backends))
 
         self.use_fia = any(
             (group.backend is AscendAttentionBackend or group.backend is AscendMLABackend)
