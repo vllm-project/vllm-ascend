@@ -1,0 +1,8 @@
+pr: 28938
+entries:
+  - category: performance
+    text: >-
+      Async STAIR EPLB now stages per-rank load statistics asynchronously to
+      double-buffered host memory and runs the cross-rank reduction over CPU
+      Gloo in the background worker, avoiding foreground NPU HCCL all-reduce
+      calls at rearrangement window boundaries.
