@@ -28,6 +28,13 @@
 
 # What's Patched and how it works:
 # --------------------------------
+# * platform/patch_image_processor_config.py:
+#   Target: vllm.transformers_utils.config.get_hf_image_processor_config and its alias in vllm.config.model.
+#   Why: An empty ModelScope config can disable vision input normalization.
+#   How: Read local directories directly or fetch only config JSON files at the requested revision.
+#   Related PR: No Ascend PR has been opened for this patch.
+#   Future plan: Remove once all supported vLLM versions resolve both local and remote ModelScope configs.
+#
 # * platform/patch_dp_supervisor.py:
 #   Target: vllm.entrypoints.launchers.dp_supervisor._build_device_ids.
 #   Why: Multi-port external load balancing assigns too few devices to each
