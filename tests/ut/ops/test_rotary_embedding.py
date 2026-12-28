@@ -725,3 +725,28 @@ class TestAscendMRotaryEmbeddingRotaryMode:
 
         mock_npu_mrope.assert_called_once()
         assert mock_npu_mrope.call_args.kwargs["rotary_mode"] == expected_mode
+
+
+class TestAscendRotaryEmbeddingCacheHeadroom:
+    def test_speculative_tokens_extend_cos_sin_cache(self):
+        vllm_config = MagicMock()
+        vllm_config.compilation_config.custom_ops = ["all"]
+        vllm_config.speculative_config.num_speculative_tokens = 3
+        vllm_config.speculative_config.method = "dspark"
+
+        with set_current_vllm_config(vllm_config):
+            emb = AscendRotaryEmbedding(HEAD_SIZE, ROTARY_DIM, MAX_POS, BASE, True, DTYPE)
+
+        assert emb.cos_sin_cache.shape == (MAX_POS + 6, ROTARY_DIM)
+        assert emb.max_position_embeddings == MAX_POS
+
+    def test_no_speculative_tokens_keeps_declared_cache(self):
+        vllm_config = MagicMock()
+        vllm_config.compilation_config.custom_ops = ["all"]
+        vllm_config.speculative_config = None
+
+        with set_current_vllm_config(vllm_config):
+            emb = AscendRotaryEmbedding(HEAD_SIZE, ROTARY_DIM, MAX_POS, BASE, True, DTYPE)
+
+        assert emb.cos_sin_cache.shape == (MAX_POS, ROTARY_DIM)
+        assert emb.max_position_embeddings == MAX_POS

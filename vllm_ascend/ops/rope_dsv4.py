@@ -9,6 +9,8 @@ import torch_npu
 from vllm.config import VllmConfig
 from vllm.platforms import current_platform
 
+from vllm_ascend.ops.rope_cache import rope_cache_extra_rows
+
 
 class RopeGlobalState:
     def __init__(self):
@@ -264,19 +266,21 @@ class ComplexExpRotaryEmbedding(nn.Module):
         for grp in rope_groups:
             _ROPE_STATE.registry_summary[config_key].add(grp)
 
+        inv_freq = self.precompute_freqs_cis(
+            rotary_dim,
+            max_position_embeddings,
+            original_seq_len,
+            base,
+            scaling_factor,
+            beta_fast,
+            beta_slow,
+            apply_yarn_scaling=apply_yarn_scaling,
+        )
+        native_rows = math.ceil(max_position_embeddings * scaling_factor)
+        cache_rows = native_rows + rope_cache_extra_rows(vllm_config)
         if config_key not in _ROPE_STATE.full_rope_cache:
-            inv_freq = self.precompute_freqs_cis(
-                rotary_dim,
-                max_position_embeddings,
-                original_seq_len,
-                base,
-                scaling_factor,
-                beta_fast,
-                beta_slow,
-                apply_yarn_scaling=apply_yarn_scaling,
-            )
             t = torch.arange(
-                max_position_embeddings * scaling_factor,
+                cache_rows,
                 device=current_platform.device_type,
                 dtype=torch.float32,
             )
