@@ -91,12 +91,29 @@ def _filter_mega_prefill_pages(host_slots, host_starts, device) -> MegaPrefillPa
 
 
 @dataclass
+class MegaPrefillGraphPool:
+    """One scratch pool for serial replays in a GDN attention group."""
+
+    owner: tuple[torch.device, int] | None = None
+    handle: tuple[int, int] | None = None
+
+    def acquire(self, device: torch.device) -> tuple[int, int] | None:
+        stream = (device, torch.npu.current_stream(device).npu_stream)
+        if self.owner is None:
+            self.handle = torch.npu.graph_pool_handle()
+            self.owner = stream
+        # Other streams must not overwrite this group's workspace or metadata.
+        return self.handle if self.owner == stream else None
+
+
+@dataclass
 class MegaPrefillGraphMetadata:
     """Fixed-address device metadata shared by the layers in one attention group."""
 
     slots: torch.Tensor
     starts: torch.Tensor
     initial: torch.Tensor
+    pool: MegaPrefillGraphPool
 
 
 @dataclass
@@ -193,6 +210,7 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         self._checkpoint_indices = torch.empty_like(self._ones)
         self._context: GDNRecoverSSMCommitContext | None = None
         self._capturing = False
+        self._mega_prefill_graph_pool = MegaPrefillGraphPool()
         self._mega_prefill_graph_buffers: dict[tuple[int, int], MegaPrefillGraphMetadata] = {}
 
     def build(
@@ -361,6 +379,7 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
                 torch.empty(request_capacity, dtype=torch.int32, device=device),
                 torch.empty(request_capacity + 1, dtype=torch.int32, device=device),
                 torch.empty(request_capacity, dtype=torch.bool, device=device),
+                self._mega_prefill_graph_pool,
             )
         meta.mega_prefill_graph[token_capacity] = MegaPrefillGraphBatch(
             self._mega_prefill_graph_buffers[key], max(slots)

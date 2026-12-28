@@ -10,6 +10,7 @@ from vllm.config import CUDAGraphMode
 from vllm_ascend.attention.gdn_recoverssm_metadata import (
     AscendGDNAttentionMetadataBuilder,
     GDNAttentionMetadata,
+    MegaPrefillGraphPool,
     PendingMegaPrefillPages,
     prepare_mega_prefill_pages,
 )
@@ -71,6 +72,7 @@ def test_prefill_graph_metadata_requires_supported_pure_batch(monkeypatch, varia
     builder.use_spec_decode = False
     builder._capturing = variant == "capture"
     builder.spec_state_indices_tensor = torch.empty(4, dtype=torch.int32)
+    builder._mega_prefill_graph_pool = MegaPrefillGraphPool()
     builder._mega_prefill_graph_buffers = {}
     builder.vllm_config = NS(
         compilation_config=NS(cudagraph_mode=CUDAGraphMode.PIECEWISE, cudagraph_capture_sizes=[8]),
@@ -114,6 +116,11 @@ def test_prefill_graph_metadata_requires_supported_pure_batch(monkeypatch, varia
         second = builder.build(0, batch, num_actual_reqs=2).mega_prefill_graph[8]
         assert second.max_slot == 9
         assert second.buffers is first.buffers
+        builder.vllm_config.compilation_config.cudagraph_capture_sizes.append(16)
+        batch.slot_mapping = torch.empty(16)
+        larger = builder.build(0, batch, num_actual_reqs=2).mega_prefill_graph[16]
+        assert larger.buffers is not first.buffers
+        assert larger.buffers.pool is first.buffers.pool
     elif variant in {"token_padding", "request_padding"}:
         assert meta.mega_prefill_graph[8].buffers.slots.numel() == (4 if requests == 3 else 2)
     else:
@@ -142,3 +149,20 @@ def test_pending_prefill_pages_wait_before_filtering_and_graph_setup():
     assert meta.mega_prefill_pages is pages
     assert pages.token_indices.tolist() == [3, 4]
     assert calls == ["wait", "graph"]
+
+
+def test_mega_prefill_pool_is_shared_only_on_its_replay_stream(monkeypatch):
+    handles = iter([(1, 0), (2, 0)])
+    stream = NS(npu_stream=10)
+    monkeypatch.setattr(torch.npu, "current_stream", lambda device: stream, raising=False)
+    monkeypatch.setattr(torch.npu, "graph_pool_handle", lambda: next(handles), raising=False)
+    device = torch.device("cpu", 0)
+    pool = MegaPrefillGraphPool()
+    assert pool.acquire(device) == (1, 0)
+    assert pool.acquire(device) == (1, 0)
+    assert pool.acquire(torch.device("cpu", 1)) is None
+    stream.npu_stream = 11
+    assert pool.acquire(device) is None
+    assert MegaPrefillGraphPool().acquire(device) == (2, 0)
+    stream.npu_stream = 10
+    assert pool.acquire(device) == (1, 0)

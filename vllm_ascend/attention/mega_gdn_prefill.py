@@ -79,6 +79,7 @@ def refresh_weights(layer):
 class MegaPrefillGraph:
     graph: torch.npu.NPUGraph
     addresses: tuple[int, ...]
+    pool: tuple[int, int]
 
 
 def _run_prefill_graph(
@@ -95,6 +96,9 @@ def _run_prefill_graph(
         return False
     if any(max(batch.max_slot + 1, buffers.slots.numel()) > cache.shape[0] for cache in caches):
         return False
+    pool = buffers.pool.acquire(hidden_states.device)
+    if pool is None:
+        return False
     key = (hidden_states.shape[0], buffers.slots.numel())
     if not hasattr(layer, "_mega_prefill_graphs"):
         layer._mega_prefill_graphs = {}
@@ -102,7 +106,7 @@ def _run_prefill_graph(
     inputs = (hidden_states, output, *caches, buffers.slots, buffers.starts, buffers.initial)
     addresses = tuple(t.data_ptr() for t in inputs)
     entry = graphs.get(key)
-    if entry is not None and entry.addresses != addresses:
+    if entry is not None and (entry.addresses != addresses or entry.pool != pool):
         # The outer graph was recaptured. Its activation storage belongs to
         # the caller, so keep only addresses and rebuild this bucket.
         del graphs[key]
@@ -121,9 +125,11 @@ def _run_prefill_graph(
         # Keep the outer split so the per-batch connector callbacks run outside
         # capture. Only the tensor operation is in this subgraph.
         graph = torch.npu.NPUGraph()
-        with torch.npu.graph(graph):
+        # Inputs and outputs live outside the capture. Only temporary storage
+        # can alias across layers and buckets on the same replay stream.
+        with torch.npu.graph(graph, pool=pool):
             prefill(hidden_states, buffers.initial, buffers, target=output)
-        entry = MegaPrefillGraph(graph, addresses)
+        entry = MegaPrefillGraph(graph, addresses, pool)
         graphs[key] = entry
         logger.info_once("Captured pure Mega GDN Prefill ACL graphs.", scope="process")
     else:
