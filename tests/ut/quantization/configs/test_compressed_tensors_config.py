@@ -1,6 +1,7 @@
 from unittest.mock import MagicMock, patch
 
 import torch
+from vllm.config import set_current_vllm_config
 from vllm.config.quantization import resolve_quantization_config
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import RoutedExperts
@@ -8,8 +9,9 @@ from vllm.model_executor.layers.linear import RowParallelLinear, UnquantizedLine
 
 from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import COMPRESSED_TENSORS_W8A8_CONFIG
+from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
 from vllm_ascend.quantization.configs.compressed_tensors_config import AscendCompressedTensorsConfig
-from vllm_ascend.quantization.method_adapters import AscendLinearMethod
+from vllm_ascend.quantization.method_adapters import AscendFusedMoEMethod, AscendLinearMethod
 from vllm_ascend.quantization.methods import AscendW8A8DynamicLinearMethod
 
 
@@ -204,6 +206,63 @@ class TestAscendCompressedTensorsQuanType(TestBase):
         )
         with self.assertRaisesRegex(ValueError, "fp8_per_token"):
             self.config._create_scheme_for_layer_type(self._make_mx_quant(), None, "mxfp4-pack-quantized", "moe")
+
+    @patch("vllm_ascend.quantization.methods.base.get_current_hardware_profile")
+    def test_native_mxfp4_load_weights(self, profile):
+        profile.return_value.supports_weight_format.return_value = True
+        config = MagicMock(quant_config=self.config)
+        config.parallel_config.enable_eplb = False
+        config.model_config.hf_text_config = None
+
+        for activation in ("auto", "mxfp4", "mxfp8", None):
+            override = None if activation == "auto" else {"moe": {"activation": activation}}
+            config.model_config.quantization_config = resolve_quantization_config("compressed-tensors", override)
+            for suffix in ("weight_packed", "weight"):
+                with self.subTest(activation=activation, suffix=suffix), set_current_vllm_config(config):
+                    layer = AscendRoutedExperts.__new__(AscendRoutedExperts)
+                    torch.nn.Module.__init__(layer)
+                    layer.layer_name = "model.layers.0.block_sparse_moe.experts"
+                    layer.quant_config = self.config
+                    layer.scheme = self.config._create_scheme_for_layer_type(
+                        self._make_mx_quant(), None, "mxfp4-pack-quantized", "moe"
+                    )
+                    layer.moe_config = MagicMock(
+                        num_experts=1, tp_rank=0, tp_shard_with_padding=False, is_act_and_mul=True
+                    )
+                    layer.moe_config.moe_parallel_config.tp_size = 1
+                    layer.expert_map_manager = MagicMock(num_fused_shared_experts=0)
+                    layer.expert_map_manager.map_global_to_local.return_value = 0
+                    layer.shared_expert_online_loader = None
+                    layer.quant_method = AscendFusedMoEMethod(layer.scheme, layer.moe_config)
+                    self.assertEqual(layer.scheme.allow_native_activation, activation == "auto")
+                    layer.quant_method.create_weights(
+                        layer, 1, 64, 64, torch.bfloat16, weight_loader=layer.weight_loader
+                    )
+                    mapping = [
+                        ("experts.w13_", "experts.0.w1.", 0, "w1"),
+                        ("experts.w2_", "experts.0.w2.", 0, "w2"),
+                        ("experts.w13_", "experts.0.w3.", 0, "w3"),
+                    ]
+                    weights = [(f"0.w{i}.{suffix}", torch.full((64, 32), i, dtype=torch.uint8)) for i in (1, 2, 3)]
+                    weights.append(("0.w2.weight_scale", torch.full((64, 2), 7, dtype=torch.uint8)))
+                    with patch.object(layer, "get_expert_mapping", return_value=mapping):
+                        loaded = set(layer.load_weights(iter(weights)))
+                    key = "weight_packed" if activation == "mxfp4" else "weight"
+                    self.assertEqual(loaded, {f"w13_{key}", f"w2_{key}", "w2_weight_scale"})
+                    torch.testing.assert_close(
+                        getattr(layer, f"w13_{key}")[0], torch.cat([weights[0][1], weights[2][1]])
+                    )
+                    torch.testing.assert_close(getattr(layer, f"w2_{key}")[0], weights[1][1])
+                    torch.testing.assert_close(layer.w2_weight_scale[0], weights[3][1])
+
+    def test_detect_mxfp8_token_dynamic_and_short_format(self):
+        weight = self._make_mx_quant(num_bits=8, dynamic=False)
+        token_input = self._make_mx_quant(num_bits=8, dynamic=True)
+        token_input.strategy = "token"
+        for quant_format in ("mxfp8-quantized", "mxfp8"):
+            for input_q in (token_input, None):
+                with self.subTest(format=quant_format, has_input=input_q is not None):
+                    self.assertEqual(self.config._detect_quant_type(weight, input_q, quant_format), "W8A8_MXFP8")
 
     def test_native_mxfp4_rejects_incompatible_formats(self):
         for quant_format in ("int-quantized", "pack-quantized", "mxfp8-quantized"):

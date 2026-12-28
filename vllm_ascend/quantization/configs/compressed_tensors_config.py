@@ -329,7 +329,12 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
                 f"quant_type={quant_type}, layer_type={layer_type}."
             )
 
-        return scheme_cls()
+        scheme = scheme_cls()
+        # Explicit MXFP8 shares the default scheme but must retain its precision.
+        if layer_type == "moe" and quant_type == "W4A8_MXFP" and input_quant is None:
+            _, specified = user_activation_override("moe", get_current_vllm_config_or_none())
+            scheme.allow_native_activation = not specified
+        return scheme
 
     def _detect_quant_type(
         self,
@@ -375,11 +380,19 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
             self.quant_description["group_size"] = weight_quant.group_size or 32
             return "W4A8_MXFP"
 
-        # MXFP8: static FP8 group-wise weights + dynamic FP8 group-wise activations.
-        if format == CompressionFormat.mxfp8_quantized.value and self._is_dynamic_group_mx(
-            weight_quant=weight_quant,
-            input_quant=input_quant,
-            num_bits=8,
+        # MXFP8: static FP8 group-wise weights + dynamic FP8 activations.
+        # Accept both "mxfp8-quantized" (group dynamic act) and "mxfp8"
+        # (static group-32 FP8 weights + token/group dynamic FP8 act).
+        if format in (CompressionFormat.mxfp8_quantized.value, "mxfp8") and (
+            self._is_dynamic_group_mx(
+                weight_quant=weight_quant,
+                input_quant=input_quant,
+                num_bits=8,
+            )
+            or self._is_mxfp8_group_weight_dynamic_act(
+                weight_quant=weight_quant,
+                input_quant=input_quant,
+            )
         ):
             assert self.quant_description is not None
             self.quant_description["group_size"] = weight_quant.group_size or 32
@@ -428,6 +441,32 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
             and weight_quant.group_size == 32
             and not weight_quant.dynamic
             and weight_quant.symmetric
+        )
+
+    def _is_mxfp8_group_weight_dynamic_act(
+        self,
+        weight_quant: "QuantizationArgs",
+        input_quant: Optional["QuantizationArgs"],
+    ) -> bool:
+        """Detect MXFP8 group-32 weights paired with token/group dynamic FP8 activations."""
+        is_w_mxfp8 = (
+            weight_quant.type == QuantizationType.FLOAT
+            and weight_quant.num_bits == 8
+            and weight_quant.strategy == QuantizationStrategy.GROUP.value
+            and weight_quant.group_size == 32
+            and not weight_quant.dynamic
+            and weight_quant.symmetric
+        )
+        if not is_w_mxfp8:
+            return False
+        if input_quant is None:
+            return True
+        return (
+            input_quant.type == QuantizationType.FLOAT
+            and input_quant.num_bits == 8
+            and input_quant.dynamic
+            and input_quant.symmetric
+            and input_quant.strategy in (QuantizationStrategy.GROUP.value, QuantizationStrategy.TOKEN.value)
         )
 
     def _is_dynamic_group_mx(
