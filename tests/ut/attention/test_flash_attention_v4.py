@@ -22,6 +22,7 @@ FA4_MODULE_NAME = "flash_attn_npu_4"
 @pytest.fixture()
 def fa4(monkeypatch):
     spec = importlib.util.spec_from_file_location("fa4_adapter_under_test", MODULE_PATH)
+    assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     # Register before executing: dataclasses resolves the owning module through
     # sys.modules while it processes the string annotations of the module.

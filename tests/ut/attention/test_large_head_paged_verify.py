@@ -1476,7 +1476,7 @@ def test_selector_rejects_fa4_with_full_decode_only(monkeypatch):
         use_non_causal=False,
         use_per_head_quant_scales=False,
     )
-    want = scope["_want_large_head_paged_verify"]
+    want = cast(Any, scope["_want_large_head_paged_verify"])
 
     # backend="fa4" would bind FA4 parameters to a graph captured with PA.
     with pytest.raises(ValueError, match="FULL_DECODE_ONLY"):
@@ -1501,6 +1501,7 @@ def test_selector_warns_when_v2_model_runner_is_missing(monkeypatch):
     scope["get_ascend_config"] = lambda: SimpleNamespace(large_head_paged_verify_config=backend_config)
     _install_selector_fakes(monkeypatch, SimpleNamespace(speculative_config=None))
 
-    assert scope["_want_large_head_paged_verify"](SimpleNamespace(head_size=512)) is False
+    selector = cast(Any, scope["_want_large_head_paged_verify"])
+    assert selector(SimpleNamespace(head_size=512)) is False
     logger.warning_once.assert_called_once()
     assert "561002" in logger.warning_once.call_args.args[0]
