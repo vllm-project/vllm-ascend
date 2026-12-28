@@ -65,16 +65,28 @@ def initialize_cache(layer, max_num_reqs, device):
     layer.flashmla_plans = {}
 
 
-def prepare_request_slots(metadata, input_batch, slots, *, sync_lengths=False, seeded_requests=(), seed_flags=None):
+def prepare_request_slots(metadata, input_batch, slots, *, eager=False, seeded_requests=(), seed_flags=None):
     """Bind shared admission flags and copy the stable request-slot mapping."""
     slots.fill_(-1)
     count = input_batch.num_reqs
     slots[:count].copy_(input_batch.idx_mapping[:count], non_blocking=True)
     host_slots = tuple(int(slot) for slot in input_batch.idx_mapping_np[:count])
-    # Naturally eager attention consumes exact CPU lengths. Synchronize once
-    # for that batch; graph Decode, including cold admissions, stays on device.
-    lengths = tuple(input_batch.seq_lens[:count].cpu().tolist()) if sync_lengths else None
-    for meta in metadata.values():
+    # Adaptive verification can distribute a partial draft budget differently
+    # on device. Right-align each request in its scheduled width, once per step.
+    query_rows = ()
+    drafts = getattr(input_batch, "num_draft_tokens_per_req", None)
+    if eager and drafts is not None and 0 < input_batch.num_draft_tokens < int(drafts.sum()):
+        starts = input_batch.query_start_loc.long()
+        rows = []
+        for i, width in enumerate(input_batch.num_scheduled_tokens[:count]):
+            size = min(int(width), input_batch.num_tokens)
+            token = starts[i + 1 : i + 2] + torch.arange(-size, 0, device=starts.device)
+            # Distinct indices even for leading padding. Masked writes preserve
+            # any neighboring request's rows at those indices.
+            rows.append((token.remainder(input_batch.num_tokens), token >= starts[i : i + 1]))
+        query_rows = tuple(rows)
+    entries = {id(m): m for m in metadata.values()}.values() if eager else metadata.values()
+    for meta in entries:
         if hasattr(meta, "flashmla_request_slots"):
             batch = len(meta.seq_lens)
             meta.flashmla_request_slots = slots[:batch]
@@ -84,8 +96,22 @@ def prepare_request_slots(metadata, input_batch, slots, *, sync_lengths=False, s
             meta.flashmla_seed_reqs = tuple(
                 prefill[i] or req not in seeded_requests for i, req in enumerate(input_batch.req_ids)
             ) + (False,) * (batch - count)
-            if lengths is not None:
-                meta.seq_lens = lengths
+            if eager:
+                meta.flashmla_seq_lens = input_batch.seq_lens[:count]
+                meta.prefill_reqs = prefill
+                meta.eager_decode_lens = meta.flashmla_seq_lens
+                meta.eager_query_rows = query_rows
+                if query_rows:
+                    meta.query_start_loc_device = input_batch.query_start_loc
+                # Prompt progress is exact before generation. Decode entries
+                # remain allocation bounds only, never valid KV positions.
+                if any(prefill):
+                    progress = input_batch.num_computed_prefill_tokens_np
+                    starts = meta.query_start_loc
+                    meta.seq_lens = tuple(
+                        int(progress[i]) + starts[i + 1] - starts[i] if prefill[i] else bound
+                        for i, bound in enumerate(meta.seq_lens)
+                    )
 
 
 def window_plan(layer, meta, num_tokens, device):
@@ -205,12 +231,18 @@ def seed_cache(layer, cache, meta, block_size):
     plan = shared.get(key)
     if plan is None:
         queries = tuple(b - a for a, b in zip(meta.query_start_loc, meta.query_start_loc[1:]))
-        counts = tuple(layer.window if cold else min(q, layer.window) for cold, q in zip(seed, queries))
+        adaptive = getattr(meta, "eager_query_rows", ())
+        counts = tuple(layer.window if cold or adaptive else min(q, layer.window) for cold, q in zip(seed, queries))
         width = max(counts, default=0)
         if not width:
             return
         device = cache.device
-        cu = torch.tensor(meta.query_start_loc, dtype=torch.int64, device=device)
+        starts = getattr(meta, "query_start_loc_device", None)
+        cu = (
+            starts[: batch + 1].long()
+            if starts is not None
+            else torch.tensor(meta.query_start_loc, dtype=torch.int64, device=device)
+        )
         valid = (meta.slot_mapping[: meta.query_start_loc[-1]] >= 0).to(torch.int64)
         prefix = torch.cat((valid.new_zeros(1), valid.cumsum(0)))
         used = prefix[cu[1:]] - prefix[cu[:-1]]

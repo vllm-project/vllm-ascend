@@ -1265,6 +1265,7 @@ class FlashModelState(AscendModelState):
         slots = getattr(self, "_flashmla_request_slots", None)
         self._pool_refresh = torch.zeros_like(slots) if slots is not None else None
         self._pool_requests = set()
+        self._eager_request_slots = {}
         shared: dict[tuple, tuple[torch.Tensor, torch.Tensor | None]] = {}
         for layer in group_layers:
             geometry_fn = getattr(layer, "decode_index_cache_geometry", None)
@@ -1291,8 +1292,12 @@ class FlashModelState(AscendModelState):
                 self._pool_refresh = torch.zeros(capacity, dtype=torch.int32, device=cache.device)
             layer.pool_refresh = self._pool_refresh
 
+    def remove_request(self, req_id: str) -> None:
+        super().remove_request(req_id)
+        getattr(self, "_eager_request_slots", {}).pop(req_id, None)
+
     def can_skip_spec_cpu_length_sync(self) -> bool:
-        """Skip the runner snapshot only when eager batches recover exact lengths below."""
+        """FlashMLA consumes the rejection-corrected device lengths in both execution modes."""
         return self._decode_optimizations and self._flash_model.uses_dfly and self._flashmla_request_slots is not None
 
     def prepare_attn(self, input_batch, cudagraph_mode, *args, **kwargs):
@@ -1326,11 +1331,21 @@ class FlashModelState(AscendModelState):
         if slots is not None:
             from .flashmla import prepare_request_slots
 
+            # Graph admission flags reset on eager steps. Track consecutive
+            # eager owners separately so long histories are only imported once.
+            eager = not self._graph_decode and not input_batch.is_dummy
+            if eager:
+                prior = getattr(self, "_eager_request_slots", {})
+                current = dict(zip(input_batch.req_ids, input_batch.idx_mapping_np[: input_batch.num_reqs]))
+                previous_requests = {req for req, slot in current.items() if prior.get(req) == slot}
+                self._eager_request_slots = current
+            elif getattr(self, "_eager_request_slots", None):
+                self._eager_request_slots.clear()
             prepare_request_slots(
                 metadata,
                 input_batch,
                 slots,
-                sync_lengths=not self._graph_decode and not input_batch.is_dummy,
+                eager=eager,
                 seeded_requests=previous_requests,
                 seed_flags=refresh,
             )
