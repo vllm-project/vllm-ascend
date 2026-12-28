@@ -40,6 +40,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base impor
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.session_tracker import (
     LayerwiseSessionTracker,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import BufferDescriptor
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
     get_group_block_size,
     infer_dcp_mismatch_info,
@@ -65,6 +66,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     has_shared_kv_sources,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
+    NDS_ALIGN_BYTES,
     LayerBlockRange,
     LayerLoadTask,
     LayerTransferTask,
@@ -153,6 +155,20 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._snapshot_batch_id: str | None = None
         self._block_key_snapshots: dict[str, dict[int, dict[int, BlockKeySnapshot]]] = {}
         super()._init_kv_transfer_config(vllm_config, extra_config, use_layerwise, kv_cache_config)
+        # NDS direct load (memcache GVA plane only, opt-in): SSD-only layerwise keys are
+        # read straight into a per-step HBM staging buffer and copied per layer from
+        # there, instead of requiring a DRAM rewarm to produce a GVA. Disabled by
+        # default so non-NDS deployments keep the rewarm + batch_copy behaviour.
+        self.nds_direct_load = (
+            self.use_layerwise_transfer
+            and backend_name == "memcache"
+            and bool(self._extra_config.get("memcache_nds_direct_load", False))
+        )
+        staging_mb = int(self._extra_config.get("memcache_nds_staging_mb", 64))
+        self.nds_staging_bytes = max(0, staging_mb) * 1024 * 1024 if self.nds_direct_load else 0
+        self._collect_kv_cache_tensor_ranges = self.nds_direct_load
+        self._nds_staging_tensor: torch.Tensor | None = None
+        self._layerwise_step_seq = 0
         self.block_key_hybrid = self.use_block_key_layerwise and self.use_hybrid
         self._dspark_draft_layer_names = set(getattr(kv_cache_config, "dspark_draft_layer_names", ()))
         self.dflash_draft_layer_names = (
@@ -592,6 +608,74 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._register_dspark_prefix_cache(draft_caches)
         auxiliary_caches = draft_caches if getattr(self, "dspark_prefix_cache", None) is not None else None
         self._register_kv_caches(target_caches, auxiliary_caches, draft_names)
+        self._init_nds_staging()
+
+    def _init_nds_staging(self) -> None:
+        """Allocate/register the HBM staging buffer used by NDS direct loads.
+
+        Runs after the KV caches are registered and the receiving thread exists
+        (started at the end of ``_register_kv_caches``). Any failure disables the
+        feature for this worker and restores the legacy load path.
+        """
+        if not getattr(self, "nds_direct_load", False):
+            return
+        ranges = getattr(self, "kv_cache_tensor_ranges", None)
+        staging_bytes = getattr(self, "nds_staging_bytes", 0)
+        if self.kv_recv_thread is None or staging_bytes <= 0 or not ranges:
+            logger.warning(
+                "[NDS] direct load disabled: recv_thread=%s staging=%d kv_ranges=%s",
+                self.kv_recv_thread is not None,
+                staging_bytes,
+                len(ranges or []),
+            )
+            self.nds_direct_load = False
+            return
+        try:
+            # NDS needs a 512-byte aligned target address; keep the owner tensor and
+            # expose an aligned view of the requested size.
+            raw = torch.empty(staging_bytes + NDS_ALIGN_BYTES, dtype=torch.uint8, device=ranges[0][2].device)
+            skip = (-raw.data_ptr()) % NDS_ALIGN_BYTES
+            staging = raw[skip : skip + staging_bytes]
+            # Zeroed source for the 512B-alignment tail of layerwise objects (see
+            # LayerBatchBuilder.nds_pad_bytes); registered with the staging buffer.
+            # 2 MiB (not 512 B) so the registration never hits a minimum-granularity check.
+            pad_bytes = max(NDS_ALIGN_BYTES, 2 * 1024 * 1024)
+            self._nds_pad_tensor = torch.zeros(pad_bytes, dtype=torch.uint8, device=raw.device)
+            self.m_store.register_buffer(
+                [
+                    BufferDescriptor(address=staging.data_ptr(), size_bytes=staging_bytes),
+                    BufferDescriptor(address=self._nds_pad_tensor.data_ptr(), size_bytes=pad_bytes),
+                ]
+            )
+            kv_ranges: list[tuple[int, int, torch.Tensor]] = []
+            for start, end, tensor in ranges:
+                # Flat uint8 view over the whole storage of the cache tensor (works for
+                # non-contiguous views as well); the storage must be device memory.
+                flat = torch.empty(0, dtype=torch.uint8, device=tensor.device)
+                flat.set_(tensor.untyped_storage(), 0, (end - start,), (1,))
+                if flat.data_ptr() != start or flat.numel() != end - start:
+                    raise RuntimeError(f"KV cache tensor range mismatch: 0x{start:x}-0x{end:x}")
+                kv_ranges.append((start, end, flat))
+            self._nds_staging_tensor = staging
+            self.kv_recv_thread.configure_nds_staging(staging, kv_ranges)
+            send_thread = getattr(self, "kv_send_thread", None)
+            if send_thread is not None and hasattr(send_thread, "configure_nds_padding"):
+                send_thread.configure_nds_padding(self._nds_pad_tensor.data_ptr())
+            if send_thread is not None and hasattr(send_thread, "configure_host_put"):
+                try:
+                    # Host-assembled writes replace the per-row HBM->DRAM copies (each
+                    # costs ~2-10 ms on this platform). One rank must own the whole
+                    # object, so DCP keeps the native path.
+                    host_put = bool(getattr(self, "_extra_config", {}).get("memcache_nds_host_put", True))
+                    if host_put and getattr(self, "dcp_size", 1) == 1:
+                        send_thread.configure_host_put(kv_ranges)
+                except Exception:
+                    logger.exception("[NDS] host-assembled object writes disabled for this worker")
+        except Exception:
+            logger.exception("[NDS] staging allocation/registration failed; direct load disabled for this worker")
+            self.nds_direct_load = False
+            self._nds_staging_tensor = None
+            self._nds_pad_tensor = None
 
     def _register_dspark_prefix_cache(self, draft_caches: dict[str, torch.Tensor]) -> None:
         prefix_keys: DSparkPrefixKeys | None = getattr(self, "_dspark_prefix_keys", None)
@@ -689,6 +773,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 if self.pcp_size > 1:
                     get_pcp_group().barrier()
         self.current_layer = 0
+        self._layerwise_step_seq = getattr(self, "_layerwise_step_seq", 0) + 1
         self._dflash_save_pending = False
         self.layerwise_retrievers: list[Any] = []
         self.next_layer_to_submit = 0
@@ -990,6 +1075,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         object_size = sum(group_block_len) if group_block_len else self.page_size_bytes
         if object_size <= 0:
             raise RuntimeError(f"Layerwise object size must be positive, got {object_size}")
+        if getattr(self, "nds_direct_load", False):
+            object_size = -(-object_size // NDS_ALIGN_BYTES) * NDS_ALIGN_BYTES
         return object_size
 
     def _queue_layerwise_revoke_keys(self, keys: list[str]) -> None:
@@ -1833,6 +1920,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                     compute_boundary=boundary,
                     uses_scheduler_lease=self._uses_scheduler_lease,
                     merged_layer_tasks=merged_layer_tasks,
+                    step_seq=getattr(self, "_layerwise_step_seq", 0),
                 )
             )
             return True

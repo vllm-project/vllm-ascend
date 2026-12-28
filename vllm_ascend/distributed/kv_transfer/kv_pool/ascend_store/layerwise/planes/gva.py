@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from itertools import chain
 from typing import TYPE_CHECKING, Any
 
@@ -22,6 +22,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_b
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
     LAYERWISE_READ_LEASE_TTL_MS,
     MEMCACHE_SSD_HIT_GVA,
+    NDS_ALIGN_BYTES,
     get_partial_block_index,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.base import (
@@ -56,9 +57,18 @@ class _LoadGroup:
     keys: list[str]
     has_partial: bool
     snapshot_fallbacks: dict[int, str]
+    # NDS direct load: position in ``keys`` -> object bytes of SSD-only keys.
+    ssd_only: dict[int, int] = field(default_factory=dict)
 
 
 _LoadPlan = tuple[ReqMeta, list[_LoadGroup], dict[str, None]]
+
+
+@dataclass
+class _LeaseLookup:
+    gvas: list[int]
+    # key -> object bytes for keys that only live on SSD (NDS direct load).
+    ssd_only: dict[str, int]
 
 
 def _select_block_indices(start: int, end: int, mask: Sequence[bool] | None) -> range | list[int]:
@@ -75,6 +85,8 @@ def _select_block_indices(start: int, end: int, mask: Sequence[bool] | None) -> 
 
 
 _SSD_WAIT_SECONDS = 30.0
+# memcache MediaType::MEDIA_SSD (mmc_types.h): blob type of the SSD copy in KeyInfo.type_list().
+_MEDIA_SSD = 2
 _SSD_RETRY_SECONDS = 0.02
 
 
@@ -225,8 +237,16 @@ class GvaDataPlane(LayerwiseDataPlane):
 
         shard_bytes = sum(gbl)
         if worker.put_step > 1 and worker.dcp_size > 1:
-            return shard_bytes * worker.dcp_size, shard_bytes * worker.dcp_rank
-        return shard_bytes, 0
+            object_size, offset = shard_bytes * worker.dcp_size, shard_bytes * worker.dcp_rank
+        else:
+            object_size, offset = shard_bytes, 0
+        if getattr(worker, "nds_direct_load", False) and object_size % NDS_ALIGN_BYTES:
+            # UBSIO only drives the NDS DMA engine for 512-byte aligned object lengths and
+            # silently falls back to a plain read otherwise (measured on 128: 497280 B -> 0 NDS
+            # IOs, 498688 B -> NDS). Pad the object so SSD reads really go NVMe -> HBM. Every
+            # rank computes the same padded size; the shard offsets/lengths stay unchanged.
+            object_size = -(-object_size // NDS_ALIGN_BYTES) * NDS_ALIGN_BYTES
+        return object_size, offset
 
     def prepare_sessions(self, requests: list[ReqMeta]) -> dict[int, list[ReqMeta]]:
         """GVA opens no pool sessions; resolve the transfer targets instead.
@@ -397,8 +417,10 @@ class GvaDataPlane(LayerwiseDataPlane):
                 # is medium-agnostic on purpose: a committed block (DRAM or
                 # SSD) does not need re-saving, and the load path rewarms
                 # SSD blocks on read.
+                probe_started = time.perf_counter()
                 missing_keys = worker._pool_keys_missing(candidate_keys)
                 missing_keys.difference_update(public_allocated)
+                probe_secs = time.perf_counter() - probe_started
                 transfer_blocks = [
                     block_idx for block_idx, key in zip(candidate_blocks, candidate_keys) if key in missing_keys
                 ]
@@ -412,12 +434,23 @@ class GvaDataPlane(LayerwiseDataPlane):
                     transfer_keys = [key for key in candidate_keys if key in missing_keys]
                     # Session-affinity placement: batch_alloc honors per-key
                     # session ids, so this request's blocks land on one node.
+                    alloc_started = time.perf_counter()
                     transfer_gvas = worker.m_store.batch_alloc(
                         transfer_keys,
                         [alloc_size] * len(transfer_keys),
                         LAYERWISE_READ_LEASE_TTL_MS,
                         [request.affinity_session_id] * len(transfer_keys),
                     )
+                    alloc_secs = time.perf_counter() - alloc_started
+                    if alloc_secs >= 2.0 or probe_secs >= 2.0:
+                        logger.warning(
+                            "[KVPOOL] save prepare slow: req=%s group=%d exists_probe=%.1fs alloc=%.1fs keys=%d",
+                            request.req_id,
+                            group_id,
+                            probe_secs,
+                            alloc_secs,
+                            len(transfer_keys),
+                        )
                     if transfer_gvas is None or len(transfer_gvas) != len(transfer_keys):
                         return False
                     if any(gva <= 0 for gva in transfer_gvas):
@@ -533,6 +566,18 @@ class GvaDataPlane(LayerwiseDataPlane):
                 request.transfer.load_block_gvas_np = groups[0].gvas
                 request.transfer.partial_load_gva_per_group = partial_gvas
                 request.transfer.load_gva_block_offset = 0
+                ssd_plan = {
+                    group_id: {
+                        group.block_indices[index]: (group.keys[index], size) for index, size in group.ssd_only.items()
+                    }
+                    for group_id, group in enumerate(groups)
+                    if group.ssd_only
+                }
+                # Only non-empty when the worker enabled NDS direct load and the key
+                # has no DRAM/HBM copy; otherwise None keeps the legacy contract.
+                request.transfer.load_ssd_keys_by_group = (
+                    [ssd_plan.get(group_id, {}) for group_id in range(len(groups))] if ssd_plan else None
+                )
 
     def _fail_load_preparation(self, request: ReqMeta) -> None:
         logger.error("Memcache load preparation failed for %s", request.req_id)
@@ -560,10 +605,15 @@ class GvaDataPlane(LayerwiseDataPlane):
                     public_gvas[key] = gva
         missing_keys: set[str] = set()
         worker_lookup_keys = [key for key in public_keys if key not in public_gvas]
+        # NDS direct load: SSD-only keys bypass the DRAM rewarm; the receiver reads
+        # them into the HBM staging buffer in size-bounded waves, so no byte budget
+        # is needed here. getattr: tests may build a worker without running __init__.
+        ssd_only: dict[str, int] = {}
         if worker_lookup_keys:
-            worker_gvas = self._lease_load_gvas(worker_lookup_keys, missing_keys=missing_keys)
-            if worker_gvas is not None:
-                public_gvas.update((key, gva) for key, gva in zip(worker_lookup_keys, worker_gvas, strict=True) if gva)
+            lookup = self._lease_lookup_gvas(worker_lookup_keys, missing_keys=missing_keys)
+            if lookup is not None:
+                public_gvas.update((key, gva) for key, gva in zip(worker_lookup_keys, lookup.gvas, strict=True) if gva)
+                ssd_only.update(lookup.ssd_only)
 
         for _, groups, request_public_keys in plans:
             private_keys: dict[str, None] = {}
@@ -573,6 +623,9 @@ class GvaDataPlane(LayerwiseDataPlane):
                     if key not in request_public_keys:
                         private_keys[key] = None
                     elif key not in public_gvas:
+                        if ssd_only.get(key) is not None:
+                            group.ssd_only[index] = ssd_only[key]
+                            continue
                         fallback = group.snapshot_fallbacks.get(index) if key in missing_keys else None
                         if fallback is None:
                             unavailable = True
@@ -588,6 +641,7 @@ class GvaDataPlane(LayerwiseDataPlane):
             private_gvas: dict[str, int] = {}
             if private_keys:
                 keys = list(private_keys)
+                # Private (snapshot) keys have no NDS route: they still need a GVA.
                 addresses = self._lease_load_gvas(keys)
                 if addresses is not None:
                     private_gvas.update((key, gva) for key, gva in zip(keys, addresses, strict=True) if gva)
@@ -601,18 +655,51 @@ class GvaDataPlane(LayerwiseDataPlane):
             ):
                 self._worker._uses_scheduler_lease = True
             yield [
-                [public_gvas[key] if key in public_gvas else private_gvas[key] for key in group.keys]
+                # SSD-only blocks (NDS direct load) keep GVA 0 here on purpose: the
+                # receiver serves them from HBM staging instead of batch_copy.
+                [public_gvas.get(key, private_gvas.get(key, 0)) for key in group.keys]
                 for group in groups
             ]
 
     def _lease_load_gvas(self, keys: list[str], *, missing_keys: set[str] | None = None) -> list[int] | None:
+        """Leased GVAs per key (legacy contract; 0 = no DRAM copy)."""
+        lookup = self._lease_lookup_gvas(keys, missing_keys=missing_keys)
+        return None if lookup is None else lookup.gvas
+
+    def _lease_lookup_gvas(self, keys: list[str], *, missing_keys: set[str] | None = None) -> _LeaseLookup | None:
         if not keys:
-            return []
+            return _LeaseLookup([], {})
         worker = self._worker
         store = worker.m_store
         step_load_keys = worker._step_load_keys
+        nds_direct = getattr(worker, "nds_direct_load", False)
+        ssd_only: dict[str, int] = {}
 
-        new_keys = [key for key in keys if key not in step_load_keys]
+        def note_ssd_only(key: str, size: int) -> None:
+            # Any positive object size is accepted: the memcache LocalFS NDS route
+            # reads the exact payload length (the on-disk object carries a 384-byte
+            # header, so nothing in that path is 512-byte aligned anyway). Objects
+            # land in 512-byte aligned staging slots and are scattered by bytes.
+            if nds_direct and int(size) > 0:
+                ssd_only[key] = int(size)
+
+        # NDS-first: every key that has an SSD object is read through NDS, even when
+        # a DRAM copy exists (rewarmed key). The layer-wise query below would
+        # otherwise rewarm the object into DRAM and hand the load a GVA, and the
+        # G2L batch_copy then costs ~7 ms per row (measured on 128: 1443 rows ->
+        # 8-15 s per layer), while NDS reads the same objects in well under a second.
+        # Keys without an SSD object (DRAM-only, e.g. written moments ago) keep the
+        # legacy lease + layer-wise query contract.
+        lookup_indices = list(range(len(keys)))
+        if nds_direct:
+            for key, size in self._query_storage_sizes(keys, include_rewarmed=True).items():
+                note_ssd_only(key, size)
+                if key in ssd_only and missing_keys is not None:
+                    missing_keys.discard(key)
+            lookup_indices = [index for index, key in enumerate(keys) if key not in ssd_only]
+        lookup_keys = [keys[index] for index in lookup_indices]
+
+        new_keys = [key for key in lookup_keys if key not in step_load_keys]
         not_ready: set[str] = set()
         if new_keys:
             results = store.batch_add_lease(new_keys, LAYERWISE_READ_LEASE_TTL_MS)
@@ -627,36 +714,44 @@ class GvaDataPlane(LayerwiseDataPlane):
                 else:
                     logger.warning("load_gvas: key=%s lease failed result=%d", key, status)
 
-        # The SDK's default Layerwise query also synchronously rewarms SSD hits.
-        infos = store.batch_get_key_info(keys)
-        if infos is None or len(infos) != len(keys):
-            logger.error("Memcache key-info response length mismatch")
-            if missing_keys is not None:
-                missing_keys.update(keys)
-            return None
-
         gvas = [0] * len(keys)
         pending: list[tuple[int, str]] = []
-        for index, (key, info) in enumerate(zip(keys, infos, strict=True)):
-            size = info.size() if info is not None else 0
-            if info is None or size <= 0:
-                if size == 0 and missing_keys is not None:
-                    missing_keys.add(key)
-                continue
+        if lookup_keys:
+            # The SDK's default Layerwise query also synchronously rewarms SSD hits.
+            infos = store.batch_get_key_info(lookup_keys)
+            if infos is None or len(infos) != len(lookup_keys):
+                logger.error("Memcache key-info response length mismatch")
+                if missing_keys is not None:
+                    missing_keys.update(lookup_keys)
+                return None
 
-            gva = next((addr for addr in info.gva_list() if 0 < addr < MEMCACHE_SSD_HIT_GVA), 0)
-            if key in step_load_keys:
-                gvas[index] = gva
-            elif gva and key in not_ready:
-                pending.append((index, key))
+            for index, key, info in zip(lookup_indices, lookup_keys, infos, strict=True):
+                size = info.size() if info is not None else 0
+                if info is None or size <= 0:
+                    if size == 0 and missing_keys is not None:
+                        missing_keys.add(key)
+                    continue
+
+                gva = next((addr for addr in info.gva_list() if 0 < addr < MEMCACHE_SSD_HIT_GVA), 0)
+                if key in step_load_keys:
+                    gvas[index] = gva
+                    if not gva:
+                        note_ssd_only(key, size)
+                elif gva and key in not_ready:
+                    pending.append((index, key))
+                elif not gva:
+                    # SSD-only key: no DRAM copy to lease. With NDS direct load the
+                    # receiver reads the object straight into HBM instead of waiting
+                    # for a rewarm that may never fit the DRAM pool.
+                    note_ssd_only(key, size)
 
         if not pending:
-            return gvas
+            return _LeaseLookup(gvas, ssd_only)
 
         # A newly readable key needs a lease and a fresh address under that lease.
         results = store.batch_add_lease([key for _, key in pending], LAYERWISE_READ_LEASE_TTL_MS)
         if results is None or len(results) != len(pending):
-            return gvas
+            return _LeaseLookup(gvas, ssd_only)
 
         acquired: list[tuple[int, str]] = []
         for (index, key), status in zip(pending, results, strict=True):
@@ -669,10 +764,51 @@ class GvaDataPlane(LayerwiseDataPlane):
         if acquired:
             infos = store.batch_get_key_info([key for _, key in acquired])
             if infos is not None and len(infos) == len(acquired):
-                for (index, _), info in zip(acquired, infos, strict=True):
+                for (index, key), info in zip(acquired, infos, strict=True):
                     if info is not None and info.size() > 0:
                         gvas[index] = next((addr for addr in info.gva_list() if 0 < addr < MEMCACHE_SSD_HIT_GVA), 0)
-        return gvas
+                        if not gvas[index]:
+                            note_ssd_only(key, info.size())
+        return _LeaseLookup(gvas, ssd_only)
+
+    def _query_storage_sizes(self, keys: list[str], *, include_rewarmed: bool = False) -> dict[str, int]:
+        """Object sizes of keys that have an SSD object, via a plain (non layer-wise) key-info query.
+
+        Returns key -> bytes. Without ``include_rewarmed`` only keys without any
+        readable DRAM/HBM copy (storage-only descriptor) are reported; with it a key
+        that also has a DRAM copy is reported when its descriptor lists an SSD blob
+        (memcache ``MediaType::MEDIA_SSD``, the rewarm source). Any SDK failure just
+        yields an empty result, which keeps the legacy "missing key" behaviour.
+        """
+        if not keys:
+            return {}
+        query = getattr(self._worker.m_store, "batch_get_key_info_storage", None)
+        if query is None:
+            return {}
+        try:
+            infos = query(keys)
+        except Exception:
+            logger.warning("Storage key-info query failed for %d keys", len(keys), exc_info=True)
+            return {}
+        if infos is None or len(infos) != len(keys):
+            logger.warning("Storage key-info response length mismatch for %d keys", len(keys))
+            return {}
+        sizes: dict[str, int] = {}
+        for key, info in zip(keys, infos, strict=True):
+            size = info.size() if info is not None else 0
+            if size <= 0:
+                continue
+            gva = next((addr for addr in info.gva_list() if 0 < addr < MEMCACHE_SSD_HIT_GVA), 0) if info else 0
+            if gva:
+                # A DRAM copy exists: only an NDS object when the descriptor also
+                # lists its SSD source blob.
+                if not include_rewarmed:
+                    continue
+                types = getattr(info, "type_list", None)
+                if types is None or _MEDIA_SSD not in list(types()):
+                    continue
+            sizes[key] = int(size)
+        return sizes
 
     def _plan_load_gvas_for_request(self, request: ReqMeta) -> tuple[list[_LoadGroup], dict[str, None]] | None:
         worker = self._worker

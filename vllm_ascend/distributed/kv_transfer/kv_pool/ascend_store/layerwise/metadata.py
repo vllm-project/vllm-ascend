@@ -52,6 +52,8 @@ class StoreLayerLoadTask:
 # multi-layer load time.
 LAYERWISE_READ_LEASE_TTL_MS = 5 * 60 * 1000
 MEMCACHE_SSD_HIT_GVA = (1 << 64) - 1
+# NDS requires every HBM target address and object length to be 512-byte aligned.
+NDS_ALIGN_BYTES = 512
 
 
 def sliding_window_pages(endpoint: int, retained_tokens: int, page_tokens: int) -> slice:
@@ -197,6 +199,10 @@ class SharedBlockData:
     block_keys: list[str] | None = None
     save_keys: list[str] = field(default_factory=list)
     load_keys: list[str] = field(default_factory=list)
+    # NDS direct-load blocks (GVA plane): (pool key, object bytes, block_id, req_id).
+    # They carry GVA 0 and never enter batch_copy; the receiver reads each whole
+    # object into the per-step HBM staging buffer and copies layer by layer from it.
+    ssd_blocks: list[tuple[str, int, int, str]] = field(default_factory=list)
 
 
 @dataclass
@@ -226,3 +232,5 @@ class LayerLoadTask:
     uses_scheduler_lease: bool = False
     # Additional adjacent layers covered by the same key-major range GET.
     merged_layer_tasks: tuple[LayerTransferTask, ...] = ()
+    # Layerwise step counter; scopes the NDS staging wave (reset every step).
+    step_seq: int = 0
