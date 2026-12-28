@@ -68,6 +68,7 @@ def _make_lifecycle_worker() -> AscendECMooncakeWorker:
     if vllm_version_is("0.36.0"):
         worker._store_config = ("namespace", 4, 1024, 256)
     else:
+        worker._store_loader = None
         worker._store_config = ("namespace", None, 1024, 256, "segment-a")
     worker._output_store = None
     worker._producer_memory = MagicMock()
