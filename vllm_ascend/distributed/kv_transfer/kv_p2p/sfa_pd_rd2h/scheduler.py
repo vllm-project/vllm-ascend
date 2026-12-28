@@ -119,7 +119,7 @@ class SFAPDRD2HProducerScheduler:
         num_external_tokens: int,
     ) -> None:
         params = request.kv_transfer_params
-        if params is None or not params.get("do_remote_decode"):
+        if params is None:
             return
 
         batch_params = params.get(BATCH_KV_TRANSFER_PARAMS)
@@ -131,6 +131,8 @@ class SFAPDRD2HProducerScheduler:
             # Each vLLM child request must retain only its own D-side endpoint
             # and cache state after a batched OpenAI completion is expanded.
             request.kv_transfer_params = params
+        if not params.get("do_remote_decode"):
+            return
 
         local_block_ids = self._normalize_block_ids(blocks.get_block_ids())
         remote_cache_tokens = params["remote_cached_tokens"]
@@ -391,6 +393,20 @@ class SFAPDRD2HScheduler:
 
         if not num_external_tokens and params.get("_ascend_defer_mtp_tail_cache"):
             params["do_remote_prefill"] = False
+            if params.get("metaserver") and not params.get("do_virtual"):
+                # Keep the batch rendezvous without reserving a destination slot.
+                with self._metaserver_lock:
+                    self._cancelled_metaserver_requests.discard(request.request_id)
+                self._submit_metaserver_request(
+                    request_id=request.request_id,
+                    url=params["metaserver"],
+                    message=dict(
+                        request_id=get_external_request_id(request.request_id),
+                        do_remote_prefill=False,
+                        do_remote_decode=False,
+                        remote_num_external_tokens=0,
+                    ),
+                )
             return
         block_ids_by_group = SFAPDRD2HProducerScheduler._normalize_block_ids(blocks.get_block_ids())
         required_group = max(self.main_group_idx, self.indexer_group_idx)

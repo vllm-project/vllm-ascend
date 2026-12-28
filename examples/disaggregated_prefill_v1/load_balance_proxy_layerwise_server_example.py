@@ -1118,6 +1118,8 @@ async def dispatch_prefill_batch(
     expected_request_ids,
     params_by_request_id,
 ):
+    if all(params_by_request_id[rid].get("do_remote_decode") is False for rid in expected_request_ids):
+        return
     prefiller_score = proxy_state.calculate_prefill_scores(request_length)
     logger.debug("Request length: %s, Prefiller score: %s", request_length, prefiller_score)
     prefiller_idx = proxy_state.select_prefiller(prefiller_score)

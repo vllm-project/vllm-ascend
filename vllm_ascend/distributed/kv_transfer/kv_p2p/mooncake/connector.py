@@ -319,7 +319,6 @@ class MooncakePullConnector(MooncakeBaseConnector):
 class MooncakePushConnector(MooncakeBaseConnector):
     """Layerwise Push facade with role-specific initialization."""
 
-    requires_full_blocks_on_update_after_alloc = True
     supports_composite_kv_saves = True
 
     def __init__(
@@ -333,6 +332,8 @@ class MooncakePushConnector(MooncakeBaseConnector):
         transfer_config = vllm_config.kv_transfer_config
         assert transfer_config is not None
         self.is_producer = transfer_config.is_kv_producer
+        # A sibling pool's hit is visible to P, but cannot authorize a D receive.
+        self.requires_full_blocks_on_update_after_alloc = role == KVConnectorRole.SCHEDULER and self.is_producer
         if role == KVConnectorRole.SCHEDULER:
             self.connector_scheduler = MooncakePushConnectorScheduler(vllm_config, str(self.engine_id), kv_cache_config)
         elif role == KVConnectorRole.WORKER:
