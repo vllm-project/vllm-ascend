@@ -12,7 +12,6 @@ from vllm.platforms import current_platform
 from vllm_ascend.ops.rope_cache import rope_cache_extra_rows
 
 
-
 class RopeGlobalState:
     def __init__(self):
         self.full_rope_cache: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}

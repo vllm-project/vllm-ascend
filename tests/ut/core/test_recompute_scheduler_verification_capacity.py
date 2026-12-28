@@ -9,7 +9,6 @@ from tests.ut.core.test_dyntra_lb_scheduler import (
 from tests.ut.kv_offload.utils import create_model_runner_output, create_request
 from vllm_ascend.core.recompute_scheduler import RecomputeScheduler, RecomputeSchedulerConfig
 
-
 PUBLIC_LIMIT = 128
 VERIFICATION_CAPACITY = 134
 

@@ -15,10 +15,9 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from vllm.logger import init_logger
+from vllm.logger import logger
 from vllm.utils.math_utils import round_up
 
-logger = init_logger(__name__)
 
 def _decode_graph_is_full(config: Any) -> bool:
     from vllm.config import CUDAGraphMode
