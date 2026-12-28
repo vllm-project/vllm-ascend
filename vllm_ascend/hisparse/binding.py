@@ -20,6 +20,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_ascend.core.kv_cache_interface import AlignedKVCacheTensor, AscendSFAIndexerCacheSpec
+from vllm_ascend.hisparse import iter_hisparse_backends
 from vllm_ascend.hisparse.layout import HISPARSE_PAGE_TYPES, get_hisparse_layout
 
 # Ascend PA_BSND requires block_size >= 16 and divisible by 16.
@@ -178,12 +179,11 @@ def resolve_ascend_hisparse_specs(
 ) -> tuple[dict[str, KVCacheSpec], dict[str, Any]]:
     """Resolve HiSparse specs and apply Ascend indexer/packed-row alignment."""
     from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
-    from vllm_ascend.models.qwen4_exp.model_family import is_qwen4_target
 
-    if is_qwen4_target(getattr(vllm_config, "model_config", None)):
-        from vllm_ascend.models.qwen4_exp.hisparse_binding import plan_qsa_hisparse_specs
-
-        kv_cache_spec = plan_qsa_hisparse_specs(vllm_config, kv_cache_spec, attn_layers)
+    for backend in iter_hisparse_backends(attn_layers.values()):
+        plan = getattr(backend, "plan_hisparse_specs", None)
+        if plan is not None:
+            kv_cache_spec = plan(vllm_config, kv_cache_spec, attn_layers)
     layout = get_hisparse_layout(kv_cache_spec.values())
     c8_sources = {name: spec for name, spec in kv_cache_spec.items() if is_hisparse_c8_source_spec(spec)}
     resolved_specs, resolved_configs = layout.resolve_specs(

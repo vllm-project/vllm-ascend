@@ -10,6 +10,7 @@ from vllm_ascend.attention.context_parallel.generic_dcp import is_pooled_pcp_pro
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.mistral5 import NANO_ARCHITECTURES
+from vllm_ascend.models.qwen4_exp.hisparse_transfer import configure_qsa_hisparse_connector
 from vllm_ascend.utils import dsv4_skips_indexer_topk, get_dsv4_compress_ratio
 
 if TYPE_CHECKING:
@@ -310,3 +311,4 @@ def validate_model_constraints(vllm_config: VllmConfig, ascend_config: AscendCon
 def apply_model_overrides(vllm_config: VllmConfig) -> None:
     """Setup hook: apply model-specific config overrides after validation."""
     _configure_minimax_m3_a5_mixed_kv_cache(vllm_config)
+    configure_qsa_hisparse_connector(vllm_config)

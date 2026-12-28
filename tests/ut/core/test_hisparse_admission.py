@@ -33,7 +33,6 @@ from vllm_ascend.core.kv_cache_compat import get_group_layout, register_all_kvca
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import aligned_hisparse_allocation_config
 from vllm_ascend.hisparse.binding import prepare_hisparse_cache_views
-from vllm_ascend.hisparse.connector import HiSparseConnector
 from vllm_ascend.utils import vllm_version_is
 
 if vllm_version_is("0.35.0"):
@@ -405,7 +404,10 @@ def test_hisparse_slab_padding_is_idempotent():
 
 
 def _pull_scheduler(dtype, *, prefix):
+    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+
     from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import _HiSparseMooncakePullConnector
+    from vllm_ascend.models.qwen4_exp.hisparse_transfer import configure_qsa_hisparse_connector
 
     config, cache = _cache_configs(
         pool_connector="MooncakeConnectorV2",
@@ -415,10 +417,14 @@ def _pull_scheduler(dtype, *, prefix):
         qsa_dtype=dtype,
         prefix=prefix,
     )
+    configure_qsa_hisparse_connector(config)
     manager = _cache_manager(config, cache)
     child = deepcopy(config)
     child.kv_transfer_config = KVTransferConfig(**config.kv_transfer_config.kv_connector_extra_config["connectors"][0])
-    connector = HiSparseConnector(child, KVConnectorRole.SCHEDULER, cache)
+    connector_cls = KVConnectorFactory.get_connector_class(child.kv_transfer_config)
+    # MultiConnector uses the runtime class name as its cross-process stats key.
+    assert connector_cls.__name__ == child.kv_transfer_config.kv_connector
+    connector = connector_cls(child, KVConnectorRole.SCHEDULER, cache)
     pull = object.__new__(_HiSparseMooncakePullConnector)
     connector.configure_memfabric_pull([connector, pull], config, cache)
     connector.bind_kv_cache_manager(manager)

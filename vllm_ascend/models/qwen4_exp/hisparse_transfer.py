@@ -7,6 +7,7 @@ Platform validation runs before importing worker or operator modules.
 
 from __future__ import annotations
 
+from copy import copy
 from typing import TYPE_CHECKING
 
 from vllm_ascend.hisparse.transfer import uses_memfabric_pd
@@ -79,12 +80,30 @@ def qsa_options(vllm_config: VllmConfig) -> dict:
     return options[0]
 
 
-def uses_native_qsa(vllm_config: VllmConfig) -> bool:
-    """Only the native QSA child replaces the standard HiSparse scheduler and worker."""
+def configure_qsa_hisparse_connector(vllm_config: VllmConfig) -> None:
+    """Select the same native connector for the scheduler and workers, without changing global registration."""
     if not is_qwen4_target(getattr(vllm_config, "model_config", None)):
-        return False
+        return
     attention = getattr(vllm_config, "attention_config", None)
-    return (
-        getattr(attention, "hisparse_config", None) is not None
-        and qsa_options(vllm_config).get("qsa_resident_max_len") is not None
-    )
+    if (
+        getattr(attention, "hisparse_config", None) is None
+        or qsa_options(vllm_config).get("qsa_resident_max_len") is None
+    ):
+        return
+
+    # Core identifies the host pool by connector name. Override only its factory
+    # module on a private config, leaving other engines and explicit plugins alone.
+    transfer = copy(vllm_config.kv_transfer_config)
+    assert transfer is not None
+    module = f"{__package__}.hisparse_connector"
+    if transfer.kv_connector == "MultiConnector":
+        extra = transfer.kv_connector_extra_config
+        children = list(extra["connectors"])
+        # qsa_options validated the ordered HiSparse / MemFabric Pull pair.
+        if children[0].get("kv_connector_module_path") is not None:
+            return
+        children[0] = dict(children[0], kv_connector_module_path=module)
+        transfer.kv_connector_extra_config = dict(extra, connectors=children)
+    elif transfer.kv_connector_module_path is None:
+        transfer.kv_connector_module_path = module
+    vllm_config.kv_transfer_config = transfer

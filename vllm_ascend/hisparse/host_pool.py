@@ -25,9 +25,9 @@ import torch
 from vllm.logger import logger
 from vllm.triton_utils import triton
 
+from vllm_ascend.hisparse import iter_hisparse_backends
 from vllm_ascend.hisparse.transfer import memfabric_pd_options as memfabric_pd_options
 from vllm_ascend.hisparse.transfer import uses_memfabric_pd
-from vllm_ascend.models.qwen4_exp.model_family import is_qwen4_target
 
 if TYPE_CHECKING:
     from vllm.config import KVTransferConfig
@@ -468,12 +468,13 @@ class AscendHiSparseOffloadManager:
                 "auto" if allow_urma_fallback else "explicit",
                 size,
             )
-        elif not shared and pool is not None and is_qwen4_target(getattr(pool.vllm_config, "model_config", None)):
-            from vllm_ascend.models.qwen4_exp.hisparse_host import try_allocate_qsa_host
-
-            owner = try_allocate_qsa_host(pool, size)
-            if owner is not None:
-                registration = owner._hisparse_registration
+        elif not shared and pool is not None:
+            layers = pool.vllm_config.compilation_config.static_forward_context
+            for backend in iter_hisparse_backends(layers.values()):
+                allocate = getattr(backend, "try_allocate_hisparse_host", None)
+                if allocate is not None and (owner := allocate(pool, size)) is not None:
+                    registration = owner._hisparse_registration
+                    break
         if registration is None:
             region = MemFabricSharedHostRegion([size], group=group)
             self.shared_region = region if group is not None else None

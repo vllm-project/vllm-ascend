@@ -34,7 +34,9 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_MIN_SORT_BLOCK, MXF
 from .c8_formats import QSAKVCacheFormat, layer_kv_format, qsa_c8_row_width
 from .cache_config import qsa_cold_range, qsa_lru_groups, qsa_resident_max_len
 from .gbsa import GBSA_COMPRESS_RATIO, GBSA_RESIDUAL_TOKENS, qsa_gbsa_attention
+from .hisparse_binding import plan_qsa_hisparse_specs
 from .hisparse_c8 import attend_resolved_qsa_c8, attend_staged_qsa_c8, pack_qsa_c8_rows
+from .hisparse_host import try_allocate_qsa_host
 from .hisparse_resident import ResidentQsaBatch, run_resident
 from .lightning_indexer import QSAIndexerMetadataProtocol
 from .qsa import AscendQSABackend, AscendQwen4ExpQSAAttention, _store_qsa_cache_rows
@@ -122,6 +124,8 @@ class AscendQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
 
 class AscendQSAHiSparseBackend(AscendQSABackend):
     uses_qsa_page_major_kv_view = False
+    plan_hisparse_specs = staticmethod(plan_qsa_hisparse_specs)
+    try_allocate_hisparse_host = staticmethod(try_allocate_qsa_host)
 
     @staticmethod
     def get_builder_cls() -> type[AscendQSAHiSparseMetadataBuilder]:

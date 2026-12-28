@@ -18,17 +18,6 @@ def _has_pending_restore(coordinator, state) -> bool:
 class HiSparseConnector(CoreHiSparseConnector):
     worker_cls = AscendHiSparseConnectorWorker
 
-    def __new__(cls, vllm_config=None, role=None, kv_cache_config=None):
-        # The connector factory resolves this class by name, including inside MultiConnector.
-        if cls is HiSparseConnector and vllm_config is not None:
-            from vllm_ascend.models.qwen4_exp.hisparse_transfer import uses_native_qsa
-
-            if uses_native_qsa(vllm_config):
-                from vllm_ascend.models.qwen4_exp.hisparse_connector import QSAHiSparseConnector
-
-                return super().__new__(QSAHiSparseConnector)
-        return super().__new__(cls)
-
     def __init__(self, vllm_config, role, kv_cache_config):
         if role != KVConnectorRole.WORKER:
             super().__init__(vllm_config, role, kv_cache_config)

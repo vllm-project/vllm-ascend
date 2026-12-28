@@ -12,7 +12,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
 )
 from vllm.utils.math_utils import cdiv
 
-from vllm_ascend.hisparse.connector import HiSparseConnector
+from vllm_ascend.hisparse.connector import HiSparseConnector as AscendHiSparseConnector
 from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker
 
 from .cache_config import qsa_cold_range, qsa_resident_max_len, qsa_resident_packing
@@ -126,7 +126,9 @@ class QSAHiSparseConnectorWorker(AscendHiSparseConnectorWorker):
             restore_qsa_imports(self, metadata.qsa_imports, request_ids)
 
 
-class QSAHiSparseConnector(HiSparseConnector):
+# MultiConnector serializes statistics by class name and looks them up by
+# registry key. Use the public name even when selected via a model module.
+class HiSparseConnector(AscendHiSparseConnector):
     worker_cls = QSAHiSparseConnectorWorker
     _cold_range = (0, 0)
     direct_qsa_pull = False
