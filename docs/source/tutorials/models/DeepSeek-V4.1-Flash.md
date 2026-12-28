@@ -114,6 +114,11 @@ separate images.
 
 === "A3 series"
 
+    For the W4A8 1P1D examples in Sections 5.3 and 5.4, use a build that includes
+    [PR #28575](https://github.com/vllm-project/vllm-ascend/pull/28575) on both nodes.
+    Without this fix, converting grouped BF16 `wo_a` weights to NZ can cause the
+    first request to fail.
+
     An A3 server exposes 16 logical devices. Run this command on every A3
     server.
 
@@ -1305,7 +1310,7 @@ that includes that change to get the optimization with the same serving flags.
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
         --additional-config '{
             "enable_cpu_binding": true,
-            "weight_nz_mode": 1,
+            "weight_nz_mode": 2,
             "enable_fused_mc2": 3,
             "enable_flashcomm1": false,
             "multistream_overlap_shared_expert": false,
@@ -1405,7 +1410,7 @@ that includes that change to get the optimization with the same serving flags.
                 "enable_static_kernel": false
             },
             "enable_cpu_binding": true,
-            "weight_nz_mode": 1,
+            "weight_nz_mode": 2,
             "recompute_scheduler_enable": true,
             "enable_fused_mc2": 3
         }'
@@ -1541,8 +1546,8 @@ that includes that change to get the optimization with the same serving flags.
       Decode path while Prefill remains outside the captured graph.
     - Prefix caching is enabled only on Prefill. Decode disables it and enables
       `recompute_scheduler_enable` so Prefill can recompute unavailable KV cache.
-    - Both roles set `weight_nz_mode: 1` to enable NZ conversion only for
-      quantized weights. Continue to use the same W4A8 checkpoint on both roles.
+    - Both roles set `weight_nz_mode: 2` to enable NZ conversion for quantized
+      weights and supported BF16/FP16 weights. Use the same W4A8 checkpoint on both roles.
     - Prefill uses the following `--additional-config` options:
 
         - `enable_cpu_binding: true` enables Ascend-native CPU affinity for worker
@@ -2382,7 +2387,7 @@ Select the tab for the target hardware.
 
     Use the same W4A8 checkpoint as [Section 5.3](#53-1p1d-pd-disaggregated-deployment). This recipe uses
     Prefill DP4/PCP4/TP1 with EPLB, Decode DP16/TP1 with a 432-token budget and
-    72 sequences, and `weight_nz_mode: 1` on both roles. Both containers must
+    72 sequences, and `weight_nz_mode: 2` on both roles. Both containers must
     include `fastokens>=0.3.6`.
     The `AscendStoreConnector` child handles pool access. Check connector port allocations
     as described in the [KV transfer configuration guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#kv-transfer-config-common-parameters).
@@ -2590,7 +2595,7 @@ Select the tab for the target hardware.
         }' \
         --additional-config '{
             "enable_cpu_binding": true,
-            "weight_nz_mode": 1,
+            "weight_nz_mode": 2,
             "enable_fused_mc2": 3,
             "enable_flashcomm1": false,
             "multistream_overlap_shared_expert": false,
@@ -2741,7 +2746,7 @@ Select the tab for the target hardware.
                 "enable_static_kernel": false
             },
             "enable_cpu_binding": true,
-            "weight_nz_mode": 1,
+            "weight_nz_mode": 2,
             "recompute_scheduler_enable": true,
             "enable_fused_mc2": 3
         }'
