@@ -230,8 +230,10 @@ class AscendTextGatedResidual(GatedResidual):
             self._hc_small_nz_down = self._hc_small_nz_up = None
             return
         down, up = self._merged_textgr_down(), self._textgr_up
+        logical_rows = 260 if self.use_combine else 256
+        physical_rows = logical_rows + (getattr(self, "pad_size", 0) if self.use_combine else 0)
         if (
-            down.shape not in ((256, 8192), (260, 8192))
+            down.shape != (physical_rows, 8192)
             or up.shape != (8192, 256)
             or down.dtype != torch.bfloat16
             or up.dtype != down.dtype
@@ -251,7 +253,8 @@ class AscendTextGatedResidual(GatedResidual):
         import torch_npu
 
         # Keep checkpoint parameters and the upstream NZ path untouched.
-        padded = F.pad(down, (0, 0, 0, 288 - down.shape[0]))
+        down = down[:logical_rows]
+        padded = F.pad(down, (0, 0, 0, 288 - logical_rows))
         small_down = torch_npu.npu_format_cast(padded, ACL_FORMAT_FRACTAL_NZ)
         small_up = torch_npu.npu_format_cast(up, ACL_FORMAT_FRACTAL_NZ)
         refill_derived(self, "_hc_small_nz_down", small_down)
