@@ -227,19 +227,24 @@ class MembPullSendingThread(threading.Thread):
                 draft_kv_task.error = RuntimeError("MembPull send thread stopped before DSpark draft-KV transfer")
                 if draft_kv_task.completed is not None:
                     draft_kv_task.completed.set()
-            if self._dealers:
-                try:
-                    self._drain_read_replies(decoder)
-                except Exception as error:
-                    logger.warning("MembPull final read-reply drain failed: %s", error)
-                for dealer in self._dealers.values():
+            try:
+                if self._dealers:
                     try:
-                        dealer.close(linger=0)
+                        self._drain_read_replies(decoder)
                     except Exception as error:
-                        logger.warning("MembPull dealer close failed: %s", error)
-                self._dealers.clear()
-            # Always release the context, even if draining replies or closing a dealer failed.
-            self._persist_ctx.destroy(linger=0)
+                        logger.warning("MembPull final read-reply drain failed: %s", error)
+                    for dealer in self._dealers.values():
+                        try:
+                            dealer.close(linger=0)
+                        except Exception as error:
+                            logger.warning("MembPull dealer close failed: %s", error)
+                    self._dealers.clear()
+            finally:
+                # Always release the context, even if draining replies or closing a dealer raised BaseException.
+                try:
+                    self._persist_ctx.destroy(linger=0)
+                except Exception as error:
+                    logger.warning("MembPull ZMQ context destroy failed: %s", error)
 
     def stop(self, timeout: float = THREAD_SHUTDOWN_TIMEOUT_SECONDS) -> None:
         self._stopped = True
