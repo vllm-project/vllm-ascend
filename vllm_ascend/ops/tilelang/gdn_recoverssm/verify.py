@@ -318,7 +318,7 @@ _REPLAY_ROW_ALIGN = 264  # 264 * 4 = 1056 B (32B aligned, >= REPLAY_DIM=257)
 def _can_use_simd_verify(key: ChunkedVerifyKey) -> bool:
     ratio = key.hv // key.hk
     return (
-        ratio == 2
+        1 <= ratio <= MAX_GQA_RATIO
         and key.window >= 2
         and key.window <= _PROBE_CAPACITY
         and key.al_dtype == "float32"
@@ -390,9 +390,15 @@ def _make_simd_chunked_verify_jit() -> Any:
         total_tasks = rows * hk
         waves = (total_tasks + blocks - 1) // blocks
 
+        hv_f32_pad = ((hv + 7) // 8) * 8
+        hv_bf16_pad = ((hv + 15) // 16) * 16
+        hv_aligned = hv == hv_bf16_pad
+        odd_ratio = (ratio % _SUBCORES) != 0
+        max_heads_per_sid = (ratio + _SUBCORES - 1) // _SUBCORES
+
         with T.MixedKernel(blocks, sids=_SUBCORES) as (block, sid):
-            alog_ub = T.alloc_shared((hv,), "float32")
-            bias_ub = T.alloc_shared((hv,), "bfloat16")
+            alog_ub = T.alloc_shared((hv_f32_pad,), "float32")
+            bias_ub = T.alloc_shared((hv_bf16_pad,), "bfloat16")
             T.copy(A[0:hv], alog_ub[0:hv])
             T.copy(Bias[0:hv], bias_ub[0:hv])
 
@@ -421,8 +427,8 @@ def _make_simd_chunked_verify_jit() -> Any:
                 out_ub = T.alloc_shared((L, HEAD_DIM), "bfloat16")
                 replay_ub = T.alloc_shared((L, _REPLAY_ROW_ALIGN), "float32")
                 uw_ub = T.alloc_shared((L - 1, HEAD_DIM), "float32")
-                g_dma_ub = T.alloc_shared((L, hv), "bfloat16")
-                b_dma_ub = T.alloc_shared((L, hv), "bfloat16")
+                g_dma_ub = T.alloc_shared((L, hv_bf16_pad), "bfloat16")
+                b_dma_ub = T.alloc_shared((L, hv_bf16_pad), "bfloat16")
                 g_stg_ub = T.alloc_shared((128,), "bfloat16")
                 b_stg_ub = T.alloc_shared((128,), "bfloat16")
                 bias_stg_ub = T.alloc_shared((128,), "bfloat16")
@@ -484,35 +490,39 @@ def _make_simd_chunked_verify_jit() -> Any:
                 T.gemm(probes_l1, probes_l1, gram_l0c, transpose_B=True, clear_accum=True)
                 T.dual_copy(gram_l0c, gram_ub)
 
-                heads_per_sid = ratio // _SUBCORES
                 valid_page = active_task and page > 0 and page < pages
-                full_win = valid_page and (end - begin == L) and (begin + L <= nt)
+                span_len = end - begin
+                full_win = valid_page and (span_len == L) and (begin + L <= nt)
 
                 if valid_page:
-                    # Load shared G, B, and K once per (row, head) across heads_per_sid V-heads.
+                    # Load shared G, B, and K once per (row, head) across subcore V-heads.
                     if full_win:
-                        T.copy(G[begin : begin + L, 0:hv], g_dma_ub[0:L, 0:hv])
-                        T.copy(B[begin : begin + L, 0:hv], b_dma_ub[0:L, 0:hv])
+                        if hv_aligned:
+                            T.copy(G[begin : begin + L, 0:hv], g_dma_ub[0:L, 0:hv])
+                            T.copy(B[begin : begin + L, 0:hv], b_dma_ub[0:L, 0:hv])
+                        else:
+                            for t in T.serial(L):
+                                T.copy(G[begin + t, 0:hv], g_dma_ub[t, 0:hv])
+                                T.copy(B[begin + t, 0:hv], b_dma_ub[t, 0:hv])
                         T.copy(K[begin : begin + L, head, 0:HEAD_DIM], k_ub[0:L, 0:HEAD_DIM])
                     else:
-                        for t in range(L):
-                            if begin + t < end:
-                                tok = begin + t
-                                T.copy(G[tok, 0:hv], g_dma_ub[t, 0:hv])
-                                T.copy(B[tok, 0:hv], b_dma_ub[t, 0:hv])
-                                T.copy(K[tok, head, 0:HEAD_DIM], k_ub[t, 0:HEAD_DIM])
+                        for t in T.serial(span_len):
+                            tok = begin + t
+                            T.copy(G[tok, 0:hv], g_dma_ub[t, 0:hv])
+                            T.copy(B[tok, 0:hv], b_dma_ub[t, 0:hv])
+                            T.copy(K[tok, head, 0:HEAD_DIM], k_ub[t, 0:HEAD_DIM])
 
-                    for r_local in range(heads_per_sid):
-                        h_local = sid * heads_per_sid + r_local
+                    for r_local in range(max_heads_per_sid):
+                        h_raw = sid + _SUBCORES * r_local
+                        h_local = T.min(h_raw, ratio - 1) if odd_ratio else h_raw
                         h = head * ratio + h_local
                         h_off = h_local * HEAD_DIM
 
                         if full_win:
                             T.copy(V[begin : begin + L, h, 0:HEAD_DIM], v_ub[0:L, 0:HEAD_DIM])
                         else:
-                            for t in range(L):
-                                if begin + t < end:
-                                    T.copy(V[begin + t, h, 0:HEAD_DIM], v_ub[t, 0:HEAD_DIM])
+                            for t in T.serial(span_len):
+                                T.copy(V[begin + t, h, 0:HEAD_DIM], v_ub[t, 0:HEAD_DIM])
 
                         b_raw = bias_ub[h]
                         for t in range(L):
@@ -571,83 +581,91 @@ def _make_simd_chunked_verify_jit() -> Any:
                                 meta_ub[0, 32 + t] = meta_ub[0, 32 + t - 1] * d_t
 
                         for t in range(L):
-                            if begin + t < end:
-                                with T.SimdVF():
-                                    decay_v = T.simd.vld(meta_ub[0, t], dist="BRC_B32")
-                                    cum_v = T.simd.vld(meta_ub[0, 32 + t], dist="BRC_B32")
-                                    beta_v = T.simd.vld(meta_ub[1, t], dist="BRC_B32")
-                                    kinv_v = T.simd.vld(meta_ub[2, t], dist="BRC_B32")
-                                    qinv_v = T.simd.vld(meta_ub[3, t], dist="BRC_B32")
-                                    v_scale = T.simd.vdup(T.float32(scale), "float32")
+                            with T.SimdVF():
+                                decay_v = T.simd.vld(meta_ub[0, t], dist="BRC_B32")
+                                cum_v = T.simd.vld(meta_ub[0, 32 + t], dist="BRC_B32")
+                                beta_v = T.simd.vld(meta_ub[1, t], dist="BRC_B32")
+                                kinv_v = T.simd.vld(meta_ub[2, t], dist="BRC_B32")
+                                qinv_v = T.simd.vld(meta_ub[3, t], dist="BRC_B32")
+                                v_scale = T.simd.vdup(T.float32(scale), "float32")
 
-                                    pk_e, pk_o = T.simd.vdintlv(
-                                        T.simd.vld(projection_ub[t, h_off]),
-                                        T.simd.vld(projection_ub[t, h_off + 64]),
-                                    )
-                                    pq_e, pq_o = T.simd.vdintlv(
-                                        T.simd.vld(projection_ub[_PROBE_CAPACITY + t, h_off]),
-                                        T.simd.vld(projection_ub[_PROBE_CAPACITY + t, h_off + 64]),
-                                    )
-                                    acc = T.simd.alloc_local((4,), "float32")
-                                    acc[0] = T.simd.vmul(cum_v, pk_e)
-                                    acc[1] = T.simd.vmul(cum_v, pk_o)
-                                    acc[2] = T.simd.vmul(cum_v, pq_e)
-                                    acc[3] = T.simd.vmul(cum_v, pq_o)
+                                pk_e, pk_o = T.simd.vdintlv(
+                                    T.simd.vld(projection_ub[t, h_off]),
+                                    T.simd.vld(projection_ub[t, h_off + 64]),
+                                )
+                                pq_e, pq_o = T.simd.vdintlv(
+                                    T.simd.vld(projection_ub[_PROBE_CAPACITY + t, h_off]),
+                                    T.simd.vld(projection_ub[_PROBE_CAPACITY + t, h_off + 64]),
+                                )
+                                acc = T.simd.alloc_local((4,), "float32")
+                                acc[0] = T.simd.vmul(cum_v, pk_e)
+                                acc[1] = T.simd.vmul(cum_v, pk_o)
+                                acc[2] = T.simd.vmul(cum_v, pq_e)
+                                acc[3] = T.simd.vmul(cum_v, pq_o)
 
-                                    for j in range(t):
-                                        g_jt = T.simd.vld(gram_ub[j, t], dist="BRC_B32")
-                                        g_jq = T.simd.vld(gram_ub[j, _PROBE_CAPACITY + t], dist="BRC_B32")
-                                        uwe = T.simd.vmul(T.simd.vld(uw_ub[j, 0]), decay_v)
-                                        uwo = T.simd.vmul(T.simd.vld(uw_ub[j, 64]), decay_v)
-                                        T.simd.vsts(uw_ub[j, 0], uwe)
-                                        T.simd.vsts(uw_ub[j, 64], uwo)
-                                        acc[0] = T.simd.vadd(acc[0], T.simd.vmul(uwe, g_jt))
-                                        acc[1] = T.simd.vadd(acc[1], T.simd.vmul(uwo, g_jt))
-                                        acc[2] = T.simd.vadd(acc[2], T.simd.vmul(uwe, g_jq))
-                                        acc[3] = T.simd.vadd(acc[3], T.simd.vmul(uwo, g_jq))
+                                for j in range(t):
+                                    g_jt = T.simd.vld(gram_ub[j, t], dist="BRC_B32")
+                                    g_jq = T.simd.vld(gram_ub[j, _PROBE_CAPACITY + t], dist="BRC_B32")
+                                    uwe = T.simd.vmul(T.simd.vld(uw_ub[j, 0]), decay_v)
+                                    uwo = T.simd.vmul(T.simd.vld(uw_ub[j, 64]), decay_v)
+                                    T.simd.vsts(uw_ub[j, 0], uwe)
+                                    T.simd.vsts(uw_ub[j, 64], uwo)
+                                    acc[0] = T.simd.vadd(acc[0], T.simd.vmul(uwe, g_jt))
+                                    acc[1] = T.simd.vadd(acc[1], T.simd.vmul(uwo, g_jt))
+                                    acc[2] = T.simd.vadd(acc[2], T.simd.vmul(uwe, g_jq))
+                                    acc[3] = T.simd.vadd(acc[3], T.simd.vmul(uwo, g_jq))
 
-                                    v_pack = T.simd.vld(v_ub[t, 0])
-                                    v_e = T.simd.vcvt(v_pack, "float32", part=0)
-                                    v_o = T.simd.vcvt(v_pack, "float32", part=1)
+                                v_pack = T.simd.vld(v_ub[t, 0])
+                                v_e = T.simd.vcvt(v_pack, "float32", part=0)
+                                v_o = T.simd.vcvt(v_pack, "float32", part=1)
 
-                                    corr_e = T.simd.vmul(T.simd.vsub(v_e, T.simd.vmul(acc[0], kinv_v)), beta_v)
-                                    corr_o = T.simd.vmul(T.simd.vsub(v_o, T.simd.vmul(acc[1], kinv_v)), beta_v)
-                                    cur_uwe = T.simd.vmul(corr_e, kinv_v)
-                                    cur_uwo = T.simd.vmul(corr_o, kinv_v)
-                                    if t < L - 1:
-                                        T.simd.vsts(uw_ub[t, 0], cur_uwe)
-                                        T.simd.vsts(uw_ub[t, 64], cur_uwo)
+                                corr_e = T.simd.vmul(T.simd.vsub(v_e, T.simd.vmul(acc[0], kinv_v)), beta_v)
+                                corr_o = T.simd.vmul(T.simd.vsub(v_o, T.simd.vmul(acc[1], kinv_v)), beta_v)
+                                cur_uwe = T.simd.vmul(corr_e, kinv_v)
+                                cur_uwo = T.simd.vmul(corr_o, kinv_v)
+                                if t < L - 1:
+                                    T.simd.vsts(uw_ub[t, 0], cur_uwe)
+                                    T.simd.vsts(uw_ub[t, 64], cur_uwo)
 
-                                    g_tq = T.simd.vld(gram_ub[t, _PROBE_CAPACITY + t], dist="BRC_B32")
-                                    out_scale = T.simd.vmul(qinv_v, v_scale)
-                                    out_e = T.simd.vmul(T.simd.vadd(acc[2], T.simd.vmul(cur_uwe, g_tq)), out_scale)
-                                    out_o = T.simd.vmul(T.simd.vadd(acc[3], T.simd.vmul(cur_uwo, g_tq)), out_scale)
+                                g_tq = T.simd.vld(gram_ub[t, _PROBE_CAPACITY + t], dist="BRC_B32")
+                                out_scale = T.simd.vmul(qinv_v, v_scale)
+                                out_e = T.simd.vmul(T.simd.vadd(acc[2], T.simd.vmul(cur_uwe, g_tq)), out_scale)
+                                out_o = T.simd.vmul(T.simd.vadd(acc[3], T.simd.vmul(cur_uwo, g_tq)), out_scale)
 
-                                    o_eb = T.reinterpret("uint16x128", T.simd.vcvt(out_e, "bfloat16", part=0))
-                                    o_ob = T.reinterpret("uint16x128", T.simd.vcvt(out_o, "bfloat16", part=1))
-                                    T.simd.vsts(
-                                        out_ub[t, 0],
-                                        T.reinterpret("bfloat16x128", T.simd.vor(o_eb, o_ob)),  # codespell:ignore vor
-                                        dist="NORM_B16",
-                                    )
+                                o_eb = T.reinterpret("uint16x128", T.simd.vcvt(out_e, "bfloat16", part=0))
+                                o_ob = T.reinterpret("uint16x128", T.simd.vcvt(out_o, "bfloat16", part=1))
+                                T.simd.vsts(
+                                    out_ub[t, 0],
+                                    T.reinterpret("bfloat16x128", T.simd.vor(o_eb, o_ob)),  # codespell:ignore vor
+                                    dist="NORM_B16",
+                                )
 
-                                    c_lo, c_hi = T.simd.vintlv(corr_e, corr_o)
-                                    T.simd.vsts(replay_ub[t, 0], c_lo)
-                                    T.simd.vsts(replay_ub[t, 64], c_hi)
+                                c_lo, c_hi = T.simd.vintlv(corr_e, corr_o)
+                                T.simd.vsts(replay_ub[t, 0], c_lo)
+                                T.simd.vsts(replay_ub[t, 64], c_hi)
 
-                                    k_pack = T.simd.vld(k_ub[t, 0])
-                                    nk_e = T.simd.vmul(T.simd.vcvt(k_pack, "float32", part=0), kinv_v)
-                                    nk_o = T.simd.vmul(T.simd.vcvt(k_pack, "float32", part=1), kinv_v)
-                                    k_lo, k_hi = T.simd.vintlv(nk_e, nk_o)
-                                    T.simd.vsts(replay_ub[t, REPLAY_KEY_OFFSET], k_lo)
-                                    T.simd.vsts(replay_ub[t, REPLAY_KEY_OFFSET + 64], k_hi)
+                                k_pack = T.simd.vld(k_ub[t, 0])
+                                nk_e = T.simd.vmul(T.simd.vcvt(k_pack, "float32", part=0), kinv_v)
+                                nk_o = T.simd.vmul(T.simd.vcvt(k_pack, "float32", part=1), kinv_v)
+                                k_lo, k_hi = T.simd.vintlv(nk_e, nk_o)
+                                T.simd.vsts(replay_ub[t, REPLAY_KEY_OFFSET], k_lo)
+                                T.simd.vsts(replay_ub[t, REPLAY_KEY_OFFSET + 64], k_hi)
 
-                        if full_win:
-                            T.copy(out_ub[0:L, 0:HEAD_DIM], Out[begin : begin + L, h, 0:HEAD_DIM])
-                            T.copy(replay_ub[0:L, 0:REPLAY_DIM], R[page, h, 0:L, 0:REPLAY_DIM])
+                        if odd_ratio:
+                            if h_raw < ratio:
+                                if full_win:
+                                    T.copy(out_ub[0:L, 0:HEAD_DIM], Out[begin : begin + L, h, 0:HEAD_DIM])
+                                    T.copy(replay_ub[0:L, 0:REPLAY_DIM], R[page, h, 0:L, 0:REPLAY_DIM])
+                                else:
+                                    for t in T.serial(span_len):
+                                        T.copy(out_ub[t, 0:HEAD_DIM], Out[begin + t, h, 0:HEAD_DIM])
+                                        T.copy(replay_ub[t, 0:REPLAY_DIM], R[page, h, t, 0:REPLAY_DIM])
                         else:
-                            for t in range(L):
-                                if begin + t < end:
+                            if full_win:
+                                T.copy(out_ub[0:L, 0:HEAD_DIM], Out[begin : begin + L, h, 0:HEAD_DIM])
+                                T.copy(replay_ub[0:L, 0:REPLAY_DIM], R[page, h, 0:L, 0:REPLAY_DIM])
+                            else:
+                                for t in T.serial(span_len):
                                     T.copy(out_ub[t, 0:HEAD_DIM], Out[begin + t, h, 0:HEAD_DIM])
                                     T.copy(replay_ub[t, 0:REPLAY_DIM], R[page, h, t, 0:REPLAY_DIM])
                 elif active_task and begin < end:
@@ -655,10 +673,16 @@ def _make_simd_chunked_verify_jit() -> Any:
                         z = T.simd.vdup(T.float32(0.0), "float32")
                         zb = T.reinterpret("bfloat16x128", T.simd.vcvt(z, "bfloat16", part=0))
                         T.simd.vsts(out_ub[0, 0], zb, dist="NORM_B16")
-                    for r_local in range(heads_per_sid):
-                        h = head * ratio + sid * heads_per_sid + r_local
-                        for t in range(L):
-                            if begin + t < end:
+                    for r_local in range(max_heads_per_sid):
+                        h_raw = sid + _SUBCORES * r_local
+                        if odd_ratio:
+                            if h_raw < ratio:
+                                h = head * ratio + T.min(h_raw, ratio - 1)
+                                for t in T.serial(span_len):
+                                    T.copy(out_ub[0, 0:HEAD_DIM], Out[begin + t, h, 0:HEAD_DIM])
+                        else:
+                            h = head * ratio + h_raw
+                            for t in T.serial(span_len):
                                 T.copy(out_ub[0, 0:HEAD_DIM], Out[begin + t, h, 0:HEAD_DIM])
 
     return gdn_recoverssm_verify_chunked_simd
