@@ -8,6 +8,7 @@ from math import lcm
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
+import numpy.typing as npt
 import torch
 from vllm.distributed import get_dcp_group
 from vllm.utils.math_utils import cdiv
@@ -226,7 +227,7 @@ def qsa_gather_batches(common, config, metadata, page: int, ratio: int = 1) -> l
     for start, stop in groups:
         counts = pages[start:stop]
         bases = np.cumsum(counts) - counts
-        rows = np.repeat(np.arange(start, stop), counts)
+        rows: npt.NDArray[np.intp] = np.repeat(np.arange(start, stop), counts)
         col = np.arange(len(rows)) - np.repeat(bases, counts)
         # Padding can extend past allocated columns of the last local cycle.
         col[col >= used[rows]] = 0

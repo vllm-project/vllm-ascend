@@ -75,6 +75,7 @@ use_component_major_mla_pd_layout = ast_symbols(
     {"use_component_major_mla_pd_layout"},
     {
         "VllmConfig": object,
+        "Any": object,
         "AscendDeviceType": SimpleNamespace(A3="a3"),
         "get_ascend_device_type": lambda: "a3",
         "supports_component_major_mla_pd": supports_component_major_mla_pd,
@@ -114,6 +115,8 @@ def test_multi_connector_rejects_unsupported_a3_deployment(outside_scope):
         config.parallel_config.pipeline_parallel_size = 2
     assert supports_component_major_mla_pd(config)  # deployment changes do not change the connector ABI
     assert not use_component_major_mla_pd_layout(config)
+    draft = SimpleNamespace(use_pcp=False)
+    assert use_component_major_mla_pd_layout(config, impl=draft) is (outside_scope == "pcp")
 
 
 def common(lengths=(15, 7), prefixes=(0, 2, 3), capacity=8):
@@ -400,6 +403,7 @@ def test_a3_builder_normalizes_once_and_reuses_schedule_storage(monkeypatch, cau
         "FLASHMLA_V_DIM",
         "FLASHMLA_BLOCK_SIZE",
         "FlashMLACurrent",
+        "FlashMLADraftWindow",
         "FlashMLADecode",
         "FlashMLAMetadataBuilder",
         "FLASHMLA_NON_CAUSAL_MASK_MODE",
@@ -516,6 +520,7 @@ def test_a3_callers_forward_the_matching_output_mask(monkeypatch, path):
         used_q=torch.tensor([2], dtype=torch.int32),
         schedule=torch.zeros(32, dtype=torch.uint8),
         attn_mask=None,
+        draft_window=None,
         output_mask=torch.ones(2, dtype=torch.bool),
     )
     flash.current = SimpleNamespace(

@@ -129,6 +129,7 @@ class PoolABCase:
     # Drop the highest and lowest per-wave throughput before averaging; the
     # default keeps the aggregate of the last five waves.
     trim_perf_waves: bool = False
+    reset_pool_leg_local_cache: bool = False
 
 
 def _role_for(config: ExternalDPConfig, node_index: int) -> str:
@@ -208,7 +209,7 @@ def _leg_config(base: ExternalDPConfig, *, use_pool: bool) -> ExternalDPConfig:
         arguments = list(template.server_cmd_template)
         if not use_pool:
             arguments = _drop_store_connector(arguments)
-            # Only the prefiller serves local prefix hits; decode stays off in both legs.
+            # The control needs local prefill hits. Keep the configured decode policy.
             if node_index in prefiller_nodes:
                 arguments = [
                     "--enable-prefix-caching" if argument == "--no-enable-prefix-caching" else argument
@@ -257,8 +258,9 @@ class _ControlChannel:
 class _ControlServer:
     """Accept one control connection per non-driver node."""
 
-    def __init__(self, port: int, expected_clients: int = 1, timeout: int = READY_TIMEOUT_SECONDS):
+    def __init__(self, port: int, host: str, expected_clients: int = 1, timeout: int = READY_TIMEOUT_SECONDS):
         self.port = port
+        self.host = host
         self.expected_clients = expected_clients
         self.timeout = timeout
         self._listener: socket.socket | None = None
@@ -267,7 +269,9 @@ class _ControlServer:
     def __enter__(self) -> _ControlServer:
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listener.bind(("0.0.0.0", self.port))
+        # Bind the driver's own cluster address (the one followers dial)
+        # instead of all interfaces (CodeQL CWE-1327).
+        listener.bind((self.host, self.port))
         listener.listen(max(1, self.expected_clients))
         self._listener = listener
         deadline = time.monotonic() + float(self.timeout)
@@ -378,6 +382,7 @@ class _PDWatchClient:
     proxy_port: int
     served_model_name: str
     metrics_prefill: list[RankInfo]
+    reset_ranks: list[RankInfo]
 
     def _completion(self, prompt_ids: list[int], *, max_tokens: int, min_tokens: int = 1) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -415,6 +420,22 @@ class _PDWatchClient:
         with ThreadPoolExecutor(max_workers=max(1, len(prompts))) as executor:
             futures = [executor.submit(self._generate_one, prompt_ids, max_tokens) for prompt_ids in prompts]
             return [future.result() for future in futures]
+
+    def reset_prefix_cache(self, *, reset_running_requests: bool, reset_connector: bool) -> bool:
+        # The proxy aggregates HTTP status codes, but an engine can return
+        # HTTP 200 with success=false while cache blocks are still in use.
+        for rank in self.reset_ranks:
+            response = requests.post(
+                f"http://{rank.host}:{rank.port}/reset_prefix_cache",
+                params={
+                    "reset_running_requests": str(reset_running_requests).lower(),
+                    "reset_external": str(reset_connector).lower(),
+                },
+                timeout=30,
+            )
+            response.raise_for_status()
+            assert response.json()["success"], f"Local prefix-cache reset failed on {rank.host}:{rank.port}"
+        return True
 
     def get_metrics(self) -> dict[str, float]:
         totals = {name: 0.0 for name in POOL_METRICS}
@@ -544,6 +565,10 @@ def _driver_leg(
                         proxy_port=config.routing.proxy_port,
                         served_model_name=_served_model_name(config),
                         metrics_prefill=_http_prefill_ranks(ranks),
+                        # Reset decode on both legs, preserving B's local prefill hits.
+                        reset_ranks=[
+                            rank for rank in ranks if not rank.is_headless and (use_pool or rank.role == "decoder")
+                        ],
                     )
     finally:
         body_failed = sys.exc_info()[0] is not None
@@ -657,8 +682,9 @@ def run_pool_ab_case(config: ExternalDPConfig, case: PoolABCase) -> None:
     def accuracy(runner: Any) -> list[float]:
         outputs = runner.generate_greedy([prefix], max_tokens=case.accuracy_max_tokens)
         answer = extract_pool_answer(outputs[0][1])
-        assert answer == case.secret, answer
-        print(f"[kv_pool_acc] secret answer={answer}", flush=True)
+        if answer != case.secret:
+            raise AssertionError("KV pool answer does not match the planted secret")
+        print(f"[kv_pool_acc] secret answer_len={len(answer)}", flush=True)
         return [1.0]
 
     def hit(runner: Any) -> dict[str, Any]:
@@ -669,6 +695,7 @@ def run_pool_ab_case(config: ExternalDPConfig, case: PoolABCase) -> None:
             prompt_ids=prefix,
             # Prefill affinity pins every copy to one P rank, so hits do not scale.
             replicas=1,
+            reset_local_cache=case.reset_pool_leg_local_cache,
             lcm_block_size=case.lcm_block_size,
             # Spec-decode models expose fewer trailing blocks, so gate the floor.
             min_hit_tokens=(
@@ -682,7 +709,11 @@ def run_pool_ab_case(config: ExternalDPConfig, case: PoolABCase) -> None:
         summary["hit_outputs"] = summary["hit_outputs"][:1]
         return summary
 
-    with _ControlServer(case.control_port, expected_clients=config.num_nodes - 1) as control:
+    with _ControlServer(
+        case.control_port,
+        host=config.cluster_ips[node_index],
+        expected_clients=config.num_nodes - 1,
+    ) as control:
 
         def build_leg(use_pool: bool, case_name: str):
             return _driver_leg(
@@ -707,6 +738,8 @@ def run_pool_ab_case(config: ExternalDPConfig, case: PoolABCase) -> None:
             perf_prompt_tokens=case.perf_prompt_tokens or case.prompt_tokens,
             perf_shared_tokens=case.perf_shared_tokens,
             perf_seed_block_tokens=case.perf_seed_block_tokens,
+            perf_reset_local=case.reset_pool_leg_local_cache,
+            reset_control_local=case.reset_pool_leg_local_cache,
             perf_assert_equal_hits=case.perf_shared_tokens is not None,
             trim_perf_waves=case.trim_perf_waves,
         )

@@ -317,6 +317,46 @@ def test_a_layer_of_another_expert_layout_gets_its_own_receive_buffers():
     assert communicator._destination_cast_kwargs(packed[0][1]) == packed_spec.cast_kwargs()
 
 
+@pytest.mark.parametrize("fmt", [0, 30, ACL_FORMAT_FRACTAL_NZ])
+@pytest.mark.parametrize(
+    "make_weight, matches_nd",
+    [
+        pytest.param(lambda w: w, True, id="flat"),
+        pytest.param(lambda w: w[:2], True, id="prefix"),
+        pytest.param(lambda w: w[1:], False, id="nonzero-offset"),
+        pytest.param(lambda w: w.view(3, 2, 4), False, id="3d"),
+        pytest.param(lambda w: w.t(), False, id="noncontiguous"),
+    ],
+)
+def test_flat_expert_receive_buffer_format(monkeypatch, fmt, make_weight, matches_nd):
+    weight = make_weight(torch.empty(3, 8, dtype=torch.uint8))
+    buffer = [torch.empty_like(weight)]
+    assert buffer[0].stride() == weight.stride()
+    monkeypatch.setattr(torch.Tensor, "device", MagicMock(type="npu"))
+    monkeypatch.setattr(
+        torch_npu, "get_npu_format", lambda t: ACL_FORMAT_FRACTAL_ND if t is buffer[0] else fmt, raising=False
+    )
+    if not matches_nd or fmt == ACL_FORMAT_FRACTAL_NZ:
+        with pytest.raises(ValueError, match="does not match the expert layout"):
+            eplb_communicator._group_receive_buffers(buffer, [[weight]])
+    else:
+        layers, _ = eplb_communicator._group_receive_buffers(buffer, [[weight]])
+        assert layers[0] is buffer
+
+
+def test_flat_expert_lists_reuse_nd_buffer(monkeypatch):
+    weights = EplbExpertTensorList([torch.empty(2, 8) for _ in range(2)])
+    dense_weights = EplbExpertTensorList([torch.empty_like(t) for t in weights])
+    buffer = [EplbExpertTensorList([torch.empty_like(t) for t in weights])]
+    formats = {id(t): 30 for t in weights}
+    monkeypatch.setattr(torch.Tensor, "device", MagicMock(type="npu"))
+    monkeypatch.setattr(torch_npu, "get_npu_format", lambda t: formats.get(id(t), ACL_FORMAT_FRACTAL_ND), raising=False)
+
+    layers, groups = eplb_communicator._group_receive_buffers(buffer, [[weights], [dense_weights]])
+    assert len(groups) == 1
+    assert layers[0] is layers[1] is buffer
+
+
 def test_a_receive_buffer_whose_layout_differs_from_layer_zero_is_rejected():
     """A buffer that does not describe layer 0 must be refused at registration."""
     packed_layer = [

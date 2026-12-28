@@ -13,9 +13,10 @@ from vllm_ascend.models.qwen4_exp.c8_formats import (
     INT8_C8_SCALE_MIN,
     qsa_int8_c8_indexer_cache_views,
 )
+from vllm_ascend.ops.triton.qwen4_exp.c8_utils import round_c8_symmetric
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
     GBSA_PAGE_SIZE,
-    MXFP8_GROUP_SIZE,
+    MX_GROUP_SIZE,
     MXFP8_HEAD_DIM,
     resolve_qsa_kv_layout,
 )
@@ -29,7 +30,7 @@ _FUSED_COMPRESS_RATIO = 4
 _COMPRESS_BLOCK_M = 16
 _FUSED_MROPE_SECTIONS = (11, 11, 10)
 _E4M3_MAX = 448.0
-_MXFP8_K_SCALES_PER_HEAD = MXFP8_HEAD_DIM // MXFP8_GROUP_SIZE
+_MXFP8_K_SCALES_PER_HEAD = MXFP8_HEAD_DIM // MX_GROUP_SIZE
 
 # Each index head contributes one independent row. Small tiles limit padding
 # on short decode batches, while larger tiles reduce program count on prefill.
@@ -373,7 +374,7 @@ def _compress_qsa_groups_kernel(
         if FUSE_C8_STORE:
             values_f32 = values.to(tl.float32)
             scale = tl.maximum(tl.div_rn(tl.max(tl.abs(values_f32), 0), C8_QMAX), C8_SMIN)
-            quantized = tl.extra.cann.libdevice.nearbyint(tl.div_rn(values_f32, scale))
+            quantized = round_c8_symmetric(values_f32, scale)
             quantized = tl.minimum(tl.maximum(quantized, -C8_QMAX), C8_QMAX).to(tl.int8)
             tl.store(destination, quantized, mask=valid_slot & (dims < HEAD_DIM))
             tl.store(
@@ -439,6 +440,8 @@ def pack_qsa_group_indices_npu(
         raise ValueError("QSA fused K/V stores require key, value, both caches and slot_mapping together")
     if not block_indices.shape[0] and not fused_kv:
         return out
+    query_positions = query_positions.contiguous()
+    token_to_req = token_to_req.contiguous()
     if fused_kv:
         assert key is not None and value is not None
         assert key_cache is not None and value_cache is not None and slot_mapping is not None
@@ -792,9 +795,9 @@ def qsa_compress_groups_with_ratio(
         compressor_state_cache,
         rope_cache,
         compressor_state_block_table,
-        token_to_req,
-        query_start_loc,
-        logical_positions,
+        token_to_req.contiguous(),
+        query_start_loc.contiguous(),
+        logical_positions.contiguous(),
         compressed_slots,
         source_row_map_arg,
         pooled,
@@ -896,6 +899,7 @@ def _pack_qsa_group_indices_and_store_kv_kernel(
 ) -> None:
     row = tl.program_id(0)
     columns = tl.arange(0, BLOCK_SIZE)
+    # A fused launch spans both worklists. Mask selection rows independently of cache writes.
     selection_row = row < rows
     query_position = tl.load(query_positions_ptr + row, mask=selection_row, other=0)
     request = tl.load(token_to_req_ptr + row, mask=selection_row, other=-1)
@@ -1793,6 +1797,7 @@ def _store_qsa_mxfp8_kv_kernel(
     capacity: tl.constexpr,
     K_PAGE: tl.constexpr,
     V_PAGE: tl.constexpr,
+    SCALE_PAGE: tl.constexpr,
     HEADS: tl.constexpr,
     HND: tl.constexpr,
     PAGE_SIZE: tl.constexpr = GBSA_PAGE_SIZE,
@@ -1814,7 +1819,7 @@ def _store_qsa_mxfp8_kv_kernel(
     tl.store(key_cache + page * K_PAGE + offset + dims, tl.load(key + src, valid, 0), valid)
     tl.store(value_cache + page * V_PAGE + offset + dims, tl.load(value + src, valid, 0), valid)
     scales = tl.load(scale + row * K_SCALES_PER_HEAD + scale_dims, valid, 0)
-    tl.store(scale_cache + (page * PAGE_SIZE * HEADS + index) * K_SCALES_PER_HEAD + scale_dims, scales, valid)
+    tl.store(scale_cache + page * SCALE_PAGE + index * K_SCALES_PER_HEAD + scale_dims, scales, valid)
 
 
 def store_qsa_mxfp8_kv(
@@ -1837,14 +1842,14 @@ def store_qsa_mxfp8_kv(
         or scale.shape != (key.shape[0], heads, _MXFP8_K_SCALES_PER_HEAD)
         or key_cache.ndim != 4
         or key_cache.shape[-1] != MXFP8_HEAD_DIM
-        or any(not t[:1].is_contiguous() for t in (key_cache, value_cache))
+        or any(not t[:1].is_contiguous() for t in (key_cache, value_cache, scale_cache))
         or value_cache.shape != key_cache.shape
         or scale_cache.shape != (*key_cache.shape[:3], _MXFP8_K_SCALES_PER_HEAD)
-        or not all(t.is_contiguous() for t in (key, value, scale, scale_cache))
+        or not all(t.is_contiguous() for t in (key, value, scale))
     ):
         raise ValueError(
             f"QSA MXFP8 requires D{MXFP8_HEAD_DIM} KV heads, "
-            f"packed {GBSA_PAGE_SIZE}-token pages and contiguous K scales"
+            f"packed {GBSA_PAGE_SIZE}-token pages and page-contiguous K scales"
         )
     slots = slots.reshape(-1).contiguous()
     updates = min(slots.numel(), key.shape[0])
@@ -1860,6 +1865,7 @@ def store_qsa_mxfp8_kv(
             key_cache.shape[0] * GBSA_PAGE_SIZE,
             key_cache.stride(0),
             value_cache.stride(0),
+            scale_cache.stride(0),
             heads,
             layout == "PA_BNBD",
             num_warps=1,

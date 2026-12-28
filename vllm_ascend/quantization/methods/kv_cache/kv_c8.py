@@ -32,6 +32,15 @@ def _fa_quant_weight_loader(param: torch.Tensor, loaded_weight: torch.Tensor):
 class AscendFAQuantAttentionMethod:
     def __init__(self):
         vllm_config = get_current_vllm_config()
+        # Only the legacy INT8 C8 path is being retired. The FP8 branch uses
+        # QuantFlashMLA (tiling-sinking operators) and is still supported, e.g.
+        # by Kimi DSpark C8 drafts.
+        if vllm_config.cache_config.cache_dtype == "int8":
+            logger.warning_once(
+                "Legacy MLA INT8 C8 (FAKQuant) KV cache quantization is deprecated and will be "
+                "removed in the next vLLM Ascend release, as vLLM main no longer maintains the "
+                "DeepSeek V3/R1 series models. The FP8 QuantFlashMLA path is not affected."
+            )
         config = vllm_config.model_config.hf_config
         self.kv_lora_rank = getattr(config, "kv_lora_rank", 0)
         self.qk_rope_head_dim = getattr(config, "qk_rope_head_dim", 0)
@@ -109,6 +118,11 @@ class AscendC8KVCacheAttentionMethod(AscendAttentionScheme):
     """C8 INT8 KV cache quantization for dense-attention models (e.g. Qwen3)."""
 
     def __init__(self, quant_description: dict, prefix: str):
+        logger.warning_once(
+            "GQA INT8 C8 pseudo-quantization is deprecated and will be removed in the next "
+            "vLLM Ascend release. Please migrate to the A8C8 INT8 full quantization path "
+            "(QK_INT8_DYNAMIC_V_INT8 / QFA INT8 KV cache)."
+        )
         self.quant_description = quant_description
         self.prefix = prefix
         vllm_config = get_current_vllm_config()

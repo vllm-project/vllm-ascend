@@ -15,6 +15,8 @@ import msgspec
 import numpy as np
 import pytest
 import torch
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, MambaManager, SlidingWindowManager
+from vllm.v1.kv_cache_interface import AttentionSpec
 from zmq.constants import SocketOption, SocketType
 from zmq.sugar.context import Context
 
@@ -34,7 +36,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
 )
 from vllm_ascend.models.deepseek_v4 import cache_reuse
 
-from .helpers import make_sliding_spec
+from .helpers import make_attention_spec, make_group, make_mamba_spec
 
 
 class Event:
@@ -171,9 +173,7 @@ def wait_for_completions(worker):
 
 @pytest.fixture
 def worker(monkeypatch, request):
-    spec = Mock(spec=push_worker.FullAttentionSpec)
-    spec.sliding_window = None
-    spec.is_circular = False
+    spec = Mock(spec=AttentionSpec, dcp_sharded=True)
     config = SimpleNamespace(
         speculative_config=None,
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="test")),
@@ -221,6 +221,11 @@ def worker(monkeypatch, request):
                 dcp_sharded=[True] * 3,
             )
         self.kv_cache_specs = [spec]
+        self.kv_cache_config = SimpleNamespace(
+            kv_cache_groups=[
+                make_group(make_attention_spec(4)) for _ in range(max(self.transfer_metadata.group_indices) + 1)
+            ]
+        )
         self.layer_name_to_spec_index = {name: 0 for name in self.transfer_metadata.layer_names}
         self.engine = SimpleNamespace(batch_transfer_sync_write=Mock(return_value=0))
 
@@ -358,11 +363,9 @@ def test_partial_block_waits_for_later_chunk(worker):
 
 @pytest.mark.parametrize("trimmed", [False, True])
 def test_swa_is_final_chunk_only_and_pcp_replicated(worker, trimmed):
-    spec = Mock(spec=push_worker.SlidingWindowSpec)
-    spec.sliding_window = 4
-    spec.num_retained_tokens = 3
-    spec.is_circular = False
+    spec = make_attention_spec(4)
     worker.kv_cache_specs = [spec]
+    worker.kv_cache_config.kv_cache_groups[0] = make_group(spec, SlidingWindowManager.config(sliding_window=4))
     worker.pcp_size = 2
     assert worker._compute_transfer_partition("model.layers.0.attn", remote_metadata(), (0, 0, 0)) == (0, 0, 2)
     worker.pcp_rank = 1
@@ -385,6 +388,122 @@ def test_swa_is_final_chunk_only_and_pcp_replicated(worker, trimmed):
     worker.wait_for_save()
     wait_for_completions(worker)
     assert worker.engine.batch_transfer_sync_write.call_args.args[1:] == ([1064], [10352], [32])
+
+
+@pytest.mark.parametrize(
+    "p_tp,p_pcp,p_dcp,d_dcp", [(1, 2, 1, 1), (1, 2, 2, 1), (2, 2, 2, 1), (1, 4, 4, 1), (1, 2, 2, 4), (1, 2, 1, 2)]
+)
+def test_gqa_push_covers_each_destination_head_and_block_once(worker, p_tp, p_pcp, p_dcp, d_dcp):
+    # Two global KV heads, one per Decode TP rank. Give each Prefill shard
+    # a distinct block table so a wrong source stripe cannot pass by count.
+    layer = "model.layers.0.attn"
+    worker.tp_size, worker.pcp_size, worker.dcp_size = p_tp, p_pcp, p_dcp
+    worker.kv_cache_specs[0].dcp_sharded = p_dcp > 1
+    worker.transfer_metadata.block_shapes[0][0] = (2 // p_tp, 4, 2)
+    remote = replace(remote_metadata(pcp_size=d_dcp, tp_size=2, heads=1), dcp_size=d_dcp)
+    remote.metadata_by_pp_rank[0].layer_dcp_sizes[0] = d_dcp
+    remote_blocks = tuple(range(11, 11 + 8 // d_dcp))
+    for head in range(2):
+        for d_rank in range(d_dcp):
+            rank = (0, d_rank, head)
+            params = dict(destination_message(rank), block_ids=(remote_blocks,), num_external_tokens=32)
+            meta = source_meta(scheduled=32, prompt=32, target=params).push_send_requests["p-request"]
+            writes: list[tuple[int, int]] = []
+            for tp in range(p_tp):
+                worker.tp_rank = tp
+                for pcp in range(p_pcp):
+                    worker.pcp_rank, worker.dcp_rank = pcp, pcp % p_dcp
+                    part = worker._compute_transfer_partition(layer, remote, rank)
+                    if part is None:
+                        continue
+                    assert part == (head % (2 // p_tp), 0, 1)
+                    assert tp == head // (2 // p_tp)
+                    blocks = tuple(range(1 + pcp, 9, p_dcp))
+                    state = push_worker.SendReqInfo("p-request", metadata=replace(meta, local_block_ids=(blocks,)))
+                    state.available_layers[layer] = (32, Event())
+                    dest = push_worker.RemoteReqInfo(params, metadata_future=None)
+                    req, _ = worker._build_layer_transfer_request("d-request", state, dest, layer, remote)
+                    writes.extend(zip(req.local_block_ids.tolist(), req.remote_block_ids.tolist(), strict=True))
+            assert sorted(writes) == [(i + 1, 11 + i // d_dcp) for i in range(d_rank, 8, d_dcp)]
+
+
+@pytest.mark.parametrize("p_dcp,d_dcp", [(2, 1), (1, 2)])
+def test_push_rejects_sharded_sliding_window_on_either_peer(worker, p_dcp, d_dcp):
+    worker.pcp_size = 2
+    worker.dcp_size = p_dcp
+    spec = replace(make_attention_spec(4), dcp_sharded=p_dcp > 1)
+    worker.kv_cache_specs = [spec]
+    worker.kv_cache_config.kv_cache_groups[0] = make_group(spec, SlidingWindowManager.config(sliding_window=4))
+    remote = replace(remote_metadata(pcp_size=d_dcp, tp_size=2, heads=1), dcp_size=d_dcp)
+    remote.metadata_by_pp_rank[0].layer_dcp_sizes[0] = d_dcp
+
+    with pytest.raises(ValueError, match="sliding-window"):
+        worker._compute_transfer_partition("model.layers.0.attn", remote, (0, 0, 0))
+
+
+@pytest.mark.parametrize("prefix", [0, 4])
+def test_gqa_push_replicated_heads_build_each_destination_block_once(worker, prefix):
+    # P TP ranks (0, 1) and (2, 3) each replicate one KV head. Within each
+    # TP rank, the two PCP ranks own alternating four-token blocks.
+    layer = "model.layers.0.attn"
+    worker.tp_size = 4
+    worker.pcp_size = worker.dcp_size = 2
+    worker.kv_cache_specs[0].dcp_sharded = True
+    worker.transfer_metadata.block_shapes[0][0] = (1, 4, 2)
+    remote = remote_metadata(tp_size=2, heads=1)
+    meta = source_meta(prompt=32).push_send_requests["p-request"]
+
+    for head in range(2):
+        rank = (0, 0, head)
+        writes: list[tuple[int, int]] = []
+        for tp in range(4):
+            worker.tp_rank = tp
+            for pcp in range(2):
+                worker.pcp_rank = worker.dcp_rank = pcp
+                part = worker._compute_transfer_partition(layer, remote, rank)
+                if part is None:
+                    continue
+                assert tp // 2 == head
+                assert part == (0, 0, 1)
+                blocks = tuple(range(1 + pcp, 9, 2))
+                state = push_worker.SendReqInfo("p-request", metadata=replace(meta, local_block_ids=(blocks,)))
+                dest = push_worker.RemoteReqInfo(
+                    dict(
+                        block_ids=(tuple(range(11, 19)),),
+                        consumer_rank=rank,
+                        num_computed_tokens=prefix,
+                        num_external_tokens=32 - prefix,
+                    ),
+                    metadata_future=None,
+                )
+                # The first chunk ends inside a block. Defer that block to the final chunk.
+                for end in (15, 32):
+                    state.available_layers[layer] = (end, Event())
+                    req, _ = worker._build_layer_transfer_request("d-request", state, dest, layer, remote)
+                    assert req.end_token == (12 if end == 15 else 32)
+                    writes.extend(zip(req.local_block_ids.tolist(), req.remote_block_ids.tolist(), strict=True))
+                    dest.sent_tokens[layer] = req.end_token
+        assert sorted(writes) == [(i + 1, i + 11) for i in range(prefix // 4, 8)]
+
+
+@pytest.mark.parametrize("p_dcp,d_dcp", [(4, 1), (1, 4)])
+def test_gqa_push_rejects_dcp_spanning_tp(worker, p_dcp, d_dcp):
+    worker.pcp_size = worker.tp_size = 2
+    worker.dcp_size = p_dcp
+    worker.kv_cache_specs[0].dcp_sharded = True
+    remote = replace(remote_metadata(pcp_size=2, tp_size=2), dcp_size=d_dcp)
+    remote.metadata_by_pp_rank[0].layer_dcp_sizes[0] = d_dcp
+    with pytest.raises(ValueError, match="PCP axis"):
+        worker._compute_transfer_partition("model.layers.0.attn", remote, (0, 0, 0))
+
+
+def test_gqa_push_rejects_misaligned_pcp_and_dcp_ranks(worker):
+    worker.pcp_size = worker.dcp_size = 2
+    worker.pcp_rank = 1
+    worker.dcp_rank = 0
+    worker.kv_cache_specs[0].dcp_sharded = True
+    with pytest.raises(ValueError, match="rank order"):
+        worker._compute_transfer_partition("model.layers.0.attn", remote_metadata(), (0, 0, 0))
 
 
 def test_tp_head_slices_and_replicas(worker, monkeypatch):
@@ -744,7 +863,7 @@ def test_done_batch_does_not_wait_for_unrelated_writes(worker, write_error):
 
 
 def test_circular_waits_for_final_chunk(worker):
-    worker.kv_cache_specs = [SimpleNamespace(is_circular=True, sliding_window=None)]
+    worker.kv_cache_config.kv_cache_groups[0] = make_group(make_attention_spec(4), CircularBufferManager.config())
     message = destination_message()
     message["block_ids"] = [[10]]
     first = source_meta(target=message)
@@ -938,12 +1057,11 @@ def test_mamba_final_chunk_merges_pcp_conv_projections_and_state(worker, monkeyp
     monkeypatch.setattr(
         base_worker, "torch", SimpleNamespace(tensor=lambda *args, **kwargs: SimpleNamespace(element_size=lambda: 1))
     )
+    worker.kv_cache_config.kv_cache_groups[0] = make_group(make_mamba_spec(4), MambaManager.config())
     spec = Mock(spec=push_worker.MambaSpec)
     spec.tp_replicated = False
     spec.mamba_type = backends.GDN_ATTN
     spec.dtypes = ("byte", "byte")
-    spec.sliding_window = None
-    spec.is_circular = False
     worker.kv_cache_specs = [spec]
     worker.pcp_size = 2
     worker.pcp_rank = 1
@@ -1150,8 +1268,7 @@ def test_draft_namespace_does_not_share_target_readiness(worker, monkeypatch, dr
 def test_shared_layer_event_preserves_final_chunk_only_state(worker, monkeypatch):
     monkeypatch.setattr(worker, "_get_remote_metadata", lambda message: multi_cache_remote(worker))
     attention, circular, _ = worker.transfer_metadata.layer_names
-    worker.kv_cache_specs.append(SimpleNamespace(is_circular=True, sliding_window=None))
-    worker.layer_name_to_spec_index[circular] = 1
+    worker.kv_cache_config.kv_cache_groups[1] = make_group(make_attention_spec(4), CircularBufferManager.config())
     message = destination_message()
     message["block_ids"] = [[20], [10, 11]]
     meta = MooncakeConnectorMetadata()
@@ -1596,10 +1713,11 @@ def test_busy_engine_does_not_block_another_engine(worker, monkeypatch):
 @pytest.mark.parametrize("mode", ["heads", "whole", "empty", "mismatch"])
 def test_layer_transfer_vector_addresses(mode):
     worker = push_worker.MooncakePushConnectorWorker.__new__(push_worker.MooncakePushConnectorWorker)
+    worker.kv_cache_config = SimpleNamespace(kv_cache_groups=[make_group(make_attention_spec(4))])
     name = "model.layers.0.attn"
     worker._layer_indices = {name: 0}
     worker.layer_name_to_spec_index = {name: 0}
-    spec_type = push_worker.MLAAttentionSpec if mode == "whole" else push_worker.FullAttentionSpec
+    spec_type = push_worker.MLAAttentionSpec if mode == "whole" else AttentionSpec
     worker.kv_cache_specs = [Mock(spec=spec_type, is_circular=False)]
     worker.transfer_metadata = replace(
         descriptor(),
@@ -1669,9 +1787,8 @@ def test_qsa_compressed_push_request_accepts_prefill_only_pcp(
     worker.dcp_rank = 0
     worker._layer_indices = {layer_name: 0}
     worker.layer_name_to_spec_index = {layer_name: 0}
-    worker.kv_cache_specs = [
-        Mock(spec=push_worker.FullAttentionSpec, sliding_window=None, is_circular=False, dcp_sharded=False)
-    ]
+    worker.kv_cache_specs = [make_attention_spec(manager_block_size)]
+    worker.kv_cache_config = SimpleNamespace(kv_cache_groups=[make_group(worker.kv_cache_specs[0])])
     worker.transfer_metadata = replace(
         descriptor(layer_name),
         block_size=manager_block_size,
@@ -1794,6 +1911,7 @@ def test_mamba_layer_transfer_uses_write_arrays(worker, monkeypatch):
     monkeypatch.setattr(
         base_worker, "torch", SimpleNamespace(tensor=lambda *args, **kwargs: SimpleNamespace(element_size=lambda: 1))
     )
+    worker.kv_cache_config.kv_cache_groups[0] = make_group(make_mamba_spec(4), MambaManager.config())
     spec = Mock(spec=push_worker.MambaSpec)
     spec.tp_replicated = False
     spec.mamba_type = backends.GDN_ATTN
@@ -2064,9 +2182,7 @@ def test_push_block_mapping_tracks_layer_progress_and_metadata(worker, monkeypat
     assert unsharded is next_step
 
 
-@pytest.mark.parametrize(
-    "spec_type", [push_worker.SlidingWindowSpec, push_worker.SlidingWindowMLASpec, AscendSlidingWindowMLASpec]
-)
+@pytest.mark.parametrize("spec_type", [AttentionSpec, push_worker.SlidingWindowMLASpec, AscendSlidingWindowMLASpec])
 @pytest.mark.parametrize("extra", [0, 15])
 @pytest.mark.parametrize("scale", [1, 4])
 @pytest.mark.parametrize("p_dcp,d_dcp", [(1, 1), (2, 4)])
@@ -2083,11 +2199,15 @@ def test_swa_suffix_alignment_matches_full_tables(
         num_kv_heads=1,
         head_size=2,
         dtype=torch.float16,
-        sliding_window=window,
-        extra_retained_tokens=extra,
         dcp_sharded=False,
+        **({} if spec_type is AttentionSpec else {"sliding_window": 1}),
     )
-    worker.kv_cache_specs = [spec]
+    policy = SlidingWindowManager.config(sliding_window=window, extra_retained_tokens=extra)
+    worker.kv_cache_config.kv_cache_groups = [
+        make_group(spec, policy),
+        make_group(spec, SlidingWindowManager.config(sliding_window=1)),
+    ]
+    worker.kv_cache_specs = [spec, spec]
     worker.tp_size = worker.dcp_size = p_dcp
     worker.transfer_metadata.layer_block_sizes[:] = [page_size]
     worker.transfer_metadata.block_size_scales[:] = [[scale]]
@@ -2096,12 +2216,12 @@ def test_swa_suffix_alignment_matches_full_tables(
     remote.metadata_by_pp_rank[0].block_size_scales[:] = [[scale]]
     remote.metadata_by_pp_rank[0].dcp_sharded[:] = [False]
     shorter_layer = "model.layers.1.attn"
-    worker.kv_cache_specs.append(replace(spec, sliding_window=1, extra_retained_tokens=0))
     worker.layer_name_to_spec_index[shorter_layer] = 1
     worker._layer_indices[shorter_layer] = 1
     for descriptor in (worker.transfer_metadata, remote.metadata_by_pp_rank[0]):
         descriptor.layer_names.append(shorter_layer)
-        for field_name in ("group_indices", "layer_block_sizes", "block_size_scales", "dcp_sharded"):
+        descriptor.group_indices.append(1)
+        for field_name in ("layer_block_sizes", "block_size_scales", "dcp_sharded"):
             values = getattr(descriptor, field_name)
             values.append(values[0])
     future: Future[MooncakeTransferMetadataGroups] = Future()
@@ -2109,8 +2229,9 @@ def test_swa_suffix_alignment_matches_full_tables(
     p_full = tuple(101 + i * 7 for i in range((prompt + page_size - 1) // page_size))
     d_full = tuple(501 + i * 11 for i in range((remote_end + page_size - 1) // page_size))
     # Mirror core allocation: pages before the retained history are null.
-    p_skip = max(0, prompt - 1 - spec.num_retained_tokens) // page_size
-    d_skip = max(0, remote_end - spec.num_retained_tokens) // page_size
+    retained = window - 1 + extra
+    p_skip = max(0, prompt - 1 - retained) // page_size
+    d_skip = max(0, remote_end - retained) // page_size
     p_full = (0,) * p_skip + p_full[p_skip:]
     d_full = (0,) * d_skip + d_full[d_skip:]
     keep = (window + extra + page_size - 1) // page_size + 1
@@ -2127,12 +2248,12 @@ def test_swa_suffix_alignment_matches_full_tables(
     for p_blocks, d_blocks in ((p_full, d_full), (p_tail, d_full), (p_full, d_tail), (p_tail, d_tail)):
         state = push_worker.SendReqInfo(
             "p-request",
-            metadata=replace(meta, local_block_ids=(p_blocks,)),
+            metadata=replace(meta, local_block_ids=(p_blocks, p_blocks)),
             available_layers={layer: (prompt, event)},
         )
         destination = push_worker.RemoteReqInfo(
             dict(
-                block_ids=(d_blocks,),
+                block_ids=(d_blocks, d_blocks),
                 consumer_rank=(0, 0, 0),
                 num_computed_tokens=computed,
                 num_external_tokens=remote_end - computed,
@@ -2146,7 +2267,7 @@ def test_swa_suffix_alignment_matches_full_tables(
         assert not request.local_block_ids.flags.writeable
         assert worker._build_layer_transfer_request("d-request", state, destination, layer)[0] is request
 
-    # Layers sharing a group still use their own SWA window.
+    # Identical layouts in distinct groups must use their own SWA windows.
     state.available_layers[shorter_layer] = (prompt, event)
     shorter = worker._build_layer_transfer_request("d-request", state, destination, shorter_layer)[0]
     assert shorter is not request
@@ -2168,7 +2289,10 @@ def test_swa_suffix_alignment_matches_full_tables(
 
 def test_swa_push_with_unequal_logical_pages(worker):
     layer = "model.layers.0.attn"
-    worker.kv_cache_specs = [make_sliding_spec(8)]
+    worker.kv_cache_specs = [make_attention_spec(8)]
+    worker.kv_cache_config.kv_cache_groups[0] = make_group(
+        worker.kv_cache_specs[0], SlidingWindowManager.config(sliding_window=64)
+    )
     worker.transfer_metadata.layer_block_sizes[:] = [8]
     worker.transfer_metadata.block_size_scales[:] = [[2]]
     remote = remote_metadata()
@@ -2204,15 +2328,10 @@ def test_swa_push_with_unequal_logical_pages(worker):
 )
 def test_swa_rejects_incompatible_layout(worker, p_page, d_page, p_scale, d_scale, error):
     layer = "model.layers.0.attn"
-    worker.kv_cache_specs = [
-        Mock(
-            spec=push_worker.SlidingWindowSpec,
-            sliding_window=4,
-            num_retained_tokens=3,
-            dcp_sharded=False,
-            is_circular=False,
-        )
-    ]
+    worker.kv_cache_specs = [make_attention_spec(p_page)]
+    worker.kv_cache_config.kv_cache_groups[0] = make_group(
+        worker.kv_cache_specs[0], SlidingWindowManager.config(sliding_window=4)
+    )
     worker.transfer_metadata.layer_block_sizes[:] = [p_page]
     worker.transfer_metadata.block_size_scales[:] = [[p_scale]]
     remote = remote_metadata()

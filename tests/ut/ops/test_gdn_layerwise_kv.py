@@ -37,6 +37,7 @@ from vllm_ascend.attention.gdn_attn_builder import (
     GDNPrefillMetadata,
     _build_non_spec_chunked_prefill_metadata,
 )
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops import recurrent_pcp
 from vllm_ascend.ops.head_parallel import HeadParallelRowLinear
 
@@ -172,6 +173,24 @@ def test_non_interleaved_gdn_requires_model_opt_in_for_packed_path(use_packed_gd
     torch.testing.assert_close(result, torch.zeros(num_tokens, 2))
 
 
+@pytest.mark.parametrize("metadata", [None, [{}, {}], SimpleNamespace()], ids=["none", "microbatches", "single-object"])
+def test_a2_qwen4_decoder_scatters_without_layer_metadata(monkeypatch, metadata):
+    from vllm_ascend.models.qwen4_exp import model as qwen4
+
+    hidden = torch.ones(4, 2)
+    scatter = Mock(return_value=hidden[:2])
+    monkeypatch.setattr(qwen4, "get_ascend_device_type", lambda: AscendDeviceType.A2)
+    monkeypatch.setattr(qwen4, "get_pcp_group", lambda: SimpleNamespace(world_size=2))
+    monkeypatch.setattr(qwen4, "sp_reduce_scatter", scatter)
+
+    context = ForwardContext(no_compile_layers={}, attn_metadata=metadata, slot_mapping={})
+    with override_forward_context(context):
+        result = qwen4._qwen4_exp_sp_reduce_scatter(hidden)
+
+    scatter.assert_called_once_with(hidden)
+    assert result is scatter.return_value
+
+
 def test_head_sharded_gdn_projects_global_tokens_and_returns_local_rows():
     model = _GDNForwardWrapper()
     model.out_proj.pcp_group = SimpleNamespace(world_size=2)
@@ -216,7 +235,8 @@ def test_head_sharded_gdn_projects_global_tokens_and_returns_local_rows():
         pytest.param(4, 1, id="four-aligned-slots"),
     ],
 )
-def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(local_tokens, pcp_padding, monkeypatch):
+@pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3])
+def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(local_tokens, pcp_padding, device, monkeypatch):
     from vllm_ascend.models.common.ops import sequence_parallel
     from vllm_ascend.models.qwen4_exp import model as qwen4
 
@@ -245,7 +265,7 @@ def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(local_tokens, 
     monkeypatch.setattr(torch.ops.vllm, "pcp_gather_tokens", recurrent_pcp.pcp_gather_tokens)
     monkeypatch.setattr(torch.ops.vllm, "qwen_gdn_packed_attention_core_norm_with_output", packed_core)
     monkeypatch.setattr(torch.ops.vllm, "qwen_gdn_packed_attention_core_norm_scatter_with_output", packed_norm_scatter)
-    monkeypatch.setattr(qwen4, "get_ascend_device_type", lambda: qwen4.AscendDeviceType.A3)
+    monkeypatch.setattr(qwen4, "get_ascend_device_type", lambda: device)
     monkeypatch.setattr(qwen4.upstream_model, "sp_reduce_scatter", qwen4._qwen4_exp_sp_reduce_scatter)
     monkeypatch.setattr(sequence_parallel, "get_tensor_model_parallel_world_size", lambda: 2)
     monkeypatch.setattr(

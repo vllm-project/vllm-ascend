@@ -31,12 +31,12 @@ WAIVABLE_GITHUB_PATHS = frozenset(
         ".github/workflows/configs/daily_config.yaml",
         ".github/workflows/configs/nightly_config.yaml",
         ".github/workflows/configs/weekly_config.yaml",
-        ".github/workflows/scripts/test_config.yaml",
-        ".github/workflows/scripts/estimated_times.yaml",
-        ".github/workflows/scripts/runner_label.json",
-        ".github/workflows/scripts/csrc_cache_targets.json",
-        ".github/workflows/scripts/upstream_config.yaml",
-        ".github/workflows/scripts/main2main_tests.json",
+        ".github/workflows/configs/test_config.yaml",
+        ".github/workflows/configs/estimated_times.yaml",
+        ".github/workflows/configs/runner_label.json",
+        ".github/workflows/configs/csrc_cache_targets.json",
+        ".github/workflows/configs/upstream_config.yaml",
+        ".github/workflows/configs/main2main_tests.json",
     }
 )
 

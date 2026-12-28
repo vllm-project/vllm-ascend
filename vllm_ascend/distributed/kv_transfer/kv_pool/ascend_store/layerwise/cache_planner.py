@@ -10,10 +10,9 @@ from typing import Any
 from vllm.config import VllmConfig
 from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.utils.math_utils import round_up
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec, KVCacheTensor, MambaSpec
 
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, LegacyMambaSpec
-from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import get_backend_class
 
 from .layerwise_cache_layout import (
@@ -29,11 +28,13 @@ from .layerwise_cache_layout import (
 
 CACHE_REUSE_POLICIES = MappingProxyType(
     {
-        "glm5_next_text": "vllm_ascend.models.glm5next.cache_reuse.GLM5_NEXT_CACHE_REUSE_POLICY",
-        "glm_moe_dsa": "vllm_ascend.models.glm5next.cache_reuse.GLM_DSA_CACHE_REUSE_POLICY",
+        "glm5_next": "vllm_ascend.models.glm5next.cache_reuse.GLM_CACHE_REUSE_POLICY",
+        "glm5_next_text": "vllm_ascend.models.glm5next.cache_reuse.GLM_CACHE_REUSE_POLICY",
+        "glm_moe_dsa": "vllm_ascend.models.glm5next.cache_reuse.GLM_CACHE_REUSE_POLICY",
         "deepseek_v4": "vllm_ascend.models.deepseek_v4.cache_reuse.DEEPSEEK_V4_CACHE_REUSE_POLICY",
         "qwen4_exp": "vllm_ascend.models.qwen4_exp.cache_reuse.QWEN4_EXP_CACHE_REUSE_POLICY",
         "qwen4_exp_text": "vllm_ascend.models.qwen4_exp.cache_reuse.QWEN4_EXP_CACHE_REUSE_POLICY",
+        "kimi_linear": "vllm_ascend.models.kimi_k3.cache_reuse.KIMI_K3_CACHE_REUSE_POLICY",
     }
 )
 
@@ -94,7 +95,8 @@ class LayerwiseCachePlanner:
     @staticmethod
     def can_reuse_spec(spec: KVCacheSpec, rules: SpecReuseRules | None) -> bool:
         """Apply the rule for the concrete spec type, defaulting to false."""
-        spec_type = MambaSpec if type(spec) is LegacyMambaSpec else type(spec)
+        # Normalize compat LegacyMambaSpec (the sole MambaSpec subclass) until Stage C/D removes it.
+        spec_type = MambaSpec if isinstance(spec, MambaSpec) else type(spec)
         rule = False if rules is None else rules.get(spec_type, False)
         result = rule(spec) if callable(rule) else rule
         if not isinstance(result, bool):
@@ -149,11 +151,7 @@ class LayerwiseCachePlanner:
             reusable_entry_names = {
                 entry_name
                 for group in self.config.kv_cache_groups
-                if (
-                    is_prefix_cacheable(group.kv_cache_spec)
-                    if isinstance(group, KVCacheGroupSpec)
-                    else group.prefix_cacheable
-                )
+                if group.prefix_cacheable
                 for entry_name in group.layer_names
                 if entry_name not in self.draft_names
                 and self.layer_id_by_entry[entry_name] not in independent
@@ -320,10 +318,11 @@ def plan_layerwise_cache_reuse(
         )
 
     for name in layout.reused_cache_names:
-        spec = planner.spec_by_entry[name]
-        if isinstance(spec, MambaSpec) and (
-            spec.mamba_cache_mode != "align" or spec.num_prefill_checkpoint_blocks != 0
+        group = kv_cache_config.kv_cache_groups[planner.group_id_by_entry[name]]
+        if isinstance(params := group.manager_config.params, MambaManager.Params) and (
+            not params.enable_prefix_caching or params.num_prefill_checkpoint_blocks != 0
         ):
+            spec = planner.spec_by_entry[name]
             raise NotImplementedError(f"Reusable cache {name} has unsupported state semantics: {type(spec).__name__}")
     if vllm_config.cache_config.num_gpu_blocks_override is not None:
         raise ValueError("Layerwise offload does not support num_gpu_blocks_override; use automatic block sizing.")

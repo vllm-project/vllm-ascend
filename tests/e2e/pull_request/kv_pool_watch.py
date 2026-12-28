@@ -303,8 +303,13 @@ def _reset_local_prefix_cache(runner: Any) -> bool:
     with contextlib.suppress(RuntimeError):
         if reset(reset_running_requests=True, reset_connector=False):
             return True
-    print("[kv_pool] local prefix cache reset failed; A-leg hits may come from local blocks", flush=True)
+    print("[kv_pool] local prefix cache reset failed; requests may reuse local blocks", flush=True)
     return False
+
+
+def reset_local_prefix_cache(runner: Any) -> bool:
+    """Public wrapper for tests that need a pool-only readback probe."""
+    return _reset_local_prefix_cache(runner)
 
 
 def run_pool_hit_sequence(
@@ -590,9 +595,9 @@ def _collect_perf(
     time.sleep(AB_PERF_SETTLE_SECONDS)
 
     if probe_hits is not None:
+        if reset_local_cache:
+            _reset_local_prefix_cache(runner)
         if pool_leg:
-            if reset_local_cache:
-                _reset_local_prefix_cache(runner)
             before = snapshot_metrics(runner)
             runner.generate_greedy([probe_prompt], 1)
             probe_hits["hits"] = int(before.delta_hits(snapshot_metrics(runner)))
@@ -617,7 +622,7 @@ def _collect_perf(
             # Reset before every wave: the previous wave fills the local cache
             # with the shared prefix, so one pre-loop reset is not enough.
             _reset_local_prefix_cache(runner)
-        before_wave = snapshot_metrics(runner) if reset_local_cache else None
+        before_wave = snapshot_metrics(runner) if pool_leg and reset_local_cache else None
         prompts = [timed_prompt(request_index + offset) for offset in range(AB_CONCURRENCY)]
         request_index += AB_CONCURRENCY
         wave_begin = time.perf_counter()
@@ -669,10 +674,16 @@ def _control_hit_outputs(
     prompt_tokens: int,
     max_tokens: int,
     prompt_ids: list[int] | None = None,
+    *,
+    reset_local_cache: bool = False,
 ) -> tuple[list[list[int]], float]:
     """B leg: cold write + one local-hit round; no local hit is CONTROL_DEFECT."""
     prompt = prompt_ids if prompt_ids is not None else build_pool_prompts(prompt_tokens)[0]
+    if reset_local_cache:
+        _reset_local_prefix_cache(runner)
     runner.generate_greedy([prompt], max_tokens)
+    if reset_local_cache:
+        _reset_local_prefix_cache(runner)
     before = _prefix_cache_hits(runner)
     outputs = [list(ids) for ids, _ in runner.generate_greedy([prompt], max_tokens)]
     after = _prefix_cache_hits(runner)
@@ -760,13 +771,23 @@ def run_pool_ab(
     # returns the right KV. Cases without speculative decoding pass True.
     token_identity: bool = False,
     perf_reset_local: bool = False,
+    # Only for PD runners that reset decode without evicting the control's prefill prefix.
+    reset_control_local: bool = False,
     perf_seed_concurrency: bool = False,
     perf_assert_equal_hits: bool = False,
+    throughput_ratio: float = AB_THROUGHPUT_LIMIT,
     gate: bool = True,
     pool_first: bool = False,
     acceptance_ratio: float | None = None,
     trim_perf_waves: bool = True,
+    after_perf: Callable[[Any], None] | None = None,
 ) -> PoolABReport:
+    """Compare pool/control legs, requiring A/B throughput >= ``throughput_ratio``.
+
+    ``after_perf`` runs on the pool leg after the timed waves so a case can
+    assert tier-3 storage/readback after the workload has overflowed the DRAM
+    segment.
+    """
     perf_tokens = perf_prompt_tokens or prompt_tokens
     perf_probe: dict[str, dict[str, int]] = {}
     blocked = _preflight_probe()
@@ -789,7 +810,9 @@ def run_pool_ab(
                     hits = float(summary.get("r3", 0.0))
                     local_hits = 0.0
                 else:
-                    outputs, local_hits = _control_hit_outputs(runner, prompt_tokens, max_tokens, prompt_ids)
+                    outputs, local_hits = _control_hit_outputs(
+                        runner, prompt_tokens, max_tokens, prompt_ids, reset_local_cache=reset_control_local
+                    )
                     # B leg records local-hit output, not pool hits.
                     hits = 0.0
                 phase = "perf"
@@ -797,7 +820,7 @@ def run_pool_ab(
                 throughput = _collect_perf(
                     runner,
                     perf_tokens,
-                    reset_local_cache=perf_reset_local and use_pool,
+                    reset_local_cache=perf_reset_local if use_pool else reset_control_local,
                     seed_concurrency=perf_seed_concurrency,
                     shared_tokens=perf_shared_tokens,
                     seed_block_tokens=perf_seed_block_tokens,
@@ -808,6 +831,9 @@ def run_pool_ab(
                 perf_probe[leg] = probe
                 if perf_assert_equal_hits:
                     print(f"[kv_pool_perf] leg={leg} hit={probe.get('hits', -1)}", flush=True)
+                if use_pool and after_perf is not None:
+                    phase = "tier3"
+                    after_perf(runner)
                 result = LegResult(
                     True,
                     hits,
@@ -863,9 +889,7 @@ def run_pool_ab(
             flush=True,
         )
     perf_bad = (not perf_invalid) and (
-        a.result is not None
-        and b.result is not None
-        and a_result.throughput < b_result.throughput * AB_THROUGHPUT_LIMIT
+        a.result is not None and b.result is not None and a_result.throughput < b_result.throughput * throughput_ratio
     )
     if token_diff:
         _report_token_diff(a_result, b_result)
@@ -878,10 +902,11 @@ def run_pool_ab(
         and b_result.acceptance
     ):
         pairs = list(zip(a_result.acceptance, b_result.acceptance))
+        ratios = [round(a_val / b_val, 4) if b_val > 0 else 0.0 for a_val, b_val in pairs]
         acc_bad = any(a_val < b_val * acceptance_ratio for a_val, b_val in pairs)
         print(
             f"[kv_pool_acceptance_ab] a={a_result.acceptance} b={b_result.acceptance} "
-            f"ratio={acceptance_ratio} bad={int(acc_bad)}",
+            f"ratios={ratios} ratio={acceptance_ratio} bad={int(acc_bad)}",
             flush=True,
         )
     label = _classify(a, b, token_diff, perf_bad, acc_bad, perf_invalid)

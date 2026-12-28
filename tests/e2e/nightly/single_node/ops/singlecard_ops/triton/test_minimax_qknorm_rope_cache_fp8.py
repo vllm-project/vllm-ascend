@@ -46,6 +46,60 @@ def assert_same_bytes(actual, expected):
 
 
 @pytest.mark.parametrize(
+    "tokens,split", [(4096, False), (4127, True), (8192, False), (16384, False), (32768, False), (32769, True)]
+)
+@torch.inference_mode()
+def test_mxfp4_index_tile_matches_native_quant_and_scatter(tokens, split):
+    from vllm_ascend.models.minimax_m3.ops.msa_m3_mxfp4 import pack_mxfp4_query_and_insert_cache
+
+    require_fp8_device()
+    torch.manual_seed(193)
+    pages = (tokens + 255) // 128
+    slots = torch.randperm(pages * 128, dtype=torch.int32)[:tokens]
+    index_slots = slots.flip(0).npu()
+
+    def bf(*shape):
+        return torch.randn(shape, dtype=torch.bfloat16).npu()
+
+    def sentinel(*shape):
+        return torch.full(shape, 165, device="npu", dtype=torch.uint8)
+
+    k, v = (sentinel(pages, 128, 1, 128).view(torch.float8_e4m3fn) for _ in range(2))
+    keys, scales = sentinel(pages, 128, 64), sentinel(pages, 128, 2, 2)
+    expected_cache = keys.clone(), scales.clone()
+    args = [
+        bf(tokens, 2304 if split else 2560),
+        bf(tokens, 64),
+        torch.arange(tokens).npu(),
+        *(bf(128) for _ in range(4)),
+        k,
+        v,
+        None,
+        slots.npu(),
+        index_slots,
+        tokens,
+        16,
+        1,
+        1,
+        1e-6,
+    ]
+    extra = dict(index_packed=bf(tokens, 256) if split else None, query_fp8=True, has_prefill=True)
+    scratch = bf(2 * tokens, 128)
+    ref, _ = minimax_qknorm_rope_cache(*args, index_query_out=scratch[:tokens], index_key_out=scratch[tokens:], **extra)
+    ref_q, ref_s = pack_mxfp4_query_and_insert_cache(expected_cache, scratch, 1, index_slots)
+    ref_k, ref_v = k.clone(), v.clone()
+    k.view(torch.uint8).fill_(165)
+    v.view(torch.uint8).fill_(165)
+    args[9] = keys
+    qscale = sentinel(tokens, 1, 4)
+    q, iq = minimax_qknorm_rope_cache(*args, mxfp4_scales=(qscale, scales), **extra)
+    for actual, expected in zip(
+        (q, k, v, iq.view(tokens, 1, 64), qscale, keys, scales), (ref, ref_k, ref_v, ref_q, ref_s, *expected_cache)
+    ):
+        assert_same_bytes(actual, expected)
+
+
+@pytest.mark.parametrize(
     "tokens,q_heads,layout,index_fp8,saturation",
     [
         (0, 16, "dense", True, False),
@@ -82,7 +136,7 @@ def test_fp8_query_matches_native_bf16_clamp_cast(tokens, q_heads, layout, index
 @pytest.mark.parametrize("q_heads", [8, 16])
 @pytest.mark.parametrize("layout", ["dense", "packed"])
 @torch.inference_mode()
-def test_fp8_query_preserves_nan_and_saturates_infinities(q_heads, layout):
+def test_fp8_query_maps_nan_to_positive_zero_and_saturates_infinities(q_heads, layout):
     require_fp8_device()
     args, kwargs = make_fp8_case(tokens=128, q_heads=q_heads, layout=layout)
     head_dim = args[3].numel()
@@ -97,7 +151,8 @@ def test_fp8_query_preserves_nan_and_saturates_infinities(q_heads, layout):
     main_q[:, :, zero_dim] = 0.0
     main_q[:, :, zero_dim + 1] = -0.0
     baseline_q, baseline_iq = minimax_qknorm_rope_cache(*args, **kwargs)
-    expected = baseline_q.clamp(-448, 448).to(torch.float8_e4m3fn).cpu()
+    clamped = baseline_q.cpu().clamp(-448, 448)
+    expected = clamped.masked_fill(clamped.isnan(), 0.0).to(torch.float8_e4m3fn)
     baseline_heads = baseline_q.cpu().view(-1, q_heads, head_dim)
     # Assert the fixture actually reaches the NaN/Inf conversion boundaries.
     assert torch.isnan(baseline_heads[:, :, rotary_dim]).all()
@@ -112,12 +167,7 @@ def test_fp8_query_preserves_nan_and_saturates_infinities(q_heads, layout):
     saved_caches = [cache.clone() for cache in args[7:10]]
     query, index_query = minimax_qknorm_rope_cache(*args, query_fp8=True, **kwargs)
     torch.npu.synchronize()
-    query = query.cpu()
-    actual_nan, expected_nan = torch.isnan(query.float()), torch.isnan(expected.float())
-    assert torch.equal(actual_nan, expected_nan)
-    # NaN payload/sign is not an arithmetic contract; all other FP8 bits,
-    # including the signs of zero and the saturated +/-448 values, must match.
-    assert torch.equal(query.view(torch.uint8)[~expected_nan], expected.view(torch.uint8)[~expected_nan])
+    assert_same_bytes(query, expected)
     assert_same_bytes(index_query, saved_iq)
     for cache, saved in zip(args[7:10], saved_caches):
         assert_same_bytes(cache, saved)

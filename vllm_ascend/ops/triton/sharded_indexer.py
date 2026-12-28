@@ -10,8 +10,10 @@ from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_
 
 # Bound the paired-sort live set to the Kimi Top-K shape.
 MAX_FUSED_TOPK = 2048
-# The native M3 local TopK has 16 entries. Other small shapes keep their route.
-BLOCK_FUSED_TOPK = tl.constexpr(16)
+# Match M3 TopK16 to avoid masked work in the generic 256-column tile.
+TOPK16_PACK_COL_BLOCK = 16
+# Amortize indexing and DMA setup over multiple rows of short candidates.
+TOPK16_PACK_ROWS_PER_PROGRAM = 16
 PACK_ROWS_PER_PROGRAM = 8
 PACK_COL_BLOCK = 256
 MERGE_RANKS_PER_GROUP = 4
@@ -26,7 +28,7 @@ def _candidate_row_valid(visible_lengths_ptr, row, rows):
     return row < rows
 
 
-@triton.jit(do_not_specialize=["rows"])
+@triton.jit(do_not_specialize=["rows", "tokens"])
 def _pack_candidates(
     indices_ptr,
     scores_ptr,
@@ -43,6 +45,9 @@ def _pack_candidates(
     BLOCK: tl.constexpr,
     ROWS_PER_PROGRAM: tl.constexpr,
     visible_lengths_ptr,
+    page_limits_ptr=None,
+    tokens=0,
+    INIT_BLOCKS: tl.constexpr = 0,
 ):
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)[None, :]
     lanes = tl.program_id(1) * (2 * BLOCK) + tl.arange(0, 2 * BLOCK)[None, :]
@@ -56,6 +61,11 @@ def _pack_candidates(
     # Recover the remainder algebraically so mapping needs only one division.
     local_block = local // INTERLEAVE
     global_id = local + (local_block * (WORLD - 1) + RANK) * INTERLEAVE
+    if page_limits_ptr is not None:
+        limit = tl.load(page_limits_ptr + row % tokens)
+        valid = valid & (local < limit)
+    if INIT_BLOCKS > 0:
+        valid = valid & (global_id >= INIT_BLOCKS)
     global_id = tl.where(valid, global_id, -1)
     score = tl.where(valid, score, -float("inf"))
     pair = tl.reshape(tl.join(global_id, score.to(tl.int32, bitcast=True)), (ROWS_PER_PROGRAM, 2 * BLOCK))
@@ -376,51 +386,35 @@ def _merge_candidates(
             end_rank = WORLD
         best_ids = tl.full((BLOCK,), float("inf"), tl.float32)
         best_scores = tl.full((BLOCK,), -float("inf"), tl.float32)
-        if K == BLOCK_FUSED_TOPK:
-            # Small candidate sets fit in one row: sort all ranks together.
-            # Clamp masked peer addresses as well as their load masks.
-            owner = tl.minimum(first_rank + col // LOCAL_K, end_rank - 1)
-            source = (owner * ROWS + row) * (2 * LOCAL_K) + col % LOCAL_K * 2
-            active = col < (end_rank - first_rank) * LOCAL_K
-            ids = tl.load(packed + source, active, -1).to(tl.float32)
-            bits = tl.load(packed + source + 1, active, 0)
-            scores = bits.to(tl.float32, bitcast=True)
-            valid = active & (ids >= 0) & (tl.abs(scores) < float("inf"))
-            ids = tl.where(valid, ids, float("inf"))
-            scores = tl.where(valid, scores, -float("inf"))
-            best_scores, best_ids = _sort_candidate_pairs(scores, ids, LOG_BLOCK)
-        else:
-            for rank in range(first_rank, end_rank):
-                for start in range(0, LOCAL_K, BLOCK):
-                    lanes = tl.arange(0, 2 * BLOCK)
-                    pair = tl.load(
-                        packed + (rank * ROWS + row) * (2 * LOCAL_K) + start * 2 + lanes,
-                        lanes < (LOCAL_K - start) * 2,
-                        0,
+        for rank in range(first_rank, end_rank):
+            for start in range(0, LOCAL_K, BLOCK):
+                lanes = tl.arange(0, 2 * BLOCK)
+                pair = tl.load(
+                    packed + (rank * ROWS + row) * (2 * LOCAL_K) + start * 2 + lanes, lanes < (LOCAL_K - start) * 2, 0
+                )
+                raw_ids, bits = tl.split(tl.reshape(pair, (BLOCK, 2)))
+                ids = tl.where(start + col < LOCAL_K, raw_ids, -1).to(tl.float32)
+                scores = bits.to(tl.float32, bitcast=True)
+                valid = (ids >= 0) & (tl.abs(scores) < float("inf"))
+                ids = tl.where(valid, ids, float("inf"))
+                scores = tl.where(valid, scores, -float("inf"))
+                if not PRESORTED:
+                    scores, ids = _sort_candidate_pairs(scores, ids, LOG_BLOCK)
+                if rank == first_rank and start == 0:
+                    # The first sorted tile already is the exact current Top-K.
+                    best_scores, best_ids = scores, ids
+                else:
+                    # The first bitonic compare discards the losing half. Its
+                    # K winners remain bitonic; sorting the discarded K is wasted.
+                    reverse = BLOCK - 1 - col
+                    incoming_scores = tl.gather(scores, reverse, 0)
+                    incoming_ids = tl.gather(ids, reverse, 0)
+                    take = (incoming_scores > best_scores) | (
+                        (incoming_scores == best_scores) & (incoming_ids < best_ids)
                     )
-                    raw_ids, bits = tl.split(tl.reshape(pair, (BLOCK, 2)))
-                    ids = tl.where(start + col < LOCAL_K, raw_ids, -1).to(tl.float32)
-                    scores = bits.to(tl.float32, bitcast=True)
-                    valid = (ids >= 0) & (tl.abs(scores) < float("inf"))
-                    ids = tl.where(valid, ids, float("inf"))
-                    scores = tl.where(valid, scores, -float("inf"))
-                    if not PRESORTED:
-                        scores, ids = _sort_candidate_pairs(scores, ids, LOG_BLOCK)
-                    if rank == first_rank and start == 0:
-                        # The first sorted tile already is the exact current Top-K.
-                        best_scores, best_ids = scores, ids
-                    else:
-                        # The first bitonic compare discards the losing half. Its
-                        # K winners remain bitonic; sorting the discarded K is wasted.
-                        reverse = BLOCK - 1 - col
-                        incoming_scores = tl.gather(scores, reverse, 0)
-                        incoming_ids = tl.gather(ids, reverse, 0)
-                        take = (incoming_scores > best_scores) | (
-                            (incoming_scores == best_scores) & (incoming_ids < best_ids)
-                        )
-                        scores = tl.where(take, incoming_scores, best_scores)
-                        ids = tl.where(take, incoming_ids, best_ids)
-                        best_scores, best_ids = _sort_candidate_pairs(scores, ids, LOG_BLOCK, LOG_BLOCK)
+                    scores = tl.where(take, incoming_scores, best_scores)
+                    ids = tl.where(take, incoming_ids, best_ids)
+                    best_scores, best_ids = _sort_candidate_pairs(scores, ids, LOG_BLOCK, LOG_BLOCK)
         if GROUP_SIZE:
             # A group may discard everything below its own K winners: each
             # discarded entry already has K better entries in the same group.
@@ -526,6 +520,8 @@ def pack_local_candidates(
     sort_candidates=False,
     fuse_sort=False,
     visible_lengths=None,
+    page_limits=None,
+    init_blocks=0,
 ):
     """Pack local candidates as global INT32 IDs and FP32 score-bit pairs.
 
@@ -541,7 +537,13 @@ def pack_local_candidates(
     Zero denotes padding or an empty local prefix. Pack masks those rows
     before reading either candidate buffer. Positive lengths leave candidate
     filtering to the ID and score checks. Candidate inputs are read-only.
+    MiniMax passes head-major rows with rows = heads * tokens. Its read-only
+    contiguous INT32 page_limits[tokens] gives the exclusive local page bound
+    for each token. init_blocks excludes the forced global prefix. Both
+    filters require unsorted packing and are disabled by default.
     """
+    if sort_candidates and (page_limits is not None or init_blocks):
+        raise ValueError("Page filtering requires unsorted candidate packing")
     rows, _, topk = indices.shape
     if visible_lengths is not None and (
         visible_lengths.shape not in ((rows,), (rows, 1))
@@ -587,8 +589,9 @@ def pack_local_candidates(
         if sort_candidates:
             indices, scores = _sort_local_candidates(indices, scores, visible_lengths)
             visible_lengths = None  # Sort inputs already contain sentinels.
-        block = PACK_COL_BLOCK
-        rows_per_program = PACK_ROWS_PER_PROGRAM
+        use_topk16_tile = page_limits is not None and topk == TOPK16_PACK_COL_BLOCK
+        block = topk if use_topk16_tile else PACK_COL_BLOCK
+        rows_per_program = TOPK16_PACK_ROWS_PER_PROGRAM if use_topk16_tile else PACK_ROWS_PER_PROGRAM
         _pack_candidates[(triton.cdiv(rows, rows_per_program), triton.cdiv(topk, block))](
             indices,
             scores,
@@ -605,6 +608,9 @@ def pack_local_candidates(
             block,
             rows_per_program,
             visible_lengths,
+            page_limits,
+            page_limits.numel() if page_limits is not None else 0,
+            init_blocks,
         )
     return packed
 
@@ -630,20 +636,12 @@ def merge_packed_candidates(
     output = torch.empty((rows, 1, topk), dtype=torch.int32, device=packed.device) if out is None else out
     if rows == 0:
         return output
-    small_topk = topk == local_k == BLOCK_FUSED_TOPK and world_size * local_k <= MAX_FUSED_TOPK
-    if topk == MAX_FUSED_TOPK or small_topk:
+    if topk == MAX_FUSED_TOPK:
         init_device_properties_triton()
         cores = get_vectorcore_num()
         programs = min(rows, cores)
-        block = triton.next_power_of_2(world_size * local_k) if small_topk else MAX_FUSED_TOPK
-        if (
-            presorted
-            and not small_topk
-            and owner_sharded
-            and local_rank is not None
-            and 0 <= local_rank < world_size
-            and local_k == topk
-        ):
+        block = MAX_FUSED_TOPK  # The supported fused shape already is a power of two.
+        if presorted and owner_sharded and local_rank is not None and 0 <= local_rank < world_size and local_k == topk:
             tile = min(block, triton.next_power_of_2(max(1, 2 * block // world_size)))
             _merge_owner_prefix[(programs,)](
                 packed,

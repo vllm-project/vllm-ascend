@@ -12,8 +12,15 @@ from vllm.v1 import kv_cache_interface as kvi
 from vllm.v1.kv_cache_interface import MambaSpec
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
+from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.core import kv_cache_config_builder
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, LegacyMambaSpec, SlidingWindowSpec
+from vllm_ascend.core.kv_cache_compat import (
+    FullAttentionSpec,
+    KVCacheGroupSpec,
+    LegacyMambaSpec,
+    SlidingWindowSpec,
+    bridge_attention_layout,
+)
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.models.kimi_k3 import paired_sfa_cache
@@ -22,10 +29,6 @@ from vllm_ascend.models.kimi_k3.paired_sfa_cache import (
     paired_sfa_cache_groups,
     paired_sfa_pool_bytes,
 )
-from vllm_ascend.utils import vllm_version_is
-
-if not vllm_version_is("0.34.0"):
-    from vllm_ascend.core.kv_cache_compat import bridge_attention_layout
 
 
 def make_specs():
@@ -127,7 +130,6 @@ def test_pipeline_projection_retains_only_local_slot_cost():
     assert paired_sfa_pool_bytes(projected) == 6 * (1007616 + 202752)
 
 
-@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Requires native KV cache manager configs")
 def test_gqa_dspark_keeps_native_pages_and_independent_window_groups():
     from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
 
@@ -235,7 +237,9 @@ def test_target_only_without_recurrent_layers_keeps_one_full_history_group():
     specs = {name: spec for name, spec in make_specs().items() if not isinstance(spec, MambaSpec)}
     groups = paired_sfa_cache_groups(make_config(), specs)
     assert [len(g.layer_names) for g in groups] == [48]
-    assert groups[0].kv_cache_spec.kv_cache_specs == specs
+    assert groups[0].kv_cache_spec.kv_cache_specs == {
+        name: replace(spec, contiguous_cache_components=False) for name, spec in specs.items()
+    }
     assert paired_sfa_pool_bytes(groups) == 29048832
 
 
@@ -259,13 +263,13 @@ def test_paired_planner_selection_uses_outer_model_type(monkeypatch, model_type)
     monkeypatch.setattr(kv_cache_config_builder, "_get_kimi_k3_dspark_mixed_kv_cache_groups", lambda *a, **k: None)
     monkeypatch.setattr(kv_cache_config_builder.DefaultKVCacheConfigBuilder, "get_kv_cache_groups", upstream)
 
-    inputs = specs if vllm_version_is("0.34.0") else make_layer_cache_configs(specs)
+    inputs = make_layer_cache_configs(specs)
     actual = AscendKVCacheConfigBuilder().get_kv_cache_groups(config, inputs)
 
     # The same hybrid cache geometry must not opt unrelated models into K3.1.
     # K3.1's nested text config still reports kimi_linear.
     selected, other = (paired, upstream) if model_type == "kimi_k31" else (upstream, paired)
-    if not vllm_version_is("0.34.0") and model_type == "kimi_k31":
+    if model_type == "kimi_k31":
         assert actual == selected.return_value
         selected.assert_called_once_with(config, specs, layer_configs=inputs)
     else:
@@ -348,7 +352,12 @@ def test_dspark_c8_draft_uses_dense_fp8_regions_without_changing_target_groups()
         f"model.layers.{layer}.attn": AscendMLAAttentionSpec(
             block_size=1536,
             num_kv_heads=1,
-            head_size=576,
+            # QuantFlashMLA exposes 512 + 64 FP8 values within a 640-byte per-token budget.
+            head_size=640,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            mla_cache_layout="token_interleaved",
+            contiguous_cache_components=False,
             dtype=torch.float8_e4m3fn,
             is_draft=True,
             non_causal_multi_token_decode=True,
@@ -360,17 +369,24 @@ def test_dspark_c8_draft_uses_dense_fp8_regions_without_changing_target_groups()
     assert [len(group.layer_names) for group in groups] == [53, 23, 23, 23]
     assert groups[1:] == target_groups[1:]
     assert all(not spec.uses_packed_sfa_main_cache for spec in draft.values())
-    draft_page_bytes = 1536 * 576
+    target_bytes = paired_sfa_pool_bytes(target_groups)
+    draft_page_bytes = 1536 * 640
     assert {spec.page_size_bytes for spec in draft.values()} == {draft_page_bytes}
-    assert paired_sfa_pool_bytes(groups) == 29048832 + 5 * draft_page_bytes == 33472512
+    assert paired_sfa_pool_bytes(groups) == target_bytes + 5 * draft_page_bytes == 33964032
 
     plan = paired_sfa_cache_config(config, groups, num_blocks=2)
     assert plan.num_blocks == 2
     assert len(plan.kv_cache_tensors) == 10
     draft_tensors = plan.kv_cache_tensors[-5:]
     assert [tensor.layers for tensor in draft_tensors] == [[name] for name in draft]
-    assert all(tensor.block_stride == draft_page_bytes for tensor in draft_tensors)
-    assert [tensor.offset for tensor in draft_tensors] == sorted(tensor.offset for tensor in draft_tensors)
+    for i, tensor in enumerate(draft_tensors):
+        assert tensor.block_stride == draft_page_bytes
+        assert tensor.layer_stride == plan.num_blocks * draft_page_bytes
+        assert tensor.offset == plan.num_blocks * (target_bytes + i * draft_page_bytes)
+        spec = groups[0].kv_cache_spec.kv_cache_specs[tensor.layers[0]]
+        shapes, dtypes = AscendMLABackend.get_runtime_shapes_and_dtypes(spec, plan.num_blocks, kernel_block_size=128)
+        assert shapes == ((24, 128, 1, 576),)
+        assert dtypes == (torch.float8_e4m3fn,)
     assert draft_tensors[-1].offset + draft_tensors[-1].layer_stride == plan.kv_cache_tensors[0].size
 
 
@@ -378,7 +394,7 @@ def test_paired_sfa_builder_characterization():
     specs, config = make_specs(), make_config()
     config.attention_config = SimpleNamespace(hisparse_config=None)
     builder = AscendKVCacheConfigBuilder()
-    inputs = specs if vllm_version_is("0.34.0") else make_layer_cache_configs(specs)
+    inputs = make_layer_cache_configs(specs)
     groups = builder.get_kv_cache_groups(config, inputs)
     plan = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=4)
 
@@ -409,7 +425,7 @@ def test_paired_sfa_dspark_planner_is_pure_and_preserves_input_dict():
         )
     }
     raw_specs = {**draft, **dict(reversed(target.items()))}
-    raw_inputs = raw_specs if vllm_version_is("0.34.0") else make_layer_cache_configs(raw_specs)
+    raw_inputs = make_layer_cache_configs(raw_specs)
     raw_keys = list(raw_inputs.keys())
     raw_copy = dict(raw_inputs)
 
@@ -419,7 +435,7 @@ def test_paired_sfa_dspark_planner_is_pure_and_preserves_input_dict():
     assert list(raw_inputs.keys()) == raw_keys
 
     reordered = {**target, **draft}
-    reordered_inputs = reordered if vllm_version_is("0.34.0") else make_layer_cache_configs(reordered)
+    reordered_inputs = make_layer_cache_configs(reordered)
     reordered_groups = builder.get_kv_cache_groups(config, reordered_inputs)
     assert raw_groups == reordered_groups
 
@@ -491,8 +507,6 @@ def test_window_page_sizing_preserves_ownership_and_policy(target_block, overrid
 
 @pytest.mark.parametrize("native,expected_blocks", [(False, [1536, 128]), (True, [128, 128])])
 def test_window_transfer_peers_keep_local_manager_blocks(native, expected_blocks):
-    if native and vllm_version_is("0.34.0"):
-        pytest.skip("Native manager configs require vLLM main.")
     transfer = SimpleNamespace(
         kv_connector="MultiConnector",
         kv_connector_extra_config={
@@ -536,51 +550,6 @@ def test_window_layers_use_dense_regions_in_one_shared_pool():
         assert (tensor.offset, tensor.block_stride, tensor.layer_stride) == (cursor, page, page * 65)
         cursor += tensor.layer_stride
     assert cursor == plan.kv_cache_tensors[0].size
-
-
-@pytest.mark.skipif(not vllm_version_is("0.34.0"), reason="Only spec-owned manager blocks can be resized.")
-@pytest.mark.parametrize(
-    "batch,partition,prefix,dcp,interleave,expected",
-    [
-        (12288, "24,24,24,21", None, 8, 128, 512),
-        (24576, "24,24,24,21", None, 8, 128, 768),
-        (12288, "24,24,24,21", 384, 8, 128, 384),
-        # The target interleave does not apply to replicated draft pages.
-        (12288, "24,24,24,21", None, 4, 1536, 384),
-        # A target-heavy first stage must also back every ID used by the draft.
-        (12288, "60,12,12,9", None, 8, 128, 768),
-    ],
-)
-def test_pp_prefill_gqa_uses_window_budget_and_local_pool_cost(
-    monkeypatch, batch, partition, prefix, dcp, interleave, expected
-):
-    config, target, draft = _window_case(1536, dcp=dcp, extra_retained_tokens=0)
-    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", partition)
-    config.model_config.get_total_num_hidden_layers = lambda: 93
-    config.model_config.max_model_len = 1 << 20
-    config.parallel_config.pipeline_parallel_size = 4
-    config.parallel_config.cp_kv_cache_interleave_size = interleave
-    config.cache_config.prefix_match_unit = prefix
-    config.max_in_flight_tokens = 5 * batch
-    config.kv_transfer_config = KVTransferConfig(
-        kv_role="kv_producer",
-        kv_connector="MultiConnector",
-        kv_connector_extra_config={"connectors": [{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_producer"}]},
-    )
-    drafts = {f"model.layers.{i}.attn": draft for i in range(93, 98)}
-    groups = paired_sfa_cache_groups(config, target | drafts)
-    assert groups[:-1] == paired_sfa_cache_groups(config, target)
-    assert groups[-1].kv_cache_spec.kv_cache_specs == {name: replace(draft, block_size=expected) for name in drafts}
-    assert draft.block_size == 128
-    if dcp == 4:
-        from vllm.model_executor.models.utils import extract_layer_index
-        from vllm.v1.core import kv_cache_planning as planning
-
-        # The final stage holds the draft and must admit a full request within 7 GiB.
-        local = {name: spec for name, spec in target.items() if extract_layer_index(name) >= 72} | drafts
-        projected = planning._project_kv_cache_groups_to_worker(groups, local)
-        required = planning._max_memory_usage_bytes_from_groups(AscendKVCacheConfigBuilder(), config, projected)
-        assert required <= 7 * (1 << 30)
 
 
 @pytest.mark.parametrize("role,override", [("kv_consumer", None), ("kv_both", None), ("kv_producer", 500)])
@@ -630,7 +599,7 @@ def test_mooncake_gqa_pool_capacity_for_128k_requests(record_property, override)
 def test_window_api_page_policy(dcp, sharded, block_size):
     config, target, original = _window_case(1536, dcp=dcp, block_size=block_size, num_kv_heads=2, dcp_sharded=sharded)
     name = "draft_model.layers.0.attn"
-    groups, layer_configs = _window_groups(config, target | {name: original}, native=not vllm_version_is("0.34.0"))
+    groups, layer_configs = _window_groups(config, target | {name: original}, native=True)
     actual = groups[-1].kv_cache_spec.kv_cache_specs[name]
     assert groups[-1].layer_names == [name]
     assert actual == (original if layer_configs is not None else replace(original, block_size=1536))
@@ -644,16 +613,8 @@ def test_window_api_page_policy(dcp, sharded, block_size):
     [
         ({"num_kv_heads": 8}, 3072),
         ({"sliding_window": 4096}, 1536),
-        pytest.param(
-            {"extra_retained_tokens": 7},
-            1536,
-            marks=pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Native manager configs require vLLM main."),
-        ),
-        pytest.param(
-            {"bounded_replay": True},
-            1536,
-            marks=pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Native manager configs require vLLM main."),
-        ),
+        ({"extra_retained_tokens": 7}, 1536),
+        ({"bounded_replay": True}, 1536),
     ],
 )
 def test_window_policies_keep_separate_block_tables(policy, expected_block):
@@ -662,17 +623,13 @@ def test_window_policies_keep_separate_block_tables(policy, expected_block):
     groups = paired_sfa_cache_groups(config, target | draft)[4:]
     assert [group.layer_names for group in groups] == [[name] for name in draft]
     assert [group.kv_cache_spec.block_size for group in groups] == [1536, expected_block]
-    if not vllm_version_is("0.34.0"):
-        layer_configs = make_layer_cache_configs(draft)
-        for group in groups:
-            native = kvi.KVCacheGroup.from_layers(
-                {
-                    name: replace(layer_configs[name], spec=spec)
-                    for name, spec in group.kv_cache_spec.kv_cache_specs.items()
-                }
-            )
-            assert native.layer_names == group.layer_names
-            assert native.manager_config == layer_configs[group.layer_names[0]].manager_config
+    layer_configs = make_layer_cache_configs(draft)
+    for group in groups:
+        native = kvi.KVCacheGroup.from_layers(
+            {name: replace(layer_configs[name], spec=spec) for name, spec in group.kv_cache_spec.kv_cache_specs.items()}
+        )
+        assert native.layer_names == group.layer_names
+        assert native.manager_config == layer_configs[group.layer_names[0]].manager_config
 
 
 @pytest.mark.parametrize("dcp_sharded", [False, True])
@@ -722,7 +679,7 @@ def test_only_shared_drafts_require_matching_block_table_coverage(monkeypatch, d
         )
     )
     specs = target | {name: draft}
-    layer_configs = None if vllm_version_is("0.34.0") else make_layer_cache_configs(specs)
+    layer_configs = make_layer_cache_configs(specs)
     monkeypatch.setattr(AscendSFAIndexerCacheSpec, "max_num_blocks_per_req", lambda *args: 999)
 
     def native_group(layers):

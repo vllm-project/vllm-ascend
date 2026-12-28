@@ -15,6 +15,8 @@
 | world_size, rank, interleave | Attribute | DCP group geometry and token stripe width | int | Scalar |
 | sort_candidates, fuse_sort | Attribute | Establish comparator order; permit workload-based fused preparation | bool | Scalar |
 | visible_lengths | Optional pack input | Per-query local causal prefix `[T]` or `[T,1]` on the candidate device. Zero masks the entire candidate row before reading it. Defaults to `None`. | INT32 | Contiguous ND |
+| page_limits | Optional pack input | Exclusive local page bound per token for head-major MiniMax candidates. | INT32 | Contiguous [tokens] |
+| init_blocks | Attribute | Exclude global page IDs below this forced prefix length. Defaults to zero. | int | Scalar |
 | packed | Pack output / merge input | Exact global ID and FP32 score-bit pairs `[T,K_local,2]` per rank and `[P*T,K_local,2]` after gather | INT32 | Contiguous ND |
 | rows, topk | Attribute | Query count and global winner count | int | Scalar |
 | local_rank | Optional attribute | Owner-local output; None selects global coordinates | int/None | Scalar |
@@ -28,7 +30,6 @@
 - The current supported candidate input contract requires `0 <= local_idx < 2**20` for valid token IDs, for both BF16 and FP32 scores. `local_idx` is the token index within a rank before local-to-global mapping, not its position in the K-candidate array. Negative IDs remain invalid-candidate sentinels. Callers must guarantee this bound; the wrapper does not perform a runtime range validation. This local-ID requirement is separate from the backend's global model-length bound below.
 - DCP/stripe sizes are positive; all ranks use identical collective tile boundaries. The owning backend requires complete replicated indexer heads and `max_model_len <= 2**24` for exact FP32 ID comparison.
 - K2048 has fused preparation/merge. Other supported K values retain native stable sorting. Fused preparation uses one inline stable radix algorithm for BF16 and FP32, with 16 and 32 score-key bits respectively. The public wrapper rejects other score dtypes before allocation or launch; the kernel receives `SCORE_BITS` as a compile-time parameter. BF16 values widen exactly to FP32 for transport; FP32 scores retain all their bits.
-- Local/global K16 also uses the merge kernel when all gathered candidates fit its 2048-entry bound. It sorts all ranks in one power-of-two tile, without device-name restrictions.
 - Owner-prefix merge requires `presorted=True`, `owner_sharded=True`, `K_local=topk=2048`, and a valid local rank. Other calls use full selection.
 - For up to 24 DCP ranks, owner-prefix merge skips peers whose first sorted candidate is invalid. The active-rank mask is exact in FP32 and is computed once per row. Candidate exchange and the comparison rules are unchanged.
 - Non-power-of-two rank tiles clamp padded peer addresses before masked loads; this prevents A3 GM faults without changing any valid peer or selection result.
@@ -39,6 +40,25 @@
 
 - **Origin**: DCP candidate exchange developed for token-sharded QLI.
 - **Differences**: Exchanges exact candidates rather than token-history KV. Owner-local output removes a later remap; occupancy-based preparation and grouped merge bound work without chip-model dispatch.
+
+## MiniMax page filtering
+
+MiniMax M3 uses the shared unsorted pack with one page per stripe. Rows are
+ordered by head, then token. Each head reuses the same read-only local page
+limits. Pack drops local IDs at or above the token's limit and global IDs
+below `init_blocks` before writing the pairs. Passing either filter with
+`sort_candidates=True` raises `ValueError` so the fused sorting path cannot
+silently skip a filter.
+
+With page limits and TopK16, a 16 × 16 tile avoids padding to 256 columns.
+At 224 rows on 950DT, 16 rows per program amortized indexing and DMA setup
+better than 4 or 8 in the single-card tile sweep. Without page limits the
+shared pack keeps its existing tiling and sorting rules. The pack kernel
+uses `do_not_specialize` for the runtime row and token counts.
+
+After AllGather, MiniMax uses [`merge_index_pages`](msa_m3_index_topk.md)
+to select ordered pages directly from the gathered heads. Generic K16
+callers use the shared stable-sort path.
 
 ## Fused candidate sorting
 

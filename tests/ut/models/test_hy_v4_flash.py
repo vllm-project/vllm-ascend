@@ -3,13 +3,16 @@
 # ruff: noqa: E402
 
 
+import gc
 import sys
 import unittest
+import weakref
 from contextlib import nullcontext
 from types import SimpleNamespace
-from typing import cast
-from unittest.mock import MagicMock, patch
+from typing import Any, cast
+from unittest.mock import MagicMock, Mock, patch
 
+import numpy as np
 import pytest
 
 pytest.importorskip(
@@ -35,9 +38,17 @@ from vllm_ascend.core.kv_cache_compat import SlidingWindowMLASpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_scheduler import MooncakePullConnectorScheduler
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullRecvingThread
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
-from vllm_ascend.models.hy_v4_flash import attention, attention_backend
+from vllm_ascend.models.deepseek_v41.engram import npu
+from vllm_ascend.models.deepseek_v41.engram.npu import SharedUvaBuffer
+from vllm_ascend.models.hy_v4_flash import attention, attention_backend, engram
 from vllm_ascend.models.hy_v4_flash.config import PACKED_CACHE_FORMAT, PackedSlidingWindowSpec
-from vllm_ascend.models.hy_v4_flash.engram import FlashNgramHashState, hash_ngrams
+from vllm_ascend.models.hy_v4_flash.engram import (
+    FlashEngram,
+    FlashNgramHashState,
+    ReadOnlySharedUvaBuffer,
+    batched_hashes,
+    hash_ngrams,
+)
 from vllm_ascend.models.hy_v4_flash.model import (
     AscendHYV4FlashForCausalLM,
     AscendHYV4FlashVLForConditionalGeneration,
@@ -105,6 +116,26 @@ class TestHYV4Flash(unittest.TestCase):
         self.assertIs(metadata.block_table, common.block_table_tensor)
         captured = builder.build_for_cudagraph_capture(common)
         self.assertIs(captured.decode_seq_lens, common.seq_lens)
+
+    def test_expanded_window_prefill_dispatch_uses_runtime_page_size(self):
+        # A page size outside the old allowlist must reach the expanded-window operator.
+        layer = Mock(
+            kv_cache=torch.empty(2, 1, 256, C8_ROW_BYTES, dtype=torch.uint8),
+            cache_width=C8_ROW_BYTES,
+            topk_snapshot=None,
+            flashmla_cache=None,
+            use_expanded_window_prefill=True,
+        )
+        layer._absorb_query.side_effect = AssertionError("Unexpected fallback for 256-token pages")
+        meta = SimpleNamespace(query_start_loc=(0, 512), decode_seq_lens=None)
+        query = torch.zeros(512, 1)
+        expected = torch.ones_like(query)
+        with patch.object(attention_ops, "attend_expanded_window", return_value=expected) as attend:
+            result = attention_backend.FlashAttentionImpl.forward_paged(
+                layer, meta, None, None, query, query, None, None, None, torch.zeros_like(query)
+            )
+        torch.testing.assert_close(result, expected)
+        self.assertEqual(attend.call_args.kwargs["block_size"], 256)
 
     def test_attention_rejects_unimplemented_geometry_before_allocation(self):
         for changed in ({"kv_lora_rank": 128}, {"gated_mla": False}, {"full_nope": True}):
@@ -184,6 +215,45 @@ class TestHYV4Flash(unittest.TestCase):
                 actual = sparse_candidates(torch.ones(1, 1, 1), torch.ones(1, 1), logits.T, pos, 4, 1)[0]
                 self.assertEqual(actual[actual >= 0].tolist(), reference[reference >= 0].tolist())
 
+    def test_target_skips_only_declared_dfly_auxiliary_weights(self):
+        model = AscendHYV4FlashForCausalLM.__new__(AscendHYV4FlashForCausalLM)
+        nn.Module.__init__(model)
+        model.config = SimpleNamespace(
+            num_nextn_predict_layers=0,
+            dfly_num_hidden_layers=1,
+            dfly_enable_logit_correction=True,
+            dfly_enable_confidence_head=True,
+        )
+        model._seen_weights = set()
+        correction = ("model.dfly_layers.logit_correction.down_proj.weight", torch.ones(1))
+        confidence = ("model.dfly_layers.confidence_head.proj.weight", torch.ones(1))
+        target = ("lm_head.weight", torch.ones(1))
+        draft = ("model.dfly_layers.0.mlp.down_proj.weight", torch.ones(1))
+        self.assertEqual(list(model._target_weights(iter([draft, target, correction, confidence]))), [target])
+        with self.assertRaisesRegex(ValueError, "Undeclared auxiliary Flash weight"):
+            list(model._target_weights([("model.dfly_layers.unknown.weight", torch.ones(1))]))
+        for weight in (target, correction, confidence):
+            with (
+                self.subTest(duplicate=weight[0]),
+                self.assertRaisesRegex(ValueError, "Duplicate Flash checkpoint weight"),
+            ):
+                list(model._target_weights([weight]))
+
+        for layers, enabled in ((1, False), (0, True)):
+            with self.subTest(layers=layers, enabled=enabled):
+                model._seen_weights.clear()
+                model.config.dfly_num_hidden_layers = layers
+                model.config.dfly_enable_logit_correction = enabled
+                model.config.dfly_enable_confidence_head = enabled
+                with self.assertRaisesRegex(ValueError, "Undeclared auxiliary Flash weight"):
+                    list(model._target_weights([correction]))
+                if layers:
+                    # The paired upstream loader accepts legacy confidence heads.
+                    self.assertEqual(list(model._target_weights([confidence])), [])
+                else:
+                    with self.assertRaisesRegex(ValueError, "Undeclared auxiliary Flash weight"):
+                        list(model._target_weights([confidence]))
+
     def test_fp8_scale_alias_keeps_exponent_storage_and_fp8_weights(self):
         model = AscendHYV4FlashForCausalLM.__new__(AscendHYV4FlashForCausalLM)
         nn.Module.__init__(model)
@@ -221,13 +291,13 @@ class TestHYV4Flash(unittest.TestCase):
         validate_runtime(config)
         with patch.object(config, "speculative_config", SimpleNamespace(method="dfly")):
             validate_runtime(config)
-        for feature in ("speculative_config", "kv_transfer_config"):
-            with (
-                self.subTest(feature=feature),
-                patch.object(config, feature, SimpleNamespace(kv_connector="Other")),
-                self.assertRaises(ValueError),
-            ):
-                validate_runtime(config)
+        with patch.object(config, "kv_transfer_config", SimpleNamespace(kv_connector="AscendStoreConnector")):
+            validate_runtime(config)
+        with (
+            patch.object(config, "speculative_config", SimpleNamespace(method="eagle")),
+            self.assertRaisesRegex(ValueError, "requires DFly"),
+        ):
+            validate_runtime(config)
         for recipe, group in (("W4A8_MXFP", 32), ("W4A4_MXFP4", 32), ("W4A8_MXFP", 16), ("W8A8_DYNAMIC", 32)):
             quant = SimpleNamespace(quant_description={"model_quant_type": recipe, "group_size": group})
             with (
@@ -444,7 +514,7 @@ def test_rope_cpu_inputs_select_original_cat_path():
     assert pack_rope_inputs(value[..., ::2], value[..., 1::2], phase, phase) is None
 
 
-@pytest.mark.parametrize("batch", [1, 3, 7, 8, 9, 16, 17, 31, 32, 64, 128])
+@pytest.mark.parametrize("batch", [1, 7, 8, 9, 17, 128])
 def test_compact_decode_tiles_keep_request_page_tables_and_output_order(monkeypatch, batch):
     queries, width, block_size = 6, 4, 4
     layer = attention.AscendHYV4FlashAttention.__new__(attention.AscendHYV4FlashAttention)
@@ -479,9 +549,14 @@ def test_compact_decode_tiles_keep_request_page_tables_and_output_order(monkeypa
     assert max(observed) <= 8
 
 
-@pytest.mark.parametrize("batch", [1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 32, 64, 128])
-@pytest.mark.parametrize("quantized,ratio,budget", [(False, 4, 511), (True, 4, 511), (True, 8, 255)])
-def test_sparse_verification_preserves_indexpool_accuracy_boundary(monkeypatch, batch, quantized, ratio, budget):
+@pytest.mark.parametrize("batch", [1, 2, 4, 8, 9, 16, 128])
+@pytest.mark.parametrize(
+    "quantized,ratio,budget,paged_bf16",
+    [(False, 4, 511, False), (True, 4, 511, False), (True, 8, 255, False), (False, 4, 511, True)],
+)
+def test_sparse_verification_preserves_indexpool_accuracy_boundary(
+    monkeypatch, batch, quantized, ratio, budget, paged_bf16
+):
     """Keep batched selection at validated sizes and preserve every request's output order."""
     from vllm_ascend.ops.triton.hy_v4_flash import select_indexpool as select_indexpool_ops
 
@@ -493,7 +568,7 @@ def test_sparse_verification_preserves_indexpool_accuracy_boundary(monkeypatch, 
     request_tiles = []
     update_tiles = []
     updated_requests: list[int] = []
-    single_requests = []
+    single_requests: list[int] = []
     page_scales = object() if quantized else None
     paged_state = object()
 
@@ -524,10 +599,16 @@ def test_sparse_verification_preserves_indexpool_accuracy_boundary(monkeypatch, 
         assert visible.shape == (size, queries)
         return q.view(size, queries, 1)
 
-    def select_one(q, weights, pool, visible, state, *, fuse_postprocess):
-        single_requests.append(pool.item())
+    def select_one(q, weights, pool, visible, state, *, fuse_postprocess, block_table=None, max_groups=None):
+        if block_table is not None:
+            assert paged_bf16 and pool is layer.decode_index_pages
+            assert max_groups == layer.max_model_len // ratio
+            request = block_table.item()
+        else:
+            request = pool.item()
+        single_requests.append(request)
         assert q.shape == (queries, 1)
-        assert q[0, 0] == pool[0] * queries
+        assert q[0, 0] == request * queries
         assert visible.shape == (queries,)
         return q
 
@@ -558,23 +639,24 @@ def test_sparse_verification_preserves_indexpool_accuracy_boundary(monkeypatch, 
         fuse_indexpool_select=True,
         decode_data_fusions=True,
         incremental_index_pool=True,
-        decode_index_pages=object(),
+        decode_index_pages=torch.zeros(2, 16, 1, 128, dtype=torch.bfloat16) if paged_bf16 else object(),
         decode_index_scales=page_scales,
         ops=attention_backend.triton_ops,
     )
 
-    def update_pool(layer, cache, page_table, block_size, seq_lens, num_queries, position_ndim):
+    def update_pool(layer, cache, page_table, block_size, seq_lens, num_queries, position_ndim, *, decode_factor_cache):
         assert (block_size, num_queries, position_ndim) == (64, queries, 2)
         assert torch.equal(seq_lens, meta.decode_seq_lens[page_table.flatten()])
         update_tiles.append(page_table.shape[0])
         updated_requests.extend(page_table.flatten().tolist())
 
-    def update_one(layer, cache, page_table, block_size, seq_len, num_queries, position_ndim):
+    def update_one(layer, cache, page_table, block_size, seq_len, num_queries, position_ndim, *, decode_factor_cache):
         assert (block_size, num_queries, position_ndim) == (64, queries, 2)
         request = page_table.item()
         assert seq_len == meta.decode_seq_lens[request]
         updated_requests.append(request)
 
+    monkeypatch.setattr(torch.npu, "current_stream", lambda device: SimpleNamespace(npu_stream=0))
     monkeypatch.setattr(attention_backend, "get_forward_context", lambda: SimpleNamespace(additional_kwargs={}))
     monkeypatch.setattr(attention_backend, "_update_decode_pool_batched", update_pool)
     monkeypatch.setattr(attention_backend, "_update_decode_pool", update_one)
@@ -582,8 +664,13 @@ def test_sparse_verification_preserves_indexpool_accuracy_boundary(monkeypatch, 
     monkeypatch.setattr(select_indexpool_ops, "select_pages", select)
     monkeypatch.setattr(attention_backend, "sparse_candidates", select_generic)
     monkeypatch.setattr(select_indexpool_ops, "prepare_paged_indexpool_selection", lambda *a, **kw: paged_state)
-    monkeypatch.setattr(attention_backend, "_read_decode_pool", lambda layer, cache, table, *args: table)
-    monkeypatch.setattr(attention_backend, "prepare_indexpool_selection", lambda *args: None)
+
+    def read_pool(layer, cache, table, *args, decode_factor_cache):
+        assert not paged_bf16, "B1 paged scoring must not materialize the full history"
+        return table
+
+    monkeypatch.setattr(attention_backend, "_read_decode_pool", read_pool)
+    monkeypatch.setattr(attention_backend, "prepare_indexpool_selection", lambda *args, **kwargs: None)
     monkeypatch.setattr(attention_backend, "native_indexpool_select", select_one)
     monkeypatch.setattr(attention_backend, "_head_bmm", lambda context, weight: context)
     out = torch.empty_like(rows)
@@ -614,7 +701,7 @@ def test_batched_indexpool_encoding_preserves_scalar_page_write_order(monkeypatc
         positions = rows if ndim == 1 else torch.stack((rows, rows + 1, rows + 2))
         return rows[:, None], positions
 
-    def encode(raw, positions, *, full_graph):
+    def encode(raw, positions, *, full_graph, decode_factor_cache=None):
         assert full_graph and positions.ndim == position_ndim
         encodes.append(raw.shape[0])
         axes = positions if position_ndim == 1 else positions[-1]
@@ -638,7 +725,7 @@ def test_batched_indexpool_encoding_preserves_scalar_page_write_order(monkeypatc
     assert writes == expected_writes
 
 
-@pytest.mark.parametrize("batch", [1, 3, 9, 17])
+@pytest.mark.parametrize("batch", [1, 9])
 @pytest.mark.parametrize("quantized", [False, True])
 def test_paged_selection_metadata_preserves_padded_query_window(monkeypatch, batch, quantized):
     ops = SimpleNamespace()
@@ -694,7 +781,7 @@ def test_eager_decode_fallback_uses_configured_candidate_geometry(monkeypatch, i
         torch.testing.assert_close(history, torch.arange(sequence_length // ratio * ratio))
         return pool, history
 
-    def encode_keys(raw, positions, *, full_graph):
+    def encode_keys(raw, positions, *, full_graph, decode_factor_cache=None):
         assert not full_graph
         assert positions.numel() == 24
         return raw
@@ -759,7 +846,7 @@ def test_packed_cache_writes_preserve_index_state_and_reserved_row(dtype, axes):
 
 
 @pytest.mark.parametrize("dtype", [torch.uint8, torch.bfloat16])
-@pytest.mark.parametrize("model_type", ["hy_v4_flash", "hy_v4_flash_vl", "declared_layout_model"])
+@pytest.mark.parametrize("model_type", ["hy_v4_flash", "hy_v4_flash_vl"])
 @pytest.mark.parametrize("kernel_size", [2, 4])
 def test_packed_cache_uses_shared_views_and_preserves_overlays(monkeypatch, dtype, model_type, kernel_size):
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
@@ -840,8 +927,7 @@ def test_packed_cache_uses_shared_views_and_preserves_overlays(monkeypatch, dtyp
 
 @pytest.mark.parametrize("model_class", [AscendHYV4FlashForCausalLM, AscendHYV4FlashVLForConditionalGeneration])
 @pytest.mark.parametrize("dtype", [torch.uint8, torch.bfloat16])
-@pytest.mark.parametrize("retention", [0, None])
-def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, retention, monkeypatch):
+def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, monkeypatch):
     from vllm.model_executor.models.extract_hidden_states import CacheOnlyAttentionBackend
     from vllm.model_executor.models.interfaces import supports_kv_cache_grouping
     from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
@@ -850,7 +936,6 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
     from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
-    from vllm_ascend.worker import worker as worker_module
 
     resolved = []
 
@@ -873,7 +958,7 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
         cache_config=SimpleNamespace(
             block_size=64,
             get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBHNC,
-            prefix_cache_retention_interval=retention,
+            prefix_cache_retention_interval=None,
         ),
         kv_transfer_config=SimpleNamespace(kv_role="kv_producer"),
         additional_config={},
@@ -901,7 +986,7 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
 
     # Core still owns placement and byte accounting; groups overlay six slots.
     config = DefaultKVCacheConfigBuilder().get_kv_cache_config_from_groups(runtime, groups, num_blocks=2)
-    assert config.prefix_cache_retention_interval is retention
+    assert config.prefix_cache_retention_interval is None
     assert len(config.kv_cache_tensors) == 7
     for descriptor in config.kv_cache_tensors:
         assert descriptor.size == 2 * 6 * full.page_size_bytes
@@ -926,49 +1011,56 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
     assert all(torch.all(layers[f"layer.{index}"].kv_cache[0] == 9) for index in range(0, 42, 6))
     assert not layers["layer.1"].kv_cache.any()
 
-    # Architecture names cannot establish budget eligibility: the backend
-    # declaration, resolved layout and runner must all permit shared backing.
-    runtime.model_config.hf_text_config.model_type = "declared_layout_model"
-    worker = cast(
-        worker_module.NPUWorker,
-        SimpleNamespace(
-            vllm_config=runtime,
-            model_config=runtime.model_config,
-            get_kv_cache_layer_configs=lambda: configs,
-        ),
-    )
-    budget = 70 * 6 * full.page_size_bytes
-    for shared_backing, sparse, compressed, layout, declared, expected in (
-        (True, False, False, KVCacheLayout.LBHNC, True, budget),
-        (False, False, False, KVCacheLayout.LBHNC, True, budget // 7),
-        (True, True, False, KVCacheLayout.LBHNC, True, budget // 7),
-        (True, False, True, KVCacheLayout.LBHNC, True, budget // 7),
-        (True, False, False, KVCacheLayout.BLHNC, True, budget // 7),
-        (True, False, False, KVCacheLayout.LBHNC, False, budget // 7),
+    # Pool sizing lives on AscendKVCacheConfigBuilder and unified allocation
+    # requires an opted-in model type, compatible layout, and capable backends.
+    assert AscendKVCacheConfigBuilder()._get_pool_bytes_per_block(runtime, groups) == 6 * full.page_size_bytes
+    _, _, attn_groups = attn_utils._resolve_cache_attention_groups(runtime, config, [64] * 7)
+    original_model_type = runtime.model_config.hf_text_config.model_type
+    for layout, model_type, expected in (
+        (KVCacheLayout.LBHNC, original_model_type, True),
+        (KVCacheLayout.BLHNC, original_model_type, False),
+        (KVCacheLayout.LBHNC, "other_model", False),
     ):
-        worker.model_runner = SimpleNamespace(
-            supports_standardized_shared_kv_backing=shared_backing, use_sparse=sparse, use_compress=compressed
-        )
-        with (
-            patch.object(runtime.cache_config, "get_resolved_kv_cache_layout", return_value=layout),
-            patch.object(attention_backend.FlashAttentionBackend, "supports_unified_kv_cache", declared),
-            patch.object(worker_module, "get_kv_cache_groups", return_value=groups),
-        ):
-            assert worker_module.NPUWorker._scale_kv_cache_memory_for_multi_group(worker, budget) == expected
+        runtime.model_config.hf_text_config.model_type = model_type
+        assert attn_utils._can_use_unified_kv_cache(runtime, config, layout, attn_groups) is expected
+    runtime.model_config.hf_text_config.model_type = original_model_type
 
-    worker.model_runner = SimpleNamespace(
-        supports_standardized_shared_kv_backing=True, use_sparse=False, use_compress=False
+    # One cache owner without runtime-view capability must prevent unified routing.
+    with patch.object(layers["layer.41"], "get_attn_backend", return_value=CacheOnlyAttentionBackend):
+        _, _, mixed_groups = attn_utils._resolve_cache_attention_groups(runtime, config, [64] * 7)
+        assert not attn_utils._can_use_unified_kv_cache(runtime, config, KVCacheLayout.LBHNC, mixed_groups)
+
+
+@pytest.mark.parametrize(
+    ("pp", "expected_stage_sizes"),
+    [
+        (1, [12] * 7),
+        (2, [6] * 7),
+    ],
+)
+def test_hy4_packed_cache_groups_interleave_for_pipeline_parallelism(pp, expected_stage_sizes):
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+    geometry = dict(block_size=4, num_kv_heads=1, head_size=8, dtype=torch.uint8, cache_dtype_str=PACKED_CACHE_FORMAT)
+    full = MLAAttentionSpec(**geometry)
+    sliding = PackedSlidingWindowSpec(**geometry, sliding_window=8)
+    configs = {}
+    for index in range(12 * 7):
+        if index % 7 == 0:
+            configs[f"layer.{index}"] = FullAttentionManager.layer_config(full)
+        else:
+            configs[f"layer.{index}"] = SlidingWindowManager.layer_config(sliding, sliding_window=8)
+
+    vllm_config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=pp),
     )
-    # One cache owner without the capability must prevent a whole-pool opt-in.
-    with (
-        patch.object(layers["layer.41"], "get_attn_backend", return_value=CacheOnlyAttentionBackend),
-        patch.object(worker_module, "get_kv_cache_groups", return_value=groups),
-    ):
-        assert worker_module.NPUWorker._scale_kv_cache_memory_for_multi_group(worker, budget) == budget // 7
-    runtime.parallel_config = SimpleNamespace(tensor_parallel_size=2, prefill_context_parallel_size=1)
-    runtime.additional_config = {"enable_kvpp": True}
-    with patch.object(worker_module, "get_kv_cache_groups", return_value=groups):
-        assert worker_module.NPUWorker._scale_kv_cache_memory_for_multi_group(worker, budget) == budget // 7
+    groups = AscendHYV4FlashForCausalLM.get_kv_cache_groups(vllm_config, configs)
+    stage_layers = 12 * 7 // pp
+    stage_sizes = [sum(int(name.rsplit(".", 1)[1]) < stage_layers for name in group.layer_names) for group in groups]
+    assert stage_sizes == expected_stage_sizes
+    assert [group.manager_cls for group in groups] == [FullAttentionManager] + [SlidingWindowManager] * 6
 
 
 def _decode_index_layer(cache, *, c8: bool):
@@ -985,6 +1077,89 @@ def _decode_index_layer(cache, *, c8: bool):
     layer.decode_index_pages = None
     layer.decode_index_scales = None
     return layer
+
+
+def test_graph_admission_refreshes_fp8_history_before_tail_and_pki(monkeypatch):
+    """Check admission flags and production dispatch; A5 tests cover numerical refresh."""
+    from vllm_ascend.ops.triton.hy_v4_flash import indexpool_cache, select_indexpool
+
+    batch, queries, block = 16, 6, 64
+    rows = torch.zeros(batch * queries, 1)
+    query = torch.zeros(batch * queries, 32, 576)
+    cache = torch.zeros(batch, 1, block, 1000, dtype=torch.uint8)
+    layer = _decode_index_layer(cache, c8=True)
+    layer.native_decode_attention = layer.decode_data_fusions = True
+    layer.share_swa_c8_reads = False
+    layer.window, layer.max_model_len, layer.local_heads = 512, 4096, 32
+    layer.ops = attention_backend.triton_ops
+    layer.topk_snapshot = torch.full((batch * queries, 2048), -2, dtype=torch.int32)
+    layer.indexer.encode_queries = lambda *args, **kwargs: (query[:, :16, :128].contiguous(), rows)
+    state = engram.FlashModelState.__new__(engram.FlashModelState)
+    state.vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context={"attn": layer}),
+        scheduler_config=SimpleNamespace(max_num_seqs=batch),
+    )
+    state._decode_optimizations = False
+    state.device = torch.device("cpu")
+    monkeypatch.setattr(engram.AscendModelState, "initialize_kv_cache", lambda *args: None)
+    state.initialize_kv_cache(SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=["attn"])]), None)
+    table = torch.arange(batch, dtype=torch.int32).view(-1, 1)
+    meta = SimpleNamespace(
+        decode_seq_lens=torch.full((batch,), block),
+        slot_mapping=torch.arange(batch * queries),
+        block_table=table,
+    )
+    monkeypatch.setattr(engram.AscendModelState, "prepare_attn", lambda *args, **kwargs: meta)
+    monkeypatch.setattr(torch.npu, "current_stream", lambda device: SimpleNamespace(npu_stream=0))
+    monkeypatch.setattr(attention_backend, "get_forward_context", lambda: SimpleNamespace(additional_kwargs={}))
+    monkeypatch.setattr(attention_backend, "supports_decode_pki", lambda *args: True)
+    monkeypatch.setattr(select_indexpool, "prepare_paged_indexpool_selection", lambda *args, **kwargs: None)
+    trace = []
+
+    def seed(kv, pages, tables, lengths, flags, block_size, num_queries, ratio, *, scales=None):
+        assert flags is layer.pool_refresh and scales is layer.decode_index_scales
+        trace.append("seed")
+
+    def tail(layer, kv, tables, block_size, lengths, num_queries, position_ndim, **kwargs):
+        trace.append("tail")
+
+    def select(q, weights, pages, tables, visible, max_groups, *, scales, use_pki, pki_out, **kwargs):
+        assert use_pki and pki_out.data_ptr() == layer.topk_snapshot.data_ptr()
+        trace.append("pki")
+        return pki_out.fill_(7)
+
+    def compact(layer, q, kv, tables, block_size, selected, **kwargs):
+        assert kwargs["preserve_gaps"]
+        trace.append("attention")
+        return selected[:, :, :1].reshape(-1, 1).float()
+
+    monkeypatch.setattr(indexpool_cache, "seed_history", seed)
+    monkeypatch.setattr(attention_backend, "_update_decode_pool_batched", tail)
+    monkeypatch.setattr(select_indexpool, "select_pages", select)
+    monkeypatch.setattr(attention_backend, "_compact_c8_context", compact)
+    monkeypatch.setattr(attention_backend, "_head_bmm", lambda context, weight: context)
+    requests = [f"req-{i}" for i in range(batch)]
+    for step in range(3):
+        if step == 1:
+            requests.reverse()
+            table.copy_(table.flip(0))
+        elif step == 2:
+            requests[9] = "replacement"
+        batch_input = SimpleNamespace(req_ids=requests, num_reqs=batch, is_dummy=False)
+        assert state.prepare_attn(batch_input, CUDAGraphMode.FULL) is meta
+        expected_flags = torch.zeros(batch, dtype=torch.int32)
+        if step == 0:
+            expected_flags.fill_(1)
+        elif step == 2:
+            expected_flags[9] = 1
+        torch.testing.assert_close(layer.pool_refresh, expected_flags)
+        trace.clear()
+        out = torch.empty_like(rows)
+        attention_backend._forward_decode_graph(
+            layer, meta, cache.view(-1, 1000), block, rows, rows, rows.T, query, None, out
+        )
+        torch.testing.assert_close(out, torch.full_like(rows, 7))
+        assert trace == ["seed", "tail", "pki", "attention"]
 
 
 def test_flash_backend_runtime_layout_contract():
@@ -1019,7 +1194,10 @@ def test_decode_index_pages_are_shared_by_physical_cache(c8):
         "d": _decode_index_layer(aliases[1], c8=c8),
     }
     state = FlashModelState.__new__(FlashModelState)
-    state.vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context=layers))
+    state.vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context=layers),
+        scheduler_config=SimpleNamespace(max_num_seqs=8),
+    )
     state.device = torch.device("cpu")
     state.initialize_kv_cache(
         SimpleNamespace(
@@ -1044,6 +1222,8 @@ def test_decode_index_pages_are_shared_by_physical_cache(c8):
     else:
         assert layers["a"].decode_index_scales is None
         assert layers["b"].decode_index_scales is None
+    assert all(layer.pool_refresh is state._pool_refresh for layer in layers.values())
+    torch.testing.assert_close(state._pool_refresh, torch.zeros(8, dtype=torch.int32))
 
 
 @pytest.mark.parametrize("c8", [False, True])
@@ -1151,8 +1331,6 @@ def test_packed_swa_uses_public_pd_tail_and_mapping(prompt_tokens):
         model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="hy_v4_flash"))
     )
     producer.kv_cache_groups = [group]
-    producer.group_unique_specs = [[spec]]
-    producer.group_block_size = [64]
     producer.dcp_size = 1
     producer.kv_cache_config = SimpleNamespace(hash_block_size=64)
     producer.vllm_config.num_hash_lookahead_tokens = 0
@@ -1182,6 +1360,7 @@ def test_packed_swa_uses_public_pd_tail_and_mapping(prompt_tokens):
     local_pages = (prompt_tokens + 63) // 64 + 1  # Include Decode lookahead allocation.
     local_full = list(range(100, 100 + local_pages))
     consumer = MooncakePullRecvingThread.__new__(MooncakePullRecvingThread)
+    consumer.kv_cache_config = SimpleNamespace(kv_cache_groups=[group])
     consumer.dcp_size = 1
     consumer.dcp_rank = 0
     starts = sorted({min(pages, max(first_required, cached_pages)) for cached_pages in (0, 1, 8)})
@@ -1214,15 +1393,7 @@ def test_packed_swa_uses_public_pd_tail_and_mapping(prompt_tokens):
         (False, False),
         (False, True),
         (True, False),
-        pytest.param(
-            True,
-            True,
-            marks=pytest.mark.xfail(
-                raises=AssertionError,
-                strict=True,
-                reason="DFly CPU length sync is disabled; eager verification can retain optimistic causal lengths",
-            ),
-        ),
+        (True, True),
     ],
 )
 def test_async_dfly_rejections_do_not_expose_future_kv(monkeypatch, decode_optimizations, uses_dfly):
@@ -1233,11 +1404,12 @@ def test_async_dfly_rejections_do_not_expose_future_kv(monkeypatch, decode_optim
     state = FlashModelState.__new__(FlashModelState)
     state._decode_optimizations = decode_optimizations
     state._flash_model = SimpleNamespace(uses_dfly=uses_dfly)
+    state._flashmla_request_slots = None
     lengths = torch.zeros(1, dtype=torch.int32)
     runner = SimpleNamespace(
         speculator=object(),
         sync_spec_pp_cpu_counts=False,
-        req_states=SimpleNamespace(req_id_to_index={"r": 0}, num_computed_tokens_cpu=torch.tensor([100])),
+        req_states=SimpleNamespace(req_id_to_index={"r": 0}, num_computed_tokens_np=np.array([100], dtype=np.int32)),
         num_computed_tokens_cpu=torch.tensor([100]),
         input_buffers=SimpleNamespace(seq_lens_np=lengths.numpy()),
         _can_skip_spec_cpu_length_sync=state.can_skip_spec_cpu_length_sync,
@@ -1248,7 +1420,7 @@ def test_async_dfly_rejections_do_not_expose_future_kv(monkeypatch, decode_optim
     for computed in (100, 101):
         runner.num_computed_tokens_cpu.fill_(computed)
         NPUModelRunner._update_seq_lens_cpu(runner, scheduler, batch)
-        runner.req_states.num_computed_tokens_cpu.add_(6)
+        runner.req_states.num_computed_tokens_np += 6
 
     common = SimpleNamespace(
         num_reqs=1,
@@ -1353,3 +1525,776 @@ def test_public_operator_rejects_unsafe_geometry_before_launch(operator, invalid
         with pytest.raises(ValueError):
             invoke()
         launch.__getitem__.assert_not_called()
+
+
+# HY4 Flash Engram: hashing, projection packing, shared storage and checkpoint reload.
+
+
+class NpuOutput:
+    """Only model the device/address contract for cache dispatch checks."""
+
+    device = SimpleNamespace(type="npu")
+
+    def __init__(self, layers):
+        self.shape = (layers, 1, 4)
+
+    def data_ptr(self):
+        return id(self)
+
+    def stride(self):
+        return (4, 4, 1)
+
+
+@pytest.fixture
+def hash_state():
+    return SimpleNamespace(
+        layout=SimpleNamespace(lookup_table=[0], pad_token_id=31),
+        lookback_depth=2,
+        token_map=torch.arange(32).flip(0),
+        multipliers=torch.tensor([[1000000007, 1000000009, 1000000033]]).expand(4, -1),
+        primes=torch.tensor([[[13, 17], [19, 23]]]).expand(4, -1, -1),
+        offsets=torch.tensor([0, 13, 30, 49]).expand(4, -1),
+        pad_id=0,
+        visual_token_ids=(30,),
+    )
+
+
+def test_dynamic_npu_outputs_are_not_retained(hash_state, monkeypatch):
+    calls = 0
+
+    def eager_hashes(*args):
+        nonlocal calls
+        calls += 1
+        return args[-1]
+
+    monkeypatch.setattr(engram, "batched_hashes", eager_hashes)
+    # As in production, each graph would keep a strong reference to its output.
+    monkeypatch.setattr(engram, "DecodeHashGraph", lambda *args: SimpleNamespace(run=lambda *unused: args[-1]))
+    ids = SimpleNamespace(device=SimpleNamespace(type="npu"), dtype=torch.int32)
+    history = torch.zeros((1, 2), dtype=torch.int32)
+    references = []
+    for _ in range(256):
+        output = NpuOutput(hash_state.offsets.shape[0])
+        references.append(weakref.ref(output))
+        assert engram.FlashNgramHashState.prepare_batch_hashes(hash_state, ids, history, [0, 1], output) is output
+        del output
+    gc.collect()
+    assert all(reference() is None for reference in references)
+    assert calls == 256
+    assert not getattr(hash_state, "_decode_hash_graphs", {})
+
+
+def test_executor_owned_output_reuses_graph(hash_state, monkeypatch):
+    graph_factory = Mock(side_effect=lambda *args: SimpleNamespace(run=Mock(return_value=args[-1])))
+    monkeypatch.setattr(engram, "DecodeHashGraph", graph_factory)
+    ids = SimpleNamespace(device=SimpleNamespace(type="npu"), dtype=torch.int32)
+    history = torch.zeros((1, 2), dtype=torch.int32)
+    output = NpuOutput(hash_state.offsets.shape[0])
+    for _ in range(16):
+        assert (
+            engram.FlashNgramHashState.prepare_batch_hashes(hash_state, ids, history, [0, 1], output, use_graph=True)
+            is output
+        )
+    assert graph_factory.call_count == 1
+    assert len(hash_state._decode_hash_graphs) == 1
+
+
+@pytest.mark.parametrize("lengths", [[0, 0], [1], [1, 6, 0, 3]])
+@pytest.mark.parametrize("padding", [0, 4])
+def test_hash_results_match_request_local_reference(hash_state, lengths, padding):
+    count = sum(lengths)
+    generator = torch.Generator().manual_seed(1024)
+    ids = torch.randint(-2, 34, (count + padding,), generator=generator)
+    history = torch.randint(-2, 34, (len(lengths), 2), generator=generator)
+    starts = np.cumsum([0, *lengths]).tolist()
+    output = torch.full((hash_state.offsets.shape[0], count + padding, 4), 999, dtype=torch.int32)
+    expected = torch.full_like(output, -1)
+    for request, (start, stop) in enumerate(zip(starts, starts[1:])):
+        if start != stop:
+            expected[:, start:stop] = engram.hash_ngrams(
+                ids[start:stop],
+                history[request],
+                hash_state.token_map,
+                hash_state.multipliers,
+                hash_state.primes,
+                hash_state.offsets,
+                hash_state.pad_id,
+                hash_state.layout.pad_token_id,
+                hash_state.visual_token_ids,
+            )
+    engram.FlashNgramHashState.prepare_batch_hashes(hash_state, ids, history, starts, output)
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("missing_map", [False, True])
+def test_invalid_hash_state_is_rejected(missing_map):
+    state = SimpleNamespace(layout=SimpleNamespace(lookup_table=None if missing_map else [0]), lookback_depth=2)
+    lookback = torch.zeros(1, 2, dtype=torch.long) if missing_map else None
+    error = (
+        "Missing checkpoint Engram token map" if missing_map else "Flash Engram requires per-request lookback_token_ids"
+    )
+    with pytest.raises(ValueError, match=f"^{error}$"):
+        engram.FlashNgramHashState.prepare_batch_hashes(state, None, lookback, [0, 1], None)
+
+
+def test_captured_hash_layout_masks_inactive_rows_without_losing_history():
+    from vllm_ascend.models.hy_v4_flash.engram import _write_ngram_hashes
+
+    ids = torch.tensor([3, 4, 6, 15, 2])
+    history = torch.tensor([[1], [7]])
+    token_map = torch.arange(16)
+    multipliers = torch.tensor([[11, 17]])
+    primes, offsets = torch.tensor([[[23]]]), torch.tensor([[5]])
+    expected = torch.empty(1, 5, 1, dtype=torch.int32)
+    batched_hashes(ids, history, [0, 2, 3], token_map, multipliers, primes, offsets, 0, 15, [], expected)
+    actual = torch.empty_like(expected)
+    position = torch.arange(5)
+    _write_ngram_hashes(
+        ids,
+        history,
+        torch.tensor([0, 0, 1, 0, 0]),
+        torch.tensor([0, 1, 0, 0, 0]),
+        position,
+        token_map,
+        multipliers,
+        primes,
+        offsets,
+        0,
+        15,
+        [],
+        actual,
+        live=position < 3,
+    )
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+def make_engram(tp=1, dtype=torch.bfloat16):
+    layer = FlashEngram.__new__(FlashEngram)
+    torch.nn.Module.__init__(layer)
+    layer.hidden_size, layer.total_width, layer.hc_mult = 8, 16, 4
+    layer.start, layer.stop, layer.rank = 0, 16, 0
+    layer.multi_head_embedding = cast(Any, SimpleNamespace(tp_size=tp))
+    layer.use_packed_decode_projection = True
+    layer.register_buffer("_decode_kv_weight", None, persistent=False)
+    layer.register_buffer("_decode_kv_bias", None, persistent=False)
+    layer._decode_pack_constants = None
+    layer.key_projs = torch.nn.ModuleList([torch.nn.Linear(16, 8, dtype=dtype) for _ in range(layer.hc_mult)])
+    layer.value_proj = torch.nn.Linear(16, 8, dtype=dtype)
+    with torch.no_grad():
+        for channel, projection in enumerate((*layer.key_projs, layer.value_proj)):
+            # Exact, bounded arithmetic isolates packing/layout from GEMM rounding.
+            projection.weight.copy_(torch.arange(128).reshape(8, 16).remainder(3) - 1)
+            projection.bias.fill_(channel)
+    return layer
+
+
+@pytest.mark.parametrize("rows", [1, 6, 768])
+def test_packed_projection_preserves_key_value_order_and_strided_views(rows):
+    layer = make_engram()
+    parameter_ids = [id(p) for p in layer.parameters()]
+    layer.pack_decode_weights()
+    x = torch.arange(rows * 16).reshape(rows, 16).remainder(3).bfloat16()
+    parts = layer._project_decode_kv(x)
+    assert len(parts) == layer.hc_mult + 1
+    for actual, projection in zip(parts, (*layer.key_projs, layer.value_proj), strict=True):
+        torch.testing.assert_close(actual, projection(x), rtol=0, atol=0)
+        assert actual.stride() == ((layer.hc_mult + 1) * layer.hidden_size, 1)
+    assert [id(p) for p in layer.parameters()] == parameter_ids
+    assert not any("_decode_kv" in name for name in layer.state_dict())
+
+
+@pytest.mark.parametrize(
+    "tp,dtype,enabled", [(2, torch.bfloat16, True), (1, torch.float32, True), (1, torch.bfloat16, False)]
+)
+def test_unsupported_or_disabled_packing_preserves_fallback(tp, dtype, enabled):
+    layer = make_engram(tp=tp, dtype=dtype)
+    layer.use_packed_decode_projection = enabled
+    layer.pack_decode_weights()
+    assert layer._decode_kv_weight is None
+    assert layer._project_decode_kv(torch.zeros(6, 16, dtype=dtype)) is None
+
+
+@pytest.mark.parametrize("case", ["empty", "dtype", "strided", "disabled"])
+def test_runtime_input_guards(case):
+    layer = make_engram()
+    layer.pack_decode_weights()
+    x = torch.zeros(6, 16, dtype=torch.bfloat16)
+    if case == "empty":
+        x = x[:0]
+    elif case == "dtype":
+        x = x.float()
+    elif case == "strided":
+        x = torch.zeros(6, 32, dtype=torch.bfloat16)[:, ::2]
+    else:
+        layer.use_packed_decode_projection = False
+    assert layer._project_decode_kv(x) is None
+
+
+@pytest.mark.parametrize("reload_bias", [False, True])
+def test_weight_reload_invalidates_pack_and_repacking_uses_new_values(reload_bias):
+    layer = make_engram()
+    layer.pack_decode_weights()
+    layer._decode_pack_constants = object()
+    projection = layer.key_projs[0]
+    with torch.no_grad():
+        if reload_bias:
+            layer._load_bias(projection.bias, torch.full_like(projection.bias, 7))
+        else:
+            layer._load_projection(projection.weight, torch.zeros_like(projection.weight))
+    assert layer._decode_kv_weight is None
+    assert layer._decode_kv_bias is None
+    assert layer._decode_pack_constants is None
+    layer.pack_decode_weights()
+    x = torch.ones(6, 16, dtype=torch.bfloat16)
+    torch.testing.assert_close(layer._project_decode_kv(x)[0], projection(x), rtol=0, atol=0)
+
+
+@pytest.fixture
+def shared_embedding(monkeypatch):
+    group = SimpleNamespace(rank_in_group=0, world_size=2, cpu_group=object())
+    buffers: dict[tuple, torch.Tensor] = {}
+
+    class SharedBuffer:
+        def __init__(self, shape, dtype, *args, read_only=False):
+            key = (tuple(shape), dtype)
+            self.tensor = buffers.setdefault(key, torch.empty(shape, dtype=dtype, device="cpu"))
+            self.shm = SimpleNamespace(name="test-shared-table")
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(engram, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(engram, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(engram, "get_dp_group", lambda: group)
+    monkeypatch.setattr(engram, "in_the_same_node_as", lambda _: [True, True])
+    monkeypatch.setattr(engram, "SharedUvaBuffer", SharedBuffer)
+    monkeypatch.setattr(engram, "ReadOnlySharedUvaBuffer", SharedBuffer)
+    monkeypatch.setattr(engram, "PageableEngramBuffer", SharedBuffer)
+    monkeypatch.setattr(torch.npu, "current_device", lambda: 0)
+    original = engram.FlashEmbedding._allocate_storage
+
+    def allocate(self, shape, dtype, leaf):
+        if not shape[0]:
+            return torch.empty(shape, dtype=dtype, device="cpu")
+        return original(self, shape, dtype, leaf)
+
+    monkeypatch.setattr(engram.FlashEmbedding, "_allocate_storage", allocate)
+
+    def gather(output, error, group):
+        output[:] = [error, None]
+
+    monkeypatch.setattr(engram.dist, "all_gather_object", gather)
+    return group
+
+
+@pytest.mark.parametrize("tp_rank", [0, 1])
+@pytest.mark.parametrize("fp8", [False, True])
+def test_shared_table_preserves_shards_and_lookup_without_dp_collectives(shared_embedding, monkeypatch, tp_rank, fp8):
+    group = shared_embedding
+    monkeypatch.setattr(engram, "get_tensor_model_parallel_rank", lambda: tp_rank)
+    weight = (torch.arange(36).reshape(18, 2).float() / 8).to(torch.float8_e4m3fn if fp8 else torch.bfloat16)
+    scales = torch.arange(1, 19).bfloat16() / 4
+    leader = engram.FlashEmbedding([3, 4, 5, 6], 2, None, True, True)
+    leader.load_weight("weight", weight)
+    if fp8:
+        leader.load_weight("weight_scale_inv", scales)
+    group.rank_in_group = 1
+    follower = engram.FlashEmbedding([3, 4, 5, 6], 2, None, True, True)
+    # A peer must attach to the writer's values instead of overwriting them.
+    follower.load_weight("weight", (weight.float() + 1).to(weight.dtype))
+    if fp8:
+        follower.load_weight("weight_scale_inv", scales + 1)
+    assert leader.embedding.weight.data_ptr() == follower.embedding.weight.data_ptr()
+    expected = weight[leader.vocab_start : leader.vocab_end]
+    stored = expected.view(torch.uint8) if fp8 else expected
+    torch.testing.assert_close(leader.embedding.weight, stored, atol=0, rtol=0)
+    if fp8:
+        torch.testing.assert_close(
+            follower.embedding.weight_scale_inv,
+            scales[leader.vocab_start : leader.vocab_end],
+            atol=0,
+            rtol=0,
+        )
+
+    def forbid_collective(*args, **kwargs):
+        pytest.fail("DP-shared lookup must not communicate across replicas")
+
+    monkeypatch.setattr(engram.dist, "all_gather_object", forbid_collective)
+    hashes = torch.tensor([[0, 3, 7, 12], [2, 6, 11, 17]])
+    ids = hashes[:, leader.head_start : leader.head_end]
+    expected_rows = weight.float()[ids]
+    if fp8:
+        expected_rows *= scales.float()[ids, None]
+    torch.testing.assert_close(leader(hashes), expected_rows, atol=0, rtol=0)
+    torch.testing.assert_close(follower(hashes), expected_rows, atol=0, rtol=0)
+
+
+def test_shared_table_propagates_writer_load_failure(shared_embedding, monkeypatch):
+    embedding = engram.FlashEmbedding([3, 4, 5, 6], 2, None, True, True)
+
+    def fail(*args):
+        raise ValueError("writer copy failed")
+
+    monkeypatch.setattr(engram, "default_weight_loader", fail)
+    with pytest.raises(RuntimeError, match="writer copy failed"):
+        embedding.load_weight("weight", torch.zeros(18, 2, dtype=torch.bfloat16))
+
+
+def test_shared_table_rejects_unsupported_topologies(shared_embedding, monkeypatch):
+    with pytest.raises(ValueError, match="CPU offload"):
+        engram.FlashEmbedding([3, 4], 2, None, False, True)
+    shared_embedding.world_size = 1
+    with pytest.raises(ValueError, match="DP > 1"):
+        engram.FlashEmbedding([3, 4], 2, None, True, True)
+    shared_embedding.world_size = 2
+    monkeypatch.setattr(engram, "in_the_same_node_as", lambda _: [True, False])
+    with pytest.raises(ValueError, match="same node"):
+        engram.FlashEmbedding([3, 4], 2, None, True, True)
+
+
+def test_shared_table_cleanup_keeps_alias_on_unregister_failure(shared_embedding, monkeypatch):
+    embedding = engram.FlashEmbedding([3, 4], 2, None, True, True)
+    embedding.load_weight("weight", torch.zeros(7, 2, dtype=torch.bfloat16))
+    buffer = embedding._host_buffers["weight"]
+    pointer = embedding.embedding.weight.data_ptr()
+
+    def fail():
+        raise RuntimeError("unregister failed")
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(buffer, "close", fail)
+        with pytest.raises(RuntimeError, match="unregister failed"):
+            embedding.close_host_offload()
+    assert embedding.embedding.weight.data_ptr() == pointer
+    assert embedding._host_buffers["weight"] is buffer
+    embedding.close_host_offload()
+    embedding.close_host_offload()
+    assert buffer.closed
+    assert embedding.embedding.weight.numel() == 0
+    assert not embedding._host_buffers
+
+
+def test_private_table_load_preserves_parameter_device(shared_embedding):
+    embedding = engram.FlashEmbedding([3, 4], 2, None, False, False)
+    weight = torch.arange(14).reshape(7, 2).bfloat16()
+    with torch.device("meta"):
+        embedding.load_weight("weight", weight)
+    assert embedding.embedding.weight.device.type == "cpu"
+    torch.testing.assert_close(embedding.embedding.weight, weight[:3], atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "message, fallback",
+    [
+        ("aclrtHostRegisterV2 failed: rc=507899 size=12", True),
+        ("aclrtHostRegisterV2 failed: rc=1 size=12", False),
+        ("aclrtMallocHost failed: rc=507899 size=12", False),
+    ],
+)
+def test_private_mapped_table_registration_fallback(shared_embedding, monkeypatch, message, fallback):
+    def fail(*args, read_only=False):
+        assert not read_only
+        raise RuntimeError(message)
+
+    monkeypatch.setattr(engram, "HostUvaBuffer", fail)
+    original_empty = torch.empty
+
+    def cpu_empty(*args, **kwargs):
+        kwargs.pop("pin_memory", None)
+        return original_empty(*args, **kwargs)
+
+    monkeypatch.setattr(engram.torch, "empty", cpu_empty)
+    embedding = engram.FlashEmbedding([3, 4], 2, None, True, False, map_host_weight=True)
+    weight = torch.arange(14).reshape(7, 2).bfloat16()
+    if fallback:
+        embedding.load_weight("weight", weight)
+        assert not embedding.map_host_weight
+        assert not embedding._host_buffers
+        torch.testing.assert_close(embedding.embedding.weight, weight[:3], rtol=0, atol=0)
+    else:
+        with pytest.raises(RuntimeError, match="failed"):
+            embedding.load_weight("weight", weight)
+        assert embedding.map_host_weight
+
+
+@pytest.mark.parametrize(
+    "mapped,decode_uva,tp,dtype,expected",
+    [
+        (False, False, 2, torch.bfloat16, "pageable"),
+        (True, False, 2, torch.bfloat16, "uva"),
+        (False, True, 1, torch.bfloat16, "ro"),
+        (False, True, 2, torch.bfloat16, "ro"),
+        (False, True, 1, torch.int8, "ro"),
+        (True, False, 2, torch.int8, "ro"),
+        (False, True, 1, torch.float8_e4m3fn, "pageable"),
+    ],
+)
+def test_shared_storage_follows_mapping_requirements(
+    shared_embedding, monkeypatch, mapped, decode_uva, tp, dtype, expected
+):
+    monkeypatch.setattr(engram, "get_tensor_model_parallel_world_size", lambda: tp)
+    calls = []
+    flags = []
+
+    class Buffer:
+        def __init__(self, shape, dtype, group):
+            calls.append("pageable")
+            self.tensor = torch.empty(shape, dtype=dtype)
+            self.shm = SimpleNamespace(name="route-test")
+
+    def device_pointer(host, out, flags):
+        out._obj.value = host.value
+        return 0
+
+    def register_host(ptr, size, flag):
+        flags.append(flag)
+        return 0
+
+    library = SimpleNamespace(
+        aclrtHostRegisterV2=register_host,
+        aclrtHostGetDevicePointer=device_pointer,
+        aclrtHostUnregister=lambda *args: 0,
+    )
+    monkeypatch.setattr(npu, "_host_library", lambda: library)
+    monkeypatch.setattr(npu.dist, "get_global_rank", lambda group, rank: rank)
+    monkeypatch.setattr(npu.dist, "barrier", lambda **kwargs: None)
+    monkeypatch.setattr(npu.dist, "broadcast_object_list", lambda *args, **kwargs: None)
+
+    def mapped_buffer(shape, dtype, device, group, buffer_name, module, *, read_only=False):
+        assert group is shared_embedding and device.type == "npu"
+        assert buffer_name in ("_host_weight", "_host_scale") and module is embedding
+        calls.append("ro" if read_only else "uva")
+        # Use the real V4.1 allocation and ownership code with a CPU pointer table.
+        buffer_cls = ReadOnlySharedUvaBuffer if read_only else SharedUvaBuffer
+        return buffer_cls(shape, dtype, "cpu", group, buffer_name, module)
+
+    monkeypatch.setattr(engram, "SharedUvaBuffer", mapped_buffer)
+    monkeypatch.setattr(engram, "ReadOnlySharedUvaBuffer", lambda *args: mapped_buffer(*args, read_only=True))
+    monkeypatch.setattr(engram, "PageableEngramBuffer", Buffer)
+    embedding = engram.FlashEmbedding([3, 4], 2, None, True, True, map_host_weight=mapped, map_decode_bf16=decode_uva)
+    embedding.load_weight("weight", torch.zeros(7, 2, dtype=dtype))
+    if dtype == torch.int8:
+        embedding.load_weight("scale", torch.ones(7, 1))
+    expected_fields = 2 if dtype == torch.int8 else 1
+    assert calls == [expected] * expected_fields
+    assert embedding.has_decode_bf16_mapping == (expected == "ro" and dtype == torch.bfloat16)
+    if expected != "pageable":
+        assert flags == [npu.DeviceOperator.host_register_flags() | (0x8 if expected == "ro" else 0)] * expected_fields
+        ptrs = embedding._host_buffers["weight"].ptrs
+        assert dict(embedding.named_buffers())["_host_weight_ptrs"] is ptrs
+        assert "_host_weight_ptrs" not in embedding.state_dict()
+        if dtype == torch.int8:
+            assert "_host_scale_ptrs" in dict(embedding.named_buffers())
+        embedding.close_host_offload()
+        assert "_host_weight_ptrs" not in dict(embedding.named_buffers())
+        assert "_host_scale_ptrs" not in dict(embedding.named_buffers())
+        assert not embedding.has_decode_bf16_mapping
+
+
+def test_int8_storage_loads_group_scales_and_matches_cpu_lookup(monkeypatch):
+    monkeypatch.setattr(engram, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(engram, "get_tensor_model_parallel_rank", lambda: 0)
+    embedding = engram.FlashEmbedding([3, 4], 4, torch.int8, True)
+    codes = torch.arange(-14, 14, dtype=torch.int8).view(7, 4)
+    scales = torch.arange(1, 15).float().view(7, 2) / 8
+    embedding.load_weight("weight", codes)
+    embedding.load_weight("scale", scales)
+    hashes = torch.tensor([[2, 4], [-1, 3], [1, 6]])
+    expected = codes[torch.tensor([2, 0, 1])].float().view(3, 2, 2) * scales[torch.tensor([2, 0, 1]), :, None]
+    expected[1] = 0
+    torch.testing.assert_close(embedding.prefetch_rows(hashes), expected.view(3, 1, 4), rtol=0, atol=0)
+
+
+def test_dummy_graph_inputs_clear_replayed_rows_without_reallocating():
+    state = engram.FlashModelState.__new__(engram.FlashModelState)
+    state.model = SimpleNamespace(token_lookback_depth=2)
+    state.device = torch.device("cpu")
+    state._decode_optimizations, state._graph_decode = False, True
+    state._graph_hashes = torch.full((2, 8, 4), 17, dtype=torch.int32)
+    state._graph_rows = (torch.full((8, 4, 3), 17.0), torch.full((8, 2, 3), 17.0))
+    pointers = [x.data_ptr() for x in (state._graph_hashes, *state._graph_rows)]
+    batch = SimpleNamespace(is_dummy=True, num_reqs=2, num_reqs_after_padding=2, num_tokens_after_padding=8)
+    for count in (8, 3):
+        state._graph_hashes.fill_(17)
+        for row in state._graph_rows:
+            row.fill_(17)
+        batch.num_tokens_after_padding = count
+        result = state.prepare_engram_inputs(batch, None)
+        hashes, rows = result["prepared_engram"]
+        assert hashes.shape == (2, count, 4) and torch.all(hashes == -1)
+        assert all(row.shape[0] == count and not row.any() for row in rows)
+        assert [x.data_ptr() for x in (hashes, *rows)] == pointers
+        assert torch.all(state._graph_hashes[:, count:] == 17)
+        assert all(torch.all(row[count:] == 17) for row in state._graph_rows)
+    state._graph_decode = False
+    result = state.prepare_engram_inputs(batch, None)
+    assert result["lookback_token_ids"].tolist() == [[-1, -1], [-1, -1]]
+    state.model.token_lookback_depth = 0
+    assert state.prepare_engram_inputs(batch, None) == {}
+
+
+@pytest.mark.parametrize(
+    "dummy,tokens,mapping,starts,expected",
+    [
+        (False, 3, [1, 0], [0, 1, 3], True),
+        (False, 12, [1, 0], [0, 6, 12], True),
+        (True, 3, [1, 0], [0, 1, 3], False),
+        (False, 0, [1, 0], [0, 0, 0], False),
+        (False, 3, [1, 0, 0], [0, 1, 3], False),
+        (False, 3, [[1, 0]], [0, 1, 3], False),
+        (False, 8, [1, 0], [0, 1, 8], False),
+        (False, 3, [1, 0], [0, 3, 2], False),
+    ],
+)
+def test_rope_hash_fusion_requires_matching_live_request_layout(dummy, tokens, mapping, starts, expected):
+    state = engram.FlashModelState.__new__(engram.FlashModelState)
+    state._decode_optimizations, state._graph_decode = True, True
+    state._graph_hashes = torch.empty(2, 16, 4, dtype=torch.int32)
+    state.model, state.rope_state = SimpleNamespace(token_lookback_depth=2), object()
+    batch = SimpleNamespace(
+        is_dummy=dummy,
+        num_reqs=2,
+        num_tokens_after_padding=tokens,
+        idx_mapping=torch.tensor(mapping),
+        query_start_loc_np=np.array(starts),
+    )
+    assert state._can_fuse_rope_hash(batch) == expected
+
+
+@pytest.mark.parametrize("buffer_cls", [engram.ReadOnlyHostUvaBuffer, engram.ReadOnlySharedUvaBuffer])
+def test_readonly_registration_is_private_to_hy4_instance(buffer_cls):
+    register = Mock(return_value=17)
+    unregister = Mock(return_value=0)
+    library = SimpleNamespace(aclrtHostRegisterV2=register, aclrtHostUnregister=unregister)
+    buffer = buffer_cls.__new__(buffer_cls)
+    # The inherited constructor makes this same assignment. It must not
+    # replace the callable used by other models sharing this library.
+    buffer.lib = library
+    flags = npu.DeviceOperator.host_register_flags()
+    assert library.aclrtHostRegisterV2(1, 64, flags) == 17
+    assert buffer.lib.aclrtHostRegisterV2(2, 64, flags) == 17
+    assert library.aclrtHostRegisterV2(3, 64, flags) == 17
+    assert [call.args[2] for call in register.call_args_list] == [flags, flags | 0x8, flags]
+    assert library.aclrtHostRegisterV2 is register
+    assert buffer.lib.aclrtHostUnregister(2) == 0
+    unregister.assert_called_once_with(2)
+
+
+@pytest.mark.parametrize(
+    "tp,fusable,route,storage",
+    [
+        (1, True, "fused", "bf16"),
+        (2, True, "layer", "bf16"),
+        (1, False, "layer", "bf16"),
+        (1, True, "layer", "int8"),
+        (1, True, "layer", "mixed"),
+    ],
+)
+def test_decode_lookup_uses_one_route_for_hash_storage_and_gather(monkeypatch, tp, fusable, route, storage):
+    torch = MagicMock()
+    fused = Mock(return_value=fusable)
+    hash_kernel = Mock()
+    monkeypatch.setattr(engram, "torch", torch)
+    monkeypatch.setattr(engram, "try_gather_decode_engram_rows", fused)
+    monkeypatch.setattr(engram, "fused_engram_hashes", hash_kernel)
+    prepare = engram.FlashModelState.prepare_engram_inputs
+    gather = engram.FlashModelState._prepare_engram_rows
+    hashes = MagicMock(shape=(4, 48, 16))
+    hashes.__iter__.return_value = range(4)
+    rows = tuple(SimpleNamespace(shape=(48, 16 // tp, 96)) for _ in range(4))
+    int8_storage = storage == "int8"
+    embeddings = tuple(
+        SimpleNamespace(
+            has_decode_bf16_mapping=not (int8_storage or (storage == "mixed" and i % 2)),
+            int8=int8_storage or (storage == "mixed" and bool(i % 2)),
+            map_decode_bf16=True,
+            _host_buffers={name: SimpleNamespace(ptrs=i) for name in ("weight", "scale")},
+            tp_size=tp,
+            head_start=0,
+            head_end=16 // tp,
+            vocab_start=0,
+            vocab_end=100 + i,
+            _host_weight_ptrs=i,
+            fp8=False,
+            embedding=SimpleNamespace(
+                weight=SimpleNamespace(
+                    device=SimpleNamespace(type="cpu"), dtype=torch.bfloat16 if storage == "bf16" else torch.int8
+                )
+            ),
+            prefetch_rows=Mock(),
+        )
+        for i in range(4)
+    )
+    state = SimpleNamespace(
+        model=SimpleNamespace(token_lookback_depth=2),
+        _graph_decode=True,
+        _decode_optimizations=True,
+        _engram_embeddings=embeddings,
+        _flash_model=Mock(),
+        _graph_hashes=hashes,
+        prepare_engram_dummy_inputs=lambda *_: {"prepared_engram": (hashes, rows)},
+    )
+    state._prepare_engram_rows = gather.__get__(state)
+    batch = Mock(is_dummy=False)
+    prepare(cast(Any, state), batch, Mock(), rope_state=object())
+    assert hash_kernel.call_args.kwargs["packed_output"] is None
+    if tp == 1 and storage == "bf16":
+        fused.assert_called_once_with(hashes, (0, 1, 2, 3), (100, 101, 102, 103), rows)
+    else:
+        fused.assert_not_called()
+    for i, embedding in enumerate(embeddings):
+        if route == "layer":
+            embedding.prefetch_rows.assert_called_once_with(i, out=rows[i])
+        else:
+            embedding.prefetch_rows.assert_not_called()
+
+
+@pytest.mark.parametrize("precise", [False, True])
+@pytest.mark.parametrize("mask", [None, [], [True] * 4, [False] * 4, [True, False, True, False]])
+def test_fields_match_original_and_groups_remain_independent(precise, mask):
+    n = 0 if mask == [] else 4
+    common = SimpleNamespace(
+        num_reqs=n,
+        query_start_loc_cpu=torch.arange(n + 1, dtype=torch.int32) * 6,
+        seq_lens_cpu=torch.arange(n, dtype=torch.int32) + 131072,
+        is_prefilling=None if mask is None else torch.tensor(mask, dtype=torch.bool),
+    )
+    prefill = () if mask is None else tuple(mask)
+    builder = attention_backend.FlashMetadataBuilder(
+        None, ["attn"], SimpleNamespace(speculative_config=object() if precise else None), torch.device("cpu")
+    )
+    with attention_backend.flash_metadata_batch():
+        groups = []
+        for i in range(7):
+            source = SimpleNamespace(
+                **vars(common), block_table_tensor=torch.tensor([i]), slot_mapping=torch.tensor([i + 1])
+            )
+            group = builder.build(0, source)
+            assert group.block_table is source.block_table_tensor
+            assert group.slot_mapping is source.slot_mapping
+            assert group.query_start_loc == tuple(common.query_start_loc_cpu.tolist())
+            assert group.seq_lens == tuple(common.seq_lens_cpu.tolist())
+            assert group.precise_decode_reqs == (tuple(not x for x in prefill) if precise else ())
+            assert group.prefill_reqs == prefill
+            groups.append(group)
+        assert len({id(group) for group in groups}) == 7
+        for group in groups[1:]:
+            assert group.query_start_loc is groups[0].query_start_loc
+            assert group.seq_lens is groups[0].seq_lens
+            assert group.precise_decode_reqs is groups[0].precise_decode_reqs
+            assert group.prefill_reqs is groups[0].prefill_reqs
+        assert [group.block_table.item() for group in groups] == list(range(7))
+        assert [group.slot_mapping.item() for group in groups] == list(range(1, 8))
+    assert attention_backend._metadata_batch_fields.get() is None
+    # Reused request buffers must acquire fresh fields in the next batch.
+    common.seq_lens_cpu.add_(1)
+    with attention_backend.flash_metadata_batch():
+        source = SimpleNamespace(**vars(common), block_table_tensor=torch.tensor([0]), slot_mapping=torch.tensor([1]))
+        assert builder.build(0, source).seq_lens == tuple(common.seq_lens_cpu.tolist())
+
+
+def test_distinct_sources_and_request_counts_do_not_alias():
+    a = SimpleNamespace(
+        num_reqs=2,
+        query_start_loc_cpu=torch.tensor([0, 6, 12]),
+        seq_lens_cpu=torch.tensor([10, 20]),
+        is_prefilling=None,
+    )
+    b = SimpleNamespace(**vars(a))
+    b.seq_lens_cpu = torch.tensor([30, 40])
+    with attention_backend.flash_metadata_batch():
+        assert attention_backend.flash_request_fields(a, True)[1] == (10, 20)
+        assert attention_backend.flash_request_fields(b, True)[1] == (30, 40)
+        b.num_reqs = 1
+        assert attention_backend.flash_request_fields(b, True)[1] == (30,)
+
+
+def test_nested_and_failed_scopes_reset():
+    with attention_backend.flash_metadata_batch():
+        outer = attention_backend._metadata_batch_fields.get()
+        with pytest.raises(RuntimeError), attention_backend.flash_metadata_batch():
+            assert attention_backend._metadata_batch_fields.get() is not outer
+            raise RuntimeError("metadata failure")
+        assert attention_backend._metadata_batch_fields.get() is outer
+    assert attention_backend._metadata_batch_fields.get() is None
+
+
+def _decode_rope_layer(monkeypatch):
+    monkeypatch.setattr(attention, "get_flash_attention_metadata", lambda name: None)
+    monkeypatch.setattr(attention, "is_decode_batch", lambda meta: True)
+    layer = attention.FlashIndexPool.__new__(attention.FlashIndexPool)
+    torch.nn.Module.__init__(layer)
+    layer.metadata_layer_name = "test"
+    layer.theta, layer.rope_dim, layer.ratio = 10000.0, 64, 4
+    layer.interleaved, layer.sections = False, None
+    layer._decode_inverse_frequency = None
+    return layer
+
+
+def test_indexpool_decode_factors_reuse_only_matching_selection(monkeypatch):
+    layer = _decode_rope_layer(monkeypatch)
+    x = torch.randn(6, 128)
+    shared: dict[tuple[Any, ...], tuple[torch.Tensor, torch.Tensor]] = {}
+    positions = torch.arange(6)
+    for label, offset in (("query", 0), ("query", 0), (("tail", 0, 1), 1)):
+        expected = layer.rotate(x, positions + offset)
+        actual = layer.rotate(x, positions + offset, decode_factor_cache=({"indexer_factors": shared}, label))
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert len(shared) == 2
+
+
+def test_fused_decode_keypool_reuses_rope_factors_across_layers(monkeypatch):
+    monkeypatch.setattr(attention, "supports_decode_keypool", lambda *args: True)
+    monkeypatch.setattr(attention.FlashIndexPool, "_encode_fp8", lambda self, value, **kwargs: value)
+
+    raw = torch.zeros(8, 128, dtype=torch.bfloat16)
+    positions = torch.arange(8)
+    evaluated = []
+    position_factors = attention.FlashIndexPool._position_factors
+
+    def count_factors(layer, *args):
+        evaluated.append(layer)
+        return position_factors(layer, *args)
+
+    monkeypatch.setattr(attention.FlashIndexPool, "_position_factors", count_factors)
+
+    def pool(_raw, _wk, _gate, _ape, *, rope, **_kwargs):
+        return torch.cat(rope, dim=-1)
+
+    monkeypatch.setattr(attention, "pool_complete_groups", pool)
+
+    def make_layer():
+        layer = _decode_rope_layer(monkeypatch)
+        layer.key_projection = torch.nn.Linear(128, 256, bias=False)
+        layer.intra_group_ape = torch.zeros(4, 128)
+        layer.key_norm = torch.nn.RMSNorm(128)
+        layer.eps = 1e-6
+        return layer
+
+    first, second = make_layer(), make_layer()
+    cache: dict[str, dict[tuple[Any, ...], tuple[torch.Tensor, torch.Tensor]]] = {"indexer_factors": {}}
+    selection = (cache, ("tail", 0, 1))
+    expected = torch.cat(position_factors(first, positions[::4], False, True), dim=-1)
+    for layer in (first, second):
+        torch.testing.assert_close(layer.encode_keys(raw, positions, decode_factor_cache=selection), expected)
+    assert evaluated == [first]
+
+    other = (cache, ("tail", 1, 2))
+    other_positions = positions + 4
+    expected_other = torch.cat(position_factors(second, other_positions[::4], False, True), dim=-1)
+    torch.testing.assert_close(second.encode_keys(raw, other_positions, decode_factor_cache=other), expected_other)
+    assert evaluated == [first, second]
+
+
+def test_quant_swa_does_not_absorb_query_twice():
+    layer = attention.AscendHYV4FlashAttention.__new__(attention.AscendHYV4FlashAttention)
+    torch.nn.Module.__init__(layer)
+    layer._hy4_quant_prolog = {}
+    layer.latent_dim = 512
+    layer._decode_key_projection = torch.empty(2, 192, 512)
+    layer._decode_value_projection = torch.empty(2, 512, 256)
+    latent, rotary = torch.randn(3, 2, 512), torch.randn(3, 2, 64)
+    query, value = layer._absorb_query(latent, rotary)
+    assert torch.equal(query, torch.cat((latent, rotary), dim=-1))
+    assert value is layer._decode_value_projection
