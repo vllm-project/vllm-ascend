@@ -169,30 +169,21 @@ class DecoderReplayState:
         skip_min_remaining: int | None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, bool]:
         num_reqs = batch.num_reqs
+        if num_reqs == 0 or not trim_requests.any():
+            return query_lens, np.zeros(num_reqs, dtype=np.int32), None, False
         window = self.layers.window
         kept_lens = np.where(trim_requests, np.minimum(query_lens, window), query_lens)
-        seq_lens_np = getattr(batch, "seq_lens_np", None)
-        base_floor = (
-            np.where(trim_requests & (query_lens > window), seq_lens_np[:num_reqs] - window, 0)
-            if seq_lens_np is not None
-            else np.zeros(num_reqs, dtype=np.int32)
-        )
+        seq_lens = batch.seq_lens_np[:num_reqs]
+        base_floor = np.where(trim_requests & (query_lens > window), seq_lens - window, 0)
         prefill_len_np = getattr(batch, "prefill_len_np", None)
         computed_np = getattr(batch, "num_computed_prefill_tokens_np", None)
-        if (
-            num_reqs == 0
-            or seq_lens_np is None
-            or prefill_len_np is None
-            or computed_np is None
-            or skip_min_remaining is None
-        ):
+        if prefill_len_np is None or computed_np is None or skip_min_remaining is None:
             return kept_lens, base_floor, None, False
 
         # Align with upstream's stateless prompt-tail boundary:
         # far chunks (seq_len <= tail_start) keep 1 fallback row and vote for
         # DP-wide zero-row skip; straddling or floored tail chunks clamp
         # decoder replay_start while keeping the cut layer unclamped.
-        seq_lens = seq_lens_np[:num_reqs]
         request_indices = batch.idx_mapping_np[:num_reqs]
         tail_eligible = trim_requests & ~self.has_mm_req[request_indices]
         tail_start = prefill_len_np[:num_reqs] - skip_min_remaining
