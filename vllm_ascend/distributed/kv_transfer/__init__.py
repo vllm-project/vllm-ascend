@@ -84,6 +84,12 @@ def register_connector():
         )
 
     KVConnectorFactory.register_connector(
+        "AscendHiddenStatesConnector",
+        "vllm_ascend.distributed.kv_transfer.hidden_states_connector",
+        "AscendHiddenStatesConnector",
+    )
+
+    KVConnectorFactory.register_connector(
         "MooncakeConnectorV1", "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector", "MooncakeConnector"
     )
 
