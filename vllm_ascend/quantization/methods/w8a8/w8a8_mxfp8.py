@@ -450,7 +450,7 @@ class AscendW8A8MXFP8DynamicLmHeadMethod(AscendW8A8MXFP8DynamicLinearMethod):
         return {"weight": torch.empty(output_size, input_size, dtype=params_dtype)}
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        if getattr(layer, "_mxfp8_transformed", False):
+        if getattr(layer, "_already_called_process_weights_after_loading", False):
             return
         weight = layer.weight.data
         if weight.dtype not in (torch.float16, torch.bfloat16):

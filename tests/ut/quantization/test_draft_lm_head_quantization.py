@@ -174,7 +174,7 @@ def test_online_mxfp8_copy_is_idempotent(a5_profile):
     head = torch.nn.Module()
     head.weight = torch.nn.Parameter(torch.arange(24, dtype=torch.float16).view(8, 3), requires_grad=False)
     head.weight_scale = torch.nn.Parameter(torch.empty(8, 1), requires_grad=False)
-    head._mxfp8_transformed = True
+    head._already_called_process_weights_after_loading = True
     with (
         patch("torch_npu.npu_dynamic_mx_quant") as quant,
     ):
