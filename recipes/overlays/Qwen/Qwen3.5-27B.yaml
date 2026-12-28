@@ -22,8 +22,8 @@ meta:
     ascend_910c: default
     ascend_910b: default
   supported_variants:
-    ascend_910c: [default, fp8, gptq_int4, ascend_w8a8_a3]
-    ascend_910b: [default, fp8, gptq_int4, ascend_w8a8_a2]
+    ascend_910c: [default, ascend_w8a8_a3]
+    ascend_910b: [default, ascend_w8a8_a2]
   hardware:
     ascend_910c: verified
     ascend_910b: supported

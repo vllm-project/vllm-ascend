@@ -8,7 +8,7 @@ meta:
   supported_variants:
     ascend_910b: [ascend_w4a8, ascend_w4a8_1214]
     ascend_910c: [ascend_w4a8, ascend_w4a8_1214]
-    ascend_950dt: [default, fp8_1214, fp8]
+    ascend_950dt: [default, fp8_1214]
   hardware:
     ascend_910b: supported
     ascend_910c: supported
