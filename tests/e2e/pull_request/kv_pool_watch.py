@@ -676,21 +676,16 @@ def _control_hit_outputs(
     prompt_ids: list[int] | None = None,
     *,
     reset_local_cache: bool = False,
-    replicas: int = 1,
 ) -> tuple[list[list[int]], float]:
-    """B leg: cold write + one local-hit round; no local hit is CONTROL_DEFECT.
-
-    ``replicas`` matches the DP width so the control outputs line up with the
-    pool leg's per-rank outputs for the H3 token comparison.
-    """
+    """B leg: cold write + one local-hit round; no local hit is CONTROL_DEFECT."""
     prompt = prompt_ids if prompt_ids is not None else build_pool_prompts(prompt_tokens)[0]
     if reset_local_cache:
         _reset_local_prefix_cache(runner)
-    runner.generate_greedy([prompt] * replicas, max_tokens)
+    runner.generate_greedy([prompt], max_tokens)
     if reset_local_cache:
         _reset_local_prefix_cache(runner)
     before = _prefix_cache_hits(runner)
-    outputs = [list(ids) for ids, _ in runner.generate_greedy([prompt] * replicas, max_tokens)]
+    outputs = [list(ids) for ids, _ in runner.generate_greedy([prompt], max_tokens)]
     after = _prefix_cache_hits(runner)
     local_hits = after - before
     assert local_hits > 0, f"CONTROL_DEFECT: B leg got no local prefix-cache hit (prefix_cache_hits Δ{local_hits:.0f})"
@@ -775,7 +770,6 @@ def run_pool_ab(
     # pool-hit and local-hit tokens diverge deterministically even when the pool
     # returns the right KV. Cases without speculative decoding pass True.
     token_identity: bool = False,
-    replicas: int = 1,
     perf_reset_local: bool = False,
     # Only for PD runners that reset decode without evicting the control's prefill prefix.
     reset_control_local: bool = False,
@@ -817,12 +811,7 @@ def run_pool_ab(
                     local_hits = 0.0
                 else:
                     outputs, local_hits = _control_hit_outputs(
-                        runner,
-                        prompt_tokens,
-                        max_tokens,
-                        prompt_ids,
-                        reset_local_cache=reset_control_local,
-                        replicas=replicas,
+                        runner, prompt_tokens, max_tokens, prompt_ids, reset_local_cache=reset_control_local
                     )
                     # B leg records local-hit output, not pool hits.
                     hits = 0.0

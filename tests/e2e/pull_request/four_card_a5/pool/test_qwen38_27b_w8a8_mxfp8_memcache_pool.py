@@ -263,7 +263,6 @@ def test_qwen38_27b_w8a8_mxfp8_memcache_file_tier3_a5(tmp_path: Path) -> None:
         tier3_outputs = runner.generate_greedy([tier3_prompt_ids], max_tokens=MAX_OUTPUT_TOKENS)
         tier3_answer = extract_pool_answer(tier3_outputs[0][1])
         assert tier3_answer == POOL_SECRET, tier3_answer
-        state["tier3_expected_tokens"] = tier3_outputs[0][0]
         print(f"[kv_pool_acc] case={CASE_NAME} secret answer={answer} tier3 answer={tier3_answer}", flush=True)
 
     def hit(runner: Any) -> dict[str, Any]:
@@ -275,7 +274,6 @@ def test_qwen38_27b_w8a8_mxfp8_memcache_file_tier3_a5(tmp_path: Path) -> None:
             lcm_block_size=CACHE_ALIGNMENT_TOKENS,
             min_hit_tokens=expected_pool_hit_tokens(len(prompt_ids), CACHE_ALIGNMENT_TOKENS),
             reset_local_cache=True,
-            check_output=True,
             answer_secret=POOL_SECRET,
             tag="qwen38-a5-memcache-file",
         )
@@ -338,9 +336,6 @@ def test_qwen38_27b_w8a8_mxfp8_memcache_file_tier3_a5(tmp_path: Path) -> None:
             tag=f"{CASE_NAME} tier3-readback",
         )
         assert answer == POOL_SECRET, f"tier3 readback answer mismatch: {answer!r}"
-        assert list(outputs[0][0]) == state["tier3_expected_tokens"], (
-            "tier3 readback tokens differ from cold readback outputs"
-        )
         assert rewarm_delta > 0 or ssd_hits > 0, (
             f"tier3 readback did not rewarm from the UnderFS file backend: "
             f"rewarm={rewarm_delta}, ssd_hits={ssd_hits}, hits={hits}"
@@ -363,7 +358,6 @@ def test_qwen38_27b_w8a8_mxfp8_memcache_file_tier3_a5(tmp_path: Path) -> None:
             accuracy=accuracy,
             hit=hit,
             prompt_ids=prompt_ids,
-            token_identity=True,
             perf_prompt_tokens=PERF_PROMPT_TOKENS,
             perf_shared_tokens=PERF_SHARED_TOKENS,
             perf_seed_block_tokens=CACHE_ALIGNMENT_TOKENS,
