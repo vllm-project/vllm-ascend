@@ -6385,9 +6385,9 @@ curl -fsS http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: applicatio
 ```
 
 For a mixed workload, set `temperature=0` for greedy requests and use
-`top_p=1`, `top_k=-1` and `min_p=0` for positive temperatures. The
-[benchmark client](../../../../benchmarks/benchmark_glm_tree_gsm8k.py)
-uses 50 greedy and 50 temperature-0.5 requests per concurrency. Provide
+`top_p=1`, `top_k=-1` and `min_p=0` for positive temperatures. At each
+concurrency level, the benchmark below sends 50 greedy requests and
+50 requests with `temperature=0.5`. Run it from the repository root. Provide
 a JSON array of GSM8K test records in source order, with the zero-based
 index `i`, the same four-shot `input_ids` for every run, and the
 numeric reference `ref`. Each run needs a new output directory.
