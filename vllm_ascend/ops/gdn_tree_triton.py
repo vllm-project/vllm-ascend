@@ -3,6 +3,7 @@
 
 import torch
 from vllm.triton_utils import tl, triton
+from vllm_ascend import _build_info
 
 
 @triton.jit(do_not_specialize=["B"])
@@ -119,10 +120,11 @@ def tree_recurrent(q, k, v, g, beta, state, offsets, pages, columns):
     heads, dk = q.shape[-2:]
     nv, dv = v.shape[-2:]
     rows = offsets.numel() - 1
+    block_v = 32 if rows == 1 and dk == 128 and dv == 128 and _build_info.__device_type__ == "A5" else 64
     assert pages.stride(1) == 1 and columns.is_contiguous()
     assert pages.shape[1] >= columns.shape[1] and pages.shape[0] >= rows
     out = torch.empty_like(v)
-    recurrent_gated_delta_rule_tree_kernel[(triton.cdiv(dv, 64), nv, rows)](
+    recurrent_gated_delta_rule_tree_kernel[(triton.cdiv(dv, block_v), nv, rows)](
         q,
         k,
         v,
@@ -142,7 +144,7 @@ def tree_recurrent(q, k, v, g, beta, state, offsets, pages, columns):
         dv,
         state.stride(0),
         nv // heads,
-        64,
+        block_v,
         triton.next_power_of_2(dk),
         rows,
     )
