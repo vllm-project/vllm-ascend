@@ -970,5 +970,9 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
         if indices.numel() == 0:
             return kv_c_normed[:0], k_pe[:0]
         packed = gathered.index_select(0, indices)
-        latent, rope = packed.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
+        # The latent cache may be physically padded (e.g. Mistral 4: 256 -> 512);
+        # split at the physical rank and let the caller slice back to the
+        # semantic rank, as the non-DCP prefill path does.
+        cache_rank = getattr(self, "kv_cache_lora_rank", self.kv_lora_rank)
+        latent, rope = packed.split([cache_rank, self.qk_rope_head_dim], dim=-1)
         return latent.contiguous(), rope.contiguous()
