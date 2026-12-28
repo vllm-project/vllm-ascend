@@ -86,7 +86,8 @@ inline void resolve_residency(
     const std::optional<at::Tensor> &miss_mask, const std::optional<at::Tensor> &stats,
     int64_t host_rows, int64_t hot_block_size, int64_t source_block_size,
     int64_t resident_block_size, int64_t resident_null_block,
-    int64_t attention_block_stride, int64_t union_rows, int64_t attention_capacity)
+    int64_t attention_block_stride, int64_t union_rows, int64_t attention_capacity,
+    int64_t core_mode)
 {
     const int64_t topk = logical.size(1);
     // EXEC_NPU_CMD binds arguments to non-const lvalue references, so every
@@ -145,6 +146,7 @@ inline void resolve_residency(
         resident_stride, hot_table_stride,
         attention_stride, counts_stride,
         miss_mask_bytes,
+        core_mode,
         dgi, lru, output, resolved, errors,
         attention_t, counts_t,
         swap_host_t, swap_device_t,

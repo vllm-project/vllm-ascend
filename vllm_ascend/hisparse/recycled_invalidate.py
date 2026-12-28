@@ -13,6 +13,7 @@ from vllm.logger import logger
 from vllm.triton_utils import triton
 from vllm.utils.torch_utils import async_tensor_h2d
 
+from vllm_ascend.hisparse.tiered.runtime import residency_classes_of
 from vllm_ascend.ops.triton.hisparse import (
     RECYCLED_BLOCK_BUCKET,
     RECYCLED_FLAG_COUNT,
@@ -35,6 +36,16 @@ def _normalize_blocks(block_ids, block_size):
     if not blocks or blocks[0] < 0 or blocks[-1] * block_size + block_size - 1 > _INT32_MAX:
         return None
     return blocks
+
+
+def _slot_maps(worker):
+    """The slot maps recycled Host slots must be dropped from, in group order:
+    every residency class of the role-tiered runtimes, or each index group's
+    own map for runtimes Core built."""
+    classes = residency_classes_of(worker.leader_runtimes)
+    if classes:
+        return classes
+    return [runtime.index_group for runtime in worker.leader_runtimes]
 
 
 class RecycledGroupInvalidator:
@@ -60,7 +71,11 @@ class RecycledGroupInvalidator:
             or not worker.leader_runtimes
         ):
             return None
-        tables = tuple(runtime.index_group.device_global_indices for runtime in worker.leader_runtimes)
+        # Every residency class owns a slot map; recycled Host slots must be
+        # dropped from all of them. A class shared by layers of several
+        # index groups appears once.
+        classes = _slot_maps(worker)
+        tables = tuple(cls.device_global_indices for cls in classes)
         first = tables[0]
         if first.device.type != "npu" or first.ndim != 2 or not first.numel():
             return None
@@ -83,7 +98,7 @@ class RecycledGroupInvalidator:
             return None
         owner._prewarm(dummy_states)
         logger.info(
-            "HiSparse recycled invalidation prewarmed: rank=%d groups=%d state_dtype=int64 bucket=%d",
+            "HiSparse recycled invalidation prewarmed: rank=%d slot_maps=%d state_dtype=int64 bucket=%d",
             owner._rank,
             len(tables),
             RECYCLED_BLOCK_BUCKET,
@@ -149,11 +164,15 @@ class RecycledGroupInvalidator:
             or indices.storage_offset() != 0
             or not 0 < indices.numel() <= self._states
             or indices.data_ptr() % _JIT_POINTER_ALIGNMENT
-            or len(worker.leader_runtimes) != len(self._tables)
         ):
             return False
-        for runtime, table, address in zip(worker.leader_runtimes, self._tables, self._addresses, strict=True):
-            current = runtime.index_group.device_global_indices
+        # Re-derive the bound classes; a class added since binding or a
+        # replaced slot map falls back to Core's path.
+        classes = _slot_maps(worker)
+        if len(classes) != len(self._tables):
+            return False
+        for cls, table, address in zip(classes, self._tables, self._addresses, strict=True):
+            current = cls.device_global_indices
             if (
                 current is not table
                 or current.data_ptr() != address

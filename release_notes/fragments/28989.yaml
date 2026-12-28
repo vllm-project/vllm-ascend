@@ -1,0 +1,14 @@
+pr: 28989
+entries:
+  - category: feature
+    text: >-
+      Added HiSparse role-tiered KV residency on Ascend, enabled with
+      additional_config.hisparse_residency_config.role_tiered_offload=true:
+      the layers producing an index group's top-k and the layers reusing it
+      draw separate device groups, and under memory pressure the scheduler
+      releases the followers' pages first while the leaders' pages stay on
+      the device. On GLM-5.2 (A3, 64K tokens, 6000-block pool) decode TPOT is
+      0.8 ms lower than the legacy layout and within measurement noise of
+      the no-offload floor. Validated with GLM-5.2 only; a model that builds
+      its HiSparse index group itself needs AscendSparseMLAIndexGroupBuilder
+      for the layout. Default off; no change for existing deployments.

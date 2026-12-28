@@ -42,6 +42,8 @@ from vllm_ascend.hisparse.ascend_hisparse_cache_handle import (
 from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT
 from vllm_ascend.hisparse.c8 import c8_storage_view
 from vllm_ascend.hisparse.pcp import hisparse_write_target, prepare_pcp_query_metadata, prepare_pcp_query_states
+from vllm_ascend.hisparse.tiered.layout import is_role_tiered
+from vllm_ascend.hisparse.tiered.runtime import AscendSparseMLAIndexGroupBuilder
 from vllm_ascend.hisparse.urma_group import (
     register_urma_index_layer,
     resolve_direct,
@@ -263,6 +265,13 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 self.topk_indices_buffer,
                 max_decode_rows=get_sparse_mla_index_group_max_rows(self.vllm_config),
             )
+        if is_role_tiered(self.vllm_config):
+            # The model hands every layer the same builder, and a layer that
+            # reuses the top-k joins the group the previous layer opened on it.
+            # Keep that object, so the sharing survives, with the group class
+            # that builds the Ascend runtime instead of Core's. Without the
+            # role-tiered layout Core's group builds Core's runtime.
+            builder.__class__ = AscendSparseMLAIndexGroupBuilder
         if self.enable_sparse_sfa_c8:
             row_width = self.sfa_qsfa_packed_kv_head_dim
         else:

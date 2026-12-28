@@ -43,6 +43,7 @@ constexpr size_t kHotTableStrideAttr = 11;
 constexpr size_t kAttentionStrideAttr = 12;
 constexpr size_t kCountsStrideAttr = 13;
 constexpr size_t kByteMissMaskAttr = 14;
+constexpr size_t kCoreModeAttr = 15;
 
 ge::graphStatus TileResolve(gert::TilingContext* context,
                             HisparseResolveResidencyTilingData& tiling) {
@@ -87,8 +88,14 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     const auto* unionRows = attrs->GetInt(kMaxUnionRowsAttr);
     const auto* attentionCapacity = attrs->GetInt(kAttentionCapacityAttr);
     OP_CHECK_IF(hostRows == nullptr || hotBlockSize == nullptr || attentionBlockStride == nullptr ||
-                    unionRows == nullptr || attentionCapacity == nullptr,
+                    unionRows == nullptr || attentionCapacity == nullptr ||
+                    attrs->GetInt(kCoreModeAttr) == nullptr,
                 OP_LOGE(context->GetNodeName(), "required attributes are missing."),
+                return ge::GRAPH_FAILED);
+    const int64_t coreMode = *attrs->GetInt(kCoreModeAttr);
+    OP_CHECK_IF(coreMode < 0 || coreMode > 2,
+                OP_LOGE(context->GetNodeName(),
+                        "coreMode must be 0 (cooperative), 1 (one AIV per request group) or 2 (cooperative, few blocks)."),
                 return ge::GRAPH_FAILED);
     OP_CHECK_IF(*unionRows <= 0 || *unionRows > hot,
                 OP_LOGE(context->GetNodeName(), "maxUnionRows must fit the hot cache."),
@@ -326,14 +333,40 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
                                wsP2HitsBytes + wsP3EvictBytes + wsP3HitsBytes + wsMetaBytes;
         const uint64_t maxCoopGroups = std::min<uint64_t>(static_cast<uint64_t>(rows),
                                                           static_cast<uint64_t>(aivNum / 2));
+        // coreMode 1 launches one block per request group: the arch22 entry
+        // then takes its single-core-per-group path (G * 2 > blockDim) and
+        // never reaches a chip-wide SyncAll. A request schedules at most
+        // qmax = maxUnionRows / topk rows (speculative depth + 1), so the
+        // group count is at least ceil(rows / qmax) and the inequality holds
+        // for every batch mix; with qmax == 1 this is one block per row. The
+        // workspace is still sized for the cooperative layout; that path
+        // simply does not use it.
+        const int64_t qmax = std::max<int64_t>(1, *unionRows / std::max<int64_t>(topk, 1));
+        const int64_t groups = (rows + qmax - 1) / qmax;
+        // coreMode 2 keeps the cooperative wave but launches as few blocks as
+        // it needs: two per request group, eight at least. A class whose pages
+        // are on the device (a pinned leader class) takes the device-hit exit,
+        // whose cost is the launch and the per-block setup: a 2048-row top-k
+        // maps in ~12 us on 8 blocks against ~24 us on every AIV. The wave
+        // still finds a core pair per group, so the miss path stays correct.
+        constexpr uint32_t kCoopBlocksPerGroup = 2;
+        constexpr uint32_t kCoopBlocksMin = 8;
+        uint32_t blockDim = aivNum;
+        if (coreMode == 1) {
+            // An empty batch (warmup, profiling) still launches one block.
+            blockDim = static_cast<uint32_t>(std::max<int64_t>(1, groups));
+        } else if (coreMode == 2) {
+            blockDim = static_cast<uint32_t>(std::min<int64_t>(
+                aivNum, std::max<int64_t>(kCoopBlocksMin, kCoopBlocksPerGroup * groups)));
+        }
         coopEnabled = 1;
         tiling.set_coopEnabled(coopEnabled);
-        tiling.set_usedCoreNum(aivNum);
+        tiling.set_usedCoreNum(blockDim);
         tiling.set_coopGroupStrideBytes(coopGroupStrideBytes);
         tiling.SaveToBuffer(rawTiling->GetData(), rawTiling->GetCapacity());
         rawTiling->SetDataSize(tiling.GetDataSize());
         context->SetTilingKey(1);
-        context->SetBlockDim(aivNum);
+        context->SetBlockDim(blockDim);
         OP_CHECK_IF(context->SetScheduleMode(1U) != ge::GRAPH_SUCCESS,
                     OP_LOGE(context->GetNodeName(), "SetScheduleMode(1) failed."),
                     return ge::GRAPH_FAILED);

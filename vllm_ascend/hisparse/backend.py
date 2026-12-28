@@ -91,13 +91,20 @@ def prepare_hisparse_workspaces(forward_context: dict[str, Any], *, vllm_config:
     """Create real next-binding storage before Worker memory profiling.
 
     Core fixes group geometry when loading the model. Retain one scratch owner
-    per actual group, and fresh C8 lengths for each consumed binding generation.
-    Core's total-consumption measurement includes these retained allocations.
+    per actual group, plus the scratch of the follower class of a role-tiered
+    group, and fresh C8 lengths for each consumed binding generation. Core's
+    total-consumption measurement includes these retained allocations.
     """
+    from vllm.config import get_current_vllm_config_or_none
     from vllm.v1.worker.workspace import current_workspace_manager
 
     prefetch_groups: dict[torch.device, list[HiSparseIndexGroup]] = {}
     leaders = []
+    from vllm_ascend import ascend_config
+    from vllm_ascend.hisparse.tiered.layout import is_role_tiered
+
+    config = get_current_vllm_config_or_none() or ascend_config._INIT_VLLM_CONFIG
+    tiered = config is not None and is_role_tiered(config)
     for layer in forward_context.values():
         cache = getattr(layer, "hisparse_cache", None)
         if cache is None:
@@ -124,6 +131,14 @@ def prepare_hisparse_workspaces(forward_context: dict[str, Any], *, vllm_config:
                 key, lambda runtime=runtime: _allocate_resolver_workspace(runtime)
             )
             group._ascend_profiled_resolver = workspace
+        if tiered and getattr(group, "_ascend_profiled_follower_resolver", None) is None:
+            # The follower class resolves on the copy stream beside the leader
+            # class's resolver on the compute stream; the two cannot share the
+            # resolver's output scratch.
+            key = ("ascend_hisparse_follower_resolver", object())
+            group._ascend_profiled_follower_resolver = current_workspace_manager().get_persistent_resource(
+                key, lambda runtime=runtime: _allocate_resolver_workspace(runtime)
+            )
         if not hasattr(runtime, "_ascend_profiled_cache_ops"):
             runtime._ascend_profiled_cache_ops = workspace, _allocate_attention_lengths(runtime)
 
@@ -165,6 +180,22 @@ def ensure_hisparse_prefetch_streams(forward_context: dict[str, Any]) -> None:
         stream = get_aux_stream(device, "hisparse_prefetch", avoid_current=True)
         for group in groups:
             group.copy_stream = stream
+
+
+def resolver_core_mode(runtime: Any) -> int:
+    """The resolver's launch shape for a runtime: ``0`` the cooperative wave on
+    every AIV (Core's runtime, one class), ``1`` one AIV per request group (a
+    follower class resolving beside compute on another stream), ``2`` the
+    cooperative wave on few blocks (a leader class, on the device while the
+    followers are released, whose device-hit exit costs the launch and the
+    per-block setup: a 2048-row top-k maps in ~12 us on 8 blocks against ~24 us
+    on every AIV)."""
+    residency_class = getattr(runtime, "residency_class_name", None)
+    if residency_class is None:
+        return 0
+    from vllm_ascend.hisparse.tiered.spec import HISPARSE_FOLLOWER_CLASS
+
+    return 1 if residency_class == HISPARSE_FOLLOWER_CLASS else 2
 
 
 class AscendHiSparseBackend(HiSparseBackend):
@@ -225,10 +256,20 @@ class AscendHiSparseBackend(HiSparseBackend):
 
     def create_cache_ops(self, runtime: HiSparseRuntime) -> Any:
         from vllm_ascend.hisparse.cache_ops import HiSparseNPUOps
+        from vllm_ascend.hisparse.tiered.spec import HISPARSE_FOLLOWER_CLASS
 
         group = runtime.index_group
         prepared = getattr(runtime, "_ascend_profiled_cache_ops", None)
-        if runtime is group.leader:
+        # Core's runtime has no residency class: it is never a follower.
+        if getattr(runtime, "residency_class_name", None) == HISPARSE_FOLLOWER_CLASS:
+            # A role-tiered follower class resolves on the copy stream while
+            # the leader class resolves on the compute stream: it needs its
+            # own scratch. Every layer of the class reads the one its group
+            # prepared.
+            workspace = getattr(group, "_ascend_profiled_follower_resolver", None)
+            if workspace is None:
+                workspace = group._ascend_profiled_follower_resolver = _allocate_resolver_workspace(runtime)
+        elif runtime is group.leader:
             workspace = prepared[0] if prepared is not None else _allocate_resolver_workspace(runtime)
         else:
             leader_ops = group.leader.cache_ops
@@ -275,12 +316,14 @@ class AscendHiSparseBackend(HiSparseBackend):
                 or packed_cache_row_capacity(hot.cache) > attention_capacity
             ):
                 raise ValueError("HiSparse BF16 resolver and attention views have incompatible row mappings")
+        core_mode = resolver_core_mode(runtime)
         ops = HiSparseNPUOps(
             mapping,
             workspace,
             attention_capacity=attention_capacity,
             attention_block_stride=attention_block_stride,
             attention_lengths=attention_lengths,
+            core_mode=core_mode,
         )
         if is_c8:
             _bind_overlap_host_cache(runtime, ops)

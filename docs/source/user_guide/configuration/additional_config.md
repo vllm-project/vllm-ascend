@@ -40,6 +40,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `ascend_compilation_config`         | dict | `{}`    | Configuration options for Ascend compilation                                                              |
 | `ascend_warmup_config`              | dict | `{}`    | Configuration options for startup warmup that overlaps weight loading                                     |
 | `sparse_kv_offload_config` | dict | `{}` (offload disabled) | Sparse Decode KV offload. Enable only on D; 950DT&950PR products are not supported. See [Mooncake V2 with SFA KV Offload](../feature_guide/mooncake_sfa_v2.md#sparse-kv-offload-settings) for the Mooncake configuration and parameter defaults. |
+| `hisparse_residency_config` | dict | `{}` | Role-tiered residency for [HiSparse](../feature_guide/hisparse.md#role-tiered-residency): leaders and followers of an index group draw separate device groups and follower pages are released first. |
 | `eplb_config`                       | dict | `{}`    | Ascend extensions for upstream EPLB. See [Expert Parallelism Load Balancer](../feature_guide/expert_parallelism_load_balancer.md). |
 | `scheduler_config`                  | dict | `{}`    | Configuration options for Ascend scheduler extensions, including balance scheduling, recompute scheduling, Decoder Append-Prefill, DyntraLB, and ShortRequestFirst. |
 | `refresh`                           | bool | `False` | Whether to refresh global Ascend configuration content. This is usually used by RLHF or UT/E2E test case. |
@@ -167,6 +168,30 @@ profiling, and incompatible routers use native routing.
 
 For the algorithm, input constraints, and tests, see the
 [expert-pool operator document](https://github.com/vllm-project/vllm-ascend/blob/159767fb7d15bdc21002737c459fe35d1fb4535c/vllm_ascend/ops/triton/docs/deepseek_expert_pool.md).
+
+<span id="hisparse_residency_config"></span>**hisparse_residency_config**
+
+HiSparse keeps the KV of a sparse-attention model on the host and a per-request
+subset of its pages on the device. Core lays one block per index group, so the
+layer producing the group's top-k (the leader) and the layers reusing it (the
+followers) are evicted together. With `role_tiered_offload`, the two roles draw
+separate device and hot groups; the scheduler then releases follower pages as
+soon as the request reads host, keeps leader pages on the device until the pool
+runs lower still, and releases leader pages only on demand. A model without
+index sharing keeps Core's layout, and so does every deployment that leaves
+the switch off.
+
+| Name | Type | Default | Description |
+| ---- | ---- | ------- | ----------- |
+| `role_tiered_offload` | bool | `false` | Lay leaders and followers out in separate device groups and release follower pages first; a decode step resolves the follower classes on the group's copy stream with one AI Vector core per request group, and leader pages stay on the device until the pool runs lower still. Requires HiSparse. |
+
+```bash
+--additional-config '{"hisparse_residency_config":{"role_tiered_offload":true}}'
+```
+
+The layout costs about a quarter more pool bytes per page (more device and hot
+groups), and a step without any eviction runs one extra resolver pass per class.
+Leader staging and follower overlap need the Ascend resolver kernel.
 
 <span id="engram_config"></span>**engram_config: local storage and shared pools**
 
