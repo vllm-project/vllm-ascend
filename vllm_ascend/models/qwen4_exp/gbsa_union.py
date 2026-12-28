@@ -10,6 +10,7 @@ from types import ModuleType
 from typing import Any
 
 import torch
+import torch_npu
 
 from vllm_ascend.ops.gbsa import GBSAQuantMode
 from vllm_ascend.ops.triton.qwen4_exp.broadcast_union_inputs import broadcast_union_inputs
@@ -17,11 +18,6 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import MXFP8_HEAD_DIM
 from vllm_ascend.ops.triton.qwen4_exp.quantize_qsa_query import quantize_qsa_query
 
 from .gbsa import resolve_qsa_kv_layout
-
-try:
-    import torch_npu
-except ImportError:  # CPU-only import environments
-    torch_npu = None
 
 UNION_SIZE = 8
 BLOCK_Y = 4
@@ -51,8 +47,6 @@ class UnionScales:
             from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import quantize_qsa_mxfp4
 
             return quantize_qsa_mxfp4(query)
-        if torch_npu is None:
-            raise ImportError("MX Union GBSA requires torch_npu")
 
         if self.is_c4:
             # The E2M1 scale threshold just below 7 matches the QSA packer.
