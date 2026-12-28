@@ -656,7 +656,7 @@ def test_enforced_eager_preserves_prefill_flags(monkeypatch, initial_limit):
     with patch.object(AscendQwen4ExpModelState, "prepare_attn", return_value={"main": main, "raw": raw}):
         state.prepare_attn(batch, CUDAGraphMode.NONE, (), None, [], None)
         assert main.qsa_310_decode_inputs is None
-        assert [r.native_phase for r in raw.qsa_310_request_plan[1]] == ["decode", None]
+        assert [r.native_phase for r in raw.qsa_310_request_plan[1]] == ["decode", "prefill"]
         assert state._use_native_qsa_decode and not state.uses_sparse_qsa_graph
 
         # An unpadded decode can reuse prepared inputs without capturing a graph.

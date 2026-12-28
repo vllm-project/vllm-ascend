@@ -20,7 +20,7 @@ from vllm_ascend._310p.models.qwen4_exp.ple import (
 )
 from vllm_ascend._310p.models.qwen4_exp.qsa import configure_paged_qsa, use_native_qsa
 from vllm_ascend._310p.models.qwen4_exp.qsa_inputs import QSADecodeBatch, QSADecodeRow, stage_device_rows
-from vllm_ascend._310p.models.qwen4_exp.qsa_metadata import QSARequest
+from vllm_ascend._310p.models.qwen4_exp.qsa_metadata import QSARequest, build_request_plan
 from vllm_ascend._310p.models.qwen4_exp.qsa_sparse import (
     _select_top_groups,
     _selected_tokens,
@@ -174,7 +174,7 @@ def test_qsa_prefix_and_rejected_keys(drafts, tail):
     def append(start, values):
         pos = torch.arange(start, start + len(values))
         raw = SimpleNamespace(block_table=torch.tensor([[1]]), logical_positions=pos, slot_mapping=8 + pos % 8)
-        request = QSARequest(0, 0, len(values), 0, None)
+        request = QSARequest(0, 0, len(values), None)
         _update_indexer(indexer, values.view(-1, 1, 1), pos, raw, compressed, [request], pos.tolist())
 
     if tail:
@@ -511,3 +511,21 @@ def test_draft_replay_refreshes_position_and_physical_slot(monkeypatch):
     manager.run_fullgraph(desc)
     assert (row.positions.item(), row.main_slots.item(), row.raw_pages.item()) == (8, 32, 5)
     assert row.kv_rows[8].item() == 32
+
+
+def test_qsa_scheduler_rows_match_device_with_empty_request():
+    from vllm_ascend.models.qwen4_exp.attention_dispatch import build_qsa_request_plan
+
+    starts = torch.tensor([0, 1, 1, 4])
+    phases = torch.tensor([False, False, True])
+    plan = build_qsa_request_plan(starts, 4, phases)
+    raw = SimpleNamespace(
+        num_actual_tokens=4,
+        num_decodes=1,
+        query_start_loc=starts,
+        logical_positions=torch.tensor([17, 2047, 2048, 2049]),
+    )
+    expected = build_request_plan(raw, phases, True)
+    assert build_request_plan(raw, phases, True, request_plan=plan, computed=[17]) == expected
+    del raw.logical_positions, raw.query_start_loc
+    assert build_request_plan(raw, phases, True, request_plan=plan, computed=[17, 0, 2047]) == expected

@@ -116,7 +116,7 @@ def _update_indexer(indexer, hidden, positions, raw, compressed, requests, logic
     group_page_size = group_cache.shape[1]
     position_rows = _position_rows(positions)
     device = token_key.device
-    for req, first, stop, _, _ in requests:
+    for req, first, stop, _ in requests:
         start_pos = logical[first]
         first_close = first + (-start_pos - 1) % ratio
         raw_page = raw.block_table[req, 0].long()
@@ -242,7 +242,7 @@ def variable_paged_qsa(
     tokens = raw.num_actual_tokens
     plan = getattr(raw, "qsa_310_request_plan", None)
     # Draft and adaptive verification passes may change boundaries in place.
-    logical, requests = plan if plan is not None else build_request_plan(raw, budget)
+    logical, requests = plan if plan is not None else build_request_plan(raw)
     if compressed is not None:
         index_query, group_cache = _update_indexer(
             indexer, _input_rows(hidden, slice(tokens)), positions[..., :tokens], raw, compressed, requests, logical
@@ -257,15 +257,29 @@ def variable_paged_qsa(
         and _supports_native_layout(query, cache, index_query, scale)
         and supports_native_selection(budget, indexer.compress_ratio)
     )
-    for req, first, stop, last_dense, phase in requests:
-        mode = None
-        if compressed is None:
-            last_dense = stop
-        elif native_layout and phase == "decode":
-            mode = "standard"
-            last_dense = first
-        elif native_layout and phase == "prefill" and transformer_ops():
-            mode = "union" if stop - last_dense > 1 and union_op() is not None else "standard"
+    for req, first, stop, phase in requests:
+        if native_layout and (phase == "decode" or (phase == "prefill" and transformer_ops())):
+            mode = "union" if stop - first > 1 and union_op() is not None else "standard"
+            _native_suffix(
+                query,
+                cache,
+                output,
+                main,
+                raw,
+                compressed,
+                index_query,
+                group_cache,
+                req,
+                first,
+                stop,
+                logical,
+                scale,
+                mode,
+            )
+            continue
+
+        # Torch can share one KV gather until the selection budget is exceeded.
+        last_dense = stop if compressed is None else min(stop, first + max(0, budget - logical[first]))
         if first < last_dense:
             _dense_request(
                 query,
@@ -279,24 +293,6 @@ def variable_paged_qsa(
                 last_dense,
                 scale,
             )
-        if mode:
-            _native_suffix(
-                query,
-                cache,
-                output,
-                main,
-                raw,
-                compressed,
-                index_query,
-                group_cache,
-                req,
-                last_dense,
-                stop,
-                logical,
-                scale,
-                mode,
-            )
-            continue
         for start in range(last_dense, stop, _SPARSE_ROWS_PER_TILE):
             end = min(start + _SPARSE_ROWS_PER_TILE, stop)
             query_positions = raw.logical_positions[start:end].long()

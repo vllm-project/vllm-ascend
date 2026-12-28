@@ -123,12 +123,13 @@ def test_schedule_refreshes_counts(monkeypatch, heads):
     ],
 )
 def test_eager_dispatch_keeps_prefill_separate(monkeypatch, short, budget, ratio, dtype, page, phases, native):
+    monkeypatch.setattr(qsa_sparse, "transformer_ops", lambda: False)
     positions = torch.tensor([127, 127] if short else [4096, 2047, 2048])
     n = len(positions)
     raw = SimpleNamespace(
         num_actual_tokens=n, num_decodes=1, logical_positions=positions, query_start_loc=torch.tensor([0, 1, n])
     )
-    raw.qsa_310_request_plan = qsa_metadata.build_request_plan(raw, budget, phases, native_decode=True)
+    raw.qsa_310_request_plan = qsa_metadata.build_request_plan(raw, phases, native_decode=True)
     main = SimpleNamespace(
         slot_mapping=torch.arange(n),
         block_table=torch.tensor([[2], [5]]),
@@ -482,7 +483,7 @@ def test_prefill_tiles_use_local_suffix_length(monkeypatch, union):
     raw = SimpleNamespace(
         num_actual_tokens=len(x), logical_positions=positions, query_start_loc=torch.tensor([0, len(x)])
     )
-    raw.qsa_310_request_plan = qsa_metadata.build_request_plan(raw, 2048, [True])
+    raw.qsa_310_request_plan = qsa_metadata.build_request_plan(raw, [True])
     main = SimpleNamespace(
         slot_mapping=positions,
         block_table=torch.arange(26)[None],
@@ -499,9 +500,9 @@ def test_prefill_tiles_use_local_suffix_length(monkeypatch, union):
     )
     assert select.call_args_list[0].args[1] is select.call_args_list[1].args[1]
     assert select.call_args_list[0].args[1].shape == (6, 128, 1, 128)
-    assert [(len(call.args[0]), call.args[-1]) for call in select.call_args_list] == [(1024, 3072), (1, 3073)]
-    assert [call.kwargs.get("union", False) for call in attention.call_args_list] == [union, False]
-    assert not out[0].any() and out[1:].eq(1).all()
+    assert [(len(call.args[0]), call.args[-1]) for call in select.call_args_list] == [(1024, 3071), (2, 3073)]
+    assert [call.kwargs.get("union", False) for call in attention.call_args_list] == [union, union]
+    assert out.eq(1).all()
 
 
 def test_repacked_group_pages_have_private_tails():
@@ -718,3 +719,12 @@ def test_streamed_hash_layout_and_reload(state_dict):
     assert layer.hash_constants_cpu[2].tolist() == [0, 5]
     with pytest.raises(ValueError, match="interval"):
         load("ngram_heads_vocab_sizes", [5, 8])
+
+
+@pytest.mark.parametrize("length, phase", [(1, None), (3, None), (4, "prefill"), (2048, "prefill")])
+def test_native_prefill_requires_one_complete_group(length, phase):
+    raw = SimpleNamespace(
+        num_actual_tokens=length, logical_positions=torch.arange(length), query_start_loc=torch.tensor([0, length])
+    )
+    _, requests = qsa_metadata.build_request_plan(raw, [True])
+    assert requests[0].native_phase == phase

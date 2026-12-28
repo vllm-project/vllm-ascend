@@ -162,7 +162,6 @@ class AscendQwen4Exp310ModelState(QSAPageState, PLEHistory, AscendQwen4ExpModelS
         if not active and tables is None:
             planned = set()
             phases = getattr(batch, "is_prefilling_np", None)
-            budget = self.vllm_config.model_config.hf_text_config.indexer_budget
             for layer in self.qsa_prepared_input_adapter._layers:
                 if layer.layer_name not in metadata:
                     continue
@@ -174,7 +173,13 @@ class AscendQwen4Exp310ModelState(QSAPageState, PLEHistory, AscendQwen4ExpModelS
                 # Speculative passes may update device boundaries after metadata construction.
                 raw.qsa_310_request_plan = None
                 if not self.vllm_config.num_speculative_tokens and not layer.is_mtp_qsa:
-                    raw.qsa_310_request_plan = build_request_plan(raw, budget, phases, self._use_native_qsa_decode)
+                    raw.qsa_310_request_plan = build_request_plan(
+                        raw,
+                        phases,
+                        self._use_native_qsa_decode,
+                        request_plan=getattr(metadata[layer.layer_name], "qsa_request_plan", None),
+                        computed=getattr(batch, "num_computed_tokens_np", None),
+                    )
             if not capture and self.vllm_config.num_speculative_tokens:
                 accepted = self._num_accepted_tokens_cpu[batch.idx_mapping_np]
                 prepare_ple_decode_offsets(metadata, accepted, batch.num_scheduled_tokens)

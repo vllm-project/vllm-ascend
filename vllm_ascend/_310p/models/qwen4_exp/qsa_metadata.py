@@ -33,11 +33,10 @@ class QSARequest(NamedTuple):
     index: int
     first: int
     stop: int
-    dense_stop: int
     native_phase: str | None
 
 
-def build_request_plan(raw, budget, phases=None, native_decode=False):
+def _device_rows(raw, phases):
     """Read actual request boundaries once, retaining the original page-table row IDs."""
     tokens = raw.num_actual_tokens
     positions = raw.logical_positions[:tokens]
@@ -47,24 +46,40 @@ def build_request_plan(raw, budget, phases=None, native_decode=False):
         positions, offsets = packed[:tokens], packed[tokens:]
     logical = positions.cpu().tolist()
     starts = [min(offset, tokens) for offset in offsets.cpu().tolist()]
+    rows = (
+        (i, start, end, phases[i] if phases is not None and i < len(phases) else None)
+        for i, (start, end) in enumerate(zip(starts, starts[1:]))
+        if start < end
+    )
+    return logical, rows
+
+
+def build_request_plan(raw, phases=None, native_decode=False, *, request_plan=None, computed=None):
+    """Reuse the scheduler plan only for complete, non-speculative batches."""
+    scheduled = (
+        request_plan is not None
+        and request_plan.covered_rows == raw.num_actual_tokens
+        and computed is not None
+        and (not request_plan.requests or request_plan.requests[-1].request_index < len(computed))
+    )
+    if scheduled:
+        logical = []
+        rows = ((r.request_index, r.query_start, r.query_end, r.is_prefill) for r in request_plan.requests)
+    else:
+        logical, rows = _device_rows(raw, phases)
+
     requests = []
-    for req, (first, stop) in enumerate(zip(starts, starts[1:])):
-        if first >= stop:
-            continue
-        dense_stop = min(stop, first + max(0, budget - logical[first]))
-        # A one-token prefill can be counted as a decode by the indexer.
+    for req, first, stop, prefill in rows:
+        if scheduled:
+            start = int(computed[req])
+            logical.extend(range(start, start + stop - first))
+        # LI requires at least one complete group. It infers earlier rows from the final length.
         phase = None
-        if phases is not None and req < len(phases) and logical[stop - 1] < MAX_NATIVE_CONTEXT:
-            if phases[req]:
-                suffix = logical[dense_stop:stop]
-                if suffix and suffix == list(range(suffix[0], suffix[0] + len(suffix))):
+        if prefill is not None and GROUP_SIZE <= logical[stop - 1] + 1 <= MAX_NATIVE_CONTEXT:
+            if prefill:
+                if scheduled or logical[first:stop] == list(range(logical[first], logical[first] + stop - first)):
                     phase = "prefill"
-            elif (
-                native_decode
-                and stop == first + 1
-                and req < getattr(raw, "num_decodes", 0)
-                and logical[first] >= GROUP_SIZE - 1
-            ):
+            elif native_decode and stop == first + 1 and req < getattr(raw, "num_decodes", 0):
                 phase = "decode"
-        requests.append(QSARequest(req, first, stop, dense_stop, phase))
+        requests.append(QSARequest(req, first, stop, phase))
     return logical, requests
