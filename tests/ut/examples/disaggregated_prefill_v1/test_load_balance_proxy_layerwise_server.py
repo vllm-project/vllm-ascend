@@ -732,10 +732,16 @@ def _serve_mock_backend(port):
         ids = proxy.get_api_request_ids(api, parent, body)
         async with httpx.AsyncClient(timeout=10, trust_env=False) as client:
             posts = []
+            # The metaserver URL is caller-supplied; do not POST to it
+            # wholesale. Callbacks in this mock always target the loopback
+            # test server, so rebuild the URL from the trusted host and only
+            # carry over port and path (CodeQL CWE-918).
+            metaserver = urlsplit(kv["metaserver"])
+            callback_url = f"http://127.0.0.1:{metaserver.port}{metaserver.path}"
             for index, request_id in enumerate(ids):
                 metadata = {"request_id": request_id, "do_remote_decode": True, "remote_block_ids": [[index]]}
                 for _ in range(2 if body["model"] == "duplicate" else 1):
-                    posts.append(client.post(kv["metaserver"], json=metadata))
+                    posts.append(client.post(callback_url, json=metadata))
             callbacks = await asyncio.gather(*posts)
         result = {
             "uvicorn_version": uvicorn.__version__,

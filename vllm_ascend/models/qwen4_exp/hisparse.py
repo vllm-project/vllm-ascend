@@ -28,7 +28,6 @@ from vllm_ascend.attention.sfa_hisparse import (
 )
 from vllm_ascend.hisparse.backend import packed_cache_row_capacity
 from vllm_ascend.ops.triton.qwen4_exp.qsa_hisparse import expand_qsa_decode_indices
-from vllm_ascend.utils import vllm_version_is
 
 from .gbsa import GBSA_COMPRESS_RATIO, GBSA_RESIDUAL_TOKENS, qsa_gbsa_attention
 from .lightning_indexer import QSAIndexerMetadataProtocol
@@ -230,15 +229,9 @@ def run_qsa_hisparse(
         else:
             logical.copy_(_expand_decode_indices(compact[decode]))
         group.set_logical_topk_ready(0)
-        if vllm_version_is("0.35.0"):
-            resolve_residency = cache.swap_in
-            host_block_table = cache.source_block_table
-        else:
-            resolve_residency = cache.resolve_residency
-            host_block_table = cache.host_block_table
-        physical = resolve_residency(
+        physical = cache.resolve_residency(
             metadata.req_id_per_token[decode],
-            block_table=host_block_table,
+            block_table=cache.host_block_table,
             logical_topk_indices=logical,
             block_size=metadata.block_size,
             num_valid_rows=metadata.query_start_loc[-1:],

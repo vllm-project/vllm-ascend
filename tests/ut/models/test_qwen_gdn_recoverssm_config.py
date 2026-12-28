@@ -10,6 +10,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.config import KVTransferConfig
 
 helpers = runpy.run_path(str(Path(__file__).parents[3] / "vllm_ascend/models/qwen_gdn_recoverssm.py"))
 
@@ -152,6 +153,48 @@ def test_pd_configuration_preserves_the_same_state_layout(connector, role, metho
         torch.bfloat16,
         torch.float32,
     )
+
+
+@pytest.mark.parametrize(
+    "role,architecture,model_type,pd_connector",
+    [
+        ("kv_producer", "Qwen4ExpForCausalLM", "qwen4_exp_text", "MooncakeConnectorV2"),
+        ("kv_consumer", "Qwen4MoeForConditionalGeneration", "qwen4_moe_text", "MooncakePullConnector"),
+    ],
+)
+def test_qwen4_memcache_pd_delegates_pool_policy(role, architecture, model_type, pd_connector):
+    config = make_config()
+    config.model_config.hf_config = NS(architectures=[architecture])
+    config.model_config.hf_text_config.model_type = model_type
+    pd = {"kv_connector": pd_connector, "kv_role": role}
+    # AscendStore owns backend selection. Exercise both MemCache and a different backend.
+    backend = "memcache" if role == "kv_consumer" else "mooncake"
+    store = {"kv_connector": "AscendStoreConnector", "kv_role": role, "kv_connector_extra_config": {"backend": backend}}
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="MultiConnector", kv_role=role, kv_connector_extra_config={"connectors": [pd, store]}
+    )
+    validate = helpers["validate_qwen_gdn_recoverssm"]
+    validate(config)
+
+    if role == "kv_consumer":
+        # Qwen3.5 must still reject the same valid connector pair.
+        config.model_config = make_config().model_config
+        with pytest.raises(ValueError, match="requires MooncakeConnectorV2 or MooncakePullConnector"):
+            validate(config)
+        return
+
+    for children, error in (
+        ([], "non-empty connectors list"),
+        ([store], "Mooncake P/D child connector"),
+        ([pd, {**store, "kv_role": "kv_consumer"}], r"connectors\[1\]\.kv_role"),
+        ([pd, {**store, "kv_connector": ["AscendStoreConnector"]}], r"connectors\[1\]\.kv_connector must be a string"),
+        ([pd, pd], "Unexpected or duplicate"),
+        ([pd, store, store], "Unexpected or duplicate"),
+        ([pd, {**store, "kv_connector": "MooncakeLayerwiseConnector"}], "Unexpected or duplicate"),
+    ):
+        config.kv_transfer_config.kv_connector_extra_config["connectors"] = children
+        with pytest.raises(ValueError, match=error):
+            validate(config)
 
 
 @pytest.mark.parametrize("connector", ["AscendStoreConnector", "MooncakeLayerwiseConnector", "MultiConnector", None])

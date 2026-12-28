@@ -482,7 +482,7 @@ def test_diffusion_gemma_restrictions_skip_other_models():
     validate_model_config(config, TestNPUPlatform.mock_vllm_ascend_config())
 
 
-@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Host-pinned KV cache was introduced in vLLM #60843")
+@pytest.mark.skipif(vllm_version_is("0.36.0"), reason="Host-pinned KV cache was introduced in vLLM #60843")
 def test_platform_rejects_host_pinned_kv_cache():
     config = TestNPUPlatform.mock_vllm_config()
     config.cache_config.kv_cache_host_pinned = True
@@ -514,7 +514,7 @@ def test_speculative_watermarking_preserves_other_configs(draft_method, watermar
     _validate_speculative_watermarking(config)
 
 
-@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Draft early exit was introduced in vLLM #63030")
+@pytest.mark.skipif(vllm_version_is("0.36.0"), reason="Draft early exit was introduced in vLLM #63030")
 def test_validate_draft_early_exit_rejects_enabled():
     config = SimpleNamespace(speculative_config=SimpleNamespace(draft_early_exit=True))
     with pytest.raises(ValueError, match="draft_early_exit"):
@@ -1444,14 +1444,11 @@ class TestNPUPlatform(TestBase):
         vllm_config.parallel_config.eplb_config = MagicMock(use_async=True, communicator=None, rebalance=False)
         dynamic_config = MagicMock(eplb_config=EplbConfig())
 
-        if vllm_version_is("0.35.0"):
+        with self.assertRaisesRegex(ValueError, "rebalance=True"):
             _fix_upstream_eplb_config(vllm_config, dynamic_config)
-        else:
-            with self.assertRaisesRegex(ValueError, "rebalance=True"):
-                _fix_upstream_eplb_config(vllm_config, dynamic_config)
 
-            vllm_config.parallel_config.eplb_config.rebalance = True
-            _fix_upstream_eplb_config(vllm_config, dynamic_config)
+        vllm_config.parallel_config.eplb_config.rebalance = True
+        _fix_upstream_eplb_config(vllm_config, dynamic_config)
 
         # Static EPLB keeps a fixed placement, so rebalance is not required there.
         static_config = MagicMock(eplb_config=EplbConfig(mode="static", expert_placement_path="deployment.json"))
@@ -1743,7 +1740,7 @@ class TestNPUPlatform(TestBase):
                 self.assertEqual(pass_config.sp_min_token_num, 512)
 
     def test_check_ascend_config_rejects_combining_hisparse_and_sparse_offload(self):
-        from vllm_ascend.feature_validation import _validate_sparse_kv_offload_config
+        from vllm_ascend.feature_validation import _validate_hisparse_config
 
         vllm_config = self.mock_vllm_config()
         ascend_config = self.mock_vllm_ascend_config()
@@ -1751,13 +1748,13 @@ class TestNPUPlatform(TestBase):
         ascend_config.sparse_kv_offload_config.enabled = True
 
         with pytest.raises(ValueError, match="cannot be combined with HiSparse"):
-            _validate_sparse_kv_offload_config(vllm_config, ascend_config)
+            _validate_hisparse_config(vllm_config, ascend_config)
 
         ascend_config.sparse_kv_offload_config.enabled = False
-        _validate_sparse_kv_offload_config(vllm_config, ascend_config)
+        _validate_hisparse_config(vllm_config, ascend_config)
         vllm_config.attention_config = AttentionConfig()
         ascend_config.sparse_kv_offload_config.enabled = True
-        _validate_sparse_kv_offload_config(vllm_config, ascend_config)
+        _validate_hisparse_config(vllm_config, ascend_config)
 
     def test_check_ascend_config_finegrained_tp_requires_offload_connector(self):
         from vllm_ascend.feature_validation import _validate_finegrained_tp_config
@@ -2007,6 +2004,7 @@ class TestNPUPlatform(TestBase):
         from vllm_ascend.device.hardware_profile import MoECommPolicy
 
         target_config = TestNPUPlatform.mock_vllm_config()
+        target_config.model_config.hf_config = None
         target_config.parallel_config.prefill_context_parallel_size = 1
         target_config.parallel_config.tensor_parallel_size = 2
         target_config.parallel_config.enable_expert_parallel = True
