@@ -28,6 +28,15 @@
 
 # What's Patched and how it works:
 # --------------------------------
+# * platform/patch_fastokens.py:
+#   Target: vllm.tokenizers.hf.get_cached_tokenizer.
+#   Why: ModelScope can bypass the Fastokens loader for Qwen tokenizers and leave
+#        a native tokenizer paired with a Fastokens streaming decoder.
+#   How: Wrap only native Qwen2Tokenizer and Qwen3_5Tokenizer backends
+#        before caching when both flags are set.
+#   Related PR: https://github.com/crusoecloud/fastokens/pull/112
+#   Future plan: Remove once the minimum supported Fastokens version handles these loaders.
+# --------------------------------
 # * vllm_ascend/hisparse/host_pool.py (HiSparse backend initialization):
 #   Target: vllm.v1.hisparse.runtime.allocate_pinned_host_pool.
 #   Why: AIV mapping alone does not enable DMA to pageable Host storage.
