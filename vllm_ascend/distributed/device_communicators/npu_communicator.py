@@ -17,7 +17,9 @@
 
 import torch
 import torch.distributed as dist
+import torch_npu
 from vllm.distributed.device_communicators.base_device_communicator import DeviceCommunicatorBase
+from vllm.distributed.parallel_state import in_the_same_node_as
 from vllm.logger import logger
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -168,6 +170,9 @@ class NPUCommunicator(DeviceCommunicatorBase):
         )
         self.device = torch.npu.current_device()
         self.ca_comm = None
+        self.supports_uneven_dp = (
+            unique_name.partition(":")[0] == "dp" and self.world_size > 1 and self._check_uneven_dp_support()
+        )
         # vLLM #53576 reads this CUDA-only communicator during graph capture.
         # Keep the shared coordinator protocol available without enabling the
         # FlashInfer PCIe IPC backend on NPU.
@@ -218,6 +223,59 @@ class NPUCommunicator(DeviceCommunicatorBase):
             else:
                 self.all2all_manager = None
         return super().retire_device_collectives()
+
+    def _check_uneven_dp_support(self) -> bool:
+        # HCCL on A2 rejects asymmetric inter-server groups. Only enable
+        # single-node DP, and agree on API availability once across the group.
+        if not all(in_the_same_node_as(self.cpu_group, 0)):
+            return False
+        backend = getattr(torch_npu, "distributed", None)
+        available = hasattr(backend, "all_gather_into_tensor_uneven") and hasattr(
+            backend, "reduce_scatter_tensor_uneven"
+        )
+        flag = torch.tensor([int(available)], dtype=torch.int32, device="cpu")
+        dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=self.cpu_group)
+        return bool(flag[0])
+
+    def _use_uneven(self, sizes: list[int] | None, dim: int) -> bool:
+        if sizes is None:
+            return False
+        if len(sizes) != self.world_size or min(sizes) <= 0:
+            raise ValueError("Expected one positive split size per rank")
+        if min(sizes) == max(sizes):
+            return False
+        if dim != 0 or not self.supports_uneven_dp:
+            raise NotImplementedError("Uneven HCCL collectives require dim=0 and a supported DP group")
+        return True
+
+    def all_gatherv(
+        self, input_: torch.Tensor | list[torch.Tensor], dim: int = 0, sizes: list[int] | None = None
+    ) -> torch.Tensor | list[torch.Tensor]:
+        uneven = self._use_uneven(sizes, dim)
+
+        def gather(x: torch.Tensor) -> torch.Tensor:
+            if not uneven or sizes is None:
+                return self.all_gather(x, dim)
+            if x.shape[0] != sizes[self.rank_in_group]:
+                raise ValueError("Input row count does not match the local DP split")
+            out = x.new_empty((sum(sizes), *x.shape[1:]))
+            torch_npu.distributed.all_gather_into_tensor_uneven(
+                out, x.contiguous(), output_split_sizes=sizes, group=self.device_group
+            )
+            return out
+
+        return [gather(x) for x in input_] if isinstance(input_, list) else gather(input_)
+
+    def reduce_scatterv(self, input_: torch.Tensor, dim: int = -1, sizes: list[int] | None = None) -> torch.Tensor:
+        if sizes is None or not self._use_uneven(sizes, dim):
+            return self.reduce_scatter(input_, dim)
+        if input_.shape[0] != sum(sizes):
+            raise ValueError("Input row count does not match the sum of DP splits")
+        out = input_.new_empty((sizes[self.rank_in_group], *input_.shape[1:]))
+        torch_npu.distributed.reduce_scatter_tensor_uneven(
+            out, input_.contiguous(), input_split_sizes=sizes, group=self.device_group
+        )
+        return out
 
     def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
         if self.world_size == 1:
