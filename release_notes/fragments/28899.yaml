@@ -2,5 +2,6 @@ pr: 28899
 entries:
   - category: performance
     text: >-
-      Compare startup, memory, padding and serving latency for adaptive verification
-      in interactivity mode. Retest the default mode as a control.
+      Interactive variable-length verification now captures up to eight additional
+      graph sizes between 32 and 128 tokens to reduce padding. Other modes keep their
+      existing capture sizes.
