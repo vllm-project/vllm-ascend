@@ -7,7 +7,7 @@ from copy import copy
 
 import torch
 import torch.nn.functional as F
-from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context
 
 import vllm_ascend.models.glm54.qsmla as qsmla
@@ -22,7 +22,6 @@ from vllm_ascend.attention.indexer import (
     AscendHiSparseIndexerBackend,
     AscendHiSparseIndexerMetadataBuilder,
     AscendSFAIndexerBackend,
-    AscendSFAIndexerMetadataBuilder,
 )
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention
 from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl, AscendHiSparseMetadata, AscendHiSparseMetadataBuilder
@@ -41,6 +40,8 @@ from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.c8 import compact_c8_indices
 from vllm_ascend.models.glm54 import catlass, flashinfer
 from vllm_ascend.models.glm54.config import GLM54_MTP_TYPE
+from vllm_ascend.models.glm54.indexer import Glm54IndexerBackend as _BaseGlm54IndexerBackend
+from vllm_ascend.models.glm54.indexer import Glm54IndexerMetadataBuilder, uses_model_rope
 from vllm_ascend.models.glm54.quantization import Glm54MXFP8KVProjection, configure_indexer_wk
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
 from vllm_ascend.utils import ASCEND_QUANTIZATION_METHOD
@@ -129,60 +130,16 @@ def use_loop_indices():
         _loop_indices.reset(token)
 
 
-def _uses_model_rope(vllm_config):
-    return "mrope_section" in (vllm_config.model_config.hf_text_config.rope_parameters or {})
-
-
 class _Glm54RoPEMixin:
     use_rope: bool
     vllm_config: VllmConfig
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.use_rope = self.use_rope and not _uses_model_rope(self.vllm_config)
+        self.use_rope = self.use_rope and not uses_model_rope(self.vllm_config)
 
 
-class Glm54IndexerMetadataBuilder(AscendSFAIndexerMetadataBuilder):
-    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        self.use_rope = self.use_rope and not _uses_model_rope(vllm_config)
-        # Eager QLI uses the query offsets directly. Keep native plans for
-        # graph fallback when the wheel cannot capture a particular shape.
-        if (
-            getattr(kv_cache_spec, "scale_dtype", None) == torch.float8_e8m0fnu
-            and kv_cache_spec.dtype == torch.float8_e4m3fn
-            and vllm_config.model_config.enforce_eager
-            and flashinfer.enabled(vllm_config, get_ascend_config().ascend_fusion_config, "qli")
-            and flashinfer.load_qli() is not None
-        ):
-            self._qli_metadata_buffers = None
-
-
-class _Glm54IndexerMixin(AscendSFAIndexerBackend):
-    supports_mxfp8_cache = True
-
-    def __init__(self, vllm_indexer, qk_rope_head_dim):
-        super().__init__(vllm_indexer, qk_rope_head_dim)
-        configure_indexer_wk(vllm_indexer)
-        self.is_rope_neox_style = False
-        self.use_torch_npu_lightning_indexer = True
-        if self.enable_sparse_li_mxfp8:
-            config = get_current_vllm_config()
-            fusion = get_ascend_config().ascend_fusion_config
-            if flashinfer.enabled(config, fusion, "qli") and flashinfer.load_qli() is not None:
-                self.indexer_select = flashinfer.QliSelector()
-            if flashinfer.enabled(config, fusion, "qli_prolog"):
-                self._qli_config = config
-
-    def process_weights_after_loading(self) -> None:
-        super().process_weights_after_loading()
-        config = getattr(self, "_qli_config", None)
-        if config is not None:
-            from vllm_ascend.models.glm54.qli_prolog import make_prolog
-
-            # Rebuild packed state on reload even if the storage address is unchanged.
-            self.indexer_prolog = make_prolog(self, config)
-
+class Glm54IndexerBackend(_BaseGlm54IndexerBackend):
     def _resolve_cache_quantization(self, vllm_config: VllmConfig) -> tuple[bool, bool]:
         quant = vllm_config.quant_config
         if (
@@ -205,14 +162,35 @@ class _Glm54IndexerMixin(AscendSFAIndexerBackend):
         return c8, c4
 
 
-class Glm54IndexerBackend(_Glm54IndexerMixin):
-    @classmethod
-    def supports_fused_cache_store(cls) -> bool:
-        return True
+class _Glm54IndexerMixin(AscendSFAIndexerBackend):
+    """Keep GLM-5.4 scoring independent of the cache writer and metadata builder."""
 
-    @staticmethod
-    def get_builder_cls():
-        return Glm54IndexerMetadataBuilder
+    def __init__(self, vllm_indexer, qk_rope_head_dim):
+        super().__init__(vllm_indexer, qk_rope_head_dim)
+        configure_indexer_wk(vllm_indexer)
+        self.is_rope_neox_style = False
+        self.use_torch_npu_lightning_indexer = True
+
+    def _resolve_cache_quantization(self, vllm_config: VllmConfig) -> tuple[bool, bool]:
+        quant = vllm_config.quant_config
+        if (
+            vllm_config.model_config.hf_config.model_type != GLM54_MTP_TYPE
+            or quant is None
+            or quant.get_name() != ASCEND_QUANTIZATION_METHOD
+        ):
+            return super()._resolve_cache_quantization(vllm_config)
+        # The target's expanded layer IDs cannot identify the physical predictor.
+        description = getattr(quant, "quant_description", None)
+        if not isinstance(description, dict):
+            return False, False
+        prefix = self.k_cache.prefix.removesuffix(".k_cache")
+        quant_type = description.get(f"{prefix}.quant_type", description.get(f"{prefix}.wq_b.weight"))
+        dtype = vllm_config.attention_config.indexer_kv_dtype
+        c8 = dtype in ("int8", "fp8") and quant_type in ("INT8_DYNAMIC", "W8A8_MXFP8")
+        if dtype == "int8" and quant_type == "W8A8_DYNAMIC":
+            c8 = hardware_profile.get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
+        c4 = dtype == "mxfp4" and quant_type == "W8A8_MXFP8"
+        return c8, c4
 
 
 class Glm54SFAMetadataBuilder(_Glm54RoPEMixin, AscendSFAMetadataBuilder):

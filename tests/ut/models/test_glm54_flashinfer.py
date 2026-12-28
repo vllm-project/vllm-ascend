@@ -8,8 +8,43 @@ from unittest.mock import Mock, patch
 
 import torch
 
+from vllm_ascend.attention import indexer
+from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.models.glm54 import flashinfer as fi
 from vllm_ascend.models.glm54 import mla_prolog as mla
+from vllm_ascend.models.glm54.indexer import Glm54IndexerBackend, Glm54IndexerMetadataBuilder
+
+
+def _indexer():
+    impl = Glm54IndexerBackend.__new__(Glm54IndexerBackend)
+    torch.nn.Module.__init__(impl)
+    impl.n_head, impl.head_dim, impl.topk_tokens = 32, 128, 2048
+    impl.enable_sparse_li_c4 = impl.enable_sparse_li_c8 = False
+    impl.enable_sparse_li_mxfp8 = True
+    impl.indexer_select = impl.indexer_prolog = None
+    impl.wk_weights_proj = impl.wq_b = Mock()
+    impl.pcp_size = 1
+    return impl
+
+
+def _metadata(slots):
+    rows = len(slots)
+    ends = torch.tensor([rows], dtype=torch.int32)
+    lengths = torch.tensor([129], dtype=torch.int32)
+    slots = torch.tensor(slots)
+    return indexer.AscendSFAIndexerMetadata(
+        num_actual_tokens=rows,
+        slot_mapping=slots,
+        cache_scatter_indices=torch.stack((slots // 128, slots % 128), dim=1),
+        block_table=torch.tensor([[0, 1]], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, rows], dtype=torch.int32),
+        actual_seq_lengths_query=ends,
+        actual_seq_lengths_key=lengths,
+        cum_query_lens=ends,
+        seq_lens=lengths,
+        cos=torch.empty(rows, 64),
+        sin=torch.empty(rows, 64),
+    )
 
 
 class TestFlashInferGLM54(unittest.TestCase):
@@ -68,63 +103,52 @@ class TestFlashInferGLM54(unittest.TestCase):
         split = torch.cat((rotated[:, :64:2], rotated[:, 1:64:2], rotated[:, 64:]), dim=1)
         torch.testing.assert_close(split @ _hadamard_for_split_rope(matrix), rotated @ matrix, atol=2e-5, rtol=1e-5)
 
-    def test_qli_prolog_gathers_before_topk_and_skips_shared_queries(self):
-        from vllm_ascend.attention import indexer
-
+    def test_qli_prolog_scatters_before_topk_and_skips_shared_queries(self):
         hidden = torch.zeros(2, 6144, dtype=torch.bfloat16)
         q = torch.empty(2, 32, 128, dtype=torch.float8_e4m3fn)
         qs = torch.empty(2, 32, 2, 2, dtype=torch.float8_e8m0fnu)
         weights = torch.ones(2, 32)
-        local = torch.tensor([1, 2], dtype=torch.uint8)
-        scales = torch.tensor([7, 8], dtype=torch.uint8)
-        cache = (torch.zeros(4, dtype=torch.uint8), torch.zeros(4, dtype=torch.uint8))
-        meta = NS(
-            num_actual_tokens=2,
-            cos=None,
-            sin=None,
-            cache_scatter_indices=None,
-            kv_gather_block_ids=None,
-            actual_seq_lengths_query=[2],
-            actual_seq_lengths_key=[4],
-        )
+        local = torch.arange(256, dtype=torch.uint8).view(2, 128).view(q.dtype)
+        scales = torch.arange(8, dtype=torch.uint8).view(2, 1, 2, 2).view(qs.dtype)
+        meta = _metadata([128, 127])
 
-        def gather(k, sc, metadata):
-            return lambda: (k.repeat(2), sc.repeat(2), torch.tensor([0, 2, 1, 3]))
-
-        def write(k, sc, slots, _):
-            cache[0][slots], cache[1][slots] = k, sc
+        def scatter(cache, coords, updates):
+            for row, pos in enumerate(coords.tolist()):
+                cache[tuple(pos)].view(torch.uint8).copy_(updates[row].view(torch.uint8))
 
         def select(query, query_scale, scores, key, scale, metadata, topk):
-            self.assertEqual(key.tolist(), [1, 1, 2, 2])
-            self.assertEqual(scale.tolist(), [7, 7, 8, 8])
             self.assertIs(query_scale, qs)
             self.assertIs(scores, weights)
+            self.assertEqual(scale.shape, (2, 128, 1, 2, 2))
+            self.assertEqual(scale.data_ptr(), impl.k_cache.kv_cache[1].data_ptr())
+            pages, rows = metadata.cache_scatter_indices.T
+            torch.testing.assert_close(key.view(torch.uint8)[pages, rows, 0], local.view(torch.uint8))
+            torch.testing.assert_close(scale.view(torch.uint8)[pages, rows], scales.view(torch.uint8))
             return key
 
-        prolog = Mock(return_value=((q, qs, q.shape), local, scales, weights))
-        impl = NS(
-            indexer_select=select,
-            indexer_prolog=prolog,
-            _sharded_dcp=False,
-            k_cache=NS(kv_cache=cache),
-            topk_tokens=2048,
-            _select_execution_paths=Mock(return_value=(None, False, False)),
-            forward_k=Mock(return_value=(local + 2, scales, weights)),
-            _gather_cache_inputs=gather,
-            write_cache=write,
-            wk_weights_proj=Mock(),
-            wq_b=Mock(),
-        )
-        run = indexer.AscendSFAIndexerBackend.forward
-        with patch.object(indexer, "DeviceOperator"):
-            self.assertIs(run(impl, hidden, (q, qs), hidden, meta), cache[0])
-            self.assertIsNone(run(impl, hidden, None, hidden, meta, compute_topk=False))
-            self.assertEqual(cache[0].tolist(), [3, 3, 4, 4])
-            prolog.assert_called_once()
-            prolog.side_effect = RuntimeError("prolog failed")
-            with self.assertRaisesRegex(RuntimeError, "prolog failed"):
-                run(impl, hidden, (q, qs), hidden, meta)
-            impl.forward_k.assert_called_once()
+        for strided in (False, True):
+            with self.subTest(strided=strided), patch.object(indexer, "DeviceOperator") as device:
+                device.scatter_cache.side_effect = scatter
+                impl = _indexer()
+                raw = torch.zeros(2, 128 * 132, dtype=torch.uint8)
+                key = raw[:, : 128 * 128].view(2, 128, 1, 128).view(q.dtype)
+                ks = raw[:, 128 * 128 :].view(2, 128, 1, 4).view(qs.dtype)
+                if not strided:
+                    key, ks = key.contiguous(), ks.contiguous()
+                impl.k_cache = NS(kv_cache=(key, ks))
+                impl.indexer_select = select
+                impl.indexer_prolog = Mock(return_value=((q, qs, q.shape), local, scales, weights))
+                impl.forward_k = Mock(return_value=(local, scales, weights))
+                self.assertIs(impl(hidden, (q, qs), hidden, meta), key)
+                ks.view(torch.uint8).zero_()
+                self.assertIsNone(impl(hidden, None, hidden, meta, compute_topk=False))
+                self.assertEqual(ks[0, 127].view(torch.uint8).tolist(), [[4, 5, 6, 7]])
+                impl.indexer_prolog.assert_called_once()
+                impl.indexer_prolog.side_effect = RuntimeError("prolog failed")
+                with self.assertRaisesRegex(RuntimeError, "prolog failed"):
+                    impl(hidden, (q, qs), hidden, meta)
+                impl.forward_k.assert_called_once()
+                self.assertEqual(device.scatter_cache.call_count, 4)
 
     def test_routes_require_explicit_opt_in_and_matching_cache(self):
         from vllm_ascend.ascend_config import AscendFusionConfig
@@ -154,29 +178,41 @@ class TestFlashInferGLM54(unittest.TestCase):
             with patch.dict(sys.modules, {"flashinfer.glm_v5": None}):
                 self.assertIsNone(loader())
 
-    def test_grouped_scale_view_matches_native_mode_three(self):
-        from vllm_ascend.attention import indexer
-        from vllm_ascend.device.device_op import A5DeviceAdaptor
-
-        config = NS(cache_config=NS(cache_dtype="fp8"))
-        text = NS(index_n_heads=32, index_head_dim=128, index_topk=2048)
-        impl = NS(
-            head_dim=128,
-            enable_sparse_li_c4=False,
-            enable_sparse_li_c8=True,
-            enable_sparse_li_mxfp8=True,
-            enable_sparse_li_quant=True,
-            c8_k_cache_dtype=torch.float8_e4m3fn,
-            c8_k_scale_cache_dtype=torch.float8_e8m0fnu,
-            customize_spec=lambda source, **kwargs: NS(block_size=128, num_kv_heads=1, **kwargs),
+    def test_mxfp8_cache_keeps_flat_scales_and_delegates_scalar_fp8(self):
+        config = NS(
+            cache_config=NS(cache_dtype="fp8"),
+            model_config=NS(dtype=torch.bfloat16),
+            attention_config=NS(indexer_kv_dtype="mxfp8"),
         )
-        backend = indexer.AscendSFAIndexerBackend
+        source = AscendSFAIndexerCacheSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
+        impl = _indexer()
+        impl.enable_sparse_li_mxfp8 = False
         with patch.object(indexer, "enable_sfa_dcp_replicated_indexer", return_value=False):
-            spec = backend._build_cache_spec(impl, None, config)
-        shapes, dtypes = backend.get_runtime_shapes_and_dtypes(spec, 2)
-        self.assertEqual(shapes, ((2, 128, 1, 128), (2, 128, 1, 2, 2)))
-        self.assertEqual(dtypes, (torch.float8_e4m3fn, torch.float8_e8m0fnu))
-        self.assertEqual(A5DeviceAdaptor.get_indexer_metadata_config(spec, text).quant_mode, 3)
+            spec = impl._build_cache_spec(source, config)
+            self.assertEqual(impl.num_cache_tensors, 2)
+            shapes, dtypes = impl.get_runtime_shapes_and_dtypes(spec, 2)
+            self.assertEqual(shapes, ((2, 128, 1, 128), (2, 128, 1, 4)))
+            self.assertEqual(dtypes, (torch.float8_e4m3fn, torch.float8_e8m0fnu))
+            self.assertFalse(spec.cache_sparse_li_c4 or spec.cache_sparse_li_c8)
+            config.attention_config.indexer_kv_dtype = "fp8"
+            impl.enable_sparse_li_c8 = True
+            impl.c8_k_cache_dtype, impl.c8_k_scale_cache_dtype = torch.float8_e4m3fn, torch.float32
+            scalar = impl._build_cache_spec(source, config)
+            self.assertEqual((scalar.scale_dim, scalar.scale_dtype), (1, torch.float32))
+            self.assertFalse(impl.enable_sparse_li_mxfp8)
+
+    def test_mxfp8_quantization_preserves_key_and_query_heads(self):
+        impl = _indexer()
+        for heads in (1, 32):
+            x = torch.zeros(2, heads, 128, dtype=torch.bfloat16)
+            values = torch.empty(2 * heads, 128, dtype=torch.float8_e4m3fn)
+            scales = torch.arange(2 * heads * 4, dtype=torch.uint8).view(-1, 2, 2)
+            with patch.object(indexer.torch_npu, "npu_dynamic_mx_quant", create=True, return_value=(values, scales)):
+                result, paired = impl._quantize_transformed_li_tensor(x)
+            self.assertIs(result, values)
+            self.assertEqual(paired.shape, (2, heads, 2, 2))
+            self.assertEqual(paired.dtype, torch.float8_e8m0fnu)
+            self.assertEqual(paired.data_ptr(), scales.data_ptr())
 
     def test_qli_graph_requires_safe_warm_shape(self):
         q = torch.empty(2, 32, 128)
@@ -232,83 +268,90 @@ class TestFlashInferGLM54(unittest.TestCase):
         self.assertEqual(meta.query_start_loc.tolist(), [0, 2, 7, 10])
         self.assertEqual(meta.actual_seq_lengths_key.tolist(), [6, 20, 100])
 
-    def test_decode_uses_native_mxfp8_only_when_qli_is_disabled(self):
-        from vllm_ascend.attention import indexer
-        from vllm_ascend.device.device_op import A5DeviceAdaptor
-
+    def test_decode_reuses_the_same_storage_for_catlass_and_native_mxfp8(self):
         q = torch.empty(1, 32, 128, dtype=torch.float8_e4m3fn)
         scales = torch.empty(1, 32, 2, 2, dtype=torch.float8_e8m0fnu)
         key = torch.empty(2, 128, 1, 128, dtype=q.dtype)
-        ks = torch.empty(2, 128, 1, 2, 2, dtype=scales.dtype)
-        weights = torch.zeros(1, 32)
-        meta = NS(
-            num_actual_tokens=1,
-            pcp_partitioned=False,
-            block_table=torch.tensor([[0, 1]], dtype=torch.int32),
-            query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
-            actual_seq_lengths_query=torch.tensor([1], dtype=torch.int32),
-            actual_seq_lengths_key=torch.tensor([129], dtype=torch.int32),
-            cos=None,
-            sin=None,
-            cache_scatter_indices=None,
-            kv_gather_block_ids=None,
-        )
-        impl = NS(
-            indexer_select=fi.select_indices,
-            _sharded_dcp=False,
-            enable_sparse_li_c8=True,
-            enable_sparse_li_c4=False,
-            use_torch_npu_lightning_indexer=True,
-            k_cache=NS(kv_cache=(key, ks)),
-            topk_tokens=2048,
-            _select_execution_paths=Mock(return_value=(None, False, False)),
-            forward_k=Mock(return_value=(None, None, weights)),
-            _gather_cache_inputs=Mock(return_value=(None, None, None)),
-            write_cache=Mock(),
-            wk_weights_proj=Mock(),
-            wq_b=Mock(),
-            _forward_q=Mock(return_value=(q.flatten(0, 1), scales, q.shape, weights)),
-        )
+        ks = torch.empty(2, 128, 1, 4, dtype=scales.dtype)
+        weights = torch.zeros(1, 32, dtype=torch.bfloat16)
+        meta = _metadata([128])
+        impl = _indexer()
+        impl.indexer_select = fi.select_indices
+        impl.indexer_prolog = Mock(return_value=None)
+        impl.k_cache = NS(kv_cache=(key, ks))
+        impl.forward_k = Mock(return_value=(None, None, weights))
+        impl.write_cache = Mock()
+        impl._forward_q = Mock(return_value=(q.flatten(0, 1), scales, q.shape, weights))
         expected = torch.zeros(1, 1, 2048, dtype=torch.int32)
         op = Mock(return_value=(expected, None))
+        native = Mock(return_value=(expected, None))
+        plan = Mock(return_value=torch.tensor([3], dtype=torch.int32))
+        ops = NS(quant_lightning_indexer_metadata=plan, quant_lightning_indexer=native)
         with (
-            patch.object(fi, "load_qli", return_value=op) as resolve,
+            patch.object(fi, "load_qli", return_value=op),
+            patch.dict(sys.modules, {"cann_ops_transformer": NS(ops=ops)}),
             patch.object(indexer, "DeviceOperator") as device,
         ):
-
-            def run():
-                return indexer.AscendSFAIndexerBackend.forward(impl, q, q, q, meta)
-
-            self.assertIs(run(), expected)
-            resolve.assert_called_once_with()
+            self.assertIs(impl(q, q, q, meta), expected)
             self.assertEqual(op.call_args.kwargs, {"topk": 2048, "backend": "catlass_dsl"})
-            self.assertIs(op.call_args.args[4], ks)
+            self.assertEqual(op.call_args.args[4].data_ptr(), ks.data_ptr())
+            self.assertEqual(op.call_args.args[4].shape, (2, 128, 1, 2, 2))
             op.side_effect = RuntimeError("launch failed")
             with self.assertRaisesRegex(RuntimeError, "launch failed"):
-                run()
+                impl(q, q, q, meta)
+            native.assert_not_called()
             impl.k_cache.kv_cache = (key, torch.empty(2, 128, 1, 1, dtype=torch.float32))
             with self.assertRaisesRegex(ValueError, "E8M0"):
-                run()
+                impl(q, q, q, meta)
             meta.topk_selector = Mock(return_value=expected)
-            self.assertIs(run(), expected)
+            self.assertIs(impl(q, q, q, meta), expected)
             meta.topk_selector.assert_called_once()
             self.assertEqual(op.call_count, 2)
-            device.indexer_select_post_process.assert_not_called()
 
-            # Reuse the same K and grouped scale storage on the native route.
-            impl.indexer_select = None
             impl.k_cache.kv_cache = (key, ks)
             meta.topk_selector = None
-            plan, native = Mock(), Mock(return_value=(expected, None))
-            device.indexer_select_post_process.side_effect = A5DeviceAdaptor.indexer_select_post_process
-            with patch.object(A5DeviceAdaptor, "_load_cann_quant_lightning_indexer_ops", return_value=(plan, native)):
-                self.assertIs(run(), expected)
+            impl.indexer_select = None
+            self.assertIs(impl(q, q, q, meta), expected)
             self.assertEqual(plan.call_args.kwargs["quant_mode"], 3)
             self.assertEqual(native.call_args.kwargs["quant_mode"], 3)
             self.assertIs(native.call_args.args[1], key)
+            self.assertEqual(native.call_args.args[2].dtype, torch.float32)
             self.assertIs(native.call_args.args[3], scales)
-            self.assertIs(native.call_args.args[4], ks)
-            self.assertEqual(op.call_count, 2)
+            self.assertEqual(native.call_args.args[4].data_ptr(), ks.data_ptr())
+            self.assertEqual(native.call_args.args[4].shape, (2, 128, 1, 2, 2))
+            device.indexer_select_post_process.assert_not_called()
+
+    def test_graph_fallback_consumes_prepared_mode_three_metadata(self):
+        def init(builder, *args):
+            builder.use_rope = True
+            builder._max_num_reqs = 2
+
+        spec = NS(dtype=torch.float8_e4m3fn, scale_dtype=torch.float8_e8m0fnu)
+        config = NS(model_config=NS(enforce_eager=False, hf_text_config=NS(rope_parameters={})))
+        with patch.object(indexer.AscendSFAIndexerMetadataBuilder, "__init__", init):
+            builder = Glm54IndexerMetadataBuilder(spec, [], config, torch.device("cpu"))
+        meta = _metadata([128])
+        plan = Mock(return_value=torch.tensor([7], dtype=torch.int32))
+        meta.qli_inputs = builder._qli_metadata_buffers.build(0, meta.query_start_loc, meta.seq_lens, plan)
+        self.assertEqual(plan.call_args.kwargs["quant_mode"], 3)
+        impl = _indexer()
+        key = torch.empty(2, 128, 1, 128, dtype=spec.dtype)
+        ks = torch.empty(2, 128, 1, 4, dtype=spec.scale_dtype)
+        impl.k_cache = NS(kv_cache=(key, ks))
+        impl.indexer_select = Mock(return_value=None)
+        q = torch.empty(1, 32, 128, dtype=spec.dtype)
+        qs = torch.empty(1, 32, 2, 2, dtype=spec.scale_dtype)
+        impl.indexer_prolog = Mock(return_value=((q, qs, q.shape), None, None, torch.ones(1, 32)))
+        impl.write_cache = Mock()
+        expected = torch.zeros(1, 1, 2048, dtype=torch.int32)
+        native = Mock(return_value=(expected, None))
+        ops = NS(quant_lightning_indexer_metadata=plan, quant_lightning_indexer=native)
+        with patch.dict(sys.modules, {"cann_ops_transformer": NS(ops=ops)}):
+            self.assertIs(impl(q, q, q, meta), expected)
+        plan.assert_called_once()
+        self.assertIs(native.call_args.kwargs["metadata"], meta.qli_inputs.metadata)
+        self.assertIs(native.call_args.kwargs["cu_seqlens_q"], meta.qli_inputs.query_start_loc)
+        self.assertEqual(native.call_args.kwargs["quant_mode"], 3)
 
     def test_mla_scale_layout_is_capability_gated_and_invalidated(self):
         fused = torch.arange(48, dtype=torch.uint8).view(3, 8, 2)

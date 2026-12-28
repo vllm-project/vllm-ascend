@@ -1704,7 +1704,7 @@ def _reshape_kv_cache_v2(
                 dtypes = [group_spec.dtype]
                 if group_spec.scale_dim:
                     scale_shape = group.backend.get_kv_cache_shape(*shape_args, group_spec.scale_dim)
-                    if group_spec.scale_dtype == torch.float8_e8m0fnu:
+                    if group_spec.cache_sparse_li_c4:
                         scale_shape = (*scale_shape[:-1], group_spec.scale_dim // 2, 2)
                     shapes.append(scale_shape)
                     dtypes.append(group_spec.scale_dtype)

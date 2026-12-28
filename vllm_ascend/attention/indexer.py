@@ -328,9 +328,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         key_shape: RuntimeComponentShape = (*prefix, spec.head_size)
         if not spec.scale_dim:
             return (key_shape,), (spec.dtype,)
-        scale_shape = (
-            (*prefix, spec.scale_dim // 2, 2) if spec.scale_dtype == torch.float8_e8m0fnu else (*prefix, spec.scale_dim)
-        )
+        scale_shape = (*prefix, spec.scale_dim // 2, 2) if spec.cache_sparse_li_c4 else (*prefix, spec.scale_dim)
         return (key_shape, scale_shape), (spec.dtype, spec.scale_dtype)
 
     # Bare annotations only: the buffers themselves are registered per instance
@@ -386,9 +384,6 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
 
     # ---- model-side impl interface (per-layer instance) ----
 
-    supports_mxfp8_cache = False
-    enable_sparse_li_mxfp8 = False
-
     def __init__(self, vllm_indexer: nn.Module, qk_rope_head_dim: int) -> None:
         super().__init__()
 
@@ -412,14 +407,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
 
         vllm_config = get_current_vllm_config()
         self.enable_sparse_li_c8, self.enable_sparse_li_c4 = self._resolve_cache_quantization(vllm_config)
-        self.enable_sparse_li_mxfp8 = (
-            self.supports_mxfp8_cache and vllm_config.attention_config.indexer_kv_dtype == "mxfp8"
-        )
-        self.enable_sparse_li_c8 |= self.enable_sparse_li_mxfp8
-        if self.enable_sparse_li_mxfp8:
-            self.c8_k_cache_dtype = torch.float8_e4m3fn
-            self.c8_k_scale_cache_dtype = torch.float8_e8m0fnu
-        elif self.enable_sparse_li_c8:
+        if self.enable_sparse_li_c8:
             self.c8_k_cache_dtype = kv_cache_dtype_str_to_dtype(
                 vllm_config.attention_config.indexer_kv_dtype,
                 vllm_config.model_config,
@@ -514,7 +502,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         elif self.enable_sparse_li_c8:
             head_size = self.head_dim
             dtype = self.c8_k_cache_dtype
-            scale_dim = self.head_dim // 32 if self.enable_sparse_li_mxfp8 else 1
+            scale_dim = 1
             scale_dtype = self.c8_k_scale_cache_dtype
         else:
             head_size = self.head_dim
@@ -647,11 +635,10 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         """Quantize the BF16 Hadamard result without repeating its Cube work."""
         shape_ori = x.shape
         x = x.view(-1, self.head_dim)
-        if self.enable_sparse_li_c4 or self.enable_sparse_li_mxfp8:
-            dtype = self.c8_k_cache_dtype if self.enable_sparse_li_mxfp8 else self.c4_k_op_dtype
-            x, scale = torch_npu.npu_dynamic_mx_quant(x, dst_type=dtype)
+        if self.enable_sparse_li_c4:
+            x, scale = torch_npu.npu_dynamic_mx_quant(x, dst_type=self.c4_k_op_dtype)
             scale = scale.view(*shape_ori[:-1], *scale.shape[-2:])
-            return x, scale.view(torch.float8_e8m0fnu)
+            return x, scale.view(self.c4_k_scale_cache_dtype)
         x, scale = torch_npu.npu_dynamic_quant(x, dst_type=self.c8_k_cache_dtype)
         return x, scale if defer_scale_cast else scale.to(self.c8_k_scale_cache_dtype)
 
@@ -747,7 +734,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         )
         if self.enable_sparse_li_quant:
             assert k_li_scale is not None
-            # MX formats have paired E8M0 scales. Native C8 uses a scalar.
+            # C4 scale is multi-dimensional (b*s, d/64, 2); C8 is (b*s, 1).
             # Keep all trailing dims beyond the token axis for the scatter.
             scale_per_token = k_li_scale.shape[1:]
             indexer_scale_cache = self.k_cache.kv_cache[INDEXER_SCALE_CACHE_SLOT]
@@ -799,7 +786,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         if self.enable_sparse_li_quant:
             if quantize:
                 k_li, k_li_scale = self._quantize_li_tensor(k_li, defer_scale_cast=defer_scale_cast)
-                if self.enable_sparse_li_c8 and not self.enable_sparse_li_mxfp8:
+                if self.enable_sparse_li_c8:
                     k_li_scale = k_li_scale.unsqueeze(-1)
             else:
                 # Keep the exact existing Hadamard and BF16 boundary. Only
@@ -1146,22 +1133,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         sin = indexer_metadata.sin
         q_stream, fuse_cache, fuse_store = self._select_execution_paths(k_hidden_states, indexer_metadata, compute_topk)
         q_result: tuple[torch.Tensor, torch.Tensor | None, torch.Size | None] | None = None
-        # Model adapters can fuse the two projections. The caller still owns
-        # physical cache writes, including K-only layers that reuse Top-K.
-        prolog = getattr(self, "indexer_prolog", None)
-        fused = None
-        if (
-            prolog is not None
-            and compute_topk
-            and indexer_metadata.num_actual_tokens > 0
-            and hidden_states is k_hidden_states
-            and not fuse_cache
-            and not fuse_store
-        ):
-            fused = prolog(self, hidden_states, q_c, cos, sin)
-        if fused is not None:
-            q_result, k_li, k_li_scale, indexer_weights = fused
-        elif q_stream is not None:
+        if q_stream is not None:
             q_result, k_li, k_li_scale, indexer_weights = self._forward_qk(
                 hidden_states, q_c, k_hidden_states, cos, sin, fuse_cache
             )
@@ -1340,20 +1312,6 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 return_local=self._local_topk,
                 visible_lengths=pack_visible_lengths,
             )
-        selector = getattr(self, "indexer_select", None)
-        if selector is not None:
-            assert q_li_shape_ori is not None and q_li_scale is not None
-            selected = selector(
-                q_li.view(q_li_shape_ori),
-                q_li_scale,
-                weights,
-                kv_cache[INDEXER_K_CACHE_SLOT],
-                kv_cache[INDEXER_SCALE_CACHE_SLOT],
-                indexer_metadata,
-                self.topk_tokens,
-            )
-            if selected is not None:
-                return selected
         return DeviceOperator.indexer_select_post_process(
             q_li,
             q_li_scale,
