@@ -126,6 +126,7 @@ def make_pull_scheduler(*, scheduler_cls=MooncakePullConnectorScheduler) -> Moon
     scheduler._recving_thread = None
     scheduler._heartbeat_thread = None
     scheduler._kv_lease_duration = 30
+    scheduler._zmq_timeout_ms = pull_scheduler.DEFAULT_ZMQ_TIMEOUT_MS
     return scheduler
 
 
@@ -2221,7 +2222,7 @@ def test_consumer_always_starts_heartbeat_with_configured_interval(monkeypatch, 
     monkeypatch.setattr(pull_scheduler, "logger", logger)
     receiver = MagicMock()
 
-    def create_receiver(ready):
+    def create_receiver(ready, zmq_timeout_ms=pull_scheduler.DEFAULT_ZMQ_TIMEOUT_MS):
         ready.set()
         return receiver
 
@@ -2272,3 +2273,152 @@ def test_default_producer_lease_lasts_120_seconds_and_renews_for_80(monkeypatch)
     assert thread.get_and_clear_finished_requests() == set()
     clock.return_value = 140.0
     assert thread.get_and_clear_finished_requests() == {"renewed"}
+
+
+@pytest.mark.parametrize("debug_enabled", [False, True])
+def test_request_finished_logs_delayed_free_at_debug(
+    status_logger: tuple[logging.Logger, list[logging.LogRecord]],
+    debug_enabled: bool,
+) -> None:
+    logger, records = status_logger
+    logger.setLevel(logging.DEBUG if debug_enabled else logging.INFO)
+    scheduler = make_pull_scheduler()
+    scheduler._sending_thread = make_sending_thread()
+    request = make_request(
+        request_id="request-p",
+        status=RequestStatus.FINISHED_LENGTH_CAPPED,
+        kv_transfer_params={"do_remote_decode": True},
+        output_token_ids=[123],
+    )
+
+    delay_free, _ = scheduler.request_finished(request, ([10, 11],))
+    assert delay_free is True
+    delay_records = [r for r in records if "Delaying free of" in r.getMessage()]
+    if debug_enabled:
+        assert len(delay_records) == 1
+        assert delay_records[0].levelno == logging.DEBUG
+        assert delay_records[0].getMessage() == "Delaying free of 2 blocks for request request-p"
+    else:
+        assert delay_records == []
+
+
+@pytest.mark.parametrize("timeout_ms", [100, 1000, 3000, 2**31 - 1])
+def test_scheduler_sockets_apply_configured_zmq_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+    timeout_ms: int,
+) -> None:
+    # Producer ROUTER socket applies configured timeout.
+    sending_thread = MooncakeSchedulerSendingThread(
+        host="127.0.0.1",
+        port=6000,
+        engine_id="engine-p",
+        metadata={0: make_transfer_metadata()},
+        tp_size=1,
+        pp_size=1,
+        pcp_size=1,
+        dcp_size=1,
+        use_kv_pp=False,
+        ready_event=threading.Event(),
+        zmq_timeout_ms=timeout_ms,
+    )
+    router_socket = MagicMock()
+    router_ctx = MagicMock()
+    router_ctx.__enter__.return_value = router_socket
+    sending_thread.stop_event.set()
+    monkeypatch.setattr(pull_scheduler, "zmq_ctx", MagicMock(return_value=router_ctx))
+    sending_thread.run()
+    assert router_socket.setsockopt.call_args_list == [
+        call(zmq.SNDTIMEO, timeout_ms),  # type: ignore[attr-defined]
+        call(zmq.RCVTIMEO, timeout_ms),  # type: ignore[attr-defined]
+    ]
+
+    # Consumer REQ socket pool applies configured timeout.
+    recving_thread = MooncakeSchedulerRecvingThread(threading.Event(), zmq_timeout_ms=timeout_ms)
+    req_socket = MagicMock()
+    monkeypatch.setattr(pull_scheduler.zmq, "Context", MagicMock(return_value=MagicMock()))
+    monkeypatch.setattr(pull_scheduler, "make_zmq_socket", MagicMock(return_value=req_socket))
+    recving_thread._get_remote_socket("tcp://10.0.0.1:6000")
+    assert req_socket.setsockopt.call_args_list == [
+        call(zmq.SNDTIMEO, timeout_ms),  # type: ignore[attr-defined]
+        call(zmq.RCVTIMEO, timeout_ms),  # type: ignore[attr-defined]
+    ]
+
+
+@pytest.mark.parametrize("extra, expected", [({}, 1000), ({"zmq_timeout_ms": 3000}, 3000)])
+def test_scheduler_forwards_zmq_timeout_to_control_threads(
+    monkeypatch: pytest.MonkeyPatch,
+    extra: dict[str, Any],
+    expected: int,
+) -> None:
+    # Consumer path: forwarded to MooncakeSchedulerRecvingThread.
+    consumer_cfg = SimpleNamespace(
+        kv_role="kv_consumer",
+        is_kv_consumer=True,
+        is_kv_producer=False,
+        get_from_extra_config=extra.get,
+    )
+
+    def init_base(self, vllm_config, engine_id, kv_cache_config):
+        self.kv_transfer_config = consumer_cfg
+        self.engine_id = engine_id
+        self.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
+
+    monkeypatch.setattr(MooncakeBaseConnectorScheduler, "__init__", init_base)
+    recv_factory = MagicMock()
+    recv_factory.side_effect = lambda ready, **_kw: (ready.set(), MagicMock())[1]
+    monkeypatch.setattr(pull_scheduler, "MooncakeSchedulerRecvingThread", recv_factory)
+    monkeypatch.setattr(pull_scheduler, "MooncakeHeartbeatThread", MagicMock())
+    consumer = MooncakePullConnectorScheduler(MagicMock(), "engine-d", MagicMock())
+    assert consumer._zmq_timeout_ms == expected
+    assert recv_factory.call_args.kwargs["zmq_timeout_ms"] == expected
+    consumer.shutdown()
+
+    # Producer path: forwarded to MooncakeSchedulerSendingThread.
+    producer = make_pull_scheduler()
+    producer._zmq_timeout_ms = expected
+    producer.kv_transfer_config = SimpleNamespace(is_kv_producer=True)
+    producer.tp_size = producer.pp_size = 1
+    send_factory = MagicMock()
+    send_factory.return_value.start.side_effect = lambda: send_factory.call_args.args[9].set()
+    monkeypatch.setattr(pull_scheduler, "MooncakeSchedulerSendingThread", send_factory)
+    producer.set_xfer_handshake_metadata_from_workers({0: make_transfer_metadata()})
+    assert send_factory.call_args.kwargs["zmq_timeout_ms"] == expected
+
+
+@pytest.mark.parametrize("timeout_ms", [0, -1, 99, 2**31, 1000.0, True, False, "3000", None])
+def test_invalid_zmq_timeout_configuration_raises(
+    monkeypatch: pytest.MonkeyPatch,
+    timeout_ms: Any,
+) -> None:
+    extra = {"zmq_timeout_ms": timeout_ms}
+    config = SimpleNamespace(
+        kv_role="kv_consumer",
+        is_kv_consumer=True,
+        get_from_extra_config=extra.get,
+    )
+    monkeypatch.setattr(
+        MooncakeBaseConnectorScheduler, "__init__", lambda self, *args: setattr(self, "kv_transfer_config", config)
+    )
+    recv_factory = MagicMock()
+    monkeypatch.setattr(pull_scheduler, "MooncakeSchedulerRecvingThread", recv_factory)
+    with pytest.raises(ValueError, match="zmq_timeout_ms"):
+        MooncakePullConnectorScheduler(MagicMock(), "engine", MagicMock())
+    recv_factory.assert_not_called()
+
+    with pytest.raises(ValueError, match="zmq_timeout_ms"):
+        MooncakeSchedulerRecvingThread(threading.Event(), zmq_timeout_ms=timeout_ms)
+
+    with pytest.raises(ValueError, match="zmq_timeout_ms"):
+        MooncakeSchedulerSendingThread(
+            host="127.0.0.1",
+            port=6000,
+            engine_id="engine-p",
+            metadata={0: make_transfer_metadata()},
+            tp_size=1,
+            pp_size=1,
+            pcp_size=1,
+            dcp_size=1,
+            use_kv_pp=False,
+            ready_event=threading.Event(),
+            zmq_timeout_ms=timeout_ms,
+        )

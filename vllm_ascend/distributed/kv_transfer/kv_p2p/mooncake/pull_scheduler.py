@@ -38,8 +38,11 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
+    DEFAULT_ZMQ_TIMEOUT_MS,
     ensure_zmq_recv,
     ensure_zmq_send,
+    get_zmq_timeout_ms,
+    validate_zmq_timeout_ms,
     zmq_ctx,
 )
 
@@ -77,7 +80,9 @@ class MooncakeSchedulerSendingThread(MooncakeMetadataThread):
         use_kv_pp: bool,
         ready_event: threading.Event,
         kv_lease_duration: int = DEFAULT_KV_LEASE_DURATION,
+        zmq_timeout_ms: int = DEFAULT_ZMQ_TIMEOUT_MS,
     ) -> None:
+        self.zmq_timeout_ms = validate_zmq_timeout_ms(zmq_timeout_ms)
         super().__init__(host, port, engine_id, metadata, tp_size, pp_size, pcp_size, dcp_size, use_kv_pp, ready_event)
         self.delayed_free_requests: OrderedDict[str, float] = OrderedDict()
         self.renewed_requests: OrderedDict[str, float] = OrderedDict()
@@ -156,8 +161,8 @@ class MooncakeSchedulerSendingThread(MooncakeMetadataThread):
         try:
             logger.info("Mooncake scheduler sending thread listening on %s", path)
             with zmq_ctx(zmq.ROUTER, path) as sock:  # type: ignore[attr-defined]
-                sock.setsockopt(zmq.SNDTIMEO, 1000)  # type: ignore[attr-defined]
-                sock.setsockopt(zmq.RCVTIMEO, 1000)  # type: ignore[attr-defined]
+                sock.setsockopt(zmq.SNDTIMEO, self.zmq_timeout_ms)  # type: ignore[attr-defined]
+                sock.setsockopt(zmq.RCVTIMEO, self.zmq_timeout_ms)  # type: ignore[attr-defined]
                 self.ready_event.set()
                 self._run_busy_loop(sock)
         except Exception:
@@ -288,7 +293,12 @@ class MooncakeSchedulerSendingThread(MooncakeMetadataThread):
 class MooncakeSchedulerRecvingThread(threading.Thread):
     """Send scheduler-level completion messages from D to P."""
 
-    def __init__(self, ready_event: threading.Event) -> None:
+    def __init__(
+        self,
+        ready_event: threading.Event,
+        zmq_timeout_ms: int = DEFAULT_ZMQ_TIMEOUT_MS,
+    ) -> None:
+        self.zmq_timeout_ms = validate_zmq_timeout_ms(zmq_timeout_ms)
         super().__init__(daemon=True, name="MooncakeSchedulerRecvingThread")
         self.ready_event = ready_event
         self.stop_event = threading.Event()
@@ -383,8 +393,8 @@ class MooncakeSchedulerRecvingThread(threading.Thread):
                 socket_type=zmq.REQ,  # type: ignore[attr-defined]
                 bind=False,
             )
-            sock.setsockopt(zmq.SNDTIMEO, 1000)  # type: ignore[attr-defined]
-            sock.setsockopt(zmq.RCVTIMEO, 1000)  # type: ignore[attr-defined]
+            sock.setsockopt(zmq.SNDTIMEO, self.zmq_timeout_ms)  # type: ignore[attr-defined]
+            sock.setsockopt(zmq.RCVTIMEO, self.zmq_timeout_ms)  # type: ignore[attr-defined]
             return sock
 
     def _return_remote_socket(self, path: str, sock: Any) -> None:
@@ -426,6 +436,7 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
         )
         if type(self._kv_lease_duration) is not int or self._kv_lease_duration < 6:
             raise ValueError("Mooncake kv_lease_duration must be an integer of at least 6 seconds")
+        self._zmq_timeout_ms = get_zmq_timeout_ms(self.kv_transfer_config)
 
         logger.debug(
             "MooncakeHeartbeat event=config engine_id=%s kv_role=%s "
@@ -439,7 +450,9 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
 
         if self.kv_transfer_config.is_kv_consumer:
             recving_ready_event = threading.Event()
-            self._recving_thread = MooncakeSchedulerRecvingThread(recving_ready_event)
+            self._recving_thread = MooncakeSchedulerRecvingThread(
+                recving_ready_event, zmq_timeout_ms=self._zmq_timeout_ms
+            )
             self._recving_thread.start()
             recving_ready_event.wait()
             self._heartbeat_thread = MooncakeHeartbeatThread(self._kv_lease_duration // 6)
@@ -521,6 +534,7 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
             self.ascend_config.kvpp_config.size > 1,
             ready_event,
             kv_lease_duration=self._kv_lease_duration,
+            zmq_timeout_ms=getattr(self, "_zmq_timeout_ms", DEFAULT_ZMQ_TIMEOUT_MS),
         )
         self._sending_thread.start()
         if not ready_event.wait(timeout=10):
@@ -663,7 +677,7 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
         num_computed_blocks = sum(len(group_block_ids) for group_block_ids in computed_block_ids)
         delay_free_blocks = num_computed_blocks > 0
         if delay_free_blocks:
-            logger.info(
+            logger.debug(
                 "Delaying free of %d blocks for request %s",
                 num_computed_blocks,
                 request.request_id,
