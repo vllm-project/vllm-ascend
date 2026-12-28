@@ -158,10 +158,13 @@ class AscendW8A8DynamicLinearMethod(AscendLinearScheme):
         return None
 
     def process_weights_after_loading(self, layer):
-        layer.weight.data = layer.weight.data.transpose(0, 1).contiguous()
-        # cast quantized weight tensors in NZ format for higher inference speed
+        weight_t = layer.weight.data.transpose(0, 1)
+        layer.weight.data = weight_t.contiguous()
         if self.act_quant_type == torch.int8:
             layer.weight.data = maybe_trans_nz(layer.weight.data)
+        op = getattr(layer, "custom_op", None)
+        if getattr(op, "keep_transposed_nd_weight", False):
+            op.prepare_mmrs_weight(weight_t)
         layer.weight_scale.data = layer.weight_scale.data.flatten()
         layer.weight_scale_fp32 = layer.weight_scale.data.to(torch.float32)
         layer.weight_offset.data = layer.weight_offset.data.flatten()
