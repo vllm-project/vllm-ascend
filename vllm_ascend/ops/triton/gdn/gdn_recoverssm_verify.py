@@ -6,10 +6,161 @@ import torch
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.device.device_config import is_950
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
 RECOVERSSM_VALUE_TILE = 64
 RECOVERSSM_VALUE_TILE_LARGE = 128
 RECOVERSSM_LARGE_TILE_MIN_PROGRAMS = 96
+
+
+@triton.jit
+def _pack_window_gates(
+    logs,
+    a,
+    b,
+    bias,
+    gates,
+    softplus_beta,
+    softplus_threshold,
+    SA: tl.constexpr,
+    SB: tl.constexpr,
+    H: tl.constexpr,
+):
+    token = tl.program_id(0)
+    head = tl.arange(0, H)
+    neg_A = -tl.exp(tl.load(logs + head).to(tl.float32))
+    x = tl.load(a + token * SA + head).to(tl.float32) + tl.load(bias + head).to(tl.float32)
+    softplus_x = tl.where(
+        softplus_beta * x <= softplus_threshold,
+        tl.log(1.0 + tl.exp(softplus_beta * x)) / softplus_beta,
+        x,
+    )
+    decay = tl.exp(neg_A * softplus_x)
+    beta = tl.sigmoid(tl.load(b + token * SB + head).to(tl.float32))
+    tl.store(gates + token * H * 2 + head, decay)
+    tl.store(gates + token * H * 2 + H + head, beta)
+
+
+@triton.jit
+def _pack_window(q, k, starts, qk, scale, SQ: tl.constexpr, SK: tl.constexpr, SS: tl.constexpr, HK: tl.constexpr):
+    pid = tl.program_id(0)
+    row = pid // HK
+    head = pid % HK
+    bos = tl.load(starts + row * SS)
+    eos = tl.load(starts + (row + 1) * SS)
+    t = tl.arange(0, 8)
+    col = tl.arange(0, 128)
+    mask = (bos + t)[:, None] < eos
+    query = tl.load(q + (bos + t)[:, None] * SQ + head * 128 + col[None, :], mask, 0).to(tl.float32)
+    key = tl.load(k + (bos + t)[:, None] * SK + head * 128 + col[None, :], mask, 0).to(tl.float32)
+    query = query * tl.rsqrt(tl.sum(query * query, axis=1) + 1e-6)[:, None]
+    key = key * tl.rsqrt(tl.sum(key * key, axis=1) + 1e-6)[:, None]
+    tgt = qk + pid * 2048 + t[:, None] * 128 + col[None, :]
+    tl.store(tgt, key)
+    tl.store(tgt + 1024, query * scale)
+
+
+@triton.jit
+def _project(
+    qk,
+    state,
+    pages,
+    starts,
+    projected,
+    gram,
+    SS: tl.constexpr,
+    SH: tl.constexpr,
+    SP: tl.constexpr,
+    SI: tl.constexpr,
+    HK: tl.constexpr,
+    HV: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    row = pid // HV
+    head = pid % HV
+    group = pid // (HV // HK)
+    # Graph padding may leave arbitrary page indices on empty rows.
+    if tl.load(starts + row * SS) == tl.load(starts + (row + 1) * SS):
+        return
+    block = tl.load(pages + row * SI).to(tl.int64)
+    if block <= 0:
+        return
+    col = tl.arange(0, 128)
+    t = tl.arange(0, 16)
+    qk_tile = tl.load(qk + group * 2048 + t[:, None] * 128 + col[None, :])
+    tile = tl.load(state + block * SP + head * SH + col[:, None] * 128 + col[None, :])
+    p = tl.dot(qk_tile, tl.trans(tile), input_precision="ieee")
+    tl.store(projected + pid * 2048 + t[:, None] * 128 + col[None, :], p)
+    if head % (HV // HK) == 0:
+        prod = tl.dot(qk_tile, tl.trans(qk_tile), input_precision="ieee")
+        tl.store(gram + group * 256 + t[:, None] * 16 + t[None, :], prod)
+
+
+@triton.jit
+def _solve(
+    qk,
+    projected,
+    gram,
+    gates,
+    v,
+    out,
+    replay,
+    starts,
+    pages,
+    SV: tl.constexpr,
+    SO: tl.constexpr,
+    RP: tl.constexpr,
+    RH: tl.constexpr,
+    RT: tl.constexpr,
+    SS: tl.constexpr,
+    SI: tl.constexpr,
+    HK: tl.constexpr,
+    HV: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    row = pid // HV
+    head = pid % HV
+    group = pid // (HV // HK)
+    page = tl.load(pages + row * SI).to(tl.int64)
+    bos = tl.load(starts + row * SS)
+    eos = tl.load(starts + (row + 1) * SS)
+    length = eos - bos
+    if length <= 0:
+        return
+    col = tl.arange(0, 128)
+    if page <= 0:
+        for i in range(length):
+            tl.store(out + (bos + i) * SO + head * 128 + col, 0.0)
+        return
+    g = gram + group * 256
+    p = projected + pid * 2048
+    rec = replay + page * RP + head * RH
+    # Project S0 once onto all keys and queries. Replay the earlier
+    # token corrections in order on each projected vector. Reassociation
+    # changes FP32 rounding with respect to the full-state recurrence.
+    corrections = ()
+    decays = ()
+    for i in tl.static_range(8):
+        token = bos + tl.minimum(i, length - 1)
+        gate = gates + token * HV * 2 + head
+        d = tl.load(gate)
+        beta = tl.load(gate + HV)
+        value = tl.load(v + token * SV + head * 128 + col).to(tl.float32)
+        key = tl.load(qk + group * 2048 + i * 128 + col)
+        u = tl.load(p + i * 128 + col)
+        y = tl.load(p + (i + 8) * 128 + col)
+        for j in tl.static_range(i):
+            u = u * decays[j] + corrections[j] * tl.load(g + i * 16 + j)
+            y = y * decays[j] + corrections[j] * tl.load(g + (i + 8) * 16 + j)
+        corr = (value - u * d) * beta
+        y = y * d + corr * tl.load(g + (i + 8) * 16 + i)
+        corrections += (corr,)
+        decays += (d,)
+        if i < length:
+            tl.store(out + token * SO + head * 128 + col, y)
+            tl.store(rec + i * RT + col, corr)
+            tl.store(rec + i * RT + 128 + col, key)
+            tl.store(rec + i * RT + 256, d)
 
 
 @triton.jit
@@ -269,6 +420,91 @@ def gdn_recoverssm_verify(
         is_a5 = is_950()
         if is_a5 and block_v < RECOVERSSM_VALUE_TILE_LARGE and rows * hv >= RECOVERSSM_LARGE_TILE_MIN_PROGRAMS:
             block_v = min(triton.next_power_of_2(dv), RECOVERSSM_VALUE_TILE_LARGE)
+        if (
+            spec_query_len == 8
+            and dk == dv == 128
+            and hk == 16
+            and hv == 32
+            and use_qk_l2norm_in_kernel
+            and checkpoint_state.dtype == torch.float32
+            and checkpoint_state.stride()[-2:] == (128, 1)
+            and replay_cache.stride(-1) == 1
+            and q.dtype == k.dtype == v.dtype == out.dtype == torch.bfloat16
+            and a.dtype == b.dtype == torch.bfloat16
+            and A_log.is_contiguous()
+            and dt_bias.is_contiguous()
+            and state_indices.dtype == query_start_loc.dtype == torch.int32
+            and rows * hv * 2048 <= 2**31 - 1
+            and tokens * max(q.stride(1), k.stride(1), v.stride(1), out.stride(1), a.stride(0), b.stride(0))
+            <= 2**31 - 1
+            and get_current_hardware_profile().supports(HardwareCapability.GDN_RECOVERSSM_TRITON_WINDOW)
+        ):
+            # Stream-local scratch is captured with the graph. Never retain
+            # model tensors or reuse storage across independent streams.
+            gates = torch.empty((tokens, 2, hv), device=q.device, dtype=torch.float32)
+            qk = torch.empty((rows * hk, 16, 128), device=q.device, dtype=torch.float32)
+            gram = torch.empty((rows * hk, 16, 16), device=q.device, dtype=torch.float32)
+            projected = torch.empty((rows * hv, 16, 128), device=q.device, dtype=torch.float32)
+            _pack_window_gates[(tokens,)](
+                A_log,
+                a,
+                b,
+                dt_bias,
+                gates,
+                softplus_beta,
+                softplus_threshold,
+                a.stride(0),
+                b.stride(0),
+                hv,
+                enable_fp_fusion=False,
+            )
+            _pack_window[(rows * hk,)](
+                q,
+                k,
+                query_start_loc,
+                qk,
+                scale,
+                q.stride(1),
+                k.stride(1),
+                query_start_loc.stride(0),
+                hk,
+                enable_fp_fusion=False,
+            )
+            _project[(rows * hv,)](
+                qk,
+                checkpoint_state,
+                state_indices,
+                query_start_loc,
+                projected,
+                gram,
+                query_start_loc.stride(0),
+                checkpoint_state.stride(1),
+                checkpoint_state.stride(0),
+                state_indices.stride(0),
+                hk,
+                hv,
+                enable_fp_fusion=False,
+            )
+            _solve[(rows * hv,)](
+                qk,
+                projected,
+                gram,
+                gates,
+                v,
+                out,
+                replay_cache,
+                query_start_loc,
+                state_indices,
+                v.stride(1),
+                out.stride(1),
+                *replay_cache.stride()[:3],
+                query_start_loc.stride(0),
+                state_indices.stride(0),
+                hk,
+                hv,
+                enable_fp_fusion=False,
+            )
+            return out
         grid = (triton.cdiv(dv, block_v), hv, rows)
         _gdn_recoverssm_verify_kernel[grid](
             # Inputs, persistent checkpoint, and per-token records.

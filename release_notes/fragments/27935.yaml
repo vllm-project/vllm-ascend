@@ -2,7 +2,9 @@ pr: 27935
 entries:
   - category: performance
     text: >-
-      On Ascend A3, GDN models such as Qwen3.6-35B and Qwen3.5-397B can use fused
-      RecoverSSM verification and grouped checkpoint updates with
-      one to seven draft tokens and BF16 or FP32 state caches.
+      Optimized GDN speculative decoding on Ascend A3 with Triton.
+      Qwen3.6-35B-A3B with seven draft tokens and FP32 state caches
+      achieved 26.62% higher steady-state decode throughput in a 64K-input,
+      1K-output test at concurrency 88. Generated tokens may differ due
+      to changes in floating-point reduction order.
     hardware: [A3]

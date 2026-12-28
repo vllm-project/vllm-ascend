@@ -123,8 +123,8 @@ class HardwareCapability(Enum):
     FLA_GDN_PREFILL = auto()
     # FLA recurrentGDN V2 can fuse Q/K L2 norm, gate and beta sigmoid.
     FLA_GDN_RECURRENT_FUSION = auto()
-    # Mixed Cube/Vector GDN verification and grouped AIV commit on A3.
-    GDN_RECOVERSSM_ASCENDC = auto()
+    # Triton projected GDN verification and grouped checkpoint recovery on A3.
+    GDN_RECOVERSSM_TRITON_WINDOW = auto()
     # Hardware eligibility for A5 chunk32.
     FLA_GDN_PREFILL_CHUNK32 = auto()
     # Enable the FP8/C8 attention KV-cache ABI and matching attention preprocess paths.
@@ -452,7 +452,7 @@ _STANDARD_CAPABILITIES = frozenset(
 _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
     HardwareCapability.GMM1_SITU_QUANT_MSD,
     HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
-    HardwareCapability.GDN_RECOVERSSM_ASCENDC,
+    HardwareCapability.GDN_RECOVERSSM_TRITON_WINDOW,
     HardwareCapability.KDA_INT8_QUANT_OVERLAP,
     HardwareCapability.KDA_CHUNKED_VERIFY,
     HardwareCapability.KDA_PCP_PACKED_OUTPUT,

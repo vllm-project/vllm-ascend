@@ -6,6 +6,7 @@ import torch
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.device.device_config import is_950
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.triton_utils import get_ub_size_bytes
 
 RECOVERSSM_COMMIT_HEAD_TILE = 2
@@ -87,6 +88,29 @@ def _accumulate_gdn_commit_step(
     return final_decay, final_correction, boundary_decay, boundary_correction
 
 
+@triton.jit
+def _recover_prefix(
+    initial,
+    records,
+    length,
+    rows,
+    cols,
+    BV: tl.constexpr,
+    BK: tl.constexpr,
+    V: tl.constexpr,
+    pitch: tl.constexpr,
+    step: tl.constexpr,
+):
+    total = tl.zeros([BV, BK], tl.float32)
+    weight = tl.full([BK], 1.0, tl.float32)
+    for t in range(length):
+        ptr = records + (length - t - 1) * pitch
+        c, key, decay = _load_gdn_commit_record(ptr, cols, rows, None, None, step, BK, V)
+        total = tl.fma(c[:, None], (key * weight)[None, :], total)
+        weight *= decay
+    return initial * weight[None, :] + total
+
+
 @triton.jit(do_not_specialize=["num_layers"])
 def _commit_gdn_state_kernel(
     state_ref_ptr,
@@ -101,13 +125,13 @@ def _commit_gdn_state_kernel(
     boundary_state_indices_ptr,
     boundary_recovery_lens_ptr,
     null_block_id,
-    stride_state_head,
-    stride_state_v,
-    stride_state_k,
-    stride_replay_head,
-    stride_replay_pos,
-    stride_replay_dim,
-    stride_state_indices,
+    stride_state_head: tl.constexpr,
+    stride_state_v: tl.constexpr,
+    stride_state_k: tl.constexpr,
+    stride_replay_head: tl.constexpr,
+    stride_replay_pos: tl.constexpr,
+    stride_replay_dim: tl.constexpr,
+    stride_state_indices: tl.constexpr,
     num_layers,
     K: tl.constexpr,
     V: tl.constexpr,
@@ -117,6 +141,7 @@ def _commit_gdn_state_kernel(
     ALIGN_MODE: tl.constexpr,
     SPEC_QUERY_LEN: tl.constexpr,
     UNROLL_COMMIT: tl.constexpr,
+    SERIAL_PREFIXES: tl.constexpr,
 ):
     # Explicit one-dimensional indexing gives the same request-major order
     # across Ascend Triton backends with different 3-D grid flattening orders.
@@ -171,6 +196,32 @@ def _commit_gdn_state_kernel(
     else:
         mask_state = (offs_v < V)[:, None] & (offs_k < K)[None, :]
     state_ptrs = source_state_ptr + offs_v[:, None] * stride_state_v + offs_k[None, :] * stride_state_k
+    if SERIAL_PREFIXES:
+        # Keep one accumulator live. On a crossing request recover both
+        # prefixes from the same source tile, even if a destination aliases it.
+        offsets = offs_v[:, None] * stride_state_v + offs_k[None, :] * stride_state_k
+        initial = tl.load(state_ptrs).to(tl.float32)
+        head = state_ptr + pid_h * stride_state_head
+        if ALIGN_MODE:
+            if need_boundary:
+                boundary = _recover_prefix(
+                    initial,
+                    replay_ptr,
+                    tl.minimum(boundary_recovery_len, commit_len),
+                    offs_v,
+                    offs_k,
+                    BV,
+                    BK,
+                    V,
+                    stride_replay_pos,
+                    stride_replay_dim,
+                )
+                tl.store(head + boundary_state_idx * state_block_stride + offsets, boundary)
+        final = _recover_prefix(
+            initial, replay_ptr, commit_len, offs_v, offs_k, BV, BK, V, stride_replay_pos, stride_replay_dim
+        )
+        tl.store(head + final_state_idx * state_block_stride + offsets, final)
+        return
     final_decay = tl.full([BK], 1.0, tl.float32)
     final_correction = tl.zeros([BV, BK], tl.float32)
     boundary_decay = tl.full([BK], 1.0, tl.float32)
@@ -412,6 +463,7 @@ def gdn_recoverssm_commit(
     is_a5 = is_950()
     grouped = is_a5 and dk == dv == 128 and hv >= 2 and hv % RECOVERSSM_COMMIT_HEAD_TILE == 0
     value_tile = RECOVERSSM_VALUE_TILE
+    serial_prefixes = False
     if grouped:
         head_groups = hv // RECOVERSSM_COMMIT_HEAD_TILE
         commit_kernel = _commit_gdn_state_grouped_kernel
@@ -423,7 +475,16 @@ def gdn_recoverssm_commit(
             value_tile *= 2
         head_groups = hv
         commit_kernel = _commit_gdn_state_kernel
-        options = {"UNROLL_COMMIT": is_a5}
+        serial_prefixes = (
+            spec_query_len == 8
+            and dk == dv == 128
+            and hv == 32
+            and state.dtype == torch.float32
+            and state.stride()[-2:] == (128, 1)
+            and replay.stride(-1) == 1
+            and get_current_hardware_profile().supports(HardwareCapability.GDN_RECOVERSSM_TRITON_WINDOW)
+        )
+        options = {"UNROLL_COMMIT": is_a5, "SERIAL_PREFIXES": serial_prefixes}
 
     # KDA launches ordinary and boundary commits separately. GDN keeps one
     # launch, so every aligned program is compiled with the final/boundary
@@ -436,6 +497,9 @@ def gdn_recoverssm_commit(
     max_rows = max(1, get_ub_size_bytes() // bytes_per_row - RECOVERSSM_COMMIT_UB_HEADROOM_ROWS)
     value_tile = min(value_tile, 1 << (max_rows.bit_length() - 1))
     block_v = min(triton.next_power_of_2(dv), value_tile)
+    if not grouped and serial_prefixes:
+        # Serial recovery fits the source and one update in UB, including in align mode.
+        block_v = RECOVERSSM_VALUE_TILE
     # Explicit flat indexing keeps request rows outermost on both 3.2/3.6
     # backends, balancing mixed boundary requests without a new static flag.
     grid = (triton.cdiv(dv, block_v) * num_layers * head_groups * batch,)

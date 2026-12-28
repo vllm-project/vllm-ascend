@@ -36,12 +36,14 @@ Each record contains correction `u`, effective key `k_hat`, and scalar decay
 
 ### Kernel launch
 
-On Atlas A3, the [RecoverSSM adapter](../../tilelang/README.md#gdn-recoverssm-adapter)
-can dispatch aligned and in-place updates to Ascend C for windows of 2–8 tokens
-and BF16 or FP32 checkpoints. The shared commit plan and device address table
-also drive the Triton fallback when the native operator is missing or ineligible.
+For eight-token windows on A3 with `HV=32`, `K=V=128`, FP32 state,
+dense state tiles and unit replay inner stride, the existing cross-layer
+launch recovers the boundary and final prefixes in sequence. Both start
+from the same source tile, including when a destination aliases the source.
+Keeping only one update live at a time allows a full value tile in align
+mode. Other configurations retain the existing kernel selection.
 
-The Triton grid has `ceil(V / BV) * L * head_groups * B` programs.
+The flat grid has `ceil(V / BV) * L * head_groups * B` programs.
 
 Ordinary state commit processes one head per program. The Ascend 950 grouped path
 handles two adjacent heads when `K=V=128` and `HV` is even and at least two. Unlike
@@ -97,6 +99,12 @@ layer count. The wrapper returns `None` after scheduling the in-place update.
 
 ## Test Cases
 
+Run the A3 window and fallback tests with
+
+```bash
+pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_window_npu.py
+```
+
 ### Reference implementations
 
 - [cpu_reference](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/gdn_recoverssm_test_utils.py#L119) builds replay records and expected checkpoints with a forward
@@ -147,7 +155,6 @@ Run from the repository root with the Ascend NPU test stack.
 
 ```bash
 pytest -sv -o junit_family=xunit1 \
-  tests/e2e/nightly/single_node/ops/singlecard_ops/test_gdn_recoverssm_commit_a3.py \
   tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_commit_npu.py \
   --junitxml=gdn_recoverssm_commit.xml
 ```

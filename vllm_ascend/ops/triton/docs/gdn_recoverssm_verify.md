@@ -43,6 +43,18 @@ tensor's dtype.
 
 ### Kernel launch
 
+On A3, an eight-token window with `HK=16`, `HV=32` and `K=V=128` can use
+a projection path. It requires BF16 activations and gates, FP32 checkpoints,
+INT32 request metadata and in-kernel Q/K normalization. The dispatcher also
+checks strides and index bounds. Packed Q/K/V views may retain their token strides.
+
+Triton packs the gates and normalized Q/K, projects the checkpoint with FP32
+dot products and computes the window Gram matrices. A small recurrence then
+produces outputs and replay records without streaming the full state for each
+token. The reduction order changes, so outputs may differ slightly.
+
+Other supported configurations use the recurrent kernel described below.
+
 The grid is `(ceil(V / BV), HV, B)`. Verify uses `BK=next_power_of_2(K)` and normally
 `BV=min(next_power_of_2(V), 64)`. The Ascend 950 branch can select a 128-wide value
 tile when its occupancy checks retain at least 96 programs. Verify uses four
@@ -105,6 +117,12 @@ convolution, outputs and metadata. This is a storage formula, not measured memor
   a larger value tile on Ascend 950 when the request/head grid is large enough.
 
 ## Test Cases
+
+Run the A3 window and fallback tests with
+
+```bash
+pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_window_npu.py
+```
 
 ### Reference implementations
 
