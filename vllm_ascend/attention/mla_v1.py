@@ -60,6 +60,7 @@ from vllm_ascend.attention.utils import (
     MLA_FLASH_SUPPORTED_Q_HEADS,
     MLAPO_MAX_SUPPORTED_TOKENS,
     AscendCommonAttentionMetadata,
+    DeferredDraftSeqLens,
     KVCacheRuntimeShapes,
     PreprocessType,
     apply_prefill_as_decode_mask,
@@ -447,6 +448,13 @@ class AscendMLADecodeMetadata:
     # Owned by the metadata builder, so it is None for every model that does
     # not need it.
     nope_zero_rope_cache: dict[tuple, torch.Tensor] | None = None
+    deferred_draft_lens: DeferredDraftSeqLens | None = None
+
+    def resolve_draft_lens(self) -> None:
+        if self.deferred_draft_lens is not None:
+            self.seq_lens_list = self.deferred_draft_lens.resolve()[: len(self.seq_lens)]
+            self.max_seq_lens = max(self.seq_lens_list, default=0)
+            self.deferred_draft_lens = None
 
 
 @dataclass
@@ -826,7 +834,13 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         self.query_lens = query_seq_lens_cpu[:num_reqs]
         # Prefer _seq_lens_cpu, which remains populated in async speculative
         # decode, over seq_lens_cpu, which is intentionally None in that mode.
-        if common_attn_metadata._seq_lens_cpu is not None:
+        deferred = getattr(common_attn_metadata, "deferred_draft_lens", None)
+        if isinstance(deferred, DeferredDraftSeqLens):
+            if self.num_prefills:
+                # Chunk planning reads the CPU lengths during metadata construction.
+                deferred.resolve()
+            self.seq_lens = deferred.host[:num_reqs]
+        elif common_attn_metadata._seq_lens_cpu is not None:
             self.seq_lens = common_attn_metadata._seq_lens_cpu[:num_reqs]
         elif common_attn_metadata.seq_lens_cpu is not None:
             self.seq_lens = common_attn_metadata.seq_lens_cpu[:num_reqs]
@@ -1072,7 +1086,14 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
 
         # Notice that num_decodes != num_decode_tokens in SpecDecoding Scenario
         actual_seq_lengths_q = query_start_loc_cpu[1 : self.num_decodes + 1].tolist()
-        max_seq_lens = self.seq_lens[: self.num_decodes].max().item()
+        deferred = getattr(common_attn_metadata, "deferred_draft_lens", None)
+        if not isinstance(deferred, DeferredDraftSeqLens):
+            deferred = None
+        elif self.graph_pad_size > num_reqs or self.num_decodes != num_reqs:
+            # Explicit MTP padding and mixed batches use the original host path.
+            deferred.resolve()
+            deferred = None
+        max_seq_lens = self.seq_lens[: self.num_decodes].max().item() if deferred is None else 0
         self.seq_lens = self.seq_lens[: self.num_decodes]
         input_positions = input_positions[: self.num_decode_tokens]
 
@@ -1081,7 +1102,7 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
 
         # NOTE: MTP full graph is incompatible with context parallelism.
         # NOTE: Maybe this block_table change can be removed when graph_pad_size > 1.
-        seq_lens_list = self.seq_lens.tolist()
+        seq_lens_list = self.seq_lens.tolist() if deferred is None else []
 
         if self.graph_pad_size > num_reqs:
             num_token_pad_size = self.graph_pad_size - self.num_decode_tokens
@@ -1119,6 +1140,7 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
             block_table=self.block_table,
             seq_lens=self.seq_lens,
             seq_lens_list=seq_lens_list,
+            deferred_draft_lens=deferred,
             max_seq_lens=max_seq_lens,
             attn_mask=self.attn_mask_builder.get_splitfuse_attn_mask(),
             actual_seq_lengths_q=actual_seq_lengths_q,
@@ -1202,6 +1224,8 @@ class MLAParamProvider:
         decode = attn_metadata[self.layer_name].decode
         assert decode is not None
         if self.is_draft_model:
+            if isinstance(decode, AscendMLADecodeMetadata):
+                decode.resolve_draft_lens()
             actual_seq_qlen = decode.actual_seq_lengths_q
             block_table = decode.block_table
             seq_lens = decode.seq_lens_list + [0] * (len(actual_seq_qlen) - len(decode.seq_lens_list))
@@ -3457,6 +3481,8 @@ class AscendMLAImpl(MLAAttentionImpl):
             k_pe = _mla_nope_zero_rope(k_nope, rope_dim, zero_rope_cache)
 
         block_table = decode_meta.block_table
+        if isinstance(decode_meta, AscendMLADecodeMetadata):
+            decode_meta.resolve_draft_lens()
         seq_lens_list = decode_meta.seq_lens_list
         if draft_window is not None:
             assert actual_seq_lengths is not None

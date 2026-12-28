@@ -70,6 +70,7 @@ from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
+    DeferredDraftSeqLens,
     requires_contiguous_pa_kv_cache,
     supports_strided_mla_cache,
     use_component_major_mla_pd_layout,
@@ -282,6 +283,7 @@ def build_attn_metadata(
     slot_mapping_rows: tuple[torch.Tensor, ...] | None = None,
     common_metadata_callback=None,
     pre_step_metadata_callback: Callable[[dict[str, Any]], None] | None = None,
+    deferred_draft_lens: DeferredDraftSeqLens | None = None,
 ) -> dict[str, Any]:
     """Build attention metadata for Ascend NPUs."""
     # Keep cache-group indices aligned with block_tables and slot_mappings.
@@ -404,6 +406,7 @@ def build_attn_metadata(
             is_prefilling,
         )
         common_attn_metadata = AscendCommonAttentionMetadata(
+            deferred_draft_lens=deferred_draft_lens,
             query_start_loc=query_start_loc_gpu,
             query_start_loc_cpu=query_start_loc_cpu,
             seq_lens_cpu=seq_lens_cpu,
@@ -2038,6 +2041,7 @@ def build_attn_metadata_factory(
     is_prefilling=None,
     seq_lens_cpu=None,
     *,
+    deferred_draft_lens: DeferredDraftSeqLens | None = None,
     attn_state=None,
     draft_index: int = 0,
     parallel_config=None,
@@ -2064,6 +2068,9 @@ def build_attn_metadata_factory(
         kwargs["parallel_config"] = parallel_config
         if seq_lens_cpu is not None:
             kwargs["seq_lens_np"] = seq_lens_cpu.numpy()
+        if deferred_draft_lens is not None:
+            # Leave the ordinary CPU upper bound usable while the copy is in flight.
+            kwargs["deferred_draft_lens"] = deferred_draft_lens
         if offload_kwargs is not None:
             kwargs.update(offload_kwargs)
         if transform_model_metadata is not None:

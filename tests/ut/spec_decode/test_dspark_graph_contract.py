@@ -18,7 +18,8 @@ import vllm_ascend.worker.v2.spec_decode.dflash.speculator as dflash_module
 import vllm_ascend.worker.v2.spec_decode.dspark.speculator as speculator_module
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
-from vllm_ascend.attention.mla_v1 import AscendMLABackend
+from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAMetadataBuilder, MLAParamProvider
+from vllm_ascend.attention.utils import DeferredDraftSeqLens
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
 from vllm_ascend.models.deepseek_v41.dspark import DeepseekV41DSparkSWACache
 from vllm_ascend.worker.v2.spec_decode.dflash.aclgraph import DFlashAclGraphManager
@@ -98,9 +99,89 @@ def test_set_attn_preserves_cache_group_order(monkeypatch, expected_kernel_block
     assert active_context == []
 
 
-@pytest.mark.parametrize("architecture", ["GQA", "MLA"])
+@pytest.mark.parametrize("architecture", ["Glm5DSparkForCausalLM", "DSparkDraftModel", "Qwen3DSparkModel"])
+def test_deferred_lengths_require_glm_fia_only(architecture):
+    target = SimpleNamespace(model_type="glm_moe_dsa")
+    spec = SimpleNamespace(
+        attn_architecture="MLA",
+        attn_backends={"a": AscendMLABackend},
+        use_dcp=False,
+        use_flashmla=False,
+        use_a3_mla_sink=False,
+        draft_model_config=SimpleNamespace(hf_config=SimpleNamespace(architectures=[architecture])),
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
+            model_config=SimpleNamespace(hf_text_config=target),
+        ),
+    )
+    eligible = AscendDSparkSpeculator._can_defer_draft_lens
+    assert eligible(spec)
+    spec.vllm_config.parallel_config.prefill_context_parallel_size = 2
+    assert not eligible(spec)
+    spec.vllm_config.parallel_config.prefill_context_parallel_size = 1
+    for field in ("use_dcp", "use_flashmla", "use_a3_mla_sink"):
+        original = getattr(spec, field)
+        setattr(spec, field, True)
+        assert not eligible(spec)
+        setattr(spec, field, original)
+    spec.attn_backends["b"] = AscendAttentionBackend
+    assert not eligible(spec)
+    del spec.attn_backends["b"]
+    target.model_type = "qwen3"
+    assert eligible(spec) == (architecture == "Glm5DSparkForCausalLM")
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_draft_mla_waits_once_at_first_fia_consumer(monkeypatch, full):
+    events = [MagicMock(), MagicMock()]
+    zeros = torch.zeros
+
+    def cpu_zeros(*args, **kwargs):
+        assert kwargs.pop("pin_memory")
+        return zeros(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(Event=MagicMock(side_effect=events)), raising=False)
+    monkeypatch.setattr(torch, "zeros", cpu_zeros)
+    lengths = torch.tensor([2047, 2049, 9999], dtype=torch.int32)
+    pending = DeferredDraftSeqLens(lengths, 2, 3)
+    lengths[0] = 2056
+    other = DeferredDraftSeqLens(lengths, 1, 3)
+    events[0].record.assert_called_once_with()
+
+    builder = AscendMLAMetadataBuilder.__new__(AscendMLAMetadataBuilder)
+    builder.num_decodes = builder.num_decode_tokens = builder.num_actual_tokens = 3
+    builder.graph_pad_size = -1
+    builder.seq_lens = pending.host
+    builder.block_table = torch.ones((3, 1), dtype=torch.int32)
+    builder.use_mla_rope = False
+    builder.nope_zero_rope_cache = None
+    builder.attn_mask_builder = MagicMock()
+    common = SimpleNamespace(
+        num_reqs=3, query_start_loc_cpu=torch.arange(4), positions=torch.arange(3), deferred_draft_lens=pending
+    )
+    first = builder.build_decode_metadata(0, common)
+    second = builder.build_decode_metadata(0, common)
+    events[0].synchronize.assert_not_called()
+    assert first.seq_lens_list == []
+    if full:
+        provider = MLAParamProvider("draft", is_draft_model=True)
+        params = provider.resolve({"draft": SimpleNamespace(decode=first)})
+        assert params["actual_seq_kvlen"] == [2047, 2049, 0]
+    else:
+        first.resolve_draft_lens()
+    second.resolve_draft_lens()
+    assert first.seq_lens_list == second.seq_lens_list == [2047, 2049, 0]
+    assert first.max_seq_lens == 2049
+    events[0].synchronize.assert_called_once_with()
+    events[1].synchronize.assert_not_called()
+    assert other.resolve() == [2056, 0, 0]
+
+
+@pytest.mark.parametrize("architecture,defer", [("GQA", False), ("MLA", False), ("MLA", True)])
 @pytest.mark.parametrize("graph_mode", [CUDAGraphMode.FULL, CUDAGraphMode.NONE])
-def test_draft_metadata_matches_full_or_actual_query_shape(monkeypatch, architecture, graph_mode):
+def test_draft_metadata_matches_full_or_actual_query_shape(monkeypatch, architecture, defer, graph_mode):
+    deferred_copy = MagicMock()
+    monkeypatch.setattr(speculator_module, "DeferredDraftSeqLens", deferred_copy)
     row_count = 5 if graph_mode == CUDAGraphMode.FULL else 4
     metadata = SimpleNamespace(
         actual_seq_lengths_q=[8, 16, 24, 24, 32][:row_count],
@@ -120,10 +201,11 @@ def test_draft_metadata_matches_full_or_actual_query_shape(monkeypatch, architec
 
     speculator = _speculator(
         attn_architecture=architecture,
+        _defer_draft_lens=defer,
         attn_backends={"draft.0": AscendMLABackend if architecture == "MLA" else AscendAttentionBackend},
         num_query_per_req=8,
         arange_np=np.arange(5, dtype=np.int32),
-        input_buffers=SimpleNamespace(positions=object()),
+        input_buffers=SimpleNamespace(positions=object(), seq_lens=object()),
         vllm_config=SimpleNamespace(parallel_config=object()),
     )
     speculator._prepare_draft_dcp_metadata_inputs = MagicMock(return_value=None)
@@ -137,6 +219,13 @@ def test_draft_metadata_matches_full_or_actual_query_shape(monkeypatch, architec
         step=8,
     )
 
+    if defer:
+        deferred_copy.assert_called_once_with(speculator.input_buffers.seq_lens, 3, 4)
+        speculator._prepare_draft_dcp_metadata_inputs.assert_not_called()
+        assert metadata_factory.call_args.kwargs["deferred_draft_lens"] is deferred_copy.return_value
+    else:
+        deferred_copy.assert_not_called()
+        speculator._prepare_draft_dcp_metadata_inputs.assert_called_once_with(3, 4)
     assert result == {"draft.0": layer_metadata}
     assert parent_build.call_args.kwargs["batch_desc"] is batch_desc
     np.testing.assert_array_equal(parent_build.call_args.kwargs["query_start_loc_np"], [0, 8, 16, 24])
