@@ -416,6 +416,86 @@ def test_async_rebalance_passes_current_prepared_stats_to_policy():
     )
 
 
+def test_async_rebalance_completes_deferred_cpu_reduce_in_order(monkeypatch):
+    cpu_group = object()
+    call_order: list[str] = []
+    staged_local = torch.tensor([[[10, 20]], [[30, 40]]], dtype=torch.int32)
+    staged_snapshot = staged_local.clone()
+
+    def _fake_all_reduce(tensor, group=None):
+        call_order.append("all_reduce")
+        assert group is cpu_group
+        assert tensor.device.type == "cpu"
+        tensor.mul_(2)
+
+    monkeypatch.setattr(
+        patch_eplb._async_worker,
+        "get_eplb_group",
+        lambda: SimpleNamespace(cpu_group=cpu_group, device_group=MagicMock()),
+    )
+    monkeypatch.setattr(torch.distributed, "all_reduce", _fake_all_reduce)
+
+    d2h_event = SimpleNamespace(synchronize=lambda: call_order.append("d2h_sync"))
+    stats = SimpleNamespace(
+        global_expert_load_window=staged_local,
+        num_replicas=2,
+        num_groups=1,
+        num_nodes=1,
+        num_gpus=2,
+    )
+    model_state = SimpleNamespace(
+        communicator=SimpleNamespace(),
+        eplb_stats=stats,
+        _policy_load_stats=patch_eplb.PreparedLoadStats(staged_local, np.array([2, 2])),
+        _pending_cpu_reduce_required=True,
+        _pending_cpu_reduce_event=d2h_event,
+        _last_committed_mean_ratios=np.array([np.nan]),
+    )
+    target = _explicit_target()
+    policy = MagicMock()
+    policy.rebalance_experts.return_value = target
+    eplb_state = SimpleNamespace(
+        policy=policy,
+        get_rank_node_ids=MagicMock(return_value=np.array([0, 0])),
+    )
+
+    def original_rebalance(model_state, eplb_state, physical_to_logical_map_cpu, stream):
+        raise AssertionError("deferred CPU stats must bypass the legacy runner")
+
+    result = patch_eplb._wrap_async_rebalance(original_rebalance)(
+        model_state,
+        eplb_state,
+        torch.tensor([[0, 1]]),
+        None,
+    )
+
+    assert result is target
+    assert call_order == ["d2h_sync", "all_reduce"]
+    assert model_state._pending_cpu_reduce_required is False
+    assert model_state._pending_cpu_reduce_event is None
+    # Staging buffer remains unmodified because the worker reduces a clone.
+    torch.testing.assert_close(staged_local, staged_snapshot)
+    planned_stats = policy.rebalance_experts.call_args.args[0]
+    torch.testing.assert_close(
+        planned_stats.values,
+        torch.tensor([[[20, 40]], [[60, 80]]], dtype=torch.int32),
+    )
+
+    # Flags are still cleared if the background CPU all_reduce fails.
+    model_state._pending_cpu_reduce_required = True
+    model_state._pending_cpu_reduce_event = d2h_event
+    monkeypatch.setattr(torch.distributed, "all_reduce", MagicMock(side_effect=RuntimeError("gloo error")))
+    with pytest.raises(RuntimeError, match="gloo error"):
+        patch_eplb._wrap_async_rebalance(original_rebalance)(
+            model_state,
+            eplb_state,
+            torch.tensor([[0, 1]]),
+            None,
+        )
+    assert model_state._pending_cpu_reduce_required is False
+    assert model_state._pending_cpu_reduce_event is None
+
+
 def test_async_transfer_wrapper_executes_explicit_sources(monkeypatch):
     target = _explicit_target()
     communicator = SimpleNamespace(**{patch_eplb._EXPLICIT_TRANSFER_TARGET_ATTR: target})
