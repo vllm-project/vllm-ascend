@@ -40,7 +40,6 @@ from vllm_ascend.attention.dsa_v1 import (
 )
 from vllm_ascend.attention.kv_cache_binding import KVCacheViewMixin
 from vllm_ascend.attention.kv_cache_interface import (
-    AscendCircularBufferSpec,
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
     CircularBufferSpec,
@@ -55,7 +54,6 @@ from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.deepseek_v41.cache_config import (
     STATE_RING_ROWS,
     SUPPORTED_KV_CACHE_LAYOUTS,
-    AscendCircularBufferManager,
     uses_a5_packed_cache,
 )
 from vllm_ascend.ops.rope_dsv4 import (
@@ -2241,10 +2239,7 @@ class DeepseekV41CacheLayer(nn.Module, AttentionLayerBase):
 
         spec = self.get_kv_cache_spec(vllm_config)
         if isinstance(spec, CircularBufferSpec):
-            manager = (
-                AscendCircularBufferManager if isinstance(spec, AscendCircularBufferSpec) else CircularBufferManager
-            )
-            return manager.layer_config(spec)
+            return CircularBufferManager.layer_config(spec)
         if isinstance(spec, AscendSlidingWindowMLASpec):
             return SlidingWindowManager.layer_config(
                 spec,

@@ -23,21 +23,12 @@ def fixture_policy(spec: kvi.KVCacheSpec) -> kvi.ManagerConfig:
     )
 
     from vllm_ascend.attention.kv_cache_interface import (
-        AscendCircularBufferSpec,
         AscendIndexerKPoolTailSpec,
         AscendSlidingWindowMLASpec,
         CircularBufferSpec,
     )
 
-    if isinstance(spec, AscendIndexerKPoolTailSpec):
-        from vllm_ascend.models.glm5next.kv_cache import KpoolTailManager
-
-        return KpoolTailManager.config()
-    if isinstance(spec, AscendCircularBufferSpec):
-        from vllm_ascend.models.deepseek_v41.cache_config import AscendCircularBufferManager
-
-        return AscendCircularBufferManager.config()
-    if isinstance(spec, CircularBufferSpec):
+    if isinstance(spec, (CircularBufferSpec, AscendIndexerKPoolTailSpec)):
         return CircularBufferManager.config()
     if isinstance(spec, AscendSlidingWindowMLASpec) or (
         isinstance(spec, kvi.MLAAttentionSpec) and getattr(spec, "sliding_window", None) is not None

@@ -13,7 +13,6 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests.ut.cache_fixtures import fixture_policy, make_cache_group
 from vllm_ascend.attention.kv_cache_interface import (
-    AscendCircularBufferSpec,
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
     AscendSlidingWindowMLASpec,
@@ -155,17 +154,14 @@ def test_sliding_window_mla_storage_and_page_size():
     assert spec.real_page_size_bytes == 16 * 128 * 2
 
 
-@pytest.mark.parametrize("ascend", [False, True])
 @pytest.mark.parametrize("zeroing", [False, True])
-def test_circular_manager_preserves_spec_and_reports_recycled_pages(ascend, zeroing):
-    from vllm_ascend.models.deepseek_v41.cache_config import AscendCircularBufferManager
-
-    spec_type = AscendCircularBufferSpec if ascend else CircularBufferSpec
+def test_circular_manager_reuses_pages_without_reporting_zeroing(zeroing):
+    spec_type = CircularBufferSpec
     spec = spec_type(block_size=32, num_kv_heads=1, head_size=16, head_size_v=0, dtype=torch.float32)
     merged = spec_type.merge([spec, spec])
     assert type(merged) is spec_type
     manager_type = fixture_policy(merged).manager_cls
-    assert manager_type is (AscendCircularBufferManager if ascend else CircularBufferManager)
+    assert manager_type is CircularBufferManager
     pool = BlockPool(4, False, 32)
     # Reuse physical IDs released by another cache group.
     old_blocks = pool.get_new_blocks(pool.get_num_free_blocks())
@@ -175,7 +171,7 @@ def test_circular_manager_preserves_spec_and_reports_recycled_pages(ascend, zero
     manager = manager_type(layout, pool, False, 0, scheduler_block_size=32, needs_kv_cache_zeroing=zeroing)
     blocks = manager.allocate_new_blocks("request", 1, 1)
     assert len(blocks) == 1 and blocks[0].block_id in old_ids
-    assert manager.new_block_ids == ([blocks[0].block_id] if ascend and zeroing else [])
+    assert manager.take_new_block_ids() == []
     assert manager.allocate_new_blocks("request", 2, 2) == []
     assert not spec.prefix_cacheable and not spec.uses_slot_mapping
     pool.free_blocks(manager.pop_blocks_for_free("request"))

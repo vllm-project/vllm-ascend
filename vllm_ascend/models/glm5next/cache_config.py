@@ -25,6 +25,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     KVCacheTensor,
     MambaSpec,
+    ManagerConfig,
     MLAAttentionSpec,
 )
 
@@ -34,7 +35,7 @@ from vllm_ascend.attention.kv_cache_interface import (
     get_kv_cache_compression_ratio,
 )
 from vllm_ascend.models.glm5next import get_cache_reuse_policy
-from vllm_ascend.models.glm5next.kv_cache import KpoolTailManager, is_glm5_next_cache_spec
+from vllm_ascend.models.glm5next.kv_cache import is_glm5_next_cache_spec
 
 
 @dataclass(frozen=True)
@@ -52,9 +53,13 @@ class _Glm5NextCacheLayout:
     small_slot_count: int
 
 
+@dataclass(frozen=True, slots=True)
+class _KpoolTailConfig(ManagerConfig):
+    """Identify the GLM tail even on PP workers with no local tail layers."""
+
+
 def is_glm5_next_groups(groups: list[KVCacheGroup]) -> bool:
-    # The tail policy survives PP projection even on KDA-only workers.
-    return any(group.manager_cls is KpoolTailManager for group in groups)
+    return any(isinstance(group.manager_config, _KpoolTailConfig) for group in groups)
 
 
 def _unpadded_page_size(spec: KVCacheSpec) -> int:
@@ -231,9 +236,10 @@ def _create_glm5_next_attention_groups(
         raise ValueError("GLM-Next main MLA and compressed indexer require one block-table policy.")
     if not can_share_block_table(tails):
         raise ValueError("GLM-Next compressor-tail caches must have uniform fixed-block circular semantics.")
+    tail = KVCacheGroup.from_layers(tails)
     return [
         KVCacheGroup.from_layers(full),
-        KVCacheGroup.from_layers(tails),
+        replace(tail, manager_config=_KpoolTailConfig(tail.manager_cls, tail.manager_config.params)),
         *(KVCacheGroup.from_layers({name: layers[name]}) for name in draft_names),
     ]
 

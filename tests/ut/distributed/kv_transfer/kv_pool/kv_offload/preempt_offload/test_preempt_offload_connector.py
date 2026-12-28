@@ -29,7 +29,6 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.outputs import KVConnectorOutput
 
 from tests.ut.core.test_dyntra_lb_scheduler import make_dyntra_test_config
-from vllm_ascend.models.deepseek_v41.cache_config import AscendCircularBufferManager
 
 # Clean up stale mock modules installed by other kv offload tests that replace
 # real kv_transfer packages with fake modules, breaking imports of this package.
@@ -1196,12 +1195,11 @@ def test_worker_keeps_mamba_views_separate_from_attention(reverse, attention_sca
         torch.testing.assert_close(ssm[0], ssm_before)
 
 
-@pytest.mark.parametrize("manager_cls", [CircularBufferManager, AscendCircularBufferManager])
 @pytest.mark.parametrize("load_start", [0, 48])
-def test_preempt_offload_ring_uses_single_private_block(manager_cls, load_start):
+def test_preempt_offload_ring_uses_single_private_block(load_start):
     spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float32)
     config = SimpleNamespace(
-        kv_cache_groups=[_make_group(spec, manager_config=manager_cls.config(), layer_names=["ring"])]
+        kv_cache_groups=[_make_group(spec, manager_config=CircularBufferManager.config(), layer_names=["ring"])]
     )
     scheduler = PreemptOffloadScheduler.__new__(PreemptOffloadScheduler)
     scheduler.dcp_world_size = 1

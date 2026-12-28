@@ -886,11 +886,3 @@ class CircularBufferSpec(kvi.AttentionSpec):
         first = specs[0]
         assert all(spec == first for spec in specs), "All circular layers must use the same cache layout."
         return first
-
-
-@dataclass(frozen=True, kw_only=True)
-class AscendCircularBufferSpec(CircularBufferSpec):
-    """Circular state whose physical pages participate in Ascend KV zeroing."""
-
-    def is_uniform_with_collection(self, kv_cache_specs: dict[str, KVCacheSpec]) -> bool:
-        return all(isinstance(spec, AscendCircularBufferSpec) for spec in kv_cache_specs.values())

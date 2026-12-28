@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm.config import AttentionConfig
-from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheTensor, MambaSpec, MLAAttentionSpec
 from vllm.v1.worker.utils import AttentionGroup
 
@@ -22,6 +22,7 @@ from vllm_ascend.models.glm5next.cache_config import (
     _get_glm5_next_cache_layout,
     get_glm5_next_kv_cache_config,
     get_glm5_next_kv_cache_groups,
+    is_glm5_next_groups,
 )
 from vllm_ascend.utils import get_kv_cache_tensor_layers
 
@@ -307,6 +308,9 @@ def test_pipeline_projection_supports_a_mamba_only_worker():
     local_mamba_name = groups[2].layer_names[0]
     projected_groups = project_cache_groups(groups, [local_mamba_name])
 
+    assert projected_groups[1].manager_cls is CircularBufferManager
+    assert is_glm5_next_groups(projected_groups)
+    assert not is_glm5_next_groups([replace(projected_groups[1], manager_config=CircularBufferManager.config())])
     layout = _get_glm5_next_cache_layout(projected_groups)
     assert layout is not None
     assert layout.mla_names == layout.indexer_names == layout.tail_names == ()

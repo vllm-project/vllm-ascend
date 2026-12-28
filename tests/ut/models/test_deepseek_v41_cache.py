@@ -187,9 +187,9 @@ def collect_specs(runtime, prefix="model"):
 
 @pytest.mark.parametrize("packed", [False, True])
 def test_compressor_registers_state_cache_and_preserves_norm_weights(config, runtime, monkeypatch, packed):
-    from vllm_ascend.attention.kv_cache_interface import AscendCircularBufferSpec
+    from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 
-    monkeypatch.setattr("vllm_ascend.models.deepseek_v41.compressor.uses_a5_packed_cache", lambda: packed)
+    monkeypatch.setattr("vllm_ascend.models.deepseek_v41.cache_config.uses_a5_packed_cache", lambda: packed)
     runtime.scheduler_config.max_num_batched_tokens = 8
     compressor = DeepseekV41Compressor(config, 2, runtime, prefix="compressor")
     state = compressor.state_cache
@@ -199,7 +199,8 @@ def test_compressor_registers_state_cache_and_preserves_norm_weights(config, run
     assert spec.dtype == torch.float32
     assert spec.block_size == 32
     assert spec.head_size == 2 * config.head_dim
-    assert type(spec) is (AscendCircularBufferSpec if packed else CircularBufferSpec)
+    assert type(spec) is CircularBufferSpec
+    assert state.get_kv_cache_config(runtime).manager_cls is CircularBufferManager
     assert compressor.norm.weight.dtype == torch.bfloat16
     assert set(compressor.state_dict()) == {"wkv.weight", "wgate.weight", "norm.weight"}
 
@@ -1501,7 +1502,7 @@ def test_state_uses_one_ring_page_and_block_table_entry(config, runtime):
 def test_c2_ring_binding_preserves_compressor_and_connector_layout(config, runtime, monkeypatch, packed):
     from vllm_ascend.attention.kv_cache_binding import bind_ascend_kv_caches, resolve_connector_kv_caches
 
-    monkeypatch.setattr("vllm_ascend.models.deepseek_v41.compressor.uses_a5_packed_cache", lambda: packed)
+    monkeypatch.setattr("vllm_ascend.models.deepseek_v41.cache_config.uses_a5_packed_cache", lambda: packed)
     runtime.scheduler_config.max_num_batched_tokens = 8
     state = DeepseekV41Compressor(config, 2, runtime, prefix="compressor").state_cache
     name = state.prefix

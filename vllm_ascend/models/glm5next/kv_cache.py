@@ -166,7 +166,7 @@ class Glm5NextTailCache(nn.Module, AttentionLayerBase):
         static_context[prefix] = self
 
     def get_kv_cache_config(self, vllm_config: VllmConfig):
-        return KpoolTailManager.layer_config(self.get_kv_cache_spec(vllm_config))
+        return CircularBufferManager.layer_config(self.get_kv_cache_spec(vllm_config))
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         del vllm_config
@@ -188,9 +188,3 @@ class Glm5NextTailCache(nn.Module, AttentionLayerBase):
         return AscendIndexerKPoolTailBackend
 
     def forward(self): ...
-
-
-class KpoolTailManager(CircularBufferManager):
-    """Reserve one zeroed ring block per request."""
-
-    zeroes_new_blocks = True

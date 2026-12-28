@@ -23,10 +23,10 @@ from vllm.v1.request import RequestStatus
 from tests.ut.cache_fixtures import MambaLayout, first_layout, make_cache_group
 from tests.ut.kvpp_utils import cache_block_bytes, cache_model_config, make_layer_cache_configs
 from vllm_ascend.attention.kv_cache_interface import (
-    AscendCircularBufferSpec,
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
+    CircularBufferSpec,
 )
 from vllm_ascend.core.kv_cache_config_builder import (
     AscendKVCacheConfigBuilder,
@@ -90,7 +90,7 @@ def _native_manager(group, dcp, scheduler_block_size, enable_caching=True):
     )
 
 
-def test_packed_cache_reuses_global_capacity_and_records_recycled_state_pages():
+def test_packed_cache_reuses_global_capacity_without_zeroing_ring_pages():
     specs = [
         AttentionSpec(block_size=32, num_kv_heads=1, head_size=16, dtype=torch.bfloat16),
         AscendSlidingWindowMLASpec(
@@ -103,7 +103,7 @@ def test_packed_cache_reuses_global_capacity_and_records_recycled_state_pages():
             model_version="deepseek_v41",
             alignment=None,
         ),
-        AscendCircularBufferSpec(block_size=32, num_kv_heads=1, head_size=16, head_size_v=0, dtype=torch.float32),
+        CircularBufferSpec(block_size=32, num_kv_heads=1, head_size=16, head_size_v=0, dtype=torch.float32),
     ]
     cfg = KVCacheConfig(
         num_blocks=9,
@@ -132,7 +132,12 @@ def test_packed_cache_reuses_global_capacity_and_records_recycled_state_pages():
         expected_ids = ids
         manager.block_pool.free_blocks(blocks)
         assert pool.get_num_free_blocks() == capacity
-    assert coordinator.single_type_managers[-1]._record_new_block_ids
+    attention = coordinator.single_type_managers[0]
+    (block,) = attention.allocate_new_blocks("request", 1, 1)
+    assert attention.take_new_block_ids() == [block.block_id]
+    ring = coordinator.single_type_managers[-1]
+    assert len(ring.allocate_new_blocks("request", 1, 1)) == 1
+    assert ring.take_new_block_ids() == []
 
 
 @pytest.mark.parametrize("group_count", [1, 2])
@@ -238,7 +243,7 @@ def test_disabled_prefix_cache_preserves_private_tail_allocation(with_private_ta
 @pytest.mark.parametrize("scheduler_size", [16, 32])
 @pytest.mark.parametrize("ring_capacity", [4, 9])
 def test_real_tail_coordinator_preserves_prefix_hit_and_private_lifecycle(wrapped, scheduler_size, ring_capacity):
-    from vllm_ascend.models.glm5next.kv_cache import KpoolTailManager
+    from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 
     full = AttentionSpec(block_size=scheduler_size, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
     tail = AscendIndexerKPoolTailSpec(
@@ -275,7 +280,7 @@ def test_real_tail_coordinator_preserves_prefix_hit_and_private_lifecycle(wrappe
         max_in_flight_tokens=64,
     )
     full_mgr, tail_mgr = coordinator.single_type_managers
-    assert isinstance(tail_mgr, KpoolTailManager)
+    assert isinstance(tail_mgr, CircularBufferManager)
     assert len(coordinator.attention_groups) == 1
     full_mgr.allocate_new_blocks("old", 64, 64)
     tail_mgr.allocate_new_blocks("old", 64, 64)
