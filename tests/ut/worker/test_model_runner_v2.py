@@ -2117,7 +2117,6 @@ def _run_prepare_inputs(
     ):
         prepared = runner.prepare_inputs(scheduler_output, batch_req_state, batch_desc, 0)
         batch.is_padding = make_batch.call_args.kwargs["is_padding"]
-        batch.max_query_len = make_batch.call_args.kwargs["max_query_len"]
         assert make_batch.call_args.kwargs["decode_graph_eligible"] == batch_req_state.decode_graph_eligible
         assert make_batch.call_args.kwargs["prefill_runs_as_decode_np"] is batch_req_state.prefill_runs_as_decode_np
         assert make_batch.call_args.kwargs["max_seq_len_np"] is batch_req_state.max_seq_len_np
@@ -2166,33 +2165,30 @@ def test_finegrained_tp_pads_short_verification(width, backend):
     # Seed the output of the mocked position kernel with the physical layout.
     buffers = runner.input_buffers
     start = 99 - width
-    if backend != "mla":
-        buffers.seq_lens[:2] = torch.tensor([84, 99])
-        buffers.input_ids.fill_(7)
-        desc.num_tokens = 8
-        _, batch = _run_prepare_inputs(runner, output, gathered, desc)
-        assert buffers.query_start_loc[:3].tolist() == [0, 4, 4 + width]
-        assert buffers.seq_lens[:2].tolist() == [84, 99]
-        assert batch.is_padding.tolist() == [False] * (4 + width) + [True] * (4 - width)
-        assert not buffers.input_ids[4 + width : 8].any()
-        assert runner._unpadded_query_start_loc is None
-        assert batch.max_query_len == (4 if backend == "fia" else None)
-        return
-
     buffers.seq_lens[:2] = torch.tensor([84, start + 4])
     buffers.positions[:8] = torch.tensor([80, 81, 82, 83, *range(start, start + 4)])
     buffers.input_ids.fill_(7)
-    _, batch = _run_prepare_inputs(runner, output, gathered, desc)
+
+    def combine(ids, mapping, last, ends, lengths, *args):
+        assert ends.tolist() == [0, 4, 4 + width]
+        assert lengths.tolist() == [84, 99]
+        return torch.arange(4 + width)
+
+    _, batch = _run_prepare_inputs(runner, output, gathered, desc, combine_tokens=combine)
     assert buffers.query_start_loc[:3].tolist() == [0, 4, 8]
-    assert buffers.seq_lens[:2].tolist() == [84, 99]
-    assert batch.is_padding.tolist() == [False] * 4 + [True] * (4 - width) + [False] * width
-    assert buffers.positions[8 - width : 8].tolist() == list(range(start, 99))
+    assert buffers.seq_lens[:2].tolist() == [84, start + 4]
+    assert batch.is_padding.tolist() == [False] * (4 + width) + [True] * (4 - width)
+    assert buffers.positions[4 : 4 + width].tolist() == list(range(start, 99))
     assert not buffers.input_ids[:8][batch.is_padding].any()
 
+    batch.num_reqs = 2
+    table = torch.full((3, 2), 17)
+    runner.block_tables = SimpleNamespace(input_block_tables=[table])
     slots = torch.arange(8).repeat(2, 1)
     with patch.object(GPUModelRunner, "prepare_attn", return_value=((), slots)):
         runner.prepare_attn(batch)
-    assert slots.tolist() == [[0, 1, 2, 3] + [-1] * (4 - width) + list(range(8 - width, 8))] * 2
+    assert table.tolist() == [[0, 0], [0, 0], [17, 17]]
+    assert slots.tolist() == [list(range(4 + width)) + [-1] * (4 - width)] * 2
     with patch.object(GPUModelRunner, "postprocess_sampled") as update:
         runner.postprocess_sampled(None, None, None, None, buffers.query_start_loc)
         assert update.call_args.args[4].tolist() == [0, 4, 4 + width]
@@ -2254,18 +2250,25 @@ def test_finegrained_tp_preserves_short_pd_prompt_tail(backend):
     runner.req_states.num_computed_tokens.gpu = torch.tensor([4093, 4093], dtype=torch.int32)
     buffers = runner.input_buffers
     buffers.input_ids.fill_(-1)
-    buffers.seq_lens[:2] = 4094 if backend != "mla" else 4097
+    buffers.seq_lens[:2] = 4097
 
     def prepare_prefill(ids, next_tokens, mapping, offsets, all_ids, lengths, computed):
         assert offsets[:3].tolist() == [0, 1, 2]
         ids[:2] = all_ids[mapping.long(), computed.long()]
 
-    _, batch = _run_prepare_inputs(runner, output, gathered, desc, prefill_inputs=prepare_prefill)
-    assert batch.max_query_len == (4 if backend == "fia" else None)
-    assert buffers.seq_lens[:2].tolist() == [4094, 4094]
+    def combine(ids, mapping, last, ends, lengths, *args):
+        assert ends.tolist() == [0, 1, 5]
+        assert lengths.tolist() == [4094, 4094]
+        return torch.tensor([0, 4])
+
+    _, batch = _run_prepare_inputs(
+        runner, output, gathered, desc, prefill_inputs=prepare_prefill, combine_tokens=combine
+    )
+    assert buffers.seq_lens[:2].tolist() == [4097, 4097]
+    assert batch.is_padding.tolist() == [False, True, True, True] * 2
     assert buffers.input_ids[:8][~batch.is_padding].tolist() == [4093, 8189]
     assert not buffers.input_ids[:8][batch.is_padding].any()
-    assert buffers.query_start_loc[:3].tolist() == ([0, 1, 2] if backend != "mla" else [0, 4, 8])
+    assert buffers.query_start_loc[:3].tolist() == [0, 4, 8]
 
 
 @pytest.mark.parametrize("num_spec_tokens", [0, 1, 5])

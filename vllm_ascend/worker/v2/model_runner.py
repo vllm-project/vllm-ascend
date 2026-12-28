@@ -171,7 +171,7 @@ class NPUModelRunner(GPUModelRunner):
 
     has_routed_expert_lora: bool | None = None
     _defer_idle_lora_mapping: bool = False
-    # Only the request-state update needs logical offsets after a left-padded forward.
+    # Logical offsets for restoring real lengths and advancing request state after graph replay.
     _unpadded_query_start_loc: torch.Tensor | None = None
 
     # The base runner initializes this using self.pcp_manager_cls.
@@ -891,6 +891,12 @@ class NPUModelRunner(GPUModelRunner):
                 if finish_execution is not None:
                     finish_execution(failed=forward_failed)
         if not dummy_run and not is_profile:
+            if self._unpadded_query_start_loc is not None and self.execute_model_state is not None:
+                # Only target attention uses the virtual KV suffix.
+                batch = self.execute_model_state.input_batch
+                n = batch.num_reqs
+                batch.seq_lens[:n].sub_(self.decode_query_len - self._unpadded_query_start_loc.diff())
+                batch.seq_lens_np[:n] -= self.decode_query_len - np.diff(batch.cu_num_logits_np)
             self._maybe_send_draft_kv(scheduler_output)
         self.model_state.kvpp_is_dummy_run = False
         if dummy_run and lmhead_tp_enable() and not is_profile and self.is_last_pp_rank:
@@ -1162,14 +1168,7 @@ class NPUModelRunner(GPUModelRunner):
         )
         num_scheduled_tokens_upper_bound = num_scheduled_tokens_np
         short_verify = self._finegrained_tp_requires_graph and num_tokens > scheduler_output.total_num_scheduled_tokens
-        # FIA appends a synthetic request for the unused graph tail. MLA target
-        # replay instead rebuilds fixed-width offsets in MLAParamProvider.resolve.
-        packed_fia = short_verify and self.use_fia and not self.model_config.use_mla
-        packed_verify = packed_fia or (short_verify and isinstance(self.model_state, MambaHybridModelState))
-        if packed_verify:
-            num_tokens = scheduler_output.total_num_scheduled_tokens
-        left_pad = short_verify and not packed_verify
-        if left_pad:
+        if short_verify:
             num_scheduled_tokens_np = np.full_like(num_scheduled_tokens_np, self.decode_query_len)
         num_admitted_draft_tokens = None
         if adaptive_verification_active:
@@ -1188,7 +1187,7 @@ class NPUModelRunner(GPUModelRunner):
         # Some attention backends like FA3 require query_start_loc to be non-decreasing.
         query_start_loc_np[num_reqs + 1 :] = num_tokens
 
-        if batch_desc.cg_mode == CUDAGraphMode.FULL and not adaptive_verification_manager and not packed_verify:
+        if batch_desc.cg_mode == CUDAGraphMode.FULL and not adaptive_verification_manager:
             # This is only required for vllm-ascend.
             query_start_loc_np, num_reqs_padded = self._pad_query_start_loc_for_fia(
                 num_tokens_after_padding,
@@ -1263,19 +1262,18 @@ class NPUModelRunner(GPUModelRunner):
                 self.input_buffers.input_ids,
                 self.req_states.next_prefill_tokens,
                 idx_mapping,
-                cu_num_logits if left_pad else query_start_loc,
+                cu_num_logits if short_verify else query_start_loc,
                 self.req_states.all_token_ids.gpu,
                 self.req_states.prefill_len.gpu,
                 self.req_states.num_computed_tokens.gpu,
             )
 
-            if left_pad:
+            if short_verify:
                 # Read only scheduled tokens, then move each cached prompt tail
                 # to its first real logit. The combine kernel fills decode rows.
                 input_ids = self.input_buffers.input_ids
                 tails = input_ids.index_select(0, cu_num_logits[:-1])
-                starts = query_start_loc[1 : num_reqs + 1] - cu_num_logits.diff()
-                input_ids.index_copy_(0, starts.long(), tails)
+                input_ids[: num_tokens : self.decode_query_len].copy_(tails)
 
         # Prepare positions and seq_lens.
         prepare_pos_seq_lens(
@@ -1288,11 +1286,23 @@ class NPUModelRunner(GPUModelRunner):
         seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
         is_padding = self.prepare_padding_mask(num_tokens, num_tokens_after_padding)
         self._unpadded_query_start_loc = None
-        if left_pad:
-            # Decode has one logit per real input. combine_sampled_and_draft_tokens
-            # writes those inputs at query_end - num_logits, leaving a prefix.
+        logits_ends = query_start_loc
+        real_seq_lens = seq_lens
+        if short_verify:
             self._unpadded_query_start_loc = cu_num_logits
-            self._left_pad_decode(seq_lens[:num_reqs], is_padding[:num_tokens], cu_num_logits)
+            # Attention sees full rows. The combine kernel places inputs at
+            # query_end - num_logits, so give it the end before the PAD suffix.
+            widths = cu_num_logits.diff()
+            padding = self.decode_query_len - widths
+            logits_ends = query_start_loc[: num_reqs + 1].clone()
+            logits_ends[1:].sub_(padding)
+            real_seq_lens = seq_lens[:num_reqs] - padding
+            self.input_buffers.seq_lens_np[:num_reqs] += self.decode_query_len - num_scheduled_tokens_upper_bound
+            offsets = torch.arange(self.decode_query_len, device=self.device)
+            mask = is_padding[:num_tokens].view(num_reqs, self.decode_query_len)
+            torch.ge(offsets, widths[:, None], out=mask)
+            self.input_buffers.positions[:num_tokens].masked_fill_(is_padding[:num_tokens], 0)
+            self.input_buffers.input_ids[:num_tokens].masked_fill_(is_padding[:num_tokens], 0)
         if adaptive_verification_active and self.use_fia:
             self.input_buffers.seq_lens_np[:num_reqs] = seq_lens[:num_reqs].cpu().numpy()
 
@@ -1309,8 +1319,8 @@ class NPUModelRunner(GPUModelRunner):
             self.input_buffers.input_ids,
             idx_mapping,
             self.req_states.last_sampled_tokens,
-            query_start_loc,
-            seq_lens,
+            logits_ends,
+            real_seq_lens,
             self.req_states.prefill_len.gpu,
             self.req_states.draft_tokens,
             cu_num_logits,
@@ -1348,9 +1358,7 @@ class NPUModelRunner(GPUModelRunner):
             idx_mapping_np=idx_mapping_np,
             expanded_idx_mapping=expanded_idx_mapping,
             expanded_local_pos=expanded_local_pos,
-            # FIA needs the captured bound even when every real query is one token.
-            max_query_len=self.decode_query_len if packed_fia else None,
-            num_scheduled_tokens=num_scheduled_tokens_np if left_pad else num_scheduled_tokens_upper_bound,
+            num_scheduled_tokens=num_scheduled_tokens_np if short_verify else num_scheduled_tokens_upper_bound,
             num_tokens=num_tokens,
             num_tokens_after_padding=num_tokens_after_padding,
             num_draft_tokens=total_num_draft_tokens,
@@ -1406,22 +1414,15 @@ class NPUModelRunner(GPUModelRunner):
             return super().prepare_inputs(scheduler_output, batch_req_state, batch_desc, num_active_loras)
         return self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
 
-    def _left_pad_decode(self, seq_lens: torch.Tensor, is_padding: torch.Tensor, cu_num_logits: torch.Tensor):
-        """Right-align real tokens in each graph row without extending the KV sequence."""
-        width = self.decode_query_len
-        padding = width - cu_num_logits.diff()
-        seq_lens.sub_(padding)
-        offsets = torch.arange(width, device=self.device)
-        mask = is_padding.view(-1, width)
-        torch.lt(offsets, padding[:, None], out=mask)
-        positions = self.input_buffers.positions[: is_padding.numel()].view(-1, width)
-        positions.sub_(padding[:, None]).masked_fill_(mask, 0)
-        self.input_buffers.input_ids[: is_padding.numel()].masked_fill_(is_padding, 0)
-
     def prepare_attn(self, input_batch: InputBatch) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
+        if self._unpadded_query_start_loc is not None:
+            # Gather only copies allocated pages. Clear stale entries so a
+            # virtual suffix crossing a page reads the reserved null block.
+            for table in self.block_tables.input_block_tables:
+                table[: input_batch.num_reqs].zero_()
         block_tables, slot_mappings = super().prepare_attn(input_batch)
         if self._unpadded_query_start_loc is not None:
-            # A left pad must never overwrite an earlier cached token.
+            # Never write to a shared null page or an existing partial page.
             slot_mappings.masked_fill_(input_batch.is_padding, PAD_SLOT_ID)
         return block_tables, slot_mappings
 

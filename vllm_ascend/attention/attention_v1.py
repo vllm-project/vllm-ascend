@@ -521,14 +521,12 @@ class FIAParamProvider:
 @dataclass(frozen=True, slots=True)
 class FIAV2ParamProvider:
     layer_name: str | None
-    is_non_pa: bool = False
 
     def resolve(self, attn_metadata) -> dict[str, Any]:
         metadata = attn_metadata[self.layer_name]
         return {
             "actual_seq_qlen": metadata.actual_seq_lengths_q,
             "actual_seq_kvlen": metadata.seq_lens_list,
-            "block_table": None if self.is_non_pa else metadata.block_tables,
         }
 
 
@@ -858,7 +856,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 "workspace": workspace,
                 "out": [output_view, softmax_lse],
             },
-            FIAV2ParamProvider(self._layer_name, is_non_pa=block_table is None),
+            FIAV2ParamProvider(self._layer_name),
         )
         return output, num_tokens
 

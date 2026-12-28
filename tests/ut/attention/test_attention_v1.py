@@ -229,36 +229,6 @@ class TestAscendAttentionMetadataBuilder(TestBase):
         self.assertTrue(torch.equal(unpadded_metadata._seq_lens_cpu, internal_seq_lens_cpu[:2]))
         self.assertIsNone(unpadded_metadata.seq_lens_cpu)
 
-    def test_packed_verification_replays_with_a_synthetic_fia_tail(self):
-        self.builder.kv_cache_spec = FullAttentionSpec(
-            block_size=64, num_kv_heads=2, head_size=128, dtype=torch.bfloat16
-        )
-        for offsets in ([0, 4, 6], [0, 1, 2]):
-            with self.subTest(offsets=offsets):
-                common = AscendCommonAttentionMetadata(
-                    query_start_loc=torch.tensor(offsets),
-                    query_start_loc_cpu=torch.tensor(offsets),
-                    seq_lens_cpu=torch.tensor([10, 20]),
-                    seq_lens=torch.tensor([10, 20]),
-                    num_reqs=2,
-                    num_actual_tokens=offsets[-1],
-                    num_input_tokens=8,
-                    max_query_len=4,
-                    max_seq_len=20,
-                    block_table_tensor=torch.tensor([[1], [2]]),
-                    slot_mapping=torch.arange(8),
-                    is_prefilling=torch.zeros(2, dtype=torch.bool),
-                    attn_state=AscendAttentionState.ChunkedPrefill,
-                )
-                with patch.object(self.builder.attn_mask_builder, "get_attention_mask", return_value=None):
-                    metadata = self.builder.build(0, common)
-                self.assertEqual(metadata.query_start_loc.tolist(), offsets)
-                self.assertEqual(metadata.actual_seq_lengths_q, offsets[1:] + [8])
-                self.assertEqual(metadata.seq_lens_list, [10, 20, 1])
-                self.assertEqual(metadata.slot_mapping.numel(), offsets[-1])
-                params = attn_module.FIAV2ParamProvider("layer").resolve({"layer": metadata})
-                self.assertEqual(params["block_table"].tolist(), [[1], [2], [0]])
-
     @patch.object(AscendAttentionMetadataBuilder, "metadata_cls")
     def test_build(self, mock_ascend_metadata):
         common_attn_metadata = AscendCommonAttentionMetadata(
