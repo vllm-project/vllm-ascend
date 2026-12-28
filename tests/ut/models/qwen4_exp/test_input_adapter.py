@@ -38,11 +38,16 @@ def _load_adapter(monkeypatch):
 
     monkeypatch.setitem(sys.modules, "cann_ops_transformer", ModuleType("cann_ops_transformer"))
     monkeypatch.setattr(torch.ops.cann_ops_transformer, "lightning_indexer_metadata", lightning_metadata, raising=False)
+    monkeypatch.setattr(
+        torch.ops.cann_ops_transformer, "quant_lightning_indexer_metadata", lightning_metadata, raising=False
+    )
     monkeypatch.setattr(input_adapter, "generic_block_sparse_attention_metadata", gbsa_metadata)
     return partial(input_adapter.Qwen4ExpPreparedInputAdapter, max_num_tokens=16), calls
 
 
 class AscendQwen4ExpQSAAttention:
+    qsa_kv_format: Any
+
     def __init__(self):
         self.layer_name = "model.layers.0.self_attn"
         self.hisparse_cache = None
@@ -219,9 +224,28 @@ def test_rope_buffers_are_separate_for_distinct_caches_dtypes_and_layouts():
     assert len({storage.data_ptr() for storage in adapter._rope_buffers.values()}) == 6
 
 
-def test_full_graph_metadata_uses_padded_geometry_and_fixed_address(monkeypatch):
+@pytest.mark.parametrize(
+    ("is_int8", "li_field", "gbsa_field"),
+    [
+        (False, "qsa_lightning_v2_metadata", "qsa_gbsa_metadata"),
+        (True, "qsa_c8_lightning_v2_metadata", "qsa_c8_gbsa_metadata"),
+    ],
+)
+def test_full_graph_metadata_uses_padded_geometry_and_fixed_address(monkeypatch, is_int8, li_field, gbsa_field):
+    from vllm_ascend.device.hardware_profile import HardwareCapability
+    from vllm_ascend.models.qwen4_exp import lightning_indexer
+    from vllm_ascend.models.qwen4_exp.c8_formats import QSAIndexerFormat, QSAKVCacheFormat
+
     adapter_cls, calls = _load_adapter(monkeypatch)
     layer = AscendQwen4ExpQSAAttention()
+    if is_int8:
+        layer.qsa_kv_format = QSAKVCacheFormat.INT8_C8
+        layer.indexer.qsa_indexer_format = QSAIndexerFormat.INT8_DYNAMIC
+        monkeypatch.setattr(
+            lightning_indexer,
+            "get_current_hardware_profile",
+            lambda: SimpleNamespace(supports=lambda cap: cap is HardwareCapability.NATIVE_INT8_SPARSE),
+        )
     adapter = adapter_cls([layer])
 
     def make_metadata(lengths):
@@ -231,41 +255,52 @@ def test_full_graph_metadata_uses_padded_geometry_and_fixed_address(monkeypatch)
             logical_positions=torch.tensor([3, 4, 5, 6], dtype=torch.int32),
             seq_lens=seq_lens,
         )
+        block_table = torch.zeros((2, 8), dtype=torch.int32)
         compressed = SimpleNamespace(
             token_to_req=raw.token_to_req,
             seq_lens=seq_lens,
             query_start_loc=torch.tensor([0, 1, 2], dtype=torch.int32),
             num_actual_tokens=raw.token_to_req.shape[0],
             qsa_num_live_tokens=1,
+            block_table=block_table,
+            max_query_len=1,
         )
         main = SimpleNamespace(
             num_actual_tokens=1,
-            block_table=torch.zeros((2, 8), dtype=torch.int32),
+            block_table=block_table,
             qsa_request_plan=None,
         )
         return {layer.layer_name: main, "raw": raw, "compressed": compressed}, main, compressed
 
     metadata, main, compressed = make_metadata([4, 8])
     adapter.prepare_attention_metadata(metadata, full_graph=True)
-    li_ptr = compressed.qsa_lightning_v2_metadata.data_ptr()
-    gbsa_ptr = main.qsa_gbsa_metadata.data_ptr()
-    first_li = compressed.qsa_lightning_v2_metadata.clone()
-    first_gbsa = main.qsa_gbsa_metadata.clone()
+    li_ptr = getattr(compressed, li_field).data_ptr()
+    gbsa_ptr = getattr(main, gbsa_field).data_ptr()
+    first_li = getattr(compressed, li_field).clone()
+    first_gbsa = getattr(main, gbsa_field).clone()
+    assert first_li[2].item() == 1
 
     # MRV2 refreshes persistent metadata tensor values in place. Reusing the
-    # same views must therefore keep the prepared schedule addresses stable.
+    # same views must therefore keep the prepared schedule addresses stable,
+    # including when active live tokens change (or drop to 0 on an idle shard).
     raw = metadata["raw"]
     raw.seq_lens.copy_(torch.tensor([12, 16], dtype=torch.int32))
     compressed.qsa_num_live_tokens = 2
     adapter.prepare_attention_metadata(metadata, full_graph=True)
 
-    assert compressed.qsa_lightning_v2_metadata.data_ptr() == li_ptr
-    assert main.qsa_gbsa_metadata.data_ptr() == gbsa_ptr
-    assert not torch.equal(compressed.qsa_lightning_v2_metadata, first_li)
-    assert not torch.equal(main.qsa_gbsa_metadata, first_gbsa)
-    assert compressed.qsa_lightning_v2_metadata[0].item() == 2
-    assert main.qsa_gbsa_metadata[0].item() == 4
+    assert getattr(compressed, li_field).data_ptr() == li_ptr
+    assert getattr(main, gbsa_field).data_ptr() == gbsa_ptr
+    assert not torch.equal(getattr(compressed, li_field), first_li)
+    assert not torch.equal(getattr(main, gbsa_field), first_gbsa)
+    assert getattr(compressed, li_field)[0].item() == 2
+    assert getattr(compressed, li_field)[2].item() == 2
+    assert getattr(main, gbsa_field)[0].item() == 4
     assert calls == {"li": 2, "gbsa": ["PA_BBND"] * 2}
+
+    compressed.qsa_num_live_tokens = 0
+    adapter.prepare_attention_metadata(metadata, full_graph=True)
+    assert getattr(compressed, li_field).data_ptr() == li_ptr
+    assert getattr(compressed, li_field)[2].item() == 0
 
 
 def test_full_graph_negative_padding_request_uses_last_sequence(monkeypatch):
@@ -620,7 +655,7 @@ def test_lightning_metadata_does_not_alias_between_cache_formats(monkeypatch):
     )
     layer = AscendQwen4ExpQSAAttention()
     adapter = adapter_cls([layer])
-    monkeypatch.setattr(input_adapter, "request_batched_decode_width", lambda metadata, rows: rows)
+    monkeypatch.setattr(input_adapter, "request_batched_qli_max_seqlen_q", lambda metadata, rows: rows)
     metadata = SimpleNamespace(
         seq_lens=torch.tensor([9]),
         query_start_loc=torch.tensor([0, 2]),
@@ -645,15 +680,37 @@ def test_lightning_metadata_does_not_alias_between_cache_formats(monkeypatch):
     assert len({buffer.data_ptr() for buffer in buffers}) == len(buffers)
 
 
-def test_shared_lightning_schedule_cache_hit_skips_derived_tensor_ops(monkeypatch):
+@pytest.mark.parametrize("is_int8", [False, True])
+def test_shared_lightning_schedule_cache_hit_skips_derived_tensor_ops(monkeypatch, is_int8):
     from torch.utils._python_dispatch import TorchDispatchMode
+
+    from vllm_ascend.device.hardware_profile import HardwareCapability
+    from vllm_ascend.models.qwen4_exp import lightning_indexer
+    from vllm_ascend.models.qwen4_exp.c8_formats import QSAIndexerFormat
 
     adapter_cls, calls = _load_adapter(monkeypatch)
     layer = AscendQwen4ExpQSAAttention()
+    if is_int8:
+        layer.indexer.qsa_indexer_format = QSAIndexerFormat.INT8_DYNAMIC
+        monkeypatch.setattr(
+            lightning_indexer,
+            "get_current_hardware_profile",
+            lambda: SimpleNamespace(supports=lambda cap: cap is HardwareCapability.NATIVE_INT8_SPARSE),
+        )
     adapter = adapter_cls([layer])
-    metadata = SimpleNamespace(seq_lens=torch.tensor([9]), query_start_loc=torch.tensor([0, 2]), num_actual_tokens=2)
+    metadata = SimpleNamespace(
+        pcp_context=SimpleNamespace(local_token_indices=torch.arange(2)),
+        seq_lens=torch.tensor([9], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 2], dtype=torch.int32),
+        num_actual_tokens=2,
+        qsa_num_live_tokens=2,
+        max_query_len=2,
+        block_table=torch.zeros((1, 1), dtype=torch.int32),
+        qsa_cu_seqlens_q=torch.tensor([0, 2, 99], dtype=torch.int32),
+        qsa_compressed_lengths=torch.tensor([2, 99], dtype=torch.int32),
+        qsa_residual_lengths=torch.tensor([1, 99], dtype=torch.int32),
+    )
     prepared: dict[tuple[object, ...], torch.Tensor] = {}
-    adapter._prepare_lightning(layer, metadata, full_graph=False, prepared_this_step=prepared)
 
     class NoDerivedLengths(TorchDispatchMode):
         def __torch_dispatch__(self, func, types, args=(), kwargs=None):
@@ -662,4 +719,6 @@ def test_shared_lightning_schedule_cache_hit_skips_derived_tensor_ops(monkeypatc
 
     with NoDerivedLengths():
         adapter._prepare_lightning(layer, metadata, full_graph=False, prepared_this_step=prepared)
+        adapter._prepare_lightning(layer, metadata, full_graph=False, prepared_this_step=prepared)
+    assert not hasattr(metadata, "qsa_c8_qli_inputs")
     assert calls["li"] == 1

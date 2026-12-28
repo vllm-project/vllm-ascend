@@ -885,6 +885,87 @@ def test_int8_c8_pcp_indexer_fuses_compression_and_c8_store(monkeypatch):
     unfused_pool.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("pcp_full_graph", "rows", "live_rows", "max_query_len", "expected_max_q"),
+    [
+        (False, 4, 4, 2, 2),
+        (True, 2, 0, 0, 1),
+    ],
+)
+def test_int8_c8_pcp_qli_batches_segments_and_idle_full_graph_ranks(
+    monkeypatch, pcp_full_graph, rows, live_rows, max_query_len, expected_max_q
+):
+    import sys
+    from types import ModuleType
+
+    from vllm_ascend.device.hardware_profile import HardwareCapability
+    from vllm_ascend.models.qwen4_exp import lightning_indexer
+
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer", ModuleType("cann_ops_transformer"))
+    monkeypatch.setattr(
+        lightning_indexer,
+        "get_current_hardware_profile",
+        lambda: SimpleNamespace(supports=lambda cap: cap is HardwareCapability.NATIVE_INT8_SPARSE),
+    )
+    monkeypatch.setattr(lightning_indexer, "use_qsa_hotpath", lambda: True)
+    monkeypatch.setattr(
+        lightning_indexer,
+        "prepare_qli_query",
+        lambda q: (
+            q.to(torch.int8),
+            torch.ones(q.shape[:2], dtype=torch.float16),
+            torch.ones(q.shape[:2], dtype=torch.float16),
+        ),
+    )
+    per_row_fallback = Mock(side_effect=AssertionError("PCP INT8 QLI must not fall back to per-row TND"))
+    monkeypatch.setattr(lightning_indexer, "_select_paged_tokens_int8_per_row", per_row_fallback)
+    qli_calls: list[dict[str, Any]] = []
+
+    def fake_qli(q_in: torch.Tensor, *_a: Any, **kw: Any) -> tuple[torch.Tensor, None]:
+        qli_calls.append(kw)
+        return torch.zeros((q_in.shape[0], 1, 512), dtype=torch.int32), None
+
+    monkeypatch.setattr(
+        torch.ops.cann_ops_transformer,
+        "quant_lightning_indexer_metadata",
+        lambda *_a, **_kw: torch.tensor([11, 22], dtype=torch.int32),
+        raising=False,
+    )
+    monkeypatch.setattr(torch.ops.cann_ops_transformer, "quant_lightning_indexer", fake_qli, raising=False)
+    monkeypatch.setattr(lightning_indexer, "pack_qsa_group_indices_npu", lambda *_a: None)
+
+    step_cu_q = torch.tensor([0, live_rows // 2, live_rows, 99], dtype=torch.int32)
+    meta = SimpleNamespace(
+        pcp_context=SimpleNamespace(local_token_indices=torch.arange(rows)),
+        pcp_full_graph=pcp_full_graph,
+        num_actual_tokens=rows,
+        qsa_num_live_tokens=live_rows,
+        max_query_len=max_query_len,
+        seq_lens=torch.tensor([16, 16], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, live_rows // 2, live_rows], dtype=torch.int32),
+        block_table=torch.zeros((2, 4), dtype=torch.int32),
+        logical_positions=torch.arange(rows, dtype=torch.int32),
+        token_to_req=torch.arange(rows, dtype=torch.int32) % 2,
+        qsa_cu_seqlens_q=step_cu_q,
+        qsa_compressed_lengths=torch.tensor([4, 4, 99], dtype=torch.int32),
+        qsa_residual_lengths=torch.zeros(3, dtype=torch.int32),
+        qsa_c8_lightning_v2_metadata=torch.tensor([11, 22], dtype=torch.int32),
+    )
+    lightning_indexer.qsa_select_paged_tokens_lightning_v2(
+        torch.randn(rows, 4, 128, dtype=torch.bfloat16),
+        torch.zeros(4, 32, 1, 132, dtype=torch.int8),
+        cast(Any, meta),
+        2048,
+        4,
+        indexer_format=QSAIndexerFormat.INT8_DYNAMIC,
+    )
+    assert len(qli_calls) == 1
+    assert (qli_calls[0]["mask_mode"], qli_calls[0]["max_seqlen_q"]) == (3, expected_max_q)
+    assert qli_calls[0]["cu_seqlens_q"].untyped_storage().data_ptr() == step_cu_q.untyped_storage().data_ptr()
+    assert qli_calls[0]["metadata"] is meta.qsa_c8_lightning_v2_metadata
+    per_row_fallback.assert_not_called()
+
+
 @pytest.mark.parametrize("hnd", [False, True])
 def test_c4_union_warmup_uses_bound_page_strides(monkeypatch, hnd):
     from tests.ut.model_executor.warmup.helpers import make_registry
