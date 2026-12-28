@@ -1,0 +1,74 @@
+--- a/vllm/v1/kv_cache_interface.py
++++ b/vllm/v1/kv_cache_interface.py
+@@ -647,6 +647,7 @@
+     block_stride: int
+     offset: int = 0  # byte offset of layers[0]'s block 0
+     host_resident: bool = False
++    window_blocks: int = 0
+
+
+ class KVCacheGroupRole(StrEnum):
+@@ -703,6 +704,7 @@
+     # The whole group's distinct specs, set on a group projected onto a
+     # pipeline stage.
+     unprojected_specs: tuple[KVCacheSpec, ...] = field(default=(), compare=False)
++    split_window: bool = False
+
+     @classmethod
+     def from_layers(
+@@ -946,6 +948,8 @@
+
+     def num_blocks_of(self, tensor: KVCacheTensor) -> int:
+         """Number of blocks addressable by the pool backing `tensor`."""
++        if tensor.window_blocks:
++            return tensor.window_blocks
+         if not tensor.host_resident:
+             return self.num_blocks
+         assert self.hisparse_host_num_blocks is not None
+--- a/vllm/v1/core/kv_cache_coordinator.py
++++ b/vllm/v1/core/kv_cache_coordinator.py
+@@ -116,12 +116,17 @@
+             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+         )
+
++        self.window_pool = None
++        if getattr(kv_cache_config, "window_blocks", 0):
++            assert not enable_caching
++            window, = [g for g in kv_cache_config.kv_cache_groups if g.split_window]
++            self.window_pool = BlockPool(kv_cache_config.window_blocks, False, window.block_size)
+         self.single_type_managers = tuple(
+             create_single_type_manager(
+                 kv_cache_group,
+                 max_in_flight_tokens=max_in_flight_tokens,
+                 max_model_len=max_model_len,
+-                block_pool=self.block_pool,
++                block_pool=self.window_pool if self.window_pool is not None and kv_cache_group.split_window else self.block_pool,
+                 enable_caching=enable_caching,
+                 kv_cache_group_id=i,
+                 dcp_world_size=dcp_world_size,
+@@ -189,6 +194,11 @@
+         if self.retention_interval != 0:
+             prefill_end = 0
+         for i, manager in enumerate(self.single_type_managers):
++            if self.window_pool is not None and manager.block_pool is self.window_pool:
++                need=manager.get_num_blocks_to_allocate(request_id,num_tokens,new_computed_blocks[i],total_computed_tokens,num_local_computed_tokens,num_tokens_main_model,apply_admission_cap=apply_admission_cap,prefill_end=prefill_end)
++                if need>self.window_pool.get_num_free_blocks():
++                    return self.block_pool.num_gpu_blocks+1
++                continue
+             if isinstance(manager, CrossAttentionManager):
+                 # For cross-attention, we issue a single static allocation
+                 # of blocks based on the number of encoder input tokens.
+--- a/vllm/v1/core/kv_cache_manager.py
++++ b/vllm/v1/core/kv_cache_manager.py
+@@ -899,7 +899,10 @@
+         """Drain and return new attention block IDs for zeroing."""
+         ids: list[int] = []
+         for mgr in self.coordinator.single_type_managers:
+-            ids.extend(mgr.take_new_block_ids())
++            blocks=mgr.take_new_block_ids()
++            if mgr.block_pool is getattr(self.coordinator,"window_pool",None):
++                blocks=[bid + self.kv_cache_config.num_blocks for bid in blocks]
++            ids.extend(blocks)
+         return ids
+
+     def record_blocks_for_zeroing(self, request_id: str, start_token: int) -> None:

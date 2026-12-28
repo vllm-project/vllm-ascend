@@ -499,9 +499,10 @@ class NPUModelRunner(GPUModelRunner):
         all_groups = (*self.attn_groups, *(getattr(self.speculator, "attn_groups", None) or ()))
         layers = self.compilation_config.static_forward_context
         num_blocks = self.kv_cache_config.num_blocks
+        windows = {n for t in self.kv_cache_config.kv_cache_tensors if getattr(t, "window_blocks", 0) for n in t.layers}
         zeroer = AscendV2KVBlockZeroer(
             self.device,
-            attn_groups_iter=(g for groups in all_groups for g in groups),
+            attn_groups_iter=(g for groups in all_groups for g in groups if not windows.intersection(g.layer_names)),
             kernel_block_sizes=self.kernel_block_sizes,
             static_forward_context=layers,
             num_blocks=num_blocks,
@@ -509,6 +510,29 @@ class NPUModelRunner(GPUModelRunner):
         )
         scale_pages = MXFPScalePages(layers.values(), num_blocks)
         self.kv_block_zeroer = MXFPVScaleBlockZeroer(zeroer, scale_pages) if scale_pages.layouts else zeroer
+
+        if windows:
+            window_blocks = max(t.window_blocks for t in self.kv_cache_config.kv_cache_tensors)
+            sw = AscendV2KVBlockZeroer(
+                self.device,
+                attn_groups_iter=[g for groups in all_groups for g in groups if windows.intersection(g.layer_names)],
+                kernel_block_sizes=self.kernel_block_sizes,
+                static_forward_context=layers,
+                num_blocks=window_blocks,
+                excluded_cache_components=excluded_cache_components,
+            )
+            main = self.kv_block_zeroer
+
+            class SeparateZero:
+                def zero_block_ids(self, ids):
+                    main.zero_block_ids([b for b in ids if b < num_blocks])
+                    sw.zero_block_ids([b - num_blocks if b else 0 for b in ids if b >= num_blocks or b == 0])
+
+                def warmup(self, n):
+                    main.warmup(n)
+                    sw.warmup(min(n, window_blocks))
+
+            self.kv_block_zeroer = SeparateZero()
 
     def _initialize_kv_cache_upstream(
         self,

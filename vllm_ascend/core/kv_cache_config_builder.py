@@ -278,6 +278,41 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             if speculative is not None and speculative.method == "dspark":
                 groups = _annotate_dspark_groups(groups, kv_cache_spec)
 
+        # Only opt in with the companion vLLM scheduler and descriptor support.
+        if (
+            hasattr(KVCacheGroup, "split_window")
+            and hasattr(KVCacheTensor, "window_blocks")
+            and getattr(vllm_config.speculative_config, "method", None) == "dflash"
+            and vllm_config.cache_config.cache_dtype == "mxfp8"
+            and not vllm_config.cache_config.enable_prefix_caching
+        ):
+            from .dflash_kv_cache import share_full_block_table
+
+            original = groups
+            import torch
+
+            separate = []
+            for group in groups:
+                specs = group.kv_cache_specs
+                if issubclass(group.manager_cls, FullAttentionManager):
+                    dense = {
+                        name: spec
+                        for name, spec in specs.items()
+                        if kv_cache_spec[name].is_draft and spec.dtype != torch.float8_e4m3fn
+                    }
+                    rest = {name: spec for name, spec in specs.items() if name not in dense}
+                    if dense and any(spec.dtype == torch.float8_e4m3fn for spec in rest.values()):
+                        logger.info(
+                            "Separating %d dense draft layers from %d MXFP8 group layers", len(dense), len(rest)
+                        )
+                        separate.extend(replace(group, kv_cache_specs=bucket) for bucket in (rest, dense))
+                        continue
+                separate.append(group)
+            groups = separate
+
+            planned = share_full_block_table(vllm_config, groups, kv_cache_spec)
+            groups = planned if planned and getattr(planned[-1], "split_window", False) else original
+
         if resolve_dcp_interleave:
             adjust_dcp_kv_cache_interleave_size(vllm_config, groups)
         return groups
@@ -335,6 +370,27 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             config.scheduler_metadata_fields = ()
             return config
         host_pool_plan: AbstractContextManager[None] = nullcontext()
+        if kv_cache_groups and getattr(kv_cache_groups[-1], "split_window", False):
+            from .dflash_kv_cache import _pools_by_page_size, split_cost
+
+            _, _, main_count, window_count = split_cost(vllm_config, kv_cache_groups)
+            win = num_blocks * window_count // main_count
+            if win < 2:
+                raise ValueError("Insufficient KV memory for the DFlash window pool")
+
+            def place(gs, count):
+                return self._place_native_replicated_draft_pools(vllm_config, gs, _pools_by_page_size(gs), count)
+
+            main = place(kv_cache_groups[:-1], num_blocks)
+            window = place(kv_cache_groups[-1:], win)
+            offset = main.kv_cache_tensors[0].size
+            size = offset + window.kv_cache_tensors[0].size
+            main.kv_cache_tensors = [replace(t, size=size) for t in main.kv_cache_tensors] + [
+                replace(t, size=size, offset=t.offset + offset, window_blocks=win) for t in window.kv_cache_tensors
+            ]
+            main.kv_cache_groups = kv_cache_groups
+            main.window_blocks = win
+            return _attach_transfer_and_speculation_metadata(vllm_config, main)
         hisparse_enabled = is_hisparse_enabled(vllm_config)
         if hisparse_enabled:
             from vllm_ascend.hisparse.host_pool import plan_shared_host_pool
@@ -416,6 +472,11 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         kv_cache_groups,
     ) -> int | None:
         """Return the pool cost used to build the native descriptors."""
+        if kv_cache_groups and getattr(kv_cache_groups[-1], "split_window", False):
+            from .dflash_kv_cache import split_cost
+
+            main, window, m, w = split_cost(vllm_config, kv_cache_groups)
+            return main + (window * w + m - 1) // m
         if is_hisparse_enabled(vllm_config):
             return super()._get_pool_bytes_per_block(vllm_config, kv_cache_groups)
         if get_shared_backing_layers(kv_cache_groups):
@@ -713,6 +774,8 @@ def _attach_transfer_and_speculation_metadata(
     kv_cache_config.kv_transfer_config = kv_transfer_config
     # Declare names so the scheduler reads the final transfer config after reuse planning.
     kv_cache_config.scheduler_metadata_fields = ("kv_transfer_config",)
+    if getattr(kv_cache_config, "window_blocks", 0):
+        kv_cache_config.scheduler_metadata_fields += ("window_blocks",)
     speculative_config = getattr(vllm_config, "speculative_config", None)
     if speculative_config is not None and speculative_config.method == "dspark":
         groups = kv_cache_config.kv_cache_groups

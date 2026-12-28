@@ -748,7 +748,19 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                         block_strides.append(cache.stride(0) * element_size)
                         block_lens.append(math.prod(block_shape) * element_size)
                         block_shapes.append(block_shape)
-                        block_size_scales.append(tensor_num_blocks // self.num_blocks)
+                        pool_count = self.num_blocks
+                        if getattr(self.kv_cache_config, "window_blocks", 0):
+                            pool_count = next(
+                                (
+                                    t.window_blocks
+                                    for t in self.kv_cache_config.kv_cache_tensors
+                                    if t.window_blocks and layer_name in t.layers
+                                ),
+                                self.num_blocks,
+                            )
+                            if tensor_num_blocks % pool_count:
+                                raise ValueError("Invalid DFlash kernel block count")
+                        block_size_scales.append(tensor_num_blocks // pool_count)
 
                 layer_names.append(layer_name)
                 # The first component is K. TP grouping uses its head axis;
