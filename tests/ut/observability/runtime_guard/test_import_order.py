@@ -35,6 +35,7 @@ The fix rests on two pinned invariants (both asserted below):
 """
 
 import ast
+import os
 import subprocess
 import sys
 from graphlib import CycleError, TopologicalSorter
@@ -141,8 +142,11 @@ def test_first_entry_import_graph_is_acyclic():
 def test_detector_first_import_and_lazy_config_exports():
     """Run one clean first import before any catalog or config initialization."""
     code = """
+        import gc
         import sys
 
+        # Reduce repeated collections during imports in this short-lived interpreter only.
+        gc.set_threshold(10_000, 10, 10)
         assert "vllm_ascend" not in sys.modules
         import vllm_ascend.observability.runtime_guard.detector.token_repeat
         from vllm_ascend.observability import runtime_config
@@ -155,8 +159,11 @@ def test_detector_first_import_and_lazy_config_exports():
         assert exported is RuntimeConfig
         assert vars(runtime_config)["RuntimeConfig"] is RuntimeConfig
     """
+    env = os.environ.copy()
+    env.update(OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1", NUMEXPR_NUM_THREADS="1")
     result = subprocess.run(
         [sys.executable, "-c", dedent(code)],
+        env=env,
         capture_output=True,
         text=True,
         cwd=REPO_ROOT,
