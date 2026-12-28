@@ -130,6 +130,7 @@ class CaMemAllocator(CuMemAllocator):
     @contextmanager
     def _use_memory_pool_with_allocator(self):
         new_alloc = self._get_pluggable_allocator()
+        # torch_npu skips expandable segments for pools with a custom allocator.
         mem_pool = torch.npu.memory.MemPool(new_alloc._allocator)
         with torch.npu.memory.use_mem_pool(mem_pool):
             yield mem_pool, new_alloc

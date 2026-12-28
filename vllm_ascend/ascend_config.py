@@ -441,7 +441,7 @@ class RlConfig:
     enable_training_consistency: bool = False
     enable_batch_invariant: bool = False
 
-    def apply(self, ascend_config: AscendConfig) -> None:
+    def apply(self, ascend_config: AscendConfig, *, enable_sleep_mode: bool) -> None:
         if not self.enabled:
             return
 
@@ -452,8 +452,7 @@ class RlConfig:
             )
         ascend_config.weight_nz_mode = 0
 
-        if self.sleep_mode_extra_cleanup:
-            # Recapturing ACL graphs into a retired expandable pool can fail on wake-up.
+        if not enable_sleep_mode or self.sleep_mode_extra_cleanup:
             RlConfig._disable_expandable_segments()
 
         if self.enable_batch_invariant:
@@ -476,7 +475,12 @@ class RlConfig:
         updated_configs = ",".join(filtered_configs)
         if updated_configs != npu_alloc_configs:
             os.environ["PYTORCH_NPU_ALLOC_CONF"] = updated_configs
-            logger.info("Removed expandable_segments from PYTORCH_NPU_ALLOC_CONF: %s", updated_configs)
+            logger.info(
+                "Removed expandable_segments from PYTORCH_NPU_ALLOC_CONF for RL compatibility. "
+                "With sleep_mode_extra_cleanup enabled, expandable segments may cause "
+                "ACL graph recapture to fail on wake-up. Remaining settings: %s",
+                updated_configs,
+            )
 
 
 @config(config=ConfigDict(frozen=True))
@@ -2434,7 +2438,10 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     # fields at their sentinel defaults.
     new_config.derive_and_validate(vllm_config)
     new_config.quantized_all_reduce_config._validate_preconditions(vllm_config)
-    new_config.rl_config.apply(new_config)
+    model_config = vllm_config.model_config
+    new_config.rl_config.apply(
+        new_config, enable_sleep_mode=model_config is not None and model_config.enable_sleep_mode
+    )
     new_config.finegrained_tp_config._validate_preconditions(vllm_config)
     new_config.xlite_graph_config._validate_preconditions(vllm_config)
     if is_draft:

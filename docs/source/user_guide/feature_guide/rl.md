@@ -104,7 +104,8 @@ To use expandable segments with sleep mode, set
 `PYTORCH_NPU_ALLOC_CONF=expandable_segments:True` and leave
 `rl_config.sleep_mode_extra_cleanup` at its default value of `false`.
 The default NPU pool can use expandable segments while CaMem pools use their
-own allocator.
+own allocator. Without sleep mode, RL initialization still removes
+`expandable_segments` before the platform applies its allocator defaults.
 
 To release HCCL process groups and ACL graph workspaces as well, enable extra
 cleanup:
