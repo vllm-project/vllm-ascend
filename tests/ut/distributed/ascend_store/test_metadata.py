@@ -1062,7 +1062,11 @@ class TestInferTpMismatchInfo(unittest.TestCase):
     def test_rejects_partial_sub_keys_on_either_peer(self):
         for role, key in (("kv_producer", "decode_tp_size"), ("kv_consumer", "prefill_tp_size")):
             for local, peer in ((4, 6), (6, 4)):
-                message = f"local_tp={local}, peer_tp={peer}.*integer multiple"
+                # Both TP sizes divide 12, but the two-head shard [H2, H3] spans TP4 ranks 0 and 1.
+                message = (
+                    f"local_tp={local}, peer_tp={peer}.*whole KV sub-keys.*"
+                    "6 sub-keys cannot be split evenly across 4 ranks.*integer multiple"
+                )
                 with self.subTest(role=role, local=local, peer=peer), self.assertRaisesRegex(ValueError, message):
                     infer_tp_mismatch_info(role, {key: peer}, local, 12, use_mla=False)
 
