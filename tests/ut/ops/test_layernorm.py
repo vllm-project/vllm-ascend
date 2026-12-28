@@ -4,11 +4,14 @@ import pytest
 import torch
 from vllm.config import set_current_vllm_config
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm
+from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 from vllm.third_party.flash_linear_attention.ops.kda import FusedRMSNormGated
 
+from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily
 from vllm_ascend.ops import layernorm as ascend_layernorm
 from vllm_ascend.ops.layernorm import (
     AscendFusedRMSNormGated,
+    AscendGemmaRMSNorm,
     AscendRMSNorm,
     AscendRMSNormGated,
     LayerNormFn,
@@ -125,6 +128,80 @@ def test_GemmaRMSNorm_residual_uses_native_op(
     mock_bias_op.assert_not_called()
     assert torch.allclose(out_x, 2 * dummy_tensor)
     assert torch.allclose(out_residual, 2 * residual)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@patch.object(ascend_layernorm, "get_current_hardware_profile")
+@torch.no_grad()
+def test_gemma_norm_reuses_offset_across_forwards_and_reloads(profile, dtype):
+    profile.return_value.device_adaptor_family = DeviceAdaptorFamily.FP8_OPTIMIZED
+    layer = AscendGemmaRMSNorm(hidden_size=8).to(dtype=dtype)
+    raw = torch.linspace(-1.2, 1.2, 8, dtype=dtype)
+    layer.weight.copy_(raw)
+    finalize_model_weights(layer)
+    gamma = layer._rms_gamma
+    assert gamma.dtype == dtype
+    assert not gamma.requires_grad
+    assert torch.equal(gamma, 1.0 + raw)
+    assert torch.equal(layer.weight, raw)
+    assert set(layer.state_dict()) == {"weight"}
+
+    x = torch.randn(4, 8, dtype=dtype)
+    residual = torch.randn_like(x)
+    with (
+        patch("torch_npu.npu_rms_norm", create=True, return_value=(x, None)) as norm,
+        patch("torch_npu.npu_add_rms_norm", create=True, return_value=(x, None, residual)) as add_norm,
+    ):
+        assert layer.forward_oot(x) is x
+        out, skip = layer.forward_oot(x, residual)
+        assert out is x and skip is residual
+        assert norm.call_args.args[1] is gamma
+        assert add_norm.call_args.args[2] is gamma
+
+    # Graph replay must keep observing new values through the same address.
+    address = gamma.data_ptr()
+    layer.weight.copy_(-raw)
+    finalize_model_weights(layer)
+    assert layer._rms_gamma.data_ptr() == address
+    assert torch.equal(gamma, 1.0 - raw)
+    layer.load_state_dict({"weight": raw})
+    assert layer._rms_gamma.data_ptr() == address
+    assert torch.equal(gamma, 1.0 + raw)
+
+
+@patch.object(ascend_layernorm, "get_current_hardware_profile")
+@torch.no_grad()
+def test_gemma_norm_offset_rounds_after_dtype_change(profile):
+    profile.return_value.device_adaptor_family = DeviceAdaptorFamily.FP8_OPTIMIZED
+    layer = AscendGemmaRMSNorm(hidden_size=8)
+    layer.weight.fill_(-0.999)
+    finalize_model_weights(layer)
+    layer.bfloat16()
+    assert torch.equal(layer._rms_gamma, 1.0 + layer.weight)
+
+
+@patch.object(ascend_layernorm, "get_current_hardware_profile")
+@torch.no_grad()
+def test_gemma_norm_preserves_raw_weight_adapter(profile, dummy_tensor):
+    profile.return_value.device_adaptor_family = DeviceAdaptorFamily.STANDARD
+    layer = AscendGemmaRMSNorm(hidden_size=8).half()
+    finalize_model_weights(layer)
+    assert layer._rms_gamma is None
+    with patch.object(ascend_layernorm.DeviceOperator, "npu_gemma_rms_norm", return_value=dummy_tensor) as norm:
+        assert layer.forward_oot(dummy_tensor) is dummy_tensor
+        assert norm.call_args.args[1] is layer.weight
+
+
+@patch.object(ascend_layernorm, "get_current_hardware_profile")
+def test_gemma_norm_retains_weight_gradient(profile, dummy_tensor):
+    profile.return_value.device_adaptor_family = DeviceAdaptorFamily.FP8_OPTIMIZED
+    layer = AscendGemmaRMSNorm(hidden_size=8).half()
+    finalize_model_weights(layer)
+    with torch.enable_grad(), patch("torch_npu.npu_add_rms_norm", create=True) as add_norm:
+        add_norm.side_effect = lambda x, residual, gamma, eps: (x * gamma, None, residual)
+        out, _ = layer.forward_oot(dummy_tensor, torch.zeros_like(dummy_tensor))
+        out.sum().backward()
+        assert torch.equal(layer.weight.grad, dummy_tensor.sum(0))
 
 
 def test_FusedRMSNormGated_dispatches_to_ascend_kernel(default_vllm_config):
