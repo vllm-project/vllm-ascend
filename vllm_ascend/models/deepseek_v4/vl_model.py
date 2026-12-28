@@ -74,14 +74,14 @@ class AscendDeepseekV4ForConditionalGeneration(
     """DeepSeek-V4 vision entry point using the Ascend text backbone."""
 
     requires_raw_input_tokens = True
-    # TODO(vllm-project/vllm#77074): vLLM 0.35.0 still reads these
+    # TODO(vllm-project/vllm#77074): vLLM 0.36.0 still reads these
     # model attributes. Remove both attributes and the version guard
     # once all supported versions use the ModelState hook, keeping
     # get_model_state_cls() for Ascend attention metadata.
     mm_prefix_clamp_sliding_window = True
     mm_prefix_span_leading_pad_modulus = COMPRESS_PAD_TO
 
-    if not vllm_version_is("0.35.0"):
+    if not vllm_version_is("0.36.0"):
 
         @staticmethod
         def get_model_state_cls() -> type:
