@@ -253,6 +253,39 @@ _PER_LAYER_MULTI_GROUP_MODEL_TYPES = (
 )
 
 
+def _plan_dflash_windows(vllm_config, groups, kv_cache_spec):
+    if (
+        getattr(vllm_config.speculative_config, "method", None) == "dflash"
+        and vllm_config.cache_config.cache_dtype == "mxfp8"
+        and not vllm_config.cache_config.enable_prefix_caching
+    ):
+        from .dflash_kv_cache import share_full_block_table
+
+        original = groups
+        import torch
+
+        separate: list[KVCacheGroup] = []
+        for group in groups:
+            specs = group.kv_cache_specs
+            if issubclass(group.manager_cls, FullAttentionManager):
+                dense = {
+                    name: spec
+                    for name, spec in specs.items()
+                    if kv_cache_spec[name].is_draft and spec.dtype != torch.float8_e4m3fn
+                }
+                rest = {name: spec for name, spec in specs.items() if name not in dense}
+                if dense and any(spec.dtype == torch.float8_e4m3fn for spec in rest.values()):
+                    logger.info("Separating %d dense draft layers from %d MXFP8 group layers", len(dense), len(rest))
+                    separate.extend(replace(group, kv_cache_specs=bucket) for bucket in (rest, dense))
+                    continue
+            separate.append(group)
+        groups = separate
+
+        planned = share_full_block_table(vllm_config, groups, kv_cache_spec)
+        groups = planned if planned and getattr(planned[-1], "split_window", False) else original
+    return groups
+
+
 class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
     """Build Ascend cache layouts with vLLM's cross-worker planning flow."""
 
@@ -277,38 +310,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             speculative = getattr(vllm_config, "speculative_config", None)
             if speculative is not None and speculative.method == "dspark":
                 groups = _annotate_dspark_groups(groups, kv_cache_spec)
-
-        if (
-            getattr(vllm_config.speculative_config, "method", None) == "dflash"
-            and vllm_config.cache_config.cache_dtype == "mxfp8"
-            and not vllm_config.cache_config.enable_prefix_caching
-        ):
-            from .dflash_kv_cache import share_full_block_table
-
-            original = groups
-            import torch
-
-            separate: list[KVCacheGroup] = []
-            for group in groups:
-                specs = group.kv_cache_specs
-                if issubclass(group.manager_cls, FullAttentionManager):
-                    dense = {
-                        name: spec
-                        for name, spec in specs.items()
-                        if kv_cache_spec[name].is_draft and spec.dtype != torch.float8_e4m3fn
-                    }
-                    rest = {name: spec for name, spec in specs.items() if name not in dense}
-                    if dense and any(spec.dtype == torch.float8_e4m3fn for spec in rest.values()):
-                        logger.info(
-                            "Separating %d dense draft layers from %d MXFP8 group layers", len(dense), len(rest)
-                        )
-                        separate.extend(replace(group, kv_cache_specs=bucket) for bucket in (rest, dense))
-                        continue
-                separate.append(group)
-            groups = separate
-
-            planned = share_full_block_table(vllm_config, groups, kv_cache_spec)
-            groups = planned if planned and getattr(planned[-1], "split_window", False) else original
+        groups = _plan_dflash_windows(vllm_config, groups, kv_cache_spec)
 
         if resolve_dcp_interleave:
             adjust_dcp_kv_cache_interleave_size(vllm_config, groups)
@@ -789,8 +791,6 @@ def _attach_transfer_and_speculation_metadata(
     kv_cache_config.kv_transfer_config = kv_transfer_config
     # Declare names so the scheduler reads the final transfer config after reuse planning.
     kv_cache_config.scheduler_metadata_fields = ("kv_transfer_config",)
-    if getattr(kv_cache_config, "window_blocks", 0):
-        kv_cache_config.scheduler_metadata_fields += ("window_blocks",)
     speculative_config = getattr(vllm_config, "speculative_config", None)
     if speculative_config is not None and speculative_config.method == "dspark":
         groups = kv_cache_config.kv_cache_groups
@@ -799,6 +799,8 @@ def _attach_transfer_and_speculation_metadata(
             i for i, group in enumerate(groups) if group.draft_prefix_only
         )
         kv_cache_config.scheduler_metadata_fields += ("dspark_context_group_ids", "dspark_draft_only_group_ids")
+    if getattr(kv_cache_config, "window_blocks", 0):
+        kv_cache_config.scheduler_metadata_fields += ("window_blocks",)
     reuse_layout = plan_layerwise_cache_reuse(kv_cache_config, vllm_config)
     if reuse_layout is not None:
         assert kv_transfer_config is not None

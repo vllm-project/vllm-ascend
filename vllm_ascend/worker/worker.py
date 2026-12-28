@@ -174,6 +174,28 @@ def allow_v2_model_runner_without_triton() -> Iterator[None]:
             gpu_worker.HAS_TRITON = has_triton
 
 
+def _sync_local_decode_profile(config: VllmConfig) -> None:
+    """Wait for model loading before profiling a local DFlash benchmark.
+
+    Virtual prefill has no remote peer to coordinate initial cache sizing.
+    Use the worker group, independent of node count and device ordinals.
+    """
+    transfer = getattr(config, "kv_transfer_config", None)
+    if (
+        getattr(getattr(config, "speculative_config", None), "method", None) != "dflash"
+        or config.cache_config.cache_dtype != "mxfp8"
+        or not transfer
+        or not transfer.is_kv_consumer
+        or transfer.is_kv_producer
+        or transfer.get_from_extra_config("local_decode_benchmark", False) is not True
+        or not torch.distributed.is_initialized()
+    ):
+        return
+    world = get_world_group()
+    if world.world_size > 1:
+        world.barrier()
+
+
 def _min_free_bytes_across_ranks(free_bytes: int) -> int:
     """Return the smallest warmup memory budget among the ranks running the batch.
 
@@ -804,6 +826,7 @@ class NPUWorker(GPUWorker):
                 self._apply_kv_offload_decode_memory_constraints(kv_cache_memory_bytes)
             )
 
+        _sync_local_decode_profile(self.vllm_config)
         # Execute a forward pass with dummy inputs to profile the memory usage
         # of the model.
         with (
