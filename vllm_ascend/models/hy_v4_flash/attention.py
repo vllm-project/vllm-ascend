@@ -11,7 +11,6 @@ import torch
 import torch.distributed as dist
 import torch_npu
 from torch import nn
-from torch.nn import functional as F
 from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
