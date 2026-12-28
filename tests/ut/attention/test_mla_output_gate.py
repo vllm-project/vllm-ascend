@@ -31,7 +31,6 @@ def test_mla_forward_preserves_output_gate(is_prefill, preprocess_path, gate_lay
     impl.enable_mlapo = False
     impl.fa_quant_layer = False
     impl.use_mla_rope = False
-    impl.enable_kv_nz = False
     impl._decode_requires_current_kv = lambda _: False
     impl._prefill_requires_current_kv = lambda _: False
     impl._cache_requires_prolog_v3_writer = lambda _: preprocess_path == "prolog"
