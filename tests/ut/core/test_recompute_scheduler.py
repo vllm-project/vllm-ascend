@@ -495,6 +495,30 @@ def test_long_prefill_threshold_does_not_trim_a_running_decode_step():
     assert output.num_scheduled_tokens[prefilling.request_id] == 2
 
 
+@pytest.mark.parametrize("shortened_width", [1, 2])
+def test_padded_spec_decode_step_falls_back_when_the_chunk_clip_shortens_it(shortened_width):
+    """A padded step that the chunk-end clip shortens degrades to a one-token decode.
+
+    The padded width is the sampler contract only when it survives the
+    chunk-end clip (``_clip_prefill_chunk_end`` on vLLM main,
+    ``_reserve_prefill_lookahead`` on 0.35.0); if the clip cuts it, the
+    scheduler must drop the padding instead of tripping the width invariant.
+    """
+    scheduler = _make_schedule_test_scheduler()
+    scheduler.num_spec_tokens = 2
+    scheduler.num_lookahead_tokens = 2
+    scheduler.dynamic_sd_lookup = None
+    request = create_request(request_id=1, num_tokens=1)
+    scheduler.add_request(request)
+    clip = "_reserve_prefill_lookahead" if vllm_version_is("0.35.0") else "_clip_prefill_chunk_end"
+    with patch.object(scheduler, clip, return_value=shortened_width):
+        output = scheduler.schedule()
+
+    assert output.num_scheduled_tokens[request.request_id] == 1
+    assert request.request_id not in output.scheduled_spec_decode_tokens
+    assert request.status == RequestStatus.RUNNING
+
+
 def _make_mm_recompute_scheduler():
     config = make_dyntra_test_config(block_size=16)
     config.kv_transfer_config = None
@@ -640,3 +664,32 @@ def test_encoder_contract_in_both_schedule_paths(running):
     scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
     assert request.request_id not in manager.request_cached_ids
     manager._check_invariant()
+
+
+@pytest.mark.parametrize("shortened_width", [1, 2])
+def test_padded_spec_decode_step_falls_back_when_encoder_planning_shortens_it(shortened_width):
+    """Encoder planning can shorten a padded step; drop the padding gracefully."""
+    scheduler = _make_mm_recompute_scheduler()
+    scheduler.num_spec_tokens = 2
+    scheduler.num_lookahead_tokens = 2
+    scheduler.dynamic_sd_lookup = None
+    request = make_mm_request("mm", [("image", [True])])
+    scheduler.add_request(request)
+    if vllm_version_is("0.35.0"):
+        planner = patch.object(
+            scheduler,
+            "_try_schedule_encoder_inputs",
+            return_value=([], shortened_width, 32, [], []),
+        )
+    else:
+        planner = patch.object(
+            scheduler,
+            "_plan_encoder_inputs",
+            return_value=([], shortened_width, 32, [], [], []),
+        )
+    with planner:
+        output = scheduler.schedule()
+
+    assert output.num_scheduled_tokens[request.request_id] == 1
+    assert request.request_id not in output.scheduled_spec_decode_tokens
+    assert request.status == RequestStatus.RUNNING

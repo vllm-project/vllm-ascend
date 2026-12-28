@@ -19,6 +19,7 @@ from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.worker.gpu.states import RequestState
 
 import vllm_ascend.core.dyntra_lb_scheduler as dyntra_lb_scheduler_module
+from tests.ut.core.test_score_encoder_cache_scheduler import _request as make_mm_request
 from tests.ut.distributed.kv_transfer.kv_connector_utils import (
     create_model_runner_output,
     create_request,
@@ -38,6 +39,7 @@ from vllm_ascend.core.recompute_scheduler import (
     AsyncDyntraLBRecomputeScheduler,
     DyntraLBRecomputeScheduler,
 )
+from vllm_ascend.utils import vllm_version_is
 
 SchedulerT = TypeVar("SchedulerT", bound=Scheduler)
 
@@ -195,6 +197,63 @@ def test_dyntra_lb_long_prefill_threshold_does_not_trim_a_running_decode_step():
     assert output.num_scheduled_tokens[decoding.request_id] == 3
     assert output.scheduled_spec_decode_tokens[decoding.request_id] == [1, 2]
     assert output.num_scheduled_tokens[prefilling.request_id] == 2
+
+
+@pytest.mark.parametrize("shortened_width", [1, 2])
+def test_dyntra_lb_padded_spec_decode_step_falls_back_when_the_chunk_clip_shortens_it(shortened_width):
+    """A padded step that a helper shortens degrades to a one-token decode.
+
+    The padded width is the sampler contract only when it survives encoder
+    planning and the chunk-end clip; if the clip cuts it, the scheduler must
+    drop the padding instead of tripping the width invariant.
+    """
+    vllm_config = make_dyntra_test_config()
+    vllm_config.kv_transfer_config = None
+    scheduler = create_dyntra_lb_scheduler(vllm_config, scheduler_cls=DyntraLBScheduler)
+    scheduler.num_spec_tokens = 2
+    scheduler.num_lookahead_tokens = 2
+    scheduler.dynamic_sd_lookup = None
+    request = create_request(request_id=1, num_tokens=1)
+    scheduler.add_request(request)
+    clip = "_reserve_prefill_lookahead" if vllm_version_is("0.35.0") else "_clip_prefill_chunk_end"
+    with patch.object(scheduler, clip, return_value=shortened_width):
+        output = scheduler.schedule()
+
+    assert output.num_scheduled_tokens[request.request_id] == 1
+    assert request.request_id not in output.scheduled_spec_decode_tokens
+    assert request.status == RequestStatus.RUNNING
+
+
+@pytest.mark.parametrize("shortened_width", [1, 2])
+def test_dyntra_lb_padded_spec_decode_step_falls_back_when_encoder_planning_shortens_it(shortened_width):
+    """Encoder planning can shorten a padded step; drop the padding gracefully."""
+    vllm_config = make_dyntra_test_config()
+    vllm_config.kv_transfer_config = None
+    scheduler = create_dyntra_lb_scheduler(vllm_config, scheduler_cls=DyntraLBScheduler)
+    scheduler.num_spec_tokens = 2
+    scheduler.num_lookahead_tokens = 2
+    scheduler.dynamic_sd_lookup = None
+    scheduler.max_num_encoder_input_tokens = 32
+    request = make_mm_request("mm", [("image", [True])])
+    scheduler.add_request(request)
+    if vllm_version_is("0.35.0"):
+        planner = patch.object(
+            scheduler,
+            "_try_schedule_encoder_inputs",
+            return_value=([], shortened_width, 32, [], []),
+        )
+    else:
+        planner = patch.object(
+            scheduler,
+            "_plan_encoder_inputs",
+            return_value=([], shortened_width, 32, [], [], []),
+        )
+    with planner:
+        output = scheduler.schedule()
+
+    assert output.num_scheduled_tokens[request.request_id] == 1
+    assert request.request_id not in output.scheduled_spec_decode_tokens
+    assert request.status == RequestStatus.RUNNING
 
 
 def _create_scheduler_with_diagnostics(enable_diagnostics: bool):

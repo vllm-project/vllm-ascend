@@ -1090,6 +1090,15 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                         skip_request(request_queue)
                         continue
 
+                    if pad_spec_decode and num_new_tokens != 1 + self.num_spec_tokens:
+                        # Encoder planning or the prefill chunk-end clip shortened
+                        # the padded step after the padding decision. A padded step
+                        # is only valid at its full width, so drop the padding and
+                        # keep the plain one-token decode instead of tripping the
+                        # width invariant at the use site.
+                        num_new_tokens = 1
+                        pad_spec_decode = False
+
                 # During async KV load, no forward pass is run yet.
                 # Allocate speculative lookahead slots later to avoid
                 # mismatching local and remote block counts.
