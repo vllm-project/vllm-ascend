@@ -21,7 +21,6 @@ from typing import Any
 
 from vllm.multimodal.encoder_budget import MultiModalBudget
 
-_PATCHED = False
 _original_mm_budget_init = MultiModalBudget.__init__
 
 
@@ -44,10 +43,8 @@ def _patched_mm_budget_init(self: MultiModalBudget, *args: Any, **kwargs: Any) -
 
 
 def _apply_patch() -> None:
-    global _PATCHED
-    if _PATCHED:
+    if MultiModalBudget.__init__ is _patched_mm_budget_init:
         return
-    _PATCHED = True
     MultiModalBudget.__init__ = _patched_mm_budget_init  # type: ignore[method-assign]
 
 
