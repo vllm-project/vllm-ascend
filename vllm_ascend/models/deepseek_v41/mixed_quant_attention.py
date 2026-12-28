@@ -25,7 +25,8 @@ def _common(query, weights, source_cache, source_metadata, compress_ratio, quant
     op_metadata = source_metadata.qli_metadata
     if op_metadata is None:
         raise RuntimeError("A5 QLI metadata was not built")
-    wait_for_device_metadata(DeviceMetadataStage.INDEXER, id(op_metadata))
+    if getattr(source_metadata, "wait_for_qli", True):
+        wait_for_device_metadata(DeviceMetadataStage.INDEXER, id(op_metadata))
     if quantized_query is None:
         quantized_query, query_scale = quantize_mxfp4_indexer(query)
     query_start_loc = source_metadata.query_start_loc
@@ -268,7 +269,8 @@ def qsmla(
     if plans is None or ratio not in plans:
         raise RuntimeError(f"A5 MLA plan c{ratio} was not prepared by the metadata builder")
     task_metadata = plans[ratio]
-    wait_for_device_metadata(DeviceMetadataStage.ATTENTION, id(task_metadata))
+    if getattr(metadata.swa, "wait_for_smla", True):
+        wait_for_device_metadata(DeviceMetadataStage.ATTENTION, id(task_metadata))
     output, _ = ops.mixed_quant_sparse_flash_mla(
         q,
         ori_kv=ori_kv,

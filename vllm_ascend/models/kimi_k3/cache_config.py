@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """Shared full-history and recurrent grouping for Kimi K3 and K3.1."""
 
+from vllm.config import VllmConfig
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.kv_cache_interface import (
@@ -16,9 +17,21 @@ from vllm_ascend.core.kv_cache_compat import (
     UniformTypeKVCacheSpecs,
 )
 from vllm_ascend.core.kv_cache_compat import create_legacy_cache_groups as create_kv_cache_group_specs
+from vllm_ascend.device.hardware_profile import HardwareCapability, HardwareProfile
+from vllm_ascend.utils import enable_sfa_dcp_sharded_indexer
 
 _KIMI_K3_TARGET_LAYER_PREFIX = "language_model.model.layers."
 _KIMI_K3_DRAFT_LAYER_PREFIX = "model.layers."
+
+
+def requires_device_metadata(config: VllmConfig, hardware: HardwareProfile) -> bool:
+    """K3 and K3.1 share a state, but only K3.1's sharded FP8 indexer opts in."""
+    return (
+        hardware.supports(HardwareCapability.DSV41_PACKED_CACHE)
+        and config.model_config.architecture == "KimiK31ForConditionalGeneration"
+        and enable_sfa_dcp_sharded_indexer(config)
+        and config.attention_config.indexer_kv_dtype == "fp8"
+    )
 
 
 def make_kimi_cache_groups(
