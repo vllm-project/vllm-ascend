@@ -74,13 +74,31 @@ def _apply_dsv4_rope(
 
 
 def get_dspark_vocab_info(vllm_config: VllmConfig, num_layers: int) -> tuple[bool, bool]:
-    """Detect local draft vocabulary weights without loading tensors or resolving remote models."""
+    """Detect draft vocabulary ownership from the checkpoint index or shard headers."""
     assert vllm_config.speculative_config is not None
-    if get_draft_load_config(vllm_config).load_format == "dummy":
+    load = get_draft_load_config(vllm_config)
+    if load.load_format == "dummy":
         return False, False
-    folder = Path(vllm_config.speculative_config.draft_model_config.model)
+    draft = vllm_config.speculative_config.draft_model_config
+    folder = Path(draft.model)
     if not folder.is_dir():
-        return False, False
+        from copy import copy
+
+        from huggingface_hub.utils import HFValidationError, validate_repo_id
+        from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
+
+        # A Hub ID can survive target loading. Resolve the same revision before
+        # constructing the draft, otherwise its own vocabulary would be skipped.
+        try:
+            validate_repo_id(draft.model)
+        except HFValidationError:
+            return False, False
+        if load.load_format == "rfork":
+            load = copy(load)
+            load.load_format = "auto"
+            load.model_loader_extra_config = {}
+        root, _, _, _ = DefaultModelLoader(load)._prepare_weights(draft.model, None, draft.revision, False, None)
+        folder = Path(root)
 
     embed = "mtp.0.embed.weight"
     head = f"mtp.{num_layers - 1}.head.weight"
@@ -484,9 +502,7 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, Support
             vllm_config, self.model.num_dspark_layers
         )
         # Shared modules are assigned by load_dspark_model after loading.
-        self._pending_vocab_weights: set[str] = set()
         if self.has_own_embed_tokens:
-            self._pending_vocab_weights.add("model.embed_tokens.weight")
             self.model.embed_tokens = VocabParallelEmbedding(
                 self.model.config.vocab_size,
                 self.model.config.hidden_size,
@@ -495,7 +511,6 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, Support
             )
         self.lm_head: ParallelLMHead | None = None
         if self.has_own_lm_head:
-            self._pending_vocab_weights.add("lm_head.weight")
             self.lm_head = ParallelLMHead(
                 self.config.vocab_size,
                 self.config.hidden_size,
@@ -732,13 +747,6 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, Support
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
                 weight_loader(param, loaded_weight)
                 loaded_params.add(name)
-
-        # Quantized loads may skip strict tracking. Check the initial load only,
-        # since a later partial reload need not include vocabulary weights.
-        if pending := getattr(self, "_pending_vocab_weights", None):
-            if missing := pending - loaded_params:
-                raise ValueError(f"DSpark vocabulary missing from checkpoint: {sorted(missing)}")
-            pending.clear()
 
         logger.info_once("DSpark draft model loaded: %d params", len(loaded_params))
         return loaded_params

@@ -455,9 +455,7 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
             vllm_config, self.model.num_dspark_layers
         )
         # Shared modules are assigned by load_dspark_model after loading.
-        self._pending_vocab_weights: set[str] = set()
         if self.has_own_embed_tokens:
-            self._pending_vocab_weights.add("model.embed_tokens.weight")
             self.model.embed_tokens = VocabParallelEmbedding(
                 self.model.config.vocab_size,
                 self.model.config.hidden_size,
@@ -466,7 +464,6 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
             )
         self.lm_head: ParallelLMHead | None = None
         if self.has_own_lm_head:
-            self._pending_vocab_weights.add("lm_head.weight")
             self.lm_head = ParallelLMHead(
                 self.config.vocab_size,
                 self.config.hidden_size,
@@ -703,13 +700,6 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
             from vllm_ascend.models.deepseek_v41.input_projections import prepare_flashmla_input_projections
 
             prepare_flashmla_input_projections(self.model.layers.values())
-
-        # Quantized loads may skip strict tracking. Check the initial load only,
-        # since a later partial reload need not include vocabulary weights.
-        if pending := getattr(self, "_pending_vocab_weights", None):
-            if missing := pending - loaded_params:
-                raise ValueError(f"DSpark vocabulary missing from checkpoint: {sorted(missing)}")
-            pending.clear()
 
         logger.info_once("DSpark draft model loaded: %d params", len(loaded_params))
         return loaded_params

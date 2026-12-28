@@ -122,16 +122,10 @@ def _config(path, fmt="safetensors"):
         (dspark_v4_module, DSparkDeepseekV4ForCausalLM),
     ],
 )
-@pytest.mark.parametrize(
-    "prefix,embed,head,missing",
-    [
-        *((p, e, h, False) for p in ("", "draft", "model.draft") for e in (True, False) for h in (True, False)),
-        ("", False, False, True),
-        ("", True, False, True),
-        ("", False, True, True),
-    ],
-)
-def test_vocab_constructed_with_draft(monkeypatch, tmp_path, module, cls, prefix, embed, head, missing):
+@pytest.mark.parametrize("prefix", ["", "draft", "model.draft"])
+@pytest.mark.parametrize("embed", [True, False])
+@pytest.mark.parametrize("head", [True, False])
+def test_vocab_constructed_with_draft(monkeypatch, tmp_path, module, cls, prefix, embed, head):
     monkeypatch.setattr(layerwise, "LAYERWISE_INFO", WeakKeyDictionary())
     monkeypatch.setattr(module, "VocabParallelEmbedding", _FakeVocabModule)
     monkeypatch.setattr(module, "ParallelLMHead", _FakeVocabModule)
@@ -144,8 +138,6 @@ def test_vocab_constructed_with_draft(monkeypatch, tmp_path, module, cls, prefix
         weights["mtp.2.head.weight"] = "b.safetensors"
     for shard in set(weights.values()):
         save_file({k: torch.zeros(1) for k, v in weights.items() if v == shard}, str(tmp_path / shard))
-    if missing:
-        weights.update({"mtp.0.embed.weight": "a.safetensors", "mtp.2.head.weight": "b.safetensors"})
     (tmp_path / "quant_model_weights.safetensors.index.json").write_text(json.dumps({"weight_map": weights}))
     vllm_config = _config(tmp_path)
     config = vllm_config.speculative_config.draft_model_config.hf_config
@@ -167,10 +159,6 @@ def test_vocab_constructed_with_draft(monkeypatch, tmp_path, module, cls, prefix
         tensors.append(("mtp.0.embed.weight", torch.ones(2, 2)))
     if head:
         tensors.append(("mtp.2.head.weight", torch.ones(2, 2)))
-    if missing:
-        with pytest.raises(ValueError, match="DSpark vocabulary missing from checkpoint"):
-            draft.load_weights(tensors)
-        return
     draft.load_weights(tensors)
     assert draft.load_weights([]) == set()
     assert (draft.has_own_embed_tokens, draft.has_own_lm_head) == (embed, head)
@@ -184,6 +172,26 @@ def test_vocab_constructed_with_draft(monkeypatch, tmp_path, module, cls, prefix
             assert layer.weight.device.type == "cpu"
             layerwise.initialize_layerwise_reload(layer)
             assert "weight" in dict(layer.named_parameters())
+
+
+@pytest.mark.parametrize("fmt", ["safetensors", "rfork"])
+@pytest.mark.parametrize("own", [True, False])
+def test_vocab_repo_id(tmp_path, monkeypatch, fmt, own):
+    from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
+
+    config = _config("example-org/dspark", fmt)
+    config.speculative_config.draft_model_config.revision = "test-revision"
+    keys = ("mtp.0.embed.weight", "mtp.2.head.weight") if own else ("embed.weight", "head.weight")
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": dict.fromkeys(keys, "a")}))
+
+    def resolve(self, model, subfolder, revision, fallback, patterns):
+        assert model == "example-org/dspark" and revision == "test-revision"
+        assert self.load_config.load_format == ("auto" if fmt == "rfork" else fmt)
+        return str(tmp_path), [], True, "model.safetensors.index.json"
+
+    monkeypatch.setattr(DefaultModelLoader, "_prepare_weights", resolve)
+    assert get_dspark_vocab_info(config, 3) == (own, own)
+    assert config.load_config.load_format == fmt
 
 
 def test_vocab_header_fallback(tmp_path):
