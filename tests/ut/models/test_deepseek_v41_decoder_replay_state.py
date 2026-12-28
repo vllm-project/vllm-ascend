@@ -837,6 +837,77 @@ def test_lossless_boundary_clamping_vs_warm_prefix_continuation(monkeypatch):
     assert plan_unknown.kept_lens.tolist() == [4096]
     assert plan_unknown.decoder_replay_floor is None
 
+    # Short prefill chunks with floors == 0 must never trigger floor clamping or compaction,
+    # even when co-scheduled with another request whose floors > 0 has already passed its
+    # SWA floor horizon (chunk_start >= floors + swa_window - 1).
+    state.prefill_ends[3] = 500
+    state.prefill_prefix_hits[3] = 0
+    batch_short_only = SimpleNamespace(
+        num_reqs=1,
+        num_tokens_after_padding=64,
+        query_start_loc_np=np.array([0, 64], dtype=np.int32),
+        is_prefilling_np=np.array([True]),
+        idx_mapping_np=np.array([3]),
+        seq_lens_np=np.array([64], dtype=np.int32),
+        is_dummy=False,
+    )
+    plan_short_only = state._build_replay_plan(
+        replay_mod.DecoderReplayInputs(batch_short_only, (), torch.empty(1, 64), [], torch.zeros(1, dtype=torch.int32))
+    )
+    assert plan_short_only.requires_compaction is False
+    assert plan_short_only.decoder_replay_floor is None
+    assert plan_short_only.kept_lens.tolist() == [64]
+
+    # Mixed batch: req 3 has floors == 0 with chunk_start=0 < swa_window - 1, while req 0
+    # has floors == 27184 > 0 with chunk_start == 27184 + 127 (past the clamp horizon).
+    # Without per-row (floors > 0) gating, req 3 would falsely satisfy
+    # `chunk_starts < floors + swa_window - 1` and trigger compaction/floor clamping.
+    batch_mixed_no_clamp = SimpleNamespace(
+        num_reqs=2,
+        num_tokens_after_padding=2753,
+        query_start_loc_np=np.array([0, 64, 2753], dtype=np.int32),
+        is_prefilling_np=np.array([True, True]),
+        idx_mapping_np=np.array([3, 0]),
+        seq_lens_np=np.array([64, 30000], dtype=np.int32),
+        is_dummy=False,
+    )
+    inputs_mixed_no_clamp = replay_mod.DecoderReplayInputs(
+        batch_mixed_no_clamp, (), torch.empty(1, 2753), [], torch.zeros(2, dtype=torch.int32)
+    )
+    plan_mixed_no_clamp = state._build_replay_plan(inputs_mixed_no_clamp)
+    assert plan_mixed_no_clamp.requires_compaction is False
+    assert plan_mixed_no_clamp.decoder_replay_floor is None
+    assert plan_mixed_no_clamp.kept_lens.tolist() == [64, 2689]
+    state.prepare(inputs_mixed_no_clamp, CUDAGraphMode.NONE)
+    assert state.layers.rows is None
+    assert state.layers.context_factory is None
+    state._gather.assert_not_called()
+
+    # Mixed batch: req 3 (floors == 0, short prefill) + req 0 (exact-boundary chunk
+    # starting at win_start=27184) uses floor-only replay with req 3 left unclamped (0).
+    batch_mixed_floor_only = SimpleNamespace(
+        num_reqs=2,
+        num_tokens_after_padding=2880,
+        query_start_loc_np=np.array([0, 64, 2880], dtype=np.int32),
+        is_prefilling_np=np.array([True, True]),
+        idx_mapping_np=np.array([3, 0]),
+        seq_lens_np=np.array([64, 30000], dtype=np.int32),
+        is_dummy=False,
+    )
+    inputs_mixed_floor_only = replay_mod.DecoderReplayInputs(
+        batch_mixed_floor_only, (), torch.empty(1, 2880), [], torch.zeros(2, dtype=torch.int32)
+    )
+    plan_mixed_floor_only = state._build_replay_plan(inputs_mixed_floor_only)
+    assert plan_mixed_floor_only.requires_compaction is False
+    assert plan_mixed_floor_only.decoder_replay_floor is not None
+    assert plan_mixed_floor_only.decoder_replay_floor.tolist() == [0, 27184]
+    state.prepare(inputs_mixed_floor_only, CUDAGraphMode.NONE)
+    assert state.layers.rows is None
+    assert state.layers.context_factory is not None
+    assert state._has_floor_metadata is True
+    assert state.replay_start[:2].tolist() == [0, 27184]
+    state._gather.assert_not_called()
+
 
 def test_lossless_gather_passes_swa_window_not_replay_window(monkeypatch):
     gather = Mock()
@@ -947,6 +1018,7 @@ def test_engram_add_request_prefers_prefill_token_ids_for_preempted_resumption(m
     engram_state._replay_start_np = np.zeros(4, dtype=np.int32)
     engram_state.decoder_replay_state = SimpleNamespace(
         keeps_rows=np.zeros(4, dtype=np.bool_),
+        has_mm_req=np.zeros(4, dtype=np.bool_),
         prefill_ends=np.zeros(4, dtype=np.int32),
         prefill_prefix_hits=np.zeros(4, dtype=np.int32),
     )

@@ -27,6 +27,7 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendSlidingWindowMLASpec,
     declared_kwarg,
     get_kv_cache_compression_ratio,
+    get_lossless_decoder_replay_bounds,
     may_override_num_blocks,
     resolve_bounded_replay,
     supports_bounded_replay,
@@ -416,3 +417,38 @@ def test_uniform_hif8_group_merges_with_flag_preserved():
     specs = [replace(_mla_spec(), cache_sparse_sfa_hif8=True) for _ in range(2)]
     merged = AscendMLAAttentionSpec.merge(specs)
     assert merged.cache_sparse_sfa_hif8
+
+
+def test_get_lossless_decoder_replay_bounds_validates_uniformity():
+    spec_a = replace(_mla_spec(), lossless_decoder_replay_window=2816, lossless_decoder_warmup_tokens=2413)
+    spec_b = replace(_mla_spec(), lossless_decoder_replay_window=2816, lossless_decoder_warmup_tokens=2413)
+    spec_diff_warmup = replace(_mla_spec(), lossless_decoder_replay_window=2816, lossless_decoder_warmup_tokens=2540)
+    spec_diff_window = replace(_mla_spec(), lossless_decoder_replay_window=2688, lossless_decoder_warmup_tokens=2413)
+
+    assert get_lossless_decoder_replay_bounds(spec_a) == (2816, 2413)
+    assert get_lossless_decoder_replay_bounds({"l0": spec_a, "l1": spec_b}) == (2816, 2413)
+    assert get_lossless_decoder_replay_bounds({}) == (0, 0)
+    assert AscendMLAAttentionSpec.merge([spec_a, spec_b]) == spec_a
+
+    with pytest.raises(AssertionError, match="lossless_decoder_warmup_tokens"):
+        AscendMLAAttentionSpec.merge([spec_a, spec_diff_warmup])
+    with pytest.raises(AssertionError, match="lossless_decoder_replay_window"):
+        AscendMLAAttentionSpec.merge([spec_a, spec_diff_window])
+
+    uniform = UniformTypeKVCacheSpecs(
+        block_size=spec_a.block_size,
+        kv_cache_specs={"l0": spec_a, "l1": spec_b},
+    )
+    assert get_lossless_decoder_replay_bounds(uniform) == (2816, 2413)
+
+    empty_uniform = UniformTypeKVCacheSpecs(block_size=spec_a.block_size, kv_cache_specs={})
+    assert get_lossless_decoder_replay_bounds(empty_uniform) == (0, 0)
+
+    for bad_specs in (
+        {"l0": spec_a, "l1": spec_diff_warmup},
+        {"l0": spec_a, "l1": spec_diff_window},
+        UniformTypeKVCacheSpecs(block_size=spec_a.block_size, kv_cache_specs={"l0": spec_a, "l1": spec_diff_warmup}),
+        UniformTypeKVCacheSpecs(block_size=spec_a.block_size, kv_cache_specs={"l0": spec_a, "l1": spec_diff_window}),
+    ):
+        with pytest.raises(ValueError, match="share lossless replay bounds"):
+            get_lossless_decoder_replay_bounds(bad_specs)

@@ -460,9 +460,7 @@ class DecoderReplayState:
                 # In lossless mode, only trim requests with a known prompt length.
                 has_end = trim_requests & (prompt_ends > 0)
                 win_starts = np.maximum(0, prompt_ends - window)
-                overlaps = np.maximum(
-                    0, np.minimum(seq_lens_np, prompt_ends) - np.maximum(chunk_starts, win_starts)
-                )
+                overlaps = np.maximum(0, np.minimum(seq_lens_np, prompt_ends) - np.maximum(chunk_starts, win_starts))
                 kept_lens = np.where(has_end, overlaps, query_lens)
                 pp_size = getattr(self.config.parallel_config, "pipeline_parallel_size", 1)
                 skip_all_local = bool(pp_size == 1 and num_reqs > 0 and int(kept_lens.sum()) == 0)

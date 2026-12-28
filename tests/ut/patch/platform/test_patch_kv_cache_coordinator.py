@@ -9,7 +9,7 @@ import torch
 from vllm import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
@@ -21,6 +21,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.request import Request
 
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, LegacyMambaSpec
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
     AscendHybridKVCacheCoordinator,
 )
@@ -589,3 +590,88 @@ def test_hybrid_coordinator_truncates_every_full_attention_group() -> None:
 
     assert hit_length == 6
     assert [len(blocks) for blocks in hit_blocks] == [2, 1, 2]
+
+
+@pytest.mark.parametrize(
+    ("prompt_len", "window", "warmup_tokens", "expected_first_exact_block"),
+    [
+        # Block-aligned: win_start=128, warmup=256 -> exact_start=384 == 3 * 128.
+        # Warmup tokens end at 383 (block 2); block 3 [384..511] is fully exact.
+        pytest.param(1024, 896, 256, 3, id="block-aligned-exact-boundary"),
+        # Unaligned mid-block: win_start=128, warmup=200 -> exact_start=328.
+        # Block 2 [256..383] has 72 warmup tokens [256..327] and must NOT be cached;
+        # block 3 [384..511] is the first fully-exact block.
+        pytest.param(1024, 896, 200, 3, id="unaligned-mid-block-warmup"),
+        # Unaligned by 1 single warmup token: win_start=128, warmup=257 -> exact_start=385.
+        # Block 3 [384..511] contains 1 warmup token (pos 384) and must NOT be cached;
+        # block 4 [512..639] is the first fully-exact block.
+        pytest.param(1024, 896, 257, 4, id="unaligned-single-warmup-token-in-block"),
+        # Unaligned win_start itself: P=1000, window=640 -> win_start=360, warmup=127 -> exact_start=487.
+        # Block 3 [384..511] is partially warmup; block 4 [512..639] is first fully-exact block.
+        pytest.param(1000, 640, 127, 4, id="unaligned-win-start-and-warmup"),
+    ],
+)
+def test_lossless_replay_cache_guard_skips_partial_warmup_blocks(
+    prompt_len: int,
+    window: int,
+    warmup_tokens: int,
+    expected_first_exact_block: int,
+) -> None:
+    """Verify real BlockPool caching never caches a block containing even 1 warmup token."""
+    init_none_hash(sha256)
+    block_size = 128
+    swa_spec = AscendMLAAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=8,
+        dtype=torch.float32,
+        lossless_decoder_replay_window=window,
+        lossless_decoder_warmup_tokens=warmup_tokens,
+    )
+    coordinator = AscendHybridKVCacheCoordinator(
+        kv_cache_config=KVCacheConfig(
+            num_blocks=64,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                KVCacheGroup.from_layers({"full": FullAttentionManager.layer_config(FA_SPEC)}),
+                KVCacheGroup.from_layers({"dec_swa": SlidingWindowManager.layer_config(swa_spec, sliding_window=128)}),
+            ],
+        ),
+        max_model_len=2048,
+        max_in_flight_tokens=2048,
+        enable_caching=True,
+        enable_kv_cache_events=False,
+        dcp_world_size=1,
+        hash_block_size=block_size,
+        scheduler_block_size=block_size,
+    )
+    req = _compressed_prefix_request("lossless-boundary", list(range(prompt_len)), block_size)
+    coordinator.allocate_new_computed_blocks(req.request_id, ([], []), 0, 0, prompt_len)
+    coordinator.allocate_new_blocks(req.request_id, prompt_len, prompt_len)
+
+    # First cache after a chunk ending right at the partial-warmup block boundary:
+    # zero guarded SWA blocks may enter the prefix cache.
+    partial_chunk_tokens = expected_first_exact_block * block_size
+    coordinator.cache_blocks(req, partial_chunk_tokens)
+    for blk_idx in range(expected_first_exact_block):
+        assert coordinator.block_pool.get_cached_block(req.block_hashes[blk_idx], [1]) is None
+
+    # Cache the full prompt: every block < expected_first_exact_block must remain uncached,
+    # while expected_first_exact_block and all subsequent full blocks ARE cached.
+    coordinator.cache_blocks(req, prompt_len)
+    num_full_blocks = prompt_len // block_size
+    for blk_idx in range(num_full_blocks):
+        cached = coordinator.block_pool.get_cached_block(req.block_hashes[blk_idx], [1])
+        if blk_idx < expected_first_exact_block:
+            assert cached is None, f"block {blk_idx} contains skipped/warmup tokens and must not be cached"
+        else:
+            assert cached is not None, f"exact block {blk_idx} should be cached"
+
+    # Full-attention group (group 0) is unaffected and caches all full blocks.
+    for blk_idx in range(num_full_blocks):
+        assert coordinator.block_pool.get_cached_block(req.block_hashes[blk_idx], [0]) is not None
+
+    # Freeing via Request cleans up per-request tracking dicts without error.
+    coordinator.free(req)
+    assert req.request_id not in coordinator._lossless_replay_hit_tokens
+    assert req.request_id not in coordinator._lossless_replay_prefill_ends
