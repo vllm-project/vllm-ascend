@@ -61,6 +61,7 @@ _EXPECTED_CAPABILITIES = {
     | {
         HardwareCapability.CANN_MEGAMOE,
         HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
+        HardwareCapability.ENGRAM_ROTATED_GATE,
         HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION,
         HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
         HardwareCapability.MM_REDUCE_SCATTER_BF16,
@@ -318,6 +319,32 @@ def test_gdn_fixed_spec_recurrent_fallback_policy(device_type, expected_min_quer
 def test_qwen4exp_hc_gate_mix_row_block_threshold(device_type, expected_min_rows):
     profile = get_hardware_profile(device_type)
     assert profile.qwen4exp_hc_gate_mix_row_block_min_rows == expected_min_rows
+
+
+@pytest.mark.parametrize(
+    "device_type,expected_min_rows",
+    [
+        (AscendDeviceType.A2, 6145),
+        (AscendDeviceType.A3, None),
+        (AscendDeviceType.A5, None),
+        (AscendDeviceType._310P, None),
+    ],
+)
+def test_w4a8_gmm2_tuning_min_rows(device_type, expected_min_rows):
+    assert get_hardware_profile(device_type).w4a8_gmm2_tuning_min_rows == expected_min_rows
+
+
+@pytest.mark.parametrize(
+    "device_type,expected_min_tokens",
+    [
+        (AscendDeviceType.A2, 2048),
+        (AscendDeviceType.A3, None),
+        (AscendDeviceType.A5, None),
+        (AscendDeviceType._310P, None),
+    ],
+)
+def test_moe_allgather_microbatch_min_tokens(device_type, expected_min_tokens):
+    assert get_hardware_profile(device_type).moe_allgather_microbatch_min_tokens == expected_min_tokens
 
 
 @pytest.mark.parametrize(

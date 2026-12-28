@@ -18,7 +18,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout im
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     get_layerwise_reuse_layout,
 )
-from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -151,15 +150,6 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
             if len(children) != len(colocated_pair):
                 raise ValueError(
                     "HiSparse pooling requires exactly one HiSparseConnector and one AscendStoreConnector."
-                )
-            nnodes = vllm_config.parallel_config.nnodes
-            if role == KVConnectorRole.WORKER and nnodes == 1:
-                from vllm.distributed.parallel_state import get_node_count
-
-                nnodes = get_node_count()
-            if nnodes != 1:
-                raise ValueError(
-                    f"HiSparse with AscendStore requires single-node colocated Prefill and Decode, got {nnodes} nodes."
                 )
             child_names = [child["kv_connector"] for child in children]
             self._hisparse_store_shutdown_order = (
@@ -415,7 +405,7 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         req_id = request.request_id
         assignments = {}
         chosen_connector = -1
-        if not vllm_version_is("0.35.0") and self._range_load:
+        if self._range_load:
             # Resolve only the adopted prefix. Observers need its full length
             # but must not participate in async load completion.
             if num_external_tokens > 0:
@@ -458,7 +448,7 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
 
     def _record_exclusive_hit(self, request: "Request", index: int, start: int, tokens: int, load_async: bool) -> None:
         # DSpark and preempted requests must use their designated provider.
-        if not vllm_version_is("0.35.0") and self._range_load:
+        if self._range_load:
             self._load_plans[request.request_id] = self._single_load_plan(
                 request,
                 index,
@@ -539,9 +529,8 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
             self._extra_async_saves[request.request_id] = async_saves - 1
 
         self._requests_to_connector.pop(request.request_id, None)
-        if not vllm_version_is("0.35.0"):
-            self._load_plans.pop(request.request_id, None)
-            self._async_load_connectors_to_send.pop(request.request_id, None)
+        self._load_plans.pop(request.request_id, None)
+        self._async_load_connectors_to_send.pop(request.request_id, None)
 
         return async_saves > 0, kv_txfer_params
 

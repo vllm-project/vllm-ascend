@@ -46,6 +46,20 @@ def test_unverified_interface_rejects_calls_without_worker_state(name):
         method(*args, **kwargs)
 
 
+def test_worker_pp_transport_import():
+    from vllm.distributed import pp_transport
+
+    from vllm_ascend.utils import vllm_version_is
+    from vllm_ascend.worker.worker import create_pp_transport
+
+    if vllm_version_is("0.35.0"):
+        from vllm_ascend.distributed.pp_transport import HcclTransport
+
+        assert issubclass(HcclTransport, pp_transport.PPTransport)
+    else:
+        assert create_pp_transport is pp_transport.create_pp_transport
+
+
 def test_shutdown_weight_transfer_engine_is_inherited():
     from vllm.v1.worker.gpu_worker import Worker as GPUWorker
 
@@ -283,7 +297,11 @@ def worker_constructor(monkeypatch):
     )
     for name in ("register_ascend_customop", "check_ascend_device_type"):
         monkeypatch.setattr(worker_module, name, record(name))
-    ascend_config = SimpleNamespace(ascend_log_path="/test/ascend/log")
+    ascend_log_config = SimpleNamespace(config_enabled=False)
+    ascend_config = SimpleNamespace(
+        ascend_log_path="/test/ascend/log",
+        ascend_log_config=ascend_log_config,
+    )
 
     def init_config(config):
         events.append("init_ascend_config")
@@ -381,7 +399,9 @@ def construct_worker(setup, worker_class=None, cache_dtype="auto", *, is_mm_enco
         is_driver_worker=True,
     )
     setup.executor_factory.assert_called_once_with(worker)
-    setup.file_logging.assert_called_once_with(setup.ascend_config.ascend_log_path)
+    setup.file_logging.assert_called_once_with(
+        setup.ascend_config.ascend_log_config, setup.ascend_config.ascend_log_path
+    )
     assert worker.vllm_config is config
     assert worker.model_config is config.model_config
     assert worker.parallel_config is config.parallel_config
@@ -393,12 +413,12 @@ def construct_worker(setup, worker_class=None, cache_dtype="auto", *, is_mm_enco
     assert worker._weight_update_active is False
     assert worker._weight_update_is_draft is False
     assert worker.profiler is None
-    assert worker._pp_send_work == []
     assert worker._sleep_mode_backend is None
     assert worker.worker_sentinel is None
     assert worker.profiler_config is config.profiler_config
     assert worker.device is None
     assert worker.model_runner is None
+    assert worker._pp_transport is None
     assert worker.sleep_wakeup_manager is setup.sleep_manager
     assert setup.sleep_manager.worker is worker
     assert setup.sleep_manager.get_runner() is None

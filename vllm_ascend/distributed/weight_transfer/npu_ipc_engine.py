@@ -141,7 +141,7 @@ class NPUIPCWeightTransferEngine(IPCWeightTransferEngine):
 
         try:
             kwargs = {}
-            if not vllm_version_is("0.35.0"):
+            if not vllm_version_is("0.36.0"):
                 kwargs["allow_partial"] = self.config.allow_partial_updates
             finish_reload(self.model, self.model_config, self.device, **kwargs)
         finally:

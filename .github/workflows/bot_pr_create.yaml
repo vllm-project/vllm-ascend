@@ -22,6 +22,7 @@ on:
     types: [opened]
 
 permissions:
+  contents: read
   pull-requests: write
 
 jobs:
@@ -100,6 +101,8 @@ jobs:
               '| :--- | :--- |\n' +
               '| `ready-precise` | Authorize precision-recommended NPU E2E subset |\n' +
               '| `main2main` | Authorize full suite against verified vLLM main + release tag |\n' +
+              '| `first-time-contributor` | Offer guidance to a first-time contributor, including on draft PRs |\n' +
+              '| `fast-track` | Review first when selected tests pass for an experienced contributor or a head commit made after the latest review by another person |\n' +
               '| `skip_ci` | Authorize `/ci skip` on eligible `[Revert]` PRs (label and command by write+) |\n' +
               '| `image-build` | Authorize `/image build` and `/image nightly` (passive label) |\n' +
               '| `ai-review` | Authorize `/review` commands (passive label) |\n\n' +
@@ -131,3 +134,17 @@ jobs:
             });
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Label first-time contributors
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Only run the default branch's script, including for fork PRs.
+          curl -fsSL --retry 3 --retry-connrefused --connect-timeout 10 --max-time 30 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github.raw+json" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/.github/workflows/scripts/pr_labeler.py" \
+            -o "$RUNNER_TEMP/pr_labeler.py"
+          python3 -u "$RUNNER_TEMP/pr_labeler.py" label-first-timer
