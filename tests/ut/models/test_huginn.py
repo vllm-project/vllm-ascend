@@ -602,13 +602,116 @@ def test_mixed_loopmax_proposals_reuse_the_smallest_fitting_target_graph(monkeyp
 
     for requests, tokens, max_query, capacity in [(2, 32, 16, 1), (2, 48, 32, 2), (3, 33, 16, 2), (16, 256, 16, 16)]:
         assert manager.dispatch(requests, tokens, None, 0, max_query_len=max_query) == variants[capacity]
-    for requests, tokens, max_query in [(2, 2, 1), (2, 48, None), (2, 70, 35), (17, 34, 2)]:
-        assert manager.dispatch(requests, tokens, None, 0, max_query_len=max_query).cg_mode == CUDAGraphMode.NONE
+    for requests, tokens, query_bound in [(2, 2, 1), (2, 48, None), (2, 70, 35), (17, 34, 2)]:
+        assert manager.dispatch(requests, tokens, None, 0, max_query_len=query_bound).cg_mode == CUDAGraphMode.NONE
 
     del manager.graphs[variants[2]]
     assert manager.dispatch(2, 48, None, 0, max_query_len=32) == variants[4]
     manager.serial_loopmax = True
     assert manager.dispatch(2, 48, None, 0, max_query_len=32).cg_mode == CUDAGraphMode.NONE
+
+
+def test_huginn_prefill_capture_uses_default_depth_and_preserves_decode_variants(monkeypatch, runner_state):
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+
+    from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
+    from vllm_ascend.worker.v2.huginn_graph import HuginnGraphManager
+
+    full, piecewise = CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE
+    decode = BatchExecutionDescriptor(full, 1, 1, uniform_token_count=1)
+    prefill = BatchExecutionDescriptor(piecewise, 512, None)
+    state = runner_state
+    captures = []
+
+    def init(manager):
+        manager.vllm_config = SimpleNamespace(model_config=SimpleNamespace(hf_config=state.config))
+        manager.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
+        manager._capture_descs = {full: [decode], piecewise: [prefill]}
+        manager._max_full_descs_to_capture = None
+        manager.graphs = {}
+        manager.model_runner = SimpleNamespace(model_state=state)
+
+    def capture(manager, model, model_state):
+        captures.append((model_state.capture_steps, manager._capture_descs.copy()))
+        manager.graphs.update(dict.fromkeys(manager._capture_descs.get(full, ()), object()))
+
+    monkeypatch.setattr(ModelAclGraphManager, "__init__", init)
+    monkeypatch.setattr(ModelAclGraphManager, "capture", capture)
+    monkeypatch.setattr(
+        ModelAclGraphManager,
+        "dispatch",
+        lambda _, n, tokens, uniform, *args: prefill if uniform is None else decode,
+    )
+    manager = HuginnGraphManager()
+    manager.capture(None, state)
+    assert captures[0][0] == state.config.mean_recurrence
+    assert captures[0][1][piecewise] == [prefill]
+    assert all(piecewise not in descs for _, descs in captures[1:])
+    assert state.capture_steps is None
+    assert manager._capture_descs[piecewise] == [prefill]
+    assert manager.dispatch(1, 512, None, 0) == prefill
+    assert manager.dispatch(1, 500, None, 0).cg_mode == CUDAGraphMode.NONE
+    state.overrides["short"] = 8
+    manager.select_batch(["short"])
+    assert manager.dispatch(1, 512, None, 0).cg_mode == CUDAGraphMode.NONE
+    assert manager.dispatch(1, 1, 1, 0, max_query_len=1).steps == 8
+
+
+@pytest.mark.parametrize("full_prefill", [False, True])
+def test_loopmax_prefill_graph_preserves_compact_decode_dispatch(monkeypatch, full_prefill):
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+
+    from vllm_ascend.worker.v2 import huginn_graph
+    from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
+
+    full, piecewise = CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE
+    decode = BatchExecutionDescriptor(full, 32, 1, uniform_token_count=32)
+    prefill_shape = BatchExecutionDescriptor(full if full_prefill else piecewise, 512, 16 if full_prefill else None)
+    prefill = prefill_shape
+    state = SimpleNamespace(capture_steps=None)
+    captures = []
+
+    def init(manager):
+        manager.vllm_config = SimpleNamespace(
+            model_config=SimpleNamespace(hf_config=HuginnConfig()),
+            scheduler_config=SimpleNamespace(max_num_seqs=16),
+            speculative_config=SimpleNamespace(custom_method="loopmax", num_speculative_tokens=31),
+        )
+        manager.cudagraph_mode = full if full_prefill else CUDAGraphMode.FULL_AND_PIECEWISE
+        manager._capture_descs = {full: [prefill, decode]} if full_prefill else {full: [decode], piecewise: [prefill]}
+        manager._max_full_descs_to_capture = None
+        manager.graphs = {}
+
+    def capture(manager, model, model_state):
+        captures.append((model_state.capture_steps, manager._capture_descs.copy()))
+        manager.graphs.update(dict.fromkeys(manager._capture_descs.get(full, ()), object()))
+
+    monkeypatch.setattr(huginn_graph, "use_batch_invariant_verification", lambda: True)
+    monkeypatch.setattr(ModelAclGraphManager, "__init__", init)
+    monkeypatch.setattr(ModelAclGraphManager, "capture", capture)
+    monkeypatch.setattr(ModelAclGraphManager, "dispatch", lambda *args: prefill_shape)
+    manager = huginn_graph.HuginnGraphManager()
+    manager.capture(None, state)
+    wide = manager.variants[32, decode]
+    if full_prefill:
+        prefill = manager.variants[32, prefill]
+        assert captures == [(32, {full: [prefill, wide]})]
+    else:
+        assert captures == [(32, {full: [wide], piecewise: [prefill]})]
+    assert state.capture_steps is None
+    assert manager.dispatch(2, 32, None, 0, max_query_len=16) == wide
+    assert manager.dispatch(1, 500, None, 0) == prefill
+    assert manager.dispatch(1, 32, None, 0).cg_mode == CUDAGraphMode.NONE
+    assert manager.dispatch(1, 270, None, 0).cg_mode == CUDAGraphMode.NONE
+    assert manager.dispatch(2, 2, 1, 0, max_query_len=1).cg_mode == CUDAGraphMode.NONE
+
+    manager.batch_has_continuous = True
+    assert manager.dispatch(1, 500, None, 0).cg_mode == CUDAGraphMode.NONE
+    manager.batch_has_continuous = False
+    manager.batch_steps = 8
+    assert manager.dispatch(1, 500, None, 0).cg_mode == CUDAGraphMode.NONE
 
 
 @pytest.mark.parametrize("flag", [2, -1, 0.5, "true", None])

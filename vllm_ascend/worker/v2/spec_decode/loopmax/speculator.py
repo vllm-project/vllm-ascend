@@ -279,7 +279,11 @@ class LoopMaxSpeculator(BaseSpeculator):
         self.nucleus_proposal_graphs.clear()
         self.nucleus_first_block_graphs.clear()
         self.extended_proposal_graphs.clear()
-        self.graph_enabled = self.device.type == "npu" and cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+        self.graph_enabled = self.device.type == "npu" and cudagraph_mode in (
+            CUDAGraphMode.FULL_DECODE_ONLY,
+            CUDAGraphMode.FULL_AND_PIECEWISE,
+            CUDAGraphMode.FULL,
+        )
 
     def capture(self) -> None:
         if not self.graph_enabled:

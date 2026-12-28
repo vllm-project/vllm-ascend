@@ -94,12 +94,46 @@ This captures 4, 12 and the default 32 steps. Use an empty list for
 default-depth capture only. Each specified depth must be an integer from
 1 through the server limit.
 
-Decode batches with one captured depth use the matching graph. Prefill,
-mixed depths and uncaptured depths use eager execution. A mixed batch
+Decode batches with one captured depth use the matching graph. By default,
+prefill, mixed depths and uncaptured depths use eager execution. A mixed batch
 runs to its largest depth and saves each request's hidden states at its
 chosen step before the coda. Group similar depths for better throughput.
 With deterministic initialization, prefix cache keys include the depth
 and the caller's cache salt.
+
+### Prefill graph replay
+
+Use `FULL` ACLGraph mode to capture the prefill model forward, including
+attention, alongside the compact decode graphs. Ascend updates attention
+sequence lengths and KV block tables for each replay. For example:
+
+```bash
+vllm serve "$MODEL" --served-model-name huginn-0125 \
+  --host 127.0.0.1 --dtype bfloat16 --no-enable-prefix-caching \
+  --max-model-len 4096 --max-num-batched-tokens 3072 --max-num-seqs 2 \
+  --kv-cache-memory-bytes 21474836480 --no-async-scheduling \
+  --hf-overrides '{"huginn_graph_steps":[]}' \
+  --compilation-config '{"mode":3,"cudagraph_mode":"FULL","prefill_cudagraph_capture_token_sizes":[128,256,384,512,1024,3072],"max_prefill_cudagraph_capture_tokens":3072,"decode_cudagraph_capture_request_sizes":[1,2]}' \
+  --additional-config '{"ascend_compilation_config":{"enable_npugraph_ex":false}}'
+```
+
+Choose prefill capture sizes based on the expected prompt lengths and chunk sizes.
+Additional capture sizes increase startup time and graph memory. The optional
+`FULL_AND_PIECEWISE` mode with `VLLM_USE_BREAKABLE_CUDAGRAPH=1` captures prefill
+operations between eager attention breakpoints.
+Native Huginn prefill graphs require an exact token count to preserve the
+stochastic initialization and arithmetic. Other shapes run eagerly.
+LoopMax uses the smallest compatible graph and falls back to eager if
+the padding would add more than one sixteenth of the actual token count.
+
+Prefill replay currently captures the checkpoint's default recurrence depth.
+Prefill batches requiring other depths or continuous-compute latent state run
+eagerly. Decode graph variants remain available at their configured depths.
+
+LoopMax supports both prefill graph modes when AscendC batch-invariant
+verification is enabled with `VLLM_BATCH_INVARIANT=1`. Its proposal and
+full-depth target verification graphs are captured separately. The existing
+LoopMax cache and scheduling restrictions apply.
 
 ## Continuous compute
 

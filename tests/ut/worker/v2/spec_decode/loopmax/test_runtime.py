@@ -11,6 +11,7 @@ import numpy as np
 import torch
 from vllm import SamplingParams
 from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig
+from vllm.config.compilation import CUDAGraphMode
 
 from tests.ut.worker.v2.spec_decode.loopmax.test_verification import reference_draft_extension
 from vllm_ascend.attention.attention_v1 import AscendAttentionState, AscendMetadata
@@ -48,6 +49,23 @@ class TestLoopMaxRuntime(TestCase):
                 ),
             ):
                 self.assertEqual(loopmax_config.use_batch_invariant_verification(), expected)
+
+    def test_full_prefill_graph_requires_batch_invariance(self):
+        config = SimpleNamespace(
+            parallel_config=SimpleNamespace(world_size=1, data_parallel_size=1),
+            scheduler_config=SimpleNamespace(max_num_seqs=1, async_scheduling=False),
+            model_config=SimpleNamespace(enforce_eager=False),
+            compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL),
+            cache_config=SimpleNamespace(enable_prefix_caching=False, cache_dtype="auto"),
+            kv_transfer_config=None,
+        )
+        with patch.object(loopmax_config, "use_batch_invariant_verification", return_value=True):
+            loopmax_config.validate_loopmax_runner(config)
+        with (
+            patch.object(loopmax_config, "use_batch_invariant_verification", return_value=False),
+            self.assertRaisesRegex(ValueError, "full prefill replay requires batch-invariant verification"),
+        ):
+            loopmax_config.validate_loopmax_runner(config)
 
     def test_registered_speculator_uses_native_runner_factory(self):
         register_model()
@@ -246,6 +264,7 @@ class TestLoopMaxRuntime(TestCase):
                 )
                 self.assertEqual(tokens.tolist(), expected)
                 if sampled and top_p == 1:
+                    assert logits is not None
                     torch.testing.assert_close(logits.argmax(-1), tokens)
                 else:
                     self.assertIsNone(logits)

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
 from vllm import envs
+from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 from vllm.config import SpeculativeConfig, VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.gpu.spec_decode.speculator_config import SpeculatorConfig
@@ -66,11 +67,21 @@ def validate_loopmax_runner(config: VllmConfig) -> None:
         raise ValueError("LoopMax requires --no-async-scheduling")
     if scheduler.max_num_seqs > 1 and not use_batch_invariant_verification():
         raise ValueError("Multi-request LoopMax requires AscendC batch-invariant verification")
-    if not config.model_config.enforce_eager and config.compilation_config.cudagraph_mode not in (
-        CUDAGraphMode.NONE,
-        CUDAGraphMode.FULL_DECODE_ONLY,
-    ):
-        raise ValueError("LoopMax requires eager execution or FULL_DECODE_ONLY ACLGraphs")
+    if not config.model_config.enforce_eager:
+        graph_mode = config.compilation_config.cudagraph_mode
+        if graph_mode not in (
+            CUDAGraphMode.NONE,
+            CUDAGraphMode.FULL_DECODE_ONLY,
+            CUDAGraphMode.FULL_AND_PIECEWISE,
+            CUDAGraphMode.FULL,
+        ):
+            raise ValueError("LoopMax requires eager execution or full decode ACLGraphs")
+        if graph_mode == CUDAGraphMode.FULL and not use_batch_invariant_verification():
+            raise ValueError("LoopMax full prefill replay requires batch-invariant verification")
+        if graph_mode == CUDAGraphMode.FULL_AND_PIECEWISE and (
+            not is_breakable_cudagraph_enabled(config.compilation_config) or not use_batch_invariant_verification()
+        ):
+            raise ValueError("LoopMax prefill replay requires breakable ACLGraphs and batch-invariant verification")
     if config.cache_config.enable_prefix_caching or config.kv_transfer_config is not None:
         raise ValueError("LoopMax requires local KV with prefix caching disabled")
     if config.cache_config.cache_dtype not in ("auto", "bfloat16"):

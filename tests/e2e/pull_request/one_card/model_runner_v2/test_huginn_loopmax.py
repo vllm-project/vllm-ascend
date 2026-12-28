@@ -21,11 +21,16 @@ GARDEN_PROMPT = (
 )
 
 
-@pytest.mark.parametrize("graph_replay", [False, True], ids=["native-eager", "batch-invariant-aclgraph"])
-def test_huginn_loopmax_greedy_parity(graph_replay, monkeypatch, capfd):
+@pytest.mark.parametrize(
+    "graph_mode",
+    [None, "FULL_DECODE_ONLY", "FULL"],
+    ids=["native-eager", "batch-invariant-aclgraph", "full-prefill-aclgraph"],
+)
+def test_huginn_loopmax_greedy_parity(graph_mode, monkeypatch, capfd):
     """Check greedy parity, sampling filters, seeded sampling, and graph replay."""
     if torch.npu.get_device_name(0) != "Ascend910B3":
         pytest.skip("Huginn LoopMax is validated on Ascend 910B3")
+    graph_replay = graph_mode is not None
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1" if graph_replay else "0")
     if graph_replay:
@@ -99,12 +104,18 @@ def test_huginn_loopmax_greedy_parity(graph_replay, monkeypatch, capfd):
             enforce_eager=False,
             compilation_config={
                 "mode": 3,
-                "cudagraph_mode": "FULL_DECODE_ONLY",
+                "cudagraph_mode": graph_mode,
                 "decode_cudagraph_capture_request_sizes": [1],
                 "max_decode_cudagraph_capture_tokens": 32,
             },
             additional_config={"ascend_compilation_config": {"enable_npugraph_ex": False}},
         )
+        if graph_mode == "FULL":
+            # The 127-token prompt exercises a padded full prefill graph.
+            options["compilation_config"].update(
+                prefill_cudagraph_capture_token_sizes=[128],
+                max_prefill_cudagraph_capture_tokens=128,
+            )
     with VllmRunner(TARGET, speculative_config=spec, **options) as runner:
         actual = outputs(runner, prompts, regular)
         actual_stop = outputs(runner, prompts[:1], stop)[0]
@@ -140,3 +151,5 @@ def test_huginn_loopmax_greedy_parity(graph_replay, monkeypatch, capfd):
         assert "Replaying Huginn LoopMax sampled proposal ACLGraph" in worker_logs
         assert "Replaying Huginn LoopMax sampled nucleus proposal ACLGraph" in worker_logs
         assert "Replaying Huginn LoopMax target ACLGraph with 32 rows" in worker_logs
+        if graph_mode == "FULL":
+            assert "Replaying Huginn full prefill ACLGraph with 128 rows" in worker_logs
