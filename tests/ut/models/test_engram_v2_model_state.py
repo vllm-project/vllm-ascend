@@ -4,6 +4,7 @@
 import sys
 from contextlib import contextmanager
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, Mock
 
 import pytest
@@ -922,3 +923,247 @@ def test_v2_full_lookup_uses_capture_bucket_events_inside_forward_context(runtim
     assert result["engram_pending"] is binding["engram_pending"]
     assert result["engram_mask_ready_event"] is binding["engram_mask_ready_event"]
     assert model.prepare_engram.call_args.kwargs["ready_events"] is binding["engram_pending"]
+
+
+def test_dsv41_engram_wait_op_waits_and_handles_empty_or_missing_context(runtime):
+    calls, context, _, context_available = runtime
+    assert hasattr(torch.ops.vllm, "dsv41_engram_wait")
+    hidden = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    expected = hidden.clone()
+    model_mod.dsv41_engram_wait_fake(hidden, "model.pw_engram_wait", 1)
+
+    # Eager call with no active forward context is a safe no-op.
+    context_available[0] = False
+    model_mod.dsv41_engram_wait(hidden, "model.pw_engram_wait", 1)
+    assert calls == []
+
+    # Active forward context with missing or empty state is a safe no-op.
+    context_available[0] = True
+    context.no_compile_layers = {}
+    model_mod.dsv41_engram_wait(hidden, "model.pw_engram_wait", 1)
+    context.no_compile_layers["model.pw_engram_wait"] = {}
+    model_mod.dsv41_engram_wait(hidden, "model.pw_engram_wait", 1)
+    assert calls == []
+
+    # Populated PIECEWISE wait state waits mask + layer 1 once, then layer 2 only.
+    mask_ev, ev1, ev2 = torch.npu.Event(), torch.npu.Event(), torch.npu.Event()
+    state = {"mask": mask_ev, 1: ev1, 2: ev2}
+    context.no_compile_layers["model.pw_engram_wait"] = state
+    model_mod.dsv41_engram_wait(hidden, "model.pw_engram_wait", 1)
+    assert calls == [("wait_event", mask_ev), ("wait_event", ev1)]
+    assert list(state) == [2]
+
+    model_mod.dsv41_engram_wait(hidden, "model.pw_engram_wait", 2)
+    assert calls == [("wait_event", mask_ev), ("wait_event", ev1), ("wait_event", ev2)]
+    assert state == {}
+    torch.testing.assert_close(hidden, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "mode,breakable,pp_size,sp,overlap,expect_pw_mode,expect_registered",
+    [
+        (CUDAGraphMode.PIECEWISE, False, 1, False, True, True, True),
+        (CUDAGraphMode.FULL_AND_PIECEWISE, False, 1, False, True, True, True),
+        (CUDAGraphMode.PIECEWISE, False, 1, False, False, True, False),
+        (CUDAGraphMode.PIECEWISE, True, 1, False, True, False, False),
+        (CUDAGraphMode.PIECEWISE, False, 2, False, True, False, False),
+        (CUDAGraphMode.PIECEWISE, False, 1, True, True, False, False),
+        (CUDAGraphMode.FULL_DECODE_ONLY, False, 1, False, True, False, False),
+    ],
+)
+def test_init_piecewise_engram_wait_guards(
+    monkeypatch, mode, breakable, pp_size, sp, overlap, expect_pw_mode, expect_registered
+):
+    model = make_model()
+    model.use_sequence_parallel = sp
+    model._engram_overlap_enabled = overlap
+    monkeypatch.setattr(model_mod, "is_breakable_cudagraph_enabled", lambda _cfg: breakable)
+    monkeypatch.setattr(model_mod, "get_pp_group", lambda: SimpleNamespace(world_size=pp_size))
+    static_ctx: dict[str, object] = {}
+    vc = SimpleNamespace(
+        compilation_config=SimpleNamespace(cudagraph_mode=mode, static_forward_context=static_ctx),
+    )
+
+    model._init_piecewise_engram_wait(vc, "model")
+
+    assert model._pw_engram_mode is expect_pw_mode
+    assert model._has_full_cudagraphs is mode.has_full_cudagraphs()
+    if expect_registered:
+        assert model.pw_engram_wait_layer_name == "model.pw_engram_wait"
+        assert static_ctx["model.pw_engram_wait"] is model._pw_engram_wait_state
+    else:
+        assert model.pw_engram_wait_layer_name is None
+        assert static_ctx == {}
+
+
+@pytest.mark.parametrize("overlap_enabled", [True, False])
+def test_piecewise_engram_overlap_prepares_on_aux_without_event_kwargs(runtime, monkeypatch, overlap_enabled):
+    calls, context, aux, context_available = runtime
+    model = make_model()
+    model.use_sequence_parallel = False
+    model.engram_offload_pool = None
+    model.engram_hash = SimpleNamespace(use_slot_cache=False)
+    for layer in model.layers:
+        layer.engram.embed_tokens.dp_size = layer.engram.embed_tokens.tp_size = 1
+        layer.engram.embed_tokens.edp_row_sharded = False
+    model._engram_overlap_enabled = overlap_enabled
+    monkeypatch.setattr(model_mod, "is_breakable_cudagraph_enabled", lambda _cfg: False)
+    static_ctx: dict[str, object] = {}
+    vc = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.PIECEWISE,
+            static_forward_context=static_ctx,
+        ),
+    )
+    model._init_piecewise_engram_wait(vc, "model")
+
+    # Non-breakable PIECEWISE disables in-graph producer capture and omits ExternalEvents.
+    assert not model.can_capture_engram_producer()
+    primed = model.prime_engram_v2_graph_inputs(4)
+    assert set(primed) == {"engram_lookups", "engram_mask"}
+
+    context_available[0] = True
+    context.cudagraph_runtime_mode = CUDAGraphMode.PIECEWISE
+    assert model._can_overlap_engram_preparation() is overlap_enabled
+
+    seen_events: list[tuple[Any, Any]] = []
+
+    def prepare(tokens, positions, lookback, query, slots, blocks, **kwargs):
+        assert torch.npu.current_stream().name == ("aux" if overlap_enabled else "main")
+        seen_events.append((kwargs["mask_ready_event"], kwargs["ready_events"]))
+
+    model.prepare_engram = Mock(side_effect=prepare)
+    first = model.prepare_engram_inputs(
+        torch.ones(4, dtype=torch.int32),
+        torch.arange(4),
+        4,
+        torch.full((2, 2), -1, dtype=torch.int32),
+        torch.tensor([0, 4]),
+        cg_mode=CUDAGraphMode.PIECEWISE,
+    )
+    second = model.prepare_engram_inputs(
+        torch.ones(4, dtype=torch.int32),
+        torch.arange(4),
+        4,
+        torch.full((2, 2), -1, dtype=torch.int32),
+        torch.tensor([0, 4]),
+        cg_mode=CUDAGraphMode.PIECEWISE,
+    )
+    # Dynamo kwargs remain fixed to {engram_lookups, engram_mask} in both steps.
+    assert set(first) == set(second) == {"engram_lookups", "engram_mask"}
+    if overlap_enabled:
+        assert model._engram_prepare_stream is aux
+        assert seen_events[0][0] is seen_events[1][0]
+        assert seen_events[0][1] is seen_events[1][1]
+        assert model._pw_engram_wait_state["mask"] is seen_events[1][0]
+        assert model._pw_engram_wait_state[1] is seen_events[1][1][1]
+        assert model._pw_engram_wait_state[2] is seen_events[1][1][2]
+        model.retire_engram_lookups()
+        assert model._pw_engram_wait_state == {}
+        assert calls[-1] == ("join", "aux")
+    else:
+        assert model._engram_prepare_stream is None
+        assert seen_events == [(None, None), (None, None)]
+        assert model._pw_engram_wait_state == {}
+
+
+def test_full_and_piecewise_keeps_external_events_for_full_and_clears_pw_state(runtime, monkeypatch):
+    _, _, aux, _ = runtime
+    model = make_model()
+    model.use_sequence_parallel = False
+    monkeypatch.setattr(model_mod, "is_breakable_cudagraph_enabled", lambda _cfg: False)
+    vc = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+            static_forward_context={},
+        ),
+    )
+    model._init_piecewise_engram_wait(vc, "model")
+
+    primed = model.prime_engram_v2_graph_inputs(4)
+    assert primed["engram_graph_events"] is True
+    assert primed["engram_pending"] is not None
+
+    model.prepare_engram = Mock()
+    pw_res = model.prepare_engram_inputs(
+        torch.ones(4, dtype=torch.int32), torch.arange(4), 4, cg_mode=CUDAGraphMode.PIECEWISE
+    )
+    assert set(pw_res) == {"engram_lookups", "engram_mask"}
+    assert model._engram_prepare_stream is aux
+    assert set(model._pw_engram_wait_state) == {"mask", 1, 2}
+
+    full_res = model.prepare_engram_inputs(
+        torch.ones(4, dtype=torch.int32), torch.arange(4), 4, cg_mode=CUDAGraphMode.FULL
+    )
+    assert full_res["engram_graph_events"] is True
+    assert model._pw_engram_wait_state == {}
+
+
+def test_piecewise_forward_invokes_wait_op_before_each_engram_layer(runtime, monkeypatch):
+    calls, context, _, context_available = runtime
+    context_available[0] = True
+    context.cudagraph_runtime_mode = CUDAGraphMode.PIECEWISE
+    model = make_model()
+    model.use_sequence_parallel, model.engram_rotated = False, False
+    model.hc_mult, model.aux_hidden_state_layers = 1, ()
+    model.shared_attention_state = SimpleNamespace(reset=lambda: None)
+    model.norm = lambda values: values
+    monkeypatch.setattr(model_mod, "is_breakable_cudagraph_enabled", lambda _cfg: False)
+    static_ctx: dict[str, object] = {}
+    vc = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.PIECEWISE,
+            static_forward_context=static_ctx,
+        ),
+    )
+    model._init_piecewise_engram_wait(vc, "model")
+    context.no_compile_layers = static_ctx
+
+    mask_ev, ev1, ev2 = torch.npu.Event(), torch.npu.Event(), torch.npu.Event()
+    model._pw_engram_wait_state.update({"mask": mask_ev, 1: ev1, 2: ev2})
+    buffers, mask = model._get_engram_input_buffers()
+    mask[:4] = True
+
+    class Layer:
+        def __init__(self, index):
+            self.layer_idx = index
+            self.engram: Any = self._run_engram if index in (1, 2) else None
+
+        def _run_engram(self, hidden, lookup, active_mask, rotation):
+            assert hidden.shape[0] == lookup.shape[0] == active_mask.shape[0] == 4
+            calls.append(("engram", self.layer_idx))
+            return hidden + self.layer_idx
+
+        def __call__(self, positions, hidden, pre_mix, *args, **kwargs):
+            calls.append(("layer", self.layer_idx))
+            return hidden, pre_mix
+
+        def hc_collapse(self, hidden, pre_mix):
+            return hidden[:, 0]
+
+    model.layers = [Layer(0), Layer(1), Layer(2)]
+    model.start_layer, model.end_layer = 0, len(model.layers)
+    # CPU UTs cannot dispatch PrivateUse1 custom ops directly; bind the registered
+    # op attribute to the real Python op implementation for end-to-end ordering verification.
+    monkeypatch.setattr(torch.ops.vllm, "dsv41_engram_wait", model_mod.dsv41_engram_wait)
+
+    out = model.forward(
+        torch.arange(4),
+        torch.arange(4),
+        None,
+        inputs_embeds=torch.ones(4, 8),
+        engram_lookups=buffers,
+        engram_mask=mask,
+    )
+    assert calls == [
+        ("layer", 0),
+        ("wait_event", mask_ev),
+        ("wait_event", ev1),
+        ("engram", 1),
+        ("layer", 1),
+        ("wait_event", ev2),
+        ("engram", 2),
+        ("layer", 2),
+    ]
+    assert model._pw_engram_wait_state == {}
+    torch.testing.assert_close(out, torch.full((4, 8), 4.0))
