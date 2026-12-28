@@ -2048,6 +2048,7 @@ def _create_spec_scheduler(
     method: str = "draft_model",
     num_spec_tokens: int = 3,
     budget: int = 32,
+    max_model_len: int | None = None,
     max_num_seqs: int = 16,
     policy: str = "fcfs",
     enable_chunked_prefill: bool = True,
@@ -2062,7 +2063,9 @@ def _create_spec_scheduler(
         scheduler_config.async_scheduling = issubclass(scheduler_cls, AsyncScheduler)
         scheduler_config.policy = policy
         scheduler_config.enable_chunked_prefill = enable_chunked_prefill
-        if not enable_chunked_prefill:
+        if max_model_len is not None:
+            model_config.max_model_len = max_model_len
+        elif not enable_chunked_prefill:
             # The longest prompt and its drafting slot must fit in one step.
             model_config.max_model_len = budget
         if not with_kv_transfer:
@@ -2129,11 +2132,22 @@ def test_dyntra_lb_waiting_padded_pd_respects_input_budget(monkeypatch):
 
 @pytest.mark.parametrize("scheduler_cls", [DyntraLBScheduler, AsyncDyntraLBScheduler])
 @pytest.mark.parametrize(
-    ("budget", "local_tokens", "local_first", "width"),
-    [(4, 0, False, 1), (5, 0, False, 4), (32, 31, False, 4), (32, 31, True, 4)],
+    ("budget", "max_model_len", "local_tokens", "local_first", "width"),
+    [
+        (4, None, 0, False, 1),
+        (5, 18, 0, False, 1),
+        (5, 20, 0, False, 1),
+        (5, 21, 0, False, 4),
+        (32, None, 31, False, 4),
+        (32, None, 31, True, 4),
+    ],
 )
-def test_dyntra_lb_decode_progress_after_async_kv_load(scheduler_cls, budget, local_tokens, local_first, width):
-    scheduler = _create_spec_scheduler(scheduler_cls, budget=budget, max_num_seqs=4, with_kv_transfer=True)
+def test_dyntra_lb_decode_progress_after_async_kv_load(
+    scheduler_cls, budget, max_model_len, local_tokens, local_first, width
+):
+    scheduler = _create_spec_scheduler(
+        scheduler_cls, budget=budget, max_model_len=max_model_len, max_num_seqs=4, with_kv_transfer=True
+    )
     remote = create_request(1, num_tokens=17, do_remote_prefill=True, num_remote_blocks=2)
     local = [create_request(2, num_tokens=local_tokens, max_tokens=1)] if local_tokens else []
     for request in [*local, remote] if local_first else [remote, *local]:

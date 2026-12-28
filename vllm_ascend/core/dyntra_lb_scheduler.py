@@ -445,7 +445,8 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
         if self.need_mamba_block_aligned_split and self._draft_slots:
             capacity = self.scheduler_config.max_num_batched_tokens - self._draft_slots
             if capacity < self.cache_config.block_size <= self.max_num_scheduled_tokens:
-                # Allow sub-block progress without cutting off KV-only loads.
+                # TODO(upstream): Remove this cap once vLLM's Mamba splitter accounts for draft slots.
+                # Keep the full token budget for queue traversal so KV-only loads can still start.
                 self._original_token_budget = self.max_num_scheduled_tokens
                 self.max_num_scheduled_tokens = capacity
 
@@ -1009,17 +1010,18 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                         and self.num_sampled_tokens_per_step > 0
                         and num_new_tokens == 1
                         and not prefill_scheduled
-                        # Only wait for padding that can fit in an empty batch.
-                        and 1 + self.num_spec_tokens <= max_request_tokens
                     ):
-                        num_new_tokens = 1 + self.num_spec_tokens
+                        padded_num_tokens = 1 + self.num_spec_tokens
+                        # Only wait if padding fits an empty batch and leaves room for sampling.
                         if (
-                            num_new_tokens > request_token_budget
-                            or num_computed_tokens + num_new_tokens > self.max_model_len
+                            padded_num_tokens <= max_request_tokens
+                            and num_computed_tokens + padded_num_tokens + self.num_sampled_tokens_per_step
+                            <= self.max_model_len
                         ):
-                            # Prefer to not schedule than schedule un-padded here.
-                            break
-                        pad_spec_decode = True
+                            if padded_num_tokens > request_token_budget:
+                                break
+                            num_new_tokens = padded_num_tokens
+                            pad_spec_decode = True
 
                     threshold = self.scheduler_config.long_prefill_token_threshold
                     if 0 < threshold < num_new_tokens:
