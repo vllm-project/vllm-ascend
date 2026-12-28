@@ -1,0 +1,62 @@
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+name: Prepare PR nightly native outputs
+on:
+  workflow_call:
+    inputs:
+      image:
+        type: string
+        required: true
+      soc:
+        type: string
+        required: true
+      source_ref:
+        type: string
+        required: true
+    outputs:
+      artifact:
+        value: ${{ jobs.prepare.outputs.artifact }}
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    # No OBS credentials. A missing bundle leaves consumers on their local path.
+    runs-on: linux-arm64-cpu-16
+    continue-on-error: true
+    timeout-minutes: 45
+    container:
+      image: ${{ inputs.image }}
+    outputs:
+      artifact: ${{ steps.build.outputs.artifact }}
+    env:
+      MAX_JOBS: '16'
+      UV_EXTRA_INDEX_URL: "https://repo.huaweicloud.com/ascend/repos/pypi https://repo.huaweicloud.com/ascend/repos/pypi/nightly https://download.pytorch.org/whl/cpu/"
+      UV_INDEX_STRATEGY: unsafe-best-match
+      UV_NO_CACHE: 1
+      UV_SYSTEM_PYTHON: 1
+    steps:
+      - name: Checkout nightly installation helpers
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          path: nightly-workflow
+          sparse-checkout: |
+            .github/actions
+            .github/workflows/scripts
+
+      - name: Stage actions for the container runner
+        run: bash nightly-workflow/.github/workflows/scripts/stage_ci_actions.sh nightly-workflow
+
+      - run: pip install uv
+        shell: bash -el {0}
+
+      - name: Build once on a nightly image miss
+        id: build
+        uses: ./../../_temp/ci-workflow/.github/actions/install-nightly-source
+        with:
+          ref: ${{ inputs.source_ref }}
+          soc: ${{ inputs.soc }}
+          l0: image
+          producer: 'true'

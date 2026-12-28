@@ -62,6 +62,10 @@ on:
         type: string
         default: ''
         description: branch name used as prefix in artifact/benchmark names to distinguish dual-branch test runs
+      nightly_l0:
+        type: string
+        default: ''
+        description: PR Nightly L0 source (image or run-local artifact name), disabled when empty
       request_id:
         required: false
         type: string
@@ -235,69 +239,34 @@ jobs:
             echo "::warning::vllm version fell back to '$INSTALLED_VLLM_VERSION': ref '$VLLM_REF' carries no tag info. Version-gated code paths in vllm-ascend may misbehave; prefer a release tag (e.g. v0.29.0) for reliable results."
           fi
 
-      - name: uninstall vlm vllm-ascend and remove code (if pr test)
-        if: ${{ inputs.request_id != '' }}
-        run: |
-          pip uninstall -y vllm-ascend || true
-          cp -r /vllm-workspace/vllm-ascend/benchmark /tmp/aisbench-backup || true
-          rm -rf  /vllm-workspace/vllm-ascend
-
-      - name: Checkout vllm-project/vllm-ascend repo
-        if: ${{ inputs.request_id != '' }}
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-          ref: ${{ inputs.vllm_ascend_ref }}
-          path: ./temp-vllm-ascend
-          fetch-depth: 1
-          submodules: recursive
-
-      # Stage manifests where both the job container and runner can read them.
-      - name: Check layout and stage actions
-        if: ${{ inputs.request_id != '' }}
-        shell: bash
-        working-directory: ./temp-vllm-ascend
-        run: bash .github/workflows/scripts/stage_ci_actions.sh .
-
-      - name: Restore incremental cache for source checkout
-        id: source-l1
-        if: ${{ inputs.request_id != '' }}
-        uses: ./../../_temp/ci-workflow/.github/actions/csrc-l1-restore
-        with:
-          cache-dir: csrc/build_cache
-          architecture: ${{ runner.arch }}
-          soc-version: ${{ inputs.soc_version }}
-          source-root: ./temp-vllm-ascend
-      - name: Move code to /vllm-workspace
-        if: ${{ inputs.request_id != '' }}
-        run: |
-          mv ./temp-vllm-ascend /vllm-workspace/vllm-ascend
-          ls -R /vllm-workspace
-
       - name: Set MAX_JOBS based on runner
         run: |
           CARDS=$(echo "${{ inputs.runner }}" | grep -oE '[0-9]+$')
           echo "MAX_JOBS=$((CARDS * 23))" >> $GITHUB_ENV
 
+      - name: Checkout nightly installation helpers
+        if: inputs.request_id != ''
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          path: nightly-workflow
+          sparse-checkout: |
+            .github/actions
+            .github/workflows/scripts
+
+      - name: Stage actions for the container runner
+        if: inputs.request_id != ''
+        run: bash nightly-workflow/.github/workflows/scripts/stage_ci_actions.sh nightly-workflow
+
       - name: Install vllm-project/vllm-ascend
-        if: ${{ inputs.request_id != '' }}
-        working-directory: /vllm-workspace/vllm-ascend
-        env:
-          MAX_JOBS: ${{ env.MAX_JOBS }}
-          PIP_EXTRA_INDEX_URL: "https://repo.huaweicloud.com/ascend/repos/pypi https://triton-ascend.osinfra.cn/pypi/simple https://download.pytorch.org/whl/cpu/"
-        run: |
-          git config --global --add safe.directory /vllm-workspace/vllm-ascend
-          pip install uc-manager
-          uv pip install -r requirements-nightly.txt
-          # Keep the packages shipped by the image (torch/torch-npu/
-          # torchvision/torchaudio, triton-ascend, memfabric/memcache) while still
-          # installing the other runtime dependencies declared by requirements.txt.
-          # `|| true` matters: grep returns 1 when every line is filtered out while
-          # GitHub's bash runs with `-e -o pipefail`.
-          grep -vE '^(torch|torch-npu|torchvision|torchaudio|triton-ascend|memfabric_hybrid|memcache_hybrid)[=<>!]' \
-            requirements.txt > /tmp/requirements-runtime.txt || true
-          uv pip install -r /tmp/requirements-runtime.txt
-          uv pip install -e . --no-deps
+        if: inputs.request_id != ''
+        uses: ./../../_temp/ci-workflow/.github/actions/install-nightly-source
+        with:
+          ref: ${{ inputs.vllm_ascend_ref }}
+          soc: ${{ inputs.soc_version }}
+          l0: ${{ inputs.request_id != 'daily' && !startsWith(inputs.request_id, 'daily-') && inputs.nightly_l0 || '' }}
+          backup-benchmark: 'true'
 
       - name: Uninstall Triton for 310P tests
         if: ${{ inputs.soc_version == '310P' }}

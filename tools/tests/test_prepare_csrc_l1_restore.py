@@ -18,12 +18,14 @@ from .build_cache_test_utils import ENGINE, REPO_ROOT, build_cache_command
 HELPER = REPO_ROOT / ".github" / "workflows" / "scripts" / "prepare_csrc_l1_restore.py"
 
 
-def _load_helper(name: str):
-    spec = importlib.util.spec_from_file_location(name, HELPER)
+@pytest.fixture
+def helper(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.syspath_prepend(str(HELPER.parent))
+    spec = importlib.util.spec_from_file_location("prepare_csrc_l1_restore", HELPER)
     assert spec is not None and spec.loader is not None
-    helper = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(helper)
-    return helper
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def _args(tmp_path: Path, source_root: Path, *, csrc_hash: str = "caller-hash") -> argparse.Namespace:
@@ -45,8 +47,7 @@ def _source_root(tmp_path: Path) -> Path:
     return source_root
 
 
-def test_prepare_uses_engine_output_and_exports_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    helper = _load_helper("prepare_csrc_l1_restore_valid")
+def test_prepare_uses_engine_output_and_exports_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, helper):
     source_root = _source_root(tmp_path)
     output = tmp_path / "github-output"
     environment = tmp_path / "github-env"
@@ -83,8 +84,7 @@ def test_prepare_uses_engine_output_and_exports_environment(tmp_path: Path, monk
     assert f"VLLM_ASCEND_BUILD_CACHE_EVENT_LOG={runner_temp / 'csrc-l1-selected_a2.jsonl'}" in exported
 
 
-def test_prepare_relative_cache_dir_across_workspaces(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    helper = _load_helper("prepare_csrc_l1_restore_relative")
+def test_prepare_relative_cache_dir_across_workspaces(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, helper):
     monkeypatch.setattr(
         helper.subprocess,
         "run",
@@ -212,8 +212,9 @@ def test_cache_cold_cross_root_warm_and_mutation_without_build_dependencies(tmp_
         assert (output / "kernel.o").read_text() == f"{value}\n"
 
 
-def test_prepare_missing_engine_is_unsupported_but_exports_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    helper = _load_helper("prepare_csrc_l1_restore_missing")
+def test_prepare_missing_engine_is_unsupported_but_exports_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, helper
+):
     source_root = tmp_path / "old-source"
     source_root.mkdir()
     environment = tmp_path / "github-env"
@@ -224,40 +225,19 @@ def test_prepare_missing_engine_is_unsupported_but_exports_environment(tmp_path:
     assert "VLLM_ASCEND_BUILD_CACHE_DIR=" in environment.read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize("stdout", ["", "one\ntwo\n", "one\ntwo\nthree\nfour\n"])
-def test_prepare_rejects_invalid_snapshot_key_output(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    stdout: str,
-):
-    helper = _load_helper("prepare_csrc_l1_restore_invalid")
-    source_root = _source_root(tmp_path)
-    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+@pytest.mark.parametrize("stdout", [None, "", "one\ntwo\n", "one\n\nthree\n", "one\ntwo\nthree\nfour\n"])
+def test_prepare_unavailable_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, helper, stdout: str | None):
+    def snapshot(command, **_kwargs):
+        if stdout is None:
+            raise subprocess.CalledProcessError(2, command)
+        return subprocess.CompletedProcess(command, 0, stdout=stdout)
+
+    monkeypatch.setattr(helper.subprocess, "run", snapshot)
     monkeypatch.delenv("GITHUB_ENV", raising=False)
-    monkeypatch.setattr(
-        helper.subprocess,
-        "run",
-        lambda command, **_kwargs: subprocess.CompletedProcess(command, 0, stdout=stdout, stderr=""),
-    )
-
-    assert helper.prepare(_args(tmp_path, source_root)) == {"supported": "false"}
+    assert helper.prepare(_args(tmp_path, _source_root(tmp_path))) == {"supported": "false"}
 
 
-def test_prepare_snapshot_key_failure_is_unsupported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    helper = _load_helper("prepare_csrc_l1_restore_failure")
-    source_root = _source_root(tmp_path)
-    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
-    monkeypatch.delenv("GITHUB_ENV", raising=False)
-
-    def fail(command, **_kwargs):
-        raise subprocess.CalledProcessError(2, command)
-
-    monkeypatch.setattr(helper.subprocess, "run", fail)
-    assert helper.prepare(_args(tmp_path, source_root)) == {"supported": "false"}
-
-
-def test_prepare_generates_tracked_csrc_hash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    helper = _load_helper("prepare_csrc_l1_restore_generated_hash")
+def test_prepare_generates_tracked_csrc_hash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, helper):
     source_root = _source_root(tmp_path)
     manifest = b"100644 blob 0\tcsrc/kernel.cpp\n"
     seen: list[list[str]] = []

@@ -58,6 +58,23 @@ Run staging after checkout and use the same `if` condition as the action call.
 For a subdirectory checkout, set staging `working-directory` to that directory
 and pass `.` to the script; adjust the action's `source-root` accordingly.
 
+## PR nightly native cache
+
+Single-node PR tests use the native outputs in the nightly test image when
+the recorded source, runtime, Python and Torch ABI, and file digests match.
+The image records its own checkout, which can differ from the Docker build
+context. A match skips native compilation for the editable PR install.
+The consumer always installs the PR Python code and its runtime dependencies.
+
+For `all` or comma-separated case lists using the image's vLLM, one ARM64 CPU
+job checks the same image. On a miss it builds with read-only L1 and uploads
+a native bundle for the current workflow run. No PR job publishes to OBS.
+Consumers validate the bundle again because the nightly tag can move.
+Missing metadata, an incompatible bundle, or a failed producer leaves the
+L1-assisted source install available. Single cases and requests overriding
+vLLM use the image check directly. Daily requests keep their source install
+with L1. Scheduled runs and multi-node pods keep their existing paths.
+
 ## Lint Images
 
 Pre-commit and its cache builder pull from the SWR Hong Kong mirror at

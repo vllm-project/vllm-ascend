@@ -97,6 +97,8 @@ GitHub's `Bot` type or a `[bot]` suffix.
 
 | File | Purpose |
 | --- | --- |
+| `csrc_hash.py` | Computes the shared Git index digest for tracked native build inputs. |
+| `nightly_csrc_l0.py` | Records and verifies native outputs for PR Nightly images and run-local artifacts. |
 | `resolve_csrc_cache_targets.py` | Computes csrc cache targets from `../configs/csrc_cache_targets.json`. |
 | `prepare_csrc_l1_restore.py` | Prepares the L1 csrc cache restore for the `csrc-l1-restore` composite action (`.github/actions/csrc-l1-restore`), used by the build and nightly workflows. |
 | `stage_ci_actions.sh` | Stages GitHub Actions runners for build/E2E jobs. |

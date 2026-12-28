@@ -18,13 +18,14 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import os
 import secrets
 import shutil
 import subprocess
 import time
 from pathlib import Path
+
+from csrc_hash import tracked_csrc_hash
 
 
 def _append_values(path: Path | None, values: dict[str, str]) -> None:
@@ -45,31 +46,6 @@ def _notice(message: str, *, warning: bool = False) -> None:
     print(f"::{level}::{message}")
 
 
-def _tracked_csrc_hash(source_root: Path) -> str:
-    result = subprocess.run(
-        [
-            "git",
-            "-c",
-            f"safe.directory={source_root}",
-            "-C",
-            str(source_root),
-            "ls-files",
-            "-s",
-            "--",
-            "csrc",
-            "setup.py",
-            "CMakeLists.txt",
-            "cmake",
-        ],
-        check=True,
-        capture_output=True,
-    )
-    manifest = result.stdout
-    if not manifest:
-        return "adhoc"
-    return hashlib.sha256(manifest).hexdigest()
-
-
 def _unique_suffix() -> str:
     run_id = os.environ.get("GITHUB_RUN_ID", "local")
     attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "0")
@@ -81,6 +57,35 @@ def _event_log_path(cache_dir: Path) -> Path:
     job = os.environ.get("GITHUB_JOB", "job")
     safe_job = "".join(character if character.isalnum() or character in "_.-" else "_" for character in job)
     return runner_temp / f"csrc-l1-{safe_job}.jsonl"
+
+
+def snapshot_keys(
+    engine: Path, architecture: str, soc_version: str, toolchain_image: str, csrc_hash: str, suffix: str
+) -> list[str]:
+    result = subprocess.run(
+        [
+            "python3",
+            str(engine),
+            "snapshot-key",
+            "--architecture",
+            architecture,
+            "--soc-version",
+            soc_version,
+            "--toolchain-image",
+            toolchain_image,
+            "--csrc-hash",
+            csrc_hash,
+            "--unique-suffix",
+            suffix,
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    key_parts = result.stdout.splitlines()
+    if len(key_parts) != 3 or not all(key_parts):
+        raise ValueError("snapshot-key returned an invalid response")
+    return key_parts
 
 
 def prepare(args: argparse.Namespace) -> dict[str, str]:
@@ -106,30 +111,10 @@ def prepare(args: argparse.Namespace) -> dict[str, str]:
             shutil.rmtree(cache_dir)
         cache_dir.mkdir(parents=True, exist_ok=True)
 
-        csrc_hash = args.csrc_hash or _tracked_csrc_hash(source_root)
-        result = subprocess.run(
-            [
-                "python3",
-                str(engine),
-                "snapshot-key",
-                "--architecture",
-                args.architecture,
-                "--soc-version",
-                args.soc_version,
-                "--toolchain-image",
-                args.toolchain_image,
-                "--csrc-hash",
-                csrc_hash,
-                "--unique-suffix",
-                _unique_suffix(),
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
+        csrc_hash = args.csrc_hash or tracked_csrc_hash(source_root, allow_empty=True)
+        key_parts = snapshot_keys(
+            engine, args.architecture, args.soc_version, args.toolchain_image, csrc_hash, _unique_suffix()
         )
-        key_parts = result.stdout.splitlines()
-        if len(key_parts) != 3 or not all(key_parts):
-            raise ValueError("snapshot-key returned an invalid response")
     except (OSError, subprocess.CalledProcessError, ValueError) as exc:
         _notice(f"Unable to prepare the L1 snapshot identity ({exc}); building without persistent L1.", warning=True)
         return {"supported": "false"}
