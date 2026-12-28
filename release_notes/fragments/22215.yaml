@@ -6,3 +6,8 @@ entries:
       that cache across decode context parallel ranks. Select the INT8 cache with
       `--attention-config '{"indexer_kv_dtype":"int8"}'` and set
       `--decode-context-parallel-size` to a value greater than one.
+  - category: performance
+    text: >-
+      Fused sorting and packing of 2048 LightningIndexer candidates for small
+      decode batches and DCP groups. On Atlas A3 with DCP4 and one query row,
+      this reduced BF16 candidate exchange and merge latency by 36% in graph mode.
