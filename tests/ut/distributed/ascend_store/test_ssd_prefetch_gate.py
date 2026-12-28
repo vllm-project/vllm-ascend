@@ -121,7 +121,6 @@ def test_probe(backend, monkeypatch):
     assert obj.exists(keys) == [1, 1, 0]
     obj.store.batch_is_exist.assert_not_called()
     if backend is mc.MooncakeBackend:
-        assert obj._prefetch_conf.options.grant_read_lease is False
         obj.store.batch_probe_key.assert_called_once_with(keys, "none")
     else:
         obj.store.batch_get_key_info.assert_called_once_with(keys, 0)

@@ -710,7 +710,6 @@ class MooncakeBackend(Backend):
         if not scheduler_lookup or not self._prefetch_conf.enabled or self._contribute_memory:
             return None
         # The scheduler's initial probe is independent of ExistOptions.
-        self._prefetch_conf.options.grant_read_lease = False
         self._prefix_probe = self.store.batch_probe_key
         return getattr(self.store, "batch_get_prefetch_status", None)
 
