@@ -127,9 +127,35 @@ def test_native_storage_rejects_inconsistent_expert_sizes_before_copy(native_run
 def test_memfabric_requires_explicit_hugepages(monkeypatch, kb, flags):
     smaps = f"0-1000 rw-p 0 00:00 0\nKernelPageSize: {kb} kB\nVmFlags: rd wr {flags}\n"
     monkeypatch.setattr(memfabric, "open", lambda *a, **kw: StringIO(smaps), raising=False)
-    buffers = {8: torch.empty(16, dtype=torch.uint8)}
     if kb == 2048 and flags == "ht":
-        memfabric.verify_hugetlb(buffers)
+        memfabric.verify_hugetlb(8, 16)
     else:
         with pytest.raises(RuntimeError, match="HugeTLB"):
-            memfabric.verify_hugetlb(buffers)
+            memfabric.verify_hugetlb(8, 16)
+
+
+def test_prefill_pinned_failure_suggests_memfabric(monkeypatch, native_runtime):
+    layer = SimpleNamespace(local_num_experts=3, weight=torch.zeros(2, 8))
+    store = HostExpertStore(layer, ("weight",))
+    staging = SimpleNamespace(weight=torch.zeros(1, 8))
+    failure = RuntimeError("207001")
+    monkeypatch.setattr(torch, "empty", Mock(side_effect=failure))
+    with pytest.raises(RuntimeError, match='prefill_host_allocator="memfabric"') as error:
+        store.prepare_suffix(layer, staging, 2)
+    assert error.value.__cause__ is failure
+
+
+def test_memfabric_pool_sizes_local_weights_and_scales(monkeypatch):
+    modules = {i: torch.nn.Module() for i in range(2)}
+    for layer in modules.values():
+        for name in memfabric.MXFPExpertAdapter.tensor_names:
+            size = 8 if name.endswith("_scale") else 512 << 10
+            layer.register_parameter(name, torch.nn.Parameter(torch.empty(1, size, dtype=torch.uint8), False))
+    pool = memfabric.MemfabricPool()
+    allocate = Mock(side_effect=bytearray)
+    monkeypatch.setattr(pool, "_allocate", allocate)
+    views = pool.bind_staging(modules)
+    allocate.assert_called_once_with(4 << 20)
+    buffers = [data for weights in views.values() for data in weights.values()]
+    assert len({data.data_ptr() for data in buffers}) == 8
+    assert modules[1].w2_weight.data_ptr() == views[1]["w2_weight"].data_ptr()

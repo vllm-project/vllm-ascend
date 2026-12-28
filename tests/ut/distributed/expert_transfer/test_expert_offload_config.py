@@ -209,10 +209,20 @@ def test_cache_tuning_is_not_public_config(field, value):
         TypeAdapter(ExpertOffloadConfig).validate_python({field: value})
 
 
-def test_static_capacity_is_local_and_independent_of_top_k():
-    cfg = ExpertOffloadConfig(enabled=True, residency_policy="static", num_device_experts=1)
-    validate_expert_offload_layer(cfg, 112, 8)
-    with pytest.raises(ValueError):
-        validate_expert_offload_layer(cfg, 1, 8)
-    with pytest.raises(ValueError, match="host_allocator"):
-        ExpertOffloadConfig(residency_policy="static", transfer_backend="memfabric")
+@pytest.mark.parametrize("role,prefill", [("kv_producer", True), (None, False), ("kv_both", False)])
+def test_offload_layout_from_worker_role(role, prefill):
+    vc, ac = make_configs()
+    vc.kv_transfer_config = SimpleNamespace(kv_role=role) if role else None
+    cfg = ExpertOffloadConfig(enabled=True, num_device_experts=1)
+    assert cfg.prefill_host_allocator == "torch" and cfg.prefetch_enabled and cfg.wrap_prefetch
+    validate_expert_offload_config(cfg, vc, ac)
+    assert ac._prefill_expert_offload is prefill
+    vc.parallel_config.prefill_context_parallel_size = 4
+    if prefill:
+        validate_expert_offload_config(cfg, vc, ac)
+        vc.model_config.enforce_eager = False
+        with pytest.raises(ValueError, match="enforce-eager"):
+            validate_expert_offload_config(cfg, vc, ac)
+    else:
+        with pytest.raises(ValueError, match="prefill_context_parallel_size=1"):
+            validate_expert_offload_config(cfg, vc, ac)

@@ -121,10 +121,14 @@ For a complete example and interaction with other output paths, see
 
 <span id="expert_offload_config"></span>**expert_offload_config**
 
-Single-device expert offload stores routed expert weights in CPU memory
-and caches selected experts on the NPU. It requires compatible quantized
-expert layers and Ascend 950 hardware. Tensor, data, pipeline, expert,
-and context parallelism are not supported by this offload path.
+The worker selects its expert layout before loading weights. Only a dedicated
+prefill worker with `kv_role="kv_producer"` uses fixed placement across EP
+ranks. This path requires Model Runner V2 and `--enforce-eager`.
+
+Workers with no KV role or `kv_role="kv_both"` use the dynamic cache for
+mixed prefill and decode on a single Ascend 950.
+This path requires compatible quantized experts and does not support tensor,
+data, pipeline, expert or context parallelism. Dedicated KV consumers are unsupported.
 
 See the [MoE Expert Offload Guide](../feature_guide/moe_expert_offload.md)
 for a complete launch command, verification steps, and memory tuning.
@@ -132,14 +136,10 @@ for a complete launch command, verification steps, and memory tuning.
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |
 | `enabled` | bool | `false` | Enable expert-weight offload. |
-| `residency_policy` | str | `"dynamic"` | Use the single-device cache or `"static"` for fixed EP placement. DSpark routing requires `"dynamic"`. |
-| `host_allocator` | str | `"torch"` | Static host storage uses Torch pinned memory or `"memfabric"`. |
-| `transfer_backend` | str | `"acl"` | Use ACL with either allocator or `"memfabric"` AICPU with the memfabric allocator. |
-| `memfabric_pool_size_gb` | float or null | `null` | Required GiB per worker for memfabric, aligned to 2 MiB. |
-| `verify_split` | bool | `false` | Verify static host bytes during loading. Reserve an additional 16 MiB per worker. |
-| `prefetch_enabled` | bool | `true` | Overlap static transfers with computation. |
-| `wrap_prefetch` | bool | `false` | With prefetch and more than two layers, either policy can prefetch layers 0 then 1 across batches. Dynamic decode waits for outstanding copies. |
-| `num_device_experts` | int or null | `null` | Required when enabled. Per-layer, per-rank resident count `S`. Dynamic requires `top_k <= S < E`. Static requires `0 < S < E`. |
+| `prefill_host_allocator` | str | `"torch"` | For fixed placement, use Torch pinned memory and asynchronous ACL copies, or `"memfabric"` for a HugeTLB pool and AICPU sparse copies. |
+| `prefetch_enabled` | bool | `true` | Overlap expert transfers with prefill computation. |
+| `wrap_prefetch` | bool | `true` | With prefetch enabled and more than two layers, prefetch layers 0 and 1 for the next batch. Dynamic decode waits for outstanding copies. |
+| `num_device_experts` | int or null | `null` | Required when enabled. For `E` local experts per layer, keep `S` resident on each rank. Fixed placement requires `0 < S < E`. Dynamic caching requires `top_k <= S < E`. |
 | `protected_positions` | int or null | `null` | Leading protected verification positions, including the anchor. Range: `1` through `num_speculative_tokens + 1`. Set together with `suffix_experts` to enable expert-pool routing. |
 | `suffix_experts` | int or null | `null` | Candidates contributed by each restricted verification row, from `0` through the supported router's TopK. Each row still selects TopK experts from the shared pool. |
 
@@ -148,6 +148,15 @@ The following example reserves 84 slots per layer.
 
 ```bash
 --additional-config '{"expert_offload_config":{"enabled":true,"num_device_experts":84}}'
+```
+
+For W4A8 MXFP prefill workers, set `prefill_host_allocator` to `"memfabric"`
+if Torch cannot allocate enough pinned memory. Reserve 2 MiB HugeTLB pages
+on the host before startup. Each worker sizes its pool from its local offloaded
+weights and scales. Startup fails if any part of the pool uses ordinary pages.
+
+```bash
+--additional-config '{"expert_offload_config":{"enabled":true,"num_device_experts":40,"prefill_host_allocator":"memfabric"}}'
 ```
 
 The optional DSpark expert pool is a **lossy optimization**: restricting expert
@@ -177,10 +186,12 @@ For the algorithm, input constraints, and tests, see the
 
 **Static placement** requires ModelRunner V2, `--enforce-eager` and CANN VMM. Each rank keeps the first `S` of its `E` local experts on device and stores only the rest on the host.
 Two virtual views per layer share the resident prefix and map the two rotating slots. Disable EPLB, overlapping forwards, LoRA, sleep, weight reload and generic CPU offload.
-CANN MegaMoE requires the K31 streaming loader.
+On Ascend 950, modes 0 and 1 use regular weights. Mode 2 selects the CANN MegaMoE layout for W4A8 MXFP when available.
+For MegaMoE, the host waits for the previous reader of each slot before submitting more work to limit temporary memory use. H2D prefetch remains asynchronous.
+Shared-expert fusion (mode 3) is unsupported with prefill offload.
 
 Memfabric requires W4A8 MXFP weights with byte-compatible storage, the LOCAL/AICPU runtime, `MF_HYBM_ENABLE_4K_PAGE=0` and 2 MiB HugeTLB pages.
-Workers verify all allocations in `/proc/self/smaps` before loading with either transfer backend.
+Workers verify memfabric allocations in `/proc/self/smaps` before loading.
 
 <span id="engram_config"></span>**engram_config: local storage and shared pools**
 

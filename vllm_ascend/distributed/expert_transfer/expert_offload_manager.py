@@ -20,7 +20,7 @@ from vllm_ascend.cpu_binding import register_pinned_host_memory
 
 from .expert_offload_config import validate_expert_offload_layer
 from .expert_offload_utils import ExpertMapBuffer, ExpertWeightView, PreparedExpertTensor
-from .expert_weight_transfer import ACL_MEMCPY_DEVICE_TO_HOST, TorchExpertTransfer, copy_physical, verify_physical
+from .expert_weight_transfer import ACL_MEMCPY_DEVICE_TO_HOST, TorchExpertTransfer, copy_physical
 from .lrc_policy import LRCExpertCachePolicy
 
 if TYPE_CHECKING:
@@ -130,7 +130,7 @@ class HostExpertStore:
         self.prepared = prepared
         self.tensors.clear()
 
-    def prepare_suffix(self, layer, staging, first, *, reuse=None, scratch=None):
+    def prepare_suffix(self, layer, staging, first, *, reuse=None):
         """Store native [first, E) in host chunks, preserving EP ids for the shared planner."""
         from .vmm import native_layout
 
@@ -144,15 +144,19 @@ class HostExpertStore:
                 raise ValueError(f"incompatible static and rotating native layout for {name}")
             stride = layout[-1]
             if reuse is None:
-                host = PreparedExpertTensor.allocate_pinned(rows, stride, first)
+                try:
+                    host = PreparedExpertTensor.allocate_pinned(rows, stride, first)
+                except (RuntimeError, MemoryError) as exc:
+                    raise RuntimeError(
+                        f"Torch pinned memory allocation failed for {name} ({rows * stride} bytes). "
+                        'For W4A8 MXFP, set prefill_host_allocator="memfabric" and reserve 2 MiB HugeTLB pages.'
+                    ) from exc
             else:
                 data = reuse.pop(name).view(rows, stride)
                 host = PreparedExpertTensor(data, stride, first_local_expert=first)
             offset = 0
             for chunk in (host.data, *host.extra_data):
                 copy_physical(chunk, tensor, chunk.numel(), ACL_MEMCPY_DEVICE_TO_HOST, src_offset=offset)
-                if scratch is not None:
-                    verify_physical(tensor, chunk.view(-1), offset, scratch)
                 offset += chunk.numel()
             self.prepared[name] = host
         return resident
@@ -428,7 +432,8 @@ class FullExpertPool:
         self.has_prefill = True
         self.graph_residency_pending = False
         self.static_policy = None
-        self.wrap_prefetch = False
+        self.prefetch_enabled = True
+        self.wrap_prefetch = True
         self._first_ready = None
 
     def allocate(self, bindings) -> None:
@@ -436,8 +441,7 @@ class FullExpertPool:
         first_binding, *remaining_bindings = self.bindings
         self.static_policy = getattr(first_binding, "static_policy", None)
         self.owners = [None, None]
-        prefetch = self.static_policy is None or self.static_policy.options.prefetch_enabled
-        if prefetch and first_binding.device.type == "npu":
+        if self.prefetch_enabled and first_binding.device.type == "npu":
             self.load_stream = torch.npu.Stream(device=first_binding.device)
         if self.static_policy is not None:
             self.static_policy.initialize_pool(self)
@@ -833,7 +837,9 @@ def initialize_expert_offload(runner: NPUModelRunner) -> None:
     """Attach the manager and account for the shared pool after native loading."""
     expert_offload_manager = ExpertOffloadManager()
     memory_allocated_before = torch.npu.memory_allocated(runner.device)
-    expert_offload_manager.full_pool.wrap_prefetch = runner.ascend_config.expert_offload_config.wrap_prefetch
+    options = runner.ascend_config.expert_offload_config
+    expert_offload_manager.full_pool.prefetch_enabled = options.prefetch_enabled
+    expert_offload_manager.full_pool.wrap_prefetch = options.wrap_prefetch
     try:
         expert_offload_manager.initialize(runner.model)
         expert_offload_manager.initialize_dspark_expert_pool(runner)

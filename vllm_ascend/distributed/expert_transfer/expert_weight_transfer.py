@@ -22,16 +22,6 @@ def copy_physical(dst, src, nbytes: int, direction: int, *, src_offset=0) -> Non
         raise RuntimeError(f"expert copy failed: ACL error {error}")
 
 
-def verify_physical(expected, target, offset, scratch):
-    """Compare the native bytes with a bounded, reusable D2H buffer at load time."""
-    for start in range(0, target.numel(), scratch.numel()):
-        count = min(scratch.numel(), target.numel() - start)
-        host = scratch[:count]
-        copy_physical(host, expected, count, ACL_MEMCPY_DEVICE_TO_HOST, src_offset=offset + start)
-        if not host.equal(target[start : start + count]):
-            raise RuntimeError(f"expert split failed byte verification at offset {offset + start}")
-
-
 def submit_acl(records, stream) -> None:
     """Enqueue a coalesced native batch. The owning pool fences any partial failure."""
     import acl  # type: ignore[import-not-found]

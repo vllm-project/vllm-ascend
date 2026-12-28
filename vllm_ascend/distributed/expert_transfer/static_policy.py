@@ -11,7 +11,6 @@ from vllm_ascend.ascend_forward_context import use_cann_megamoe
 from vllm_ascend.models.host_offload import _ACTIVE_HOST_OFFLOAD_OWNERS, register_host_offload_owner
 from vllm_ascend.quantization.quant_type import QuantType
 
-from .expert_offload_config import validate_expert_offload_layer
 from .expert_offload_manager import FullExpertPool, HostExpertStore, MXFPExpertAdapter
 from .expert_offload_method import ExpertOffloadMoEMethod
 from .expert_offload_utils import ExpertWeightView
@@ -19,7 +18,6 @@ from .expert_weight_transfer import TorchExpertTransfer, submit_acl
 from .memfabric import MemfabricPool
 from .vmm import VMMExpertStorage
 
-VERIFY_CHUNK_BYTES = 16 << 20
 WEIGHT_NAMES = {
     QuantType.NONE: ("w13_weight", "w2_weight"),
     QuantType.W4A4MXFP: MXFPExpertAdapter.tensor_names,
@@ -51,9 +49,6 @@ class StaticLayerBinding:
         self.num_experts = moe_config.num_local_experts
         self.num_static = policy.options.num_device_experts
         self.num_rotating = self.num_experts - self.num_static
-        policy.num_rotating = self.num_rotating
-        if policy._reuse is not None:
-            raise RuntimeError("cannot register a layer after memfabric staging is bound")
         # The native loader remaps global ids, so redirect through the global id of row (local - S).
         local_ids = [int(layer._map_global_expert_id_to_local_expert_id(i)) for i in range(moe_config.num_experts)]
         inverse = {local: i for i, local in enumerate(local_ids) if local >= 0}
@@ -63,7 +58,7 @@ class StaticLayerBinding:
             if self.moe_instance_id not in policy._staging_modules:
                 raise RuntimeError("static expert weights cannot be reloaded in place")
             if policy.memfabric and policy._reuse is None:
-                policy.bind_staging()
+                policy._reuse = policy.memfabric.bind_staging(policy._staging_modules)
             local = local_ids[expert_id] if 0 <= expert_id < len(local_ids) else -1
             if local >= self.num_static:
                 param = getattr(policy._staging_modules[self.moe_instance_id], names[id(param)])
@@ -107,12 +102,8 @@ class StaticLayerBinding:
         policy = self.static_policy
         index = self.moe_instance_id
         staging = policy._staging_modules.pop(index)
-        if policy.memfabric and policy._reuse is None:
-            raise RuntimeError("memfabric staging must be bound before loading the checkpoint")
         self.host_store = HostExpertStore(layer, WEIGHT_NAMES[self.quant_type])
-        for key in ("activation", "activation_situ_beta", "activation_situ_linear_beta"):
-            if hasattr(layer, key):
-                setattr(staging, key, getattr(layer, key))
+        staging.activation = layer.activation
         prepare = self.native.process_weights_after_loading
         if policy.mega_mode:
             if not use_cann_megamoe(get_current_vllm_config()):
@@ -127,9 +118,7 @@ class StaticLayerBinding:
             self.host_store.names += ("w13_scale_bias", "w2_scale_bias")
         torch.npu.current_stream().synchronize()  # Finish NZ conversions before D2H.
         reuse = policy._reuse.pop(index) if policy.memfabric else None
-        resident = self.host_store.prepare_suffix(
-            layer, staging, self.num_static, reuse=reuse, scratch=policy._verify_scratch
-        )
+        resident = self.host_store.prepare_suffix(layer, staging, self.num_static, reuse=reuse)
         del staging
         self.device = next(iter(resident.values())).device
         policy.storage = policy.storage or VMMExpertStorage(self.device)
@@ -146,9 +135,12 @@ class StaticLayerBinding:
 
         pool = self.pool
         tensors, _ = pool.load_layer(self)
-        slot = pool.owners.index(self)
-        torch.npu.current_stream(self.device).wait_event(self.static_policy.slot_states[slot].copy_done)
+        state = self.static_policy.slot_states[pool.owners.index(self)]
+        torch.npu.current_stream(self.device).wait_event(state.copy_done)
         if self.static_policy.mega_mode:
+            # Bound outstanding MegaMoE workspaces to two slots. Wait for the previous
+            # reader of this slot on the host while its next H2D runs asynchronously.
+            state.slot_free.synchronize()
             tensors = {**tensors, **{name + "_list": [value] for name, value in tensors.items()}}
         view = ExpertWeightView(layer, tensors)
         view.ascend_expert_map = getattr(layer, "ascend_expert_map", None)
@@ -160,17 +152,14 @@ class StaticExpertPolicy:
 
     def __init__(self, ascend_config):
         self.options = cfg = ascend_config.expert_offload_config
-        self.mega_mode = bool(ascend_config.enable_fused_mc2)
+        # A5 mode 1 uses regular weights. Only mode 2 with CANN available selects MegaMoE.
+        self.mega_mode = bool(ascend_config.enable_fused_mc2 and ascend_config._megamoe_supported)
         self.bindings: list[StaticLayerBinding] = []
         self.storage: VMMExpertStorage | None = None
         self._staging_modules: dict[int, torch.nn.Module] = {}
-        self._reuse = self._verify_scratch = None
-        self.memfabric = MemfabricPool(cfg.memfabric_pool_size_gb) if cfg.host_allocator == "memfabric" else None
-        self.transfer = self.memfabric if cfg.transfer_backend == "memfabric" else None
-        if cfg.verify_split and not self.memfabric:
-            self._verify_scratch = torch.empty(VERIFY_CHUNK_BYTES, dtype=torch.uint8, device="cpu", pin_memory=True)
+        self._reuse = None
+        self.memfabric = MemfabricPool() if cfg.prefill_host_allocator == "memfabric" else None
         self.slot_states = []
-        self.num_rotating = 0
 
     @classmethod
     def for_current_load(cls, ascend_config):
@@ -193,7 +182,8 @@ class StaticExpertPolicy:
         def select(*args, **kwargs):
             moe_config = layer.moe_config
             count = moe_config.num_local_experts
-            validate_expert_offload_layer(self.options, count, moe_config.experts_per_token)
+            if self.options.num_device_experts >= count:
+                raise ValueError("prefill offload requires num_device_experts < local_num_experts")
             if moe_config.has_bias or getattr(moe_config, "deepgemm_mega_moe", False):
                 raise ValueError("static expert offload requires unbiased GMM or CANN MegaMoE")
             stack.callback(setattr, moe_config, "num_local_experts", count)
@@ -212,7 +202,7 @@ class StaticExpertPolicy:
                 del layer._replace_quant_method
                 layer._replace_quant_method(native)
                 del layer.quant_method
-            layer.quant_method = ExpertOffloadMoEMethod(native, layer.moe_config, self.options)
+            layer.quant_method = ExpertOffloadMoEMethod(native, layer.moe_config, prefill=True)
             layer._expert_offload_binding = StaticLayerBinding(self, layer, native)
 
         if layer.quant_config is None:
@@ -220,16 +210,7 @@ class StaticExpertPolicy:
         else:
             attach(layer.quant_method)
 
-    def bind_staging(self):
-        if self.memfabric is None or self._reuse is not None:
-            return
-        if self.options.verify_split:
-            self._verify_scratch = self.memfabric.allocate(VERIFY_CHUNK_BYTES)
-        self._reuse = self.memfabric.bind_staging(self._staging_modules, self.num_rotating)
-
     def initialize_pool(self, pool):
-        self._verify_scratch = None
-        pool.wrap_prefetch = self.options.wrap_prefetch
         pool.bindings.sort(key=lambda b: b.moe_instance_id)
         if pool.bindings != self.bindings:
             raise ValueError("missing or duplicate expert layer in the static pool")
@@ -239,7 +220,7 @@ class StaticExpertPolicy:
             for weights in binding.weights:
                 plan = TorchExpertTransfer._copy_parameters(binding.host_store, weights, host, None, ())
                 if self.memfabric:
-                    plan = self.memfabric.prepare(plan, binding.device, sparse=self.transfer is not None)
+                    plan = self.memfabric.prepare(plan, binding.device)
                 binding.plans.append(plan)
         # Fence initial NZ casts and sparse-copy descriptors.
         for _ in pool.owners:
@@ -253,8 +234,8 @@ class StaticExpertPolicy:
         try:
             with torch.npu.stream(upload):
                 upload.wait_event(state.slot_free)
-                if self.transfer:
-                    self.transfer.submit(binding.plans[slot], binding.device)
+                if self.memfabric:
+                    self.memfabric.submit(binding.plans[slot], binding.device)
                 else:
                     submit_acl(binding.plans[slot], upload)
                 state.copy_done.record(upload)
@@ -264,7 +245,7 @@ class StaticExpertPolicy:
 
     def close_host_offload(self) -> None:
         self._staging_modules.clear()
-        self._verify_scratch = self._reuse = None
+        self._reuse = None
         for binding in self.bindings:
             binding.plans.clear()
             binding.weights = ()
@@ -274,5 +255,3 @@ class StaticExpertPolicy:
         self.slot_states.clear()
         if self.storage:
             self.storage.close()
-        if self.memfabric:
-            self.memfabric.close()

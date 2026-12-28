@@ -35,11 +35,7 @@ from vllm.utils.math_utils import cdiv
 from vllm_ascend.config_utils import config
 from vllm_ascend.device.device_config import get_ascend_device_type, is_950
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
-from vllm_ascend.distributed.expert_transfer.expert_offload_config import (
-    validate_expert_offload_config,
-    validate_offload_options,
-    validate_static_execution,
-)
+from vllm_ascend.distributed.expert_transfer.expert_offload_config import validate_expert_offload_config
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -733,20 +729,14 @@ class ExpertOffloadConfig:
     # Protected positions include the anchor; suffix experts may be zero.
     protected_positions: int | None = None
     suffix_experts: int | None = None
-    # Speculatively refill the two buffers at the end of a prefill forward.
-    wrap_prefetch: bool = False
-    residency_policy: Literal["dynamic", "static"] = "dynamic"
-    host_allocator: Literal["torch", "memfabric"] = "torch"
-    transfer_backend: Literal["acl", "memfabric"] = "acl"
-    memfabric_pool_size_gb: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    prefill_host_allocator: Literal["torch", "memfabric"] = "torch"
     prefetch_enabled: bool = True
-    verify_split: bool = False
+    wrap_prefetch: bool = True
 
     @model_validator(mode="after")
     def _validate_capacity(self):
         if self.enabled and self.num_device_experts is None:
             raise ValueError("expert_offload_config.num_device_experts is required when enabled")
-        validate_offload_options(self)
         return self
 
 
@@ -1021,6 +1011,7 @@ class AscendConfig:
     num_head_replica: int = 1
 
     # ---- private derived state (init=False) ----
+    _prefill_expert_offload: bool = dataclasses.field(default=False, init=False, repr=False)
     _megamoe_supported: bool = dataclasses.field(default=False, init=False, repr=False)
     _sparse_li_c8_layer_ids: set[int] = dataclasses.field(default_factory=set, init=False, repr=False)
     _sparse_li_c8_layer_names: set[str] = dataclasses.field(default_factory=set, init=False, repr=False)
@@ -1350,8 +1341,12 @@ class AscendConfig:
             # Keep the derived flags until the mode-3 hardware and model checks have run.
             self._megamoe_supported = False
             self.megamoe_shared_expert_fusion = False
-        if self.expert_offload_config.enabled and self.expert_offload_config.residency_policy == "static":
-            validate_static_execution(vc, fused_mc2=self.enable_fused_mc2, megamoe_supported=self._megamoe_supported)
+        if (
+            self._prefill_expert_offload
+            and self.enable_fused_mc2
+            and (self.megamoe_shared_expert_fusion or (not self._megamoe_supported and not is_950()))
+        ):
+            raise ValueError("prefill expert offload does not support dispatch_ffn_combine or shared-expert fusion")
         if is_breakable_cudagraph_enabled(vc.compilation_config):
             # Breakable skips model compilation. The worker only compiles static kernels
             # during graph warmup when enable_npugraph_ex is False.

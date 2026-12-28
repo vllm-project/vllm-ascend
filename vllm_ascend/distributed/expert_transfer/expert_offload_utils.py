@@ -93,7 +93,7 @@ def expert_offload_weights(layer, ascend_config):
         yield
         return
 
-    if expert_offload_config.residency_policy == "static":
+    if getattr(ascend_config, "_prefill_expert_offload", False):
         from .static_policy import StaticExpertPolicy
 
         with StaticExpertPolicy.for_current_load(ascend_config).resident_rows(layer):
@@ -106,7 +106,7 @@ def expert_offload_weights(layer, ascend_config):
     from .expert_offload_manager import LayerOffloadBinding
     from .expert_offload_method import ExpertOffloadMoEMethod
 
-    layer.quant_method = ExpertOffloadMoEMethod(layer.quant_method, layer.moe_config, expert_offload_config)
+    layer.quant_method = ExpertOffloadMoEMethod(layer.quant_method, layer.moe_config)
     layer._expert_offload_binding = LayerOffloadBinding(layer, layer.quant_method.quant_method, expert_offload_config)
 
 
