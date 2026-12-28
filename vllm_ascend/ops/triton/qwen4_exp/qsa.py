@@ -39,7 +39,7 @@ _INDEXER_LARGE_TILE_ROWS = 32
 _INDEXER_LARGE_TILE_THRESHOLD = 1024
 
 
-@triton.jit
+@triton.jit(do_not_specialize=("num_requests",))
 def _pack_qsa_group_indices_kernel(
     block_indices_ptr,
     query_positions_ptr,
@@ -144,7 +144,7 @@ def _store_qsa_rows_kernel(
         tl.store(cache_ptr + base_cache + h * stride_cache_head, values, mask=mask)
 
 
-@triton.jit(do_not_specialize=("stride_compressed_slots",))
+@triton.jit(do_not_specialize=("stride_compressed_slots", "num_requests"))
 def _compress_qsa_groups_kernel(
     raw_keys_ptr,
     raw_positions_ptr,
@@ -856,7 +856,7 @@ def qsa_compress_groups_with_ratio(
     return None if fuse_norm_store else (pooled, first_positions)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=("num_requests",))
 def _pack_qsa_group_indices_and_store_kv_kernel(
     block_indices_ptr,
     query_positions_ptr,
@@ -977,7 +977,7 @@ def _pack_qsa_group_indices_and_store_kv_kernel(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=("num_requests",))
 def _compress_qsa_groups_norm_mrope_store_kernel(
     raw_keys_ptr,
     raw_positions_ptr,
