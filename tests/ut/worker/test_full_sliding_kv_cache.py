@@ -258,6 +258,18 @@ def _make_fake_fa3_backend():
             )
 
         @classmethod
+        def get_name(cls):
+            return "ASCEND_FA3"
+
+        @classmethod
+        def get_supported_kernel_block_sizes(cls, kv_cache_spec=None):
+            return AscendAttentionBackend.get_supported_kernel_block_sizes(kv_cache_spec)
+
+        @classmethod
+        def get_supported_kernel_block_sizes_for_layers(cls, kv_cache_spec=None, layer_names=None):
+            return AscendAttentionBackend.get_supported_kernel_block_sizes_for_layers(kv_cache_spec, layer_names)
+
+        @classmethod
         def full_cls_name(cls):
             return ("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend")
 
@@ -320,14 +332,46 @@ def test_gemma4_uses_unified_kv_cache_and_keeps_blocks_isolated(
     else:
         assert full_k.shape == (8, 1, 2, 512)
         assert sliding_k.shape == (16, 1, 2, 256)
-    full_k.zero_()
-    full_v.zero_()
-    full_k[0].fill_(3.0)
-    full_v[0].fill_(7.0)
-    assert torch.all(full_k[0] == 3.0)
-    assert torch.all(full_v[0] == 7.0)
-    assert torch.count_nonzero(full_k[1:]) == 0
-    assert torch.count_nonzero(full_v[1:]) == 0
+
+    # Verify concrete block strides and K/V byte offsets within each physical page.
+    elem_bytes = full_k.element_size()
+    full_page_bytes = cache.kv_cache_groups[0].kv_cache_spec.page_size_bytes
+    sliding_page_bytes = cache.kv_cache_groups[1].kv_cache_spec.page_size_bytes
+    assert full_k.stride(0) * elem_bytes == full_page_bytes
+    assert full_v.stride(0) * elem_bytes == full_page_bytes
+    assert (full_v.storage_offset() - full_k.storage_offset()) * elem_bytes == full_page_bytes // 2
+    assert sliding_k.stride(0) * elem_bytes == sliding_page_bytes // 2
+    assert sliding_v.stride(0) * elem_bytes == sliding_page_bytes // 2
+    assert (sliding_v.storage_offset() - sliding_k.storage_offset()) * elem_bytes == sliding_page_bytes // 4
+
+    # Groups overlay slot 0 while distinct layers in the same group advance by layer_stride.
+    first, second = cache.kv_cache_groups[0].layer_names
+    assert caches[first][0].data_ptr() == caches[sliding_layer_name][0].data_ptr()
+    assert caches[second][0].data_ptr() - caches[first][0].data_ptr() == cache.kv_cache_tensors[0].layer_stride
+
+    # Each group owns a distinct manager block ID in the shared pool. Writing live
+    # blocks across all six groups must not clobber any other group's K or V data.
+    for k_cache, v_cache in caches.values():
+        k_cache.zero_()
+        v_cache.zero_()
+    for group_id, group in enumerate(cache.kv_cache_groups):
+        ratio = group.kv_cache_spec.block_size // 2
+        start = group_id * ratio
+        end = start + ratio
+        for slot, name in enumerate(group.layer_names):
+            k_cache, v_cache = caches[name]
+            k_cache[start:end].fill_(10 * group_id + slot + 1)
+            v_cache[start:end].fill_(-10 * group_id - slot - 1)
+    for group_id, group in enumerate(cache.kv_cache_groups):
+        ratio = group.kv_cache_spec.block_size // 2
+        start = group_id * ratio
+        end = start + ratio
+        for slot, name in enumerate(group.layer_names):
+            k_cache, v_cache = caches[name]
+            assert torch.all(k_cache[start:end] == 10 * group_id + slot + 1)
+            assert torch.all(v_cache[start:end] == -10 * group_id - slot - 1)
+            assert torch.count_nonzero(k_cache[-ratio:]) == 0
+            assert torch.count_nonzero(v_cache[-ratio:]) == 0
 
 
 def test_gemma4_unified_kv_cache_rejects_blhnc_layout(monkeypatch):

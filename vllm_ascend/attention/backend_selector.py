@@ -240,7 +240,7 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
     if _uses_gemma4_fa3(config, selector):
         # Gemma 4 only uses bidirectional mm_prefix masks on SWA layers, not 512-dim full attention,
         # even when older vLLM releases propagate is_mm_prefix_lm onto every Attention layer.
-        return (
+        if (
             config.cache_config.cache_dtype in ("auto", "float16", "bfloat16")
             and getattr(getattr(config, "attention_config", None), "hisparse_config", None) is None
             and _validate_fa3_common_constraints(config, selector, allow_mm_prefix=True)
@@ -249,6 +249,11 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
                 allow_local_draft=False,
                 allow_pipeline_parallel=config.speculative_config is None,
             )
+        ):
+            return True
+        raise ValueError(
+            "A2/A3 Gemma 4 512-dim full attention requires flash_attn_npu_3 (FA3) with FP16/BF16 KV cache "
+            "and supported attention/parallelism settings."
         )
     spec = config.speculative_config
     if spec is None or spec.draft_model_config is None:
@@ -295,19 +300,10 @@ def _uses_gemma4_fa3(config, selector) -> bool:
     """Select FA3 for A2/A3 Gemma 4 512-dim global attention layers."""
     if FlashAttentionNpu3Model.GEMMA4 not in get_current_hardware_profile().flash_attn_npu_3_models:
         return False
-    # Matches device.utils.FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE without importing torch_npu.
     if getattr(selector, "head_size", None) != 512:
         return False
-    model_config = config.model_config
-    hf_config = getattr(model_config, "hf_config", None)
-    hf_text_config = getattr(model_config, "hf_text_config", None)
-    text_config = getattr(hf_config, "text_config", None)
-    model_types = (
-        getattr(hf_config, "model_type", None),
-        getattr(hf_text_config, "model_type", None),
-        getattr(text_config, "model_type", None),
-    )
-    return any(model_type in {"gemma4", "gemma4_text", "gemma4_mtp"} for model_type in model_types)
+    hf_text_config = getattr(config.model_config, "hf_text_config", None)
+    return getattr(hf_text_config, "model_type", None) in {"gemma4", "gemma4_text", "gemma4_mtp"}
 
 
 def _uses_step5_fa3(config) -> bool:

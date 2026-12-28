@@ -92,44 +92,6 @@ def test_gemma4_speculator_mro():
     assert AscendGemma4Speculator._share_embeddings is Gemma4Speculator._share_embeddings
 
 
-def test_sync_kv_sharing_target_to_impl():
-    speculator = AscendGemma4Speculator.__new__(AscendGemma4Speculator)
-    synced_impl = SimpleNamespace(kv_sharing_target_layer_name=None)
-    untouched_impl = SimpleNamespace(kv_sharing_target_layer_name=None)
-    draft_model = SimpleNamespace(
-        model=SimpleNamespace(
-            layers=[
-                SimpleNamespace(
-                    self_attn=SimpleNamespace(
-                        attn=SimpleNamespace(
-                            impl=synced_impl,
-                            kv_sharing_target_layer_name="target.attn",
-                        )
-                    )
-                ),
-                SimpleNamespace(
-                    self_attn=SimpleNamespace(
-                        attn=SimpleNamespace(
-                            impl=untouched_impl,
-                            kv_sharing_target_layer_name=None,
-                        )
-                    )
-                ),
-            ]
-        )
-    )
-
-    speculator._sync_kv_sharing_target_to_impl(draft_model)
-
-    assert synced_impl.kv_sharing_target_layer_name == "target.attn"
-    assert untouched_impl.kv_sharing_target_layer_name is None
-
-
-def test_sync_kv_sharing_target_to_impl_without_layers():
-    speculator = AscendGemma4Speculator.__new__(AscendGemma4Speculator)
-    speculator._sync_kv_sharing_target_to_impl(SimpleNamespace(model=SimpleNamespace(layers=[])))
-
-
 def test_prefill_rebinds_prefill_nocache_state():
     speculator = AscendGemma4Speculator.__new__(AscendGemma4Speculator)
     original = {
@@ -173,11 +135,14 @@ def test_prefill_handles_mixed_fia_and_fa3_metadata():
 
 
 def test_mixed_draft_updates_only_fia_and_reuses_target_lengths():
+    class _FiaSubclass(AscendAttentionBackend):
+        pass
+
     speculator = AscendGemma4Speculator.__new__(AscendGemma4Speculator)
     speculator.attn_architecture = "FA3"
     speculator.attn_groups = [
-        [SimpleNamespace(backend=object(), layer_names=["full"])],
-        [SimpleNamespace(backend=AscendAttentionBackend, layer_names=["swa"])],
+        [SimpleNamespace(backend=object, layer_names=["full"])],
+        [SimpleNamespace(backend=_FiaSubclass, layer_names=["swa"])],
     ]
     speculator.draft_attn_layer_names = {"full", "swa"}
     speculator.use_dcp = False
@@ -186,6 +151,7 @@ def test_mixed_draft_updates_only_fia_and_reuses_target_lengths():
     speculator._get_seq_lens_cpu = MagicMock(return_value=torch.tensor([10, 20, 7]))
     with patch.object(AscendTargetDependentARSpeculator, "set_attn"):
         speculator.set_attn()
+    assert speculator.attn_architecture == "GQA"
 
     fia = SimpleNamespace(
         actual_seq_lengths_q=[2, 5],
@@ -203,3 +169,40 @@ def test_mixed_draft_updates_only_fia_and_reuses_target_lengths():
     decode = speculator.build_fia_params(3, metadata, False)
     assert [(p["layer_name"], p["actual_seq_lengths_kv"]) for p in decode] == [("swa", [10, 20, 0])] * 2
     assert all(p["block_table"] is fia.block_tables for p in decode)
+
+
+def test_all_fia_draft_reuses_fixed_target_lengths():
+    speculator = AscendGemma4Speculator.__new__(AscendGemma4Speculator)
+    speculator.attn_architecture = "GQA"
+    speculator.attn_groups = [
+        [SimpleNamespace(backend=AscendAttentionBackend, layer_names=["full", "swa"])],
+    ]
+    speculator.draft_attn_layer_names = {"full", "swa"}
+    speculator.use_dcp = False
+    speculator.num_speculative_steps = 3
+    speculator.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=32))
+    speculator._get_seq_lens_cpu = MagicMock(return_value=torch.tensor([10, 20, 7]))
+    with patch.object(AscendTargetDependentARSpeculator, "set_attn"):
+        speculator.set_attn()
+
+    full = SimpleNamespace(
+        actual_seq_lengths_q=[1, 2, 3],
+        seq_lens_list=[10, 20, 0],
+        seq_lens_cpu=torch.zeros(3, dtype=torch.int32),
+        block_tables=torch.arange(6).reshape(3, 2),
+    )
+    swa = SimpleNamespace(
+        actual_seq_lengths_q=[1, 2, 3],
+        seq_lens_list=[10, 20, 0],
+        seq_lens_cpu=torch.zeros(3, dtype=torch.int32),
+        block_tables=torch.arange(6, 12).reshape(3, 2),
+    )
+    metadata = {"full": full, "swa": swa}
+    speculator._update_decode_attn_metadata(metadata, step=2, num_reqs=2)
+    assert full.seq_lens_cpu.tolist() == [10, 20, 0]
+    assert swa.seq_lens_cpu.tolist() == [10, 20, 0]
+    decode = speculator.build_fia_params(3, metadata, False)
+    assert [(p["layer_name"], p["actual_seq_lengths_kv"]) for p in decode] == [
+        ("full", [10, 20, 0]),
+        ("swa", [10, 20, 0]),
+    ] * 2

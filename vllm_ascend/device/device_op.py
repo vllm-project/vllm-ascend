@@ -25,7 +25,6 @@ import torch.nn.functional as F
 import torch_npu
 from vllm.triton_utils import HAS_TRITON
 
-from vllm_ascend.device import utils as device_utils
 from vllm_ascend.device.hardware_profile import (
     DeviceAdaptorFamily,
     HardwareCapability,
@@ -486,58 +485,6 @@ class BaseDeviceAdaptor:
             value_cache=value_cache,
             slot_mapping=slot_mapping.contiguous(),
             cache_mode="Norm",
-        )
-
-    @classmethod
-    def npu_fused_infer_attention_score(
-        cls,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        attn_metadata: Any,
-        *,
-        key_cache: torch.Tensor | None,
-        value_cache: torch.Tensor | None,
-        current_key: torch.Tensor,
-        current_value: torch.Tensor,
-        num_heads: int,
-        num_key_value_heads: int,
-        head_size: int,
-        scale: float,
-        is_prefill_no_cache: bool,
-        **kwargs,
-    ):
-        # TODO: Remove this fallback when A2/A3 FIA TND supports Gemma4's
-        # 512-dim global attention heads. The FIA path slices/replaces
-        # query/key/value before this wrapper, so large-head prefill fallback
-        # must use the original current-token K/V.
-        if head_size == device_utils.FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE:
-            return device_utils.npu_large_head_prefill_attention(
-                query,
-                current_key,
-                current_value,
-                attn_metadata,
-                key_cache=key_cache,
-                value_cache=value_cache,
-                num_heads=num_heads,
-                num_kv_heads=num_key_value_heads,
-                head_size=head_size,
-                scale=scale,
-                is_prefill_no_cache=is_prefill_no_cache,
-            )
-
-        if kwargs.get("block_table") is None:
-            key = key.contiguous()
-            value = value.contiguous()
-
-        return torch_npu.npu_fused_infer_attention_score(
-            query=query,
-            key=key,
-            value=value,
-            num_key_value_heads=num_key_value_heads,
-            num_heads=num_heads,
-            scale=scale,
-            **kwargs,
         )
 
     @staticmethod
@@ -1634,39 +1581,6 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             key_cache = key_cache.permute(0, 2, 1, 3)
             value_cache = value_cache.permute(0, 2, 1, 3)
         super().reshape_and_cache(key, value, key_cache, value_cache, slot_mapping)
-
-    @classmethod
-    def npu_fused_infer_attention_score(
-        cls,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        attn_metadata: Any,
-        *,
-        key_cache: torch.Tensor | None,
-        value_cache: torch.Tensor | None,
-        current_key: torch.Tensor,
-        current_value: torch.Tensor,
-        num_heads: int,
-        num_key_value_heads: int,
-        head_size: int,
-        scale: float,
-        is_prefill_no_cache: bool,
-        **kwargs,
-    ):
-        if kwargs.get("block_table") is None:
-            key = key.contiguous()
-            value = value.contiguous()
-
-        return torch_npu.npu_fused_infer_attention_score(
-            query=query,
-            key=key,
-            value=value,
-            num_key_value_heads=num_key_value_heads,
-            num_heads=num_heads,
-            scale=scale,
-            **kwargs,
-        )
 
     @staticmethod
     def npu_moe_init_routing(
