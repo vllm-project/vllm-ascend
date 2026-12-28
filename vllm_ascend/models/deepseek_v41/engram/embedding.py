@@ -45,6 +45,7 @@ from .local_shared_vmm import (
     local_vmm_available,
 )
 from .npu import (
+    SCALE_GROUP,
     HostUvaBuffer,
     HostUvaBufferCleanupError,
     SharedUvaBuffer,
@@ -831,6 +832,46 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
             indices, dp_shared_memory=self._shared_group is not None or self._offload_pool is not None
         )
         return self.embed_gathered(gathered, num_tokens)
+
+    def can_stage_shared_rows(self) -> bool:
+        """Only stage complete, unsharded MXFP8 tables."""
+        return (
+            self.dp_size == self.tp_size == 1
+            and self.head_start == self.vocab_start_idx == 0
+            and self.part_n_hash_cols == self.n_hash_cols
+            and self.block_size == SCALE_GROUP
+            and self.storage_dtype == torch.float8_e4m3fn
+            and isinstance(self._codes_uva, SharedUvaBuffer)
+            and isinstance(self._scales_uva, SharedUvaBuffer)
+            and self._shared_group is not None
+            and self._shared_group.world_size > 1
+        )
+
+    def stage_shared_rows(self, cpu_ids: torch.Tensor, out: torch.Tensor) -> None:
+        """Batch random host reads and transfer only selected bytes to the NPU."""
+        assert isinstance(self._codes_uva, SharedUvaBuffer) and self._codes_uva.tensor is not None
+        assert isinstance(self._scales_uva, SharedUvaBuffer) and self._scales_uva.tensor is not None
+        codes = self._codes_uva.tensor.view(torch.uint8)
+        scales = self._scales_uva.tensor
+        idx = cpu_ids.reshape(-1).long()
+        invalid = (idx < 0) | (idx >= self.vocab_end_idx)
+        safe = idx.masked_fill(invalid, 0)
+
+        def select(rows: torch.Tensor) -> torch.Tensor:
+            host = torch.empty((safe.numel(), rows.shape[1]), dtype=torch.uint8, device="cpu", pin_memory=True)
+            return torch.index_select(rows, 0, safe, out=host)
+
+        data = select(codes)
+        groups = select(scales)
+        if invalid.any():
+            data[invalid] = 0
+            groups[invalid] = 127  # E8M0 encoding of 1.0
+        weight = data.to(out.device, non_blocking=True).view(self.storage_dtype)
+        scale = groups.to(out.device, non_blocking=True)
+        dense = torch.arange(safe.numel(), device=out.device, dtype=torch.int32).view(cpu_ids.shape)
+        gather_dequantize_engram_int8(
+            weight, scale, dense, self.dim, local_heads=self.n_hash_cols, output=out.view(-1, self.dim)
+        )
 
     def lookup(self, indices: torch.Tensor, out: torch.Tensor, background: bool = False, *, cpu_ids=None) -> None:
         """Look up this shard's heads into ``[tokens, padded_heads, dim]`` bf16.
