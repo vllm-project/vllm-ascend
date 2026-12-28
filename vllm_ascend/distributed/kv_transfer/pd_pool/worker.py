@@ -32,6 +32,14 @@ class PoolPDWorker:
                 max_workers=1, thread_name_prefix="pool-pd-rx", initializer=io.backend.set_device
             )
 
+    @staticmethod
+    def _private_draft_digest(request):
+        # Only P knows the sampled proof token when it writes the tail.
+        # Bind every private draft object to that particular handoff.
+        if not request.handoff_id:
+            raise ValueError("Private Pool PD draft objects require a handoff ID")
+        return f"{request.prompt_digest}_{request.handoff_id}"
+
     def _plans(self, request, *, tail_only, writing, keys_only=False):
         plans = []
 
@@ -92,7 +100,7 @@ class PoolPDWorker:
                     if draft:
                         digest = draft_block_digest(request.block_hashes, hash_index, request.draft_key_suffixes)
                         if digest is None:
-                            digest = f"pd_mtp_{end}_{request.prompt_digest}"
+                            digest = f"pd_mtp_{end}_{self._private_draft_digest(request)}"
                         elif tail_only:
                             # Ordinary prefix publication owns reusable draft blocks.
                             continue
@@ -119,13 +127,12 @@ class PoolPDWorker:
                     raise ValueError("PD tail has no allocated block")
                 if unhashed is not None and blocks[complete] not in unhashed:
                     raise ValueError("PD tail requires a private destination block")
+                digest = self._private_draft_digest(request) if draft else request.prompt_digest
                 if keys_only:
-                    add_keys(layout, layout.object_keys(layout.partial_digest(request.prompt_digest, remainder)))
+                    add_keys(layout, layout.object_keys(layout.partial_digest(digest, remainder)))
                 else:
                     plans.extend(
-                        layout.partial_objects(
-                            complete * layout.chunk_size, blocks[complete], request.prompt_digest, remainder
-                        )
+                        layout.partial_objects(complete * layout.chunk_size, blocks[complete], digest, remainder)
                     )
         return tuple(plans)
 

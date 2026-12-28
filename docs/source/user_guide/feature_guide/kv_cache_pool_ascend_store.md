@@ -20,6 +20,9 @@ KV Cache supports the following three external storage backends, choose the stor
 
 ### MTP prefix hashes
 
+Pool PD with MTP uses handoff-specific keys for private draft pages. Upgrade
+both peers together. A peer using an older MTP handoff protocol will be rejected.
+
 With automatic prefix caching, a draft model can require tokens after a block to
 identify its KV. If the model needs one such token, two prompts that first differ
 immediately after a block cannot reuse that block. The same rule applies to

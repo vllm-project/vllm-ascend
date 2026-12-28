@@ -746,3 +746,23 @@ def test_private_decode_release(retention, sample, release_method, hybrid):
     getattr(coordinator, release_method)(request)
     assert len(request.block_hashes) == 2
     assert query() == ([False, verified] if hybrid else [verified])
+
+
+def test_retried_import_keeps_private_tail_through_release():
+    from vllm_ascend.distributed.kv_transfer.utils.utils import remote_prefix_tokens
+    from vllm_ascend.patch.platform.patch_kv_cache_coordinator import _release_request
+
+    request = SimpleNamespace(
+        prompt_token_ids=list(range(130)),
+        block_hashes=[b"a", b"b"],
+        kv_transfer_params={"remote_hash_lookahead": 2},
+        num_computed_tokens=258,
+        num_in_flight_tokens=0,
+    )
+    assert remote_prefix_tokens(request, 129, 0, 128, 2) == 0
+    assert remote_prefix_tokens(request, 129, 128, 128, 2) == 1
+    assert _verified_prefix(request, 256, 2, 128) == 128
+    assert _release_request(request, 2, 128).block_hashes == [b"a"]
+    request.num_in_flight_tokens = 129
+    assert _verified_prefix(request, 256, 2, 128) == 0
+    assert request.block_hashes == [b"a", b"b"]
