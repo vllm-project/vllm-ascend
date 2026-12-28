@@ -208,7 +208,7 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
     MODEL_PATH="/models/Hy4-Flash-FP8"
     export VLLM_HOST_IP="${PREFILL_HOST_IP}"
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
-    export HCCL_IF_BASE_PORT=$((48600 + 100 * $4))
+    export HCCL_IF_BASE_PORT=$((48600 + 100 * ${4:-0}))
     export ASCEND_ENABLE_USE_FABRIC_MEM=1
     export MF_CONFIG_STORE_PORT_START=42000 MF_CONFIG_STORE_PORT_END=43000
     export MF_DEVICE_URMA_ENABLE_UBOE=1
@@ -305,7 +305,7 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
     MODEL_PATH="/models/Hy4-Flash-FP8"
     export VLLM_HOST_IP="${DECODE_HOST_IP}"
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-    export HCCL_IF_BASE_PORT=$((47600 + 100 * $4))
+    export HCCL_IF_BASE_PORT=$((47600 + 100 * ${4:-0}))
     export ASCEND_ENABLE_USE_FABRIC_MEM=1
     export MF_CONFIG_STORE_PORT_START=42000 MF_CONFIG_STORE_PORT_END=43000
     export MF_DEVICE_URMA_ENABLE_UBOE=1

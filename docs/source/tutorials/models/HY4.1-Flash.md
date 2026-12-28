@@ -241,7 +241,7 @@ Select the hardware tab and follow the steps in order. Run the commands inside t
     MODEL_PATH="/models/Hy4.1-Flash"
     export VLLM_HOST_IP="${PREFILL_HOST_IP}"
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
-    export HCCL_IF_BASE_PORT=$((48600 + 100 * $4))
+    export HCCL_IF_BASE_PORT=$((48600 + 100 * ${4:-0}))
     source ./env.sh
 
     exec vllm serve "$MODEL_PATH" \
@@ -335,7 +335,7 @@ Select the hardware tab and follow the steps in order. Run the commands inside t
     MODEL_PATH="/models/Hy4.1-Flash"
     export VLLM_HOST_IP="${DECODE_HOST_IP}"
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-    export HCCL_IF_BASE_PORT=$((47600 + 100 * $4))
+    export HCCL_IF_BASE_PORT=$((47600 + 100 * ${4:-0}))
     source ./env.sh
 
     exec vllm serve "$MODEL_PATH" \
