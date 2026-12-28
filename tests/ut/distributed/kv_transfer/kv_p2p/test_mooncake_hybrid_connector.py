@@ -731,7 +731,7 @@ class TestMooncakeHybridConnectorRegistration(unittest.TestCase):
                 )
                 with patch(
                     f"{module}.get_ascend_config",
-                    return_value=types.SimpleNamespace(enable_kv_nz=False, enable_transpose_kv_cache_by_block=False),
+                    return_value=types.SimpleNamespace(enable_transpose_kv_cache_by_block=False),
                 ):
                     thread._transfer_kv_cache(request)
                 for actual, wanted in zip(local_caches, expected):
