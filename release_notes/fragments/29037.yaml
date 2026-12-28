@@ -1,0 +1,8 @@
+pr: 29037
+entries:
+  - category: performance
+    text: >-
+      Qwen3.6-35B-A3B with INT8 QFA and a BF16 DSpark draft can use fewer
+      KV cache blocks for the same sliding window. With LBHNC and 4096-token
+      target blocks, set `dspark_swa_block_size` to `2048` in
+      `--additional-config` to opt in.
