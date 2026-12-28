@@ -1162,3 +1162,14 @@ def test_foreign_role_preserves_prefill_affinity():
     first = scheduler._pick_server(role, 100.0, kv_cache=True, affinity_key="conversation")
     second = scheduler._pick_server(role, 1.0, kv_cache=True, affinity_key="conversation")
     assert second["key"] == first["key"]
+
+
+def test_releasing_more_decoder_load_than_tracked_clamps_active_tokens():
+    """A decoder load released twice must not leave a negative balance behind."""
+    scheduler = make_scheduler()
+    decoder = scheduler.pick_decoder(100.0)
+
+    scheduler.release_decoder(decoder["key"], 100.0)
+    scheduler.release_decoder(decoder["key"], 100.0)
+
+    assert scheduler.decoders[decoder["key"]].active_tokens == 0.0
