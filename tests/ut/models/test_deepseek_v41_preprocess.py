@@ -44,7 +44,10 @@ def test_indexer_qw_selection(monkeypatch, case):
     module = SimpleNamespace(indexer_prologue_qw=kernel) if case == "mxfp8" else None
     monkeypatch.setitem(sys.modules, "ops.indexer_prologue_qw_vllm", module)
 
-    vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=16384))
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=16384),
+        cache_config=SimpleNamespace(cache_dtype="auto"),
+    )
     layer = indexer.DeepseekV41Indexer(config, False, vllm_config, "indexer", 4, main_q_projection=main_q)
     assert layer.fused_prologue_qw is (kernel if case == "mxfp8" else None)
 
@@ -158,9 +161,6 @@ def test_preprocess_equivalence_and_stream_dependencies(
                 cache[slot[0], slot[1]].copy_(value)
 
     class A5Backend:
-        # _packed_cache_ready() keys off this marker to recognise a packed ABI.
-        uses_a5_packed_cache = True
-
         @staticmethod
         def write_attention_cache(cache, slots, values, *, kind):
             assert kind == "win"

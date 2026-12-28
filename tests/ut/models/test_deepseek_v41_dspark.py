@@ -484,11 +484,8 @@ def test_v41_draft_context_store_routes_packed_a5_cache_to_device_writer():
     cache = torch.empty(3, 128, 1, 8)
     writer = MagicMock()
     attn = SimpleNamespace(
-        # The A5 marker is what _store_standard_swa_kv keys off before it
-        # routes through the device writer; without it the call falls back to
-        # the scatter path this test is not exercising.
-        packed_cache_ops=SimpleNamespace(uses_a5_packed_cache=True, write_attention_cache=writer),
-        dsa_attn=SimpleNamespace(swa_cache_layer=SimpleNamespace(block_size=128, kv_cache=[cache])),
+        packed_cache_ops=SimpleNamespace(write_attention_cache=writer),
+        dsa_attn=SimpleNamespace(swa_cache_layer=SimpleNamespace(block_size=128, kv_cache=cache)),
     )
     slots = torch.tensor([129, -1, 258])
     values = torch.randn(3, 1, 8)
@@ -602,6 +599,7 @@ def test_draft_main_proj_keeps_modelslim_quant_contract(monkeypatch, checkpoint_
         parallel_config=SimpleNamespace(use_sequence_parallel_moe=False),
         model_config=SimpleNamespace(dtype=torch.float16),
         quant_config=quant_config,
+        cache_config=SimpleNamespace(cache_dtype="auto"),
     )
     module = deepseek_v41_dspark_module
 

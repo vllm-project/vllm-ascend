@@ -116,10 +116,8 @@ def uses_int8_packed_cache(cache_dtype: str | None = None) -> bool:
     )
 
 
-# A3 INT8 packed SWA caches cover pure SWA (ratio 0) and the CSA ratios 1/2.
-# C4 (ratio 4) keeps the FP4/bf16 overlap compressor and must stay out of it.
+# Pure SWA (0) and CSA (1/2); C4 (4) stays on its FP4/bf16 compressor.
 INT8_PACKED_RATIOS = (0, 1, 2)
-# Ratios that own a compressed KV side; only these feed cmp_* operator inputs.
 CSA_RATIOS = (1, 2)
 
 
@@ -197,7 +195,7 @@ def make_mla_cache_spec(*, block_size, head_size, compress_ratio, use_flashmla=F
         if use_flashmla:
             head_size = FLASHMLA_LONG_BYTES
             scale_dtype = torch.uint8
-    elif uses_int8_packed_cache(cache_dtype) and compress_ratio in (1, 2):
+    elif uses_int8_packed_cache(cache_dtype) and compress_ratio in CSA_RATIOS:
         if head_size != MLA_HEAD_DIM:
             raise ValueError(f"INT8 CSA requires head size {MLA_HEAD_DIM}, got {head_size}")
         head_size = INT8_KV_RECORD_BYTES

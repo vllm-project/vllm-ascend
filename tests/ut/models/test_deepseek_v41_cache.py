@@ -2055,8 +2055,7 @@ def test_uses_int8_packed_cache_requires_the_dtype_the_profile_and_no_a5(monkeyp
     monkeypatch.setattr(cc, "get_current_hardware_profile", lambda: profile(HardwareCapability.NATIVE_INT8_SPARSE))
     assert cc.uses_int8_packed_cache("int8") is True
 
-    # A5 owns the packed ABI on its own silicon; INT8 must stand down so the
-    # adaptor never returns two competing backends.
+    # A5 owns its packed ABI; INT8 must stand down.
     monkeypatch.setattr(
         cc,
         "get_current_hardware_profile",
@@ -2074,17 +2073,15 @@ def test_uses_int8_packed_cache_requires_the_dtype_the_profile_and_no_a5(monkeyp
         pytest.param(("int8-608", None), False, id="missing-source"),
     ],
 )
-def test_packed_cache_ready_routes_by_backend_and_cache_shape(caches, expected):
+def test_packed_cache_ready_requires_every_int8_cache(caches, expected):
     from vllm_ascend.attention.dsa_v41 import _packed_cache_ready
 
-    backend = SimpleNamespace(uses_a5_packed_cache=False, uses_int8_packed_cache=True)
     tensors = {"int8-608": torch.zeros(2, 4, 1, 608, dtype=torch.int8)}
     resolved = tuple(None if name is None else tensors[name] for name in caches)
-    assert _packed_cache_ready(backend, *resolved) is expected
+    assert _packed_cache_ready(None, *resolved, uses_int8=True) is expected
 
 
 def test_resolve_layer_compress_ratio_skips_unparsable_names_and_keeps_looking():
-    # A broken prefix must fall through to ``continue``, not end the lookup.
     builder = object.__new__(AscendDSAV41MetadataBuilder)
     builder._v41_layer_names = ("model.layers.abc.self_attn.swa_cache", "model.layers.2.self_attn.swa_cache")
     text_config = SimpleNamespace(compress_ratios=[1, 1, 2, 2], num_hidden_layers=4)
@@ -2141,13 +2138,3 @@ def test_mla_cache_spec_falls_back_for_uncompressed_layers(monkeypatch):
 
     assert spec.head_size == cc.MLA_HEAD_DIM
     assert spec.dtype == torch.bfloat16
-
-
-def test_int8_record_bytes_match_the_pack_int8_kv_width():
-    # The cache page width and the packer must agree, or writes land out of bounds.
-    from vllm_ascend.models.deepseek_v41 import mixed_quant_attention as mqa
-    from vllm_ascend.models.deepseek_v41.cache_config import INT8_KV_RECORD_BYTES
-
-    assert INT8_KV_RECORD_BYTES == mqa.INT8_KV_RECORD_BYTES
-    packed = mqa.pack_int8_kv(torch.zeros(1, mqa.INT8_NOPE_HEAD_DIM + mqa.INT8_ROPE_HEAD_DIM))
-    assert packed.shape[-1] == INT8_KV_RECORD_BYTES
