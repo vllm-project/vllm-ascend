@@ -1,0 +1,4 @@
+pr: 29085
+entries:
+  - category: feature
+    text: GLM MLA DSpark drafts now honor per-layer sliding windows and their configured causality. Drafts without layer types keep bidirectional full attention.
