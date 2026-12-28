@@ -18,32 +18,26 @@ from vllm.distributed.utils import StatelessProcessGroup
 from vllm.distributed.weight_transfer import m2n_common
 from vllm.distributed.weight_transfer.base import ParamMeta, Shard, WeightSource
 from vllm.distributed.weight_transfer.factory import WeightTransferEngineFactory, WeightTransferTrainerFactory
-from vllm.distributed.weight_transfer.m2n_common import M2NLayout, M2NMesh, M2NParamMeta
+from vllm.distributed.weight_transfer.m2n_common import M2NAgreementRejected, M2NLayout, M2NMesh, M2NParamMeta
+from vllm.distributed.weight_transfer.m2n_layout import M2NDestination
 
 from vllm_ascend.distributed.device_communicators.pyhccl import HcclSendRecvType, PyHcclCommunicator
 from vllm_ascend.distributed.device_communicators.pyhccl_wrapper import HCCLLibrary, hcclDataTypeEnum
+from vllm_ascend.distributed.weight_transfer import hccl_m2n_engine, register_engine
+from vllm_ascend.distributed.weight_transfer.hccl_m2n_engine import (
+    HCCLM2NTrainerInitInfo,
+    HCCLM2NTrainerWeightTransferEngine,
+    HCCLM2NWeightTransferEngine,
+    M2NWeightTransferUpdateInfo,
+    _TransferSession,
+    _validate_hccl_transfer_plan,
+)
 from vllm_ascend.distributed.weight_transfer.hccl_m2n_transport import (
     TransferPiece,
     plan_rank_transfers,
     transfer_parameter,
 )
-
-HAS_M2N_ROUTES = hasattr(m2n_common, "build_m2n_transfer_routes")
-requires_m2n_routes = pytest.mark.skipif(not HAS_M2N_ROUTES, reason="requires vLLM M2N transfer routes")
-
-if HAS_M2N_ROUTES:
-    from vllm.distributed.weight_transfer.m2n_common import M2NAgreementRejected
-    from vllm.distributed.weight_transfer.m2n_layout import M2NDestination
-
-    from vllm_ascend.distributed.weight_transfer import hccl_m2n_engine, register_engine
-    from vllm_ascend.distributed.weight_transfer.hccl_m2n_engine import (
-        HCCLM2NTrainerInitInfo,
-        HCCLM2NTrainerWeightTransferEngine,
-        HCCLM2NWeightTransferEngine,
-        M2NWeightTransferUpdateInfo,
-        _TransferSession,
-        _validate_hccl_transfer_plan,
-    )
+from vllm_ascend.utils import vllm_version_is
 
 
 class _MemoryP2P:
@@ -111,8 +105,7 @@ def _patch_fake_npu(monkeypatch):
         ),
         raising=False,
     )
-    if HAS_M2N_ROUTES:
-        monkeypatch.setattr(hccl_m2n_engine, "_require_nd", Mock())
+    monkeypatch.setattr(hccl_m2n_engine, "_require_nd", Mock())
 
 
 class _MemoryStore:
@@ -409,7 +402,7 @@ def _make_worker_engine(
     allow_direct=True,
 ):
     worker = HCCLM2NWeightTransferEngine(
-        Mock(),
+        Mock(allow_partial_updates=False),
         SimpleNamespace(parallel_config=Mock(), model_config=Mock()),
         torch.device("cpu"),
         model if model is not None else Mock(),
@@ -433,7 +426,6 @@ def _run_concurrent(*callables):
         return [future.result(timeout=10) for future in futures]
 
 
-@requires_m2n_routes
 def test_mixed_peer_strategies_rejected_before_transfer():
     store = _MemoryStore()
     groups = [StatelessProcessGroup(rank=r, world_size=2, store=store) for r in range(2)]
@@ -453,7 +445,6 @@ def test_mixed_peer_strategies_rejected_before_transfer():
     group.batch_send_recv.assert_not_called()
 
 
-@requires_m2n_routes
 def test_session_rejects_runtime_error_before_hccl(monkeypatch):
     group = StatelessProcessGroup(rank=0, world_size=1, store=_MemoryStore())
     native_group = Mock()
@@ -463,7 +454,6 @@ def test_session_rejects_runtime_error_before_hccl(monkeypatch):
     native_group.assert_not_called()
 
 
-@requires_m2n_routes
 def test_communicator_failure_rejected_on_all_ranks(monkeypatch):
     store = _MemoryStore()
     comm = Mock(available=True, disabled=False)
@@ -502,7 +492,6 @@ class _LocalSource(WeightSource):
         raise AssertionError("HCCL M2N must send local shards")
 
 
-@requires_m2n_routes
 @pytest.mark.parametrize("failures", [0, 1, 2])
 def test_two_update_rounds_reconstruct_latest_weight(monkeypatch, failures):
     from vllm.model_executor.model_loader import reload
@@ -564,10 +553,10 @@ def test_two_update_rounds_reconstruct_latest_weight(monkeypatch, failures):
         torch.testing.assert_close(loaded["weight"], tensor)
         tensor.add_(100)
     assert start.call_args_list == [call(worker.model)] * (2 + failures)
-    assert finish.call_args_list == [call(worker.model, worker.model_config, worker.device)] * (2 + failures)
+    kwargs = {} if vllm_version_is("0.36.0") else {"allow_partial": False}
+    assert finish.call_args_list == [call(worker.model, worker.model_config, worker.device, **kwargs)] * (2 + failures)
 
 
-@requires_m2n_routes
 def test_failed_trainer_session_cannot_send_again():
     client = Mock()
     client.start_weight_update.side_effect = RuntimeError("update failed")
@@ -582,7 +571,6 @@ def test_failed_trainer_session_cannot_send_again():
     client.start_weight_update.assert_called_once()
 
 
-@requires_m2n_routes
 def test_registered_worker_and_trainer_dispatch(monkeypatch):
     monkeypatch.setattr(WeightTransferEngineFactory, "_registry", {})
     monkeypatch.setattr(WeightTransferTrainerFactory, "_registry", {})
@@ -593,7 +581,6 @@ def test_registered_worker_and_trainer_dispatch(monkeypatch):
     )
 
 
-@requires_m2n_routes
 def test_validate_hccl_transfer_plan_allows_more_than_16_source_shards():
     src_layout = M2NLayout(M2NMesh((1, 32), 0), (-1, 0))
     dst_mesh = M2NMesh((1, 1), 32)
@@ -601,7 +588,6 @@ def test_validate_hccl_transfer_plan_allows_more_than_16_source_shards():
     _validate_hccl_transfer_plan([meta], dst_mesh, [None])
 
 
-@requires_m2n_routes
 def test_shutdown_resets_failed_state_for_reinit():
     group = Mock()
     trainer = HCCLM2NTrainerWeightTransferEngine(client=Mock(), source=Mock(), is_sender=True)
@@ -625,7 +611,6 @@ def test_shutdown_resets_failed_state_for_reinit():
     worker_group.close.assert_called_once()
 
 
-@requires_m2n_routes
 def test_receive_weights_supports_chunked_subset_updates(monkeypatch):
     _patch_fake_npu(monkeypatch)
     src = M2NLayout(M2NMesh((1, 1), 0), None)
@@ -662,7 +647,6 @@ def test_receive_weights_supports_chunked_subset_updates(monkeypatch):
     assert worker._next_parameter_index == 2
 
 
-@requires_m2n_routes
 def test_shared_load_plan_direct_staged_fallback_and_mark_loaded(monkeypatch):
     _patch_fake_npu(monkeypatch)
 
@@ -761,7 +745,6 @@ def test_shared_load_plan_direct_staged_fallback_and_mark_loaded(monkeypatch):
     assert worker._metadata_group is None
 
 
-@requires_m2n_routes
 def test_shared_load_plan_layerwise_falls_back_to_loader(monkeypatch):
     plan_loads_mock = Mock()
     monkeypatch.setattr(hccl_m2n_engine, "plan_loads", plan_loads_mock)
@@ -793,7 +776,6 @@ def test_shared_load_plan_layerwise_falls_back_to_loader(monkeypatch):
     assert w_session.plan_agreed is True
 
 
-@requires_m2n_routes
 def test_finish_drain_failure_blocks_replay(monkeypatch):
     _patch_fake_npu(monkeypatch)
     worker = _make_worker_engine(metas=[], session=_TransferSession(Mock(), []))
@@ -805,7 +787,6 @@ def test_finish_drain_failure_blocks_replay(monkeypatch):
         worker.start_weight_update()
 
 
-@requires_m2n_routes
 def test_last_fallback_must_be_consumed(monkeypatch):
     _patch_fake_npu(monkeypatch)
     meta = M2NParamMeta("weight", torch.float32, (2, 2), M2NLayout(M2NMesh((1, 1), 0), None))
@@ -820,7 +801,6 @@ def test_last_fallback_must_be_consumed(monkeypatch):
     assert worker._next_parameter_index == 0
 
 
-@requires_m2n_routes
 def test_finish_rejects_incomplete_update(monkeypatch):
     _patch_fake_npu(monkeypatch)
     meta = M2NParamMeta("weight", torch.float32, (2, 2), M2NLayout(M2NMesh((1, 1), 0), None))
@@ -831,7 +811,6 @@ def test_finish_rejects_incomplete_update(monkeypatch):
     assert worker._next_parameter_index == 0
 
 
-@requires_m2n_routes
 def test_agreement_rejected_shuts_down_cleanly_for_reinit(monkeypatch):
     _patch_fake_npu(monkeypatch)
     group = Mock()
@@ -849,7 +828,6 @@ def test_agreement_rejected_shuts_down_cleanly_for_reinit(monkeypatch):
     assert worker._handle is None and worker._failed is False
 
 
-@requires_m2n_routes
 def test_transfer_session_drains_keepalive_before_empty_sync_and_on_error(monkeypatch):
     _patch_fake_npu(monkeypatch)
     p0 = plan_rank_transfers((2, 2), M2NLayout(M2NMesh((1, 1), 0), None), M2NLayout(M2NMesh((1, 1), 1), None), rank=1)

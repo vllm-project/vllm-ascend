@@ -12,6 +12,45 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
+from vllm.distributed.weight_transfer.m2n_common import (
+    DESTINATION_SHARD_AXIS,
+    REPLICATE,
+    REPLICATED,
+    M2NAgreementRejected,
+    M2NLayout,
+    M2NMesh,
+    M2NParamMeta,
+    M2NTransferRoute,
+    M2NWireParam,
+    Placements,
+    agree_destination_placements,
+    build_m2n_transfer_routes,
+    check_complete_plan_agreement,
+    check_runtime_ready_agreement,
+    check_source_plan_agreement,
+    check_transferable,
+    expected_local_shape,
+    resolve_layout,
+    source_plan_digest,
+    validate_layout,
+)
+from vllm.distributed.weight_transfer.m2n_common import (
+    SUPPORTED_DTYPES as UPSTREAM_SUPPORTED_DTYPES,
+)
+from vllm.distributed.weight_transfer.m2n_engine import (
+    M2NWeightTransferEngine,
+    M2NWeightTransferInitInfo,
+    M2NWeightTransferUpdateInfo,
+)
+from vllm.distributed.weight_transfer.m2n_layout import M2NDestination, accepted_placements, plan_destination
+from vllm.distributed.weight_transfer.m2n_trainer import M2NTrainerInitInfo, M2NTrainerWeightTransferEngine
+from vllm.distributed.weight_transfer.nccl_common import (
+    NCCLWeightTransferInitInfo,
+    stateless_init_metadata_group,
+    worker_init_metadata_group,
+)
+from vllm.model_executor.model_loader.reload import plan_loads
+from vllm.model_executor.model_loader.reload.direct import direct_reload_active, mark_loaded
 
 from vllm_ascend.distributed.device_communicators.pyhccl import PyHcclCommunicator
 from vllm_ascend.distributed.device_communicators.pyhccl_wrapper import HCCLLibrary, hcclDataTypeEnum
@@ -20,51 +59,7 @@ from vllm_ascend.distributed.weight_transfer.hccl_m2n_transport import (
     plan_rank_transfers,
     transfer_parameter,
 )
-
-try:
-    from vllm.distributed.weight_transfer.m2n_common import (
-        DESTINATION_SHARD_AXIS,
-        REPLICATE,
-        REPLICATED,
-        M2NAgreementRejected,
-        M2NLayout,
-        M2NMesh,
-        M2NParamMeta,
-        M2NTransferRoute,
-        M2NWireParam,
-        Placements,
-        agree_destination_placements,
-        build_m2n_transfer_routes,
-        check_complete_plan_agreement,
-        check_runtime_ready_agreement,
-        check_source_plan_agreement,
-        check_transferable,
-        expected_local_shape,
-        resolve_layout,
-        source_plan_digest,
-        validate_layout,
-    )
-    from vllm.distributed.weight_transfer.m2n_common import (
-        SUPPORTED_DTYPES as UPSTREAM_SUPPORTED_DTYPES,
-    )
-    from vllm.distributed.weight_transfer.m2n_engine import (
-        M2NWeightTransferEngine,
-        M2NWeightTransferInitInfo,
-        M2NWeightTransferUpdateInfo,
-    )
-    from vllm.distributed.weight_transfer.m2n_layout import M2NDestination, accepted_placements, plan_destination
-    from vllm.distributed.weight_transfer.m2n_trainer import M2NTrainerInitInfo, M2NTrainerWeightTransferEngine
-    from vllm.distributed.weight_transfer.nccl_common import (
-        NCCLWeightTransferInitInfo,
-        stateless_init_metadata_group,
-        worker_init_metadata_group,
-    )
-    from vllm.model_executor.model_loader.reload import plan_loads
-    from vllm.model_executor.model_loader.reload.direct import direct_reload_active, mark_loaded
-except ImportError as exc:
-    raise ImportError(
-        "hccl_m2n requires vLLM with M2N transfer routes and destination agreement (e.g. vLLM commit 9d86a6a3)."
-    ) from exc
+from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
     from vllm.distributed.utils import StatelessProcessGroup
@@ -389,9 +384,10 @@ class HCCLM2NTrainerWeightTransferEngine(M2NTrainerWeightTransferEngine):
         worker_init = None
         session = None
         reservation = init_info.listen_socket
-        pause = ExitStack()
+        pause = None if vllm_version_is("0.36.0") else ExitStack()
         try:
-            pause.enter_context(self._pause_for_init())
+            if pause is not None:
+                pause.enter_context(self._pause_for_init())
             if self.is_sender:
                 executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hccl-m2n-init")
                 worker_init = executor.submit(
@@ -411,7 +407,10 @@ class HCCLM2NTrainerWeightTransferEngine(M2NTrainerWeightTransferEngine):
             self._dst_mesh = dst_mesh
             self._source_digest = digest
             session = _open_session(metadata_group, None, resolve_current_device=True)
-            self._sync_trainer_init_outcome(metadata_group, worker_init, pause)
+            if pause is None:
+                self._sync_trainer_init_outcome(metadata_group, worker_init)
+            else:
+                self._sync_trainer_init_outcome(metadata_group, worker_init, pause)
         except BaseException:
             if session is not None:
                 with suppress(Exception):
@@ -423,7 +422,8 @@ class HCCLM2NTrainerWeightTransferEngine(M2NTrainerWeightTransferEngine):
             if reservation is not None:
                 reservation.close()
                 init_info.listen_socket = None
-            pause.close()
+            if pause is not None:
+                pause.close()
 
         assert session is not None
         self._metadata_group = metadata_group
