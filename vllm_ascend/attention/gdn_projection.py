@@ -25,6 +25,7 @@ class PackedGDNInputProjection(nn.Module):
         self.ba_width = ba_width
         # Preserve the validated resident configuration on a fresh model load.
         self.use_direct_linear = True
+        self.force_nd = False
         self.register_buffer("weight", None, persistent=False)
 
     @torch.no_grad()
@@ -32,7 +33,8 @@ class PackedGDNInputProjection(nn.Module):
         # Materialize logical ND before concatenating: the checkpoint linears
         # may have independently converted their private storage to FRACTAL_NZ.
         sources = [torch_npu.npu_format_cast(w, 2) for w in (qkvz, ba)]
-        packed = maybe_trans_nz(torch.cat(sources, dim=0).contiguous())
+        packed = torch.cat(sources, dim=0).contiguous()
+        packed = torch_npu.npu_format_cast(packed, 2) if self.force_nd else maybe_trans_nz(packed)
         if self.weight is None:
             self.weight = packed
         else:
@@ -58,7 +60,7 @@ class PackedGDNInputProjection(nn.Module):
         return output.split((self.qkvz_width, self.ba_width), dim=-1)
 
 
-def prepare_packed_gdn_projection(layer: nn.Module) -> None:
+def prepare_packed_gdn_projection(layer: nn.Module, *, force_nd: bool = False) -> None:
     """Pack eligible BF16 local shards after both original load hooks finish."""
     if not getattr(layer, "use_packed_gdn", False) or getattr(layer, "gqa_interleaved_layout", False):
         raise ValueError("Fused GDN input projection requires the noninterleaved packed GDN path")
@@ -83,4 +85,5 @@ def prepare_packed_gdn_projection(layer: nn.Module) -> None:
         raise ValueError("Unexpected BF16 local GDN shard layout; refusing to combine projections")
     if not hasattr(layer, "packed_input_projection"):
         layer.packed_input_projection = PackedGDNInputProjection(local_qkvz, local_ba)
+    layer.packed_input_projection.force_nd = force_nd
     layer.packed_input_projection.refresh(qw, bw)
