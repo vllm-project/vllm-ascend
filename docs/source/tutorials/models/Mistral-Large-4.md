@@ -474,10 +474,10 @@ Follow [Using AISBench](../../developer_guide/evaluation/using_ais_bench.md) to 
 
 The [original Ascend validation](https://github.com/vllm-project/vllm-ascend/pull/21014) reported the following results for the ModelSlim W8A8C8 checkpoint.
 
-| Benchmark | Hardware | ModelSlim W8A8C8 (MXFP8) |
-| --- | --- | ---: |
-| GPQA | 950DT products | 88.89% |
-| MMMU-Pro (standard, 10 choices per question) | 950DT products | 77.34% |
+| Benchmark | Hardware | ModelSlim W8A8C8 (MXFP8) | generation_kwargs |
+| --- | --- | ---: | --- |
+| GPQA | 950DT products | 88.89% | `temperature=1, top_p=0.95, reasoning_effort=medium, max_tokens=96000` |
+| MMMU-Pro (standard, 10 choices per question) | 950DT products | 77.34% | `temperature=1, top_p=0.95, reasoning_effort=medium, max_tokens=131072` |
 
 ## 8 Performance Evaluation
 
