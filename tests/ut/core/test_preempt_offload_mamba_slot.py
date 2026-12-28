@@ -1,0 +1,347 @@
+#
+# Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# This file is a part of the vllm-ascend project.
+#
+"""Regression tests for Mamba state slot restoration during preempt offload (#28867)."""
+import time
+from types import SimpleNamespace
+
+import pytest
+from vllm.v1.outputs import DraftTokenIds
+from vllm.v1.request import RequestStatus
+
+import tests.ut.core.test_mamba_split_scheduler as split
+from tests.ut.distributed.kv_transfer.kv_connector_utils import (
+    create_model_runner_output,
+    create_request,
+)
+from tests.ut.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload import (
+    test_preempt_offload_connector as po,
+)
+from vllm_ascend.core.recompute_scheduler import (
+    AsyncRecomputeScheduler,
+    RecomputeScheduler,
+)
+
+
+def _out(reqs, toks_list):
+    res = create_model_runner_output(reqs)
+    res.sampled_token_ids = [list(t) for t in toks_list]
+    return res
+
+
+def _group_block_size(group) -> int:
+    bs = getattr(group, "block_size", None)
+    if bs is not None:
+        return bs
+    return group.kv_cache_spec.block_size
+
+
+def _set_group_block_size(group, block_size: int) -> None:
+    if hasattr(group, "block_size"):
+        group.block_size = block_size
+    else:
+        group.kv_cache_spec.block_size = block_size
+
+
+def _make_hybrid_sched(monkeypatch, tmp_path, cls, num_blocks=128, k=3):
+    orig_spec = split.LegacyMambaSpec
+    orig_kv_cfg = split.KVCacheConfig
+
+    def spec(**kw):
+        kw.update(block_size=128, num_speculative_blocks=k)
+        return orig_spec(**kw)
+
+    def kv_cfg(**kw):
+        kw["num_blocks"] = num_blocks
+        return orig_kv_cfg(**kw)
+
+    def make(**kw):
+        kw["block_size"] = 128
+        return cls(**kw)
+
+    if hasattr(cls, "_mamba_block_aligned_split"):
+        make._mamba_block_aligned_split = cls._mamba_block_aligned_split
+    monkeypatch.setattr(split, "LegacyMambaSpec", spec)
+    monkeypatch.setattr(split, "KVCacheConfig", kv_cfg)
+    sched = split._make_scheduler(
+        monkeypatch,
+        tmp_path,
+        make,
+        has_mamba=True,
+        cache_mode="none",
+        budget=128,
+        role="kv_consumer",
+        speculative_method="mtp",
+        num_speculative_tokens=k,
+    )
+    sched.connector.has_pending_block_frees.return_value = False
+    return sched
+
+
+def _install_capturing_hook(sched):
+    seen = []
+
+    def hook(
+        request,
+        block_ids,
+        num_computed_tokens,
+        *,
+        mamba_accepted_tokens=None,
+        num_inflight_spec_tokens=None,
+    ):
+        seen.append(
+            {
+                "req_id": request.request_id,
+                "num_computed_tokens": num_computed_tokens,
+                "placeholders": request.num_output_placeholders,
+                "mamba_blocks": list(block_ids[1]),
+                "mamba_accepted_tokens": mamba_accepted_tokens,
+                "num_inflight_spec_tokens": num_inflight_spec_tokens,
+            }
+        )
+        return True
+
+    sched.connector.update_state_before_preempt = hook
+    return seen
+
+
+def _run_restore(rec, num_tokens, *, mamba_block_size=None, has_conv=True, with_attn=False):
+    ps = po._make_ready_mamba_scheduler()
+    st = ps._preempted_req_states["req-1"]
+    st.num_computed_tokens = rec["num_computed_tokens"]
+    st.mamba_accepted_tokens = rec["mamba_accepted_tokens"]
+    st.num_inflight_spec_tokens = rec["num_inflight_spec_tokens"]
+    if mamba_block_size is not None:
+        _set_group_block_size(ps.cpu_kv_cache_config.kv_cache_groups[0], mamba_block_size)
+    ps._group_has_mamba_conv = [has_conv]
+    if with_attn:
+        attn_spec = SimpleNamespace(block_size=16, dcp_sharded=False)
+        mamba_group = ps.cpu_kv_cache_config.kv_cache_groups[0]
+        ps.cpu_kv_cache_config.kv_cache_groups = [
+            SimpleNamespace(kv_cache_spec=attn_spec, block_size=16),
+            mamba_group,
+        ]
+        ps._group_is_mamba = [False, True]
+        ps._group_has_mamba_conv = [False, has_conv]
+        ps._group_is_sliding_window = [False, False]
+        st.cpu_block_ids = ([201, 202], list(st.cpu_block_ids[0]))
+        ps._gpu_block_pool.blocks[51] = SimpleNamespace(block_id=51)
+        ps._gpu_block_pool.blocks[52] = SimpleNamespace(block_id=52)
+        gpu_groups = ([51, 52], [50, 51, 52, 53])
+    else:
+        gpu_groups = ([50, 51, 52, 53],)
+
+    ok = ps._prepare_preempt_load_after_alloc(
+        SimpleNamespace(request_id="req-1", num_tokens=num_tokens),
+        gpu_groups,
+        num_external_tokens=rec["num_computed_tokens"],
+    )
+    assert ok
+    conv = [
+        (x.cpu_block_id, x.gpu_block_id, x.source_offset)
+        for x in (st.load_mamba_conv_meta or [])
+    ]
+    size = _group_block_size(ps.cpu_kv_cache_config.kv_cache_groups[-1])
+    return st.load_transfer_meta.cpu_block_ids, st.load_transfer_meta.gpu_block_ids, conv, size
+
+
+@pytest.mark.parametrize("timing", ["sync_done", "async_inflight", "async_done"])
+@pytest.mark.parametrize("accepted", range(4))
+def test_matrix_0_to_3_all_timings(monkeypatch, tmp_path, timing, accepted):
+    cls = RecomputeScheduler if timing == "sync_done" else AsyncRecomputeScheduler
+    sched = _make_hybrid_sched(monkeypatch, tmp_path, cls)
+    seen = _install_capturing_hook(sched)
+
+    req = create_request(1, num_tokens=20, block_size=16)
+    rid = req.request_id
+    sched.add_request(req)
+    o1 = sched.schedule()
+    sched.update_from_output(o1, _out([req], [[1000]]))
+
+    drafts = [1001, 1002, 1003]
+    sched.update_draft_token_ids(DraftTokenIds([rid], [drafts.copy()]))
+    o2 = sched.schedule()
+    sampled = drafts[:accepted] + [1009]
+    if timing == "async_inflight":
+        sched._preempt_or_recompute(req, time.monotonic())
+        sched.update_from_output(o2, _out([req], [sampled]))
+    else:
+        sched.update_from_output(o2, _out([req], [sampled]))
+        sched._preempt_or_recompute(req, time.monotonic())
+
+    assert len(seen) == 1
+    cpu_ids, gpu_ids, conv, size = _run_restore(seen[0], req.num_tokens)
+    expected_shift = min(accepted, (req.num_tokens - 1) % size)
+    assert (cpu_ids, gpu_ids, conv) == ([101 + accepted], [50], [(101, 50, expected_shift)])
+
+
+@pytest.mark.parametrize("timing", ["sync_done", "async_inflight", "async_done"])
+@pytest.mark.parametrize("num_drafts,accepted", [(0, 0), (1, 0), (1, 1), (2, 1), (2, 2)])
+def test_partial_and_zero_drafts(monkeypatch, tmp_path, timing, num_drafts, accepted):
+    cls = RecomputeScheduler if timing == "sync_done" else AsyncRecomputeScheduler
+    sched = _make_hybrid_sched(monkeypatch, tmp_path, cls, k=3)
+    seen = _install_capturing_hook(sched)
+
+    req = create_request(1, num_tokens=20, block_size=16)
+    rid = req.request_id
+    sched.add_request(req)
+    o1 = sched.schedule()
+    sched.update_from_output(o1, _out([req], [[1000]]))
+
+    drafts = [1001 + i for i in range(num_drafts)]
+    if drafts:
+        sched.update_draft_token_ids(DraftTokenIds([rid], [drafts.copy()]))
+    o2 = sched.schedule()
+    sampled = drafts[:accepted] + [1009]
+    if timing == "async_inflight":
+        sched._preempt_or_recompute(req, time.monotonic())
+        sched.update_from_output(o2, _out([req], [sampled]))
+    else:
+        sched.update_from_output(o2, _out([req], [sampled]))
+        sched._preempt_or_recompute(req, time.monotonic())
+
+    assert len(seen) == 1
+    cpu_ids, gpu_ids, conv, size = _run_restore(seen[0], req.num_tokens)
+    expected_shift = min(accepted, (req.num_tokens - 1) % size)
+    assert (cpu_ids, gpu_ids, conv) == ([101 + accepted], [50], [(101, 50, expected_shift)])
+
+
+@pytest.mark.parametrize("cls", [RecomputeScheduler, AsyncRecomputeScheduler])
+def test_consecutive_rounds_different_acceptance(monkeypatch, tmp_path, cls):
+    sched = _make_hybrid_sched(monkeypatch, tmp_path, cls, k=3)
+    seen = _install_capturing_hook(sched)
+
+    req = create_request(1, num_tokens=20, block_size=16)
+    rid = req.request_id
+    sched.add_request(req)
+    o1 = sched.schedule()
+    sched.update_from_output(o1, _out([req], [[1000]]))
+
+    sched.update_draft_token_ids(DraftTokenIds([rid], [[1001, 1002, 1003]]))
+    o2 = sched.schedule()
+    sched.update_from_output(o2, _out([req], [[1001, 1002, 1009]]))
+
+    sched.update_draft_token_ids(DraftTokenIds([rid], [[1011, 1012, 1013]]))
+    o3 = sched.schedule()
+    sched.update_from_output(o3, _out([req], [[1019]]))
+
+    sched._preempt_or_recompute(req, time.monotonic())
+    assert seen[0]["mamba_accepted_tokens"] == 0
+    cpu_ids, gpu_ids, conv, _ = _run_restore(seen[0], req.num_tokens)
+    assert (cpu_ids, gpu_ids, conv) == ([101], [50], [(101, 50, 0)])
+
+
+@pytest.mark.parametrize(
+    "committed_len,accepted,expected_offset",
+    [
+        (15, 2, 2),
+        (16, 2, 0),
+        (17, 2, 1),
+        (17, 0, 0),
+    ],
+)
+def test_conv_block_boundary(committed_len, accepted, expected_offset):
+    rec = {
+        "num_computed_tokens": committed_len,
+        "mamba_accepted_tokens": accepted,
+        "num_inflight_spec_tokens": None,
+    }
+    cpu_ids, gpu_ids, conv, _ = _run_restore(
+        rec, num_tokens=committed_len + 1, mamba_block_size=16, has_conv=True
+    )
+    assert cpu_ids == [101 + accepted]
+    assert gpu_ids == [50]
+    assert conv == [(101, 50, expected_offset)]
+
+
+def test_ordinary_attention_group_and_no_conv_mamba():
+    rec = {
+        "num_computed_tokens": 22,
+        "mamba_accepted_tokens": 1,
+        "num_inflight_spec_tokens": None,
+    }
+    cpu_ids, gpu_ids, conv, _ = _run_restore(
+        rec, num_tokens=23, mamba_block_size=16, has_conv=False, with_attn=True
+    )
+    assert cpu_ids == [201, 202, 102]
+    assert gpu_ids == [51, 52, 50]
+    assert conv == []
+
+
+def test_cleanup_on_finish_cancel_and_stale_output(monkeypatch, tmp_path):
+    sched = _make_hybrid_sched(monkeypatch, tmp_path, AsyncRecomputeScheduler, k=3)
+    _install_capturing_hook(sched)
+
+    req = create_request(1, num_tokens=20, block_size=16)
+    rid = req.request_id
+    sched.add_request(req)
+    o1 = sched.schedule()
+    sched.update_from_output(o1, _out([req], [[1000]]))
+
+    sched.update_draft_token_ids(DraftTokenIds([rid], [[1001, 1002, 1003]]))
+    o2 = sched.schedule()
+    sched.update_from_output(o2, _out([req], [[1001, 1002, 1009]]))
+    assert sched._last_mamba_accepted_tokens[rid] == 2
+
+    sched.update_draft_token_ids(DraftTokenIds([rid], [[1011, 1012, 1013]]))
+    o3 = sched.schedule()
+    sched._preempt_or_recompute(req, time.monotonic(), drop_stale_output=True)
+    sched.update_from_output(o3, _out([req], [[1019]]))
+    assert sched._last_mamba_accepted_tokens.get(rid) == 2
+
+    monkeypatch.setattr(sched, "_connector_finished", lambda req: (False, None))
+    sched.finish_requests(rid, RequestStatus.FINISHED_ABORTED)
+    assert rid not in sched._last_mamba_accepted_tokens
+    assert rid not in sched._inflight_spec_draft_counts
+
+
+@pytest.mark.parametrize("cls", [RecomputeScheduler, AsyncRecomputeScheduler])
+def test_natural_schedule_preemption_restores_correct_slot(monkeypatch, tmp_path, cls):
+    sched = _make_hybrid_sched(monkeypatch, tmp_path, cls, num_blocks=13, k=3)
+    seen = _install_capturing_hook(sched)
+
+    req_a = create_request(1, num_tokens=25, block_size=16)
+    req_b = create_request(2, num_tokens=20, block_size=16)
+    sched.add_request(req_a)
+    sched.add_request(req_b)
+
+    o1 = sched.schedule()
+    sched.update_from_output(o1, _out([req_a, req_b], [[1000], [2000]]))
+
+    sched.update_draft_token_ids(
+        DraftTokenIds(
+            [req_a.request_id, req_b.request_id],
+            [[1001, 1002, 1003], [2001, 2002, 2003]],
+        )
+    )
+    o2 = sched.schedule()
+    sched.update_from_output(
+        o2, _out([req_a, req_b], [[1001, 1009], [2001, 2002, 2009]])
+    )
+
+    sched.update_draft_token_ids(
+        DraftTokenIds(
+            [req_a.request_id, req_b.request_id],
+            [[1011, 1012, 1013], [2011, 2012, 2013]],
+        )
+    )
+    sched.schedule()
+    assert len(seen) == 1
+    assert seen[0]["req_id"] == req_b.request_id
+    assert seen[0]["mamba_accepted_tokens"] == 2
+    cpu_ids, gpu_ids, conv, size = _run_restore(seen[0], req_b.num_tokens)
+    expected_shift = min(2, (req_b.num_tokens - 1) % size)
+    assert (cpu_ids, gpu_ids, conv) == ([103], [50], [(101, 50, expected_shift)])
