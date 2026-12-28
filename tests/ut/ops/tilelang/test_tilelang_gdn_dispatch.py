@@ -100,55 +100,6 @@ def test_chunked_verify_cache_requirements():
     assert not supports(4, "bfloat16", 4, (stride[0] + 1, *stride[1:]), 0)
 
 
-@pytest.mark.parametrize(
-    "overrides,expected",
-    [
-        ({}, True),
-        ({"hk": 8, "hv": 24, "window": 3}, True),
-        ({"hk": 8, "hv": 32, "window": 2}, True),
-        ({"hk": 16, "hv": 16, "window": 4}, True),
-        ({"hk": 4, "hv": 20}, False),
-        ({"window": 1}, False),
-        ({"bias_dtype": "float32"}, False),
-        ({"threshold": 10.0}, False),
-        ({"vs_strides": (32 * 128, 256, 1)}, False),
-        ({"ids_strides": (2,)}, False),
-    ],
-)
-def test_simd_verify_eligibility(overrides, expected):
-    hk = overrides.get("hk", 16)
-    hv = overrides.get("hv", 32)
-    window = overrides.get("window", 4)
-    base = dict(
-        al_dtype="float32",
-        bias_dtype="bfloat16",
-        off_dtype="int32",
-        ids_dtype="int32",
-        al_strides=(1,),
-        ga_strides=(hv, 1),
-        gb_strides=(hv, 1),
-        bias_strides=(1,),
-        qs_strides=(hk * 128, 128, 1),
-        ks_strides=(hk * 128, 128, 1),
-        vs_strides=(hv * 128, 128, 1),
-        ss_strides=(hv * 16384, 16384, 128, 1),
-        rs_strides=(hv * window * 257, window * 257, 257, 1),
-        off_strides=(1,),
-        ids_strides=(1,),
-        out_strides=(hv * 128, 128, 1),
-        hk=hk,
-        hv=hv,
-        window=window,
-        cube_block_cap=32,
-        normalize=True,
-        scale=128**-0.5,
-        sp_beta=1.0,
-        threshold=20.0,
-    )
-    base.update(overrides)
-    assert verify.can_use_simd_verify(verify.ChunkedVerifyKey(**base)) is expected
-
-
 def test_compact_tiles_fit_unified_buffer():
     tile, ub = compact.compact_geometry(8192, 3, "bfloat16", True)
     assert tile < 8192 and ub <= 128 * 1024 and tile % 256 == 0

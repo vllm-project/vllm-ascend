@@ -23,9 +23,7 @@ from vllm_ascend.ops.tilelang.gdn_recoverssm.commit import (
 from vllm_ascend.ops.tilelang.gdn_recoverssm.compact import CompactJitKernel
 from vllm_ascend.ops.tilelang.gdn_recoverssm.verify import (
     ChunkedVerifyJitKernel,
-    SimdChunkedVerifyJitKernel,
     _default_chunked_kernel,
-    _default_simd_chunked_kernel,
 )
 
 kw = importlib.import_module("vllm_ascend.model_executor.warmup.kernel_warmup")
@@ -72,7 +70,6 @@ def npu_warmup_env(monkeypatch):
     monkeypatch.setattr(pkg, "HAS_TILELANG", True)
     for cls in (
         ChunkedVerifyJitKernel,
-        SimdChunkedVerifyJitKernel,
         PlanJitKernel,
         CompactJitKernel,
         StateCommitJitKernel,
@@ -86,7 +83,6 @@ def npu_warmup_env(monkeypatch):
         finally:
             # Do not leak mocked JIT instances into a later lowering test.
             _default_chunked_kernel.cache_clear()
-            _default_simd_chunked_kernel.cache_clear()
             _default_commit_kernels.cache_clear()
 
 
@@ -96,7 +92,6 @@ def test_chunked_verify_and_dynamic_commit_reuse_warmed_kernels(npu_warmup_env):
         GDNRecoverSSMContract(2, 8, "bfloat16", max_cube_blocks=24, max_vector_blocks=48),
     )
     assert _default_chunked_kernel(0) is not _default_chunked_kernel(1)
-    assert _default_simd_chunked_kernel(0) is not _default_simd_chunked_kernel(1)
     assert _default_commit_kernels(0)[0] is not _default_commit_kernels(1)[0]
     worker = make_mock_worker()
     with patch.dict(sys.modules, {"tilelang": None}), worker.model_runner.jit_warmup_registry.activate():
@@ -127,7 +122,7 @@ def test_chunked_verify_and_dynamic_commit_reuse_warmed_kernels(npu_warmup_env):
     q, k, v = packed.split((2, 2, 8), dim=2)
     unaligned_k = torch.empty(packed.numel() + 1, dtype=k.dtype)[1:].view_as(packed)[:, :, 2:4]
     gate = torch.empty(4, 8, dtype=torch.bfloat16)
-    simd_chunked = _default_simd_chunked_kernel(0).kernel()
+    chunked = _default_chunked_kernel(0).kernel()
     args = (torch.zeros(8), gate, gate, torch.zeros(8, dtype=torch.bfloat16), q, k, v)
     kwargs = dict(
         checkpoint_state=torch.empty(4, 8, 128, 128, dtype=torch.bfloat16),
@@ -140,7 +135,7 @@ def test_chunked_verify_and_dynamic_commit_reuse_warmed_kernels(npu_warmup_env):
         kernels.verify(*args, **kwargs)
         with pytest.raises(ValueError, match="Unsupported Chunked"):
             kernels.verify(*args[:5], unaligned_k, v, **kwargs)
-    simd_chunked.assert_called_once()
+    chunked.assert_called_once()
 
     # Changing live batch size should reuse the same plan kernel.
     plan = torch.zeros((6, 16), dtype=torch.int32)
