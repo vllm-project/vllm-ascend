@@ -25,68 +25,47 @@ def tensor_layout(tensor: torch.Tensor, row_bytes: int | None) -> tuple:
     return tensor.shape[1:], tensor.stride(), tensor.dtype, tensor.device, fmt, row_bytes
 
 
-class LocalExpertCopyPlan:
-    """Validated native row addresses for one fixed VMM view and pinned local store.
+def _copy_runs(loads, source_rows, chunk_rows=0):
+    """Group adjacent source and destination rows without crossing a host allocation."""
+    runs: list[tuple[int, int, int]] = []
+    for src, dst in loads:
+        if not 0 <= src < source_rows:
+            raise ValueError("invalid source expert ID")
+        if runs:
+            start, slot, count = runs[-1]
+            if src == start + count and dst == slot + count and (not chunk_rows or src % chunk_rows):
+                runs[-1] = (start, slot, count + 1)
+                continue
+        runs.append((src, dst, 1))
+    return runs
 
-    The VMM owner holds the plan and drops it before unmapping the view. Only the
-    expert-to-slot assignment changes between decode steps.
-    """
+
+class LocalExpertCopyPlan:
+    """Fixed addresses owned by one binding and its VMM view until shutdown."""
 
     def __init__(self, host_store, weights):
-        if not weights or set(host_store.prepared) != set(weights):
-            raise ValueError("expert copy requires a complete prepared native tensor bundle")
-        self.host_store = host_store
-        self.weights = weights
         self.num_experts = host_store.num_experts
-        self.num_slots = next(iter(weights.values())).shape[0]
+        # HostExpertStore partitions all weights and scales at identical expert IDs.
+        self.chunk_rows = len(next(iter(host_store.prepared.values())).data)
         self.fields = []
         for name, tensor in weights.items():
             field = host_store.prepared[name]
             size = field.expert_bytes
-            if expert_row_bytes(tensor, self.num_slots) != size:
-                raise ValueError("incompatible destination expert layout")
             base = tensor.data_ptr()
-            destinations = tuple(base + i * size for i in range(self.num_slots))
-            sources: list[tuple[int, torch.Tensor]] = []
+            destinations = tuple(base + i * size for i in range(tensor.shape[0]))
+            sources: list[int] = []
             for chunk in (field.data, *field.extra_data):
-                if not chunk.is_pinned() or not chunk.is_contiguous() or chunk.nbytes != len(chunk) * size:
-                    raise ValueError("VMM expert H2D requires pinned native rows matching the field layout")
                 start = chunk.data_ptr()
-                sources.extend((start + row * size, chunk) for row in range(len(chunk)))
-            if len(sources) != self.num_experts:
-                raise ValueError("inconsistent source expert count in copy plan")
-            self.fields.append((name, tensor, field, size, destinations, sources))
-
-    def matches(self, host_store, weights):
-        if self.host_store is not host_store or self.weights is not weights:
-            return False
-        prepared = host_store.prepared
-        return len(weights) == len(prepared) == len(self.fields) and all(
-            weights.get(name) is tensor and prepared.get(name) is field for name, tensor, field, _, _, _ in self.fields
-        )
+                sources.extend(start + row * size for row in range(len(chunk)))
+            self.fields.append((size, destinations, sources))
 
     def parameters(self, loads):
-        written = set()
-        for expert, slot in loads:
-            if type(expert) is not int or not 0 <= expert < self.num_experts:
-                raise ValueError("invalid local expert ID")
-            if type(slot) is not int or not 0 <= slot < self.num_slots or slot in written:
-                raise ValueError("invalid or duplicate expert destination slot")
-            written.add(slot)
-        records: list[tuple[int, int, int, int]] = []
-        for _, _, _, size, destinations, sources in self.fields:
-            previous = None
-            prev_src = prev_dst = 0
-            for expert, slot in loads:
-                src, allocation = sources[expert]
-                dst = destinations[slot]
-                if allocation is previous and src == prev_src + size and dst == prev_dst + size:
-                    start_dst, start_src, length, direction = records[-1]
-                    records[-1] = (start_dst, start_src, length + size, direction)
-                else:
-                    records.append((dst, src, size, ACL_MEMCPY_HOST_TO_DEVICE))
-                previous, prev_src, prev_dst = allocation, src, dst
-        return records
+        runs = _copy_runs(loads, self.num_experts, self.chunk_rows)
+        return [
+            (destinations[slot], sources[expert], count * size, ACL_MEMCPY_HOST_TO_DEVICE)
+            for size, destinations, sources in self.fields
+            for expert, slot, count in runs
+        ]
 
 
 class TorchExpertTransfer:
@@ -114,7 +93,7 @@ class TorchExpertTransfer:
             # Keep ACL optional for disabled offload and CPU-only tests.
             import acl  # type: ignore[import-not-found]
 
-            if copy_plan is not None and not resident_loads and copy_plan.matches(host_store, destination_weights):
+            if copy_plan is not None and not resident_loads:
                 copy_parameters = copy_plan.parameters(expert_loads)
             else:
                 copy_parameters = TorchExpertTransfer._copy_parameters(
@@ -150,34 +129,22 @@ class TorchExpertTransfer:
 
     @staticmethod
     def _copy_parameters(host_store, destination_weights, expert_loads, resident_weights, resident_loads):
+        first = next(iter(host_store.prepared.values()))
+        host_runs = _copy_runs(expert_loads, first.num_experts, len(first.data))
+        device_runs = (
+            _copy_runs(resident_loads, next(iter(resident_weights.values())).shape[0]) if resident_loads else []
+        )
         parameters: list[tuple[int, int, int, int]] = []
         for name, prepared in host_store.prepared.items():
-            destination = destination_weights[name].untyped_storage().data_ptr()
-            expert_bytes = prepared.expert_bytes
-            copies = []
-            for expert_id, slot in expert_loads:
-                chunk, row = prepared.source_chunk(expert_id)
-                copies.append((slot, chunk.data_ptr() + row * expert_bytes, ACL_MEMCPY_HOST_TO_DEVICE, chunk))
-            if resident_loads:
-                resident = resident_weights[name]
-                source = resident.untyped_storage().data_ptr()
-                copies.extend(
-                    (dst, source + src * expert_bytes, ACL_MEMCPY_DEVICE_TO_DEVICE, resident)
-                    for src, dst in resident_loads
+            dst = destination_weights[name].untyped_storage().data_ptr()
+            size = prepared.expert_bytes
+            for expert, slot, count in host_runs:
+                chunk, row = prepared.source_chunk(expert)
+                parameters.append(
+                    (dst + slot * size, chunk.data_ptr() + row * size, count * size, ACL_MEMCPY_HOST_TO_DEVICE)
                 )
-            previous_source = None
-            for slot, source, direction, allocation in copies:
-                destination_ptr = destination + slot * expert_bytes
-                # Merge only adjacent slots within one source allocation and tensor.
-                if (
-                    allocation is previous_source
-                    and parameters[-1][0] + parameters[-1][2] == destination_ptr
-                    and parameters[-1][1] + parameters[-1][2] == source
-                    and parameters[-1][3] == direction
-                ):
-                    dst, src, size, _ = parameters[-1]
-                    parameters[-1] = (dst, src, size + expert_bytes, direction)
-                else:
-                    parameters.append((destination_ptr, source, expert_bytes, direction))
-                previous_source = allocation
+            if device_runs:
+                src = resident_weights[name].untyped_storage().data_ptr()
+                for row, slot, count in device_runs:
+                    parameters.append((dst + slot * size, src + row * size, count * size, ACL_MEMCPY_DEVICE_TO_DEVICE))
         return parameters

@@ -296,13 +296,7 @@ class LayerOffloadBinding:
                         topk_weights,
                         manager.get_comm(self, layer.moe_config, self.num_slots),
                     )
-                # Borrow only when it saves host transfers over a full reload.
-                if (
-                    manager.vmm is not None
-                    and self in manager.vmm.views
-                    and num_tokens == len(rows)
-                    and len(selected.difference(previous)) < self.num_experts - self.num_slots
-                ):
+                if manager.vmm is not None and self in manager.vmm.views and num_tokens == len(rows):
                     return manager.full_pool.borrow(self, layer, selected, topk_ids, topk_weights)
         # Even a pool hit must join pending graph callbacks and prefetch streams.
         full_weights, host_loads = manager.full_pool.load_layer(self)

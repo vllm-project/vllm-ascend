@@ -54,7 +54,9 @@ def test_cached_local_copies_match_native_plan(expert_factory, manager_factory, 
     # Cross 32-expert chunk boundaries and include the last, partial chunk.
     for ids in ((30, 31, 32, 33), (63, 64, 70, 0)):
         loads = tuple(zip(ids, range(4)))
-        assert plan.parameters(loads) == uncached(b.host_store, b.resident, loads, None, ())
+        params = plan.parameters(loads)
+        assert params == uncached(b.host_store, b.resident, loads, None, ())
+        assert len(params) == (2 if ids[0] == 30 else 4) * len(weights)
         TorchExpertTransfer.copy_experts(b.adapter, b.host_store, b.resident, loads, "npu", copy_plan=plan)
         for name in b.resident:
             torch.testing.assert_close(b.resident[name].float(), weights[name][list(ids)].float())
@@ -81,7 +83,7 @@ def test_layers_require_uniform_slots_and_vmm_apis(expert_factory, monkeypatch, 
 
 @pytest.fixture
 def borrow_layers(expert_factory, manager_factory, native_runtime):
-    layers = [expert_factory(experts=10, layer_name=str(i))[0] for i in range(3)]
+    layers = [expert_factory(experts=6, layer_name=str(i))[0] for i in range(3)]
     manager = manager_factory(*layers)
     pool = manager.full_pool
     first, second, target = pool.bindings
@@ -93,11 +95,11 @@ def borrow_layers(expert_factory, manager_factory, native_runtime):
     vmm = manager.vmm = object.__new__(VMMWeights)
     vmm.manager = manager
     vmm.last = None
-    vmm.copy_plans = {}
     view = {name: tensor.clone() for name, tensor in pool.buffers[0].items()}
     for name, tensor in view.items():
         target.resident[name] = tensor[: target.num_slots]
     vmm.views = {target: view}
+    vmm.copy_plans = {target: LocalExpertCopyPlan(target.host_store, view)}
     manager.prepare_cache_observation(2, has_prefill=False)
     manager.graph_load_stream = Mock(npu_stream=123)
     target.topk_ids_cpu = torch.tensor([1, 2, 3, 4, 1, 2])  # Padding repeats the first row.
@@ -180,7 +182,8 @@ def test_borrow_maps_full_view_and_invalidates_only_first_buffer(borrow_layers):
     pool = manager.full_pool
     reference = {name: tensor.clone() for name, tensor in pool.buffers[1].items()}
     weights = torch.ones(2, 2)
-    for routes in ([[1, 2], [3, 4]], [[1, 3], [5, 3]]):
+    # The first batch needs every nonresident expert, so H2D volume equals a full reload.
+    for routes in ([[2, 3], [4, 5]], [[1, 3], [5, 3]]):
         ids = torch.tensor(routes)
         view, mapped, actual, _ = target.prepare(layer, ids, weights)
         assert actual is weights

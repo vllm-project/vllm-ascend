@@ -125,7 +125,7 @@ class VMMWeights:
                 loads,
                 b.device,
                 stream=stream,
-                copy_plan=self.copy_plans.get(b),
+                copy_plan=self.copy_plans[b],
             )
         if deferred is not None:
             # Both batches are enqueued. Observe while DMA is running.
