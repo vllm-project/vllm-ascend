@@ -8,10 +8,13 @@ import torch
 from vllm.config import CUDAGraphMode
 
 from vllm_ascend.attention.gdn_recoverssm_metadata import (
-    AscendGDNRecoverSSMMetadataBuilder as Builder,
+    AscendGDNAttentionMetadataBuilder,
+    GDNAttentionMetadata,
+    PendingMegaPrefillPages,
+    prepare_mega_prefill_pages,
 )
 from vllm_ascend.attention.gdn_recoverssm_metadata import (
-    prepare_mega_prefill_pages,
+    AscendGDNRecoverSSMMetadataBuilder as Builder,
 )
 
 
@@ -48,58 +51,94 @@ def test_prefill_all_null_slots_leave_the_cache_untouched():
 
 @pytest.mark.parametrize(
     "variant",
-    ["exact", "padding", "token_padding", "request_padding", "mixed", "null_page", "duplicate_page", "uncaptured"],
+    [
+        "exact",
+        "padding",
+        "token_padding",
+        "request_padding",
+        "mixed",
+        "null_page",
+        "duplicate_page",
+        "uncaptured",
+        "capture",
+        "short_slots",
+        "short_offsets",
+        "wrong_end",
+    ],
 )
-def test_prefill_graph_metadata_requires_supported_pure_batch(variant):
-    slots = [7, 3]
-    builder = NS(
-        spec_state_indices_tensor=torch.empty(2, dtype=torch.int32),
-        _mega_prefill_graph_buffers={},
-        vllm_config=NS(
-            compilation_config=NS(cudagraph_mode=CUDAGraphMode.PIECEWISE, cudagraph_capture_sizes=[8]),
-            scheduler_config=NS(max_num_seqs=4),
-        ),
+def test_prefill_graph_metadata_requires_supported_pure_batch(monkeypatch, variant):
+    builder = Builder.__new__(Builder)
+    builder.use_spec_decode = False
+    builder._capturing = variant == "capture"
+    builder.spec_state_indices_tensor = torch.empty(4, dtype=torch.int32)
+    builder._mega_prefill_graph_buffers = {}
+    builder.vllm_config = NS(
+        compilation_config=NS(cudagraph_mode=CUDAGraphMode.PIECEWISE, cudagraph_capture_sizes=[8]),
+        scheduler_config=NS(max_num_seqs=4),
     )
-    meta = NS(
-        num_prefills=2,
-        num_prefill_tokens=8,
+    tokens = {"token_padding": 7, "uncaptured": 9}.get(variant, 8)
+    requests = 3 if variant == "request_padding" else 2
+    parent = GDNAttentionMetadata(
+        num_prefills=requests,
+        num_prefill_tokens=tokens,
         num_decodes=int(variant == "mixed"),
+        num_decode_tokens=int(variant == "mixed"),
         num_spec_decodes=0,
-        checkpoint=None,
-        non_spec_token_indx=None,
-        prefill_has_initial_state=torch.zeros(2, dtype=torch.bool),
-        mega_prefill_graph={},
+        num_spec_decode_tokens=0,
+        num_actual_tokens=tokens,
     )
-    batch = NS(num_actual_tokens=8, num_input_tokens=8, num_reqs=3 if variant == "padding" else 2)
-    if variant == "token_padding":
-        meta.num_prefill_tokens = batch.num_actual_tokens = 7
-    elif variant == "request_padding":
-        meta.num_prefills = batch.num_reqs = 1
-        meta.prefill_has_initial_state = meta.prefill_has_initial_state[:1]
-        slots = [7]
-    elif variant == "null_page":
-        slots[1] = 0
-    elif variant == "duplicate_page":
-        slots[1] = slots[0]
-    elif variant == "uncaptured":
-        meta.num_prefill_tokens = batch.num_actual_tokens = batch.num_input_tokens = 9
-    meta.mega_prefill_pages = prepare_mega_prefill_pages(
-        torch.tensor(slots), torch.tensor([0, 3, meta.num_prefill_tokens] if len(slots) == 2 else [0, 8])
+    slots = {"short_slots": [7], "duplicate_page": [7, 7], "null_page": [7, 0]}.get(variant, [7, 3, 5][:requests])
+    parent.prefill_state_indices = torch.tensor(slots, dtype=torch.int32)
+    parent.prefill_has_initial_state = torch.zeros(requests, dtype=torch.bool)
+    parent.checkpoint = None
+    monkeypatch.setattr(AscendGDNAttentionMetadataBuilder, "build", lambda *args, **kwargs: parent)
+    monkeypatch.setattr(torch.ops.vllm, "ascend_mega_gdn_prefill_with_output", object(), raising=False)
+    starts = [0, 3, 5][:requests] + [tokens]
+    if variant == "short_offsets":
+        starts.pop()
+    elif variant == "wrong_end":
+        starts[-1] -= 1
+    batch = NS(
+        num_actual_tokens=tokens,
+        num_input_tokens=tokens,
+        num_reqs=3 if variant == "padding" else requests,
+        slot_mapping=torch.empty(max(8, tokens)),
+        query_start_loc_cpu=torch.tensor(starts),
     )
-
-    actual_reqs = 3 if variant == "padding" else batch.num_reqs
-    Builder._prepare_mega_prefill_graph_metadata(builder, meta, batch, actual_reqs)
+    meta = builder.build(0, batch, num_actual_reqs=batch.num_reqs)
     if variant == "exact":
         first = meta.mega_prefill_graph[8]
-        meta.mega_prefill_graph.clear()
         assert first.max_slot == 7
         assert first.uploaded is False
-        meta.mega_prefill_pages = prepare_mega_prefill_pages(torch.tensor([5, 9]), torch.tensor([0, 4, 8]))
-        Builder._prepare_mega_prefill_graph_metadata(builder, meta, batch, 2)
-        assert meta.mega_prefill_graph[8].max_slot == 9
-        assert meta.mega_prefill_graph[8].buffers is first.buffers
+        parent.prefill_state_indices.copy_(torch.tensor([5, 9]))
+        second = builder.build(0, batch, num_actual_reqs=2).mega_prefill_graph[8]
+        assert second.max_slot == 9
+        assert second.buffers is first.buffers
     elif variant in {"token_padding", "request_padding"}:
-        assert meta.mega_prefill_graph[8].buffers.slots.numel() == meta.num_prefills
+        assert meta.mega_prefill_graph[8].buffers.slots.numel() == (4 if requests == 3 else 2)
     else:
+        if variant in {"capture", "mixed", "short_slots", "short_offsets", "wrong_end"}:
+            assert meta.mega_prefill_pages is None
         assert not meta.mega_prefill_graph
         assert not builder._mega_prefill_graph_buffers
+
+
+def test_pending_prefill_pages_wait_before_filtering_and_graph_setup():
+    slots = torch.zeros(2, dtype=torch.int32)
+    starts = torch.tensor([0, 3, 5], dtype=torch.int32)
+    calls = []
+
+    def complete_copy():
+        calls.append("wait")
+        slots[1] = 9
+
+    def prepare_graph(meta):
+        assert meta.mega_prefill_pages.slots.tolist() == [9]
+        calls.append("graph")
+
+    pending = PendingMegaPrefillPages(slots, starts, slots.device, NS(synchronize=complete_copy), prepare_graph)
+    meta = NS(mega_prefill_pages=pending)
+    pages = pending.finish(meta)
+    assert meta.mega_prefill_pages is pages
+    assert pages.token_indices.tolist() == [3, 4]
+    assert calls == ["wait", "graph"]

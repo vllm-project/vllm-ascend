@@ -54,6 +54,7 @@ from vllm_ascend.device.hardware_profile import (
     get_current_hardware_profile,
 )
 from vllm_ascend.ops.gdn_checkpoint import ensure_gdn_checkpoint_workspace, run_gdn_checkpoint_prefill
+from vllm_ascend.ops.mega_gdn_prefill import supports_mega_gdn_weights
 from vllm_ascend.ops.tilelang.gdn_recoverssm_adapter import gdn_recoverssm_verify, uses_tilelang_gdn_recovery
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 from vllm_ascend.ops.triton.fla.fused_gdn_prepare import fused_gdn_prepare as fla_fused_gdn_prepare
@@ -129,6 +130,11 @@ def _pack_conv_weights(conv1d: nn.Module) -> None:
 @torch.no_grad()
 def _refresh_recurrent_gate_bias(layer: nn.Module) -> None:
     """Refresh the FP32 gate constant after loading, never during decode."""
+    # Both layerwise loading and kernel-format updates pass through here.
+    if "_mega_gdn_prefill_weights" in vars(layer):
+        from vllm_ascend.attention.mega_gdn_prefill import refresh_weights
+
+        refresh_weights(layer)
     bias = getattr(layer, "_recurrent_dt_bias_fp32", None)
     if bias is not None and not layer.dt_bias.is_meta:
         if bias.device != layer.dt_bias.device or bias.shape != layer.dt_bias.shape:
@@ -415,6 +421,7 @@ def _supports_mega_gdn_prefill(layer: GatedDeltaNetAttention) -> bool:
         and not layer.gqa_interleaved_layout
         and not hasattr(layer, "in_proj_qkv")
         and getattr(layer.out_proj, "pcp_group", None) is None
+        and layer.vllm_config.lora_config is None
         and layer.vllm_config.cache_config.mamba_ssm_cache_dtype == "float32"
     )
 
@@ -595,7 +602,18 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         hidden_states: torch.Tensor,
         output: torch.Tensor = None,
     ):
-        if _supports_mega_gdn_prefill(self) and hasattr(torch.ops.vllm, "ascend_mega_gdn_prefill_with_output"):
+        if (
+            _supports_mega_gdn_prefill(self)
+            and hasattr(torch.ops.vllm, "ascend_mega_gdn_prefill_with_output")
+            and supports_mega_gdn_weights(self)
+        ):
+            # Dynamo traces with dummy metadata. Keep the runtime split in the
+            # compiled graph, but let eager and breakable capture use the normal
+            # GDN boundaries whenever this batch has no Mega prefill work.
+            if not torch.compiler.is_compiling():
+                meta = (get_forward_context().attn_metadata or {}).get(self.prefix)
+                if getattr(meta, "mega_prefill_pages", None) is None:
+                    return self._forward_default(hidden_states, output)
             target = torch.empty_like(hidden_states) if output is None else output[: hidden_states.shape[0]]
             torch.ops.vllm.ascend_mega_gdn_prefill_with_output(hidden_states, target, self.prefix)
             return target

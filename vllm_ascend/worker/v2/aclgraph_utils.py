@@ -119,6 +119,13 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         expert_offload.prepare_graph_capture(self, super().needs_capture)
         self.recovery_replayed_graphs: set[BatchExecutionDescriptor] | None = None
 
+    def release_graphs(self) -> None:
+        # Inner GDN graphs reference the activation addresses of this capture.
+        for layer in self.vllm_config.compilation_config.static_forward_context.values():
+            if hasattr(layer, "_mega_prefill_graphs"):
+                layer._mega_prefill_graphs.clear()
+        super().release_graphs()
+
     def run_pw_graph(self, model: nn.Module, model_inputs: dict[str, Any]) -> Any:
         try:
             return super().run_pw_graph(model, model_inputs)

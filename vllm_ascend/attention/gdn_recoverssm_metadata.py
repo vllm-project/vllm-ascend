@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GDN backend for the shared RecoverSSM metadata lifecycle."""
 
+from collections.abc import Callable
 from dataclasses import dataclass, field, fields
+from functools import partial
 
 import torch
 from vllm.config import VllmConfig
@@ -38,9 +40,34 @@ class MegaPrefillPages:
 
 
 def prepare_mega_prefill_pages(slots: torch.Tensor, starts: torch.Tensor) -> MegaPrefillPages:
-    device = slots.device
-    host_slots = slots.reshape(-1).to(device="cpu", dtype=torch.int32, copy=True).contiguous()
-    host_starts = starts.to(device="cpu", dtype=torch.int32, copy=True).contiguous()
+    # CPU inputs are already available. Own copies because scheduler views are reused.
+    return _filter_mega_prefill_pages(
+        slots.reshape(-1).to(torch.int32, copy=True), starts.to(torch.int32, copy=True), slots.device
+    )
+
+
+@dataclass
+class PendingMegaPrefillPages:
+    """Overlap the page-table download with the rest of metadata construction."""
+
+    slots: torch.Tensor
+    starts: torch.Tensor
+    device: torch.device
+    ready: torch.Event
+    prepare_graph: Callable
+
+    def finish(self, meta) -> MegaPrefillPages:
+        # FlashInfer requires unique, in-range pages. Wait for this copy only,
+        # once per group, before the first layer consumes the CPU snapshot.
+        with torch.profiler.record_function("MegaGDN::wait_for_pages"):
+            self.ready.synchronize()
+        pages = _filter_mega_prefill_pages(self.slots, self.starts, self.device)
+        meta.mega_prefill_pages = pages
+        self.prepare_graph(meta)
+        return pages
+
+
+def _filter_mega_prefill_pages(host_slots, host_starts, device) -> MegaPrefillPages:
     offsets = host_starts.tolist()
     pages = host_slots.tolist()
     if len(offsets) != len(pages) + 1 or offsets[0] != 0 or any(a > b for a, b in zip(offsets, offsets[1:])):
@@ -97,7 +124,7 @@ class AscendGDNRecoverSSMCommitMetadata:
 # Keep supplying the Ascend NPU commit context through the same commit() interface.
 @dataclass
 class AscendGDNRecoverSSMMetadata(GDNAttentionMetadata, RecoverSSMMetadata):
-    mega_prefill_pages: MegaPrefillPages | None = None
+    mega_prefill_pages: MegaPrefillPages | PendingMegaPrefillPages | None = None
     mega_prefill_graph: dict[int, MegaPrefillGraphBatch] = field(default_factory=dict)
     mega_prefill_eager_metadata: dict[tuple[int, int, int, torch.device], tuple[torch.Tensor, torch.Tensor]] = field(
         default_factory=dict
@@ -265,14 +292,31 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
                 and starts.numel() == requests + 1
                 and starts[-1].item() == result_meta.num_prefill_tokens
             ):
-                result_meta.mega_prefill_pages = prepare_mega_prefill_pages(slots, starts)
-                self._prepare_mega_prefill_graph_metadata(result_meta, m, num_actual_reqs)
+                if slots.device.type == "cpu":
+                    result_meta.mega_prefill_pages = prepare_mega_prefill_pages(slots, starts)
+                    self._prepare_mega_prefill_graph_metadata(result_meta, m, num_actual_reqs)
+                else:
+                    host_slots = torch.empty(requests, dtype=torch.int32, pin_memory=True)
+                    host_starts = torch.empty(requests + 1, dtype=torch.int32, pin_memory=True)
+                    host_slots.copy_(slots.reshape(-1).int().contiguous(), non_blocking=True)
+                    ready = torch.npu.Event()
+                    ready.record()
+                    host_starts.copy_(starts)
+                    result_meta.mega_prefill_pages = PendingMegaPrefillPages(
+                        host_slots,
+                        host_starts,
+                        slots.device,
+                        ready,
+                        partial(self._prepare_mega_prefill_graph_metadata, common=m, num_actual_reqs=num_actual_reqs),
+                    )
         return result_meta
 
     def _prepare_mega_prefill_graph_metadata(self, meta, common, num_actual_reqs) -> None:
         tokens, requests = meta.num_prefill_tokens, meta.num_prefills
         compilation = self.vllm_config.compilation_config
-        token_capacity = getattr(common, "num_input_tokens", 0) or tokens
+        # PIECEWISE keeps query counts logical even when model inputs are padded.
+        slot_mapping = getattr(common, "slot_mapping", None)
+        token_capacity = slot_mapping.shape[0] if slot_mapping is not None else common.num_input_tokens or tokens
         if (
             not compilation.cudagraph_mode.has_piecewise_cudagraphs()
             or token_capacity not in (compilation.cudagraph_capture_sizes or ())

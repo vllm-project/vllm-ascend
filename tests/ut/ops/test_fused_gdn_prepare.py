@@ -243,3 +243,72 @@ def test_large_batch_dispatch_limits(launch, dtype, width, prefill):
     assert len(launch) == 1
     assert launch[0][4]["BLOCK_ROWS"] == (2 if prefill else 1)
     assert launch[0][4]["BLOCK_COLS"] == (8192 if prefill else 1024)
+
+
+@pytest.mark.parametrize("case", ["int8", "bf16", "lora", "fp8", "packed", "no_scale", "no_pages"])
+def test_mega_gdn_forward(monkeypatch, case):
+    from vllm_ascend.attention import gdn
+
+    def linear(rows, cols, dtype=torch.bfloat16):
+        return SimpleNamespace(weight=torch.empty(rows, cols, dtype=dtype, device="meta"))
+
+    qkvz = linear(2048, 12288, torch.int8)
+    if case != "no_scale":
+        qkvz.weight_scale = torch.empty(12288, device="meta")
+    if case == "bf16":
+        qkvz = linear(12288, 2048)
+    elif case == "fp8":
+        qkvz = linear(2048, 12288, torch.float8_e4m3fn)
+    elif case == "packed":
+        qkvz = linear(6144, 2048, torch.int8)
+    layer = SimpleNamespace(
+        use_gdn_recoverssm=True,
+        hidden_size=2048,
+        num_k_heads=16,
+        num_v_heads=32,
+        tp_size=1,
+        head_k_dim=128,
+        head_v_dim=128,
+        conv_kernel_size=4,
+        gqa_interleaved_layout=False,
+        in_proj_qkvz=qkvz,
+        in_proj_ba=linear(64, 2048),
+        out_proj=linear(2048, 4096),
+        vllm_config=SimpleNamespace(
+            lora_config=object() if case == "lora" else None,
+            cache_config=SimpleNamespace(mamba_ssm_cache_dtype="float32"),
+        ),
+        prefix="test",
+        _forward_default=lambda x, out: out.fill_(2),
+    )
+    meta = SimpleNamespace(mega_prefill_pages=None if case == "no_pages" else object())
+    monkeypatch.setattr(gdn, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"test": meta}))
+    x = torch.ones(2, 2048, dtype=torch.bfloat16)
+    output = torch.zeros(3, 2048, dtype=x.dtype)
+
+    def mega(hidden, target, prefix):
+        assert hidden is x and prefix == layer.prefix
+        if case == "int8":
+            assert target.data_ptr() == output.data_ptr()
+        target.copy_(hidden)
+
+    monkeypatch.setattr(torch.ops.vllm, "ascend_mega_gdn_prefill_with_output", mega, raising=False)
+    result = gdn.AscendGatedDeltaNetAttention.forward(layer, x, None if case == "bf16" else output)
+    if case in {"int8", "bf16"}:
+        assert torch.equal(result, x)
+        assert not output[2].any()
+    else:
+        assert result is output and torch.all(output == 2)
+
+
+def test_mega_gdn_refresh_preserves_graph_addresses():
+    from vllm_ascend.ops.mega_gdn_prefill import refresh_cached_tensors
+
+    weight, bias = torch.ones(2), torch.ones(1)
+    cached = ((weight, None), bias)
+    assert refresh_cached_tensors(cached, ((torch.zeros(2), None), torch.zeros(1)))
+    assert not weight.any() and not bias.any()
+    assert not refresh_cached_tensors(cached, ((torch.ones(2), None), torch.ones(2)))
+    assert not refresh_cached_tensors(cached, ((torch.ones(2), torch.ones(2)), torch.ones(1)))
+    assert not refresh_cached_tensors(cached, None)
+    assert not weight.any() and not bias.any()

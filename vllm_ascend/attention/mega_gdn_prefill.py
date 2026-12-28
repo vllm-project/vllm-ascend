@@ -12,8 +12,9 @@ from vllm.config import CUDAGraphMode
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 
-from vllm_ascend.attention.gdn_recoverssm_metadata import MegaPrefillGraphMetadata
+from vllm_ascend.attention.gdn_recoverssm_metadata import MegaPrefillGraphMetadata, PendingMegaPrefillPages
 from vllm_ascend.attention.utils import maybe_save_kv_layer_to_connector, wait_for_kv_layer_from_connector
+from vllm_ascend.ops.mega_gdn_prefill import refresh_cached_tensors, supports_mega_gdn_weights
 
 _VALIDATE_PREFILL_METADATA = validate_mega_gdn_prefill_metadata
 
@@ -37,15 +38,15 @@ def _projection(layer, inputs, outputs):
     return weight, None
 
 
-def prepare_weights(layer):
-    if hasattr(layer, "_mega_gdn_prefill_weights"):
-        return layer._mega_gdn_prefill_weights
+def _pack_weights(layer):
+    if not supports_mega_gdn_weights(layer):
+        return None
     h, c, z = layer.hidden_size, 8192, 4096
     q = _projection(layer.in_proj_qkvz, h, c + z)
     ba = _projection(layer.in_proj_ba, h, 64)
     o = _projection(layer.out_proj, z, h)
     conv = _nd(layer.conv1d.weight.reshape(c, 4).t().contiguous())
-    params = (
+    return (
         q,
         ba,
         o,
@@ -54,14 +55,29 @@ def prepare_weights(layer):
         _nd(layer.dt_bias.float().contiguous()),
         _nd(layer.norm.weight.to(torch.bfloat16).contiguous()),
     )
-    layer._mega_gdn_prefill_weights = params
-    return params
+
+
+def prepare_weights(layer):
+    if not hasattr(layer, "_mega_gdn_prefill_weights"):
+        params = _pack_weights(layer)
+        if params is None:
+            return None
+        layer._mega_gdn_prefill_weights = params
+    return layer._mega_gdn_prefill_weights
+
+
+def refresh_weights(layer):
+    """Keep graph addresses stable across same-layout reloads."""
+    updated = _pack_weights(layer)
+    if not refresh_cached_tensors(layer._mega_gdn_prefill_weights, updated):
+        # A changed projection layout requires a fresh capture.
+        vars(layer).pop("_mega_prefill_graphs", None)
+        del layer._mega_gdn_prefill_weights
 
 
 @dataclass
 class MegaPrefillGraph:
     graph: torch.npu.NPUGraph
-    inputs: tuple[torch.Tensor, ...]
     addresses: tuple[int, ...]
 
 
@@ -87,8 +103,10 @@ def _run_prefill_graph(
     addresses = tuple(t.data_ptr() for t in inputs)
     entry = graphs.get(key)
     if entry is not None and entry.addresses != addresses:
-        # A different outer piecewise graph may own different activations.
-        return False
+        # The outer graph was recaptured. Its activation storage belongs to
+        # the caller, so keep only addresses and rebuild this bucket.
+        del graphs[key]
+        entry = None
     if not batch.uploaded:
         requests = meta.num_prefills
         if buffers.slots.numel() > requests:
@@ -105,7 +123,7 @@ def _run_prefill_graph(
         graph = torch.npu.NPUGraph()
         with torch.npu.graph(graph):
             prefill(hidden_states, buffers.initial, buffers, target=output)
-        entry = MegaPrefillGraph(graph, inputs, addresses)
+        entry = MegaPrefillGraph(graph, addresses)
         graphs[key] = entry
         logger.info_once("Captured pure Mega GDN Prefill ACL graphs.", scope="process")
     else:
@@ -131,7 +149,12 @@ def try_mega_gdn_prefill(layer, hidden_states: torch.Tensor, output: torch.Tenso
     tokens = meta.num_prefill_tokens
     if cache[1].dtype != torch.float32 or tokens > hidden_states.shape[0]:
         return False
-    q, ba, o, conv_weight, a_log, dt_bias, norm = prepare_weights(layer)
+    if isinstance(pages, PendingMegaPrefillPages):
+        pages = pages.finish(meta)
+    weights = prepare_weights(layer)
+    if weights is None:
+        return False
+    q, ba, o, conv_weight, a_log, dt_bias, norm = weights
 
     def prefill(x, initial, pages, *, target=None):
         if pages is None:
@@ -155,9 +178,8 @@ def try_mega_gdn_prefill(layer, hidden_states: torch.Tensor, output: torch.Tenso
             key = (id(pages), x.shape[0], capacity, x.device)
             prepared = meta.mega_prefill_eager_metadata.get(key)
             if prepared is None:
-                prepared = _VALIDATE_PREFILL_METADATA(
-                    slots, starts, num_tokens=x.shape[0], num_cache_slots=capacity, device=x.device
-                )
+                _VALIDATE_PREFILL_METADATA(slots, starts, num_tokens=x.shape[0], num_cache_slots=capacity)
+                prepared = (slots.to(x.device, non_blocking=True), starts.to(x.device, non_blocking=True))
                 meta.mega_prefill_eager_metadata[key] = prepared
             slots, starts = prepared
             options["validate_request_metadata"] = False
