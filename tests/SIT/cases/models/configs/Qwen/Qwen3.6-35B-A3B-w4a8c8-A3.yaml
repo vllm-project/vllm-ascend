@@ -1,6 +1,6 @@
-# Qwen3.6-35B A3B W4A8C8, A3 2P1D PD disaggregation on two nodes:
-# node 0 runs 2 prefill workers (external DP, 1 NPU each),
-# node 1 runs one decode group of 2 workers (external DP, 1 NPU each).
+# Qwen3.6-35B A3B W4A8C8, A3 4P1D PD disaggregation on two nodes:
+# node 0 runs 4 independent prefill instances (external DP, 1 NPU each),
+# node 1 runs one decode service with DP=2 (external DP, 1 NPU each).
 test_name: "Qwen3.6-35B-A3B-w4a8c8-A3"
 model: "/root/.cache/modelscope/hub/models/Eco-Tech/Qwen3___6-35B-A3B-w4a8c8"
 num_nodes: 2
@@ -17,8 +17,8 @@ config:
   - node_index: 0
     port_start: 8081
     dp_rpc_port: 13389
-    dp_size: 2
-    dp_size_local: 2
+    dp_size: 4
+    dp_size_local: 4
     dp_rank_start: 0
     tp_size: 1
     dp_address: "${NODE_0_IP}"
@@ -62,7 +62,7 @@ env_decode: &env_decode
   HCCL_NPU_SOCKET_PORT_RANGE: "61500-61599"
 
 templates:
-  # Two prefill workers on node 0, one engine per NPU.
+  # Four independent prefill instances on node 0, one engine per NPU.
   - node_index: 0
     envs:
       <<: *env_prefill
@@ -108,7 +108,7 @@ templates:
       - "--additional-config"
       - '{"enable_cpu_binding": true,"enable_fused_mc2":0,"enable_flashcomm1":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}}'
       - "--kv-transfer-config"
-      - '{"kv_connector":"MooncakeConnectorV2","kv_buffer_device":"npu","kv_role":"kv_producer","kv_port":"30000","engine_id":"4","kv_connector_extra_config":{"use_ascend_direct":true,"prefill":{"dp_size":2,"tp_size":1},"decode":{"dp_size":2,"tp_size":1}}}'
+      - '{"kv_connector":"MooncakeConnectorV2","kv_buffer_device":"npu","kv_role":"kv_producer","kv_port":"30000","engine_id":"4","kv_connector_extra_config":{"use_ascend_direct":true,"prefill":{"dp_size":4,"tp_size":1},"decode":{"dp_size":2,"tp_size":1}}}'
 
   # Decode group on node 1: two workers, DP size 2.
   - node_index: 1
@@ -156,7 +156,7 @@ templates:
       - "--additional-config"
       - '{"enable_cpu_binding": true,"enable_fused_mc2":0,"enable_flashcomm1":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}}'
       - "--kv-transfer-config"
-      - '{"kv_connector":"MooncakeConnectorV2","kv_buffer_device":"npu","kv_role":"kv_consumer","kv_port":"30100","engine_id":"6","kv_connector_extra_config":{"use_ascend_direct":true,"prefill":{"dp_size":2,"tp_size":1},"decode":{"dp_size":2,"tp_size":1}}}'
+      - '{"kv_connector":"MooncakeConnectorV2","kv_buffer_device":"npu","kv_role":"kv_consumer","kv_port":"30100","engine_id":"6","kv_connector_extra_config":{"use_ascend_direct":true,"prefill":{"dp_size":4,"tp_size":1},"decode":{"dp_size":2,"tp_size":1}}}'
 
 benchmarks:
   perf_warm_up:
