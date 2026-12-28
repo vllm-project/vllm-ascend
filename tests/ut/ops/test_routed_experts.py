@@ -2,16 +2,41 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
+from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.distributed.eplb.eplb_state import EplbLayerState
+from vllm.model_executor.custom_op import PluggableLayer, op_registry_oot
+from vllm.model_executor.layers.fused_moe.layer import FusedMoEFactory
+from vllm.model_executor.layers.fused_moe.router import router_factory
+from vllm.model_executor.layers.fused_moe.router.custom_routing_router import CustomRoutingRouter
+from vllm.model_executor.layers.fused_moe.router.fused_moe_router import FusedMoERouter
+from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import FusedTopKBiasRouter
+from vllm.model_executor.layers.fused_moe.router.fused_topk_router import FusedTopKRouter
+from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import GroupedTopKRouter
+from vllm.model_executor.models.gpt_oss import GptOssRoutedExperts
+from vllm.model_executor.models.transformers.moe import TransformersMoERunner, TransformersMoEState
 
 import vllm_ascend.ops.fused_moe.routed_experts as routed_experts_module
+from vllm_ascend import utils as ascend_utils
 from vllm_ascend.ascend_forward_context import MoECommType
+from vllm_ascend.distributed.eplb.eplb_state import AscendEplbLayerState
+from vllm_ascend.ops.fused_moe import fused_moe as fused_moe_module
 from vllm_ascend.ops.fused_moe import prepare_finalize as pf
+from vllm_ascend.ops.fused_moe.pluggable import AscendGptOssRoutedExperts, AscendTransformersMoERunner
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts, EplbExpertTensorList
+from vllm_ascend.ops.fused_moe.router import eplb_router
 from vllm_ascend.ops.fused_moe.router import fused_topk_router as routers
+from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
+from vllm_ascend.ops.fused_moe.router.pluggable import (
+    AscendBiasRouter,
+    AscendCustomRouter,
+    AscendGroupedRouter,
+    AscendTopKRouter,
+    AscendZeroExpertRouter,
+)
 from vllm_ascend.quantization.nz import NzCastSpec
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import empty_like_preserving_npu_format
@@ -391,3 +416,267 @@ def test_owner_producer_refreshes_shared_routing_ids(monkeypatch):
     ids = torch.tensor([3, 4])
     layer.forward_impl(hidden_states=torch.ones(2, 64), router_logits=torch.zeros(2, 8), input_ids=ids)
     refresh_ids.assert_called_once_with(ids, 16)
+
+
+@pytest.fixture
+def _oot_moe_config(monkeypatch):
+    saved_registry = op_registry_oot.copy()
+    try:
+        op_registry_oot.clear()
+        monkeypatch.setattr(ascend_utils, "_ASCEND_CUSTOMOP_IS_REIGISTERED", False)
+        monkeypatch.setattr(router_factory, "current_platform", SimpleNamespace(is_cpu=lambda: False))
+        monkeypatch.setattr("vllm_ascend.logger.configure_ascend_file_logging", lambda *_args, **_kwargs: None)
+        monkeypatch.setattr("vllm_ascend.logger.configure_ascend_logging", lambda *_args, **_kwargs: None)
+        config = VllmConfig()
+        with set_current_vllm_config(config):
+            ascend_utils.register_ascend_customop(config)
+            yield config
+    finally:
+        op_registry_oot.clear()
+        op_registry_oot.update(saved_registry)
+
+
+@pytest.mark.parametrize(
+    "kwargs,expected",
+    [
+        ({}, AscendTopKRouter),
+        ({"use_grouped_topk": True, "num_expert_group": 2, "topk_group": 1}, AscendGroupedRouter),
+        ({"e_score_correction_bias": torch.zeros(8)}, AscendBiasRouter),
+        (
+            {"custom_routing_function": lambda **_: (torch.ones(1, 2), torch.zeros(1, 2, dtype=torch.int32))},
+            AscendCustomRouter,
+        ),
+        (
+            {
+                "zero_expert_type": "identity",
+                "num_logical_experts": 8,
+                "e_score_correction_bias": torch.zeros(8),
+            },
+            AscendZeroExpertRouter,
+        ),
+    ],
+)
+def test_upstream_factory_selects_ascend_routers(_oot_moe_config, kwargs, expected):
+    assert issubclass(FusedMoERouter, PluggableLayer)
+    assert FusedMoEFactory.__module__ == "vllm.model_executor.layers.fused_moe.layer"
+    router = router_factory.create_fused_moe_router(top_k=2, global_num_experts=8, **kwargs)
+    assert type(router) is expected
+    assert router.top_k == 2
+    assert router.global_num_experts == 8
+    assert router.routing_method_type == router.kernel_routing_method_type
+
+
+def test_bias_dtype_conversion_keeps_gate_parameter(_oot_moe_config, monkeypatch):
+    bias = torch.nn.Parameter(torch.arange(8, dtype=torch.float32), requires_grad=False)
+    router = FusedTopKBiasRouter(top_k=2, global_num_experts=8, e_score_correction_bias=bias)
+    calls = []
+
+    def gating(logits, **kwargs):
+        calls.append(kwargs)
+        return torch.ones(2, 2), torch.zeros(2, 2, dtype=torch.int32), None
+
+    monkeypatch.setattr(routers.torch_npu, "npu_moe_gating_top_k", gating, raising=False)
+    router._compute_routing(torch.zeros(2, 128), torch.zeros(2, 8, dtype=torch.bfloat16), None)
+    assert router.e_score_correction_bias is bias
+    assert bias.dtype == torch.float32
+    torch.testing.assert_close(calls[0]["bias"], bias.to(torch.bfloat16))
+
+
+@pytest.mark.parametrize("scoring_func,renormalize", [("softmax", True), ("sigmoid", False)])
+def test_routing_fallback_preserves_scores(_oot_moe_config, monkeypatch, scoring_func, renormalize):
+    router = FusedTopKRouter(top_k=2, global_num_experts=8, scoring_func=scoring_func, renormalize=renormalize)
+    logits = torch.arange(24, dtype=torch.float32).reshape(3, 8) / 7
+    if scoring_func == "sigmoid" and not renormalize:
+        assert not router.is_fused_supported(logits)
+    else:
+        monkeypatch.setattr(router, "is_fused_supported", lambda _: False)
+    weights, ids = router.select_experts(torch.zeros(3, 128), logits)
+    scores = logits.softmax(-1) if scoring_func == "softmax" else logits.sigmoid()
+    expected_weights, expected_ids = scores.topk(2, dim=-1)
+    if renormalize:
+        expected_weights /= expected_weights.sum(-1, keepdim=True)
+    torch.testing.assert_close(ids.long(), expected_ids, rtol=0, atol=0)
+    torch.testing.assert_close(weights, expected_weights, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("assign_after_init", [False, True])
+def test_eplb_router_wraps_state_and_skips_fused_map(_oot_moe_config, monkeypatch, assign_after_init):
+    monkeypatch.setattr(
+        "vllm_ascend.distributed.eplb.eplb_state.get_ep_group",
+        lambda: SimpleNamespace(world_size=1, rank_in_group=0),
+    )
+    state = EplbLayerState()
+    state.expert_load_view = torch.zeros(8, dtype=torch.int32)
+    state.logical_to_physical_map = torch.arange(8, dtype=torch.int64).reshape(8, 1)
+    state.logical_replica_count = torch.ones(8, dtype=torch.int64)
+    state.should_record_tensor = torch.tensor(True)
+    state.num_unpadded_tokens_tensors = [torch.tensor(2)]
+    if assign_after_init:
+        router = FusedTopKRouter(top_k=2, global_num_experts=8)
+        router.eplb_state = state
+    else:
+        router = FusedTopKRouter(top_k=2, global_num_experts=8, eplb_state=state)
+    assert isinstance(router.eplb_state, AscendEplbLayerState)
+    assert router.eplb_state.expert_load_view is state.expert_load_view
+    ids = torch.tensor([[1, 3]], dtype=torch.int32)
+    with pytest.raises((ValueError, RuntimeError)):
+        router._apply_eplb_mapping(ids)
+
+    table = torch.arange(8, dtype=torch.int32).reshape(1, 8)
+    router.eplb_state.expert_replica_routing_table = table
+    monkeypatch.setattr(eplb_router, "use_allgather_eplb", lambda: False)
+    expected = torch.tensor([[4, 6]], dtype=torch.int32)
+    with patch.object(torch.ops.vllm, "ascend_eplb_map_to_physical", return_value=expected) as mapping:
+        assert router._apply_eplb_mapping(ids) is expected
+    mapping.assert_called_once_with(ids, table)
+
+    router._use_gating_top_k_with_map = True
+    with patch.object(
+        torch.ops.vllm,
+        "ascend_eplb_map_to_physical",
+        side_effect=AssertionError("Physical IDs must not be mapped twice"),
+    ):
+        assert router._apply_eplb_mapping(ids) is ids
+
+
+def test_factory_builds_ascend_components_and_model_overrides(_oot_moe_config, monkeypatch, tmp_path):
+    from vllm.distributed import (
+        destroy_distributed_environment,
+        destroy_model_parallel,
+        init_distributed_environment,
+        initialize_model_parallel,
+    )
+
+    init_distributed_environment(1, 0, f"file://{tmp_path}/distributed", 0, "gloo")
+    initialize_model_parallel(1, 1, backend="gloo")
+    ascend_config = SimpleNamespace(
+        mix_placement=False,
+        enable_fused_mc2=False,
+        enable_force_eplb=False,
+        ascend_compilation_config=SimpleNamespace(
+            enable_static_kernel=False,
+            enable_super_kernel=False,
+            fuse_muls_add=False,
+        ),
+        eplb_config=SimpleNamespace(dynamic_eplb=False),
+    )
+    monkeypatch.setattr(routed_experts_module, "get_ascend_config", lambda: ascend_config)
+    monkeypatch.setattr(fused_moe_module, "get_ascend_config", lambda: ascend_config)
+    monkeypatch.setattr(
+        fused_moe_module,
+        "setup_moe_comm_method",
+        lambda moe_config, *_, **__: setattr(moe_config, "deepgemm_mega_moe", False),
+    )
+    monkeypatch.setattr(fused_moe_module, "get_moe_comm_method", lambda *_: None)
+
+    def make_moe(**kwargs):
+        return FusedMoEFactory(
+            num_experts=8,
+            top_k=2,
+            hidden_size=128,
+            intermediate_size=128,
+            params_dtype=torch.bfloat16,
+            tp_size=1,
+            dp_size=1,
+            pcp_size=1,
+            prefix="migration",
+            **kwargs,
+        )
+
+    try:
+        runner = make_moe(enable_eplb=True, num_redundant_experts=2)
+        assert isinstance(runner, fused_moe_module.AscendMoERunner)
+        assert isinstance(runner.routed_experts, AscendRoutedExperts)
+        assert type(runner.router) is AscendTopKRouter
+        assert isinstance(runner.eplb_state, AscendEplbLayerState)
+        assert runner.routed_experts.w13_weight.shape[0] == 10
+
+        state = TransformersMoEState()
+        explicit_router = FusedTopKRouter(top_k=2, global_num_experts=8)
+        model_runner = make_moe(
+            routed_experts_cls=GptOssRoutedExperts,
+            runner_cls=TransformersMoERunner,
+            runner_args={"moe_state": state},
+            router=explicit_router,
+            enable_eplb=True,
+            num_redundant_experts=2,
+        )
+        assert type(model_runner) is AscendTransformersMoERunner
+        assert type(model_runner.routed_experts) is AscendGptOssRoutedExperts
+        assert model_runner.router is explicit_router
+        assert isinstance(explicit_router.eplb_state, AscendEplbLayerState)
+        assert model_runner._moe_state is state
+        weight = model_runner.routed_experts.w13_weight
+        checkpoint = torch.arange(weight[0].numel(), dtype=torch.float32).to(weight.dtype)
+        checkpoint = checkpoint.reshape(weight.shape[2], weight.shape[1])
+        model_runner.routed_experts.weight_loader(weight, checkpoint, "w13_weight", "gpt_oss_w13", 0)
+        torch.testing.assert_close(weight[0], checkpoint.t(), rtol=0, atol=0)
+
+        table = torch.tensor([[0, 3], [2, 1]], dtype=torch.int32)
+        bias = torch.nn.Parameter(torch.arange(8, dtype=torch.float32), requires_grad=False)
+        vision_bias = torch.nn.Parameter(-bias.detach(), requires_grad=False)
+        vision_runner = make_moe(
+            hash_indices_table=table,
+            scoring_func="sqrtsoftplus",
+            e_score_correction_bias=bias,
+            bias_vl=vision_bias,
+            image_sentinel_lo=129257,
+        )
+        assert vision_runner.router.tid2eid is table
+        assert vision_runner.router.e_score_correction_bias is bias
+        assert vision_runner.router.bias_vl is vision_bias
+        assert vision_runner.router.image_sentinel_lo == 129257
+        assert dict(vision_runner.router.named_parameters())["e_score_correction_bias"] is bias
+        assert vision_runner.routed_experts.hash_indices_table is table
+    finally:
+        destroy_model_parallel()
+        destroy_distributed_environment()
+
+
+@pytest.mark.parametrize("scheme", ["plain", "grouped", "bias"])
+def test_310_router_replacements_initialize_contract(_oot_moe_config, scheme):
+    from vllm_ascend._310p.fused_moe.pluggable_router import (
+        AscendBiasRouter310,
+        AscendGroupedRouter310,
+        AscendTopKRouter310,
+    )
+
+    selected, replacement, kwargs = {
+        "plain": (FusedTopKRouter, AscendTopKRouter310, {}),
+        "grouped": (GroupedTopKRouter, AscendGroupedRouter310, {"num_expert_group": 2, "topk_group": 1}),
+        "bias": (FusedTopKBiasRouter, AscendBiasRouter310, {"e_score_correction_bias": torch.zeros(8)}),
+    }[scheme]
+    op_registry_oot.pop(selected.__name__)
+    selected.register_oot(replacement)
+    router = selected(top_k=2, global_num_experts=8, **kwargs)
+    assert type(router) is replacement
+    assert isinstance(router, selected)
+    assert router.use_grouped_topk == (scheme == "grouped")
+
+
+def test_pluggable_routers_keep_routed_experts_fast_paths(_oot_moe_config):
+    from vllm_ascend._310p.fused_moe.pluggable_router import AscendTopKRouter310
+
+    class _CustomSubRouter(AscendTopKRouter):
+        pass
+
+    for router in (
+        FusedTopKRouter(top_k=2, global_num_experts=8),
+        GroupedTopKRouter(top_k=2, global_num_experts=8, num_expert_group=2, topk_group=1),
+        FusedTopKBiasRouter(top_k=2, global_num_experts=8, e_score_correction_bias=torch.zeros(8)),
+        routers.AscendFusedTopKRouter(top_k=2, global_num_experts=8),
+    ):
+        assert routed_experts_module._is_native_fused_router(router)
+        assert type(router) in routed_experts_module._ASCEND_BUILTIN_ROUTERS
+
+    grouped = AscendGroupedTopKRouter(top_k=2, global_num_experts=8)
+    assert not routed_experts_module._is_native_fused_router(grouped)
+    assert type(grouped) in routed_experts_module._ASCEND_BUILTIN_ROUTERS
+
+    for router in (
+        CustomRoutingRouter(top_k=2, global_num_experts=8, custom_routing_function=lambda **_: None),
+        AscendTopKRouter310(top_k=2, global_num_experts=8),
+        _CustomSubRouter(top_k=2, global_num_experts=8),
+    ):
+        assert not routed_experts_module._is_native_fused_router(router)
+        assert type(router) not in routed_experts_module._ASCEND_BUILTIN_ROUTERS

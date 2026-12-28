@@ -37,7 +37,8 @@ def _patch_fused_moe_config() -> None:
             original_post_init(self)
         except NotImplementedError as exc:
             # TODO: Remove this workaround once upstream FusedMoEConfig.__post_init__
-            # delegates non-gated activation support to the active platform.
+            # delegates non-gated activation support to the active platform
+            # (https://github.com/vllm-project/vllm/pull/78471).
             # Upstream's final platform check rejects non-gated activations on OOT
             # platforms before Ascend can select its supported ReLU-squared experts.
             if (

@@ -14,10 +14,6 @@ We should keep in mind that Patch is not the best way to make vLLM Ascend compat
 
 ## How it works
 
-### MoE component registration
-
-MRV2 registers concrete Ascend router, expert, and runner subclasses through `PluggableLayer` using the upstream router contract from [vLLM #51006](https://github.com/vllm-project/vllm/pull/51006). `FusedMoEFactory` is no longer monkey-patched and `worker/patch_fused_moe.py` is removed; registered routers own Ascend EPLB mapping while `platform/patch_fused_moe.py` retains only the narrow `FusedMoEConfig.__post_init__` guard for non-gated `relu2_no_mul` experts.
-
 In `vllm_ascend/patch`, you can see the code structure as follows:
 
 ```text

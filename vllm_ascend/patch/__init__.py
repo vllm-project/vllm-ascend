@@ -257,7 +257,7 @@
 #       Wrap FusedMoEConfig.__post_init__ to allow `MoEActivation.RELU2_NO_MUL`
 #       on NPU while preserving all other upstream validation errors.
 #    Related PR (if no, explain why):
-#       No upstream platform hook for non-gated MoE activation validation yet.
+#       https://github.com/vllm-project/vllm/pull/78471
 #    Future Plan:
 #       Remove this patch once upstream FusedMoEConfig delegates non-gated
 #       activation support to the active platform.
