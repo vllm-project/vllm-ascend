@@ -166,6 +166,8 @@ jobs:
       profile_parse: ${{ steps.profile-options.outputs.parse }}
       single_node: ${{ steps.set-matrix.outputs.single_node }}
       multi_node: ${{ steps.set-matrix.outputs.multi_node }}
+      # Manual runs and Daily use the branch checkout. PR runs supply an explicit SHA.
+      matrix_sha: &matrix_sha ${{ inputs.vllm_ascend_ref != inputs.vllm_ascend_branch && inputs.vllm_ascend_ref || steps.checkout.outputs.commit }}
     steps:
       # The external scheduler dispatches scheduled runs with request_id empty,
       # test_cases=all and drain_pr_runs=true. Force-cancel PR-triggered runs
@@ -228,6 +230,7 @@ jobs:
           } >> $GITHUB_OUTPUT
 
       - name: Checkout repository
+        id: checkout
         uses: actions/checkout@v7 
         with:
           persist-credentials: false
@@ -237,7 +240,7 @@ jobs:
       - name: Fetch PR test config
         if: github.event_name == 'workflow_dispatch' && inputs.vllm_ascend_ref != ''
         env:
-          PR_REF: ${{ inputs.vllm_ascend_ref }}
+          PR_REF: *matrix_sha
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -314,6 +317,7 @@ jobs:
       soc_version: a2
       runner: ${{ matrix.test_config['run-on-recipe'] == true && 'linux-aarch64-a2b3-0' || 'linux-cpu-8' }}
       run_on_recipe: ${{ matrix.test_config['run-on-recipe'] == true }}
+      recipe_config_sha: ${{ needs.setup-vars.outputs.matrix_sha }}
       image: "swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend${{ inputs.image_repo_suffix }}:nightly-ci-${{ matrix.vllm_ascend_branch }}-a2${{ inputs.image_tag_suffix }}"
       ascend_log_prefix: ${{ needs.setup-vars.outputs.ascend_log_prefix }}/${{ matrix.vllm_ascend_branch }}
       vllm_ascend_branch: ${{ matrix.vllm_ascend_branch }}
