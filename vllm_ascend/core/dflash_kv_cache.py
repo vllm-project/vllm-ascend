@@ -121,16 +121,19 @@ def _resize_window(group: KVCacheGroup, target_bytes: int, prefix_unit: int | No
     spec = specs.pop()
     if not isinstance(spec, SlidingWindowSpec) or not isinstance(spec.block_stride_alignment, MultipleOf):
         return group
-    # DFlash SWA requires whole-block prefix hits. Otherwise choose the largest
-    # divisor that fits one target page to limit the number of block IDs per request.
-    unit = lcm(spec.block_stride_alignment.base, prefix_unit or 1)
-    limit = prefix_unit or min(group.block_size, target_bytes * group.block_size // spec.real_page_size_bytes)
+    # A sub-kernel hash unit can only be a partial hit. Keep it as an
+    # alignment constraint and let vLLM validate the final manager's support.
+    kernel = spec.block_stride_alignment.base
+    unit = lcm(kernel, prefix_unit or 1)
+    limit = min(group.block_size, target_bytes * group.block_size // spec.real_page_size_bytes)
+    if prefix_unit is not None and prefix_unit >= kernel:
+        limit = prefix_unit
     for span in range(limit // unit * unit, 0, -unit):
         if group.block_size % span == 0:
             resized = replace(spec, block_size=span, page_size_padded=None)
             # Pad only the window to join the uniform target pool. Each kernel
             # page must still start on a whole BF16 element after the split.
-            kernel_pages = span // spec.block_stride_alignment.base
+            kernel_pages = span // kernel
             if (
                 resized.real_page_size_bytes <= target_bytes
                 and target_bytes % (kernel_pages * spec.dtype.itemsize) == 0
@@ -138,6 +141,10 @@ def _resize_window(group: KVCacheGroup, target_bytes: int, prefix_unit: int | No
                 resized = replace(resized, page_size_padded=target_bytes)
             return replace(group, block_size=span, kv_cache_specs=dict.fromkeys(group.layer_names, resized))
     return group
+
+
+def _bytes_per_block(groups: list[KVCacheGroup]) -> int:
+    return sum(max(g.page_size_bytes for g in pool) for pool in _pools_by_page_size(groups))
 
 
 def compact_dflash_pages(config: VllmConfig, groups: list[KVCacheGroup]) -> list[KVCacheGroup]:
@@ -150,10 +157,11 @@ def compact_dflash_pages(config: VllmConfig, groups: list[KVCacheGroup]) -> list
         return groups
 
     padded = {spec: replace(spec, page_size_padded=target_bytes) for spec in targets}
+    prefix_unit = config.cache_config.prefix_match_unit
     compact = []
     for group in groups:
         if issubclass(group.manager_cls, DFlashSlidingWindowManager):
-            group = _resize_window(group, target_bytes, config.cache_config.prefix_match_unit)
+            group = _resize_window(group, target_bytes, prefix_unit)
         else:
             layers = {name: padded.get(spec, spec) for name, spec in group.kv_cache_specs.items()}
             group = replace(group, kv_cache_specs=layers)
@@ -162,5 +170,18 @@ def compact_dflash_pages(config: VllmConfig, groups: list[KVCacheGroup]) -> list
         compact.append(group)
 
     # A separate full draft region may cost more than padding on small models.
-    size = sum(max(g.page_size_bytes for g in pool) for pool in _pools_by_page_size(compact))
+    size = _bytes_per_block(compact)
+    if prefix_unit is not None:
+        # Compare the block IDs needed to cover one original block per group.
+        # Very short windows can erase the savings from smaller pages.
+        unsplit = compact.copy()
+        blocks = len(groups)
+        for i, (old, new) in enumerate(zip(groups, compact)):
+            if prefix_unit < new.block_size < old.block_size:
+                unsplit[i] = old
+                blocks += old.block_size // new.block_size - 1
+        if blocks > len(groups):
+            unsplit_size = _bytes_per_block(unsplit)
+            if blocks * size >= len(groups) * unsplit_size:
+                compact, size = unsplit, unsplit_size
     return compact if size < max(g.page_size_bytes for g in groups) else groups

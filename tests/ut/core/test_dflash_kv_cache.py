@@ -29,7 +29,7 @@ BLOCK = 4608
 REPLAY_PAGE = 2_392_848  # TP2 GDN state rounded to 36 FP32-aligned kernel pages.
 
 
-def _hybrid(monkeypatch, tp=2, *, replay=True, prefix=True):
+def _hybrid(monkeypatch, tp=2, *, replay=True, prefix=True, block_size=BLOCK):
     config = SimpleNamespace(
         model_config=SimpleNamespace(
             supports_kv_cache_grouping=False,
@@ -70,16 +70,17 @@ def _hybrid(monkeypatch, tp=2, *, replay=True, prefix=True):
         attention_config=SimpleNamespace(hisparse_config=None),
     )
     target = AttentionSpec(
-        block_size=BLOCK, num_kv_heads=1, head_size=256, dtype=torch.int8, kv_quant_mode=KVQuantMode.CUSTOM
+        block_size=block_size, num_kv_heads=1, head_size=256, dtype=torch.int8, kv_quant_mode=KVQuantMode.CUSTOM
     )
-    draft = AttentionSpec(block_size=BLOCK, num_kv_heads=8 // tp, head_size=128, dtype=torch.bfloat16)
+    draft = AttentionSpec(block_size=block_size, num_kv_heads=8 // tp, head_size=128, dtype=torch.bfloat16)
     window = replace(draft, block_size=128)
     state = MambaSpec(
-        block_size=BLOCK,
+        block_size=block_size,
         shapes=gdn_mamba_state_shape_from_config(config),
         dtypes=gdn_mamba_state_dtype_from_config(config),
         mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
-        page_size_padded=9 * MIB // tp,
+        # The hybrid planner sizes this page using the INT8 draft geometry.
+        page_size_padded=draft.real_page_size_bytes // 2,
     )
     window_config = DFlashSlidingWindowManager.layer_config(
         window, sliding_window=4096, num_speculative_tokens=5, max_in_flight_steps=2, num_lookahead_tokens=5
@@ -234,6 +235,19 @@ def test_explicit_prefix_unit_matches_window(monkeypatch, tp, unit):
     window = plan.kv_cache_groups[-1].kv_cache_specs["swa0"]
     assert window.page_size_bytes == max(target.page_size_bytes, window.real_page_size_bytes)
     assert plan.kv_cache_tensors[0].size < 2 * 16 * 18 * MIB // tp
+
+
+@pytest.mark.parametrize("block_size,window", [(6400, 1280), (3456, 1152), (2432, 2432)])
+def test_sub_kernel_prefix_unit(monkeypatch, block_size, window):
+    config, layers = _hybrid(monkeypatch, block_size=block_size)
+    config.cache_config.prefix_match_unit = 64
+    monkeypatch.setattr(DFlashSlidingWindowManager, "supports_fine_grained_hash_lookup", True)
+    plan = _plan(config, layers)
+    groups = plan.kv_cache_groups
+    assert [g.block_size for g in groups] == [block_size] * 4 + [window]
+    assert resolve_kv_cache_block_sizes(plan, config) == (block_size, 64)
+    if window < block_size:
+        assert groups[-1].kv_cache_specs["swa0"].page_size_bytes == groups[0].kv_cache_specs["target0"].page_size_bytes
 
 
 def _register(monkeypatch, tp, role, connector, replay):
