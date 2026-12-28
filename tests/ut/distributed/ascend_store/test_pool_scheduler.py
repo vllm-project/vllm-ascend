@@ -32,6 +32,7 @@ import torch
 from vllm import SamplingParams
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
 from vllm.utils.hashing import sha256
+from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.output import KVConnectorBlockState, NewRequestData
 from vllm.v1.core.sched.scheduler import Scheduler
@@ -285,17 +286,18 @@ def test_joint_prefix_group_ownership_survives_scheduler_conversion_and_empty_pp
     )
     result, original_groups = _plan_native_dspark_groups(config, layer_specs, target, draft, empty_pp_layers)
     assert result.dspark_draft_only_group_ids == (0, 3)
-    if vllm_version_is("0.35.0"):
-        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+    from vllm.v1.engine.core import plan_kv_cache
 
-        scheduler_config = generate_scheduler_kv_cache_config([result])
-    else:
-        from vllm.v1.engine.core import plan_kv_cache
-
-        # Core constructs a fresh scheduler config without worker-specific attributes.
-        scheduler_plan = replace(result, kv_cache_tensors=[])
-        with patch("vllm.v1.core.kv_cache_planning.plan_kv_cache", return_value=(scheduler_plan, [result])):
-            scheduler_config, _ = plan_kv_cache(config, [{}], [0], scheduler_plan.kv_cache_groups)
+    # Core constructs a fresh scheduler config without worker-specific attributes.
+    scheduler_plan = replace(result, kv_cache_tensors=[])
+    # The Ascend owner-map wrapper captures the upstream planner at import, so
+    # patch that binding: patching the module attribute leaves the wrapper
+    # calling the real planner.
+    with patch(
+        "vllm_ascend.patch.platform.patch_kv_cache_owner_map._OriginalPlanKVCache",
+        return_value=(scheduler_plan, [result]),
+    ):
+        scheduler_config, _ = plan_kv_cache(config, [{}], [0], scheduler_plan.kv_cache_groups)
     assert scheduler_config.dspark_draft_only_group_ids == (0, 3)
     assert scheduler_config.kv_cache_groups[0].layer_names == []
     assert scheduler_config.kv_cache_groups[1].kv_cache_specs == ({} if empty_pp_layers else layer_specs)
@@ -373,12 +375,7 @@ def _plan_native_dspark_groups(config, layer_specs, target, draft, empty_pp_laye
     with patch.object(AscendKVCacheConfigBuilder, "_get_native_groups", return_value=groups):
         annotated = builder.get_kv_cache_groups(config, layer_configs)
     worker_names = {"target-only"} if empty_pp_layers else {"target-only", *layer_specs}
-    if vllm_version_is("0.35.0"):
-        from vllm.v1.core.kv_cache_planning import _project_kv_cache_groups_to_worker
-
-        projected = _project_kv_cache_groups_to_worker(annotated, {name: layer_configs[name] for name in worker_names})
-    else:
-        projected = [group.for_layers(worker_names) for group in annotated]
+    projected = [group.for_layers(worker_names) for group in annotated]
     before = copy.deepcopy(projected)
     planned = KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=projected)
     with patch.object(DefaultKVCacheConfigBuilder, "get_kv_cache_config_from_groups", return_value=planned):
@@ -1439,7 +1436,7 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
             lora_request=None,
             prefill_token_ids=list(range(32)),
         )
-        if vllm_version_is("0.35.0"):
+        if vllm_version_is("0.36.0"):
             new_request = NewRequestData(**request_fields, block_ids=([0, 1],))
         else:
             new_request = NewRequestData(**request_fields, packed_block_ids=(array("i", [0, 1]),))
@@ -2394,6 +2391,38 @@ class TestKVPoolSchedulerUpdateConnectorOutput(unittest.TestCase):
         scheduler.update_connector_output(output)
         self.assertFalse(scheduler.has_pending_push_work())
         scheduler._block_pool.free_blocks.assert_called_once_with(list(reversed(pinned_blocks)))
+
+    def test_pending_block_frees_require_saves_to_hold_all_references(self):
+        scheduler = self._make_scheduler()
+        connector = object.__new__(AscendStoreConnector)
+        connector.connector_scheduler = scheduler
+        pool = BlockPool(num_gpu_blocks=2, enable_caching=False, hash_block_size=16)
+        scheduler.bind_gpu_block_pool(pool)
+        blocks = pool.get_new_blocks(1)
+        block_id = blocks[0].block_id
+        events = {}
+        for req_id in ("r1", "r2"):
+            meta = ReqMeta(
+                req_id, block_ids_by_group=[[block_id]], can_save=True, boundary_puts=[BoundaryPut(0, block_id, 16)]
+            )
+            scheduler.retain_blocks_for_save(meta)
+            assert meta.event_id is not None
+            events[meta.event_id] = 1
+
+        # A running request still holds the block, so waiting cannot help.
+        self.assertTrue(connector.has_pending_push_work())
+        self.assertFalse(connector.has_pending_block_frees())
+        pool.free_blocks(blocks)
+        self.assertTrue(connector.has_pending_block_frees())
+
+        output = KVConnectorOutput(kv_connector_worker_meta=AscendStoreKVConnectorWorkerMetadata(events))
+        scheduler.update_connector_output(output)
+        self.assertEqual(pool.get_num_free_blocks(), 0)
+        self.assertTrue(connector.has_pending_block_frees())
+        scheduler.update_connector_output(output)
+        self.assertEqual(pool.get_num_free_blocks(), 1)
+        self.assertFalse(connector.has_pending_block_frees())
+        self.assertFalse(connector.has_pending_push_work())
 
     def test_colliding_save_event_ids_are_retried(self):
         scheduler = self._make_scheduler()
