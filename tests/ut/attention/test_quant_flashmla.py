@@ -150,7 +150,7 @@ def test_quant_flashmla_external_forward_passes_descales(monkeypatch):
         attn_mask=None,
     )
     impl = SimpleNamespace(
-        use_quant_flashmla=True,
+        fa_quant_layer=True,
         kv_lora_rank=512,
         num_heads=8,
         fak_descale_float=k_descale,
@@ -186,7 +186,7 @@ def test_quant_flashmla_metadata_buffers_keep_rope_bf16():
         scale=0.125,
         dtype=torch.float8_e4m3fn,
         use_mla_rope=True,
-        use_quant_flashmla=True,
+        fa_quant_layer=True,
     )
     builder = FlashMLAMetadataBuilder(
         impl,
@@ -214,7 +214,7 @@ def test_quant_flashmla_no_rope_writer_scales_only_latent_cache(monkeypatch, ret
         num_kv_heads=1,
         kv_lora_rank=512,
         qk_rope_head_dim=64,
-        use_quant_flashmla=True,
+        fa_quant_layer=True,
         fak_descale_reciprocal=torch.tensor([4.0], dtype=torch.float32),
     )
     positional = torch.full((2, 64), 3.0, dtype=torch.bfloat16)

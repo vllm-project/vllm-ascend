@@ -77,7 +77,6 @@ class TestMLAPrefillMerge(unittest.TestCase):
         impl.head_padding = int(heads == 3)
         impl.scale = 1.0
         impl.fa_quant_layer = False
-        impl.use_quant_flashmla = False
         impl.get_context_block_table = lambda meta: torch.zeros(1, 1, dtype=torch.int32)
         impl.get_context_seq_len_npu = lambda index, meta: torch.tensor([2], dtype=torch.int32)
         impl.kv_b_proj = lambda x: (torch.zeros(x.shape[0], heads * (4 + width)),)
@@ -229,7 +228,7 @@ class TestMLAPrefillMerge(unittest.TestCase):
         impl.head_padding = 4
         impl.qk_nope_head_dim, impl.qk_rope_head_dim = 128, 64
         impl.qk_head_dim, impl.v_head_dim = 192, 128
-        impl.fa_quant_layer = impl.use_quant_flashmla = impl.support_fp8_attention = fp8_cache
+        impl.fa_quant_layer = impl.support_fp8_attention = fp8_cache
         impl.fak_descale_float = torch.tensor([0.5])
         impl.scale = 192**-0.5
 
@@ -334,7 +333,7 @@ class TestMLAPrefillMerge(unittest.TestCase):
                 impl.sliding_window = 1024
                 self.assertEqual(select([impl], torch.float16), expected)
                 impl.sliding_window = None
-            impl.fa_quant_layer = impl.use_quant_flashmla = True
+            impl.fa_quant_layer = True
             impl.dtype = torch.float8_e4m3fn
             self.assertEqual(select([impl], torch.bfloat16), expected)
             for change in (dict(num_heads=8), dict(qk_head_dim=128), dict(v_head_dim=192)):

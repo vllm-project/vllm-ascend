@@ -1386,12 +1386,12 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
 
 class AscendFlashMLAMetadataBuilder(AscendMLAMetadataBuilder):
     def _decode_name(self, impl):
-        return "QuantFlashMLA" if impl.use_quant_flashmla else "FlashMLA"
+        return "QuantFlashMLA" if impl.fa_quant_layer else "FlashMLA"
 
     def _make_decode_state(self, impl, device):
         attn_mask = self.attn_mask_builder.get_splitfuse_attn_mask()
         adapter = None
-        if impl.use_quant_flashmla:
+        if impl.fa_quant_layer:
             adapter = QuantFlashMLAImpl.load(
                 QuantFlashMLAConfig(
                     impl.num_heads,
@@ -1590,7 +1590,6 @@ class AscendMLAImpl(MLAAttentionImpl):
         self.mlapo_num_heads = self.num_heads
         self.mlapo_weight_quant_mode = 3
         self._mlapo_uses_native_weights = False
-        self.use_quant_flashmla = self.use_flashmla and self.fa_quant_layer
         dflash_draft_window = kwargs.get("dflash_draft_window", False)
         self.a3_mla_adapter = None
         if supports_a3_mla(
@@ -1650,15 +1649,6 @@ class AscendMLAImpl(MLAAttentionImpl):
         else:
             x = torch.bmm(x.transpose(0, 1), self.W_UV).transpose(0, 1)
         return x.reshape(-1, self.num_heads * self.v_head_dim)
-
-    def _v_up_proj_fp8_batch_major(self, x: torch.Tensor) -> torch.Tensor:
-        """Project native FP8 output with the existing fusion and fallback gates."""
-        if x.shape[0] > 1 and self.head_padding == 0 and self._supports_fused_v_up_proj_size():
-            return self._v_up_proj_batch_major(x)
-        x = x.transpose(0, 1).contiguous()
-        if self.head_padding > 0:
-            x = x[: self.num_heads]
-        return self._v_up_proj(x)
 
     # Return `ql_nope`, `q_pe`
     def _q_proj_and_k_up_proj(self, x, *, projected_q=None):
@@ -1764,9 +1754,9 @@ class AscendMLAImpl(MLAAttentionImpl):
         elif not getattr(self, "use_dcp", False):
             self._prepare_prolog_v3_weights_after_loading()
         self._prepare_strided_kv_workspace()
-        if self.use_flashmla and (self.supports_prolog_v3_writer() or (self.use_quant_flashmla and self.use_mla_rope)):
+        if self.use_flashmla and (self.supports_prolog_v3_writer() or (self.fa_quant_layer and self.use_mla_rope)):
             self._prepare_flashmla_writer_buffers()
-            if self.use_quant_flashmla and self._quant_flashmla_prolog_workspace is None:
+            if self.fa_quant_layer and self._quant_flashmla_prolog_workspace is None:
                 self._prepare_quant_flashmla_prolog_workspace()
         self._check_fused_preprocess_lora_compatibility()
 
@@ -1797,7 +1787,7 @@ class AscendMLAImpl(MLAAttentionImpl):
 
     def _prepare_flashmla_writer_buffers(self) -> None:
         """Keep a bounded dense PROLOG workspace alive across graph replay."""
-        if self.use_quant_flashmla:
+        if self.fa_quant_layer:
             if self.fak_descale_reciprocal.numel() != 1:
                 raise ValueError("QuantFlashMLA requires a single per-tensor latent KV scale")
             if self._quant_flashmla_writer_scales is None:
@@ -1820,7 +1810,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         # existing PROLOG limit for the unquantized writer.
         block_size = (
             min(AscendMLABackendBase.get_supported_kernel_block_sizes())
-            if self.use_quant_flashmla
+            if self.fa_quant_layer
             else min(self.vllm_config.cache_config.block_size, PROLOG_V3_MAX_BLOCK_SIZE)
         )
         shape = (cdiv(capacity, block_size), block_size, self.num_kv_heads)
@@ -1924,7 +1914,6 @@ class AscendMLAImpl(MLAAttentionImpl):
 
     def _load_fa_quant_scales(self):
         layer = self.vllm_config.compilation_config.static_forward_context[self.layer_name]
-        self.quant_kscale = layer.quant_kscale
         self.fak_descale_float = layer.fak_descale_float
         self.fak_descale_reciprocal = layer.fak_descale_reciprocal
 
@@ -2140,14 +2129,13 @@ class AscendMLAImpl(MLAAttentionImpl):
         cache_kv_c, cache_k_pe = kv_cache[:2]
         num_heads = cache_k_pe.size(2)
         latent_kv_dim = cache_kv_c.size(-1)
-        use_quant_flashmla = self.use_quant_flashmla
-        if use_quant_flashmla and not (cache_kv_c.dtype == cache_k_pe.dtype == torch.float8_e4m3fn):
-            raise ValueError("QuantFlashMLA prefill history requires FP8 latent and positional cache.")
 
         toks = prefill_metadata.chunked_context.seq_tot[i]
         context_seq_len_npu = self.get_context_seq_len_npu(i, attn_metadata)
         context_start = prefill_metadata.chunked_context.starts[i]
-        if use_quant_flashmla:
+        if self.fa_quant_layer:
+            if not (cache_kv_c.dtype == cache_k_pe.dtype == torch.float8_e4m3fn):
+                raise ValueError("QuantFlashMLA prefill history requires FP8 latent and positional cache.")
             # Gather the stored FP8 bits with the original token/page strides.
             packed = load_mla_cache_context_rows(
                 cache_kv_c.view(torch.int8),
@@ -2232,7 +2220,7 @@ class AscendMLAImpl(MLAAttentionImpl):
             if kv_c_normed.numel() == 0:
                 continue
             kv_c_normed = kv_c_normed.reshape(-1, kv_c_normed.shape[-1])
-            if self.fa_quant_layer and self.support_fp8_attention:
+            if self.fa_quant_layer:
                 kv_c_normed = torch.mul(kv_c_normed.to(self.fak_descale_float.dtype), self.fak_descale_float).to(
                     torch.bfloat16
                 )
@@ -2345,7 +2333,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         k_pe = k_pe.view(num_tokens, self.num_kv_heads, self.qk_rope_head_dim)
         cache_k_nope = kv_c_normed
         cache_k_pe = k_pe
-        if self.use_quant_flashmla:
+        if self.fa_quant_layer:
             # QuantFlashMLA applies k_descale to the complete 576-wide dot.
             # Quantize the latent slice with the checkpoint's static scale,
             # while keeping the positional slice as a raw FP8 cast; decode Q
@@ -2418,12 +2406,12 @@ class AscendMLAImpl(MLAAttentionImpl):
                 kv_no_split,
                 kv_cache,
                 slots,
-                return_quantized_current=return_current_kv and self.use_quant_flashmla,
+                return_quantized_current=return_current_kv and self.fa_quant_layer,
             )
             if return_current_kv:
                 return kv_cache[1], kv_cache[0], current_k_pe, current_k_nope
             return kv_cache[1], kv_cache[0]
-        if self.use_quant_flashmla and any(not cache.is_contiguous() for cache in kv_cache):
+        if self.fa_quant_layer and any(not cache.is_contiguous() for cache in kv_cache):
             current_k_pe, current_k_nope = self._exec_quant_flashmla_kv_writer(
                 kv_no_split, cos, sin, kv_cache, slots, return_quantized_current=return_current_kv
             )
@@ -3009,9 +2997,6 @@ class AscendMLAImpl(MLAAttentionImpl):
         sin: torch.Tensor,
         kv_cache: tuple[torch.Tensor, torch.Tensor],
         slots: torch.Tensor,
-        *,
-        quantize_query: bool,
-        quantize_kv: bool | None = None,
     ):
         if cos is None or sin is None:
             raise RuntimeError("PROLOG_V3 MLA preprocessing requires cos/sin tables.")
@@ -3022,8 +3007,6 @@ class AscendMLAImpl(MLAAttentionImpl):
         rope_sin = self._flatten_prolog_rope_table(sin, num_tokens)
         rope_cos = self._flatten_prolog_rope_table(cos, num_tokens)
         writer_cache, writer_slots, scatter_history = self._prolog_v3_writer_workspace(num_tokens, kv_cache, slots)
-        if quantize_kv is None:
-            quantize_kv = self.fa_quant_layer
         outputs = torch_npu.npu_mla_prolog_v3(
             token_x=token_x,
             weight_dq=weights["weight_dq"],
@@ -3041,17 +3024,14 @@ class AscendMLAImpl(MLAAttentionImpl):
             rmsnorm_epsilon_ckv=self.kv_a_layernorm.variance_epsilon,
             cache_mode="PA_BSND",
             query_norm_flag=False,
-            query_quant_mode=1 if (quantize_query and self.fa_quant_layer) else 0,
-            kv_cache_quant_mode=int(quantize_kv),
+            # QuantFlashMLA encodes Q and KV after the BF16 prolog.
+            query_quant_mode=0,
+            kv_cache_quant_mode=0,
             ckvkr_repo_mode=0,
             quant_scale_repo_mode=0,
             # PROLOG quantization tiles are independent of KV cache page size.
             tile_size=128,
-            quant_scale_ckv=(
-                (self.fak_descale_reciprocal if self.support_fp8_attention else self.quant_kscale[:, :1])
-                if quantize_kv
-                else None
-            ),
+            quant_scale_ckv=None,
             **branch,
         )
         if scatter_history:
@@ -3096,8 +3076,6 @@ class AscendMLAImpl(MLAAttentionImpl):
             attn_metadata.decode.sin,
             (nope[:pages], rope[:pages]),
             slots[:num_tokens],
-            quantize_query=False,
-            quantize_kv=False,
         )
         q_nope, q_rope = self._unpack_prolog_decode_q(q_nope, q_rope, num_tokens)
         if self.use_dcp:
@@ -3207,15 +3185,13 @@ class AscendMLAImpl(MLAAttentionImpl):
                 prolog_cache = kv_cache
                 prolog_slots = history_slots
 
-            prolog_outputs = self._run_prolog_v3(
+            decode_q_nope, decode_q_pe, *_ = self._run_prolog_v3(
                 hidden_states[:num_decode_tokens],
                 attn_metadata.decode.cos,
                 attn_metadata.decode.sin,
                 prolog_cache,
                 prolog_slots,
-                quantize_query=True,
             )
-            decode_q_nope, decode_q_pe, decode_dequant_scale = prolog_outputs[:3]
             decode_q_nope, decode_q_pe = self._unpack_prolog_decode_q(decode_q_nope, decode_q_pe, num_decode_tokens)
             decode_q_nope, decode_q_pe = self.reorg_decode_q(decode_q_nope, decode_q_pe)
             if decode_requires_current_kv:
@@ -3231,7 +3207,6 @@ class AscendMLAImpl(MLAAttentionImpl):
                 decode_q_pe,
                 kv_cache[0],
                 kv_cache[1],
-                dequant_scale_q_nope=decode_dequant_scale,
                 current_k_nope=current_k_nope,
                 current_k_pe=current_k_pe,
             )
@@ -3280,13 +3255,12 @@ class AscendMLAImpl(MLAAttentionImpl):
                 prolog_cache = kv_cache
                 prolog_slots = prefill_slots
 
-            prolog_outputs = self._run_prolog_v3(
+            self._run_prolog_v3(
                 hidden_states[num_decode_tokens:num_actual_tokens],
                 prefill_cos,
                 prefill_sin,
                 prolog_cache,
                 prolog_slots,
-                quantize_query=False,
             )
 
             if prefill_requires_current_kv:
@@ -3301,10 +3275,6 @@ class AscendMLAImpl(MLAAttentionImpl):
                 prefill_current_k_nope, prefill_current_k_pe = self._gather_current_kv_from_cache(
                     kv_cache, prefill_slots
                 )
-            if self.fa_quant_layer and self.support_fp8_attention:
-                prefill_current_k_nope = torch.mul(
-                    prefill_current_k_nope.to(self.fak_descale_float.dtype), self.fak_descale_float
-                ).to(prefill_current_k_nope.dtype)
             projected = self.kv_b_proj(prefill_current_k_nope.reshape(-1, self.kv_lora_rank))[0]
             projected = projected.view(-1, self.num_heads, self.qk_nope_head_dim + self.v_head_dim)
             prefill_k_nope, prefill_value = projected.split([self.qk_nope_head_dim, self.v_head_dim], dim=-1)
@@ -3361,7 +3331,6 @@ class AscendMLAImpl(MLAAttentionImpl):
             sin,
             kv_cache,
             slots,
-            quantize_query=False,
         )
 
     def exec_kv_prefill(
@@ -3415,7 +3384,7 @@ class AscendMLAImpl(MLAAttentionImpl):
 
         if not self.use_mla_rope:
             k_pe, k_nope = self._exec_kv_no_rope(kv_no_split, kv_cache, slots)
-        elif self.use_quant_flashmla and any(not cache.is_contiguous() for cache in kv_cache):
+        elif self.fa_quant_layer and any(not cache.is_contiguous() for cache in kv_cache):
             k_pe, k_nope = self._exec_quant_flashmla_kv_writer(
                 kv_no_split, cos, sin, kv_cache, slots, return_bf16_kv=return_bf16_kv
             )
@@ -3487,7 +3456,6 @@ class AscendMLAImpl(MLAAttentionImpl):
         k_pe = decode_preprocess_res.k_pe
         assert q_nope is not None and q_pe is not None
         assert k_nope is not None and k_pe is not None
-        dequant_scale_q_nope = decode_preprocess_res.dequant_scale_q_nope
         decode_meta = attn_metadata.decode
         assert decode_meta is not None
         # TODO: The CANN package is expected to support num_heads that are not
@@ -3497,26 +3465,14 @@ class AscendMLAImpl(MLAAttentionImpl):
         # shape of knope/k_pe for npu graph mode should be:
         # [num_blocks, num_kv_heads, block_size, self.kv_lora_rank/self.qk_rope_head_dim]
         actual_seq_lengths = None
-        if self.fa_quant_layer and not self.support_fp8_attention:
-            nz_fmt_last_dim = 16
-            k_nope = k_nope.view(
-                -1, self.num_kv_heads, self.kv_lora_rank // (nz_fmt_last_dim * 2), block_size, nz_fmt_last_dim * 2
-            )
-            if self.qk_rope_head_dim == 0:
-                k_pe = k_nope.new_empty(k_nope.shape[0], self.num_kv_heads, 0, block_size, nz_fmt_last_dim)
-            else:
-                k_pe = k_pe.view(
-                    -1, self.num_kv_heads, self.qk_rope_head_dim // nz_fmt_last_dim, block_size, nz_fmt_last_dim
-                )
+        k_nope = k_nope.view(-1, self.num_kv_heads, block_size, self.kv_lora_rank)
+        # An empty RoPE cache cannot infer the block count from a zero-width view.
+        if self.qk_rope_head_dim == 0:
+            k_pe = k_nope.new_empty(k_nope.shape[0], self.num_kv_heads, block_size, 0)
         else:
-            k_nope = k_nope.view(-1, self.num_kv_heads, block_size, self.kv_lora_rank)
-            # mla_nope_skip_kpe_view: empty rope cache cannot view(-1, ..., 0)
-            if self.qk_rope_head_dim == 0:
-                k_pe = k_nope.new_empty(k_nope.shape[0], self.num_kv_heads, block_size, 0)
-            else:
-                k_pe = k_pe.view(-1, self.num_kv_heads, block_size, self.qk_rope_head_dim)
+            k_pe = k_pe.view(-1, self.num_kv_heads, block_size, self.qk_rope_head_dim)
 
-        attn_output_shape: tuple | None = None
+        attn_output_shape: tuple[int, ...]
         draft_window = None
         # TODO: Drop SpecDecoding after V1/310P MTP paths use DecodeOnly and
         # verify that their FIA query layout still matches graph capture.
@@ -3570,33 +3526,6 @@ class AscendMLAImpl(MLAAttentionImpl):
                 assert actual_seq_lengths is not None
                 query_width = max(end - start for start, end in zip([0, *actual_seq_lengths], actual_seq_lengths))
                 draft_window = MLADraftWindow(self.sliding_window, block_size, query_width)
-            if self.fa_quant_layer:
-                assert dequant_scale_q_nope is not None
-                dequant_scale_q_nope = dequant_scale_q_nope.view(num_tokens, self.num_heads)
-        elif self.fa_quant_layer:
-            attn_mask = None
-            sparse_mode = 0
-            actual_seq_lengths = None
-            if self.support_fp8_attention:
-                input_layout = "BNSD"
-                q_nope = q_nope.view(num_tokens, self.num_heads, 1, -1).contiguous()
-                q_pe = q_pe.view(num_tokens, self.num_heads, 1, -1)
-                if self.head_padding > 0:
-                    q_pe = F.pad(q_pe, (0, 0, 0, 0, 0, self.head_padding), "constant", 0)
-                    q_nope = F.pad(q_nope, (0, 0, 0, 0, 0, self.head_padding), "constant", 0)
-                assert dequant_scale_q_nope is not None
-                dequant_scale_q_nope = dequant_scale_q_nope.view(num_tokens, self.num_heads, 1)
-                attn_output_shape = (num_tokens, self.num_heads_padded, 1, self.kv_lora_rank)
-            else:
-                input_layout = "BSND_NBSD"
-                q_nope = q_nope.view(num_tokens, 1, self.num_heads, -1).contiguous()
-                q_pe = q_pe.view(num_tokens, 1, self.num_heads, -1).contiguous()
-                if self.head_padding > 0:
-                    q_pe = F.pad(q_pe, (0, 0, 0, self.head_padding), "constant", 0)
-                    q_nope = F.pad(q_nope, (0, 0, 0, self.head_padding), "constant", 0)
-                assert dequant_scale_q_nope is not None
-                dequant_scale_q_nope = dequant_scale_q_nope.view(num_tokens, 1, self.num_heads)
-                attn_output_shape = (self.num_heads_padded, num_tokens, 1, self.kv_lora_rank)
         else:
             # The output layout is set to NBSD to eliminate the need for a
             # transpose operation after attention.
@@ -3611,13 +3540,6 @@ class AscendMLAImpl(MLAAttentionImpl):
             attn_output_shape = (self.num_heads_padded, num_tokens, 1, self.kv_lora_rank)
             sparse_mode = 0
             attn_mask = None
-
-        fp8_token_major_output = self.fa_quant_layer and self.support_fp8_attention
-        if fp8_token_major_output and input_layout == "TND_NTD":
-            # CANN 9.2 FP8 TND_NTD can retain token-major data order.
-            # Request native TND and normalize the output in the V projection.
-            input_layout = "TND"
-            attn_output_shape = (num_tokens, self.num_heads_padded, self.kv_lora_rank)
 
         # mla_nope_zero_rope64: FIA MLA requires rope D=64. All-zero rope
         # keeps NoPE scores and stays on the kv_lora_rank=512 MLA kernel.
@@ -3643,6 +3565,8 @@ class AscendMLAImpl(MLAAttentionImpl):
         common_kwargs = {
             "num_query_heads": self.num_heads_padded,
             "num_key_value_heads": self.num_kv_heads,
+            "query_rope": q_pe,
+            "key_rope": k_pe,
             "input_layout": input_layout,
             "atten_mask": attn_mask,
             "sparse_mode": sparse_mode,
@@ -3656,18 +3580,6 @@ class AscendMLAImpl(MLAAttentionImpl):
             # The window includes the current token. FIA counts only preceding tokens here.
             common_kwargs["pre_tokens"] = self.sliding_window - 1
             common_kwargs["next_tokens"] = 0
-        common_kwargs["query_rope"] = q_pe
-        common_kwargs["key_rope"] = k_pe
-        if self.fa_quant_layer:
-            extra_fa_args = {
-                "query_quant_mode": 3,
-                "key_quant_mode": 0,
-                "value_quant_mode": 0,
-                "dequant_scale_query": dequant_scale_q_nope,
-                "dequant_scale_key": self.fak_descale_float,
-                "dequant_scale_value": self.fak_descale_float,
-            }
-            common_kwargs.update(extra_fa_args)
         if _EXTRA_CTX.capturing:
             workspace = get_capture_resource(
                 ("mla_fia_v2_workspace", num_tokens),
@@ -3706,8 +3618,6 @@ class AscendMLAImpl(MLAAttentionImpl):
         else:
             attn_output, _ = torch_npu.npu_fused_infer_attention_score_v2(q_nope, k_nope, k_nope, **common_kwargs)
 
-        if fp8_token_major_output:
-            return self._v_up_proj_fp8_batch_major(attn_output)
         if self.head_padding > 0:
             attn_output = attn_output[: self.num_heads]
         return self._v_up_proj(attn_output)
@@ -3739,7 +3649,7 @@ class AscendMLAImpl(MLAAttentionImpl):
                 packed_query = flash.query
                 packed_query[..., : self.kv_lora_rank].copy_(preprocessed.ql_nope)
                 packed_query[..., self.kv_lora_rank :].copy_(preprocessed.q_pe)
-            if self.use_quant_flashmla:
+            if self.fa_quant_layer:
                 q_descale = preprocessed.dequant_scale_q_nope
                 if q_descale is None:
                     raise RuntimeError("QuantFlashMLA requires the per-token-head query descale from MLA preprocessing")
@@ -3814,9 +3724,7 @@ class AscendMLAImpl(MLAAttentionImpl):
                 cos = None
                 sin = None
             cache_index = cache_index.view(bsz, -1) if quantized_x.dim() == 3 else cache_index.view(-1)
-            cache_mode = "PA_BSND"
             weight_quant_mode = self.mlapo_weight_quant_mode
-            quant_scale_ckv = self.fak_descale_reciprocal if self.fa_quant_layer else None
         else:
             quantized_x, dynamic_scale = torch_npu.npu_dynamic_quant(hidden_states)
             dequant_scale_x = dynamic_scale.view(-1, 1)
@@ -3830,13 +3738,9 @@ class AscendMLAImpl(MLAAttentionImpl):
             else:
                 cos = None
                 sin = None
-            cache_mode = "PA_NZ" if self.fa_quant_layer else "PA_BSND"
             weight_quant_mode = 2
-            # v3 full-quant uses a per-tensor kv scale; quant_kscale is one scalar
-            # broadcast to (1, Hckv), so slice out the single per-tensor value.
-            quant_scale_ckv = self.quant_kscale[:, :1] if self.fa_quant_layer else None
 
-        decode_q_nope, decode_q_pe, dequant_scale_q_nope, _, _ = mla_prolog(
+        decode_q_nope, decode_q_pe, *_ = mla_prolog(
             kv_cache=decode_k_nope,
             kr_cache=decode_k_pe,
             token_x=quantized_x,
@@ -3853,11 +3757,11 @@ class AscendMLAImpl(MLAAttentionImpl):
             dequant_scale_w_dq=dequant_scale_w_dq,
             dequant_scale_w_uq_qr=dequant_scale_w_uq_qr,
             dequant_scale_w_dkv_kr=dequant_scale_w_dkv_kr,
-            cache_mode=cache_mode,
-            query_quant_mode=1 if self.fa_quant_layer else 0,
+            cache_mode="PA_BSND",
+            query_quant_mode=0,
             weight_quant_mode=weight_quant_mode,
-            kv_cache_quant_mode=1 if self.fa_quant_layer else 0,
-            quant_scale_ckv=quant_scale_ckv,
+            kv_cache_quant_mode=0,
+            quant_scale_ckv=None,
         )
 
         decode_q_nope = decode_q_nope.view(bsz, self.mlapo_num_heads, self.kv_lora_rank)
@@ -3881,7 +3785,6 @@ class AscendMLAImpl(MLAAttentionImpl):
             decode_q_pe,
             decode_k_nope,
             decode_k_pe,
-            dequant_scale_q_nope=dequant_scale_q_nope,
             current_k_nope=current_k_nope,
             current_k_pe=current_k_pe,
         )
@@ -3969,19 +3872,11 @@ class AscendMLAImpl(MLAAttentionImpl):
         )
         decode_q_pe = self.rope_single(decode_q_pe, cos, sin)
         dequant_scale_q_nope = None
-        if self.fa_quant_layer and self.support_fp8_attention:
-            if self.use_quant_flashmla:
-                joint_query, dequant_scale_q_nope = _quantize_flashmla_query(
-                    decode_ql_nope, decode_q_pe, self.fak_descale_float
-                )
-                decode_ql_nope, decode_q_pe = joint_query.split((self.kv_lora_rank, self.qk_rope_head_dim), dim=-1)
-            else:
-                decode_ql_nope, dequant_scale_q_nope = torch_npu.npu_dynamic_quant(
-                    decode_ql_nope, dst_type=torch.float8_e4m3fn
-                )
-                decode_q_pe = (decode_q_pe / dequant_scale_q_nope.unsqueeze(-1) / self.fak_descale_float).to(
-                    torch.bfloat16
-                )
+        if self.fa_quant_layer:
+            joint_query, dequant_scale_q_nope = _quantize_flashmla_query(
+                decode_ql_nope, decode_q_pe, self.fak_descale_float
+            )
+            decode_ql_nope, decode_q_pe = joint_query.split((self.kv_lora_rank, self.qk_rope_head_dim), dim=-1)
         decode_slots = attn_metadata.slot_mapping[:num_decode_tokens:1]
         if attn_metadata.external_flashmla is not None:
             decode_slots = attn_metadata.external_flashmla.slots
@@ -4149,7 +4044,6 @@ class AscendMLAImpl(MLAAttentionImpl):
                 sin[:decode_rows],
                 scratch,
                 indices[:decode_rows],
-                quantize_query=False,
             )
             if decode:
                 q, q_rope = self._unpack_prolog_decode_q(query, query_rope, decode_rows)
@@ -4301,12 +4195,6 @@ class AscendMLAImpl(MLAAttentionImpl):
                 )
             )
         )
-        can_use_dcp_prolog = (
-            self.enable_mlapo
-            and not self.fa_quant_layer
-            and not self.use_mla_rope
-            and attn_metadata.num_decode_tokens > 0
-        )
         quant_prolog_workspace = getattr(self, "_quant_flashmla_prolog_workspace", None)
         if (
             quant_prolog_workspace is not None
@@ -4337,9 +4225,9 @@ class AscendMLAImpl(MLAAttentionImpl):
                 layer_name, hidden_states, kv_cache, attn_metadata
             )
         elif (
-            (self.fa_quant_layer or self.enable_mlapo)
+            self.enable_mlapo
             and not fused_mla_cache
-            and (not decode_requires_current_kv or can_use_dcp_prolog)
+            and (not decode_requires_current_kv or (not self.use_mla_rope and num_decode_tokens > 0))
             # The fused prolog writes only local KV, while sharded decode must gather it.
             and not self.is_pcp_decode_sharded
             # The fused prolog cannot carry a QKV-A-fused output gate.

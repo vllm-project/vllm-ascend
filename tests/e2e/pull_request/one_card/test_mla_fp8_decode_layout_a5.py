@@ -34,7 +34,6 @@ ROPE_DIM = 64
 VALUE_DIM = 128
 BLOCK_SIZE = 128
 TOKEN_COUNTS = (1, 2, 4, 8, 16, 32)
-FP8_MAX_QUERY_TOKENS_PER_SEQ = 16
 # Keep speculative query lengths valid, including the 32-token case, and
 # leave room for different per-sequence lengths inside one cache block.
 INITIAL_KV_LEN = 47
@@ -108,23 +107,21 @@ def test_bf16_flashmla_band_at_model_limit_a5():
     assert_markers(output, 4)
 
 
-def _inputs(num_tokens, fp8, seed):
+def _inputs(num_tokens, seed):
     generator = torch.Generator(device="cpu").manual_seed(seed)
-    dtype = torch.float8_e4m3fn if fp8 else torch.bfloat16
 
-    def tensor(shape, tensor_dtype):
-        return (torch.randn(shape, generator=generator) * 0.5).to(tensor_dtype).npu()
+    def tensor(shape):
+        return (torch.randn(shape, generator=generator) * 0.5).bfloat16().npu()
 
     return DecodeMLAPreprocessResult(
-        ql_nope=tensor((num_tokens, NUM_HEADS, LATENT_DIM), dtype),
-        q_pe=tensor((num_tokens, NUM_HEADS, ROPE_DIM), torch.bfloat16),
-        k_nope=tensor((num_tokens, BLOCK_SIZE, 1, LATENT_DIM), dtype),
-        k_pe=tensor((num_tokens, BLOCK_SIZE, 1, ROPE_DIM), torch.bfloat16),
-        dequant_scale_q_nope=torch.ones(num_tokens, NUM_HEADS, device="npu") if fp8 else None,
+        ql_nope=tensor((num_tokens, NUM_HEADS, LATENT_DIM)),
+        q_pe=tensor((num_tokens, NUM_HEADS, ROPE_DIM)),
+        k_nope=tensor((num_tokens, BLOCK_SIZE, 1, LATENT_DIM)),
+        k_pe=tensor((num_tokens, BLOCK_SIZE, 1, ROPE_DIM)),
     )
 
 
-def _case(monkeypatch, num_tokens, speculative, fp8):
+def _case(monkeypatch, num_tokens, speculative):
     # Bypass model construction only. FIA, _forward_decode, both V projection
     # helpers and graph_task_update remain the production implementations.
     impl = AscendMLAImpl.__new__(AscendMLAImpl)
@@ -136,14 +133,8 @@ def _case(monkeypatch, num_tokens, speculative, fp8):
     impl.v_head_dim = VALUE_DIM
     impl.scale = (LATENT_DIM + ROPE_DIM) ** -0.5
     impl.sliding_window = None
-    impl.support_fp8_attention = True
-    impl.fa_quant_layer = fp8
-    impl.fak_descale_float = torch.ones(1, device="npu")
     impl.layer_name = "attn"
     query_tokens_per_seq = num_tokens if speculative else 1
-    if speculative and fp8:
-        # The tested CANN 9.2 FP8 path supports at most 16 queries per sequence.
-        query_tokens_per_seq = min(query_tokens_per_seq, FP8_MAX_QUERY_TOKENS_PER_SEQ)
     num_seqs = num_tokens // query_tokens_per_seq
     impl.speculative_config = (
         SimpleNamespace(
@@ -175,32 +166,16 @@ def _case(monkeypatch, num_tokens, speculative, fp8):
 
 
 def _reference(impl, inputs, metadata, speculative):
-    """Native FIA with independent FP32 CPU and explicit-copy projections.
-
-    TND_NTD is deliberately never a reference: the affected FP8 bundle can
-    report an NTD shape while retaining token-major flattened values.
-    """
+    """Use token-major FIA output as an independent reference for the head-major path."""
     num_tokens = inputs.ql_nope.shape[0]
     if speculative:
         query = inputs.ql_nope
         query_rope = inputs.q_pe
         layout = "TND"
-        query_scale = inputs.dequant_scale_q_nope
     else:
         query = inputs.ql_nope.view(num_tokens, NUM_HEADS, 1, LATENT_DIM)
         query_rope = inputs.q_pe.view(num_tokens, NUM_HEADS, 1, ROPE_DIM)
         layout = "BNSD"
-        query_scale = inputs.dequant_scale_q_nope.view(num_tokens, NUM_HEADS, 1) if impl.fa_quant_layer else None
-    quant_args = {}
-    if impl.fa_quant_layer:
-        quant_args = dict(
-            query_quant_mode=3,
-            key_quant_mode=0,
-            value_quant_mode=0,
-            dequant_scale_query=query_scale,
-            dequant_scale_key=impl.fak_descale_float,
-            dequant_scale_value=impl.fak_descale_float,
-        )
     key = inputs.k_nope.view(-1, 1, BLOCK_SIZE, LATENT_DIM)
     key_rope = inputs.k_pe.view(-1, 1, BLOCK_SIZE, ROPE_DIM)
     token_major, _ = torch_npu.npu_fused_infer_attention_score_v2(
@@ -219,7 +194,6 @@ def _reference(impl, inputs, metadata, speculative):
         block_size=BLOCK_SIZE,
         actual_seq_qlen=metadata.decode.actual_seq_lengths_q,
         actual_seq_kvlen=metadata.decode.seq_lens_list,
-        **quant_args,
     )
     token_major = token_major.reshape(num_tokens, NUM_HEADS, LATENT_DIM)
     return _cpu_projection_reference(impl, token_major), _explicit_copy_projection(impl, token_major)
@@ -247,11 +221,10 @@ def _assert_output(actual, expected):
 )
 @pytest.mark.parametrize("num_tokens", TOKEN_COUNTS)
 @pytest.mark.parametrize("speculative", [False, True], ids=["ordinary", "speculative"])
-@pytest.mark.parametrize("fp8", [True, False], ids=["fp8", "bf16_control"])
 @torch.inference_mode()
-def test_mla_decode_output_to_v_projection_a5(monkeypatch, num_tokens, speculative, fp8):
-    impl, metadata, _ = _case(monkeypatch, num_tokens, speculative, fp8)
-    inputs = _inputs(num_tokens, fp8, seed=41)
+def test_mla_decode_output_to_v_projection_a5(monkeypatch, num_tokens, speculative):
+    impl, metadata, _ = _case(monkeypatch, num_tokens, speculative)
+    inputs = _inputs(num_tokens, seed=41)
     expected, explicit_copy = _reference(impl, inputs, metadata, speculative)
     actual = impl._forward_decode(inputs, BLOCK_SIZE, metadata)
     _assert_output(actual, expected)
@@ -265,10 +238,10 @@ def test_mla_decode_output_to_v_projection_a5(monkeypatch, num_tokens, speculati
 @torch.inference_mode()
 def test_mla_swa_left_boundary(monkeypatch):
     window = 32
-    impl, metadata, _ = _case(monkeypatch, num_tokens=2, speculative=True, fp8=False)
+    impl, metadata, _ = _case(monkeypatch, num_tokens=2, speculative=True)
     impl.sliding_window = window
     metadata.decode.seq_lens_list = [window + 1]
-    inputs = _inputs(2, fp8=False, seed=41)
+    inputs = _inputs(2, seed=41)
     # With zero queries, the marker at KV position 0 contributes 1 at
     # query position window - 1 and falls outside the next query's window.
     inputs.ql_nope.zero_()
@@ -287,11 +260,10 @@ def test_mla_swa_left_boundary(monkeypatch):
 )
 @pytest.mark.parametrize("num_tokens", TOKEN_COUNTS)
 @pytest.mark.parametrize("speculative", [False, True], ids=["ordinary", "speculative"])
-@pytest.mark.parametrize("fp8", [True, False], ids=["fp8", "bf16_control"])
 @torch.inference_mode()
-def test_mla_decode_graph_replay_changed_inputs_a5(monkeypatch, num_tokens, speculative, fp8):
-    impl, metadata, extra_context = _case(monkeypatch, num_tokens, speculative, fp8)
-    inputs = _inputs(num_tokens, fp8, seed=41)
+def test_mla_decode_graph_replay_changed_inputs_a5(monkeypatch, num_tokens, speculative):
+    impl, metadata, extra_context = _case(monkeypatch, num_tokens, speculative)
+    inputs = _inputs(num_tokens, seed=41)
     expected, explicit_copy = _reference(impl, inputs, metadata, speculative)
     for _ in range(2):
         impl._forward_decode(inputs, BLOCK_SIZE, metadata)
@@ -306,11 +278,7 @@ def test_mla_decode_graph_replay_changed_inputs_a5(monkeypatch, num_tokens, spec
         extra_context.capturing = False
     assert len(graph.tasks) == 1
     saved_layout = graph.tasks[0].kwargs["input_layout"]
-    if speculative:
-        expected_layout = "TND" if fp8 else "TND_NTD"
-    else:
-        expected_layout = "BNSD" if fp8 else "BNSD_NBSD"
-    assert saved_layout == expected_layout
+    assert saved_layout == ("TND_NTD" if speculative else "BNSD_NBSD")
     update_stream = torch.npu.Stream()
     # The captured FIA task waits for its ExternalEvent on the first replay too.
     resolved_tasks = graph.resolve_tasks(ContextSource({impl.layer_name: metadata}))
@@ -322,7 +290,7 @@ def test_mla_decode_graph_replay_changed_inputs_a5(monkeypatch, num_tokens, spec
     _assert_output(actual, explicit_copy.cpu())
 
     for update_index, seed in enumerate((73, 109)):
-        fresh = _inputs(num_tokens, fp8, seed)
+        fresh = _inputs(num_tokens, seed)
         for persistent, replacement in zip(inputs, fresh):
             if persistent is not None:
                 persistent.copy_(replacement)
@@ -366,8 +334,8 @@ def _projection_time_us(project):
 )
 @pytest.mark.parametrize("num_tokens", TOKEN_COUNTS[1:])
 @torch.inference_mode()
-def test_mla_fp8_v_projection_fusion_a5(monkeypatch, record_property, num_tokens):
-    impl, _, _ = _case(monkeypatch, num_tokens, speculative=False, fp8=True)
+def test_mla_batch_major_v_projection_fusion_a5(monkeypatch, record_property, num_tokens):
+    impl, _, _ = _case(monkeypatch, num_tokens, speculative=False)
     generator = torch.Generator(device="cpu").manual_seed(151)
     token_major = torch.randn(num_tokens, NUM_HEADS, LATENT_DIM, generator=generator).bfloat16().npu()
     expected = _cpu_projection_reference(impl, token_major)
@@ -435,7 +403,6 @@ def test_quant_flashmla_prefill_reads_fp8_history_across_pages(monkeypatch, use_
         qk_head_dim=head_dim + rope_dim,
         v_head_dim=head_dim,
         scale=1.0 / (head_dim + rope_dim) ** 0.5,
-        use_quant_flashmla=True,
         fa_quant_layer=True,
         support_fp8_attention=True,
         fak_descale_float=torch.tensor([0.5], device=device),

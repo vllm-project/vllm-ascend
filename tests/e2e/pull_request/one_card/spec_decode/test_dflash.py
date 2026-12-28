@@ -65,7 +65,7 @@ def test_a3_dflash_mla_window_replay():
         a3_mla_adapter=adapter,
         dtype=torch.bfloat16,
         use_mla_rope=False,
-        use_quant_flashmla=False,
+        fa_quant_layer=False,
         vllm_config=SimpleNamespace(speculative_config=object()),
     )
     builder = FlashMLAMetadataBuilder(impl, device, 3, None)

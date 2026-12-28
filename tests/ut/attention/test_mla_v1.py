@@ -691,7 +691,6 @@ def test_mla_sharded_decode_empty_rank_writes_pcp_kv() -> None:
 def test_mla_pcp_prefill_gathers_padded_cache_inputs() -> None:
     impl = AscendMLAImpl.__new__(AscendMLAImpl)
     impl.is_pcp_decode_sharded = False
-    impl.use_quant_flashmla = False
     captured: dict[str, torch.Tensor] = {}
 
     def fake_gather(tensors, slot_mapping, num_decode_tokens):
@@ -771,7 +770,7 @@ def test_mla_pcp_prefill_gathers_padded_cache_inputs() -> None:
 def test_mla_pcp_nope_prefill_trims_gathered_outputs() -> None:
     impl = AscendMLAImpl.__new__(AscendMLAImpl)
     impl.is_pcp_decode_sharded = False
-    impl.use_quant_flashmla = False
+    impl.fa_quant_layer = False
 
     def fake_gather(tensors, slot_mapping, num_decode_tokens):
         assert num_decode_tokens == 0
@@ -1857,14 +1856,14 @@ class TestAscendMLAImpl(TestBase):
                 ):
                     self._rebuild_impl()
             with set_model_tag("dspark_head"):
-                self.assertTrue(self._rebuild_impl(AscendFlashMLAImpl).use_quant_flashmla)
+                self.assertTrue(self._rebuild_impl(AscendFlashMLAImpl).fa_quant_layer)
             fa_quant.return_value = False
-            self.assertFalse(self._rebuild_impl().use_quant_flashmla)
+            self.assertFalse(self._rebuild_impl().fa_quant_layer)
 
             resolved = MLAQuantization(fa_quant_layer=True, dtype=torch.float8_e4m3fn, is_k3_dspark_draft=True)
             with self.assertRaisesRegex(ValueError, "require QuantFlashMLA"):
                 self._rebuild_impl(mla_quantization=resolved)
-            self.assertTrue(self._rebuild_impl(AscendFlashMLAImpl, mla_quantization=resolved).use_quant_flashmla)
+            self.assertTrue(self._rebuild_impl(AscendFlashMLAImpl, mla_quantization=resolved).fa_quant_layer)
 
     def _rebuild_impl(self, impl_cls=AscendMLAImpl, **overrides):
         return impl_cls(**(self.impl_kwargs | overrides))
@@ -2055,7 +2054,7 @@ class TestAscendMLAImpl(TestBase):
         self.impl.fused_qkv_a_proj.weight_scale = torch.randn(64)
 
         mock_layer = MagicMock()
-        mock_layer.quant_kscale = torch.randn(128)
+        mock_layer.fak_descale_reciprocal = torch.ones(1)
         mock_layer.fak_descale_float = torch.randn(1)
         self.impl.vllm_config = MagicMock()
         self.impl.vllm_config.compilation_config = MagicMock()
@@ -2102,7 +2101,7 @@ class TestAscendMLAImpl(TestBase):
         self.assertTrue(hasattr(self.impl, "dequant_scale_w_dq"))
         self.assertTrue(hasattr(self.impl, "dequant_scale_w_uq_qr"))
         self.assertTrue(hasattr(self.impl, "dequant_scale_w_dkv_kr"))
-        self.assertFalse(hasattr(self.impl, "quant_kscale"))
+        self.assertFalse(hasattr(self.impl, "fak_descale_reciprocal"))
 
     @patch("torch_npu.npu_format_cast")
     @patch(
@@ -2116,7 +2115,7 @@ class TestAscendMLAImpl(TestBase):
         self._setup_mlapo_weight_prep_mocks()
 
         mock_layer = MagicMock()
-        mock_layer.quant_kscale = torch.randn(1, 512)
+        mock_layer.fak_descale_reciprocal = torch.ones(1)
         mock_layer.fak_descale_float = torch.randn(1)
         self.impl.vllm_config.compilation_config = MagicMock()
         self.impl.vllm_config.compilation_config.static_forward_context = {"layer_0": mock_layer}
@@ -2125,7 +2124,7 @@ class TestAscendMLAImpl(TestBase):
         self.impl._process_weights_for_fused(torch.float16)
         self.assertTrue(hasattr(self.impl, "dequant_scale_w_dq"))
         self.assertTrue(hasattr(self.impl, "dequant_scale_w_dkv_kr"))
-        self.assertTrue(hasattr(self.impl, "quant_kscale"))
+        self.assertTrue(hasattr(self.impl, "fak_descale_reciprocal"))
         self.assertTrue(hasattr(self.impl, "fak_descale_float"))
 
     @patch("vllm_ascend.attention.mla_v1.get_current_hardware_profile")
@@ -3259,58 +3258,6 @@ class TestAscendMLAImpl(TestBase):
         call_kwargs = mock_npu_fused_infer_attention_score_v2.call_args.kwargs
         self.assertEqual(call_kwargs.get("num_query_heads"), impl.num_heads_padded)
 
-    @patch("vllm_ascend.ascend_forward_context.get_forward_context")
-    @patch("torch_npu.npu_fused_infer_attention_score_v2")
-    def test_forward_decode_with_fa_quant(self, mock_npu_fused_infer_attention_score_v2, mock_get_forward_context):
-        # test fa_quant_layer is True
-        B = 2
-        N = self.impl.num_heads  # use num_heads instead of num_kv_heads
-        BS = 100
-        HD = self.impl.v_head_dim
-        self.impl.kv_lora_rank = 256
-        self.impl.spec_token_num = 1
-        self.impl._v_up_proj = MagicMock()
-        self.impl._v_up_proj.return_value = torch.randn(B, self.impl.num_kv_heads, HD)
-        q_nope = torch.randn(B, N, self.impl.qk_nope_head_dim)
-        q_pe = torch.randn(B, N, self.impl.qk_rope_head_dim)
-        k_nope = torch.randn(BS, self.impl.num_kv_heads, self.impl.kv_lora_rank)
-        k_pe = torch.randn(BS, self.impl.num_kv_heads, self.impl.qk_rope_head_dim)
-        attn_metadata = MagicMock()
-        attn_metadata.attn_state = AscendAttentionState.SpecDecoding
-        attn_metadata.decode = MagicMock()
-        attn_metadata.decode.actual_seq_qlen = MagicMock()
-        attn_metadata.decode.actual_seq_kvlen = MagicMock()
-        attn_metadata.decode.actual_seq_lengths_q = [10, 20]
-        attn_metadata.decode.attn_mask = MagicMock()
-        self.impl.fa_quant_layer = True
-        self.impl.speculative_config = MagicMock()
-        self.impl.fak_descale_float = torch.randn(1)  # add fak_descale_float attribute
-
-        mock_npu_fused_infer_attention_score_v2.return_value = [
-            torch.randn(B, self.impl.num_kv_heads, self.impl.kv_lora_rank),
-            None,
-        ]
-        mock_get_forward_context.return_value = MagicMock(capturing=False, additional_kwargs={"capturing": False})
-        dequant_scale_q_nope = torch.randn(B, N)  # shape is [B, num_heads]
-        result = self.impl._forward_decode(
-            DecodeMLAPreprocessResult(
-                q_nope,
-                q_pe,
-                k_nope,
-                k_pe,
-                dequant_scale_q_nope=dequant_scale_q_nope,
-            ),
-            BS,
-            attn_metadata,
-        )
-
-        self.assertEqual(result.shape[0], B)
-        self.assertEqual(result.shape[1], self.impl.num_kv_heads)
-        self.assertEqual(result.shape[2], HD)
-        fia_kwargs = mock_npu_fused_infer_attention_score_v2.call_args.kwargs
-        self.assertEqual(fia_kwargs["query_quant_mode"], 3)
-        torch.testing.assert_close(fia_kwargs["dequant_scale_query"].reshape(B, N), dequant_scale_q_nope)
-
     @patch("vllm_ascend.attention.mla_v1.get_current_vllm_config")
     def test_projection_rebinds_once_after_lora_initialization(self, mock_config):
         mock_config.return_value = self.impl.vllm_config
@@ -3354,7 +3301,7 @@ def test_mla_nope_decode_preserves_current_kv_contract():
     """DCP needs current KV tensors in addition to the paged NoPE cache."""
     impl = AscendMLAImpl.__new__(AscendMLAImpl)
     impl.use_mla_rope = True
-    impl.use_quant_flashmla = False
+    impl.fa_quant_layer = False
     impl.num_kv_heads = 1
     impl.kv_lora_rank = 4
     impl.qk_rope_head_dim = 0
@@ -3519,7 +3466,7 @@ def test_mla_runtime_pcp_paths_follow_metadata_layout() -> None:
     impl.use_pcp = True
     impl.is_pcp_decode_sharded = False
     impl.use_mla_rope = False
-    impl.use_quant_flashmla = False
+    impl.fa_quant_layer = False
     impl.num_kv_heads = 1
     impl.kv_lora_rank = 2
     impl.qk_rope_head_dim = 1

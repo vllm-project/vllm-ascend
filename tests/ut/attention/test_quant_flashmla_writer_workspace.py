@@ -17,7 +17,7 @@ MANAGER_BLOCK_SIZES = (16, 32, 128, 6144)
 
 def _impl(manager_block_size, capacity, quant=True):
     return SimpleNamespace(
-        use_quant_flashmla=quant,
+        fa_quant_layer=quant,
         _quant_flashmla_writer_scales=None,
         _flashmla_writer_buffers=None,
         fak_descale_reciprocal=torch.tensor([4.0]),

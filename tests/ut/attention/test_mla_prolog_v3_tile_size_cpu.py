@@ -24,8 +24,7 @@ def _load_run_prolog_v3(torch, torch_npu):
 
 
 @pytest.mark.parametrize("page_size", [128, 768])
-@pytest.mark.parametrize("quant_mode", [0, 1])
-def test_prolog_tile_size_is_independent_of_cache_pages(page_size, quant_mode):
+def test_prolog_tile_size_is_independent_of_cache_pages(page_size):
     torch = SimpleNamespace(int64=object())
     outputs = object()
     operator = MagicMock(return_value=outputs)
@@ -44,21 +43,18 @@ def test_prolog_tile_size_is_independent_of_cache_pages(page_size, quant_mode):
     impl = SimpleNamespace(
         q_a_layernorm=norm,
         kv_a_layernorm=norm,
-        fa_quant_layer=bool(quant_mode),
-        support_fp8_attention=False,
-        quant_kscale=MagicMock(),
         _prepare_prolog_v3_token=MagicMock(return_value=(hidden_states, {}, weights)),
         _flatten_prolog_rope_table=lambda table, _: table,
         _prolog_v3_writer_workspace=lambda *_: (cache, slots, False),
     )
 
-    assert run(impl, hidden_states, object(), object(), cache, slots, quantize_query=True) is outputs
+    assert run(impl, hidden_states, object(), object(), cache, slots) is outputs
 
     operator.assert_called_once()
     passed = operator.call_args.kwargs
     assert passed["tile_size"] == 128
-    assert passed["kv_cache_quant_mode"] == quant_mode
-    assert passed["query_quant_mode"] == quant_mode
+    assert passed["kv_cache_quant_mode"] == 0
+    assert passed["query_quant_mode"] == 0
     assert passed["cache_mode"] == "PA_BSND"
     assert passed["kv_cache"] is cache[0]
     assert passed["kr_cache"] is cache[1]

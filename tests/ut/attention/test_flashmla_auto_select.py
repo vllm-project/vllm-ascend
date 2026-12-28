@@ -191,7 +191,7 @@ def test_selected_builder_creates_decode_state(monkeypatch, mode, dcp):
         parallel_config=SimpleNamespace(decode_context_parallel_size=2 if dcp else 1),
         scheduler_config=SimpleNamespace(max_num_seqs=16),
     )
-    impl = SimpleNamespace(use_quant_flashmla=mode == "quant_flash", num_heads=8, scale=1.0)
+    impl = SimpleNamespace(fa_quant_layer=mode == "quant_flash", num_heads=8, scale=1.0)
     state = Mock()
     adapter = Mock()
     monkeypatch.setattr(mla_v1, "FlashMLAMetadataBuilder", state)

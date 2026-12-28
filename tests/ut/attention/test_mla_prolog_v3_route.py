@@ -122,7 +122,6 @@ def _make_impl(layer_index=0) -> AscendMLAImpl:
     impl = AscendMLAImpl.__new__(AscendMLAImpl)
     impl.layer_name = f"model.layers.{layer_index}.self_attn.attn"
     impl.use_flashmla = False
-    impl.use_quant_flashmla = False
     impl._is_k3_dspark_draft = False
     impl.dcp_q_replicate_enabled = False
     impl.use_mla_rope = True
@@ -476,7 +475,6 @@ def test_post_load_skips_unused_prolog_weights(monkeypatch, excluded_path):
     elif excluded_path == "fa_quant":
         impl.fa_quant_layer = True
         impl._mlapo_uses_native_weights = False
-        owner.quant_kscale = torch.ones(1)
         owner.fak_descale_float = torch.ones(1)
         owner.fak_descale_reciprocal = torch.ones(1)
     elif excluded_path == "unsupported_quant":
@@ -943,7 +941,8 @@ def test_dcp_prolog_buffers_survive_reloads_and_use_disjoint_workspaces(block_si
     "num_decode,padding,layerwise",
     [(0, 0, False), (0, 3, False), (2, 0, False), (2, 3, False), (2, 0, True)],
 )
-def test_mla_preprocess_prolog_v3_replaces_rmsnorm_rope_cache_writer(num_decode, padding, layerwise):
+@pytest.mark.parametrize("cache_factory", [_component_major_cache, _token_fused_cache])
+def test_mla_preprocess_prolog_v3_replaces_rmsnorm_rope_cache_writer(num_decode, padding, layerwise, cache_factory):
     impl = _make_impl()
     order = []
     if layerwise:
@@ -959,7 +958,7 @@ def test_mla_preprocess_prolog_v3_replaces_rmsnorm_rope_cache_writer(num_decode,
         side_effect=lambda tensor: (torch.zeros(tensor.shape[0], impl.num_heads * (impl.qk_nope_head_dim + ROPE_DIM)),)
     )
     impl.rope_single = MagicMock(side_effect=lambda tensor, _cos, _sin: tensor)
-    nope, rope = _component_major_cache()
+    nope, rope = cache_factory()
     nope.fill_(1.0)
     rope.fill_(2.0)
 
@@ -1010,6 +1009,12 @@ def test_mla_preprocess_prolog_v3_replaces_rmsnorm_rope_cache_writer(num_decode,
             1 + bool(num_decode)
         )
     assert mock_prolog.call_count == 1 + bool(num_decode)
+    for call in mock_prolog.call_args_list:
+        assert call.kwargs["query_quant_mode"] == call.kwargs["kv_cache_quant_mode"] == 0
+        assert call.kwargs["quant_scale_ckv"] is None
+        assert call.kwargs["cache_mode"] == "PA_BSND"
+        assert call.kwargs["tile_size"] == BLOCK_SIZE
+    assert impl.kv_b_proj.call_args.args[0].dtype == nope.dtype
     mock_legacy.assert_not_called()
     assert (decode is not None) == bool(num_decode)
     assert prefill is not None
@@ -1429,74 +1434,6 @@ def test_mla_preprocess_prolog_v3_supports_dcp_current_kv_split(monkeypatch):
     assert mock_scatter.call_args.kwargs["key_cache"] is nope
     assert mock_scatter.call_args.kwargs["value_cache"] is rope
     assert torch.equal(mock_scatter.call_args.kwargs["slot_mapping"], torch.tensor([10]))
-
-
-def test_mla_preprocess_prolog_v3_keeps_prefill_query_unquantized_for_fa_quant():
-    impl = _make_impl()
-    total_tokens = 3
-    qkv_lora = torch.zeros(total_tokens, impl.q_lora_rank + FUSED_DIM)
-    impl.fused_qkv_a_proj = MagicMock(return_value=(qkv_lora,))
-    impl.q_a_layernorm = MagicMock(side_effect=lambda tensor: tensor)
-    impl.q_proj = MagicMock(
-        side_effect=lambda tensor: (torch.zeros(tensor.shape[0], impl.num_heads * (impl.qk_nope_head_dim + ROPE_DIM)),)
-    )
-    impl.rope_single = MagicMock(side_effect=lambda tensor, _cos, _sin: tensor)
-    impl.fa_quant_layer = True
-    impl.support_fp8_attention = True
-    impl.quant_kscale = torch.tensor([[2.0]])
-    impl.fak_descale_reciprocal = torch.tensor(4.0)
-    impl.fak_descale_float = torch.tensor(0.25)
-    nope, rope = _token_fused_cache()
-
-    num_decode = 1
-    num_prefill = 2
-    hidden = torch.randn(num_decode + num_prefill, 128)
-    metadata = SimpleNamespace(
-        external_flashmla=None,
-        num_decode_tokens=num_decode,
-        num_actual_tokens=num_decode + num_prefill,
-        slot_mapping=torch.tensor([0, 128, 129]),
-        decode=SimpleNamespace(
-            cos=torch.randn(num_decode, ROPE_DIM),
-            sin=torch.randn(num_decode, ROPE_DIM),
-        ),
-        prefill=SimpleNamespace(
-            cos=torch.randn(num_prefill, ROPE_DIM),
-            sin=torch.randn(num_prefill, ROPE_DIM),
-        ),
-    )
-    impl.kv_b_proj.return_value = (
-        torch.zeros(num_prefill, impl.num_heads * (impl.qk_nope_head_dim + impl.v_head_dim)),
-    )
-    impl._prepare_prolog_v3_weights = lambda: impl._prolog_v3_weights
-
-    def fake_prolog(**kwargs):
-        tokens = kwargs["token_x"].shape[0]
-        return (
-            torch.zeros(tokens, impl.num_heads * NOPE_DIM),
-            torch.zeros(tokens, impl.num_heads * ROPE_DIM),
-            torch.ones(tokens, impl.num_heads),
-            None,
-            None,
-        )
-
-    with (
-        patch("torch_npu.npu_mla_prolog_v3", side_effect=fake_prolog) as mock_prolog,
-        patch.object(mla_v1, "load_mla_cache_rows_by_slots", side_effect=_load_cache_rows_on_cpu),
-    ):
-        impl.mla_preprocess_prolog_v3(hidden, (nope, rope), metadata)
-
-    assert mock_prolog.call_count == 2
-    decode_kwargs = mock_prolog.call_args_list[0].kwargs
-    prefill_kwargs = mock_prolog.call_args_list[1].kwargs
-    assert decode_kwargs["query_quant_mode"] == 1
-    assert prefill_kwargs["query_quant_mode"] == 0
-    assert decode_kwargs["kv_cache_quant_mode"] == prefill_kwargs["kv_cache_quant_mode"] == 1
-    assert decode_kwargs["cache_mode"] == prefill_kwargs["cache_mode"] == "PA_BSND"
-    assert decode_kwargs["tile_size"] == prefill_kwargs["tile_size"] == BLOCK_SIZE
-    kv_b_proj_input = impl.kv_b_proj.call_args.args[0]
-    assert kv_b_proj_input.dtype == nope.dtype
-    assert torch.equal(decode_kwargs["quant_scale_ckv"], impl.fak_descale_reciprocal)
 
 
 def _make_wide_draft_impl():

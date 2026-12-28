@@ -275,7 +275,7 @@ def test_idle_prefill_rank_joins_cache_write_then_history_gathers(monkeypatch, d
     # One padded prefill slot, with or without a replicated decode prefix.
     impl = AscendMlaDCPImpl.__new__(AscendMlaDCPImpl)
     impl.use_pcp = impl.use_dcp = True
-    impl.is_pcp_decode_sharded = impl.use_quant_flashmla = impl.fa_quant_layer = False
+    impl.is_pcp_decode_sharded = impl.fa_quant_layer = False
     impl.enable_mlapo = impl.use_mla_rope = True
     impl.fused_qkv_a_proj = impl.layerwise_kv_cache_hook = None
     impl.num_heads = impl.v_head_dim = impl.qk_rope_head_dim = impl.kv_lora_rank = 1
