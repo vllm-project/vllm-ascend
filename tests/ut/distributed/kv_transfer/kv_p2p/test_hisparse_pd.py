@@ -98,6 +98,28 @@ def test_layerwise_push_prefill_pipeline_to_tp8(monkeypatch, stage_layers):
         worker._get_remote_metadata({})
 
 
+@pytest.mark.parametrize(("p_tp", "d_tp"), [(1, 8), (2, 8), (8, 2), (8, 8)])
+def test_push_assigns_one_mla_sender_per_private_host_rank(p_tp, d_tp):
+    pp = make_pp_metadata(layer_names=["main"], tp_base_addrs={rank: [[1000 + rank]] for rank in range(d_tp)})
+    remote = make_metadata_groups(tp_size=d_tp, pp_metadata=replace(pp, hisparse_host_layers=("main",)))
+    worker = _MemFabricPushWorker.__new__(_MemFabricPushWorker)
+    worker.tp_size, worker.pcp_size, worker.pcp_rank, worker.dcp_size = p_tp, 1, 0, 1
+    worker._layer_indices = worker.layer_name_to_spec_index = {"main": 0}
+    worker.kvpp_layer_owners = {}
+    worker.kv_cache_specs = [MLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=656, dtype=torch.int8)]
+    worker.transfer_metadata = make_transfer_metadata(layer_names=["main"])
+    worker.kv_cache_config = NS(kv_cache_groups=[NS(manager_cls=FullAttentionManager)])
+    for dst in range(d_tp):
+        senders = []
+        for src in range(p_tp):
+            worker.tp_rank = src
+            partition = worker._compute_transfer_partition("main", remote, (0, 0, dst))
+            if partition is not None:
+                assert partition == (0, 0, 1)
+                senders.append(src)
+        assert senders == [dst % p_tp]
+
+
 def make_consumer_worker(config, context, *, qsa=False, rank=0, tp_size=1):
     vllm_config = NS(
         parallel_config=NS(cp_kv_cache_interleave_size=16),

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Card-issued URMA H2D from the canonical Host KV rows, one local rank."""
+"""Card-issued AICPU H2D from the canonical Host KV rows, one local rank."""
 
 import torch
 
@@ -56,11 +56,11 @@ class UrmaPrefetchResources:
 
 
 def capture_device(ws, rows, topk, bindings, stream, build):
-    """Build all follower packets on the producer, then submit on one URMA stream."""
+    """Build all follower packets on the producer, then submit on one AICPU stream."""
     lane = ws.urma_resources.stream
     producer = sync._pointer(stream)
     if sync._pointer(lane) == producer:
-        raise RuntimeError("The plan producer shares an ACL stream with the URMA prefetch lane")
+        raise RuntimeError("The plan producer shares an ACL stream with the AICPU prefetch lane")
     if producer != ws.descriptor_producer_ptr:
         raise RuntimeError("The producer differs from the stream that owns the descriptor bank")
     bank = ws.descriptor_bank
@@ -78,7 +78,7 @@ def capture_device(ws, rows, topk, bindings, stream, build):
             for args in frame.batches:
                 rc = arena.sparse_copy(*args, frame.npu.device)
                 if rc != 0:
-                    raise RuntimeError(f"A5 AICPU follower {layer + 2} sparse_copy returned {rc}")
+                    raise RuntimeError(f"AICPU follower {layer + 2} sparse_copy returned {rc}")
             finished = torch.npu.Event()
             finished.record(lane)
             events.append([finished])

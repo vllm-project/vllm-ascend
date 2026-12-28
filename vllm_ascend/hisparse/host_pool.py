@@ -28,6 +28,8 @@ from vllm.triton_utils import triton
 if TYPE_CHECKING:
     from vllm.config import KVTransferConfig
 
+    from .urma_group import PrefetchMode
+
 share_host_pool_for_planning: ContextVar[bool] = ContextVar("share_host_pool_for_planning", default=False)
 
 _ACL_HOST_REGISTER_MAPPED = 0
@@ -273,7 +275,7 @@ def _checked_cleanup(fn, *args) -> None:
         raise _UrmaCleanupError(f"AICPU pool cleanup failed in {name}: status={status}")
 
 
-def allocate_urma_host(size: int) -> MappedHostTensor:
+def allocate_urma_host(size: int, *, sdma: bool = False) -> MappedHostTensor:
     """Allocate an AICPU arena with an alias for ordinary AIV gathers."""
     from vllm.v1.hisparse.runtime import check_hisparse_host_memory
 
@@ -283,19 +285,22 @@ def allocate_urma_host(size: int) -> MappedHostTensor:
         raise ValueError("HiSparse Host KV size must be positive")
     try:
         from memfabric_hybrid import offload
-        from vllm.utils.network_utils import get_open_port
 
-        # Each private worker / pure-DP replica owns one independent SHARED arena.
-        # The Offload communicator does not include other TP or DP ranks.
         arena = offload.Offload()
         config = offload.OffloadConfig()
         config.executor = offload.Executor.AICPU
-        config.scene = offload.Scene.SHARED
-        config.world_size = 1
-        config.rank_id = 0
-        config.store_url = f"tcp://127.0.0.1:{get_open_port()}"
+        if sdma:
+            config.scene = offload.Scene.LOCAL
+        else:
+            from vllm.utils.network_utils import get_open_port
+
+            # Each private worker owns an independent SHARED communicator.
+            config.scene = offload.Scene.SHARED
+            config.world_size = 1
+            config.rank_id = 0
+            config.store_url = f"tcp://127.0.0.1:{get_open_port()}"
     except (ImportError, AttributeError) as exc:
-        raise RuntimeError("HiSparse URMA prefetch requires a compatible MemFabric AICPU executor") from exc
+        raise RuntimeError("HiSparse prefetch requires a compatible MemFabric AICPU executor") from exc
     # Check cleanup hooks before acquiring resources, and copy/DVA hooks before publishing or capture.
     for method in ("uninitialize", "free", "sparse_copy", "get_dva"):
         if not callable(getattr(arena, method, None)):
@@ -388,19 +393,28 @@ def allocate_mapped_host(shape: tuple[int, ...], dtype: torch.dtype, *, memfabri
     return tensor
 
 
-def _uses_memfabric(transfer: KVTransferConfig | None) -> bool:
+def _hisparse_options(transfer: KVTransferConfig | None) -> dict:
     if transfer is None:
-        return False
+        return {}
     extra = transfer.kv_connector_extra_config or {}
+    if transfer.kv_connector == "HiSparseConnector":
+        return extra
     if transfer.kv_connector == "MultiConnector":
-        connectors = extra.get("connectors", [])
-    else:
-        connectors = [{"kv_connector": transfer.kv_connector, "kv_connector_extra_config": extra}]
-    return any(
-        connector.get("kv_connector") == "HiSparseConnector"
-        and (connector.get("kv_connector_extra_config") or {}).get("transfer_backend") == "memfabric"
-        for connector in connectors
-    )
+        for child in extra.get("connectors", []):
+            if child.get("kv_connector") == "HiSparseConnector":
+                return child.get("kv_connector_extra_config") or {}
+    return {}
+
+
+def _uses_memfabric(transfer: KVTransferConfig | None) -> bool:
+    return _hisparse_options(transfer).get("transfer_backend") == "memfabric"
+
+
+def sdma_prefetch_requested(transfer: KVTransferConfig | None) -> bool:
+    requested = _hisparse_options(transfer).get("hisparse_sdma_prefetch", False)
+    if not isinstance(requested, bool):
+        raise ValueError("HiSparseConnector hisparse_sdma_prefetch must be a JSON boolean")
+    return requested
 
 
 def memfabric_pd_options(transfer: KVTransferConfig | None) -> tuple[bool, dict | None]:
@@ -431,7 +445,10 @@ def uses_memfabric_pd(transfer: KVTransferConfig | None) -> bool:
 @contextmanager
 def plan_shared_host_pool(transfer: KVTransferConfig | None) -> Iterator[None]:
     """Select a shared Host pool only for an explicitly configured MemFabric P/D path."""
-    token = share_host_pool_for_planning.set(uses_memfabric_pd(transfer))
+    # LOCAL addresses are only valid on their owner. Plan a complete Source
+    # per TP rank so PD metadata and Host Mirror writers agree on ownership.
+    shared = uses_memfabric_pd(transfer) and not sdma_prefetch_requested(transfer)
+    token = share_host_pool_for_planning.set(shared)
     try:
         yield
     finally:
@@ -439,25 +456,27 @@ def plan_shared_host_pool(transfer: KVTransferConfig | None) -> Iterator[None]:
 
 
 class AscendHiSparseOffloadManager:
-    def __init__(
-        self, size: int, *, shared: bool, singleton_urma: bool = False, allow_urma_fallback: bool = False
-    ) -> None:
+    def __init__(self, size: int, *, shared: bool, mode: PrefetchMode | None = None) -> None:
         from vllm.distributed import get_tp_group
+
+        from .urma_group import PrefetchMode
 
         if size <= 0:
             raise ValueError("HiSparse Source must be nonempty")
-        if shared and singleton_urma:
-            raise ValueError("A SHARED singleton cannot back a TP-shared HiSparse layout")
+        use_aicpu = mode in (PrefetchMode.PD_SDMA, PrefetchMode.PD_URMA, PrefetchMode.PD_URMA_AUTO)
+        allow_urma_fallback = mode is PrefetchMode.PD_URMA_AUTO
+        if shared and use_aicpu:
+            raise ValueError("A private AICPU pool cannot back a TP-shared HiSparse layout")
         group = get_tp_group() if shared else None
         self.is_host_writer = group is None or group.rank_in_group == 0
         registration = None
         fell_back = False
-        if singleton_urma:
+        if use_aicpu:
             # TransferEngine retains its first MR until process exit. Never replace a live owner.
             if _pd_urma_owners:
-                raise RuntimeError("Restart the D worker before replacing a registered SHARED AICPU pool")
+                raise RuntimeError("Restart the D worker before replacing a registered AICPU pool")
             try:
-                registration = allocate_urma_host(size)
+                registration = allocate_urma_host(size, sdma=mode is PrefetchMode.PD_SDMA)
             except _UrmaCleanupError:
                 raise
             except (ImportError, OSError, RuntimeError, MemoryError, ValueError, AttributeError, TypeError) as exc:
@@ -475,7 +494,8 @@ class AscendHiSparseOffloadManager:
             _pd_urma_owners.append((registration.tensor, registration._memfabric_cleanup))
             registration._memfabric_cleanup = None
             logger.info(
-                "HiSparse PD SHARED+AICPU pool ready (mode=%s): world_size=1 rank_id=0 payload=%d",
+                "HiSparse PD %s+AICPU pool ready (mode=%s): payload=%d",
+                "LOCAL" if mode is PrefetchMode.PD_SDMA else "SHARED",
                 "auto" if allow_urma_fallback else "explicit",
                 size,
             )
@@ -539,33 +559,39 @@ def install() -> None:
         shared = pool.kv_cache_config.hisparse_shared_host_pool
         if pool.backing is not None or not isinstance(get_hisparse_backend(), AscendHiSparseBackend):
             return original(pool, size)
-        from vllm_ascend.hisparse.urma_group import UrmaMode, profiled_urma_bank_state, resolve_urma_mode
+        from vllm_ascend.hisparse.urma_group import PrefetchMode, profiled_urma_bank_state, resolve_prefetch_mode
 
-        mode = resolve_urma_mode(pool.vllm_config)
+        mode = resolve_prefetch_mode(pool.vllm_config)
+        if shared and mode.is_sdma:
+            raise ValueError("hisparse_sdma_prefetch=true requires a private Host pool per rank")
         if mode.enabled:
             profiled, total_groups, ready_groups = profiled_urma_bank_state(pool.vllm_config)
+            if mode.is_sdma and not profiled:
+                raise RuntimeError("hisparse_sdma_prefetch=true requires profiled HiSparse decode groups")
             if profiled and ready_groups == 0:
                 if mode.explicit:
-                    raise RuntimeError("hisparse_shared_urma=true has no URMA-ready HiSparse decode groups")
-                if mode is UrmaMode.PD_URMA_AUTO:
+                    raise RuntimeError(f"{mode.option}=true has no AICPU-ready HiSparse decode groups")
+                if mode is PrefetchMode.PD_URMA_AUTO:
                     logger.info(
                         "HiSparse PD URMA auto skipped (0/%d profiled groups ready); using SHARED+MTE.",
                         total_groups,
                     )
-                    mode = UrmaMode.PD_MTE
+                    mode = PrefetchMode.PD_MTE
                 else:
                     logger.info(
                         "HiSparse collocated URMA skipped (0/%d profiled groups ready); using mapped host memory.",
                         total_groups,
                     )
-                    mode = UrmaMode.DISABLED
-        if not shared and mode is UrmaMode.COLLOCATED:
+                    mode = PrefetchMode.DISABLED
+        if not shared and mode is PrefetchMode.DISABLED:
+            return original(pool, size)
+        if not shared and mode in (PrefetchMode.COLLOCATED, PrefetchMode.SDMA):
             try:
-                registration = allocate_urma_host(size)
+                registration = allocate_urma_host(size, sdma=mode.is_sdma)
             except _UrmaCleanupError:
                 raise
             except (ImportError, OSError, RuntimeError, MemoryError, ValueError, AttributeError, TypeError) as exc:
-                if size <= 0:
+                if mode.explicit or size <= 0:
                     raise
                 # Core retries with the original size, without URMA's GiB rounding.
                 logger.warning(
@@ -575,25 +601,14 @@ def install() -> None:
                 )
                 return original(pool, size)
             registered = registration.tensor
-            registered._hisparse_registration = registration
-            pool.registered = registered
-            pool.pinned = [registered]
-            pool.backing = registered[:size]
-            return pool.backing
-        if not shared and mode is UrmaMode.DISABLED:
-            return original(pool, size)
-        manager = AscendHiSparseOffloadManager(
-            size,
-            shared=shared,
-            singleton_urma=mode.is_pd_urma,
-            allow_urma_fallback=mode is UrmaMode.PD_URMA_AUTO,
-        )
-        registration = manager.source._hisparse_registration
-        registered = registration.tensor.view(torch.int8)
+        else:
+            manager = AscendHiSparseOffloadManager(size, shared=shared, mode=mode)
+            registration = manager.source._hisparse_registration
+            registered = registration.tensor.view(torch.int8)
+            pool.shared_region = manager.shared_region
         registered._hisparse_registration = registration
         pool.registered = registered
         pool.pinned = [registered]
-        pool.shared_region = manager.shared_region
         pool.backing = registered[:size]
         return pool.backing
 

@@ -100,7 +100,8 @@ def test_batch_selection_reads_current_prefetch_flag(legacy):
             assert urma_group.select_batch_resolver(case.cache, case.metadata) is urma_group.resolve_direct
 
 
-def test_batch_selection_with_core_cache_handles():
+@pytest.mark.parametrize(("requests", "query_len"), [(4, 1), (2, 2)], ids=["decode", "mtp-verify"])
+def test_batch_selection_with_core_cache_handles(requests, query_len):
     from vllm.v1.hisparse.runtime import HiSparseCacheHandle
 
     case, _ = _make_case()
@@ -115,7 +116,7 @@ def test_batch_selection_with_core_cache_handles():
         member.index_group_caches = members
 
     cache = members[0]
-    metadata = SimpleNamespace(**vars(case.metadata), num_reqs=4, max_query_len=1, req_id_per_token=None)
+    metadata = SimpleNamespace(**vars(case.metadata), num_reqs=requests, max_query_len=query_len, req_id_per_token=None)
     with (
         patch.object(urma_group, "get_forward_context", return_value=case.mode),
         urma_sync.capture_scope(SimpleNamespace()),
@@ -211,9 +212,9 @@ def test_batch_resolver_rejects_invalid_follower_order(order, match):
 
 def test_disabled_hisparse_short_circuits_before_runtime_probe():
     disabled = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config=None))
-    with patch.object(urma_group, "_urma_runtime_error", return_value=None) as probe:
-        assert not urma_group.resolve_urma_mode(None).enabled
-        assert not urma_group.resolve_urma_mode(disabled).enabled
+    with patch.object(urma_group, "_aicpu_runtime_error", return_value=None) as probe:
+        assert not urma_group.resolve_prefetch_mode(None).enabled
+        assert not urma_group.resolve_prefetch_mode(disabled).enabled
         probe.assert_not_called()
 
 
@@ -224,13 +225,13 @@ def test_non_a5_disables_collocated_prefetch():
         compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY),
         kv_transfer_config=None,
     )
-    urma_group._select_urma_mode.cache_clear()
+    urma_group._select_prefetch_mode.cache_clear()
     fake_profile = SimpleNamespace(supports=lambda _cap: False)
     try:
         with patch.object(urma_group, "get_current_hardware_profile", return_value=fake_profile):
-            assert urma_group.resolve_urma_mode(config) is urma_group.UrmaMode.DISABLED
+            assert urma_group.resolve_prefetch_mode(config) is urma_group.PrefetchMode.DISABLED
     finally:
-        urma_group._select_urma_mode.cache_clear()
+        urma_group._select_prefetch_mode.cache_clear()
 
 
 def test_shared_runtime_probe_does_not_require_local():
@@ -246,8 +247,31 @@ def test_shared_runtime_probe_does_not_require_local():
         patch("vllm_ascend.hisparse.urma_prefetch._device_builder"),
     ):
         profile.return_value.supports.return_value = True
-        assert urma_group._urma_runtime_error() is None
+        assert urma_group._aicpu_runtime_error() is None
         sdk.Offload.sparse_copy = None
-        assert "sparse_copy" in urma_group._urma_runtime_error()
+        assert "sparse_copy" in urma_group._aicpu_runtime_error()
         del sdk.Offload.get_dva
-        assert "get_dva" in urma_group._urma_runtime_error()
+        assert "get_dva" in urma_group._aicpu_runtime_error()
+
+
+def test_sdma_runtime_probe_requires_local_and_a3_capability():
+    sdk = SimpleNamespace(
+        Scene=SimpleNamespace(LOCAL=1),
+        Executor=SimpleNamespace(AICPU=1),
+        OffloadConfig=object,
+        Offload=SimpleNamespace(get_dva=lambda: None, sparse_copy=lambda: None),
+    )
+    with (
+        patch.dict(sys.modules, memfabric_hybrid=SimpleNamespace(offload=sdk)),
+        patch.object(urma_group, "get_current_hardware_profile") as profile,
+        patch("vllm_ascend.hisparse.urma_prefetch._device_builder"),
+    ):
+        profile.return_value.supports.side_effect = (
+            lambda cap: cap is urma_group.HardwareCapability.HISPARSE_SDMA_PREFETCH
+        )
+        assert urma_group._aicpu_runtime_error(sdma=True) is None
+        assert "950" in urma_group._aicpu_runtime_error()
+        del sdk.Scene.LOCAL
+        assert "LOCAL" in urma_group._aicpu_runtime_error(sdma=True)
+        profile.return_value.supports.side_effect = lambda cap: False
+        assert "A3" in urma_group._aicpu_runtime_error(sdma=True)

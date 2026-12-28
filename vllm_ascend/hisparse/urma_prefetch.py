@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""A5 HiSparse follower prefetch. Device descriptors use Host VA for mapped Host KV."""
+"""AICPU HiSparse follower prefetch. Device descriptors use Host VA for mapped Host KV."""
 
 import mmap
 import weakref
@@ -21,7 +21,7 @@ def _device_builder():
     from vllm.triton_utils import HAS_TRITON
 
     if not HAS_TRITON:
-        raise RuntimeError("HiSparse URMA requires Triton on Ascend 950")
+        raise RuntimeError("HiSparse AICPU requires Triton")
     from vllm_ascend.ops.triton.hisparse import build_urma_descriptors
 
     return build_urma_descriptors
@@ -46,7 +46,7 @@ def profile_descriptor_bank(group, manager) -> None:
     try:
         producer_ptr = urma_sync._pointer(stream)
     except (RuntimeError, OSError) as exc:
-        logger.warning_once("HiSparse URMA producer unavailable (%s), using AIV gather.", str(exc))
+        logger.warning_once("HiSparse AICPU producer unavailable (%s), using AIV gather.", str(exc))
         group._ascend_urma_bank = None
         return
 
@@ -55,7 +55,7 @@ def profile_descriptor_bank(group, manager) -> None:
             with stream:
                 bank = allocate_descriptor_bank(plan.device, capacity)
         except (RuntimeError, MemoryError, OSError) as exc:
-            logger.warning_once("HiSparse URMA descriptor allocation failed (%s), using AIV gather.", str(exc))
+            logger.warning_once("HiSparse AICPU descriptor allocation failed (%s), using AIV gather.", str(exc))
             return None
         return _ProfiledBank(producer_ptr, capacity, bank)
 
@@ -70,9 +70,9 @@ class UrmaPrefetchWorkspace:
 
     def __init__(self, pool, topk, bank: _ProfiledBank):
         if torch.npu.is_current_stream_capturing():
-            raise RuntimeError("Allocate the URMA workspace before graph capture")
+            raise RuntimeError("Allocate the AICPU workspace before graph capture")
         if pool.device != torch.device("npu", torch.npu.current_device()):
-            raise ValueError("URMA requires the local pool's active NPU context")
+            raise ValueError("AICPU requires the local pool's active NPU context")
         self.pool = pool
         self.topk = topk
         self.capacity = bank.capacity
@@ -104,7 +104,7 @@ def prepare_prefetch(runtime) -> UrmaPrefetchWorkspace | None:
 
 
 def has_active_resources() -> bool:
-    """Return whether any rank-local URMA prefetch workspace is active."""
+    """Return whether any rank-local AICPU prefetch workspace is active."""
     return bool(_urma_resources)
 
 
@@ -116,30 +116,30 @@ def shutdown():
 
 
 def prefetch_followers(runtime, followers, source, destination, counts, copy_stream):
-    """Capture Triton descriptor build and single-stream URMA sparse_copy for three followers."""
+    """Capture Triton descriptor build and single-stream AICPU sparse_copy for three followers."""
     from vllm_ascend.hisparse.cache_ops import _cache_layout, _check_tensor
 
     ws = runtime.cache_ops.urma_prefetch_workspace
     pool = ws.pool
     if not urma_sync.capturing():
-        raise RuntimeError("URMA follower prefetch requires a tracked FULL graph capture")
+        raise RuntimeError("AICPU follower prefetch requires a tracked FULL graph capture")
     rows, topk = source.shape
     if len(followers) != 3 or topk != ws.topk or copy_stream.device != pool.device:
-        raise ValueError("URMA plan differs from the bound three-follower index group")
+        raise ValueError("AICPU plan differs from the bound three-follower index group")
     for tensor, shape in ((source, (rows, topk)), (destination, (rows, topk)), (counts, (rows,))):
-        _check_tensor(tensor, "URMA plan", pool.device, (torch.int32,), shape=shape)
+        _check_tensor(tensor, "AICPU plan", pool.device, (torch.int32,), shape=shape)
     if rows * topk > ws.capacity:
-        raise ValueError("URMA workspace is too small for this plan")
+        raise ValueError("AICPU workspace is too small for this plan")
     layouts = []
     bindings = []
     for follower in followers:
         host, hot = follower.host_cache, follower.hot.cache
         mapping = follower.registered_host_pool._hisparse_registration
         if getattr(mapping, "_urma_pool", None) is not pool or hot.device != pool.device:
-            raise ValueError("URMA followers must share the leader's rank-local pool and NPU")
+            raise ValueError("AICPU followers must share the leader's rank-local pool and NPU")
         width, page, hot_rows, stride = _cache_layout(host, hot)
         if width > getattr(pool, "zero_size", mmap.PAGESIZE):
-            raise ValueError("URMA zero row must cover a full packed cache row")
+            raise ValueError("AICPU zero row must cover a full packed cache row")
         mapping.address_of(host)  # Check bounds and lifetime; MemFabric takes original Host VA.
         layouts.append((host.shape[0], hot_rows, width, page, stride))
         bindings.append((pool.arena, host.data_ptr(), hot.data_ptr(), pool.zero_address))

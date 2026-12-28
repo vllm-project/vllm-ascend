@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Graph-capture synchronization for HiSparse URMA follower prefetch on Ascend 950."""
+"""Graph-capture synchronization for HiSparse AICPU follower prefetch."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ def _pointer(stream) -> int:
 
 
 class LayerWaits:
-    """Join the URMA prefetch stream only when each follower consumes Hot KV."""
+    """Join the AICPU prefetch stream only when each follower consumes Hot KV."""
 
     layers = 3
 
@@ -82,7 +82,7 @@ def wait_for_follower(ops) -> None:
 
 @contextlib.contextmanager
 def capture_scope(graph) -> Iterator[None]:
-    """Track URMA follower prefetch waits across one FULL graph capture."""
+    """Track AICPU follower prefetch waits across one FULL graph capture."""
     if capturing():
         if _SCOPE.active.graph is not graph:
             raise RuntimeError("Nested follower captures on different graphs")
@@ -99,7 +99,7 @@ def capture_scope(graph) -> Iterator[None]:
         if group.tickets:
             setattr(graph, _DEVICE_WAITS_ATTR, tuple(group.tickets))
             logger.info_once(
-                "HiSparse URMA captured %d follower prefetch group(s) into FULL graph.",
+                "HiSparse AICPU captured %d follower prefetch group(s) into FULL graph.",
                 len(group.tickets),
                 scope="process",
             )
@@ -115,7 +115,7 @@ def capture_device_waits(copy_stream, bank) -> LayerWaits:
     previous = group.device_banks.get(address)
     if previous is not None:
         if previous._recorded != previous.layers:
-            raise RuntimeError("Cannot reuse a URMA descriptor bank before all follower waits")
+            raise RuntimeError("Cannot reuse an AICPU descriptor bank before all follower waits")
         _pointer(previous.bank_release_stream)
         copy_stream.wait_event(previous.bank_release)
     ticket = LayerWaits(copy_stream)

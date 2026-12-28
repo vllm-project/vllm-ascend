@@ -46,9 +46,9 @@ class TestUrmaProfile(TestCase):
             compilation_config=NS(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY),
             kv_transfer_config=None,
         )
-        urma_group._select_urma_mode.cache_clear()
-        self.addCleanup(urma_group._select_urma_mode.cache_clear)
-        probe = patch.object(urma_group, "_urma_runtime_error", return_value=None)
+        urma_group._select_prefetch_mode.cache_clear()
+        self.addCleanup(urma_group._select_prefetch_mode.cache_clear)
+        probe = patch.object(urma_group, "_aicpu_runtime_error", return_value=None)
         self.probe = probe.start()
         self.addCleanup(probe.stop)
         for target, name, value in (
@@ -73,13 +73,85 @@ class TestUrmaProfile(TestCase):
 
         self.config.attention_config.hisparse_config = NS()
         self.profile(leader)
-        self.probe.assert_called_once_with()
+        self.probe.assert_called_once_with(sdma=False)
         self.assertIsNotNone(leader.runtime.index_group._ascend_urma_bank)
 
         self.config.attention_config.hisparse_config = None
         self.profile(leader)
-        self.probe.assert_called_once_with()
+        self.probe.assert_called_once_with(sdma=False)
         self.assertIsNone(leader.runtime.index_group._ascend_urma_bank)
+
+    def test_sdma_profiles_int8_target_only_and_binds_the_same_dispatcher(self):
+        self._pd(omit=True)
+        self.config.parallel_config.tensor_parallel_size = 4
+        children = self.config.kv_transfer_config.kv_connector_extra_config["connectors"]
+        children[0]["kv_connector_extra_config"]["memfabric_transfer_protocol"] = "sdma"
+        children.insert(
+            0, {"kv_connector": "HiSparseConnector", "kv_connector_extra_config": {"hisparse_sdma_prefetch": True}}
+        )
+        target, draft, blocked, fp8 = (_leader() for _ in range(4))
+        for leader in (target, draft, blocked):
+            for layer in (leader.runtime, *leader.runtime.index_group.followers):
+                layer.kv_dtype = torch.int8
+                layer.rows_per_unit = 1
+        draft.index_group_caches[1].draft_layer = True
+        blocked.runtime.index_group.followers[0].rows_per_unit = 2
+        self.profile(target, draft, blocked, fp8)
+        self.probe.assert_called_once_with(sdma=True)
+        for cache in (draft, blocked, fp8):
+            self.assertIsNone(cache.runtime.index_group._ascend_urma_bank)
+        group = target.runtime.index_group
+        self.assertIsNotNone(group._ascend_urma_bank)
+        pool = object()
+        with (
+            patch.object(urma_group, "get_current_hardware_profile") as profile,
+            patch.object(urma_group, "_cache_layout", return_value=(656, 128, 256, 136)),
+            patch.object(urma_prefetch, "prepare_prefetch", return_value=object()),
+        ):
+            profile.return_value.supports.side_effect = (
+                lambda cap: cap is urma_group.HardwareCapability.HISPARSE_SDMA_PREFETCH
+            )
+            for layer in (group.leader, *group.followers):
+                layer.index_group = group
+                layer.hot = NS(cache=None)
+                layer.host_cache = None
+                layer.cache_ops = NS(host_mapping=NS(_urma_pool=pool), urma_group=None)
+                urma_group.bind_urma_group(layer, layer.cache_ops)
+                self.assertIsNotNone(layer.cache_ops.urma_group)
+                self.assertIs(layer.cache_ops.urma_group, group.leader.cache_ops.urma_group)
+
+    def test_sdma_request_is_strict(self):
+        self._pd()
+        children = self.config.kv_transfer_config.kv_connector_extra_config["connectors"]
+        opt = {"hisparse_sdma_prefetch": True}
+        children.insert(0, {"kv_connector": "HiSparseConnector", "kv_connector_extra_config": opt})
+        with self.assertRaisesRegex(ValueError, "Remove hisparse_shared_urma"):
+            urma_group.resolve_prefetch_mode(self.config)
+        children[1]["kv_connector_extra_config"].pop("hisparse_shared_urma")
+        options = children[1]["kv_connector_extra_config"]
+        for protocol in (None, "device_urma"):
+            if protocol:
+                options["memfabric_transfer_protocol"] = protocol
+            with self.assertRaisesRegex(ValueError, "memfabric_transfer_protocol"):
+                urma_group.resolve_prefetch_mode(self.config)
+        options["memfabric_transfer_protocol"] = "device_rdma"
+        opt["hisparse_sdma_prefetch"] = "true"
+        with self.assertRaisesRegex(ValueError, "JSON boolean"):
+            urma_group.resolve_prefetch_mode(self.config)
+        opt["hisparse_sdma_prefetch"] = True
+        self.config.parallel_config.decode_context_parallel_size = 2
+        with self.assertRaisesRegex(ValueError, "PP=PCP=DCP=1"):
+            urma_group.resolve_prefetch_mode(self.config)
+        self.config.parallel_config.decode_context_parallel_size = 1
+        self.config.model_config.enforce_eager = True
+        with self.assertRaisesRegex(ValueError, "FULL graph"):
+            urma_group.resolve_prefetch_mode(self.config)
+        self.probe.assert_not_called()
+        self.config.model_config.enforce_eager = False
+        with self.assertRaisesRegex(RuntimeError, "no eligible 1\\+3 INT8"):
+            self.profile(_leader())
+        children[1]["kv_role"] = "kv_producer"
+        self.assertIs(urma_group.resolve_prefetch_mode(self.config), urma_group.PrefetchMode.DISABLED)
 
     def test_profile_shares_only_compatible_banks(self):
         a, b, c, d = _leader(), _leader(rows=1024), _leader(ptr=12), _leader(rows=512)
@@ -184,49 +256,49 @@ class TestUrmaProfile(TestCase):
 
     def test_dp_shared_bank_is_opt_in_and_singleton_only(self):
         for role, enabled, expected in [
-            ("kv_consumer", True, urma_group.UrmaMode.PD_URMA),
-            ("kv_both", True, urma_group.UrmaMode.PD_URMA),
-            ("kv_producer", True, urma_group.UrmaMode.DISABLED),
-            ("kv_consumer", False, urma_group.UrmaMode.PD_MTE),
+            ("kv_consumer", True, urma_group.PrefetchMode.PD_URMA),
+            ("kv_both", True, urma_group.PrefetchMode.PD_URMA),
+            ("kv_producer", True, urma_group.PrefetchMode.DISABLED),
+            ("kv_consumer", False, urma_group.PrefetchMode.PD_MTE),
         ]:
             self._pd(role, enabled)
             leader = _leader()
-            self.assertIs(urma_group.resolve_urma_mode(self.config), expected)
+            self.assertIs(urma_group.resolve_prefetch_mode(self.config), expected)
             self.profile(leader)
             self.assertEqual(leader.runtime.index_group._ascend_urma_bank is not None, expected.enabled)
-        self.probe.assert_called_once_with()
+        self.probe.assert_called_once_with(sdma=False)
 
     def test_dp_shared_omitted_enables_auto_and_falls_back_when_ineligible(self):
         for role, expected in [
-            ("kv_consumer", urma_group.UrmaMode.PD_URMA_AUTO),
-            ("kv_both", urma_group.UrmaMode.PD_URMA_AUTO),
-            ("kv_producer", urma_group.UrmaMode.DISABLED),
+            ("kv_consumer", urma_group.PrefetchMode.PD_URMA_AUTO),
+            ("kv_both", urma_group.PrefetchMode.PD_URMA_AUTO),
+            ("kv_producer", urma_group.PrefetchMode.DISABLED),
         ]:
             self._pd(role, omit=True)
             leader = _leader()
-            self.assertIs(urma_group.resolve_urma_mode(self.config), expected)
+            self.assertIs(urma_group.resolve_prefetch_mode(self.config), expected)
             self.profile(leader)
             self.assertEqual(leader.runtime.index_group._ascend_urma_bank is not None, expected.enabled)
 
         # Ineligible parallel/graph/runtime configs under omitted key fall back to PD_MTE cleanly.
         self._pd(omit=True)
         self.config.parallel_config.tensor_parallel_size = 8
-        self.assertIs(urma_group.resolve_urma_mode(self.config), urma_group.UrmaMode.PD_MTE)
+        self.assertIs(urma_group.resolve_prefetch_mode(self.config), urma_group.PrefetchMode.PD_MTE)
 
         self._pd(omit=True)
         self.config.model_config.enforce_eager = True
-        self.assertIs(urma_group.resolve_urma_mode(self.config), urma_group.UrmaMode.PD_MTE)
+        self.assertIs(urma_group.resolve_prefetch_mode(self.config), urma_group.PrefetchMode.PD_MTE)
 
         self._pd(omit=True)
         self.config.model_config.enforce_eager = False
         self.config.compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE
-        self.assertIs(urma_group.resolve_urma_mode(self.config), urma_group.UrmaMode.PD_MTE)
+        self.assertIs(urma_group.resolve_prefetch_mode(self.config), urma_group.PrefetchMode.PD_MTE)
 
-        urma_group._select_urma_mode.cache_clear()
+        urma_group._select_prefetch_mode.cache_clear()
         self._pd(omit=True)
         self.config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
         self.probe.return_value = "Ascend 950 URMA prefetch capability unavailable"
-        self.assertIs(urma_group.resolve_urma_mode(self.config), urma_group.UrmaMode.PD_MTE)
+        self.assertIs(urma_group.resolve_prefetch_mode(self.config), urma_group.PrefetchMode.PD_MTE)
 
     def test_dp_shared_zero_or_partial_eligible_groups_and_reprofile_isolation(self):
         # Zero eligible groups: auto succeeds with (True, N, 0); explicit true raises.
@@ -250,7 +322,7 @@ class TestUrmaProfile(TestCase):
             self.assertEqual(urma_group.profiled_urma_bank_state(self.config), (True, 1, 0))
 
             self._pd(enabled=True)
-            with self.assertRaisesRegex(RuntimeError, "failed to allocate URMA descriptor banks"):
+            with self.assertRaisesRegex(RuntimeError, "failed to allocate AICPU descriptor banks"):
                 self.profile(good)
 
         # Partial eligibility: 1 eligible + 1 ineligible enables only the eligible group.
@@ -303,7 +375,7 @@ class TestUrmaProfile(TestCase):
             register_layer=Mock(return_value=(outer, 0)),
         )
         with patch.object(urma_group, "shared_copy_stream", side_effect=RuntimeError("no producer")):
-            group, index = urma_group.register_urma_index_layer(
+            group, index = urma_group.register_prefetch_index_layer(
                 builder, True, self.config, row_width=656, kv_cache_dtype="fp8"
             )
         self.assertIs(group, outer)
@@ -316,7 +388,7 @@ class TestUrmaProfile(TestCase):
             patch.object(urma_group, "shared_copy_stream", side_effect=RuntimeError("no producer")),
             self.assertRaisesRegex(RuntimeError, "no producer"),
         ):
-            urma_group.register_urma_index_layer(builder, True, self.config, row_width=656, kv_cache_dtype="fp8")
+            urma_group.register_prefetch_index_layer(builder, True, self.config, row_width=656, kv_cache_dtype="fp8")
         builder.register_layer.assert_called_once()
 
     def test_follower_registration_error_is_not_retried(self):
@@ -325,7 +397,7 @@ class TestUrmaProfile(TestCase):
         group.register_layer.side_effect = RuntimeError("partly registered")
         builder = NS(current_group=group, register_layer=Mock())
         with self.assertRaisesRegex(RuntimeError, "partly registered"):
-            urma_group.register_urma_index_layer(builder, False, self.config, row_width=656, kv_cache_dtype="fp8")
+            urma_group.register_prefetch_index_layer(builder, False, self.config, row_width=656, kv_cache_dtype="fp8")
         group.register_layer.assert_called_once()
         builder.register_layer.assert_not_called()
 
@@ -383,11 +455,11 @@ class TestUrmaProfile(TestCase):
         child = self.config.kv_transfer_config.kv_connector_extra_config["connectors"][0]
         child["kv_connector_extra_config"].pop("transfer_backend")
         with self.assertRaisesRegex(ValueError, "transfer_backend=memfabric"):
-            urma_group.resolve_urma_mode(self.config)
+            urma_group.resolve_prefetch_mode(self.config)
         for bad in ("false", "auto", None, 0, 1):
             self._pd(enabled=bad)
             with self.assertRaisesRegex(ValueError, "JSON boolean"):
-                urma_group.resolve_urma_mode(self.config)
+                urma_group.resolve_prefetch_mode(self.config)
         self.probe.assert_not_called()
 
     def _allocate_singleton(self, alias_offset, *, invalid=False):
@@ -421,7 +493,7 @@ class TestUrmaProfile(TestCase):
                     patch.object(host_pool, "MemFabricSharedHostRegion") as mte,
                     self.assertRaisesRegex(RuntimeError, "contiguous AIV mapping"),
                 ):
-                    host_pool.AscendHiSparseOffloadManager(656, shared=False, singleton_urma=True)
+                    host_pool.AscendHiSparseOffloadManager(656, shared=False, mode=urma_group.PrefetchMode.PD_URMA)
                 mte.assert_not_called()
                 self.assertEqual(host_pool._pd_urma_owners, [])
                 registration = None
