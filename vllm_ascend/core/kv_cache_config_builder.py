@@ -471,8 +471,9 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
 def _apply_hisparse_ascendstore_admission(vllm_config, groups):
     if vllm_config.attention_config.hisparse_config is None:
         return groups
-    transfer_config = vllm_config.kv_transfer_config
-    if transfer_config is None or not transfer_config.has_connector("AscendStoreConnector"):
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import uses_hisparse_store_views
+
+    if not uses_hisparse_store_views(vllm_config.kv_transfer_config):
         return groups
 
     from vllm.v1.core.single_type_kv_cache_manager import HiSparseDeviceManager
