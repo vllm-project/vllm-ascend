@@ -97,3 +97,73 @@ def test_verify():
             assert z is not None
             for tag, x, w in [("out", y, z), ("replay", r, r2)]:
                 torch.testing.assert_close(x, w, atol=0.016 if tag == "out" else 0.002, rtol=0.016)
+
+
+def test_shared_slot_commit(monkeypatch):
+    from vllm_ascend.attention import recoverssm_gdn as gdn
+    from vllm_ascend.attention.gdn_recoverssm_metadata import AscendGDNRecoverSSMMetadata
+    from vllm_ascend.ops.gdn_ascendc.packed import batch_commits
+
+    monkeypatch.setattr(gdn, "is_conv_state_dim_first", lambda: True)
+    torch.manual_seed(42)
+
+    def layer():
+        state = torch.randn(7, 4, 128, 128, dtype=torch.bfloat16, device="npu")
+        replay = torch.randn(7, 4, 6, 257, device="npu") * 0.01
+        conv = torch.randn(7, 768, 8, dtype=torch.bfloat16, device="npu")
+        return SimpleNamespace(kv_cache=(conv, state, replay), num_k_heads=1, tp_size=1)
+
+    layers = [layer(), layer()]
+
+    def make_meta(ids, offsets, mapping):
+        def vec(values):
+            return torch.tensor(values, dtype=torch.int32, device="npu")
+
+        m = object.__new__(AscendGDNRecoverSSMMetadata)
+        m.num_spec_decodes = 3
+        m.recoverssm_context = gdn.GDNRecoverSSMCommitContext.create(layers, spec_query_len=6, max_num_reqs=3)
+        m.recoverssm_commit = SimpleNamespace(
+            state_indices=vec(ids)[:, None],
+            query_start_loc=vec(offsets),
+            request_indices=None if mapping is None else vec(mapping),
+            block_table=None,
+            block_size=None,
+            num_computed_tokens=None,
+        )
+        return m
+
+    step = (make_meta([3, 1, 0], [0, 6, 8, 14], None), make_meta([2, 4, 5], [0, 1, 7, 12], [1, 2, 0]))
+    counts = torch.tensor([6, 3, 0], dtype=torch.int32, device="npu")
+    pages = [page for item in layers for page in item.kv_cache]
+    initial = [page.clone() for page in pages]
+    for m in step:
+        m.commit_recoverssm_state(counts)
+    reference = [page.clone() for page in pages]
+    for page, saved in zip(pages, initial):
+        page.copy_(saved)
+    packed = batch_commits(step)
+    assert len(packed) == 1
+    packed[0].commit_recoverssm_state(counts)
+    for page, expected in zip(pages, reference):
+        torch.testing.assert_close(page, expected, rtol=0, atol=0)
+    layers[1] = layer()
+    distinct = make_meta([2, 4, 5], [0, 1, 7, 12], None)
+    assert len(batch_commits((step[0], distinct))) == 2
+    step[0].recoverssm_commit.block_table = counts[:, None]
+    assert batch_commits(step) is step
+
+
+def test_device_commit_lengths():
+    from vllm_ascend.attention.gdn_recoverssm_metadata import (
+        AscendGDNRecoverSSMAttentionBackend as backend,
+    )
+    from vllm_ascend.attention.gdn_recoverssm_metadata import (
+        AscendGDNRecoverSSMMetadataBuilder,
+    )
+
+    builder = object.__new__(AscendGDNRecoverSSMMetadataBuilder)
+    config = SimpleNamespace(use_replayssm=True, enable_prefix_caching=False)
+    assert backend.supports_device_commit_lengths(builder, config)
+    assert not backend.supports_device_commit_lengths(object(), config)
+    config.enable_prefix_caching = True
+    assert not backend.supports_device_commit_lengths(builder, config)

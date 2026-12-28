@@ -515,6 +515,12 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             self.attn_metadata = build_metadata()
         if self.recoverssm is not None:
             self.recoverssm.record_step(self.attn_metadata, attn_groups, for_capture=for_capture)
+            # Only change the transient commit list. Keep attention metadata and
+            # graph capture buffers owned by their original groups.
+            if not for_capture and getattr(self.recoverssm, "_step", None):
+                from vllm_ascend.ops.gdn_ascendc.packed import batch_commits
+
+                self.recoverssm._step = batch_commits(self.recoverssm._step)
         return self.attn_metadata
 
     def _build_attn_metadata_for_batch(
