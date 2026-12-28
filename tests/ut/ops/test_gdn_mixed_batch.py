@@ -24,7 +24,6 @@ from vllm_ascend.attention.gdn_attn_builder import (
     GDNSpecCausalConv1dMetadata,
     GDNSpecDecodeMetadata,
 )
-from vllm_ascend.attention.tree_attention.gdn_tree import AscendTreeGatedDeltaNetAttention, GdnTreeSpecDecodeMetadata
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.ops.triton.mamba import causal_conv1d
@@ -48,7 +47,7 @@ def test_varlen_conv_disables_cuda_pdl_on_both_vllm_lanes(monkeypatch):
     assert options["PDL_SUPPORTED"] is False
 
 
-@pytest.mark.parametrize("batch_kind", ["prefill", "mixed", "spec", "spec_recover", "tree"])
+@pytest.mark.parametrize("batch_kind", ["prefill", "mixed", "spec", "spec_recover"])
 @pytest.mark.parametrize("backend", ["a5", "a2", "a3", "missing_fla", "other_device", "fp16"])
 def test_chunk32_raw_beta_routing(batch_kind, backend):
     """A5 FLA uses raw beta; other paths keep processed beta, including mixed/spec tokens."""
@@ -57,12 +56,11 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
     layer.A_log.fill_(0.5)
     metadata = _make_mixed_metadata()
     use_recovery = batch_kind == "spec_recover"
-    is_tree = batch_kind == "tree"
     if use_recovery:
         layer.use_gdn_recoverssm = True
         layer.num_spec = 1
         layer.kv_cache = (*layer.kv_cache, torch.empty(1))
-    total = 5 if batch_kind in ("spec", "spec_recover", "tree") else 3
+    total = 5 if batch_kind in ("spec", "spec_recover") else 3
     if batch_kind == "mixed":
         slots = torch.tensor([2, 1], dtype=torch.int32)
         metadata.non_spec_state_indices_tensor = slots
@@ -78,7 +76,7 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
     decode_tokens = torch.tensor([0]) if batch_kind == "mixed" else None
     if batch_kind != "mixed":
         metadata.num_decodes = metadata.num_decode_tokens = 0
-        if batch_kind in ("spec", "spec_recover", "tree"):
+        if batch_kind in ("spec", "spec_recover"):
             decode_tokens = torch.tensor([0, 2])
             prefill_tokens = torch.tensor([1, 3, 4])
             metadata.spec_sequence_masks = torch.tensor([True, False])
@@ -89,8 +87,7 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
             metadata.spec_state_indices_tensor = slots
             metadata.num_spec_decodes = 1
             metadata.num_spec_decode_tokens = 2
-            spec_cls = GdnTreeSpecDecodeMetadata if is_tree else GDNSpecDecodeMetadata
-            metadata.spec_decode_metadata = spec_cls(
+            metadata.spec_decode_metadata = GDNSpecDecodeMetadata(
                 spec_causal_conv1d=GDNSpecCausalConv1dMetadata(
                     query_start_loc=torch.tensor([0, 2], dtype=torch.int32),
                     cache_indices=slots[:, 0],
@@ -99,12 +96,6 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
                 actual_seq_lengths=torch.tensor([0, 2], dtype=torch.int32),
                 use_native_2d_state_indices=not use_recovery,
             )
-            if is_tree:
-                tree = metadata.spec_decode_metadata
-                layer._forward_spec = AscendTreeGatedDeltaNetAttention._forward_spec.__get__(layer)
-                tree.init_state_columns = torch.tensor([[0, 0]], dtype=torch.int32)
-                tree.conv_window_rows = torch.tensor([[0, 1], [1, 2]], dtype=torch.int32)
-                tree.conv_prefix_src = torch.tensor([[0]], dtype=torch.int32)
         metadata.prefill_query_start_loc = torch.tensor([0, 3], dtype=torch.int32)
         conv_meta = metadata.non_spec_prefill_metadata.causal_conv1d
         conv_meta.query_start_loc = metadata.prefill_query_start_loc
@@ -183,23 +174,6 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
         }
         for name, kwargs in replacements.items():
             mocks[name] = stack.enter_context(patch(f"vllm_ascend.attention.gdn.{name}", **kwargs))
-        if is_tree:
-            tree_conv = stack.enter_context(
-                patch(
-                    "vllm_ascend.ops.triton.spec_decode.tree.tree_conv.tree_causal_conv1d_triton",
-                    side_effect=lambda x, *args: x,
-                )
-            )
-            # A non-idempotent stand-in makes skipped or repeated Q/K normalization visible.
-            stack.enter_context(
-                patch("vllm_ascend.attention.tree_attention.gdn_tree.l2norm_fwd", side_effect=lambda x: x + 1)
-            )
-            tree_verify = stack.enter_context(
-                patch(
-                    "vllm_ascend.ops.gdn_tree_triton.npu_recurrent_gated_delta_rule_tree_triton",
-                    side_effect=lambda **kw: kw["value"],
-                )
-            )
         AscendGatedDeltaNetAttention._forward_core(layer, packed, b, a, output)
 
     use_fla = backend in ("a5", "a2", "a3")
@@ -227,23 +201,7 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
     else:
         torch.testing.assert_close(call["beta"], expected_beta[prefill_tokens].unsqueeze(0))
         torch.testing.assert_close(call["g"], expected_g[prefill_tokens].unsqueeze(0))
-    if is_tree:
-        tree_conv.assert_called_once()
-        tree_verify.assert_called_once()
-        q, k, v = packed[decode_tokens].unsqueeze(1).chunk(3, dim=-1)
-        verified = tree_verify.call_args.kwargs
-        torch.testing.assert_close(verified["query"], q + 1)
-        torch.testing.assert_close(verified["key"], k + 1)
-        torch.testing.assert_close(verified["value"], v)
-        assert verified["value"].is_contiguous()
-        mocks["causal_conv1d_update"].assert_not_called()
-        mocks["gdn_recoverssm_verify"].assert_not_called()
-        mocks["recurrent_gated_delta_rule"].assert_not_called()
-        torch.testing.assert_close(verified["g"], expected_g[decode_tokens])
-        torch.testing.assert_close(verified["beta"], expected_beta[decode_tokens])
-        mocks["wait_for_kv_layer_from_connector"].assert_called_once()
-        mocks["maybe_save_kv_layer_to_connector"].assert_called_once()
-    elif use_recovery:
+    if use_recovery:
         mocks["recurrent_gated_delta_rule"].assert_not_called()
         mocks["gdn_recoverssm_verify"].assert_called_once()
         verify = mocks["gdn_recoverssm_verify"].call_args.args

@@ -83,7 +83,6 @@ def _build_tree_best_first_kernel(
     slot_ids,
     out_tokens,
     out_parents,
-    out_num_nodes_ptr,
     budget,
     token_stride,
     DRAFT_DEPTH: tl.constexpr,
@@ -125,8 +124,6 @@ def _build_tree_best_first_kernel(
         pending = tl.where(lane == node, child_score, tl.where(own, next_score, pending))
         cursors = tl.where(lane == node, row, tl.where(own, cursor + 1, cursors))
         prefixes = tl.where(lane == node, best, prefixes)
-        # The parent always precedes the child. Only the edge and token
-        # survive the step, with token_index in the low bits.
         record = depth * NUM_CANDIDATES_PER_DEPTH + slot + ID_BLOCK * parent
         descriptor = tl.where(lane == node - 1, record, descriptor)
 
@@ -135,24 +132,22 @@ def _build_tree_best_first_kernel(
     ids_ub = tl.load(ids + all_tokens, all_tokens < DRAFT_DEPTH * NUM_CANDIDATES_PER_DEPTH, other=0).to(tl.int32)
     valid = lane < budget
     tl.store(out_tokens + req * token_stride + lane, tl.gather(ids_ub, token_index, 0), valid)
-    tl.store(out_parents + req * budget + lane, descriptor // ID_BLOCK, valid)
-    tl.store(out_num_nodes_ptr + req, budget)
+    tl.store(out_parents + req * (budget + 1) + lane + 1, descriptor // ID_BLOCK, valid)
 
 
 def build_tree_from_sorted_child_scores(
-    candidate_token_ids, sorted_child_log_probs, sorted_child_candidate_slots, layout
+    candidate_token_ids, sorted_child_log_probs, sorted_child_candidate_slots, tokens, parents
 ):
     requests, depth, candidates = candidate_token_ids.shape
-    budget = layout.tokens.shape[1]
+    budget = tokens.shape[1]
     _build_tree_best_first_kernel[(requests,)](
         candidate_token_ids,
         sorted_child_log_probs,
         sorted_child_candidate_slots,
-        layout.tokens,
-        layout.parents,
-        layout.num_nodes,
+        tokens,
+        parents,
         budget,
-        layout.tokens.stride(0),
+        tokens.stride(0),
         depth,
         candidates,
         sorted_child_log_probs.shape[-1],
@@ -160,19 +155,24 @@ def build_tree_from_sorted_child_scores(
         triton.next_power_of_2(depth * candidates),
         enable_auto_bind_sub_block=False,
     )
-    return layout
 
 
 def build_dflash2_tree(
-    candidate_ids, unary_logits, projected_hidden, root_token_ids, predecessor_codebook, successor_codebook, layout
+    candidate_ids,
+    unary_logits,
+    projected_hidden,
+    root_token_ids,
+    predecessor_codebook,
+    successor_codebook,
+    tokens,
+    parents,
 ):
     """Fill each request's configured budget from its normalized transition rows."""
     corrections = _compute_dflash2_transition_bias(
         candidate_ids, projected_hidden, root_token_ids, predecessor_codebook, successor_codebook
     )
     scores = corrections.float() + unary_logits.float().unsqueeze(2)
-    # At most B siblings per row can be selected. Sorting a whole lane bucket
-    # shares the compiled kernel between budgets, including non-power-of-two B.
-    width = min(candidate_ids.shape[-1], max(32, triton.next_power_of_2(layout.tokens.shape[1])))
+    # A parent can contribute at most one sibling per available output slot.
+    width = min(candidate_ids.shape[-1], tokens.shape[1])
     values, slots = torch.topk(torch.log_softmax(scores, dim=-1), width, dim=-1, sorted=True)
-    return build_tree_from_sorted_child_scores(candidate_ids, values, slots, layout)
+    return build_tree_from_sorted_child_scores(candidate_ids, values, slots, tokens, parents)

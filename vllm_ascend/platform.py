@@ -40,9 +40,8 @@ from vllm_ascend.attention.context_parallel.generic_dcp import (
 )
 from vllm_ascend.attention.tree_attention.common_tree import (
     enforce_tree_scheduler,
-    ensure_tree_capture_sizes,
     get_tree_spec_config,
-    widen_decode_query_len_for_tree,
+    max_decode_width,
 )
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -349,6 +348,7 @@ class NPUPlatform(Platform):
         _, total_memory = torch.npu.mem_get_info(device_id)
         return total_memory
 
+    # TODO(vllm-project/vllm#71940): [PATCH] Drop this hook when InputProcessor covers all MegaTree sampling limits.
     @classmethod
     def validate_request(cls, processed_inputs: EngineInput, params: SamplingParams | PoolingParams) -> None:
         super().validate_request(processed_inputs, params)
@@ -363,6 +363,7 @@ class NPUPlatform(Platform):
     @classmethod
     def get_attn_backend_cls(cls, selected_backend, attn_selector_config, num_heads: int | None = None):
         backend = _select_attn_backend_cls(attn_selector_config)
+        # TODO(vllm-project/vllm#71940): [PATCH] Keep FA3 routing when adopting check_spec_tree_support.
         backend = _resolve_tree_fa3_backend(backend, attn_selector_config)
 
         # Upstream rejects a dtype the selected backend cannot store from
@@ -482,8 +483,6 @@ class NPUPlatform(Platform):
     @classmethod
     def apply_config_platform_defaults(cls, vllm_config: VllmConfig) -> None:
         """Apply Ascend-specific defaults."""
-        # Tree capture widening lives with the tree shape (common_tree).
-        ensure_tree_capture_sizes(vllm_config)
 
         if get_current_hardware_profile().supports(HardwareCapability.AUTO_ENABLE_CUSTOM_OPS):
             compilation_config = vllm_config.compilation_config
@@ -569,6 +568,10 @@ class NPUPlatform(Platform):
             HybridAttentionMambaModelConfig.verify_and_update_config(vllm_config)
             return
 
+        # TODO(vllm-project/vllm): [PATCH] Drop this copy once hybrid block sizing includes the full tree width.
+        tree = get_tree_spec_config(vllm_config)
+        if tree is not None:
+            vllm_config = tree.target_config(vllm_config)
         super()._align_hybrid_block_size(vllm_config, backend_cls)
 
         if vllm_config.model_config.use_mla and vllm_config.model_config.hf_config.model_type == "kimi_k31":
@@ -676,6 +679,8 @@ class NPUPlatform(Platform):
         apply_model_overrides(vllm_config)
         _fix_upstream_eplb_config(vllm_config, ascend_config)
         _configure_scheduler(vllm_config, ascend_config)
+        # TODO(vllm-project/vllm): [PATCH] Keep the default scheduler once it supports separate tree budgets.
+        enforce_tree_scheduler(vllm_config)
         _update_compilation_modes(vllm_config, ascend_config)
         _setup_compile_backend(
             vllm_config,
@@ -1260,7 +1265,6 @@ def _setup_worker_and_scheduler(
             )
 
     _downgrade_swa_bounded_replay(vllm_config, ascend_config)
-    enforce_tree_scheduler(vllm_config)
 
 
 def _set_pytorch_npu_alloc_env(vllm_config: VllmConfig) -> None:
@@ -1928,11 +1932,5 @@ def _get_reduced_cg_cap(vllm_config: VllmConfig) -> int | None:
     if max_num_seqs is None:
         return None
 
-    decode_query_len = 1
-    speculative_config = getattr(vllm_config, "speculative_config", None)
-    if speculative_config and speculative_config.num_speculative_tokens:
-        # Platform defaults precede AscendConfig initialization. Shape resolution
-        # reads this VllmConfig directly, so capture and runtime use one rule.
-        decode_query_len = widen_decode_query_len_for_tree(vllm_config, 1 + speculative_config.num_speculative_tokens)
-
+    decode_query_len = max_decode_width(vllm_config)
     return min(max_num_seqs * decode_query_len, 512)

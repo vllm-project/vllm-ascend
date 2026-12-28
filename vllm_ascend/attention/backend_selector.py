@@ -193,6 +193,7 @@ def _validate_fa3_global_constraints(config, *, allow_local_draft: bool) -> bool
     )
 
 
+# TODO(vllm-project/vllm#71940): [PATCH] Adopt check_spec_tree_support for FA3 and GDN. Keep the custom mask check.
 def _resolve_tree_fa3_backend(backend: str, selector) -> str:
     """Require the mask-aware FA3 pair for both MegaTree decoder loaders."""
     # Model configuration imports platforms during initialization.

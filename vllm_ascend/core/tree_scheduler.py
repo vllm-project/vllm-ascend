@@ -3,48 +3,33 @@
 
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
-from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler, SpecDecodingStats
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
-from vllm.v1.request import Request
 
-from vllm_ascend.attention.tree_attention.common_tree import TreeShape
+from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config
 
 
+# TODO(vllm-project/vllm): [PATCH] Remove this override when Scheduler sizes tree budget and draft depth separately.
 class TreeScheduler(Scheduler):
     """Reserve target tree rows while keeping the DFlash2 draft depth unchanged."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        shape = TreeShape.from_config(self.vllm_config)
-        assert shape is not None
-        self.tree_shape = shape
-        # Scheduler.num_spec_tokens is the number of target placeholders, including
-        # those published by AsyncScheduler._update_after_schedule.
-        self.num_spec_tokens = shape.draft_node_budget
-
-        # DFlash2 drafts beyond the target query rows. The KV admission
-        # estimate covers both widths, and Mamba accounts for its own states.
-        step_tokens = shape.target_verification_width + self.num_lookahead_tokens
+        self.draft_depth = self.num_spec_tokens
+        self.num_spec_tokens = get_tree_spec_config(self.vllm_config).budget
+        # Keep DFlash2's original KV lookahead beyond the target query.
+        step_tokens = 1 + self.num_spec_tokens + self.num_lookahead_tokens
         self._spec_decode_step_blocks = sum(
-            cdiv(step_tokens, manager.block_size)
-            for manager in self.kv_cache_manager.coordinator.single_type_managers
-            if not isinstance(manager, MambaManager)
+            cdiv(step_tokens, block_size)
+            for group, block_size in zip(
+                self.kv_cache_config.kv_cache_groups,
+                self.kv_cache_manager.coordinator.group_block_sizes,
+                strict=True,
+            )
+            if not issubclass(group.manager_cls, MambaManager)
         )
 
-    def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
-        output = super().schedule(throttle_prefills=throttle_prefills)
-        # Only the worker-facing proposal count is in DFlash2 draft positions.
-        output.num_spec_tokens_to_schedule = self.tree_shape.draft_depth
-        return output
-
-    def add_request(self, request: Request) -> None:
-        super().add_request(request)
-        # The optional per-request histogram counts path length, not siblings.
-        metrics = getattr(request, "spec_decode_metrics", None)
-        if metrics is not None and metrics.num_spec_tokens != self.tree_shape.draft_depth:
-            request.spec_decode_metrics = metrics.new(self.tree_shape.draft_depth)
-
+    # TODO(vllm-project/vllm): [PATCH] Delegate once vLLM separates tree totals from per-depth counters.
     def make_spec_decoding_stats(
         self,
         spec_decoding_stats: SpecDecodingStats | None,
@@ -54,7 +39,7 @@ class TreeScheduler(Scheduler):
     ) -> SpecDecodingStats | None:
         # Parent stats index per-position arrays by draft depth. Count the
         # remaining tree nodes in the scalar totals only.
-        depth = self.tree_shape.draft_depth
+        depth = self.draft_depth
         if self.collect_stats and spec_decoding_stats is None:
             spec_decoding_stats = SpecDecodingStats.new(depth)
         draft_positions = min(num_draft_tokens, depth)

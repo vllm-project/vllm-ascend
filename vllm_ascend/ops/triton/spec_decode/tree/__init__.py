@@ -1,1 +1,1 @@
-"""Tree speculative-decoding Triton kernels (NPU)."""
+# SPDX-License-Identifier: Apache-2.0

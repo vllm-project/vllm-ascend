@@ -556,11 +556,17 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
 
         num_accepted_tokens = None
         num_decode_draft_tokens_cpu = None
-        record_tree_step = getattr(self, "record_tree_step", None)
         num_scheduled_spec_tokens = self.vllm_config.num_scheduled_spec_tokens
         # PCP local SFA rows can repeat or omit requests. Only the global
         # Mamba pass consumes the per-request draft counts retained by vLLM #75226.
-        if (
+        # TODO(vllm-project/vllm#71940): [PATCH] Use inherited spec_tree_parents once available. Keep GDN setup.
+        parents = getattr(input_batch, "spec_tree_parents", None)
+        if parents is not None:
+            num_decode_draft_tokens_cpu = self.record_tree_step(
+                input_batch, is_prefilling_np, num_reqs, for_capture, slot_mappings
+            )
+            num_accepted_tokens = self.num_accepted_tokens_gpu.new_ones(num_reqs)
+        elif (
             not for_capture
             and num_scheduled_spec_tokens > 0
             and (pcp_context is None or input_batch is pcp_context.global_batch)
@@ -570,27 +576,26 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
                 input_batch.idx_mapping[: input_batch.num_reqs]
             ]
 
-            if record_tree_step is None:
-                num_decode_draft_tokens_np: npt.NDArray[np.int32] = np.full(num_reqs, -1, dtype=np.int32)
-                num_draft_tokens_per_req = input_batch.num_draft_tokens_per_req
-                if num_draft_tokens_per_req is None:
-                    num_draft_tokens_per_req = np.zeros(input_batch.num_reqs, dtype=np.int32)
-                # Match upstream request-state classification: no-draft decode
-                # rows still need the previous accepted-state offset. Adaptive
-                # verification also changes query lengths independently of drafts.
-                scheduled_tokens = input_batch.num_scheduled_tokens[: input_batch.num_reqs]
-                spec_decode_mask = (
-                    ~is_prefilling_np & (scheduled_tokens > 0) & (scheduled_tokens <= num_scheduled_spec_tokens + 1)
-                )
-                num_decode_draft_tokens_np[: input_batch.num_reqs] = np.where(
-                    spec_decode_mask, num_draft_tokens_per_req[: input_batch.num_reqs], -1
-                )
-                if cudagraph_mode == CUDAGraphMode.FULL and num_reqs > input_batch.num_reqs and spec_decode_mask.all():
-                    padded_query_lens = np.diff(input_batch.query_start_loc_np[: num_reqs + 1])[input_batch.num_reqs :]
-                    expected_query_len = num_scheduled_spec_tokens + 1
-                    if np.all(padded_query_lens == expected_query_len):
-                        num_decode_draft_tokens_np[input_batch.num_reqs :] = padded_query_lens - 1
-                num_decode_draft_tokens_cpu = torch.from_numpy(num_decode_draft_tokens_np)
+            num_decode_draft_tokens_np: npt.NDArray[np.int32] = np.full(num_reqs, -1, dtype=np.int32)
+            num_draft_tokens_per_req = input_batch.num_draft_tokens_per_req
+            if num_draft_tokens_per_req is None:
+                num_draft_tokens_per_req = np.zeros(input_batch.num_reqs, dtype=np.int32)
+            # Match upstream request-state classification: no-draft decode
+            # rows still need the previous accepted-state offset. Adaptive
+            # verification also changes query lengths independently of drafts.
+            scheduled_tokens = input_batch.num_scheduled_tokens[: input_batch.num_reqs]
+            spec_decode_mask = (
+                ~is_prefilling_np & (scheduled_tokens > 0) & (scheduled_tokens <= num_scheduled_spec_tokens + 1)
+            )
+            num_decode_draft_tokens_np[: input_batch.num_reqs] = np.where(
+                spec_decode_mask, num_draft_tokens_per_req[: input_batch.num_reqs], -1
+            )
+            if cudagraph_mode == CUDAGraphMode.FULL and num_reqs > input_batch.num_reqs and spec_decode_mask.all():
+                padded_query_lens = np.diff(input_batch.query_start_loc_np[: num_reqs + 1])[input_batch.num_reqs :]
+                expected_query_len = num_scheduled_spec_tokens + 1
+                if np.all(padded_query_lens == expected_query_len):
+                    num_decode_draft_tokens_np[input_batch.num_reqs :] = padded_query_lens - 1
+            num_decode_draft_tokens_cpu = torch.from_numpy(num_decode_draft_tokens_np)
 
         if self.mamba_prefix_caching:
             mamba_group_ids, _ = self._get_mamba_group_info(kv_cache_config)
@@ -607,26 +612,19 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
                 for group_idx, builder in aligned_builders:
                     builder.mamba_aligned_state_indices = index_views[group_idx]
 
+        model_specific_metadata = MambaHybridAttnMetadata(
+            is_prefilling=is_prefilling,
+            num_accepted_tokens=num_accepted_tokens,
+            num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
+        )
+        model_specific_metadata.mamba_prefill_checkpoints = input_batch.mamba_prefill_checkpoints
         # Varlen graphs capture evenly split dummy rows (possibly one token
         # each), but must allow the descriptor's full K+1 replay query bound.
         max_query_len = getattr(input_batch, "max_query_len", None)
         if max_query_len is None:
             max_query_len = input_batch.num_scheduled_tokens.max().item()
-        refresh_tree_group = None
-        if record_tree_step is not None:
-            model_specific_metadata, refresh_tree_group = record_tree_step(
-                input_batch, cudagraph_mode, attn_groups, for_capture, is_prefilling, num_accepted_tokens, max_query_len
-            )
-        else:
-            model_specific_metadata = MambaHybridAttnMetadata(
-                is_prefilling=is_prefilling,
-                num_accepted_tokens=num_accepted_tokens,
-                num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
-            )
-        model_specific_metadata.mamba_prefill_checkpoints = input_batch.mamba_prefill_checkpoints
         build_groups, followers = attn_groups, []
-        # Tree builders share logical topology but each binds its own state pages.
-        if record_tree_step is None and pcp_context is None and len(attn_groups) > 1:
+        if pcp_context is None and len(attn_groups) > 1:
             build_groups, followers = _partition_gdn_groups(attn_groups)
 
         pre_step_metadata_callback: Callable[[dict[str, Any]], None] | None = None
@@ -664,6 +662,11 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         decoder_replay = getattr(self, "decoder_replay", None)
         return build_attn_metadata(
             attn_groups=build_groups,
+            # TODO(vllm-project/vllm#71940): [PATCH] Check parent padding before dropping the FA3 live-row slice.
+            spec_tree_parents=parents[: input_batch.num_reqs]
+            if parents is not None and input_batch.num_draft_tokens
+            else None,
+            seq_lens_cpu_upper_bound=input_batch.seq_lens_cpu_upper_bound if parents is not None else None,
             num_reqs=num_reqs,
             num_actual_reqs=input_batch.num_reqs,
             num_tokens=num_tokens,
@@ -692,5 +695,4 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             if decoder_replay is not None or xlite_enabled
             else None,
             pre_step_metadata_callback=pre_step_metadata_callback,
-            refresh_tree_group=refresh_tree_group,
         )

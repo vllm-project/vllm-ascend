@@ -1,1 +1,1 @@
-"""Attention backends for tree speculative decoding."""
+# SPDX-License-Identifier: Apache-2.0

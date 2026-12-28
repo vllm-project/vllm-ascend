@@ -2500,6 +2500,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     new_config.xlite_graph_config._validate_preconditions(vllm_config)
     if is_draft:
         return new_config
+    # TODO(vllm-project/vllm#71940): [PATCH] Keep only MegaTree-specific checks once VllmConfig validates tree drafts.
     if new_config.tree_spec_config is not None:
         new_config.tree_spec_config.validate_runtime(vllm_config)
     if _is_ascend_config_initialized(new_config):

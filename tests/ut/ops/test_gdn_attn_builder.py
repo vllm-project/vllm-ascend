@@ -5,7 +5,6 @@ from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock, patch, sentinel
 
-import numpy as np
 import pytest
 import torch
 from vllm.config import ParallelConfig, set_current_vllm_config
@@ -13,7 +12,6 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.third_party.flash_linear_attention.ops import index as _fla_index
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend, GDNAttentionMetadataBuilder
-from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, PAD_SLOT_ID
 from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.worker.gpu.spec_decode import adaptive_verification
@@ -33,8 +31,6 @@ from vllm_ascend.attention.gdn_attn_builder import (
     AscendGDNHostMetadataBackend,
     AscendGDNHostMetadataBuilder,
 )
-from vllm_ascend.attention.tree_attention import gdn_tree
-from vllm_ascend.attention.tree_attention.gdn_tree import AscendGdnTreeHostMetadataBuilder
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -58,234 +54,6 @@ from vllm_ascend.ops.triton.fla.utils import (
 )
 from vllm_ascend.ops.triton.mamba import cached_decode as cached_decode_module
 from vllm_ascend.utils import vllm_version_is
-from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
-from vllm_ascend.worker.v2.model_states.tree_mamba_hybrid import AscendTreeMambaHybridModelState
-from vllm_ascend.worker.v2.spec_decode.tree.commit import AscendMambaCommit
-from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import GDNTreeStep
-from vllm_ascend.worker.v2.spec_decode.tree.verify_state import _tree_decode_rows
-
-
-def test_gdn_selects_tree_backend_only_for_tree_models():
-    config = SimpleNamespace(additional_config={})
-    layer = SimpleNamespace(vllm_config=config, use_gdn_recoverssm=True)
-    assert AscendGatedDeltaNetAttention.get_attn_backend(layer) is ascend_gdn.AscendGDNRecoverSSMAttentionBackend
-    layer.use_gdn_recoverssm = False
-    assert AscendGatedDeltaNetAttention.get_attn_backend(layer) is ascend_gdn.AscendGDNFusedAttentionBackend
-    tree = object.__new__(gdn_tree.AscendTreeGatedDeltaNetAttention)
-    assert tree.get_attn_backend() is gdn_tree.AscendGdnTreeFusedAttentionBackend
-
-
-@pytest.mark.parametrize("builder_cls", [gdn_tree.AscendGdnTreeMetadataBuilder, AscendGdnTreeHostMetadataBuilder])
-def test_tree_build_rebinds_parents_and_clears_padded_state(builder_cls, monkeypatch):
-    """The linear layout cache cannot distinguish sibling and chain-shaped trees."""
-    device = torch.device("cpu")
-    config = _make_vllm_config(num_speculative_tokens=15, cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY)
-    config.additional_config = {"tree_spec_config": {"budget": 2}}
-    spec = LegacyMambaSpec(
-        block_size=16,
-        shapes=((18, 64), (1, 4, 4)),
-        dtypes=(torch.float32, torch.float32),
-        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
-        num_speculative_blocks=15,
-    )
-    builder = builder_cls(spec, ["layer0"], config, device)
-    assert builder.supports_update_block_table and builder.graph_state_updater is not None
-    profile = replace(get_hardware_profile(AscendDeviceType.A5), gdn_fixed_spec_recurrent_fallback_min_query_len=1)
-    monkeypatch.setattr(ascend_gdn_attn_builder, "get_current_hardware_profile", lambda: profile)
-    common = create_common_attn_metadata(BatchSpec([64, 0], [3, 0]), 16, device)
-    common.block_table_tensor = torch.tensor([[10, 11, 12], [20, 21, 22]], dtype=torch.int32)
-    common.is_prefilling.zero_()
-    if isinstance(builder, AscendGDNHostMetadataBuilder):
-        config.compilation_config.static_forward_context["layer0"] = SimpleNamespace(
-            use_shared_conv_output=True, local_projection_size=8
-        )
-        common.pcp_context = object()
-    accepted = torch.tensor([2, 1], dtype=torch.int32)
-    drafts = torch.tensor([2, -1], dtype=torch.int32)
-    for parent in (0, 1):
-        metadata = builder.build(
-            0,
-            common,
-            accepted,
-            drafts,
-            num_actual_reqs=1,
-            tree_parents=torch.tensor([[0, parent]], dtype=torch.int32),
-            tree_num_nodes=torch.tensor([2], dtype=torch.int32),
-            prev_path_node_ids=torch.tensor([[1, -1]], dtype=torch.int32),
-            prev_num_sampled=torch.tensor([2], dtype=torch.int32),
-        )
-        tree = metadata.spec_decode_metadata
-        assert isinstance(tree, gdn_tree.GdnTreeSpecDecodeMetadata)
-        assert tree.use_upstream_recurrent
-        assert tree.actual_seq_lengths.tolist() == [0, 3, 0]
-        assert tree.actual_seq_lengths.data_ptr() == builder.spec_actual_seq_lengths.data_ptr()
-        assert tree.init_state_columns.data_ptr() == builder.spec_init_state_columns.data_ptr()
-        assert tree.init_state_columns.tolist() == [[1, 0, parent], [NULL_BLOCK_ID] * 3]
-        assert tree.conv_window_rows.data_ptr() == builder.spec_conv_window_rows.data_ptr()
-        assert builder._decode_layout_metadata is None
-        if isinstance(builder, AscendGDNHostMetadataBuilder):
-            assert metadata.pcp_context is common.pcp_context
-            assert builder._conv_output_buffer is not None
-            assert tree.spec_causal_conv1d.output_buffer is builder._conv_output_buffer
-
-    prefill = create_common_attn_metadata(BatchSpec([4], [4]), 16, device)
-    metadata = builder.build(0, prefill, num_decode_draft_tokens_cpu=torch.tensor([-1], dtype=torch.int32))
-    assert metadata.spec_decode_metadata is None
-    assert builder.spec_init_state_columns[0].tolist() == [NULL_BLOCK_ID] * 3
-    assert builder.spec_query_start_loc[:2].tolist() == [0, 0]
-
-
-@pytest.mark.parametrize("drafts", [None, [0], [0, 0, 2]])
-def test_tree_root_only_resumes_accepted_branch(drafts):
-    # A one-token prompt extension may be dispatched as a decode before the root.
-    mixed = drafts is not None and len(drafts) > 1
-    widths = np.array([1, 1, 3] if mixed else [1], dtype=np.int32)
-    batch = SimpleNamespace(
-        num_reqs=len(widths),
-        num_scheduled_tokens=widths,
-        num_draft_tokens_per_req=None if drafts is None else np.array(drafts, dtype=np.int32),
-        prefill_runs_as_decode_np=np.array([True, False, False]) if mixed else None,
-    )
-    prefill = np.zeros(len(widths), dtype=bool)
-    counts, verify = _tree_decode_rows(batch, prefill, len(widths), tree_slots=3)
-    assert counts.tolist() == ([-1, 0, 2] if mixed else [0])
-    assert verify.tolist() == ([False, False, True] if mixed else [False])
-    starts = torch.tensor([0, *widths.cumsum()], dtype=torch.int32)
-    split = gdn_tree._get_shared_spec_setup(starts, counts, len(widths))
-    rows = torch.from_numpy(split["spec_indices_np"])
-    assert rows.tolist() == ([1, 2] if mixed else [0])
-
-    builder = object.__new__(AscendGdnTreeHostMetadataBuilder)
-    builder.spec_tree_slots = 3
-    builder.spec_conv_width = 4
-    builder.spec_conv_window_rows = torch.empty(0)
-    parents = torch.zeros((len(widths), 2), dtype=torch.int32)
-    nodes = torch.full((len(widths),), 2, dtype=torch.int32)
-    cursor = torch.full((len(rows),), 3, dtype=torch.int32)  # accepted sibling 2
-    mask = torch.from_numpy(split["mask_np"])
-    init = builder._build_tree_init_state_columns(cursor, starts.diff()[mask], parents, nodes, rows)
-    assert init[:, 0].tolist() == [2] * len(rows)
-
-    path = torch.tensor([[2, -1]], dtype=torch.int32).expand(len(widths), -1)
-    sampled = torch.full((len(widths),), 2, dtype=torch.int32)
-    windows, prefix = builder._build_tree_conv_rows(
-        cursor, parents, nodes, rows, path, sampled, row_widths=starts.diff()[mask]
-    )
-    # Linear continuation is the last old tap, previous root, sibling 2, new root.
-    history = torch.tensor([7, 8, 9, 10, 99, 11])
-    activations = torch.cat((history[prefix.flatten().long()], torch.tensor([12])))
-    assert activations[windows[0].long()].tolist() == [9, 10, 11, 12]
-
-
-@pytest.mark.parametrize("budget", [16, 32])
-def test_tree_verify_plan_refreshes_ragged_rows_in_graph_buffers(budget):
-    slots = budget + 1
-    builder = object.__new__(AscendGdnTreeHostMetadataBuilder)
-    builder.spec_tree_slots = slots
-    builder.use_full_cuda_graph = True
-    builder.decode_cudagraph_max_bs = 4
-    builder._spec_verify_plan_views = None
-    builder._allocate_tree_verify_plan_buffers(torch.device("cpu"), slots)
-
-    plan = builder._build_tree_verify_plan(torch.full((3,), slots), 3 * slots)
-    assert plan.actual_seq_lengths.tolist() == [0, slots, slots, slots]
-    assert plan.token_indices.tolist() == list(range(3 * slots))
-
-    # Packed QKV moves when the first row shrinks. The last row becomes padding.
-    refreshed = builder._build_tree_verify_plan(torch.tensor([2, 1, 0]), scratch_base=7)
-    assert refreshed is plan
-    assert plan.actual_seq_lengths.tolist() == [0, 2, 1, 0]
-    live = [0, 1, slots]
-    padding = [i for i in range(3 * slots) if i not in live]
-    assert plan.token_indices[live].tolist() == plan.out_indices[live].tolist() == [0, 1, 2]
-    assert (plan.token_indices[padding] == 0).all()
-    assert plan.out_indices[padding].tolist() == [7 + i for i in padding]
-
-
-def test_tree_step_shares_only_current_batch():
-    step = GDNTreeStep()
-    starts = torch.tensor([0, 3, 7])
-    drafts = torch.tensor([-1, 3])
-    split = gdn_tree._get_shared_spec_setup(starts, drafts, 2, step)
-    assert split["spec_indices_np"].tolist() == [1]
-    assert gdn_tree._get_shared_spec_setup(starts, drafts, 2, step) is split
-    drafts.copy_(torch.tensor([2, -1]))
-    next_step = GDNTreeStep()
-    assert gdn_tree._get_shared_spec_setup(starts, drafts, 2, next_step)["spec_indices_np"].tolist() == [0]
-
-
-def test_tree_commit_skips_one_linear_cursor_update():
-    state = object.__new__(AscendTreeMambaHybridModelState)
-    mamba = AscendMambaCommit(torch.tensor([4], dtype=torch.int32), 3)
-    state.tree_state = SimpleNamespace(mamba=mamba)
-    rows = torch.tensor([0])
-    mamba.committed = rows
-    with (
-        patch.object(AscendMambaHybridModelState, "postprocess_state") as fallback,
-        patch("vllm_ascend.worker.v2.spec_decode.tree.commit.update_tree_acceptance_history_") as clear,
-    ):
-        state.postprocess_state(rows, 2)
-        fallback.assert_not_called()
-        clear.assert_not_called()
-        # A linear step may reuse the same mapping buffer.
-        state.postprocess_state(rows, 0)
-        clear.assert_called_once_with(mamba.prev_path, mamba.prev_sampled, rows)
-        fallback.assert_called_once_with(rows, 0, None)
-
-
-def test_full_tree_metadata_refresh_uses_current_mamba_cache_config(monkeypatch):
-    builder = AscendGdnTreeHostMetadataBuilder.__new__(AscendGdnTreeHostMetadataBuilder)
-    builder.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(enable_prefix_caching=False))
-    builder.kv_cache_spec = MambaSpec(block_size=16, shapes=((4,),), dtypes=(torch.float32,))
-    builder.num_speculative_blocks = 2
-    builder.spec_tree_slots = 3
-    builder.spec_conv_width = 2
-    builder._using_full_tree_inputs = True
-    builder._full_tree_request_id = "request"
-    monkeypatch.setattr(builder, "_finalize_metadata", lambda metadata: metadata)
-    pages = torch.tensor([[7, 11, 19]], dtype=torch.int32)
-    tree = SimpleNamespace(
-        request_id="request",
-        rows=1,
-        slots=3,
-        conv_width=2,
-        conv_window_rows=torch.tensor([[0, 0], [0, 1], [0, 2]], dtype=torch.int32),
-        conv_prefix_src=torch.tensor([0], dtype=torch.int32),
-        _written_graph_inputs=set(),
-        init_state_columns=torch.tensor([[1, 0, 1]], dtype=torch.int32),
-    )
-    accepted = torch.tensor([2], dtype=torch.int32)
-    builder.num_accepted_tokens = torch.zeros_like(accepted)
-    spec = SimpleNamespace(
-        conv_window_rows=torch.zeros_like(tree.conv_window_rows),
-        conv_prefix_src=torch.zeros_like(tree.conv_prefix_src),
-        spec_causal_conv1d=SimpleNamespace(cache_indices=None),
-        init_state_columns=torch.zeros_like(pages),
-    )
-    builder._full_tree_metadata = SimpleNamespace(
-        num_accepted_tokens=builder.num_accepted_tokens,
-        spec_state_indices_tensor=torch.zeros_like(pages),
-        spec_decode_metadata=spec,
-    )
-
-    metadata = builder.try_refresh_tree_group(pages, torch.tensor([32], dtype=torch.int32), tree, accepted)
-
-    assert metadata is builder._full_tree_metadata
-    torch.testing.assert_close(metadata.spec_state_indices_tensor, pages)
-    torch.testing.assert_close(spec.init_state_columns, tree.init_state_columns)
-    torch.testing.assert_close(metadata.num_accepted_tokens, accepted)
-    torch.testing.assert_close(spec.conv_window_rows, tree.conv_window_rows)
-    assert spec.spec_causal_conv1d.cache_indices is metadata.spec_state_indices_tensor
-
-    # A refreshed descriptor must read the current mode when selecting pages.
-    builder.vllm_config.cache_config.enable_prefix_caching = True
-    aligned_pages = torch.tensor([[3, 5, 13, 17]], dtype=torch.int32)
-    tree._written_graph_inputs.clear()
-    tree.init_state_columns[0, 0] = 2
-    refreshed = builder.try_refresh_tree_group(aligned_pages, torch.tensor([32], dtype=torch.int32), tree, accepted)
-    assert refreshed is metadata
-    torch.testing.assert_close(refreshed.spec_state_indices_tensor, aligned_pages[:, 1:])
-    torch.testing.assert_close(spec.init_state_columns, tree.init_state_columns)
 
 
 @pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])

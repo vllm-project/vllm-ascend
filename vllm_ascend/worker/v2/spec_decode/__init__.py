@@ -110,19 +110,14 @@ def init_speculator(
     if qualname is None:
         raise NotImplementedError(f"{speculative_config.method} is not supported yet.")
 
+    # TODO(vllm-project/vllm#71940): [PATCH] Use native dispatch when DFlash2 advertises drafts_trees for MegaTree.
     if qualname == "vllm.v1.worker.gpu.spec_decode.dflash2.speculator.DFlash2Speculator":
         from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config
 
-        if (tree_cfg := get_tree_spec_config(vllm_config)) is not None:
+        if get_tree_spec_config(vllm_config) is not None:
             from vllm_ascend.worker.v2.spec_decode.tree.speculator import AscendDFlash2TreeSpeculator
 
-            if req_states is None:
-                raise ValueError("MegaTree requires request states")
-            # vLLM writes complete proposal rows. Size only this buffer before
-            # the speculator and draft handler bind it, keeping draft depth intact.
-            if req_states.draft_tokens.shape[1] != tree_cfg.budget:
-                req_states.draft_tokens = req_states.draft_tokens.new_zeros((req_states.max_num_reqs, tree_cfg.budget))
-            return AscendDFlash2TreeSpeculator(vllm_config, device, req_states.draft_tokens)
+            return AscendDFlash2TreeSpeculator(vllm_config, device)
 
     target_qualname = _UPSTREAM_TO_ASCEND_SPECULATOR.get(qualname)
     if target_qualname is not None:

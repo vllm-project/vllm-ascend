@@ -1,10 +1,4 @@
 pr: 23324
 entries:
   - category: feature
-    text: >-
-      Added MegaTree speculative decoding for BF16 Qwen3.x hybrid targets
-      with DFlash2 drafts on Ascend A3 and A5.
-      Disable prefix caching with `--no-enable-prefix-caching`, set
-      `method="dflash"` and `num_speculative_tokens=15`, and choose a
-      `tree_spec_config.budget` of 1 to 128 in `additional_config`.
-    hardware: [A3, A5]
+    text: Added experimental MegaTree decoding for BF16 Qwen3.5 with DFlash2 on Model Runner V2. Set tree_spec_config.budget in --additional-config to select 1 to 128 draft nodes independently of the 15 prediction positions and pass --no-enable-prefix-caching.

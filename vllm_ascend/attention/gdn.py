@@ -566,6 +566,11 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         return
 
     def get_attn_backend(self) -> type[AttentionBackend]:
+        # TODO(vllm-project/vllm#71962): [PATCH] Adopt upstream tree backend selection when it supports GDN.
+        if hasattr(self, "tree_state"):
+            from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionBackend
+
+            return AscendGDNAttentionBackend
         if getattr(self, "use_gdn_recoverssm", False):
             return AscendGDNRecoverSSMAttentionBackend
         if hasattr(getattr(self, "out_proj", None), "pcp_group"):
@@ -807,9 +812,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         b = b[:num_actual_tokens]
         a = a[:num_actual_tokens]
 
-        # A specialized verifier owns its convolution and recurrent update.
-        forward_spec = getattr(self, "_forward_spec", None) if has_spec_decode else None
-        use_recoverssm = has_spec_decode and getattr(self, "use_gdn_recoverssm", False)
+        # Select the input layout before splitting QKV. The original Triton
+        # path keeps contiguous heads and a separate output buffer.
+        tree = getattr(self, "tree_state", None) if has_spec_decode else None
+        use_recoverssm = tree is None and has_spec_decode and getattr(self, "use_gdn_recoverssm", False)
         use_tilelang = use_recoverssm and uses_tilelang_gdn_recovery(getattr(self, "vllm_config", None))
         # The native recurrent op requires BF16 Q/K/V even with its fused preprocessing disabled.
         use_upstream_recurrent = has_spec_decode and (
@@ -818,9 +824,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         recurrent_dt_bias = getattr(self, "_recurrent_dt_bias_fp32", self.dt_bias)
         fuse_recurrent = (
             # The upstream fallback consumes preprocessed gate/beta and Q/K.
-            not use_upstream_recurrent
+            tree is None
+            and not use_upstream_recurrent
             and not use_recoverssm
-            and forward_spec is None
             and mixed_qkv.dtype == torch.bfloat16
             and self.head_k_dim == 128
             and self.head_v_dim == 128
@@ -857,7 +863,22 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             conv_head_num = (2 * self.num_k_heads + self.num_v_heads) // self.tp_size
 
         # 1.1: Process the multi-query part
-        if has_spec_decode and forward_spec is None:
+        if tree is not None:
+            from vllm_ascend.ops.triton.spec_decode.tree.tree_conv import tree_causal_conv1d_triton
+
+            spec_causal_conv1d_meta = attn_metadata.spec_decode_metadata.spec_causal_conv1d
+            mixed_qkv_spec = tree_causal_conv1d_triton(
+                mixed_qkv_spec,
+                conv_weights_T.transpose(0, 1),
+                self_kv_cache[0],
+                spec_state_indices_tensor.contiguous(),
+                spec_causal_conv1d_meta.query_start_loc,
+                tree.windows,
+                tree.prefix,
+                self.conv1d.bias,
+                bool(self.activation),
+            )
+        elif has_spec_decode:
             spec_causal_conv1d_meta = attn_metadata.spec_decode_metadata.spec_causal_conv1d
             spec_query_start_loc_device = spec_causal_conv1d_meta.query_start_loc
             output_spec = torch.empty_like(mixed_qkv_spec)
@@ -1007,7 +1028,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         else:
             mixed_qkv_non_spec = None
 
-        if mixed_qkv_spec is not None and forward_spec is None:
+        if mixed_qkv_spec is not None:
             query_spec, key_spec, value_spec = _rearrange_decode_qkv(
                 mixed_qkv_spec,
                 self.key_dim // self.tp_size,
@@ -1095,9 +1116,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         # 2.1: Process the multi-query part
         verify_out: torch.Tensor | None = None
-        if forward_spec is not None:
-            core_attn_out_spec = forward_spec(attn_metadata, mixed_qkv_spec, conv_weights_T, g_spec, beta_spec)
-        elif has_spec_decode:
+        if has_spec_decode:
             if use_recoverssm:
                 assert a_spec is not None
                 assert b_spec is not None
@@ -1127,7 +1146,21 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 if not fuse_recurrent:
                     query_spec = l2norm_fwd(query_spec)
                     key_spec = l2norm_fwd(key_spec)
-                if use_upstream_recurrent:
+                if tree is not None:
+                    from vllm_ascend.ops.gdn_tree_triton import tree_recurrent
+
+                    core_attn_out_spec = tree_recurrent(
+                        query_spec,
+                        key_spec,
+                        value_spec,
+                        g_spec,
+                        beta_spec,
+                        ssm_state,
+                        spec_causal_conv1d_meta.query_start_loc,
+                        spec_state_indices_tensor,
+                        tree.columns,
+                    )
+                elif use_upstream_recurrent:
                     # The native packed-index API bounds accepted_prev by the
                     # current query length. Reuse vLLM's strided state-table API
                     # for adaptive graphs, whose next query may be only one token.

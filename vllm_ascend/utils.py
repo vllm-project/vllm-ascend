@@ -1247,16 +1247,8 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
         )
     else:
         from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention
-        from vllm_ascend.attention.tree_attention.common_tree import tree_spec_enabled
 
         REGISTERED_ASCEND_OPS["GatedDeltaNetAttention"] = AscendGatedDeltaNetAttention
-        if vllm_config is not None and tree_spec_enabled(vllm_config):
-            # Qwen constructs its own PluggableLayer subclass by name.
-            from vllm.model_executor.custom_op import PluggableLayer
-
-            from vllm_ascend.attention.tree_attention.gdn_tree import AscendTreeGatedDeltaNetAttention
-
-            PluggableLayer.register_oot(name="QwenGatedDeltaNetAttention")(AscendTreeGatedDeltaNetAttention)
 
     for name, op_cls in REGISTERED_ASCEND_OPS.items():
         registered_cls = CustomOp.register_oot(_decorated_op_cls=op_cls, name=name)
@@ -1661,12 +1653,9 @@ def _compute_potential_max_tokens(vllm_config) -> int:
     """
     compilation_config = vllm_config.compilation_config
     scheduler_config = vllm_config.scheduler_config
-    from vllm_ascend.attention.tree_attention.common_tree import TreeShape
+    from vllm_ascend.attention.tree_attention.common_tree import max_decode_width
 
-    speculative_config = vllm_config.speculative_config
-    tree_shape = TreeShape.from_config(vllm_config)
-    num_spec_tokens = speculative_config.num_speculative_tokens if speculative_config else 0
-    uniform_decode_query_len = tree_shape.target_verification_width if tree_shape is not None else num_spec_tokens + 1
+    uniform_decode_query_len = max_decode_width(vllm_config)
 
     # Use max cudagraph capture size if available, otherwise the maximal uniform
     # decode token count.

@@ -118,7 +118,6 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         num_decode_draft_tokens_cpu: torch.Tensor | None = None,
         fast_build: bool = False,
         num_actual_reqs: int | None = None,
-        **kwargs,
     ) -> AscendGDNRecoverSSMMetadata:
         m, num_decode_draft_tokens_cpu = self._normalize_graph_padding(
             common_attn_metadata,
@@ -146,7 +145,6 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
             fast_build=fast_build,
             num_actual_reqs=num_actual_reqs,
-            **kwargs,
         )
         base = {f.name: getattr(meta, f.name) for f in fields(meta)}
         commit = None

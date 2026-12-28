@@ -73,7 +73,6 @@ The following table lists additional configuration options available in vLLM Asc
 | `enable_pcp_o_proj_weight_sharding` | bool | `True` | Whether PCP shards O-projection weights across the PCP group. This option controls SFA-PCP `o_proj` and DSA-PCP two-stage O-projection (`wo_a`/`wo_b`). If the weight method or PCP partition does not support sharding, the option is disabled with a warning. Set it to `false` at server startup to disable sharding. Other attention backends do not use this option. |
 | `enable_pcp_embedding_lmhead_weight_sharding` | bool | `True` | Whether PCP shards embedding and LM Head weights across PCP ranks inside each TP shard. This option is enabled by default, takes effect when PCP size is greater than 1, and is incompatible with batch-sharded sampling (`enable_batch_sharded_sampling`) and fine-grained TP for these modules. |
 | `rejection_sampler_config`          | dict | `{}`    | Configures entropy verification for speculative decoding. |
-| `tree_spec_config`                  | dict | Omitted | Enables [DFlash2 MegaTree](#dflash2-megatree) with a per-request draft node budget. |
 | `multistream_dsv4_dsa_overlap`      | bool | `True`  | Whether to enable DSA multi-stream overlap for DeepSeek V4. For PCP batches with global prefill, this option controls overlap of local Q projection with global cache preparation on nonempty query shards. Set it to `false` to run these operations serially.  |
 | `engram_config` | dict | `None` | Engram storage options with an optional `embedded_pool` or `standalone_pool`. Without either pool, preserve the existing local storage path. See <a href="#engram_config">engram_config</a>. |
 | `rl_config`                        | dict | `{}`    | One-click RL mode configuration. See <a href="#rl_config">rl_config</a> for all fields, the two deployment modes, usage examples, and the migration guide. |
@@ -608,46 +607,27 @@ checkpoint boundary keep the existing prefill fallback.
 
 Validate correctness, quality and performance on the deployment hardware before deploying in production.
 
-## DFlash2 MegaTree
+## Experimental MegaTree decoding
 
-MegaTree adds tree verification for BF16 Qwen3.x hybrid models with a DFlash2
-draft model on Model Runner V2. It scores transitions across 64 candidates at
-each of the 15 draft steps and uses a best-first search to fill the tree on
-device.
+For a BF16 Qwen3.5 hybrid target and a DFlash2 draft on Model Runner V2,
+add the following options to the target server command. Replace the draft path
+with the DFlash2 checkpoint that includes the transition codebooks.
 
-Use a draft checkpoint with contiguous rank-256 BF16 codebooks. Keep the
-pipeline and context parallel sizes at 1. Install a build of
-`flash_attn_npu_3` that provides `fa3_custom_mask`. MegaTree checks for this
-at startup because each node must attend only to the prefix and its ancestors.
+~~~bash
+--speculative-config '{"method":"dflash","model":"/path/to/dflash2","num_speculative_tokens":15}' \
+--additional-config '{"tree_spec_config":{"budget":32}}' \
+--no-enable-prefix-caching
+~~~
 
-Disable prefix caching with `--no-enable-prefix-caching` on the CLI or
-`enable_prefix_caching=False` in `LLM`. MegaTree cannot restore a branched
-convolution history from an aligned prefix cache. MegaTree does not support
-`--use-replayssm`.
+DFlash2 uses 15 prediction positions. The example selects up to 32 non-root
+nodes across those positions, so the target verifies up to 33 tokens per
+request including the root. The draft forward still uses 16 tokens.
 
-Set `method` to `"dflash"` and `num_speculative_tokens` to 15 in the
-speculative configuration. The following example sets the per-request
-budget in `additional_config`.
+Set `tree_spec_config.budget` to an integer from 1 to 128. A larger tree
+requires more target KV and recurrent state storage. Use
+`"tree_spec_config": {}` to match the node count to the draft depth (15).
+Omit the entire `tree_spec_config` key to disable MegaTree.
 
-```json
-{
-  "tree_spec_config": {
-    "budget": 32
-  }
-}
-```
-
-Omit `tree_spec_config` to keep the standard decoding path. When supplied, it
-must be an object with an integer `budget` from 1 through 128. The optional
-`candidate_size` defaults to 64 and must be 64. A null value, an empty object,
-or an `enabled` field raises a configuration error.
-
-The budget counts non-root nodes per request. With budget 32, the target
-verifies up to 33 rows per request and the draft runs 16 query rows.
-Asynchronous scheduling reserves space for every proposed tree node.
-
-MegaTree supports greedy decoding (`temperature=0`) and temperature sampling.
-For a positive temperature, set `top_k` to 0 or -1, `top_p` to 1 and `min_p`
-to 0. The verifier follows the branch matching each target token. Output
-logprobs, logit processors, structured outputs and sampling penalties are
-unsupported.
+Use FA3 with custom mask support and a single pipeline stage without context
+parallelism. Use greedy decoding or temperature sampling with top_p=1, min_p=0
+and top_k disabled. Logit processors and output logprobs are unsupported.

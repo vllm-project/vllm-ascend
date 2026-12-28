@@ -27,7 +27,6 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
-import torch
 from pydantic import ValidationError
 from vllm import envs
 from vllm.config import DeviceConfig, KernelConfig, KVTransferConfig
@@ -54,7 +53,6 @@ from vllm_ascend.ascend_config import (
     SharedEngramConfig,
     ShortRequestFirstConfig,
     SparseKVOffloadConfig,
-    TreeSpecConfig,
     clear_ascend_config,
     draft_config_context,
     get_ascend_config,
@@ -2173,42 +2171,6 @@ class TestSubconfigPydanticTypeValidation(TestBase):
 
 
 class TestUpstreamConfigCompatibility(TestBase):
-    def test_megatree_validates_dflash2_without_use_dflash_helper(self):
-        draft = SimpleNamespace(architectures=["DFlash2DraftModel"])
-        spec = SimpleNamespace(
-            method="dflash",
-            draft_model_config=draft,
-            num_speculative_tokens=15,
-            enable_adaptive_verification=False,
-            uses_dynamic_speculative_decoding=lambda: False,
-            prefill_context_kv_only=False,
-            draft_decode_context_parallel_size=None,
-        )
-        config = SimpleNamespace(
-            speculative_config=spec,
-            cache_config=SimpleNamespace(use_replayssm=False),
-            model_config=SimpleNamespace(architectures=["Qwen3_5ForConditionalGeneration"], dtype=torch.bfloat16),
-            parallel_config=SimpleNamespace(
-                pipeline_parallel_size=1,
-                prefill_context_parallel_size=1,
-                decode_context_parallel_size=1,
-            ),
-        )
-        tree = TreeSpecConfig(budget=32)
-        tree.validate_runtime(config)
-        with (
-            patch.object(config.cache_config, "use_replayssm", True),
-            self.assertRaisesRegex(ValueError, "MegaTree does not support --use-replayssm"),
-        ):
-            tree.validate_runtime(config)
-
-        for method, architecture in (("eagle", "DFlash2DraftModel"), ("dflash", "DFlashDraftModel")):
-            with self.subTest(method=method, architecture=architecture):
-                spec.method = method
-                draft.architectures = [architecture]
-                with self.assertRaisesRegex(ValueError, "MegaTree requires a DFlash2 draft model"):
-                    tree.validate_runtime(config)
-
     @patch(
         "vllm_ascend.ascend_config.get_current_hardware_profile",
         return_value=get_hardware_profile(AscendDeviceType.A5),
