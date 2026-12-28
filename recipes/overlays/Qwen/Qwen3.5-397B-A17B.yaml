@@ -68,7 +68,7 @@ variants:
           docker:
             vllm_version: 0.34.0
       ascend_950dt:
-        docker_ub: true
+        docker_volumes: [/etc/hixlep]
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_serve_command: vllm serve
         docker_shm_size: 64g
@@ -98,7 +98,7 @@ variants:
           docker:
             vllm_version: 0.34.0
       ascend_950dt:
-        docker_ub: true
+        docker_volumes: [/etc/hixlep]
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_serve_command: vllm serve
         docker_shm_size: 64g
@@ -191,7 +191,7 @@ variants:
         extra_env:
           HCCL_OP_EXPANSION_MODE: AIV
       ascend_950dt:
-        docker_ub: true
+        docker_volumes: [/etc/hixlep]
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_serve_command: vllm serve
         docker_shm_size: 64g
@@ -239,7 +239,7 @@ variants:
       spec_decoding: qwen3_5_mtp
     hardware_overrides:
       ascend_950dt:
-        docker_ub: true
+        docker_volumes: [/etc/hixlep]
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_serve_command: vllm serve
         docker_shm_size: 64g
@@ -308,7 +308,7 @@ variants:
     - '{"method":"qwen3_5_mtp","num_speculative_tokens":3}'
     hardware_overrides:
       ascend_950dt:
-        docker_ub: true
+        docker_volumes: [/etc/hixlep]
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_serve_command: vllm serve
         docker_shm_size: 64g
@@ -561,7 +561,7 @@ variants:
       VLLM_USE_FASTOKENS: '1'
     hardware_overrides:
       ascend_950dt:
-        docker_ub: true
+        docker_volumes: [/etc/hixlep]
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_serve_command: vllm serve
         docker_shm_size: 64g
@@ -969,8 +969,6 @@ presets:
     runbook: |
       Prefill listens on port 30060 and Decode on port 30050 on separate hosts.
       Start the proxy on port 8000 once both workers are ready.
-      Prepare each host's own `/etc/hccl_rootinfo.json` and
-      `/lib/route.conf` before launching the containers with read-only UB mounts.
       Use the same W4A8C8 checkpoint revision and tokenizer
       on both hosts. Confirm the runtime preserves MXFP8 KV scales during
       Mooncake V2 transfers. Check generated answers for repetition and
@@ -1792,7 +1790,11 @@ presets:
       container:
         name: qwen35-pool
         shm_size: 64g
-        volumes: *id003
+        volumes:
+        - ${MEMCACHE_CONFIG_DIR}:${MEMCACHE_CONFIG_DIR}
+        - /etc/hccn.conf:/etc/hccn.conf:ro
+        - /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json:ro
+        - ${MODEL_PATH}:${MODEL_PATH}:ro
         passthrough_env: *id004
         host_prep: |
           test -f /etc/hccn.conf || { echo "Missing /etc/hccn.conf" >&2; exit 1; }
@@ -1974,7 +1976,6 @@ presets:
 
       Container image: `quay.io/ascend/vllm-ascend:v0.34.0rc1-a5`.
 
-      Prepare `/lib/route.conf` on each host before mounting it read-only.
       Check the UB devices and mounts for `device_urma`. Reserve 1 GB
       per embedded LocalService in addition to the serving process memory.
       Set `IFACE_NAME` and `MEMCACHE_CONFIG_DIR` in each container.
