@@ -49,6 +49,8 @@ def maybe_record_event() -> torch.npu.Event | None:
 def apply_moe_mlp(
     mlp_compute_input: MoEMlpComputeInput,
     quant_method,
+    *,
+    record_stage_event: bool = True,
 ) -> tuple[torch.Tensor, torch.npu.Event | None]:
     """
     Unified MoE MLP entry.
@@ -74,7 +76,7 @@ def apply_moe_mlp(
         hidden_states = _unified_apply_activation(mlp_compute_input, hidden_states, quant_method)
         hidden_states, act_out_scale = quant_method.apply_act_quant(mlp_compute_input, hidden_states)
 
-    before_gmm2_evt = maybe_record_event()
+    before_gmm2_evt = maybe_record_event() if record_stage_event else None
     hidden_states = quant_method.apply_gmm2(mlp_compute_input, hidden_states, act_out_scale)
     return hidden_states, before_gmm2_evt
 
