@@ -114,11 +114,6 @@ separate images.
 
 === "A3 series"
 
-    For the W4A8 1P1D examples in Sections 5.3 and 5.4, use a build that includes
-    [PR #28575](https://github.com/vllm-project/vllm-ascend/pull/28575) on both nodes.
-    Without this fix, converting grouped BF16 `wo_a` weights to NZ can cause the
-    first request to fail.
-
     An A3 server exposes 16 logical devices. Run this command on every A3
     server.
 
