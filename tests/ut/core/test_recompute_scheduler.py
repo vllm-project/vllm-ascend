@@ -48,6 +48,61 @@ def _make_preempt_scheduler(*, connector=None):
     return scheduler
 
 
+@pytest.mark.parametrize("pages", [2, 3])
+@pytest.mark.parametrize("scenario", ["running", "parked", "same_step"])
+def test_hisparse_waiting_admission_protects_existing_host_pages(pages, scenario):
+    from dataclasses import replace
+
+    from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
+    from vllm.v1.structured_output import StructuredOutputManager
+
+    from tests.ut.core.test_hisparse_admission import BLOCK_SIZE, _cache_configs, _transfer_config
+
+    sparse, cache = _cache_configs(host_blocks=pages + 1, device_blocks=128, pool_connector=None)
+    config = make_dyntra_test_config(block_size=BLOCK_SIZE)
+    config.kv_transfer_config = _transfer_config(None)
+    config.kv_transfer_config.kv_role = "kv_consumer"
+    config.attention_config.hisparse_config = sparse.attention_config.hisparse_config
+    config.cache_config.num_gpu_blocks = cache.num_blocks
+    config.scheduler_config.async_scheduling = False
+    scheduler = RecomputeScheduler(
+        vllm_config=config,
+        kv_cache_config=replace(cache, kv_cache_tensors=[]),
+        collect_stats=False,
+        block_size=BLOCK_SIZE,
+        structured_output_manager=StructuredOutputManager(config),
+    )
+    coordinator = get_hisparse_coordinator(scheduler.kv_cache_manager)
+    parked = scenario == "parked"
+    length = {"running": BLOCK_SIZE - 1, "parked": 2 * BLOCK_SIZE, "same_step": BLOCK_SIZE}[scenario]
+    first = create_request(1, num_tokens=length, max_tokens=3)
+    second = create_request(2, num_tokens=12)
+    scheduler.add_request(first)
+    if parked:
+        with patch.object(scheduler.connector, "get_num_new_matched_tokens", return_value=(BLOCK_SIZE, True)):
+            output = scheduler.schedule()
+        assert first.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        assert coordinator.reserved_import_pages == 1
+    elif scenario == "running":
+        output = scheduler.schedule()
+    if scenario != "same_step":
+        scheduler.update_from_output(output, create_model_runner_output([] if parked else [first]))
+    scheduler.add_request(second)
+    output = scheduler.schedule()
+    assert (second in scheduler.waiting) == (pages == 2)
+    assert (second.request_id in output.num_scheduled_tokens) == (pages == 3)
+    scheduled = [scheduler.requests[rid] for rid in output.num_scheduled_tokens]
+    runner = create_model_runner_output(scheduled, finished_recving={first.request_id} if parked else None)
+    scheduler.update_from_output(output, runner)
+    output = scheduler.schedule()
+    assert not output.recomputed_reqs
+    assert output.num_scheduled_tokens[first.request_id] == (BLOCK_SIZE if parked else 1)
+    assert coordinator.reserved_import_pages == 0
+    if pages == 2 and scenario == "running":
+        scheduler.update_from_output(output, create_model_runner_output([first]))
+        assert scheduler.schedule().num_scheduled_tokens == {second.request_id: 12}
+
+
 def test_recompute_scheduler_keeps_local_schedule_for_ascend_spec_padding():
     assert RecomputeScheduler.schedule is not Scheduler.schedule
     assert RecomputeScheduler.update_from_output is not Scheduler.update_from_output
