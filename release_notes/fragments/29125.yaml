@@ -1,0 +1,7 @@
+pr: 29125
+entries:
+  - category: feature
+    text: >-
+      GLM-5.4 text generation can now share both loop passes across two workers per tensor-parallel lane.
+      Use `--pipeline-parallel-size 4 --enable-expert-parallel --enforce-eager` with global data and context parallel sizes of one.
+    model: GLM-5.4
