@@ -1,0 +1,8 @@
+pr: 29092
+entries:
+  - category: feature
+    text: >-
+      Users can now reuse prefixes that end inside a cache page with
+      Memcache or Mooncake layerwise pooling on hybrid full attention and
+      Mamba models. Enable prefix caching, set `use_layerwise` to `true`
+      and configure `--prefix-match-unit` with resident layer caches.
