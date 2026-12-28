@@ -17,7 +17,10 @@ entries:
       `decoder_replay_trim_threshold` to the outer prefill graph width: on the
       A2 joint validation stack, trimming 512- or 1024-token graphs regressed
       while 2048-token graphs gained. Keep the default 768 for 512-token
-      captures and set 2048 for 1024/2048-token captures. These A2
+      captures and set 2048 for 1024/2048-token captures; for larger captured
+      graphs, start at 2048 and validate on target hardware. Raising the
+      threshold does not disable inner replay for eager prefills beyond the
+      capture range; use `cudagraph_decoder_replay=false` to disable. These A2
       joint-validation results are not a production guarantee; the formal A2
       TP=8 local-Engram configuration remains gated off.
     model: deepseek-v4.1

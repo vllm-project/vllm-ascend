@@ -414,7 +414,9 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
 DeepSeek-V4.1's decoder tail only needs each request's trailing sliding window.
 With PIECEWISE ACL Graphs and breakable ACL Graph capture, the decoder replay
 path trims the tail and runs it in dedicated inner ACL Graphs, reducing
-tail-layer compute and per-layer host launch overhead. It is enabled by default
+tail-layer compute. When prefill runs eagerly, for example when its token count
+exceeds the outer capture range, the inner graph can also reduce per-layer host
+launch overhead. It is enabled by default
 for this model when Prefill uses PIECEWISE ACL Graphs, SWA bounded replay
 (`--swa-bounded-replay`), and breakable capture (the default), provided the
 enablement checks below are satisfied; disable it with
@@ -493,26 +495,33 @@ feature gates.
 
 The optimization targets prefill-heavy workloads whose captured PIECEWISE
 prefill graphs are wide enough for the saved tail work to exceed the cost of
-the graph break and the inner replay graph. It can lose performance when the
-trim triggers on 512- or 1024-token graphs, so keep the threshold above those
-widths. The recommendations below come from A2 (8 x 910B3) joint validation of
-this path with the Engram refresh fix and a test-only Engram gate relaxation;
-they are tuning guidance for a validated deployment, not a statement that the
-formal A2 TP=8 local-Engram configuration is supported. Revalidate the target
-deployment, including the Engram capturability checks above, before relying on
-graph trimming.
+the graph break and the inner replay graph. Short prompts or small prefill
+batches can regress, and trimming a 512- or 1024-token graph at an aggressive
+threshold also regressed on the A2 joint-validation stack. The recommendations
+below come from A2 (8 x 910B3) joint validation of this path with the Engram
+refresh fix and a test-only Engram gate relaxation; they are tuning guidance
+for a validated deployment, not a statement that the formal A2 TP=8
+local-Engram configuration is supported. Revalidate the target deployment,
+including the Engram capturability checks above, before relying on graph
+trimming.
 
-`decoder_replay_trim_threshold` defaults to `768` (the upstream default).
-`160` is not a recommended production value: it was used only as an aggressive
-test setting that still trims 512- and 1024-token graphs. On the tested A2
-joint-validation configuration:
+`decoder_replay_trim_threshold` defaults to `768` (the upstream default). It is
+compared with the padded token width of a captured outer PIECEWISE prefill
+graph (`batch_descriptor.num_tokens`), not with a request's prompt length or the
+number of rows kept after trimming. A prefill step wider than the outer capture
+range can run eagerly and still replay captured inner graphs; raising the
+threshold does not disable those inner graphs, so use
+`cudagraph_decoder_replay=false` to turn the optimization off. `160` is not a
+recommended production value: it was used only as an aggressive test setting
+that still trims 512- and 1024-token graphs. On the tested A2 joint-validation
+configuration:
 
 | Maximum outer prefill graph width | Recommended threshold | A2 joint-validation evidence |
 | --- | --- | --- |
-| 512 | Keep the default `768` | A 512-token graph breaks at `160` and measured up to about 9% slower; `768` keeps it whole. |
+| 512 | Keep the default `768` | A 512-token graph breaks at `160` and measured about 9-11% slower; `768` keeps it whole. |
 | 1024 | Set to `2048` | With `160`, `768`, or `1024`, a 1024-token graph breaks and single-request prompts measured up to about 11% slower; `2048` keeps it whole. |
-| 2048 | Set to `2048` | A 2048-token graph breaks at `2048` and measured about 20-30% faster on 1790 x 1 and 482 x 4 workloads. |
-| Larger than `2048` | Measure on target hardware | No A2 data above 2048; do not extrapolate the tested threshold blindly. |
+| 2048 | Set to `2048` | A 2048-token graph breaks at `2048` and measured about 20-22% faster at the median on 1790 x 1 and 482 x 4 workloads. |
+| Larger than `2048` | Start with `2048`, then tune on target hardware | 2048 preserves the measured 2048-token gains and avoids the below-2048 breaks. A representative 3072/4096-capture check confirmed the captured width, Graph Break and inner-graph replay; no threshold sweep above 2048 was run, so 2048 is an initial value, not a proven optimum. |
 | A3 series / 950DT&950PR | Measure on target hardware | Validate the Engram producer and hardware behavior first. |
 
 Add the threshold to the existing `--compilation-config` JSON, for example:
@@ -522,7 +531,11 @@ Add the threshold to the existing `--compilation-config` JSON, for example:
 ```
 
 For workloads dominated by short prompts or small prefill batches, raise the
-threshold above the largest captured graph width.
+threshold above the largest captured graph width. `2048` is the recommended
+starting point for captured graphs wider than 2048 because it avoids breaking
+the below-2048 graphs where the A2 sweep showed regressions and preserves the
+measured 2048-token gain; whether a larger threshold is better on a wider
+capture needs target-hardware tuning.
 
 Batches that cannot be trimmed (for example `prompt_logprobs` requests that keep
 every row) still break out of the graph when above the threshold, but can fall
