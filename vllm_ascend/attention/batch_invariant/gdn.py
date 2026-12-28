@@ -3,10 +3,13 @@
 
 import torch
 from fla_npu.ops.ascendc import recurrent_gated_delta_rule
+from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention
 
 from vllm_ascend.attention import gdn
 from vllm_ascend.attention.batch_invariant import validate_attention_config
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.batch_invariant import use_batch_invariant_impl
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_current_hardware_profile, get_hardware_profile
 from vllm_ascend.ops.batch_invariant.gdn import recurrent_prefill_op
 
 
@@ -164,9 +167,11 @@ def prefill_core(
     gdn.maybe_save_kv_layer_to_connector(self.prefix, [])
 
 
-class _RecurrentPrefill:
+@use_batch_invariant_impl("decoder", "QwenGatedDeltaNetAttention")
+class BatchInvariantQwenGDN(QwenGatedDeltaNetAttention):
     """Keep the kernel, backend and cache boundary contract on one layer."""
 
+    # Inherit Qwen's patched constructor and forward without replacing either registry entry.
     _forward_core = prefill_core
 
     def get_prefill_chunk_alignment(self) -> int:
@@ -175,7 +180,7 @@ class _RecurrentPrefill:
         return 1
 
     def get_attn_backend(self):
-        if not get_current_hardware_profile().supports(HardwareCapability.GDN_RECURRENT_PREFILL):
+        if get_current_hardware_profile() is not get_hardware_profile(AscendDeviceType.A5):
             raise ValueError("GDN batch invariance requires Ascend 950")
         validate_attention_config(self.vllm_config, "GDN")
         if getattr(self, "_ascend_internal_checkpoint_enabled", False):
@@ -184,19 +189,3 @@ class _RecurrentPrefill:
         if backend is not gdn.AscendGDNFusedAttentionBackend:
             raise ValueError("GDN batch invariance requires the fused GDN backend")
         return backend
-
-
-class BatchInvariantGDN(_RecurrentPrefill, gdn.AscendGatedDeltaNetAttention):
-    """Generic GDN dispatch."""
-
-
-def register(use_batch_invariant_impl):
-    from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention
-
-    use_batch_invariant_impl("GatedDeltaNetAttention")(BatchInvariantGDN)
-
-    # PluggableLayer resolves the concrete class name, even when a base class
-    # has an OOT registration. Retain the concrete constructor and forward.
-    @use_batch_invariant_impl("QwenGatedDeltaNetAttention")
-    class BatchInvariantQwenGDN(_RecurrentPrefill, QwenGatedDeltaNetAttention):
-        pass

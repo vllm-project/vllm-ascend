@@ -3,6 +3,8 @@
 
 import torch
 
+from vllm_ascend.batch_invariant import use_batch_invariant_impl
+
 
 def index_prefill_requests(
     offsets: list[int], q_in, k_in, weights, block_topk, block_table, common, metadata_op, indexer_op
@@ -47,6 +49,7 @@ def select_prefill(
     output_width = packed_width if hotpath else token_topk + compress_ratio - 1
     if out is None:
         out = torch.empty((rows, output_width), dtype=torch.int32, device=query.device)
+        kwargs["out_prefilled"] = False
     elif out.ndim != 2 or out.shape[0] < rows or out.shape[1] != output_width:
         raise ValueError("QSA selection output does not match the hardware buffer layout")
     if not hotpath and not kwargs.get("out_prefilled", False):
@@ -87,3 +90,50 @@ def select_prefill(
         **store,
     )
     return out
+
+
+@use_batch_invariant_impl("qsa", "qsa_select_paged_tokens_lightning_v2", factory=True)
+def make_indexer(original):
+    """Bind the native selector once and isolate requests only for marked prefill batches."""
+    from vllm_ascend.models.qwen4_exp import lightning_indexer as native
+
+    def select(
+        query,
+        compressed_key_cache,
+        attn_metadata,
+        token_topk,
+        compress_ratio,
+        out=None,
+        *,
+        indexer_format=None,
+        hisparse_page_tables=None,
+        read_block_table=None,
+        out_prefilled=False,
+        main_key=None,
+        main_value=None,
+        main_key_cache=None,
+        main_value_cache=None,
+        main_slot_mapping=None,
+        main_source_row_map=None,
+    ):
+        if native._cache_quant_mode(compressed_key_cache) or getattr(indexer_format, "quant_mode", 0):
+            raise ValueError("QSA batch invariance requires unquantized indexer keys")
+        offsets = getattr(attn_metadata, "qsa_bi_prefill_offsets", None)
+        kwargs = dict(
+            indexer_format=indexer_format,
+            hisparse_page_tables=hisparse_page_tables,
+            read_block_table=read_block_table,
+            out_prefilled=out_prefilled,
+            main_key=main_key,
+            main_value=main_value,
+            main_key_cache=main_key_cache,
+            main_value_cache=main_value_cache,
+            main_slot_mapping=main_slot_mapping,
+            main_source_row_map=main_source_row_map,
+        )
+        args = query, compressed_key_cache, attn_metadata, token_topk, compress_ratio, out
+        if offsets is None:
+            return original(*args, **kwargs)
+        return select_prefill(offsets, native, *args, **kwargs)
+
+    return select

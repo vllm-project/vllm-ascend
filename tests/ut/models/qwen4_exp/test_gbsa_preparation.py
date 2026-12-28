@@ -39,11 +39,11 @@ class _Language:
     int32, int64, float32 = np.int32, np.int64, np.float32
     constexpr = object
     static_range = staticmethod(range)
-    program_ids = (0,)
+    row = 0
     extra = SimpleNamespace(cann=SimpleNamespace(extension=SimpleNamespace(sort=_sort)))
 
     def program_id(self, axis):
-        return _value(self.program_ids[axis])
+        return _value(self.row)
 
     @staticmethod
     def arange(start, end):
@@ -98,14 +98,11 @@ class _Kernel:
                 if isinstance(argument, torch.Tensor):
                     storage = argument.as_strided(
                         (argument.untyped_storage().nbytes() // argument.element_size(),), (1,), storage_offset=0
-                    )
-                    if storage.dtype == torch.bfloat16:
-                        storage = storage.view(torch.int16)
-                    storage = storage.numpy()
+                    ).numpy()
                     argument = _Pointer(storage, argument.storage_offset())
                 pointers.append(argument)
-            for program_ids in np.ndindex(grid):
-                self.language.program_ids = program_ids
+            for row in range(grid[0]):
+                self.language.row = row
                 self.function(*pointers, **kwargs)
 
         return launch

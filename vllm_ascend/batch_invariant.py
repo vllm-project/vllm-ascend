@@ -17,9 +17,7 @@
 # This file is a part of the vllm-ascend project.
 #
 import os
-from importlib import import_module
 from inspect import Parameter, signature
-from types import MappingProxyType
 
 import torch
 import torch_npu
@@ -32,15 +30,15 @@ torch_sum = torch.sum
 
 
 if HAS_TRITON:
-    from vllm_ascend.ops.batch_invariant.softmax import softmax_batch_invariant
-    from vllm_ascend.ops.batch_invariant.triton.matmul import (
+    from vllm_ascend.ops.triton.batch_invariant.matmul import (
         addmm_batch_invariant,
         bmm_batch_invariant,
         linear_batch_invariant,
         matmul_batch_invariant,
         mm_batch_invariant,
     )
-    from vllm_ascend.ops.batch_invariant.triton.mean import mean_batch_invariant
+    from vllm_ascend.ops.triton.batch_invariant.mean import mean_batch_invariant
+    from vllm_ascend.ops.triton.batch_invariant.softmax import softmax_batch_invariant
 
 
 try:
@@ -217,44 +215,127 @@ def init_batch_invariance():
     Call this function early in your application, or set VLLM_BATCH_INVARIANT=1
     environment variable to enable automatically.
     """
-    if not envs.VLLM_BATCH_INVARIANT:
+    if envs.VLLM_BATCH_INVARIANT:
+        if HAS_TRITON or HAS_ASCENDC_BATCH_INVARIANT:
+            logger.info(
+                "Enabling batch-invariant mode for vLLM on Ascend NPU.",
+            )
+            override_envs_for_invariance()
+            enable_batch_invariant_mode()
+            _install_model_batch_invariance()
+        else:
+            if _target_config() is not None:
+                raise RuntimeError("Qwen4 batch invariance requires a deterministic operator backend")
+            logger.warning(
+                "Batch-invariant mode requested but Triton or AscendC batch-invariant "
+                "ops is not available.skipping batch-invariant initialization."
+            )
+
+
+def _target_config():
+    # The worker wrapper sets the config before init_device. Standalone callers
+    # of init_batch_invariance may not have a config or a model at all.
+    from vllm.config import get_current_vllm_config_or_none
+
+    config = get_current_vllm_config_or_none()
+    if config is None:
+        return None
+    from vllm_ascend.models.qwen4_exp.recoverssm_config import is_qwen4_exp_gdn_model
+
+    return config if is_qwen4_exp_gdn_model(config) else None
+
+
+def _install_model_batch_invariance():
+    config = _target_config()
+    if config is None:
         return
-    if not (HAS_TRITON or HAS_ASCENDC_BATCH_INVARIANT):
-        raise RuntimeError("Batch invariance requires Triton or AscendC batch-invariant operators")
-    logger.info("Enabling batch-invariant mode for vLLM on Ascend NPU.")
-    override_envs_for_invariance()
-    enable_batch_invariant_mode()
+
+    from vllm_ascend.models.qwen4_exp.bi_bindings import install
+
+    install(config)
 
 
-def bind_batch_invariant(provider: str, **native):
-    """Resolve a complete group once, before publishing any replacement.
+def use_batch_invariant_impl(target: str, name: str, *, factory: bool = False):
+    """Mark a function or class for worker-time binding without replacing it on import."""
 
-    Each provider exposes register(use_batch_invariant_impl). A provider
-    imports only the implementations for its own group. Neither the provider
-    nor this resolver writes to the caller's globals or wraps forward.
-    """
-    if not envs.VLLM_BATCH_INVARIANT:
-        return MappingProxyType(native)
+    def declare(impl):
+        if "__batch_invariant_binding__" in vars(impl):
+            raise ValueError(f"Duplicate batch-invariant declaration for {name}")
+        impl.__batch_invariant_binding__ = (target, name, factory)
+        return impl
 
-    selected = {}
+    return declare
 
-    def use_batch_invariant_impl(name: str):
-        def register(impl):
-            if name not in native:
-                raise KeyError(f"Unexpected batch-invariant implementation: {name}")
-            if name in selected:
-                raise ValueError(f"Duplicate batch-invariant implementation: {name}")
-            _check_binding(name, native[name], impl)
-            selected[name] = impl
-            return impl
 
-        return register
+class BatchInvariantBindings:
+    """Collect replacements during worker initialization. Imports do not install them."""
 
-    import_module(provider).register(use_batch_invariant_impl)
-    missing = native.keys() - selected.keys()
-    if missing:
-        raise ValueError(f"Missing batch-invariant implementations: {sorted(missing)}")
-    return MappingProxyType(selected.copy())
+    def __init__(self, expected, *, class_contracts=None):
+        self._class_contracts = class_contracts or {}
+        self._expected = dict(expected)
+        self._pending = {}
+
+    def collect(self, targets, *implementations):
+        """Resolve only declarations explicitly selected by this model adapter."""
+        for impl in implementations:
+            # A subclass must opt in explicitly, even when its parent is decorated.
+            binding = vars(impl).get("__batch_invariant_binding__")
+            if binding is None:
+                raise ValueError(f"Missing batch-invariant declaration for {impl.__name__}")
+            target, name, factory = binding
+            if target not in targets:
+                raise ValueError(f"Unknown batch-invariant target {target}")
+            self.bind(targets[target], name, impl, factory=factory)
+
+    def bind(self, owner, name, impl, *, factory=False):
+        """Bind one implementation to a consumer or to aliases of the same original."""
+        owners = owner if isinstance(owner, tuple) else (owner,)
+        if not owners or len(set(owners)) != len(owners):
+            raise ValueError(f"Missing or duplicate batch-invariant consumer for {name}")
+        keys = [(consumer, name) for consumer in owners]
+        for key in keys:
+            if key not in self._expected or key in self._pending:
+                raise ValueError(f"Unexpected or duplicate batch-invariant binding for {name}")
+            if vars(key[0]).get(name) is not self._expected[key]:
+                raise RuntimeError(f"Conflicting batch-invariant target {name}")
+
+        original = self._expected[keys[0]]
+        if any(self._expected[key] is not original for key in keys):
+            raise RuntimeError(f"Conflicting batch-invariant aliases for {name}")
+        if isinstance(original, (classmethod, staticmethod)) or not callable(original):
+            raise TypeError(f"Unsupported batch-invariant target {name}")
+        # Evaluate a factory once for all aliases. Never call a direct kernel or construct a layer here.
+        candidate = impl(original) if factory else impl
+        for key in keys:
+            contract = self._class_contracts.get(key, original)
+            if key in self._class_contracts and not (isinstance(original, type) and issubclass(original, contract)):
+                raise TypeError(f"Incompatible native class for {name}")
+            _check_binding(name, contract, candidate)
+        self._pending.update(dict.fromkeys(keys, candidate))
+
+    def verify(self):
+        for (owner, name), candidate in self._pending.items():
+            if vars(owner).get(name) is not candidate:
+                raise RuntimeError(f"Batch-invariant target {name} was replaced after installation")
+
+    def install(self):
+        """Validate the whole group first, then publish in the worker's startup thread."""
+        if self._expected.keys() != self._pending.keys():
+            missing = sorted(name for _, name in self._expected.keys() - self._pending.keys())
+            raise ValueError(f"Missing batch-invariant bindings {missing}")
+        for (owner, name), original in self._expected.items():
+            if vars(owner).get(name) is not original:
+                raise RuntimeError(f"Conflicting batch-invariant target {name}")
+        written = []
+        try:
+            for (owner, name), candidate in self._pending.items():
+                setattr(owner, name, candidate)
+                written.append((owner, name))
+        except BaseException:
+            for owner, name in reversed(written):
+                if vars(owner).get(name) is self._pending[owner, name]:
+                    setattr(owner, name, self._expected[owner, name])
+            raise
 
 
 def _check_binding(name, native, impl):

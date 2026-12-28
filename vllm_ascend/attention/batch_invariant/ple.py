@@ -4,6 +4,7 @@
 import torch
 
 from vllm_ascend.attention.batch_invariant import validate_attention_config
+from vllm_ascend.batch_invariant import use_batch_invariant_impl
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
 from vllm_ascend.models.qwen4_exp.ple import AscendPLEBackend, AscendPLELayer
 from vllm_ascend.ops.batch_invariant.ple import ple_gate
@@ -59,7 +60,6 @@ class BatchInvariantPLELayer(AscendPLELayer):
         return BatchInvariantPLEBackend
 
 
-def register(use_batch_invariant_impl):
-    @use_batch_invariant_impl("ple")
-    def build_ple(config, vllm_config, **kwargs):
-        return BatchInvariantPLELayer(config, vllm_config=vllm_config, **kwargs)
+@use_batch_invariant_impl("decoder", "Qwen4ExpPLELayer")
+def build_ple(config, vllm_config, **kwargs):
+    return BatchInvariantPLELayer(config, vllm_config=vllm_config, **kwargs)

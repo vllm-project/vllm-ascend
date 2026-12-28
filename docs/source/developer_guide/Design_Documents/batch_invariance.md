@@ -1,111 +1,129 @@
-# Register batch-invariant implementations
+# Bind batch-invariant implementations during worker startup
 
-A batch-invariant (BI) implementation keeps the output for one request stable
-when other requests change its batch or schedule. Start with the smallest
-interface that owns the difference. Two models calling the same operator can
-share one provider.
+Batch invariance (BI) means a request produces the same sampled tokens and
+log probabilities when the other requests or the scheduling boundaries change.
+Set `VLLM_BATCH_INVARIANT=1` before startup. The existing Ascend reinforcement
+learning configuration can also set it when `rl_config.enabled` and
+`rl_config.enable_batch_invariant` are both true.
 
-## Bind once during registration
+## Worker lifecycle
 
-Use the existing `VLLM_BATCH_INVARIANT` setting before model imports. A worker
-that supplies RL configuration must apply it before registering operators.
-Change modes in a fresh worker. The upstream operator registry and imported
-model bindings are process-wide.
+`WorkerWrapperBase.init_device` enters the current vLLM configuration context.
+The Ascend worker calls `init_batch_invariance` before it initializes the
+distributed groups. It retains the existing operator setup. With BI disabled,
+it skips model binding entirely. With BI enabled, independent callers without
+a current configuration and unrelated architectures keep the common setup.
 
-1. Find where the consumer obtains a function, factory or layer class.
-2. Add a provider beside the corresponding BI operators or attention backends.
-   Keep imports free of global replacement side effects.
-3. Pass the native objects to `bind_batch_invariant` at the registration
-   boundary. Save the returned callables before constructing layers or
-   capturing graphs. Leave native implementations and forward methods intact.
+The Qwen4 adapter validates the target configuration, loads the native model
+aliases, and collects replacements before layer construction. The bindings
+belong to the worker process. Use separate workers when changing modes or
+running incompatible configurations. Do not change the environment between
+requests. The adapter does not re-register any custom operators.
 
-The provider below implements a small Python operator with an existing
-`reduce_rows(rows, *, out)` contract. Logical indices are unique within a row.
-The scalar loop illustrates the reduction order. Use a device kernel for
-production tensor reductions.
+## Add an implementation
 
-```python
-# example_provider.py
-def register(use_batch_invariant_impl):
-    @use_batch_invariant_impl("reduce")
-    def reduce_rows(rows, *, out):
-        for i, row in enumerate(rows):
-            total = 0.0
-            for _, value in sorted(row, key=lambda item: item[0]):
-                total += value
-            out[i] = total
-        return out
-```
-
-The integration point supplies the original callable. A second consumer can
-pass the same result to another constructor.
+Place a declaration on the new function or class. The decorator attaches
+metadata and returns the object unchanged. It does not import the consumer,
+call the implementation or install a replacement at import time.
 
 ```python
-from vllm_ascend.batch_invariant import bind_batch_invariant
+from vllm_ascend.batch_invariant import use_batch_invariant_impl
 
-bindings = bind_batch_invariant("example_provider", reduce=native_reduce_rows)
-attention = Attention(reduce_op=bindings["reduce"])
-decoder = DecoderBlock(kernels={"pool": bindings["reduce"]})
+
+@use_batch_invariant_impl("decoder", "QwenGatedDeltaNetAttention")
+class BatchInvariantQwenGDN(QwenGatedDeltaNetAttention):
+    _forward_core = prefill_core
+
+
+@use_batch_invariant_impl("moe", "select_moe_comm_method", factory=True)
+def make_moe_selector(original):
+    def select_moe_comm_method(
+        num_tokens, vllm_config, is_draft_model=False,
+        draft_moe_quant_type=context.QuantType.NONE, cudagraph_runtime_mode=None,
+    ):
+        # The full eligibility check and routing policy live in ops/batch_invariant/moe.py.
+        if eligible(vllm_config, is_draft_model):
+            return fixed_route(vllm_config)
+        return original(num_tokens, vllm_config, is_draft_model, draft_moe_quant_type, cudagraph_runtime_mode)
+
+    return select_moe_comm_method
 ```
 
-When BI is off, the resolver returns the original objects without importing
-the provider. When BI is on, each provider receives a local decorator.
-Use `use_batch_invariant_impl("key")(existing_function)` to bind a function
-that already exists. Missing, unexpected and duplicate keys fail before the
-caller receives the read-only mapping. Layer replacements must subclass
-the original layer. Functions must preserve names, parameter kinds, order
-and defaults. Optional keyword-only tuning arguments are allowed.
+The worker resolves logical names after the native model publishes its
+aliases. Collect the declared implementations explicitly. No global registry
+or package scan is required. A tuple of consumers must share one original
+callable. A factory runs once and its result is shared by every consumer.
+Use `group.bind` for existing functions and classes that cannot be decorated.
 
-The resolver checks Python signatures at registration. Tests must still
-verify tensor shapes, layout, dtype, output aliasing, mutation and cache
-ownership. A decorator alone cannot redirect an already captured reference.
-Use a shared factory or an existing vLLM out-of-tree registration point if
-the consumer has no injectable dependency.
+```python
+# Excerpt from the worker adapter. Declare every expected member before install.
+group.collect(
+    {"decoder": decoder, "moe": tuple(consumers)},
+    BatchInvariantQwenGDN,
+    make_moe_selector,
+)
+group.bind(hc, "hc_combine", _fallback_hc_combine)
+group.install()
+```
 
-## Choose the binding boundary
+Capture the original callable when building a fallback. Looking it up
+through a replaced consumer would recurse. For ordinary instance
+methods, preserve `self`. A module function has no receiver. An implementation
+may add optional keyword-only parameters. Register every member before
+installing the group. Validation rejects unexpected names, duplicate bindings,
+changed references, missing entries, and incompatible signatures. A failed
+assignment restores the entries already published by this group. Import
+side effects and common device registrations are outside this rollback.
 
-- **Operator group.** `vllm_ascend/ops/batch_invariant/qsa.py` registers
-  the Lightning Indexer and generic block sparse attention (GBSA) together.
-  The indexer isolates live prefill requests. GBSA then packs their selected
-  logical blocks and checks each CANN schedule before changing it. Replacing
-  just GBSA cannot repair an earlier difference in index selection.
-- **An existing operator.** At a standalone HyperConnection boundary,
-  `ops/batch_invariant/hc.py` registers the existing FP32 reference
-  combine. It accepts the same strided injection logits and returns a
-  rounded residual before PLE. No copy of the operator is needed.
-- **Attention backend.** `vllm_ascend/attention/batch_invariant/qsa.py`
-  binds the attention backend and stages both cache owners before cache
-  planning. Keep the native page-size negotiation. Propagate graph and
-  indexer options from the current metadata scope. Multi-request prefill
-  requires live CPU boundaries, so graph replay is limited to single-token
-  decode.
-- **Layer contract.** `vllm_ascend/attention/batch_invariant/gdn.py` binds
-  recurrent prefill, cache backend and chunk alignment together. vLLM
-  resolves pluggable layers by concrete class name. Register both the
-  generic Gated Delta Network layer and its concrete consumer when needed.
-  Check hardware capabilities before loading the provider. Preserve the
-  concrete constructor and forward method.
-- **Fused calls inside a layer.** The per-layer embedding (PLE) gate is
-  called directly inside the upstream forward method. The BI factory
-  constructs a subclass that runs the row-local gate with explicit BF16
-  rounding and last-axis reductions. It retains the embedding, projection,
-  sequence-parallel collectives and short-convolution state owner. This
-  avoids replacing a global operator used by other layers.
-- **Shared policies.** Keep expert communication in the shared policy.
-  The selected collective must work across all ranks, token counts,
-  profiling and graph capture. A local operator decorator cannot coordinate
-  a collective across workers.
+## Qwen4 integration
 
-## Verify a new provider
+This experimental path requires unquantized BF16 weights and cache pages,
+Ascend 950, Triton, and the CANN GBSA v8 metadata layout. Context parallelism,
+speculative decoding and HiSparse are unsupported. The Gated DeltaNet (GDN)
+layer needs the fused backend with internal prefill checkpoints disabled.
 
-Run the native and enabled paths in separate workers. Test disabled object
-identity, invalid groups, unsupported profiles and failed construction.
-For a stateful backend, compare one request alone and in mixed batches,
-change page assignments and prefill boundaries, and verify cache hits and
-actual preemptions. Check token IDs and the FP32 bits of selected log
-probabilities. Verify graph replay and expert parallelism on the workers
-when claiming those modes. Measure latency, throughput and temporary memory
-under the same workload.
+- The decoder constructs a dedicated Qwen GDN subclass. The inherited
+  constructor and forward are unchanged. Recurrent prefill saves state at
+  every token boundary and reports alignment 1. Decode-only steps call the
+  original Ascend core. Mixed steps update separate decode and prefill rows.
+- Mixture-of-experts (MoE) routing resolves the expert group at execution.
+  Without effective expert parallelism, or with full graphs or a gather-only
+  policy, use AllGather. Otherwise use AllToAll across token counts. Draft
+  calls, unrelated models, quantized weights and DeepGEMM layouts delegate
+  to the original selector. The V2 runner and sentinel may hold early aliases.
+- The sparse attention backend isolates multi-request prefill selection,
+  preserves cache ownership and skips unused native GBSA schedules only for
+  packed layers. See the [packing contract](../../../../vllm_ascend/ops/triton/docs/gbsa_packing.md).
+- Hyper-Connection uses the upstream logit producer with the existing FP32
+  standalone combine. TextGR final weights must never be passed as logits.
+  Per-layer embedding keeps the short-convolution state owner.
 
-See [batch invariance](../../user_guide/feature_guide/batch_invariance.md)
-for supported configurations and end-to-end commands.
+## Lifecycle of the worker bindings
+
+The upstream decoder resolves its layer constructors and residual functions
+through module globals. The adapter replaces these consumer references only
+during worker setup. The original Ascend class bodies and unrelated custom
+operator registry entries stay intact. Remove each binding when the upstream
+decoder accepts an explicit factory or the corresponding native operator
+guarantees the same batch-invariant behavior. See [the integration request](https://github.com/vllm-project/vllm-ascend/pull/26956).
+
+Extra launches and packing can increase latency and temporary memory use.
+Validate performance on the intended workload before enabling BI in production.
+
+## Validation
+
+Run the targeted unit tests from the repository root.
+
+```bash
+pytest -q tests/ut/core/test_use_batch_invariant_impl.py tests/ut/ops/batch_invariant
+pytest -q tests/ut/models/qwen4_exp/test_{batch_invariant_ops,bi_indexer,bi_worker,gbsa_batch_invariant}.py
+```
+
+The following manual Ascend 950 tests exercise one-card GBSA and four-card
+model scheduling, one-token GDN tails and graph replay with expert parallelism.
+
+```bash
+pytest -q tests/e2e/batch_invariant/test_qwen4_gbsa_batch_invariant.py
+VLLM_BATCH_INVARIANT=1 pytest -q tests/e2e/batch_invariant/test_qwen4.py
+VLLM_BATCH_INVARIANT=1 pytest -q tests/e2e/batch_invariant/test_qwen4_ep_eager.py
+```

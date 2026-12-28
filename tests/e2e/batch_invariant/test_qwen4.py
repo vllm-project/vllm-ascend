@@ -5,11 +5,8 @@ from unittest.mock import patch
 
 import pytest
 
-from tests.e2e.common.rlhf.batch_invariant.common import (
-    assert_bitwise_batch_invariance,
-    assert_schedule_invariance,
-    model_kwargs,
-)
+from tests.e2e.batch_invariant.schedule import assert_bitwise_batch_invariance, assert_schedule_invariance
+from tests.e2e.common.rlhf.batch_invariant.common import model_kwargs
 
 MODEL = "Qwen/Qwen4-35B-A3B"
 CONFIG = model_kwargs(MODEL)
@@ -98,12 +95,30 @@ def test_qwen4_gdn_one_token_tail(vllm_runner):
             assert sizes[start : start + 3] == [budget, budget, 2], (length, sizes)
 
 
+def assert_gdn_and_moe_bindings(config, expected_route):
+    """Check the instantiated GDN layers and the route selected for both token counts."""
+    from vllm_ascend import ascend_forward_context as context
+    from vllm_ascend.attention.batch_invariant.gdn import BatchInvariantQwenGDN
+    from vllm_ascend.attention.gdn import AscendGDNFusedAttentionBackend
+    from vllm_ascend.ops.fused_moe.moe_comm_method import get_moe_comm_method
+
+    layers = config.compilation_config.static_forward_context.values()
+    gdns = [layer for layer in layers if isinstance(layer, BatchInvariantQwenGDN)]
+    assert gdns and all(layer.get_prefill_chunk_alignment() == 1 for layer in gdns)
+    assert all(layer.get_attn_backend() is AscendGDNFusedAttentionBackend for layer in gdns)
+    for tokens in (1, 256):
+        route = context.select_moe_comm_method(tokens, config)
+        assert route is context.MoECommType[expected_route]
+        assert get_moe_comm_method(route) is not None
+
+
 class BatchInvariantGraphProbe:
     """Count completed replays on the actual workers, including every EP rank."""
 
     def start_bi_probe(self):
         from vllm.distributed import get_ep_group
 
+        assert_gdn_and_moe_bindings(self.vllm_config, "ALLGATHER")
         self._bi_replays = 0
         self._bi_managers = []
         for name, manager in vars(self.model_runner).items():
@@ -158,4 +173,5 @@ def test_qwen4_ep_decode_replay(vllm_runner):
         assert_schedule_invariance(vllm_runner, "prefill_decode")
     finally:
         replays = llm.collective_rpc("finish_bi_probe")
+    print("Completed graph replays per worker", replays)
     assert len(replays) == len(sizes) and all(count > 0 for count in replays), replays

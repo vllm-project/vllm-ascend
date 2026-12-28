@@ -4,6 +4,7 @@
 from copy import copy
 
 from vllm_ascend.attention.batch_invariant import validate_attention_config
+from vllm_ascend.batch_invariant import use_batch_invariant_impl
 from vllm_ascend.models.qwen4_exp import qsa
 
 
@@ -56,6 +57,10 @@ class IndexMetadataBuilder(qsa.QSAIndexerMetadataBuilder):
 
 
 class BatchInvariantQSABackend(qsa.AscendQSABackend):
+    @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        return True
+
     @staticmethod
     def get_builder_cls():
         return PackedMetadataBuilder
@@ -102,6 +107,7 @@ class _SmallPageIndexBackend(_RawKeyBackend):
         return IndexMetadataBuilder
 
 
+@use_batch_invariant_impl("decoder", "Qwen4ExpQSAAttention")
 class BatchInvariantQSAAttention(qsa.AscendQwen4ExpQSAAttention):
     """Validate the actual attention layout while constructing each layer."""
 
@@ -156,5 +162,16 @@ def _bind_cache_backends(indexer, vllm_config):
     context.update({raw.prefix: new_raw, compressed.prefix: new_compressed})
 
 
-def register(use_batch_invariant_impl):
-    use_batch_invariant_impl("attention")(BatchInvariantQSAAttention)
+@use_batch_invariant_impl("prepare", "_prepare_gbsa", factory=True)
+def make_prepare_gbsa(original):
+    """The packed operator builds its own schedule. Other layers still need the native one."""
+
+    def prepare(self, layer, main, raw, *, full_graph, kv_format=None, prepared_this_step):
+        if isinstance(layer, BatchInvariantQSAAttention):
+            main.qsa_gbsa_metadata = None
+            return
+        return original(
+            self, layer, main, raw, full_graph=full_graph, kv_format=kv_format, prepared_this_step=prepared_this_step
+        )
+
+    return prepare

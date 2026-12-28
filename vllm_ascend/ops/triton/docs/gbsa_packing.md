@@ -3,7 +3,7 @@
 ## Description
 
 [Batch-invariant GBSA](../../batch_invariant/gbsa.py) calls
-[pack_selected_kv](../../batch_invariant/triton/gbsa_packing.py) for unquantized attention
+[pack_selected_kv](../batch_invariant/gbsa_packing.py) for unquantized attention
 when `VLLM_BATCH_INVARIANT=1`. The wrapper copies selected K and V into
 consecutive pages in selection order. A request then sees the same local
 page layout when the scheduler assigns different source pages.
@@ -64,5 +64,5 @@ bitwise equality across batch sizes and physical page assignments.
 
 ```bash
 pytest -q tests/ut/models/qwen4_exp/test_gbsa_batch_invariant.py
-pytest -q tests/e2e/pull_request/one_card/test_qwen4_gbsa_batch_invariant.py
+pytest -q tests/e2e/batch_invariant/test_qwen4_gbsa_batch_invariant.py
 ```

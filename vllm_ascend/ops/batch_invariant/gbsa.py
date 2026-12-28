@@ -3,8 +3,9 @@
 
 import torch
 
-from vllm_ascend.ops.batch_invariant.triton.gbsa_packing import pack_selected_kv
+from vllm_ascend.batch_invariant import use_batch_invariant_impl
 from vllm_ascend.ops.gbsa import generic_block_sparse_attention, generic_block_sparse_attention_metadata
+from vllm_ascend.ops.triton.batch_invariant.gbsa_packing import pack_selected_kv
 from vllm_ascend.ops.triton.qwen4_exp.gbsa_input_preparation import prepare_qsa_gbsa_inputs
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
     GBSA_COMPRESS_RATIO,
@@ -34,6 +35,7 @@ def _use_batch_invariant_gbsa_schedule(metadata: torch.Tensor) -> None:
     metadata[8].fill_(2)
 
 
+@use_batch_invariant_impl("qsa", "qsa_gbsa_attention")
 def batch_invariant_gbsa(
     query: torch.Tensor,
     key_cache: torch.Tensor,

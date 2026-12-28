@@ -2,7 +2,7 @@
 """Exercise backend selection without loading a checkpoint or creating cache pages."""
 
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -12,9 +12,8 @@ from vllm_ascend.attention.batch_invariant import gdn
 from vllm_ascend.attention.batch_invariant import qsa as adapter
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
-from vllm_ascend.models.qwen4_exp import gbsa as native_gbsa
 from vllm_ascend.models.qwen4_exp import lightning_indexer
-from vllm_ascend.ops.batch_invariant import qsa as operators
+from vllm_ascend.ops.batch_invariant import lightning_indexer as bi_indexer
 
 
 def config():
@@ -35,8 +34,7 @@ def test_bi_hc_combine_preserves_streams_before_ple(monkeypatch, with_injection)
     from vllm_ascend.ops.triton.qwen4_exp import hc
 
     monkeypatch.setattr(bi.envs, "VLLM_BATCH_INVARIANT", True)
-    combine = bi.bind_batch_invariant("vllm_ascend.ops.batch_invariant.hc", combine=hc.hc_combine)["combine"]
-    assert combine is hc._fallback_hc_combine
+    combine = hc._fallback_hc_combine
     rng = torch.Generator().manual_seed(26956)
     residual = torch.randn(10, 4 * 32, generator=rng).bfloat16()
     block = torch.randn(10, 32, generator=rng).bfloat16()
@@ -52,21 +50,13 @@ def test_bi_hc_combine_preserves_streams_before_ple(monkeypatch, with_injection)
     assert torch.equal(mixed.view(torch.int16), solo.repeat(7, 1).view(torch.int16))
 
 
-def test_disabled_keeps_native_without_import(monkeypatch):
-    monkeypatch.setattr(bi.envs, "VLLM_BATCH_INVARIANT", False)
-    native = object()
-    with patch.object(bi, "import_module") as load:
-        assert bi.bind_batch_invariant("unused", layer=native)["layer"] is native
-    load.assert_not_called()
-
-
 def test_qsa_registration_keeps_native_base_classes(monkeypatch):
     monkeypatch.setattr(bi.envs, "VLLM_BATCH_INVARIANT", True)
     qsa = adapter.qsa
     raw_cls = qsa.upstream_indexer.QSARawKeyCache
     indexer_cls = qsa.upstream_qsa.QSAIndexer
-    selected = bi.bind_batch_invariant(adapter.__name__, attention=qsa.AscendQwen4ExpQSAAttention)
-    assert selected["attention"] is adapter.BatchInvariantQSAAttention
+    assert issubclass(adapter.BatchInvariantQSAAttention, qsa.AscendQwen4ExpQSAAttention)
+    assert adapter.BatchInvariantQSABackend.supports_batch_invariance()
     assert qsa.upstream_indexer.QSARawKeyCache is raw_cls
     assert qsa.upstream_qsa.QSAIndexer is indexer_cls
     raw = object.__new__(adapter._RawKeyCache).get_attn_backend()
@@ -206,32 +196,32 @@ def test_indexer_selection_uses_live_request_offsets(monkeypatch, lengths, repla
         assert not hasattr(metadata, "qsa_bi_prefill_offsets")
 
 
-@pytest.mark.parametrize("quantized", [True, False])
-def test_indexer_routes_only_unquantized_prefill(monkeypatch, quantized):
-    monkeypatch.setattr(bi.envs, "VLLM_BATCH_INVARIANT", True)
-    bindings = bi.bind_batch_invariant(
-        operators.__name__,
-        gbsa=native_gbsa.qsa_gbsa_attention,
-        indexer=lightning_indexer.qsa_select_paged_tokens_lightning_v2,
-    )
-    assert bindings["gbsa"] is operators.batch_invariant_gbsa
-    select = bindings["indexer"]
-    keys = torch.empty(1, 4, 1, 128, dtype=torch.int8 if quantized else torch.bfloat16)
+@pytest.mark.parametrize("quantized", ["cache", "format", None])
+def test_indexer_routes_only_unquantized_prefill(quantized):
+    keys = torch.empty(1, 4, 1, 128, dtype=torch.int8 if quantized == "cache" else torch.bfloat16)
+    fmt = SimpleNamespace(quant_mode=int(quantized == "format"))
     metadata = SimpleNamespace(qsa_bi_prefill_offsets=[0, 1, 3])
-    with (
-        patch.object(lightning_indexer, "qsa_select_paged_tokens_lightning_v2") as native,
-        patch.object(operators, "select_prefill") as isolated,
-    ):
+    original = Mock()
+    select = bi_indexer.make_indexer(original)
+    with patch.object(bi_indexer, "select_prefill") as isolated:
         if quantized:
             with pytest.raises(ValueError, match="indexer keys"):
-                select(None, keys, metadata, 2048, 4)
+                select(None, keys, metadata, 2048, 4, indexer_format=fmt)
             isolated.assert_not_called()
-            native.assert_not_called()
+            original.assert_not_called()
             return
-        assert select(None, keys, metadata, 2048, 4) is isolated.return_value
-        assert isolated.call_args.args[0] == [0, 1, 3]
-        native.assert_not_called()
-        assert select(None, keys, SimpleNamespace(), 2048, 4) is native.return_value
+        out = torch.empty(3, 515, dtype=torch.int32)
+        assert select(None, keys, metadata, 2048, 4, out, indexer_format=fmt) is isolated.return_value
+        assert isolated.call_args.args[:2] == (metadata.qsa_bi_prefill_offsets, lightning_indexer)
+        assert isolated.call_args.args[-1] is out
+        assert isolated.call_args.kwargs["indexer_format"] is fmt
+        original.assert_not_called()
+        decode = SimpleNamespace()
+        assert select(None, keys, decode, 2048, 4, out, out_prefilled=True) is original.return_value
+        original.assert_called_once()
+        assert original.call_args.args == (None, keys, decode, 2048, 4, out)
+        assert original.call_args.kwargs["out_prefilled"] is True
+        isolated.assert_called_once()
 
 
 def test_gdn_registration_preserves_concrete_layer_and_native_decode(monkeypatch):
@@ -240,13 +230,9 @@ def test_gdn_registration_preserves_concrete_layer_and_native_decode(monkeypatch
 
     monkeypatch.setattr(bi.envs, "VLLM_BATCH_INVARIANT", True)
     native = gdn.gdn.AscendGatedDeltaNetAttention
-    bindings = bi.bind_batch_invariant(
-        gdn.__name__, GatedDeltaNetAttention=native, QwenGatedDeltaNetAttention=QwenGatedDeltaNetAttention
-    )
-    selected = bindings["GatedDeltaNetAttention"]
-    concrete = bindings["QwenGatedDeltaNetAttention"]
-    monkeypatch.setitem(op_registry_oot, QwenGatedDeltaNetAttention.__name__, concrete)
-    instance = QwenGatedDeltaNetAttention.__new__(QwenGatedDeltaNetAttention)
+    concrete = gdn.BatchInvariantQwenGDN
+    monkeypatch.setitem(op_registry_oot, "GatedDeltaNetAttention", native)
+    instance = concrete.__new__(concrete)
     assert type(instance) is concrete
     assert isinstance(instance, QwenGatedDeltaNetAttention)
     assert concrete.forward is QwenGatedDeltaNetAttention.forward
@@ -254,13 +240,10 @@ def test_gdn_registration_preserves_concrete_layer_and_native_decode(monkeypatch
     assert instance.get_prefill_chunk_alignment() == 1
     assert concrete._forward_core is gdn.prefill_core
     assert QwenGatedDeltaNetAttention._forward_core is not gdn.prefill_core
-    assert issubclass(selected, native)
-    assert selected._forward_core is gdn.prefill_core
-    assert selected.get_prefill_chunk_alignment(object.__new__(selected)) == 1
     assert native._forward_core is not gdn.prefill_core
 
     class Worker:
-        _forward_core = selected._forward_core
+        _forward_core = concrete._forward_core
         prefix = "linear"
 
     layer = Worker()
@@ -287,10 +270,10 @@ def test_gdn_backend_capabilities(monkeypatch, field):
     backend = object() if field == "recover" else gdn.gdn.AscendGDNFusedAttentionBackend
     with patch.object(gdn.gdn.AscendGatedDeltaNetAttention, "get_attn_backend", return_value=backend):
         if field == "supported":
-            assert gdn.BatchInvariantGDN.get_attn_backend(layer) is backend
+            assert gdn.BatchInvariantQwenGDN.get_attn_backend(layer) is backend
         else:
             with pytest.raises(ValueError, match="GDN batch invariance"):
-                gdn.BatchInvariantGDN.get_attn_backend(layer)
+                gdn.BatchInvariantQwenGDN.get_attn_backend(layer)
 
 
 @pytest.mark.parametrize("field", ["cache", "quantized", "dtype", "pcp", "dcp", "speculative", "hisparse"])
@@ -320,7 +303,7 @@ def test_unsupported_attention_configuration_fails_explicitly(monkeypatch, field
         with pytest.raises(ValueError, match="PLE batch invariance"):
             BatchInvariantPLELayer(None, vllm_config=cfg)
         with pytest.raises(ValueError, match="GDN batch invariance"):
-            gdn.BatchInvariantGDN.get_attn_backend(SimpleNamespace(vllm_config=cfg))
+            gdn.BatchInvariantQwenGDN.get_attn_backend(SimpleNamespace(vllm_config=cfg))
 
 
 @pytest.mark.parametrize("capture", [False, True])
@@ -379,3 +362,18 @@ def test_qsa_uses_one_query_per_row(capture, monkeypatch):
     assert "query_start_loc" not in packed.call_args.kwargs
     assert torch.count_nonzero(output[count:]) == 0
     assert torch.all(output[:count] == -1)
+
+
+def test_skip_only_packed_gbsa_preparation():
+    from unittest.mock import Mock
+
+    prepare = Mock()
+    wrapper = adapter.make_prepare_gbsa(prepare)
+    main = SimpleNamespace(qsa_gbsa_metadata=object())
+    layer = object.__new__(adapter.BatchInvariantQSAAttention)
+    wrapper(None, layer, main, None, full_graph=False, prepared_this_step={})
+    assert main.qsa_gbsa_metadata is None
+    prepare.assert_not_called()
+    native = object()
+    wrapper(None, native, main, None, full_graph=True, prepared_this_step={})
+    prepare.assert_called_once_with(None, native, main, None, full_graph=True, kv_format=None, prepared_this_step={})

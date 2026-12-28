@@ -7,22 +7,52 @@ from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
-from tests.ut.models.qwen4_exp.test_gbsa_preparation import _Kernel, _Language, load_cpu_preparation
+from tests.ut.models.qwen4_exp.test_gbsa_preparation import _Language, _Pointer, _value, load_cpu_preparation
 
 ROOT = Path(__file__).resolve().parents[4]
 
 
+class _PackingLanguage(_Language):
+    def program_id(self, axis):
+        return _value(self.program_ids[axis])
+
+
+def _packing_kernel(function, language):
+    class Kernel:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                kwargs.pop("num_warps")
+                pointers = []
+                for tensor in args:
+                    if not isinstance(tensor, torch.Tensor):
+                        pointers.append(tensor)
+                        continue
+                    storage = tensor.as_strided(
+                        (tensor.untyped_storage().nbytes() // tensor.element_size(),), (1,), storage_offset=0
+                    )
+                    if storage.dtype == torch.bfloat16:
+                        storage = storage.view(torch.int16)
+                    pointers.append(_Pointer(storage.numpy(), tensor.storage_offset()))
+                for language.program_ids in np.ndindex(grid):
+                    function(*pointers, **kwargs)
+
+            return launch
+
+    return Kernel()
+
+
 def load_cpu_packing():
-    source = ROOT / "vllm_ascend/ops/batch_invariant/triton/gbsa_packing.py"
+    source = ROOT / "vllm_ascend/ops/triton/batch_invariant/gbsa_packing.py"
     module = ast.parse(source.read_text())
     module.body = [node for node in module.body if not isinstance(node, (ast.Import, ast.ImportFrom))]
     for node in module.body:
         if isinstance(node, ast.FunctionDef):
             node.decorator_list = []
-    language = _Language()
+    language = _PackingLanguage()
     namespace = {
         "torch": torch,
         "tl": language,
@@ -32,7 +62,7 @@ def load_cpu_packing():
         ),
     }
     exec(compile(module, str(source), "exec"), namespace)
-    namespace["_pack_selected_blocks"] = _Kernel(namespace["_pack_selected_blocks"], language)
+    namespace["_pack_selected_blocks"] = _packing_kernel(namespace["_pack_selected_blocks"], language)
     return namespace["pack_selected_kv"]
 
 
@@ -41,6 +71,8 @@ def load_cpu_adapter(enabled):
         "torch": torch,
         **runpy.run_path(str(ROOT / "vllm_ascend/ops/gbsa.py")),
         **runpy.run_path(str(ROOT / "vllm_ascend/ops/triton/qwen4_exp/qsa_layout.py")),
+        # This isolated CPU harness loads kernels without importing the NPU worker.
+        "use_batch_invariant_impl": lambda target, name: lambda impl: impl,
         "prepare_qsa_gbsa_inputs": load_cpu_preparation(),
         "pack_selected_kv": load_cpu_packing(),
     }
