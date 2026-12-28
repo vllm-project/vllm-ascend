@@ -558,19 +558,26 @@ def test_process_weights_after_loading_uses_version_specific_layout(
     assert layer.w2_weight.weight_loader is w2_loader
 
 
-@pytest.mark.parametrize("role", ["target", "draft", "v2_draft", "dfc", "fp16", "biased", "input_routing", "gelu"])
+@pytest.mark.parametrize(
+    "role", ["target", "draft", "v2_draft", "dfc", "fp16", "biased", "input_routing", "gelu", "round_robin"]
+)
 def test_a5_unquantized_megamoe_weight_layout(monkeypatch, role):
     method = _build_unquantized_method()
     method.moe.has_bias = role == "biased"
     method.moe.activation = "gelu" if role == "gelu" else "silu"
     layer = nn.Module()
     layer.apply_router_weight_on_input = role == "input_routing"
+    layer.expert_placement_strategy = "round_robin" if role == "round_robin" else "linear"
     dtype = torch.float16 if role == "fp16" else torch.bfloat16
     layer.w13_weight = nn.Parameter(torch.randn(2, 6, 4, dtype=dtype), requires_grad=False)
     layer.w2_weight = nn.Parameter(torch.randn(2, 4, 3, dtype=dtype), requires_grad=False)
     originals = method.get_mlp_weights(layer)
     original_ptrs = [weight.data_ptr() for weight in originals]
-    config = SimpleNamespace(model_config=SimpleNamespace(runner_type="draft" if role == "draft" else "generate"))
+    # vLLM can resolve a requested round_robin placement to linear on the layer.
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(runner_type="draft" if role == "draft" else "generate"),
+        parallel_config=SimpleNamespace(expert_placement_strategy="round_robin"),
+    )
     monkeypatch.setattr(routed_experts_module, "get_current_vllm_config", lambda: config)
     monkeypatch.setattr(routed_experts_module, "get_ascend_config", lambda: SimpleNamespace(enable_fused_mc2=1))
     monkeypatch.setattr(routed_experts_module, "use_cann_megamoe", lambda _: role != "dfc")
@@ -585,8 +592,9 @@ def test_a5_unquantized_megamoe_weight_layout(monkeypatch, role):
         AscendUnquantizedFusedMoEMethod.__mro__[2], "process_weights_after_loading", lambda self, layer: None
     )
 
-    if role in ("fp16", "biased", "input_routing", "gelu"):
-        with pytest.raises(ValueError, match="enable_fused_mc2=0"):
+    if role in ("fp16", "biased", "input_routing", "gelu", "round_robin"):
+        message = "linear expert placement" if role == "round_robin" else "enable_fused_mc2=0"
+        with pytest.raises(ValueError, match=message):
             method.process_weights_after_loading(layer)
         return
 

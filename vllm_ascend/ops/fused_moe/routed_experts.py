@@ -138,6 +138,10 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         return False
 
     def _validate_stacked_bf16_megamoe(self, layer) -> None:
+        # CANN assumes contiguous expert IDs per rank. Check the layer's placement after vLLM's fallback.
+        if layer.expert_placement_strategy != "linear":
+            raise ValueError("Ascend 950 BF16 MegaMoE requires linear expert placement.")
+
         # CANN applies router weights after the FFN and defaults to SwiGLU.
         activation = self.moe.activation
         if (
