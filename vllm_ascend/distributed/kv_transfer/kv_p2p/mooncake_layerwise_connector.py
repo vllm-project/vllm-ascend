@@ -148,7 +148,7 @@ class SendTask:
     layer_names: list[str] = field(default_factory=list)
     failed_requests: dict[str, ReqMeta] = field(default_factory=dict)
     # trans block info
-    group_rearrange_block_ids: list[list[int]] | None = None
+    group_block_positions: list[dict[int, int]] = field(default_factory=list)
     group_num_blocks: list[int] | None = None
     group_num_tokens: list[int] | None = None
     group_block_table: list[torch.Tensor | None] | None = None
@@ -434,19 +434,14 @@ class KVCacheSendingLayerThread(threading.Thread):
                     else:
                         quant_block_lens = [block_lens[0] // 2, block_lens[1] // 2]
                     layer_local_quant_kv_addr = [self.k_buffer.data_ptr(), self.v_buffer.data_ptr()]
-                    rearrange_block_ids = send_task.group_rearrange_block_ids[layer_group_idx]
-                    # eg:[5,6,7,9] -> {5:0, 6:1, 7:2, 9:3}
-                    rearrange_block_dict = {
-                        value: index
-                        for index, value in enumerate(rearrange_block_ids)  # type:ignore
-                    }
+                    block_positions = send_task.group_block_positions[layer_group_idx]
                     for block_len, src_layer_base_addr, dst_layer_base_addr in zip(
                         quant_block_lens, layer_local_quant_kv_addr, layer_remote_kv_base_addr
                     ):
                         for group_remote_block_id, group_local_block_id in zip(
                             grouped_remote_block_ids, grouped_local_block_ids
                         ):
-                            src = src_layer_base_addr + rearrange_block_dict[group_local_block_id[0]] * block_len
+                            src = src_layer_base_addr + block_positions[group_local_block_id[0]] * block_len
                             dst = dst_layer_base_addr + group_remote_block_id[0] * block_len
                             length = len(group_local_block_id) * block_len
                             src_list.append(src)
@@ -467,11 +462,7 @@ class KVCacheSendingLayerThread(threading.Thread):
                             dst_list.append(dst)
                             length_list.append(length)
             else:
-                rearrange_block_ids = send_task.group_rearrange_block_ids[layer_group_idx]
-                rearrange_block_dict = {
-                    value: index
-                    for index, value in enumerate(rearrange_block_ids)  # type:ignore
-                }
+                block_positions = send_task.group_block_positions[layer_group_idx]
                 layer_local_kv_base_addr = [self.k_buffer.data_ptr(), self.v_buffer.data_ptr()]
                 layer_remote_kv_base_addr = remote_layer_metadata.kv_caches_base_addr
                 block_lens = local_layer_metadata.block_len
@@ -488,7 +479,7 @@ class KVCacheSendingLayerThread(threading.Thread):
                         block_len = block_len // 2
                     remote_block_len = remote_block_lens[k]
                     for remote_block_id, local_block_id in zip(remote_block_ids, local_block_ids):
-                        src = src_layer_base_addr + rearrange_block_dict[local_block_id] * block_len
+                        src = src_layer_base_addr + block_positions[local_block_id] * block_len
                         dst = (
                             dst_layer_base_addr
                             + remote_block_id * remote_block_len
@@ -1844,7 +1835,8 @@ class MooncakeLayerwiseConnectorWorker:
             # update send task trans block info
             if self.attn_resharding_group_idx:
                 send_task = metadata.send_task
-                send_task.group_rearrange_block_ids = [[] for _ in range(self.num_kv_cache_groups)]
+                # Queued layers can outlive this step, so give each step its own staging map.
+                send_task.group_block_positions = [{} for _ in range(self.num_kv_cache_groups)]
                 send_task.group_num_blocks = [0 for _ in range(self.num_kv_cache_groups)]
                 send_task.group_num_tokens = [0 for _ in range(self.num_kv_cache_groups)]
                 send_task.group_block_table = [None for _ in range(self.num_kv_cache_groups)]
@@ -1852,16 +1844,10 @@ class MooncakeLayerwiseConnectorWorker:
                 send_task.group_seq_start_tensor = [None for _ in range(self.num_kv_cache_groups)]
                 device = self.k_buffer.device  # type: ignore
                 for i in self.attn_resharding_group_idx:
-                    send_task.group_rearrange_block_ids[i].extend(
-                        sorted(
-                            {
-                                block_id
-                                for req_id in metadata.requests
-                                for block_id in metadata.requests[req_id].local_block_ids[i]
-                            }
-                        )
+                    flat_block_ids = sorted(
+                        {block_id for req in metadata.requests.values() for block_id in req.local_block_ids[i]}
                     )
-                    flat_block_ids = send_task.group_rearrange_block_ids[i]
+                    send_task.group_block_positions[i] = {block_id: pos for pos, block_id in enumerate(flat_block_ids)}
                     block_ids_tensor = torch.tensor(flat_block_ids, dtype=torch.int32, device=device)
                     send_task.group_num_blocks[i] = len(flat_block_ids)
                     send_task.group_num_tokens[i] = send_task.group_num_blocks[i] * (
@@ -2017,7 +2003,7 @@ class MooncakeLayerwiseConnectorWorker:
                 layer_idx=self.current_layer,
                 layer_name=layer_name,
                 layer_names=layer_names,
-                group_rearrange_block_ids=send_task.group_rearrange_block_ids,
+                group_block_positions=send_task.group_block_positions,
             )
             for req_id, req_meta in connector_metadata.requests.items():
                 if len(req_meta.local_block_ids) <= layer_group_idx or not req_meta.local_block_ids[layer_group_idx]:
