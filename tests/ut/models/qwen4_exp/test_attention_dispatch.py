@@ -11,7 +11,6 @@ from vllm.v1.attention.backend import AttentionCGSupport
 from tests.ut.attention.utils import BatchSpec, create_common_attn_metadata
 from vllm_ascend.models.qwen4_exp import attention_dispatch, gbsa_union, qsa
 from vllm_ascend.models.qwen4_exp.c8_formats import QSAKVCacheFormat
-from vllm_ascend.ops.gbsa import GBSAQuantMode
 
 
 def run_stub_batch(monkeypatch, phases, query_lengths, kv_lengths):
@@ -257,7 +256,6 @@ def test_union_schedule_reuses_gbsa_metadata_config(builder, monkeypatch, spec, 
         assert resolve.call_count == len(layers)
         assert schedule.call_count == step
         assert prepared.gbsa_metadata is schedule.return_value
-        assert prepared.gbsa_quant_mode == mode
         args, kwargs = schedule.call_args
         assert args[0].shape == (1, groups, capacity)
         torch.testing.assert_close(args[1], torch.zeros((1, groups), dtype=torch.int32))
@@ -283,16 +281,16 @@ def test_union_schedule_rejects_mixed_formats(second_format):
 
 
 @pytest.mark.parametrize(
-    ("dtype", "mode", "prepared_mode", "reuse"),
+    ("dtype", "mode", "has_prepared_metadata", "reuse"),
     [
-        (torch.bfloat16, 0, 0, True),
-        (torch.int8, 7, 7, True),
-        (torch.float8_e4m3fn, 6, 6, True),
-        (torch.int8, 7, 0, False),
-        (torch.uint8, 4, 4, False),
+        (torch.bfloat16, 0, True, True),
+        (torch.int8, 7, True, True),
+        (torch.float8_e4m3fn, 6, True, True),
+        (torch.int8, 7, False, False),
+        (torch.uint8, 4, True, False),
     ],
 )
-def test_union_schedule_keeps_layer_counts(monkeypatch, dtype, mode, prepared_mode, reuse):
+def test_union_schedule_keeps_layer_counts(monkeypatch, dtype, mode, has_prepared_metadata, reuse):
     query = torch.empty(8, 4, 256, dtype=torch.bfloat16)
     cache = torch.empty(1, 128, 1, 128 if mode == 4 else 256, dtype=dtype)
     scales = None
@@ -301,7 +299,8 @@ def test_union_schedule_keeps_layer_counts(monkeypatch, dtype, mode, prepared_mo
         scales = gbsa_union.UnionScales(scale, scale, scale if mode == 7 else None, is_c4=mode == 4)
         packed = torch.empty(8, 4, cache.shape[-1], dtype=dtype)
         monkeypatch.setattr(gbsa_union.UnionScales, "prepare_query", lambda self, q: (packed, scale))
-    ops = SimpleNamespace(
+    ops = Mock(
+        spec_set=attention_dispatch.gbsa,
         generic_block_sparse_attention_metadata=Mock(return_value=torch.tensor([2])),
         generic_block_sparse_attention=Mock(return_value=(torch.ones_like(query), None)),
     )
@@ -320,8 +319,7 @@ def test_union_schedule_keeps_layer_counts(monkeypatch, dtype, mode, prepared_mo
             torch.tensor([[0]]),
             output,
             max_query_length=8,
-            prepared_metadata=shared,
-            prepared_quant_mode=GBSAQuantMode(prepared_mode),
+            prepared_metadata=shared if has_prepared_metadata else None,
             scales=scales,
         )
         args, kwargs = ops.generic_block_sparse_attention.call_args

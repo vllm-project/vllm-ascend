@@ -41,7 +41,6 @@ class QSAUnionPreparedBatch:
     fixed_kv_length: int | None
     sparse_counts: torch.Tensor
     gbsa_metadata: torch.Tensor | None = None
-    gbsa_quant_mode: gbsa.GBSAQuantMode = gbsa.GBSAQuantMode.NO_QUANT
 
 
 @dataclass(frozen=True)
@@ -168,7 +167,6 @@ def prepare_qsa_union_batches(
         boundary_words = cu_q_cpu.numel() * 2
         count_offset = ((boundary_words + 127) // 128) * 128
         cap_start = count_offset + num_rows
-        quant_mode = gbsa.GBSAQuantMode.NO_QUANT
         if gbsa_metadata_config is not None:
             qh, kh, dim, layout, quant_mode = gbsa_metadata_config
             capacity = min(8 * (candidate_slots + 1), max(1, (max_kv_length + 3) // 4))
@@ -203,7 +201,6 @@ def prepare_qsa_union_batches(
             QSAUnionPreparedBatch(
                 sparse_counts=sparse_counts,
                 gbsa_metadata=metadata,
-                gbsa_quant_mode=quant_mode,
                 fixed_q_length=fixed_q_length,
                 fixed_kv_length=fixed_kv_length,
                 cu_q_cpu=cu_q_cpu,
