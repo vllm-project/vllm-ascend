@@ -1,14 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-from types import MethodType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
 import torch
 
+from vllm_ascend.ops.fused_moe.router import eplb_router, router_factory
 from vllm_ascend.ops.fused_moe.router import fused_topk_router as module
-from vllm_ascend.ops.fused_moe.router import router_factory
-from vllm_ascend.patch.platform import patch_fused_moe
 
 
 @pytest.fixture(autouse=True)
@@ -32,7 +31,6 @@ def make_router(**kwargs):
         expert_replica_routing_table=table, allgather_expert_replica_routing_table=table
     )
     router._validate_eplb_state = Mock()
-    router._apply_eplb_mapping = MethodType(patch_fused_moe._ascend_apply_eplb_mapping, router)
     return router, logits, table
 
 
@@ -83,7 +81,7 @@ def test_capture_configured_before_routing_uses_standalone_map():
 
     with (
         patch.object(module, "use_allgather_eplb", return_value=False),
-        patch.object(patch_fused_moe, "use_allgather_eplb", return_value=False),
+        patch.object(eplb_router, "use_allgather_eplb", return_value=False),
         patch.object(torch.ops._C_ascend, "moe_gating_top_k_hash", side_effect=topk, create=True),
         patch.object(torch.ops.vllm, "ascend_eplb_map_to_physical", side_effect=map_ids, create=True),
     ):
@@ -180,7 +178,7 @@ def test_ordinary_fusion_falls_back_without_custom_op(scoring_func, custom_op_en
         patch.object(module, "enable_custom_op", return_value=custom_op_enabled),
         patch.object(torch.ops, "_C_ascend", custom_ops),
         patch.object(module.torch_npu, "npu_moe_gating_top_k", return_value=native_result, create=True) as native,
-        patch.object(patch_fused_moe, "use_allgather_eplb", return_value=False),
+        patch.object(eplb_router, "use_allgather_eplb", return_value=False),
         patch.object(torch.ops.vllm, "ascend_eplb_map_to_physical", return_value=mapped_ids, create=True) as map_op,
     ):
         weights, ids = router._select_experts(logits, logits)
@@ -230,7 +228,7 @@ def test_vision_branch_selects_mapping_once(hardware_profile, vision_supported):
     with (
         patch.object(module, "_EXTRA_CTX", context),
         patch.object(module, "use_allgather_eplb", return_value=False),
-        patch.object(patch_fused_moe, "use_allgather_eplb", return_value=False),
+        patch.object(eplb_router, "use_allgather_eplb", return_value=False),
         patch.object(
             module, "select_deepseek_v4_vision_experts", return_value=(torch.ones(3, 2), logical_ids)
         ) as fallback,

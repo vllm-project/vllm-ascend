@@ -201,6 +201,11 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
 
         self.quant_type = routed_experts.quant_type
         self.routed_experts.router = router
+        if getattr(router, "eplb_state", None) is not None:
+            from vllm_ascend.ops.triton.eplb import _EPLB_MAP_KERNEL
+
+            # The model runner holds its JIT registry window during construction.
+            _EPLB_MAP_KERNEL.register_warmup(moe_config.num_logical_experts, moe_config.experts_per_token)
         # The gating kernel takes routed_scaling_factor as an argument, so a
         # factor owned by the runner can be applied inside the kernel instead
         # of by a separate multiply on topk_weights (see forward). Snapshot

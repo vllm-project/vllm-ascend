@@ -39,6 +39,8 @@ MOE_GATING_MAX_ALIGNED_EXPERTS = 2048
 
 
 def deepseek_v4_image_token_mask(input_ids: torch.Tensor, image_sentinel_lo: int) -> torch.Tensor:
+    if image_sentinel_lo <= 0:
+        return torch.zeros_like(input_ids, dtype=torch.bool)
     image_hi = image_sentinel_lo + DEEPSEEK_V4_IMAGE_SENTINEL_COUNT
     return (input_ids >= image_sentinel_lo) & (input_ids < image_hi)
 
@@ -310,8 +312,9 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
             )
             return topk_weights.to(torch.float32), topk_ids.to(torch.int32 if indices_type is None else indices_type)
         norm_type = 0 if self.scoring_func == "softmax" else 1
-        if self.e_score_correction_bias is not None and self.e_score_correction_bias.dtype != router_logits.dtype:
-            self.e_score_correction_bias = self.e_score_correction_bias.to(router_logits.dtype)
+        correction_bias = self.e_score_correction_bias
+        if correction_bias is not None and correction_bias.dtype != router_logits.dtype:
+            correction_bias = correction_bias.to(router_logits.dtype)
         if self._use_gating_top_k_with_map:
             topk_weights, topk_ids, _ = torch.ops._C_ascend.moe_gating_top_k_hash(
                 x=router_logits,
@@ -324,7 +327,7 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
                 out_flag=False,
                 routed_scaling_factor=self.routed_scaling_factor,
                 eps=1e-20,
-                bias=self.e_score_correction_bias,
+                bias=correction_bias,
                 expert_replica_routing_table=self._get_gating_map_table(),
             )
             return topk_weights, topk_ids
@@ -339,7 +342,7 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
             out_flag=False,
             routed_scaling_factor=self.routed_scaling_factor,
             eps=1e-20,
-            bias=self.e_score_correction_bias,
+            bias=correction_bias,
         )
 
         return topk_weights, topk_ids
