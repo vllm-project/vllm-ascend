@@ -342,7 +342,11 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         )
 
         producer_memory = cast(AscendProducerMemoryPool, self._producer_memory)
-        namespace, max_items, max_bytes, read_bytes = self._store_config
+        if vllm_version_is("0.36.0"):
+            namespace, max_items, max_bytes, read_bytes = self._store_config
+            preferred_segment = None
+        else:
+            namespace, max_items, max_bytes, read_bytes, preferred_segment = self._store_config
         ensure_mooncake_store_imported()
         use_fabric_mem = os.getenv("ASCEND_ENABLE_USE_FABRIC_MEM", "0") == "1"
         use_independent_store = use_store_independent_te()
@@ -359,6 +363,7 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
             producer_memory,
             registration_transfer,
             read_buffer_bytes=read_bytes,
+            preferred_segment=preferred_segment,
         )
         try:
             if not use_fabric_mem and not use_independent_store:
@@ -709,7 +714,9 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         deferred_store = cast(AscendDeferredStoreBackend, self._output_store)
         prepared: dict[str, PreparedStoreSave] = {}
         try:
-            prepared.update(deferred_store.prepare_saves(list(dict.fromkeys(push.spec.mm_hash for push in pushes))))
+            prepared.update(
+                deferred_store.claim_deferred_saves(list(dict.fromkeys(push.spec.mm_hash for push in pushes)))
+            )
             # The wave planner deduplicates by the active topology's identity.
             sources = [*ordered_pushes, *(push for push in pushes if push.spec.mm_hash in prepared)]
             self._push_source_waves(sources, ready, prepared)

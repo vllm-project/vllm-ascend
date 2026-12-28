@@ -64,7 +64,10 @@ def _make_writable_shard(
 def _make_lifecycle_worker() -> AscendECMooncakeWorker:
     worker = object.__new__(AscendECMooncakeWorker)
     worker.is_producer = True
-    worker._store_config = ("namespace", 4, 1024, 256)
+    if vllm_version_is("0.36.0"):
+        worker._store_config = ("namespace", 4, 1024, 256)
+    else:
+        worker._store_config = ("namespace", None, 1024, 256, "segment-a")
     worker._output_store = None
     worker._producer_memory = MagicMock()
     worker._producer_memory.capacity = 1024
@@ -852,7 +855,12 @@ def test_all_store_topologies_bind_fixed_pool_before_services(topology):
                 "fabric": ["prepare", "factory", "bind", "services"],
             }
             assert calls == expected[topology]
-            factory.assert_called_once_with(worker._producer_memory, worker._transfer, read_buffer_bytes=256)
+            factory.assert_called_once_with(
+                worker._producer_memory,
+                worker._transfer,
+                read_buffer_bytes=256,
+                preferred_segment=None if vllm_version_is("0.36.0") else "segment-a",
+            )
             assert worker._output_store is backend
         finally:
             del worker_module._PROCESS_LIFETIME_EC_OWNERS[retained:]
@@ -897,7 +905,7 @@ def test_store_shutdown_joins_memory_reclamation_callbacks_before_close():
     tensor.untyped_storage.return_value.nbytes.return_value = 128
     backend._step_candidates = {"first"}
     backend.save_output("first", tensor)
-    ticket = backend.prepare_saves(["first"]).get("first")
+    ticket = backend.claim_deferred_saves(["first"]).get("first")
     store_put = PreparedStorePut(ticket, [500], [10], [tensor])
     future = backend.submit_prepared_batch([store_put])
     retained = worker_module._PROCESS_LIFETIME_EC_OWNERS
