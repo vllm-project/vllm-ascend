@@ -617,7 +617,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> moe_gating_top_k_hash_meta(
     const c10::optional<at::Tensor>& bias_vl_opt,
     int64_t image_sentinel_lo,
     int64_t image_sentinel_count,
-    const c10::optional<at::Tensor>& expert_replica_routing_table_opt)
+    const c10::optional<at::Tensor>& expert_replica_routing_table_opt,
+    const c10::optional<at::Tensor>& bias_alt_opt,
+    int64_t alt_token_id)
 {
     TORCH_CHECK(x.dim() == 2, "x must be 2D, but got dim=", x.dim());
     TORCH_CHECK(
@@ -640,8 +642,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> moe_gating_top_k_hash_meta(
     if ((norm_type == 0 || norm_type == 1) && (renorm == 1 || has_routing_table)) {
         TORCH_CHECK((!input_ids_opt.has_value() || !input_ids_opt->defined()) &&
                         (!tid2eid_opt.has_value() || !tid2eid_opt->defined()) &&
-                        (!bias_vl_opt.has_value() || !bias_vl_opt->defined()),
-                    "Softmax/sigmoid renorm=1 or fused mapping does not support hash/vision inputs");
+                        (!bias_vl_opt.has_value() || !bias_vl_opt->defined()) &&
+                        (!bias_alt_opt.has_value() || !bias_alt_opt->defined()),
+                    "Softmax/sigmoid renorm=1 or fused mapping does not support hash/vision/alt inputs");
     }
 
     if (has_routing_table) {
@@ -680,6 +683,20 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> moe_gating_top_k_hash_meta(
                     ", bias_vl=", bias_vl.scalar_type());
         TORCH_CHECK(image_sentinel_count > 0,
                     "image_sentinel_count must be > 0, but got ", image_sentinel_count);
+    }
+
+    if (bias_alt_opt.has_value() && bias_alt_opt->defined()) {
+        const auto& bias_alt = *bias_alt_opt;
+        TORCH_CHECK(input_ids_opt.has_value() && input_ids_opt->defined(),
+                    "input_ids is required when bias_alt is present");
+        TORCH_CHECK(group_count == 1,
+                    "bias_alt routing requires group_count == 1, but got ", group_count);
+        TORCH_CHECK(alt_token_id >= 0,
+                    "alt_token_id must be >= 0 when bias_alt is present, but got ", alt_token_id);
+        TORCH_CHECK(bias_alt.dim() == 1, "bias_alt must be 1D, but got dim=", bias_alt.dim());
+        TORCH_CHECK(bias_alt.scalar_type() == x.scalar_type(),
+                    "bias_alt dtype must equal x dtype. x=", x.scalar_type(),
+                    ", bias_alt=", bias_alt.scalar_type());
     }
 
     if (input_ids_opt.has_value() && input_ids_opt->defined()) {

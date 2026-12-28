@@ -162,6 +162,10 @@ from .engram.parallel import gather_engram_hashes, resolve_dp_shared_memory
 from .engram.shared_pool import checkpoint_identity, rollback_shared_engram
 from .engram_lifecycle import close_engram_on_init_failure
 from .indexer import DeepseekV41Indexer
+from .non_bos_expert_guard import (
+    configure_dsv41_non_bos_expert_guard,
+    is_dsv41_non_bos_guard_layer,
+)
 
 if TYPE_CHECKING:
     from vllm_ascend.ops.triton.dsv41_flashmla_prefill import PrefillPlan
@@ -264,6 +268,7 @@ class DeepseekV41MoE(nn.Module):
         self.tp_rank = get_tensor_model_parallel_rank()
         layer_idx = int(prefix.split(sep=".")[-2])
         self.layer_idx = layer_idx
+        self.is_draft_layer = is_draft_layer
         self.routed_scaling_factor = getattr(config, "routed_scaling_factor", 1.5)
         self.swiglu_limit = getattr(config, "swiglu_limit", None)
 
@@ -1726,6 +1731,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                 )
             self.register_buffer("engram_rotation", engram_rotation, persistent=False)
 
+            self._enable_non_bos_expert_guard = get_ascend_config().enable_non_bos_expert_guard
             self.decoder_replay_start = self.end_layer
             self.decoder_replay_layers = make_decoder_replay(self, vllm_config)
 
@@ -1744,7 +1750,13 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                     validate()
 
     def process_weights_after_loading(self) -> None:
-        """Publish row-sharded Engram tables into the DeepEP buffer."""
+        """Finalize post-load DeepSeek-V4.1 routing guards and Engram buffers."""
+        local_layers = self.layers[self.start_layer : self.end_layer]
+        configure_dsv41_non_bos_expert_guard(
+            self.config,
+            local_layers,
+            enabled=getattr(self, "_enable_non_bos_expert_guard", False),
+        )
         if self._engram_edp_buffer is not None or not self.has_engram:
             return
         tables = tuple(self.layers[layer_id].engram.embed_tokens for layer_id in self.local_engram_layer_ids)
@@ -1803,6 +1815,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         max_rows = max_padded_tokens * parallel.data_parallel_size * parallel.prefill_context_parallel_size
         # The decoder replay tail may compact tokens and change cross-DP row
         # counts. Each segment therefore needs its own producer and storage.
+        enable_non_bos_guard = getattr(self, "_enable_non_bos_expert_guard", False)
+        model_config = getattr(self, "config", None)
         for start, end in (
             (self.start_layer, self.decoder_replay_start),
             (self.decoder_replay_start, self.end_layer),
@@ -1810,7 +1824,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
             buffer = None
             for layer in self.layers[start:end]:
                 router = layer.mlp.experts.router
-                if router.tid2eid is None and router.bias_vl is None:
+                needs_guard_ids = enable_non_bos_guard and is_dsv41_non_bos_guard_layer(model_config, layer)
+                if router.tid2eid is None and router.bias_vl is None and not needs_guard_ids:
                     continue
                 if buffer is None:
                     # Reserve enough storage for either supported routing-ID dtype.

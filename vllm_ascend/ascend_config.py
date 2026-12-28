@@ -787,6 +787,7 @@ class AscendConfig:
             "enable_fused_mc2": 0,
             "enable_mlapo": true,
             "mlapo_keep_prefill_weights": false,
+            "enable_non_bos_expert_guard": false,
             "msmonitor_use_daemon": false,
             "torch_npu_profiler_with_stack": false,
             "enable_transpose_kv_cache_by_block": true,
@@ -959,6 +960,10 @@ class AscendConfig:
     # when the weights are freed (issue #11882). Default False (preserve
     # existing memory-saving behavior).
     mlapo_keep_prefill_weights: bool = False
+    # Opt-in routing guard for DeepSeek-V4.1-Flash-1214: masks the 22 BOS-spine
+    # MoE experts on non-BOS tokens when the checkpoint gate.bias fingerprint
+    # matches across all pipeline-parallel stages.
+    enable_non_bos_expert_guard: bool = False
     msmonitor_use_daemon: bool = False
     # Opt in to torch_npu.profiler's with_stack (operator-level call stacks) in
     # addition to with_modules. Off by default because of its time overhead;

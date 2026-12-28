@@ -46,6 +46,7 @@ const static int64_t INPUT_IDS_INPUT_INDEX = 2;
 const static int64_t TID_TO_EID_INPUT_INDEX = 3;
 const static int64_t BIAS_VL_INPUT_INDEX = 4;
 const static int64_t ROUTING_TABLE_INPUT_INDEX = 5;
+const static int64_t BIAS_ALT_INPUT_INDEX = 6;
 const static int64_t Y_OUTPUT_INDEX = 0;
 const static int64_t EXPERT_IDX_OUTPUT_INDEX = 1;
 const static int64_t OUT_OUTPUT_INDEX = 2;
@@ -61,6 +62,7 @@ const static int64_t ROUTED_SCALING_FACTOR_ATTR_INDEX = 7;
 const static int64_t EPS_ATTR_INDEX = 8;
 const static int64_t IMAGE_SENTINEL_LO_ATTR_INDEX = 9;
 const static int64_t IMAGE_SENTINEL_COUNT_ATTR_INDEX = 10;
+const static int64_t ALT_TOKEN_ID_ATTR_INDEX = 11;
 const static int64_t DEFAULT_WORKSPACE_SIZE = static_cast<int64_t>(16 * 1024 * 1024); // 预留16M空间
 
 template <typename T>
@@ -122,6 +124,7 @@ private:
     const gert::Shape *inputIdsShape_ = nullptr;
     const gert::Shape *tid2eidShape_ = nullptr;
     const gert::Shape *biasVlShape_ = nullptr;
+    const gert::Shape *biasAltShape_ = nullptr;
 
     ge::DataType inputIdsDtype = ge::DT_INT32;
     ge::DataType tid2eidDtype = ge::DT_INT32;
@@ -131,8 +134,10 @@ private:
     int64_t expertCount_ = 0;
     int64_t addBias_ = 0;
     int64_t addBiasVl_ = 0;
+    int64_t addBiasAlt_ = 0;
     int64_t imageSentinelLo_ = 129257;
     int64_t imageSentinelCount_ = 5;
+    int64_t altTokenId_ = -1;
 
     int64_t k_ = 0;
     int64_t kGroup_ = 1;
@@ -193,6 +198,17 @@ ge::graphStatus MoeGatingTopKHashTilingRegbase::CheckInputShape()
             return ge::GRAPH_FAILED);
     }
     moeGatingTopKTilingData_.set_addBiasVl(addBiasVl_);
+    if (biasAltShape_ != nullptr) {
+        addBiasAlt_ = 1;
+        OPS_ERR_IF(
+            biasAltShape_->GetDimNum() != BIAS_INPUT_DIMS || biasAltShape_->GetDim(0) != expertCount_,
+            OPS_LOG_E(context_, "bias_alt must be a 1D tensor with expertCount elements."),
+            return ge::GRAPH_FAILED);
+        OPS_ERR_IF(inputIdsShape_ == nullptr,
+            OPS_LOG_E(context_, "input_ids is required when bias_alt is present."),
+            return ge::GRAPH_FAILED);
+    }
+    moeGatingTopKTilingData_.set_addBiasAlt(addBiasAlt_);
     if (tid2eidShape_ != nullptr) {
         OPS_ERR_IF(
             inputIdsShape_ == nullptr,
@@ -218,6 +234,12 @@ ge::graphStatus MoeGatingTopKHashTilingRegbase::CheckAttr()
                 return ge::GRAPH_FAILED);
     OPS_ERR_IF(addBiasVl_ && imageSentinelCount_ <= 0,
                 OPS_LOG_E(context_, "image_sentinel_count must be positive when bias_vl is present."),
+                return ge::GRAPH_FAILED);
+    OPS_ERR_IF(addBiasAlt_ && groupCount_ != 1,
+                OPS_LOG_E(context_, "bias_alt routing currently requires groupCount=1, but got %ld.", groupCount_),
+                return ge::GRAPH_FAILED);
+    OPS_ERR_IF(addBiasAlt_ && altTokenId_ < 0,
+                OPS_LOG_E(context_, "alt_token_id must be non-negative when bias_alt is present, but got %ld.", altTokenId_),
                 return ge::GRAPH_FAILED);
     OPS_ERR_IF(k_ <= 0, OPS_LOG_E(context_, "k is: %ld, but should be greater than 0.", k_), return ge::GRAPH_FAILED);
     OPS_ERR_IF(kGroup_ <= 0, OPS_LOG_E(context_, "k_group is: %ld, but should be greater than 0.", kGroup_),
@@ -309,6 +331,8 @@ ge::graphStatus MoeGatingTopKHashTilingRegbase::GetShapeAttrsInfo()
     tid2eidShape_ = tid2eidShapePtr == nullptr ? nullptr : &tid2eidShapePtr->GetStorageShape();
     auto biasVlShapePtr = context_->GetOptionalInputShape(BIAS_VL_INPUT_INDEX);
     biasVlShape_ = biasVlShapePtr == nullptr ? nullptr : &biasVlShapePtr->GetStorageShape();
+    auto biasAltShapePtr = context_->GetOptionalInputShape(BIAS_ALT_INPUT_INDEX);
+    biasAltShape_ = biasAltShapePtr == nullptr ? nullptr : &biasAltShapePtr->GetStorageShape();
 
     auto routingShape = context_->GetOptionalInputShape(ROUTING_TABLE_INPUT_INDEX);
     moeGatingTopKTilingData_.set_routingTableRows(0);
@@ -355,6 +379,12 @@ ge::graphStatus MoeGatingTopKHashTilingRegbase::GetShapeAttrsInfo()
         auto biasVlDtype = context_->GetOptionalInputDesc(BIAS_VL_INPUT_INDEX)->GetDataType();
         OPS_ERR_IF((biasVlDtype != xDtype),
                     OPS_LOG_E(context_, "bias_vl dtype must match x dtype."),
+                    return ge::GRAPH_FAILED);
+    }
+    if (biasAltShapePtr != nullptr) {
+        auto biasAltDtype = context_->GetOptionalInputDesc(BIAS_ALT_INPUT_INDEX)->GetDataType();
+        OPS_ERR_IF((biasAltDtype != xDtype),
+                    OPS_LOG_E(context_, "bias_alt dtype must match x dtype."),
                     return ge::GRAPH_FAILED);
     }
     if (inputIdsShapePtr != nullptr) {
@@ -463,6 +493,11 @@ ge::graphStatus MoeGatingTopKHashTilingRegbase::GetShapeAttrsInfo()
         imageSentinelCount_ = *imageSentinelCountPtr;
     }
     moeGatingTopKTilingData_.set_imageSentinelCount(imageSentinelCount_);
+    const int64_t *altTokenIdPtr = attrs->GetAttrPointer<int64_t>(ALT_TOKEN_ID_ATTR_INDEX);
+    if (altTokenIdPtr != nullptr) {
+        altTokenId_ = *altTokenIdPtr;
+    }
+    moeGatingTopKTilingData_.set_altTokenId(altTokenId_);
 
     auto outDesc = context_->GetOutputDesc(OUT_OUTPUT_INDEX);
     if (outFlag_ && outDesc != nullptr) {

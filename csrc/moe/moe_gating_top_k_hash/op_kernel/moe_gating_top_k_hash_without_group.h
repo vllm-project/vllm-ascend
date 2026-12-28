@@ -25,18 +25,18 @@ template <typename T, typename U1, typename U2>
 class MoeGatingTopKHashWithoutGroup {
 public:
     __aicore__ inline MoeGatingTopKHashWithoutGroup(){};
-    __aicore__ inline void Init(GM_ADDR x, GM_ADDR bias, GM_ADDR inputIds, GM_ADDR tid2eid, GM_ADDR biasVl, GM_ADDR routingTable, GM_ADDR y, GM_ADDR expertIdx, GM_ADDR out, GM_ADDR workspace,
+    __aicore__ inline void Init(GM_ADDR x, GM_ADDR bias, GM_ADDR inputIds, GM_ADDR tid2eid, GM_ADDR biasVl, GM_ADDR routingTable, GM_ADDR biasAlt, GM_ADDR y, GM_ADDR expertIdx, GM_ADDR out, GM_ADDR workspace,
                                 const MoeGatingTopKHashTilingData *tilingData, TPipe *tPipe);
     __aicore__ inline void Process();
 
 private:
     __aicore__ inline void CopyInBiasAndInitExpertId();
     __aicore__ inline void CopyInX(int64_t progress);
-    __aicore__ inline void ComputeX(bool useVisionBias);
+    __aicore__ inline void ComputeX(bool useVisionBias, bool useAltBias);
     __aicore__ inline void CopuOutXNorm(int64_t row);
     __aicore__ inline void SelectTopKExpertIdx();
     __aicore__ inline void SelectExpertIdxByHash(int64_t row);
-    __aicore__ inline bool IsImageRow(int64_t row);
+    __aicore__ inline void ClassifyRow(int64_t row, bool &useVisionBias, bool &useAltBias);
     __aicore__ inline void SelectTopKExpertScore();
     __aicore__ inline void CopyOut(int64_t row);
 
@@ -50,6 +50,7 @@ private:
 
     TBuf<TPosition::VECCALC> biasBuf_;          // 存放输入bias
     TBuf<TPosition::VECCALC> biasVlBuf_;        // vision-token correction bias
+    TBuf<TPosition::VECCALC> biasAltBuf_;       // alternate token-id correction bias
     TBuf<TPosition::VECCALC> expertIdBuf_;      // 专家编号
     TBuf<TPosition::VECCALC> xNormWithBiasBuf_; // 存放加了bias之后的值
     TBuf<TPosition::VECCALC> xNormBuf_;         // 存放计算sigmoid或softmax的值
@@ -59,6 +60,7 @@ private:
     GlobalTensor<T> xGm_;
     GlobalTensor<T> biasGm_;
     GlobalTensor<T> biasVlGm_;
+    GlobalTensor<T> biasAltGm_;
     GlobalTensor<U1> inputIdsGm_;
     GlobalTensor<U2> tid2eidGm_;
     GlobalTensor<T> yGm_;
@@ -71,6 +73,8 @@ private:
     int64_t expertCount_ = 0;
     bool addBias_ = false;
     bool addBiasVl_ = false;
+    bool addBiasAlt_ = false;
+    int64_t altTokenId_ = -1;
     bool outFlag_ = false;
     bool hashFlag_ = false;
     int64_t k_ = 0;
@@ -124,6 +128,20 @@ __aicore__ inline void MoeGatingTopKHashWithoutGroup<T, U1, U2>::CopyInBiasAndIn
             PipeBarrier<PIPE_V>();
         }
     }
+    if (addBiasAlt_) {
+        LocalTensor<float> biasAltTensor = biasAltBuf_.Get<float>();
+        if constexpr (IsSameType<T, float>::value) {
+            DataCopyPad(biasAltTensor, biasAltGm_, dataCopyParams, dataCopyPadParams);
+            SetWaitFlag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
+        } else {
+            DataCopyPad(biasAltTensor[expertCountAlign_].ReinterpretCast<T>(), biasAltGm_, dataCopyParams,
+                        dataCopyPadParams);
+            SetWaitFlag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
+            Cast(biasAltTensor, biasAltTensor[expertCountAlign_].ReinterpretCast<T>(), RoundMode::CAST_NONE,
+                 expertCountAlign_);
+            PipeBarrier<PIPE_V>();
+        }
+    }
     ArithProgression(expertIdTensor, static_cast<int32_t>(0), static_cast<int32_t>(1), expertCount_);
 }
 
@@ -143,7 +161,7 @@ __aicore__ inline void MoeGatingTopKHashWithoutGroup<T, U1, U2>::CopyInX(int64_t
 }
 
 template <typename T, typename U1, typename U2>
-__aicore__ inline void MoeGatingTopKHashWithoutGroup<T, U1, U2>::ComputeX(bool useVisionBias)
+__aicore__ inline void MoeGatingTopKHashWithoutGroup<T, U1, U2>::ComputeX(bool useVisionBias, bool useAltBias)
 {
     LocalTensor<float> xNormTensor = xNormBuf_.Get<float>();
     LocalTensor<float> xInLocalTensor = xInQueue_.DeQue<float>();
@@ -197,7 +215,9 @@ __aicore__ inline void MoeGatingTopKHashWithoutGroup<T, U1, U2>::ComputeX(bool u
         Sqrt(xNormTensor, calcNormTmpTensor, expertCount_);
         PipeBarrier<PIPE_V>();
     }
-    if (useVisionBias && addBiasVl_) {
+    if (useAltBias && addBiasAlt_) {
+        Add(xNormWithBiasTensor, xNormTensor, biasAltBuf_.Get<float>(), expertCount_);
+    } else if (useVisionBias && addBiasVl_) {
         Add(xNormWithBiasTensor, xNormTensor, biasVlBuf_.Get<float>(), expertCount_);
     } else if (addBias_) {
         Add(xNormWithBiasTensor, xNormTensor, biasBuf_.Get<float>(), expertCount_);
@@ -219,16 +239,25 @@ __aicore__ inline void MoeGatingTopKHashWithoutGroup<T, U1, U2>::ComputeX(bool u
 }
 
 template <typename T, typename U1, typename U2>
-__aicore__ inline bool MoeGatingTopKHashWithoutGroup<T, U1, U2>::IsImageRow(int64_t row)
+__aicore__ inline void MoeGatingTopKHashWithoutGroup<T, U1, U2>::ClassifyRow(
+    int64_t row, bool &useVisionBias, bool &useAltBias)
 {
-    if (!addBiasVl_) {
-        return false;
+    useVisionBias = false;
+    useAltBias = false;
+    if (!addBiasVl_ && !addBiasAlt_) {
+        return;
     }
-    U1 tokenId = inputIdsGm_.GetValue(row);
-    // Draft/padding IDs follow token zero's routing, including sentinel ranges.
-    tokenId = tokenId == static_cast<U1>(-1) ? static_cast<U1>(0) : tokenId;
-    return tokenId >= static_cast<U1>(tilingData_->imageSentinelLo) &&
-           tokenId < static_cast<U1>(tilingData_->imageSentinelLo + tilingData_->imageSentinelCount);
+    int64_t rawTokenId = static_cast<int64_t>(inputIdsGm_.GetValue(row));
+    // Check raw token ID before mapping draft/padding (-1) to 0 so padding never triggers alt_token_id=0.
+    if (addBiasAlt_ && rawTokenId == altTokenId_) {
+        useAltBias = true;
+        return;
+    }
+    if (addBiasVl_) {
+        int64_t mappedId = rawTokenId == -1 ? 0 : rawTokenId;
+        useVisionBias = mappedId >= tilingData_->imageSentinelLo &&
+                        mappedId - tilingData_->imageSentinelLo < tilingData_->imageSentinelCount;
+    }
 }
 
 template <typename T, typename U1, typename U2>
@@ -353,7 +382,7 @@ __aicore__ inline void MoeGatingTopKHashWithoutGroup<T, U1, U2>::SelectExpertIdx
 }
 
 template <typename T, typename U1, typename U2>
-__aicore__ inline void MoeGatingTopKHashWithoutGroup<T, U1, U2>::Init(GM_ADDR x, GM_ADDR bias, GM_ADDR inputIds, GM_ADDR tid2eid, GM_ADDR biasVl, GM_ADDR routingTable,
+__aicore__ inline void MoeGatingTopKHashWithoutGroup<T, U1, U2>::Init(GM_ADDR x, GM_ADDR bias, GM_ADDR inputIds, GM_ADDR tid2eid, GM_ADDR biasVl, GM_ADDR routingTable, GM_ADDR biasAlt,
                                                           GM_ADDR y, GM_ADDR expertIdx, GM_ADDR out, GM_ADDR workspace,
                                                           const MoeGatingTopKHashTilingData *tilingData, TPipe *tPipe)
 {
@@ -371,6 +400,8 @@ __aicore__ inline void MoeGatingTopKHashWithoutGroup<T, U1, U2>::Init(GM_ADDR x,
     expertCount_ = tilingData_->expertCount;
     addBias_ = tilingData_->addBias == 1;
     addBiasVl_ = tilingData_->addBiasVl == 1;
+    addBiasAlt_ = tilingData_->addBiasAlt == 1;
+    altTokenId_ = tilingData_->altTokenId;
     outFlag_ = tilingData_->outFlag == 1;
     hashFlag_ = tilingData_->hashFlag == 1;
     k_ = tilingData_->k;
@@ -381,6 +412,9 @@ __aicore__ inline void MoeGatingTopKHashWithoutGroup<T, U1, U2>::Init(GM_ADDR x,
     xGm_.SetGlobalBuffer((__gm__ T *)x + perCoreRowCount_ * expertCount_ * blockIdx_, expertCount_);
     biasGm_.SetGlobalBuffer((__gm__ T *)bias, expertCount_);
     biasVlGm_.SetGlobalBuffer((__gm__ T *)biasVl, expertCount_);
+    if (addBiasAlt_) {
+        biasAltGm_.SetGlobalBuffer((__gm__ T *)biasAlt, expertCount_);
+    }
     inputIdsGm_.SetGlobalBuffer((__gm__ U1 *)inputIds);
     tid2eidGm_.SetGlobalBuffer((__gm__ U2 *)tid2eid);
 
@@ -398,6 +432,9 @@ __aicore__ inline void MoeGatingTopKHashWithoutGroup<T, U1, U2>::Init(GM_ADDR x,
     // init calc buf
     pipe_->InitBuffer(biasBuf_, expertCountAlign_ * sizeof(float) * (sizeof(float) / sizeof(T)));
     pipe_->InitBuffer(biasVlBuf_, expertCountAlign_ * sizeof(float) * (sizeof(float) / sizeof(T)));
+    if (addBiasAlt_) {
+        pipe_->InitBuffer(biasAltBuf_, expertCountAlign_ * sizeof(float) * (sizeof(float) / sizeof(T)));
+    }
     pipe_->InitBuffer(expertIdBuf_, expertCountAlign_ * sizeof(int32_t));
     pipe_->InitBuffer(xNormBuf_, expertCountAlign_ * sizeof(float));
     pipe_->InitBuffer(xNormWithBiasBuf_, expertCountAlign_ * sizeof(float));
@@ -413,9 +450,11 @@ __aicore__ inline void MoeGatingTopKHashWithoutGroup<T, U1, U2>::Process()
     CopyInBiasAndInitExpertId();
     for (int64_t row = 0; row < curCoreRowCount_; row++) {
         int64_t globalRow = row + perCoreRowCount_ * blockIdx_;
-        bool useVisionBias = IsImageRow(globalRow);
+        bool useVisionBias = false;
+        bool useAltBias = false;
+        ClassifyRow(globalRow, useVisionBias, useAltBias);
         CopyInX(row);
-        ComputeX(useVisionBias);
+        ComputeX(useVisionBias, useAltBias);
         if (outFlag_) {
             CopuOutXNorm(row);
         }
