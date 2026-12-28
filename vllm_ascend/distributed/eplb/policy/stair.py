@@ -22,7 +22,7 @@ from vllm.distributed import get_eplb_group
 from vllm.distributed.eplb.policy import AbstractEplbPolicy, EplbStats
 
 from vllm_ascend.ascend_config import StairConfig
-from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
+from vllm_ascend.distributed.eplb.policy import AscendEplbStats, PreparedLoadStats
 from vllm_ascend.distributed.eplb.policy._stair_process import receive_planner_response, send_planner_request
 
 _MEAN_RATIO_TIE_TOLERANCE = 1e-9
@@ -369,6 +369,7 @@ class StairEplbPolicy(AbstractEplbPolicy):
         rank_node_ids: np.ndarray | None = None,
     ) -> torch.Tensor:
         """Plan from upstream EPLB stats or Ascend's prepared load samples."""
+        cpu_group = None
         if isinstance(stats, EplbStats):
             if old_global_expert_indices is None:
                 assert num_replicas is None or isinstance(num_replicas, torch.Tensor)
@@ -379,7 +380,13 @@ class StairEplbPolicy(AbstractEplbPolicy):
                 stats.num_nodes,
                 stats.num_gpus,
             )
-            stats = stats.global_expert_load_window
+            if isinstance(stats, AscendEplbStats):
+                last_committed_mean_ratios = stats.last_committed_mean_ratios
+                cpu_group = stats.cpu_group
+                rank_node_ids = stats.rank_node_ids
+                stats = stats.prepared()
+            else:
+                stats = stats.global_expert_load_window
         assert (
             isinstance(num_replicas, int) and num_nodes is not None and num_ranks is not None and num_groups is not None
         )
@@ -418,7 +425,8 @@ class StairEplbPolicy(AbstractEplbPolicy):
                 raise ValueError("rank_node_ids must contain one non-negative integer per rank")
             if len(np.unique(node_ids)) != num_nodes:
                 raise ValueError("num_nodes must match the distinct rank_node_ids")
-        cpu_group = get_eplb_group().cpu_group
+        if cpu_group is None:
+            cpu_group = get_eplb_group().cpu_group
         if cpu_group.size() != num_ranks:
             raise RuntimeError("STAIR topology does not match the stage-local EPLB group")
 
@@ -432,13 +440,9 @@ class StairEplbPolicy(AbstractEplbPolicy):
             cpu_group=cpu_group,
         )
         target = torch.from_numpy(plan.rank_expert_ids.reshape(current_map.shape)).to(dtype=current_map.dtype)
-        target.source_rank_ids = plan.source_rank_ids
-        target.source_slot_ids = plan.source_slot_ids
-        target.predicted_mean_ratios = plan.predicted_mean_ratios
-
-        if plan.imbalance_ratios is None:
-            raise RuntimeError("STAIR planner returned no imbalance summary")
-        target.predicted_imbalance_summary = tuple(np.mean(plan.imbalance_ratios, axis=0).tolist())
+        # The upstream policy API returns a tensor. Unwrap its plan before
+        # pinning or slicing the tensor, which can discard Python attributes.
+        target.stair_plan = plan
         return target
 
     @staticmethod
