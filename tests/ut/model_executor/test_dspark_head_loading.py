@@ -19,35 +19,28 @@ HEADS = {
 }
 
 
-def make_loader(monkeypatch, rotation_path=None):
+def make_loader(monkeypatch, rotation_path=None, *, embed=False, head=False):
     monkeypatch.setattr(dspark, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(dspark, "get_tensor_model_parallel_rank", lambda: 0)
     params = {dest: torch.nn.Parameter(torch.zeros(2, 2), requires_grad=False) for _, dest in HEADS.values()}
-
-    def fake_ensure_own_vocab_module(self, name):
-        if name == "model.embed_tokens.weight":
-            self.has_own_embed_tokens = True
-        else:
-            self.has_own_lm_head = True
 
     model = SimpleNamespace(
         rotation_path=rotation_path,
         config=SimpleNamespace(num_attention_heads=8, num_hidden_layers=43),
         num_redundant_experts=0,
-        has_own_embed_tokens=False,
-        has_own_lm_head=False,
+        has_own_embed_tokens=embed,
+        has_own_lm_head=head,
         model=SimpleNamespace(num_dspark_layers=3, get_expert_mapping=lambda *, num_redundant_experts: []),
         named_parameters=lambda: params.items(),
     )
     model._remap_dspark_name = MethodType(dspark.DSparkDeepseekV4ForCausalLM._remap_dspark_name, model)
-    model._ensure_own_vocab_module = MethodType(fake_ensure_own_vocab_module, model)
     return model, params
 
 
 @pytest.mark.parametrize("order", ["target-first", "draft-first", *range(128)])
 @pytest.mark.parametrize("rotation_path", [None, "rotation.bin"])
 def test_mtp_heads_win_with_shuffled_shards(monkeypatch, order, rotation_path):
-    model, params = make_loader(monkeypatch, rotation_path)
+    model, params = make_loader(monkeypatch, rotation_path, embed=True, head=True)
     weights = []
     for global_name, (draft_name, _) in HEADS.items():
         weights.extend([(global_name, torch.ones(2, 2)), (draft_name, torch.full((2, 2), 7.0))])
@@ -78,7 +71,7 @@ def test_global_vocab_heads_are_skipped_and_hc_heads_remain_fallbacks(monkeypatc
 
 
 def test_partial_mtp_heads_preserve_other_fallbacks(monkeypatch):
-    model, params = make_loader(monkeypatch)
+    model, params = make_loader(monkeypatch, head=True)
     weights = [("mtp.2.head.weight", torch.full((2, 2), 7.0))]
     weights.extend((name, torch.ones(2, 2)) for name in HEADS)
     dspark.DSparkDeepseekV4ForCausalLM.load_weights(model, iter(weights))
@@ -92,3 +85,15 @@ def test_partial_mtp_heads_preserve_other_fallbacks(monkeypatch):
         torch.testing.assert_close(param, expected)
     assert model.has_own_lm_head is True
     assert model.has_own_embed_tokens is False
+
+
+@pytest.mark.parametrize("key,dest", list(HEADS.values())[:2])
+@pytest.mark.parametrize("shared_alias", [True, False])
+def test_missing_vocab_metadata_raises(monkeypatch, key, dest, shared_alias):
+    model, params = make_loader(monkeypatch)
+    if not shared_alias:
+        del params[dest]
+    with pytest.raises(ValueError, match="missing from the local checkpoint metadata"):
+        dspark.DSparkDeepseekV4ForCausalLM.load_weights(model, [(key, torch.ones(2, 2))])
+    if shared_alias:
+        torch.testing.assert_close(params[dest], torch.zeros(2, 2))

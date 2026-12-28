@@ -27,7 +27,6 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
-from vllm.model_executor.model_loader.reload import record_metadata_for_reloading
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.interfaces import SupportsEagle3
 from vllm.model_executor.models.qwen3_dspark import DSparkConfidenceHead, DSparkMarkovHead
@@ -56,6 +55,7 @@ from vllm_ascend.models.deepseek_v41.model import (
     DeepseekV41SWAAttention,
     prepare_mega_gate_image_mask,
 )
+from vllm_ascend.models.dspark_vocab import get_dspark_vocab_info
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
 from vllm_ascend.utils import normalize_deepseek_v41_config
 
@@ -176,9 +176,7 @@ class DeepseekV41DSparkModel(torch.nn.Module):
         self.num_dspark_layers = _get_dspark_num_mtp_layers(config)
         self.mtp_start_layer_idx = config.num_hidden_layers
 
-        # Assigned from the target by load_dspark_model when the draft does
-        # not ship its own embedding. Avoid a transient full-vocabulary
-        # placeholder allocation during DSpark startup.
+        # Populated by the draft wrapper or shared with the target after loading.
         self.embed_tokens: torch.nn.Module | None = None
         self.layers = torch.nn.ModuleDict(
             {
@@ -438,8 +436,6 @@ class DeepseekV41DSparkModel(torch.nn.Module):
 
 class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts, SupportsEagle3):
     draft_id_to_target_id = None
-    # DeepSeek-V4.1 DSpark checkpoints carry target-only embed.weight /
-    # head.weight copies; the drafter aliases the target's modules.
     has_own_embed_tokens = False
     has_own_lm_head = False
 
@@ -447,7 +443,6 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
 
     def __init__(self, *, vllm_config, prefix="") -> None:
         super().__init__()
-        self._vocab_prefix = prefix
         self.config = vllm_config.speculative_config.draft_model_config.hf_text_config
 
         from vllm_ascend.utils import get_rotation_path
@@ -456,10 +451,27 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
         self.model = DeepseekV41DSparkModel(vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model"))
         from vllm.model_executor.layers.logits_processor import LogitsProcessor
 
-        # Assigned from the target by load_dspark_model when the draft does
-        # not ship its own head. Avoid a transient full-vocabulary placeholder
-        # allocation during DSpark startup.
-        self.lm_head: torch.nn.Module | None = None
+        self.has_own_embed_tokens, self.has_own_lm_head = get_dspark_vocab_info(
+            vllm_config, self.model.num_dspark_layers
+        )
+        # Shared modules are assigned by load_dspark_model after loading.
+        if self.has_own_embed_tokens:
+            self.model.embed_tokens = VocabParallelEmbedding(
+                self.model.config.vocab_size,
+                self.model.config.hidden_size,
+                quant_config=vllm_config.quant_config,
+                prefix=maybe_prefix(prefix, "model.embed_tokens"),
+            )
+        self.lm_head: ParallelLMHead | None = None
+        if self.has_own_lm_head:
+            self.lm_head = ParallelLMHead(
+                self.config.vocab_size,
+                self.config.hidden_size,
+                prefix=maybe_prefix(prefix, "lm_head"),
+            )
+            from vllm_ascend.models.deepseek_v41.deepgemm_lmhead import configure_deepgemm_lmhead
+
+            configure_deepgemm_lmhead(self.lm_head, vllm_config)
         self.logits_processor = LogitsProcessor(self.config.vocab_size)
         self.set_moe_parameters()
         from vllm_ascend.ascend_forward_context import MoECommType
@@ -562,41 +574,11 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
             context_slot_mapping,
         )
 
-    def _ensure_own_vocab_module(self, name: str) -> None:
-        """Create a draft-owned embedding / head only when the checkpoint ships one."""
-        if name == "model.embed_tokens.weight":
-            if self.model.embed_tokens is None:
-                config = self.model.config
-                # Weight loading runs outside the model construction device context.
-                with self.model.norm.weight.device:
-                    self.model.embed_tokens = VocabParallelEmbedding(
-                        config.vocab_size,
-                        config.hidden_size,
-                        quant_config=self.model.vllm_config.quant_config,
-                        prefix=maybe_prefix(self._vocab_prefix, "model.embed_tokens"),
-                    )
-                    record_metadata_for_reloading(self.model.embed_tokens)
-            self.has_own_embed_tokens = True
-            return
-
-        if self.lm_head is None:
-            with self.model.norm.weight.device:
-                self.lm_head = ParallelLMHead(
-                    self.config.vocab_size,
-                    self.config.hidden_size,
-                    prefix=maybe_prefix(self._vocab_prefix, "lm_head"),
-                )
-                record_metadata_for_reloading(self.lm_head)
-            from vllm_ascend.models.deepseek_v41.deepgemm_lmhead import configure_deepgemm_lmhead
-
-            configure_deepgemm_lmhead(self.lm_head, self.model.vllm_config)
-        self.has_own_lm_head = True
-
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load the ``mtp.{i}.*`` draft weights from the target checkpoint.
 
         Non-MTP weights belong to the target model and are skipped, except for
-        standalone embedding/head weights used by the Ascend draft loader.
+        the HC head fallbacks.
         """
         expert_mapping = self.model.get_expert_mapping()
 
@@ -625,12 +607,9 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
         weights = _duplicate_context_wkv_weights(weights, self.model.num_dspark_layers)
 
         for name, loaded_weight in weights:
-            is_draft_weight = name.startswith("mtp.")
-            if name == "embed.weight" and not self.rotation_path:
-                name = "model.embed_tokens.weight"
-            elif name == "head.weight" and not self.rotation_path:
-                name = "lm_head.weight"
-            elif name in ("hc_head_fn", "hc_head_base", "hc_head_scale"):
+            if name in ("embed.weight", "head.weight"):
+                continue
+            if name in ("hc_head_fn", "hc_head_base", "hc_head_scale"):
                 name = f"model.{name}"
             else:
                 mapped_name = self._remap_dspark_name(name)
@@ -638,17 +617,11 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
                     continue
                 name = mapped_name
 
-            if name in ("model.embed_tokens.weight", "lm_head.weight"):
-                if not is_draft_weight:
-                    # Target-only checkpoint copies; the draft aliases the
-                    # target modules after loading instead of materializing
-                    # them.
-                    continue
-                # The checkpoint ships its own draft embedding / head: create
-                # only that module on demand and keep it if it differs from
-                # the target after loading.
-                self._ensure_own_vocab_module(name)
-                params_dict = dict(self.named_parameters())
+            # On reload the shared target parameters may already be in params_dict.
+            if (name == "model.embed_tokens.weight" and not self.has_own_embed_tokens) or (
+                name == "lm_head.weight" and not self.has_own_lm_head
+            ):
+                raise ValueError(f"DSpark weight {name} was missing from the local checkpoint metadata")
 
             # Detect whether the checkpoint ships its own embed_tokens / lm_head
             # for the draft model.
