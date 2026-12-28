@@ -23,6 +23,7 @@ from typing import Any
 import torch
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
+from vllm_ascend.device.hardware_profile import MoERangeMaskThresholds
 from vllm_ascend.ops.fused_moe.dataclass.moe_quant import MoEQuantParams, build_quant_params
 from vllm_ascend.ops.fused_moe.dataclass.router_input import MoeRouterInput
 from vllm_ascend.quantization.quant_type import QuantType
@@ -139,6 +140,28 @@ def build_fused_experts_input(
     w2_offset: torch.Tensor | None = None,
     lora_context=None,
 ) -> MoEFusedExpertsInput:
+    # Placement can change when the expert map is rebuilt. Check the current
+    # layout here so all quantization methods use the same routing policy.
+    thresholds = getattr(layer, "moe_range_mask_thresholds", None)
+    use_expert_range_mask = (
+        isinstance(thresholds, MoERangeMaskThresholds)
+        and expert_map is not None
+        and (
+            topk_ids.numel() >= (thresholds.unquantized if quant_type == QuantType.NONE else thresholds.quantized)
+            or (
+                0 < topk_ids.numel() <= thresholds.small_bf16_ep2_max
+                and quant_type == QuantType.NONE
+                and hidden_states.dtype == torch.bfloat16
+                and topk_weights.dtype == torch.float32
+                and not apply_router_weight_on_input
+                and layer.moe_config.ep_size == 2
+            )
+        )
+        and layer.expert_placement_strategy == "linear"
+        and not layer.moe_config.moe_parallel_config.enable_eplb
+        and not layer.expert_map_manager.num_fused_shared_experts
+        and getattr(layer, "_static_logical_to_local_slot", None) is None
+    )
     return MoEFusedExpertsInput(
         hidden_states=hidden_states,
         topk_weights=topk_weights,
@@ -156,6 +179,8 @@ def build_fused_experts_input(
         ),
         routing=MoeRouterInput(
             expert_map=expert_map,
+            use_expert_range_mask=use_expert_range_mask,
+            router_ids_in_range=use_expert_range_mask and getattr(layer, "router_ids_in_range", False) is True,
             global_redundant_expert_num=global_redundant_expert_num,
             mc2_mask=mc2_mask,
             apply_router_weight_on_input=apply_router_weight_on_input,
