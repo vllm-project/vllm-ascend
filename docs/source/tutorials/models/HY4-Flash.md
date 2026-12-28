@@ -177,7 +177,7 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
         --seed 1024
     ```
 
-    The single-node and PD Decode commands use `FULL_DECODE_ONLY`. The PD Decode command sets capture sizes up to 128 requests and a 768-token limit.
+    The single-node and PD Decode commands use `FULL_DECODE_ONLY` and let vLLM select the capture sizes and token limit.
 
 ### 5.2 PD Disaggregation (1P1D)
 

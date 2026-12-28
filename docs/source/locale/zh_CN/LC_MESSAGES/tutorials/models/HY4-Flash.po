@@ -307,8 +307,10 @@ msgstr ""
 "缓存。与 [5.2 节](#52-pd-disaggregation-1p1d) 中的 PD 分离部署不同，此处无需 `--kv-transfer-"
 "config`。"
 
-msgid "The single-node and PD Decode commands use `FULL_DECODE_ONLY`. The PD Decode command sets capture sizes up to 128 requests and a 768-token limit."
-msgstr "单节点和 PD Decode 命令均使用 `FULL_DECODE_ONLY`。PD Decode 命令将图捕获大小设置为最多 128 个请求，token 上限为 768。"
+msgid ""
+"The single-node and PD Decode commands use `FULL_DECODE_ONLY` and let vLLM "
+"select the capture sizes and token limit."
+msgstr "单节点和 PD Decode 命令使用 `FULL_DECODE_ONLY`，并由 vLLM 选择捕获大小和 token 限制。"
 
 msgid ""
 "Set `MODEL_PATH`, `VLLM_PATH`, and `VLLM_ASCEND_PATH` for the serving "
