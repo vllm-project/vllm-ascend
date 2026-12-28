@@ -126,7 +126,6 @@ def _run_union_gbsa(
     *,
     max_query_length: int,
     prepared_metadata=None,
-    prepared_quant_mode: GBSAQuantMode = GBSAQuantMode.NO_QUANT,
     scales: UnionScales | None = None,
     allow_separate_result: bool = False,
 ) -> torch.Tensor:
@@ -149,7 +148,7 @@ def _run_union_gbsa(
     shape = [UNION_SIZE, BLOCK_Y]
     head_dim = query.shape[-1]
     quant_args = {}
-    metadata = prepared_metadata if mode == prepared_quant_mode else None
+    metadata = prepared_metadata
     if scales is not None:
         query, q_scale = scales.prepare_query(query)
         if scales.is_c4 and (
@@ -248,7 +247,6 @@ def qsa_union_gbsa_attention(
         output,
         max_query_length=max_query_length,
         prepared_metadata=prepared.gbsa_metadata,
-        prepared_quant_mode=prepared.gbsa_quant_mode,
         scales=scales,
         allow_separate_result=allow_separate_result,
     )
@@ -293,7 +291,6 @@ def qsa_union_gbsa_attention_batch(
         output,
         max_query_length=max_query_length,
         prepared_metadata=prepared.gbsa_metadata,
-        prepared_quant_mode=prepared.gbsa_quant_mode,
         scales=scales,
         allow_separate_result=allow_separate_result,
     )
