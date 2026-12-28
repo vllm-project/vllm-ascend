@@ -1360,9 +1360,9 @@ class NPUWorker(GPUWorker):
             return runner.model
         return runner.get_model()
 
-    def reset_weights(self) -> None:
+    def reset_weights(self, *args, **kwargs) -> None:
         require_private_weights(self._loaded_model(), "reset_weights")
-        super().reset_weights()
+        super().reset_weights(*args, **kwargs)
 
     def get_kv_connector_handshake_metadata(
         self,
