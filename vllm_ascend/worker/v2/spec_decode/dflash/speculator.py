@@ -44,9 +44,11 @@ def detect_draft_attn_architecture(attn_groups: Any) -> tuple[str | None, bool, 
             for group in groups_with_metadata_builders(groups)
             if issubclass(group.backend, AscendMLABackendBase)
         ]
-        use_a3 = all(getattr(group.get_metadata_builder(0), "use_a3_mla_sink", False) for group in mla_groups)
+        if not mla_groups:
+            return "MLA", False, False
         use_flashmla = all(issubclass(group.backend, AscendFlashMLABackend) for group in mla_groups)
-        return "MLA", bool(mla_groups) and use_flashmla, bool(mla_groups) and use_a3
+        use_a3 = all(getattr(group.get_metadata_builder(0), "use_a3_mla_sink", False) for group in mla_groups)
+        return "MLA", use_flashmla, use_a3
     if issubclass(backend, AscendAttentionBackend):
         return "GQA", False, False
     return None, False, False

@@ -266,10 +266,9 @@ def test_flashmla_module_precheck_skips_absent_cann_import(monkeypatch):
 def flashmla_layer(monkeypatch):
     config = SimpleNamespace(
         speculative_config=None,
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, prefill_context_parallel_size=1),
         model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="deepseek_v3")),
     )
-    config.parallel_config.prefill_context_parallel_size = 1
     layer = dict(
         config=config,
         dflash_draft_window=False,
@@ -282,7 +281,6 @@ def flashmla_layer(monkeypatch):
     monkeypatch.setattr(mla_v1, "use_component_major_mla_pd_layout", lambda _config: True)
     monkeypatch.setattr(mla_v1, "get_flashmla_ops", lambda: (lambda: None, lambda: None))
     monkeypatch.setattr(mla_v1, "get_pcp_group", lambda: SimpleNamespace(world_size=1))
-    monkeypatch.setattr(mla_v1, "enable_sfa", lambda _config: False)
     return layer
 
 
@@ -394,75 +392,41 @@ def test_quant_flashmla_selection_requires_k3_dspark_draft(monkeypatch, model_ty
 @pytest.mark.parametrize("dcp_size", [1, 8])
 @pytest.mark.parametrize("pcp_size", [1, 8])
 @pytest.mark.parametrize(
-    "model_type, expected_flashmla",
-    [
-        ("kimi_k31", True),
-        ("glm4_moe", True),
-        ("glm4_moe_lite", True),
-        ("deepseek_v3", True),
-        ("kimi_k3", True),
-        ("kimi_linear", True),
-    ],
+    "model_type", ["kimi_k31", "glm4_moe", "glm4_moe_lite", "deepseek_v3", "kimi_k3", "kimi_linear"]
 )
-def test_flashmla_dspark_target_model_gate(monkeypatch, dcp_size, pcp_size, model_type, expected_flashmla):
-    config = SimpleNamespace(
-        speculative_config=SimpleNamespace(method="dspark"),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=dcp_size),
-        model_config=SimpleNamespace(
-            hf_config=SimpleNamespace(model_type=model_type),
-            hf_text_config=SimpleNamespace(model_type="kimi_linear", index_topk=2048),
-        ),
-    )
-    config.parallel_config.prefill_context_parallel_size = 1
-    layer = dict(
-        config=config,
-        dflash_draft_window=False,
-        num_heads=8,
-        kv_lora_rank=512,
-        qk_rope_head_dim=64,
-        quantization=mla_v1.MLAQuantization(False, torch.bfloat16, False),
-        sliding_window=None,
-    )
-    monkeypatch.setattr(mla_v1, "use_component_major_mla_pd_layout", lambda _: True)
-    monkeypatch.setattr(mla_v1, "get_flashmla_ops", lambda: (object(), object()))
+def test_flashmla_dspark_target_model_gate(monkeypatch, flashmla_layer, dcp_size, pcp_size, model_type):
+    layer = flashmla_layer
+    config = layer["config"]
+    config.speculative_config = SimpleNamespace(method="dspark")
+    config.parallel_config.decode_context_parallel_size = dcp_size
+    config.model_config.hf_config.model_type = model_type
+    config.model_config.hf_text_config = SimpleNamespace(model_type="kimi_linear", index_topk=2048)
+    layer["num_heads"] = 8
     monkeypatch.setattr(mla_v1, "get_pcp_group", lambda: SimpleNamespace(world_size=pcp_size))
     if model_type == "kimi_k31":
         # K3.1 has 96 global Q heads: TP8 yields 12 local heads, and
         # DCP8 consumes all 96 for history attention.
         layer["num_heads"] = 96 if pcp_size > 1 else 12
-    assert mla_v1.AscendFlashMLABackend.supports_layer(**layer) is expected_flashmla
+    assert mla_v1.AscendFlashMLABackend.supports_layer(**layer)
     if pcp_size > 1:
         config.parallel_config.prefill_context_parallel_size = pcp_size
         monkeypatch.setattr(mla_v1.backends, "model_tag", "backbone")
         assert not mla_v1.AscendFlashMLABackend.supports_layer(**layer)
         # Replicated drafts keep the physical PCP group but do not shard their queries.
         monkeypatch.setattr(mla_v1.backends, "model_tag", "dspark_head")
-        assert mla_v1.AscendFlashMLABackend.supports_layer(**layer) is expected_flashmla
+        assert mla_v1.AscendFlashMLABackend.supports_layer(**layer)
     config.speculative_config.method = "eagle"
     assert not mla_v1.AscendFlashMLABackend.supports_layer(**layer)
 
 
-def test_flashmla_window_requires_unsharded_kv_and_band_ops(monkeypatch):
-    config = SimpleNamespace(
-        speculative_config=SimpleNamespace(method="dflash"),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
-        model_config=SimpleNamespace(
-            hf_config=SimpleNamespace(model_type="kimi_k31"),
-            hf_text_config=SimpleNamespace(model_type="kimi_linear"),
-        ),
-    )
-    config.parallel_config.prefill_context_parallel_size = 1
-    layer = dict(
-        config=config,
-        dflash_draft_window=False,
-        num_heads=12,
-        kv_lora_rank=512,
-        qk_rope_head_dim=64,
-        quantization=mla_v1.MLAQuantization(False, torch.bfloat16, False),
-        sliding_window=None,
-    )
+def test_flashmla_window_requires_unsharded_kv_and_band_ops(monkeypatch, flashmla_layer):
+    layer = flashmla_layer
+    config = layer["config"]
+    config.speculative_config = SimpleNamespace(method="dflash")
+    config.model_config.hf_config.model_type = "kimi_k31"
+    config.model_config.hf_text_config = SimpleNamespace(model_type="kimi_linear")
+    layer["num_heads"] = 12
     ops = (_band_flashmla_api, _band_flashmla_api)
-    monkeypatch.setattr(mla_v1, "use_component_major_mla_pd_layout", lambda _: True)
     monkeypatch.setattr(mla_v1, "get_flashmla_ops", lambda: ops)
 
     assert mla_v1.AscendFlashMLABackend.supports_layer(**layer)

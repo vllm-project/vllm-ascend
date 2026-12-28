@@ -218,8 +218,8 @@ class NPUModelRunner(GPUModelRunner):
         self.sparse_kv_offload_manager = None
         self.kvpp = KVPPRuntime()
         self._cow_page_views: dict[int, tuple[tuple[int, ...], list[torch.Tensor]]] = {}
-        # This flag also covers FlashMLA when adaptive verification needs host lengths.
-        # TODO: Rename use_fia when FIA is retired.
+        # Adaptive verification updates host query boundaries for FIA and FlashMLA.
+        # The logits detector also reads use_fia to decide whether the host copy is current.
         self.use_fia = False
         self._target_uses_flashmla = False
         # #56492: inherited dummy runs inspect this even on non-VMM platforms.

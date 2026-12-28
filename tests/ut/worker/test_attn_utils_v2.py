@@ -661,20 +661,11 @@ def test_v2_mla_single_raw_backing_selects_layout_by_resolved_backend(monkeypatc
         assert fused.shape == (6, 128, 1, 576)
         assert fused.stride() == (81408, 576, 576, 1)
 
-    # The resolved backend rejects unsupported query-head counts before cache
-    # allocation, so FIA receives the component-major view even on A5.
-    spec = replace(spec, num_query_heads=129)
+    # FIA can be selected for unsupported head counts or missing FlashMLA APIs.
     attn_module.attn_backend = AscendMLABackend
-    a5_fallback = reshape()
-    assert isinstance(a5_fallback, tuple)
-
-    # Missing FlashMLA APIs in the active CANN package also select the
-    # FIA-compatible component-major layout.
-    # Backend selection has already resolved missing operator APIs to FIA.
-    attn_module.attn_backend = AscendMLABackend
-    spec = replace(spec, num_query_heads=64)
-    missing_flashmla_ops = reshape()
-    assert isinstance(missing_flashmla_ops, tuple)
+    for q_heads in (129, 64):
+        spec = replace(spec, num_query_heads=q_heads)
+        assert isinstance(reshape(), tuple)
 
     # Preserve the external reader's token-fused PD contract. Native FIA
     # still receives component-major pages when FlashMLA is not selected.
