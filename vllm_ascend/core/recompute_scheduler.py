@@ -99,6 +99,7 @@ class RecomputeScheduler(Scheduler):
         super().__init__(*args, **kwargs)
         self._last_mamba_accepted_tokens: dict[str, int] = {}
         self._inflight_spec_draft_counts: dict[str, int] = {}
+        self._preempt_hook_sig_cache: tuple[object, bool] | None = None
 
     def _get_mamba_tracking(self) -> tuple[dict[str, int], dict[str, int]]:
         last_accepted = getattr(self, "_last_mamba_accepted_tokens", None)
@@ -155,13 +156,19 @@ class RecomputeScheduler(Scheduler):
                 else:
                     mamba_accepted_tokens = last_accepted.get(request.request_id, 0)
                     num_inflight_spec_tokens = None
-                try:
-                    params = inspect.signature(preempt_hook).parameters
-                    accepts_extra = "mamba_accepted_tokens" in params or any(
-                        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-                    )
-                except (TypeError, ValueError):
-                    accepts_extra = False
+                hook_key = getattr(preempt_hook, "__func__", preempt_hook)
+                cached = getattr(self, "_preempt_hook_sig_cache", None)
+                if cached is not None and cached[0] is hook_key:
+                    accepts_extra = cached[1]
+                else:
+                    try:
+                        params = inspect.signature(preempt_hook).parameters
+                        accepts_extra = "mamba_accepted_tokens" in params or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                        )
+                    except (TypeError, ValueError):
+                        accepts_extra = False
+                    self._preempt_hook_sig_cache = (hook_key, accepts_extra)
                 if accepts_extra:
                     offloaded = bool(
                         preempt_hook(

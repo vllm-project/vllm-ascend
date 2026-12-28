@@ -503,18 +503,30 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         mamba_accepted_tokens: int | None = None,
         num_inflight_spec_tokens: int | None = None,
     ) -> bool:
+        sig_cache: dict[object, bool] | None = getattr(self, "_preempt_hook_sig_cache", None)
+        if sig_cache is None:
+            sig_cache = {}
+            self._preempt_hook_sig_cache = sig_cache
+        has_extra = mamba_accepted_tokens is not None or num_inflight_spec_tokens is not None
         offloaded = False
         for c in self._connectors:
             hook = getattr(c, "update_state_before_preempt", None)
             if hook is not None:
-                try:
-                    params = inspect.signature(hook).parameters
-                    accepts_extra = "mamba_accepted_tokens" in params or any(
-                        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-                    )
-                except (TypeError, ValueError):
-                    accepts_extra = False
-                if accepts_extra and (mamba_accepted_tokens is not None or num_inflight_spec_tokens is not None):
+                accepts_extra = False
+                if has_extra:
+                    hook_key = getattr(hook, "__func__", hook)
+                    cached = sig_cache.get(hook_key)
+                    if cached is None:
+                        try:
+                            params = inspect.signature(hook).parameters
+                            cached = "mamba_accepted_tokens" in params or any(
+                                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                            )
+                        except (TypeError, ValueError):
+                            cached = False
+                        sig_cache[hook_key] = cached
+                    accepts_extra = cached
+                if accepts_extra:
                     res = hook(
                         request,
                         block_ids,
