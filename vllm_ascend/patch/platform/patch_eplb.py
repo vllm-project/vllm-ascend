@@ -888,7 +888,13 @@ def _wrap_move_to_workspace(original_move, model_state_parameter: str = "model_s
             else:
                 result = original_move(*bound.args, **bound.kwargs)
             if layer_idx is not None:
-                refresh_model_routing_tables(model_state, layer_idx)
+                # Hand the async worker's host copy of the layer map over so
+                # the LPLB rebuild never pulls the device map back with .cpu().
+                refresh_model_routing_tables(
+                    model_state,
+                    layer_idx,
+                    host_logical_to_physical_map=getattr(pending_result, "new_logical_to_physical_map", None),
+                )
                 export_map = getattr(model_state, "_placement_export_map", None)
                 committed_layer_map = getattr(pending_result, "new_physical_to_logical_map", None)
                 if export_map is not None and committed_layer_map is not None:

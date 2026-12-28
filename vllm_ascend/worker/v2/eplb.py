@@ -22,9 +22,13 @@ from vllm.v1.worker.gpu.eplb_utils import (
     eplb_draft_model_name,
 )
 
-from vllm_ascend.ascend_config import EplbConfig
+from vllm_ascend.ascend_config import EplbConfig, get_ascend_config
 from vllm_ascend.device.hardware_profile import MoECommPolicy, get_current_hardware_profile
-from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState, _get_pp_topology
+from vllm_ascend.distributed.eplb.eplb_state import (
+    AscendEplbState,
+    _get_pp_topology,
+    _LplbMainLayerView,
+)
 from vllm_ascend.distributed.eplb.placement import (
     ACTIVE_STATIC_CONTROLLER,
     apply_static_rows_to_model,
@@ -86,6 +90,7 @@ class AscendEPLBController(EPLBController):
         self._spec_config: Any | None = None
         self._draft_bound = False
         self._idle_dummy_recording = False
+        self._lplb_init_done = False
 
     def prepare_load(self) -> None:
         self.state = None
@@ -93,6 +98,7 @@ class AscendEPLBController(EPLBController):
         self._snapshot = None
         self._spec_config = None
         self._draft_bound = False
+        self._lplb_init_done = False
         ACTIVE_STATIC_CONTROLLER.set(self if self.parallel_config.enable_eplb and self.mode == "static" else None)
         if self.parallel_config.enable_eplb and self.mode != "static":
             self.state = AscendEplbState(self.parallel_config, self.device, self.eplb_policy)
@@ -210,8 +216,36 @@ class AscendEPLBController(EPLBController):
 
     def maybe_register_model(self, model: nn.Module, model_config: Any, *args: Any, **kwargs: Any) -> bool:
         if self.mode == "static":
+            self._maybe_init_lplb(model)
             return bool(self.state is not None and self._has_registered_models)
-        return super().maybe_register_model(model, model_config, *args, **kwargs)
+        registered = super().maybe_register_model(model, model_config, *args, **kwargs)
+        if registered:
+            self._maybe_init_lplb(model)
+        return registered
+
+    def _maybe_init_lplb(self, model: nn.Module) -> None:
+        """Initialize the LPLB planner once; an init failure disables LPLB, not the controller."""
+        if self._lplb_init_done:
+            return
+        ascend_config = get_ascend_config()
+        if not ascend_config.eplb_config.enable_lplb or ascend_config.enable_force_eplb:
+            self._lplb_init_done = True
+            return
+        layers = list(getattr(_unwrap_moe(model), "moe_layers", ()))
+        if not layers or getattr(layers[0], "eplb_state", None) is None:
+            return
+        from vllm_ascend.distributed.eplb.lplb import init_lplb_planner
+
+        self._lplb_init_done = True
+        try:
+            init_lplb_planner(
+                ascend_config.eplb_config,
+                [_LplbMainLayerView(layer.eplb_state) for layer in layers],
+            )
+        except Exception as e:  # noqa: BLE001 -- LPLB failure must not break the EPLB controller
+            logger.warning("[lplb] planner init failed, LPLB disabled: %s", e)
+        else:
+            logger.info("[lplb] LPLB planner enabled for %s layers", len(layers))
 
     def maybe_register_speculator(
         self,

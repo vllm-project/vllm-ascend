@@ -1041,7 +1041,7 @@ def test_async_workspace_refreshes_layer_and_clears_target_after_last(monkeypatc
         _placement_export_map=torch.zeros((4, 2), dtype=torch.int64),
         _on_placement_layer_committed=lambda: call_order.append("mark_committed"),
     )
-    refresh = MagicMock(side_effect=lambda *_args: call_order.append("refresh"))
+    refresh = MagicMock(side_effect=lambda *_args, **_kwargs: call_order.append("refresh"))
     monkeypatch.setattr(patch_eplb, "refresh_model_routing_tables", refresh)
     log_info = MagicMock()
     monkeypatch.setattr(patch_eplb.logger, "info", log_info)
@@ -1058,7 +1058,7 @@ def test_async_workspace_refreshes_layer_and_clears_target_after_last(monkeypatc
     result = wrapped_move(model_state, 0, future_option="future")
 
     assert result == "moved"
-    refresh.assert_called_once_with(model_state, layer_idx)
+    refresh.assert_called_once_with(model_state, layer_idx, host_logical_to_physical_map=None)
     assert model_state._last_committed_mean_ratios[layer_idx] == 1.2
     assert model_state._placement_export_map[layer_idx].tolist() == [1, 0]
     log_info.assert_not_called()
