@@ -130,7 +130,6 @@ def _manager_config(dtype=None):
 
 
 def test_graph_manager_capture_prepares_and_records_each_bucket(monkeypatch):
-
     calls = []
 
     class FakeWrapper:
@@ -183,7 +182,6 @@ def test_slices_share_the_largest_buffers_storage():
 
 
 def test_graph_manager_run_uses_the_prepared_bucket_width(monkeypatch):
-
     calls = []
 
     class FakeWrapper:
