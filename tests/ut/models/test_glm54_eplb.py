@@ -93,7 +93,7 @@ def test_expert_metadata_updates_each_physical_moe_once(multimodal):
         moe.experts.update_expert_map.assert_called_once()
 
 
-def test_forward_tags_each_loop_replay():
+def test_forward_tags_each_loop_replay(monkeypatch):
     model = Glm54Model.__new__(Glm54Model)
     nn.Module.__init__(model)
     hidden_size = 4
@@ -101,9 +101,10 @@ def test_forward_tags_each_loop_replay():
     model.loop_layout = SimpleNamespace(start=1, first_loop_end=2, loop_layers=1, coda_start=3)
     model.end_layer = 5
     model.rope_frequency = model.rope_axes = None
-    model.embed_input_ids = lambda input_ids: torch.zeros(input_ids.shape[0], hidden_size)
-    model.norm = lambda hidden_states, residual=None: hidden_states
-    model._finish_region = lambda hidden_states, residual, num_tokens: hidden_states
+    model.rope_layer_names = ()
+    monkeypatch.setattr(model, "embed_input_ids", lambda input_ids: torch.zeros(input_ids.shape[0], hidden_size))
+    model.norm = nn.Identity()
+    monkeypatch.setattr(model, "_finish_region", lambda hidden_states, residual, num_tokens: hidden_states)
     model.damp_gates = [
         lambda inputs, candidate: candidate,
         lambda inputs, candidate: candidate,
@@ -114,7 +115,7 @@ def test_forward_tags_each_loop_replay():
         calls.append((start, end, current_loop_pass()))
         return hidden_states, None
 
-    model._run_layers = run_layers
+    monkeypatch.setattr(model, "_run_layers", run_layers)
 
     with override_forward_context(
         ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={}, additional_kwargs={})

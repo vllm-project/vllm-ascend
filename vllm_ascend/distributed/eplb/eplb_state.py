@@ -62,14 +62,6 @@ def _upstream_from_mapping_accepts_valid_expert_count() -> bool:
     return "num_valid_physical_experts" in inspect.signature(_eplb_state.EplbState.from_mapping).parameters
 
 
-def _skip_first_loop_pass_enabled() -> bool:
-    """Read the loop-pass EPLB policy; an uninitialized config records everything."""
-    try:
-        return ascend_config.get_ascend_config().eplb_config.skip_first_loop_pass
-    except RuntimeError:
-        return False
-
-
 def _get_pp_topology() -> tuple[int, int, Any | None]:
     if getattr(_parallel_state, "_PP", None) is None and get_pp_group is _parallel_state.get_pp_group:
         return 0, 1, None
@@ -92,7 +84,6 @@ class AscendEplbLayerState(_eplb_state.EplbLayerState):
         self.local_expert_start = 0
         self.local_expert_count = 0
         self.load_recording_enabled = True
-        self.skip_first_loop_pass = _skip_first_loop_pass_enabled()
 
     @classmethod
     def from_upstream(
@@ -143,8 +134,8 @@ class AscendEplbLayerState(_eplb_state.EplbLayerState):
         """Record MRV2 load, constructing and gathering source eligibility when needed."""
         if not self.load_recording_enabled:
             return
-        if self.skip_first_loop_pass and current_loop_pass() == 0:
-            # A loop model can keep its first replay out of the load window.
+        if current_loop_pass() == 0:
+            # Keep a loop model's first replay out of the load window.
             # Return before the source-mask gather and accumulation so the skip
             # removes the work, not just the recorded counts.
             return

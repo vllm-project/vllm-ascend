@@ -830,12 +830,6 @@ def test_ratio_gated_export_lifecycle_and_rank0_only_write(monkeypatch, tmp_path
         assert json.loads(path.read_text(encoding="utf-8")) == expected
 
 
-def _loop_pass_state(skip_first_loop_pass: bool) -> AscendEplbLayerState:
-    state = AscendEplbLayerState()
-    state.skip_first_loop_pass = skip_first_loop_pass
-    return state
-
-
 def _loop_context() -> ForwardContext:
     return ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={}, additional_kwargs={})
 
@@ -894,7 +888,7 @@ def test_loop_pass_is_scoped_to_the_forward_context():
 
 
 def test_record_load_skips_only_first_loop_pass():
-    state = _loop_pass_state(skip_first_loop_pass=True)
+    state = AscendEplbLayerState()
     with override_forward_context(_loop_context()):
         with loop_pass(0):
             _loop_pass_record_load(state)  # No raise: the first replay is dropped.
@@ -904,16 +898,6 @@ def test_record_load_skips_only_first_loop_pass():
         # Outside any loop block (prelude, coda, non-loop models) recording is unchanged.
         with pytest.raises(RuntimeError, match="operator-provided expert counts"):
             _loop_pass_record_load(state)
-
-
-def test_record_load_records_first_pass_when_disabled():
-    state = _loop_pass_state(skip_first_loop_pass=False)
-    with (
-        override_forward_context(_loop_context()),
-        loop_pass(0),
-        pytest.raises(RuntimeError, match="operator-provided expert counts"),
-    ):
-        _loop_pass_record_load(state)
 
 
 def _dummy_batch_state(*, recording: bool | None):
