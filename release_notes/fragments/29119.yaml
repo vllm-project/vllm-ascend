@@ -1,0 +1,8 @@
+pr: 29119
+entries:
+  - category: feature
+    text: >-
+      GLM-5.4 on Ascend A2 and A3 can now use FlashInfer Ascend C QSMLA
+      for Loop attention and HiSparse decode with an INT8 KV cache.
+      Compatible deployments select it automatically and use native sparse
+      attention when the operator is unavailable.
