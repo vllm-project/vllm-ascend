@@ -91,6 +91,52 @@ def _supports_symm_buffer_base(symm_buffer_cls) -> bool:
     )
 
 
+def _dspark_config(config):
+    spec = getattr(config, "speculative_config", None)
+    if spec is not None and getattr(spec, "method", None) == "dspark":
+        draft = spec.draft_model_config.hf_text_config
+        if getattr(draft, "dspark_n_routed_experts", None) is not None:
+            return draft
+    return None
+
+
+def _dspark_shape(config, target_shape, num_shared_experts: int):
+    draft = _dspark_config(config)
+    if draft is None:
+        return None
+    _, capacity, _, hidden, intermediate = target_shape
+    # Context tokens only update WKV; draft MoE runs one query block per sequence.
+    if capacity > _PREWEIGHT_MAX_TOKENS:
+        queries = config.scheduler_config.max_num_seqs * config.speculative_config.num_speculative_tokens
+        capture = config.compilation_config.cudagraph_capture_sizes or ()
+        capacity = min(capacity, max(2 * _PREWEIGHT_MAX_TOKENS, queries, *capture))
+    draft_shared = getattr(draft, "n_shared_experts", num_shared_experts) or 0
+    return (
+        draft.n_routed_experts,
+        capacity,
+        draft.num_experts_per_tok,
+        getattr(draft, "hidden_size", hidden),
+        getattr(draft, "moe_intermediate_size", intermediate),
+        draft_shared,
+    )
+
+
+def _session_spec(name: str, shape, *, num_shared_experts: int, mma_type: str) -> dict[str, Any]:
+    num_experts, capacity, topk, hidden, intermediate = shape
+    return {
+        "name": name,
+        "num_experts": num_experts,
+        "num_max_tokens_per_rank": capacity,
+        "num_topk": topk,
+        "hidden": hidden,
+        "intermediate_hidden": intermediate,
+        "num_shared_experts": num_shared_experts,
+        "mma_type": mma_type,
+        "route_weight_before_quant": capacity <= _PREWEIGHT_MAX_TOKENS,
+        "variable_token_counts": True,
+    }
+
+
 def _resolve_ranks_per_node(group) -> int:
     # Each DP worker can see just its own NPU. LL needs the number of EP peers
     # on the same node, irrespective of the worker's device visibility.
@@ -126,8 +172,8 @@ class DeepEpMegaMoEExperts(_BaseMegaMoEExperts):
         self.kernel = mm.fp4_fp4_mega_moe if a4 else mm.fp8_fp4_mega_moe
 
         # The target loads before DSpark. All layers with the same shape share
-        # one buffer; draft layouts reuse the target allocation through
-        # DeepEP's public SymmBuffer(..., base=...) API.
+        # one buffer; distinct model shapes share one DeepEP runtime through
+        # SymmBuffer.sessions(...) (or SymmBuffer(..., base=...) when available).
         shape = self.num_experts, self.max_tokens, self.topk, self.hidden, self.intermediate
         key = (*shape, self.num_shared_experts, a4)
         buffers = vars(self._group).setdefault("_deepep_mega_moe_buffers", {})
@@ -152,7 +198,7 @@ class DeepEpMegaMoEExperts(_BaseMegaMoEExperts):
         if new_buffer:
             logger.info(
                 "DeepEP MegaMoE: experts=%d topk=%d shared=%d H=%d I=%d capacity=%d mma=%s uses_ll=%s "
-                "preconverted_ll=%s shared_base=%s",
+                "preconverted_ll=%s shared_runtime=%s",
                 self.num_experts,
                 self.topk,
                 self.num_shared_experts,
@@ -162,31 +208,29 @@ class DeepEpMegaMoEExperts(_BaseMegaMoEExperts):
                 self.buffer.mma_type,
                 uses_ll,
                 preconverted_ll,
-                base is not None,
+                base is not None or getattr(self._group, "_deepep_mega_moe_sessions", None) is not None,
             )
 
     def _pack_weights(self, mm, layer, *, uses_ll: bool):
         a4 = self.use_activation_4bit
+        urma_capable = bool(getattr(self.buffer, "_urma_capable", False))
         routed_inputs = ((layer.w13_weight, layer.w13_weight_scale), (layer.w2_weight, layer.w2_weight_scale))
 
         def pack_wave(first, second, shared: bool = False):
-            layout = "a4w4_nd" if a4 else ("auto" if shared else "tiled")
+            # URMA-capable W4A8 buffers route large batches to URMA and small
+            # batches to MTE; layout="auto" keeps both paths valid without planar.
+            if a4:
+                layout = "a4w4_nd"
+            elif shared or urma_capable:
+                layout = "auto"
+            else:
+                layout = "tiled"
             options = {} if a4 else {"keep_planar": False}
             return mm.transform_weights_for_mega_moe(
                 _nd_pair(first, shared, a4), _nd_pair(second, shared, a4), shared=shared, layout=layout, **options
             )
 
         if uses_ll:
-            buffer_transform = getattr(self.buffer, "transform_weights", None)
-            if callable(buffer_transform):
-
-                def pack_buffer_ll(first, second, shared: bool = False):
-                    return buffer_transform(_nd_pair(first, shared, a4), _nd_pair(second, shared, a4), shared=shared)
-
-                w13, w2 = pack_buffer_ll(*routed_inputs)
-                shared, l1, l2 = self._prepare_shared_weights(layer, partial(pack_buffer_ll, shared=True))
-                return w13, w2, shared, l1, l2, True
-
             ll_layout = "a4w4_ll" if a4 else "a8w4_ll"
 
             def pack_ll(first, second, shared: bool = False):
@@ -210,15 +254,61 @@ class DeepEpMegaMoEExperts(_BaseMegaMoEExperts):
         shared, l1, l2 = self._prepare_shared_weights(layer, partial(pack_wave, shared=True))
         return w13, w2, shared, l1, l2, False
 
+    def _match_session_view(self, owner, mma_type: str):
+        matches = [
+            view
+            for view in owner.sessions.values()
+            if view.num_experts == self.num_experts
+            and view.num_topk == self.topk
+            and view.hidden == self.hidden
+            and view.intermediate_hidden == self.intermediate
+            and view.num_shared_experts == self.num_shared_experts
+            and view.mma_type == mma_type
+        ]
+        if len(matches) != 1:
+            raise ValueError(
+                f"Unexpected DeepEP session shape: experts={self.num_experts}, topk={self.topk}, "
+                f"shared={self.num_shared_experts}, H={self.hidden}, I={self.intermediate}, mma={mma_type}"
+            )
+        return matches[0]
+
     @torch.no_grad()
     def _create_buffer(self, mm, shape, *, base=None):
         group = self._group
+        config = get_current_vllm_config()
+        mma_type = "fp4xfp4" if self.use_activation_4bit else "fp8xfp4"
+        sessions_owner = getattr(group, "_deepep_mega_moe_sessions", None)
+        if sessions_owner is not None:
+            buffer = self._match_session_view(sessions_owner, mma_type)
+            return buffer, torch.empty_like(buffer.topk_idx, dtype=torch.int64)
+
+        sessions_factory = getattr(mm.SymmBuffer, "sessions", None)
+        if base is None and callable(sessions_factory):
+            draft = _dspark_shape(config, shape, self.num_shared_experts)
+            if draft is not None and (draft[0], draft[2], draft[3], draft[4], draft[5]) != (
+                shape[0],
+                shape[2],
+                shape[3],
+                shape[4],
+                self.num_shared_experts,
+            ):
+                specs = [
+                    _session_spec("target", shape, num_shared_experts=self.num_shared_experts, mma_type=mma_type),
+                    _session_spec("draft", draft[:5], num_shared_experts=draft[5], mma_type=mma_type),
+                ]
+                sessions_owner = sessions_factory(
+                    group.device_group, specs, ranks_per_node=_resolve_ranks_per_node(group)
+                )
+                group._deepep_mega_moe_sessions = sessions_owner
+                buffer = sessions_owner["target"]
+                return buffer, torch.empty_like(buffer.topk_idx, dtype=torch.int64)
+
         options: dict[str, Any] = {}
         if base is not None:
             if not _supports_symm_buffer_base(mm.SymmBuffer):
                 raise RuntimeError(
-                    "DeepEP MegaMoE requires SymmBuffer(..., base=...) support to reuse "
-                    "the target symmetric buffer across distinct model shapes (such as DSpark draft layers)."
+                    "DeepEP MegaMoE requires SymmBuffer.sessions(...) or SymmBuffer(..., base=...) support to share "
+                    "one runtime across distinct model shapes (such as DSpark draft layers)."
                 )
             options["base"] = base
         # Leave collective prepare() uncalled so DeepEP uses the shared capacity
@@ -227,7 +317,7 @@ class DeepEpMegaMoEExperts(_BaseMegaMoEExperts):
             group.device_group,
             *shape,
             num_shared_experts=self.num_shared_experts,
-            mma_type="fp4xfp4" if self.use_activation_4bit else "fp8xfp4",
+            mma_type=mma_type,
             ranks_per_node=_resolve_ranks_per_node(group),
             route_weight_before_quant=self.max_tokens <= _PREWEIGHT_MAX_TOKENS,
             variable_token_counts=True,
