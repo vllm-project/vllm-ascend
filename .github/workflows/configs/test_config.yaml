@@ -154,9 +154,9 @@ accuracy_tests:
 runner_mapping:
   # Qwen MXFP weight export and inference require Ascend 950.
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/target/mxfp/test_qwen_hccl_mxfp8\.py$:
-    default: a5-4
+    default: a5-2
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/mxfp/test_qwen_ipc_mxfp8\.py$:
-    default: a5-4
+    default: a5-2
   # Step5's IndexerRegionScore implementation requires Ascend 950.
   # TP2 uses two A5 devices.
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_step5_ipc\.py$:
