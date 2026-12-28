@@ -1,0 +1,4 @@
+pr: 29118
+entries:
+  - category: performance
+    text: STAIR spends less CPU time planning MoE rebalancing when num_redundant_experts is zero and both migration limits are unrestricted. No configuration change is required.
