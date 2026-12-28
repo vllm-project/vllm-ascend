@@ -17,7 +17,6 @@
 #
 """LLM-Compressor (compressed_tensors) quantization configuration for Ascend."""
 
-from copy import deepcopy
 from typing import Any, Optional, cast
 
 import torch
@@ -102,8 +101,11 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> "AscendCompressedTensorsConfig":
-        # Keep worker-side group_size updates out of the HF config used for cache keys.
-        config = deepcopy(config)
+        import copy
+
+        # Follow upstream VllmConfig.get_quantization_config() to keep worker-side
+        # group_size updates out of the HF config used for cache keys.
+        config = copy.deepcopy(config)
         ignore: list[str] = cast(list[str], config.get("ignore", []))
         quant_format = cast(str, config.get("format"))
         target_scheme_map = cls._quantization_scheme_map_from_config(config=config)
