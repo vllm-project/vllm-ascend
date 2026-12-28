@@ -26,22 +26,18 @@ class AscendLiLiCorrSpeculator(LiLiCorrSpeculator, AscendDFlash2Speculator):
         query_start_loc: torch.Tensor,
         num_rejected: torch.Tensor | None,
     ) -> None:
+        super().prepare_context_anchor(num_reqs, query_start_loc, num_rejected)
         # Only the captured forward reads the persistent rejection buffer.
         # Eager profiling can run before the sampler mapping is populated.
         if num_rejected is not self._num_rejected:
-            return super().prepare_context_anchor(num_reqs, query_start_loc, num_rejected)
-        assert num_rejected is not None
-        ends = query_start_loc[1 : num_reqs + 1] - num_rejected[:num_reqs]
-        valid = self.anchor_valid[:num_reqs]
-        torch.gt(ends, query_start_loc[:num_reqs], out=valid)
-        # FIA padding can have nonempty target query spans. The draft input
-        # kernel marks every sample of a padded request with state -1.
+            return
+        # Padded graph buckets can keep stale nonempty target query spans. The
+        # draft input kernel marks every sample of a padded request with -1.
         steps = self.num_speculative_steps
+        valid = self.anchor_valid[:num_reqs]
         valid.logical_and_(self.sample_idx_mapping[: num_reqs * steps : steps] >= 0)
-        indices = torch.where(valid, ends - 1, 0)
-        normalized = self.model.model.hidden_norm(self.hidden_states.index_select(0, indices))
-        # Each scorer reads only the rows prepared for this execution.
-        self.anchor_hidden[:num_reqs].copy_(torch.where(valid[:, None], normalized, 0))
+        anchor = self.anchor_hidden[:num_reqs]
+        anchor.copy_(torch.where(valid[:, None], anchor, 0))
 
     def load_draft_model(
         self,

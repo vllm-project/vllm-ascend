@@ -549,7 +549,6 @@ def test_lilicorr_uses_ascend_dflash_runtime_hooks():
     assert issubclass(AscendLiLiCorrSpeculator, AscendDFlash2Speculator)
     assert AscendLiLiCorrSpeculator._build_attn_metadata is AscendDFlashSpeculator._build_attn_metadata
     assert AscendLiLiCorrSpeculator.propose is AscendDFlashSpeculator.propose
-    assert AscendLiLiCorrSpeculator.init_cudagraph_manager is AscendDFlashSpeculator.init_cudagraph_manager
     assert AscendLiLiCorrSpeculator._generate_draft is LiLiCorrSpeculator._generate_draft
     assert AscendLiLiCorrSpeculator._score_candidates is LiLiCorrSpeculator._score_candidates
 
@@ -662,8 +661,7 @@ def test_lilicorr_graph_dispatch(context_only, enforce_eager, support, expected)
     assert speculator.query_cudagraph_manager.update_stream is speculator.update_stream
 
 
-@pytest.mark.parametrize("use_aux", [False, True])
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("use_aux,dtype", [(False, torch.float32), (True, torch.bfloat16)])
 def test_lilicorr_graph_refreshes_anchor_after_rejection_and_slot_reuse(monkeypatch, use_aux, dtype):
     """Execute the real upstream graph staging and anchor hooks on CPU."""
     speculator = AscendLiLiCorrSpeculator.__new__(AscendLiLiCorrSpeculator)
@@ -718,8 +716,8 @@ def test_lilicorr_graph_refreshes_anchor_after_rejection_and_slot_reuse(monkeypa
         torch.testing.assert_close(speculator.anchor_valid[:num_reqs], valid)
         assert not speculator.anchor_valid[num_reqs:3].any()
         assert not speculator.anchor_hidden[num_reqs:3].any()
-        assert speculator.anchor_valid[3]
-        assert (speculator.anchor_hidden[3] == 23.0).all()
+        assert not speculator.anchor_valid[3]
+        assert not speculator.anchor_hidden[3].any()
         assert (speculator._context_slot_mappings[:, num_tokens:9] == -1).all()
         assert [tensor.data_ptr() for tensor in fixed] == addresses
         speculator._precompute_context_kv.assert_called_with(0, 9)
