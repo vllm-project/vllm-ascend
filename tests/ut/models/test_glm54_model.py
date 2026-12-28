@@ -108,7 +108,7 @@ def test_unsupported_execution_is_rejected(field):
     elif field == "spec":
         value.speculative_config = object()
     elif field == "pd":
-        value.kv_transfer_config = SimpleNamespace(kv_connector="OtherConnector")
+        value.kv_transfer_config = KVTransferConfig(kv_connector="OtherConnector", kv_role="kv_both")
     elif field == "cache":
         value.cache_config.cache_dtype = "turboquant_4bit_nc"
     elif field == "dbo":
@@ -149,7 +149,7 @@ def test_mtp_is_supported():
 def test_local_hisparse_transfer(explicit, cache_dtype):
     value = config()
     value.cache_config.cache_dtype = cache_dtype
-    value.attention_config = SimpleNamespace(hisparse_config=object() if explicit else None)
+    value.attention_config.hisparse_config = object() if explicit else None
     value.kv_transfer_config = KVTransferConfig(
         kv_connector="HiSparseConnector", kv_role="kv_both", kv_connector_extra_config={"host_pool_gib": 8}
     )
@@ -159,9 +159,24 @@ def test_local_hisparse_transfer(explicit, cache_dtype):
         validate_glm54_config(value)
 
 
+@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
+def test_local_multi_connector_checks_hisparse_child_role(role):
+    value = config()
+    value.cache_config.cache_dtype = "int8"
+    value.kv_transfer_config = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"connectors": [{"kv_connector": "HiSparseConnector", "kv_role": "kv_both"}]},
+    )
+    validate_glm54_config(value)
+    value.kv_transfer_config.kv_connector_extra_config["connectors"][0]["kv_role"] = role
+    with pytest.raises(ValueError, match="kv_both"):
+        validate_glm54_config(value)
+
+
 def test_explicit_hisparse_requires_packed_kv_and_matching_connector():
     value = config()
-    value.attention_config = SimpleNamespace(hisparse_config=object())
+    value.attention_config.hisparse_config = object()
     with pytest.raises(ValueError, match="packed C8"):
         validate_glm54_config(value)
     value.cache_config.cache_dtype = "int8"
@@ -171,7 +186,8 @@ def test_explicit_hisparse_requires_packed_kv_and_matching_connector():
         validate_glm54_config(value)
 
 
-def test_hisparse_pd_consumer_requires_packed_kv():
+@pytest.mark.parametrize("connector", ["MooncakeConnectorV2", "MooncakePullConnector"])
+def test_hisparse_pd_consumer_requires_packed_kv(connector):
     value = config()
     value.kv_transfer_config = KVTransferConfig(
         kv_connector="MultiConnector",
@@ -179,7 +195,7 @@ def test_hisparse_pd_consumer_requires_packed_kv():
         kv_connector_extra_config={
             "connectors": [
                 {"kv_connector": "HiSparseConnector", "kv_role": "kv_consumer"},
-                {"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer"},
+                {"kv_connector": connector, "kv_role": "kv_consumer"},
             ]
         },
     )
@@ -191,15 +207,12 @@ def test_hisparse_pd_consumer_requires_packed_kv():
 
 @pytest.mark.parametrize("connector", ["MooncakePullConnector", "MooncakeConnectorV2"])
 @pytest.mark.parametrize("cache_dtype", ["auto", "bfloat16", "fp8", "int8"])
-@pytest.mark.parametrize(("producer", "consumer"), [(True, False), (False, True)])
-def test_pd_accepts_mooncake_and_c8_cache_dtypes(connector, cache_dtype, producer, consumer):
+@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
+def test_pd_accepts_mooncake_and_c8_cache_dtypes(connector, cache_dtype, role):
     value = config()
     value.cache_config.cache_dtype = cache_dtype
-    value.kv_transfer_config = SimpleNamespace(
-        kv_connector=connector,
-        kv_connector_extra_config={"use_layerwise": False},
-        is_kv_producer=producer,
-        is_kv_consumer=consumer,
+    value.kv_transfer_config = KVTransferConfig(
+        kv_connector=connector, kv_role=role, kv_connector_extra_config={"use_layerwise": False}
     )
 
     assert validate_glm54_config(value) == Glm54Layout(2, 2, 2, 6)
@@ -208,26 +221,19 @@ def test_pd_accepts_mooncake_and_c8_cache_dtypes(connector, cache_dtype, produce
 def test_pd_accepts_a5_fp8_layerwise_v2():
     value = config()
     value.cache_config.cache_dtype = "fp8"
-    value.kv_transfer_config = SimpleNamespace(
-        kv_connector="MooncakeConnectorV2",
-        kv_connector_extra_config={"use_layerwise": True},
-        is_kv_producer=True,
-        is_kv_consumer=False,
+    value.kv_transfer_config = KVTransferConfig(
+        kv_connector="MooncakeConnectorV2", kv_role="kv_producer", kv_connector_extra_config={"use_layerwise": True}
     )
 
     assert validate_glm54_config(value) == Glm54Layout(2, 2, 2, 6)
 
 
-@pytest.mark.parametrize(("producer", "consumer"), [(True, True), (False, False)])
-def test_pd_rejects_ambiguous_transfer_role(producer, consumer):
+@pytest.mark.parametrize("role", ["kv_both", None])
+def test_pd_rejects_ambiguous_transfer_role(role):
     value = config()
     value.cache_config.cache_dtype = "int8"
-    value.kv_transfer_config = SimpleNamespace(
-        kv_connector="MooncakeConnectorV2",
-        kv_connector_extra_config={"use_layerwise": False},
-        is_kv_producer=producer,
-        is_kv_consumer=consumer,
-    )
+    value.kv_transfer_config = KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role="kv_both")
+    value.kv_transfer_config.kv_role = role
 
     with pytest.raises(ValueError, match="exactly one KV transfer role"):
         validate_glm54_config(value)
@@ -326,7 +332,6 @@ def test_only_loop_sfa_selects_the_window_implementation(monkeypatch, model_type
         else SimpleNamespace(model_type=model_type, num_hidden_layers=6)
     )
     value.model_config.hf_text_config = text
-    value.attention_config = SimpleNamespace(hisparse_config=None)
     value.compilation_config.static_forward_context = {}
     monkeypatch.setattr(mla, "get_current_vllm_config", lambda: value)
     monkeypatch.setattr(mla, "get_tensor_model_parallel_world_size", lambda: 1)

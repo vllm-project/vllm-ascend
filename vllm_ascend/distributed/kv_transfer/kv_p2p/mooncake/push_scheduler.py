@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """Layerwise proxy dispatch and scheduler metadata service for Mooncake Push."""
 
-import math
 import threading
 import time
 from collections.abc import Mapping
@@ -118,18 +117,18 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
             and self.vllm_config.attention_config.hisparse_config is not None
         ):
             return 0, ()
-        alignment = 1
-        windows = []
-        for index, group in enumerate(self.kv_cache_groups):
-            if not group.prefix_cacheable:
-                continue
-            size = group.block_size
-            effective_size = size * self.dcp_size if group.dcp_sharded else size
-            alignment = math.lcm(alignment, effective_size)
-            params = group.manager_config.params
-            if isinstance(params, SlidingWindowManager.Params):
-                windows.append((index, size, effective_size, params.extra_retained_tokens))
-        retained = tuple((index, size) for index, size, effective, extra in windows if effective < alignment <= extra)
+        from vllm_ascend.hisparse.layout import get_hisparse_prefix_alignment
+
+        alignment = get_hisparse_prefix_alignment(self.kv_cache_groups, self.dcp_size)
+        retained = tuple(
+            (index, group.block_size)
+            for index, group in enumerate(self.kv_cache_groups)
+            if group.prefix_cacheable
+            and isinstance(params := group.manager_config.params, SlidingWindowManager.Params)
+            and group.block_size * (self.dcp_size if group.dcp_sharded else 1)
+            < alignment
+            <= params.extra_retained_tokens
+        )
         return (alignment, retained) if retained else (0, ())
 
     @cached_property

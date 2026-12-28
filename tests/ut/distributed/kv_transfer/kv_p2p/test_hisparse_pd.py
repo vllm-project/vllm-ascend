@@ -761,7 +761,6 @@ def test_memfabric_accepts_packed_c8_window_as_extra_transfer_group(dtype):
 @pytest.mark.parametrize("dtype,scale_dtype", [(torch.float8_e4m3fn, torch.float32), (torch.int8, torch.float16)])
 def test_pull_c8_pages_preserves_shared_slab_padding(indexer, pages, dtype, scale_dtype):
     thread, remote = pull_layout()
-    thread.kv_cache_config.kv_cache_groups[0].host_resident = False
     thread.layer_names = ["layer"]
     tokens = 128
     width = 128 + scale_dtype.itemsize if indexer else C8_ROW_BYTES
@@ -797,6 +796,12 @@ def test_pull_c8_pages_preserves_shared_slab_padding(indexer, pages, dtype, scal
             cache_sparse_sfa_c8=True,
         )
         destination = (cache.view(4, tokens, 1, width),)
+    layer = (
+        FullAttentionManager.layer_config(spec)
+        if indexer
+        else SlidingWindowManager.layer_config(spec, sliding_window=tokens)
+    )
+    thread.kv_cache_config.kv_cache_groups = [KVCacheGroup.from_layers({"layer": layer})]
     thread.kv_cache_specs = [spec]
     thread.kv_caches_base_addr = [[part.data_ptr() for part in destination]]
     thread.block_strides = [[part.stride(0) * part.element_size() for part in destination]]

@@ -278,13 +278,15 @@ def _is_compressed_indexer(spec: KVCacheSpec) -> bool:
     )
 
 
-def _physical_indexer_pages(
-    page_ids: np.ndarray, pages_per_block: int, manager_strides: Sequence[int], page_bytes: int
-) -> np.ndarray:
-    """Map expanded C8 kernel IDs across gaps between Decode manager blocks."""
+def _indexer_page_stride(pages_per_block: int, manager_strides: Sequence[int], page_bytes: int) -> int:
     stride, remainder = divmod(manager_strides[0], page_bytes)
     if remainder or stride < pages_per_block or any(s != manager_strides[0] for s in manager_strides):
         raise ValueError("HiSparse Indexer manager page does not contain whole K/scale pages")
+    return stride
+
+
+def _physical_indexer_pages(page_ids: np.ndarray, pages_per_block: int, stride: int) -> np.ndarray:
+    """Map expanded C8 kernel IDs across gaps between Decode manager blocks."""
     return page_ids // pages_per_block * stride + page_ids % pages_per_block
 
 
@@ -430,13 +432,10 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
                 if sizes != remote_metadata.block_lens[remote_index]:
                     raise ValueError("HiSparse Pull Indexer component sizes differ between P and D")
                 page_bytes = sum(sizes)
+                pages_per_block = self.block_size_scales[local_index][0]
+                stride = _indexer_page_stride(pages_per_block, self.block_strides[local_index], page_bytes)
                 for _, local_ids, remote_ids in entries:
-                    pages = _physical_indexer_pages(
-                        as_uint64_transfer_array(local_ids),
-                        self.block_size_scales[local_index][0],
-                        self.block_strides[local_index],
-                        page_bytes,
-                    )
+                    pages = _physical_indexer_pages(as_uint64_transfer_array(local_ids), pages_per_block, stride)
                     remote_pages = as_uint64_transfer_array(remote_ids)
                     for base, remote_base, remote_stride, size in zip(
                         self.kv_caches_base_addr[local_index],
@@ -1128,13 +1127,11 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
         destination_regions = component_regions(pp, remote_index, remote_bases)
         remote_scale = pp.block_size_scales[remote_index][0]
         if remote_scale > 1:
-            manager_strides = tuple(region.block_stride_bytes for region in destination_regions)
+            stride = _indexer_page_stride(remote_scale, pp.block_strides[remote_index], packed_block_bytes)
             requests = tuple(
                 replace(
                     req,
-                    remote_block_ids=_physical_indexer_pages(
-                        req.remote_block_ids, remote_scale, manager_strides, packed_block_bytes
-                    ),
+                    remote_block_ids=_physical_indexer_pages(req.remote_block_ids, remote_scale, stride),
                 )
                 for req in requests
             )

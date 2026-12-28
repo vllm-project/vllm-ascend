@@ -43,6 +43,11 @@ HISPARSE_PAGE_TYPES = (HiSparsePageSpec,)
 _HISPARSE_PAGE_SUFFIXES = (HISPARSE_DEVICE_SUFFIX, HISPARSE_HOT_SUFFIX)
 
 
+def get_hisparse_prefix_alignment(groups: Sequence[KVCacheGroup], dcp_size: int) -> int:
+    sizes = (g.block_size * (dcp_size if g.dcp_sharded else 1) for g in groups if g.prefix_cacheable)
+    return math.lcm(*sizes)
+
+
 def _split_recurrent_bucket(names: Sequence[str], page_bytes: int, target_bytes: int) -> Iterator[list[str]]:
     max_layers = max(1, target_bytes // page_bytes)
     num_groups = cdiv(len(names), max_layers)
@@ -208,8 +213,7 @@ class Glm54HiSparseLayout(HiSparseLayout):
         ):
             return 0
         dcp = vllm_config.parallel_config.decode_context_parallel_size
-        sizes = (g.block_size * (dcp if g.dcp_sharded else 1) for g in groups if g.prefix_cacheable)
-        return math.lcm(*sizes)
+        return get_hisparse_prefix_alignment(groups, dcp)
 
     def adapt_window_retention(
         self, vllm_config: VllmConfig, groups: list[KVCacheGroup], window_group_ids: list[int]
