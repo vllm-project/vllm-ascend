@@ -5,6 +5,7 @@
 import torch
 import torch_npu
 from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.triton_utils import tl, triton
 
 from vllm_ascend.device.device_config import get_npu_cube_core_num, is_28_cube_core_device
 from vllm_ascend.models.deepseek_v41.input_projections import (
@@ -15,6 +16,39 @@ from vllm_ascend.models.deepseek_v41.input_projections import (
     e8m0_bytes,
 )
 from vllm_ascend.third_party.flashinfer import load_flashinfer_mla_3op
+
+
+@triton.jit
+def _zero_tail_rows_kernel(
+    out_ptr,
+    cu_q_ptr,
+    num_reqs,
+    total_rows,
+    row_elems,
+    BLOCK_ELEMS: tl.constexpr,
+):
+    last = tl.load(cu_q_ptr + num_reqs)
+    if last >= total_rows:
+        return
+    pid = tl.program_id(0)
+    n_progs = tl.num_programs(0)
+    tail_rows = total_rows - last
+    blocks_per_row = tl.cdiv(row_elems, BLOCK_ELEMS)
+    total_blocks = tail_rows * blocks_per_row
+    offs = tl.arange(0, BLOCK_ELEMS)
+    zeros = tl.zeros((BLOCK_ELEMS,), dtype=tl.bfloat16)
+    for b in range(pid, total_blocks, n_progs):
+        r = last + b // blocks_per_row
+        c0 = (b % blocks_per_row) * BLOCK_ELEMS
+        cols = c0 + offs
+        mask = cols < row_elems
+        tl.store(out_ptr + r * row_elems + cols, zeros, mask=mask)
+
+
+def _zero_tail_rows(out: torch.Tensor, cu_seqlens_q: torch.Tensor, num_reqs: int) -> None:
+    total_rows = out.shape[0]
+    row_elems = out.numel() // total_rows
+    _zero_tail_rows_kernel[(28,)](out, cu_seqlens_q, num_reqs, total_rows, row_elems, BLOCK_ELEMS=4096)
 
 
 def should_use_flashinfer_mla_3op(cube_core_num: int | None = None) -> bool:
@@ -234,6 +268,8 @@ def sparse_attention(impl, attn, q, metadata, swa_cache, long_cache, selected, l
         backend="catlass_dsl",
         return_softmax_lse=False,
     )
+    if draft or not swa.num_prefills:
+        _zero_tail_rows(attn_out, cu_seqlens_q, num_reqs)
     return attn_out
 
 
