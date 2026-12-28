@@ -54,6 +54,15 @@ _HIXL_INIT_OPTIONS = {"BufferPool": "0:0"}
 _ExpertMetadata = dict[tuple[int, int], tuple[tuple[int, ...], int]]
 
 
+def is_host_pin_allocation_error(error: RuntimeError | MemoryError) -> bool:
+    """Only fall back for host allocation failures, not unrelated device errors."""
+    if isinstance(error, (MemoryError, torch.OutOfMemoryError)):
+        return True
+    # Some CANN versions report ACL_ERROR_RT_MEMORY_ALLOCATION as a plain RuntimeError.
+    message = str(error).lower()
+    return "207001" in message or "out of memory" in message or "cannot allocate memory" in message
+
+
 @dataclass(frozen=True)
 class _HixlTransferTiming:
     launch_ms: float
@@ -293,6 +302,7 @@ class AscendGlooEplbCommunicator(_LayoutReceiveBuffers, TorchDistGlooStagedEplbC
         # The async worker hands its own stream over through set_stream().
         self._stream: torch.Stream | None = None
         self._pinned_staging_buffers: dict[tuple[torch.dtype, tuple[int, ...]], list[torch.Tensor]] = {}
+        self._staging_pin_oom: bool = False
         # Keyed by the identity of the buffer tensors add_recv() receives, and
         # holding those buffers so no later allocation can reuse an identity.
         self._buffer_cast_specs, self._retained_buffers = _map_buffer_cast_specs(
@@ -311,7 +321,21 @@ class AscendGlooEplbCommunicator(_LayoutReceiveBuffers, TorchDistGlooStagedEplbC
         buffer_index = buffer_indices.get(key, 0)
         buffers = self._pinned_staging_buffers.setdefault(key, [])
         if buffer_index == len(buffers):
-            buffers.append(torch.empty_like(tensor, device="cpu", pin_memory=True))
+            if self._staging_pin_oom:
+                buffers.append(torch.empty_like(tensor, device="cpu", pin_memory=False))
+            else:
+                try:
+                    buffers.append(torch.empty_like(tensor, device="cpu", pin_memory=True))
+                except (RuntimeError, MemoryError) as exc:
+                    if not is_host_pin_allocation_error(exc):
+                        raise
+                    self._staging_pin_oom = True
+                    logger.warning(
+                        "EPLB Gloo staging failed to pin %s (%s); falling back to unpinned CPU buffers.",
+                        tuple(tensor.shape),
+                        exc,
+                    )
+                    buffers.append(torch.empty_like(tensor, device="cpu", pin_memory=False))
         buffer_indices[key] = buffer_index + 1
         return buffers[buffer_index]
 
@@ -328,7 +352,11 @@ class AscendGlooEplbCommunicator(_LayoutReceiveBuffers, TorchDistGlooStagedEplbC
                 for operation, tensor, peer_rank in self._ops:
                     cpu_tensor = self._acquire_staging_buffer(tensor, buffer_indices)
                     if operation == "send":
-                        cpu_tensor.copy_(tensor, non_blocking=True)
+                        if cpu_tensor.is_pinned():
+                            cpu_tensor.copy_(tensor, non_blocking=True)
+                        else:
+                            with gpu_sync_allowed():
+                                cpu_tensor.copy_(tensor, non_blocking=False)
                         p2p_ops.append(
                             P2POp(
                                 dist.isend,
@@ -359,6 +387,7 @@ class AscendGlooEplbCommunicator(_LayoutReceiveBuffers, TorchDistGlooStagedEplbC
 
         with stream if stream is not None else contextlib.nullcontext():
             for dst_tensor, src_tensor in recv_staging:
+                non_blocking = not src_tensor.is_cpu or bool(src_tensor.is_pinned())
                 if is_internal_npu_format(dst_tensor):
                     # Ascend950 cannot copy CPU tensors directly into internal
                     # storage, so stage on device and convert there. The
@@ -367,12 +396,23 @@ class AscendGlooEplbCommunicator(_LayoutReceiveBuffers, TorchDistGlooStagedEplbC
                     # parameters, and copy_ refuses mismatched descriptions.
                     # TODO: Remove this workaround once copy_ supports H2D
                     # copies into NZ storage on Ascend950.
+                    if non_blocking:
+                        device_src = src_tensor.to(dst_tensor.device, non_blocking=True)
+                    else:
+                        with gpu_sync_allowed():
+                            device_src = src_tensor.to(dst_tensor.device, non_blocking=False)
                     src_tensor = torch_npu.npu_format_cast(
-                        src_tensor.to(dst_tensor.device, non_blocking=True),
+                        device_src,
                         ACL_FORMAT_FRACTAL_NZ,
                         **self._destination_cast_kwargs(dst_tensor),
                     )
-                dst_tensor.copy_(src_tensor, non_blocking=True)
+                    # The converted source is now on device.
+                    non_blocking = True
+                if non_blocking:
+                    dst_tensor.copy_(src_tensor, non_blocking=True)
+                else:
+                    with gpu_sync_allowed():
+                        dst_tensor.copy_(src_tensor, non_blocking=False)
 
     def _destination_cast_kwargs(self, dst_tensor: torch.Tensor) -> dict[str, Any]:
         """Return how to rebuild an NZ source for one receive destination."""

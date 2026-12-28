@@ -690,7 +690,7 @@ def test_async_worker_logs_cycle_statistics_after_consumption(monkeypatch, rank,
     monkeypatch.setattr(patch_eplb._async_worker, "transfer_layer", transfer_layer)
     monkeypatch.setattr(torch.distributed, "all_reduce", lambda flag, **_kwargs: flag.mul_(2))
     # Exercise replacement of all host maps without requiring pinned-memory support.
-    monkeypatch.setattr(patch_eplb, "_pin_host_map", lambda tensor: tensor.clone())
+    monkeypatch.setattr(patch_eplb, "_pin_host_map", lambda _model_state, tensor: tensor.clone())
 
     def original_worker(state, stream, is_profile=False):
         raise AssertionError("Ascend state must use the patched worker")
@@ -1261,3 +1261,89 @@ def test_static_weight_loading_patches_filter_mapping_and_loader():
         loader_utils.initialize_model = saved_utils_init
         base_loader.initialize_model = saved_base_init
         ACTIVE_STATIC_CONTROLLER.reset(ctrl_token)
+
+
+@pytest.mark.parametrize(
+    "pin_error",
+    [
+        MemoryError("pinned host pool exhausted"),
+        RuntimeError("ACL_ERROR_RT_MEMORY_ALLOCATION (207001)"),
+    ],
+)
+def test_prepare_commit_maps_falls_back_to_unpinned_on_pin_oom(monkeypatch, pin_error):
+    monkeypatch.setattr(patch_eplb, "PIN_MEMORY", True)
+    pin_attempts = 0
+
+    def fake_pin_memory(self):
+        nonlocal pin_attempts
+        pin_attempts += 1
+        if pin_attempts == 1:
+            raise pin_error
+        return self.clone()
+
+    monkeypatch.setattr(torch.Tensor, "pin_memory", fake_pin_memory)
+    monkeypatch.setattr(
+        patch_eplb._eplb_state,
+        "compute_logical_maps",
+        lambda physical_map, _num_logical: (
+            torch.zeros((physical_map.shape[0], 2, 1), dtype=torch.int32),
+            torch.ones((physical_map.shape[0], 2), dtype=torch.int32),
+        ),
+    )
+    physical_map = torch.tensor([[0, 1]], dtype=torch.int32)
+    model_a = SimpleNamespace(
+        model_name="model_a",
+        logical_to_physical_map=torch.empty((1, 2, 2), dtype=torch.int32),
+    )
+    model_b = SimpleNamespace(
+        model_name="model_b",
+        logical_to_physical_map=torch.empty((1, 2, 2), dtype=torch.int32),
+    )
+
+    phys, logical, count = patch_eplb._prepare_commit_maps(model_a, physical_map)
+    assert phys is physical_map
+    assert logical.shape == (1, 2, 2)
+    assert count.shape == (1, 2)
+    assert model_a._host_map_pin_oom is True
+    # The first failure latches per model so the other two maps and the next call skip pin_memory().
+    assert pin_attempts == 1
+
+    patch_eplb._prepare_commit_maps(model_a, physical_map)
+    assert pin_attempts == 1
+
+    # Another model in the same worker still pins normally.
+    patch_eplb._prepare_commit_maps(model_b, physical_map)
+    assert pin_attempts == 4
+
+
+def test_pin_host_map_reraises_non_oom_error(monkeypatch):
+    monkeypatch.setattr(patch_eplb, "PIN_MEMORY", True)
+    monkeypatch.setattr(
+        torch.Tensor,
+        "pin_memory",
+        lambda _self: (_ for _ in ()).throw(RuntimeError("unexpected acl error")),
+    )
+    model_state = SimpleNamespace(model_name="model")
+
+    with pytest.raises(RuntimeError, match="unexpected acl error"):
+        patch_eplb._pin_host_map(model_state, torch.tensor([0, 1], dtype=torch.int32))
+    assert not getattr(model_state, "_host_map_pin_oom", False)
+
+
+@pytest.mark.parametrize(
+    ("is_cpu", "is_pinned", "expected_non_blocking"),
+    [
+        (True, True, True),
+        (True, False, False),
+        (False, False, True),
+    ],
+)
+def test_copy_host_map_gates_non_blocking_on_pin_state(is_cpu, is_pinned, expected_non_blocking):
+    src = MagicMock()
+    src.is_cpu = is_cpu
+    src.is_pinned.return_value = is_pinned
+    dst = MagicMock()
+
+    patch_eplb._copy_host_map(src, dst)
+
+    dst.copy_.assert_called_once_with(src, non_blocking=expected_non_blocking)

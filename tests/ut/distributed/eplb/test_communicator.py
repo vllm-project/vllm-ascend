@@ -432,3 +432,100 @@ def test_layers_whose_views_only_differ_in_npu_storage_format_get_their_own_buff
 
     assert communicator.expert_buffer_for_layer(0) is nz
     assert communicator.expert_buffer_for_layer(1) is own
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (MemoryError("host allocation failed"), True),
+        (torch.OutOfMemoryError("pinned host OOM"), True),
+        (RuntimeError("ACL_ERROR_RT_MEMORY_ALLOCATION (207001)"), True),
+        (RuntimeError("Out of memory while pinning"), True),
+        (RuntimeError("Cannot allocate memory"), True),
+        (RuntimeError("invalid stream handle"), False),
+    ],
+)
+def test_is_host_pin_allocation_error(error, expected):
+    assert eplb_communicator.is_host_pin_allocation_error(error) is expected
+
+
+def test_staging_buffer_falls_back_to_unpinned_on_pin_oom(communicator, monkeypatch):
+    fallback_buffers = [object(), object()]
+    calls: list[bool] = []
+
+    def fake_empty_like(_tensor, *, device, pin_memory):
+        assert device == "cpu"
+        calls.append(pin_memory)
+        if pin_memory:
+            raise RuntimeError("ACL_ERROR_RT_MEMORY_ALLOCATION: 207001")
+        return fallback_buffers[len(calls) - 2]
+
+    monkeypatch.setattr(torch, "empty_like", fake_empty_like)
+    tensor = torch.zeros((2, 3), dtype=torch.float32)
+
+    transfer_indices: dict[tuple[torch.dtype, tuple[int, ...]], int] = {}
+    first = communicator._acquire_staging_buffer(tensor, transfer_indices)
+    second = communicator._acquire_staging_buffer(tensor, transfer_indices)
+
+    assert first is fallback_buffers[0]
+    assert second is fallback_buffers[1]
+    # First slot attempts pinned then falls back; second slot skips pin_memory=True via sticky latch.
+    assert calls == [True, False, False]
+
+
+def test_staging_buffer_reraises_non_oom_pin_error(communicator, monkeypatch):
+    def fake_empty_like(_tensor, *, device, pin_memory):
+        raise RuntimeError("unexpected device failure")
+
+    monkeypatch.setattr(torch, "empty_like", fake_empty_like)
+    tensor = torch.zeros((2, 3), dtype=torch.float32)
+
+    with pytest.raises(RuntimeError, match="unexpected device failure"):
+        communicator._acquire_staging_buffer(tensor, {})
+    assert communicator._staging_pin_oom is False
+
+
+@pytest.mark.parametrize("npu_format", [ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ])
+def test_execute_uses_blocking_copies_for_unpinned_staging_buffers(communicator, monkeypatch, npu_format):
+    send_tensor = MagicMock()
+    recv_tensor = MagicMock()
+    recv_tensor.device.type = "npu"
+    send_staging = MagicMock()
+    send_staging.is_cpu = True
+    send_staging.is_pinned.return_value = False
+    recv_staging = MagicMock()
+    recv_staging.is_cpu = True
+    recv_staging.is_pinned.return_value = False
+    nz_tensor = MagicMock()
+
+    communicator.add_send([send_tensor], dst_rank=1, expert_id=3)
+    communicator.add_recv([recv_tensor], src_rank=0, expert_id=3)
+    monkeypatch.setattr(
+        communicator,
+        "_acquire_staging_buffer",
+        MagicMock(side_effect=[send_staging, recv_staging]),
+    )
+    monkeypatch.setattr(
+        "vllm_ascend.distributed.eplb.eplb_communicator.P2POp",
+        lambda *_args, **_kwargs: object(),
+    )
+    monkeypatch.setattr(
+        "vllm_ascend.distributed.eplb.eplb_communicator.batch_isend_irecv",
+        lambda _ops: [],
+    )
+    monkeypatch.setattr(torch.accelerator, "current_stream", MagicMock())
+    monkeypatch.setattr(torch_npu, "get_npu_format", MagicMock(return_value=npu_format), raising=False)
+    format_cast = MagicMock(return_value=nz_tensor)
+    monkeypatch.setattr(torch_npu, "npu_format_cast", format_cast)
+
+    communicator.execute()
+
+    send_staging.copy_.assert_called_once_with(send_tensor, non_blocking=False)
+    if npu_format == ACL_FORMAT_FRACTAL_NZ:
+        recv_staging.to.assert_called_once_with(recv_tensor.device, non_blocking=False)
+        format_cast.assert_called_once_with(recv_staging.to.return_value, ACL_FORMAT_FRACTAL_NZ)
+        recv_tensor.copy_.assert_called_once_with(nz_tensor, non_blocking=True)
+    else:
+        recv_staging.to.assert_not_called()
+        format_cast.assert_not_called()
+        recv_tensor.copy_.assert_called_once_with(recv_staging, non_blocking=False)
