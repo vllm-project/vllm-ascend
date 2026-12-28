@@ -154,9 +154,6 @@ def _run_union_gbsa(
             raise ValueError("Quantized Union GBSA requires matching Q/K/V dtypes")
         if output.shape != (*query.shape[:-1], head_dim) or output.dtype not in (torch.bfloat16, torch.float16):
             raise ValueError("Quantized Union GBSA requires FP16/BF16 output with logical head dimension")
-        if scales.is_c4:
-            # A zero-count schedule would make MXFP4 skip non-empty attention.
-            metadata = None
         quant_args = dict(
             q_dequant_scale=q_scale,
             k_dequant_scale=scales.k,

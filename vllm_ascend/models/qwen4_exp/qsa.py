@@ -1661,11 +1661,8 @@ def _resolve_union_config(
             return None
         if index and _compact_qsa_width(member) - 3 != candidate_slots:
             return None
-        kv_format = layer_kv_format(member)
-        if kv_format is QSAKVCacheFormat.MXFP4_C4:
-            return None
         kv_heads, layout = resolve_qsa_kv_layout(cache[0])
-        _, mode = kv_format.gbsa_metadata
+        _, mode = layer_kv_format(member).gbsa_metadata
         layer_gbsa_metadata_config = (member.num_heads, kv_heads, member.head_dim, layout, mode)
         if gbsa_metadata_config is not None and gbsa_metadata_config != layer_gbsa_metadata_config:
             return None
@@ -1823,14 +1820,10 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
             return
 
         # build() only plans quantized Union batches for a dedicated KV producer.
-        # MXFP4 uses the count range in metadata to skip an entirely empty layer.
-        share_schedule = request_plan.union_batches and not isinstance(
-            getattr(self, "kv_cache_spec", None), QSAMXFP4Spec
-        )
-        config = getattr(self, "_union_config", None) if share_schedule else None
+        config = getattr(self, "_union_config", None) if request_plan.union_batches else None
         if config is None:
             candidate_slots = _compact_qsa_width(layer) - 3
-            if share_schedule:
+            if request_plan.union_batches:
                 config = _resolve_union_config(context, layer_names, candidate_slots)
                 self._union_config = config
         if config is not None:
