@@ -206,7 +206,7 @@ def test_draft_tp_prefetch_skips_tp1_and_bounds_local_shard(monkeypatch):
     )
     gate = SimpleNamespace(weight=weight, quant_method=Mock(spec=qwen3_dflash.UnquantizedLinearMethod))
     layer = SimpleNamespace(self_attn=SimpleNamespace(o_proj=proj), mlp=SimpleNamespace(gate_up_proj=gate))
-    model = SimpleNamespace(layers=[layer])
+    model = SimpleNamespace(layers=[SimpleNamespace(), layer])
     qwen3_dflash._install_tp_prefetch(model, 2048)
     proj.tp_size = 4
     qwen3_dflash._install_tp_prefetch(model, 0)
@@ -242,6 +242,9 @@ def test_draft_tp_prefetch_brackets_projection(monkeypatch):
     x = torch.ones(1, 16)
     assert torch.equal(proj(x), x + 1)
     assert events == [("start", current), ("read", gate.weight, x, 512, 0), ("reduce",), ("join", side)]
+    events.clear()
+    assert torch.equal(proj(x=x), x + 1)
+    assert events == [("reduce",)]
     for handle in handles:
         handle.remove()
     events.clear()

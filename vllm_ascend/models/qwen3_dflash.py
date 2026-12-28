@@ -19,15 +19,17 @@ def _install_tp_prefetch(model: DFlashQwen3Model, limit: int) -> None:
         return
     if get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.STANDARD:
         return
-    if not hasattr(torch_npu, "npu_prefetch"):
+    if not hasattr(torch_npu, "npu_prefetch") or not hasattr(getattr(torch, "npu", None), "Stream"):
         return
 
     stream = None
     handles = []
     for layer in model.layers:
-        proj = layer.self_attn.o_proj
-        gate = layer.mlp.gate_up_proj
-        if proj.tp_size <= 1 or not proj.reduce_results or not isinstance(gate.quant_method, UnquantizedLinearMethod):
+        proj = getattr(getattr(layer, "self_attn", None), "o_proj", None)
+        gate = getattr(getattr(layer, "mlp", None), "gate_up_proj", None)
+        if getattr(proj, "tp_size", 1) <= 1 or not getattr(proj, "reduce_results", False):
+            continue
+        if not isinstance(getattr(gate, "quant_method", None), UnquantizedLinearMethod):
             continue
         weight = gate.weight
         if weight.dtype != torch.bfloat16 or weight.device.type != "npu" or not weight.is_contiguous():
@@ -44,11 +46,15 @@ def _install_tp_prefetch(model: DFlashQwen3Model, limit: int) -> None:
 
 def _bind_prefetch(proj, gate, stream, size):
     def start(module, inputs):
+        if not inputs:
+            return
         stream.wait_stream(torch.npu.current_stream())
         with torch.npu.stream(stream):
             torch_npu.npu_prefetch(gate.weight, inputs[0], size, 0)
 
     def join(module, inputs, output):
+        if not inputs:
+            return
         # Rejoin before the MLP consumes the weight, including in graph
         # capture. The reduction stays on its original execution path.
         torch.npu.current_stream().wait_stream(stream)
@@ -59,7 +65,13 @@ def _bind_prefetch(proj, gate, stream, size):
 class AscendDFlashQwen3ForCausalLM(DFlashQwen3ForCausalLM):
     def post_process(self, vllm_config: VllmConfig) -> None:
         """Set up optional draft TP prefetch and align shared weights for QuaRot."""
-        if isinstance(self.model, DFlashQwen3Model) and not getattr(vllm_config, "lora_config", None):
+        # Standalone loaders may run post_process before the Ascend
+        # singleton exists. Only request the parsed value for an opt-in.
+        if (
+            isinstance(self.model, DFlashQwen3Model)
+            and "draft_tp_prefetch_bytes" in (getattr(vllm_config, "additional_config", None) or {})
+            and not getattr(vllm_config, "lora_config", None)
+        ):
             _install_tp_prefetch(self.model, get_ascend_config().draft_tp_prefetch_bytes)
         if get_rotation_path(vllm_config) is None:
             return
