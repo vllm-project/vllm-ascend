@@ -1,0 +1,4 @@
+pr: 29090
+entries:
+  - category: performance
+    text: GLM MLA DSpark can now overlap KV length transfer with draft preparation during eager decode and full graph replay on the Ascend FIA path without context parallelism. This reduces host waiting during decode.
