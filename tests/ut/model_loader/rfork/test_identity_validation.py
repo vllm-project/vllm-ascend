@@ -224,7 +224,6 @@ def _planner_identity():
 def _ascend_config(**overrides):
     values = {
         "weight_nz_mode": 1,
-        "enable_kv_nz": False,
         "enable_transpose_kv_cache_by_block": True,
         "enable_fused_mc2": 0,
         "enable_mlapo": True,
@@ -506,10 +505,7 @@ def test_runtime_sizing_does_not_partition_weight_seeds(identity_module):
 
 
 def test_kv_cache_layout_does_not_partition_weight_seeds(identity_module, monkeypatch):
-    changes = (
-        ("enable_kv_nz", True),
-        ("enable_transpose_kv_cache_by_block", False),
-    )
+    changes = (("enable_transpose_kv_cache_by_block", False),)
     for field, changed_value in changes:
         monkeypatch.setattr(identity_module, "get_ascend_config", lambda: _ascend_config())
         base = _fingerprint(identity_module)
