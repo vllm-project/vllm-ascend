@@ -57,6 +57,9 @@ The following table lists additional configuration options available in vLLM Asc
 | `enable_cpu_binding`                | bool | `True`  | Enables Ascend-native CPU binding on ARM servers. Set to `False` to disable. See [CPU Binding](../feature_guide/cpu_binding.md). |
 | `pa_shape_list`                     | list | `[]`    | The custom shape list of page attention ops.                                                              |
 | `enable_kv_nz`                      | bool | `False` | Whether to enable KV cache NZ layout. This option only takes effect on models using MLA (e.g., DeepSeek).                                      |
+| `gdn_replay_length` | int | `0` | Set the number of decode steps between state writebacks for experimental [GDN replay](#gdn-replay-for-qwen4-decode) to `4`, `8`, `16` or `32`. `0` disables replay. |
+| `gdn_replay_backend` | str | `"ascendc"` | Select the replay backend, `"ascendc"` or `"triton"`. |
+| `gdn_replay_compact_k` | bool | `False` | Store BF16 keys and FP32 inverse norms to reduce replay memory use. Requires Ascend C, `gdn_replay_length` of `4` or `16`, and eight value heads per TP rank. |
 | `kv_pool_range_debug`               | bool | `False` | Emit JSON audit logs for KV pool whole-key operations, per-layer ranges, and commits. Use instead of the legacy `VLLM_ASCEND_KVPOOL_RANGE_DEBUG` environment variable; keep disabled during normal operation to avoid per-layer logging overhead. |
 | `mc2_comm_alg`                      | str  | `""`    | Set dispatch/combine op's `comm_alg` param, only supports `""/"fullmesh"/"hierarchy"/"fullmesh_v2"`. `"hierarchy"` is supported by A2/A3/A5, and `"fullmesh_v2"` is only supported by A3 now. For `"hierarchy"`, keep fused MC2 disabled (the default). |
 | `enable_prefill_mc2`                | bool | `False` | Whether to reserve mc2_token_capacity for prefill batches. When enabled, `max_num_batched_tokens` is used to calculate the mc2_token_capacity instead of the decode-only capacity. In this scenario, the recommended maximum value of `max_num_batched_tokens` is `tp_size * 512`. This is a temporary switch; once MC2 operators are complete for all scenarios, this switch will be removed and MC2 will be enabled by default. |
@@ -588,6 +591,14 @@ Omitting `quant_dtype` selects MXFP8 on 950DT Products:
     }
 }
 ```
+
+## GDN replay for Qwen4 decode
+
+**Replay is experimental and disabled by default.** Greedy decoding with replay can produce different tokens from native decoding on Qwen4 with TP=4. Remove all three replay options to restore native decoding.
+
+Replay requires BF16 activations and key and value head dimensions of 128. The TP size must divide the key head count, and the key head count must divide the value head count. Set PP, PCP and DCP to 1. The supported `--mamba-ssm-cache-dtype` values are `auto`, `bfloat16` and `float32`.
+
+Use `--no-enable-prefix-caching` and leave speculative decoding, `--use-replayssm`, KV transfer and stochastic rounding disabled. Ascend 310P does not support replay. The Ascend C backend is unavailable on Ascend 950.
 
 ## GDN internal prefill checkpoints
 

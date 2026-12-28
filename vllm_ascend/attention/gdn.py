@@ -548,6 +548,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             self.conv_kernel_size,
             self.num_spec,
         )
+        if length := getattr(self, "gdn_replay_length", 0):
+            compact = self.vllm_config.additional_config.get("gdn_replay_compact_k", False)
+            return (*shapes, (self.num_v_heads // self.tp_size, 40 + (192 if compact else 256) * length))
         if getattr(self, "use_gdn_recoverssm", False):
             return (
                 *shapes,
@@ -557,7 +560,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
 
     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
         dtypes = GatedDeltaNetAttention.get_state_dtype(self)
-        return (*dtypes, torch.float32) if getattr(self, "use_gdn_recoverssm", False) else dtypes
+        if getattr(self, "gdn_replay_length", 0) or getattr(self, "use_gdn_recoverssm", False):
+            return (*dtypes, torch.float32)
+        return dtypes
 
     def _warmup_prefill_kernels(self, qkv_or_qkvz: torch.Tensor, v_dim: int) -> None:
         return
@@ -813,6 +818,18 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         use_tilelang = use_recoverssm and uses_tilelang_gdn_recovery(getattr(self, "vllm_config", None))
         use_upstream_recurrent = has_spec_decode and attn_metadata.spec_decode_metadata.use_upstream_recurrent
         recurrent_dt_bias = getattr(self, "_recurrent_dt_bias_fp32", self.dt_bias)
+        replay = getattr(self, "gdn_replay_length", 0)
+        decode_op = recurrent_gated_delta_rule
+        if replay:
+            from vllm_ascend.ops.triton.gdn.replay import replay_decode, reset_replay
+
+            backend = self.vllm_config.additional_config.get("gdn_replay_backend", "ascendc")
+            if backend == "ascendc":
+                from vllm_ascend.ops.gdn_replay import ascendc_decode
+
+                decode_op = ascendc_decode
+            else:
+                decode_op = replay_decode
         fuse_recurrent = (
             # The upstream fallback consumes preprocessed gate/beta and Q/K.
             not use_upstream_recurrent
@@ -1043,6 +1060,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 "A_log": self.A_log,
                 "dt_bias": recurrent_dt_bias,
             }
+        if replay:
+            recurrent_fusion_kwargs["history"] = self_kv_cache[2]
         has_non_spec_tokens = attn_metadata.num_prefills > 0 or attn_metadata.num_decodes > 0
         is_mixed_batch = has_spec_decode and has_non_spec_tokens
 
@@ -1179,7 +1198,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             if not fuse_recurrent:
                 query_decode = l2norm_fwd(query_decode.contiguous())
                 key_decode = l2norm_fwd(key_decode.contiguous())
-            core_attn_out_decode = recurrent_gated_delta_rule(
+            if replay and backend == "ascendc":
+                recurrent_fusion_kwargs["reset_indices"] = attn_metadata.prefill_state_indices
+            core_attn_out_decode = decode_op(
                 query_decode.squeeze(0),
                 key_decode.squeeze(0),
                 value_decode.squeeze(0),
@@ -1205,6 +1226,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             assert prefill_query_start_loc is not None
             assert prefill_state_indices is not None
             assert prefill_has_initial_state is not None
+            if replay and not (split_non_spec and backend == "ascendc"):
+                # Native prefill replaces the checkpoint, including on recomputation.
+                # Invalidate records without touching other requests in a mixed batch.
+                reset_replay(self_kv_cache[2], prefill_state_indices)
             assert a_non_spec is not None
             assert b_non_spec is not None
             if split_non_spec:
@@ -1367,7 +1392,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             if not fuse_recurrent:
                 query_non_spec = l2norm_fwd(query_non_spec)
                 key_non_spec = l2norm_fwd(key_non_spec)
-            core_attn_out_non_spec = recurrent_gated_delta_rule(
+            core_attn_out_non_spec = decode_op(
                 query_non_spec.squeeze(0),
                 key_non_spec.squeeze(0),
                 value_non_spec.squeeze(0),
