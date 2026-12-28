@@ -311,8 +311,407 @@ def _make_chunked_verify_jit() -> Any:
     return gdn_recoverssm_verify_chunked
 
 
+
+_REPLAY_ROW_ALIGN = 264  # 264 * 4 = 1056 B (32B aligned, >= REPLAY_DIM=257)
+
+
+def _can_use_simd_verify(key: ChunkedVerifyKey) -> bool:
+    ratio = key.hv // key.hk
+    return (
+        ratio == 2
+        and key.window >= 2
+        and key.window <= _PROBE_CAPACITY
+        and key.al_dtype == "float32"
+        and key.bias_dtype == "bfloat16"
+        and key.al_strides == (1,)
+        and key.bias_strides == (1,)
+        and key.ga_strides[1] == 1
+        and key.gb_strides[1] == 1
+        and key.vs_strides[1] == HEAD_DIM
+        and key.vs_strides[2] == 1
+        and key.out_strides[1] == HEAD_DIM
+        and key.out_strides[2] == 1
+        and key.rs_strides[2] == REPLAY_DIM
+        and key.rs_strides[3] == 1
+        and key.off_strides == (1,)
+        and key.ids_strides == (1,)
+    )
+
+
+def _make_simd_chunked_verify_jit() -> Any:
+    import tilelang
+    import tilelang.ascend.language as T
+
+    @tilelang.jit(
+        target="ascend",
+        execution_backend="tvm_ffi",
+    )
+    def gdn_recoverssm_verify_chunked_simd(
+        A, G, B, Bias, Q, K, V, S, R, Off, PageIds, Out,
+        rows: T.int32, pages: T.int32, *, key: ChunkedVerifyKey,
+    ):
+        ss_strides = key.ss_strides
+        hk = key.hk
+        hv = key.hv
+        ratio = hv // hk
+        height = ratio * HEAD_DIM
+        L = key.window
+        blocks = key.cube_block_cap
+        normalize = key.normalize
+        scale = key.scale
+        sp_beta = key.sp_beta
+
+        nt = T.dynamic("nt")
+        ns = T.dynamic("ns")
+        noff = T.dynamic("noff")
+        nids = T.dynamic("nids")
+        q_row_stride = T.dynamic("q_row_stride")
+        k_row_stride = T.dynamic("k_row_stride")
+        v_row_stride = T.dynamic("v_row_stride")
+        out_row_stride = T.dynamic("out_row_stride")
+        g_row_stride = T.dynamic("g_row_stride")
+        b_row_stride = T.dynamic("b_row_stride")
+        r_page_stride = T.dynamic("r_page_stride")
+        r_head_stride = T.dynamic("r_head_stride")
+
+        A: T.Tensor((hv,), "float32")  # type: ignore[no-redef]
+        G: T.StridedTensor((nt, hv), (g_row_stride, 1), "bfloat16")  # type: ignore[no-redef]
+        B: T.StridedTensor((nt, hv), (b_row_stride, 1), "bfloat16")  # type: ignore[no-redef]
+        Bias: T.Tensor((hv,), "bfloat16")  # type: ignore[no-redef]
+        Q: T.StridedTensor((nt, hk, HEAD_DIM), (q_row_stride, HEAD_DIM, 1), "bfloat16")  # type: ignore[no-redef]
+        K: T.StridedTensor((nt, hk, HEAD_DIM), (k_row_stride, HEAD_DIM, 1), "bfloat16")  # type: ignore[no-redef]
+        V: T.StridedTensor((nt, hv, HEAD_DIM), (v_row_stride, HEAD_DIM, 1), "bfloat16")  # type: ignore[no-redef]
+        S: T.Tensor((ns, HEAD_DIM), "bfloat16")  # type: ignore[no-redef]
+        R: T.StridedTensor((pages, hv, L, REPLAY_DIM), (r_page_stride, r_head_stride, REPLAY_DIM, 1), "float32")  # type: ignore[no-redef]
+        Off: T.Tensor((noff,), key.off_dtype)  # type: ignore[no-redef]
+        PageIds: T.Tensor((nids,), key.ids_dtype)  # type: ignore[no-redef]
+        Out: T.StridedTensor((nt, hv, HEAD_DIM), (out_row_stride, HEAD_DIM, 1), "bfloat16")  # type: ignore[no-redef]
+
+        total_tasks = rows * hk
+        waves = (total_tasks + blocks - 1) // blocks
+
+        with T.MixedKernel(blocks, sids=_SUBCORES) as (block, sid):
+            alog_ub = T.alloc_shared((hv,), "float32")
+            bias_ub = T.alloc_shared((hv,), "bfloat16")
+            T.copy(A[0:hv], alog_ub[0:hv])
+            T.copy(Bias[0:hv], bias_ub[0:hv])
+
+            for wave in T.serial(waves):
+                task = wave * blocks + block
+                active_task = task < total_tasks
+                safe_task = T.min(task, T.max(total_tasks - 1, 0))
+                row = safe_task // hk
+                head = safe_task % hk
+                raw_page = T.cast(PageIds[row], "int64")
+                page = T.cast(
+                    T.if_then_else(active_task and raw_page > 0 and raw_page < pages, raw_page, T.int64(0)), "int32"
+                )
+                base = page * (ss_strides[0] // HEAD_DIM) + head * ratio * HEAD_DIM
+
+                state_l1 = T.alloc_l1((height, HEAD_DIM), "bfloat16")
+                probes_l1 = T.alloc_l1((_PROBE_ROWS, HEAD_DIM), "bfloat16")
+                gram_l0c = T.alloc_l0c((_PROBE_ROWS, _PROBE_ROWS), "float32")
+                projection_l0c = T.alloc_l0c((_PROBE_ROWS, height), "float32")
+
+                projection_ub = T.alloc_shared((_PROBE_STRIDE, height), "float32")
+                gram_ub = T.alloc_shared((_PROBE_STRIDE, _PROBE_ROWS), "float32")
+
+                v_ub = T.alloc_shared((L, HEAD_DIM), "bfloat16")
+                k_ub = T.alloc_shared((L, HEAD_DIM), "bfloat16")
+                out_ub = T.alloc_shared((L, HEAD_DIM), "bfloat16")
+                replay_ub = T.alloc_shared((L, _REPLAY_ROW_ALIGN), "float32")
+                uw_ub = T.alloc_shared((L - 1, HEAD_DIM), "float32")
+                g_dma_ub = T.alloc_shared((L, hv), "bfloat16")
+                b_dma_ub = T.alloc_shared((L, hv), "bfloat16")
+                g_stg_ub = T.alloc_shared((128,), "bfloat16")
+                b_stg_ub = T.alloc_shared((128,), "bfloat16")
+                bias_stg_ub = T.alloc_shared((128,), "bfloat16")
+                meta_ub = T.alloc_shared((4, 64), "float32")
+
+                start = T.cast(Off[row], "int64")
+                stop = T.cast(Off[row + 1], "int64")
+                valid_span = active_task and start >= 0 and start <= stop and stop <= nt and stop - start <= L
+                begin = T.if_then_else(valid_span, start, T.int64(0))
+                end = T.if_then_else(valid_span, stop, T.int64(0))
+
+                if active_task and begin == row * L and row * L + L <= nt:
+                    for copy in T.unroll(_SUBCORES):
+                        T.copy(
+                            K[row * L : row * L + L, head, 0:HEAD_DIM],
+                            probes_l1[copy * _PROBE_STRIDE : copy * _PROBE_STRIDE + L, 0:HEAD_DIM],
+                        )
+                        T.copy(
+                            Q[row * L : row * L + L, head, 0:HEAD_DIM],
+                            probes_l1[
+                                copy * _PROBE_STRIDE + _PROBE_CAPACITY : copy * _PROBE_STRIDE + _PROBE_CAPACITY + L,
+                                0:HEAD_DIM,
+                            ],
+                        )
+                elif begin + L <= nt:
+                    for copy in T.unroll(_SUBCORES):
+                        T.copy(
+                            K[begin : begin + L, head, 0:HEAD_DIM],
+                            probes_l1[copy * _PROBE_STRIDE : copy * _PROBE_STRIDE + L, 0:HEAD_DIM],
+                        )
+                        T.copy(
+                            Q[begin : begin + L, head, 0:HEAD_DIM],
+                            probes_l1[
+                                copy * _PROBE_STRIDE + _PROBE_CAPACITY : copy * _PROBE_STRIDE + _PROBE_CAPACITY + L,
+                                0:HEAD_DIM,
+                            ],
+                        )
+                else:
+                    for copy in T.unroll(_SUBCORES):
+                        for pos in T.unroll(L):
+                            valid_row = T.if_then_else(begin + pos < end, begin + pos, 0)
+                            T.copy(K[valid_row, head, 0:HEAD_DIM], probes_l1[copy * _PROBE_STRIDE + pos, 0:HEAD_DIM])
+                            T.copy(
+                                Q[valid_row, head, 0:HEAD_DIM],
+                                probes_l1[copy * _PROBE_STRIDE + _PROBE_CAPACITY + pos, 0:HEAD_DIM],
+                            )
+                if L < _PROBE_CAPACITY:
+                    for copy in T.unroll(_SUBCORES):
+                        for pos in T.unroll(L, _PROBE_CAPACITY):
+                            T.copy(K[0, head, 0:HEAD_DIM], probes_l1[copy * _PROBE_STRIDE + pos, 0:HEAD_DIM])
+                            T.copy(
+                                Q[0, head, 0:HEAD_DIM],
+                                probes_l1[copy * _PROBE_STRIDE + _PROBE_CAPACITY + pos, 0:HEAD_DIM],
+                            )
+
+                T.copy(S[base : base + height, 0:HEAD_DIM], state_l1)
+                T.gemm(probes_l1, state_l1, projection_l0c, transpose_B=True, clear_accum=True)
+                T.dual_copy(projection_l0c, projection_ub)
+                T.gemm(probes_l1, probes_l1, gram_l0c, transpose_B=True, clear_accum=True)
+                T.dual_copy(gram_l0c, gram_ub)
+
+                heads_per_sid = ratio // _SUBCORES
+                valid_page = active_task and page > 0 and page < pages
+                full_win = valid_page and (end - begin == L) and (begin + L <= nt)
+
+                if valid_page:
+                    # Load shared G, B, and K once per (row, head) across heads_per_sid V-heads.
+                    if full_win:
+                        T.copy(G[begin : begin + L, 0:hv], g_dma_ub[0:L, 0:hv])
+                        T.copy(B[begin : begin + L, 0:hv], b_dma_ub[0:L, 0:hv])
+                        T.copy(K[begin : begin + L, head, 0:HEAD_DIM], k_ub[0:L, 0:HEAD_DIM])
+                    else:
+                        for t in range(L):
+                            if begin + t < end:
+                                tok = begin + t
+                                T.copy(G[tok, 0:hv], g_dma_ub[t, 0:hv])
+                                T.copy(B[tok, 0:hv], b_dma_ub[t, 0:hv])
+                                T.copy(K[tok, head, 0:HEAD_DIM], k_ub[t, 0:HEAD_DIM])
+
+                    for r_local in range(heads_per_sid):
+                        h_local = sid * heads_per_sid + r_local
+                        h = head * ratio + h_local
+                        h_off = h_local * HEAD_DIM
+
+                        if full_win:
+                            T.copy(V[begin : begin + L, h, 0:HEAD_DIM], v_ub[0:L, 0:HEAD_DIM])
+                        else:
+                            for t in range(L):
+                                if begin + t < end:
+                                    T.copy(V[begin + t, h, 0:HEAD_DIM], v_ub[t, 0:HEAD_DIM])
+
+                        b_raw = bias_ub[h]
+                        for t in range(L):
+                            bias_stg_ub[2 * t] = b_raw
+                            g_stg_ub[2 * t] = g_dma_ub[t, h]
+                            b_stg_ub[2 * t] = b_dma_ub[t, h]
+                            meta_ub[2, t] = gram_ub[t, t]
+                            meta_ub[3, t] = gram_ub[_PROBE_CAPACITY + t, _PROBE_CAPACITY + t]
+
+                        with T.SimdVF():
+                            v_one = T.simd.vdup(T.float32(1.0), "float32")
+                            v_sp_beta = T.simd.vdup(T.float32(sp_beta), "float32")
+                            v_inv_sp_beta = T.simd.vdup(T.float32(1.0 / sp_beta), "float32")
+                            v_eps = T.simd.vdup(T.float32(_NORM_EPS), "float32")
+
+                            g_vec = T.simd.vadd(
+                                T.simd.vcvt(T.simd.vld(g_stg_ub[0]), "float32", part=0),
+                                T.simd.vcvt(T.simd.vld(bias_stg_ub[0]), "float32", part=0),
+                            )
+                            b_vec = T.simd.vcvt(T.simd.vld(b_stg_ub[0]), "float32", part=0)
+                            scaled_v = T.simd.vmul(g_vec, v_sp_beta)
+                            sp_v = T.simd.vmul(
+                                T.simd.vadd(
+                                    T.simd.vmaxs(scaled_v, T.float32(0.0)),
+                                    T.simd.vln(
+                                        T.simd.vadds(T.simd.vexp(T.simd.vneg(T.simd.vabs(scaled_v))), T.float32(1.0))
+                                    ),
+                                ),
+                                v_inv_sp_beta,
+                            )
+                            exp_alog_v = T.simd.vexp(T.simd.vld(alog_ub[h], dist="BRC_B32"))
+                            T.simd.vsts(meta_ub[0, 0], T.simd.vexp(T.simd.vneg(T.simd.vmul(exp_alog_v, sp_v))))
+                            T.simd.vsts(
+                                meta_ub[1, 0],
+                                T.simd.vdiv(v_one, T.simd.vadds(T.simd.vexp(T.simd.vneg(b_vec)), T.float32(1.0))),
+                            )
+                            if normalize:
+                                T.simd.vsts(
+                                    meta_ub[2, 0],
+                                    T.simd.vdiv(v_one, T.simd.vsqrt(T.simd.vadd(T.simd.vld(meta_ub[2, 0]), v_eps))),
+                                )
+                                T.simd.vsts(
+                                    meta_ub[3, 0],
+                                    T.simd.vdiv(v_one, T.simd.vsqrt(T.simd.vadd(T.simd.vld(meta_ub[3, 0]), v_eps))),
+                                )
+                            else:
+                                T.simd.vsts(meta_ub[2, 0], v_one)
+                                T.simd.vsts(meta_ub[3, 0], v_one)
+
+                        for t in range(L):
+                            d_t = meta_ub[0, t]
+                            replay_ub[t, REPLAY_DECAY_OFFSET] = d_t
+                            if t == 0:
+                                meta_ub[0, 32] = d_t
+                            else:
+                                meta_ub[0, 32 + t] = meta_ub[0, 32 + t - 1] * d_t
+
+                        for t in range(L):
+                            if begin + t < end:
+                                with T.SimdVF():
+                                    decay_v = T.simd.vld(meta_ub[0, t], dist="BRC_B32")
+                                    cum_v = T.simd.vld(meta_ub[0, 32 + t], dist="BRC_B32")
+                                    beta_v = T.simd.vld(meta_ub[1, t], dist="BRC_B32")
+                                    kinv_v = T.simd.vld(meta_ub[2, t], dist="BRC_B32")
+                                    qinv_v = T.simd.vld(meta_ub[3, t], dist="BRC_B32")
+                                    v_scale = T.simd.vdup(T.float32(scale), "float32")
+
+                                    pk_e, pk_o = T.simd.vdintlv(
+                                        T.simd.vld(projection_ub[t, h_off]),
+                                        T.simd.vld(projection_ub[t, h_off + 64]),
+                                    )
+                                    pq_e, pq_o = T.simd.vdintlv(
+                                        T.simd.vld(projection_ub[_PROBE_CAPACITY + t, h_off]),
+                                        T.simd.vld(projection_ub[_PROBE_CAPACITY + t, h_off + 64]),
+                                    )
+                                    acc = T.simd.alloc_local((4,), "float32")
+                                    acc[0] = T.simd.vmul(cum_v, pk_e)
+                                    acc[1] = T.simd.vmul(cum_v, pk_o)
+                                    acc[2] = T.simd.vmul(cum_v, pq_e)
+                                    acc[3] = T.simd.vmul(cum_v, pq_o)
+
+                                    for j in range(t):
+                                        g_jt = T.simd.vld(gram_ub[j, t], dist="BRC_B32")
+                                        g_jq = T.simd.vld(gram_ub[j, _PROBE_CAPACITY + t], dist="BRC_B32")
+                                        uwe = T.simd.vmul(T.simd.vld(uw_ub[j, 0]), decay_v)
+                                        uwo = T.simd.vmul(T.simd.vld(uw_ub[j, 64]), decay_v)
+                                        T.simd.vsts(uw_ub[j, 0], uwe)
+                                        T.simd.vsts(uw_ub[j, 64], uwo)
+                                        acc[0] = T.simd.vadd(acc[0], T.simd.vmul(uwe, g_jt))
+                                        acc[1] = T.simd.vadd(acc[1], T.simd.vmul(uwo, g_jt))
+                                        acc[2] = T.simd.vadd(acc[2], T.simd.vmul(uwe, g_jq))
+                                        acc[3] = T.simd.vadd(acc[3], T.simd.vmul(uwo, g_jq))
+
+                                    v_pack = T.simd.vld(v_ub[t, 0])
+                                    v_e = T.simd.vcvt(v_pack, "float32", part=0)
+                                    v_o = T.simd.vcvt(v_pack, "float32", part=1)
+
+                                    corr_e = T.simd.vmul(T.simd.vsub(v_e, T.simd.vmul(acc[0], kinv_v)), beta_v)
+                                    corr_o = T.simd.vmul(T.simd.vsub(v_o, T.simd.vmul(acc[1], kinv_v)), beta_v)
+                                    cur_uwe = T.simd.vmul(corr_e, kinv_v)
+                                    cur_uwo = T.simd.vmul(corr_o, kinv_v)
+                                    if t < L - 1:
+                                        T.simd.vsts(uw_ub[t, 0], cur_uwe)
+                                        T.simd.vsts(uw_ub[t, 64], cur_uwo)
+
+                                    g_tq = T.simd.vld(gram_ub[t, _PROBE_CAPACITY + t], dist="BRC_B32")
+                                    out_scale = T.simd.vmul(qinv_v, v_scale)
+                                    out_e = T.simd.vmul(T.simd.vadd(acc[2], T.simd.vmul(cur_uwe, g_tq)), out_scale)
+                                    out_o = T.simd.vmul(T.simd.vadd(acc[3], T.simd.vmul(cur_uwo, g_tq)), out_scale)
+
+                                    o_eb = T.reinterpret("uint16x128", T.simd.vcvt(out_e, "bfloat16", part=0))
+                                    o_ob = T.reinterpret("uint16x128", T.simd.vcvt(out_o, "bfloat16", part=1))
+                                    T.simd.vsts(
+                                        out_ub[t, 0],
+                                        T.reinterpret("bfloat16x128", T.simd.vor(o_eb, o_ob)),  # codespell:ignore vor
+                                        dist="NORM_B16",
+                                    )
+
+                                    c_lo, c_hi = T.simd.vintlv(corr_e, corr_o)
+                                    T.simd.vsts(replay_ub[t, 0], c_lo)
+                                    T.simd.vsts(replay_ub[t, 64], c_hi)
+
+                                    k_pack = T.simd.vld(k_ub[t, 0])
+                                    nk_e = T.simd.vmul(T.simd.vcvt(k_pack, "float32", part=0), kinv_v)
+                                    nk_o = T.simd.vmul(T.simd.vcvt(k_pack, "float32", part=1), kinv_v)
+                                    k_lo, k_hi = T.simd.vintlv(nk_e, nk_o)
+                                    T.simd.vsts(replay_ub[t, REPLAY_KEY_OFFSET], k_lo)
+                                    T.simd.vsts(replay_ub[t, REPLAY_KEY_OFFSET + 64], k_hi)
+
+                        if full_win:
+                            T.copy(out_ub[0:L, 0:HEAD_DIM], Out[begin : begin + L, h, 0:HEAD_DIM])
+                            T.copy(replay_ub[0:L, 0:REPLAY_DIM], R[page, h, 0:L, 0:REPLAY_DIM])
+                        else:
+                            for t in range(L):
+                                if begin + t < end:
+                                    T.copy(out_ub[t, 0:HEAD_DIM], Out[begin + t, h, 0:HEAD_DIM])
+                                    T.copy(replay_ub[t, 0:REPLAY_DIM], R[page, h, t, 0:REPLAY_DIM])
+                elif active_task and begin < end:
+                    with T.SimdVF():
+                        z = T.simd.vdup(T.float32(0.0), "float32")
+                        zb = T.reinterpret("bfloat16x128", T.simd.vcvt(z, "bfloat16", part=0))
+                        T.simd.vsts(out_ub[0, 0], zb, dist="NORM_B16")
+                    for r_local in range(heads_per_sid):
+                        h = head * ratio + sid * heads_per_sid + r_local
+                        for t in range(L):
+                            if begin + t < end:
+                                T.copy(out_ub[0, 0:HEAD_DIM], Out[begin + t, h, 0:HEAD_DIM])
+
+    return gdn_recoverssm_verify_chunked_simd
+
+
+class SimdChunkedVerifyJitKernel(_GDNTileLangJitKernel[ChunkedVerifyKey]):
+    """AscendTileLangJitKernel wrapper for chunked verify using a fused Cube/SIMD+DMA kernel."""
+
+    def _build_jit(self) -> Any:
+        return _make_simd_chunked_verify_jit()
+
+    def warmup_inputs(self, compile_key: ChunkedVerifyKey) -> dict[str, Any]:
+        return {
+            "compile_key": compile_key,
+            "tensors": (
+                make_tilelang_warmup_tensor(torch.float32, compile_key.hv),
+                make_tilelang_warmup_tensor(torch.bfloat16, compile_key.window, compile_key.hv, strides=compile_key.ga_strides),
+                make_tilelang_warmup_tensor(torch.bfloat16, compile_key.window, compile_key.hv, strides=compile_key.gb_strides),
+                make_tilelang_warmup_tensor(torch.bfloat16, compile_key.hv),
+                make_tilelang_warmup_tensor(torch.bfloat16, compile_key.window, compile_key.hk, HEAD_DIM, strides=compile_key.qs_strides),
+                make_tilelang_warmup_tensor(torch.bfloat16, compile_key.window, compile_key.hk, HEAD_DIM, strides=compile_key.ks_strides),
+                make_tilelang_warmup_tensor(torch.bfloat16, compile_key.window, compile_key.hv, HEAD_DIM, strides=compile_key.vs_strides),
+                make_tilelang_warmup_tensor(torch.bfloat16, HEAD_DIM, HEAD_DIM),
+                make_tilelang_warmup_tensor(torch.float32, 2, compile_key.hv, compile_key.window, REPLAY_DIM, strides=compile_key.rs_strides),
+                make_tilelang_warmup_tensor(torch_dtype_from_name(compile_key.off_dtype), WARMUP_ELEMENTS),
+                make_tilelang_warmup_tensor(torch_dtype_from_name(compile_key.ids_dtype), WARMUP_ELEMENTS),
+                make_tilelang_warmup_tensor(torch.bfloat16, compile_key.window, compile_key.hv, HEAD_DIM, strides=compile_key.out_strides),
+            ),
+            "rows": 1,
+            "pages": 2,
+        }
+
+    @kernel_launcher
+    def __call__(
+        self, compile_key: ChunkedVerifyKey, tensors: tuple[Any, ...], rows: int, pages: int
+    ) -> tuple[tuple[()], tuple[Any, ...], Mapping[str, Any]]:
+        return (), (*tensors, rows, pages), {"key": compile_key}
+
+
 class ChunkedVerifyJitKernel(_GDNTileLangJitKernel[ChunkedVerifyKey]):
     """AscendTileLangJitKernel wrapper for chunked verify using a fused Cube/SIMT kernel."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._simd = SimdChunkedVerifyJitKernel()
+
+    def register_warmup(self, keys: Any) -> None:
+        simd_keys = [k for k in keys if _can_use_simd_verify(k)]
+        simt_keys = [k for k in keys if not _can_use_simd_verify(k)]
+        if simd_keys:
+            self._simd.register_warmup(simd_keys)
+        if simt_keys:
+            super().register_warmup(simt_keys)
 
     def _build_jit(self) -> Any:
         return _make_chunked_verify_jit()
@@ -577,6 +976,23 @@ def verify(
         sp_beta,
         threshold,
     )
+    if _can_use_simd_verify(chunked_key):
+        simd_tensors = (
+            inputs[0],
+            inputs[1],
+            inputs[2],
+            inputs[3],
+            inputs[4],
+            inputs[5],
+            inputs[6],
+            flatten_strided(inputs[7]).reshape(-1, HEAD_DIM),
+            inputs[8],
+            inputs[9],
+            inputs[10],
+            inputs[11],
+        )
+        chunked_kernel._simd(chunked_key, simd_tensors, rows, pages)
+        return out
     # Keep Q and K strided for Cube. Flatten the page pool without copying padding.
     tensors = tuple(t if i in (4, 5) else flatten_strided(t) for i, t in enumerate(inputs))
     chunked_kernel(chunked_key, (*tensors[:7], tensors[7].reshape(-1, HEAD_DIM), *tensors[8:]), rows, pages)
