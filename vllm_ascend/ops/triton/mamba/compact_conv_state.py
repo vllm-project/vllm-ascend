@@ -5,7 +5,7 @@
 import torch
 from vllm.triton_utils import tl, triton
 
-from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
 # Contiguous copies use wide DMA tiles. Limit the strided gather to leave room for its indices.
 RECOVERSSM_CONV_TILE = 4096
@@ -169,13 +169,13 @@ def compact_conv_state(
     batch = state_indices.numel()
     conv_dim = conv_state_ref.shape[1]
     num_layers = conv_state_base_addrs.numel()
-    device = get_ascend_device_type()
-    is_a5 = device == AscendDeviceType.A5
+    profile = get_current_hardware_profile()
+    wide_tiles = profile.supports(HardwareCapability.GDN_RECOVERSSM_WIDE_TILES)
     block_history = triton.next_power_of_2(conv_history_len)
     # A3 strided gathers need smaller tiles to fit the UB.
-    block_d = RECOVERSSM_CONV_TILE if is_a5 or dim_stride == 1 else RECOVERSSM_CONV_STRIDED_TILE
+    block_d = RECOVERSSM_CONV_TILE if wide_tiles or dim_stride == 1 else RECOVERSSM_CONV_STRIDED_TILE
     # A3 can double the channel tile when no boundary copy shares the UB.
-    skip_in_place = device == AscendDeviceType.A3 and not align_mode
+    skip_in_place = profile.supports(HardwareCapability.GDN_RECOVERSSM_SHORT_WINDOW) and not align_mode
     if skip_in_place and dim_stride == 1:
         wide_tile = 2 * block_d
         if (
@@ -203,7 +203,7 @@ def compact_conv_state(
         BLOCK_HISTORY=block_history,
         ALIGN_MODE=align_mode,
         DIM_STRIDE=dim_stride,
-        USE_1D_CHANNEL_GATHER=not is_a5,
+        USE_1D_CHANNEL_GATHER=not wide_tiles,
         SKIP_IN_PLACE=skip_in_place,
         num_warps=4,
     )

@@ -5,19 +5,17 @@
 import torch
 from vllm.triton_utils import tl, triton
 
-from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
-from vllm_ascend.ops.triton.triton_utils import get_aicore_num, init_device_properties_triton
-
-# Grouped GQA3 needs extract_slice even on releases without mixed-core scopes.
-try:
-    from triton.language.extra.cann.extension import extract_slice
-except ImportError:
-    extract_slice = None
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.ops.triton.triton_utils import (
+    extract_slice,
+    get_aicore_num,
+    init_device_properties_triton,
+    insert_slice,
+)
 
 try:
     from triton.language.extra.cann.extension import (
         PIPE,
-        insert_slice,
         scope,
         sub_vec_id,
         sync_block_set,
@@ -409,7 +407,6 @@ def _gdn_verify_mix_kernel(
     SZ: tl.constexpr,
     HK: tl.constexpr,
     GQA: tl.constexpr,
-    CORES: tl.constexpr,
     SLOTS: tl.constexpr,
     STORED_ROWS: tl.constexpr,
     DENSE_WINDOW: tl.constexpr,
@@ -427,8 +424,9 @@ def _gdn_verify_mix_kernel(
     pid = tl.program_id(0)
     # Only valid pages with tokens consume a slot. Release it once both AIVs have loaded the matrices.
     batch = total // HK
-    base = total // CORES
-    extra = total % CORES
+    cores = tl.num_programs(0)
+    base = total // cores
+    extra = total % cores
     waves = base + (pid < extra).to(tl.int32)
     begin = pid * base + tl.minimum(pid, extra)
     with scope(core_mode="cube"):
@@ -528,7 +526,6 @@ def _has_mix_layout(q, k, v, state, replay, starts, a_log, bias):
     band_bytes = hk * head_dim * q.element_size()
     return (
         scope is not None
-        and extract_slice is not None
         # Unflatten may normalize singleton strides. Only multi-token views step between rows.
         and (q.shape[1] == 1 or q.stride(1) == k.stride(1) == v.stride(1) == (2 * hk + hv) * head_dim)
         and k.data_ptr() == q.data_ptr() + band_bytes
@@ -551,11 +548,14 @@ def _verify_mix(qkv, gate_inputs, state, replay, starts, indices, out, sigmoid_n
     gram_width = triton.next_power_of_2(stored_rows)
     width = gqa * v.shape[-1]
     init_device_properties_triton()
-    cores = get_aicore_num()
     batch = indices.numel()
     jobs = batch * hk
     # Batch Q/K reciprocals for near-full windows. Only GQA3 unrolls all steps.
     dense_window = q.shape[1] > batch * (replay.shape[2] - 1)
+    # Use the smallest grid that preserves the maximum number of jobs per Cube.
+    # Read its size through tl.num_programs so different grids share the same JIT variant.
+    waves = triton.cdiv(jobs, get_aicore_num())
+    cores = triton.cdiv(jobs, waves)
     slots = cores * _SLOTS
     buf = q.new_empty((slots * stored_rows * (width + gram_width),), dtype=torch.float32)
     _gdn_verify_mix_kernel[(cores,)](
@@ -581,7 +581,6 @@ def _verify_mix(qkv, gate_inputs, state, replay, starts, indices, out, sigmoid_n
         z.stride(0),
         hk,
         gqa,
-        cores,
         _SLOTS,
         stored_rows,
         dense_window,
@@ -646,7 +645,6 @@ def _verify_value_group(
     offsets_ptr,
     HK: tl.constexpr,
     GQA: tl.constexpr,
-    HEADS: tl.constexpr,
     BLOCK_HV: tl.constexpr,
     SCALE: tl.constexpr,
     USE_QK_L2NORM: tl.constexpr,
@@ -662,14 +660,13 @@ def _verify_value_group(
     SZ: tl.constexpr,
 ):
     pid = tl.program_id(0)
-    i = pid // (GQA // HEADS)
-    row = i // HK
-    if HEADS == 3:
+    row = pid // HK
+    if GQA == 3:
         # Keep one program per key head without a non-power-of-two arange.
-        lane = extract_slice(tl.arange(0, triton.next_power_of_2(HEADS)), (0,), (HEADS,), (1,))[:, None]
+        lane = extract_slice(tl.arange(0, triton.next_power_of_2(GQA)), (0,), (GQA,), (1,))[:, None]
     else:
-        lane = (pid % (GQA // HEADS)) * HEADS + tl.arange(0, HEADS)[:, None]
-    h = (i % HK) * GQA + lane
+        lane = tl.arange(0, GQA)[:, None]
+    h = (pid % HK) * GQA + lane
     page = tl.load(pages_ptr + row * SI).to(tl.int64)
     start = tl.load(offsets_ptr + row * SL)
     count = tl.load(offsets_ptr + (row + 1) * SL) - start
@@ -682,8 +679,8 @@ def _verify_value_group(
             tl.store(out + t * SO, 0.0)
         return
     WIDTH: tl.constexpr = GQA * _HEAD_DIM
-    pr = projection_ptr + i * (_QK_ROWS * WIDTH) + lane * _HEAD_DIM + n
-    gr = gram_ptr + i * (_QK_ROWS * _QK_ROWS)
+    pr = projection_ptr + pid * (_QK_ROWS * WIDTH) + lane * _HEAD_DIM + n
+    gr = gram_ptr + pid * (_QK_ROWS * _QK_ROWS)
     rp = replay_ptr + page * REPLAY_STRIDES[0] + h * REPLAY_STRIDES[1]
     prefix = 1.0
     # Retain correction, inverse key norm and decay for each earlier token.
@@ -692,7 +689,7 @@ def _verify_value_group(
     for t in tl.static_range(WINDOW):
         if t > 0 and count <= t:
             if z_ptr is not None:
-                _store_gated_norm(results, norm_weight_ptr, z_ptr, out_ptr, start, h, eps, SO, SZ, HEADS, t)
+                _store_gated_norm(results, norm_weight_ptr, z_ptr, out_ptr, start, h, eps, SO, SZ, GQA, t)
             return
         tok = start + t
         gate = gates_ptr + row * (_GATE_ROWS * BLOCK_HV) + t * BLOCK_HV + h
@@ -710,7 +707,7 @@ def _verify_value_group(
         result, correction, prefix, history = _recurrent_step(
             k_proj, q_proj, gr, val, beta, decay, kn, qn, prefix, history, t, 0
         )
-        key = tl.load(packed_ptr + (i * _QK_ROWS + t) * _HEAD_DIM + n).to(tl.float32)
+        key = tl.load(packed_ptr + (pid * _QK_ROWS + t) * _HEAD_DIM + n).to(tl.float32)
         if z_ptr is None:
             tl.store(out + t * SO, result * SCALE)
         else:
@@ -721,10 +718,10 @@ def _verify_value_group(
         tl.store(record + _HEAD_DIM * REPLAY_STRIDES[3], key * kn)
 
     if z_ptr is not None:
-        _store_gated_norm(results, norm_weight_ptr, z_ptr, out_ptr, start, h, eps, SO, SZ, HEADS, WINDOW)
+        _store_gated_norm(results, norm_weight_ptr, z_ptr, out_ptr, start, h, eps, SO, SZ, GQA, WINDOW)
 
 
-def _verify_split(
+def _verify_projected(
     qkv,
     gate_inputs,
     state,
@@ -738,13 +735,37 @@ def _verify_split(
     softplus_threshold,
     use_qk_l2norm_in_kernel,
 ):
+    """Prepare gate views once and choose the A3 projection schedule at capture."""
     q, k, v = qkv
     a, b, a_log, bias = gate_inputs
-    z, norm_weight, eps = sigmoid_norm if sigmoid_norm is not None else (None, None, 0.0)
     rows, window = indices.numel(), replay.shape[2]
     hk, dk = q.shape[2:]
     hv, dv = v.shape[2:]
     gqa = hv // hk
+    # Both projection schedules use dense gate heads. The general recurrence
+    # accepts strided gates and never needs this conversion.
+    if a.stride(1) != 1:
+        a = a.clone(memory_format=torch.contiguous_format)
+    if b.stride(1) != 1:
+        b = b.clone(memory_format=torch.contiguous_format)
+    gate_inputs = a, b, a_log, bias
+    # Only graph dimensions are available at capture. Never read live pages
+    # or lengths here: they can change between replays of the same graph.
+    tokens = q.shape[1]
+    min_rows = _MIN_MIX_ROWS[hk]
+    if (
+        sigmoid_norm is not None
+        and rows >= min_rows
+        and (tokens > min_rows or rows > 2 * min_rows)
+        and use_qk_l2norm_in_kernel
+        and scale == dk**-0.5
+        and softplus_beta == 1.0
+        and softplus_threshold == _SOFTPLUS_THRESHOLD.value
+        and _has_mix_layout(q, k, v, state, replay, starts, a_log, bias)
+    ):
+        return _verify_mix(qkv, gate_inputs, state, replay, starts, indices, out, sigmoid_norm)
+
+    z, norm_weight, eps = sigmoid_norm if sigmoid_norm is not None else (None, None, 0.0)
     sq, sk, sv = q.stride(1), k.stride(1), v.stride(1)
     sz = z.stride(0) if z is not None else 0
     if z is not None and q.shape[1] == 1:
@@ -796,9 +817,7 @@ def _verify_split(
         indices.stride(0),
         starts.stride(0),
     )
-    heads = 1 if gqa == 3 and extract_slice is None else gqa
-    programs = groups * (gqa // heads)
-    _verify_value_group[(programs,)](
+    _verify_value_group[(groups,)](
         gates,
         packed_qk,
         v,
@@ -810,7 +829,6 @@ def _verify_split(
         starts,
         hk,
         gqa,
-        heads,
         block_hv,
         scale,
         use_qk_l2norm_in_kernel,
@@ -1002,8 +1020,7 @@ def supports_verify_norm_layout(qkv, state, out, z, weight, tokens, hk, window):
     hv, dv, dk = state.shape[1:]
     return (
         hk in _MIN_MIX_ROWS
-        # Keep standalone RMSNorm when the three value heads cannot be grouped.
-        and (hv == 2 * hk or (hv == 3 * hk and extract_slice is not None))
+        and hv in (2 * hk, 3 * hk)
         and dk == dv == _HEAD_DIM.value
         and window == _MAX_WINDOW.value
         and qkv.dtype == state.dtype == out.dtype == torch.bfloat16
@@ -1053,9 +1070,8 @@ def gdn_recoverssm_verify(
         raise ValueError("GDN RecoverSSM gate inputs have incompatible shapes")
     a = a.reshape(tokens, hv)
     b = b.reshape(tokens, hv)
-    device = get_ascend_device_type()
-    if device != AscendDeviceType.A3 and (a.stride(1) != 1 or b.stride(1) != 1):
-        raise ValueError("GDN RecoverSSM gate input heads must be contiguous")
+    profile = get_current_hardware_profile()
+    short_window = profile.supports(HardwareCapability.GDN_RECOVERSSM_SHORT_WINDOW)
     if A_log.shape != (hv,) or dt_bias.shape != (hv,):
         raise ValueError("GDN RecoverSSM A_log or dt_bias has incompatible shape")
     if softplus_beta <= 0:
@@ -1086,7 +1102,7 @@ def gdn_recoverssm_verify(
     if sigmoid_norm is not None:
         z, weight, _ = sigmoid_norm
         if (
-            device != AscendDeviceType.A3
+            not short_window
             or k.dtype != torch.bfloat16
             or v.dtype != torch.bfloat16
             or not supports_verify_norm_layout(q, checkpoint_state, out, z, weight, tokens, hk, spec_query_len)
@@ -1094,38 +1110,33 @@ def gdn_recoverssm_verify(
             raise ValueError("Fused sigmoid RMSNorm requires the A3 MTP3 layout")
     if rows and tokens:
         if sigmoid_norm is not None or (
-            device == AscendDeviceType.A3
+            short_window
             and 2 <= spec_query_len <= _MAX_WINDOW.value
             and dk == dv == _HEAD_DIM.value
             and hk in _MIN_MIX_ROWS
             and 1 <= hv // hk <= _MAX_GQA
             and q.dtype == k.dtype == checkpoint_state.dtype == torch.bfloat16
         ):
-            # Only the projection kernels assume unit head stride. The general kernel takes both strides.
-            if a.stride(1) != 1:
-                a = a.clone(memory_format=torch.contiguous_format)
-            if b.stride(1) != 1:
-                b = b.clone(memory_format=torch.contiguous_format)
-            qkv = q, k, v
-            gates = a, b, A_log, dt_bias
-            inputs = qkv, gates, checkpoint_state, replay_cache, query_start_loc, state_indices, out, sigmoid_norm
-            if (
-                sigmoid_norm is not None
-                and rows >= _MIN_MIX_ROWS[hk]
-                and use_qk_l2norm_in_kernel
-                and scale == dk**-0.5
-                and softplus_beta == 1.0
-                and softplus_threshold == _SOFTPLUS_THRESHOLD.value
-                and _has_mix_layout(q, k, v, checkpoint_state, replay_cache, query_start_loc, A_log, dt_bias)
-            ):
-                return _verify_mix(*inputs)
-            return _verify_split(*inputs, scale, softplus_beta, softplus_threshold, use_qk_l2norm_in_kernel)
+            return _verify_projected(
+                (q, k, v),
+                (a, b, A_log, dt_bias),
+                checkpoint_state,
+                replay_cache,
+                query_start_loc,
+                state_indices,
+                out,
+                sigmoid_norm,
+                scale,
+                softplus_beta,
+                softplus_threshold,
+                use_qk_l2norm_in_kernel,
+            )
 
         block_v = min(triton.next_power_of_2(dv), RECOVERSSM_VALUE_TILE)
         # Larger A5 tiles reduce repeated K-side loads when the remaining grid
         # still has enough programs to keep the device occupied.
         if (
-            device == AscendDeviceType.A5
+            profile.supports(HardwareCapability.GDN_RECOVERSSM_WIDE_TILES)
             and block_v < RECOVERSSM_VALUE_TILE_LARGE
             and rows * hv >= RECOVERSSM_LARGE_TILE_MIN_PROGRAMS
         ):

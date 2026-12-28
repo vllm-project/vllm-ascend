@@ -5,7 +5,7 @@
 import torch
 from vllm.triton_utils import tl, triton
 
-from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.triton_utils import get_ub_size_bytes
 
 # A5 groups two 128-wide heads. A3 unrolls at most the MTP3 window.
@@ -403,10 +403,12 @@ def gdn_recoverssm_commit(
     _, hv, dv, dk = state.shape
     block_k = triton.next_power_of_2(dk)
     matrix_element_size = replay.element_size()
-    device = get_ascend_device_type()
-    is_a5 = device == AscendDeviceType.A5
+    profile = get_current_hardware_profile()
+    wide_tiles = profile.supports(HardwareCapability.GDN_RECOVERSSM_WIDE_TILES)
     standard_heads = dk == dv == _HEAD_DIM.value
-    grouped = is_a5 and standard_heads and hv >= RECOVERSSM_COMMIT_HEAD_TILE and hv % RECOVERSSM_COMMIT_HEAD_TILE == 0
+    grouped = (
+        wide_tiles and standard_heads and hv >= RECOVERSSM_COMMIT_HEAD_TILE and hv % RECOVERSSM_COMMIT_HEAD_TILE == 0
+    )
     value_tile = RECOVERSSM_VALUE_TILE
     if grouped:
         head_groups = hv // RECOVERSSM_COMMIT_HEAD_TILE
@@ -415,18 +417,18 @@ def gdn_recoverssm_commit(
     else:
         # Match KDA's larger A5 ordinary-commit tile when the launch does
         # not also carry boundary accumulators.
-        if is_a5 and not align_mode:
+        if wide_tiles and not align_mode:
             value_tile *= 2
         head_groups = hv
         commit_kernel = _commit_gdn_state_kernel
         # Bound A3 unrolling to the tested 128-wide MTP1-3 windows.
         short_window = (
-            device == AscendDeviceType.A3
+            profile.supports(HardwareCapability.GDN_RECOVERSSM_SHORT_WINDOW)
             and standard_heads
             and state.stride(2) == dk
             and spec_query_len <= _MAX_UNROLLED_WINDOW.value
         )
-        options = {"UNROLL_COMMIT": is_a5 or short_window, "A3_SHORT_WINDOW": short_window}
+        options = {"UNROLL_COMMIT": wide_tiles or short_window, "A3_SHORT_WINDOW": short_window}
 
     # KDA launches ordinary and boundary commits separately. GDN keeps one
     # launch, so every aligned program is compiled with the final/boundary

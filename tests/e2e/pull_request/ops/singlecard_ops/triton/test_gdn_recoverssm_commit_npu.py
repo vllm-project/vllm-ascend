@@ -21,6 +21,7 @@ from tests.e2e.pull_request.ops.singlecard_ops.triton.gdn_recoverssm_test_utils 
     replay_commit,
     trace_launches,
 )
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile  # noqa: E402
 from vllm_ascend.ops.triton.gdn import gdn_recoverssm_commit as gdn  # noqa: E402
 
 npu = pytest.fixture(npu_device, name="npu")
@@ -213,9 +214,9 @@ def test_commit_configured_window_dispatch(
         )
 
     replay_commit(launch, [backing], graph_mode)
-    device = gdn.get_ascend_device_type()
-    a5 = device == gdn.AscendDeviceType.A5
-    selected = grouped if a5 and key == value == 128 and hv % 2 == 0 else ordinary
+    profile = get_current_hardware_profile()
+    wide_tiles = profile.supports(HardwareCapability.GDN_RECOVERSSM_WIDE_TILES)
+    selected = grouped if wide_tiles and key == value == 128 and hv % 2 == 0 else ordinary
     assert {name for name, _, _ in launches} == {selected}
     for name, grid, args in launches:
         tiles = math.ceil(value / args["BV"])
@@ -226,8 +227,12 @@ def test_commit_configured_window_dispatch(
         tile_bytes = args["BV"] * args["BK"] * heads_per_program * replay.element_size()
         assert 2 * tile_bytes <= gdn.get_ub_size_bytes()
         if name == ordinary:
-            short_window = device == gdn.AscendDeviceType.A3 and key == value == 128 and spec_query_len <= 4
+            short_window = (
+                profile.supports(HardwareCapability.GDN_RECOVERSSM_SHORT_WINDOW)
+                and key == value == 128
+                and spec_query_len <= 4
+            )
             assert args["A3_SHORT_WINDOW"] == short_window
-            assert args["UNROLL_COMMIT"] == (a5 or short_window)
+            assert args["UNROLL_COMMIT"] == (wide_tiles or short_window)
     check_accuracy(state, expected_state, record_property, "dispatch_commit")
     record_property("commit_kernel", selected)

@@ -131,12 +131,12 @@ The checker records per-comparison metrics as `accuracy/<label>` JUnit propertie
 
 | Test function | Cases | Verification performed |
 | --- | ---: | --- |
-| [test_commit_preserves_head_padding](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_commit_npu.py#L60) | 1 | Padded head strides, strided source indices, and exact checks on replay and untouched checkpoint storage. |
-| [test_commit_ragged_tiles_and_small_norms](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_commit_npu.py#L90) | 6 | Ragged K/V tiles and accepted prefixes of one step and the full window. |
-| [test_commit_small_norms_against_ascendc](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_commit_npu.py#L117) | 4 | Accepted prefixes of 1, 3, and 5 steps across four input magnitudes. |
-| [test_commit_inactive_rows](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_commit_npu.py#L131) | 3 | Page IDs 0 and -1 or zero accepted tokens leave the cache backing unchanged. |
-| [test_commit_wrapper_writes_boundary_and_final_states](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_commit_npu.py#L143) | 2 | Nonzero corrections and decay against the FP64 recurrence, with distinct or coincident final and boundary pages. |
-| [test_commit_configured_window_dispatch](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_commit_npu.py#L178) | 6 | Windows 1/2/4/5/9, FP32 and BF16 checkpoints, ordinary/grouped dispatch, grid and UB sizing, eager or graph commit. |
+| [test_commit_preserves_head_padding](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_commit_npu.py#L61) | 1 | Padded head strides, strided source indices, and exact checks on replay and untouched checkpoint storage. |
+| [test_commit_ragged_tiles_and_small_norms](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_commit_npu.py#L91) | 6 | Ragged K/V tiles and accepted prefixes of one step and the full window. |
+| [test_commit_small_norms_against_ascendc](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_commit_npu.py#L118) | 4 | Accepted prefixes of 1, 3, and 5 steps across four input magnitudes. |
+| [test_commit_inactive_rows](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_commit_npu.py#L132) | 3 | Page IDs 0 and -1 or zero accepted tokens leave the cache backing unchanged. |
+| [test_commit_wrapper_writes_boundary_and_final_states](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_commit_npu.py#L144) | 2 | Nonzero corrections and decay against the FP64 recurrence, with distinct or coincident final and boundary pages. |
+| [test_commit_configured_window_dispatch](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_commit_npu.py#L179) | 6 | Windows 1/2/4/5/9, FP32 and BF16 checkpoints, ordinary/grouped dispatch, grid and UB sizing, eager or graph commit. |
 
 The 22 cases include Qwen3.6-35B-A3B TP4 (`HK/HV=4/8`, `Q=5`)
 and Qwen3.8-27B TP2 (`HK/HV=8/24`, `Q=9`), both with `K=V=128`.

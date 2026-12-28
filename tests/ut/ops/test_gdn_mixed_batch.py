@@ -138,15 +138,7 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
         "a3": AscendDeviceType.A3,
         "other_device": AscendDeviceType._310P,
     }.get(backend, AscendDeviceType.A5)
-    verify_name = "triton_verify" if backend == "a3" else "gdn_recoverssm_verify"
     with ExitStack() as stack:
-        stack.enter_context(patch("vllm_ascend.attention.gdn._USE_A3_TRITON_VERIFY", backend == "a3"))
-        stack.enter_context(
-            patch(
-                "vllm_ascend.attention.gdn.get_current_hardware_profile",
-                return_value=get_hardware_profile(device_type),
-            )
-        )
         _get_fla_gdn_prefill_op.cache_clear()
         stack.callback(_get_fla_gdn_prefill_op.cache_clear)
         fla_module = ModuleType("fla_npu.ops.ascendc")
@@ -162,7 +154,7 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
             "DeviceOperator.fused_gdn_gating": {"side_effect": gating},
             "DeviceOperator.fla_gdn_prefill": {"side_effect": prefill},
             "chunk_gated_delta_rule": {"side_effect": prefill},
-            verify_name: {"side_effect": lambda *args, **kwargs: args[6].clone()},
+            "gdn_recoverssm_verify": {"side_effect": lambda *args, **kwargs: args[6].clone()},
             "recurrent_gated_delta_rule": {"side_effect": lambda q, k, v, state, **kw: v.clone()},
             "fused_recurrent_gated_delta_rule": {"side_effect": prefill},
             "causal_conv1d_fn": {"side_effect": lambda x, *args, **kw: x.clone()},
@@ -205,8 +197,8 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
         torch.testing.assert_close(call["g"], expected_g[prefill_tokens].unsqueeze(0))
     if use_recovery:
         mocks["recurrent_gated_delta_rule"].assert_not_called()
-        mocks[verify_name].assert_called_once()
-        verify = mocks[verify_name].call_args.args
+        mocks["gdn_recoverssm_verify"].assert_called_once()
+        verify = mocks["gdn_recoverssm_verify"].call_args.args
         torch.testing.assert_close(verify[1], a[decode_tokens])
         torch.testing.assert_close(verify[2], b[decode_tokens])
     elif decode_tokens is None:
@@ -634,7 +626,7 @@ def test_decode_forward_does_not_reconcat_qkv(speculative, adaptive, recover, dt
             torch.testing.assert_close(gate, z)
             assert weight is layer.norm.weight and eps is layer.norm.eps
             return kwargs["out"].copy_(v)
-        assert kwargs["sigmoid_norm"] is None
+        assert kwargs.get("sigmoid_norm") is None
         return v.clone()
 
     # Reject the inherited concat helper for all real decode inputs.
@@ -657,17 +649,15 @@ def test_decode_forward_does_not_reconcat_qkv(speculative, adaptive, recover, dt
         ) as varlen_conv,
         patch("vllm_ascend.attention.gdn.recurrent_gated_delta_rule", side_effect=recurrent) as native,
         patch("vllm_ascend.attention.gdn.fused_recurrent_gated_delta_rule", side_effect=upstream_recurrent) as upstream,
-        patch("vllm_ascend.attention.gdn._USE_A3_TRITON_VERIFY", True),
-        patch("vllm_ascend.attention.gdn.uses_tilelang_gdn_recovery") as tilelang,
+        patch(
+            "vllm_ascend.device.hardware_profile._CURRENT_HARDWARE_PROFILE", get_hardware_profile(AscendDeviceType.A3)
+        ),
         patch("vllm_ascend.attention.gdn.supports_verify_norm_layout", return_value=True),
-        patch("vllm_ascend.attention.gdn.triton_verify", side_effect=verify) as triton,
-        patch("vllm_ascend.attention.gdn.gdn_recoverssm_verify") as adapter,
+        patch("vllm_ascend.ops.tilelang.gdn_recoverssm_adapter._triton_verify", side_effect=verify) as triton,
         patch("vllm_ascend.attention.gdn.maybe_save_kv_layer_to_connector"),
     ):
         AscendGatedDeltaNetAttention._forward_core(layer, packed, torch.zeros(4, 1), torch.zeros(4, 1), output, z=z)
     torch.testing.assert_close(output, packed[:, 4:].reshape(4, 1, 2))
-    tilelang.assert_not_called()
-    adapter.assert_not_called()
     assert triton.call_count == int(speculative and recover)
     assert layer.norm.forward_oot.call_count == int(with_norm and not recover)
     expect_upstream = not (speculative and recover) and (dtype == torch.float16 or (speculative and adaptive))
@@ -961,7 +951,6 @@ def test_fused_recurrent_raw_inputs_and_prefill_boundary(mode):
         )
         stack.enter_context(patch("vllm_ascend.attention.gdn.causal_conv1d_fn", side_effect=prefill_conv))
         stack.enter_context(patch("vllm_ascend.attention.gdn.recurrent_gated_delta_rule", side_effect=recurrent))
-        stack.enter_context(patch("vllm_ascend.attention.gdn._USE_A3_TRITON_VERIFY", False))
         stack.enter_context(patch("vllm_ascend.attention.gdn.uses_tilelang_gdn_recovery", return_value=use_recovery))
         recovery = stack.enter_context(
             patch("vllm_ascend.attention.gdn.gdn_recoverssm_verify", side_effect=lambda *args, **kw: args[6].clone())
