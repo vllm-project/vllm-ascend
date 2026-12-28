@@ -184,8 +184,6 @@ jobs:
           submodules: recursive
 
       - name: Rebase on ${{ inputs.base_ref }} snapshot
-        # The merge group already includes its base. Keep its exact SHA on reruns.
-        if: github.event_name != 'merge_group'
         env:
           BASE_REF: ${{ inputs.base_ref }}
           FIXED_BASE_SHA: ${{ inputs.base_sha }}
