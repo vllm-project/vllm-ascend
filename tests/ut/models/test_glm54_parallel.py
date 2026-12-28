@@ -19,6 +19,7 @@ from tests.ut.worker.test_pcp_manager_v2 import (
     _mock_async_copy_to_cpu,
 )
 from vllm_ascend.attention import sfa_v1
+from vllm_ascend.attention.context_parallel import sfa_cp
 from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPMetadata
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadata
 from vllm_ascend.attention.utils import PreprocessType
@@ -229,15 +230,49 @@ def test_loop_pcp_full_graph_discards_stale_rows_before_sampling(monkeypatch):
 
 
 def test_loop_dcp_counts_the_replicated_window_once(monkeypatch):
-    # The main bank has mass 4 after the cross-rank merge. The window contributes mass 4 once.
+    # Two local keys, one remote key and one replicated window key. Zeros mask keys.
+    scores = torch.tensor([[2.0, 1, 5, 4], [0, 0, 3, 1], [1, 2, 0, 0], [0, 0, 0, 1], [0, 0, 0, 0], [1, 1, 1, 1]]).log()
+    values = torch.tensor([1.0, 4.0, 8.0, 12.0])
+    rows = len(scores)
+    query = torch.zeros(rows, 1, 1, dtype=torch.bfloat16)
+    impl = Glm54SFADCPImpl.__new__(Glm54SFADCPImpl)
+    impl.dcp_size, impl.dcp_group = 2, SimpleNamespace(unique_name="dcp")
+    impl.enable_sparse_sfa_c8 = impl.enable_sparse_sfa_turboquant = False
+    impl.qk_rope_head_dim, impl._local_topk = 1, True
+    impl.topk_indices_buffer = torch.zeros(rows, 2, dtype=torch.int32)
+    gather = sfa_cp.DCPGatherContext(query.expand(-1, 2, 2), None, None, (1, 1))
+    ends = torch.tensor([rows - 1], dtype=torch.int32)
+    context = Mock(kv_gather_block_ids=None, gather_context=gather)
+    main = SimpleNamespace(cum_query_lens=ends, seq_lens=ends, dcp_context=context)
+    window = SimpleNamespace(cum_query_lens=ends, seq_lens=ends, positions=torch.arange(rows), num_actual_tokens=rows)
+
+    def attend(_, q, rope, cache, *args, **kwargs):
+        logits, v = cache
+        peak = logits.amax(1, keepdim=True)
+        mass = (logits - peak).exp().nan_to_num().sum(1, keepdim=True)
+        out = logits.softmax(1).nan_to_num() @ v
+        out = out[:, None, None].to(q.dtype).expand_as(q)
+        return out, peak.expand(q.shape[:2])[None], mass.expand(q.shape[:2])[None]
+
+    def exchange(out, peak, size, dim, group, *, softmax_sum, return_lse):
+        # Emulate the fused all-to-all for the first head. The remote shard has at most one key.
+        assert size == 2 and return_lse and out.dtype == torch.float32
+        local_lse = peak[:, :1] + softmax_sum[:, :1].log()
+        lse = torch.cat((local_lse, scores[:, 2, None, None]), dim=1)
+        partials = torch.cat((out[:, :1], values[2].expand_as(local_lse)), dim=1)
+        return torch.stack(((partials * lse.softmax(1)).sum(1), lse.logsumexp(1)), dim=-1)
+
+    monkeypatch.setattr(sfa_cp, "get_pcp_group", lambda: SimpleNamespace(world_size=1))
+    monkeypatch.setattr(sfa_cp, "enable_sfa_dcp_force_tmajor_restore", lambda: False)
+    monkeypatch.setattr(sfa_cp.DeviceOperator, "execute_sparse_flash_attention_process", attend)
+    monkeypatch.setattr(torch.ops.vllm, "dcp_a2a_fused", exchange, raising=False)
     monkeypatch.setattr(torch_npu, "npu_attention_update", attention_update, raising=False)
-    packed = torch.tensor([[2.0, 4.0], [float("nan"), 0.0], [3.0, 1.0], [float("nan"), 0.0], [77.0, 4.0]])
-    main = packed[:, None, :-1], packed[:, None, -1].log()
-    values = torch.tensor([8.0, 7.0, torch.nan, torch.nan, 99.0], dtype=torch.bfloat16).view(5, 1, 1)
-    mass = torch.tensor([4.0, 1.0, 0.0, 0.0, 1.0]).view(1, 5, 1)
-    window = values, torch.zeros_like(mass), mass
-    result = glm54_attention._merge_banks(main, window, torch.tensor([4], dtype=torch.int32))
-    torch.testing.assert_close(result.flatten(), torch.tensor([5, 7, 3, 0, 0], dtype=values.dtype))
+    history_cache, window_cache = (scores[:, :2], values[:2]), (scores[:, 3:], values[3:])
+    result = impl._attend_window(query, query, history_cache, window_cache, main, window, 1)
+
+    expected = scores.softmax(1).nan_to_num() @ values
+    expected[-1] = 0  # Padded graph row with stale statistics.
+    torch.testing.assert_close(result.flatten(), expected.to(query.dtype))
 
 
 @pytest.mark.parametrize(

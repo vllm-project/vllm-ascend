@@ -748,7 +748,7 @@ def test_loop_reuses_layers_materializes_residuals_and_clears_step_state(fail_se
     model.end_layer = 8
     metadata, _ = make_metadata(3)
     original = {"layer": metadata}
-    ctx = SimpleNamespace(attn_metadata=original)
+    ctx = SimpleNamespace(attn_metadata=original, additional_kwargs={})
     model.rope_axes = torch.tensor([0, 1])
     model.rope_layer_names = ("layer",)
     model.rope_frequency = torch.tensor([1.0, 0.01])

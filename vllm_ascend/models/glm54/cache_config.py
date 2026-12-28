@@ -44,11 +44,7 @@ class Glm54CacheLayoutPolicy:
             return layers
         # The source constrains its replicated window's layout. Independent
         # drafts still participate in the upstream mixed-page checks.
-        return [
-            layer
-            for layer in layers
-            if not isinstance(layer, Glm54WindowLayerConfig) or layer.spec.dcp_sharded or layer.is_draft
-        ]
+        return [layer for layer in layers if not isinstance(layer, Glm54WindowLayerConfig)]
 
     @staticmethod
     def group_layers(vllm_config: VllmConfig, configs: dict[str, KVCacheLayerConfig]) -> list[KVCacheGroup]:

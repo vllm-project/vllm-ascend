@@ -719,8 +719,6 @@ _EXTRA_CTX = _ExtraForwardContextProxy()
 @contextmanager
 def loop_pass(index: int) -> Iterator[None]:
     """Expose the current replay to EPLB within this forward only."""
-    if index < 0:
-        raise ValueError("loop pass index must be non-negative")
     if not is_forward_context_available():
         yield
         return

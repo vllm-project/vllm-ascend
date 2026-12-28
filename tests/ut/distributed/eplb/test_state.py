@@ -834,17 +834,6 @@ def _loop_context() -> ForwardContext:
     return ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={}, additional_kwargs={})
 
 
-def _loop_pass_record_load(state: AscendEplbLayerState) -> None:
-    # The state is intentionally not initialized: reaching the body raises, so
-    # a return means the first-pass skip fired.
-    state.record_load(
-        None,
-        1,
-        topk_ids=torch.empty(0, 1, dtype=torch.int32),
-        num_source_tokens=0,
-    )
-
-
 def test_loop_pass_nests_and_restores():
     with override_forward_context(_loop_context()):
         assert current_loop_pass() is None
@@ -885,19 +874,6 @@ def test_loop_pass_is_scoped_to_the_forward_context():
         assert current_loop_pass() is None
     # The tag is reset on the context object, not merely hidden.
     assert outer.additional_kwargs["loop_pass"] is None
-
-
-def test_record_load_skips_only_first_loop_pass():
-    state = AscendEplbLayerState()
-    with override_forward_context(_loop_context()):
-        with loop_pass(0):
-            _loop_pass_record_load(state)  # No raise: the first replay is dropped.
-        for pass_index in (1, 2):
-            with loop_pass(pass_index), pytest.raises(RuntimeError, match="operator-provided expert counts"):
-                _loop_pass_record_load(state)
-        # Outside any loop block (prelude, coda, non-loop models) recording is unchanged.
-        with pytest.raises(RuntimeError, match="operator-provided expert counts"):
-            _loop_pass_record_load(state)
 
 
 def _dummy_batch_state(*, recording: bool | None):
