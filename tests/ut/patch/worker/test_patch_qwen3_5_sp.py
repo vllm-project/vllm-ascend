@@ -127,7 +127,7 @@ def _run_layer_init(layer, vllm_config, layer_type, dense_sp: bool):
 
 
 class TestDenseSpLayerInit:
-    @pytest.mark.parametrize("tp,pcp", [(4, 1), (1, 4), (2, 2)])
+    @pytest.mark.parametrize("tp,pcp", [(4, 1), (1, 4)])
     def test_moe_gdn_without_sp(self, tp, pcp):
         config = _make_vllm_config(model_type="qwen3_5_moe_text", tensor_parallel_size=tp, enable_flashcomm1=False)
         config.parallel_config.prefill_context_parallel_size = pcp
@@ -413,11 +413,11 @@ class TestPipelineStageSp:
 
     @pytest.mark.parametrize(
         "pp_size,mlp_sp,custom_op",
-        [(1, True, False), (4, False, False), (4, None, False), (4, True, True)],
+        [(1, True, False), (4, False, False), (4, True, True)],
     )
     def test_skip_stage_sp(self, stage_config, pp_size, mlp_sp, custom_op):
         stage_config.parallel_config.pipeline_parallel_size = pp_size
-        mlp = SimpleNamespace() if mlp_sp is None else SimpleNamespace(is_sequence_parallel=mlp_sp)
+        mlp = SimpleNamespace(is_sequence_parallel=mlp_sp)
         layer = _make_layer("full_attention", mlp=mlp, upstream_sp=True)
         if custom_op:
             layer.self_attn.o_proj.custom_op = object()

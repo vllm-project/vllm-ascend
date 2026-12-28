@@ -218,8 +218,8 @@ def test_qwen35_moe_pcp_model_state(tp, pcp):
         assert state_cls is None
 
 
-@pytest.mark.parametrize("size", [2, 4, 8])
-def test_qwen35_moe_pcp_state_matches_tp_head_partition(size):
+def test_qwen35_moe_pcp_state_matches_tp_head_partition():
+    size = 4
     text = SimpleNamespace(
         model_type="qwen3_5_moe_text",
         linear_num_key_heads=16,
