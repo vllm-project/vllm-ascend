@@ -103,7 +103,6 @@ from vllm_ascend.utils import (
     is_mtp_layer,
     is_rl_weight_update_enabled,
     maybe_trans_nz,
-    packed_fp4_page_sized_by_mamba_patch,
 )
 from vllm_ascend.weight_switch import ParallelOProjection, WeightSwitchConfig
 
@@ -292,9 +291,7 @@ def sparse_mla(
     dcp = getattr(metadata, "dcp_context", None) is not None
     hif8 = hif8_scales is not None
     if (hif8 or fp4) and metadata.smla_metadata is None:
-        raise RuntimeError(
-            "HIF8 and packed FP4 sparse MLA require a QuantSparseFlashMla metadata buffer."
-        )
+        raise RuntimeError("HIF8 and packed FP4 sparse MLA require a QuantSparseFlashMla metadata buffer.")
     if metadata.smla_metadata is not None:
         # The A5 DMA merges adjacent columns. Preserve the selected set while
         # sorting token positions and moving invalid padding to the end.
@@ -693,11 +690,7 @@ class AscendSFABackend(AttentionBackend):
             from vllm_ascend.hisparse.binding import customize_hisparse_source_spec
 
             return customize_hisparse_source_spec(spec)
-        if (
-            not packed_fp4_page_sized_by_mamba_patch()
-            and isinstance(spec, MLAAttentionSpec)
-            and spec.cache_dtype_str == "fp4"
-        ):
+        if isinstance(spec, MLAAttentionSpec) and spec.cache_dtype_str == "fp4":
             kv_lora_rank = getattr(spec, "kv_lora_rank", None)
             row_bytes = get_sfa_fp4_packed_head_dim(kv_lora_rank if kv_lora_rank is not None else spec.head_size)
             if spec.state_content_bytes != row_bytes and spec.head_size != row_bytes:
@@ -2574,8 +2567,10 @@ class AscendSFAImpl(MLAAttentionImpl):
                 q_pe = self.rope_single(q_pe, cos, sin)
             self._on_query_ready(ql_nope, q_pe, attn_metadata)
 
-            if kv_outputs is not None and self.uses_packed_sfa_main_cache and not getattr(
-                self, "enable_sparse_sfa_fp4", False
+            if (
+                kv_outputs is not None
+                and self.uses_packed_sfa_main_cache
+                and not getattr(self, "enable_sparse_sfa_fp4", False)
             ):
                 self._store_packed_kv_cache(k_pe, k_nope, knope_scale, kv_cache, slot_mapping_sfa, attn_metadata)
             # Fires even for a layer that skipped the write above: a sharing

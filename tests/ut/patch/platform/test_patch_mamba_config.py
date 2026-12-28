@@ -38,7 +38,7 @@ from vllm_ascend.patch.platform.patch_mamba_config import (
     _using_kv_store,
 )
 from vllm_ascend.platform import NPUPlatform
-from vllm_ascend.utils import get_mamba_cache_mode, packed_fp4_page_sized_by_mamba_patch
+from vllm_ascend.utils import get_mamba_cache_mode
 
 
 def _model_config(**text_config):
@@ -263,13 +263,12 @@ def test_backend_alignment_preserves_kpool_fp4_page_geometry(prefix_caching):
     # One packed FP4 row is 256 payload bytes plus 32 bf16 group scales.
     fp4_row_bytes = get_sfa_fp4_packed_head_dim(512)
     assert fp4_row_bytes == 320
-    if not packed_fp4_page_sized_by_mamba_patch():
-        from vllm.v1.kv_cache_interface import MLAAttentionSpec
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
-        forwarded = AscendIndexerKPoolBackend.customize_spec(
-            MLAAttentionSpec(block_size=1, num_kv_heads=1, head_size=512, dtype=torch.uint8, cache_dtype_str="fp4")
-        )
-        assert forwarded.state_content_bytes == fp4_row_bytes
+    forwarded = AscendIndexerKPoolBackend.customize_spec(
+        MLAAttentionSpec(block_size=1, num_kv_heads=1, head_size=512, dtype=torch.uint8, cache_dtype_str="fp4")
+    )
+    assert forwarded.state_content_bytes == fp4_row_bytes
     mamba_shapes = ((8, 24576), (64, 128, 128))
     mamba_dtypes = (torch.bfloat16, torch.float32)
     model_cls = SimpleNamespace(
@@ -290,13 +289,9 @@ def test_backend_alignment_preserves_kpool_fp4_page_geometry(prefix_caching):
     ):
         HybridAttentionMambaModelConfig.verify_and_update_config(config)
         mamba_raw_page_size = sum(
-            math.prod(shape) * get_dtype_size(dtype)
-            for shape, dtype in zip(mamba_shapes, mamba_dtypes, strict=True)
+            math.prod(shape) * get_dtype_size(dtype) for shape, dtype in zip(mamba_shapes, mamba_dtypes, strict=True)
         )
         runner_block_size = 14336
-        if packed_fp4_page_sized_by_mamba_patch():
-            assert config.cache_config.block_size == runner_block_size
-            assert config.cache_config.block_size * fp4_row_bytes == mamba_raw_page_size
 
         for _ in range(2):
             config.cache_config.block_size = backend.get_preferred_block_size(128)
