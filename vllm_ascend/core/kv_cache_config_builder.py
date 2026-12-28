@@ -37,6 +37,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.attention.context_parallel.generic_dcp import adjust_dcp_kv_cache_interleave_size
 from vllm_ascend.core.dflash_kv_cache import compact_dflash_pages, get_dflash_pools, resize_dspark_window
+from vllm_ascend.core.dspark_block_pool import DSparkWindowManager
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
@@ -121,6 +122,16 @@ class _DSparkKVCacheGroup(KVCacheGroup):
     draft_prefix_only: bool = field(default=False, compare=False)
     resident_context: bool = field(default=False, compare=False)
     backing_layers: dict[str, str] = field(default_factory=dict, compare=False)
+    paired_targets: tuple[KVCacheGroup, ...] = field(default=(), compare=False, repr=False)
+
+    def max_allocated_blocks_per_request(self, vllm_config: VllmConfig) -> int:
+        required = KVCacheGroup.max_allocated_blocks_per_request(self, vllm_config)
+        if not self.paired_targets:
+            return required
+        # Core sums group costs. Each target block already buys a draft
+        # block, so charge only the excess to get max(target, draft).
+        target = sum(g.max_allocated_blocks_per_request(vllm_config) for g in self.paired_targets)
+        return max(0, required - target)
 
 
 def _select_layout_policy(configs: dict[str, KVCacheLayerConfig]):
@@ -512,6 +523,9 @@ def _annotate_dspark_groups(groups, layer_configs):
             **{f.name: getattr(group, f.name) for f in fields(KVCacheGroup)},
             draft_prefix_only=all(layer_configs[name].is_draft for name in group.layer_names),
             resident_context=i in resident_groups,
+            paired_targets=tuple(g for g in groups if g is not group)
+            if group.manager_cls is DSparkWindowManager
+            else (),
         )
         for i, group in enumerate(groups)
     ]
@@ -523,6 +537,10 @@ def _get_disjoint_pools(vllm_config, groups: list[KVCacheGroup]) -> list[list[KV
         return None
     if (pools := get_dflash_pools(vllm_config, groups)) is not None:
         return pools
+    for draft in groups:
+        if draft.manager_cls is DSparkWindowManager:
+            # Place both ID spaces in non-overlapping regions of one slab.
+            return [[g for g in groups if g is not draft], [draft]]
 
     # Reserve a disjoint backing region for each replicated dense draft group.
     target_groups = []

@@ -25,7 +25,8 @@ from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
 from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheSpec, MambaSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_ascend.ascend_config import KVPPConfig, get_dspark_swa_block_size
+from vllm_ascend.ascend_config import KVPPConfig, get_dspark_swa_block_size, use_dspark_independent_block_pool
+from vllm_ascend.core.dspark_block_pool import DSparkWindowManager
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, SlidingWindowSpec
 from vllm_ascend.utils import is_qfa_int8_kv_quant
 
@@ -34,7 +35,10 @@ def _supports_hybrid_layout(config: VllmConfig, method: str) -> bool:
     speculative = getattr(config, "speculative_config", None)
     if speculative is None or speculative.method != method or not is_qfa_int8_kv_quant(config):
         return False
-    if config.cache_config.get_resolved_kv_cache_layout() is not KVCacheLayout.LBHNC:
+    layout = config.cache_config.get_resolved_kv_cache_layout()
+    if layout is not KVCacheLayout.LBHNC and not (
+        layout is KVCacheLayout.LBNHC and method == "dspark" and use_dspark_independent_block_pool(config)
+    ):
         return False
     if config.model_config.supports_kv_cache_grouping or config.scheduler_config.disable_hybrid_kv_cache_manager:
         return False
@@ -81,30 +85,46 @@ def _target_specs(config: VllmConfig, groups: list[KVCacheGroup], *, method: str
 
 
 def resize_dspark_window(config: VllmConfig, groups: list[KVCacheGroup]) -> list[KVCacheGroup]:
-    """Pack more draft tokens into an existing shared page without changing pool placement."""
+    """Choose shared-page packing or one independently allocated draft window."""
     span = get_dspark_swa_block_size(config)
-    if span is None:
+    private = use_dspark_independent_block_pool(config)
+    if span is None and not private:
         return groups
-    result = _try_dspark_window(config, groups, span)
+    result = _try_dspark_window(config, groups, span, private)
     if result is None:
-        logger.warning_once("Incompatible DSpark KV layout for dspark_swa_block_size=%d. Keeping native blocks.", span)
+        logger.warning_once(
+            "Incompatible DSpark KV layout for dspark_swa_block_size=%s, dspark_independent_block_pool=%s. "
+            "Keeping native blocks.",
+            span,
+            private,
+        )
         return groups
     return result
 
 
-def _try_dspark_window(config: VllmConfig, groups: list[KVCacheGroup], span: int) -> list[KVCacheGroup] | None:
+def _try_dspark_window(
+    config: VllmConfig, groups: list[KVCacheGroup], span: int | None, private: bool
+) -> list[KVCacheGroup] | None:
     targets = _target_specs(config, groups, method="dspark")
     if not targets or config.model_config.hf_config.model_type not in ("qwen3_5_moe", "qwen3_5_moe_text"):
         return None
-    # Use the full-attention span. A GDN state may span the whole model length.
-    full = {s.block_size for s in targets if isinstance(s, FullAttentionSpec)}
-    if len(full) != 1 or full.pop() % span or config.cache_config.prefix_match_unit not in (None, span):
+    # Connectors and event consumers address blocks by global ID.
+    if private and (
+        config.kv_transfer_config is not None
+        or getattr(getattr(config, "kv_events_config", None), "enable_kv_cache_events", False)
+    ):
         return None
     page = next(iter(targets)).page_size_bytes
     drafts = [g for g in groups if any(getattr(s, "is_draft", False) for s in g.kv_cache_specs.values())]
     if len(drafts) != 1 or not issubclass(drafts[0].manager_cls, DFlashSlidingWindowManager):
         return None
     window = drafts[0]
+    if span is None:
+        span = window.block_size
+    # Use the full-attention span. A GDN state may span the whole model length.
+    full = {s.block_size for s in targets if isinstance(s, FullAttentionSpec)}
+    if len(full) != 1 or full.pop() % span or config.cache_config.prefix_match_unit not in (None, span):
+        return None
     if span < window.block_size or span % window.block_size:
         return None
 
@@ -120,12 +140,19 @@ def _try_dspark_window(config: VllmConfig, groups: list[KVCacheGroup], span: int
         ):
             return None
         kernel = spec.block_stride_alignment.base
-        if span % kernel or page % ((span // kernel) * spec.dtype.itemsize):
+        if span % kernel:
             return None
+        resized = replace(spec, block_size=span, page_size_padded=None)
+        if private:
+            # The draft no longer aliases QFA/GDN. Pay for its native BF16
+            # payload, without the shared allocator's target-slot padding.
+            if resized.page_size_bytes % resized.get_block_stride_alignment():
+                return None
+            layers[name] = resized
+            continue
         # Each kernel page must have an integral BF16 stride. Keep all padding
         # within the original layer slot so the global block budget is unchanged.
-        resized = replace(spec, block_size=span, page_size_padded=None)
-        if resized.real_page_size_bytes > page:
+        if resized.real_page_size_bytes > page or page % ((span // kernel) * spec.dtype.itemsize):
             return None
         resized = replace(resized, page_size_padded=page)
         if page % resized.get_block_stride_alignment():
@@ -133,7 +160,14 @@ def _try_dspark_window(config: VllmConfig, groups: list[KVCacheGroup], span: int
         layers[name] = resized
 
     updated = replace(window, kv_cache_specs=layers, block_size=span)
-    logger.info_once("DSpark SWA manager block %d -> %d tokens, %d bytes per layer.", window.block_size, span, page)
+    if private:
+        updated = replace(updated, manager_config=replace(window.manager_config, manager_cls=DSparkWindowManager))
+    logger.info_once(
+        "DSpark SWA manager block %d -> %d tokens, %d bytes per layer.",
+        window.block_size,
+        span,
+        next(iter(layers.values())).page_size_bytes,
+    )
     return [updated if group is window else group for group in groups]
 
 

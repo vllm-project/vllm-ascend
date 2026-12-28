@@ -18,6 +18,7 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionBackend
 from vllm_ascend.core.dflash_kv_cache import compact_dflash_pages, get_dflash_pools
+from vllm_ascend.core.dspark_block_pool import DSparkWindowManager
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import align_swa_blocks
@@ -209,6 +210,132 @@ def test_dspark_native_layout_fallback(monkeypatch):
     config.cache_config.kv_cache_layout = "LBNHC"
     config.additional_config["dspark_swa_block_size"] = 2048
     assert _plan(config, layers).kv_cache_groups[-1].block_size == 128
+
+
+def _private_manager(config, layers, budget=64):
+    config.additional_config["dspark_independent_block_pool"] = True
+    plan = _plan(config, layers, num_blocks=budget)
+    scheduler, hashing = resolve_kv_cache_block_sizes(plan, config)
+    manager = KVCacheManager(
+        plan,
+        max_model_len=262144,
+        scheduler_block_size=scheduler,
+        hash_block_size=hashing,
+        enable_caching=config.cache_config.enable_prefix_caching,
+    )
+    return plan, manager, manager.coordinator.single_type_managers[-1]
+
+
+@pytest.mark.parametrize("layout", [KVCacheLayout.LBHNC, KVCacheLayout.LBNHC])
+@pytest.mark.parametrize("span", [128, 2048])
+def test_dspark_private_storage(monkeypatch, layout, span):
+    config, layers = _dspark_35b(monkeypatch, prefix=True)
+    config.cache_config.kv_cache_layout = layout.name
+    if span != 128:
+        config.additional_config["dspark_swa_block_size"] = span
+    plan, manager, draft = _private_manager(config, layers, budget=2)
+    assert isinstance(draft, DSparkWindowManager)
+    assert plan.dspark_draft_only_group_ids == (4,)
+    assert draft.block_pool is not manager.block_pool
+    assert draft.block_pool.null_block is not manager.block_pool.null_block
+    assert plan.kv_cache_tensors[0].size == 2 * (10 * 4096 * 1032 + 5 * span * 2048)
+    views = attn_utils.allocate_kv_cache_main(plan, torch.device("cpu"), layout, [4096] * 3 + [128, 128])
+    for view in views["target0"]:
+        view.fill_(1)
+    for i in range(5):
+        for view in views[f"swa{i}"]:
+            assert view.shape[0] == 2 * span // 128
+            view.zero_()
+    assert all(torch.all(view == 1) for view in views["target0"])
+
+
+@pytest.mark.parametrize("length", [4096, 262144])
+def test_dspark_private_capacity_uses_larger_demand(monkeypatch, length):
+    config, layers = _dspark_35b(monkeypatch)
+    config.model_config.max_model_len = length
+    config.max_in_flight_tokens = 32768
+    native = _plan(config, layers)
+    required = [g.max_allocated_blocks_per_request(config) for g in native.kv_cache_groups]
+    config.additional_config["dspark_independent_block_pool"] = True
+    private = _plan(config, layers)
+    demand = sum(g.max_allocated_blocks_per_request(config) for g in private.kv_cache_groups)
+    assert demand == max(sum(required[:-1]), required[-1])
+    assert demand < sum(required)
+
+
+def test_dspark_private_admission_and_free(monkeypatch):
+    config, layers = _dspark_35b(monkeypatch)
+    _, manager, draft = _private_manager(config, layers)
+    target = manager.block_pool
+    pool = draft.block_pool
+    assert pool.get_num_free_blocks() == target.get_num_free_blocks() == 63
+    for reserve in (True, False):
+        args = ("req", 131072 + 7, ((),) * 5, 0, 0, 0, 131072)
+        needed = manager.coordinator.get_num_blocks_to_allocate(*args, apply_admission_cap=reserve)
+        assert 0 < needed <= 36
+        held = pool.get_new_blocks(62)
+        assert manager.coordinator.get_num_blocks_to_allocate(*args, apply_admission_cap=reserve) > 63
+        assert target.get_num_free_blocks() == 63
+        pool.free_blocks(held)
+    manager.coordinator.allocate_new_blocks("req", 131072 + 7, 131072)
+    assert target.get_num_free_blocks() == 63 - 36
+    assert pool.get_num_free_blocks() == 63 - 18
+    # A deferred scheduler free can return a mixed list to the primary pool.
+    blocks = manager.coordinator.pop_blocks_for_free(SimpleNamespace(request_id="req"))
+    target.free_blocks(blocks)
+    assert pool.get_num_free_blocks() == target.get_num_free_blocks() == 63
+
+
+def test_dspark_private_zeroing_ids_leave_tables_untouched(monkeypatch):
+    config, layers = _dspark_35b(monkeypatch)
+    config.additional_config["dspark_independent_block_pool"] = True
+    plan = _plan(config, layers, num_blocks=64)
+    plan.needs_kv_cache_zeroing = True
+    scheduler, hashing = resolve_kv_cache_block_sizes(plan, config)
+    manager = KVCacheManager(
+        plan, max_model_len=262144, scheduler_block_size=scheduler, hash_block_size=hashing, enable_caching=False
+    )
+    manager.coordinator.allocate_new_blocks("req", 4096 + 7, 4096)
+    blocks = manager.coordinator.get_blocks("req")
+    ids = manager.take_new_block_ids()
+    assert [i for i in ids if i < 0] == [-b.block_id for b in blocks[-1] if not b.is_null]
+    assert any(i < 0 for i in ids) and any(i > 0 for i in ids)
+    assert all(b.block_id >= 0 for group in blocks for b in group)
+    assert not manager.take_new_block_ids()
+
+
+def test_dspark_private_prefix_lifecycle(monkeypatch):
+    config, layers = _dspark_35b(monkeypatch, prefix=True)
+    _, manager, draft = _private_manager(config, layers)
+    target = manager.block_pool
+    pool = draft.block_pool
+    req = SimpleNamespace(block_hashes=[b"a" * 32])
+    blocks = pool.get_new_blocks(1)
+    other = target.get_new_blocks(1)
+    assert blocks[0].block_id == other[0].block_id
+    pool.cache_full_blocks(req, blocks, 0, 1, draft.block_size, 4)
+    assert pool.get_cached_block(req.block_hashes[0], [4]) == blocks
+    assert target.get_cached_block(req.block_hashes[0], [4]) is None
+    assert pool.is_block_unmaterialized(blocks[0])
+    manager.coordinator.new_step_starts()
+    assert not pool.is_block_unmaterialized(blocks[0])
+    target.free_blocks(other)
+    pool.free_blocks(blocks)
+    assert manager.reset_prefix_cache()
+    assert pool.get_cached_block(req.block_hashes[0], [4]) is None
+
+
+@pytest.mark.parametrize("source", ["events", "transfer", "pp"])
+def test_dspark_private_pool_fallback(monkeypatch, source):
+    config, layers = _dspark_35b(monkeypatch)
+    config.additional_config["dspark_independent_block_pool"] = True
+    if source == "transfer":
+        config.kv_transfer_config = KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role="kv_consumer")
+    elif source == "events":
+        config.kv_events_config = SimpleNamespace(enable_kv_cache_events=True)
+    else:
+        config.parallel_config.pipeline_parallel_size = 2
+    assert _plan(config, layers).kv_cache_groups[-1].manager_cls is DFlashSlidingWindowManager
 
 
 @pytest.mark.parametrize("span,unit", [(192, None), (4096, None), (2048, 128)])

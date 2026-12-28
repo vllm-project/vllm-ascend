@@ -79,6 +79,7 @@ from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.attention.mxfp_v_scale import MXFPScalePages
+from vllm_ascend.core.dspark_block_pool import DSparkWindowManager
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
@@ -155,6 +156,7 @@ from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.spec_decode import can_reuse_speculator, init_speculator
 from vllm_ascend.worker.v2.utils import (
     AscendV2KVBlockZeroer,
+    DSparkBlockZeroer,
     MXFPVScaleBlockZeroer,
     communicator_switch,
     prepare_v41_source_rope,
@@ -499,14 +501,30 @@ class NPUModelRunner(GPUModelRunner):
         all_groups = (*self.attn_groups, *(getattr(self.speculator, "attn_groups", None) or ()))
         layers = self.compilation_config.static_forward_context
         num_blocks = self.kv_cache_config.num_blocks
-        zeroer = AscendV2KVBlockZeroer(
-            self.device,
-            attn_groups_iter=(g for groups in all_groups for g in groups),
-            kernel_block_sizes=self.kernel_block_sizes,
-            static_forward_context=layers,
-            num_blocks=num_blocks,
-            excluded_cache_components=excluded_cache_components,
-        )
+        groups = [group for batch in all_groups for group in batch]
+
+        def build_zeroer(selected):
+            return AscendV2KVBlockZeroer(
+                self.device,
+                attn_groups_iter=selected,
+                kernel_block_sizes=self.kernel_block_sizes,
+                static_forward_context=layers,
+                num_blocks=num_blocks,
+                excluded_cache_components=excluded_cache_components,
+            )
+
+        private_ids = {
+            i
+            for i, group in enumerate(getattr(self.kv_cache_config, "kv_cache_groups", ()))
+            if getattr(group, "manager_cls", None) is DSparkWindowManager
+        }
+        if private_ids:
+            self.kv_block_zeroer = DSparkBlockZeroer(
+                build_zeroer([g for g in groups if g.kv_cache_group_id not in private_ids]),
+                build_zeroer([g for g in groups if g.kv_cache_group_id in private_ids]),
+            )
+            return
+        zeroer = build_zeroer(groups)
         scale_pages = MXFPScalePages(layers.values(), num_blocks)
         self.kv_block_zeroer = MXFPVScaleBlockZeroer(zeroer, scale_pages) if scale_pages.layouts else zeroer
 

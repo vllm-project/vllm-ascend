@@ -182,6 +182,11 @@ def get_dspark_swa_block_size(vllm_config: VllmConfig) -> int | None:
     return None if value is None else TypeAdapter(DSparkSWABlockSize).validate_python(value)
 
 
+def use_dspark_independent_block_pool(vllm_config: VllmConfig) -> bool:
+    key = "dspark_independent_block_pool"
+    return validate_additional_config_bool((vllm_config.additional_config or {}).get(key, False), key)
+
+
 @config(config=ConfigDict(frozen=True))
 class KVPPConfig:
     """Configuration for KV layer parallelism on Ascend."""
@@ -783,6 +788,7 @@ class AscendConfig:
             "multistream_overlap_shared_expert": false,
             "kv_pool_range_debug": false,
             "dspark_swa_block_size": null,
+            "dspark_independent_block_pool": false,
             "kv_pool_get_merge_layers": 1,
             "sfa_dcp_force_tmajor_restore": false,
             "enable_force_eplb": false,
@@ -923,6 +929,7 @@ class AscendConfig:
     multistream_overlap_shared_expert: bool = False
     kv_pool_range_debug: bool = False
     dspark_swa_block_size: DSparkSWABlockSize | None = None
+    dspark_independent_block_pool: bool = False
     kv_pool_get_merge_layers: int = Field(default=1, ge=1, strict=True)
     sfa_dcp_force_tmajor_restore: bool = False
     enable_force_eplb: bool = False
