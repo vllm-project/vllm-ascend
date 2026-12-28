@@ -155,6 +155,62 @@ def test_finegrained_tp_groups_follow_the_global_rank_layout(
         init_ascend_model_parallel(parallel)
         call = next(call for call in create.call_args_list if call.kwargs.get("group_name") == group_name)
         assert call.args[0] == expected_groups
+        assert sorted(rank for group in call.args[0] for rank in group) == list(range(world_size))
+        destroy_ascend_model_parallel()
+
+
+def _expected_finegrained_tp_groups(external_dp, dp, pp, pcp, tp, group_size):
+    """Build expected groups from the global (ExternalDP, DP, PP, PCP, TP) rank layout."""
+
+    def rank(ext, d, p, c, t):
+        return (((ext * dp + d) * pp + p) * pcp + c) * tp + t
+
+    groups = []
+    for ext in range(external_dp):
+        for p in range(pp):
+            for c in range(pcp):
+                for d_start in range(0, dp, group_size):
+                    for t in range(tp):
+                        groups.append([rank(ext, d, p, c, t) for d in range(d_start, d_start + group_size)])
+    return groups
+
+
+def test_finegrained_tp_groups_cover_all_parallel_axes(mock_distributed, monkeypatch):
+    # Every axis of the global (ExternalDP, DP, PP, PCP, TP) layout is active.
+    # Two distinct fine-grained TP sizes exercise two separate group names.
+    external_dp, dp, pp, pcp, tp = 2, 4, 2, 2, 2
+    world_size = external_dp * dp * pp * pcp * tp
+    config = SimpleNamespace(
+        kvpp_config=SimpleNamespace(size=1),
+        pd_tp_ratio=1,
+        pd_head_ratio=1,
+        finegrained_tp_config=FinegrainedTPConfig(
+            lmhead_tensor_parallel_size=2,
+            embedding_tensor_parallel_size=4,
+        ),
+    )
+    parallel = ParallelConfig(
+        tensor_parallel_size=tp,
+        data_parallel_size=dp,
+        pipeline_parallel_size=pp,
+        prefill_context_parallel_size=pcp,
+    )
+    monkeypatch.setattr(parallel_state.torch.distributed, "get_world_size", lambda: world_size)
+    monkeypatch.setattr(parallel_state, "get_ascend_config", lambda: config)
+    monkeypatch.setattr(parallel_state, "model_parallel_initialized", lambda: False)
+    with patch.object(parallel_state, "init_model_parallel_group") as create:
+        init_ascend_model_parallel(parallel)
+        finegrained_calls = [
+            (call.kwargs.get("group_name"), call.args[0])
+            for call in create.call_args_list
+            if call.kwargs.get("group_name") in {"lmheadtp", "emtp"}
+        ]
+        assert [name for name, _ in finegrained_calls] == ["lmheadtp", "emtp"]
+        for (group_name, groups), group_size in zip(finegrained_calls, (2, 4)):
+            assert groups == _expected_finegrained_tp_groups(external_dp, dp, pp, pcp, tp, group_size), group_name
+            assert all(len(group) == group_size for group in groups), group_name
+            # Every global rank belongs to exactly one group under this group name.
+            assert sorted(rank for group in groups for rank in group) == list(range(world_size)), group_name
         destroy_ascend_model_parallel()
 
 
