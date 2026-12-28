@@ -88,6 +88,7 @@ class TestSharedProgress(unittest.TestCase):
         config = types.SimpleNamespace(
             parallel_config=parallel, quant_config=None, speculative_config=None, lora_config=None
         )
+        config.model_config = types.SimpleNamespace(hf_text_config=types.SimpleNamespace(model_type="qwen4_exp_text"))
         extra = types.SimpleNamespace(in_profile_run=False, is_draft_model=False)
         metadata = types.SimpleNamespace(num_prefills=0, num_decode_tokens=1)
         group = types.SimpleNamespace(world_size=4)
@@ -126,6 +127,7 @@ class TestSharedProgress(unittest.TestCase):
                 (config, "speculative_config", object()),
                 (config, "lora_config", object()),
                 (value.quant, "is_quant", True),
+                (config.model_config.hf_text_config, "model_type", "other_latent_moe"),
                 (extra, "is_draft_model", True),
                 (extra, "in_profile_run", True),
             ):

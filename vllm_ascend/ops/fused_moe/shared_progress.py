@@ -45,6 +45,11 @@ def can_advance_shared_independently(method, value, quant_method) -> bool:
     if type(method).__name__ != "MC2CommImpl" or type(quant_method).__name__ != "AscendUnquantizedFusedMoEMethod":
         return False
     config = get_current_vllm_config()
+    text_config = getattr(config.model_config, "hf_text_config", None)
+    if getattr(text_config, "model_type", None) not in ("qwen4_exp", "qwen4_exp_text"):
+        # Other model runners can consume routed_dispatch_start for latent
+        # projection dependencies, even when their shared weights are BF16.
+        return False
     parallel = config.parallel_config
     if (
         parallel.tensor_parallel_size != 4
