@@ -70,7 +70,7 @@ def _allow_triton_block_batching_during_capture():
     if original is None:
         yield
         return
-    _bb._capture_state = lambda: False
+    _bb._capture_state = (lambda *args, **kwargs: False) if callable(original) else False
     try:
         yield
     finally:
@@ -147,11 +147,9 @@ class ACLGraphWrapper:
         if preserve_sizes is None and self.preserve_prefill_block_batching:
             # Default policy: only buckets newly added to the prefill grid keep
             # eager block-batching numerics; baseline buckets stay unchanged.
-            prefill_sizes = getattr(self.compilation_config, "prefill_cudagraph_capture_token_sizes", None)
-            shared_sizes = getattr(self.compilation_config, "cudagraph_capture_sizes", None)
-            if prefill_sizes is not None and shared_sizes is not None:
-                preserved = sorted({int(size) for size in prefill_sizes} - {int(size) for size in shared_sizes})
-                preserve_sizes = preserved if preserved else []
+            prefill_sizes = getattr(self.compilation_config, "prefill_cudagraph_capture_token_sizes", None) or []
+            shared_sizes = getattr(self.compilation_config, "cudagraph_capture_sizes", None) or []
+            preserve_sizes = sorted({int(size) for size in prefill_sizes} - {int(size) for size in shared_sizes})
         self.preserve_prefill_block_batching_sizes = (
             None if preserve_sizes is None else {int(size) for size in preserve_sizes}
         )

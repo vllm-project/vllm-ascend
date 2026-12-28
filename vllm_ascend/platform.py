@@ -1679,6 +1679,10 @@ def _setup_compile_backend(
         scheduler_config.max_num_batched_tokens = max_num_tokens
 
     compilation_config.cudagraph_num_of_warmups = 1
+    # Resolve the default capture sizes before appending prefill buckets so an
+    # unset legacy cudagraph_capture_sizes cannot collapse the prefill grid to
+    # only the added bucket.
+    vllm_config._set_cudagraph_sizes()
     prefill_piecewise_cfg = getattr(
         getattr(ascend_config, "ascend_compilation_config", None),
         "enable_prefill_piecewise_cudagraph",
@@ -1691,10 +1695,12 @@ def _setup_compile_backend(
             None,
         )
         if prefill_capture_sizes is None:
-            # Keep already-configured prefill buckets and add the exact
-            # 39-token Qwen4 main-example bucket.
-            shared_sizes = list(compilation_config.cudagraph_capture_sizes or [])
-            prefill_capture_sizes = sorted({*shared_sizes, 39})
+            # Keep the resolved prefill buckets and add the exact 39-token
+            # Qwen4 main-example bucket.
+            base_prefill_sizes = list(compilation_config.prefill_cudagraph_capture_token_sizes or [])
+            if not base_prefill_sizes:
+                base_prefill_sizes = list(compilation_config.cudagraph_capture_sizes or [])
+            prefill_capture_sizes = sorted({*base_prefill_sizes, 39})
         if prefill_capture_sizes is not None:
             if not compilation_config.cudagraph_mode.has_piecewise_cudagraphs():
                 logger.warning_once(
@@ -1716,7 +1722,6 @@ def _setup_compile_backend(
                         "Invalid prefill_cudagraph_capture_token_sizes=%s; keeping defaults.",
                         prefill_capture_sizes,
                     )
-    vllm_config._set_cudagraph_sizes()
     if compilation_config.cudagraph_mode != CUDAGraphMode.NONE and not vllm_config.model_config.enforce_eager:
         prefill_sizes = compilation_config.prefill_cudagraph_capture_token_sizes
         original_sizes = list(
