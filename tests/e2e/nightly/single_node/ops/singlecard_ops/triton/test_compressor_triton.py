@@ -80,26 +80,48 @@ def _projected_reference(kv, scores, state, metadata, prev_rows, prev_indices):
                 elif prev_rows is not None and prev_indices[request] >= 0:
                     previous = prev_rows[prev_indices[request]]
                 else:
-                    previous = state[block, (position - 1) % STATE_RING_ROWS]
+                    previous = state[block, (position - 1) % state.shape[1]]
                 pair_k = torch.stack((previous[:width], kv[base + offset]))
                 pair_s = torch.stack((previous[width:], scores[base + offset]))
                 out[base + offset] = (pair_s.softmax(0) * pair_k).sum(0).bfloat16()
-            updated[block, position % STATE_RING_ROWS] = torch.cat((kv[base + offset], scores[base + offset]))
+            updated[block, position % state.shape[1]] = torch.cat((kv[base + offset], scores[base + offset]))
     return out, updated
 
 
+def test_c2_rejects_overlapping_pages():
+    kv = torch.ones(1, 512)
+    state = torch.empty(1, 8, 1024).expand(2, -1, -1)
+    with pytest.raises(ValueError, match="pages overlap"):
+        compressor_from_projected(
+            kv,
+            kv,
+            state,
+            torch.zeros(5, 1, dtype=torch.int32),
+            kv.bfloat16(),
+            max_query_len=1,
+            num_cores=1,
+            prev_rows=None,
+            prev_row_indices=None,
+        )
+
+
+@pytest.mark.parametrize("rows,pitch_bytes", [(8, 369280), (8, 132864), (8, 122624), (16, 131072), (32, 132864)])
 @torch.inference_mode()
-def test_c2_strided_projections_across_chunks():
+def test_c2_strided_projections_across_chunks(rows, pitch_bytes):
     generator = torch.Generator().manual_seed(308)
     width, chunk_size = 512, 3
-    expected_ring = torch.randn(2, STATE_RING_ROWS, 2 * width, generator=generator)
+    expected_ring = torch.randn(2, rows, 2 * width, generator=generator)
     contiguous_ring = expected_ring.npu()
-    strided_ring = contiguous_ring.clone()
+    # Interleaved layers leave unrelated bytes between successive state pages.
+    page = rows * 2 * width
+    backing = torch.full((2, pitch_bytes // 4), -7.0, dtype=torch.float32, device="npu")
+    strided_ring = backing[:, :page].view(2, rows, 2 * width)
+    strided_ring.copy_(contiguous_ring)
     contiguous_out = torch.empty((chunk_size, width), dtype=torch.bfloat16, device="npu")
     strided_out = torch.empty_like(contiguous_out)
 
     # The first token in the second chunk pools with the row written at ring slot zero.
-    for start in (STATE_RING_ROWS - 2, STATE_RING_ROWS + 1):
+    for start in (rows - 2, rows + 1):
         scores = torch.randn(chunk_size, width, generator=generator)
         kv = torch.randn(chunk_size, width, generator=generator)
         metadata = torch.tensor([[start], [chunk_size], [0], [0], [1]], dtype=torch.int32)
@@ -126,6 +148,7 @@ def test_c2_strided_projections_across_chunks():
             )
             torch.testing.assert_close(out.cpu(), expected_out, rtol=2**-6, atol=2**-6)
             torch.testing.assert_close(ring.cpu(), expected_ring, rtol=0, atol=0)
+        assert (backing[:, page:].cpu() == -7).all()
         torch.testing.assert_close(strided_out.cpu(), contiguous_out.cpu(), rtol=0, atol=0)
 
 
