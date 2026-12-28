@@ -1,0 +1,8 @@
+pr: 28901
+entries:
+  - category: performance
+    hardware: [A2, A3]
+    text: >-
+      Validate the out variant and matching workspace on A2 and A3 using
+      batch-invariant ops. Check numerical equality and profile workspace queries,
+      temporary memory and per-phase copies on mixed batches.
