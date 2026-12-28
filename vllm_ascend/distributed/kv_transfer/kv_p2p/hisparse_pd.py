@@ -8,7 +8,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from functools import partial
-from typing import Any, NamedTuple, cast
+from typing import Any, ClassVar, NamedTuple, cast
 
 import numpy as np
 import numpy.typing as npt
@@ -1100,6 +1100,10 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
 
 
 class _HiSparsePDWorker(_HiSparseDestinationCaches, _MemFabricPullWorker):
+    # HiSparse producer (HBM Prefill KV) and consumer (Host Source + NPU
+    # Indexer) cache layouts are mutually exclusive, so kv_both must stay
+    # fail-closed even when _MemFabricPullWorker gains dual-role support.
+    SUPPORTS_KV_BOTH: ClassVar[bool] = False
     receiving_thread_cls = _HiSparsePullThread
 
     def __init__(

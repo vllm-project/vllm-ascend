@@ -3897,6 +3897,12 @@ def test_pull_unequal_tp_p_tp4_to_d_tp2_packed_components() -> None:
 
 
 def test_pull_worker_supports_kv_both_and_push_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
+        _HiSparsePDWorker,
+    )
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import (
+        _MemFabricPullWorker,
+    )
     from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import (
         MooncakePushConnectorWorker,
     )
@@ -3920,3 +3926,10 @@ def test_pull_worker_supports_kv_both_and_push_fails_closed(monkeypatch: pytest.
 
     with pytest.raises(ValueError, match="exactly one KV transfer role"):
         MooncakePushConnectorWorker(both_cfg, "engine-push", kv_cache_cfg)  # type: ignore[arg-type]
+
+    assert _MemFabricPullWorker.SUPPORTS_KV_BOTH is False
+    assert _HiSparsePDWorker.SUPPORTS_KV_BOTH is False
+    with pytest.raises(ValueError, match="exactly one KV transfer role"):
+        _MemFabricPullWorker(both_cfg, "engine-mf", kv_cache_cfg)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="exactly one KV transfer role"):
+        _HiSparsePDWorker(both_cfg, "engine-hisparse", kv_cache_cfg)  # type: ignore[arg-type]

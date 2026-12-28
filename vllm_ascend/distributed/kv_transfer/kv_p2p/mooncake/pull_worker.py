@@ -1830,4 +1830,6 @@ __all__ = [
 
 
 class _MemFabricPullWorker(_MemFabricTransport, MooncakePullConnectorWorker):
-    pass
+    # MemFabric transport selects a single role until dual-role MemFabric
+    # support lands; fail closed for kv_role="kv_both" here.
+    SUPPORTS_KV_BOTH: ClassVar[bool] = False
