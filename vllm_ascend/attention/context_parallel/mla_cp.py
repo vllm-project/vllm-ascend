@@ -822,8 +822,14 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
         # shape of knope/k_pe for npu graph mode should be:
         # [num_blocks, num_kv_heads, block_size, self.kv_lora_rank/self.qk_rope_head_dim]
         num_heads = q_nope.size(1)
+        cache_rank = getattr(self, "kv_cache_lora_rank", self.kv_lora_rank)
+        if cache_rank < self.kv_lora_rank:
+            raise ValueError(
+                "MLA physical KV cache rank cannot be smaller than its "
+                f"semantic rank: cache={cache_rank}, semantic={self.kv_lora_rank}"
+            )
         # Use DCP-local computed token counts to build sequence lengths and masks.
-        k_nope = k_nope.view(-1, self.num_kv_heads, block_size, self.kv_lora_rank)
+        k_nope = k_nope.view(-1, self.num_kv_heads, block_size, cache_rank)
         k_pe = k_pe.view(-1, self.num_kv_heads, block_size, self.qk_rope_head_dim)
 
         actual_seq_lengths = None
@@ -860,6 +866,14 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
             q_pe = q_pe.view(num_tokens, num_heads, 1, -1)
             sparse_mode = 0
             spec_attn_mask = None
+
+        if cache_rank > self.kv_lora_rank:
+            # Mistral 4 pads its physical MLA KV cache (e.g. 256 -> 512); the
+            # FIA kernel requires query/key D in {128, 512} with RoPE, so pad
+            # the absorbed query the same way the non-DCP decode path does.
+            q_nope = torch.nn.functional.pad(
+                q_nope, (0, cache_rank - self.kv_lora_rank), "constant", 0
+            )
 
         common_kwargs = {
             "query_rope": q_pe,
@@ -936,6 +950,8 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
 
         # Update out&lse
         attn_output = self._merge_dcp_attention_output(attn_output, softmax_lse)
+        if cache_rank > self.kv_lora_rank:
+            attn_output = attn_output[..., : self.kv_lora_rank]
         return self._v_up_proj_batch_major(attn_output)
 
     def _reorg_kvcache(
