@@ -45,6 +45,7 @@ from vllm_ascend.attention.context_parallel.common_cp import (
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.models.deepseek_v41.engram import model_state as engram_state
 from vllm_ascend.models.glm5next.kda import Glm5NextGDNHostMetadataBuilder
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import states as states_module
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
@@ -227,7 +228,11 @@ def test_dcp_prefill_matches_upstream_pcp_partition(length):
         assert manager.get_num_tokens_for_dispatch(*inputs) == peak
         with patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu):
             local = _partition_batch(manager, batch)
-        rows = [i for _, start, size in pcp._iter_rank_chunks(rank, *inputs) for i in range(start, start + size)]
+        if vllm_version_is("0.36.0"):
+            chunks = pcp._iter_rank_chunks(rank, *inputs)
+        else:
+            chunks = pcp._partition_queries(*inputs)[rank]
+        rows = [i for _, start, size in chunks for i in range(start, start + size)]
         assert local.num_tokens_after_padding == peak
         assert local.num_tokens == len(rows)
         torch.testing.assert_close(local.input_ids[: local.num_tokens], batch.input_ids[rows])
