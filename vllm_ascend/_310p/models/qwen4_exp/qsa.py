@@ -13,7 +13,7 @@ from .native_decode_schedule import (
     supports_native_heads,
 )
 from .native_ops import transformer_ops
-from .qsa_sparse import eager_paged_qsa, graph_paged_qsa, supports_native_selection
+from .qsa_sparse import prepared_paged_qsa, supports_native_selection, variable_paged_qsa
 
 
 def use_native_qsa(vllm_config, layers=()):
@@ -69,39 +69,13 @@ def configure_paged_qsa(self, vllm_config):
 
 
 def run_paged_qsa(self, hidden_states, positions, query, key, value, output, metadata, main_metadata, side_metadata):
-    # The upstream constructor uses a BF16 configuration for its projection
-    # checks. Verify the actual tensors before making any paged cache writes.
+    # Validate both paths before updating the indexer or the main cache.
     if query.dtype == torch.float16 and any(t.dtype != query.dtype for t in (key, value, *self.kv_cache)):
         raise ValueError("310P FP16 QSA requires matching K/V projections and cache dtype")
-    decode_inputs = getattr(main_metadata, "qsa_310_decode_inputs", None)
-    if decode_inputs is not None:
-        graph_paged_qsa(
-            self.indexer,
-            hidden_states,
-            positions,
-            query,
-            key,
-            value,
-            self.kv_cache,
-            output,
-            decode_inputs,
-            self.impl.scale,
-            self._indexer_budget,
-        )
-        return
+    args = self.indexer, hidden_states, positions, query, key, value, self.kv_cache, output
+    inputs = getattr(main_metadata, "qsa_310_decode_inputs", None)
+    if inputs is not None:
+        return prepared_paged_qsa(*args, inputs, self.impl.scale, self._indexer_budget)
+
     compressed = metadata[self.indexer.compressed_key_cache.prefix] if self._needs_indexer_cache else None
-    eager_paged_qsa(
-        self.indexer,
-        hidden_states,
-        positions,
-        query,
-        key,
-        value,
-        self.kv_cache,
-        output,
-        main_metadata,
-        side_metadata,
-        compressed,
-        self.impl.scale,
-        self._indexer_budget,
-    )
+    variable_paged_qsa(*args, main_metadata, side_metadata, compressed, self.impl.scale, self._indexer_budget)

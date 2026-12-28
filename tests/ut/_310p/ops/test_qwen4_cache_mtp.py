@@ -20,11 +20,12 @@ from vllm_ascend._310p.models.qwen4_exp.ple import (
 )
 from vllm_ascend._310p.models.qwen4_exp.qsa import configure_paged_qsa, use_native_qsa
 from vllm_ascend._310p.models.qwen4_exp.qsa_inputs import QSADecodeBatch, QSADecodeRow, stage_device_rows
+from vllm_ascend._310p.models.qwen4_exp.qsa_metadata import QSARequest
 from vllm_ascend._310p.models.qwen4_exp.qsa_sparse import (
     _select_top_groups,
     _selected_tokens,
     _update_indexer,
-    graph_paged_qsa,
+    prepared_paged_qsa,
 )
 from vllm_ascend._310p.worker.v2.model_state import Ascend310PMambaHybridModelState
 
@@ -50,7 +51,7 @@ def test_native_dispatch_requires_prepared_index_caches(monkeypatch, limit, avai
     monkeypatch.setattr(qsa, "transformer_ops", lambda: available[-1])
     state = SimpleNamespace(vllm_config=config, _graph_qsa_layers=layers)
     AscendQwen4Exp310ModelState._resolve_qsa_backend(state)
-    assert state._allow_native_qsa is state._use_native_qsa_decode is expected
+    assert state._use_native_qsa_decode is expected
 
 
 def _qsa_config(drafts=0, *, limit=4096, budget=2048, ratio=4, eager=True):
@@ -173,7 +174,8 @@ def test_qsa_prefix_and_rejected_keys(drafts, tail):
     def append(start, values):
         pos = torch.arange(start, start + len(values))
         raw = SimpleNamespace(block_table=torch.tensor([[1]]), logical_positions=pos, slot_mapping=8 + pos % 8)
-        _update_indexer(indexer, values.view(-1, 1, 1), pos, raw, compressed, [0, len(values)], pos.tolist())
+        request = QSARequest(0, 0, len(values), 0, None)
+        _update_indexer(indexer, values.view(-1, 1, 1), pos, raw, compressed, [request], pos.tolist())
 
     if tail:
         append(16, torch.arange(16.0, 16 + tail))
@@ -355,7 +357,7 @@ def test_graph_sparse_verify_causal_and_rollback(width, tail):
         values = proposed.view(-1, 1, 1)
         zero = torch.zeros_like(values)
         out = torch.empty_like(values)
-        graph_paged_qsa(idx, values, positions, zero, zero, values, cache, out, QSADecodeBatch(rows), 1.0, 8)
+        prepared_paged_qsa(idx, values, positions, zero, zero, values, cache, out, QSADecodeBatch(rows), 1.0, 8)
         for i, pos in enumerate(positions.tolist()):
             closed = (pos + 1) // 4 * 4
             # Positive, increasing group means select the two newest groups.

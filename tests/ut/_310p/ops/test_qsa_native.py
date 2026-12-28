@@ -34,17 +34,17 @@ def test_eager_dense_rows_skip_empty_requests_and_padding(monkeypatch):
     out = torch.ones_like(q)
     args = (None, None, None, q, q, v, cache, out, main, raw, None, 1.0)
     with pytest.raises(ValueError, match="indexer budget"):
-        qsa_sparse.eager_paged_qsa(*args, 1)
+        qsa_sparse.variable_paged_qsa(*args, 1)
     assert not cache[1].any()
-    qsa_sparse.eager_paged_qsa(*args, 2)
+    qsa_sparse.variable_paged_qsa(*args, 2)
     torch.testing.assert_close(out.flatten(), torch.tensor([2.0, 3.0, 9.0, 0.0]))
     torch.testing.assert_close(cache[1].flatten(), torch.tensor([9.0, 0.0, 2.0, 4.0, 0.0, 0.0]))
 
     # Enabling indexer history must not change the dense prefix or read padding.
     update = Mock(return_value=(q, cache[0]))
     monkeypatch.setattr(qsa_sparse, "_update_indexer", update)
-    qsa_sparse.eager_paged_qsa(None, q, raw.logical_positions, q, q, v, cache, out, main, raw, main, 1.0, 2)
-    assert update.call_args.args[-2] == [0, 2, 2, 3, 3]
+    qsa_sparse.variable_paged_qsa(None, q, raw.logical_positions, q, q, v, cache, out, main, raw, main, 1.0, 2)
+    assert [r[:3] for r in update.call_args.args[-2]] == [(0, 0, 2), (2, 2, 3)]
     torch.testing.assert_close(out.flatten(), torch.tensor([2.0, 3.0, 9.0, 0.0]))
 
 
@@ -128,9 +128,8 @@ def test_eager_dispatch_keeps_prefill_separate(monkeypatch, short, budget, ratio
     raw = SimpleNamespace(
         num_actual_tokens=n, num_decodes=1, logical_positions=positions, query_start_loc=torch.tensor([0, 1, n])
     )
+    raw.qsa_310_request_plan = qsa_metadata.build_request_plan(raw, budget, phases, native_decode=True)
     main = SimpleNamespace(
-        qsa_310_allow_native_decode=True,
-        qsa_310_is_prefilling=phases,
         slot_mapping=torch.arange(n),
         block_table=torch.tensor([[2], [5]]),
     )
@@ -152,7 +151,7 @@ def test_eager_dispatch_keeps_prefill_separate(monkeypatch, short, budget, ratio
     monkeypatch.setitem(sys.modules, qsa_sparse.__package__ + ".qsa_native", module)
     out = torch.empty_like(x)
     indexer = SimpleNamespace(compress_ratio=ratio)
-    qsa_sparse.eager_paged_qsa(indexer, x, positions, x, x, x, (cache, cache), out, main, raw, comp, 1 / 16, budget)
+    qsa_sparse.variable_paged_qsa(indexer, x, positions, x, x, x, (cache, cache), out, main, raw, comp, 1 / 16, budget)
     assert select.call_count == attention.call_count == int(native)
     assert out[:, 0, 0].tolist() == [int(native)] + [0] * (n - 1)
     if native:
@@ -294,7 +293,7 @@ def test_sparse_decode_batch_preserves_shard_order_and_reuses_maps():
 def test_torch_graph_rejects_page_tables_before_cache_access(compact):
     row = QSADecodeRow(*(torch.zeros(1, dtype=torch.long) for _ in range(5)), **compact)
     with pytest.raises(ValueError, match="native schedule"):
-        qsa_sparse._graph_sparse_chunk(*([None] * 8), row, 1 / 16, 2048, None)
+        qsa_sparse._prepared_sparse_chunk(*([None] * 8), row, 1 / 16, 2048, None)
 
 
 @pytest.mark.parametrize("ratio", [1, 2, 3, 4, 5])
@@ -367,7 +366,7 @@ def test_ring_history_only_used_on_completed_groups(pos):
     )
     cache = (torch.zeros(2, 4, 1, 2), torch.zeros(2, 4, 1, 2))
     axes = torch.tensor([[1], [3], [5]])
-    qsa_sparse._graph_sparse_chunk(
+    qsa_sparse._prepared_sparse_chunk(
         idx, token, axes, token, token, token, cache, torch.empty_like(token), row, 1.0, 8, None
     )
     pooled, anchor = normalize.call_args.args
@@ -386,28 +385,21 @@ def test_native_invalid_abi_preserves_all_caches(heads, scale, capacity):
         )
 
 
-def test_shared_prefill_layout_is_lazy_and_refreshed(monkeypatch):
+def test_variable_boundaries_are_refreshed_without_a_fixed_plan():
     raw = SimpleNamespace(
         num_actual_tokens=3,
         logical_positions=torch.tensor([0, 1, 0, -1]),
         query_start_loc=torch.tensor([0, 2, 2, 3, 4]),
-        qsa_310_host_layout=None,
     )
     main = SimpleNamespace(slot_mapping=torch.tensor([2, 3, 4]), block_table=torch.tensor([[1], [0], [2], [0]]))
     x = torch.zeros(3, 1, 1)
     v = torch.tensor([2.0, 4.0, 6.0]).view_as(x)
     out = torch.empty_like(x)
     cache = (torch.zeros(3, 2, 1, 1), torch.zeros(3, 2, 1, 1))
-    read = Mock(wraps=qsa_sparse._host_layout)
-    monkeypatch.setattr(qsa_sparse, "_host_layout", read)
-    for _ in range(2):
-        qsa_sparse.eager_paged_qsa(None, None, None, x, x, v, cache, out, main, raw, None, 1.0, 2)
-        assert out.flatten().tolist() == [2.0, 3.0, 6.0]
-    assert read.call_count == 1
-    raw.qsa_310_host_layout = None
+    qsa_sparse.variable_paged_qsa(None, None, None, x, x, v, cache, out, main, raw, None, 1.0, 2)
+    assert out.flatten().tolist() == [2.0, 3.0, 6.0]
     raw.logical_positions[1] = 0
-    qsa_sparse.eager_paged_qsa(None, None, None, x, x, v, cache, out, main, raw, None, 1.0, 2)
-    assert read.call_count == 2
+    qsa_sparse.variable_paged_qsa(None, None, None, x, x, v, cache, out, main, raw, None, 1.0, 2)
     assert out.flatten().tolist() == [2.0, 2.0, 6.0]
 
 
@@ -490,9 +482,8 @@ def test_prefill_tiles_use_local_suffix_length(monkeypatch, union):
     raw = SimpleNamespace(
         num_actual_tokens=len(x), logical_positions=positions, query_start_loc=torch.tensor([0, len(x)])
     )
+    raw.qsa_310_request_plan = qsa_metadata.build_request_plan(raw, 2048, [True])
     main = SimpleNamespace(
-        qsa_310_is_prefilling=[True],
-        qsa_310_allow_prefill=True,
         slot_mapping=positions,
         block_table=torch.arange(26)[None],
     )
@@ -503,7 +494,7 @@ def test_prefill_tiles_use_local_suffix_length(monkeypatch, union):
     monkeypatch.setattr(qsa_native, "select_groups", select)
     monkeypatch.setattr(qsa_native, "native_attention", attention)
     out = torch.empty_like(x)
-    qsa_sparse.eager_paged_qsa(
+    qsa_sparse.variable_paged_qsa(
         SimpleNamespace(compress_ratio=4), x, positions, x, x, x, (cache, cache), out, main, raw, main, 1 / 16, 2048
     )
     assert select.call_args_list[0].args[1] is select.call_args_list[1].args[1]

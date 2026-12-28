@@ -10,11 +10,12 @@ from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
 
 from .ple_history import PLEHistory
 from .qsa import use_native_qsa
+from .qsa_metadata import build_request_plan
 from .qsa_state import QSAPageState
 
 
 class AscendQwen4Exp310ModelState(QSAPageState, PLEHistory, AscendQwen4ExpModelState, Ascend310PMambaHybridModelState):
-    """Prepare stable Decode inputs before ACLGraph replay."""
+    """Prepare shared Decode inputs or per-request metadata for QSA."""
 
     def __init__(self, vllm_config, model, encoder_cache, device):
         super().__init__(vllm_config, model, encoder_cache, device)
@@ -26,8 +27,6 @@ class AscendQwen4Exp310ModelState(QSAPageState, PLEHistory, AscendQwen4ExpModelS
         self._graph_qsa_layers = tuple(layer for layer in layers if not layer.is_mtp_qsa)
         self._resolve_qsa_backend()
         self._decode_graph = not vllm_config.model_config.enforce_eager
-        if not self._decode_graph:
-            return
         budget = vllm_config.model_config.hf_text_config.indexer_budget
         self._graph_arange = torch.arange(budget, device=device, dtype=torch.int64)
         max_requests = vllm_config.scheduler_config.max_num_seqs
@@ -36,6 +35,8 @@ class AscendQwen4Exp310ModelState(QSAPageState, PLEHistory, AscendQwen4ExpModelS
         self._graph_qsa_capacity = capacity
         self._visible_kv = None
         self._qsa_compress_ratio = vllm_config.model_config.hf_text_config.indexer_compress_ratio
+        if not self._decode_graph:
+            return
         self._graph_ple = {}
         self._graph_ple_layers = []
         from .ple_embedding import Ascend310PPLEHostEmbedding
@@ -46,7 +47,6 @@ class AscendQwen4Exp310ModelState(QSAPageState, PLEHistory, AscendQwen4ExpModelS
                 embedding.init_310p_graph_rows(capacity, layer.ngram_heads, device)
                 self._graph_ple_layers.append(layer)
 
-    _allow_native_qsa = False
     _qsa_initial_max_len = 0
     _graph_ple_layers = ()
     _use_native_qsa_decode = False
@@ -55,15 +55,10 @@ class AscendQwen4Exp310ModelState(QSAPageState, PLEHistory, AscendQwen4ExpModelS
     def _resolve_qsa_backend(self):
         config = self.vllm_config
         self._qsa_initial_max_len = config.model_config.max_model_len
-        self._allow_native_qsa = use_native_qsa(config, self._graph_qsa_layers)
-        self._use_native_qsa_decode = (
-            self._allow_native_qsa
-            and not config.model_config.enforce_eager
-            and config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
-        )
-        self._uses_sparse_qsa_graph = self._use_native_qsa_decode or (
-            self._qsa_initial_max_len > config.model_config.hf_text_config.indexer_budget
-        )
+        self._use_native_qsa_decode = use_native_qsa(config, self._graph_qsa_layers)
+        self._uses_sparse_qsa_graph = (
+            self._use_native_qsa_decode and not config.model_config.enforce_eager
+        ) or self._qsa_initial_max_len > config.model_config.hf_text_config.indexer_budget
 
     def add_request(self, req_index, new_req_data):
         # Raw index keys are request-private. A cache hit must never need
@@ -165,19 +160,21 @@ class AscendQwen4Exp310ModelState(QSAPageState, PLEHistory, AscendQwen4ExpModelS
                 layer.ngram_embedding.use_310p_graph_rows = active
 
         if not active and tables is None:
-            # A one-token chunked prefill can be counted as a decode by the indexer.
+            planned = set()
             phases = getattr(batch, "is_prefilling_np", None)
+            budget = self.vllm_config.model_config.hf_text_config.indexer_budget
             for layer in self.qsa_prepared_input_adapter._layers:
                 if layer.layer_name not in metadata:
                     continue
-                main = metadata[layer.layer_name]
-                main.qsa_310_is_prefilling = phases
-                # Draft passes can change boundaries in place.
-                main.qsa_310_allow_prefill = not self.vllm_config.num_speculative_tokens and not layer.is_mtp_qsa
-                main.qsa_310_allow_native_decode = self._allow_native_qsa
-                if main.qsa_310_allow_prefill:
-                    raw = metadata[layer.indexer.raw_key_cache.prefix]
-                    raw.qsa_310_host_layout = None
+                metadata[layer.layer_name].qsa_310_decode_inputs = None
+                raw = metadata[layer.indexer.raw_key_cache.prefix]
+                if id(raw) in planned:
+                    continue
+                planned.add(id(raw))
+                # Speculative passes may update device boundaries after metadata construction.
+                raw.qsa_310_request_plan = None
+                if not self.vllm_config.num_speculative_tokens and not layer.is_mtp_qsa:
+                    raw.qsa_310_request_plan = build_request_plan(raw, budget, phases, self._use_native_qsa_decode)
             if not capture and self.vllm_config.num_speculative_tokens:
                 accepted = self._num_accepted_tokens_cpu[batch.idx_mapping_np]
                 prepare_ple_decode_offsets(metadata, accepted, batch.num_scheduled_tokens)

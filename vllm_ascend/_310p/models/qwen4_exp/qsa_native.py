@@ -24,6 +24,7 @@ from .qsa_cache import (
     _supports_direct_group_pages,
     _supports_direct_main_pages,
     _write_graph_slots,
+    write_main_kv,
 )
 
 UNION_SIZE = 8
@@ -337,8 +338,7 @@ def native_decode(
             )
 
     _write_graph_slots(physical_groups, *group_update)
-    _write_graph_slots(cache[0], main_slot, key)
-    _write_graph_slots(cache[1], main_slot, value)
+    write_main_kv(cache, main_slot, key, value)
     cache_k, cache_v = (t.flatten(0, 1) for t in cache)
     index_keys = physical_groups
     if gather_rows is not None:

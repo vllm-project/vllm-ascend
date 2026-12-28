@@ -15,7 +15,6 @@ from .native_decode_schedule import (
     INDEXER_Q_HEADS,
     MAIN_HEAD_DIM,
     MAX_NATIVE_BATCH,
-    MAX_NATIVE_CONTEXT,
     TOPK,
     supports_native_heads,
 )
@@ -26,8 +25,10 @@ from .qsa_cache import (
     _supports_direct_main_pages,
     _write_graph_slots,
     _write_slots,
+    write_main_kv,
 )
 from .qsa_inputs import QSADecodeBatch, TorchKVSelection
+from .qsa_metadata import build_request_plan
 
 _SPARSE_ROWS_PER_TILE = 8
 
@@ -76,8 +77,7 @@ def _shared_key_attention(query, keys, values, allowed, output, scale):
 def _torch_paged_attention(query, key, value, cache, output, inputs, scale):
     """Fixed decode batch with GQA and a causal mask per request."""
     slots, indices, visible = inputs.slots, inputs.indices, inputs.visible
-    _write_graph_slots(cache[0], slots, key)
-    _write_graph_slots(cache[1], slots, value)
+    write_main_kv(cache, slots, key, value)
     key_cache, value_cache = (tensor.flatten(0, 1) for tensor in cache)
     # Bound gather scratch for large captured batches. Each row retains its
     # own visibility mask, including MTP verification and padding rows.
@@ -101,7 +101,11 @@ def _rope_cache(indexer):
     return cache
 
 
-def _update_indexer(indexer, hidden, positions, raw, compressed, starts, logical):
+def _position_rows(positions):
+    return positions[:, None].expand(-1, 3) if positions.ndim == 1 else positions.T
+
+
+def _update_indexer(indexer, hidden, positions, raw, compressed, requests, logical):
     query, token_key = indexer.project_qk(hidden, positions)
     ratio = indexer.compress_ratio
     raw_cache = _page_major_index_cache(indexer.raw_key_cache.key_cache)
@@ -110,14 +114,9 @@ def _update_indexer(indexer, hidden, positions, raw, compressed, starts, logical
         rope_cache = _page_major_index_cache(rope_cache)
     group_cache = _page_major_index_cache(indexer.compressed_key_cache.kv_cache)
     group_page_size = group_cache.shape[1]
-    if positions.ndim == 1:
-        position_rows = positions[:, None].expand(-1, 3)
-    else:
-        position_rows = positions.transpose(0, 1)
+    position_rows = _position_rows(positions)
     device = token_key.device
-    for req, (first, stop) in enumerate(zip(starts[:-1], starts[1:])):
-        if first == stop:
-            continue
+    for req, first, stop, _, _ in requests:
         start_pos = logical[first]
         first_close = first + (-start_pos - 1) % ratio
         raw_page = raw.block_table[req, 0].long()
@@ -162,16 +161,17 @@ def _select_top_groups(scores: torch.Tensor, count: int) -> torch.Tensor:
     return scores.argsort(dim=-1, descending=True, stable=True)[..., :count].contiguous()
 
 
-def _group_scores(query, keys, columns, visible):
+def _rank_groups(query, keys, columns, visible, count):
     """Score in logical group order, preserving FP16 matmul and FP32 head reduction."""
     scaled = query.flatten(0, 1) * (1 / math.sqrt(query.shape[-1]))
     scores = (scaled @ keys.T).float().view(query.shape[0], query.shape[1], -1).relu_().sum(dim=1)
-    return scores.masked_fill_(columns[None, :] >= visible[:, None], float("-inf"))
+    scores.masked_fill_(columns[None, :] >= visible[:, None], float("-inf"))
+    return _select_top_groups(scores, count)
 
 
 def _selected_tokens(q, cache, table, query_pos, ratio, budget, last_position):
     visible = (query_pos + 1) // ratio
-    # The shared host layout already contains this tile boundary.
+    # The request plan already contains this tile boundary.
     group_count = (last_position + 1) // ratio
     if group_count <= budget // ratio:
         columns = torch.arange(last_position + 1, device=q.device)
@@ -180,9 +180,7 @@ def _selected_tokens(q, cache, table, query_pos, ratio, budget, last_position):
     page_size = cache.shape[1]
     physical = table[groups // page_size].long()
     keys = cache[physical, groups % page_size, 0]
-    scores = _group_scores(q, keys, groups, visible)
-    count = budget // ratio
-    best = _select_top_groups(scores, count)
+    best = _rank_groups(q, keys, groups, visible, budget // ratio)
     return _expand_visible_groups(best, query_pos, visible, ratio)
 
 
@@ -194,19 +192,6 @@ def _expand_visible_groups(best, positions, visible, ratio):
     tail = visible * ratio + offsets[: ratio - 1]
     valid = (best < visible)[..., None].expand(-1, -1, ratio).flatten(1)
     return torch.cat((complete, tail), dim=1), torch.cat((valid, tail <= positions[:, None]), dim=1)
-
-
-def _host_layout(raw):
-    # Use the actual device boundaries, including adaptive verification updates.
-    tokens = raw.num_actual_tokens
-    positions = raw.logical_positions[:tokens]
-    offsets = raw.query_start_loc
-    if positions.device.type == "npu" and positions.device == offsets.device:
-        packed = torch.cat((positions, offsets)).cpu()
-        positions, offsets = packed[:tokens], packed[tokens:]
-    logical = positions.cpu().tolist()
-    starts = [min(offset, tokens) for offset in offsets.cpu().tolist()]
-    return logical, starts
 
 
 def _native_suffix(
@@ -250,69 +235,44 @@ def _supports_native_layout(query, cache, index_query, scale):
     )
 
 
-def _prefill_mode(indexer, budget, logical, start, stop):
-    if (
-        supports_native_selection(budget, indexer.compress_ratio)
-        and logical[stop - 1] < MAX_NATIVE_CONTEXT
-        and transformer_ops()
-        and logical[start:stop] == list(range(logical[start], logical[start] + stop - start))
-    ):
-        return "union" if stop - start > 1 and union_op() is not None else "standard"
-    return None
-
-
-def eager_paged_qsa(indexer, hidden, positions, query, key, value, cache, output, main, raw, compressed, scale, budget):
-    """Share paged KV writes and causal attention across short and long contexts."""
+def variable_paged_qsa(
+    indexer, hidden, positions, query, key, value, cache, output, main, raw, compressed, scale, budget
+):
+    """Execute mixed requests, chunked prefill and variable-length verification."""
     tokens = raw.num_actual_tokens
-    layout = getattr(raw, "qsa_310_host_layout", None)
-    if layout is None:
-        layout = _host_layout(raw)
-        if hasattr(raw, "qsa_310_host_layout"):
-            raw.qsa_310_host_layout = layout
-    logical, starts = layout
-    # Only configurations that can select groups need to maintain indexer history.
+    plan = getattr(raw, "qsa_310_request_plan", None)
+    # Draft and adaptive verification passes may change boundaries in place.
+    logical, requests = plan if plan is not None else build_request_plan(raw, budget)
     if compressed is not None:
         index_query, group_cache = _update_indexer(
-            indexer, _input_rows(hidden, slice(tokens)), positions[..., :tokens], raw, compressed, starts, logical
+            indexer, _input_rows(hidden, slice(tokens)), positions[..., :tokens], raw, compressed, requests, logical
         )
     elif any(pos >= budget for pos in logical):
         raise ValueError("310P dense QSA requires the sequence to fit the indexer budget")
-    cache_k, cache_v = cache
-    slots = _live_slots(main.slot_mapping[:tokens].long())
-    _write_slots(cache_k, slots, key[:tokens])
-    _write_slots(cache_v, slots, value[:tokens])
-    page_size = cache_k.shape[1]
+    write_main_kv(cache, main.slot_mapping[:tokens].long(), key[:tokens], value[:tokens], filter_padding=True)
     output.zero_()
-    phases = getattr(main, "qsa_310_is_prefilling", None)
     native_layout = (
-        compressed is not None and phases is not None and _supports_native_layout(query, cache, index_query, scale)
+        plan is not None
+        and compressed is not None
+        and _supports_native_layout(query, cache, index_query, scale)
+        and supports_native_selection(budget, indexer.compress_ratio)
     )
-    for req, (first, stop) in enumerate(zip(starts[:-1], starts[1:])):
-        if first >= stop:
-            continue
-        last_dense = stop if compressed is None else min(stop, first + max(0, budget - logical[first]))
+    for req, first, stop, last_dense, phase in requests:
         mode = None
-        if native_layout and req < len(phases):
-            if phases[req] and last_dense < stop and getattr(main, "qsa_310_allow_prefill", False):
-                mode = _prefill_mode(indexer, budget, logical, last_dense, stop)
-            elif (
-                not phases[req]
-                and stop == first + 1
-                and req < getattr(raw, "num_decodes", 0)
-                and getattr(main, "qsa_310_allow_native_decode", False)
-                and supports_native_selection(budget, indexer.compress_ratio)
-                and GROUP_SIZE - 1 <= logical[first] < MAX_NATIVE_CONTEXT
-            ):
-                mode = "standard"
-                last_dense = first
+        if compressed is None:
+            last_dense = stop
+        elif native_layout and phase == "decode":
+            mode = "standard"
+            last_dense = first
+        elif native_layout and phase == "prefill" and transformer_ops():
+            mode = "union" if stop - last_dense > 1 and union_op() is not None else "standard"
         if first < last_dense:
             _dense_request(
                 query,
                 output,
-                cache_k,
-                cache_v,
+                *cache,
                 main.block_table[req],
-                page_size,
+                cache[0].shape[1],
                 logical,
                 raw.logical_positions,
                 first,
@@ -383,10 +343,10 @@ def _batched_attention(query, keys, values, valid, output, scale):
     output.copy_(result.reshape_as(output))
 
 
-def graph_paged_qsa(
+def prepared_paged_qsa(
     indexer, hidden, positions, query, key, value, cache, output, inputs: QSADecodeBatch, scale, budget
 ):
-    """Run a captured batch with either preselected or indexed KV rows."""
+    """Use prepared decode rows for both direct execution and graph capture."""
     if inputs.selection is not None:
         _torch_paged_attention(query, key, value, cache, output, inputs.selection, scale)
         return
@@ -402,7 +362,7 @@ def graph_paged_qsa(
             rows, schedule = inputs.native_inputs(start, end)
         else:
             rows, schedule = inputs.rows[start], None
-        _graph_sparse_chunk(
+        _prepared_sparse_chunk(
             indexer,
             _input_rows(hidden, span),
             positions[..., span].contiguous(),
@@ -419,7 +379,7 @@ def graph_paged_qsa(
         )
 
 
-def _graph_sparse_chunk(
+def _prepared_sparse_chunk(
     indexer, hidden, positions, query, key, value, cache, output, inputs, scale, budget, schedule, projected=None
 ):
     if (inputs.main_page_table or inputs.group_page_size is not None) and schedule is None:
@@ -458,7 +418,7 @@ def _graph_sparse_chunk(
     history = torch.where(completed.view(batch, 1, 1, 1), history, 0)
     pooled = torch.cat((history, token_key[:, None]), dim=1).float().mean(1).to(token_key.dtype)
     rope_cache = _rope_cache(indexer)
-    position_row = positions.reshape(-1, 1).expand(-1, 3) if positions.ndim == 1 else positions.T
+    position_row = _position_rows(positions)
     if rope_cache is None:
         anchor = group_start[:, None].clamp_min(0)
     else:
@@ -510,10 +470,9 @@ def _graph_sparse_chunk(
     cols = torch.arange(group_rows.numel(), device=pos.device)
     group_keys = groups.index_select(0, group_rows).squeeze(1)
     visible = (pos + 1) // ratio
-    scores = _group_scores(index_query, group_keys, cols, visible)[0]
     topk = budget // ratio
-    best = _select_top_groups(scores, topk)
+    best = _rank_groups(index_query, group_keys, cols, visible, topk)
     best = torch.where(visible <= topk, cols[:topk], best)
-    selected, valid = _expand_visible_groups(best[None], pos, visible, ratio)
+    selected, valid = _expand_visible_groups(best, pos, visible, ratio)
     slots = kv_rows.index_select(0, torch.minimum(selected[0], pos))
     _torch_paged_attention(query, key, value, cache, output, TorchKVSelection(main_slot, slots[None], valid), scale)

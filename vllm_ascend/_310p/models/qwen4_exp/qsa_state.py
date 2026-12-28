@@ -3,7 +3,7 @@
 import numpy as np
 import torch
 
-from .native_decode_schedule import GBSA_PAGE, MAX_NATIVE_CONTEXT
+from .native_decode_schedule import GBSA_PAGE, GROUP_SIZE, MAX_NATIVE_CONTEXT
 from .qsa_cache import _page_major_index_cache, _supports_direct_main_pages
 from .qsa_inputs import QSADecodeBatch, TorchKVSelection, allocate_decode_rows, stage_device_rows
 
@@ -263,15 +263,9 @@ class QSAPageState:
         return layout
 
     def _decode_tables(self, batch, groups, replay, capture):
-        """Only replay can skip indexer metadata. An eager graph miss still runs Python."""
+        """Only replay can skip indexer metadata. Eager decode still runs Python."""
         tables = getattr(batch, "block_tables_np", None)
-        if (
-            capture
-            or not self._use_native_qsa_decode
-            or self._qsa_rows is None
-            or not self._graph_qsa_layers
-            or tables is None
-        ):
+        if capture or not self._use_native_qsa_decode or not self._graph_qsa_layers or tables is None:
             return groups, None
         if getattr(batch, "is_dummy", False):
             # Dummy batches bypass the runner's single-token classification.
@@ -282,8 +276,12 @@ class QSAPageState:
             0 < batch.num_reqs == batch.num_tokens <= batch.num_tokens_after_padding == batch.num_reqs_after_padding
         ):
             return groups, None
-        if not replay and batch.num_tokens != batch.num_tokens_after_padding:
-            return groups, None
+        if not replay:
+            if batch.num_tokens != batch.num_tokens_after_padding or batch.num_tokens > self._graph_qsa_capacity:
+                return groups, None
+            # Keep the dense fallback for eager-only rows without a complete group.
+            if not self._decode_graph and (batch.seq_lens_np[: batch.num_reqs] < GROUP_SIZE).any():
+                return groups, None
         layout = self._native_replay_layout(groups)
         if layout is None or any(tables[i] is None for i in layout[1:]):
             return groups, None
@@ -292,7 +290,7 @@ class QSAPageState:
     def _prepare_qsa_inputs(self, batch, metadata, capture, tables):
         tokens = batch.num_tokens_after_padding
         if tokens > self._graph_qsa_capacity:
-            raise ValueError("310P Qwen4 Decode ACLGraph exceeds its configured capacity")
+            raise ValueError("310P Qwen4 prepared decode exceeds its configured capacity")
         live = 0 if capture else batch.num_tokens
 
         if self._qsa_rows is None and self._visible_kv is None:

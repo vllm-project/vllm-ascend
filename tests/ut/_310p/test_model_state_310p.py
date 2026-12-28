@@ -24,7 +24,7 @@ from vllm_ascend._310p.models.qwen4_exp.ple import (
 )
 from vllm_ascend._310p.models.qwen4_exp.ple_embedding import Ascend310PPLEHostEmbedding
 from vllm_ascend._310p.models.qwen4_exp.qsa_inputs import QSADecodeBatch
-from vllm_ascend._310p.models.qwen4_exp.qsa_sparse import graph_paged_qsa
+from vllm_ascend._310p.models.qwen4_exp.qsa_sparse import prepared_paged_qsa
 from vllm_ascend._310p.worker.v2.model_state import (
     Ascend310PMambaHybridModelState,
     Ascend310PModelState,
@@ -221,7 +221,6 @@ def test_qsa_auto_fit_refreshes_dispatch(monkeypatch, limit, mtp, ops, native):
     batch = SimpleNamespace(num_tokens_after_padding=1, num_reqs_after_padding=1)
     with patch.object(AscendQwen4ExpModelState, "prepare_attn", return_value={"main": SimpleNamespace()}):
         state.prepare_attn(batch, CUDAGraphMode.FULL, (), None, [], None, for_capture=True)
-    assert state._allow_native_qsa is native
     assert state._use_native_qsa_decode is native
     assert state._qsa_rows[0].context_capacity == max(limit, 2048)
 
@@ -244,7 +243,7 @@ def test_qsa_verify_reuses_visible_kv_buffers_without_indexer():
     assert captured.selection.indices.data_ptr() == replay.selection.indices.data_ptr()
     q = torch.zeros(2, 1, 1)
     out = torch.empty_like(q)
-    graph_paged_qsa(None, None, None, q, q, torch.tensor([2.0, 4.0]).view_as(q), cache, out, captured, 1.0, 4)
+    prepared_paged_qsa(None, None, None, q, q, torch.tensor([2.0, 4.0]).view_as(q), cache, out, captured, 1.0, 4)
     assert out.flatten().tolist() == [2.0, 3.0]
 
 
@@ -634,6 +633,7 @@ def test_compact_group_tables_match_expanded_slots_with_remaps(width):
 def test_enforced_eager_preserves_prefill_flags(monkeypatch, initial_limit):
     monkeypatch.setattr(qsa, "transformer_ops", lambda: True)
     config = _model_config(initial_limit, eager=True)
+    config.scheduler_config = SimpleNamespace(max_num_seqs=2)
     layer = _paged_layer(4, 2)
     layer.rotary_emb = SimpleNamespace(cos_sin_cache=torch.empty(32, 1))
     layer.indexer.rotary_emb = SimpleNamespace(cos_sin_cache=torch.empty(24, 1))
@@ -646,17 +646,35 @@ def test_enforced_eager_preserves_prefill_flags(monkeypatch, initial_limit):
     with patch.object(AscendQwen4ExpModelState, "__init__", init):
         state = AscendQwen4Exp310ModelState(config, None, None, torch.device("cpu"))
     assert state.rope_state.position_limit == 24
-    assert state._allow_native_qsa is (initial_limit == 1024)
+    assert state._use_native_qsa_decode is (initial_limit == 1024)
     config.model_config.max_model_len = 1024
     batch = SimpleNamespace(is_prefilling_np=np.array([False, True]))
-    raw = SimpleNamespace(qsa_310_host_layout="stale")
-    with patch.object(AscendQwen4ExpModelState, "prepare_attn", return_value={"main": SimpleNamespace(), "raw": raw}):
-        metadata = state.prepare_attn(batch, CUDAGraphMode.NONE, (), None, [], None)
-    assert raw.qsa_310_host_layout is None
-    assert metadata["main"].qsa_310_allow_native_decode
-    assert not state._use_native_qsa_decode
-    assert not state.uses_sparse_qsa_graph
-    assert metadata["main"].qsa_310_is_prefilling.tolist() == [False, True]
+    raw = SimpleNamespace(
+        num_actual_tokens=2, num_decodes=2, logical_positions=torch.tensor([8, 8]), query_start_loc=torch.arange(3)
+    )
+    main = SimpleNamespace(qsa_310_decode_inputs="stale")
+    with patch.object(AscendQwen4ExpModelState, "prepare_attn", return_value={"main": main, "raw": raw}):
+        state.prepare_attn(batch, CUDAGraphMode.NONE, (), None, [], None)
+        assert main.qsa_310_decode_inputs is None
+        assert [r.native_phase for r in raw.qsa_310_request_plan[1]] == ["decode", None]
+        assert state._use_native_qsa_decode and not state.uses_sparse_qsa_graph
+
+        # An unpadded decode can reuse prepared inputs without capturing a graph.
+        groups = [[SimpleNamespace(layer_names=[name])] for name in ("main", "raw", "compressed")]
+        batch.is_prefilling_np[:] = False
+        batch.is_single_token_decode = True
+        batch.num_reqs = batch.num_tokens = batch.num_reqs_after_padding = batch.num_tokens_after_padding = 2
+        batch.seq_lens_np = np.array([8, 8])
+        batch.block_tables_np = (np.array([[1, 2], [3, 4]]), np.array([[1], [2]]), np.array([[1], [2]]))
+        state.prepare_attn(batch, CUDAGraphMode.NONE, (), None, groups, None)
+        assert main.qsa_310_decode_inputs.use_native
+        assert [row.main_slots.item() for row in main.qsa_310_decode_inputs.rows] == [11, 19]
+
+        batch.seq_lens_np[0] = 2
+        raw.logical_positions[0] = 1
+        state.prepare_attn(batch, CUDAGraphMode.NONE, (), None, groups, None)
+        assert main.qsa_310_decode_inputs is None
+        assert [r.native_phase for r in raw.qsa_310_request_plan[1]] == [None, "decode"]
 
 
 def test_ple_verify_uses_query_boundaries_and_real_tokens():

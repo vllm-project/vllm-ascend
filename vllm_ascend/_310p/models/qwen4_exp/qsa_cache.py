@@ -41,6 +41,14 @@ def _write_slots(cache, mapping, rows):
     _write_graph_slots(cache, slots, rows.index_select(0, live))
 
 
+def write_main_kv(cache, slots, key, value, *, filter_padding=False):
+    if filter_padding:
+        live, slots = _live_slots(slots)
+        key, value = key.index_select(0, live), value.index_select(0, live)
+    _write_graph_slots(cache[0], slots, key)
+    _write_graph_slots(cache[1], slots, value)
+
+
 def _supports_direct_main_pages(cache, kernel_page):
     key, value = cache
     return key.shape[1] % kernel_page == 0 and key.shape == value.shape and all(t.is_contiguous() for t in cache)
