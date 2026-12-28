@@ -190,12 +190,19 @@ def test_tq_v2_uses_one_backing_and_preserves_strided_pages(monkeypatch):
     patch_cache_allocator(monkeypatch, allocate)
     caches = allocate_cache(config, torch.device("cpu"), KVCacheLayout.LBNHC, [128, 32])
     assert allocations == [descriptors[0].size]
+    # Whole-block copies must see a single slot, even for layers at nonzero offsets.
+    assert any(d.offset > 0 for d in descriptors)
+    (segment,) = caches.memory.segments
+    assert segment.offset == 0
+    assert segment.length == segment.block_stride == descriptors[0].block_stride
+    assert num_blocks * segment.length == allocations[0]
     views = {}
     for d in descriptors:
         name = d.layers[0]
         if name == "swa":
             continue
         views[name] = caches[name][0]
+        assert views[name].data_ptr() == views[name].untyped_storage().data_ptr() + d.offset
         assert views[name].shape == (3, 32, 1, 258)
         assert views[name].stride(0) == d.block_stride
     assert len({v.untyped_storage().data_ptr() for v in views.values()}) == 1
