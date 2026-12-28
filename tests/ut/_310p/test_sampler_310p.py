@@ -465,6 +465,18 @@ def test_sampler_top_k_restricts_softmax_mass() -> None:
     assert int(out.sampled_token_ids.view(-1)[0].item()) == 1
 
 
+def test_sampler_binds_top_k_to_first_logits_width() -> None:
+    sampler = Ascend310PSampler(max_num_reqs=3, device="cpu")
+    for idx, top_k in enumerate((1, -1, 8)):
+        _add_request(sampler, idx, 2, SamplingParams(temperature=1.0, top_k=top_k))
+    sampler.apply_staged_writes()
+    logits = torch.tensor([[1.0, 3.0, 2.0]]).repeat(3, 1)
+    processed = sampler.apply_sampling_params(logits, torch.arange(3), np.arange(3))
+
+    assert torch.isfinite(processed[0]).tolist() == [False, True, False]
+    torch.testing.assert_close(processed[1:], logits[1:])
+
+
 def test_sampler_top_k_one_matches_argmax_with_temperature() -> None:
     """top_k=1 leaves one candidate; sampled token equals global argmax."""
     import vllm_ascend._310p.worker.v2.sampler as sampler_mod
