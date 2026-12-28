@@ -1263,13 +1263,26 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         positions = getattr(common_attn_metadata, "positions", None)
         seq_lens = getattr(common_attn_metadata, "seq_lens", None)
         slot_mapping = getattr(common_attn_metadata, "slot_mapping", None)
+        query_start_loc = getattr(common_attn_metadata, "query_start_loc", None)
+        block_table_tensor = getattr(common_attn_metadata, "block_table_tensor", None)
         query_width = getattr(common_attn_metadata, "max_query_len", None) or getattr(
             self, "_draft_swa_query_width", None
+        )
+        num_reqs = getattr(common_attn_metadata, "num_reqs", None)
+        query_start_loc_valid = not isinstance(query_start_loc, torch.Tensor) or (
+            query_start_loc.ndim == 1 and (num_reqs is None or query_start_loc.shape[0] >= num_reqs + 1)
+        )
+        block_table_valid = not isinstance(block_table_tensor, torch.Tensor) or (
+            block_table_tensor.ndim == 2 and (num_reqs is None or block_table_tensor.shape[0] >= num_reqs)
         )
         return (
             self._matches_builder_device(positions)
             and self._matches_builder_device(seq_lens)
             and self._matches_builder_device(slot_mapping)
+            and self._matches_builder_device(query_start_loc)
+            and self._matches_builder_device(block_table_tensor)
+            and query_start_loc_valid
+            and block_table_valid
             and self._dspark_swa_buffer_fits_int32(query_width)
         )
 
@@ -1283,7 +1296,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             # Bind the buffer that the speculator rewrites before each replay.
             common_attn_metadata = common_attn_metadata.replace(positions=self._draft_positions)
         # Fail closed before buffer allocation or fast-path routing if
-        # persistent capture positions or int32 bounds are unavailable.
+        # persistent capture buffers or int32 bounds are unavailable.
         if self.supports_draft_decode_metadata_update and not self._can_bind_persistent_capture_buffers(
             common_attn_metadata
         ):
@@ -1300,6 +1313,8 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             req.seq_lens = req.cache_seq_lens = common_attn_metadata.seq_lens[: req.num_reqs]
             req.draft_input_slots = common_attn_metadata.slot_mapping[: req.num_input_tokens]
             req.positions = common_attn_metadata.positions[: req.num_input_tokens]
+            req.query_start_loc = common_attn_metadata.query_start_loc[: req.num_reqs + 1]
+            req.block_table = common_attn_metadata.block_table_tensor[: req.num_reqs]
         return req
 
     def update_draft_decode_metadata(self, req: AscendDSAV41Metadata) -> None:

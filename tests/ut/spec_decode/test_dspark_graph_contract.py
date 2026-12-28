@@ -539,7 +539,18 @@ def test_v41_configure_draft_decode_metadata_update_gating_and_overflow_fallback
     assert builder._dspark_swa_indices is None
 
 
-def test_v41_capture_fails_closed_when_positions_unbound_and_resyncs_speculator(monkeypatch):
+@pytest.mark.parametrize(
+    ("missing_field", "override_value"),
+    [
+        ("positions", None),
+        ("query_start_loc", None),
+        ("block_table_tensor", None),
+        ("query_start_loc", torch.tensor([0, 5], dtype=torch.int32)),
+        ("block_table_tensor", torch.zeros(2, dtype=torch.int32)),
+        ("block_table_tensor", torch.zeros((1, 4), dtype=torch.int32)),
+    ],
+)
+def test_v41_capture_fails_closed_on_missing_or_invalid_buffers(monkeypatch, missing_field, override_value):
     from vllm_ascend.attention import dsa_v41 as dsa_v41_module
 
     monkeypatch.setattr(dsa_v41_module, "HAS_TRITON", True)
@@ -549,29 +560,50 @@ def test_v41_capture_fails_closed_when_positions_unbound_and_resyncs_speculator(
     built_req = SimpleNamespace(num_reqs=2, num_input_tokens=10, seq_lens=None, cache_seq_lens=None)
     builder.build = MagicMock(return_value=built_req)
 
-    # Persistent positions missing at capture time -> fail closed before build/routing.
-    common_missing_pos = SimpleNamespace(
-        positions=None,
-        seq_lens=torch.tensor([10, 12], dtype=torch.int32),
-        slot_mapping=torch.arange(10, dtype=torch.int64),
-        max_query_len=5,
-    )
-    req = builder.build_for_cudagraph_capture(common_missing_pos)
+    fields = {
+        "num_reqs": 2,
+        "positions": torch.arange(10, dtype=torch.int64),
+        "seq_lens": torch.tensor([10, 12], dtype=torch.int32),
+        "slot_mapping": torch.arange(10, dtype=torch.int64),
+        "query_start_loc": torch.tensor([0, 5, 10], dtype=torch.int32),
+        "block_table_tensor": torch.zeros((2, 4), dtype=torch.int32),
+        "max_query_len": 5,
+    }
+    fields[missing_field] = override_value
+    req = builder.build_for_cudagraph_capture(SimpleNamespace(**fields))
     assert req is built_req
     assert builder.supports_draft_decode_metadata_update is False
 
+
+def test_v41_capture_fails_closed_on_device_mismatch_and_resyncs_speculator(monkeypatch):
+    from vllm_ascend.attention import dsa_v41 as dsa_v41_module
+
+    monkeypatch.setattr(dsa_v41_module, "HAS_TRITON", True)
+
     # Indexless builder device (e.g. torch.device("npu")) must still match concrete npu:0 capture buffers,
-    # while mismatched device types (e.g. cpu tensor on npu builder) must fail closed.
+    # while mismatched device types (e.g. cpu tensor on npu builder) on any persistent buffer must fail closed.
     builder_npu = _make_v41_builder(device_type="npu")
     builder_npu.device = torch.device("npu")
     fake_npu0 = SimpleNamespace(device=torch.device("npu", 0))
     fake_cpu = SimpleNamespace(device=torch.device("cpu"))
-    assert builder_npu._can_bind_persistent_capture_buffers(
-        SimpleNamespace(positions=fake_npu0, seq_lens=fake_npu0, slot_mapping=fake_npu0, max_query_len=5)
-    )
-    assert not builder_npu._can_bind_persistent_capture_buffers(
-        SimpleNamespace(positions=fake_cpu, seq_lens=fake_npu0, slot_mapping=fake_npu0, max_query_len=5)
-    )
+    base_fields = {
+        "positions": fake_npu0,
+        "seq_lens": fake_npu0,
+        "slot_mapping": fake_npu0,
+        "query_start_loc": fake_npu0,
+        "block_table_tensor": fake_npu0,
+        "max_query_len": 5,
+    }
+    assert builder_npu._can_bind_persistent_capture_buffers(SimpleNamespace(**base_fields))
+    for field in ("positions", "seq_lens", "slot_mapping", "query_start_loc", "block_table_tensor"):
+        mismatched = dict(base_fields)
+        mismatched[field] = fake_cpu
+        assert not builder_npu._can_bind_persistent_capture_buffers(SimpleNamespace(**mismatched))
+        builder_npu.supports_draft_decode_metadata_update = True
+        built_req = SimpleNamespace(num_reqs=2, num_input_tokens=10)
+        builder_npu.build = MagicMock(return_value=built_req)
+        assert builder_npu.build_for_cudagraph_capture(SimpleNamespace(**mismatched)) is built_req
+        assert builder_npu.supports_draft_decode_metadata_update is False
 
     # DFlashAclGraphManager.capture re-syncs speculator._configure_decode_metadata_update()
     # so subsequent FULL replays revert to host metadata rebuilds.
@@ -598,11 +630,11 @@ def test_v41_in_graph_refresh_distinct_mutations_and_padded_row_masking(monkeypa
     builder = _make_v41_builder(device_type="cpu", window_size=128, max_tokens=10)
     builder.device = torch.device("cpu")
 
-    # Persistent input buffers rewritten before each replay (2-req bucket, 10 tokens).
+    # Persistent input buffers rewritten before each replay (oversized beyond 2-req bucket to test slicing).
     # Request 0 is live (tokens 0..4), request 1 is padded (query_start_loc = [0, 5, 5]).
     # Padded rows 5..9 intentionally contain stale non-negative slots from an earlier replay.
-    query_start_loc = torch.tensor([0, 5, 5], dtype=torch.int32)
-    seq_lens = torch.tensor([12, 0], dtype=torch.int32)
+    query_start_loc = torch.tensor([0, 5, 5, 5], dtype=torch.int32)
+    seq_lens = torch.tensor([12, 0, 0], dtype=torch.int32)
     draft_input_slots = torch.tensor([100, 101, 102, 103, 104, 777, 778, 779, 780, 781], dtype=torch.int64)
     positions = torch.tensor([7, 8, 9, 10, 11, 0, 0, 0, 0, 0], dtype=torch.int64)
     builder.configure_draft_decode_metadata_update(causal=False, query_width=5, positions=positions)
@@ -611,12 +643,13 @@ def test_v41_in_graph_refresh_distinct_mutations_and_padded_row_masking(monkeypa
     slot_mapping = torch.full((10, 2), -9, dtype=torch.int32)
     flat_slot_mapping = torch.full((10,), -9, dtype=torch.int64)
     smla_metadata = torch.zeros(4, dtype=torch.int32)
-    block_table = torch.zeros((2, 4), dtype=torch.int32)
+    block_table = torch.tensor([[1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12]], dtype=torch.int32)
 
+    # Seed build() output with detached clones to verify build_for_cudagraph_capture() rebinds live views.
     req = dsa_v41_module.AscendDSAV41Metadata(
-        block_table=block_table,
-        query_start_loc=query_start_loc,
-        seq_lens=seq_lens,
+        block_table=block_table[:2].clone(),
+        query_start_loc=query_start_loc[:3].clone(),
+        seq_lens=seq_lens[:2].clone(),
         slot_mapping=slot_mapping,
         flat_slot_mapping=flat_slot_mapping,
         compress_ratio=1,
@@ -647,6 +680,10 @@ def test_v41_in_graph_refresh_distinct_mutations_and_padded_row_masking(monkeypa
     )
     builder.build = MagicMock(return_value=req)
     req = builder.build_for_cudagraph_capture(common)
+    assert req.query_start_loc.shape == (3,)
+    assert req.query_start_loc.data_ptr() == query_start_loc.data_ptr()
+    assert req.block_table.shape == (2, 4)
+    assert req.block_table.data_ptr() == block_table.data_ptr()
     req.ori_sparse_indices, req.ori_topk_length = builder._dspark_query_indices(req)
     # W + Q = 128 + 5 = 133 > 128 aligns to 256 static columns.
     assert req.ori_sparse_indices.shape == (10, 1, 256)
@@ -679,14 +716,25 @@ def test_v41_in_graph_refresh_distinct_mutations_and_padded_row_masking(monkeypa
 
     rope_positions_seen = []
     smla_calls = []
+    swa_block_tables_seen = []
+    orig_build_dspark_swa_indices = dsa_v41_module.build_dspark_swa_indices
+
+    def _spy_dspark_swa_indices(bt, *args, **kwargs):
+        swa_block_tables_seen.append((bt.data_ptr(), bt.clone()))
+        return orig_build_dspark_swa_indices(bt, *args, **kwargs)
 
     monkeypatch.setattr(dsa_v41_module, "build_packed_cache_slot_mapping", _cpu_slot_mapping)
+    monkeypatch.setattr(dsa_v41_module, "build_dspark_swa_indices", _spy_dspark_swa_indices)
     monkeypatch.setattr(
         dsa_v41_module,
         "get_cos_and_sin_dsa",
         lambda pos, use_cache, layer_names: rope_positions_seen.append((pos.clone(), use_cache, list(layer_names))),
     )
-    monkeypatch.setattr(builder, "_write_standard_smla_metadata", lambda r, out, max_len: smla_calls.append(max_len))
+    monkeypatch.setattr(
+        builder,
+        "_write_standard_smla_metadata",
+        lambda r, out, max_len: smla_calls.append((r.query_start_loc.clone(), max_len)),
+    )
 
     # Pass 1: initial refresh verifies padded rows 5..9 output -1 even with stale non-negative slots.
     builder.update_draft_decode_metadata(req)
@@ -723,7 +771,19 @@ def test_v41_in_graph_refresh_distinct_mutations_and_padded_row_masking(monkeypa
     assert not torch.equal(req.ori_sparse_indices[:5], snap_indices_1[:5])
     assert torch.all(req.ori_topk_length[:5] == 20)
     assert torch.all(req.ori_sparse_indices[5:] == -1)
-    assert len(smla_calls) == 4
+
+    # Pass 5: mutate persistent query_start_loc and block_table in-place -> all consumers see live updates.
+    query_start_loc[:3].copy_(torch.tensor([0, 5, 10], dtype=torch.int32))
+    seq_lens[1] = 15
+    block_table[:2].copy_(torch.tensor([[41, 42, 43, 44], [51, 52, 53, 54]], dtype=torch.int32))
+    builder.update_draft_decode_metadata(req)
+    assert torch.all(req.slot_mapping[5:] != -1)
+    assert torch.all(req.flat_slot_mapping[5:] == draft_input_slots[5:])
+    assert torch.all(req.ori_topk_length[5:] == 15)
+    assert swa_block_tables_seen[-1][0] == block_table.data_ptr()
+    assert torch.equal(swa_block_tables_seen[-1][1], block_table[:2])
+    assert torch.equal(smla_calls[-1][0], torch.tensor([0, 5, 10], dtype=torch.int32))
+    assert len(smla_calls) == 5
 
 
 def test_build_dspark_swa_indices_triton_forwards_non_contiguous_strides(monkeypatch):
