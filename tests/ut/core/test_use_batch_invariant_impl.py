@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Worker binding and disabled-path regression checks."""
 
+import sys
 from types import ModuleType
 from unittest.mock import Mock
 
@@ -16,25 +17,25 @@ def test_disabled_preserves_model_objects_and_skips_install(monkeypatch):
     bi.init_batch_invariance()
 
 
-def test_method_keeps_original_and_rejects_second_install():
+def test_method_keeps_original_and_rejects_second_install(monkeypatch):
     class Residual:
         def combine(self, x, *, scale=1):
             return scale * x
 
     original = Residual.combine
-    group = bi.BatchInvariantBindings({(Residual, "combine"): original})
+    monkeypatch.setitem(sys.modules[__name__].__dict__, "Residual", Residual)
 
-    @bi.use_batch_invariant_impl("layer", "combine", factory=True)
+    @bi.use_batch_invariant_impl(f"{__name__}:Residual", "combine", factory=True)
     def build(native):
         def combine(self, x, *, scale=1):
             return native(self, x, scale=scale) + 1
 
         return combine
 
-    group.collect({"layer": Residual}, build)
+    group = bi.BatchInvariantBindings.collect(build.__batch_invariant_binding__)
     assert Residual.combine is original
-    with pytest.raises(ValueError, match="duplicate"):
-        group.collect({"layer": Residual}, build)
+    with pytest.raises(ValueError, match="Duplicate"):
+        bi.BatchInvariantBindings.collect(*[build.__batch_invariant_binding__] * 2)
     group.install()
     group.verify()
     assert Residual().combine(3, scale=2) == 7
@@ -98,8 +99,9 @@ def test_only_explicit_residual_contract_allows_parent():
     assert owner.layer is Upstream
 
 
-def test_declaration_preserves_identity_and_collection_does_not_execute_direct_targets():
+def test_declaration_preserves_identity_and_collection_does_not_execute_direct_targets(monkeypatch):
     owner = ModuleType("consumer")
+    monkeypatch.setitem(sys.modules, "consumer", owner)
 
     class Native:
         pass
@@ -107,7 +109,7 @@ def test_declaration_preserves_identity_and_collection_does_not_execute_direct_t
     owner.layer = Native
     owner.run = lambda x: x
 
-    @bi.use_batch_invariant_impl("model", "layer")
+    @bi.use_batch_invariant_impl("consumer", "layer")
     class Layer(Native):
         def __init__(self):
             raise AssertionError("constructed while collecting")
@@ -115,47 +117,62 @@ def test_declaration_preserves_identity_and_collection_does_not_execute_direct_t
     def run(x):
         return x + 2
 
-    declared = bi.use_batch_invariant_impl("model", "run")(run)
+    declared = bi.use_batch_invariant_impl("consumer", "run")(run)
     assert declared is run
-    group = bi.BatchInvariantBindings({(owner, "run"): owner.run, (owner, "layer"): Native})
-    group.collect({"model": owner}, declared, Layer)
+    group = bi.BatchInvariantBindings.collect(declared.__batch_invariant_binding__, Layer.__batch_invariant_binding__)
     assert owner.layer is Native and owner.run(3) == 3
     group.install()
     assert owner.layer is Layer and owner.run is run
     assert owner.run(3) == 5
 
 
-def test_reject_inherited_duplicate_and_unknown_declarations():
-    @bi.use_batch_invariant_impl("model", "layer")
+def test_collect_only_declarations_owned_by_provider(monkeypatch):
+    provider = ModuleType("example_provider")
+    monkeypatch.setitem(sys.modules, provider.__name__, provider)
+
+    @bi.use_batch_invariant_impl("missing_consumer", "layer")
     class Layer:
         pass
 
     class Child(Layer):
         pass
 
-    group = bi.BatchInvariantBindings({})
-    with pytest.raises(ValueError, match="Missing"):
-        group.collect({}, Child)
+    Layer.__module__ = Child.__module__ = provider.__name__
+    provider.Layer, provider.Child = Layer, Child
+    provider.imported = bi.install_worker_bindings
+    declarations = list(bi._declarations([provider.__name__]))
+    assert declarations == [Layer.__batch_invariant_binding__]
     with pytest.raises(ValueError, match="Duplicate"):
         bi.use_batch_invariant_impl("other", "attribute")(Layer)
-    with pytest.raises(ValueError, match="Unknown"):
-        group.collect({}, Layer)
+    with pytest.raises(ModuleNotFoundError):
+        bi.BatchInvariantBindings.collect(*declarations)
 
 
-def test_aliases_share_one_factory_result_and_call_the_saved_original():
+def test_unknown_required_method_fails_and_optional_method_is_not_created(monkeypatch):
+    owner = ModuleType("consumer")
+    monkeypatch.setitem(sys.modules, "consumer", owner)
+    with pytest.raises(AttributeError, match="Missing"):
+        bi.BatchInvariantBindings.collect(bi.BatchInvariantReplacement("consumer", "run", abs))
+    group = bi.BatchInvariantBindings.collect(bi.BatchInvariantReplacement("consumer", "run", abs, optional=True))
+    group.install()
+    assert "run" not in vars(owner)
+
+
+def test_aliases_share_one_factory_result_and_call_the_saved_original(monkeypatch):
     owners = (ModuleType("context"), ModuleType("runner"), ModuleType("sentinel"))
     original = abs
     for owner in owners:
         owner.route = original
+    for owner in owners:
+        monkeypatch.setitem(sys.modules, owner.__name__, owner)
     calls = []
 
-    @bi.use_batch_invariant_impl("moe", "route", factory=True)
+    @bi.use_batch_invariant_impl(("context", "runner", "sentinel"), "route", factory=True)
     def make_route(native):
         calls.append(native)
         return lambda x, /: native(x) + 1
 
-    group = bi.BatchInvariantBindings({(owner, "route"): original for owner in owners})
-    group.collect({"moe": owners}, make_route)
+    group = bi.BatchInvariantBindings.collect(make_route.__batch_invariant_binding__)
     assert calls == [original]
     assert all(owner.route is original for owner in owners)
     group.install()
@@ -175,11 +192,10 @@ def test_reject_bad_aliases_before_factory_execution(conflict):
         runner.route = len
     owners = (context, runner) if conflict != "duplicate" else (context, context)
 
-    @bi.use_batch_invariant_impl("moe", "route", factory=True)
     def make_route(original):
         raise AssertionError("factory ran on invalid aliases")
 
     group = bi.BatchInvariantBindings(expected)
     with pytest.raises((ValueError, RuntimeError), match="duplicate|Conflicting"):
-        group.collect({"moe": owners}, make_route)
+        group.bind(owners, "route", make_route, factory=True)
     assert context.route is abs

@@ -35,7 +35,11 @@ def _use_batch_invariant_gbsa_schedule(metadata: torch.Tensor) -> None:
     metadata[8].fill_(2)
 
 
-@use_batch_invariant_impl("qsa", "qsa_gbsa_attention")
+@use_batch_invariant_impl(
+    "vllm_ascend.models.qwen4_exp.qsa",
+    "qsa_gbsa_attention",
+    expected="vllm_ascend.models.qwen4_exp.gbsa:qsa_gbsa_attention",
+)
 def batch_invariant_gbsa(
     query: torch.Tensor,
     key_cache: torch.Tensor,

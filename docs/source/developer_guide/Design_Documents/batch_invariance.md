@@ -21,37 +21,47 @@ restore previously installed references.
 
 ## Adding a replacement
 
-Place a declaration on the new implementation. The decorator records a
-target, attribute and binding mode. It returns the same object, so importing
-an implementation does not invoke it or modify a consumer.
+Declare the module or class that **consumes** the interface, followed by
+the attribute to replace. A module path may end in `:ClassName` to select
+a class. The decorator returns the original function or class and records
+its declaration. Importing a provider never installs its replacements.
 
 ```python
-# Direct binding. Keep the native method signature.
-@use_batch_invariant_impl("gdn", "get_prefill_chunk_alignment")
+@use_batch_invariant_impl(
+    "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn:QwenGatedDeltaNetAttention",
+    "get_prefill_chunk_alignment",
+    optional=True,
+)
 def prefill_chunk_alignment(self) -> int:
     return 1
 
 
-# A factory captures the old callable before the worker publishes its result.
-@use_batch_invariant_impl("moe", "select_moe_comm_method", factory=True)
+@use_batch_invariant_impl(
+    "vllm_ascend.ascend_forward_context",
+    "select_moe_comm_method",
+    factory=True,
+    aliases=True,
+)
 def make_moe_selector(original):
-    def select_moe_comm_method(
-        num_tokens, vllm_config, is_draft_model=False,
-        draft_moe_quant_type=context.QuantType.NONE, cudagraph_runtime_mode=None,
-    ):
-        route = original(num_tokens, vllm_config, is_draft_model, draft_moe_quant_type, cudagraph_runtime_mode)
-        # Apply the ordinary-collective policy in ops/batch_invariant/moe.py.
-        return route
-
-    return select_moe_comm_method
+    # Capture the original once. See ops/batch_invariant/moe.py for the policy.
+    ...
 ```
 
-Declare the expected original and provide the owner to `group.collect`.
-A tuple of aliases shares one factory result. Use `group.bind` for existing
-functions or classes that must keep their original metadata. Validate the
-whole group before `group.install()` writes any attributes. A failed write
-restores the entries already published by that group. Other groups, import
-side effects and common operator registrations are outside this rollback.
+Use `expected` to require a particular native implementation, for example
+`vllm_ascend.models.qwen4_exp.gbsa:qsa_gbsa_attention`. A missing required
+attribute, conflicting alias or incompatible signature fails installation.
+Use `optional=True` only for a version-dependent method that may be absent.
+Use `aliases=True` when already loaded Ascend modules hold references to
+the same function under the same name. These consumers share one factory
+result. For existing functions or classes, declare a `BatchInvariantReplacement`
+as in `ops/batch_invariant/hc.py` to preserve the original object's metadata.
+
+`worker_providers()` lists modules by when their consumers are ready. Add a
+new module there if needed. Additional declarations in an existing provider
+need no central target map. The worker collects module-local declarations,
+resolves paths and validates the group before publishing it. A failed write
+restores changes made by that group. Other groups, import side effects and
+common operator registrations are outside this rollback.
 
 ## Shared interfaces
 
@@ -76,9 +86,12 @@ They require unquantized BF16 weights and compatible state layouts. Context
 parallelism and speculative decoding are unsupported for these paths.
 GDN requires its fused backend and disabled internal prefill checkpoints.
 
-The Qwen4 export package loads its decoder lazily. Bind its sparse attention,
-position learning enhancement and residual interfaces when the native adapter is ready.
-Already loaded exports are handled at worker startup. The shared MoE and GDN
+The public Qwen4 package resolves exports through `__getattr__`. The worker
+wraps this resolver and calls the native implementation first. Once it
+publishes the decoder aliases, the worker installs Qwen Sparse Attention
+(QSA), Position Learning Enhancement (PLE) and Hyper-Connection (HC) as one
+group before returning the class. An already loaded decoder is handled at
+worker startup. The shared MoE and GDN
 bindings do not depend on loading this decoder. Directly importing a private
 decoder submodule after worker initialization bypasses the public lazy export.
 

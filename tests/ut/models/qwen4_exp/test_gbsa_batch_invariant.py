@@ -72,7 +72,7 @@ def load_cpu_adapter(enabled):
         **runpy.run_path(str(ROOT / "vllm_ascend/ops/gbsa.py")),
         **runpy.run_path(str(ROOT / "vllm_ascend/ops/triton/qwen4_exp/qsa_layout.py")),
         # This isolated CPU harness loads kernels without importing the NPU worker.
-        "use_batch_invariant_impl": lambda target, name: lambda impl: impl,
+        "use_batch_invariant_impl": lambda target, name, **options: lambda impl: impl,
         "prepare_qsa_gbsa_inputs": load_cpu_preparation(),
         "pack_selected_kv": load_cpu_packing(),
     }

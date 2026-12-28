@@ -116,12 +116,33 @@ def assert_gdn_and_moe_bindings(config, expected_route):
         assert get_moe_comm_method(route) is not None
 
 
+def assert_deferred_layers(worker):
+    """Check constructed layers, not just the aliases left after model loading."""
+    from vllm_ascend.attention.batch_invariant.ple import BatchInvariantPLELayer, build_ple
+    from vllm_ascend.attention.batch_invariant.qsa import BatchInvariantQSAAttention
+    from vllm_ascend.models.qwen4_exp import hc_fused, model, qsa
+    from vllm_ascend.ops.batch_invariant.gbsa import batch_invariant_gbsa
+    from vllm_ascend.ops.triton.qwen4_exp.hc import _fallback_hc_combine
+
+    decoder = model.upstream_model
+    assert decoder.Qwen4ExpQSAAttention is BatchInvariantQSAAttention
+    assert decoder.Qwen4ExpPLELayer is build_ple
+    assert decoder.GatedResidual is model.upstream_hc.GatedResidual is hc_fused.GatedResidual
+    assert model.upstream_hc.hc_combine is _fallback_hc_combine
+    assert qsa.qsa_gbsa_attention is batch_invariant_gbsa
+    layers = list(worker.model_runner.get_model().modules())
+    assert not any(isinstance(layer, hc_fused.AscendTextGatedResidual) for layer in layers)
+    for cls in (BatchInvariantQSAAttention, BatchInvariantPLELayer, hc_fused.GatedResidual):
+        assert any(isinstance(layer, cls) for layer in layers), cls.__name__
+
+
 class BatchInvariantGraphProbe:
     """Count completed replays on the actual workers, including every EP rank."""
 
     def start_bi_probe(self):
         from vllm.distributed import get_ep_group
 
+        assert_deferred_layers(self)
         assert_gdn_and_moe_bindings(self.vllm_config, "ALLGATHER")
         self._bi_replays = 0
         self._bi_managers = []

@@ -5,7 +5,7 @@ from vllm_ascend import ascend_forward_context as context
 from vllm_ascend.batch_invariant import use_batch_invariant_impl
 
 
-@use_batch_invariant_impl("moe", "select_moe_comm_method", factory=True)
+@use_batch_invariant_impl("vllm_ascend.ascend_forward_context", "select_moe_comm_method", factory=True, aliases=True)
 def make_moe_selector(original):
     def select_moe_comm_method(
         num_tokens,

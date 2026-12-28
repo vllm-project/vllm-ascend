@@ -92,7 +92,12 @@ def select_prefill(
     return out
 
 
-@use_batch_invariant_impl("qsa", "qsa_select_paged_tokens_lightning_v2", factory=True)
+@use_batch_invariant_impl(
+    "vllm_ascend.models.qwen4_exp.qsa",
+    "qsa_select_paged_tokens_lightning_v2",
+    expected="vllm_ascend.models.qwen4_exp.lightning_indexer:qsa_select_paged_tokens_lightning_v2",
+    factory=True,
+)
 def make_indexer(original):
     """Bind the native selector once and isolate requests only for marked prefill batches."""
     from vllm_ascend.models.qwen4_exp import lightning_indexer as native

@@ -60,6 +60,10 @@ class BatchInvariantPLELayer(AscendPLELayer):
         return BatchInvariantPLEBackend
 
 
-@use_batch_invariant_impl("decoder", "Qwen4ExpPLELayer")
+@use_batch_invariant_impl(
+    "vllm.models.qwen4_exp.amd.model",
+    "Qwen4ExpPLELayer",
+    expected="vllm_ascend.models.qwen4_exp.model:_build_ascend_ple",
+)
 def build_ple(config, vllm_config, **kwargs):
     return BatchInvariantPLELayer(config, vllm_config=vllm_config, **kwargs)

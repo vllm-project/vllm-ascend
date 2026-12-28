@@ -4,7 +4,7 @@
 import pytest
 
 from tests.e2e.batch_invariant.schedule import assert_schedule_invariance
-from tests.e2e.batch_invariant.test_qwen4 import CONFIG, assert_gdn_and_moe_bindings
+from tests.e2e.batch_invariant.test_qwen4 import CONFIG, assert_deferred_layers, assert_gdn_and_moe_bindings
 
 
 class BatchInvariantEagerProbe:
@@ -19,6 +19,7 @@ class BatchInvariantEagerProbe:
         from vllm_ascend.ops.fused_moe.token_dispatcher import TokenDispatcherWithAll2AllV
 
         assert get_ep_group().world_size > 1
+        assert_deferred_layers(self)
         assert_gdn_and_moe_bindings(self.vllm_config, "ALLTOALL")
         self._bi_counts = {"alltoall": 0, "prefill": 0, "indexer_prefill": 0}
         self._bi_stack = ExitStack()

@@ -107,7 +107,11 @@ class _SmallPageIndexBackend(_RawKeyBackend):
         return IndexMetadataBuilder
 
 
-@use_batch_invariant_impl("decoder", "Qwen4ExpQSAAttention")
+@use_batch_invariant_impl(
+    "vllm.models.qwen4_exp.amd.model",
+    "Qwen4ExpQSAAttention",
+    expected="vllm_ascend.models.qwen4_exp.qsa:AscendQwen4ExpQSAAttention",
+)
 class BatchInvariantQSAAttention(qsa.AscendQwen4ExpQSAAttention):
     """Validate the actual attention layout while constructing each layer."""
 
@@ -162,7 +166,9 @@ def _bind_cache_backends(indexer, vllm_config):
     context.update({raw.prefix: new_raw, compressed.prefix: new_compressed})
 
 
-@use_batch_invariant_impl("prepare", "_prepare_gbsa", factory=True)
+@use_batch_invariant_impl(
+    "vllm_ascend.models.qwen4_exp.input_adapter:Qwen4ExpPreparedInputAdapter", "_prepare_gbsa", factory=True
+)
 def make_prepare_gbsa(original):
     """The packed operator builds its own schedule. Other layers still need the native one."""
 

@@ -11,6 +11,9 @@ from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_current_hardware_profile, get_hardware_profile
 from vllm_ascend.ops.batch_invariant.gdn import recurrent_prefill_op
 
+_GDN_LAYER = "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn:QwenGatedDeltaNetAttention"
+_NATIVE_GDN = "vllm_ascend.attention.gdn:AscendGatedDeltaNetAttention"
+
 
 def _decode_prefix(layer, metadata, mixed, a, b, weights, fusion):
     """Update the decode slots in place before running the separate prefill suffix."""
@@ -91,7 +94,7 @@ def _prefill_suffix(layer, metadata, mixed, a, b, weights, fusion):
     ).squeeze(0)
 
 
-@use_batch_invariant_impl("gdn", "_forward_core")
+@use_batch_invariant_impl(_GDN_LAYER, "_forward_core", expected=f"{_NATIVE_GDN}._forward_core")
 def prefill_core(
     self,
     mixed_qkv,
@@ -167,13 +170,13 @@ def prefill_core(
     gdn.maybe_save_kv_layer_to_connector(self.prefix, [])
 
 
-@use_batch_invariant_impl("gdn", "get_prefill_chunk_alignment")
+@use_batch_invariant_impl(_GDN_LAYER, "get_prefill_chunk_alignment", optional=True)
 def prefill_chunk_alignment(self) -> int:
     # Recurrent prefill persists state at every scheduled token boundary.
     return 1
 
 
-@use_batch_invariant_impl("gdn", "get_attn_backend")
+@use_batch_invariant_impl(_GDN_LAYER, "get_attn_backend", expected=f"{_NATIVE_GDN}.get_attn_backend")
 def recurrent_backend(self):
     """Check the layer's actual state and backend before enabling recurrent prefill."""
     if get_current_hardware_profile() is not get_hardware_profile(AscendDeviceType.A5):
