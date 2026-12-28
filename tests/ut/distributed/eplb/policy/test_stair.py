@@ -218,6 +218,23 @@ class TestStairLoadStatistics(unittest.TestCase):
         self.assertEqual(len({tuple(item) for item in first}), len(first))
         self.assertTrue(all(item.sum() == 6 and np.all((item >= 1) & (item <= 3)) for item in first))
 
+    def test_replica_search_breaks_score_ties_by_numeric_counts(self):
+        # Counts crossing 255 must not sort by their little-endian byte strings.
+        candidates = StairEplbPolicy.replica_candidates(
+            np.array([1.0, 1.0, 0.0]),
+            total_slots=512,
+            num_ranks=256,
+            num_stages=3,
+            budget_radius=2,
+            beam_size=6,
+            candidate_score=lambda _: 1.0,
+        )
+
+        counts = [tuple(candidate) for candidate in candidates]
+        self.assertIn((255, 256, 1), counts)
+        self.assertIn((256, 255, 1), counts)
+        self.assertEqual(counts, sorted(set(counts)))
+
     def test_replica_search_supports_zero_redundancy(self):
         candidates = StairEplbPolicy.replica_candidates(
             np.array([8.0, 4.0, 2.0]),

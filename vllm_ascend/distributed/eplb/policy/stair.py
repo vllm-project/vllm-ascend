@@ -104,6 +104,13 @@ _FLOAT64_EPS: float = float(np.finfo(np.float64).eps)
 _FLOAT64_TINY: float = float(np.finfo(np.float64).tiny)
 
 
+def _replica_key(counts: np.ndarray) -> bytes:
+    """Preserve numeric tuple order without boxing each NumPy scalar."""
+    # Counts are nonnegative. Fixed-width big-endian bytes preserve the
+    # first differing count's order, even across boundaries such as 255/256.
+    return counts.astype(">u8", copy=False).tobytes()
+
+
 def _variance_roundoff_tolerance(num_experts: int | np.ndarray, scale: float | np.ndarray) -> float | np.ndarray:
     """Bound roundoff from the diagonal and pairwise terms of each rank's variance."""
     num_terms: int | np.ndarray = num_experts * (num_experts + 1) // 2
@@ -682,7 +689,7 @@ class StairEplbPolicy(AbstractEplbPolicy):
                     stage_expansions.append((stage_replica_counts, unallocated_slots - budget, candidate_completion))
 
         unique_expansions = {
-            tuple(stage_counts): (stage_counts, unallocated_slots, completion)
+            _replica_key(stage_counts): (stage_counts, unallocated_slots, completion)
             for stage_counts, unallocated_slots, completion in stage_expansions
         }
 
@@ -690,7 +697,7 @@ class StairEplbPolicy(AbstractEplbPolicy):
             stage_counts, _, candidate_completion = expansion
             max_per_replica_risk = float(np.max(expert_risks / candidate_completion))
             # Lexicographic vectors make equal-risk screening deterministic.
-            return max_per_replica_risk, tuple(candidate_completion), tuple(stage_counts)
+            return max_per_replica_risk, _replica_key(candidate_completion), _replica_key(stage_counts)
 
         ranked_expansions = sorted(unique_expansions.values(), key=screening_key)
         return [
@@ -757,10 +764,10 @@ class StairEplbPolicy(AbstractEplbPolicy):
                 risks, replica_counts, unallocated_slots, num_ranks, expert_groups[-1]
             )
             if candidate is not None:
-                final_candidates_by_counts[tuple(candidate)] = candidate
+                final_candidates_by_counts[_replica_key(candidate)] = candidate
         return sorted(
             final_candidates_by_counts.values(),
-            key=lambda candidate: (candidate_score(candidate), tuple(candidate)),
+            key=lambda candidate: (candidate_score(candidate), _replica_key(candidate)),
         )[:beam_size]
 
     @classmethod
@@ -787,7 +794,7 @@ class StairEplbPolicy(AbstractEplbPolicy):
             beam_size=beam_size,
             candidate_score=score,
         )
-        candidates = {tuple(current): current.copy()}
+        candidates = {_replica_key(current): current.copy()}
         for target in targets:
             candidate = current.copy()
             for _ in range(max_replica_changes):
@@ -800,8 +807,8 @@ class StairEplbPolicy(AbstractEplbPolicy):
                 candidate = candidate.copy()
                 candidate[receiver] += 1
                 candidate[donor] -= 1
-                candidates[tuple(candidate)] = candidate
-        ordered = sorted(candidates.values(), key=lambda replicas: (score(replicas), tuple(replicas)))
+                candidates[_replica_key(candidate)] = candidate
+        ordered = sorted(candidates.values(), key=lambda replicas: (score(replicas), _replica_key(replicas)))
         selected = ordered[:beam_size]
         if not any(np.array_equal(candidate, current) for candidate in selected):
             selected[-1] = current
