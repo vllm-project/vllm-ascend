@@ -17,9 +17,11 @@ def test_packed_projection_views_and_reload(rows):
     x = torch.randn(rows, 16, dtype=torch.bfloat16)
     # CPU check of packing, split boundaries and reload ownership. Device
     # layout conversion and ACLGraph remain separate NPU qualification.
-    with patch("torch_npu.npu_format_cast", side_effect=lambda value, _: value), patch(
-        "vllm_ascend.attention.gdn_projection.maybe_trans_nz", side_effect=lambda value: value
-    ), patch("torch_npu.get_npu_format", return_value=2):
+    with (
+        patch("torch_npu.npu_format_cast", side_effect=lambda value, _: value),
+        patch("vllm_ascend.attention.gdn_projection.maybe_trans_nz", side_effect=lambda value: value),
+        patch("torch_npu.get_npu_format", return_value=2),
+    ):
         module.refresh(qkvz, ba)
         first, second = module(x)
         torch.testing.assert_close(first, torch.nn.functional.linear(x, qkvz), atol=0.0625, rtol=0.02)
