@@ -1,0 +1,7 @@
+pr: 29097
+entries:
+  - category: bugfix
+    text: >-
+      When Model Runner V2 on 310P infers the vocabulary size from the first
+      logits, `top_k=1` now keeps only the highest-scoring tokens and larger
+      limits are capped at the vocabulary size.
