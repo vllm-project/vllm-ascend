@@ -112,6 +112,48 @@ def test_stable_argsort_preserves_integer_precision():
     assert indices.tolist() == [1, 0, 2]
 
 
+@pytest.mark.parametrize(
+    "values",
+    [[], [False], [True], [False] * 8, [True] * 8, [True, False, True, False, False, True]],
+)
+@pytest.mark.parametrize("strided", [False, True])
+def test_sort_free_binary_partition_matches_stable_argsort(values, strided):
+    mask = torch.tensor(values, dtype=torch.bool)
+    if strided:
+        mask = torch.stack((mask, mask), dim=1)[:, 0]
+    ref_index = ascend_gdn_attn_builder._stable_argsort_for_npu(mask)
+
+    for num_non_spec in range(len(values) + 1):
+        with patch.object(ascend_gdn_attn_builder.torch, "argsort") as argsort:
+            got_non_spec, got_spec = ascend_gdn_attn_builder._sort_free_binary_partition(mask, num_non_spec)
+        argsort.assert_not_called()
+        assert torch.equal(got_non_spec, ref_index[:num_non_spec])
+        assert torch.equal(got_spec, ref_index[num_non_spec:])
+        assert got_non_spec.dtype == torch.int64
+        assert got_spec.dtype == torch.int64
+
+
+def test_sort_free_binary_partition_random_and_block_boundaries():
+    generator = torch.Generator().manual_seed(20261229)
+    for n in (1, 7, 64, 639, 640, 641, 1280):
+        mask = torch.rand(n, generator=generator) < 0.4
+        ref_index = ascend_gdn_attn_builder._stable_argsort_for_npu(mask)
+        exact_non_spec = int((~mask).sum().item())
+        for num_non_spec in {exact_non_spec, max(0, exact_non_spec - 1), min(n, exact_non_spec + 1)}:
+            got_non_spec, got_spec = ascend_gdn_attn_builder._sort_free_binary_partition(mask, num_non_spec)
+            assert torch.equal(got_non_spec, ref_index[:num_non_spec])
+            assert torch.equal(got_spec, ref_index[num_non_spec:])
+
+
+def test_sort_free_binary_partition_handles_int_mask():
+    bool_mask = torch.tensor([False, True, False, True, False], dtype=torch.bool)
+    int_mask = bool_mask.to(torch.int64)
+    ref_index = ascend_gdn_attn_builder._stable_argsort_for_npu(bool_mask)
+    got_non_spec, got_spec = ascend_gdn_attn_builder._sort_free_binary_partition(int_mask, 3)
+    assert torch.equal(got_non_spec, ref_index[:3])
+    assert torch.equal(got_spec, ref_index[3:])
+
+
 def _assert_reused_gdn_metadata_matches(actual, expected):
     if isinstance(expected, torch.Tensor):
         torch.testing.assert_close(actual, expected)

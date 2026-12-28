@@ -64,6 +64,24 @@ def _stable_argsort_for_npu(tensor: torch.Tensor) -> torch.Tensor:
     return torch.argsort(tensor, stable=True)
 
 
+def _sort_free_binary_partition(mask: torch.Tensor, num_non_spec: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Stable binary partition matching _stable_argsort_for_npu without aclnnSort.
+
+    A stable argsort of a 0/1 mask orders all False (non-spec) indices ascending,
+    then all True (spec) indices ascending. Concatenating the two nonzero groups
+    reconstructs that exact index order without invoking aclnnSort (which still
+    falls back to AiCPU even after a bool->float32 cast). Slicing the reconstructed
+    index preserves exact equivalence for graph-padding rows where
+    count(False) != num_non_spec.
+    """
+    if mask.dtype != torch.bool:
+        mask = mask.to(torch.bool)
+    non_spec_all = torch.nonzero(~mask).flatten()
+    spec_all = torch.nonzero(mask).flatten()
+    index = torch.cat([non_spec_all, spec_all])
+    return index[:num_non_spec], index[num_non_spec:]
+
+
 def _remove_spec_graph_padding_queries(
     common_attn_metadata: CommonAttentionMetadata,
     num_decode_draft_tokens_cpu: torch.Tensor | None,
@@ -1180,10 +1198,11 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                     query_lens,
                     output_size=query_start_loc_cpu[-1].item(),
                 )
-                index = _stable_argsort_for_npu(spec_token_masks)
                 num_non_spec_tokens = num_prefill_tokens + num_decode_tokens
-                non_spec_token_indx = index[:num_non_spec_tokens]
-                spec_token_indx = index[num_non_spec_tokens:]
+                non_spec_token_indx, spec_token_indx = _sort_free_binary_partition(
+                    spec_token_masks,
+                    num_non_spec_tokens,
+                )
 
                 spec_state_indices_tensor = torch.index_select(
                     block_table_tensor[:, : self.num_spec + 1],
