@@ -246,8 +246,19 @@ def test_logits_warmup_covers_small_decode(rank, rows):
 
 
 @pytest.mark.parametrize("rank", [8, 16, 32, 64])
+@pytest.mark.parametrize(
+    "slots,lengths",
+    [
+        # Rank 8 can switch to segmented dot above 256 rows. Higher ranks
+        # can switch to dot at 64 rows even in a pure decode batch.
+        pytest.param([0], [257], id="prefill"),
+        pytest.param([0] * 64, None, id="decode"),
+        pytest.param([1, 0, 1], [1, 127, 129], id="mixed-prefill"),
+        pytest.param([0, 1] * 32, None, id="mixed-decode"),
+    ],
+)
 @patch.object(envs, "VLLM_BATCH_INVARIANT", True)
-def test_lora_expand_batch_invariance(rank):
+def test_lora_expand_batch_invariance(rank, slots, lengths):
     if get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5):
         pytest.skip("Only A3 and A5 select the Triton backend")
     # Isolate the B projection. An FP32 output exposes reduction differences
@@ -255,16 +266,21 @@ def test_lora_expand_batch_invariance(rank):
     gen = torch.Generator().manual_seed(24520)
     z = torch.randn(1, rank, generator=gen).npu()
     b = torch.randn(2, 257, rank, generator=gen).bfloat16().npu()
-    ids = torch.zeros(64, device="npu", dtype=torch.long)
-    single = torch.zeros(1, 259, device="npu")
     expand = triton_ops.lora_expand.try_lora_expand
-    assert expand(z, b, single, ids[:1], 1, 257, False)
-    assert single.cpu().abs().max() > 0
 
-    # Rank 8 switches to segmented dot above 256 rows. Higher ranks can
-    # switch to dot at 64 rows even in a pure decode batch.
-    for rows, lengths in ((257, torch.full_like(ids[:1], 257)), (64, None)):
-        out = torch.zeros(rows, 259, device="npu")
-        slots = ids[:1] if lengths is not None else ids
-        assert expand(z.repeat(rows, 1), b, out, slots, 1, 257, False, lengths, rows)
-        torch.testing.assert_close(out.cpu(), single.cpu().expand(rows, -1), rtol=0, atol=0)
+    # Hold the token fixed and run each adapter alone to detect misrouting.
+    references = []
+    for slot in (0, 1):
+        single = torch.zeros(1, 259, device="npu")
+        assert expand(z, b, single, torch.tensor([slot], device="npu"), 1, 257, False)
+        references.append(single.cpu())
+    assert all(ref.abs().max() > 0 for ref in references)
+    assert not torch.equal(*references)
+
+    ids = torch.tensor(slots)
+    route = ids if lengths is None else ids.repeat_interleave(torch.tensor(lengths))
+    rows = route.numel()
+    sizes = None if lengths is None else torch.tensor(lengths, device="npu")
+    out = torch.zeros(rows, 259, device="npu")
+    assert expand(z.repeat(rows, 1), b, out, ids.npu(), 1, 257, False, sizes, max(lengths) if lengths else 0)
+    torch.testing.assert_close(out.cpu(), torch.cat(references)[route], rtol=0, atol=0)

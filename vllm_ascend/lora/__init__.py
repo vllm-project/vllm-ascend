@@ -5,5 +5,5 @@ from vllm import envs
 
 
 def use_batch_invariant_lora() -> bool:
-    """Use the same per-token Triton projections for prefill and decode."""
+    """Return whether to enable batch-invariant LoRA execution."""
     return envs.VLLM_BATCH_INVARIANT
