@@ -2158,10 +2158,11 @@ def _unpadded_page_bytes(spec: KVCacheSpec) -> int:
 
 
 def test_padded_hidden_state_offload_geometry_matches_registered_canonical_views(monkeypatch) -> None:
-    """Padded HIDDEN attention caches are charged at their unpadded page width.
+    """Padded HIDDEN attention views span the physical padded page.
 
-    The device pool still reserves padded pages for HIDDEN owners, but the
-    connector registers their attention views at ``unpadded_page_size_bytes``.
+    The device pool reserves padded pages for HIDDEN owners, and the connector's
+    canonical views cover that physical page while payload copies stay at
+    ``unpadded_page_size_bytes``.
     """
     groups = _groups()
     hidden_name = "model.cache_only_layers.0"
@@ -2178,7 +2179,7 @@ def test_padded_hidden_state_offload_geometry_matches_registered_canonical_views
     assert config.offload_bytes_per_block == sum(tensor.page_size_bytes for tensor in canonical.tensors)
     assert config.offload_bytes_per_block == _qwen4_offload_bytes_per_block(groups, config.kv_cache_tensors)
     assert hidden.unpadded_page_size_bytes < padded_page
-    assert hidden.unpadded_page_size_bytes in {tensor.page_size_bytes for tensor in canonical.tensors}
+    assert padded_page in {tensor.page_size_bytes for tensor in canonical.tensors}
 
 
 def test_padded_mamba_private_slot_charges_full_padded_page() -> None:
@@ -2216,7 +2217,7 @@ def test_padded_mamba_private_slot_charges_full_padded_page() -> None:
 
 
 def test_reused_gdn_slots_are_charged_once_in_offload_geometry() -> None:
-    """GDN state groups reuse the same 12 slots; each slot is charged once."""
+    """GDN state groups reuse the same 12 QSA slots; each slot is charged once."""
     specs = _ungrouped_qwen_specs()
     original_groups = [KVCacheGroupSpec([name], spec) for name, spec in specs.items()]
 
@@ -2252,7 +2253,12 @@ def test_reused_gdn_slots_are_charged_once_in_offload_geometry() -> None:
     gdn_state_bytes = sum(
         math.prod(shape) * get_dtype_size(dtype) for shape, dtype in zip(gdn_spec.shapes, gdn_spec.dtypes, strict=True)
     )
+    main_slots = {
+        (tensors[name].offset, tensors[name].block_stride) for name in specs if name.endswith(".self_attn.attn")
+    }
+    assert gdn_state_bytes < main_page
+    assert gdn_slots <= main_slots
     ple_page = _unpadded_page_bytes(specs["model.ple"])
-    expected = 13 * main_page + 12 * gdn_state_bytes + 13 * compressed_page + ple_page
+    expected = 13 * main_page + 13 * compressed_page + ple_page
     assert config.offload_bytes_per_block == expected
     assert config.offload_bytes_per_block == _qwen4_offload_bytes_per_block(groups, config.kv_cache_tensors)

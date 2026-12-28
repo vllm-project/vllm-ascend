@@ -495,14 +495,15 @@ def _qwen4_offload_bytes_per_block(
     """Bytes per block the Ascend offloading connector registers in the CPU tier.
 
     Mirrors ``AscendOffloadingConnectorWorker.register_kv_caches``: only
-    transferable prefix-cacheable groups are registered, and canonical tensors
-    are keyed by their storage offset, block stride and page width so shared
-    QSA/GDN slots and reused state slots are charged once.
+    transferable prefix-cacheable groups are registered, canonical views share
+    a pool per block stride, and overlapping views of one pool (e.g. a GDN
+    state over a QSA main slot) are deduplicated into the union of their byte
+    ranges.
     """
     placements = {
         layer_name: (tensor.offset, tensor.block_stride) for tensor in kv_cache_tensors for layer_name in tensor.layers
     }
-    widths: dict[tuple[object, ...], int] = {}
+    pools: dict[int, list[tuple[int, int]]] = {}
     seen_layers: set[str] = set()
     for group in kv_cache_groups:
         if not (group.enable_kv_transfer and _group_prefix_cacheable(group)):
@@ -512,6 +513,7 @@ def _qwen4_offload_bytes_per_block(
                 continue
             seen_layers.add(layer_name)
             offset, block_stride = placements[layer_name]
+            intervals = pools.setdefault(block_stride, [])
             if isinstance(spec, MambaSpec):
                 states = tuple(
                     math.prod(shape) * get_dtype_size(dtype)
@@ -525,19 +527,31 @@ def _qwen4_offload_bytes_per_block(
                 ):
                     # Both states share one padded physical page; the connector
                     # registers the whole page as a single byte view.
-                    width = spec.page_size_bytes
-                    widths.setdefault(("slab", offset, block_stride, width), width)
+                    intervals.append((offset, offset + spec.page_size_bytes))
                     continue
                 state_offset = offset
                 for state_bytes in states:
-                    widths.setdefault(("slab", state_offset, block_stride, state_bytes), state_bytes)
+                    intervals.append((state_offset, state_offset + state_bytes))
                     state_offset += state_bytes
             elif isinstance(spec, AttentionSpec):
-                width = spec.unpadded_page_size_bytes
-                widths.setdefault(("slab", offset, block_stride, width), width)
+                # The connector's attention view spans the physical manager page
+                # when the tensor reserves it, capped by the descriptor stride.
+                width = min(spec.page_size_bytes, block_stride) if block_stride > 0 else spec.page_size_bytes
+                intervals.append((offset, offset + width))
             else:
                 raise NotImplementedError(f"Unsupported KV cache spec: {type(spec).__name__}")
-    return sum(widths.values())
+    total = 0
+    for intervals in pools.values():
+        intervals.sort()
+        start, end = intervals[0]
+        for next_start, next_end in intervals[1:]:
+            if next_start > end:
+                total += end - start
+                start, end = next_start, next_end
+            else:
+                end = max(end, next_end)
+        total += end - start
+    return total
 
 
 def get_qwen4_exp_kv_cache_groups(

@@ -673,12 +673,12 @@ def test_ascend_connector_worker_accepts_bounded_padded_mamba_states(
         dtypes=(torch.int8, torch.int8),
         page_size_padded=8,
     )
-    kv_cache_config = SimpleNamespace(
+    kv_cache_config = KVCacheConfig(
         num_blocks=4,
-        kv_cache_groups=[SimpleNamespace(layer_names=[layer_name], kv_cache_spec=spec)],
+        kv_cache_groups=[
+            KVCacheGroup.from_layers({layer_name: MambaManager.layer_config(spec, enable_prefix_caching=True)})
+        ],
         kv_cache_tensors=[],
-        prefix_cacheable_group_ids=(0,),
-        hisparse_host_num_blocks=None,
     )
     worker = AscendOffloadingConnectorWorker.__new__(AscendOffloadingConnectorWorker)
     worker.kv_cache_config = kv_cache_config
@@ -709,12 +709,12 @@ def test_ascend_connector_worker_splits_gapped_padded_mamba_states(
         dtypes=(torch.int8, torch.int8),
         page_size_padded=8,
     )
-    kv_cache_config = SimpleNamespace(
+    kv_cache_config = KVCacheConfig(
         num_blocks=4,
-        kv_cache_groups=[SimpleNamespace(layer_names=[layer_name], kv_cache_spec=spec)],
+        kv_cache_groups=[
+            KVCacheGroup.from_layers({layer_name: MambaManager.layer_config(spec, enable_prefix_caching=True)})
+        ],
         kv_cache_tensors=[],
-        prefix_cacheable_group_ids=(0,),
-        hisparse_host_num_blocks=None,
     )
     worker = AscendOffloadingConnectorWorker.__new__(AscendOffloadingConnectorWorker)
     worker.kv_cache_config = kv_cache_config
@@ -963,6 +963,19 @@ def test_attention_block_view_padded_nonpacked_tensor_uses_real_stride() -> None
     assert view.stride() == (padded_stride, 1)
     for block in range(num_blocks):
         assert torch.equal(view[block], raw[block * padded_stride : block * padded_stride + page_bytes])
+
+
+def test_attention_block_view_padded_page_spans_real_stride() -> None:
+    num_blocks, unpadded_bytes, padded_page, padded_stride = 3, 64, 88, 96
+    raw = torch.empty(num_blocks * padded_stride, dtype=torch.int8)
+    cache = raw.as_strided((num_blocks, unpadded_bytes), (padded_stride, 1))
+
+    view = _attention_block_view(cache, num_blocks, unpadded_bytes, page_size_bytes=padded_page)
+
+    assert view.shape == (num_blocks, padded_page)
+    assert view.stride() == (padded_stride, 1)
+    view = _attention_block_view(cache, num_blocks, unpadded_bytes, page_size_bytes=128)
+    assert view.shape == (num_blocks, padded_stride)
 
 
 def test_attention_block_view_rejects_non_tiling_shape() -> None:
