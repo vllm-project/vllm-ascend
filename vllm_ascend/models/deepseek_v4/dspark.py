@@ -8,13 +8,16 @@ module. The target model provides selected layer hidden states; this model
 projects them into the draft attention context and emits a full draft block.
 """
 
+import json
 import typing
 from collections.abc import Iterable
+from pathlib import Path
 
 import regex as re
 import torch
 import torch.nn as nn
 import vllm.envs as envs
+from safetensors import safe_open
 from transformers import PretrainedConfig
 from vllm.config import VllmConfig
 from vllm.distributed import (
@@ -35,6 +38,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.interfaces import SupportsEagle3
 from vllm.model_executor.models.qwen3_dspark import DSparkConfidenceHead, DSparkMarkovHead
@@ -49,7 +53,6 @@ from vllm_ascend.models.deepseek_v4.model import (
     DeepseekV4DecoderLayer,
     DeepseekV4MoE,
 )
-from vllm_ascend.models.dspark_vocab import get_dspark_vocab_info
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
 
 
@@ -68,6 +71,37 @@ def _apply_dsv4_rope(
     if inverse:
         sin_t = -sin_t
     return rotary_emb(x, cos_t, sin_t)
+
+
+def get_dspark_vocab_info(vllm_config: VllmConfig, num_layers: int) -> tuple[bool, bool]:
+    """Detect local draft vocabulary weights without loading tensors or resolving remote models."""
+    assert vllm_config.speculative_config is not None
+    if get_draft_load_config(vllm_config).load_format == "dummy":
+        return False, False
+    folder = Path(vllm_config.speculative_config.draft_model_config.model)
+    if not folder.is_dir():
+        return False, False
+
+    embed = "mtp.0.embed.weight"
+    head = f"mtp.{num_layers - 1}.head.weight"
+    for name in ("model.safetensors.index.json", "quant_model_weights.safetensors.index.json"):
+        index = folder / name
+        if index.is_file():
+            with index.open(encoding="utf-8") as stream:
+                weights = json.load(stream).get("weight_map")
+            if not isinstance(weights, dict):
+                raise ValueError(f"Missing or invalid weight_map in {index}")
+            return embed in weights, head in weights
+
+    has_embed = has_head = False
+    for shard in folder.glob("*.safetensors"):
+        with safe_open(str(shard), framework="pt", device="cpu") as checkpoint:
+            keys = checkpoint.keys()
+            has_embed |= embed in keys
+            has_head |= head in keys
+        if has_embed and has_head:
+            break
+    return has_embed, has_head
 
 
 def _get_dspark_num_mtp_layers(config: PretrainedConfig) -> int:
@@ -450,7 +484,9 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, Support
             vllm_config, self.model.num_dspark_layers
         )
         # Shared modules are assigned by load_dspark_model after loading.
+        self._pending_vocab_weights: set[str] = set()
         if self.has_own_embed_tokens:
+            self._pending_vocab_weights.add("model.embed_tokens.weight")
             self.model.embed_tokens = VocabParallelEmbedding(
                 self.model.config.vocab_size,
                 self.model.config.hidden_size,
@@ -459,6 +495,7 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, Support
             )
         self.lm_head: ParallelLMHead | None = None
         if self.has_own_lm_head:
+            self._pending_vocab_weights.add("lm_head.weight")
             self.lm_head = ParallelLMHead(
                 self.config.vocab_size,
                 self.config.hidden_size,
@@ -695,6 +732,13 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, Support
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
                 weight_loader(param, loaded_weight)
                 loaded_params.add(name)
+
+        # Quantized loads may skip strict tracking. Check the initial load only,
+        # since a later partial reload need not include vocabulary weights.
+        if pending := getattr(self, "_pending_vocab_weights", None):
+            if missing := pending - loaded_params:
+                raise ValueError(f"DSpark vocabulary missing from checkpoint: {sorted(missing)}")
+            pending.clear()
 
         logger.info_once("DSpark draft model loaded: %d params", len(loaded_params))
         return loaded_params

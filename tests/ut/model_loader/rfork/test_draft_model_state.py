@@ -11,7 +11,6 @@ import pytest
 import regex as re
 import torch
 from safetensors import safe_open
-from safetensors.torch import save_file
 from torch.nn import Module
 from vllm.model_executor.models.utils import WeightsMapper
 
@@ -67,8 +66,14 @@ def eagle_utils(monkeypatch):
 
 @pytest.fixture(params=sorted(_DEEPSEEK_DSPARK_CLASSES))
 def deepseek_dspark(request, monkeypatch, eagle_utils, tmp_path):
-    metadata = {"Path": Path, "json": json, "safe_open": safe_open}
-    _exec_source_definitions(MODELS_ROOT / "dspark_vocab.py", {"_inspect_vocab"}, metadata)
+    metadata = {
+        "Path": Path,
+        "json": json,
+        "safe_open": safe_open,
+        "VllmConfig": SimpleNamespace,
+        "get_draft_load_config": lambda config: config.load_config,
+    }
+    _exec_source_definitions(MODELS_ROOT / "deepseek_v4" / "dspark.py", {"get_dspark_vocab_info"}, metadata)
     family = request.param
     class_name = _DEEPSEEK_DSPARK_CLASSES[family]
     namespace = {
@@ -118,11 +123,13 @@ def deepseek_dspark(request, monkeypatch, eagle_utils, tmp_path):
             self.model.get_expert_mapping = lambda **kwargs: []
             index = tmp_path / "model.safetensors.index.json"
             index.write_text(json.dumps({"weight_map": dict.fromkeys(names, "a.safetensors")}))
-            shard = str(tmp_path / "a.safetensors")
-            save_file({k: torch.zeros(1) for k in names}, shard)
-            inspect_vocab = metadata["_inspect_vocab"]
+            config = SimpleNamespace(
+                speculative_config=SimpleNamespace(draft_model_config=SimpleNamespace(model=str(tmp_path))),
+                load_config=SimpleNamespace(load_format="rfork"),
+            )
+            inspect_vocab = metadata["get_dspark_vocab_info"]
             assert callable(inspect_vocab)
-            self.has_own_embed_tokens, self.has_own_lm_head = inspect_vocab([shard], index, layers)
+            self.has_own_embed_tokens, self.has_own_lm_head = inspect_vocab(config, layers)
             self.model.embed_tokens = torch.nn.Embedding(2, 2) if self.has_own_embed_tokens else None
             self.lm_head = torch.nn.Linear(2, 2, bias=False) if self.has_own_lm_head else None
 
