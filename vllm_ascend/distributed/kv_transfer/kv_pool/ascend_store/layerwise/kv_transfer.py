@@ -1128,12 +1128,20 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
                 group_id=0,
             )
 
-    def configure_nds_staging(self, staging: torch.Tensor, kv_ranges: list[tuple[int, int, torch.Tensor]]) -> None:
+    def configure_nds_staging(
+        self,
+        staging: torch.Tensor,
+        kv_ranges: list[tuple[int, int, torch.Tensor]],
+        grow_staging: Callable[[int], torch.Tensor | None] | None = None,
+    ) -> None:
         """Enable NDS direct loads: whole SSD objects land in ``staging`` (HBM, uint8).
 
         ``kv_ranges`` are (start, end, flat uint8 view) of every registered KV cache
         tensor; copies address them by byte, so any cache entry layout works.
+        ``grow_staging(need_bytes)`` (called on this thread between two waves) returns
+        a larger registered buffer to swap in, or ``None`` to keep reading in waves.
         """
+        self._nds_grow_staging = grow_staging
         self._nds_staging_flat = staging
         self._nds_staging_addr = staging.data_ptr()
         self._nds_staging_bytes = staging.numel()
@@ -1391,6 +1399,16 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
                     pending[key] = int(size)
         if not pending:
             return True
+        total_bytes = sum(pending.values())
+        # Let the worker enlarge the buffer so the whole step is read in one wave (it
+        # decides from the object layout and the KV cache size; capped, so a step may
+        # still need several waves). No-op when the feature is off or already large.
+        if grow := getattr(self, "_nds_grow_staging", None):
+            new_staging = grow(total_bytes)
+            if new_staging is not None:
+                self._nds_staging_flat = new_staging
+                self._nds_staging_addr = new_staging.data_ptr()
+                self._nds_staging_bytes = new_staging.numel()
         oversized = [key for key, size in pending.items() if size > self._nds_staging_bytes]
         if oversized:
             logger.error(
@@ -1403,7 +1421,6 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
             )
             return False
         started = time.perf_counter()
-        total_bytes = sum(pending.values())
         num_objects = len(pending)
         waves = 0
         read_ms = 0.0
