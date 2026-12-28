@@ -1,7 +1,7 @@
 """DeepSeek sparse attention backends and kernel runtime interfaces."""
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, TypeAlias
 
@@ -782,6 +782,48 @@ def build_vision_bidirectional_swa_indices(
     return slot_ids.unsqueeze(1), visible_lens.to(torch.int32)
 
 
+def overlapping_mm_prefix_ranges(
+    ranges: Sequence[tuple[int, int]] | None,
+    pos_start: int,
+    query_len: int = 1,
+) -> list[tuple[int, int]]:
+    """Return multimodal prefix-LM spans overlapping ``[pos_start, pos_start + query_len - 1]``."""
+    if not ranges or query_len <= 0:
+        return []
+    pos_end = pos_start + query_len - 1
+    return [span for span in ranges if pos_start <= span[1] and pos_end >= span[0]]
+
+
+def _active_vision_mm_ranges(
+    mm_prefix_ranges: Mapping[int, Sequence[tuple[int, int]]],
+    query_start_loc_cpu: torch.Tensor,
+    seq_lens_cpu: torch.Tensor,
+    num_computed_tokens_cpu: torch.Tensor | None,
+    num_actual_reqs: int,
+) -> dict[int, list[tuple[int, int]]]:
+    """Select per-request image spans overlapping the scheduled query tokens.
+
+    Uses ``num_computed_tokens_cpu`` when available so adaptive verification
+    draft compaction cannot shift ``pos_start`` relative to ``seq_lens_cpu``.
+    """
+    q_locs: list[int] = query_start_loc_cpu.tolist()
+    seq_lens: list[int] = seq_lens_cpu.tolist()
+    num_computed: list[int] | None = num_computed_tokens_cpu.tolist() if num_computed_tokens_cpu is not None else None
+    active: dict[int, list[tuple[int, int]]] = {}
+    for req_idx, ranges in mm_prefix_ranges.items():
+        if not ranges or req_idx < 0 or req_idx >= num_actual_reqs:
+            continue
+        q_len = int(q_locs[req_idx + 1]) - int(q_locs[req_idx])
+        pos_start = (
+            int(num_computed[req_idx])
+            if num_computed is not None and req_idx < len(num_computed)
+            else int(seq_lens[req_idx]) - q_len
+        )
+        if overlapping := overlapping_mm_prefix_ranges(ranges, pos_start, q_len):
+            active[req_idx] = overlapping
+    return active
+
+
 class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
     """
     NOTE: Please read the comment at the top of the file before trying to
@@ -1435,7 +1477,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
                     seq_lens_cpu = common_attn_metadata.seq_lens_cpu
                 if seq_lens_cpu is None:
                     seq_lens_cpu = common_attn_metadata.seq_lens.cpu()
-                metadata_cache["seq_lens_cpu"] = seq_lens_cpu
+        metadata_cache.setdefault("seq_lens_cpu", seq_lens_cpu)
         # build() runs once per (kv_cache_group, attn_group) pair, but
         # build_attn_metadata hands every pair the same query_start_loc /
         # seq_lens objects -- only block_table, slot_mapping and causal vary by
@@ -1847,19 +1889,31 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
             > 0
             else 0
         )
-        if has_prefill and max_image_tokens > 0 and mm_ranges:
+        if common_attn_metadata.causal and max_image_tokens > 0 and mm_ranges:
             actual_reqs = num_reqs if num_actual_reqs is None else num_actual_reqs
-            vision_swa_indices, _ = build_vision_bidirectional_swa_indices(
-                block_table=self.block_table[:actual_reqs],
-                window_size=self.model_config.hf_config.sliding_window,
-                max_image_tokens=max_image_tokens,
-                block_size=self.storage_block_size,
-                query_start_loc=query_start_loc[: actual_reqs + 1],
-                seq_lens=seq_lens[:actual_reqs],
-                mm_prefix_ranges=mm_ranges,
-                num_tokens=self.num_actual_tokens,
+            num_computed_tokens_cpu = common_attn_metadata.num_computed_tokens_cpu
+            if num_computed_tokens_cpu is None:
+                num_computed_tokens_cpu = common_attn_metadata._num_computed_tokens_cpu
+            active_mm_ranges = _active_vision_mm_ranges(
+                mm_ranges,
+                common_attn_metadata.query_start_loc_cpu,
+                metadata_cache["seq_lens_cpu"],
+                num_computed_tokens_cpu,
+                actual_reqs,
             )
-        if not has_prefill:
+            if active_mm_ranges:
+                vision_swa_indices, _ = build_vision_bidirectional_swa_indices(
+                    block_table=self.block_table[:actual_reqs],
+                    window_size=self.model_config.hf_config.sliding_window,
+                    max_image_tokens=max_image_tokens,
+                    block_size=self.storage_block_size,
+                    query_start_loc=query_start_loc[: actual_reqs + 1],
+                    seq_lens=seq_lens[:actual_reqs],
+                    mm_prefix_ranges=active_mm_ranges,
+                    num_tokens=self.num_actual_tokens,
+                )
+        use_prefill_ori_kv = has_prefill or vision_swa_indices is not None
+        if not use_prefill_ori_kv:
             cu_seqlens_ori_kv = DeviceOperator.get_dsa_decode_cu_seqlens_ori_kv(
                 self.common_ratio_to_sas_metadata,
                 "cu_seqlens_ori_kv",
@@ -1869,7 +1923,7 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
                 self.cu_seqlens_ori_kv,
             )
             cu_seqlens_cmp_kv = DeviceOperator.get_dsa_decode_cu_seqlens_cmp_kv(self.cu_seqlens_cmp_kv)
-        elif has_prefill:
+        else:
             cu_seqlens_ori_kv = query_start_loc
         req.cu_cmp_seqlen_list = cu_seqlens_cmp_kv
         req.ori_win_left, req.ori_win_right = ori_win_left, ori_win_right
@@ -2933,7 +2987,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         kv_plan = self.get_kv_plan()
         attn_op = kv_plan.get_dsa_sparse_attn_op()
         attn_kwargs = kv_plan.get_dsa_sparse_attn_base_kwargs()
-        if has_prefill:
+        if has_prefill or swa_req_metadata.vision_swa_indices is not None:
             kv_plan.add_dsa_sparse_attn_extra_kwargs(attn_kwargs, cu_seqlens_ori_kv=actual_seq_lengths_query)
         if self.compress_ratio > 1:
             kv_plan.add_dsa_sparse_attn_extra_kwargs(attn_kwargs, cu_seqlens_cmp_kv=common_metadata.cu_cmp_seqlen_list)
