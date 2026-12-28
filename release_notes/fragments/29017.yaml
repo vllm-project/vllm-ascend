@@ -1,0 +1,10 @@
+pr: 29017
+entries:
+  - category: performance
+    hardware: [A2, A3]
+    text: >-
+      Accelerated Qwen4-35B-A3B and Qwen3.8-Flash-Next INT8 C8 prefill and decode
+      on Atlas A2 and Atlas A3 by fusing pre-indexer query/key preparation, 4:1
+      key group compression, and INT8 C8 Q/KV cache updates without configuration
+      changes (1.77x-2.03x faster QSA preparation, saving 489-776 us per layer on
+      Atlas A3 8K prefill chunks and ~1.0 ms per MTP3 decode step).

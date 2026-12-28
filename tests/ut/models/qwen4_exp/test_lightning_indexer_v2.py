@@ -83,6 +83,36 @@ def _inputs():
     )
 
 
+@pytest.mark.parametrize("rows, expect_mask", [(6, True), (10, False)])
+def test_union_only_without_joint_store(selector, rows, expect_mask):
+    module, bindings, packing, _ = selector
+    inputs = _inputs()
+    inputs["query"] = torch.empty(rows, 4, 128, dtype=torch.bfloat16)
+    inputs["out"] = torch.full((rows, 515), 99, dtype=torch.int32)
+    md = inputs["attn_metadata"]
+    md.num_actual_tokens = rows
+    md.query_start_loc = torch.tensor([0, 2, 4, rows], dtype=torch.int32)
+    md.seq_lens = md.query_start_loc.diff()
+    md.logical_positions = torch.cat([torch.arange(n) for n in md.seq_lens.tolist()])
+    md.token_to_req = torch.repeat_interleave(torch.arange(3), md.seq_lens)
+    groups = torch.zeros(rows, 1, 512, dtype=torch.int32)
+    bindings.lightning_indexer_v2.side_effect = None
+    bindings.lightning_indexer_v2.return_value = (groups, None)
+    pack = packing.pack_qsa_group_indices_npu
+    pack.side_effect = lambda blocks, *args, **kwargs: blocks
+
+    result = module.qsa_select_paged_tokens_lightning_v2(**inputs, union_only=True)
+
+    if expect_mask:
+        pack.assert_called_once()
+        assert pack.call_args.kwargs == {"out": None, "mask_groups_inplace": True}
+    else:
+        pack.assert_not_called()
+    assert result.data_ptr() == groups.data_ptr()
+    assert result.shape == (rows, 512)
+    assert (inputs["out"] == 99).all()
+
+
 def test_non_a3_preserves_wide_output_fallback(selector, monkeypatch):
     module, _, packing, _ = selector
     monkeypatch.setattr(module, "use_qsa_hotpath", lambda: False)
