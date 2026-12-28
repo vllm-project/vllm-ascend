@@ -502,6 +502,10 @@
 #    How:
 #       Apply the v0.31 input limit after rendering. Reserve draft slots for
 #       the current step and, with async scheduling, one pending verification.
+#       On Kimi K3.1 DSpark PD decode nodes with position headroom, reserve
+#       that space inside the engine process before sizing workers and KV.
+#       Patch RecomputeScheduler.__init__ there to cap verification and clamp
+#       each admitted request to the original public context limit.
 #    Related PR:
 #       https://github.com/vllm-project/vllm/pull/57035
 #    Future Plan:
