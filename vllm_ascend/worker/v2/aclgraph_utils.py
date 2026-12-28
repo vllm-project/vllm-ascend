@@ -123,6 +123,7 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         expert_offload.prepare_graph_capture(self, super().needs_capture)
         self.recovery_replayed_graphs: set[BatchExecutionDescriptor] | None = None
 
+    # TODO(#28523): Revert the metadata wait workaround from #27968 once #28561 lands.
     def _before_static_kernel_capture(self) -> None:
         # PIECEWISE may have recorded metadata events before the dump graph.
         # FULL submits its producers inside forward, so there is nothing to join yet.
