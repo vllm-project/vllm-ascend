@@ -454,8 +454,8 @@ def test_ascend_inkling2_dspark_model_attach_attention_context_and_load_weights(
 
         # Exercise precompute_and_store_context_kv + padded-batch forward with shorter slot_mapping (P0-1 regression).
         attn_mod = model.model.layers[0].self_attn
-        k_cache = torch.zeros(4, 4, 2, 8, dtype=torch.bfloat16)
-        v_cache = torch.zeros(4, 4, 2, 8, dtype=torch.bfloat16)
+        k_cache = torch.full((4, 4, 2, 8), 0.25, dtype=torch.bfloat16)
+        v_cache = torch.full((4, 4, 2, 8), 0.5, dtype=torch.bfloat16)
         attn_mod.attn.kv_cache = (k_cache, v_cache)
         ctx_states = torch.randn(3, 32, dtype=torch.bfloat16)
         model.precompute_and_store_context_kv(
@@ -484,6 +484,31 @@ def test_ascend_inkling2_dspark_model_attach_attention_context_and_load_weights(
         # Must slice k/v to num_write == len(md.slot_mapping) == 4, never 8.
         fwd_k, fwd_v, _, fwd_slots = attn_mod.attn.impl.do_kv_cache_update.call_args.args[1:]
         assert fwd_k.shape == (4, 2, 8) and fwd_v.shape == (4, 2, 8) and fwd_slots.shape == (4,)
+
+        # Fallback path when seq_lens_gpu is None and seq_lens (or seq_lens_list) is a Python list.
+        for fallback_md in (
+            SimpleNamespace(
+                slot_mapping=torch.tensor([3, 4, 5, 6], dtype=torch.int32),
+                block_tables=torch.tensor([[0, 1, 2, 3]], dtype=torch.int32),
+                seq_lens_gpu=None,
+                seq_lens=[7, 0],
+            ),
+            SimpleNamespace(
+                slot_mapping=torch.tensor([3, 4, 5, 6], dtype=torch.int32),
+                block_tables=torch.tensor([[0, 1, 2, 3]], dtype=torch.int32),
+                seq_lens_gpu=None,
+                seq_lens=None,
+                seq_lens_list=[7, 0],
+            ),
+        ):
+            with patch.object(
+                dspark,
+                "get_forward_context",
+                return_value=SimpleNamespace(attn_metadata={"model.layers.0.self_attn.attn": fallback_md}),
+            ):
+                out_list = model(torch.tensor([1, 0, 0, 0, 2, 0, 0, 0]), torch.tensor([3, 4, 5, 6, 0, 1, 2, 3]))
+            assert torch.count_nonzero(out_list[:4]) > 0
+            torch.testing.assert_close(out_list, out)
 
         # 5D single-tensor KV cache is supported; malformed non-empty cache fails fast.
         attn_mod.attn.kv_cache = torch.zeros(2, 4, 4, 2, 8, dtype=torch.bfloat16)

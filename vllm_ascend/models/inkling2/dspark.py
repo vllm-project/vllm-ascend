@@ -207,21 +207,26 @@ class AscendInkling2DraftSelfAttention(nn.Module):
                 value_cache = value_cache.transpose(1, 2)
             # Prefer on-device post-rejection seq_lens_gpu (graph-safe, zero H2D/D2H sync).
             cache_seqlens = md.seq_lens_gpu if md.seq_lens_gpu is not None else md.seq_lens
-            if cache_seqlens.device != q.device:
-                cache_seqlens = cache_seqlens.to(q.device)
-            num_reqs = min(q.shape[0] // self.block, cache_seqlens.shape[0], md.block_tables.shape[0])
-            num_tokens = num_reqs * self.block
-            if num_reqs > 0:
-                block_decode_attention(
-                    q[:num_tokens].view(num_tokens, self.num_heads, self.head_dim),
-                    key_cache,
-                    value_cache,
-                    out[:num_tokens],
-                    block_table=md.block_tables[:num_reqs],
-                    cache_seqlens=cache_seqlens[:num_reqs],
-                    block=self.block,
-                    window=self.window,
-                )
+            if cache_seqlens is None:
+                cache_seqlens = getattr(md, "seq_lens_list", None)
+            if cache_seqlens is not None and md.block_tables is not None:
+                if not isinstance(cache_seqlens, torch.Tensor):
+                    cache_seqlens = torch.tensor(cache_seqlens, dtype=torch.int32, device=q.device)
+                elif cache_seqlens.device != q.device:
+                    cache_seqlens = cache_seqlens.to(q.device)
+                num_reqs = min(q.shape[0] // self.block, cache_seqlens.shape[0], md.block_tables.shape[0])
+                num_tokens = num_reqs * self.block
+                if num_reqs > 0:
+                    block_decode_attention(
+                        q[:num_tokens].view(num_tokens, self.num_heads, self.head_dim),
+                        key_cache,
+                        value_cache,
+                        out[:num_tokens],
+                        block_table=md.block_tables[:num_reqs],
+                        cache_seqlens=cache_seqlens[:num_reqs],
+                        block=self.block,
+                        window=self.window,
+                    )
         return F.linear(out, self.o_proj.weight)
 
     def store_context_kv(
