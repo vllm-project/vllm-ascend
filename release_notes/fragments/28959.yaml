@@ -1,0 +1,7 @@
+pr: 28959
+entries:
+  - category: bugfix
+    text: >-
+      Sleep extra cleanup no longer invalidates and recaptures ACL graphs when
+      the cycle does not rebuild HCCL process groups, including on single-rank
+      workers. Graphs are still dropped and recaptured when HCCL is rebuilt.
