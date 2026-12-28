@@ -52,13 +52,16 @@ def _qwen35_config(tp=2, drafts=3):
     "device_type,has_tilelang",
     [(AscendDeviceType.A5, True), (AscendDeviceType.A5, False), (AscendDeviceType.A2, True)],
 )
-@pytest.mark.parametrize("drafts,tp,qwen35", [(3, 8, False), (1, 2, True), (2, 2, True), (3, 2, True)])
+@pytest.mark.parametrize("drafts,tp,qwen35", [(3, 8, False), (1, 2, True), (2, 2, True), (3, 2, True), (7, 2, True)])
 def test_verify_and_commit_share_cache_backend(monkeypatch, device_type, has_tilelang, drafts, tp, qwen35):
     from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 
     monkeypatch.setattr(provider, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
     monkeypatch.setattr(provider, "HAS_TILELANG", has_tilelang)
     cfg = _qwen35_config(tp, drafts) if qwen35 else _config(tp)
+    if drafts == 7:
+        cfg.speculative_config.method = "dflash"
+        cfg.speculative_config.draft_model_config = NS(architectures=["DFlash2DraftModel"])
     hf = cfg.model_config.hf_text_config
     hk, hv = hf.linear_num_key_heads // tp, hf.linear_num_value_heads // tp
     window = drafts + 1
@@ -151,7 +154,7 @@ def test_verify_and_commit_share_cache_backend(monkeypatch, device_type, has_til
 
 
 @pytest.mark.parametrize("tp", [1, 2, 4, 8, 16])
-@pytest.mark.parametrize("drafts", [1, 2, 3])
+@pytest.mark.parametrize("drafts", range(1, 8))
 def test_qwen35_bf16_target_dispatch(monkeypatch, tp, drafts):
     monkeypatch.setattr(provider, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
     monkeypatch.setattr(provider, "HAS_TILELANG", True)
@@ -166,7 +169,7 @@ def test_qwen35_bf16_target_dispatch(monkeypatch, tp, drafts):
         ("cache_config", "mamba_ssm_cache_dtype", "float32"),
         ("cache_config", "mamba_ssm_cache_dtype", "auto"),
         ("speculative_config", "num_speculative_tokens", 0),
-        ("speculative_config", "num_speculative_tokens", 4),
+        ("speculative_config", "num_speculative_tokens", 8),
         ("speculative_config", "method", "eagle3"),
         ("model_config", "architecture", "Qwen3_5MoeMTP"),
         ("model_config", "dtype", torch.float16),
@@ -183,6 +186,56 @@ def test_qwen35_tilelang_selector_boundaries(monkeypatch, section, field, value)
     for name in section.split("."):
         target = getattr(target, name)
     setattr(target, field, value)
+    assert not provider.uses_tilelang_gdn_recovery(config)
+
+
+@pytest.mark.parametrize("tp", [1, 2, 4, 8, 16])
+def test_dflash2_seven_drafts_allocate_eight_target_records(monkeypatch, tp):
+    from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
+
+    from vllm_ascend.models.qwen3_dflash2 import _resolve_dflash_query_width
+    from vllm_ascend.models.qwen_gdn_recoverssm import (
+        gdn_mamba_state_dtype_from_config,
+        gdn_mamba_state_shape_from_config,
+    )
+
+    monkeypatch.setattr(provider, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
+    monkeypatch.setattr(provider, "HAS_TILELANG", True)
+    config = _qwen35_config(tp, drafts=7)
+    config.model_config.hf_text_config.linear_conv_kernel_dim = 4
+    spec = config.speculative_config
+    spec.method = "dflash"
+    spec.draft_model_config = NS(architectures=["DFlash2DraftModel"], hf_config=NS())
+    spec.speculator_config = DFlash2SpeculatorConfig(spec)
+    assert _resolve_dflash_query_width(spec) == 8
+    assert provider.uses_tilelang_gdn_recovery(config)
+    conv, state, replay = gdn_mamba_state_shape_from_config(config)
+    assert sorted(conv) == [10, 8192 // tp]
+    assert state == (32 // tp, 128, 128)
+    assert replay == (32 // tp, 8, 257)
+    assert gdn_mamba_state_dtype_from_config(config) == (torch.bfloat16, torch.bfloat16, torch.float32)
+
+
+@pytest.mark.parametrize("drafts", range(1, 8))
+def test_dflash2_target_verification_width(monkeypatch, drafts):
+    monkeypatch.setattr(provider, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
+    monkeypatch.setattr(provider, "HAS_TILELANG", True)
+    config = _qwen35_config(drafts=drafts)
+    spec = config.speculative_config
+    spec.method = "dflash"
+    assert not provider.uses_tilelang_gdn_recovery(config)
+    spec.draft_model_config = NS(architectures=["DFlashDraftModel"])
+    assert not provider.uses_tilelang_gdn_recovery(config)
+    spec.draft_model_config.architectures = ["DFlash2DraftModel"]
+    config.num_spec_tokens_for_verification = drafts
+    assert provider.uses_tilelang_gdn_recovery(config)
+    if drafts > 3:
+        config.model_config.hf_text_config.linear_num_value_heads = 48
+        assert not provider.uses_tilelang_gdn_recovery(config)
+        config.model_config.hf_text_config.linear_num_value_heads = 32
+    config.num_spec_tokens_for_verification = 0
+    assert not provider.uses_tilelang_gdn_recovery(config)
+    spec.num_speculative_tokens = config.num_spec_tokens_for_verification = 8
     assert not provider.uses_tilelang_gdn_recovery(config)
 
 
@@ -301,7 +354,7 @@ def test_qwen35_bf16_warmup_rejects_a_silent_operator_fallback(monkeypatch, bad_
         error = "Chunked Verify layout"
     else:
         replay = torch.empty(2, 16, 2, 514, dtype=torch.float32)[..., ::2]
-        error = "SIMD Commit requires contiguous"
+        error = "TileLang Commit requires contiguous"
     layer = NS(
         num_k_heads=16,
         tp_size=2,

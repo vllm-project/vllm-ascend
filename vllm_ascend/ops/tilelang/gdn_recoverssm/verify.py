@@ -15,11 +15,13 @@ from vllm.model_executor.warmup.jit_warmup_tilelang_helper import kernel_launche
 from . import (
     DEFAULT_CUBE_BLOCKS,
     HEAD_DIM,
+    MAX_CHUNKED_WINDOW,
     MAX_GQA_RATIO,
     MAX_WINDOW,
     REPLAY_DECAY_OFFSET,
     REPLAY_DIM,
     REPLAY_KEY_OFFSET,
+    supports_chunked_geometry,
 )
 from ._jit import (
     DEVICE_CACHE_SIZE,
@@ -35,11 +37,8 @@ from ._jit import (
 # Cache immutable dispatch decisions, independently of any compiled kernels.
 _DISPATCH_CACHE_SIZE = 128
 _NORM_EPS = 1e-6  # Add before rsqrt so zero vectors have a finite inverse norm.
-_PROBE_CAPACITY = 4
 # Each vector subcore receives its own stack of K rows followed by Q rows.
 _SUBCORES = 2
-_PROBE_STRIDE = 2 * _PROBE_CAPACITY
-_PROBE_ROWS = _SUBCORES * _PROBE_STRIDE
 _VECTOR_THREADS = 256
 _VALUE_ROWS_PER_SID = HEAD_DIM // _SUBCORES
 _BF16_ALIGNMENT = 32 // 2  # 32 bytes, expressed in BF16 elements.
@@ -86,6 +85,10 @@ def _make_chunked_verify_jit() -> Any:
         hk = key.hk
         hv = key.hv
         L = key.window
+        # Specialize at JIT time. Preserve the original 16-row tile for W <= 4.
+        probe_capacity = 4 if L <= 4 else MAX_CHUNKED_WINDOW
+        probe_stride = 2 * probe_capacity
+        probe_rows = _SUBCORES * probe_stride
         blocks = key.cube_block_cap
         normalize = key.normalize
         zero_output_padding = key.zero_output_padding
@@ -133,11 +136,11 @@ def _make_chunked_verify_jit() -> Any:
                 )
                 base = page * (ss_strides[0] // HEAD_DIM) + head * ratio * HEAD_DIM
                 state_l1 = T.alloc_l1((height, HEAD_DIM), "bfloat16")
-                probes_l1 = T.alloc_l1((_PROBE_ROWS, HEAD_DIM), "bfloat16")
-                gram_l0c = T.alloc_l0c((_PROBE_ROWS, _PROBE_ROWS), "float32")
-                projection_l0c = T.alloc_l0c((_PROBE_ROWS, height), "float32")
-                projection_ub = T.alloc_shared((_PROBE_STRIDE, height), "float32")
-                gram_ub = T.alloc_shared((_PROBE_STRIDE, _PROBE_ROWS), "float32")
+                probes_l1 = T.alloc_l1((probe_rows, HEAD_DIM), "bfloat16")
+                gram_l0c = T.alloc_l0c((probe_rows, probe_rows), "float32")
+                projection_l0c = T.alloc_l0c((probe_rows, height), "float32")
+                projection_ub = T.alloc_shared((probe_stride, height), "float32")
+                gram_ub = T.alloc_shared((probe_stride, probe_rows), "float32")
                 decay_ub = T.alloc_shared((ratio * L,), "float32")
                 beta_ub = T.alloc_shared((ratio * L,), "float32")
                 key_inv_norm_ub = T.alloc_shared((L,), "float32")
@@ -157,19 +160,21 @@ def _make_chunked_verify_jit() -> Any:
                     last_token = T.cast(Off[rows * off_strides[0]], "int64")
                     padding_begin = row * L
                     padding_end = T.min(padding_begin + L, nt)
-                    has_padding = active_task and padding_begin < padding_end and (
-                        padding_begin < first_token or padding_end > last_token
+                    has_padding = (
+                        active_task
+                        and padding_begin < padding_end
+                        and (padding_begin < first_token or padding_end > last_token)
                     )
                 if active_task and begin == row * L and row * L + L <= nt:
                     for copy in T.unroll(_SUBCORES):
                         T.copy(
                             K[row * L : row * L + L, head, 0:HEAD_DIM],
-                            probes_l1[copy * _PROBE_STRIDE : copy * _PROBE_STRIDE + L, 0:HEAD_DIM],
+                            probes_l1[copy * probe_stride : copy * probe_stride + L, 0:HEAD_DIM],
                         )
                         T.copy(
                             Q[row * L : row * L + L, head, 0:HEAD_DIM],
                             probes_l1[
-                                copy * _PROBE_STRIDE + _PROBE_CAPACITY : copy * _PROBE_STRIDE + _PROBE_CAPACITY + L,
+                                copy * probe_stride + probe_capacity : copy * probe_stride + probe_capacity + L,
                                 0:HEAD_DIM,
                             ],
                         )
@@ -177,12 +182,12 @@ def _make_chunked_verify_jit() -> Any:
                     for copy in T.unroll(_SUBCORES):
                         T.copy(
                             K[begin : begin + L, head, 0:HEAD_DIM],
-                            probes_l1[copy * _PROBE_STRIDE : copy * _PROBE_STRIDE + L, 0:HEAD_DIM],
+                            probes_l1[copy * probe_stride : copy * probe_stride + L, 0:HEAD_DIM],
                         )
                         T.copy(
                             Q[begin : begin + L, head, 0:HEAD_DIM],
                             probes_l1[
-                                copy * _PROBE_STRIDE + _PROBE_CAPACITY : copy * _PROBE_STRIDE + _PROBE_CAPACITY + L,
+                                copy * probe_stride + probe_capacity : copy * probe_stride + probe_capacity + L,
                                 0:HEAD_DIM,
                             ],
                         )
@@ -190,26 +195,26 @@ def _make_chunked_verify_jit() -> Any:
                     for copy in T.unroll(_SUBCORES):
                         for pos in T.unroll(L):
                             valid_row = T.if_then_else(begin + pos < end, begin + pos, 0)
-                            T.copy(K[valid_row, head, 0:HEAD_DIM], probes_l1[copy * _PROBE_STRIDE + pos, 0:HEAD_DIM])
+                            T.copy(K[valid_row, head, 0:HEAD_DIM], probes_l1[copy * probe_stride + pos, 0:HEAD_DIM])
                             T.copy(
                                 Q[valid_row, head, 0:HEAD_DIM],
-                                probes_l1[copy * _PROBE_STRIDE + _PROBE_CAPACITY + pos, 0:HEAD_DIM],
+                                probes_l1[copy * probe_stride + probe_capacity + pos, 0:HEAD_DIM],
                             )
-                # Cube consumes a full 16-row tile. The unused lanes do not
+                # Cube consumes a full 16- or 32-row tile. The unused lanes do not
                 # participate in the recurrence or generate replay records.
-                if L < _PROBE_CAPACITY:
+                if probe_capacity > L:
                     for copy in T.unroll(_SUBCORES):
-                        for pos in T.unroll(L, _PROBE_CAPACITY):
-                            T.copy(K[0, head, 0:HEAD_DIM], probes_l1[copy * _PROBE_STRIDE + pos, 0:HEAD_DIM])
+                        for pos in T.unroll(L, probe_capacity):
+                            T.copy(K[0, head, 0:HEAD_DIM], probes_l1[copy * probe_stride + pos, 0:HEAD_DIM])
                             T.copy(
                                 Q[0, head, 0:HEAD_DIM],
-                                probes_l1[copy * _PROBE_STRIDE + _PROBE_CAPACITY + pos, 0:HEAD_DIM],
+                                probes_l1[copy * probe_stride + probe_capacity + pos, 0:HEAD_DIM],
                             )
                 T.copy(S[base : base + height, 0:HEAD_DIM], state_l1)
                 # Each AIV gets a copy of the K/Q rows projected onto the initial state.
                 T.gemm(probes_l1, state_l1, projection_l0c, transpose_B=True, clear_accum=True)
                 T.dual_copy(projection_l0c, projection_ub)
-                # Gram entries [j, t] and [j, _PROBE_CAPACITY + t] give K_j dot K_t and K_j dot Q_t.
+                # Gram entries [j, t] and [j, probe_capacity + t] give K_j dot K_t and K_j dot Q_t.
                 T.gemm(probes_l1, probes_l1, gram_l0c, transpose_B=True, clear_accum=True)
                 T.dual_copy(gram_l0c, gram_ub)
 
@@ -250,7 +255,7 @@ def _make_chunked_verify_jit() -> Any:
                         if begin + tid < end and gate_page > 0 and gate_page < pages:
                             key_inv_norm = T.rsqrt(gram_ub[tid, tid] + _NORM_EPS) if normalize else 1.0
                             query_inv_norm = (
-                                T.rsqrt(gram_ub[_PROBE_CAPACITY + tid, _PROBE_CAPACITY + tid] + _NORM_EPS)
+                                T.rsqrt(gram_ub[probe_capacity + tid, probe_capacity + tid] + _NORM_EPS)
                                 if normalize
                                 else 1.0
                             )
@@ -296,12 +301,12 @@ def _make_chunked_verify_jit() -> Any:
                                     output = T.alloc_var(
                                         "float32",
                                         init=cumulative_decay
-                                        * projection_ub[_PROBE_CAPACITY + t, (h % ratio) * REPLAY_KEY_OFFSET + v],
+                                        * projection_ub[probe_capacity + t, (h % ratio) * REPLAY_KEY_OFFSET + v],
                                     )
                                     for j in T.unroll(t):
                                         update_weights[j] = update_weights[j] * decay
                                         prediction = prediction + update_weights[j] * gram_ub[j, t]
-                                        output = output + update_weights[j] * gram_ub[j, _PROBE_CAPACITY + t]
+                                        output = output + update_weights[j] * gram_ub[j, probe_capacity + t]
                                     correction = (
                                         T.cast(
                                             V[token * vs_strides[0] + h * vs_strides[1] + v * vs_strides[2]], "float32"
@@ -310,7 +315,7 @@ def _make_chunked_verify_jit() -> Any:
                                     ) * beta
                                     update_weights[t] = correction * key_inv_norms[t]
                                     output = (
-                                        (output + update_weights[t] * gram_ub[t, _PROBE_CAPACITY + t])
+                                        (output + update_weights[t] * gram_ub[t, probe_capacity + t])
                                         * step_query_inv_norm
                                         * scale
                                     )
@@ -503,10 +508,10 @@ def supports_chunked_verify(
     window: int, state_dtype: str, heads_per_key: int, checkpoint_stride: tuple[int, ...], checkpoint_offset: int
 ) -> bool:
     """Validate one immutable cache layout for both registration and execution."""
-    # Each subcore uses four K and four Q slots in the 16-row Cube operand.
+    # Each subcore receives its own K and Q slots in the Cube operand.
     # Each of 256 vector threads owns one of 64 rows per value head.
     if (
-        not 2 <= window <= _PROBE_CAPACITY
+        not supports_chunked_geometry(window, heads_per_key)
         or state_dtype != "bfloat16"
         or heads_per_key > _VECTOR_THREADS // _VALUE_ROWS_PER_SID
     ):
@@ -575,9 +580,7 @@ def verify(
     if zero_output_padding and kwargs.get("out") is None:
         padding_wave_limit = 4 if kwargs["spec_query_len"] == 2 else 1
         initialize_padding = kwargs["state_indices"].numel() * q.shape[2] <= padding_wave_limit * cube_block_cap
-    out, config, inputs = prepare(
-        A_log, a, b, dt_bias, q, k, v, zero_output_padding=initialize_padding, **kwargs
-    )
+    out, config, inputs = prepare(A_log, a, b, dt_bias, q, k, v, zero_output_padding=initialize_padding, **kwargs)
     if out.device.type != "npu":
         raise ValueError("TileLang Verify requires Ascend NPU tensors")
     if not out.numel():

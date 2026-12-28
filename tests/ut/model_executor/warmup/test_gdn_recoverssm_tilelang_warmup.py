@@ -17,6 +17,7 @@ from tests.ut.model_executor.warmup.helpers import make_mock_worker
 from vllm_ascend.ops.tilelang import gdn_recoverssm as pkg
 from vllm_ascend.ops.tilelang.gdn_recoverssm import GDNRecoverSSMContract, resolve_tilelang_ops
 from vllm_ascend.ops.tilelang.gdn_recoverssm.commit import (
+    GenericCommitJitKernel,
     PlanJitKernel,
     StateCommitJitKernel,
     _default_commit_kernels,
@@ -78,6 +79,7 @@ def npu_warmup_env(monkeypatch):
         PlanJitKernel,
         CompactJitKernel,
         StateCommitJitKernel,
+        GenericCommitJitKernel,
     ):
         monkeypatch.setattr(cls, "_build_jit", build_jit)
     with patch.object(torch, "npu", create=True) as npu:
@@ -166,7 +168,7 @@ def test_chunked_verify_and_dynamic_commit_reuse_warmed_kernels(npu_warmup_env):
     compiler.assert_not_called()
 
 
-@pytest.mark.parametrize("window", [2, 3, 4])
+@pytest.mark.parametrize("window", [2, 3, 4, 8])
 @pytest.mark.parametrize("align", [False, True])
 @pytest.mark.parametrize("tp", [1, 2, 4, 8, 16])
 def test_qwen35_padded_cache_warms_actual_metadata_groups(npu_warmup_env, monkeypatch, window, align, tp):
@@ -205,7 +207,11 @@ def test_qwen35_padded_cache_warms_actual_metadata_groups(npu_warmup_env, monkey
             enable_prefix_caching=align,
         ),
         parallel_config=ns(tensor_parallel_size=tp),
-        speculative_config=ns(method="mtp", num_speculative_tokens=window - 1),
+        speculative_config=ns(
+            method="dflash" if window == 8 else "mtp",
+            draft_model_config=ns(architectures=["DFlash2DraftModel"]) if window == 8 else None,
+            num_speculative_tokens=window - 1,
+        ),
         scheduler_config=ns(max_num_seqs=capacity),
         compilation_config=ns(static_forward_context={}),
     )
@@ -218,9 +224,7 @@ def test_qwen35_padded_cache_warms_actual_metadata_groups(npu_warmup_env, monkey
     page_bytes = ((conv_bytes + state_bytes + replay_bytes + 1023) // 1024) * 1024
     for name in ("gdn0", "gdn1", "gdn2"):
         raw = torch.empty((pages, page_bytes), dtype=torch.uint8)
-        conv = raw.view(torch.bfloat16).as_strided(
-            (pages, channels, window + 2), (page_bytes // 2, window + 2, 1), 0
-        )
+        conv = raw.view(torch.bfloat16).as_strided((pages, channels, window + 2), (page_bytes // 2, window + 2, 1), 0)
         checkpoint = raw.view(torch.bfloat16).as_strided(
             (pages, hv, 128, 128), (page_bytes // 2, 16384, 128, 1), conv_bytes // 2
         )
@@ -262,7 +266,7 @@ def test_qwen35_padded_cache_warms_actual_metadata_groups(npu_warmup_env, monkey
     ):
         kw.kernel_warmup(worker)
     # Two QKV layouts * two output-padding modes, two mapping keys per block
-    # size (one if unaligned), and Compact + State Commit per group layer count.
+    # size (one if unaligned), and two Commit keys per group (Compact + State or Generic with/without Conv).
     assert compiler.call_count == (12 if align else 10)
     compiler.reset_mock()
 

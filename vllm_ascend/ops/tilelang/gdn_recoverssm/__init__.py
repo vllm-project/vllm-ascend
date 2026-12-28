@@ -33,10 +33,20 @@ DMA_SLOTS = 2  # Alternate reads and writebacks without reusing a slot in flight
 # The public operator accepts more windows and head ratios than Chunked Verify.
 MAX_GQA_RATIO = 16
 MAX_WINDOW = 32
+MAX_CHUNKED_WINDOW = 8
 # Fallback launch caps when the caller supplies no device-specific core counts.
 DEFAULT_CUBE_BLOCKS = 32
 DEFAULT_VECTOR_BLOCKS = 64
 StateDtypeName = Literal["bfloat16", "float32"]
+
+
+def supports_chunked_geometry(window: int, heads_per_key: int) -> bool:
+    """Limit the 32-row projection to the validated Qwen3.6-35B head ratio."""
+    # Wider projections can corrupt the third value head on 950DT. Reject
+    # these layouts before warmup or either operator can touch the cache.
+    if 5 <= window <= MAX_CHUNKED_WINDOW:
+        return heads_per_key == 2
+    return 2 <= window <= 4 and 1 <= heads_per_key <= 4
 
 
 def validate_geometry(

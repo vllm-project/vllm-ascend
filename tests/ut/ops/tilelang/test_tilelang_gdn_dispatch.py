@@ -42,6 +42,8 @@ def _commit_descriptors(dtype, window):
         (torch.bfloat16, 4, False, ["plan", "state"]),
         (torch.float32, 4, True, ["plan", "generic"]),
         (torch.bfloat16, 5, True, ["plan", "generic"]),
+        (torch.bfloat16, 8, True, ["plan", "generic"]),
+        (torch.bfloat16, 8, False, ["plan", "generic"]),
     ],
 )
 def test_commit_kernel_order(dtype, window, conv, expected):
@@ -92,8 +94,10 @@ def test_verify_rejects_invalid_page_or_span(pages, offsets, error):
 def test_chunked_verify_cache_requirements():
     stride = (8 * 128 * 128, 128 * 128, 128, 1)
     supports = verify.supports_chunked_verify
+    assert all(supports(w, "bfloat16", 2, stride, 0) for w in range(2, 9))
     assert all(supports(w, "bfloat16", 4, stride, 0) for w in (2, 3, 4))
-    assert not any(supports(w, "bfloat16", 4, stride, 0) for w in (1, 5))
+    assert not any(supports(w, "bfloat16", ratio, stride, 0) for w in range(5, 9) for ratio in (1, 3, 4))
+    assert not any(supports(w, "bfloat16", 2, stride, 0) for w in (1, 9))
     assert not supports(4, "float32", 4, stride, 0)
     assert not supports(4, "bfloat16", 5, stride, 0)
     assert not supports(4, "bfloat16", 4, stride, 1)

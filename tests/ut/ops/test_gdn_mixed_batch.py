@@ -597,7 +597,7 @@ def test_decode_forward_does_not_reconcat_qkv(speculative, adaptive, recover):
         varlen_conv.assert_not_called()
 
 
-@pytest.mark.parametrize("window", [2, 3, 4])
+@pytest.mark.parametrize("window", [2, 3, 4, 8])
 @pytest.mark.parametrize("batch_kind", ["single", "decode", "padded", "mixed"])
 def test_qwen36_tilelang_forward_core_uses_warmed_layouts(monkeypatch, window, batch_kind):
     from vllm_ascend.ops.tilelang import gdn_recoverssm_adapter as provider
@@ -629,7 +629,11 @@ def test_qwen36_tilelang_forward_core_uses_warmed_layouts(monkeypatch, window, b
             ),
         ),
         cache_config=ns(use_replayssm=True, mamba_cache_dtype="bfloat16", mamba_ssm_cache_dtype="bfloat16"),
-        speculative_config=ns(method="mtp", num_speculative_tokens=window - 1),
+        speculative_config=ns(
+            method="dflash" if window == 8 else "mtp",
+            draft_model_config=ns(architectures=["DFlash2DraftModel"]) if window == 8 else None,
+            num_speculative_tokens=window - 1,
+        ),
         parallel_config=ns(tensor_parallel_size=2),
     )
     monkeypatch.setattr(provider, "HAS_TILELANG", True)

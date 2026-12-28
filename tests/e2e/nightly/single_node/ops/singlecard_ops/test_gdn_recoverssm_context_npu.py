@@ -113,13 +113,17 @@ def qwen36_config(window, align=False):
             enable_prefix_caching=align,
         ),
         parallel_config=NS(tensor_parallel_size=2),
-        speculative_config=NS(method="mtp", num_speculative_tokens=window - 1),
+        speculative_config=NS(
+            method="dflash" if window == 8 else "mtp",
+            draft_model_config=NS(architectures=["DFlash2DraftModel"]) if window == 8 else None,
+            num_speculative_tokens=window - 1,
+        ),
         scheduler_config=NS(max_num_seqs=4),
         compilation_config=NS(static_forward_context={}),
     )
 
 
-@pytest.mark.parametrize("window", [2, 3, 4])
+@pytest.mark.parametrize("window", [2, 3, 4, 8])
 @pytest.mark.skip_global_cleanup
 @torch.inference_mode()
 def test_qwen36_a5_conv_reuses_output_and_qkv_storage(npu, window):
@@ -161,7 +165,7 @@ def test_qwen36_a5_conv_reuses_output_and_qkv_storage(npu, window):
             assert tensor.stride()[1:] == (channels, dim, 1)
 
 
-@pytest.mark.parametrize("window", [2, 3, 4])
+@pytest.mark.parametrize("window", [2, 3, 4, 8])
 @pytest.mark.parametrize("align", [False, True])
 @pytest.mark.parametrize("graph_mode", [False, True])
 @pytest.mark.skip_global_cleanup
@@ -192,7 +196,15 @@ def test_qwen36_a5_tilelang_verify_and_commit(npu, monkeypatch, record_property,
     )
     monkeypatch.setattr(gdn_ops, "_triton_verify", Mock(side_effect=AssertionError("Triton Verify fallback")))
     monkeypatch.setattr(gdn_ops, "_triton_commit", Mock(side_effect=AssertionError("Triton Commit fallback")))
-    monkeypatch.setattr(GenericCommitJitKernel, "__call__", Mock(side_effect=AssertionError("Generic Commit fallback")))
+    if window <= 4:
+        monkeypatch.setattr(
+            GenericCommitJitKernel, "__call__", Mock(side_effect=AssertionError("Generic Commit fallback"))
+        )
+    else:
+        # Long windows fuse convolution and state updates in a single TileLang kernel.
+        monkeypatch.setattr(
+            commit_module.StateCommitJitKernel, "__call__", Mock(side_effect=AssertionError("SIMD Commit"))
+        )
 
     hk, hv, channels = 8, 16, 4096
     config = qwen36_config(window, align)
@@ -242,7 +254,11 @@ def test_qwen36_a5_tilelang_verify_and_commit(npu, monkeypatch, record_property,
     _, checkpoint, replay = layer.kv_cache
     conv = logical_conv(layer, channel_first)
     output = torch.empty_like(inputs[-1], memory_format=torch.contiguous_format)
-    pages, offsets, accepted = [1, 2, 0], [0, window, window + 1, window + 1], [window - 1, 1]
+    pages, offsets, accepted = (
+        [1, 2, 0],
+        [0, window, window + 1, window + 1],
+        [window if window == 8 else window - 1, 1],
+    )
     ids = torch.tensor(pages, dtype=torch.int32, device=npu)
     starts = torch.tensor(offsets, dtype=torch.int32, device=npu)
     counts = torch.tensor(accepted, dtype=torch.int32, device=npu)
@@ -333,7 +349,7 @@ def test_qwen36_a5_tilelang_verify_and_commit(npu, monkeypatch, record_property,
         assert torch.all(backing[:, -padding:] == 165)
 
 
-@pytest.mark.parametrize("window", [2, 3, 4])
+@pytest.mark.parametrize("window", [2, 3, 4, 8])
 @pytest.mark.skip_global_cleanup
 @torch.inference_mode()
 def test_qwen36_a5_repeated_bf16_commit(npu, record_property, window):

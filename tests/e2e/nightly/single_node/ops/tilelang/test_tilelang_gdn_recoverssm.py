@@ -14,7 +14,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-@pytest.mark.parametrize("window", [2, 3, 4])
+@pytest.mark.parametrize("window", range(2, 9))
 @pytest.mark.parametrize("prefix", [0, 1])
 @pytest.mark.parametrize("zero_output_padding", [False, True])
 def test_verify_padded_requests(window, prefix, zero_output_padding):
@@ -32,10 +32,11 @@ def test_verify_padded_requests(window, prefix, zero_output_padding):
     # Includes a null-page row with a live span, plus prefix/trailing padding.
     offsets = [prefix, prefix + window - 1, prefix + window, prefix + window + 1]
     pages = [2, 0, 1]
-    inputs = model_inputs(device, 3 * window, 4, 12, 128, 128)
-    checkpoint = torch.randn((3, 12, 128, 128), device=device, dtype=torch.bfloat16) * 0.02
+    hv = 8 if window > 4 else 12
+    inputs = model_inputs(device, 3 * window, 4, hv, 128, 128)
+    checkpoint = torch.randn((3, hv, 128, 128), device=device, dtype=torch.bfloat16) * 0.02
     original = checkpoint.clone()
-    replay = torch.full((3, 12, window, 257), -7.0, device=device, dtype=torch.float32)
+    replay = torch.full((3, hv, window, 257), -7.0, device=device, dtype=torch.float32)
     expected_replay = replay.cpu().clone()
     output = torch.full_like(inputs[-1], 13.0, memory_format=torch.contiguous_format)
     expected, _, records = cpu_reference(inputs, checkpoint, offsets, pages)
@@ -106,7 +107,7 @@ def test_gate_parameter_conversion_in_kernel():
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("window", [2, 3, 4])
+@pytest.mark.parametrize("window", range(2, 9))
 def test_strided_qkv_and_tail_blocks(window):
     pytest.importorskip("torch_npu")
     pytest.importorskip("tilelang.ascend.language")
@@ -118,7 +119,7 @@ def test_strided_qkv_and_tail_blocks(window):
 
     device = npu_device()
     torch.manual_seed(20261208)
-    batch, hk, hv = 10, 8, 24
+    batch, hk, hv = 10, 8, 16 if window > 4 else 24
     lengths = [window, 2, window, 1, window - 1, window, 2]
     total_tokens = batch * window
     active_tokens = sum(lengths)

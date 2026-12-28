@@ -1146,8 +1146,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     spec_query_len=self.num_spec + 1,
                     use_tilelang=use_tilelang,
                     out=verify_out,
-                    zero_output_padding=use_tilelang
-                    and is_qwen3_5_moe_gdn_target(getattr(self, "vllm_config", None)),
+                    zero_output_padding=use_tilelang and is_qwen3_5_moe_gdn_target(getattr(self, "vllm_config", None)),
                 )
             else:
                 assert g_spec is not None

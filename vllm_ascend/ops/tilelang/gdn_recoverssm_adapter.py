@@ -15,6 +15,7 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 from vllm_ascend.models.qwen4_exp.recoverssm_config import is_qwen4_exp_gdn_model
 from vllm_ascend.models.qwen_gdn_recoverssm import is_qwen3_5_moe_gdn_target
 from vllm_ascend.ops.tilelang import HAS_TILELANG
+from vllm_ascend.ops.tilelang.gdn_recoverssm import MAX_CHUNKED_WINDOW, supports_chunked_geometry
 from vllm_ascend.ops.triton.gdn.gdn_recoverssm_commit import gdn_recoverssm_commit as _triton_commit
 from vllm_ascend.ops.triton.gdn.gdn_recoverssm_verify import gdn_recoverssm_verify as _triton_verify
 from vllm_ascend.ops.triton.mamba.compact_conv_state import compact_conv_state
@@ -31,9 +32,8 @@ NULL_BLOCK_ID = 0  # vLLM Mamba reserves block zero as the padding/null page.
 _VECTORS_PER_CUBE = 2
 
 
-# Each window includes the current token and the MTP drafts.
-_SHORT_WINDOWS = (2, 3)
-_TILELANG_WINDOWS = (*_SHORT_WINDOWS, 4)
+# The target verifies the current token followed by the draft positions.
+_TILELANG_WINDOWS = range(2, MAX_CHUNKED_WINDOW + 1)
 
 
 def _use_tilelang(window: int) -> bool:
@@ -51,13 +51,20 @@ def uses_tilelang_gdn_recovery(config: Any) -> bool:
     num_spec = getattr(spec, "num_speculative_tokens", 0) or 0
     window = num_spec + 1
     if is_qwen4_exp_gdn_model(config):
-        return _use_tilelang(window)
+        return window <= 4 and _use_tilelang(window)
     if not is_qwen3_5_moe_gdn_target(config):
+        return False
+    # vLLM selects DFlash2 through the draft architecture under method="dflash".
+    method = getattr(spec, "method", None)
+    if method == "dflash":
+        draft = getattr(spec, "draft_model_config", None)
+        if "DFlash2DraftModel" not in (getattr(draft, "architectures", None) or ()):
+            return False
+    elif method != "mtp":
         return False
     # Qwen3.6-35B opts into the BF16 path explicitly; its HF default is FP32.
     if (
-        getattr(spec, "method", None) != "mtp"
-        or getattr(config, "num_spec_tokens_for_verification", num_spec) != num_spec
+        getattr(config, "num_spec_tokens_for_verification", num_spec) != num_spec
         or config.model_config.dtype != torch.bfloat16
         or cache.mamba_ssm_cache_dtype != "bfloat16"
         or cache.mamba_cache_dtype not in ("auto", "bfloat16")
@@ -68,7 +75,9 @@ def uses_tilelang_gdn_recovery(config: Any) -> bool:
     tp = config.parallel_config.tensor_parallel_size
     if min(hk, hv, tp) < 1 or hk % tp or hv % tp or hv % hk:
         return False
-    if (hf.linear_key_head_dim, hf.linear_value_head_dim) != (128, 128) or hv // hk > 4:
+    if (hf.linear_key_head_dim, hf.linear_value_head_dim) != (128, 128) or not supports_chunked_geometry(
+        window, hv // hk
+    ):
         return False
     return _use_tilelang(window)
 
@@ -129,8 +138,8 @@ def _tilelang_ops(device: torch.device, hk: int, hv: int, state_dtype: torch.dty
 
 def _resolve_ops(checkpoint: torch.Tensor, hk: int, window: int):
     """Called only for active GDN recovery. The hardware policy is shared by warmup, Verify and Commit."""
-    # Only BF16 short windows have been validated for TileLang Commit.
-    if window in _SHORT_WINDOWS and checkpoint.dtype != torch.bfloat16:
+    # Keep the existing FP32 Commit path limited to its original four-slot window.
+    if window != 4 and checkpoint.dtype != torch.bfloat16:
         return None
     if not _use_tilelang(window):
         return None
@@ -172,22 +181,26 @@ def register_gdn_warmup(
 
         # The opt-in BF16 target uses both accelerated operators. Detect an
         # incompatible physical cache before capture rather than silently
-        # warming only the Commit path (or the generic State Commit).
+        # warming only Commit. W > 4 uses the fused long-window TileLang Commit.
         for cache in caches:
             state = cache.checkpoint
-            if state.dtype != torch.bfloat16 or state.data_ptr() % 32 or not supports_chunked_verify(
-                spec_query_len,
-                "bfloat16",
-                state.shape[1] // cache.num_key_heads,
-                tuple(state.stride()),
-                state.storage_offset(),
+            if (
+                state.dtype != torch.bfloat16
+                or state.data_ptr() % 32
+                or not supports_chunked_verify(
+                    spec_query_len,
+                    "bfloat16",
+                    state.shape[1] // cache.num_key_heads,
+                    tuple(state.stride()),
+                    state.storage_offset(),
+                )
             ):
                 raise ValueError(
                     f"Qwen3.6 BF16 Checkpoint does not satisfy the TileLang Chunked Verify layout: "
                     f"stride={state.stride()}, offset={state.storage_offset()}"
                 )
             if cache.replay.stride(-1) != 1:
-                raise ValueError("Qwen3.6 TileLang SIMD Commit requires contiguous FP32 replay records")
+                raise ValueError("Qwen3.6 TileLang Commit requires contiguous FP32 replay records")
     logger.info_once(
         "GDN RecoverSSM preparing TileLang operators (state_dtype=%s, hk/hv=%d/%d)",
         checkpoint.dtype,
