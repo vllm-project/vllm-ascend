@@ -400,6 +400,52 @@ class TestShouldReshapeWoATo3d(unittest.TestCase):
         orig_loader.assert_called_once()
         self.assertIs(orig_loader.call_args.args[1], loaded)
 
+    def test_sharded_wo_a_with_one_local_group_keeps_3d_layout(self):
+        """Two groups split across two ranks must still gather into [groups, K, N]."""
+        from vllm_ascend.device.hardware_profile import WeightLayoutPolicy
+        from vllm_ascend.ops.linear import AscendColumnParallelLinear
+        from vllm_ascend.weight_switch.linear import WeightLoadPartition, WeightSwitchConfig
+
+        profile = SimpleNamespace(
+            supports=lambda capability: False, weight_layout_policy=WeightLayoutPolicy.CONFIGURABLE
+        )
+        layer = object.__new__(AscendColumnParallelLinear)
+        torch.nn.Module.__init__(layer)
+        layer.prefix = "model.layers.0.self_attn.wo_a"
+        layer.n_local_groups = 2
+        layer.o_lora_rank = 16
+        layer.tp_size = 1
+        layer.tp_rank = 0
+        layer.input_size = layer.input_size_per_partition = 64
+        layer.output_size = layer.output_size_per_partition = 32
+        layer.output_partition_sizes = [32]
+        param = torch.nn.Parameter(torch.empty((32, 64), dtype=torch.bfloat16), requires_grad=False)
+        param.output_dim = 0
+        param.weight_loader = layer.weight_loader
+        layer.register_parameter("weight", param)
+
+        method = AscendUnquantizedLinearMethod()
+        config = WeightSwitchConfig(group=MagicMock(), world_size=2, rank=1)
+        checkpoint = torch.arange(32 * 64, dtype=torch.float32).reshape(32, 64).to(torch.bfloat16)
+        with (
+            patch.object(linear, "get_current_hardware_profile", return_value=profile),
+            patch("vllm_ascend.utils.get_current_hardware_profile", return_value=profile),
+            patch("vllm_ascend.utils.get_ascend_config", return_value=SimpleNamespace(weight_nz_mode=2)),
+            patch("torch_npu.npu_format_cast", side_effect=lambda w, fmt: w.clone()),
+        ):
+            method.prepare_layer_for_parallel_output_weight_load(
+                layer, config, WeightLoadPartition(rank=1, world_size=2)
+            )
+            # ParallelOProjection.prepare_weight_load does this after sharding.
+            layer.n_local_groups = 1
+            layer.weight.weight_loader(layer.weight, checkpoint)
+            method.process_weights_after_loading(layer)
+
+        self.assertEqual(tuple(layer.weight.shape), (1, 64, 16))
+        torch.testing.assert_close(layer.weight.detach(), checkpoint[16:].transpose(1, 0).unsqueeze(0))
+        state = method.enable_weight_switch(layer, config)
+        self.assertEqual(tuple(state.gather_parts["weight"].full_tensor.shape), (2, 64, 16))
+
     def test_single_group_nz_layerwise_reload(self):
         """Two consecutive vLLM layerwise reloads must repack 2D NZ into original storage."""
         self._check_layerwise_reload(hidden_size=64, expected_shape=(64, 16))

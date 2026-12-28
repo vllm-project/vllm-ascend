@@ -454,6 +454,10 @@ class WeightSwitchMixin:
             "output",
         )
         layer.output_partition_sizes = [size // config.world_size for size in layer.output_partition_sizes]
+        if config.world_size > 1:
+            # Weight switching gathers grouped wo_a along its leading group axis,
+            # so a shard left with one local group must keep the 3D layout.
+            layer._output_weight_sharded = True
 
     def enable_weight_switch(
         self,

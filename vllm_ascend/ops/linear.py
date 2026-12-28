@@ -144,6 +144,8 @@ class AscendUnquantizedLinearMethod(WeightSwitchMixin, UnquantizedLinearMethod):
                 # A square weight has the same shape before and after 2D packing, so a
                 # layerwise reload could not tell them apart. Keep it on the 3D path.
                 and layer.weight.data.shape[0] != layer.weight.data.shape[1]
+                # Sharded wo_a is gathered along the group axis, which 2D packing drops.
+                and not getattr(layer, "_output_weight_sharded", False)
                 and not skip_weight_nz_conversion
                 and _should_trans_nz(layer.weight.data)
             ):
