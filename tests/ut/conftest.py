@@ -363,32 +363,3 @@ def _mock_ascend_store_deps(request):
         patch(f"{_pfx}.layerwise.metadata.AttentionLoadGate", type("AttentionLoadGate", (), {})),
     ):
         yield
-
-
-def pytest_terminal_summary(terminalreporter):
-    """Temporary PR diagnostics: aggregate worker reports, including setup and teardown."""
-    for path in (
-        "tests/ut/ops/test_triton_layout.py",
-        "tests/ut/distributed/expert_transfer/test_graph.py",
-        "tests/ut/observability/runtime_guard/test_import_order.py",
-        "tests/ut/lora/test_lora.py",
-    ):
-        reports = [
-            report
-            for group in terminalreporter.stats.values()
-            if isinstance(group, (list, tuple))
-            for report in group
-            if getattr(report, "nodeid", "").startswith(path + "::")
-            and getattr(report, "when", None) in ("setup", "call", "teardown")
-        ]
-        durations: dict[str, float] = {}
-        for report in reports:
-            durations[report.nodeid] = durations.get(report.nodeid, 0.0) + report.duration
-        passed = sum(r.when == "call" and r.passed for r in reports)
-        skipped = sum(r.skipped for r in reports)
-        failed = sum(r.failed for r in reports)
-        terminalreporter.write_line(
-            f"UT timing {path} total={sum(durations.values()):.3f}s {passed=} {skipped=} {failed=}"
-        )
-        for nodeid, duration in sorted(durations.items()):
-            terminalreporter.write_line(f"UT case {duration:.3f}s {nodeid}")
