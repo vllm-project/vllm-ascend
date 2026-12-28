@@ -1,0 +1,4 @@
+pr: 29015
+entries:
+  - category: bugfix
+    text: Fixed incorrect output that could occur with Mooncake V2 layerwise Push when concurrent requests shared a prompt prefix and automatic prefix caching was enabled.
