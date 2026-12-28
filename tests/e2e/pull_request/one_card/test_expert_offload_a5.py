@@ -2,8 +2,10 @@
 """A5 hardware regressions; CPU UTs maintain configuration and lifecycle boundaries."""
 
 import gc
+import hashlib
 import json
 import math
+from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, TypedDict
 
@@ -15,6 +17,7 @@ from transformers import Qwen3MoeConfig
 from vllm import LLM, SamplingParams
 from vllm.config import VllmConfig, set_current_vllm_config
 
+from tests.e2e.pull_request.utils import golden_reference
 from vllm_ascend.distributed.expert_transfer.expert_offload_manager import (
     ExpertOffloadManager,
     HostExpertStore,
@@ -341,23 +344,26 @@ def _stop(llm):
     torch.npu.empty_cache()
 
 
-def _generate_batches(llm, batches):
-    sampling = SamplingParams(temperature=0, max_tokens=8, ignore_eos=True, logprobs=1)
+def _generate_batches(llm, batches, sampling):
     result = []
     for batch in batches:
         outputs = llm.generate([{"prompt_token_ids": tokens} for tokens in batch], sampling, use_tqdm=False)
+        assert len(outputs) == len(batch)
         for output in outputs:
             completion = output.outputs[0]
+            assert completion.logprobs is not None
+            assert len(completion.token_ids) == len(completion.logprobs) == sampling.max_tokens
             logprobs = [entry[token].logprob for token, entry in zip(completion.token_ids, completion.logprobs)]
             assert all(math.isfinite(value) for value in logprobs)
             result.append((list(completion.token_ids), logprobs))
     return result
 
 
-def test_checkpoint_prefill_graph_decode_capacity_fallback_and_cleanup(tiny_checkpoint):
+def test_checkpoint_prefill_graph_decode_capacity_fallback_and_cleanup(tiny_checkpoint, tmp_path: Path):
     """A different model name must pass the same loader/layout contract end to end."""
     prompts = [[2 + (offset + index) % 200 for index in range(40)] for offset in range(3)]
     batches = [[prompts[0]], prompts[:2], prompts, [prompts[1]]]
+    sampling = SamplingParams(temperature=0, max_tokens=8, ignore_eos=True, logprobs=1)
     common = dict(
         model=tiny_checkpoint,
         skip_tokenizer_init=True,
@@ -379,10 +385,10 @@ def test_checkpoint_prefill_graph_decode_capacity_fallback_and_cleanup(tiny_chec
     )
     try:
         before = llm.collective_rpc("expert_offload_test_audit", args=("install",))[0]
-        actual = _generate_batches(llm, batches[:1])
+        actual = _generate_batches(llm, batches[:1], sampling)
         replayed = llm.collective_rpc("expert_offload_test_audit", args=("snapshot",))[0]
         assert replayed["replays"] > before["replays"]
-        actual += _generate_batches(llm, batches[1:])
+        actual += _generate_batches(llm, batches[1:], sampling)
         after = llm.collective_rpc("expert_offload_test_audit", args=("snapshot",))[0]
         assert before["loaded"] and len(before["layer_names"]) == 3
         assert set(before["capture_sizes"]) == {1, 2}
@@ -403,12 +409,30 @@ def test_checkpoint_prefill_graph_decode_capacity_fallback_and_cleanup(tiny_chec
         assert closed["released"]
     finally:
         _stop(llm)
-    reference = LLM(**common, enforce_eager=True)
-    try:
-        expected = _generate_batches(reference, batches)
-    finally:
-        _stop(reference)
-    assert len(actual) == len(expected)
-    for (actual_tokens, actual_logprobs), (expected_tokens, expected_logprobs) in zip(actual, expected):
-        assert actual_tokens == expected_tokens
-        torch.testing.assert_close(torch.tensor(actual_logprobs), torch.tensor(expected_logprobs), rtol=1e-3, atol=1e-3)
+
+    def eager_reference():
+        reference = LLM(**common, enforce_eager=True)
+        try:
+            return _generate_batches(reference, batches, sampling)
+        finally:
+            _stop(reference)
+
+    # The fixture path changes every run. Bind the reference to the actual
+    # checkpoint contents so a changed generator or quantization layout is detected.
+    checkpoint = Path(tiny_checkpoint)
+    inputs = {
+        "checkpoint": {
+            name: hashlib.sha256((checkpoint / name).read_bytes()).hexdigest()
+            for name in ("config.json", "model.safetensors", "quant_model_description.json")
+        },
+        "batches": batches,
+        "max_tokens": sampling.max_tokens,
+        "runner": {key: value for key, value in common.items() if key != "model"},
+    }
+    with golden_reference("a5_expert_offload", tmp_path, inputs, eager_reference) as expected:
+        assert len(actual) == len(expected) == sum(map(len, batches))
+        for (actual_tokens, actual_logprobs), (expected_tokens, expected_logprobs) in zip(actual, expected):
+            assert actual_tokens == expected_tokens
+            torch.testing.assert_close(
+                torch.tensor(actual_logprobs), torch.tensor(expected_logprobs), rtol=1e-3, atol=1e-3
+            )

@@ -58,6 +58,7 @@ def test_mtp_spec_decoding(
     with VllmRunner(
         model,
         max_model_len=1024,
+        max_num_seqs=len(prompts),
         enforce_eager=enforce_eager,
         async_scheduling=True,
         enable_expert_parallel=True,
@@ -70,3 +71,4 @@ def test_mtp_spec_decoding(
         outputs = runner.model.generate(prompts, sampling_params)
 
     assert len(outputs) == len(prompts)
+    assert all(output.outputs[0].token_ids for output in outputs)

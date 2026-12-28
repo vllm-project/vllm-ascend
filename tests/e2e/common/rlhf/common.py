@@ -137,8 +137,6 @@ _BASE_ARGS = [
     "bfloat16",
     "--max-model-len",
     "2048",
-    "--max-num-seqs",
-    "32",
     "--gpu-memory-utilization",
     "0.75",
     "--enable-sleep-mode",
@@ -152,8 +150,6 @@ _DUMMY_ARGS = [
     "bfloat16",
     "--max-model-len",
     "128",
-    "--max-num-seqs",
-    "8",
     "--gpu-memory-utilization",
     "0.5",
     "--enable-sleep-mode",
@@ -175,6 +171,7 @@ def server(
     timeout: float = 180.0,
     dummy_weights: bool = False,
     weight_nz_mode: int | None = 0,
+    max_num_seqs: int | None = None,
 ):
     """Launch a vLLM server with the dev router; yield its base URL.
 
@@ -183,6 +180,7 @@ def server(
         port:            HTTP port to bind (caller is responsible for uniqueness).
         timeout:         Seconds to wait for /health before giving up.
         dummy_weights:   If True, use --load-format dummy (fast, no real weights).
+        max_num_seqs:    Concurrent request limit. Defaults to 8 for dummy weights and 32 otherwise.
         weight_nz_mode:  Override AscendConfig.weight_nz_mode; pass None to keep
                          the default (FRACTAL_NZ enabled).
     """
@@ -192,6 +190,8 @@ def server(
         "HF_HUB_OFFLINE": "1",
     }
     base = _DUMMY_ARGS if dummy_weights else _BASE_ARGS
+    if max_num_seqs is None:
+        max_num_seqs = 8 if dummy_weights else 32
     nz_args = ["--additional-config", f'{{"weight_nz_mode": {weight_nz_mode}}}'] if weight_nz_mode is not None else []
     cmd = [
         sys.executable,
@@ -204,6 +204,8 @@ def server(
         "--served-model-name",
         "m",
         *nz_args,
+        "--max-num-seqs",
+        str(max_num_seqs),
         *(base + (extra_args or [])),
     ]
     # Establish the test process's NPU device context while the card is still

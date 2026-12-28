@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 from contextlib import ExitStack
+from functools import cache
 
 import pytest
 import requests
@@ -16,6 +17,7 @@ from tests.e2e.common.kv_pool.config import MemcacheKVPoolConfig
 from tests.e2e.common.multi_node.external_dp.utils import run_standalone_memcache
 from tests.e2e.common.single_node.kv_pool_runtime import SingleNodeMemcacheManager
 from tests.e2e.conftest import RemoteOpenAIServer, wait_until_npu_memory_free
+from tests.e2e.pull_request.utils import golden_reference
 from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 
 MODEL = "Qwen/Qwen3-0.6B"
@@ -50,26 +52,44 @@ def _server_args(port: int, kv_transfer_config: dict | None = None) -> list[str]
     return args
 
 
+def _request_body() -> dict:
+    return {"model": "kv-pool-pr-test", "prompt": PROMPT, "temperature": 0, "max_tokens": 32}
+
+
+def _completion(server: RemoteOpenAIServer) -> str:
+    response = requests.post(server.url_root + "/v1/completions", json=_request_body(), timeout=180)
+    response.raise_for_status()
+    text = response.json()["choices"][0]["text"]
+    assert isinstance(text, str) and text
+    return text
+
+
+@pytest.fixture(scope="module")
+def uncached_completion():
+    # Both transfer modes use the same uncached request. Cache only its text,
+    # never a running server, and avoid starting it when a reviewed reference exists.
+    @cache
+    def generate(model: str) -> str:
+        port = get_open_port()
+        with RemoteOpenAIServer(model, _server_args(port), server_port=port, auto_port=False) as server:
+            return _completion(server)
+
+    return generate
+
+
 @pytest.mark.parametrize("use_layerwise", [False, True], ids=["non-layerwise", "layerwise"])
 @wait_until_npu_memory_free(target_free_percentage=0.8)
-def test_memcache_kv_pool_matches_uncached_output(tmp_path, use_layerwise: bool) -> None:
+def test_memcache_kv_pool_matches_uncached_output(tmp_path, use_layerwise: bool, uncached_completion) -> None:
     """Generated text must match the uncached baseline with the pool enabled."""
     pytest.importorskip("memcache_hybrid")
-    baseline_port = get_open_port()
-    with RemoteOpenAIServer(
-        maybe_model_redirect(MODEL),
-        _server_args(baseline_port),
-        server_port=baseline_port,
-        auto_port=False,
-    ) as server:
-        baseline_response = requests.post(
-            server.url_root + "/v1/completions",
-            json={"model": "kv-pool-pr-test", "prompt": PROMPT, "temperature": 0, "max_tokens": 32},
-            timeout=180,
-        )
-        baseline_response.raise_for_status()
-        expected = baseline_response.json()["choices"][0]["text"]
+    model = maybe_model_redirect(MODEL)
+    inputs = dict(model=MODEL, request=_request_body(), server_args=_server_args(0))
+    with golden_reference("memcache_uncached", tmp_path, inputs, lambda: uncached_completion(model)) as expected:
+        actual = _pooled_completion(tmp_path, use_layerwise, model)
+        assert actual == expected
 
+
+def _pooled_completion(tmp_path, use_layerwise: bool, model: str) -> str:
     pool_config = MemcacheKVPoolConfig(
         meta_service_port=get_open_port(),
         config_store_port=get_open_port(),
@@ -95,19 +115,13 @@ def test_memcache_kv_pool_matches_uncached_output(tmp_path, use_layerwise: bool)
             },
         }
         with RemoteOpenAIServer(
-            maybe_model_redirect(MODEL),
+            model,
             _server_args(port, transfer_config),
             server_port=port,
             auto_port=False,
             env_dict=pool.server_envs,
         ) as server:
-            response = requests.post(
-                server.url_root + "/v1/completions",
-                json={"model": "kv-pool-pr-test", "prompt": PROMPT, "temperature": 0, "max_tokens": 32},
-                timeout=180,
-            )
-            response.raise_for_status()
-            assert response.json()["choices"][0]["text"] == expected
+            return _completion(server)
 
 
 def _probe_memcache(env: dict[str, str], mode: str) -> None:

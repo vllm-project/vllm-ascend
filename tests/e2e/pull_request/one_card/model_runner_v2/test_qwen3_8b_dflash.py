@@ -60,6 +60,7 @@ def test_dflash_spec_decoding(
     with VllmRunner(
         model,
         max_model_len=1024,
+        max_num_seqs=len(prompts),
         enforce_eager=enforce_eager,
         disable_log_stats=False,
         async_scheduling=True,
@@ -70,7 +71,9 @@ def test_dflash_spec_decoding(
         },
         compilation_config=compilation_config,
     ) as runner:
-        runner.model.generate(prompts, sampling_params)
+        outputs = runner.model.generate(prompts, sampling_params)
+        assert len(outputs) == len(prompts)
+        assert all(output.outputs[0].token_ids for output in outputs)
         metrics = runner.model.get_metrics()
 
     acceptance_per_pos = calculate_acceptance_per_pos(
@@ -81,5 +84,6 @@ def test_dflash_spec_decoding(
     )
 
     golden = [0.51, 0.16, 0.07, 0.07, 0.01, 0.01, 0.0]
+    assert len(acceptance_per_pos) == len(golden)
     match = all(abs(a - b) < 0.1 for a, b in zip(acceptance_per_pos, golden))
     assert match, f"acceptance_per_pos {acceptance_per_pos} does not match golden {golden}"

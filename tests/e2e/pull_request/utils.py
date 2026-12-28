@@ -1,8 +1,10 @@
 import json
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any
+from pathlib import Path
+from typing import Any, TypeVar
 
 import requests
 from vllm import SamplingParams
@@ -11,7 +13,9 @@ from vllm.outputs import RequestOutput
 from vllm.utils.network_utils import get_open_port
 from vllm.v1.metrics.reader import Counter, Vector
 
-from tests.e2e.conftest import DisaggPDProxy, RemotePDServer, VllmRunner, cleanup_dist_env_and_memory
+from tests.e2e.conftest import DisaggPDProxy, HfRunner, RemotePDServer, VllmRunner, cleanup_dist_env_and_memory
+from tests.e2e.model_utils import check_outputs_equal
+from tests.e2e.utils import check_embeddings_close
 from vllm_ascend.device.device_config import is_950
 
 ACCEPTANCE_LENGTH_RTOL = 0.08
@@ -495,6 +499,7 @@ def compare_logprobs(
     with VllmRunner(**runner_kwargs) as runner:
         compiled_outputs = runner.model.generate(prompts=prompts, sampling_params=_LOGPROB_SAMPLING_PARAMS)
 
+    assert len(baseline_outputs) == len(compiled_outputs) == len(prompts)
     for prompt_idx, (base_out, comp_out) in enumerate(zip(baseline_outputs, compiled_outputs)):
         base_seq = base_out.outputs[0]
         comp_seq = comp_out.outputs[0]
@@ -636,3 +641,66 @@ def run_pd_disaggregation(
         content = output["choices"][0]["message"]["content"]
         assert isinstance(content, str) and content
         return content
+
+
+_Reference = TypeVar("_Reference")
+
+
+@contextmanager
+def golden_reference(
+    case: str, tmp_path: Path, inputs: dict[str, Any], generate: Callable[[], _Reference]
+) -> Iterator[_Reference]:
+    """Read only reviewed references. Save live results to pytest's temporary
+    directory after comparison succeeds, never directly into the test suite.
+    """
+    path = Path(__file__).with_name("golden") / f"{case}.json"
+    if path.is_file():
+        reference = json.loads(path.read_text(encoding="utf-8"))
+        assert reference["inputs"] == inputs, f"Stale reference: {path}"
+        yield reference["outputs"]
+        return
+
+    expected = generate()
+    yield expected
+    (tmp_path / path.name).write_text(
+        json.dumps({"inputs": inputs, "outputs": expected}, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def check_greedy_against_reference(
+    case: str,
+    tmp_path: Path,
+    model: str,
+    prompts: list[str],
+    max_tokens: int,
+    candidate: list[tuple[list[int], str]],
+    **baseline_kwargs: Any,
+) -> None:
+    assert len(candidate) == len(prompts)
+    inputs = dict(model=model, prompts=prompts, max_tokens=max_tokens, runner=baseline_kwargs)
+
+    def generate():
+        with VllmRunner(model, **baseline_kwargs) as runner:
+            return runner.generate_greedy(prompts, max_tokens)
+
+    with golden_reference(case, tmp_path, inputs, generate) as expected:
+        check_outputs_equal(outputs_0_lst=expected, outputs_1_lst=candidate, name_0="reference", name_1=case)
+
+
+def check_embeddings_against_hf(
+    tmp_path: Path, model: str, model_path: str, dtype: str, queries: list[str], outputs: list[list[float]]
+) -> None:
+    assert len(outputs) == len(queries)
+    case = f"hf_{model.replace('/', '_')}_{dtype}"
+    inputs = dict(model=model, dtype=dtype, queries=queries)
+
+    def generate():
+        with HfRunner(model_path, dtype=dtype, is_sentence_transformer=True) as runner:
+            # SentenceTransformer returns NumPy scalars, which JSON cannot encode.
+            return [list(map(float, row)) for row in runner.encode(queries)]
+
+    with golden_reference(case, tmp_path, inputs, generate) as expected:
+        check_embeddings_close(
+            embeddings_0_lst=expected, embeddings_1_lst=outputs, name_0="hf", name_1="vllm", tol=1e-2
+        )

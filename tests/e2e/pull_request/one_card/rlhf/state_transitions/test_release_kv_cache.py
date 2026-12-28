@@ -57,8 +57,9 @@ class TestReleaseKvCacheMemory:
         weights remain valid and produce the same output. A second release while
         the KV cache is released is refused and changes nothing.
         """
-        with server(weight_nz_mode=None) as url:
+        with server(weight_nz_mode=None, max_num_seqs=1) as url:
             golden_text = text(url)
+            assert golden_text
             free_awake = npu_free_bytes()
 
             assert sleep(url, level=0, mode="keep") == 200
@@ -80,14 +81,16 @@ class TestReleaseKvCacheMemory:
 
     def test_release_during_sleep_is_rejected(self):
         """A release after a level-1 sleep is refused; a full wake-up still restores serving."""
-        with server() as url:
+        with server(max_num_seqs=1) as url:
             golden_text = text(url)
+            assert golden_text
 
             assert sleep(url, level=1) == 200
             assert release_kv_cache(url) != 200
             assert is_sleeping(url)
 
             assert wake(url) == 200
+            assert not is_sleeping(url)
             assert text(url) == golden_text
 
     def test_sleep_after_release_then_staged_wake(self):

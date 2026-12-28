@@ -21,11 +21,13 @@ enabled and disabled.
 Run `pytest tests/e2e/pull_request/one_card/test_multistream_overlap_shared_expert.py`.
 """
 
+from pathlib import Path
+from typing import Any
+
 import pytest
-from vllm import SamplingParams
 
 from tests.e2e.conftest import VllmRunner
-from tests.e2e.model_utils import check_outputs_equal
+from tests.e2e.pull_request.utils import PROMPTS_SHORT, check_greedy_against_reference
 
 MODELS = [
     "vllm-ascend/DeepSeek-V2-Lite-W8A8",
@@ -37,47 +39,17 @@ MODELS = [
 def test_models_with_multistream_overlap_shared_expert(
     model: str,
     max_tokens: int,
+    tmp_path: Path,
 ) -> None:
-    prompts = [
-        "Hello, my name is",
-        "The president of the United States is",
-        "The capital of France is",
-        "The future of AI is",
-    ]
-
-    sampling_params = SamplingParams(max_tokens=max_tokens, temperature=0.0)
-    with VllmRunner(
-        model,
+    common: dict[str, Any] = dict(
         max_model_len=1024,
         enforce_eager=True,
-        cudagraph_capture_sizes=[4, 8, 16, 32],
-        additional_config={
-            "multistream_overlap_shared_expert": True,
-        },
+        max_num_seqs=len(PROMPTS_SHORT),
         quantization="ascend",
-    ) as runner:
-        vllm_moe_ms_eager_outputs = runner.model.generate(prompts, sampling_params)
+    )
+    with VllmRunner(model, additional_config={"multistream_overlap_shared_expert": True}, **common) as runner:
+        outputs = runner.generate_greedy(PROMPTS_SHORT, max_tokens)
 
-    with VllmRunner(
-        model,
-        max_model_len=1024,
-        enforce_eager=True,
-        cudagraph_capture_sizes=[4, 8, 16, 32],
-        quantization="ascend",
-    ) as runner:
-        vllm_eager_outputs = runner.model.generate(prompts, sampling_params)
-
-    vllm_moe_ms_eager_outputs_list = []
-    for output in vllm_moe_ms_eager_outputs:
-        vllm_moe_ms_eager_outputs_list.append((output.outputs[0].index, output.outputs[0].text))
-
-    vllm_eager_outputs_list = []
-    for output in vllm_eager_outputs:
-        vllm_eager_outputs_list.append((output.outputs[0].index, output.outputs[0].text))
-
-    check_outputs_equal(
-        outputs_0_lst=vllm_eager_outputs_list,
-        outputs_1_lst=vllm_moe_ms_eager_outputs_list,
-        name_0="vllm_eager_outputs",
-        name_1="vllm_moe_ms_eager_outputs",
+    check_greedy_against_reference(
+        "multistream_shared_expert", tmp_path, model, PROMPTS_SHORT, max_tokens, outputs, **common
     )

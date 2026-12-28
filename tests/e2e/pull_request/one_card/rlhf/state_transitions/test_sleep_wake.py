@@ -31,6 +31,10 @@ All tests require:
   --additional-config '{"weight_nz_mode": 0}'
 """
 
+import time
+
+from vllm.logger import logger
+
 from tests.e2e.common.rlhf.common import (
     gen,
     health,
@@ -109,15 +113,36 @@ class TestOutputCorrectness:
 
     def test_staged_wake_restores_output(self):
         """sleep → wake(weights) → wake(kv_cache) — output matches golden."""
+        start = time.perf_counter()
         with server() as url:
-            golden_text = gen(url)["choices"][0]["text"]
+            ready = time.perf_counter()
+            before = gen(url)
+            assert before and before.get("choices"), f"Generation before sleep failed: {before}"
+            golden_text = before["choices"][0]["text"]
+            assert golden_text
+            generated = time.perf_counter()
 
             assert sleep(url, level=1) == 200
+            sleeping = time.perf_counter()
             assert wake(url, tags=["weights"]) == 200
+            weights_ready = time.perf_counter()
             assert wake(url, tags=["kv_cache"]) == 200
+            awake = time.perf_counter()
 
             resp = gen(url)
-            assert resp and resp["choices"][0]["text"] == golden_text
+            finished = time.perf_counter()
+            assert resp and resp.get("choices"), f"Generation after wake failed: {resp}"
+            assert resp["choices"][0]["text"] == golden_text
+        logger.info(
+            "Staged wake: startup=%.3fs first=%.3fs sleep=%.3fs weights=%.3fs kv=%.3fs second=%.3fs shutdown=%.3fs",
+            ready - start,
+            generated - ready,
+            sleeping - generated,
+            weights_ready - sleeping,
+            awake - weights_ready,
+            finished - awake,
+            time.perf_counter() - finished,
+        )
 
 
 def test_partial_kv_wake_while_weights_unmapped_restores_c8_v_scale():

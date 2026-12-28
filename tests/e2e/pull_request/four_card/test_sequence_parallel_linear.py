@@ -16,9 +16,11 @@
 """Four-card DP=2/TP=2 coverage for upstream Linear sequence parallelism."""
 
 import os
+import time
 
 import pytest
 from vllm import SamplingParams
+from vllm.logger import logger
 
 from tests.e2e.conftest import DPVllmRunner, wait_until_npu_memory_free
 
@@ -76,6 +78,7 @@ def _teacher_logprobs(
     enable_shared_expert_dp: bool,
     model: str = TEST_MODEL,
 ) -> list[list[dict[int, float]]]:
+    start = time.perf_counter()
     with DPVllmRunner(
         model,
         data_parallel_size=2,
@@ -86,13 +89,24 @@ def _teacher_logprobs(
         all2all_backend=all2all_backend,
         additional_config={"enable_shared_expert_dp": enable_shared_expert_dp},
         max_model_len=4096,
+        max_num_seqs=len(TEACHER_PAIRS),
         gpu_memory_utilization=0.9,
     ) as vllm_model:
+        ready = time.perf_counter()
         outputs = vllm_model.generate_w_logprobs(
             [prompt + continuation for prompt, continuation in TEACHER_PAIRS],
             SamplingParams(temperature=0.0, max_tokens=1, prompt_logprobs=5),
         )
-
+        generated = time.perf_counter()
+    logger.info(
+        "SP model=%s backend=%s shared_expert_dp=%s startup=%.3fs generation=%.3fs teardown=%.3fs",
+        model,
+        all2all_backend,
+        enable_shared_expert_dp,
+        ready - start,
+        generated - ready,
+        time.perf_counter() - generated,
+    )
     return [
         [{token_id: logprob.logprob for token_id, logprob in step.items()} for step in (output[3] or []) if step]
         for output in outputs
@@ -101,8 +115,10 @@ def _teacher_logprobs(
 
 def _assert_logprobs_close(outputs: dict[str, list], baseline: list) -> None:
     for mode, candidate in outputs.items():
+        assert len(candidate) == len(baseline) == len(TEACHER_PAIRS), f"{mode}: missing teacher outputs"
         deltas = []
         for pair_idx, (candidate_steps, baseline_steps) in enumerate(zip(candidate, baseline)):
+            assert candidate_steps, f"{mode}, pair {pair_idx}: no prompt logprobs"
             assert len(candidate_steps) == len(baseline_steps), f"{mode}, pair {pair_idx}: token count mismatch"
             for position, (candidate_dist, baseline_dist) in enumerate(zip(candidate_steps, baseline_steps)):
                 for token_id in set(candidate_dist) & set(baseline_dist):

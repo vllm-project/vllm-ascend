@@ -75,6 +75,9 @@ def test_hybrid_models_with_xlite_full(model: str, monkeypatch):
     runner_kwargs = {
         "model_name": model,
         "max_model_len": 1024,
+        "max_num_seqs": len(PROMPTS_SHORT),
+        # Full Xlite sizes its buffers by token budget. All four short prompts fit together.
+        "max_num_batched_tokens": 128,
         "block_size": 128,
         "additional_config": {
             "weight_nz_mode": 2,

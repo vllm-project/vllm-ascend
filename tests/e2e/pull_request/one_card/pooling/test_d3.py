@@ -101,10 +101,13 @@ def test_d3_pooling_matches_checkpoint_runtime(model_name, d3_server):
         reference_model = AutoModel.from_pretrained(model_name, trust_remote_code=True, device="cpu")
     runtime = reference_model.runtime
     prepared = runtime.prepare(STATE, QUESTIONS)
-    runnable_keys = prepared.runnable
+    runnable_keys = list(prepared.runnable)
+    assert set(runnable_keys) == set(QUESTIONS)
     option_counts = [len(prepared.questions[key].keys) for key in runnable_keys]
     prompt_ids = [prepared.sequences[key] for key in runnable_keys]
-    reference_logits = list(runtime.logits(prompt_ids, option_counts).cpu())
+    assert all(0 < count <= 255 for count in option_counts)
+    with torch.no_grad():
+        reference_logits = list(runtime.logits(prompt_ids, option_counts).cpu())
     del reference_model, runtime
 
     response = requests.post(
@@ -115,7 +118,7 @@ def test_d3_pooling_matches_checkpoint_runtime(model_name, d3_server):
     assert response.status_code == 200, response.text
     outputs = response.json()["data"]
 
-    assert len(outputs) == len(option_counts)
+    assert len(outputs) == len(reference_logits) == len(option_counts) == len(QUESTIONS)
     for reference, output, option_count in zip(reference_logits, outputs, option_counts):
         ascend_logits = torch.tensor(output["probs"])
         assert ascend_logits.shape == (255,)

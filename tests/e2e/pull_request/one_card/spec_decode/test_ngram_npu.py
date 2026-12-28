@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -116,7 +117,7 @@ def test_mrv2_ngram_greedy_accuracy(test_prompts, model_name, async_scheduling, 
     # With speculation the verifier sees different batch shapes.
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     sampling_params = SamplingParams(temperature=0, max_tokens=64)
-    common = dict(
+    common: dict[str, Any] = dict(
         max_model_len=2048,
         max_num_seqs=2,
         max_num_batched_tokens=128,
@@ -126,17 +127,26 @@ def test_mrv2_ngram_greedy_accuracy(test_prompts, model_name, async_scheduling, 
         gpu_memory_utilization=0.7,
     )
     prompts = test_prompts[:8] * 2
+    assert len(prompts) == 16
+    # Keep a live reference for each scheduling and execution mode.
+    num_speculative_tokens = 3
+    if not enforce_eager:
+        common["cudagraph_capture_sizes"] = [common["max_num_seqs"]]
     with VllmRunner(model_name, **common) as runner:
         baseline = runner.model.chat(prompts, sampling_params)
+    if not enforce_eager:
+        # Each request verifies the sampled token plus its draft tokens.
+        common["cudagraph_capture_sizes"] = [common["max_num_seqs"] * (1 + num_speculative_tokens)]
     with VllmRunner(
         model_name,
         speculative_config={
             "method": "ngram_gpu",
             "prompt_lookup_min": 2,
             "prompt_lookup_max": 5,
-            "num_speculative_tokens": 3,
+            "num_speculative_tokens": num_speculative_tokens,
         },
         **common,
     ) as runner:
         speculative = runner.model.chat(prompts, sampling_params)
+    assert len(speculative) == len(baseline) == len(prompts)
     assert [o.outputs[0].token_ids for o in speculative] == [o.outputs[0].token_ids for o in baseline]

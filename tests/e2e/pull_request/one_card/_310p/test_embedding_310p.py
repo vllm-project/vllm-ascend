@@ -16,10 +16,13 @@
 # This file is a part of the vllm-ascend project.
 # Adapted from vllm/tests/basic_correctness/test_basic_correctness.py
 #
+from pathlib import Path
+
 import pytest
 from modelscope import snapshot_download  # type: ignore[import-untyped]
 
-from tests.e2e.conftest import HfRunner, VllmRunner, wait_until_npu_memory_free
+from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
+from tests.e2e.pull_request.utils import check_embeddings_against_hf
 from tests.e2e.utils import check_embeddings_close
 
 MODELS = [
@@ -29,7 +32,7 @@ MODELS = [
 
 
 @pytest.mark.parametrize("model", MODELS)
-def test_embed_models_correctness(model: str):
+def test_embed_models_correctness(model: str, tmp_path: Path):
     queries = ["What is the capital of China?", "Explain gravity"]
 
     model_name = snapshot_download(model)
@@ -37,26 +40,14 @@ def test_embed_models_correctness(model: str):
         model_name,
         runner="pooling",
         max_model_len=512,
+        max_num_seqs=len(queries),
         enforce_eager=True,
         dtype="float16",
         gpu_memory_utilization=0.6,
     ) as vllm_runner:
         vllm_outputs = vllm_runner.embed(queries)
 
-    with HfRunner(
-        model_name,
-        dtype="float16",
-        is_sentence_transformer=True,
-    ) as hf_runner:
-        hf_outputs = hf_runner.encode(queries)
-
-    check_embeddings_close(
-        embeddings_0_lst=hf_outputs,
-        embeddings_1_lst=vllm_outputs,
-        name_0="hf",
-        name_1="vllm",
-        tol=1e-2,
-    )
+    check_embeddings_against_hf(tmp_path, model, model_name, "float16", queries, vllm_outputs)
 
 
 @wait_until_npu_memory_free(target_free_percentage=0.7)
@@ -87,16 +78,18 @@ def test_qwen3_vl_embedding_pooling():
     assert all(embedding for embedding in outputs)
 
 
-def test_bge_m3_correctness():
+def test_bge_m3_correctness(tmp_path: Path):
     queries = ["What is the capital of China?", "Explain gravity"]
 
-    model_name = snapshot_download("BAAI/bge-m3")
+    model = "BAAI/bge-m3"
+    model_name = snapshot_download(model)
     with VllmRunner(
         model_name,
         runner="pooling",
+        max_num_seqs=len(queries),
         max_model_len=1024,
         dtype="float16",
-        cudagraph_capture_sizes=[512, 1024],
+        cudagraph_capture_sizes=[512],
         additional_config={"ascend_compilation_config": {"fuse_norm_quant": False}},
     ) as vllm_aclgraph_runner:
         vllm_aclgraph_outputs = vllm_aclgraph_runner.embed(queries)
@@ -104,26 +97,12 @@ def test_bge_m3_correctness():
     with VllmRunner(
         model_name,
         runner="pooling",
+        max_num_seqs=len(queries),
         max_model_len=1024,
         dtype="float16",
         enforce_eager=True,
     ) as vllm_runner:
         vllm_eager_outputs = vllm_runner.embed(queries)
-
-    with HfRunner(
-        model_name,
-        dtype="float16",
-        is_sentence_transformer=True,
-    ) as hf_runner:
-        hf_outputs = hf_runner.encode(queries)
-
-    check_embeddings_close(
-        embeddings_0_lst=hf_outputs,
-        embeddings_1_lst=vllm_eager_outputs,
-        name_0="hf",
-        name_1="vllm",
-        tol=1e-2,
-    )
 
     check_embeddings_close(
         embeddings_0_lst=vllm_eager_outputs,
@@ -132,3 +111,4 @@ def test_bge_m3_correctness():
         name_1="aclgraph",
         tol=1e-2,
     )
+    check_embeddings_against_hf(tmp_path, model, model_name, "float16", queries, vllm_eager_outputs)

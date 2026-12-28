@@ -2,10 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Compare the with and without prefix caching."""
 
+from pathlib import Path
+from typing import Any
+
 import pytest
 
 from tests.e2e.conftest import VllmRunner
-from tests.e2e.model_utils import check_outputs_equal
+from tests.e2e.pull_request.utils import check_greedy_against_reference
 
 MODELS = [
     # for MHA
@@ -62,29 +65,26 @@ INPUT_PROMPTS = [
 
 @pytest.mark.parametrize("model", MODELS)
 @pytest.mark.parametrize("max_tokens", [50])
-def test_models_prefix_cache_tp2(model: str, max_tokens: int) -> None:
-    with VllmRunner(
-        model,
+def test_models_prefix_cache_tp2(model: str, max_tokens: int, tmp_path: Path) -> None:
+    common: dict[str, Any] = dict(
         max_model_len=2048,
         tensor_parallel_size=2,
-        cudagraph_capture_sizes=[1, 2, 4, 8],
+        max_num_seqs=len(INPUT_PROMPTS),
+        cudagraph_capture_sizes=[1, 2],
         gpu_memory_utilization=0.7,
-    ) as vllm_model:
-        prefix_cache_output = vllm_model.generate_greedy(INPUT_PROMPTS, max_tokens)
+    )
+    with VllmRunner(model, enable_prefix_caching=True, **common) as runner:
+        # Prime shared blocks before the batch so reuse does not depend on scheduling order.
+        runner.generate_greedy([LONG_PROMPT], max_tokens=1)
+        outputs = runner.generate_greedy(INPUT_PROMPTS, max_tokens)
 
-    with VllmRunner(
+    check_greedy_against_reference(
+        f"prefix_tp2_{model.replace('/', '_')}",
+        tmp_path,
         model,
+        INPUT_PROMPTS,
+        max_tokens,
+        outputs,
         enable_prefix_caching=False,
-        max_model_len=2048,
-        tensor_parallel_size=2,
-        cudagraph_capture_sizes=[1, 2, 4, 8],
-        gpu_memory_utilization=0.7,
-    ) as vllm_model:
-        vllm_output = vllm_model.generate_greedy(INPUT_PROMPTS, max_tokens)
-
-    check_outputs_equal(
-        outputs_0_lst=vllm_output,
-        outputs_1_lst=prefix_cache_output,
-        name_0="vllm_output",
-        name_1="prefix_cache_output",
+        **common,
     )

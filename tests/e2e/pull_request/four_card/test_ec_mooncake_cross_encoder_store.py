@@ -39,6 +39,7 @@ from tests.e2e.conftest import (
     RemoteOpenAIServer,
     wait_until_npu_memory_free,
 )
+from tests.e2e.pull_request.utils import golden_reference
 
 MODEL = "Qwen/Qwen3.5-9B"
 MAX_MODEL_LEN = 4096
@@ -255,9 +256,7 @@ def _post_chat(url: str, body: dict[str, Any], request_id: str) -> str:
     return content
 
 
-def _run_requests(server: Any) -> dict[str, str]:
-    cases = _messages()
-
+def _run_requests(server: Any, cases: dict[str, list[dict[str, Any]]]) -> dict[str, str]:
     def complete(item: tuple[str, list[dict[str, Any]]]) -> tuple[str, str]:
         name, messages = item
         return name, _post_chat(
@@ -387,8 +386,8 @@ def _run_epd_requests(
     encode_port: int,
     pd_port: int,
     reservation_port: int,
+    cases: dict[str, list[dict[str, Any]]],
 ) -> dict[str, str]:
-    cases = _messages()
     encode_url = f"http://127.0.0.1:{encode_port}/v1/chat/completions"
     decode_url = f"http://127.0.0.1:{pd_port}/v1/chat/completions"
     consumer_zmq = f"tcp://127.0.0.1:{reservation_port}"
@@ -427,8 +426,7 @@ def _common_server_args() -> list[str]:
     ]
 
 
-@pytest.fixture(scope="module")
-def baseline_outputs() -> dict[str, str]:
+def _baseline_outputs(cases: dict[str, list[dict[str, Any]]]) -> dict[str, str]:
     """Run the single-server reference once for both EPD paths."""
     baseline_port = get_open_port()
     baseline_args = [
@@ -457,7 +455,7 @@ def baseline_outputs() -> dict[str, str]:
             "ASCEND_RT_VISIBLE_DEVICES": "0",
         },
     ) as baseline_server:
-        return _run_requests(baseline_server)
+        return _run_requests(baseline_server, cases)
 
 
 def _producer_config(cache_prefix: str) -> dict[str, Any]:
@@ -525,11 +523,26 @@ def _consumer_args(port: int, reservation_port: int) -> list[str]:
 )
 @wait_until_npu_memory_free()
 def test_cross_encoder_store_put_then_remote_hit(
-    baseline_outputs: dict[str, str],
+    tmp_path: Path,
     mooncake_store_config: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """E0 publishes outputs that E1 reuses through the configured transport."""
+    cases = _messages()
+    # Bind the reference to both image contents and request settings without storing image data.
+    bodies = {name: _request_body(messages) for name, messages in cases.items()}
+    inputs = dict(model=MODEL, request_sha256=hashlib.sha256(json.dumps(bodies, sort_keys=True).encode()).hexdigest())
+    with golden_reference("mooncake_cross_encoder", tmp_path, inputs, lambda: _baseline_outputs(cases)) as expected:
+        assert expected.keys() == cases.keys()
+        _check_remote_hit(cases, expected, mooncake_store_config, monkeypatch)
+
+
+def _check_remote_hit(
+    cases: dict[str, list[dict[str, Any]]],
+    baseline_outputs: dict[str, str],
+    mooncake_store_config: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     use_fabric_mem = os.getenv("ASCEND_ENABLE_USE_FABRIC_MEM", "0") == "1"
     encoder0_port = get_open_port()
     encoder1_port = get_open_port()
@@ -576,6 +589,7 @@ def test_cross_encoder_store_put_then_remote_hit(
             encoder0_port,
             pd0_port,
             pd0_reservation_port,
+            cases,
         )
         assert first_outputs == baseline_outputs
         if not server.wait_for_output(STORE_PUT_LOG, "[VLLM_0]"):
@@ -594,6 +608,7 @@ def test_cross_encoder_store_put_then_remote_hit(
             encoder1_port,
             pd1_port,
             pd1_reservation_port,
+            cases,
         )
         assert second_outputs == baseline_outputs
         if not server.wait_for_output(STORE_HIT_LOG, "[VLLM_1]"):

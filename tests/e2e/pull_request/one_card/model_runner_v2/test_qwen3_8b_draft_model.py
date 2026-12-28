@@ -43,6 +43,7 @@ def test_qwen3_plain_draft_model_spec_decoding() -> None:
     with VllmRunner(
         MODEL,
         max_model_len=1024,
+        max_num_seqs=len(prompts),
         enforce_eager=True,
         async_scheduling=True,
         disable_log_stats=False,
@@ -53,7 +54,9 @@ def test_qwen3_plain_draft_model_spec_decoding() -> None:
             "num_speculative_tokens": num_speculative_tokens,
         },
     ) as runner:
-        runner.model.generate(prompts, sampling_params)
+        outputs = runner.model.generate(prompts, sampling_params)
+        assert len(outputs) == len(prompts)
+        assert all(output.outputs[0].token_ids for output in outputs)
         metrics = runner.model.get_metrics()
 
     acceptance_per_pos = calculate_acceptance_per_pos(
@@ -64,5 +67,6 @@ def test_qwen3_plain_draft_model_spec_decoding() -> None:
     )
 
     golden = [0.82, 0.64, 0.42]
+    assert len(acceptance_per_pos) == len(golden)
     match = all(abs(a - b) < 0.1 for a, b in zip(acceptance_per_pos, golden))
     assert match, f"acceptance_per_pos {acceptance_per_pos} does not match golden {golden}"

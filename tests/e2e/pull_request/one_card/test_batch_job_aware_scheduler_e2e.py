@@ -5,10 +5,13 @@ This test module verifies the correctness of the BatchJobAwareScheduler
 by comparing outputs with the default scheduler.
 """
 
+from pathlib import Path
+from typing import Any
+
 import pytest
 
 from tests.e2e.conftest import VllmRunner
-from tests.e2e.model_utils import check_outputs_equal
+from tests.e2e.pull_request.utils import check_greedy_against_reference
 
 MODEL = "Qwen/Qwen3-0.6B"
 
@@ -44,164 +47,76 @@ extended_prompts = [
 ]
 
 
-@pytest.mark.parametrize("max_tokens", [4])
-def test_batch_job_aware_scheduler_basic(max_tokens: int) -> None:
-    """Test basic functionality of BatchJobAwareScheduler.
-
-    Compare outputs between BatchJobAwareScheduler and default scheduler
-    to ensure correctness.
-    """
-    with VllmRunner(
-        MODEL,
-        additional_config={
-            "scheduler_config": {
-                "batch_job_sched_config": {
-                    "enabled": True,
-                },
-            },
-        },
+def _check_scheduler(
+    case: str,
+    tmp_path: Path,
+    prompts: list[str],
+    max_tokens: int,
+    *,
+    async_scheduling: bool,
+    chunk_size: int | None = None,
+    custom_config: dict[str, int] | None = None,
+) -> None:
+    common: dict[str, Any] = dict(
         max_model_len=2048,
         gpu_memory_utilization=0.7,
-    ) as vllm_model:
-        batch_job_output = vllm_model.generate_greedy(example_prompts, max_tokens)
-
-    with VllmRunner(
-        MODEL,
-        max_model_len=2048,
-        gpu_memory_utilization=0.7,
-        async_scheduling=False,
-    ) as vllm_model:
-        vllm_default_output = vllm_model.generate_greedy(example_prompts, max_tokens)
-
-    check_outputs_equal(
-        outputs_0_lst=vllm_default_output,
-        outputs_1_lst=batch_job_output,
-        name_0="default_scheduler",
-        name_1="batch_job_aware_scheduler",
+        async_scheduling=async_scheduling,
+        max_num_seqs=chunk_size or len(prompts),
     )
+    if chunk_size is None:
+        common["cudagraph_capture_sizes"] = [len(prompts)]
+    else:
+        # Keep the small token budget and varying batch sizes for chunked prefill.
+        common.update(enable_chunked_prefill=True, max_num_batched_tokens=chunk_size)
+
+    with VllmRunner(
+        MODEL,
+        additional_config={"scheduler_config": {"batch_job_sched_config": {"enabled": True, **(custom_config or {})}}},
+        **common,
+    ) as runner:
+        outputs = runner.generate_greedy(prompts, max_tokens)
+
+    check_greedy_against_reference(case, tmp_path, MODEL, prompts, max_tokens, outputs, **common)
 
 
 @pytest.mark.parametrize("max_tokens", [4])
-def test_batch_job_aware_scheduler_with_async_scheduling(max_tokens: int) -> None:
-    """Test basic functionality of BatchJobAwareAsyncScheduler.
+def test_batch_job_aware_scheduler_basic(max_tokens: int, tmp_path: Path) -> None:
+    _check_scheduler("batch_job_basic", tmp_path, example_prompts, max_tokens, async_scheduling=False)
 
-    Compare outputs between BatchJobAwareAsyncScheduler and default scheduler
-    to ensure correctness.
-    """
-    with VllmRunner(
-        MODEL,
-        additional_config={
-            "scheduler_config": {
-                "batch_job_sched_config": {
-                    "enabled": True,
-                },
-            },
-        },
-        max_model_len=2048,
-        gpu_memory_utilization=0.7,
-        async_scheduling=True,
-    ) as vllm_model:
-        batch_job_output = vllm_model.generate_greedy(example_prompts, max_tokens)
 
-    with VllmRunner(
-        MODEL,
-        max_model_len=2048,
-        gpu_memory_utilization=0.7,
-    ) as vllm_model:
-        vllm_default_output = vllm_model.generate_greedy(example_prompts, max_tokens)
-
-    check_outputs_equal(
-        outputs_0_lst=vllm_default_output,
-        outputs_1_lst=batch_job_output,
-        name_0="default_scheduler",
-        name_1="batch_job_aware_async_scheduler",
-    )
+@pytest.mark.parametrize("max_tokens", [4])
+def test_batch_job_aware_scheduler_with_async_scheduling(max_tokens: int, tmp_path: Path) -> None:
+    _check_scheduler("batch_job_async", tmp_path, example_prompts, max_tokens, async_scheduling=True)
 
 
 @pytest.mark.parametrize("max_tokens", [4])
 @pytest.mark.parametrize("chunked_prefill_token_size", [16])
-def test_batch_job_aware_scheduler_with_chunked_prefill(max_tokens: int, chunked_prefill_token_size: int) -> None:
-    """Test BatchJobAwareScheduler with chunked prefill enabled.
-
-    Verify that BatchJobAwareScheduler works correctly with chunked prefill,
-    comparing outputs with the default scheduler using 20 test samples.
-    """
-    max_num_seqs = chunked_prefill_token_size
-    max_num_batched_tokens = chunked_prefill_token_size
-
-    with VllmRunner(
-        MODEL,
-        additional_config={
-            "scheduler_config": {
-                "batch_job_sched_config": {
-                    "enabled": True,
-                },
-            },
-        },
-        max_num_seqs=max_num_seqs,
-        max_num_batched_tokens=max_num_batched_tokens,
-        max_model_len=2048,
-        gpu_memory_utilization=0.7,
-        enable_chunked_prefill=True,
+def test_batch_job_aware_scheduler_with_chunked_prefill(
+    max_tokens: int, chunked_prefill_token_size: int, tmp_path: Path
+) -> None:
+    _check_scheduler(
+        "batch_job_chunked",
+        tmp_path,
+        extended_prompts,
+        max_tokens,
         async_scheduling=False,
-    ) as vllm_model:
-        batch_job_output = vllm_model.generate_greedy(extended_prompts, max_tokens)
-
-    with VllmRunner(
-        MODEL,
-        max_num_seqs=max_num_seqs,
-        max_num_batched_tokens=max_num_batched_tokens,
-        max_model_len=2048,
-        gpu_memory_utilization=0.7,
-        enable_chunked_prefill=True,
-    ) as vllm_model:
-        default_output = vllm_model.generate_greedy(extended_prompts, max_tokens)
-
-    check_outputs_equal(
-        outputs_0_lst=default_output,
-        outputs_1_lst=batch_job_output,
-        name_0="default_scheduler_chunked_prefill",
-        name_1="batch_job_aware_scheduler_chunked_prefill",
+        chunk_size=chunked_prefill_token_size,
     )
 
 
 @pytest.mark.parametrize("max_tokens", [4])
-def test_batch_job_aware_scheduler_with_custom_config(max_tokens: int) -> None:
-    """Test BatchJobAwareScheduler with custom configuration parameters.
-
-    Verify that BatchJobAwareScheduler works correctly with custom EWMA
-    parameters and other configuration options using 20 test samples.
-    """
-    with VllmRunner(
-        MODEL,
-        additional_config={
-            "scheduler_config": {
-                "batch_job_sched_config": {
-                    "enabled": True,
-                    "max_jobs": 10,
-                    "reserve_margin_blocks": 4,
-                    "reserve_max_blocks": 12,
-                    "low_available_tokens_threshold": 2048,
-                    "short_decode_token_threshold": 32,
-                },
-            },
-        },
-        max_model_len=2048,
-        gpu_memory_utilization=0.7,
-    ) as vllm_model:
-        batch_job_output = vllm_model.generate_greedy(extended_prompts, max_tokens)
-
-    with VllmRunner(
-        MODEL,
-        max_model_len=2048,
-        gpu_memory_utilization=0.7,
+def test_batch_job_aware_scheduler_with_custom_config(max_tokens: int, tmp_path: Path) -> None:
+    _check_scheduler(
+        "batch_job_custom",
+        tmp_path,
+        extended_prompts,
+        max_tokens,
         async_scheduling=False,
-    ) as vllm_model:
-        default_output = vllm_model.generate_greedy(extended_prompts, max_tokens)
-
-    check_outputs_equal(
-        outputs_0_lst=default_output,
-        outputs_1_lst=batch_job_output,
-        name_0="default_scheduler",
-        name_1="batch_job_aware_scheduler_custom_config",
+        custom_config={
+            "max_jobs": 10,
+            "reserve_margin_blocks": 4,
+            "reserve_max_blocks": 12,
+            "low_available_tokens_threshold": 2048,
+            "short_decode_token_threshold": 32,
+        },
     )

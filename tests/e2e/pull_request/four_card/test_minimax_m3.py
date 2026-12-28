@@ -20,9 +20,11 @@ from __future__ import annotations
 
 import math
 import os
+import time
 from unittest.mock import patch
 
 import pytest
+from vllm.logger import logger
 
 from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
 
@@ -103,6 +105,7 @@ def _assert_logprobs_match(baseline, replay) -> None:
 @patch.dict(os.environ, {"ASCEND_RT_VISIBLE_DEVICES": "0,1,2,3"})
 @wait_until_npu_memory_free()
 def test_minimax_m3_tp4_dummy_logprobs() -> None:
+    start = time.perf_counter()
     with VllmRunner(
         MINIMAX_M3_MODEL_PATH,
         seed=0,
@@ -133,8 +136,10 @@ def test_minimax_m3_tp4_dummy_logprobs() -> None:
             "enable_shared_expert_dp": True,
         },
     ) as vllm_model:
+        ready = time.perf_counter()
         tokenizer = vllm_model.model.get_tokenizer()
         prompt = _apply_minimax_chat_template(tokenizer)
+
         # The first generate on main runs right after a cold static-kernel
         # JIT. That one-time execution can shift the near-uniform dummy
         # logits (top logprob ~= -ln(vocab) ~= -12) by ~3e-3, enough to flip
@@ -142,9 +147,24 @@ def test_minimax_m3_tp4_dummy_logprobs() -> None:
         # replay measure the warmed steady state. It also fills the prompt's
         # prefix cache, so both compared runs resume from the same cached
         # prefix and prefill the same shape.
-        vllm_model.generate_greedy_logprobs([prompt], max_tokens=MAX_TOKENS, num_logprobs=NUM_LOGPROBS)
+        def generate():
+            outputs = vllm_model.generate_greedy_logprobs([prompt], max_tokens=MAX_TOKENS, num_logprobs=NUM_LOGPROBS)
+            assert len(outputs) == 1
+            return outputs[0]
 
-        baseline = vllm_model.generate_greedy_logprobs([prompt], max_tokens=MAX_TOKENS, num_logprobs=NUM_LOGPROBS)[0]
-        replay = vllm_model.generate_greedy_logprobs([prompt], max_tokens=MAX_TOKENS, num_logprobs=NUM_LOGPROBS)[0]
+        generate()
+        warmed = time.perf_counter()
+        baseline = generate()
+        measured = time.perf_counter()
+        replay = generate()
+        replayed = time.perf_counter()
 
+    logger.info(
+        "MiniMax-M3 startup=%.3fs template_and_warmup=%.3fs baseline=%.3fs replay=%.3fs shutdown=%.3fs",
+        ready - start,
+        warmed - ready,
+        measured - warmed,
+        replayed - measured,
+        time.perf_counter() - replayed,
+    )
     _assert_logprobs_match(baseline, replay)

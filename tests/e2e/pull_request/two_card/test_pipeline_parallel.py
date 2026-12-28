@@ -105,8 +105,9 @@ def test_models_pp2_tp2(model: str, tp_size: int, pp_size: int, distributed_exec
         model,
         tensor_parallel_size=tp_size,
         pipeline_parallel_size=pp_size,
+        max_num_seqs=len(prompts),
         compilation_config={
-            "cudagraph_capture_sizes": [1, 2, 4],
+            "cudagraph_capture_sizes": [1, 2],
         },
         distributed_executor_backend=distributed_executor_backend,
         gpu_memory_utilization=0.7,

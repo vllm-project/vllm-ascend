@@ -5,9 +5,11 @@
 from __future__ import annotations
 
 import os
+import time
 
 import torch
 from vllm import LLM, SamplingParams
+from vllm.logger import logger
 
 from tests.e2e.common.rlhf.common import MODEL_NAME
 from tests.e2e.pull_request.one_card.rlhf.state_transitions.c8_mxfp_camem_helper import (
@@ -49,6 +51,7 @@ def test_level2_preserved_parameter_survives_without_reload():
 
 
 def test_level2_discard_reload_restores_output():
+    start = time.perf_counter()
     llm = LLM(
         model=MODEL_NAME,
         dtype="bfloat16",
@@ -59,23 +62,40 @@ def test_level2_discard_reload_restores_output():
         enforce_eager=True,
         additional_config={"weight_nz_mode": 0},
     )
+    ready = time.perf_counter()
     sampling = SamplingParams(temperature=0, max_tokens=8)
     prompt = "The capital of France is"
-    golden = llm.generate([prompt], sampling)[0].outputs[0].text
+    before = llm.generate([prompt], sampling)[0].outputs[0]
+    golden_ids = list(before.token_ids)
+    assert golden_ids
+    generated = time.perf_counter()
 
     llm.sleep(level=2)
     llm.wake_up(tags=["weights"])
 
+    reload_start = time.perf_counter()
     # reload_weights is currently an engine RPC rather than a public HTTP
     # endpoint. This test exercises the level-2 discard + reload path.
     llm.llm_engine.engine_core.collective_rpc(
         "reload_weights",
         kwargs={"weights_path": MODEL_NAME},
     )
+    reloaded = time.perf_counter()
     llm.wake_up(tags=["kv_cache"])
 
-    after = llm.generate([prompt], sampling)[0].outputs[0].text
-    assert after == golden
+    awake = time.perf_counter()
+    after = llm.generate([prompt], sampling)[0].outputs[0]
+    logger.info(
+        "Level 2 startup=%.3fs first=%.3fs sleep_and_wake_weights=%.3fs reload=%.3fs wake_kv=%.3fs second=%.3fs",
+        ready - start,
+        generated - ready,
+        reload_start - generated,
+        reloaded - reload_start,
+        awake - reloaded,
+        time.perf_counter() - awake,
+    )
+    assert after.text == before.text
+    assert list(after.token_ids) == golden_ids
 
 
 def test_level2_discard_and_weight_refresh_restore_c8_v_scale():

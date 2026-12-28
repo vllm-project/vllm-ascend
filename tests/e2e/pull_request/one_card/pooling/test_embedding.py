@@ -16,11 +16,14 @@
 # This file is a part of the vllm-ascend project.
 # Adapted from vllm/tests/basic_correctness/test_basic_correctness.py
 #
+from pathlib import Path
+
 import huggingface_hub
 import pytest
 from modelscope import snapshot_download  # type: ignore[import-untyped]
 
-from tests.e2e.conftest import HfRunner, VllmRunner
+from tests.e2e.conftest import VllmRunner
+from tests.e2e.pull_request.utils import check_embeddings_against_hf
 from tests.e2e.utils import check_embeddings_close
 
 MODELS = [
@@ -30,7 +33,7 @@ MODELS = [
 
 
 @pytest.mark.parametrize("model", MODELS)
-def test_embed_models_correctness(model: str):
+def test_embed_models_correctness(model: str, tmp_path: Path):
     queries = ["What is the capital of China?", "Explain gravity"]
 
     model_name = snapshot_download(
@@ -40,25 +43,13 @@ def test_embed_models_correctness(model: str):
     with VllmRunner(
         model_name,
         runner="pooling",
+        max_num_seqs=len(queries),
         max_model_len=None,
         cudagraph_capture_sizes=[4],
     ) as vllm_runner:
         vllm_outputs = vllm_runner.embed(queries)
 
-    with HfRunner(
-        model_name,
-        dtype="float32",
-        is_sentence_transformer=True,
-    ) as hf_runner:
-        hf_outputs = hf_runner.encode(queries)
-
-    check_embeddings_close(
-        embeddings_0_lst=hf_outputs,
-        embeddings_1_lst=vllm_outputs,
-        name_0="hf",
-        name_1="vllm",
-        tol=1e-2,
-    )
+    check_embeddings_against_hf(tmp_path, model, model_name, "float32", queries, vllm_outputs)
 
 
 def test_causal_embed_models_using_prefix_caching_correctness():
@@ -90,16 +81,18 @@ def test_causal_embed_models_using_prefix_caching_correctness():
     )
 
 
-def test_bge_m3_correctness():
+def test_bge_m3_correctness(tmp_path: Path):
     queries = ["What is the capital of China?", "Explain gravity"]
 
+    model = "BAAI/bge-m3"
     model_name = snapshot_download(
-        "BAAI/bge-m3",
+        model,
         local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
     )
     with VllmRunner(
         model_name,
         runner="pooling",
+        max_num_seqs=len(queries),
         cudagraph_capture_sizes=[4],
     ) as vllm_aclgraph_runner:
         vllm_aclgraph_outputs = vllm_aclgraph_runner.embed(queries)
@@ -107,24 +100,10 @@ def test_bge_m3_correctness():
     with VllmRunner(
         model_name,
         runner="pooling",
+        max_num_seqs=len(queries),
         enforce_eager=True,
     ) as vllm_runner:
         vllm_eager_outputs = vllm_runner.embed(queries)
-
-    with HfRunner(
-        model_name,
-        dtype="float32",
-        is_sentence_transformer=True,
-    ) as hf_runner:
-        hf_outputs = hf_runner.encode(queries)
-
-    check_embeddings_close(
-        embeddings_0_lst=hf_outputs,
-        embeddings_1_lst=vllm_eager_outputs,
-        name_0="hf",
-        name_1="vllm",
-        tol=1e-2,
-    )
 
     check_embeddings_close(
         embeddings_0_lst=vllm_eager_outputs,
@@ -133,3 +112,4 @@ def test_bge_m3_correctness():
         name_1="aclgraph",
         tol=1e-2,
     )
+    check_embeddings_against_hf(tmp_path, model, model_name, "float32", queries, vllm_eager_outputs)

@@ -29,6 +29,7 @@ from tests.e2e.common.kv_pool.config import MemcacheKVPoolConfig
 from tests.e2e.common.single_node.kv_pool_runtime import SingleNodeMemcacheManager
 from tests.e2e.conftest import VllmRunner
 from tests.e2e.pull_request.kv_pool_watch import (
+    AB_CONCURRENCY,
     expected_hit_token_count,
     expected_pool_hit_tokens,
     run_pool_ab,
@@ -282,7 +283,8 @@ def _pool_leg(use_pool: bool, case_name: str, model):
             quantization="ascend",
             distributed_executor_backend="mp",
             max_model_len=POOL_MAX_MODEL_LEN,
-            max_num_seqs=32,
+            # Both legs must fit a full timed wave, the largest batch in this test.
+            max_num_seqs=AB_CONCURRENCY,
             max_num_batched_tokens=4096,  # H3 is off; only H1/H2/R4 are asserted
             limit_mm_per_prompt={"image": 0, "video": 0},
             block_size=128,
