@@ -29,7 +29,6 @@ from vllm.model_executor.models.utils import (
     get_draft_quant_config,
     maybe_prefix,
 )
-from vllm.models.kimi_k3.amd.linear import KimiMLP
 from vllm.models.kimi_k3.nvidia.dspark_mla import (
     K3DSparkDecoderLayer as UpstreamK3DSparkDecoderLayer,
 )
@@ -40,6 +39,7 @@ from vllm.models.kimi_k3.nvidia.dspark_mla import (
     K3DSparkModel as UpstreamK3DSparkModel,
 )
 
+from vllm_ascend.models.kimi_k3._upstream import KimiMLP
 from vllm_ascend.models.kimi_k3.kimi_k3 import (
     AscendKimiMLAAttention,
     store_mla_draft_context_kv,

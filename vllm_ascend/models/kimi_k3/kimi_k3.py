@@ -63,21 +63,6 @@ from vllm.models.common.ops.sequence_parallel import (
     sp_reduce_scatter,
     sp_shard,
 )
-from vllm.models.kimi_k3.amd.linear import (
-    KimiDecoderLayer as UpstreamKimiDecoderLayer,
-)
-from vllm.models.kimi_k3.amd.linear import KimiLinearForCausalLM as UpstreamKimiLinearForCausalLM
-from vllm.models.kimi_k3.amd.linear import KimiLinearModel as UpstreamKimiLinearModel
-from vllm.models.kimi_k3.amd.linear import (
-    KimiMLAAttention as UpstreamKimiMLAAttention,
-)
-from vllm.models.kimi_k3.amd.linear import (
-    KimiMLP,
-    KimiRoutedOutputTransform,
-)
-from vllm.models.kimi_k3.amd.model import (
-    KimiK3ForConditionalGeneration as UpstreamKimiK3ForConditionalGeneration,
-)
 from vllm.models.kimi_k3.common.mm_preprocess import (
     KimiK3DummyInputsBuilder,
     KimiK3MultiModalProcessor,
@@ -102,6 +87,21 @@ from vllm_ascend.distributed.pp_transport.pp_util import (
 )
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTPLayout
+from vllm_ascend.models.kimi_k3._upstream import (
+    KimiDecoderLayer as UpstreamKimiDecoderLayer,
+)
+from vllm_ascend.models.kimi_k3._upstream import (
+    KimiK3ForConditionalGeneration as UpstreamKimiK3ForConditionalGeneration,
+)
+from vllm_ascend.models.kimi_k3._upstream import KimiLinearForCausalLM as UpstreamKimiLinearForCausalLM
+from vllm_ascend.models.kimi_k3._upstream import KimiLinearModel as UpstreamKimiLinearModel
+from vllm_ascend.models.kimi_k3._upstream import (
+    KimiMLAAttention as UpstreamKimiMLAAttention,
+)
+from vllm_ascend.models.kimi_k3._upstream import (
+    KimiMLP,
+    KimiRoutedOutputTransform,
+)
 from vllm_ascend.models.kimi_k3.shared_expert import _configure_shared_expert_mxfp8
 from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
 from vllm_ascend.ops.fused_moe.shared_experts import SharedExpertParallelMode

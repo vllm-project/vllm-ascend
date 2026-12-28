@@ -16,17 +16,17 @@ from vllm.model_executor.models.utils import (
     get_spec_layer_idx_from_weight_name,
     maybe_prefix,
 )
-from vllm.models.kimi_k3.amd.mtp import (
+
+from vllm_ascend.models.kimi_k3._upstream import (
     KimiK3MTP as UpstreamKimiK3MTP,
 )
-from vllm.models.kimi_k3.amd.mtp import (
+from vllm_ascend.models.kimi_k3._upstream import (
     KimiK3MultiTokenPredictor as UpstreamKimiK3MultiTokenPredictor,
 )
-from vllm.models.kimi_k3.amd.mtp import (
+from vllm_ascend.models.kimi_k3._upstream import (
     KimiK3MultiTokenPredictorLayer as UpstreamKimiK3MultiTokenPredictorLayer,
 )
-from vllm.models.kimi_k3.amd.mtp import SharedHead
-
+from vllm_ascend.models.kimi_k3._upstream import SharedHead
 from vllm_ascend.models.kimi_k3.kimi_k3 import (
     AscendKimiDecoderLayer,
     AscendKimiMoE,
