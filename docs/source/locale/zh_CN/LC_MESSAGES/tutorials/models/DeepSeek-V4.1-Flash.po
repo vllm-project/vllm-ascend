@@ -2404,25 +2404,26 @@ msgstr ""
 "单节点示例目前尚未验证。`DP>1` 或 `PCP>1` 的配置，以及使用 `--enforce-eager` 或\n"
 "`FULL_DECODE_ONLY` 的 Prefill，目前会被特性 gate 排除。"
 
-msgid ""
-"`decoder_replay_trim_threshold` defaults to `768`. On the tested A2\n"
-"configuration:"
-msgstr "`decoder_replay_trim_threshold` 默认值为 `768`。在经过测试的 A2 配置上："
+msgid "`decoder_replay_trim_threshold` defaults to `768` (the upstream default).\n`160` is not a recommended production value: it was used only as an aggressive\ntest setting that still trims 512- and 1024-token graphs. On the tested A2\njoint-validation configuration:"
+msgstr "`decoder_replay_trim_threshold` 默认值为 `768`（上游默认值）。`160` 不是推荐的生产配置值：它仅作为激进的测试设置使用，会同时裁剪 512 和 1024 token 的图。在经过测试的 A2 联合验证配置上："
 
-msgid "| Maximum outer prefill graph width | Recommended threshold |"
-msgstr "| 最大外层 Prefill 图宽度 | 推荐阈值 |"
+msgid "| Maximum outer prefill graph width | Recommended threshold | A2 joint-validation evidence |"
+msgstr "| 最大外层 Prefill 图宽度 | 推荐阈值 | A2 联合验证依据 |"
 
-msgid "| 512 | Keep the default `768` |"
-msgstr "| 512 | 保持默认值 `768` |"
+msgid "| 512 | Keep the default `768` | A 512-token graph breaks at `160` and measured up to about 9% slower; `768` keeps it whole. |"
+msgstr "| 512 | 保持默认值 `768` | 512 token 图在 `160` 时会触发 break，实测最多慢约 9%；`768` 可保持整图执行。 |"
 
-msgid "| 1024 | Set to `2048` |"
-msgstr "| 1024 | 设置为 `2048` |"
+msgid "| 1024 | Set to `2048` | With `160`, `768`, or `1024`, a 1024-token graph breaks and single-request prompts measured up to about 11% slower; `2048` keeps it whole. |"
+msgstr "| 1024 | 设置为 `2048` | 使用 `160`、`768` 或 `1024` 时，1024 token 图会触发 break，单请求 prompt 实测最多慢约 11%；`2048` 可保持整图执行。 |"
 
-msgid "| 2048 | Set to `2048` |"
-msgstr "| 2048 | 设置为 `2048` |"
+msgid "| 2048 | Set to `2048` | A 2048-token graph breaks at `2048` and measured about 20-30% faster on 1790 x 1 and 482 x 4 workloads. |"
+msgstr "| 2048 | 设置为 `2048` | 2048 token 图在 `2048` 时会触发 break，在 1790 x 1 和 482 x 4 负载上实测约快 20-30%。 |"
 
-msgid "| A3 series / 950DT&950PR | Measure on target hardware |"
-msgstr "| A3 系列 / 950DT&950PR | 在目标硬件上实测 |"
+msgid "| Larger than `2048` | Measure on target hardware | No A2 data above 2048; do not extrapolate the tested threshold blindly. |"
+msgstr "| 大于 `2048` | 在目标硬件上实测 | 没有 2048 以上的 A2 数据；不要盲目外推已测试的阈值。 |"
+
+msgid "| A3 series / 950DT&950PR | Measure on target hardware | Validate the Engram producer and hardware behavior first. |"
+msgstr "| A3 系列 / 950DT&950PR | 在目标硬件上实测 | 先验证 Engram producer 和硬件行为。 |"
 
 msgid "Add the threshold to the existing `--compilation-config` JSON, for example:"
 msgstr "将阈值加入现有的 `--compilation-config` JSON，例如："
@@ -3134,6 +3135,11 @@ msgstr "在仅配置 `engram_config={\"cpu_offload\": true}`、没有共享 Engr
 msgid "Existing DCP bounded replay remains on its eager-only path (`TP=1`, `PP=1`,\n`PCP=DCP`, a pooled P-to-D producer, and `enforce_eager`); PIECEWISE trimming\nand dedicated replay graphs are excluded for `PCP>1`."
 msgstr "现有 DCP 有界重放仍保持 eager-only 路径（`TP=1`、`PP=1`、`PCP=DCP`、pooled P-to-D producer 和\n`enforce_eager`）；PIECEWISE 裁剪和专用 replay graph 在 `PCP>1` 时被排除。"
 
-msgid "The path is intended for single-node colocated deployments with `DP=1`,\n`PCP=1`, Model Runner V2, SWA bounded replay (`--swa-bounded-replay`), and\nPIECEWISE Prefill Graphs with breakable capture. PD deployments, multi-node\nlayouts, and the A3 series and 950DT&950PR single-node examples in this guide\nare not currently validated. Configurations with `DP>1` or `PCP>1`, and Prefill\nusing `--enforce-eager` or `FULL_DECODE_ONLY`, are currently excluded by the\nfeature gates. The threshold recommendations below were measured on A2 on an\nearlier working tree; revalidate the target deployment, including the Engram\ncapturability checks above, before relying on graph trimming."
-msgstr "该路径面向单节点混部部署，要求 `DP=1`、`PCP=1`、Model Runner V2、SWA 有界重放\n（`--swa-bounded-replay`）以及启用 breakable 捕获的 PIECEWISE Prefill Graph。\nPD 部署、多节点布局，以及本指南中的 A3 系列和 950DT&950PR 单节点示例目前尚未验证。\n`DP>1` 或 `PCP>1` 的配置，以及使用 `--enforce-eager` 或 `FULL_DECODE_ONLY` 的\nPrefill，目前仍被特性 gate 排除。下面的阈值建议是在较早的工作树上于 A2 测得的；\n在依赖图裁剪之前，请针对目标部署重新验证，包括上面的 Engram 可捕获性检查。"
+msgid "The path is intended for single-node colocated deployments with `DP=1`,\n`PCP=1`, Model Runner V2, SWA bounded replay (`--swa-bounded-replay`), and\nPIECEWISE Prefill Graphs with breakable capture. PD deployments, multi-node\nlayouts, and the A3 series and 950DT&950PR single-node examples in this guide\nare not currently validated. Configurations with `DP>1` or `PCP>1`, and Prefill\nusing `--enforce-eager` or `FULL_DECODE_ONLY`, are currently excluded by the\nfeature gates."
+msgstr "该路径面向单节点混部部署，要求 `DP=1`、`PCP=1`、Model Runner V2、SWA 有界重放（`--swa-bounded-replay`）以及启用 breakable 捕获的 PIECEWISE Prefill Graph。PD 部署、多节点布局，以及本指南中的 A3 系列和 950DT&950PR 单节点示例目前尚未验证。`DP>1` 或 `PCP>1` 的配置，以及使用 `--enforce-eager` 或 `FULL_DECODE_ONLY` 的 Prefill，目前仍被特性 gate 排除。"
 
+msgid "The optimization targets prefill-heavy workloads whose captured PIECEWISE\nprefill graphs are wide enough for the saved tail work to exceed the cost of\nthe graph break and the inner replay graph. It can lose performance when the\ntrim triggers on 512- or 1024-token graphs, so keep the threshold above those\nwidths. The recommendations below come from A2 (8 x 910B3) joint validation of\nthis path with the Engram refresh fix and a test-only Engram gate relaxation;\nthey are tuning guidance for a validated deployment, not a statement that the\nformal A2 TP=8 local-Engram configuration is supported. Revalidate the target\ndeployment, including the Engram capturability checks above, before relying on\ngraph trimming."
+msgstr "该优化主要适用于 Prefill 密集、且已捕获的 PIECEWISE Prefill 图足够宽、使裁剪节省的尾部计算能够超过 graph break 和内部 replay graph 开销的负载。当裁剪在 512 或 1024 token 的图上触发时，性能可能下降，因此应将阈值保持在上述图宽度之上。下面的建议来自 A2（8 x 910B3）上对包含 Engram refresh 修复和仅用于测试的 Engram gate 放宽的联合验证；这些建议是针对已验证部署的调优指导，并不表示正式支持 A2 TP=8 local-Engram 配置。在依赖图裁剪之前，请针对目标部署重新验证，包括上面的 Engram 可捕获性检查。"
+
+msgid "Batches that cannot be trimmed (for example `prompt_logprobs` requests that keep\nevery row) still break out of the graph when above the threshold, but can fall\nback to an eager tail if wider than the largest replay bucket. They do not get\nthe inner-graph speedup and may be slower than leaving the graph whole; raise\nthe threshold above such batches' graph widths when they dominate the workload."
+msgstr "无法裁剪的 batch（例如保留所有行的 `prompt_logprobs` 请求）在超过阈值时仍会跳出图，但如果宽度超过最大 replay bucket，就会回退到 eager 尾部执行。这类 batch 无法获益于内部 replay graph，甚至可能比保持整图执行更慢；如果它们占主导，请将阈值提高到这些 batch 的图宽度以上。"

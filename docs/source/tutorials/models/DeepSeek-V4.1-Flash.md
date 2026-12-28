@@ -489,19 +489,31 @@ PIECEWISE Prefill Graphs with breakable capture. PD deployments, multi-node
 layouts, and the A3 series and 950DT&950PR single-node examples in this guide
 are not currently validated. Configurations with `DP>1` or `PCP>1`, and Prefill
 using `--enforce-eager` or `FULL_DECODE_ONLY`, are currently excluded by the
-feature gates. The threshold recommendations below were measured on A2 on an
-earlier working tree; revalidate the target deployment, including the Engram
-capturability checks above, before relying on graph trimming.
+feature gates.
 
-`decoder_replay_trim_threshold` defaults to `768`. On the tested A2
-configuration:
+The optimization targets prefill-heavy workloads whose captured PIECEWISE
+prefill graphs are wide enough for the saved tail work to exceed the cost of
+the graph break and the inner replay graph. It can lose performance when the
+trim triggers on 512- or 1024-token graphs, so keep the threshold above those
+widths. The recommendations below come from A2 (8 x 910B3) joint validation of
+this path with the Engram refresh fix and a test-only Engram gate relaxation;
+they are tuning guidance for a validated deployment, not a statement that the
+formal A2 TP=8 local-Engram configuration is supported. Revalidate the target
+deployment, including the Engram capturability checks above, before relying on
+graph trimming.
 
-| Maximum outer prefill graph width | Recommended threshold |
-| --- | --- |
-| 512 | Keep the default `768` |
-| 1024 | Set to `2048` |
-| 2048 | Set to `2048` |
-| A3 series / 950DT&950PR | Measure on target hardware |
+`decoder_replay_trim_threshold` defaults to `768` (the upstream default).
+`160` is not a recommended production value: it was used only as an aggressive
+test setting that still trims 512- and 1024-token graphs. On the tested A2
+joint-validation configuration:
+
+| Maximum outer prefill graph width | Recommended threshold | A2 joint-validation evidence |
+| --- | --- | --- |
+| 512 | Keep the default `768` | A 512-token graph breaks at `160` and measured up to about 9% slower; `768` keeps it whole. |
+| 1024 | Set to `2048` | With `160`, `768`, or `1024`, a 1024-token graph breaks and single-request prompts measured up to about 11% slower; `2048` keeps it whole. |
+| 2048 | Set to `2048` | A 2048-token graph breaks at `2048` and measured about 20-30% faster on 1790 x 1 and 482 x 4 workloads. |
+| Larger than `2048` | Measure on target hardware | No A2 data above 2048; do not extrapolate the tested threshold blindly. |
+| A3 series / 950DT&950PR | Measure on target hardware | Validate the Engram producer and hardware behavior first. |
 
 Add the threshold to the existing `--compilation-config` JSON, for example:
 
@@ -511,6 +523,12 @@ Add the threshold to the existing `--compilation-config` JSON, for example:
 
 For workloads dominated by short prompts or small prefill batches, raise the
 threshold above the largest captured graph width.
+
+Batches that cannot be trimmed (for example `prompt_logprobs` requests that keep
+every row) still break out of the graph when above the threshold, but can fall
+back to an eager tail if wider than the largest replay bucket. They do not get
+the inner-graph speedup and may be slower than leaving the graph whole; raise
+the threshold above such batches' graph widths when they dominate the workload.
 
 ### 5.3 1P1D PD Disaggregated Deployment {: #53-1p1d-pd-disaggregated-deployment }
 
