@@ -212,7 +212,7 @@ def test_v41_attention_config_selects_backend_and_cache_layout(
 ):
     from vllm.config import KVTransferConfig
 
-    if TYPE_CHECKING or not utils.vllm_version_is("0.35.0"):
+    if TYPE_CHECKING or not utils.vllm_version_is("0.36.0"):
         from vllm.v1.worker.gpu.cp_utils import check_attention_cp_compatibility
     else:
         from vllm.v1.worker.cp_utils import check_attention_cp_compatibility
