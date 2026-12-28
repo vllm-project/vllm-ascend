@@ -79,10 +79,9 @@ class AscendECCPUWorker(ECCPUWorker):
         # must leave it alone (see cpu_binding.bind_memory).
         register_pinned_host_memory()
 
-    def _acquire_event(self) -> torch.npu.Event:
-        if self._event_pool:
-            return self._event_pool.pop()
-        return torch.npu.Event(enable_timing=True)
+    def _acquire_event(self, *, enable_timing: bool = True) -> torch.npu.Event:
+        pool = self._event_pool if enable_timing else self._sync_event_pool
+        return pool.pop() if pool else torch.npu.Event(enable_timing=enable_timing)
 
     def _submit_transfer(
         self,

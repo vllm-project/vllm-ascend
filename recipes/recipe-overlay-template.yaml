@@ -47,8 +47,11 @@
 # Append to supported_hardware only if the base already has an allowlist. Omit that field for
 # an unrestricted variant. If the base sets a scalar tp, use a preset like C02 instead of
 # converting it to a map.
-# default_variant picks the initial variant per profile. hardware_opt_in_features starts the
-# listed features disabled. Remove entries for features the base does not define.
+# supported_variants limits the choices on each listed profile. A single key is the default.
+# When adding a variant, update the list and set default_variant for that profile.
+# Keep preset variants within the list. Unlisted profiles keep their existing choices.
+# hardware_opt_in_features starts the listed features disabled. Remove entries for
+# features the base does not define.
 # The note matches all three conditions. The guide section fills the matching overlay marker
 # or appends to the base guide.
 # BEGIN A01
@@ -56,9 +59,9 @@ meta:
   hardware:
     ascend_910b: supported
     ascend_910c: supported
-  default_variant:
-    ascend_910b: default
-    ascend_910c: default
+  supported_variants:
+    ascend_910b: [default]
+    ascend_910c: [default]
 
 variants:
   default:

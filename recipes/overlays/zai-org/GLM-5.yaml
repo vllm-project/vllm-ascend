@@ -1,4 +1,6 @@
 meta:
+  supported_variants:
+    ascend_910c: [ascend_a3_w8a8]
   hardware:
     ascend_910c: verified
   default_variant:
