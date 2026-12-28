@@ -3,5 +3,5 @@ entries:
   - category: bugfix
     text: >-
       Fixed a HiSparse MemFabric initialization timeout when a Decode tensor
-      parallel group spans multiple nodes. In this configuration, allow enough
-      host memory for one KV cache pool per rank.
+      parallel group spans multiple nodes. Ranks on each node share one local
+      host KV cache pool.

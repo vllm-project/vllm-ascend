@@ -134,8 +134,8 @@ def test_host_mirror_ineligible_forward_keeps_connector_finish(monkeypatch, reas
     current_stream.assert_not_called()
 
 
-@pytest.mark.parametrize("shared", [False, True])
-def test_finish_previous_step_orders_local_wait_before_shared_broadcast(monkeypatch, shared):
+@pytest.mark.parametrize("shared,multi_node", [(False, False), (True, False), (True, True)])
+def test_finish_previous_step_orders_local_wait_before_shared_sync(monkeypatch, shared, multi_node):
     from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import worker
 
     from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker
@@ -143,7 +143,13 @@ def test_finish_previous_step_orders_local_wait_before_shared_broadcast(monkeypa
     calls: list[object] = []
     stream = NS(wait_event=lambda event: calls.append(("wait", event)))
     monkeypatch.setattr(torch.accelerator, "current_stream", lambda: stream)
-    group = NS(broadcast=lambda tensor, src: calls.append(("broadcast", tensor, src)))
+    group = NS(
+        broadcast=lambda tensor, src: calls.append(("broadcast", tensor, src)),
+        device_group=object(),
+    )
+    monkeypatch.setattr(
+        torch.distributed, "all_reduce", lambda tensor, group: calls.append(("all_reduce", tensor, group))
+    )
     monkeypatch.setattr(worker, "get_tp_group", lambda: group)
     monkeypatch.setattr(worker.HiSparseConnectorWorker, "_finish_previous_step", lambda self: calls.append("finish"))
 
@@ -151,11 +157,16 @@ def test_finish_previous_step_orders_local_wait_before_shared_broadcast(monkeypa
     state.host_write_event = object()
     state.shared_host_region = object() if shared else None
     state._host_write_sync = object() if shared else None
+    state._multi_node_host_pool = multi_node
     state._finish_previous_step()
 
     expected: list[object] = ["finish"]
     if shared:
-        expected += [("wait", state.host_write_event), ("broadcast", state._host_write_sync, 0)]
+        expected.append(("wait", state.host_write_event))
+        if multi_node:
+            expected.append(("all_reduce", state._host_write_sync, group.device_group))
+        else:
+            expected.append(("broadcast", state._host_write_sync, 0))
     assert calls == expected
 
 

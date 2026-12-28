@@ -26,7 +26,8 @@ from vllm.logger import logger
 from vllm.triton_utils import triton
 
 if TYPE_CHECKING:
-    from vllm.config import KVTransferConfig
+    from vllm.config import KVTransferConfig, VllmConfig
+    from vllm.distributed.parallel_state import GroupCoordinator
 
 share_host_pool_for_planning: ContextVar[bool] = ContextVar("share_host_pool_for_planning", default=False)
 
@@ -61,6 +62,38 @@ def validate_hisparse_pd_order(vllm_config) -> None:
                 raise ValueError("MemFabric requires Ascend's HiSparseConnector")
             if names.index("HiSparseConnector") > index:
                 raise ValueError("Ascend HiSparseConnector must precede MooncakeConnectorV2 in MultiConnector")
+
+
+class _NodeHostGroup:
+    """Use node-local MemFabric ranks and the existing TP CPU group for startup."""
+
+    def __init__(self, tp_group, config: VllmConfig) -> None:
+        from vllm.v1.hisparse.runtime import get_hisparse_host_leader_rank
+
+        self._tp = tp_group
+        self.world_size = config.parallel_config.local_world_size
+        self._leader = get_hisparse_host_leader_rank(config, tp_group.rank_in_group)
+        self.rank_in_group = tp_group.rank_in_group - self._leader
+
+    def broadcast_object(self, value, src: int = 0):
+        # All TP ranks enter both exchanges in the same order. Only the local
+        # leader's loopback port and mapping are usable on this node.
+        messages: list[Any] = [None] * self._tp.world_size
+        torch.distributed.all_gather_object(
+            messages, value if self.rank_in_group == src else None, group=self._tp.cpu_group
+        )
+        # Both startup messages end with an error string or None. Propagate
+        # failures before another node can enter the next TP collective.
+        for message in messages:
+            if message is not None and message[-1] is not None:
+                raise RuntimeError(f"MemFabric shared Host allocation failed: {message[-1]}")
+        return messages[self._leader + src]
+
+    def cpu_all_reduce_(self, failures: torch.Tensor) -> None:
+        self._tp.cpu_all_reduce_(failures)
+
+    def barrier(self) -> None:
+        self._tp.barrier()
 
 
 class MemFabricSharedHostRegion:
@@ -440,7 +473,13 @@ def plan_shared_host_pool(transfer: KVTransferConfig | None) -> Iterator[None]:
 
 class AscendHiSparseOffloadManager:
     def __init__(
-        self, size: int, *, shared: bool, singleton_urma: bool = False, allow_urma_fallback: bool = False
+        self,
+        size: int,
+        *,
+        shared: bool,
+        singleton_urma: bool = False,
+        allow_urma_fallback: bool = False,
+        vllm_config: VllmConfig | None = None,
     ) -> None:
         from vllm.distributed import get_tp_group
 
@@ -448,7 +487,9 @@ class AscendHiSparseOffloadManager:
             raise ValueError("HiSparse Source must be nonempty")
         if shared and singleton_urma:
             raise ValueError("A SHARED singleton cannot back a TP-shared HiSparse layout")
-        group = get_tp_group() if shared else None
+        group: GroupCoordinator | _NodeHostGroup | None = get_tp_group() if shared else None
+        if group is not None and vllm_config is not None and vllm_config.parallel_config.nnodes_within_dp > 1:
+            group = _NodeHostGroup(group, vllm_config)
         self.is_host_writer = group is None or group.rank_in_group == 0
         registration = None
         fell_back = False
@@ -585,6 +626,7 @@ def install() -> None:
         manager = AscendHiSparseOffloadManager(
             size,
             shared=shared,
+            vllm_config=pool.vllm_config,
             singleton_urma=mode.is_pd_urma,
             allow_urma_fallback=mode is UrmaMode.PD_URMA_AUTO,
         )

@@ -116,7 +116,10 @@ def make_consumer_worker(config, context, *, qsa=False, rank=0, tp_size=1):
     return worker
 
 
-@pytest.mark.parametrize("shared,rank,expected", [(True, 0, [0, 1]), (True, 1, [1]), (False, 1, [0, 1])])
+@pytest.mark.parametrize(
+    "shared,rank,expected",
+    [(True, 0, [0, 1]), (True, 1, [1]), (False, 1, [0, 1]), (True, 2, [0, 1]), (True, 3, [1])],
+)
 def test_shared_host_is_imported_once_while_each_rank_keeps_indexer(monkeypatch, shared, rank, expected):
     source = torch.zeros((5, 1, 16, 8), dtype=torch.float16)
     indexer = torch.zeros((2, 1, 16, 8), dtype=torch.float16)
@@ -136,7 +139,8 @@ def test_shared_host_is_imported_once_while_each_rank_keeps_indexer(monkeypatch,
             KVCacheGroupSpec(["local_only"], spec, enable_kv_transfer=False),
         ],
     )
-    worker = make_consumer_worker(config, {"indexer": NS()}, rank=rank, tp_size=2)
+    worker = make_consumer_worker(config, {"indexer": NS()}, rank=rank, tp_size=4)
+    worker.vllm_config.parallel_config.local_world_size = 2
     engine, thread = MagicMock(), MagicMock()
     monkeypatch.setattr(transport, "global_memfabric_te", engine)
 
@@ -149,6 +153,7 @@ def test_shared_host_is_imported_once_while_each_rank_keeps_indexer(monkeypatch,
     monkeypatch.setattr(worker, "_build_recving_thread", build_thread)
     worker.register_kv_caches({"source": source, "indexer": indexer})
     assert worker.xfer_handshake_metadata.group_indices == expected
+    assert worker.xfer_handshake_metadata.hisparse_host_group_size == (2 if shared else 0)
     assert len(engine.register_buffer.call_args.args[0]) == len(expected)
     assert worker.kv_cache_config is config
 

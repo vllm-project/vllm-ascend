@@ -309,6 +309,27 @@ def test_shared_host_only_rank_zero_publishes_main():
     assert ranks[1].kv_caches_base_addr == [[30], []]
 
 
+def test_shared_host_publishes_one_main_address_per_node():
+    common = dict(hisparse_host_layers=("main",), hisparse_shared_host=True, hisparse_host_group_size=2)
+    workers = {
+        rank: replace(
+            make_transfer_metadata(
+                layer_names=["index", "main"] if rank in (0, 2) else ["index"],
+                base_addrs=[[100 + rank], [200 + rank]] if rank in (0, 2) else [[100 + rank]],
+                te_rpc_port=9000 + rank,
+            ),
+            **common,
+        )
+        for rank in range(4)
+    }
+    thread = make_sending_thread(workers, tp_size=4)
+    decoded = msgspec.msgpack.decode(thread.encoded_metadata, type=MooncakeTransferMetadataGroups)
+    ranks = decoded.metadata_by_pp_rank[0].metadata_by_pcp_rank[0].metadata_by_tp_rank
+    assert [ranks[i].kv_caches_base_addr[1] for i in range(4)] == [[200], [], [202], []]
+    with pytest.raises(ValueError, match="different KV-cache layers"):
+        make_sending_thread({**workers, 2: workers[3]}, tp_size=4)
+
+
 def test_sending_thread_rejects_layer_split_when_kvpp_is_disabled() -> None:
     tp0 = make_transfer_metadata(layer_names=["layer.0"])
     tp1 = make_transfer_metadata(layer_names=["layer.1"], te_rpc_port=9001)

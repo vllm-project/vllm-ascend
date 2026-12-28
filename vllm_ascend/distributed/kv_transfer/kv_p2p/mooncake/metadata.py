@@ -52,6 +52,8 @@ class MooncakeTransferMetadata(KVConnectorHandshakeMetadata):
     hisparse_host_layers: tuple[str, ...] = ()
     hisparse_shared_host: bool = False
     nhd_layers: tuple[str, ...] = ()
+    # TP ranks sharing one Host pool. Zero preserves legacy TP-wide sharing.
+    hisparse_host_group_size: int = 0
 
     def __post_init__(self) -> None:
         _validate_layer_dcp_sizes(self.layer_names, self.layer_dcp_sizes)

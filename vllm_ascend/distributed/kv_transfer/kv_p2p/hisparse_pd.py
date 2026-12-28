@@ -18,6 +18,7 @@ from vllm.config import ModelConfig, VllmConfig
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, MambaManager
 from vllm.v1.hisparse.binding import _largest_exact_kernel_block_size
+from vllm.v1.hisparse.runtime import get_hisparse_host_leader_rank
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheSpec, MambaSpec, MLAAttentionSpec
 
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
@@ -751,8 +752,10 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor | list[torch.Tensor]]) -> None:
         config = self.kv_cache_config
         transfer_group_ids = set(config.transfer_group_ids)
-        if config.hisparse_shared_host_pool and self.tp_rank != 0:
-            # TP rank 0 imports the shared Host allocation for all local ranks.
+        if config.hisparse_shared_host_pool and self.tp_rank != get_hisparse_host_leader_rank(
+            self.vllm_config, self.tp_rank
+        ):
+            # Only the node's writer registers its Host allocation for PD.
             transfer_group_ids.difference_update(config.host_group_ids)
         excluded_layers = {
             name
@@ -871,6 +874,9 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
             block_size_scales=scales,
             hisparse_host_layers=host_layers,
             hisparse_shared_host=config.hisparse_shared_host_pool,
+            hisparse_host_group_size=(
+                self.vllm_config.parallel_config.local_world_size if config.hisparse_shared_host_pool else 0
+            ),
         )
 
 

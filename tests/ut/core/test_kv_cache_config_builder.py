@@ -650,7 +650,7 @@ def test_hisparse_placement_uses_the_core_device_block_stride(monkeypatch, model
 
 @pytest.mark.parametrize(
     ("model_type", "nnodes_within_dp", "shared"),
-    [("kimi_k31", 1, True), ("kimi_k31", 2, False), ("qwen4_exp", 1, False)],
+    [("kimi_k31", 1, True), ("kimi_k31", 2, True), ("qwen4_exp", 1, False)],
 )
 def test_core_placement_uses_selected_host_pool(monkeypatch, model_type, nnodes_within_dp, shared):
     from vllm_ascend.hisparse.host_pool import share_host_pool_for_planning

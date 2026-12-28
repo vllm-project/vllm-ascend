@@ -51,6 +51,9 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
         )
         self.cache_layer_names = tuple(cache_layer_names)
         self.shared_host_region = manager.shared_region if manager is not None else None
+        self._multi_node_host_pool = (
+            self.shared_host_region is not None and pool.vllm_config.parallel_config.nnodes_within_dp > 1
+        )
         self._host_write_sync = (
             torch.zeros(1, dtype=torch.int32, device=device) if self.shared_host_region is not None else None
         )
@@ -124,6 +127,11 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
     def _finish_previous_step(self) -> None:
         super()._finish_previous_step()
         if self.shared_host_region is not None:
-            # All ranks must observe TP0's completed local Host writes before reading Source.
+            # One writer per node. A broadcast from TP0 only orders the first
+            # node's writes, so join all writers before any rank reads Source.
             torch.accelerator.current_stream().wait_event(self.host_write_event)
-            _core.get_tp_group().broadcast(self._host_write_sync, src=0)
+            group = _core.get_tp_group()
+            if self._multi_node_host_pool:
+                torch.distributed.all_reduce(self._host_write_sync, group=group.device_group)
+            else:
+                group.broadcast(self._host_write_sync, src=0)

@@ -277,6 +277,57 @@ def test_shared_offload_contributes_once_and_exposes_real_zero_copy_views(shared
     leader.cleanup()
 
 
+@pytest.mark.parametrize("local_size", [1, 2])
+def test_memfabric_uses_only_local_leader_mapping(shared_offload_sdk, monkeypatch, local_size):
+    import vllm.distributed as distributed
+
+    sdk, tp, configs, allocations, _ = shared_offload_sdk
+    sdk.get_dva = lambda ptr: ptr
+    tp.world_size = 2 * local_size
+    tp.cpu_group = object()
+    monkeypatch.setattr(distributed, "get_tp_group", lambda: tp)
+    config = NS(parallel_config=NS(local_world_size=local_size, nnodes_within_dp=2))
+    ports = iter([12340, 12341])
+    monkeypatch.setattr("vllm.utils.network_utils.get_open_port", lambda: next(ports))
+    messages = [[], []]
+
+    def gather(outputs, value, group):
+        assert group is tp.cpu_group
+        node, rank = divmod(tp.rank_in_group, local_size)
+        if rank == 0:
+            messages[node].append(value)
+        outputs[node * local_size] = messages[node][-1] if rank == 0 else messages[node].pop(0)
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    managers = []
+    for rank in range(tp.world_size):
+        tp.rank_in_group = rank
+        manager = host_pool.AscendHiSparseOffloadManager(64, shared=True, vllm_config=config)
+        managers.append(manager)
+        assert manager.is_host_writer == (rank % local_size == 0)
+        assert manager.source.data_ptr() == managers[rank // local_size * local_size].source.data_ptr()
+        assert configs[-1].rank_id == rank % local_size
+        assert configs[-1].world_size == local_size
+        assert configs[-1].store_url == f"tcp://127.0.0.1:{12340 + rank // local_size}"
+    assert managers[0].source.data_ptr() != managers[local_size].source.data_ptr()
+    assert allocations == [1024**3, 1024**3]
+
+
+def test_remote_host_allocation_failure_stops_other_nodes_before_initialize(shared_offload_sdk, monkeypatch):
+    _, tp, configs, _, _ = shared_offload_sdk
+    tp.world_size = 4
+    tp.cpu_group = object()
+
+    def gather(outputs, value, group):
+        outputs[:] = [value, None, (None, "remote memory check failed"), None]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    group = host_pool._NodeHostGroup(tp, NS(parallel_config=NS(local_world_size=2)))
+    with pytest.raises(RuntimeError, match="remote memory check failed"):
+        host_pool.MemFabricSharedHostRegion([32], group=group)
+    assert not configs
+
+
 def test_shared_offload_resolves_distinct_device_mapping_per_rank(shared_offload_sdk):
     sdk, group, _, allocations, _ = shared_offload_sdk
     sdk.get_dva = lambda ptr: ptr + (group.rank_in_group + 1) * 4096

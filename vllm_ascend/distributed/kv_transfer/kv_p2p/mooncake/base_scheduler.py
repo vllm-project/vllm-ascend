@@ -200,6 +200,7 @@ class MooncakeMetadataThread(threading.Thread):
                             "cp_kv_cache_interleave_size",
                             "hisparse_host_layers",
                             "hisparse_shared_host",
+                            "hisparse_host_group_size",
                         )
                         if getattr(worker_metadata, field_name) != getattr(reference, field_name)
                     ]
@@ -230,7 +231,8 @@ class MooncakeMetadataThread(threading.Thread):
                         reference_layer_names = worker_layer_names
                     elif not self.use_kv_pp:
                         expected = reference_layer_names
-                        if reference.hisparse_shared_host and tp_rank != 0:
+                        host_group_size = reference.hisparse_host_group_size or self.tp_size
+                        if reference.hisparse_shared_host and tp_rank % host_group_size != 0:
                             expected = expected.difference(reference.hisparse_host_layers)
                         if worker_layer_names != expected:
                             raise ValueError(
