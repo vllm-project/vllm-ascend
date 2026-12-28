@@ -1648,6 +1648,7 @@ class AscendDSAV41StateMetadataBuilder(AscendDSAV41MetadataBuilder):
             input_positions = req.positions
             if c2_ring_only:
                 full_source_cos = full_source_sin = None
+                complete_mask = source_positions = source_cos = source_sin = None
             elif self._supports_device_ops:
                 assert self._c2_full_source_rope is not None, (
                     "Enable device metadata before building compressor metadata"
@@ -1666,6 +1667,8 @@ class AscendDSAV41StateMetadataBuilder(AscendDSAV41MetadataBuilder):
 
             def build_c2_metadata() -> None:
                 if self._uses_a5_packed_cache and full_source_cos is not None and full_source_sin is not None:
+                    assert complete_mask is not None and source_positions is not None
+                    assert source_cos is not None and source_sin is not None
                     build_c2_ring_metadata(
                         common.query_start_loc,
                         req.seq_lens,
@@ -1698,6 +1701,7 @@ class AscendDSAV41StateMetadataBuilder(AscendDSAV41MetadataBuilder):
                 ring_meta[4].copy_(torch.where(used > 0, first_blocks, 0))
                 if c2_ring_only:
                     return
+                assert complete_mask is not None and source_positions is not None
                 valid_end = common.query_start_loc[req.num_actual_reqs].clamp_max(req.num_actual_tokens)
                 token_indices = torch.arange(req.num_input_tokens, device=input_positions.device)
                 valid = token_indices < valid_end
@@ -1718,6 +1722,7 @@ class AscendDSAV41StateMetadataBuilder(AscendDSAV41MetadataBuilder):
                     )
                 )
                 if full_source_cos is not None and full_source_sin is not None:
+                    assert source_cos is not None and source_sin is not None
                     gather_idx = source_positions.reshape(-1, 1, 1, 1).expand(
                         req.num_input_tokens,
                         1,
