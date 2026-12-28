@@ -26,6 +26,7 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendSFAIndexerCacheSpec,
 )
 from vllm_ascend.hisparse.layout import HISPARSE_PAGE_TYPES, get_hisparse_layout
+from vllm_ascend.hisparse.tiered.runtime import assign_residency_classes
 from vllm_ascend.hisparse.utils import is_pooled_hisparse_indexer
 
 # Ascend PA_BSND requires block_size >= 16 and divisible by 16.
@@ -64,6 +65,25 @@ def customize_hisparse_source_spec(spec: MLAAttentionSpec) -> MLAAttentionSpec:
     if spec.block_stride_alignment is None:
         return replace(spec, block_stride_alignment=1)
     return spec
+
+
+def align_index_group_leadership(
+    specs: Mapping[str, KVCacheSpec], attn_layers: Mapping[str, Any]
+) -> dict[str, KVCacheSpec]:
+    """Publish the layers that reuse an index group's top-k as its followers.
+
+    Core's MLAAttention marks a layer an index-group leader from its indexer
+    module alone. Ascend keeps that module on layers whose impl skips the
+    top-k at runtime (the IndexCache of GLM-5.1-style checkpoints), so the
+    leadership is taken from the impl, by the predicate the sparse-MLA index
+    group registers layers with: ``has_indexer and not skip_topk``.
+    """
+    aligned = dict(specs)
+    for name, spec in specs.items():
+        impl = getattr(attn_layers.get(name), "impl", None)
+        if getattr(impl, "skip_topk", False) and getattr(spec, "is_index_group_leader", False):
+            aligned[name] = replace(spec, is_index_group_leader=False)
+    return aligned
 
 
 def _align_hisparse_slab_views(kv_cache_config: KVCacheConfig, kv_caches: dict[str, Any]) -> list[AlignedKVCacheTensor]:
@@ -121,6 +141,9 @@ def prepare_hisparse_cache_views(
     reserved = _align_hisparse_slab_views(kv_cache_config, prepared_caches)
     _bind_dspark_views(kv_cache_config, prepared_caches, forward_context)
     _bind_indexer_views(prepared_caches, _get_indexer_view_specs(kv_cache_config), forward_context)
+    # Each layer reads through the residency class of its device group from
+    # here on; Core's binding then binds the class members' tables in place.
+    assign_residency_classes(kv_cache_config, forward_context)
     kv_caches.update(prepared_caches)
     for tensor in reserved:
         tensor.size = tensor.logical_size

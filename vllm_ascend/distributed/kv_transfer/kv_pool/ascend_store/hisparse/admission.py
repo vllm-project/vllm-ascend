@@ -10,7 +10,8 @@ from typing import TYPE_CHECKING, ClassVar
 
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.single_type_kv_cache_manager import HiSparseDeviceManager
-from vllm.v1.kv_cache_interface import HiSparsePageSpec
+
+from vllm_ascend.hisparse.tiered.spec import AscendHiSparsePageSpec
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -66,7 +67,8 @@ class AscendStoreHiSparseResidentManager(HiSparseDeviceManager):
 
 
 @dataclass(frozen=True, kw_only=True)
-class AscendStoreHiSparseResidentSpec(HiSparsePageSpec):
-    """Retain the native Resident page geometry and require slab alignment."""
+class AscendStoreHiSparseResidentSpec(AscendHiSparsePageSpec):
+    """Retain the native Resident page geometry, its residency class and
+    require slab alignment."""
 
     requires_aligned_device_slab: ClassVar[bool] = True

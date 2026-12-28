@@ -35,6 +35,13 @@ from vllm.v1.kv_cache_interface import (
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.hisparse.c8 import restore_c8_indexer_pages
 from vllm_ascend.hisparse.dspark import select_hisparse_groups_for_dspark
+from vllm_ascend.hisparse.tiered.layout import is_role_tiered, residency_units
+from vllm_ascend.hisparse.tiered.spec import (
+    HISPARSE_FOLLOWER_CLASS,
+    HISPARSE_LEADER_CLASS,
+    HiSparseResidencyClass,
+    with_residency_class,
+)
 from vllm_ascend.hisparse.utils import CANN_KPOOL_MAX_POOLED_ROWS, is_pooled_hisparse_indexer
 
 HISPARSE_PAGE_TYPES = (HiSparsePageSpec,)
@@ -85,6 +92,12 @@ class HiSparseLayout:
     ) -> tuple[dict[str, KVCacheSpec], dict[str, Any]]:
         from vllm.v1.hisparse.binding import resolve_hisparse_specs
 
+        from vllm_ascend.hisparse.binding import align_index_group_leadership
+
+        if is_role_tiered(vllm_config):
+            # Only the role-tiered layout splits a group by who produces the
+            # top-k; Core's layout keeps Core's leadership.
+            specs = align_index_group_leadership(specs, attn_layers)
         if self._align_c8_to_qsfa_tile and c8_sources:
             specs = self._prepare_c8_sources(specs, c8_sources, attn_layers)
         resolved_configs = resolve_hisparse_specs(
@@ -231,7 +244,8 @@ class HybridSFAHiSparseLayout(HiSparseLayout):
             for group in page_groups
             for name, spec in group.kv_cache_specs.items()
         }
-        page_runs = _get_hisparse_page_runs(source_group, page_entries)
+        role_units = is_role_tiered(vllm_config)
+        page_runs = _get_hisparse_page_runs(source_group, page_entries, role_units=role_units)
         indexer_specs = indexer_group.kv_cache_specs.values()
         recurrent_specs = [layers[name].spec for names in recurrent_buckets.values() for name in names]
         device_specs = [*indexer_specs, *page_specs.values(), *recurrent_specs]
@@ -245,7 +259,7 @@ class HybridSFAHiSparseLayout(HiSparseLayout):
         )
 
         def make_candidate_groups(block_stride: int):
-            packed_pages = _repack_hisparse_page_groups(page_runs, page_entries, block_stride)
+            packed_pages = _repack_hisparse_page_groups(page_runs, page_entries, block_stride, role_units=role_units)
             return [source_group, indexer_group, *packed_pages, *make_recurrent_groups(block_stride)]
 
         scoring_builder = builder or kv_cache_planning.DefaultKVCacheConfigBuilder()
@@ -362,28 +376,41 @@ def get_hisparse_layout(specs: Collection[KVCacheSpec]) -> HiSparseLayout:
 class _PageUnit(NamedTuple):
     layer_names: list[str]
     size_bytes: int
+    residency_class: HiSparseResidencyClass = HISPARSE_LEADER_CLASS
 
 
-def _get_hisparse_page_runs(source_group, page_entries) -> list[list[_PageUnit]]:
-    """Keep each Indexer leader and its followers in one indivisible unit.
+def _get_hisparse_page_runs(source_group, page_entries, *, role_units: bool = False) -> list[list[_PageUnit]]:
+    """Keep each Indexer leader and its followers in one indivisible unit, or
+    with ``role_units`` give leaders and followers units of their own.
 
     A run contains adjacent units whose leader entries match for both
     Resident and Hot. Unit sizes come from the corresponding Source pages.
     """
     source_specs = source_group.kv_cache_specs
-    index_groups: list[list[str]] = []
-    for name, spec in source_specs.items():
-        if not index_groups or spec.is_index_group_leader:
-            index_groups.append([])
-        index_groups[-1].append(name)
+    if role_units:
+        units = [
+            _PageUnit(
+                list(unit.layer_names),
+                sum(source_specs[name].page_size_bytes for name in unit.layer_names),
+                unit.residency_class,
+            )
+            for unit in residency_units(
+                list(source_specs), {name: spec.is_index_group_leader for name, spec in source_specs.items()}
+            )
+        ]
+    else:
+        units = []
+        for name, spec in source_specs.items():
+            if not units or spec.is_index_group_leader:
+                units.append(_PageUnit([name], spec.page_size_bytes))
+            else:
+                units[-1].layer_names.append(name)
+                units[-1] = _PageUnit(units[-1].layer_names, units[-1].size_bytes + spec.page_size_bytes)
 
     def page_compatibility_key(layer_names: list[str]):
         return tuple(page_entries[layer_names[0] + suffix] for suffix in _HISPARSE_PAGE_SUFFIXES)
 
-    return [
-        [_PageUnit(names, sum(source_specs[name].page_size_bytes for name in names)) for names in run]
-        for _, run in groupby(index_groups, key=page_compatibility_key)
-    ]
+    return [list(run) for _, run in groupby(units, key=lambda unit: page_compatibility_key(unit.layer_names))]
 
 
 def _iter_contiguous_group_sizes(unit_sizes: Sequence[int]) -> Iterator[int]:
@@ -429,24 +456,48 @@ def _get_candidate_block_strides(
     return candidates
 
 
-def _repack_hisparse_page_groups(page_runs: list[list[_PageUnit]], page_entries, block_stride: int):
-    """Build Resident and Hot groups from the same partitions."""
+def _repack_hisparse_page_groups(
+    page_runs: list[list[_PageUnit]], page_entries, block_stride: int, *, role_units: bool = False
+):
+    """Build Resident and Hot groups from the same partitions; with
+    ``role_units`` a run is packed leaders first, then followers, so a
+    partition holds one residency class and its page specs carry it."""
     partitions: list[list[str]] = []
+    residency_class_of: dict[str, HiSparseResidencyClass] = {}
     for run in page_runs:
-        partition: list[str] = []
-        used_bytes = 0
-        for unit in run:
-            if used_bytes + unit.size_bytes > block_stride:
+        passes = (
+            [
+                [unit for unit in run if unit.residency_class == cls]
+                for cls in (HISPARSE_LEADER_CLASS, HISPARSE_FOLLOWER_CLASS)
+            ]
+            if role_units
+            else [run]
+        )
+        for units in passes:
+            partition: list[str] = []
+            used_bytes = 0
+            for unit in units:
+                if partition and used_bytes + unit.size_bytes > block_stride:
+                    partitions.append(partition)
+                    partition = []
+                    used_bytes = 0
+                partition.extend(unit.layer_names)
+                used_bytes += unit.size_bytes
+                residency_class_of.update({name: unit.residency_class for name in unit.layer_names})
+            if partition:
                 partitions.append(partition)
-                partition = []
-                used_bytes = 0
-            partition.extend(unit.layer_names)
-            used_bytes += unit.size_bytes
-        partitions.append(partition)
 
     groups = []
     for suffix in _HISPARSE_PAGE_SUFFIXES:
         for partition in partitions:
-            group_entries = {name + suffix: page_entries[name + suffix] for name in partition}
+            group_entries = {
+                name + suffix: page_entries[name + suffix]
+                if not role_units
+                else replace(
+                    page_entries[name + suffix],
+                    spec=with_residency_class(page_entries[name + suffix].spec, residency_class_of[name]),
+                )
+                for name in partition
+            }
             groups.append(KVCacheGroup.from_layers(group_entries, enable_kv_transfer=False))
     return groups

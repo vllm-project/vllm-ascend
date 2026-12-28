@@ -43,7 +43,12 @@ def _load_resolver():
 
 
 class ResolverWorkspace:
-    """Fixed scratch shared by one index group on its ordered copy stream."""
+    """Fixed scratch shared by the layers of one residency class.
+
+    The resolver's only device-side outputs besides its arguments, it is
+    written by each pass; passes that may run concurrently (the leader and
+    follower classes of a role-tiered group) hold separate workspaces.
+    """
 
     def __init__(
         self,
@@ -133,8 +138,13 @@ class HiSparseNPUOps:
         attention_capacity: int = 0,
         attention_block_stride: int | None = None,
         attention_lengths: tuple[torch.Tensor, torch.Tensor] | None = None,
+        core_mode: int = 0,
     ) -> None:
         self.host_mapping = host_mapping
+        # 0: the resolver's cooperative multi-core wave. 1: one AIV per request
+        # group without chip-wide barriers, for a class resolved on the copy
+        # stream beside the compute stream's kernels.
+        self.core_mode = core_mode
         self.workspace = workspace
         self.attention_capacity = attention_capacity
         self.attention_block_stride = attention_block_stride
@@ -307,6 +317,7 @@ class HiSparseNPUOps:
             arguments["attention_block_stride"] if self.attention_block_stride is None else self.attention_block_stride,
             arguments["max_union_rows"],
             self.attention_capacity,
+            self.core_mode,
         )
 
     def hisparse_gather_compact(

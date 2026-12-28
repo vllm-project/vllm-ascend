@@ -737,6 +737,39 @@ class ExpertOffloadConfig:
         return self
 
 
+@config(config=ConfigDict(frozen=True, extra="forbid"))
+class HisparseResidencyConfig:
+    """Role-tiered residency of HiSparse KV pages.
+
+    The layers that produce an index group's top-k (leaders) and the layers
+    reusing it (followers) draw separate device and hot groups, so under
+    memory pressure the scheduler releases follower pages while leader pages
+    stay on the device. A model without index sharing keeps Core's layout.
+    """
+
+    role_tiered_offload: bool = False
+    """Lay leaders and followers out in separate device groups and release
+    follower pages first, resolving the follower classes on the group's copy
+    stream with one AI Vector core per request group while the leaders stay
+    pinned within the pool's leader budget. Requires HiSparse."""
+
+    @classmethod
+    def from_vllm_config(cls, vllm_config: VllmConfig) -> HisparseResidencyConfig:
+        """Parse the key where no Ascend config exists yet, as in KV cache planning."""
+        additional_config = getattr(vllm_config, "additional_config", None) or {}
+        user_config = additional_config.get("hisparse_residency_config", {})
+        if not isinstance(user_config, dict):
+            raise ValueError(
+                f"additional_config.hisparse_residency_config must be a dict, got {type(user_config).__name__}."
+            )
+        return cls(**user_config)  # type: ignore[call-arg]
+
+    def validate(self, vllm_config: VllmConfig) -> None:
+        hisparse_config = getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None)
+        if self.role_tiered_offload and hisparse_config is None:
+            raise ValueError("additional_config.hisparse_residency_config.role_tiered_offload requires HiSparse.")
+
+
 @config
 class AscendConfig:
     """Configuration Object for additional_config from vllm.configs.
@@ -873,6 +906,9 @@ class AscendConfig:
                 "dram_size_per_dp_GB": 110,
                 "keep_device_kv_cache": false,
                 "store_port_base": 8500
+            },
+            "hisparse_residency_config": {
+                "role_tiered_offload": false
             }
         }
 
@@ -987,6 +1023,7 @@ class AscendConfig:
     sparse_kv_offload_config: Any = dataclasses.field(kw_only=True)
     kvpp_config: KVPPConfig = dataclasses.field(default_factory=KVPPConfig, kw_only=True)
     expert_offload_config: ExpertOffloadConfig = dataclasses.field(default_factory=ExpertOffloadConfig)
+    hisparse_residency_config: HisparseResidencyConfig = dataclasses.field(default_factory=HisparseResidencyConfig)
 
     # ---- derived fields: sentinel default, after-validator overwrites ----
     # This switches the prefill recurrence; keep opt-in until cold/cache-hit
@@ -1058,6 +1095,7 @@ class AscendConfig:
 
         vc = vllm_config
         validate_expert_offload_config(self.expert_offload_config, vc, self)
+        self.hisparse_residency_config.validate(vc)
         shared_config = self.shared_engram
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None
         if isinstance(shared_config, SharedEngramConfig) and shared_config.backend in ("a2", "a5"):

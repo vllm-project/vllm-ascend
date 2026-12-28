@@ -40,6 +40,12 @@ public:
         Attr("attentionStride").AttrType(REQUIRED).Int();
         Attr("countsStride").AttrType(REQUIRED).Int();
         Attr("byteMissMask").AttrType(REQUIRED).Int();
+        // 0: the cooperative multi-core wave on every AIV (chip-wide barriers).
+        // 1: one AIV per request group with no chip-wide barrier, for a resolver
+        // that runs beside compute on another stream and must not hold it back.
+        // 2: the cooperative wave on few blocks (two per request group, eight at
+        // least), for a class that mostly takes the device-hit exit.
+        Attr("coreMode").AttrType(REQUIRED).Int();
         Output("tags").ParamType(OPTIONAL)
             .DataType({ge::DT_INT32, ge::DT_INT32, ge::DT_INT32}).Format(formats).UnknownShapeFormat(formats);
         Output("lru").ParamType(OPTIONAL)

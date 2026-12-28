@@ -442,6 +442,40 @@ unset MC_FORCE_TCP
 export MC_TENT_CONF='{"transports":{"memfabric":{"enable":true}},"policy":[{"name":"default_memory","segment_type":"memory","transports":["memfabric"]}]}'
 ```
 
+### Role-tiered residency
+
+Core keeps one device block per index group, so the layer producing the group's
+top-k (the leader) and the layers reusing it (the followers) are evicted from
+the NPU together, and every group runs its resolver's full path once any of
+its pages is gone. Ascend can lay the two roles out separately:
+
+```bash
+--additional-config '{"hisparse_residency_config":{"role_tiered_offload":true}}'
+```
+
+With it, leaders and followers draw separate device and hot groups (block bytes
+unchanged). Under memory pressure the scheduler releases follower pages as soon
+as the request reads from the host, keeps leader pages on the NPU until the pool
+runs lower still, and then releases leader pages only on demand, a request's
+pinned leaders after every unpinned request's. A decode step resolves the
+follower classes on the group's copy stream, under the leader's attention and
+MoE, with one AI Vector core per request group instead of the cooperative
+all-core kernel, so the resolver's chip-wide barriers do not hold back the
+kernels beside it. The switch is the feature's only configuration: the release
+policy keeps these measured defaults, and with the switch off Core's scheduler,
+coordinator and runtime serve the deployment unchanged. The layout is validated with GLM-5.2 (`GlmMoeDsaForCausalLM`), whose attention
+backend builds the Ascend index groups; a model that builds its HiSparse index
+group itself must construct `AscendSparseMLAIndexGroupBuilder` for the layout,
+and startup fails with a clear error otherwise.
+
+The layout costs about a quarter more pool bytes per page and one extra
+short resolver pass per class in steps without eviction; a model without index
+sharing keeps Core's layout. The resolver's vector cores are shared with the
+MoE kernels running under the overlap, so the overlap gains less than the
+follower passes it hides.
+
+See [hisparse_residency_config](../configuration/additional_config.md#hisparse_residency_config).
+
 ## Configuration Parameters
 
 | Parameter | Description |

@@ -28,6 +28,13 @@ def _tensor(device, *, address, shape, dtype):
     )
 
 
+def _legacy_group(table):
+    """A legacy index group: one residency class, the group itself."""
+    group = SimpleNamespace(device_global_indices=table)
+    group.residency_classes = lambda: [group]
+    return group
+
+
 @pytest.fixture(params=[AscendDeviceType.A3, AscendDeviceType.A5])
 def binding(monkeypatch, request):
     device = SimpleNamespace(type="npu")
@@ -37,7 +44,7 @@ def binding(monkeypatch, request):
         vllm_config=SimpleNamespace(kernel_config=SimpleNamespace(enable_jit_warmup=True)),
         backend=SimpleNamespace(is_current_stream_capturing=Mock(return_value=False)),
         kernel_block_size=128,
-        leader_runtimes=[SimpleNamespace(index_group=SimpleNamespace(device_global_indices=t)) for t in tables],
+        leader_runtimes=[SimpleNamespace(index_group=_legacy_group(t)) for t in tables],
         _pending_invalid_block_ids=[9, 1, 9],
     )
     sentinel = _tensor(device, address=0x2000000, shape=(1,), dtype=torch.int64)

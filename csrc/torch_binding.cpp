@@ -2989,7 +2989,8 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
             "Tensor(a!) resolved, Tensor(a!) errors, Tensor(a!)? attention, Tensor(a!)? counts, "
             "Tensor(a!)? swap_host, Tensor(a!)? swap_device, Tensor(a!)? swap_counts, Tensor(a!)? miss_mask, "
             "Tensor(a!)? stats, int host_rows, int hot_block_size, int source_block_size, int resident_block_size, "
-            "int resident_null_block, int attention_block_stride, int union_rows, int attention_capacity=0) -> ()";
+            "int resident_null_block, int attention_block_stride, int union_rows, int attention_capacity=0, "
+            "int core_mode=0) -> ()";
     ops.def(("hisparse_resolve_residency" + resolver_schema).c_str());
     ops.impl("hisparse_resolve_residency", torch::kPrivateUse1, &vllm_ascend::hisparse::resolve_residency<false>);
     ops.def(("hisparse_resolve_residency.c8" + resolver_schema).c_str());

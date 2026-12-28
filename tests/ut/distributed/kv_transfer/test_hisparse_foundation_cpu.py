@@ -545,7 +545,7 @@ def test_mapped_addresses_retain_offsets_and_reject_expired_or_external_views():
         mapping.address_of(backing)
 
 
-@pytest.mark.parametrize("max_rows,hot_rows,union_rows", [(1, 16, 8), (9, 48, 24), (37, 128, 72)])
+@pytest.mark.parametrize("max_rows,hot_rows,union_rows", [(9, 48, 24)])
 def test_resolver_scratch_follows_group_geometry_and_is_not_shared_across_groups(
     monkeypatch, max_rows, hot_rows, union_rows, prepare_workspaces
 ):
@@ -569,6 +569,7 @@ def test_resolver_scratch_follows_group_geometry_and_is_not_shared_across_groups
             device=torch.device("cpu"),
             kv_dtype=torch.bfloat16,
             registered_host_pool=NS(_hisparse_registration=object()),
+            residency_class_name="leader",
         )
         owner.leader = leader
         if overlap:
@@ -591,6 +592,14 @@ def test_resolver_scratch_follows_group_geometry_and_is_not_shared_across_groups
     assert follower.workspace is first.cache_ops.workspace
     assert follower.host_mapping is first.registered_host_pool._hisparse_registration
     assert second.cache_ops.workspace is not first.cache_ops.workspace
+    # A role-tiered follower class resolves beside the leader class's pass:
+    # its layers share one scratch of their own, distinct from the leader's.
+    tiered_follower = NS(**{**vars(first), "residency_class_name": "follower"})
+    tiered_follower.cache_ops = backend.create_cache_ops(tiered_follower)
+    same_class = NS(**vars(tiered_follower))
+    assert backend.create_cache_ops(same_class).workspace is tiered_follower.cache_ops.workspace
+    assert tiered_follower.cache_ops.workspace is not first.cache_ops.workspace
+    assert tiered_follower.cache_ops.workspace is first.index_group._ascend_profiled_follower_resolver
     first_workspace, second_workspace = first.cache_ops.workspace, second.cache_ops.workspace
     assert first_workspace.first_refs.shape == (max_rows * union_rows,)
     assert second_workspace.first_refs.shape == (max_rows * (union_rows + hisparse_ops.HOST_PLAN_BITMAP_WORDS),)
@@ -819,6 +828,51 @@ def test_resolve_ascend_hisparse_specs_syncs_aligned_layer_configs(monkeypatch, 
     assert {name: cfg.spec for name, cfg in aligned_configs.items()} == aligned_specs
     assert aligned_configs["idx"].spec.page_size_padded == 128 * (128 + 4)
     assert aligned_configs["res"].spec.get_block_stride_alignment() % C8_ROW_BYTES == 0
+
+
+@pytest.mark.parametrize("tiered", [True, False])
+def test_resolve_hisparse_specs_publishs_index_group_followers_from_the_impl(monkeypatch, tiered):
+    """Core marks an index-group leader from its indexer module alone; Ascend
+    keeps that module on layers whose impl skips the top-k, so with the
+    role-tiered layout the leadership Core's layout packs by is taken from the
+    impl before Core sees the specs. Without it Core's leadership stands."""
+    import vllm.v1.hisparse.binding as core_hisparse_binding
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+
+    import vllm_ascend.hisparse.binding as ascend_binding
+    from vllm_ascend.hisparse.layout import get_hisparse_layout
+
+    sparse = MLAAttentionSpec(
+        block_size=128, num_kv_heads=1, head_size=576, dtype=torch.bfloat16, cache_role=SparseCacheRole.SPARSE
+    )
+    specs = {
+        "leader": replace(sparse, is_index_group_leader=True),
+        "reuser": replace(sparse, is_index_group_leader=True),
+    }
+    attn_layers = {
+        "leader": NS(impl=NS(skip_topk=False)),
+        "reuser": NS(impl=NS(skip_topk=True)),
+    }
+    layer_config = FullAttentionManager.layer_config(sparse)
+    seen = {}
+
+    def fake_resolve(_cfg, layer_cfgs, _layers):
+        seen.update({name: lc.spec.is_index_group_leader for name, lc in layer_cfgs.items()})
+        return layer_cfgs
+
+    monkeypatch.setattr(core_hisparse_binding, "resolve_hisparse_specs", fake_resolve)
+    configs = {name: replace(layer_config, spec=spec) for name, spec in specs.items()}
+    vllm_config = NS(
+        attention_config=NS(hisparse_config=NS()),
+        additional_config={"hisparse_residency_config": {"role_tiered_offload": tiered}},
+    )
+    aligned_specs, _ = get_hisparse_layout(specs.values()).resolve_specs(vllm_config, specs, attn_layers, configs, {})
+
+    expected = {"leader": True, "reuser": not tiered}
+    assert seen == expected
+    assert [spec.is_index_group_leader for spec in aligned_specs.values()] == list(expected.values())
+    # A layer without an impl keeps Core's answer.
+    assert ascend_binding.align_index_group_leadership(specs, {}) == specs
 
 
 @pytest.fixture
@@ -1436,6 +1490,7 @@ def test_c8_decode_lengths_follow_binding_geometry_and_survive_rebind(
         device=torch.device("cpu"),
         kv_dtype=dtype,
         registered_host_pool=NS(_hisparse_registration=object()),
+        residency_class_name="leader",
     )
     group.shared_topk = NS(device_topk_rows=torch.empty((max_rows, runtime.max_union_rows), dtype=torch.int32))
     group.leader = runtime

@@ -62,6 +62,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     get_layerwise_reuse_backing_bytes,
 )
 from vllm_ascend.hisparse.layout import get_hisparse_layout
+from vllm_ascend.hisparse.tiered.layout import repack_role_tiered_groups
 from vllm_ascend.hisparse.utils import is_hisparse_enabled
 from vllm_ascend.models.deepseek_v4.cache_config import (
     _get_kv_cache_groups_uniform_groups,
@@ -286,6 +287,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         if is_hisparse_enabled(vllm_config):
             layout = get_hisparse_layout(tuple(config.spec for config in configs.values()))
             hisparse_groups = layout.make_groups(vllm_config, configs, builder=self)
+            hisparse_groups = repack_role_tiered_groups(vllm_config, hisparse_groups, configs)
             return _apply_hisparse_ascendstore_admission(vllm_config, hisparse_groups)
 
         policy = _select_layout_policy(configs)
