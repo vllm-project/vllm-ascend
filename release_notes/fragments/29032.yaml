@@ -1,0 +1,7 @@
+pr: 29032
+entries:
+  - category: feature
+    text: >-
+      On Ascend A5, set `enable_draft_fa3` to `true` in `--additional-config`
+      to use `flash_attn_npu_3` for compatible DFlash draft attention layers.
+      The option defaults to off and leaves target attention unchanged.
