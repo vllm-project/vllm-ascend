@@ -702,16 +702,12 @@ DEEPSEEK_V4_MTP_CASE = DraftWeightUpdateCase(
 
 def pytest_model_cases(
     *,
-    backend: str,
     model_cases: tuple[WeightUpdateModelCase, ...],
     packed_modes: tuple[bool, ...],
     reload_modes: tuple[Literal["auto", "layerwise", "direct"], ...],
 ) -> list[Any]:
-    """Expand one supported group of target cases for a single backend."""
+    """Expand one group of target cases selected by the test entry."""
     import pytest
-
-    if backend not in ("npu_ipc", "hccl"):
-        raise ValueError(f"Unsupported weight transfer backend: {backend}")
 
     parameters = []
     for packed, case, mode in product(packed_modes, model_cases, reload_modes):

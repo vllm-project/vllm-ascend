@@ -18,7 +18,6 @@ from vllm_ascend.utils import is_950
 @pytest.mark.parametrize(
     ("case", "packed", "reload_mode"),
     pytest_model_cases(
-        backend="npu_ipc",
         model_cases=(QWEN35_W8A8_MXFP_CASE,),
         packed_modes=(False, True),
         reload_modes=("direct",),

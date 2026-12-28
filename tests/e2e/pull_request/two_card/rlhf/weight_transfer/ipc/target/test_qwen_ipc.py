@@ -20,19 +20,16 @@ from tests.e2e.common.rlhf.weight_transfer.npu_ipc import (
     ("case", "packed", "reload_mode"),
     [
         *pytest_model_cases(
-            backend="npu_ipc",
             model_cases=(QWEN35_CASE,),
             packed_modes=(False,),
             reload_modes=("layerwise", "direct"),
         ),
         *pytest_model_cases(
-            backend="npu_ipc",
             model_cases=(QWEN35_CASE,),
             packed_modes=(True,),
             reload_modes=("layerwise",),
         ),
         *pytest_model_cases(
-            backend="npu_ipc",
             model_cases=(QWEN38_CASE,),
             packed_modes=(False,),
             reload_modes=("layerwise",),
