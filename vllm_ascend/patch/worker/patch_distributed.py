@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 from functools import wraps
 from typing import Any, cast
 
@@ -225,6 +226,49 @@ class GroupCoordinatorPatch(GroupCoordinator):
 
         return destroyed
 
+    @property
+    def enable_fault_tolerance(self) -> bool:
+        from vllm.config import get_current_vllm_config_or_none
+
+        config = get_current_vllm_config_or_none()
+        if config is None:
+            from vllm_ascend.ascend_config import _INIT_VLLM_CONFIG
+
+            config = _INIT_VLLM_CONFIG
+        return config is not None and config.parallel_config.enable_fault_tolerance
+
+    def cpu_all_reduce_(self, tensor: torch.Tensor, *args, **kwargs):
+        from vllm_ascend.distributed import dp_metadata_sync
+
+        if dp_metadata_sync.is_shm_bypassed():
+            return super().cpu_all_reduce_(tensor, *args, **kwargs)
+        fast_enabled = dp_metadata_sync._is_fast_dp_sync_enabled()
+        if not fast_enabled and dp_metadata_sync.get_step_aux_provider() is None:
+            return super().cpu_all_reduce_(tensor, *args, **kwargs)
+        reduce = torch.distributed.ReduceOp
+        op = reduce.SUM
+        if args or kwargs:
+            if len(args) == 1 and not kwargs:
+                op = args[0]
+            elif not args and kwargs.keys() == {"op"}:
+                op = kwargs["op"]
+            else:
+                return super().cpu_all_reduce_(tensor, *args, **kwargs)
+            if op not in (reduce.SUM, reduce.MAX, reduce.MIN):
+                return super().cpu_all_reduce_(tensor, *args, **kwargs)
+        if op == reduce.SUM and dp_metadata_sync.try_sync_step_matrix(self, tensor):
+            return None
+        if (
+            not fast_enabled
+            or self.world_size <= 1
+            or self.cpu_timeout is not None
+            or self.dead_dp_ranks
+            or self.enable_fault_tolerance
+        ):
+            return super().cpu_all_reduce_(tensor, *args, **kwargs)
+        dp_metadata_sync.fast_cpu_all_reduce_(tensor, self.cpu_group, op=op, group_name=self.group_name)
+        return None
+
     def destroy(self):
         if getattr(self, "mq_broadcaster", None) is not None:
             self.mq_broadcaster = None
@@ -243,6 +287,9 @@ class GroupCoordinatorPatch(GroupCoordinator):
 
         cpu_group = getattr(self, "cpu_group", None)
         if cpu_group is not None:
+            sync = sys.modules.get("vllm_ascend.distributed.dp_metadata_sync")
+            if sync is not None:
+                sync.destroy_dp_control_plane(cpu_group)
             torch.distributed.destroy_process_group(cpu_group)
         if hasattr(self, "cpu_group"):
             del self.cpu_group

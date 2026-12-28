@@ -993,6 +993,7 @@ class AscendConfig:
     # numerical equivalence and performance are qualified on supported NPUs.
     gdn_internal_prefill_checkpoints: bool = False
     enable_shared_expert_dp: bool = False
+    enable_fast_dp_metadata_sync: bool = False
     # Kept for compatibility after vLLM removed the sequence-parallel compilation pass.
     enable_sp_by_pass: bool = False
     enable_sparse_sfa_turboquant: bool = False
