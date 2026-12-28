@@ -36,8 +36,14 @@ class PackedGDNInputProjection(nn.Module):
         if self.weight is None:
             self.weight = packed
         else:
-            if self.weight.shape != packed.shape or self.weight.device != packed.device:
-                raise ValueError("GDN projection reload changed shape or device; recreate the service")
+            if (
+                self.weight.shape != packed.shape
+                or self.weight.device != packed.device
+                or self.weight.dtype != packed.dtype
+                or self.weight.stride() != packed.stride()
+                or torch_npu.get_npu_format(self.weight) != torch_npu.get_npu_format(packed)
+            ):
+                raise ValueError("GDN projection reload changed shape, dtype, stride or format; recreate the service")
             # Preserve graph-captured addresses on same-layout reloads.
             self.weight.copy_(packed)
 

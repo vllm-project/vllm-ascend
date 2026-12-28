@@ -291,6 +291,14 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         parallel = vllm_config.parallel_config
+        if get_ascend_config().enable_fused_gdn_projection:
+            if (
+                vllm_config.lora_config is not None
+                or vllm_config.quant_config is not None
+                or parallel.prefill_context_parallel_size != 1
+                or parallel.decode_context_parallel_size != 1
+            ):
+                raise ValueError("Packed BF16 GDN projection requires no LoRA/quantization and PCP/DCP1")
         use_pcp = parallel.prefill_context_parallel_size > 1
         head_parallel_group = None
         if use_pcp:

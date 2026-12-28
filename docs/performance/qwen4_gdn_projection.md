@@ -9,7 +9,8 @@ buffer address for a compatible reload.
 
 Scope: unquantized BF16, bias-free local noninterleaved packed GDN. Quantized,
 interleaved, gathered-output and incompatible shard layouts are rejected when
-explicitly requested. LoRA and PCP require separate qualification. Returning two
+explicitly requested. LoRA, quantized configuration, PCP and DCP beyond one are explicitly rejected.
+Sleep/wake and online weight-update lifecycle qualification remains outstanding. Returning two
 views changes the output stride and must be checked at downstream consumers.
 This uses an additional concatenated weight buffer.
 
