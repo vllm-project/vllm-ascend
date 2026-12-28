@@ -9,14 +9,17 @@ from vllm.model_executor.model_loader.reload.direct import (
     finish_direct_reload,
     record_checkpoint_layout,
 )
+from vllm.model_executor.model_loader.reload.inplace import reload_weights
 from vllm.model_executor.model_loader.reload.layerwise import (
     finalize_layerwise_reload,
     initialize_layerwise_reload,
     record_metadata_for_reloading,
 )
+from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 
 from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import create_mock_vllm_config
+from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
 from vllm_ascend.quantization.method_adapters import AscendFusedMoEMethod
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
     AscendW4A8MXFPDSDynamicFusedMoEMethod,
@@ -435,6 +438,69 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
                             view = captured[name][i]
                             actual = view if mega else view.transpose(0, 1)
                             torch.testing.assert_close(actual.view(torch.uint8), expected[i].reshape(slot.shape))
+
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.torch.npu.empty_cache")
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.get_current_vllm_config")
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.envs_vllm.VLLM_RELOAD_MODE", "auto")
+    def test_auto_expert_list_reload_preflight(self, mock_vllm, mock_empty_cache):
+        config = mock_vllm.return_value = create_mock_vllm_config()
+        config.parallel_config.enable_eplb = True
+        config.weight_transfer_config = None
+        scheme = AscendW4A8MXFPDynamicFusedMoEMethod()
+        layer = AscendRoutedExperts.__new__(AscendRoutedExperts)
+        nn.Module.__init__(layer)
+        layer.moe_config = SimpleNamespace(moe_parallel_config=SimpleNamespace(enable_eplb=True))
+        layer.quant_method = AscendFusedMoEMethod(scheme, MagicMock())
+        for name, param in self._make_moe_layer().named_parameters():
+            layer.register_parameter(name, param)
+        params = dict(layer.named_parameters())
+        payload = {name: p.data.clone() for name, p in params.items()}
+        record_checkpoint_layout(layer)
+        scheme.process_weights_after_loading(layer)
+        self.assertIsInstance(layer, WeightReloadValidator)
+        self.assertTrue(all(p.untyped_storage().nbytes() == 0 for p in params.values()))
+
+        # Simulate migration without changing any slot address or shape.
+        before = {}
+        for name in params:
+            slots = getattr(layer, name + "_list")
+            moved = slots[0].clone()
+            slots[0].copy_(slots[1])
+            slots[1].copy_(moved)
+            before[name] = torch.stack(slots)
+        model = nn.Sequential(layer)
+        with self.assertRaisesRegex(RuntimeError, "fixed expert placement"):
+            reload_weights(config, model, iter(()), None, True)
+
+        from vllm_ascend.worker.worker import NPUWorker
+
+        worker = MagicMock()
+        worker.get_model.return_value = model
+        with self.assertRaisesRegex(RuntimeError, "fixed expert placement"):
+            NPUWorker._start_weight_update(worker)
+        worker.weight_transfer_engine.start_weight_update.assert_not_called()
+        for name, param in params.items():
+            self.assertEqual(param.untyped_storage().nbytes(), 0)
+            self.assertTrue(torch.equal(before[name], torch.stack(getattr(layer, name + "_list"))))
+
+        # A static map or a non-EPLB expert list can be reloaded repeatedly.
+        layer._static_logical_to_local_slot = {i: i for i in range(self.num_experts)}
+        model_config = SimpleNamespace(
+            word_embeddings_untied_by_checkpoint=False, quantization=None, dtype=torch.bfloat16
+        )
+        for offset in (37, 0):
+            layer.validate_weight_reload()
+            begin_direct_reload(layer)
+            for name, param in params.items():
+                self.assertIs(getattr(layer, name), param)
+                param.data.copy_(payload[name] + offset)
+            finish_direct_reload(layer, model_config, torch.device("cpu"))
+            for name, param in params.items():
+                self.assertEqual(param.untyped_storage().nbytes(), 0)
+                actual = torch.stack(getattr(layer, name + "_list"))
+                self.assertTrue(torch.equal(actual.reshape_as(payload[name]), payload[name] + offset))
+            layer.moe_config.moe_parallel_config.enable_eplb = False
+            layer._static_logical_to_local_slot = None
 
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.torch.npu.empty_cache")
     def test_expert_list_reload_rejects_changed_slots_before_copy(self, mock_empty_cache):

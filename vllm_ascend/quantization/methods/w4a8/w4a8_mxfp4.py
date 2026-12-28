@@ -20,6 +20,7 @@ from typing import Any
 
 import torch
 import torch_npu
+import vllm.envs as envs_vllm
 from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.utils import replace_parameter
@@ -174,12 +175,14 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
     quant_type: QuantType = QuantType.W4A8MXFP
     act_quant_type: torch.dtype = torch.float8_e4m3fn
     fused_activations = frozenset({"silu", "situ"})
+    _defer_expert_storage = False
 
     def __init__(self):
         require_mx_weight_format(WeightFormat.MXFP4)
         vllm_config = get_current_vllm_config()
         self.group_size = vllm_config.quant_config.quant_description.get("group_size", 32)
         self.use_expert_weight_list = vllm_config.parallel_config.enable_eplb is True
+        self._defer_expert_storage = envs_vllm.VLLM_RELOAD_MODE == "auto" and vllm_config.weight_transfer_config is None
         text = getattr(getattr(vllm_config, "model_config", None), "hf_text_config", None)
         # This adapter owns the checkpoint layout used by V4.1 target and DSpark.
         self.deepgemm_packed_weights = (
@@ -342,6 +345,29 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             layer.w2_weight_scale.transpose(1, 2),
         ]
 
+    def validate_weight_reload(self, layer: "AscendRoutedExperts") -> None:
+        if not hasattr(layer, "w13_weight_list"):
+            return
+        # This is the same mapping the per-expert checkpoint loader consults.
+        # A migrated slot can have the right shape and address but the wrong expert.
+        if (
+            layer.moe_config.moe_parallel_config.enable_eplb
+            and getattr(layer, "_static_logical_to_local_slot", None) is None
+        ):
+            raise RuntimeError(
+                "W4A8 MXFP4 weight reload requires fixed expert placement. "
+                "Use static EPLB with an expert placement file or disable EPLB."
+            )
+
+        if self._defer_expert_storage:
+            # Direct checks storage capacity before restoring the checkpoint layout.
+            # Allocate only for an actual update, keeping the registered parameters,
+            # loaders and zero-length runtime views intact until begin_direct_reload.
+            for name, shape in layer._mxfp4_original_shapes.items():
+                param = getattr(layer, name)
+                if hasattr(param, "_ckpt") and param.untyped_storage().nbytes() == 0:
+                    param.data = param.new_empty(shape).view(-1)[:0]
+
     def _process_expert_lists(self, layer: torch.nn.Module, w13_scale: torch.Tensor, w2_scale: torch.Tensor) -> None:
         """Build the canonical N-major slots once and refresh them in place on reload."""
         is_situ = self._is_situ(layer)
@@ -387,9 +413,13 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             if not reloading:
                 setattr(layer, f"{name}_list", slots)
 
-            # Keep the Parameter and its loader. vLLM retains the checkpoint
-            # storage for Direct and releases it for Layerwise.
-            replace_parameter(layer, name, getattr(layer, name).new_empty(0))
+            param = getattr(layer, name)
+            if self._defer_expert_storage and hasattr(param, "_ckpt"):
+                # These ND tensors are never read by a kernel. In ordinary auto
+                # inference avoid keeping a second copy alongside the NZ slots.
+                param.data = param.new_empty(0)
+            else:
+                replace_parameter(layer, name, param.new_empty(0))
 
     def process_weights_after_loading(self, layer):
         """Cast MoE weights to NZ format and reshape their scales for NPU inference.
