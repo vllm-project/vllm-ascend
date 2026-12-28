@@ -2,6 +2,7 @@
 """Request dispatch for Qwen4Exp: Union GBSA prefill and standard GBSA decode."""
 
 from dataclasses import dataclass, replace
+from typing import Any
 
 import torch
 
@@ -42,6 +43,7 @@ class QSAUnionPreparedBatch:
     sparse_counts: torch.Tensor
     candidate_slots: int
     gbsa_metadata: torch.Tensor | None = None
+    gbsa_quant_mode: gbsa.GBSAQuantMode = gbsa.GBSAQuantMode.NO_QUANT
 
 
 @dataclass(frozen=True)
@@ -168,6 +170,7 @@ def prepare_qsa_union_batches(
         boundary_words = cu_q_cpu.numel() * 2
         count_offset = ((boundary_words + 127) // 128) * 128
         cap_start = count_offset + num_rows
+        quant_mode = gbsa.GBSAQuantMode.NO_QUANT
         if gbsa_metadata_config is not None:
             qh, kh, dim, layout, quant_mode = gbsa_metadata_config
             capacity = min(8 * (candidate_slots + 1), max(1, (max_kv_length + 3) // 4))
@@ -203,6 +206,7 @@ def prepare_qsa_union_batches(
                 sparse_counts=sparse_counts,
                 candidate_slots=candidate_slots,
                 gbsa_metadata=metadata,
+                gbsa_quant_mode=quant_mode,
                 fixed_q_length=fixed_q_length,
                 fixed_kv_length=fixed_kv_length,
                 cu_q_cpu=cu_q_cpu,
@@ -229,6 +233,7 @@ def dispatch_qsa_attention(
     request_plan: QSARequestPlan | None,
     *,
     scales: UnionScales | None = None,
+    allow_separate_result: bool = False,
 ) -> torch.Tensor:
     # None is the decode-only metadata sentinel, including graph capture.
     # Device KV
@@ -246,11 +251,20 @@ def dispatch_qsa_attention(
             output,
         )
 
+    single_full_union = (
+        allow_separate_result
+        and len(request_plan.union_batches) == 1
+        and not request_plan.decode_spans
+        and request_plan.covered_rows == output.shape[0]
+    )
+    extra_union_kwargs: dict[str, Any] = {"allow_separate_result": True} if single_full_union else {}
+    single_result: torch.Tensor | None = None
     for batch_index, batch in enumerate(request_plan.union_batches):
         rows = slice(batch.query_start, batch.query_end)
         prepared = request_plan.prepared_union_batches[batch_index]
+        batch_scales = scales.for_rows(rows) if scales is not None else None
         if len(batch.request_indices) == 1:
-            qsa_union_gbsa_attention(
+            batch_out = qsa_union_gbsa_attention(
                 query[rows],
                 key_cache,
                 value_cache,
@@ -262,10 +276,11 @@ def dispatch_qsa_attention(
                 output[rows],
                 request_index=batch.request_indices[0],
                 prepared=prepared,
-                scales=scales,
+                scales=batch_scales,
+                **extra_union_kwargs,
             )
         else:
-            qsa_union_gbsa_attention_batch(
+            batch_out = qsa_union_gbsa_attention_batch(
                 query[rows],
                 key_cache,
                 value_cache,
@@ -278,16 +293,24 @@ def dispatch_qsa_attention(
                 query_starts=batch.query_starts,
                 request_indices=batch.request_indices,
                 prepared=prepared,
-                scales=scales,
+                scales=batch_scales,
+                **extra_union_kwargs,
             )
+        if single_full_union:
+            single_result = batch_out
     for start, end in request_plan.decode_spans:
         rows = slice(start, end)
         decode_query = query[rows]
-        decode_scales = {}
+        decode_scales: dict[str, Any] = {}
         if scales is not None:
             decode_scales = dict(k_scale=scales.k, v_scale=scales.v, p_scale=scales.p)
             if scales.p is None:
                 decode_query, decode_scales["q_scale"] = scales.prepare_query(decode_query)
+            elif scales.prequantized_c8_query is not None:
+                decode_scales["prequantized_c8_query"] = (
+                    scales.prequantized_c8_query[0][rows],
+                    scales.prequantized_c8_query[1][rows],
+                )
         qsa_gbsa_attention(
             decode_query,
             key_cache,
@@ -300,4 +323,6 @@ def dispatch_qsa_attention(
             output[rows],
             **decode_scales,
         )
+    if single_result is not None:
+        return single_result
     return output
