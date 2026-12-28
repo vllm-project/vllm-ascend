@@ -45,6 +45,12 @@ domains:
       - ".github/copilot-instructions.md"
       - ".agents/skills/*/SKILL.md"
       - "docs/source/developer_guide/contribution/editing_agent_instructions.md"
+  - name: external-interface
+    description: user-facing configuration surface in ascend_config.py and envs.py
+      (new switches, documentation, validation)
+    paths:
+      - "vllm_ascend/ascend_config.py"
+      - "vllm_ascend/envs.py"
   - name: ci
     description: CI workflows, bot jobs, runner images, test selection
     paths:

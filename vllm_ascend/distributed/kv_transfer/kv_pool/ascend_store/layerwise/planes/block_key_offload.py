@@ -49,11 +49,10 @@ def _make_snapshot(
     return BlockKeySnapshot(key, endpoint)
 
 
-def _num_retained_tokens(worker, group: int) -> int | None:
-    config = getattr(worker, "kv_cache_config", None)
-    if config is None or group not in worker._reused_layers_by_group:
+def _num_retained_tokens(worker: LayerwiseKVPoolWorker, group: int) -> int | None:
+    if group not in worker._reused_layers_by_group:
         return None
-    reach = config.kv_cache_groups[group].sliding_window_reach
+    reach = worker.kv_cache_config.kv_cache_groups[group].sliding_window_reach
     return reach if reach > 0 else None
 
 

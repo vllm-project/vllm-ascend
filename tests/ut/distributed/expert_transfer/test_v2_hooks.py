@@ -58,7 +58,7 @@ def make_runner(load_hook_class, *, manager=None, has_prefill=False):
 
         def execute_model(self, scheduler_output, **kwargs):
             self.gather_batch_req_state(scheduler_output, kwargs["dummy_run"])
-            if vllm_version_is("0.35.0"):
+            if vllm_version_is("0.36.0"):
                 assert "num_dummy_reqs" not in kwargs
             else:
                 assert "num_dummy_reqs" in kwargs
@@ -124,7 +124,6 @@ def make_runner(load_hook_class, *, manager=None, has_prefill=False):
     runner._finalize_dump_data = Mock()
     runner.ascend_config = SimpleNamespace(
         ascend_compilation_config=SimpleNamespace(enable_static_kernel=False),
-        scheduler_config=SimpleNamespace(profiling_chunk_config=SimpleNamespace(need_timing=False)),
         expert_offload_config=ExpertOffloadConfig(enabled=manager is not None, num_device_experts=2),
     )
     runner.model_state = SimpleNamespace(kvpp_is_dummy_run=False, finish_execution=Mock())
@@ -250,7 +249,7 @@ def quant_methods(monkeypatch, request):
         process_weights_after_loading=Mock(),
         validate_weight_shapes=Mock(),
     )
-    moe_config = SimpleNamespace()
+    moe_config = SimpleNamespace(is_act_and_mul=True)
     weight_loader = object()
     native = AscendFusedMoEMethod(scheme, moe_config)  # type: ignore[arg-type]
     quant_config = SimpleNamespace(online_quantization_config=None, get_quant_method=Mock(return_value=native))

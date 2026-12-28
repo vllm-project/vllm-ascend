@@ -14,7 +14,8 @@ from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, MLAAttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_ascend.attention.attention_int8_gqa import qfa_int8_cache_spec, qfa_int8_paged_cache_views
+from vllm_ascend.attention.attention_int8_gqa import qfa_int8_cache_spec
+from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.core.kv_cache_interface import AscendMiniMaxM3Int8CacheSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker
@@ -249,7 +250,7 @@ def test_register_int8_component_layouts(monkeypatch, qsa, layout, heads):
             dtype=torch.int8,
         )
         if qsa
-        else qfa_int8_cache_spec(spec)
+        else qfa_int8_cache_spec(replace(spec, kv_quant_mode=kvi.KVQuantMode.CUSTOM))
     )
     num_blocks = 2
     raw = torch.empty(num_blocks * spec.page_size_bytes, dtype=torch.int8)
@@ -270,7 +271,9 @@ def test_register_int8_component_layouts(monkeypatch, qsa, layout, heads):
             spec.page_size_bytes,
         )
     else:
-        caches = qfa_int8_paged_cache_views(raw, num_blocks, heads, spec.head_size, spec.block_size)
+        page_layout = KVCacheLayout.LBNHC if layout == "BLNHC" else KVCacheLayout.LBHNC
+        shapes, dtypes = AscendAttentionBackend.get_runtime_shapes_and_dtypes(spec, num_blocks, layout=page_layout)
+        caches = create_cache_component_views(raw, shapes, dtypes, spec.page_size_bytes)
     worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
     worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16))
     worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))

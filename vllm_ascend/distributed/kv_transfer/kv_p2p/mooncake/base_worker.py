@@ -25,21 +25,17 @@ from vllm.distributed.parallel_state import (
 from vllm.logger import logger
 from vllm.utils.network_utils import get_ip
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
     KVCacheSpec,
     MambaSpec,
     MLAAttentionSpec,
 )
 
 from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
-from vllm_ascend.core.kv_cache_compat import (
-    FullAttentionSpec,
-    SlidingWindowMLASpec,
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
-    get_group_layout,
-)
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, is_circular_kv_cache_spec
+from vllm_ascend.core.kv_cache_compat import SlidingWindowMLASpec
+from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.core.kv_cache_placement import map_kvpp_layers_to_owners
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
@@ -428,14 +424,8 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         self.layer_name_to_spec_index: dict[str, int] = {}
 
         for group_index, group in enumerate(self.kv_cache_config.kv_cache_groups):
-            group_spec = get_group_layout(group)
             group_spec_indices: list[int] = []
-
-            for layer_name in group.layer_names:
-                if isinstance(group_spec, UniformTypeKVCacheSpecs):
-                    layer_spec = group_spec.kv_cache_specs[layer_name]
-                else:
-                    layer_spec = group_spec
+            for layer_name, layer_spec in group.kv_cache_specs.items():
                 spec_index = next(
                     (index for index in group_spec_indices if self.kv_cache_specs[index] == layer_spec),
                     -1,
@@ -510,20 +500,31 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
 
     @classmethod
     def _get_transfer_block_shape(
-        cls, spec: KVCacheSpec, cache: torch.Tensor, kv_cache_layout: str | None = None, *, tp_size: int | None = None
+        cls,
+        spec: KVCacheSpec,
+        cache: torch.Tensor,
+        kv_cache_layout: str | None = None,
+        *,
+        tp_size: int | None = None,
+        is_circular: bool = False,
     ) -> tuple[int, ...]:
-        return cls._get_transfer_block_layout(spec, cache, kv_cache_layout, tp_size=tp_size)[0]
+        return cls._get_transfer_block_layout(spec, cache, kv_cache_layout, tp_size=tp_size, is_circular=is_circular)[0]
 
     @staticmethod
     def _get_transfer_block_layout(
-        spec: KVCacheSpec, cache: torch.Tensor, kv_cache_layout: str | None = None, *, tp_size: int | None = None
+        spec: KVCacheSpec,
+        cache: torch.Tensor,
+        kv_cache_layout: str | None = None,
+        *,
+        tp_size: int | None = None,
+        is_circular: bool = False,
     ) -> tuple[tuple[int, ...], bool]:
         """Resolve each physical component's shape and multi-head NHD flag together."""
         shape = tuple(cache.shape[1:])
         if (
-            not isinstance(spec, (FullAttentionSpec, SlidingWindowSpec))
+            is_circular
+            or not isinstance(spec, AttentionSpec)
             or isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec, AscendSFAIndexerCacheSpec))
-            or is_circular_kv_cache_spec(spec)
         ):
             return shape, False
 
@@ -692,6 +693,9 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                 block_shapes: list[tuple[int, ...]] = []
                 block_size_scales: list[int] = []
 
+                group_index = self.layer_name_to_group_index[layer_name]
+                group = self.kv_cache_config.kv_cache_groups[group_index]
+                is_circular = issubclass(group.manager_cls, CircularBufferManager)
                 spec_index = self.layer_name_to_spec_index[layer_name]
                 spec = self.kv_cache_specs[spec_index]
                 caches = as_kv_cache_tensors(cache_or_caches)
@@ -737,7 +741,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                         tensor_num_blocks = cache.shape[0]
                         element_size = cache.element_size()
                         block_shape, is_nhd = self._get_transfer_block_layout(
-                            spec, cache, layout_name, tp_size=self.tp_size
+                            spec, cache, layout_name, tp_size=self.tp_size, is_circular=is_circular
                         )
                         component_layouts.append(is_nhd)
                         base_addrs.append(cache.data_ptr())
@@ -751,15 +755,15 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                 # equal-TP1 NHD transfers preserve every component as a whole page.
                 if shared_page_metadata is None and component_layouts[0]:
                     nhd_layers.append(layer_name)
-                layer_block_size = spec.block_size
+                layer_block_size = group.block_size
                 if isinstance(spec, AscendSFAIndexerCacheSpec):
-                    # Keep the scheduler span in the spec; publish rank-local tokens.
+                    # Convert the logical group span to the tokens stored on this rank.
                     layer_block_size //= spec.indexer_cp_size
                     layer_block_size *= spec.sfa_dcp_replicated_indexer_size
                 layer_block_sizes.append(layer_block_size)
-                layer_dcp_sizes.append(get_spec_dcp_size(spec, self.dcp_size))
-                layer_dcp_sharded.append(spec.dcp_sharded)
-                group_indices.append(self.layer_name_to_group_index[layer_name])
+                layer_dcp_sizes.append(get_spec_dcp_size(spec, self.dcp_size, is_circular=is_circular))
+                layer_dcp_sharded.append(not is_circular and spec.dcp_sharded)
+                group_indices.append(group_index)
                 kv_caches_base_addr.append(base_addrs)
                 block_strides_per_layer.append(block_strides)
                 block_lens_per_layer.append(block_lens)
