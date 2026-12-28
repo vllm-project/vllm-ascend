@@ -261,6 +261,70 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             if speculative is not None and speculative.method == "dspark":
                 groups = _annotate_dspark_groups(groups, kv_cache_spec)
 
+        # An MXFP8 target and a dense DFlash draft can share the same
+        # manager and page size but require disjoint native kernel block sizes.
+        # Preserve the planned layouts and split only the affected full groups.
+        if (
+            getattr(vllm_config.speculative_config, "method", None) == "dflash"
+            and vllm_config.cache_config.cache_dtype == "mxfp8"
+        ):
+            import torch
+
+            separate = []
+            for group in groups:
+                specs = group.kv_cache_specs
+                if issubclass(group.manager_cls, FullAttentionManager):
+                    dense = {
+                        name: spec
+                        for name, spec in specs.items()
+                        if kv_cache_spec[name].is_draft and spec.dtype != torch.float8_e4m3fn
+                    }
+                    rest = {name: spec for name, spec in specs.items() if name not in dense}
+                    if dense and any(spec.dtype == torch.float8_e4m3fn for spec in rest.values()):
+                        logger.info(
+                            "Separating %d dense draft layers from %d MXFP8 group layers", len(dense), len(rest)
+                        )
+                        separate.extend(replace(group, kv_cache_specs=bucket) for bucket in (rest, dense))
+                        continue
+                separate.append(group)
+            groups = separate
+
+            if _prefer_dflash_full_blocks(vllm_config):
+                from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
+
+                # A draft window can have a small kernel block padded to the
+                # full target page. Use the wasted bytes for more tokens.
+                # Kernel block sizes stay backend-specific.
+                # The engine has not resolved cache_config.block_size yet.
+                # Use the same planned target layout on engine and workers.
+                target_blocks = {
+                    g.block_size
+                    for g in groups
+                    if issubclass(g.manager_cls, FullAttentionManager)
+                    and any(not kv_cache_spec[n].is_draft for n in g.layer_names)
+                }
+                span = next(iter(target_blocks)) if len(target_blocks) == 1 else 0
+                for i, group in enumerate(groups):
+                    if (
+                        group.manager_cls is not DFlashSlidingWindowManager
+                        or group.block_size >= span
+                        or span % group.block_size
+                        or not group.layer_names
+                        or not all(kv_cache_spec[n].is_draft for n in group.layer_names)
+                    ):
+                        continue
+                    layouts = {}
+                    for name, spec in group.kv_cache_specs.items():
+                        wider = replace(spec, block_size=span, page_size_padded=None)
+                        if wider.real_page_size_bytes > spec.page_size_bytes:
+                            break
+                        layouts[name] = replace(wider, page_size_padded=spec.page_size_bytes)
+                    else:
+                        groups[i] = replace(group, block_size=span, kv_cache_specs=layouts)
+                        logger.info("DFlash padded window block %d -> %d, unchanged page bytes", group.block_size, span)
+
+            groups = _compact_dflash_consumer(vllm_config, kv_cache_spec, groups)
+
         if resolve_dcp_interleave:
             adjust_dcp_kv_cache_interleave_size(vllm_config, groups)
         return groups
@@ -667,6 +731,101 @@ def get_ascend_kv_cache_config_from_groups(
     return _attach_transfer_and_speculation_metadata(vllm_config, kv_cache_config)
 
 
+def _compact_dflash_consumer(config, layers, groups):
+    """Use narrower layer groups and compensate for MXFP8 / dense bytes per token."""
+    import os
+
+    import torch
+    from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
+
+    width = int(os.getenv("VLLM_ASCEND_DFLASH_GROUP_WIDTH", "0"))
+    transfer = config.kv_transfer_config
+    parallel = config.parallel_config
+    if (
+        width <= 0
+        or not transfer
+        or transfer.kv_connector != "MooncakeConnectorV2"
+        or not transfer.is_kv_consumer
+        or transfer.is_kv_producer
+        or config.cache_config.enable_prefix_caching
+        or config.cache_config.get_resolved_kv_cache_layout().name != "LBHNC"
+        or (
+            parallel.pipeline_parallel_size,
+            parallel.decode_context_parallel_size,
+            parallel.prefill_context_parallel_size,
+        )
+        != (1, 1, 1)
+        or getattr(config.model_config.hf_text_config, "model_type", "") not in ("qwen3_5_moe_text", "qwen3_5_text")
+    ):
+        return groups
+    # Keep kernel blocks and per-token representation unchanged. Choose an
+    # equal physical pitch for target, window, full draft and recurrent state.
+    layouts = []
+    page = 0
+    kinds = set()
+    for g in groups:
+        specs = {}
+        for name, spec in g.kv_cache_specs.items():
+            if isinstance(spec, MambaSpec):
+                span = g.block_size
+                kinds.add("state")
+            elif (
+                layers[name].is_draft
+                and spec.dtype == torch.bfloat16
+                and (issubclass(g.manager_cls, FullAttentionManager) or g.manager_cls is DFlashSlidingWindowManager)
+            ):
+                span = 640
+                kinds.add("draft")
+            elif (
+                not layers[name].is_draft
+                and issubclass(g.manager_cls, FullAttentionManager)
+                and spec.dtype == torch.float8_e4m3fn
+            ):
+                span = 2560
+                kinds.add("target")
+            else:
+                return groups
+            new = replace(spec, block_size=span, page_size_padded=None)
+            page = max(page, new.page_size_bytes)
+            specs[name] = new
+        if len({s.block_size for s in specs.values()}) != 1:
+            return groups
+        layouts.append((g, specs))
+    if len(kinds) != 3 or page % 4096:
+        return groups
+    result = []
+    for g, specs in layouts:
+        names = list(specs)
+        for start in range(0, len(names), width):
+            part = {n: replace(specs[n], page_size_padded=page) for n in names[start : start + width]}
+            result.append(replace(g, block_size=next(iter(part.values())).block_size, kv_cache_specs=part))
+    if max(g.page_size_bytes for g in result) >= max(g.page_size_bytes for g in groups):
+        return groups
+    logger.info("DFlash consumer layout: width=%d, page=%d, groups=%d -> %d", width, page, len(groups), len(result))
+    return result
+
+
+def _prefer_dflash_full_blocks(vllm_config: VllmConfig) -> bool:
+    """Keep the producer's hybrid prefix lookup aligned to scheduler pages."""
+    transfer = getattr(vllm_config, "kv_transfer_config", None)
+    spec = getattr(vllm_config, "speculative_config", None)
+    cache = getattr(vllm_config, "cache_config", None)
+    parallel = getattr(vllm_config, "parallel_config", None)
+    return (
+        getattr(spec, "method", None) == "dflash"
+        and getattr(transfer, "kv_connector", None) == "MooncakeConnectorV2"
+        and getattr(transfer, "is_kv_producer", False)
+        and not getattr(transfer, "is_kv_consumer", False)
+        and getattr(vllm_config.model_config, "is_hybrid", False)
+        and getattr(spec, "prefill_context_kv_only", False)
+        and getattr(cache, "prefix_match_unit", None) is None
+        and getattr(cache, "enable_prefix_caching", False)
+        and getattr(parallel, "decode_context_parallel_size", 1) == 1
+        and getattr(parallel, "prefill_context_parallel_size", 1) == 1
+        and getattr(parallel, "pipeline_parallel_size", 1) == 1
+    )
+
+
 def _attach_transfer_and_speculation_metadata(
     vllm_config: VllmConfig,
     kv_cache_config: KVCacheConfig,
@@ -688,6 +847,9 @@ def _attach_transfer_and_speculation_metadata(
     kv_cache_config.kv_transfer_config = kv_transfer_config
     # Declare names so the scheduler reads the final transfer config after reuse planning.
     kv_cache_config.scheduler_metadata_fields = ("kv_transfer_config",)
+    if _prefer_dflash_full_blocks(vllm_config):
+        kv_cache_config.dflash_full_block_hits = True
+        kv_cache_config.scheduler_metadata_fields += ("dflash_full_block_hits",)
     speculative_config = getattr(vllm_config, "speculative_config", None)
     if speculative_config is not None and speculative_config.method == "dspark":
         groups = kv_cache_config.kv_cache_groups

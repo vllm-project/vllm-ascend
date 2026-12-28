@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import os
 import threading
 from collections.abc import Callable
 from typing import Any
@@ -111,7 +112,10 @@ class GlobalTE:
                     engine = TransferEngine()
                     initialization_args = (hostname, device_name)
                     device_name = device_name if device_name is not None else ""
-                    ret_value = engine.initialize(hostname, "P2PHANDSHAKE", "ascend", device_name)
+                    use_tcp = os.getenv("VLLM_ASCEND_MOONCAKE_USE_TCP") == "1"
+                    ret_value = engine.initialize(
+                        hostname, "P2PHANDSHAKE", "tcp" if use_tcp else "ascend", "" if use_tcp else device_name
+                    )
                     if ret_value != 0:
                         raise RuntimeError(
                             f"TransferEngine initialization failed with ret_value: {ret_value}. "

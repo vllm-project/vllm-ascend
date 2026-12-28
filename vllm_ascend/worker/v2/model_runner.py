@@ -667,6 +667,90 @@ class NPUModelRunner(GPUModelRunner):
         # layers. Building them with target lengths submits unused schedules.
         if draft_layer_names:
             self.attn_groups = target_attn_groups_without_draft_flashmla(self.attn_groups, draft_layer_names)
+            if getattr(self.speculative_config, "method", None) == "dflash":
+                from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
+
+                # The draft owns separate tables and builds its plan after rejection.
+                # Preserve the outer group indices for KV transfer and GDN.
+                owned = {
+                    name
+                    for groups in getattr(self.speculator, "attn_groups", ())
+                    for group in groups
+                    if group.backend is AscendFlashAttentionBackend and group.metadata_builders
+                    for name in group.layer_names
+                    if name in draft_layer_names
+                }
+                if owned:
+                    self.attn_groups = [
+                        [
+                            g
+                            for g in groups
+                            if not (
+                                g.backend is AscendFlashAttentionBackend
+                                and g.layer_names
+                                and all(name in owned for name in g.layer_names)
+                            )
+                        ]
+                        for groups in self.attn_groups
+                    ]
+                    logger.info_once("Draft-owned device attention layers: %d", len(owned))
+                    from vllm_ascend.attention.attention_c8_mxfp import AscendC8MXFPAttentionBackend
+                    from vllm_ascend.attention.gdn_attn_builder import (
+                        AscendGDNAttentionBackend,
+                        AscendGDNAttentionMetadataBuilder,
+                        AscendGDNFusedAttentionBackend,
+                        AscendGDNHostMetadataBackend,
+                        AscendGDNHostMetadataBuilder,
+                    )
+
+                    targets = [g for groups in self.attn_groups for g in groups if g.layer_names]
+                    backends = {g.backend for g in targets}
+                    parallel = self.parallel_config
+                    transfer = self.vllm_config.kv_transfer_config
+                    if (
+                        owned == set(draft_layer_names)
+                        and AscendC8MXFPAttentionBackend in backends
+                        and all(
+                            g.backend is AscendC8MXFPAttentionBackend
+                            or (
+                                g.backend
+                                in (
+                                    AscendGDNAttentionBackend,
+                                    AscendGDNHostMetadataBackend,
+                                    AscendGDNFusedAttentionBackend,
+                                )
+                                and type(g.get_metadata_builder(0))
+                                in (AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder)
+                            )
+                            for g in targets
+                        )
+                        and not getattr(self.cache_config, "use_replayssm", False)
+                        and (
+                            not getattr(self.model_state, "supports_mm_inputs", True)
+                            or getattr(self.model_config.multimodal_config, "language_model_only", False)
+                        )
+                        and isinstance(self.model_state, MambaHybridModelState)
+                        and transfer
+                        and transfer.is_kv_consumer
+                        and not transfer.is_kv_producer
+                        and not self.vllm_config.cache_config.enable_prefix_caching
+                        and not self.speculative_config.enable_adaptive_verification
+                        and not self.ascend_config.sparse_kv_offload_config.enabled
+                        and not self.sync_spec_pp_cpu_counts
+                        and parallel.pipeline_parallel_size
+                        == parallel.prefill_context_parallel_size
+                        == parallel.decode_context_parallel_size
+                        == 1
+                    ):
+                        for group in targets:
+                            if group.backend is AscendC8MXFPAttentionBackend:
+                                for builder in group.metadata_builders:
+                                    builder.device_only_qfa_lengths = True
+                        self._device_draft_qfa_lengths = True
+                        logger.info_once("DFlash QFA and draft use device lengths")
+                    else:
+                        logger.info_once("Keeping host counts: %s", backends)
+
         self.use_fia = any(
             (group.backend is AscendAttentionBackend or group.backend is AscendMLABackend)
             and any(layer_name not in draft_layer_names for layer_name in group.layer_names)
@@ -1113,7 +1197,7 @@ class NPUModelRunner(GPUModelRunner):
 
         req_ids = batch_req_state.req_ids
 
-        self._update_seq_lens_cpu(scheduler_output, batch_req_state)
+        exact_lengths = self._update_seq_lens_cpu(scheduler_output, batch_req_state) is True
 
         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
         idx_mapping_np = batch_req_state.idx_mapping_np
@@ -1343,6 +1427,17 @@ class NPUModelRunner(GPUModelRunner):
             prompt_lens=prompt_lens,
             # extra attributes for ascend npus.
             seq_lens_np=self.input_buffers.seq_lens_np,
+            # Both prepare_pos_seq_lens and the CPU mirror clear inactive rows.
+            # Padded FIA query boundaries do not add tokens to the KV lengths.
+            has_exact_decode_lengths=(
+                exact_lengths
+                and not adaptive_verification_active
+                and batch_desc.cg_mode == CUDAGraphMode.FULL
+                and 0 < num_reqs <= num_reqs_padded <= self.max_num_reqs
+                and len(seq_lens) == num_reqs_padded
+                and self.pcp_manager is None
+                and self.parallel_config.decode_context_parallel_size == 1
+            ),
             attn_state=attn_state,
             **mamba_prefill_checkpoint_fields(scheduler_output, req_ids),
         )
@@ -1519,6 +1614,9 @@ class NPUModelRunner(GPUModelRunner):
         """Allow device lengths for supported speculative-decoding paths."""
         if self.sync_spec_pp_cpu_counts:
             return False
+
+        if getattr(self, "_device_draft_qfa_lengths", False):
+            return True
 
         if is_deepseek_v41(self.model_config.hf_config):
             spec = self.speculative_config
@@ -1710,7 +1808,9 @@ class NPUModelRunner(GPUModelRunner):
         self,
         scheduler_output: SchedulerOutput,
         batch_req_state: BatchReqState,
-    ):
+    ) -> bool:
+        """Return whether every DFlash row was refreshed from the corrected counts."""
+        exact = False
         req_ids = batch_req_state.req_ids
         req_id_to_index = self.req_states.req_id_to_index
         # PCP already consumes this NumPy counter, so update it in place.
@@ -1729,12 +1829,21 @@ class NPUModelRunner(GPUModelRunner):
                 )
                 d2h_num_computed_tokens_cpu = self.num_computed_tokens_cpu.numpy()
                 num_computed_tokens_cpu[cached_indices] = d2h_num_computed_tokens_cpu[cached_indices]
+                spec = getattr(self, "speculative_config", None)
+                exact = (
+                    getattr(spec, "method", None) == "dflash"
+                    and not spec.enable_adaptive_verification
+                    and self.parallel_config.pipeline_parallel_size == 1
+                    and len(cached_req_ids) == len(req_ids)
+                    and set(cached_req_ids) == set(req_ids)
+                )
 
         # Without a CPU consumer, retain the upstream optimistic upper bound.
         # prepare_pos_seq_lens still reads exact rejection-corrected NPU state.
         self.input_buffers.seq_lens_np[: len(req_ids)] = (
             num_computed_tokens_cpu[batch_req_state.idx_mapping_np] + batch_req_state.num_scheduled_tokens
         )
+        return exact
 
     def _pad_query_start_loc_for_fia(
         self,

@@ -440,6 +440,31 @@ def is_pcp_enabled(vllm_config: VllmConfig | None = None) -> bool:
 
 
 @dataclass
+class BatchLengthSnapshot:
+    """Read one immutable batch tensor once while its attention groups are built."""
+
+    source: torch.Tensor
+    prefill_flags: torch.Tensor | None
+    values: list[int] | None = None
+    has_prefill: bool | None = None
+
+    def any_prefill(self, flags: torch.Tensor) -> bool:
+        if flags is not self.prefill_flags:
+            return bool(flags.any())
+        if self.has_prefill is None:
+            self.has_prefill = bool(flags.any())
+        return self.has_prefill
+
+    def read(self, lengths: torch.Tensor) -> list[int]:
+        if lengths is not self.source:
+            return lengths.tolist()
+        if self.values is None:
+            self.values = lengths.tolist()
+        # Each consumer can pad or modify its own list independently.
+        return self.values.copy()
+
+
+@dataclass
 class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     """
     Per-batch attention metadata, shared across layers and backends.
@@ -447,6 +472,8 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
 
     For many of the tensors we keep both NPU and CPU versions.
     """
+
+    batch_lengths: BatchLengthSnapshot | None = field(default=None, repr=False, compare=False)
 
     # CPU tensor of sequence lengths for host-side operations.
     # E.g., tensor([128, 256, 64]) for 3 requests with different seq lengths.
@@ -516,6 +543,7 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
 
     # Target verification and the initial draft pass both use index zero.
     draft_index: int = 0
+    has_exact_decode_lengths: bool = False
 
     # Ascend attaches a context to target batches. Main also marks dummy
     # batches that use partitioned slot mappings without a global context.

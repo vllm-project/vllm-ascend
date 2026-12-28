@@ -410,11 +410,14 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
         # ChunkedPrefill, so decide from the per-request is_prefilling flags
         # (falling back to the state when they are unavailable).
         is_prefilling = common_attn_metadata.is_prefilling
+        snapshot = getattr(common_attn_metadata, "batch_lengths", None)
         if is_prefilling is None:
             decode_like = common_attn_metadata.attn_state in (
                 AscendAttentionState.DecodeOnly,
                 AscendAttentionState.SpecDecoding,
             )
+        elif snapshot is not None:
+            decode_like = not snapshot.any_prefill(is_prefilling)
         else:
             decode_like = not bool(is_prefilling.any())
         if (
@@ -424,7 +427,24 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
             and common_attn_metadata.num_input_tokens > actual_seq_lengths_q[-1]
         ):
             actual_seq_lengths_q = actual_seq_lengths_q + [common_attn_metadata.num_input_tokens]
-        seq_lens_list = seq_lens.tolist()
+        if getattr(self, "device_only_qfa_lengths", False):
+            # QFA consumes seq_lens_gpu. Do not expose optimistic host counts.
+            seq_lens_list = None
+        elif (
+            getattr(common_attn_metadata, "has_exact_decode_lengths", False)
+            and common_attn_metadata.encoder_seq_lens is None
+            and seq_lens is common_attn_metadata.seq_lens
+            and common_attn_metadata.seq_lens_cpu is not None
+            and len(common_attn_metadata.seq_lens_cpu) == len(seq_lens)
+            and getattr(self, "_mirror_validated", None) is not False
+        ):
+            seq_lens_list = common_attn_metadata.seq_lens_cpu.tolist()
+            if not hasattr(self, "_mirror_validated"):
+                reference = snapshot.read(seq_lens) if snapshot is not None else seq_lens.tolist()
+                self._mirror_validated = reference == seq_lens_list
+                seq_lens_list = reference
+        else:
+            seq_lens_list = snapshot.read(seq_lens) if snapshot is not None else seq_lens.tolist()
         # Sequence-parallel (or cudagraph) padding makes the model runner insert a
         # dummy padding request into query_start_loc to satisfy the FIA TND-layout
         # constraint (sum of q lengths == hidden_states.shape[0]), bumping the
@@ -446,7 +466,7 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
         # capture, and _get_fia_params derives the PrefillCacheHit batch size from
         # seq_lens.shape[0], so the tensor has to carry the dummy request too.
         num_reqs_fia = len(actual_seq_lengths_q)
-        if len(seq_lens_list) < num_reqs_fia:
+        if seq_lens_list is not None and len(seq_lens_list) < num_reqs_fia:
             padding_len = num_reqs_fia - len(seq_lens_list)
             seq_lens_list = seq_lens_list + [1] * padding_len
             seq_lens = torch.cat([seq_lens, seq_lens.new_ones(padding_len)])
