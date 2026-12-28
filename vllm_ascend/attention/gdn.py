@@ -1169,8 +1169,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     spec_query_len=self.num_spec + 1,
                     use_tilelang=use_tilelang,
                     out=verify_out,
-                    zero_output_padding=use_tilelang
-                    and is_qwen3_5_moe_gdn_target(getattr(self, "vllm_config", None)),
+                    zero_output_padding=use_tilelang and is_qwen3_5_moe_gdn_target(getattr(self, "vllm_config", None)),
                 )
             else:
                 assert g_spec is not None
@@ -1569,17 +1568,11 @@ def qwen_gdn_packed_attention_core_norm_with_output(
     if getattr(layer, "use_mega_gdn_v4", False):
         # Packed Prepare requires unit feature stride and an output matching
         # the projection dtype. Preserve the ordinary split fallback otherwise.
-        if (
-            mixed_qkvz.stride(-1) != 1
-            or mixed_ba.stride(-1) != 1
-            or mixed_qkvz.dtype != core_attn_out.dtype
-        ):
+        if mixed_qkvz.stride(-1) != 1 or mixed_ba.stride(-1) != 1 or mixed_qkvz.dtype != core_attn_out.dtype:
             mixed_qkv, z = mixed_qkvz.split((qkv_width, layer.value_dim // layer.tp_size), dim=-1)
             b, a = layer._split_ba_for_tp(mixed_ba)
             z = z.unflatten(1, (layer.num_v_heads // layer.tp_size, layer.head_v_dim))
-            layer._forward_core(
-                mixed_qkv, b.contiguous(), a.contiguous(), core_attn_out.zero_(), z=z
-            )
+            layer._forward_core(mixed_qkv, b.contiguous(), a.contiguous(), core_attn_out.zero_(), z=z)
             return
         meta = (get_forward_context().attn_metadata or {}).get(layer_name)
         if (

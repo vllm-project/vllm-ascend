@@ -157,8 +157,10 @@ def _make_chunked_verify_jit() -> Any:
                     last_token = T.cast(Off[rows * off_strides[0]], "int64")
                     padding_begin = row * L
                     padding_end = T.min(padding_begin + L, nt)
-                    has_padding = active_task and padding_begin < padding_end and (
-                        padding_begin < first_token or padding_end > last_token
+                    has_padding = (
+                        active_task
+                        and padding_begin < padding_end
+                        and (padding_begin < first_token or padding_end > last_token)
                     )
                 if active_task and begin == row * L and row * L + L <= nt:
                     for copy in T.unroll(_SUBCORES):
@@ -575,9 +577,7 @@ def verify(
     if zero_output_padding and kwargs.get("out") is None:
         padding_wave_limit = 4 if kwargs["spec_query_len"] == 2 else 1
         initialize_padding = kwargs["state_indices"].numel() * q.shape[2] <= padding_wave_limit * cube_block_cap
-    out, config, inputs = prepare(
-        A_log, a, b, dt_bias, q, k, v, zero_output_padding=initialize_padding, **kwargs
-    )
+    out, config, inputs = prepare(A_log, a, b, dt_bias, q, k, v, zero_output_padding=initialize_padding, **kwargs)
     if out.device.type != "npu":
         raise ValueError("TileLang Verify requires Ascend NPU tensors")
     if not out.numel():

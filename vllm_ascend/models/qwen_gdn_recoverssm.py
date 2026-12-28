@@ -51,9 +51,7 @@ def is_qwen3_5_moe_gdn_target(config: "VllmConfig | None") -> bool:
     if architecture is not None:
         return architecture in supported
     architectures = (
-        getattr(model, "architectures", None)
-        or getattr(getattr(model, "hf_config", None), "architectures", None)
-        or ()
+        getattr(model, "architectures", None) or getattr(getattr(model, "hf_config", None), "architectures", None) or ()
     )
     return any(name in supported for name in architectures)
 

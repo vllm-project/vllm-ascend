@@ -249,9 +249,7 @@ def test_qwen35_padded_cache_warms_actual_metadata_groups(npu_warmup_env, monkey
     page_bytes = ((conv_bytes + state_bytes + replay_bytes + 1023) // 1024) * 1024
     for name in ("gdn0", "gdn1", "gdn2"):
         raw = torch.empty((pages, page_bytes), dtype=torch.uint8)
-        conv = raw.view(torch.bfloat16).as_strided(
-            (pages, channels, window + 2), (page_bytes // 2, window + 2, 1), 0
-        )
+        conv = raw.view(torch.bfloat16).as_strided((pages, channels, window + 2), (page_bytes // 2, window + 2, 1), 0)
         checkpoint = raw.view(torch.bfloat16).as_strided(
             (pages, hv, 128, 128), (page_bytes // 2, 16384, 128, 1), conv_bytes // 2
         )

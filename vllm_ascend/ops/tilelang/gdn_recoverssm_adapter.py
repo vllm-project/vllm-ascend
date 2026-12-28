@@ -175,12 +175,16 @@ def register_gdn_warmup(
         # warming only the Commit path (or the generic State Commit).
         for cache in caches:
             state = cache.checkpoint
-            if state.dtype != torch.bfloat16 or state.data_ptr() % 32 or not supports_chunked_verify(
-                spec_query_len,
-                "bfloat16",
-                state.shape[1] // cache.num_key_heads,
-                tuple(state.stride()),
-                state.storage_offset(),
+            if (
+                state.dtype != torch.bfloat16
+                or state.data_ptr() % 32
+                or not supports_chunked_verify(
+                    spec_query_len,
+                    "bfloat16",
+                    state.shape[1] // cache.num_key_heads,
+                    tuple(state.stride()),
+                    state.storage_offset(),
+                )
             ):
                 raise ValueError(
                     f"Qwen3.6 BF16 Checkpoint does not satisfy the TileLang Chunked Verify layout: "
