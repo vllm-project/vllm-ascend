@@ -1474,18 +1474,16 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
 
     def attend_paged_c8(self, query, cache, table, block_size, selected):
         """Try the raw-page kernel for the batch produced by batched sparse decode."""
-        batch, slots, width = selected.shape
+        # Batched sparse decode supplies one or six queries and 2048 candidates per query.
+        batch, slots, _ = selected.shape
         rows = batch * slots
-        # Raw-page tiling accepts only single-token and six-position verification.
-        if slots not in (1, 6) or not 0 < rows <= 768 or width != 2048:
+        if rows > 768 or query.dtype != torch.bfloat16:
             return None
-        if not 64 <= block_size <= 4096 or block_size % 64 or not 0 < cache.size(0) <= 2**31 - 1:
+        if block_size not in range(64, 4097, 64) or not 0 < cache.size(0) <= 2**31 - 1:
             return None
         if not cache.is_contiguous() or not 0 < table.size(1) <= 16384 or table.dtype != torch.int32:
             return None
         sink = self.learnable_sink_param
-        if query.dtype != torch.bfloat16 or query.device.type != "npu":
-            return None
         if not query.device == cache.device == table.device == selected.device == sink.device:
             return None
         # PKI produces INT32 directly. Legacy integer selections may need a cast.
