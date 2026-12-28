@@ -1,0 +1,17 @@
+pr: 25945
+entries:
+  - category: breaking
+    text: >-
+      `MooncakeHybridConnector` and `MooncakeLayerwiseConnector`, deprecated
+      in v0.35.0rc1, now fail at startup.
+      On both Prefill and Decode, replace each old `kv_connector` value with
+      `MooncakeConnectorV2`, including in `kv_connector_extra_config.connectors[]`
+      when using `MultiConnector`.
+      Set `kv_connector_extra_config.use_layerwise` on each migrated connector
+      to `false` (default) for hybrid pull or `true` for layerwise push.
+  - category: breaking
+    text: >-
+      GQA deployments using C8 KV cache quantization must disable it before
+      migrating to Mooncake V2 or stay on a release with `MooncakeLayerwiseConnector`.
+      V2 cannot convert BF16 KV to INT8 during transfer and rejects this
+      combination at startup, even with `use_layerwise=true`.

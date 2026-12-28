@@ -17,8 +17,9 @@ from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
 )
 
 
-def _restore_receiver_transfers(worker, tracker_factory: Callable) -> None:
-    """Restore shared Hybrid/V1 receive state using the connector's tracker type."""
+def _restore_v1_transfers(worker) -> None:
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import KVCacheTaskTracker
+
     recv = worker.kv_recv_thread
     restore_mooncake_transfer_resources(
         worker,
@@ -31,25 +32,11 @@ def _restore_receiver_transfers(worker, tracker_factory: Callable) -> None:
     )
     worker.xfer_handshake_metadata.te_rpc_port = worker.te_rpc_port
     if recv is not None:
-        recv.task_tracker = tracker_factory()
+        recv.task_tracker = KVCacheTaskTracker()
         recv.request_task_counts.clear()
         recv.finished_request_markers.clear()
         with recv.proc_not_transfer_request_lock:
             recv.proc_not_transfer_request.clear()
-
-
-def _restore_hybrid_transfers(self) -> None:
-    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector import KVCacheTaskTracker
-
-    _restore_receiver_transfers(self, KVCacheTaskTracker)
-
-
-def _restore_v1_transfers(self) -> None:
-    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import KVCacheTaskTracker
-
-    _restore_receiver_transfers(self, KVCacheTaskTracker)
-    recv = self.kv_recv_thread
-    if recv is not None:
         with recv.pending_reformat_lock:
             recv.pending_reformat.clear()
         recv.failed_recv_requests.clear()
@@ -57,7 +44,7 @@ def _restore_v1_transfers(self) -> None:
 
 
 def _release_receiver_transfers(self, timeout: float) -> None:
-    """Release Hybrid/V1 transport references after interrupted receives finish."""
+    """Release V1 transport references after interrupted receives finish."""
     release_mooncake_transfer_resources(self, self.kv_recv_thread, timeout)
 
 
@@ -147,14 +134,7 @@ def release_mooncake_transfer_resources(worker: Any, receiver: Any, timeout: flo
 def _transfer_recovery_handlers(worker, require_supported: bool = True):
     """Select recovery for supported workers without importing unused connectors."""
     module = type(worker).__module__
-    if module.endswith(".mooncake_hybrid_connector"):
-        from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector import (
-            MooncakeConnectorWorker as HybridConnectorWorker,
-        )
-
-        if type(worker) is HybridConnectorWorker:
-            return _release_receiver_transfers, _restore_hybrid_transfers
-    elif module.endswith(".mooncake_connector"):
+    if module.endswith(".mooncake_connector"):
         from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import MooncakeConnectorWorker
 
         if type(worker) is MooncakeConnectorWorker:

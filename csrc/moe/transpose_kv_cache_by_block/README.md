@@ -155,7 +155,6 @@ torch.testing.assert_close(backing.cpu(), expected, rtol=0, atol=0)
 ## 框架接入与验证
 
 [Mooncake connector](../../../vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_connector.py)
-和 [Mooncake hybrid connector](../../../vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_hybrid_connector.py)
 中的 `reformat_kv_cache_with_fused_op` 调用此算子。
 `enable_transpose_kv_cache_by_block` 默认为 `true`，可在已有的 `--additional-config`
 中设置为 `false` 来关闭 connector 的该融合路径，详见

@@ -190,14 +190,14 @@ def test_qwen4_memcache_pd_delegates_pool_policy(role, architecture, model_type,
         ([pd, {**store, "kv_connector": ["AscendStoreConnector"]}], r"connectors\[1\]\.kv_connector must be a string"),
         ([pd, pd], "Unexpected or duplicate"),
         ([pd, store, store], "Unexpected or duplicate"),
-        ([pd, {**store, "kv_connector": "MooncakeLayerwiseConnector"}], "Unexpected or duplicate"),
+        ([pd, {**store, "kv_connector": "MooncakePushConnector"}], "Unexpected or duplicate"),
     ):
         config.kv_transfer_config.kv_connector_extra_config["connectors"] = children
         with pytest.raises(ValueError, match=error):
             validate(config)
 
 
-@pytest.mark.parametrize("connector", ["AscendStoreConnector", "MooncakeLayerwiseConnector", "MultiConnector", None])
+@pytest.mark.parametrize("connector", ["AscendStoreConnector", "MooncakePushConnector", "MultiConnector", None])
 def test_pd_rejects_connectors_without_the_supported_state_transfer_contract(connector):
     config = make_config()
     config.kv_transfer_config = NS(kv_connector=connector, kv_role="kv_consumer")

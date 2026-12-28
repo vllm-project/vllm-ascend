@@ -68,20 +68,10 @@ _SPECS = (_FINISHED_SPEC, _FAILED_SPEC, _INVALID_BLOCKS_SPEC, _REMOTE_WAITING_SP
 
 _recorders: dict[str, Any] = {}
 
-# Stable connector label values. The same class name (e.g. MooncakeConnector)
-# is reused by different backend modules, so the module wins when it carries
-# the disambiguating information.
-_MODULE_LABELS = (
-    ("mooncake_hybrid_connector", "mooncake_hybrid"),
-    ("mooncake_layerwise_connector", "mooncake_layerwise"),
-)
 _CLASS_LABELS = {
     "MooncakeConnector": "mooncake",
     "MooncakeConnectorScheduler": "mooncake",
     "MooncakePullConnectorScheduler": "mooncake",
-    "MooncakeLayerwiseConnector": "mooncake_layerwise",
-    "MooncakeLayerwiseConnectorScheduler": "mooncake_layerwise",
-    "MooncakeHybridConnector": "mooncake_hybrid",
     "MooncakePullConnector": "mooncake_pull",
     "MooncakePushConnector": "mooncake_push",
     "MooncakeConnectorV2": "mooncake_v2",
@@ -109,10 +99,6 @@ def _camel_to_snake(name: str) -> str:
 
 def _connector_label(obj: Any) -> str:
     class_name = type(obj).__name__
-    module_name = type(obj).__module__
-    for marker, module_label in _MODULE_LABELS:
-        if marker in module_name:
-            return module_label
     class_label = _CLASS_LABELS.get(class_name)
     if class_label is not None:
         return class_label

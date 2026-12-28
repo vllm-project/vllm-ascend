@@ -468,8 +468,7 @@ can increase READ call overhead; compare both modes under the same workload.
 ### 5.3 QoS Configuration {: #qos-configuration}
 
 Set `qos_priority` in the transfer initiator's `kv_connector_extra_config`.
-This option is supported by `MooncakeConnectorV1`, `MooncakeConnectorV2`, `MooncakeHybridConnector`,
-and `MooncakeLayerwiseConnector`. Accepted values are integers in **[0, 7]**
+This option is supported by `MooncakeConnectorV1` and `MooncakeConnectorV2`. Accepted values are integers in **[0, 7]**
 (booleans are excluded). Values **5-7** emit a warning to verify that the
 transfer backend and switch are configured for that priority.
 
@@ -620,10 +619,11 @@ We can run the following scripts to launch a server on the prefiller/decoder nod
       --speculative-config '{"num_speculative_tokens": 1, "method":"deepseek_mtp"}' \
       --additional-config '{"enable_shared_expert_dp": true}' \
       --kv-transfer-config \
-      '{"kv_connector": "MooncakeLayerwiseConnector",
+      '{"kv_connector": "MooncakeConnectorV2",
       "kv_role": "kv_producer",
       "kv_port": "36000",
       "kv_connector_extra_config": {
+                "use_layerwise": true,
                 "prefill": {
                         "dp_size": 2,
                         "tp_size": 8
@@ -672,10 +672,11 @@ We can run the following scripts to launch a server on the prefiller/decoder nod
       --speculative-config '{"num_speculative_tokens": 1, "method":"deepseek_mtp"}' \
       --additional-config '{"enable_shared_expert_dp": true}' \
       --kv-transfer-config \
-      '{"kv_connector": "MooncakeLayerwiseConnector",
+      '{"kv_connector": "MooncakeConnectorV2",
       "kv_role": "kv_producer",
       "kv_port": "36100",
       "kv_connector_extra_config": {
+                "use_layerwise": true,
                 "prefill": {
                         "dp_size": 2,
                         "tp_size": 8
@@ -724,10 +725,11 @@ We can run the following scripts to launch a server on the prefiller/decoder nod
       --additional-config '{"recompute_scheduler_enable":true,"multistream_overlap_shared_expert": true,"finegrained_tp_config": {"lmhead_tensor_parallel_size":16}}' \
       --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
       --kv-transfer-config \
-      '{"kv_connector": "MooncakeLayerwiseConnector",
+      '{"kv_connector": "MooncakeConnectorV2",
       "kv_role": "kv_consumer",
       "kv_port": "36200",
       "kv_connector_extra_config": {
+                "use_layerwise": true,
                 "prefill": {
                         "dp_size": 2,
                         "tp_size": 8
@@ -776,11 +778,11 @@ We can run the following scripts to launch a server on the prefiller/decoder nod
       --additional-config '{"recompute_scheduler_enable":true,"multistream_overlap_shared_expert": true,"finegrained_tp_config": {"lmhead_tensor_parallel_size":16}}' \
       --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
       --kv-transfer-config \
-      '{"kv_connector": "MooncakeLayerwiseConnector",
+      '{"kv_connector": "MooncakeConnectorV2",
       "kv_role": "kv_consumer",
       "kv_port": "36200",
       "kv_connector_extra_config": {
-
+                "use_layerwise": true,
                 "prefill": {
                         "dp_size": 2,
                         "tp_size": 8
@@ -1293,7 +1295,7 @@ Run a proxy server on the same node where your prefiller service instance is dep
 
 We provide two different proxy implementations with distinct request routing behaviors:
 
-- **`load_balance_proxy_layerwise_server_example.py`**: Requests are first routed to the D nodes, which then forward to the P nodes as needed. This proxy is designed for use with the MooncakeLayerwiseConnector. [load\_balance\_proxy\_layerwise\_server\_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py)
+- **`load_balance_proxy_layerwise_server_example.py`**: Requests are first routed to the D nodes, which then forward to the P nodes as needed. This proxy supports `MooncakeConnectorV2` with `use_layerwise=true`. [load\_balance\_proxy\_layerwise\_server\_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py)
 
 - **`load_balance_proxy_server_example.py`**: Requests are first routed to the P nodes, which then forward to the D nodes for subsequent processing. This proxy is designed for use with the MooncakeConnector. [load\_balance\_proxy\_server\_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py)
 

@@ -1151,7 +1151,7 @@ Select the tab that matches the deployment hardware.
                 --speculative-config '{"num_speculative_tokens": 7, "method":"dspark", "enforce_eager": true}' \
                 --additional-config '{"enable_cpu_binding":true,"enable_shared_expert_dp":true,"enable_flashcomm1":true,"enable_fused_mc2":1}' \
                 --kv-transfer-config \
-                '{"kv_connector": "MooncakeHybridConnector",
+                '{"kv_connector": "MooncakeConnectorV2",
                 "kv_role": "kv_producer",
                 "kv_port": "30000",
                 "kv_connector_extra_config": {
@@ -1226,7 +1226,7 @@ Select the tab that matches the deployment hardware.
                 --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
                 --additional-config '{"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false}, "enable_cpu_binding":true, "multistream_overlap_shared_expert":true, "scheduler_config":{"recompute_scheduler_enable":true}}' \
                 --kv-transfer-config \
-                '{"kv_connector": "MooncakeHybridConnector",
+                '{"kv_connector": "MooncakeConnectorV2",
                 "kv_role": "kv_consumer",
                 "kv_port": "30100",
                 "kv_connector_extra_config": {
@@ -1307,7 +1307,7 @@ Select the tab that matches the deployment hardware.
     Key Parameter Descriptions:
 
     - `--kv-cache-dtype` keeps the default BF16 KV dtype, and `--attention_config.indexer_kv_dtype int8` sets the index-side KV dtype to INT8. The P and D sides must use the same KV data types so that the transferred KV cache is directly reusable.
-    - `--kv-transfer-config` uses `MooncakeHybridConnector` for KV transfer because pipeline parallelism is not enabled.
+    - `--kv-transfer-config` uses `MooncakeConnectorV2` for pull-based KV transfer.
     - `--additional-config`: `enable_flashcomm1: true` and `enable_fused_mc2: 1` enable the Fused MC2 fusion operator with FlashComm; the Prefill nodes additionally set `enable_shared_expert_dp: true`.
     - No `--prefill-context-parallel-size`: PCP is not used because each DP rank already runs full `TP8`.
 
@@ -2233,7 +2233,7 @@ Select the tab that matches the deployment hardware.
     #### A2 series {: #dsv4pro-5-3-a2 }
 
     This configuration extends the Atlas 800I A2 deployment in [Section 5.2](#dsv4pro-5-2-a2) with a
-    KV Cache Pool on the Mooncake backend. `MooncakeHybridConnector` transfers KV cache
+    KV Cache Pool on the Mooncake backend. `MooncakeConnectorV2` transfers KV cache
     from Prefill to Decode and controls HBM-to-host-memory tiering through
     `enable_tiered_storage` and `hbm_to_ram_threshold_ratio`.
     `AscendStoreConnector` stores reusable KV cache in the Mooncake pool with
@@ -2347,7 +2347,7 @@ Select the tab that matches the deployment hardware.
         "kv_connector_extra_config": {
           "connectors": [
             {
-              "kv_connector": "MooncakeHybridConnector",
+              "kv_connector": "MooncakeConnectorV2",
               "kv_role": "kv_producer",
               "kv_port": "30000",
               "kv_connector_extra_config": {
@@ -2463,7 +2463,7 @@ Select the tab that matches the deployment hardware.
           "kv_connector_extra_config": {
             "connectors": [
               {
-                "kv_connector": "MooncakeHybridConnector",
+                "kv_connector": "MooncakeConnectorV2",
                 "kv_role": "kv_consumer",
                 "kv_port": "30100",
                 "kv_connector_extra_config": {
@@ -2534,7 +2534,7 @@ Select the tab that matches the deployment hardware.
 
     Key pooling parameters:
 
-    - `MultiConnector` combines Prefill-to-Decode transfer through `MooncakeHybridConnector` with KV reuse through `AscendStoreConnector`. Both child connectors use the producer role on Prefill and the consumer role on Decode.
+    - `MultiConnector` combines Prefill-to-Decode transfer through `MooncakeConnectorV2` with KV reuse through `AscendStoreConnector`. Both child connectors use the producer role on Prefill and the consumer role on Decode.
     - `backend: "mooncake"` selects the Mooncake KV Cache Pool backend. All Prefill and Decode nodes must point `master_server_address` at the same master.
     - `enable_tiered_storage: true` with `hbm_to_ram_threshold_ratio: 0.85` controls HBM-to-host-memory tiering on the transfer connector.
     - `AscendStoreConnector` uses `tiered_pooling_mode: "async_bypass"`, and both roles keep `use_layerwise: false` — unlike the A3 example, which enables layerwise Memcache access on Prefill.

@@ -449,7 +449,7 @@ When `vllm serve` runs behind a proxy or [MindIE Motor](../../user_guide/deploym
 
 1. **Bypass L0**: Run the Section 2.2 `/reset_prefix_cache` probe directly against one `vllm serve` endpoint. If direct KV pool hits succeed while routed requests miss, the fault is in L0 routing or event ingestion.
 2. **Inspect the live `vllm serve` command line**: Run `ps -ef | grep vllm`. Confirm the orchestrator did not inject duplicate `--kv-events-config` flags or mismatched `--kv-transfer-config` values.
-3. **Match proxy mode to connector mode**: `MooncakeLayerwiseConnector` and `MooncakeConnectorV2` (`use_layerwise=true`) require the layerwise proxy (`load_balance_proxy_layerwise_server_example.py`, routes Decode first, then Prefill). Non-layerwise connectors use `load_balance_proxy_server_example.py` (Prefill first, then Decode).
+3. **Match proxy mode to connector mode**: `MooncakeConnectorV2` (`use_layerwise=true`) requires the layerwise proxy (`load_balance_proxy_layerwise_server_example.py`, routes Decode first, then Prefill). Non-layerwise connectors use `load_balance_proxy_server_example.py` (Prefill first, then Decode).
 4. **Match block size and hash seed**: Confirm the router block size matches `hash_block_size` in the `vllm serve` startup log, and confirm every replica sets `PYTHONHASHSEED=0`.
 
 ---
