@@ -18,7 +18,6 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
 )
 from vllm.model_executor.layers.quantization.modelopt import ModelOptMixedPrecisionConfig
-from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.utils import refill_derived
 from vllm.models.kimi_k3.nvidia.kda import (
     KimiK3DeltaAttention,
@@ -47,6 +46,8 @@ from vllm_ascend.ops.head_parallel import (
     HeadParallelRowLinear,
     get_head_parallel_rank,
     get_head_parallel_size,
+    get_projection_parallel_size,
+    load_head_shard,
 )
 from vllm_ascend.ops.kda import run_chunk_kda, run_recurrent_kda
 from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords
@@ -96,9 +97,11 @@ def _pack_qkv_beta(qkv: torch.Tensor, beta: torch.Tensor) -> torch.Tensor:
 
 class KimiKDAInputParallelLinear(_KimiGDNMergedColumnParallelLinear, HeadParallelMergedColumnLinear):
     def __init__(self, input_size: int, output_sizes: list[int], tp_size: int, **kwargs) -> None:
-        # Keep upstream replication/padding setup; the next MRO class allocates
-        # its merged projection using the combined TP/PCP rank.
+        parallel_size = get_projection_parallel_size()
+        if tp_size != parallel_size:
+            raise ValueError(f"Replicated shard TP size {tp_size} does not match projection group size {parallel_size}")
         super().__init__(input_size, output_sizes, replicated_shard_id=4, tp_size=tp_size, **kwargs)
+        self.replicated_shard_ids = frozenset({self.replicated_shard_id})
 
 
 class _KDAFusedBFGLinear(MergedColumnParallelLinear):
@@ -489,8 +492,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
 
     def _head_weight_loader(self, param, loaded_weight) -> None:
         # A_log checkpoints may use [1, 1, H, 1] or [H].
-        loaded_weight = loaded_weight.reshape(-1)
-        default_weight_loader(param, loaded_weight.narrow(0, self.tp_rank * param.numel(), param.numel()))
+        load_head_shard(param, loaded_weight.reshape(-1), self.tp_rank)
 
     @torch.inference_mode()
     def process_weights_after_loading(self, act_dtype: torch.dtype | None = None) -> None:

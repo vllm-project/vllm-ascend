@@ -7,6 +7,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig, FusedMoEParallelConfig, RoutingMethodType
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbLayerState
@@ -29,6 +31,45 @@ class _Router:
 class _CustomRoutedExperts(RoutedExperts):
     def weight_loader(self):
         return "custom-loader"
+
+
+def test_factory_allows_nongated_relu2_on_npu():
+    router = _Router()
+    original_factory = MagicMock(return_value=SimpleNamespace(router=router))
+    platform = SimpleNamespace(
+        device_type="npu", is_cuda_alike=lambda: False, is_xpu=lambda: False, is_cpu=lambda: False
+    )
+    config_kwargs = dict(
+        num_experts=4,
+        experts_per_token=2,
+        hidden_dim=128,
+        intermediate_size=64,
+        num_local_experts=4,
+        num_logical_experts=4,
+        activation=MoEActivation.RELU2_NO_MUL,
+        device="npu",
+        routing_method=RoutingMethodType.TopK,
+        moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+        in_dtype=torch.bfloat16,
+    )
+    with (
+        patch.object(patch_fused_moe, "_original_FusedMoE", original_factory),
+        patch.object(patch_fused_moe, "current_platform", platform),
+        patch("vllm.model_executor.layers.fused_moe.config.current_platform", platform),
+    ):
+        with pytest.raises(NotImplementedError, match="is_act_and_mul=False"):
+            FusedMoEConfig(**config_kwargs)
+        patch_fused_moe._ascend_FusedMoE(num_experts=4, top_k=2, router=router, activation="relu2_no_mul")
+        config_cls = original_factory.call_args.kwargs["moe_config_cls"]
+        config = config_cls(**config_kwargs)
+        assert not config.is_act_and_mul
+        assert config.w13_num_shards == 1
+        assert config.intermediate_size_per_partition == 64
+        with pytest.raises(NotImplementedError, match="is_act_and_mul=False"):
+            config_cls(**{**config_kwargs, "activation": MoEActivation.SILU_NO_MUL})
+
+        patch_fused_moe._ascend_FusedMoE(num_experts=4, top_k=2, router=router, activation="silu")
+        assert "moe_config_cls" not in original_factory.call_args.kwargs
 
 
 def test_factory_adapts_only_the_returned_router():
@@ -212,7 +253,7 @@ def test_ling_routed_experts_use_swiglustep_only_for_a_configured_limit():
     # Build the real Ling MoE block. vLLM 0.33.0 passes activation="silu" and the
     # Ascend factory moves a layer with a limit to swiglustep (vllm#65088); later
     # vLLM chooses it in the model. Any other caller keeps the activation it asked for.
-    if vllm_version_is("0.35.0"):
+    if vllm_version_is("0.36.0"):
         from vllm.model_executor.models import bailing_moe_v3 as ling  # type: ignore[import-not-found]
     else:
         from vllm.models.bailing_v3.common import model as ling  # type: ignore[import-not-found]
