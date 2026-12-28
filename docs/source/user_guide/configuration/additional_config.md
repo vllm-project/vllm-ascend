@@ -593,8 +593,11 @@ Omitting `quant_dtype` selects MXFP8 on 950DT Products:
 
 Enable with `--additional-config '{"gdn_internal_prefill_checkpoints": true}'`.
 It is disabled by default. On supported A2/A3 paths, checkpoint prefill uses the
-fused FLA kernel when available and falls back to Triton otherwise. Other
-adaptor families keep the existing prefill fallback.
+fused FLA kernel when available and falls back to Triton otherwise. On A5, internal checkpoints
+require a TP1 eager `MooncakeConnectorV2` producer and the chunk32 FLA kernel.
+Without that kernel, the scheduler retains separate prefill steps. For single-request
+prefill, GDN also splits the output projection at the checkpoint to preserve
+the original matrix shapes. Other layers can still see different batch shapes.
 
 The option requires prefix caching in align mode, BF16 GDN layers with K=V=128,
 PCP=1 and no ubatching. For an eager non-pooled `MooncakeConnectorV2`
