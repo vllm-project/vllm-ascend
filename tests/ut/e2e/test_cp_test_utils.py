@@ -310,9 +310,15 @@ class TestCPTestUtils(TestBase):
 
     @patch("tests.e2e.common.mooncake_pd._mooncake_server")
     def test_pd_ports_follow_worker_counts_after_a_gap(self, launch):
-        # Skip busy port 26771. P needs one worker and D needs two, plus one scheduler each.
+        # The first HTTP port is busy. Its replacement is free on loopback but busy for KV.
+        def available_port(start, end, host):
+            if (host, start) in {("127.0.0.1", 26775), ("127.0.0.2", 26776)}:
+                return start + 1
+            return start
+
         with (
-            patch("tests.e2e.common.mooncake_pd.get_available_port", side_effect=[26770, *range(26772, 26779)]),
+            patch.dict("os.environ", VLLM_HOST_IP="127.0.0.2"),
+            patch("tests.e2e.common.mooncake_pd.get_available_port", side_effect=available_port),
             start_mooncake_pd(
                 model="test",
                 prefill={"tp_size": 1, "pcp_size": 1, "dcp_size": 1},
@@ -322,12 +328,13 @@ class TestCPTestUtils(TestBase):
                 kv_connector_extra_config={"use_layerwise": True},
             ) as cluster,
         ):
-            self.assertEqual(cluster.p_url, "http://127.0.0.1:26777")
-            self.assertEqual(cluster.d_url, "http://127.0.0.1:26778")
+            self.assertEqual(cluster.p_url, "http://127.0.0.1:26782")
+            self.assertEqual(cluster.d_url, "http://127.0.0.1:26783")
             commands, reads = launch.call_args.args
             self.assertIs(cluster.reads, reads)
             self.assertEqual((reads.tp_size, reads.dcp_size, reads.interleave), (2, 2, 128))
-            for cmd, role, port in zip(commands, ("kv_producer", "kv_consumer"), (26772, 26774), strict=True):
+            for cmd, role, port in zip(commands, ("kv_producer", "kv_consumer"), (26777, 26779), strict=True):
+                self.assertEqual(cmd[cmd.index("--host") + 1], "127.0.0.1")
                 config = json.loads(cmd[cmd.index("--kv-transfer-config") + 1])
                 self.assertEqual((config["kv_role"], config["kv_port"]), (role, port))
                 self.assertEqual(config["kv_connector_extra_config"], {"use_layerwise": True})

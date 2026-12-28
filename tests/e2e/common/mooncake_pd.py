@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 import regex as re
 import requests
 from prometheus_client.parser import text_string_to_metric_families
+from vllm.utils.network_utils import get_ip
 
 from tests.e2e.common.multi_node.utils import get_available_port
 
@@ -24,6 +25,8 @@ __all__ = [
     "check_mooncake_pd_transfer",
     "start_mooncake_pd",
 ]
+
+_HTTP_HOST = "127.0.0.1"
 
 
 def _get_prompt_token_metrics(url: str) -> dict[str, int]:
@@ -182,12 +185,19 @@ def _mooncake_pd_ports(prefill_ranks: int, decode_ranks: int) -> tuple[int, int,
     # Each engine uses one handshake port per worker, then one scheduler port.
     d_offset = prefill_ranks + 1
     http_offset = d_offset + decode_ranks + 1
+    kv_host = get_ip()
+    if kv_host == "0.0.0.0":
+        raise ValueError("Set VLLM_HOST_IP to a concrete address for Mooncake KV ports")
     ports: list[int] = []
     start = 26770
     while len(ports) < http_offset + 2:
-        port = get_available_port(start, 28000, host="0.0.0.0")
+        host = kv_host if len(ports) < http_offset else _HTTP_HOST
+        port = get_available_port(start, 28000, host=host)
         if port != start:
+            # A port found on loopback must be rechecked on the KV interface after a gap.
             ports.clear()
+            start = port
+            continue
         ports.append(port)
         start = port + 1
     return ports[0], ports[d_offset], ports[-2], ports[-1]
@@ -261,6 +271,8 @@ def start_mooncake_pd(
             transfer["kv_connector_extra_config"] = dict(kv_connector_extra_config)
         args = [
             model,
+            "--host",
+            _HTTP_HOST,
             "--port",
             str(port),
             *model_args,
@@ -280,7 +292,7 @@ def start_mooncake_pd(
     servers = [server_args(p_port, p_kv, producer=True), server_args(d_port, d_kv, producer=False)]
     reads = _MooncakeReadTracker(dcp_size=d_cfg["dcp_size"], interleave=interleave or 1, tp_size=d_cfg["tp_size"])
     with _mooncake_server(servers, reads):
-        yield MooncakePDCluster(model, f"http://127.0.0.1:{p_port}", f"http://127.0.0.1:{d_port}", reads)
+        yield MooncakePDCluster(model, f"http://{_HTTP_HOST}:{p_port}", f"http://{_HTTP_HOST}:{d_port}", reads)
 
 
 def check_mooncake_pd_transfer(

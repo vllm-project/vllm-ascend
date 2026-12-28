@@ -130,8 +130,9 @@ def check_cp_accuracy(
 
     # These IDs contain only the completion. Keep the full generation window for speculation.
     generated = runner.generate_greedy_logprobs(list(prompts), max_tokens, num_logprobs=None)
+    completions = (output[:2] for output in generated)
     outputs: list[str] = []
-    for prompt, (token_ids, text, _) in zip(prompts, generated, strict=True):
+    for prompt, (token_ids, text) in zip(prompts, completions, strict=True):
         assert token_ids, f"No tokens generated for prompt {len(outputs)}"
         if tokenizer is not None:
             text = tokenizer.decode(
