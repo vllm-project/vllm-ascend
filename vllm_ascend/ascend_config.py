@@ -953,9 +953,10 @@ class AscendConfig:
     # keeps the shared expert separate. Internal flag, not user-settable.
     megamoe_shared_expert_fusion: bool = False
     # Opt-out for the sequence-parallel GEMM+ReduceScatter fused op
-    # (SequenceParallelMMReduceScatterOp on the attention wo_b projection).
-    # Keep True unless another MC2-family operator in the same process holds
-    # the AI CPU (KFC) comm resources and the fused op fails
+    # (SequenceParallelMMReduceScatterOp on the attention wo_b projection)
+    # and its graph fusion pass (MatmulReduceScatterFusionPass) in NPU graph
+    # mode. Keep True unless another MC2-family operator in the same process
+    # holds the AI CPU (KFC) comm resources and the fused op fails
     # HcclAllocComResourceByTiling (507018); the projection then runs plain
     # matmul + reduce-scatter.
     enable_mmrs_fusion: bool = True
