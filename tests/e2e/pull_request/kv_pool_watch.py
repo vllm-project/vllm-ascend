@@ -307,6 +307,11 @@ def _reset_local_prefix_cache(runner: Any) -> bool:
     return False
 
 
+def reset_local_prefix_cache(runner: Any) -> bool:
+    """Public wrapper for tests that need a pool-only readback probe."""
+    return _reset_local_prefix_cache(runner)
+
+
 def run_pool_hit_sequence(
     runner: Any,
     *,
@@ -775,8 +780,14 @@ def run_pool_ab(
     pool_first: bool = False,
     acceptance_ratio: float | None = None,
     trim_perf_waves: bool = True,
+    after_perf: Callable[[Any], None] | None = None,
 ) -> PoolABReport:
-    """Compare pool/control legs, requiring A/B throughput >= ``throughput_ratio``."""
+    """Compare pool/control legs, requiring A/B throughput >= ``throughput_ratio``.
+
+    ``after_perf`` runs on the pool leg after the timed waves so a case can
+    assert tier-3 storage/readback after the workload has overflowed the DRAM
+    segment.
+    """
     perf_tokens = perf_prompt_tokens or prompt_tokens
     perf_probe: dict[str, dict[str, int]] = {}
     blocked = _preflight_probe()
@@ -820,6 +831,9 @@ def run_pool_ab(
                 perf_probe[leg] = probe
                 if perf_assert_equal_hits:
                     print(f"[kv_pool_perf] leg={leg} hit={probe.get('hits', -1)}", flush=True)
+                if use_pool and after_perf is not None:
+                    phase = "tier3"
+                    after_perf(runner)
                 result = LegResult(
                     True,
                     hits,
@@ -888,10 +902,11 @@ def run_pool_ab(
         and b_result.acceptance
     ):
         pairs = list(zip(a_result.acceptance, b_result.acceptance))
+        ratios = [round(a_val / b_val, 4) if b_val > 0 else 0.0 for a_val, b_val in pairs]
         acc_bad = any(a_val < b_val * acceptance_ratio for a_val, b_val in pairs)
         print(
             f"[kv_pool_acceptance_ab] a={a_result.acceptance} b={b_result.acceptance} "
-            f"ratio={acceptance_ratio} bad={int(acc_bad)}",
+            f"ratios={ratios} ratio={acceptance_ratio} bad={int(acc_bad)}",
             flush=True,
         )
     label = _classify(a, b, token_diff, perf_bad, acc_bad, perf_invalid)

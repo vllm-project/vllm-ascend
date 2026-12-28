@@ -1,0 +1,37 @@
+name: PR Labeler
+on:
+  push:
+    branches: ['**']
+  pull_request_target:
+    types: [opened, reopened, synchronize]
+  schedule:
+    # Revisit PRs whose mergeability was still unknown after the last scan.
+    - cron: '37 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  main:
+    concurrency:
+      # Only coalesce work in the same scope. A PR update can run during a branch scan.
+      group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || 'full' }}
+      cancel-in-progress: false
+    # Run the stdlib-only sync command directly on the runner to avoid container startup on every push.
+    runs-on: linux-cpu-1
+    timeout-minutes: 15
+    steps:
+      - name: Sync PR labels
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Omit ref so the Contents API always serves the default branch, even for fork PRs.
+          curl -fsSL --retry 3 --retry-connrefused --connect-timeout 10 --max-time 30 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github.raw+json" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/.github/workflows/scripts/pr_labeler.py" \
+            -o "$RUNNER_TEMP/pr_labeler.py"
+          python3 -u "$RUNNER_TEMP/pr_labeler.py" sync

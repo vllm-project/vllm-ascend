@@ -1932,10 +1932,12 @@ class XliteWrapper:
                 curr_stream=curr_stream,
                 deepstack_input=xlite_deepstack_input_embeds,
             )
-            # On main, embed_input_ids clears the previous batch before preparing the next one.
+            # v0.36.0 clears the previous batch at the end of the regular
+            # qwen3_vl forward, which XLite bypasses here. Main clears inside
+            # embed_input_ids, so the guarded call stays release-only.
             if (
                 deepstack_input_embeds
-                and vllm_version_is("0.35.0")
+                and vllm_version_is("0.36.0")
                 and callable(_clear_stack := getattr(self.npu_runnable, "_clear_deepstack_input_embeds", None))
             ):
                 _clear_stack(inputs_embeds.size(0))
