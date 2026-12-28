@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 # ruff: noqa: E402
 
+from types import SimpleNamespace
+
 import pytest
 
 pytest.importorskip(
@@ -56,6 +58,17 @@ def test_layer_26_resolves_layer_20_kv_and_layer_24_index(text_config: DeepseekV
     assert topology.candidate_source_layer_id == 20
     assert role.compress_ratio == 1
     assert role.uses_candidate_filter
+
+
+def test_hif4_disables_folded_candidate_filter(text_config: DeepseekV41Config):
+    hif4 = build_layer_plan(
+        text_config,
+        SimpleNamespace(attention_config=SimpleNamespace(indexer_kv_dtype="hif4")),
+    )
+
+    assert hif4.candidate_source_layer_id == -1
+    assert not any(role.is_candidate_source or role.uses_candidate_filter for role in hif4.layers)
+    assert hif4.layer(26).kv_source_layer == 20
 
 
 def test_source_roles_and_engram_slots(text_config: DeepseekV41Config):

@@ -160,7 +160,26 @@ def make_mla_cache_spec(*, block_size, head_size, compress_ratio, int8_long_kv=F
     )
 
 
-def make_index_cache_spec(*, block_size, head_size, compress_ratio):
+def make_index_cache_spec(*, block_size, head_size, compress_ratio, vllm_config=None):
+    # Imported lazily: cache planning for MX/INT8 profiles must not load the
+    # torch_npu-backed indexer C4 module just to reject the HiF4 branch.
+    from vllm_ascend.device import indexer_c4
+
+    if indexer_c4.hif4_enabled(vllm_config):
+        if head_size != INDEX_HEAD_DIM:
+            raise ValueError(f"HiF4 DeepSeek V4.1 requires head size {INDEX_HEAD_DIM}, got {head_size}")
+        # HiFloat4 index plane: packed 4-bit values plus one float32 scale per
+        # 64 values (72 bytes per 128-wide row, versus 68 bytes for MX-FP4).
+        return AscendMLAAttentionSpec(
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=head_size // 2,
+            dtype=torch.uint8,
+            tokens_per_state=compress_ratio,
+            model_version="deepseek_v41",
+            scale_dim=indexer_c4.scale_dim(head_size, vllm_config),
+            scale_dtype=indexer_c4.scale_dtype(vllm_config),
+        )
     if uses_a5_packed_cache():
         if head_size != INDEX_HEAD_DIM:
             raise ValueError(f"A5 DeepSeek V4.1 requires head size {INDEX_HEAD_DIM}, got {head_size}")

@@ -53,6 +53,7 @@ from vllm_ascend.attention.utils import (
 )
 from vllm_ascend.core.kv_cache_dtype_handlers import INT8_SWA_BF16
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.device import indexer_c4
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.deepseek_v41.cache_config import (
     DSV41_INT8_CACHE_DTYPE,
@@ -696,6 +697,7 @@ class AscendDSAV41Impl:
         dense_indexer = None
         if (
             prepared_indexer is not None
+            and not indexer_c4.hif4_enabled(getattr(attn.indexer, "vllm_config", None))
             and self._can_use_mqa(prepared_indexer, local_metadata)
             and prepared_indexer.quantize_done is None
             and not self.role.uses_candidate_filter
@@ -747,7 +749,9 @@ class AscendDSAV41Impl:
         context = get_forward_context().no_compile_layers
         source_layer = context[self.index_k_source_prefix]
         source_cache = source_layer.kv_cache
-        if self.role.uses_candidate_filter and getattr(attn.indexer, "packed_cache_ops", None) is not None:
+        # HiF4 has no folded candidate plane; candidate roles fall back to QLI.
+        hif4 = indexer_c4.hif4_enabled(getattr(attn.indexer, "vllm_config", None))
+        if self.role.uses_candidate_filter and not hif4 and getattr(attn.indexer, "packed_cache_ops", None) is not None:
             folded_name = self.index_k_source_prefix + "_folded"
             folded_cache = context[folded_name].kv_cache
             source_cache = (*source_cache, folded_cache)
@@ -792,7 +796,8 @@ class AscendDSAV41Impl:
         assert prepared_indexer is not None
         if prepared_indexer.quantize_done is not None:
             torch.npu.current_stream().wait_event(prepared_indexer.quantize_done)
-        if self._can_use_mqa(prepared_indexer, metadata):
+        hif4 = indexer_c4.hif4_enabled(getattr(attn.indexer, "vllm_config", None))
+        if not hif4 and self._can_use_mqa(prepared_indexer, metadata):
             # Eager prefill and mixed batches use per-query causal bounds,
             # since live queries can lack retained SWA slots. Decode-only
             # batches still use slots to mask graph padding.
@@ -855,8 +860,8 @@ class AscendDSAV41Impl:
             read_metadata,
             quantized_query=prepared_indexer.quantized_query,
             query_scale=prepared_indexer.query_scale,
-            is_candidate_source=self.role.is_candidate_source,
-            uses_candidate_filter=self.role.uses_candidate_filter,
+            is_candidate_source=self.role.is_candidate_source and not hif4,
+            uses_candidate_filter=self.role.uses_candidate_filter and not hif4,
             candidate_topk_blocks=self.topology.candidate_topk_blocks,
             candidate_block_size=self.topology.candidate_block_size,
             candidates=shared.candidates[:num_tokens],
@@ -869,7 +874,7 @@ class AscendDSAV41Impl:
             shared.topk_indices[: selected.shape[0]].fill_(-1)
         elif not getattr(attn, "uses_a5_packed_cache", False):
             shared.topk_indices[: selected.shape[0]].copy_(selected)
-        if self.role.is_candidate_source:
+        if self.role.is_candidate_source and not hif4:
             shared.candidates[: candidates.shape[0]].copy_(candidates)
         return shared.topk_indices[:num_tokens]
 
@@ -1888,7 +1893,11 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                 raise ValueError("A5 shared MLA plans support compression ratios 0/1/2")
             candidate_blocks = int(get_config_value(text_config, "candidate_topk_blocks", 0))
             candidate_width = int(get_config_value(text_config, "candidate_block_size", 0))
-            if candidate_blocks and candidate_blocks * candidate_width - (candidate_width - 1) < index_topk:
+            if (
+                not indexer_c4.hif4_enabled(self.vllm_config)
+                and candidate_blocks
+                and candidate_blocks * candidate_width - (candidate_width - 1) < index_topk
+            ):
                 raise ValueError("A5 shared MLA planning requires candidate coverage >= index_topk")
             req.a5_smla_plans = {}
             # Noncausal/replay masks may differ even at equal Q shapes.
@@ -2110,14 +2119,17 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
     def _build_qli_metadata(self, common, req: AscendDSAV41Metadata, **kwargs) -> None:
         text_config = self.vllm_config.model_config.hf_text_config
         index_topk = int(get_config_value(text_config, "index_topk"))
+        hif4 = indexer_c4.hif4_enabled(self.vllm_config)
         if self._supports_device_ops and req.cache_kind == "index_k":
             residual = req.cmp_residual
 
             if self._uses_a5_packed_cache:
+                indexer_quant_mode = indexer_c4.quant_mode(self.vllm_config)
                 candidate_source = int(get_config_value(text_config, "candidate_source_layer_id", -1))
                 ratios = get_config_value(text_config, "compress_ratios")
                 emits_candidates = (
-                    ratios is not None
+                    not hif4
+                    and ratios is not None
                     and 0 <= candidate_source < len(ratios)
                     and int(ratios[candidate_source]) == req.compress_ratio
                 )
@@ -2152,7 +2164,10 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
                         layout_k="PA_BBND",
                         candidate_topk_blocks=candidate_blocks,
                         candidate_block_size=candidate_block_size,
+                        quant_mode=indexer_quant_mode,
                     )
+                    if self._qli_metadata.numel() != value.numel():
+                        self._qli_metadata.resize_(value.numel())
                     self._qli_metadata.copy_(value)
             else:
 

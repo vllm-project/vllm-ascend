@@ -42,6 +42,7 @@ from vllm.sequence import IntermediateTensors
 import vllm_ascend.envs as envs_ascend
 from vllm_ascend.ascend_config import get_ascend_config, is_mega_moe_supported
 from vllm_ascend.attention.context_parallel.generic_dcp import get_producer_dcp_validator
+from vllm_ascend.device import indexer_c4
 from vllm_ascend.device.device_config import (  # noqa: F401
     AscendDeviceType,
     check_ascend_device_type,
@@ -301,12 +302,17 @@ def use_deepselect_indexer(vllm_config: VllmConfig | None) -> bool:
     """Select the V4.1 MQA backend for index selection and metadata preparation."""
     # C1 candidate plans are local to a worker and are not carried by PP transport.
     # Under CP, local SWA write slots can be absent or mark live queries as padding.
+    # HiF4 index rows are 72 bytes with float32 scales while the DeepSelect MQA
+    # kernels read the 68-byte MX-FP4 row/E8M0 layout, so HiF4 keeps QLI.
+    # TODO: Re-enable DeepSelect for HiF4 once its MQA kernels accept the
+    # 72-byte row and float32 query scales; until then HiF4 uses QLI.
     if (
         vllm_config is None
         or vllm_config.parallel_config.pipeline_parallel_size != 1
         or vllm_config.parallel_config.prefill_context_parallel_size != 1
         or vllm_config.parallel_config.decode_context_parallel_size != 1
         or vllm_config.kernel_config.sparse_indexer_topk_backend != "deep_select"
+        or indexer_c4.hif4_enabled(vllm_config)
     ):
         return False
 

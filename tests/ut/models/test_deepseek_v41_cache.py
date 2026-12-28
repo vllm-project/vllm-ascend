@@ -327,6 +327,20 @@ def test_owner_counts_nested_config_and_source_resolution(config, runtime):
     assert configs["model.layers.2.self_attn.compressor.state_cache"].manager_cls is CircularBufferManager
 
 
+@pytest.mark.parametrize("ratio,expected_bytes", [(2, 32 * 72), (1, 64 * 72)])
+def test_hif4_index_cache_spec_geometry(runtime, ratio, expected_bytes):
+    runtime.attention_config.indexer_kv_dtype = "hif4"
+    spec = make_index_cache_spec(block_size=64, head_size=128, compress_ratio=ratio, vllm_config=runtime)
+
+    assert spec.dtype is torch.uint8
+    assert spec.head_size == 64
+    assert spec.scale_dim == 2
+    assert spec.scale_dtype is torch.float32
+    assert spec.unpadded_page_size_bytes == expected_bytes
+    with pytest.raises(ValueError, match="head size 128"):
+        make_index_cache_spec(block_size=64, head_size=64, compress_ratio=ratio, vllm_config=runtime)
+
+
 @pytest.mark.parametrize("packed_groups", [False, True])
 def test_swa_only_reduced_backbone_uses_independent_slots(config, runtime, packed_groups):
     config.num_hidden_layers = 2
@@ -475,12 +489,15 @@ def test_candidate_source_folded_index_cache_is_in_same_physical_slot(runtime):
 
 
 @pytest.mark.parametrize("block_size", [32, 64, 128])
-@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("indexer_format", ["int8", "mxfp4", "hif4"])
 @pytest.mark.parametrize("kv_transfer", [False, True])
-def test_mrv2_unified_pool_preserves_slot_layout(runtime, monkeypatch, block_size, packed, kv_transfer):
+def test_mrv2_unified_pool_preserves_slot_layout(runtime, monkeypatch, block_size, indexer_format, kv_transfer):
     from vllm_ascend.worker.v2 import attn_utils
 
+    packed = indexer_format != "int8"
     runtime.cache_config.block_size = block_size
+    if packed:
+        runtime.attention_config.indexer_kv_dtype = indexer_format
     configs = collect_layer_configs(runtime)
     runtime.kv_transfer_config = object() if kv_transfer else None
     if packed:
@@ -497,16 +514,25 @@ def test_mrv2_unified_pool_preserves_slot_layout(runtime, monkeypatch, block_siz
                 )
             elif issubclass(lc.manager_cls, FullAttentionManager) and isinstance(spec, AscendMLAAttentionSpec):
                 configs[name] = FullAttentionManager.layer_config(
-                    make_index_cache_spec(block_size=spec.block_size, head_size=128, compress_ratio=2)
+                    make_index_cache_spec(
+                        block_size=spec.block_size,
+                        head_size=128,
+                        compress_ratio=spec.tokens_per_state,
+                        vllm_config=runtime,
+                    )
                     if spec.scale_dim
-                    else make_mla_cache_spec(block_size=spec.block_size, head_size=512, compress_ratio=2)
+                    else make_mla_cache_spec(
+                        block_size=spec.block_size, head_size=512, compress_ratio=spec.tokens_per_state
+                    )
                 )
     folded = "model.layers.20.self_attn.indexer.k_cache_folded"
     index = folded.removesuffix("_folded")
     long_kv = folded.removesuffix(".indexer.k_cache_folded") + ".long_kv_cache"
-    configs[folded] = FullAttentionManager.layer_config(
-        make_folded_index_cache_spec(block_size=runtime.cache_config.block_size)
-    )
+    has_folded = indexer_format != "hif4"
+    if has_folded:
+        configs[folded] = FullAttentionManager.layer_config(
+            make_folded_index_cache_spec(block_size=runtime.cache_config.block_size)
+        )
     groups = group_layer_configs(configs)
     planned = place_deepseek_v41_cache(runtime, groups, num_blocks=2)
     layer_configs = _layer_configs_from_groups(planned.kv_cache_groups)
@@ -550,17 +576,23 @@ def test_mrv2_unified_pool_preserves_slot_layout(runtime, monkeypatch, block_siz
         assert first.untyped_storage().data_ptr() == backing.untyped_storage().data_ptr()
         assert first.data_ptr() - backing.data_ptr() == placements[name].offset
     views = {name: layer.kv_cache for name, layer in layers.items()}
-    assert views[folded].stride(0) * views[folded].element_size() == placements[folded].block_stride
-    views[folded][1].fill_(7)
+    if has_folded:
+        assert views[folded].stride(0) * views[folded].element_size() == placements[folded].block_stride
+        views[folded][1].fill_(7)
     assert torch.count_nonzero(views[long_kv]) == 0
     assert all(torch.count_nonzero(part) == 0 for part in views[index])
     expected = torch.zeros_like(backing)
-    start = placements[folded].offset + placements[folded].block_stride
-    expected[start : start + layer_specs[folded].unpadded_page_size_bytes].fill_(7)
-    torch.testing.assert_close(backing, expected)
+    if has_folded:
+        start = placements[folded].offset + placements[folded].block_stride
+        expected[start : start + layer_specs[folded].unpadded_page_size_bytes].fill_(7)
+        torch.testing.assert_close(backing, expected)
     data, scales = views[index]
     assert data.dtype == (torch.uint8 if packed else torch.int8)
-    assert scales.dtype == (torch.uint8 if packed else torch.float16)
+    assert scales.dtype == (torch.float32 if indexer_format == "hif4" else torch.uint8 if packed else torch.float16)
+    if indexer_format == "hif4":
+        assert scales.shape[-1] == 2
+        assert scales.stride(0) * scales.element_size() == placements[index].block_stride
+        assert scales.data_ptr() - data.data_ptr() == layer_specs[index].num_states * 64
     data[0].fill_(3)
     scales[0].fill_(5)
     index_start = placements[index].offset

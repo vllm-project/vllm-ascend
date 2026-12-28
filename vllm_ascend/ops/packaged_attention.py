@@ -34,12 +34,18 @@ def _get_cann_qli_ops():
     return cann_ops.quant_lightning_indexer, cann_ops.quant_lightning_indexer_metadata
 
 
+# Keep the HiF4 indexer mode local so operator dispatch does not import the
+# device package; it must match ``vllm_ascend.device.indexer_c4.HIF4_QUANT_MODE``.
+_HIF4_QUANT_MODE = 6
+
+
 torch.library.define(
     "vllm_ascend::quant_lightning_indexer_metadata",
     "(Tensor? cu_seqlens_q=None, Tensor? cu_seqlens_k=None, Tensor? seqused_q=None, Tensor? seqused_k=None, "
     "Tensor? cmp_residual_k=None, *, int? batch_size=None, int max_seqlen_q=-1, int max_seqlen_k=-1, int "
     "num_heads_q, int num_heads_k, int head_dim, int topk, int mask_mode=0, int cmp_ratio=1, str "
-    'layout_q="TND", str layout_k="TND", int candidate_topk_blocks=-1, int candidate_block_size=-1) -> Tensor',
+    'layout_q="TND", str layout_k="TND", int candidate_topk_blocks=-1, int candidate_block_size=-1, int '
+    "quant_mode=5) -> Tensor",
 )
 
 
@@ -75,6 +81,7 @@ def _quant_lightning_indexer_metadata_fake(
     layout_k="TND",
     candidate_topk_blocks=-1,
     candidate_block_size=-1,
+    quant_mode=5,
 ):
     if layout_q != "TND" or layout_k not in ("PA_BBND", "TND"):
         raise ValueError("layout_q must be TND and layout_k must be PA_BBND or TND")
@@ -133,7 +140,6 @@ def _quant_lightning_indexer_fake(
     return (sparse_indices, sparse_values, candidate_block_indices, candidate_block_length)
 
 
-@torch.library.impl("vllm_ascend::quant_lightning_indexer", "PrivateUse1")
 def _quant_lightning_indexer_impl(
     q,
     k,
@@ -163,13 +169,17 @@ def _quant_lightning_indexer_impl(
     """Run QLI through the Torch NPU dispatcher."""
     compute, _ = _get_cann_qli_ops()
 
-    # The CANN QLI API expects E8M0 scales as typed tensors.
+    # The CANN QLI API expects E8M0 scales as typed tensors; HiF4 mode 6
+    # instead carries float32 scales, which must pass through unchanged.
+    if quant_mode != _HIF4_QUANT_MODE:
+        descale_q = descale_q.view(torch.float8_e8m0fnu)
+        descale_k = descale_k.view(torch.float8_e8m0fnu)
     return compute(
         q,
         k,
         w,
-        descale_q.view(torch.float8_e8m0fnu),
-        descale_k.view(torch.float8_e8m0fnu),
+        descale_q,
+        descale_k,
         cu_seqlens_q=cu_seqlens_q,
         cu_seqlens_k=cu_seqlens_k,
         seqused_q=seqused_q,
@@ -189,6 +199,9 @@ def _quant_lightning_indexer_impl(
         candidate_topk_blocks=candidate_topk_blocks,
         candidate_block_size=candidate_block_size,
     )
+
+
+torch.library.impl("vllm_ascend::quant_lightning_indexer", "PrivateUse1", _quant_lightning_indexer_impl)
 
 
 @torch.library.impl("vllm_ascend::quant_lightning_indexer_metadata", "CompositeExplicitAutograd")
@@ -212,6 +225,7 @@ def _quant_lightning_indexer_metadata_impl(
     layout_k="TND",
     candidate_topk_blocks=-1,
     candidate_block_size=-1,
+    quant_mode=5,
 ):
     _, build_metadata = _get_cann_qli_ops()
 
@@ -228,7 +242,7 @@ def _quant_lightning_indexer_metadata_impl(
         num_heads_k=num_heads_k,
         head_dim=head_dim,
         topk=topk,
-        quant_mode=5,  # CANN MXFP4 mode
+        quant_mode=quant_mode,
         mask_mode=mask_mode,
         cmp_ratio=cmp_ratio,
         layout_q=layout_q,

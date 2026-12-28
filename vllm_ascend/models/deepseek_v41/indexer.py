@@ -10,6 +10,7 @@ from typing import cast
 import torch
 import torch_npu
 from torch import nn
+from vllm.logger import logger
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
@@ -20,6 +21,7 @@ from vllm_ascend.attention.dsa_v41 import (
     DeepseekV41IndexerBackend,
     scatter_cache_sk,
 )
+from vllm_ascend.device import indexer_c4
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.deepseek_v41.cache_config import (
     make_folded_index_cache_spec,
@@ -49,6 +51,21 @@ _audited = set()
 _observed = set()
 
 
+def _flat_slots(coordinates: torch.Tensor, cache: torch.Tensor) -> torch.Tensor:
+    """Flatten builder ``(page, offset)`` pairs to index-cache row ids.
+
+    The V4.1 index cache is two-dimensional in ``(page, offset)``; flattening
+    with the physical page width matches the addressing that the packed cache
+    writers use and lets ``indexer_c4.scatter_rows`` index both cache planes.
+    Flat row ids pass through unchanged, and negative coordinates stay negative
+    so the scatter redirects them as padding.
+    """
+    if coordinates.ndim == 1:
+        return coordinates.to(torch.int64)
+    coords = coordinates.reshape(-1, 2).to(torch.int64)
+    return coords[:, 0] * cache.shape[1] + coords[:, 1]
+
+
 class DeepseekV41Indexer(nn.Module):
     """Small side attention that selects compressed KV positions.
 
@@ -70,7 +87,11 @@ class DeepseekV41Indexer(nn.Module):
     ):
         super().__init__()
         self.owns_k = owns_k
+        self.vllm_config = vllm_config
         self.packed_cache_ops = DeviceOperator.get_dsv41_packed_cache_ops()
+        hif4 = indexer_c4.hif4_enabled(vllm_config)
+        if hif4 and self.packed_cache_ops is None:
+            raise ValueError("HiF4 DeepSeek V4.1 indexer cache requires the packed cache operator set")
         self.compress_ratio = compress_ratio
         self.mqa_context = vllm_config.model_config.max_model_len
         self.n_heads = int(config.index_n_heads)
@@ -102,8 +123,11 @@ class DeepseekV41Indexer(nn.Module):
         self.fused_prologue_qw = None
         shape = (config.hidden_size, config.q_lora_rank, self.n_heads, self.width, self.rope_width)
         # The QW kernel is specialized for this Flash shape. Other shapes use the standard indexer projections.
+        # HiF4 needs float32 query scales from indexer_c4, which the fused QW kernel does not produce yet.
+        # TODO: Support HiF4 query scales in the fused QW kernel to enable it here.
         if (
-            self.packed_cache_ops is not None
+            not hif4
+            and self.packed_cache_ops is not None
             and shape == _QW_FLASH_SHAPE
             and self.weights_proj.weight.dtype == torch.bfloat16
             and main_q_projection.can_share_mxfp8_input(self.wq_b, group_size=32)
@@ -127,6 +151,7 @@ class DeepseekV41Indexer(nn.Module):
                         block_size=vllm_config.cache_config.block_size,
                         head_size=self.width,
                         compress_ratio=compress_ratio,
+                        vllm_config=vllm_config,
                     )
                 ),
                 DeepseekV41IndexerBackend,
@@ -140,7 +165,7 @@ class DeepseekV41Indexer(nn.Module):
                     ),
                     DeepseekV41FoldedIndexBackend,
                 )
-                if is_candidate_source and uses_a5_packed_cache()
+                if not hif4 and is_candidate_source and uses_a5_packed_cache()
                 else None
             )
 
@@ -170,6 +195,23 @@ class DeepseekV41Indexer(nn.Module):
         DeviceOperator.apply_partial_rotary_inplace(key, cos, sin, start=self.width - self.rope_width, end=self.width)
         key = key.squeeze(1)
         k_cache, scale_cache = self.k_cache.kv_cache
+        # Unit tests may build the module with ``__new__`` and skip
+        # ``vllm_config``; fall back to the active configuration then.
+        vllm_config = getattr(self, "vllm_config", None)
+        if indexer_c4.hif4_enabled(vllm_config):
+            values, scales = indexer_c4.quantize(key, vllm_config)
+            indexer_c4.scatter_rows(
+                k_cache,
+                scale_cache,
+                _flat_slots(slots, k_cache),
+                values,
+                scales,
+            )
+            if getattr(self, "k_cache_folded", None) is not None:
+                # The folded view is an MX-FP4 plane with no HiF4 layout;
+                # candidate filtering is disabled for HiF4, so this should not exist.
+                logger.warning_once("HiF4 indexer cache: folded candidate-source plane skipped")
+            return
         if self.packed_cache_ops is not None:
             folded = None
             if self.k_cache_folded is not None:
@@ -256,6 +298,9 @@ class DeepseekV41Indexer(nn.Module):
         return self._output(self.weights_proj, hidden_states).float() * self.weights_scale
 
     def quantize_query(self, query):
+        vllm_config = getattr(self, "vllm_config", None)
+        if indexer_c4.hif4_enabled(vllm_config):
+            return indexer_c4.quantize(query, vllm_config)
         if self.packed_cache_ops is not None:
             return quantize_mxfp4_indexer(query)
         return quantize_indexer_query(query)
@@ -331,6 +376,7 @@ class DeepseekV41Indexer(nn.Module):
                 indices_output=indices_output,
                 quantized_query=quantized_query,
                 query_scale=query_scale,
+                vllm_config=getattr(self, "vllm_config", None),
             )
 
         if quantized_query is None:
