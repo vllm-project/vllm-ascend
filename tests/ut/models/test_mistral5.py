@@ -183,7 +183,7 @@ class TestMistral5Nano(unittest.TestCase):
         torch.testing.assert_close(output, F.silu(torch.cat(expected)))
         torch.testing.assert_close(history, torch.stack([seq[:, -3:] for seq in inputs]))
 
-    def test_gdp_prefill_pads_kernel_values_only(self):
+    def test_gdp_prefill_uses_native_value_width_on_950(self):
         attention = self._import_nano("attention")
         layer = SimpleNamespace(num_householder=3)
         q = torch.randn(2, 1, 128)

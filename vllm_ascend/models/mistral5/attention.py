@@ -41,7 +41,7 @@ class NanoGDP(MistralGDPAttention):
 
     def _prefill(self, q, k, v, decay, beta, initial_state, step_offsets, step_chunks):
         q, k, v, decay, beta = _expand_householder_updates(q, k, v, decay, beta)
-        # Ascend 950 keeps V=64 through the recurrence and pads only the output kernel inputs.
+        # Keep the padded GDP path on platforms without validated native V=64 support.
         value_dim = v.size(-1)
         if value_dim == 64 and k.size(-1) == 128 and not is_950():
             v = torch.nn.functional.pad(v, (0, 64))
