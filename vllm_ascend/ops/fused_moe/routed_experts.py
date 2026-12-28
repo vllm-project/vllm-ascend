@@ -172,16 +172,18 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
                     )
             return
 
-        enable_fused_mc2 = get_ascend_config().enable_fused_mc2
         force_nz = split_experts = False
-        if enable_fused_mc2:
+        if get_ascend_config().enable_fused_mc2:
             config = get_current_vllm_config()
             if not use_cann_megamoe(config):
                 force_nz = True
             elif not get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_STACKED_BF16):
                 split_experts = True
-            elif get_mrv2_draft_routing_config() is None and config.model_config.runner_type != "draft":
-                # A5 targets use [E, 2I, H] and [E, H, I] directly. Drafts keep ordinary MoE packing.
+            elif get_mrv2_draft_routing_config() is not None or config.model_config.runner_type == "draft":
+                # TODO: Same-checkpoint reload can expose the target config here.
+                # Remember the draft role until reload restores the draft routing context.
+                layer._ascend_ordinary_draft = True
+            elif not getattr(layer, "_ascend_ordinary_draft", False):
                 self._validate_stacked_bf16_megamoe(layer)
                 return
 
@@ -191,7 +193,7 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         for name in ("w13_weight", "w2_weight"):
             weight = getattr(layer, name)
             transposed = transpose_expert_weight_last_two_dims(self._maybe_pad_weight(weight.data))
-            if weight.shape != transposed.shape and (enable_fused_mc2 or _should_trans_nz(transposed)):
+            if weight.shape != transposed.shape and (force_nz or split_experts or _should_trans_nz(transposed)):
                 # NZ packing reads the NPU storage's base shape. Reusing the
                 # pre-transpose storage here would pack a rectangular matrix
                 # with its old dimensions.

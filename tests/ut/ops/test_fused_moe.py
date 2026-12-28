@@ -569,11 +569,12 @@ def test_a5_unquantized_megamoe_weight_layout(monkeypatch, role):
     layer.w13_weight = nn.Parameter(torch.randn(2, 6, 4, dtype=dtype), requires_grad=False)
     layer.w2_weight = nn.Parameter(torch.randn(2, 4, 3, dtype=dtype), requires_grad=False)
     originals = method.get_mlp_weights(layer)
-    checkpoint = [weight.detach() for weight in originals]
+    original_ptrs = [weight.data_ptr() for weight in originals]
     config = SimpleNamespace(model_config=SimpleNamespace(runner_type="draft" if role == "draft" else "generate"))
     monkeypatch.setattr(routed_experts_module, "get_current_vllm_config", lambda: config)
     monkeypatch.setattr(routed_experts_module, "get_ascend_config", lambda: SimpleNamespace(enable_fused_mc2=1))
     monkeypatch.setattr(routed_experts_module, "use_cann_megamoe", lambda _: role != "dfc")
+    monkeypatch.setattr(routed_experts_module, "_should_trans_nz", lambda _: False)
     format_cast = MagicMock(side_effect=lambda weight, fmt: weight)
     monkeypatch.setattr(routed_experts_module.torch_npu, "npu_format_cast", format_cast)
     monkeypatch.setattr(
@@ -589,15 +590,27 @@ def test_a5_unquantized_megamoe_weight_layout(monkeypatch, role):
             method.process_weights_after_loading(layer)
         return
 
-    expected = [w.clone() for w in checkpoint]
+    expected = [weight.detach().clone() for weight in originals]
     with afc.mrv2_draft_routing_context(config) if role == "v2_draft" else nullcontext():
+        method.process_weights_after_loading(layer)
+
+    if role == "v2_draft":
+        # A same-checkpoint reload supplies fresh weights without the draft context.
+        for weight, source in zip(method.get_mlp_weights(layer), expected):
+            torch.testing.assert_close(weight, source.transpose(1, 2))
+            source.add_(1)
+            weight.data = weight.data.view_as(source)
+            weight.data.copy_(source)
         method.process_weights_after_loading(layer)
 
     assert format_cast.call_count == (2 if role == "dfc" else 0)
     if role != "target":
-        for actual, source in zip(method.get_mlp_weights(layer), checkpoint):
-            assert actual.data_ptr() != source.data_ptr()
-            torch.testing.assert_close(actual, source.transpose(1, 2))
+        for actual, ptr, reference in zip(method.get_mlp_weights(layer), original_ptrs, expected):
+            torch.testing.assert_close(actual, reference.transpose(1, 2))
+            if role == "dfc":
+                assert actual.data_ptr() != ptr
+            else:
+                assert actual.data_ptr() == ptr
         return
 
     monkeypatch.setattr(routed_experts_module, "_EXTRA_CTX", SimpleNamespace(use_mega_moe=True))
