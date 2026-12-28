@@ -4,9 +4,12 @@
 """Focused tests for the Ascend Engram configuration and storage path."""
 
 import ctypes
+import errno
 import gc
 import json
 import logging
+import os
+import socket
 import threading
 import weakref
 from concurrent.futures import ThreadPoolExecutor
@@ -1174,3 +1177,279 @@ def test_update_payload_must_be_the_full_table(monkeypatch):
 
     with pytest.raises(ValueError, match="must be the full table"):
         table._weight_loader(table.weight, shard)
+
+
+def test_map_memfd_2m_aligned_prefault_and_cleanup():
+    if not hasattr(os, "memfd_create"):
+        pytest.skip("os.memfd_create unavailable on this platform")
+    map_size = 2 * npu._THP_2M
+    fd = os.memfd_create("engram_ut_align", 0)
+    addr = 0
+    mapped = 0
+    try:
+        os.ftruncate(fd, map_size)
+        addr, mapped = npu._map_memfd_2m_aligned(fd, map_size)
+        assert mapped == map_size
+        assert addr % npu._THP_2M == 0
+
+        npu._prefault_parallel(addr, mapped, workers=2)
+        buf = (ctypes.c_uint8 * mapped).from_address(addr)
+        # Leader pre-fault writes zeros without corrupting the kernel-zeroed pages.
+        assert buf[0] == 0 and buf[npu._THP_2M] == 0
+        buf[0] = 0x5A
+        buf[npu._THP_2M] = 0xA5
+        assert buf[0] == 0x5A and buf[npu._THP_2M] == 0xA5
+        del buf
+
+        if os.path.exists("/proc/self/maps"):
+            # Slack VMAs before and after the aligned mapping must be unmapped.
+            expected_range = f"{addr:x}-{addr + mapped:x}"
+            with open("/proc/self/maps", encoding="utf-8") as maps_file:
+                maps_text = maps_file.read()
+            assert expected_range in maps_text
+    finally:
+        if addr:
+            assert npu._libc_mmap().munmap(ctypes.c_void_p(addr), mapped) == 0
+        os.close(fd)
+
+
+def test_scm_rights_send_recv_fd_shares_memfd_pages():
+    if not (hasattr(os, "memfd_create") and hasattr(socket, "SCM_RIGHTS")):
+        pytest.skip("memfd_create or SCM_RIGHTS unavailable on this platform")
+    sock_a, sock_b = socket.socketpair()
+    fd_a = os.memfd_create("engram_ut_scm", 0)
+    fd_b: int | None = None
+    addr_a = mapped_a = addr_b = mapped_b = 0
+    try:
+        os.ftruncate(fd_a, 4096)
+        npu._send_fd(sock_a, fd_a)
+        fd_b = npu._recv_fd(sock_b)
+        assert fd_b != fd_a
+
+        addr_a, mapped_a = npu._map_memfd_2m_aligned(fd_a, 4096)
+        addr_b, mapped_b = npu._map_memfd_2m_aligned(fd_b, 4096)
+        assert addr_a % npu._THP_2M == 0 and addr_b % npu._THP_2M == 0
+
+        view_a = (ctypes.c_uint8 * 64).from_address(addr_a)
+        view_b = (ctypes.c_uint8 * 64).from_address(addr_b)
+        for i in range(64):
+            view_a[i] = (i * 7 + 3) & 0xFF
+        assert bytes(view_b) == bytes(view_a)
+        del view_a, view_b
+    finally:
+        sock_a.close()
+        sock_b.close()
+        if addr_a:
+            npu._libc_mmap().munmap(ctypes.c_void_p(addr_a), mapped_a)
+        if addr_b:
+            npu._libc_mmap().munmap(ctypes.c_void_p(addr_b), mapped_b)
+        os.close(fd_a)
+        if fd_b is not None:
+            os.close(fd_b)
+
+
+def _run_two_rank_shared_uva(monkeypatch, shape, dtype):
+    """Run leader and follower ``SharedUvaBuffer`` construction across two threads."""
+    name_ready = threading.Event()
+    attached = threading.Barrier(2)
+    payloads: list[str] = []
+    monkeypatch.setattr(npu, "_host_library", lambda: _fake_host_library(1 << 40))
+    monkeypatch.setattr(npu.DeviceOperator, "host_register_flags", lambda: 0)
+    monkeypatch.setattr(npu.dist, "get_global_rank", lambda group, rank: rank)
+    monkeypatch.setattr(npu.dist, "barrier", lambda group: attached.wait(timeout=10))
+    monkeypatch.setattr(npu.dist, "all_gather_object", lambda errors, error, group: None)
+
+    def broadcast(payload, src, group):
+        assert src == 0
+        if payload[0] is None:
+            assert name_ready.wait(timeout=10)
+            payload[0] = payloads[0]
+        else:
+            payloads.append(payload[0])
+            name_ready.set()
+
+    monkeypatch.setattr(npu.dist, "broadcast_object_list", broadcast)
+
+    def create(rank):
+        group = SimpleNamespace(cpu_group=None, rank_in_group=rank, world_size=2)
+        return npu.SharedUvaBuffer(shape, dtype, "cpu", group, "_codes_uva", torch.nn.Module(), checkpoint_layer_id=1)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        leader, follower = list(pool.map(create, (0, 1)))
+    return leader, follower, payloads
+
+
+def test_shared_uva_memfd_multi_rank_alignment_and_cleanup(monkeypatch):
+    if not (hasattr(os, "memfd_create") and hasattr(socket, "SCM_RIGHTS")):
+        pytest.skip("memfd_create or SCM_RIGHTS unavailable on this platform")
+    # 4 MiB exceeds the 2 MiB THP threshold and exercises memfd + SCM_RIGHTS.
+    leader, follower, payloads = _run_two_rank_shared_uva(monkeypatch, (16384, 256), torch.int8)
+    try:
+        assert len(payloads) == 1 and payloads[0].startswith(npu._MEMFD_PAYLOAD_PREFIX)
+        sock_id = payloads[0].removeprefix(npu._MEMFD_PAYLOAD_PREFIX)
+        assert not os.path.exists(npu._memfd_socket_path(sock_id))
+        assert leader.shm is None and follower.shm is None
+        assert leader._memfd is not None and follower._memfd is not None
+        assert leader.pointer.value % npu._THP_2M == 0
+        assert follower.pointer.value % npu._THP_2M == 0
+
+        leader.tensor[0].fill_(42)
+        leader.tensor[-1].fill_(-19)
+        assert torch.equal(follower.tensor[0], leader.tensor[0])
+        assert torch.equal(follower.tensor[-1], leader.tensor[-1])
+    finally:
+        leader.close()
+        leader.close()
+        follower.close()
+        follower.close()
+    assert leader._memfd is None and leader._mmap_addr == 0
+    assert follower._memfd is None and follower._mmap_addr == 0
+
+
+def test_shared_uva_memfd_fallback_and_unregister_retry(monkeypatch):
+    if not hasattr(os, "memfd_create"):
+        pytest.skip("os.memfd_create unavailable on this platform")
+    # Fallback to SharedMemory when memfd_create raises OSError.
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(npu.os, "memfd_create", Mock(side_effect=OSError(errno.ENOSYS, "memfd disabled")))
+        leader, follower, payloads = _run_two_rank_shared_uva(mp, (8192, 256), torch.int8)
+        try:
+            assert len(payloads) == 1 and not payloads[0].startswith(npu._MEMFD_PAYLOAD_PREFIX)
+            assert leader.shm is not None and follower.shm is not None
+            assert leader._memfd is None and follower._memfd is None
+            leader.tensor[0].fill_(13)
+            assert torch.equal(follower.tensor[0], leader.tensor[0])
+            with pytest.raises(FileNotFoundError):
+                SharedMemory(name=payloads[0])
+        finally:
+            leader.close()
+            follower.close()
+
+    # Failed aclrtHostUnregister during memfd rollback retains the mapping for retry.
+    lib = _fake_host_library(0)
+    lib.aclrtHostGetDevicePointer = Mock(return_value=1)
+    lib.aclrtHostUnregister = Mock(side_effect=[1, 0])
+    monkeypatch.setattr(npu, "_host_library", lambda: lib)
+    monkeypatch.setattr(npu.DeviceOperator, "host_register_flags", lambda: 0)
+    monkeypatch.setattr(npu.dist, "get_global_rank", lambda group, rank: rank)
+    payload_seen: list[str] = []
+    monkeypatch.setattr(npu.dist, "broadcast_object_list", lambda payload, **kw: payload_seen.append(payload[0]))
+    monkeypatch.setattr(npu.dist, "barrier", lambda **kw: None)
+    monkeypatch.setattr(npu.dist, "all_gather_object", lambda errors, error, **kw: errors.__setitem__(0, error))
+    group = SimpleNamespace(cpu_group=None, rank_in_group=0, world_size=2)
+    with pytest.raises(npu.HostUvaBufferCleanupError, match="cleanup failed") as caught:
+        npu.SharedUvaBuffer((8192, 256), torch.int8, "cpu", group, "_codes_uva", torch.nn.Module())
+    owner = caught.value.host_buffer
+    assert payload_seen and payload_seen[0].startswith(npu._MEMFD_PAYLOAD_PREFIX)
+    sock_path = npu._memfd_socket_path(payload_seen[0].removeprefix(npu._MEMFD_PAYLOAD_PREFIX))
+    assert not os.path.exists(sock_path)
+    assert owner.pointer.value and owner._memfd is not None and owner._mmap_addr != 0
+    owner.close()
+    assert not owner.pointer.value and owner._memfd is None and owner._mmap_addr == 0
+    assert lib.aclrtHostUnregister.call_count == 2
+
+
+def _make_mxfp8_cpu_table(start: int, end: int, rows: int, dim: int = 64, *, contiguous: bool = True):
+    table = object.__new__(embedding_mod.AscendParallelEngramEmbedding)
+    torch.nn.Module.__init__(table)
+    table._shared_group = None
+    table._offload_pool = None
+    table.storage_start_idx, table.storage_end_idx = start, end
+    table.vocab_start_idx, table.vocab_end_idx = start, end
+    table.block_size, table.dim = 32, dim
+    if contiguous:
+        weight = torch.zeros((rows, dim), dtype=torch.float8_e4m3fn)
+        scales = torch.zeros((rows, dim // 32), dtype=torch.uint8)
+    else:
+        weight = torch.zeros((rows * 2, dim), dtype=torch.float8_e4m3fn)[::2]
+        scales = torch.zeros((rows * 2, dim // 32), dtype=torch.uint8)[::2]
+    table.weight = torch.nn.Parameter(weight, requires_grad=False)
+    table.weight_scale_inv = torch.nn.Parameter(scales, requires_grad=False)
+    return table
+
+
+@pytest.mark.parametrize(
+    ("layout", "start", "end", "dst_rows", "split_shards"),
+    [
+        ("full", 0, 32, 32, False),
+        ("slice", 5, 29, 24, False),
+        ("edp_padded", 20, 48, 28, False),
+        ("split_shards", 7, 25, 18, True),
+    ],
+)
+def test_mxfp8_parallel_pread_matches_safe_open(tmp_path, monkeypatch, layout, start, end, dst_rows, split_shards):
+    key = "layers.1.engram.embed.weight"
+    scale_key = "layers.1.engram.embed.scale"
+    codes = torch.linspace(-40, 40, 32 * 64).reshape(32, 64).to(torch.float8_e4m3fn)
+    scale_bits = (torch.arange(32 * 2).reshape(32, 2) % 23 + 115).to(torch.uint8)
+    scales = scale_bits.view(torch.float8_e8m0fnu)
+    if split_shards:
+        save_file({key: codes}, tmp_path / "weights.safetensors")
+        save_file({scale_key: scales}, tmp_path / "scales.safetensors")
+        weight_map = {key: "weights.safetensors", scale_key: "scales.safetensors"}
+    else:
+        save_file({key: codes, scale_key: scales}, tmp_path / "model.safetensors")
+        weight_map = {key: "model.safetensors", scale_key: "model.safetensors"}
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
+
+    table_fast = _make_mxfp8_cpu_table(start, end, dst_rows)
+    table_ref = _make_mxfp8_cpu_table(start, end, dst_rows)
+
+    # Use a small stripe size so the parallel ThreadPoolExecutor path executes multiple stripes.
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(embedding_mod, "_PREAD_STRIPE_BYTES", 256)
+        mp.setattr(embedding_mod, "safe_open", Mock(side_effect=AssertionError("expected parallel pread path")))
+        table_fast._load_into_storage(tmp_path, key, chunk_rows=7)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(embedding_mod, "_libc_pread", lambda: None)
+        table_ref._load_into_storage(tmp_path, key, chunk_rows=7)
+
+    assert torch.equal(table_fast.weight.view(torch.uint8), table_ref.weight.view(torch.uint8))
+    assert torch.equal(table_fast.weight_scale_inv, table_ref.weight_scale_inv)
+
+
+@pytest.mark.parametrize("case", ["libc_unavailable", "pread_oserror", "wrong_scale_dtype", "non_contiguous"])
+def test_mxfp8_parallel_pread_fallbacks(tmp_path, monkeypatch, case):
+    key = "layers.1.engram.embed.weight"
+    scale_key = "layers.1.engram.embed.scale"
+    codes = torch.linspace(-16, 16, 16 * 64).reshape(16, 64).to(torch.float8_e4m3fn)
+    scale_bits = (torch.arange(16 * 2).reshape(16, 2) % 11 + 120).to(torch.uint8)
+    scale_tensor = (
+        torch.ones((16, 2), dtype=torch.float32)
+        if case == "wrong_scale_dtype"
+        else scale_bits.view(torch.float8_e8m0fnu)
+    )
+    save_file({key: codes, scale_key: scale_tensor}, tmp_path / "model.safetensors")
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {key: "model.safetensors", scale_key: "model.safetensors"}})
+    )
+
+    table = _make_mxfp8_cpu_table(2, 14, 12, contiguous=(case != "non_contiguous"))
+    if case == "libc_unavailable":
+        monkeypatch.setattr(embedding_mod, "_libc_pread", lambda: None)
+    elif case == "pread_oserror":
+
+        def failing_pread(*_args):
+            ctypes.set_errno(errno.EIO)
+            return -1
+
+        monkeypatch.setattr(embedding_mod, "_libc_pread", lambda: SimpleNamespace(pread=failing_pread))
+
+    if case == "wrong_scale_dtype":
+        with pytest.raises(ValueError, match="MXFP8 requires E8M0 scales"):
+            table._load_into_storage(tmp_path, key, chunk_rows=5)
+        return
+
+    table._load_into_storage(tmp_path, key, chunk_rows=5)
+    assert torch.equal(table.weight.view(torch.uint8), codes[2:14].view(torch.uint8))
+    assert torch.equal(table.weight_scale_inv, scale_bits[2:14])
+
+
+def test_mxfp8_parallel_pread_rejects_malformed_header(tmp_path):
+    key = "layers.1.engram.embed.weight"
+    scale_key = "layers.1.engram.embed.scale"
+    (tmp_path / "broken.safetensors").write_bytes(b"\x04\x00\x00\x00\x00\x00\x00\x00{bad")
+    index = {key: "broken.safetensors", scale_key: "broken.safetensors"}
+    table = _make_mxfp8_cpu_table(0, 4, 4)
+    assert table._load_mxfp8_parallel_pread(tmp_path, index, key, scale_key, 0, 4) is False
