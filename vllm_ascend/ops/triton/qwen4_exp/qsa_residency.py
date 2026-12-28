@@ -48,7 +48,7 @@ def _plan_groups(
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0)
-    req = tl.load(req_ids_ptr + row * req_stride).to(tl.int32)
+    req = tl.load(req_ids_ptr + row * req_stride)
     col = tl.arange(0, BLOCK)
     entries = tl.load(compact_ptr + row * row_stride + col * col_stride, col < TOPK + RATIO - 1, -1)
     # LI-v2 appends up to three logical token indices after its complete groups.
@@ -62,7 +62,7 @@ def _plan_groups(
         tl.store(plan_ptr + owner - 1, group, valid)
         # Elect one writer per group across all MTP rows. The last such writer
         # for a page also restores its static V scales exactly once.
-        base = owners_ptr + req * width * (GROUPS + 1)
+        base = owners_ptr + req.to(tl.int32) * width * (GROUPS + 1)
         safe_group = tl.where(valid, group, 0)
         tl.atomic_max(base + safe_group, owner, mask=valid)
         tl.atomic_max(base + width * GROUPS + safe_group // GROUPS, owner, mask=valid)
@@ -80,6 +80,8 @@ def _refill_groups(
     plan_ptr,
     counts_ptr,
     copied_ptr,
+    failed_requests_ptr,
+    failed_ptr,
     host_stride,
     device_stride,
     host_table_stride,
@@ -110,7 +112,7 @@ def _refill_groups(
             page = group // GROUPS
             src = tl.load(host_pages_ptr + req * host_table_stride + start + page)
             dst = tl.load(device_pages_ptr + req * device_table_stride + start + page)
-            if (src >= 0) & (src < host_capacity) & (dst >= 0) & (dst < device_capacity):
+            if (src > 0) & (src < host_capacity) & (dst > 0) & (dst < device_capacity):
                 # The HMA page stride can exceed the layer's byte count.
                 # Widen before multiplication even when the page IDs fit int32.
                 source = host_ptr + src.to(tl.int64) * host_stride
@@ -129,6 +131,11 @@ def _refill_groups(
                 # A selected group is required, even if its page table has
                 # -1. Count once per request/group after MTP deduplication.
                 missing += 1
+    if missing > 0:
+        # One writer may represent several MTP queries. Invalidate their
+        # shared request, including its implicit tail, and latch the step.
+        tl.atomic_max(failed_requests_ptr + req, 1)
+        tl.atomic_max(failed_ptr, 1)
     index = row * PARALLEL + lane
     tl.store(copied_ptr + index, copied)
     tl.store(copied_ptr + tl.num_programs(1) * PARALLEL + index, missing)
@@ -233,12 +240,14 @@ def qsa_refill_groups(
     end: int,
     stats: torch.Tensor,
     v_scale: torch.Tensor,
-) -> None:
+    failed: torch.Tensor,
+) -> torch.Tensor:
     """Refill once per request and selected four-token group in [start, end).
 
-    Tables contain physical page IDs or -1. All rows of the same request
-    share a destination. The caller owns the Host registration through replay
-    and serializes updates to stats on the execution stream.
+    Return a mask of requests with a selected group missing either positive
+    physical page ID. Latch any such miss in the shared step flag `failed`.
+    The caller owns the Host registration through replay and serializes
+    updates to stats on the execution stream.
     """
     plane = _validate_refill(host, device, host_pages, device_pages, start, end, stats)
     if (
@@ -250,14 +259,19 @@ def qsa_refill_groups(
         or v_scale.numel() != MXFP8_HEAD_DIM
         or v_scale.element_size() != 1
         or not v_scale.is_contiguous()
-        or any(t.device != device.device for t in (compact, req_ids, v_scale))
+        or failed.numel() != 1
+        or failed.dtype != torch.int32
+        or any(t.device != device.device for t in (compact, req_ids, v_scale, failed))
     ):
-        raise ValueError("Expected LI-v2 indices, matching request IDs and one byte per V channel")
+        raise ValueError(
+            "Expected LI-v2 indices, matching request IDs, one byte per V channel and an int32 failure flag"
+        )
     requests = host_pages.shape[0]
     rows, columns = compact.shape
     width = end - start
+    failed_requests = compact.new_zeros((requests,))
     if not rows or not width or not requests:
-        return
+        return failed_requests.bool()
     block = triton.next_power_of_2(columns)
     parallel = min(_MAX_GROUP_LANES, block)
     owners = compact.new_zeros((requests, width, GBSA_GROUPS_PER_PAGE + 1))
@@ -291,6 +305,8 @@ def qsa_refill_groups(
         plan,
         counts,
         copied,
+        failed_requests,
+        failed,
         host.stride(0) // _WORD_BYTES,
         device.stride(0) // _WORD_BYTES,
         host_pages.stride(0),
@@ -316,6 +332,7 @@ def qsa_refill_groups(
         BYTES=(2 * plane + _SCALE_BYTES) // GBSA_GROUPS_PER_PAGE,
         BLOCK=_STATS_BLOCK,
     )
+    return failed_requests.bool()
 
 
 def qsa_refill_pages(

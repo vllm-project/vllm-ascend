@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Native HiSparse C4 and C8 refill checks on mapped Host memory, including graph replay."""
 
+from types import SimpleNamespace as NS
+
 import pytest
 import torch
 import torch_npu  # noqa: F401
@@ -9,7 +11,8 @@ import vllm_ascend.vllm_ascend_C  # noqa: F401
 
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.hisparse.host_pool import allocate_mapped_host
-from vllm_ascend.models.qwen4_exp.hisparse_connector import _check_lru_refill
+from vllm_ascend.models.qwen4_exp import hisparse_offload
+from vllm_ascend.models.qwen4_exp.hisparse_connector import _check_qsa_refill
 from vllm_ascend.ops.triton.qwen4_exp.gbsa_input_preparation import prepare_qsa_gbsa_inputs
 from vllm_ascend.ops.triton.qwen4_exp.qsa_lru import qsa_lru_refill
 from vllm_ascend.ops.triton.qwen4_exp.qsa_residency import qsa_refill_groups, qsa_refill_pages
@@ -62,12 +65,100 @@ def test_qsa_refill_pages_and_groups(mx_cache):
     scales = torch.arange(256, dtype=torch.uint8)
     stats.zero_()
     dst[0, 1] = 6
-    qsa_refill_groups(mapped, device, src, dst, compact, src.new_zeros(2), 1, 3, stats, scales.npu())
+    failed = src.new_zeros(1)
+    missing = qsa_refill_groups(mapped, device, src, dst, compact, src.new_zeros(2), 1, 3, stats, scales.npu(), failed)
+    assert missing.tolist() == [True] and failed.item() == 1
     assert stats.tolist() == [3, 3 * (2 * plane // 32 + 32), 0, 1]
     restored = device[6].cpu().flatten()
     groups = [0, 1, 31]
     assert torch.equal(_group_bytes(restored, plane)[groups], _group_bytes(payload[2], plane)[groups])
     assert torch.equal(restored[2 * plane + 1024 : size], scales.repeat_interleave(2).repeat(2))
+
+
+@pytest.mark.parametrize("capacity,prefill", [(32, 0), (32, 8), (0, 0)])
+def test_required_cold_group_on_replay(mx_cache, monkeypatch, capacity, prefill):
+    _, mapped, device, _ = mx_cache
+    requests = 1 + bool(prefill)
+    rows = 1 + prefill
+    host = torch.full((requests, 97), -1, dtype=torch.int32, device="npu")
+    host[:, 0] = host.new_tensor([1, 2][:requests])
+    blocks = host.new_zeros((requests, 17))
+    blocks[:, 0] = host[:, 0]
+    blocks[0, 16] = 3
+    failed = host.new_zeros(1)
+    stats = torch.zeros(6 if capacity else 4, dtype=torch.int64, device="npu")
+    queue = host.new_zeros((requests, capacity)) if capacity else None
+    views = hisparse_offload.OffloadViews(None, device, device, mapped, 0, stats, queue)
+    runtime = NS(host_pool=NS(_qsa_refill_failed=failed), request_state_indices=host.new_tensor([0, 1][:requests]))
+    cache = NS(runtime=runtime, block_table=blocks, host_block_table=host, source_block_table=host)
+    layer = NS(
+        _qsa_cold_range=(0, 96),
+        _resident_qsa_limit=97 * 128,
+        qsa_kv_format=NS(resident_packing=1),
+        attn=NS(v_cache_scale=torch.arange(256, dtype=torch.uint8).npu()),
+    )
+    meta = NS(
+        num_reqs=requests,
+        num_decodes=1,
+        num_decode_tokens=1,
+        num_actual_tokens=rows,
+        max_query_len=max(1, prefill),
+        req_id_per_token=host.new_tensor([0] + [1] * prefill),
+        slot_mapping=host.new_ones(rows),
+        query_start_loc=host.new_tensor([0, 1, rows][: requests + 1]),
+    )
+    indexer = NS(
+        seq_lens=host.new_tensor([12289, prefill][:requests]),
+        logical_positions=host.new_tensor([12288, *range(prefill)]),
+    )
+    compact = host.new_full((rows, 515), -1)
+    compact[0, -3] = 12288
+    if prefill:
+        compact[-1, 0] = 0
+
+    def prepare(layer, native, batch, indices, query, output):
+        output.extend(
+            prepare_qsa_gbsa_inputs(
+                indices, batch.positions, batch.seq_lens, batch.token_to_req, batch.table, 1, group_map=batch.group_map
+            )
+        )
+
+    monkeypatch.setattr(hisparse_offload, "get_offload_views", lambda *_: views)
+    monkeypatch.setattr(hisparse_offload, "store_resident_qsa", lambda *_: None)
+    monkeypatch.setattr(hisparse_offload, "attend_resident_qsa", prepare)
+
+    def forward():
+        meta.offload_batch = None
+        output = []
+        hisparse_offload.run_offload(layer, cache, meta, indexer, compact, None, None, None, output)
+        return output
+
+    forward()
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    try:
+        with torch.npu.graph(graph):
+            packed, counts, visible, _, table = forward()
+        # Unselected pages and -1 padding are harmless until group 64 needs host[0, 2].
+        graph.replay()
+        _check_qsa_refill(failed.cpu())
+        compact[0, 0] = 64
+        graph.replay()
+        with pytest.raises(RuntimeError, match="selected cold group"):
+            _check_qsa_refill(failed.cpu())
+        assert stats[3].item() == 1
+        assert not counts[0, 0].item() and not visible[0].item() and not table[0].cpu().any()
+        assert (packed[0, 0].cpu() == -1).all()
+        if prefill:
+            assert counts[0, -1].item() == 1 and visible[-1].item() == prefill
+        host[0, 2] = 3
+        failed.zero_()
+        graph.replay()
+        _check_qsa_refill(failed.cpu())
+        assert counts[0, 0].item() == 1 and visible[0].item() == 12289
+    finally:
+        torch.npu.synchronize()
+        graph.reset()
 
 
 def test_qsa_lru_mtp_mapped_replay(mx_cache):
@@ -128,7 +219,7 @@ def test_qsa_lru_mtp_mapped_replay(mx_cache):
             table[0, 0] = invalid
             graph.replay()
             with pytest.raises(RuntimeError, match="selected cold group"):
-                _check_lru_refill(failed.cpu())
+                _check_qsa_refill(failed.cpu())
             assert stats.tolist() == [0, 0, 0, 1, 0, 0]
             assert result[0, 0].item() > 0
             assert (packed.cpu() == -1).all() and not counts.cpu().any() and not visible.cpu().any()
@@ -151,7 +242,7 @@ def test_qsa_lru_mtp_mapped_replay(mx_cache):
             indices[:, :512].copy_(selection)
             stats.zero_()
             graph.replay()
-            _check_lru_refill(failed.cpu())
+            _check_qsa_refill(failed.cpu())
             assert stats.tolist() == [misses, misses * (2 * plane // 32 + 32), 0, 0, count - misses, overflow]
             slots = -result[0].cpu()[groups] - 1
             assert slots.min() >= 0

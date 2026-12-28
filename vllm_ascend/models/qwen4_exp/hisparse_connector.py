@@ -5,13 +5,17 @@
 from dataclasses import dataclass, replace
 
 import torch
-from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import HiSparseConnectorMetadata
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1, KVConnectorRole
+from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
+    HiSparseConnectorMetadata,
+    HiSparseConnectorScheduler,
+)
 from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.hisparse.connector import HiSparseConnector
 from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker
 
-from .cache_config import qsa_cold_range, qsa_lru_groups, qsa_resident_max_len, qsa_resident_packing
+from .cache_config import qsa_cold_range, qsa_resident_max_len, qsa_resident_packing
 from .hisparse_scheduler import QSADeviceManager, bind_qsa_pull_prefix
 
 
@@ -50,9 +54,9 @@ def _take_qsa_imports(coordinator, scheduled, computed, *, direct=False):
     return imports
 
 
-def _check_lru_refill(failed: torch.Tensor) -> None:
+def _check_qsa_refill(failed: torch.Tensor) -> None:
     if failed.item():
-        raise RuntimeError("QSA LRU could not refill a selected cold group. Refusing the decode output.")
+        raise RuntimeError("QSA could not refill a selected cold group. Refusing the decode output.")
 
 
 class _QSARefillOutput:
@@ -67,17 +71,17 @@ class _QSARefillOutput:
 
     def transfer_results_taker(self):
         take = self._connector.transfer_results_taker()
-        if not self._worker.lru_check_pending:
+        if not self._worker.refill_check_pending:
             return take
         # AsyncOutput waits for the main stream after obtaining this callback.
         # Its copy event covers this snapshot, even if a later step has started.
-        failed = self._worker.lru_failed.to("cpu", non_blocking=True, copy=True)
-        self._worker.lru_check_pending = False
+        failed = self._worker.refill_failed.to("cpu", non_blocking=True, copy=True)
+        self._worker.refill_check_pending = False
 
         def check(output):
             if take is not None:
                 take(output)
-            _check_lru_refill(failed)
+            _check_qsa_refill(failed)
 
         return check
 
@@ -85,23 +89,23 @@ class _QSARefillOutput:
 class QSAHiSparseConnectorWorker(AscendHiSparseConnectorWorker):
     """Native QSA owns its device planes and writes any cold KV directly."""
 
-    lru_failed: torch.Tensor | None = None
-    lru_check_pending = False
+    refill_failed: torch.Tensor | None = None
+    refill_check_pending = False
 
     def _init_dma(self) -> None:
         super()._init_dma()
-        if qsa_lru_groups(self.vllm_config):
+        if qsa_cold_range(self.vllm_config)[1]:
             runtime = self.cache_handles[0].runtime
-            self.lru_failed = torch.zeros(1, device=runtime.device, dtype=torch.int32)
-            runtime.host_pool._qsa_lru_failed = self.lru_failed
+            self.refill_failed = torch.zeros(1, device=runtime.device, dtype=torch.int32)
+            runtime.host_pool._qsa_refill_failed = self.refill_failed
 
     def take_transfer_updates(self):
         # Non-final PP stages and connectors without an output callback
         # still pass through post_forward before they return their result.
-        if self.lru_check_pending:
-            assert self.lru_failed is not None
-            self.lru_check_pending = False
-            _check_lru_refill(self.lru_failed.cpu())
+        if self.refill_check_pending:
+            assert self.refill_failed is not None
+            self.refill_check_pending = False
+            _check_qsa_refill(self.refill_failed.cpu())
         return super().take_transfer_updates()
 
     def _stage_row_mirror_mapping(self, num_tokens: int) -> None:
@@ -110,9 +114,9 @@ class QSAHiSparseConnectorWorker(AscendHiSparseConnectorWorker):
 
     def start_step(self, metadata, request_state_indices, request_ids=None, num_tokens=0) -> None:
         super().start_step(metadata, request_state_indices, request_ids, num_tokens=num_tokens)
-        if self.lru_failed is not None and num_tokens:
-            self.lru_failed.zero_()
-            self.lru_check_pending = True
+        if self.refill_failed is not None and num_tokens:
+            self.refill_failed.zero_()
+            self.refill_check_pending = True
         if metadata.qsa_imports:
             # Core has refreshed the request-to-state map for this batch.
             if request_state_indices is None or request_ids is None:
@@ -131,7 +135,23 @@ class QSAHiSparseConnector(HiSparseConnector):
         self._resident_max_len = qsa_resident_max_len(vllm_config)
         self._resident_packing = qsa_resident_packing(vllm_config)
         self._cold_range = qsa_cold_range(vllm_config)
-        super().__init__(vllm_config, role, kv_cache_config)
+        if role != KVConnectorRole.SCHEDULER:
+            super().__init__(vllm_config, role, kv_cache_config)
+            return
+
+        # Native QSA retains its device blocks. Core's general KV capacity log
+        # already counts them. Its extra HiSparse estimate assumes tail-only
+        # residency. TODO: Use super() once Core lets managers opt out of that estimate.
+        KVConnectorBase_V1.__init__(self, vllm_config, role, kv_cache_config)
+        if kv_cache_config.hisparse_host_num_blocks is None:
+            raise ValueError("HiSparseConnector requires a HiSparse host pool")
+        self.connector_worker = None
+        self.connector_scheduler = HiSparseConnectorScheduler(
+            async_speculative=bool(
+                vllm_config.scheduler_config.async_scheduling and vllm_config.speculative_config is not None
+            ),
+            draft_kv_lookahead=vllm_config.num_lookahead_tokens,
+        )
 
     def enable_async_restore(self) -> None:
         # QSA imports native planes on the forward stream and never stages packed row mirrors.
@@ -139,7 +159,7 @@ class QSAHiSparseConnector(HiSparseConnector):
 
     def wrap_hisparse_output(self, connector):
         worker = self.connector_worker
-        if isinstance(worker, QSAHiSparseConnectorWorker) and worker.lru_failed is not None:
+        if isinstance(worker, QSAHiSparseConnectorWorker) and worker.refill_failed is not None:
             return _QSARefillOutput(connector, worker)
         return connector
 

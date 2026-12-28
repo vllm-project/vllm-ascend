@@ -170,7 +170,11 @@ def prepare_offload(
     slots = (pages * GBSA_PAGE_SIZE + pos % GBSA_PAGE_SIZE).masked_fill((pages == 0) | ~good, -1)
     batches = [ResidentQsaBatch(slots[i], tables[i], requests, positions, lengths) for i in range(lanes_per_bank)]
     dec = metadata.num_decode_tokens
-    decode_ids = ids[:dec].masked_fill(slots[0, :dec] < 0, -1)
+    # Graph padding owns no selection. A live query with a missing device
+    # page still requires a refill and must reach the failure check.
+    decode_ids = ids[:dec].masked_fill(~good[:dec] | (ids[:dec] >= d), -1)
+    if rows < dec:
+        decode_ids = torch.nn.functional.pad(decode_ids, (0, dec - rows), value=-1)
 
     # A chunk can start inside the last saved page. Restore it before
     # writing, preserving prior tokens even if MTP later rejects a suffix.
@@ -261,6 +265,7 @@ def run_offload(
     store_resident_qsa(layer, views.native, batch.slots, key, value)
     qsa_refill_pages(host, device, plan.write_host, plan.write_device, 0, plan.write_host.size(1), stats, offload=True)
     if dec:
+        failed = cache.runtime.host_pool._qsa_refill_failed
         if views.queue is not None and plan.persistent is not None:
             assert plan.read_tables is not None
             table = plan.read_tables[views.lane]
@@ -279,11 +284,11 @@ def run_offload(
                 views.queue,
                 views.stats,
                 layer.attn.v_cache_scale,
-                cache.runtime.host_pool._qsa_lru_failed,
+                failed,
             )
             batch = replace(batch, table=table, group_map=(start * GBSA_GROUPS_PER_PAGE, addresses))
         else:
-            qsa_refill_groups(
+            missing = qsa_refill_groups(
                 host,
                 device,
                 plan.host[:d],
@@ -294,5 +299,13 @@ def run_offload(
                 end,
                 stats,
                 layer.attn.v_cache_scale,
+                failed,
+            )
+            if d < metadata.num_reqs:
+                missing = torch.nn.functional.pad(missing, (0, metadata.num_reqs - d))
+            batch = replace(
+                batch,
+                table=batch.table.masked_fill(missing[:, None], 0),
+                seq_lens=batch.seq_lens.masked_fill(missing, 0),
             )
     attend_resident_qsa(layer, views.native, batch, compact, query, output)

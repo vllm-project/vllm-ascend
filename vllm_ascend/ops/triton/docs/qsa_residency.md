@@ -2,7 +2,7 @@
 
 ## Description
 
-- **Function** — [QSA offload](../../../models/qwen4_exp/hisparse_offload.py) calls [`qsa_refill_groups` and `qsa_refill_pages`](../qwen4_exp/qsa_residency.py) to move KV between registered host memory and native GBSA pages. Both update their destination and counters in place and return `None`.
+- **Function** — [QSA offload](../../../models/qwen4_exp/hisparse_offload.py) calls [`qsa_refill_groups` and `qsa_refill_pages`](../qwen4_exp/qsa_residency.py) to move KV between registered host memory and native GBSA pages. Both update their destination and counters in place. Group refill returns a Boolean mask of failed requests. Page transfer returns `None`.
 - **Formula** — Each page holds 32 four-token groups. For logical group `g`, the table column is `g // 32` and the group offset is `g % 32`. A group transfer moves its K and V payloads plus 32 dynamic K-scale bytes. A full page also includes 1,024 bytes of static V scales.
 - **Algorithm flow** — During decode, convert the last three token indices to group IDs by integer division by four. Filter to the cold interval and elect one writer per request and group across all query rows, including speculative rows. One writer per touched page restores the static V scales from device memory. Page transfers copy all four planes of each mapped page in the requested direction. Padding is left untouched.
 - **Supported modes** — Ascend 950 (A5), eager execution and graph replay, one local KV head of dimension 256.
@@ -14,7 +14,7 @@
 
 ## Parameters
 
-Both wrappers take the common arguments below. Only `qsa_refill_groups` takes `compact`, `req_ids` and `v_scale`. Only `qsa_refill_pages` takes the optional keyword `offload`.
+Both wrappers take the common arguments below. Only `qsa_refill_groups` takes `compact`, `req_ids`, `v_scale` and `failed`. Only `qsa_refill_pages` takes the optional keyword `offload`.
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
@@ -25,13 +25,17 @@ Both wrappers take the common arguments below. Only `qsa_refill_groups` takes `c
 | `compact` | Input | LightningIndexerV2 group IDs followed by three token IDs. Negative entries are padding. | INT32 | `[rows, topk + 3]`, typically 515 columns |
 | `req_ids` | Input | Request table row for each query. IDs outside the batch are ignored. | INT32 or INT64 | `[rows]` |
 | `v_scale` | Input | Static per-channel V scale bytes | E8M0 | 256 contiguous elements |
+| `failed` | In-place output | Set to one on any required group miss. The worker clears this flag once per step. | INT32 | One element |
+| Return value of `qsa_refill_groups` | Output | Requests with a required group miss in this call | BOOL | `[requests]` |
 | `offload` | Attribute | Copy device pages to host when true. Defaults to false. | `bool` | Scalar |
 
 ## Constraints
 
 All tensors, including the mapped host view, must be addressable on the same NPU. Keep the mapping alive through replay and serialize counter updates on the execution stream. Page interiors are contiguous in K, V, K-scale and V-scale plane order. Base addresses and page strides must be four-byte aligned. The caller supplies disjoint destinations for distinct logical pages.
 
-Require `0 <= start <= end <= columns`. An empty interval performs no transfers. Page copies skip a pair if either table entry is `-1`. Other invalid pairs increment the missing count. A selected group requires both mappings, so a missing page counts once per unique request and group, even for `-1`. A full refill adds 32 groups to the counters. The byte counts measure payload and exclude padding and locally restored V scales during group refill.
+Require `0 <= start <= end <= columns`. An empty interval performs no transfers. Page copies skip a pair if either table entry is `-1`. Other invalid pairs increment the missing count. A selected cold group requires two positive, in-range page IDs. A missing page counts once per unique request and group, even for `-1`. A full refill adds 32 groups to the counters. The byte counts measure payload and exclude padding and locally restored V scales during group refill.
+
+In mixed batches and decode without LRU, a failed group refill masks the affected request's KV length and page table before GBSA. This covers all speculative queries sharing the group and their implicit tails. Other requests keep their own visibility. The worker checks the shared flag before returning tokens.
 
 Capture uses fixed buffer geometry. The page tables and selections may change on replay. The group kernel specializes on selection width, tile size and parallelism. Warm the required variants and transfer directions before capture.
 

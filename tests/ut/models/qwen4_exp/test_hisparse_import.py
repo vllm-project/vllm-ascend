@@ -24,15 +24,25 @@ def test_native_pages_require_core_device_residency():
         assert qsa_resident_max_len(config) == config.model_config.max_model_len
 
 
-def test_failed_lru_step_is_not_hidden_by_next_forward():
-    from vllm_ascend.models.qwen4_exp.hisparse_connector import _QSARefillOutput
+def test_failed_refill_step_is_not_hidden_by_next_forward(monkeypatch):
+    from vllm_ascend.models.qwen4_exp import hisparse_connector as connector_module
 
+    # A cold interval needs the output check even with the LRU disabled.
+    monkeypatch.setattr(connector_module, "qsa_cold_range", lambda _: (0, 96))
+    monkeypatch.setattr(connector_module.AscendHiSparseConnectorWorker, "_init_dma", lambda self: None)
+    monkeypatch.setattr(connector_module.AscendHiSparseConnectorWorker, "start_step", lambda *args, **kwargs: None)
+    cls = connector_module.QSAHiSparseConnectorWorker
+    worker = cls.__new__(cls)
+    worker.vllm_config = NS()
+    runtime = NS(host_pool=NS(), device="cpu")
+    worker.cache_handles = [NS(runtime=runtime)]
+    worker._init_dma()
     results = []
-    worker = NS(lru_failed=torch.ones(1, dtype=torch.int32), lru_check_pending=True)
-    connector = _QSARefillOutput(NS(transfer_results_taker=lambda: results.append), worker)
+    connector = connector_module._QSARefillOutput(NS(transfer_results_taker=lambda: results.append), worker)
+    worker.start_step(NS(qsa_imports={}), None, num_tokens=1)
+    runtime.host_pool._qsa_refill_failed.fill_(1)
     failed_step = connector.transfer_results_taker()
-    worker.lru_failed.zero_()
-    worker.lru_check_pending = True
+    worker.start_step(NS(qsa_imports={}), None, num_tokens=1)
     next_step = connector.transfer_results_taker()
     with pytest.raises(RuntimeError, match="selected cold group"):
         failed_step(1)
