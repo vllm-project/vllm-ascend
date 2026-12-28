@@ -1,0 +1,9 @@
+pr: 29075
+entries:
+  - category: performance
+    text: >-
+      HY4 Flash eager decode on disaggregated Ascend 950DT deployments avoids a
+      CPU wait for sequence lengths and batches attention cache reads. In a
+      decode-only benchmark with 131,072 input tokens and 32 concurrent requests,
+      steady-state time per output token fell by 15.17%. At 307,200 input tokens
+      and four concurrent requests it rose by 2.19%.
