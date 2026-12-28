@@ -1,0 +1,4 @@
+pr: 29060
+entries:
+  - category: feature
+    text: Added the opt-in `ascend_compilation_config.enable_mla_output_gate_compile` setting for compiling supported MLA output gates with the `triton_experimental` backend. The default remains disabled; enabling it also narrows the eager break to attention so the output gate and output projection can remain in the captured graph.
