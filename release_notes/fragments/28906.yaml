@@ -1,0 +1,6 @@
+pr: 28906
+entries:
+  - category: bugfix
+    text: >-
+      Fixed DeepSeek V4.1 requests using precomputed image embeddings with
+      `--enable-mm-embeds` failing instead of bypassing the vision encoder.
