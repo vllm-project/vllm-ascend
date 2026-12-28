@@ -133,6 +133,8 @@ class HardwareCapability(Enum):
     CROSS_DP_HBM_ENGRAM = auto()
     # Offload HiSparse FULL decode follower refills via Ascend 950 Triton descriptors and MemFabric URMA.
     HISPARSE_URMA_PREFETCH = auto()
+    # Rank-local INT8 C8 follower copies via MemFabric LOCAL + AICPU.
+    HISPARSE_SDMA_PREFETCH = auto()
     # Prepare and reuse the fixed CANN GBSA schedule across supported M3 decode layers.
     # Callers must also check block size, dtype, and uniform query length.
     MINIMAX_M3_GBSA_METADATA_REUSE = auto()
@@ -448,6 +450,7 @@ _STANDARD_CAPABILITIES = frozenset(
     }
 )
 _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
+    HardwareCapability.HISPARSE_SDMA_PREFETCH,
     HardwareCapability.GMM1_SITU_QUANT_MSD,
     HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
     HardwareCapability.KDA_INT8_QUANT_OVERLAP,

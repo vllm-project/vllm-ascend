@@ -131,6 +131,8 @@ def test_existing_private_allocator_does_not_replace_core_shared_allocator(monke
         ("pd_memfabric", 1, False),
         ("pd_memfabric_false", 1, False),
         ("pd_auto_urma", 1, False),
+        ("pd_sdma", 1, False),
+        ("pd_sdma", 8, False),
         ("pd_auto_zero_groups", 1, False),
         ("pd_auto_fallback", 1, False),
         ("pd_shared_urma", 1, False),
@@ -155,7 +157,10 @@ def test_core_pool_plan_selects_memfabric_allocator(
     from vllm_ascend.platform import NPUPlatform
 
     use_private_memfabric = connector == "ascendstore_memfabric"
-    if connector in ("pd_shared_urma", "pd_shared_fallback"):
+    if connector == "pd_sdma":
+        child = config.kv_transfer_config.kv_connector_extra_config["connectors"][0]
+        child["kv_connector_extra_config"] = {"hisparse_sdma_prefetch": True}
+    elif connector in ("pd_shared_urma", "pd_shared_fallback"):
         child = config.kv_transfer_config.kv_connector_extra_config["connectors"][1]
         child["kv_connector_extra_config"]["hisparse_shared_urma"] = True
     elif connector == "pd_memfabric_false":
@@ -187,8 +192,8 @@ def test_core_pool_plan_selects_memfabric_allocator(
         static_ctx = {}
     config.compilation_config = NS(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY, static_forward_context=static_ctx)
     # Keep private allocator cases independent of the host's optional URMA SDK.
-    monkeypatch.setattr(urma_group, "_select_urma_mode", unwrap(urma_group._select_urma_mode))
-    monkeypatch.setattr(urma_group, "_urma_runtime_error", lambda: "no SDK")
+    monkeypatch.setattr(urma_group, "_select_prefetch_mode", unwrap(urma_group._select_prefetch_mode))
+    monkeypatch.setattr(urma_group, "_aicpu_runtime_error", lambda **kwargs: "no SDK")
     monkeypatch.setattr(core_config, "get_current_vllm_config_or_none", lambda: config)
     monkeypatch.setattr(core_hisparse_backend, "current_platform", NPUPlatform)
     private_backend = core_hisparse_backend.get_hisparse_backend()
@@ -230,12 +235,20 @@ def test_core_pool_plan_selects_memfabric_allocator(
         return backing
 
     owners: list[object] = []
-    if connector in ("pd_shared_urma", "pd_shared_fallback", "pd_auto_urma", "pd_auto_zero_groups", "pd_auto_fallback"):
+    if connector in (
+        "pd_sdma",
+        "pd_shared_urma",
+        "pd_shared_fallback",
+        "pd_auto_urma",
+        "pd_auto_zero_groups",
+        "pd_auto_fallback",
+    ):
         monkeypatch.setattr(host_pool, "_pd_urma_owners", owners)
-        monkeypatch.setattr(urma_group, "_urma_runtime_error", lambda: None)
+        monkeypatch.setattr(urma_group, "_aicpu_runtime_error", lambda **kwargs: None)
 
-        def allocate_singleton(size):
-            assert tp_size == 1 and size == 64
+        def allocate_singleton(size, *, sdma):
+            assert sdma == (connector == "pd_sdma")
+            assert (sdma or tp_size == 1) and size == 64
             if connector in ("pd_shared_fallback", "pd_auto_fallback"):
                 raise RuntimeError("missing SHARED DVA")
             return NS(tensor=backing[:size], _memfabric_cleanup=object(), _urma_pool=object())
@@ -271,10 +284,11 @@ def test_core_pool_plan_selects_memfabric_allocator(
         assert not owners
     elif connector == "pd_auto_fallback":
         assert alloc_mock is not None
-        alloc_mock.assert_called_once_with(64)
+        alloc_mock.assert_called_once_with(64, sdma=False)
         mte.assert_called_once()
         assert not owners
     if shared or connector in (
+        "pd_sdma",
         "pd_memfabric",
         "pd_memfabric_false",
         "pd_shared_urma",
@@ -284,7 +298,7 @@ def test_core_pool_plan_selects_memfabric_allocator(
     ):
         manager = AscendHiSparseOffloadManager.from_host_pool(pool)
         assert manager.shared_region is pool.shared_region is (region if shared else None)
-        if connector in ("pd_shared_urma", "pd_auto_urma"):
+        if connector in ("pd_sdma", "pd_shared_urma", "pd_auto_urma"):
             assert owners and manager.is_host_writer
             assert pool.registered._hisparse_registration._memfabric_cleanup is None
             mte.assert_not_called()

@@ -406,6 +406,45 @@ Layerwise Push to HiSparse requires DCP=1 on both hosts.
 - **Prefill** — Add `--decode-context-parallel-size 2 --cp-kv-cache-interleave-size 128` and leave HiSparse disabled.
 - **Decode** — Keep PCP=1 and DCP=1, with `HiSparseConnector` before `MooncakeConnectorV2`. Both hosts' kernel block sizes must match the Decode Host Source page size.
 
+### Optional A3 follower prefetch
+
+For A3 INT8 C8 sparse MLA, set `hisparse_sdma_prefetch` to the JSON boolean
+`true` in **HiSparseConnector**'s `kv_connector_extra_config`. The default
+is `false`. This selects a rank-local MemFabric LOCAL+AICPU pool for SDMA
+prefetch during FULL graph decode. Use Model Runner V2, enable FULL decode
+graphs and keep PP, PCP and DCP at 1. Do not use `--enforce-eager` on Decode.
+
+For colocated serving, replace the connector options in the A3 example with
+
+```json
+{"host_pool_gib": 56, "transfer_backend": "memfabric", "hisparse_sdma_prefetch": true}
+```
+
+For disaggregated serving, change only the first child (HiSparseConnector)
+on Decode to use these options
+
+```json
+{"host_pool_gib": 56, "hisparse_sdma_prefetch": true}
+```
+
+Keep the MemFabric MooncakeConnectorV2 transfer protocol matched on both
+ends. This protocol controls P/D transfer independently of the local refill.
+Omit `hisparse_shared_urma`. No change is required on Prefill or on A5.
+
+Each TP rank and each DP replica owns a complete Host pool, including with
+TP=1 and pure DP. With TP=8, a 56 GiB payload per rank needs 448 GiB of
+Host memory per replica before alignment, the zero row, GiB rounding and
+other allocations. Check the aggregate budget before starting workers.
+
+Only complete groups of one leader and three followers with 656-byte INT8
+rows use this path. MTP verification can prefetch historical rows when Core
+enables group prefetch. Draft layers, mixed batches and plans over 1024
+decode rows retain the regular gather path. Host Mirror writeback follows
+the existing Core policy. An explicit request fails if the runtime, pool
+or all groups are unavailable. Check the worker logs for `mode=sdma` or
+`mode=pd_sdma` and `HiSparse AICPU captured`. Use a device trace to verify
+SDMA activity on replay.
+
 ### Verifying the Feature
 
 Send a request and check the server's metrics endpoint for the HiSparse miss

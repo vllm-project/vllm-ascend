@@ -33,8 +33,8 @@ def local_pool(monkeypatch):
     monkeypatch.setattr(core_backend, "get_hisparse_backend", AscendHiSparseBackend)
     monkeypatch.setattr(config, "get_current_vllm_config_or_none", lambda: cfg)
     # Isolate the cached mode while the worker capabilities are mocked.
-    monkeypatch.setattr(urma_group, "_select_urma_mode", unwrap(urma_group._select_urma_mode))
-    monkeypatch.setattr(urma_group, "_urma_runtime_error", lambda: None)
+    monkeypatch.setattr(urma_group, "_select_prefetch_mode", unwrap(urma_group._select_prefetch_mode))
+    monkeypatch.setattr(urma_group, "_aicpu_runtime_error", lambda **kwargs: None)
     monkeypatch.setattr(urma_prefetch, "_device_builder", Mock())
     monkeypatch.setattr(host_pool, "triton", NS(cdiv=lambda x, y: (x + y - 1) // y))
     monkeypatch.setattr(torch, "npu", NS(current_device=lambda: 0), raising=False)
@@ -44,7 +44,7 @@ def local_pool(monkeypatch):
     arena.uninitialize.return_value = None
     arena.malloc.return_value = 4096
     arena.get_dva.return_value = 0
-    offload = NS(Offload=lambda: arena, OffloadConfig=NS, Scene=NS(SHARED=2), Executor=NS(AICPU=1))
+    offload = NS(Offload=lambda: arena, OffloadConfig=NS, Scene=NS(SHARED=2, LOCAL=3), Executor=NS(AICPU=1))
     monkeypatch.setitem(sys.modules, "memfabric_hybrid", NS(offload=offload))
     monkeypatch.setattr("vllm.utils.network_utils.get_open_port", lambda: 19200)
     monkeypatch.setattr(host_pool, "_pd_urma_owners", [])
@@ -63,7 +63,7 @@ def test_missing_graph_mode_skips_probe_and_urma(local_pool, monkeypatch):
     pool, arena, check, mapped = local_pool
     pool.vllm_config.compilation_config.cudagraph_mode = None
     probe = Mock(return_value=True)
-    monkeypatch.setattr(urma_group, "_urma_runtime_error", probe)
+    monkeypatch.setattr(urma_group, "_aicpu_runtime_error", probe)
     assert pool.allocate(31).numel() == 31
     probe.assert_not_called()
     arena.initialize.assert_not_called()
@@ -127,9 +127,21 @@ def test_invalid_request_does_not_fall_back(local_pool):
 
 
 @pytest.mark.parametrize("tp", [1, 8])
-def test_collocated_uses_one_shared_arena_per_worker(local_pool, monkeypatch, tp):
+@pytest.mark.parametrize("sdma", [False, True])
+def test_collocated_uses_one_arena_per_worker(local_pool, monkeypatch, tp, sdma):
     pool, arena, _, mapped = local_pool
-    pool.vllm_config.parallel_config = NS(tensor_parallel_size=tp)
+    pool.vllm_config.parallel_config = NS(
+        tensor_parallel_size=tp,
+        data_parallel_size=8,
+        data_parallel_rank=5,
+        pipeline_parallel_size=1,
+        prefill_context_parallel_size=1,
+        decode_context_parallel_size=1,
+    )
+    if sdma:
+        pool.vllm_config.kv_transfer_config = NS(
+            kv_connector="HiSparseConnector", kv_connector_extra_config={"hisparse_sdma_prefetch": True}
+        )
     storage = ctypes.create_string_buffer(4 * host_pool.mmap.PAGESIZE)
     arena.malloc.return_value = ctypes.addressof(storage)
     arena.get_dva.side_effect = lambda ptr: ptr + 8192
@@ -140,8 +152,12 @@ def test_collocated_uses_one_shared_arena_per_worker(local_pool, monkeypatch, tp
     )
     source = pool.allocate(31)
     cfg = arena.initialize.call_args.args[0]
-    assert (cfg.scene, cfg.executor, cfg.world_size, cfg.rank_id) == (2, 1, 1, 0)
-    assert cfg.store_url == "tcp://127.0.0.1:19200"
+    if sdma:
+        assert (cfg.scene, cfg.executor, cfg.flags) == (3, 1, 0)
+        assert not hasattr(cfg, "store_url")
+    else:
+        assert (cfg.scene, cfg.executor, cfg.world_size, cfg.rank_id) == (2, 1, 1, 0)
+        assert cfg.store_url == "tcp://127.0.0.1:19200"
     registration = pool.registered._hisparse_registration
     assert registration.device_ptr == source.data_ptr() + 8192
     assert registration._urma_pool.arena is arena
@@ -154,11 +170,25 @@ def test_collocated_uses_one_shared_arena_per_worker(local_pool, monkeypatch, tp
     arena.uninitialize.assert_called_once()
 
 
+def test_pd_local_invalid_dva_releases_owner_without_mte_retry(local_pool, monkeypatch):
+    _, arena, _, mapped = local_pool
+    mte = Mock()
+    monkeypatch.setattr(host_pool, "MemFabricSharedHostRegion", mte)
+    with pytest.raises(RuntimeError, match="contiguous AIV"):
+        host_pool.AscendHiSparseOffloadManager(31, shared=False, mode=urma_group.PrefetchMode.PD_SDMA)
+    assert arena.initialize.call_args.args[0].scene == 3
+    arena.free.assert_called_once_with(4096)
+    arena.uninitialize.assert_called_once()
+    assert not host_pool._pd_urma_owners
+    mte.assert_not_called()
+    mapped.assert_not_called()
+
+
 def test_pd_shared_missing_dva_skips_initialization(local_pool):
     _, arena, _, _ = local_pool
     del arena.get_dva
     with pytest.raises(AttributeError, match="get_dva"):
-        host_pool.AscendHiSparseOffloadManager(31, shared=False, singleton_urma=True)
+        host_pool.AscendHiSparseOffloadManager(31, shared=False, mode=urma_group.PrefetchMode.PD_URMA)
     arena.initialize.assert_not_called()
     assert host_pool._pd_urma_owners == []
 
@@ -167,7 +197,7 @@ def test_pd_shared_sdk_type_error_propagates(local_pool):
     _, arena, _, _ = local_pool
     arena.initialize.side_effect = TypeError("incompatible OffloadConfig")
     with pytest.raises(TypeError, match="incompatible OffloadConfig"):
-        host_pool.AscendHiSparseOffloadManager(31, shared=False, singleton_urma=True)
+        host_pool.AscendHiSparseOffloadManager(31, shared=False, mode=urma_group.PrefetchMode.PD_URMA)
     arena.initialize.assert_called_once()
     arena.free.assert_not_called()
     assert host_pool._pd_urma_owners == []
@@ -178,7 +208,9 @@ def test_pd_shared_urma_rejects_replacing_registered_owner(monkeypatch):
     for allow_fallback in (False, True):
         with pytest.raises(RuntimeError, match="Restart the D worker"):
             host_pool.AscendHiSparseOffloadManager(
-                31, shared=False, singleton_urma=True, allow_urma_fallback=allow_fallback
+                31,
+                shared=False,
+                mode=urma_group.PrefetchMode.PD_URMA_AUTO if allow_fallback else urma_group.PrefetchMode.PD_URMA,
             )
 
 
@@ -204,7 +236,7 @@ def test_pd_auto_fallback_cleans_up_and_creates_mte_once(local_pool, monkeypatch
     trace.attach_mock(arena.uninitialize, "uninitialize")
     trace.attach_mock(mte, "mte")
 
-    manager = host_pool.AscendHiSparseOffloadManager(31, shared=False, singleton_urma=True, allow_urma_fallback=True)
+    manager = host_pool.AscendHiSparseOffloadManager(31, shared=False, mode=urma_group.PrefetchMode.PD_URMA_AUTO)
     assert manager.source.numel() == 31
     assert manager.source._hisparse_registration._urma_pool is None
     assert host_pool._pd_urma_owners == []
@@ -228,7 +260,7 @@ def test_pd_auto_does_not_swallow_cleanup_failure(local_pool, monkeypatch, failu
     mte = Mock(side_effect=AssertionError("must not create MTE after a cleanup failure"))
     monkeypatch.setattr(host_pool, "MemFabricSharedHostRegion", mte)
     with pytest.raises(host_pool._UrmaCleanupError, match="cleanup failed"):
-        host_pool.AscendHiSparseOffloadManager(31, shared=False, singleton_urma=True, allow_urma_fallback=True)
+        host_pool.AscendHiSparseOffloadManager(31, shared=False, mode=urma_group.PrefetchMode.PD_URMA_AUTO)
     arena.uninitialize.assert_called_once_with()
     mte.assert_not_called()
     assert host_pool._pd_urma_owners == []
