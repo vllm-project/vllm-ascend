@@ -1223,16 +1223,26 @@ class TestTopLevelSwitchTypeValidation(TestBase):
     @_clean_up
     @patch("vllm_ascend.utils.model_uses_sfa_sparse", return_value=True)
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
-    def test_c8_reshape_optim_is_derived_on_factory_path(self, mock_fix, mock_sparse):
+    def test_c8_reshape_optim_is_rejected_with_sparse_li_c8(self, mock_fix, mock_sparse):
         vc = VllmConfig()
         vc.additional_config = {
             "enable_sparse_li_c8": "true",
             "c8_enable_reshape_optim": "true",
         }
 
+        with self.assertRaisesRegex(ValueError, "c8_enable_reshape_optim"):
+            init_ascend_config(vc)
+
+    @_clean_up
+    @patch("vllm_ascend.utils.model_uses_sfa_sparse", return_value=True)
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_c8_reshape_optim_is_derived_false_without_sparse_li_c8(self, mock_fix, mock_sparse):
+        vc = VllmConfig()
+        vc.additional_config = {"c8_enable_reshape_optim": "true"}
+
         config = init_ascend_config(vc)
 
-        self.assertTrue(config.c8_enable_reshape_optim)
+        self.assertFalse(config.c8_enable_reshape_optim)
 
     @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")

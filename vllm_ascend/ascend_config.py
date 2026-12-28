@@ -694,6 +694,12 @@ class AscendConfig:
         # c8_enable_reshape_optim is a user input field now; keep the original
         # semantics: only meaningful when enable_sparse_li_c8 is true.
         self.c8_enable_reshape_optim = self.enable_sparse_li_c8 and self.c8_enable_reshape_optim
+        if self.enable_sparse_li_c8 and self.c8_enable_reshape_optim:
+            raise ValueError(
+                "c8_enable_reshape_optim is not compatible with "
+                "enable_sparse_li_c8 (LI C8): it produces incorrect sparse "
+                "attention outputs. Set c8_enable_reshape_optim=false."
+            )
         quant_config = getattr(vc, "quant_config", None)
         (
             self._sparse_li_c8_layer_ids,
