@@ -402,6 +402,13 @@ class TestShouldReshapeWoATo3d(unittest.TestCase):
 
     def test_single_group_nz_layerwise_reload(self):
         """Two consecutive vLLM layerwise reloads must repack 2D NZ into original storage."""
+        self._check_layerwise_reload(hidden_size=64, expected_shape=(64, 16))
+
+    def test_square_single_group_layerwise_reload_keeps_3d_layout(self):
+        """Raw and 2D-packed square weights share one shape, so they must stay on the 3D path."""
+        self._check_layerwise_reload(hidden_size=16, expected_shape=(1, 16, 16))
+
+    def _check_layerwise_reload(self, hidden_size, expected_shape):
         from vllm.model_executor.model_loader.reload.layerwise import (
             finalize_layerwise_reload,
             initialize_layerwise_reload,
@@ -427,7 +434,7 @@ class TestShouldReshapeWoATo3d(unittest.TestCase):
                 wo_a.tp_rank = 1
                 wo_a.output_dim = 0
                 wo_a.quant_method = AscendUnquantizedLinearMethod()
-                param = torch.nn.Parameter(torch.empty((16, 64), dtype=torch.bfloat16), requires_grad=False)
+                param = torch.nn.Parameter(torch.empty((16, hidden_size), dtype=torch.bfloat16), requires_grad=False)
                 param.output_dim = 0
                 param.weight_loader = wo_a.weight_loader
                 wo_a.register_parameter("weight", param)
@@ -438,7 +445,7 @@ class TestShouldReshapeWoATo3d(unittest.TestCase):
         # matching vLLM's initialize_model -> record_metadata_for_reloading order.
         record_metadata_for_reloading(model)
 
-        initial_full = torch.arange(32 * 64, dtype=torch.float32).reshape(32, 64).to(torch.bfloat16)
+        initial_full = torch.arange(32 * hidden_size, dtype=torch.float32).reshape(32, hidden_size).to(torch.bfloat16)
         with (
             patch.object(linear, "get_current_hardware_profile", return_value=profile),
             patch("vllm_ascend.utils.get_current_hardware_profile", return_value=profile),
@@ -447,8 +454,8 @@ class TestShouldReshapeWoATo3d(unittest.TestCase):
         ):
             model.wo_a.weight.weight_loader(model.wo_a.weight, initial_full)
             model.wo_a.quant_method.process_weights_after_loading(model.wo_a)
-            expected_init = initial_full[16:32].transpose(1, 0).contiguous()
-            self.assertEqual(tuple(model.wo_a.weight.shape), (64, 16))
+            expected_init = initial_full[16:32].transpose(1, 0).reshape(expected_shape)
+            self.assertEqual(tuple(model.wo_a.weight.shape), expected_shape)
             torch.testing.assert_close(model.wo_a.weight.detach(), expected_init)
             original_param = model.wo_a.weight
             storage_ptr = original_param.untyped_storage().data_ptr()
@@ -460,9 +467,9 @@ class TestShouldReshapeWoATo3d(unittest.TestCase):
                 new_full = initial_full + offset
                 model.wo_a.weight.weight_loader(model.wo_a.weight, new_full)
                 finalize_layerwise_reload(model, SimpleNamespace(dtype=torch.bfloat16))
-                self.assertEqual(tuple(model.wo_a.weight.shape), (64, 16))
+                self.assertEqual(tuple(model.wo_a.weight.shape), expected_shape)
                 self.assertEqual(model.wo_a.weight.untyped_storage().data_ptr(), storage_ptr)
-                expected_new = new_full[16:32].transpose(1, 0).contiguous()
+                expected_new = new_full[16:32].transpose(1, 0).reshape(expected_shape)
                 torch.testing.assert_close(model.wo_a.weight.detach(), expected_new)
                 torch.testing.assert_close(original_param.detach(), expected_new)
 

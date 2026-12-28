@@ -139,7 +139,14 @@ class AscendUnquantizedLinearMethod(WeightSwitchMixin, UnquantizedLinearMethod):
             and layer.weight.data.ndim == 2
             and not is_wo_a_packed_2d(layer)
         ):
-            if layer.n_local_groups == 1 and not skip_weight_nz_conversion and _should_trans_nz(layer.weight.data):
+            if (
+                layer.n_local_groups == 1
+                # A square weight has the same shape before and after 2D packing, so a
+                # layerwise reload could not tell them apart. Keep it on the 3D path.
+                and layer.weight.data.shape[0] != layer.weight.data.shape[1]
+                and not skip_weight_nz_conversion
+                and _should_trans_nz(layer.weight.data)
+            ):
                 # Allocate a fresh 2D contiguous [K, N] storage so FRACTAL_NZ gets 4D
                 # storageShapeDim for torch.matmul instead of 5D TransposeBatchMatMulWeightNz.
                 layer.weight.data = layer.weight.data.view(layer.o_lora_rank, -1).transpose(1, 0).contiguous()
