@@ -183,15 +183,24 @@ def test_select_int8_backend_before_creating_weights(run_dtype, expected_backend
 def test_qfa_constructor_runs_before_scale_creation():
     layer = _Layer(4)
     layer.attn_backend = AscendQFAInt8AttentionBackend
+    device = torch.device("cpu")
+
+    def init_backend(impl):
+        impl.num_kv_heads = layer.num_kv_heads
+
     with (
-        patch.object(AscendAttentionBackendImpl, "__init__", return_value=None),
+        patch.object(AscendAttentionBackendImpl, "__init__", init_backend),
         patch.object(AscendQFA3Int8Impl, "_validate_supported_config") as validate,
+        patch.object(torch.npu, "current_device", return_value=0),
+        patch.object(torch, "device", return_value=device),
     ):
         layer.impl = layer.attn_backend.get_impl_cls()()
     validate.assert_called_once()
+    p_scale = layer.impl._p_scale
+    assert p_scale is not None
+    torch.testing.assert_close(layer.impl._ones_v_scale, torch.ones(layer.num_kv_heads))
     AscendQFAKVCacheAttentionMethod().create_weights(layer)
-    assert layer.impl._ones_v_scale is None
-    assert layer.impl._capture_safe_constants(torch.device("cpu")).device.type == "cpu"
+    assert layer.impl._capture_safe_constants(device) is p_scale
     assert layer.v_cache_scale.dtype == torch.float32
 
 
