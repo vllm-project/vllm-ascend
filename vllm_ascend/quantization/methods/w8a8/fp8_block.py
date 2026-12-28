@@ -55,8 +55,6 @@ from vllm.utils.math_utils import cdiv
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
-from vllm_ascend.ops.fused_moe.routed_experts import EplbExpertTensorList
-from vllm_ascend.quantization.nz import mxfp8_nz
 from vllm_ascend.quantization.utils import get_dynamic_mx_quant_scale_alg
 from vllm_ascend.utils import FP8_METHOD, NATIVE_FP8_METHOD, dispose_tensor, maybe_trans_nz
 
@@ -575,15 +573,7 @@ class AscendFp8BlockFusedMoEMethod(_BlockWiseFp8MoEScheme):
 
     def get_eplb_weight_views(self, layer: torch.nn.Module) -> list:
         assert self.use_mxfp8, "Block-FP8 EPLB requires MXFP8-aligned expert weights"
-        views = self.mxfp8_method.get_eplb_weight_views(layer)
-        if not isinstance(views[0], list):
-            return views
-
-        # Both MegaMoE and GMM pack per-expert weights with mxfp8_nz().
-        # Gloo needs the same cast to rebuild them from byte views. Scales stay ND.
-        w13, w2, *scales = views
-        spec = mxfp8_nz()
-        return [EplbExpertTensorList(w13, spec), EplbExpertTensorList(w2, spec), *scales]
+        return self.mxfp8_method.get_eplb_weight_views(layer)
 
     def apply(
         self,
