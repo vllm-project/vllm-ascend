@@ -96,7 +96,7 @@ def _cann_union_inputs(compact_indices: torch.Tensor, prepared: Any) -> tuple[to
     )
 
 
-def _build_union_gbsa_kwargs(cu_q, seq_lens, layout_kv):
+def _build_union_gbsa_kwargs(cu_q, seq_lens, layout_kv, quant_mode: GBSAQuantMode):
     return dict(
         cu_seqlens_q=cu_q,
         seqused_kv=seq_lens,
@@ -104,7 +104,7 @@ def _build_union_gbsa_kwargs(cu_q, seq_lens, layout_kv):
         layout_kv=layout_kv,
         layout_sparse_pattern=4,
         mask_mode=3,
-        quant_mode=0,
+        quant_mode=quant_mode,
         softmax_precision=0,
         win_left=-1,
         win_right=-1,
@@ -126,6 +126,7 @@ def _run_union_gbsa(
     *,
     max_query_length: int,
     prepared_metadata=None,
+    prepared_quant_mode: GBSAQuantMode = GBSAQuantMode.NO_QUANT,
     scales: UnionScales | None = None,
     allow_separate_result: bool = False,
 ) -> torch.Tensor:
@@ -143,11 +144,12 @@ def _run_union_gbsa(
             else tuple(t.expand(kv_heads, *t.shape[1:]).contiguous() for t in union_inputs)  # type: ignore[assignment]
         )
     union_idx, union_count, exact = union_inputs
-    common = _build_union_gbsa_kwargs(cu_q, seq_lens, layout_kv)
+    mode = scales.mode if scales is not None else GBSAQuantMode.NO_QUANT
+    common = _build_union_gbsa_kwargs(cu_q, seq_lens, layout_kv, mode)
     shape = [UNION_SIZE, BLOCK_Y]
     head_dim = query.shape[-1]
     quant_args = {}
-    metadata = prepared_metadata
+    metadata = prepared_metadata if mode == prepared_quant_mode else None
     if scales is not None:
         query, q_scale = scales.prepare_query(query)
         if scales.is_c4 and (
@@ -160,8 +162,9 @@ def _run_union_gbsa(
             raise ValueError("Quantized Union GBSA requires matching Q/K/V dtypes")
         if output.shape != (*query.shape[:-1], head_dim) or output.dtype not in (torch.bfloat16, torch.float16):
             raise ValueError("Quantized Union GBSA requires FP16/BF16 output with logical head dimension")
-        common["quant_mode"] = scales.mode
-        metadata = None
+        if scales.is_c4:
+            # A zero-count schedule would make MXFP4 skip non-empty attention.
+            metadata = None
         quant_args = dict(
             q_dequant_scale=q_scale,
             k_dequant_scale=scales.k,
@@ -245,6 +248,7 @@ def qsa_union_gbsa_attention(
         output,
         max_query_length=max_query_length,
         prepared_metadata=prepared.gbsa_metadata,
+        prepared_quant_mode=prepared.gbsa_quant_mode,
         scales=scales,
         allow_separate_result=allow_separate_result,
     )
@@ -289,6 +293,7 @@ def qsa_union_gbsa_attention_batch(
         output,
         max_query_length=max_query_length,
         prepared_metadata=prepared.gbsa_metadata,
+        prepared_quant_mode=prepared.gbsa_quant_mode,
         scales=scales,
         allow_separate_result=allow_separate_result,
     )

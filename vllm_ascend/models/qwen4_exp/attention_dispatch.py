@@ -43,6 +43,7 @@ class QSAUnionPreparedBatch:
     sparse_counts: torch.Tensor
     candidate_slots: int
     gbsa_metadata: torch.Tensor | None = None
+    gbsa_quant_mode: gbsa.GBSAQuantMode = gbsa.GBSAQuantMode.NO_QUANT
 
 
 @dataclass(frozen=True)
@@ -132,7 +133,7 @@ def prepare_qsa_union_batches(
     block_table: torch.Tensor,
     *,
     candidate_slots: int,
-    gbsa_metadata_config=None,
+    gbsa_metadata_config: tuple[int, int, int, str, gbsa.GBSAQuantMode] | None = None,
 ) -> QSARequestPlan:
     """Materialize request-invariant Union metadata once per model step."""
     prepared: list[QSAUnionPreparedBatch] = []
@@ -169,8 +170,9 @@ def prepare_qsa_union_batches(
         boundary_words = cu_q_cpu.numel() * 2
         count_offset = ((boundary_words + 127) // 128) * 128
         cap_start = count_offset + num_rows
+        quant_mode = gbsa.GBSAQuantMode.NO_QUANT
         if gbsa_metadata_config is not None:
-            qh, kh, dim, layout = gbsa_metadata_config
+            qh, kh, dim, layout, quant_mode = gbsa_metadata_config
             capacity = min(8 * (candidate_slots + 1), max(1, (max_kv_length + 3) // 4))
             cap_start = ((cap_start + 127) // 128) * 128
             words = cap_start + groups * kh
@@ -197,13 +199,14 @@ def prepare_qsa_union_batches(
                 [8, 4],
                 max_seqlen_q=max_query_length,
                 max_seqlen_kv=selected_table.shape[1] * 128,
-                **_build_union_gbsa_kwargs(cu_q, selected_lengths, layout),
+                **_build_union_gbsa_kwargs(cu_q, selected_lengths, layout, quant_mode),
             )
         prepared.append(
             QSAUnionPreparedBatch(
                 sparse_counts=sparse_counts,
                 candidate_slots=candidate_slots,
                 gbsa_metadata=metadata,
+                gbsa_quant_mode=quant_mode,
                 fixed_q_length=fixed_q_length,
                 fixed_kv_length=fixed_kv_length,
                 cu_q_cpu=cu_q_cpu,
