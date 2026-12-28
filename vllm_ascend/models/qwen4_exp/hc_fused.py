@@ -33,6 +33,9 @@ from vllm_ascend.ops.triton.qwen4_exp.hc import (
     hc_gate_mix,
     hc_silu,
 )
+from vllm_ascend.ops.triton.qwen4_exp.hc_small_rows import (
+    CANN_EXT_AVAILABLE as HC_SMALL_ROWS_EXT_AVAILABLE,
+)
 from vllm_ascend.ops.triton.qwen4_exp.hc_small_rows import four_gate_mix
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
 
@@ -220,6 +223,7 @@ class AscendTextGatedResidual(GatedResidual):
         """Prepare private padded NZ weights without changing other HC paths."""
         if (
             not self._hc_small_rows_enabled
+            or not HC_SMALL_ROWS_EXT_AVAILABLE
             or not self._textgr_enabled
             or self._textgr_up is None
             or self.hc_count != 4

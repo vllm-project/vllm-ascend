@@ -5,7 +5,14 @@
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra.cann.extension import extract_slice
+
+try:
+    from triton.language.extra.cann.extension import extract_slice
+
+    CANN_EXT_AVAILABLE = True
+except ImportError:
+    extract_slice = None
+    CANN_EXT_AVAILABLE = False
 from vllm.utils.torch_utils import direct_register_custom_op
 
 
@@ -38,6 +45,8 @@ def _four_gate(x, gate, out, SX: tl.constexpr, SG: tl.constexpr, SO: tl.constexp
 
 
 def _mix(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    if not CANN_EXT_AVAILABLE:
+        raise RuntimeError("HC small-row kernel requires the Ascend Triton extension")
     if (
         not eligible_small_hc(x.shape, x.dtype, x.stride(), 4)
         or x.shape != gate.shape
