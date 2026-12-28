@@ -998,10 +998,13 @@ def _fix_incompatible_config(vllm_config: VllmConfig) -> None:
         # Multimodal prefix-LM models require atomic per-image prefill so early
         # chunks do not commit KV without bidirectional visibility into later
         # image tokens (matching upstream CudaPlatform and RocmPlatform).
-        # TODO: Move this platform-agnostic check into upstream VllmConfig /
-        # SchedulerConfig initialization and remove the per-platform override.
+        # TODO: Narrowed to DeepseekV4ForConditionalGeneration because only
+        # AscendDSABackend currently consumes mm_req_doc_ranges on Ascend.
+        # Generalize once other backends support mm_prefix, and remove this
+        # override once upstream centralizes it in VllmConfig/SchedulerConfig.
         if (
             model_config is not None
+            and getattr(model_config, "architecture", None) == "DeepseekV4ForConditionalGeneration"
             and getattr(model_config, "is_mm_prefix_lm", False) is True
             and getattr(vllm_config.scheduler_config, "is_multimodal_model", False) is True
             and not getattr(vllm_config.scheduler_config, "disable_chunked_mm_input", False)

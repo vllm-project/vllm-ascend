@@ -3554,24 +3554,32 @@ def test_stale_value_surviving_the_override_warns(_mega_aot_env, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("is_mm_prefix_lm", "is_multimodal_model", "initial", "expected", "warns"),
+    ("architecture", "is_mm_prefix_lm", "is_multimodal_model", "initial", "expected", "warns"),
     [
-        (True, True, False, True, True),
-        (True, True, True, True, False),
-        (False, True, False, False, False),
-        (True, False, False, False, False),
+        ("DeepseekV4ForConditionalGeneration", True, True, False, True, True),
+        ("DeepseekV4ForConditionalGeneration", True, True, True, True, False),
+        ("DeepseekV4ForConditionalGeneration", False, True, False, False, False),
+        ("DeepseekV4ForConditionalGeneration", True, False, False, False, False),
+        ("DeepseekV41ForCausalLM", True, True, False, False, False),
+        ("Gemma4ForConditionalGeneration", True, True, False, False, False),
     ],
 )
 def test_fix_incompatible_config_mm_prefix_lm_disables_chunked_mm_input(
-    monkeypatch, is_mm_prefix_lm, is_multimodal_model, initial, expected, warns
+    monkeypatch, architecture, is_mm_prefix_lm, is_multimodal_model, initial, expected, warns
 ):
     vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(is_mm_prefix_lm=is_mm_prefix_lm, multimodal_config=None),
+        model_config=SimpleNamespace(
+            architecture=architecture,
+            is_mm_prefix_lm=is_mm_prefix_lm,
+            multimodal_config=None,
+        ),
         cache_config=None,
         observability_config=None,
         scheduler_config=SimpleNamespace(
             is_multimodal_model=is_multimodal_model,
             disable_chunked_mm_input=initial,
+            long_prefill_token_threshold=256,
+            max_num_scheduled_tokens=256,
         ),
         speculative_config=None,
         kv_transfer_config=None,
@@ -3586,4 +3594,6 @@ def test_fix_incompatible_config_mm_prefix_lm_disables_chunked_mm_input(
     _fix_incompatible_config(vllm_config)
 
     assert vllm_config.scheduler_config.disable_chunked_mm_input is expected
+    assert vllm_config.scheduler_config.long_prefill_token_threshold == 256
+    assert vllm_config.scheduler_config.max_num_scheduled_tokens == 256
     assert bool(warned) is warns

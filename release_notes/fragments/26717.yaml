@@ -15,10 +15,9 @@ entries:
       required.
   - category: breaking
     text: >-
-      `--disable-chunked-mm-input` is now enforced automatically for multimodal
-      prefix-LM models (such as DeepSeek-V4 Vision), overriding explicit
-      configurations that previously allowed chunked multimodal inputs.
-      Deployments where a single multimodal item exceeds
-      `--max-num-batched-tokens` now fail at startup with a `ValueError`;
-      increase `--max-num-batched-tokens` to at least the per-item token count
-      reported in the error.
+      DeepSeek-V4 Vision deployments with multimodal prefix-LM enabled now
+      enforce `--disable-chunked-mm-input` automatically to preserve
+      bidirectional attention within each image. Startup fails with a
+      `ValueError` if the effective `--max-num-batched-tokens` is below the
+      model's declared maximum per-image token count. Increase the budget to at
+      least the value reported in the error.
