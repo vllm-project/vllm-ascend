@@ -10,7 +10,6 @@ import torch
 import torch.nn as nn
 import vllm.envs as envs
 from transformers import PretrainedConfig
-from vllm.compilation.decorators import support_torch_compile
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
@@ -32,11 +31,9 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.interfaces import SupportsEagle3
 from vllm.model_executor.models.qwen3_dspark import DSparkConfidenceHead, DSparkMarkovHead
 from vllm.model_executor.models.utils import PPMissingLayer, maybe_prefix, process_eagle_weight
-from vllm.platforms import current_platform
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from vllm_ascend.attention.context_parallel.dsa_v41_cp import get_v41_cp_classes
-from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
 from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend, DeepseekV41CacheLayer, scatter_cache_sk
 from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec
 from vllm_ascend.device.device_op import DeviceOperator
@@ -45,7 +42,11 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_padding_mask,
     sp_shard,
 )
-from vllm_ascend.models.deepseek_v4.dspark import _duplicate_context_wkv_weights
+from vllm_ascend.models.deepseek_v4.dspark import (
+    _context_kv_layer_modules,
+    _duplicate_context_wkv_weights,
+    _init_draft_attention,
+)
 from vllm_ascend.models.deepseek_v41.model import (
     AscendDeepseekV41SWACache,
     DecoderMHCState,
@@ -209,13 +210,7 @@ class DeepseekV41DSparkModel(torch.nn.Module):
                 for idx in range(self.num_dspark_layers)
             }
         )
-        self._oproj_buffer_pool = OProjBufferPool()
-        for layer in self.layers.values():
-            impl = layer.self_attn.dsa_attn.dsa_attn.impl
-            if not isinstance(impl, AscendDSAImpl):
-                continue
-            impl._oproj_buffer_pool = self._oproj_buffer_pool
-            impl.reserve_oproj_buffers(torch.device(current_platform.device_type), vllm_config.model_config.dtype)
+        self._oproj_buffer_pool = _init_draft_attention(self.layers, vllm_config)
 
         first_layer = self.layers[str(self.mtp_start_layer_idx)]
         self.use_sequence_parallel_moe = vllm_config.parallel_config.use_sequence_parallel_moe
@@ -351,6 +346,10 @@ class DeepseekV41DSparkModel(torch.nn.Module):
     def combine_hidden_states(self, aux_hidden_states: torch.Tensor) -> torch.Tensor:
         return self.main_norm(self.main_proj(aux_hidden_states))
 
+    def context_kv_modules(self) -> list[torch.nn.Module]:
+        """Return modules needed to compute and write context KV on prefill."""
+        return [self.main_proj, self.main_norm, self.context_wkv_proj, *_context_kv_layer_modules(self.layers)]
+
     def _store_flashmla_context_kv(self, kv, positions, slot_mapping, attn) -> None:
         """Write one draft layer's context rows into its native FlashMLA SWA cache.
 
@@ -381,9 +380,11 @@ class DeepseekV41DSparkModel(torch.nn.Module):
         rope=None,
     ) -> torch.Tensor:
         kv = attn.kv_norm(kv)
-        k_nope, k_pe = kv.split([attn.nope_head_dim, attn.rope_head_dim], dim=-1)
-        k_pe = _apply_dsv4_rope(attn.rotary_emb, positions, k_pe.unsqueeze(1), rope=rope).squeeze(1)
-        return torch.cat([k_nope, k_pe], dim=-1).view(-1, 1, attn.head_dim).contiguous()
+        # ComplexExpRotaryEmbedding.forward copies the rotated values back
+        # into its input view, so the normalized KV buffer can be reused.
+        k_pe = kv[:, attn.nope_head_dim :]
+        _apply_dsv4_rope(attn.rotary_emb, positions, k_pe.unsqueeze(1), rope=rope)
+        return kv.view(-1, 1, attn.head_dim)
 
     def precompute_and_store_context_kv(
         self,
@@ -453,7 +454,6 @@ class DeepseekV41DSparkModel(torch.nn.Module):
         )
 
 
-@support_torch_compile
 class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts, SupportsEagle3):
     draft_id_to_target_id = None
 
@@ -562,6 +562,10 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
 
     def combine_hidden_states(self, aux_hidden_states: torch.Tensor) -> torch.Tensor:
         return self.model.combine_hidden_states(aux_hidden_states)
+
+    def context_kv_modules(self) -> list[torch.nn.Module]:
+        """Delegate context-KV module selection to the underlying DSpark model."""
+        return self.model.context_kv_modules()
 
     def precompute_and_store_context_kv(
         self,

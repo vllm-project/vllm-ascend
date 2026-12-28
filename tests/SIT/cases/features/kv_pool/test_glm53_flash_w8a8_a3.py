@@ -34,6 +34,7 @@ GLM53_PERF_SHARED_TOKENS = 102 * GLM53_LCM_BLOCK_SIZE  # 117,504
 GLM53_PERF_SEED_BLOCK_TOKENS = GLM53_LCM_BLOCK_SIZE
 
 GLM53_ENV_COMMON = {
+    "VLLM_SERVER_DEV_MODE": "1",  # Expose the local prefix-cache reset endpoint for the pool leg.
     "VLLM_USE_MODELSCOPE": "true",
     "VLLM_ENGINE_READY_TIMEOUT_S": "36000",
     "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
@@ -102,7 +103,7 @@ GLM53_PREFILL_ARGS = [
     "--enforce-eager",
     "--mamba-ssm-cache-dtype",
     "bfloat16",
-    "--no-enable-prefix-caching",
+    "--enable-prefix-caching",
     "--additional-config",
     '{"enable_shared_expert_dp": true, "enable_fused_mc2": 0}',
 ]
@@ -153,7 +154,7 @@ GLM53_DECODE_ARGS = [
     "bfloat16",
     "--compilation-config",
     '{"cudagraph_mode": "FULL_DECODE_ONLY"}',
-    "--no-enable-prefix-caching",
+    "--enable-prefix-caching",
     "--additional-config",
     '{"multistream_overlap_shared_expert": true, '
     '"scheduler_config": {"recompute_scheduler_enable": true}, '
@@ -294,6 +295,7 @@ def test_glm53_flash_pd_mooncake_128k() -> None:
         control_port=GLM53_CONTROL_PORT,
         # Hybrid checkpoints exist only at block boundaries, so gate the floor.
         hit_lower_bound=True,
+        reset_pool_leg_local_cache=True,
         # H3 is exempt; accuracy, hit and perf gates stay on.
         check_output=False,
         token_identity=False,

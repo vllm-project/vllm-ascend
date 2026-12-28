@@ -7,16 +7,18 @@ from __future__ import annotations
 
 import time
 from collections.abc import Iterable, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import chain
-from threading import local
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from vllm.logger import logger
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.kv_cache_utils import BlockHash
 
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import (
+    memcache_meta_prefetch_configured,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
     LAYERWISE_READ_LEASE_TTL_MS,
     MEMCACHE_SSD_HIT_GVA,
@@ -25,12 +27,11 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.base import (
     LayerwiseDataPlane,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_scheduler import (
-    LayerwiseKVPoolScheduler,
-)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_scheduler import LayerwiseKVPoolScheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
+    AscendConnectorMetadata,
+    LoadSpec,
     ReqMeta,
-    StoreLookupResult,
     block_hash_to_str,
     get_block_hashes,
 )
@@ -73,103 +74,133 @@ def _select_block_indices(start: int, end: int, mask: Sequence[bool] | None) -> 
     return selected
 
 
-_MEMCACHE_LOOKUP_WORKERS = 18
+_SSD_WAIT_SECONDS = 30.0
+_SSD_RETRY_SECONDS = 0.02
+
+
+@dataclass
+class _ProbeState:
+    prefix: tuple[int, tuple[BlockHash, ...]] | None
+    spec: LoadSpec
+    result: tuple[int | None, bool]
+    deadline: float
+    probe_keys: list[str]
+    retry_at: float = 0.0
 
 
 class MemCacheLayerwiseKVPoolScheduler(LayerwiseKVPoolScheduler):
-    """Run MemCache GVA prefix lookup off the scheduler thread."""
+    """Defer layerwise requests while Meta is populating their SSD-backed keys."""
 
-    def __init__(self, vllm_config: VllmConfig, use_layerwise: bool, kv_cache_config: KVCacheConfig | None = None):
-        self._lookup_executor: ThreadPoolExecutor | None = None
-        self._lookup_jobs: dict[str, tuple[int, Future[StoreLookupResult]]] = {}
-        self._lookup_running: set[Future[StoreLookupResult]] = set()
-        self._lookup_local = local()
-        self._lookup_clients: list[Any] = []
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        use_layerwise: bool,
+        kv_cache_config: KVCacheConfig,
+    ) -> None:
         super().__init__(vllm_config, use_layerwise, kv_cache_config)
+        self._wait_for_ssd_prefetch = self.use_scheduler_lookup and memcache_meta_prefetch_configured()
+        self._ssd_pending: dict[str, _ProbeState] = {}
+        if self._wait_for_ssd_prefetch:
+            self.store_scheduler.resident_only = True
 
-    @property
-    def store_scheduler(self) -> Any:
-        return getattr(self._lookup_local, "client", self._store_scheduler)
+    def _ssd_prefetch_pending(self, state: _ProbeState, keys: list[str]) -> bool:
+        infos = self.store_scheduler.batch_get_key_info(keys)
+        if infos is None or len(infos) != len(keys):
+            return False
+        ssd_media_type = 2
+        ssd_keys = []
+        ssd_only = set()
+        for key, info in zip(keys, infos, strict=True):
+            if info is None or info.size() <= 0:
+                # A missing public key invalidates the cached prefix, even if all other keys are ready.
+                state.prefix = None
+                return True
+            media = info.type_list()
+            if ssd_media_type in media:
+                ssd_keys.append(key)
+                if len(media) == 1:
+                    ssd_only.add(key)
+        if not ssd_keys:
+            return False
 
-    @store_scheduler.setter
-    def store_scheduler(self, client: Any) -> None:
-        self._store_scheduler = client
+        results = self.store_scheduler.batch_add_lease(ssd_keys, LAYERWISE_READ_LEASE_TTL_MS)
+        if results is None or len(results) != len(ssd_keys):
+            return False
+        acquired = []
+        has_error = need_refetch = False
+        for key, status in zip(ssd_keys, results, strict=True):
+            if status == 0:
+                acquired.append(key)
+            elif status != MEMCACHE_UNMATCHED_STATE:
+                has_error = True
+            elif state.retry_at > 0 and key in ssd_only:
+                need_refetch = True
+
+        if acquired:
+            self._release_scheduler_read_keys(acquired)
+        if len(acquired) == len(ssd_keys) or has_error:
+            return False
+        if need_refetch:
+            # Recompute the prefix and restart prefetch next round without resetting the deadline.
+            state.prefix = None
+        return True
 
     def get_num_new_matched_tokens(self, request: Request, num_computed_tokens: int) -> tuple[int | None, bool]:
-        if not self.enable_lookup or not self.use_layerwise_transfer:
+        if not self._wait_for_ssd_prefetch or not self.enable_lookup:
             return super().get_num_new_matched_tokens(request, num_computed_tokens)
 
-        self.load_specs.pop(request.request_id, None)
-        pending = self._lookup_jobs.get(request.request_id)
-        if pending is not None and not pending[1].done():
+        request_id = request.request_id
+        block_hashes = tuple(request.block_hashes)
+        now = time.monotonic()
+        state = self._ssd_pending.get(request_id)
+        prefix = (num_computed_tokens, block_hashes)
+        if state is None or state.prefix != prefix:
+            self._ssd_pending.pop(request_id, None)
+            result = super().get_num_new_matched_tokens(request, num_computed_tokens)
+            spec = self.load_specs.get(request_id)
+            if spec is None or not (result[0] or spec.can_load):
+                return result
+            deadline = state.deadline if state else time.monotonic() + _SSD_WAIT_SECONDS
+            # Allocation sets can_load later. Only the probe may plan reads now.
+            metadata = AscendConnectorMetadata(set())
+            metadata.add_request(
+                ReqMeta(request_id, block_hashes=request.block_hashes, load_spec=replace(spec, can_load=True))
+            )
+            state = _ProbeState(prefix, spec, result, deadline, sorted(self._scheduler_read_keys(metadata)))
+        elif now < min(state.retry_at, state.deadline):
             return None, False
 
-        if pending is not None:
-            self._lookup_jobs.pop(request.request_id)
-            old_local, future = pending
-            if old_local == num_computed_tokens:
-                try:
-                    result = future.result()
-                except Exception:
-                    logger.exception("Async lookup failed req=%s; treating as cache miss", request.request_id)
-                    result = StoreLookupResult(0)
-                self._get_or_create_request_tracker(request.request_id, getattr(request, "session_id", None))
-                return self._finalize_external_lookup(request, num_computed_tokens, result)
+        if time.monotonic() < state.deadline:
+            keys = state.probe_keys
+            try:
+                wait_for_prefetch = bool(keys) and self._ssd_prefetch_pending(state, keys)
+            except Exception:
+                logger.warning("MemCache prefetch readiness probe failed; using worker lookup", exc_info=True)
+                wait_for_prefetch = False
+            now = time.monotonic()
+            if wait_for_prefetch and (state.prefix is None or now < state.deadline):
+                state.retry_at = now + _SSD_RETRY_SECONDS
+                self._ssd_pending[request_id] = state
+                self.load_specs.pop(request_id, None)
+                return None, False
 
-        if not request.block_hashes:
-            self._get_or_create_request_tracker(request.request_id, getattr(request, "session_id", None))
-            return self._finalize_external_lookup(request, num_computed_tokens, StoreLookupResult(0))
-
-        self._lookup_running.difference_update([job for job in self._lookup_running if job.done()])
-        if len(self._lookup_running) < _MEMCACHE_LOOKUP_WORKERS:
-            if self._lookup_executor is None:
-                self._lookup_executor = ThreadPoolExecutor(
-                    max_workers=_MEMCACHE_LOOKUP_WORKERS, thread_name_prefix="memcache-lookup"
-                )
-            future = self._lookup_executor.submit(self._run_async_lookup, request, num_computed_tokens)
-            self._lookup_jobs[request.request_id] = num_computed_tokens, future
-            self._lookup_running.add(future)
-        return None, False
-
-    def _run_async_lookup(self, request: Request, num_computed_tokens: int) -> StoreLookupResult:
-        if not hasattr(self._lookup_local, "client"):
-            assert self.layerwise_backend is not None
-            client = self.layerwise_backend.create_scheduler_client(self.vllm_config.parallel_config)
-            self._lookup_local.client = client
-            self._lookup_clients.append(client)
-        hit_tokens = self._get_layerwise_hit_tokens(
-            request,
-            self._max_pool_prefix_tokens(len(request.prompt_token_ids or ())),
-            num_computed_tokens,
-            track_request=False,
-        )
-        return StoreLookupResult(hit_tokens)
-
-    def _discard_async_lookup(self, request_id: str) -> None:
-        pending = self._lookup_jobs.pop(request_id, None)
-        if pending is not None:
-            pending[1].cancel()
+        if time.monotonic() >= state.deadline:
+            # Keep the admission decision if allocation is retried before dispatch.
+            self._ssd_pending[request_id] = state
+        else:
+            self._ssd_pending.pop(request_id, None)
+        self.load_specs[request_id] = state.spec
+        return state.result
 
     def request_finished(self, request: Request, block_ids: list[int]) -> tuple[bool, dict[str, Any] | None]:
-        self._discard_async_lookup(request.request_id)
+        self._ssd_pending.pop(request.request_id, None)
         return super().request_finished(request, block_ids)
 
     def request_finished_all_groups(
         self, request: Request, block_ids: tuple[list[int], ...]
     ) -> tuple[bool, dict[str, Any] | None]:
-        self._discard_async_lookup(request.request_id)
+        self._ssd_pending.pop(request.request_id, None)
         return super().request_finished_all_groups(request, block_ids)
-
-    def shutdown_async_lookup(self) -> None:
-        if self._lookup_executor is not None:
-            self._lookup_executor.shutdown(wait=True, cancel_futures=True)
-        self._lookup_jobs.clear()
-        self._lookup_running.clear()
-        while self._lookup_clients:
-            try:
-                self._lookup_clients.pop().close()
-            except Exception:
-                logger.exception("Failed to close a MemCache async lookup client")
 
 
 class GvaDataPlane(LayerwiseDataPlane):
@@ -185,6 +216,17 @@ class GvaDataPlane(LayerwiseDataPlane):
 
     def __init__(self, worker: LayerwiseKVPoolWorker):
         self._worker = worker
+
+    def group_object_layout(self, group_id: int) -> tuple[int, int]:
+        worker = self._worker
+        gbl = worker.group_block_len.get(group_id) or []
+        if not gbl:
+            return worker.page_size_bytes, 0
+
+        shard_bytes = sum(gbl)
+        if worker.put_step > 1 and worker.dcp_size > 1:
+            return shard_bytes * worker.dcp_size, shard_bytes * worker.dcp_rank
+        return shard_bytes, 0
 
     def prepare_sessions(self, requests: list[ReqMeta]) -> dict[int, list[ReqMeta]]:
         """GVA opens no pool sessions; resolve the transfer targets instead.
@@ -279,9 +321,9 @@ class GvaDataPlane(LayerwiseDataPlane):
                     and group_id in worker._reused_layers_by_group
                 ):
                     endpoint_block = (request.target_token_len - 1) // effective_block_size
-                    if endpoint_block >= len(block_ids_by_group) or block_ids_by_group[endpoint_block] == 0:
+                    if endpoint_block >= len(block_ids_by_group) or block_ids_by_group[endpoint_block] == NULL_BLOCK_ID:
                         raise ValueError("Recurrent cache endpoint has no allocated state page")
-                alloc_size = worker._global_group_alloc_size(group_id)
+                alloc_size, _ = self.group_object_layout(group_id)
                 group_block_hashes = get_block_hashes(block_hashes, effective_block_size, worker.hash_block_size)
 
                 save_start_block = request.save_start_token // effective_block_size
@@ -299,7 +341,11 @@ class GvaDataPlane(LayerwiseDataPlane):
                 end_limit = min(save_end_block, len(block_ids_by_group))
                 if not worker.layerwise_offload or worker.group_uses_align_state[group_id]:
                     end_limit = min(end_limit, len(group_block_hashes))
-                candidate_blocks = _select_block_indices(save_start_block, end_limit, group_store_mask)
+                candidate_blocks = [
+                    block_idx
+                    for block_idx in _select_block_indices(save_start_block, end_limit, group_store_mask)
+                    if block_ids_by_group[block_idx] != NULL_BLOCK_ID
+                ]
                 assert worker.layerwise_keys is not None
                 make_full_key = worker.layerwise_keys.make_full_key
                 rank = worker.metadata[group_id].head_or_tp_rank
@@ -684,7 +730,7 @@ class GvaDataPlane(LayerwiseDataPlane):
                 if (
                     block_ids_by_group is None
                     or endpoint_block >= len(block_ids_by_group)
-                    or block_ids_by_group[endpoint_block] == 0
+                    or block_ids_by_group[endpoint_block] == NULL_BLOCK_ID
                 ):
                     raise ValueError("Recurrent cache endpoint has no allocated state page")
             if block_ids_by_group is None:
@@ -708,12 +754,8 @@ class GvaDataPlane(LayerwiseDataPlane):
                 if request.transfer.load_masks is not None and group_id < len(request.transfer.load_masks)
                 else None
             )
-            block_indices = [
-                block_idx
-                for block_idx in _select_block_indices(load_start_block, full_blocks, group_load_mask)
-                if block_idx != partial_block_index
-            ]
-            if any(block_idx >= full_len for block_idx in block_indices):
+            candidates = _select_block_indices(load_start_block, full_blocks, group_load_mask)
+            if any(block_idx >= full_len for block_idx in candidates):
                 logger.error(
                     "Memcache load range exceeds allocated blocks: req=%s group=%d "
                     "load_blocks=[%d,%d) allocated_blocks=%d",
@@ -725,6 +767,11 @@ class GvaDataPlane(LayerwiseDataPlane):
                 )
                 return None
 
+            block_indices = [
+                block_idx
+                for block_idx in candidates
+                if block_idx != partial_block_index and block_ids_by_group[block_idx] != NULL_BLOCK_ID
+            ]
             keys: list[str] = []
             snapshot_fallbacks: dict[int, str] = {}
             private_snapshot = (

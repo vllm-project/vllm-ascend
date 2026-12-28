@@ -1,6 +1,12 @@
 # ==========================================
 # ACTUAL TEST CASES
 # ==========================================
+recipe:
+  hf_id: Qwen/Qwen3.8-27B
+  hardware: ascend_910b
+  variant: ascend_w8a8
+  deploy_type: single_node
+
 _envs: &envs
   PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
   OMP_NUM_THREADS: "1"

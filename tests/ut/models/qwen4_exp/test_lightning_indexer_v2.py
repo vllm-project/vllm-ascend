@@ -188,12 +188,77 @@ def test_empty_query_preserves_output_without_launch(selector):
     module.prepare_qsa_lightning_v2_inputs.assert_not_called()
 
 
+@pytest.mark.parametrize("hisparse_enabled", [False, True])
+@pytest.mark.parametrize("device, rows, contiguous", [("A3", 160, False), ("A5", 1088, True)])
+def test_bf16_pages_are_remapped_only_with_hisparse(selector, monkeypatch, hisparse_enabled, device, rows, contiguous):
+    module, bindings, _, _ = selector
+    inputs = _inputs()
+    table = inputs["attn_metadata"].block_table
+    cache = Mock(spec=torch.Tensor, dtype=torch.bfloat16, shape=(2, rows, 1, 128))
+    cache.device.type = "npu"
+    cache.is_contiguous.return_value = contiguous
+    remapped = inputs["compressed_key_cache"], table + 1
+    monkeypatch.setattr(module, "get_ascend_device_type", lambda: module.AscendDeviceType[device])
+    monkeypatch.setattr(module, "_remap_bf16_indexer_pages", lambda *_: remapped)
+
+    inputs["compressed_key_cache"] = cache
+    module.qsa_select_paged_tokens_lightning_v2(**inputs, hisparse_page_tables={} if hisparse_enabled else None)
+
+    args, kwargs = bindings.lightning_indexer_v2.call_args
+    expected_cache, expected_table = remapped if hisparse_enabled else (cache, table)
+    assert args[1] is expected_cache
+    assert kwargs["block_table"].data_ptr() == expected_table.data_ptr()
+
+
+def test_oversized_indexer_pages_split_without_copying(selector):
+    module, _, _, _ = selector
+    cache = torch.empty(2, 1088, 1, 128, dtype=torch.bfloat16)
+    table = torch.tensor([[1, -1]], dtype=torch.int32)
+    dense, remapped = module._remap_bf16_indexer_pages(cache, table, {})
+    assert dense.data_ptr() == cache.data_ptr()
+    assert dense.shape[1] == 64
+    assert remapped.tolist() == [list(range(17, 34)) + [-1] * 17]
+
+
+def test_bf16_unaligned_pages_require_a_remap_only_above_the_operator_limit(selector):
+    module, _, _, _ = selector
+    cache = torch.empty(2, 1089, 1, 128, dtype=torch.bfloat16)
+    table = torch.tensor([[0, 1]], dtype=torch.int32)
+    small = cache[:, :128]
+    assert module._remap_bf16_indexer_pages(small, table, {})[0] is small
+    with pytest.raises(ValueError, match="oversized BF16 LightningIndexerV2"):
+        module._remap_bf16_indexer_pages(cache, table, {})
+
+
+def test_bf16_page_remap_reuses_only_matching_layouts_within_a_step(selector):
+    remap = selector[0]._remap_bf16_indexer_pages
+    cache, other_layer = torch.empty(2, 8, 128, 1, 128, dtype=torch.bfloat16)[:, ::2]
+    table = torch.tensor([[0, -1, 2]], dtype=torch.int32)
+    step_tables: dict[tuple[object, ...], torch.Tensor] = {}
+
+    dense, remapped = remap(cache, table, step_tables)
+    other_dense, reused = remap(other_layer, table, step_tables)
+    assert reused is remapped
+    assert dense.is_contiguous() and dense.data_ptr() == cache.data_ptr()
+    assert other_dense.data_ptr() == other_layer.data_ptr()
+
+    _, different_layout = remap(cache[:, :96], table, step_tables)
+    assert different_layout.shape != remapped.shape
+
+    # The cache uses every other page. Padding stays at -1.
+    for view in (table[:, :2], table[:, ::2], table.clone().fill_(-1)):
+        _, actual = remap(cache, view, step_tables)
+        torch.testing.assert_close(actual, torch.where(view < 0, -1, view * 2))
+
+
 def test_further_trimmed_query_regenerates_prepared_schedule(selector):
     module, bindings, _, _ = selector
     inputs = _inputs()
     inputs["attn_metadata"].qsa_lightning_v2_metadata = torch.empty(1024, dtype=torch.int32)
     inputs["query"] = inputs["query"][:4]
-    module.qsa_select_paged_tokens_lightning_v2(**inputs)
+    inputs["out"] = None
+    allocated = module.qsa_select_paged_tokens_lightning_v2(**inputs)
+    assert allocated.shape == (4, 515) and torch.all(allocated == 7)
     bindings.lightning_indexer_v2_metadata.assert_called_once()
     assert (
         bindings.lightning_indexer_v2.call_args.kwargs["metadata"]

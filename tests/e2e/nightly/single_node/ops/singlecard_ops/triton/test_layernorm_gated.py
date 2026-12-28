@@ -102,7 +102,8 @@ def layer_norm_gated_ref(
 
 
 @pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend NPU",
 )
 @pytest.mark.parametrize(
     (
@@ -179,7 +180,8 @@ def test_layer_norm_fwd_npu_correctness(
 
 
 @pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend NPU",
 )
 @torch.inference_mode()
 def test_layer_norm_fwd_npu_rejects_invalid_group_size():

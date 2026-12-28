@@ -27,3 +27,12 @@ apply globally before workers start, worker patches apply per worker.
   ALL users of the plugin, not only the opt-in feature. A patch that alters
   semantics without a feature switch (config/env) needs explicit
   justification in the PR.
+- `L2-patch#sunset-issue` [Default: MUST-FIX]: Every new monkey patch,
+  including new overrides in existing patch files, must have a dedicated
+  sunset issue as required by
+  [Patch Tracker #26187](https://github.com/vllm-project/vllm-ascend/issues/26187).
+  The corresponding `Future Plan` entry in
+  `vllm_ascend/patch/__init__.py` must include a link to the dedicated
+  sunset issue. An upstream PR or a textual removal plan alone is
+  insufficient. Contributors must also link their sunset issue back to
+  #26187 for centralized tracking.

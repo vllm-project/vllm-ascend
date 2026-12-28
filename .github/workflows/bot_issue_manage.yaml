@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   triage:
-    runs-on: linux-amd64-cpu-1-hk
+    runs-on: linux-cpu-1
     if: |
       startsWith(github.event.issue.title, '[Bug]:') ||
       startsWith(github.event.issue.title, '[Installation]:') ||
@@ -24,3 +24,17 @@ jobs:
         repo-token: ${{ secrets.GITHUB_TOKEN }}
         include-title: 1
         include-body: 0
+
+  rfc:
+    runs-on: linux-cpu-1
+    if: startsWith(github.event.issue.title, '[RFC]')
+    steps:
+    - uses: actions/github-script@v9
+      with:
+        script: |
+          await github.rest.issues.addLabels({
+            owner: context.repo.owner,
+            repo: context.repo.repo,
+            issue_number: context.issue.number,
+            labels: ['RFC']
+          })

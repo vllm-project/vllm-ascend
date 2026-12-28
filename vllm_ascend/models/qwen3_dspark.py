@@ -22,15 +22,5 @@ class AscendQwen3DSparkForCausalLM(Qwen3DSparkForCausalLM):
         # device-side draft ranking. Target verification checks every draft.
         return torch.nan_to_num(confidence, nan=1.0)
 
-    def configure_target_aux_hidden_capture(self, target_model: torch.nn.Module) -> None:
-        """Select draft auxiliary inputs, without changing target Eager/Graph mode."""
-        set_capture_mode = getattr(target_model, "set_dspark_aux_capture_materialized", None)
-        if set_capture_mode is None:
-            get_language_model = getattr(target_model, "get_language_model", None)
-            if callable(get_language_model):
-                set_capture_mode = getattr(get_language_model(), "set_dspark_aux_capture_materialized", None)
-        if set_capture_mode is not None:
-            set_capture_mode(True)
-
     def post_process(self, vllm_config: VllmConfig) -> None:
         align_draft_weights(self, self.model.fc, vllm_config)

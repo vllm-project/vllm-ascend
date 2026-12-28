@@ -24,9 +24,10 @@ from vllm.config import get_current_vllm_config
 from vllm.distributed.utils import is_weak_contiguous
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
-from vllm.model_executor.layers.fused_moe import FusedMoERouter, RoutedExperts
+from vllm.model_executor.layers.fused_moe import FusedMoEMethodBase, FusedMoERouter, RoutedExperts
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import UnquantizedFusedMoEMethod
+from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.model_executor.utils import replace_parameter
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -61,6 +62,7 @@ from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_NZ,
     _should_trans_nz,
+    empty_like_preserving_npu_format,
     maybe_trans_nz,
     npu_stream_switch,
     transpose_expert_weight_last_two_dims,
@@ -338,34 +340,6 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         return hidden_states
 
 
-def _empty_like_preserving_npu_format(tensor: torch.Tensor) -> torch.Tensor:
-    """Allocate an EPLB buffer with the source tensor's NPU storage format."""
-    if tensor.device.type != "npu":
-        return torch.empty_like(tensor)
-
-    # ACLNN-only devices force allow_internal_format=False, so torch.empty_like
-    # silently converts internal formats such as FRACTAL_NZ_C0_16 to ND. Use
-    # the explicit NPU allocator to preserve the expert's storage format.
-    assert tensor.storage_offset() == 0, (
-        "EPLB expert buffer allocation requires an offset-0 source "
-        f"tensor, but got storage_offset={tensor.storage_offset()}"
-    )
-
-    result = torch_npu.empty_with_format(
-        size=tensor.size(),
-        dtype=tensor.dtype,
-        layout=tensor.layout,
-        device=tensor.device,
-        acl_format=int(torch_npu.get_npu_format(tensor)),
-    )
-
-    assert result.stride() == tensor.stride(), (
-        "EPLB expert buffer allocation must preserve the source stride, "
-        f"but got source={tensor.stride()} and buffer={result.stride()}"
-    )
-    return result
-
-
 class EplbExpertTensorList(list[torch.Tensor]):
     """Per-expert tensors exposed through the upstream EPLB weight contract."""
 
@@ -409,7 +383,7 @@ class EplbExpertTensorList(list[torch.Tensor]):
         if func is torch.empty_like and not kwargs:
             source = args[0]
             return cls(
-                (_empty_like_preserving_npu_format(tensor) for tensor in source),
+                (empty_like_preserving_npu_format(tensor) for tensor in source),
                 source.nz_cast_spec,
             )
         return NotImplemented
@@ -456,6 +430,21 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         elif runner_type == "draft" and get_mrv2_draft_routing_config() is None:
             draft_model_config = vllm_config.speculative_config.draft_model_config
             draft_model_config.draft_moe_quant_type = self.quant_type
+
+    def _get_quant_method(
+        self,
+        prefix: str,
+        quant_config: QuantizationConfig | None,
+        moe_config: FusedMoEConfig,
+    ) -> FusedMoEMethodBase:
+        method = super()._get_quant_method(prefix, quant_config, moe_config)
+        if not moe_config.is_act_and_mul:
+            scheme = getattr(method, "quant_method", method)
+            if moe_config.activation.value not in getattr(scheme, "supported_non_gated_activations", ()):
+                raise NotImplementedError(
+                    f"{type(scheme).__name__} does not support non-gated activation {moe_config.activation.value}."
+                )
+        return method
 
     def get_expert_weights(self) -> Iterable[torch.Tensor | EplbExpertTensorList]:
         try:
@@ -613,7 +602,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             or router.capture_fn is not None
             or router.custom_routing_function is not None
             or router._expert_pool_binding is not None
-            or not router.is_fused_supported(hidden_states)
+            or not router.is_fused_supported(router_logits)
         ):
             weights, ids = self._select_experts(hidden_states, router_logits, enable_force_load_balance)
             return weights, ids, main.record_event()

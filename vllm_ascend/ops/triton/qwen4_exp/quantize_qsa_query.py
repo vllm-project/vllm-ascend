@@ -8,6 +8,7 @@ from vllm_ascend.models.qwen4_exp.c8_formats import (
     INT8_C8_QUANT_MAX,
     INT8_C8_SCALE_MIN,
 )
+from vllm_ascend.ops.triton.qwen4_exp.c8_utils import round_c8_symmetric
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
 
 _QUERY_BLOCK_ROWS = 16
@@ -37,10 +38,9 @@ def _quantize_c8_query(
         valid = rows < num_rows
         offsets = rows[:, None] * DIM + channels[None, :]
         values = tl.load(query + offsets, valid[:, None], other=0).to(tl.float32)
-        # Match the PyTorch FP32 scale and division so halfway values reach
-        # nearbyint with the same round-to-nearest-even semantics.
+        # Correct half-step errors using the FP32 scale returned below.
         scale = tl.maximum(tl.div_rn(tl.max(tl.abs(values), axis=1), QUANT_MAX), SCALE_MIN)
-        rounded = tl.extra.cann.libdevice.nearbyint(tl.div_rn(values, scale[:, None]))
+        rounded = round_c8_symmetric(values, scale[:, None])
         codes_i8 = tl.minimum(tl.maximum(rounded, -QUANT_MAX), QUANT_MAX).to(tl.int8)
         tl.store(codes + offsets, codes_i8, valid[:, None])
         tl.store(scales + rows, scale, valid)
