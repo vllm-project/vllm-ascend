@@ -1105,6 +1105,7 @@ def test_setup_compile_backend_keeps_static_kernel_flags_under_piecewise(mode):
 
     _setup_compile_backend(config, compile_backend="test_backend")
 
+    assert compilation_config.splitting_ops.count("vllm::ascend_qsa_shared_dynamic_quant") == 1
     ascend_cfg = config.additional_config["ascend_compilation_config"]
     assert ascend_cfg["enable_npugraph_ex"] is True
     assert ascend_cfg["enable_static_kernel"] is True
