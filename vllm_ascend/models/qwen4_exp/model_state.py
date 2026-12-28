@@ -73,11 +73,6 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
             max(self.max_num_tokens, max_capture), vllm_config.parallel_config.tensor_parallel_size
         )
         self.qsa_prepared_input_adapter = Qwen4ExpPreparedInputAdapter(layers.values(), max_num_tokens=rope_capacity)
-        self._use_triton_indexer_metadata = (
-            any(layer.hisparse_cache is not None for layer in layers.values())
-            and (vllm_config.speculative_config is None or vllm_config.speculative_config.method == "mtp")
-            and vllm_config.parallel_config.prefill_context_parallel_size == 1
-        )
         if self.uses_ngram_embedding and vllm_config.parallel_config.prefill_context_parallel_size > 1:
             # DualChunkSwap can put two segments of each request on one rank.
             capacity = 2 * self.max_num_reqs
@@ -145,19 +140,6 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
             # initialization. Mamba cache views now have their final strides.
             prepare_gdn_recoverssm(self.vllm_config, kv_cache_config)
 
-    def _should_use_triton_indexer(self, batch: AscendInputBatch, mode: CUDAGraphMode, for_capture: bool) -> bool:
-        if not self._use_triton_indexer_metadata:
-            return False
-        # Idle DP ranks prepare metadata as dummy captures. The Indexer
-        # builder checks uniformity and masks padded rows on every rank.
-        if mode == CUDAGraphMode.FULL and self.vllm_config.parallel_config.data_parallel_size > 1:
-            return True
-        if for_capture or batch.is_dummy:
-            return False
-        return mode == CUDAGraphMode.NONE or (
-            mode == CUDAGraphMode.FULL and batch.num_tokens == batch.num_tokens_after_padding
-        )
-
     def prepare_attn(
         self,
         input_batch: AscendInputBatch,
@@ -173,8 +155,7 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         from .qsa import qsa_metadata_build_scope
 
         full_graph = (cudagraph_mode == CUDAGraphMode.FULL) or bool(for_capture)
-        use_triton_indexer = self._should_use_triton_indexer(input_batch, cudagraph_mode, for_capture)
-        with qsa_metadata_build_scope(full_graph=full_graph, use_triton_indexer=use_triton_indexer):
+        with qsa_metadata_build_scope(full_graph=full_graph):
             metadata = super().prepare_attn(
                 input_batch,
                 cudagraph_mode,
