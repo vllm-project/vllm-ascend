@@ -6344,6 +6344,79 @@ Select the tab that matches your deployment hardware.
     If Mooncake reports a missing local DP rank on Prefill, see
     [Local DP Rank Compatibility and Troubleshooting](#glm53-a2-rc1-compatibility).
 
+### 5.3 GLM-5.3 DFlash2 MegaTree W16 {: #glm53-tree }
+
+For GLM-5.3 W4A8C8 on one Ascend 950 TP8 node, use Model Runner V2
+with the [GLM tree configuration](../../user_guide/configuration/additional_config.md#glm-53-dsa).
+The checkpoint needs ModelSlim's global QuaRot matrix. Provide the original
+unrotated BF16 `lm_head.weight` from the same target revision as a separate
+safetensors file of shape `[154880,6144]`. The draft must have rank-256
+BF16 transition codebooks and use GLM-5.3's target layers and tokenizer.
+
+```bash
+export VLLM_USE_V2_MODEL_RUNNER=1
+export HCCL_OP_EXPANSION_MODE=AIV
+export HCCL_BUFFSIZE=400
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+vllm serve /models/GLM-5.3-W4A8C8-from-MXFP8 \
+    --host 127.0.0.1 --port 8000 --served-model-name glm53-tree \
+    --tensor-parallel-size 8 --enable-expert-parallel --distributed-executor-backend mp \
+    --max-model-len 16384 --max-num-seqs 8 --max-num-batched-tokens 2048 \
+    --block-size 128 --gpu-memory-utilization 0.88 --dtype bfloat16 \
+    --no-async-scheduling --no-enable-prefix-caching --generation-config vllm \
+    --quantization ascend --kv-cache-dtype fp8 --attention_config.indexer_kv_dtype fp8 \
+    --speculative-config '{"method":"dflash","model":"/models/GLM-5.3-DFlash2","num_speculative_tokens":15,"kv_cache_dtype":"auto"}' \
+    --additional-config '{"tree_spec_config":{"budget":15,"candidate_size":16,"draft_lm_head":"/models/glm53/head.safetensors"},"ascend_compilation_config":{"enable_npugraph_ex":false}}' \
+    --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[16,32,48,64,80,96,112,128]}' \
+    --per-request-spec-decode-metrics summary
+```
+
+The 2,048-token step limit bounds the prefill communication size.
+Long prompts are processed in chunks and can still use the 16,384-token
+context. For BF16 activations with hidden size 6,144, a 2,048-row
+all-reduce has a payload of 24 MiB per rank.
+
+Check the model list and generate a complete reply before benchmarking.
+
+```bash
+curl -fsS http://127.0.0.1:8000/v1/models
+curl -fsS http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' \
+    -d '{"model":"glm53-tree","messages":[{"role":"user","content":"What is 6 times 7?"}],"temperature":0,"max_tokens":64}'
+```
+
+For a mixed workload, set `temperature=0` for greedy requests and use
+`top_p=1`, `top_k=-1` and `min_p=0` for positive temperatures. The
+[benchmark client](../../../../benchmarks/benchmark_glm_tree_gsm8k.py)
+uses 50 greedy and 50 temperature-0.5 requests per concurrency. Provide
+a JSON array of GSM8K test records in source order, with the zero-based
+index `i`, the same four-shot `input_ids` for every run, and the
+numeric reference `ref`. Each run needs a new output directory.
+
+```bash
+python benchmarks/benchmark_glm_tree_gsm8k.py --inputs inputs.json --output results --concurrency 1 2 4 8
+```
+
+The client excludes warmup, checks streamed prompt IDs, and verifies
+per-request speculative histograms against the dedicated server's counters.
+Inspect the server logs for the DFlash2 tree proposal, DSA tree verification
+and accepted KV commit. For a synchronous W16 step, the target verifies
+at most one root plus 15 candidates. The tree uses raw model scores without
+offline calibration. Positive temperatures affect only target sampling.
+The draft uses the original Top-K logits and transition scores for every
+request. The verifier follows the target draw through the fixed tree.
+
+For a linear DFlash2 comparison, keep the target, draft, TP, context window,
+graph sizes and request mix unchanged. Replace only `--additional-config`
+with the following option so that the same unrotated BF16 draft head is loaded.
+
+```bash
+--additional-config '{"dflash2_draft_lm_head":"/models/glm53/head.safetensors","ascend_compilation_config":{"enable_npugraph_ex":false}}'
+```
+
+Check for `AscendDFlash2Speculator` and the linear verification logs.
+The native chain follows one candidate per position and uses the standard
+vLLM verification sampler.
+
 ## 6 Functional Verification {: #6-functional-verification }
 
 Use the served model name configured in the selected script. The GLM-5.3 A3 ordinary PD, pooled PD and 1M examples use `glm5`; replace `glm` with `glm5` in the requests below for those examples. For colocated deployment, use the API-facing node and its configured HTTP port. For PD deployment, use the proxy host and port `8000`; do not send client requests to a headless worker.

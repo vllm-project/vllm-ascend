@@ -42,6 +42,7 @@ from vllm_ascend.attention.sparse_flash_mla import (
     quant_sparse_flash_mla_metadata,
     sparse_flash_mla_metadata,
 )
+from vllm_ascend.attention.tree_attention.dsa_layout import TreeSFARows
 from vllm_ascend.attention.utils import (
     SFA_QSFA_TILE_SIZE,
     AscendCommonAttentionMetadata,
@@ -642,6 +643,9 @@ class AscendSFAMetadata:
     smla_topk_length: torch.Tensor | None = None
     smla_valid_mask: torch.Tensor | None = None
     smla_sinks: torch.Tensor | None = None
+    # A tree row may see fewer keys than its linear causal length.
+    trim_tree_padding: bool = False
+    tree_sfa_rows: TreeSFARows | None = None
 
 
 M = TypeVar("M", bound=AscendSFAMetadata)
@@ -1895,6 +1899,15 @@ class AscendSFAImpl(MLAAttentionImpl):
         if self.qk_rope_head_dim == 0:
             # Present packed NoPE cache with the logical page size used by its metadata.
             kv_cache = (_view_cache_as_operator_pages(kv_cache[0], attn_metadata.block_size), *kv_cache[1:])
+        # MLA cache writes, query projections, and IndexShare stay in the
+        # original packed order. Only attention consumes the per-path counts.
+        tree = getattr(attn_metadata, "tree_sfa_rows", None)
+        if isinstance(tree, TreeSFARows):
+            if block_table is not None:
+                raise ValueError("GLM tree row views require the original MLA table")
+            block_table = tree.block_table
+            actual_seq_lengths_query = tree.ends
+            actual_seq_lengths_key = tree.lengths
         output = DeviceOperator.execute_sparse_flash_attention_process(
             self,
             ql_nope,
@@ -2382,16 +2395,24 @@ class AscendSFAImpl(MLAAttentionImpl):
             assert indexer_attn_metadata is not None
             self._prepare_indexer_metadata(indexer_attn_metadata, attn_metadata)
             self._before_indexer(attn_metadata)
+            # A short, fully visible W16 step may supply the exact restored
+            # slots once. Persist every K row for the next (possibly long)
+            # step, and publish to IndexShare just like a normal refresh.
+            tree = getattr(attn_metadata, "tree_sfa_rows", None)
+            ordered = tree.ordered_slots if isinstance(tree, TreeSFARows) else None
             topk_indices = self.indexer(
                 hidden_states,
                 q_c,
                 k_hidden_states,
                 indexer_attn_metadata,
                 compute_topk=not self.skip_topk
+                and ordered is None
                 and (has_local_query or getattr(indexer_attn_metadata, "kv_gather_block_ids", None) is not None),
             )
             # Release pending indexer receive buffers after their consumer.
             k_hidden_states = None
+            if ordered is not None and not self.skip_topk and has_local_query:
+                topk_indices = ordered
             if self.skip_topk:
                 topk_indices = self._get_indexcache_topk_indices(topk_num_tokens)
             elif self.use_index_cache and has_local_query:

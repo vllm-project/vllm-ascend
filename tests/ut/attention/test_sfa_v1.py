@@ -35,6 +35,7 @@ from vllm_ascend.attention.sfa_v1 import (
     custom_kv_rmsnorm_rope,
     turboquant_kv_rmsnorm_rope,
 )
+from vllm_ascend.attention.tree_attention.dsa_layout import TreeSFARows
 from vllm_ascend.attention.utils import get_sfa_qsfa_packed_head_dim, get_tq_packed_bytes
 from vllm_ascend.device.device_op import BaseDeviceAdaptor, DeviceOperator
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -125,6 +126,59 @@ class TestAscendSFADeviceOperator(TestBase):
             actual_seq_lengths_key,
         )
 
+    def test_tree_sfa_uses_visible_counts_and_keeps_original_mla_layout(self):
+        impl, q, rope, indices, meta, ends, lens = self._make_common_inputs()
+        impl.enable_sparse_sfa_turboquant = False
+        impl.enable_sparse_sfa_c8 = True
+        impl.use_glm_int8_qsfa = False
+        impl.is_kimi_k31 = False
+        cache = torch.empty((3, 128, 1, 656), dtype=torch.float8_e4m3fn)
+        table = torch.tensor([[2, 1]], dtype=torch.int32)
+        meta.block_table = table
+        view = TreeSFARows(
+            torch.tensor([1, 2, 3], dtype=torch.int32),
+            torch.tensor([128, 129, 129], dtype=torch.int32),
+            table.repeat(3, 1),
+        )
+        meta.tree_sfa_rows = view
+        for trim in (False, True):
+            meta.trim_tree_padding = trim
+            result = torch.empty_like(q)
+            with (
+                self.subTest(custom=trim),
+                patch("vllm_ascend.attention.sfa_v1.DeviceOperator", BaseDeviceAdaptor),
+                patch(
+                    "vllm_ascend.device.device_op.torch_npu.npu_kv_quant_sparse_flash_attention",
+                    create=True,
+                    return_value=result,
+                ) as native,
+                patch.object(
+                    torch.ops._C_ascend,
+                    "npu_kv_quant_sparse_flash_attention_vllm",
+                    create=True,
+                    return_value=(result, None, None),
+                ) as custom,
+            ):
+                actual = AscendSFAImpl._execute_sparse_flash_attention_process(
+                    impl, q, rope, (cache,), indices, meta, ends, lens
+                )
+                with self.assertRaises(ValueError):
+                    AscendSFAImpl._execute_sparse_flash_attention_process(
+                        impl, q, rope, (cache,), indices, meta, ends, lens, block_table=table
+                    )
+                self.assertIs(actual, result)
+                chosen, unused = (custom, native) if trim else (native, custom)
+                chosen.assert_called_once()
+                unused.assert_not_called()
+                params = chosen.call_args.kwargs
+                self.assertIs(params["actual_seq_lengths_query"], view.ends)
+                self.assertIs(params["actual_seq_lengths_kv"], view.lengths)
+                self.assertIs(params["block_table"], view.block_table)
+                self.assertIs(params["sparse_indices"], indices)
+                self.assertIs(params["key"], cache)
+                self.assertIs(params["value"], cache)
+                self.assertIs(meta.block_table, table)
+
     def test_execute_sparse_flash_attention_returns_softmax_components(self):
         (
             impl,
@@ -204,6 +258,36 @@ class TestAscendSFADeviceOperator(TestBase):
         self.assertIsNone(mock_sfa.call_args.kwargs["query_rope"])
         self.assertIsNone(mock_sfa.call_args.kwargs["key_rope"])
         self.assertTrue(mock_sfa.call_args.kwargs["return_softmax_lse"])
+
+    def test_tree_c8_trims_invalid_indices_without_lse(self):
+        impl, nope, rope, indices, meta, qlen, klen = self._make_common_inputs()
+        impl.is_kimi_k31 = False
+        impl.use_glm_int8_qsfa = False
+        cache = (torch.empty(4, 1, 1, 656, dtype=torch.float8_e4m3fn),)
+        expected = torch.empty_like(nope)
+        with (
+            patch.object(
+                torch.ops._C_ascend,
+                "npu_kv_quant_sparse_flash_attention_vllm",
+                create=True,
+                return_value=(expected, None, None),
+            ) as tree,
+            patch(
+                "vllm_ascend.device.device_op.torch_npu.npu_kv_quant_sparse_flash_attention",
+                create=True,
+                return_value=expected,
+            ) as linear,
+        ):
+            for trim in (False, True):
+                meta.trim_tree_padding = trim
+                result = DeviceOperator.execute_sparse_flash_attention_process(
+                    impl, nope, rope, cache, indices, meta, qlen, klen
+                )
+                self.assertIs(result, expected)
+                self.assertEqual(tree.call_count, int(trim))
+                self.assertEqual(linear.call_count, 1)
+        self.assertFalse(tree.call_args.kwargs["return_softmax_lse"])
+        self.assertIs(tree.call_args.kwargs["sparse_indices"], indices)
 
     def test_execute_sparse_flash_attention_c8_returns_softmax_components(self):
         (

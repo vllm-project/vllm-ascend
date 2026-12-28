@@ -73,6 +73,8 @@ The following table lists additional configuration options available in vLLM Asc
 | `enable_pcp_o_proj_weight_sharding` | bool | `True` | Whether PCP shards O-projection weights across the PCP group. This option controls SFA-PCP `o_proj` and DSA-PCP two-stage O-projection (`wo_a`/`wo_b`). If the weight method or PCP partition does not support sharding, the option is disabled with a warning. Set it to `false` at server startup to disable sharding. Other attention backends do not use this option. |
 | `enable_pcp_embedding_lmhead_weight_sharding` | bool | `True` | Whether PCP shards embedding and LM Head weights across PCP ranks inside each TP shard. This option is enabled by default, takes effect when PCP size is greater than 1, and is incompatible with batch-sharded sampling (`enable_batch_sharded_sampling`) and fine-grained TP for these modules. |
 | `rejection_sampler_config`          | dict | `{}`    | Configures entropy verification for speculative decoding. |
+| `dflash2_draft_lm_head` | string | Omitted | Original unrotated BF16 `lm_head.weight` safetensors file for [linear GLM DFlash2](#glm-53-dsa). Mutually exclusive with `tree_spec_config`. |
+| `tree_spec_config`                  | dict | Omitted | Enables [DFlash2 MegaTree](#dflash2-megatree) with a per-request draft node budget. |
 | `multistream_dsv4_dsa_overlap`      | bool | `True`  | Whether to enable DSA multi-stream overlap for DeepSeek V4. For PCP batches with global prefill, this option controls overlap of local Q projection with global cache preparation on nonempty query shards. Set it to `false` to run these operations serially.  |
 | `engram_config` | dict | `None` | Engram storage options with an optional `embedded_pool` or `standalone_pool`. Without either pool, preserve the existing local storage path. See <a href="#engram_config">engram_config</a>. |
 | `rl_config`                        | dict | `{}`    | One-click RL mode configuration. See <a href="#rl_config">rl_config</a> for all fields, the two deployment modes, usage examples, and the migration guide. |
@@ -606,3 +608,56 @@ Legacy transfer and speculative scheduling modes that cannot preserve the
 checkpoint boundary keep the existing prefill fallback.
 
 Validate correctness, quality and performance on the deployment hardware before deploying in production.
+
+## DFlash2 MegaTree
+
+[GLM-5.3 DSA on Ascend 950](../../tutorials/models/GLM5.2.md#glm53-tree) supports
+DFlash2 MegaTree with Model Runner V2. Set `method` to `"dflash"` and
+`num_speculative_tokens` to 15. Omit `tree_spec_config` to keep the standard path.
+
+| Field in `tree_spec_config` | Type | Default | Supported value |
+| --- | --- | --- | --- |
+| `budget` | integer | Required | 15 non-root nodes per request |
+| `candidate_size` | integer | 16 | 16 candidate tokens per position |
+| `draft_lm_head` | string | Required | A local safetensors file with the original BF16 `lm_head.weight` |
+
+### GLM-5.3 DSA
+
+Use a ModelSlim QuaRot GLM-5.3 checkpoint with BF16 activations, an FP8
+Top-2048 indexer, a matching DFlash2 draft, and the original unrotated BF16
+`lm_head.weight`. The file must contain the unmodified projection before
+folding the target's final normalization. Set TP8, synchronous scheduling,
+128-token pages, at most eight sequences, and a context limit of 16384.
+
+```json
+{
+  "tree_spec_config": {
+    "budget": 15,
+    "candidate_size": 16,
+    "draft_lm_head": "/models/glm53/head.safetensors"
+  }
+}
+```
+
+Use contiguous rank-256 BF16 transition codebooks. The root and 15
+non-root nodes occupy 16 target rows. Each draft position
+contributes 16 candidates. All requests use the unscaled draft logits
+and transition scores. Proposal generation is deterministic for fixed
+hidden states. Only the target samples at positive temperature. The tree
+uses neither shared draft noise nor offline calibration.
+Different temperatures may share a batch. Disable prefix caching and KV
+transfer. Pipeline and context parallel sizes must be 1.
+
+To run the linear DFlash2 candidate walk with the same original projection,
+omit `tree_spec_config` and set `dflash2_draft_lm_head` to the same file.
+Keep `method=dflash` and `num_speculative_tokens=15`. This uses the native
+chain verifier without MegaTree, private branch pages or tree commits.
+Omitting both keys preserves the default loader for existing configurations.
+
+### Sampling
+
+MegaTree supports greedy decoding (`temperature=0`) and temperature sampling.
+For a positive temperature, set `top_k` to 0 or -1, `top_p` to 1 and `min_p`
+to 0. The verifier follows the branch matching each target token. Output
+logprobs, logit processors, structured outputs and sampling penalties are
+unsupported.

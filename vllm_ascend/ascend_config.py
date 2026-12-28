@@ -32,6 +32,7 @@ from pydantic_core import ArgsKwargs
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 
+from vllm_ascend.attention.tree_attention.common_tree import TreeSpecConfig, get_tree_spec_config
 from vllm_ascend.config_utils import config
 from vllm_ascend.device.device_config import get_ascend_device_type, is_950
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
@@ -978,6 +979,9 @@ class AscendConfig:
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
     quantized_all_reduce_config: QuantizedAllReduceConfig = dataclasses.field(default_factory=QuantizedAllReduceConfig)
+    tree_spec_config: TreeSpecConfig | None = None
+    # Optional original BF16 draft projection for linear DFlash2 on QuaRot targets.
+    dflash2_draft_lm_head: str | None = Field(default=None, min_length=1)
 
     # ---- sub-configs declared later in this module ----
     # Lambdas defer class lookup until construction, after module initialization.
@@ -2309,6 +2313,20 @@ def _is_ascend_config_initialized(config: AscendConfig | None) -> bool:
     return hasattr(config, "ascend_compilation_config") and hasattr(config, "eplb_config")
 
 
+def validate_dflash2_draft_head(vllm_config: VllmConfig, tree: TreeSpecConfig | None) -> None:
+    """Keep linear DFlash2 on its native path when it needs a separate projection."""
+    spec = vllm_config.speculative_config
+    draft = getattr(spec, "draft_model_config", None)
+    if tree is not None:
+        raise ValueError("Use tree_spec_config.draft_lm_head alone for MegaTree")
+    if (
+        getattr(spec, "method", None) != "dflash"
+        or "DFlash2DraftModel" not in (getattr(draft, "architectures", None) or ())
+        or "GlmMoeDsaForCausalLM" not in vllm_config.model_config.architectures
+    ):
+        raise ValueError("dflash2_draft_lm_head requires GLM DSA and a DFlash2 draft model")
+
+
 def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     from vllm_ascend.platform import apply_ascend_breakable_cudagraph_allowlist
 
@@ -2424,6 +2442,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         "scheduler_config",
         "sparse_kv_offload_config",
         "eplb_config",
+        "tree_spec_config",
         # Factory-injected: derived from additional_config.enable_kvpp + TP.
         "enable_kvpp",
         "kvpp_config",
@@ -2477,6 +2496,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         scheduler_config=sched,
         sparse_kv_offload_config=sparse_kv,
         eplb_config=eplb_config,
+        tree_spec_config=get_tree_spec_config(vllm_config),
         kvpp_config=kvpp_config,
         dump_config_path=dump_config_path,
         runtime_config_path=runtime_boot.path,
@@ -2496,6 +2516,12 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     new_config.xlite_graph_config._validate_preconditions(vllm_config)
     if is_draft:
         return new_config
+    if new_config.tree_spec_config is not None:
+        if not is_950():
+            raise ValueError("GLM MegaTree requires Ascend 950")
+        new_config.tree_spec_config.validate_runtime(vllm_config)
+    if new_config.dflash2_draft_lm_head is not None:
+        validate_dflash2_draft_head(vllm_config, new_config.tree_spec_config)
     if _is_ascend_config_initialized(new_config):
         _ASCEND_CONFIG = new_config
         _INIT_VLLM_CONFIG = vllm_config

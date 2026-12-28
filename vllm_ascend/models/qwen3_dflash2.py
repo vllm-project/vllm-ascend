@@ -444,17 +444,38 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
         return names
 
     def post_process(self, vllm_config: VllmConfig) -> None:
+        from pathlib import Path
+
+        from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config
+
+        tree = get_tree_spec_config(vllm_config)
+        # The chain uses its own config key so loading the same original
+        # head does not opt it into tree proposal or verification.
+        draft_head = (
+            tree.draft_lm_head
+            if tree
+            else (getattr(vllm_config, "additional_config", None) or {}).get("dflash2_draft_lm_head")
+        )
         if get_rotation_path(vllm_config) is None:
+            if draft_head:
+                raise ValueError("An original DFlash2 draft LM head requires a ModelSlim global_rotation")
             return
+        if draft_head and not Path(draft_head).is_file():
+            raise ValueError("draft_lm_head must point to the original BF16 lm_head.weight safetensors file")
         if not hasattr(self.model, "fc"):
             raise ValueError("DFlash2 with a QuaRot target requires auxiliary hidden states.")
-        align_draft_weights(self, self.model.fc, vllm_config)
+        if draft_head:
+            align_draft_weights(self, self.model.fc, vllm_config, draft_lm_head=draft_head)
+        else:
+            align_draft_weights(self, self.model.fc, vllm_config)
 
-    def compute_candidates(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def compute_candidates(
+        self, hidden_states: torch.Tensor, *, top_k: int | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         if not isinstance(self.lm_head.quant_method, UnquantizedEmbeddingMethod):
             raise ValueError("DFlash2 requires an unquantized target LM head for candidate TopK.")
 
-        selector = self.model.candidate_selector
+        candidate_count = self.model.candidate_selector.top_k if top_k is None else top_k
         num_rows = hidden_states.shape[0]
         hidden_states = _maybe_gather_lm_head_hidden_states(
             hidden_states, self.lm_head, self.lmhead_tp_candidate_capacity
@@ -463,7 +484,7 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
         num_pad = self.lm_head.shard_indices.num_org_vocab_padding
         if num_pad > 0:
             logits[..., -num_pad:] = -float("inf")
-        values, ids = torch.topk(logits, selector.top_k, dim=-1)
+        values, ids = torch.topk(logits, candidate_count, dim=-1)
         ids = ids.to(torch.int64) + self.lm_head.shard_indices.org_vocab_start_index
 
         values, ids = _gather_lm_head_candidates(values, ids, self.lm_head, num_rows)

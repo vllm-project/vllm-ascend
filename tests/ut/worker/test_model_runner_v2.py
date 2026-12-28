@@ -3673,3 +3673,87 @@ def test_supports_v2_triton_warmup():
             assert runner.supports_v2_triton_warmup() is expected, (
                 f"lmhead_tp={lmhead_tp} finegrained_graph={finegrained_graph}"
             )
+
+
+def test_glm_commit_keeps_sparse_and_indexer_roles_in_mixed_group():
+    from types import SimpleNamespace as NS
+
+    from vllm.v1.kv_cache_interface import KVCacheGroup, MLAAttentionSpec, SparseCacheRole
+
+    from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+    from vllm_ascend.worker.v2.tree_spec_manager import _build_kv_tables, _glm_commit_layers
+
+    kw = dict(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.float8_e4m3fn)
+    specs = {
+        "target": MLAAttentionSpec(**kw, cache_role=SparseCacheRole.SPARSE),
+        "li": AscendSFAIndexerCacheSpec(**kw, cache_role=SparseCacheRole.INDEXER, cache_sparse_li_c8=True),
+        "draft": MLAAttentionSpec(**kw),
+        "compressed": MLAAttentionSpec(**kw, tokens_per_state=4),
+    }
+    group = KVCacheGroup(kv_cache_specs=specs, manager_config=MagicMock(), block_size=128)
+    assert _glm_commit_layers(group, {"draft"}) == {"target": False, "li": True}
+    # Both target bindings point at this group's logical pages; the
+    # indexer alone has 256 additional physical scratch pages.
+    latent = torch.empty(4, 128, 1, 656, dtype=torch.uint8)
+    keys = torch.empty(260, 128, 1, 128, dtype=torch.float8_e4m3fn)
+    scales = torch.empty(260, 128, 1, 1, dtype=torch.float32)
+    context = {
+        "target": NS(kv_cache=(latent, torch.empty(4, 128, 1, 0))),
+        "li": NS(kv_cache=(keys, scales)),
+    }
+    cfg = NS(
+        additional_config={"tree_spec_config": {"budget": 15, "candidate_size": 16, "draft_lm_head": "head"}},
+        model_config=NS(hf_text_config=NS(num_hidden_layers=1, indexer_types=["full"])),
+    )
+    runner = NS(
+        vllm_config=cfg,
+        compilation_config=NS(static_forward_context=context),
+        kv_cache_config=NS(kv_cache_groups=[group]),
+        speculator=NS(draft_attn_layer_names={"draft"}),
+        block_tables=NS(block_tables=[NS(gpu=torch.ones((8, 128), dtype=torch.int32))], block_sizes=[128]),
+        kernel_block_sizes=[128],
+    )
+    tables = _build_kv_tables(runner)
+    assert tables["layers"] == 3 and tables["max_row"] == 164
+    assert tables["bases"].tolist() == [x.data_ptr() for x in (latent, keys, scales)]
+    assert tables["group"].tolist() == [0, 0, 0]
+    assert tables["widths"].tolist() == [164, 32, 1]
+    assert tables["capacity"].tolist() == [4, 260, 260]
+
+
+def test_glm_tree_reuses_request_tokens_and_resets_only_readmitted_slots():
+    from vllm_ascend.attention.tree_attention.common_tree import TreeShape
+    from vllm_ascend.worker.v2.tree_spec_manager import AscendTreeSpecManager
+
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.max_num_reqs = 2
+    tokens = torch.arange(30).view(2, 15)
+    runner.req_states = SimpleNamespace(draft_tokens=tokens, req_id_to_index={"kept": 0})
+    shape = TreeShape(15, 15)
+    manager = AscendTreeSpecManager(runner, shape)
+    runner.tree_spec_manager = manager
+    layout = manager.tree_layout
+    assert layout.tokens is tokens
+    layout.num_nodes.fill_(15)
+    layout.visibility.fill_(True)
+    layout.depths.fill_(2)
+    layout.parents.fill_(1)
+    layout.first_child.fill_(1)
+    layout.next_sibling.fill_(2)
+    output = SimpleNamespace(scheduled_new_reqs=[SimpleNamespace(req_id="resumed")])
+
+    def admit(scheduler_output):
+        runner.req_states.req_id_to_index[scheduler_output.scheduled_new_reqs[0].req_id] = 1
+        tokens[1].zero_()
+
+    with patch.object(GPUModelRunner, "add_requests", side_effect=admit):
+        runner.add_requests(output)
+    assert layout.num_nodes.tolist() == [15, 0]
+    assert layout.visibility[0].all() and not layout.visibility[1].any()
+    assert layout.depths[0].eq(2).all() and not layout.depths[1].any()
+    for links in (layout.parents, layout.first_child, layout.next_sibling):
+        assert links[0].ge(1).all() and links[1].eq(-1).all()
+    assert layout.gather(torch.tensor([1, 0])).tokens[1].tolist() == list(range(15))
+    runner.req_states.draft_tokens = tokens[:, :7]
+    with pytest.raises(ValueError, match="draft node"):
+        AscendTreeSpecManager(runner, shape)
