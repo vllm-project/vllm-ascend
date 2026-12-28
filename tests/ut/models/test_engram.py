@@ -1232,7 +1232,7 @@ def test_prepare_engram_batches_host_uva_tp_all_gather(monkeypatch, use_output_b
         ids = local_hashes[:, slot, :2].to(torch.bfloat16).unsqueeze(-1)
         part = ids.expand(num_local_tokens, 2, 4) + tables[lid].layer_scale
         expected = torch.cat([part, part + 100.0], dim=1).flatten(1)
-        if use_output_buffers:
+        if output_buffers is not None:
             assert lookups[lid] is output_buffers[lid]
             torch.testing.assert_close(lookups[lid][:num_local_tokens], expected)
             assert torch.all(lookups[lid][num_local_tokens:] == 0)
