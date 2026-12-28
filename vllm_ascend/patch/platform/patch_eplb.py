@@ -30,6 +30,7 @@ from vllm_ascend.distributed.eplb.eplb_state import (
     AscendEplbState,
 )
 from vllm_ascend.distributed.eplb.placement import ACTIVE_STATIC_CONTROLLER
+from vllm_ascend.utils import vllm_version_is
 
 _PATCH_MARKER = "_vllm_ascend_eplb_patch"
 _ASCEND_EPLB_POLICIES = ("default", "stair")
@@ -389,10 +390,16 @@ def _patch_changed_layer_transfer() -> None:
     def _transfer_cycle(state, stream, is_profile, *args, **kwargs):
         if not isinstance(state, AscendEplbState) or is_profile:
             return original(state, stream, is_profile, *args, **kwargs)
-        # v0.35 only passes the first three arguments. Main captures the
-        # publication epoch and group before consuming the device signal.
-        epoch = args[0] if args else kwargs.get("reset_epoch", getattr(state, "rearrange_epoch", state.ft_reset_epoch))
-        group = args[1] if len(args) > 1 else kwargs.get("eplb_cpu_group", getattr(state, "rearrange_cpu_group", None))
+        if vllm_version_is("0.35.0"):
+            # v0.35 only passes the first three arguments; core records the
+            # publication epoch and group on the state before consuming it.
+            epoch = getattr(state, "rearrange_epoch", state.ft_reset_epoch)
+            group = getattr(state, "rearrange_cpu_group", None)
+        else:
+            # Main captures the publication epoch and group before consuming
+            # the device signal and passes them to the cycle.
+            epoch = args[0] if args else kwargs["reset_epoch"]
+            group = args[1] if len(args) > 1 else kwargs["eplb_cpu_group"]
         if group is None:
             group = get_eplb_group().cpu_group
         try:

@@ -18,8 +18,8 @@ from vllm.distributed.eplb import eplb_state as upstream
 from vllm.utils.network_utils import get_open_port
 
 from vllm_ascend.distributed.eplb import eplb_state as ascend
+from vllm_ascend.distributed.eplb.async_transfer import _prepare_commit_maps
 from vllm_ascend.distributed.eplb.explicit_transfer import stage_explicit_layer_transfer
-from vllm_ascend.patch.platform import patch_eplb
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
 _RANKS = 2
@@ -98,7 +98,7 @@ def _verify_export(rank: int, device: torch.device, local_path: Path, rank0_path
     dist.barrier()
     assert not rank0_path.exists() and not rank1_path.exists()
 
-    physical, logical, counts = patch_eplb._prepare_commit_maps(model_state, target)
+    physical, logical, counts = _prepare_commit_maps(model_state, target)
     for layer in range(len(old)):
         sources = target[layer].numpy().reshape(_RANKS, _SLOTS)
         metadata = stage_explicit_layer_transfer(
@@ -112,7 +112,7 @@ def _verify_export(rank: int, device: torch.device, local_path: Path, rank0_path
             communicator,
             layer_idx=layer,
         )
-        model_state.pending_result = patch_eplb._AscendAsyncLayerResult(
+        model_state.pending_result = ascend._AscendAsyncLayerResult(
             layer_idx=layer,
             new_physical_to_logical_map=physical[layer],
             new_logical_to_physical_map=logical[layer],
