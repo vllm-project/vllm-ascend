@@ -17,7 +17,7 @@ indices are different coordinate systems; callers must not interchange them.
 | `quantize_mxfp4_indexer.py`: `write_mxfp4_indexer_cache` | BF16 `[T,128]`, page/row slots `[T,2]`, strided UINT8 cache planes | Fuse quantization with cache writes. Invalid slots leave the cache unchanged. Preserve 64-bit address arithmetic for large physical page strides. |
 | `fold_indexer_cache.py`: `fold_indexer_cache_rows` | K `[N,B,1,64]`, scales `[N,B,1,4]`, slots; folded `[N,B/8,1,544]` | Copy only updated rows into eight-row groups: 512 key bytes followed by 32 scale bytes. This is a layout conversion, with no requantization. |
 | `prepare_indexer_indices.py`: `prepare_indexer_indices` | INT32 top-k `[T,K]`, positions and compression ratio; indices and optional lengths | Filter invisible compressed rows, sort surviving row indices chronologically and pad with `-1`. The FP32 bitwise sort keys preserve integer ordering without numeric conversion. |
-| `spec_decode/dspark_swa_indices.py`: `build_dspark_swa_indices_triton` | Query boundaries and sequence lengths | Build DSpark's shared visible window for queries belonging to the same request; padded graph rows have zero valid length. |
+| `spec_decode/dspark_swa_indices.py`: `build_dspark_swa_indices_triton` | Query boundaries and sequence lengths; optional INT32 indices `[T,1,W]` and lengths `[T,1]` output buffers | Build DSpark's shared visible window for queries belonging to the same request; padded graph rows have zero valid length. Optional output buffers retain their addresses for graph replay. |
 
 ## Current hardware usage
 

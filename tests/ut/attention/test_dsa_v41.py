@@ -10,7 +10,7 @@ import pytest
 import torch
 
 from vllm_ascend import utils as ascend_utils
-from vllm_ascend.attention import dsa_v41
+from vllm_ascend.attention import dsa_v1, dsa_v41
 from vllm_ascend.attention.context_parallel import dsa_v41_cp
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41Impl, DeepseekV41PreparedIndexer
 from vllm_ascend.models.deepseek_v41 import indexer as v41_indexer
@@ -642,3 +642,184 @@ def test_indexer_select_projected_forwards_max_model_len(monkeypatch):
     args, kwargs = prepare.call_args
     assert res is out and args[0].shape == (2, 4) and args[1] is pos and args[2] == 2
     assert kwargs == {"indices_output": out, "lengths_output": lens, "max_model_len": 131072}
+
+
+def test_noncausal_dspark_swa_writes_directly_into_persistent_buffers(monkeypatch):
+    builder = dsa_v41.AscendDSAV41MetadataBuilder.__new__(dsa_v41.AscendDSAV41MetadataBuilder)
+    builder._window_size = 128
+    builder._max_tokens = 16
+    builder._dspark_num_query_per_req = 4
+    builder._dspark_swa_indices = None
+    builder._dspark_swa_lengths = None
+    builder._dspark_swa_replay_views = dsa_v41.DecodeReplayPrefixViews()
+    builder._a5_causal_swa_indices = None
+    builder._a5_causal_swa_lengths = None
+    builder._uses_a5_packed_cache = False
+    builder.common_v41_batch_metadata = {}
+    builder.common_v41_smla_metadata = {}
+    builder.vllm_config = SimpleNamespace(speculative_config=SimpleNamespace(num_speculative_tokens=3))
+
+    copy_calls = []
+    orig_copy = torch.Tensor.copy_
+
+    def tracked_copy(self, src, *args, **kwargs):
+        copy_calls.append((self, src))
+        return orig_copy(self, src, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "copy_", tracked_copy)
+
+    step = 0
+
+    def fake_build(*args, indices_output=None, lengths_output=None, **kwargs):
+        nonlocal step
+        step += 1
+        assert kwargs["use_logical_indices"] is True
+        assert kwargs["num_query_per_req"] == 4
+        assert indices_output is not None and lengths_output is not None
+        indices_output.fill_(step)
+        lengths_output.fill_(step + 10)
+        return indices_output, lengths_output
+
+    monkeypatch.setattr(dsa_v41, "build_dspark_swa_indices", fake_build)
+
+    def run_step(num_tokens: int):
+        common = SimpleNamespace(
+            causal=False,
+            max_seq_len=32,
+            replay_start=None,
+            block_table_tensor=torch.zeros((2, 4), dtype=torch.int32),
+            query_start_loc=torch.tensor([0, num_tokens], dtype=torch.int32),
+        )
+        req = dsa_v41.AscendDSAV41Metadata(
+            block_table=torch.zeros((1, 4), dtype=torch.int32),
+            query_start_loc=torch.tensor([0, num_tokens], dtype=torch.int32),
+            seq_lens=torch.tensor([16], dtype=torch.int32),
+            slot_mapping=torch.full((num_tokens,), -1, dtype=torch.int64),
+            compress_ratio=1,
+            storage_block_size=128,
+            is_compressor_state=False,
+            cache_kind="swa",
+            num_actual_tokens=num_tokens,
+            num_input_tokens=num_tokens,
+            num_reqs=1,
+        )
+        builder._prepare_query_inputs(common, req)
+        return req
+
+    first = run_step(4)
+    assert builder._dspark_swa_indices is not None and builder._dspark_swa_lengths is not None
+    assert builder._dspark_swa_indices.shape == (16, 1, 256)
+    assert builder._dspark_swa_lengths.shape == (16, 1)
+    assert first.ori_sparse_indices is not None and first.ori_topk_length is not None
+    assert first.ori_sparse_indices.data_ptr() == builder._dspark_swa_indices.data_ptr()
+    assert first.ori_topk_length.data_ptr() == builder._dspark_swa_lengths.data_ptr()
+    assert torch.all(first.ori_sparse_indices == 1)
+    assert torch.all(first.ori_topk_length == 11)
+
+    # Same size replay reuses the exact cached prefix view objects without copy_.
+    second = run_step(4)
+    assert second.ori_sparse_indices is first.ori_sparse_indices
+    assert second.ori_topk_length is first.ori_topk_length
+    assert torch.all(second.ori_sparse_indices == 2)
+    assert torch.all(second.ori_topk_length == 12)
+
+    # Different active size and zero-token step keep the same backing storage.
+    third = run_step(2)
+    assert third.ori_sparse_indices is not None and third.ori_topk_length is not None
+    assert third.ori_sparse_indices.shape == (2, 1, 256)
+    assert third.ori_topk_length.shape == (2, 1)
+    assert third.ori_sparse_indices.data_ptr() == builder._dspark_swa_indices.data_ptr()
+    assert third.ori_topk_length.data_ptr() == builder._dspark_swa_lengths.data_ptr()
+
+    empty = run_step(0)
+    assert empty.ori_sparse_indices is not None and empty.ori_topk_length is not None
+    assert empty.ori_sparse_indices.shape == (0, 1, 256)
+    assert empty.ori_topk_length.shape == (0, 1)
+    assert copy_calls == []
+
+
+@pytest.mark.parametrize("use_buffer", [False, True])
+def test_build_dspark_swa_indices_forwards_outputs_to_triton_and_eager(monkeypatch, use_buffer):
+    # 1. NPU logical-index path forwards preallocated output buffers to Triton.
+    captured: dict[str, object] = {}
+
+    def fake_triton(qsl, seq_lens, num_tokens, index_width, window_size, *, indices_output=None, lengths_output=None):
+        captured["args"] = (qsl, seq_lens, num_tokens, index_width, window_size)
+        captured["indices_output"] = indices_output
+        captured["lengths_output"] = lengths_output
+        return indices_output, lengths_output
+
+    monkeypatch.setattr(dsa_v1, "build_dspark_swa_indices_triton", fake_triton)
+    fake_qsl = Mock(device=SimpleNamespace(type="npu"))
+    fake_seq_lens = Mock(device=SimpleNamespace(type="npu"))
+    indices_buf = torch.empty((8, 1, 128), dtype=torch.int32)
+    lengths_out = torch.empty((4, 1), dtype=torch.int32)
+    indices_output = None if use_buffer else indices_buf[:4]
+    buffer = indices_buf if use_buffer else None
+
+    ret_idx, ret_len = dsa_v1.build_dspark_swa_indices(
+        torch.empty((1, 1), dtype=torch.int32),
+        num_speculative_tokens=3,
+        window_size=64,
+        block_size=128,
+        query_start_loc=fake_qsl,
+        seq_lens=fake_seq_lens,
+        num_decode_tokens=4,
+        index_width=128,
+        indices_output=indices_output,
+        buffer=buffer,
+        use_logical_indices=True,
+        lengths_output=lengths_out,
+    )
+    assert ret_idx.data_ptr() == indices_buf.data_ptr()
+    assert ret_idx.shape == (4, 1, 128)
+    assert ret_len is lengths_out
+    assert captured["indices_output"] is ret_idx
+    assert captured["lengths_output"] is lengths_out
+
+    # 2. CPU eager fallback writes indices_output and 2D lengths_output in place
+    # including graph-padded rows and validates lengths_output shape.
+    eager_idx = torch.full((5, 1, 5), 99, dtype=torch.int32)
+    eager_len = torch.full((5, 1), 99, dtype=torch.int32)
+    out_idx, out_len = dsa_v1.build_dspark_swa_indices(
+        block_table=torch.zeros((2, 2), dtype=torch.int32),
+        num_speculative_tokens=2,
+        window_size=2,
+        block_size=4,
+        query_start_loc=torch.tensor([0, 2, 3], dtype=torch.int32),
+        seq_lens=torch.tensor([6, 3], dtype=torch.int32),
+        num_decode_tokens=5,
+        index_width=5,
+        indices_output=eager_idx,
+        use_logical_indices=True,
+        lengths_output=eager_len,
+    )
+    assert out_idx is eager_idx
+    assert out_len is eager_len
+    expected_idx = torch.tensor(
+        [
+            [[2, 3, 4, 5, -1]],
+            [[2, 3, 4, 5, -1]],
+            [[0, 1, 2, -1, -1]],
+            [[-1, -1, -1, -1, -1]],
+            [[-1, -1, -1, -1, -1]],
+        ],
+        dtype=torch.int32,
+    )
+    expected_len = torch.tensor([[4], [4], [3], [0], [0]], dtype=torch.int32)
+    torch.testing.assert_close(out_idx, expected_idx)
+    torch.testing.assert_close(out_len, expected_len)
+
+    with pytest.raises(ValueError, match="lengths output shape"):
+        dsa_v1.build_dspark_swa_indices(
+            block_table=torch.zeros((1, 2), dtype=torch.int32),
+            num_speculative_tokens=2,
+            window_size=2,
+            block_size=4,
+            query_start_loc=torch.tensor([0, 2], dtype=torch.int32),
+            seq_lens=torch.tensor([4], dtype=torch.int32),
+            num_decode_tokens=2,
+            index_width=5,
+            use_logical_indices=True,
+            lengths_output=torch.empty((2, 2), dtype=torch.int32),
+        )
