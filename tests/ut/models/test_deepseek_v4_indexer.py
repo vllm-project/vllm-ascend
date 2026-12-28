@@ -17,7 +17,7 @@ from vllm_ascend.models.deepseek_v4.indexer import (
     AscendIndexerOps,
     DeepseekV4Indexer,
     IndexerOverlapPlan,
-    get_indexer_k_dtype,
+    get_indexer_kv_format,
     hadamard_linear,
     hadamard_scale,
     rotate_activation,
@@ -408,7 +408,7 @@ class TestIndexerForward:
 
 class TestIndexerOps:
     def test_quantize_scatter_then_select_topk(self):
-        indexer_ops = AscendIndexerOps(index_topk=3, indexer_k_dtype=torch.int8)
+        indexer_ops = AscendIndexerOps(index_topk=3, indexer_kv_format="int8")
         key_cache = torch.empty((1, 1, 1, 4), dtype=torch.int8)
         scale_cache = torch.empty((1, 1, 1, 1), dtype=torch.float16)
         full_cache = torch.empty((1, 1, 1, 4), dtype=torch.uint8)
@@ -471,7 +471,7 @@ class TestIndexerOps:
             scale_cache,
             full_cache,
             slot_mapping,
-            dst_dtype=torch.int8,
+            indexer_kv_format="int8",
         )
         qli_kwargs = qli.call_args.kwargs
         assert qli_kwargs["query"] is quantized_query
@@ -490,7 +490,7 @@ class TestIndexerOps:
         assert qli_kwargs["cmp_ratio"] == 4
 
     def test_mxfp4_select_topk_routes_to_packed_operator(self):
-        indexer_ops = AscendIndexerOps(index_topk=5, indexer_k_dtype=torch.uint8)
+        indexer_ops = AscendIndexerOps(index_topk=5, indexer_kv_format="mxfp4")
         query = torch.zeros((2, 2, 64), dtype=torch.uint8).view(torch.float4_e2m1fn_x2)
         key_cache = torch.zeros((1, 1, 1, 64), dtype=torch.uint8)
         scale_cache = torch.zeros((1, 1, 1, 4), dtype=torch.uint8)
@@ -557,22 +557,22 @@ def _make_vllm_config_for_k_dtype(indexer_kv_dtype: str) -> SimpleNamespace:
     )
 
 
-class TestGetIndexerKDtype:
+class TestGetIndexerKVFormat:
     @pytest.mark.parametrize(
-        ("indexer_kv_dtype", "supports_compressed_cache", "expected_dtype"),
+        ("indexer_kv_dtype", "supports_compressed_cache", "expected_format"),
         [
-            ("auto", False, torch.int8),
-            ("int8", False, torch.int8),
-            ("auto", True, torch.float8_e4m3fn),
-            ("fp8", True, torch.float8_e4m3fn),
-            ("mxfp4", True, torch.uint8),
+            ("auto", False, "int8"),
+            ("int8", False, "int8"),
+            ("auto", True, "fp8"),
+            ("fp8", True, "fp8"),
+            ("mxfp4", True, "mxfp4"),
         ],
     )
     def test_resolves_auto_to_platform_default_and_keeps_explicit_values(
         self,
         indexer_kv_dtype: str,
         supports_compressed_cache: bool,
-        expected_dtype: torch.dtype,
+        expected_format: str,
     ):
         vllm_config = _make_vllm_config_for_k_dtype(indexer_kv_dtype)
 
@@ -582,9 +582,9 @@ class TestGetIndexerKDtype:
                 supports=lambda capability: supports_compressed_cache and capability in _A5_INDEXER_CAPABILITIES
             ),
         ):
-            actual = get_indexer_k_dtype(vllm_config)
+            actual = get_indexer_kv_format(vllm_config)
 
-        assert actual == expected_dtype
+        assert actual == expected_format
 
     @pytest.mark.parametrize(
         ("indexer_kv_dtype", "supports_compressed_cache"),
@@ -611,7 +611,7 @@ class TestGetIndexerKDtype:
             ),
             pytest.raises(ValueError, match="is not supported by the DeepSeek V4"),
         ):
-            get_indexer_k_dtype(vllm_config)
+            get_indexer_kv_format(vllm_config)
 
     def test_mapping_does_not_depend_on_kv_cache_handler_registration_order(self):
         vllm_config = _make_vllm_config_for_k_dtype("fp8")
@@ -626,7 +626,7 @@ class TestGetIndexerKDtype:
                 create=True,
             ) as legacy_dtype_resolver,
         ):
-            assert get_indexer_k_dtype(vllm_config) == torch.float8_e4m3fn
+            assert DeviceOperator.get_dsa_indexer_kv_dtype(get_indexer_kv_format(vllm_config)) == torch.float8_e4m3fn
 
         legacy_dtype_resolver.assert_not_called()
 

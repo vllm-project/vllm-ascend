@@ -60,7 +60,7 @@ from vllm_ascend.lora.custom_layer import AscendDeepseekV4GroupedWoAWithLoRA
 from vllm_ascend.models.deepseek_v4.cache_reuse import get_swa_save_layer_name
 from vllm_ascend.models.deepseek_v4.compressor import AscendCompressorMetadata
 from vllm_ascend.models.deepseek_v4.grouped_wo_a import grouped_wo_a_projection
-from vllm_ascend.models.deepseek_v4.indexer import AscendIndexerMetadata, IndexerOverlapPlan, get_indexer_k_dtype
+from vllm_ascend.models.deepseek_v4.indexer import AscendIndexerMetadata, IndexerOverlapPlan, get_indexer_kv_format
 from vllm_ascend.ops.cv_linear import CVLinearWrapper
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa, get_dspark_rope_views, get_full_cos_and_sin_dsa
@@ -803,7 +803,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
     def _indexer_quant_mode(self) -> int:
         # The indexer dtype comes from the model configuration: a fallback builder's own
         # kv_cache_spec may describe the main attention cache, not the indexer cache.
-        return DeviceOperator.get_dsa_indexer_quant_mode(get_indexer_k_dtype(self.vllm_config))
+        return DeviceOperator.get_dsa_indexer_quant_mode(get_indexer_kv_format(self.vllm_config))
 
     def __init__(
         self,

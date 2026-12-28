@@ -81,9 +81,9 @@ class TestDSAMetadataBuilders(TestCase):
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
-        self.indexer_k_dtype = torch.float8_e4m3fn
+        self.indexer_kv_format = "fp8"
         stack.enter_context(
-            patch.object(dsa_v1, "get_indexer_k_dtype", side_effect=lambda _config: self.indexer_k_dtype)
+            patch.object(dsa_v1, "get_indexer_kv_format", side_effect=lambda _config: self.indexer_kv_format)
         )
         stack.enter_context(
             patch.object(
@@ -328,7 +328,7 @@ class TestDSAMetadataBuilders(TestCase):
 
     def test_mxfp4_indexer_uses_the_packaged_metadata_operator(self):
         builder = make_builder(dsa_v1.AscendDSAIndexerMetadataBuilder, ratio=4)
-        self.indexer_k_dtype = torch.uint8
+        self.indexer_kv_format = "mxfp4"
         builder.kv_cache_spec = SimpleNamespace(
             dtype=torch.bfloat16, scale_dtype=torch.bfloat16, scale_dim=1, head_size=8
         )
@@ -601,7 +601,7 @@ class TestDSAMetadataBuilders(TestCase):
         attention_builder.kv_cache_spec = SimpleNamespace(
             dtype=torch.bfloat16, scale_dtype=torch.bfloat16, scale_dim=1, head_size=8
         )
-        self.indexer_k_dtype = torch.uint8
+        self.indexer_kv_format = "mxfp4"
         shared: dict[Any, Any] = {}
         indices = torch.ones((2, 1, 8), dtype=torch.int32)
         common = self.common.replace(causal=True, mm_req_doc_ranges={0: [(0, 1)]})
@@ -631,7 +631,7 @@ class TestDSAMetadataBuilders(TestCase):
         )
         builder._device_metadata_enabled = True
         builder.compressor_metadata_buffers = tuple(torch.zeros(4) for _ in range(3))
-        self.indexer_k_dtype = torch.uint8
+        self.indexer_kv_format = "mxfp4"
         shared: dict[Any, Any] = {}
         req = builder.build(
             0, self.common, common_ratio_to_sas_metadata=shared, build_query=True, update_cache=False

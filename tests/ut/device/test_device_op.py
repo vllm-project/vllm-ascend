@@ -759,6 +759,23 @@ def test_a5_part1_defaults_to_fp8_writer():
     writer.assert_called_once_with("fp8", kv, slot, key_cache, scale_cache)
 
 
+def test_a5_part1_uses_explicit_format():
+    kv = torch.zeros((1, 128), dtype=torch.bfloat16)
+    key_cache = torch.zeros((1, 1, 1, 64), dtype=torch.uint8)
+    scale_cache = torch.zeros((1, 1, 1, 4), dtype=torch.uint8)
+    slot = torch.zeros((1,), dtype=torch.int32)
+    with mock.patch.object(dop, "_write_index_key") as writer:
+        A5DeviceAdaptor.indexer_quant_scatter_part1(
+            kv,
+            key_cache,
+            None,
+            slot,
+            indexer_scale_cache=scale_cache,
+            indexer_kv_format="fp8",
+        )
+    writer.assert_called_once_with("fp8", kv, slot, key_cache, scale_cache)
+
+
 def test_a5_warmup_writes_fp8_dummy_cache():
     hidden = torch.zeros((2, 128), dtype=torch.bfloat16)
     slot = torch.zeros((2,), dtype=torch.int32)
@@ -824,7 +841,7 @@ def test_a5_prepare_dsa_indexer_key_scale_uses_cache_dtype():
     assert prepared_fp8.dtype == torch.float32
 
 
-def test_a5_indexer_quantize_query_routes_by_dst_dtype():
+def test_a5_indexer_quantize_query_routes_by_format():
     fp8_query = torch.zeros((1, 2, 4), dtype=torch.float8_e4m3fn)
     fp8_scale = torch.ones((1, 2), dtype=torch.float32)
     mx_query = torch.arange(8, dtype=torch.uint8).reshape(1, 2, 4)
@@ -833,11 +850,11 @@ def test_a5_indexer_quantize_query_routes_by_dst_dtype():
         mock.patch.object(torch_npu, "npu_dynamic_quant", return_value=(fp8_query, fp8_scale)) as fp8_op,
         mock.patch.object(torch_npu, "npu_dynamic_mx_quant", return_value=(mx_query, mx_scale), create=True) as mx_op,
     ):
-        q, s = A5DeviceAdaptor.indexer_quantize_query("q", dst_dtype=torch.float8_e4m3fn)
+        q, s = A5DeviceAdaptor.indexer_quantize_query("q", indexer_kv_format="fp8")
         assert q is fp8_query
         assert s.dtype == torch.float32
         fp8_op.assert_called_once_with("q", dst_type=torch.float8_e4m3fn)
-        q, s = A5DeviceAdaptor.indexer_quantize_query("q", dst_dtype=torch.uint8)
+        q, s = A5DeviceAdaptor.indexer_quantize_query("q", indexer_kv_format="mxfp4")
         assert q.shape == (1, 2, 4)
         assert q.dtype == torch.float4_e2m1fn_x2
         assert s.shape == (1, 2, 2, 2)
@@ -845,10 +862,16 @@ def test_a5_indexer_quantize_query_routes_by_dst_dtype():
         mx_op.assert_called_once_with("q", dst_type=torch_npu.float4_e2m1fn_x2)
 
 
-def test_get_dsa_indexer_quant_mode_follows_dtype():
-    assert BaseDeviceAdaptor.get_dsa_indexer_quant_mode(torch.int8) == 2
-    assert A5DeviceAdaptor.get_dsa_indexer_quant_mode(torch.float8_e4m3fn) == 1
-    assert A5DeviceAdaptor.get_dsa_indexer_quant_mode(torch.uint8) == 5
+def test_get_dsa_indexer_quant_mode_follows_format():
+    assert BaseDeviceAdaptor.get_dsa_indexer_quant_mode("int8") == 2
+    assert A5DeviceAdaptor.get_dsa_indexer_quant_mode("fp8") == 1
+    assert A5DeviceAdaptor.get_dsa_indexer_quant_mode("mxfp4") == 5
+
+
+def test_get_dsa_indexer_kv_dtype_follows_format():
+    assert BaseDeviceAdaptor.get_dsa_indexer_kv_dtype("int8") == torch.int8
+    assert A5DeviceAdaptor.get_dsa_indexer_kv_dtype("fp8") == torch.float8_e4m3fn
+    assert A5DeviceAdaptor.get_dsa_indexer_kv_dtype("mxfp4") == torch.uint8
 
 
 def test_dsa_lightning_indexer_metadata_buffer_size_follows_device_cores():

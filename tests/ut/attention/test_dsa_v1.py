@@ -75,7 +75,7 @@ from vllm_ascend.worker.v2.pcp_manager import (
 
 @pytest.fixture(autouse=True)
 def _default_indexer_dtype():
-    with patch("vllm_ascend.attention.dsa_v1.get_indexer_k_dtype", return_value=torch.float8_e4m3fn):
+    with patch("vllm_ascend.attention.dsa_v1.get_indexer_kv_format", return_value="fp8"):
         yield
 
 
