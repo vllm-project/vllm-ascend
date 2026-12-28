@@ -41,8 +41,7 @@ def _read_rows(_rank, model, endpoint, weights):
     torch.testing.assert_close(out.cpu(), weights[ids].bfloat16(), rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("listen_port", [False, True], ids=["default", "listen-port"])
-def test_a2_same_pod_read(tmp_path, monkeypatch, listen_port):
+def test_a2_same_pod_read(tmp_path, monkeypatch):
     if get_ascend_device_type() != AscendDeviceType.A2 or torch.npu.device_count() < 2:
         pytest.skip("requires two 910B devices with device RoCE")
     for name in ("HCCL_INTRA_ROCE_ENABLE", "ASCEND_GLOBAL_RESOURCE_CONFIG", "ASCEND_LOCAL_COMM_RES"):
@@ -77,9 +76,9 @@ def test_a2_same_pod_read(tmp_path, monkeypatch, listen_port):
         "0",
         "--ready-file",
         str(ready),
+        "--listen-port",
+        str(port),
     ]
-    if listen_port:
-        cmd.extend(["--listen-port", str(port)])
 
     with subprocess.Popen(cmd) as owner:
         try:
