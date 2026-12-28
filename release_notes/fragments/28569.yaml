@@ -1,4 +1,4 @@
 pr: 28569
 entries:
   - category: bugfix
-    text: Fixed a Qwen4 INT8 C8 prefill issue on Ascend A3 that could change first-token logits for the same prompt when the cache block size or batched token budget changed.
+    text: Qwen4 INT8 prefill now reads current and historical KV pages from the same committed C8 cache.
