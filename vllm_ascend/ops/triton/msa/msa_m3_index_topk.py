@@ -1185,9 +1185,11 @@ def _gqa_sparse_fwd_kernel(
             qk += tl.dot(q, k) * sm_scale_log2e
             qk += tl.where(pos_mask[None, :], 0, float("-inf"))
             m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
-            p = tl.exp2(qk - m_ij[:, None])
+            active_i = m_ij > float("-inf")
+            safe_m_ij = tl.where(active_i, m_ij, 0.0)
+            p = tl.exp2(qk - safe_m_ij[:, None])
             l_ij = tl.sum(p, axis=1)
-            acc_o = acc_o * tl.exp2(m_i - m_ij)[:, None]
+            acc_o = acc_o * tl.exp2(m_i - safe_m_ij)[:, None]
             v = tl.load(
                 kv_cache_ptr
                 + page * stride_kv_blk
@@ -1202,8 +1204,10 @@ def _gqa_sparse_fwd_kernel(
                 v = v.to(q.dtype)
             acc_o += tl.dot(p.to(v.dtype), v)
             m_i = m_ij
-            lse_i = m_ij + tl.log2(tl.exp2(lse_i - m_ij) + l_ij)
-        acc_o = acc_o * tl.exp2(m_i - lse_i)[:, None]
+            lse_next = safe_m_ij + tl.log2(tl.where(active_i, tl.exp2(lse_i - safe_m_ij) + l_ij, 1.0))
+            lse_i = tl.where(active_i, lse_next, lse_i)
+        safe_lse = tl.where(lse_i > float("-inf"), lse_i, 0.0)
+        acc_o = acc_o * tl.exp2(m_i - safe_lse)[:, None]
         acc_o = tl.reshape(acc_o, BLOCK_SIZE_Q, BLOCK_SIZE_H, BLOCK_SIZE_D)
         o_ptrs = tl.make_block_ptr(
             base=o_ptr + q_start * stride_on + pid_h * stride_oh,
@@ -1343,9 +1347,11 @@ def _gqa_sparse_decode_kernel(
         qk += tl.where(pos_mask[None, :], 0, float("-inf"))
         qk += tl.dot(q, k) * sm_scale_log2e
         m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
-        p = tl.exp2(qk - m_ij[:, None])
+        active_i = m_ij > float("-inf")
+        safe_m_ij = tl.where(active_i, m_ij, 0.0)
+        p = tl.exp2(qk - safe_m_ij[:, None])
         l_ij = tl.sum(p, axis=1)
-        acc_o = acc_o * tl.exp2(m_i - m_ij)[:, None]
+        acc_o = acc_o * tl.exp2(m_i - safe_m_ij)[:, None]
         v = tl.load(
             kv_cache_ptr
             + page * stride_kv_blk
@@ -1360,15 +1366,16 @@ def _gqa_sparse_decode_kernel(
             v = v.to(q.dtype)
         acc_o += tl.dot(p.to(v.dtype), v)
         m_i = m_ij
-        lse_i = m_ij + tl.log2(tl.exp2(lse_i - m_ij) + l_ij)
+        lse_next = safe_m_ij + tl.log2(tl.where(active_i, tl.exp2(lse_i - safe_m_ij) + l_ij, 1.0))
+        lse_i = tl.where(active_i, lse_next, lse_i)
 
     if USE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
 
-    # Empty chunks for active rows must store zero output; otherwise the merge
-    # can hit 0 * NaN. All-empty padded rows may still produce NaNs in merge.
-    scale = tl.where(lse_i > float("-inf"), tl.exp2(m_i - lse_i), tl.zeros_like(lse_i))
-    acc_o = acc_o * scale[:, None]
+    # Empty chunks store zero output and -inf lse so merge produces zero for
+    # all-empty padded rows and ignores empty chunks on active rows.
+    safe_lse = tl.where(lse_i > float("-inf"), lse_i, 0.0)
+    acc_o = acc_o * tl.exp2(m_i - safe_lse)[:, None]
     o_ptrs = tl.make_block_ptr(
         base=o_ptr + pid_c * stride_o_c + pid_b * stride_o_b + pid_h * stride_o_h,
         shape=(gqa_group_size, head_dim),
@@ -1431,8 +1438,10 @@ def _merge_topk_attn_out_kernel(
     o = tl.load(o_ptrs, boundary_check=(0, 1), padding_option="zero")
     lse = tl.load(lse_ptrs)  # empty chunks contribute -inf -> weight 0
     lse_max = tl.max(lse, axis=0)
-    weights = tl.exp2(lse - lse_max)
-    weights = weights / tl.sum(weights, axis=0)
+    safe_lse_max = tl.where(lse_max > float("-inf"), lse_max, 0.0)
+    weights = tl.exp2(lse - safe_lse_max)
+    weight_sum = tl.sum(weights, axis=0)
+    weights = weights / tl.where(weight_sum > 0.0, weight_sum, 1.0)
     o_merged = tl.sum(o * weights[:, None], axis=0)
     out_ptrs = out_ptr + pid_b * stride_out_n + pid_h * stride_out_h + off_d * stride_out_d
     tl.store(out_ptrs, o_merged.to(out_ptr.dtype.element_ty), mask=off_d < head_dim)
