@@ -1421,6 +1421,20 @@ def _allocate_qsa_composite_cache(monkeypatch, groups, runtime_config, compresse
         )
         if kernel_size != group.kv_cache_spec.block_size:
             group.kernel_block_size = kernel_size
+    import math
+
+    from vllm.v1.kv_cache_interface import compute_layer_kv_cache_shape_bytes
+    from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
+
+    slots = torch.arange(len(config.kv_cache_groups) * 8).reshape(-1, 8)
+    per_layer = build_slot_mappings_by_layer(slots, config)
+    for name in main_names:
+        g = config.kv_cache_groups[0]
+        spec = g.kv_cache_specs[name]
+        assert g.uses_slot_mapping and spec.uses_slot_mapping and spec.tokens_per_state == 1
+        assert per_layer[name].data_ptr() == slots[0].data_ptr()
+        shape = compute_layer_kv_cache_shape_bytes(spec, 1, block_sizes[0])
+        assert math.prod(shape) == spec.page_size_bytes, (shape, spec.page_size_bytes)
     caches = cache_storage.allocate_cache(
         config, device, KVCacheLayout.LBNHC, block_sizes, attn_groups=attn_groups, shared_layers={}
     )
@@ -2016,3 +2030,49 @@ def test_unified_allocation_materializes_three_state_gdn_views_without_aliasing(
             torch.testing.assert_close(
                 view[block_id], torch.full_like(view[block_id], float(block_id * 10 + view_id + 1))
             )
+
+
+@pytest.mark.parametrize("fmt", ["bf16", "mx8", "mx4", "int8"])
+@pytest.mark.parametrize("layout", [KVCacheLayout.LBNHC, KVCacheLayout.LBHNC])
+@pytest.mark.parametrize("block", [512, 1024])
+def test_qsa_manager_page_matches_native_kernel_view(fmt, layout, block):
+    from types import SimpleNamespace
+
+    from vllm.v1.kv_cache_interface import KVCacheTensor, create_kv_cache_views
+    from vllm.v1.worker.utils import AttentionGroup
+
+    from vllm_ascend.attention.kv_cache_layout import manager_cache_pages
+    from vllm_ascend.models.qwen4_exp import qsa
+    from vllm_ascend.models.qwen4_exp.c8_formats import QSAInt8C8Spec, QSAMXFP4Spec, QSAMXFP8Spec, QSAPageSpec
+
+    typ, dtype = {
+        "bf16": (AttentionSpec, torch.bfloat16),
+        "mx8": (QSAMXFP8Spec, torch.float8_e4m3fn),
+        "mx4": (QSAMXFP4Spec, torch.uint8),
+        "int8": (QSAInt8C8Spec, torch.int8),
+    }[fmt]
+    orig = qsa.AscendQSABackend.customize_spec(
+        typ(block_size=block, num_kv_heads=2, head_size=128, head_size_v=128, dtype=dtype)
+    )
+    resolve = qsa.AscendQSABackend.resolve_allocation_spec
+    spec = resolve(orig, block)
+    assert resolve(spec, block) == spec
+    split_spec = resolve(spec, 128)
+    assert split_spec.num_heads == orig.num_heads
+    assert split_spec.page_size_bytes == orig.page_size_bytes
+    n = 3
+    assert spec.page_size_bytes == orig.page_size_bytes and spec.uses_slot_mapping and spec.tokens_per_state == 1
+    size = spec.page_size_bytes * n
+    raw = torch.zeros(size, dtype=torch.int8)
+    tensor = KVCacheTensor(size=size, offset=0, layer_stride=size, block_stride=spec.page_size_bytes, layers=["a"])
+    (page,) = create_kv_cache_views(raw, spec, n, layout, tensor, block)
+    g = AttentionGroup(qsa.AscendQSABackend, ["a"], spec, 0)
+    g.kernel_block_size = 128
+    assert g.map_kv_cache_to_kernel_blocks(page) is page
+    assert page.nbytes == size
+    pages, _ = manager_cache_pages(spec, page, SimpleNamespace(num_blocks=n))
+    expected = QSAPageSpec(orig).split(raw.view(n, -1), 128, layout)
+    actual = QSAPageSpec(spec).split(pages, 128, layout)
+    for x, y in zip(expected, actual, strict=True):
+        assert (x.shape, x.dtype, x.stride(), x.data_ptr()) == (y.shape, y.dtype, y.stride(), y.data_ptr())
+    assert spec.copy_with_new_block_size(128).page_size_bytes * (block // 128) == spec.page_size_bytes

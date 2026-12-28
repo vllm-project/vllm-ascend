@@ -104,7 +104,7 @@ class AscendQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
 
 
 class AscendQSAHiSparseBackend(AscendQSABackend):
-    requires_manager_block_kv_view = False
+    resolve_allocation_spec = None
     requires_padded_graph_tokens = False
 
     @staticmethod

@@ -829,12 +829,6 @@
 #   Related PR: vllm-ascend #28062
 #   Future plan: Remove when Core negotiates per-attention-group kernel sizes.
 #
-#   Target: vllm.v1.worker.utils.AttentionGroup.map_kv_cache_to_kernel_blocks
-#   Why: Reshaping before binding can split a manager page needed by a backend.
-#   How: Preserve manager pages only for requires_manager_block_kv_view backends.
-#   Related PR: vllm-ascend #28062
-#   Future plan: Remove when upstream delegates cache mapping to the backend.
-#
 # ** 23. File: worker/patch_block_table.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.worker.gpu.block_table.BlockTables`

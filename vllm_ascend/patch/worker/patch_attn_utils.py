@@ -2,7 +2,6 @@ from functools import cache
 
 import torch
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS, AttentionInterface
-from vllm.v1.worker import utils as _worker_utils
 from vllm.v1.worker.gpu import attn_utils as _gpu_attn_utils
 
 # vLLM #63384 moved OLMoE to the Transformers backend, whose
@@ -67,19 +66,14 @@ def _prepare_kernel_block_sizes(kv_cache_config, attn_groups):
     for gid, (group, groups) in enumerate(zip(kv_cache_config.kv_cache_groups, attn_groups, strict=True)):
         if any(getattr(g.backend, "selects_kernel_blocks_per_attention_group", False) for g in groups):
             block_sizes[gid] = group.block_size
+        # Core can also retain manager pages for block-outermost packing.
+        # Use the final allocation size, including when Core already split the group.
+        for attn in groups:
+            resolve = getattr(attn.backend, "resolve_allocation_spec", None)
+            if resolve is not None:
+                for name in attn.layer_names:
+                    group.kv_cache_specs[name] = resolve(group.kv_cache_specs[name], block_sizes[gid])
     return block_sizes
 
 
 _gpu_attn_utils.prepare_kernel_block_sizes = _prepare_kernel_block_sizes
-
-# TODO: Skip upstream reshaping for backends that bind directly from manager
-# pages until AttentionGroup supports a backend mapping hook.
-if hasattr(_worker_utils.AttentionGroup, "map_kv_cache_to_kernel_blocks"):
-    _orig_map_kv_cache_to_kernel_blocks = _worker_utils.AttentionGroup.map_kv_cache_to_kernel_blocks
-
-    def _map_kv_cache_to_kernel_blocks(self, kv_cache: torch.Tensor) -> torch.Tensor:
-        if getattr(self.backend, "requires_manager_block_kv_view", False):
-            return kv_cache
-        return _orig_map_kv_cache_to_kernel_blocks(self, kv_cache)
-
-    _worker_utils.AttentionGroup.map_kv_cache_to_kernel_blocks = _map_kv_cache_to_kernel_blocks

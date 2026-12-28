@@ -2061,12 +2061,6 @@ def test_kernel_block_size_patch_is_scoped_to_mrv2():
     assert worker_utils.prepare_kernel_block_sizes is patch_attn_utils._orig_prepare_kernel_block_sizes
 
 
-def test_manager_block_view_is_a_backend_capability():
-    page = torch.empty(2, 1, 64, 8)
-    group = SimpleNamespace(backend=SimpleNamespace(requires_manager_block_kv_view=True))
-    assert AttentionGroup.map_kv_cache_to_kernel_blocks(group, page) is page
-
-
 def test_prepare_kernel_block_sizes_uses_logical_size_for_dsv4():
     spec = _make_dsv4_mla_spec(128, 4)
     attn_groups = [

@@ -1853,7 +1853,7 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
 
 
 class AscendQSABackend(KVCacheViewMixin, UpstreamQSABackend):  # type: ignore[valid-type, misc]
-    requires_manager_block_kv_view = True
+    resolve_allocation_spec = staticmethod(QSAPageSpec.resolve_allocation_spec)
     requires_padded_graph_tokens = True
 
     @classmethod

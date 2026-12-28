@@ -20,7 +20,7 @@ Architecture Overview:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, replace
 from enum import Enum
 from typing import Any, ClassVar, Final
 
@@ -116,11 +116,46 @@ def _qsa_view_shape(
     raise ValueError(f"QWEN4_EXP_QSA_ASCEND does not support KV cache layout {layout.name}.")
 
 
+@dataclass(frozen=True, kw_only=True)
+class QSAAttentionSpec(AttentionSpec):
+    """Keep token addressing while exposing each GBSA subpage as K/V slots."""
+
+    packed_manager_page: bool = False
+
+    @property
+    def num_heads(self) -> int:
+        slots = super().num_heads
+        return slots * (self.block_size // GBSA_PAGE_SIZE) if self.packed_manager_page else slots
+
+    def get_num_kernel_states(self, kernel_block_size: int) -> int:
+        if self.packed_manager_page:
+            return GBSA_PAGE_SIZE
+        return super().get_num_kernel_states(kernel_block_size)
+
+
 @dataclass(frozen=True)
 class QSAPageSpec:
     """GBSA stores a complete K/V pair in each 128-token kernel page."""
 
     spec: AttentionSpec
+
+    @staticmethod
+    def resolve_allocation_spec(spec: AttentionSpec, allocation_size: int) -> AttentionSpec:
+        if allocation_size == GBSA_PAGE_SIZE:
+            # Core already expands B, including the common-page DCP path.
+            if isinstance(spec, QSAAttentionSpec) and spec.packed_manager_page:
+                return replace(spec, packed_manager_page=False)
+            return spec
+        # Core has retained one B per manager block. Fold the subpage index
+        # into H so N already matches GBSA, without compressing token slots.
+        if allocation_size != spec.block_size or spec.block_size % GBSA_PAGE_SIZE:
+            raise ValueError("QSA expects 128-token pages or whole manager blocks divisible by 128")
+        if isinstance(spec, QSAAttentionSpec):
+            return replace(spec, packed_manager_page=True)
+        return QSAAttentionSpec(
+            **{f.name: getattr(spec, f.name) for f in fields(AttentionSpec) if f.init},
+            packed_manager_page=True,
+        )
 
     def split(self, pages: torch.Tensor, block_size: int, layout: KVCacheLayout) -> tuple[torch.Tensor, ...]:
         spec = self.spec
@@ -188,7 +223,7 @@ class QSAIndexerSpec:
 
 
 @dataclass(frozen=True)
-class QSAMXSpec(AttentionSpec, AscendCacheComponents):
+class QSAMXSpec(QSAAttentionSpec, AscendCacheComponents):
     """QSA payload with logical head dimensions and separate E8M0 scale pages."""
 
     # The layerwise allocator exposes one window and cannot address the separate scale banks.
@@ -243,7 +278,7 @@ class QSAMXFP4Spec(QSAMXSpec):
 
 
 @dataclass(frozen=True, kw_only=True)
-class QSAInt8C8Spec(AttentionSpec, AscendCacheComponents):
+class QSAInt8C8Spec(QSAAttentionSpec, AscendCacheComponents):
     """QSA INT8 payload keeping logical head dimensions while accounting for FP32 K scales (A2/A3)."""
 
     # INT8 C8 packs FP32 K scales alongside INT8 payloads and is not yet
