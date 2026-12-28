@@ -239,8 +239,11 @@ def _check_fia_batches(pack, expected, output_sizes, *, phase):
     parts = batched.split(output_sizes)
     for order in ([0], [1], [1, 0]):
         inputs, kwargs = pack(order)
-        actual, _ = torch_npu.npu_fused_infer_attention_score(*inputs, **kwargs)
-        _assert_exact(actual.cpu(), torch.cat([parts[i] for i in order]), context=f"{case} {order=}")
+        actual, lse = torch_npu.npu_fused_infer_attention_score(*inputs, **kwargs)
+        expected_order = torch.cat([parts[i] for i in order])
+        _assert_exact(actual.cpu(), expected_order, context=f"{case} {order=}")
+        with_workspace = _run_fia_with_workspace(inputs, kwargs, actual, lse)
+        _assert_exact(with_workspace, expected_order, context=f"{case} {order=} workspace")
     max_error = (batched.float() - expected).abs().max()
     print(f"{case} max_abs_error={max_error:.6f} workspace and batch checks passed")
 
