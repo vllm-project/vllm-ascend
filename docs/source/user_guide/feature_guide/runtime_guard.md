@@ -196,7 +196,7 @@ Code-path analysis and live verification are tracked separately; Status below re
 
 | Area | Status | Notes |
 |------|--------|-------|
-| TP / PP | Supported | Detect last-PP TP0; `dump_kv` last PP × all TP. Exercised in functional runs. `dump.dump_dir` is frozen on TP0 at arm time and broadcast with the dump job, so every rank drains under the leader's root: the value must be identical on all TP ranks of the group (per-node dump dirs that differ across the group are not supported). |
+| TP / PP | Supported | Detect last-PP TP0; `dump_kv` last PP × all TP. Exercised in functional runs. |
 | DP | Supported | Per-replica report/dump; watch multi-DP `manual_dump` quota. |
 | SP (MoE) | Supported | Sample-time rows are post all-gather; no Guard-specific SP handling needed. |
 | PCP | Partial | Detection must use the post-`restore_for_sampling` batch (see [#22026](https://github.com/vllm-project/vllm-ascend/issues/22026)). Dump path tags need `pcp_manager.pcp_rank` ([#22028](https://github.com/vllm-project/vllm-ascend/issues/22028)). |
@@ -209,6 +209,8 @@ Code-path analysis and live verification are tracked separately; Status below re
 | Grammar / structured output | Supported | `logits_finite` default async gate may observe post-grammar logits; use `item_sync: true` for sync kind. |
 
 Residual risks (PD cross-machine, DCP full-sequence stitch, offload-backed dump) stay documentation-only until product requires them.
+
+For `dump_kv`, `dump.dump_dir` is frozen on TP0 when a dump is armed and broadcast with the dump job, so every rank writes under the leader's root. The value must therefore be identical on all TP ranks of the group; per-node dump directories that differ across the group are not supported.
 
 ## Related docs
 

@@ -34,11 +34,15 @@ Valid action names: `report`, `dump_kv`. ActionQueue capacity is a fixed interna
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `auto_max_times` | int | `0` | Max auto `dump_kv` captures **per EngineCore / DP replica process** lifetime (not cluster-global). `0` disables auto dump. Allows exactly N successful consumes (`total_count` reaches N; the N+1-st is `quota_exceeded`). An arm that produces **no** KV snapshots (`no_tensors` / `empty_block_ids`) **refunds** the unit and clears cooldown. Partial D2H (at least one `.pt` queued) keeps the unit. Multi-DP sharing one `dump_dir`: expect up to about `auto_max_times × DP` req trees. Count dumps by `request_info.json` (or `.pt`), not by `dp*_tp*` shard folders. |
-| `auto_cooldown_seconds` | float | `300` | Minimum seconds between auto dumps after a kept consume. Arm skips use `cooldown_active` (distinct from `quota_exceeded`). Refunding an empty arm clears cooldown. Measured on a monotonic clock: system clock adjustments (NTP / manual) can neither shorten nor stretch the window. |
+| `auto_cooldown_seconds` | float | `300` | Minimum seconds between auto dumps after a kept consume. Arm skips use `cooldown_active` (distinct from `quota_exceeded`). Refunding an empty arm clears cooldown. |
 | `manual_dump` | bool \| int | `false` | Manual dump watermark: `false`, positive int N (catch-up: dump once per armed wave while process `done < N`; **prefer bump 1→2→3**), or `true` (continuous; **not recommended**). Never rewritten by the process. If disk value ≤ `done`, skip. Setting N=5 with `done=0` fires about five dumps across subsequent waves. Reports / `.pt` carry `manual_dump_count` (1-based seq). Multi-DP: each replica tracks its own `done`. **Ops:** start the server first, then raise N in the live JSON (hot-reload required). |
-| `dump_dir` | str \| null | derived | KV dump root (default `<report_dir>/kv_cache`). Layout: `<dump_root>/<incident_type>/<req_id>/dp*_tp*_pp*_pcp*_dcp*/*.pt`. Coverage is last PP × all TP (not other PP). Frozen on TP0 at arm time and delivered with the dump job, so a hot-reload between arm and drain does not split one arm across two trees; must be identical on all TP ranks of the group. |
+| `dump_dir` | str \| null | derived | KV dump root (default `<report_dir>/kv_cache`). Layout: `<dump_root>/<incident_type>/<req_id>/dp*_tp*_pp*_pcp*_dcp*/*.pt`. Coverage is last PP × all TP (not other PP). |
 
 Free-space headroom for `dump_kv` (`estimated payload + headroom`) is a fixed internal constant (5GB), not a JSON field.
+
+`auto_cooldown_seconds` is measured on a monotonic clock: system clock adjustments (NTP, manual time updates) can neither shorten nor stretch the wait.
+
+`dump_dir` is frozen when a dump is armed (on TP0, the rank that records the dump job) and travels with the job to the other TP ranks, so a hot-reload between arm and drain does not split one dump across two directories. The value must therefore be identical on all TP ranks of the group; per-node dump directories that differ across the group are not supported.
 
 Manual dump skips the auto quota and cooldown. Requires `runtime_config_hot_reload=true`.
 

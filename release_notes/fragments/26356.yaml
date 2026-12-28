@@ -2,13 +2,19 @@
 pr: 26356
 entries:
   - category: bugfix
-    text: >
-      Runtime Guard KV dumps now write each shard through a temporary
-      `.pt.part` followed by an atomic rename (visibility only, no fsync), so a
-      crash mid-write no longer leaves a truncated final `.pt`; the
-      `torch_save_failed` skip marker reports whether the partial file was
-      really removed. Auto-dump cooldown uses monotonic time so wall-clock
-      jumps cannot shorten or stretch the quota window. In-flight dumps keep
-      the `dump_dir` that was active when the dump was armed (frozen by TP0 and
-      broadcast with the job; the value must be identical on all TP ranks),
-      even if the config changes before drain.
+    text: >-
+      Fixed Runtime Guard KV dumps leaving a truncated `.pt` shard behind when
+      a write fails part-way (for example on a full disk), which offline tooling
+      then read as a valid dump. Only complete shards appear now, and the
+      failure is recorded in `dump_skipped.json`.
+  - category: bugfix
+    text: >-
+      Fixed the Runtime Guard `dump.auto_cooldown_seconds` wait being shortened
+      or stretched by system clock changes (NTP, manual time updates). The wait
+      now depends only on elapsed time.
+  - category: bugfix
+    text: >-
+      Fixed a Runtime Guard KV dump being split across two directories when
+      `dump.dump_dir` was hot-reloaded between arming and writing the dump. A
+      dump now always lands in the directory configured when it was armed, which
+      must therefore be identical on all TP ranks.
