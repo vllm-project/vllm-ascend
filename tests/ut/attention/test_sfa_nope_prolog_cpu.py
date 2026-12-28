@@ -3,6 +3,8 @@
 """CPU checks of SFA routing and composition; CANN execution is emulated."""
 
 import ast
+import sys
+from functools import cache, partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -88,6 +90,7 @@ def state(monkeypatch):
         sfa_qsfa_kr_cache_dummy=torch.empty(0, dtype=torch.bfloat16),
         _parallel_o_proj=None,
         _prolog_v3_op=op,
+        _glm_prefill_prolog=None,
         _process_weights_for_fused_prolog_v3=Mock(),
         _fused_preprocess_type=Mock(return_value=None),
     )
@@ -96,6 +99,8 @@ def state(monkeypatch):
         "_get_prolog_v3_unsupported_reasons",
         "_get_nope_prolog_unsupported_reasons",
         "_sfa_preprocess_prolog_v3",
+        "_resolve_glm_prefill_prolog",
+        "_can_use_glm_prefill_prolog",
         "_fused_preprocess_type",
         "_try_enable_prolog_v3",
         "forward",
@@ -297,6 +302,89 @@ def test_prolog_preserves_cache_storage_slots_and_indexer_scales(state, storage_
     assert result[3][0].data_ptr() == qc.data_ptr()
     torch.testing.assert_close(result[3][1], scale.view(-1))
     op.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("dim", "tokens", "mode", "use_flashinfer"),
+    [
+        (192, 64, "prefill", False),
+        (192, 65, "prefill", True),
+        (128, 128, "prefill", False),
+        (128, 129, "pcp", True),
+        (192, 128, "decode", False),
+        (192, 128, "capture", False),
+        (192, 128, "oversized", False),
+        (192, 128, "missing_package", False),
+        (192, 128, "missing_binary", False),
+        (192, 128, "other_model", False),
+        (192, 128, "other_soc", False),
+    ],
+)
+def test_glm_prefill_prolog_dispatch(state, monkeypatch, dim, tokens, mode, use_flashinfer):
+    impl = state.impl
+    impl._quant_type = state.scope["AscendW8A8DynamicLinearMethod"]
+    impl.qk_nope_head_dim = dim
+    impl.qk_rope_head_dim = 64
+    impl.sfa_qsfa_packed_kv_head_dim = 656
+    impl.vllm_config.model_config = SimpleNamespace(
+        hf_text_config=SimpleNamespace(model_type="other" if mode == "other_model" else "glm_moe_dsa"),
+        dtype=torch.bfloat16,
+    )
+    impl.fused_qkv_a_proj.weight = torch.empty(1024, 1536 + 576, device="meta", dtype=torch.int8)
+    impl.fused_qkv_a_proj.weight_scale = torch.ones(1536 + 576)
+    impl.q_proj.weight = torch.empty(1536, 2 * (dim + 64), device="meta", dtype=torch.int8)
+    impl.q_proj.weight_scale = torch.ones(2 * (dim + 64))
+    impl.W_UK_T = torch.empty(2, dim, 512, device="meta", dtype=torch.bfloat16)
+    impl.q_a_layernorm.weight = impl.q_a_layernorm.weight.bfloat16()
+    impl.kv_a_layernorm.weight = impl.kv_a_layernorm.weight.bfloat16()
+    state.profile.device_adaptor_family = "standard"
+    state.scope.update(cache=cache, partial=partial, DeviceAdaptorFamily=SimpleNamespace(STANDARD="standard"))
+    state.scope.update(ACL_FORMAT_FRACTAL_ND=2, ACL_FORMAT_FRACTAL_NZ=29)
+    npu = state.scope["torch_npu"]
+    npu.npu_format_cast = lambda weight, fmt: weight
+    npu.npu = SimpleNamespace(is_current_stream_capturing=lambda: mode == "capture")
+    npu.npu_dynamic_quant.return_value = (torch.zeros(tokens, 1024, dtype=torch.int8), torch.ones(tokens))
+    _load("vllm_ascend/attention/sfa_v1.py", "_load_glm_prefill_prolog", state.scope)
+    soc = "Ascend950" if mode == "other_soc" else "Ascend910C"
+    prepare = Mock(side_effect=RuntimeError("missing AOT") if mode == "missing_binary" else None)
+    flash = Mock()
+    monkeypatch.setitem(
+        sys.modules, "flashinfer.glm", None if mode == "missing_package" else SimpleNamespace(mla_prolog_v3=flash)
+    )
+    monkeypatch.setitem(
+        sys.modules, "flashinfer.runtime", SimpleNamespace(current_hardware=lambda: SimpleNamespace(soc_model=soc))
+    )
+    monkeypatch.setitem(sys.modules, "flashinfer.runtime.runner", SimpleNamespace(selected_runner=prepare))
+    bind = _load(
+        "vllm_ascend/attention/sfa_v1.py", "_process_weights_for_fused_prolog_v3", state.scope, "AscendSFAImpl"
+    )
+    bind(impl)
+
+    pages = torch.zeros(4, 2048 if mode == "oversized" else 128, 1, 656, dtype=torch.int8)[::2]
+    slots = torch.arange(tokens, dtype=torch.int32)
+    slots[-1] = -1
+    metadata = SimpleNamespace(num_prefills=int(mode not in ("decode", "pcp")), pcp_has_global_prefill=mode == "pcp")
+    rope = torch.ones(tokens, 64, dtype=torch.bfloat16)
+    q, qr = torch.empty(tokens, 2, 512), torch.empty(tokens, 2, 64)
+    norm, scales = torch.empty(tokens, 1536, dtype=torch.int8), torch.ones(tokens, 1)
+    flash.return_value = state.op.return_value = (q, qr, torch.empty(0), norm, scales)
+    result = impl._sfa_preprocess_prolog_v3(
+        torch.ones(tokens, 1024, dtype=torch.bfloat16), (pages,), rope, rope, slots, attn_metadata=metadata
+    )
+    selected, bypassed = (flash, state.op) if use_flashinfer else (state.op, flash)
+    selected.assert_called_once()
+    bypassed.assert_not_called()
+    args = selected.call_args.kwargs
+    if use_flashinfer:
+        prepare.assert_called_once_with("ascendc/glm/mla_prolog_v3/native/Ascend910C", prepare=True)
+        assert args["kernel_id"] == prepare.call_args.args[0]
+    else:
+        assert "kernel_id" not in args
+    assert args["kv_cache"] is pages and args["kr_cache"] is impl.sfa_qsfa_kr_cache_dummy
+    assert (args["weight_quant_mode"], args["kv_cache_quant_mode"], args["query_quant_mode"]) == (2, 3, 0)
+    torch.testing.assert_close(args["cache_index"], slots.long())
+    assert result[3][0].data_ptr() == norm.data_ptr()
+    torch.testing.assert_close(result[3][1], scales.flatten())
 
 
 def test_nope_prolog_rejects_short_slot_mapping(state):
