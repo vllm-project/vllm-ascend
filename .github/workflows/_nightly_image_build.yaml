@@ -134,8 +134,19 @@ jobs:
       # Dockerfile of the branch that produced it.
       - uses: actions/checkout@v7
         with:
+          persist-credentials: false
           fetch-depth: 1
           ref: ${{ inputs.source_ref || inputs.base_image_branch || inputs.vllm_ascend_branch }}
+          sparse-checkout: |
+            Dockerfile
+            Dockerfile.openEuler
+            Dockerfile.a3
+            Dockerfile.a3.openEuler
+            Dockerfile.a5
+            Dockerfile.a5.openEuler
+            Dockerfile.310p
+            Dockerfile.310p.openEuler
+          sparse-checkout-cone-mode: false
 
       - id: set-matrix
         run: |
@@ -232,6 +243,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          persist-credentials: false
           fetch-depth: 0
           # The source tree (and the Dockerfile built below) comes from
           # source_ref when set ('pre-merge', e.g. /presmoke), else the branch.

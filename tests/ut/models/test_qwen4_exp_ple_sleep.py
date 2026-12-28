@@ -17,12 +17,13 @@ from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
 
 def test_ple_offsets_buffer_registration():
     cfg = SimpleNamespace(
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
-        compilation_config=SimpleNamespace(static_forward_context={}),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, tensor_parallel_size=1),
+        compilation_config=SimpleNamespace(static_forward_context={}, max_cudagraph_capture_size=None),
     )
 
     def fake_init(enabled):
         def _init(state, *_args):
+            state.max_num_tokens = 8
             state.uses_ngram_embedding = enabled
             if enabled:
                 state.ngram_context_offsets = torch.arange(-2, 0)

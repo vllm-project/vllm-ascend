@@ -463,14 +463,16 @@ def test_ascend_unquantized_skips_upstream_modular_kernel_init():
     assert method.maybe_make_prepare_finalize() is None
 
 
-def test_ascend_routed_experts_uses_upstream_quant_method_resolution():
-    """Ascend must not override how a MoE layer resolves its quant method.
+def test_ascend_routed_experts_uses_upstream_quant_method_resolution(monkeypatch):
+    """Ascend delegates quantization selection to vLLM before validation."""
+    layer = AscendRoutedExperts.__new__(AscendRoutedExperts)
+    moe_config = SimpleNamespace(is_act_and_mul=True)
+    method = object()
+    resolve = MagicMock(return_value=method)
+    monkeypatch.setattr(routed_experts_module.RoutedExperts, "_get_quant_method", resolve)
 
-    ``RoutedExperts`` goes through vLLM's ``resolve_quant_method`` exactly like
-    Linear/Embedding layers; the only Ascend-specific step is swapping in the
-    unquantized method when the checkpoint carries no quantization config.
-    """
-    assert "_get_quant_method" not in AscendRoutedExperts.__dict__
+    assert layer._get_quant_method("experts", None, moe_config) is method
+    resolve.assert_called_once_with("experts", None, moe_config)
 
 
 @pytest.mark.parametrize("quant_config", [None, object()])
@@ -807,19 +809,21 @@ def test_forward_impl_hands_scale_to_router_before_routing(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("is_sequence_parallel", "output_is_reduced", "should_reduce"),
+    ("is_sequence_parallel", "output_is_reduced", "skip_final_all_reduce", "should_reduce"),
     [
-        (False, False, True),
-        (False, True, False),
-        (True, False, False),
-        (True, True, False),
+        (False, False, False, True),
+        (False, True, False, False),
+        (True, False, False, False),
+        (True, True, False, False),
+        (False, False, True, False),
     ],
 )
-def test_final_output_never_all_reduces_sequence_shards(
+def test_final_output_reduction_policy(
     monkeypatch,
     runtime_moe_all_reduce,
     is_sequence_parallel,
     output_is_reduced,
+    skip_final_all_reduce,
     should_reduce,
 ):
     runtime_moe_all_reduce.moe_comm_type = MoECommType.MC2 if output_is_reduced else MoECommType.ALLGATHER
@@ -832,6 +836,7 @@ def test_final_output_never_all_reduces_sequence_shards(
         tp_size=1,
         ep_size=2,
         tp_group=SimpleNamespace(world_size=2),
+        skip_final_all_reduce=skip_final_all_reduce,
     )
     runner.routed_output_transform = None
     runner.ascend_shared_experts = None
@@ -3996,6 +4001,7 @@ def test_maybe_all_reduce_graph_replay_preserves_shared_and_routed_outputs(
         tp_size=1,
         ep_size=tp_size,
         tp_group=SimpleNamespace(world_size=tp_size),
+        skip_final_all_reduce=False,
     )
     runner.routed_experts = SimpleNamespace(quant_method=SimpleNamespace(has_unpadded_output=False))
     runner.routed_scaling_factor = 1.0

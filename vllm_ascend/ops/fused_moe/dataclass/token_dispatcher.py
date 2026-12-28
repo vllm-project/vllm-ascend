@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Generic, TypeVar
 
@@ -27,6 +28,8 @@ from vllm_ascend.ops.fused_moe.dataclass.moe_quant import MoEQuantParams
 from vllm_ascend.ops.fused_moe.dataclass.router_input import MoeRouterInput
 
 if TYPE_CHECKING:
+    from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
+
     from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEFusedExpertsInput
 
 TMoECombineMetadata = TypeVar("TMoECombineMetadata")
@@ -50,6 +53,8 @@ class MoEAllGatherCombineMetadata:
     topk_weights: torch.Tensor
     expanded_row_idx: torch.Tensor
     restore_shape: torch.Size
+    topk_ids: torch.Tensor | None = None
+    post_gemm2_hook: Callable[[UnfinalizedMoEOutput, torch.Tensor], None] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,6 +77,7 @@ class MoETokenDispatchInput:
     topk_ids: torch.Tensor
     routing: MoeRouterInput
     quant: MoEQuantParams
+    post_gemm2_hook: Callable[[UnfinalizedMoEOutput, torch.Tensor], None] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,4 +100,5 @@ def build_token_dispatch_input(
         topk_ids=fused_experts_input.topk_ids,
         routing=fused_experts_input.routing,
         quant=fused_experts_input.quant,
+        post_gemm2_hook=getattr(fused_experts_input.layer, "post_gemm2_hook", None),
     )

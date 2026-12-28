@@ -126,11 +126,13 @@ def make_forward(path, batch, wait):
         execution_order.append("cache_access")
         writes.append(kind)
 
-    def decode(*_args):
+    def decode(*_args, projected_q=None):
+        assert projected_q is None
         record_write("decode")
         return decode_result(None, None, *cache)
 
-    def prefill(*_args):
+    def prefill(*_args, projected_q=None):
+        assert projected_q is None
         record_write("prefill")
         return prefill_result(None, None, *cache, None)
 
@@ -139,8 +141,12 @@ def make_forward(path, batch, wait):
         q = torch.zeros(hidden.shape[0], 1, 2)
         return q, q.clone(), None
 
+    class BaseLayerWithLoRA:
+        pass
+
     scope = {
         "torch": torch,
+        "BaseLayerWithLoRA": BaseLayerWithLoRA,
         "_EXTRA_CTX": SimpleNamespace(num_tokens=tokens),
         "MLAPO_MAX_SUPPORTED_TOKENS": 16,
         "wait_for_kv_layer_from_connector": connector_wait,
@@ -164,7 +170,6 @@ def make_forward(path, batch, wait):
         fa_quant_layer=False,
         enable_mlapo=path == "fused",
         use_mla_rope=True,
-        enable_kv_nz=False,
         use_pcp=False,
         use_dcp=False,
         dcp_enabled=False,
@@ -391,7 +396,6 @@ def test_decode_attention_runs_for_speculative_and_regular_paths(speculative):
     }
     impl = SimpleNamespace(
         fa_quant_layer=False,
-        enable_kv_nz=False,
         kv_lora_rank=2,
         qk_rope_head_dim=2,
         num_heads=1,

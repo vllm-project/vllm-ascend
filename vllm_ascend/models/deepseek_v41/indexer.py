@@ -388,6 +388,7 @@ class DeepseekV41Indexer(nn.Module):
             self.compress_ratio,
             indices_output=indices_output,
             lengths_output=topk_lengths,
+            max_model_len=getattr(self, "mqa_context", None),
         )
         return selected, candidate_out if is_candidate_source else candidates
 
