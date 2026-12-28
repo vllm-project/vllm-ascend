@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 import torch
+import torch.distributed as dist
 from vllm import envs
+from vllm.distributed import get_tp_group
 from vllm.models.mistral.mistral5.nvidia.wide_residual import (  # type: ignore[import-not-found]
     WideResidualConnection,
     WideResidualReadout,
@@ -42,8 +44,34 @@ class AscendWideResidualReadout(WideResidualReadout):
 
 
 class AscendWideResidualConnection(WideResidualConnection):
-    """Keep upstream residual writes and use the Ascend readout."""
+    """Shard eligible Nano prefill updates and use the Ascend readout."""
 
     def read(self, hidden_states: torch.Tensor) -> torch.Tensor:
         output = _try_flash_readout(hidden_states, self.read_logit, self.num_residuals)
         return super().read(hidden_states) if output is None else output
+
+    def write_and_read(self, hidden_states, update, extra_update, reads, *, reduce_update=False):
+        # Smaller BF16 ReduceScatter results differed from AllReduce. Keep
+        # the normal AllReduce for decode and non-validated prefill sizes.
+        rows, width = update.shape
+        if not reduce_update or rows not in (2048, 4096) or envs.VLLM_BATCH_INVARIANT:
+            return super().write_and_read(hidden_states, update, extra_update, reads, reduce_update=reduce_update)
+
+        tp = get_tp_group()
+        local_rows = rows // tp.world_size
+        start = tp.rank_in_group * local_rows
+        # The first write receives replicated streams. Subsequent layers
+        # retain only the local token shard until the model's final read.
+        if hidden_states.shape[0] == rows:
+            hidden_states = hidden_states.narrow(0, start, local_rows)
+        if extra_update is not None:
+            extra_update = extra_update.narrow(0, start, local_rows)
+        local = update.new_empty((local_rows, width))
+        dist.reduce_scatter_tensor(local, update.contiguous(), group=tp.device_group)
+        streams, outputs = super().write_and_read(hidden_states, local, extra_update, reads)
+        gathered = []
+        for normed, _ in outputs:
+            full = update.new_empty((rows, width))
+            dist.all_gather_into_tensor(full, normed.contiguous(), group=tp.device_group)
+            gathered.append((full, full))
+        return streams, tuple(gathered)

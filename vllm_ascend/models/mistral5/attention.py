@@ -240,7 +240,7 @@ class NanoGDP(MistralGDPAttention):
 
 
 class NanoMQA(nn.Module):
-    def __init__(self, vllm_config, prefix, sparse, has_indexer):
+    def __init__(self, vllm_config, prefix, sparse, has_indexer, *, reduce_results=True):
         super().__init__()
         config = vllm_config.model_config.hf_text_config
         if sparse and not has_indexer:
@@ -272,7 +272,7 @@ class NanoMQA(nn.Module):
             config.num_attention_heads * dim,
             config.hidden_size,
             bias=False,
-            reduce_results=True,
+            reduce_results=reduce_results,
             prefix=f"{prefix}.o_proj",
         )
 
