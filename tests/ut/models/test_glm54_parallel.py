@@ -7,11 +7,11 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 import torch_npu
-from test_glm54_model import attention_update, config
 from vllm.config import CUDAGraphMode
 from vllm.distributed import parallel_state
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
+from tests.ut.models.test_glm54_model import attention_update, config
 from tests.ut.worker.test_pcp_manager_v2 import (
     _make_factory_pcp_manager,
     _make_pcp_config,
