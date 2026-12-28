@@ -1,19 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
+from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import KVCacheGroup, MLAAttentionSpec
 
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import KeyMetadata
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import MemcacheStoreLayoutIO
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import SharedPoolLayout
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import (
+    SharedPoolTransfer,
     shared_draft_names,
     target_group_specs,
 )
+from vllm_ascend.quantization.methods.kv_cache.sfa_fp4 import fp4_sfa_cache_identity
 
 from .test_shared_io import MemoryBackend
 from .test_shared_layout import attention, copy_modes
@@ -244,11 +249,7 @@ def test_non_fp4_mla_preserves_shared_v1_schema(monkeypatch):
     assert layout.schema == "b0308b62104710e5078cd284be4f049d2660344b253b55db772af6224ff5b75d"
 
 
-def test_shared_fp4_mla_layout_requires_and_hashes_latent_identity(monkeypatch):
-    from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
-    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import SharedPoolTransfer
-    from vllm_ascend.quantization.methods.kv_cache.sfa_fp4 import fp4_sfa_cache_identity
-
+def test_shared_fp4_mla_layout_requires_and_hashes_latent_identity():
     spec = AscendMLAAttentionSpec(
         block_size=4, num_kv_heads=1, head_size=352, dtype=torch.uint8, cache_dtype_str="fp4", cache_sparse_sfa_fp4=True
     )
@@ -280,6 +281,7 @@ def test_shared_fp4_mla_layout_requires_and_hashes_latent_identity(monkeypatch):
         keys.append(layout.key(0, "same-prefix"))
     assert keys[0] != keys[1] and keys[0] == keys[2]
 
+    layer = MagicMock(spec=MLAAttention, impl=SimpleNamespace(fp4_latent_scale=8.0))
     transfer = SharedPoolTransfer.__new__(SharedPoolTransfer)
     transfer.worker = SimpleNamespace(
         model_name="model",
@@ -288,15 +290,12 @@ def test_shared_fp4_mla_layout_requires_and_hashes_latent_identity(monkeypatch):
         hash_block_size=4,
         kv_cache_config=SimpleNamespace(num_blocks=2),
         vllm_config=SimpleNamespace(
-            kv_transfer_config=SimpleNamespace(kv_connector_extra_config={"store_tp_size": 1, "cache_prefix": "epoch"})
+            compilation_config=SimpleNamespace(static_forward_context={"layer.0": layer}),
+            kv_transfer_config=SimpleNamespace(kv_connector_extra_config={"store_tp_size": 1, "cache_prefix": "epoch"}),
         ),
         _as_cache_tuple=lambda value: value,
     )
     transfer.regions = {}
     layouts: dict[int, SharedPoolLayout] = {}
-    monkeypatch.setattr(
-        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer.get_layers_from_vllm_config",
-        lambda _cfg, _cls: {"layer.0": SimpleNamespace(impl=SimpleNamespace(fp4_latent_scale=8.0))},
-    )
     transfer._register_group(0, 4, {"layer.0": spec}, {"layer.0": cache}, layouts, {})
     assert layouts[0].key(0, "same-prefix") == keys[1]
