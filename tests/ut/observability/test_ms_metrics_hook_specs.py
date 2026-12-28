@@ -3,47 +3,27 @@
 """Static contract tests for MS Service Metric hook points.
 
 The yaml configs under ``vllm_ascend/observability/ms_metrics/config`` bind a
-``symbol`` (the wrapped function) to a ``handler`` (the hook). These bindings
-fail silently at runtime: when a refactor renames a function or changes its
-parameters, the framework still logs a successful hook install but drops every
-sample afterwards. These tests re-check the contract statically with AST
-parsing (no runtime imports), so a breaking rename or signature change fails
-UT instead of silently losing metrics.
+``symbol`` (the wrapped function) to a ``handler`` (the hook). The framework logs
+a successful install even when a refactor renamed the symbol or changed its
+parameters, and then drops every sample. These tests re-check that contract from
+source with AST parsing (no runtime imports):
 
-``test_ms_metrics_provider.py`` already checks that symbols exist and that
-custom entries carry no ``metrics`` block; this module adds the handler side
-of the contract, which nothing else covers. Failures are aggregated per test
-so one run reports every broken point instead of stopping at the first.
+- every entry is well-formed and its ``symbol`` resolves in the ``vllm_ascend`` tree;
+- Ascend-owned handlers keep the runtime signature ``(original_func, obj, *args,
+  **kwargs)``, and their positional and ``kwargs`` reads match the symbol;
+- no symbol sits on a ``@support_torch_compile`` capture path: Dynamo compiles
+  the wrapped forward's call graph, so a hook wrapper there is dropped by the
+  compiled artifact and its logging breaks graph capture -- the failure that
+  forced the ``parallel:sp_padding_ratio`` removal in PR #25038.
 
-Checked per yaml entry:
-
-1. ``symbol`` resolves: module file exists, class exists, method exists
-   (aggregated mirror of the provider-suite symbol check).
-2. Ascend-owned ``handler`` resolves through the same lazy feature-module
-   lookup ``handlers/__init__.py`` performs at runtime. ``ms_service_metric``
-   built-ins live in the external package and are skipped here.
-3. Ascend-owned handlers keep the runtime convention
-   ``(original_func, obj, *args, **kwargs)``. The star parameters are what
-   keep a hook mounted when the wrapped function gains arguments.
-4. Handler explicit positional parameters fit the wrapped function's
-   positional parameters (the bound ``self`` is passed as the first business
-   argument), so a parameter-count change fails here.
-5. Every ``kwargs.get("name")`` / ``kwargs["name"]`` literal in a handler
-   matches a parameter of the wrapped function (or the function takes
-   ``**kwargs``), so a renamed keyword fails here instead of silently reading
-   the default forever.
-6. Symbols stay outside every ``@support_torch_compile`` capture path: the
-   module walks the call graph starting from each decorated model class and
-   rejects a symbol that Dynamo would inline into a compiled forward. A hook
-   wrapper inside that walk is bypassed by the compiled artifact, and the
-   hook chain's unconditional logging crashes graph capture -- the exact
-   failure that forced the ``parallel:sp_padding_ratio`` removal in
-   PR #25038. A regression anchor pins that removed point so the call-graph
-   walk cannot silently degenerate into a no-op.
+Failures are aggregated per test so one run reports every broken point. The
+yaml-shape rules (owned namespace, handler prefixes, no ``metrics`` block on a
+custom handler) belong to ``test_ms_metrics_provider.py``.
 """
 
 import ast
 import functools
+import importlib.util
 import logging
 import sys
 from pathlib import Path
@@ -55,8 +35,7 @@ _LOGGER = logging.getLogger(__name__)
 _REPOSITORY_ROOT = Path(__file__).parents[3]
 _CONFIG_DIR = _REPOSITORY_ROOT / "vllm_ascend" / "observability" / "ms_metrics" / "config"
 _HANDLERS_PACKAGE = "vllm_ascend.observability.ms_metrics.handlers"
-_ASCEND_HANDLER_PREFIX = "vllm_ascend."
-_PROVIDER_HANDLER_PREFIX = "ms_service_metric."
+_FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 
 
 def _load_hook_entries():
@@ -66,16 +45,15 @@ def _load_hook_entries():
         data = yaml.safe_load(config_path.read_text(encoding="utf-8"))
         assert isinstance(data, list), f"{config_path.name}: expected a list of entries"
         for raw in data:
-            assert isinstance(raw, dict), f"{config_path.name}: entry is not a mapping: {raw!r}"
-            assert set(raw) >= {"symbol", "handler"}, (
-                f"{config_path.name}: entry must declare 'symbol' and 'handler', got {sorted(raw)}"
+            assert isinstance(raw, dict) and {"symbol", "handler"} <= set(raw), (
+                f"{config_path.name}: entry must declare 'symbol' and 'handler', got {raw!r}"
             )
-            symbol_module, symbol_sep, symbol_attr = raw["symbol"].partition(":")
-            handler_module, handler_sep, handler_attr = raw["handler"].partition(":")
-            assert symbol_sep and symbol_module and symbol_attr, (
+            symbol_module, _, symbol_attr = raw["symbol"].partition(":")
+            handler_module, _, handler_attr = raw["handler"].partition(":")
+            assert symbol_module and symbol_attr, (
                 f"{config_path.name}: symbol must be '<module>:<attr.path>', got {raw['symbol']!r}"
             )
-            assert handler_sep and handler_module and handler_attr, (
+            assert handler_module and handler_attr, (
                 f"{config_path.name}: handler must be '<module>:<attr.path>', got {raw['handler']!r}"
             )
             entries.append(
@@ -87,7 +65,6 @@ def _load_hook_entries():
                     "handler": raw["handler"],
                     "handler_module": handler_module,
                     "handler_attr": handler_attr,
-                    "has_metrics": "metrics" in raw,
                 }
             )
     return entries
@@ -99,59 +76,50 @@ def _module_file(module_name):
     assert parts[0] == "vllm_ascend", f"only vllm_ascend modules can be checked statically, got {module_name}"
     candidate = _REPOSITORY_ROOT.joinpath(*parts)
     py_file = candidate.parent / f"{candidate.name}.py"
-    if not py_file.is_file():
-        py_file = candidate / "__init__.py"
-    return py_file
+    return py_file if py_file.is_file() else candidate / "__init__.py"
 
 
-def _find_child(node, name, where):
-    for child in node.body:
-        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and child.name == name:
-            return child
-    raise AssertionError(f"'{name}' not found in {where}")
+def _module_name_of(py_file):
+    """Reverse of ``_module_file``: dotted module name for a repo source file."""
+    parts = list(py_file.relative_to(_REPOSITORY_ROOT).with_suffix("").parts)
+    return ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
 
 
-def _lazy_handlers_reference(attr_name):
-    """Statically mirror the handlers package's PEP 562 lazy resolution.
+@functools.cache
+def _tree(py_file):
+    return ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
 
-    ``handlers:<name>`` is resolved at runtime by ``__getattr__`` importing
-    every feature submodule (see ``handlers/__init__.py``). Scan those same
-    modules with AST, so a handler renamed inside its feature module fails
-    here instead of dying silently at hook install time.
-    """
+
+def _child(node, name):
+    """The top-level function or class ``name`` of ``node``, or ``None``."""
+    return next((c for c in node.body if isinstance(c, (*_FUNCTIONS, ast.ClassDef)) and c.name == name), None)
+
+
+def _handler_node(name):
+    """``name`` in any handlers feature module, mirroring the package's PEP 562 lazy lookup."""
     feature_dir = _module_file(_HANDLERS_PACKAGE).parent
     for py_file in sorted(feature_dir.glob("*.py")):
-        if py_file.name == "__init__.py" or py_file.stem == "common":
-            continue  # common holds shared helpers, not handlers
-        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-        for child in tree.body:
-            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name == attr_name:
-                return child
+        if py_file.name != "__init__.py" and py_file.stem != "common":  # common holds helpers, not handlers
+            node = _child(_tree(py_file), name)
+            if node is not None:
+                return node
     return None
 
 
 def _ast_resolve(module_name, attr_path):
-    """Return the ast node for ``module:attr.path`` parsed from source."""
+    """Return the ast node for ``module:attr.path``, parsed from source."""
     py_file = _module_file(module_name)
     assert py_file.is_file(), f"source file not found for module {module_name}: {py_file}"
-    tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-    node = tree
-    where = module_name
-    parts = attr_path.split(".")
-    for index, part in enumerate(parts):
-        try:
-            node = _find_child(node, part, where)
-        except AssertionError:
-            if module_name == _HANDLERS_PACKAGE and index == len(parts) - 1:
-                lazy = _lazy_handlers_reference(part)
-                if lazy is not None:
-                    return lazy
-            raise
-        where = f"{where}.{part}"
+    node = _tree(py_file)
+    for part in attr_path.split("."):
+        node = _child(node, part)
+        if node is None and (module_name != _HANDLERS_PACKAGE or (node := _handler_node(part)) is None):
+            raise AssertionError(f"'{part}' not found in {module_name}:{attr_path}")
     return node
 
 
 def _params(function_node):
+    assert isinstance(function_node, _FUNCTIONS), f"{getattr(function_node, 'name', function_node)} is not a function"
     args = function_node.args
     return {
         "positional": [a.arg for a in (*args.posonlyargs, *args.args)],
@@ -165,25 +133,12 @@ def _named_kwargs_reads(function_node, kwargs_name):
     """Collect ``kwargs.get("x")`` / ``kwargs["x"]`` literal reads in a handler."""
     names = set()
     for node in ast.walk(function_node):
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "get"
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id == kwargs_name
-            and node.args
-            and isinstance(node.args[0], ast.Constant)
-            and isinstance(node.args[0].value, str)
-        ):
-            names.add(node.args[0].value)
-        if (
-            isinstance(node, ast.Subscript)
-            and isinstance(node.value, ast.Name)
-            and node.value.id == kwargs_name
-            and isinstance(node.slice, ast.Constant)
-            and isinstance(node.slice.value, str)
-        ):
-            names.add(node.slice.value)
+        match node:
+            case (
+                ast.Call(func=ast.Attribute(value=ast.Name(id=kw), attr="get"), args=[ast.Constant(value=key), *_])
+                | ast.Subscript(value=ast.Name(id=kw), slice=ast.Constant(value=key))
+            ) if kw == kwargs_name and isinstance(key, str):
+                names.add(key)
     return names
 
 
@@ -196,6 +151,10 @@ def _resolve_and_fail_collected(items, resolver, description):
         except AssertionError as exc:
             failures.append(f"  {item['file']}: {exc}")
     assert not failures, f"{description} broken ({len(failures)}):\n" + "\n".join(failures)
+
+
+def _ascend_hook_entries():
+    return [e for e in _load_hook_entries() if e["handler_module"].startswith("vllm_ascend.")]
 
 
 def test_hook_entries_are_wellformed():
@@ -216,324 +175,195 @@ def test_symbols_resolve():
 
 
 def test_ascend_handlers_resolve():
-    entries = [e for e in _load_hook_entries() if e["handler_module"].startswith(_ASCEND_HANDLER_PREFIX)]
-
     def _check(entry):
         _ast_resolve(entry["handler_module"], entry["handler_attr"])
 
-    _resolve_and_fail_collected(entries, _check, "Ascend-owned hook handlers")
+    _resolve_and_fail_collected(_ascend_hook_entries(), _check, "Ascend-owned hook handlers")
 
 
 def test_ascend_handlers_follow_runtime_convention():
-    """Handlers must stay non-factory hooks: no yaml metrics block and an
-    ``(original_func, obj, *args, **kwargs)`` signature."""
-    entries = [e for e in _load_hook_entries() if e["handler_module"].startswith(_ASCEND_HANDLER_PREFIX)]
+    """Ascend-owned handlers take ``(original_func, obj, *args, **kwargs)``.
+
+    The star parameters are what keep a hook mounted when the wrapped function
+    gains arguments upstream.
+    """
     problems = []
-    for entry in entries:
-        handler = _ast_resolve(entry["handler_module"], entry["handler_attr"])
-        assert isinstance(handler, (ast.FunctionDef, ast.AsyncFunctionDef)), (
-            f"{entry['file']}: handler {entry['handler']} is not a plain function"
-        )
-        if entry["has_metrics"]:
-            problems.append(
-                f"  {entry['file']}: Ascend handler {entry['handler']} must not declare a yaml "
-                "metrics block (framework treats it as a factory call, TypeErrors, and silently "
-                "falls back to a pass-through hook)"
-            )
-        params = _params(handler)
-        if not params["positional"] or params["positional"][0] != "original_func":
-            got_first = params["positional"][0] if params["positional"] else "None"
+    for entry in _ascend_hook_entries():
+        params = _params(_ast_resolve(entry["handler_module"], entry["handler_attr"]))
+        first = params["positional"][0] if params["positional"] else "None"
+        if first != "original_func":
             problems.append(
                 f"  {entry['file']}: handler {entry['handler']} first positional parameter must be "
-                f"'original_func', got '{got_first}'"
+                f"'original_func', got '{first}'"
             )
         if not params["var_positional"] or not params["var_keyword"]:
             problems.append(
-                f"  {entry['file']}: handler {entry['handler']} must accept *args and **kwargs to "
-                f"stay forward-compatible, got positional-star={params['var_positional']} "
-                f"keyword-star={params['var_keyword']}"
+                f"  {entry['file']}: handler {entry['handler']} must accept *args and **kwargs, got "
+                f"*{params['var_positional']} and **{params['var_keyword']}"
             )
     assert not problems, "Ascend hook handlers violate the runtime convention:\n" + "\n".join(problems)
 
 
-def test_handler_arity_matches_symbol():
-    """Handler explicit positionals beyond ``original_func`` are bound from the
-    wrapped call's positional slots (``self`` first). A parameter-count change
-    on the symbol must fail here instead of TypeError-ing every call."""
+def test_handler_signature_matches_symbol():
+    """What a handler binds must exist in the wrapped signature: the positionals
+    beyond ``original_func`` (``self`` is the first business argument) and every
+    ``kwargs`` key it reads. Otherwise the hook TypeErrors on each call, or
+    silently reads the fallback forever once the symbol renames that parameter."""
     problems = []
-    for entry in _load_hook_entries():
-        if not entry["handler_module"].startswith(_ASCEND_HANDLER_PREFIX):
-            continue
-        handler = _ast_resolve(entry["handler_module"], entry["handler_attr"])
-        symbol = _ast_resolve(entry["symbol_module"], entry["symbol_attr"])
-        assert isinstance(symbol, (ast.FunctionDef, ast.AsyncFunctionDef)), (
-            f"{entry['file']}: symbol {entry['symbol']} is not a plain function"
-        )
-        handler_params = _params(handler)
-        symbol_params = _params(symbol)
-        required = len(handler_params["positional"]) - 1
-        available = len(symbol_params["positional"])
-        if symbol_params["var_positional"] is None and required > available:
+    for entry in _ascend_hook_entries():
+        where = f"  {entry['file']}: handler {entry['handler']}"
+        handler_node = _ast_resolve(entry["handler_module"], entry["handler_attr"])
+        handler = _params(handler_node)
+        symbol = _params(_ast_resolve(entry["symbol_module"], entry["symbol_attr"]))
+        if symbol["var_positional"] is None and len(handler["positional"]) - 1 > len(symbol["positional"]):
             problems.append(
-                f"  {entry['file']}: handler {entry['handler']} binds {required} business argument(s) "
-                f"but symbol {entry['symbol']} only accepts {available} positional parameter(s) "
-                f"{symbol_params['positional']}"
+                f"{where} binds more positional arguments than {entry['symbol']} has: {symbol['positional']}"
             )
-    assert not problems, "handler/symbol positional arity mismatch:\n" + "\n".join(problems)
-
-
-def test_handler_named_kwargs_match_symbol():
-    """A ``kwargs.get("name")`` literal must exist in the wrapped signature.
-    When the symbol renames or drops that keyword the handler would silently
-    read the fallback forever."""
-    problems = []
-    for entry in _load_hook_entries():
-        if not entry["handler_module"].startswith(_ASCEND_HANDLER_PREFIX):
-            continue
-        handler = _ast_resolve(entry["handler_module"], entry["handler_attr"])
-        symbol = _ast_resolve(entry["symbol_module"], entry["symbol_attr"])
-        handler_params = _params(handler)
-        if not handler_params["var_keyword"]:
-            continue
-        symbol_params = _params(symbol)
-        symbol_names = set(symbol_params["positional"]) | set(symbol_params["kwonly"])
-        for name in sorted(_named_kwargs_reads(handler, handler_params["var_keyword"])):
-            if name in symbol_names or symbol_params["var_keyword"]:
-                continue
-            problems.append(
-                f"  {entry['file']}: handler {entry['handler']} reads kwargs['{name}'] but symbol "
-                f"{entry['symbol']} has no '{name}' parameter (has {sorted(symbol_names)})"
-            )
-    assert not problems, "handler reads kwargs the symbol no longer provides:\n" + "\n".join(problems)
+        if handler["var_keyword"] and not symbol["var_keyword"]:
+            provided = set(symbol["positional"]) | set(symbol["kwonly"])
+            problems += [
+                f"{where} reads kwargs['{name}'] but {entry['symbol']} has no '{name}' parameter"
+                for name in sorted(_named_kwargs_reads(handler_node, handler["var_keyword"]) - provided)
+            ]
+    assert not problems, "handler/symbol signature mismatch:\n" + "\n".join(problems)
 
 
 _COMPILE_DECORATOR = "support_torch_compile"
 _MODELS_DIR = _REPOSITORY_ROOT / "vllm_ascend" / "models"
 
 
-def _module_name_of(py_file):
-    """Reverse of ``_module_file``: dotted module name for a repo source file."""
-    relative = py_file.relative_to(_REPOSITORY_ROOT)
-    parts = list(relative.with_suffix("").parts)
-    if parts[-1] == "__init__":
-        parts = parts[:-1]
-    return ".".join(parts)
-
-
 def _is_compile_decorator(node):
-    """Match ``@support_torch_compile`` / ``@support_torch_compile(...)``."""
-    if isinstance(node, ast.Call):
-        node = node.func
-    if isinstance(node, ast.Name):
-        return node.id == _COMPILE_DECORATOR
-    if isinstance(node, ast.Attribute):
-        return node.attr == _COMPILE_DECORATOR
-    return False
+    """Match ``@support_torch_compile`` and ``@support_torch_compile(...)``."""
+    func = node.func if isinstance(node, ast.Call) else node
+    return getattr(func, "attr", getattr(func, "id", None)) == _COMPILE_DECORATOR
 
 
-def _import_map(tree, module_name, is_package=False):
-    """Map import-introduced local names to their origin for call resolution.
+@functools.cache
+def _imports(py_file):
+    """Map a module's import-introduced local names to ``(module, attr | None)``.
 
     ``from m import name [as alias]`` maps to ``(m, name)``; ``import x [as y]``
-    binds the first segment only, so it resolves to ``(x, None)`` and only
-    single-level ``x.attr`` calls are followed. Relative imports are resolved
-    against the containing package of ``module_name``, which for a package's
-    ``__init__.py`` is the module itself rather than its parent.
+    binds the first segment only, i.e. ``(x, None)``, so only single-level
+    ``x.attr`` calls are followed. Relative imports resolve against the containing
+    package.
     """
+    package = ".".join(py_file.parent.relative_to(_REPOSITORY_ROOT).parts)
     imports: dict[str, tuple[str, str | None]] = {}
-    package_parts = module_name.split(".") if is_package else module_name.split(".")[:-1]
-    for stmt in tree.body:
+    for stmt in _tree(py_file).body:
         if isinstance(stmt, ast.Import):
             for alias in stmt.names:
                 imports[alias.asname or alias.name.split(".")[0]] = (alias.name.split(".")[0], None)
         elif isinstance(stmt, ast.ImportFrom):
-            target_module: str
-            if stmt.level:
-                base = package_parts[: len(package_parts) - stmt.level + 1]
-                target_base = ".".join(base)
-                target_module = f"{target_base}.{stmt.module}" if stmt.module else target_base
-            else:
-                target_module = stmt.module or ""
+            module = importlib.util.resolve_name("." * stmt.level + (stmt.module or ""), package)
             for alias in stmt.names:
-                imports[alias.asname or alias.name] = (target_module, alias.name)
+                imports[alias.asname or alias.name] = (module, alias.name)
     return imports
 
 
-def _top_level_named(tree, name):
-    for child in tree.body:
-        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and child.name == name:
-            return child
-    return None
+def _resolve_callee(call, py_file):
+    """Best-effort ``(module, attr)`` of a call, or ``None``.
 
-
-def _resolve_callee(call_node, module_name, tree, imports):
-    """Best-effort static resolution of a call to a project (module, name).
-
-    Followed shapes: bare ``name(...)`` (module-level definition or a
-    from-import), ``mod_alias.name(...)`` (an imported module), and
-    ``self.name(...)`` (a method on any class of the same module). Anything
-    else -- builtins, upstream calls, chained attributes, dynamic dispatch --
-    is left unexplored, keeping the closure conservative.
+    Follows ``name(...)``, ``alias.name(...)`` and ``self.name(...)``. Builtins,
+    chained attributes and dynamic dispatch are left unexplored.
     """
-    func = call_node.func
+    tree, imports = _tree(py_file), _imports(py_file)
+    func = call.func
     if isinstance(func, ast.Name):
-        if _top_level_named(tree, func.id) is not None:
-            return module_name, func.id
+        if _child(tree, func.id) is not None:
+            return _module_name_of(py_file), func.id
         target = imports.get(func.id)
-        if target and target[1] is not None:
-            return target
-        return None
+        return target if target and target[1] is not None else None
     if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
         target = imports.get(func.value.id)
         if target and target[1] is None:
             return target[0], func.attr
         if func.value.id == "self":
-            for child in tree.body:
-                if isinstance(child, ast.ClassDef) and _top_level_named(child, func.attr) is not None:
-                    # Qualified, so _ast_resolve can descend into the class; a bare
-                    # method name is only looked up at module level and never found.
-                    return module_name, f"{child.name}.{func.attr}"
-        return None
+            # Qualified so _ast_resolve descends into the class; the first class defining the method wins.
+            owner = next((c for c in tree.body if isinstance(c, ast.ClassDef) and _child(c, func.attr)), None)
+            if owner is not None:
+                return _module_name_of(py_file), f"{owner.name}.{func.attr}"
     return None
 
 
-def _node_key(module_name, node):
+def _node_key(py_file, node):
     """Stable identity for an ast node across independent parses."""
-    return (str(_module_file(module_name)), node.lineno, node.name)
+    return (str(py_file), node.lineno, node.name)
 
 
 def _compiled_forward_starts():
-    """Methods of every vllm_ascend model class carrying ``@support_torch_compile``.
+    """``(method, py_file)`` for every method of a ``@support_torch_compile`` model class.
 
-    The decorator wraps the class ``forward`` with ``torch.compile`` and
-    Dynamo inlines the Python call graph it reaches, so the decorated class's
-    methods are the conservative starting set (a method outside the forward
-    path does not false-positive anything unless a hook is actually mounted
-    on it, which would be risky anyway).
+    The decorator compiles ``forward`` and Dynamo inlines what it calls. Starting
+    from every method of the class over-approximates that set, which can only flag
+    more hook points.
     """
     starts = []
     for py_file in sorted(_MODELS_DIR.rglob("*.py")):
-        if py_file.name == "__init__.py":
-            continue
-        module_name = _module_name_of(py_file)
-        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-        for child in tree.body:
-            if not isinstance(child, ast.ClassDef):
-                continue
-            if not any(_is_compile_decorator(d) for d in child.decorator_list):
-                continue
-            for member in child.body:
-                if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    starts.append((member, module_name))
+        if py_file.name != "__init__.py":
+            starts += [
+                (method, py_file)
+                for cls in _tree(py_file).body
+                if isinstance(cls, ast.ClassDef) and any(_is_compile_decorator(d) for d in cls.decorator_list)
+                for method in cls.body
+                if isinstance(method, _FUNCTIONS)
+            ]
     return starts
 
 
 @functools.cache
 def _compile_capture_closure():
-    """Keys of all vllm_ascend functions reachable from compiled model code.
+    """``_node_key`` of every vllm_ascend function reachable from a compiled model method.
 
-    A hook mounted on any function in this set is compiled over by Dynamo:
-    the wrapper is dropped from the compiled artifact on cache hits, and its
-    unconditional logging breaks ACL graph capture (PR #25038). Calls are
-    followed between vllm_ascend modules only; the walk cannot see into
-    upstream ``vllm`` code, so forwards inherited from compiled upstream
-    classes are not starting points (a documented blind spot, covered by
-    review for new points).
+    The walk only follows calls between ``vllm_ascend`` modules, so a forward
+    inherited from an upstream vllm base class is invisible: such new hook points
+    need review by hand.
     """
-    module_cache = {}
-
-    def _load(module_name):
-        if module_name not in module_cache:
-            py_file = _module_file(module_name)
-            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-            is_package = py_file.name == "__init__.py"
-            module_cache[module_name] = (tree, _import_map(tree, module_name, is_package))
-        return module_cache[module_name]
-
     closure = set()
-    visited = set()
     queue = _compiled_forward_starts()
-    for node, module_name in queue:
-        key = _node_key(module_name, node)
-        visited.add(key)
-        closure.add(key)
     while queue:
-        func_node, module_name = queue.pop()
-        tree, imports = _load(module_name)
-        for call in (n for n in ast.walk(func_node) if isinstance(n, ast.Call)):
-            target = _resolve_callee(call, module_name, tree, imports)
-            if target is None:
-                continue
-            callee_module, callee_attr = target
-            if not (callee_module == "vllm_ascend" or callee_module.startswith("vllm_ascend.")):
-                continue
-            if not _module_file(callee_module).is_file():
-                continue
-            try:
-                callee = _ast_resolve(callee_module, callee_attr)
-            except AssertionError:
-                # Not an error: the walk is best-effort. Logged so a resolution bug
-                # cannot silently shrink the closure again.
-                _LOGGER.debug("capture walk skipped %s:%s", callee_module, callee_attr)
-                continue
-            if not isinstance(callee, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            key = _node_key(callee_module, callee)
-            if key in visited:
-                continue
-            visited.add(key)
-            closure.add(key)
-            queue.append((callee, callee_module))
-
+        func, py_file = queue.pop()
+        if _node_key(py_file, func) not in closure:
+            closure.add(_node_key(py_file, func))
+            for call in (n for n in ast.walk(func) if isinstance(n, ast.Call)):
+                target = _resolve_callee(call, py_file)
+                if target is None or not (target[0] == "vllm_ascend" or target[0].startswith("vllm_ascend.")):
+                    continue
+                try:
+                    callee = _ast_resolve(*target)
+                except AssertionError:
+                    # Best-effort walk; logged so a resolution bug cannot silently shrink the closure.
+                    _LOGGER.debug("capture walk skipped %s:%s", *target)
+                    continue
+                if isinstance(callee, _FUNCTIONS):
+                    queue.append((callee, _module_file(target[0])))
     return closure
 
 
 def test_symbols_not_under_torch_compile_capture():
-    """A hook symbol must not sit on a ``@support_torch_compile`` capture path.
-
-    Dynamo compiles the wrapped forward's Python call graph, so a hook
-    wrapper mounted inside it is bypassed by the compiled artifact and the
-    hook chain's logging crashes graph capture -- the failure that forced the
-    ``parallel:sp_padding_ratio`` removal (PR #25038).
-    """
+    """No configured hook point may be reachable from a compiled model method."""
     capture = _compile_capture_closure()
     assert capture, "compiled-forward call closure came out empty; the scan is broken"
-    problems = []
-    for entry in _load_hook_entries():
-        symbol = _ast_resolve(entry["symbol_module"], entry["symbol_attr"])
-        if not isinstance(symbol, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        if _node_key(entry["symbol_module"], symbol) not in capture:
-            continue
-        problems.append(
-            f"  {entry['file']}: symbol {entry['symbol']} is reachable from a @support_torch_compile "
-            "model. Dynamo compiles this call path, so the hook wrapper is dropped from the "
-            "compiled artifact and its logging crashes graph capture (see PR #25038). Mount the "
-            "metric outside the compile range, on a driver/framework-level symbol."
-        )
-    assert not problems, (
-        "hook symbols inside torch.compile capture paths:\n"
-        + "\n".join(problems)
-        + "\nNote: this walk only follows calls between vllm_ascend modules. A symbol "
-        "reached through a forward inherited from an upstream vllm base class is not "
-        "visited, so review such new points by hand."
+    offending = [
+        f"  {e['file']}: {e['symbol']}"
+        for e in _load_hook_entries()
+        if _node_key(_module_file(e["symbol_module"]), _ast_resolve(e["symbol_module"], e["symbol_attr"])) in capture
+    ]
+    assert not offending, (
+        "hook symbols inside torch.compile capture paths. Dynamo drops the hook wrapper from the compiled "
+        "artifact and its logging breaks graph capture (PR #25038); mount the metric outside the compile "
+        "range:\n" + "\n".join(offending) + "\nNote: the walk only follows calls between vllm_ascend modules, "
+        "so a symbol reached through a forward inherited from an upstream vllm base class is not visited; "
+        "review such new points by hand."
     )
 
 
 def test_compile_capture_catches_removed_sp_padding_point():
-    """Regression anchor: the removed sp-padding point must stay in the closure.
-
-    PR #25038 removed ``parallel:sp_padding_ratio`` because
-    ``sp_padding_mask`` is called inside compiled model forwards
-    (deepseek_v4/v41, minimax_m3, kimi_k3). If this anchor ever fails, the
-    call-graph walk regressed and compile-range violations would pass
-    silently again; replace the anchor only with an equivalent known-in-range
-    function.
-    """
+    """Regression anchor: compiled forwards call ``sp_padding_mask``, which is why
+    PR #25038 unhooked it. If it drops out of the closure, the walk regressed and
+    real violations would pass silently again."""
     module_name = "vllm_ascend.models.common.ops.sequence_parallel"
     symbol = _ast_resolve(module_name, "sp_padding_mask")
-    assert isinstance(symbol, (ast.FunctionDef, ast.AsyncFunctionDef))
-    assert _node_key(module_name, symbol) in _compile_capture_closure(), (
+    assert _node_key(_module_file(module_name), symbol) in _compile_capture_closure(), (
         "sp_padding_mask is no longer detected as a torch.compile capture-path function; "
         "the call-graph walk in this module regressed"
     )
@@ -542,13 +372,11 @@ def test_compile_capture_catches_removed_sp_padding_point():
 def test_compile_capture_follows_self_calls_into_base_classes(tmp_path, monkeypatch):
     """A method reached only through ``self.`` from a compiled forward must be walked.
 
-    ``_resolve_callee`` used to return the bare method name for a ``self.x()`` call.
-    ``_ast_resolve`` looks a name up at module level only, so the edge was dropped and
-    a hook mounted behind it went unchecked.
+    ``_ast_resolve`` looks a name up at module level, so resolving ``self.x()`` to
+    the bare method name drops the edge and a hook mounted behind it goes unchecked.
     """
     models_dir = tmp_path / "vllm_ascend" / "models"
     models_dir.mkdir(parents=True)
-    (models_dir / "__init__.py").write_text("", encoding="utf-8")
     (models_dir / "fake_model.py").write_text(
         "class FakeBase:\n"
         "    def base_method(self, x):\n"
