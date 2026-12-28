@@ -560,6 +560,46 @@ class TestBatchJobAwareRequestQueue(TestBase):
         self.queue.remove_request(req)
         self.assertNotIn("job1", self.queue._cold_start_reqs)
 
+    def test_bulk_removal_filters_each_affected_queue_once(self):
+        class CountedRequest(_MockRequest):
+            comparisons = 0
+
+            def __eq__(self, other):
+                type(self).comparisons += 1
+                return self is other
+
+            __hash__ = object.__hash__
+
+        requests = [CountedRequest(f"req{i}", 128) for i in range(256)]
+        for req in requests:
+            self.queue.add_request(req)
+        self.assertIs(self.queue.peek_request(), requests[0])
+        self.queue.remove_requests(reversed(requests[1::2]))
+        self.assertLessEqual(CountedRequest.comparisons, len(requests))
+        self.assertIs(self.queue.peek_request(), requests[0])
+        self.assertEqual(list(self.queue), requests[::2])
+
+    def test_bulk_removal_updates_only_matched_requests_and_preserves_order(self):
+        a, b, c, d = [_MockRequest(f"{i}#job_name[A]#", size) for i, size in enumerate((8, 16, 16, 32))]
+        e, f = [_MockRequest(f"{i}#job_name[B]#", 8) for i in range(2)]
+        for req in (a, b, c, d, e, f):
+            self.queue.add_request(req)
+        self.assertIs(self.queue.peek_request(), a)
+        missing = _MockRequest("other#job_name[A]#", 16)
+        self.queue.remove_requests(iter([d, e, a, missing, a, f]))
+        self.assertEqual(len(self.queue), 2)
+        self.assertEqual(list(self.queue), [b, c])
+        self.assertEqual(self.queue._job_buckets["A"]._sorted_lengths, [16])
+        self.assertNotIn("B", self.queue._job_buckets)
+        self.assertNotIn("B", self.queue._cold_start_reqs)
+        self.assertNotIn("B", self.queue._job_req_count)
+        self.assertIs(self.queue.peek_request(), b)
+        self.assertIs(self.queue.pop_request(), b)
+        self.assertIs(self.queue.pop_request(), c)
+        self.assertEqual(len(self.queue), 0)
+        self.queue.add_request(e)
+        self.assertIs(self.queue.pop_request(), e)
+
     def test_remove_requests_removes_multiple(self):
         reqs = [self._make_request(f"r{i}#job_name[job1]#") for i in range(3)]
         for r in reqs:

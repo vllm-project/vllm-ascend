@@ -41,8 +41,8 @@ Pass the class (or its fully-qualified name) via ``scheduler_cls``::
 from __future__ import annotations
 
 import bisect
-from collections import deque
-from collections.abc import Iterator
+from collections import Counter, defaultdict, deque
+from collections.abc import Iterable, Iterator, Sequence
 from typing import Any
 
 import regex as re
@@ -354,6 +354,37 @@ class RequestBucket:
         except ValueError:
             return False
 
+    def remove_many(self, requests: list[Request]) -> list[Request]:
+        """Filter each affected prompt length once and return actual removals."""
+        by_length: dict[int, Counter[Request]] = defaultdict(Counter)
+        for request in requests:
+            by_length[request.num_prompt_tokens][request] += 1
+
+        removed: list[Request] = []
+        for length, pending in by_length.items():
+            queue = self._bucket.get(length)
+            if not queue:
+                continue
+            # Leave the suffix in place once all matches have been found.
+            kept: deque[Request] = deque()
+            while queue and pending:
+                request = queue.popleft()
+                if request not in pending:
+                    kept.append(request)
+                    continue
+                removed.append(request)
+                pending[request] -= 1
+                if not pending[request]:
+                    del pending[request]
+            queue.extendleft(reversed(kept))
+            if not queue:
+                del self._bucket[length]
+
+        self._num_requests -= len(removed)
+        if len(self._sorted_lengths) != len(self._bucket):
+            self._sorted_lengths = [length for length in self._sorted_lengths if length in self._bucket]
+        return removed
+
     def is_empty(self) -> bool:
         """Check if bucket is empty."""
         return self._num_requests == 0
@@ -447,20 +478,33 @@ class BatchJobAwareRequestQueue(RequestQueue):
             return
 
         if bucket.remove(request):
-            if self._peeked is request:
-                self._peeked = None
-            self._num_requests -= 1
-            if job_name in self._cold_start_reqs:
-                self._cold_start_reqs[job_name].discard(request.request_id)
-                if not self._cold_start_reqs[job_name]:
-                    del self._cold_start_reqs[job_name]
-            if bucket.is_empty():
-                del self._job_buckets[job_name]
-                self._job_req_count.pop(job_name, None)
+            self._untrack_removed(job_name, (request,))
 
-    def remove_requests(self, requests: Any) -> None:
+    def _untrack_removed(self, job_name: str, removed: Sequence[Request]) -> None:
+        self._num_requests -= len(removed)
+        if self._peeked is not None and self._peeked in removed:
+            self._peeked = None
+        cold = self._cold_start_reqs.get(job_name)
+        if cold is not None:
+            cold.difference_update(request.request_id for request in removed)
+            if not cold:
+                del self._cold_start_reqs[job_name]
+        if self._job_buckets[job_name].is_empty():
+            del self._job_buckets[job_name]
+            self._job_req_count.pop(job_name, None)
+
+    def remove_requests(self, requests: Iterable[Request]) -> None:
+        by_job: dict[str, list[Request]] = defaultdict(list)
         for request in requests:
-            self.remove_request(request)
+            if request is not None:
+                by_job[self._get_job_name(request)].append(request)
+        for job_name, batch in by_job.items():
+            if len(batch) == 1:
+                self.remove_request(batch[0])
+                continue
+            bucket = self._job_buckets.get(job_name)
+            if bucket is not None:
+                self._untrack_removed(job_name, bucket.remove_many(batch))
 
     def peek_request(self) -> Request:
         if self._peeked is not None:
