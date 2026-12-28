@@ -9,7 +9,7 @@ metadata synchronization, so hash gathering must retain its fixed-slot path.
 import torch
 import torch.distributed as dist
 from vllm.config import get_current_vllm_config
-from vllm.distributed import get_dp_group, get_engram_dp_group, get_engram_dp_size
+from vllm.distributed import get_dp_group, get_engram_dp_group, get_engram_dp_size, get_pcp_group
 from vllm.forward_context import get_forward_context
 
 # Upstream #56741 normalized the V4.1 model package name.
@@ -53,9 +53,20 @@ def engram_gathered_num_tokens() -> int:
         raise RuntimeError("a DP-shared engram table needs DP token metadata")
     group = get_engram_dp_group()
     assert group is not None
-    # Engram groups are contiguous slices of the full DP group.
-    start = get_dp_group().rank_in_group - group.rank_in_group
-    return int(dp_metadata.num_tokens_across_dp_cpu[start : start + group.world_size].max())
+    # Engram groups are contiguous slices of the flattened DP x PCP grid
+    # (with PCP innermost), while num_tokens_across_dp_cpu is indexed by DP.
+    try:
+        pcp_group = get_pcp_group()
+    except AssertionError:
+        pcp_group = None
+    pcp_size = pcp_group.world_size if pcp_group is not None else 1
+    pcp_rank = pcp_group.rank_in_group if pcp_group is not None else 0
+    flat_rank = get_dp_group().rank_in_group * pcp_size + pcp_rank
+    flat_start = flat_rank - group.rank_in_group
+    flat_end = flat_start + group.world_size - 1
+    dp_start = flat_start // pcp_size
+    dp_end = flat_end // pcp_size + 1
+    return int(dp_metadata.num_tokens_across_dp_cpu[dp_start:dp_end].max())
 
 
 def gather_engram_hashes(hash_ids: torch.Tensor, *, dp_shared_memory: bool = False) -> torch.Tensor:
