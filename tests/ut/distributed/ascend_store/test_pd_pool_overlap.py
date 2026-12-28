@@ -47,7 +47,7 @@ def test_coalescing_respects_registration_and_owner():
     assert [list(values) for values in io._write_vectors(rows)] == [[1000, 1008, 1012], [200, 208, 212], [8, 4, 4]]
 
 
-def test_save_group_flushes_remainder_and_guards_all_owners(monkeypatch):
+def test_save_group_flushes_remainder_and_tracks_submitted_owners(monkeypatch):
     monkeypatch.setattr(torch.npu, "Event", Mock)
     transfer = SharedPoolTransfer.__new__(SharedPoolTransfer)
     transfer._pending_count = 0
@@ -56,7 +56,7 @@ def test_save_group_flushes_remainder_and_guards_all_owners(monkeypatch):
     transfer._group_size = 3
     transfer._sender = Mock()
     transfer._hold_for_prefix = None
-    transfer._read_done = {}
+    transfer._submitted_owners = set()
     transfer.layer_bundles = {"b": ("b", "b2")}
     transfer.saves = []
     transfer.io = Mock()
@@ -68,17 +68,9 @@ def test_save_group_flushes_remainder_and_guards_all_owners(monkeypatch):
     first, last = [call.args[0] for call in transfer._sender.add_request.call_args_list]
     assert first.owners == {"a", "b", "b2", "c"}
     assert last.owners == {"d"}
-    previous = Mock(spec=Future)
-    previous.done.return_value = False
-    transfer._guarded_reads = previous, transfer._read_done
-    assert transfer._read_done["b"] is transfer._read_done["b2"] is first.consumed
-    assert transfer._read_done["d"] is last.consumed
-    first.consumed.set()
-    transfer._wait_for_previous_reads("b")
-    previous.result.assert_not_called()
-    assert not last.consumed.is_set()
-    transfer._wait_for_previous_reads("missing")
-    previous.result.assert_called_once_with()
+    assert transfer._submitted_owners == {"a", "b", "b2", "c", "d"}
+    first.ready.record.assert_called_once_with()
+    last.ready.record.assert_called_once_with()
 
 
 @pytest.mark.parametrize("fail", [False, True])
@@ -102,7 +94,7 @@ def test_prefix_publication_controls_completion_and_next_send(fail):
         saves=[(SimpleNamespace(req_id="r", event_id=42), session)],
         loads=[],
         _sender=sender,
-        _read_done={"a": Event()},
+        _submitted_owners={"a"},
         _flush_save_group=Mock(),
         _drain_prefetch=Mock(),
         completed_events={},
@@ -110,6 +102,9 @@ def test_prefix_publication_controls_completion_and_next_send(fail):
     worker = PoolPDWorker(SimpleNamespace(shared_pool=transfer))
     worker._overlap_prefix = True
     try:
+        transfer._submitted_owners = {"other"}
+        assert not worker._arm_prefix()
+        transfer._submitted_owners = {"a"}
         assert worker._arm_prefix()
         assert transfer.io._references == {} and io._references == {"key": 1}
         transfer._hold_for_prefix.append("next")

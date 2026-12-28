@@ -180,7 +180,7 @@ class PoolPDWorker:
             and len(metadata.pool.requests) == 1
             and not torch.npu.is_current_stream_capturing()
         )
-        self.transfer._read_done = {} if self._overlap_prefix else None
+        self.transfer._submitted_owners = set() if self._overlap_prefix else None
         self.handoff_requests = [r for r in metadata.tails if r.handoff_ttl_s]
         if self.tails:
             raise RuntimeError("Previous PD tail saves have not drained")
@@ -325,8 +325,9 @@ class PoolPDWorker:
         if set(io._references) != keys or any(count != 1 for count in io._references.values()):
             return False
         # Reject uncovered owners even if a future release changes bundling.
-        if not t._read_done or any(
-            part.owner not in t._read_done for session in sessions for p in session.plans for part in p.segments
+        submitted = t._submitted_owners
+        if not submitted or any(
+            part.owner not in submitted for session in sessions for p in session.plans for part in p.segments
         ):
             return False
         if self._publisher is None:
@@ -357,8 +358,7 @@ class PoolPDWorker:
         t.step = None
         t._executing_owner = None
         t._hold_for_prefix = []
-        t._guarded_reads = (future, t._read_done)
-        t._read_done = None
+        t._submitted_owners = None
         self._pending_prefix = (saves[0][0].req_id, keys, future)
         self._output_fence = future
         return True
@@ -371,7 +371,6 @@ class PoolPDWorker:
         pending = t._hold_for_prefix
         t._hold_for_prefix = None
         self._pending_prefix = None
-        t._guarded_reads = None
         self._protected_reqs = frozenset()
         for event_id in future.result():
             t.completed_events[event_id] = 1
@@ -398,7 +397,6 @@ class PoolPDWorker:
         if future is None:
             return
         # Never return an output before publication succeeds on that rank.
-        # The layer guards separately protect the source pages.
         if not hasattr(output, "take_kv_transfer_results"):
             future.result()
             return
