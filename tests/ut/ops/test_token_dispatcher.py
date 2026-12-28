@@ -578,8 +578,12 @@ def test_range_mask_partition_edges_and_interior(local, world_size):
         expected = torch.zeros_like(ids, dtype=torch.bool)
         expected[first : first + local] = True
         assert torch.equal(dispatcher._expert_range_mask(ids, first, total), expected)
-        sentinels = torch.tensor([-1, total], dtype=torch.int32)
-        assert not dispatcher._expert_range_mask(sentinels, first).any()
+        for dtype in (torch.int64, torch.int32):
+            sentinels = torch.tensor([-1, total], dtype=dtype)
+            assert not dispatcher._expert_range_mask(sentinels, first).any()
+            bounds = dispatcher._range_mask_bounds
+            assert bounds is not None
+            assert bounds[-2].dtype == bounds[-1].dtype == dtype
 
 
 @pytest.mark.parametrize(
@@ -625,13 +629,17 @@ def test_small_range_mask_rechecks_layout(device, ep, rows, topk, expected):
     ],
 )
 @pytest.mark.parametrize("quant_type", [QuantType.W4A8, QuantType.W8A8, QuantType.NONE])
-def test_allgather_expert_range_mask(rank, expert_map, dtype, enabled, redundant, expect_range_mask, quant_type):
+@pytest.mark.parametrize("with_hook", [False, True])
+def test_allgather_expert_range_mask(
+    rank, expert_map, dtype, enabled, redundant, expect_range_mask, quant_type, with_hook
+):
     expert_map = torch.tensor(expert_map, dtype=torch.int32)
     dispatcher = TokenDispatcherWithAllGather(top_k=expert_map.numel(), num_local_experts=2)
     topk_ids = torch.arange(expert_map.numel(), dtype=dtype)
     topk_ids = torch.stack((topk_ids, topk_ids.flip(0), torch.zeros_like(topk_ids)))
     topk_weights = torch.tensor([[-1.0, -0.0, 0.5, 0.25]])[:, : expert_map.numel()].expand(3, -1)
     layer = SimpleNamespace(
+        post_gemm2_hook=MagicMock() if with_hook else None,
         moe_range_mask_thresholds=MoERangeMaskThresholds(1, 1) if enabled else None,
         expert_placement_strategy="linear",
         moe_config=SimpleNamespace(moe_parallel_config=SimpleNamespace(enable_eplb=False)),
@@ -660,9 +668,9 @@ def test_allgather_expert_range_mask(rank, expert_map, dtype, enabled, redundant
     ):
         output = dispatcher.token_dispatch(token_input)
     actual_weights = output.combine_metadata.topk_weights
-    expected_weights = topk_weights * (expert_map[topk_ids] != -1)
+    expected_weights = topk_weights if with_hook else topk_weights * (expert_map[topk_ids] != -1)
     assert torch.equal(actual_weights.view(torch.int32), expected_weights.view(torch.int32))
-    assert range_mask.call_count == int(expect_range_mask)
+    assert range_mask.call_count == int(expect_range_mask and not with_hook)
     assert route.call_args.kwargs["active_expert_range"] == [2 * rank, 2 * (rank + 1)]
 
 

@@ -376,19 +376,19 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
         self.num_experts_local = (
             num_experts_local.item() if torch.is_tensor(num_experts_local) else int(num_experts_local)
         )
-        self._range_mask_bounds: tuple[torch.device, int, torch.Tensor, torch.Tensor] | None = None
+        self._range_mask_bounds: tuple[tuple[torch.device, torch.dtype, int], torch.Tensor, torch.Tensor] | None = None
 
     def _expert_range_mask(
         self, topk_ids: torch.Tensor, first_expert_idx: int, global_num_experts: int | None = None
     ) -> torch.Tensor:
         bounds = self._range_mask_bounds
-        device = topk_ids.device
-        if bounds is None or bounds[0] != device or bounds[1] != first_expert_idx:
+        key = (topk_ids.device, topk_ids.dtype, first_expert_idx)
+        if bounds is None or bounds[0] != key:
             # Int32 tensor bounds avoid the scalar comparison's int64 casts on A2.
             lower = topk_ids.new_full((), first_expert_idx)
             upper = topk_ids.new_full((), first_expert_idx + self.num_experts_local)
-            bounds = self._range_mask_bounds = (device, first_expert_idx, lower, upper)
-        _, _, lower, upper = bounds
+            bounds = self._range_mask_bounds = (key, lower, upper)
+        _, lower, upper = bounds
         # Only omit the outer bound when the router guarantees IDs in [0, E).
         if global_num_experts is not None:
             if first_expert_idx == 0:

@@ -2,10 +2,9 @@ pr: 26181
 entries:
   - category: performance
     text: >
-      On Ascend A2 and A3, quantized and unquantized MoE models using AllGather
-      with evenly sized, contiguous expert partitions can skip the expert-map
-      lookup for large batches of int32 routed IDs (at least 49,152 for quantized
-      layers or 98,304 for unquantized layers). On A2, this also covers unquantized
-      BF16 EP2 with FP32 router weights applied on output and 1–32,768 routed IDs. Set
-      `enable_moe_range_mask` to `true` in `--additional-config` to opt in.
-      The thresholds are provisional on A3. The default is `false`.
+      Set `enable_moe_range_mask` to `true` in `--additional-config` (default `false`)
+      to skip MoE AllGather expert-map lookups for evenly sized, contiguous partitions
+      on Ascend A2 and A3. In A2 top-6 microbenchmarks, dispatch latency fell by
+      13.6–15.6% for W4A8/W8A8 at 49,152 int32 routed IDs and 24.8–33.1% for BF16
+      at 98,304. These A2 thresholds are provisional on A3, so benchmark your
+      workload before enabling the option there.
