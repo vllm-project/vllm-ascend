@@ -28,6 +28,23 @@ from vllm_ascend.models.common import draft_cache
 from vllm_ascend.models.common.kv_cache import resolve_cache_model_cls
 
 
+def _select_layout_policy(configs: dict[str, KVCacheLayerConfig]):
+    """Select one policy for the whole plan, even if only some layers opt in."""
+    policies = {
+        policy
+        for layer_type in set(map(type, configs.values()))
+        if (policy := getattr(layer_type, "ascend_layout_policy", None)) is not None
+    }
+    if len(policies) > 1:
+        raise ValueError("Conflicting Ascend KV cache layout policies")
+    return next(iter(policies), None)
+
+
+def _group_layout_policy(groups: list[KVCacheGroup]):
+    # The first group carries the selected policy through rank projection.
+    return getattr(type(groups[0]), "ascend_layout_policy", None) if groups else None
+
+
 class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
     """Build Ascend cache layouts with vLLM's cross-worker planning flow.
 
@@ -54,6 +71,9 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         return groups
 
     def _get_native_groups(self, vllm_config, configs):
+        policy = _select_layout_policy(configs)
+        if policy is not None:
+            return policy.group_layers(vllm_config, configs)
         if is_hisparse_enabled(vllm_config):
             layout = get_hisparse_layout(tuple(config.spec for config in configs.values()))
             hisparse_groups = layout.make_groups(vllm_config, configs, builder=self)
@@ -84,6 +104,10 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             host_pool_plan = plan_shared_host_pool(vllm_config.kv_transfer_config)
         build_pool = super().get_kv_cache_config_from_groups
         with host_pool_plan:
+            policy = _group_layout_policy(kv_cache_groups)
+            if policy is not None:
+                config = policy.materialize(vllm_config, kv_cache_groups, num_blocks)
+                return _attach_transfer_and_speculation_metadata(vllm_config, config)
             config = draft_cache.place_shared_backing(vllm_config, kv_cache_groups, num_blocks, build_pool)
             if config is None and not hisparse_enabled:
                 # Re-evaluate the projected groups on every PP stage.

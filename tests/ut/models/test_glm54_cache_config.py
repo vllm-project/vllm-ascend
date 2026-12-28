@@ -20,17 +20,17 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 from vllm.v1.kv_cache_interface import KVCacheGroup
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
-from vllm_ascend.core.kv_cache_interface import (
+from tests import kv_cache_utils as cache_storage
+from vllm_ascend.attention.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
 )
+from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.models.glm54.attention import Glm54SFAImpl
 from vllm_ascend.models.glm54.cache_config import Glm54WindowLayerConfig
 from vllm_ascend.models.glm54.config import GlmLoopTextConfig
 from vllm_ascend.models.glm54.loop import LoopKVCache
 from vllm_ascend.platform import NPUPlatform
-from vllm_ascend.worker.v2 import attn_utils
 
 
 def make_specs(layers=6, index_stride=2, loop_layers=(2, 3)):
@@ -373,10 +373,15 @@ def allocate_plan(monkeypatch, config, plan, layout):
             backend = indexer_backend if isinstance(spec, AscendSFAIndexerCacheSpec) else sfa_backend
             layers[name] = SimpleNamespace(get_attn_backend=lambda backend=backend: backend)
     layers.update(config.compilation_config.static_forward_context)
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *args: layers)
-    monkeypatch.setattr(attn_utils, "get_shared_kv_cache_layers", lambda _: {})
-    return attn_utils.allocate_kv_cache_main(plan, torch.device("cpu"), layout, [128] * len(plan.kv_cache_groups))
+    monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: config)
+    return cache_storage.allocate_cache(
+        plan,
+        torch.device("cpu"),
+        layout,
+        [128] * len(plan.kv_cache_groups),
+        attn_groups=cache_storage.cache_groups(plan, layers),
+        shared_layers={},
+    )
 
 
 @pytest.mark.parametrize("layout", [KVCacheLayout.LBNHC, KVCacheLayout.LBHNC])
@@ -387,7 +392,7 @@ def test_shared_backings_preserve_live_first_pass_pages(monkeypatch, layout):
         sizes.append(size)
         return torch.zeros(size, dtype=torch.int8)
 
-    monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", allocate)
+    cache_storage.patch_cache_allocator(monkeypatch, allocate)
     caches = allocate_worker_cache(monkeypatch, make_specs(), 8, layout)
     assert sizes == [983040 * 8]
     main = caches["model.layers.0.attn"]
