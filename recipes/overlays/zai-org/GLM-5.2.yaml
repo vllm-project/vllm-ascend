@@ -5,6 +5,10 @@ meta:
     ascend_910b: ascend_w8a8c8
     ascend_910c: ascend_w8a8c8
     ascend_950dt: ascend_w8a8c8_mxfp8
+  supported_variants:
+    ascend_950dt: [ascend_w8a8c8_mxfp8]
+    ascend_910b: [ascend_w8a8c8]
+    ascend_910c: [ascend_w8a8c8]
   hardware:
     ascend_950dt: verified
     ascend_910b: verified
@@ -56,7 +60,7 @@ variants:
   ascend_w8a8c8:
     hub: modelscope
     model_id: Eco-Tech/GLM-5.2-w8a8c8
-    label: W8A8C8 (ASCEND)
+    label: W8A8C8 (Ascend)
     precision: int8
     vram_minimum_gb: 855
     description: ModelSlim W8A8C8 checkpoint validated on Ascend 910B and 910C.
@@ -138,7 +142,7 @@ variants:
   ascend_w8a8c8_mxfp8:
     hub: modelscope
     model_id: Eco-Tech/GLM-5.2-W8A8C8-mxfp8
-    label: W8A8C8 MXFP8 (ASCEND)
+    label: W8A8C8 MXFP8 (Ascend)
     precision: mxfp8
     vram_minimum_gb: 944
     description: 'ModelSlim mxfp8 W8A8C8 checkpoint measured on 4 nodes Ascend 950DT. Published on ModelScope at https://www.modelscope.cn/models/Eco-Tech/GLM-5.2-W8A8C8-mxfp8.'

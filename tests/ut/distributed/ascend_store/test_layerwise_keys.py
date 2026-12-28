@@ -426,7 +426,8 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
         )
 
     def test_pp_pcp_namespace_uses_upstream_stage_ranks(self):
-        reference = mooncake_layerwise.layerwise_topology_namespace(self.make_config(pp_size=2))
+        cache = self.make_cache_config(1)
+        reference = mooncake_layerwise.layerwise_topology_namespace(self.make_config(pp_size=2), cache)
         with patch.dict("os.environ", {"VLLM_PP_LAYER_PARTITION": "3,4"}):
             for pcp_size, rank in product((2, 4), (0, 5, 17)):
                 with self.subTest(pcp_size=pcp_size, rank=rank):
@@ -435,7 +436,7 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
                     config.parallel_config.rank = rank
                     model = config.model_config
                     model.get_layers_start_end_indices = ModelConfig.get_layers_start_end_indices.__get__(model)
-                    self.assertEqual(mooncake_layerwise.layerwise_topology_namespace(config), reference)
+                    self.assertEqual(mooncake_layerwise.layerwise_topology_namespace(config, cache), reference)
                     self.assertEqual(config.parallel_config.rank, rank)
 
     def test_wire_compatibility_and_all_stage_writer_keys(self):

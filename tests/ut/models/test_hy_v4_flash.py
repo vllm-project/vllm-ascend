@@ -846,7 +846,7 @@ def test_packed_cache_writes_preserve_index_state_and_reserved_row(dtype, axes):
 
 
 @pytest.mark.parametrize("dtype", [torch.uint8, torch.bfloat16])
-@pytest.mark.parametrize("model_type", ["hy_v4_flash", "declared_layout_model"])
+@pytest.mark.parametrize("model_type", ["hy_v4_flash", "hy_v4_flash_vl"])
 @pytest.mark.parametrize("kernel_size", [2, 4])
 def test_packed_cache_uses_shared_views_and_preserves_overlays(monkeypatch, dtype, model_type, kernel_size):
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
@@ -936,7 +936,6 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
     from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
-    from vllm_ascend.worker import worker as worker_module
 
     resolved = []
 
@@ -1012,45 +1011,24 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
     assert all(torch.all(layers[f"layer.{index}"].kv_cache[0] == 9) for index in range(0, 42, 6))
     assert not layers["layer.1"].kv_cache.any()
 
-    # Architecture names cannot establish budget eligibility: the backend
-    # declaration, resolved layout and runner must all permit shared backing.
-    runtime.model_config.hf_text_config.model_type = "declared_layout_model"
-    worker = cast(
-        worker_module.NPUWorker,
-        SimpleNamespace(
-            vllm_config=runtime,
-            model_config=runtime.model_config,
-            get_kv_cache_layer_configs=lambda: configs,
-        ),
-    )
-    budget = 70 * 6 * full.page_size_bytes
-    for shared_backing, sparse, compressed, layout, declared, expected in (
-        (True, False, False, KVCacheLayout.LBHNC, True, budget),
-        (False, False, False, KVCacheLayout.LBHNC, True, budget // 7),
-        (True, True, False, KVCacheLayout.LBHNC, True, budget // 7),
-        (True, False, True, KVCacheLayout.LBHNC, True, budget // 7),
-        (True, False, False, KVCacheLayout.BLHNC, True, budget // 7),
-        (True, False, False, KVCacheLayout.LBHNC, False, budget // 7),
+    # Pool sizing lives on AscendKVCacheConfigBuilder and unified allocation
+    # requires an opted-in model type, compatible layout, and capable backends.
+    assert AscendKVCacheConfigBuilder()._get_pool_bytes_per_block(runtime, groups) == 6 * full.page_size_bytes
+    _, _, attn_groups = attn_utils._resolve_cache_attention_groups(runtime, config, [64] * 7)
+    original_model_type = runtime.model_config.hf_text_config.model_type
+    for layout, model_type, expected in (
+        (KVCacheLayout.LBHNC, original_model_type, True),
+        (KVCacheLayout.BLHNC, original_model_type, False),
+        (KVCacheLayout.LBHNC, "other_model", False),
     ):
-        worker.model_runner = SimpleNamespace(
-            supports_standardized_shared_kv_backing=shared_backing, use_sparse=sparse, use_compress=compressed
-        )
-        with (
-            patch.object(runtime.cache_config, "get_resolved_kv_cache_layout", return_value=layout),
-            patch.object(attention_backend.FlashAttentionBackend, "supports_unified_kv_cache", declared),
-            patch.object(worker_module, "get_kv_cache_groups", return_value=groups),
-        ):
-            assert worker_module.NPUWorker._scale_kv_cache_memory_for_multi_group(worker, budget) == expected
+        runtime.model_config.hf_text_config.model_type = model_type
+        assert attn_utils._can_use_unified_kv_cache(runtime, config, layout, attn_groups) is expected
+    runtime.model_config.hf_text_config.model_type = original_model_type
 
-    worker.model_runner = SimpleNamespace(
-        supports_standardized_shared_kv_backing=True, use_sparse=False, use_compress=False
-    )
-    # One cache owner without the capability must prevent a whole-pool opt-in.
-    with (
-        patch.object(layers["layer.41"], "get_attn_backend", return_value=CacheOnlyAttentionBackend),
-        patch.object(worker_module, "get_kv_cache_groups", return_value=groups),
-    ):
-        assert worker_module.NPUWorker._scale_kv_cache_memory_for_multi_group(worker, budget) == budget // 7
+    # One cache owner without runtime-view capability must prevent unified routing.
+    with patch.object(layers["layer.41"], "get_attn_backend", return_value=CacheOnlyAttentionBackend):
+        _, _, mixed_groups = attn_utils._resolve_cache_attention_groups(runtime, config, [64] * 7)
+        assert not attn_utils._can_use_unified_kv_cache(runtime, config, KVCacheLayout.LBHNC, mixed_groups)
 
 
 @pytest.mark.parametrize(
@@ -1353,8 +1331,6 @@ def test_packed_swa_uses_public_pd_tail_and_mapping(prompt_tokens):
         model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="hy_v4_flash"))
     )
     producer.kv_cache_groups = [group]
-    producer.group_unique_specs = [[spec]]
-    producer.group_block_size = [64]
     producer.dcp_size = 1
     producer.kv_cache_config = SimpleNamespace(hash_block_size=64)
     producer.vllm_config.num_hash_lookahead_tokens = 0
@@ -1384,6 +1360,7 @@ def test_packed_swa_uses_public_pd_tail_and_mapping(prompt_tokens):
     local_pages = (prompt_tokens + 63) // 64 + 1  # Include Decode lookahead allocation.
     local_full = list(range(100, 100 + local_pages))
     consumer = MooncakePullRecvingThread.__new__(MooncakePullRecvingThread)
+    consumer.kv_cache_config = SimpleNamespace(kv_cache_groups=[group])
     consumer.dcp_size = 1
     consumer.dcp_rank = 0
     starts = sorted({min(pages, max(first_required, cached_pages)) for cached_pages in (0, 1, 8)})

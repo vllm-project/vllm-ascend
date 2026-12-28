@@ -15,7 +15,6 @@ from vllm.v1.executor.multiproc_executor import WorkerProc
 
 from vllm_ascend.distributed.eplb import eplb_communicator
 from vllm_ascend.ops.fused_moe.routed_experts import EplbExpertTensorList
-from vllm_ascend.utils import vllm_version_is
 
 
 class _Tensor:
@@ -212,7 +211,7 @@ def test_hixl_reads_registered_remote_expert(monkeypatch):
 
     assert engine.local_engine == "192.0.2.1:12345"
     assert engine.options == {"BufferPool": "0:0"}
-    assert engine.connected == [("192.0.2.2:12346", 300_000)]
+    assert engine.connected == [("192.0.2.2:12346", eplb_communicator._TRANSFER_TIMEOUT_SECONDS * 1000)]
     assert len(engine.registered) == 1
     assert (engine.registered[0].addr, engine.registered[0].len) == (0, 2_097_152)
     assert len(engine.transfers) == 1
@@ -582,7 +581,7 @@ def test_initialization_rollback_failure_bypasses_rpc_and_retains_storage(monkey
         handle_output=MagicMock(),
     )
     payload: tuple[str, tuple[()], dict[str, object], None] = ("rebuild", (), {}, None)
-    rpc_request = payload if vllm_version_is("0.35.0") else (1, *payload)
+    rpc_request = (1, *payload)
     if rollback_fails:
         with pytest.raises(SystemExit, match="worker must terminate") as fatal:
             WorkerProc._execute_worker_rpc(rpc, rpc_request)
@@ -599,8 +598,7 @@ def test_initialization_rollback_failure_bypasses_rpc_and_retains_storage(monkey
     else:
         WorkerProc._execute_worker_rpc(rpc, rpc_request)
         assert isinstance(rpc.handle_output.call_args.args[0], RuntimeError)
-        if not vllm_version_is("0.35.0"):
-            assert rpc.handle_output.call_args.args[1] == 1
+        assert rpc.handle_output.call_args.args[1] == 1
         assert communicator._engine is None
         assert communicator._storage_refs == []
 
@@ -657,7 +655,7 @@ def test_main_and_draft_share_registration_but_keep_transfer_metadata(monkeypatc
     assert len(engine.registered) == 1
     assert (engine.registered[0].addr, engine.registered[0].len) == (0, 2_097_152)
     assert len(session._storage_refs) == 6
-    assert engine.connected == [("192.0.2.2:12346", 300_000)]
+    assert engine.connected == [("192.0.2.2:12346", eplb_communicator._TRANSFER_TIMEOUT_SECONDS * 1000)]
 
     for model, layer, destination in (("draft", 0, 2100), ("main", 1, 2000), ("draft", 0, 2100)):
         communicator = models[model]
@@ -895,3 +893,22 @@ def test_hixl_session_initialize_passes_derived_950_options(monkeypatch):
         "BufferPool": "0:0",
         "GlobalResourceConfig": json.dumps({"comm_resource_config.link_priority": "PEER2PEER"}),
     }
+
+
+def test_hixl_initialization_failure_logs_original_error(monkeypatch):
+    session, models, _engine = _shared_models(monkeypatch)
+    original = RuntimeError("operation timed out in preflight")
+    monkeypatch.setattr(session, "_initialize_phase", MagicMock(side_effect=original))
+    monkeypatch.setattr(session, "close", MagicMock(side_effect=RuntimeError("rollback failed")))
+    logged = MagicMock()
+    logged_error = MagicMock()
+    monkeypatch.setattr(eplb_communicator.logger, "exception", logged)
+    monkeypatch.setattr(eplb_communicator.logger, "error", logged_error)
+
+    with pytest.raises(SystemExit, match="HIXL initialization rollback failed"):
+        session.initialize(models)
+
+    assert logged.call_args_list[0].args[0] == "HIXL EPLB session initialization failed; rolling back"
+    rollback_args = logged_error.call_args.args
+    assert rollback_args[0] == "HIXL EPLB session rollback failed; worker must terminate: %s"
+    assert "rollback failed" in str(rollback_args[1])

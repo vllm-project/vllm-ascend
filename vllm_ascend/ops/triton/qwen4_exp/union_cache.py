@@ -186,6 +186,8 @@ def _restore_pages(
     SCALE_GROUP_SIZE: tl.constexpr,
     K_PAGE_STRIDE: tl.constexpr,
     V_PAGE_STRIDE: tl.constexpr,
+    KS_PAGE_STRIDE: tl.constexpr,
+    VS_PAGE_STRIDE: tl.constexpr,
     HEADS: tl.constexpr,
     HND: tl.constexpr,
     DIM: tl.constexpr,
@@ -213,7 +215,6 @@ def _restore_pages(
             row = tile % TILES_PER_PAGE * ROWS + tl.arange(0, ROWS)
             col = tl.arange(0, WIDTH)
             index = head * PAGE_SIZE + row if HND else row * HEADS + head
-            src_row = src_page * PAGE_SIZE * HEADS + index
             # Read each payload byte once. MXFP4 carries two channels per byte.
             byte_col = tl.arange(0, WIDTH // CHANNELS_PER_BYTE)
             offset = index[:, None] * (DIM // CHANNELS_PER_BYTE) + byte_col[None, :]
@@ -229,14 +230,16 @@ def _restore_pages(
             group = tl.arange(0, TILE_GROUPS)
             key_scale = _decode_e8m0(
                 tl.load(
-                    ks + src_row[:, None] * K_GROUPS + group[None, :], group[None, :] < K_GROUPS, other=E8M0_UNIT_SCALE
+                    ks + src_page * KS_PAGE_STRIDE + index[:, None] * K_GROUPS + group[None, :],
+                    group[None, :] < K_GROUPS,
+                    other=E8M0_UNIT_SCALE,
                 )
             )
             key = (key.reshape(ROWS, TILE_GROUPS, SCALE_GROUP_SIZE) * key_scale[:, :, None]).reshape(ROWS, WIDTH)
             # GBSA repeats the same static V scale in both half-pages and twice per channel.
             # Read the first copy from the first half-page.
             v_head = head * V_GROUPS_PER_PAGE if HND else head
-            scale_offset = (src_page * HEADS * V_GROUPS_PER_PAGE + v_head) * DIM * V_COPIES_PER_CHANNEL
+            scale_offset = src_page * VS_PAGE_STRIDE + v_head * DIM * V_COPIES_PER_CHANNEL
             value_scale = _decode_e8m0(
                 tl.load(vs + scale_offset + col * V_COPIES_PER_CHANNEL, col < DIM, other=E8M0_UNIT_SCALE)
             )
@@ -253,6 +256,8 @@ class _RestoreLayout:
     dim: int
     k_stride: int
     v_stride: int
+    ks_stride: int
+    vs_stride: int
     dtype: torch.dtype
 
 
@@ -263,20 +268,26 @@ class _UnionRestore(AscendTritonJitKernel[_RestoreLayout]):
         # The page pitch is known only after the runner binds the shared cache.
         k, v = layer.kv_cache[:2]
         heads, layout = resolve_qsa_kv_layout(k)
-        return [_RestoreLayout(heads, layout == "PA_BNBD", layer.head_dim, k.stride(0), v.stride(0), dtype)]
+        default_scale_stride = GBSA_PAGE_SIZE * heads * (layer.head_dim // MX_GROUP_SIZE)
+        ks_stride = layer.kv_cache[2].stride(0) if len(layer.kv_cache) > 2 else default_scale_stride
+        vs_stride = layer.kv_cache[3].stride(0) if len(layer.kv_cache) > 3 else default_scale_stride
+        return [
+            _RestoreLayout(
+                heads, layout == "PA_BNBD", layer.head_dim, k.stride(0), v.stride(0), ks_stride, vs_stride, dtype
+            )
+        ]
 
     def warmup_inputs(self, key: _RestoreLayout) -> dict:
         # C4 producer warmup has no historical rows. Compile the indexed signature
         # without reading any KV data or allocating a second page pool.
-        byte = TritonWarmupTensor(torch.uint8)
         out = TritonWarmupTensor(key.dtype)
         return dict(
             pages=TritonWarmupTensor(torch.int64),
             indices=TritonWarmupTensor(torch.int32),
             k=TritonWarmupTensor(torch.uint8, strides=(key.k_stride,)),
             v=TritonWarmupTensor(torch.uint8, strides=(key.v_stride,)),
-            ks=byte,
-            vs=byte,
+            ks=TritonWarmupTensor(torch.uint8, strides=(key.ks_stride,)),
+            vs=TritonWarmupTensor(torch.uint8, strides=(key.vs_stride,)),
             out_k=out,
             out_v=out,
             heads=key.heads,
@@ -295,6 +306,8 @@ class _UnionRestore(AscendTritonJitKernel[_RestoreLayout]):
             SCALE_GROUP_SIZE=MX_GROUP_SIZE,
             K_PAGE_STRIDE=k.stride(0),
             V_PAGE_STRIDE=v.stride(0),
+            KS_PAGE_STRIDE=ks.stride(0),
+            VS_PAGE_STRIDE=vs.stride(0),
             HEADS=heads,
             HND=hnd,
             DIM=dim,
@@ -657,8 +670,11 @@ def materialize_prepared_pages(cache, current_kv, pages, destinations, *, v_scal
     if any(t.element_size() != 1 or not t[:1].is_contiguous() for t in (k, v)):
         raise ValueError("QSA Union requires byte-sized K/V with contiguous page contents")
     scale_bytes = k.shape[0] * GBSA_PAGE_SIZE * heads * (dim // MX_GROUP_SIZE)
-    if any(t.dtype != torch.uint8 or t.numel() != scale_bytes or not t.is_contiguous() for t in (ks, vs)):
-        raise ValueError("QSA Union requires contiguous K/V scale bytes covering the physical pool")
+    if any(
+        t.dtype != torch.uint8 or t.shape[0] != k.shape[0] or t.numel() != scale_bytes or not t[:1].is_contiguous()
+        for t in (ks, vs)
+    ):
+        raise ValueError("QSA Union requires page-contiguous K/V scale bytes covering the physical pool")
     shape = (max(n, 1), *k.shape[1:-1], dim)
     if n:
         out_k = current_k.new_empty(shape)
