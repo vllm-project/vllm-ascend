@@ -286,10 +286,10 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
         # Rank zero may finish several steps before all D workers acknowledge.
         meta = output.kv_connector_worker_meta
         if isinstance(meta, PushWorkerMetadata):
-            for req_id, cached in meta.prefill_cached_tokens.items():
+            for req_id, reported_cached in meta.prefill_cached_tokens.items():
                 pending = self._pending_usage.get(req_id)
                 if pending is not None:
-                    self._pending_usage[req_id] = (pending[0], cached)
+                    self._pending_usage[req_id] = (pending[0], reported_cached)
         for req_id in output.finished_recving or ():
             pending = self._pending_usage.pop(req_id, None)
             if pending is None or req_id in output.failed_recving:
