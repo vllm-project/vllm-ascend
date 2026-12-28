@@ -295,7 +295,9 @@ class TestModelOwnedQuantization(TestCase):
         torch.testing.assert_close(layer.weight, expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("tokens, expected", [(None, False), (0, False), (1, True), (48, True), (49, False)])
+@pytest.mark.parametrize(
+    "tokens, expected", [(None, None), (0, None), (1, 6), (6, 6), (7, 24), (24, 24), (49, 96), (96, 96), (97, None)]
+)
 def test_latent_moe_dispatch_uses_dp_max(monkeypatch, tokens, expected):
     from vllm_ascend.models.hy_v4_flash import moe
 
@@ -306,12 +308,14 @@ def test_latent_moe_dispatch_uses_dp_max(monkeypatch, tokens, expected):
     layer = object.__new__(moe.AscendFlashMoE)
     torch.nn.Module.__init__(layer)
     layer.gate = lambda x: (x, None)
-    layer.latent_moe = SimpleNamespace(forward=lambda x, logits, bias, scale: x * scale)
+    layer.latent_moe = SimpleNamespace(
+        runtime=SimpleNamespace(sizes=(6, 24, 96)), forward=lambda x, logits, bias, scale, capacity: x * capacity
+    )
     layer.expert_bias = None
     layer._router_scale = 3.998
     x = torch.ones(1, 1, 4)
     result = layer(x)
-    torch.testing.assert_close(result, x * (3.998 if expected else 1.0))
+    torch.testing.assert_close(result, x * (expected or 1.0))
 
 
 def test_latent_moe_configuration(runtime, monkeypatch):
@@ -352,7 +356,7 @@ def test_latent_moe_configuration(runtime, monkeypatch):
 def test_latent_moe_padding_and_output_lifetime(monkeypatch):
     from vllm_ascend.models.hy_v4_flash import latent_moe as dsl
 
-    rows, k = dsl.CAPACITY, dsl.TOP_K
+    rows, k = 12, dsl.TOP_K
     tensors = {
         "x": torch.ones(rows, 4),
         "topk_ids": torch.full((rows * k,), -1, dtype=torch.int32),
@@ -360,21 +364,57 @@ def test_latent_moe_padding_and_output_lifetime(monkeypatch):
         "output": torch.zeros(rows, 4),
     }
     dummy = torch.arange(k, dtype=torch.int32)
-    runtime = SimpleNamespace(
+    program = SimpleNamespace(
         tensors=tensors,
         dummy=dummy,
-        workers=32,
         artifact=lambda block_num: tensors["output"].copy_(tensors["x"]),
     )
-    layer = dsl.LatentMoELayer(runtime, {}, ())
+    runtime = SimpleNamespace(programs={rows: program}, workers=32)
+    layer = dsl.LatentMoELayer(runtime, {}, {rows: ()})
     probs = torch.full((1, k), 1 / k)
     ids = dummy.flip(0).unsqueeze(0)
     monkeypatch.setattr(dsl.torch_npu, "npu_moe_gating_top_k", lambda logits, **kwargs: (probs, ids, None))
     x = torch.full((1, 4), 2.0)
-    output = layer.forward(x, torch.ones(1, 512), None, 3.998)
+    output = layer.forward(x, torch.ones(1, 512), None, 3.998, rows)
     torch.testing.assert_close(tensors["topk_ids"].view(rows, k), torch.cat((ids, dummy.expand(rows - 1, k))))
     torch.testing.assert_close(tensors["topk_weights"][:1], probs)
     assert not tensors["topk_weights"][1:].any()
     assert not tensors["x"][1:].any()
     tensors["output"].zero_()
     torch.testing.assert_close(output, x)
+
+
+def test_latent_moe_target_sizes(runtime):
+    from vllm_ascend.models.hy_v4_flash.latent_moe import decode_sizes
+
+    runtime.scheduler_config = SimpleNamespace(max_num_batched_tokens=128, max_num_seqs=20)
+    runtime.uniform_decode_query_len = 6
+    runtime.get_decode_cudagraph_query_lens = lambda query: {query: 20}
+    cc = runtime.compilation_config
+    cc.decode_cudagraph_capture_request_sizes = [16, 1, 4, 4, 32]
+    cc.max_cudagraph_capture_size = 128
+    cc.max_decode_cudagraph_capture_tokens = 100
+    assert decode_sizes(runtime) == (6, 24, 96)
+    runtime.speculative_config = SimpleNamespace(enable_adaptive_verification=True)
+    runtime.get_varlen_decode_cudagraph_token_sizes = lambda query: [query, 2, 32, 2]
+    assert decode_sizes(runtime) == (2, 6, 32)
+    cc.cudagraph_mode = CUDAGraphMode.NONE
+    assert decode_sizes(runtime) == (120,)
+
+
+def test_latent_moe_pack_once_across_sizes(monkeypatch):
+    from vllm_ascend.models.hy_v4_flash import latent_moe as dsl
+
+    calls = []
+
+    def pack(layout, moe):
+        calls.append(moe)
+        return {"weight": torch.ones(1)}
+
+    monkeypatch.setattr(dsl, "pack_layer", pack)
+    sizes = (6, 24, 96)
+    programs = {size: SimpleNamespace(layout=size, bind=lambda w: (w["weight"],)) for size in sizes}
+    runtime = SimpleNamespace(sizes=sizes, programs=programs)
+    layer = dsl.LatentMoERuntime.bind(runtime, "layer")
+    assert calls == ["layer"]
+    assert all(layer.args[size][0] is layer.weights["weight"] for size in sizes)

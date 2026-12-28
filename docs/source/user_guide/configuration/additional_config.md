@@ -623,8 +623,21 @@ Add the trusted checkout's `python/tla_dist_dsl` directory to every worker's
 `PYTHONPATH` so that `examples.latent_moe` is importable. The Python wheel alone
 does not include the examples. Reserve SHMEM for this runtime.
 
-The largest token count across DP ranks selects the path, including graph padding.
-Batches of 1–48 tokens per rank use a fixed 48-row kernel. Larger batches retain
-the standard MoE path. Both weight layouts remain resident on each NPU, so check
-available memory before sizing the KV cache. Each worker also reserves a 256 MiB
-SHMEM heap and compiles the kernel during weight loading.
+Each worker compiles one kernel per distinct target decode ACLGraph token count
+during weight loading. The adapter uses the target request sizes, query lengths and
+token limits. Adaptive verification uses the variable-length decode grid. In eager
+mode the single capacity is the smaller of the scheduler token budget and the
+maximum request count times the decode query length.
+
+The maximum token count across DP ranks selects the smallest fitting kernel.
+For example, with 6, 24 and 96 token graphs, a maximum of 25 selects 96 on
+every rank. Shorter inputs are zero-padded. Above the largest size the model
+uses the standard MoE path.
+
+The first load builds SHMEM bitcode and kernels in a rank-local Catlass cache
+under `VLLM_CACHE_ROOT/catccos_latent_moe`. Layers reuse compiled kernels.
+Each layer packs weights once across all sizes. Large local intermediate buffers
+are shared across sizes. Each size keeps separate communication windows and
+synchronization state. More sizes increase startup time and memory usage.
+Budget for both weight layouts and at least 256 MiB of SHMEM per worker
+before sizing the KV cache.

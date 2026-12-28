@@ -3,7 +3,7 @@ entries:
   - category: feature
     text: >-
       HY4-Flash W4A8_MXFP decode on a single Ascend 950 node with DP8 and EP8
-      can now use experimental CatCCOS LatentMoE for up to 48 tokens per rank.
+      can now use experimental CatCCOS LatentMoE across the configured decode ACLGraph sizes.
       Install the CatCCOS LatentMoE source and set `enable_catccos_latent_moe`
       to `true` in `--additional-config` on the decode instance.
       The option is off by default and retains both weight layouts in NPU memory.
