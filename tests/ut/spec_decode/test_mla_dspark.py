@@ -18,6 +18,7 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.dsa_v1 import AscendDSABackend, AscendDSAMetadata
+from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAMetadata
 from vllm_ascend.models.kimi_k3 import kimi_k3_dspark
@@ -155,7 +156,26 @@ def test_dspark_flashmla_selection_requires_all_mla_groups(monkeypatch, choices,
     assert spec.use_flashmla is expected
 
 
-def initialize_attention(monkeypatch, draft_backend, target_backend=AscendMLABackend, flashmla_choices=(False,)):
+@pytest.mark.parametrize(
+    "model_type,draft_backend,expected",
+    [
+        ("glm5_next", AscendAttentionBackend, [109, 212, 0]),
+        ("glm5_next_text", AscendAttentionBackend, [109, 212, 0]),
+        ("glm5_next_text", AscendFlashAttentionBackend, None),
+        ("qwen3", AscendAttentionBackend, None),
+    ],
+)
+def test_dspark_gqa_uses_exact_host_lengths_only_for_glm5next_fia(monkeypatch, model_type, draft_backend, expected):
+    spec = initialize_attention(monkeypatch, draft_backend, model_type=model_type)
+    spec.input_buffers = SimpleNamespace(seq_lens=torch.tensor([109, 212, 999], dtype=torch.int32))
+    spec.target_input_buffers = SimpleNamespace(seq_lens_cpu=torch.tensor([115, 215, 0], dtype=torch.int32))
+    lengths = spec._prepare_draft_dcp_metadata_inputs(2, 3)
+    assert (lengths.tolist() if lengths is not None else None) == expected
+
+
+def initialize_attention(
+    monkeypatch, draft_backend, target_backend=AscendMLABackend, flashmla_choices=(False,), *, model_type="qwen3"
+):
     monkeypatch.setattr(draft_backend, "get_impl_cls", staticmethod(lambda: object))
 
     def init(self, config, device):
@@ -165,6 +185,7 @@ def initialize_attention(monkeypatch, draft_backend, target_backend=AscendMLABac
     monkeypatch.setattr(DSparkSpeculator, "__init__", init)
     config = SimpleNamespace(
         attention_config=AttentionConfig(),
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type=model_type)),
         speculative_config=SimpleNamespace(
             method="dspark",
             enforce_eager=None,
