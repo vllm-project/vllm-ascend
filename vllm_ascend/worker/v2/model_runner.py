@@ -1291,7 +1291,6 @@ class NPUModelRunner(GPUModelRunner):
             offsets = torch.arange(self.decode_query_len, device=self.device)
             mask = is_padding[:num_tokens].view(num_reqs, self.decode_query_len)
             torch.ge(offsets, widths[:, None], out=mask)
-            self.input_buffers.positions[:num_tokens].masked_fill_(is_padding[:num_tokens], 0)
             self.input_buffers.input_ids[:num_tokens].masked_fill_(is_padding[:num_tokens], 0)
         if adaptive_verification_active and self.use_fia:
             self.input_buffers.seq_lens_np[:num_reqs] = seq_lens[:num_reqs].cpu().numpy()
