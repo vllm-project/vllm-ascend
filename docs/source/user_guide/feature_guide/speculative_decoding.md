@@ -346,7 +346,11 @@ settings and supported draft lengths.
 | Target model | DFlash2 draft checkpoint | `aux_hidden_state` |
 | --- | --- | --- |
 | Qwen3.8-27B | `z-lab/Qwen3.8-27B-DFlash2` | Not required |
-| Qwen4-35B-A3B | [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) | `hc_mix` |
+| Qwen4-35B-A3B | `RadixArk/Qwen4-35B-A3B-Dflash2` | `hc_mix` |
+
+For models that require `aux_hidden_state`, use the source the draft was
+trained on. If the draft configuration omits this field, set it via
+`--hf-overrides`, for example `--hf-overrides '{"aux_hidden_state":"hc_mix"}'`.
 
 **Offline inference**
 
@@ -386,26 +390,6 @@ vllm serve Qwen/Qwen3.8-27B \
 
 Full draft ACLGraph capture requires full decode ACLGraphs on the target and a
 draft attention backend that supports full graph capture for uniform decode batches.
-
-**Selecting the auxiliary hidden state**
-
-For targets with multiple HyperConnection streams, choose the representation
-that the draft was trained to use. `hc_mean` averages the streams after a
-decoder layer. `hc_mix` uses the mixed input to the next layer's attention.
-
-On vLLM Ascend with vLLM 0.36.0 or the verified vLLM main revision, Qwen4Exp
-requires a valid `aux_hidden_state`. If the draft's `config.json` omits the
-field or leaves it empty, supply it via `--hf-overrides` to start the server.
-If you already use `--hf-overrides`, add the field to the existing JSON object.
-
-For example, to serve Qwen4-35B-A3B with the RadixArk draft, enable Model
-Runner V2 (`VLLM_USE_V2_MODEL_RUNNER=1`) and use pipeline parallel size 1.
-Replace the existing speculative decoding options with the following flags.
-
-```shell
---hf-overrides '{"aux_hidden_state":"hc_mix"}' \
---speculative-config '{"method":"dflash","model":"RadixArk/Qwen4-35B-A3B-Dflash2","num_speculative_tokens":7}'
-```
 
 ##### LiLiCorr
 
