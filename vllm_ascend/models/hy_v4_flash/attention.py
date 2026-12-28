@@ -1569,7 +1569,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
         eager_prefill = self.use_cann_prefill and is_prefill_batch(meta)
         total_groups = 0
         input_end = 0
-        history_end = None
+        history_end: int | None = None
         for request, seq_len in enumerate(meta.seq_lens):
             start, stop = meta.query_start_loc[request : request + 2]
             if start == stop:
