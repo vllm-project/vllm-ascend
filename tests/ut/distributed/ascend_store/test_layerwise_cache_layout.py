@@ -16,6 +16,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     MLAAttentionSpec,
 )
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
@@ -61,7 +62,10 @@ def _runtime(num_layers, num_buffers, model_type="glm5_next_text", **extra):
             get_total_num_hidden_layers=lambda: num_layers,
             hf_text_config=SimpleNamespace(model_type=model_type),
         ),
-        cache_config=SimpleNamespace(num_gpu_blocks_override=None),
+        cache_config=SimpleNamespace(
+            num_gpu_blocks_override=None,
+            get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC,
+        ),
         kv_transfer_config=KVTransferConfig(
             kv_connector="AscendStoreConnector",
             kv_role="kv_producer",

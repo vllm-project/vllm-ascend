@@ -12,6 +12,7 @@ from vllm.v1.kv_cache_interface import (
     HiddenStateCacheSpec,
     MLAAttentionSpec,
 )
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
@@ -86,7 +87,11 @@ def _groups(*, padded: bool = False):
 def _runtime(buffers=2, independent=None, model_type="qwen4_exp_text"):
     return SimpleNamespace(
         additional_config=None,
-        cache_config=SimpleNamespace(num_gpu_blocks_override=None, prefix_cache_retention_interval=None),
+        cache_config=SimpleNamespace(
+            num_gpu_blocks_override=None,
+            prefix_cache_retention_interval=None,
+            get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC,
+        ),
         model_config=SimpleNamespace(
             hf_config=SimpleNamespace(model_type="qwen4_exp"),
             hf_text_config=SimpleNamespace(model_type=model_type),
@@ -249,7 +254,6 @@ def test_unregistered_model_keeps_native_placement():
 
 def test_qwen4_layerwise_reuse_allocates_through_unified_path(monkeypatch):
     from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionBackend
-    from vllm.v1.kv_cache_layout import KVCacheLayout
 
     from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionBackend
     from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend, AscendQSAIndexerBackend

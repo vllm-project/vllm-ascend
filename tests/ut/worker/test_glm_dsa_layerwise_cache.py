@@ -31,11 +31,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
 from vllm_ascend.worker.v2 import attn_utils
 
 
-@pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.bfloat16], ids=["fp8_c8", "bf16"])
-def test_glm_dsa_reuses_mla_and_indexer_and_preserves_views(monkeypatch, dtype):
-    register_all_kvcache_specs(None)
-    packed = dtype == torch.float8_e4m3fn
-    cache_dtype = "fp8" if packed else "bfloat16"
+def _make_glm_dsa_runtime(cache_dtype: str, layout: KVCacheLayout = KVCacheLayout.LBNHC):
     text_config = SimpleNamespace(model_type="glm_moe_dsa", num_hidden_layers=78, index_topk=2048)
     transfer_config = KVTransferConfig(
         kv_connector="AscendStoreConnector",
@@ -47,7 +43,7 @@ def test_glm_dsa_reuses_mla_and_indexer_and_preserves_views(monkeypatch, dtype):
             "layerwise_independent_layers": [],
         },
     )
-    runtime = SimpleNamespace(
+    return SimpleNamespace(
         additional_config={},
         model_config=SimpleNamespace(
             hf_config=text_config,
@@ -60,7 +56,7 @@ def test_glm_dsa_reuses_mla_and_indexer_and_preserves_views(monkeypatch, dtype):
             cache_dtype=cache_dtype,
             num_gpu_blocks_override=None,
             prefix_cache_retention_interval=0,
-            get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC,
+            get_resolved_kv_cache_layout=lambda: layout,
         ),
         parallel_config=SimpleNamespace(
             tensor_parallel_size=1, decode_context_parallel_size=1, cp_kv_cache_interleave_size=1
@@ -70,6 +66,10 @@ def test_glm_dsa_reuses_mla_and_indexer_and_preserves_views(monkeypatch, dtype):
         kv_transfer_config=transfer_config,
         speculative_config=None,
     )
+
+
+def _make_glm_dsa_specs(dtype: torch.dtype):
+    packed = dtype == torch.float8_e4m3fn
     main = AscendMLAAttentionSpec(
         block_size=128,
         num_kv_heads=1,
@@ -94,27 +94,10 @@ def test_glm_dsa_reuses_mla_and_indexer_and_preserves_views(monkeypatch, dtype):
     draft_entries = {main_entries[78], indexer_entries[78]}
     for name in draft_entries:
         specs[name] = replace(specs[name], is_draft=True)
+    return main, indexer, main_entries, indexer_entries, specs, draft_entries
 
-    builder = AscendKVCacheConfigBuilder()
-    builder_inputs = make_layer_cache_configs(specs)
-    groups = builder.get_kv_cache_groups(runtime, builder_inputs)
-    assert len(groups) == 1 and len(groups[0].layer_names) == 101
-    bytes_per_block = builder._get_pool_bytes_per_block(runtime, groups)
-    assert bytes_per_block == 5 * (main.page_size_bytes + indexer.page_size_bytes)
-    config = builder.get_kv_cache_config_from_groups(runtime, groups, num_blocks=3)
-    layout = plan_layerwise_cache_reuse(config, runtime)
-    assert layout is not None
-    assert layout.prefetch_layer_map[10] == (0, 6)
-    assert layout.draft_entry_names == draft_entries
-    assert layout.reused_cache_names == specs.keys() - draft_entries
-    assert len({(t.offset, t.block_stride) for t in layout.kv_cache_tensors}) == 10
-    assert all(
-        len(t.layers) == 1 and t.layer_stride == config.num_blocks * t.block_stride > 0 for t in layout.kv_cache_tensors
-    )
-    expected_bytes = config.num_blocks * bytes_per_block
-    assert get_layerwise_reuse_backing_bytes(config) == expected_bytes
-    worker_config = apply_layerwise_kv_cache_plan(config, transfer_config, layout)
 
+def _patch_glm_dsa_allocator(monkeypatch, runtime, specs):
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
     attn_layers = {
         name: SimpleNamespace(
@@ -151,6 +134,38 @@ def test_glm_dsa_reuses_mla_and_indexer_and_preserves_views(monkeypatch, dtype):
         "_reshape_kv_cache_v2",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("Must not use legacy reshape")),
     )
+    return allocations
+
+
+@pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.bfloat16], ids=["fp8_c8", "bf16"])
+def test_glm_dsa_reuses_mla_and_indexer_and_preserves_views(monkeypatch, dtype):
+    register_all_kvcache_specs(None)
+    packed = dtype == torch.float8_e4m3fn
+    cache_dtype = "fp8" if packed else "bfloat16"
+    runtime = _make_glm_dsa_runtime(cache_dtype)
+    main, indexer, main_entries, indexer_entries, specs, draft_entries = _make_glm_dsa_specs(dtype)
+
+    builder = AscendKVCacheConfigBuilder()
+    builder_inputs = make_layer_cache_configs(specs)
+    groups = builder.get_kv_cache_groups(runtime, builder_inputs)
+    assert len(groups) == 1 and len(groups[0].layer_names) == 101
+    bytes_per_block = builder._get_pool_bytes_per_block(runtime, groups)
+    assert bytes_per_block == 5 * (main.page_size_bytes + indexer.page_size_bytes)
+    config = builder.get_kv_cache_config_from_groups(runtime, groups, num_blocks=3)
+    layout = plan_layerwise_cache_reuse(config, runtime)
+    assert layout is not None
+    assert layout.prefetch_layer_map[10] == (0, 6)
+    assert layout.draft_entry_names == draft_entries
+    assert layout.reused_cache_names == specs.keys() - draft_entries
+    assert len({(t.offset, t.block_stride) for t in layout.kv_cache_tensors}) == 10
+    assert all(
+        len(t.layers) == 1 and t.layer_stride == config.num_blocks * t.block_stride > 0 for t in layout.kv_cache_tensors
+    )
+    expected_bytes = config.num_blocks * bytes_per_block
+    assert get_layerwise_reuse_backing_bytes(config) == expected_bytes
+    worker_config = apply_layerwise_kv_cache_plan(config, runtime.kv_transfer_config, layout)
+
+    allocations = _patch_glm_dsa_allocator(monkeypatch, runtime, specs)
     caches = attn_utils.allocate_kv_cache_main(worker_config, torch.device("cpu"), KVCacheLayout.LBNHC, [128])
     (backing,) = allocations
     assert backing.numel() == expected_bytes
@@ -227,6 +242,32 @@ def test_glm_dsa_reuses_mla_and_indexer_and_preserves_views(monkeypatch, dtype):
         assert producer._execute_layer_transfer(batch) is None
         for source, destination in pairs:
             torch.testing.assert_close(source.view(torch.uint8), destination.view(torch.uint8))
+
+
+def test_glm_dsa_layerwise_rejects_incompatible_kv_cache_layout(monkeypatch):
+    register_all_kvcache_specs(None)
+    runtime = _make_glm_dsa_runtime("bfloat16", layout=KVCacheLayout.LBNHC)
+    _, _, _, _, specs, _ = _make_glm_dsa_specs(torch.bfloat16)
+    builder = AscendKVCacheConfigBuilder()
+    groups = builder.get_kv_cache_groups(runtime, make_layer_cache_configs(specs))
+
+    # Reject block-outermost layouts before budgeting for shared-buffer reuse.
+    blhnc_runtime = _make_glm_dsa_runtime("bfloat16", layout=KVCacheLayout.BLHNC)
+    with pytest.raises(ValueError, match=r"layer-compact, block-compact.*BLHNC"):
+        builder._get_pool_bytes_per_block(blhnc_runtime, groups)
+
+    native_config = builder.get_kv_cache_config_from_groups(runtime, groups, num_blocks=3)
+    reuse_layout = plan_layerwise_cache_reuse(native_config, runtime)
+    assert reuse_layout is not None
+    worker_config = apply_layerwise_kv_cache_plan(native_config, runtime.kv_transfer_config, reuse_layout)
+    _patch_glm_dsa_allocator(monkeypatch, runtime, specs)
+
+    for bad_layout in (KVCacheLayout.BLHNC, KVCacheLayout.LHBNC):
+        bad_runtime = _make_glm_dsa_runtime("bfloat16", layout=bad_layout)
+        with pytest.raises(ValueError, match=rf"layer-compact, block-compact.*{bad_layout.name}"):
+            plan_layerwise_cache_reuse(native_config, bad_runtime)
+        with pytest.raises(ValueError, match="Layerwise KV cache reuse requires unified KV cache allocation"):
+            attn_utils.allocate_kv_cache_main(worker_config, torch.device("cpu"), bad_layout, [128])
 
 
 def _register_push_worker(runtime, config, caches, engine_id):
