@@ -893,11 +893,10 @@ class AscendDeepseekV41SWACache(DeepseekV41CacheLayer):
 
     def __init__(self, head_dim, window_size, dtype, prefix, cache_config, bounded_replay=False, *, use_flashmla=False):
         spec = make_swa_cache_spec(
-            block_size=cache_config.block_size,
+            cache_config=cache_config,
             window_size=window_size,
             head_size=head_dim,
             dtype=dtype,
-            cache_dtype=cache_config.cache_dtype,
             bounded_replay=bounded_replay,
             use_flashmla=use_flashmla,
         )

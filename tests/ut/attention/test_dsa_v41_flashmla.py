@@ -456,7 +456,11 @@ def test_flashmla_cache_specs_keep_storage_rows(monkeypatch, ratio, rows):
     monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: True)
     long = cache_config.make_mla_cache_spec(block_size=128, head_size=512, compress_ratio=ratio, use_flashmla=True)
     swa = cache_config.make_swa_cache_spec(
-        block_size=128, window_size=128, head_size=512, dtype=torch.bfloat16, cache_dtype="auto", use_flashmla=True
+        cache_config=CacheConfig(block_size=128),
+        window_size=128,
+        head_size=512,
+        dtype=torch.bfloat16,
+        use_flashmla=True,
     )
     assert (long.dtype, long.num_states, long.head_size, long.unpadded_page_size_bytes) == (
         torch.uint8,

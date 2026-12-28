@@ -14,6 +14,7 @@ pytest.importorskip(
 )
 
 import torch
+from vllm.config import CacheConfig
 from vllm.platforms import current_platform
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
@@ -112,7 +113,7 @@ def test_draft_cache_uses_v41_backend_and_explicit_deepseek_v41_spec(monkeypatch
         128,
         torch.bfloat16,
         "mtp.0.self_attn.swa_cache",
-        SimpleNamespace(block_size=128, cache_dtype="bfloat16"),
+        CacheConfig(block_size=128),
         bounded_replay=True,
     )
     draft = cache.get_kv_cache_config(runtime).spec

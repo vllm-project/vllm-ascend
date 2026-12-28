@@ -7,7 +7,7 @@ from itertools import chain, zip_longest
 
 import torch
 from vllm import envs as vllm_envs
-from vllm.config import ModelConfig, ParallelConfig, VllmConfig
+from vllm.config import CacheConfig, ModelConfig, ParallelConfig, VllmConfig
 from vllm.config.cache import _layout_from_name
 from vllm.config.utils import hash_config
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -65,8 +65,15 @@ def supports_v41_blhnc() -> bool:
     return uses_a5_packed_cache() or get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
 
 
-def requests_v41_blhnc(use_flashmla: bool = False) -> bool:
-    """Select the spec geometry before engine-core negotiates the layout."""
+def requests_v41_blhnc(cache_config: CacheConfig | None = None, *, use_flashmla: bool = False) -> bool:
+    """Honor pinned geometry before consulting a pre-negotiation layout request."""
+    if cache_config is not None and cache_config.kv_cache_layout is not None:
+        blhnc = cache_config.get_resolved_kv_cache_layout() is KVCacheLayout.BLHNC
+        if use_flashmla and not blhnc:
+            raise ValueError("V4.1 FlashMLA requires BLHNC, which conflicts with the previously resolved layout.")
+        if blhnc and not supports_v41_blhnc():
+            raise ValueError("V4.1 BLHNC requires a strided indexer backend.")
+        return blhnc
     if use_flashmla:
         return uses_a5_packed_cache()
     return vllm_envs.VLLM_KV_CACHE_LAYOUT == "BLHNC" and supports_v41_blhnc()
@@ -74,7 +81,10 @@ def requests_v41_blhnc(use_flashmla: bool = False) -> bool:
 
 def compressor_ring_rows(config: VllmConfig) -> int:
     """Keep the legacy pool unchanged. Match upstream C2 rollback on BLHNC."""
-    if not requests_v41_blhnc(config.attention_config.backend is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41):
+    if not requests_v41_blhnc(
+        config.cache_config,
+        use_flashmla=config.attention_config.backend is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41,
+    ):
         return STATE_RING_ROWS
     # Keep the predecessor and the bonus token alongside the speculative rows.
     rows_per_step = config.num_speculative_tokens + 2
@@ -83,10 +93,8 @@ def compressor_ring_rows(config: VllmConfig) -> int:
 
 def validate_v41_layout(config: VllmConfig, *, use_flashmla: bool) -> bool:
     """Validate the requested layout before constructing the attention layers."""
-    if not requests_v41_blhnc(use_flashmla):
+    if not requests_v41_blhnc(config.cache_config, use_flashmla=use_flashmla):
         return False
-    if config.cache_config.kv_cache_layout not in (None, "BLHNC"):
-        raise ValueError("V4.1 BLHNC pages conflict with the previously resolved cache layout.")
     if config.kv_transfer_config is not None and not uses_a5_packed_cache():
         raise ValueError("A3 V4.1 BLHNC requires a single-node BLHNC layout without KV transfer.")
     parallel = config.parallel_config
@@ -144,8 +152,9 @@ def prepare_pool_model_identity(config: VllmConfig) -> None:
 
 
 def make_swa_cache_spec(
-    *, block_size, window_size, head_size, dtype, cache_dtype, bounded_replay=False, use_flashmla=False
+    *, cache_config: CacheConfig, window_size, head_size, dtype, bounded_replay=False, use_flashmla=False
 ):
+    cache_dtype = cache_config.cache_dtype
     if uses_a5_packed_cache():
         if head_size != MLA_HEAD_DIM:
             raise ValueError(f"A5 DeepSeek V4.1 requires head size {MLA_HEAD_DIM}, got {head_size}")
@@ -156,8 +165,7 @@ def make_swa_cache_spec(
         if use_flashmla:
             head_size = FLASHMLA_SWA_BYTES
             cache_dtype = "dsv41_flashmla_swa_fp8_e8m0"
-    if requests_v41_blhnc(use_flashmla):
-        block_size = 32
+    block_size = 32 if requests_v41_blhnc(cache_config, use_flashmla=use_flashmla) else cache_config.block_size
     return AscendSlidingWindowMLASpec(
         block_size=block_size,
         num_kv_heads=1,

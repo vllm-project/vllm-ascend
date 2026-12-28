@@ -1324,6 +1324,14 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         if draft:
             # Groups may have identical shapes but different request boundaries.
             # Keep slot mappings and block tables in the physical group cache.
+            inputs = (
+                common.query_start_loc,
+                common.seq_lens,
+                common.positions,
+                getattr(common, "query_start_loc_cpu", None),
+                getattr(common, "seq_lens_cpu", None),
+                getattr(common, "_seq_lens_cpu", None),
+            )
             coordinates = (
                 "dspark_swa",
                 self._window_size,
@@ -1332,11 +1340,12 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 num_actual_reqs,
                 common.num_actual_tokens,
                 num_input_tokens,
-                common.query_start_loc,
-                common.seq_lens,
-                common.positions,
+                common.max_query_len,
+                common.max_seq_len,
+                tuple(None if t is None else (t.data_ptr(), t.shape, t.stride(), t.dtype, t.device) for t in inputs),
             )
-            self.common_v41_batch_metadata = self.common_v41_batch_metadata.setdefault(coordinates, {})
+            # Retain the sources until the batch ends so an allocator cannot recycle a pointer.
+            self.common_v41_batch_metadata = self.common_v41_batch_metadata.setdefault(coordinates, {"sources": inputs})
         # Classification alone depends on is_prefilling. Lengths, positions and
         # compression calculations remain shared when that field is overridden.
         counts_cache = (

@@ -352,11 +352,7 @@ def test_mrv2_unified_pool_preserves_slot_layout(runtime, monkeypatch, block_siz
         for name, spec in specs.items():
             if isinstance(spec, AscendSlidingWindowMLASpec):
                 specs[name] = make_swa_cache_spec(
-                    block_size=spec.block_size,
-                    window_size=128,
-                    head_size=512,
-                    dtype=torch.bfloat16,
-                    cache_dtype="auto",
+                    cache_config=runtime.cache_config, window_size=128, head_size=512, dtype=torch.bfloat16
                 )
             elif isinstance(spec, AscendMLAAttentionSpec):
                 specs[name] = (
@@ -446,11 +442,7 @@ def test_producer_dcp_resolves_layer_major_layout_and_allocates_unified_pool(run
     for name, spec in specs.items():
         if isinstance(spec, AscendSlidingWindowMLASpec):
             specs[name] = make_swa_cache_spec(
-                block_size=spec.block_size,
-                window_size=128,
-                head_size=512,
-                dtype=torch.bfloat16,
-                cache_dtype="auto",
+                cache_config=runtime.cache_config, window_size=128, head_size=512, dtype=torch.bfloat16
             )
         elif isinstance(spec, AscendMLAAttentionSpec):
             ratio = spec.tokens_per_state
@@ -1673,7 +1665,7 @@ def test_dspark_swa_shares_logical_window_across_groups(runtime, monkeypatch, de
     packed = SimpleNamespace(mixed_quant_sparse_flash_mla_metadata=smla) if device == "A5" else None
     monkeypatch.setattr(dsa_v41.DeviceOperator, "get_dsv41_packed_cache_ops", lambda: packed)
     monkeypatch.setattr(torch.ops._C_ascend, "npu_sparse_flash_mla_metadata", smla, raising=False)
-    spec = make_swa_cache_spec(block_size=128, window_size=128, head_size=512, dtype=torch.bfloat16, cache_dtype="auto")
+    spec = make_swa_cache_spec(cache_config=runtime.cache_config, window_size=128, head_size=512, dtype=torch.bfloat16)
     builders = [AscendDSAV41MetadataBuilder(spec, [], runtime, torch.device("cpu")) for _ in range(3)]
     for builder in builders:
         if packed is None:
@@ -1690,6 +1682,11 @@ def test_dspark_swa_shares_logical_window_across_groups(runtime, monkeypatch, de
         results = []
         for i, builder in enumerate(builders):
             group = common.replace(
+                query_start_loc=common.query_start_loc[:],
+                seq_lens=common.seq_lens[:],
+                positions=common.positions[:],
+                query_start_loc_cpu=common.query_start_loc_cpu[:],
+                seq_lens_cpu=common.seq_lens_cpu[:],
                 block_table_tensor=common.block_table_tensor + i,
                 slot_mapping=common.slot_mapping + spec.block_size * i,
             )
@@ -1729,6 +1726,16 @@ def test_dspark_swa_shares_logical_window_across_groups(runtime, monkeypatch, de
     assert isolated.ori_sparse_indices is not first.ori_sparse_indices
     assert isolated.smla_metadata is not first.smla_metadata
     assert indices.call_count == smla.call_count == 5
+    for changes in (
+        dict(max_query_len=4),
+        dict(max_seq_len=262),
+        dict(seq_lens_cpu=common.seq_lens_cpu.clone()),
+        dict(query_start_loc_cpu=common.query_start_loc_cpu.clone()),
+    ):
+        other = builders[1].build(0, common.replace(**changes), common_v41_batch_metadata=shared)
+        assert other.ori_sparse_indices is not first.ori_sparse_indices
+        assert other.smla_metadata is not first.smla_metadata
+    assert indices.call_count == smla.call_count == 9
 
 
 # --- SWA bounded replay: the read side's floor (vLLM #56227) ------------------
@@ -1918,7 +1925,7 @@ def test_the_swa_cache_carries_the_replay_flag_into_its_spec(monkeypatch):
         window_size=REPLAY_WINDOW,
         dtype=torch.bfloat16,
         prefix="model.layers.0.self_attn.swa_cache",
-        cache_config=SimpleNamespace(block_size=64, cache_dtype="bfloat16"),
+        cache_config=CacheConfig(block_size=64, cache_dtype="auto"),
         bounded_replay=True,
     )
 
@@ -1936,7 +1943,7 @@ def test_swa_cache_uses_configured_block_size(block_size, monkeypatch):
         window_size=128,
         dtype=torch.bfloat16,
         prefix="model.layers.0.self_attn.swa_cache",
-        cache_config=SimpleNamespace(block_size=block_size, cache_dtype="bfloat16"),
+        cache_config=CacheConfig(block_size=block_size, cache_dtype="auto"),
     )
 
     assert cache.block_size == block_size
@@ -2166,8 +2173,17 @@ def test_native_blhnc_selection(runtime, monkeypatch, device, layout, enabled):
     assert cache_config.validate_v41_layout(runtime, use_flashmla=False) is enabled
     if enabled:
         record_kv_cache_layout(runtime.cache_config, "LBNHC")
-        with pytest.raises(ValueError, match="previously resolved"):
-            cache_config.validate_v41_layout(runtime, use_flashmla=False)
+        assert not cache_config.validate_v41_layout(runtime, use_flashmla=False)
+        assert cache_config.compressor_ring_rows(runtime) == 32
+        assert (
+            make_swa_cache_spec(
+                cache_config=runtime.cache_config, window_size=128, head_size=512, dtype=torch.bfloat16
+            ).block_size
+            == 128
+        )
+        if device == "A5":
+            with pytest.raises(ValueError, match="previously resolved"):
+                cache_config.validate_v41_layout(runtime, use_flashmla=True)
         runtime.cache_config = CacheConfig(block_size=128)
         runtime.kv_transfer_config = object()
         if device == "A3":
@@ -2233,6 +2249,10 @@ def test_blhnc_upstream_placement(config, runtime, monkeypatch, device, flashmla
     config.head_dim, config.index_head_dim = 512, 128
     runtime.model_config.supports_kv_cache_grouping = False
     runtime.cache_config = CacheConfig(block_size=128)
+    if not with_dspark:
+        monkeypatch.setattr(vllm_envs, "VLLM_KV_CACHE_LAYOUT", None)
+        record_kv_cache_layout(runtime.cache_config, "BLHNC")
+        assert cache_config.validate_v41_layout(runtime, use_flashmla=False)
     runtime.num_speculative_tokens = 5 if with_dspark else 0
     runtime.scheduler_config.max_num_batched_tokens = 8
     if with_dspark:
