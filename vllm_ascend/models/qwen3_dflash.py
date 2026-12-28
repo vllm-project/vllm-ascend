@@ -31,8 +31,10 @@ def _install_tp_prefetch(model: DFlashQwen3Model, limit: int) -> None:
             continue
         if not isinstance(getattr(gate, "quant_method", None), UnquantizedLinearMethod):
             continue
-        weight = gate.weight
-        if weight.dtype != torch.bfloat16 or weight.device.type != "npu" or not weight.is_contiguous():
+        weight = getattr(gate, "weight", None)
+        if not isinstance(weight, torch.Tensor) or weight.device.type != "npu":
+            continue
+        if weight.dtype != torch.bfloat16 or not weight.is_contiguous():
             continue
         size = min(limit, weight.numel() * weight.element_size())
         size -= size % 512
@@ -65,14 +67,20 @@ def _bind_prefetch(proj, gate, stream, size):
 class AscendDFlashQwen3ForCausalLM(DFlashQwen3ForCausalLM):
     def post_process(self, vllm_config: VllmConfig) -> None:
         """Set up optional draft TP prefetch and align shared weights for QuaRot."""
-        # Standalone loaders may run post_process before the Ascend
-        # singleton exists. Only request the parsed value for an opt-in.
+        options = getattr(vllm_config, "additional_config", None) or {}
         if (
             isinstance(self.model, DFlashQwen3Model)
-            and "draft_tp_prefetch_bytes" in (getattr(vllm_config, "additional_config", None) or {})
+            and options.get("draft_tp_prefetch_bytes")
             and not getattr(vllm_config, "lora_config", None)
         ):
-            _install_tp_prefetch(self.model, get_ascend_config().draft_tp_prefetch_bytes)
+            # Standalone loaders can run before Ascend configuration is initialized.
+            # Only install hooks with a validated limit. Keep hook errors visible.
+            try:
+                config = get_ascend_config()
+            except RuntimeError:
+                config = None
+            if config is not None:
+                _install_tp_prefetch(self.model, config.draft_tp_prefetch_bytes)
         if get_rotation_path(vllm_config) is None:
             return
 

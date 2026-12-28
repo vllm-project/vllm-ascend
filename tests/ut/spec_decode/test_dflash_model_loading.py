@@ -197,25 +197,54 @@ def test_draft_tp_prefetch_skips_tp1_and_bounds_local_shard(monkeypatch):
     monkeypatch.setattr(qwen3_dflash, "_bind_prefetch", bind)
 
     proj = SimpleNamespace(tp_size=1, reduce_results=True)
-    weight = SimpleNamespace(
-        dtype=torch.bfloat16,
-        device=SimpleNamespace(type="npu"),
-        is_contiguous=lambda: True,
-        numel=lambda: 800,
-        element_size=lambda: 2,
-    )
+    weight = Mock(spec=torch.Tensor, dtype=torch.bfloat16, device=SimpleNamespace(type="npu"))
+    weight.is_contiguous.return_value = True
+    weight.numel.return_value = 800
+    weight.element_size.return_value = 2
     gate = SimpleNamespace(weight=weight, quant_method=Mock(spec=qwen3_dflash.UnquantizedLinearMethod))
     layer = SimpleNamespace(self_attn=SimpleNamespace(o_proj=proj), mlp=SimpleNamespace(gate_up_proj=gate))
-    model = SimpleNamespace(layers=[SimpleNamespace(), layer])
+    missing_weight = SimpleNamespace(quant_method=gate.quant_method)
+    partial = SimpleNamespace(self_attn=layer.self_attn, mlp=SimpleNamespace(gate_up_proj=missing_weight))
+    model = SimpleNamespace(layers=[SimpleNamespace(), partial, layer])
     qwen3_dflash._install_tp_prefetch(model, 2048)
     proj.tp_size = 4
     qwen3_dflash._install_tp_prefetch(model, 0)
     npu.Stream.assert_not_called()
+    with monkeypatch.context() as patch:
+        patch.delattr(torch, "npu")
+        qwen3_dflash._install_tp_prefetch(model, 2048)
+        patch.setattr(torch, "npu", SimpleNamespace(), raising=False)
+        qwen3_dflash._install_tp_prefetch(model, 2048)
+        bind.assert_not_called()
     qwen3_dflash._install_tp_prefetch(model, 2048)
     qwen3_dflash._install_tp_prefetch(model, 2048)
     # The local 1600-byte shard has only three complete 512-byte lines.
     bind.assert_called_once_with(proj, gate, npu.Stream.return_value, 1536)
     assert model._tp_prefetch_hooks == ["pre", "post"]
+
+
+def test_draft_tp_prefetch_standalone_loader(monkeypatch):
+    draft = SimpleNamespace(model=Mock(spec=qwen3_dflash.DFlashQwen3Model))
+    config = SimpleNamespace(additional_config={"draft_tp_prefetch_bytes": 0})
+    lookup = Mock(side_effect=RuntimeError("Ascend config is not initialized"))
+    install = Mock()
+    monkeypatch.setattr(qwen3_dflash, "get_ascend_config", lookup)
+    monkeypatch.setattr(qwen3_dflash, "_install_tp_prefetch", install)
+    monkeypatch.setattr(qwen3_dflash, "get_rotation_path", lambda cfg: None)
+    post_process = qwen3_dflash.AscendDFlashQwen3ForCausalLM.post_process
+
+    post_process(draft, config)
+    lookup.assert_not_called()
+    config.additional_config["draft_tp_prefetch_bytes"] = 2048
+    post_process(draft, config)
+    install.assert_not_called()
+
+    lookup.side_effect = None
+    lookup.return_value = SimpleNamespace(draft_tp_prefetch_bytes=2048)
+    install.side_effect = RuntimeError("stream creation failed")
+    with pytest.raises(RuntimeError, match="stream creation failed"):
+        post_process(draft, config)
+    install.assert_called_once_with(draft.model, 2048)
 
 
 def test_draft_tp_prefetch_brackets_projection(monkeypatch):
