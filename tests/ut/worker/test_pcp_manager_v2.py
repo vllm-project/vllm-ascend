@@ -764,14 +764,14 @@ def _make_slot_mapping_case(dcp_size, batch_kind, mode, slot_dtype):
     config = _make_pcp_config(CUDAGraphMode.FULL_DECODE_ONLY if mode == CUDAGraphMode.FULL else mode)
     config.parallel_config.decode_context_parallel_size = dcp_size
     # Fixed global token IDs make the expected rank order independent of
-    # upstream's PCP partition algorithm. DCP replicates short prefills.
+    # upstream's PCP partition algorithm. DCP replicates only the two decode rows.
     query_len = 1
     if batch_kind == "mixed":
         batch = _make_policy_batch([1, 32, 3, 1], [False, True, True, False])
         outer = [*range(1, 9), *range(25, 33)]
         inner = list(range(9, 25))
         if dcp_size > 1:
-            tokens_by_rank = [[0, 36, *chunk, 33, 34, 35] for chunk in (outer, inner)]
+            tokens_by_rank = [[0, 36, *outer, 33], [0, 36, *inner, 34, 35]]
         else:
             tokens_by_rank = [[0, *outer, 33], [36, *inner, 34, 35]]
     elif batch_kind == "empty-owner":
@@ -876,8 +876,8 @@ def test_partition_slot_mappings_and_refresh(dcp_size, mode, batch_kind, slot_dt
         for table, source in zip(context.global_block_tables, tables.input_block_tables, strict=True):
             torch.testing.assert_close(table, source[: batch.num_reqs_after_padding])
         if dcp_size > 1 and batch.has_prefill:
-            # Decode rows precede both chunks of the long prefill and the replicated tail.
-            assert context.local_to_global_req_indices == (0, 3, 1, 1, 2)
+            # Decode rows precede both chunks of the long prefill and the short prefill.
+            assert context.local_to_global_req_indices == (0, 3, 1, 1, 2) + (2,) * rank
             snapshot = context.global_block_table_num_blocks
             tables.num_blocks.np.fill(0)
             assert snapshot.tolist() == [[7, 3, 5, 1], [15, 11, 13, 9]]
@@ -1163,7 +1163,7 @@ class TestReplicatedSpeculativeDecode(TestCase):
                     self.assertFalse(local.is_prefilling_np.any())
                     self.assertEqual(batch.num_draft_tokens, 3)
                     np.testing.assert_array_equal(batch.num_draft_tokens_per_req, drafts)
-                    if vllm_version_is("0.35.0"):
+                    if vllm_version_is("0.36.0"):
                         self.assertEqual(local.num_draft_tokens, 0)
                         self.assertIsNone(local.num_draft_tokens_per_req)
                     else:
