@@ -120,6 +120,8 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         self.breakable_cg_runner: BreakableACLGraphWrapper | None = None
         self.model_runner = model_runner
         self.update_stream = self.model_runner.update_stream
+        self._capture_state: Any = None
+        self._capture_desc: Any = None
         expert_offload.prepare_graph_capture(self, super().needs_capture)
         self.recovery_replayed_graphs: set[BatchExecutionDescriptor] | None = None
 
@@ -130,6 +132,21 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         metadata = getattr(self.model_runner.model_state, "device_metadata", None)
         if metadata is not None:
             metadata.wait_for_pending_metadata()
+
+    @property
+    def has_capture_resources(self):
+        return getattr(self, "_capture_state", None) is not None
+
+    def _capture_stream(self, desc):
+        self._capture_desc = desc
+        return super()._capture_stream(desc)
+
+    def release_graphs(self) -> None:
+        if self._capture_state:
+            self._capture_state.release_graphs()
+            self._capture_state = None
+        self._capture_desc = None
+        super().release_graphs()
 
     def run_pw_graph(self, model: nn.Module, model_inputs: dict[str, Any]) -> Any:
         try:
@@ -179,6 +196,8 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                 result = self._updatable_graph_replay(desc, attn_metadata)
             else:
                 result = super().run_fullgraph(desc)
+            if self._capture_state:
+                result = self._capture_state.replay_outputs(desc, result)
             if self.recovery_replayed_graphs is not None:
                 self.recovery_replayed_graphs.add(desc)
             logger.info_once("ACL graph replay is active for the V2 target model (logged once).")
@@ -223,6 +242,9 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         """Capture CUDA graphs for model forward pass."""
         metadata = getattr(model_state, "device_metadata", None)
         model = ModelWithContext(model, device_metadata=metadata)
+        if getattr(model_state, "decode_specialization", None) is not None:
+            self._capture_state = model_state
+            model.capture_manager = self
         # vLLM main supplies a handler for layout-aware PP capture.
         capture_kwargs: dict[str, Any] = {"pp_handler": pp_handler}
         try:
@@ -262,6 +284,7 @@ class ModelWithContext(nn.Module):
         self.original_model = original_model
         self.is_draft_model = is_draft_model
         self.is_draft_model_prefill = is_draft_model_prefill
+        self.capture_manager: Any = None
         self.device_metadata = device_metadata
 
     def forward(self, *args, **kwargs):
@@ -278,6 +301,12 @@ class ModelWithContext(nn.Module):
             _EXTRA_CTX.is_draft_model_prefill = True
 
         try:
+            if _EXTRA_CTX.capturing and (manager := self.capture_manager) is not None:
+                state, desc = manager._capture_state, manager._capture_desc
+                if state is not None and desc is not None and state.supports_capture(desc):
+                    with state.capture_scope(desc) as finish:
+                        result = self.original_model(*args, **kwargs)
+                        return finish(desc, result, manager.hidden_states, manager.aux_hidden_states)
             if self.device_metadata is not None:
                 self.device_metadata.begin_forward()
             return self.original_model(*args, **kwargs)

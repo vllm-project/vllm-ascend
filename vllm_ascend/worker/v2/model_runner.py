@@ -23,7 +23,7 @@ from collections.abc import Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 import numpy as np
 import numpy.typing as npt
@@ -197,8 +197,20 @@ def _kimi_k31_uses_device_lengths(runner: "NPUModelRunner") -> bool:
     )
 
 
+class DecodeSpecialization(Protocol):
+    def prepare(self, batch, desc, scheduler) -> AscendInputBatch | None: ...
+    def attention_for(self, batch) -> tuple | None: ...
+    def prepare_metadata_replay(self, build_fn, inputs, previous) -> Any: ...
+    def sample_tokens_scope(self, state, grammar_output) -> Any: ...
+    def try_sample(self, hidden_states, batch, grammar_output) -> Any: ...
+    def try_get_drafted_and_verified(self, batch) -> tuple | None: ...
+    def try_postprocess_sampled(self, sampled_tokens, num_sampled, num_rejected) -> bool: ...
+
+
 class NPUModelRunner(GPUModelRunner):
     """Model runner for Ascend NPUs."""
+
+    _decode: DecodeSpecialization | None = None
 
     # The base runner initializes this using self.pcp_manager_cls.
     pcp_manager: AscendPCPManager | None
@@ -425,6 +437,9 @@ class NPUModelRunner(GPUModelRunner):
             self.rejection_sampler = TreeRejectionSampler(
                 self.sampler, self.max_num_reqs, self.spec_tree.parents.shape[1], self.device
             )
+        if (bind := getattr(self.model_state, "bind_decode", None)) is not None:
+            bind(self)
+            self._decode = self.model_state.decode_specialization
         if HAS_TILELANG:
             layers = [
                 layer
@@ -460,7 +475,8 @@ class NPUModelRunner(GPUModelRunner):
 
         state = self.execute_model_state
         self._lmhead_pad_size = self._get_lmhead_pad_size(state) if state is not None and lmhead_tp_enable() else None
-        output = super().sample_tokens(grammar_output)
+        with self._decode.sample_tokens_scope(state, grammar_output) if self._decode else nullcontext():
+            output = super().sample_tokens(grammar_output)
         d2h_record_source_ready(self)
         self._lmhead_pad_size = None
         # Close the per-step msprobe dump cycle on the normal last-PP-rank
@@ -644,7 +660,7 @@ class NPUModelRunner(GPUModelRunner):
         # Recreate along with KV initialization: profiling capture owns a
         # throwaway model state and must not leak event/buffer bindings.
         self.model_state.device_metadata = (
-            TargetDeviceMetadata()
+            TargetDeviceMetadata(replay_factory=self._decode.prepare_metadata_replay if self._decode else None)
             if uses_a5_packed_cache()
             and (
                 self.model_config.architecture == "DeepseekV41ForCausalLM"
@@ -736,8 +752,14 @@ class NPUModelRunner(GPUModelRunner):
             CUDAGraphWrapper.clear_all_graphs()
         self._shared_engram_shutdown_pending = shared_embeddings
         if not getattr(self, "_shared_engram_parent_stopped", False):
-            super().shutdown()
-            self._shared_engram_parent_stopped = True
+            manager = getattr(self, "cudagraph_manager", None)
+            try:
+                if isinstance(manager, ModelAclGraphManager) and manager.has_capture_resources:
+                    torch.npu.synchronize()
+                    manager.release_graphs()
+            finally:
+                super().shutdown()
+                self._shared_engram_parent_stopped = True
         first_error = None
         for embedding in shared_embeddings:
             if getattr(embedding, "local_vmm", False) is True:
@@ -1126,6 +1148,10 @@ class NPUModelRunner(GPUModelRunner):
         seq_lens_cpu here.
         """
         self._check_finegrained_tp_graph_step(batch_desc.cg_mode)
+        if (provider := self._decode) is not None and (
+            prepared := provider.prepare(batch_req_state, batch_desc, scheduler_output)
+        ) is not None:
+            return prepared
         num_tokens = batch_req_state.num_tokens
         num_tokens_after_padding = max(num_tokens, batch_desc.num_tokens)
         graph_num_reqs = batch_desc.num_reqs
@@ -1312,6 +1338,63 @@ class NPUModelRunner(GPUModelRunner):
             self.model_state.num_new_sampled_tokens_per_step,
         )
 
+        input_batch = self._assemble_input_batch(
+            batch_req_state=batch_req_state,
+            scheduler_output=scheduler_output,
+            num_reqs_padded=num_reqs_padded,
+            idx_mapping=idx_mapping,
+            expanded_idx_mapping=expanded_idx_mapping,
+            expanded_local_pos=expanded_local_pos,
+            num_scheduled_tokens_upper_bound=num_scheduled_tokens_upper_bound,
+            num_tokens_after_padding=num_tokens_after_padding,
+            total_num_draft_tokens=total_num_draft_tokens,
+            num_draft_tokens_per_req=num_draft_tokens_per_req,
+            num_admitted_draft_tokens=num_admitted_draft_tokens,
+            query_start_loc=query_start_loc,
+            query_start_loc_np=query_start_loc_np,
+            seq_lens=seq_lens,
+            dcp_local_seq_lens=dcp_local_seq_lens,
+            logits_indices=logits_indices,
+            cu_num_logits=cu_num_logits,
+            cu_num_logits_np=cu_num_logits_np,
+            attn_state=attn_state,
+        )
+        # vLLM main (#57980) dropped the module-level maybe_partition_pcp_batch
+        # helper; PCPManager.partition_batch now takes the batch descriptor.
+        if self.pcp_manager is not None:
+            input_batch = self.pcp_manager.partition_batch(input_batch, batch_desc)
+
+        return input_batch
+
+    def _assemble_input_batch(
+        self,
+        *,
+        batch_req_state,
+        scheduler_output,
+        num_reqs_padded,
+        idx_mapping,
+        expanded_idx_mapping,
+        expanded_local_pos,
+        num_scheduled_tokens_upper_bound,
+        num_tokens_after_padding,
+        total_num_draft_tokens,
+        num_draft_tokens_per_req,
+        num_admitted_draft_tokens,
+        query_start_loc,
+        query_start_loc_np,
+        seq_lens,
+        dcp_local_seq_lens,
+        logits_indices,
+        cu_num_logits,
+        cu_num_logits_np,
+        attn_state,
+        staged=False,
+    ) -> AscendInputBatch:
+        """Publish identical host bounds, request metadata and views for all input producers."""
+        req_ids = batch_req_state.req_ids
+        num_reqs = len(req_ids)
+        idx_mapping_np = batch_req_state.idx_mapping_np
+        num_tokens = batch_req_state.num_tokens
         # CPU upper bound on seq_lens (num_computed_tokens + num_scheduled_tokens).
         # Added by vLLM PR #40654 to avoid GPU->CPU sync for seq_lens.
         num_computed_tokens_np = self.req_states.num_computed_tokens_np[idx_mapping_np]
@@ -1331,7 +1414,7 @@ class NPUModelRunner(GPUModelRunner):
         if num_tokens_after_padding > num_tokens:
             self.input_buffers.input_ids[num_tokens:num_tokens_after_padding].zero_()
             self.input_buffers.positions[num_tokens:num_tokens_after_padding].zero_()
-        input_batch = AscendInputBatch(
+        return AscendInputBatch(
             req_ids=req_ids,
             num_reqs=num_reqs,
             num_reqs_after_padding=num_reqs_padded,
@@ -1360,7 +1443,9 @@ class NPUModelRunner(GPUModelRunner):
             max_seq_len_np=batch_req_state.max_seq_len_np,
             input_ids=self.input_buffers.input_ids[:num_tokens_after_padding],
             positions=self.input_buffers.positions[:num_tokens_after_padding],
-            is_padding=self.prepare_padding_mask(num_tokens, num_tokens_after_padding),
+            is_padding=self.input_buffers.is_padding[:num_tokens]
+            if staged
+            else self.prepare_padding_mask(num_tokens, num_tokens_after_padding),
             logits_indices=logits_indices,
             cu_num_logits=cu_num_logits,
             cu_num_logits_np=cu_num_logits_np,
@@ -1372,12 +1457,6 @@ class NPUModelRunner(GPUModelRunner):
             attn_state=attn_state,
             **mamba_prefill_checkpoint_fields(scheduler_output, req_ids),
         )
-        # vLLM main (#57980) dropped the module-level maybe_partition_pcp_batch
-        # helper; PCPManager.partition_batch now takes the batch descriptor.
-        if self.pcp_manager is not None:
-            input_batch = self.pcp_manager.partition_batch(input_batch, batch_desc)
-
-        return input_batch
 
     def prepare_inputs(
         self,
@@ -1393,6 +1472,9 @@ class NPUModelRunner(GPUModelRunner):
         return self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
 
     def prepare_attn(self, input_batch):
+        # Core asks for the block tables before ModelState.prepare_attn builds metadata.
+        if (provider := self._decode) and (prepared := provider.attention_for(input_batch)) is not None:
+            return prepared
         # Siblings share a RoPE position but need distinct KV slots. Apply any
         # tree position remapping first, then update RoPE exactly once from the
         # final positions for both tree and non-tree batches.
@@ -1428,6 +1510,10 @@ class NPUModelRunner(GPUModelRunner):
         compute_logits the same row count — pad up to ``_lmhead_tp_max_num_logits()``
         and trim back; prompt_logprobs stays unsupported (same as V1)."""
         if not lmhead_tp_enable():
+            if self._decode is not None:
+                output = self._decode.try_sample(hidden_states, input_batch, grammar_output)
+                if output is not None:
+                    return output, output.num_sampled, output.num_rejected
             return super().sample(hidden_states, input_batch, grammar_output)
 
         num_logits = input_batch.logits_indices.shape[0]
@@ -1671,6 +1757,10 @@ class NPUModelRunner(GPUModelRunner):
             and not spec.enable_adaptive_verification
         )
 
+    def _get_num_drafted_and_verified(self, input_batch):
+        counts = self._decode.try_get_drafted_and_verified(input_batch) if self._decode else None
+        return counts if counts is not None else super()._get_num_drafted_and_verified(input_batch)
+
     def postprocess_sampled(
         self,
         idx_mapping,
@@ -1681,6 +1771,8 @@ class NPUModelRunner(GPUModelRunner):
         draft_tokens=None,
     ):
         """Update device state and refresh exact CPU counts when required."""
+        if self._decode is not None and self._decode.try_postprocess_sampled(sampled_tokens, num_sampled, num_rejected):
+            return
         if (
             self.use_pp
             and not self.is_last_pp_rank

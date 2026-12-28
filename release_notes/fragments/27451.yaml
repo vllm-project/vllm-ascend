@@ -1,0 +1,8 @@
+pr: 27451
+entries:
+  - category: config
+    text: >-
+      DeepSeek-V4.1 Flash users on eight Ascend 950DT devices can select
+      `decode_backend: latency_specialized` in `additional_config` for single-request
+      DSpark decode with five or seven proposals. This requires the optional
+      ascend-dsv41-kernels package. The default remains `auto`.

@@ -37,7 +37,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_config import get_ascend_config, get_decode_backend
 from vllm_ascend.attention.context_parallel.dsa_v41_dcp import DCPReadLayout
 from vllm_ascend.attention.dsa_v1 import (
     AscendDSABackend,
@@ -218,6 +218,7 @@ class AscendDSAV41Metadata(AttentionMetadata):
     replay_cache_offsets: torch.Tensor | None = None
     smla_metadata: torch.Tensor | None = None
     a5_smla_plans: dict[int, torch.Tensor] | None = None
+    native_smla_plans: dict[int, torch.Tensor] | None = None
     qli_metadata: torch.Tensor | None = None
     cmp_residual: torch.Tensor | None = None
     c2_ring_metadata: torch.Tensor | None = None
@@ -1065,6 +1066,15 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         # Wider blocks could overwrite that row even if only the anchor survives.
         return min(max_decode_query_len(vllm_config), STATE_RING_ROWS)
 
+    _decode_ext: Any = None
+
+    def set_draft_step_plan(self, plan) -> None:
+        if self._decode_ext is not None:
+            self._decode_ext.plan = plan
+
+    def replay_descriptor(self):
+        return (self._cache_kind, self._window_size, self._c2_full_source_rope) if self._uses_a5_packed_cache else None
+
     def __init__(
         self,
         kv_cache_spec,
@@ -1090,6 +1100,8 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         self.common_v41_smla_metadata: dict[Hashable, Any] = {}
         self._request_counts_metadata: dict[str, int] = {}
         self._supports_device_ops = getattr(device, "type", "cpu") != "cpu"
+        if self._supports_device_ops and (backend := get_decode_backend()):
+            self._decode_ext = backend.create_metadata_ext(self)
         # Allocate both decode and prefill owners before graph capture.
         self._build_query_metadata = build_query_metadata
         self._build_compressor_metadata = build_compressor_metadata
@@ -1397,6 +1409,9 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
     ) -> AscendDSAV41Metadata:
         """Preserve the generic non-PCP and legacy CP metadata contract."""
         req = self._new_req_metadata(common, num_actual_reqs)
+        ext = self._decode_ext
+        if ext and build_query and update_cache and ext.draft_inputs(self, common, req, **kwargs):
+            return req
         self._prepare_cache_lengths(common, req, **kwargs)
         self._build_cache_slots(common, req, **kwargs)
         self._prepare_rope(common, req, **kwargs)
@@ -1899,9 +1914,11 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                 or kwargs.get("replay_start") is not None
                 else 0
             )
+            ext = self._decode_ext
+            native_only = ext and ext.native_only(self, req, n_local_heads, head_dim)
             visible = None
             visible_submission = None
-            for plan_ratio in ratios:
+            for plan_ratio in () if native_only else ratios:
                 plan_key = f"smla:a5:w{self._window_size}:mask{mask_key}:c{plan_ratio}"
                 shared_plan = self.common_v41_smla_metadata.get(plan_key)
                 if shared_plan is not None:
@@ -1984,6 +2001,8 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                     build_a5_smla_metadata,
                 )
             req.smla_metadata = req.a5_smla_plans.get(0)
+            if ext:
+                ext.build_plans(self, common, req, ratios, metadata_tokens, noncausal, index_topk, mask_key)
 
         if self._supports_device_ops and not self._uses_a5_packed_cache and req.cache_kind in {"swa", "long_kv"}:
             has_compressed = operator_ratio in (1, 2)
@@ -2045,6 +2064,9 @@ class AscendDSAV41SWAMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
         req = self._new_req_metadata(common, num_actual_reqs)
         build_query = self._build_query_metadata and bool(build_query)
         update_cache = bool(update_cache)
+        ext = self._decode_ext
+        if ext and build_query and update_cache and ext.draft_inputs(self, common, req, **kwargs):
+            return req
         if build_query or update_cache:
             self._prepare_rope(common, req, **kwargs)
         if build_query:

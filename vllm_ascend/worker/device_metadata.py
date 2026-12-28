@@ -18,7 +18,7 @@ from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 import torch
 from vllm.forward_context import BatchDescriptor, get_forward_context, is_forward_context_available
@@ -204,18 +204,55 @@ class TargetDeviceMetadata:
     Every producer is joined before the next async step may reuse its inputs.
     """
 
-    def __init__(self):
+    def __init__(self, *, replay_factory=None):
         self.executor = DeviceMetadataExecutor(capture_producers=True)
         self._tasks: tuple[DeviceMetadataTask, ...] = ()
         self._failed = False
+        self._replay_plan: Any = None
+        self.replay_factory = replay_factory
+
+    def clear_replay(self):
+        self._replay_plan = None
+
+    def try_replay_prepared(self, metadata):
+        """Refresh a previously validated layout only after its producers retire."""
+        plan = self._replay_plan
+        if (
+            plan is None
+            or plan.metadata is not metadata
+            or self._failed
+            or self._tasks
+            or self.executor.submission_in_flight
+        ):
+            return None
+        try:
+            return plan.replay()
+        except Exception:
+            self._replay_plan = None
+            self._failed = True
+            raise
 
     def run_build(self, build_fn, **kwargs):
         full_graph = kwargs.get("full_graph_mode", False) or kwargs.get("for_cudagraph_capture", False)
+        previous, self._replay_plan = self._replay_plan, None
+        plan = None
+        if full_graph and not self._failed and not self._tasks and not self.executor.submission_in_flight:
+            try:
+                plan = self.replay_factory(build_fn, kwargs, previous) if self.replay_factory else None
+                if plan is not None and plan is previous:
+                    metadata = plan.replay()
+                    self._replay_plan = plan
+                    return metadata
+            except Exception:
+                self._failed = True
+                raise
         with self.build(kwargs["attn_groups"], full_graph):
             metadata = build_fn(**kwargs)
             for resource in metadata.values():
                 resource.device_metadata_executor = self.executor
-            return metadata
+        if plan is not None and plan.metadata is not None:
+            self._replay_plan = plan
+        return metadata
 
     @contextmanager
     def build(self, attn_groups, full_graph: bool):
@@ -283,6 +320,7 @@ class TargetDeviceMetadata:
 
     def reset_after_recovery(self) -> None:
         """Retain persistent buffers/events while retiring failed submissions."""
+        self._replay_plan = None
         self.executor.reset_after_recovery()
         self._tasks = ()
         self._failed = False

@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import math
 import typing
 from collections.abc import Callable, Iterable
 from contextlib import ExitStack, contextmanager
@@ -30,6 +31,7 @@ from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
 )
 from vllm.distributed.utils import get_pp_indices
 from vllm.forward_context import get_forward_context, is_forward_context_available
@@ -78,6 +80,7 @@ from vllm_ascend.ascend_config import (
     EngramOffloadConfig,
     SharedEngramConfig,
     get_ascend_config,
+    get_decode_backend,
     is_deepgemm_mega_moe_requested,
 )
 from vllm_ascend.ascend_forward_context import MoECommType, select_moe_comm_method
@@ -168,6 +171,11 @@ from .engram.parallel import gather_engram_hashes, resolve_dp_shared_memory
 from .engram.shared_pool import checkpoint_identity, rollback_shared_engram
 from .engram_lifecycle import close_engram_on_init_failure
 from .indexer import DeepseekV41Indexer
+from .low_latency import (
+    create_decoder,
+    is_specialized_decode_enabled,
+    is_tp8_vocab_embedding_eligible,
+)
 
 if TYPE_CHECKING:
     from vllm_ascend.ops.triton.dsv41_flashmla_prefill import PrefillPlan
@@ -220,6 +228,7 @@ class DeepseekV41MLP(nn.Module):
         reduce_results: bool = True,
         is_sequence_parallel=False,
         prefix: str = "",
+        tp8_shard=None,
     ) -> None:
         super().__init__()
 
@@ -227,6 +236,8 @@ class DeepseekV41MLP(nn.Module):
         # across the ranks within the tp_group. In this case the weights are
         # replicated and no collective ops are needed.
         # Otherwise we use standard TP with an allreduce at the end.
+        if tp8_shard is not None:
+            intermediate_size = tp8_shard.width * get_tensor_model_parallel_world_size()
         self.gate_up_proj = MergedColumnParallelLinear(
             hidden_size,
             [intermediate_size] * 2,
@@ -244,6 +255,8 @@ class DeepseekV41MLP(nn.Module):
             disable_tp=is_sequence_parallel,
             prefix=f"{prefix}.down_proj",
         )
+        if tp8_shard is not None:
+            tp8_shard.bind_shared(self.gate_up_proj, self.down_proj)
         if swiglu_limit is not None:
             self.act_fn = SiluAndMulWithClamp(swiglu_limit)
         else:
@@ -270,6 +283,7 @@ class DeepseekV41MoE(nn.Module):
         self.tp_rank = get_tensor_model_parallel_rank()
         layer_idx = int(prefix.split(sep=".")[-2])
         self.layer_idx = layer_idx
+        self.is_draft_layer = is_draft_layer
         self.routed_scaling_factor = getattr(config, "routed_scaling_factor", 1.5)
         self.swiglu_limit = getattr(config, "swiglu_limit", None)
 
@@ -293,6 +307,12 @@ class DeepseekV41MoE(nn.Module):
 
         # Keep the configured placement for static snapshots and other MoE backends.
         ascend_config = get_ascend_config()
+        self.tp8_decode_shard = None
+        if (backend := get_decode_backend()) is not None:
+            from .low_latency.moe import TP8MoEShard
+
+            mode = backend.draft_mode if is_draft_layer else backend.target_mode
+            self.tp8_decode_shard = TP8MoEShard.for_rank("padded", self.tp_rank, layer_idx, quant_mode=mode)
         self.enable_eplb = parallel_config.enable_eplb
         self.n_redundant_experts = parallel_config.eplb_config.num_redundant_experts
         if is_draft_layer and is_deepgemm_mega_moe_requested() and ascend_config.eplb_config.mode == "dynamic":
@@ -301,9 +321,13 @@ class DeepseekV41MoE(nn.Module):
             self.n_redundant_experts = 0
         self.n_logical_experts = self.n_routed_experts
         self.n_physical_experts = self.n_logical_experts + self.n_redundant_experts
-        self.n_local_physical_experts = self.n_physical_experts // self.ep_size
+        self.n_local_physical_experts = self.n_physical_experts // (
+            self.ep_size if self.tp8_decode_shard is None else 1
+        )
 
-        self.physical_expert_start = self.ep_rank * self.n_local_physical_experts
+        self.physical_expert_start = (
+            self.ep_rank if self.tp8_decode_shard is None else 0
+        ) * self.n_local_physical_experts
         self.physical_expert_end = self.physical_expert_start + self.n_local_physical_experts
 
         self.is_fusion_moe_shared_experts_enabled = getattr(ascend_config, "mix_placement", False)
@@ -321,6 +345,7 @@ class DeepseekV41MoE(nn.Module):
                 is_sequence_parallel=self.is_sequence_parallel,
                 reduce_results=False,
                 prefix=f"{prefix}.shared_experts",
+                tp8_shard=self.tp8_decode_shard,
             )
 
         self.hash = layer_idx < config.num_hash_layers and not is_draft_layer
@@ -348,13 +373,14 @@ class DeepseekV41MoE(nn.Module):
             self.gate.tid2eid = None
             self.gate.e_score_correction_bias = nn.Parameter(torch.empty(config.n_routed_experts, dtype=torch.float32))
 
+        shard = self.tp8_decode_shard
         self.experts = FusedMoEFactory(
             shared_experts=self.shared_experts,
             gate=self.gate,
             num_experts=config.n_routed_experts,
             top_k=config.num_experts_per_tok,
             hidden_size=config.hidden_size,
-            intermediate_size=config.moe_intermediate_size,
+            intermediate_size=shard.width * self.tp_size if shard else config.moe_intermediate_size,
             renormalize=config.norm_topk_prob,
             quant_config=quant_config,
             prefix=f"{prefix}.experts",
@@ -373,6 +399,17 @@ class DeepseekV41MoE(nn.Module):
             n_shared_experts=config.n_shared_experts if self.is_fusion_moe_shared_experts_enabled else 0,
             hash_indices_table=self.gate.tid2eid,
         )
+        if self.tp8_decode_shard is not None:
+            routed = self.experts.routed_experts
+            resident = not is_draft_layer
+            routed.resident_verify = resident
+            self.tp8_decode_shard.bind_routed(
+                routed,
+                self.n_routed_experts,
+                hashed=self.hash,
+                draft=is_draft_layer and self.shared_experts is not None and self.swiglu_limit is not None,
+                resident=resident,
+            )
 
     def forward_after_mega_mhc(
         self,
@@ -442,6 +479,12 @@ class DeepseekV41MoE(nn.Module):
     ) -> torch.Tensor:
         num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
+        if self.tp8_decode_shard is not None:
+            from .low_latency.moe import forward_tp8_packed_moe
+
+            packed_out = forward_tp8_packed_moe(self, hidden_states, input_ids)
+            if packed_out is not None:
+                return packed_out
         if hidden_states_fp32 is not None and self.needs_fp32_router_input:
             hidden_states_fp32 = hidden_states_fp32.view(-1, hidden_dim)
         else:
@@ -963,12 +1006,19 @@ class DeepseekV41SWAAttention(nn.Module):
         self.compress_ratio = 0
         self.compressor = None
         self.indexer = None
+        # Only bound the RoPE cache length (cache size = table_extent * factor).
+        # YaRN frequencies still use original_max_position_embeddings, and an
+        # extra batch covers positions in a padded final step.
+        table_extent = max_position_embeddings
+        if is_specialized_decode_enabled():
+            limit = vllm_config.model_config.max_model_len + vllm_config.scheduler_config.max_num_batched_tokens
+            table_extent = min(table_extent, math.ceil(limit / config.rope_parameters["factor"]))
         self.rotary_emb = ComplexExpRotaryEmbedding(
             vllm_config=vllm_config,
             layername=f"{prefix}.attn",
             head_size=self.rope_head_dim,
             rotary_dim=self.rope_head_dim,
-            max_position_embeddings=max_position_embeddings,
+            max_position_embeddings=table_extent,
             is_neox_style=False,
             scaling_factor=config.rope_parameters["factor"],
             base=config.compress_rope_theta if use_yarn else config.rope_theta,
@@ -1185,7 +1235,9 @@ class DecoderMHCState:
 
 
 def prepare_mega_gate_image_mask(input_ids: torch.Tensor | None, config) -> torch.Tensor | None:
-    if input_ids is None or not getattr(config, "vision_n_layers", 0) or not is_deepgemm_mega_moe_requested():
+    if input_ids is None or not getattr(config, "vision_n_layers", 0):
+        return None
+    if not (is_deepgemm_mega_moe_requested() or is_specialized_decode_enabled()):
         return None
     base = getattr(config, "image_sentinel_base_id", DEEPSEEK_V4_IMAGE_SENTINEL_BASE_ID)
     return deepseek_v4_image_token_mask(input_ids.reshape(-1), base)
@@ -1530,13 +1582,16 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         self.topk_indices_buffer = topk_indices_buffer
 
         if get_pp_group().is_first_rank:
+            self.tp8_target_embedding = is_tp8_vocab_embedding_eligible(config, vllm_config.parallel_config)
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,
                 quant_config=quant_config,
                 prefix=f"{prefix}.embed_tokens",
+                disable_tp=self.tp8_target_embedding,
             )
         else:
+            self.tp8_target_embedding = False
             self.embed_tokens = PPMissingLayer()
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers,
@@ -1608,6 +1663,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         for layer in self.layers:
             if isinstance(layer, DeepseekV41DecoderLayer):
                 layer.self_attn.shared_state = self.shared_attention_state
+        self._specialized_decoder = create_decoder(self, draft=False)
         self.pp_cache_transport = make_pp_cache_transport(
             vllm_config, config, prefix, self.start_layer, self.end_layer, self.shared_attention_state, topology
         )
@@ -2505,6 +2561,21 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         engram_mask_ready_event=None,
     ):
         use_sequence_parallel = getattr(self, "use_sequence_parallel", False)
+        if not torch.compiler.is_compiling() and (decoder := getattr(self, "_specialized_decoder", None)) is not None:
+            specialized = decoder.try_forward(
+                input_ids,
+                positions,
+                intermediate_tensors,
+                inputs_embeds=inputs_embeds,
+                engram_lookups=engram_lookups,
+                engram_pending=engram_pending,
+                lookback_token_ids=lookback_token_ids,
+                use_sequence_parallel=use_sequence_parallel,
+            )
+            if specialized is not None:
+                return specialized
+            if decoder.resident is not None:
+                engram_lookups = decoder.resident.expand_lookups(engram_lookups)
         pp_group = get_pp_group()
         full_num_tokens = positions.shape[0]
         if pp_group.is_first_rank:
@@ -2718,6 +2789,8 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
 
     def process_weights_after_loading(self) -> None:
         self.model.process_weights_after_loading()
+        if (decoder := self.model._specialized_decoder) is not None:
+            decoder.install_resident(get_tp_group())
 
     def is_unused_checkpoint_weight(self, name: str) -> bool:
         return self.filter_unused_checkpoint_weights and any(
@@ -2816,6 +2889,10 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
         """V2 runner states read token_lookback_depth and drive engram inputs."""
         from vllm_ascend.models.deepseek_v41.engram.model_state import EngramModelState
 
+        if is_specialized_decode_enabled():
+            from .low_latency.model_state import DeepseekV41SpecializedDecodeModelState
+
+            return DeepseekV41SpecializedDecodeModelState
         return EngramModelState
 
     @property
@@ -2882,6 +2959,8 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        if (decoder := self.model._specialized_decoder) is not None:
+            weights = decoder.resident_weights(weights)
         if not self.model.has_engram:
             return self._load_model_weights((name, tensor) for name, tensor in weights if ".engram." not in name)
         try:

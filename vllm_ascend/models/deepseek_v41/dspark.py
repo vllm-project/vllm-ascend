@@ -58,6 +58,7 @@ from vllm_ascend.models.deepseek_v41.model import (
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
 from vllm_ascend.utils import normalize_deepseek_v41_config
 
+from .low_latency import create_decoder, is_tp8_vocab_embedding_eligible
 from .model import DeepseekV41MixtureOfExperts, DeepseekV41MoE
 
 
@@ -174,12 +175,14 @@ class DeepseekV41DSparkModel(torch.nn.Module):
         self.target_layer_ids = list(config.dspark_target_layer_ids)
         self.num_dspark_layers = _get_dspark_num_mtp_layers(config)
         self.mtp_start_layer_idx = config.num_hidden_layers
+        self.tp8_draft_embedding = is_tp8_vocab_embedding_eligible(config, vllm_config.parallel_config)
 
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,
             quant_config=vllm_config.quant_config,
             prefix=maybe_prefix(prefix, "embed_tokens"),
+            disable_tp=self.tp8_draft_embedding,
         )
         self.layers = torch.nn.ModuleDict(
             {
@@ -257,6 +260,7 @@ class DeepseekV41DSparkModel(torch.nn.Module):
         last_layer = self.layers[str(last_layer_idx)]
         last_layer.norm = self.norm
         last_layer.markov_head = self.markov_head
+        self._specialized_decoder = create_decoder(self, draft=True)
 
     def _store_standard_swa_kv(self, shared_kv, slot_mapping, attn=None):
         """Store materialized context KV rows in a non-native SWA cache.
@@ -293,6 +297,19 @@ class DeepseekV41DSparkModel(torch.nn.Module):
         scatter_cache_sk(cache.kv_cache, slot_mapping, values)
 
     def forward(self, input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+        if not torch.compiler.is_compiling() and (decoder := getattr(self, "_specialized_decoder", None)) is not None:
+            context = get_forward_context() if is_forward_context_available() else None
+            if context is not None and positions.shape[0] == decoder.shape.draft_rows:
+                previous = context.skip_compiled
+                context.skip_compiled = True
+                try:
+                    specialized = decoder.try_forward(input_ids, positions)
+                finally:
+                    context.skip_compiled = previous
+            else:
+                specialized = decoder.try_forward(input_ids, positions)
+            if specialized is not None:
+                return specialized
         hidden_states = self.embed_tokens(input_ids)
         full_num_tokens = positions.shape[0]
         if self.use_sequence_parallel_moe:

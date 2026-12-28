@@ -8,12 +8,15 @@
 
 import torch
 from torch import nn
-from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.distributed import get_tensor_model_parallel_world_size, tensor_model_parallel_all_gather
+from vllm.model_executor.layers.linear import ColumnParallelLinear, ReplicatedLinear
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.engram_gate import fused_engram_gate
 from vllm_ascend.ops.triton.engram_gate_a3 import fused_engram_gate_a3
 
+from ..low_latency import is_specialized_decode_enabled
+from ..low_latency.shape import supports_engram_projection
 from .common import engram_gate
 
 
@@ -45,18 +48,27 @@ def _fake_hbm_engram_gate(hidden, kv, weight, blocked, eps):
 class AscendEngram(nn.Module):
     """Consume rows prepared by the v1 runner in the checkpoint residual basis."""
 
+    _tp8_wkv = False
+
     def __init__(self, config, quant_config, prefix: str) -> None:
         super().__init__()
         self.dim = config.hidden_size
         self.hc_mult = config.hc_mult
         self.eps = config.rms_norm_eps
-        self.wkv = ReplicatedLinear(
-            (config.engram_max_ngram_size - 1) * config.engram_n_heads * config.engram_head_dim,
+
+        width = (config.engram_max_ngram_size - 1) * config.engram_n_heads * config.engram_head_dim
+        self._tp8_wkv = is_specialized_decode_enabled() and supports_engram_projection(
+            width, self.hc_mult, self.dim, get_tensor_model_parallel_world_size()
+        )
+        projection = ColumnParallelLinear if self._tp8_wkv else ReplicatedLinear
+        self.wkv = projection(
+            width,
             (self.hc_mult + 1) * self.dim,
             bias=False,
             quant_config=quant_config,
             prefix=f"{prefix}.wkv",
             return_bias=False,
+            **({"gather_output": True} if self._tp8_wkv else {}),
         )
         self.q_weight = nn.Parameter(torch.empty(self.hc_mult, self.dim, dtype=torch.bfloat16))
         self.k_weight = nn.Parameter(torch.empty(self.hc_mult, self.dim, dtype=torch.bfloat16))
@@ -78,6 +90,8 @@ class AscendEngram(nn.Module):
     ) -> torch.Tensor:
         if isinstance(rows, tuple):
             kv = self.wkv.quant_method.apply(self.wkv, rows, bias=None)
+            if self._tp8_wkv:
+                kv = tensor_model_parallel_all_gather(kv)
             if hasattr(self, "hbm_gate_weight"):
                 return hbm_engram_gate(hidden_states, kv, self.hbm_gate_weight, token_mask, self.eps)
         else:
