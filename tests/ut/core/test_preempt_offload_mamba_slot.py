@@ -345,3 +345,161 @@ def test_natural_schedule_preemption_restores_correct_slot(monkeypatch, tmp_path
     cpu_ids, gpu_ids, conv, size = _run_restore(seen[0], req_b.num_tokens)
     expected_shift = min(2, (req_b.num_tokens - 1) % size)
     assert (cpu_ids, gpu_ids, conv) == ([103], [50], [(101, 50, expected_shift)])
+
+
+@pytest.mark.parametrize("kind", ["single_str", "list", "none_all", "one_shot_iter"])
+def test_finish_requests_input_variants(monkeypatch, tmp_path, kind):
+    sched = _make_hybrid_sched(monkeypatch, tmp_path, AsyncRecomputeScheduler, k=3)
+    _install_capturing_hook(sched)
+    monkeypatch.setattr(sched, "_connector_finished", lambda req: (False, None))
+
+    r1 = create_request(1, num_tokens=20, block_size=16)
+    r2 = create_request(2, num_tokens=20, block_size=16)
+    sched.add_request(r1)
+    sched.add_request(r2)
+    o1 = sched.schedule()
+    sched.update_from_output(o1, _out([r1, r2], [[1000], [2000]]))
+    sched.update_draft_token_ids(
+        DraftTokenIds([r1.request_id, r2.request_id], [[1001, 1002, 1003], [2001, 2002, 2003]])
+    )
+    o2 = sched.schedule()
+    sched.update_from_output(o2, _out([r1, r2], [[1001, 1009], [2001, 2002, 2009]]))
+    assert sched._last_mamba_accepted_tokens[r1.request_id] == 1
+    assert sched._last_mamba_accepted_tokens[r2.request_id] == 2
+
+    if kind == "single_str":
+        sched.finish_requests(r1.request_id, RequestStatus.FINISHED_ABORTED)
+        assert r1.request_id not in sched._last_mamba_accepted_tokens
+        assert r2.request_id in sched._last_mamba_accepted_tokens
+    elif kind == "list":
+        sched.finish_requests([r1.request_id, r2.request_id], RequestStatus.FINISHED_ABORTED)
+        assert r1.request_id not in sched._last_mamba_accepted_tokens
+        assert r2.request_id not in sched._last_mamba_accepted_tokens
+    elif kind == "none_all":
+        sched.finish_requests(None, RequestStatus.FINISHED_ABORTED)
+        assert not sched._last_mamba_accepted_tokens
+        assert not sched._inflight_spec_draft_counts
+    else:
+        sched.finish_requests(iter([r1.request_id, r2.request_id]), RequestStatus.FINISHED_ABORTED)
+        assert r1.request_id not in sched._last_mamba_accepted_tokens
+        assert r2.request_id not in sched._last_mamba_accepted_tokens
+
+
+def test_mamba_tracking_disabled_without_mamba(monkeypatch, tmp_path):
+    sched = split._make_scheduler(
+        monkeypatch,
+        tmp_path,
+        RecomputeScheduler,
+        has_mamba=False,
+        cache_mode="none",
+        budget=128,
+        role="kv_consumer",
+        speculative_method="mtp",
+        num_speculative_tokens=3,
+    )
+    assert sched._track_mamba_preempt_state is False
+    req = create_request(1, num_tokens=20, block_size=16)
+    sched.add_request(req)
+    o1 = sched.schedule()
+    sched.update_from_output(o1, _out([req], [[1000]]))
+    assert not sched._last_mamba_accepted_tokens
+    assert not sched._inflight_spec_draft_counts
+
+
+@pytest.mark.parametrize(
+    "accepted_arg,inflight_arg,expected_cpu",
+    [
+        (0, None, [101]),
+        (2, None, [103]),
+        (None, 0, [101]),
+        (None, 1, [102]),
+    ],
+)
+def test_real_connector_forwarding_chain(monkeypatch, tmp_path, accepted_arg, inflight_arg, expected_cpu):
+    from vllm_ascend.distributed.kv_transfer.ascend_multi_connector import AscendMultiConnector
+    from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.preempt_offload_connector import (
+        PreemptOffloadConnectorV1,
+    )
+
+    legacy_calls = []
+    partial_sig_calls = []
+
+    class LegacyThreeArgConnector:
+        def update_state_before_preempt(self, request, block_ids, num_computed_tokens):
+            legacy_calls.append((request.request_id, num_computed_tokens))
+            return False
+
+    class PartialOneExtraArgConnector:
+        def update_state_before_preempt(self, request, block_ids, num_computed_tokens, *, mamba_accepted_tokens=None):
+            partial_sig_calls.append((request.request_id, num_computed_tokens, mamba_accepted_tokens))
+            return False
+
+    ps = po._make_ready_mamba_scheduler()
+    created_args = []
+
+    def fake_create_preempt_state(
+        req_id,
+        block_ids_by_group,
+        num_computed_tokens,
+        *,
+        mamba_accepted_tokens=None,
+        num_inflight_spec_tokens=None,
+    ):
+        created_args.append((req_id, num_computed_tokens, mamba_accepted_tokens, num_inflight_spec_tokens))
+        st = ps._preempted_req_states["req-1"]
+        st.num_computed_tokens = num_computed_tokens
+        st.mamba_accepted_tokens = mamba_accepted_tokens
+        st.num_inflight_spec_tokens = num_inflight_spec_tokens
+        return True
+
+    ps._preempted_req_states["req-1"].req_id = "req-1"
+    monkeypatch.setattr(ps, "_create_preempt_state", fake_create_preempt_state)
+    # Remove req-1 briefly so update_state_before_preempt invokes _create_preempt_state
+    saved_st = ps._preempted_req_states.pop("req-1")
+
+    def fake_create_and_store(
+        req_id,
+        block_ids_by_group,
+        num_computed_tokens,
+        *,
+        mamba_accepted_tokens=None,
+        num_inflight_spec_tokens=None,
+    ):
+        ps._preempted_req_states[req_id] = saved_st
+        return fake_create_preempt_state(
+            req_id,
+            block_ids_by_group,
+            num_computed_tokens,
+            mamba_accepted_tokens=mamba_accepted_tokens,
+            num_inflight_spec_tokens=num_inflight_spec_tokens,
+        )
+
+    monkeypatch.setattr(ps, "_create_preempt_state", fake_create_and_store)
+
+    po_conn = PreemptOffloadConnectorV1.__new__(PreemptOffloadConnectorV1)
+    po_conn.scheduler_manager = ps
+
+    multi = AscendMultiConnector.__new__(AscendMultiConnector)
+    multi._connectors = [LegacyThreeArgConnector(), PartialOneExtraArgConnector(), po_conn]
+
+    req = SimpleNamespace(request_id="req-1", num_tokens=22 if inflight_arg == 0 else 23)
+    computed = 21 if inflight_arg == 0 else (22 if inflight_arg == 1 else 22)
+    ok = multi.update_state_before_preempt(
+        req,
+        ([50, 51, 52, 53],),
+        computed,
+        mamba_accepted_tokens=accepted_arg,
+        num_inflight_spec_tokens=inflight_arg,
+    )
+    assert ok is True
+    assert legacy_calls == [("req-1", computed)]
+    assert partial_sig_calls == [("req-1", computed, None)]
+    assert created_args == [("req-1", computed, accepted_arg, inflight_arg)]
+
+    restored = ps._prepare_preempt_load_after_alloc(
+        req,
+        ([50, 51, 52, 53],),
+        num_external_tokens=computed,
+    )
+    assert restored is True
+    assert ps._preempted_req_states["req-1"].load_transfer_meta.cpu_block_ids == expected_cpu
