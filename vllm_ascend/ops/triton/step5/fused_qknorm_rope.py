@@ -263,7 +263,6 @@ def fused_qknorm_rope(
     eps: float = EPS,
     norm_weight_bias: float = NORM_WEIGHT_BIAS,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    positions = positions.clamp(max=cos.shape[0] - 1)
     return torch.ops.vllm.ascend_step5_fused_qknorm_rope(
         qkv,
         q_weight,

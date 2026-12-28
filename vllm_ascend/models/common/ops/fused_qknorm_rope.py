@@ -10,11 +10,7 @@ from vllm.triton_utils import HAS_TRITON
 
 # Initialize the ops package before device_op imports its Triton submodules.
 from vllm_ascend.ops.layernorm import AscendRMSNorm
-from vllm_ascend.ops.rotary_embedding import (
-    AscendRotaryEmbedding,
-    AscendYaRNRotaryEmbedding,
-    clamp_rope_positions,
-)
+from vllm_ascend.ops.rotary_embedding import AscendRotaryEmbedding, AscendYaRNRotaryEmbedding
 
 # isort: split
 from vllm_ascend.ascend_config import get_ascend_config
@@ -124,7 +120,6 @@ def maybe_fused_qknorm_rope(
     if not _is_contiguous_on_device(cache, state.device):
         return None
 
-    positions = clamp_rope_positions(positions, cache.shape[0])
     return DeviceOperator.split_qkv_rmsnorm_rope(
         input=qkv,
         q_weight=q_norm.weight,

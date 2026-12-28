@@ -9,6 +9,8 @@ import torch_npu
 from vllm.config import VllmConfig
 from vllm.platforms import current_platform
 
+from vllm_ascend.ops.rope_cache import rope_cache_extra_rows
+
 
 
 class RopeGlobalState:
@@ -111,8 +113,6 @@ def get_cos_and_sin_dsa(
     draft_index: int | None = None,
     layer_names: str | Iterable[str] | None = None,
 ):
-    from vllm_ascend.ops.rotary_embedding import clamp_rope_positions
-
     if isinstance(positions, torch.Tensor):
         pos_map = {"default": positions}
     else:
@@ -138,7 +138,6 @@ def get_cos_and_sin_dsa(
         if config_key not in _ROPE_STATE.full_rope_cache:
             continue
         full_rope_cos, full_rope_sin = _ROPE_STATE.full_rope_cache[config_key]
-        table_rows = full_rope_cos.shape[0]
 
         batch_result[config_key] = {}
 
@@ -156,7 +155,6 @@ def get_cos_and_sin_dsa(
                 if group_buffers is None:
                     continue
 
-                pos_tensor = clamp_rope_positions(pos_tensor, table_rows)
                 buf_cos, buf_sin = group_buffers
                 num_tokens = pos_tensor.size(0)
 
@@ -187,7 +185,6 @@ def get_cos_and_sin_dsa(
                         buf_sin[draft_index - 1][:num_tokens],
                     )
             else:
-                pos_tensor = clamp_rope_positions(pos_tensor, table_rows)
                 curr_cos = full_rope_cos[pos_tensor]
                 curr_sin = full_rope_sin[pos_tensor]
                 batch_result[config_key][group_name] = (curr_cos, curr_sin)
@@ -270,19 +267,21 @@ class ComplexExpRotaryEmbedding(nn.Module):
         for grp in rope_groups:
             _ROPE_STATE.registry_summary[config_key].add(grp)
 
+        inv_freq = self.precompute_freqs_cis(
+            rotary_dim,
+            max_position_embeddings,
+            original_seq_len,
+            base,
+            scaling_factor,
+            beta_fast,
+            beta_slow,
+            apply_yarn_scaling=apply_yarn_scaling,
+        )
+        native_rows = math.ceil(max_position_embeddings * scaling_factor)
+        cache_rows = native_rows + rope_cache_extra_rows(vllm_config)
         if config_key not in _ROPE_STATE.full_rope_cache:
-            inv_freq = self.precompute_freqs_cis(
-                rotary_dim,
-                max_position_embeddings,
-                original_seq_len,
-                base,
-                scaling_factor,
-                beta_fast,
-                beta_slow,
-                apply_yarn_scaling=apply_yarn_scaling,
-            )
             t = torch.arange(
-                max_position_embeddings * scaling_factor,
+                cache_rows,
                 device=current_platform.device_type,
                 dtype=torch.float32,
             )

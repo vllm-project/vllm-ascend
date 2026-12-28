@@ -26,6 +26,7 @@ from vllm.forward_context import is_forward_context_available
 from vllm.logger import logger
 from vllm.model_executor.layers.rotary_embedding import (
     DeepseekScalingRotaryEmbedding,
+    DeepseekV4ScalingRotaryEmbedding,
     Gemma4RotaryEmbedding,
     MRotaryEmbedding,
     RotaryEmbedding,
@@ -43,6 +44,8 @@ if HAS_TRITON:
     from vllm.model_executor.layers.rotary_embedding.mrope import triton_mrope
 
     from vllm_ascend.ops.triton.rope import rope_forward_triton
+
+from vllm_ascend.ops.rope_cache import rope_cache_extra_rows
 
 # Currently, rope ops used on npu requires detached cos && sin as inputs.
 # However, RotaryEmbedding in vllm use cos_sin_cache as a whole variable.
@@ -63,19 +66,6 @@ _cos: torch.Tensor = None
 _sin: torch.Tensor = None
 _cos_slice: torch.Tensor = None
 _sin_slice: torch.Tensor = None
-
-
-def clamp_rope_positions(positions: torch.Tensor, table_rows: int) -> torch.Tensor:
-    """Keep a verification-only tail row inside the model's declared table.
-
-    Tail verification rows are never delivered. Using the last declared RoPE
-    row keeps the declared positional limit (and its scaling frequencies)
-    authoritative while still allowing attention metadata to use the real
-    sequence position for causal ordering and KV addressing.
-    """
-    if table_rows <= 0:
-        return positions
-    return positions.clamp(max=table_rows - 1)
 
 
 def set_cos_and_sin(vllm_config, max_num_reqs, decode_token_per_req, dtype, device):
@@ -133,7 +123,6 @@ def get_cos_and_sin_mla(positions, use_cache=False, *, use_rope=True):
         # gather from the strided per-half views would make aclnnIndex
         # materialize the whole cache table on every lookup; the flat base is
         # contiguous, so this is a plain row copy.
-        positions = clamp_rope_positions(positions, _cos_sin_flat.shape[0] // 2)
         even_positions = positions * 2
         cos = _cos_sin_flat[even_positions]
         sin = _cos_sin_flat[even_positions + 1]
@@ -141,7 +130,6 @@ def get_cos_and_sin_mla(positions, use_cache=False, *, use_rope=True):
         # Contiguous registration (AscendDeepseekScalingRotaryEmbedding):
         # the per-half tables are already contiguous, so indexing them
         # directly is a plain row gather with no materialization.
-        positions = clamp_rope_positions(positions, _cos_cache.shape[0])
         cos = _cos_cache[positions]
         sin = _sin_cache[positions]
     cos = cos.unsqueeze(1).unsqueeze(2)
@@ -182,8 +170,6 @@ def try_gather_mla_rope_into(positions: torch.Tensor, cos: torch.Tensor, sin: to
         or cos_table.shape[1:] != (cos.shape[-1],)
     ):
         return False
-    table_rows = cos_table.shape[0] if flat is None else cos_table.shape[0] // 2
-    positions = clamp_rope_positions(positions, table_rows)
     cos_rows = positions if flat is None else positions * 2
     sin_rows = positions if flat is None else cos_rows + 1
     torch.index_select(cos_table, 0, cos_rows, out=cos.flatten(1))
@@ -265,7 +251,6 @@ def update_cos_sin(positions):
     if _cos_sin_cache is None or _cos is None or _sin is None:
         return
 
-    positions = clamp_rope_positions(positions, _cos_sin_cache.shape[0])
     num_tokens = positions.size(0)
     _cos[:, :num_tokens] = (
         _cos_sin_cache.index_select(0, positions).view(num_tokens, 2, -1).repeat(1, 1, 2).chunk(2, dim=-2)[0]
@@ -292,7 +277,6 @@ def rope_forward_oot(
     offsets: torch.Tensor | None = None,
     out_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    positions = clamp_rope_positions(positions, cos_sin_cache.shape[0])
     if out_dtype == torch.float8_e4m3fn and key is None:
         raise ValueError("float8_e4m3fn RoPE output requires a key tensor")
     query_shape, key_shape = query.shape, key.shape
@@ -357,7 +341,9 @@ class AscendRotaryEmbedding(RotaryEmbedding):
         dtype: torch.dtype,
         init_cache: bool = True,
     ) -> None:
-        super().__init__(head_size, rotary_dim, max_position_embeddings, base, is_neox_style, dtype, init_cache)
+        cache_rows = max_position_embeddings + rope_cache_extra_rows() if init_cache else max_position_embeddings
+        super().__init__(head_size, rotary_dim, cache_rows, base, is_neox_style, dtype, init_cache)
+        self.max_position_embeddings = max_position_embeddings
         vllm_config = get_current_vllm_config()
         self.use_mtp = vllm_config.speculative_config and vllm_config.speculative_config.method == "mtp"
         _record_cos_sin_cache(self.cos_sin_cache)
@@ -372,7 +358,6 @@ class AscendRotaryEmbedding(RotaryEmbedding):
         is_neox_style_override: bool | None = None,
         out_dtype: torch.dtype | None = None,
     ):
-        positions = clamp_rope_positions(positions, self.cos_sin_cache.shape[0])
         is_neox_style = self.is_neox_style
         if is_neox_style_override is not None:
             is_neox_style = is_neox_style_override
@@ -446,12 +431,22 @@ class AscendYaRNRotaryEmbedding(YaRNScalingRotaryEmbedding):
             "attention_factor": attention_factor,
             "truncate": truncate,
         }
+        self._ascend_cache_rows = math.ceil(max_position_embeddings * scaling_factor) + rope_cache_extra_rows()
         super().__init__(
             head_size, rotary_dim, max_position_embeddings, base, is_neox_style, scaling_factor, dtype, **extra_kwargs
         )
         vllm_config = get_current_vllm_config()
         self.use_mtp = vllm_config.speculative_config and vllm_config.speculative_config.method == "mtp"
         _record_cos_sin_cache(self.cos_sin_cache)
+
+    def _compute_cos_sin_cache(self):
+        inv_freq = self._compute_inv_freq(self.scaling_factor)
+        rows = getattr(self, "_ascend_cache_rows", None)
+        if rows is None:
+            rows = self.max_position_embeddings * self.scaling_factor
+        t = torch.arange(rows, dtype=torch.float32)
+        freqs = torch.einsum("i,j -> ij", t, inv_freq)
+        return torch.cat((freqs.cos() * self.mscale, freqs.sin() * self.mscale), dim=-1)
 
     def forward_oot(
         self,
@@ -492,7 +487,9 @@ class AscendGemma4RotaryEmbedding(Gemma4RotaryEmbedding):
         is_neox_style: bool,
         dtype: torch.dtype,
     ) -> None:
-        super().__init__(head_size, rotary_dim, max_position_embeddings, base, is_neox_style, dtype)
+        cache_rows = max_position_embeddings + rope_cache_extra_rows()
+        super().__init__(head_size, rotary_dim, cache_rows, base, is_neox_style, dtype)
+        self.max_position_embeddings = max_position_embeddings
         vllm_config = get_current_vllm_config()
         self.use_mtp = vllm_config.speculative_config and vllm_config.speculative_config.method == "mtp"
         _record_cos_sin_cache(self.cos_sin_cache)
@@ -657,7 +654,8 @@ class AscendDeepseekScalingRotaryEmbedding(DeepseekScalingRotaryEmbedding):
         inv_freq = freq_inter * (1 - inv_freq_mask) + freq_extra * inv_freq_mask
         self.register_buffer("inv_freq", inv_freq, persistent=False)
 
-        t = torch.arange(max_seq_len, device=device, dtype=torch.float32)
+        cache_rows = max_seq_len + rope_cache_extra_rows()
+        t = torch.arange(cache_rows, device=device, dtype=torch.float32)
 
         freqs = torch.outer(t, inv_freq)
         cos_cached = torch.cat([freqs, freqs], dim=-1).cos() * self.mscale
@@ -674,7 +672,6 @@ class AscendDeepseekScalingRotaryEmbedding(DeepseekScalingRotaryEmbedding):
     def forward(
         self, positions: torch.Tensor, query: torch.Tensor, key: torch.Tensor, offsets: torch.Tensor | None = None
     ):
-        positions = clamp_rope_positions(positions, self.cos_sin_cache.shape[0])
         if len(key.shape) == 2:
             key = key[:, None, :]
         # Note: we implement the non neox_style method with shuffle the last dim and neox style
@@ -692,9 +689,36 @@ class AscendDeepseekScalingRotaryEmbedding(DeepseekScalingRotaryEmbedding):
         return q_pe, k_pe
 
 
+class AscendDeepseekV4ScalingRotaryEmbedding(DeepseekV4ScalingRotaryEmbedding):
+    """DeepSeek-V4 fp32 RoPE cache grown with its exact inertias."""
+
+    def _compute_cos_sin_cache(self):
+        inv_freq = self._compute_inv_freq(self.scaling_factor)
+        native_rows = math.ceil(self.max_position_embeddings * self.scaling_factor)
+        rows = native_rows + rope_cache_extra_rows()
+        t = torch.arange(rows, device=inv_freq.device, dtype=torch.float32)
+        freqs = torch.einsum("i,j -> ij", t, inv_freq)
+        return torch.cat((freqs.cos() * self.mscale, freqs.sin() * self.mscale), dim=-1)
+
+
 class AscendMRotaryEmbedding(MRotaryEmbedding):
     # Empirical safety threshold for large Triton grids on Ascend NPU
     _ASCEND_TRITON_GRID_LIMIT = 65535
+
+    def _compute_cos_sin_cache(self):
+        scaling_factor = getattr(self, "scaling_factor", None)
+        if scaling_factor is None:
+            inv_freq = self._compute_inv_freq(self.base)
+            mscale = 1.0
+            current_rows = self.max_position_embeddings
+        else:
+            inv_freq = self._compute_inv_freq(scaling_factor)
+            mscale = self.mscale
+            current_rows = math.ceil(self.max_position_embeddings * scaling_factor)
+        rows = current_rows + rope_cache_extra_rows()
+        t = torch.arange(rows, dtype=torch.float32)
+        freqs = torch.einsum("i,j -> ij", t, inv_freq)
+        return torch.cat((freqs.cos() * mscale, freqs.sin() * mscale), dim=-1)
 
     def forward_triton(
         self,
@@ -710,8 +734,7 @@ class AscendMRotaryEmbedding(MRotaryEmbedding):
         self.cos = None
         self.sin = None
         if self.cos is None and self.sin is None:
-            safe_positions = clamp_rope_positions(positions, self.cos_sin_cache.shape[0])
-            cos_sin = self.cos_sin_cache[safe_positions]  # type: ignore
+            cos_sin = self.cos_sin_cache[positions]  # type: ignore
             cos, sin = cos_sin.chunk(2, dim=-1)
             self.cos = cos.contiguous()
             self.sin = sin.contiguous()
@@ -745,7 +768,6 @@ class AscendMRotaryEmbedding(MRotaryEmbedding):
         query: torch.Tensor,
         key: torch.Tensor | None = None,
     ):
-        positions = clamp_rope_positions(positions, self.cos_sin_cache.shape[0])
         if positions.ndim == 1 and key is None:
             # DFlash rotates fused context keys through the query argument.
             # For text positions M-RoPE equals RoPE; avoid a dummy key tensor.
