@@ -3,5 +3,5 @@ entries:
   - category: feature
     text: >-
       Added LoRA support for GLM-5.3-Flash text attention and MLP projections.
-      Indexer projections, input embeddings and absorbed KV-B remain unsupported.
+      KDA convolutions, indexer projections, input embeddings and absorbed KV-B remain unsupported.
     model: glm5.3-flash

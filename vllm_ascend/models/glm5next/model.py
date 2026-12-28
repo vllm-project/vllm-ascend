@@ -975,8 +975,10 @@ class Glm5NextForCausalLM(
         "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"],
     }
     embedding_modules = {"lm_head": "output_embeddings"}
-    # KPool reads packed key weights directly and shards query rows independently.
-    excluded_lora_module_suffixes = frozenset({"wq_b", "wk_weights_proj"})
+    # HF nests the forget-gate projections, while KDA exposes them directly.
+    hf_to_vllm_mapper = WeightsMapper(orig_to_new_substr={".forget_gate.": "."})
+    # KDA reads prepacked convolution weights. KPool also bypasses the standard LoRA path.
+    excluded_lora_module_suffixes = frozenset({"conv1d", "wq_b", "wk_weights_proj"})
 
     supports_replayssm: ClassVar[Literal[True]] = True
 
@@ -1105,16 +1107,13 @@ class Glm5NextForConditionalGeneration(Glm4vForConditionalGeneration, HasInnerSt
     has_inner_state: ClassVar[Literal[True]] = True
     is_hybrid: ClassVar[Literal[True]] = True
 
-    hf_to_vllm_mapper = WeightsMapper(
+    hf_to_vllm_mapper = Glm5NextForCausalLM.hf_to_vllm_mapper | WeightsMapper(
         orig_to_new_prefix={
             "lm_head.": "language_model.lm_head.",
             "model.language_model.": "language_model.model.",
             "model.visual.": "visual.",
         },
-        # ModelSlim W8A8 checkpoints group the KDA forget-gate tensors under
-        # ``forget_gate``; the runtime KDA module keeps those parameters flat.
         orig_to_new_substr={
-            ".forget_gate.": ".",
             ".attn_hc.fn": ".hc_attn_fn",
             ".attn_hc.base": ".hc_attn_base",
             ".attn_hc.scale": ".hc_attn_scale",
