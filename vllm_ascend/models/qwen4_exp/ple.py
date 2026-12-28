@@ -27,6 +27,7 @@ import torch.nn.functional as F
 import torch_npu
 from vllm.distributed import get_pcp_group, get_pp_group
 from vllm.logger import logger
+from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointExporter
 from vllm.models.qwen4_exp.amd.ple_layer import Qwen4ExpPLELayer
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.short_conv_attn import (
@@ -354,8 +355,8 @@ def _wrap_ple_short_conv(original: Callable[..., Any]) -> Callable[..., Any]:
                 cu_seqlens = layer_attn_metadata.non_spec_query_start_loc
                 if cu_seqlens is None:
                     raise ValueError("non_spec_query_start_loc is required for PLE checkpoints")
-            # Upstream main can export inside its dispatcher, which expects DS
-            # state. Ascend dispatches with SD state and exports the DS view below.
+            # Export once, after Ascend dispatch. The Ascend exporter converts
+            # the SD window to the channel-first view expected by vLLM.
             dispatch_metadata = (
                 layer_attn_metadata if checkpoint is None else replace(layer_attn_metadata, checkpoint=None)
             )
@@ -377,7 +378,7 @@ def _wrap_ple_short_conv(original: Callable[..., Any]) -> Callable[..., Any]:
                 self._checkpoint_exporter.export(
                     checkpoint,
                     raw_qkv=inputs,
-                    conv_state=conv_state[:, : self.conv_state_len, :].transpose(-1, -2),
+                    conv_state=conv_state[:, : self.conv_state_len, :],
                     cu_seqlens=cu_seqlens,
                     token_indices=layer_attn_metadata.non_spec_token_indx,
                 )

@@ -62,13 +62,13 @@ def test_checkpoint_normalizes_inputs_preserving_write_buffer(monkeypatch):
     assert actual[1] is expected[1]
 
 
-@pytest.mark.parametrize("creates_checkpoint", [False, True])
-def test_checkpoint_export_uses_metadata_and_cache_dtype(monkeypatch, creates_checkpoint):
+@pytest.mark.parametrize("creates_checkpoint,rejected_host_plan", [(False, False), (True, False), (True, True)])
+def test_checkpoint_export_uses_metadata_and_cache_dtype(monkeypatch, creates_checkpoint, rejected_host_plan):
     initial = torch.zeros(1, 2, 8, 4)
     final = torch.zeros(1, 2, 4, 8)
     output = torch.empty(1)
     workspace = torch.empty_like(final)
-    checkpoint = SimpleNamespace(checkpoint_offsets=torch.tensor([64])) if creates_checkpoint else None
+    checkpoint = SimpleNamespace(checkpoint_offsets=torch.tensor([64]), offsets=[64]) if creates_checkpoint else None
     metadata = SimpleNamespace(
         checkpoint=checkpoint,
         prefill_query_start_loc=torch.tensor([0, 128]),
@@ -78,12 +78,21 @@ def test_checkpoint_export_uses_metadata_and_cache_dtype(monkeypatch, creates_ch
         _ascend_checkpoint_workspace=workspace,
         kv_cache=(torch.empty(2, 3, 4), torch.empty(2, 2, 8, 4, dtype=torch.bfloat16)),
         _checkpoint_exporter=SimpleNamespace(export=Mock()),
+        use_fused_checkpoint_prefill=rejected_host_plan,
     )
     backend = Mock(return_value=(output, final))
     monkeypatch.setattr(gdn_checkpoint, "chunk_gated_delta_rule_checkpoint", backend)
     raw = torch.empty(128, 4)
+    q = torch.empty(1)
+    if rejected_host_plan:
+        q = SimpleNamespace(device=SimpleNamespace(type="npu"), dtype=torch.bfloat16)
+        profile = SimpleNamespace(
+            device_adaptor_family=gdn_checkpoint.DeviceAdaptorFamily.STANDARD,
+            supports=lambda _: True,
+        )
+        monkeypatch.setattr(gdn_checkpoint, "get_current_hardware_profile", lambda: profile)
     result, state = gdn_checkpoint.run_gdn_checkpoint_prefill(
-        layer, metadata, raw, *(torch.empty(1) for _ in range(5)), initial
+        layer, metadata, raw, q, *(torch.empty(1) for _ in range(4)), initial
     )
     assert result is output
     torch.testing.assert_close(state, final.transpose(-1, -2))

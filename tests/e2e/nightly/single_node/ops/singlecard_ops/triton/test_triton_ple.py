@@ -10,7 +10,7 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 from vllm.config.compilation import CUDAGraphMode
-from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointExporter
+from vllm.models.qwen4_exp.amd import ple_layer
 from vllm.models.qwen4_exp.common.ops.ple import ple_conv as upstream_ple_conv
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
@@ -51,8 +51,6 @@ def test_output_accuracy_uses_mixed_tolerance(dtype, max_abs_limit):
 
 
 def test_model_dispatch_uses_ascend_kernels(monkeypatch):
-    from vllm.models.qwen4_exp.amd import ple_layer
-
     patch_upstream_ple_short_conv()
     assert ple_layer.ple_conv is _ple_conv_ascend
     calls = []
@@ -109,7 +107,7 @@ def test_internal_checkpoint_matches_prefill_resume(monkeypatch):
     layer.prefix = "ple"
     layer.short_conv_dilation = 3
     layer.conv_state_len = 9
-    layer._checkpoint_exporter = MambaPrefillCheckpointExporter(state_len=layer.conv_state_len)
+    layer._checkpoint_exporter = ple_layer.MambaPrefillCheckpointExporter(state_len=layer.conv_state_len)
     layer.num_spec_tokens = 3
     channels = 8192  # Qwen4-35B-A3B: four residual streams of width 2048.
     layer.hc_hidden_size = channels

@@ -5,8 +5,6 @@
 from dataclasses import dataclass
 from functools import lru_cache
 
-from functools import lru_cache
-
 import torch
 from vllm.logger import logger
 
@@ -219,6 +217,18 @@ def _run_fla_prefill(inputs, initial_state, chunk, checkpoint, states, cache_dty
     return torch.cat(parts, dim=1), final
 
 
+def _export_checkpoint(layer, metadata, raw_qkv, state):
+    # The exporter accepts channel-first state and honors the padded page strides.
+    layer._checkpoint_exporter.export(
+        metadata.checkpoint,
+        raw_qkv=raw_qkv,
+        conv_state=layer.kv_cache[0].transpose(-1, -2),
+        recurrent_checkpoint=state,
+        recurrent_state=layer.kv_cache[1],
+        cu_seqlens=metadata.prefill_query_start_loc,
+    )
+
+
 def run_gdn_checkpoint_prefill(layer, metadata, raw_qkv, q, k, v, g, beta, initial_state):
     checkpoint = metadata.checkpoint
     cu_seqlens = metadata.prefill_query_start_loc
@@ -227,7 +237,10 @@ def run_gdn_checkpoint_prefill(layer, metadata, raw_qkv, q, k, v, g, beta, initi
     profile = get_current_hardware_profile()
     fused_fwd = None
     if (
-        q.device.type == "npu"
+        # For the single-active Qwen4 path, a rejected host plan must use
+        # the general Triton recurrence without an extra native split.
+        not getattr(layer, "use_fused_checkpoint_prefill", False)
+        and q.device.type == "npu"
         and q.dtype == torch.bfloat16
         and profile.device_adaptor_family == DeviceAdaptorFamily.STANDARD
         and profile.supports(HardwareCapability.FLA_GDN_PREFILL)
@@ -257,16 +270,7 @@ def run_gdn_checkpoint_prefill(layer, metadata, raw_qkv, q, k, v, g, beta, initi
         )
         final_state = final_state.transpose(-1, -2).contiguous()
     if checkpoint is not None:
-        # Ascend's conv state is [page, history, channel]; the shared exporter
-        # accepts [page, channel, history]. Preserve its padded page strides.
-        layer._checkpoint_exporter.export(
-            checkpoint,
-            raw_qkv=raw_qkv,
-            conv_state=layer.kv_cache[0].transpose(-1, -2),
-            recurrent_checkpoint=states,
-            recurrent_state=layer.kv_cache[1],
-            cu_seqlens=cu_seqlens,
-        )
+        _export_checkpoint(layer, metadata, raw_qkv, states)
     return output, final_state
 
 
@@ -288,7 +292,6 @@ def _fused_segment(length: int) -> _FusedSegment:
 def run_fused_checkpoint_prefill(layer, metadata, raw_qkv, inputs, initial_state, fla):
     """Run the same native recurrence on both sides of the cache boundary."""
     cut = metadata.non_spec_prefill_metadata.chunk.checkpoint_plan.cut
-    starts = metadata.prefill_query_start_loc
     scale = inputs[1].shape[-1] ** -0.5
     # Preserve the baseline's BNSD kernel selection across token slices.
     head_first = all(t.transpose(1, 2).is_contiguous() for t in inputs[:3])
@@ -312,13 +315,6 @@ def run_fused_checkpoint_prefill(layer, metadata, raw_qkv, inputs, initial_state
     # The suffix and a later cache hit must start from exactly the same
     # cache-precision [request, head, value, key] state.
     state = state.to(layer.kv_cache[1].dtype).contiguous()
-    layer._checkpoint_exporter.export(
-        metadata.checkpoint,
-        raw_qkv=raw_qkv,
-        conv_state=layer.kv_cache[0].transpose(-1, -2),
-        recurrent_checkpoint=state,
-        recurrent_state=layer.kv_cache[1],
-        cu_seqlens=starts,
-    )
+    _export_checkpoint(layer, metadata, raw_qkv, state)
     suffix, final = run(cut, inputs[0].shape[1], state)
     return torch.cat((prefix, suffix), dim=1), final

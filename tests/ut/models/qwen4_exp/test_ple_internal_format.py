@@ -433,11 +433,12 @@ def test_ple_wrap_exports_history_with_non_spec_token_map(monkeypatch: pytest.Mo
     monkeypatch.setattr(ple, "_get_allow_internal_format", lambda: True)
     monkeypatch.setattr(ple, "_set_allow_internal_format", lambda _enabled: None)
     monkeypatch.setattr(ple, "wait_for_kv_layer_from_connector", Mock())
-    exporter = Mock()
+    export = Mock()
+    monkeypatch.setattr(ple.MambaPrefillCheckpointExporter, "export", export)
     state = torch.randn(3, 14, 4)
     cache = state.transpose(-1, -2) if dim_first else state
     layer = _make_ple_layer(cache, Mock())
-    layer._checkpoint_exporter = exporter
+    layer._checkpoint_exporter = ple._AscendPLECheckpointExporter(state_len=layer.conv_state_len)
     metadata = _DummyPLEMetadata()
     metadata.checkpoint = object()
     metadata.non_spec_query_start_loc = torch.tensor([0, 1, 12])
@@ -448,10 +449,10 @@ def test_ple_wrap_exports_history_with_non_spec_token_map(monkeypatch: pytest.Mo
 
     ple._wrap_ple_short_conv(Mock())(layer, inputs, torch.zeros_like(inputs), None)
 
-    args, kwargs = exporter.export.call_args
+    args, kwargs = export.call_args
     assert args == (metadata.checkpoint,)
     assert layer._short_conv_dilated_dispatch.call_args.kwargs["metadata"].checkpoint is None
-    exporter.export.assert_called_once()
+    export.assert_called_once()
     assert kwargs["raw_qkv"] is inputs
     assert kwargs["cu_seqlens"] is metadata.non_spec_query_start_loc
     assert kwargs["token_indices"] is metadata.non_spec_token_indx
