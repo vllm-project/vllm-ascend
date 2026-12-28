@@ -1,0 +1,7 @@
+pr: 28972
+entries:
+  - category: performance
+    text: >-
+      EPLB now refreshes the periodic replica routing table in place on NPU
+      with a single fused Triton kernel, reducing per-layer commit overhead and
+      eliminating temporary routing-table allocations.
