@@ -1172,16 +1172,27 @@ class NPUModelRunner(GPUModelRunner):
         query_start_loc_np[num_reqs + 1 :] = num_tokens
 
         if batch_desc.cg_mode == CUDAGraphMode.FULL and not adaptive_verification_manager:
-            # This is only required for vllm-ascend.
-            query_start_loc_np, num_reqs_padded = self._pad_query_start_loc_for_fia(
-                num_tokens_after_padding,
-                num_reqs_padded,
-                num_reqs,
-                query_start_loc_np,
-                batch_desc.cg_mode,
-                graph_num_reqs,
-                uniform_query_len=batch_desc.uniform_token_count,
-            )
+            if (
+                getattr(self.speculative_config, "custom_method", None) == "loopmax"
+                and num_reqs > 1
+                and batch_req_state.decode_graph_eligible
+                and np.any(num_scheduled_tokens_np != batch_desc.uniform_token_count)
+            ):
+                # FIA's metadata builder appends the synthetic padding request.
+                # Keep the runner's block-table and logits metadata at the real
+                # request extent, including at max_num_reqs.
+                num_reqs_padded = num_reqs
+            else:
+                # This is only required for vllm-ascend.
+                query_start_loc_np, num_reqs_padded = self._pad_query_start_loc_for_fia(
+                    num_tokens_after_padding,
+                    num_reqs_padded,
+                    num_reqs,
+                    query_start_loc_np,
+                    batch_desc.cg_mode,
+                    graph_num_reqs,
+                    uniform_query_len=batch_desc.uniform_token_count,
+                )
 
         query_start_loc = self.input_buffers.query_start_loc
         async_copy_to_gpu(query_start_loc_np, out=query_start_loc)

@@ -91,6 +91,35 @@ class HuginnGraphManager(ModelAclGraphManager):
             if (
                 self.loopmax
                 and not self.serial_loopmax
+                and num_reqs > 1
+                and num_tokens > num_reqs
+                and num_reqs <= self.vllm_config.scheduler_config.max_num_seqs
+                and max_query_len is not None
+                and 1 < max_query_len <= self.loopmax_graph_width
+            ):
+                # Mixed draft lengths still fit a full-width verification
+                # graph. FIA updates request boundaries at replay, so only the
+                # physical token capacity needs to match.
+                candidate = min(
+                    (
+                        variant
+                        for variant in self.variants.values()
+                        if variant.num_reqs is not None
+                        and variant.num_tokens == variant.num_reqs * self.loopmax_graph_width
+                        and variant.num_tokens >= num_tokens
+                        and variant.num_active_loras == num_active_loras
+                        and variant.num_ubatches == num_ubatches
+                        and variant.steps == self.batch_steps
+                        and variant in self.graphs
+                    ),
+                    key=lambda variant: variant.num_tokens,
+                    default=None,
+                )
+                if candidate is not None:
+                    return candidate
+            if (
+                self.loopmax
+                and not self.serial_loopmax
                 and num_reqs == 1
                 and 1 < num_tokens <= self.loopmax_padding_limit
                 and max_query_len is not None

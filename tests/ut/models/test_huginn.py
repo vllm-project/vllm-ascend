@@ -565,6 +565,52 @@ def test_short_greedy_loopmax_proposals_reuse_the_wide_target_graph(monkeypatch,
     assert eager.num_tokens == (width if width > 32 else 16)
 
 
+def test_mixed_loopmax_proposals_reuse_the_smallest_fitting_target_graph(monkeypatch):
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+
+    from vllm_ascend.worker.v2 import huginn_graph
+    from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
+
+    full = CUDAGraphMode.FULL
+    width = 32
+    shapes = [
+        BatchExecutionDescriptor(full, n * width, n, uniform_token_count=width, max_query_len=width)
+        for n in (16, 4, 2, 1)
+    ]
+
+    def init(manager):
+        manager.vllm_config = SimpleNamespace(
+            model_config=SimpleNamespace(hf_config=HuginnConfig()),
+            scheduler_config=SimpleNamespace(max_num_seqs=16),
+            speculative_config=SimpleNamespace(custom_method="loopmax", num_speculative_tokens=width - 1),
+        )
+        manager.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+        manager._capture_descs = {full: shapes}
+        manager.graphs = {}
+
+    monkeypatch.setattr(huginn_graph, "use_batch_invariant_verification", lambda: True)
+    monkeypatch.setattr(ModelAclGraphManager, "__init__", init)
+    monkeypatch.setattr(
+        ModelAclGraphManager,
+        "dispatch",
+        lambda _, n, tokens, *args: BatchExecutionDescriptor(CUDAGraphMode.NONE, tokens, n),
+    )
+    manager = huginn_graph.HuginnGraphManager()
+    variants = {desc.num_reqs: desc for desc in manager._capture_descs[full]}
+    manager.graphs = dict.fromkeys(variants.values(), object())
+
+    for requests, tokens, max_query, capacity in [(2, 32, 16, 1), (2, 48, 32, 2), (3, 33, 16, 2), (16, 256, 16, 16)]:
+        assert manager.dispatch(requests, tokens, None, 0, max_query_len=max_query) == variants[capacity]
+    for requests, tokens, max_query in [(2, 2, 1), (2, 48, None), (2, 70, 35), (17, 34, 2)]:
+        assert manager.dispatch(requests, tokens, None, 0, max_query_len=max_query).cg_mode == CUDAGraphMode.NONE
+
+    del manager.graphs[variants[2]]
+    assert manager.dispatch(2, 48, None, 0, max_query_len=32) == variants[4]
+    manager.serial_loopmax = True
+    assert manager.dispatch(2, 48, None, 0, max_query_len=32).cg_mode == CUDAGraphMode.NONE
+
+
 @pytest.mark.parametrize("flag", [2, -1, 0.5, "true", None])
 def test_invalid_continuous_compute(flag):
     from vllm.exceptions import VLLMValidationError
