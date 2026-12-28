@@ -73,7 +73,7 @@ def prepare_request_slots(metadata, input_batch, slots, *, eager=False, seeded_r
     host_slots = tuple(int(slot) for slot in input_batch.idx_mapping_np[:count])
     # Adaptive verification can distribute a partial draft budget differently
     # on device. Right-align each request in its scheduled width, once per step.
-    query_rows = ()
+    query_rows: tuple[tuple[torch.Tensor, torch.Tensor], ...] = ()
     progress = tuple(map(int, input_batch.num_computed_prefill_tokens_np[:count])) if eager else ()
     drafts = getattr(input_batch, "num_draft_tokens_per_req", None) if eager else None
     if drafts is not None and 0 < input_batch.num_draft_tokens < drafts.sum():
