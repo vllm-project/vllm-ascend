@@ -1,0 +1,7 @@
+pr: 28946
+entries:
+  - category: performance
+    text: >-
+      Eager prefill context parallelism (PCP) now reuses aligned token IDs
+      during embedding exchange. On four Ascend 910B3 cards, this reduced
+      median embedding exchange latency by 10–11% for 1 to 512 rows per rank.
