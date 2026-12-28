@@ -129,10 +129,19 @@ def _run_restore(rec, num_tokens, *, mamba_block_size=None, has_conv=True, with_
         _set_group_block_size(ps.cpu_kv_cache_config.kv_cache_groups[0], mamba_block_size)
     ps._group_has_mamba_conv = [has_conv]
     if with_attn:
-        attn_spec = SimpleNamespace(block_size=16, dcp_sharded=False)
         mamba_group = ps.cpu_kv_cache_config.kv_cache_groups[0]
+        attn_group = (
+            po._make_group(block_size=16)
+            if hasattr(po, "_make_group")
+            else SimpleNamespace(
+                kv_cache_spec=SimpleNamespace(block_size=16, dcp_sharded=False),
+                block_size=16,
+                dcp_sharded=False,
+                manager_cls=object,
+            )
+        )
         ps.cpu_kv_cache_config.kv_cache_groups = [
-            SimpleNamespace(kv_cache_spec=attn_spec, block_size=16),
+            attn_group,
             mamba_group,
         ]
         ps._group_is_mamba = [False, True]
@@ -599,6 +608,11 @@ def test_drop_stale_output_inflight_skips_offload(monkeypatch, tmp_path):
     locally_preempted = sched._preempt_or_recompute(req, time.perf_counter(), drop_stale_output=True)
     assert locally_preempted is False
     assert seen == []
+    assert len(sched._recomputed_reqs) == 1
+    assert sched._recomputed_reqs[0].request_id == req.request_id
+    assert sched._recomputed_reqs[0].client_index == req.client_index
+    assert req.request_id not in sched._last_mamba_accepted_tokens
+    assert req.request_id not in sched._inflight_spec_draft_counts
 
 
 def test_multiple_inflight_steps_skips_offload(monkeypatch, tmp_path):
@@ -619,3 +633,194 @@ def test_multiple_inflight_steps_skips_offload(monkeypatch, tmp_path):
     locally_preempted = sched._preempt_or_recompute(req, time.perf_counter(), drop_stale_output=False)
     assert locally_preempted is False
     assert seen == []
+    assert len(sched._recomputed_reqs) == 1
+    assert sched._recomputed_reqs[0].request_id == req.request_id
+    assert sched._recomputed_reqs[0].client_index == req.client_index
+    assert req.request_id not in sched._last_mamba_accepted_tokens
+    assert req.request_id not in sched._inflight_spec_draft_counts
+
+
+@pytest.mark.parametrize("queue_state", ["missing", "empty"])
+def test_missing_inflight_queue_skips_offload(monkeypatch, tmp_path, queue_state):
+    from collections import deque
+
+    sched = _make_hybrid_sched(monkeypatch, tmp_path, AsyncRecomputeScheduler)
+    seen = _install_capturing_hook(sched)
+    monkeypatch.setattr(sched, "_connector_finished", lambda req: (False, None))
+    req = create_request(1, num_tokens=20, block_size=16)
+    sched.add_request(req)
+
+    o1 = sched.schedule()
+    sched.update_from_output(o1, _out([req], [[1000]]))
+    sched.update_draft_token_ids(DraftTokenIds([req.request_id], [[10]]))
+    sched.schedule()
+    assert req.num_output_placeholders > 0
+
+    if queue_state == "missing":
+        sched._inflight_spec_draft_counts.pop(req.request_id, None)
+    else:
+        sched._inflight_spec_draft_counts[req.request_id] = deque()
+
+    locally_preempted = sched._preempt_or_recompute(req, time.perf_counter(), drop_stale_output=False)
+    assert locally_preempted is False
+    assert seen == []
+    assert len(sched._recomputed_reqs) == 1
+    assert sched._recomputed_reqs[0].request_id == req.request_id
+    assert req.request_id not in sched._last_mamba_accepted_tokens
+    assert req.request_id not in sched._inflight_spec_draft_counts
+
+
+def test_skip_mamba_offload_aborts_under_fine_grained_tp(monkeypatch, tmp_path):
+    from vllm_ascend.core import recompute_scheduler as rs_mod
+
+    sched = _make_hybrid_sched(monkeypatch, tmp_path, AsyncRecomputeScheduler)
+    seen = _install_capturing_hook(sched)
+    monkeypatch.setattr(sched, "_connector_finished", lambda req: (False, None))
+    fake_cfg = SimpleNamespace(finegrained_tp_config=SimpleNamespace(requires_graph=lambda _vllm_cfg: True))
+    monkeypatch.setattr(rs_mod, "get_ascend_config", lambda: fake_cfg)
+
+    req = create_request(1, num_tokens=20, block_size=16)
+    sched.add_request(req)
+    o1 = sched.schedule()
+    sched.update_from_output(o1, _out([req], [[1000]]))
+    sched.update_draft_token_ids(DraftTokenIds([req.request_id], [[10, 11, 12]]))
+    sched.schedule()
+    assert req.num_output_placeholders > 0
+
+    locally_preempted = sched._preempt_or_recompute(req, time.perf_counter(), drop_stale_output=True)
+    assert locally_preempted is False
+    assert seen == []
+    assert sched._recomputed_reqs == []
+    assert req.is_finished()
+    assert req.request_id not in sched._last_mamba_accepted_tokens
+    assert req.request_id not in sched._inflight_spec_draft_counts
+
+
+def test_explicit_zero_accepted_vs_default_slot_zero(monkeypatch, tmp_path):
+    sched = _make_hybrid_sched(monkeypatch, tmp_path, RecomputeScheduler)
+    seen = _install_capturing_hook(sched)
+
+    # Fresh prefill without any prior speculative verify: no record yet -> defaults to 0.
+    req_fresh = create_request(1, num_tokens=20, block_size=16)
+    sched.add_request(req_fresh)
+    o1 = sched.schedule()
+    sched.update_from_output(o1, _out([req_fresh], [[1000]]))
+    assert req_fresh.request_id in sched._last_mamba_accepted_tokens
+    assert sched._last_mamba_accepted_tokens[req_fresh.request_id] == 0
+
+    # Simulate missing entry (e.g., before any update_from_output) -> still passes 0.
+    sched._last_mamba_accepted_tokens.pop(req_fresh.request_id)
+    assert req_fresh.request_id not in sched._last_mamba_accepted_tokens
+    sched._preempt_or_recompute(req_fresh, time.perf_counter(), drop_stale_output=False)
+    assert seen[-1]["mamba_accepted_tokens"] == 0
+
+
+def test_real_create_preempt_state_persists_mamba_metadata():
+    from vllm_ascend.distributed.kv_transfer.ascend_multi_connector import AscendMultiConnector
+    from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.preempt_offload_connector import (
+        PreemptOffloadConnectorV1,
+    )
+
+    ps = po._make_ready_mamba_scheduler()
+    ps._preempted_req_states.clear()
+    ps._gpu_block_pool.blocks = {bid: SimpleNamespace(block_id=bid) for bid in (50, 51, 52, 53)}
+    ps.cpu_block_pool = SimpleNamespace(
+        get_num_free_blocks=lambda: 16,
+        get_new_blocks=lambda n: [SimpleNamespace(block_id=101 + i) for i in range(n)],
+    )
+
+    po_conn = PreemptOffloadConnectorV1.__new__(PreemptOffloadConnectorV1)
+    po_conn.scheduler_manager = ps
+    multi = AscendMultiConnector.__new__(AscendMultiConnector)
+    multi._connectors = [po_conn]
+
+    req = SimpleNamespace(request_id="req-real", num_tokens=23)
+    ok = multi.update_state_before_preempt(
+        req,
+        ([50, 51, 52, 53],),
+        22,
+        mamba_accepted_tokens=2,
+        num_inflight_spec_tokens=None,
+    )
+    assert ok is True
+    st = ps._preempted_req_states["req-real"]
+    assert st.mamba_accepted_tokens == 2
+    assert st.num_inflight_spec_tokens is None
+    assert st.cpu_block_ids == ([101, 102, 103, 104],)
+    st.ready = True
+
+    restored = ps._prepare_preempt_load_after_alloc(req, ([50, 51, 52, 53],), num_external_tokens=22)
+    assert restored is True
+    assert st.load_transfer_meta.cpu_block_ids == [103]
+
+
+def test_repeated_preemption_after_restore(monkeypatch, tmp_path):
+    sched = _make_hybrid_sched(monkeypatch, tmp_path, RecomputeScheduler, k=3)
+    seen = _install_capturing_hook(sched)
+    req = create_request(1, num_tokens=20, block_size=16)
+    rid = req.request_id
+    sched.add_request(req)
+
+    # Round 1: prefill -> verify accepting 1 draft -> preempt -> real store & restore -> cleanup.
+    o1 = sched.schedule()
+    sched.update_from_output(o1, _out([req], [[1000]]))
+    sched.update_draft_token_ids(DraftTokenIds([rid], [[10, 11, 12]]))
+    o2 = sched.schedule()
+    sched.update_from_output(o2, _out([req], [[10, 1001]]))
+    assert sched._last_mamba_accepted_tokens[rid] == 1
+
+    sched._preempt_or_recompute(req, time.perf_counter(), drop_stale_output=False)
+    rec1 = seen[-1]
+    assert rec1["mamba_accepted_tokens"] == 1
+
+    ps = po._make_ready_mamba_scheduler()
+    ps._preempted_req_states.clear()
+    ps._gpu_block_pool.blocks = {bid: SimpleNamespace(block_id=bid) for bid in (50, 51, 52, 53)}
+    next_cpu = [101]
+
+    def alloc_cpu(n):
+        start = next_cpu[0]
+        next_cpu[0] += n
+        return [SimpleNamespace(block_id=start + i) for i in range(n)]
+
+    ps.cpu_block_pool = SimpleNamespace(get_num_free_blocks=lambda: 32, get_new_blocks=alloc_cpu)
+
+    assert ps.update_state_before_preempt(
+        req,
+        ([50, 51, 52, 53],),
+        rec1["num_computed_tokens"],
+        mamba_accepted_tokens=rec1["mamba_accepted_tokens"],
+        num_inflight_spec_tokens=rec1["num_inflight_spec_tokens"],
+    )
+    st1 = ps._preempted_req_states[rid]
+    st1.ready = True
+    assert ps._prepare_preempt_load_after_alloc(req, ([50, 51, 52, 53],), num_external_tokens=rec1["num_computed_tokens"])
+    assert st1.load_transfer_meta.cpu_block_ids == [102]
+    # Simulate load-complete cleanup before second preemption.
+    ps._preempted_req_states.pop(rid)
+
+    # Round 2: re-admit -> verify accepting 3 drafts -> second preempt -> real store & restore.
+    o3 = sched.schedule()
+    sched.update_from_output(o3, _out([req], [[1002]]))
+    sched.update_draft_token_ids(DraftTokenIds([rid], [[20, 21, 22]]))
+    o4 = sched.schedule()
+    sched.update_from_output(o4, _out([req], [[20, 21, 22, 1003]]))
+    assert sched._last_mamba_accepted_tokens[rid] == 3
+
+    sched._preempt_or_recompute(req, time.perf_counter(), drop_stale_output=False)
+    rec2 = seen[-1]
+    assert rec2["mamba_accepted_tokens"] == 3
+
+    assert ps.update_state_before_preempt(
+        req,
+        ([50, 51, 52, 53],),
+        rec2["num_computed_tokens"],
+        mamba_accepted_tokens=rec2["mamba_accepted_tokens"],
+        num_inflight_spec_tokens=rec2["num_inflight_spec_tokens"],
+    )
+    st2 = ps._preempted_req_states[rid]
+    assert st2.mamba_accepted_tokens == 3
+    st2.ready = True
+    assert ps._prepare_preempt_load_after_alloc(req, ([50, 51, 52, 53],), num_external_tokens=rec2["num_computed_tokens"])
+    # Second allocation used CPU blocks [105, 106, 107, 108] -> slot 3 is 108.
+    assert st2.load_transfer_meta.cpu_block_ids == [108]

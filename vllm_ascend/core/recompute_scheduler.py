@@ -172,14 +172,14 @@ class RecomputeScheduler(Scheduler):
             last_accepted, inflight_drafts = self._get_mamba_tracking()
             if request.num_output_placeholders > 0:
                 draft_q = inflight_drafts.get(request.request_id)
-                # If the in-flight verify output will be dropped, or if >1 verify
-                # steps are simultaneously in flight, the GPU Mamba state cannot be
-                # mapped unambiguously to a single restorable slot; fall back to
-                # recompute instead of offloading a corrupt/unrestorable snapshot.
-                if drop_stale_output or (draft_q is not None and len(draft_q) > 1):
+                # If the in-flight verify output will be dropped, or the tracked
+                # in-flight draft count is missing/ambiguous (len != 1), the GPU
+                # Mamba state cannot be mapped unambiguously to a single restorable
+                # slot; skip offload and follow the existing non-offloaded fallback.
+                if drop_stale_output or not draft_q or len(draft_q) != 1:
                     skip_mamba_offload = True
                 else:
-                    num_inflight_spec_tokens = draft_q[-1] if draft_q else None
+                    num_inflight_spec_tokens = draft_q[0]
             else:
                 mamba_accepted_tokens = last_accepted.get(request.request_id, 0)
 
