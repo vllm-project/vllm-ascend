@@ -18,7 +18,7 @@ This document covers environment and model preparation, single-node PD aggregati
 
 Refer to the [Supported Models](../../user_guide/support_matrix/supported_models.md) page for the support matrix and the [Feature Guide](../../user_guide/feature_guide/index.md) for feature configuration.
 
-Hy4-Flash is supported on 950DT products. Prefill-decode (PD) disaggregation remains experimental (🔵). The examples in Section 5 use native FP8 weights, BF16 computation, FP8 KV cache, Model Runner V2, and expert parallelism (EP).
+Hy4-Flash is supported on 950DT products. Prefill-decode (PD) disaggregation remains experimental (🔵). Section 5 uses Ascend W4A8 weights for single-node serving and Decode, and W4A4 weights for Prefill. Both roles use BF16 computation and FP8 KV caches.
 
 DFly 5 uses the checkpoint's embedded draft model to propose up to five tokens per decode step. Set `--speculative-config '{"method":"dfly","num_speculative_tokens":5}'` on the single-node service or the separate Decode service. The Prefill service does not run DFly.
 
@@ -39,17 +39,14 @@ The following table compares the feature combinations in the deployment examples
 
 ### 3.1 Model Weight
 
-Prepare the Hy4-Flash FP8 checkpoint, including its tokenizer, model configuration, Engram tables, and embedded DFly weights.
+Download the complete checkpoint for each role, including the tokenizer, processor, quantization metadata, Engram tables and DFly weights.
 
-| Weight Version | Deployment | Download Links |
+| Checkpoint | Deployment | Download |
 | --- | --- | --- |
-| Hy4-Flash FP8 | 950DT products | [ModelScope](https://modelscope.cn/models/Tencent-Hunyuan/Hy4-flash-FP8) |
+| W4A8 | Single node (5.1) and Decode (5.2) | [Hy4-flash-w4a8c8-mxfp](https://modelscope.cn/models/Eco-Tech/Hy4-flash-w4a8c8-mxfp) |
+| W4A4 | Prefill (5.2) | [Hy4-flash-w4a4c8-mxfp4](https://modelscope.cn/models/Eco-Tech/Hy4-flash-w4a4c8-mxfp4) |
 
-Download the complete checkpoint to a local directory on each deployment host. In Section 4.1, replace `<HY4_FLASH_FP8_PATH>` with that host directory. The container mounts it at `/models/Hy4-Flash-FP8`, which is the model path used by the serving and benchmark commands below.
-
-The validation reported here covers the FP8 checkpoint on the dedicated `hy4-flash-a5-openeuler` image. Use the images in [Section 4.1](#41-docker-image-installation) for the FP8 examples.
-
-The [quantized Hy4-Flash recipe](https://github.com/vllm-project/vllm-ascend/blob/f5fed6b293ca7dc8a61757d1165f67f4152228fa/recipes/overlays/tencent/Hy4-flash.yaml) uses `nightly-main-a5` for single-host W4A8 (DP8) or two-host W4A4 Prefill (DP4) and W4A8 Decode (DP8) in a 1P1D deployment. The FP8 examples below do not validate that image or those quantized checkpoints.
+Set `MODEL_DIR` in Section 4.1 to the directory containing `config.json` on each host. The container mounts that directory read-only at `/models/hy4-flash`. Use a separate container for each role.
 
 ### 3.2 Verify Multi-node Communication
 
@@ -65,15 +62,15 @@ Choose the Hy4-Flash image for your container environment:
 
 | Image Variant | Image |
 | --- | --- |
-| Ubuntu | [quay.io/ascend/vllm-ascend:hy4-flash-a5](https://quay.io/repository/ascend/vllm-ascend?tab=tags&tag=hy4-flash-a5) |
-| openEuler | [quay.io/ascend/vllm-ascend:hy4-flash-a5-openeuler](https://quay.io/repository/ascend/vllm-ascend?tab=tags&tag=hy4-flash-a5-openeuler) |
+| Ubuntu | [quay.io/ascend/vllm-ascend:hy4.1-flash-a5](https://quay.io/repository/ascend/vllm-ascend?tab=tags&tag=hy4.1-flash-a5) |
+| openEuler | [quay.io/ascend/vllm-ascend:hy4.1-flash-a5-openeuler](https://quay.io/repository/ascend/vllm-ascend?tab=tags&tag=hy4.1-flash-a5-openeuler) |
 
-Run the following on each 950DT products host. Set the model path to the FP8 checkpoint. The example uses the openEuler image; set `IMAGE` to `quay.io/ascend/vllm-ascend:hy4-flash-a5` for the Ubuntu image.
+Run the following on each host. The examples use the Ubuntu image with vLLM 0.35.0. Set `MODEL_DIR` to the W4A8 directory for single-node serving or Decode, or to the W4A4 directory for Prefill. Use a unique container name on each host.
 
 ```bash
-export IMAGE="quay.io/ascend/vllm-ascend:hy4-flash-a5-openeuler"
+export IMAGE="quay.io/ascend/vllm-ascend:hy4.1-flash-a5"
 export CONTAINER_NAME=hy4_flash
-export MODEL_DIR="<HY4_FLASH_FP8_PATH>"
+export MODEL_DIR="<LOCAL_CHECKPOINT_DIRECTORY>"
 export WORK_DIR="<DEPLOYMENT_DIRECTORY>"
 mkdir -p "$WORK_DIR"
 
@@ -82,7 +79,6 @@ docker run \
     --name "$CONTAINER_NAME" \
     --network host \
     --ipc host \
-    --shm-size=100g \
     --device /dev/davinci_manager \
     --device /dev/hisi_hdc \
     --device /dev/ummu \
@@ -103,7 +99,7 @@ docker run \
     -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi:ro \
     -v /etc/ascend_install.info:/etc/ascend_install.info:ro \
     -v /etc/hixlep:/etc/hixlep:ro \
-    -v "$MODEL_DIR":/models/Hy4-Flash-FP8:ro \
+    -v "$MODEL_DIR":/models/hy4-flash:ro \
     -v "$WORK_DIR":/workspace \
     -w /workspace \
     "$IMAGE" \
@@ -125,7 +121,8 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
     Use eight NPUs for TP8 with expert parallelism. In this mode one engine processes both Prefill and Decode, so the two phases share one scheduler and one KV cache. No `--kv-transfer-config` is required, unlike the PD disaggregation deployment in [Section 5.2](#52-pd-disaggregation-1p1d).
 
     ```bash
-    export MODEL_PATH="/models/Hy4-Flash-FP8"
+    export HCCL_OP_EXPANSION_MODE=CCU_MS HCCL_USE_NET_LAYER=0
+    export MODEL_PATH="/models/hy4-flash"
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
     export VLLM_USE_V2_MODEL_RUNNER=1
     export PYTHONHASHSEED=0
@@ -140,6 +137,7 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
         --reasoning-parser hy_v4 \
         --enable-auto-tool-choice \
         --trust-remote-code \
+        --quantization ascend \
         --dtype bfloat16 \
         --tensor-parallel-size 8 \
         --data-parallel-size 1 \
@@ -177,25 +175,27 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
         --seed 1024
     ```
 
-    The single-node and PD Decode commands use `FULL_DECODE_ONLY` and let vLLM select the capture sizes and token limit.
+    The single-node command lets vLLM choose the capture sizes. Section 5.2 explicitly sets 24 Decode capture sizes and a 768-token capture limit.
 
 ### 5.2 PD Disaggregation (1P1D)
 
 === "950DT products"
 
-    Set `MODEL_PATH`, `VLLM_PATH`, and `VLLM_ASCEND_PATH` for the serving environment.
+    Use the vLLM and vLLM Ascend code bundled in the image on both hosts. The role scripts use the same mount point with different checkpoints.
 
     The following configuration uses two hosts for 1P1D. Prefill runs four DP ranks on host P and Decode runs eight DP ranks on host D, both with TP1, so both roles expose one API endpoint per rank. Prefill runs in eager mode; Decode uses shared Engram tables, FULL decode graphs, and five-token DFly. KV cache is transferred from Prefill to Decode through `MooncakeConnectorV2` over MemFabric, and the MindIE Motor Coordinator serves the OpenAI-compatible endpoint on port `8000`. HIXL 9.1.0 or later discovers the UB endpoints automatically; `ASCEND_LOCAL_COMM_RES` in both scripts selects this mode.
 
-    Both roles use the same FP8 checkpoint, which vLLM detects from `config.json`. To try Ascend-quantized weights, mount the W4A4 Prefill and W4A8 Decode checkpoints at separate paths, set each script's `MODEL_PATH` to its own checkpoint and add `--quantization ascend` to both commands. Verify image compatibility, memory capacity and KV transfer on the target host before serving traffic.
+    Mount W4A4 on P and W4A8 on D as described in Section 4.1. Both commands use `--quantization ascend`. Each host resolves `/models/hy4-flash` to its own checkpoint.
 
-    | Role | Host / NPUs | TP | DP | API Ports | DP RPC Port | KV Port |
-    | --- | --- | ---: | ---: | --- | ---: | ---: |
-    | Prefill | P / 0–3 | 1 | 4 | 8100–8103 | 15644 | 30000–30003 |
-    | Decode | D / 0–7 | 1 | 8 | 8200–8207 | 15645 | 30100–30107 |
-    | Coordinator | D | — | — | 8000 | — | — |
+    | Role | Host / NPUs | TP | DP | API Ports | Local DP RPC Port | KV handshake ports | Mooncake scheduler ports |
+    | --- | --- | ---: | ---: | --- | ---: | ---: | ---: |
+    | Prefill | P / 0–3 | 1 | 4 | 8100–8103 | 15644 | 30000–30003 | 30004–30007 |
+    | Decode | D / 0–7 | 1 | 8 | 8200–8207 | 15645 | 30100–30107 | 30108–30115 |
+    | Coordinator | D | — | — | 8000 | — | — | — |
 
     The examples use the shared launcher [`examples/external_online_dp/launch_online_dp.py`](https://github.com/vllm-project/vllm-ascend/blob/main/examples/external_online_dp/launch_online_dp.py). It starts one `vllm serve` process per local DP rank and passes the rank-specific device, API port, DP rank, and parallelism values to the role template. Copy the launcher to the working directory, or run the commands below from `examples/external_online_dp`, and save both role templates in that directory.
+
+    On 28-Cube-core devices, check that the FlashInfer PoolKeyIndexer and its metadata operator use the same core count. A 32-core schedule can stall during Decode graph capture. The 28-core validation used a locally rebuilt operator pair with the full capture list below.
 
     **Prefill Node (P)**
 
@@ -205,7 +205,7 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
     #!/usr/bin/env bash
     set -euo pipefail
 
-    MODEL_PATH="/models/Hy4-Flash-FP8"
+    MODEL_PATH="/models/hy4-flash"
     export VLLM_HOST_IP="${PREFILL_HOST_IP}"
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
     export HCCL_IF_BASE_PORT=$((48600 + 100 * ${4:-0}))
@@ -223,6 +223,7 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 
     exec vllm serve "$MODEL_PATH" \
+        --quantization ascend \
         --host "$VLLM_HOST_IP" \
         --port "$2" \
         --tensor-parallel-size "$7" \
@@ -302,7 +303,7 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
     #!/usr/bin/env bash
     set -euo pipefail
 
-    MODEL_PATH="/models/Hy4-Flash-FP8"
+    MODEL_PATH="/models/hy4-flash"
     export VLLM_HOST_IP="${DECODE_HOST_IP}"
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
     export HCCL_IF_BASE_PORT=$((47600 + 100 * ${4:-0}))
@@ -320,6 +321,7 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 
     exec vllm serve "$MODEL_PATH" \
+        --quantization ascend \
         --host "$VLLM_HOST_IP" \
         --port "$2" \
         --tensor-parallel-size "$7" \
@@ -410,11 +412,11 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
 
     - `MooncakeConnectorV2` supports hybrid KV cache management. Keep the cache dtypes, hybrid cache settings and topology declarations consistent across Prefill and Decode.
     - Both roles disable fused MC2 and FlashComm1. Shared expert DP requires expert parallelism and TP greater than one, so `enable_shared_expert_dp` has no effect on these TP1 ranks.
-    - Decode uses `HCCL_OP_EXPANSION_MODE=CCU_MS`, `PYTHONHASHSEED=0` and recompute scheduling as optional tuning settings. The image defaults have not been validated for W4A8 Decode on Prefill DP4 / Decode DP8.
+    - Decode uses `HCCL_OP_EXPANSION_MODE=CCU_MS`, `PYTHONHASHSEED=0` and recompute scheduling as optional tuning settings. Keep the HCCL settings shown in the scripts on both hosts.
 
     **Start the services**
 
-    Run the following in separate terminals from the directory containing `launch_online_dp.py` and the two role templates. The Prefill and Decode DP groups rendezvous through `127.0.0.1` on their respective hosts on different RPC ports. Set `PREFILL_HOST_IP` and `DECODE_HOST_IP` to reachable data-network addresses. Allow the ports above and the MemFabric configuration store range `42000`–`43000` between hosts.
+    Run the following in separate terminals from the directory containing `launch_online_dp.py` and the two role templates. The Prefill and Decode DP groups rendezvous through `127.0.0.1` on their respective hosts on different RPC ports. Set `PREFILL_HOST_IP` and `DECODE_HOST_IP` to reachable data-network addresses. Allow the peer host to reach the API, handshake and scheduler ports for each role, plus the MemFabric store ports `42000`–`43000`. The Coordinator needs access to all twelve APIs. Clients need access to port `8000` on D.
 
     Start the Prefill group on host P (NPUs 0–3, API ports 8100–8103):
 
@@ -486,7 +488,8 @@ The serving commands enable the `hy_v4` reasoning and tool call parsers and auto
 For the single-node service, set `BASE_URL=http://127.0.0.1:8000`. For PD disaggregation, set `BASE_URL="http://${DECODE_HOST_IP}:8000"` in the client terminal and send requests to the coordinator:
 
 ```bash
-curl "$BASE_URL/v1/chat/completions" \
+export BASE_URL="${BASE_URL:-http://127.0.0.1:8000}"
+curl --fail --silent --show-error "$BASE_URL/v1/chat/completions" \
     -H 'Content-Type: application/json' \
     -d '{
         "model":"hy4-flash",
@@ -517,11 +520,11 @@ Example response excerpt (reasoning text and unrelated fields omitted):
 
 ### 6.2 Single Image
 
-Use the single-node visual service from [Section 5.1](#51-single-node-deployment-pd-aggregation):
+Set `BASE_URL` to the same endpoint as in Section 6.1. Run the client with the OpenAI Python package installed and a local PNG or JPEG file.
 
 ```bash
 export IMAGE_PATH=/path/to/image.png
-export BASE_URL=http://127.0.0.1:8000
+export BASE_URL="${BASE_URL:-http://127.0.0.1:8000}"
 python - <<'PY'
 import base64
 import mimetypes
@@ -605,7 +608,7 @@ done
 
 ### 7.2 Text Evaluation
 
-The following results use the TP8 + EP service with FP8 weights, BF16 computation, FP8 KV, and DFly 5, with prefix caching and asynchronous scheduling enabled. They were collected with `max-model-len 131072`; the deployment examples now use `1048576`, so raise the limit for longer-context evaluation.
+The following historical results were collected with TP8 + EP and FP8 weights, BF16 computation, FP8 KV, and DFly 5, with prefix caching and asynchronous scheduling enabled. They do not measure the W4A8 deployment in Section 5.1. The evaluation used `max-model-len 131072`; the deployment examples now use `1048576`, so raise the limit for longer-context evaluation.
 
 | Dataset | Hardware | Score | max-model-len | max-num-seqs | max_out_len | batch_size | generation_kwargs |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -619,7 +622,7 @@ The following results use the TP8 + EP service with FP8 weights, BF16 computatio
 Run the following benchmark against the single-node service on port `8000`. For PD disaggregation, replace `--base-url` with `"http://${DECODE_HOST_IP}:8000"`:
 
 ```bash
-export MODEL_PATH="/models/Hy4-Flash-FP8"
+export MODEL_PATH="/models/hy4-flash"
 mkdir -p /workspace/hy4flash-benchmarks
 vllm bench serve \
     --backend openai \
