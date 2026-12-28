@@ -128,7 +128,9 @@ def test_standalone_gate_preserves_loader_kwargs_and_default_loader():
     assert loaded == {"layers.0.self_attn.g_proj.weight", "layers.0.self_attn.g_proj.input_scale"}
 
 
-def test_gate_loading_retains_pp_skipping_and_qkv_loading():
+def test_gate_loading_retains_pp_skipping_and_qkv_loading(monkeypatch):
+    # A previous model can leave stale PP layer names under a reused object ID.
+    monkeypatch.setattr("vllm.model_executor.models.utils._model_to_pp_missing_layer_names", {})
     model = make_model()
     add_parameter(model.layers[0].self_attn.g_proj, "weight", (32, 4))
     loaded = model.load_weights(
