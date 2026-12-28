@@ -1,0 +1,6 @@
+pr: 28953
+entries:
+  - category: bugfix
+    text: >-
+      Fixed missed prefix cache hits in layerwise Memcache when serving
+      compressed-tensors MXFP4 models with context parallelism.
