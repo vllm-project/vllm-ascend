@@ -14,6 +14,7 @@ TOPK = 2048
 INDEX_HEADS = 32
 INDEX_DIM = 128
 MAX_QLI_ROWS = 4096
+_QLI_PATH = "attention/quant_lightning_indexer"
 
 
 @lru_cache(maxsize=1)
@@ -43,16 +44,32 @@ def load_qli():
     return quant_lightning_indexer
 
 
-@lru_cache(maxsize=2)
-def can_capture(path):
+@lru_cache(maxsize=3)
+def can_capture(path, *, decode=False):
     try:
         from flashinfer.npu import GraphCapability, graph_requirements
         from flashinfer.runtime import SchemaError
     except ImportError:
         return False
+    kernel_id = f"catlass_dsl/{path}/Ascend950"
     try:
-        capability, updates = graph_requirements(f"catlass_dsl/{path}/Ascend950")
-    except (SchemaError, KeyError, ValueError, RuntimeError):
+        capability, updates = graph_requirements(kernel_id)
+    except SchemaError:
+        if path != _QLI_PATH or not decode:
+            return False
+        # TODO: ce47a6f declares QLI capture-safe but omits GraphReplaySpec.
+        # Use the registered capability for warmed one-token decode only.
+        # Remove this branch once supported wheels include QLI replay evidence.
+        try:
+            from flashinfer.runtime import get_global_registry
+
+            descriptor = get_global_registry().get(kernel_id)
+            if descriptor.graph_replay is not None:
+                return False
+            capability, updates = descriptor.graph_capability, descriptor.graph_param_updates
+        except (ImportError, AttributeError, SchemaError, KeyError, ValueError, RuntimeError):
+            return False
+    except (KeyError, ValueError, RuntimeError):
         return False
     return capability == GraphCapability.CAPTURE_SAFE and not updates
 
@@ -62,15 +79,16 @@ class QliSelector:
 
     def __init__(self):
         self.ready: set[tuple] = set()
-        self.capture_safe = can_capture("attention/quant_lightning_indexer")
 
     def __call__(self, query, query_scale, weights, key, key_scale, metadata, topk):
         capturing = torch.npu.is_current_stream_capturing()
-        signature = (query.shape, metadata.block_table.shape, key.shape, key.stride(), key_scale.stride())
+        signature = (query.device, query.shape, metadata.block_table.shape, key.shape, key.stride(), key_scale.stride())
         if capturing and signature not in self.ready:
             return None
         result = select_indices(query, query_scale, weights, key, key_scale, metadata, topk)
-        if result is not None and self.capture_safe and not capturing:
+        if result is None or capturing:
+            return result
+        if can_capture(_QLI_PATH, decode=query.shape[0] == metadata.block_table.shape[0]):
             if len(self.ready) >= 512:
                 self.ready.clear()
             self.ready.add(signature)
@@ -92,8 +110,11 @@ def select_indices(query, query_scale, weights, key, key_scale, metadata, topk):
     """Run all live MXFP8 Top-K rows through the public CATLASS wheel entry."""
     rows = query.shape[0]
     table = metadata.block_table
-    starts = metadata.query_start_loc
-    lengths = metadata.actual_seq_lengths_key
+    # Graph replay reads the same buffers the indexer builder refreshes for
+    # each step, even when the scheduler replaces its input tensors.
+    prepared = getattr(metadata, "qli_inputs", None)
+    starts = prepared.query_start_loc if prepared is not None else metadata.query_start_loc
+    lengths = prepared.seq_lens if prepared is not None else metadata.actual_seq_lengths_key
     if rows == 0 or topk != TOPK:
         return None
     if (

@@ -140,7 +140,6 @@ class TestFlashInferGLM54(unittest.TestCase):
         with (
             patch.object(indexer.AscendSFAIndexerBackend, "__init__", init),
             patch.object(fi, "catlass_available", return_value=True) as available,
-            patch.object(fi, "can_capture", return_value=False),
             patch.dict(sys.modules, {"flashinfer.attention": NS(quant_lightning_indexer=Mock())}),
         ):
             fi.load_qli.cache_clear()
@@ -234,6 +233,47 @@ class TestFlashInferGLM54(unittest.TestCase):
                 self.assertIsNone(selector(q[:1], *args[1:]))
             self.assertEqual(select.call_count, 3)
 
+    def test_qli_decode_capture_without_replay_spec(self):
+        class SchemaError(Exception):
+            pass
+
+        safe = "capture_safe"
+        descriptor = NS(graph_capability=safe, graph_param_updates=(), graph_replay=None)
+        registry = {"catlass_dsl/attention/quant_lightning_indexer/Ascend950": descriptor}
+        runtime = NS(SchemaError=SchemaError, get_global_registry=lambda: registry)
+        requirements = Mock(side_effect=SchemaError("missing replay evidence"))
+        npu = NS(GraphCapability=NS(CAPTURE_SAFE=safe), graph_requirements=requirements)
+        q = torch.empty(2, 32, 128)
+        kv = torch.empty(2, 128, 1, 128)
+        prefill = torch.empty(4, 32, 128)
+        meta = NS(block_table=torch.empty(2, 1))
+        self.addCleanup(fi.can_capture.cache_clear)
+        with (
+            patch.dict(sys.modules, {"flashinfer.npu": npu, "flashinfer.runtime": runtime}),
+            patch.object(torch, "npu", create=True) as device,
+            patch.object(fi, "select_indices", return_value=q),
+        ):
+            for capability, updates, spec, allowed in (
+                (safe, (), None, True),
+                ("not_capturable", (), None, False),
+                (safe, ("seq_len",), None, False),
+                (safe, (), object(), False),
+            ):
+                with self.subTest(capability=capability, updates=updates, spec=spec):
+                    fi.can_capture.cache_clear()
+                    descriptor.graph_capability = capability
+                    descriptor.graph_param_updates = updates
+                    descriptor.graph_replay = spec
+                    selector = fi.QliSelector()
+                    args = (q, None, None, kv, kv, meta, 2048)
+                    device.is_current_stream_capturing.return_value = False
+                    self.assertIs(selector(*args), q)
+                    self.assertIs(selector(prefill, *args[1:]), q)
+                    device.is_current_stream_capturing.return_value = True
+                    self.assertIs(selector(*args), q if allowed else None)
+                    self.assertIsNone(selector(prefill, *args[1:]))
+                    self.assertIsNone(selector(q, None, None, kv.transpose(1, 3), *args[4:]))
+
     def test_mxfp8_prefill_keeps_causal_lengths_across_wheel_calls(self):
         meta = NS(
             pcp_partitioned=False,
@@ -319,7 +359,7 @@ class TestFlashInferGLM54(unittest.TestCase):
             self.assertEqual(native.call_args.args[4].shape, (2, 128, 1, 2, 2))
             device.indexer_select_post_process.assert_not_called()
 
-    def test_graph_fallback_consumes_prepared_mode_three_metadata(self):
+    def test_graph_shares_refreshed_lengths_between_catlass_and_native(self):
         def init(builder, *args):
             builder.use_rope = True
             builder._max_num_reqs = 2
@@ -352,6 +392,17 @@ class TestFlashInferGLM54(unittest.TestCase):
         self.assertIs(native.call_args.kwargs["metadata"], meta.qli_inputs.metadata)
         self.assertIs(native.call_args.kwargs["cu_seqlens_q"], meta.qli_inputs.query_start_loc)
         self.assertEqual(native.call_args.kwargs["quant_mode"], 3)
+
+        op = Mock(return_value=(expected, None))
+        with patch.object(fi, "load_qli", return_value=op):
+            paired = ks.unflatten(-1, (2, 2))
+            self.assertIs(fi.select_indices(q, qs, weights, key, paired, meta, 2048), expected)
+            starts, lengths = op.call_args.args[5:7]
+            self.assertEqual(starts.data_ptr(), meta.qli_inputs.query_start_loc.data_ptr())
+            self.assertEqual(lengths.data_ptr(), meta.qli_inputs.seq_lens.data_ptr())
+            builder._qli_metadata_buffers.build(0, torch.tensor([0, 1]), torch.tensor([130]), plan)
+            self.assertEqual(lengths.tolist(), [130])
+            self.assertEqual(meta.actual_seq_lengths_key.tolist(), [129])
 
     def test_mla_skips_prepacking_when_projections_or_scales_are_missing(self):
         owner = _mla_owner()
