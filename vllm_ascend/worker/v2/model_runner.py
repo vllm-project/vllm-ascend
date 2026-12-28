@@ -107,11 +107,13 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     init_sparse_kv_offload_manager,
     make_d2h_plan_launch_hook,
 )
+from vllm_ascend.distributed.pp_transport.pp_util import resolve_spec_pp_support
 from vllm_ascend.hisparse.host_mirror import HostMirrorConnector, overlap_target_host_mirror
 from vllm_ascend.hisparse.pcp import adapt_pcp_hisparse_connector
 from vllm_ascend.model_executor.offloader import create_offloader
 from vllm_ascend.models.deepseek_v41.cache_config import uses_a5_packed_cache
 from vllm_ascend.models.host_offload import track_host_offload_owners
+from vllm_ascend.observability.msprobe_dumper import MsProbeDumper
 from vllm_ascend.observability.runtime_guard.hooks import (
     runtime_guard_sample_tokens,
     runtime_guard_step,
@@ -150,7 +152,6 @@ from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector, needs_mamba
 from vllm_ascend.worker.v2.kvpp import KVPPRuntime
 from vllm_ascend.worker.v2.model_states import get_runner_model_state_cls
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
-from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
 from vllm_ascend.worker.v2.spec_decode import can_reuse_speculator, init_speculator
 from vllm_ascend.worker.v2.utils import (
     AscendV2KVBlockZeroer,
@@ -337,24 +338,10 @@ class NPUModelRunner(GPUModelRunner):
         set_mc2_mask(vllm_config, self.device)
 
         # msprobe dump (same as v1 NPUModelRunner; not via DFX).
-        dump_cfg = self.ascend_config.dump_config_path
-        self.debugger = None
-        if dump_cfg is not None:
-            self._debugger_started = False
-            if self.compilation_config.cudagraph_mode == CUDAGraphMode.NONE:
-                from msprobe.pytorch import PrecisionDebugger
-
-                self.debugger = PrecisionDebugger(dump_cfg)
-            else:
-                try:
-                    from msprobe.pytorch import AclGraphDumper
-                except Exception as exc:
-                    raise RuntimeError(
-                        "Failed to import AclGraphDumper from msprobe. "
-                        "Please install/rebuild msprobe with aclgraph_dump enabled."
-                    ) from exc
-
-                self.debugger = AclGraphDumper(dump_cfg)
+        self._msprobe = MsProbeDumper.bind(
+            self.ascend_config,
+            cudagraph_mode=self.compilation_config.cudagraph_mode,
+        )
         self.runtime_guard = RuntimeGuardProcessor.bind(self)
 
     @property
@@ -1802,19 +1789,12 @@ class NPUModelRunner(GPUModelRunner):
         return query_start_loc_np, num_reqs_padded
 
     def _start_dump_data(self, **kwargs) -> None:
-        if self.debugger is None or self._debugger_started:
-            return
-        self.debugger.start(self.model, **kwargs)
-        self._debugger_started = True
+        if self._msprobe is not None:
+            self._msprobe.start(self.model, **kwargs)
 
     def _finalize_dump_data(self, **kwargs) -> None:
-        if self.debugger is None or not self._debugger_started:
-            return
-        if hasattr(self.debugger, "stop"):
-            self.debugger.stop()
-            self._debugger_started = False
-
-        self.debugger.step(**kwargs)
+        if self._msprobe is not None:
+            self._msprobe.finalize(**kwargs)
 
     @staticmethod
     def _log_adaptive_verification_costs(manager: Any, slots: np.ndarray) -> None:

@@ -428,10 +428,22 @@ def uses_memfabric_pd(transfer: KVTransferConfig | None) -> bool:
     return consumer is not None
 
 
+def uses_shared_memfabric_host_pool(transfer: KVTransferConfig | None) -> bool:
+    """Whether MemFabric should back one TP-shared HiSparse Host pool."""
+    if transfer is None:
+        return False
+    if uses_memfabric_pd(transfer):
+        return True
+    return (
+        transfer.kv_connector == "HiSparseConnector"
+        and (transfer.kv_connector_extra_config or {}).get("transfer_backend") == "memfabric"
+    )
+
+
 @contextmanager
 def plan_shared_host_pool(transfer: KVTransferConfig | None) -> Iterator[None]:
-    """Select a shared Host pool only for an explicitly configured MemFabric P/D path."""
-    token = share_host_pool_for_planning.set(uses_memfabric_pd(transfer))
+    """Select a TP-shared Host pool for MemFabric P/D or standalone MemFabric HiSparse."""
+    token = share_host_pool_for_planning.set(uses_shared_memfabric_host_pool(transfer))
     try:
         yield
     finally:

@@ -96,7 +96,14 @@ class AscendEngram(nn.Module):
         if hidden_states.device.type == "npu":
             profile = get_current_hardware_profile()
             if rotation is None and profile.supports(HardwareCapability.ENGRAM_UNROTATED_GATE):
-                return fused_engram_gate(hidden_states, kv, self.q_weight, self.k_weight, token_mask, self.eps)
+                return fused_engram_gate(
+                    hidden_states,
+                    kv,
+                    self.q_weight,
+                    self.k_weight,
+                    token_mask,
+                    self.eps,
+                )
             if (
                 rotation is not None
                 and rotation.ndim == 2
