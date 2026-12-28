@@ -6,7 +6,7 @@
 from collections.abc import Sequence
 from contextlib import nullcontext
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from functools import wraps
 from inspect import signature
 from typing import Any, Literal, get_args
@@ -27,7 +27,6 @@ from vllm.model_executor.model_loader import default_loader as _default_loader
 from vllm.model_executor.model_loader import ep_weight_filter as _ep_weight_filter
 from vllm.model_executor.model_loader import utils as _loader_utils
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
-from vllm.utils.torch_utils import PIN_MEMORY
 
 from vllm_ascend.distributed.eplb.eplb_communicator import (
     AscendGlooEplbCommunicator,
@@ -40,8 +39,18 @@ from vllm_ascend.distributed.eplb.eplb_state import (
     refresh_model_routing_tables,
 )
 from vllm_ascend.distributed.eplb.explicit_transfer import stage_explicit_layer_transfer
+from vllm_ascend.distributed.eplb.hixl_migration import (
+    _AscendAsyncLayerResult,
+    _commit_ascend_maps_for_layer,
+    _prepare_commit_maps,
+    _publish_noop_cycle_ack,
+    _run_direct_layer_waves,
+    _zero_copy_wave_schedule,
+    _ZeroCopyTransferMetadata,
+)
 from vllm_ascend.distributed.eplb.placement import ACTIVE_STATIC_CONTROLLER
 from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
+from vllm_ascend.distributed.eplb.zero_copy_planner import ZeroCopyInfeasibleError
 
 _PATCH_MARKER = "_vllm_ascend_eplb_patch"
 # Old async APIs pass one target layer at a time. Preserve the augmented full
@@ -52,17 +61,6 @@ _ASCEND_EPLB_POLICIES = ("default", "stair")
 # when static EPLB maps logical expert IDs directly to local slots.
 _STATIC_EXPERT_MAPPING_EP_SIZE = -1
 _STATIC_FILTER_IDS: ContextVar[set[int] | None] = ContextVar("vllm_ascend_static_eplb_filter_ids", default=None)
-
-
-@dataclass
-class _AscendAsyncLayerResult:
-    layer_idx: int | None
-    new_physical_to_logical_map: torch.Tensor | None
-    new_logical_to_physical_map: torch.Tensor | None
-    new_logical_replica_count: torch.Tensor | None
-    transfer_metadata: Any
-    consumed_event: Any
-    is_last_result: bool
 
 
 class _DeferredConsumedEvent:
@@ -530,6 +528,17 @@ def _wrap_async_rebalance(original_rebalance):
     return _async_rebalance
 
 
+def _can_fallback_to_staged_hixl(model_state: Any, changed_layers: Sequence[int]) -> bool:
+    """Return True iff the communicator holds registered staged buffers for every changed layer."""
+    communicator = model_state.communicator
+    checker = getattr(communicator, "can_use_staged_fallback", None)
+    if callable(checker):
+        return bool(checker(changed_layers))
+    if not getattr(communicator, "_expert_buffer", ()):
+        return False
+    return all(bool(_receive_buffer_for_layer(model_state, int(layer_idx))) for layer_idx in changed_layers)
+
+
 def _wrap_async_transfer(original_transfer):
     transfer_signature = signature(original_transfer)
     stream_parameter = "stream" if "stream" in transfer_signature.parameters else "cuda_stream"
@@ -544,6 +553,17 @@ def _wrap_async_transfer(original_transfer):
         bound.apply_defaults()
         values = bound.arguments
         communicator = values["communicator"]
+        if (
+            isinstance(communicator, AscendHixlEplbCommunicator)
+            and communicator._direct_slot_mode
+            and not getattr(communicator, "_staged_fallback_active", False)
+        ):
+            if values["is_profile"]:
+                return _ZeroCopyTransferMetadata()
+            if values["rank_mapping"] is not None:
+                logger.warning("Falling back to staged transfer for rank_mapping in direct-HIXL mode")
+                return original_transfer(*bound.args, **bound.kwargs)
+            raise RuntimeError("Direct-slot HIXL must execute through _run_direct_layer_waves()")
         full_target = getattr(communicator, _EXPLICIT_TRANSFER_TARGET_ATTR, None)
         if full_target is None or not _has_explicit_sources(full_target):
             return original_transfer(*bound.args, **bound.kwargs)
@@ -602,83 +622,132 @@ def _wrap_async_worker(original_worker):
                 new_mapping = _async_worker.run_rebalance_experts(model_state, state, old_mapping, stream)
                 if old_mapping.shape != new_mapping.shape:
                     raise ValueError("EPLB planner changed the mapping shape")
+                direct_communicator = (
+                    isinstance(model_state.communicator, AscendHixlEplbCommunicator)
+                    and model_state.communicator._direct_slot_mode
+                )
+                use_direct_for_cycle = direct_communicator
+                staged_fallback_for_cycle = False
+                if direct_communicator:
+                    requested_mapping = new_mapping
+                    new_mapping = _zero_copy_wave_schedule(old_mapping, new_mapping, model_state, eplb_group)
+                    plan_error = getattr(model_state.communicator, "_zero_copy_plan_error", None)
+                    infeasible_flag = torch.tensor([int(plan_error is not None)], dtype=torch.int32, device="cpu")
+                    torch.distributed.all_reduce(infeasible_flag, group=eplb_cpu_group)
+                    staged_fallback_for_cycle = int(infeasible_flag.item()) > 0
+                    if staged_fallback_for_cycle:
+                        new_mapping = requested_mapping
                 changed_layers = torch.nonzero((old_mapping != new_mapping).any(dim=1)).flatten().tolist()
                 if not changed_layers:
-                    flag = torch.tensor([int(model_state.rebalanced)], dtype=torch.int32, device="cpu")
-                    torch.distributed.all_reduce(flag, group=eplb_cpu_group)
-                    if int(flag.item()) != eplb_cpu_group.size():
-                        model_state.rebalanced = False
-                        continue
-                    consumed_event = _async_worker.CpuGpuEvent()
-                    model_state.pending_result = _AscendAsyncLayerResult(
-                        layer_idx=None,
-                        new_physical_to_logical_map=None,
-                        new_logical_to_physical_map=None,
-                        new_logical_replica_count=None,
-                        transfer_metadata=None,
-                        consumed_event=consumed_event,
-                        is_last_result=True,
-                    )
-                    consumed_event.wait(stream=stream)
-                    assert model_state.pending_result is None
+                    _publish_noop_cycle_ack(model_state, eplb_cpu_group, stream)
                     continue
+                if staged_fallback_for_cycle:
+                    detail = plan_error or "peer_rank_zero_copy_infeasible"
+                    local_staged_ok = _can_fallback_to_staged_hixl(model_state, changed_layers)
+                    missing_buf_flag = torch.tensor([int(not local_staged_ok)], dtype=torch.int32, device="cpu")
+                    torch.distributed.all_reduce(missing_buf_flag, group=eplb_cpu_group)
+                    if int(missing_buf_flag.item()) == 0:
+                        logger.warning(
+                            "Zero-copy direct-HIXL plan infeasible (%s); falling back to staged HIXL for this cycle.",
+                            detail,
+                        )
+                        use_direct_for_cycle = False
+                    else:
+                        logger.warning(
+                            "Zero-copy direct-HIXL plan infeasible (%s) with no staged buffer; skipping cycle.",
+                            detail,
+                        )
+                        _publish_noop_cycle_ack(model_state, eplb_cpu_group, stream)
+                        continue
 
                 # Pinning may replace the tensor, and the foreground clears the
                 # communicator's target before acknowledging the last result.
                 cycle_target = new_mapping
-                new_mapping, new_logical_map, new_replica_count = _prepare_commit_maps(
-                    model_state,
-                    new_mapping,
-                )
-
-                for index, layer_idx in enumerate(changed_layers):
-                    flag = torch.tensor([int(model_state.rebalanced)], dtype=torch.int32, device="cpu")
-                    torch.distributed.all_reduce(flag, group=eplb_cpu_group)
-                    if int(flag.item()) != eplb_cpu_group.size():
-                        model_state.rebalanced = False
-                        break
-                    transfer_kwargs = {
-                        "old_layer_indices": old_mapping[layer_idx],
-                        "new_layer_indices": new_mapping[layer_idx],
-                        "expert_weights": model_state.model.expert_weights[layer_idx],
-                        "expert_weights_buffer": _receive_buffer_for_layer(model_state, layer_idx),
-                        "communicator": model_state.communicator,
-                        "ep_group": eplb_group,
-                        "is_profile": is_profile,
-                        "layer_idx": layer_idx,
-                        transfer_stream_parameter: stream,
-                    }
-                    communicator = model_state.communicator
-                    if isinstance(communicator, AscendHixlEplbCommunicator):
-                        communicator.set_consumed_event(previous_consumed_event)
-                    try:
-                        metadata = _async_worker.transfer_layer(**transfer_kwargs)
-                    finally:
-                        if isinstance(communicator, AscendHixlEplbCommunicator):
-                            communicator.set_consumed_event(None)
-                    with gpu_sync_allowed():
-                        stream.record_event().synchronize()
-                    consumed_event = _async_worker.CpuGpuEvent()
-                    model_state.pending_result = _AscendAsyncLayerResult(
-                        layer_idx=layer_idx,
-                        new_physical_to_logical_map=new_mapping[layer_idx],
-                        new_logical_to_physical_map=new_logical_map[layer_idx],
-                        new_logical_replica_count=new_replica_count[layer_idx],
-                        transfer_metadata=metadata,
-                        consumed_event=consumed_event,
-                        is_last_result=index == len(changed_layers) - 1,
+                new_logical_map = None
+                new_replica_count = None
+                if not use_direct_for_cycle:
+                    new_mapping, new_logical_map, new_replica_count = _prepare_commit_maps(
+                        model_state,
+                        new_mapping,
                     )
-                    consumed_event.wait(stream=stream)
-                    assert model_state.pending_result is None
-                    if isinstance(communicator, AscendHixlEplbCommunicator):
-                        # record() replaces the underlying event. Capture it only
-                        # after wait() has observed the foreground acknowledgement.
-                        previous_consumed_event = consumed_event._event
-                    if index == len(changed_layers) - 1:
-                        # On both supported lanes, the last workspace move may
-                        # use upstream's helper instead of the wrapped commit
-                        # path, so report completion from this worker.
-                        if rank == 0:
+
+                if staged_fallback_for_cycle:
+                    model_state.communicator._staged_fallback_active = True
+                try:
+                    for index, layer_idx in enumerate(changed_layers):
+                        if use_direct_for_cycle:
+                            try:
+                                ok, previous_consumed_event = _run_direct_layer_waves(
+                                    model_state=model_state,
+                                    old_layer_indices=old_mapping[layer_idx],
+                                    new_layer_indices=new_mapping[layer_idx],
+                                    layer_idx=layer_idx,
+                                    is_last_layer=(index == len(changed_layers) - 1),
+                                    ep_group=eplb_group,
+                                    eplb_cpu_group=eplb_cpu_group,
+                                    stream=stream,
+                                    is_profile=is_profile,
+                                )
+                            except ZeroCopyInfeasibleError as error:
+                                logger.warning(
+                                    "Zero-copy direct-HIXL layer %d infeasible (%s); aborting remaining waves.",
+                                    layer_idx,
+                                    error,
+                                )
+                                _publish_noop_cycle_ack(model_state, eplb_cpu_group, stream)
+                                break
+                            if not ok:
+                                break
+                            if index == len(changed_layers) - 1 and rank == 0:
+                                logger.info(
+                                    "%s: model=%s",
+                                    ASYNC_EPLB_CYCLE_COMMITTED_LOG,
+                                    model_state.model_name,
+                                )
+                            continue
+                        flag = torch.tensor([int(model_state.rebalanced)], dtype=torch.int32, device="cpu")
+                        torch.distributed.all_reduce(flag, group=eplb_cpu_group)
+                        if int(flag.item()) != eplb_cpu_group.size():
+                            model_state.rebalanced = False
+                            break
+                        transfer_kwargs = {
+                            "old_layer_indices": old_mapping[layer_idx],
+                            "new_layer_indices": new_mapping[layer_idx],
+                            "expert_weights": model_state.model.expert_weights[layer_idx],
+                            "expert_weights_buffer": _receive_buffer_for_layer(model_state, layer_idx),
+                            "communicator": model_state.communicator,
+                            "ep_group": eplb_group,
+                            "is_profile": is_profile,
+                            "layer_idx": layer_idx,
+                            transfer_stream_parameter: stream,
+                        }
+                        communicator = model_state.communicator
+                        if isinstance(communicator, AscendHixlEplbCommunicator):
+                            communicator.set_consumed_event(previous_consumed_event)
+                        try:
+                            metadata = _async_worker.transfer_layer(**transfer_kwargs)
+                        finally:
+                            if isinstance(communicator, AscendHixlEplbCommunicator):
+                                communicator.set_consumed_event(None)
+                        with gpu_sync_allowed():
+                            stream.record_event().synchronize()
+                        consumed_event = _async_worker.CpuGpuEvent()
+                        assert new_logical_map is not None and new_replica_count is not None
+                        model_state.pending_result = _AscendAsyncLayerResult(
+                            layer_idx=layer_idx,
+                            new_physical_to_logical_map=new_mapping[layer_idx],
+                            new_logical_to_physical_map=new_logical_map[layer_idx],
+                            new_logical_replica_count=new_replica_count[layer_idx],
+                            transfer_metadata=metadata,
+                            consumed_event=consumed_event,
+                            is_last_result=index == len(changed_layers) - 1,
+                            is_zero_copy=bool(getattr(metadata, "is_zero_copy", False)),
+                        )
+                        consumed_event.wait(stream=stream)
+                        assert model_state.pending_result is None
+                        if isinstance(communicator, AscendHixlEplbCommunicator):
+                            previous_consumed_event = consumed_event._event
+                        if index == len(changed_layers) - 1 and rank == 0:
                             if not _has_explicit_sources(cycle_target):
                                 logger.info(
                                     "%s: model=%s",
@@ -717,6 +786,9 @@ def _wrap_async_worker(original_worker):
                                         rank_transfers,
                                         cross_node_transfers,
                                     )
+                finally:
+                    if staged_fallback_for_cycle:
+                        model_state.communicator._staged_fallback_active = False
 
     @wraps(original_worker)
     def _transfer_run_periodically(*args, **kwargs):
@@ -772,13 +844,14 @@ def _move_changed_layer_to_workspace(model_state, ep_rank: int) -> None:
         assert result.new_physical_to_logical_map is not None
         assert result.new_logical_to_physical_map is not None
         assert result.new_logical_replica_count is not None
-        _eplb_state.move_from_buffer(
-            expert_weights=model_state.model.expert_weights[result.layer_idx],
-            expert_weights_buffers=_receive_buffer_for_layer(model_state, result.layer_idx),
-            transfer_metadata=result.transfer_metadata,
-            new_indices=result.new_physical_to_logical_map.numpy(),
-            ep_rank=ep_rank,
-        )
+        if not getattr(result, "is_zero_copy", False):
+            _eplb_state.move_from_buffer(
+                expert_weights=model_state.model.expert_weights[result.layer_idx],
+                expert_weights_buffers=_receive_buffer_for_layer(model_state, result.layer_idx),
+                transfer_metadata=result.transfer_metadata,
+                new_indices=result.new_physical_to_logical_map.numpy(),
+                ep_rank=ep_rank,
+            )
         _commit_ascend_maps_for_layer(
             model_state,
             result.new_physical_to_logical_map,
@@ -790,58 +863,6 @@ def _move_changed_layer_to_workspace(model_state, ep_rank: int) -> None:
         model_state.rebalanced = False
     model_state.pending_result = None
     result.consumed_event.record()
-
-
-def _pin_host_map(src: torch.Tensor) -> torch.Tensor:
-    if PIN_MEMORY and src.is_cpu and not src.is_pinned():
-        return src.pin_memory()
-    return src
-
-
-def _prepare_commit_maps(
-    model_state,
-    physical_map: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    logical_map, replica_count = _eplb_state.compute_logical_maps(
-        physical_map,
-        model_state.logical_to_physical_map.shape[1],
-    )
-    padding = model_state.logical_to_physical_map.shape[-1] - logical_map.shape[-1]
-    if padding < 0:
-        raise ValueError("Async EPLB produced more replicas than the configured capacity")
-    if padding:
-        logical_map = torch.nn.functional.pad(logical_map, (0, padding), value=-1)
-    return (
-        _pin_host_map(physical_map),
-        _pin_host_map(logical_map),
-        _pin_host_map(replica_count),
-    )
-
-
-def _copy_host_map(src: torch.Tensor, dst: torch.Tensor) -> None:
-    dst.copy_(src, non_blocking=True)
-
-
-def _commit_ascend_maps_for_layer(
-    model_state,
-    physical_to_logical_map: torch.Tensor,
-    logical_to_physical_map: torch.Tensor,
-    logical_replica_count: torch.Tensor,
-    layer_idx: int,
-) -> None:
-    physical_dst = model_state.physical_to_logical_map[layer_idx]
-    if physical_to_logical_map.shape != physical_dst.shape:
-        raise ValueError("Async EPLB cannot change the number of physical experts")
-    _copy_host_map(physical_to_logical_map, physical_dst)
-
-    logical_dst = model_state.logical_to_physical_map[layer_idx]
-    if logical_to_physical_map.shape != logical_dst.shape:
-        raise ValueError("Prepared logical map does not match the configured capacity")
-    _copy_host_map(logical_to_physical_map, logical_dst)
-    _copy_host_map(
-        logical_replica_count,
-        model_state.logical_replica_count[layer_idx],
-    )
 
 
 def _patch_changed_layer_transfer() -> None:
@@ -889,17 +910,18 @@ def _wrap_move_to_workspace(original_move, model_state_parameter: str = "model_s
                 result = original_move(*bound.args, **bound.kwargs)
             if layer_idx is not None:
                 refresh_model_routing_tables(model_state, layer_idx)
-                export_map = getattr(model_state, "_placement_export_map", None)
-                committed_layer_map = getattr(pending_result, "new_physical_to_logical_map", None)
-                if export_map is not None and committed_layer_map is not None:
-                    export_map[layer_idx].copy_(committed_layer_map)
-                    on_committed = getattr(model_state, "_on_placement_layer_committed", None)
-                    if on_committed is not None:
-                        on_committed()
-                if full_target is not None and hasattr(full_target, "predicted_mean_ratios"):
-                    predicted_ratio = full_target.predicted_mean_ratios[layer_idx]
-                    if np.isfinite(predicted_ratio):
-                        model_state._last_committed_mean_ratios[layer_idx] = predicted_ratio
+                if not getattr(pending_result, "is_wave_quiesce", False):
+                    export_map = getattr(model_state, "_placement_export_map", None)
+                    committed_layer_map = getattr(pending_result, "new_physical_to_logical_map", None)
+                    if export_map is not None and committed_layer_map is not None:
+                        export_map[layer_idx].copy_(committed_layer_map)
+                        on_committed = getattr(model_state, "_on_placement_layer_committed", None)
+                        if on_committed is not None:
+                            on_committed()
+                    if full_target is not None and hasattr(full_target, "predicted_mean_ratios"):
+                        predicted_ratio = full_target.predicted_mean_ratios[layer_idx]
+                        if np.isfinite(predicted_ratio):
+                            model_state._last_committed_mean_ratios[layer_idx] = predicted_ratio
             if is_last_result:
                 _clear_transfer_target(model_state.communicator)
                 hixl_timings = getattr(model_state.communicator, "_eplb_hixl_phase_timings", [])

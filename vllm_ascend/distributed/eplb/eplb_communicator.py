@@ -718,15 +718,23 @@ class AscendHixlEplbCommunicator(_LayoutReceiveBuffers, EplbCommunicator):
         self,
         cpu_group: ProcessGroup,
         all_expert_weights: Sequence[Sequence[Any]],
-        expert_buffer: Sequence[Any],
+        expert_buffer: Sequence[Any] = (),
+        direct_slot_mode: bool = False,
     ) -> None:
         self._cpu_group = cpu_group
         self._rank = cpu_group.rank()
         self._world_size = cpu_group.size()
         self._all_expert_weights = all_expert_weights
-        # HIXL READs land in the buffer of every layout, so the session has to register all of them.
-        group_buffers = self._init_receive_buffers(expert_buffer, all_expert_weights)
-        self._expert_buffer = tuple(view for group in group_buffers for view in group)
+        self._direct_slot_mode = bool(direct_slot_mode)
+        self._staged_fallback_active = False
+        if self._direct_slot_mode and not expert_buffer:
+            self._expert_buffers_by_layer = [()] * len(all_expert_weights)
+            self._expert_buffer: tuple[Any, ...] = ()
+        else:
+            # HIXL READs land in the buffer of every layout, so the session has to register all of them.
+            group_buffers = self._init_receive_buffers(expert_buffer, all_expert_weights)
+            self._expert_buffer = tuple(view for group in group_buffers for view in group)
+        self._quiesced_local_slots: set[tuple[int, int]] | None = None
         self._stream: torch.Stream | None = None
         self._consumed_event: torch.Event | None = None
         self._session: _HixlSession | None = None
@@ -737,8 +745,10 @@ class AscendHixlEplbCommunicator(_LayoutReceiveBuffers, EplbCommunicator):
         self._pending_bytes = 0
 
     def _prepare(self) -> None:
-        if not self._all_expert_weights or not self._all_expert_weights[0] or not self._expert_buffer:
-            raise ValueError("HIXL EPLB requires expert weights and receive buffers")
+        if not self._all_expert_weights or not self._all_expert_weights[0]:
+            raise ValueError("HIXL EPLB requires expert weights")
+        if not self._direct_slot_mode and not self._expert_buffer:
+            raise ValueError("HIXL EPLB requires a receive buffer")
         first_view = self._all_expert_weights[0][0]
         first_tensors = self._storage_tensors(first_view)
         if not first_tensors:
@@ -853,6 +863,89 @@ class AscendHixlEplbCommunicator(_LayoutReceiveBuffers, EplbCommunicator):
         # Receiver-initiated HIXL READs access pre-registered live weights.
         pass
 
+    def set_direct_wave_context(
+        self,
+        quiesced_local_slots: Sequence[tuple[int, int]],
+        *,
+        wave: Any | None = None,
+        live_routing_table: Any | None = None,
+        live_replica_counts: Any | None = None,
+    ) -> None:
+        if not self._direct_slot_mode:
+            raise RuntimeError("direct wave context requires direct_slot_mode=True")
+        if wave is not None and live_routing_table is not None and live_replica_counts is not None:
+            from vllm_ascend.distributed.eplb.zero_copy_planner import assert_wave_targets_detached
+
+            with gpu_sync_allowed():
+                tbl_list = (
+                    live_routing_table.detach().cpu().tolist()
+                    if hasattr(live_routing_table, "detach")
+                    else live_routing_table
+                )
+                cnt_list = (
+                    live_replica_counts.detach().cpu().tolist()
+                    if hasattr(live_replica_counts, "detach")
+                    else live_replica_counts
+                )
+            assert_wave_targets_detached(
+                wave,
+                tbl_list,
+                cnt_list,
+                self._world_size,
+                self._num_local_experts,
+            )
+        self._quiesced_local_slots = {(int(rank), int(slot)) for rank, slot in quiesced_local_slots}
+
+    def add_recv_direct(
+        self,
+        layer_idx: int,
+        dst_slot: int,
+        src_rank: int,
+        src_slot: int,
+        live_dst_views: Sequence[Any],
+    ) -> None:
+        if not self._direct_slot_mode:
+            raise RuntimeError("add_recv_direct requires direct_slot_mode=True")
+        if self._quiesced_local_slots is None:
+            raise RuntimeError("set_direct_wave_context() must precede direct receives")
+        key = (self._rank, int(dst_slot))
+        if key not in self._quiesced_local_slots:
+            raise RuntimeError(f"direct destination slot {key} was not quiesced")
+        if not 0 <= int(src_rank) < self._world_size:
+            raise ValueError(f"invalid source rank {src_rank}")
+        if not 0 <= int(src_slot) < self._num_local_experts:
+            raise ValueError(f"invalid source slot {src_slot}")
+        peer_meta = self._remote_send_meta.get(int(src_rank))
+        if peer_meta is None:
+            raise RuntimeError(f"missing HIXL metadata for source rank {src_rank}")
+        if not live_dst_views:
+            raise ValueError("direct receive requires destination weight views")
+        self._layer_idx = int(layer_idx)
+        descriptors = self._pending_reads.setdefault(int(src_rank), [])
+        for tensor_idx, view in enumerate(live_dst_views):
+            dst_tensors = self._storage_tensors(view)
+            if len(dst_tensors) == 1 and hasattr(view, "data_ptr"):
+                dst_tensor = dst_tensors[0].narrow(0, int(dst_slot), 1)
+                dst_stride = dst_tensors[0].nbytes // self._num_local_experts
+            else:
+                if not 0 <= int(dst_slot) < len(dst_tensors):
+                    raise ValueError(f"invalid destination slot {dst_slot}")
+                dst_tensor = dst_tensors[int(dst_slot)]
+                dst_stride = dst_tensor.nbytes
+            remote_addresses, remote_stride = peer_meta[(int(layer_idx), tensor_idx)]
+            if dst_stride != remote_stride or dst_tensor.nbytes != remote_stride:
+                raise RuntimeError(
+                    f"HIXL direct receive size {dst_tensor.nbytes} does not match remote stride {remote_stride}"
+                )
+            descriptors.append((dst_tensor.data_ptr(), remote_addresses[int(src_slot)], remote_stride))
+            self._pending_bytes += remote_stride
+
+    def can_use_staged_fallback(self, layer_indices: Sequence[int]) -> bool:
+        """Return True iff registered staged receive buffers exist for every changed layer."""
+        if not self._expert_buffer:
+            return False
+        return all(bool(self.expert_buffer_for_layer(int(layer_idx))) for layer_idx in layer_indices)
+
     def add_recv(
         self,
         tensors: list[torch.Tensor],
@@ -873,7 +966,13 @@ class AscendHixlEplbCommunicator(_LayoutReceiveBuffers, EplbCommunicator):
 
     def execute(self) -> None:
         session = self._require_session()
-        if self._layer_idx is None:
+        if self._direct_slot_mode:
+            if getattr(self, "_staged_fallback_active", False):
+                if self._layer_idx is None:
+                    raise RuntimeError("set_transfer_context() must precede staged HIXL fallback execution")
+            elif self._quiesced_local_slots is None:
+                raise RuntimeError("set_direct_wave_context() must precede direct HIXL execution")
+        elif self._layer_idx is None:
             raise RuntimeError("set_transfer_context() must precede HIXL execution")
         phase_started_at = time.perf_counter()
         local_error: Exception | None = None
@@ -922,6 +1021,7 @@ class AscendHixlEplbCommunicator(_LayoutReceiveBuffers, EplbCommunicator):
             self._pending_bytes = 0
             self._expert_to_src_row = None
             self._layer_idx = None
+            self._quiesced_local_slots = None
 
     @property
     def needs_profile_buffer_reservation(self) -> bool:
