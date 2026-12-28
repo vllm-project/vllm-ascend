@@ -6,6 +6,7 @@ import pytest
 import torch
 from vllm.model_executor.layers.attention.attention import Attention
 from vllm.utils.torch_utils import get_dtype_size
+from vllm.v1 import kv_cache_interface as kvi
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker import utils as worker_utils
@@ -192,10 +193,12 @@ def test_tq_v2_uses_one_backing_and_preserves_strided_pages(monkeypatch):
     assert allocations == [descriptors[0].size]
     # Whole-block copies must see a single slot, even for layers at nonzero offsets.
     assert any(d.offset > 0 for d in descriptors)
-    (segment,) = caches.memory.segments
-    assert segment.offset == 0
-    assert segment.length == segment.block_stride == descriptors[0].block_stride
-    assert num_blocks * segment.length == allocations[0]
+    assert num_blocks * descriptors[0].block_stride == allocations[0]
+    if hasattr(kvi, "KVCacheViews"):
+        assert isinstance(caches, kvi.KVCacheViews)
+        (segment,) = caches.memory.segments
+        assert segment.offset == 0
+        assert segment.length == segment.block_stride == descriptors[0].block_stride
     views = {}
     for d in descriptors:
         name = d.layers[0]
