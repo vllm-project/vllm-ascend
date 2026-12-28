@@ -1234,11 +1234,11 @@ def test_prepare_engram_batches_host_uva_tp_all_gather(monkeypatch, use_output_b
         expected = torch.cat([part, part + 100.0], dim=1).flatten(1)
         if output_buffers is not None:
             assert lookups[lid] is output_buffers[lid]
-            torch.testing.assert_close(lookups[lid][:num_local_tokens], expected)
+            torch.testing.assert_close(lookups[lid][:num_local_tokens], expected, rtol=0, atol=0)
             assert torch.all(lookups[lid][num_local_tokens:] == 0)
         else:
             assert lookups[lid].shape == (num_local_tokens, 16)
-            torch.testing.assert_close(lookups[lid], expected)
+            torch.testing.assert_close(lookups[lid], expected, rtol=0, atol=0)
 
 
 def test_prepare_engram_skips_batch_all_gather_when_dp_gt_1(monkeypatch):
