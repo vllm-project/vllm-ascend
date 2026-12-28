@@ -107,6 +107,10 @@ def _encode_prefill_indexpool_fp8(vectors, *, output_dtype=torch.float32):
     return encode_indexpool_fp8_ops.round_prefill_fp8_rows(transformed, output_dtype=output_dtype).view_as(vectors)
 
 
+def _supports_eager_indexpool(indexer):
+    return indexer.use_eager_fp8_encoding and indexer.ratio == 4 and indexer.rope_dim == 64
+
+
 def _supports_indexpool_rope_positions(positions, sections):
     return positions.ndim == 1 or (positions.ndim == 2 and positions.shape[0] == 3 and bool(sections))
 
@@ -384,6 +388,20 @@ class FlashIndexPool(nn.Module):
         )
         return self._encode_fp8(rotated, full_graph=full_graph, output_dtype=output_dtype), weight
 
+    def _supports_eager_keypool(self, raw, group_map):
+        return (
+            HAS_TRITON
+            and _supports_eager_indexpool(self)
+            and (raw.dtype == torch.bfloat16 or (group_map is not None and raw.dtype == torch.float32))
+            and raw.device.type == "npu"
+            and self.key_norm.weight.dtype == torch.float32
+            and self.key_norm.weight.is_contiguous()
+            and 128 <= raw.shape[0] <= 1024
+            and keypool_enabled()
+            and self.key_projection.weight.is_contiguous()
+            and self.intra_group_ape.is_contiguous()
+        )
+
     def encode_keys(
         self,
         raw,
@@ -425,23 +443,7 @@ class FlashIndexPool(nn.Module):
             )
             if factors is not None:
                 return self._encode_fp8(pooled, full_graph=full_graph)
-        elif (
-            not decode_pool
-            and HAS_TRITON
-            and eager_prefill
-            and self.use_eager_fp8_encoding
-            and not full_graph
-            and (raw.dtype == torch.bfloat16 or (group_map is not None and raw.dtype == torch.float32))
-            and self.ratio == 4
-            and self.rope_dim == 64
-            and raw.device.type == "npu"
-            and self.key_norm.weight.dtype == torch.float32
-            and self.key_norm.weight.is_contiguous()
-            and 128 <= groups <= 1024
-            and keypool_enabled()
-            and self.key_projection.weight.is_contiguous()
-            and self.intra_group_ape.is_contiguous()
-        ):
+        elif eager_prefill and not decode_pool and not full_graph and self._supports_eager_keypool(raw, group_map):
             pooled = pool_complete_groups(raw, value_weight, gate_weight, self.intra_group_ape)
             normalization = (self.key_norm.weight, pool_norm_ops.token_key_norm_inverse(pooled, self.eps))
         else:
@@ -1568,6 +1570,9 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
         ratio = indexer.ratio
         segments = []
         eager_prefill = self.use_cann_prefill and is_prefill_batch(meta)
+        total_groups = 0
+        input_end = 0
+        history_end = None
         for request, seq_len in enumerate(meta.seq_lens):
             start, stop = meta.query_start_loc[request : request + 2]
             if start == stop:
@@ -1580,7 +1585,15 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             first_token = first_group * ratio
             past = max(0, context_len - first_token)
             first_new = start + max(0, first_token - context_len)
-            segments.append((request, first_token, past, first_new, (end_group - first_group) * ratio))
+            groups = end_group - first_group
+            rows = groups * ratio
+            segments.append((request, first_token, past, first_new, rows))
+            if eager_prefill:
+                total_groups += groups
+                input_end = max(input_end, first_new + rows - past)
+                if past:
+                    end = first_token + past
+                    history_end = end if history_end is None else max(history_end, end)
         if not segments:
             return
 
@@ -1590,21 +1603,16 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             # Limit the mapped path to partial groups. Computing a full shared
             # factor table on a cache miss can add latency to a no-history batch.
             eager_prefill
-            and any(past for _, _, past, _, _ in segments)
-            and indexer.use_eager_fp8_encoding
-            and ratio == 4
-            and indexer.rope_dim == 64
+            and history_end is not None
+            and total_groups <= 4096
+            and _supports_eager_indexpool(indexer)
             and keys.is_contiguous()
             and keys.device == cache.device == positions.device
             and positions.dtype == torch.int64
             and _supports_indexpool_rope_positions(positions, indexer.sections)
-            and sum(count // ratio for _, _, _, _, count in segments) <= 4096
             and cache.storage_offset() % 8 == 0
-            and all(
-                new + count - past <= min(keys.shape[0], positions.shape[-1])
-                and (not past or first + past <= meta.block_table.shape[-1] * block_size)
-                for _, first, past, new, count in segments
-            )
+            and input_end <= min(keys.shape[0], positions.shape[-1])
+            and history_end <= meta.block_table.shape[-1] * block_size
             and supports_paged_cache_copy(cache, meta.block_table[segments[0][0]], block_size)
         )
 
