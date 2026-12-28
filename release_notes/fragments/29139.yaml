@@ -1,0 +1,7 @@
+pr: 29139
+entries:
+  - category: bugfix
+    text: >-
+      GLM-5.3-Flash and GLM-5.4 now honor video sampling options set with
+      --mm-processor-kwargs when constructing prompts. Raw video requests
+      no longer fail with a timestamp count mismatch caused by these defaults.
