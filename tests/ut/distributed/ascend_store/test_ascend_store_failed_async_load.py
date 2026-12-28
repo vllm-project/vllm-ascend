@@ -762,3 +762,29 @@ def test_close_stops_engine_owned_transfer_threads(engine_factory):
     for engine in engines:
         engine.close()
     assert all(not thread.is_alive() for thread in owned_threads)
+
+
+def test_closing_one_engine_keeps_sibling_threads_and_allows_new_engine(engine_factory):
+    a = engine_factory()
+    b = engine_factory(layout="two_attention")
+    threads_a = [a.pool.kv_send_thread, a.pool.kv_recv_thread]
+    threads_b = [b.pool.kv_send_thread, b.pool.kv_recv_thread]
+    assert all(thread is not None and thread.is_alive() for thread in threads_a + threads_b)
+    a.close()
+    for thread in threads_a:
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+    # Closing one engine must not stop a sibling engine's transfer threads.
+    assert all(thread.is_alive() for thread in threads_b)
+    # Repeated close is safe and does not restart threads.
+    a.close()
+    assert all(not thread.is_alive() for thread in threads_a)
+    # A new engine after close gets fresh working threads of its own.
+    c = engine_factory()
+    threads_c = [c.pool.kv_send_thread, c.pool.kv_recv_thread]
+    assert all(thread is not None and thread.is_alive() for thread in threads_c)
+    b.close()
+    c.close()
+    for thread in threads_b + threads_c:
+        thread.join(timeout=5)
+        assert not thread.is_alive()
