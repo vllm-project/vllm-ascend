@@ -42,7 +42,7 @@ def test_gated_mul_replay(dtype, threshold):
     op = AscendMulAndSilu if threshold is None else AscendFatreluAndMul
     layer = object.__new__(op)
     layer.threshold = threshold
-    with patch("vllm_ascend.ops.triton.activation.gated_mul.gated_mul", wraps=gated_mul) as kernel:
+    with patch("vllm_ascend.ops.activation.gated_mul", wraps=gated_mul) as kernel:
         layer.forward_oot(x)
         kernel.assert_not_called()
         with torch.npu.graph(graph):

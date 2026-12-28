@@ -1,0 +1,7 @@
+pr: 28770
+entries:
+  - category: performance
+    text: >-
+      Fused gated MLP activations during ACL graph replay for MiniCPM and Molmo.
+      With two BF16 input rows on one Ascend 910B3, median activation latency
+      fell by 16.6% at the MiniCPM width and 36.9% at the Molmo width.

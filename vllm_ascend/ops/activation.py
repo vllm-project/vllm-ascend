@@ -30,6 +30,9 @@ from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.device.device_op import DeviceOperator
 
+if HAS_TRITON:
+    from vllm_ascend.ops.triton.activation.gated_mul import gated_mul
+
 
 def _can_use_gated_mul(x: torch.Tensor) -> bool:
     return (
@@ -51,8 +54,6 @@ class AscendFatreluAndMul(FatreluAndMul):
     def forward_oot(self, x: torch.Tensor) -> torch.Tensor:
         if not _can_use_gated_mul(x):
             return self.forward_native(x)
-        from vllm_ascend.ops.triton.activation.gated_mul import gated_mul
-
         return gated_mul(x, self.threshold)
 
 
@@ -60,8 +61,6 @@ class AscendMulAndSilu(MulAndSilu):
     def forward_oot(self, x: torch.Tensor) -> torch.Tensor:
         if not _can_use_gated_mul(x):
             return self.forward_native(x)
-        from vllm_ascend.ops.triton.activation.gated_mul import gated_mul
-
         return gated_mul(x)
 
 
