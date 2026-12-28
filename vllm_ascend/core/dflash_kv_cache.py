@@ -1,0 +1,187 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
+"""A 9 MiB BF16 draft page can pad every ~2.28 MiB QFA/GDN page to 9 MiB (TP2).
+
+Keep LBHNC so Mooncake can shard heads across unequal TP ranks when a logical
+block spans multiple 128-token kernel pages. BLHNC cannot yet transfer these
+split pages. The full draft keeps the target block table but occupies its own
+region. A smaller draft window can reuse target slots at distinct block IDs
+from the same BlockPool, without widening any target layers.
+
+TODO: retire this workaround when upstream separates the draft pool or Ascend
+supports large kernel blocks with BLHNC and disaggregated serving.
+"""
+
+from collections import defaultdict
+from dataclasses import replace
+from math import gcd, lcm
+
+import torch
+from vllm.config import VllmConfig
+from vllm.utils.math_utils import round_up
+from vllm.v1.attention.backend import MultipleOf
+from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
+from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheSpec, MambaSpec
+from vllm.v1.kv_cache_layout import KVCacheLayout
+
+from vllm_ascend.ascend_config import KVPPConfig
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, SlidingWindowSpec
+from vllm_ascend.utils import is_qfa_int8_kv_quant
+
+
+def _supports_dflash_pools(config: VllmConfig) -> bool:
+    speculative = getattr(config, "speculative_config", None)
+    if speculative is None or speculative.method != "dflash" or not is_qfa_int8_kv_quant(config):
+        return False
+    if config.cache_config.get_resolved_kv_cache_layout() is not KVCacheLayout.LBHNC:
+        return False
+    if config.model_config.supports_kv_cache_grouping or config.scheduler_config.disable_hybrid_kv_cache_manager:
+        return False
+    parallel = config.parallel_config
+    if (
+        parallel.pipeline_parallel_size,
+        parallel.prefill_context_parallel_size,
+        parallel.decode_context_parallel_size,
+        KVPPConfig.from_vllm_config(config).size,
+    ) != (1, 1, 1, 1):
+        return False
+
+    # These workers align different window spans using the peers' kernel block sizes.
+    transfer = config.kv_transfer_config
+    return transfer is None or (
+        transfer.kv_connector in ("MooncakeConnectorV2", "MooncakePullConnector", "MooncakePushConnector")
+        and transfer.kv_connector_module_path is None
+        and not transfer.get_from_extra_config("use_layerwise", False)
+    )
+
+
+def _target_specs(config: VllmConfig, groups: list[KVCacheGroup]) -> set[KVCacheSpec] | None:
+    """Recognize the same QFA/state and draft layout before and after compaction."""
+    if not _supports_dflash_pools(config):
+        return None
+    states: set[KVCacheSpec] = set()
+    attention: set[KVCacheSpec] = set()
+    has_draft = False
+    for spec in (s for g in groups for s in g.kv_cache_specs.values()):
+        if isinstance(spec, MambaSpec):
+            states.add(spec)
+        elif isinstance(spec, (FullAttentionSpec, SlidingWindowSpec)) and spec.is_draft:
+            if not spec.dcp_sharded or spec.dtype != torch.bfloat16:
+                return None
+            has_draft = True
+        elif isinstance(spec, FullAttentionSpec) and spec.dtype == torch.int8 and spec.state_content_bytes is not None:
+            attention.add(spec)
+        else:
+            return None
+    targets = states | attention
+    if not (states and attention and has_draft) or len({s.page_size_bytes for s in targets}) != 1:
+        return None
+    return targets
+
+
+def _pools_by_page_size(groups: list[KVCacheGroup]) -> list[list[KVCacheGroup]]:
+    """Project groups for physical placement only. The scheduler keeps the original groups."""
+    pools: dict[int, list[KVCacheGroup]] = defaultdict(list)
+    for group in groups:
+        by_page: dict[int, dict[str, KVCacheSpec]] = defaultdict(dict)
+        for name, spec in group.kv_cache_specs.items():
+            by_page[spec.page_size_bytes][name] = spec
+        for page, specs in by_page.items():
+            pools[page].append(replace(group, kv_cache_specs=specs))
+    return list(pools.values())
+
+
+def get_dflash_pools(config: VllmConfig, groups: list[KVCacheGroup]) -> list[list[KVCacheGroup]] | None:
+    if not _target_specs(config, groups):
+        return None
+    pools = _pools_by_page_size(groups)
+    return pools if len(pools) > 1 else None
+
+
+def _target_alignment(spec: KVCacheSpec) -> int:
+    if isinstance(spec, MambaSpec):
+        # v0.35 aligns states, newer vLLM aligns individual components.
+        return lcm(
+            spec.get_block_stride_alignment(),
+            getattr(spec, "state_alignment", 1),
+            getattr(spec, "component_alignment", 1),
+        )
+    alignment = spec.block_stride_alignment
+    if isinstance(alignment, MultipleOf):
+        # Each QFA kernel page starts on an FP32 K-descale boundary.
+        return (spec.block_size // gcd(spec.block_size, alignment.base)) * torch.float32.itemsize
+    return spec.get_block_stride_alignment()
+
+
+def _resize_window(group: KVCacheGroup, target_bytes: int, prefix_unit: int | None) -> KVCacheGroup:
+    """Keep a whole number of kernel pages and preserve the scheduler block size."""
+    specs = set(group.kv_cache_specs.values())
+    if len(specs) != 1:
+        return group
+    spec = specs.pop()
+    if not isinstance(spec, SlidingWindowSpec) or not isinstance(spec.block_stride_alignment, MultipleOf):
+        return group
+    # A sub-kernel hash unit can only be a partial hit. Keep it as an
+    # alignment constraint and let vLLM validate the final manager's support.
+    kernel = spec.block_stride_alignment.base
+    unit = lcm(kernel, prefix_unit or 1)
+    limit = min(group.block_size, target_bytes * group.block_size // spec.real_page_size_bytes)
+    if prefix_unit is not None and prefix_unit >= kernel:
+        limit = prefix_unit
+    for span in range(limit // unit * unit, 0, -unit):
+        if group.block_size % span == 0:
+            resized = replace(spec, block_size=span, page_size_padded=None)
+            # Pad only the window to join the uniform target pool. Each kernel
+            # page must still start on a whole BF16 element after the split.
+            kernel_pages = span // kernel
+            if (
+                resized.real_page_size_bytes <= target_bytes
+                and target_bytes % (kernel_pages * spec.dtype.itemsize) == 0
+            ):
+                resized = replace(resized, page_size_padded=target_bytes)
+            return replace(group, block_size=span, kv_cache_specs=dict.fromkeys(group.layer_names, resized))
+    return group
+
+
+def _bytes_per_block(groups: list[KVCacheGroup]) -> int:
+    return sum(max(g.page_size_bytes for g in pool) for pool in _pools_by_page_size(groups))
+
+
+def compact_dflash_pages(config: VllmConfig, groups: list[KVCacheGroup]) -> list[KVCacheGroup]:
+    targets = _target_specs(config, groups)
+    if not targets:
+        return groups
+    pages = {s.page_size_bytes for group in groups for s in group.kv_cache_specs.values()}
+    target_bytes = round_up(max(s.real_page_size_bytes for s in targets), lcm(*map(_target_alignment, targets)))
+    if len(pages) != 1 or target_bytes >= pages.pop():
+        return groups
+
+    padded = {spec: replace(spec, page_size_padded=target_bytes) for spec in targets}
+    prefix_unit = config.cache_config.prefix_match_unit
+    compact = []
+    for group in groups:
+        if issubclass(group.manager_cls, DFlashSlidingWindowManager):
+            group = _resize_window(group, target_bytes, prefix_unit)
+        else:
+            layers = {name: padded.get(spec, spec) for name, spec in group.kv_cache_specs.items()}
+            group = replace(group, kv_cache_specs=layers)
+        if any(s.page_size_bytes % s.get_block_stride_alignment() for s in group.kv_cache_specs.values()):
+            return groups
+        compact.append(group)
+
+    # A separate full draft region may cost more than padding on small models.
+    size = _bytes_per_block(compact)
+    if prefix_unit is not None:
+        # Compare the block IDs needed to cover one original block per group.
+        # Very short windows can erase the savings from smaller pages.
+        unsplit = compact.copy()
+        blocks = len(groups)
+        for i, (old, new) in enumerate(zip(groups, compact)):
+            if prefix_unit < new.block_size < old.block_size:
+                unsplit[i] = old
+                blocks += old.block_size // new.block_size - 1
+        if blocks > len(groups):
+            unsplit_size = _bytes_per_block(unsplit)
+            if blocks * size >= len(groups) * unsplit_size:
+                compact, size = unsplit, unsplit_size
+    return compact if size < max(g.page_size_bytes for g in groups) else groups

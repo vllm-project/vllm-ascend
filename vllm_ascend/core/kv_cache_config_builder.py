@@ -36,6 +36,7 @@ from vllm.v1.kv_cache_interface import (
 
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.attention.context_parallel.generic_dcp import adjust_dcp_kv_cache_interleave_size
+from vllm_ascend.core.dflash_kv_cache import compact_dflash_pages, get_dflash_pools
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
@@ -317,7 +318,8 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                 else:
                     groups = _get_kimi_k3_dspark_mixed_kv_cache_groups(specs, layer_configs=configs)
         if groups is None:
-            return super().get_kv_cache_groups(vllm_config, configs)
+            native = super().get_kv_cache_groups(vllm_config, configs)
+            return compact_dflash_pages(vllm_config, native)
         return [
             KVCacheGroup.from_layers(
                 {name: replace(configs[name], spec=layout) for name, layout in get_group_layer_layouts(group).items()},
@@ -367,8 +369,8 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                 config = get_step5_kv_cache_config_from_groups(vllm_config, legacy_groups, num_blocks)
             elif is_qwen4_exp_kv_cache_groups(kv_cache_groups):
                 config = get_qwen4_exp_kv_cache_config(vllm_config, kv_cache_groups, num_blocks=num_blocks)
-            elif (pools := _get_native_replicated_draft_pools(kv_cache_groups)) is not None:
-                config = self._place_native_replicated_draft_pools(vllm_config, kv_cache_groups, pools, num_blocks)
+            elif (pools := _get_disjoint_pools(vllm_config, kv_cache_groups)) is not None:
+                config = self._place_disjoint_pools(vllm_config, kv_cache_groups, pools, num_blocks)
             elif tq_cache.uses_turboquant_groups(legacy_groups) or _has_deepseek_v4_layout(legacy_groups):
                 config = _place_deepseek_v4_cache(vllm_config, kv_cache_groups, legacy_groups, num_blocks)
             if config is None:
@@ -376,7 +378,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             config.kv_cache_groups = kv_cache_groups
             return _attach_transfer_and_speculation_metadata(vllm_config, config)
 
-    def _place_native_replicated_draft_pools(self, vllm_config, groups, pools, num_blocks):
+    def _place_disjoint_pools(self, vllm_config, groups, pools, num_blocks):
         build_pool = super().get_kv_cache_config_from_groups
         configs = [build_pool(vllm_config, pool, num_blocks) for pool in pools]
         assert all(config.num_blocks == num_blocks for config in configs)
@@ -429,7 +431,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             return qwen_bytes
         if is_step5_groups(kv_cache_groups):
             return get_step5_pool_bytes_per_block(kv_cache_groups)
-        if (pools := _get_native_replicated_draft_pools(native_groups)) is not None:
+        if (pools := _get_disjoint_pools(vllm_config, native_groups)) is not None:
             return sum(_upstream_pool_bytes_per_block(vllm_config, pool) for pool in pools)
         if is_deepseek_v41_cache(kv_cache_groups):
             return get_deepseek_v41_pool_bytes_per_block(kv_cache_groups)
@@ -512,10 +514,14 @@ def _annotate_dspark_groups(groups, layer_configs):
     ]
 
 
-def _get_native_replicated_draft_pools(groups):
-    """Reserve a disjoint backing region for each replicated dense draft group."""
+def _get_disjoint_pools(vllm_config, groups: list[KVCacheGroup]) -> list[list[KVCacheGroup]] | None:
+    """Use the same uniform pools for byte accounting and descriptor placement."""
     if not any(issubclass(group.manager_cls, MambaManager) for group in groups):
         return None
+    if (pools := get_dflash_pools(vllm_config, groups)) is not None:
+        return pools
+
+    # Reserve a disjoint backing region for each replicated dense draft group.
     target_groups = []
     draft_pools = []
     for group in groups:
