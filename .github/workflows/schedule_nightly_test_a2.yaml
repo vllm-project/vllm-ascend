@@ -127,6 +127,7 @@ jobs:
     outputs:
       run: ${{ steps.parse.outputs.run }}
       filter: ${{ steps.parse.outputs.filter }}
+      pr_all: ${{ steps.parse.outputs.pr_all }}
       ref: ${{ steps.parse.outputs.ref }}
     steps:
       - name: Parse trigger
@@ -143,6 +144,8 @@ jobs:
               core.setOutput('run', 'true');
               if (testCases === 'all') {
                 core.setOutput('filter', 'all');
+                // PR comments pass the PR number. Scheduled and Daily runs use empty or daily-* IDs.
+                core.setOutput('pr_all', /^[1-9][0-9]*$/.test(context.payload.inputs?.request_id || ''));
               } else {
                 core.setOutput('filter', ',' + testCases.split(',').map(s => s.trim()).join(',') + ',');
               }
@@ -343,11 +346,11 @@ jobs:
       bisect_no_verify_bad: ${{ fromJSON(inputs.bisect_args_json || '{}').no_verify_bad || false }}
       bisect_force_initial_build: ${{ fromJSON(inputs.bisect_args_json || '{}').force_initial_build || false }}
       bisect_config_base_path: ''
-      # Match A5: reserve both nodes for Recipe only when the case is named.
       should_run: >-
         ${{
           needs.parse-trigger.outputs.run == 'true' && (
-            (needs.parse-trigger.outputs.filter == 'all' && matrix.test_config['run-on-recipe'] != true) ||
+            (needs.parse-trigger.outputs.filter == 'all' &&
+              (needs.parse-trigger.outputs.pr_all == 'true' || matrix.test_config['run-on-recipe'] != true)) ||
             contains(needs.parse-trigger.outputs.filter, format(',{0},', matrix.test_config.name))
           )
         }}
@@ -432,7 +435,8 @@ jobs:
       image: "swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend${{ inputs.image_repo_suffix }}:nightly-ci-${{ matrix.vllm_ascend_branch }}-a2${{ inputs.image_tag_suffix }}"
       prefix: nightly-profiling/${{ github.repository }}/${{ github.run_id }}/${{ github.run_attempt }}/multi-node/${{ matrix.vllm_ascend_branch }}-${{ matrix.test_config.name }}
       should_run: >-
-        ${{ (needs.parse-trigger.outputs.filter == 'all' && matrix.test_config['run-on-recipe'] != true) ||
+        ${{ (needs.parse-trigger.outputs.filter == 'all' &&
+              (needs.parse-trigger.outputs.pr_all == 'true' || matrix.test_config['run-on-recipe'] != true)) ||
             contains(needs.parse-trigger.outputs.filter, format(',{0},', matrix.test_config.name)) }}
     secrets:
       HW_OBS_PROFILE_AK: ${{ secrets.HW_OBS_PROFILE_AK }}
