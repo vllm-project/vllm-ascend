@@ -642,6 +642,7 @@ For DP>1, the launcher executes the role script without filtering.
               --enable-auto-tool-choice \
               --reasoning-parser glm47 \
               --enable-prefix-caching \
+              --enable-prompt-tokens-details \
               --limit-mm-per-prompt '{"image": 7, "video": 0}' \
               --gpu-memory-utilization 0.95 \
               --enforce-eager \
@@ -815,6 +816,11 @@ For DP>1, the launcher executes the role script without filtering.
       [Context Parallel](../../user_guide/feature_guide/context_parallel.md).
     - Both roles enable prefix caching and disable video input through
       `--limit-mm-per-prompt`, with at most seven images per prompt.
+    - Prefill enables `--enable-prompt-tokens-details` so the PD proxy can
+      report the prefiller's real prefix-cache hit count through
+      `usage.prompt_tokens_details.cached_tokens`. Without the flag the proxy
+      reports `cached_tokens: 0`. See
+      [Using EvalScope](../../developer_guide/evaluation/using_evalscope.md).
     - `MooncakeConnectorV2` transfers KV cache directly between the roles. It uses
       `kv_producer` on Prefill and `kv_consumer` on Decode, with base KV ports
       `30100` and `30800`. Both roles declare Prefill TP1/PCP8/DP1 and
@@ -885,6 +891,7 @@ For DP>1, the launcher executes the role script without filtering.
       --api-server-count 1 \
       --prefill-context-parallel-size 16 \
       --enable-expert-parallel \
+      --enable-prompt-tokens-details \
       --enable-eplb \
       --eplb-config '{"window_size":300,"step_interval":300,"num_redundant_experts":0,"use_async":true,"policy":"stair","communicator":"hixl"}' \
       --seed 1024 \
@@ -1110,6 +1117,11 @@ For DP>1, the launcher executes the role script without filtering.
       Recompute scheduling is enabled through
       `scheduler_config.recompute_scheduler_enable` in `--additional-config`.
     - Both roles allow up to seven images per prompt and disable video input.
+    - Prefill enables `--enable-prompt-tokens-details` so the PD proxy can
+      report the prefiller's real prefix-cache hit count through
+      `usage.prompt_tokens_details.cached_tokens`. Without the flag the proxy
+      reports `cached_tokens: 0`. See
+      [Using EvalScope](../../developer_guide/evaluation/using_evalscope.md).
     - `MooncakeConnectorV2` uses `kv_producer` on Prefill and `kv_consumer`
       on Decode. Base KV ports are `36680` and `36580`, respectively.
     - Both roles set `HCCL_BUFFSIZE=1024`. The DP RPC, API, Mooncake and
