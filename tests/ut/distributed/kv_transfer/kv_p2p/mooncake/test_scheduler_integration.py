@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
-"""Real-Scheduler regression for the V2 Mooncake pull connector with speculative decoding.
+"""Real-Scheduler regressions for the V2 Mooncake connectors.
 
 Mirrors tests/ut/distributed/kv_transfer/kv_p2p/test_hybrid_prefix_truncation.py: the producer
 scheduler truncates the last prompt token before the local prefix-cache
@@ -31,8 +31,10 @@ from vllm.v1.structured_output import StructuredOutputManager
 from tests.ut.distributed.kv_transfer.kv_connector_utils import (
     assert_scheduler_empty,
     create_model_runner_output,
+    create_scheduler,
     create_vllm_config,
 )
+from tests.ut.distributed.kv_transfer.kv_p2p.mooncake import test_push_sending
 from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
     KVCacheGroupSpec,
@@ -52,6 +54,7 @@ NUM_SPECULATIVE_TOKENS = 5
 RING_BLOCK_SIZE = 32
 WARM_PREFIX_BLOCKS = 5
 HIT_BOUNDARY_BLOCKS = 4
+worker = test_push_sending.worker
 
 
 @pytest.fixture(autouse=True)
@@ -167,3 +170,75 @@ def test_prefill_truncation_precedes_local_prefix_lookup(speculative_method, kv_
     assert run("longer", HIT_BOUNDARY_BLOCKS * block_size + 2)[0] == expected_first_start(
         HIT_BOUNDARY_BLOCKS * block_size + 2
     )
+
+
+@pytest.mark.parametrize("warm_blocks", [0, 1, 2])
+def test_push_same_step_prefix_contents(worker, monkeypatch, warm_blocks):
+    """Only previously populated pages of B may be sent before A runs forward."""
+    name = "MooncakePushConnector"
+    monkeypatch.setattr(KVConnectorFactory, "_registry", KVConnectorFactory._registry.copy())
+    KVConnectorFactory._registry.pop(name, None)
+    KVConnectorFactory.register_connector(name, "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector", name)
+    size = worker.transfer_metadata.block_size
+    config = create_vllm_config(
+        block_size=size, kv_transfer_config=KVTransferConfig(kv_connector=name, kv_role="kv_producer")
+    )
+    register_all_kvcache_specs(None)
+    init_none_hash(sha256)
+    scheduler = create_scheduler(config, num_blocks=100)
+
+    def add(req_id, length, params=None):
+        req = Request(
+            request_id=req_id,
+            prompt_token_ids=list(range(length)),
+            pooling_params=None,
+            sampling_params=SamplingParams(max_tokens=1, extra_args={"kv_transfer_params": params}),
+            block_hasher=get_request_block_hasher(size, sha256, config.num_hash_lookahead_tokens),
+        )
+        scheduler.add_request(req)
+        return req
+
+    if warm_blocks:
+        warm = add("warm", warm_blocks * size)
+        scheduler.update_from_output(scheduler.schedule(), create_model_runner_output([warm]))
+    # Leave one extra token so the last-token recompute rule allows A
+    # to reuse both pages in the fully warm control case.
+    add("A", 2 * size + 1)
+    params = test_push_sending.target_params()
+    params.update(do_remote_decode=True, remote_block_ids=[[10, 11, 12]], remote_num_external_tokens=3 * size)
+    add("B", 3 * size, params)
+    output = scheduler.schedule()
+    ids = scheduler.kv_cache_manager.get_block_ids("B")[0]
+    assert ids[:2] == scheduler.kv_cache_manager.get_block_ids("A")[0][:2]
+    assert output.num_scheduled_tokens["A"] == (2 - warm_blocks) * size + 1
+    assert output.num_scheduled_tokens["B"] == size
+
+    # The worker fixture uses synthetic P/D base addresses and 32-byte pages.
+    stride = worker.transfer_metadata.block_strides[0][0]
+    src = bytearray([5] * (100 * stride))
+    dst = bytearray(3 * stride)
+    fresh = bytes([7]) * stride
+
+    def populate(blocks):
+        for block in blocks:
+            src[block * stride : (block + 1) * stride] = fresh
+
+    def write(session, sources, targets, lengths):
+        for p, d, n in zip(sources, targets, lengths, strict=True):
+            start = d - 10000 - 10 * stride
+            dst[start : start + n] = src[p - 1000 : p - 1000 + n]
+        return 0
+
+    populate(ids[:warm_blocks])
+    worker.engine.batch_transfer_sync_write.side_effect = write
+    worker.start_load_kv(output.kv_connector_metadata)
+    dest = worker._reqs_send_state["d-request"].destinations[(0, 0, 0)]
+    test_push_sending.drive(worker, lambda: dest.required_layers is not None and not worker._pending_sends)
+    before = bytes(dst)
+    populate(ids[warm_blocks:])
+    worker.save_kv_layer("model.layers.0.attn")
+    worker.wait_for_save()
+    test_push_sending.wait_for_completions(worker)
+    assert dst == fresh * 3
+    assert before == fresh * warm_blocks + bytes((3 - warm_blocks) * stride)
+    worker._send_done.assert_called_once()
