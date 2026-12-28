@@ -15,7 +15,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import M
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import PoolObject, PoolRange, PoolRangeIndex
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import SharedPoolTransfer
 from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import _encode_prompt_tokens
-from vllm_ascend.distributed.kv_transfer.pd_pool.worker import PoolPDWorker
+from vllm_ascend.distributed.kv_transfer.pd_pool.worker import PoolPDWorker, _PendingPrefix
 
 
 @pytest.mark.parametrize("tokens", [[0, 23], [24, 255], [256, 65535], [65536, 2**32 - 1]])
@@ -33,7 +33,7 @@ def test_preemption_joins_pending_prefix_before_reusing_pages():
     worker = PoolPDWorker(SimpleNamespace(shared_pool=Mock()))
     pending = Future()
     pending.set_exception(RuntimeError("publication failed"))
-    worker._pending_prefix = ("r", frozenset({"key"}), pending)
+    worker._pending_prefix = _PendingPrefix(frozenset({"r"}), frozenset({"key"}), frozenset({1}), pending)
     with pytest.raises(RuntimeError, match="publication failed"):
         worker.before_block_reuse(SimpleNamespace(preempted_req_ids={"r"}))
     assert worker._pending_prefix is None
@@ -88,7 +88,7 @@ def test_prefix_publication_controls_completion_and_next_send(fail):
     io = MemcacheStoreLayoutIO(Mock())
     io._references = {"key": 1}
     io.finish, io.abort = Mock(), Mock()
-    session = SimpleNamespace(plans=[SimpleNamespace(key="key", segments=[SimpleNamespace(owner="a")])])
+    session = SimpleNamespace(plans=[SimpleNamespace(key="key", block_id=1, segments=[SimpleNamespace(owner="a")])])
     transfer = SimpleNamespace(
         io=io,
         saves=[(SimpleNamespace(req_id="r", event_id=42), session)],
@@ -133,6 +133,62 @@ def test_prefix_publication_controls_completion_and_next_send(fail):
         io.abort.assert_called_once_with(session)
     finally:
         drained.set()
+        if worker._publisher is not None:
+            worker._publisher.shutdown(wait=True)
+
+
+@pytest.mark.parametrize("conflict", [None, "key", "block", "load"])
+def test_consecutive_prefix_batches(monkeypatch, conflict):
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.npu, "Event", Mock)
+    t = SharedPoolTransfer.__new__(SharedPoolTransfer)
+    t.worker = SimpleNamespace(can_put=True)
+    t.step, t.loads, t.saves, t.completed_events = None, [], [], {}
+    t.layerwise, t.layer_bundles = True, {}
+    t._pending_count, t._pending_owners, t._pending_sessions = 0, set(), ()
+    t._sender, t._drain_prefetch = Mock(), Mock()
+    t._write_plans = lambda req, seen: (req.plan,)
+    t.io = MemcacheStoreLayoutIO(Mock())
+    t.io.finish, t.io.abort = Mock(), Mock()
+    t.io.backend.batch_is_readable.return_value = [False]
+    t.io.backend.batch_alloc.return_value = [1000]
+    worker = PoolPDWorker(SimpleNamespace(shared_pool=t, kv_role="kv_producer"))
+    worker._enable_overlap = True
+    previous = Mock(spec=Future)
+    previous.done.return_value = False
+    previous.result.return_value = [40]
+    worker._pending_prefix = _PendingPrefix(frozenset({"r"}), frozenset({"old"}), frozenset({1}), previous)
+    t._hold_for_prefix = []
+
+    def request(rid, key, block):
+        plan = PoolObject(key, 8, block, (PoolRange("a", 1000, 0, 8),))
+        return SimpleNamespace(
+            req_id=rid, plan=plan, can_save=True, published_prompt_end=0, event_id=40 + block, load_spec=None
+        )
+
+    first = request("r", "old" if conflict == "key" else "new", 1 if conflict == "block" else 2)
+    if conflict == "load":
+        first.load_spec = SimpleNamespace(can_load=True)
+    pool = SimpleNamespace(requests=[first, request("s", "other", 3)])
+    try:
+        worker.prepare(SimpleNamespace(pool=pool, tails=[], receives=[], releases=[]))
+        if conflict:
+            previous.result.assert_called_once_with()
+            assert worker._pending_prefix is None
+            return
+        worker.save_layer("a")
+        previous.result.assert_not_called()
+        t._sender.add_request.assert_not_called()
+        worker.finish()
+        previous.result.assert_called_once_with()
+        t._sender.add_request.assert_called_once()
+        assert worker._pending_prefix.request_ids == {"r", "s"}
+        assert worker._pending_prefix.keys == {"new", "other"}
+        assert worker._pending_prefix.blocks == {2, 3}
+        assert t.completed_events == {40: 1}
+        worker.before_block_reuse(SimpleNamespace(finished_req_ids={"s"}, total_num_scheduled_tokens=1))
+        assert t.completed_events == {40: 1, 42: 1, 43: 1}
+    finally:
         if worker._publisher is not None:
             worker._publisher.shutdown(wait=True)
 

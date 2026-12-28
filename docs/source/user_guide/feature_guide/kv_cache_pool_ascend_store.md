@@ -1356,11 +1356,13 @@ All new switches default to `false`. The group size defaults to one layer.
   a single object, owner and registered buffer.
 - `producer_save_layers` accepts integers from 1 through 64. Larger groups reduce
   submissions but delay the first send. The last group can be shorter.
-- `producer_prefix_overlap` allows the next tail of the same request to start
-  while the preceding prefix is published. It requires PP=1. Enable it only
-  when the tail cannot overwrite the source bytes of an in-flight prefix save.
-  The tail does not wait for each layer's copy. Returning the step output
-  still waits for publication, and conflicting object keys force a join.
+- `producer_prefix_overlap` lets the producer publish a batch of full chunks
+  and any accompanying tails while the next write-only step runs. That step
+  may contain more full chunks, including chunks from other requests. Only
+  one publication can be in flight. Conflicting write keys or source block
+  IDs force a join before allocation. Output delivery waits for publication.
+  Use PP=1 and ensure the next forward cannot overwrite in-flight sources
+  outside the planned writes. There is no per-layer wait for previous saves.
 
 On the decode side, set `poll_pd_receive` to `true` to poll for background
 receives in the V2 model runner. This requires a bulk consumer with

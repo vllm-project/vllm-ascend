@@ -4,6 +4,7 @@
 
 from concurrent.futures import Future, ThreadPoolExecutor
 from copy import copy
+from dataclasses import dataclass
 
 import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransferResults
@@ -12,6 +13,14 @@ from vllm.logger import logger
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import block_hash_to_str
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_mtp import draft_block_digest
 from vllm_ascend.distributed.kv_transfer.pd_pool.handoff import HandoffReleases, pin
+
+
+@dataclass(frozen=True)
+class _PendingPrefix:
+    request_ids: frozenset[str]
+    keys: frozenset[str]
+    blocks: frozenset[int]
+    future: Future
 
 
 class PoolPDWorker:
@@ -30,9 +39,8 @@ class PoolPDWorker:
         if self._enable_overlap and pool.vllm_config.parallel_config.pipeline_parallel_size != 1:
             raise ValueError("producer_prefix_overlap requires pipeline_parallel_size=1")
         self._publisher = None
-        self._pending_prefix = None
+        self._pending_prefix: _PendingPrefix | None = None
         self._output_fence = None
-        self._protected_reqs = frozenset()
         self._overlap_prefix = False
         self.tails = []
         self.handoff_requests = []
@@ -147,21 +155,12 @@ class PoolPDWorker:
                 "Pool PD SOFT_PIN req=%s objects=%d ttl_s=%s", request.request_id, len(keys), request.handoff_ttl_s
             )
 
+    def _join_conflicting_writes(self, plans):
+        pending = self._pending_prefix
+        if pending is not None and any(p.key in pending.keys or p.block_id in pending.blocks for p in plans):
+            self._join_prefix()
+
     def prepare(self, metadata):
-        if self._pending_prefix is not None:
-            rid, _, previous = self._pending_prefix
-            # Keep the old queue logically separate only for a sole continuation.
-            # Any new full work, another request, a restore, or a cancellation
-            # first resolves the last prefix. Keep at most one prior step.
-            if (
-                previous.done()
-                or len(metadata.tails) != 1
-                or metadata.tails[0].request_id != rid
-                or metadata.pool.requests
-                or metadata.receives
-                or metadata.releases
-            ):
-                self._join_prefix()
         # A restore can fill checkpoint pages progressively. In that case the
         # original demand-load ordering and per-layer pre-copy must be preserved.
         write_only = (
@@ -173,26 +172,26 @@ class PoolPDWorker:
             and not any(r.load_spec is not None and r.load_spec.can_load for r in metadata.pool.requests)
         )
         self.transfer._group_size = self._write_group if write_only else 1
-        self._overlap_prefix = (
-            self._enable_overlap
-            and write_only
-            and len(metadata.tails) <= 1
-            and len(metadata.pool.requests) == 1
-            and not torch.npu.is_current_stream_capturing()
-        )
+        self._overlap_prefix = self._enable_overlap and write_only and not torch.npu.is_current_stream_capturing()
+        pending = self._pending_prefix
+        if pending is not None and (pending.future.done() or not self._overlap_prefix):
+            self._join_prefix()
         self.transfer._submitted_owners = set() if self._overlap_prefix else None
         self.handoff_requests = [r for r in metadata.tails if r.handoff_ttl_s]
         if self.tails:
             raise RuntimeError("Previous PD tail saves have not drained")
-        self.transfer.prepare_step(metadata.pool, skip_unallocated=True)
-        seen: set[str] = set()
+        self.transfer.prepare_step(
+            metadata.pool,
+            skip_unallocated=True,
+            before_write=self._join_conflicting_writes if self._pending_prefix is not None else None,
+        )
+        seen = {p.key for _, session in self.transfer.saves for p in session.plans} if metadata.tails else set()
         try:
             for request in metadata.tails:
                 plans = tuple(
                     plan for plan in self._plans(request, tail_only=True, writing=True) if plan.key not in seen
                 )
-                if self._pending_prefix is not None and any(p.key in self._pending_prefix[1] for p in plans):
-                    self._join_prefix()
+                self._join_conflicting_writes(plans)
                 session = self.transfer.io.begin(plans, writing=True)
                 seen.update(plan.key for plan in plans)
                 self.tails.append(session)
@@ -274,8 +273,8 @@ class PoolPDWorker:
             self.handoff_releases.release(request, keys)
 
     def save_layer(self, name):
-        if self._pending_prefix is not None and self._pending_prefix[2].done():
-            # The old send queue is empty. Resume draining tail groups
+        if self._pending_prefix is not None and self._pending_prefix.future.done():
+            # The old send queue is empty. Resume submitting held groups
             # immediately, while later layers of this step are still running.
             self._join_prefix()
         self.transfer.save_layer(name, self.tails)
@@ -303,10 +302,9 @@ class PoolPDWorker:
         t = self.transfer
         if not (
             self._overlap_prefix
-            and len(self.tails) == len(self.handoff_requests) <= 1
+            and len(self.tails) == len(self.handoff_requests)
             and not t.loads
-            and len(t.saves) == 1
-            and t.saves[0][1].plans
+            and any(session.plans for _, session in t.saves)
             and not t.io._pending_release
             and self._pending_prefix is None
         ):
@@ -317,9 +315,7 @@ class PoolPDWorker:
             return False
         saves = tuple(t.saves)
         tails = tuple(self.tails)
-        if any(r.request_id == saves[0][0].req_id for r in self.handoff_requests):
-            return False
-        sessions = (saves[0][1], *tails)
+        sessions = tuple(session for _, session in saves) + tails
         io = t.io
         keys = frozenset(plan.key for session in sessions for plan in session.plans)
         if set(io._references) != keys or any(count != 1 for count in io._references.values()):
@@ -337,7 +333,8 @@ class PoolPDWorker:
             # Surface any device initialization error before arming a wait.
             self._publisher.submit(lambda: None).result()
         next_io = copy(io)
-        self._protected_reqs = frozenset([saves[0][0].req_id] + [r.request_id for r in self.handoff_requests])
+        request_ids = frozenset(r.req_id for r, _ in saves).union(r.request_id for r in self.handoff_requests)
+        blocks = frozenset(p.block_id for session in sessions for p in session.plans)
         next_io._references = {}
         next_io._pending_release = set()
         # Resolve immutable protection keys on the model thread. The publisher
@@ -359,19 +356,18 @@ class PoolPDWorker:
         t._executing_owner = None
         t._hold_for_prefix = []
         t._submitted_owners = None
-        self._pending_prefix = (saves[0][0].req_id, keys, future)
+        self._pending_prefix = _PendingPrefix(request_ids, keys, blocks, future)
         self._output_fence = future
         return True
 
     def _join_prefix(self, *, abort=False):
         if self._pending_prefix is None:
             return
-        _, _, future = self._pending_prefix
+        future = self._pending_prefix.future
         t = self.transfer
         pending = t._hold_for_prefix
         t._hold_for_prefix = None
         self._pending_prefix = None
-        self._protected_reqs = frozenset()
         for event_id in future.result():
             t.completed_events[event_id] = 1
         if not abort:
@@ -387,7 +383,7 @@ class PoolPDWorker:
         if (
             getattr(scheduler_output, "preempted_req_ids", None)
             or getattr(cache, "resumed_req_ids", None)
-            or self._protected_reqs.intersection(scheduler_output.finished_req_ids)
+            or self._pending_prefix.request_ids.intersection(scheduler_output.finished_req_ids)
             or not scheduler_output.total_num_scheduled_tokens
         ):
             self._join_prefix()
@@ -411,9 +407,11 @@ class PoolPDWorker:
 
     def finish(self):
         try:
+            # Let this forward overlap the previous publication. Drain the old
+            # queue before arming this step, even for consecutive full chunks.
+            self._join_prefix()
             if self._arm_prefix():
                 return
-            self._join_prefix()
         except Exception:
             try:
                 self.abort()

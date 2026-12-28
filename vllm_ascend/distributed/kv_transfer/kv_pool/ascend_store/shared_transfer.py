@@ -689,7 +689,7 @@ class SharedPoolTransfer:
             if plan.key in missing
         )
 
-    def prepare_step(self, metadata, *, skip_unallocated=False):
+    def prepare_step(self, metadata, *, skip_unallocated=False, before_write=None):
         if self.step is metadata:
             return
         if self.loads or self.saves:
@@ -705,6 +705,8 @@ class SharedPoolTransfer:
                             if request.event_id is not None:
                                 self.completed_events[request.event_id] = 1
                             continue
+                        if before_write is not None:
+                            before_write(plans)
                         # Recheck the remaining keys immediately before allocation.
                         session = self.io.begin(plans, writing=True)
                     except BatchResultShapeError as exc:
