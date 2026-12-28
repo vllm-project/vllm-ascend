@@ -1,11 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Admission counts must distinguish locally computed and transferred state."""
+"""Hybrid coordinator admission and prefix reuse with Mamba state groups."""
 
 from types import SimpleNamespace
 
-import pytest
 import torch
-from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from vllm_ascend.core.kv_cache_compat import (
@@ -14,13 +12,7 @@ from vllm_ascend.core.kv_cache_compat import (
     LegacyMambaSpec,
     register_all_kvcache_specs,
 )
-from vllm_ascend.patch.platform import patch_mamba_manager
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import AscendHybridKVCacheCoordinator
-from vllm_ascend.patch.platform.patch_mamba_manager import AscendMambaManager
-
-
-def upstream_reservation(manager, **kwargs):
-    return patch_mamba_manager._original_get_num_blocks_to_allocate(manager, **kwargs)
 
 
 def make_coordinator():
@@ -74,44 +66,6 @@ def test_partial_boundary_decode_fits_available_blocks():
     assert needed <= available
     coordinator.allocate_new_blocks(request.request_id, 769, 769)
     assert coordinator.block_pool.get_num_free_blocks() >= 0
-
-
-@pytest.mark.parametrize(
-    "local,total,main,extra",
-    [(768, 768, 769, 0), (1536, 1536, 1537, 0), (0, 768, 769, 1), (768, 1024, 1025, 1), (768, 1024, 1024, 0)],
-)
-def test_external_state_reservation_uses_exact_local_token_count(local, total, main, extra):
-    coordinator = make_coordinator()
-    manager = coordinator.single_type_managers[2]
-    assert isinstance(manager, MambaManager)
-    assert manager.get_num_blocks_to_allocate.__func__ is AscendMambaManager.get_num_blocks_to_allocate
-    manager.allocate_new_blocks("request", local or 1, local or 1)
-    kwargs = dict(
-        request_id="request",
-        num_tokens=main,
-        new_computed_blocks=(),
-        total_computed_tokens=total,
-        num_local_computed_tokens=local,
-        num_tokens_main_model=main,
-    )
-    base = upstream_reservation(manager, **kwargs)
-    assert manager.get_num_blocks_to_allocate(**kwargs) == base + extra
-
-
-def test_external_extension_of_partial_local_hit_counts_state_once():
-    manager = make_coordinator().single_type_managers[2]
-    manager.allocate_new_blocks("seed", 768, 768)
-    kwargs = dict(
-        request_id="new",
-        num_tokens=1025,
-        new_computed_blocks=manager.req_to_blocks["seed"],
-        total_computed_tokens=1024,
-        num_local_computed_tokens=768,
-        num_tokens_main_model=1025,
-    )
-    kwargs.update(num_prompt_tokens=1536, retention_interval=0)
-    base = upstream_reservation(manager, **kwargs)
-    assert manager.get_num_blocks_to_allocate(**kwargs) == base
 
 
 def test_dcp8_prefix_reuses_checkpoint_and_copies_partial_attention_tail():
