@@ -190,28 +190,31 @@ def test_v2_loader_selects_flash_attn_and_restores_target_context(
 if vllm_version_is("0.35.0"):
 
     @pytest.mark.parametrize(
-        "source,artifact_format,pp_size,use_mix",
+        "source,overrides,pp_size,use_mix",
         [
-            (None, "sglang", 1, True),
-            ("", "sglang", 1, True),
-            ("hc_mix", None, 1, True),
-            ("block_input", "sglang", 1, False),
-            ("block_input", "sglang", 2, False),
-            (None, "other", 1, False),
-            ("hc_mean", "sglang", 1, False),
-            (None, None, 1, False),
-            (None, "sglang", 2, False),
+            (None, {}, 1, False),
+            ("", {}, 1, False),
+            ("hc_mix", {}, 1, True),
+            ("hc_mean", {}, 1, False),
+            (None, {"aux_hidden_state": "hc_mix"}, 1, True),
+            ("hc_mean", {"aux_hidden_state": "hc_mix"}, 1, True),
+            ("hc_mix", {"aux_hidden_state": "hc_mean"}, 1, False),
+            ("hc_mix", {"rope_theta": 10000}, 1, True),
+            ("hc_mix", lambda config: config, 1, True),
+            (None, {"aux_hidden_state": "hc_mix"}, 2, False),
+            ("block_input", {}, 1, None),
+            ("block_input", {}, 2, None),
+            ("hc_mix", {"aux_hidden_state": "typo"}, 1, None),
         ],
     )
-    def test_qwen4_exp_legacy_dflash2_capture(monkeypatch, source, artifact_format, pp_size, use_mix):
+    def test_qwen4_exp_legacy_dflash2_capture(monkeypatch, source, overrides, pp_size, use_mix):
         from vllm_ascend.models.qwen4_exp import model
 
-        hf_config = SimpleNamespace()
+        hf_config = SimpleNamespace(specforge_artifact={"format": "sglang"})
         if source is not None:
             hf_config.aux_hidden_state = source
-        if artifact_format is not None:
-            hf_config.specforge_artifact = {"format": artifact_format}
         config = SimpleNamespace(
+            model_config=SimpleNamespace(hf_overrides=overrides),
             parallel_config=SimpleNamespace(
                 pipeline_parallel_size=pp_size, prefill_context_parallel_size=1, use_ubatching=False
             ),
@@ -243,11 +246,18 @@ if vllm_version_is("0.35.0"):
         monkeypatch.setattr(base, "__init__", init_layers)
         monkeypatch.setattr(base, "forward", forward)
         monkeypatch.setattr(model, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True))
-        if source == "block_input":
+        if use_mix is None:
             with pytest.raises(ValueError, match="aux_hidden_state"):
                 model.AscendQwen4ExpModel(vllm_config=config)
             return
-        net = model.AscendQwen4ExpModel(vllm_config=config)
+        with patch.object(model.logger, "info_once") as info:
+            net = model.AscendQwen4ExpModel(vllm_config=config)
+        if not source and not overrides:
+            info.assert_called_once()
+            assert "hc_mean" in info.call_args.args[0]
+            assert "--hf-overrides" in info.call_args.args[0]
+        else:
+            info.assert_not_called()
         net._set_aux_hidden_state_layers((0, 1, 2))
         x = torch.ones(1, 1)
         if not use_mix:
