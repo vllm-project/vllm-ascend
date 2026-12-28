@@ -1572,6 +1572,13 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                 return output[:num_tokens]
             return result
 
+        if (kv_format.is_mx or kv_format is QSAKVCacheFormat.INT8_C8) and getattr(
+            attn_metadata, "qsa_idle_eager", False
+        ):
+            # Idle ranks need the downstream MoE collectives, but consume no
+            # attention result. Never specialize a reusable graph to dummy data.
+            output.zero_()
+            return output
         if kv_format is QSAKVCacheFormat.INT8_C8:
             if len(kv_cache) != 3:
                 raise ValueError("QSA INT8 C8 cache requires K, V and K scales")
@@ -1597,11 +1604,6 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         query = query[:num_tokens]
         metadata: dict[str, Any] = {}
         if kv_format.is_mx:
-            # Idle ranks need the downstream MoE collectives, but consume no
-            # attention result. Never specialize a reusable graph to dummy data.
-            if getattr(attn_metadata, "qsa_idle_eager", False):
-                output.zero_()
-                return output
             if kv_format is QSAKVCacheFormat.MXFP4_C4:
                 query, q_scale = quantize_qsa_mxfp4(query)
             else:
@@ -1921,11 +1923,11 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
             batch = pcp_context.global_batch
             num_write_tokens = batch.num_tokens_after_padding if full_pcp_graph else batch.num_tokens
             metadata.slot_mapping = pcp_context.global_slot_mappings[group].narrow(0, 0, num_write_tokens)
-        elif isinstance(self.kv_cache_spec, QSAMXSpec):
+        elif self.uses_quantized_cache():
             # The projection and slot buffer may have different amounts of graph padding.
             # PCP above uses the global write count instead of the rank-local query count.
             if metadata.slot_mapping.numel() < metadata.num_actual_tokens:
-                raise ValueError("QSA MX slot mapping is shorter than the live token count")
+                raise ValueError("QSA quantized slot mapping is shorter than the live token count")
             metadata.slot_mapping = metadata.slot_mapping[: metadata.num_actual_tokens]
         if use_dcp:
             metadata.qsa_dcp_batches = qsa_gather_batches(
@@ -2021,7 +2023,12 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
                 if fits_dense_page_budget(n, metadata.num_actual_tokens, total_bound):
                     metadata.qsa_dense_page_layouts = {}
         else:
-            if has_prefill and isinstance(self.kv_cache_spec, QSAInt8C8Spec) and metadata.block_table.shape[0] == 1:
+            if (
+                has_prefill
+                and pcp_context is None
+                and isinstance(self.kv_cache_spec, QSAInt8C8Spec)
+                and metadata.block_table.shape[0] == 1
+            ):
                 single_plan = build_qsa_request_plan(
                     common_attn_metadata.query_start_loc_cpu,
                     common_attn_metadata.num_actual_tokens,
@@ -2032,13 +2039,13 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
                     common_attn_metadata.num_actual_tokens,
                     getattr(common_attn_metadata, "seq_lens_cpu_upper_bound", None),
                 )
-            # A packed query segment is the causal suffix of its request. Graph
-            # padding, PCP sharding, and single-token draft loops must not freeze a
+            # Each packed query segment (including local PCP ZigZag chunks) is
+            # the causal suffix of its request (`seq_len == segment_end + 1`).
+            # Graph padding and single-token draft loops must not freeze a
             # temporary int64 `query_start_loc` tensor.
             if (
                 getattr(metadata, "c8_prefill_kv_length", None) is None
                 and not full_graph_mode
-                and pcp_context is None
                 and getattr(common_attn_metadata, "graph_pad_size", -1) < 0
             ):
                 n = common_attn_metadata.num_reqs
@@ -2440,6 +2447,7 @@ class AscendPCPQSAIndexerMetadataBuilder(QSAIndexerMetadataBuilder):
                 _token_to_req_indices_cache=None,
             )
         metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
+        metadata.pcp_full_graph = full_pcp_graph
         write_common = common_attn_metadata
         write = metadata
         if context is not None and (full_pcp_graph or context.local_token_indices is not None):
@@ -2586,12 +2594,12 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             raise NotImplementedError(
                 f"QSA DCP gather does not support the separate {effective_cache_dtype.upper()} K/V scale caches"
             )
+        if use_dcp and (use_int8_c8 or indexer_format is QSAIndexerFormat.INT8_DYNAMIC):
+            raise NotImplementedError("QSA DCP gather does not support INT8 C8 scale caches")
         if hisparse and use_pcp:
             raise NotImplementedError("QSA HiSparse requires PCP=1")
         if hisparse and (use_int8_c8 or indexer_format is QSAIndexerFormat.INT8_DYNAMIC):
             raise NotImplementedError("QSA HiSparse requires BF16 KV and does not support INT8 C8")
-        if use_pcp and (use_int8_c8 or indexer_format is QSAIndexerFormat.INT8_DYNAMIC):
-            raise NotImplementedError("Qwen4Exp QSA INT8 C8 requires prefill context parallel size 1")
 
         construction_config = copy(vllm_config) if kv_format.is_mx or use_pcp else vllm_config
         if use_pcp:
