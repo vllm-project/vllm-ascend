@@ -154,6 +154,23 @@ def test_sort_free_binary_partition_handles_int_mask():
     assert torch.equal(got_spec, ref_index[3:])
 
 
+def test_sort_free_binary_partition_fast_path_skips_torch_cat():
+    mask = torch.tensor([False, True, False, True, False, True], dtype=torch.bool)
+    ref_index = ascend_gdn_attn_builder._stable_argsort_for_npu(mask)
+
+    with patch.object(ascend_gdn_attn_builder.torch, "cat", wraps=torch.cat) as cat_mock:
+        got_non_spec, got_spec = ascend_gdn_attn_builder._sort_free_binary_partition(mask, 3)
+    cat_mock.assert_not_called()
+    assert torch.equal(got_non_spec, ref_index[:3])
+    assert torch.equal(got_spec, ref_index[3:])
+
+    with patch.object(ascend_gdn_attn_builder.torch, "cat", wraps=torch.cat) as cat_mock:
+        got_pad_non_spec, got_pad_spec = ascend_gdn_attn_builder._sort_free_binary_partition(mask, 4)
+    cat_mock.assert_called_once()
+    assert torch.equal(got_pad_non_spec, ref_index[:4])
+    assert torch.equal(got_pad_spec, ref_index[4:])
+
+
 def _assert_reused_gdn_metadata_matches(actual, expected):
     if isinstance(expected, torch.Tensor):
         torch.testing.assert_close(actual, expected)

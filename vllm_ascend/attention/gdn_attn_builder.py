@@ -68,16 +68,20 @@ def _sort_free_binary_partition(mask: torch.Tensor, num_non_spec: int) -> tuple[
     """Stable binary partition matching _stable_argsort_for_npu without aclnnSort.
 
     A stable argsort of a 0/1 mask orders all False (non-spec) indices ascending,
-    then all True (spec) indices ascending. Concatenating the two nonzero groups
-    reconstructs that exact index order without invoking aclnnSort (which still
-    falls back to AiCPU even after a bool->float32 cast). Slicing the reconstructed
-    index preserves exact equivalence for graph-padding rows where
-    count(False) != num_non_spec.
+    then all True (spec) indices ascending. Extracting the two 1D nonzero groups
+    directly via ``as_tuple=True`` avoids intermediate 2D ``(N, 1)`` allocations
+    and ``aclnnSort`` AiCPU fallback. On regular non-padded steps where
+    ``non_spec_all.numel() == num_non_spec``, returning ``(non_spec_all, spec_all)``
+    directly bypasses ``torch.cat`` allocation and copy; graph-padding rows where
+    ``count(False) != num_non_spec`` fall back to concatenated slicing for exact
+    argsort equivalence.
     """
     if mask.dtype != torch.bool:
         mask = mask.to(torch.bool)
-    non_spec_all = torch.nonzero(~mask).flatten()
-    spec_all = torch.nonzero(mask).flatten()
+    non_spec_all = torch.nonzero(~mask, as_tuple=True)[0]
+    spec_all = torch.nonzero(mask, as_tuple=True)[0]
+    if non_spec_all.numel() == num_non_spec:
+        return non_spec_all, spec_all
     index = torch.cat([non_spec_all, spec_all])
     return index[:num_non_spec], index[num_non_spec:]
 
