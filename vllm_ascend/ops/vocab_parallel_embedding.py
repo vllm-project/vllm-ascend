@@ -389,7 +389,12 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
                 exchange_tokens = num_tokens
                 # Zero-width padding costs an eager copy but can improve collective
                 # replay latency. Keep the original graph and compilation paths.
-                reuse_input = not torch.compiler.is_compiling() and not torch.npu.is_current_stream_capturing()
+                # Without a capture query, keep the original padding path.
+                reuse_input = (
+                    not torch.compiler.is_compiling()
+                    and hasattr(torch.npu, "is_current_stream_capturing")
+                    and not torch.npu.is_current_stream_capturing()
+                )
             else:
                 # MRV2 MM preparation runs before ForwardContext and passes only
                 # valid local rows. For example, ranks with 98 and 130 rows must
