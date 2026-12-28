@@ -94,6 +94,8 @@ def _normalize_legacy_qwen3_dspark_config(
         return _orig_hf_config_override(  # type: ignore[call-arg]
             hf_config, transformers_mtp_overrides
         )
+    # Remove this branch once all supported vLLM versions build text-only GLM Loop MTP
+    # drafts with physical layer IDs and matching quantization exclusions (vLLM #77220).
     if hf_config.model_type in GLM54_TARGET_TYPES:
         return get_glm54_mtp_config(hf_config)
     # #63205 renames this legacy architecture before returning to our hook.
