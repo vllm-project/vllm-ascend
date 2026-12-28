@@ -2022,13 +2022,8 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
                     metadata.qsa_single_seq_len_bound = total_bound
                 if fits_dense_page_budget(n, metadata.num_actual_tokens, total_bound):
                     metadata.qsa_dense_page_layouts = {}
-        else:
-            if (
-                has_prefill
-                and pcp_context is None
-                and isinstance(self.kv_cache_spec, QSAInt8C8Spec)
-                and metadata.block_table.shape[0] == 1
-            ):
+        elif pcp_context is None:
+            if has_prefill and isinstance(self.kv_cache_spec, QSAInt8C8Spec) and metadata.block_table.shape[0] == 1:
                 single_plan = build_qsa_request_plan(
                     common_attn_metadata.query_start_loc_cpu,
                     common_attn_metadata.num_actual_tokens,
@@ -2039,9 +2034,8 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
                     common_attn_metadata.num_actual_tokens,
                     getattr(common_attn_metadata, "seq_lens_cpu_upper_bound", None),
                 )
-            # Each packed query segment (including local PCP ZigZag chunks) is
-            # the causal suffix of its request (`seq_len == segment_end + 1`).
-            # Graph padding and single-token draft loops must not freeze a
+            # A packed query segment is the causal suffix of its request. Graph
+            # padding, PCP sharding, and single-token draft loops must not freeze a
             # temporary int64 `query_start_loc` tensor.
             if (
                 getattr(metadata, "c8_prefill_kv_length", None) is None

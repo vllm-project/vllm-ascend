@@ -645,13 +645,14 @@ def test_idle_c8_attention_initializes_output_without_quantizing(monkeypatch, kv
     quantize.assert_not_called()
 
 
-def test_int8_c8_pcp_prefill_uses_local_queries_and_global_slots(monkeypatch):
+@pytest.mark.parametrize("role", [None, "kv_producer"], ids=["colocated", "producer"])
+def test_int8_c8_pcp_prefill_uses_local_queries_and_global_slots(monkeypatch, role):
     from tests.ut.attention.utils import BatchSpec, create_common_attn_metadata
 
     layer, config = _make_qsa(monkeypatch, cache_dtype="int8_c8", pcp_size=2)
     cache = layer.indexer.compressed_key_cache
     assert (cache.dtype, cache.head_size) == (torch.int8, 132)
-    config.kv_transfer_config = None
+    config.kv_transfer_config = KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role=role) if role else None
     builder = qsa.AscendQSAMetadataBuilder(layer.get_kv_cache_spec(config), ["main"], config, torch.device("cpu"))
     common = create_common_attn_metadata(BatchSpec([512], [512]), qsa.GBSA_PAGE_SIZE, torch.device("cpu"))
     common.is_prefilling = torch.tensor([True])
@@ -665,9 +666,14 @@ def test_int8_c8_pcp_prefill_uses_local_queries_and_global_slots(monkeypatch):
         global_slot_mappings=slots.unsqueeze(0),
     )
     meta = builder.build(0, common)
+    assert meta.num_actual_tokens == 512
     torch.testing.assert_close(meta.slot_mapping, slots)
-    assert getattr(meta, "c8_prefill_kv_length", None) is None
-    assert meta.qsa_request_cu_q.tolist() == [0, 512]
+    if role == "kv_producer":
+        assert meta.qsa_request_plan.union_batches[0].query_starts == (0, 512)
+    else:
+        assert meta.qsa_request_plan is None
+        assert getattr(meta, "c8_prefill_kv_length", None) is None
+        assert getattr(meta, "qsa_request_cu_q", None) is None
 
 
 @pytest.mark.parametrize("hnd", [False, True])
