@@ -1261,3 +1261,88 @@ def test_static_weight_loading_patches_filter_mapping_and_loader():
         loader_utils.initialize_model = saved_utils_init
         base_loader.initialize_model = saved_base_init
         ACTIVE_STATIC_CONTROLLER.reset(ctrl_token)
+
+
+def test_async_commit_and_worker_track_committed_layers_and_progress(monkeypatch):
+    old_mapping = torch.tensor([[0, 1], [0, 1], [0, 1]], dtype=torch.int64)
+    new_mapping = torch.tensor([[1, 0], [0, 1], [1, 0]], dtype=torch.int64)
+    observed_progress: list[tuple[str, int]] = []
+
+    model_state = SimpleNamespace(
+        model_name="model",
+        communicator=SimpleNamespace(set_stream=MagicMock()),
+        physical_to_logical_map=old_mapping.clone(),
+        logical_to_physical_map=torch.tensor(
+            [[[0, -1], [1, -1]], [[0, -1], [1, -1]], [[0, -1], [1, -1]]],
+            dtype=torch.int64,
+        ),
+        logical_replica_count=torch.ones((3, 2), dtype=torch.int64),
+        model=SimpleNamespace(
+            expert_weights=[[torch.zeros((1, 2))], [torch.zeros((1, 2))], [torch.zeros((1, 2))]],
+            num_moe_layers=3,
+        ),
+        expert_buffer=[torch.zeros((1, 2))],
+        rebalanced=True,
+        pending_result=None,
+        num_committed_layers=0,
+        worker_progress=-1,
+    )
+
+    def _transfer_layer(**kwargs):
+        observed_progress.append(("transfer", model_state.worker_progress))
+        return f"meta-{kwargs['layer_idx']}"
+
+    def _consume_event(*, stream=None):
+        observed_progress.append(("published", model_state.worker_progress))
+        patch_eplb._move_changed_layer_to_workspace(model_state, ep_rank=0)
+
+    fake_group = SimpleNamespace(rank=lambda: 0, size=lambda: 1)
+    monkeypatch.setattr(patch_eplb, "AscendEplbState", SimpleNamespace)
+    monkeypatch.setattr(patch_eplb, "PIN_MEMORY", False)
+    monkeypatch.setattr(patch_eplb._eplb_state, "move_from_buffer", MagicMock())
+    monkeypatch.setattr(
+        patch_eplb._async_worker,
+        "get_eplb_group",
+        lambda: SimpleNamespace(device_group=fake_group, cpu_group=fake_group),
+    )
+    monkeypatch.setattr(patch_eplb._async_worker, "run_rebalance_experts", lambda *_args: new_mapping)
+    monkeypatch.setattr(patch_eplb._async_worker, "transfer_layer", _transfer_layer)
+    monkeypatch.setattr(
+        patch_eplb._async_worker,
+        "CpuGpuEvent",
+        lambda: SimpleNamespace(wait=_consume_event, record=MagicMock(), _event=None),
+    )
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda flag, group=None: None)
+
+    cycles = 0
+
+    def _wait(_stream):
+        nonlocal cycles
+        cycles += 1
+        return cycles == 1
+
+    state = SimpleNamespace(wait_for_rearrangement=_wait, model_states={"model": model_state}, _hixl_session=None)
+    stream = SimpleNamespace(record_event=lambda: SimpleNamespace(synchronize=lambda: None))
+    worker = patch_eplb._wrap_async_worker(lambda state, stream, is_profile=False: None)
+    worker(state=state, stream=stream, is_profile=False)
+
+    # Layers 0 and 2 changed (layer 1 skipped): progress tracks 2*layer / 2*layer+1 and commits count = 2.
+    assert observed_progress == [("transfer", 0), ("published", 1), ("transfer", 4), ("published", 5)]
+    assert model_state.num_committed_layers == 2
+    assert model_state.rebalanced is False
+
+    # No-op result (layer_idx=None) must not increment num_committed_layers.
+    model_state.num_committed_layers = 0
+    model_state.rebalanced = True
+    model_state.pending_result = patch_eplb._AscendAsyncLayerResult(
+        layer_idx=None,
+        new_physical_to_logical_map=None,
+        new_logical_to_physical_map=None,
+        new_logical_replica_count=None,
+        transfer_metadata=None,
+        consumed_event=SimpleNamespace(record=MagicMock()),
+        is_last_result=True,
+    )
+    patch_eplb._move_changed_layer_to_workspace(model_state, ep_rank=0)
+    assert model_state.num_committed_layers == 0
+    assert model_state.rebalanced is False

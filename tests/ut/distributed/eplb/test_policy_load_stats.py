@@ -222,6 +222,8 @@ def test_publish_async_load_stats_is_atomic(monkeypatch):
             num_expert_groups=1,
         ),
         rebalanced=False,
+        num_committed_layers=5,
+        worker_progress=9,
     )
     state = AscendEplbState.__new__(AscendEplbState)
     state.model_states = {"model": model_state}
@@ -234,6 +236,8 @@ def test_publish_async_load_stats_is_atomic(monkeypatch):
     assert model_state._policy_load_stats is stats
     assert model_state.eplb_stats.num_nodes == 2
     assert model_state.eplb_stats.num_gpus == 4
+    assert model_state.num_committed_layers == 0
+    assert model_state.worker_progress == -1
     assert model_state.rebalanced
     state.get_rank_node_ids.assert_called_once_with()
     state.rearrange_event.record.assert_called_once_with()
