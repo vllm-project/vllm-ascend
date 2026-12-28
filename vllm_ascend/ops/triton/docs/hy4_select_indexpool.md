@@ -42,7 +42,6 @@ Production fixed geometry is 16 heads, D=128, ratio=4 and budget=511. Native bat
 | `_expand_paged_c8_positions` | `TILE`, `BUDGET`, `RATIO` | `triton.jit(do_not_specialize=['rows'])` |
 | `_fuse_partial_index_scores` | `TILE` | `triton.jit(do_not_specialize=['key_rows', 'key_tiles', 'query_rows'])` |
 | `_mask_partial_topk_indices` | `TILE` | `triton.jit(do_not_specialize=['count', 'sentinel'])` |
-| `_expand_partial_index_candidates` | `TILE` | `triton.jit(do_not_specialize=['rows'])` |
 | `_paged_indexer_lengths` | `BATCH`, `QUERIES`, `ROW_STRIDE`, `COLUMN_STRIDE`, `RATIO`, `LOG2_RATIO`, `MIN_USED`, `BLOCK`, `QUERY_BLOCK` | `triton.jit` |
 | `_mask_paged_indexer_groups` | `ROWS`, `QUERIES`, `VISIBLE_ROW_STRIDE`, `VISIBLE_COLUMN_STRIDE`, `BUDGET`, `LOG2_RATIO`, `SENTINEL`, `BLOCK` | `triton.jit` |
 | `_expand_paged_indexer_groups` | `QUERIES`, `VISIBLE_ROW_STRIDE`, `VISIBLE_COLUMN_STRIDE`, `BUDGET`, `RATIO`, `LOG2_RATIO`, `SENTINEL`, `WIDTH`, `BLOCK` | `triton.jit` |

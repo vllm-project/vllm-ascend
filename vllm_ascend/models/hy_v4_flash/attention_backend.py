@@ -1306,9 +1306,8 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         )
     use_pki = (
         batch_sparse
-        and layer.decode_index_pages is not None
-        and 1 <= batch_size <= 256
         and use_c8_pages
+        and 1 <= batch_size <= 256
         and getattr(layer, "decode_data_fusions", False)
         and (
             snapshot is None

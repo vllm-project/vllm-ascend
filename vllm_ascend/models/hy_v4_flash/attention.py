@@ -432,20 +432,17 @@ class FlashIndexPool(nn.Module):
             and eager_prefill
             and self.use_eager_fp8_encoding
             and not full_graph
-            and (group_map is not None or raw.dtype == torch.bfloat16)
             and self.ratio == 4
             and self.rope_dim == 64
             and raw.device.type == "npu"
-            and raw.dtype in (torch.bfloat16, torch.float32)
+            and (raw.dtype == torch.bfloat16 or (group_map is not None and raw.dtype == torch.float32))
             and self.key_norm.weight.dtype == torch.float32
             and self.key_norm.weight.is_contiguous()
             and 128 <= groups <= 1024
         ):
             if (
                 keypool_enabled()
-                and is_950()
-                and value_weight.is_contiguous()
-                and gate_weight.is_contiguous()
+                and self.key_projection.weight.is_contiguous()
                 and self.intra_group_ape.is_contiguous()
             ):
                 pooled = pool_complete_groups(raw, value_weight, gate_weight, self.intra_group_ape)

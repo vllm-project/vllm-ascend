@@ -13,7 +13,11 @@ from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import (
     INDEX_DIM,
     RATIO,
 )
-from vllm_ascend.ops.triton.hy_v4_flash.build_indexpool_candidates import mask_group_ids, sparse_candidates
+from vllm_ascend.ops.triton.hy_v4_flash.build_indexpool_candidates import (
+    expand_decode_candidates,
+    mask_group_ids,
+    sparse_candidates,
+)
 from vllm_ascend.ops.triton.hy_v4_flash.encode_indexpool_fp8 import pack_c8_queries
 
 
@@ -268,23 +272,6 @@ def _mask_partial_topk_indices(values, selected, masked, count, sentinel, TILE: 
     tl.store(masked + index, tl.where(score == -float("inf"), sentinel, group), live)
 
 
-@triton.jit(do_not_specialize=["rows"])
-def _expand_partial_index_candidates(ordered, positions, output, rows, TILE: tl.constexpr):
-    index = tl.program_id(0) * TILE + tl.arange(0, TILE)
-    row = index >> 11
-    group = (index & 2047) >> 2
-    lane = index & 3
-    live = row < rows
-    history = group < 511
-    position = tl.load(positions + row, live, other=0).to(tl.int64)
-    cutoff = position >> 2
-    group_id = tl.load(ordered + row * 511 + group, live & history, other=0)
-    history_id = tl.where(group_id < cutoff, (group_id << 2) + lane, -1)
-    tail = (cutoff << 2) + lane
-    candidate = tl.where(history, history_id, tl.where(tail <= position, tail, -1))
-    tl.store(output + index, candidate, live)
-
-
 def _select_partial_candidates(scores, positions, num_keys):
     values, selected = scores.topk(511, dim=-1)
     masked = torch.empty_like(selected)
@@ -300,15 +287,7 @@ def _select_partial_candidates(scores, positions, num_keys):
         tile,
     )
     ordered = masked.sort(dim=-1).values
-    output = torch.empty((rows, 2048), dtype=selected.dtype, device=selected.device)
-    _expand_partial_index_candidates[(triton.cdiv(rows * 2048, tile),)](
-        ordered,
-        positions,
-        output,
-        rows,
-        tile,
-    )
-    return output
+    return expand_decode_candidates(ordered, positions)
 
 
 def select_partial_prefill_pool(query, weights, keys, positions, ratio, budget):
@@ -320,14 +299,12 @@ def select_partial_prefill_pool(query, weights, keys, positions, ratio, budget):
         and ratio == 4
         and budget == 511
         and query.dtype == weights.dtype == keys.dtype == torch.float32
-        and query.ndim == 3
         and query.shape[1:] == (16, INDEX_DIM)
         and 2 <= query.shape[0] < 16
         and query.is_contiguous()
         and weights.shape == query.shape[:2]
         and weights.is_contiguous()
-        and keys.ndim == 2
-        and keys.shape[1] == INDEX_DIM
+        and keys.shape[1:] == (INDEX_DIM,)
         and keys.shape[0] >= 8192
         and keys.is_contiguous()
         and positions.shape == (query.shape[0],)
