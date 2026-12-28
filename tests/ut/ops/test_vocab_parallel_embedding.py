@@ -400,6 +400,9 @@ def _exchange_embedding(monkeypatch, mode, tp_rank=0, tp_size=1, exchange_rank=0
     ],
 )
 def test_embedding_exchange_batch_lifecycle(monkeypatch, mode, tp_size):
+    # Explicitly simulate eager execution, independent of the shared CPU NPU mock.
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False, raising=False)
+
     def run_batch(layer, weight, ids, span, tp_rank, rank, in_forward, expect_reuse=True):
         padded_ids = torch.zeros(2, span, dtype=torch.long)
         for peer in range(2):
@@ -471,7 +474,7 @@ def test_embedding_exchange_batch_lifecycle(monkeypatch, mode, tp_size):
                 with override_forward_context(ForwardContext({}, {}, {}) if in_forward else None):
                     run_batch(layer, weight, ids, span, tp_rank, rank, in_forward)
                     if mode is VocabParallelMode.PCP_X_TP and in_forward and rank == 0:
-                        with patch("torch.npu.is_current_stream_capturing", return_value=True):
+                        with patch.object(torch.npu, "is_current_stream_capturing", return_value=True):
                             run_batch(layer, weight, ids, span, tp_rank, rank, in_forward, expect_reuse=False)
                         with monkeypatch.context() as legacy:
                             legacy.delattr(torch.npu, "is_current_stream_capturing")
@@ -488,6 +491,19 @@ def test_embedding_exchange_rejects_invalid_batch_before_communication(monkeypat
         pytest.raises(ValueError, match="must cover .* tokens and fit the static capacity"),
     ):
         layer(torch.ones(num_tokens, dtype=torch.long))
+    gather.assert_not_called()
+
+
+def test_embedding_exchange_rejects_short_gather_input(monkeypatch):
+    layer, _ = _exchange_embedding(monkeypatch, VocabParallelMode.PCP_X_TP)
+    layer.set_embedding_num_tokens_padded(3)
+    with (
+        override_forward_context(None),
+        patch.object(torch.nn.functional, "pad", side_effect=lambda x, padding: x),
+        patch.object(layer.token_exchange_group, "all_gather", create=True) as gather,
+        pytest.raises(AssertionError, match="agreed exchange span"),
+    ):
+        layer(torch.tensor([1, 5]))
     gather.assert_not_called()
 
 

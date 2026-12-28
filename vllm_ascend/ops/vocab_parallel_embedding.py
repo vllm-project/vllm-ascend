@@ -410,8 +410,11 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
             )
 
         all_gather_input = (
-            input_.contiguous() if reuse_input else torch.nn.functional.pad(input_, (0, exchange_tokens - num_tokens))
+            input_.contiguous()
+            if reuse_input and exchange_tokens == num_tokens
+            else torch.nn.functional.pad(input_, (0, exchange_tokens - num_tokens))
         )
+        assert all_gather_input.shape[0] == exchange_tokens, "Embedding input must match the agreed exchange span"
         all_gather_output = exchange_group.all_gather(all_gather_input, dim=0)
 
         # Out-of-vocabulary rows are masked below. The DP exchange padding and
