@@ -28,6 +28,15 @@
 
 # What's Patched and how it works:
 # --------------------------------
+# * worker/patch_triton_block_batching.py:
+#   Target: triton.backends.ascend.block_batching in A2 workers.
+#   Why: Automatic grouping slows SSM gather and QSA packing during prefill.
+#   How: Apply the A3 ordinary launch policy to bound and unbound auto requests
+#        before candidate selection. Keep explicit factors under Triton control.
+#   Related PR: https://github.com/triton-lang/triton-ascend/pull/3804
+#   Future plan: Remove when the supported Triton backend supplies this A2
+#                policy or resolves the automatic selection regressions.
+# --------------------------------
 # * vllm_ascend/hisparse/host_pool.py (HiSparse backend initialization):
 #   Target: vllm.v1.hisparse.runtime.allocate_pinned_host_pool.
 #   Why: AIV mapping alone does not enable DMA to pageable Host storage.
