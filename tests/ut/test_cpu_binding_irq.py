@@ -57,19 +57,68 @@ def test_bind_npu_irq_read_interrupts_permission_denied():
     assert written == {}
 
 
+def test_bind_npu_irq_list_msi_irqs_permission_denied():
+    written: dict[str, list[str]] = {}
+
+    def fake_open(path, mode="r", *args, **kwargs):
+        if path == "/proc/interrupts":
+            return io.StringIO(_INTERRUPTS)
+        f = _writable_mock(written)
+        f.path = path
+        return f
+
+    with ExitStack() as stack:
+        for p in _base_patches():
+            stack.enter_context(p)
+        stack.enter_context(
+            patch("vllm_ascend.cpu_binding.os.listdir", side_effect=PermissionError("[Errno 13] Permission denied"))
+        )
+        stack.enter_context(patch("builtins.open", side_effect=fake_open))
+        _make_alloc().bind_npu_irq()
+    assert written == {}
+
+
 def test_bind_npu_irq_write_smp_affinity_permission_denied():
+    written: dict[str, list[str]] = {}
+
     def fake_open(path, mode="r", *args, **kwargs):
         if path == "/proc/interrupts":
             return io.StringIO(_INTERRUPTS)
         if "w" in mode:
             raise PermissionError("[Errno 13] Read-only file system")
-        return _writable_mock({})
+        f = _writable_mock(written)
+        f.path = path
+        return f
 
     with ExitStack() as stack:
         for p in _base_patches():
             stack.enter_context(p)
         stack.enter_context(patch("builtins.open", side_effect=fake_open))
         _make_alloc().bind_npu_irq()
+    assert written == {}
+
+
+def test_bind_npu_irq_partial_smp_affinity_write():
+    written: dict[str, list[str]] = {}
+    warning = MagicMock()
+
+    def fake_open(path, mode="r", *args, **kwargs):
+        if path == "/proc/interrupts":
+            return io.StringIO(_INTERRUPTS)
+        if path == "/proc/irq/43/smp_affinity":
+            raise PermissionError("[Errno 13] Permission denied")
+        f = _writable_mock(written)
+        f.path = path
+        return f
+
+    with ExitStack() as stack:
+        for p in _base_patches():
+            stack.enter_context(p)
+        stack.enter_context(patch("builtins.open", side_effect=fake_open))
+        stack.enter_context(patch.object(cpu_binding.logger, "warning", warning))
+        _make_alloc().bind_npu_irq()
+    assert written == {"/proc/irq/42/smp_affinity": [cpu_binding.CpuAlloc.cpu_to_mask(0)]}
+    assert any("already updated" in str(call) for call in warning.call_args_list)
 
 
 def test_bind_npu_irq_writes_smp_affinity_on_success():
