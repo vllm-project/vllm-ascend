@@ -56,7 +56,11 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence im
     attention_transfer_window,
 )
 from vllm_ascend.distributed.parallel_state import get_otp_group
-from vllm_ascend.lora.custom_layer import AscendDeepseekV4GroupedWoAWithLoRA
+from vllm_ascend.lora.dsa import (
+    assert_dsa_wo_b_oproj_tp_supported,
+    is_lora_wrapped,
+    project_dsa_wo_a_with_lora,
+)
 from vllm_ascend.models.deepseek_v4.cache_reuse import get_swa_save_layer_name
 from vllm_ascend.models.deepseek_v4.compressor import AscendCompressorMetadata
 from vllm_ascend.models.deepseek_v4.grouped_wo_a import grouped_wo_a_projection
@@ -2284,8 +2288,8 @@ class AscendDSAImpl(AttentionImplBase[Any]):
 
     def _wo_a_bmm(self, o_proj_input: torch.Tensor) -> torch.Tensor:
         """Project grouped activations with FP8 or BF16, preserving the 3D layout."""
-        if isinstance(self.wo_a, AscendDeepseekV4GroupedWoAWithLoRA):
-            return self.wo_a(o_proj_input)
+        if is_lora_wrapped(self.wo_a):
+            return project_dsa_wo_a_with_lora(self, o_proj_input)
         return grouped_wo_a_projection(
             o_proj_input,
             self.wo_a.weight,
@@ -2323,6 +2327,8 @@ class AscendDSAImpl(AttentionImplBase[Any]):
     @staticmethod
     def _can_bypass_module_call(layer: Any) -> bool:
         """Return whether calling ``layer.custom_op.apply_into`` directly preserves module semantics."""
+        if is_lora_wrapped(layer):
+            return False
         if not isinstance(layer, nn.Module):
             return True
         module = nn.modules.module
@@ -2392,6 +2398,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             # Quantization stays after all-to-all; communication buffers keep their input dtype.
             o_proj_input = self._wo_a_bmm(o_proj_input)
             o_proj_input = o_proj_input.reshape(oproj_tp_size * exchange_num_tokens, -1)
+            assert_dsa_wo_b_oproj_tp_supported(self.wo_b)
             o_proj_output = self.wo_b(o_proj_input)
             # reduce_scatter via a raw dist collective into an address-stable
             # static buffer. oproj_group.reduce_scatter is a list-based wrapper
@@ -2532,7 +2539,12 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         write_swa_cache=True,
     ):
         """Run the MLA prolog on the current stream."""
-        share_hs_quant = _is_w8a8_dynamic(self.wq_a) and _is_w8a8_dynamic(self.wkv)
+        share_hs_quant = (
+            _is_w8a8_dynamic(self.wq_a)
+            and _is_w8a8_dynamic(self.wkv)
+            and not is_lora_wrapped(self.wq_a)
+            and not is_lora_wrapped(self.wkv)
+        )
         if share_hs_quant:
             hs_int8, hs_pertoken_scale = torch_npu.npu_dynamic_quant(hidden_states)
             q_a = torch_npu.npu_quant_matmul(
@@ -2547,7 +2559,8 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             q_a = self.wq_a(hidden_states)
 
         # q
-        if _is_w8a8_dynamic(self.wq_b):
+        indexer_wq_b = getattr(getattr(self, "indexer", None), "wq_b", None)
+        if _is_w8a8_dynamic(self.wq_b) and not is_lora_wrapped(self.wq_b) and not is_lora_wrapped(indexer_wq_b):
             qr, qr_pertoken_scale = torch.ops._C_ascend.npu_rms_norm_dynamic_quant(
                 q_a, self.q_norm.weight, epsilon=self.eps
             )

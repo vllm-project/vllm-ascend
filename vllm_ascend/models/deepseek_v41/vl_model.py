@@ -11,6 +11,7 @@ from vllm.model_executor.models.interfaces import (
     MultiModalEmbeddings,
     SupportsEagle3,
     SupportsEncoderCudaGraph,
+    SupportsLoRA,
     SupportsMultiModal,
     SupportsPP,
 )
@@ -58,6 +59,7 @@ class AscendDeepseekV41ForCausalLM(
     SupportsEncoderCudaGraph,
     SupportsMultiModal,
     SupportsPP,
+    SupportsLoRA,
     SupportsEagle3,
 ):
     """V4.1 image-span semantics with the shared Ascend vision tower."""
