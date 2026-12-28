@@ -17,7 +17,7 @@ from vllm.distributed.eplb.policy_process import EplbPolicyProcessError
 from vllm_ascend.distributed.eplb import async_transfer, eplb_state
 from vllm_ascend.distributed.eplb.async_transfer import transfer_cycle
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbModelState, AscendEplbState
-from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
+from vllm_ascend.distributed.eplb.policy import AscendEplbStats, PreparedLoadStats
 
 
 def _check_reset(state, group, rank):
@@ -90,22 +90,52 @@ def _check_reset(state, group, rank):
 
 
 def _check_policy_failure(state, group, rank):
-    # A full-window policy can fail on just one rank. The other rank must
-    # receive the error at its first layer vote, including an empty plan.
+    # A planner can fail on just one rank. The healthy rank must receive the
+    # error through the shared first vote, whether its plan is empty or not.
     model = state.model_states["target"]
-    model.eplb_stats = object()
     model.rebalanced = True
+    model.pending_result = None
 
-    def plan(*args):
+    def unchanged(*args):
         if rank == 0:
             raise EplbPolicyProcessError("planner exited")
-        return model.physical_to_logical_map
+        return model.physical_to_logical_map.clone()
 
-    with (
-        patch.object(async_worker, "run_rebalance_experts", plan),
-        pytest.raises(EplbPolicyProcessError, match="at least one rank"),
-    ):
+    def changed(*args):
+        if rank == 0:
+            raise EplbPolicyProcessError("planner exited")
+        return model.physical_to_logical_map.flip(1)
+
+    for planner in (unchanged, changed):
+        model.eplb_stats = object()
+        with (
+            patch.object(async_worker, "run_rebalance_experts", planner),
+            pytest.raises(EplbPolicyProcessError, match="at least one rank"),
+        ):
+            transfer_cycle(state, MagicMock(), state.ft_reset_epoch, group.cpu_group)
+
+    # The local Ascend policy path (STAIR) must report its failure the same way.
+    model.eplb_stats = AscendEplbStats(
+        torch.ones(1, 1, 2),
+        2,
+        1,
+        1,
+        2,
+        np.ones(1),
+        model._load_mapping_generation,
+        np.array([1.2]),
+        np.array([0, 1]),
+    )
+
+    def local_plan(_stats, mapping):
+        if rank == 0:
+            raise RuntimeError("planner exited")
+        return mapping.flip(1)
+
+    state.policy = SimpleNamespace(rebalance_experts=local_plan)
+    with pytest.raises(RuntimeError, match="planning failed on at least one rank"):
         transfer_cycle(state, MagicMock(), state.ft_reset_epoch, group.cpu_group)
+    assert model.pending_result is None
 
 
 def _run_rank(rank, path):

@@ -1,0 +1,9 @@
+pr: 28465
+entries:
+  - category: bugfix
+    text: >-
+      Fixed async EPLB under fault tolerance: a failed worker or a fault
+      recovery could leave ranks waiting for a rearrangement that would never
+      arrive, or consume a stale result after recovery. Worker failures and
+      interrupted rearrangements are now reported consistently across ranks,
+      so EPLB can recover and continue.

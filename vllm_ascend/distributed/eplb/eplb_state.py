@@ -12,6 +12,7 @@ from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, fields
 from datetime import timedelta
+from enum import Enum, auto
 from typing import Any
 
 import numpy as np
@@ -59,6 +60,17 @@ EXPERT_MAPPING_EP_SIZE: ContextVar[int] = ContextVar("vllm_ascend_expert_mapping
 # mask per micro-batch. Read directly rather than through _EXTRA_CTX: the
 # proxy cannot create the list atomically, which DBO needs.
 _ALLGATHER_SOURCE_MASK_SLOTS = "eplb_allgather_source_mask_slots"
+
+
+class PublicationOutcome(Enum):
+    """What the published load statistics ask the async worker to do."""
+
+    PLAN = auto()
+    """Every rank is ready; plan and transfer the published snapshot."""
+    ACK_NOOP = auto()
+    """The epoch is current but not every rank is ready; ACK active models only."""
+    CANCEL = auto()
+    """The published epoch was superseded; stop without acknowledging."""
 
 
 def _upstream_from_mapping_accepts_valid_expert_count() -> bool:
@@ -432,6 +444,9 @@ class AscendEplbState(_eplb_state.EplbState):
         self._exporter: PlacementExporter | None = None
         self._placement_model_roles: dict[str, str] = {}
         self._load_stats_epoch = self.ft_reset_epoch
+        # vLLM 0.35 does not keep a recoverable async-worker error; the cycle
+        # hook records one here so its FT readiness vote can report it.
+        self.async_worker_recoverable_error: tuple[Exception, int] | None = None
         # vLLM main renamed ``EplbState.cuda_device_index`` to ``device_index``
         # (and passes it to EplbModelState on add_model), so keep both lanes
         # pointing at the attribute upstream actually reads.
@@ -693,13 +708,14 @@ class AscendEplbState(_eplb_state.EplbState):
             for model in self.model_states.values():
                 model.rebalanced = False
 
-    def owner_stats_ready(self, epoch: int, cpu_group) -> bool | None:
+    def owner_stats_ready(self, epoch: int, cpu_group) -> PublicationOutcome:
         """Vote once for readiness, active consumers and cancellation on the publication group.
 
-        None cancels the old epoch. False retires stale loads through the foreground ACK.
+        CANCEL stops the old epoch without an ACK. ACK_NOOP retires stale loads
+        through the foreground ACK. PLAN lets the caller run planning.
         """
         if epoch != self.ft_reset_epoch and cpu_group is not get_eplb_group().cpu_group:
-            return None
+            return PublicationOutcome.CANCEL
         active = [int(model.rebalanced) for model in self.model_states.values()]
         ready = all(active)
         for model in self.model_states.values():
@@ -715,10 +731,10 @@ class AscendEplbState(_eplb_state.EplbState):
             torch.distributed.all_reduce(votes, group=cpu_group)
         current, ready_count, *active_counts = votes.tolist()
         if current != size:
-            return None
+            return PublicationOutcome.CANCEL
         if any(count not in (0, size) for count in active_counts):
             raise RuntimeError("EPLB model rebalanced flags disagree across ranks")
-        return ready_count == size
+        return PublicationOutcome.PLAN if ready_count == size else PublicationOutcome.ACK_NOOP
 
     def stop_async_loop(self) -> None:
         worker = self.async_worker
@@ -1161,7 +1177,10 @@ class AscendEplbState(_eplb_state.EplbState):
             _raise_if_async_worker_stopped(self)
         model_state._eplb_migration_span_steps = getattr(model_state, "_eplb_migration_span_steps", 0) + 1
         if ft:
-            ready = super()._all_ranks_result_ready(model_state)
+            if vllm_version_is("0.35.0"):
+                ready = self._ft_result_ready_v035(model_state)
+            else:
+                ready = super()._all_ranks_result_ready(model_state)
         else:
             group = get_ep_group().cpu_group
             if group.size() <= 1:
@@ -1171,6 +1190,35 @@ class AscendEplbState(_eplb_state.EplbState):
         if not ready:
             model_state._eplb_migration_deferred_steps = getattr(model_state, "_eplb_migration_deferred_steps", 0) + 1
         return ready
+
+    def _ft_result_ready_v035(self, model_state: Any) -> bool:
+        """Upstream FT vote plus Ascend's epoch-tagged recoverable cycle error.
+
+        v0.35's worker loop logs and continues after a recoverable transfer
+        error without setting ``async_worker_error``, so without this flag the
+        foreground vote would wait forever for a result that is never coming.
+        """
+        error = getattr(self, "async_worker_error", None)
+        if error is None:
+            recoverable = getattr(self, "async_worker_recoverable_error", None)
+            if recoverable is not None:
+                recoverable_error, reset_epoch = recoverable
+                if reset_epoch == self.ft_reset_epoch:
+                    error = recoverable_error
+        flags = torch.tensor(
+            (
+                int(error is not None),
+                int(model_state.pending_result is None),
+            ),
+            dtype=torch.int32,
+            device="cpu",
+        )
+        # cpu_all_reduce_ only sums, so count failed and pending ranks.
+        get_ep_group().cpu_all_reduce_(flags)
+        num_failed, num_pending = flags.tolist()
+        if num_failed:
+            raise RuntimeError("Async EPLB worker failed on at least one rank; see the worker logs.") from error
+        return num_pending == 0
 
     @staticmethod
     def _poll_pipelined_readiness(model_state: Any, group: Any) -> bool:

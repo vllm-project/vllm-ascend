@@ -18,12 +18,13 @@ from vllm.utils.torch_utils import PIN_MEMORY
 
 from vllm_ascend.distributed.eplb.eplb_state import (
     ASYNC_EPLB_CYCLE_COMMITTED_LOG,
+    PublicationOutcome,
     _AscendAsyncLayerResult,
     _receive_buffer_for_layer,
 )
 from vllm_ascend.distributed.eplb.explicit_transfer import stage_explicit_layer_transfer
 from vllm_ascend.distributed.eplb.policy import AscendEplbStats
-from vllm_ascend.distributed.eplb.policy.stair import StairPlan
+from vllm_ascend.distributed.eplb.policy.stair import StairEplbPolicy, StairPlan
 
 
 @dataclass(frozen=True)
@@ -32,6 +33,13 @@ class _MigrationPlan:
     layers: list[int]
     sources: StairPlan | None
     node_ids: np.ndarray | None
+
+
+@dataclass(frozen=True)
+class _PlanOutcome:
+    old: torch.Tensor
+    plan: _MigrationPlan | None = None
+    policy_error: Exception | None = None
 
 
 def _pin_host_map(src: torch.Tensor) -> torch.Tensor:
@@ -92,18 +100,26 @@ def _publish_noop(state, model_state, epoch: int, stream) -> bool:
     return _publish_layer_result(state, model_state, result, epoch, stream)
 
 
-def _vote(state, epoch, group, active: bool, policy_error: EplbPolicyProcessError | None = None) -> bool:
+def _vote(state, epoch, group, active: bool, planning_error: Exception | None = None) -> bool:
     """A stale rank still joins its peers until the publication group is replaced."""
     if epoch != state.ft_reset_epoch and group is not _async_worker.get_eplb_group().cpu_group:
         return False
-    # Match core's first layer vote even when a full-window policy process
-    # failed on just one rank. Peers must not start a transfer in that case.
+    # Every rank casts its first post-planning vote here, including ranks whose
+    # planner failed, so peers never start a transfer on a mismatched vote.
     flag = torch.tensor(
-        [int(active and epoch == state.ft_reset_epoch), int(policy_error is not None)], dtype=torch.int32, device="cpu"
+        [
+            int(active and epoch == state.ft_reset_epoch),
+            int(planning_error is not None),
+            int(isinstance(planning_error, EplbPolicyProcessError)),
+        ],
+        dtype=torch.int32,
+        device="cpu",
     )
     torch.distributed.all_reduce(flag, group=group)
     if flag[1].item():
-        raise EplbPolicyProcessError("EPLB policy process failed on at least one rank") from policy_error
+        if flag[2].item():
+            raise EplbPolicyProcessError("EPLB policy process failed on at least one rank") from planning_error
+        raise RuntimeError("EPLB planning failed on at least one rank") from planning_error
     return flag[0].item() == group.size()
 
 
@@ -127,23 +143,28 @@ def _plan(state, model, stream, epoch, group):
     if getattr(getattr(state, "parallel_config", None), "enable_fault_tolerance", False):
         if not _vote(state, epoch, group, model.rebalanced):
             return None
-    if cpu_stats is not None:
-        # STAIR coordinates rank-local subprocesses on the worker's CPU group.
-        # The upstream isolated policy process has no process group.
-        cpu_stats.cpu_group = group
-        target = state.policy.rebalance_experts(cpu_stats, old)
-    else:
-        try:
+    try:
+        if cpu_stats is not None:
+            # STAIR coordinates rank-local subprocesses on the worker's CPU group.
+            # The upstream isolated policy process has no process group.
+            cpu_stats.cpu_group = group
+            if isinstance(state.policy, StairEplbPolicy):
+                result = state.policy.plan_for_worker(cpu_stats, old)
+                target, sources = result.mapping, result.plan
+            else:
+                target, sources = state.policy.rebalance_experts(cpu_stats, old), None
+        else:
             target = _async_worker.run_rebalance_experts(model, state, old, stream)
-        except EplbPolicyProcessError as error:
-            _vote(state, epoch, group, False, error)
-            return None
-    if target.device.type != "cpu" or target.shape != old.shape:
-        raise ValueError("EPLB planner must return a CPU mapping with unchanged shape")
-    layers = torch.nonzero((old != target).any(dim=1)).flatten().tolist()
-    return old, _MigrationPlan(
-        target, layers, getattr(target, "stair_plan", None), prepared.rank_node_ids if prepared is not None else None
-    )
+            sources = None
+        if target.device.type != "cpu" or target.shape != old.shape:
+            raise ValueError("EPLB planner must return a CPU mapping with unchanged shape")
+        layers = torch.nonzero((old != target).any(dim=1)).flatten().tolist()
+    except Exception as error:
+        # Planning can fail on one rank only. Every rank reports the outcome
+        # through the same vote before the caller branches on the plan.
+        return _PlanOutcome(old, policy_error=error)
+    node_ids = prepared.rank_node_ids if prepared is not None else None
+    return _PlanOutcome(old, _MigrationPlan(target, layers, sources, node_ids))
 
 
 def _transfer_layer(model, old, new, plan, layer, device_group, stream, previous):
@@ -223,12 +244,12 @@ def _log_cycle(model_state, plan):
 def transfer_cycle(state, stream, epoch: int, cpu_group) -> None:
     """Execute one published cycle, retaining the group across all cancellation points."""
     device_group = _async_worker.get_eplb_group().device_group
-    ready = state.owner_stats_ready(epoch, cpu_group)
-    if ready is None:
+    outcome = state.owner_stats_ready(epoch, cpu_group)
+    if outcome is PublicationOutcome.CANCEL:
         state.cancel_publication(epoch)
         return
     for model in state.model_states.values():
-        if not ready:
+        if outcome is PublicationOutcome.ACK_NOOP:
             if model.rebalanced:
                 _publish_noop(state, model, epoch, stream)
             continue
@@ -237,11 +258,22 @@ def transfer_cycle(state, stream, epoch: int, cpu_group) -> None:
         if planned is None:
             state.cancel_publication(epoch)
             return
-        old, plan = planned
+        # One shared first vote after planning: successful, empty-plan and
+        # failed ranks all meet here before the caller branches on the plan.
+        if not _vote(
+            state,
+            epoch,
+            cpu_group,
+            model.rebalanced and planned.policy_error is None,
+            planned.policy_error,
+        ):
+            state.cancel_publication(epoch)
+            return
+        if planned.policy_error is not None:
+            raise AssertionError("policy error vote must raise on every rank")
+        assert planned.plan is not None
+        old, plan = planned.old, planned.plan
         if not plan.layers:
-            if not _vote(state, epoch, cpu_group, model.rebalanced):
-                state.cancel_publication(epoch)
-                return
             _publish_noop(state, model, epoch, stream)
             continue
 
@@ -250,7 +282,7 @@ def transfer_cycle(state, stream, epoch: int, cpu_group) -> None:
         # TODO: delegate sparse scheduling when upstream accepts changed
         # layer IDs and an explicit last-result marker for each model.
         for index, layer in enumerate(plan.layers):
-            if not _vote(state, epoch, cpu_group, model.rebalanced):
+            if index and not _vote(state, epoch, cpu_group, model.rebalanced):
                 state.cancel_publication(epoch)
                 return
             if epoch == state.ft_reset_epoch:

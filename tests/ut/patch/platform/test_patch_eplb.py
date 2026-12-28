@@ -18,12 +18,12 @@ from vllm.platforms import current_platform
 from vllm.v1.executor.multiproc_executor import WorkerProc
 
 from tests.ut.distributed.eplb.test_hixl_communicator import _shared_models
-from vllm_ascend.ascend_config import EplbConfig
+from vllm_ascend.ascend_config import EplbConfig, StairConfig
 from vllm_ascend.distributed.eplb import async_transfer
 from vllm_ascend.distributed.eplb import eplb_state as state_module
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbModelState, AscendEplbState
 from vllm_ascend.distributed.eplb.policy import AscendEplbStats, PreparedLoadStats
-from vllm_ascend.distributed.eplb.policy.stair import StairPlan
+from vllm_ascend.distributed.eplb.policy.stair import StairEplbPolicy, StairPlan, StairTarget
 from vllm_ascend.ops.fused_moe.routed_experts import EplbExpertTensorList
 from vllm_ascend.patch.platform import patch_eplb
 from vllm_ascend.platform import NPUPlatform
@@ -463,10 +463,15 @@ def test_async_worker_logs_cycle_statistics_after_consumption(monkeypatch, rank,
         expert_buffer=expert_buffer,
         rebalanced=True,
         pending_result=None,
+        _load_mapping_generation=1,
     )
     state = AscendEplbState.__new__(AscendEplbState)
     state._hixl_session = None
     state.model_states = {"model": model_state}
+    policy = StairEplbPolicy(StairConfig())
+    state.policy = policy
+    if scenario != "plain":
+        model_state.eplb_stats = _snapshot(PreparedLoadStats(torch.ones(3, 1, 2), np.ones(1)))
     cycles = iter([0, 0, None] if scenario in ("complete", "counts", "missing_topology", "plain") else [0, None])
     state.ft_reset_epoch = 0
     state.wait_for_rearrangement = lambda _stream: next(cycles)
@@ -475,22 +480,35 @@ def test_async_worker_logs_cycle_statistics_after_consumption(monkeypatch, rank,
     monkeypatch.setattr(patch_eplb.logger, "info", log_info)
     planned: list[torch.Tensor] = []
 
-    def rebalance(_model_state, _state, current_mapping, _stream):
+    def target_for(current_mapping):
         target = current_mapping.clone()
         if scenario != "noop":
             target[:2] = target[:2].flip(1)
-        # A second plain-policy cycle must not reuse the first cycle's metrics.
-        if not planned and scenario in ("complete", "counts", "missing_topology"):
-            target.stair_plan = StairPlan(
-                target.numpy().reshape(3, 2, 1),
-                np.array([[[1], [0]], [[1], [0]], [[0], [1]]]),
-                np.zeros((3, 2, 1), dtype=np.int64),
-                np.ones(3),
-                None if scenario == "counts" else np.array([[1.4, 1.6, 1.1, 1.2]]),
-            )
+        return target
+
+    def rebalance(_model_state, _state, current_mapping, _stream):
+        target = target_for(current_mapping)
         planned.append(target)
         model_state.rebalanced = scenario != "canceled"
         return target
+
+    def plan_for_worker(_stats, current_mapping):
+        target = target_for(current_mapping)
+        sources = StairPlan(
+            target.numpy().reshape(3, 2, 1),
+            np.array([[[1], [0]], [[1], [0]], [[0], [1]]]),
+            np.zeros((3, 2, 1), dtype=np.int64),
+            np.ones(3),
+            None if scenario in ("counts", "noop", "canceled", "failed") else np.array([[1.4, 1.6, 1.1, 1.2]]),
+        )
+        planned.append(target)
+        model_state.rebalanced = scenario != "canceled"
+        # The next cycle uses the generic upstream policy; it must not reuse
+        # this cycle's plan or metrics.
+        model_state.eplb_stats = object()
+        return StairTarget(target, sources)
+
+    monkeypatch.setattr(policy, "plan_for_worker", plan_for_worker)
 
     def consume_result(*, stream):
         result = model_state.pending_result
@@ -521,10 +539,10 @@ def test_async_worker_logs_cycle_statistics_after_consumption(monkeypatch, rank,
     original_plan = async_transfer._plan
 
     def plan(*args):
-        old, result = original_plan(*args)
-        if scenario != "missing_topology":
-            result = replace(result, node_ids=np.array([0, 1]))
-        return old, result
+        outcome = original_plan(*args)
+        if scenario == "missing_topology":
+            outcome = replace(outcome, plan=replace(outcome.plan, node_ids=None))
+        return outcome
 
     monkeypatch.setattr(async_transfer, "_plan", plan)
     monkeypatch.setattr(patch_eplb._async_worker, "CpuGpuEvent", lambda: SimpleNamespace(wait=consume_result))
@@ -1127,3 +1145,64 @@ def test_old_publication_does_not_vote_on_replacement_group(monkeypatch):
     async_transfer.transfer_cycle(state, None, 1, object())
     vote.assert_not_called()
     assert state.model_states["target"].rebalanced
+
+
+@pytest.mark.parametrize(
+    ("epoch", "rebalanced", "has_stats", "vote_result", "expected"),
+    [
+        (0, True, True, None, state_module.PublicationOutcome.CANCEL),
+        (1, True, True, [1, 2, 2], state_module.PublicationOutcome.CANCEL),
+        (1, True, True, [2, 1, 2], state_module.PublicationOutcome.ACK_NOOP),
+        (1, True, False, [2, 0, 2], state_module.PublicationOutcome.ACK_NOOP),
+        (1, False, True, [2, 0, 0], state_module.PublicationOutcome.ACK_NOOP),
+        (1, True, True, [2, 2, 2], state_module.PublicationOutcome.PLAN),
+    ],
+)
+def test_owner_stats_ready_returns_named_outcomes(monkeypatch, epoch, rebalanced, has_stats, vote_result, expected):
+    stats = object() if has_stats else None
+    state = AscendEplbState.__new__(AscendEplbState)
+    state.ft_reset_epoch = 1
+    state.model_states = {"model": SimpleNamespace(rebalanced=rebalanced, eplb_stats=stats)}
+    current_group = SimpleNamespace(size=lambda: 2)
+    monkeypatch.setattr(
+        state_module,
+        "get_eplb_group",
+        lambda: SimpleNamespace(cpu_group=current_group if epoch == 1 else object()),
+    )
+    reduce_mock = MagicMock()
+    if vote_result is not None:
+
+        def fake_all_reduce(votes, *, group):
+            assert group is current_group
+            votes.copy_(torch.tensor(vote_result, dtype=torch.int32))
+
+        reduce_mock.side_effect = fake_all_reduce
+    monkeypatch.setattr(torch.distributed, "all_reduce", reduce_mock)
+
+    assert state.owner_stats_ready(epoch, current_group) is expected
+    if vote_result is None:
+        reduce_mock.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("ft", "reset_epoch", "records_error"),
+    [(True, 3, True), (True, 4, False), (False, 3, False)],
+)
+def test_v035_ft_records_recoverable_cycle_error(monkeypatch, ft, reset_epoch, records_error):
+    state = AscendEplbState.__new__(AscendEplbState)
+    state.parallel_config = SimpleNamespace(enable_fault_tolerance=ft)
+    state._hixl_session = None
+    state.ft_reset_epoch = reset_epoch
+    state.rearrange_epoch = 3
+    state.rearrange_cpu_group = object()
+    error = RuntimeError("transfer failed")
+    monkeypatch.setattr(patch_eplb, "vllm_version_is", lambda target: target == "0.35.0")
+    monkeypatch.setattr(patch_eplb, "transfer_cycle", MagicMock(side_effect=error))
+
+    with pytest.raises(RuntimeError, match="transfer failed"):
+        patch_eplb._async_worker._transfer_cycle(state, MagicMock(), False)
+
+    if records_error:
+        assert state.async_worker_recoverable_error == (error, 3)
+    else:
+        assert getattr(state, "async_worker_recoverable_error", None) is None

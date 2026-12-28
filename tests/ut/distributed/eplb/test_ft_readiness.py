@@ -32,7 +32,19 @@ def _run_rank(rank, path, scenario):
             patch.object(eplb_state, "get_ep_group", return_value=group),
             patch.object(eplb_state._eplb_state, "get_ep_group", return_value=group),
         ):
-            if scenario != "reset_between_votes":
+            if scenario == "v035_recoverable_error":
+                with patch.object(eplb_state, "vllm_version_is", lambda version: version == "0.35.0"):
+                    if rank == 0:
+                        model.pending_result = None
+                        state.async_worker_recoverable_error = (RuntimeError("transfer failed"), state.ft_reset_epoch)
+                    with pytest.raises(RuntimeError, match="Async EPLB worker failed"):
+                        state._all_ranks_result_ready(model)
+                    # A reset bumps the epoch and clears stale pending results;
+                    # the old epoch's error must not affect the new vote.
+                    state.ft_reset_epoch += 1
+                    model.pending_result = object()
+                    assert state._all_ranks_result_ready(model)
+            elif scenario != "reset_between_votes":
                 if rank == 0:
                     model.pending_result = None
                     error = RuntimeError("transfer failed")
@@ -58,7 +70,7 @@ def _run_rank(rank, path, scenario):
 
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="requires CPU Gloo")
-@pytest.mark.parametrize("scenario", ["one_rank_error", "fatal_exit", "reset_between_votes"])
+@pytest.mark.parametrize("scenario", ["one_rank_error", "fatal_exit", "reset_between_votes", "v035_recoverable_error"])
 def test_ft_readiness(tmp_path, scenario):
     torch.multiprocessing.start_processes(
         _run_rank, args=(str(tmp_path / "store"), scenario), nprocs=2, start_method="fork"

@@ -17,6 +17,7 @@ from vllm.config import parallel as _parallel_config
 from vllm.distributed import get_eplb_group
 from vllm.distributed.eplb import async_worker as _async_worker
 from vllm.distributed.eplb import eplb_state as _eplb_state
+from vllm.distributed.eplb.policy_process import EplbPolicyProcessError
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import routed_experts as _routed_experts
 from vllm.model_executor.model_loader import base_loader as _base_loader
@@ -405,6 +406,17 @@ def _patch_changed_layer_transfer() -> None:
         try:
             return transfer_cycle(state, stream, epoch, group)
         except Exception as error:
+            if (
+                vllm_version_is("0.35.0")
+                and getattr(getattr(state, "parallel_config", None), "enable_fault_tolerance", False)
+                and not isinstance(error, EplbPolicyProcessError)
+            ):
+                # v0.35's worker loop logs and continues after a recoverable
+                # transfer error under FT without recording it. Keep an
+                # epoch-tagged copy so the foreground readiness vote reports it.
+                state.async_worker_recoverable_error = (error, epoch)
+                if state.ft_reset_epoch != epoch:
+                    state.async_worker_recoverable_error = None
             if state._hixl_session is not None:
                 session = state._hixl_session
                 session._error = session._error or error

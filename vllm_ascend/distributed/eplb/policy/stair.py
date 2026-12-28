@@ -84,6 +84,19 @@ class StairPlan:
     imbalance_ratios: np.ndarray | None = None
 
 
+@dataclass(frozen=True)
+class StairTarget:
+    """Typed local policy result: the mapping and the plan that produced it.
+
+    The upstream policy API returns only ``mapping``. Ascend's worker uses
+    ``plan_for_worker`` so it never recovers ``plan`` from a Python attribute
+    on a tensor, which a conversion would silently drop.
+    """
+
+    mapping: torch.Tensor
+    plan: StairPlan
+
+
 _RankChoice = tuple[float, int, float, float, float]  # risk, rank, mean, variance, variance scale
 _PlacementUndoState = tuple[int, int, tuple[float, float, float]]  # rank, slot, previous rank statistics
 
@@ -368,6 +381,34 @@ class StairEplbPolicy(AbstractEplbPolicy):
         last_committed_mean_ratios: np.ndarray | None = None,
         rank_node_ids: np.ndarray | None = None,
     ) -> torch.Tensor:
+        """Upstream policy API: return the mapping tensor only."""
+        return self._plan_target(
+            stats,
+            num_replicas,
+            num_groups,
+            num_nodes,
+            num_ranks,
+            old_global_expert_indices,
+            last_committed_mean_ratios=last_committed_mean_ratios,
+            rank_node_ids=rank_node_ids,
+        ).mapping
+
+    def plan_for_worker(self, stats: AscendEplbStats, current_map: torch.Tensor) -> StairTarget:
+        """Typed local planning entry used by Ascend's worker."""
+        return self._plan_target(stats, old_global_expert_indices=current_map)
+
+    def _plan_target(
+        self,
+        stats: torch.Tensor | PreparedLoadStats | EplbStats,
+        num_replicas: int | torch.Tensor | None = None,
+        num_groups: int | None = None,
+        num_nodes: int | None = None,
+        num_ranks: int | None = None,
+        old_global_expert_indices: torch.Tensor | None = None,
+        *,
+        last_committed_mean_ratios: np.ndarray | None = None,
+        rank_node_ids: np.ndarray | None = None,
+    ) -> StairTarget:
         """Plan from upstream EPLB stats or Ascend's prepared load samples."""
         cpu_group = None
         if isinstance(stats, EplbStats):
@@ -440,10 +481,7 @@ class StairEplbPolicy(AbstractEplbPolicy):
             cpu_group=cpu_group,
         )
         target = torch.from_numpy(plan.rank_expert_ids.reshape(current_map.shape)).to(dtype=current_map.dtype)
-        # The upstream policy API returns a tensor. Unwrap its plan before
-        # pinning or slicing the tensor, which can discard Python attributes.
-        target.stair_plan = plan
-        return target
+        return StairTarget(target, plan)
 
     @staticmethod
     def _load_bin_boundaries(num_samples: int, max_bins: int) -> tuple[np.ndarray, np.ndarray]:

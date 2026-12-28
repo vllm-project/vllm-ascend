@@ -10,12 +10,13 @@ import torch
 from vllm.distributed.eplb.policy import AbstractEplbPolicy
 
 from vllm_ascend.ascend_config import StairConfig
-from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
+from vllm_ascend.distributed.eplb.policy import AscendEplbStats, PreparedLoadStats
 from vllm_ascend.distributed.eplb.policy.stair import (
     PlacementImbalance,
     PlacementPlan,
     StairEplbPolicy,
     StairPlan,
+    StairTarget,
 )
 
 
@@ -49,8 +50,36 @@ class TestStairLoadStatistics(unittest.TestCase):
             )
 
         torch.testing.assert_close(result, torch.tensor([[0, 3, 2, 1]]))
-        np.testing.assert_array_equal(result.stair_plan.source_rank_ids, plan.source_rank_ids)
-        self.assertEqual(tuple(result.stair_plan.imbalance_ratios.mean(axis=0)), (1.4, 1.5, 1.1, 1.2))
+        self.assertIsInstance(result, torch.Tensor)
+
+    @patch("vllm_ascend.distributed.eplb.policy.stair.get_eplb_group")
+    def test_plan_for_worker_returns_the_typed_plan(self, get_eplb_group):
+        policy = StairEplbPolicy(StairConfig())
+        get_eplb_group.return_value.cpu_group.size.return_value = 2
+        plan = StairPlan(
+            rank_expert_ids=np.array([[[0, 3], [2, 1]]]),
+            source_rank_ids=np.array([[[0, 1], [1, 0]]]),
+            source_slot_ids=np.array([[[0, 1], [0, 1]]]),
+            predicted_mean_ratios=np.array([1.0]),
+            imbalance_ratios=np.array([[1.4, 1.5, 1.1, 1.2]]),
+        )
+        stats = AscendEplbStats(
+            torch.tensor([[[8.0, 7.0, 6.0, 5.0]]]),
+            4,
+            1,
+            2,
+            2,
+            np.array([1]),
+            0,
+            None,
+            np.array([0, 1]),
+        )
+        with patch.object(policy, "plan_sharded_rebalance", return_value=plan):
+            result = policy.plan_for_worker(stats, torch.tensor([[0, 1, 2, 3]]))
+
+        self.assertIsInstance(result, StairTarget)
+        torch.testing.assert_close(result.mapping, torch.tensor([[0, 3, 2, 1]]))
+        self.assertIs(result.plan, plan)
 
     @patch("vllm_ascend.distributed.eplb.policy.stair.get_eplb_group")
     def test_rebalance_forwards_prepared_stats(self, get_eplb_group):
