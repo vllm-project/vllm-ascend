@@ -498,9 +498,9 @@
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.renderers.online_renderer.OnlineRenderer.{__init__,render_chat,render_completion,render_responses}`
 #    Why:
-#       Clamping output to the remaining context can leave no room for drafts.
+#       Graph-dependent fine-grained TP cannot fall back to eager for short verification steps.
 #    How:
-#       Apply the v0.31 input limit after rendering. Reserve draft slots for
+#       Only for this mode, reserve draft slots after rendering for
 #       the current step and, with async scheduling, one pending verification.
 #    Related PR:
 #       https://github.com/vllm-project/vllm/pull/57035

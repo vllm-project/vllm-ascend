@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vllm-ascend project
-"""Restore v0.31 input limits on the final rendered prompt, reserving space for drafts."""
+"""Reserve full verification width for fine-grained TP that requires graph replay."""
 
 from functools import wraps
 
@@ -15,7 +15,18 @@ _original_init = OnlineRenderer.__init__
 @wraps(_original_init)
 def _init_with_token_budget(self, *args, **kwargs):
     _original_init(self, *args, **kwargs)
-    spec = self.renderer.config.speculative_config
+    config = self.renderer.config
+    # Match the V2 runner: other deployments can fall back to eager for short verification steps.
+    tp = (config.additional_config or {}).get("finegrained_tp_config")
+    self._ascend_check_token_budget = False
+    if tp and config.parallel_config.data_parallel_size > 1:
+        from vllm_ascend.ascend_config import FinegrainedTPConfig
+
+        self._ascend_check_token_budget = FinegrainedTPConfig(**tp).requires_graph(config)
+    if not self._ascend_check_token_budget:
+        return
+
+    spec = config.speculative_config
     self._ascend_spec_tokens = (spec.num_speculative_tokens or 0) if spec else 0
     if self._ascend_spec_tokens:
         self._ascend_default_limit = self.model_config.get_diff_sampling_param().get("max_tokens")
@@ -25,7 +36,7 @@ def _check_token_budget(render, get_inputs):
     @wraps(render)
     async def checked(self, request, **kwargs):
         result = await render(self, request, **kwargs)
-        if isinstance(result, ErrorResponse):
+        if not self._ascend_check_token_budget or isinstance(result, ErrorResponse):
             return result
 
         params = request.build_tok_params(self.model_config)
