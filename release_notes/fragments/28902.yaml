@@ -1,0 +1,7 @@
+pr: 28902
+entries:
+  - category: performance
+    text: >-
+      Compare per-layer cache contents and model outputs on NPU. Measure peak memory,
+      packing cost and launch counts for full and sparse mappings. No speedup is
+      claimed for a particular stack implementation.
