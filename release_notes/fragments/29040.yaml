@@ -1,9 +1,0 @@
-pr: 29040
-entries:
-  - category: bugfix
-    text: >-
-      Reloading W4A8 MXFP4 expert lists now updates the weights and scales
-      that captured graphs read. Direct reload, including when selected by
-      auto, retains an extra checkpoint copy of these tensors.
-      Layerwise avoids this copy but requires support for zeroing E8M0
-      tensors when the checkpoint uses that scale type.
