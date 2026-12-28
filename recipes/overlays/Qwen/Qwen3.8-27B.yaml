@@ -4,7 +4,7 @@
 meta:
   default_variant:
     ascend_910b: ascend_w8a8
-    ascend_910c: ascend_w8a8
+    ascend_910c: ascend_w8a8c8
     ascend_950pr: ascend_w8a8c8_mxfp8
     ascend_950pr_8x: ascend_w8a8c8_mxfp8
     ascend_950dt: ascend_w8a8c8_mxfp8
@@ -433,6 +433,7 @@ presets:
     variants:
     - ascend_w8a8c8
     strategy: pd_cluster
+    default: true
     shared_node: false
     router_port: 8199
     source:
@@ -1015,12 +1016,13 @@ guide_sections:
     For local media, mount a trusted directory and set `--allowed-local-media-path`
     to that directory only.
 
-    A2 and A3 default to [W8A8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8)
-    with TP2 and AIV on RC1. For long prompts on A3, select **W8A8C8 INT8** and
-    follow the [single-node INT8 KV cache section](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Qwen3.8-27B.html#51-single-node-online-deployment)
-    in the A3 single-node preset. This option uses a later 0.34 build and
-    requires separate W8A8C8 weights. The A3 3P1D preset uses the same
-    W8A8C8 INT8 weights.
+    On A2, the default checkpoint is [W8A8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8)
+    with TP2 and AIV on RC1; for long prompts, select **W8A8C8 INT8** and follow
+    the [single-node INT8 KV cache section](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Qwen3.8-27B.html#51-single-node-online-deployment)
+    in the matching single-node preset. On A3, the default is **W8A8C8 INT8**
+    (`W8A8C8 INT8 (A2 / A3, single node)`), which follows the same section and
+    matching single-node preset. W8A8C8 uses a later 0.34 build and requires
+    separate W8A8C8 weights. The A3 3P1D preset uses the same W8A8C8 INT8 weights.
 
     On 950DT and 950PR (single-NPU or 8x profiles), use
     [W8A8C8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8c8-mxfp8)

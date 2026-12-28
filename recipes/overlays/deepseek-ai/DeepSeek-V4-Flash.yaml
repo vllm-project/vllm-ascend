@@ -382,7 +382,7 @@ presets:
     hardware: ascend_910c
     strategy: pd_cluster
     variants: [ascend_w8a8]
-    default: false
+    default: true
     description: "Two Atlas 800T A3 nodes: one prefill node (DP4 x TP4 with expert parallelism) and one decode node (DP16 x TP1) exchanging KV cache over Mooncake behind the Ascend proxy."
     select:
       pd_router: ascend
