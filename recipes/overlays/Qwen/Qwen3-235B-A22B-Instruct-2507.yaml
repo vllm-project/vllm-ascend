@@ -4,6 +4,8 @@
 # Checkpoint is not Hugging Face–public; stage the Modelers.cn W8A8 weights
 # locally before serving.
 meta:
+  default_variant:
+    ascend_910c: ascend_w8a8
   date_updated: 2026-12-22
   # Single-node W8A8 TP16+EP has lab GSM8K evidence; PD W8A8 1P+2D is the
   # stronger AISBench path (CEval/GSM8K/PERF PASS, AIME PARTIAL). BF16 is not
