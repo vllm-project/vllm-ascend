@@ -188,6 +188,9 @@ __aicore__ inline void finishLane(GM_ADDR input, GM_ADDR scratch, GM_ADDR output
         WaitFlag<HardEvent::V_MTE3>(0);
         DataCopy(code, flag.ReinterpretCast<uint32_t>(), statusWords);
         if (!count && k > 0 && k < pairs) {
+            ranked.SetValue(2 * pairs - 2, ranked.GetValue(2 * k - 2));
+            SetFlag<HardEvent::S_MTE3>(0);
+            WaitFlag<HardEvent::S_MTE3>(0);
             GlobalTensor<float> packet;
             packet.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(declined), 2 * pairs);
             DataCopy(packet, ranked, 2 * pairs);

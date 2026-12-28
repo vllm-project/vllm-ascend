@@ -145,14 +145,24 @@ __aicore__ inline void finishLane(GM_ADDR input, GM_ADDR scratch, GM_ADDR output
     pipe.InitBuffer(tmp, tmpBytes);
     TQue<QuePosition::VECIN, 1> gather;
     pipe.InitBuffer(gather, 1, gatherBytes);
-    if (k < 1 || k > 128) return;
     auto work = tmp.Get<float>();
+    auto flag = work[statusOffset];
+    if (k < 1 || k > 128) {
+        if (!lane) {
+            GlobalTensor<uint32_t> code;
+            code.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(status), statusWords);
+            Duplicate(flag.ReinterpretCast<uint32_t>(), uint32_t(0), statusWords);
+            SetFlag<HardEvent::V_MTE3>(0);
+            WaitFlag<HardEvent::V_MTE3>(0);
+            DataCopy(code, flag.ReinterpretCast<uint32_t>(), statusWords);
+        }
+        return;
+    }
     auto ids = work.ReinterpretCast<int32_t>();
     auto a = work[sortOffset];
     auto b = work[mergeOffset];
     auto groups = work[groupsOffset];
     auto ranked = work[rankedOffset];
-    auto flag = work[statusOffset];
     auto outputTile = work;
     auto load = in.AllocTensor<float>();
     DataCopy(load, ws, scratchWords);
