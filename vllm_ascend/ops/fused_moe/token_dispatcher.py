@@ -384,9 +384,11 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
     ):
         quant_type = token_dispatch_input.quant.quant_type
         dynamic_scale = token_dispatch_input.routing.pertoken_scale
-        if not token_dispatch_input.quant.dispatch_with_quant:
-            # Locally quantized schemes (e.g. HiFloat4) keep dispatch
-            # unquantized, so no dispatch-side scale is advertised to the MLP.
+        is_hif4 = token_dispatch_input.quant.is_hif4
+        if is_hif4:
+            # HiFloat4 quantizes locally after dispatch and does not consume
+            # an incoming per-token scale, so keep dispatch unquantized and
+            # do not advertise a dispatch-side scale to the MLP.
             dynamic_scale = None
         unquantized_mxfp4_dispatch = quant_type == QuantType.W4A4MXFP and dynamic_scale is None
         with_quant = token_dispatch_input.quant.dispatch_with_quant and quant_type != QuantType.W8A8FP
@@ -407,9 +409,7 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
         post_gemm2_hook = token_dispatch_input.post_gemm2_hook
         act_quant_type = (
             token_dispatch_input.quant.mxfp.act_quant_type
-            if token_dispatch_input.quant.dispatch_with_quant
-            and token_dispatch_input.quant.mxfp is not None
-            and not unquantized_mxfp4_dispatch
+            if not is_hif4 and token_dispatch_input.quant.mxfp is not None and not unquantized_mxfp4_dispatch
             else None
         )
         global_redundant_expert_num = token_dispatch_input.routing.global_redundant_expert_num

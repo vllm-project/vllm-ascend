@@ -61,7 +61,7 @@ def build_token_dispatch_input_fixture(
     mc2_mask: torch.Tensor | None = None,
 ) -> MoETokenDispatchInput:
     mxfp_spec = None
-    if quant_type in (QuantType.W8A8MXFP, QuantType.W4A4MXFP):
+    if quant_type in (QuantType.W8A8MXFP, QuantType.W4A4MXFP, QuantType.W4A16MXFP):
         mxfp_spec = MoEMxfpParams(act_quant_type=act_quant_type)
     return MoETokenDispatchInput(
         hidden_states=hidden_states,
@@ -625,12 +625,24 @@ def test_allgather_token_dispatch_quant_mode_without_dynamic_scale(_scale_alg):
             "expected_act_quant_type": None,
             "expect_dynamic_scale": False,
         },
+        {
+            # A non-dispatch MXFP scheme still receives its incoming scale;
+            # only locally quantized HiFloat4 suppresses it.
+            "quant_type": QuantType.W4A16MXFP,
+            "act_quant_type": MXFP4_TEST_DTYPE,
+            "pertoken_scale": torch.randn(3, 4),
+            "expected_quant_mode": -1,
+            "expected_act_quant_type": MXFP4_TEST_DTYPE,
+            "expect_dynamic_scale": False,
+        },
     ]
     for case in cases:
+        pertoken_scale = case.get("pertoken_scale")
         token_dispatch_input = build_token_dispatch_input_fixture(
             hidden_states=hidden_states,
             topk_weights=topk_weights,
             topk_ids=topk_ids,
+            pertoken_scale=pertoken_scale,
             quant_type=case["quant_type"],
             act_quant_type=case["act_quant_type"],
         )
@@ -644,6 +656,8 @@ def test_allgather_token_dispatch_quant_mode_without_dynamic_scale(_scale_alg):
         init_kwargs = mock_init_routing.call_args.kwargs
         assert init_kwargs["quant_mode"] == case["expected_quant_mode"]
         assert init_kwargs["act_quant_type"] == case["expected_act_quant_type"]
+        if pertoken_scale is not None:
+            assert init_kwargs["scale"] is pertoken_scale
         assert (output.dynamic_scale is not None) == case["expect_dynamic_scale"]
 
 

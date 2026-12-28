@@ -154,7 +154,9 @@ class TestAscendW4A4HiF4MoEMethod(TestBase):
         # runs the explicit quant -> gmm1 -> swiglu -> gmm2
         fused_experts_input = mock_comm.fused_experts.call_args.kwargs["fused_experts_input"]
         self.assertEqual(fused_experts_input.quant.quant_type.name, "W4A4HIF4")
-        self.assertTrue(fused_experts_input.quant.is_mxfp)
+        self.assertFalse(fused_experts_input.quant.is_mxfp)
+        self.assertTrue(fused_experts_input.quant.is_hif4)
+        self.assertTrue(fused_experts_input.quant.has_mxfp_leaf_params)
         self.assertFalse(fused_experts_input.quant.dispatch_with_quant)
         self.assertEqual(fused_experts_input.quant.mxfp.act_quant_type, get_hif4_x2_dtype())
         self.assertEqual(fused_experts_input.quant.mxfp.weight_quant_type, get_hif4_x2_dtype())
