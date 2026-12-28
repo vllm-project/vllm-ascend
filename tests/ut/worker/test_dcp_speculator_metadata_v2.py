@@ -454,15 +454,13 @@ def test_draft_query_metadata_scope(monkeypatch, mode, kind, architecture, use_d
     assert module.build_attn_metadata is original_builder
 
 
-@pytest.mark.parametrize(
-    "flashmla,device_update",
-    [(True, False), (False, False), (False, True)],
-    ids=["all-flashmla", "fia", "flash-attn-device-update"],
-)
-def test_dspark_full_proposal_reuses_built_metadata_for_replay(monkeypatch, flashmla, device_update):
+@pytest.mark.parametrize("backend", ["flashmla", "a3", "fia", "flash-attn-device-update"])
+def test_dspark_full_proposal_reuses_built_metadata_for_replay(monkeypatch, backend):
     width, padded = 3, 4
     spec, target, _ = _speculator(monkeypatch, "dspark", "MLA", width, padded, width)
-    spec.use_flashmla = flashmla
+    spec.use_flashmla = backend == "flashmla"
+    spec.use_a3_mla_sink = backend == "a3"
+    device_update = backend == "flash-attn-device-update"
     spec.max_num_reqs, spec.max_num_tokens = padded, padded * width
     spec.num_speculative_steps = width - 1
     spec.input_batch.num_tokens = 2
@@ -546,7 +544,7 @@ def test_dspark_full_proposal_reuses_built_metadata_for_replay(monkeypatch, flas
         replay.assert_called_once_with(desc, spec.draft_graph_replay_metadata)
         assert spec.draft_graph_replay_metadata is not None
         assert len(snapshots) == 1
-        if flashmla:
+        if spec.use_flashmla or spec.use_a3_mla_sink:
             assert snapshots == [None] and not copies
         else:
             assert len(copies) == 1

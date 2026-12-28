@@ -91,6 +91,12 @@ class A3MLAConfig:
             raise ValueError("query capacity must be nonnegative")
 
 
+def is_k3_target(cfg) -> bool:
+    # Draft layers and the cache allocator may see different model configs.
+    target = getattr(cfg.speculative_config, "target_model_config", None) or cfg.model_config
+    return getattr(target, "architecture", None) == "KimiK3ForConditionalGeneration"
+
+
 def supports_a3_mla(
     impl, *, is_a3: bool, is_draft: bool, supports_pd_layout: Callable[[Any], bool], dflash_draft_window: bool = False
 ) -> bool:
@@ -98,15 +104,8 @@ def supports_a3_mla(
     if not is_a3 or not is_draft:
         return False
     cfg = impl.vllm_config
-    if cfg.model_config.hf_config.model_type != "kimi_k31":
-        return False
     spec = cfg.speculative_config
     if spec is None:
-        return False
-    if spec.method == "dflash":
-        if not dflash_draft_window or impl.use_dcp or not supports_a3_mla_window():
-            return False
-    elif spec.method != "dspark":
         return False
     if impl.num_kv_heads != 1 or impl.kv_lora_rank != LATENT_DIM or impl.qk_rope_head_dim != ROPE_DIM:
         return False
@@ -116,15 +115,24 @@ def supports_a3_mla(
     # normalize empty local rows before merging their LSE contributions.
     if impl.use_dcp and not getattr(impl, "supports_split_query_dcp", False):
         return False
-    if impl.use_pcp or cfg.parallel_config.pipeline_parallel_size != 1:
-        return False
     # The caller shares A5's component-major cache transfer gate. Keep this
     # provider boundary independent of vLLM's cache/connector imports.
-    if not supports_pd_layout(cfg):
+    if impl.use_pcp or not supports_pd_layout(cfg):
         return False
-    # AscendMLABackend exposes 128-token kernel pages. Manager blocks (e.g.
-    # K3.1's 1536) are expanded by the existing block-table/cache-view layer;
-    # they are not the operator's page_size argument.
+    if spec.method == "dspark" and is_k3_target(cfg):
+        # K3 drafts use split Q/Qv and full history regardless of target PP.
+        if impl.sliding_window is not None or dflash_draft_window or not supports_a3_mla_window():
+            return False
+        # Auto sizing still has a placeholder until MLA resolves 128-token pages.
+        if getattr(cfg.cache_config, "user_specified_block_size", True) is False:
+            return True
+    elif cfg.model_config.hf_config.model_type != "kimi_k31" or cfg.parallel_config.pipeline_parallel_size != 1:
+        return False
+    elif spec.method == "dflash":
+        if not dflash_draft_window or impl.use_dcp or not supports_a3_mla_window():
+            return False
+    elif spec.method != "dspark":
+        return False
     return cfg.cache_config.block_size > 0 and cfg.cache_config.block_size % PAGE_SIZE == 0
 
 
