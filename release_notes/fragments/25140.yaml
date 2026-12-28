@@ -1,0 +1,4 @@
+pr: 25140
+entries:
+  - category: performance
+    text: Reduced DCP decode latency on Ascend A2 and A3 by accelerating the merge of sharded attention candidates.
