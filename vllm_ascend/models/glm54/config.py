@@ -76,10 +76,10 @@ class GlmLoopTextConfig(GlmMoeDsaConfig):
 
         return Glm54SFABackend, Glm54IndexerBackend
 
-    def get_modelslim_mapper(self):
-        from vllm_ascend.models.glm54.quantization import Glm54ModelSlimMapper
+    def get_quant_config_mapper(self):
+        from vllm_ascend.models.glm54.quantization import Glm54QuantConfigMapper
 
-        return Glm54ModelSlimMapper(layout=Glm54Layout.from_config(self))
+        return Glm54QuantConfigMapper(layout=Glm54Layout.from_config(self))
 
     def __post_init__(self, **kwargs):
         kwargs.pop("swiglu_limit", None)

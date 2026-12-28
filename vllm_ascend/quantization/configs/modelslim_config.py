@@ -1204,7 +1204,7 @@ class AscendModelSlimConfig(QuantizationConfig):
         if not self.quant_description:
             self._load_quant_description(model_name, revision)
         text_config = getattr(hf_config, "text_config", hf_config)
-        get_mapper = getattr(type(text_config), "get_modelslim_mapper", None)
+        get_mapper = getattr(type(text_config), "get_quant_config_mapper", None)
         if get_mapper is not None and not self._mapper_applied:
             self.apply_vllm_mapper(get_mapper(text_config))
 

@@ -29,7 +29,7 @@ class Glm54MXFP8KVProjection(AscendLinearMethod):
 
 
 @dataclass(kw_only=True)
-class Glm54ModelSlimMapper(WeightsMapper):
+class Glm54QuantConfigMapper(WeightsMapper):
     """Align the indexer cache policy and weight recipes before AscendConfig reads them."""
 
     layout: Glm54Layout
