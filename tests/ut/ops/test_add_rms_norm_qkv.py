@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
 import torch
+
 from vllm_ascend.ops.add_rms_norm_qkv import can_use_add_rms_norm_qkv
 
 
@@ -40,3 +41,4 @@ def test_can_use_add_rms_norm_qkv_rejects_unsupported_inputs():
     assert not can_use_add_rms_norm_qkv(x, residual, gamma, weight[:2554].contiguous(), 1e-6)
     assert not can_use_add_rms_norm_qkv(x, residual, gamma, weight, -1.0)
     assert not can_use_add_rms_norm_qkv(x, residual, gamma, weight, 1)
+    assert not can_use_add_rms_norm_qkv(x, residual.to("meta"), gamma, weight, 1e-6)

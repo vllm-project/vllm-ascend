@@ -187,10 +187,12 @@ public:
             inQueueW_.FreeTensor(wDeq);
             AscendC::Mul(wTmp, xTmp, wTmp, hidden_);
             AscendC::PipeBarrier<PIPE_V>();
-            AscendC::LocalTensor<float> ySlice = yLocal[r];
-            AscendC::ReduceSum<float>(ySlice, wTmp, reduceWork, hidden_);
+            AscendC::ReduceSum<float>(sqTmp, wTmp, reduceWork, hidden_);
             AscendC::PipeBarrier<PIPE_V>();
+            vllm_ascend::SetWaitFlag<AscendC::HardEvent::V_S>();
+            yLocal.SetValue(r, sqTmp.GetValue(0));
         }
+        vllm_ascend::SetWaitFlag<AscendC::HardEvent::S_V>();
 
         AscendC::LocalTensor<bfloat16_t> outLocal = outQueue_.AllocTensor<bfloat16_t>();
         AscendC::Cast(outLocal, yLocal, AscendC::RoundMode::CAST_RINT, static_cast<uint32_t>(rows));

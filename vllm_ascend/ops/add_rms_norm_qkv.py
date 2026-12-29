@@ -44,8 +44,11 @@ def can_use_add_rms_norm_qkv(
         return False
     if not (isinstance(eps, float) and eps >= 0.0):
         return False
+    device = x.device
     for tensor in (x, residual, gamma, weight):
         if tensor.dtype != torch.bfloat16 or not tensor.is_contiguous():
+            return False
+        if tensor.device != device:
             return False
     return True
 
